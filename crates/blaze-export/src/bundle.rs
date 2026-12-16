@@ -493,7 +493,7 @@ mod tests {
         launcher[linkoff - BUNDLE_LAUNCHER_MARKER.len()..linkoff].copy_from_slice(&BUNDLE_LAUNCHER_MARKER);
         sign::write_signature_into(
             launcher.as_mut_slice(), old_limit, "launcher", linkoff as u64, true, &crate::SequentialExportRunner,
-        );
+        ).unwrap();
         assert_eq!(locate_bytes(&launcher, false).unwrap(), None);
 
         let payload = [0x51; macho::PAGE as usize + 1];

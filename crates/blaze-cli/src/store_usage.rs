@@ -394,9 +394,8 @@ pub(crate) fn prune_to_top<'a>(root: &mut UsageNode<'a>, max_rows: usize, alloc:
     // Never emit `(1 other)` when the sole remaining unkept sibling fits in that exact same row
     // at zero extra row cost (`delta == 0`).
     for id in 1..n {
-        if !kept[id]
-            && let Some(p) = flat[id].parent
-            && kept[p]
+        let Some(p) = flat[id].parent else { continue };
+        if !kept[id] && kept[p]
             && flat[p].child_count > 1
             && kept_children_of[p] + 1 == flat[p].child_count
         {
@@ -817,7 +816,7 @@ pub(crate) fn render_dust_tree<'a>(
                 let bar_tok = match row.node.node_kind {
                     NodeKind::Other => Token::Dim,
                     NodeKind::RecordKind => Token::Running,
-                    _ => Token::Path,
+                    NodeKind::Root | NodeKind::Dir | NodeKind::Store | NodeKind::Reclaimable | NodeKind::File => Token::Path,
                 };
                 paint.push_repeated_styled(&mut out, bar_tok, ch_live, own_cols);
             }
@@ -1248,10 +1247,11 @@ struct StoreScan<'a> {
 fn scan_store_dir<'a>(
     cx: &Cx,
     home: &Dir<ReadOnly>,
+    visited: &mut usize,
     alloc: Alloc<'a>,
-) -> Option<StoreScan<'a>> {
-    let store_root = Path::new(STORE_ROOT).ok()?;
-    let root_entries = home.entries_confined(cx, &store_root).ok()??;
+) -> Result<Option<StoreScan<'a>>, CliError> {
+    let store_root = Path::new(STORE_ROOT)?;
+    let Some(root_entries) = home.entries_confined(cx, &store_root)? else { return Ok(None) };
 
     let mut scan = StoreScan {
         total_bytes: 0,
@@ -1270,6 +1270,10 @@ fn scan_store_dir<'a>(
     let mut probes_left = MAX_DRIVE_PROBES;
 
     for i in 0..root_entries.len() {
+        if *visited >= MAX_SCAN_ENTRIES {
+            return Err(CliError::Text { what: "store usage exceeds the entry limit" });
+        }
+        *visited += 1;
         let name = root_entries.name(i);
         let kind = root_entries.kind(i);
         match kind {
@@ -1286,9 +1290,10 @@ fn scan_store_dir<'a>(
             }
             EntryKind::Dir => {
                 if name == this_place {
-                    scan_active_format_dir(cx, home, &mut scan, &mut probes_left, alloc);
-                } else if let Ok(sub_path) = root_entries.path(i) {
-                    let (dir_bytes, dir_files) = sum_dir_confined(cx, home, &sub_path, 0, &mut 0);
+                    scan_active_format_dir(cx, home, &mut scan, &mut probes_left, visited, alloc)?;
+                } else {
+                    let sub_path = root_entries.path(i)?;
+                    let (dir_bytes, dir_files) = sum_dir_confined(cx, home, &sub_path, 1, visited)?;
                     scan.total_bytes = scan.total_bytes.saturating_add(dir_bytes);
                     scan.total_records = scan.total_records.saturating_add(dir_files);
                     if PlaceName::parse(name).is_some() {
@@ -1314,7 +1319,7 @@ fn scan_store_dir<'a>(
         scan.other_forms.push((String::from_str_in("legacy-v4", alloc), legacy_bytes, legacy_files));
     }
 
-    Some(scan)
+    Ok(Some(scan))
 }
 
 fn scan_active_format_dir(
@@ -1322,10 +1327,11 @@ fn scan_active_format_dir(
     home: &Dir<ReadOnly>,
     scan: &mut StoreScan<'_>,
     probes_left: &mut usize,
+    visited: &mut usize,
     alloc: Alloc<'_>,
-) {
-    let Ok(dir_path) = Path::new(STORE_DIR) else { return };
-    let Ok(Some(entries)) = home.entries_confined(cx, &dir_path) else { return };
+) -> Result<(), CliError> {
+    let dir_path = Path::new(STORE_DIR)?;
+    let Some(entries) = home.entries_confined(cx, &dir_path)? else { return Ok(()) };
     let manifest = entries.find("head")
         .and_then(|index| inspect_store_head(cx, home, &entries, index))
         .and_then(|head| head.committed)
@@ -1342,13 +1348,16 @@ fn scan_active_format_dir(
     let mut peek_buf = Bytes::new_in(cx.frame(), "store usage drive peek");
 
     for i in 0..entries.len() {
+        if *visited >= MAX_SCAN_ENTRIES {
+            return Err(CliError::Text { what: "store usage exceeds the entry limit" });
+        }
+        *visited += 1;
         let name = entries.name(i);
         let kind = entries.kind(i);
         if kind != EntryKind::File {
-            if kind == EntryKind::Dir
-                && let Ok(sub) = entries.path(i)
-            {
-                let (b, f) = sum_dir_confined(cx, home, &sub, 0, &mut 0);
+            if kind == EntryKind::Dir {
+                let sub = entries.path(i)?;
+                let (b, f) = sum_dir_confined(cx, home, &sub, 2, visited)?;
                 scan.total_bytes = scan.total_bytes.saturating_add(b);
                 scan.buckets[RecordBucket::Other as usize].bytes =
                     scan.buckets[RecordBucket::Other as usize].bytes.saturating_add(b);
@@ -1368,9 +1377,7 @@ fn scan_active_format_dir(
         }
 
         // Retired manifest logs (any `manifests-<hex>` other than the active slot's log).
-        if let Some(hex) = name.strip_prefix("manifests-")
-            && let Ok(log_id) = u64::from_str_radix(hex, 16)
-        {
+        if let Some(log_id) = name.strip_prefix("manifests-").and_then(|hex| u64::from_str_radix(hex, 16).ok()) {
             if manifest.as_ref().is_some_and(|(log, _)| *log != log_id) {
                 scan.reclaimable_bytes = scan.reclaimable_bytes.saturating_add(len);
             } else {
@@ -1381,9 +1388,8 @@ fn scan_active_format_dir(
         }
 
         // Plain store segments `seg-<id:016x>`.
-        if let Some(hex) = name.strip_prefix("seg-")
-            && plain::store_leaf(name)
-            && let Ok(seg_id) = u64::from_str_radix(hex, 16)
+        if let Some(seg_id) = name.strip_prefix("seg-").filter(|_| plain::store_leaf(name))
+            .and_then(|hex| u64::from_str_radix(hex, 16).ok())
         {
             let is_retired = manifest.as_ref().is_some_and(|(_, active)| active.binary_search(&seg_id).is_err());
             if is_retired {
@@ -1392,24 +1398,20 @@ fn scan_active_format_dir(
                 continue;
             }
             scan.active_segments += 1;
-            if let Ok(seg_path) = entries.path(i) {
-                inspect_segment_index(
-                    cx,
-                    home,
-                    &seg_path,
-                    len,
-                    scan,
-                    probes_left,
-                    &mut head_buf,
-                    &mut foot_buf,
-                    &mut idx_buf,
-                    &mut peek_buf,
-                    alloc,
-                );
-            } else {
-                scan.buckets[RecordBucket::Other as usize].bytes =
-                    scan.buckets[RecordBucket::Other as usize].bytes.saturating_add(len);
-            }
+            let seg_path = entries.path(i)?;
+            inspect_segment_index(
+                cx,
+                home,
+                &seg_path,
+                len,
+                scan,
+                probes_left,
+                &mut head_buf,
+                &mut foot_buf,
+                &mut idx_buf,
+                &mut peek_buf,
+                alloc,
+            );
             continue;
         }
 
@@ -1417,6 +1419,7 @@ fn scan_active_format_dir(
         scan.buckets[RecordBucket::Index as usize].bytes =
             scan.buckets[RecordBucket::Index as usize].bytes.saturating_add(len);
     }
+    Ok(())
 }
 
 #[expect(clippy::too_many_arguments, reason = "reusable scratch buffers for zero-copy segment index scan")]
@@ -1597,18 +1600,18 @@ fn sum_dir_confined(
     dir_path: &Path,
     depth: usize,
     visited: &mut usize,
-) -> (u64, u64) {
-    if depth > MAX_SCAN_DEPTH || *visited >= MAX_SCAN_ENTRIES {
-        return (0, 0);
+) -> Result<(u64, u64), CliError> {
+    if depth > MAX_SCAN_DEPTH {
+        return Err(CliError::Text { what: "store usage exceeds the directory depth limit" });
     }
-    let Ok(Some(entries)) = home.entries_confined(cx, dir_path) else {
-        return (0, 0);
+    let Some(entries) = home.entries_confined(cx, dir_path)? else {
+        return Ok((0, 0));
     };
     let mut total_bytes = 0u64;
     let mut total_files = 0u64;
     for i in 0..entries.len() {
         if *visited >= MAX_SCAN_ENTRIES {
-            break;
+            return Err(CliError::Text { what: "store usage exceeds the entry limit" });
         }
         *visited += 1;
         match entries.kind(i) {
@@ -1617,17 +1620,15 @@ fn sum_dir_confined(
                 total_files += 1;
             }
             EntryKind::Dir => {
-                if let Ok(sub) = entries.path(i) {
-                    let (b, f) = sum_dir_confined(cx, home, &sub, depth + 1, visited);
-                    total_bytes = total_bytes.saturating_add(b);
-                    total_files = total_files.saturating_add(f);
-                }
+                let (b, f) = sum_dir_confined(cx, home, &entries.path(i)?, depth + 1, visited)?;
+                total_bytes = total_bytes.saturating_add(b);
+                total_files = total_files.saturating_add(f);
             }
             // Never follow symlinks (prevents double-counting `bins/current` or escaping `$BLAZE_HOME`).
             EntryKind::Link | EntryKind::Other | EntryKind::Gone | EntryKind::Unknown => {}
         }
     }
-    (total_bytes, total_files)
+    Ok((total_bytes, total_files))
 }
 
 /// Build a directory hierarchy node up to `expand_depth`, rolling up deeper subtrees into leaf
@@ -1641,18 +1642,19 @@ fn build_dir_tree<'a>(
     expand_depth: usize,
     visited: &mut usize,
     alloc: Alloc<'a>,
-) -> UsageNode<'a> {
+) -> Result<UsageNode<'a>, CliError> {
     if expand_depth == 0 {
-        let (bytes, files) = sum_dir_confined(cx, home, dir_path, 0, visited);
-        return UsageNode::new(name, rel_path, "dir", NodeKind::Dir, bytes, files, 0, alloc);
+        let depth = rel_path.matches('/').count();
+        let (bytes, files) = sum_dir_confined(cx, home, dir_path, depth, visited)?;
+        return Ok(UsageNode::new(name, rel_path, "dir", NodeKind::Dir, bytes, files, 0, alloc));
     }
     let mut node = UsageNode::new(name, rel_path, "dir", NodeKind::Dir, 0, 0, 0, alloc);
-    let Ok(Some(entries)) = home.entries_confined(cx, dir_path) else {
-        return node;
+    let Some(entries) = home.entries_confined(cx, dir_path)? else {
+        return Ok(node);
     };
     for i in 0..entries.len() {
         if *visited >= MAX_SCAN_ENTRIES {
-            break;
+            return Err(CliError::Text { what: "store usage exceeds the entry limit" });
         }
         *visited += 1;
         let child_name = entries.name(i);
@@ -1675,25 +1677,24 @@ fn build_dir_tree<'a>(
                 ));
             }
             EntryKind::Dir => {
-                if let Ok(sub) = entries.path(i) {
-                    let child = build_dir_tree(
-                        cx,
-                        home,
-                        child_name,
-                        child_rel.as_str(),
-                        &sub,
-                        expand_depth - 1,
-                        visited,
-                        alloc,
-                    );
-                    node.push_child(child);
-                }
+                let sub = entries.path(i)?;
+                let child = build_dir_tree(
+                    cx,
+                    home,
+                    child_name,
+                    child_rel.as_str(),
+                    &sub,
+                    expand_depth - 1,
+                    visited,
+                    alloc,
+                )?;
+                node.push_child(child);
             }
             EntryKind::Link | EntryKind::Other | EntryKind::Gone | EntryKind::Unknown => {}
         }
     }
     node.rollup();
-    node
+    Ok(node)
 }
 
 fn home_bucket_semantic_kind(top_name: &str) -> RecordBucket {
@@ -1714,7 +1715,7 @@ pub(crate) fn scan_blaze_home<'a>(
     root_label: &str,
     opts: UsageOptions,
     alloc: Alloc<'a>,
-) -> UsageTree<'a> {
+) -> Result<UsageTree<'a>, CliError> {
     let mut tree = UsageTree {
         root: UsageNode::new(root_label, root_label, "home", NodeKind::Root, 0, 0, 0, alloc),
         active_store_format: None,
@@ -1723,13 +1724,17 @@ pub(crate) fn scan_blaze_home<'a>(
         other_form_bytes: 0,
     };
 
-    let Ok(Some(top_entries)) = home.own_entries_if_there(cx) else {
+    let Some(top_entries) = home.own_entries_if_there(cx)? else {
         tree.finalize(opts, alloc);
-        return tree;
+        return Ok(tree);
     };
 
     let mut visited = 0usize;
-    let store_scan = scan_store_dir(cx, home, alloc);
+    let store_scan = scan_store_dir(cx, home, &mut visited, alloc)?;
+    // Path mode walks the store again as part of the full tree. Count its entries once.
+    if opts.by == StoreUsageBy::Path {
+        visited = 0;
+    }
     if let Some(ref s) = store_scan {
         tree.active_segments = s.active_segments;
         tree.retired_segments = s.retired_segments;
@@ -1743,7 +1748,7 @@ pub(crate) fn scan_blaze_home<'a>(
         StoreUsageBy::Hybrid => {
             for i in 0..top_entries.len() {
                 if visited >= MAX_SCAN_ENTRIES {
-                    break;
+                    return Err(CliError::Text { what: "store usage exceeds the entry limit" });
                 }
                 visited += 1;
                 let name = top_entries.name(i);
@@ -1767,7 +1772,8 @@ pub(crate) fn scan_blaze_home<'a>(
                             if let Some(ref s) = store_scan {
                                 tree.root.push_child(build_store_semantic_node(s, alloc));
                             }
-                        } else if let Ok(sub) = top_entries.path(i) {
+                        } else {
+                            let sub = top_entries.path(i)?;
                             let child_expand = opts.depth.saturating_sub(1);
                             let child = build_dir_tree(
                                 cx,
@@ -1778,7 +1784,7 @@ pub(crate) fn scan_blaze_home<'a>(
                                 child_expand,
                                 &mut visited,
                                 alloc,
-                            );
+                            )?;
                             tree.root.push_child(child);
                         }
                     }
@@ -1791,7 +1797,7 @@ pub(crate) fn scan_blaze_home<'a>(
             // `proc-macro`, `bin`, `bins`) while summarizing content-addressed `store/` by kind.
             for i in 0..top_entries.len() {
                 if visited >= MAX_SCAN_ENTRIES {
-                    break;
+                    return Err(CliError::Text { what: "store usage exceeds the entry limit" });
                 }
                 visited += 1;
                 let name = top_entries.name(i);
@@ -1814,7 +1820,8 @@ pub(crate) fn scan_blaze_home<'a>(
                             if let Some(ref s) = store_scan {
                                 tree.root.push_child(build_store_semantic_node(s, alloc));
                             }
-                        } else if let Ok(sub) = top_entries.path(i) {
+                        } else {
+                            let sub = top_entries.path(i)?;
                             let is_crate_shelf = matches!(
                                 name,
                                 "sources" | "pgo" | "build-script" | "proc-macro" | "bin" | "bins" | "toolchain"
@@ -1833,7 +1840,7 @@ pub(crate) fn scan_blaze_home<'a>(
                                 child_expand,
                                 &mut visited,
                                 alloc,
-                            );
+                            )?;
                             if is_crate_shelf {
                                 child.kind_label = String::from_str_in("crate-shelf", alloc);
                             }
@@ -1847,7 +1854,7 @@ pub(crate) fn scan_blaze_home<'a>(
         StoreUsageBy::Path => {
             for i in 0..top_entries.len() {
                 if visited >= MAX_SCAN_ENTRIES {
-                    break;
+                    return Err(CliError::Text { what: "store usage exceeds the entry limit" });
                 }
                 visited += 1;
                 let name = top_entries.name(i);
@@ -1866,28 +1873,25 @@ pub(crate) fn scan_blaze_home<'a>(
                         ));
                     }
                     EntryKind::Dir => {
-                        if let Ok(sub) = top_entries.path(i) {
-                            let child_expand = opts.depth.saturating_sub(1);
-                            let mut child = build_dir_tree(
-                                cx,
-                                home,
-                                name,
-                                name,
-                                &sub,
-                                child_expand,
-                                &mut visited,
-                                alloc,
-                            );
-                            if name == STORE_ROOT
-                                && let Some(ref s) = store_scan
-                            {
-                                child.node_kind = NodeKind::Store;
-                                child.kind_label = String::from_str_in("store", alloc);
-                                child.reclaimable_bytes = s.reclaimable_bytes;
-                                child.records = s.total_records.max(child.records);
-                            }
-                            tree.root.push_child(child);
+                        let sub = top_entries.path(i)?;
+                        let child_expand = opts.depth.saturating_sub(1);
+                        let mut child = build_dir_tree(
+                            cx,
+                            home,
+                            name,
+                            name,
+                            &sub,
+                            child_expand,
+                            &mut visited,
+                            alloc,
+                        )?;
+                        if let Some(s) = store_scan.as_ref().filter(|_| name == STORE_ROOT) {
+                            child.node_kind = NodeKind::Store;
+                            child.kind_label = String::from_str_in("store", alloc);
+                            child.reclaimable_bytes = s.reclaimable_bytes;
+                            child.records = s.total_records.max(child.records);
                         }
+                        tree.root.push_child(child);
                     }
                     EntryKind::Link | EntryKind::Other | EntryKind::Gone | EntryKind::Unknown => {}
                 }
@@ -1960,7 +1964,7 @@ pub(crate) fn scan_blaze_home<'a>(
 
             for i in 0..top_entries.len() {
                 if visited >= MAX_SCAN_ENTRIES {
-                    break;
+                    return Err(CliError::Text { what: "store usage exceeds the entry limit" });
                 }
                 visited += 1;
                 let name = top_entries.name(i);
@@ -1969,14 +1973,8 @@ pub(crate) fn scan_blaze_home<'a>(
                 }
                 let (bytes, files) = match top_entries.kind(i) {
                     EntryKind::File => (top_entries.len_of(i), 1),
-                    EntryKind::Dir => {
-                        if let Ok(sub) = top_entries.path(i) {
-                            sum_dir_confined(cx, home, &sub, 0, &mut visited)
-                        } else {
-                            (0, 0)
-                        }
-                    }
-                    _ => (0, 0),
+                    EntryKind::Dir => sum_dir_confined(cx, home, &top_entries.path(i)?, 0, &mut visited)?,
+                    EntryKind::Link | EntryKind::Other | EntryKind::Gone | EntryKind::Unknown => (0, 0),
                 };
                 if bytes == 0 && files == 0 {
                     continue;
@@ -2009,7 +2007,7 @@ pub(crate) fn scan_blaze_home<'a>(
 
     tree.root.rollup();
     tree.finalize(opts, alloc);
-    tree
+    Ok(tree)
 }
 
 fn build_store_semantic_node<'a>(scan: &StoreScan<'a>, alloc: Alloc<'a>) -> UsageNode<'a> {
@@ -2101,7 +2099,7 @@ fn open_home_ro<'a>(
     fs: &Fs,
     env: Option<&Env>,
     alloc: Alloc<'a>,
-) -> Result<(Option<Dir<ReadOnly>>, String<Alloc<'a>>), CliError> {
+) -> Result<(Dir<ReadOnly>, String<Alloc<'a>>), CliError> {
     let Some(home) = HomeRoot::from_env(env)? else {
         return Err(CliError::Store(crate::store::StoreFailure::NoHome));
     };
@@ -2109,11 +2107,9 @@ fn open_home_ro<'a>(
         HomeRoot::UserHome(_) => String::from_str_in("~/.blaze", alloc),
         HomeRoot::BlazeHome(raw) => String::from_str_in(raw.trim_end_matches(['/', '\\']), alloc),
     };
-    let opened = home
-        .split_for_fs()
-        .ok()
-        .and_then(|(base, leaf)| fs.home(cx, base, &Path::new(leaf).ok()?).ok())
-        .map(|dir| dir.read_only());
+    let opened = home.open_dir(cx, fs)
+        .map_err(|error| CliError::Store(crate::store::StoreFailure::Home(error)))?
+        .read_only();
     Ok((opened, label))
 }
 
@@ -2135,9 +2131,7 @@ pub(crate) fn run(
         return crate::print_help(cx, Some("store"), out);
     };
 
-    if let Some(action) = parsed.positional(0)
-        && action != "usage"
-    {
+    if parsed.positional(0).is_some_and(|action| action != "usage") {
         return Err(CliError::Usage(
             "`blaze store` supports usage visualization (`blaze store [-d N] [--by hybrid|kind|path|crate] [--json]`) or `blaze store publish <folder> --signer <key file>`",
         ));
@@ -2176,30 +2170,8 @@ pub(crate) fn run(
     }
 
     let opts = UsageOptions { depth, top, by };
-    let (home_opt, label) = open_home_ro(cx, fs, env, alloc)?;
-    let tree = match home_opt {
-        Some(dir) => scan_blaze_home(cx, &dir, label.as_str(), opts, alloc),
-        None => {
-            let mut empty = UsageTree {
-                root: UsageNode::new(
-                    label.as_str(),
-                    label.as_str(),
-                    "home",
-                    NodeKind::Root,
-                    0,
-                    0,
-                    0,
-                    alloc,
-                ),
-                active_store_format: None,
-                active_segments: 0,
-                retired_segments: 0,
-                other_form_bytes: 0,
-            };
-            empty.finalize(opts, alloc);
-            empty
-        }
-    };
+    let (home, label) = open_home_ro(cx, fs, env, alloc)?;
+    let tree = scan_blaze_home(cx, &home, label.as_str(), opts, alloc)?;
 
     let rendered = if json_mode {
         render_json(&tree, opts, alloc)?
@@ -2444,7 +2416,7 @@ mod tests {
             "~/.blaze",
             UsageOptions { depth: 2, top: 24, by: StoreUsageBy::Hybrid },
             alloc,
-        );
+        ).expect("scan home");
 
         let expected_total = seg_bytes.len() as u64
             + old_payload.len() as u64
@@ -2469,7 +2441,7 @@ mod tests {
             .home(&cx, "/home/empty", &Path::new(".blaze").expect("path"))
             .expect("empty home")
             .read_only();
-        let empty_tree = scan_blaze_home(&cx, &empty_home, "~/.blaze", UsageOptions::default(), alloc);
+        let empty_tree = scan_blaze_home(&cx, &empty_home, "~/.blaze", UsageOptions::default(), alloc).expect("scan home");
         assert_eq!(empty_tree.root.bytes, 0);
         let empty_dust = render_dust_tree(&empty_tree, Caps::LINES, alloc);
         assert!(empty_dust.as_str().contains("~/.blaze") && empty_dust.as_str().contains("100%"));
@@ -2481,7 +2453,7 @@ mod tests {
             "~/.blaze",
             UsageOptions { depth: 2, top: 24, by: StoreUsageBy::Kind },
             alloc,
-        );
+        ).expect("scan home");
         assert_eq!(kind_tree.root.bytes, expected_total);
 
         let path_tree = scan_blaze_home(
@@ -2490,7 +2462,7 @@ mod tests {
             "~/.blaze",
             UsageOptions { depth: 2, top: 24, by: StoreUsageBy::Path },
             alloc,
-        );
+        ).expect("scan home");
         assert_eq!(path_tree.root.bytes, expected_total);
 
         let crate_tree = scan_blaze_home(
@@ -2499,7 +2471,7 @@ mod tests {
             "~/.blaze",
             UsageOptions { depth: 2, top: 24, by: StoreUsageBy::Crate },
             alloc,
-        );
+        ).expect("scan home");
         assert_eq!(crate_tree.root.bytes, expected_total);
 
         // `prune_to_top` respects row budget and preserves exact root + folded `(other)` bytes.

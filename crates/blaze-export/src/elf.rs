@@ -1026,7 +1026,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     let mut block_counts = LinearGuard::new(Vec::<Result<(usize, usize), ExportError>>::from_elem(
         Err(ExportError::IncompleteWorker { what: "ELF relocation count" }), num_fblocks,
     ), move |v| v.drop_with(alloc));
-    runner.for_each_chunk_mut(block_counts.as_mut_slice(), 1, |start_b, chunk| {
+    runner.try_for_each_chunk_mut(block_counts.as_mut_slice(), 1, |start_b, chunk| {
         for (k, slot) in chunk.iter_mut().enumerate() {
             let b = start_b + k;
             let lo = b * RELA_BLOCK;
@@ -1060,7 +1060,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
                 Ok((rel_c, bind_c))
             })();
         }
-    });
+    }).map_err(|error| ExportError::Runner { what: "ELF relocation count", error })?;
     // Every program fixup produces exactly one relative or bind row. Bound both
     // prefix sums and the native rows before multiplying any count by the stride.
     let rela_start_usize = meta.len();
@@ -1091,7 +1091,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         let mut done = LinearGuard::new(Vec::<Option<Result<(), ExportError>>>::from_elem(None, num_fblocks), move |v| v.drop_with(alloc));
         let rel_bytes = prog_rel_total * RELA_BYTES;
         if let Some(rel_region) = meta.get_mut(rela_start_usize..rela_start_usize + rel_bytes) {
-            runner.map_splits_mut(rel_region, rel_splits.as_slice(), done.as_mut_slice(), |b, slice| {
+            runner.try_map_splits_mut(rel_region, rel_splits.as_slice(), done.as_mut_slice(), |b, slice| {
                 let lo = b * RELA_BLOCK;
                 let hi = (lo + RELA_BLOCK).min(prog_fixups.len());
                 let mut pos = 0usize;
@@ -1114,7 +1114,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
                     }
                 }
                 Ok(())
-            });
+            }).map_err(|error| ExportError::Runner { what: "ELF relative relocations", error })?;
         }
         for &res in done.iter() {
             res.ok_or(ExportError::IncompleteWorker { what: "ELF relative relocations" })??;
@@ -1168,7 +1168,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         let mut done = LinearGuard::new(Vec::<Option<Result<(), ExportError>>>::from_elem(None, num_fblocks), move |v| v.drop_with(alloc));
         let bind_bytes = prog_bind_total * RELA_BYTES;
         if let Some(bind_region) = meta.get_mut(cur_rela..cur_rela + bind_bytes) {
-            runner.map_splits_mut(bind_region, bind_splits.as_slice(), done.as_mut_slice(), |b, slice| {
+            runner.try_map_splits_mut(bind_region, bind_splits.as_slice(), done.as_mut_slice(), |b, slice| {
                 let lo = b * RELA_BLOCK;
                 let hi = (lo + RELA_BLOCK).min(prog_fixups.len());
                 let mut pos = 0usize;
@@ -1191,7 +1191,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
                     }
                 }
                 Ok(())
-            });
+            }).map_err(|error| ExportError::Runner { what: "ELF bind relocations", error })?;
         }
         for &res in done.iter() {
             res.ok_or(ExportError::IncompleteWorker { what: "ELF bind relocations" })??;

@@ -150,11 +150,11 @@ fn effective_weights<'a>(
             weight = weight.saturating_add(site.weight);
             sites = rest;
         }
-        if let Some((body, rest)) = bodies.split_first()
-            && body.body == id
-        {
-            weight = body.weight;
-            bodies = rest;
+        if let Some((body, rest)) = bodies.split_first() {
+            if body.body == id {
+                weight = body.weight;
+                bodies = rest;
+            }
         }
         if weight != 0 {
             return Some(WeightedSymbol { symbol: id.0, weight });

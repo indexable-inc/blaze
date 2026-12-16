@@ -2010,6 +2010,80 @@ fn make_synthetic_export_records(
     (records, names)
 }
 
+enum FailingExportRunner {
+    Chunk(crate::RunnerError),
+    Split(crate::RunnerError),
+}
+
+impl crate::ExportRunner for FailingExportRunner {
+    fn for_each_chunk_mut<T: Send, F>(&self, _: &mut [T], _: usize, _: F)
+    where
+        F: Fn(usize, &mut [T]) + Sync,
+    {
+        panic!("export bypassed the fallible chunk runner");
+    }
+
+    fn map_splits_mut<T: Send, R: Send, F>(
+        &self, _: &mut [T], _: &[usize], _: &mut [Option<R>], _: F,
+    ) where
+        F: Fn(usize, &mut [T]) -> R + Sync,
+    {
+        panic!("export bypassed the fallible split runner");
+    }
+
+    fn try_for_each_chunk_mut<T: Send, F>(
+        &self, out: &mut [T], _: usize, f: F,
+    ) -> Result<(), crate::RunnerError>
+    where
+        F: Fn(usize, &mut [T]) + Sync,
+    {
+        match self {
+            Self::Chunk(error) => {
+                if let Some(first) = out.get_mut(..1) {
+                    f(0, first);
+                }
+                Err(*error)
+            }
+            Self::Split(_) => {
+                if !out.is_empty() {
+                    f(0, out);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn try_map_splits_mut<T: Send, R: Send, F>(
+        &self, _: &mut [T], _: &[usize], _: &mut [Option<R>], _: F,
+    ) -> Result<(), crate::RunnerError>
+    where
+        F: Fn(usize, &mut [T]) -> R + Sync,
+    {
+        match self {
+            Self::Chunk(_) => panic!("expected chunk work before split work"),
+            Self::Split(error) => Err(*error),
+        }
+    }
+}
+
+#[test]
+fn export_records_par_rejects_partial_chunk_work() {
+    let (main, second) = tiny();
+    let funcs = functions(main.as_slice(), second.as_slice());
+    let prog = program(&funcs, &[], None);
+    let mut out = guard_bytes(CapVec::new());
+    let failure = crate::RunnerError {
+        scope: "export", task: "chunk", kind: crate::RunnerErrorKind::Panicked,
+    };
+    for runner in [FailingExportRunner::Chunk(failure), FailingExportRunner::Split(failure)] {
+        let result = with alloc = blaze_own::testing::heap().alloc() {
+            crate::export_records_par(&prog, Platform::MacosArm64, &mut out, &runner)
+        };
+        assert!(matches!(result, Err(ExportError::Runner { what, error }) if !what.is_empty() && error == failure));
+        assert!(out.is_empty());
+    }
+}
+
 #[test]
 fn export_par_bit_identical_across_worker_counts_macho_and_elf() {
     let alloc = blaze_own::testing::heap().alloc();
@@ -2216,7 +2290,7 @@ fn par_blake3_seeded_matches_sequential_exact_boundaries() {
                     &seed,
                     slice,
                     &runner,
-                );
+                ).unwrap();
                 assert_eq!(got, expected, "parallel_blake3_seeded mismatch at len={len}, workers={workers}");
             }
         }
@@ -2244,7 +2318,7 @@ fn par_prefix_sum_matches_sequential_exact() {
             for workers in [1usize, 4, 8] {
                 let runner = ThreadExportRunner::new_forced(workers);
                 let mut got = blaze_own::cap::Vec::from_elem(0u64, len);
-                let total = crate::par::parallel_prefix_sum_u64(values.as_slice(), got.as_mut_slice(), &runner);
+                let total = crate::par::parallel_prefix_sum_u64(values.as_slice(), got.as_mut_slice(), &runner).unwrap();
                 assert_eq!(total, acc, "prefix sum total mismatch at len={len}, workers={workers}");
                 assert_eq!(got.as_slice(), expected.as_slice(), "prefix sum offsets mismatch at len={len}, workers={workers}");
                 got.free();

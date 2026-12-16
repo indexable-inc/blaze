@@ -7,7 +7,7 @@ use blaze_cas::plain::{Namespace, Settings, seal_segment};
 use blaze_ids::ContentId;
 use blaze_keyed::exec::RecordRef;
 use blaze_keyed::kind::Tag;
-use blaze_own::{BrandedAlloc, LinearGuard, Share as _, Vec, with_brand};
+use blaze_own::{BrandedAlloc, LinearGuard, Share as _, Vec};
 use blaze_profile::ProfileStore;
 use blaze_remote::store_bundle::{StoreBundleLimits, StoreBundleMeta, pack_store_bundle, parse_bundle_prefix};
 use bstd::fs::Durable;
@@ -140,15 +140,14 @@ fn different_apps_reuse_shared_code_records_over_real_http_ranges() {
     let clock = io.need_clock().expect("native clock");
     let mut transport = HttpStreamTransport::new(&clock, heap);
 
-    with_brand(|brand| {
-        let branded = BrandedAlloc::new(alloc, brand);
+    BrandedAlloc::scope(alloc, |branded| {
         let mut install = |command| {
             let url = std::format!("http://127.0.0.1:{port}/{command}.bzex01");
             let options = InstallOptions {
                 command, target: meta.target, pin_generation: false, directory: None,
             };
             install_bzex01_via_range_transport(
-                &cx, &home, &lent, &branded, options,
+                &cx, &home, &lent, branded, options,
                 |range| read_http_range(&mut transport, &url, range, alloc),
             ).expect("production range install")
         };
@@ -166,8 +165,8 @@ fn different_apps_reuse_shared_code_records_over_real_http_ranges() {
         home.read_all(&cx, &Path::new("profile.bzex01").expect("profile path"), &mut bytes)
             .expect("read both installed apps");
         let decoded = LinearGuard::new(
-            ProfileStore::decode_wire(&branded, bytes.as_slice()).expect("verify persisted BZEX01"),
-            |decoded| decoded.free(&branded),
+            ProfileStore::decode_wire(branded, bytes.as_slice()).expect("verify persisted BZEX01"),
+            |decoded| decoded.free(branded),
         );
         assert_eq!(
             super::profile_segment(&decoded.store, shared[0]),

@@ -29,7 +29,7 @@ use blaze_cap::{
     write_landlock_plan,
 };
 use blaze_own::fixed::FixedString;
-use blaze_own::{Alloc, BrandedAlloc, Erased, LinearGuard, with_brand};
+use blaze_own::{Alloc, BrandedAlloc, Erased, LinearGuard};
 use blaze_own::cap::Vec;
 use crate::guarded::guard;
 use blaze_text::{Put, Show, Writes};
@@ -260,9 +260,7 @@ pub(crate) fn parse_net_rule(raw: &str) -> Result<NetRule, PathError> {
         } else {
             return Err(PathError::InvalidHost);
         }
-    } else if let Some((h, p)) = rest.rsplit_once(':')
-        && !h.contains(':')
-    {
+    } else if let Some((h, p)) = rest.rsplit_once(':').filter(|(host, _)| !host.contains(':')) {
         (h, parse_port_range(p)?)
     } else {
         (rest, PortRange::any())
@@ -563,7 +561,7 @@ pub(crate) fn materialize_cap_launch_paths<'f>(
 ) -> Result<MaterializedCapPaths<'f>, CapSandboxError> {
     let inherited_bytes = match inherited_manifest_path {
         Some(p) if !p.is_empty() => Some(read_inherited_manifest(cx, fs, p, frame)?),
-        _ => None,
+        Some(_) | None => None,
     };
 
     let publish = |bundle: PreparedCapBundle<'_>| {
@@ -617,14 +615,13 @@ pub(crate) fn materialize_cap_launch_paths<'f>(
     };
     let erased = blaze_own::Erased::new(frame);
     let alloc = erased.handle();
-    with_brand(move |brand| {
-        let brand_alloc = BrandedAlloc::new(alloc, brand);
+    BrandedAlloc::scope(alloc, move |brand_alloc| {
         with_cap_bundle(
             run_kind,
             cli,
             inherited_bytes.as_ref().map(|b| b.as_slice()),
             has_native_ffi,
-            &brand_alloc,
+            brand_alloc,
             publish,
         )
     })
@@ -658,16 +655,15 @@ mod tests {
     #[test]
     fn remote_run_defaults_to_deny_all_and_local_workspace_denies_sensitive_paths() {
         let alloc = blaze_own::testing::heap().alloc();
-        with_brand(|brand| {
-            let ba = BrandedAlloc::new(alloc, brand);
+        BrandedAlloc::scope(alloc, |ba| {
 
             // Remote run: deny-all.
             let Ok(remote_raw) =
-                build_capability_policy(CapRunKind::RemoteRun, CapCliFlags::EMPTY, None, &ba)
+                build_capability_policy(CapRunKind::RemoteRun, CapCliFlags::EMPTY, None, ba)
             else {
                 panic!("remote policy build");
             };
-            let remote = LinearGuard::new(remote_raw, |p: CapabilityPolicy<'_>| p.free(&ba));
+            let remote = LinearGuard::new(remote_raw, |p: CapabilityPolicy<'_>| p.free(ba));
             assert!(!remote.allow_all);
             assert!(remote.allow_stdio);
             assert!(remote.evaluate_fs(FsAccess::Read, "/tmp/data.txt", CapPlant::None).is_err());
@@ -680,11 +676,11 @@ mod tests {
                 CapRunKind::LocalWorkspace { workspace_root: "/work/my-app" },
                 CapCliFlags::EMPTY,
                 None,
-                &ba,
+                ba,
             ) else {
                 panic!("local policy build");
             };
-            let local = LinearGuard::new(local_raw, |p: CapabilityPolicy<'_>| p.free(&ba));
+            let local = LinearGuard::new(local_raw, |p: CapabilityPolicy<'_>| p.free(ba));
             assert!(local.evaluate_fs(FsAccess::ReadWrite, "/work/my-app/src/main.rs", CapPlant::None).is_ok());
             assert!(local.evaluate_fs(FsAccess::Read, "/work/my-app/.env", CapPlant::None).is_err());
             assert!(local.evaluate_fs(FsAccess::Read, "/Users/dev/.ssh/id_ed25519", CapPlant::None).is_err());
@@ -698,8 +694,7 @@ mod tests {
     #[test]
     fn cli_allow_flags_and_allow_all_configure_rules_and_preserve_builtin_denies() {
         let alloc = blaze_own::testing::heap().alloc();
-        with_brand(|brand| {
-            let ba = BrandedAlloc::new(alloc, brand);
+        BrandedAlloc::scope(alloc, |ba| {
             let cli = CapCliFlags {
                 allow_read: &["/tmp/in,/var/in"],
                 allow_write: &["/tmp/out"],
@@ -709,11 +704,11 @@ mod tests {
                 allow_all: false,
             };
             let Ok(policy_raw) =
-                build_capability_policy(CapRunKind::RemoteRun, cli, None, &ba)
+                build_capability_policy(CapRunKind::RemoteRun, cli, None, ba)
             else {
                 panic!("cli policy build");
             };
-            let policy = LinearGuard::new(policy_raw, |p: CapabilityPolicy<'_>| p.free(&ba));
+            let policy = LinearGuard::new(policy_raw, |p: CapabilityPolicy<'_>| p.free(ba));
 
             assert!(policy.evaluate_fs(FsAccess::Read, "/tmp/in/a.txt", CapPlant::None).is_ok());
             assert!(policy.evaluate_fs(FsAccess::Read, "/var/in/b.txt", CapPlant::None).is_ok());
@@ -736,11 +731,11 @@ mod tests {
             // `--allow-all` opts out cleanly.
             let allow_all_cli = CapCliFlags { allow_all: true, ..CapCliFlags::EMPTY };
             let Ok(all_raw) =
-                build_capability_policy(CapRunKind::RemoteRun, allow_all_cli, None, &ba)
+                build_capability_policy(CapRunKind::RemoteRun, allow_all_cli, None, ba)
             else {
                 panic!("allow-all policy");
             };
-            let all = LinearGuard::new(all_raw, |p: CapabilityPolicy<'_>| p.free(&ba));
+            let all = LinearGuard::new(all_raw, |p: CapabilityPolicy<'_>| p.free(ba));
             assert!(all.allow_all);
             assert!(all.evaluate_fs(FsAccess::ReadWrite, "/tmp/anything", CapPlant::None).is_ok());
             assert!(all.evaluate_net(NetKind::Connect, "example.com", 443, CapPlant::None).is_ok());
@@ -751,8 +746,7 @@ mod tests {
     #[test]
     fn monotone_attenuation_and_blzcap_manifest_and_os_profile_synthesis() {
         let alloc = blaze_own::testing::heap().alloc();
-        with_brand(|brand| {
-            let ba = BrandedAlloc::new(alloc, brand);
+        BrandedAlloc::scope(alloc, |ba| {
 
             // Parent ceiling allows only reading `/work/app` and connecting to `api.github.com:443`.
             let parent_cli = CapCliFlags {
@@ -771,11 +765,11 @@ mod tests {
                     CapCliFlags { allow_all: true, ..CapCliFlags::EMPTY },
                     Some(parent.manifest_bytes),
                     true,
-                    &ba,
-                    |child| check_child(child, &ba),
+                    ba,
+                    |child| check_child(child, ba),
                 )
             };
-            if with_cap_bundle(CapRunKind::RemoteRun, parent_cli, None, false, &ba, check_parent).is_err() {
+            if with_cap_bundle(CapRunKind::RemoteRun, parent_cli, None, false, ba, check_parent).is_err() {
                 panic!("parent or child bundle");
             }
         });

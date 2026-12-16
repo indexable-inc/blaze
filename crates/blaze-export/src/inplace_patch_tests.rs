@@ -358,7 +358,7 @@ fn final_page_overlay_stops_at_the_code_limit() {
     let mut hashes = [None; 2];
     sign::hash_pages_with_overlay_par(
         &payload, &[span], &replacement, &[0, 1], &mut hashes, &SequentialExportRunner,
-    );
+    ).unwrap();
     payload[4092..4108].copy_from_slice(&replacement);
     assert_eq!(hashes[0], Some(sign::page_digest(&payload[..4096])));
     assert_eq!(hashes[1], Some(sign::page_digest(&payload[4096..])));

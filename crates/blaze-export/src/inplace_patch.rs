@@ -370,7 +370,10 @@ pub fn plan_inplace_patch_par<'a, R: ExportRunner>(
     image: &[u8], dir: &SlotDirectory<'_>, edits: &[PatchEdit<'_>], alloc: Alloc<'a>, runner: &R,
 ) -> Result<InPlacePatchOps<'a>, RelinkRequired> {
     let result = with alloc = alloc { plan(image, dir.table, edits, PlacementPolicy::FixedSlots, runner) };
-    result.map(|plan| plan.ops).map_err(|failure| failure.fixed)
+    result.map(|plan| plan.ops).map_err(|failure| match failure {
+        PlanError::Refused(reason) => reason.fixed,
+        PlanError::Export(error) => RelinkRequired::PatchWrite(error),
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -397,6 +400,30 @@ impl From<Refusal> for Failure {
 impl Failure {
     fn relocation(symbol: Symbol, fixed: RelinkRequired) -> Self {
         Self { legacy: Refusal::RelocLayoutChanged { symbol }, fixed }
+    }
+}
+
+// A worker failure aborts the export. Only a layout refusal permits a full relink.
+enum PlanError {
+    Refused(Failure),
+    Export(ExportError),
+}
+
+impl From<Refusal> for PlanError {
+    fn from(reason: Refusal) -> Self {
+        Self::Refused(reason.into())
+    }
+}
+
+impl From<Failure> for PlanError {
+    fn from(reason: Failure) -> Self {
+        Self::Refused(reason)
+    }
+}
+
+impl From<ExportError> for PlanError {
+    fn from(error: ExportError) -> Self {
+        Self::Export(error)
     }
 }
 
@@ -504,7 +531,8 @@ fn legacy_plan<'a, R: ExportRunner>(
             updated_slots: plan.updated.ok_or(ExportError::IncompleteWorker { what: "incremental slots" })?,
             link_times: plan.link_times,
         }),
-        Err(reason) => RequiresFullLink(reason.legacy),
+        Err(PlanError::Refused(reason)) => RequiresFullLink(reason.legacy),
+        Err(PlanError::Export(error)) => return Err(error),
     })
 }
 
@@ -645,7 +673,7 @@ fn plan<'a, R: ExportRunner>(
     changed: &[PatchEdit<'_>],
     policy: PlacementPolicy,
     runner: &R,
-) -> Result<Planned<'a>, Failure> using alloc: Alloc<'a> {
+) -> Result<Planned<'a>, PlanError> using alloc: Alloc<'a> {
     let fixed = policy == PlacementPolicy::FixedSlots;
     let platform = previous.platform();
     let x86 = platform.is_x86_64();
@@ -679,7 +707,7 @@ fn plan<'a, R: ExportRunner>(
     edits.sort_unstable_by_key(|edit| edit.symbol);
     if let Some(pair) = edits.windows(2).find(|p| p[0].symbol == p[1].symbol) {
         let symbol = pair[0].symbol;
-        return Err(Failure::relocation(symbol, RelinkRequired::DuplicateEdit { symbol }));
+        return Err(Failure::relocation(symbol, RelinkRequired::DuplicateEdit { symbol }).into());
     }
     // Install incoming interior references before allocating any moves. An edit
     // earlier in symbol order must also see references added by later edits.
@@ -742,10 +770,10 @@ fn plan<'a, R: ExportRunner>(
         let len = record.code().len() as u64;
         if fixed {
             if record.is_x86_64() != x86 {
-                return Err(Failure::relocation(symbol, RelinkRequired::ArchitectureMismatch));
+                return Err(Failure::relocation(symbol, RelinkRequired::ArchitectureMismatch).into());
             }
             if (!x86 && len % 4 != 0) || old.at % (1u64 << record.code_align()) != 0 {
-                return Err(Failure::relocation(symbol, RelinkRequired::UnalignedCode { symbol, len }));
+                return Err(Failure::relocation(symbol, RelinkRequired::UnalignedCode { symbol, len }).into());
             }
             if len > old.slot_cap {
                 return Err(Refusal::SlotOverflow { symbol, need: len, have: old.slot_cap }.into());
@@ -776,7 +804,7 @@ fn plan<'a, R: ExportRunner>(
             return Err(Refusal::FoldedSlotShared { symbol }.into());
         }
         if updated.as_ref().map_or(meta, |table| table.slot_meta(idx)).is_some_and(|m| m.has_interior_incoming) {
-            return Err(Failure::relocation(symbol, RelinkRequired::InteriorReference { symbol }));
+            return Err(Failure::relocation(symbol, RelinkRequired::InteriorReference { symbol }).into());
         }
         if record.position_slots() != 0 {
             return Err(Refusal::UnresolvedPosition { symbol }.into());
@@ -837,7 +865,7 @@ fn plan<'a, R: ExportRunner>(
         table.replace_free_holes(holes.iter().map(|row| row.1).filter(|hole| hole.cap != 0));
     }
     if u32::try_from(reloc_total).is_err() {
-        return Err(Failure { legacy: Refusal::ImageMismatch, fixed: RelinkRequired::IncompleteDirectory });
+        return Err(Failure { legacy: Refusal::ImageMismatch, fixed: RelinkRequired::IncompleteDirectory }.into());
     }
     // PC-relative relocations use the same address space for the site and every target.
     let base = if fixed { previous.image_base_vaddr() } else { 0 };
@@ -849,7 +877,7 @@ fn plan<'a, R: ExportRunner>(
     let reloc_started = runner.now_ns();
     let edits = edits.as_slice();
     let placements = placements.as_slice();
-    runner.map_splits_mut(batch.buffers_mut().1.as_mut_slice(), splits.as_slice(), results.as_mut_slice(), |i, out| {
+    runner.try_map_splits_mut(batch.buffers_mut().1.as_mut_slice(), splits.as_slice(), results.as_mut_slice(), |i, out| {
         let edit = edits[i];
         let (symbol, record) = (edit.symbol, edit.record);
         let (_, at, _) = placements[i];
@@ -882,10 +910,10 @@ fn plan<'a, R: ExportRunner>(
             })?;
         fill_traps(padding, x86);
         Ok::<_, Failure>(hash_fn_code(code))
-    });
+    }).map_err(|error| ExportError::Runner { what: "relocate patch functions", error })?;
     link_times.reloc_ns = runner.now_ns().saturating_sub(reloc_started);
     for ((&(idx, at, cap), edit), result) in placements.iter().zip(edits.iter()).zip(results.iter()) {
-        let digest = result.ok_or(Refusal::ImageMismatch)??;
+        let digest = result.ok_or(ExportError::IncompleteWorker { what: "relocate patch functions" })??;
         let record_digest = hash_raw_record(edit.record.bytes());
         let count = u32::try_from(edit.record.relocs())
             .map_err(|error| Refusal::Integer { what: "patch relocation count", error })?;
@@ -965,9 +993,11 @@ fn plan<'a, R: ExportRunner>(
             }
         }
         let mut digests = LinearGuard::new(Vec::<Option<[u8; sign::HASH]>>::from_elem(None, pages.len()), move |v| v.drop_with(alloc));
-        sign::hash_pages_with_overlay_par(&image[..limit], batch.spans(), batch.bytes(), &pages, &mut digests, runner);
+        sign::hash_pages_with_overlay_par(&image[..limit], batch.spans(), batch.bytes(), &pages, &mut digests, runner)?;
         for (&page, digest) in pages.iter().zip(digests.iter()) {
-            let hash = digest.ok_or(Refusal::ImageMismatch)?;
+            // The spans are already bounded and disjoint. A missing hash is
+            // incomplete worker output, not a reason to retry with a full link.
+            let hash = digest.ok_or(ExportError::IncompleteWorker { what: "hash patched code pages" })?;
             let offset = sig.hash_table_offset as usize + page * sign::HASH;
             append_span(batch, offset as u64, sign::HASH as u64, image.len(), alloc)?.copy_from_slice(&hash);
         }

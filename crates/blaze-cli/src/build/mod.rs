@@ -43,7 +43,7 @@ pub(crate) use walk_cache::build_program_shape;
 use core::fmt;
 
 use blaze_code::record::Symbol as CodeSymbol;
-use blaze_export::{ExportLinkTimes, Exported, Panic, Profile, RecordsProgramIn};
+use blaze_export::{ExportError, ExportLinkTimes, Exported, Panic, Profile, RecordsProgramIn, RunnerError, RunnerErrorKind};
 use blaze_ladder::body_ids::Scratch;
 use blaze_ladder::front2::program::lazy::{SharedLazyFrontHandle, SharedLazyFrontStats};
 use blaze_ladder::run::closure::SharedTyping;
@@ -57,6 +57,7 @@ use bstd::entry::Status;
 use bstd::fs::Fs;
 use bstd::mem::Frame;
 use bstd::out::Out;
+use bstd::task::{Task, TaskError, TaskWhy};
 
 use crate::body_types::{SyncPackDirs, TreesSeen};
 use crate::code_pool::{CodePool, DepBodyIrPool, DepBodyIrRecord, MAX_WORKERS};
@@ -613,6 +614,40 @@ struct ExportSummary<'f> {
     phase_telemetry: Option<crate::code_pool::PhaseSnapshot>,
 }
 
+pub(crate) fn runner_error(error: TaskError) -> RunnerError {
+    let kind = match error.why {
+        TaskWhy::Failed(_) => RunnerErrorKind::Failed,
+        TaskWhy::Panicked(_) => RunnerErrorKind::Panicked,
+        TaskWhy::OutOfMemory(_) => RunnerErrorKind::OutOfMemory,
+        TaskWhy::Unended { .. } => RunnerErrorKind::Unended,
+    };
+    RunnerError { scope: error.scope, task: error.task, kind }
+}
+
+/// Eager `and` drains every handle while retaining the first failure. The caller
+/// must join the owning scope before propagating this result.
+pub(crate) fn join_export_workers(
+    cx: &Cx,
+    handles: Vec<Task<'_, ()>, SharedAlloc<'static>>,
+) -> Result<(), TaskError> {
+    let mut joined = Ok(());
+    for handle in handles {
+        joined = joined.and(handle.join(cx));
+    }
+    joined
+}
+
+fn export_task_result<T>(
+    joined: Result<T, TaskError>,
+    settled: Result<(), TaskError>,
+    what: &'static str,
+    heap: &'static blaze_own::Heap,
+) -> Result<T, CliError> {
+    joined.and_then(|value| settled.map(|()| value)).map_err(|why| {
+        box_err(ExportCliError::Export(ExportError::Runner { what, error: runner_error(why) }), heap)
+    })
+}
+
 /// Independent front-phase disk I/O prefetched concurrently with `map_all` / `export_native_for` /
 /// `body_ids` in `export_program` (`Max`, never `Sum`, Rule 100): single-pass `[profile.release]`
 /// manifest parse plus optional external `--pgo-profile` file read.
@@ -1033,18 +1068,17 @@ fn export_program_core<'f>(
             Ok((at, owner, found, native_export))
         })();
         let prefetch = match prefetch_handle {
-            Some(handle) => match handle.join(cx) {
-                Ok(p) => p,
-                Err(_) => prefetch_export_startup(cx, root, root_manifest, fs, pgo_profile, heap, frame),
-            },
-            None => prefetch_export_startup(cx, root, root_manifest, fs, pgo_profile, heap, frame),
+            Some(handle) => handle.join(cx),
+            None => Ok(prefetch_export_startup(cx, root, root_manifest, fs, pgo_profile, heap, frame)),
         };
-        if let Some(scope) = scope {
-            let _ = scope.join(cx);
-        }
-        (front_res, prefetch)
+        let settled = match scope {
+            Some(scope) => scope.join(cx),
+            None => Ok(()),
+        };
+        (front_res, export_task_result(prefetch, settled, "release profile and PGO prefetch", heap))
     };
     let (at, owner, found, native_export) = front_res?;
+    let export_prefetch = export_prefetch?;
     watch.see(blaze_screen::Step::Began(blaze_screen::Stage::BodyIds));
     let list = found.list().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
     let ids_snap = standing.store.snapshot()?;
@@ -1660,11 +1694,9 @@ fn export_program_core<'f>(
                 lto_phase.lto_touched_keys.as_slice(),
                 heap,
             );
-            let io_res = match io_handle.join(cx) {
-                Ok(res) => res.map_err(|err| err.into_cli_error(heap)),
-                Err(_) => Err(OutputIoWorkerError::TaskStopped("export output write").into_cli_error(heap)),
-            };
-            let _ = scope.join(cx);
+            let joined = io_handle.join(cx);
+            let io_res = export_task_result(joined, scope.join(cx), "export output write", heap)
+                .and_then(|res| res.map_err(|err| err.into_cli_error(heap)));
             (ckpt_res, io_res)
         };
         drop(codes);

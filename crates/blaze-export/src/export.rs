@@ -2187,7 +2187,7 @@ pub fn export_records_par_macho_delta<'a, R: ExportRunner>(
     let slots_view = prev_slots.view();
     let prepared_slice = prepared.as_slice();
     if !prepared_slice.is_empty() {
-        runner.map_splits_mut(
+        runner.try_map_splits_mut(
             staging.as_mut_slice(),
             splits.as_slice(),
             reloc_results.as_mut_slice(),
@@ -2197,7 +2197,7 @@ pub fn export_records_par_macho_delta<'a, R: ExportRunner>(
                 };
                 relocate_delta_slot_bytes(slots_view, item.symbol, item.record, item.file_offset, dst)
             },
-        );
+        ).map_err(|error| ExportError::Runner { what: "delta relocation", error })?;
     }
 
     // Collect every actually-changed slot in deterministic file-offset order for `DeltaPlan`.
@@ -2206,7 +2206,7 @@ pub fn export_records_par_macho_delta<'a, R: ExportRunner>(
 
     for (part_idx, item) in prepared.iter().enumerate() {
         let Some(Some(res)) = reloc_results.get(part_idx) else {
-            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::RelocLayoutChanged { symbol: item.symbol }));
+            return Err(ExportError::IncompleteWorker { what: "delta relocation" });
         };
         let code_digest = match *res {
             Ok(d) => d,

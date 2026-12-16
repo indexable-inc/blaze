@@ -2147,14 +2147,16 @@ fn order_members<R: ExportRunner>(
     incremental: IncrementalLayoutConfig,
     is_x86_64: bool,
     runner: &R,
-) -> CapVec<u32> using alloc: Alloc<'_> {
+) -> Result<CapVec<u32>, ExportError> using alloc: Alloc<'_> {
     const CHUNK: usize = 256;
     let n = members.len();
-    let indices = FastIndices::build(members, &[], &[]);
+    let indices = LinearGuard::new(FastIndices::build(members, &[], &[]), move |v| {
+        with alloc = alloc { v.free(); }
+    });
     let lookup = indices.view();
-    let mut queue = CapVec::with_capacity(n);
-    let mut ranks = CapVec::from_elem(0usize, n);
-    let mut order = CapVec::with_capacity(n);
+    let mut queue = LinearGuard::new(CapVec::with_capacity(n), move |v| v.drop_with(alloc));
+    let mut ranks = LinearGuard::new(CapVec::from_elem(0usize, n), move |v| v.drop_with(alloc));
+    let mut order = LinearGuard::new(CapVec::with_capacity(n), move |v| v.drop_with(alloc));
     if let Some(profile) = profile {
         for &sym in profile.hot {
             if let Some(u) = lookup.member_of(sym).filter(|&u| ranks[u] == 0) {
@@ -2172,17 +2174,14 @@ fn order_members<R: ExportRunner>(
             for &u in queue.iter() {
                 order.push(to_u32(u));
             }
-            queue.free();
-            ranks.free();
-            indices.free();
-            return order;
+            return Ok(LinearGuard::dismiss(order));
         }
     }
 
     // Parallel count and fill over disjoint CSR ranges. Keep only the target
     // index here, since each range already identifies its caller.
-    let mut scan = CapVec::from_elem((0usize, Reach::Unseen), n);
-    runner.for_each_chunk_mut(scan.as_mut_slice(), CHUNK, |start, chunk| {
+    let mut scan = LinearGuard::new(CapVec::from_elem((0usize, Reach::Unseen), n), move |v| v.drop_with(alloc));
+    runner.try_for_each_chunk_mut(scan.as_mut_slice(), CHUNK, |start, chunk| {
         for (k, (count, state)) in chunk.iter_mut().enumerate() {
             let u = start + k;
             let m = &members[u];
@@ -2191,19 +2190,20 @@ fn order_members<R: ExportRunner>(
             }
             lookup.for_each_callee(members, u, |_| *count += 1);
         }
-    });
+    }).map_err(|error| ExportError::Runner { what: "callee counts", error })?;
     let mut counts = CapVec::with_capacity(n);
-    let mut reach = CapVec::with_capacity(n);
+    let mut reach = LinearGuard::new(CapVec::with_capacity(n), move |v| v.drop_with(alloc));
     for &(count, state) in scan.iter() {
         counts.push(count);
         reach.push(state);
     }
-    scan.free();
-    let mut offsets = CapVec::from_elem(0usize, n + 1);
+    LinearGuard::dismiss(scan).free();
+    let mut offsets = LinearGuard::new(CapVec::from_elem(0usize, n + 1), move |v| v.drop_with(alloc));
     let total = parallel_prefix_sum_usize(&counts, &mut offsets, runner);
     counts.free();
+    let total = total?;
     offsets[n] = total;
-    let mut callees = CapVec::from_elem(0u32, total);
+    let mut callees = LinearGuard::new(CapVec::from_elem(0u32, total), move |v| v.drop_with(alloc));
     if total != 0 {
         let parts = n.div_ceil(CHUNK);
         let mut splits = CapVec::with_capacity(parts + 1);
@@ -2212,7 +2212,7 @@ fn order_members<R: ExportRunner>(
         }
         splits.push(total);
         let mut done = CapVec::<Option<()>>::from_elem(None, parts);
-        runner.map_splits_mut(callees.as_mut_slice(), &splits, &mut done, |part, slice| {
+        let filled = runner.try_map_splits_mut(callees.as_mut_slice(), &splits, &mut done, |part, slice| {
             let start = part * CHUNK;
             let mut cursor = 0;
             for u in start..(start + CHUNK).min(n) {
@@ -2222,8 +2222,13 @@ fn order_members<R: ExportRunner>(
                 });
             }
         });
+        let complete = done.iter().all(Option::is_some);
         done.free();
         splits.free();
+        filled.map_err(|error| ExportError::Runner { what: "callee ranges", error })?;
+        if !complete {
+            return Err(ExportError::IncompleteWorker { what: "callee ranges" });
+        }
     }
 
     let profiled = !queue.is_empty();
@@ -2271,7 +2276,7 @@ fn order_members<R: ExportRunner>(
             }
         }
     }
-    queue.free();
+    LinearGuard::dismiss(queue).free();
     let mut hot = CapVec::new();
     let mut warm = CapVec::new();
     let mut cold = CapVec::new();
@@ -2284,13 +2289,13 @@ fn order_members<R: ExportRunner>(
             Reach::Trap | Reach::Unseen => cold.push(raw),
         }
     }
-    reach.free();
+    LinearGuard::dismiss(reach).free();
     for tier in [hot.as_slice(), warm.as_slice()] {
         pack_tier_ext_tsp(tier, members, &offsets, &callees, &ranks, plan.page, incremental, &mut order);
     }
     warm.free();
     hot.free();
-    ranks.free();
+    LinearGuard::dismiss(ranks).free();
 
     // Stack order preserves the original cold affinity walk. Roots follow
     // hot/warm callers, then unreferenced symbols. Visit each body once.
@@ -2334,11 +2339,8 @@ fn order_members<R: ExportRunner>(
         }
         pending.free();
     }
-    indices.free();
     cold.free();
-    callees.free();
-    offsets.free();
-    order
+    Ok(LinearGuard::dismiss(order))
 }
 
 /// Lays the program out from unified `bzcode10` [`Member`]s. `members` holds every function
@@ -2896,12 +2898,12 @@ impl<'id> TextEmitPlan<'id> {
         let mut scratch = LinearGuard::new(
             alloc_zeroed(splits.last().copied().unwrap_or(0)), move |v| v.drop_with(alloc),
         );
-        let mut results = CapVec::with_capacity(parts.len());
+        let mut results = LinearGuard::new(CapVec::with_capacity(parts.len()), move |v| v.drop_with(alloc));
         for _ in parts.iter() {
             results.push(None);
         }
         let ranges = parts.as_slice();
-        runner.map_splits_mut(scratch.as_mut_slice(), splits.as_slice(), results.as_mut_slice(), |part, slab| {
+        runner.try_map_splits_mut(scratch.as_mut_slice(), splits.as_slice(), results.as_mut_slice(), |part, slab| {
             let mut base = 0;
             let mut filled = 0;
             for &(index, at) in &functions[ranges[part].clone()] {
@@ -2926,11 +2928,11 @@ impl<'id> TextEmitPlan<'id> {
                     .map_err(EmitError::Storage)?;
             }
             Ok::<(), EmitError<W::Error>>(())
-        });
+        }).map_err(|error| ExportError::Runner { what: "positioned text emission", error })?;
         let result = results.iter_mut().try_for_each(|result| {
             result.take().ok_or(ExportError::IncompleteWorker { what: "positioned text emission" })?
         });
-        results.free();
+        LinearGuard::dismiss(results).free();
         result?;
 
         for v in self.veneers.iter() {
@@ -3036,25 +3038,24 @@ impl<'id> TextEmitPlan<'id> {
         let splits_slice = splits.as_slice();
         let ranges_slice = part_fn_ranges.as_slice();
 
-        if let Some(fns_text_mut) = text.get_mut(..fns_text_len) {
-            runner.map_splits_mut(fns_text_mut, splits_slice, part_results.as_mut_slice(), |part_idx, slice| {
-                let Some(&base_rel) = splits_slice.get(part_idx) else {
-                    return Ok(());
-                };
-                let Some(&(fn_start, fn_end)) = ranges_slice.get(part_idx) else {
-                    return Ok(());
-                };
-                let Some(part_fns) = unique_slice.get(fn_start..fn_end) else {
-                    return Ok(());
-                };
+        let result = if let Some(fns_text_mut) = text.get_mut(..fns_text_len) {
+            runner.try_map_splits_mut(fns_text_mut, splits_slice, part_results.as_mut_slice(), |part_idx, slice| {
+                let missing = ExportError::IncompleteWorker { what: "contiguous text partition" };
+                let &base_rel = splits_slice.get(part_idx).ok_or(missing)?;
+                let &(fn_start, fn_end) = ranges_slice.get(part_idx).ok_or(missing)?;
+                let part_fns = unique_slice.get(fn_start..fn_end).ok_or(missing)?;
                 for &(i, rel_off) in part_fns {
                     self.emit_slot_with_got(members, i, rel_off - base_rel, got_overrides, slice)?;
                 }
                 Ok(())
-            });
-        }
-        let result = part_results.iter_mut().try_for_each(|result| {
-            result.take().ok_or(ExportError::IncompleteWorker { what: "contiguous text emission" })?
+            }).map_err(|error| ExportError::Runner { what: "contiguous text emission", error })
+        } else {
+            Err(ExportError::TooLarge { what: "function text output slice", len: usize_to_u64(fns_text_len) })
+        };
+        let result = result.and_then(|()| {
+            part_results.iter_mut().try_for_each(|result| {
+                result.take().ok_or(ExportError::IncompleteWorker { what: "contiguous text emission" })?
+            })
         });
         part_results.free();
         splits.free();
@@ -3098,9 +3099,9 @@ impl<'id> TextEmitPlan<'id> {
                 .map_err(|cause| ExportError::Integer { cause, what: "overflow arena end", len: end })?;
             let arena = &mut text[start..end];
             if arena.len() >= MIN_PAR_TEXT_BYTES {
-                runner.for_each_chunk_mut(arena, 16 << 10, |start, chunk| {
+                runner.try_for_each_chunk_mut(arena, 16 << 10, |start, chunk| {
                     fill_trap_chunk(chunk, start, is_x86_64);
-                });
+                }).map_err(|error| ExportError::Runner { what: "overflow arena trap fill", error })?;
             } else {
                 fill_traps(arena, is_x86_64);
             }
@@ -3427,7 +3428,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
         return Err(ExportError::NoEntry { symbol: entry });
     };
     let order = LinearGuard::new(
-        order_members(members, &by_symbol, entry_member, profile, plan, incremental, is_x86_64, runner),
+        order_members(members, &by_symbol, entry_member, profile, plan, incremental, is_x86_64, runner)?,
         move |v| v.drop_with(alloc),
     );
     times.order_ns = runner.now_ns().saturating_sub(t_order);
@@ -3460,7 +3461,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
         let icf_plan = icf::fold_records_fixed_point_par(
             members, order.as_slice(), by_symbol.as_slice(), data, by_target.as_slice(),
             data_dedup, init_plan.pinned_exports, is_x86_64, runner,
-        );
+        )?;
         icf_plan.param_groups.free();
         (icf_plan.rep, icf_plan.stats)
     };
@@ -3472,7 +3473,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
     let order_slice = order.as_slice();
     let rep_slice = rep.as_slice();
     let mut aligned_sizes = LinearGuard::new(CapVec::from_elem(0u64, n), move |v| v.drop_with(alloc));
-    runner.for_each_chunk_mut(aligned_sizes.as_mut_slice(), 256, |start, chunk| {
+    runner.try_for_each_chunk_mut(aligned_sizes.as_mut_slice(), 256, |start, chunk| {
         for (k, slot) in chunk.iter_mut().enumerate() {
             let pos = start + k;
             if rep_slice.get(pos).is_some_and(|&r| to_idx(r) == pos) {
@@ -3482,7 +3483,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
                 }
             }
         }
-    });
+    }).map_err(|error| ExportError::Runner { what: "aligned function sizes", error })?;
     let mut aligned_offsets = LinearGuard::new(CapVec::from_elem(0u64, n), move |v| v.drop_with(alloc));
     let first_at = plan.text_at.checked_next_multiple_of(CODE_ALIGN_BYTES)
         .filter(|&at| at <= IMAGE_LIMIT)
@@ -3502,7 +3503,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
         }
         cursor - first_at
     } else {
-        parallel_prefix_sum_u64(aligned_sizes.as_slice(), aligned_offsets.as_mut_slice(), runner)
+        parallel_prefix_sum_u64(aligned_sizes.as_slice(), aligned_offsets.as_mut_slice(), runner)?
     };
     LinearGuard::dismiss(aligned_sizes).free();
     if total_aligned > IMAGE_LIMIT.saturating_sub(first_at) {
@@ -3513,7 +3514,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
     // Parallel `pos_home` for every unique position, then parallel `Placed` for every position.
     let mut pos_home = LinearGuard::new(CapVec::from_elem(0u64, n), move |v| v.drop_with(alloc));
     let aligned_offsets_slice = aligned_offsets.as_slice();
-    runner.for_each_chunk_mut(pos_home.as_mut_slice(), 256, |start, chunk| {
+    runner.try_for_each_chunk_mut(pos_home.as_mut_slice(), 256, |start, chunk| {
         for (k, slot) in chunk.iter_mut().enumerate() {
             let pos = start + k;
             if rep_slice.get(pos).is_some_and(|&r| to_idx(r) == pos) {
@@ -3522,14 +3523,14 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
                 }
             }
         }
-    });
+    }).map_err(|error| ExportError::Runner { what: "function addresses", error })?;
     LinearGuard::dismiss(aligned_offsets).free();
     let pos_home_slice = pos_home.as_slice();
     let mut placed = LinearGuard::new(
         CapVec::from_elem(Placed { symbol: Symbol([0; 32]), at: 0, len: 0, tier: None, folded: false }, n),
         move |v| v.drop_with(alloc),
     );
-    runner.for_each_chunk_mut(placed.as_mut_slice(), 256, |start, chunk| {
+    runner.try_for_each_chunk_mut(placed.as_mut_slice(), 256, |start, chunk| {
         for (k, slot) in chunk.iter_mut().enumerate() {
             let pos = start + k;
             let Some(m) = order_slice.get(pos).and_then(|&i| members.get(to_idx(i))) else {
@@ -3544,7 +3545,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
             let len = usize_to_u64(m.record.code().len());
             *slot = Placed { symbol: m.symbol, at, len, tier: m.tier, folded };
         }
-    });
+    }).map_err(|error| ExportError::Runner { what: "function placement", error })?;
 
     let mut home = LinearGuard::new(CapVec::from_elem(0u64, n), move |v| v.drop_with(alloc));
     let mut unique_placed = LinearGuard::new(CapVec::with_capacity(n), move |v| v.drop_with(alloc));

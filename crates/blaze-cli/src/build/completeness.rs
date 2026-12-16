@@ -223,7 +223,10 @@ fn drain_records<'n>(
                 check_one_body(world, body, shared, alloc, &mut stats)
             });
             for one in reached.iter() {
-                report_verdicts(cx, err, one.listed, &one.got.0, &one.got.1, alloc, &mut stats)?;
+                let (types, borrows) = one.got.as_ref().map_err(|(key, why)| {
+                    ErrorText::format(format_args!("decoding shared typed body {key:?}: {why}"), alloc)
+                })?;
+                report_verdicts(cx, err, one.listed, types, borrows, alloc, &mut stats)?;
             }
         }
     }
@@ -236,17 +239,21 @@ fn check_one_body<'n>(
     shared: &SharedLazyFront,
     alloc: blaze_own::Alloc<'static>,
     stats: &mut Stats,
-) -> (blaze_ladder::front2::project::BodyVerdict<'static>, blaze_ladder::front2::borrows::BorrowVerdict<'static>) {
+) -> Result<
+    (blaze_ladder::front2::project::BodyVerdict<'static>, blaze_ladder::front2::borrows::BorrowVerdict<'static>),
+    (blaze_typeck::ItemKey, blaze_typeck::checked_record::CheckedRecordError),
+> {
     let key = world.body_key(body).filter(|&key| !is_local(key));
     let mut claim = None;
     if let Some(key) = key {
         match shared.claim_or_wait_typed(key, TYPED_SINGLEFLIGHT_WAIT) {
             SingleflightClaim::Hit(bytes) | SingleflightClaim::WaitedHit(bytes) => {
-                if let Ok(checked) = blaze_typeck::checked_record::decode(bytes.as_slice(), alloc)
-                    && let Some(pair) = world.check_borrows_from_checked(body, &checked, alloc)
-                {
+                let checked = blaze_typeck::checked_record::decode(bytes.as_slice(), alloc)
+                    .map_err(|why| (key, why))?;
+                // A valid record can still require fresh type-driven lowering.
+                if let Some(pair) = world.check_borrows_from_checked(body, &checked, alloc) {
                     stats.reused += 1;
-                    return pair;
+                    return Ok(pair);
                 }
             }
             SingleflightClaim::Claimed => {
@@ -257,14 +264,15 @@ fn check_one_body<'n>(
     }
     let pair = world.check_borrows(body, alloc);
     if let Some(claim) = claim {
-        if let Some(Ok(bytes)) = &pair.0.typed
-            && pair.0.is_clean() && pair.0.undecided.is_empty() && pair.1.is_clean()
-        {
-            stats.claimed_and_typed += 1;
-            let _ = shared.put_typed_bytes(claim.key, bytes.as_slice());
+        if pair.0.is_clean() && pair.0.undecided.is_empty() && pair.1.is_clean() {
+            if let Some(Ok(bytes)) = &pair.0.typed {
+                stats.claimed_and_typed += 1;
+                // A concurrent publisher may already have inserted this body.
+                let _first = shared.put_typed_bytes(claim.key, bytes.as_slice());
+            }
         }
     }
-    pair
+    Ok(pair)
 }
 
 fn emit_line(cx: &Cx, err: &Out, message: impl Show, alloc: blaze_own::Alloc<'static>) -> Result<(), ErrorText> {

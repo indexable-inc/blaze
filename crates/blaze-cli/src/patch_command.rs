@@ -44,7 +44,9 @@ pub(crate) fn command(
         crate::guarded::format_scratch(heap.alloc(), format_args!("{target_bin}.bzov"));
     let slots_path = flags.patch_slots.unwrap_or(default_slots.0.as_str());
     let overlay_out = flags.patch_overlay_out.unwrap_or(default_overlay.0.as_str());
-    if overlay_out == target_bin || overlay_out == slots_path {
+    // The output writer strips all leading "./" components before publication.
+    let overlay_path = overlay_out.trim_start_matches("./");
+    if overlay_path == target_bin.trim_start_matches("./") || overlay_path == slots_path.trim_start_matches("./") {
         return Err(CliError::Usage(
             "`--overlay-out` must not overwrite `<target-bin>` or its `.blaze-slots` sidecar",
         ));
@@ -124,11 +126,12 @@ pub(crate) fn command(
         own_group: false,
         parent_death: bstd::procs::ParentDeath::STRONGEST,
     };
+    // Acquire the guard before spawning so a refused guard cannot leave a child unowned.
+    let held = bstd::procs::ForegroundGuard::enter()
+        .map_err(|_| CliError::Text { what: "failed to enter foreground guard for patched child" })?;
     let bstd::procs::Started { mut child, pipes: _ } = spawner
         .start(cx, &spec)
         .map_err(|_| CliError::Text { what: "failed to launch target binary under BLAZE_OVERLAY" })?;
-    let held = bstd::procs::ForegroundGuard::enter()
-        .map_err(|_| CliError::Text { what: "failed to enter foreground guard for patched child" })?;
     let exit = loop {
         match child
             .wait(bstd::Deadline::NEVER)

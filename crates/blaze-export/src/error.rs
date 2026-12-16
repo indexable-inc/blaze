@@ -16,6 +16,41 @@ use crate::input::Platform;
 #[cfg(feature = "native")]
 use crate::native_merge::MergeError;
 
+/// Task failure independent of the host's threading runtime.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RunnerError {
+    pub scope: &'static str,
+    pub task: &'static str,
+    pub kind: RunnerErrorKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RunnerErrorKind {
+    Failed,
+    Panicked,
+    OutOfMemory,
+    Unended,
+    Cancelled,
+}
+
+impl fmt::Display for RunnerErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Failed => "failed",
+            Self::Panicked => "panicked",
+            Self::OutOfMemory => "ran out of memory",
+            Self::Unended => "did not end",
+            Self::Cancelled => "was cancelled",
+        })
+    }
+}
+
+impl fmt::Display for RunnerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "task {} in scope {} {}", self.task, self.scope, self.kind)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExportError {
     Integer { what: &'static str, len: u64, cause: core::num::TryFromIntError },
@@ -101,6 +136,7 @@ pub enum ExportError {
     /// A second pass wrote `what` at `written` bytes where its first pass measured `measured`:
     /// a bug in the writer, refused in every build (never a debug assertion).
     Remeasured { what: &'static str, measured: u64, written: u64 },
+    Runner { what: &'static str, error: RunnerError },
     /// The parallel runner returned before reporting every result.
     IncompleteWorker { what: &'static str },
     /// The image grew past what one of its encodings can say (`what`).
@@ -382,6 +418,7 @@ impl fmt::Display for ExportError {
                 f,
                 "export: the unwind tables need {need} bytes after the code and the layout kept {room} (a bug in blaze-export eh_out.rs `eh_room`)"
             ),
+            ExportError::Runner { what, error } => write!(f, "{what}: {error}"),
             ExportError::IncompleteWorker { what } => write!(f, "parallel worker did not finish {what}"),
             ExportError::Remeasured { what, measured, written } => write!(
                 f,

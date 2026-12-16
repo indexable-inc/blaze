@@ -901,7 +901,7 @@ fn dst_icf_fixed_point_param_merge_and_rodata_dedup() {
             let plan = LinearGuard::new(
                 icf::fold_records_fixed_point_par(
                     &members, &order, &by_symbol, &data, &by_target, Some(&dedup), &[], false, &runner,
-                ),
+                ).unwrap(),
                 move |v| with alloc = alloc { v.free() },
             );
             assert_eq!(icf::verify_icf_soundness(
@@ -925,7 +925,7 @@ fn dst_icf_fixed_point_param_merge_and_rodata_dedup() {
                 icf::fold_records_fixed_point_par(
                     &members, &order, &by_symbol, &data, &by_target, Some(&pinned_dedup),
                     &[sym("leaf_b")], false, &runner,
-                ),
+                ).unwrap(),
                 move |v| with alloc = alloc { v.free() },
             );
             assert_eq!(pinned_plan.rep[2], 2);
@@ -935,7 +935,7 @@ fn dst_icf_fixed_point_param_merge_and_rodata_dedup() {
             let recursive_only = LinearGuard::new(
                 icf::fold_records_fixed_point_par(
                     &members, &[5, 6], &by_symbol, &[], &[], None, &[], false, &SequentialExportRunner,
-                ),
+                ).unwrap(),
                 move |v| with alloc = alloc { v.free() },
             );
             assert_eq!(recursive_only.rep.as_slice(), &[0, 0]);
@@ -1009,7 +1009,7 @@ fn the_oracle_catches_merge_non_identical_icf() {
             let fold = || LinearGuard::new(
                 icf::fold_records_fixed_point_par(
                     &members, &order, &by_symbol, &[], &[], None, &[], false, &SequentialExportRunner,
-                ),
+                ).unwrap(),
                 move |v| with alloc = alloc { v.free() },
             );
             let verify = |plan: &icf::IcfPlan| {

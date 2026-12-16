@@ -5,6 +5,7 @@ use blaze_code::record::{OWN_CODE, OWN_RELRO, Space, Symbol, Target};
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec as CapVec};
 use blaze_tier::record::RecordView;
 
+use crate::error::ExportError;
 use crate::input::{Data, DataPlace};
 use crate::layout::{Member, reloc_kind_tag};
 use crate::par::{ExportRunner, usize_to_u64};
@@ -419,14 +420,15 @@ fn hash_positions(
     runner: &impl ExportRunner,
     entries: &mut [Entry],
     hash: impl Fn(u32) -> Digest + Sync,
-) {
-    runner.for_each_chunk_mut(entries, 128, |start, chunk| {
+) -> Result<(), ExportError> {
+    runner.try_for_each_chunk_mut(entries, 128, |start, chunk| {
         for (k, entry) in chunk.iter_mut().enumerate() {
             let pos = index(start + k);
             *entry = Entry { hash: hash(pos), pos };
         }
-    });
+    }).map_err(|error| ExportError::Runner { what: "ICF hashing", error })?;
     entries.sort_unstable_by_key(|entry| (entry.hash, entry.pos));
+    Ok(())
 }
 
 fn partition(
@@ -894,7 +896,7 @@ pub(crate) fn fold_records_fixed_point_par<R: ExportRunner>(
     pinned_symbols: &[Symbol],
     is_x86_64: bool,
     runner: &R,
-) -> IcfPlan using alloc: Alloc<'_> {
+) -> Result<IcfPlan, ExportError> using alloc: Alloc<'_> {
     let records = Records { members, order, by_symbol, data, by_target, data_dedup };
     fold_records(&records, pinned_symbols, is_x86_64, runner, &mut RefinementWork::default())
 }
@@ -916,7 +918,7 @@ fn fold_records(
     is_x86_64: bool,
     runner: &impl ExportRunner,
     work: &mut RefinementWork,
-) -> IcfPlan using alloc: Alloc<'_> {
+) -> Result<IcfPlan, ExportError> using alloc: Alloc<'_> {
     let n = records.order.len();
     assert!(u32::try_from(n).is_ok(), "ICF order exceeds the u32 position space");
     let member_to_pos = LinearGuard::new(member_positions(records), move |v| v.drop_with(alloc));
@@ -934,7 +936,7 @@ fn fold_records(
             hash.bytes(&member.symbol.0);
         }
         hash
-    });
+    })?;
     let class_count = partition(structures.as_slice(), rep.as_mut_slice(), |a, b| {
         let a = records.member(a);
         let b = records.member(b);
@@ -962,7 +964,7 @@ fn fold_records(
                 records.resolve_target_norm(member, target, &class_of).mix(&mut hash);
             }
             hash
-        });
+        })?;
         let refined = partition(entries.as_slice(), next.as_mut_slice(), |a, b| {
             classes[idx(a)] == classes[idx(b)]
                 && records.same_targets_under_classes(
@@ -985,7 +987,7 @@ fn fold_records(
         records, structures.as_slice(), rep.as_slice(), &class_of, pinned_symbols,
         thunk_bytes, &mut stats,
     );
-    IcfPlan { rep: LinearGuard::dismiss(rep), param_groups, stats }
+    Ok(IcfPlan { rep: LinearGuard::dismiss(rep), param_groups, stats })
 }
 
 /// Checks representative links and independently compares each folded pair under the final map.
@@ -1097,7 +1099,7 @@ mod tests {
             };
             let mut work = RefinementWork::default();
             let plan = LinearGuard::new(
-                fold_records(&records, &[], false, &SequentialExportRunner, &mut work),
+                fold_records(&records, &[], false, &SequentialExportRunner, &mut work).unwrap(),
                 move |v| with alloc = alloc { v.free() },
             );
             assert_eq!(verify_icf_soundness(

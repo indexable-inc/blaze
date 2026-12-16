@@ -37,7 +37,7 @@ use blaze_hash::cap::{Map, OrderMap, OrderSet};
 use blaze_keyed::kind::ReservedTag;
 use blaze_own::fixed::FixedString;
 use blaze_own::cap::Vec;
-use blaze_own::{Brand, BrandedAlloc, DropWith, Erased, FixedVec, LinearGuard, with_brand};
+use blaze_own::{BrandedAlloc, DropWith, Erased, FixedVec, LinearGuard};
 
 use crate::guarded::{Scratch, guard};
 use blaze_text::Writes;
@@ -2210,28 +2210,14 @@ impl RemoteCasRef<'_> {
     }
 }
 
-fn free_remote_cas_session<'id>(
-    (session, heap, brand): (RemoteCasSession, &'static blaze_own::Heap, Brand<'id>),
-) {
-    let alloc = BrandedAlloc::new(heap.alloc(), brand);
-    session.free(&alloc);
+struct LiveRemoteCas<'s, 'id> {
+    alloc: &'s BrandedAlloc<'id, blaze_own::Alloc<'static>>,
+    inner: RefCell<&'s mut RemoteCasSession>,
 }
 
-type SessionGuard<'id> = LinearGuard<
-    (RemoteCasSession, &'static blaze_own::Heap, Brand<'id>),
-    fn((RemoteCasSession, &'static blaze_own::Heap, Brand<'id>)),
->;
-
-struct LiveRemoteCas<'id> {
-    heap: &'static blaze_own::Heap,
-    brand: Brand<'id>,
-    inner: RefCell<SessionGuard<'id>>,
-}
-
-impl<'id> RemoteCasOps for LiveRemoteCas<'id> {
+impl RemoteCasOps for LiveRemoteCas<'_, '_> {
     fn join_ribbon(&self, now_ms: u64) -> Result<(), CliError> {
-        let alloc = BrandedAlloc::new(self.heap.alloc(), self.brand);
-        self.inner.borrow_mut().0.ensure_ribbon_joined(now_ms, &alloc)
+        self.inner.borrow_mut().ensure_ribbon_joined(now_ms, self.alloc)
             .map_err(|error| to_cli_error(&error))
     }
 
@@ -2242,8 +2228,7 @@ impl<'id> RemoteCasOps for LiveRemoteCas<'id> {
         lent: &crate::store::CommandLent,
         frame: &bstd::mem::Frame,
     ) -> Result<(), CliError> {
-        let alloc = BrandedAlloc::new(self.heap.alloc(), self.brand);
-        self.inner.borrow_mut().0.before_plan(cx, fs, lent, frame, &alloc)
+        self.inner.borrow_mut().before_plan(cx, fs, lent, frame, self.alloc)
     }
 
     fn pull_miss(
@@ -2252,12 +2237,10 @@ impl<'id> RemoteCasOps for LiveRemoteCas<'id> {
         sink: &mut dyn DynCasSink,
         now_ms: u64,
     ) -> Result<bool, CliError> {
-        let alloc = BrandedAlloc::new(self.heap.alloc(), self.brand);
         let mut adapter = DynSinkAdapter(sink);
         self.inner
             .borrow_mut()
-            .0
-            .pull_miss(key, &mut adapter, now_ms, &alloc)
+            .pull_miss(key, &mut adapter, now_ms, self.alloc)
             .map_err(|err| to_cli_error(&err))
     }
 
@@ -2267,18 +2250,15 @@ impl<'id> RemoteCasOps for LiveRemoteCas<'id> {
         sink: &mut dyn DynCasSink,
         now_ms: u64,
     ) -> Result<u32, CliError> {
-        let alloc = BrandedAlloc::new(self.heap.alloc(), self.brand);
         let mut adapter = DynSinkAdapter(sink);
         self.inner
             .borrow_mut()
-            .0
-            .pull_misses(keys, &mut adapter, now_ms, &alloc)
+            .pull_misses(keys, &mut adapter, now_ms, self.alloc)
             .map_err(|err| to_cli_error(&err))
     }
 
     fn note_produced(&self, key: [u8; 32], byte_len: u64) {
-        let alloc = BrandedAlloc::new(self.heap.alloc(), self.brand);
-        self.inner.borrow_mut().0.note_produced(key, byte_len, &alloc);
+        self.inner.borrow_mut().note_produced(key, byte_len, self.alloc);
     }
 
     fn finish_green(
@@ -2288,17 +2268,9 @@ impl<'id> RemoteCasOps for LiveRemoteCas<'id> {
         lent: &crate::store::CommandLent,
         now_ms: u64,
     ) -> Result<(), CliError> {
-        let alloc = BrandedAlloc::new(self.heap.alloc(), self.brand);
         self.inner
             .borrow_mut()
-            .0
-            .finish_green(cx, home_dir, lent, now_ms, &alloc)
-    }
-}
-
-impl<'id> LiveRemoteCas<'id> {
-    fn as_ref(&self) -> RemoteCasRef<'_> {
-        RemoteCasRef(self)
+            .finish_green(cx, home_dir, lent, now_ms, self.alloc)
     }
 }
 
@@ -2347,8 +2319,7 @@ pub(crate) fn with_remote_cas_session<R>(
     };
     let seed_coords = SeedRepoCoords::from_env(env)?;
 
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(heap.alloc(), brand);
+    BrandedAlloc::scope(heap.alloc(), |alloc| {
         let session = RemoteCasSession::start(
             resolved.endpoint,
             resolved.bearer_token,
@@ -2359,13 +2330,12 @@ pub(crate) fn with_remote_cas_session<R>(
             seed_coords,
             offline,
             heap,
-            &alloc,
+            alloc,
         )
         .map_err(|err| to_cli_error(&err))?;
-        let guard: SessionGuard<'_> =
-            LinearGuard::new((session, heap, brand), free_remote_cas_session);
-        let live = LiveRemoteCas { heap, brand, inner: RefCell::new(guard) };
-        f(Some(live.as_ref()))
+        let mut guard = LinearGuard::new(session, |session| session.free(alloc));
+        let live = LiveRemoteCas { alloc, inner: RefCell::new(&mut *guard) };
+        f(Some(RemoteCasRef(&live)))
     })
 }
 
@@ -2672,12 +2642,11 @@ pub(crate) mod tests {
                     .map_err(|_| RemoteCasClientError::AllocFailure);
             }
 
-            with_brand(|brand| {
-                let codec = BrandedAlloc::new(alloc, brand);
+            BrandedAlloc::scope(alloc, |codec| {
                 let push_req = LinearGuard::new(
-                    decode_push_batch_req(req_body, MAX_BATCH_PAYLOAD_BYTES, &codec)
+                    decode_push_batch_req(req_body, MAX_BATCH_PAYLOAD_BYTES, codec)
                         .map_err(RemoteCasClientError::Cas)?,
-                    |d| d.free(&codec),
+                    |d| d.free(codec),
                 );
                 self.post_push_calls += 1;
                 let mut accepted = 0u32;
@@ -2723,10 +2692,9 @@ pub(crate) mod tests {
             let mut raw = Scratch::new();
             assert!(!must_ok(ribbon.collect_into(&mut raw), "offline ribbon collection"));
         }
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(heap.alloc(), brand);
+        BrandedAlloc::scope(heap.alloc(), |alloc| {
             let mut sink = InMemoryCasSink::new();
-            assert!(must_ok(seed.collect_and_ingest(&mut sink, &alloc), "offline seed collection").is_none());
+            assert!(must_ok(seed.collect_and_ingest(&mut sink, alloc), "offline seed collection").is_none());
         });
         #[cfg(not(feature = "fetch"))]
         {
@@ -2744,8 +2712,7 @@ pub(crate) mod tests {
     #[test]
     fn remote_cas_ribbon_1rtt_batch_pull_skips_local_and_ribbon_misses() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let endpoint = must_ok(
                 RemoteCasEndpoint::parse("https://pkg.ix.dev/orgs/acme"),
                 "org endpoint",
@@ -2774,11 +2741,11 @@ pub(crate) mod tests {
             sink.seed(local_rec);
 
             let mut client = LinearGuard::new(
-                must_ok(RemoteCasClient::start(endpoint, false, &alloc), "start client"),
-                |c| c.free(&alloc),
+                must_ok(RemoteCasClient::start(endpoint, false, alloc), "start client"),
+                |c| c.free(alloc),
             );
             let loaded = must_ok(
-                client.prefetch_boot_ribbon(&mut server, Some("Authorization: Bearer tok"), 0, &alloc),
+                client.prefetch_boot_ribbon(&mut server, Some("Authorization: Bearer tok"), 0, alloc),
                 "boot ribbon",
             );
             assert!(loaded);
@@ -2786,21 +2753,21 @@ pub(crate) mod tests {
 
             // Local hit -> 0 network.
             assert!(
-                must_ok(client.request_key(local_rec.key, ns, &sink, 1, &alloc), "local")
+                must_ok(client.request_key(local_rec.key, ns, &sink, 1, alloc), "local")
                     == DeltaKeyResolution::LocalHit
             );
             // Guaranteed Ribbon miss -> CompileLocallyNow immediately (0 ms network wait!).
             assert!(
-                must_ok(client.request_key(miss_rec.key, ns, &sink, 1, &alloc), "miss")
+                must_ok(client.request_key(miss_rec.key, ns, &sink, 1, alloc), "miss")
                     == DeltaKeyResolution::CompileLocallyNow
             );
             // Remote Ribbon hits -> coalesced into ONE 1-RTT BLZBAT01 POST!
             assert!(
-                must_ok(client.request_key(remote_a.key, ns, &sink, 1, &alloc), "hit a")
+                must_ok(client.request_key(remote_a.key, ns, &sink, 1, alloc), "hit a")
                     == DeltaKeyResolution::QueuedRemoteFetch
             );
             assert!(
-                must_ok(client.request_key(remote_b.key, ns, &sink, 1, &alloc), "hit b")
+                must_ok(client.request_key(remote_b.key, ns, &sink, 1, alloc), "hit b")
                     == DeltaKeyResolution::QueuedRemoteFetch
             );
 
@@ -2810,7 +2777,7 @@ pub(crate) mod tests {
                     &mut sink,
                     Some("Authorization: Bearer tok"),
                     10,
-                    &alloc,
+                    alloc,
                 ),
                 "1-rtt batch pull",
             );
@@ -2829,8 +2796,7 @@ pub(crate) mod tests {
     #[test]
     fn remote_cas_reconciles_catalog_in_one_rtt_then_batch_hydrates_singleflight_delta() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let endpoint = must_ok(
                 RemoteCasEndpoint::parse("https://pkg.ix.dev/orgs/acme"),
                 "org endpoint",
@@ -2853,20 +2819,20 @@ pub(crate) mod tests {
             let mut sink = InMemoryCasSink::new();
             sink.seed(local);
             let mut client = LinearGuard::new(
-                must_ok(RemoteCasClient::start(endpoint, false, &alloc), "start client"),
-                |c| c.free(&alloc),
+                must_ok(RemoteCasClient::start(endpoint, false, alloc), "start client"),
+                |c| c.free(alloc),
             );
             assert!(must_ok(
                 client.prefetch_boot_ribbon(
-                    &mut server, Some("Authorization: Bearer tok"), 0, &alloc,
+                    &mut server, Some("Authorization: Bearer tok"), 0, alloc,
                 ),
                 "boot Ribbon",
             ));
             assert!(must_ok(
-                client.request_key(remote_a.key, ns, &sink, 1, &alloc), "queue remote",
+                client.request_key(remote_a.key, ns, &sink, 1, alloc), "queue remote",
             ) == DeltaKeyResolution::QueuedRemoteFetch);
             assert!(must_ok(
-                client.request_key(remote_a.key, ns, &sink, 1, &alloc), "duplicate remote",
+                client.request_key(remote_a.key, ns, &sink, 1, alloc), "duplicate remote",
             ) == DeltaKeyResolution::CoalescedInFlight);
             assert_eq!(server.post_reconcile_calls, 0);
             assert_eq!(server.post_pull_calls, 0);
@@ -2880,7 +2846,7 @@ pub(crate) mod tests {
                     7,
                     64,
                     10,
-                    &alloc,
+                    alloc,
                 ),
                 "reconcile and hydrate catalog delta",
             );
@@ -2910,8 +2876,7 @@ pub(crate) mod tests {
     #[test]
     fn remote_cas_unsigned_public_and_tampered_private_and_ribbon_refused_before_store_put() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let rec = StoredBytes::new(9, 64);
 
             // 1. Unsigned PublicOss batch responses are refused even with honest payloads.
@@ -2930,18 +2895,18 @@ pub(crate) mod tests {
 
             let mut sink = InMemoryCasSink::new();
             let mut client = LinearGuard::new(
-                must_ok(RemoteCasClient::start(pub_ep, false, &alloc), "start"),
-                |c| c.free(&alloc),
+                must_ok(RemoteCasClient::start(pub_ep, false, alloc), "start"),
+                |c| c.free(alloc),
             );
-            assert!(must_ok(client.prefetch_boot_ribbon(&mut server, None, 0, &alloc), "ribbon"));
+            assert!(must_ok(client.prefetch_boot_ribbon(&mut server, None, 0, alloc), "ribbon"));
             assert!(
                 must_ok(
-                    client.request_key(rec.key, RecordNamespace::PublicOss, &sink, 1, &alloc),
+                    client.request_key(rec.key, RecordNamespace::PublicOss, &sink, 1, alloc),
                     "req",
                 ) == DeltaKeyResolution::QueuedRemoteFetch
             );
             let err = must_err(
-                client.flush_and_pull(&mut server, &mut sink, None, 10, &alloc),
+                client.flush_and_pull(&mut server, &mut sink, None, 10, alloc),
                 "unsigned public record MUST be refused",
             );
             assert!(matches!(
@@ -2955,21 +2920,21 @@ pub(crate) mod tests {
             server.tamper_key = Some(rec.key);
             let org_ep = must_ok(RemoteCasEndpoint::parse("https://pkg.ix.dev/orgs/acme"), "org ep");
             let mut org_client = LinearGuard::new(
-                must_ok(RemoteCasClient::start(org_ep, false, &alloc), "start org"),
-                |c| c.free(&alloc),
+                must_ok(RemoteCasClient::start(org_ep, false, alloc), "start org"),
+                |c| c.free(alloc),
             );
             assert!(must_ok(
                 org_client.prefetch_boot_ribbon(
                     &mut server,
                     Some("Authorization: Bearer tok"),
                     0,
-                    &alloc,
+                    alloc,
                 ),
                 "org ribbon",
             ));
             assert!(
                 must_ok(
-                    org_client.request_key(rec.key, org_ep.mode.namespace(), &sink, 1, &alloc),
+                    org_client.request_key(rec.key, org_ep.mode.namespace(), &sink, 1, alloc),
                     "org req",
                 ) == DeltaKeyResolution::QueuedRemoteFetch
             );
@@ -2979,7 +2944,7 @@ pub(crate) mod tests {
                     &mut sink,
                     Some("Authorization: Bearer tok"),
                     10,
-                    &alloc,
+                    alloc,
                 ),
                 "tampered private batch item MUST fail BLAKE3 verification",
             );
@@ -2999,11 +2964,11 @@ pub(crate) mod tests {
             let last = bad_ribbon.len() - 1;
             bad_ribbon.as_mut_slice()[last] ^= 0x01;
             let mut bad_client = LinearGuard::new(
-                must_ok(RemoteCasClient::start(pub_ep, false, &alloc), "start bad"),
-                |c| c.free(&alloc),
+                must_ok(RemoteCasClient::start(pub_ep, false, alloc), "start bad"),
+                |c| c.free(alloc),
             );
             let ribbon_err = must_err(
-                bad_client.on_boot_ribbon_bytes(Some(bad_ribbon.as_slice()), 0, &alloc),
+                bad_client.on_boot_ribbon_bytes(Some(bad_ribbon.as_slice()), 0, alloc),
                 "tampered BLZRIB01 trailer MUST fail",
             );
             assert!(matches!(
@@ -3017,8 +2982,7 @@ pub(crate) mod tests {
     #[test]
     fn remote_cas_delta_only_oidc_push_skips_ribbon_cached_digests() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let endpoint = must_ok(
                 RemoteCasEndpoint::parse("https://pkg.ix.dev/orgs/acme"),
                 "org endpoint",
@@ -3063,10 +3027,10 @@ pub(crate) mod tests {
             let mut server = MockCasServer::new(ribbon_wire.as_slice());
 
             let mut client = LinearGuard::new(
-                must_ok(RemoteCasClient::start(endpoint, false, &alloc), "start"),
-                |c| c.free(&alloc),
+                must_ok(RemoteCasClient::start(endpoint, false, alloc), "start"),
+                |c| c.free(alloc),
             );
-            must_ok(client.on_boot_ribbon_bytes(Some(ribbon_wire.as_slice()), 0, &alloc), "load ribbon");
+            must_ok(client.on_boot_ribbon_bytes(Some(ribbon_wire.as_slice()), 0, alloc), "load ribbon");
 
             for rec in cached.as_slice() {
                 let outcome = must_ok(
@@ -3074,7 +3038,7 @@ pub(crate) mod tests {
                         ProducedRecord { key: rec.key, namespace: ns, byte_len: 32 },
                         auth,
                         5,
-                        &alloc,
+                        alloc,
                     ),
                     "cached produced",
                 );
@@ -3090,7 +3054,7 @@ pub(crate) mod tests {
                     },
                     auth,
                     5,
-                    &alloc,
+                    alloc,
                 ),
                 "public blocked",
             );
@@ -3102,7 +3066,7 @@ pub(crate) mod tests {
                         ProducedRecord { key: rec.key, namespace: ns, byte_len: 48 },
                         auth,
                         5,
-                        &alloc,
+                        alloc,
                     ),
                     "delta produced",
                 );
@@ -3110,7 +3074,7 @@ pub(crate) mod tests {
             }
 
             let push = must_ok(
-                client.flush_and_push_deltas(&mut server, &sink, auth, &alloc),
+                client.flush_and_push_deltas(&mut server, &sink, auth, alloc),
                 "delta push",
             );
             assert_eq!(push.push_batches, 1);
@@ -3152,8 +3116,7 @@ pub(crate) mod tests {
     #[test]
     fn remote_cas_boot_seed_prefetch_verifies_and_ingests_branch_pack_and_refuses_tamper() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let endpoint = must_ok(
                 RemoteCasEndpoint::parse("https://pkg.ix.dev/orgs/acme"),
                 "org endpoint",
@@ -3197,7 +3160,7 @@ pub(crate) mod tests {
             let mut sink = InMemoryCasSink::new();
             sink.seed(r0);
             let summary = must_ok(
-                ingest_seed_pack(seed_wire.as_slice(), endpoint.mode.namespace(), &mut sink, &alloc),
+                ingest_seed_pack(seed_wire.as_slice(), endpoint.mode.namespace(), &mut sink, alloc),
                 "ingest seed pack",
             );
             assert_eq!(summary.skipped_existing, 1);
@@ -3228,7 +3191,7 @@ pub(crate) mod tests {
                     bad_wire.as_slice(),
                     endpoint.mode.namespace(),
                     &mut clean_sink,
-                    &alloc,
+                    alloc,
                 ),
                 "tampered seed pack MUST fail BLAKE3 verification",
             );
@@ -3288,8 +3251,7 @@ pub(crate) mod tests {
     #[test]
     fn remote_cas_org_private_ribbon_sends_authorization_and_public_omits_it() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let erased = Erased::new(alloc.alloc());
             let ribbon_wire = with alloc = erased.handle() {
                 LinearGuard::new(
@@ -3310,11 +3272,11 @@ pub(crate) mod tests {
             );
             let mut server = MockCasServer::new(ribbon_wire.as_slice());
             let mut org_client = LinearGuard::new(
-                must_ok(RemoteCasClient::start(org_ep, false, &alloc), "org client"),
-                |c| c.free(&alloc),
+                must_ok(RemoteCasClient::start(org_ep, false, alloc), "org client"),
+                |c| c.free(alloc),
             );
             assert!(must_ok(
-                org_client.prefetch_boot_ribbon(&mut server, Some(auth_hdr.as_str()), 0, &alloc),
+                org_client.prefetch_boot_ribbon(&mut server, Some(auth_hdr.as_str()), 0, alloc),
                 "org ribbon",
             ));
             assert_eq!(server.last_auth_seen.as_str(), auth_hdr.as_str());
@@ -3327,11 +3289,11 @@ pub(crate) mod tests {
             let pub_ep = must_ok(RemoteCasEndpoint::parse("https://cdn.pkg.ix.dev/pub/v1"), "pub ep");
             assert_eq!(ribbon_request_auth(&pub_ep, Some(auth_hdr.as_str())), None);
             let mut pub_client = LinearGuard::new(
-                must_ok(RemoteCasClient::start(pub_ep, false, &alloc), "pub client"),
-                |c| c.free(&alloc),
+                must_ok(RemoteCasClient::start(pub_ep, false, alloc), "pub client"),
+                |c| c.free(alloc),
             );
             assert!(must_ok(
-                pub_client.prefetch_boot_ribbon(&mut server, Some(auth_hdr.as_str()), 0, &alloc),
+                pub_client.prefetch_boot_ribbon(&mut server, Some(auth_hdr.as_str()), 0, alloc),
                 "pub ribbon",
             ));
             assert_eq!(server.last_auth_seen.as_str(), "");
@@ -3367,8 +3329,7 @@ pub(crate) mod tests {
     #[test]
     fn remote_cas_cross_worktree_sync_reconciles_exact_delta_and_rejects_tamper() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let endpoint = must_ok(
                 RemoteCasEndpoint::parse("https://pkg.ix.dev/orgs/acme"),
                 "peer namespace",
@@ -3397,7 +3358,7 @@ pub(crate) mod tests {
             sink.seed(common);
             sink.seed(shared);
             let summary = must_ok(
-                sync_peer_seed_pack(wire.as_slice(), namespace, &[common.key], &mut sink, &alloc),
+                sync_peer_seed_pack(wire.as_slice(), namespace, &[common.key], &mut sink, alloc),
                 "reconcile peer seed",
             );
             assert_eq!(summary.reconciled_deltas, 2);
@@ -3418,7 +3379,7 @@ pub(crate) mod tests {
             );
             let mut empty_sink = InMemoryCasSink::new();
             assert!(matches!(
-                sync_peer_seed_pack(tampered_wire.as_slice(), namespace, &[], &mut empty_sink, &alloc),
+                sync_peer_seed_pack(tampered_wire.as_slice(), namespace, &[], &mut empty_sink, alloc),
                 Err(RemoteCasClientError::PeerRecordRejected {
                     count: 1,
                     why: DeltaSyncError::RecordDigestMismatch,
@@ -3432,8 +3393,7 @@ pub(crate) mod tests {
     #[test]
     fn remote_cas_oidc_default_audience_encodes_url_and_seed_pack_round_trips() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             assert_eq!(DEFAULT_OIDC_AUDIENCE, "https://pkg.ix.dev");
 
             // 1. OIDC URL formatting checks `?` vs `&` and percent-encodes DEFAULT_OIDC_AUDIENCE.
@@ -3466,7 +3426,7 @@ pub(crate) mod tests {
                 request_token: "gh-req-tok",
             };
             let jwt = must_ok(
-                acquire_github_oidc_jwt_over(&mut server, creds, None, &alloc),
+                acquire_github_oidc_jwt_over(&mut server, creds, None, alloc),
                 "acquire oidc",
             );
             assert_eq!(jwt.as_str(), SAMPLE_JWT);
@@ -3500,8 +3460,8 @@ pub(crate) mod tests {
             let mut dst_sink = InMemoryCasSink::new();
             let ingested = must_ok(
                 must_ok(
-                    encode_branch_seed_pack(&src_sink, &keys.0, true, &alloc, |wire| {
-                        ingest_seed_pack(wire, RecordNamespace::PublicOss, &mut dst_sink, &alloc)
+                    encode_branch_seed_pack(&src_sink, &keys.0, true, alloc, |wire| {
+                        ingest_seed_pack(wire, RecordNamespace::PublicOss, &mut dst_sink, alloc)
                     }),
                     "encode branch seed",
                 ),

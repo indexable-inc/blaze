@@ -33,7 +33,7 @@ use blaze_lir::portable_pgo::{
 };
 use blaze_own::fixed::FixedString;
 use blaze_own::cap::CompactVec;
-use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, Vec, with_brand};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, Vec};
 use blaze_text::Writes as _;
 use bstd::Cx;
 use bstd::fs::{Content, Durable, Fs, FsError, FsKind, HomeError, HomeWhy};
@@ -83,7 +83,7 @@ impl<'a> WitnessSpecializationPlanner<'a> {
     ) -> Self {
         let mut selected = with alloc = alloc { Scratch::new() };
         let mut guard = PgoContextGuard::new(0, DEFAULT_GUARD_LAMBDA_MILLI);
-        if budget != 0 && let Some(profile) = profile {
+        if let Some(profile) = profile.filter(|_| budget != 0) {
             let mut candidates = with alloc = alloc {
                 let mut candidates = Scratch::new();
                 candidates.extend_from_iter(profile.contexts().filter(|&(_, weight)| weight >= threshold));
@@ -436,6 +436,18 @@ pub(crate) fn load_bpg2<'m, D: Driver>(
     ptr_key: &CasKey,
     alloc: Alloc<'_>,
 ) -> Result<Option<(CasKey, &'m [u8])>, PgoStoreError> {
+    let Some((rec_key, bytes)) = addressed_bpg2(lent, ptr_key)? else {
+        return Ok(None);
+    };
+    Bpg2Profile::decode_bytes(bytes, alloc).map_err(PgoStoreError::Bpg2)?.drop_with(alloc);
+    Ok(Some((rec_key, bytes)))
+}
+
+// The internal BPG2 checksum alone does not bind a valid sidecar to its CAS address.
+fn addressed_bpg2<'m, D: Driver>(
+    lent: &'m Lent<D, StoreAlloc>,
+    ptr_key: &CasKey,
+) -> Result<Option<(CasKey, &'m [u8])>, PgoStoreError> {
     let tag = ReservedTag::Drive.tag();
     let rec_key = match lent.pointed(tag, ptr_key) {
         Ok(Some(key)) => key,
@@ -445,7 +457,9 @@ pub(crate) fn load_bpg2<'m, D: Driver>(
     let Some(held) = lent.get(&rec_key).map_err(PgoStoreError::Store)? else {
         return Ok(None);
     };
-    Bpg2Profile::decode_bytes(held.bytes, alloc).map_err(PgoStoreError::Bpg2)?.drop_with(alloc);
+    if rec_key != CasKey(ContentId::of(BPG2_REC_DOMAIN, held.bytes)) {
+        return Err(PgoStoreError::Bpg2(Bpg2Error::BadDigest));
+    }
     Ok(Some((rec_key, held.bytes)))
 }
 
@@ -460,17 +474,11 @@ pub(crate) fn load_bpg2_profile<'a, D: Driver>(
     ptr_key: &CasKey,
     alloc: Alloc<'a>,
 ) -> Result<Option<(CasKey, LinearGuard<Bpg2Profile, impl FnOnce(Bpg2Profile) + 'a>)>, PgoStoreError> {
-    let tag = ReservedTag::Drive.tag();
-    let rec_key = match lent.pointed(tag, ptr_key) {
-        Ok(Some(key)) => key,
-        Ok(None) | Err(LentError::TargetGone { .. }) => return Ok(None),
-        Err(why) => return Err(PgoStoreError::Store(why)),
-    };
-    let Some(held) = lent.get(&rec_key).map_err(PgoStoreError::Store)? else {
+    let Some((rec_key, bytes)) = addressed_bpg2(lent, ptr_key)? else {
         return Ok(None);
     };
     let profile: LinearGuard<Bpg2Profile, _> = LinearGuard::new(
-        Bpg2Profile::decode_bytes(held.bytes, alloc).map_err(PgoStoreError::Bpg2)?,
+        Bpg2Profile::decode_bytes(bytes, alloc).map_err(PgoStoreError::Bpg2)?,
         move |profile: Bpg2Profile| profile.drop_with(alloc),
     );
     Ok(Some((rec_key, profile)))
@@ -928,12 +936,11 @@ pub(crate) fn project_blzpgo_body_weights<'a>(
     alloc: Alloc<'a>,
 ) -> Result<Scratch<'a, ([u8; 32], u64)>, PortablePgoError> {
     let verified = decode_blzpgo(blzpgo_bytes)?;
-    with_brand(|brand| {
-        let ba = BrandedAlloc::new(alloc, brand);
-        let pgo = LinearGuard::new(verified.to_portable(&ba)?, |p: PortablePgo<'_>| p.free(&ba));
+    BrandedAlloc::scope(alloc, |ba| {
+        let pgo = LinearGuard::new(verified.to_portable(ba)?, |p: PortablePgo<'_>| p.free(ba));
         let projected = LinearGuard::new(
-            project_weights(&pgo, bucket_weights, &ba)?,
-            |w: ProjectedPortableWeights<'_>| w.free(&ba),
+            project_weights(&pgo, bucket_weights, ba)?,
+            |w: ProjectedPortableWeights<'_>| w.free(ba),
         );
         let mut by_sym = guard(Map::with_hasher(BuildKeyHasher::default()), alloc);
         for row in projected.bodies() {
@@ -965,17 +972,16 @@ pub(crate) fn project_blzpgo_body_weights_stale<'a>(
     alloc: Alloc<'a>,
 ) -> Result<(Scratch<'a, ([u8; 32], u64)>, StaleMatchStats), PortablePgoError> {
     let verified = decode_blzpgo(blzpgo_bytes)?;
-    with_brand(|brand| {
-        let ba = BrandedAlloc::new(alloc, brand);
+    BrandedAlloc::scope(alloc, |ba| {
         let projected = LinearGuard::new(
-            project_verified_weights(&verified, bucket_weights, &ba)?,
-            |w: ProjectedPortableWeights<'_>| w.free(&ba),
+            project_verified_weights(&verified, bucket_weights, ba)?,
+            |w: ProjectedPortableWeights<'_>| w.free(ba),
         );
         let mut stats = StaleMatchStats::ZERO;
         let mut by_sym = guard(Map::with_hasher(BuildKeyHasher::default()), alloc);
         for &query in queries {
             if let Some(m) = projected.match_body(query, policy, &mut stats)
-                && m.decayed_weight >= PGO_WARMUP_MIN_WEIGHT
+                .filter(|m| m.decayed_weight >= PGO_WARMUP_MIN_WEIGHT)
             {
                 let sym = query.key.item_body_digest;
                 let prev = by_sym.0.get(&sym).copied().unwrap_or(0);
@@ -1019,11 +1025,10 @@ pub(crate) fn merge_bpg1_with_blzpgo<'a>(
     }
 
     let mut blzpgo_by_sym = guard(Map::with_hasher(BuildKeyHasher::default()), alloc);
-    with_brand(|brand| {
-        let ba = BrandedAlloc::new(alloc, brand);
+    BrandedAlloc::scope(alloc, |ba| {
         let projected = LinearGuard::new(
-            project_verified_weights(&verified, bucket_weights, &ba)?,
-            |w: ProjectedPortableWeights<'_>| w.free(&ba),
+            project_verified_weights(&verified, bucket_weights, ba)?,
+            |w: ProjectedPortableWeights<'_>| w.free(ba),
         );
         with alloc = alloc {
             for row in projected.bodies() {
@@ -1114,12 +1119,12 @@ pub(crate) fn load_external_blzpgo<'f>(
         let dir = fs
             .home(cx, grand_root, &leaf_rel)
             .map_err(|_: HomeError| err_msg("cannot open profile directory"))?;
-        dir.read_all(cx, &file_rel, &mut bytes)
+        dir.read_all_confined(cx, &file_rel, &mut bytes)
             .map_err(|_: FsError| err_msg("cannot read `.blzpgo` file"))?;
     } else {
         let rel = Path::new(raw_path).map_err(|_: BstdPathError| err_msg("invalid relative path"))?;
         fs.root()
-            .read_all(cx, &rel, &mut bytes)
+            .read_all_confined(cx, &rel, &mut bytes)
             .map_err(|_: FsError| err_msg("cannot read `.blzpgo` file"))?;
     };
     let verified = decode_blzpgo(bytes.as_slice())
@@ -1145,11 +1150,10 @@ pub(crate) fn load_home_blzpgo<'f>(
         Err(_) => return Err(PgoStoreError::Portable("cannot open home `.blaze/pgo` directory")),
     };
     let file_name = portable_pgo_file_name(program_shape);
-    let Ok(file_rel) = Path::new(file_name.as_str()) else {
-        return Ok(None);
-    };
+    let file_rel = Path::new(file_name.as_str())
+        .map_err(|_| PgoStoreError::Portable("invalid home pgo file path"))?;
     let mut bytes = Bytes::new_in(frame, "persisted home .blzpgo profile");
-    match dir.read_all(cx, &file_rel, &mut bytes) {
+    match dir.read_all_confined(cx, &file_rel, &mut bytes) {
         Ok(_) => Ok(Some(bytes)),
         Err(e) if matches!(e.kind, FsKind::NotFound) => Ok(None),
         Err(e) => Err(PgoStoreError::Fs(e)),
@@ -1488,8 +1492,7 @@ mod tests {
         let sym_b = [0xB2; 32];
         let cfg_shape = [0x07; 32];
 
-        with_brand(|brand| {
-            let ba = BrandedAlloc::new(alloc, brand);
+        BrandedAlloc::scope(alloc, |ba| {
 
             // Build a CI shard `.blzpgo` profile.
             let ci_obs = [
@@ -1504,10 +1507,10 @@ mod tests {
                     count: 300,
                 },
             ];
-            let Ok(ci_pgo_raw) = PortablePgo::from_observations(&ci_obs, &[], &[], &[], &ba) else {
+            let Ok(ci_pgo_raw) = PortablePgo::from_observations(&ci_obs, &[], &[], &[], ba) else {
                 panic!("ci portable pgo");
             };
-            let ci_pgo = LinearGuard::new(ci_pgo_raw, |p: PortablePgo<'_>| p.free(&ba));
+            let ci_pgo = LinearGuard::new(ci_pgo_raw, |p: PortablePgo<'_>| p.free(ba));
             let Ok(ci_bytes_raw) = (with alloc = alloc { encode_blzpgo(&ci_pgo) }) else {
                 panic!("encode ci blzpgo");
             };
@@ -1519,15 +1522,15 @@ mod tests {
                 &[sym_a],
                 cfg_shape,
                 0,
-                &ba,
+                ba,
             ) else {
                 panic!("build local portable pgo");
             };
-            let local_pgo = LinearGuard::new(local_raw, |p: PortablePgo<'_>| p.free(&ba));
+            let local_pgo = LinearGuard::new(local_raw, |p: PortablePgo<'_>| p.free(ba));
 
             // Lattice merge local + CI shard -> canonical `BLZPGO01` bytes.
             let Ok(merged1_raw) =
-                merge_portable_pgo_bytes(None, Some(ci_bytes.as_slice()), &local_pgo, &ba)
+                merge_portable_pgo_bytes(None, Some(ci_bytes.as_slice()), &local_pgo, ba)
             else {
                 panic!("merge 1");
             };
@@ -1538,7 +1541,7 @@ mod tests {
                 Some(merged1),
                 Some(ci_bytes.as_slice()),
                 &local_pgo,
-                &ba,
+                ba,
             ) else {
                 panic!("merge 2");
             };
@@ -1669,7 +1672,7 @@ mod tests {
         }
 
         // Corrupt BPG2 persisted directly in CAS MUST be refused loudly on load_bpg2 (Rule 3).
-        let corrupt_key = CasKey(ContentId::of("corrupt bpg2 test", bad_digest.as_slice()));
+        let corrupt_key = CasKey(ContentId::of(BPG2_REC_DOMAIN, bad_digest.as_slice()));
         let tag = ReservedTag::Drive.tag();
         must_ok!(lent.put(&corrupt_key, Namespace::LOCAL, tag, bad_digest.as_slice()), "put corrupt");
         must_ok!(lent.point(tag, &ptr, &corrupt_key), "point corrupt");
@@ -1678,6 +1681,11 @@ mod tests {
             Err(error) => panic!("loading corrupt BPG2 returned {error}"),
             Ok(_) => panic!("corrupt BPG2 was accepted from CAS"),
         }
+        let wrong_key = CasKey(ContentId::of("other bpg2 record", bytes1.as_slice()));
+        must_ok!(lent.put(&wrong_key, Namespace::LOCAL, tag, bytes1.as_slice()), "put misaddressed");
+        must_ok!(lent.point(tag, &ptr, &wrong_key), "point misaddressed");
+        assert!(matches!(load_bpg2(&lent, &ptr, alloc), Err(PgoStoreError::Bpg2(Bpg2Error::BadDigest))));
+        assert!(matches!(load_bpg2_profile(&lent, &ptr, alloc), Err(PgoStoreError::Bpg2(Bpg2Error::BadDigest))));
     }
 
     #[test]
@@ -1691,8 +1699,7 @@ mod tests {
         let shape_bar = [0x52; 32];
         let shape_bar_edited = [0x59; 32];
 
-        with_brand(|brand| {
-            let ba = BrandedAlloc::new(alloc, brand);
+        BrandedAlloc::scope(alloc, |ba| {
             let obs = [
                 BodyObservation {
                     key: portable_body_key(body_foo_old, shape_foo),
@@ -1705,10 +1712,10 @@ mod tests {
                     count: 600,
                 },
             ];
-            let Ok(pgo_raw) = PortablePgo::from_observations(&obs, &[], &[], &[], &ba) else {
+            let Ok(pgo_raw) = PortablePgo::from_observations(&obs, &[], &[], &[], ba) else {
                 panic!("pgo");
             };
-            let pgo = LinearGuard::new(pgo_raw, |p: PortablePgo<'_>| p.free(&ba));
+            let pgo = LinearGuard::new(pgo_raw, |p: PortablePgo<'_>| p.free(ba));
             let Ok(bytes_raw) = (with alloc = alloc { encode_blzpgo(&pgo) }) else {
                 panic!("encode");
             };

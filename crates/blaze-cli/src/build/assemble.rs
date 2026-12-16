@@ -314,17 +314,12 @@ pub(super) fn lpt_assemble_dispatch_order<'a>(
         order.push(idx);
     }
     order.sort_unstable_by(|&a, &b| {
-        let ia = inputs.get(a);
-        let ib = inputs.get(b);
-        match (ia, ib) {
-            (Some(la), Some(lb)) => lb
-                .payload
-                .byte_len()
-                .cmp(&la.payload.byte_len())
-                .then_with(|| la.symbol.0.cmp(&lb.symbol.0))
-                .then_with(|| a.cmp(&b)),
-            _ => a.cmp(&b),
-        }
+        let la = &inputs[a];
+        let lb = &inputs[b];
+        lb.payload.byte_len()
+            .cmp(&la.payload.byte_len())
+            .then_with(|| la.symbol.0.cmp(&lb.symbol.0))
+            .then_with(|| a.cmp(&b))
     });
     order
 }
@@ -371,6 +366,7 @@ pub(super) struct AssembledRow<'a> {
 #[derive(Debug)]
 pub(super) enum AssembleWorkerError {
     Frame,
+    Runner(blaze_export::RunnerError),
     Decode { symbol: [u8; 32], what: &'static str, shown: String<SharedAlloc<'static>> },
     Position { symbol: [u8; 32], shown: String<SharedAlloc<'static>> },
     Materialize { symbol: [u8; 32], shown: String<SharedAlloc<'static>> },
@@ -381,6 +377,10 @@ impl AssembleWorkerError {
     pub(super) fn into_cli_error(self, heap: &'static blaze_own::Heap) -> CliError {
         let err = match self {
             AssembleWorkerError::Frame => ExportCliError::Frame,
+            AssembleWorkerError::Runner(error) => ExportCliError::Export(blaze_export::ExportError::Runner {
+                what: "assemble export records",
+                error,
+            }),
             AssembleWorkerError::Decode { symbol, what, shown } => ExportCliError::Decode {
                 symbol,
                 what,
@@ -680,14 +680,9 @@ pub(super) fn assemble_one_row<'a, 'n>(
             blaze_ladder::symbols::tls_getter_symbol(),
             blaze_ladder::symbols::tls_desc_symbol(),
         ),
-        Some((_, AssembledRecord::Materialized(bytes), _)) => read_record(bytes.as_slice()).is_ok_and(|view| {
-            code_touches_tls(
-                &view,
-                blaze_ladder::symbols::tls_getter_symbol(),
-                blaze_ladder::symbols::tls_desc_symbol(),
-            )
-        }),
-        None => false,
+        // The merge reads the final copy, propagates decode errors and scans
+        // materialized records for TLS there.
+        Some((_, AssembledRecord::Materialized(_), _)) | None => false,
     };
     Ok(AssembledRow { func, datums, sym_name, touches_tls })
 }
@@ -701,7 +696,7 @@ pub(super) fn code_touches_tls(view: &RecordView<'_>, getter: CodeSymbol, descri
             Space::Tls => return true,
             Space::Func if t.symbol == getter => return true,
             Space::Static if t.symbol == descriptor => return true,
-            _ => {}
+            Space::Func | Space::Static | Space::Vtable | Space::Outside | Space::WeakOutside => {}
         }
     }
     false
@@ -984,13 +979,13 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
                     infra_err = Some(err);
                 }
             }
-            Err(_) => {
-                infra_err.get_or_insert(AssembleWorkerError::Worker("assemble worker task panicked or stopped"));
+            Err(error) => {
+                infra_err.get_or_insert(AssembleWorkerError::Runner(super::runner_error(error)));
             }
         }
     }
-    if scope.join(cx).is_err() {
-        infra_err.get_or_insert(AssembleWorkerError::Worker("assemble worker scope join failed"));
+    if let Err(error) = scope.join(cx) {
+        infra_err.get_or_insert(AssembleWorkerError::Runner(super::runner_error(error)));
     }
     if let Some(err) = infra_err {
         return Err(err.into_cli_error(heap));

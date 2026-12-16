@@ -8,7 +8,7 @@ use blaze_export::{
     BulkIoBackend, BulkSliceWriter, DeltaRefusal, ExportError, ExportLinkTimes, ExportRunner,
     Exported, FileStamp, InPlacePatchOps, IncrementalLayoutConfig, IncrementalPatchResult,
     MemSliceSink, MemSliceWriter, PatchBatch, PatchCommitState, PatchEdit, Platform, RecordView,
-    RecordsProgramIn, RelinkRequired, SequentialExportRunner, SliceOutputSink, SlotDirectory,
+    RecordsProgramIn, RelinkRequired, RunnerError, SequentialExportRunner, SliceOutputSink, SlotDirectory,
     SlotTable, SlotTableCodecError, plan_inplace_patch_par,
 };
 use blaze_own::{Alloc, SharedAlloc, String, Vec};
@@ -206,7 +206,17 @@ pub(super) struct CliExportRunner<'c> {
 }
 
 impl ExportRunner for CliExportRunner<'_> {
+    // The legacy methods cannot report failed joins. Keep them entirely inline.
     fn for_each_chunk_mut<T: Send, F>(&self, out: &mut [T], min_chunk: usize, f: F)
+    where
+        F: Fn(usize, &mut [T]) + Sync,
+    {
+        SequentialExportRunner.for_each_chunk_mut(out, min_chunk, f);
+    }
+
+    fn try_for_each_chunk_mut<T: Send, F>(
+        &self, out: &mut [T], min_chunk: usize, f: F,
+    ) -> Result<(), RunnerError>
     where
         F: Fn(usize, &mut [T]) + Sync,
     {
@@ -223,7 +233,7 @@ impl ExportRunner for CliExportRunner<'_> {
             if let (Some(prog), Some(label)) = (self.progress.as_ref(), phase_label) {
                 prog.maybe_emit(label, out.len(), out.len(), 1, true);
             }
-            return;
+            return Ok(());
         }
         let max_chunks = (out.len() / min_chunk).max(1);
         let num_chunks = active.min(max_chunks);
@@ -232,7 +242,7 @@ impl ExportRunner for CliExportRunner<'_> {
             if let (Some(prog), Some(label)) = (self.progress.as_ref(), phase_label) {
                 prog.maybe_emit(label, out.len(), out.len(), 1, true);
             }
-            return;
+            return Ok(());
         }
         let total_len = out.len();
         let done_items = core::sync::atomic::AtomicUsize::new(0);
@@ -266,13 +276,12 @@ impl ExportRunner for CliExportRunner<'_> {
             start = start.saturating_add(take);
             rest = tail;
         }
-        for handle in handles {
-            let _ = handle.join(self.cx);
-        }
-        let _ = scope.join(self.cx);
+        let joined = super::join_export_workers(self.cx, handles);
+        joined.and(scope.join(self.cx)).map_err(super::runner_error)?;
         if let (Some(prog), Some(label)) = (self.progress.as_ref(), phase_label) {
             prog.maybe_emit(label, total_len, total_len, num_chunks, true);
         }
+        Ok(())
     }
 
     fn map_splits_mut<T: Send, R: Send, F>(
@@ -282,6 +291,19 @@ impl ExportRunner for CliExportRunner<'_> {
         results: &mut [Option<R>],
         f: F,
     ) where
+        F: Fn(usize, &mut [T]) -> R + Sync,
+    {
+        SequentialExportRunner.map_splits_mut(buf, splits, results, f);
+    }
+
+    fn try_map_splits_mut<T: Send, R: Send, F>(
+        &self,
+        buf: &mut [T],
+        splits: &[usize],
+        results: &mut [Option<R>],
+        f: F,
+    ) -> Result<(), RunnerError>
+    where
         F: Fn(usize, &mut [T]) -> R + Sync,
     {
         let num_parts = splits.len().saturating_sub(1);
@@ -295,7 +317,7 @@ impl ExportRunner for CliExportRunner<'_> {
             if let (Some(prog), Some(label)) = (self.progress.as_ref(), phase_label) {
                 prog.maybe_emit(label, num_parts, num_parts, 1, true);
             }
-            return;
+            return Ok(());
         }
         let num_workers = active.min(num_parts);
         let done_parts = core::sync::atomic::AtomicUsize::new(0);
@@ -361,13 +383,12 @@ impl ExportRunner for CliExportRunner<'_> {
             rest_res = res_tail;
             w_start = w_end;
         }
-        for handle in handles {
-            let _ = handle.join(self.cx);
-        }
-        let _ = scope.join(self.cx);
+        let joined = super::join_export_workers(self.cx, handles);
+        joined.and(scope.join(self.cx)).map_err(super::runner_error)?;
         if let (Some(prog), Some(label)) = (self.progress.as_ref(), phase_label) {
             prog.maybe_emit(label, num_parts, num_parts, num_workers, true);
         }
+        Ok(())
     }
 
     fn now_ns(&self) -> u64 {
@@ -727,7 +748,7 @@ impl BulkSliceWriter for PosixNativeSliceWriter<'_> {
             let stripe = offset / LinuxSliceLane::SLOT_BYTES as u64;
             let index = (stripe % self.lanes.len() as u64) as usize;
             let mut slot = self.lanes[index].lock(self.cx)
-                .map_err(|_| OutputIoWorkerError::TaskStopped("export fixed write ring"))?;
+                .map_err(OutputIoWorkerError::WriteRingStopped)?;
             let lane = match &mut *slot {
                 Some(lane) => lane,
                 vacant => vacant.insert(LinuxSliceLane::new(self.fd.fd()).map_err(error)?),
@@ -920,7 +941,8 @@ pub(super) enum OutputIoWorkerError {
     SliceRange,
     #[cfg(windows)]
     WindowsExecutableIo { what: &'static str, error: std::io::Error },
-    TaskStopped(&'static str),
+    #[cfg(target_os = "linux")]
+    WriteRingStopped(bstd::Stopped),
 }
 
 impl OutputIoWorkerError {
@@ -964,10 +986,11 @@ impl OutputIoWorkerError {
                 what,
                 shown: super::error::ErrorText::format(format_args!("{error}"), heap.alloc()),
             },
-            OutputIoWorkerError::TaskStopped(what) => ExportCliError::Decode {
+            #[cfg(target_os = "linux")]
+            OutputIoWorkerError::WriteRingStopped(stopped) => ExportCliError::Decode {
                 symbol: [0; 32],
-                what,
-                shown: owned_str("export I/O worker task stopped", heap.alloc()),
+                what: "export fixed write ring",
+                shown: super::error::ErrorText::format(format_args!("{stopped}"), heap.alloc()),
             },
         };
         box_err(err, heap)
@@ -1302,11 +1325,9 @@ pub(super) fn try_incremental_patch_link<R: ExportRunner>(
             },
         );
         let digest = blaze_export::records_delta_inputs_digest(program_in, alloc);
-        let slot_res = match slot_handle.join(cx) {
-            Ok(res) => res.map_err(|e| e.into_cli_error(heap)),
-            Err(_) => Err(OutputIoWorkerError::TaskStopped("BLZSLT01 sidecar read").into_cli_error(heap)),
-        };
-        let _ = scope.join(cx);
+        let joined = slot_handle.join(cx);
+        let slot_res = super::export_task_result(joined, scope.join(cx), "BLZSLT01 sidecar read", heap)
+            .and_then(|res| res.map_err(|e| e.into_cli_error(heap)));
         (slot_res, digest)
     } else {
         let slot_res = read_slot_table_shared(cx, fs, slot_path, shared)
@@ -1430,6 +1451,7 @@ pub(super) fn try_incremental_patch_link<R: ExportRunner>(
                 }
             }
         }
+        Err(RelinkRequired::PatchWrite(error)) => return Err(box_err(ExportCliError::Export(error), heap)),
         Err(reason) => return Ok(relink(reason)),
     };
     if changed.is_empty() {
@@ -1788,7 +1810,8 @@ pub(super) fn emit_bzov01_overlay_for_program(
         )
     };
 
-    if overlay_out == target_bin || overlay_out == slots_path {
+    let overlay_path = overlay_out.trim_start_matches("./");
+    if overlay_path == target_bin.trim_start_matches("./") || overlay_path == slots_path.trim_start_matches("./") {
         return Err(CliError::Usage(
             "`--overlay-out` must not point to the target executable or its `.blaze-slots` sidecar",
         ));
@@ -1868,6 +1891,27 @@ pub(super) fn emit_bzov01_overlay_for_program(
             });
             if slot.at == slot.home_at {
                 need_activation.push(blaze_export::PatchEdit { symbol, record, abi_hash });
+            }
+        }
+    }
+
+    // Check existing aliases before GOT activation can replace the executable
+    // or its sidecar. Relative and absolute names can designate the same file.
+    ensure_output_parent_dir(cx, fs, overlay_out, heap)?;
+    let stamp = |name: &str| {
+        let (dir, path) = output_location(cx, fs, name, shared).map_err(|e| e.into_cli_error(heap))?;
+        dir.stat(cx, &path)
+            .map(|meta| meta.map(|m| m.stamp))
+            .map_err(|e| OutputIoWorkerError::ReadOutput(e).into_cli_error(heap))
+    };
+    if let Some(output) = stamp(overlay_out)? {
+        for protected in [target_bin, slots_path] {
+            if let Some(input) = stamp(protected)? {
+                if output.ino != 0 && output.ino == input.ino && output.dev == input.dev {
+                    return Err(CliError::Usage(
+                        "`--overlay-out` aliases the target executable or its `.blaze-slots` sidecar",
+                    ));
+                }
             }
         }
     }
@@ -2000,7 +2044,6 @@ pub(super) fn emit_bzov01_overlay_for_program(
     }
     .map_err(|err| decode_err("BZOV01 overlay encode", format_args!("{err}")))?;
     let overlay_bytes = blaze_ladder::Covariant::new(overlay_bytes, alloc);
-    ensure_output_parent_dir(cx, fs, overlay_out, heap)?;
     publish_slot_table(cx, fs, overlay_out, overlay_bytes.as_slice(), Durable::No, shared)
         .map_err(|e| e.into_cli_error(heap))?;
 

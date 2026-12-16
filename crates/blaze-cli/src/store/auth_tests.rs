@@ -10,7 +10,7 @@ use blaze_fetch::remote_cas::{
     decode_pull_batch_req, encode_pull_batch_resp,
 };
 use blaze_own::testing::{Counting, TestHeap, heap as test_heap};
-use blaze_own::{BrandedAlloc, DropWith, Erased, LinearGuard, with_brand};
+use blaze_own::{BrandedAlloc, DropWith, Erased, LinearGuard};
 use bstd::args::ArgList;
 use bstd::env::Vars;
 use bstd::io::{Io, Limits, NativeWorld, SimWorld};
@@ -326,8 +326,7 @@ fn logged_in_attaches_bearer_auth_on_ribbon_and_iblt_without_leaking_secret() {
     let payload: &'static [u8] = b"org-private-code-db-record-v1";
     let remote_key = blaze_ids::b3::hash(payload);
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    BrandedAlloc::scope(&counting, |alloc| {
         let erased = Erased::new(alloc.alloc());
         let ribbon_wire = with alloc = erased.handle() {
             let filter = must_ok(RibbonFilter::from_keys(&[remote_key]), "ribbon");
@@ -340,11 +339,11 @@ fn logged_in_attaches_bearer_auth_on_ribbon_and_iblt_without_leaking_secret() {
         let mut transport = RecordingAuthTransport::new(ribbon_wire, remote_key, payload);
         let mut sink = SingleRecordSink { stored: None };
         let mut client = LinearGuard::new(
-            must_ok(RemoteCasClient::start(resolved.endpoint, false, &alloc), "client start"),
-            |c| c.free(&alloc),
+            must_ok(RemoteCasClient::start(resolved.endpoint, false, alloc), "client start"),
+            |c| c.free(alloc),
         );
         assert!(must_ok(
-            client.prefetch_boot_ribbon(&mut transport, Some(auth_hdr.as_str()), 0, &alloc),
+            client.prefetch_boot_ribbon(&mut transport, Some(auth_hdr.as_str()), 0, alloc),
             "ribbon prefetch",
         ));
         let pulled = must_ok(
@@ -356,7 +355,7 @@ fn logged_in_attaches_bearer_auth_on_ribbon_and_iblt_without_leaking_secret() {
                 7,
                 64,
                 1,
-                &alloc,
+                alloc,
             ),
             "iblt reconcile",
         );

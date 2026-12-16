@@ -52,7 +52,7 @@ use blaze_fetch::stream_exec::{
 };
 use blaze_keyed::kind::ReservedTag;
 use blaze_own::fixed::FixedString;
-use blaze_own::{BrandedAlloc, DropWith, LinearGuard, with_brand};
+use blaze_own::{BrandedAlloc, DropWith, LinearGuard};
 use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
 use blaze_remote::store_bundle::{
@@ -2738,8 +2738,7 @@ pub(crate) fn emit_stream_bundle_to_dir(
 
     let erased = blaze_own::Erased::new(frame);
     let alloc = erased.handle();
-    let emitted = with_brand(move |brand| -> Result<EmittedStreamBundle, StreamDriverError> {
-        let ba = BrandedAlloc::new(alloc, brand);
+    let emitted = BrandedAlloc::scope(alloc, move |ba| -> Result<EmittedStreamBundle, StreamDriverError> {
 
         // Compute canonical remote-run `.blzcap` capability manifest digest (Rule 74).
         let cap_manifest_digest = crate::cap_sandbox::with_cap_bundle(
@@ -2747,7 +2746,7 @@ pub(crate) fn emit_stream_bundle_to_dir(
             crate::cap_sandbox::CapCliFlags::EMPTY,
             None,
             false,
-            &ba,
+            ba,
             |bundle| Ok(bundle.manifest_digest),
         )
         .map_err(|_| StreamDriverError::BundleIoFailed)?;
@@ -2819,14 +2818,14 @@ pub(crate) fn emit_stream_bundle_to_dir(
                     attestation_digest,
                     max_chunk_bytes: STREAM_CHUNK_SIZE,
                 },
-                &ba,
+                ba,
             )
             .map_err(StreamDriverError::Stream)?,
-            |b| b.free(&ba),
+            |b| b.free(ba),
         );
         let header = LinearGuard::new(
-            verify_stream_header(bundle.header_bytes(), true, &ba).map_err(StreamDriverError::Stream)?,
-            |h| h.free(&ba),
+            verify_stream_header(bundle.header_bytes(), true, ba).map_err(StreamDriverError::Stream)?,
+            |h| h.free(ba),
         );
         PgoSpinePlanner::verify_contiguous_offset_zero(&header).map_err(StreamDriverError::Stream)?;
 
@@ -2884,20 +2883,20 @@ pub(crate) fn emit_stream_bundle_to_dir(
         let mut existing_bytes = bstd::mem::Bytes::new_in(frame, "existing monorepo-index.bzmi");
         let raw_index = match out_dir.read_all(cx, &idx_path, &mut existing_bytes) {
             Ok(_) if !existing_bytes.as_slice().is_empty() => {
-                decode_monorepo_index(existing_bytes.as_slice(), &ba)?
+                decode_monorepo_index(existing_bytes.as_slice(), ba)?
             }
             Ok(_) => MonorepoIndex::new(),
             Err(err) if err.kind == FsKind::NotFound => MonorepoIndex::new(),
             Err(_) => return Err(StreamDriverError::BundleIoFailed),
         };
-        let mut index = LinearGuard::new(raw_index, |m| m.free(&ba));
+        let mut index = LinearGuard::new(raw_index, |m| m.free(ba));
 
         let mut header_url = FixedString::<MAX_URL_BYTES>::new();
         let _ = header_url.str("cas://").str(hdr_name.as_str());
         let bin_ref = bundle
             .binary_ref(header_url.as_str())
             .map_err(StreamDriverError::Stream)?;
-        match index.register(package, bin, target, bin_ref, &ba) {
+        match index.register(package, bin, target, bin_ref, ba) {
             Ok(()) | Err(StreamExecError::DuplicateMonorepoBinary) => {}
             Err(err) => return Err(StreamDriverError::Stream(err)),
         }
@@ -3372,9 +3371,8 @@ impl<D: Driver> Bzex01StreamingSession<'_, '_, D> {
         // own the remaining matching bytes so the lock and decoded registry
         // are released before any transport request or segment decode.
         if cached.is_none() && self.cold_profile.is_none() {
-            let hits = with_brand(|brand| {
-                let alloc = BrandedAlloc::new(heap, brand);
-                profile_cmd::with_profile(self.source.cx, self.source.profile_dir, &alloc, |profile| {
+            let hits = BrandedAlloc::scope(heap, |alloc| {
+                profile_cmd::with_profile(self.source.cx, self.source.profile_dir, alloc, |profile| {
                     let mut hits = BundlePages::new_in(heap);
                     for (i, candidate) in self.prefix.entries.iter().enumerate().skip(self.startup) {
                         if !self.complete[i]
@@ -3826,10 +3824,9 @@ fn execute_store_bundle<D: Driver>(
     let profile = profile_cmd::open_profile_dir(cx, &home).map_err(|error| error.into_cli(heap))?;
     let cwd = profile_cmd::profile_cwd(cx, env)?;
     let mut image_len = 0;
-    let (status, report) = with_brand(|brand| {
-        let alloc = BrandedAlloc::new(heap, brand);
+    let (status, report) = BrandedAlloc::scope(heap, |alloc| {
         run_bzex01_streaming_package(
-            cx, fs, cwd.as_str(), &profile, lent, source, signed_prefix, target, peers, transport, &alloc,
+            cx, fs, cwd.as_str(), &profile, lent, source, signed_prefix, target, peers, transport, alloc,
             |bytes, cold| {
                 image_len = u64::try_from(bytes.len()).map_err(|_| invalid_store_bundle())?;
                 let mut launch = |program: LaunchProgram<'_>| {
@@ -3971,8 +3968,7 @@ pub(crate) fn execute_verified_prebuilt<D: Driver>(
     let erased = blaze_own::Erased::new(frame);
     let alloc = erased.handle();
 
-    with_brand(|brand| {
-        let ba = BrandedAlloc::new(alloc, brand);
+    BrandedAlloc::scope(alloc, |ba| {
         let mut binary_bytes = with alloc = alloc { Scratch::new() };
         let (executable, report) = stream_and_verify_prebuilt_payload(
             artifact,
@@ -3981,7 +3977,7 @@ pub(crate) fn execute_verified_prebuilt<D: Driver>(
             transport,
             chunk_store,
             &mut binary_bytes,
-            &ba,
+            ba,
         ).map_err(|error| stream_error_to_cli(&error))?;
         if executable.is_empty() {
             return Err(stream_error_to_cli(&StreamDriverError::BundleEmptyArtifact));
@@ -4314,12 +4310,11 @@ mod tests {
         profile_cmd::cache_verified_bundle_segment(&lent, &prefix.entries[5], b"corrupt").expect("inject corruption");
         lent.commit().expect("commit fixture");
         let mut transport = HttpStreamTransport::new(&clock, heap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(heap.alloc(), brand);
+        BrandedAlloc::scope(heap.alloc(), |alloc| {
             let mut launched = false;
             let result = run_bzex01_streaming_package(
                 &cx, &fs, "/", &profile, &lent, &url, Some(&bundle.as_slice()[..start]),
-                SAMPLE_TARGET, &[], &mut transport, &alloc,
+                SAMPLE_TARGET, &[], &mut transport, alloc,
                 |image, session| {
                     launched = true;
                     assert_eq!(image, b"abcdef");
@@ -4347,11 +4342,10 @@ mod tests {
         // complete CAS hit must still launch, while corrupt cold bytes must
         // fail before the offline child can have any side effects.
         transport.offline = true;
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(heap.alloc(), brand);
+        BrandedAlloc::scope(heap.alloc(), |alloc| {
             let result = run_bzex01_streaming_package(
                 &cx, &fs, "/", &profile, &lent, &url, Some(&bundle.as_slice()[..start]),
-                SAMPLE_TARGET, &[], &mut transport, &alloc,
+                SAMPLE_TARGET, &[], &mut transport, alloc,
                 |_, _| -> Result<(), CliError> { panic!("corrupt offline bundle launched") },
             );
             bstd::test::assert_err(result);
@@ -4364,7 +4358,7 @@ mod tests {
             let length = usize::try_from(cached.dir_end).expect("cached directory length");
             let (_, report) = run_bzex01_streaming_package(
                 &cx, &fs, "/", &profile, &lent, &url, Some(&bundle.as_slice()[..length]),
-                SAMPLE_TARGET, &[], &mut transport, &alloc,
+                SAMPLE_TARGET, &[], &mut transport, alloc,
                 |image, _| {
                     assert_eq!(image, b"a");
                     Ok(())
@@ -4913,8 +4907,7 @@ mod tests {
     #[test]
     fn stream_exec_driver_launches_main_after_startup_spine_while_hot_and_cold_stream_in_background() {
         let counting = blaze_own::testing::Counting::new(blaze_own::testing::TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             // 8 slots packed into 8 x 64-byte chunks: 2 StartupSpine, 2 HotCore (.blzpgo), 4 ColdTail.
             let mut bufs = [TestSlotBytes::EMPTY; 8];
             for i in 0usize..8usize {
@@ -4944,11 +4937,11 @@ mod tests {
                         blaze_ids::b3::hash(b"cap-1"),
                         blaze_ids::b3::hash(b"att-1"),
                         64,
-                        &alloc,
+                        alloc,
                     ),
                     "pack",
                 ),
-                |b| b.free(&alloc),
+                |b| b.free(alloc),
             );
 
             let mut transport = InMemoryStreamTransport::new(bundle.payload_bytes());
@@ -4962,16 +4955,16 @@ mod tests {
                         PeerStats::default_origin_cdn(),
                         &[],
                         &mut store,
-                        &alloc,
+                        alloc,
                     ),
                     "start driver",
                 ),
-                |d| d.free(&alloc),
+                |d| d.free(alloc),
             );
 
             let mut now_us = 0u64;
             let ready = must_ok(
-                driver.pump_until_launch(&mut transport, &mut store, &mut now_us, &alloc),
+                driver.pump_until_launch(&mut transport, &mut store, &mut now_us, alloc),
                 "launch ready",
             );
             // LaunchMainNow fired IMMEDIATELY after ONLY the 2 StartupSpine chunks (128 of 512 B)!
@@ -4984,7 +4977,7 @@ mod tests {
             // Background streaming drains the remaining 6 HotCore + ColdTail chunks cleanly.
             let mut bg_steps = 0usize;
             while must_ok(
-                driver.step_background_chunk(&mut transport, &mut store, &mut now_us, &alloc),
+                driver.step_background_chunk(&mut transport, &mut store, &mut now_us, alloc),
                 "bg step",
             ) {
                 bg_steps += 1;
@@ -5000,8 +4993,7 @@ mod tests {
     #[test]
     fn stream_exec_driver_cold_slot_fault_preempts_with_priority_range_fetch_and_dedups() {
         let counting = blaze_own::testing::Counting::new(blaze_own::testing::TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             // 8 slots, 32 B each, packed 2 slots per 64 B chunk -> 4 chunks (chunk 3 holds slots 6 & 7).
             let mut bufs = [TestSlotBytes::EMPTY; 8];
             for i in 0usize..8usize {
@@ -5027,11 +5019,11 @@ mod tests {
                         blaze_ids::b3::hash(b"cap-2"),
                         blaze_ids::b3::hash(b"att-2"),
                         64,
-                        &alloc,
+                        alloc,
                     ),
                     "pack",
                 ),
-                |b| b.free(&alloc),
+                |b| b.free(alloc),
             );
             let mut transport = InMemoryStreamTransport::new(bundle.payload_bytes());
             let mut store = InMemoryChunkStore::new();
@@ -5044,21 +5036,21 @@ mod tests {
                         PeerStats::default_origin_cdn(),
                         &[],
                         &mut store,
-                        &alloc,
+                        alloc,
                     ),
                     "start",
                 ),
-                |d| d.free(&alloc),
+                |d| d.free(alloc),
             );
             let mut now_us = 0u64;
             let _ = must_ok(
-                driver.pump_until_launch(&mut transport, &mut store, &mut now_us, &alloc),
+                driver.pump_until_launch(&mut transport, &mut store, &mut now_us, alloc),
                 "launch",
             );
             let fetches_after_launch = transport.chunk_fetches;
 
             // Fault cold slot 6 -> PreemptAndPark (PriorityRangeFetch for chunk 3).
-            let r1 = must_ok(driver.begin_lazy_slot_fault(6, now_us, &alloc), "fault slot 6");
+            let r1 = must_ok(driver.begin_lazy_slot_fault(6, now_us, alloc), "fault slot 6");
             let FaultResolution::PreemptAndPark {
                 action: StreamAction::PriorityRangeFetch { chunk_id: 3, .. },
             } = r1
@@ -5067,12 +5059,12 @@ mod tests {
             };
 
             // Fault sibling cold slot 7 in the SAME chunk 3 -> deduplicated ParkedWaitingInFlight!
-            let r2 = must_ok(driver.begin_lazy_slot_fault(7, now_us, &alloc), "fault slot 7");
+            let r2 = must_ok(driver.begin_lazy_slot_fault(7, now_us, alloc), "fault slot 7");
             assert!(r2 == FaultResolution::ParkedWaitingInFlight { chunk_id: 3 });
 
             // Complete the single preemptive Range-GET -> wakes BOTH parked slots (6 and 7)!
             let woken = must_ok(
-                driver.complete_lazy_slot_preempt(3, &mut transport, &mut store, &mut now_us, &alloc),
+                driver.complete_lazy_slot_preempt(3, &mut transport, &mut store, &mut now_us, alloc),
                 "complete preempt",
             );
             assert_eq!(woken, 2);
@@ -5080,7 +5072,7 @@ mod tests {
 
             // Subsequent fault on slot 6 is AlreadyMapped with 0 network calls.
             let already = must_ok(
-                driver.handle_lazy_slot_fault(6, &mut transport, &mut store, &mut now_us, &alloc),
+                driver.handle_lazy_slot_fault(6, &mut transport, &mut store, &mut now_us, alloc),
                 "already mapped",
             );
             assert!(already.already_mapped);
@@ -5094,8 +5086,7 @@ mod tests {
     #[test]
     fn stream_exec_driver_second_run_is_zero_network_bytes_direct_mmap() {
         let counting = blaze_own::testing::Counting::new(blaze_own::testing::TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let mut bufs = [TestSlotBytes::EMPTY; 4];
             for i in 0usize..4usize {
                 bufs[i] = TestSlotBytes::make(13, u32::try_from(i).unwrap_or(0), 64);
@@ -5118,11 +5109,11 @@ mod tests {
                         blaze_ids::b3::hash(b"cap-3"),
                         blaze_ids::b3::hash(b"att-3"),
                         64,
-                        &alloc,
+                        alloc,
                     ),
                     "pack",
                 ),
-                |b| b.free(&alloc),
+                |b| b.free(alloc),
             );
 
             let mut transport = InMemoryStreamTransport::new(bundle.payload_bytes());
@@ -5140,18 +5131,18 @@ mod tests {
                             PeerStats::default_origin_cdn(),
                             &[],
                             &mut store,
-                            &alloc,
+                            alloc,
                         ),
                         "run1 start",
                     ),
-                    |d| d.free(&alloc),
+                    |d| d.free(alloc),
                 );
                 let _ = must_ok(
-                    drv1.pump_until_launch(&mut transport, &mut store, &mut now_us, &alloc),
+                    drv1.pump_until_launch(&mut transport, &mut store, &mut now_us, alloc),
                     "run1 launch",
                 );
                 while must_ok(
-                    drv1.step_background_chunk(&mut transport, &mut store, &mut now_us, &alloc),
+                    drv1.step_background_chunk(&mut transport, &mut store, &mut now_us, alloc),
                     "run1 bg",
                 ) {}
             }
@@ -5168,14 +5159,14 @@ mod tests {
                         PeerStats::default_origin_cdn(),
                         &[],
                         &mut store,
-                        &alloc,
+                        alloc,
                     ),
                     "run2 start",
                 ),
-                |d| d.free(&alloc),
+                |d| d.free(alloc),
             );
             let ready2 = must_ok(
-                drv2.pump_until_launch(&mut transport, &mut store, &mut now_us, &alloc),
+                drv2.pump_until_launch(&mut transport, &mut store, &mut now_us, alloc),
                 "run2 launch",
             );
             assert!(ready2.launch_mode == LaunchMode::DirectMmap);
@@ -5191,12 +5182,11 @@ mod tests {
     #[test]
     fn stream_exec_driver_ten_binary_monorepo_fetches_zero_sibling_bytes_and_reuses_shared_deps() {
         let counting = blaze_own::testing::Counting::new(blaze_own::testing::TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let shared_std = TestSlotBytes::make(99, 0, 64);
             let shared_bstd = TestSlotBytes::make(99, 1, 64);
 
-            let mut index = LinearGuard::new(MonorepoIndex::new(), |m| m.free(&alloc));
+            let mut index = LinearGuard::new(MonorepoIndex::new(), |m| m.free(alloc));
             let mut pkg_names = [FixedString::<32>::new(); 10];
             let mut bin_names = [FixedString::<32>::new(); 10];
             let mut hdr_urls = [FixedString::<96>::new(); 10];
@@ -5230,11 +5220,11 @@ mod tests {
                             blaze_ids::b3::hash(b"cap-mono"),
                             blaze_ids::b3::hash(b"att-mono"),
                             64,
-                            &alloc,
+                            alloc,
                         ),
                         "pack mono",
                     ),
-                    |x| x.free(&alloc),
+                    |x| x.free(alloc),
                 );
                 let bref = must_ok(b.binary_ref(hdr_urls[i].as_str()), "bref");
                 must_ok(
@@ -5243,7 +5233,7 @@ mod tests {
                         bin_names[i].as_str(),
                         SAMPLE_TARGET,
                         bref,
-                        &alloc,
+                        alloc,
                     ),
                     "reg mono",
                 );
@@ -5259,8 +5249,8 @@ mod tests {
             // Round-trip `monorepo-index.bzmi` through BZMI01 encode/decode (Rule 74!).
             let bzmi = with alloc = erased.handle() { must_ok(encode_monorepo_index(&index), "bzmi") };
             let decoded_index = LinearGuard::new(
-                must_ok(decode_monorepo_index(bzmi.0.as_slice(), &alloc), "decode bzmi"),
-                |m| m.free(&alloc),
+                must_ok(decode_monorepo_index(bzmi.0.as_slice(), alloc), "decode bzmi"),
+                |m| m.free(alloc),
             );
             assert_eq!(decoded_index.len(), 10);
 
@@ -5282,18 +5272,18 @@ mod tests {
                             &[],
                             &mut t7,
                             &mut store,
-                            &alloc,
+                            alloc,
                         ),
                         "start bin-7",
                     ),
-                    |d| d.free(&alloc),
+                    |d| d.free(alloc),
                 );
                 let _ = must_ok(
-                    drv7.pump_until_launch(&mut t7, &mut store, &mut now_us, &alloc),
+                    drv7.pump_until_launch(&mut t7, &mut store, &mut now_us, alloc),
                     "launch bin-7",
                 );
                 while must_ok(
-                    drv7.step_background_chunk(&mut t7, &mut store, &mut now_us, &alloc),
+                    drv7.step_background_chunk(&mut t7, &mut store, &mut now_us, alloc),
                     "bg bin-7",
                 ) {}
             }
@@ -5317,14 +5307,14 @@ mod tests {
                         &[],
                         &mut t3,
                         &mut store,
-                        &alloc,
+                        alloc,
                     ),
                     "start bin-3",
                 ),
-                |d| d.free(&alloc),
+                |d| d.free(alloc),
             );
             let ready3 = must_ok(
-                drv3.pump_until_launch(&mut t3, &mut store, &mut now_us, &alloc),
+                drv3.pump_until_launch(&mut t3, &mut store, &mut now_us, alloc),
                 "launch bin-3",
             );
             assert_eq!(ready3.local_store_bytes_reused, 128); // both shared std/bstd chunks!
@@ -5338,8 +5328,7 @@ mod tests {
     #[test]
     fn stream_exec_driver_tampered_chunk_and_unattested_header_trigger_security_refusal() {
         let counting = blaze_own::testing::Counting::new(blaze_own::testing::TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let b0 = TestSlotBytes::make(14, 0, 64);
             let slots = [SlotPayload { slot_id: 0, bytes: b0.as_slice(), shared_dep: false }];
             let bundle = LinearGuard::new(
@@ -5354,11 +5343,11 @@ mod tests {
                         blaze_ids::b3::hash(b"cap-sec"),
                         blaze_ids::b3::hash(b"att-sec"),
                         64,
-                        &alloc,
+                        alloc,
                     ),
                     "pack",
                 ),
-                |b| b.free(&alloc),
+                |b| b.free(alloc),
             );
 
             // 1. Unattested header MUST abort loudly with SecurityRefusal before any chunk fetch!
@@ -5370,10 +5359,10 @@ mod tests {
                 PeerStats::default_origin_cdn(),
                 &[],
                 &mut store,
-                &alloc,
+                alloc,
             ) {
                 Ok(drv) => {
-                    drv.free(&alloc);
+                    drv.free(alloc);
                     panic!("unattested header must fail");
                 }
                 Err(e) => e,
@@ -5392,10 +5381,10 @@ mod tests {
                 PeerStats::default_origin_cdn(),
                 &[],
                 &mut store,
-                &alloc,
+                alloc,
             ) {
                 Ok(driver) => {
-                    driver.free(&alloc);
+                    driver.free(alloc);
                     panic!("another binary's header must fail");
                 }
                 Err(error) => assert!(matches!(error, StreamDriverError::StreamIdentityMismatch)),
@@ -5413,15 +5402,15 @@ mod tests {
                         PeerStats::default_origin_cdn(),
                         &[],
                         &mut store,
-                        &alloc,
+                        alloc,
                     ),
                     "start",
                 ),
-                |d| d.free(&alloc),
+                |d| d.free(alloc),
             );
             let mut now_us = 0u64;
             let err_tamper = must_err(
-                drv.pump_until_launch(&mut transport, &mut store, &mut now_us, &alloc),
+                drv.pump_until_launch(&mut transport, &mut store, &mut now_us, alloc),
                 "tampered chunk must trigger SecurityRefusal",
             );
             assert!(matches!(
@@ -5439,8 +5428,7 @@ mod tests {
     #[test]
     fn stream_exec_driver_p2p_prefers_fast_lan_peer_and_bans_tampered_peer_cleanly() {
         let counting = blaze_own::testing::Counting::new(blaze_own::testing::TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let mut bufs = [TestSlotBytes::EMPTY; 4];
             for i in 0usize..4usize {
                 bufs[i] = TestSlotBytes::make(15, u32::try_from(i).unwrap_or(0), 64);
@@ -5463,11 +5451,11 @@ mod tests {
                         blaze_ids::b3::hash(b"cap-p2p"),
                         blaze_ids::b3::hash(b"att-p2p"),
                         64,
-                        &alloc,
+                        alloc,
                     ),
                     "pack",
                 ),
-                |b| b.free(&alloc),
+                |b| b.free(alloc),
             );
 
             // Configure 2 LAN peers: Peer 1 (malicious, faster initial RTT) + Peer 2 (honest fast LAN).
@@ -5497,16 +5485,16 @@ mod tests {
                         PeerStats::default_origin_cdn(),
                         peers.as_slice(),
                         &mut store,
-                        &alloc,
+                        alloc,
                     ),
                     "start p2p",
                 ),
-                |d| d.free(&alloc),
+                |d| d.free(alloc),
             );
 
             let mut now_us = 0u64;
             let ready = must_ok(
-                drv.pump_until_launch(&mut transport, &mut store, &mut now_us, &alloc),
+                drv.pump_until_launch(&mut transport, &mut store, &mut now_us, alloc),
                 "p2p launch recovers cleanly from malicious peer",
             );
             assert!(ready.launch_mode == LaunchMode::StreamingStartup);
@@ -5526,8 +5514,7 @@ mod tests {
     #[test]
     fn stream_exec_driver_bzbt01_single_flight_incremental_launch_and_tamper_refusal() {
         let counting = blaze_own::testing::Counting::new(blaze_own::testing::TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let url = must_ok(
                 format_boot_stream_url("https://pkg.ix.dev", "acme/tool", "tool", SAMPLE_TARGET),
                 "boot url",
@@ -5561,11 +5548,11 @@ mod tests {
                         blaze_ids::b3::hash(b"cap-boot"),
                         blaze_ids::b3::hash(b"att-boot"),
                         64,
-                        &alloc,
+                        alloc,
                     ),
                     "pack",
                 ),
-                |b| b.free(&alloc),
+                |b| b.free(alloc),
             );
             let erased = blaze_own::Erased::new(&counting);
             let att_json = br#"{"predicateType":"https://slsa.dev/provenance/v1"}"#;
@@ -5578,7 +5565,7 @@ mod tests {
             let mut store = InMemoryChunkStore::new();
             let mut session = LinearGuard::new(
                 must_ok(BootStreamSession::new(url.as_str()), "new session"),
-                |s| s.free(&alloc),
+                |s| s.free(alloc),
             );
             let mut launch_ready: Option<StreamLaunchReady> = None;
             let mut launch_offset = 0usize;
@@ -5596,7 +5583,7 @@ mod tests {
                         &mut store,
                         150,
                         now_us,
-                        &alloc,
+                        alloc,
                     ),
                     "feed bzbt01 slice",
                 );
@@ -5627,7 +5614,7 @@ mod tests {
             let mut bad_store = InMemoryChunkStore::new();
             let mut bad_session = LinearGuard::new(
                 must_ok(BootStreamSession::new(url.as_str()), "bad session"),
-                |s| s.free(&alloc),
+                |s| s.free(alloc),
             );
             let err = must_err(
                 bad_session.feed_network_slice(
@@ -5638,7 +5625,7 @@ mod tests {
                     &mut bad_store,
                     150,
                     150,
-                    &alloc,
+                    alloc,
                 ),
                 "tampered BZBT01 payload MUST fail SecurityRefusal",
             );
@@ -5655,8 +5642,7 @@ mod tests {
     #[test]
     fn stream_exec_driver_happy_eyeballs_cancels_loser_and_recovers_from_dead_lan_peer() {
         let counting = blaze_own::testing::Counting::new(blaze_own::testing::TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let mut bufs = [TestSlotBytes::EMPTY; 4];
             for i in 0usize..4usize {
                 bufs[i] = TestSlotBytes::make(22, u32::try_from(i).unwrap_or(0), 64);
@@ -5679,11 +5665,11 @@ mod tests {
                         blaze_ids::b3::hash(b"cap-dead"),
                         blaze_ids::b3::hash(b"att-dead"),
                         64,
-                        &alloc,
+                        alloc,
                     ),
                     "pack",
                 ),
-                |b| b.free(&alloc),
+                |b| b.free(alloc),
             );
 
             // Configure 1 LAN peer that dies with connection reset right after launch!
@@ -5702,17 +5688,17 @@ mod tests {
                         PeerStats::default_origin_cdn(),
                         peers.as_slice(),
                         &mut store,
-                        &alloc,
+                        alloc,
                     ),
                     "start",
                 ),
-                |d| d.free(&alloc),
+                |d| d.free(alloc),
             );
 
             // StartupSpine chunk 0: LAN peer wins Happy-Eyeballs race -> proactively cancels OriginCdn!
             let mut now_us = 0u64;
             let ready = must_ok(
-                drv.pump_until_launch(&mut transport, &mut store, &mut now_us, &alloc),
+                drv.pump_until_launch(&mut transport, &mut store, &mut now_us, alloc),
                 "launch",
             );
             assert!(ready.launch_mode == LaunchMode::StreamingStartup);
@@ -5724,7 +5710,7 @@ mod tests {
             // transitions Peer 1 to DeadTransient and steals chunks 1..=3 onto OriginCdn!
             transport.dead_peer = Some(PeerId(1));
             while must_ok(
-                drv.step_background_chunk(&mut transport, &mut store, &mut now_us, &alloc),
+                drv.step_background_chunk(&mut transport, &mut store, &mut now_us, alloc),
                 "bg recover from dead lan",
             ) {}
             assert!(drv.scheduler().machine().is_complete());
@@ -6199,12 +6185,11 @@ mod tests {
         };
         assert!(src_a2 == PrebuiltSource::LocalCas);
         assert!(!fetching.get(), "a local hit must not start the fetching line");
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(heap.alloc(), brand);
+        BrandedAlloc::scope(heap.alloc(), |alloc| {
             let mut binary = with alloc = heap.alloc() { Scratch::new() };
             let (bytes, _) = must_ok(
                 stream_and_verify_prebuilt_payload(
-                    &art_a2, &plan_a2, &[], &mut transport, &mut chunk_store, &mut binary, &alloc,
+                    &art_a2, &plan_a2, &[], &mut transport, &mut chunk_store, &mut binary, alloc,
                 ),
                 "offline BZBT01 replay",
             );

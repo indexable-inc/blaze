@@ -194,6 +194,7 @@ struct GenerationRecord {
     short_hash: ShortHash,
     binary_blake3: String,
     launcher_blake3: Option<String>,
+    fact_shim_blake3: Option<String>,
     version: String,
     src_rev: String,
     store_format: u32,
@@ -234,6 +235,7 @@ impl GenerationRecord {
             ("short_hash", json_text(self.hash(), alloc)),
             ("binary_blake3", json_text(&self.binary_blake3, alloc)),
             ("launcher_blake3", self.launcher_blake3.as_deref().map_or(Value::Null, |s| json_text(s, alloc))),
+            ("fact_shim_blake3", self.fact_shim_blake3.as_deref().map_or(Value::Null, |s| json_text(s, alloc))),
             ("version", json_text(&self.version, alloc)),
             ("src_rev", json_text(&self.src_rev, alloc)),
             ("store_format", json_number(u64::from(self.store_format))),
@@ -259,11 +261,16 @@ impl GenerationRecord {
         } else {
             Some(String::from(launcher.as_str().filter(|s| is_digest(s)).ok_or("invalid launcher_blake3")?))
         };
+        let fact_shim_blake3 = match get("fact_shim_blake3") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(String::from(value.as_str().filter(|s| is_digest(s)).ok_or("invalid fact_shim_blake3")?)),
+        };
         Ok(Self {
             gen_id: number("gen_id").filter(|id| *id != 0).ok_or("invalid gen_id")?,
             short_hash,
             binary_blake3: String::from(binary_blake3),
             launcher_blake3,
+            fact_shim_blake3,
             version: String::from(text("version").ok_or("invalid version")?),
             src_rev: String::from(text("src_rev").ok_or("invalid src_rev")?),
             store_format: number("store_format").and_then(|n| u32::try_from(n).ok()).ok_or("invalid store_format")?,
@@ -419,9 +426,11 @@ fn snapshot_dirs(bins: &Path) -> Result<Vec<(String, fs::Metadata)>, BinShelfErr
 
 fn legacy_retention(root: &ShelfRoot, keep_recent: usize, current: Option<&ShortHash>) -> Result<Vec<String>, BinShelfError> {
     let bins = root.bins_dir();
-    let mut snapshots: Vec<_> = snapshot_dirs(&bins)?.into_iter().map(|(name, meta)| {
-        (meta.modified().unwrap_or(std::time::UNIX_EPOCH), name)
-    }).collect();
+    let mut snapshots = Vec::new();
+    for (name, meta) in snapshot_dirs(&bins)? {
+        let modified = meta.modified().map_err(|e| io_err("reading snapshot timestamp", &bins.join(&name), e))?;
+        snapshots.push((modified, name));
+    }
     snapshots.sort_unstable_by(|a, b| b.cmp(a));
     let mut retained: Vec<String> = snapshots.into_iter().take(keep_recent).map(|(_, name)| name).collect();
     if let Some(hash) = current {
@@ -579,6 +588,48 @@ fn wire_bin(root: &ShelfRoot, snapshot: &Path) -> Result<(), BinShelfError> {
     sync_dir(&bin)
 }
 
+// An existing generation is immutable. Before changing history or activation,
+// compare the files on disk with the recorded full digests, not just the directory name.
+fn snapshot_contents(
+    snapshot: &Path,
+    binary_blake3: &str,
+    recorded: Option<&GenerationRecord>,
+    supplied_launcher: Option<&[u8]>,
+    supplied_shim: Option<&[u8]>,
+) -> Result<(Option<String>, Option<String>), BinShelfError> {
+    for name in [BLAZE_BIN, LAUNCHER_BIN, FACT_SHIM_BIN] {
+        let path = snapshot.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Err(BinShelfError::SnapshotConflict(path)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && name != BLAZE_BIN => {}
+            Err(e) => return Err(io_err("checking snapshot file", &path, e)),
+        }
+    }
+    if hash_str(&digest(&read_binary(&snapshot.join(BLAZE_BIN))?)) != binary_blake3 {
+        return Err(BinShelfError::SnapshotConflict(snapshot.to_path_buf()));
+    }
+    let launcher_bytes = read_optional(&snapshot.join(LAUNCHER_BIN))?;
+    let launcher = launcher_bytes.as_deref().map(|bytes| String::from(hash_str(&digest(bytes))));
+    let shim_bytes = read_optional(&snapshot.join(FACT_SHIM_BIN))?;
+    let shim = shim_bytes.as_deref().map(|bytes| String::from(hash_str(&digest(bytes))));
+    if let Some(previous) = recorded {
+        // A legacy generation can acquire a digest only on re-promotion with matching bytes.
+        let supplied_match = previous.fact_shim_blake3.is_none() && shim_bytes.as_deref() == supplied_shim;
+        if previous.binary_blake3 != binary_blake3 || previous.launcher_blake3 != launcher
+            || (previous.fact_shim_blake3 != shim && !supplied_match)
+        {
+            return Err(BinShelfError::SnapshotConflict(snapshot.to_path_buf()));
+        }
+    } else if launcher_bytes.as_deref() != supplied_launcher
+        || shim_bytes.as_deref() != supplied_shim
+    {
+        // An orphaned snapshot has no history to authenticate its companions.
+        return Err(BinShelfError::SnapshotConflict(snapshot.to_path_buf()));
+    }
+    Ok((launcher, shim))
+}
+
 fn activate(
     root: &ShelfRoot,
     hash: &ShortHash,
@@ -633,36 +684,38 @@ fn promote_generation(root: &ShelfRoot, opts: PromoteOpts<'_>, alloc: Alloc<'_>)
 
     let _lock = root.lock()?;
     let (mut gens, current) = list_generations(root, alloc)?;
-    let exists = match fs::symlink_metadata(&snapshot) {
+    let (exists, (launcher_blake3, fact_shim_blake3)) = match fs::symlink_metadata(&snapshot) {
         Ok(meta) if meta.is_dir() => {
-            if digest(&read_binary(&snapshot.join(BLAZE_BIN))?) != binary_digest {
-                return Err(BinShelfError::SnapshotConflict(snapshot));
-            }
-            true
+            let previous = latest_for_hash(&gens, &short_hash);
+            (true, snapshot_contents(&snapshot, binary_blake3, previous, launcher.as_deref(), shim.as_deref())?)
         }
         Ok(_) => return Err(BinShelfError::MissingSnapshotDir(snapshot)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            (false, (
+                launcher.as_deref().map(|bytes| String::from(hash_str(&digest(bytes)))),
+                shim.as_deref().map(|bytes| String::from(hash_str(&digest(bytes)))),
+            ))
+        }
         Err(e) => return Err(io_err("checking snapshot", &snapshot, e)),
     };
     if exists && current == Some(short_hash) {
         let latest = gens.iter().rposition(|generation| generation.short_hash == short_hash);
-        if let Some(index) = latest.filter(|&i| gens[i].verified == opts.verified && gens[i].pinned == opts.pinned) {
+        if let Some(index) = latest.filter(|&i| {
+            gens[i].verified == opts.verified && gens[i].pinned == opts.pinned
+                && gens[i].fact_shim_blake3 == fact_shim_blake3
+        }) {
             activate(root, &short_hash, current.as_ref(), SwitchFault::None)?;
             return Ok(PromoteOutcome { generation: gens.remove(index), already_present: true });
         }
     }
 
-    let launcher_blake3 = if exists {
-        read_optional(&snapshot.join(LAUNCHER_BIN))?.map(|bytes| String::from(hash_str(&digest(&bytes))))
-    } else {
-        launcher.as_deref().map(|bytes| String::from(hash_str(&digest(bytes))))
-    };
     let gen_id = gens.last().map_or(0, |generation| generation.gen_id).checked_add(1).ok_or(BinShelfError::GenerationIdExhausted)?;
     let generation = GenerationRecord {
         gen_id,
         short_hash,
         binary_blake3: String::from(binary_blake3),
         launcher_blake3,
+        fact_shim_blake3,
         version: String::from(opts.version),
         src_rev: String::from(opts.src_rev),
         store_format: opts.store_format,
@@ -695,6 +748,14 @@ fn switch_generation(root: &ShelfRoot, selector: Option<&str>, fault: SwitchFaul
         None => select_rollback_target(&gens, current.as_ref()).ok_or(BinShelfError::NoRollbackTarget)?,
     };
     let index = gens.binary_search_by_key(&generation.gen_id, |entry| entry.gen_id).expect("selected generation is in history");
+    let snapshot = root.snapshot(generation.hash());
+    match fs::symlink_metadata(&snapshot) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(BinShelfError::MissingSnapshotDir(snapshot)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(BinShelfError::MissingSnapshotDir(snapshot)),
+        Err(e) => return Err(io_err("checking snapshot", &snapshot, e)),
+    }
+    drop(snapshot_contents(&snapshot, &generation.binary_blake3, Some(generation), None, None)?);
     activate(root, &generation.short_hash, current.as_ref(), fault)?;
     Ok(gens.remove(index))
 }
@@ -1295,6 +1356,7 @@ mod tests {
                 short_hash: h1,
                 binary_blake3: std::format!("{}{}", hash_str(&h1), "0".repeat(48)),
                 launcher_blake3: None,
+                fact_shim_blake3: None,
                 version: String::from("0.2"),
                 src_rev: String::from("rev-1"),
                 store_format: 7,
@@ -1307,6 +1369,7 @@ mod tests {
                 short_hash: h2,
                 binary_blake3: std::format!("{}{}", hash_str(&h2), "0".repeat(48)),
                 launcher_blake3: None,
+                fact_shim_blake3: None,
                 version: String::from("0.2"),
                 src_rev: String::from("rev-2"),
                 store_format: 7,

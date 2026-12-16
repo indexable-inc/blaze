@@ -110,9 +110,7 @@ impl<'a> CiArgs<'a> {
         if let Some(fmt) = self.todo_format {
             return fmt;
         }
-        if let Some(path) = self.todo_path
-            && path.ends_with(".json")
-        {
+        if self.todo_path.is_some_and(|path| path.ends_with(".json")) {
             return TodoKindFormat::Json;
         }
         TodoKindFormat::Btab
@@ -290,28 +288,20 @@ pub(crate) const fn test_failures_of(ts: &crate::test_loop::Status) -> u32 {
     if ts.passed() || counted >= 1 { counted } else { 1 }
 }
 
-/// Compute 1-based `(line, col)` for byte offset `offset` in `text`.
-fn line_col(text: &str, offset: u32) -> (u32, u32) {
-    let bytes = text.as_bytes();
-    let at = usize::try_from(offset).unwrap_or(bytes.len()).min(bytes.len());
-    let mut line: u32 = 1;
-    let mut line_start: usize = 0;
-    for (i, &b) in bytes.get(..at).unwrap_or(bytes).iter().enumerate() {
-        if b == b'\n' {
-            line = line.saturating_add(1);
-            line_start = i + 1;
-        }
-    }
-    let col = u32::try_from(at.saturating_sub(line_start).saturating_add(1)).unwrap_or(u32::MAX);
-    (line, col)
+/// Byte offsets of newlines strictly before `at` determine its 1-based coordinates.
+fn line_col(newlines: &[usize], at: usize) -> (u32, u32) {
+    let line = newlines.partition_point(|&pos| pos < at);
+    let start = if line == 0 { 0 } else { newlines[line - 1] + 1 };
+    (u32::try_from(line + 1).unwrap_or(u32::MAX), u32::try_from(at - start + 1).unwrap_or(u32::MAX))
 }
 
 /// Convert a byte-range [`crate::fix::Change`] in `text` to a line-based [`Suggestion`].
-fn suggestion_of<'f>(text: &str, change: crate::fix::Change<'_>, frame: &'f Frame) -> Option<Suggestion<'f>> {
+fn suggestion_of<'f>(text: &str, newlines: &[usize], change: crate::fix::Change<'_>, frame: &'f Frame) -> Option<Suggestion<'f>> {
     let bytes = text.as_bytes();
-    let s = usize::try_from(change.start).ok()?.min(bytes.len());
-    let e = usize::try_from(change.end).ok()?.clamp(s, bytes.len());
-    let (start_line, _) = line_col(text, change.start);
+    let s = usize::try_from(change.start).ok()?;
+    let e = usize::try_from(change.end).ok()?;
+    text.get(s..e)?;
+    let (start_line, _) = line_col(newlines, s);
     // When deleting a whole line ending with `\n` (like `unused-dependency` or `bstd`), the
     // end offset sits on the first byte of the following line; clamp end_line to the deleted line.
     let end_for_line = if e > s && bytes.get(e.saturating_sub(1)) == Some(&b'\n') {
@@ -319,9 +309,9 @@ fn suggestion_of<'f>(text: &str, change: crate::fix::Change<'_>, frame: &'f Fram
     } else {
         e
     };
-    let (end_line, _) = line_col(text, u32::try_from(end_for_line).ok()?);
-    let line_start = bytes.get(..s)?.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-    let line_end_no_nl = bytes.get(end_for_line..)?.iter().position(|&b| b == b'\n').map_or(bytes.len(), |i| end_for_line + i);
+    let (end_line, _) = line_col(newlines, end_for_line);
+    let line_start = if start_line == 1 { 0 } else { newlines[usize::try_from(start_line - 2).ok()?] + 1 };
+    let line_end_no_nl = newlines.get(usize::try_from(end_line - 1).ok()?).copied().unwrap_or(bytes.len());
     // Whole-line deletion (`insert == ""` covering full line(s)).
     if change.insert.is_empty() && s == line_start && (e >= line_end_no_nl) {
         return Some(Suggestion { start_line, end_line, replacement: "" });
@@ -403,6 +393,17 @@ fn collect_check_items<'f>(
             None => None,
         };
         let marks = text_opt.map_or(blaze_lint::RootMarks::NONE, |t| crate::lints::marks_of(t, t));
+        // Index once per file. Repeatedly scanning the file prefix for every finding
+        // and fix is quadratic on files with diagnostics on most lines.
+        let mut newlines = Vec::new_in(&scratch);
+        if let Some(text) = text_opt {
+            for (offset, byte) in text.bytes().enumerate() {
+                if byte == b'\n' {
+                    newlines.try_push(offset)
+                        .map_err(|_| CliError::Text { what: "blaze ci: file frame exhausted indexing lines" })?;
+                }
+            }
+        }
 
         for &idx in run {
             let Some(l) = shown.listed.get(idx) else {
@@ -438,7 +439,8 @@ fn collect_check_items<'f>(
             } else {
                 let sev = match (lint_level, word_kind) {
                     (Some(blaze_lint::Level::Error), _) => Severity::Error,
-                    (Some(_), _) => Severity::Warning,
+                    (Some(blaze_lint::Level::Advice), _) => Severity::Warning,
+                    (Some(blaze_lint::Level::Off), _) => continue,
                     (None, Some(k)) => k.severity(policy),
                     (None, None) => Severity::Error,
                 };
@@ -460,14 +462,14 @@ fn collect_check_items<'f>(
                 None => "",
             };
             let (line, col) = match text_opt {
-                Some(t) => line_col(t, l.start),
+                Some(t) => line_col(&newlines, usize::try_from(l.start).unwrap_or(t.len()).min(t.len())),
                 None => (0, 0),
             };
             let code = frame.alloc_str(l.code());
             let message = finding_headline(l, frame);
             let suggestion = match (text_opt, l.fix) {
-                (Some(t), Some(change)) => suggestion_of(t, change, frame),
-                _ => None,
+                (Some(t), Some(change)) => suggestion_of(t, &newlines, change, frame),
+                (None, _) | (Some(_), None) => None,
             };
             let command: Option<&'f str> = if l.fix.is_some() && l.id.is_shown() {
                 let cmd = format_in!(frame, "blaze check --fix {}", l.id.as_str());
@@ -497,7 +499,9 @@ fn collect_check_items<'f>(
                 command: Some("blaze check --each"),
             });
         }
-    } else if checked.status == crate::UNCHECKED_ITEMS && summary.incomplete == 0 {
+    } else if (checked.status == crate::UNCHECKED_ITEMS || checked.status == crate::INCOMPLETE)
+        && summary.incomplete == 0
+    {
         summary.incomplete = 1;
         if !allow_incomplete {
             items.push(TodoItem {
@@ -511,7 +515,10 @@ fn collect_check_items<'f>(
                 command: Some("blaze check --each"),
             });
         }
-    } else if checked.status == Status::FAILED && summary.errors == 0 && summary.incomplete == 0 {
+    }
+    // An incomplete answer may also have a hard task failure. --allow-incomplete
+    // must never turn that failed check into a passing CI verdict.
+    if (checked.status == Status::FAILED || checked.failures != 0) && summary.errors == 0 {
         summary.errors = 1;
         items.push(TodoItem {
             kind: ItemKind::Error,
@@ -907,7 +914,7 @@ fn write_output_file(
             Some((parent, leaf_dir)) if !leaf_dir.is_empty() => {
                 (if parent.is_empty() { "/" } else { parent }, leaf_dir)
             }
-            _ => return Err(CliError::Text { what: "absolute output path must lie inside a directory" }),
+            Some(_) | None => return Err(CliError::Text { what: "absolute output path must lie inside a directory" }),
         };
         let dir = fs
             .home(cx, base_abs, &Path::new(folder_rel)?)
@@ -1035,10 +1042,10 @@ pub(crate) fn run(
             }
 
             // Phase 2: tests (unless --no-test, check had task failures, or check failed before UnitGraph).
-            if !ci_args.no_test
-                && let Some(standing) = ci.standing
-                && crate::engine_check::check_blocks_start(standing.errors, standing.failures, standing.status, false).is_none()
-            {
+            if let Some(standing) = ci.standing.filter(|standing| {
+                !ci_args.no_test
+                    && crate::engine_check::check_blocks_start(standing.errors, standing.failures, standing.status, false).is_none()
+            }) {
                 if github_mode {
                     out.line(cx, "::group::blaze test")?;
                 }
@@ -1254,6 +1261,15 @@ pub(crate) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn newline_offsets_belong_to_the_preceding_line() {
+        let newlines = [2, 3];
+        assert_eq!(line_col(&newlines, 0), (1, 1));
+        assert_eq!(line_col(&newlines, 2), (1, 3));
+        assert_eq!(line_col(&newlines, 3), (2, 1));
+        assert_eq!(line_col(&newlines, 4), (3, 1));
+    }
 
     fn test_frame() -> Frame {
         Frame::with_reserve(4 << 20, bstd::mem::Tag::Other).ok().unwrap_or_else(|| {
