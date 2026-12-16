@@ -1,0 +1,50 @@
+{
+  "crate": "blaze-spawn",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3966,
+  "fixed": [
+    {
+      "pr": 3920,
+      "lane": "H39",
+      "severity": "P0",
+      "summary": "Harden descriptor leaks, child reaping/signal reporting, ELF64/VM/WHPX bounds, statx/clone3 ABI, and el1_stub page-descriptor validation",
+      "mechanism": "Hardened FD close-on-exec and leak cleanup, child reaping/wait-status/signal reporting, scheduler and futex/timer deadlines, ELF64 segment/alignment/overlap/stack preflighting, VM memory/symlink/rename bounds, WHPX 4 KiB boot-page and RAM bounds, statx/clone3 ABI handling, and el1_stub page-descriptor validation while preserving edition = blaze-2026.11.",
+      "files": [
+        "crates/blaze-spawn/src/el1_stub.rs",
+        "crates/blaze-spawn/src/elf64.rs",
+        "crates/blaze-spawn/src/hv_windows_whpx.rs",
+        "crates/blaze-spawn/src/linux_abi.rs",
+        "crates/blaze-spawn/src/linux_sentry.rs",
+        "crates/blaze-spawn/src/linux_sentry_tests.rs",
+        "crates/blaze-spawn/src/linux_vm.rs",
+        "crates/blaze-spawn/src/sentry.rs",
+        "crates/blaze-spawn/src/sentry_tests.rs",
+        "crates/blaze-spawn/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3966,
+      "lane": "H86",
+      "severity": "P1",
+      "summary": "Fix simulated Linux AF_UNIX duplex socketpairs, blocking waits, CLONE_FILES sharing, open-description epoll/EPOLLET fairness, and signal mask/resume delivery",
+      "mechanism": "Replaced one-way pipe backing for AF_UNIX socketpair with true duplex buffers, blocking wait/wakeup queues, half/full shutdown POLLRDHUP/POLLHUP readiness, MSG_PEEK and unnamed addrlen handling, SIGPIPE delivery with MSG_NOSIGNAL suppression, local sendmsg/recvmsg scatter/gather, separated local socket identity from external socket quota, implemented CLONE_FILES shared FD tables with exec detachment, bound epoll interests to FileDescId with EPOLLET transitions and round-robin cursor, honored temporary sigmasks in ppoll/epoll_pwait[2], and delivered pending unblocked signals on rt_sigprocmask/rt_sigreturn/thread resume.",
+      "files": [
+        "crates/blaze-spawn/src/linux_sentry.rs",
+        "crates/blaze-spawn/src/linux_sentry_tests.rs",
+        "crates/blaze-spawn/src/linux_vm.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "No-std blaze-2026.11 deterministic hypervisor/sentry execution crate; clean after H39 (#3920) and H86 (#3966)."
+  },
+  "conclusions": [
+    "ELF64, VM, WHPX, el1_stub, and lifecycle bounds were hardened in H39 (#3920).",
+    "AF_UNIX socketpair duplex/blocking/signal/scatter-gather semantics, CLONE_FILES, epoll open-description identity + EPOLLET + fairness, and temporary sigmask / pending signal delivery were fixed in H86 (#3966).",
+    "Zero open P0/P1 issues remain while preserving #![no_std] and edition = blaze-2026.11 (#3966)."
+  ]
+}

@@ -1,0 +1,42 @@
+{
+  "crate": "blaze-launcher",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3966,
+  "fixed": [
+    {
+      "pr": 3920,
+      "lane": "H39",
+      "severity": "P0",
+      "summary": "Harden exclusive store publication, FD CLOEXEC hygiene, EINTR/short-write retries, non-UTF-8 TMPDIR handling, and bundle read bounds",
+      "mechanism": "Used exclusive publication without overwriting occupied store paths, enforced O_CLOEXEC on host FD 4, added EINTR/short-write retries for startup and unwind markers, preserved non-UTF-8 TMPDIR values, added checked bundle read offsets, and opened /proc/self/exe directly on Linux.",
+      "files": [
+        "crates/blaze-launcher/src/bootstrap.rs",
+        "crates/blaze-launcher/src/bootstrap_stream.rs",
+        "crates/blaze-launcher/src/comptime.rs",
+        "crates/blaze-launcher/src/unix.rs"
+      ]
+    },
+    {
+      "pr": 3966,
+      "lane": "H86",
+      "severity": "P1",
+      "summary": "Add additive completion-v1 TestCompletion/PanicPayload protocol with pre-opened O_NOFOLLOW marker descriptors and preserved normal C exit",
+      "mechanism": "Added opt-in completion-v1: marker handling with __blaze_test_panic_v1 and __blaze_test_return_v1 callbacks, bounded 4 KiB UTF-8 panic payload capture, pre-opened O_NOFOLLOW|O_CLOEXEC marker file descriptors clearing stale bytes and rejecting symlinks, preserved normal exit/atexit/TLS destructors on normal return, and kept legacy unwind marker compatibility intact for existing CLI callers.",
+      "files": [
+        "crates/blaze-launcher/src/unix.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Thin host launcher executable driving blaze-launch and blaze-launch-rt; clean after H39 (#3920) and H86 (#3966)."
+  },
+  "conclusions": [
+    "Exclusive store publication, FD 4 O_CLOEXEC, EINTR-safe framing, and checked bundle bounds were hardened in H39 (#3920).",
+    "Additive completion-v1 NormalReturn/PanicPayload signaling and pre-opened O_NOFOLLOW marker files are ready for blaze-cli opt-in without breaking legacy callers (#3966).",
+    "Cross-crate seam audit across launcher/launch/spawn/record/replay/vt found zero remaining framing, FD, version, or signal mismatches (#3966)."
+  ]
+}
