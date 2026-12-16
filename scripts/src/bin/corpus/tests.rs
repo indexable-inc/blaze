@@ -253,9 +253,7 @@ fn run_dag_wave<P: SchedulerPolicy>(
 
     while let Some(id) = sched.next_ready() {
         // Verify topological order: in shipped mode, every in-corpus dep must already be passed.
-        if !P::SKIP_BLOCKED_BY_PROPAGATION
-            && let Some(node) = graph.node(&id)
-        {
+        if let Some(node) = graph.node(&id).filter(|_| !P::SKIP_BLOCKED_BY_PROPAGATION) {
             for dep in &node.deps {
                 if !passed_so_far.contains(dep) {
                     return Err(Broken::Oracle(DagBroken::NonTopologicalOrder {

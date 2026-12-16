@@ -321,7 +321,6 @@ impl CatesMomentum {
     /// `initWithInitialOrigin:initialVelocity:documentFrame:constrainedClippingOrigin:clippingSize:tolerance:decelerationRate:shouldRoundCalculations:`
     /// (0x1870cb844): stores the ivars, then `[self calculateDestination]`.
     /// `deceleration_rate <= 0` selects `MOMENTUM_CONSTANT`.
-    #[allow(clippy::too_many_arguments)] // mirrors the AppKit designated initializer
     pub fn with_options(
         initial_origin: Point,
         velocity: Point,

@@ -317,7 +317,9 @@ impl What {
         match self {
             What::Global => Some(Col::GlobalTests),
             What::AllocGlobal => Some(Col::AllocGlobalTests),
-            _ => None,
+            What::Std | What::Alloc | What::Implicit | What::Static | What::Clock | What::Env
+            | What::Random | What::Io | What::Blocking | What::ExternStd | What::Lock
+            | What::LockNoReason | What::StoredAllocAdt => None,
         }
     }
 
@@ -345,10 +347,12 @@ struct Tok<'t> {
 impl<'t> Tok<'t> {
     /// The identifier, `r#` taken off a raw one.
     fn word(&self) -> Option<&'t str> {
-        match self.kind {
-            TokenKind::Ident => Some(self.text),
-            TokenKind::RawIdent => self.text.get(2..),
-            _ => None,
+        if self.kind == TokenKind::Ident {
+            Some(self.text)
+        } else if self.kind == TokenKind::RawIdent {
+            self.text.get(2..)
+        } else {
+            None
         }
     }
 }
@@ -462,7 +466,7 @@ fn attr_kind(a: &[Tok<'_>]) -> Attr {
         match w(3) {
             Some("sans_io") => return Attr::SansIo,
             Some("driver") => return Attr::Driver,
-            _ => {}
+            Some(_) | None => {}
         }
     }
     if matches!(w(0), Some("deny" | "forbid")) && k(1) == Some(TokenKind::OpenParen) {
@@ -546,12 +550,14 @@ fn body_of(toks: &[Tok<'_>], from: usize) -> Option<usize> {
     let mut depth: usize = 0;
     // Bounded: one turn per token, to the end at most.
     for (n, tok) in toks.iter().enumerate().skip(from) {
-        match tok.kind {
-            TokenKind::OpenBrace if depth == 0 => return Some(n),
-            TokenKind::Semi if depth == 0 => return None,
-            kind if opens(kind) => depth += 1,
-            kind if closes(kind) => depth = depth.checked_sub(1)?,
-            _ => {}
+        if tok.kind == TokenKind::OpenBrace && depth == 0 {
+            return Some(n);
+        } else if tok.kind == TokenKind::Semi && depth == 0 {
+            return None;
+        } else if opens(tok.kind) {
+            depth += 1;
+        } else if closes(tok.kind) {
+            depth = depth.checked_sub(1)?;
         }
     }
     None
@@ -605,41 +611,37 @@ fn mark(toks: &mut [Tok<'_>]) -> Marks {
     let mut at = 0;
     // Bounded: every turn moves `at` forward.
     while at < toks.len() {
-        match toks[at].kind {
-            TokenKind::OpenBrace => {
-                blocks.push(at);
+        if toks[at].kind == TokenKind::OpenBrace {
+            blocks.push(at);
+            at += 1;
+        } else if toks[at].kind == TokenKind::CloseBrace {
+            blocks.pop();
+            at += 1;
+        } else if toks[at].kind == TokenKind::Pound {
+            let Some(attr) = attribute(toks, at) else {
                 at += 1;
-            }
-            TokenKind::CloseBrace => {
-                blocks.pop();
-                at += 1;
-            }
-            TokenKind::Pound => {
-                let Some(attr) = attribute(toks, at) else {
-                    at += 1;
-                    continue;
-                };
-                let kind = attr_kind(&toks[attr.from..attr.to]);
-                if attr.inner {
-                    match blocks.last() {
-                        None => marks.add(kind, &toks[attr.from..attr.to]),
-                        Some(&open) if matches!(kind, Attr::Test | Attr::SansIo) => {
-                            ranges.push((open, matching(toks, open).unwrap_or(toks.len() - 1), kind));
-                        }
-                        Some(_) => {}
+                continue;
+            };
+            let kind = attr_kind(&toks[attr.from..attr.to]);
+            if attr.inner {
+                match blocks.last() {
+                    None => marks.add(kind, &toks[attr.from..attr.to]),
+                    Some(&open) if matches!(kind, Attr::Test | Attr::SansIo) => {
+                        ranges.push((open, matching(toks, open).unwrap_or(toks.len() - 1), kind));
                     }
-                } else if matches!(kind, Attr::Test | Attr::SansIo) {
-                    ranges.push((at, item_end(toks, attr.after), kind));
+                    Some(_) => {}
                 }
-                at = attr.after;
+            } else if matches!(kind, Attr::Test | Attr::SansIo) {
+                ranges.push((at, item_end(toks, attr.after), kind));
             }
-            TokenKind::Ident if toks[at].text == "fn" && word_at(toks, at + 1) == Some("main") => {
-                if let Some(open) = body_of(toks, at + 2) {
-                    ranges.push((open, matching(toks, open).unwrap_or(toks.len() - 1), Attr::Main));
-                }
-                at += 1;
+            at = attr.after;
+        } else if toks[at].kind == TokenKind::Ident && toks[at].text == "fn" && word_at(toks, at + 1) == Some("main") {
+            if let Some(open) = body_of(toks, at + 2) {
+                ranges.push((open, matching(toks, open).unwrap_or(toks.len() - 1), Attr::Main));
             }
-            _ => at += 1,
+            at += 1;
+        } else {
+            at += 1;
         }
     }
     for (from, to, kind) in ranges {
@@ -648,7 +650,7 @@ fn mark(toks: &mut [Tok<'_>]) -> Marks {
                 Attr::Test => tok.test = true,
                 Attr::SansIo => tok.core = true,
                 Attr::Main => tok.main = true,
-                _ => {}
+                Attr::Driver | Attr::NoStd | Attr::Deny | Attr::Other => {}
             }
         }
     }
@@ -733,11 +735,11 @@ fn parse_allowed(text: &str) -> Result<AllowedStatics, SansError> {
         let field = |name: &str| -> Option<String> {
             body.windows(3).find_map(|w| {
                 let is = w[0].word() == Some(name) && w[1].kind == TokenKind::Colon;
-                let text = match w[2].kind {
-                    TokenKind::Literal { kind: blaze_lex::LiteralKind::Str { terminated: true }, .. } => w[2].text.get(1..w[2].text.len() - 1),
-                    _ => None,
-                };
-                if is { text.map(str::to_owned) } else { None }
+                if is && matches!(w[2].kind, TokenKind::Literal { kind: blaze_lex::LiteralKind::Str { terminated: true }, .. }) {
+                    w[2].text.strip_prefix('"')?.strip_suffix('"').map(str::to_owned)
+                } else {
+                    None
+                }
             })
         };
         let (Some(krate), Some(name)) = (field("krate"), field("name")) else {
@@ -765,7 +767,7 @@ fn own_heads<'n>(toks: &[Tok<'_>], names: &[&'n str]) -> BTreeSet<&'n str> {
                 }
                 at += 1;
             }
-            Some("use") => {
+            Some("use") if toks[at].kind == TokenKind::Ident && kind_at(toks, at + 1) != Some(TokenKind::Lt) => {
                 let from_std = word_at(toks, at + 1).is_some_and(|w| matches!(w, "std" | "core" | "alloc"))
                     || (sep_at(toks, at + 1) && word_at(toks, at + 3).is_some_and(|w| matches!(w, "std" | "core" | "alloc")));
                 let end = (at + 1..toks.len()).find(|n| toks[*n].kind == TokenKind::Semi).unwrap_or(toks.len());
@@ -779,7 +781,7 @@ fn own_heads<'n>(toks: &[Tok<'_>], names: &[&'n str]) -> BTreeSet<&'n str> {
                 }
                 at = end + 1;
             }
-            _ => at += 1,
+            Some(_) | None => at += 1,
         }
     }
     out
@@ -805,34 +807,6 @@ fn lock_constructs(ty: &str, ctor: &str) -> bool {
     }
 }
 
-/// What a file's tokens say about its locks before the sites are read: each
-/// `#[blaze::lock_exception(..)]`'s reach, and each `use` (to its `;`), as token ranges with
-/// both ends in.
-struct LockSpans {
-    reasons: Vec<(usize, usize)>,
-    uses: Vec<(usize, usize)>,
-}
-
-fn lock_spans(toks: &[Tok<'_>]) -> LockSpans {
-    let mut out = LockSpans { reasons: Vec::new(), uses: Vec::new() };
-    // Bounded: one turn per token.
-    for (at, tok) in toks.iter().enumerate() {
-        if let Some(attr) = attribute(toks, at).filter(|attr| {
-            !attr.inner
-                && attr.to >= attr.from + 4
-                && word_at(toks, attr.from) == Some("blaze")
-                && sep_at(toks, attr.from + 1)
-                && word_at(toks, attr.from + 3) == Some("lock_exception")
-        }) {
-            out.reasons.push((at, reason_end(toks, attr.after)));
-        }
-        if tok.word() == Some("use") && tok.kind == TokenKind::Ident {
-            let end = (at + 1..toks.len()).find(|n| toks[*n].kind == TokenKind::Semi).unwrap_or(toks.len().saturating_sub(1));
-            out.uses.push((at, end));
-        }
-    }
-    out
-}
 
 /// The last token a `lock_exception` whose `]` is just before `from` covers: blaze-lint's
 /// `reason_end`, kept equal by hand. The first `;` or `,` outside brackets, the `}` that brings
@@ -863,36 +837,18 @@ fn reason_end(toks: &[Tok<'_>], from: usize) -> usize {
 /// allowed, `Lock::<T>::new`) naming one of D179's constructors, not after a `.`, not in a
 /// `use`, and not an associated item of a type (`Outer::Lock::new`: a path before it is of
 /// lowercase modules).
-fn lock_ctor_at(toks: &[Tok<'_>], at: usize, uses: &[(usize, usize)]) -> bool {
+fn lock_ctor_at(toks: &[Tok<'_>], at: usize) -> bool {
     let Some(ty) = word_at(toks, at) else { return false };
     let after_dot = at >= 1 && kind_at(toks, at - 1) == Some(TokenKind::Dot) && !(at >= 2 && kind_at(toks, at - 2) == Some(TokenKind::Dot));
     let under_type = at >= 2
         && sep_at(toks, at - 2)
         && !(at >= 3 && word_at(toks, at - 3).is_some_and(|m| m.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_')));
-    if after_dot || under_type || !sep_at(toks, at + 1) || uses.iter().any(|(from, to)| *from <= at && at <= *to) {
+    if after_dot || under_type || !sep_at(toks, at + 1) {
         return false;
     }
     let mut ctor = at + 3;
     if kind_at(toks, ctor) == Some(TokenKind::Lt) {
-        let mut depth: usize = 0;
-        let mut close = None;
-        // Bounded: one turn per token, to the end at most.
-        for (n, tok) in toks.iter().enumerate().skip(ctor) {
-            match tok.kind {
-                TokenKind::Lt | TokenKind::OpenParen | TokenKind::OpenBracket => depth += 1,
-                TokenKind::Gt if n >= 1 && kind_at(toks, n - 1) == Some(TokenKind::Minus) => {}
-                TokenKind::Gt | TokenKind::CloseParen | TokenKind::CloseBracket => {
-                    let Some(less) = depth.checked_sub(1) else { return false };
-                    depth = less;
-                    if depth == 0 {
-                        close = Some(n);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let Some(close) = close else { return false };
+        let Some(close) = matching_angle(toks, ctor) else { return false };
         if !sep_at(toks, close + 1) {
             return false;
         }
@@ -922,17 +878,17 @@ fn matching_angle(toks: &[Tok<'_>], open: usize) -> Option<usize> {
     let mut group: usize = 0;
     // Bounded: one turn per token, to the end at most.
     for (n, tok) in toks.iter().enumerate().skip(open) {
-        match tok.kind {
-            k if opens(k) => group += 1,
-            k if closes(k) => group = group.checked_sub(1)?,
-            TokenKind::Lt if group == 0 => angle += 1,
-            TokenKind::Gt if group == 0 && !(n >= 1 && kind_at(toks, n - 1) == Some(TokenKind::Minus)) => {
-                angle = angle.checked_sub(1)?;
-                if angle == 0 {
-                    return Some(n);
-                }
+        if opens(tok.kind) {
+            group += 1;
+        } else if closes(tok.kind) {
+            group = group.checked_sub(1)?;
+        } else if tok.kind == TokenKind::Lt && group == 0 {
+            angle += 1;
+        } else if tok.kind == TokenKind::Gt && group == 0 && !(n >= 1 && kind_at(toks, n - 1) == Some(TokenKind::Minus)) {
+            angle = angle.checked_sub(1)?;
+            if angle == 0 {
+                return Some(n);
             }
-            _ => {}
         }
     }
     None
@@ -945,21 +901,20 @@ fn split_angle_args<'a, 't>(inner: &'a [Tok<'t>]) -> Vec<&'a [Tok<'t>]> {
     let mut angle: usize = 0;
     let mut group: usize = 0;
     for (i, tok) in inner.iter().enumerate() {
-        match tok.kind {
-            k if opens(k) => group += 1,
-            k if closes(k) => group = group.saturating_sub(1),
-            TokenKind::Lt if group == 0 => angle += 1,
-            TokenKind::Gt if group == 0 && !(i >= 1 && inner[i - 1].kind == TokenKind::Minus) => {
-                angle = angle.saturating_sub(1);
+        if opens(tok.kind) {
+            group += 1;
+        } else if closes(tok.kind) {
+            group = group.saturating_sub(1);
+        } else if tok.kind == TokenKind::Lt && group == 0 {
+            angle += 1;
+        } else if tok.kind == TokenKind::Gt && group == 0 && !(i >= 1 && inner[i - 1].kind == TokenKind::Minus) {
+            angle = angle.saturating_sub(1);
+        } else if tok.kind == TokenKind::Comma && group == 0 && angle == 0 {
+            let slice = &inner[start..i];
+            if !slice.is_empty() {
+                out.push(slice);
             }
-            TokenKind::Comma if group == 0 && angle == 0 => {
-                let slice = &inner[start..i];
-                if !slice.is_empty() {
-                    out.push(slice);
-                }
-                start = i + 1;
-            }
-            _ => {}
+            start = i + 1;
         }
     }
     let tail = &inner[start..];
@@ -1001,23 +956,22 @@ fn type_tokens_store_alloc(ty: &[Tok<'_>]) -> bool {
                     let mut group: usize = 0;
                     let mut angle: usize = 0;
                     while i < ty.len() {
-                        match ty[i].kind {
-                            k if opens(k) => group += 1,
-                            k if closes(k) => {
-                                if group == 0 {
-                                    break;
-                                }
-                                group -= 1;
+                        if opens(ty[i].kind) {
+                            group += 1;
+                        } else if closes(ty[i].kind) {
+                            if group == 0 {
+                                break;
                             }
-                            TokenKind::Lt if group == 0 => angle += 1,
-                            TokenKind::Gt if group == 0 && !(i >= 1 && ty[i - 1].kind == TokenKind::Minus) => {
-                                if angle == 0 {
-                                    break;
-                                }
-                                angle -= 1;
+                            group -= 1;
+                        } else if ty[i].kind == TokenKind::Lt && group == 0 {
+                            angle += 1;
+                        } else if ty[i].kind == TokenKind::Gt && group == 0 && !(i >= 1 && ty[i - 1].kind == TokenKind::Minus) {
+                            if angle == 0 {
+                                break;
                             }
-                            TokenKind::Comma if group == 0 && angle == 0 => break,
-                            _ => {}
+                            angle -= 1;
+                        } else if ty[i].kind == TokenKind::Comma && group == 0 && angle == 0 {
+                            break;
                         }
                         i += 1;
                     }
@@ -1068,15 +1022,16 @@ fn braced_fields_store_alloc(body: &[Tok<'_>]) -> bool {
             let mut group: usize = 0;
             let mut angle: usize = 0;
             while end < body.len() {
-                match body[end].kind {
-                    k if opens(k) => group += 1,
-                    k if closes(k) => group = group.saturating_sub(1),
-                    TokenKind::Lt if group == 0 => angle += 1,
-                    TokenKind::Gt if group == 0 && !(end >= 1 && body[end - 1].kind == TokenKind::Minus) => {
-                        angle = angle.saturating_sub(1);
-                    }
-                    TokenKind::Comma | TokenKind::Eq if group == 0 && angle == 0 => break,
-                    _ => {}
+                if opens(body[end].kind) {
+                    group += 1;
+                } else if closes(body[end].kind) {
+                    group = group.saturating_sub(1);
+                } else if body[end].kind == TokenKind::Lt && group == 0 {
+                    angle += 1;
+                } else if body[end].kind == TokenKind::Gt && group == 0 && !(end >= 1 && body[end - 1].kind == TokenKind::Minus) {
+                    angle = angle.saturating_sub(1);
+                } else if matches!(body[end].kind, TokenKind::Comma | TokenKind::Eq) && group == 0 && angle == 0 {
+                    break;
                 }
                 end += 1;
             }
@@ -1089,14 +1044,13 @@ fn braced_fields_store_alloc(body: &[Tok<'_>]) -> bool {
                 i += 1;
                 let mut group: usize = 0;
                 while i < body.len() {
-                    match body[i].kind {
-                        k if opens(k) => group += 1,
-                        k if closes(k) => group = group.saturating_sub(1),
-                        TokenKind::Comma if group == 0 => {
-                            i += 1;
-                            break;
-                        }
-                        _ => {}
+                    if opens(body[i].kind) {
+                        group += 1;
+                    } else if closes(body[i].kind) {
+                        group = group.saturating_sub(1);
+                    } else if body[i].kind == TokenKind::Comma && group == 0 {
+                        i += 1;
+                        break;
                     }
                     i += 1;
                 }
@@ -1135,20 +1089,19 @@ fn tuple_fields_store_alloc(body: &[Tok<'_>]) -> bool {
         type_tokens_store_alloc(&slice[i..])
     };
     for (i, tok) in body.iter().enumerate() {
-        match tok.kind {
-            k if opens(k) => group += 1,
-            k if closes(k) => group = group.saturating_sub(1),
-            TokenKind::Lt if group == 0 => angle += 1,
-            TokenKind::Gt if group == 0 && !(i >= 1 && body[i - 1].kind == TokenKind::Minus) => {
-                angle = angle.saturating_sub(1);
+        if opens(tok.kind) {
+            group += 1;
+        } else if closes(tok.kind) {
+            group = group.saturating_sub(1);
+        } else if tok.kind == TokenKind::Lt && group == 0 {
+            angle += 1;
+        } else if tok.kind == TokenKind::Gt && group == 0 && !(i >= 1 && body[i - 1].kind == TokenKind::Minus) {
+            angle = angle.saturating_sub(1);
+        } else if tok.kind == TokenKind::Comma && group == 0 && angle == 0 {
+            if check_field(&body[start..i]) {
+                return true;
             }
-            TokenKind::Comma if group == 0 && angle == 0 => {
-                if check_field(&body[start..i]) {
-                    return true;
-                }
-                start = i + 1;
-            }
-            _ => {}
+            start = i + 1;
         }
     }
     start < body.len() && check_field(&body[start..])
@@ -1168,14 +1121,13 @@ fn enum_body_stores_alloc(body: &[Tok<'_>]) -> bool {
             i += 1;
             let mut group: usize = 0;
             while i < body.len() {
-                match body[i].kind {
-                    k if opens(k) => group += 1,
-                    k if closes(k) => group = group.saturating_sub(1),
-                    TokenKind::Comma if group == 0 => {
-                        i += 1;
-                        break;
-                    }
-                    _ => {}
+                if opens(body[i].kind) {
+                    group += 1;
+                } else if closes(body[i].kind) {
+                    group = group.saturating_sub(1);
+                } else if body[i].kind == TokenKind::Comma && group == 0 {
+                    i += 1;
+                    break;
                 }
                 i += 1;
             }
@@ -1226,12 +1178,14 @@ fn adt_stores_allocator(toks: &[Tok<'_>], at: usize, kind_word: &str) -> bool {
         if word_at(toks, pos) == Some("where") {
             let mut group: usize = 0;
             for tok in toks.iter().skip(pos + 1) {
-                match tok.kind {
-                    TokenKind::Semi if group == 0 => break,
-                    k if opens(k) => group += 1,
-                    k if closes(k) => group = group.saturating_sub(1),
-                    _ if tok.word() == Some("Allocator") => return true,
-                    _ => {}
+                if tok.kind == TokenKind::Semi && group == 0 {
+                    break;
+                } else if opens(tok.kind) {
+                    group += 1;
+                } else if closes(tok.kind) {
+                    group = group.saturating_sub(1);
+                } else if tok.word() == Some("Allocator") {
+                    return true;
                 }
             }
         }
@@ -1242,21 +1196,19 @@ fn adt_stores_allocator(toks: &[Tok<'_>], at: usize, kind_word: &str) -> bool {
     let mut open_brace = None;
     // Bounded: one turn per token, to the end at most.
     while pos < toks.len() {
-        match toks[pos].kind {
-            TokenKind::OpenBrace if group == 0 => {
-                open_brace = Some(pos);
-                break;
-            }
-            TokenKind::Semi if group == 0 => return false,
-            k if opens(k) => group += 1,
-            k if closes(k) => {
-                let Some(less) = group.checked_sub(1) else { return false };
-                group = less;
-            }
-            _ => {
-                if word_at(toks, pos) == Some("Allocator") {
-                    return true;
-                }
+        if toks[pos].kind == TokenKind::OpenBrace && group == 0 {
+            open_brace = Some(pos);
+            break;
+        } else if toks[pos].kind == TokenKind::Semi && group == 0 {
+            return false;
+        } else if opens(toks[pos].kind) {
+            group += 1;
+        } else if closes(toks[pos].kind) {
+            let Some(less) = group.checked_sub(1) else { return false };
+            group = less;
+        } else {
+            if word_at(toks, pos) == Some("Allocator") {
+                return true;
             }
         }
         pos += 1;
@@ -1275,15 +1227,29 @@ fn sites_of(toks: &[Tok<'_>], allowed: &BTreeSet<String>) -> Vec<FileSite> {
     let own = own_heads(toks, &["fs"]);
     let own_types = own_heads(toks, &["Vec", "Box", "String", "Rc", "Arc"]);
     let allows = |name: Option<&str>| name.is_some_and(|it| allowed.contains(it));
-    let locks = lock_spans(toks);
+    // Track inclusive spans once in source order instead of searching every span per lock.
+    let mut use_end = None;
+    let mut exception_end = None;
     let mut out = Vec::new();
     // Bounded: one turn per token.
     for (at, tok) in toks.iter().enumerate() {
+        if let Some(attr) = attribute(toks, at).filter(|attr| {
+            !attr.inner
+                && attr.to >= attr.from + 4
+                && word_at(toks, attr.from) == Some("blaze")
+                && sep_at(toks, attr.from + 1)
+                && word_at(toks, attr.from + 3) == Some("lock_exception")
+        }) {
+            exception_end = exception_end.max(Some(reason_end(toks, attr.after)));
+        }
         let Some(word) = tok.word() else { continue };
+        if word == "use" && tok.kind == TokenKind::Ident && kind_at(toks, at + 1) != Some(TokenKind::Lt) && use_end < Some(at) {
+            use_end = Some((at + 1..toks.len()).find(|n| toks[*n].kind == TokenKind::Semi).unwrap_or(toks.len() - 1));
+        }
         let mut push = |what: What| out.push((tok.line, what, tok.test, tok.core));
-        if LOCK_TYPES.contains(&word) && lock_ctor_at(toks, at, &locks.uses) {
+        if LOCK_TYPES.contains(&word) && use_end < Some(at) && lock_ctor_at(toks, at) {
             push(What::Lock);
-            if !locks.reasons.iter().any(|(from, to)| *from <= at && at <= *to) {
+            if exception_end < Some(at) {
                 push(What::LockNoReason);
             }
         }
@@ -1331,11 +1297,12 @@ fn sites_of(toks: &[Tok<'_>], allowed: &BTreeSet<String>) -> Vec<FileSite> {
                     let mut state = false;
                     // Bounded: the type's tokens, to its `=` or `;`.
                     for it in toks.iter().skip(at + 3) {
-                        match it.kind {
-                            TokenKind::Eq | TokenKind::Semi if depth == 0 => break,
-                            kind if opens(kind) => depth += 1,
-                            kind if closes(kind) => depth = depth.saturating_sub(1),
-                            _ => {}
+                        if matches!(it.kind, TokenKind::Eq | TokenKind::Semi) && depth == 0 {
+                            break;
+                        } else if opens(it.kind) {
+                            depth += 1;
+                        } else if closes(it.kind) {
+                            depth = depth.saturating_sub(1);
                         }
                         if let Some(w) = it.word() {
                             state |= stateful(w);
@@ -2545,6 +2512,8 @@ pub(super) fn selftest() {
             == vec![(2, What::Lock), (2, What::LockNoReason), (4, What::Lock), (5, What::Lock), (5, What::LockNoReason), (10, What::Lock), (10, What::Lock)],
         &format!("the lock sites: {lock_sites:?}"),
     );
+    let captured = scan_tokens("fn f() -> impl Sized + use<> { Lock::new(0) }", false, false);
+    expect(shipped(&captured).contains(&(1, What::LockNoReason)), "precise captures do not hide lock constructors");
     // A struct literal's field: the reason covers that field alone; an `if`'s `else` is the
     // same statement.
     let fields = scan_tokens(

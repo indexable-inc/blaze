@@ -89,9 +89,9 @@ fn diff_lines(a_mid: &str, a_off: usize, b_mid: &str, b_off: usize, ops: &mut Ve
     let mut i = 0;
     while i < line_ops.len() {
         if line_ops[i].tag == Tag::Delete
-            && let Some(ins) = line_ops.get(i + 1)
-            && ins.tag == Tag::Insert
+            && line_ops.get(i + 1).is_some_and(|op| op.tag == Tag::Insert)
         {
+            let ins = &line_ops[i + 1];
             let del = &line_ops[i];
             let a_start = a_pos[del.old.start];
             let a_end = a_pos[del.old.end];
@@ -224,7 +224,9 @@ struct Op {
 }
 
 fn myers<T: PartialEq>(old: &[T], new: &[T]) -> Vec<Op> {
-    let max_d = (old.len() + new.len()).div_ceil(2) + 1;
+    // Bound both diagonal storage and search on unrelated multiline snapshots.
+    // Every character-level hunk still fits in the full search.
+    let max_d = (old.len() + new.len()).min(CHAR_DIFF_LIMIT).div_ceil(2) + 1;
     let mut forward = V::new(max_d);
     let mut backward = V::new(max_d);
     let mut ops = Vec::new();
@@ -282,15 +284,20 @@ fn conquer<T: PartialEq>(
     n.end -= tail;
     let tail_old = o.end..o.end + tail;
     let tail_new = n.end..n.end + tail;
-    if o.is_empty() || n.is_empty() {
+    let split = if o.is_empty() || n.is_empty() {
+        None
+    } else {
+        middle_snake(old, &o, new, &n, forward, backward)
+    };
+    if let Some((x, y)) = split {
+        conquer(old, o.start..x, new, n.start..y, forward, backward, ops);
+        conquer(old, x..o.end, new, y..n.end, forward, backward, ops);
+    } else {
+        // Above the edit budget, show the whole unmatched region as a replacement.
         let o_end = o.end;
         let n_start = n.start;
         push_op(ops, Tag::Delete, o, n_start..n_start);
         push_op(ops, Tag::Insert, o_end..o_end, n);
-    } else {
-        let (x, y) = middle_snake(old, &o, new, &n, forward, backward);
-        conquer(old, o.start..x, new, n.start..y, forward, backward, ops);
-        conquer(old, x..o.end, new, y..n.end, forward, backward, ops);
     }
     push_op(ops, Tag::Equal, tail_old, tail_new);
 }
@@ -302,13 +309,17 @@ fn middle_snake<T: PartialEq>(
     n: &Range<usize>,
     forward: &mut V,
     backward: &mut V,
-) -> (usize, usize) {
+) -> Option<(usize, usize)> {
     let (rows, cols) = (o.len(), n.len());
     let delta = rows as isize - cols as isize;
     let odd = delta & 1 == 1;
     forward[1] = 0;
     backward[1] = 0;
-    for d in 0..=(rows + cols).div_ceil(2) as isize {
+    let limit = forward.offset - 1;
+    if delta.abs() > 2 * limit {
+        return None;
+    }
+    for d in 0..=limit {
         for k in (-d..=d).rev().step_by(2) {
             let mut x = if k == -d || (k != d && forward[k - 1] < forward[k + 1]) {
                 forward[k + 1]
@@ -322,7 +333,7 @@ fn middle_snake<T: PartialEq>(
             }
             forward[k] = x;
             if odd && (k - delta).abs() < d && forward[k] + backward[-(k - delta)] >= rows {
-                return (o.start + start.0, n.start + start.1);
+                return Some((o.start + start.0, n.start + start.1));
             }
         }
         for k in (-d..=d).rev().step_by(2) {
@@ -339,30 +350,25 @@ fn middle_snake<T: PartialEq>(
             }
             backward[k] = x;
             if !odd && (k - delta).abs() <= d && backward[k] + forward[-(k - delta)] >= rows {
-                return (o.end - x, n.end - y);
+                return Some((o.end - x, n.end - y));
             }
         }
     }
-    unreachable!("the forward and backward searches of Myers' algorithm always meet")
+    None
 }
 
 fn push_op(ops: &mut Vec<Op>, tag: Tag, old: Range<usize>, new: Range<usize>) {
     if old.is_empty() && new.is_empty() {
         return;
     }
-    if tag == Tag::Delete
-        && let Some(last) = ops.last()
-        && last.tag == Tag::Insert
-    {
+    if tag == Tag::Delete && ops.last().is_some_and(|last| last.tag == Tag::Insert) {
         let Some(insert) = ops.pop() else { return };
         let old_end = old.end;
         push_op(ops, Tag::Delete, old, insert.new.start..insert.new.start);
         push_op(ops, Tag::Insert, old_end..old_end, insert.new);
         return;
     }
-    if let Some(last) = ops.last_mut()
-        && last.tag == tag
-    {
+    if let Some(last) = ops.last_mut().filter(|last| last.tag == tag) {
         debug_assert_eq!(last.old.end, old.start);
         debug_assert_eq!(last.new.end, new.start);
         last.old.end = old.end;

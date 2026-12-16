@@ -85,6 +85,9 @@ use blaze_script::{
 use blaze_sha256::Sha256;
 use blaze_toolchain::{ToolchainId, ToolchainView};
 
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+
 const SCRIPT: &str = "smoke";
 /// The quote's first line; the number is its format's version, raised on any change to it.
 const HEADER: &str = "blaze-smoke 2";
@@ -306,9 +309,9 @@ fn parse_quote(text: &str) -> Result<Quote, String> {
         let Some(line) = body.get(at) else { return Err("the quote ends before its `verdict` line".to_owned()) };
         if let Some(verdict) = line.strip_prefix("verdict ") {
             break match verdict.strip_prefix("FAILED ") {
-                _ if verdict == "ok" => Verdict::Ok,
+                None if verdict == "ok" => Verdict::Ok,
                 Some(why) if !why.trim().is_empty() => Verdict::Failed(why.to_owned()),
-                _ => return Err(format!("the quote's `verdict {verdict}` is neither `ok` nor `FAILED <why>`")),
+                None | Some(_) => return Err(format!("the quote's `verdict {verdict}` is neither `ok` nor `FAILED <why>`")),
             };
         }
         steps.push(parse_line(line)?);
@@ -332,7 +335,7 @@ fn parse_quote(text: &str) -> Result<Quote, String> {
     match (&verdict, all_ok) {
         (Verdict::Ok, false) => return Err("the quote says `verdict ok` over a step that is not ok".to_owned()),
         (Verdict::Failed(_), true) => return Err("the quote says `verdict FAILED` with every step ok".to_owned()),
-        _ => {}
+        (Verdict::Ok, true) | (Verdict::Failed(_), false) => {}
     }
     Ok(Quote {
         tree: tree.to_owned(),
@@ -359,7 +362,7 @@ fn parse_line(line: &str) -> Result<Line, String> {
     let (Some(project), Some(step), Some(word), Some(time), None) = (words.next(), words.next(), words.next(), words.next(), words.next()) else {
         return Err(format!("the quote's line `{line}` is not `<project> <step> <outcome> <time>`"));
     };
-    let named = !project.is_empty() && project.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    let named = PROJECTS.contains(&project);
     let (Some(step), Some(word), true) = (Step::of(step), Word::of(word), named) else {
         return Err(format!("the quote's line `{line}` names no project, step and outcome this script knows"));
     };
@@ -368,7 +371,7 @@ fn parse_line(line: &str) -> Result<Line, String> {
         _ => {
             let parsed = time.strip_suffix('s').and_then(|it| it.split_once('.')).and_then(|(whole, tenth)| {
                 let tenth = (tenth.len() == 1).then(|| tenth.parse::<u64>().ok()).flatten()?;
-                Some(whole.parse::<u64>().ok()? * 10 + tenth)
+                whole.parse::<u64>().ok()?.checked_mul(10)?.checked_add(tenth)
             });
             Some(parsed.ok_or_else(|| format!("the quote's line `{line}` has a time that is not `<seconds>.<tenth>s` or `-`"))?)
         }
@@ -687,7 +690,7 @@ impl Smoke {
         let words: &[&str] = match step {
             Step::Check => &["check"],
             Step::Test => &["test"],
-            _ => &["run"],
+            Step::Cold | Step::NoOp | Step::BodyEdit | Step::Comment => &["run"],
         };
         let log = self.log(project, step.word());
         let ran = match child::run_logged(&self.argv(words), dir, &self.env(home), &log, step.limit()) {
@@ -716,7 +719,7 @@ impl Smoke {
             let out = log.with_extension("out");
             let outcome = match read_text_lossy(&out) {
                 Err(e) => Outcome::Failed(format!("its output {}: {e}", out.display())),
-                Ok(text) if text.lines().any(|it| it.contains(CHECK_SAYS)) => Outcome::Ok,
+                Ok(text) if text.lines().any(|it| it.trim() == CHECK_SAYS) => Outcome::Ok,
                 Ok(text) => Outcome::Failed(format!(
                     "exited {CHECK_STATUS} and printed no `{CHECK_SAYS}` line (its last line: `{}`)",
                     text.lines().last().unwrap_or("").trim_end()
@@ -792,7 +795,7 @@ impl Smoke {
                     );
                     (Outcome::Skipped, None)
                 }
-                _ => {
+                None | Some(_) => {
                     if matches!(step, Step::BodyEdit | Step::Comment) {
                         let (body, comment) = step.source_state();
                         if let Err(why) = write_source(&dir, project, body, comment) {
@@ -909,6 +912,9 @@ fn smoke(it: &Run) -> ! {
     if !blaze.is_file() {
         fail(SCRIPT, &format!("the blaze {} is not a file", blaze.display()));
     }
+    if blaze.to_str().is_none() {
+        fail(SCRIPT, &format!("the executable path is not UTF-8: {blaze:?}"));
+    }
     let work = PathBuf::from(&it.work);
     match std::fs::read_dir(&work) {
         Ok(mut listed) => {
@@ -919,11 +925,10 @@ fn smoke(it: &Run) -> ! {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => fail(SCRIPT, &format!("the work directory {}: {e}", work.display())),
     }
-    if let Err(e) = std::fs::create_dir_all(work.join("logs")) {
+    if let Err(e) = std::fs::create_dir_all(&work).and_then(|()| std::fs::create_dir(work.join("logs"))) {
         fail(SCRIPT, &format!("the work directory {}: {e}", work.display()));
     }
     let work = canon("work", &it.work);
-    #[allow(clippy::disallowed_methods, reason = "a script hands its own HOME and PATH to the blaze it runs, and resolves its ambient BLAZE_HOME toolchain shelf")]
     let (home_dir, ambient_blaze_home, path) = (
         std::env::var_os("HOME"),
         std::env::var_os(blaze_paths::env_vars::BLAZE_HOME),
@@ -960,7 +965,7 @@ fn smoke(it: &Run) -> ! {
     let text = quote.text();
     print!("{text}");
     let at = work.join("quote.txt");
-    if let Err(e) = std::fs::write(&at, &text) {
+    if let Err(e) = atomic::write(&at, text.as_bytes()) {
         fail(SCRIPT, &format!("{} could not be written: {e}", at.display()));
     }
     eprintln!("{SCRIPT}: the quote is in {} (land.py's `smoke`); the logs are in {}", at.display(), work.join("logs").display());
@@ -969,7 +974,9 @@ fn smoke(it: &Run) -> ! {
 
 fn main() {
     let mut args = Vec::new_in(Global);
-    args.extend(std::env::args().skip(1));
+    args.extend(std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| blaze_script::fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}")))));
     match args.as_slice() {
         [one] => match input::parse::<Asked>(one, SCRIPT) {
             Asked::Run(run) => smoke(&run),

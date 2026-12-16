@@ -1111,7 +1111,6 @@ impl Para {
 
 impl Shaped {
     /// `text` shaped for [`Layout::wrap`]: as [`Layout::rich_with`] sets it, at any width.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         fonts: &mut Fonts,
         text: &str,
@@ -1126,7 +1125,6 @@ impl Shaped {
 
     /// [`Shaped::new`], keeping each piece `prev` shaped that the text still has as it was (a reply streaming in shapes
     /// only its last paragraph again; a displayed formula's indent moving with the width, only the formula's paragraph).
-    #[allow(clippy::too_many_arguments)]
     pub fn after(
         fonts: &mut Fonts,
         prev: Option<&Shaped>,
@@ -1165,7 +1163,6 @@ impl Shaped {
     }
 
     /// What the text's lines are measured from, its pieces not yet shaped.
-    #[allow(clippy::too_many_arguments)]
     fn unbroken(
         fonts: &mut Fonts,
         text: &str,
@@ -1590,7 +1587,6 @@ impl Layout {
 
     /// [`Layout::rich`] with room left for each of `holes`: where a hole stands in the text is a no-break space made as wide
     /// as the hole, and a line that holds one is as tall as the hole needs.
-    #[allow(clippy::too_many_arguments)]
     pub fn rich_with(
         fonts: &mut Fonts,
         text: &str,
@@ -1771,7 +1767,6 @@ impl Layout {
 
     /// The layout as the typesetter alone sets it, typesetting the text and every line afresh: what [`Layout::wrap`] must match.
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
     fn typeset(
         fonts: &mut Fonts,
         text: &str,
@@ -1787,7 +1782,6 @@ impl Layout {
 
     /// [`Layout::typeset`] with `bands`: what [`Layout::wrap_with`] must match.
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
     fn typeset_with(
         fonts: &mut Fonts,
         text: &str,
@@ -1966,7 +1960,6 @@ fn optical_rise(font: &Font) -> f32 {
 
 /// The set line `set` as a [`Line`], its baseline and optical middle from `font` ([`Metrics`]).
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 fn make_line(
     set: Rc<SetLine>,
     font: &Font,
@@ -2201,7 +2194,6 @@ impl GlyphCache {
     /// outline's origin, y down) at `scale` pixels to the em and subpixel step `sub` across, filled or stroked `stroke` ems
     /// wide; `key` names the shape (math.rs `Item::Path`). The entry's `left` and `top` place it from the origin like a
     /// glyph's. Rasterised on first use, like [`GlyphCache::get`].
-    #[allow(clippy::too_many_arguments)]
     pub fn outline(
         &mut self,
         key: u64,
@@ -2240,6 +2232,9 @@ impl GlyphCache {
         if let Some(e) = self.map.get(&key) {
             return *e;
         }
+        if w == 0 || h == 0 || w > self.size || h > self.size || (w as usize).checked_mul(h as usize) != Some(alpha.len()) {
+            return None;
+        }
         let Some((x, y)) = self.packer.alloc(w, h) else {
             self.full = true;
             return None;
@@ -2254,7 +2249,6 @@ impl GlyphCache {
     /// The atlas entry for `glyph` of `font` drawn scaled `sx` by `sy` pixels a point with its origin at (`tx`, `ty`)
     /// pixels from a cell's bottom-left corner (y up): a glyph constrained into a terminal cell
     /// ([`nerd_rules::Constraint`]). Its `left` and `top` are from that corner.
-    #[allow(clippy::too_many_arguments)]
     pub fn get_placed(
         &mut self,
         fonts: &Fonts,
@@ -2281,12 +2275,21 @@ impl GlyphCache {
             font::Bitmap { left: 0, top: 0, w: 0, h: 0, colour: false, rgba: Vec::new() }
         } else {
             let colour = f.colour();
-            let x0 = (tx + bx * sx).floor() as i32 - 1;
-            let y0 = (ty + by * sy).floor() as i32 - 1;
-            let x1 = (tx + (bx + bw) * sx).ceil() as i32 + 1;
-            let y1 = (ty + (by + bh) * sy).ceil() as i32 + 1;
+            let x0 = (tx + bx * sx).floor() - 1.0;
+            let y0 = (ty + by * sy).floor() - 1.0;
+            let x1 = (tx + (bx + bw) * sx).ceil() + 1.0;
+            let y1 = (ty + (by + bh) * sy).ceil() + 1.0;
+            let range = f64::from(i32::MIN)..=f64::from(i32::MAX);
+            let fits = 1.0..=f64::from(self.size);
+            if !range.contains(&x0) || !range.contains(&x1) || !range.contains(&y0) || !range.contains(&y1)
+                || !fits.contains(&(x1 - x0)) || !fits.contains(&(y1 - y0))
+            {
+                return None;
+            }
             let (w, hh) = ((x1 - x0) as usize, (y1 - y0) as usize);
-            let mut buf = vec![0u8; w * hh * if colour { 4 } else { 1 }];
+            let (x0, y0, y1) = (x0 as i32, y0 as i32, y1 as i32);
+            let len = w.checked_mul(hh)?.checked_mul(if colour { 4 } else { 1 })?;
+            let mut buf = vec![0u8; len];
             f.draw_placed(glyph, &mut buf, w, hh, x0, y0, sx, sy, tx, ty);
             let rgba = if colour { buf } else { buf.iter().flat_map(|&c| [c; 4]).collect() };
             font::Bitmap { left: x0, top: y1, w: w as u32, h: hh as u32, colour, rgba }

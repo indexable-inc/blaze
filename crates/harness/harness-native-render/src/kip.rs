@@ -145,8 +145,11 @@ impl Mascots {
             return Some(m.clone());
         }
         let bytes: &[u8] = bytemuck::cast_slice::<Vertex, u8>(&q.mesh);
+        if bytes.is_empty() {
+            return None;
+        }
         // SAFETY: the bytes are live for the call and Metal copies them into the new buffer.
-        let buf = unsafe { self.dev.newBufferWithBytes_length_options(NonNull::new(bytes.as_ptr().cast_mut().cast())?, bytes.len().max(16), MTLResourceOptions::StorageModeShared) }?;
+        let buf = unsafe { self.dev.newBufferWithBytes_length_options(NonNull::new(bytes.as_ptr().cast_mut().cast())?, bytes.len(), MTLResourceOptions::StorageModeShared) }?;
         self.meshes.insert(q.mesh_key, (buf.clone(), q.mesh.len()));
         Some((buf, q.mesh.len()))
     }

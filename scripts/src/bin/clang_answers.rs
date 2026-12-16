@@ -34,6 +34,9 @@ use blaze_script::{
     json, os_error, run_within,
 };
 
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+
 const SCRIPT: &str = "clang_answers";
 /// The one form of the table this script reads and writes.
 const FORM: u64 = 1;
@@ -71,10 +74,10 @@ impl Input for Given {
             return Err(InputError(format!("{} is an absolute path, not {shelf}", f.at("shelf"))));
         }
         let sdk = f.str_or_null("sdk")?.filter(|it| !it.is_empty());
-        if let Some(sdk) = &sdk
-            && !Path::new(sdk).is_absolute()
-        {
-            return Err(InputError(format!("{} is an absolute path, not {sdk}", f.at("sdk"))));
+        if let Some(sdk) = &sdk {
+            if !Path::new(sdk).is_absolute() {
+                return Err(InputError(format!("{} is an absolute path, not {sdk}", f.at("sdk"))));
+            }
         }
         Ok(Given { shelf, sdk, table: text_of("table")?, work: text_of("work")?, deadline: Duration::from_secs(secs.unsigned_abs()) })
     }
@@ -87,19 +90,15 @@ fn hex(bytes: &[u8]) -> String {
 
 /// A row's string field, or the script fails naming the row and the field.
 fn row_text<'r>(row: &'r Map, at: usize, name: &str) -> &'r str {
-    match row.get(name) {
-        Some(Value::Text(it)) => it,
-        _ => fail(SCRIPT, &format!("rows[{at}].{name} is a string")),
-    }
+    row.get(name).and_then(Value::as_str).unwrap_or_else(|| fail(SCRIPT, &format!("rows[{at}].{name} is a string")))
 }
 
 /// A row's map of strings to strings (`env`, `files`), in the table's order.
 fn row_pairs<'r>(row: &'r Map, at: usize, name: &str) -> Vec<(&'r str, &'r str)> {
     let Some(Value::Map(map)) = row.get(name) else { fail(SCRIPT, &format!("rows[{at}].{name} is an object")) };
     map.iter()
-        .map(|(key, value)| match value {
-            Value::Text(it) => (key, it.as_str()),
-            _ => fail(SCRIPT, &format!("rows[{at}].{name}.{key} is a string")),
+        .map(|(key, value)| {
+            (key, value.as_str().unwrap_or_else(|| fail(SCRIPT, &format!("rows[{at}].{name}.{key} is a string"))))
         })
         .collect()
 }
@@ -161,23 +160,22 @@ fn answer(given: &Given, sources: &Map, row: &Map, at: usize) -> Value {
         .iter()
         .map(|arg| arg.as_str().unwrap_or_else(|| fail(SCRIPT, &format!("rows[{at}].args holds strings"))))
         .collect();
-    let out_dir = format!("{}/{at}", given.work.trim_end_matches('/'));
-    if let Err(e) = std::fs::create_dir_all(&out_dir) {
-        fail(SCRIPT, &os_error(&e, &out_dir));
-    }
-    if std::fs::read_dir(&out_dir).map(|mut it| it.next().is_some()).unwrap_or(true) {
-        fail(SCRIPT, &format!("{out_dir} is not an empty folder: `work` must start empty"));
-    }
+    // The child runs inside this directory, so relative paths would resolve twice.
+    let work = std::path::absolute(&given.work).unwrap_or_else(|e| fail(SCRIPT, &os_error(&e, &given.work)));
+    let work = work.to_str().unwrap_or_else(|| fail(SCRIPT, "work path is not UTF-8"));
+    let dir = Path::new(work).join(at.to_string());
+    let out_dir = dir.to_str().unwrap_or_else(|| fail(SCRIPT, "row path is not UTF-8")).to_owned();
+    std::fs::create_dir_all(&given.work).unwrap_or_else(|e| fail(SCRIPT, &os_error(&e, &given.work)));
+    std::fs::create_dir(&dir).unwrap_or_else(|e| fail(SCRIPT, &os_error(&e, &out_dir)));
     // Every placeholder the row names, with its host path, longest host path first.
     let mut paths: Vec<(String, String)> = Vec::new();
     for spelled in args.iter().copied().chain(row_pairs(row, at, "files").into_iter().map(|(guest, _)| guest)) {
-        if let Some(name) = placeholder(spelled)
-            && !paths.iter().any(|(have, _)| have == spelled)
-        {
+        if let Some(name) = placeholder(spelled) {
             paths.push((spelled.to_owned(), format!("{out_dir}/{name}")));
         }
     }
     paths.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+    paths.dedup();
     for (guest, digest) in row_pairs(row, at, "files") {
         let Some(Value::Text(text)) = sources.get(digest) else {
             fail(SCRIPT, &format!("rows[{at}].files names {digest}, which `sources` lacks"))
@@ -196,6 +194,9 @@ fn answer(given: &Given, sources: &Map, row: &Map, at: usize) -> Value {
     let clang = format!("{}/{CLANG}", given.shelf.trim_end_matches('/'));
     let mut argv: Vec<String> = vec!["/usr/bin/env".to_owned(), "-i".to_owned()];
     for (name, value) in row_pairs(row, at, "env") {
+        if name.is_empty() || name.starts_with('-') || name.contains('=') {
+            fail(SCRIPT, &format!("rows[{at}].env has invalid name {name:?}"));
+        }
         argv.push(format!("{name}={}", to_host(value, &paths, &out_dir, given.sdk.as_deref())));
     }
     argv.push(clang);
@@ -205,11 +206,11 @@ fn answer(given: &Given, sources: &Map, row: &Map, at: usize) -> Value {
     argv.push("-fintegrated-cc1".to_owned());
     argv.push("--no-default-config".to_owned());
     argv.extend(args.iter().map(|arg| to_host(arg, &paths, &out_dir, given.sdk.as_deref())));
-    if let Some(sdk) = given.sdk.as_deref()
-        && !args.iter().any(|arg| arg.starts_with("-isysroot") || arg.starts_with("--sysroot"))
-    {
-        argv.push("-isysroot".to_owned());
-        argv.push(sdk.to_owned());
+    if let Some(sdk) = given.sdk.as_deref() {
+        if !args.iter().any(|arg| arg.starts_with("-isysroot") || arg.starts_with("--sysroot")) {
+            argv.push("-isysroot".to_owned());
+            argv.push(sdk.to_owned());
+        }
     }
     let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
     let ran = match run_within(&argv, Path::new(&out_dir), given.deadline) {
@@ -217,12 +218,13 @@ fn answer(given: &Given, sources: &Map, row: &Map, at: usize) -> Value {
         Ok(None) => fail(SCRIPT, &format!("rows[{at}] ran past {}s: {}", given.deadline.as_secs(), argv.join(" "))),
         Err(why) => fail(SCRIPT, &format!("rows[{at}]: {why}")),
     };
-    let (stdout, stderr) = (
-        to_guest(&ran.out(), &paths, &out_dir, given.sdk.as_deref()),
-        to_guest(&ran.err(), &paths, &out_dir, given.sdk.as_deref()),
-    );
+    let guest_output = |name: &str, bytes: &[u8]| {
+        let text = std::str::from_utf8(bytes).unwrap_or_else(|e| fail(SCRIPT, &format!("rows[{at}].{name}: {e}")));
+        to_guest(text, &paths, &out_dir, given.sdk.as_deref())
+    };
+    let (stdout, stderr) = (guest_output("stdout", &ran.stdout), guest_output("stderr", &ran.stderr));
     for (name, text) in [("stdout", &stdout), ("stderr", &stderr)] {
-        for (what, path) in [("the shelf", given.shelf.as_str()), ("the work folder", given.work.as_str())] {
+        for (what, path) in [("the shelf", given.shelf.as_str()), ("the work folder", work)] {
             if text.contains(path) {
                 fail(SCRIPT, &format!("rows[{at}]'s {name} names {what} ({path}), a machine path the table may not hold"));
             }
@@ -255,7 +257,9 @@ fn selftest() {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| blaze_script::fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}")))).collect();
     let one = match args.as_slice() {
         [one] if one == "selftest" => return selftest(),
         [one] => one,
@@ -295,7 +299,7 @@ fn main() {
         row.put("answer", answer);
         answered += 1;
     }
-    if let Err(e) = std::fs::write(&given.table, written(&table)) {
+    if let Err(e) = atomic::write(Path::new(&given.table), written(&table).as_bytes()) {
         fail(SCRIPT, &os_error(&e, &given.table));
     }
     println!("{SCRIPT}: answered {answered} rows of clang {clang}; {kept} already answered; {others} of other clangs left");

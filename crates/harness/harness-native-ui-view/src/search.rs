@@ -41,7 +41,7 @@ impl Search {
             }
             Edit::EraseWord => {
                 let t = self.query.trim_end().len();
-                let cut = self.query[..t].rfind(char::is_whitespace).map_or(0, |i| i + 1);
+                let cut = self.query[..t].char_indices().rfind(|(_, c)| c.is_whitespace()).map_or(0, |(i, c)| i + c.len_utf8());
                 self.query.truncate(cut);
             }
             Edit::Clear => self.query.clear(),

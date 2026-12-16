@@ -140,15 +140,15 @@ pub(super) fn summarize_samples(xs: &[f64]) -> SampleSummary {
     let q3 = percentile_sorted(&sorted, 0.75);
     let iqr = (q3 - q1).max(0.0);
 
-    let mut abs_devs: Vec<f64> = sorted.iter().map(|&x| (x - p50).abs()).collect();
+    let mut abs_devs: Vec<f64> = sorted.iter().map(|&x| (x - p50).abs().min(f64::MAX)).collect();
     abs_devs.sort_by(f64::total_cmp);
-    let mad = 1.4826 * median_sorted(&abs_devs);
+    let mad = (1.4826 * median_sorted(&abs_devs)).min(f64::MAX);
 
     let lo_fence = q1 - 1.5 * iqr;
     let hi_fence = q3 + 1.5 * iqr;
     let outliers = sorted.iter().filter(|&&x| x < lo_fence || x > hi_fence).count();
     let outlier_fraction = (outliers as f64) / (n as f64);
-    let p95_over_p50 = if p50 > 0.0 { p95 / p50 } else { 1.0 };
+    let p95_over_p50 = if p50 > 0.0 { (p95 / p50).min(f64::MAX) } else { 1.0 };
     let bimodal_or_noisy = p95_over_p50 > 1.5 || outlier_fraction > 0.15;
 
     SampleSummary {
@@ -183,7 +183,15 @@ fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     let lo = (lo_f as usize).min(n - 1);
     let hi = (lo + 1).min(n - 1);
     let frac = pos - lo_f;
-    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+    let (a, b) = (sorted[lo], sorted[hi]);
+    if a < 0.0 && b > 0.0 {
+        // Opposite signs can overflow b - a.
+        a * (1.0 - frac) + b * frac
+    } else if frac <= 0.5 {
+        a + (b - a) * frac
+    } else {
+        b - (b - a) * (1.0 - frac)
+    }
 }
 
 fn median_sorted(sorted: &[f64]) -> f64 {
@@ -269,7 +277,7 @@ impl ModelFit {
             | ComplexityClass::NLogN
             | ComplexityClass::Quadratic
             | ComplexityClass::Cubic => self.c0 + self.c1 * self.class.basis(n_pos),
-            ComplexityClass::PowerLaw => self.c0 + self.c1 * n_pos.powf(self.exponent),
+            ComplexityClass::PowerLaw => (self.c1.ln() + self.exponent * n_pos.ln()).exp(),
         };
         finite_or(raw.max(0.0), 1e18).min(1e18)
     }
@@ -360,27 +368,34 @@ pub(super) fn fit_scaling(points: &[ScalingPoint]) -> Result<ScalingReport, Stri
 
     // 1. Theil-Sen robust median slope on (log2 N, log2 T(N)) + tie-adjusted Sen 95% CI.
     let log2_pts: Vec<(f64, f64)> = pts.iter().map(|p| (p.n.log2(), p.wall_ms.log2())).collect();
-    let mut slopes: Vec<f64> = Vec::with_capacity(pts.len().saturating_mul(pts.len()) / 2);
+    let mut slopes: Vec<f64> = Vec::new();
     for (i, &(x_i, y_i)) in log2_pts.iter().enumerate() {
-        for &(x_j, y_j) in &log2_pts[(i + 1)..] {
-            let dx = x_j - x_i;
-            if dx > 1e-12 {
-                slopes.push((y_j - y_i) / dx);
-            }
+        let tail = &log2_pts[(i + 1)..];
+        let tied = tail.partition_point(|&(x, _)| x - x_i <= 1e-12);
+        let distinct = &tail[tied..];
+        slopes.try_reserve(distinct.len())
+            .map_err(|err| format!("fit_scaling: cannot allocate slope pairs: {err}"))?;
+        for &(x_j, y_j) in distinct {
+            slopes.push((y_j - y_i) / (x_j - x_i));
         }
     }
     if slopes.is_empty() {
         return Err("fit_scaling could not form any distinct-size slope pairs".to_owned());
     }
-    slopes.sort_by(f64::total_cmp);
+    slopes.sort_unstable_by(f64::total_cmp);
     let alpha_theil_sen = median_sorted(&slopes);
 
     let n_f = pts.len() as f64;
-    let x_tie_corr = tie_variance_correction(&log2_pts, |p| p.0);
+    let (x_corr, x_pairs, x_triples) = tie_variance_correction(&log2_pts, |p| p.0);
     let mut y_sorted: Vec<f64> = log2_pts.iter().map(|p| p.1).collect();
     y_sorted.sort_by(f64::total_cmp);
-    let y_tie_corr = tie_variance_correction(&y_sorted, |&y| y);
-    let var_s = ((n_f * (n_f - 1.0) * (2.0 * n_f + 5.0) - x_tie_corr - y_tie_corr) / 18.0).max(1e-12);
+    let (y_corr, y_pairs, y_triples) = tie_variance_correction(&y_sorted, |&y| y);
+    // Kendall's S needs both cross terms when sizes and times both have ties.
+    let pairs = n_f * (n_f - 1.0);
+    let var_s = ((pairs * (2.0 * n_f + 5.0) - x_corr - y_corr) / 18.0
+        + x_pairs * y_pairs / (2.0 * pairs)
+        + x_triples * y_triples / (9.0 * pairs * (n_f - 2.0)))
+        .max(0.0);
     let c_alpha = Z_975 * var_s.sqrt();
     let m = slopes.len();
     let offset = (((m as f64) - c_alpha) * 0.5).floor().max(0.0) as usize;
@@ -426,7 +441,13 @@ pub(super) fn fit_scaling(points: &[ScalingPoint]) -> Result<ScalingReport, Stri
     // 3. AICc / BIC model selection across all 7 candidate complexity classes.
     let mut candidates = Vec::with_capacity(ComplexityClass::ALL.len());
     for class in ComplexityClass::ALL {
-        candidates.push(fit_candidate_class(class, fit_pts));
+        let fit = fit_candidate_class(class, fit_pts);
+        if !fit.c0.is_finite() || !fit.c1.is_finite() || !fit.rss_log.is_finite()
+            || (class != ComplexityClass::Constant && fit.c1 <= 0.0)
+        {
+            return Err(format!("fit_scaling: {} model outside numeric range", class.label()));
+        }
+        candidates.push(fit);
     }
 
     let mut best_idx = 0;
@@ -496,8 +517,10 @@ fn count_distinct_sorted<T>(items: &[T], key: impl Fn(&T) -> f64) -> usize {
     count
 }
 
-fn tie_variance_correction<T>(sorted: &[T], key: impl Fn(&T) -> f64) -> f64 {
+fn tie_variance_correction<T>(sorted: &[T], key: impl Fn(&T) -> f64) -> (f64, f64, f64) {
     let mut corr = 0.0;
+    let mut pairs = 0.0;
+    let mut triples = 0.0;
     let mut i = 0;
     while i < sorted.len() {
         let v = key(&sorted[i]);
@@ -508,10 +531,12 @@ fn tie_variance_correction<T>(sorted: &[T], key: impl Fn(&T) -> f64) -> f64 {
         let t = (j - i) as f64;
         if t > 1.0 {
             corr += t * (t - 1.0) * (2.0 * t + 5.0);
+            pairs += t * (t - 1.0);
+            triples += t * (t - 1.0) * (t - 2.0);
         }
         i = j;
     }
-    corr
+    (corr, pairs, triples)
 }
 
 fn fit_candidate_class(class: ComplexityClass, pts: &[ScalingPoint]) -> ModelFit {
@@ -849,6 +874,9 @@ pub(super) fn fit_amdahl(points: &[CorePoint]) -> Result<AmdahlReport, String> {
         }
     }
 
+    if !t1_ms.is_finite() || t1_ms <= 0.0 {
+        return Err("fit_amdahl: inferred single-core time outside numeric range".to_owned());
+    }
     let max_cores = pts.last().map_or(1, |p| p.cores);
     let max_p_f = f64::from(max_cores);
     let factor_at_max = (serial_fraction + (1.0 - serial_fraction) / max_p_f).max(1e-12);
@@ -955,16 +983,29 @@ pub(super) fn compare_ab(pairs: &[AbPair], min_pairs: usize, seed: u64) -> Resul
         }
         a_vals.push(p.baseline_ms);
         b_vals.push(p.candidate_ms);
-        deltas.push((p.baseline_ms / p.candidate_ms).ln());
+        deltas.push(p.baseline_ms.ln() - p.candidate_ms.ln());
     }
 
     let baseline = summarize_samples(&a_vals);
     let candidate = summarize_samples(&b_vals);
-    let hl_delta = walsh_median(&deltas);
+    // All bootstrap and leave-one-out samples have at most this many Walsh averages.
+    let n = deltas.len();
+    let capacity = n.checked_mul(n + 1)
+        .ok_or_else(|| format!("compare_ab: Walsh pair count overflow for {n} samples"))? / 2;
+    let mut walsh = Vec::new();
+    walsh.try_reserve_exact(capacity)
+        .map_err(|err| format!("compare_ab: cannot allocate Walsh averages: {err}"))?;
+    let hl_delta = walsh_median(&deltas, &mut walsh);
     let speedup_hl = hl_delta.exp();
-    let (ci_lo_delta, ci_hi_delta) = bca_bootstrap_ci(&deltas, hl_delta, seed);
+    let (ci_lo_delta, ci_hi_delta) = bca_bootstrap_ci(&deltas, hl_delta, seed, &mut walsh);
     let speedup_ci_low = ci_lo_delta.exp();
     let speedup_ci_high = ci_hi_delta.exp();
+    if [speedup_hl, speedup_ci_low, speedup_ci_high]
+        .iter()
+        .any(|&x| !x.is_finite() || x <= 0.0)
+    {
+        return Err("compare_ab: speedup or confidence limits outside numeric range".to_owned());
+    }
     let mann_whitney_p = mann_whitney_u_p_value(&a_vals, &b_vals);
     let wilcoxon_p = wilcoxon_signed_rank_p_value(&deltas);
     let bf10 = jzs_paired_bf10(&deltas);
@@ -999,23 +1040,33 @@ pub(super) fn compare_ab(pairs: &[AbPair], min_pairs: usize, seed: u64) -> Resul
 }
 
 /// One-sample Hodges-Lehmann estimator (median of Walsh pairwise averages `(x_i + x_j) / 2`).
-fn walsh_median(xs: &[f64]) -> f64 {
-    let n = xs.len();
-    if n == 0 {
+fn walsh_median(xs: &[f64], walsh: &mut Vec<f64>) -> f64 {
+    walsh.clear();
+    if xs.is_empty() {
         return 0.0;
     }
-    let mut walsh = Vec::with_capacity(n.saturating_mul(n + 1) / 2);
     for (i, &xi) in xs.iter().enumerate() {
         for &xj in &xs[i..] {
             walsh.push(0.5 * (xi + xj));
         }
     }
-    walsh.sort_by(f64::total_cmp);
-    median_sorted(&walsh)
+    let len = walsh.len();
+    let (left, upper, _) = walsh.select_nth_unstable_by(len / 2, f64::total_cmp);
+    if len.is_multiple_of(2) {
+        let lower = left.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        median_sorted(&[lower, *upper])
+    } else {
+        *upper
+    }
 }
 
 /// Deterministic BCa (bias-corrected & accelerated) bootstrap 95% CI with percentile fallback.
-fn bca_bootstrap_ci(deltas: &[f64], theta_hat: f64, seed: u64) -> (f64, f64) {
+fn bca_bootstrap_ci(
+    deltas: &[f64],
+    theta_hat: f64,
+    seed: u64,
+    walsh: &mut Vec<f64>,
+) -> (f64, f64) {
     let n = deltas.len();
     if n <= 1 {
         return (theta_hat, theta_hat);
@@ -1027,7 +1078,7 @@ fn bca_bootstrap_ci(deltas: &[f64], theta_hat: f64, seed: u64) -> (f64, f64) {
         for slot in &mut sample {
             *slot = deltas[rng.next_usize(n)];
         }
-        boot.push(walsh_median(&sample));
+        boot.push(walsh_median(&sample, walsh));
     }
     boot.sort_by(f64::total_cmp);
 
@@ -1053,7 +1104,7 @@ fn bca_bootstrap_ci(deltas: &[f64], theta_hat: f64, seed: u64) -> (f64, f64) {
                 sub.push(v);
             }
         }
-        loo.push(walsh_median(&sub));
+        loo.push(walsh_median(&sub, walsh));
     }
     let mean_loo = loo.iter().sum::<f64>() / (n as f64);
     let mut num = 0.0;

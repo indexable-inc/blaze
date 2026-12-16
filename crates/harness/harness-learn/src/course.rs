@@ -11,7 +11,7 @@ use core::alloc::Allocator;
 
 use blaze_data::{Cursor, Fields, FromValue, Map, ShapeError, ToValue, Value};
 use blaze_json::{FromJsonError, Limits};
-use blaze_own::{AllocFailure, CloneIn, String, Vec};
+use blaze_own::{AllocFailure, BTreeMap, CloneIn, String, Vec};
 use blaze_text::{Put, PutDisplay, Show, Shown, Writes, text_in};
 
 /// The most words a [`Step::Read`] may tell before the lesson must ask something: a screen, read in under half a minute.
@@ -165,7 +165,7 @@ impl<A: Allocator> core::error::Error for CourseError<A> {}
 fn json_span(text: &str) -> &str {
     match (text.find('{'), text.rfind('}')) {
         (Some(a), Some(b)) if a < b => &text[a..=b],
-        _ => text,
+        (Some(_), Some(_)) | (None, _) | (Some(_), None) => text,
     }
 }
 
@@ -199,12 +199,13 @@ impl<A: Allocator + Copy> Course<A> {
         if self.lessons.is_empty() {
             return Err(CourseError::Empty { what: "list of lessons", at: course_at(&self.id, alloc) });
         }
+        let mut ids = BTreeMap::new_in(alloc);
         for (i, l) in self.lessons.iter().enumerate() {
             if l.id.trim().is_empty() || l.title.trim().is_empty() {
                 let at = text_in(alloc, |o| o.str("lesson ").int(i + 1).str(" of course ").escaped(&self.id));
                 return Err(CourseError::Empty { what: "id or title", at });
             }
-            if self.lessons[..i].iter().any(|o| o.id == l.id) {
+            if ids.insert(l.id.as_str(), ()).is_some() {
                 return Err(CourseError::DuplicateId { id: l.id.clone_in(alloc), at: course_at(&self.id, alloc) });
             }
             if !l.steps.is_empty() {

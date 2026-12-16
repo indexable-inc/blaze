@@ -4,6 +4,9 @@
 //!     blaze run -q -p scripts --bin unicode_tables -- '{"ucd": "/tmp/UCD", "version": "17.0.0"}'
 //!     blaze run -q -p scripts --bin unicode_tables -- selftest
 
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+
 use std::{collections::BTreeMap, fmt, fs, path::Path};
 
 use blaze_script::{
@@ -55,6 +58,7 @@ enum TableError {
     OtherVersion { path: String, first: String },
     /// A line that is not `<code points> ; <fields>`.
     Line { path: String, line: usize, text: String },
+    Decomposition { cp: u32 },
     /// The table could not be written.
     Write { path: String, why: String },
 }
@@ -66,6 +70,7 @@ impl fmt::Display for TableError {
             TableError::Version { given } => write!(f, "version {given:?} is not <major>.<minor>.<update>"),
             TableError::OtherVersion { path, first } => write!(f, "{path}: its first line {first:?} names another version"),
             TableError::Line { path, line, text } => write!(f, "{path}:{line}: not a data line: {text:?}"),
+            TableError::Decomposition { cp } => write!(f, "UnicodeData.txt: cyclic or oversized decomposition at U+{cp:04X}"),
             TableError::Write { path, why } => write!(f, "{path}: cannot be written: {why}"),
         }
     }
@@ -100,6 +105,9 @@ fn rows(path: &str, text: &str) -> Result<Vec<Row>, TableError> {
         let (points, last) = match points.split_once("..") {
             Some((first, last)) => {
                 let (first, last) = (hex(first).ok_or_else(bad)?, hex(last).ok_or_else(bad)?);
+                if first > last {
+                    return Err(bad());
+                }
                 (vec![first], last)
             }
             None => {
@@ -109,7 +117,14 @@ fn rows(path: &str, text: &str) -> Result<Vec<Row>, TableError> {
                 (seq, last)
             }
         };
-        out.push(Row { points, last, fields: parts.map(str::to_owned).collect() });
+        let fields: Vec<String> = parts.map(str::to_owned).collect();
+        if fields.first().is_none_or(|field| field.is_empty()) {
+            return Err(bad());
+        }
+        out.push(Row { points, last, fields });
+    }
+    if out.is_empty() {
+        return Err(TableError::Read { path: path.to_owned(), why: "no data rows".to_owned() });
     }
     Ok(out)
 }
@@ -132,7 +147,9 @@ impl Ucd<'_> {
             let head: String = text.lines().take(12).collect::<Vec<_>>().join("\n");
             let (major, minor) = (self.major_minor.0, self.major_minor.1);
             let named = [format!("-{}.txt", self.version), format!("Version {major}.{minor}"), format!("Version: {major}.{minor}")];
-            if !named.iter().any(|it| head.contains(it.as_str())) {
+            if !named.iter().any(|it| head.match_indices(it.as_str()).any(|(at, _)| {
+                !head[at + it.len()..].starts_with(|c: char| c.is_ascii_digit())
+            })) {
                 let first = text.lines().next().unwrap_or("").to_owned();
                 return Err(TableError::OtherVersion { path: shown, first });
             }
@@ -145,7 +162,7 @@ impl Ucd<'_> {
         let text = self.text(name)?;
         let mut out: BTreeMap<String, Points> = BTreeMap::new();
         for row in rows(name, &text)? {
-            let Some(value) = row.fields.first() else { continue };
+            let value = &row.fields[0];
             out.entry(value.clone()).or_default().add(row.points[0], row.last);
         }
         Ok(out)
@@ -194,7 +211,7 @@ fn valued_ranges(value: impl Fn(u32) -> u8, default: u8) -> Vec<(u32, u32, u8)> 
         }
         match out.last_mut() {
             Some((_, last, said)) if *said == v && (*last + 1 == cp || (*last == 0xd7ff && cp == 0xe000)) => *last = cp,
-            _ => out.push((cp, cp, v)),
+            Some(_) | None => out.push((cp, cp, v)),
         }
     }
     out
@@ -276,17 +293,17 @@ fn tables(dir: &Path, version: &str) -> Result<String, TableError> {
         let bad = || TableError::Line { path: name.to_owned(), line: at + 1, text: line.to_owned() };
         let [code, _, _, ccc, _, decomposition, ..] = fields.as_slice() else { return Err(bad()) };
         let cp = u32::from_str_radix(code, 16).map_err(|_| bad())?;
-        class[cp as usize] = ccc.parse().map_err(|_| bad())?;
+        *class.get_mut(cp as usize).ok_or_else(bad)? = ccc.parse().map_err(|_| bad())?;
         if !decomposition.is_empty() && !decomposition.starts_with('<') {
             let parts: Option<Vec<u32>> = decomposition.split_whitespace().map(|it| u32::from_str_radix(it, 16).ok()).collect();
-            canonical.insert(cp, parts.ok_or_else(bad)?);
+            let parts = parts.filter(|seq| !seq.is_empty() && seq.iter().all(|it| is_scalar(*it))).ok_or_else(bad)?;
+            if !is_scalar(cp) || canonical.insert(cp, parts).is_some() {
+                return Err(bad());
+            }
         }
     }
-    fn full(cp: u32, canonical: &BTreeMap<u32, Vec<u32>>, out: &mut Vec<u32>) {
-        match canonical.get(&cp) {
-            Some(parts) => parts.iter().for_each(|it| full(*it, canonical, out)),
-            None => out.push(cp),
-        }
+    if canonical.is_empty() {
+        return Err(TableError::Read { path: name.to_owned(), why: "no canonical decompositions".to_owned() });
     }
 
     let has = |map: &BTreeMap<String, Points>, key: &str, cp: u32| get(map, key, &empty).has(cp);
@@ -386,10 +403,23 @@ fn tables(dir: &Path, version: &str) -> Result<String, TableError> {
 
     let (mut nfd, mut chars) = (Vec::new(), Vec::new());
     for cp in canonical.keys() {
-        let mut parts = Vec::new();
-        full(*cp, &canonical, &mut parts);
-        nfd.push(format!("({cp:#x}, {}, {})", chars.len(), parts.len()));
-        chars.extend(parts.iter().map(|it| format!("{it:#x}")));
+        // Bound traversal even for cycles and exponential expansions in malformed input.
+        let start = chars.len();
+        let mut pending = vec![*cp];
+        let mut fuel = usize::from(u16::MAX);
+        while let Some(point) = pending.pop() {
+            match canonical.get(&point) {
+                Some(parts) => {
+                    fuel = fuel.checked_sub(parts.len()).ok_or(TableError::Decomposition { cp: *cp })?;
+                    pending.extend(parts.iter().rev().copied());
+                }
+                None => chars.push(format!("{point:#x}")),
+            }
+        }
+        if chars.len() > usize::from(u16::MAX) {
+            return Err(TableError::Decomposition { cp: *cp });
+        }
+        nfd.push(format!("({cp:#x}, {start}, {})", chars.len() - start));
     }
     e.0.push_str(&format!(
         "\n// Full canonical decompositions but Hangul's (UnicodeData.txt): {} rows, {} bytes; each is (code point, start, length) into NFD_CHARS.\n#[rustfmt::skip]\npub(crate) static NFD: &[(u32, u16, u16)] = &[\n",
@@ -410,7 +440,7 @@ fn tables(dir: &Path, version: &str) -> Result<String, TableError> {
 
 fn main_with(args: &Args) -> Result<(), TableError> {
     let text = tables(Path::new(&args.ucd), &args.version)?;
-    fs::write(&args.out, text).map_err(|e| TableError::Write { path: args.out.clone(), why: e.to_string() })?;
+    atomic::write(Path::new(&args.out), text.as_bytes()).map_err(|e| TableError::Write { path: args.out.clone(), why: e.to_string() })?;
     println!("{SCRIPT}: wrote {} from UCD {}", args.out, args.version);
     Ok(())
 }
@@ -436,7 +466,10 @@ fn selftest() {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}"))))
+        .collect();
     match args.as_slice() {
         [one] if one == "selftest" => selftest(),
         [one] => {

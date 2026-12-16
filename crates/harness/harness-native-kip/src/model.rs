@@ -74,8 +74,8 @@ const FACES: [([i32; 3], [i32; 3], [i32; 3]); 6] = [
     ([0, 0, -1], [0, 1, 0], [1, 0, 0]),
 ];
 
-fn add(a: [i32; 3], b: [i32; 3]) -> [i32; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+fn add(a: [i32; 3], b: [i32; 3]) -> Option<[i32; 3]> {
+    Some([a[0].checked_add(b[0])?, a[1].checked_add(b[1])?, a[2].checked_add(b[2])?])
 }
 
 fn neg(a: [i32; 3]) -> [i32; 3] {
@@ -220,7 +220,10 @@ impl Model {
             let op = words[0];
             let num = |i: usize| -> Result<f32, VoxelsError<'a>> {
                 let &w = words.get(i).ok_or_else(|| at(VoxelsWhat::NeedsNumbers { op }))?;
-                w.parse::<f32>().map_err(|_| at(VoxelsWhat::NotANumber { word: w }))
+                match w.parse::<f32>() {
+                    Ok(v) if v.is_finite() => Ok(v),
+                    Ok(_) | Err(_) => Err(at(VoxelsWhat::NotANumber { word: w })),
+                }
             };
             let int = |i: usize| -> Result<i32, VoxelsError<'a>> {
                 let &w = words.get(i).ok_or_else(|| at(VoxelsWhat::NeedsNumbers { op }))?;
@@ -283,7 +286,7 @@ impl Model {
                         match words.get(1).copied() {
                             Some("ellipsoid") => (Shape::Ellipsoid([num(2)?, num(3)?, num(4)?], [num(5)?, num(6)?, num(7)?]), words.get(8).copied()),
                             Some("box") => (Shape::Box([int(2)?, int(3)?, int(4)?], [int(5)?, int(6)?, int(7)?]), words.get(8).copied()),
-                            _ => return Err(at(VoxelsWhat::ShapeWord { op })),
+                            Some(_) | None => return Err(at(VoxelsWhat::ShapeWord { op })),
                         }
                     };
                     let ink = match (op, ink_word) {
@@ -305,7 +308,7 @@ impl Model {
                             (_, Some(i)) => {
                                 part.cells.insert(c, i);
                             }
-                            _ => {}
+                            (_, None) => {}
                         }
                     }
                 }
@@ -332,22 +335,23 @@ impl Model {
     pub fn mesh(&self) -> Vec<Vertex> {
         let mut out = Vec::new();
         for (pi, part) in self.parts.iter().enumerate() {
-            let filled = |c: [i32; 3]| part.cells.contains_key(&c);
+            // A neighbour outside the coordinate domain is empty. Never wrap onto the opposite face.
+            let filled = |cell: Option<[i32; 3]>| cell.is_some_and(|c| part.cells.contains_key(&c));
             for (&c, &ink) in &part.cells {
                 for (dir, &(n, u, v)) in FACES.iter().enumerate() {
-                    if filled(add(c, n)) {
+                    let front = add(c, n);
+                    if filled(front) {
                         continue;
                     }
-                    let front = add(c, n);
-                    let base = [c[0] + n[0].max(0), c[1] + n[1].max(0), c[2] + n[2].max(0)];
                     let corner = |a: i32, b: i32| -> Vertex {
                         let su = if a == 1 { u } else { neg(u) };
                         let sv = if b == 1 { v } else { neg(v) };
-                        let (s1, s2, k) = (filled(add(front, su)), filled(add(front, sv)), filled(add(add(front, su), sv)));
+                        let side = front.and_then(|f| add(f, su));
+                        let (s1, s2, k) = (filled(side), filled(front.and_then(|f| add(f, sv))), filled(side.and_then(|s| add(s, sv))));
                         let ao = if s1 && s2 { 0 } else { 3 - u32::from(s1) - u32::from(s2) - u32::from(k) };
-                        let p = [base[0] + u[0] * a + v[0] * b, base[1] + u[1] * a + v[1] * b, base[2] + u[2] * a + v[2] * b];
+                        let p = |i: usize| (i64::from(c[i]) + i64::from(n[i].max(0) + u[i] * a + v[i] * b)) as f32;
                         let which = [[0, 3], [1, 2]][a as usize][b as usize];
-                        Vertex { pos: [p[0] as f32, p[1] as f32, p[2] as f32, pi as f32], info: [dir as u32, u32::from(ink), ao, which] }
+                        Vertex { pos: [p(0), p(1), p(2), pi as f32], info: [dir as u32, u32::from(ink), ao, which] }
                     };
                     let q = [corner(0, 0), corner(1, 0), corner(1, 1), corner(0, 1)];
                     let ao = |i: usize| q[i].info[2];
@@ -364,7 +368,7 @@ impl Model {
 /// `#rrggbb` as sRGB 0 to 1.
 fn hex_colour(s: &str) -> Option<[f32; 3]> {
     let h = s.strip_prefix('#')?;
-    if h.len() != 6 {
+    if h.len() != 6 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let byte = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).ok().map(|b| f32::from(b) / 255.0);

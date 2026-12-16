@@ -35,23 +35,27 @@ use crate::slots::Slots;
 
 // ---------------------------------------------------------------- IOSurfaceCreate, by hand (four keys)
 
-#[allow(non_upper_case_globals)]
 #[link(name = "IOSurface", kind = "framework")]
 unsafe extern "C" {
-    static kIOSurfaceWidth: *const c_void;
-    static kIOSurfaceHeight: *const c_void;
-    static kIOSurfaceBytesPerElement: *const c_void;
-    static kIOSurfacePixelFormat: *const c_void;
+    #[link_name = "kIOSurfaceWidth"]
+    static IO_SURFACE_WIDTH: *const c_void;
+    #[link_name = "kIOSurfaceHeight"]
+    static IO_SURFACE_HEIGHT: *const c_void;
+    #[link_name = "kIOSurfaceBytesPerElement"]
+    static IO_SURFACE_BYTES_PER_ELEMENT: *const c_void;
+    #[link_name = "kIOSurfacePixelFormat"]
+    static IO_SURFACE_PIXEL_FORMAT: *const c_void;
     fn IOSurfaceCreate(properties: *const c_void) -> *mut c_void;
     fn IOSurfaceGetWidth(surface: *mut c_void) -> usize;
     fn IOSurfaceGetHeight(surface: *mut c_void) -> usize;
 }
 
-#[allow(non_upper_case_globals)]
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
-    static kCFTypeDictionaryKeyCallBacks: c_void;
-    static kCFTypeDictionaryValueCallBacks: c_void;
+    #[link_name = "kCFTypeDictionaryKeyCallBacks"]
+    static CF_TYPE_DICTIONARY_KEY_CALLBACKS: c_void;
+    #[link_name = "kCFTypeDictionaryValueCallBacks"]
+    static CF_TYPE_DICTIONARY_VALUE_CALLBACKS: c_void;
     fn CFDictionaryCreateMutable(alloc: *const c_void, capacity: isize, keys: *const c_void, values: *const c_void) -> *mut c_void;
     fn CFDictionarySetValue(dict: *mut c_void, key: *const c_void, value: *const c_void);
     fn CFNumberCreate(alloc: *const c_void, the_type: isize, value: *const c_void) -> *const c_void;
@@ -65,6 +69,7 @@ const BGRA: i32 = 0x4247_5241;
 /// What the GPU or the surface calls refused, naming the size.
 pub enum GpuError {
     NoDictionary,
+    NoNumber { value: i32 },
     NoSurface { w: u32, h: u32 },
     NoDevice,
     NoQueue,
@@ -82,6 +87,7 @@ impl Show for GpuError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
             Self::NoDictionary => out.str("CFDictionaryCreateMutable returned NULL"),
+            Self::NoNumber { value } => out.str("CFNumberCreate returned NULL for IOSurface property value ").int(*value),
             Self::NoSurface { w, h } => out.str("IOSurfaceCreate(").int(*w).str("x").int(*h).str(" BGRA8) returned NULL"),
             Self::NoDevice => out.str("MTLCreateSystemDefaultDevice returned nil (no Metal device)"),
             Self::NoQueue => out.str("the Metal device gave no command queue"),
@@ -106,12 +112,16 @@ impl Show for GpuError {
 fn create_surface(w: u32, h: u32) -> Result<Surface, GpuError> {
     // SAFETY: CF calls with live CF objects we create and release here; the dictionary retains what it holds.
     unsafe {
-        let dict = CFDictionaryCreateMutable(core::ptr::null(), 4, &raw const kCFTypeDictionaryKeyCallBacks, &raw const kCFTypeDictionaryValueCallBacks);
+        let dict = CFDictionaryCreateMutable(core::ptr::null(), 4, &raw const CF_TYPE_DICTIONARY_KEY_CALLBACKS, &raw const CF_TYPE_DICTIONARY_VALUE_CALLBACKS);
         if dict.is_null() {
             return Err(GpuError::NoDictionary);
         }
-        for (key, v) in [(kIOSurfaceWidth, w as i32), (kIOSurfaceHeight, h as i32), (kIOSurfaceBytesPerElement, 4), (kIOSurfacePixelFormat, BGRA)] {
+        for (key, v) in [(IO_SURFACE_WIDTH, w as i32), (IO_SURFACE_HEIGHT, h as i32), (IO_SURFACE_BYTES_PER_ELEMENT, 4), (IO_SURFACE_PIXEL_FORMAT, BGRA)] {
             let n = CFNumberCreate(core::ptr::null(), K_CF_NUMBER_SINT32, (&raw const v).cast());
+            if n.is_null() {
+                CFRelease(dict);
+                return Err(GpuError::NoNumber { value: v });
+            }
             CFDictionarySetValue(dict, key, n);
             CFRelease(n);
         }

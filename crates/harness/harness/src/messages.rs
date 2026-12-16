@@ -17,7 +17,7 @@ use crate::sync::Mutex;
 use crate::{db, paths};
 use blaze_data::value;
 use std::collections::HashMap;
-use std::io::{BufRead, Seek, SeekFrom, Write};
+use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 struct Cursor {
@@ -100,7 +100,7 @@ fn claude_rows(o: &Value, tools: &mut HashMap<String, String>, a: H) -> Vec<Valu
                 }
             })
             .collect(),
-        _ => vec![],
+        Some(_) | None => vec![],
     }
 }
 
@@ -175,15 +175,32 @@ fn codex_transcript(oid: &str, meta: &Value, claimed: &[PathBuf], a: H) -> Optio
     walk(&paths::home().join("codex-home/sessions"), &mut files);
     files.sort();
     let found = files.into_iter().filter(|f| !claimed.contains(f)).find(|f| {
-        let Ok(fh) = std::fs::File::open(f) else { return false };
+        let fh = match std::fs::File::open(f) {
+            Ok(fh) => fh,
+            Err(e) => {
+                eprintln!("opening transcript {}: {e}", f.display());
+                return false;
+            }
+        };
         let mut first = String::new();
-        let _ = std::io::BufReader::new(fh).read_line(&mut first);
+        let limit = harness_proto::frame::MAX_FRAME;
+        match std::io::BufReader::new(fh).take(limit as u64 + 1).read_line(&mut first) {
+            Ok(n) if n > limit => {
+                eprintln!("{}: transcript header exceeds {limit} bytes", f.display());
+                return false;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("reading transcript {}: {e}", f.display());
+                return false;
+            }
+        }
         let Ok(v) = json::read(&first, a) else { return false };
         let jv = J::of(&v);
         let p = jv.k("payload");
         jv.k("type").is("session_meta")
             && p.k("cwd").str().is_some_and(|c| canon(c) == cwd)
-            && p.k("timestamp").str().and_then(iso_ms).is_some_and(|t| t >= created - 2000)
+            && p.k("timestamp").str().and_then(iso_ms).is_some_and(|t| t >= created.saturating_sub(2000))
     })?;
     db::set_meta(oid, "transcript", &value!(in a; found), a);
     Some(found)
@@ -229,36 +246,53 @@ fn sync_one(oid: &str, kind: &str, meta: &Value, claimed: &[PathBuf], a: H) -> R
         }
     };
     let out = db::object_dir(oid).join("messages");
-    let fresh = !cursors.contains_key(oid);
-    let c = cursors.entry(oid.to_string()).or_insert_with(|| Cursor { src: src.clone(), offset: 0, tools: HashMap::new() });
     let len = std::fs::metadata(&src)?.len();
-    if !fresh && len <= c.offset {
+    if cursors.get(oid).is_some_and(|c| len == c.offset) {
         return Ok(());
     }
+    // Publish the cursor only after flushing. A partial write forces a rebuild on retry.
+    let previous = cursors.remove(oid).filter(|c| c.offset < len);
+    let fresh = previous.is_none();
+    let mut c = previous.unwrap_or_else(|| Cursor { src: src.clone(), offset: 0, tools: HashMap::new() });
     std::fs::create_dir_all(out.parent().unwrap())?;
     let mut f = std::fs::File::open(&src)?;
     f.seek(SeekFrom::Start(c.offset))?;
     let mut r = std::io::BufReader::new(f);
-    let mut text = Vec::new();
+    let dest = if fresh { out.with_extension("tmp") } else { out.clone() };
+    let file = std::fs::OpenOptions::new().create(fresh).append(!fresh).write(true).truncate(fresh).open(&dest)?;
+    let mut w = std::io::BufWriter::new(file);
     let mut line = Vec::new();
     loop {
         line.clear();
-        let n = r.read_until(b'\n', &mut line)?;
+        let limit = harness_proto::frame::MAX_FRAME;
+        let n = (&mut r).take(limit as u64 + 1).read_until(b'\n', &mut line)?;
+        if n > limit {
+            bail!("{} at byte {}: transcript line exceeds {limit} bytes", src.display(), c.offset);
+        }
         if n == 0 || line.last() != Some(&b'\n') {
             break; // a partial line waits for the next pass
         }
         c.offset += n as u64;
-        let Ok(o) = json::read_bytes(&line, a) else { continue };
+        let o = match json::read_bytes(&line, a) {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("{} at byte {}: malformed transcript record: {e}", src.display(), c.offset - n as u64);
+                continue;
+            }
+        };
         let rows = if kind == "claude" { claude_rows(&o, &mut c.tools, a) } else { codex_rows(&o, &mut c.tools, a) };
         for mut row in rows {
             json::set(&mut row, "object", oid, a);
             let encoded = blaze_json::to_string_in(&row, blaze_json::WriteOptions::COMPACT, a)?;
-            text.extend_from_slice(encoded.as_str().as_bytes());
-            text.push(b'\n');
+            w.write_all(encoded.as_str().as_bytes())?;
+            w.write_all(b"\n")?;
         }
     }
-    let mut w = std::fs::OpenOptions::new().create(true).append(!fresh).write(true).truncate(fresh).open(&out)?;
-    w.write_all(&text)?;
+    w.flush()?;
+    if fresh {
+        std::fs::rename(&dest, &out)?;
+    }
+    cursors.insert(oid.to_string(), c);
     db::index_stream(oid, "messages", &out);
     Ok(())
 }

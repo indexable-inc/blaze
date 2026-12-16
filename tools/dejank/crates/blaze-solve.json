@@ -1,8 +1,8 @@
 {
   "crate": "blaze-solve",
-  "status": "dirty",
-  "wave": 1,
-  "last_pr": 3875,
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3887,
   "fixed": [
     {
       "pr": 3875,
@@ -18,24 +18,65 @@
         "crates/blaze-solve/src/testing/tys.rs",
         "crates/blaze-solve/src/tests/mod.rs"
       ]
-    }
-  ],
-  "open": [
+    },
     {
-      "severity": "P1",
-      "summary": "Wave-2 blaze-solve de-jank audit (H25A)",
+      "pr": 3887,
+      "lane": "H25A",
+      "severity": "P0",
+      "summary": "Wave-2 deep de-jank clearing remaining P0/P1 soundness bugs and O(N^3) cliffs across blaze-solve (38 files)",
+      "mechanism": "Replaced O(N^3) dyn-upcast/supertrait closure with O(V+E) hash-indexed traversal; fixed canonicalization/universe/binder/region-sort soundness, &T: Send/raw-pointer/PhantomData/Unpin auto-trait rules, depth-sensitive provisional caching and cycle ownership, coherence/GAT/negative supertrait soundness, and Stop::Need obligation preservation across 38 files.",
       "files": [
-        "crates/blaze-solve/src/"
-      ],
-      "blocked_by": null
+        "crates/blaze-solve/src/alias.rs",
+        "crates/blaze-solve/src/assembly.rs",
+        "crates/blaze-solve/src/async_fn.rs",
+        "crates/blaze-solve/src/auto_summary.rs",
+        "crates/blaze-solve/src/builtin.rs",
+        "crates/blaze-solve/src/canon.rs",
+        "crates/blaze-solve/src/coherence.rs",
+        "crates/blaze-solve/src/congruence.rs",
+        "crates/blaze-solve/src/dbsp_impls.rs",
+        "crates/blaze-solve/src/dbsp_traits.rs",
+        "crates/blaze-solve/src/eval.rs",
+        "crates/blaze-solve/src/facts.rs",
+        "crates/blaze-solve/src/fold.rs",
+        "crates/blaze-solve/src/fulfill.rs",
+        "crates/blaze-solve/src/object_shape.rs",
+        "crates/blaze-solve/src/prefilter.rs",
+        "crates/blaze-solve/src/search.rs",
+        "crates/blaze-solve/src/share.rs",
+        "crates/blaze-solve/src/structural.rs",
+        "crates/blaze-solve/src/term.rs",
+        "crates/blaze-solve/src/testing/parse.rs",
+        "crates/blaze-solve/src/testing/run.rs",
+        "crates/blaze-solve/src/testing/tys.rs",
+        "crates/blaze-solve/src/testing/world.rs",
+        "crates/blaze-solve/src/tests/auto_copy_pub.rs",
+        "crates/blaze-solve/src/tests/cases/auto.solve",
+        "crates/blaze-solve/src/tests/dbsp_congruence.rs",
+        "crates/blaze-solve/src/tests/dbsp_traits.rs",
+        "crates/blaze-solve/src/tests/head_shape.rs",
+        "crates/blaze-solve/src/tests/mod.rs",
+        "crates/blaze-solve/src/tests/overflow_cache.rs",
+        "crates/blaze-solve/src/tests/share.rs",
+        "crates/blaze-solve/src/tests/why_no.rs",
+        "crates/blaze-solve/src/trait_goals.rs",
+        "crates/blaze-solve/src/tys.rs",
+        "crates/blaze-solve/src/why_maybe.rs",
+        "crates/blaze-solve/src/why_no.rs",
+        "crates/blaze-solve/src/witness.rs"
+      ]
     }
   ],
+  "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Wave-2 audit active in H25A."
+    "notes": "Wave-2 deep de-jank complete in H25A (#3887); zero remaining in-scope P0/P1 issues."
   },
   "conclusions": [
-    "ReBound lifetime shifting and ConstArgHasType/HostEffect/TyKind::Pat goal handling are fixed by construction (#3875)."
+    "ReBound lifetime shifting and ConstArgHasType/HostEffect/TyKind::Pat goal handling are fixed by construction (#3875).",
+    "Wave-2 de-jank (#3887, H25A, 38 files) cleared all remaining in-scope P0/P1 soundness bugs and O(N^3) cliffs; blaze-solve is clean.",
+    "Cross-crate follow-up (blaze-cert): align crates/blaze-cert/src/{check,emit}.rs auto-trait pointer decomposition and unconditional pointer Unpin handling with #3887.",
+    "Cross-crate follow-up (blaze-typeck): enforce type/const placeholder separation in crates/blaze-typeck/src/infer/terms.rs."
   ]
 }

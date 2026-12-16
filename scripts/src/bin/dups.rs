@@ -137,10 +137,12 @@ fn module_files(parts: &[String], name: &str) -> Vec<String> {
 }
 
 fn walk_rs_files(dir: &Path, prefix: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
+    let entries = fs::read_dir(dir).unwrap_or_else(|e| fail(SCRIPT, &format!("{}: {e}", dir.display())));
     let mut names: Vec<String> = entries
-        .filter_map(Result::ok)
-        .filter_map(|e| e.file_name().into_string().ok())
+        .map(|it| {
+            let entry = it.unwrap_or_else(|e| fail(SCRIPT, &format!("{}: {e}", dir.display())));
+            entry.file_name().into_string().unwrap_or_else(|bad| fail(SCRIPT, &format!("{}: non-UTF-8 entry {bad:?}", dir.display())))
+        })
         .collect();
     names.sort();
     for name in names {
@@ -148,7 +150,7 @@ fn walk_rs_files(dir: &Path, prefix: &mut Vec<String>, out: &mut Vec<Vec<String>
             continue;
         }
         let path = dir.join(&name);
-        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        let meta = fs::symlink_metadata(&path).unwrap_or_else(|e| fail(SCRIPT, &format!("{}: {e}", path.display())));
         if meta.file_type().is_symlink() {
             continue;
         }
@@ -175,17 +177,12 @@ fn collect_sources(root: &Path, tests: &Tests) -> Vec<SourceFile> {
     if !top.is_dir() {
         fail(SCRIPT, &format!("directory {} does not exist", top.display()));
     }
-    let workspace_members = fs::read_to_string(root.join("Cargo.toml")).ok().map(|text| {
-        let apps_text = fs::read_to_string(root.join(ratchet::APPS_MANIFEST)).ok();
-        Workspaces::of(&text, apps_text.as_deref())
-    });
+    let members = Workspaces::load(SCRIPT, root);
     let mut all_paths = Vec::new();
     walk_rs_files(&top, &mut vec!["crates".to_owned()], &mut all_paths);
     all_paths.sort();
 
-    if let Some(members) = workspace_members.as_ref().filter(|members| {
-        !members.root.globs.is_empty() || members.apps.as_ref().is_some_and(|a| !a.globs.is_empty())
-    }) {
+    if !members.root.globs.is_empty() || members.apps.as_ref().is_some_and(|a| !a.globs.is_empty()) {
         all_paths.retain(|parts| {
             if parts.first().map(String::as_str) != Some("crates") || parts.len() < 2 {
                 return true;
@@ -990,9 +987,11 @@ pub(crate) fn run_cli(args: &[String]) {
     }
 }
 
-#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}"))))
+        .collect();
     run_cli(&args);
 }
 

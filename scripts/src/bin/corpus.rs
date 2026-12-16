@@ -611,7 +611,7 @@ fn validate_selector(value: String) -> Result<String, String> {
     match value.rsplit_once('@') {
         Some((name, version)) if !name.trim().is_empty() && !version.trim().is_empty() => Ok(value),
         None if !value.trim().is_empty() => Ok(value),
-        _ => Err(format!("invalid only selector {value:?}; use a name or name@version")),
+        Some(_) | None => Err(format!("invalid only selector {value:?}; use a name or name@version")),
     }
 }
 
@@ -1274,14 +1274,16 @@ fn remove_tree_writable(path: &Path) -> std::io::Result<()> {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && !chmod_done => {
                 chmod_done = true;
-                if let Some(p_str) = path.to_str()
-                    && let Err(_) = run_within(
-                        &["/bin/chmod", "-R", "u+w", p_str],
-                        Path::new("/"),
-                        Duration::from_secs(15),
-                    )
-                {
-                    // Proceed to retry remove_dir_all and surface original error if still denied.
+                let absolute = std::path::absolute(path)?;
+                let p_str = absolute.to_str().ok_or(err)?;
+                let ran = run_within(
+                    &["/bin/chmod", "-R", "u+w", p_str],
+                    Path::new("/"),
+                    Duration::from_secs(15),
+                ).map_err(std::io::Error::other)?
+                    .ok_or_else(|| std::io::Error::other(format!("chmod timed out: {p_str}")))?;
+                if ran.status != 0 {
+                    return Err(std::io::Error::other(format!("chmod {p_str}: {}", ran.err())));
                 }
             }
             Err(err) if is_dir_not_empty(&err) && retries < REMOVE_RETRY_ATTEMPTS => {
@@ -1501,10 +1503,7 @@ fn prepare_shared_toolchain_source(
 ) -> Result<PathBuf, String> {
     let mut candidates = Vec::new();
     let bin_path = Path::new(blaze_bin);
-    if bin_path.is_file()
-        && let Some(bin_dir) = bin_path.parent()
-        && let Some(prefix_dir) = bin_dir.parent()
-    {
+    if let Some(prefix_dir) = bin_path.parent().and_then(Path::parent).filter(|_| bin_path.is_file()) {
         candidates.push(prefix_dir.join(blaze_paths::home::names::TOOLCHAIN));
     }
     candidates
@@ -1573,7 +1572,8 @@ fn parse_crates_json(text: &str, limit: Option<usize>) -> Result<Vec<CrateSpec>,
             .get("crates")
             .and_then(Value::as_list)
             .ok_or_else(|| "JSON object must contain a `crates` array".to_owned())?,
-        _ => return Err("crates JSON must be an array or an object with `crates`".to_owned()),
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) =>
+            return Err("crates JSON must be an array or an object with `crates`".to_owned()),
     };
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
@@ -1640,7 +1640,7 @@ fn load_list_file(path: &Path, limit: Option<usize>) -> Result<Vec<CrateSpec>, S
             let mut parts = line.split_whitespace();
             match (parts.next(), parts.next()) {
                 (Some(n), Some(v)) => Some((n, v)),
-                _ => None,
+                (None, _) | (Some(_), None) => None,
             }
         };
         let Some((name, version)) = pair else {
@@ -1794,11 +1794,9 @@ fn fetch_crates_io_page(page: usize, expected_pages: usize) -> Result<String, St
 
 /// Atomically writes a cached Top-N list as `.json` (when extension is `.json`) or plain `<name> <version>` lines.
 fn write_top_cache(cache: &Path, specs: &[CrateSpec]) -> Result<(), String> {
-    if let Some(parent) = cache.parent()
-        && !parent.as_os_str().is_empty()
-        && let Err(e) = std::fs::create_dir_all(parent)
-    {
-        return Err(format!("failed to create {}: {e}", parent.display()));
+    if let Some(parent) = cache.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
     let content = if cache.extension().and_then(|e| e.to_str()) == Some("json") {
         let items: Vec<Value> = specs
@@ -1820,23 +1818,21 @@ fn write_top_cache(cache: &Path, specs: &[CrateSpec]) -> Result<(), String> {
         }
         text
     };
-    let tmp_path = cache.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&tmp_path, content)
-        .map_err(|e| format!("failed to write temp cache list {}: {e}", tmp_path.display()))?;
-    std::fs::rename(&tmp_path, cache).map_err(|e| {
-        if tmp_path.exists() && std::fs::remove_file(&tmp_path).is_err() {
-            // Best-effort cleanup of temp cache file.
-        }
-        format!("failed to finalize cache list {}: {e}", cache.display())
-    })
+    publish_cache(cache, &content)
+}
+
+fn publish_cache(cache: &Path, content: &str) -> Result<(), String> {
+    let (stage, mut file) = mirror::StagingFile::create(cache)?;
+    file.write_all(content.as_bytes())
+        .map_err(|e| format!("write cache {}: {e}", cache.display()))?;
+    drop(file);
+    stage.commit(cache)
 }
 
 /// Fetches Top-N crates.io packages by downloads using `curl` with polite 1 req/sec pacing,
 /// retry/backoff on HTTP 429/5xx, and cached `<root>/top-N.txt` resume support.
 fn load_top_crates(limit: usize, cache_list: Option<&Path>) -> Result<Vec<CrateSpec>, String> {
-    if let Some(cache) = cache_list
-        && cache.is_file()
-    {
+    if let Some(cache) = cache_list.filter(|p| p.is_file()) {
         let cached = load_list_file(cache, Some(limit))?;
         if !cached.is_empty() {
             write_stderr(&format!(
@@ -1848,7 +1844,7 @@ fn load_top_crates(limit: usize, cache_list: Option<&Path>) -> Result<Vec<CrateS
         }
     }
 
-    let mut out = Vec::with_capacity(limit);
+    let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     let expected_pages = limit.div_ceil(CRATES_IO_PAGE_SIZE).max(1);
     let max_pages = expected_pages.saturating_add(2);
@@ -1894,10 +1890,7 @@ fn parse_crate_tarball_filename(filename: &str) -> Option<(String, String)> {
     let stem = filename.strip_suffix(".crate")?;
     let bytes = stem.as_bytes();
     for (idx, &b) in bytes.iter().enumerate() {
-        if b == b'-'
-            && let Some(&next) = bytes.get(idx + 1)
-            && next.is_ascii_digit()
-        {
+        if b == b'-' && bytes.get(idx + 1).is_some_and(u8::is_ascii_digit) {
             let name = &stem[..idx];
             let version = &stem[idx + 1..];
             if valid_crate_name(name)
@@ -1937,24 +1930,24 @@ fn load_local_cache_crates(
     let mut best: BTreeMap<String, (String, PathBuf)> = BTreeMap::new();
     let mut stack = vec![cache_dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
+        let entries = std::fs::read_dir(&dir).map_err(|e| format!("scan {}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("read entry in {}: {e}", dir.display()))?;
             let path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
+            let meta = std::fs::symlink_metadata(&path)
+                .map_err(|e| format!("stat {}: {e}", path.display()))?;
             if meta.file_type().is_symlink() {
                 continue;
             }
             if meta.is_dir() {
                 stack.push(path);
-            } else if meta.is_file()
-                && let Some(fname) = path.file_name().and_then(|s| s.to_str())
-                && let Some((name, version)) = parse_crate_tarball_filename(fname)
-                && args.selects(&name, &version)
-            {
+            } else if meta.is_file() {
+                let Some((name, version)) = path.file_name().and_then(|s| s.to_str())
+                    .and_then(parse_crate_tarball_filename)
+                    .filter(|(name, version)| args.selects(name, version))
+                else {
+                    continue;
+                };
                 let replace = match best.get(&name) {
                     None => true,
                     Some((cur_ver, cur_path)) => semver_sort_key(&version)
@@ -2000,9 +1993,7 @@ fn load_checkpoint(path: &Path) -> Result<BTreeMap<(String, String), CrateResult
 
 /// Appends one compact JSONL line to the checkpoint file and flushes immediately.
 fn append_checkpoint(path: &Path, row: &CrateResult) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create checkpoint dir {}: {e}", parent.display()))?;
     }
@@ -2144,11 +2135,11 @@ fn extract_first_error(combined: &str) -> String {
     // Priority 1: panics, ICEs, fatal aborts.
     for (idx, line) in signal_lines.iter().enumerate() {
         if is_panic_or_crash_line(line) {
-            if line.contains("panicked at")
-                && let Some(next) = signal_lines.get(idx + 1)
-                && !next.starts_with("note:")
-                && !next.starts_with("stack backtrace:")
-            {
+            if let Some(next) = signal_lines.get(idx + 1).filter(|next| {
+                line.contains("panicked at")
+                    && !next.starts_with("note:")
+                    && !next.starts_with("stack backtrace:")
+            }) {
                 return truncate_chars(
                     &collapse_whitespace(&format!("{line}: {next}")),
                     MAX_FIRST_ERROR_CHARS,
@@ -2389,10 +2380,9 @@ fn normalize_diagnostic(clean: &str) -> String {
 /// `, range: Range { ...` byte-offset noise from Blaze diagnostics so the root cause stays front and center.
 fn strip_blaze_diag_noise(s: &str) -> String {
     let mut cur = s;
-    if let Some(after_note) = cur.strip_prefix("note: `")
-        && let Some(idx) = after_note.find("`: body `")
+    if let Some((_, after_body)) = cur.strip_prefix("note: `")
+        .and_then(|note| note.split_once("`: body `"))
     {
-        let after_body = &after_note[idx + "`: body `".len()..];
         if let Some(end_body) = after_body.find("`: ") {
             cur = &after_body[end_body + "`: ".len()..];
         }
@@ -2459,12 +2449,9 @@ fn normalize_token(tok: &str) -> String {
     let suffix = &start[trimmed.len()..];
     let absolute = (trimmed.starts_with('/') && trimmed.len() > 1)
         || matches!(trimmed.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic());
-    if let Some((file, location)) = trimmed.split_once(".rs:")
-        && !location.is_empty()
-        && location
-            .split(':')
-            .all(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
-    {
+    if let Some((file, _)) = trimmed.split_once(".rs:").filter(|(_, location)| {
+        location.split(':').all(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+    }) {
         let path = file.replace('\\', "/");
         if let Some(file_tail) =
             path.find("crates/blaze-").map(|pos| &path[pos..]).filter(|file| file.contains("/src/"))
@@ -2479,12 +2466,12 @@ fn normalize_token(tok: &str) -> String {
     let mut location = trimmed.rsplitn(3, ':');
     if let (Some(column), Some(line), Some(label)) =
         (location.next(), location.next(), location.next())
-        && !column.is_empty()
-        && column.bytes().all(|b| b.is_ascii_digit())
-        && !line.is_empty()
-        && line.bytes().all(|b| b.is_ascii_digit())
     {
-        return format!("{prefix}{label}:<line>{suffix}");
+        if !column.is_empty() && column.bytes().all(|b| b.is_ascii_digit())
+            && !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit())
+        {
+            return format!("{prefix}{label}:<line>{suffix}");
+        }
     }
     if trimmed.starts_with("0x")
         && trimmed.len() >= 6
@@ -2583,12 +2570,15 @@ impl SemVer {
         let no_build = raw.split_once('+').map_or(raw, |(a, _)| a);
         let (core, pre) = match no_build.split_once('-') {
             Some((c, p)) if !p.is_empty() => (c, Some(p.to_owned())),
-            _ => (no_build, None),
+            Some(_) | None => (no_build, None),
         };
         let mut parts = core.split('.');
         let major = parts.next()?.parse::<u64>().ok()?;
         let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
         let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
         Some(SemVer { major, minor, patch, pre })
     }
 
@@ -2649,7 +2639,7 @@ fn comparator_matches(raw: &str, ver: &SemVer) -> bool {
     let no_build = rest.split_once('+').map_or(rest, |(a, _)| a);
     let (core, pre) = match no_build.split_once('-') {
         Some((c, p)) if !p.is_empty() => (c, Some(p.to_owned())),
-        _ => (no_build, None),
+        Some(_) | None => (no_build, None),
     };
     let nums: Vec<&str> = core.split('.').collect();
     let parse_num = |idx: usize| -> Option<u64> {
@@ -2657,15 +2647,33 @@ fn comparator_matches(raw: &str, ver: &SemVer) -> bool {
         if tok == "*" || tok == "x" || tok == "X" { None } else { tok.parse::<u64>().ok() }
     };
     let Some(major) = parse_num(0) else {
-        return true;
+        return matches!(s, "*" | "x" | "X");
     };
+    if nums.len() > 3 || nums.iter().any(|part| {
+        !matches!(*part, "*" | "x" | "X") && part.parse::<u64>().is_err()
+    }) {
+        return false;
+    }
     let minor = parse_num(1);
     let patch = parse_num(2);
+    if minor.is_none() && patch.is_some() {
+        return false;
+    }
+    // Bare wildcard requirements constrain the specified prefix, unlike explicit caret ranges.
+    let op = if rest == s && nums.iter().any(|n| matches!(*n, "*" | "x" | "X")) {
+        "="
+    } else {
+        op
+    };
     let target = SemVer { major, minor: minor.unwrap_or(0), patch: patch.unwrap_or(0), pre };
 
     match op {
         ">=" => ver.cmp_ver(&target) != std::cmp::Ordering::Less,
-        ">" => ver.cmp_ver(&target) == std::cmp::Ordering::Greater,
+        ">" => match (minor, patch) {
+            (None, _) => ver.major > major,
+            (Some(m), None) => (ver.major, ver.minor) > (major, m),
+            (Some(_), Some(_)) => ver.cmp_ver(&target) == std::cmp::Ordering::Greater,
+        },
         "<=" => match (minor, patch) {
             (None, _) => ver.major <= major,
             (Some(m), None) => (ver.major, ver.minor) <= (major, m),
@@ -2745,37 +2753,31 @@ fn sparse_index_relpath(crate_name: &str) -> String {
     }
 }
 
-fn parse_sparse_index_ndjson(text: &str) -> Vec<IndexVersion> {
+fn parse_sparse_index_ndjson(text: &str, expected: &str) -> Result<Vec<IndexVersion>, String> {
     let mut out = Vec::new();
-    for line in text.lines() {
+    for (index, line) in text.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let Some(obj) = json::parse(trimmed).ok().and_then(Value::into_map) else {
-            continue;
-        };
-        let Some(name) = obj.get("name").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(vers) = obj.get("vers").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(semver) = SemVer::parse(vers) else {
-            continue;
-        };
+        let invalid = |field: &str| format!("sparse index {expected} line {}: invalid {field}", index + 1);
+        let obj = json::parse(trimmed)
+            .map_err(|e| invalid(&format!("JSON: {e}")))?
+            .into_map().ok_or_else(|| invalid("record"))?;
+        let name = obj.get("name").and_then(Value::as_str)
+            .filter(|s| s.eq_ignore_ascii_case(expected)).ok_or_else(|| invalid("name"))?;
+        let vers = obj.get("vers").and_then(Value::as_str)
+            .filter(|s| valid_registry_token(s)).ok_or_else(|| invalid("vers"))?;
+        let semver = SemVer::parse(vers).ok_or_else(|| invalid("semver"))?;
         let cksum = obj.get("cksum").and_then(Value::as_str).unwrap_or("").to_owned();
         let yanked = obj.get("yanked").and_then(Value::as_bool).unwrap_or(false);
 
         let mut deps = Vec::new();
         if let Some(dep_list) = obj.get("deps").and_then(Value::as_list) {
             for dep_val in dep_list {
-                let Some(dm) = dep_val.as_map() else {
-                    continue;
-                };
-                let Some(alias) = dm.get("name").and_then(Value::as_str) else {
-                    continue;
-                };
+                let dm = dep_val.as_map().ok_or_else(|| invalid("dependency"))?;
+                let alias = dm.get("name").and_then(Value::as_str)
+                    .ok_or_else(|| invalid("dependency name"))?;
                 let package = dm
                     .get("package")
                     .and_then(Value::as_str)
@@ -2833,7 +2835,7 @@ fn parse_sparse_index_ndjson(text: &str) -> Vec<IndexVersion> {
             features,
         });
     }
-    out
+    Ok(out)
 }
 
 /// Thread-safe on-tmpfs cache for crates.io sparse-index metadata.
@@ -2849,6 +2851,9 @@ impl SparseIndexCache {
     }
 
     fn get(&self, crate_name: &str) -> Result<Vec<IndexVersion>, String> {
+        if !valid_crate_name(crate_name) {
+            return Err(format!("invalid sparse index crate name {crate_name:?}"));
+        }
         let lower = crate_name.to_ascii_lowercase();
         {
             let guard = self.mem.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2858,7 +2863,8 @@ impl SparseIndexCache {
         }
 
         let cache_file = self.dir.join(format!("{lower}.ndjson"));
-        let text = if cache_file.is_file() {
+        let cached = cache_file.is_file();
+        let text = if cached {
             std::fs::read_to_string(&cache_file).map_err(|e| {
                 format!("failed to read sparse index cache {}: {e}", cache_file.display())
             })?
@@ -2881,24 +2887,15 @@ impl SparseIndexCache {
                     ran.err().trim()
                 ));
             }
-            let body = ran.out();
-            // Atomic temp+rename write into tmpfs cache so concurrent workers never read partial files.
-            let tmp_name =
-                format!("{lower}.{}.{:?}.tmp", std::process::id(), std::thread::current().id());
-            let tmp_path = self.dir.join(tmp_name.replace(['(', ')', ' '], "_"));
-            if std::fs::write(&tmp_path, &body).is_ok()
-                && std::fs::rename(&tmp_path, &cache_file).is_err()
-                && tmp_path.exists()
-                && std::fs::remove_file(&tmp_path).is_err()
-            {
-                // Best-effort cleanup of stale tmp file.
-            }
-            body
+            ran.out()
         };
 
-        let parsed = parse_sparse_index_ndjson(&text);
+        let parsed = parse_sparse_index_ndjson(&text, crate_name)?;
         if parsed.is_empty() {
             return Err(format!("sparse index returned no valid versions for `{crate_name}`"));
+        }
+        if !cached {
+            publish_cache(&cache_file, &text)?;
         }
         {
             let mut guard = self.mem.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3211,10 +3208,8 @@ fn strip_dev_and_extra_targets_from_toml(toml_text: &str) -> StrippedManifest {
                 || inner.contains(".dev-dependencies.");
         }
         if skip_section {
-            if skip_is_extra_target
-                && let Some(p) = extract_toml_path_value(trimmed)
-            {
-                extra_paths.push(p);
+            if skip_is_extra_target {
+                extra_paths.extend(extract_toml_path_value(trimmed));
             }
             continue;
         }
@@ -3252,12 +3247,10 @@ fn strip_dev_and_extra_targets_from_toml(toml_text: &str) -> StrippedManifest {
 /// Removes `tests/`, `benches/`, `examples/`, and any explicit non-`src/` extra target files from
 /// a temporary unpacked crate workspace during `--kind check` so `blaze check` never flags stripped
 /// test/bench/example targets as ownerless bodies (`EXIT=3`).
-fn remove_extra_target_files_for_check(unpacked: &Path, extra_paths: &[String]) {
+fn remove_extra_target_files_for_check(unpacked: &Path, extra_paths: &[String]) -> Result<(), String> {
     for dir_name in ["tests", "benches", "examples"] {
         let dir = unpacked.join(dir_name);
-        if dir.exists() && remove_tree_writable(&dir).is_err() {
-            // Best-effort cleanup of stripped extra target directories.
-        }
+        remove_tree_writable(&dir).map_err(|e| format!("remove {}: {e}", dir.display()))?;
     }
     for rel in extra_paths {
         let p = Path::new(rel);
@@ -3283,11 +3276,24 @@ fn remove_extra_target_files_for_check(unpacked: &Path, extra_paths: &[String]) 
         if !safe || first_comp.is_none() || first_comp == Some(std::ffi::OsStr::new("src")) {
             continue;
         }
-        let target = unpacked.join(p);
-        if target.is_file() && std::fs::remove_file(&target).is_err() {
-            // Best-effort cleanup of explicit extra target file.
+        // A lexically relative manifest path can still cross an archive symlink.
+        let mut target = unpacked.to_path_buf();
+        for component in p.components() {
+            target.push(component);
+            match std::fs::symlink_metadata(&target) {
+                Ok(meta) if meta.is_symlink() => {
+                    return Err(format!("refusing symlink in extra target {}", target.display()));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(format!("stat {}: {e}", target.display())),
+            }
+        }
+        if target.is_file() {
+            std::fs::remove_file(&target).map_err(|e| format!("remove {}: {e}", target.display()))?;
         }
     }
+    Ok(())
 }
 
 fn is_ident_start(b: u8) -> bool {
@@ -3424,17 +3430,12 @@ fn try_skip_non_code(src: &str, pos: usize) -> Option<usize> {
         if matches!(b, b'b' | b'c') && bytes.get(pos + 1) == Some(&b'"') {
             return Some(skip_quoted_string(bytes, pos + 1));
         }
-        if b == b'b'
-            && bytes.get(pos + 1) == Some(&b'\'')
-            && let Some(end) = try_skip_char_literal(src, pos + 1)
-        {
-            return Some(end);
+        if b == b'b' && bytes.get(pos + 1) == Some(&b'\'') {
+            return try_skip_char_literal(src, pos + 1);
         }
     }
-    if b == b'\''
-        && let Some(end) = try_skip_char_literal(src, pos)
-    {
-        return Some(end);
+    if b == b'\'' {
+        return try_skip_char_literal(src, pos);
     }
     None
 }
@@ -3629,10 +3630,10 @@ fn rewrite_nested_attr_item(item: &str) -> String {
         out.push_str(&item[ident_end..]);
         return out;
     }
-    if matches!(ident, "cfg" | "cfg_attr")
-        && bytes.get(after_ident) == Some(&b'(')
-        && let Some(close) = find_matching_delim(item, after_ident, b'(', b')')
-    {
+    if matches!(ident, "cfg" | "cfg_attr") {
+        let Some(close) = find_matching_delim(item, after_ident, b'(', b')') else {
+            return item.to_owned();
+        };
         let tail = skip_ws_and_comments(bytes, close + 1);
         if tail >= bytes.len() {
             let arg_inner = &item[after_ident + 1..close];
@@ -3690,9 +3691,7 @@ fn neutralize_cfg_test_in_rust_source(src: &str) -> String {
                 j += 1;
             }
             j = skip_ws_and_comments(bytes, j);
-            if bytes.get(j) == Some(&b'[')
-                && let Some(close_bracket) = find_matching_delim(src, j, b'[', b']')
-            {
+            if let Some(close_bracket) = find_matching_delim(src, j, b'[', b']') {
                 let attr_inner = &src[j + 1..close_bracket];
                 let inner_bytes = attr_inner.as_bytes();
                 let name_start = skip_ws_and_comments(inner_bytes, 0);
@@ -3708,12 +3707,13 @@ fn neutralize_cfg_test_in_rust_source(src: &str) -> String {
                         i = close_bracket + 1;
                         continue;
                     }
-                    if matches!(name, "cfg" | "cfg_attr")
-                        && inner_bytes.get(after_name) == Some(&b'(')
-                        && let Some(close_paren) =
-                            find_matching_delim(attr_inner, after_name, b'(', b')')
-                        && skip_ws_and_comments(inner_bytes, close_paren + 1) >= inner_bytes.len()
-                    {
+                    let close = match name {
+                        "cfg" | "cfg_attr" => find_matching_delim(attr_inner, after_name, b'(', b')'),
+                        _ => None,
+                    };
+                    if let Some(close_paren) = close.filter(|&pos| {
+                        skip_ws_and_comments(inner_bytes, pos + 1) >= inner_bytes.len()
+                    }) {
                         let arg_inner = &attr_inner[after_name + 1..close_paren];
                         let rewritten = if name == "cfg" {
                             rewrite_cfg_predicate(arg_inner)
@@ -3747,16 +3747,16 @@ fn neutralize_cfg_test_in_rust_source(src: &str) -> String {
                     Some(b'(') => Some((b'(', b')')),
                     Some(b'[') => Some((b'[', b']')),
                     Some(b'{') => Some((b'{', b'}')),
-                    _ => None,
+                    Some(_) | None => None,
                 };
-                if let Some((open, close)) = delims
-                    && let Some(close_pos) = find_matching_delim(src, delim_pos, open, close)
-                {
+                if let Some(close_pos) = delims.and_then(|(open, close)| {
+                    find_matching_delim(src, delim_pos, open, close)
+                }) {
                     let pred = &src[delim_pos + 1..close_pos];
                     let rewritten = rewrite_cfg_predicate(pred);
                     out.push_str(&src[i..delim_pos + 1]);
                     out.push_str(&rewritten);
-                    out.push(char::from(close));
+                    out.push(char::from(bytes[close_pos]));
                     i = close_pos + 1;
                     continue;
                 }
@@ -3796,9 +3796,8 @@ fn neutralize_cfg_test_in_tree(root: &Path) -> Result<(), String> {
             } else if meta.is_file()
                 && path.extension().and_then(|e| e.to_str()) == Some("rs")
             {
-                let Ok(orig) = std::fs::read_to_string(&path) else {
-                    continue;
-                };
+                let orig = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
                 let rewritten = neutralize_cfg_test_in_rust_source(&orig);
                 if rewritten != orig {
                     std::fs::write(&path, rewritten).map_err(|e| {
@@ -3914,6 +3913,18 @@ fn prepare_crate_workspace(
             }
             let unpacked = work_dir.join(format!("{}-{}", spec.name, spec.version));
             let manifest_path = unpacked.join("Cargo.toml");
+            let lock_path = unpacked.join("Cargo.lock");
+            for path in [&unpacked, &manifest_path, &lock_path] {
+                match std::fs::symlink_metadata(path) {
+                    Ok(meta) if path == &unpacked && meta.is_dir() => {}
+                    Ok(meta) if path != &unpacked && meta.is_file() => {}
+                    Ok(_) => {
+                        return Err(format!("unexpected unpacked file type at {}", path.display()));
+                    }
+                    Err(e) if path == &lock_path && e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("stat {}: {e}", path.display())),
+                }
+            }
             if !manifest_path.is_file() {
                 return Err(format!(
                     "unpacked tarball missing Cargo.toml at {}",
@@ -3926,11 +3937,11 @@ fn prepare_crate_workspace(
                 let stripped = strip_dev_and_extra_targets_from_toml(&raw_toml);
                 std::fs::write(&manifest_path, &stripped.manifest)
                     .map_err(|e| format!("failed to write {}: {e}", manifest_path.display()))?;
-                remove_extra_target_files_for_check(&unpacked, &stripped.extra_paths);
+                remove_extra_target_files_for_check(&unpacked, &stripped.extra_paths)?;
                 neutralize_cfg_test_in_tree(&unpacked)?;
             }
             let lock = resolve_cargo_lock(spec, kind == Kind::Test, None, index)?;
-            std::fs::write(unpacked.join("Cargo.lock"), lock)
+            std::fs::write(lock_path, lock)
                 .map_err(|e| format!("failed to write Cargo.lock: {e}"))?;
             Ok(unpacked)
         }
@@ -3983,10 +3994,10 @@ fn run_corpus_git(
         Err(e) => Err(e),
     };
     for path in [stdout, stderr] {
-        if let Err(e) = std::fs::remove_file(&path)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            write_stderr(&format!("{SCRIPT}: warning: remove {}: {e}\n", path.display()));
+        if let Err(e) = std::fs::remove_file(&path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                write_stderr(&format!("{SCRIPT}: warning: remove {}: {e}\n", path.display()));
+            }
         }
     }
     result
@@ -4312,7 +4323,10 @@ fn evaluate_ui_outcome(directives: &UiDirectives, ended: Ended, combined: &str) 
                 (status, code)
             }
         }
-        _ => (status, code),
+        (true, _)
+        | (false, Status::CrashSignal | Status::Timeout | Status::FetchErr | Status::SkippedPlatform) => {
+            (status, code)
+        }
     }
 }
 
@@ -4521,7 +4535,7 @@ fn check_sharded_tmpfs_budget(
             format_mib_gib(guard.max_tmpfs_bytes)
         );
         write_stderr(&format!("{SCRIPT}: halting run: {msg}\n"));
-        guard.halted_reason = Some(msg);
+        guard.halted_reason.get_or_insert(msg);
         halted.store(true, Ordering::Relaxed);
         return;
     }
@@ -4542,9 +4556,7 @@ fn check_sharded_tmpfs_budget(
         }
         for ext in ["out", "err"] {
             let p = gc_log.with_extension(ext);
-            if p.exists() && std::fs::remove_file(&p).is_err() {
-                // Best-effort log cleanup.
-            }
+            cleanup_log_file(&p);
         }
     }
     guard.gc_runs += 1;
@@ -4560,7 +4572,7 @@ fn check_sharded_tmpfs_budget(
             format_mib_gib(guard.max_tmpfs_bytes)
         );
         write_stderr(&format!("{SCRIPT}: halting run: {msg}\n"));
-        guard.halted_reason = Some(msg);
+        guard.halted_reason.get_or_insert(msg);
         halted.store(true, Ordering::Relaxed);
     }
 }
@@ -4795,10 +4807,16 @@ fn run_one_crate(
 }
 
 fn cleanup_crate_workspace(path: &Path) {
-    if path.exists()
-        && let Err(e) = remove_tree_writable(path)
-    {
+    if let Err(e) = remove_tree_writable(path) {
         write_stderr(&format!("{SCRIPT}: warning: failed to remove {}: {e}\n", path.display()));
+    }
+}
+
+fn cleanup_log_file(path: &Path) {
+    if let Err(e) = std::fs::remove_file(path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            write_stderr(&format!("{SCRIPT}: warning: failed to remove {}: {e}\n", path.display()));
+        }
     }
 }
 
@@ -4806,7 +4824,7 @@ fn ended_wall_ms(ended: Ended, timeout_secs: u64) -> u64 {
     match ended {
         Ended::Exited(m) => m.wall_ns / 1_000_000,
         Ended::TimedOut { after } => {
-            u64::try_from(after.as_millis()).unwrap_or(timeout_secs * 1000)
+            u64::try_from(after.as_millis()).unwrap_or(timeout_secs.saturating_mul(1000))
         }
     }
 }
@@ -4818,21 +4836,26 @@ fn run_crate_check(
     log: &Path,
     limit: Duration,
 ) -> (Result<Ended, String>, String) {
-    let ended = child::run_logged(argv, cwd, env, log, limit);
+    let mut ended = child::run_logged(argv, cwd, env, log, limit);
     let mut combined = String::new();
     for extension in ["err", "out"] {
         let path = log.with_extension(extension);
-        if let Ok(text) = read_text_lossy(&path) {
-            combined.push_str(&text);
-            if !combined.ends_with('\n') {
-                combined.push('\n');
+        match read_text_lossy(&path) {
+            Ok(text) => {
+                combined.push_str(&text);
+                if !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+            }
+            Err(e) => {
+                let reason = format!("read diagnostics {}: {e}", path.display());
+                ended = Err(match ended {
+                    Ok(outcome) => format!("{outcome:?}: {reason}"),
+                    Err(prior) => format!("{prior}; {reason}"),
+                });
             }
         }
-        if let Err(e) = std::fs::remove_file(&path)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            write_stderr(&format!("{SCRIPT}: warning: failed to remove {}: {e}\n", path.display()));
-        }
+        cleanup_log_file(&path);
     }
     (ended, combined)
 }
@@ -5497,15 +5520,16 @@ fn warm_one_shard(
     let warm_log = logs_dir.join(format!("warm-toolchain-shard-{shard_idx}"));
     let warm_dir = work_root.join(format!("_warmup-shard-{shard_idx}"));
     let warm_src = warm_dir.join("src");
-    let setup_ok = std::fs::create_dir_all(&warm_src).is_ok()
-        && std::fs::write(
+    let setup = std::fs::create_dir_all(&warm_src)
+        .and_then(|()| std::fs::write(
             warm_dir.join("Cargo.toml"),
             "[package]\nname = \"blaze-corpus-warmup\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
-        )
-        .is_ok()
-        && std::fs::write(warm_dir.join("build.rs"), "fn main() {}\n").is_ok()
-        && std::fs::write(warm_src.join("lib.rs"), "pub fn _warm() -> usize { 0 }\n").is_ok();
-    let result = if setup_ok {
+        ))
+        .and_then(|()| std::fs::write(warm_dir.join("build.rs"), "fn main() {}\n"))
+        .and_then(|()| std::fs::write(warm_src.join("lib.rs"), "pub fn _warm() -> usize { 0 }\n"));
+    let result = if let Err(e) = setup {
+        Err(format!("failed to prepare warmup dir {}: {e}", warm_dir.display()))
+    } else {
         let mut warm_argv = vec![
             args.blaze.clone(),
             "check".to_owned(),
@@ -5518,31 +5542,20 @@ fn warm_one_shard(
         match child::run_logged(&warm_argv, &warm_dir, child_env, &warm_log, WARM_TIMEOUT) {
             Ok(Ended::Exited(m)) if m.status == 0 => Ok(m.wall_ns),
             Ok(other) => {
-                let err_tail =
-                    read_text_lossy(&warm_log.with_extension("err")).unwrap_or_default();
-                Err(format!(
-                    "ended with {other:?} ({})",
-                    extract_first_error(&err_tail)
-                ))
+                let path = warm_log.with_extension("err");
+                let reason = match read_text_lossy(&path) {
+                    Ok(text) => extract_first_error(&text),
+                    Err(e) => format!("read {}: {e}", path.display()),
+                };
+                Err(format!("ended with {other:?} ({reason})"))
             }
             Err(e) => Err(format!("failed to run: {e}")),
         }
-    } else {
-        Err(format!("failed to prepare warmup dir {}", warm_dir.display()))
     };
-    if warm_dir.exists()
-        && let Err(e) = remove_tree_writable(&warm_dir)
-    {
-        write_stderr(&format!(
-            "{SCRIPT}: warning: failed to remove {}: {e}\n",
-            warm_dir.display()
-        ));
-    }
+    cleanup_crate_workspace(&warm_dir);
     for ext in ["out", "err"] {
         let p = warm_log.with_extension(ext);
-        if p.exists() && std::fs::remove_file(&p).is_err() {
-            // Best-effort log cleanup.
-        }
+        cleanup_log_file(&p);
     }
     result
 }
@@ -5888,13 +5901,11 @@ fn run_corpus(mut args: Args) {
                                 let mut guard = state_ref
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                if checkpoint_enabled
-                                    && let Err(e) = append_checkpoint(&guard.checkpoint_path, &res)
-                                {
-                                    let mut pbuf = progress_buf_ref
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    pbuf.push(format!("{SCRIPT}: warning: {e}\n"));
+                                if checkpoint_enabled && guard.halted_reason.is_none() {
+                                    if let Err(e) = append_checkpoint(&guard.checkpoint_path, &res) {
+                                        guard.halted_reason = Some(e);
+                                        halted_ref.store(true, Ordering::Relaxed);
+                                    }
                                 }
                                 guard.counts.record(res.status);
                                 let done_n = guard.counts.done;
@@ -6040,11 +6051,10 @@ fn run_corpus(mut args: Args) {
 }
 
 fn write_report(path: &Path, text: &str) {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-        && let Err(e) = std::fs::create_dir_all(parent)
-    {
-        fail(SCRIPT, &format!("create report directory {}: {e}", parent.display()));
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            fail(SCRIPT, &format!("create report directory {}: {e}", parent.display()));
+        }
     }
     if let Err(e) = std::fs::write(path, text) {
         fail(SCRIPT, &format!("write report {}: {e}", path.display()));
@@ -6770,6 +6780,11 @@ mod tests {
         let v023 = SemVer::parse("0.2.3").expect("semver");
         let v030 = SemVer::parse("0.3.0").expect("semver");
         assert!(semver_matches("^1.0", &v120));
+        assert!(semver_matches("^1.0.*", &v120));
+        assert!(!semver_matches("1.0.*", &v120));
+        assert!(!semver_matches("1.*.3", &v120));
+        assert!(!semver_matches(">1", &v120));
+        assert!(SemVer::parse("1.2.3.4").is_none());
         assert!(!semver_matches("^1.0", &v200));
         assert!(semver_matches("~1.0.1", &v105));
         assert!(!semver_matches("~1.0.1", &v120));
@@ -6866,7 +6881,7 @@ cc = \"1\"
                 "src/lib.rs".to_owned(),
                 "../escape.rs".to_owned(),
             ],
-        );
+        ).expect("remove extra targets");
         assert!(root.join("src/lib.rs").is_file());
         assert!(!root.join("tests").exists());
         assert!(!root.join("benches").exists());

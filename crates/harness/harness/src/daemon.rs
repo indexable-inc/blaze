@@ -34,6 +34,13 @@ const BUSY_MS: u64 = 1500;
 /// Rows of history a PTY session's terminal keeps.
 const SCROLLBACK_ROWS: usize = 10_000;
 
+/// Bound each axis as well as the screen. Scrollback storage scales with width alone.
+fn validate_grid(cols: u16, rows: u16) -> Result<()> {
+    ensure!(cols <= 2048 && rows <= 4096 && u32::from(cols) * u32::from(rows) <= 1_048_576,
+        "terminal grid {cols}x{rows} exceeds the session limit");
+    Ok(())
+}
+
 /// A fresh terminal in `heap` with the builtin theme (a [`Look`] puts the user's on before the first query).
 fn new_term(cols: u16, rows: u16, scrollback: usize, heap: &'static blaze_own::Heap) -> Result<harness_vt::Term> {
     let theme = harness_ghostty_config::builtin();
@@ -175,7 +182,6 @@ impl crate::ui_feed::Sink for FeedSink {
 
 impl Session {
     /// A chat session around `chat`, its agent not running yet (a new chat starts it next; a restored one when resumed).
-    #[allow(clippy::too_many_arguments)]
     fn chat(
         id: u64, kind: &str, name: Option<String>, label: Option<String>, parent: Option<u64>, cwd: String, argv: Vec<String>,
         created_ms: u64, chat: Arc<chat::Chat>, ended: Option<(&'static str, u64)>, exit: Option<i32>,
@@ -209,6 +215,7 @@ impl Session {
         }
         let master = self.master.lock();
         let Some(master) = master.as_ref() else { return Ok(()) };
+        validate_grid(cols, rows)?;
         master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).map_err(|e| err!("{e}"))?;
         self.term.lock().resize(cols, rows);
         Ok(())
@@ -390,7 +397,7 @@ impl Daemon {
         let status: &'static str = match row.status.as_deref() {
             Some("killed") => "killed",
             Some("exited") => "exited",
-            _ => "lost",
+            Some(_) | None => "lost",
         };
         let ended = row.ended_ms.or(row.created_ms).unwrap_or(0);
         Session::chat(
@@ -417,7 +424,6 @@ impl Daemon {
         self.spawn_named(kind, args, parent, cwd, prompt, None, &BTreeMap::new(), cols, rows)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn spawn_named(
         self: &Arc<Self>, kind: &str, args: &[String], parent: Option<u64>, cwd: Option<String>, prompt: Option<&str>,
         name: Option<String>, env: &BTreeMap<String, String>, cols: u16, rows: u16,
@@ -427,7 +433,6 @@ impl Daemon {
 
     /// [`Self::spawn_named`], a Codex chat starting on `codex_choice` (its model and effort, on its thread/start and every
     /// turn; recorded as the chat's choice, so a resume keeps them).
-    #[allow(clippy::too_many_arguments)]
     pub fn spawn_full(
         self: &Arc<Self>, kind: &str, args: &[String], parent: Option<u64>, cwd: Option<String>, prompt: Option<&str>,
         name: Option<String>, env: &BTreeMap<String, String>, cols: u16, rows: u16,
@@ -457,7 +462,7 @@ impl Daemon {
         }
         let resumes = args.iter().any(|a| matches!(a.as_str(), "-r" | "--resume" | "-c" | "--continue" | "--session-id"));
         if kind == "claude" && !resumes {
-            let uuid = uuid_v4();
+            let uuid = uuid_v4()?;
             args.splice(0..0, ["--session-id".to_string(), uuid.clone()]);
             json::set(&mut meta, "claude_session", &uuid, a);
         }
@@ -467,6 +472,9 @@ impl Daemon {
         if chat {
             return self.spawn_chat(id, kind, launch, parent, cwd, prompt, name, env, meta, created_ms, codex_choice);
         }
+        let cols = if cols == 0 { 80 } else { cols };
+        let rows = if rows == 0 { 24 } else { rows };
+        validate_grid(cols, rows)?;
         let mut cmd = CommandBuilder::new(&launch.program);
         cmd.args(&launch.args);
         cmd.cwd(&cwd);
@@ -503,7 +511,7 @@ impl Daemon {
         }, a);
         let session = Arc::new(Session {
             id, kind: kind.into(), name, label: Mutex::new(None), parent, cwd, argv, created_ms, pid: Mutex::new(pid),
-            term: Mutex::new(new_term(if cols == 0 { 80 } else { cols }, if rows == 0 { 24 } else { rows }, SCROLLBACK_ROWS, self.heap)?),
+            term: Mutex::new(new_term(cols, rows, SCROLLBACK_ROWS, self.heap)?),
             heap: self.heap,
             writer: Mutex::new(writer), master: Mutex::new(Some(pair.master)), killer: Mutex::new(killer),
             tx, exit: Mutex::new(None), ended: Mutex::new(None), killed: AtomicBool::new(false), attached: AtomicUsize::new(0),
@@ -582,7 +590,6 @@ impl Daemon {
 
     /// A chat session (chat/mod.rs): its log opened, its agent started ([`Daemon::start_agent`]); `prompt`, if any, sent
     /// as its first message.
-    #[allow(clippy::too_many_arguments)]
     fn spawn_chat(
         self: &Arc<Self>, id: u64, kind: &str, launch: profiles::Launch, parent: Option<u64>, cwd: String,
         prompt: Option<&str>, name: Option<String>, env: &BTreeMap<String, String>, meta: Value, created_ms: u64,
@@ -621,7 +628,6 @@ impl Daemon {
     fn start_agent(
         &self, s: &Arc<Session>, launch: &profiles::Launch, adapter: Box<dyn chat::Adapter>, env: &BTreeMap<String, String>,
     ) -> Result<()> {
-        use std::io::BufRead;
         let c = s.chat.clone().ok_or_else(|| err!("session {} is not a chat session", s.id))?;
         let (id, oid) = (s.id, format!("s{}", s.id));
         let dir = db::object_dir(&oid);
@@ -646,9 +652,17 @@ impl Daemon {
                 let mut r = std::io::BufReader::new(stdout);
                 let mut line = String::new();
                 loop {
-                    line.clear();
-                    match r.read_line(&mut line) {
-                        Ok(0) | Err(_) => break,
+                    match read_agent_line(&mut r, &mut line) {
+                        Ok(0) => break,
+                        Err(e) => {
+                            eprintln!("chat session {id}: reading from the agent: {e}");
+                            // The waiter joins this reader only after the child exits. Close
+                            // both pipes so an agent awaiting another request sees EOF.
+                            drop(r);
+                            *s.writer.lock() = Box::new(NoAgent);
+                            c.record(chat::error(&format!("reading from the agent: {e}"), s.heap.shared()), &s.tx);
+                            break;
+                        }
                         Ok(_) => {}
                     }
                     let (flipped, replies) = c.agent_line(&line, &s.tx);
@@ -762,10 +776,12 @@ impl Daemon {
                 // A cell a chat session's tool call ran: that call's card (chat/mod.rs `tool_detail`).
                 if let (Some(call), Some(sid)) =
                     (task.get("call").and_then(|v| v.as_str()), task.get("session").and_then(|v| v.as_u64()))
-                    && let Ok(s) = self.get(sid)
-                    && let Some(c) = &s.chat
                 {
-                    c.record(chat::tool_detail(call, &task, a), &s.tx);
+                    if let Ok(s) = self.get(sid) {
+                        if let Some(c) = &s.chat {
+                            c.record(chat::tool_detail(call, &task, a), &s.tx);
+                        }
+                    }
                 }
                 changed();
                 Reply::Ok
@@ -973,6 +989,18 @@ fn relaunch(s: &Session, fork: bool) -> Result<Relaunch> {
     Ok(Relaunch { launch, session, chosen, meta })
 }
 
+/// Stop before an unterminated agent record can grow past the wire budget.
+fn read_agent_line(r: &mut impl std::io::BufRead, line: &mut String) -> std::io::Result<usize> {
+    use std::io::BufRead;
+    let limit = harness_proto::frame::MAX_FRAME;
+    line.clear();
+    let n = r.take(limit as u64 + 1).read_line(line)?;
+    if n > limit {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "agent line exceeds the frame limit"));
+    }
+    Ok(n)
+}
+
 /// An aside's fork driven through its turn: the adapter's opening lines and `text` as its one message written, then each
 /// line it writes read into `turn` (the adapter's replies written back), until the turn ends (its answer) or its stdout
 /// does (None: it exited, or the aside's watch stopped it). The events are read into `a`.
@@ -980,14 +1008,12 @@ fn ask_fork(
     adapter: &mut dyn chat::Adapter, turn: &mut chat::aside::Turn, stdin: &mut impl Write, stdout: impl Read, text: &str,
     a: H,
 ) -> std::io::Result<Option<chat::aside::Answer>> {
-    use std::io::BufRead;
     send_lines(stdin, &adapter.start())?;
     send_lines(stdin, &adapter.user(text, &[]))?;
     let mut r = std::io::BufReader::new(stdout);
     let mut line = String::new();
     loop {
-        line.clear();
-        if r.read_line(&mut line)? == 0 {
+        if read_agent_line(&mut r, &mut line)? == 0 {
             return Ok(None);
         }
         let l = line.trim_end_matches(['\r', '\n']);
@@ -1087,21 +1113,37 @@ pub async fn run(heap: &'static blaze_own::Heap) -> Result<()> {
     eprintln!("harnessd kernel {}", kernel.display());
     std::fs::create_dir_all(paths::home())?;
     let sock = paths::sock();
-    if UnixStream::connect(&sock).await.is_ok() {
-        bail!("harnessd already running at {}", sock.display());
+    // Serialize stale-socket removal and bind. Two concurrent starters can
+    // otherwise both see ConnectionRefused and unlink the winner's listener.
+    let guard = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
+        .open(sock.with_extension("lock"))?;
+    use std::os::fd::AsRawFd;
+    // SAFETY: guard owns the descriptor throughout the call and releases the lock on drop.
+    if unsafe { libc::flock(guard.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = std::io::Error::last_os_error();
+        bail!("lock daemon socket {}: {e}", sock.display());
     }
+    match UnixStream::connect(&sock).await {
+        Ok(_) => bail!("harnessd already running at {}", sock.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+            use std::os::unix::fs::FileTypeExt;
+            ensure!(std::fs::symlink_metadata(&sock)?.file_type().is_socket(), "not a socket: {}", sock.display());
+            std::fs::remove_file(&sock)?;
+        }
+        Err(e) => bail!("connect {}: {e}", sock.display()),
+    }
+    let listener = UnixListener::bind(&sock).with_context(|| format!("bind {}", sock.display()))?;
     let a = heap.shared();
     // Old chat logs move to this schema before anyone can attach to one (chat/mod.rs `migrate_logs`).
     chat::migrate_logs(a);
     // The models each agent kind last listed (chat/models.rs): what a chat with none of its own picks from.
     chat::models::restore(a);
-    let _ = std::fs::remove_file(&sock);
-    let listener = UnixListener::bind(&sock).with_context(|| format!("bind {}", sock.display()))?;
     // The object index: session ids continue after the last one ever used; sessions the last daemon
     // left running are lost; older runs get indexed, finished objects compacted, transcripts mirrored.
     STARTED_MS.get_or_init(now_ms);
     db::mark_lost_sessions();
-    let next = db::max_session_id() + 1;
+    let next = db::max_session_id().context("reading the last session id")? + 1;
     std::thread::spawn(move || {
         runs::backfill(a);
         archive::compact_pending();
@@ -1166,6 +1208,10 @@ async fn guarded(d: Arc<Daemon>, stream: UnixStream) {
 fn report_panic(fd: std::os::fd::OwnedFd, error: &str, a: H) {
     let mut s = std::os::unix::net::UnixStream::from(fd);
     let message = proto::encode(&Down::Error { error: proto::text(error, a) }, a);
+    if message.len() > harness_proto::frame::MAX_FRAME {
+        eprintln!("connection panic report exceeds the frame limit");
+        return;
+    }
     let frame = harness_proto::frame::frame(T_CBOR, &message, a);
     let sent = s
         .set_nonblocking(false)
@@ -1489,15 +1535,13 @@ async fn send_history(w: &mut tokio::net::unix::OwnedWriteHalf, history: &[Arc<[
 }
 
 /// Random RFC 4122 v4 UUID (for Claude's --session-id).
-fn uuid_v4() -> String {
+fn uuid_v4() -> Result<String> {
     let mut b = [0u8; 16];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut b);
-    }
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+    Ok(format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32]))
 }
 
 #[cfg(test)]

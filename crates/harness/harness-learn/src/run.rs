@@ -135,7 +135,7 @@ fn same_answer(typed: &str, want: &str) -> bool {
                     return false;
                 }
             }
-            _ => return false,
+            (Some(_), None) | (None, Some(_)) => return false,
         }
     }
 }

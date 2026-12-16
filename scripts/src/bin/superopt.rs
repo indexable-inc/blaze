@@ -361,7 +361,7 @@ fn run_closed_loop<C: cost::CostModel>(
     let mut rejected = Vec::new();
     let mut unproven = Vec::new();
     let mut synthesized_count = 0usize;
-    let work_dir = std::env::current_dir().ok();
+    let work_dir = std::env::current_dir().map_err(|e| format!("resolve verification directory: {e}"))?;
 
     for (idx, slice) in harvest.slices.iter().enumerate() {
         let slice_seed = args.seed ^ (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -384,7 +384,7 @@ fn run_closed_loop<C: cost::CostModel>(
             &candidate_rule,
             verify_budget,
             args.smt_cmd.as_deref(),
-            work_dir.as_deref(),
+            Some(work_dir.as_path()),
         ) {
             verify::VerifyOutcome::Verified {
                 proof,
@@ -470,7 +470,7 @@ fn cmd_verify_table(args: &Args) -> Result<(), String> {
         lean_max_heartbeats: args.max_heartbeats,
         seed: args.seed,
     };
-    let work_dir = std::env::current_dir().ok();
+    let work_dir = std::env::current_dir().map_err(|e| format!("resolve verification directory: {e}"))?;
     let mut verified_count = 0usize;
     for rule in &rules {
         if !rule.proof.is_zero_tcb_certified() {
@@ -480,7 +480,7 @@ fn cmd_verify_table(args: &Args) -> Result<(), String> {
                 rule.proof.format()
             ));
         }
-        match verify::verify_rule(rule, budget, args.smt_cmd.as_deref(), work_dir.as_deref()) {
+        match verify::verify_rule(rule, budget, args.smt_cmd.as_deref(), Some(work_dir.as_path())) {
             verify::VerifyOutcome::Verified { .. } => verified_count += 1,
             verify::VerifyOutcome::Rejected { stage, reason, .. } => {
                 return Err(format!("rule `{}` REJECTED at {stage}: {reason}", rule.name));

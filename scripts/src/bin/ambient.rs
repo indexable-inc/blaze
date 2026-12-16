@@ -126,7 +126,7 @@ use blaze_script::{
         self, APPS_MANIFEST, BaseError, Hit, Members, Moves, Since, Tests, Workspaces, added_lines, comment_end, crate_of, ident_len, is_ident, item_end,
         module_files, quote_end, string_end, test_path, word_end,
     },
-    read_text, universal_newlines,
+    universal_newlines,
 };
 
 /// The tests' count (decision D72): the code this count skips, read by the same walk.
@@ -160,6 +160,16 @@ use producers::ProducerUse;
 mod sansio;
 
 const SCRIPT: &str = "ambient";
+
+/// Only an absent list can be initialized from today's counts.
+fn read_text(path: &Path) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Some(universal_newlines(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => fail(SCRIPT, &format!("cannot read {}: {e}", path.display())),
+    }
+}
+
 /// The list, from the root.
 const LIST: &str = "tools/ratchets/std-alloc.txt";
 const TEST_DIRS: [&str; 2] = ["tests", "benches"];
@@ -590,7 +600,7 @@ impl Own {
     /// Takes in the names of the `use` item whose tree (after `use`, to its `;`) is `tree`.
     fn take_use(&mut self, tree: &str) {
         let mut leaves = Vec::new();
-        use_leaves(&without_comments(tree), None, "", &mut leaves);
+        use_leaves(&without_comments(tree), &mut leaves);
         for (head, leaf) in leaves {
             let own = OWN.contains(&head.as_str());
             match leaf.as_str() {
@@ -634,60 +644,44 @@ fn without_comments(text: &str) -> String {
     out
 }
 
-/// Pushes onto `out` each name the `use` tree `tree` imports, with the first segment of its
-/// path: `head` when an enclosing `{..}` gave one, `parent` the last segment before that `{`
-/// (what `self` in it names). A glob is the name `*`; a rename, its new name.
-fn use_leaves(tree: &str, head: Option<&str>, parent: &str, out: &mut Vec<(String, String)>) {
-    let tree = tree.trim();
-    let tree = tree.strip_prefix("::").unwrap_or(tree).trim_start();
-    if let Some(open) = tree.find('{') {
-        let path = tree[..open].trim().trim_end_matches(':').trim();
-        let segments: Vec<&str> = path.split("::").map(str::trim).filter(|it| !it.is_empty()).collect();
-        let first = head.or(segments.first().copied());
-        let last = segments.last().copied().unwrap_or(parent);
-        let Some(close) = tree.rfind('}') else { return };
-        for item in top_level(&tree[open + 1..close.max(open + 1)]) {
-            use_leaves(item, first, last, out);
-        }
-        return;
-    }
-    if tree.is_empty() {
-        return;
-    }
-    let (path, alias) = match tree.split_once(" as ") {
-        Some((path, alias)) => (path.trim(), Some(alias.trim())),
-        None => (tree, None),
-    };
-    let segments: Vec<&str> = path.split("::").map(str::trim).filter(|it| !it.is_empty()).collect();
-    let Some(&last) = segments.last() else { return };
-    let first = head.unwrap_or(segments[0]);
-    let leaf = match (alias, last) {
-        (Some(alias), _) => alias,
-        (None, "self") if segments.len() == 1 => parent,
-        (None, "self") => segments[segments.len() - 2],
-        (None, last) => last,
-    };
-    out.push((first.to_owned(), leaf.to_owned()));
-}
-
-/// `text` split at its commas outside `{..}`, `(..)`, `[..]` and `<..>`.
-fn top_level(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut depth: usize = 0;
+/// Push each import's first path segment and local name, keeping the enclosing
+/// paths on a stack so deeply nested groups need one pass and no recursion.
+fn use_leaves(tree: &str, out: &mut Vec<(String, String)>) {
+    let mut parents = Vec::new();
+    let mut head = None;
+    let mut parent = "";
     let mut from = 0;
-    for (at, byte) in text.bytes().enumerate() {
-        match byte {
-            b'{' | b'(' | b'[' | b'<' => depth += 1,
-            b'}' | b')' | b']' | b'>' => depth = depth.saturating_sub(1),
-            b',' if depth == 0 => {
-                out.push(&text[from..at]);
-                from = at + 1;
-            }
-            _ => {}
+    for (at, sep) in tree.match_indices(['{', '}', ',']).chain(core::iter::once((tree.len(), ""))) {
+        let item = tree[from..at].trim();
+        from = at + sep.len();
+        let (path, alias) = match item.split_once(" as ") {
+            Some((path, alias)) => (path.trim(), Some(alias.trim())),
+            None => (item, None),
+        };
+        let mut segments = path.split("::").map(str::trim).filter(|it| !it.is_empty());
+        let first = segments.next();
+        let mut last = first;
+        let mut previous = parent;
+        for segment in segments {
+            previous = last.unwrap_or(parent);
+            last = Some(segment);
+        }
+        if sep == "{" {
+            parents.push((head, parent));
+            head = head.or(first);
+            parent = last.unwrap_or(parent);
+            continue;
+        }
+        if let (Some(root), Some(name)) = (head.or(first), last) {
+            let leaf = alias.unwrap_or(if name == "self" { previous } else { name });
+            out.push((root.to_owned(), leaf.to_owned()));
+        }
+        if sep == "}" {
+            let Some(outer) = parents.pop() else { return };
+            head = outer.0;
+            parent = outer.1;
         }
     }
-    out.push(&text[from..]);
-    out
 }
 
 /// The word that ends `text` after its trailing spaces, empty when it ends in no word.
@@ -720,60 +714,12 @@ fn path_head(text: &str, at: usize) -> Option<&str> {
     }
 }
 
-/// Whether the word at byte `at` of `text` (`std` or `alloc`, `after` the text past it trimmed)
-/// names Rust's crate of that name, the one rule of the `std` and `alloc` columns: it is a
-/// path's first segment ([`path_head`]: so `::std::..` in code, but not `use ::std::..`, a miss
-/// it reads as a path under `use`) and leads one (`alloc::vec::Vec`),
-/// or follows `use` or `extern crate`; inside a `use` tree (`use_from` the byte after its
-/// `use`), it must also be a root of the whole tree ([`use_root`]), so `alloc` in
-/// `use core::{alloc::Layout, fmt};` is `core::alloc` and no use of the crate.
-fn names_crate(text: &str, at: usize, after: &str, use_from: Option<usize>) -> bool {
+/// A path's first segment, leading a path or following `use` or `extern crate`.
+/// The caller also excludes nested segments of a grouped import.
+fn names_crate(text: &str, at: usize, after: &str) -> bool {
     let before = trailing_word(&text[..at]);
     let leads = after.starts_with("::") || before == "use" || before == "crate";
-    // `use<..>` (in `impl Trait + use<'a>`) captures, and starts no tree.
-    let tree = use_from.filter(|from| !text[*from..].trim_start().starts_with('<'));
-    leads && path_head(text, at).is_none() && tree.is_none_or(|from| use_root(text, from, at))
-}
-
-/// Whether no segment of the `use` tree from byte `from` of `text` leads to byte `at`: the word
-/// there is a root of the tree (`use alloc::..`, `use ::alloc::..`, `use {alloc::.., core::..}`),
-/// not a segment under one (`use core::alloc::..`, `use core::{alloc::{..}}`). Comments in the
-/// tree are skipped.
-fn use_root(text: &str, from: usize, at: usize) -> bool {
-    let bytes = &text.as_bytes()[..at];
-    // `led`: some segment leads to the brace level the scan is in; `stack` holds the levels
-    // outside it; `path`: a segment came before in the level's current item.
-    let (mut led, mut path) = (false, false);
-    let mut stack: Vec<bool> = Vec::new();
-    let mut i = from;
-    // Bounded: every turn moves `i` forward, to `at` at most.
-    while i < bytes.len() {
-        let next = bytes.get(i + 1).copied();
-        i = match bytes[i] {
-            b'/' if next == Some(b'/') => text[i..at].find('\n').map_or(at, |n| i + n),
-            b'/' if next == Some(b'*') => comment_end(bytes, i),
-            b'{' => {
-                stack.push(led);
-                led = led || path;
-                path = false;
-                i + 1
-            }
-            b'}' => {
-                led = stack.pop().unwrap_or(false);
-                i + 1
-            }
-            b',' => {
-                path = false;
-                i + 1
-            }
-            b if is_ident(b) => {
-                path = true;
-                i + ident_len(&bytes[i..])
-            }
-            _ => i + 1,
-        };
-    }
-    !led && !path
+    leads && path_head(text, at).is_none()
 }
 
 /// The sites of `text`, test code included ([`scan_file`] takes it out): each line (from 1) in
@@ -796,6 +742,9 @@ fn all_sites(text: &str) -> (Vec<(usize, Kind)>, Vec<(usize, Effect)>) {
     let mut own = Own::default();
     // From the word `use` to its `;`: an import, whose names are no use.
     let mut use_from: Option<usize> = None;
+    // Track path prefixes as we go instead of rescanning the import for each name.
+    let mut groups = Vec::new();
+    let mut prefixed = false;
     // The word before was `struct`, `enum`, `union`, `trait` or `type`: this one is defined.
     let mut defining = false;
     // The line of byte `counted`, kept up to date as `at` moves on.
@@ -814,7 +763,21 @@ fn all_sites(text: &str) -> (Vec<(usize, Kind)>, Vec<(usize, Effect)>) {
             b';' => {
                 if let Some(from) = use_from.take() {
                     own.take_use(&text[from..at]);
+                    groups.clear();
+                    prefixed = false;
                 }
+                at + 1
+            }
+            b'{' if use_from.is_some() => {
+                groups.push(prefixed);
+                at + 1
+            }
+            b'}' if use_from.is_some() => {
+                prefixed = groups.pop().unwrap_or(false);
+                at + 1
+            }
+            b',' if use_from.is_some() => {
+                prefixed = groups.last().copied().unwrap_or(false);
                 at + 1
             }
             b'_' | b'a'..=b'z' | b'A'..=b'Z' => {
@@ -828,9 +791,11 @@ fn all_sites(text: &str) -> (Vec<(usize, Kind)>, Vec<(usize, Effect)>) {
                     effects.insert((line, effect));
                 }
                 let was_defining = core::mem::replace(&mut defining, DEFINING.contains(&word));
+                let nested = prefixed;
+                prefixed = use_from.is_some();
                 match word {
-                    "use" if use_from.is_none() => use_from = Some(end),
-                    "std" | "alloc" if names_crate(text, at, after, use_from) => {
+                    "use" if use_from.is_none() && !after.starts_with('<') => use_from = Some(end),
+                    "std" | "alloc" if !nested && names_crate(text, at, after) => {
                         sites.insert((line, if word == "std" { Kind::Std } else { Kind::Alloc }));
                     }
                     _ if COLLECTIONS.contains(&word) && use_from.is_none() && !was_defining => {
@@ -903,12 +868,20 @@ fn tree_files(root: &Path) -> Result<(Vec<Vec<String>>, Vec<Vec<String>>), TreeE
     // Bounded: each directory is listed once, and links to directories are not followed.
     while let Some(dir) = todo.pop() {
         let full: PathBuf = dir.iter().fold(root.to_path_buf(), |path, part| path.join(part));
-        let Ok(listed) = std::fs::read_dir(&full) else { continue };
-        for entry in listed.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
+        let unreadable = |e: std::io::Error| TreeError::Unreadable { path: dir.join("/"), why: e.to_string() };
+        let listed = std::fs::read_dir(&full).map_err(unreadable)?;
+        for entry in listed {
+            let entry = entry.map_err(unreadable)?;
+            let name = entry.file_name().into_string().map_err(|name| TreeError::Unreadable {
+                path: format!("{}/{name:?}", dir.join("/")),
+                why: "file name is not UTF-8".to_owned(),
+            })?;
             let mut parts = dir.clone();
             parts.push(name.clone());
-            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            let is_dir = entry.file_type().map_err(|e| TreeError::Unreadable {
+                path: parts.join("/"),
+                why: e.to_string(),
+            })?.is_dir();
             // A directory right under crates/ that neither workspace holds (its own
             // workspace, or a parked crate) is not the repository's code: not counted.
             if is_dir && parts.len() == 2 && !members.holds(&parts.join("/")) {
@@ -978,8 +951,11 @@ fn crate_root(root: &Path, parts: &[String]) -> Result<Option<String>, TreeError
     let candidates = [lib, Some("src/lib.rs".to_owned()), bin, Some("src/main.rs".to_owned())];
     for path in candidates.into_iter().flatten() {
         let path = format!("{dir}/{}", path.trim_start_matches("./"));
-        if root.join(&path).is_file() {
-            return Ok(Some(path));
+        match std::fs::metadata(root.join(&path)) {
+            Ok(meta) if meta.is_file() => return Ok(Some(path)),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(TreeError::Unreadable { path, why: e.to_string() }),
         }
     }
     Err(TreeError::NoRoot { manifest })
@@ -1639,7 +1615,7 @@ fn selftest() {
         "a crate root's `#![no_std]`",
     );
     let mut leaves = Vec::new();
-    use_leaves("::blaze_own::{self, vec::{Vec as V, self}, *}", None, "", &mut leaves);
+    use_leaves("::blaze_own::{self, vec::{Vec as V, self}, *}", &mut leaves);
     let pairs: Vec<(&str, &str)> = leaves.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
     expect(
         pairs == [("blaze_own", "blaze_own"), ("blaze_own", "V"), ("blaze_own", "vec"), ("blaze_own", "*")],
@@ -1916,9 +1892,11 @@ pub(crate) fn run_cli(args: &[String]) {
     }
 }
 
-#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}"))))
+        .collect();
     run_cli(&args);
 }
 

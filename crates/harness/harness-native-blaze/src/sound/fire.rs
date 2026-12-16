@@ -288,7 +288,6 @@ struct Crackle {
 }
 
 impl Crackle {
-    #[allow(clippy::too_many_arguments)]
     fn start(
         &mut self,
         rng: &mut Rng,
@@ -395,7 +394,6 @@ struct Noise {
 }
 
 impl Noise {
-    #[allow(clippy::too_many_arguments)]
     fn start(
         &mut self,
         fs: f64,
@@ -819,7 +817,6 @@ impl<I: Fn(f64) -> f64> Fire<I> {
         self.modals[i].start(self.fs, modes, Out { g: pan_gains(pan), send });
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn noise(
         &mut self,
         amp: f64,

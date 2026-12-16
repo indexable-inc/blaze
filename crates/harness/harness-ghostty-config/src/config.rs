@@ -59,10 +59,10 @@ impl Colors {
             "selection-background" => &mut self.selection_background,
             "selection-foreground" => &mut self.selection_foreground,
             "palette" => {
-                if let Some((i, c)) = value.split_once('=')
-                    && let Ok(i) = i.trim().parse::<u8>()
-                {
-                    self.palette[usize::from(i)] = parse_rgb(c);
+                if let Some((i, c)) = value.split_once('=') {
+                    if let Ok(i) = i.trim().parse::<u8>() {
+                        self.palette[usize::from(i)] = parse_rgb(c);
+                    }
                 }
                 return true;
             }
@@ -162,7 +162,7 @@ fn pair(v: &str) -> Option<(f32, f32)> {
     let mut it = v.split(',').map(|s| s.trim().parse::<f32>());
     let a = it.next()?.ok()?;
     let b = it.next().map_or(Some(a), Result::ok)?;
-    Some((a, b))
+    (a.is_finite() && b.is_finite()).then_some((a, b))
 }
 
 /// Font families, in Ghostty's order.
@@ -262,7 +262,7 @@ impl<'a> Config<'a> {
             "font-family-bold" => fam(&mut self.font_family_bold)?,
             "font-family-italic" => fam(&mut self.font_family_italic)?,
             "font-family-bold-italic" => fam(&mut self.font_family_bold_italic)?,
-            "font-size" => self.font_size = v.parse().ok().filter(|s: &f32| *s > 0.0),
+            "font-size" => self.font_size = v.parse().ok().filter(|s: &f32| s.is_finite() && *s > 0.0),
             "window-padding-x" => self.padding_x = pair(v),
             "window-padding-y" => self.padding_y = pair(v),
             "cursor-style-blink" => self.cursor_blink = v.parse().ok(),
@@ -372,7 +372,7 @@ pub(crate) fn expand<'a>(p: &str, base: Option<&HostPath>, home: &[u8], alloc: A
     }
     match base {
         Some(b) if !p.starts_with('/') => join_in(b.as_bytes(), p.as_bytes(), alloc),
-        _ => join_in(b"", p.as_bytes(), alloc),
+        Some(_) | None => join_in(b"", p.as_bytes(), alloc),
     }
 }
 
@@ -422,7 +422,7 @@ impl Forced {
         match value {
             Some(b"light") => Forced::Light,
             Some(b"dark") => Forced::Dark,
-            _ => Forced::System,
+            Some(_) | None => Forced::System,
         }
     }
 }
@@ -442,9 +442,7 @@ impl Cadence {
 
     /// Whether a check is due at `now_ns`; when it is, `now_ns` is the last check.
     pub fn due(&mut self, now_ns: u64) -> bool {
-        if let Some(last) = self.last_ns
-            && now_ns.saturating_sub(last) < self.every_ns
-        {
+        if self.last_ns.is_some_and(|last| now_ns.saturating_sub(last) < self.every_ns) {
             return false;
         }
         self.last_ns = Some(now_ns);

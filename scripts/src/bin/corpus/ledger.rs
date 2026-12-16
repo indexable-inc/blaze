@@ -166,7 +166,9 @@ impl FailKind {
             FailKind::PerfAnomaly { slowest_phase, .. }
             | FailKind::RssAnomaly { slowest_phase, .. }
             | FailKind::Timeout { slowest_phase, .. } => Some(slowest_phase.as_str()),
-            _ => None,
+            FailKind::None | FailKind::CompileError { .. } | FailKind::IcePanic { .. }
+            | FailKind::ScopeRefusal { .. } | FailKind::FetchError { .. }
+            | FailKind::SkippedPlatform | FailKind::BlockedBy { .. } => None,
         }
     }
 
@@ -317,9 +319,8 @@ pub(crate) fn parse_profile_metrics(profile_text: &str) -> ProfileMetrics {
                 }
                 // Strip optional trailing parenthetical note.
                 let clean = seg.split('(').next().unwrap_or(seg).trim();
-                if let Some((name, ns_str)) = clean.rsplit_once(' ')
-                    && let Ok(ns) = ns_str.trim().parse::<u64>()
-                {
+                if let Some((name, ns_str)) = clean.rsplit_once(' ') {
+                    let Ok(ns) = ns_str.trim().parse::<u64>() else { continue };
                     let name = canonical_phase_name(name.trim());
                     if !name.is_empty() {
                         let ms = ns / 1_000_000;
@@ -342,18 +343,13 @@ pub(crate) fn parse_profile_metrics(profile_text: &str) -> ProfileMetrics {
             for token in line.split_whitespace() {
                 let cleaned = token.trim_matches(|c: char| matches!(c, '(' | ')' | ','));
                 if let Some((key, val)) = cleaned.split_once('=') {
-                    if let Some(ms_str) = val.strip_suffix("ms")
-                        && let Ok(ms) = ms_str.parse::<u64>()
-                    {
-                        let name = canonical_phase_name(key);
-                        if !name.is_empty() {
-                            let entry = metrics.phase_ms.entry(name).or_insert(0);
-                            *entry = (*entry).max(ms);
-                        }
-                    } else if let Some(base_key) = key.strip_suffix("_ms")
-                        && let Ok(ms) = val.parse::<u64>()
-                    {
-                        let name = canonical_phase_name(base_key);
+                    let (phase, number) = match (val.strip_suffix("ms"), key.strip_suffix("_ms")) {
+                        (Some(number), _) => (key, number),
+                        (None, Some(base_key)) => (base_key, val),
+                        (None, None) => continue,
+                    };
+                    if let Ok(ms) = number.parse::<u64>() {
+                        let name = canonical_phase_name(phase);
                         if !name.is_empty() {
                             let entry = metrics.phase_ms.entry(name).or_insert(0);
                             *entry = (*entry).max(ms);
@@ -364,8 +360,8 @@ pub(crate) fn parse_profile_metrics(profile_text: &str) -> ProfileMetrics {
         }
         // Resident memory counter from meter line:
         // `meter        accounted of the process's totals: ... · most resident 412.5 MiB`
-        if let Some((_, after)) = line.split_once("most resident ")
-            && let Some(kb) = parse_size_to_kb(after.trim())
+        if let Some(kb) = line.split_once("most resident ")
+            .and_then(|(_, after)| parse_size_to_kb(after.trim()))
         {
             metrics.peak_rss_kb = metrics.peak_rss_kb.max(kb);
         }
@@ -447,9 +443,7 @@ pub(crate) fn parse_fuel_metrics(output: &str) -> (u64, bool) {
                     .chars()
                     .filter(|c| *c != '_')
                     .collect();
-                if !digits.is_empty()
-                    && let Ok(n) = digits.parse::<u64>()
-                {
+                if let Ok(n) = digits.parse::<u64>() {
                     fuel_used = fuel_used.max(n);
                 }
             }
@@ -461,7 +455,7 @@ pub(crate) fn parse_fuel_metrics(output: &str) -> (u64, bool) {
 /// Counts non-empty lines of Rust source code under `dir` without following symlinks.
 pub(crate) fn count_crate_rust_loc(dir: &Path) -> u64 {
     let src_dir = dir.join("src");
-    let root = if src_dir.is_dir() { src_dir.as_path() } else { dir };
+    let root = if src_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) { src_dir.as_path() } else { dir };
     count_rust_loc_bounded(root, 0)
 }
 
@@ -487,9 +481,8 @@ fn count_rust_loc_bounded(dir: &Path, depth: usize) -> u64 {
                 continue;
             }
             total = total.saturating_add(count_rust_loc_bounded(&path, depth + 1));
-        } else if ft.is_file() && path.extension().is_some_and(|ext| ext == "rs")
-            && let Ok(text) = std::fs::read_to_string(&path)
-        {
+        } else if ft.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
             let lines = u64::try_from(text.lines().filter(|l| !l.trim().is_empty()).count())
                 .unwrap_or(0);
             total = total.saturating_add(lines);
@@ -590,7 +583,9 @@ pub(crate) fn infer_fail_layer(
     match fail_kind {
         FailKind::ScopeRefusal { .. } => return PassLayer::L1ExpandResolve,
         FailKind::FetchError { .. } => return PassLayer::L0ParseZir,
-        _ => {}
+        FailKind::None | FailKind::CompileError { .. } | FailKind::IcePanic { .. }
+        | FailKind::SkippedPlatform | FailKind::BlockedBy { .. } | FailKind::PerfAnomaly { .. }
+        | FailKind::RssAnomaly { .. } | FailKind::Timeout { .. } => {}
     }
 
     let sample = if first_error.is_empty() { diagnostics } else { first_error };
@@ -822,11 +817,11 @@ impl CorpusLedger {
     }
 
     pub(crate) fn load_jsonl(path: &Path) -> Result<CorpusLedger, String> {
-        if !path.exists() {
-            return Ok(CorpusLedger::new());
-        }
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| format!("failed to read ledger {}: {e}", path.display()))?;
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(CorpusLedger::new()),
+            Err(e) => return Err(format!("failed to read ledger {}: {e}", path.display())),
+        };
         let mut ledger = CorpusLedger::new();
         for (idx, raw) in text.lines().enumerate() {
             let line = raw.trim();
@@ -860,14 +855,9 @@ impl CorpusLedger {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("create ledger dir {}: {e}", parent.display()))?;
         }
-        let tmp_path = path.with_extension("jsonl.tmp");
+        let (stage, mut file) = super::mirror::StagingFile::create(path)?;
+        let tmp_path = &stage.0;
         {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&tmp_path)
-                .map_err(|e| format!("create temp ledger {}: {e}", tmp_path.display()))?;
             for entry in self.entries.values() {
                 writeln!(file, "{}", entry.to_json_line())
                     .map_err(|e| format!("write temp ledger {}: {e}", tmp_path.display()))?;
@@ -875,8 +865,8 @@ impl CorpusLedger {
             file.sync_all()
                 .map_err(|e| format!("sync temp ledger {}: {e}", tmp_path.display()))?;
         }
-        std::fs::rename(&tmp_path, path)
-            .map_err(|e| format!("rename ledger {} -> {}: {e}", tmp_path.display(), path.display()))
+        drop(file);
+        stage.commit(path)
     }
 
     /// Computes which crates to run vs skip for the requested iteration mode.
@@ -897,10 +887,14 @@ impl CorpusLedger {
             },
             IterationMode::ReprosOnly => {
                 let mut repro_files = Vec::new();
-                if let Some(dir) = repro_dir
-                    && let Ok(read_dir) = std::fs::read_dir(dir)
-                {
-                    for entry in read_dir.flatten() {
+                if let Some(dir) = repro_dir {
+                    let read_dir = std::fs::read_dir(dir).unwrap_or_else(|e| {
+                        super::fail(super::SCRIPT, &format!("read repro dir {}: {e}", dir.display()))
+                    });
+                    for entry in read_dir {
+                        let entry = entry.unwrap_or_else(|e| {
+                            super::fail(super::SCRIPT, &format!("read entry in {}: {e}", dir.display()))
+                        });
                         let path = entry.path();
                         if (path.is_file() && path.extension().is_some_and(|e| e == "rs"))
                             || (path.is_dir() && path.join("Cargo.toml").is_file())
@@ -951,7 +945,11 @@ impl CorpusLedger {
                     }
                 }
 
+                let mut blocked = BTreeMap::<&str, Vec<&String>>::new();
                 for (id, entry) in &self.entries {
+                    if let Some(root) = entry.blocked_by.as_deref() {
+                        blocked.entry(root).or_default().push(id);
+                    }
                     if entry.cluster_id.as_deref() == Some(target_cluster.as_str()) {
                         if let Some(rp) = &entry.repro_path {
                             let p = PathBuf::from(rp);
@@ -967,11 +965,11 @@ impl CorpusLedger {
 
                 // Expand transitively through both recorded `blocked_by` edges and `dep_graph.rdeps`.
                 while let Some(curr) = queue.pop_front() {
-                    for (other_id, other_entry) in &self.entries {
-                        if other_entry.blocked_by.as_deref() == Some(curr.as_str())
-                            && selected.insert(other_id.clone())
-                        {
-                            queue.push_back(other_id.clone());
+                    if let Some(ids) = blocked.get(curr.as_str()) {
+                        for &other_id in ids {
+                            if selected.insert(other_id.clone()) {
+                                queue.push_back(other_id.clone());
+                            }
                         }
                     }
                     for rdep in dep_graph.rdeps_of(&curr) {

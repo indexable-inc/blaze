@@ -320,11 +320,11 @@ fn excise_spans(source: &str, spans: &[(usize, usize)]) -> String {
         if s >= e || !valid_span(source, s, e) {
             continue;
         }
-        if let Some(last) = merged.last_mut()
-            && s <= last.1
-        {
-            last.1 = last.1.max(e);
-            continue;
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
         }
         merged.push((s, e));
     }
@@ -361,9 +361,6 @@ where
     F: FnMut(&[usize]) -> bool,
 {
     let mut active: Vec<usize> = (0..len).collect();
-    if active.len() <= 1 {
-        return active;
-    }
     let mut n = 2usize;
     while active.len() >= 2 {
         let chunk_size = active.len().div_ceil(n);
@@ -521,8 +518,9 @@ pub(crate) fn shrink_crate_with_policy<O: ShrinkOracle, P: ShrinkPolicy>(
      -> bool {
         if check_entry_syntax
             && !P::ALLOW_DIFFERENT_FAILURE_FINGERPRINT
-            && let Some(src) = cand_files.get(entry_file)
-            && !zir_is_syntactically_valid_with(src, extensions, alloc)
+            && !cand_files.get(entry_file).is_some_and(|src| {
+                zir_is_syntactically_valid_with(src, extensions, alloc)
+            })
         {
             syntax_rejected += 1;
             return false;

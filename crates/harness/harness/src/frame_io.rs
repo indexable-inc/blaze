@@ -16,8 +16,11 @@ pub type Payload = Vec<u8, SharedAlloc<'static>>;
 /// Write one frame of type `t`, header and payload in one write, then flush.
 ///
 /// # Errors
-/// The writer's.
+/// The writer's, or `InvalidInput` if the payload exceeds the frame limit.
 pub async fn write<W: AsyncWrite + Unpin>(w: &mut W, t: u8, payload: &[u8], alloc: SharedAlloc<'static>) -> io::Result<()> {
+    if payload.len() > frame::MAX_FRAME {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, frame::FrameError::TooLong { len: payload.len() }));
+    }
     let bytes = frame::frame(t, payload, alloc);
     w.write_all(&bytes).await?;
     w.flush().await
@@ -39,11 +42,11 @@ pub async fn write_frames<W: AsyncWrite + Unpin>(w: &mut W, frames: &[u8]) -> io
 /// with its reason).
 pub async fn read<R: AsyncRead + Unpin>(r: &mut R, alloc: SharedAlloc<'static>) -> io::Result<Option<(u8, Payload)>> {
     let mut h = [0u8; HEAD];
-    match r.read_exact(&mut h).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
+    let n = r.read(&mut h).await?;
+    if n == 0 {
+        return Ok(None);
     }
+    r.read_exact(&mut h[n..]).await?;
     let (t, len) = frame::check(&h).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let mut payload = Vec::try_with_capacity_in(len, alloc)
         .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "harness: a frame's payload could not be held"))?;

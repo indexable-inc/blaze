@@ -738,8 +738,8 @@ impl<A: Allocator + Clone> FromValue<A> for Pointer {
                 y: single(f, "y")?,
                 button: or_default(f, "button", a)?,
                 clicks: or_default(f, "clicks", a)?,
-                dx: crate::wire::float_or_zero(f, "dx")? as f32,
-                dy: crate::wire::float_or_zero(f, "dy")? as f32,
+                dx: crate::wire::single_or_zero(f, "dx")?,
+                dy: crate::wire::single_or_zero(f, "dy")?,
                 mods: or_default(f, "mods", a)?,
             })
         })

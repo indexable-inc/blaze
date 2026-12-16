@@ -254,6 +254,26 @@ impl IntoId for Builtin {
     }
 }
 
+impl WorldCore {
+    // The ECS can return a prefab's value for a shared lookup. Without an
+    // owner from that lookup, reserve the type across all possible owners.
+    pub(crate) fn borrow_key(&self, idx: usize, entity: EcsEntity) -> EcsEntity {
+        if (self.comps[idx].has_comp)(self.ecs(), entity) {
+            entity
+        } else {
+            EcsEntity::NULL
+        }
+    }
+
+    pub(crate) fn can_borrow(&self, idx: usize, entity: EcsEntity, mutable: bool) -> bool {
+        let ty = self.comps[idx].type_id;
+        self.active_borrows.iter().all(|&(other, owner, exclusive)| {
+            ty != other || !(mutable || exclusive)
+                || (!owner.is_null() && owner != entity && (mutable || !self.borrow_key(idx, entity).is_null()))
+        })
+    }
+}
+
 /// Component borrow mode (`&T` or `&mut T`) for `get`, `try_cloned`, queries, systems, and observers.
 pub trait Access {
     type C: 'static;
@@ -291,6 +311,9 @@ impl<T: ComponentId> Access for &T {
                 });
             return has.then(|| ::core::ptr::NonNull::<T>::dangling().as_ptr());
         }
+        if !core.can_borrow(idx, entity, false) {
+            return None;
+        }
         let p = (core.comps[idx].get_inherited_ptr)(core.ecs(), entity, core.alloc);
         (!p.is_null()).then_some(p.cast())
     }
@@ -321,6 +344,9 @@ impl<T: ComponentId> Access for &mut T {
         if size_of::<T>() == 0 {
             let has = (core.comps[idx].has_comp)(core.ecs(), entity);
             return has.then(|| ::core::ptr::NonNull::<T>::dangling().as_ptr());
+        }
+        if !core.can_borrow(idx, entity, true) {
+            return None;
         }
         let p = (core.comps[idx].get_mut_ptr)(core.ecs_mut(), entity);
         (!p.is_null()).then_some(p.cast())

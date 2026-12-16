@@ -131,11 +131,8 @@ fn set<A: Allocator>(dst: &mut String<A>, s: &str) {
 /// Whether a JSON error at the end of a line with no `\n` is the record being cut short (an append in flight): the
 /// text ended where more was wanted, or ended inside a UTF-8 character.
 fn torn(line: &[u8], e: &blaze_json::Error) -> bool {
-    match e.what {
-        blaze_json::What::End { .. } => true,
-        blaze_json::What::Utf8 => core::str::from_utf8(line).err().is_some_and(|u| u.error_len().is_none()),
-        _ => false,
-    }
+    matches!(e.what, blaze_json::What::End { .. })
+        || (matches!(e.what, blaze_json::What::Utf8) && core::str::from_utf8(line).err().is_some_and(|u| u.error_len().is_none()))
 }
 
 pub(super) struct State<'s, A: Allocator> {
@@ -243,7 +240,9 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
                 }
                 self.text.push('\n');
             }
-            _ => {}
+            Body::Session { .. } | Body::Models { .. } | Body::Choice { .. } | Body::Context(_) | Body::Plan { .. }
+            | Body::Busy { .. } | Body::BlockStart { .. } | Body::Delta { .. } | Body::ToolStart { .. }
+            | Body::ToolDelta { .. } | Body::ToolDetail(_) => {}
         }
         self.events.push(Event { ts, body });
         Ok(())
@@ -529,7 +528,9 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
                 }
             }
             Body::User { text, .. } => self.title(text, 1),
-            _ => {}
+            Body::Models { .. } | Body::Context(_) | Body::Plan { .. } | Body::Busy { .. } | Body::BlockStart { .. }
+            | Body::Delta { .. } | Body::Block { .. } | Body::ToolStart { .. } | Body::ToolDelta { .. } | Body::ToolCall { .. }
+            | Body::ToolResult { .. } | Body::ToolDetail(_) | Body::Note { .. } | Body::Error { .. } | Body::TurnEnd { .. } => {}
         }
         self.push(event.ts, event.body)
     }
@@ -613,6 +614,6 @@ fn content_into<A: Allocator>(v: &Value<A>, out: &mut String<A>) {
                 content_into(inner, out);
             }
         }
-        _ => {}
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) => {}
     }
 }

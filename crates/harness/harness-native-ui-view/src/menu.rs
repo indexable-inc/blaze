@@ -72,7 +72,7 @@ pub fn light(e: EntityView<'_>, hot: bool) {
         (false, true) => {
             e.remove(Lit::id());
         }
-        _ => {}
+        (true, true) | (false, false) => {}
     }
 }
 

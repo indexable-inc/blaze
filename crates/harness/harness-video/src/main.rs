@@ -632,45 +632,49 @@ fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static
             remove_file(cx, fs, out, alloc)?;
             Some(encode::Encoder::new(renderer.device(), out, (pw, ph), v.fps, sound, clock).map_err(|error| VideoError::Encode { out, error })?)
         }
-        _ => None,
+        Want::Still(_, _) | Want::Sheet(_, _) | Want::Audio(_) => None,
     };
     // A sheet's directory is made by its first png (`place`).
     let hdr = match want {
         Want::Video(_) => Some(hdr::P010::new(renderer.device(), pw, ph).map_err(VideoError::Hdr)?),
-        _ => None,
+        Want::Still(_, _) | Want::Sheet(_, _) | Want::Audio(_) => None,
     };
     let mut next = wanted.iter().peekable();
     for i in 0..=last {
-        let r = &renderer;
-        let draw = stage.frame(i, if i == 0 { 0.0 } else { dt }, &mut |x, y, gw, gh, b| r.upload_atlas(x, y, gw, gh, b))?;
-        if next.peek() != Some(&&i) {
-            continue;
-        }
-        next.next();
-        renderer.render(&draw, Dest::Texture(tex.clone()));
-        if let (Some(enc), Want::Video(out)) = (encoder.as_mut(), want) {
-            let encoding = |error| VideoError::Encode { out, error };
-            let target = enc.target().map_err(encoding)?;
-            hdr.as_ref().ok_or(VideoError::NoFrames)?.convert(&tex, &target.luma, &target.chroma).map_err(VideoError::Hdr)?;
-            enc.encode(cx, target, i).map_err(encoding)?;
-            if i % 60 == 0 {
-                say(&|o| _ = o.str("harness-video: frame ").int(i).byte(b'/').int(total))?;
+        // Drain temporary Metal and Foundation objects before advancing to the next frame.
+        objc2::rc::autoreleasepool(|_| -> Result<(), VideoError<'a>> {
+            let r = &renderer;
+            let draw = stage.frame(i, if i == 0 { 0.0 } else { dt }, &mut |x, y, gw, gh, b| r.upload_atlas(x, y, gw, gh, b))?;
+            if next.peek() != Some(&&i) {
+                return Ok(());
             }
-            continue;
-        }
-        let mut px = renderer.read(&tex);
-        opaque(&mut px);
-        match want {
-            Want::Video(_) => unreachable!("encoded above"),
-            Want::Still(path, _) => write_png(cx, fs, OwnString::from_str_in(path, alloc), &px, (pw, ph), alloc)?,
-            Want::Sheet(dir, _) => {
-                let ms = (i as f32 / v.fps * 1000.0).round() as u32;
-                let sep = if dir.ends_with('/') { "" } else { "/" };
-                let path = blaze_text::text_in(alloc, |o| o.str(dir).str(sep).int_zeros(ms, 5).str(".png"));
-                write_png(cx, fs, path, &px, (pw, ph), alloc)?;
+            next.next();
+            renderer.render(&draw, Dest::Texture(tex.clone()));
+            if let (Some(enc), Want::Video(out)) = (encoder.as_mut(), want) {
+                let encoding = |error| VideoError::Encode { out, error };
+                let target = enc.target().map_err(encoding)?;
+                hdr.as_ref().ok_or(VideoError::NoFrames)?.convert(&tex, &target.luma, &target.chroma).map_err(VideoError::Hdr)?;
+                enc.encode(cx, target, i).map_err(encoding)?;
+                if i % 60 == 0 {
+                    say(&|o| _ = o.str("harness-video: frame ").int(i).byte(b'/').int(total))?;
+                }
+                return Ok(());
             }
-            Want::Audio(_) => unreachable!("written above"),
-        }
+            let mut px = renderer.read(&tex);
+            opaque(&mut px);
+            match want {
+                Want::Video(_) => unreachable!("encoded above"),
+                Want::Still(path, _) => write_png(cx, fs, OwnString::from_str_in(path, alloc), &px, (pw, ph), alloc)?,
+                Want::Sheet(dir, _) => {
+                    let ms = (i as f32 / v.fps * 1000.0).round() as u32;
+                    let sep = if dir.ends_with('/') { "" } else { "/" };
+                    let path = blaze_text::text_in(alloc, |o| o.str(dir).str(sep).int_zeros(ms, 5).str(".png"));
+                    write_png(cx, fs, path, &px, (pw, ph), alloc)?;
+                }
+                Want::Audio(_) => unreachable!("written above"),
+            }
+            Ok(())
+        })?;
     }
     if let (Some(enc), Want::Video(out)) = (encoder, want) {
         enc.finish(cx).map_err(|error| VideoError::Encode { out, error })?;

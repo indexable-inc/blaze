@@ -156,10 +156,10 @@ fn claude_effort(user_args: &[String], a: H) -> (String, bool) {
         if let Some(v) = a.strip_prefix("--effort=") {
             return (v.to_owned(), false);
         }
-        if a == "--effort"
-            && let Some(v) = it.next()
-        {
-            return (v.clone(), false);
+        if a == "--effort" {
+            if let Some(v) = it.next() {
+                return (v.clone(), false);
+            }
         }
     }
     let user = std::env::var_os("HOME")
@@ -224,6 +224,15 @@ const CODEX_DISABLE: &[&str] = &[
     "sleep_tool", "tool_suggest", "view_image", "hooks", "goals", "shell_snapshot",
 ];
 
+/// Only absence permits starting a fresh configuration.
+fn read_config(path: &std::path::Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => bail!("read {}: {e}", path.display()),
+    }
+}
+
 fn codex(ctx: &Ctx, note: &Note) -> Result<Launch> {
     // A private CODEX_HOME keeps the user's config.toml, AGENTS.md, MCP servers, skills and plugins out;
     // only auth is shared (symlinked).
@@ -237,7 +246,7 @@ fn codex(ctx: &Ctx, note: &Note) -> Result<Launch> {
     let toml_str = |s: &str| json::quoted(s, ctx.a); // JSON strings are valid TOML basic strings
     // Pre-trust the session's directory so Codex doesn't stop on its folder-trust prompt.
     let config = home.join("config.toml");
-    let existing = std::fs::read_to_string(&config).unwrap_or_default();
+    let existing = read_config(&config)?.unwrap_or_default();
     let header = format!("[projects.{}]", toml_str(ctx.cwd));
     if !existing.contains(&header) {
         std::fs::write(&config, format!("{existing}\n{header}\ntrust_level = \"trusted\"\n"))?;
@@ -298,7 +307,7 @@ fn codex(ctx: &Ctx, note: &Note) -> Result<Launch> {
 /// leaving only MCP tools. Returns None until Codex has fetched its catalog once.
 fn codex_catalog(home: &std::path::Path, a: H) -> Result<Option<PathBuf>> {
     let path = home.join("models_cache.json");
-    let Ok(raw) = std::fs::read_to_string(&path) else { return Ok(None) };
+    let Some(raw) = read_config(&path)? else { return Ok(None) };
     let mut doc = json::read(&raw, a).map_err(|e| err!("codex's model catalog {}: {e}", path.display()))?;
     let Some(models) = doc.get_mut("models").and_then(Value::as_list_mut) else { return Ok(None) };
     for m in models.iter_mut().filter_map(Value::as_map_mut) {
@@ -354,15 +363,16 @@ fn cursor(ctx: &Ctx, note: &Note) -> Result<Launch> {
     // Pretty with sorted keys, byte for byte what serde_json's `to_vec_pretty` wrote, so an unchanged file is not
     // rewritten.
     let mcp = json::pretty(&value!(in a; { "mcpServers": { "harness": { "command": "bun", "args": mcp_args, "env": env } } }), a);
-    if std::fs::read(dot.join("mcp.json")).ok().as_deref() != Some(mcp.as_bytes()) {
+    if read_config(&dot.join("mcp.json"))?.as_deref() != Some(mcp.as_str()) {
         std::fs::write(dot.join("mcp.json"), mcp)?;
     }
 
     // Permissions: ts runs without prompts, every built-in that could still slip through is denied.
-    // The first launch inherits the user's model choice from their real config. A file that is no JSON is started
-    // afresh, as before (the private home's own copy, rewritten every launch).
+    // The first launch inherits the user's model choice from their real config.
     let cfg_path = dot.join("cli-config.json");
-    let mut cfg = std::fs::read(&cfg_path).ok().and_then(|b| json::read_bytes(&b, a).ok()).unwrap_or_else(|| {
+    let mut cfg = if let Some(raw) = read_config(&cfg_path)? {
+        json::read(&raw, a).map_err(|e| err!("read {}: {e}", cfg_path.display()))?
+    } else {
         let user = std::fs::read(real_home.join(".cursor/cli-config.json")).ok().and_then(|b| json::read_bytes(&b, a).ok());
         let mut c = Map::new_in(a);
         json::put(&mut c, "version", &1_u64, a);
@@ -372,7 +382,7 @@ fn cursor(ctx: &Ctx, note: &Note) -> Result<Launch> {
             }
         }
         Value::Map(c)
-    });
+    };
     let Some(m) = cfg.as_map_mut() else {
         bail!("cursor's {} is JSON but no object; harness will not overwrite it", cfg_path.display())
     };
@@ -448,11 +458,11 @@ fn cursor_disable_plugin_mcps(dot: &std::path::Path, cwd: &std::path::Path, a: H
     let dir = dot.join("projects").join(slug);
     std::fs::create_dir_all(&dir)?;
     let path = dir.join("mcp-disabled.json");
-    // A file that is no list of names is started afresh, as before.
-    let mut have: Vec<String> = std::fs::read(&path)
-        .ok()
-        .and_then(|b| blaze_json::from_slice_in::<Vec<String>, H>(&b, json::LIMITS, a).ok())
-        .unwrap_or_default();
+    let mut have = match read_config(&path)? {
+        Some(raw) => blaze_json::from_slice_in::<Vec<String>, H>(raw.as_bytes(), json::LIMITS, a)
+            .map_err(|e| err!("read {}: {e}", path.display()))?,
+        None => Vec::new(),
+    };
     for n in names {
         if !have.contains(&n) {
             have.push(n);

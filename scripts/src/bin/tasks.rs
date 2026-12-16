@@ -24,7 +24,6 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    fs::OpenOptions,
     io::Write as _,
     path::{Path, PathBuf},
     time::Duration,
@@ -39,6 +38,11 @@ use blaze_script::{
     run_within,
 };
 use blaze_text::{PutDisplay as _, Writes as _, frame_text_in};
+
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+#[path = "thirdparty/lock.rs"]
+mod lock;
 
 const SCRIPT: &str = "tasks";
 const REMOTE_TIMEOUT_SECS: u64 = 20;
@@ -405,9 +409,9 @@ mod dag {
             }));
         }
 
-        let version = match top.get("version") {
-            Some(Value::Int(n)) if n.as_u64() == Some(1) => 1u64,
-            _ => {
+        let version = match top.get("version").and_then(Value::as_u64) {
+            Some(1) => 1u64,
+            None | Some(_) => {
                 return Err(err_text(|out| {
                     out.str("unsupported or missing version (expected 1)")
                 }));
@@ -490,11 +494,11 @@ mod dag {
             }));
         }
 
-        let id = match obj.get("id") {
-            Some(Value::Text(s)) if is_valid_id(s.as_str()) => {
-                String::from_str(s.as_str())
+        let id = match obj.get("id").and_then(Value::as_str) {
+            Some(s) if is_valid_id(s) => {
+                String::from_str(s)
             }
-            _ => {
+            None | Some(_) => {
                 return Err(err_text(|out| {
                     out.str("tasks[")
                         .int(idx)
@@ -503,11 +507,11 @@ mod dag {
             }
         };
 
-        let title = match obj.get("title") {
-            Some(Value::Text(s)) if !s.as_str().trim().is_empty() => {
-                String::from_str(s.as_str())
+        let title = match obj.get("title").and_then(Value::as_str) {
+            Some(s) if !s.trim().is_empty() => {
+                String::from_str(s)
             }
-            _ => {
+            None | Some(_) => {
                 return Err(err_text(|out| {
                     out.str("task '")
                         .str(id.as_str())
@@ -516,20 +520,20 @@ mod dag {
             }
         };
 
-        let status = match obj.get("status") {
-            Some(Value::Text(s)) => match Status::parse(s.as_str()) {
+        let status = match obj.get("status").and_then(Value::as_str) {
+            Some(s) => match Status::parse(s) {
                 Some(st) => st,
                 None => {
                     return Err(err_text(|out| {
                         out.str("task '")
                             .str(id.as_str())
                             .str("': invalid status '")
-                            .str(s.as_str())
+                            .str(s)
                             .str("' (expected one of pending, in_progress, staged, done, blocked)")
                     }));
                 }
             },
-            _ => {
+            None => {
                 return Err(err_text(|out| {
                     out.str("task '")
                         .str(id.as_str())
@@ -538,18 +542,9 @@ mod dag {
             }
         };
 
-        let priority = match obj.get("priority") {
-            Some(Value::Int(n)) => match n.as_u64() {
-                Some(p) => p,
-                None => {
-                    return Err(err_text(|out| {
-                        out.str("task '")
-                            .str(id.as_str())
-                            .str("': 'priority' must be a non-negative integer")
-                    }));
-                }
-            },
-            _ => {
+        let priority = match obj.get("priority").and_then(Value::as_u64) {
+            Some(p) => p,
+            None => {
                 return Err(err_text(|out| {
                     out.str("task '")
                         .str(id.as_str())
@@ -990,7 +985,7 @@ mod dag {
                     match status_by_id.get(dep.as_str()) {
                         Some(Status::Done) => true,
                         Some(Status::Staged) => include_staged_deps,
-                        _ => false,
+                        None | Some(Status::Pending | Status::Blocked | Status::InProgress) => false,
                     }
                 });
                 if all_satisfied {
@@ -1905,12 +1900,12 @@ struct DriverConfig {
 
 fn write_stdout(bytes: &[u8]) {
     let mut out = std::io::stdout().lock();
-    let _ = out.write_all(bytes);
+    if let Err(e) = out.write_all(bytes).and_then(|()| out.flush()) { blaze_script::fail(SCRIPT, &format!("stdout: {e}")); }
 }
 
 fn write_stderr(bytes: &[u8]) {
     let mut err = std::io::stderr().lock();
-    let _ = err.write_all(bytes);
+    if err.write_all(bytes).and_then(|()| err.flush()).is_err() { exit(1); }
 }
 
 fn resolve_tasks_path(args: &RequestArgs) -> PathBuf {
@@ -1935,69 +1930,11 @@ fn save_atomic(
         })));
     }
 
-    let pid = std::process::id();
-    let mut chosen_tmp: Option<(PathBuf, std::fs::File)> = None;
-    for attempt in 0u32..64 {
-        let name = frame_text_in(|out| {
-            out.str(".tasks.")
-                .int(pid)
-                .byte(b'.')
-                .int(attempt)
-                .str(".tmp")
-        });
-        let candidate = parent.join(name.as_str());
-        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
-            Ok(file) => {
-                chosen_tmp = Some((candidate, file));
-                break;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => {
-                return Err(dag::DagError::of(frame_text_in(|out| {
-                    out.str("cannot create temp file ")
-                        .str(&candidate.to_string_lossy())
-                        .str(": ")
-                        .put_display(&err)
-                })));
-            }
-        }
-    }
-
-    let Some((tmp_path, mut tmp_file)) = chosen_tmp else {
-        return Err(dag::DagError::of(frame_text_in(|out| {
-            out.str("exhausted temp file names next to ")
-                .str(&path.to_string_lossy())
-        })));
-    };
-
-    let write_res = tmp_file
-        .write_all(payload.as_bytes())
-        .and_then(|()| tmp_file.sync_all());
-    drop(tmp_file);
-
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(dag::DagError::of(frame_text_in(|out| {
-            out.str("cannot write temp file ")
-                .str(&tmp_path.to_string_lossy())
-                .str(": ")
-                .put_display(&err)
-        })));
-    }
-
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(dag::DagError::of(frame_text_in(|out| {
-            out.str("cannot rename ")
-                .str(&tmp_path.to_string_lossy())
-                .str(" -> ")
-                .str(&path.to_string_lossy())
-                .str(": ")
-                .put_display(&err)
-        })));
-    }
-
-    Ok(())
+    atomic::write(path, payload.as_bytes()).map_err(|err| {
+        dag::DagError::of(frame_text_in(|out| {
+            out.str("cannot write ").str(&path.to_string_lossy()).str(": ").put_display(&err)
+        }))
+    })
 }
 
 fn build_remote_payload(args: &RequestArgs) -> String {
@@ -2065,6 +2002,8 @@ fn run_remote(
     let body = build_remote_payload(args);
     let argv = [
         "curl",
+        "-q",
+        "--globoff",
         "-sS",
         "--fail-with-body",
         "--max-time",
@@ -2145,6 +2084,15 @@ fn run_local(
     args: &RequestArgs,
 ) -> Result<cap::String, dag::DagError> using alloc: Alloc<'_> {
     let path_label = path.to_string_lossy();
+    let _guard = if matches!(args.command.as_str(), "pop" | "add" | "stage" | "done") {
+        Some(lock::directory(path.parent().unwrap_or_else(|| Path::new("."))).map_err(|err| {
+            dag::DagError::of(frame_text_in(|out| {
+                out.str("cannot lock directory for ").str(&path_label).str(": ").put_display(&err)
+            }))
+        })?)
+    } else {
+        None
+    };
     let raw = std::fs::read_to_string(path).map_err(|err| {
         dag::DagError::of(frame_text_in(|out| {
             if err.kind() == std::io::ErrorKind::NotFound {
@@ -2782,10 +2730,16 @@ fn check_typed_input_and_endpoint_validation() {
 fn main() {
     // Capture ambient BLAZE_TASKS_URL once at the process boundary (Rule 75).
     let config = DriverConfig {
-        env_endpoint: std::env::var("BLAZE_TASKS_URL").ok().filter(|v| !v.trim().is_empty()),
+        env_endpoint: match std::env::var("BLAZE_TASKS_URL") {
+            Ok(value) => (!value.trim().is_empty()).then_some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => blaze_script::fail(SCRIPT, "BLAZE_TASKS_URL is not UTF-8"),
+        },
     };
 
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let raw_args: Vec<String> = std::env::args_os().skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| blaze_script::fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}"))))
+        .collect();
     match raw_args.as_slice() {
         [one] if one == "selftest" => {
             run_all_checks();

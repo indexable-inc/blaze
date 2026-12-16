@@ -6,13 +6,13 @@
 //! Lines follow one rule shared with the REPL's live reader (src/sql.ts): split on '\n' (dropped),
 //! a trailing piece without '\n' is a line when non-empty, bytes decoded as lossy UTF-8.
 use crate::db;
-use crate::err::{Context, Result};
+use crate::err::{Context, Result, bail};
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::data_type::{ByteArray, ByteArrayType, Int64Type};
 use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
-use std::io::BufRead;
+use std::io::{BufRead, Read};
 use std::sync::Arc;
 
 const SCHEMA: &str = "message line {
@@ -27,6 +27,7 @@ const GROUP_ROWS: usize = 128 * 1024;
 
 #[derive(Default)]
 struct Rows {
+    text_bytes: usize,
     object: Vec<ByteArray>,
     stream: Vec<ByteArray>,
     line_no: Vec<i64>,
@@ -64,7 +65,7 @@ fn flush(w: &mut SerializedFileWriter<std::fs::File>, rows: &mut Rows) -> Result
 
 /// Write `root`'s streams to its parquet file and mark them compacted. Idempotent.
 pub fn compact(root: &str) -> Result<()> {
-    let streams = db::tree_streams(root);
+    let streams = db::tree_streams(root).with_context(|| format!("list streams for {root}"))?;
     if streams.is_empty() {
         return Ok(());
     }
@@ -75,7 +76,7 @@ pub fn compact(root: &str) -> Result<()> {
     let mut w = SerializedFileWriter::new(std::fs::File::create(&tmp)?, Arc::new(parse_message_type(SCHEMA)?), Arc::new(props))?;
     let mut rows = Rows::default();
     for (object, stream, path) in &streams {
-        let Ok(f) = std::fs::File::open(path) else { continue };
+        let f = std::fs::File::open(path).with_context(|| format!("open stream {}", path.display()))?;
         let mut r = std::io::BufReader::with_capacity(1 << 20, f);
         let mut buf = vec![];
         let mut n = 0i64;
@@ -83,7 +84,11 @@ pub fn compact(root: &str) -> Result<()> {
         let (mut at, mut ti) = (0u64, 0usize);
         loop {
             buf.clear();
-            let got = r.read_until(b'\n', &mut buf).with_context(|| format!("read {}", path.display()))?;
+            let limit = harness_proto::frame::MAX_FRAME;
+            let got = (&mut r).take(limit as u64 + 1).read_until(b'\n', &mut buf).with_context(|| format!("read {}", path.display()))?;
+            if got > limit {
+                bail!("{} at byte {at}: stream line exceeds {limit} bytes", path.display());
+            }
             if got == 0 {
                 break;
             }
@@ -101,8 +106,10 @@ pub fn compact(root: &str) -> Result<()> {
             rows.stream.push(ByteArray::from(stream.as_str()));
             rows.line_no.push(n);
             rows.ts_ms.push(ts);
-            rows.text.push(ByteArray::from(String::from_utf8_lossy(&buf).as_bytes().to_vec()));
-            if rows.line_no.len() >= GROUP_ROWS {
+            let text = String::from_utf8_lossy(&buf);
+            rows.text_bytes += text.len();
+            rows.text.push(ByteArray::from(text.as_bytes().to_vec()));
+            if rows.line_no.len() >= GROUP_ROWS || rows.text_bytes >= limit {
                 flush(&mut w, &mut rows)?;
             }
         }
@@ -111,8 +118,7 @@ pub fn compact(root: &str) -> Result<()> {
     w.close()?;
     // The rename makes the file visible to readers; until the index says compacted they skip it.
     std::fs::rename(&tmp, &out)?;
-    db::set_compacted(root, &out, crate::runs::now_ms());
-    Ok(())
+    db::set_compacted(root, &out, crate::runs::now_ms()).with_context(|| format!("index archive for {root}"))
 }
 
 /// Compact in the background, logging failures.

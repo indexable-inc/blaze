@@ -147,7 +147,7 @@ pub fn first_line(text: &str) -> FirstLine<'_> {
     if !text.contains(['\n', '\r']) {
         return FirstLine { line: text, more: false };
     }
-    let mut lines = text.lines().map(str::trim_end).skip_while(|l| l.trim().is_empty());
+    let mut lines = text.split(['\n', '\r']).map(str::trim_end).skip_while(|l| l.trim().is_empty());
     let line = lines.next().unwrap_or("");
     FirstLine { line, more: lines.any(|l| !l.trim().is_empty()) }
 }

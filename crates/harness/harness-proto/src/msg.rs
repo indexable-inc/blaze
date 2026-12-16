@@ -712,7 +712,7 @@ impl<A: Allocator + Clone> FromValue<A> for RunReq<A> {
                     cwd: f.take_opt("cwd")?,
                     env: match f.cursor_opt("env")? {
                         Some(env) if !env.is_null() => read_text_map(&env)?,
-                        _ => BTreeMap::new_in(a.clone()),
+                        Some(_) | None => BTreeMap::new_in(a.clone()),
                     },
                     clear_env: or_default(f, "clear_env", a)?,
                     session: f.take_opt("session")?,
@@ -762,9 +762,7 @@ impl<A: Allocator + Clone> Reply<A> {
             "spawned" => record(c, |f| Ok(Self::Spawned { id: f.take("id")? }))?,
             "sessions" => record(c, |f| {
                 let mut models = BTreeMap::new_in(a.clone());
-                if let Some(m) = f.cursor_opt("models")?
-                    && !m.is_null()
-                {
+                if let Some(m) = f.cursor_opt("models")?.filter(|m| !m.is_null()) {
                     m.entries(|kind, list| {
                         models.insert(wire::text(kind, a.clone()), list.get()?);
                         Ok::<(), ShapeError<A>>(())

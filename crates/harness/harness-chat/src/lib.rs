@@ -375,7 +375,8 @@ impl<A: Allocator + Copy> Transcript<A> {
     /// Whether item `n` is a message of the person's the agent has not taken yet ([`Transcript::queued`]).
     #[must_use]
     pub fn is_queued(&self, n: usize) -> bool {
-        self.queued.contains(&n)
+        // Indices are appended in item order and consumed from the front.
+        self.queued.as_slice().binary_search(&n).is_ok()
     }
 
     /// The name of tool call `block`, once its call came.
@@ -383,7 +384,7 @@ impl<A: Allocator + Copy> Transcript<A> {
     pub fn tool_name(&self, block: &str) -> Option<&str> {
         match self.items.get(*self.at.get(block)?)? {
             Item::Tool { name, .. } => Some(name.as_str()),
-            _ => None,
+            Item::User { .. } | Item::Text { .. } | Item::Thinking { .. } | Item::Note { .. } | Item::Error { .. } | Item::TurnEnd { .. } => None,
         }
     }
 
@@ -561,7 +562,7 @@ impl<A: Allocator + Copy> Transcript<A> {
                         partial.clear();
                         *done = true;
                     }
-                    _ => self.push(
+                    None | Some(Item::User { .. } | Item::Text { .. } | Item::Thinking { .. } | Item::Note { .. } | Item::Error { .. } | Item::TurnEnd { .. }) => self.push(
                         block,
                         Item::Tool {
                             block: block.clone_in(a),
@@ -578,7 +579,9 @@ impl<A: Allocator + Copy> Transcript<A> {
                 let r = ToolResult { text: text.clone_in(a), error: *error };
                 match self.get(block) {
                     Some(Item::Tool { result, .. }) => *result = Some(r),
-                    _ => self.push("", Item::Note { text: r.text }),
+                    None | Some(Item::User { .. } | Item::Text { .. } | Item::Thinking { .. } | Item::Note { .. } | Item::Error { .. } | Item::TurnEnd { .. }) => {
+                        self.push("", Item::Note { text: r.text });
+                    }
                 }
                 // Claude hands what the person sent meanwhile to the model with a tool's result.
                 if self.agent == "claude" {
@@ -595,10 +598,12 @@ impl<A: Allocator + Copy> Transcript<A> {
                     self.cost_usd = Some(self.cost_usd.unwrap_or(0.0) + c);
                 }
                 // A turn's partials that never came whole (the agent died mid-block) stop streaming.
-                for it in self.items.iter_mut() {
+                // Earlier turns already closed their partials. Late whole blocks arrive done.
+                for it in self.items.iter_mut().rev() {
                     match it {
                         Item::Text { done, .. } | Item::Thinking { done, .. } | Item::Tool { done, .. } => *done = true,
-                        _ => {}
+                        Item::TurnEnd { .. } => break,
+                        Item::User { .. } | Item::Note { .. } | Item::Error { .. } => {}
                     }
                 }
                 self.push(

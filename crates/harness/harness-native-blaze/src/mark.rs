@@ -218,7 +218,6 @@ impl Blaze {
     /// The mouse pointer moved to (`x`, `y`), in cells of a rendered frame
     /// without lead. The flames lean away from it and part around it, and
     /// sweeping it drags them along.
-    #[allow(dead_code)]
     pub fn point(&mut self, x: f32, y: f32) {
         let y = y + CROP as f32;
         if let Some((px, _)) = self.pointer {
@@ -302,7 +301,7 @@ impl Blaze {
                     // A burning cell feeds the flames above it; a burnt one is air.
                     if u < CHAR {
                         next[y * w + x] =
-                            (HEAT * (0.45 + 0.5 * noise(4, x, y as u64 + t, 1.5, 2.0))).round();
+                            (HEAT * (0.45 + 0.5 * noise(4, x, t.wrapping_add(y as u64), 1.5, 2.0))).round();
                         continue;
                     }
                 }
@@ -314,7 +313,7 @@ impl Blaze {
                 }
                 // A parcel of heat rises a cell a step, so y + t is constant
                 // along its path: noise keyed by it makes tongues, not sparks.
-                let k = y as u64 + t;
+                let k = t.wrapping_add(y as u64);
                 // Wind makes the flames lean: heat drifts with it more often
                 // and against it less.
                 let (wind, parted) = self.wind(x, y);
@@ -393,7 +392,7 @@ impl Blaze {
                             (Some(theme.shade), offsets[n as usize])
                         }
                         (2, Cell::Letter(n)) => (self.letter(u), offsets[n as usize]),
-                        _ => continue,
+                        (_, Cell::Air | Cell::Shadow(_) | Cell::Letter(_)) => continue,
                     };
                     if let (Some(rgb), Some(dy)) = (rgb, dy) {
                         let y = y as f32 + dy;

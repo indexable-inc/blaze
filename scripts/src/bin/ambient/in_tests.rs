@@ -518,7 +518,7 @@ fn dependency_section(section: &str) -> Option<Option<&str>> {
         Some(rest) => {
             let after = match rest.chars().next() {
                 Some(quote @ ('\'' | '"')) => rest[1..].find(quote).map(|end| &rest[end + 2..])?,
-                _ => rest.find('.').map(|end| &rest[end..])?,
+                Some(_) | None => rest.find('.').map(|end| &rest[end..])?,
             };
             after.strip_prefix('.')?
         }
@@ -581,7 +581,11 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
     let path = root.join(TESTS_LIST);
     match command {
         "tests-write" => {
-            if path.exists() {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap_or_else(|e| {
+                if e.kind() != std::io::ErrorKind::AlreadyExists {
+                    fail(SCRIPT, &format!("{TESTS_LIST} could not be created: {e}"));
+                }
                 fail(
                     SCRIPT,
                     &format!(
@@ -589,11 +593,15 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
                          hand as its crate's tests move to bstd, and `tests-check` holds it (delete the file to take the first \
                          snapshot again)"
                     ),
-                );
-            }
+                )
+            });
             let exceptions: BTreeMap<String, String> =
                 FIRST_EXCEPTIONS.iter().map(|(krate, reason)| ((*krate).to_owned(), (*reason).to_owned())).collect();
-            if let Err(e) = std::fs::write(&path, render_tests(&counts, &exceptions)) {
+            if let Err(e) = file.write_all(render_tests(&counts, &exceptions).as_bytes()).and_then(|()| file.sync_all()) {
+                drop(file);
+                if let Err(cleanup) = std::fs::remove_file(&path) {
+                    fail(SCRIPT, &format!("{TESTS_LIST} is not written: {e}; removing incomplete snapshot: {cleanup}"));
+                }
                 fail(SCRIPT, &format!("{TESTS_LIST} is not written: {e}"));
             }
             println!("{SCRIPT}: wrote {TESTS_LIST}: {}", totals_line(&counts));

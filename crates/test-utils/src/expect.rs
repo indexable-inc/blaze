@@ -145,19 +145,22 @@ impl ExpectFile {
     /// `UPDATE_EXPECT` writes `actual` to the file.
     #[track_caller]
     pub fn assert_eq(&self, actual: &str) {
-        let expected = self.data();
-        if actual == expected {
+        let path = self.abs_path();
+        let expected = Self::read_snapshot(&path);
+        if expected.as_deref() == Some(actual) {
             return;
         }
         if update_expect() {
             eprintln!("\x1b[1m\x1b[92mupdating\x1b[0m: {}", self.path.display());
-            let path = self.abs_path();
             if let Err(error) = fs::write(&path, actual) {
                 panic!("can't write {}: {error}", path.display());
             }
             return;
         }
-        fail(self.path.display().to_string(), &expected, actual);
+        match expected {
+            Some(text) => fail(self.path.display().to_string(), &text, actual),
+            None => panic!("missing snapshot {}{HELP}", path.display()),
+        }
     }
 
     /// [`ExpectFile::assert_eq`] of `actual`'s `{:#?}` form and a newline.
@@ -169,7 +172,15 @@ impl ExpectFile {
     /// The file's text with `\r\n` read as `\n`; a file that is not there reads as empty, so a
     /// new snapshot is made by an update.
     pub fn data(&self) -> String {
-        fs::read_to_string(self.abs_path()).unwrap_or_default().replace("\r\n", "\n")
+        Self::read_snapshot(&self.abs_path()).unwrap_or_default()
+    }
+
+    fn read_snapshot(path: &Path) -> Option<String> {
+        match fs::read_to_string(path) {
+            Ok(text) => Some(text.replace("\r\n", "\n")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => panic!("can't read {}: {error}", path.display()),
+        }
     }
 
     fn abs_path(&self) -> PathBuf {
@@ -228,6 +239,12 @@ fn update_inline(expect: &Expect, actual: &str) {
     let file = &mut files[at];
     let loc = locate(&file.original_text, expect.position);
     let patch = format_patch(expect.indent.then_some(loc.line_indent), actual);
+    // Reject stale cached contents before applying another original-coordinate edit.
+    match fs::read_to_string(&file.path) {
+        Ok(current) if current == file.patchwork.text => {}
+        Ok(_) => panic!("source changed during snapshot update: {}", file.path.display()),
+        Err(error) => panic!("can't reread {} to update it: {error}", file.path.display()),
+    }
     file.patchwork.patch(loc.literal_range, &patch);
     if let Err(error) = fs::write(&file.path, &file.patchwork.text) {
         panic!("can't write {}: {error}", file.path.display());
@@ -279,22 +296,34 @@ pub fn locate(file: &str, position: Position) -> Location {
         if i + 1 == position.line as usize {
             // `column` is the first character of the call: past it, the `!`, blanks and the
             // macro's delimiter is the argument.
-            let mut chars = line.char_indices().skip(position.column.saturating_sub(1) as usize);
-            let found = chars
-                .by_ref()
-                .find(|&(_, c)| c == '!')
-                .and_then(|_| chars.by_ref().find(|&(_, c)| !c.is_whitespace()))
-                .and_then(|_| chars.find(|&(_, c)| !c.is_whitespace()));
-            let Some((byte_offset, _)) = found else {
+            let start = line.char_indices().nth(position.column.saturating_sub(1) as usize);
+            let Some((offset, _)) = start else {
+                panic!("invalid column at {position}")
+            };
+            let call = &file[line_start + offset..];
+            let Some((name, rest)) = call.split_once('!') else {
                 panic!("no `expect!` call at {position}")
             };
+            let name = name.trim_end();
+            let rest = rest.trim_start();
+            if !(name == "expect" || name.ends_with("::expect"))
+                || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | ':'))
+            {
+                panic!("no expect macro at {position}")
+            }
+            let closing = match rest.chars().next() {
+                Some('[') => ']',
+                Some('(') => ')',
+                Some('{') => '}',
+                Some(_) | None => panic!("missing expect delimiter at {position}"),
+            };
             let indent = line.chars().take_while(|&it| it == ' ').count();
-            target = Some((line_start + byte_offset, indent));
+            target = Some((file.len() - rest.len() + 1, indent, closing));
             break;
         }
         line_start += line.len();
     }
-    let Some((literal_start, line_indent)) = target else {
+    let Some((literal_start, line_indent, closing)) = target else {
         panic!("{position} is past the end of the file")
     };
     let lit_to_eof = &file[literal_start..];
@@ -303,6 +332,9 @@ pub fn locate(file: &str, position: Position) -> Location {
     let Some(literal_len) = locate_end(lit_to_eof_trimmed) else {
         panic!("no closing delimiter for the `expect!` at {position}")
     };
+    if !lit_to_eof_trimmed[literal_len..].trim_start().starts_with(closing) {
+        panic!("wrong closing delimiter for the `expect!` at {position}")
+    }
     Location { line_indent, literal_range: literal_start..literal_start + literal_len }
 }
 
@@ -311,10 +343,12 @@ fn locate_end(arg_start_to_eof: &str) -> Option<usize> {
     match arg_start_to_eof.chars().next()? {
         '[' => {
             let str_start_to_eof = arg_start_to_eof[1..].trim_start();
-            let str_len = find_str_lit_len(str_start_to_eof)?;
-            let str_end_to_eof = &str_start_to_eof[str_len..];
-            let closing_brace_offset = str_end_to_eof.find(']')?;
-            Some((arg_start_to_eof.len() - str_end_to_eof.len()) + closing_brace_offset + 1)
+            let end = if str_start_to_eof.starts_with(']') {
+                str_start_to_eof
+            } else {
+                str_start_to_eof[find_str_lit_len(str_start_to_eof)?..].trim_start()
+            };
+            Some(arg_start_to_eof.len() - end.strip_prefix(']')?.len())
         }
         // `expect![]`, `expect!{}`, `expect!()`.
         ']' | '}' | ')' => Some(0),
@@ -359,7 +393,7 @@ fn find_str_lit_len(text: &str) -> Option<usize> {
                     break;
                 }
             }
-            _ => {}
+            (_, StrLitKind::Normal | StrLitKind::Raw(_)) => {}
         }
     }
     Some(text.len() - s.as_str().len())
@@ -380,16 +414,22 @@ impl Patchwork {
 
     /// Replaces `range` of the original text, which no earlier edit overlapped, by `patch`.
     pub fn patch(&mut self, mut range: Range<usize>, patch: &str) {
-        self.indels.push((range.clone(), patch.len()));
-        self.indels.sort_by_key(|(delete, _insert)| delete.start);
-        let (delete, insert) = self
-            .indels
+        let at = self.indels.partition_point(|(delete, _)| delete.start < range.start);
+        assert!(
+            !self.indels[..at].last().is_some_and(|(prev, _)| prev.end > range.start)
+                && !self.indels.get(at).is_some_and(|(next, _)| {
+                    next.start == range.start || next.start < range.end
+                }),
+            "overlapping snapshot update at {range:?}"
+        );
+        let (delete, insert) = self.indels[..at]
             .iter()
-            .take_while(|(delete, _)| delete.start < range.start)
             .fold((0usize, 0usize), |(d, i), (delete, insert)| (d + delete.len(), i + insert));
+        let original = range.clone();
         range.start = range.start - delete + insert;
         range.end = range.end - delete + insert;
         self.text.replace_range(range, patch);
+        self.indels.insert(at, (original, patch.len()));
     }
 }
 
@@ -414,7 +454,7 @@ fn lit_kind_for_patch(patch: &str) -> StrLitKind {
         return if has_bslash_or_newline { StrLitKind::Raw(1) } else { StrLitKind::Normal };
     }
     let leading_hashes = |s: &str| s.chars().take_while(|&c| c == '#').count();
-    let most = patch.split('"').map(leading_hashes).max().unwrap_or(0);
+    let most = patch.split('"').skip(1).map(leading_hashes).max().unwrap_or(0);
     StrLitKind::Raw(hashes_past(most))
 }
 
@@ -423,8 +463,17 @@ fn lit_kind_for_patch(patch: &str) -> StrLitKind {
 /// indented `desired_indent + 4` and the closing quote at `desired_indent`.
 pub fn format_patch(desired_indent: Option<usize>, patch: &str) -> String {
     let kind = lit_kind_for_patch(patch);
-    let indent = desired_indent.map(|it| " ".repeat(it));
     let is_multiline = patch.contains('\n');
+    // Rust raw strings permit at most 255 hashes and normalize CRLF in source.
+    if patch.contains('\r') || matches!(kind, StrLitKind::Raw(n) if n > 255) {
+        if is_multiline {
+            let data = format!("\n{patch}");
+            return format!("{data:?}");
+        }
+        return format!("{patch:?}");
+    }
+    // With no nonblank line, trim_indent has no indentation to strip.
+    let indent = desired_indent.filter(|_| !patch.trim().is_empty()).map(|it| " ".repeat(it));
 
     let mut buf = String::new();
     if let StrLitKind::Raw(n) = kind {
@@ -437,18 +486,19 @@ pub fn format_patch(desired_indent: Option<usize>, patch: &str) -> String {
     }
     let mut final_newline = false;
     for line in lines_with_ends(patch) {
-        if is_multiline
-            && !line.trim().is_empty()
-            && let Some(indent) = &indent
-        {
-            buf.push_str(indent);
-            buf.push_str("    ");
+        if is_multiline && line != "\n" {
+            if let Some(indent) = &indent {
+                buf.push_str(indent);
+                buf.push_str("    ");
+            }
         }
         buf.push_str(line);
         final_newline = line.ends_with('\n');
     }
-    if final_newline && let Some(indent) = &indent {
-        buf.push_str(indent);
+    if final_newline {
+        if let Some(indent) = &indent {
+            buf.push_str(indent);
+        }
     }
     buf.push('"');
     if let StrLitKind::Raw(n) = kind {
@@ -459,7 +509,7 @@ pub fn format_patch(desired_indent: Option<usize>, patch: &str) -> String {
 }
 
 /// `text` without its first newline and the common indent of its non-blank lines; a line no
-/// longer than that indent loses its leading spaces only.
+/// longer than that indent loses its leading whitespace only.
 pub fn trim_indent(mut text: &str) -> String {
     if let Some(rest) = text.strip_prefix('\n') {
         text = rest;
@@ -467,11 +517,19 @@ pub fn trim_indent(mut text: &str) -> String {
     let indent = text
         .lines()
         .filter(|it| !it.trim().is_empty())
-        .map(|it| it.len() - it.trim_start().len())
+        .map(|it| it.chars().take_while(|c| c.is_whitespace()).count())
         .min()
         .unwrap_or(0);
     lines_with_ends(text)
-        .map(|line| if line.len() <= indent { line.trim_start_matches(' ') } else { &line[indent..] })
+        .map(|line| {
+            let bytes: usize = line
+                .chars()
+                .take(indent)
+                .take_while(|&c| c != '\n' && c != '\r' && c.is_whitespace())
+                .map(char::len_utf8)
+                .sum();
+            &line[bytes..]
+        })
         .collect()
 }
 
@@ -489,9 +547,7 @@ fn lines_with_ends(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// The text a literal written by [`format_patch`] (or by hand) holds, read as the compiler
-/// reads a raw or plain literal without escapes: the tests' reader, since an update never
-/// writes an escape.
+/// Reads the raw and unescaped literals used by the round-trip generator.
 #[cfg(test)]
 fn literal_text(literal: &str) -> Option<&str> {
     let inner = literal.strip_prefix('[').and_then(|it| it.strip_suffix(']')).unwrap_or(literal);
@@ -516,6 +572,20 @@ mod tests {
         Patchwork, Position, TOO_FEW_HASHES, format_patch, literal_text, locate, trim_indent,
         trimmed,
     };
+
+    #[test]
+    fn snapshot_updates_preserve_blank_lines() {
+        for actual in ["\n", "  \n\n", "a\n  \nb\n"] {
+            let literal = format_patch(Some(4), actual);
+            assert_eq!(literal_text(&literal).map(trimmed).as_deref(), Some(actual));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "wrong closing delimiter")]
+    fn stale_snapshot_with_mismatched_delimiters_is_rejected() {
+        locate("expect![[\"old\"])", Position { file: "t.rs", line: 1, column: 1 });
+    }
 
     #[test]
     fn trim_indent_drops_the_first_newline_and_the_common_indent() {

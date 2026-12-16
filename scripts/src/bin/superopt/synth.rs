@@ -134,7 +134,8 @@ fn mismatch_penalty_64(src: &[EvalOutcome; 64], tgt: &[EvalOutcome; 64]) -> u32 
                     pen = pen.saturating_add(500 + (a ^ b).count_ones() * 20);
                 }
             }
-            _ => {
+            (EvalOutcome::Trap, EvalOutcome::Ok(_) | EvalOutcome::Ub)
+            | (EvalOutcome::Ok(_), EvalOutcome::Trap | EvalOutcome::Ub) => {
                 pen = pen.saturating_add(4000);
             }
         }
@@ -248,7 +249,7 @@ fn collect_seed_consts(target: &AirSlice) -> Vec<u128> {
         match node {
             SliceNode::Const(c) => raw.push(*c & m),
             SliceNode::AllOnes => raw.push(m),
-            _ => {}
+            SliceNode::Var(_) | SliceNode::Op { .. } => {}
         }
     }
     let mut out = vec![0u128, 1u128, m];
@@ -278,7 +279,6 @@ fn collect_seed_consts(target: &AirSlice) -> Vec<u128> {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_ruler_enumerative<C: CostModel>(
     target: &AirSlice,
     target_sig: &[EvalOutcome; 64],
@@ -478,7 +478,6 @@ fn combine_binary(op: SliceOp, a: &AirSlice, b: &AirSlice, width: u8) -> Option<
 }
 
 /// STOKE-style Metropolis-Hastings MCMC search over DAG mutations (deterministic fuel & seed).
-#[allow(clippy::too_many_arguments)]
 fn run_stoke_mcmc<C: CostModel>(
     target: &AirSlice,
     target_sig: &[EvalOutcome; 64],
@@ -617,7 +616,6 @@ fn mutate_slice(slice: &AirSlice, seed_consts: &[u128], rng: &mut SplitMix64) ->
 }
 
 /// AlphaDev-style UCT-MCTS search over bounded sub-DAG replacement moves (deterministic fuel).
-#[allow(clippy::too_many_arguments)]
 fn run_uct_mcts<C: CostModel>(
     target: &AirSlice,
     target_sig: &[EvalOutcome; 64],
@@ -857,7 +855,7 @@ fn collect_lits(pat: &PatExpr, out: &mut Vec<u64>) {
                 collect_lits(a, out);
             }
         }
-        _ => {}
+        PatExpr::Var(_) | PatExpr::Lit(_) | PatExpr::LitAllOnes | PatExpr::Const { .. } | PatExpr::ConstFold { .. } => {}
     }
 }
 

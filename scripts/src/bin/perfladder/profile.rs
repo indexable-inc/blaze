@@ -8,7 +8,6 @@ use std::{
     fmt::Write as _,
     fs,
     path::Path,
-    process,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -111,18 +110,13 @@ pub(super) fn parse_profile_summary(
                 {
                     continue;
                 }
-                if let Some((name_part, num_part)) = s.rsplit_once(' ')
-                    && let Ok(ns) = num_part.trim().parse::<u64>()
-                    && ns > 0
-                {
-                    let name = name_part.trim().replace(' ', "_");
-                    if !name.is_empty() {
-                        let ms = (ns as f64) / 1_000_000.0;
-                        let slot = phases.entry(name).or_insert(0.0);
-                        if ms > *slot {
-                            *slot = ms;
-                        }
-                    }
+                let Some((name, ns)) = s.rsplit_once(' ') else { continue };
+                let Ok(ns) = ns.trim().parse::<u64>() else { continue };
+                let name = name.trim().replace(' ', "_");
+                if ns > 0 && !name.is_empty() {
+                    let ms = (ns as f64) / 1_000_000.0;
+                    let slot = phases.entry(name).or_insert(0.0);
+                    *slot = slot.max(ms);
                 }
             }
         }
@@ -135,24 +129,18 @@ pub(super) fn parse_profile_summary(
         {
             for token in line.split_whitespace() {
                 let clean = token.trim_matches(|c: char| matches!(c, '(' | ')' | ','));
-                if let Some((k, v)) = clean.split_once('=') {
-                    if let Some(ms_str) = v.strip_suffix("ms")
-                        && let Ok(ms) = ms_str.parse::<f64>()
-                        && ms > 0.0
-                    {
-                        let slot = phases.entry(k.to_owned()).or_insert(0.0);
-                        if ms > *slot {
-                            *slot = ms;
-                        }
-                    } else if let Some(base) = k.strip_suffix("_ms")
-                        && let Ok(ms) = v.parse::<f64>()
-                        && ms > 0.0
-                    {
-                        let slot = phases.entry(base.to_owned()).or_insert(0.0);
-                        if ms > *slot {
-                            *slot = ms;
-                        }
-                    }
+                let Some((k, v)) = clean.split_once('=') else { continue };
+                let (name, raw) = if let Some(raw) = v.strip_suffix("ms") {
+                    (k, raw)
+                } else if let Some(base) = k.strip_suffix("_ms") {
+                    (base, v)
+                } else {
+                    continue;
+                };
+                let Ok(ms) = raw.parse::<f64>() else { continue };
+                if ms.is_finite() && ms > 0.0 && !name.is_empty() {
+                    let slot = phases.entry(name.to_owned()).or_insert(0.0);
+                    *slot = slot.max(ms);
                 }
             }
         }
@@ -174,21 +162,22 @@ pub(super) fn parse_profile_summary(
         if let Some(v) = parse_kv_u64(line, "inlines").or_else(|| parse_kv_u64(line, "inline_count")) {
             inlines = inlines.max(v);
         }
-        if let Some((_, after)) = line.split_once("most resident ")
-            && let Some(mb) = parse_size_to_mb(after.trim())
+        if let Some(mb) = line.split_once("most resident ")
+            .and_then(|(_, after)| parse_size_to_mb(after))
         {
             rss_mb = rss_mb.max(mb);
         }
     }
 
-    let phase_sum: f64 = phases.values().sum();
-    let wall_ms = if measured_wall_ms > 0.0 { measured_wall_ms } else { phase_sum };
-    let cpu_ms = measured_cpu_ms.max(0.0);
+    let phase_sum = phases.values().fold(0.0_f64, |sum, &ms| (sum + ms).min(f64::MAX));
+    let wall_ms = if measured_wall_ms.is_finite() && measured_wall_ms > 0.0 {
+        measured_wall_ms
+    } else {
+        phase_sum
+    };
+    let cpu_ms = finite_or(measured_cpu_ms, 0.0).max(0.0);
     let cores_cap = f64::from(logical_cores.max(1));
-    let avg_cores = if let Some(v) = parsed_avg_cores
-        && v.is_finite()
-        && v >= 0.0
-    {
+    let avg_cores = if let Some(v) = parsed_avg_cores.filter(|&v| v >= 0.0) {
         v.min(cores_cap)
     } else if wall_ms > 1e-6 && cpu_ms > 0.0 {
         (cpu_ms / wall_ms).clamp(0.0, cores_cap)
@@ -202,7 +191,7 @@ pub(super) fn parse_profile_summary(
         .map(|(name, ms)| PhaseShare {
             name,
             wall_ms: ms,
-            share_pct: ((ms / denom) * 100.0).clamp(0.0, 100.0),
+            share_pct: (ms.min(denom) / denom) * 100.0,
         })
         .collect();
     phase_shares.sort_by(|a, b| b.wall_ms.total_cmp(&a.wall_ms).then_with(|| a.name.cmp(&b.name)));
@@ -242,12 +231,13 @@ pub(super) fn parse_profile_summary(
 fn parse_kv_f64(line: &str, key: &str) -> Option<f64> {
     for token in line.split_whitespace() {
         let clean = token.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';'));
-        if let Some((k, v)) = clean.split_once('=')
-            && k == key
-            && let Ok(parsed) = v.trim_end_matches("ms").parse::<f64>()
-            && parsed.is_finite()
-        {
-            return Some(parsed);
+        let Some((k, v)) = clean.split_once('=') else { continue };
+        if k == key {
+            if let Ok(parsed) = v.trim_end_matches("ms").parse::<f64>() {
+                if parsed.is_finite() {
+                    return Some(parsed);
+                }
+            }
         }
     }
     None
@@ -256,11 +246,11 @@ fn parse_kv_f64(line: &str, key: &str) -> Option<f64> {
 fn parse_kv_u64(line: &str, key: &str) -> Option<u64> {
     for token in line.split_whitespace() {
         let clean = token.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';'));
-        if let Some((k, v)) = clean.split_once('=')
-            && k == key
-            && let Ok(parsed) = v.parse::<u64>()
-        {
-            return Some(parsed);
+        let Some((k, v)) = clean.split_once('=') else { continue };
+        if k == key {
+            if let Ok(parsed) = v.parse::<u64>() {
+                return Some(parsed);
+            }
         }
     }
     None
@@ -280,7 +270,7 @@ fn parse_size_to_mb(raw: &str) -> Option<f64> {
         "B" => num / (1024.0 * 1024.0),
         _ => return None,
     };
-    Some(mb)
+    mb.is_finite().then_some(mb)
 }
 
 // ---------------------------------------------------------------------------
@@ -390,24 +380,22 @@ pub(super) fn record_kpis_to_file(path: &Path, rows: &[KpiRow]) -> Result<(), St
     if rows.is_empty() {
         return Ok(());
     }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("create {}: {err}", parent.display()))?;
-    }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|err| format!("create {}: {err}", parent.display()))?;
+    let _guard = super::lock::directory(parent)
+        .map_err(|err| format!("lock {}: {err}", parent.display()))?;
     let existing = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(err) => return Err(format!("read {}: {err}", path.display())),
     };
+    if !existing.trim().is_empty()
+        && !(existing.contains("[[revision_id") && existing.trim_end().ends_with("]]"))
+    {
+        return Err(format!("refusing to overwrite malformed KPI ledger {}", path.display()));
+    }
     let next = append_kpi_tab_text(&existing, rows);
-    let tmp = path.with_extension(format!("tab.tmp.{}", process::id()));
-    fs::write(&tmp, next.as_bytes()).map_err(|err| format!("write {}: {err}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|err| {
-        drop(fs::remove_file(&tmp));
-        format!("rename {} -> {}: {err}", tmp.display(), path.display())
-    })
+    super::atomic::write(path, next.as_bytes()).map_err(|err| format!("write {}: {err}", path.display()))
 }
 
 // ---------------------------------------------------------------------------

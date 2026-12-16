@@ -84,6 +84,24 @@ pub(crate) fn verify_rule(
     // Structural soundness & binding guards (prevents any unchecked slot indexing in CDCL/SMT).
     let (lv, lc) = rule.lhs.bound_masks();
     let (rv, rc) = rule.rhs.bound_masks();
+    for cond in &rule.conds {
+        if let SideCond::NonZero(slot) | SideCond::NonNegative(slot) = *cond {
+            if usize::from(slot) >= MAX_SLICE_VARS || lv & (1u16 << slot) == 0 {
+                return VerifyOutcome::Rejected {
+                    stage: "structural",
+                    reason: format!("side condition references unbound variable ?{slot}"),
+                    counterexample: None,
+                };
+            }
+        }
+    }
+    if !(1..=128).any(|w| width_allowed_by_conds(&rule.conds, w)) {
+        return VerifyOutcome::Rejected {
+            stage: "structural",
+            reason: "no supported width satisfies side conditions".to_owned(),
+            counterexample: None,
+        };
+    }
     if (rv & !lv) != 0 {
         return VerifyOutcome::Rejected {
             stage: "structural",
@@ -175,7 +193,9 @@ pub(crate) fn verify_rule(
     };
     let smt_supported = rule.root_flags() == 0
         && !rule.lhs.has_trapping_op()
-        && !pat_uses_unsupported_fold(&rule.rhs);
+        && width_allowed_by_conds(&rule.conds, 64)
+        && !pat_uses_unsupported_op(&rule.lhs)
+        && !pat_uses_unsupported_op(&rule.rhs);
     match cdcl_verdict {
         CdclVerdict::Sat(ce) => {
             return VerifyOutcome::Rejected {
@@ -275,11 +295,15 @@ pub(crate) fn verify_rule(
     }
 }
 
-fn pat_uses_unsupported_fold(pat: &PatExpr) -> bool {
+fn pat_uses_unsupported_op(pat: &PatExpr) -> bool {
     match pat {
-        PatExpr::ConstFold { op: ConstFoldOp::Ctz, .. } => true,
-        PatExpr::Op { args, .. } => args.iter().any(pat_uses_unsupported_fold),
-        _ => false,
+        PatExpr::Op { op, args } => {
+            matches!(op, SliceOp::Rotl | SliceOp::Rotr | SliceOp::Clz | SliceOp::Ctz
+                | SliceOp::Popcnt | SliceOp::Bswap | SliceOp::Bitrev)
+                || args.iter().any(pat_uses_unsupported_op)
+        }
+        PatExpr::Var(_) | PatExpr::Const { .. } | PatExpr::ConstFold { .. }
+        | PatExpr::Lit(_) | PatExpr::LitAllOnes => false,
     }
 }
 
@@ -288,7 +312,9 @@ fn width_allowed_by_conds(conds: &[SideCond], width: u32) -> bool {
         match *c {
             SideCond::WidthAtMost(max_w) if width > u32::from(max_w) => return false,
             SideCond::WidthAtLeast(min_w) if width < u32::from(min_w) => return false,
-            _ => {}
+            SideCond::NoSignedWrap | SideCond::NoUnsignedWrap | SideCond::Exact
+            | SideCond::InRange | SideCond::Disjoint | SideCond::TargetIsa(_)
+            | SideCond::WidthAtMost(_) | SideCond::WidthAtLeast(_) | SideCond::NonZero(_) | SideCond::NonNegative(_) => {}
         }
     }
     true
@@ -299,7 +325,9 @@ fn max_width_bound(conds: &[SideCond]) -> Option<u8> {
         .iter()
         .filter_map(|c| match *c {
             SideCond::WidthAtMost(w) => Some(w),
-            _ => None,
+            SideCond::NoSignedWrap | SideCond::NoUnsignedWrap | SideCond::Exact
+            | SideCond::InRange | SideCond::Disjoint | SideCond::TargetIsa(_)
+            | SideCond::WidthAtLeast(_) | SideCond::NonZero(_) | SideCond::NonNegative(_) => None,
         })
         .min()
 }
@@ -319,7 +347,9 @@ fn side_conds_satisfied_on_inputs(conds: &[SideCond], vars: &[u128], width: u32)
                     return false;
                 }
             }
-            _ => {}
+            SideCond::NoSignedWrap | SideCond::NoUnsignedWrap | SideCond::Exact
+            | SideCond::InRange | SideCond::Disjoint | SideCond::TargetIsa(_)
+            | SideCond::WidthAtMost(_) | SideCond::WidthAtLeast(_) => {}
         }
     }
     true
@@ -667,7 +697,7 @@ fn bitblast_pat(
                     let one = cnf.const_bv(1, width);
                     Ok(cnf.mk_sub(a, &one))
                 }
-                _ => Err(format!("bit-blaster does not support const-fold `{}`", op.as_str())),
+                ConstFoldOp::Mul | ConstFoldOp::Ctz => Err(format!("bit-blaster does not support const-fold `{}`", op.as_str())),
             }
         }
         PatExpr::Op { op, args } => {
@@ -704,31 +734,28 @@ fn bitblast_pat(
                     if let PatExpr::Lit(k) = args[1] {
                         let sh = (k as usize) % width;
                         let mut out = vec![cnf.lit_false; width];
-                        match op {
-                            SliceOp::Shl => {
-                                for i in sh..width {
-                                    out[i] = kids[0][i - sh];
-                                }
+                        if *op == SliceOp::Shl {
+                            for i in sh..width {
+                                out[i] = kids[0][i - sh];
                             }
-                            SliceOp::Lshr => {
-                                for i in 0..(width - sh) {
-                                    out[i] = kids[0][i + sh];
-                                }
+                        } else if *op == SliceOp::Lshr {
+                            for i in 0..(width - sh) {
+                                out[i] = kids[0][i + sh];
                             }
-                            SliceOp::Ashr => {
-                                let sign = kids[0][width - 1];
-                                for i in 0..width {
-                                    out[i] = if i + sh < width { kids[0][i + sh] } else { sign };
-                                }
+                        } else {
+                            let sign = kids[0][width - 1];
+                            for i in 0..width {
+                                out[i] = if i + sh < width { kids[0][i + sh] } else { sign };
                             }
-                            _ => {}
                         }
                         Ok(out)
                     } else {
                         Err("variable-amount shift requires SMT/Lean".to_owned())
                     }
                 }
-                _ => Err(format!("bit-blaster does not support op `{}`", op.as_str())),
+                SliceOp::Rotl | SliceOp::Rotr | SliceOp::Clz | SliceOp::Ctz
+                | SliceOp::Popcnt | SliceOp::Bswap | SliceOp::Bitrev
+                | SliceOp::Udiv | SliceOp::Sdiv | SliceOp::Urem | SliceOp::Srem | SliceOp::Mul => Err(format!("bit-blaster does not support op `{}`", op.as_str())),
             }
         }
     }
@@ -978,7 +1005,9 @@ fn stage3_cdcl_bitblast(rule: &RuleEntry, width: u32, budget: VerifyBudget) -> C
             SideCond::NonNegative(slot) if usize::from(slot) < num_vars => {
                 cnf.assert_nonneg(&var_bvs[usize::from(slot)]);
             }
-            _ => {}
+            SideCond::NoSignedWrap | SideCond::NoUnsignedWrap | SideCond::Exact
+            | SideCond::InRange | SideCond::Disjoint | SideCond::TargetIsa(_)
+            | SideCond::WidthAtMost(_) | SideCond::WidthAtLeast(_) | SideCond::NonZero(_) | SideCond::NonNegative(_) => {}
         }
     }
 
@@ -1078,7 +1107,9 @@ pub(crate) fn emit_smtlib2(rule: &RuleEntry, width: u32, rlimit: u64) -> String 
             SideCond::NonNegative(v) => {
                 let _ = writeln!(out, "(assert (bvsge v{v} (_ bv0 {width})))");
             }
-            _ => {}
+            SideCond::NoSignedWrap | SideCond::NoUnsignedWrap | SideCond::Exact
+            | SideCond::InRange | SideCond::Disjoint | SideCond::TargetIsa(_)
+            | SideCond::WidthAtMost(_) | SideCond::WidthAtLeast(_) => {}
         }
     }
 
@@ -1086,7 +1117,6 @@ pub(crate) fn emit_smtlib2(rule: &RuleEntry, width: u32, rlimit: u64) -> String 
     let rhs_s = pat_to_smt(&rule.rhs, width);
     let _ = writeln!(out, "(assert (distinct {lhs_s} {rhs_s}))");
     let _ = writeln!(out, "(check-sat)");
-    let _ = writeln!(out, "(get-model)");
     out
 }
 
@@ -1142,7 +1172,8 @@ fn pat_to_smt(pat: &PatExpr, width: u32) -> String {
                 SliceOp::Neg => format!("(bvneg {a})"),
                 SliceOp::Not => format!("(bvnot {a})"),
                 SliceOp::Select => format!("(ite (= (bvand {a} (_ bv1 {width})) (_ bv1 {width})) {b} {c})"),
-                _ => format!("({} {a} {b})", op.as_str()),
+                SliceOp::Rotl | SliceOp::Rotr | SliceOp::Clz | SliceOp::Ctz
+                | SliceOp::Popcnt | SliceOp::Bswap | SliceOp::Bitrev => format!("({} {a} {b})", op.as_str()),
             }
         }
     }
@@ -1161,16 +1192,19 @@ fn run_external_smt(cmd: &str, query: &str, work_dir: &Path) -> Result<SmtRunRes
     let query_file = tmp.path().join(format!("query_{q_hash:016x}.smt2"));
     std::fs::write(&query_file, query)
         .map_err(|e| format!("write smt2 query {}: {e}", query_file.display()))?;
-    let q_str = query_file.to_string_lossy().into_owned();
-    let ran = blaze_script::run_within(&[cmd, &q_str], work_dir, SUBPROCESS_HANG_WATCHDOG)
+    let q_str = query_file.to_str().ok_or_else(|| format!("non-UTF-8 solver path: {query_file:?}"))?;
+    let ran = blaze_script::run_within(&[cmd, q_str], work_dir, SUBPROCESS_HANG_WATCHDOG)
         .map_err(|e| format!("spawn `{cmd}`: {e}"))?;
     let Some(out) = ran else {
         return Err(format!(
             "FATAL: external solver `{cmd}` deadlocked past OS hang-watchdog (deterministic cutoff is :rlimit)"
         ));
     };
+    if out.status != 0 {
+        return Err(format!("solver `{cmd}` exited {}: {} {}", out.status, out.err(), out.out()));
+    }
     let stdout = out.out();
-    let first = stdout.lines().next().unwrap_or("").trim();
+    let first = stdout.trim();
     match first {
         "unsat" => {
             let mut data = Vec::from(query.as_bytes());
@@ -1214,7 +1248,7 @@ pub(crate) fn emit_lean4_obligation(rule: &RuleEntry, max_heartbeats: u64) -> St
     let _ = writeln!(
         out,
         "/-- Auto-emitted zero-TCB fixed-width proof obligation for `{}` (`{} => {}`). -/",
-        rule.name,
+        thm_name,
         rule.lhs.format_sexpr(),
         rule.rhs.format_sexpr()
     );
@@ -1303,7 +1337,11 @@ fn pat_to_lean(pat: &PatExpr, fixed_width: Option<u32>) -> String {
                 SliceOp::Smin => format!("(if {a}.slt {b} then {a} else {b})"),
                 SliceOp::Smax => format!("(if {b}.slt {a} then {a} else {b})"),
                 SliceOp::Select => format!("(if {a}.getLsbD 0 then {b} else {c})"),
-                _ => format!("({a})"),
+                SliceOp::Rotl | SliceOp::Rotr | SliceOp::Clz | SliceOp::Ctz
+                | SliceOp::Popcnt | SliceOp::Bswap | SliceOp::Bitrev
+                | SliceOp::Udiv | SliceOp::Sdiv | SliceOp::Urem | SliceOp::Srem => {
+                    format!("(by fail \"unsupported operation {}\")", op.as_str())
+                }
             }
         }
     }

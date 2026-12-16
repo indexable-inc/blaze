@@ -31,7 +31,6 @@
 //! - AppKit's internal ~0.3 ms skew between `trackingBeganDate` and the display-link reference
 //!   timestamp is not modelled (both use the `now` passed to the Began/first event).
 
-#![allow(clippy::float_cmp)]
 
 use blaze_math::{ceil, floor, sqrt};
 
@@ -402,28 +401,14 @@ fn stretch_of_clip_bounds(
     } else {
         (constrained.y, clip.y)
     };
-    // NSIntersectionRect: empty (zero rect) unless both spans overlap with positive length.
+    // AppKit recovers each axis separately when the full intersection is empty.
     fn span(a0: f64, a1: f64, b0: f64, b1: f64) -> Option<(f64, f64)> {
         let lo = a0.max(b0);
         let hi = a1.min(b1);
         if hi <= lo { None } else { Some((lo, hi - lo)) }
     }
-    let both = match (
-        span(p.x, p.x + clip.x, ex, ex + ew),
-        span(p.y, p.y + clip.y, ey, ey + eh),
-    ) {
-        (Some(x), Some(y)) => Some((x, y)),
-        _ => None,
-    };
-    let ((ix, iw), (iy, ih)) = match both {
-        Some(v) => v,
-        None => {
-            // Zero intersection: intersect each axis against the full other axis (+168..+256).
-            let x = span(p.x, p.x + clip.x, ex, ex + ew).unwrap_or((0.0, 0.0));
-            let y = span(p.y, p.y + clip.y, ey, ey + eh).unwrap_or((0.0, 0.0));
-            (x, y)
-        }
-    };
+    let (ix, iw) = span(p.x, p.x + clip.x, ex, ex + ew).unwrap_or((0.0, 0.0));
+    let (iy, ih) = span(p.y, p.y + clip.y, ey, ey + eh).unwrap_or((0.0, 0.0));
     if p.x == ix && p.y == iy && clip.x == iw && clip.y == ih {
         return Vec2::ZERO;
     }
@@ -772,7 +757,6 @@ pub enum State {
 /// `animatorEventString.eventNames`. `MouseExited` comes from the cursor-exit check this port
 /// does not model; it is kept so the transition table matches AppKit's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 enum Event {
     GestureMayBegin = 0,
     GestureChanged = 1,

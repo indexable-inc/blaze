@@ -554,7 +554,7 @@ impl Mascot {
 
     /// Its clock jumps `secs` on while it was still and drew nothing; a blink or fidget due in that time comes next.
     pub fn resume(&mut self, secs: f64) {
-        if secs > 0.0 && !self.animating() {
+        if secs.is_finite() && secs > 0.0 && !self.animating() {
             self.t += secs;
             self.blink_next = self.blink_next.max(self.t);
             self.fidget = self.fidget.max(self.t);
@@ -688,7 +688,7 @@ impl Mascot {
             }
             (Mood::Thinking, None) => [-0.4, -0.7],
             (Mood::Working, None) => [0.0, 0.8],
-            _ => self.glance.map_or([0.0; 2], |(g, _)| g),
+            (Mood::Idle | Mood::Happy | Mood::Confused | Mood::Wave, None) => self.glance.map_or([0.0; 2], |(g, _)| g),
         }
     }
 
@@ -698,9 +698,7 @@ impl Mascot {
         if self.base == Mood::Idle && !self.asleep && self.arrived() && self.t - self.poked >= f64::from(m.sleep_after) {
             self.asleep = true;
         }
-        if let Some((s, at)) = self.shot
-            && self.t - at >= f64::from(self.tuning.clip(s).length)
-        {
+        if self.shot.is_some_and(|(s, at)| self.t - at >= f64::from(self.tuning.clip(s).length)) {
             self.shot = None;
         }
         let want = self.mood();
@@ -854,9 +852,7 @@ impl Mascot {
         let cell = self.cell;
         let most = 4.0 * m.stride * m.cadence * cell;
         let mut face = 0.0;
-        if self.hop.is_none()
-            && let Some(leg) = self.route.first().copied()
-        {
+        if let (None, Some(leg)) = (&self.hop, self.route.first().copied()) {
             let d = [leg.to[0] - self.pos[0], leg.to[1] - self.pos[1]];
             let dist = d[0].hypot(d[1]);
             match leg.gait {

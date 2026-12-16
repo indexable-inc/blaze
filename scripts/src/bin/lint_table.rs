@@ -27,6 +27,9 @@
 //! The registry was a hand copy of rustc 1.99's for two weeks after the pin moved to a 1.101
 //! nightly, with nine lints unknown by name (agents row `lang1100-2`).
 
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
@@ -222,10 +225,10 @@ fn closing(toks: &[Tok], open: usize) -> usize {
                     return i;
                 }
             }
-            _ => {}
+            Tok::Punct(_) | Tok::Ident(_) | Tok::Str(_) | Tok::Num(_) => {}
         }
     }
-    toks.len()
+    fail(SCRIPT, &format!("unclosed group at token {open}"))
 }
 
 /// The token groups of every `name!( .. )`, `name![ .. ]` and `name!{ .. }` in `toks`.
@@ -284,26 +287,24 @@ struct Lint {
 }
 
 fn ident(tok: Option<&Tok>) -> Option<&str> {
-    match tok {
-        Some(Tok::Ident(it)) => Some(it),
-        _ => None,
-    }
+    let Some(Tok::Ident(it)) = tok else { return None };
+    Some(it)
 }
 
 /// `fcw!(..)`'s reason, as a `Reason` of blaze-lint-defs.
 fn reason(toks: &[Tok], lint: &str) -> String {
     let bad = || -> ! { fail(SCRIPT, &format!("{lint}: a `fcw!` this script does not read: {toks:?}")) };
-    let edition = |at: usize| match toks.get(at) {
-        Some(Tok::Num(year)) => format!("Edition::Edition{year}"),
-        _ => bad(),
+    let edition = |at: usize| {
+        let Some(Tok::Num(year)) = toks.get(at) else { bad() };
+        format!("Edition::Edition{year}")
     };
-    let page = |at: usize| match toks.get(at) {
-        Some(Tok::Str(it)) => format!("{it:?}"),
-        _ => bad(),
+    let page = |at: usize| {
+        let Some(Tok::Str(it)) = toks.get(at) else { bad() };
+        format!("{it:?}")
     };
-    let issue = |at: usize| match (toks.get(at), toks.get(at + 1)) {
-        (Some(Tok::Punct('#')), Some(Tok::Num(n))) => n.replace('_', ""),
-        _ => bad(),
+    let issue = |at: usize| {
+        let Some([Tok::Punct('#'), Tok::Num(n), ..]) = toks.get(at..) else { bad() };
+        n.replace('_', "")
     };
     match toks.first() {
         Some(Tok::Str(text)) => format!("Reason::Custom({text:?}, {})", issue(1)),
@@ -315,7 +316,7 @@ fn reason(toks: &[Tok], lint: &str) -> String {
             | "EditionAndFutureReleaseSemanticsChange" => format!("Reason::{kind}({}, {})", edition(1), page(2)),
             _ => bad(),
         },
-        _ => bad(),
+        None | Some(Tok::Open(_) | Tok::Close(_) | Tok::Num(_) | Tok::Punct(_)) => bad(),
     }
 }
 
@@ -408,14 +409,14 @@ fn lint(body: &[Tok]) -> Option<Lint> {
                         match ident(Some(tok)) {
                             Some("report_in_deps") => lint.report_in_deps = ident(info.get(k + 2)) == Some("true"),
                             Some("explain_reason") => lint.explain_reason = ident(info.get(k + 2)) != Some("false"),
-                            _ => {}
+                            Some(_) | None => {}
                         }
                     }
                     j = end;
                 }
                 _ => {}
             },
-            _ => {}
+            Tok::Punct(_) | Tok::Str(_) | Tok::Num(_) | Tok::Open(_) | Tok::Close(_) => {}
         }
         j += 1;
     }
@@ -424,13 +425,17 @@ fn lint(body: &[Tok]) -> Option<Lint> {
 
 /// The `.rs` files under `dir`, sorted.
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        fail(SCRIPT, &format!("{} is not a directory: is `rust` a checkout with compiler/?", dir.display()))
-    };
-    let mut entries: Vec<PathBuf> = entries.filter_map(|it| it.ok().map(|it| it.path())).collect();
+    let entries = std::fs::read_dir(dir).unwrap_or_else(|e| fail(SCRIPT, &format!("{}: {e}", dir.display())));
+    let mut entries: Vec<PathBuf> = entries
+        .map(|it| it.unwrap_or_else(|e| fail(SCRIPT, &format!("{}: {e}", dir.display()))).path())
+        .collect();
     entries.sort();
     for path in entries {
-        if path.is_dir() {
+        let meta = std::fs::symlink_metadata(&path).unwrap_or_else(|e| fail(SCRIPT, &format!("{}: {e}", path.display())));
+        if meta.is_symlink() {
+            fail(SCRIPT, &format!("unexpected symlink in compiler source: {}", path.display()));
+        }
+        if meta.is_dir() {
             sources(&path, out);
         } else if path.extension().is_some_and(|it| it == "rs") {
             out.push(path);
@@ -501,7 +506,7 @@ impl Rustc {
             let end = closing(&toks, i);
             let issue = toks[i..end].iter().rev().find_map(|it| match it {
                 Tok::Num(n) => Some(n.clone()),
-                _ => None,
+                Tok::Punct(_) | Tok::Str(_) | Tok::Ident(_) | Tok::Open(_) | Tok::Close(_) => None,
             });
             let none = toks[i..end].iter().any(|it| ident(Some(it)) == Some("None"));
             self.issues.insert(name.to_owned(), if none { None } else { issue });
@@ -533,7 +538,7 @@ impl Rustc {
                     out.push(pass.clone());
                     start = false;
                 }
-                _ => {}
+                Tok::Punct(_) | Tok::Ident(_) | Tok::Str(_) | Tok::Num(_) => {}
             }
         }
         out
@@ -573,7 +578,7 @@ impl Rustc {
                     .iter()
                     .filter_map(|it| match it {
                         Tok::Str(s) => Some(s.clone()),
-                        _ => None,
+                        Tok::Punct(_) | Tok::Num(_) | Tok::Ident(_) | Tok::Open(_) | Tok::Close(_) => None,
                     })
                     .collect();
                 if !strs.is_empty() {
@@ -685,12 +690,13 @@ fn table(rustc: &Rustc, commit: &str) -> String {
     let ignored: Vec<String> = match rustc.lib.iter().position(|it| *it == Tok::Ident("RUSTDOC_LINTS".to_owned())) {
         Some(at) => match (at..rustc.lib.len()).find(|&i| rustc.lib[i] == Tok::Punct('=')) {
             Some(eq) => {
-                let open = (eq..rustc.lib.len()).find(|&i| rustc.lib[i] == Tok::Open('[')).unwrap_or(eq);
+                let open = (eq..rustc.lib.len()).find(|&i| rustc.lib[i] == Tok::Open('['))
+                    .unwrap_or_else(|| fail(SCRIPT, "RUSTDOC_LINTS has no list"));
                 rustc.lib[open..closing(&rustc.lib, open)]
                     .iter()
                     .filter_map(|it| match it {
                         Tok::Str(s) => Some(format!("{s:?}")),
-                        _ => None,
+                        Tok::Punct(_) | Tok::Num(_) | Tok::Ident(_) | Tok::Open(_) | Tok::Close(_) => None,
                     })
                     .collect()
             }
@@ -711,9 +717,7 @@ fn table(rustc: &Rustc, commit: &str) -> String {
             let Some(open) = (i..rustc.lib.len()).find(|&k| rustc.lib[k] == Tok::Open('[')) else { break };
             let end = closing(&rustc.lib, open);
             for k in open..end {
-                if ident(rustc.lib.get(k)) == Some("of")
-                    && let Some(lint) = ident(rustc.lib.get(k + 2))
-                {
+                if let Some(lint) = ident(rustc.lib.get(k + 2)).filter(|_| ident(rustc.lib.get(k)) == Some("of")) {
                     members.push(format!("{:?}", rustc.name_of(lint)));
                 }
             }
@@ -764,7 +768,8 @@ fn generated(root: &Path, rust: &str) -> String {
     let head = std::process::Command::new("git").arg("-C").arg(rust).args(["rev-parse", "HEAD"]).output();
     let head = match head {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_owned(),
-        _ => fail(SCRIPT, &format!("{} is not a git checkout (`git rev-parse HEAD` failed)", rust.display())),
+        Ok(out) => fail(SCRIPT, &format!("{}: git rev-parse HEAD: {}: {}", rust.display(), out.status, String::from_utf8_lossy(&out.stderr))),
+        Err(e) => fail(SCRIPT, &format!("{}: git rev-parse HEAD: {e}", rust.display())),
     };
     if head != commit {
         fail(
@@ -807,7 +812,7 @@ fn problems(root: &Path) -> Vec<String> {
                 out.push(format!("{OUT} was edited by hand (its digest is not its text's); {again}"));
             }
         }
-        _ => out.push(format!("{OUT} has no `//! digest` line; {again}")),
+        (None, _, _) | (Some(_), None, _) | (Some(_), Some(_), None) => out.push(format!("{OUT} has no `//! digest` line; {again}")),
     }
     out
 }
@@ -817,7 +822,7 @@ fn main_with(args: &Args) {
     match (args.command.as_str(), &args.rust) {
         ("write", Some(rust)) => {
             let text = generated(&root, rust);
-            if let Err(e) = std::fs::write(root.join(OUT), &text) {
+            if let Err(e) = atomic::write(&root.join(OUT), text.as_bytes()) {
                 fail(SCRIPT, &format!("{OUT}: {e}"));
             }
             println!("{OUT}: written from rustc {}", pinned(&root));
@@ -825,9 +830,7 @@ fn main_with(args: &Args) {
         ("write", None) => fail(SCRIPT, "`write` needs `rust`, a checkout of rust-lang/rust at the pinned commit"),
         (_, rust) => {
             let mut said = problems(&root);
-            if let Some(rust) = rust
-                && said.is_empty()
-                && generated(&root, rust) != read(&root.join(OUT))
+            if said.is_empty() && rust.as_ref().is_some_and(|rust| generated(&root, rust) != read(&root.join(OUT)))
             {
                 said.push(format!("{OUT} is not what rustc's source at {} gives: write it again", pinned(&root)));
             }
@@ -947,9 +950,11 @@ pub(crate) fn run_cli(args: &[String]) {
     }
 }
 
-#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}"))))
+        .collect();
     run_cli(&args);
 }
 

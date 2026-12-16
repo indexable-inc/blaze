@@ -105,7 +105,7 @@ pub fn tone_map(x: f32, peak: f32, headroom: f32) -> f32 {
 #[must_use]
 pub fn tone_map_rgb(rgb: [f32; 3], peak: f32, headroom: f32) -> [f32; 3] {
     let m = rgb[0].max(rgb[1]).max(rgb[2]);
-    if !(m > 0.0) {
+    if !(m > 0.0) || !rgb.iter().all(|c| c.is_finite()) {
         return [0.0; 3];
     }
     let k = tone_map(m, peak, headroom) / m;

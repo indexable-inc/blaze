@@ -58,8 +58,11 @@ lean/theorems.json is the one list of what blaze claims is proved:
 toolchain, and only then: the gate never runs `lake update`, so a build never resolves anything.
 "#;
 
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -340,14 +343,13 @@ fn statement(p: &Patterns, text: &str, name: &str) -> Option<String> {
 }
 
 fn lean_sources(root: &Path) -> Vec<String> {
-    let shown = root.display().to_string();
-    let argv = ["git", "-C", &shown, "ls-files", "-co", "--exclude-standard", "lean/*.lean", "crates/*.lean"];
+    let argv = ["git", "ls-files", "-z", "-co", "--exclude-standard", "--", "lean/*.lean", "crates/*.lean"];
     let listed = match run(&argv, root) {
-        Ok(ran) if ran.status == 0 => universal_newlines(ran.out()),
+        Ok(ran) if ran.status == 0 => String::from_utf8(ran.stdout).unwrap_or_else(|e| fail(SCRIPT, &format!("git ls-files: {e}"))),
         Ok(ran) => fail(SCRIPT, &format!("`{}` exited {}: {}", argv.join(" "), ran.status, ran.err().trim())),
         Err(e) => fail(SCRIPT, &e),
     };
-    let mut out: Vec<String> = splitlines(&listed).into_iter().filter(|it| !it.contains("/.lake/")).map(str::to_owned).collect();
+    let mut out: Vec<String> = listed.split_terminator('\0').filter(|it| !it.contains("/.lake/")).map(str::to_owned).collect();
     out.sort();
     out
 }
@@ -468,8 +470,8 @@ fn manifest_problems(lakefile: &str, manifest: Option<&str>) -> Result<Vec<Strin
 
 fn list_problems(p: &Patterns, listed: &Listed) -> Vec<String> {
     let mut out = Vec::new();
-    let names: Vec<&str> = listed.theorems.iter().map(|t| t.name.as_str()).collect();
-    let twice: BTreeSet<&str> = names.iter().copied().filter(|n| names.iter().filter(|it| *it == n).count() > 1).collect();
+    let mut seen = BTreeSet::new();
+    let twice: BTreeSet<&str> = listed.theorems.iter().map(|t| t.name.as_str()).filter(|&name| !seen.insert(name)).collect();
     out.extend(twice.iter().map(|n| format!("{LIST}: `{n}` is listed twice")));
     for t in &listed.theorems {
         if !p.name.is_match(&t.name) || !p.name.is_match(&t.module) {
@@ -495,12 +497,15 @@ fn row_key(row: &str) -> (String, u128) {
 
 fn page(listed: &Listed, statements: &[(String, String)]) -> String {
     let mut by_row: Vec<(&str, Vec<&Theorem>)> = Vec::new();
+    let mut indices = BTreeMap::new();
     for t in &listed.theorems {
-        match by_row.iter_mut().find(|(row, _)| *row == t.row) {
-            Some(slot) => slot.1.push(t),
-            None => by_row.push((t.row.as_str(), vec![t])),
-        }
+        let idx = indices.entry(t.row.as_str()).or_insert_with(|| {
+            by_row.push((t.row.as_str(), Vec::new()));
+            by_row.len() - 1
+        });
+        by_row[*idx].1.push(t);
     }
+    let statements: BTreeMap<&str, &str> = statements.iter().map(|(name, text)| (name.as_str(), text.as_str())).collect();
     let axioms: Vec<String> = listed.axioms.iter().map(|a| format!("`{a}`")).collect();
     let counts: Vec<String> = PACKAGES
         .iter()
@@ -532,7 +537,7 @@ fn page(listed: &Listed, statements: &[(String, String)]) -> String {
     for (row, theorems) in by_row {
         lines.extend([format!("## {row}"), String::new()]);
         for t in theorems {
-            let said = statements.iter().find(|(name, _)| *name == t.name).map_or("-- not found in its module", |(_, s)| s.as_str());
+            let said = statements.get(t.name.as_str()).copied().unwrap_or("-- not found in its module");
             lines.extend([
                 format!("**`{}`** (`{}`, `{}`): {}", t.name, t.module, package_dir(&t.package), t.says),
                 String::new(),
@@ -563,10 +568,7 @@ fn sources(p: &Patterns, root: &Path, listed: &Listed) -> (Vec<String>, Vec<(Str
         let said = module_path(root, t).and_then(|path| statement(p, &text_of(&path), &t.name));
         match said {
             None => wrong.push(format!("{LIST}: `{}` is not stated in `{}` ({})", t.name, t.module, package_dir(&t.package))),
-            Some(said) => match statements.iter_mut().find(|(name, _)| *name == t.name) {
-                Some(slot) => slot.1 = said,
-                None => statements.push((t.name.clone(), said)),
-            },
+            Some(said) => statements.push((t.name.clone(), said)),
         }
     }
     for path in lean_sources(root) {
@@ -590,10 +592,6 @@ fn sources(p: &Patterns, root: &Path, listed: &Listed) -> (Vec<String>, Vec<(Str
     match manifest_problems(&text_of(&root.join("lean/analysis/lakefile.toml")), manifest.as_deref()) {
         Ok(problems) => wrong.extend(problems),
         Err(e) => fail(SCRIPT, &format!("lean/analysis/lakefile.toml is not TOML: {e}")),
-    }
-    let page_path = root.join(PAGE);
-    if !page_path.is_file() || read_text(&page_path).as_deref() != Some(page(listed, &statements).as_str()) {
-        wrong.push(format!("{PAGE} is stale: run {SCRIPT} with command `write` and commit it"));
     }
     (wrong, statements)
 }
@@ -630,7 +628,7 @@ fn axiom_problems(theorems: &[&Theorem], said: &Said, allowed: &[String]) -> Vec
             ));
             continue;
         };
-        let extra: Vec<&str> = got.iter().map(String::as_str).filter(|a| !allowed.iter().any(|it| it == a)).collect();
+        let extra: Vec<&str> = got.iter().map(String::as_str).filter(|a| *a == "sorryAx" || !allowed.iter().any(|it| it == a)).collect();
         if !extra.is_empty() {
             let named: Vec<String> = extra.iter().map(|a| format!("`{a}`")).collect();
             let sorry = if extra.contains(&"sorryAx") { ": it is not proved (`sorryAx` is a `sorry`)" } else { "" };
@@ -692,7 +690,7 @@ fn mathlib_cache_present(analysis_dir: &Path) -> bool {
 fn build(root: &Path, lake: &Path, package: &str) -> Vec<String> {
     let dir = package_dir(package);
     let cwd = root.join(dir);
-    let lake = lake.display().to_string();
+    let lake = lake.to_str().unwrap_or_else(|| fail(SCRIPT, "lake path is not UTF-8")).to_owned();
     let mut steps = vec![vec![lake.clone(), "build".to_owned()]];
     if package == "analysis" {
         if mathlib_cache_present(&cwd) {
@@ -726,13 +724,17 @@ fn axioms(p: &Patterns, root: &Path, lake: &Path, package: &str, listed: &Listed
         if let Err(e) = std::fs::write(&file, axioms_file(&theorems)) {
             fail(SCRIPT, &blaze_script::os_error(&e, &file.display().to_string()));
         }
-        let argv = [lake.display().to_string(), "env".to_owned(), "lean".to_owned(), file.display().to_string()];
+        let argv = [
+            lake.to_str().unwrap_or_else(|| fail(SCRIPT, "lake path is not UTF-8")).to_owned(),
+            "env".to_owned(), "lean".to_owned(),
+            file.to_str().unwrap_or_else(|| fail(SCRIPT, "axioms path is not UTF-8")).to_owned(),
+        ];
         lake_run(&argv, &root.join(package_dir(package)))
     };
     let said = axioms_said(p, &log);
     let mut wrong = axiom_problems(&theorems, &said, &listed.axioms);
-    if !wrong.is_empty() && code != 0 {
-        wrong.push(format!("Lean said, of {}'s axioms file:\n{}", package_dir(package), tail(&log, 3000)));
+    if code != 0 {
+        wrong.push(format!("Lean exited {code}, reporting on {}'s axioms file:\n{}", package_dir(package), tail(&log, 3000)));
     }
     (wrong, said)
 }
@@ -776,21 +778,34 @@ fn lake_of(given: &str, root: &Path, home: &Path) -> PathBuf {
 }
 
 fn main_with(p: &Patterns, it: &Args) {
-    // `Path(root).resolve()`: a root that is not there is found out when the list is read.
     let root: PathBuf =
-        std::fs::canonicalize(&it.root).unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(&it.root));
+        std::fs::canonicalize(&it.root).unwrap_or_else(|e| fail(SCRIPT, &format!("{}: {e}", it.root)));
     let listed = read_list(&root);
     let (mut wrong, statements) = sources(p, &root, &listed);
+    let path = root.join(PAGE);
+    let rendered = page(&listed, &statements);
     if it.command == "write" {
-        let path = root.join(PAGE);
-        if let Err(e) = std::fs::write(&path, page(&listed, &statements)) {
+        if !wrong.is_empty() {
+            fail(SCRIPT, &wrong.join("\n"));
+        }
+        if let Err(e) = atomic::write(&path, rendered.as_bytes()) {
             fail(SCRIPT, &blaze_script::os_error(&e, &path.display().to_string()));
         }
         return;
     }
+    if read_text(&path).as_deref() != Some(rendered.as_str()) {
+        wrong.push(format!("{PAGE} is stale: run {SCRIPT} with command `write` and commit it"));
+    }
     let mut said = Said::new();
+    if it.command == "check" && it.packages.is_empty() {
+        wrong.push("check requires at least one Lean package".to_owned());
+    }
     if it.command == "check" && wrong.is_empty() {
-        let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+        let home = match std::env::var_os("HOME") {
+            Some(path) if !path.is_empty() => PathBuf::from(path),
+            Some(_) | None if !it.lake.is_empty() => PathBuf::new(),
+            Some(_) | None => fail(SCRIPT, "HOME is missing or empty, give an absolute lake path"),
+        };
         let lake = lake_of(&it.lake, &root, &home);
         for package in &it.packages {
             wrong.extend(build(&root, &lake, package));
@@ -808,7 +823,7 @@ fn main_with(p: &Patterns, it: &Args) {
     if !it.out.is_empty() {
         let detail = wrong.first().map_or("", |w| splitlines(w).first().copied().unwrap_or(""));
         let verdict = if wrong.is_empty() { "pass" } else { "fail" };
-        if let Err(e) = std::fs::write(&it.out, outcomes(verdict, detail)) {
+        if let Err(e) = atomic::write(Path::new(&it.out), outcomes(verdict, detail).as_bytes()) {
             fail(SCRIPT, &blaze_script::os_error(&e, &it.out));
         }
     }
@@ -1036,9 +1051,11 @@ pub(crate) fn run_cli(args: &[String]) {
     }
 }
 
-#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}"))))
+        .collect();
     run_cli(&args);
 }
 

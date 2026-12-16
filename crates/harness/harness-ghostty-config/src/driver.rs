@@ -175,10 +175,25 @@ fn host(path: &HostPath) -> &std::path::Path {
 
 /// Reads every file `src` names and its includes and themes; prints each warning to stderr.
 pub fn load<'a>(src: &Sources<'a>, alloc: Alloc<'a>) -> Result<Config<'a>, LiveError> {
+    use std::io::Read;
+
     let mut machine = Load::new(src, alloc);
     while let Some(Need::Read(path)) = machine.next_effect()? {
-        // Not there, a directory, unreadable: all "not read", as Ghostty treats them.
-        let bytes = std::fs::read(host(path)).ok();
+        // Missing candidates are routine. Preserve Ghostty's skip semantics for
+        // unreadable files, but report why an existing layer was skipped.
+        // One extra byte lets the machine reject an oversized file without parsing a prefix.
+        let bytes = match std::fs::File::open(host(path)).and_then(|file| {
+            let mut data = std::vec::Vec::new();
+            file.take(crate::load::MAX_CONFIG_BYTES as u64 + 1).read_to_end(&mut data)?;
+            Ok(data)
+        }) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                std::eprintln!("harness-ghostty-config: cannot read {}: {e}", host(path).display());
+                None
+            }
+        };
         machine.step(Event::Read(bytes.as_deref()))?;
     }
     let Loaded { config, warnings } = machine.finish()?;

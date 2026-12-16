@@ -83,6 +83,11 @@ use blaze_script::{
     utc_now,
 };
 
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+#[path = "thirdparty/lock.rs"]
+mod lock;
+
 const SCRIPT: &str = "scripts/src/bin/kb.rs";
 const KB_DIR: &str = "agents/kb";
 const WORKSPACE_CRATE_SENTINEL: &str = "workspace";
@@ -512,12 +517,9 @@ fn toml_strs(value: Option<&TomlValue>) -> Vec<&str> {
 fn load_workspace_crates_from(ws_dir: &Path, names: &mut BTreeSet<String>) -> Result<(), String> {
     let ws_manifest = ws_dir.join("Cargo.toml");
     let top = read_toml_file(&ws_manifest)?;
-    let ws = match top.get("workspace") {
-        Some(TomlValue::Map(ws)) if !ws.is_empty() => ws,
-        _ => return Err(format!("{} has no [workspace]", ws_manifest.display())),
-    };
-    if let Some(pkg) = top.get("package").and_then(TomlValue::as_map)
-        && let Some(name) = pkg.get("name").and_then(TomlValue::as_str)
+    let ws = top.get("workspace").and_then(TomlValue::as_map).filter(|ws| !ws.is_empty())
+        .ok_or_else(|| format!("{} has no [workspace]", ws_manifest.display()))?;
+    if let Some(name) = top.get("package").and_then(TomlValue::as_map).and_then(|pkg| pkg.get("name")).and_then(TomlValue::as_str)
     {
         names.insert(name.to_owned());
     }
@@ -533,8 +535,7 @@ fn load_workspace_crates_from(ws_dir: &Path, names: &mut BTreeSet<String>) -> Re
                 continue;
             }
             let doc = read_toml_file(&manifest)?;
-            if let Some(pkg) = doc.get("package").and_then(TomlValue::as_map)
-                && let Some(name) = pkg.get("name").and_then(TomlValue::as_str)
+            if let Some(name) = doc.get("package").and_then(TomlValue::as_map).and_then(|pkg| pkg.get("name")).and_then(TomlValue::as_str)
             {
                 names.insert(name.to_owned());
             }
@@ -1185,9 +1186,11 @@ fn read_disk_hash_cached(
     let state = match std::fs::metadata(&full) {
         Ok(meta) if meta.is_file() => match std::fs::read(&full) {
             Ok(bytes) => DiskHash::Hash(sha256_hex(&bytes)),
-            Err(_) => DiskHash::Missing,
+            Err(e) => fail(SCRIPT, &format!("reading {}: {e}", full.display())),
         },
-        _ => DiskHash::Missing,
+        Ok(_) => DiskHash::Missing,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => DiskHash::Missing,
+        Err(e) => fail(SCRIPT, &format!("inspecting {}: {e}", full.display())),
     };
     cache.insert(rel_path.to_owned(), state.clone());
     state
@@ -1275,20 +1278,7 @@ fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
     }
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| format!("invalid target path: {}", path.display()))?;
-    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
-    if let Err(err) = std::fs::write(&tmp, content.as_bytes()) {
-        if std::fs::remove_file(&tmp).is_err() {}
-        return Err(format!("failed to write {}: {err}", tmp.display()));
-    }
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        if std::fs::remove_file(&tmp).is_err() {}
-        return Err(format!("failed to replace {}: {err}", path.display()));
-    }
-    Ok(())
+    atomic::write(path, content.as_bytes()).map_err(|err| format!("writing {}: {err}", path.display()))
 }
 
 struct LoadedTable<T> {
@@ -1303,10 +1293,10 @@ fn load_jsonl_table<T>(
     parse_entry: impl Fn(&Value) -> Result<T, InputError>,
     id_of: impl Fn(&T) -> &str,
 ) -> LoadedTable<T> {
-    if !path.exists() {
-        return LoadedTable { entries: Vec::new(), errors: Vec::new(), existed: false };
-    }
     let text = match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return LoadedTable { entries: Vec::new(), errors: Vec::new(), existed: false };
+        }
         Ok(t) => t,
         Err(err) => {
             return LoadedTable {
@@ -1351,8 +1341,7 @@ fn load_jsonl_table<T>(
         } else {
             seen_ids.insert(id.clone(), line_no);
         }
-        if let Some(ref prev) = prev_id
-            && id.as_str() < prev.as_str()
+        if let Some(prev) = prev_id.as_ref().filter(|prev| id.as_str() < prev.as_str())
         {
             errors.push(format!(
                 "{table_name}:{line_no}: unsorted id {id:?} appears after {prev:?}"
@@ -2121,6 +2110,8 @@ fn render_query_json(result: &QueryResult) -> Result<String, String> {
 
 fn run_add(args: &AddArgs) -> Result<String, String> {
     let root = Path::new(&args.root);
+    std::fs::create_dir_all(root).map_err(|e| format!("creating {}: {e}", root.display()))?;
+    let _guard = lock::directory(root).map_err(|e| format!("locking {}: {e}", root.display()))?;
     let ws_crates = if root.join("Cargo.toml").is_file() {
         Some(load_workspace_crates(root)?)
     } else {
@@ -2252,6 +2243,7 @@ fn resolve_refresh_date(explicit: Option<&str>) -> String {
 
 fn run_refresh(args: &RefreshArgs) -> Result<String, String> {
     let root = Path::new(&args.root);
+    let _guard = lock::directory(root).map_err(|e| format!("locking {}: {e}", root.display()))?;
     let target_ids: Vec<String> = match &args.id {
         Some(single) => vec![single.clone()],
         None => args.ids.clone(),
@@ -2351,8 +2343,7 @@ impl CheckReport {
         for warn in &self.stale_warnings {
             push_fmt_line(&mut out, format_args!("  stale: {warn}"));
         }
-        if let Some(max_stale) = args.effective_max_stale()
-            && (self.stale_facts_count as u64) > max_stale
+        if let Some(max_stale) = args.effective_max_stale().filter(|&max| (self.stale_facts_count as u64) > max)
         {
             push_fmt_line(
                 &mut out,
@@ -2396,8 +2387,7 @@ fn run_check(args: &CheckArgs) -> CheckReport {
     errors.extend(dead_ends.errors);
     errors.extend(baselines.errors);
 
-    if let Some(max_bytes) = args.max_facts_bytes
-        && facts_bytes > max_bytes
+    if let Some(max_bytes) = args.max_facts_bytes.filter(|&max| facts_bytes > max)
     {
         errors.push(format!(
             "facts.jsonl is {facts_bytes} bytes, exceeding max_facts_bytes={max_bytes}"
@@ -2486,6 +2476,7 @@ impl PruneReport {
 
 fn run_prune(args: &PruneArgs) -> Result<PruneReport, String> {
     let root = Path::new(&args.root);
+    let _guard = lock::directory(root).map_err(|e| format!("locking {}: {e}", root.display()))?;
     let loaded = load_facts_lenient(root);
     if !loaded.existed {
         return Err(format!(
@@ -2593,7 +2584,7 @@ fn write_stdout(text: &str) {
 fn write_stderr(text: &str) {
     use std::io::Write as _;
     let mut err = std::io::stderr().lock();
-    if err.write_all(text.as_bytes()).and_then(|()| err.flush()).is_err() {}
+    if err.write_all(text.as_bytes()).and_then(|()| err.flush()).is_err() { exit(1); }
 }
 
 // ---------------------------------------------------------------------------
@@ -2601,10 +2592,8 @@ fn write_stderr(text: &str) {
 // ---------------------------------------------------------------------------
 
 fn selftest_write(path: &Path, content: &str) {
-    if let Some(parent) = path.parent()
-        && let Err(err) = std::fs::create_dir_all(parent)
-    {
-        fail(SCRIPT, &format!("selftest create_dir_all {}: {err}", parent.display()));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap_or_else(|err| fail(SCRIPT, &format!("selftest create_dir_all {}: {err}", parent.display())));
     }
     if let Err(err) = std::fs::write(path, content.as_bytes()) {
         fail(SCRIPT, &format!("selftest write {}: {err}", path.display()));
@@ -3486,8 +3475,9 @@ pub(crate) fn run_cli(args: &[String]) {
     }
 }
 
-#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os().skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| blaze_script::fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}"))))
+        .collect();
     run_cli(&args);
 }

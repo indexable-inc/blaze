@@ -6,33 +6,61 @@
 //! A thin driver: framing is harness-proto's sans-IO `frame::split` over a buffer this file fills, decoding its
 //! `cbor::decode`. The socket, the threads and the channel are std's: bstd has no Unix socket and no detached thread
 //! (the gaps in the report).
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::mpsc::{Sender, channel};
 
-use blaze_own::Vec;
+use blaze_own::{Arc, Vec};
 use blaze_text::{Put, PutDisplay, Show, Writes};
 use harness_proto::browser::{KernelDown, KernelUp, SOCK};
 use harness_proto::frame::FrameError;
 use harness_proto::{SCHEMA, cbor, frame};
 
+use crate::cdp_ids::ClientId;
 use crate::extensions::Lossy;
 use crate::host::{Al, Cmd, Poster, Text};
 
 /// The bytes one read asks the socket for.
 const READ_CHUNK: usize = 64 << 10;
 
-/// One message as the frame the writer thread sends.
+/// Preserve the request number or restored DevTools id when a reply exceeds the wire limit.
 #[must_use]
-pub fn frame(msg: &KernelDown<Al>, alloc: Al) -> Vec<u8, Al> {
-    frame::frame(frame::T_CBOR, &cbor::encode(msg, alloc), alloc)
+pub fn frame(msg: &KernelDown<Al>, id: Option<ClientId>, alloc: Al) -> Vec<u8, Al> {
+    // Avoid cloning a DevTools payload already too large even without its CBOR envelope.
+    let cdp_len = if let KernelDown::Cdp { message, .. } = msg { message.len() } else { 0 };
+    let error = if cdp_len > frame::MAX_FRAME {
+        blaze_text::text_in(alloc, |out| out.str("DevTools response refused: ").show(&FrameError::TooLong { len: cdp_len }))
+    } else {
+        let payload = cbor::encode(msg, alloc);
+        let len = payload.len();
+        if len <= frame::MAX_FRAME {
+            return frame::frame(frame::T_CBOR, &payload, alloc);
+        }
+        blaze_text::text_in(alloc, |out| out.str("browser response refused: ").show(&FrameError::TooLong { len }))
+    };
+    // Only bounded numeric fields and the diagnostic above reach the replacement frame.
+    let refusal = match msg {
+        KernelDown::Opened { req, .. } | KernelDown::Views { req, .. } | KernelDown::Extensions { req, .. }
+        | KernelDown::Location { req, .. } | KernelDown::Places { req, .. } | KernelDown::Done { req } => KernelDown::Error { req: Some(*req), error },
+        KernelDown::Error { req, .. } => KernelDown::Error { req: *req, error },
+        KernelDown::Closed { view, .. } => KernelDown::Closed { view: *view, why: error },
+        KernelDown::Cdp { view, .. } => match id {
+            Some(id) => KernelDown::Cdp { view: *view, message: crate::host::cdp_error(id, error.as_str(), alloc) },
+            None => KernelDown::Error { req: None, error },
+        },
+        KernelDown::Hello { .. } => KernelDown::Error { req: None, error },
+    };
+    frame::frame(frame::T_CBOR, &cbor::encode(&refusal, alloc), alloc)
 }
 
 /// What the socket refused, naming the path or connection.
 pub enum KernelError {
     Live { path: std::path::PathBuf },
+    Lock { path: std::path::PathBuf, error: std::io::Error },
+    Probe { path: std::path::PathBuf, error: std::io::Error },
     RemoveStale { path: std::path::PathBuf, error: std::io::Error },
     Bind { path: std::path::PathBuf, error: std::io::Error },
     Chmod { path: std::path::PathBuf, error: std::io::Error },
@@ -45,14 +73,16 @@ pub enum KernelError {
     Decode { conn: u64, error: cbor::Error<Al> },
 }
 
-fn path_text<P: Put + ?Sized>(out: &mut P, path: &std::path::Path) -> &mut P {
+fn path_text<'a, P: Put + ?Sized>(out: &'a mut P, path: &std::path::Path) -> &'a mut P {
     out.show(&Lossy(path.as_os_str().as_bytes()))
 }
 
 impl Show for KernelError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
+            Self::Lock { path, error } => path_text(out.str("locking the kernel socket "), path).str(": ").put_display(error),
             Self::Live { path } => path_text(out.str("another harness browser host answers at "), path).str(" (one host per HARNESS_HOME)"),
+            Self::Probe { path, error } => path_text(out.str("probing the kernel socket "), path).str(": ").put_display(error),
             Self::RemoveStale { path, error } => path_text(out.str("removing the stale socket "), path).str(": ").put_display(error),
             Self::Bind { path, error } => path_text(out.str("binding the kernel socket "), path).str(": ").put_display(error),
             Self::Chmod { path, error } => path_text(out.str("chmod 0600 "), path).str(": ").put_display(error),
@@ -74,31 +104,59 @@ impl Show for KernelError {
     }
 }
 
-/// Bind `dir/host.sock`. A file already there is removed only when nothing answers a connect to it (a host that died);
-/// a live one is an error.
+/// Keep the same lock inode across restarts. Unlink the socket before releasing the lock.
+pub struct SocketGuard {
+    path: std::path::PathBuf,
+    _lock: std::fs::File,
+}
+
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_file(&self.path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("harness-browser: removing {}: {error}", self.path.display());
+            }
+        }
+    }
+}
+
+/// Bind `dir/host.sock`. Only a socket that refuses connections is a stale candidate.
 ///
 /// # Errors
 /// Another host answers there, or the socket cannot be made or set to 0600, naming the path.
-pub fn bind(dir: &[u8]) -> Result<UnixListener, KernelError> {
+pub fn bind(dir: &[u8]) -> Result<(UnixListener, SocketGuard), KernelError> {
     let path = std::path::Path::new(std::ffi::OsStr::from_bytes(dir)).join(SOCK);
-    if std::fs::symlink_metadata(&path).is_ok() {
-        match UnixStream::connect(&path) {
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
+        .open(path.with_extension("sock.lock"))
+        .map_err(|error| KernelError::Lock { path: path.clone(), error })?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Err(KernelError::Live { path }),
+        Err(std::fs::TryLockError::Error(error)) => return Err(KernelError::Lock { path, error }),
+    }
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_socket() => match UnixStream::connect(&path) {
             Ok(_) => return Err(KernelError::Live { path }),
-            Err(_) => {
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
                 if let Err(error) = std::fs::remove_file(&path) {
                     return Err(KernelError::RemoveStale { path, error });
                 }
             }
-        }
+            Err(error) => return Err(KernelError::Probe { path, error }),
+        },
+        Ok(_) => return Err(KernelError::Bind { path, error: std::io::ErrorKind::AlreadyExists.into() }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(KernelError::Probe { path, error }),
     }
     let l = match UnixListener::bind(&path) {
         Ok(l) => l,
         Err(error) => return Err(KernelError::Bind { path, error }),
     };
-    if let Err(error) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
-        return Err(KernelError::Chmod { path, error });
+    let guard = SocketGuard { path, _lock: lock };
+    if let Err(error) = std::fs::set_permissions(&guard.path, std::fs::Permissions::from_mode(0o600)) {
+        return Err(KernelError::Chmod { path: guard.path.clone(), error });
     }
-    Ok(l)
+    Ok((l, guard))
 }
 
 /// Start the accept thread; every connection's commands go to `poster`, its frames are made in `alloc`.
@@ -144,28 +202,88 @@ fn accept_loop(listener: &UnixListener, poster: &Poster, alloc: Al) {
     }
 }
 
+// Room for a maximum-size write in progress and a second one waiting. Charge small
+// messages a minimum too, so channel nodes and allocation overhead stay bounded.
+const WRITE_BUDGET: usize = 2 * (frame::HEAD + frame::MAX_FRAME);
+
+struct Peer {
+    conn: u64,
+    socket: UnixStream,
+    queued: AtomicUsize,
+    closed: AtomicBool,
+}
+
+impl Peer {
+    fn close(&self) {
+        if !self.closed.swap(true, Ordering::Relaxed) {
+            if let Err(error) = self.socket.shutdown(std::net::Shutdown::Both) {
+                if error.kind() != std::io::ErrorKind::NotConnected {
+                    eprintln!("harness-browser: shutting down connection {}: {error}", self.conn);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Replies {
+    peer: Arc<Peer, Al>,
+    tx: Sender<(Vec<u8, Al>, usize)>,
+}
+
+impl Replies {
+    /// The UI thread must never wait for socket space. Disconnect a stalled client
+    /// instead of dropping individual replies and leaving requests unresolved.
+    pub fn send(&self, bytes: Vec<u8, Al>) {
+        let peer = &self.peer;
+        if peer.closed.load(Ordering::Relaxed) {
+            return;
+        }
+        let charge = bytes.len().max(256);
+        let reserved = peer.queued.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            n.checked_add(charge).filter(|total| *total <= WRITE_BUDGET)
+        });
+        if reserved.is_err() {
+            eprintln!("harness-browser: disconnecting connection {} exceeding {WRITE_BUDGET} bytes of queued replies", peer.conn);
+            peer.close();
+        } else if self.tx.send((bytes, charge)).is_err() {
+            peer.queued.fetch_sub(charge, Ordering::Relaxed);
+            peer.close();
+        }
+    }
+}
+
 fn start(conn: u64, stream: UnixStream, poster: &Poster, alloc: Al) -> Result<(), KernelError> {
-    let (tx, rx) = channel::<Vec<u8, Al>>();
-    let mut w = stream.try_clone().map_err(|error| KernelError::Clone { conn, error })?;
+    let (tx, rx) = channel();
+    let socket = stream.try_clone().map_err(|error| KernelError::Clone { conn, error })?;
+    let peer = Arc::new_in(Peer { conn, socket, queued: AtomicUsize::new(0), closed: AtomicBool::new(false) }, alloc);
+    let tx = Replies { peer: peer.clone(), tx };
     std::thread::Builder::new()
         .name(format!("harness-browser.conn-{conn}.write"))
         .spawn(move || {
             // Waits for: the next frame the UI thread queued for connection `conn`. Ends when every sender is gone
             // (the connection dropped) or a write fails (the peer went away), and then shuts the socket so the reader
             // ends too.
-            for f in rx {
-                if w.write_all(&f).and_then(|()| w.flush()).is_err() {
+            let mut w = &peer.socket;
+            for (f, charge) in rx {
+                if peer.closed.load(Ordering::Relaxed) {
+                    break;
+                }
+                let result = w.write_all(&f).and_then(|()| w.flush());
+                drop(f);
+                peer.queued.fetch_sub(charge, Ordering::Relaxed);
+                if let Err(error) = result {
+                    eprintln!("harness-browser: writing connection {conn}: {error}");
                     break;
                 }
             }
-            // The socket may be closed already: the reader's end is what follows either way.
-            let _ = w.shutdown(std::net::Shutdown::Both);
+            peer.close();
         })
         .map_err(|error| KernelError::Spawn { what: "its writer thread", conn, error })?;
     let poster = poster.clone();
     std::thread::Builder::new()
         .name(format!("harness-browser.conn-{conn}.read"))
-        .spawn(move || read_loop(conn, Frames { stream, buf: Vec::new_in(alloc) }, &tx, &poster, alloc))
+        .spawn(move || read_loop(conn, Frames { stream, buf: Vec::new_in(alloc), start: 0 }, &tx, &poster, alloc))
         .map(drop)
         .map_err(|error| KernelError::Spawn { what: "its reader thread", conn, error })
 }
@@ -176,6 +294,7 @@ struct Frames {
     /// Bytes read and not yet taken as a frame; bounded by `frame::MAX_FRAME` plus one chunk (`split` refuses a longer
     /// header).
     buf: Vec<u8, Al>,
+    start: usize,
 }
 
 impl Frames {
@@ -184,13 +303,18 @@ impl Frames {
         let mut chunk = [0u8; READ_CHUNK];
         // Bounded: each pass reads at least one byte or ends, and `split` refuses a frame past MAX_FRAME.
         loop {
-            if let Some((t, payload, used)) = frame::split(&self.buf).map_err(|error| KernelError::Frame { conn, error })? {
+            if let Some((t, payload, used)) = frame::split(&self.buf[self.start..]).map_err(|error| KernelError::Frame { conn, error })? {
                 if t != frame::T_CBOR {
                     return Err(KernelError::Type { conn, t });
                 }
                 let msg = cbor::decode::<KernelUp<Al>, Al>(payload, alloc).map_err(|error| KernelError::Decode { conn, error });
-                self.buf.drain(..used);
+                self.start += used;
                 return msg.map(Some);
+            }
+            // Compact once per read, not once per message in a batch of small frames.
+            if self.start != 0 {
+                self.buf.drain(..self.start);
+                self.start = 0;
             }
             // Waits for: the peer's next bytes.
             let n = match self.stream.read(&mut chunk) {
@@ -221,16 +345,16 @@ fn kind(msg: &KernelUp<Al>) -> &'static str {
     }
 }
 
-fn read_loop(conn: u64, mut frames: Frames, tx: &Sender<Vec<u8, Al>>, poster: &Poster, alloc: Al) {
+fn read_loop(conn: u64, mut frames: Frames, tx: &Replies, poster: &Poster, alloc: Al) {
     let refuse = |error: Text| {
         // The writer may have ended (the peer went away): the refusal then has nobody to reach.
-        let _ = tx.send(frame(&KernelDown::Error { req: None, error }, alloc));
+        tx.send(frame(&KernelDown::Error { req: None, error }, None, alloc));
     };
     let shown = |e: &KernelError| blaze_text::text_in(alloc, |out| out.show(e));
     // Waits for: connection `conn`'s hello.
     match frames.next(conn, alloc) {
         Ok(Some(KernelUp::Hello { schema })) if schema == SCHEMA => {
-            let _ = tx.send(frame(&KernelDown::Hello { schema: SCHEMA, pid: std::process::id() }, alloc));
+            tx.send(frame(&KernelDown::Hello { schema: SCHEMA, pid: std::process::id() }, None, alloc));
         }
         Ok(Some(KernelUp::Hello { schema })) => {
             return refuse(blaze_text::text_in(alloc, |out| {
@@ -256,9 +380,15 @@ fn read_loop(conn: u64, mut frames: Frames, tx: &Sender<Vec<u8, Al>>, poster: &P
     }
     // Waits for: connection `conn`'s next message. Ends when it closes or sends what is not a frame.
     let why = loop {
+        if tx.peer.closed.load(Ordering::Relaxed) {
+            break Text::from_str_in("its writer closed", alloc);
+        }
         match frames.next(conn, alloc) {
             Ok(Some(msg)) => {
-                if !poster.post(Cmd::Kernel { conn, msg }) {
+                // One outstanding dispatch per reader. Only the queued command owns
+                // this sender, so dropping the host queue also releases the reader.
+                let (done, dispatched) = channel();
+                if !poster.post(Cmd::Kernel { conn, msg, done }) || dispatched.recv().is_err() {
                     break blaze_own::String::from_str_in("the host is stopping", alloc);
                 }
             }

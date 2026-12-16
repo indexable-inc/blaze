@@ -540,7 +540,7 @@ fn read_line<A: Allocator>(reader: &mut impl std::io::BufRead, line: &mut Vec<u8
         let room = usize::try_from(most - read).unwrap_or(usize::MAX);
         let (end, done) = match buf.iter().position(|b| *b == b'\n') {
             Some(i) if i < room => (i + 1, true),
-            _ => (buf.len().min(room), false),
+            Some(_) | None => (buf.len().min(room), false),
         };
         line.extend_from_slice(&buf[..end]);
         reader.consume(end);

@@ -57,8 +57,13 @@ impl Memory {
             (false, _) => was.gap * SHRINK,
         };
         // A missed check is due today again: it comes back in this run, and tomorrow's review has it.
-        let due = if right { today + gap.round().max(1.0) as Day } else { today };
-        Memory { gap, due, recalled: was.recalled + u32::from(right), missed: was.missed + u32::from(!right) }
+        let due = if right { today.saturating_add(gap.round().max(1.0) as Day) } else { today };
+        Memory {
+            gap,
+            due,
+            recalled: was.recalled.saturating_add(u32::from(right)),
+            missed: was.missed.saturating_add(u32::from(!right)),
+        }
     }
 
     pub fn learned(&self) -> bool {
@@ -83,8 +88,8 @@ impl Streak {
     pub fn after(self, today: Day) -> Streak {
         let days = match self.last {
             Some(d) if d == today => self.days.max(1),
-            Some(d) if d + 1 == today => self.days + 1,
-            _ => 1,
+            Some(d) if d.checked_add(1) == Some(today) => self.days.saturating_add(1),
+            Some(_) | None => 1,
         };
         Streak { days, last: Some(today) }
     }
@@ -92,8 +97,8 @@ impl Streak {
     /// The streak as it stands on `today`: gone once a day was skipped.
     pub fn on(self, today: Day) -> u32 {
         match self.last {
-            Some(d) if d + 1 >= today => self.days,
-            _ => 0,
+            Some(d) if d.saturating_add(1) >= today => self.days,
+            Some(_) | None => 0,
         }
     }
 }

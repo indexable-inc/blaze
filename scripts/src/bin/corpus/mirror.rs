@@ -11,6 +11,48 @@ use super::{
     valid_registry_token,
 };
 
+/// Own only an exclusively created staging file beside its destination.
+pub(super) struct StagingFile(pub(super) PathBuf);
+
+impl StagingFile {
+    pub(super) fn create(dest: &Path) -> Result<(Self, std::fs::File), String> {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if dest.file_name().is_none() {
+            return Err(format!("missing destination name: {}", dest.display()));
+        }
+        loop {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = dest.with_extension(format!("part.{}.{n}", std::process::id()));
+            if path == dest {
+                continue;
+            }
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => return Ok((Self(path), file)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("create staging file {}: {e}", path.display())),
+            }
+        }
+    }
+
+    pub(super) fn commit(mut self, dest: &Path) -> Result<(), String> {
+        std::fs::rename(&self.0, dest)
+            .map_err(|e| format!("rename {} -> {}: {e}", self.0.display(), dest.display()))?;
+        self.0.clear();
+        Ok(())
+    }
+}
+
+impl Drop for StagingFile {
+    fn drop(&mut self) {
+        if self.0.as_os_str().is_empty() { return; }
+        match std::fs::remove_file(&self.0) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => super::write_stderr(&format!("remove {}: {e}\n", self.0.display())),
+        }
+    }
+}
+
 /// Summary counts from a `--sync-mirror` pass.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct MirrorSyncStats {
@@ -97,12 +139,14 @@ pub(crate) fn sync_mirror(
             stats.failed += 1;
             continue;
         };
-        let part_path = abs_mirror.join(format!("{}-{}.crate.part", spec.name, spec.version));
+        let (stage, file) = StagingFile::create(&final_path)?;
+        drop(file);
+        let part_path = &stage.0;
         let url = format!(
             "https://static.crates.io/crates/{}/{}-{}.crate",
             spec.name, spec.name, spec.version
         );
-        let part_str = part_path.to_string_lossy().into_owned();
+        let part_str = part_path.to_str().ok_or_else(|| format!("non-UTF8 path {}", part_path.display()))?;
         let ran = run_within(
             &[
                 "curl",
@@ -112,33 +156,28 @@ pub(crate) fn sync_mirror(
                 "-A",
                 USER_AGENT,
                 "-o",
-                &part_str,
+                part_str,
                 &url,
             ],
             work_dir,
             CURL_TIMEOUT,
         );
-        match ran {
-            Ok(Some(out))
-                if out.status == 0
-                    && std::fs::metadata(&part_path).is_ok_and(|m| m.is_file() && m.len() > 0) =>
-            {
-                std::fs::rename(&part_path, &final_path).map_err(|e| {
-                    format!(
-                        "commit mirrored tarball {} -> {}: {e}",
-                        part_path.display(),
-                        final_path.display()
-                    )
-                })?;
-                stats.downloaded += 1;
-            }
-            _ => {
-                if part_path.exists() {
-                    let _ = std::fs::remove_file(&part_path);
+        let cause = match ran {
+            Ok(Some(out)) if out.status == 0 => match std::fs::metadata(part_path) {
+                Ok(m) if m.is_file() && m.len() > 0 => {
+                    stage.commit(&final_path)?;
+                    stats.downloaded += 1;
+                    continue;
                 }
-                stats.failed += 1;
-            }
-        }
+                Ok(_) => "empty or non-file download".to_owned(),
+                Err(e) => format!("inspect {}: {e}", part_path.display()),
+            },
+            Ok(Some(out)) => format!("curl exited {}: {}", out.status, out.err().trim()),
+            Ok(None) => "curl timed out".to_owned(),
+            Err(e) => format!("run curl: {e}"),
+        };
+        super::write_stderr(&format!("mirror {url}: {cause}\n"));
+        stats.failed += 1;
     }
     Ok(stats)
 }

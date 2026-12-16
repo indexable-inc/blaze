@@ -96,6 +96,9 @@ A crate is the nearest directory above the file, under crates/, that holds a Car
 by its path under crates/ (`blaze-cargo`, `harness/harness-native`).
 "#;
 
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -719,12 +722,8 @@ fn parse_rows(text: &str) -> Result<BTreeMap<String, Row>, String> {
                 ));
             }
             [krate, comments, expects, global, signatures] if !krate.is_empty() => {
-                match (number(*comments), number(*expects), number(*global), number(*signatures)) {
-                    (Some(comments), Some(expects), Some(global), Some(signatures)) => {
-                        Some((*krate, [comments, expects, global, signatures]))
-                    }
-                    _ => None,
-                }
+                number(comments).zip(number(expects)).zip(number(global)).zip(number(signatures))
+                    .map(|(((comments, expects), global), signatures)| (*krate, [comments, expects, global, signatures]))
             }
             _ => None,
         };
@@ -886,7 +885,7 @@ fn main_with(p: &Patterns, it: &Args) {
     }
     let text = render(&counts);
     if it.command == "write" {
-        if let Err(e) = std::fs::write(root.join(LIST), &text) {
+        if let Err(e) = atomic::write(&root.join(LIST), text.as_bytes()) {
             fail(SCRIPT, &format!("{LIST} is not written: {e}"));
         }
         println!("{SCRIPT}: wrote {LIST}: {}", summary(&counts));
@@ -1353,9 +1352,11 @@ pub(crate) fn run_cli(args: &[String]) {
     }
 }
 
-#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}"))))
+        .collect();
     run_cli(&args);
 }
 

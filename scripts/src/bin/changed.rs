@@ -175,19 +175,21 @@ fn strs(value: Option<&Toml>) -> Vec<&str> {
 
 /// The member the dependency `key = spec` of the member in `directory` is, if it is one.
 fn member<'f>(
-    found: &'f [(String, (String, Table))],
+    found: &'f BTreeMap<String, (String, Table)>,
     shared: Option<&Table>,
     directory: &str,
     key: &str,
     spec: Option<&Toml>,
 ) -> Option<&'f str> {
     let spec = spec?.as_map()?;
-    if spec.get("workspace").and_then(Toml::as_bool) == Some(true) {
-        return member(found, shared, "", key, shared.and_then(|it| it.get(key)));
-    }
+    let (spec, directory) = if spec.get("workspace").and_then(Toml::as_bool) == Some(true) {
+        (shared?.get(key)?.as_map()?, "")
+    } else {
+        (spec, directory)
+    };
     let path = spec.get("path")?.as_str()?;
     let rel = normpath(&join(directory, path));
-    found.iter().find(|(dir, _)| *dir == rel).map(|(_, (name, _))| name.as_str())
+    found.get(&rel).map(|(name, _)| name.as_str())
 }
 
 /// The workspace's members (the root manifest's `members` less its `exclude`), each with the
@@ -196,18 +198,14 @@ fn member<'f>(
 fn workspace(root: &Path) -> Result<Vec<Package>, String> {
     let top = read_toml(&root.join("Cargo.toml"))?;
     let root_name = top.get("package").and_then(|it| it.get("name")).and_then(Toml::as_str);
-    let ws = match top.get("workspace") {
-        Some(Toml::Map(ws)) if !ws.is_empty() || root_name.is_some() => ws,
-        _ => return Err(format!("{} has no [workspace]", root.join("Cargo.toml").display())),
-    };
-    let root_s = root.to_string_lossy().into_owned();
+    let ws = top.get("workspace").and_then(Toml::as_map)
+        .filter(|ws| !ws.is_empty() || root_name.is_some())
+        .ok_or_else(|| format!("{} has no [workspace]", root.join("Cargo.toml").display()))?;
+    let root_s = root.to_str().ok_or_else(|| format!("workspace path is not UTF-8: {root:?}"))?;
     let excluded: BTreeSet<String> = strs(ws.get("exclude")).into_iter().map(normpath).collect();
-    // A dict of Python's: the first insertion of a directory fixes its place.
-    let mut found: Vec<(String, (String, Table))> = Vec::new();
-    if !excluded.contains(".")
-        && let Some(name) = root_name
-    {
-        found.push((".".to_owned(), (name.to_owned(), top.clone())));
+    let mut found = BTreeMap::new();
+    if let Some(name) = root_name.filter(|_| !excluded.contains(".")) {
+        found.insert(".".to_owned(), (name.to_owned(), top.clone()));
     }
     for pattern in strs(ws.get("members")) {
         let mut paths = glob(&join(&root_s, pattern));
@@ -221,21 +219,24 @@ fn workspace(root: &Path) -> Result<Vec<Package>, String> {
             let toml = read_toml(&manifest)?;
             let name = toml.get("package").and_then(|it| it.get("name")).and_then(Toml::as_str).map(str::to_owned);
             if let Some(name) = name {
-                match found.iter_mut().find(|(dir, _)| *dir == rel) {
-                    Some(slot) => slot.1 = (name, toml),
-                    None => found.push((rel, (name, toml))),
-                }
+                found.insert(rel, (name, toml));
             }
         }
     }
     let shared = ws.get("dependencies").and_then(Toml::as_map);
     let mut out: Vec<Package> = Vec::new();
+    let mut names = BTreeSet::new();
     for (directory, (name, toml)) in &found {
+        if name.is_empty() || name.starts_with('-') || name.chars().any(|c| !c.is_alphanumeric() && c != '-' && c != '_') {
+            return Err(format!("invalid package name {name:?} in {directory}/Cargo.toml"));
+        }
+        if !names.insert(name.as_str()) {
+            return Err(format!("duplicate workspace package {name:?} in {directory}/Cargo.toml"));
+        }
         let (mut needs, mut dev) = (BTreeSet::new(), BTreeSet::new());
         for (kind, table) in tables(toml) {
             for (key, spec) in table.iter() {
-                if let Some(it) = member(&found, shared, directory, key, Some(spec))
-                    && it != name
+                if let Some(it) = member(&found, shared, directory, key, Some(spec)).filter(|it| *it != name.as_str())
                 {
                     let into = if kind == "dev-dependencies" { &mut dev } else { &mut needs };
                     into.insert(it.to_owned());
@@ -273,30 +274,39 @@ fn everything(file: &str) -> bool {
 /// `chosen` with each package after those of `chosen` it needs (dev-dependencies order
 /// nothing); among packages free to go, by name. A cycle of normal dependencies is refused.
 fn ordered(packages: &[Package], chosen: &BTreeSet<String>) -> Result<Vec<String>, String> {
-    let by_name: BTreeMap<&str, &Package> = packages.iter().map(|it| (it.name.as_str(), it)).collect();
-    let mut left: BTreeMap<&str, BTreeSet<&str>> = chosen
-        .iter()
-        .map(|name| {
-            let needs = by_name[name.as_str()].needs.iter().filter(|it| chosen.contains(*it));
-            (name.as_str(), needs.map(String::as_str).collect())
-        })
-        .collect();
+    let mut remaining = BTreeMap::new();
+    let mut users: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut free = BTreeSet::new();
+    for package in packages.iter().filter(|p| chosen.contains(&p.name)) {
+        let name = package.name.as_str();
+        let mut count = 0usize;
+        for dep in package.needs.iter().filter(|dep| chosen.contains(*dep)) {
+            users.entry(dep.as_str()).or_default().push(name);
+            count += 1;
+        }
+        if count == 0 {
+            free.insert(name);
+        } else {
+            remaining.insert(name, count);
+        }
+    }
     let mut out = Vec::new();
-    while !left.is_empty() {
-        let free: Vec<&str> = left.iter().filter(|(_, needs)| needs.is_empty()).map(|(name, _)| *name).collect();
-        if free.is_empty() {
-            let names: Vec<&str> = left.keys().copied().collect();
-            return Err(format!("the packages {} depend on each other in a cycle", names.join(", ")));
-        }
-        for name in &free {
-            left.remove(name);
-            out.push((*name).to_owned());
-        }
-        for needs in left.values_mut() {
-            for name in &free {
-                needs.remove(name);
+    while !free.is_empty() {
+        for name in std::mem::take(&mut free) {
+            out.push(name.to_owned());
+            for user in users.remove(name).unwrap_or_default() {
+                let count = remaining.get_mut(user).ok_or_else(|| format!("invalid dependency count for {user}"))?;
+                *count -= 1;
+                if *count == 0 {
+                    remaining.remove(user);
+                    free.insert(user);
+                }
             }
         }
+    }
+    if !remaining.is_empty() {
+        let names: Vec<&str> = remaining.keys().copied().collect();
+        return Err(format!("the packages {} depend on each other in a cycle", names.join(", ")));
     }
     Ok(out)
 }
@@ -347,18 +357,19 @@ fn affected_with_whole(packages: &[Package], files: &[&str], dependents: bool, w
         if whole.is_empty() { owners.iter().flatten().map(|it| (*it).to_owned()).collect() } else { names };
     let mut reached = changed.clone();
     if dependents {
-        loop {
-            let more: Vec<String> = packages
-                .iter()
-                .filter(|it| {
-                    !reached.contains(&it.name) && it.needs.iter().chain(&it.dev_needs).any(|n| reached.contains(n))
-                })
-                .map(|it| it.name.clone())
-                .collect();
-            if more.is_empty() {
-                break;
+        let mut users: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for package in packages {
+            for dep in package.needs.iter().chain(&package.dev_needs) {
+                users.entry(dep.as_str()).or_default().push(package.name.as_str());
             }
-            reached.extend(more);
+        }
+        let mut work: Vec<&str> = changed.iter().map(String::as_str).collect();
+        while let Some(name) = work.pop() {
+            for user in users.remove(name).unwrap_or_default() {
+                if reached.insert(user.to_owned()) {
+                    work.push(user);
+                }
+            }
         }
     }
     let order = ordered(packages, &reached)?;
@@ -380,18 +391,21 @@ fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     if ran.status != 0 {
         return Err(format!("`git {}` in {shown} exited {}: {}", args.join(" "), ran.status, ran.err().trim()));
     }
-    Ok(ran.out())
+    String::from_utf8(ran.stdout).map_err(|e| format!("git output in {shown} is not UTF-8: {e}"))
 }
 
 /// Every file that differs between the merge base of `base` and HEAD (with `direct`, `base`
 /// itself) and the working tree, the untracked ones too.
 fn changed_files(root: &Path, base: &str, direct: bool) -> Result<Vec<String>, String> {
+    if base.starts_with('-') {
+        return Err(format!("expected a git revision, got {base:?}"));
+    }
     let fork = if direct {
         git(root, &["rev-parse", "--verify", &format!("{base}^{{commit}}")])?
     } else {
         git(root, &["merge-base", base, "HEAD"])?
     };
-    let differing = git(root, &["diff", "--no-renames", "--name-only", "-z", fork.trim()])?;
+    let differing = git(root, &["diff", "--no-renames", "--name-only", "-z", fork.trim(), "--"])?;
     let untracked = git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
     let all: BTreeSet<&str> = differing.split('\0').chain(untracked.split('\0')).filter(|it| !it.is_empty()).collect();
     Ok(all.into_iter().map(str::to_owned).collect())
@@ -441,30 +455,31 @@ fn ci_trigger(file: &str) -> Option<String> {
 }
 
 /// Only Rust files under the root src/ can retain documentation by basename.
-fn rust_mentions(dir: &Path, basename: &str) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
+fn rust_mentions(dir: &Path, basename: &str) -> Result<bool, String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
         let path = entry.path();
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
+        let kind = entry.file_type().map_err(|e| format!("{}: {e}", path.display()))?;
         if kind.is_dir() {
-            if rust_mentions(&path, basename) {
-                return true;
+            if rust_mentions(&path, basename)? {
+                return Ok(true);
             }
-        } else if kind.is_file()
-            && path.extension().is_some_and(|ext| ext == "rs")
-            && std::fs::read_to_string(&path).is_ok_and(|text| text.contains(basename))
-        {
-            return true;
+        } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+            let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            if text.contains(basename) {
+                return Ok(true);
+            }
         }
     }
-    false
+    Ok(false)
 }
 
-fn is_root_non_code_file(rel: &str, root: &Path) -> bool {
+fn is_root_non_code_file(rel: &str, root: &Path) -> Result<bool, String> {
     const PATTERNS: &[&str] = &[
         "docs/*", "doc/*", ".github/ISSUE_TEMPLATE/*", ".github/PULL_REQUEST_TEMPLATE*",
         ".github/FUNDING.yml", ".github/CODEOWNERS", ".github/dependabot.yml", ".github/SECURITY.md",
@@ -474,11 +489,9 @@ fn is_root_non_code_file(rel: &str, root: &Path) -> bool {
         ".gitignore", ".gitattributes", ".editorconfig", ".prettierrc*", ".markdownlint*",
         ".yamllint*", "cliff.toml", "typos.toml",
     ];
-    if PATTERNS.iter().any(|pattern| fnmatch(rel, pattern)) {
-        return true;
-    }
-    [".md", ".markdown", ".rst", ".adoc"].into_iter().any(|ext| rel.ends_with(ext))
-        && !rust_mentions(&root.join("src"), rel.rsplit('/').next().unwrap_or(rel))
+    let documentation = [".md", ".markdown", ".rst", ".adoc"].into_iter().any(|ext| rel.ends_with(ext));
+    Ok((documentation || PATTERNS.iter().any(|pattern| fnmatch(rel, pattern)))
+        && !rust_mentions(&root.join("src"), rel.rsplit('/').next().unwrap_or(rel))?)
 }
 
 /// The shell selector's seven CI output rows, with ordinary affected counts even when full.
@@ -487,7 +500,7 @@ fn ci_output(root: &Path, packages: &[Package], files: &[&str], args: &Args) -> 
     let trigger = files.iter().find_map(|file| ci_trigger(file));
     let mut code = Vec::new();
     for file in files {
-        if owning_package(packages, file).is_some_and(|package| package.dir == ".") && is_root_non_code_file(file, root) {
+        if owning_package(packages, file).is_some_and(|package| package.dir == ".") && is_root_non_code_file(file, root)? {
             continue;
         }
         code.push(*file);
@@ -548,7 +561,10 @@ fn route(packages: &[Package], files: &[&str], args: &Args) -> Result<RoutePlan,
     let mut rust_files = Vec::new();
     let mut dirs = BTreeSet::new();
     for &file in files {
-        if file.ends_with(".rs") && let Some(pkg) = owning_package(packages, file) {
+        if !file.ends_with(".rs") {
+            continue;
+        }
+        if let Some(pkg) = owning_package(packages, file) {
             rust_files.push(file.to_owned());
             if pkg.name != "scripts" || pkg.dir.starts_with("crates/") {
                 dirs.insert(pkg.dir.as_str());
@@ -558,6 +574,12 @@ fn route(packages: &[Package], files: &[&str], args: &Args) -> Result<RoutePlan,
     let mut steps = Vec::new();
     if !dirs.is_empty() {
         let base = if args.base.is_empty() { "HEAD" } else { &args.base };
+        // Make recursively expands command-line variables even when the shell quotes them.
+        if base.starts_with('-') || [base, args.stage1_exe.as_str()].iter().chain(dirs.iter())
+            .any(|value| value.contains(['$', '\r', '\n']))
+        {
+            return Err("unsafe make assignment in base, stage1_exe or package directory".to_owned());
+        }
         let context = if found.changed == ["blaze-bootstrap"] { "blaze-bootstrap" } else { "blaze-cli" };
         let mut argv = Vec::from(["make", "-C", "tools/mblaze", "stage1-check-changes"].map(str::to_owned));
         argv.push(format!("BASE={base}"));
@@ -694,9 +716,8 @@ fn main_with(args: &Args) {
     if args.base.is_empty() && !args.files_stdin && args.force_full.is_empty() {
         fail(SCRIPT, "provide `base`, `files_stdin: true`, or `force_full`");
     }
-    // `Path(root).resolve()`: a root that is not there is found out when it is read.
     let root: PathBuf = std::fs::canonicalize(&args.root)
-        .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(&args.root));
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("workspace {}: {e}", args.root)));
     let packages = workspace(&root).unwrap_or_else(|e| fail(SCRIPT, &e));
     let files = input_files(&root, args).unwrap_or_else(|e| fail(SCRIPT, &e));
     let files: Vec<&str> = files.iter().map(String::as_str).collect();
@@ -712,7 +733,11 @@ fn main_with(args: &Args) {
         print!("{}", ci_output(&root, &packages, &files, args).unwrap_or_else(|e| fail(SCRIPT, &e)));
         return;
     }
-    let found = affected(&packages, &files, args.dependents).unwrap_or_else(|e| fail(SCRIPT, &e));
+    let found = if args.force_full.is_empty() {
+        affected(&packages, &files, args.dependents)
+    } else {
+        affected_with_whole(&packages, &[], args.dependents, &args.force_full)
+    }.unwrap_or_else(|e| fail(SCRIPT, &e));
     match args.print.as_str() {
         "packages" => {
             for name in &found.order {
@@ -1052,8 +1077,9 @@ pub(crate) fn run_cli(args: &[String]) {
     }
 }
 
-#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+pub fn main() {
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| blaze_script::fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}")))).collect();
     run_cli(&args);
 }

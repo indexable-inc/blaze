@@ -653,7 +653,7 @@ pub fn tone_map(x: f32, peak: f32, headroom: f32) -> f32 {
 #[gpu::helper]
 pub fn tone_map_rgb(rgb: Vec3, peak: f32, headroom: f32) -> Vec3 {
     let m = rgb.x.max(rgb.y.max(rgb.z));
-    if !(m > 0.0) {
+    if !(m > 0.0) || !rgb.x.is_finite() || !rgb.y.is_finite() || !rgb.z.is_finite() {
         return vec3(0.0, 0.0, 0.0);
     }
     rgb * (tone_map(m, peak, headroom) / m)
@@ -1283,6 +1283,9 @@ pub struct GlyphV {
 /// em-space sample coordinates and the dilated vertex position cross the shader IR cleanly.
 #[gpu::helper]
 fn slug_dilate_ir(pos: Vec4, tex: Vec2, jac: Vec4, m0: Vec4, m1: Vec4, m3: Vec4, dim: Vec2) -> Vec4 {
+    if !(dot(pos.zw(), pos.zw()) > 0.0) {
+        return vec4(tex.x, tex.y, pos.x, pos.y);
+    }
     let n = normalize(pos.zw());
     let s = dot(m3.xy(), pos.xy()) + m3.w;
     let t = dot(m3.xy(), n);
@@ -1293,7 +1296,11 @@ fn slug_dilate_ir(pos: Vec4, tex: Vec2, jac: Vec4, m0: Vec4, m1: Vec4, m3: Vec4,
     let s2 = s * s;
     let st = s * t;
     let uv = u * u + v * v;
-    let d = pos.zw() * (s2 * (st + uv.sqrt()) / (uv - st * st));
+    let den = uv - st * st;
+    if den == 0.0 || !den.is_finite() {
+        return vec4(tex.x, tex.y, pos.x, pos.y);
+    }
+    let d = pos.zw() * (s2 * (st + uv.sqrt()) / den);
 
     let vp = pos.xy() + d;
     vec4(tex.x + dot(d, jac.xy()), tex.y + dot(d, jac.zw()), vp.x, vp.y)

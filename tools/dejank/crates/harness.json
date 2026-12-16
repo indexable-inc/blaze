@@ -1,0 +1,129 @@
+{
+  "crate": "harness",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3908,
+  "fixed": [
+    {
+      "pr": 3908,
+      "lane": "H54",
+      "severity": "P0",
+      "summary": "Fix Flecs/ECS borrow-aliasing, reflection/migration UB, Mach/VT Send invariants, Metal/audio buffer bounds, and CF/socket safety across harness",
+      "mechanism": "Enforced disjoint component borrow tracking, reentrant callback guards, safe ZST/packed-field/unaligned reflection, initialized bounds-checked migration, Send-safe Mach/VT/ABI boundaries, validated audio/Metal/texture/atlas/glyph buffers, null-checked CFNumber allocations, and race-free socket startup/cleanup.",
+      "files": [
+        "crates/harness/harness-browser/src/host.rs",
+        "crates/harness/harness-browser/src/kernel.rs",
+        "crates/harness/harness-browser/src/ring.rs",
+        "crates/harness/harness-mach/src/codec.rs",
+        "crates/harness/harness-mach/src/lib.rs",
+        "crates/harness/harness-native-api/src/module.rs",
+        "crates/harness/harness-native-flecs-derive/src/lib.rs",
+        "crates/harness/harness-native-flecs/src/engine.rs",
+        "crates/harness/harness-native-flecs/src/entity.rs",
+        "crates/harness/harness-native-flecs/src/lib.rs",
+        "crates/harness/harness-native-flecs/src/migrate.rs",
+        "crates/harness/harness-native-flecs/src/query.rs",
+        "crates/harness/harness-native-flecs/src/reflect.rs",
+        "crates/harness/harness-native-flecs/src/script.rs",
+        "crates/harness/harness-native-flecs/src/system.rs",
+        "crates/harness/harness-native-render/src/gpu.rs",
+        "crates/harness/harness-native-render/src/kip.rs",
+        "crates/harness/harness-native-render/src/media/shader.rs",
+        "crates/harness/harness-native-render/src/text.rs",
+        "crates/harness/harness-native/src/audio.rs",
+        "crates/harness/harness-vt/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 3908,
+      "lane": "H54",
+      "severity": "P1",
+      "summary": "Eliminate UI/layout/scroll/render NaN/overflow panics, quadratic scans, unbounded wire/config/transcript inputs, silent I/O swallowing, and Stage-0/wildcard drift across harness",
+      "mechanism": "Guarded layout, spring, scroll physics, motion, timeline, HDR, vector, and shader math against NaN/Inf/overflow; fixed UTF-8 slicing panics and quadratic scans in UI view/search/markdown/chat/learn; bounded PNG/wire/CBOR/grid/config/queue inputs; propagated daemon/DB/compaction/agent errors; and removed Stage-0 incompatible let-chains, lint allows, and finite-enum wildcards.",
+      "files": [
+        "crates/harness/harness-chat-library/src/source.rs",
+        "crates/harness/harness-chat-library/src/source/parser.rs",
+        "crates/harness/harness-chat/src/group.rs",
+        "crates/harness/harness-chat/src/lib.rs",
+        "crates/harness/harness-ghostty-config/src/config.rs",
+        "crates/harness/harness-ghostty-config/src/driver.rs",
+        "crates/harness/harness-ghostty-config/src/load.rs",
+        "crates/harness/harness-learn/src/course.rs",
+        "crates/harness/harness-learn/src/memory.rs",
+        "crates/harness/harness-learn/src/run.rs",
+        "crates/harness/harness-native-blaze/src/mark.rs",
+        "crates/harness/harness-native-blaze/src/sound/fire.rs",
+        "crates/harness/harness-native-kip/src/anim.rs",
+        "crates/harness/harness-native-kip/src/model.rs",
+        "crates/harness/harness-native-model/src/lib.rs",
+        "crates/harness/harness-native-render/src/hdr.rs",
+        "crates/harness/harness-native-render/src/markdown.rs",
+        "crates/harness/harness-native-render/src/paint.rs",
+        "crates/harness/harness-native-render/src/vector.rs",
+        "crates/harness/harness-native-scroll-physics/src/animator.rs",
+        "crates/harness/harness-native-scroll-physics/src/engine.rs",
+        "crates/harness/harness-native-scroll-physics/src/lib.rs",
+        "crates/harness/harness-native-scroll-physics/src/momentum.rs",
+        "crates/harness/harness-native-shaders/src/harness.rs",
+        "crates/harness/harness-native-ui-draw/src/lib.rs",
+        "crates/harness/harness-native-ui-input/src/lib.rs",
+        "crates/harness/harness-native-ui-layout/src/lib.rs",
+        "crates/harness/harness-native-ui-layout/src/solve.rs",
+        "crates/harness/harness-native-ui-motion-api/src/lib.rs",
+        "crates/harness/harness-native-ui-motion/src/lib.rs",
+        "crates/harness/harness-native-ui-spring-api/src/lib.rs",
+        "crates/harness/harness-native-ui-text-api/src/lib.rs",
+        "crates/harness/harness-native-ui-timeline/src/lib.rs",
+        "crates/harness/harness-native-ui-view/src/field.rs",
+        "crates/harness/harness-native-ui-view/src/lib.rs",
+        "crates/harness/harness-native-ui-view/src/menu.rs",
+        "crates/harness/harness-native-ui-view/src/search.rs",
+        "crates/harness/harness-native-ui-view/src/table.rs",
+        "crates/harness/harness-native/src/frame_io.rs",
+        "crates/harness/harness-native/src/link.rs",
+        "crates/harness/harness-proto/src/browser.rs",
+        "crates/harness/harness-proto/src/event.rs",
+        "crates/harness/harness-proto/src/msg.rs",
+        "crates/harness/harness-proto/src/wire.rs",
+        "crates/harness/harness-video/src/encode.rs",
+        "crates/harness/harness-video/src/main.rs",
+        "crates/harness/harness/src/archive.rs",
+        "crates/harness/harness/src/chat/mod.rs",
+        "crates/harness/harness/src/daemon.rs",
+        "crates/harness/harness/src/db.rs",
+        "crates/harness/harness/src/frame_io.rs",
+        "crates/harness/harness/src/messages.rs",
+        "crates/harness/harness/src/profiles.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Switch public queued-message backlog storage in harness-chat from Vec front-shift to VecDeque",
+      "files": [
+        "crates/harness/harness-chat/src/lib.rs"
+      ],
+      "blocked_by": "Public field type change requires coordinated update across downstream harness callers."
+    },
+    {
+      "severity": "P2",
+      "summary": "Add process-wide connection cap on harness-browser socket listener alongside existing per-connection bounds",
+      "files": [
+        "crates/harness/harness-browser/src/kernel.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Wave-2 deep de-jank complete across 74 harness source files in H54 (#3908); subcrate boundaries cleanly separate ECS, UI APIs, renderer, protocol, browser, and daemon."
+  },
+  "conclusions": [
+    "All audited P0/P1 safety, lifetime, FFI, arithmetic, bounded-input, and quadratic-scan issues across crates/harness were fixed by construction in H54 (#3908).",
+    "harness-native-flecs runs over native blaze-ecs rather than C Flecs bindings; component borrow checking, reflection alignment, and migration bounds are now enforced directly.",
+    "Cross-crate follow-up (blaze-cbor): dense valid CBOR arrays can still amplify memory consumption despite input size limits.",
+    "Cross-crate follow-up (hyperion-layout): external layout trait relies on implementors supplying accurate layout metadata."
+  ]
+}

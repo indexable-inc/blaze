@@ -31,7 +31,7 @@ impl<A: Access> QueryTuple for A {
         (id != ResolvedId::Null).then(|| vec![id])
     }
     unsafe fn fetch<'x>(core: &mut WorldCore, entity: EcsEntity) -> Option<A::Out<'x>> {
-        let p = A::ptr(core, entity)?;
+        let p = borrow_component::<A>(core, entity)?;
         // SAFETY: caller ensures borrows end before table mutation.
         Some(unsafe { A::out(p) })
     }
@@ -75,7 +75,7 @@ macro_rules! tuple {
             unsafe fn fetch<'x>(core: &mut WorldCore, entity: EcsEntity) -> Option<Self::Out<'x>> {
                 // SAFETY: distinct components do not alias; caller ensures borrows end before table mutation.
                 Some(($({
-                    let p = $a::ptr(core, entity)?;
+                    let p = borrow_component::<$a>(core, entity)?;
                     unsafe { $a::out(p) }
                 },)+))
             }
@@ -213,14 +213,26 @@ pub struct Query<'a, Q> {
     _q: crate::Marker<'a, Q>,
 }
 
-/// Panic-safe RAII scope that pairs `defer_begin` with `defer_end` on drop.
-pub(crate) struct DeferScope(NonNull<WorldCore>);
+/// Reserve a component for the current defer scope after Access checks conflicts.
+pub(crate) fn borrow_component<A: Access>(core: &mut WorldCore, entity: EcsEntity) -> Option<*mut A::C> {
+    let ptr = A::ptr(core, entity)?;
+    if size_of::<A::C>() != 0 {
+        let tid = core::any::TypeId::of::<A::C>();
+        let key = core.borrow_key(*core.comps_by_type.get(&tid)?, entity);
+        core.active_borrows.push((tid, key, A::MUT));
+    }
+    Some(ptr)
+}
+
+/// Release this callback's borrows before flushing deferred operations, even on unwind.
+pub(crate) struct DeferScope(NonNull<WorldCore>, usize);
 
 impl DeferScope {
     pub(crate) fn enter(core: NonNull<WorldCore>) -> Self {
         // SAFETY: single-threaded world access backed by `UnsafeCell`.
-        unsafe { &mut *core.as_ptr() }.ecs_mut().defer_begin();
-        Self(core)
+        let world = unsafe { &mut *core.as_ptr() };
+        world.ecs_mut().defer_begin();
+        Self(core, world.active_borrows.len())
     }
 }
 
@@ -228,9 +240,12 @@ impl Drop for DeferScope {
     fn drop(&mut self) {
         // SAFETY: single-threaded world access backed by `UnsafeCell`.
         let core_end = unsafe { &mut *self.0.as_ptr() };
+        core_end.active_borrows.truncate(self.1);
         let alloc = core_end.alloc;
         with alloc = alloc {
-            let _ = core_end.ecs_mut().defer_end();
+            if let Err(error) = core_end.ecs_mut().defer_end() {
+                crate::checked::record_error(-1, &format!("defer_end failed: {error}"));
+            }
         }
     }
 }
@@ -246,13 +261,12 @@ impl<'a, Q: QueryTuple> Query<'a, Q> {
         let entities = unsafe { self.core.as_ref() }.query_entities(fetched, &self.filters);
         for e in entities {
             // SAFETY: single-threaded world access.
-            let core_mut = unsafe { &mut *self.core.as_ptr() };
-            if !core_mut.is_alive(e) {
+            if !unsafe { self.core.as_ref() }.is_alive(e) {
                 continue;
             }
             let _defer = Q::BORROWS_STORAGE.then(|| DeferScope::enter(self.core));
             // SAFETY: when `Q::BORROWS_STORAGE`, deferral prevents any table move while borrows live.
-            let fetched_val = unsafe { Q::fetch(core_mut, e) };
+            let fetched_val = unsafe { Q::fetch(&mut *self.core.as_ptr(), e) };
             if let Some(val) = fetched_val {
                 f(EntityView::new(self.core, e), val);
             }

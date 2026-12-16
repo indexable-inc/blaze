@@ -12,9 +12,11 @@ use crate::{ComponentId, EntityView, WorldRef};
 use blaze_ecs::{ComponentId as EcsCompId, EcsError, Entity as EcsEntity, Id as EcsId, OnDeletePolicy, OnInstantiate};
 use blaze_own::{Alloc, take_option};
 use core::any::{Any, TypeId};
+use core::cell::RefCell;
 use core::ptr::NonNull;
 use hyperion_layout::layout::{Layout, Recipe};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 const MAX_OBSERVER_DEPTH: u32 = 32;
 const MAX_ISA_DEPTH: usize = 64;
@@ -60,7 +62,7 @@ pub(crate) struct CompEntry {
     pub(crate) layout_hash: u64,
     pub(crate) host_owned: bool,
     pub(crate) on_instantiate: OnInstantiate,
-    pub(crate) set_default: fn(&mut blaze_ecs::World<'static>, EcsEntity, Alloc<'static>),
+    pub(crate) set_default: fn(&mut blaze_ecs::World<'static>, EcsEntity, Alloc<'static>) -> Result<(), EcsError>,
     pub(crate) clone_to: fn(&mut blaze_ecs::World<'static>, EcsEntity, EcsEntity, Alloc<'static>) -> bool,
     pub(crate) clone_pair_to:
         fn(&mut blaze_ecs::World<'static>, EcsEntity, EcsEntity, EcsEntity, Alloc<'static>) -> bool,
@@ -68,19 +70,17 @@ pub(crate) struct CompEntry {
     pub(crate) set_on_instantiate: fn(&mut blaze_ecs::World<'static>, OnInstantiate, Alloc<'static>),
     pub(crate) mark_sparse: fn(&mut blaze_ecs::World<'static>, Alloc<'static>),
     pub(crate) mark_toggleable: fn(&mut blaze_ecs::World<'static>, Alloc<'static>),
-    pub(crate) get_ptr: fn(&blaze_ecs::World<'static>, EcsEntity) -> *mut u8,
     pub(crate) get_mut_ptr: fn(&mut blaze_ecs::World<'static>, EcsEntity) -> *mut u8,
     pub(crate) ensure_mut_ptr: fn(&mut blaze_ecs::World<'static>, EcsEntity, Alloc<'static>) -> *mut u8,
     pub(crate) get_inherited_ptr: fn(&blaze_ecs::World<'static>, EcsEntity, Alloc<'static>) -> *mut u8,
     pub(crate) has_comp: fn(&blaze_ecs::World<'static>, EcsEntity) -> bool,
 }
 
-fn comp_set_default<T: ComponentId>(ecs: &mut blaze_ecs::World<'static>, e: EcsEntity, alloc: Alloc<'static>) {
+fn comp_set_default<T: ComponentId>(
+    ecs: &mut blaze_ecs::World<'static>, e: EcsEntity, alloc: Alloc<'static>,
+) -> Result<(), EcsError> {
     with alloc = alloc {
-        if ecs.has::<T>(e).unwrap_or(false) {
-            return;
-        }
-        let _ = ecs.set::<T>(e, T::default());
+        ecs.set::<T>(e, T::default())
     }
 }
 
@@ -92,10 +92,13 @@ fn comp_clone_to<T: ComponentId>(
 ) -> bool {
     let val = match ecs.get::<T>(src) {
         Ok(Some(v)) => v.clone(),
-        _ => return false,
+        Ok(None) | Err(_) => return false,
     };
     with alloc = alloc {
-        let _ = ecs.set::<T>(dst, val);
+        if let Err(e) = ecs.set::<T>(dst, val) {
+            record_error(-1, &format!("{e}"));
+            return false;
+        }
     }
     true
 }
@@ -109,10 +112,13 @@ fn comp_clone_pair_to<T: ComponentId>(
 ) -> bool {
     let val = match ecs.get_pair::<T>(src, target) {
         Ok(Some(v)) => v.clone(),
-        _ => return false,
+        Ok(None) | Err(_) => return false,
     };
     with alloc = alloc {
-        let _ = ecs.set_pair::<T>(dst, target, val);
+        if let Err(e) = ecs.set_pair::<T>(dst, target, val) {
+            record_error(-1, &format!("{e}"));
+            return false;
+        }
     }
     true
 }
@@ -150,17 +156,10 @@ fn comp_mark_toggleable<T: ComponentId>(ecs: &mut blaze_ecs::World<'static>, all
     }
 }
 
-fn comp_get_ptr<T: ComponentId>(ecs: &blaze_ecs::World<'static>, e: EcsEntity) -> *mut u8 {
-    match ecs.get::<T>(e) {
-        Ok(Some(v)) => core::ptr::from_ref(v).cast_mut().cast(),
-        _ => core::ptr::null_mut(),
-    }
-}
-
 fn comp_get_mut_ptr<T: ComponentId>(ecs: &mut blaze_ecs::World<'static>, e: EcsEntity) -> *mut u8 {
     match ecs.get_mut::<T>(e) {
         Ok(Some(v)) => core::ptr::from_mut(v).cast(),
-        _ => core::ptr::null_mut(),
+        Ok(None) | Err(_) => core::ptr::null_mut(),
     }
 }
 
@@ -169,9 +168,22 @@ fn comp_ensure_mut_ptr<T: ComponentId>(
     e: EcsEntity,
     alloc: Alloc<'static>,
 ) -> *mut u8 {
-    if !ecs.has::<T>(e).unwrap_or(false) {
-        with alloc = alloc {
-            let _ = ecs.set::<T>(e, T::default());
+    match ecs.has::<T>(e) {
+        Ok(true) => {}
+        // A queued default cannot be patched now. Do not leave it behind
+        // after reporting a failed reflection write.
+        Ok(false) if ecs.is_deferred() => return core::ptr::null_mut(),
+        Ok(false) => {
+            with alloc = alloc {
+                if let Err(error) = ecs.set::<T>(e, T::default()) {
+                    record_error(-1, &format!("{error}"));
+                    return core::ptr::null_mut();
+                }
+            }
+        }
+        Err(error) => {
+            record_error(-1, &format!("{error}"));
+            return core::ptr::null_mut();
         }
     }
     comp_get_mut_ptr::<T>(ecs, e)
@@ -185,7 +197,7 @@ fn comp_get_inherited_ptr<T: ComponentId>(
     with alloc = alloc {
         match ecs.get_inherited::<T>(e) {
             Ok(Some(v)) => core::ptr::from_ref(v).cast_mut().cast(),
-            _ => core::ptr::null_mut(),
+            Ok(None) | Err(_) => core::ptr::null_mut(),
         }
     }
 }
@@ -223,7 +235,7 @@ pub(crate) struct SystemEntry {
     pub(crate) entity: EcsEntity,
     pub(crate) phase: Phase,
     pub(crate) manual: bool,
-    pub(crate) runner: Box<dyn FnMut(NonNull<WorldCore>, f32)>,
+    pub(crate) runner: Rc<RefCell<Box<dyn FnMut(NonNull<WorldCore>, f32)>>>,
 }
 
 /// Registered observer entry fired synchronously on `OnAdd` / `OnSet` / `OnRemove`.
@@ -231,7 +243,7 @@ pub(crate) struct ObserverEntry {
     pub(crate) entity: EcsEntity,
     pub(crate) events: Vec<Event>,
     pub(crate) trigger_ids: Vec<ResolvedId>,
-    pub(crate) runner: Box<dyn FnMut(NonNull<WorldCore>, EcsEntity, Event, Option<EcsEntity>)>,
+    pub(crate) runner: Rc<RefCell<Box<dyn FnMut(NonNull<WorldCore>, EcsEntity, Event, Option<EcsEntity>)>>>,
 }
 
 /// Heap-pinned ECS world state behind [`crate::World`] and [`WorldRef`].
@@ -262,6 +274,7 @@ pub(crate) struct WorldCore {
     pub(crate) systems: Vec<SystemEntry>,
     pub(crate) observers: Vec<ObserverEntry>,
     pub(crate) observer_depth: u32,
+    pub(crate) active_borrows: Vec<(TypeId, EcsEntity, bool)>,
 }
 
 impl Drop for WorldCore {
@@ -307,6 +320,7 @@ impl WorldCore {
             systems: Vec::new(),
             observers: Vec::new(),
             observer_depth: 0,
+            active_borrows: Vec::new(),
         };
         let module_tag = core.ensure_named_path("flecs::core::Module");
         core.module_tag = module_tag;
@@ -565,7 +579,6 @@ impl WorldCore {
             set_on_instantiate: comp_set_on_instantiate::<T>,
             mark_sparse: comp_mark_sparse::<T>,
             mark_toggleable: comp_mark_toggleable::<T>,
-            get_ptr: comp_get_ptr::<T>,
             get_mut_ptr: comp_get_mut_ptr::<T>,
             ensure_mut_ptr: comp_ensure_mut_ptr::<T>,
             get_inherited_ptr: comp_get_inherited_ptr::<T>,
@@ -586,7 +599,9 @@ impl WorldCore {
         if crate::host::is_host() {
             return Some(self.register_comp::<T>());
         }
-        self.comps_by_name.get(T::NAME).copied()
+        // An erased getter returns a pointer to the registered Rust type. A
+        // matching component name alone cannot justify casting it to T.
+        self.comps_by_name.get(T::NAME).copied().filter(|&idx| self.comps[idx].type_id == tid)
     }
 
     pub(crate) fn resolve_entity_id(&self, e: EcsEntity) -> ResolvedId {
@@ -617,7 +632,10 @@ impl WorldCore {
             let had = core_mut.ecs().has::<T>(entity).unwrap_or(false);
             let alloc = core_mut.alloc;
             with alloc = alloc {
-                let _ = core_mut.ecs_mut().set::<T>(entity, value);
+                if let Err(e) = core_mut.ecs_mut().set::<T>(entity, value) {
+                    record_error(-1, &format!("{e}"));
+                    return;
+                }
             }
             (idx, cid, comp_entity, had)
         };
@@ -647,8 +665,14 @@ impl WorldCore {
         let rel_entity = core_mut.comps[idx].entity;
         let alloc = core_mut.alloc;
         with alloc = alloc {
-            let _ = core_mut.ecs_mut().set_pair::<T>(entity, target, value);
-            let _ = core_mut.ecs_mut().add_pair(entity, rel_entity, target);
+            if let Err(e) = core_mut.ecs_mut().set_pair::<T>(entity, target, value) {
+                record_error(-1, &format!("{e}"));
+                return;
+            }
+            if let Err(e) = core_mut.ecs_mut().add_pair(entity, rel_entity, target) {
+                record_error(-1, &format!("{e}"));
+                return;
+            }
         }
         let list = core_mut.data_pairs.entry(entity).or_default();
         if !list.contains(&(idx, target)) {
@@ -656,12 +680,12 @@ impl WorldCore {
         }
     }
 
-    pub(crate) fn get_component_pair<T: ComponentId>(&self, entity: EcsEntity, target: EcsEntity) -> Option<T> {
+    pub(crate) fn get_component_pair<T: ComponentId>(&self, entity: EcsEntity, target: EcsEntity) -> Option<&T> {
         if !self.is_alive(entity) || !self.is_alive(target) {
             return None;
         }
         if let Ok(Some(v)) = self.ecs().get_pair::<T>(entity, target) {
-            return Some(v.clone());
+            return Some(v);
         }
         // Walk IsA prefab ancestors if not owned directly.
         let mut queue = Vec::new();
@@ -675,7 +699,7 @@ impl WorldCore {
             head += 1;
             if cur != entity {
                 if let Ok(Some(v)) = self.ecs().get_pair::<T>(cur, target) {
-                    return Some(v.clone());
+                    return Some(v);
                 }
             }
             let targets = self.targets_of(cur, is_a);
@@ -692,7 +716,7 @@ impl WorldCore {
         match id {
             ResolvedId::Null => {}
             ResolvedId::Component { cid, entity: comp_entity } => {
-                let (had, ok) = {
+                let had = {
                     // SAFETY: single-threaded world access.
                     let core_mut = unsafe { &mut *ptr.as_ptr() };
                     if !core_mut.is_alive(entity) {
@@ -706,11 +730,14 @@ impl WorldCore {
                     if !had {
                         let set_default = core_mut.comps[idx].set_default;
                         let alloc = core_mut.alloc;
-                        set_default(core_mut.ecs_mut(), entity, alloc);
+                        if let Err(e) = set_default(core_mut.ecs_mut(), entity, alloc) {
+                            record_error(-1, &format!("{e}"));
+                            return;
+                        }
                     }
-                    (had, true)
+                    had
                 };
-                if ok && !had {
+                if !had {
                     let resolved = ResolvedId::Component { cid, entity: comp_entity };
                     Self::apply_with_rules(ptr, entity, resolved);
                     Self::fire_observers(ptr, entity, Event::OnAdd, resolved, None);
@@ -898,6 +925,10 @@ impl WorldCore {
                 let (cid, comp_entity, copied) = {
                     // SAFETY: single-threaded world access.
                     let core_mut = unsafe { &mut *ptr.as_ptr() };
+                    if !core_mut.can_borrow(idx, src, false) {
+                        record_error(-1, "cannot copy a mutably borrowed prefab component");
+                        return;
+                    }
                     let clone_to = core_mut.comps[idx].clone_to;
                     let cid = core_mut.comps[idx].cid;
                     let comp_entity = core_mut.comps[idx].entity;
@@ -1164,7 +1195,7 @@ impl WorldCore {
                     }
                 }
             }
-            _ => {}
+            ResolvedId::Null | ResolvedId::Entity(_) | ResolvedId::Pair(_, _) => {}
         }
         let mut queue = Vec::new();
         let mut visited = HashSet::new();
@@ -1228,12 +1259,11 @@ impl WorldCore {
             if !core.is_alive(entity) {
                 return;
             }
-            let mut list = Vec::new();
+            let mut list = HashSet::new();
             let mut stack = vec![entity];
             while let Some(e) = stack.pop() {
-                list.push(e);
-                for ch in core.children_of(e) {
-                    stack.push(ch);
+                if list.insert(e) {
+                    stack.extend(core.children_of(e));
                 }
             }
             list
@@ -1241,8 +1271,17 @@ impl WorldCore {
         // Clean up scoped names, template state, and systems/observers for all deleted entities.
         // SAFETY: single-threaded world access.
         let core_mut = unsafe { &mut *ptr.as_ptr() };
-        for &e in &subtree {
-            let parent = core_mut.parent_of(e).unwrap_or(EcsEntity::NULL);
+        let parents: Vec<_> = subtree.iter()
+            .map(|&e| (e, core_mut.parent_of(e).unwrap_or(EcsEntity::NULL)))
+            .collect();
+        let alloc = core_mut.alloc;
+        with alloc = alloc {
+            if let Err(error) = core_mut.ecs_mut().despawn(entity) {
+                record_error(-1, &format!("despawn failed: {error}"));
+                return;
+            }
+        }
+        for (e, parent) in parents {
             if let Some(name) = core_mut.names.remove(&e) {
                 if core_mut.children_by_name.get(&(parent, name.clone())).copied() == Some(e) {
                     core_mut.children_by_name.remove(&(parent, name));
@@ -1250,14 +1289,10 @@ impl WorldCore {
             }
             core_mut.data_pairs.remove(&e);
             core_mut.templates.remove(&e);
-            core_mut.template_instances.retain(|&(ent, _), _| ent != e);
-            core_mut.systems.retain(|s| s.entity != e);
-            core_mut.observers.retain(|o| o.entity != e);
         }
-        let alloc = core_mut.alloc;
-        with alloc = alloc {
-            let _ = core_mut.ecs_mut().despawn(entity);
-        }
+        core_mut.template_instances.retain(|&(ent, tmpl), _| !subtree.contains(&ent) && !subtree.contains(&tmpl));
+        core_mut.systems.retain(|s| !subtree.contains(&s.entity));
+        core_mut.observers.retain(|o| !subtree.contains(&o.entity));
     }
 
     pub(crate) fn matches_filter(&self, entity: EcsEntity, term: FilterTerm) -> bool {
@@ -1350,22 +1385,14 @@ impl WorldCore {
     }
 
     pub(crate) fn run_system(ptr: NonNull<WorldCore>, sys_ent: EcsEntity, dt: f32) {
-        // Temporarily take the system's runner out so it can re-entrantly read/write WorldCore safely.
-        let mut runner = {
-            // SAFETY: single-threaded world access.
-            let core_mut = unsafe { &mut *ptr.as_ptr() };
-            let Some(pos) = core_mut.systems.iter().position(|s| s.entity == sys_ent) else {
-                return;
-            };
-            let placeholder: Box<dyn FnMut(NonNull<WorldCore>, f32)> = Box::new(|_, _| {});
-            core::mem::replace(&mut core_mut.systems[pos].runner, placeholder)
-        };
-        runner(ptr, dt);
-        // Restore runner if the system entity was not deleted during execution.
-        // SAFETY: single-threaded world access.
-        let core_mut = unsafe { &mut *ptr.as_ptr() };
-        if let Some(pos) = core_mut.systems.iter().position(|s| s.entity == sys_ent) {
-            core_mut.systems[pos].runner = runner;
+        // SAFETY: clone the handle before a callback can delete or replace its entry.
+        let runner = unsafe { ptr.as_ref() }.systems.iter()
+            .find(|s| s.entity == sys_ent).map(|s| Rc::clone(&s.runner));
+        if let Some(handle) = runner {
+            // A recursive invocation of the running system is a no-op.
+            if let Ok(mut run) = handle.try_borrow_mut() {
+                run(ptr, dt);
+            }
         }
     }
 
@@ -1398,26 +1425,24 @@ impl WorldCore {
             core_mut.observer_depth += 1;
             list
         };
-        for obs_ent in matching_obs {
-            let mut runner = {
-                // SAFETY: single-threaded world access.
-                let core_mut = unsafe { &mut *ptr.as_ptr() };
-                let Some(pos) = core_mut.observers.iter().position(|o| o.entity == obs_ent) else {
-                    continue;
-                };
-                let placeholder: Box<dyn FnMut(NonNull<WorldCore>, EcsEntity, Event, Option<EcsEntity>)> =
-                    Box::new(|_, _, _, _| {});
-                core::mem::replace(&mut core_mut.observers[pos].runner, placeholder)
-            };
-            runner(ptr, entity, event, pair_target);
-            // SAFETY: single-threaded world access.
-            let core_mut = unsafe { &mut *ptr.as_ptr() };
-            if let Some(pos) = core_mut.observers.iter().position(|o| o.entity == obs_ent) {
-                core_mut.observers[pos].runner = runner;
+        struct Depth(NonNull<WorldCore>);
+        impl Drop for Depth {
+            fn drop(&mut self) {
+                // SAFETY: callback borrows have ended, including during unwind.
+                unsafe { &mut *self.0.as_ptr() }.observer_depth -= 1;
             }
         }
-        // SAFETY: single-threaded world access.
-        unsafe { &mut *ptr.as_ptr() }.observer_depth -= 1;
+        let _depth = Depth(ptr);
+        for obs_ent in matching_obs {
+            // SAFETY: release the world borrow before invoking the observer.
+            let runner = unsafe { ptr.as_ref() }.observers.iter()
+                .find(|o| o.entity == obs_ent).map(|o| Rc::clone(&o.runner));
+            if let Some(handle) = runner {
+                if let Ok(mut run) = handle.try_borrow_mut() {
+                    run(ptr, entity, event, pair_target);
+                }
+            }
+        }
     }
 
     fn trigger_matches(pattern: ResolvedId, changed: ResolvedId, wc: EcsEntity) -> bool {
@@ -1429,7 +1454,9 @@ impl WorldCore {
             (ResolvedId::Pair(pr, pt), ResolvedId::Pair(cr, ct)) => {
                 (pr == wc || pr == cr) && (pt == wc || pt == ct)
             }
-            _ => false,
+            (ResolvedId::Null, _) | (_, ResolvedId::Null)
+            | (ResolvedId::Pair(_, _), ResolvedId::Entity(_) | ResolvedId::Component { .. })
+            | (ResolvedId::Entity(_) | ResolvedId::Component { .. }, ResolvedId::Pair(_, _)) => false,
         }
     }
 
@@ -1453,18 +1480,28 @@ impl WorldCore {
     }
 
     pub(crate) fn notify_var_changed(ptr: NonNull<WorldCore>, name: &str) {
-        let mut listeners = {
+        struct Listeners<'a> {
+            ptr: NonNull<WorldCore>,
+            name: &'a str,
+            callbacks: Vec<Box<dyn FnMut(WorldRef<'_>)>>,
+        }
+        impl Drop for Listeners<'_> {
+            fn drop(&mut self) {
+                // SAFETY: callback borrows have ended, including during unwind.
+                let core = unsafe { &mut *self.ptr.as_ptr() };
+                core.var_listeners.entry(self.name.to_owned()).or_default().append(&mut self.callbacks);
+            }
+        }
+        let callbacks = {
             // SAFETY: single-threaded world access.
             let core_mut = unsafe { &mut *ptr.as_ptr() };
             core_mut.var_listeners.remove(name).unwrap_or_default()
         };
+        let mut listeners = Listeners { ptr, name, callbacks };
         let w = WorldRef::from_non_null(ptr);
-        for cb in &mut listeners {
+        for cb in &mut listeners.callbacks {
             cb(w);
         }
-        // SAFETY: single-threaded world access.
-        let core_mut = unsafe { &mut *ptr.as_ptr() };
-        core_mut.var_listeners.entry(name.to_owned()).or_default().extend(listeners);
     }
 
     pub(crate) fn define_template(

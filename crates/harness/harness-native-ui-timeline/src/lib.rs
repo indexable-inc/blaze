@@ -53,7 +53,7 @@ pub enum Refused {
     NoData,
     /// Reflection could not reach the member.
     NoMember,
-    /// The member is not a number.
+    /// The member is not numeric or the animation value is not finite.
     NotANumber,
 }
 
@@ -71,13 +71,13 @@ impl Show for CueError<'_> {
         match self.refused {
             Refused::NoNode => _ = out.str("no Node above it to animate (a Cue is a child of the node it moves)"),
             Refused::NotDotted => _ = out.str("member ").debug(member).str(" is not `Component.member`"),
-            Refused::NegativeDur { dur } => _ = out.str("dur ").float(dur).str(" is negative"),
+            Refused::NegativeDur { dur } => _ = out.str("dur ").float(dur).str(" is negative or non-finite"),
             Refused::NulInName => _ = out.str(member).str(": a NUL in the component's name"),
             Refused::NulInPath => _ = out.str(member).str(": a NUL in the member's path"),
             Refused::NoComponent => _ = out.str(member).str(": no component by that name"),
             Refused::NoData => _ = out.str(member).str(": not a component with data"),
             Refused::NoMember => _ = out.str(member).str(": no such member (reflection could not reach it)"),
-            Refused::NotANumber => _ = out.str(member).str(": not a number"),
+            Refused::NotANumber => _ = out.str(member).str(": not a number or non-finite animation value"),
         }
     }
 }
@@ -128,6 +128,10 @@ pub fn apply<'a>(world: WorldRef<'_>, time: f32, alloc: Alloc<'a>) -> Result<(),
             errors.push(refused(Refused::NegativeDur { dur: c.dur }));
             return;
         }
+        if !time.is_finite() || !c.at.is_finite() || !c.from.is_finite() || !c.to.is_finite() {
+            errors.push(refused(Refused::NotANumber));
+            return;
+        }
         // clone: the component's value (its member a flecs string), out of the query's borrow.
         found.push(Found { cue: *e.id(), node: *node.id(), dot, c: c.clone() });
     });
@@ -144,7 +148,10 @@ pub fn apply<'a>(world: WorldRef<'_>, time: f32, alloc: Alloc<'a>) -> Result<(),
         let value = match cues.iter().rev().find(|f| f.c.at <= time) {
             Some(f) => {
                 let k = if f.c.dur <= 0.0 { 1.0 } else { f.c.ease.at((time - f.c.at) / f.c.dur) };
-                f.c.from + (f.c.to - f.c.from) * k
+                // Opposite finite endpoints can overflow an f32 subtraction.
+                // Weight both endpoints so k == 1 lands exactly on the target.
+                let k = f64::from(k);
+                (f64::from(f.c.from) * (1.0 - k) + f64::from(f.c.to) * k) as f32
             }
             None => first.c.from,
         };
@@ -163,6 +170,9 @@ pub fn apply<'a>(world: WorldRef<'_>, time: f32, alloc: Alloc<'a>) -> Result<(),
 
 /// Write `value` into member `path` of `component` on `node` via pure-Blaze recipe reflection.
 fn set(world: WorldRef<'_>, node: u64, component: &str, path: &str, value: f32) -> Result<(), Refused> {
+    if !value.is_finite() {
+        return Err(Refused::NotANumber);
+    }
     world.set_numeric_member(node, component, path, value).map_err(|e| match e {
         MemberError::NulInName => Refused::NulInName,
         MemberError::NulInPath => Refused::NulInPath,

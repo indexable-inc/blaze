@@ -166,7 +166,7 @@ fn tokens(text: &str) -> Vec<(usize, Tok<'_>)> {
                     match bytes.get(open) {
                         Some(b'"') => (Some(Tok::Str(inner(text, open + 1, end, hashes))), end),
                         Some(b'\'') => (None, end),
-                        _ => (Some(Tok::Word(&text[open..end])), end),
+                        Some(_) | None => (Some(Tok::Word(&text[open..end])), end),
                     }
                 }
             }
@@ -266,13 +266,13 @@ pub(super) fn producer_uses(text: &str) -> Vec<(usize, ProducerUse)> {
                 while matches!(tok(end), Some(Tok::Word(_) | Tok::Punct(b':'))) {
                     end += 1;
                 }
-                if let (Some(Tok::Word(last)), Some(Tok::Punct(b',' | b')'))) = (tok(end - 1), tok(end))
-                    && constant_cased(last)
-                {
-                    domains.insert(last);
+                if let (Some(Tok::Word(last)), Some(Tok::Punct(b',' | b')'))) = (tok(end - 1), tok(end)) {
+                    if constant_cased(last) {
+                        domains.insert(last);
+                    }
                 }
             }
-            _ => {}
+            Some(Tok::Punct(_)) | None => {}
         }
     }
     // The string constants: `const|static [mut] NAME: <type> = "<text>"`.

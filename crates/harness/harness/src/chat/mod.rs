@@ -226,7 +226,7 @@ pub fn backfill_titles(a: H) {
         let Ok(l) = log::read(&bytes, a) else { continue };
         let first = l.records.iter().find_map(|r| match &r.event {
             Ok(Event { body: Body::User { text, .. }, .. }) => Some(harness_chat::title_of(text, a)),
-            _ => None,
+            Ok(_) | Err(_) => None,
         });
         if let Some(t) = first.filter(|t| !t.is_empty()) {
             crate::db::set_meta(&oid, "title", &value!(in a; t.as_str()), a);
@@ -272,7 +272,7 @@ fn migrate_one(oid: &str, a: H) -> err::Result<()> {
     crate::db::drop_stream(oid, "messages");
     match std::fs::remove_file(dir.join("messages")) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => eprintln!("{oid}: removing its old messages file: {e}"),
-        _ => {}
+        Ok(()) | Err(_) => {}
     }
     Ok(())
 }
@@ -329,8 +329,19 @@ impl Store {
     }
 
     /// Append one event to the log and fold it: its frame.
-    fn append(&mut self, oid: &str, ev: &Event) -> Arc<[u8]> {
-        let frame: Arc<[u8]> = Arc::from(ev.frame(self.a).as_slice());
+    fn append(&mut self, oid: &str, ev: &mut Event) -> Arc<[u8]> {
+        use harness_proto::frame::{MAX_FRAME, T_EVENT, frame};
+        let payload = proto::encode(ev, self.a);
+        // A completed block can span many input lines. Record the same error in the
+        // transcript, the durable log and the live stream when it cannot fit.
+        let frame: Arc<[u8]> = if payload.len() > MAX_FRAME {
+            let why = format!("chat event of {} bytes exceeds the {MAX_FRAME}-byte frame limit", payload.len());
+            eprintln!("{oid} chat: {why}");
+            ev.body = error(&why, self.a);
+            Arc::from(ev.frame(self.a).as_slice())
+        } else {
+            Arc::from(frame(T_EVENT, &payload, self.a).as_slice())
+        };
         if let Err(e) = self.log.write_all(&frame) {
             eprintln!("{oid} chat: {e}");
         }
@@ -401,7 +412,7 @@ impl Chat {
             let text = format!(
                 "the last {len} bytes of this chat's log (from byte {at}) were a torn frame, likely a crash mid-append; cut off"
             );
-            store.append(oid, &Event { ts: now_ms(), body: error(&text, a) });
+            store.append(oid, &mut Event { ts: now_ms(), body: error(&text, a) });
         }
         let busy = AtomicBool::new(store.transcript.busy);
         Ok(Self { oid: oid.to_owned(), store: Mutex::new(store), busy, a })
@@ -521,10 +532,10 @@ impl Chat {
         }
         let (evs, replies, agent) = {
             let mut st = self.store.lock();
-            if let Some(raw) = st.raw.as_mut()
-                && let Err(e) = raw.write_all(format!("{line}\n").as_bytes())
-            {
-                eprintln!("{} raw: {e}", self.oid);
+            if let Some(raw) = st.raw.as_mut() {
+                if let Err(e) = raw.write_all(format!("{line}\n").as_bytes()) {
+                    eprintln!("{} raw: {e}", self.oid);
+                }
             }
             let evs = st.adapter.events(line, self.a);
             (evs, st.adapter.replies(), st.adapter.agent())
@@ -562,11 +573,11 @@ impl Chat {
     /// Record one event: stamped, its frame appended to the log, folded into the chat's state, and the same frame sent
     /// to the attached clients. Whether the busy state, title or context summary changed (what `list` says of it).
     pub fn record(&self, body: Body, tx: &broadcast::Sender<Ev>) -> bool {
-        let ev = Event { ts: now_ms(), body };
+        let mut ev = Event { ts: now_ms(), body };
         let mut st = self.store.lock();
         let title = st.transcript.title.is_empty();
+        let frame = st.append(&self.oid, &mut ev);
         let context_changed = matches!(&ev.body, Body::Context(_));
-        let frame = st.append(&self.oid, &ev);
         let retitled = title && !st.transcript.title.is_empty();
         let busy = st.transcript.busy;
         // Sent under the lock, so a reattach's history and its live events neither miss nor double one.
@@ -645,7 +656,17 @@ pub fn text_of(ev: &Event, a: H) -> String {
             let what = if stop == "end_turn" { String::new() } else { format!("{stop} \u{00B7} ") };
             format!("({what}{secs:.1}s)\n")
         }
-        _ => String::new(),
+        Body::Session { .. }
+        | Body::Models { .. }
+        | Body::Choice { .. }
+        | Body::Context(_)
+        | Body::Plan { .. }
+        | Body::Busy { .. }
+        | Body::BlockStart { .. }
+        | Body::Delta { .. }
+        | Body::ToolStart { .. }
+        | Body::ToolDelta { .. }
+        | Body::ToolDetail(_) => String::new(),
     }
 }
 
@@ -822,7 +843,8 @@ mod tests {
             let expected = live.context.as_ref().map(|c| (c.used, c.window));
             assert_eq!(summary.map(|c| (c.used, c.window)), expected);
             let latest_context_ts = log::read(&log, h()).unwrap().records.iter().filter_map(|r| match &r.event {
-                Ok(Event { ts, body: Body::Context(_), .. }) => Some(*ts), _ => None,
+                Ok(Event { ts, body: Body::Context(_), .. }) => Some(*ts),
+                Ok(_) | Err(_) => None,
             }).last();
             assert_eq!(summary.map(|c| c.updated_ms), latest_context_ts, "freshness is the recorded event time, not restore time");
             let (again, _) = chat.history_and_subscribe(&tx);
