@@ -1,8 +1,8 @@
 {
   "crate": "blaze-env",
-  "status": "dirty",
-  "wave": 3,
-  "last_pr": 3955,
+  "status": "clean",
+  "wave": 4,
+  "last_pr": 3971,
   "fixed": [
     {
       "pr": 3914,
@@ -32,27 +32,30 @@
         "crates/blaze-env/src/lock.rs",
         "crates/blaze-env/src/tests.rs"
       ]
-    }
-  ],
-  "open": [
+    },
     {
+      "pr": 3971,
+      "lane": "H122",
       "severity": "P2",
-      "summary": "Split dsl.rs into models, lexer/parser, and evaluator; external blaze-tool-env still synthesizes artifact receipts/attestations",
+      "summary": "Decompose dsl.rs into cohesive submodules and reconcile external blaze-tool-env provenance closure (#3948)",
+      "mechanism": "Split crates/blaze-env/src/dsl.rs (1,877 lines) into dsl/mod.rs, dsl/models.rs, dsl/digest.rs, dsl/parse.rs, and dsl/eval.rs (133-528 lines each) while preserving 100% of public and pub(crate) APIs, #![no_std], #![forbid(unsafe_code)], and Stage-0 compatibility; verified crates/blaze-tool-env (#3924, #3948) closed the synthetic artifact attestation seam.",
       "files": [
-        "crates/blaze-env/src/dsl.rs"
-      ],
-      "blocked_by": "External provenance wiring in blaze-tool-env and follow-up dsl.rs split"
+        "crates/blaze-env/src/dsl/mod.rs",
+        "crates/blaze-env/src/dsl/models.rs",
+        "crates/blaze-env/src/dsl/digest.rs",
+        "crates/blaze-env/src/dsl/parse.rs",
+        "crates/blaze-env/src/dsl/eval.rs"
+      ]
     }
   ],
+  "open": [],
   "placement": {
-    "optimal": false,
-    "split_candidates": [
-      "dsl.rs into configuration models, lexer/parser, and evaluator"
-    ],
-    "notes": "Live sans-IO #![no_std] environment crate consumed by blaze-tool-env and blaze-cli."
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Live sans-IO #![no_std] environment crate consumed by blaze-tool-env and blaze-cli; dsl.rs decomposed into cohesive submodules in H122 (#3971)."
   },
   "conclusions": [
-    "All 9 source files audited and cleared of in-crate P0/P1 defects; #![no_std] and #![forbid(unsafe_code)] preserved and Stage-0 incompatibilities removed (#3914).",
-    "End-to-end release attestation remains blocked outside blaze-env in blaze-tool-env."
+    "All source files audited and cleared of in-crate P0/P1 defects; #![no_std] and #![forbid(unsafe_code)] preserved and Stage-0 incompatibilities removed (#3914, #3955, #3971).",
+    "External blaze-tool-env provenance seam closed in #3924 and #3948 (blaze-tool-env.json is clean); dsl.rs split into models/digest/parse/eval submodules (#3971)."
   ]
 }

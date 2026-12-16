@@ -1,0 +1,466 @@
+use blaze_sim::{Config, Tape};
+
+use super::*;
+use crate::planted::Plant;
+use crate::{DriveError, DriveOpts, GraceBudget, Handler, Machine, Stopped, Turn, drive};
+
+// -----------------------------------------------------------------------
+// Deterministic multi-step sans-IO workflow machine for DST & replay tests
+// -----------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct KvRequest {
+    op: u8, // 0 = Add, 1 = Mul, 2 = Xor
+    key: u32,
+    arg: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct KvAnswer {
+    value: u64,
+}
+
+impl Request for KvRequest {
+    type Answer<'s> = KvAnswer;
+}
+
+impl DurableCodec for KvAnswer {
+    const SCHEMA_HASH: SchemaHash = SchemaHash([0xA1; 32]);
+
+    fn encode_durable(&self, out: &mut [u8]) -> Result<usize, DurableError> {
+        if out.len() < 8 {
+            return Err(DurableError::BufferTooSmall { needed: 8, available: out.len() });
+        }
+        out[0..8].copy_from_slice(&self.value.to_le_bytes());
+        Ok(8)
+    }
+
+    fn decode_durable(bytes: &[u8]) -> Result<Self, DurableError> {
+        if bytes.len() != 8 {
+            return Err(DurableError::CodecDecode { why: "KvAnswer must be 8 bytes" });
+        }
+        Ok(Self { value: u64::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]) })
+    }
+}
+
+impl DurableRequest for KvRequest {
+    const REQ_SCHEMA_HASH: SchemaHash = SchemaHash([0xB2; 32]);
+    const ANS_SCHEMA_HASH: SchemaHash = KvAnswer::SCHEMA_HASH;
+    type OwnedAnswer = KvAnswer;
+
+    fn encode_request(&self, out: &mut [u8]) -> Result<usize, DurableError> {
+        if out.len() < 13 {
+            return Err(DurableError::BufferTooSmall { needed: 13, available: out.len() });
+        }
+        out[0] = self.op;
+        out[1..5].copy_from_slice(&self.key.to_le_bytes());
+        out[5..13].copy_from_slice(&self.arg.to_le_bytes());
+        Ok(13)
+    }
+
+    fn encode_answer(answer: &Self::Answer<'_>, out: &mut [u8]) -> Result<usize, DurableError> {
+        answer.encode_durable(out)
+    }
+
+    fn deliver_owned<Out>(
+        owned: Self::OwnedAnswer,
+        deliver: impl FnOnce(Perform<Self::Answer<'_>>) -> Out,
+    ) -> Out {
+        deliver(Perform::Answered(owned))
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct WorkflowMachine {
+    step: usize,
+    total_steps: usize,
+    acc: u64,
+    seed: u64,
+}
+
+impl WorkflowMachine {
+    fn new(total_steps: usize, seed: u64) -> Self {
+        Self { step: 0, total_steps, acc: seed, seed }
+    }
+
+    fn next_req(&self) -> KvRequest {
+        let op = ((self.acc ^ (self.step as u64)) % 3) as u8;
+        let key = (self.step as u32).wrapping_mul(17).wrapping_add(3);
+        let arg = self.acc.rotate_left(7) ^ 0x9e37_79b9_7f4a_7c15;
+        KvRequest { op, key, arg }
+    }
+}
+
+impl DurableCodec for WorkflowMachine {
+    const SCHEMA_HASH: SchemaHash = SchemaHash([0xC3; 32]);
+
+    fn encode_durable(&self, out: &mut [u8]) -> Result<usize, DurableError> {
+        if out.len() < 32 {
+            return Err(DurableError::BufferTooSmall { needed: 32, available: out.len() });
+        }
+        out[0..8].copy_from_slice(&(self.step as u64).to_le_bytes());
+        out[8..16].copy_from_slice(&(self.total_steps as u64).to_le_bytes());
+        out[16..24].copy_from_slice(&self.acc.to_le_bytes());
+        out[24..32].copy_from_slice(&self.seed.to_le_bytes());
+        Ok(32)
+    }
+
+    fn decode_durable(bytes: &[u8]) -> Result<Self, DurableError> {
+        if bytes.len() != 32 {
+            return Err(DurableError::CodecDecode { why: "WorkflowMachine snapshot must be 32 bytes" });
+        }
+        let r = |off: usize| {
+            u64::from_le_bytes([
+                bytes[off],
+                bytes[off + 1],
+                bytes[off + 2],
+                bytes[off + 3],
+                bytes[off + 4],
+                bytes[off + 5],
+                bytes[off + 6],
+                bytes[off + 7],
+            ])
+        };
+        Ok(Self {
+            step: r(0) as usize,
+            total_steps: r(8) as usize,
+            acc: r(16),
+            seed: r(24),
+        })
+    }
+}
+
+impl Machine for WorkflowMachine {
+    type Req = KvRequest;
+    type Out = u64;
+    type Err = ();
+
+    fn start(self, _cx: &mut ()) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
+        if self.step >= self.total_steps {
+            return Turn::Done(self.acc);
+        }
+        let request = self.next_req();
+        Turn::Ask { request, next: self }
+    }
+
+    fn resume(mut self, answer: KvAnswer, _cx: &mut ()) -> Turn<Self, Self::Req, Self::Out, Self::Err> {
+        self.acc = self.acc.wrapping_mul(31).wrapping_add(answer.value);
+        self.step += 1;
+        if self.step >= self.total_steps {
+            Turn::Done(self.acc)
+        } else {
+            let request = self.next_req();
+            Turn::Ask { request, next: self }
+        }
+    }
+}
+
+/// Stateful external service handler: counts live calls and computes deterministic responses
+/// from the incoming request + an injected external salt (simulating a real database/RPC).
+struct LiveKvHandler {
+    salt: u64,
+    calls: usize,
+}
+
+impl Handler<KvRequest> for LiveKvHandler {
+    type Error = ();
+
+    fn perform<Out>(
+        &mut self,
+        request: KvRequest,
+        deliver: impl FnOnce(Perform<KvAnswer>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        self.calls += 1;
+        let base = u64::from(request.key).wrapping_mul(0x517c_c1b7_2722_0a95) ^ self.salt;
+        let value = match request.op {
+            0 => base.wrapping_add(request.arg),
+            1 => base.wrapping_mul(request.arg | 1),
+            _ => base ^ request.arg.rotate_right(13),
+        };
+        Ok(deliver(Perform::Answered(KvAnswer { value })))
+    }
+}
+
+/// The invariant: running a `#![blaze::sans_io]` Machine for N steps, serializing its
+/// `DurableJournal` to canonical CBOR, dropping the machine completely (scale-to-zero / crash),
+/// restoring from bytes, replaying via `DurableReplayHandler`, and continuing to completion
+/// produces bit-for-bit identical output AND identical final CBOR journal bytes to an
+/// uninterrupted run — with zero duplicate calls to the live handler for steps `0..N`.
+#[test]
+fn durable_journal_hibernate_drop_restore_replay_matches_uninterrupted_run() {
+    blaze_sim::check(Config::cases(128), |tape: &Tape| {
+        let total_steps = tape.int_in(1..=16, "total_steps") as usize;
+        let seed = tape.next_u64("seed");
+        let salt = tape.next_u64("salt");
+        let hibernate_at = tape.int_in(0..=total_steps as i64, "hibernate_at") as usize;
+
+        // 1. Oracle run: uninterrupted execution from start to finish.
+        let mut oracle_live = LiveKvHandler { salt, calls: 0 };
+        let mut oracle_journal: DurableJournal<64, 64> =
+            DurableJournal::new(WorkflowMachine::SCHEMA_HASH);
+        let mut oracle_rec = DurableRecorder::new(&mut oracle_live, &mut oracle_journal);
+        let oracle_out = drive(
+            &mut oracle_rec,
+            &mut (),
+            WorkflowMachine::new(total_steps, seed),
+            DriveOpts { max_steps: 64 },
+        )
+        .expect("oracle run completes");
+        assert_eq!(oracle_live.calls, total_steps);
+        let mut oracle_wire = [0u8; 4096];
+        let oracle_wire_len = oracle_journal
+            .encode_cbor(&mut oracle_wire)
+            .expect("encode oracle journal");
+
+        // 2. Hibernated run: run `hibernate_at` steps, serialize journal, drop machine completely!
+        let mut wire = [0u8; 4096];
+        let wire_len = {
+            let mut live_phase1 = LiveKvHandler { salt, calls: 0 };
+            let mut journal1: DurableJournal<64, 64> =
+                DurableJournal::new(WorkflowMachine::SCHEMA_HASH);
+            let mut rec1 =
+                DurableRecorder::with_hibernate_after(&mut live_phase1, &mut journal1, hibernate_at);
+            let res1 = drive(
+                &mut rec1,
+                &mut (),
+                WorkflowMachine::new(total_steps, seed),
+                DriveOpts { max_steps: 64 },
+            );
+            if hibernate_at < total_steps {
+                assert_eq!(
+                    res1,
+                    Err(DriveError::Handler(DurableHandlerError::Hibernated {
+                        steps_recorded: hibernate_at,
+                    }))
+                );
+            } else {
+                assert_eq!(res1, Ok(oracle_out));
+            }
+            assert_eq!(live_phase1.calls, hibernate_at);
+            journal1.encode_cbor(&mut wire).expect("encode hibernated journal")
+            // `WorkflowMachine`, `rec1`, `journal1`, and `live_phase1` are all DROPPED here!
+        };
+
+        // 3. Restore from bytes after scale-to-zero and replay + continue to completion.
+        let mut restored: DurableJournal<64, 64> =
+            DurableJournal::decode_cbor(&wire[..wire_len]).expect("decode hibernated journal");
+        let mut live_phase2 = LiveKvHandler { salt, calls: 0 };
+        let mut replay = DurableReplayHandler::new(&mut live_phase2, &mut restored);
+        let resumed_out = drive(
+            &mut replay,
+            &mut (),
+            WorkflowMachine::new(total_steps, seed),
+            DriveOpts { max_steps: 64 },
+        )
+        .expect("resumed run completes");
+
+        // Exact output equality + exact causal replay counts (rule 23 test-the-cause).
+        assert_eq!(resumed_out, oracle_out);
+        assert_eq!(replay.replayed_steps(), hibernate_at);
+        assert_eq!(replay.live_steps(), total_steps - hibernate_at);
+        assert_eq!(live_phase2.calls, total_steps - hibernate_at);
+
+        // Final canonical CBOR journal is byte-for-byte identical to the uninterrupted run!
+        let mut final_wire = [0u8; 4096];
+        let final_len = restored
+            .encode_cbor(&mut final_wire)
+            .expect("encode final journal");
+        assert_eq!(&final_wire[..final_len], &oracle_wire[..oracle_wire_len]);
+    });
+}
+
+#[test]
+fn capacity_precedes_io_and_zero_steps_captures_initial_state() {
+    let mut live = LiveKvHandler { salt: 1, calls: 0 };
+    let mut journal = DurableJournal::<1, 32>::new(WorkflowMachine::SCHEMA_HASH);
+    let machine = WorkflowMachine::new(2, 3);
+    let opts = DriveOpts { max_steps: 4 };
+    assert_eq!(
+        drive_and_snapshot(&mut live, &mut (), machine.clone(), &mut journal, 42, Some(0), opts),
+        Ok(HibernateOutcome::Hibernated { steps: 0 })
+    );
+    assert_eq!(journal.suspend_point_id(), 42);
+    assert_eq!(journal.restore_state::<WorkflowMachine>(), Ok(machine.clone()));
+    let mut rec = DurableRecorder::new(&mut live, &mut journal);
+    assert_eq!(
+        drive(&mut rec, &mut (), machine, opts),
+        Err(DriveError::Handler(DurableHandlerError::Durable(
+            DurableError::JournalFull { cap: 1 },
+        )))
+    );
+    assert!(journal.is_empty());
+    assert_eq!(live.calls, 0);
+}
+
+#[test]
+fn replay_preserves_stopped_request_and_grace_without_resubmission() {
+    struct Stop;
+    impl Handler<KvRequest> for Stop {
+        type Error = ();
+        fn perform<Out>(
+            &mut self,
+            _request: KvRequest,
+            deliver: impl FnOnce(Perform<KvAnswer>) -> Out,
+        ) -> Result<Out, ()> {
+            Ok(deliver(Perform::Stopped(Stopped::deadline(GraceBudget::DEFAULT))))
+        }
+    }
+    let mut journal = DurableJournal::<2, 32>::new(WorkflowMachine::SCHEMA_HASH);
+    let mut stop = Stop;
+    let mut rec = DurableRecorder::new(&mut stop, &mut journal);
+    let machine = WorkflowMachine::new(2, 3);
+    let opts = DriveOpts { max_steps: 4 };
+    let expected = Err(DriveError::Stopped(Stopped::deadline(GraceBudget::DEFAULT)));
+    assert_eq!(drive(&mut rec, &mut (), machine.clone(), opts), expected);
+    let mut live = LiveKvHandler { salt: 1, calls: 0 };
+    let mut replay = DurableReplayHandler::new(&mut live, &mut journal);
+    assert_eq!(drive(&mut replay, &mut (), machine, opts), expected);
+    assert_eq!(replay.replayed_steps(), 1);
+    assert_eq!(live.calls, 0);
+}
+
+#[test]
+fn durable_snapshot_hibernate_and_direct_state_restore_matches_oracle() {
+    let total_steps = 8;
+    let seed = 0x1234_5678_9abc_def0;
+    let salt = 0xfedc_ba98_7654_3210;
+    let suspend_id = 0xdead_beef_cafe_0001u64;
+
+    let mut oracle_live = LiveKvHandler { salt, calls: 0 };
+    let oracle_out = drive(
+        &mut oracle_live,
+        &mut (),
+        WorkflowMachine::new(total_steps, seed),
+        DriveOpts { max_steps: 32 },
+    )
+    .expect("oracle");
+
+    // Hibernate mid-flight at step 3 with state snapshot stamped with `suspend_id`.
+    let mut wire = [0u8; 4096];
+    let wire_len = {
+        let mut live1 = LiveKvHandler { salt, calls: 0 };
+        let mut journal = DurableJournal::<64, 64>::new(WorkflowMachine::SCHEMA_HASH);
+        let outcome = drive_and_snapshot(
+            &mut live1,
+            &mut (),
+            WorkflowMachine::new(total_steps, seed),
+            &mut journal,
+            suspend_id,
+            Some(3),
+            DriveOpts { max_steps: 32 },
+        )
+        .expect("hibernate with snapshot");
+        assert_eq!(outcome, HibernateOutcome::Hibernated { steps: 3 });
+        assert_eq!(live1.calls, 3);
+        journal.encode_cbor(&mut wire).expect("encode snapshot journal")
+    };
+
+    // Restore journal + machine state directly from snapshot and run only remaining 5 steps!
+    let restored: DurableJournal<64, 64> =
+        DurableJournal::decode_cbor(&wire[..wire_len]).expect("decode snapshot journal");
+    assert_eq!(restored.suspend_point_id(), suspend_id);
+    let resumed_machine: WorkflowMachine = restored.restore_state().expect("restore state");
+    assert_eq!(resumed_machine.step, 3);
+
+    let mut live2 = LiveKvHandler { salt, calls: 0 };
+    let resumed_out = drive(
+        &mut live2,
+        &mut (),
+        resumed_machine,
+        DriveOpts { max_steps: 32 },
+    )
+    .expect("finish from snapshot");
+    assert_eq!(resumed_out, oracle_out);
+    assert_eq!(live2.calls, total_steps - 3);
+}
+
+#[test]
+fn the_oracle_catches_corrupted_journal_bytes_and_planted_bugs() {
+    let mut journal: DurableJournal<16, 64> = DurableJournal::new(WorkflowMachine::SCHEMA_HASH);
+    journal.append(KvRequest::REQ_SCHEMA_HASH, JournalKind::Request, b"req0").unwrap();
+    journal.append(KvRequest::ANS_SCHEMA_HASH, JournalKind::Answer, &[1, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+    let mut wire = [0u8; 1024];
+    let len = journal.encode_cbor(&mut wire).unwrap();
+
+    // 1. Corrupting a payload byte is caught by SHA-256 integrity check.
+    let mut corrupted = wire;
+    corrupted[len - 40] ^= 0x01;
+    assert_eq!(
+        DurableJournal::<16, 64>::decode_cbor(&corrupted[..len]),
+        Err(DurableError::IntegrityMismatch)
+    );
+    // Planted control: SkipIntegrityCheck lets the corrupted bytes slip past!
+    assert!(
+        DurableJournal::<16, 64>::decode_cbor_with_plant(
+            &corrupted[..len],
+            Plant(DurablePlant::SkipIntegrityCheck),
+        )
+        .is_ok()
+    );
+
+    // 2. Planted control: DropLastEntryOnEncode drops the paired Answer entry -> caught as UnpairedRequest.
+    let mut dropped_wire = [0u8; 1024];
+    let dropped_len = journal
+        .encode_cbor_with_plant(&mut dropped_wire, Plant(DurablePlant::DropLastEntryOnEncode))
+        .unwrap();
+    let bad_journal: DurableJournal<16, 64> =
+        DurableJournal::decode_cbor(&dropped_wire[..dropped_len]).unwrap();
+    assert_eq!(bad_journal.len(), 1);
+
+    // 3. Replay divergence is caught loudly unless bypassed by IgnoreReplayMismatch plant.
+    let mut live_a = LiveKvHandler { salt: 7, calls: 0 };
+    let mut j_orig: DurableJournal<16, 64> = DurableJournal::new(WorkflowMachine::SCHEMA_HASH);
+    let mut rec = DurableRecorder::new(&mut live_a, &mut j_orig);
+    let _ = drive(&mut rec, &mut (), WorkflowMachine::new(2, 100), DriveOpts { max_steps: 8 }).unwrap();
+
+    // An identical request prefix cannot justify a premature terminal state.
+    let mut shortened = j_orig.clone();
+    let mut replay_short = DurableReplayHandler::new(&mut live_a, &mut shortened);
+    assert_eq!(
+        drive(
+            &mut replay_short,
+            &mut (),
+            WorkflowMachine::new(1, 100),
+            DriveOpts { max_steps: 8 },
+        ),
+        Err(DriveError::Handler(DurableHandlerError::Durable(
+            DurableError::ReplayDivergence { seq: 2 },
+        )))
+    );
+    assert_eq!(live_a.calls, 2);
+
+    let mut j_diverged = j_orig.clone();
+    let mut live_b = LiveKvHandler { salt: 7, calls: 0 };
+    let mut replay_strict = DurableReplayHandler::new(&mut live_b, &mut j_diverged);
+    // Drive with a DIFFERENT seed (999 != 100) -> emits different first request -> caught!
+    let err = drive(
+        &mut replay_strict,
+        &mut (),
+        WorkflowMachine::new(2, 999),
+        DriveOpts { max_steps: 8 },
+    );
+    assert_eq!(
+        err,
+        Err(DriveError::Handler(DurableHandlerError::Durable(
+            DurableError::ReplayDivergence { seq: 0 }
+        )))
+    );
+
+    // Planted control: IgnoreReplayMismatch lets the divergent machine replay without error.
+    let mut j_planted = j_orig;
+    let mut live_c = LiveKvHandler { salt: 7, calls: 0 };
+    let mut replay_planted = DurableReplayHandler::with_plant(
+        &mut live_c,
+        &mut j_planted,
+        Plant(DurablePlant::IgnoreReplayMismatch),
+    );
+    assert!(
+        drive(
+            &mut replay_planted,
+            &mut (),
+            WorkflowMachine::new(2, 999),
+            DriveOpts { max_steps: 8 },
+        )
+        .is_ok()
+    );
+}

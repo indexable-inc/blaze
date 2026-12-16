@@ -312,6 +312,7 @@ pub fn which(name: &str) -> Option<PathBuf> {
 
 const X_OK: i32 = 1;
 
+// SAFETY: POSIX declares access as int access(const char *, int), with 32-bit int here.
 unsafe extern "C" {
     fn access(path: *const std::ffi::c_char, mode: i32) -> i32;
 }

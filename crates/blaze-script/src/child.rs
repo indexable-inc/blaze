@@ -58,6 +58,7 @@ const SIGKILL: i32 = 9;
 const ESRCH: i32 = 3;
 const ECHILD: i32 = 10;
 
+// SAFETY: macOS and Linux use 32-bit pid_t and int. Rusage mirrors the C layout above.
 unsafe extern "C" {
     fn wait4(pid: i32, status: *mut i32, options: i32, rusage: *mut Rusage) -> i32;
     fn kill(pid: i32, signal: i32) -> i32;
