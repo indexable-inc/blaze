@@ -13476,7 +13476,8 @@ fn unwind_pairs(pairs: &[(u8, u8)], saved: u32) -> (u8, u32) {
     (selected, regs)
 }
 
-fn emit_unwind_pairs(func: &mut MFunc<'_>, frame: &blaze_code::unwind::Frame, saved_below_fp: u32, restore: bool) {
+fn emit_unwind_pairs(func: &mut MFunc<'_>, layout: FrameLayout, restore: bool) {
+    let Some(frame) = layout.unwind_frame else { return };
     let fp = MReg::p(PReg::FP);
     let lr = MReg::p(PReg::LR);
     // Windows save_regp_x and save_fregp_x require ascending pairs. Set FP
@@ -13484,7 +13485,7 @@ fn emit_unwind_pairs(func: &mut MFunc<'_>, frame: &blaze_code::unwind::Frame, sa
     // allocation. Incoming stack arguments stay at FP + 16 on every OS.
     let windows = func.os == Os::Windows;
     let set_fp = MOp::AddImm {
-        dst: fp, rn: MReg::SP, imm12: if windows { u16_of(saved_below_fp).unwrap_or(0) } else { 0 },
+        dst: fp, rn: MReg::SP, imm12: if windows { layout.saved_below_fp() } else { 0 },
         shift12: false, wide: true, sets_flags: false,
     };
     if !restore {
@@ -13631,7 +13632,9 @@ pub(super) fn insert_prologue_epilogue<'a>(
         let (x_pairs, x_regs) = unwind_pairs(&a64_abi::UNWIND_X_PAIRS, saved_gpr_mask);
         let (d_pairs, d_regs) = unwind_pairs(
             &a64_abi::UNWIND_D_PAIRS,
-            if preserve_all_cold { 0 } else { saved_fp_mask },
+            // Windows unwind needs the nonvolatile D halves in canonical slots
+            // even when a cold function also saves the full Q registers.
+            if preserve_all_cold && !windows { 0 } else { saved_fp_mask },
         );
         let mut canonical_saved_gpr_mask = fp_lr_bits | x_regs;
         let local_bytes = if preserve_all_cold {
@@ -14807,6 +14810,7 @@ mod tests {
     #[test]
     fn windows_arm64_uses_separate_fp_and_integer_registers_and_even_pairs() {
         use super::{AbiLoc, AbiWalk, MemSize};
+        use blaze_lir::func::{ParamKind, ParamRec};
 
         let isa = crate::Isa { arch: Arch::Arm64, lse: false, os: crate::Os::Windows };
         let machine = crate::opt::portable_machine(isa);
@@ -14814,15 +14818,19 @@ mod tests {
         assert_eq!(machine.features, 0);
         assert_eq!(super::to_pass_os(machine.os), isa.os);
         let mut walk = AbiWalk::new(machine.os, false);
-        assert!(matches!(walk.next_arg(Ty::I64), Some(AbiLoc::Gpr(0))));
-        assert!(matches!(walk.next_arg(Ty::F64), Some(AbiLoc::Fp(0))));
-        assert!(matches!(walk.next_arg(Ty::I128), Some(AbiLoc::GprPair(2, 3))));
+        let mut next = |ty: Ty| {
+            let param = ParamRec { ty: ty.0, kind: ParamKind::Value as u8, ..ParamRec::default() };
+            walk.next_param(&param, &[]).expect("Windows value parameter").loc()
+        };
+        assert_eq!(next(Ty::I64), AbiLoc::Gpr(0));
+        assert_eq!(next(Ty::F64), AbiLoc::Fp(0));
+        assert_eq!(next(Ty::I128), AbiLoc::GprPair(2, 3));
         for expected in 4..8 {
-            assert!(matches!(walk.next_arg(Ty::I64), Some(AbiLoc::Gpr(r)) if r == expected));
+            assert_eq!(next(Ty::I64), AbiLoc::Gpr(expected));
         }
-        assert!(matches!(walk.next_arg(Ty::I8), Some(AbiLoc::Stack { off: 0, size: MemSize::X64 })));
-        assert!(matches!(walk.next_arg(Ty::I16), Some(AbiLoc::Stack { off: 8, size: MemSize::X64 })));
-        assert!(matches!(walk.next_arg(Ty::F32), Some(AbiLoc::Fp(1))));
+        assert_eq!(next(Ty::I8), AbiLoc::Stack { off: 0, size: MemSize::X64 });
+        assert_eq!(next(Ty::I16), AbiLoc::Stack { off: 8, size: MemSize::X64 });
+        assert_eq!(next(Ty::F32), AbiLoc::Fp(1));
     }
 
     #[test]
@@ -14849,7 +14857,9 @@ mod tests {
         let frame = super::insert_prologue_epilogue(
             &mut f, &ra, 0, 16, false, false, false, false, 0, 0, &[], alloc,
         ).expect("Windows leaf frame");
-        assert_eq!(frame.unwind_frame, Some(blaze_code::unwind::Frame { x_pairs: 0x11, d_pairs: 8 }));
+        assert_eq!(frame.layout.unwind_frame, Some(blaze_code::unwind::Frame { x_pairs: 0x11, d_pairs: 8 }));
+        assert_eq!(frame.layout.below_fp.bytes(), 80);
+        assert_eq!(frame.layout.stack_drop.bytes(), 96);
         // The PE unwinder decodes the final instructions. Exercise the
         // post-RA pairing and scheduling passes that run after frame layout.
         let machine = Machine { arch: Arch::Arm64, os: Os::Windows, features: 0 };

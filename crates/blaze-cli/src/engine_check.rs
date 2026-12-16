@@ -4941,7 +4941,7 @@ fn check_and_open<R>(
         let mut local_store = None;
         let reused_store = shared_store.unwrap_or(&mut local_store);
         let (require_graph, check_scope, lints, picked, mut selected_packages, defer_all_packages) = match mode {
-            OpenMode::Start { quiet_when_clean, scope: StartScope::Bin(sel) | StartScope::Export(sel) } => {
+            OpenMode::Start { quiet_when_clean, scope: StartScope::Bin(sel) | StartScope::Export(sel) | StartScope::RunExport(sel) } => {
                 shown.quiet_when_clean = quiet_when_clean;
                 let raw_select = crate::run_package::Select { member, ..sel };
                 let (select, _) = expand_select(cx, root, raw_select, frame, heap.alloc())?;
@@ -4958,7 +4958,7 @@ fn check_and_open<R>(
                     None => crate::run_package::pick(cx, root, select, frame)?,
                 };
                 phases.mark_cx(cx, "package selected", frame);
-                let export = matches!(mode, OpenMode::Start { scope: StartScope::Export(_), .. });
+                let export = matches!(mode, OpenMode::Start { scope: StartScope::Export(_) | StartScope::RunExport(_), .. });
                 let (scope, lints) = program_check(picked, export, flags);
                 (true, scope, lints, Some(picked), None, false)
             }
@@ -5060,7 +5060,7 @@ fn check_and_open<R>(
             }
         };
         let starting = matches!(mode, OpenMode::Start { .. });
-        let program = matches!(mode, OpenMode::Start { scope: StartScope::Bin(_) | StartScope::Export(_), .. });
+        let program = picked.is_some();
         let skip_lints = lints == CheckLints::Skip;
         let command_probes = crate::scripts::SharedCommandProbes::new();
         #[cfg(test)]
