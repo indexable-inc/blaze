@@ -1,6 +1,6 @@
 //! Typed planted-bug seam for `blaze-sim` capability-sandbox oracle controls (Rule 53).
 //!
-//! Shipped entry points pass [`CapPlant::None`] (or call the non-planted wrappers).
+//! Only this crate's unit tests can activate a plant, even through public planted entry points.
 //! Simulation controls activate individual [`CapPlant`] variants to prove the oracle catches every
 //! security-critical bug class.
 
@@ -26,3 +26,11 @@ pub enum CapPlant {
 }
 
 impl Plants for CapPlant {}
+
+impl CapPlant {
+    /// A production caller must never weaken a check that mints a grant or verified manifest.
+    #[inline]
+    pub(crate) fn active(self, bug: Self) -> bool {
+        cfg!(test) && self == bug
+    }
+}

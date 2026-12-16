@@ -1,0 +1,67 @@
+{
+  "crate": "blaze-cap",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3945,
+  "fixed": [
+    {
+      "pr": 3919,
+      "lane": "H42",
+      "severity": "P0",
+      "summary": "Keep existing grants and default dependency limits within the root policy.",
+      "mechanism": "Intersect every registered grant with the narrowed root in a guarded replacement table. Publish only after all allocations and intersections succeed. Clamp default limits on initial construction and replacement.",
+      "files": ["crates/blaze-cap/src/attenuate.rs"]
+    },
+    {
+      "pr": 3919,
+      "lane": "H42",
+      "severity": "P0",
+      "summary": "Preserve policy decisions across input validation, network address representations and manifest round trips.",
+      "mechanism": "Validate path, executable, environment and network rules at insertion and export. Reject empty path prefixes, root executables, ambiguous IP spellings, malformed CIDRs and noncanonical manifest rules. Apply network denials to IPv4-mapped endpoints and detect embedded credential markers. Require unique, strictly sorted manifest sections with their declared counts.",
+      "files": [
+        "crates/blaze-cap/src/policy.rs",
+        "crates/blaze-cap/src/manifest.rs",
+        "crates/blaze-cap/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3919,
+      "lane": "H42",
+      "severity": "P1",
+      "summary": "Carry policy restrictions through Seatbelt and Landlock synthesis.",
+      "mechanism": "Reject invalid exports, format IPv6, suffix domains and ports precisely, and extend sensitive path and metadata denials. Handle all Landlock v4 filesystem rights, exclude denied executables, report masking and host filtering requirements, and delegate whole network directions with port ranges.",
+      "files": ["crates/blaze-cap/src/os_profile.rs"]
+    },
+    {
+      "pr": 3945,
+      "lane": "H85",
+      "severity": "P1",
+      "summary": "Scope the leak-checked allocator under a fresh brand.",
+      "mechanism": "Pass the higher-ranked callback directly to BrandedAlloc::scope and assert that the counting allocator is empty after the scope returns.",
+      "files": ["crates/blaze-cap/src/tests.rs"]
+    },
+    {
+      "pr": 3945,
+      "lane": "H85",
+      "severity": "P0",
+      "summary": "Prevent simulation controls from weakening production grant and manifest proofs.",
+      "mechanism": "Gate all four fault selections on the crate's test configuration. Public planted calls retain ordinary attenuation, path boundaries, metadata checks and trailer verification in production.",
+      "files": [
+        "crates/blaze-cap/src/plant.rs",
+        "crates/blaze-cap/src/attenuate.rs",
+        "crates/blaze-cap/src/policy.rs",
+        "crates/blaze-cap/src/manifest.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Policy evaluation, grant attenuation, canonical manifests and OS profile synthesis share one no_std rule model. Allocation and brand generation belong to blaze-own."
+  },
+  "conclusions": [
+    "blaze-cap and blaze-keyed have no direct dependency. The capability decoder verifies the digest of its canonical payload independently of keyed memo records.",
+    "Static review found no remaining BrandedAlloc::new call in blaze-cap. Existing negative controls exercise all four planted faults under cfg(test)."
+  ]
+}

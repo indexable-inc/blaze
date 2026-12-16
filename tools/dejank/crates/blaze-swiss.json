@@ -1,0 +1,35 @@
+{
+  "crate": "blaze-swiss",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3945,
+  "fixed": [
+    {
+      "pr": 3919,
+      "lane": "H42",
+      "severity": "P0",
+      "summary": "Prevent shared spin guards from exposing a non-Sync value to multiple threads.",
+      "mechanism": "SpinGuard carries PhantomData<&mut T> on both acquisition paths. Sharing the guard now requires T: Sync while moving it requires T: Send. Trait assertions cover Cell and plain integers.",
+      "files": ["crates/blaze-swiss/src/sync.rs"]
+    },
+    {
+      "pr": 3919,
+      "lane": "H42",
+      "severity": "P1",
+      "summary": "Terminate misses on full and tombstone-only tables without overwriting a live append-only tag.",
+      "mechanism": "Bound lookup and vacancy search to one traversal. Lookup reports absence on exhaustion. Insertion requires a real empty slot and fails explicitly if none exists. Regression cases include a live 0x80 tag after wraparound.",
+      "files": ["crates/blaze-swiss/src/lib.rs"]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "The no_std probe and index layer serves blaze-ids directly and intern through blaze-mem. The shared control word stays independent of each caller's value storage."
+  },
+  "conclusions": [
+    "H85 traced the seven-slot append-only arena and six-slot Index. Both copy full slots during growth, including tag 0x80. Only deleting tables reserve that tag through live_tag.",
+    "Index grows at three quarters occupancy, caps insertions during growth at seven eighths and rechecks the log under the writer lock. Dropping an unpublished growth clears the growth flag.",
+    "Static review found no remaining P0 or P1 issue in this pair."
+  ]
+}

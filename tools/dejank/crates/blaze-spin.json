@@ -1,0 +1,26 @@
+{
+  "crate": "blaze-spin",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3945,
+  "fixed": [
+    {
+      "pr": 3919,
+      "lane": "H42",
+      "severity": "P1",
+      "summary": "Avoid duplicate yield implementations on WebAssembly targets with platform APIs.",
+      "mechanism": "Select the WebAssembly no-op only outside Unix, Windows and the model checker. Cover the transition from pause to yield and the persistent stop signal at the park boundary.",
+      "files": ["crates/blaze-spin/src/lib.rs"]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Shared backoff stays below blaze-queue and blaze-lock. The callers own their predicates, memory ordering and parking decisions."
+  },
+  "conclusions": [
+    "H85 static review found bounded shifts and saturating relax rounds. Pause stops before yielding. SpinWait::until checks readiness first, uses the model scheduler under blaze_check and excludes the native macOS sleep path under mblaze.",
+    "The queue acquires publication in its predicates. A spin hint or yield provides no synchronization or fairness guarantee. No further P0 or P1 defect was confirmed."
+  ]
+}

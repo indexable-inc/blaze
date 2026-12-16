@@ -297,7 +297,7 @@ impl<'id> CapabilityPolicy<'id> {
         alloc: &BrandedAlloc<'id, A>,
         plant: CapPlant,
     ) -> Result<Self, CapError> {
-        if plant == CapPlant::AttenuateUnionInsteadOfIntersection {
+        if plant.active(CapPlant::AttenuateUnionInsteadOfIntersection) {
             return self.attenuate_planted_union(requested, alloc);
         }
 

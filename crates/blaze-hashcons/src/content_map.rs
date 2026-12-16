@@ -144,7 +144,8 @@ impl<V: fmt::Debug, A: Allocator> fmt::Debug for ContentMap<V, A> {
         for it in self.held.iter() {
             held.push(it);
         }
-        held.sort_by_key(|it| it.0);
+        // IDs are unique, so an in-place sort gives a total order without global scratch.
+        held.sort_unstable_by_key(|it| it.0);
         f.debug_map().entries(held).finish()
     }
 }
@@ -227,6 +228,22 @@ mod tests {
                 assert_eq!(held, expected, "seed {seed}");
             }
         }
+    }
+
+    #[test]
+    fn debug_orders_entries_by_content_id() {
+        let counted = Counting::new(TestHeap);
+        let mut map = ContentMap::new_in(&counted);
+        let mut ordered = std::collections::BTreeMap::new();
+        for n in (0..=255u8).rev() {
+            let id = map.insert(Half(n, 0));
+            assert!(ordered.insert(id, Half(n, 0)).is_none());
+        }
+        let before = counted.allocations();
+        assert_eq!(std::format!("{map:?}"), std::format!("{ordered:?}"));
+        assert_eq!(counted.allocations() - before, 1);
+        drop(map);
+        assert!(counted.check().is_ok());
     }
 
     /// The trust rule: a value under an id that is not its content's is refused and nothing is

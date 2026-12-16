@@ -578,7 +578,7 @@ fn matches_validated_path(canonical_path: &str, canonical_prefix: &str, plant: C
     if canonical_prefix.is_empty() {
         return false;
     }
-    if plant == CapPlant::FsPrefixWithoutSegmentBoundary {
+    if plant.active(CapPlant::FsPrefixWithoutSegmentBoundary) {
         return canonical_path.starts_with(canonical_prefix);
     }
     if canonical_prefix == "/" {
@@ -1558,7 +1558,7 @@ impl<'id> CapabilityPolicy<'id> {
         let canonical = FixedHost::from_host(raw_host).map_err(|_| NetDenyCause::InvalidHost)?;
         let host = canonical.as_str();
         if self.enforce_builtin_denies
-            && plant != CapPlant::SkipMetadataIpDeny
+            && !plant.active(CapPlant::SkipMetadataIpDeny)
             && is_cloud_metadata_host(host)
         {
             return Err(NetDenyCause::CloudMetadataIp);

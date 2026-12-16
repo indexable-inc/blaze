@@ -1,0 +1,50 @@
+{
+  "crate": "blaze-sort",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3945,
+  "fixed": [
+    {
+      "pr": 3919,
+      "lane": "H42",
+      "severity": "P1",
+      "summary": "Preserve high-order bytes of wrapped wide keys and handle arbitrarily wide suffixes.",
+      "mechanism": "Delegate image, byte and whole-key comparison to the projected RadixKey. Discard displaced high bits before multiplying the suffix width by eight.",
+      "files": ["crates/blaze-sort/src/key.rs", "crates/blaze-sort/src/tests.rs"]
+    },
+    {
+      "pr": 3919,
+      "lane": "H42",
+      "severity": "P1",
+      "summary": "Preserve the input permutation if an image lookup panics.",
+      "mechanism": "Locate insertion points before moving values, swap in place during MSD partitioning and guard the last complete LSD pass for both word and byte scatters. Copy wide keys directly from source slots.",
+      "files": ["crates/blaze-sort/src/radix.rs", "crates/blaze-sort/src/tests.rs"]
+    },
+    {
+      "pr": 3919,
+      "lane": "H42",
+      "severity": "P2",
+      "summary": "Honor singleton key evaluation and avoid scratch for ordered wide inputs.",
+      "mechanism": "Call the projection once on a singleton and detect ascending and descending wide runs before requesting scratch. Document stable pair sorting and the aligned gather buffer. Size the allocation regression at the actual LSD threshold under Miri.",
+      "files": ["crates/blaze-sort/src/sort.rs", "crates/blaze-sort/src/tests.rs"]
+    },
+    {
+      "pr": 3919,
+      "lane": "H42",
+      "severity": "P3",
+      "summary": "Make the internal feature lint and optional-value oracle explicit.",
+      "mechanism": "Use a reasoned lint expectation and enumerate both mismatched Option cases.",
+      "files": ["crates/blaze-sort/src/lib.rs", "crates/blaze-sort/src/tests.rs"]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "The no_std sorting, searching and comparison APIs share RadixKey and explicit blaze-own allocation. blaze-std exposes them alongside the worker-based blaze-radix APIs."
+  },
+  "conclusions": [
+    "H85 static review found that signed images and lexicographic tuple significance agree with blaze-radix signed_32, signed_64 and pack helpers. Float images preserve total_cmp order including signed zeros and NaN payloads.",
+    "The 256-bucket passes preserve equal-key order. Pair capacity is checked before allocation and the gather reuses scratch only when both size and alignment fit. Allocation failure precedes ownership transfer."
+  ]
+}

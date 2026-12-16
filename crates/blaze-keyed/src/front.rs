@@ -165,6 +165,15 @@ fn row(facts: &[Fact], id: &ContentId) -> Option<ContentId> {
     facts.binary_search_by(|fact| fact.id.cmp(id)).ok().map(|at| facts[at].digest)
 }
 
+/// Only these routes can be replayed by a surface or body task's universe.
+pub(crate) fn table_route(id: &ContentId) -> Result<Route, Unanswerable> {
+    let route = record::route(id).map_err(|unrouted| Unanswerable::Unrouted { id: unrouted.id, kind: unrouted.kind })?;
+    if matches!(record::kind_of(id), Some(record::FactKind::SpanFile | record::FactKind::Mir)) {
+        return Err(Unanswerable::DriverOwn { id: *id });
+    }
+    Ok(route)
+}
+
 impl<'u> Universe<'u> {
     /// The table owned by `owner`.
     pub fn table(&self, owner: Owner) -> Option<&Table<'u>> {
@@ -183,11 +192,7 @@ impl<'u> Universe<'u> {
     /// Floor: one binary search in the owning table. Here: that and one over the universe's
     /// owners (`log u`); nothing allocated.
     pub fn answer(&self, id: &ContentId) -> Result<ContentId, Unanswerable> {
-        let route = record::route(id).map_err(|unrouted| Unanswerable::Unrouted { id: unrouted.id, kind: unrouted.kind })?;
-        if matches!(record::kind_of(id), Some(record::FactKind::SpanFile | record::FactKind::Mir)) {
-            return Err(Unanswerable::DriverOwn { id: *id });
-        }
-        Ok(match route {
+        Ok(match table_route(id)? {
             Route::Outside => row(self.outside, id).ok_or(Unanswerable::NoLate { id: *id })?,
             Route::Asker => {
                 let own = self.own().ok_or(Unanswerable::NoAsker { id: *id })?;

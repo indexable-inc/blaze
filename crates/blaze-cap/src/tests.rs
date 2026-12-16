@@ -1,12 +1,12 @@
 //! Unit tests, 256-seed monotone-attenuation DST, and planted-bug controls for `blaze-cap`.
 //!
-//! Every test runs under [`blaze_own::testing::Counting`] inside [`blaze_own::with_brand`] and
+//! Every test runs under [`blaze_own::testing::Counting`] inside [`BrandedAlloc::scope`] and
 //! asserts zero leaked allocations (`erased.inner().assert_empty()`).
 
 #![blaze::sans_io]
 
 use blaze_own::testing::{Counting, TestHeap};
-use blaze_own::{Alloc, BrandedAlloc, Erased, FixedString, LinearGuard, with_brand};
+use blaze_own::{Alloc, BrandedAlloc, Erased, FixedString, LinearGuard};
 use blaze_sim::{Broke, Config, Tape, Verdict, broke, check, search};
 use blaze_text::Show;
 
@@ -71,10 +71,7 @@ fn must_err_manifest<'id, 'a>(
 /// asserting zero leaked blocks on exit.
 pub(crate) fn run_leak_checked<R>(f: impl for<'id, 'a> FnOnce(&BrandedAlloc<'id, Alloc<'a>>) -> R) -> R {
     let erased = Erased::new(Counting::new(TestHeap));
-    let out = with_brand(|brand| {
-        let alloc = BrandedAlloc::new(Alloc::of(&erased), brand);
-        f(&alloc)
-    });
+    let out = BrandedAlloc::scope(Alloc::of(&erased), f);
     erased.inner().assert_empty();
     out
 }
