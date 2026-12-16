@@ -281,7 +281,8 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
     };
     let mut result = None;
     let mode = solve_scratch(&mut |solver_alloc| {
-        result = Some(solve_in(solver_alloc));
+        // The result owns output buffers, even when the solve uses scratch.
+        with alloc = out_alloc { result = Some(solve_in(solver_alloc)); }
     });
     match (mode, result) {
         (crate::task::Scratch::Reset, Some(res)) => res,

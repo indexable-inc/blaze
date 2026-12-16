@@ -13695,7 +13695,11 @@ impl MemberSnapshot for CrateSnapshot<'_, '_, '_> {
                     bstd::error::ignored(why, Ignore::PendingSidecar);
                     Ok(None)
                 }
-                Err(why) => Err(leak(self.heap.alloc(), format_args!("its member's held bodies could not be opened: {why}"))),
+                Err(why) => {
+                    let what = leak(self.heap.alloc(), format_args!("its member's held bodies could not be opened: {why}"));
+                    bstd::error::ignored(why, Ignore::SaidInRefusal);
+                    Err(what)
+                }
             }
         })
     }

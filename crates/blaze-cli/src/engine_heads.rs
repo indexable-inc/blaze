@@ -1802,8 +1802,7 @@ fn tables_of<'p>(
     // without re-encoding or re-hashing (Rule 60).
     if let (Some(prev_framed), Some(changed_modules)) = (job.prev_framed.as_deref(), job.changed_modules.as_deref()) {
         let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
-        let fa = bump.alloc();
-        let recorder = Recorder::new(RecorderOpts { alloc: fa });
+        let recorder = Recorder::new(RecorderOpts { alloc: bump.alloc() });
         let view = Tables::new(TablesOpts { records, impls: None, lang_crates: &[], reads: &recorder });
         let (written, row_idx) = ImplTables::delta(view, 0, &rows, prev_framed, changed_modules, g)
             .map_err(|error| crate::engine_head_notes::leak(g, format_args!("its impl tables were not written (`delta_impl_tables`): {error}")))?;
@@ -5664,7 +5663,7 @@ impl HeadsStage {
             }
             while let Some(split) = splits.get(cursor).filter(|split| split.job as usize == at) {
                 cursor += 1;
-                let (ran, ns) = worked.next().ok_or(CliError::Text {
+                let (ran, ns) = worked.next().ok_or_else(|| CliError::Text {
                     what: "missing result for a planned head shard (engine_heads.rs)",
                 })?;
                 let tasks = &job.tasks[split.from as usize..split.to as usize];

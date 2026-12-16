@@ -125,6 +125,8 @@ pub(crate) const TEMPS: &str = TEMPS_PATH.as_str();
 /// Why test_drive.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
 #[derive(Clone, Copy)]
 enum Ignore {
+    /// The guard has no return channel. The event and stderr report the failure.
+    CleanupReported,
     /// A refusal met after the run had already stopped with its own error ([`stopped`]).
     AfterStop,
     /// A second cause of the pool's stop, met after the first was kept (`OneEach::keep_stop`).
@@ -140,6 +142,7 @@ enum Ignore {
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
+            Ignore::CleanupReported => "cleanup-reported: the guard reported the failed code flush during cleanup",
             Ignore::AfterStop => "after-stop: the run already stopped and its own error is the one returned; saying the stop, its summary or saving verified binary pairs failed after it",
             Ignore::SecondStop => "second-stop: the pool already stopped on its first cause, which is kept and said; a cause met after it is not the stop's",
             Ignore::CaptureAfterFailure => "capture-after-failure: the test's run already failed and that error is returned; its spilled stderr file is in the command's own temp folder, removed whole at the command's end (`MineCleanup`)",
@@ -3077,6 +3080,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_> {
                     if writeln!(std::io::stderr().lock(), "blaze: test code cleanup: {why}").is_err() {
                         self.cx.event("test: could not report code persistence failure");
                     }
+                    bstd::error::ignored(why, Ignore::CleanupReported);
                 }
             }
         }
@@ -4667,7 +4671,7 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
         .map_err(|error| LoopError::Postings { suite: SuiteId(u32::MAX), error })?;
     let select = blaze_run::plan::Plan::new(config.plan, alloc).map_err(LoopError::from)?;
     let capacity = specs.iter().try_fold(0usize, |n, spec| n.checked_add(spec.unit.tests.len()))
-        .ok_or(DriveError::TooManyRows { count: usize::MAX })?;
+        .ok_or_else(|| DriveError::TooManyRows { count: usize::MAX })?;
     let mut locations_bump: Vec<Location, blaze_own::Bump<'a>> = Vec::with_capacity_in(capacity, bump);
     let mut owners_bump: Vec<SuiteId, blaze_own::Bump<'a>> = Vec::with_capacity_in(capacity, bump);
     let mut suite_meta_bump: Vec<SuiteTuiMeta<'a>, blaze_own::Bump<'a>> = Vec::with_capacity_in(specs.len(), bump);

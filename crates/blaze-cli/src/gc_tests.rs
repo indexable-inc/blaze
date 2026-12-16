@@ -401,7 +401,8 @@ fn gc_sweeps_native_work_caches_and_superseded_toolchain_packs_preserving_active
         pack_len: 16,
         pack: active_pack,
     };
-    let manifest = blaze_toolchain::record::write(&[krate], &[], heap.alloc()).expect("write manifest");
+    let alloc = heap.alloc();
+    let manifest = blaze_toolchain::record::write(&[krate], &[], alloc).expect("write manifest");
     let pinned = blaze_toolchain::ToolchainView::id_of_bytes(manifest.as_slice());
     let hex_of = |id: [u8; 32]| {
         let h = crate::fetch::key_hex(&blaze_ids::ContentId(id));

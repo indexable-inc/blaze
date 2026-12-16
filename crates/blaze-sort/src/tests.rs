@@ -492,29 +492,34 @@ fn stable_sort_of_other_types_equals_std() {
 }
 
 #[test]
-fn a_panic_in_the_merge_keeps_every_value() {
+fn a_panic_in_the_comparator_keeps_every_value() {
     let mut rng = Rng::new(3);
     for n in [21, 64, 100, 777] {
         for stop in [0, 1, 5, 40, 300, 2000] {
             let v: Vec<String> = (0..n).map(|_| format!("{}", rng.below(50))).collect();
-            let mut sorted = v.clone();
-            let mut calls = 0;
-            let result = catch_unwind(AssertUnwindSafe(|| {
-                crate::sort_stable_by_in(blaze_own::testing::heap().alloc(), &mut sorted, |a, b| {
+            let mut expected = v.clone();
+            expected.sort();
+            for stable in [true, false] {
+                let mut sorted = v.clone();
+                let mut calls = 0;
+                let mut compare = |a: &String, b: &String| {
                     calls += 1;
                     assert!(calls != stop, "planned panic");
-                    a < b
-                })
-            }));
-            let mut left = sorted.clone();
-            left.sort();
-            let mut was = v.clone();
-            was.sort();
-            assert_eq!(left, was, "values lost or doubled at n {n}, panic at call {stop}");
-            if result.is_ok() {
-                let mut expect = v.clone();
-                expect.sort();
-                assert_eq!(sorted, expect);
+                    a.cmp(b)
+                };
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    if stable {
+                        crate::sort_stable_by_in(blaze_own::testing::heap().alloc(), &mut sorted, |a, b| compare(a, b).is_lt())
+                            .expect("sort scratch");
+                    } else {
+                        crate::sort_unstable_by(&mut sorted, compare);
+                    }
+                }));
+                if result.is_err() {
+                    assert_eq!(calls, stop, "unexpected comparator failure");
+                    sorted.sort();
+                }
+                assert_eq!(sorted, expected, "values lost or doubled at n {n}, panic at call {stop}, stable {stable}");
             }
         }
     }

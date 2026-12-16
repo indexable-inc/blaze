@@ -61,39 +61,39 @@ impl<T> private::Sealed for NonNull<T> {}
 impl<T> private::Sealed for Align4NonNull<T> {}
 
 /// Sealed pointer storage paired with a [`LenIdx`].
-pub trait PtrRepr<T>: Copy + private::Sealed {
-    /// Dangling aligned non-null pointer for empty / ZST buffers.
-    const DANGLING: Self;
+pub trait PtrRepr<T, Storage>: Copy + private::Sealed {
+    /// Erase only after choosing a dangling pointer aligned for T.
+    const DANGLING: Storage;
 
-    fn from_non_null(ptr: NonNull<T>) -> Self;
-    fn into_non_null(self) -> NonNull<T>;
+    fn from_non_null(ptr: NonNull<T>) -> Storage;
+    fn into_non_null(ptr: Storage) -> NonNull<T>;
 }
 
-impl<T> PtrRepr<T> for NonNull<T> {
-    const DANGLING: Self = NonNull::dangling();
+impl<T> PtrRepr<T, NonNull<()>> for NonNull<T> {
+    const DANGLING: NonNull<()> = NonNull::<T>::dangling().cast();
 
     #[inline(always)]
-    fn from_non_null(ptr: NonNull<T>) -> Self {
-        ptr
+    fn from_non_null(ptr: NonNull<T>) -> NonNull<()> {
+        ptr.cast()
     }
 
     #[inline(always)]
-    fn into_non_null(self) -> NonNull<T> {
-        self
+    fn into_non_null(ptr: NonNull<()>) -> NonNull<T> {
+        ptr.cast()
     }
 }
 
-impl<T> PtrRepr<T> for Align4NonNull<T> {
-    const DANGLING: Self = Align4NonNull(NonNull::dangling());
+impl<T> PtrRepr<T, Align4NonNull<()>> for Align4NonNull<T> {
+    const DANGLING: Align4NonNull<()> = Align4NonNull(NonNull::<T>::dangling().cast());
 
     #[inline(always)]
-    fn from_non_null(ptr: NonNull<T>) -> Self {
-        Align4NonNull(ptr)
+    fn from_non_null(ptr: NonNull<T>) -> Align4NonNull<()> {
+        Align4NonNull(ptr.cast())
     }
 
     #[inline(always)]
-    fn into_non_null(self) -> NonNull<T> {
-        self.0
+    fn into_non_null(ptr: Align4NonNull<()>) -> NonNull<T> {
+        ptr.0.cast()
     }
 }
 
@@ -102,7 +102,7 @@ impl<T> PtrRepr<T> for Align4NonNull<T> {
 /// Implemented for [`u16`], [`u32`] (default), and [`usize`].
 pub trait LenIdx: Copy + Eq + Ord + private::Sealed {
     /// Pointer representation matched to this index width's alignment.
-    type Ptr<T>: PtrRepr<T>;
+    type Ptr<T>: PtrRepr<T, Self::Ptr<()>>;
     /// Zero (`0`).
     const ZERO: Self;
     /// Maximum representable element count.
@@ -182,7 +182,9 @@ impl LenIdx for usize {
 /// - Otherwise `ptr` points to a block allocated by the matching branded allocator/arena for
 ///   `Layout::array::<T>(cap.to_usize())`, `len <= cap`, and slots `0..len` hold initialized `T`s.
 pub(crate) struct RawParts<T, I: LenIdx> {
-    pub(crate) ptr: I::Ptr<T>,
+    // A projection I::Ptr<T> is invariant in T. Only the owning PhantomData<T>
+    // should constrain T here, so shared reads can shorten element lifetimes.
+    pub(crate) ptr: I::Ptr<()>,
     pub(crate) len: I,
     pub(crate) cap: I,
     pub(crate) _owns: PhantomData<T>,
@@ -201,7 +203,7 @@ impl<T, I: LenIdx> RawParts<T, I> {
 
     #[inline(always)]
     pub(crate) fn ptr_non_null(&self) -> NonNull<T> {
-        self.ptr.into_non_null()
+        I::Ptr::<T>::into_non_null(self.ptr)
     }
 
     #[inline(always)]
@@ -1162,7 +1164,7 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, MaybeUninit<T>, I> {
     #[inline]
     pub(crate) unsafe fn assume_init(self) -> FrameVecIdx<'id, T, I> {
         let this = ManuallyDrop::new(self);
-        let ptr = I::Ptr::<T>::from_non_null(this.raw.ptr_non_null().cast::<T>());
+        let ptr = this.raw.ptr;
         FrameVecIdx {
             raw: RawParts { ptr, len: this.raw.len, cap: this.raw.cap, _owns: PhantomData },
             _brand: PhantomData,
@@ -1192,7 +1194,7 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, MaybeUninit<T>, I> {
     #[inline]
     #[blaze::consumes]
     pub(crate) unsafe fn assume_init(self) -> UnmanagedVecIdx<'id, T, I> {
-        let ptr = I::Ptr::<T>::from_non_null(self.raw.ptr_non_null().cast::<T>());
+        let ptr = self.raw.ptr;
         UnmanagedVecIdx {
             raw: RawParts { ptr, len: self.raw.len, cap: self.raw.cap, _owns: PhantomData },
             _brand: PhantomData,

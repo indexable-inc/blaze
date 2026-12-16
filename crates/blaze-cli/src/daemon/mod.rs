@@ -255,10 +255,20 @@ fn route(argv: &[String]) -> io::Result<Option<Target>> {
     }
     // Parse the prefix alone so a missing option value cannot consume the
     // separator and expose unchecked command flags. Diagnose errors locally.
-    let frame = crate::flags_frame(command.len()).map_err(|error| io::Error::other(error.to_string()))?;
+    let frame = crate::flags_frame(command.len()).map_err(|error| {
+        let failure = io::Error::other(error.to_string());
+        bstd::error::ignored(error, crate::Ignore::ReturnedAsText);
+        failure
+    })?;
     let mut words = blaze_own::Vec::with_capacity_in(command.len(), &frame);
     words.extend(command.iter().map(String::as_str));
-    let Ok(flags) = crate::parse_command_words(words.as_slice(), &frame, |_| {}) else { return Ok(None) };
+    let flags = match crate::parse_command_words(words.as_slice(), &frame, |_| {}) {
+        Ok(flags) => flags,
+        Err(error) => {
+            bstd::error::ignored(error, crate::Ignore::ParseLocally);
+            return Ok(None);
+        }
+    };
     if flags.jit || (flags.subcommand == "run" && flags.dir.and_then(crate::pkg_picker::parse_tilde_query).is_some()) {
         return Ok(None);
     }
@@ -287,6 +297,12 @@ const OVERLAY: &[&str] = &[
 ];
 const ENV_ID: &str = "BLZD_ENV_DIGEST";
 
+// The allowlist is fixed. Index both sides' duplicate checks by its slots,
+// independent of how many entries the environment already contains.
+fn overlay_slot(key: &str) -> Option<usize> {
+    OVERLAY.iter().position(|&name| name == key)
+}
+
 // Hash and materialize the fixed entries from the same snapshot. A second
 // walk could expose a different environment than the one we authenticated.
 struct Environment {
@@ -296,6 +312,7 @@ struct Environment {
 
 fn environment(entries: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> io::Result<Environment> {
     let mut pairs = Vec::new();
+    let mut seen = [false; OVERLAY.len()];
     let mut fixed = std::collections::BTreeMap::new();
     let mut left = protocol::MAX_FRAME_BYTES;
     for (key, value) in entries {
@@ -311,10 +328,11 @@ fn environment(entries: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::
         if key.contains('\0') || value.contains('\0') {
             return Err(io::Error::other("NUL in environment"));
         }
-        if OVERLAY.contains(&key.as_str()) {
-            if pairs.iter().any(|(name, _)| name == &key) {
+        if let Some(slot) = overlay_slot(&key) {
+            if seen[slot] {
                 return Err(io::Error::other("duplicate environment key"));
             }
+            seen[slot] = true;
             pairs.push((key, value));
         } else if fixed.insert(key, value).is_some() {
             return Err(io::Error::other("duplicate environment key"));
@@ -339,10 +357,13 @@ fn request_env(local: Environment, subset: &[(String, String)]) -> io::Result<bs
         return Err(io::Error::other(server::Refused));
     }
     let mut vars: Vec<_> = local.fixed.into_iter().collect();
-    for (at, (key, value)) in overlay.iter().enumerate() {
-        if !OVERLAY.contains(&key.as_str()) || overlay[..at].iter().any(|(name, _)| name == key) || value.contains('\0') {
+    let mut seen = [false; OVERLAY.len()];
+    for (key, value) in overlay {
+        let slot = overlay_slot(key).ok_or_else(|| io::Error::other(server::Refused))?;
+        if seen[slot] || value.contains('\0') {
             return Err(io::Error::other(server::Refused));
         }
+        seen[slot] = true;
         vars.push((key.clone(), value.clone()));
     }
     vars.push((RESIDENT.into(), DAEMONIZED_MARKER_VALUE.into()));

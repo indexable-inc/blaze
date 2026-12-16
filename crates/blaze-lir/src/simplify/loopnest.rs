@@ -379,7 +379,7 @@ fn separate_columns(
 
 /// Require the entire use graph of this private slot to consist of one
 /// producer store and its forwarded reads. Scan uses independently of layout.
-fn dead_stream(view: &View<'_>, store: IndexedAccess, accesses: &[IndexedAccess], forward: &[u32], last: u64) -> bool {
+fn dead_stream(view: &View<'_>, store: IndexedAccess, ptr_base: &[u32], forward: &[u32], last: u64) -> bool {
     let base = to_idx(store.base);
     if view.op(base) != Op::SlotAddr {
         return false;
@@ -401,8 +401,8 @@ fn dead_stream(view: &View<'_>, store: IndexedAccess, accesses: &[IndexedAccess]
         let mut safe = true;
         for_each_use(view, inst, |v| {
             if v == store.base {
-                safe &= accesses.iter().any(|a| a.base == v && to_idx(a.ptr) == inst);
-            } else if accesses.iter().any(|a| a.base == store.base && a.ptr == v) {
+                safe &= at_u32(ptr_base, inst) == v;
+            } else if at_u32(ptr_base, to_idx(v)) == store.base {
                 safe &= inst == to_idx(store.inst) || at_u32(forward, inst) != NONE;
             }
         });
@@ -732,6 +732,18 @@ fn find_fusion_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Opt
         let mut forward = filled(len, NONE, alloc);
         let mut omit = filled(len, false, alloc);
         let producer = |a: IndexedAccess| at_u32(&inst_block, to_idx(a.inst)) == loop1.body;
+        // Each PtrAdd has just one base. Track the earliest consumer store
+        // separately by base, preserving the instruction-order clobber test.
+        let mut ptr_base = filled(len, NONE, alloc);
+        let mut first_write = filled(len, NONE, alloc);
+        for &a in &accesses {
+            set_at(&mut ptr_base, to_idx(a.ptr), a.base);
+            if !producer(a) && a.store_val != NONE {
+                let base = to_idx(a.base);
+                let earliest = at_u32(&first_write, base).min(a.inst);
+                set_at(&mut first_write, base, earliest);
+            }
+        }
         // The vector is in execution order, including when blocks are laid
         // out in reverse. Require disjoint bases or a common coordinate
         // system. In a body reject recurrences and ambiguous reaching stores.
@@ -762,9 +774,7 @@ fn find_fusion_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Opt
                 if across && a.store_val != NONE && b.store_val == NONE && a.same_location(b) {
                     // A consumer write before this read may already have
                     // replaced its bytes. Leave such reads in memory.
-                    if !accesses.iter().any(|&c| !producer(c) && c.store_val != NONE
-                        && c.base == b.base && c.inst < b.inst)
-                    {
+                    if at_u32(&first_write, to_idx(b.base)) >= b.inst {
                         set_at(&mut forward, to_idx(b.inst), a.store_val);
                     }
                 }
@@ -774,7 +784,7 @@ fn find_fusion_candidate<A: Allocator + Copy>(view: &View<'_>, alloc: &A) -> Opt
             continue;
         }
         for &a in &accesses {
-            if producer(a) && a.store_val != NONE && dead_stream(view, a, &accesses, &forward, last) {
+            if producer(a) && a.store_val != NONE && dead_stream(view, a, &ptr_base, &forward, last) {
                 set_at(&mut omit, to_idx(a.inst), true);
             }
         }

@@ -3062,11 +3062,17 @@ pub fn lower_in_out<'p: 't, 't, 'o, 's, 'a: 't, W: Walked + ?Sized>(cx: LowerCx<
         && matches!(fragment.at, Where::File(_))
         && !exports_entry(cx.cfg, fragment.outline, fragment.text, scratch);
     let harness = cx.harness && fragment.items.is_none() && fragment.members_of.is_none();
+    let mut tools = guard(Set::new(), scratch);
+    with alloc = scratch {
+        for &tool in cx.tools {
+            tools.0.insert(tool);
+        }
+    }
     let mut low = Lower {
         entry,
         harness,
         krate: cx.krate,
-        tools: cx.tools,
+        tools,
         edition: cx.edition,
         cfg: cx.cfg,
         walked: cx.walked,
@@ -3172,7 +3178,7 @@ struct Lower<'c, 'o, 's, 't, 'a, W: ?Sized> {
     harness: bool,
     krate: CrateItemKey,
     /// [`LowerCx::tools`].
-    tools: &'c [&'c str],
+    tools: Guarded<'s, Set<&'c str>>,
     edition: Edition,
     cfg: &'c Cfg<'c, 'c>,
     walked: &'c W,
@@ -3288,17 +3294,21 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         // crate's tools (a tool the root registers included: the Reference, `attributes.tool`).
         // A tool's attribute is inert and the item is kept, never the input of a call the cells
         // then skip (names-attr-3: the item vanished).
-        attrs.attr_macro = attrs.takers.iter().copied().find(|p| tool_segment(p).is_none_or(|t| !self.tools.contains(&t)));
-        // A registered tool's path is inert, never an after-derive call.
-        let mut k = 0;
-        while k < attrs.others.len() {
-            if tool_segment(attrs.others[k]).is_some_and(|t| self.tools.contains(&t)) {
-                attrs.others.remove_shift(k);
-                attrs.derives_before.remove_shift(k);
-            } else {
-                k += 1;
+        attrs.attr_macro = attrs.takers.iter().copied().find(|p| tool_segment(p).is_none_or(|t| !self.tools.0.contains(&t)));
+        // Keep names and their derive counts in lockstep and in source order.
+        let mut kept = 0;
+        for read in 0..attrs.others.len() {
+            if tool_segment(attrs.others[read]).is_some_and(|t| self.tools.0.contains(&t)) {
+                continue;
             }
+            if kept != read {
+                attrs.others.swap(kept, read);
+                attrs.derives_before.swap(kept, read);
+            }
+            kept += 1;
         }
+        attrs.others.truncate(kept);
+        attrs.derives_before.truncate(kept);
         // A value written as a macro call (`#[lang = stringify!(x)]`), read where the crate's
         // edition and the allocator are at hand (task/attr_value.rs); one that does not read
         // is refused by name and leaves the attribute unset.
@@ -3326,8 +3336,11 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
 
     fn vis(&self, item: &Item) -> WrittenVis<Path<&'t str>> {
         let path = |r| {
-            parse_path_marked_in(item.text(self.text, r), self.krate, &|s| self.mark_of(s), self.scratch, self.alloc)
-                .unwrap_or_else(|| to_path(false, &[item.text(self.text, r)], self.krate, self.alloc))
+            let text = item.text(self.text, r);
+            match parse_path_marked_in(text, self.krate, &|s| self.mark_of(s), self.scratch, self.alloc) {
+                Some(path) => path,
+                None => to_path(false, &[text], self.krate, self.alloc),
+            }
         };
         match item.visibility {
             WrittenVis::Private => WrittenVis::Private,

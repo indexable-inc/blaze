@@ -113,7 +113,7 @@ impl ExtentSpec {
     }
 
     pub fn decode(prefix: &[u8]) -> Result<Self, ExtentError> {
-        Self::parse(prefix).map(|(spec, _)| spec).ok_or(ExtentError::CorruptEnvelope)
+        Self::parse(prefix).map(|(spec, _)| spec).ok_or_else(|| ExtentError::CorruptEnvelope)
     }
 
     fn parse(prefix: &[u8]) -> Option<(Self, Key)> {
@@ -154,7 +154,7 @@ pub(super) fn record_len(payload_len: u64, multi: bool) -> Option<u32> {
 
 pub(super) fn segment_len(spec: ExtentSpec) -> Result<usize, ExtentError> {
     spec.validate()?;
-    let len = record_len(spec.extent.len, false).ok_or(ExtentError::LengthOverflow)?;
+    let len = record_len(spec.extent.len, false).ok_or_else(|| ExtentError::LengthOverflow)?;
     let total = format::aligned(HEADER.widen_to::<u64>() + u64::from(len)) + (ENTRY + FOOTER).widen_to::<u64>();
     // A single mapping must also fit in a Rust slice on the target.
     if total > SEGMENT_MOST || total > (usize::MAX >> 1).widen_to::<u64>() {
@@ -170,7 +170,7 @@ pub(super) fn seal_segment_in_place(ns: Namespace, spec: ExtentSpec, bytes: &mut
     if bytes.len() != segment_len(spec)? {
         return Err(ExtentError::LengthOverflow);
     }
-    let payload = spec.extent.checked_range(STORE_EXTENT_ALIGNMENT, bytes.len().widen_to::<u64>()).ok_or(ExtentError::LengthOverflow)?;
+    let payload = spec.extent.checked_range(STORE_EXTENT_ALIGNMENT, bytes.len().widen_to::<u64>()).ok_or_else(|| ExtentError::LengthOverflow)?;
     let (head, rest) = bytes.split_at_mut(payload.start);
     let (data, tail) = rest.split_at_mut(payload.len());
     seal_segment_parts(ns, spec, head, data, tail)
@@ -189,7 +189,7 @@ pub(super) fn seal_segment_parts(
     let key = prefix_key(&prefix);
     head[HEADER..HEADER + PREFIX].copy_from_slice(&prefix);
     head[HEADER + PREFIX..].fill(0);
-    let described = format::seal_one(ns, key.0, EXTENT_TAG, head, data, tail).ok_or(ExtentError::LengthOverflow)?;
+    let described = format::seal_one(ns, key.0, EXTENT_TAG, head, data, tail).ok_or_else(|| ExtentError::LengthOverflow)?;
     Ok((key, described))
 }
 
@@ -230,7 +230,7 @@ pub(super) fn checked_record(seg: &Segment, entry: Entry, record: &[u8]) -> Opti
 
 impl ExtentLoc {
     pub(super) fn from_record(seg: &Segment, entry: Entry, record: &[u8]) -> Result<Self, ExtentError> {
-        checked_record(seg, entry, record).ok_or(ExtentError::CorruptEnvelope)
+        checked_record(seg, entry, record).ok_or_else(|| ExtentError::CorruptEnvelope)
     }
 
     pub(super) fn admitted(self, key: Key) -> AdmittedExtent {
@@ -238,16 +238,20 @@ impl ExtentLoc {
     }
 
     pub(super) fn lend(self, map: &[u8], proof: Proof) -> Result<ExtentLend<'_>, ExtentError> {
+        self.checked_lend(map, proof).ok_or_else(|| ExtentError::CorruptEnvelope)
+    }
+
+    pub(super) fn checked_lend(self, map: &[u8], proof: Proof) -> Option<ExtentLend<'_>> {
         let extent = self.spec.extent;
         if proof.segment().0 != self.segment_digest || extent.len != self.payload_len
             || !extent.is_store_aligned(self.payload_at)
             || self.record_at.checked_add(EXTENT_ENVELOPE_HEAD_LEN.widen_to::<u64>()) != Some(self.payload_at)
         {
-            return Err(ExtentError::CorruptEnvelope);
+            return None;
         }
-        let range = extent.checked_range(self.payload_at, map.len().widen_to::<u64>()).ok_or(ExtentError::CorruptEnvelope)?;
+        let range = extent.checked_range(self.payload_at, map.len().widen_to::<u64>())?;
         let verified = VerifiedExtentBytes(ExtentPayload { spec: self.spec, bytes: &map[range] });
-        Ok(ExtentLend { verified, proof, file_offset: self.payload_at })
+        Some(ExtentLend { verified, proof, file_offset: self.payload_at })
     }
 }
 

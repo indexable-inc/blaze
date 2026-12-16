@@ -29,7 +29,6 @@ pub(crate) fn record_cost(set: &RuleSet, scope: Scope, cost: &mut Cost) {
 
 pub(crate) struct Stream<'u> {
     modules: Option<rules::Stream<'u>>,
-    pending_modules: Option<u64>,
     scopes: Vec<usize>,
     definitions: Definitions<'u>,
     errors: Vec<(usize, usize)>,
@@ -41,10 +40,10 @@ impl<'u> Stream<'u> {
         rules::Stream::enabled(set) || set.runs(Rule::EagerOkOrConstruct) || set.runs(Rule::LargeResultErr)
     }
 
-    pub(crate) fn new(saw: u64, enabled: bool) -> Self {
+    pub(crate) fn new(saw: u64, active: Option<&RuleSet>) -> Self using alloc: Alloc<'_> {
         Self {
-            modules: None,
-            pending_modules: enabled.then_some(saw),
+            // A result-only walk needs no module finding buckets.
+            modules: if active.is_some_and(rules::Stream::enabled) { Some(rules::Stream::new(saw, true)) } else { None },
             scopes: Vec::new(),
             definitions: BTreeMap::new(),
             errors: Vec::new(),
@@ -54,13 +53,6 @@ impl<'u> Stream<'u> {
 
     pub(crate) fn token(&mut self, set: &RuleSet, v: &View<'u, '_>, cands: &mut Vec<Cand>, i: usize)
     using alloc: Alloc<'_> {
-        // The engine gates the entire walk. Allocate the module buckets only
-        // when a module rule actually participates in it.
-        if let Some(saw) = self.pending_modules.take() {
-            if rules::Stream::enabled(set) {
-                self.modules = Some(rules::Stream::new(saw, true));
-            }
-        }
         if let Some(modules) = &mut self.modules {
             modules.token(set, v, cands, i);
         }

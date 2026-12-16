@@ -185,6 +185,14 @@ fn invalid(what: &'static str) -> CliError {
     CliError::Text { what }
 }
 
+/// The portable shard interface returns static diagnostics shared with the
+/// sysroot transport. Count the underlying failure at the translation site.
+#[track_caller]
+fn shard_refusal<#[blaze::linear] E: core::fmt::Display>(error: E, what: &'static str) -> &'static str {
+    bstd::error::ignored(error, super::Ignore::ShardRefusal);
+    what
+}
+
 fn schema(family: ExtentFamily) -> ContentId {
     ContentId::of("blaze closed shard extent schema 1", &[family.tag()])
 }
@@ -212,7 +220,7 @@ fn verify_extent(
     extent: &ExtentLend<'_>, family: ExtentFamily, logical: ContentId, key: Key,
 ) -> Result<(), &'static str> {
     if extent.spec.family != family || !is_shard_extent(extent.spec) || extent.spec.logical != logical
-        || extent.spec.key().map_err(|_| "invalid shard extent spec")?.0 != key.0
+        || extent.spec.key().map_err(|error| shard_refusal(error, "invalid shard extent spec"))?.0 != key.0
         || !extent.file_offset.is_multiple_of(STORE_EXTENT_ALIGNMENT) || !extent.verify_bytes()
     {
         return Err("global shard extent contract or digest mismatch");
@@ -224,27 +232,27 @@ fn admit_api_shard_extent<D: Driver>(
     store: &Lent<D, StoreAlloc>, summary: CrateApiSummary, bytes: &[u8],
 ) -> Result<Key, &'static str> {
     let spec = api_shard_extent_spec(summary, bytes);
-    let key = spec.key().map_err(|_| "invalid API shard extent spec")?;
-    let extent = match store.get_extent(key).map_err(|_| "cannot read installed API extent")? {
+    let key = spec.key().map_err(|error| shard_refusal(error, "invalid API shard extent spec"))?;
+    let extent = match store.get_extent(key).map_err(|error| shard_refusal(error, "cannot read installed API extent"))? {
         Some(extent) => extent,
         None => {
-            let admitted = store.admit_extent(Namespace::LOCAL, spec, bytes).map_err(|_| "cannot admit API shard extent")?;
+            let admitted = store.admit_extent(Namespace::LOCAL, spec, bytes).map_err(|error| shard_refusal(error, "cannot admit API shard extent"))?;
             if admitted.key() != key {
                 return Err("admitted API shard has the wrong extent key");
             }
-            store.get_extent(key).map_err(|_| "cannot read admitted API extent")?
+            store.get_extent(key).map_err(|error| shard_refusal(error, "cannot read admitted API extent"))?
                 .ok_or("missing admitted API extent")?
         }
     };
     mount_upstream_api_from_extent(summary, &extent, &mut ShardMountSet::new_in(Global))
-        .map_err(|_| "cannot mount admitted API extent")?;
+        .map_err(|error| shard_refusal(error, "cannot mount admitted API extent"))?;
     Ok(Key(key.0))
 }
 
 pub(crate) fn mount_upstream_api_from_extent<'a>(
     summary: CrateApiSummary, extent: &ExtentLend<'a>, mounts: &mut ShardMountSet<'a, impl Allocator + Copy>,
 ) -> Result<MountId, CliError> {
-    let key = extent.spec.key().map_err(|_| invalid("invalid API extent spec"))?;
+    let key = extent.spec.key().map_err(|error| invalid(shard_refusal(error, "invalid API extent spec")))?;
     verify_extent(extent, ExtentFamily::ApiShard, summary.api_digest, Key(key.0)).map_err(invalid)?;
     mounts.mount_upstream_api(&summary, |digest| (digest == summary.api_digest).then_some(extent.bytes))
         .map_err(|_| invalid("invalid API extent frame or summary digest"))
@@ -325,7 +333,7 @@ pub(crate) fn mount_upstream_api<'a, 'f>(
         },
     })?;
     let item = mounts.item(MountedItemRef { mount, local: LocalShardId(0) })
-        .ok_or(CliError::Text { what: "missing BZCS row in the upstream Names API shard" })?;
+        .ok_or_else(|| CliError::Text { what: "missing BZCS row in the upstream Names API shard" })?;
     // The fetched image can be transient and its row offset need not be 16-aligned.
     let api = public_exports(blaze_scope::resolve::aligned(item.payload, Bump::of(frame)))
         .map_err(|what| CliError::Text { what })?;
@@ -415,7 +423,7 @@ mod pinned {
             let projection = match entry.slot {
                 ShardSlot::Extent(key) => {
                     let extent = snap.get_extent(blaze_cas::Key(key.0))
-                        .map_err(|_| invalid("cannot read global shard extent"))?
+                        .map_err(|error| invalid(super::shard_refusal(error, "cannot read global shard extent")))?
                         .ok_or_else(|| invalid("missing global shard extent"))?;
                     verify_extent(&extent, ExtentFamily::PrivShard, entry.identity, key).map_err(invalid)?;
                     Projection::Extent(core::ptr::from_ref(extent.bytes))
@@ -750,7 +758,7 @@ impl Globals {
         if spec.logical != unit.identity.store_id() || unit.mounted.is_some() {
             return Err(invalid("unexpected closed dependency extent identity"));
         }
-        let physical = Key(spec.key().map_err(|_| invalid("invalid external shard extent spec"))?.0);
+        let physical = Key(spec.key().map_err(|error| invalid(shard_refusal(error, "invalid external shard extent spec")))?.0);
         let mounted = Mounted::open(
             Key(generation), physical, backing, names, self.tool, unit, self.heap.shared(),
         )?;
@@ -803,7 +811,7 @@ impl Globals {
             let identity = unit.identity.store_id();
             let key = generation(identity, buf.as_bytes());
             let spec = sealed_shard_extent_spec(identity, buf.as_bytes());
-            let physical = Key(spec.key().map_err(|_| invalid("invalid sealed shard extent spec"))?.0);
+            let physical = Key(spec.key().map_err(|error| invalid(shard_refusal(error, "invalid sealed shard extent spec")))?.0);
             let mounted = Mounted::open(key, physical, Backing::Fresh(buf, spec), names, self.tool, unit, alloc)?;
             // The wire directory holds only fingerprints. Check each newly supplied
             // full key against the identity reconstructed from the frozen payload.
@@ -904,7 +912,7 @@ pub(crate) fn transport_key(bytes: &[u8]) -> ContentId {
 }
 
 fn directory_root<'a, D: Driver>(lent: &'a Lent<D, StoreAlloc>, name: &str) -> Result<Option<&'a [u8]>, &'static str> {
-    match lent.get_root(name).map_err(|_| "cannot read global shard root")? {
+    match lent.get_root(name).map_err(|error| shard_refusal(error, "cannot read global shard root"))? {
         Some(root) if root.tag == ReservedTag::Root.tag() => Ok(Some(root.bytes)),
         Some(_) => Err("wrong global shard root record tag"),
         None if lent.root_named(name).is_some() => Err("missing global shard root record"),
@@ -923,10 +931,10 @@ fn read_directory<D: Driver>(lent: &Lent<D, StoreAlloc>) -> Result<Directory, &'
 fn publish<D: Driver>(lent: &Lent<D, StoreAlloc>, entries: &[Entry]) -> Result<(), &'static str> {
     let bytes = encode(entries)?;
     let key = blaze_cas::Key(directory_key(&bytes).0);
-    lent.put(&key, Namespace::LOCAL, ReservedTag::Drive.tag(), &bytes).map_err(|_| "cannot store global directory")?;
+    lent.put(&key, Namespace::LOCAL, ReservedTag::Drive.tag(), &bytes).map_err(|error| shard_refusal(error, "cannot store global directory"))?;
     let keys: std::vec::Vec<_> = entries.iter().map(|entry| blaze_cas::Key(entry.slot.key().0)).collect();
-    lent.root_for(SHARD_DATA, &keys, blaze_cas::plain::ROOT_LIFE_NS).map_err(|_| "cannot pin global shard data")?;
-    lent.root_for(GLOBAL_SHARDS_DIR_ROOT, &[key], blaze_cas::plain::ROOT_LIFE_NS).map_err(|_| "cannot pin global shard directory")?;
+    lent.root_for(SHARD_DATA, &keys, blaze_cas::plain::ROOT_LIFE_NS).map_err(|error| shard_refusal(error, "cannot pin global shard data"))?;
+    lent.root_for(GLOBAL_SHARDS_DIR_ROOT, &[key], blaze_cas::plain::ROOT_LIFE_NS).map_err(|error| shard_refusal(error, "cannot pin global shard directory"))?;
     Ok(())
 }
 
@@ -941,7 +949,7 @@ fn verify_record(entry: Entry, bytes: &[u8]) -> Result<Key, &'static str> {
 }
 
 fn record<D: Driver>(lent: &Lent<D, StoreAlloc>, key: Key) -> Result<&[u8], &'static str> {
-    let found = lent.get(&blaze_cas::Key(key.0)).map_err(|_| "cannot read toolchain shard")?
+    let found = lent.get(&blaze_cas::Key(key.0)).map_err(|error| shard_refusal(error, "cannot read toolchain shard"))?
         .ok_or("missing toolchain shard")?;
     if found.tag != ReservedTag::Drive.tag() {
         return Err("wrong toolchain shard record tag");
@@ -964,7 +972,7 @@ pub(crate) fn export_toolchain<'a, D: Driver>(
         let bytes = match entry.slot {
             ShardSlot::Record(key) => record(lent, key)?,
             ShardSlot::Extent(key) => {
-                let extent = lent.get_extent(blaze_cas::Key(key.0)).map_err(|_| "cannot read toolchain extent")?
+                let extent = lent.get_extent(blaze_cas::Key(key.0)).map_err(|error| shard_refusal(error, "cannot read toolchain extent"))?
                     .ok_or("missing toolchain extent")?;
                 verify_extent(&extent, ExtentFamily::PrivShard, entry.identity, key)?;
                 extent.bytes
@@ -1009,7 +1017,7 @@ pub(crate) fn import_toolchain<D: Driver>(
                 return Err("sysroot shard conflicts with a registry dependency");
             }
             if let ShardSlot::Extent(key) = old.slot {
-                let extent = lent.get_extent(blaze_cas::Key(key.0)).map_err(|_| "cannot read installed toolchain extent")?
+                let extent = lent.get_extent(blaze_cas::Key(key.0)).map_err(|error| shard_refusal(error, "cannot read installed toolchain extent"))?
                     .ok_or("missing installed toolchain extent")?;
                 verify_extent(&extent, ExtentFamily::PrivShard, old.identity, key)?;
                 verify_record(old, extent.bytes)?;
@@ -1030,7 +1038,7 @@ fn names_api<D: Driver>(
     lent: &Lent<D, StoreAlloc>, names: Key,
 ) -> Result<Option<(CrateApiSummary, &[u8])>, &'static str> {
     let key = ContentId::of("blaze-cli Names API summary 1", &names.0.0);
-    let Some(found) = lent.get(&blaze_cas::Key(key)).map_err(|_| "cannot read imported Names sidecar")? else {
+    let Some(found) = lent.get(&blaze_cas::Key(key)).map_err(|error| shard_refusal(error, "cannot read imported Names sidecar"))? else {
         return Ok(None);
     };
     if found.tag != ReservedTag::Drive.tag() {
@@ -1069,7 +1077,7 @@ pub(crate) fn upgrade_toolchain<D: Driver>(
     lent: Lent<D, StoreAlloc>, toolchain: blaze_toolchain::ToolchainId, transport: ContentId,
 ) -> Result<(), &'static str> {
     let mut entries = read_directory(&lent)?;
-    let directory = lent.get(&blaze_cas::Key(transport)).map_err(|_| "cannot read installed sysroot directory")?
+    let directory = lent.get(&blaze_cas::Key(transport)).map_err(|error| shard_refusal(error, "cannot read installed sysroot directory"))?
         .ok_or("missing installed sysroot directory")?;
     if directory.tag != crate::sysroot_stream::SHARD_DIRECTORY_TAG || transport_key(directory.bytes) != transport {
         return Err("installed sysroot directory digest mismatch");
@@ -1090,13 +1098,13 @@ pub(crate) fn upgrade_toolchain<D: Driver>(
                 let bytes = record(&lent, key)?;
                 let names = verify_record(*entry, bytes)?;
                 let spec = sealed_shard_extent_spec(entry.identity, bytes);
-                let admitted = lent.admit_extent(Namespace::LOCAL, spec, bytes).map_err(|_| "cannot admit sealed shard extent")?;
+                let admitted = lent.admit_extent(Namespace::LOCAL, spec, bytes).map_err(|error| shard_refusal(error, "cannot admit sealed shard extent"))?;
                 entry.slot = ShardSlot::Extent(Key(admitted.key().0));
                 changed = true;
                 names
             }
             ShardSlot::Extent(key) => {
-                let extent = lent.get_extent(blaze_cas::Key(key.0)).map_err(|_| "cannot read installed toolchain extent")?
+                let extent = lent.get_extent(blaze_cas::Key(key.0)).map_err(|error| shard_refusal(error, "cannot read installed toolchain extent"))?
                     .ok_or("missing installed toolchain extent")?;
                 verify_extent(&extent, ExtentFamily::PrivShard, entry.identity, key)?;
                 verify_record(*entry, extent.bytes)?
@@ -1115,10 +1123,20 @@ pub(crate) fn upgrade_toolchain<D: Driver>(
             publish(&lent, &entries)?;
         }
         let _root = crate::store::roots::keep_toolchain(&lent, toolchain, &pins, &[])
-            .map_err(|_| "cannot pin toolchain extents")?.ok_or("missing toolchain extent root")?;
-        lent.commit().map_err(|_| "cannot commit toolchain extent directory")?;
+            .map_err(|error| shard_refusal(error, "cannot pin toolchain extents"))?.ok_or("missing toolchain extent root")?;
+        lent.commit().map_err(|error| shard_refusal(error, "cannot commit toolchain extent directory"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[track_caller]
+fn expect_refusal<T>(result: Result<T, CliError>, expected: &str) {
+    match result {
+        Err(CliError::Text { what }) => assert_eq!(what, expected),
+        Err(error) => panic!("unexpected shard failure: {error}"),
+        Ok(_) => panic!("expected shard refusal: {expected}"),
+    }
 }
 
 #[cfg(test)]
@@ -1177,8 +1195,10 @@ fn names_shard_mount_survives_a_private_edit_and_rejects_corruption() {
     };
     assert_eq!(mounted.exports.as_ptr().align_offset(16), 0);
     assert_eq!(mounted.exports, payload);
-    assert!(mount_upstream_api(edited.summary, |_| None, &frame).is_err());
-    assert!(mount_upstream_api(edited.summary, |_| Some(edited.priv_impl.as_bytes()), &frame).is_err());
+    expect_refusal(mount_upstream_api(edited.summary, |_| None, &frame),
+        "the Names summary references a missing API shard");
+    expect_refusal(mount_upstream_api(edited.summary, |_| Some(edited.priv_impl.as_bytes()), &frame),
+        "invalid upstream Names API shard frame");
     let changed = split("#![no_core]\npub struct NewApi;");
     let lent = fixture_store();
     let key = admit_api_shard_extent(&lent, first.summary, first.api.as_bytes()).expect("admit API");
@@ -1195,11 +1215,14 @@ fn names_shard_mount_survives_a_private_edit_and_rejects_corruption() {
     drop(mounts);
     let mut corrupt = snap.get_extent(blaze_cas::Key(key.0)).expect("API extent").expect("present");
     corrupt.bytes = &corrupt.bytes[1..];
-    assert!(mount_upstream_api_from_extent(first.summary, &corrupt, &mut ShardMountSet::new_in(Global)).is_err());
+    expect_refusal(mount_upstream_api_from_extent(first.summary, &corrupt, &mut ShardMountSet::new_in(Global)),
+        "global shard extent contract or digest mismatch");
     let extent = snap.get_extent(blaze_cas::Key(key.0)).expect("API extent").expect("present");
-    assert!(mount_upstream_api_from_extent(changed.summary, &extent, &mut ShardMountSet::new_in(Global)).is_err());
+    expect_refusal(mount_upstream_api_from_extent(changed.summary, &extent, &mut ShardMountSet::new_in(Global)),
+        "global shard extent contract or digest mismatch");
     assert!(first.summary.api_changed(&changed.summary));
-    assert!(mount_upstream_api(changed.summary, |_| Some(first.api.as_bytes()), &frame).is_err());
+    expect_refusal(mount_upstream_api(changed.summary, |_| Some(first.api.as_bytes()), &frame),
+        "the upstream API shard digest differs from its Names summary");
 }
 
 #[cfg(test)]
@@ -1427,7 +1450,7 @@ fn rule_21_batch_extents_survive_workspace_changes_and_reject_swapped_slots() {
     publish(&lent, &entries).expect("plant swapped extent");
     lent.commit().expect("commit planted directory");
     let mut rejected = fixture_globals();
-    assert!(matches!(rejected.probe_lent(&lent, &second), Err(CliError::Text { .. })));
+    expect_refusal(rejected.probe_lent(&lent, &second), "global shard extent contract or digest mismatch");
     assert_eq!(rejected.listed(), 0);
 
     // Reusing a matching local extent must still authenticate the imported API.
@@ -1484,15 +1507,16 @@ fn portable_std_maps_once_and_only_mounts_verified_generations() {
     bad.0[31] ^= 1;
     let mut unit = Unit { identity: source.units.get(&names).unwrap().identity, toolchain: true, expires: None, mounted: None };
     let backing = || Backing::Mapped(image.mapping.clone(), range.clone(), sealed_shard_extent_spec(id, expected));
-    assert!(reader.mount_external(names, &mut unit, bad, backing(), None).is_err());
+    expect_refusal(reader.mount_external(names, &mut unit, bad, backing(), None),
+        "the global shard does not match its closed dependency generation");
     assert!(unit.mounted.is_none());
-    assert!(reader.mount_external(names, &mut unit, generation, backing(), Some(0)).is_err());
+    expect_refusal(reader.mount_external(names, &mut unit, generation, backing(), Some(0)),
+        "signed dependency shard expired before mounting or publication");
     assert!(unit.mounted.is_none());
     // Expiry after a successful probe must still prevent CAS admission.
     Arc::make_mut(&mut reader.units).get_mut(&names).unwrap().expires = Some(0);
-    assert!(matches!(reader.commit(&cx, &mut store), Err(CliError::Text {
-        what: "signed dependency shard expired before mounting or publication",
-    })));
+    expect_refusal(reader.commit(&cx, &mut store),
+        "signed dependency shard expired before mounting or publication");
     drop(mounted);
     drop(reader);
     drop(cache);

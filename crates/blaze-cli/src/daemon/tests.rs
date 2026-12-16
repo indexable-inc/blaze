@@ -324,7 +324,9 @@ fn launcher_is_selected_from_each_request_and_never_inherited() -> std::io::Resu
     assert!(request_env(resident()?, &wire).is_err());
     wire[0].1 = "relative".into();
     let invalid = bstd::env::Env::from_vars(request_env(resident()?, &wire)?);
-    assert!(requested_launcher(Some(&invalid)).is_err());
+    let error = requested_launcher(Some(&invalid)).expect_err("relative launcher");
+    assert!(matches!(&error, crate::CliError::Usage(_)));
+    bstd::error::ignored(error, crate::Ignore::AssertedFailure);
     wire.remove(0);
     let unset = bstd::env::Env::from_vars(request_env(resident()?, &wire)?);
     assert_eq!(requested_launcher(Some(&unset)).expect("unset"), None);

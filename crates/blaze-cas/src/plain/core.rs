@@ -48,7 +48,7 @@ use blaze_mem::Kept;
 use blaze_own::Share;
 use blaze_keyed::{
     kind::{Namespace, ReservedTag, Tag, TagReach, reach_of},
-    store::{ALIGN, ENTRY, FOOTER, HEADER, Holder, Put, RowRefused, SEGMENT_MOST, StoreError, StoreFile, TwoValues},
+    store::{ALIGN, ENTRY, FOOTER, Generation, HEADER, Holder, Put, RowRefused, SEGMENT_MOST, StoreError, StoreFile, TwoValues},
 };
 
 use super::extent::{EXTENT_ENVELOPE_HEAD_LEN, EXTENT_TAG, ExtentLoc, checked_record, record_len};
@@ -10150,7 +10150,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 });
             }
             if extent_stream {
-                let loc = mapped.extent_location(entry).map_err(|_| StoreError::Lost {
+                let loc = mapped.checked_extent_location(entry).ok_or_else(|| StoreError::Lost {
                     segment: mapped.seg().id, generation: current, what: "malformed extent stream during compaction",
                 })?;
                 let key = Key(entry.key);
@@ -11971,7 +11971,7 @@ impl<A: Allocator + Clone> Plain<A> {
             if extent_entry(mapped, entry) {
                 // A carried key is a new singleton even when the retired input
                 // held a run. Strip its run padding and recompute its BLPS CRC.
-                let Ok(loc) = mapped.extent_location(entry) else {
+                let Some(loc) = mapped.checked_extent_location(entry) else {
                     return self.commit_refused(scope, StoreError::SweptUnder { key, segment }, roots);
                 };
                 let len = record_len(loc.payload_len, false).expect("a validated record fits without padding");
@@ -12624,9 +12624,9 @@ impl<A: Allocator + Clone> Plain<A> {
                             continue;
                         }
                         let Some((_, entry)) = self.probe(at, &key) else { continue };
-                        let agrees = mapped.extent_location(entry).is_ok_and(|other| {
-                            other.spec == loc.spec && mapped.lend_extent(other, seg.generation)
-                                .is_ok_and(|lend| lend.verify_bytes())
+                        let agrees = mapped.checked_extent_location(entry).is_some_and(|other| {
+                            other.spec == loc.spec && other.checked_lend(mapped.bytes(), mapped.proof(Generation(seg.generation)))
+                                .is_some_and(|lend| lend.verify_bytes())
                         });
                         self.direct_checks.insert(seg.digest.0, agrees);
                     }

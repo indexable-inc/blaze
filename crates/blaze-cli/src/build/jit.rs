@@ -404,12 +404,21 @@ fn failed_or_cancelled_frontend_cannot_publish_a_jit_root() {
         }
         let result = publish_jit(&cx, heap, refused, || budget.commit_boot_only(&lent, heap));
         let success = refused.is_none() && !cancelled;
-        assert_eq!(result.is_ok(), success);
-        if let Some(expected) = refused {
-            let Err(CliError::RunNames(run_names::RunNamesError::Trees { why })) = result else {
-                panic!("lost tree diagnostic");
-            };
-            assert_eq!(why, expected);
+        match result {
+            Ok(_) => assert!(success),
+            Err(error) => {
+                assert!(!success);
+                if let Some(expected) = refused {
+                    let CliError::RunNames(run_names::RunNamesError::Trees { why }) = &error else {
+                        panic!("lost tree diagnostic");
+                    };
+                    assert_eq!(*why, expected);
+                } else {
+                    let message = bstd::mem::format_in!(cx.frame(), "{error}");
+                    assert!(message.as_str().contains("cancelled"));
+                }
+                bstd::error::ignored(error, crate::Ignore::AssertedFailure);
+            }
         }
         lent.commit().expect("even a later commit cannot publish rejected roots");
         assert_eq!(lent.has_root(name.as_str()), success);

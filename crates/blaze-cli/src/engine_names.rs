@@ -562,7 +562,7 @@ impl NamesSidecars<'_> {
             return Err(CliError::Text { what: "the Names API cell disagrees with its generation summary" });
         }
         let api = store.get(cx, Key(summary.api_digest))?
-            .ok_or(CliError::Text { what: "a persisted Names summary references a missing API shard" })?;
+            .ok_or_else(|| CliError::Text { what: "a persisted Names summary references a missing API shard" })?;
         let mounted = global::mount_upstream_api(summary, |id| {
             (id == summary.api_digest).then_some(api.bytes)
         }, frame)?;
@@ -2444,7 +2444,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
             let run = self.running.values().next().ok_or_else(|| CliError::Text { what: "the Names completion queue has no crate worker (engine_names.rs)" })?;
             crate::engine_scripts::wait_finished(cx, run.clock, run.waiter, || self.running.values().any(|r| r.done.is_set()), "a ready crate scope to finish", self.running.len())?;
             self.running.iter().find(|(_, r)| r.done.is_set()).map(|(&name, _)| name)
-                .ok_or(CliError::Text { what: "no completed Names task remained ready after the wait" })
+                .ok_or_else(|| CliError::Text { what: "no completed Names task remained ready after the wait" })
         };
         #[cfg(test)]
         let name = if let Some((tick, name)) = self.next_virtual() {
@@ -5610,9 +5610,14 @@ mod proc_macro_reads_tests {
         let mut bytes = api_summary_bytes(generation, split.summary);
         let summary = read_api_summary(generation, &bytes).expect("read matching generation");
         assert_eq!(summary, split.summary);
-        assert!(read_api_summary(other, &bytes).is_err());
+        let reject = |generation, bytes: &[u8]| match read_api_summary(generation, bytes) {
+            Err(CliError::Text { what }) => assert_eq!(what, "invalid or mismatched Names API summary for this generation"),
+            Err(error) => panic!("unexpected summary failure: {error:?}"),
+            Ok(_) => panic!("accepted mismatched Names API summary"),
+        };
+        reject(other, &bytes);
         bytes[16] ^= 1;
-        assert!(read_api_summary(generation, &bytes).is_err());
+        reject(generation, &bytes);
         let (defines, exports_id) = cells_of(
             task,
             &rec,

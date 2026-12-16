@@ -752,7 +752,11 @@ impl<'f> Scripts<'f> {
         let table = crate::work::unwinding(|| {
             let rows = blaze_world::script_setting::probe_table(
                 world, Side::Target, crate::graph::TRIPLE, tool.0, &mut features, alloc,
-            ).map_err(|error| said(frame, format_args!("the probe table: {error}")))?;
+            ).map_err(|error| {
+                let failure = said(frame, format_args!("the probe table: {error}"));
+                bstd::error::ignored(error, crate::Ignore::ReturnedAsText);
+                failure
+            })?;
             let held: &'f Arc<std::vec::Vec<Row>> = blaze_own::Box::into_bump_ref(
                 blaze_own::Box::new_in(Arc::new(rows.to_vec()), frame),
             );

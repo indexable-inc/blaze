@@ -361,8 +361,9 @@ pub fn sort_unstable<T: Ord>(v: &mut [T]) {
     <T as Spec>::unstable(v);
 }
 
-/// Unstable sort of `v` by `compare`, in place: core's.
-pub fn sort_unstable_by<T>(v: &mut [T], compare: impl FnMut(&T, &T) -> core::cmp::Ordering) {
+/// Core's unstable sort only permutes the slice, preserving every linear element
+/// even if the comparison panics.
+pub fn sort_unstable_by<T>(#[blaze::consumes] v: &mut [T], compare: impl FnMut(&T, &T) -> core::cmp::Ordering) {
     v.sort_unstable_by(compare);
 }
 

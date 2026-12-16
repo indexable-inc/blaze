@@ -1089,7 +1089,7 @@ where
         let insert_at = match self.peer_index.binary_search_by_key(&peer_id, |(id, _)| *id) {
             Ok(at) => {
                 let Some(peer) = self.peer_index.get(at)
-                    .and_then(|&(_, idx)| self.peers.get_mut(idx))
+                    .and_then(|&(_, idx)| self.peers.get_mut_at(idx))
                 else {
                     return Err(TransportError::UnknownPeer { peer_id });
                 };
@@ -1271,7 +1271,7 @@ where
                 let offer_guard = LinearGuard::new(offer, |o| o.drop_with(alloc));
                 let slice_id = offer_guard.slice_id;
 
-                let (drop_offer, latency_ms) = match self.peers.get_mut(peer_idx) {
+                let (drop_offer, latency_ms) = match self.peers.get_mut_at(peer_idx) {
                     Some(peer) => {
                         peer.frames_received = peer.frames_received.saturating_add(1);
                         if peer.remaining_drop_offers > 0 {
@@ -1322,7 +1322,7 @@ where
             }
             WireFrame::BlobChunk(chunk) => {
                 let chunk_guard = LinearGuard::new(chunk, |c| c.drop_with(alloc));
-                if let Some(peer) = self.peers.get_mut(peer_idx) {
+                if let Some(peer) = self.peers.get_mut_at(peer_idx) {
                     peer.frames_received = peer.frames_received.saturating_add(1);
                     peer.blobs_received = peer.blobs_received.saturating_add(1);
                     if peer.cas.contains_blob(&chunk_guard.digest) {
@@ -1341,7 +1341,7 @@ where
                 let req_guard = LinearGuard::new(req, |r| r.drop_with(alloc));
                 let slice_id = req_guard.slice_id;
 
-                let (drop_slice, peer_cfg) = match self.peers.get_mut(peer_idx) {
+                let (drop_slice, peer_cfg) = match self.peers.get_mut_at(peer_idx) {
                     Some(peer) => {
                         peer.frames_received = peer.frames_received.saturating_add(1);
                         if peer.remaining_drop_slices > 0 {
@@ -1656,7 +1656,7 @@ where
         let Some(&peer_idx) = sorted_map_get(self.peer_index.as_slice(), &peer) else {
             return;
         };
-        if let Some(slot) = self.peers.get_mut(peer_idx) {
+        if let Some(slot) = self.peers.get_mut_at(peer_idx) {
             slot.record_cancel(slice_id);
         }
     }
@@ -1665,7 +1665,7 @@ where
         let Some(&peer_idx) = sorted_map_get(self.peer_index.as_slice(), &peer) else {
             return;
         };
-        if let Some(slot) = self.peers.get_mut(peer_idx) {
+        if let Some(slot) = self.peers.get_mut_at(peer_idx) {
             slot.closed = true;
             slot.disconnect_emitted = true;
         }

@@ -2,6 +2,7 @@
 //! Admit only heads for which equality of Shape implies equality of Self.
 //! A fingerprint is never evidence for a semantic verdict.
 
+use blaze_hash::HashMap;
 use blaze_own::{Alloc, Vec};
 
 use crate::{
@@ -133,7 +134,7 @@ fn ordinary(def: &TraitDef<'_>) -> bool {
         && def.lang.is_none()
 }
 
-fn priority(def: &TraitDef<'_>) -> u8 {
+fn priority(def: &TraitDef<'_>) -> usize {
     if matches!(def.lang, Some(LangItem::Copy | LangItem::Clone | LangItem::Send
             | LangItem::Sync | LangItem::Sized | LangItem::Unpin | LangItem::Drop
             | LangItem::DropWith | LangItem::FmtDebug | LangItem::PartialEq | LangItem::Eq
@@ -185,7 +186,7 @@ impl Masks {
 /// scope. Do not reuse across scope changes or with local assumptions.
 /// Rows are sorted by exact head, impl keys packed by row then slot.
 pub struct TraitBitMatrix<'a> {
-    slots: Vec<ItemKey, Alloc<'a>>,
+    slots: HashMap<ItemKey, usize, Alloc<'a>>,
     heads: Vec<Shape, Alloc<'a>>,
     rows: Vec<Masks, Alloc<'a>>,
     bases: Vec<u32, Alloc<'a>>,
@@ -217,33 +218,34 @@ impl<'a> TraitBitMatrix<'a> {
             reads.lang_item(LangItem::Hash)?,
             reads.lang_item(LangItem::FmtDebug)?,
         ];
-        let mut definitions = Vec::new_in(alloc);
-        for (i, &key) in traits.iter().enumerate() {
+        // Three stable buckets preserve caller order within each priority.
+        let mut definitions = [Vec::new_in(alloc), Vec::new_in(alloc), Vec::new_in(alloc)];
+        for &key in traits {
             if let Some(def) = reads.trait_def(key)? {
                 let builtin = builtins.contains(&Some(key));
                 let rank = if builtin { 0 } else { priority(&def) };
-                definitions.push((rank, i, key, !builtin && ordinary(&def)));
+                definitions[rank].push((key, !builtin && ordinary(&def)));
             }
         }
-        definitions.sort_unstable();
-        let mut slots = Vec::new_in(alloc);
+        let mut slots = HashMap::new_in(alloc);
         let mut columns = Vec::new_in(alloc);
         let mut tracked = [0; 2];
         let mut blanket_or_wildcard_mask = [0; 2];
-        for &(_, _, key, ordinary) in definitions.iter() {
+        for &(key, ordinary) in definitions.iter().flat_map(|group| group.iter()) {
             if slots.len() == 128 {
                 break;
             }
-            if slots.contains(&key) {
+            if slots.contains_key(&key) {
                 continue;
             }
             let eligible = ordinary && reads.impls_of(key, Shape::Param)?.is_empty();
-            let (word, flag) = bit(slots.len());
+            let slot = slots.len();
+            let (word, flag) = bit(slot);
             tracked[word] |= flag;
             if !eligible {
                 blanket_or_wildcard_mask[word] |= flag;
             }
-            slots.push(key);
+            slots.insert(key, slot);
             columns.push(Column { key, eligible });
         }
         let mut rows = Vec::with_capacity_in(heads.len(), alloc);
@@ -271,7 +273,7 @@ impl<'a> TraitBitMatrix<'a> {
     }
 
     pub fn slot(&self, key: ItemKey) -> Option<usize> {
-        self.slots.iter().position(|&k| k == key)
+        self.slots.get(&key).copied()
     }
 
     /// Unknown heads have no eligible bits, including for negative proofs.

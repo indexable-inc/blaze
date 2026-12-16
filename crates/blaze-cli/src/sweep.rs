@@ -2514,7 +2514,7 @@ impl<'f> Leaves<'f> {
         });
         let name_bytes = order.iter().try_fold(0usize, |size, &index| {
             size.checked_add(rows.path(&rows.rows[index as usize]).len())
-        }).ok_or(CliError::Text { what: "leaf name column size overflow" })?;
+        }).ok_or_else(|| CliError::Text { what: "leaf name column size overflow" })?;
         let name_count = u32::try_from(name_bytes).map_err(too_big)?;
         // Rows may come from another answer or precede an overlay edit. Certify
         // each covered observation at seal time, including absent alternatives.
@@ -2542,7 +2542,7 @@ impl<'f> Leaves<'f> {
         let size = order.len().checked_mul(4 + ROW)
             .and_then(|n| n.checked_add(HEADER + trailer))
             .and_then(|n| n.checked_add(name_bytes))
-            .ok_or(CliError::Text { what: "leaf table size overflow" })?;
+            .ok_or_else(|| CliError::Text { what: "leaf table size overflow" })?;
         let mut bytes = Vec::with_capacity_in(size, frame);
         bytes.extend_from_slice(LEAVES_MAGIC);
         bytes.extend_from_slice(&u32::try_from(order.len()).map_err(too_big)?.to_le_bytes());
@@ -2657,7 +2657,11 @@ mod tests {
         let journal = crate::journal_sweep::Taken::direct_sweep(&clock, frame);
         let marked = journal.marked(&last, frame).expect("marks");
         assert_eq!(marked.as_slice(), &[false, false]);
-        assert!(matches!(follow.follow_marked(&cx, &root, None, &last, Some(&[false]), frame), Err(CliError::Text { .. })));
+        let Err(error) = follow.follow_marked(&cx, &root, None, &last, Some(&[false]), frame) else {
+            panic!("accepted invalid marks");
+        };
+        assert!(matches!(&error, CliError::Text { .. }));
+        bstd::error::ignored(error, crate::Ignore::AssertedFailure);
         let before = tree.stats_snapshot();
         let (warm, count) = follow.follow_marked(&cx, &root, None, &last, None, frame).expect("warm");
         assert_eq!((count, warm.looks.asked), (0, 0));
@@ -2672,7 +2676,11 @@ mod tests {
         }
         assert!(tree.stats_snapshot().stat_calls_avoided > before.stat_calls_avoided);
         tree.apply_workspace_edit(path, b"fn main(){ }", None).expect("edit");
-        assert!(matches!(follow.follow_marked(&cx, &root, None, &last, Some(marked.as_slice()), frame), Err(CliError::Text { .. })));
+        let Err(error) = follow.follow_marked(&cx, &root, None, &last, Some(marked.as_slice()), frame) else {
+            panic!("accepted invalid marks");
+        };
+        assert!(matches!(&error, CliError::Text { .. }));
+        bstd::error::ignored(error, crate::Ignore::AssertedFailure);
         let dirty = journal.marked(&last, frame).expect("updated marks");
         assert_eq!(dirty.as_slice(), &[true, true]);
         let (edited, count) = follow.follow_marked(&cx, &root, None, &last, Some(dirty.as_slice()), frame).expect("changed");
@@ -2969,13 +2977,17 @@ mod tests {
         assert!(Leaves::of(&prior).expect("previous format").1.is_some());
         let mut malformed = bytes.to_vec();
         malformed[12..16].copy_from_slice(&257u32.to_le_bytes());
-        assert!(matches!(Leaves::of(&malformed), Err(CliError::Leaves(WireError { at: 12, .. }))));
+        let Err(error) = Leaves::of(&malformed) else { panic!("accepted malformed leaves") };
+        assert!(matches!(&error, CliError::Leaves(WireError { at: 12, .. })));
+        bstd::error::ignored(error, crate::Ignore::AssertedFailure);
         let (leaves, older) = Leaves::of(&bytes).expect("read back");
         assert!(older.is_none());
         for (offset, value) in [(1, DIRECT_PATH), (2, 1), (3, 1)] {
             let mut bad = bytes.to_vec();
             bad[leaves.row_at + offset] = value;
-            assert!(matches!(Leaves::of(&bad), Err(CliError::Leaves(_))));
+            let Err(error) = Leaves::of(&bad) else { panic!("accepted invalid leaves") };
+            assert!(matches!(&error, CliError::Leaves(_)));
+            bstd::error::ignored(error, crate::Ignore::AssertedFailure);
         }
         let read: std::vec::Vec<(LeafKind, &str, u8, ContentId)> =
             (0..leaves.len()).map(|k| (leaves.row(k).kind, leaves.path(k), leaves.row(k).flags, leaves.row(k).id)).collect();

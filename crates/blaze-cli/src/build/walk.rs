@@ -497,6 +497,7 @@ mod window_tests {
             let err = window.finish_row(next, &cx, heap).expect_err("stop behind slow row");
             let message = bstd::mem::format_in!(cx.frame(), "{err}");
             assert!(message.as_str().contains(if cancelled { "cancelled" } else { "missing dependency" }));
+            bstd::error::ignored(err, crate::Ignore::AssertedFailure);
             let mut abandoned = [0; 3];
             window.cancel(|row| abandoned[row] += 1);
             assert_eq!(abandoned, [1; 3]);
@@ -588,7 +589,10 @@ mod window_tests {
             for index in order {
                 let row = 7 + 2 * index;
                 window.finish_row(completed(row, entries[index]), &cx, heap).expect("first completion");
-                assert!(window.finish_row(completed(row, entries[index]), &cx, heap).is_err());
+                let error = window.finish_row(completed(row, entries[index]), &cx, heap).expect_err("duplicate completion");
+                let message = bstd::mem::format_in!(cx.frame(), "{error}");
+                assert!(message.as_str().contains("duplicate or unknown worker completion"));
+                bstd::error::ignored(error, crate::Ignore::AssertedFailure);
                 while let Some((key, done)) = window.take_ready(10) {
                     let Ok(CompileSuccess::Made(bytes)) = done.result else { panic!("expected emitted code") };
                     assert_eq!(key, keys[accepted]);
@@ -598,7 +602,10 @@ mod window_tests {
                 }
             }
             assert_eq!(accepted, 2);
-            assert!(window.finish_row(completed(7, entries[0]), &cx, heap).is_err());
+            let error = window.finish_row(completed(7, entries[0]), &cx, heap).expect_err("retired completion");
+            let message = bstd::mem::format_in!(cx.frame(), "{error}");
+            assert!(message.as_str().contains("duplicate or unknown worker completion"));
+            bstd::error::ignored(error, crate::Ignore::AssertedFailure);
             assert!(window.slots.is_empty());
         }
     }
@@ -2290,15 +2297,19 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     let early_sync = synced.map(|_| ()).map_err(|errors| {
         host.infra_error(format_args!("cold JIT shard durability barrier: {errors:?}"))
     });
-    let mut walk_res = walk_res;
-    for barrier in [worker_sync, early_sync] {
-        if let Err(error) = barrier {
-            walk_res = Err(match walk_res {
-                Ok(()) => error,
-                Err(primary) => host.infra_error(format_args!("{primary}, additional barrier failure: {error}")),
-            });
+    let combine = |result: Result<(), CliError>, barrier: Result<(), CliError>| {
+        match (result, barrier) {
+            (result, Ok(())) => result,
+            (Ok(()), Err(error)) => Err(error),
+            (Err(primary), Err(error)) => {
+                let failure = host.infra_error(format_args!("{primary}, additional barrier failure: {error}"));
+                bstd::error::ignored(primary, crate::Ignore::ReturnedAsText);
+                bstd::error::ignored(error, crate::Ignore::ReturnedAsText);
+                Err(failure)
+            }
         }
-    }
+    };
+    let walk_res = combine(combine(walk_res, worker_sync), early_sync);
     match walk_res {
         Ok(()) => {
             host.flush_staged_puts()?;

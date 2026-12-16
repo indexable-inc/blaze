@@ -4020,7 +4020,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             subject = inner;
         }
         match self.node(subject)? {
-            PNode::FnPtr(..) => self.relate_fn_ptr_sig(subject, args_tuple, &akids, want_output),
+            PNode::FnPtr(..) => self.relate_fn_ptr_sig(subject, args_tuple, &akids, want_output, Variance::Co),
             PNode::Closure { owner, ordinal, .. } if owner == self.owner.item() => {
                 let owner_ref: &'c dyn Owner = self.owner;
                 let Some(csig) = owner_ref.closure_sig(ordinal) else { return Ok(None) };
@@ -4032,7 +4032,11 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                     }
                 }
                 let sig_side = Side { ty: csig.sig_ty, slots: Slots::CallerEnv { col: csig.col, env: cenv } };
-                self.relate_fn_ptr_sig(sig_side, args_tuple, &akids, want_output)
+                // The closure implements Fn<Args> for its inferred argument tuple.
+                // Equate that tuple with the trait argument. For &'s T this lets
+                // the goal's T: 's discharge the corresponding requirement on
+                // the closure input, even when T itself has covariant slots.
+                self.relate_fn_ptr_sig(sig_side, args_tuple, &akids, want_output, Variance::In)
             }
             PNode::FnDef(fn_item, _) => {
                 let selected: &'c dyn Selected = self.selected;
@@ -4218,6 +4222,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         args_tuple: Side<'c>,
         akids: &Kids<'c>,
         want_output: Option<Side<'c>>,
+        input_variance: Variance,
     ) -> Result<Option<Side<'c>>, Refused> {
         self.fits(fn_ptr)?;
         let fkids = self.kids_of(fn_ptr)?;
@@ -4246,7 +4251,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 let (fin, fr) = self.kid(fn_ptr, &fkids, frest, k)?;
                 arest = ar;
                 frest = fr;
-                self.walk_with_binder(arg, fin, Variance::Co, BinderCtx::FnPtr(Variance::Contra), 1)?;
+                self.walk_with_binder(arg, fin, input_variance, BinderCtx::FnPtr(Variance::Contra), 1)?;
             }
             let (fn_out, _) = self.kid(fn_ptr, &fkids, frest, n_in)?;
             if let Some(term) = want_output {

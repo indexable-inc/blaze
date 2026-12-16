@@ -176,11 +176,11 @@ pub enum Callee {
     /// each generic parameter index `i < 64` appearing in a non-`#[blaze::consumes]` input
     /// without `#[blaze::linear]`. An unresolved obligation at the call is [`LinearKind::GenericSink`].
     Generic { unmarked_input_params: u64 },
-    /// A test of its `&` receiver's variant (`Option::is_none`, `Option::is_some`): given nothing
+    /// A test of its `&` receiver's variant (Option and Result predicates): given nothing
     /// by value; when its `bool` is switched on right after, the receiver is variant `on_true`
     /// on the `true` edge and `on_false` on the other (variant indices of the receiver's enum),
     /// so `if x.is_none() { x = Some(e) }` overwrites nothing ([`Pass::new`]'s tests).
-    Discriminates { on_true: u32, on_false: u32 },
+    Discriminates { adt: ItemKey, on_true: u32, on_false: u32 },
 }
 
 /// One live lexical candidate binding visible at a `DropWith<C>` drop point.
@@ -1383,7 +1383,15 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                 None => (true, true),
             };
             let here_unique = if let (Some(Proj::Deref), Some(u)) = (row.proj, row.parent) {
-                matches!(p.ty.get(u.index()).copied().flatten().map(|t| p.types.tys.node(t)), Some(Ok(PNode::Ref(Mutbl::Mut, _))))
+                // A captured &mut place is a synthetic reference (Slot::Ref).
+                // Its ownership row has no PTy, but its local records the borrow
+                // kind. As with an explicit &mut, only calls reaching that local
+                // can invalidate an emptiness proof about its referent.
+                let parent = flow.places[u.index()];
+                matches!(p.ty[u.index()].map(|t| p.types.tys.node(t)), Some(Ok(PNode::Ref(Mutbl::Mut, _))))
+                    || (parent.parent.is_none() && (1..=lower.env_now.len()).contains(&parent.local.index())
+                        && p.ty[u.index()].is_none()
+                        && lower.local_ty.get(parent.local.index()).is_some_and(|t| t.wrap == Some(Mutbl::Mut)))
             } else {
                 true
             };
@@ -1525,8 +1533,11 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             let StmtKind::Switch { on, .. } = row.kind else { continue };
             let s = Stmt(i as u32);
             let Some((call, arg)) = p.tested(s, on) else { continue };
-            let Some(Callee::Discriminates { on_true, on_false }) = p.callee_at(call) else { continue };
+            let Some(Callee::Discriminates { adt, on_true, on_false }) = p.callee_at(call) else { continue };
             let Some(q) = p.referent(arg) else { continue };
+            if !matches!(p.adt_of(q), Some((k, _)) if k == adt) {
+                continue;
+            }
             // Nothing between the test and the switch writes the receiver's local.
             let ql = flow.places[q.index()].local;
             let written = (call.0 + 1..s.0).any(|j| matches!(flow.stmt(Stmt(j)).kind, StmtKind::Assign { dest, .. } if flow.places[dest.index()].local == ql));

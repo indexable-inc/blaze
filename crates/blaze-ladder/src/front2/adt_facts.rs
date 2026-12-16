@@ -34,7 +34,7 @@ use super::borrows_unmade::AdtUnmade;
 
 /// The version of the facts' form and rules: in every domain below, so a change of either
 /// moves every digest.
-pub const ADT_FACTS_VERSION: u32 = 3;
+pub const ADT_FACTS_VERSION: u32 = 4;
 
 /// The `detail` of a `BorrowAdt` read row that says an ADT's head was read by the group
 /// computation (detail 0 is borrow_reads.rs `adt_read`'s).

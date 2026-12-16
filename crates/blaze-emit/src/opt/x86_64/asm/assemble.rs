@@ -474,40 +474,41 @@ fn gpr_32_64(token: &[u8]) -> Result<Gpr, &'static str> {
 }
 
 /// One statement, its comments gone.
-fn statement(mut stmt: &[u8], st: &mut State<'_, impl ByteSink>) -> Result<(), &'static str> using alloc: Alloc<'_> {
+fn statement(stmt: &[u8], st: &mut State<'_, impl ByteSink>) -> Result<(), &'static str> using alloc: Alloc<'_> {
     // Peel zero or more leading local numeric labels (`2:` or `2: <stmt>`).
+    let stmt = stmt.trim_ascii_end();
+    let mut at = 0;
     let (mnemonic, rest) = loop {
-        stmt = stmt.trim_ascii();
-        if stmt.is_empty() {
+        while at < stmt.len() && stmt[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        if at == stmt.len() {
             return Ok(());
         }
-        let split = stmt.iter().position(u8::is_ascii_whitespace).unwrap_or(stmt.len());
-        let (first, tail) = stmt.split_at(split);
-        if let Some(label_tok) = first.strip_suffix(b":") {
-            if !label_tok.is_empty() && label_tok.iter().all(u8::is_ascii_digit) {
-                let num = core::str::from_utf8(label_tok)
-                    .ok()
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .ok_or("a numeric label out of u32 range in an x86-64 `asm!` template")?;
-                st.define_label(num)?;
-                stmt = tail;
-                continue;
-            }
+        let start = at;
+        while at < stmt.len() && !stmt[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        let first = &stmt[start..at];
+        while at < stmt.len() && stmt[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        let label = if let Some(digits) = first.strip_suffix(b":") {
+            digits
+        } else if stmt.get(at) == Some(&b':') {
+            at += 1;
+            first
+        } else {
+            break (first, &stmt[at..]);
+        };
+        if label.is_empty() || !label.iter().all(u8::is_ascii_digit) {
             return Err("a non-numeric label in an x86-64 `asm!` template");
         }
-        if let Some(after_colon) = tail.trim_ascii_start().strip_prefix(b":") {
-            if !first.is_empty() && first.iter().all(u8::is_ascii_digit) {
-                let num = core::str::from_utf8(first)
-                    .ok()
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .ok_or("a numeric label out of u32 range in an x86-64 `asm!` template")?;
-                st.define_label(num)?;
-                stmt = after_colon;
-                continue;
-            }
-            return Err("a non-numeric label in an x86-64 `asm!` template");
-        }
-        break (first, tail.trim_ascii());
+        let num = core::str::from_utf8(label)
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .ok_or("a numeric label out of u32 range in an x86-64 `asm!` template")?;
+        st.define_label(num)?;
     };
 
     if mnemonic.first() == Some(&b'.') {
@@ -933,6 +934,8 @@ mod tests {
 
     #[test]
     fn interleaved_and_repeated_numeric_labels() {
+        assert_eq!(bytes("  2 :\t3: 4 :nop  ; jmp 2b").unwrap().as_slice(),
+            bytes("2: nop; jmp 2b").unwrap().as_slice());
         let code = bytes("jmp 2f; jmp 3f; jmp 2f; 2: jmp 2b; jmp 2f; 3: 2: jmp 2b").unwrap();
         assert_eq!(code.len(), 30);
         for (jump, delta) in code.chunks_exact(5).zip([10i32, 15, 0, -5, 0, -5]) {

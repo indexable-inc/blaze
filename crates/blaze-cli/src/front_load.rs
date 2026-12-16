@@ -3941,10 +3941,10 @@ mod tests {
         let conflict = ScopeRecords::for_run(&empty, 1, heap);
         let alias = PackFile { key: a.key, ..b };
         conflict.pack_outlines.outline_window(&cx, &empty, 0, krate, [Ok(a), Ok(alias)].into_iter()).expect("planted collision");
-        assert!(matches!(
-            conflict.persist_pack_outlines(&cx, &mut store, &lent, launch, toolchain, |_| false),
-            Err(CliError::Start(crate::engine_start::StartError::PackConflict { key })) if key == a.key
-        ));
+        let error = conflict.persist_pack_outlines(&cx, &mut store, &lent, launch, toolchain, |_| false)
+            .expect_err("conflicting outlines");
+        assert!(matches!(&error, CliError::Start(crate::engine_start::StartError::PackConflict { key }) if *key == a.key));
+        bstd::error::ignored(error, crate::Ignore::AssertedFailure);
         let pending = conflict.pack_outlines.journal.as_ref().expect("journal").read();
         assert_eq!(pending.dirty.len(), 2);
         assert_eq!(pending.pins.len(), 2);

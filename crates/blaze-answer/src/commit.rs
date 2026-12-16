@@ -107,10 +107,12 @@ impl<'m> Effects<'m> {
         with (alloc = buffers.alloc) {
             buffers.writes.reserve(1);
             let bytes = encode_root(self.serial, tree, &self.lines, summary, &buffers.segments);
-            buffers.writes.push(Write::Root { bytes });
-        }
-        if plant == Plant::RootFirst {
-            buffers.writes.rotate_right(1);
+            let root = Write::Root { bytes };
+            if plant == Plant::RootFirst {
+                buffers.writes.insert_shift(0, root);
+            } else {
+                buffers.writes.push(root);
+            }
         }
         self
     }

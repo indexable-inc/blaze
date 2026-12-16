@@ -4410,15 +4410,17 @@ pub(super) fn witness_and_decide<'n, 'a, S: NamesSource<'n>>(
         let langs = BorrowLangs::of(r.index);
         let facts = gather_facts(r, body.owner, done, langs, scratch);
         append_fact_reads(&facts, reads);
-        let reader = r.store.regions.reader(scratch);
-        let lowering = facts.read_by(&reader, r.store.tys.view());
         // Facts the gathering could not read or answer lower no block, so each stalled row is
         // `FutureWitness`, never a pass decided on a default (rule 3).
         let whole = facts.unread().is_none() && facts.unknown().is_empty();
-        if whole && let Ok(tys) = body.tys.view(&r.store.tys) {
-            let view = body.typeck.view(tys);
-            let requirements = Requirements::new_in(scratch);
-            interiors.witness_all(&view, done, &NestedFacts::with_requirements(lowering, &requirements), scratch);
+        if whole {
+            if let Ok(tys) = body.tys.view(&r.store.tys) {
+                let reader = r.store.regions.reader(scratch);
+                let lowering = facts.read_by(&reader, r.store.tys.view());
+                let view = body.typeck.view(tys);
+                let requirements = Requirements::new_in(scratch);
+                interiors.witness_all(&view, done, &NestedFacts::with_requirements(lowering, &requirements), scratch);
+            }
         }
         decide_stalled_goals(r, body, done, &interiors, reads, scratch, alloc)
     });

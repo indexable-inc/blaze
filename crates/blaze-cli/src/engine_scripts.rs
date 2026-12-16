@@ -107,7 +107,7 @@ fn admits_source(
     script: UnitId, planned: Option<&PlannedProbe>,
 ) -> Result<bool, CliError> {
     let unit = graph.units.get(script.index())
-        .ok_or(CliError::Text { what: "build-script module is outside the unit graph" })?;
+        .ok_or_else(|| CliError::Text { what: "build-script module is outside the unit graph" })?;
     Ok(script_patches_enabled(handles) && planned.is_none()
         && !build_scripts::requires_archive(unit.name.as_str())
         && unit.kind == blaze_unit_graph::UnitKind::BuildScript
@@ -2176,7 +2176,7 @@ impl<'f> ScriptsStage<'f> {
                                 || self.runs.binary_search_by_key(&input.name, |run| run.task.planned.name)
                                     .is_ok_and(|at| input.out == source_module(self.runs[at].task.key)))
                     }) {
-                        let world = names.names.as_ref().ok_or(CliError::Text { what: "missing source script world" })?;
+                        let world = names.names.as_ref().ok_or_else(|| CliError::Text { what: "missing source script world" })?;
                         let made = world.made_or_make(cx, handles.root, store, handles.env, crate::names::NeededBy::ScriptJob)?
                             .map_err(EngineCheckError::NamesWorld)?;
                         let module = made.script_module(input.name.subject).ok_or(EngineCheckError::MissingEntry {
@@ -2558,7 +2558,7 @@ impl<'f> ScriptsStage<'f> {
         }
         let (answer, start, end) = taken.ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsOutput, key: name })?;
         if matches!(&answer, WorkerOutput::Run(run) if matches!(&run.did, Ok(Ran::NeedsModule))) {
-            let mut resume = source.ok_or(CliError::Text { what: "a native script requested another compile" })?;
+            let mut resume = source.ok_or_else(|| CliError::Text { what: "a native script requested another compile" })?;
             let Some(wanted) = resume.admission.pending_module() else {
                 return Err(CliError::Text { what: "missing source module identity" });
             };
@@ -3368,7 +3368,7 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
         // the queue's copy. Keep both views identical even on restored tasks.
         let expanded;
         let handles = if elided.len() != handles.elided_macros.len() && names.names.as_ref().is_some_and(|n| n.procs().is_none()) {
-            let side = handles.side.ok_or(CliError::Text { what: "missing macro side for audited exports" })?;
+            let side = handles.side.ok_or_else(|| CliError::Text { what: "missing macro side for audited exports" })?;
             let side = self.scripts.jobs.alloc(crate::proc_runner::MacroSide {
                 elided_macros: elided,
                 place: crate::macros::Place { ..side.place },

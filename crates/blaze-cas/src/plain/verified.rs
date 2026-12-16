@@ -34,7 +34,7 @@ use blaze_int::Int;
 use blaze_keyed::store::{ALIGN, ENTRY, Generation, HEADER, SegmentId, SegmentProof, StoreError};
 use blaze_own::Share;
 
-use super::extent::{ExtentError, ExtentLend, ExtentLoc};
+use super::extent::{ExtentError, ExtentLend, ExtentLoc, checked_record};
 use super::format::{self, Entry, Segment, record_crc};
 use super::par::{Par, Serial};
 use super::sidecar::{self, SIDECAR_ALLOC, SealedAccel};
@@ -283,13 +283,18 @@ impl Verified {
         self.seg.run(self.map.bytes())
     }
 
-    pub(super) fn extent_location(&self, entry: Entry) -> Result<ExtentLoc, ExtentError> {
-        let Ok(start) = entry.at.narrow::<usize>() else {
-            return Err(ExtentError::LengthOverflow);
-        };
+    /// Check the mapped envelope before the caller chooses its failure policy.
+    pub(super) fn checked_extent_location(&self, entry: Entry) -> Option<ExtentLoc> {
+        let Ok(start) = entry.at.narrow::<usize>() else { return None };
         let len = entry.len.widen_to::<usize>();
-        let record = self.bytes().get(start..).and_then(|tail| tail.get(..len)).ok_or(ExtentError::CorruptEnvelope)?;
-        ExtentLoc::from_record(&self.seg, entry, record)
+        let record = self.bytes().get(start..)?.get(..len)?;
+        checked_record(&self.seg, entry, record)
+    }
+
+    pub(super) fn extent_location(&self, entry: Entry) -> Result<ExtentLoc, ExtentError> {
+        self.checked_extent_location(entry).ok_or_else(|| {
+            if entry.at > usize::MAX.widen_to::<u64>() { ExtentError::LengthOverflow } else { ExtentError::CorruptEnvelope }
+        })
     }
 
     pub(super) fn lend_extent(&self, loc: ExtentLoc, generation: u64) -> Result<ExtentLend<'_>, ExtentError> {

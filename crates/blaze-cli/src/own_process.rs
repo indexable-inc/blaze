@@ -140,6 +140,8 @@ enum Ignore {
     OsrSourceUnavailable,
     /// Withdrawing speculative in-flight walk jobs when switching modes or after the child exited.
     WithdrawInFlight,
+    AfterFirstTierFailure,
+    ShutdownReported,
 }
 
 impl bstd::error::Why for Ignore {
@@ -149,6 +151,8 @@ impl bstd::error::Why for Ignore {
             Ignore::Unsaid => "unsaid: a line to stderr failed while the run's own outcome was still to be returned; the run's error, or the first failed line when the run did not fail, is returned instead",
             Ignore::OsrSourceUnavailable => "osr-source-unavailable: the baseline code record could not be read, so this OSR request ends and the active loop continues",
             Ignore::WithdrawInFlight => "withdraw-in-flight: abandoning speculative in-flight walk jobs when switching to serial mode or after child exit failed; the run's own outcome is preserved",
+            Ignore::AfterFirstTierFailure => "after-first-tier-failure: the first callback failure already prevents publication and is reported after draining the workers",
+            Ignore::ShutdownReported => "shutdown-reported: the run failure takes precedence over a secondary shutdown diagnostic",
         }
     }
 }
@@ -298,6 +302,21 @@ fn fleet_binding(ptr: CasKey, bytes: &[u8], isa: Isa, alloc: Alloc<'_>) -> Resul
     Ok(FleetBinding { ptr, rec: CasKey(ContentId::of(domain, bytes)), manifest })
 }
 
+// The signed snapshot reader returns static diagnostics. Distinguish conflicts
+// from missing or malformed pointers and preserve the failed store operation.
+fn fleet_store_error(why: LentError) -> &'static str {
+    match why {
+        LentError::Store { doing, .. } => doing,
+        LentError::TwoValues { .. } => "fleet cache record conflicts with stored bytes",
+        LentError::Arena { .. } | LentError::ArenaReserve { .. } => "fleet cache store allocation failed",
+        LentError::NotWritable { .. } => "fleet cache namespace is read only",
+        LentError::PointerTag { .. } => "fleet cache record has the wrong kind",
+        LentError::PointsAtNothing { .. } | LentError::TargetGone { .. } => "fleet cache pointer target is missing",
+        LentError::TargetTag { .. } => "fleet cache pointer target has the wrong tag",
+        LentError::PointerForm { .. } => "fleet cache pointer is malformed",
+    }
+}
+
 /// The signed index authenticates the program and machine lookup key.
 fn hydrate_fleet_pgo<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
@@ -353,7 +372,6 @@ fn hydrate_fleet_pgo<D: Driver>(
             return Err(why);
         }
     };
-    let store_error = |_: LentError| "fleet cache could not persist a verified record";
     for &(binding, code) in records.iter() {
         let FleetBinding { ptr, rec, manifest } = binding;
         let tag = ReservedTag::Code.tag();
@@ -366,8 +384,11 @@ fn hydrate_fleet_pgo<D: Driver>(
                 false
             }
             Err(LentError::PointerTag { .. }) => match lent.pointed(tag, &ptr) {
-                Err(LentError::TargetTag { .. }) if !manifest => {
-                    match load_opt_cas(lent, ptr, isa).map_err(store_error)? {
+                Err(LentError::TargetTag { .. }) => {
+                    if manifest {
+                        return Err("fleet manifest pointer target has the wrong tag");
+                    }
+                    match load_opt_cas(lent, ptr, isa).map_err(fleet_store_error)? {
                         OptLookup::Hit((_, _, proof)) if proof.bytes() == code => false,
                         OptLookup::Hit(_) | OptLookup::Malformed | OptLookup::Miss | OptLookup::RejectedDependency => {
                             return Err("fleet optimized code conflicts with a stored extent");
@@ -377,20 +398,20 @@ fn hydrate_fleet_pgo<D: Driver>(
                 Ok(Some(target)) if !manifest && target != rec => return Err("fleet optimized code conflicts with a stored pointer"),
                 Ok(Some(_)) => false,
                 Ok(None) | Err(LentError::TargetGone { .. }) => true,
-                Err(err) => return Err(store_error(err)),
+                Err(err) => return Err(fleet_store_error(err)),
             },
-            Err(_) => return Err("fleet cache could not inspect an optimized record key"),
+            Err(why) => return Err(fleet_store_error(why)),
         };
         if absent {
-            lent.put(&rec, Namespace::LOCAL, tag, code).map_err(store_error)?;
-            lent.point(tag, &ptr, &rec).map_err(store_error)?;
+            lent.put(&rec, Namespace::LOCAL, tag, code).map_err(fleet_store_error)?;
+            lent.point(tag, &ptr, &rec).map_err(fleet_store_error)?;
             warmed.push(binding);
             stats.code_record_hits += u32::from(!manifest);
         }
     }
     let tag = ReservedTag::Drive.tag();
-    lent.put(&pgo_rec, Namespace::LOCAL, tag, pgo).map_err(store_error)?;
-    lent.point(tag, &program, &pgo_rec).map_err(store_error)?;
+    lent.put(&pgo_rec, Namespace::LOCAL, tag, pgo).map_err(fleet_store_error)?;
+    lent.point(tag, &program, &pgo_rec).map_err(fleet_store_error)?;
     stats.pgo_hits += 1;
     Ok(())
 }
@@ -405,8 +426,7 @@ fn seal_fleet_pgo<'a, D: Driver>(
     pairs: &[(CasKey, CasKey)],
     alloc: Alloc<'a>,
 ) -> Result<Vec<blaze_remote::read::Sealed<'a>, Alloc<'a>>, &'static str> {
-    let lookup_error = |_: LentError| "fleet publication record lookup failed";
-    let pgo = lent.get(&pgo_rec).map_err(lookup_error)?
+    let pgo = lent.get(&pgo_rec).map_err(fleet_store_error)?
         .ok_or("fleet PGO record disappeared")?.bytes;
     crate::pgo_store::verify_pgo_record(pgo_rec, pgo, alloc).map_err(|_| "fleet PGO failed verification")?;
     let mut keys = Vec::new_in(alloc);
@@ -434,7 +454,7 @@ fn seal_fleet_pgo<'a, D: Driver>(
             match lent.pointed(tag, &ptr) {
                 Ok(target) => target.ok_or("fleet publication pointer disappeared")?,
                 Err(LentError::TargetTag { .. }) => {
-                    let OptLookup::Hit((_, _, proof)) = load_opt_cas(lent, ptr, isa).map_err(lookup_error)? else {
+                    let OptLookup::Hit((_, _, proof)) = load_opt_cas(lent, ptr, isa).map_err(fleet_store_error)? else {
                         return Err("fleet publication code extent failed verification");
                     };
                     // Fleet addresses raw records in the wire domain. The
@@ -444,10 +464,10 @@ fn seal_fleet_pgo<'a, D: Driver>(
                     rows.push((ptr, ptr, bytes, false, size));
                     continue;
                 }
-                Err(why) => return Err(lookup_error(why)),
+                Err(why) => return Err(fleet_store_error(why)),
             }
         };
-        let record = lent.get(&key).map_err(lookup_error)?.ok_or("fleet publication record disappeared")?;
+        let record = lent.get(&key).map_err(fleet_store_error)?.ok_or("fleet publication record disappeared")?;
         if record.tag != tag || (key == ptr && record.namespace != Namespace::PUBLIC) {
             return Err("fleet publication record disagrees with its key or tag");
         }
@@ -804,7 +824,7 @@ impl WarmLaunchMeta {
         out[100..132].copy_from_slice(&self.manifest);
         out[132..164].copy_from_slice(&self.image);
         let tag = GROUP_OMISSIONS.iter().position(|reason| *reason == self.first_omission)
-            .ok_or(OwnError::WarmPlan("invalid group omission"))?;
+            .ok_or_else(|| OwnError::WarmPlan("invalid group omission"))?;
         out[164] = u8::try_from(tag).map_err(|_| OwnError::WarmPlan("group omission tag overflow"))?;
         if self.overlay.len >= BOOT_IMAGE_REPUBLISH_MIN_PROMOTIONS {
             return Err(OwnError::WarmPlan("full boot overlay requires publication"));
@@ -1020,7 +1040,7 @@ fn load_warm_launch_meta<D: Driver>(
     if CasKey(ContentId::of(WARM_META_REC_DOMAIN, held.bytes)) != rec {
         return Err(OwnError::WarmPlan("warm metadata digest mismatch"));
     }
-    let meta = WarmLaunchMeta::decode(held.bytes).ok_or(OwnError::WarmPlan("invalid warm metadata"))?;
+    let meta = WarmLaunchMeta::decode(held.bytes).ok_or_else(|| OwnError::WarmPlan("invalid warm metadata"))?;
     if meta.manifest != img_key.0.0 {
         return Err(OwnError::WarmPlan("warm metadata manifest mismatch"));
     }
@@ -1156,7 +1176,7 @@ fn slot_index<D: Driver>(
     if ContentId::of(SLOT_INDEX_RECORD_DOMAIN, held.bytes) != rec.0 {
         return Err(OwnError::WarmPlan("warm symbol index digest mismatch"));
     }
-    let index = WarmSlotIndex::read(held.bytes).ok_or(OwnError::WarmPlan("invalid warm symbol index length"))?;
+    let index = WarmSlotIndex::read(held.bytes).ok_or_else(|| OwnError::WarmPlan("invalid warm symbol index length"))?;
     if !held.bytes.as_chunks::<68>().0.windows(2).all(|pair| pair[0][..32] < pair[1][..32]) {
         return Err(OwnError::WarmPlan("warm symbol index is not strictly ordered"));
     }
@@ -2193,7 +2213,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     if let Some(frontier) = wave.as_mut() {
         lazy.make_by(run_parent::Codes::Pooled);
         lazy.head().map_err(OwnError::Parent)?;
-        let start = lazy.start().ok_or(OwnError::Parent(ParentError::NothingAsked))?;
+        let start = lazy.start().ok_or_else(|| OwnError::Parent(ParentError::NothingAsked))?;
         let roots = ReachableRoots::new(start);
         lazy.prewarm_pgo_frontier(
             None, placed.as_slice(), Some(&roots), 1, shared,
@@ -3172,7 +3192,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     #[cfg(feature = "publish")]
     if let Some(((program, profile), path)) = fleet_output {
         let seed = own_var(env, "BLAZE_CACHE_SIGNING_SEED")?
-            .ok_or(OwnError::FleetJumpStart("fleet publication requires BLAZE_CACHE_SIGNING_SEED"))?;
+            .ok_or_else(|| OwnError::FleetJumpStart("fleet publication requires BLAZE_CACHE_SIGNING_SEED"))?;
         let signer = blaze_remote::Signer::from_hex("the fleet signing seed", seed)
             .map_err(|_| OwnError::FleetJumpStart("fleet signing seed is invalid"))?;
         let path = Path::new(path).map_err(|_| OwnError::FleetJumpStart("fleet publication path is invalid"))?;
@@ -3427,7 +3447,7 @@ impl<'a, 'l, F, D: Driver> TierUpFront<'a, 'l, F, D> {
             producer,
             blzlir_keys: RefCell::new(ByHash::new_in(alloc)),
             captured_blzlir_keys: RefCell::new(Covariant::new(CapVec::new(), alloc)),
-            deferred_error: RefCell::new(None),
+            deferred_error: RefCell::default(),
             has_personality: Cell::new(false),
             loaded_opt_records: RefCell::new(ByHash::new_in(alloc)),
             loaded_opt_keys: RefCell::new(Covariant::new(CapVec::new(), alloc)),
@@ -3509,8 +3529,12 @@ impl<'a, 'l, F, D: Driver> TierUpFront<'a, 'l, F, D> {
         }
     }
 
-    fn record_lir_error(&self, why: LentError) {
-        self.deferred_error.borrow_mut().get_or_insert(ParentError::OptStore(why));
+    fn defer_error(&self, why: ParentError) {
+        let slot = &mut *self.deferred_error.borrow_mut();
+        match *slot {
+            None => *slot = Some(why),
+            Some(_) => bstd::error::ignored(why, Ignore::AfterFirstTierFailure),
+        }
     }
 
     fn persist_blzlir_bytes(&self, symbol: CodeSymbol, base_key: [u8; 32], lir_key: [u8; 32], lir_bytes: &[u8]) {
@@ -3526,10 +3550,10 @@ impl<'a, 'l, F, D: Driver> TierUpFront<'a, 'l, F, D> {
                 let base_ptr = blzlir_base_ptr_key(symbol.0, base_key, self.producer, self.isa, self.machine.features);
                 match self.lent.point(tag, &base_ptr, &cas_key) {
                     Ok(_) => with alloc = keys.get().1 { keys.push(base_ptr); },
-                    Err(why) => self.record_lir_error(why),
+                    Err(why) => self.defer_error(ParentError::OptStore(why)),
                 }
             }
-            Err(why) => self.record_lir_error(why),
+            Err(why) => self.defer_error(ParentError::OptStore(why)),
         }
     }
 }
@@ -5601,11 +5625,16 @@ where
 
     // Drain every pool even after a failure. Preserve the child error and
     // report secondary failures instead of silently discarding them.
-    let shutdown_error = |result: &mut Result<Ran, LoopError>, why: LoopError| {
-        if result.is_ok() {
-            *result = Err(why);
-        } else if let Err(unsaid) = err_stream.line(cx, format_args!("blaze run: worker shutdown: {why}")) {
-            bstd::error::ignored(unsaid, Ignore::Unsaid);
+    let shutdown_error = |result: Result<Ran, LoopError>, why: LoopError| {
+        match result {
+            Ok(_) => Err(why),
+            Err(first) => {
+                if let Err(unsaid) = err_stream.line(cx, format_args!("blaze run: worker shutdown: {why}")) {
+                    bstd::error::ignored(unsaid, Ignore::Unsaid);
+                }
+                bstd::error::ignored(why, Ignore::ShutdownReported);
+                Err(first)
+            }
         }
     };
 
@@ -5745,12 +5774,12 @@ where
                             live_pool.pending_dep_air.push(dep_ir);
                         }
                     }) {
-                        shutdown_error(&mut result, tiered_jit_error([0; 32], why, shared));
+                        result = shutdown_error(result, tiered_jit_error([0; 32], why, shared));
                     }
                 }
                 if let Some(cached) = live_pool.cached_lir_pool.take() {
                     if let Err(why) = cached.join_and_drain(WALK_END_WAIT, persist_done) {
-                        shutdown_error(&mut result, tiered_jit_error([0; 32], why, shared));
+                        result = shutdown_error(result, tiered_jit_error([0; 32], why, shared));
                     }
                 }
                 drop(live_pool);
@@ -5761,7 +5790,7 @@ where
 
         let ending = cx.until(pool_clock.deadline_after(WALK_END_WAIT));
         if let Err(why) = scope.join(&ending) {
-            shutdown_error(&mut result, tiered_jit_error([0; 32], why, shared));
+            result = shutdown_error(result, tiered_jit_error([0; 32], why, shared));
         }
         result
     };
@@ -5800,7 +5829,7 @@ fn persist_tier_up<'r, 'a, 'm, 't, 'id, F: Front, D: Driver>(
     let code_bytes = match read_record(code_bytes) {
         Ok(view) => view.verified_bytes(),
         Err(why) => {
-            front.deferred_error.borrow_mut().get_or_insert(ParentError::Decode { symbol: sym, why });
+            front.defer_error(ParentError::Decode { symbol: sym, why });
             return false;
         }
     };
@@ -5826,7 +5855,7 @@ fn persist_tier_up<'r, 'a, 'm, 't, 'id, F: Front, D: Driver>(
             return false;
         }
         Err(why) => {
-            front.deferred_error.borrow_mut().get_or_insert(why);
+            front.defer_error(why);
             return false;
         }
     }
@@ -6037,7 +6066,7 @@ where
             Ok(run_parent::TierUpPlan::Unavailable) => {}
             Err(why) => {
                 // Release the child with Skip, then report the failure after draining workers.
-                lazy.image_sources().0.deferred_error.borrow_mut().get_or_insert(why);
+                lazy.image_sources().0.defer_error(why);
             }
         }
     }
@@ -7738,7 +7767,10 @@ mod tests {
         let tag = ReservedTag::Drive.tag();
         lent.put(&wrong, Namespace::LOCAL, tag, b"not code").expect("wrong entry");
         lent.point(tag, &ptr, &wrong).expect("wrong binding");
-        assert!(matches!(retain_datum_entries(&lent, &[3; 32], &mut keys), Err(LentError::TargetTag { .. })));
+        match bstd::test::expect_err(retain_datum_entries(&lent, &[3; 32], &mut keys)) {
+            LentError::TargetTag { .. } => {}
+            other => panic!("unexpected failure: {other:?}"),
+        }
         assert!(keys.is_empty());
     }
 
@@ -7753,10 +7785,10 @@ mod tests {
             let mut program = std::vec::Vec::new_in(alloc);
             let mut toolchain = std::vec::Vec::new_in(alloc);
             root_worker_put(&lent, key, class, b"first", &mut program, &mut toolchain).expect("first write");
-            assert!(matches!(
-                root_worker_put(&lent, key, class, b"conflict", &mut program, &mut toolchain),
-                Err(OwnError::WorkerStore(LentError::TwoValues { .. })),
-            ));
+            match bstd::test::expect_err(root_worker_put(&lent, key, class, b"conflict", &mut program, &mut toolchain)) {
+                OwnError::WorkerStore(LentError::TwoValues { .. }) => {}
+                other => panic!("unexpected failure: {other:?}"),
+            }
             match class {
                 CodeClass::Program => assert!(program.as_slice() == [key] && toolchain.is_empty()),
                 CodeClass::Toolchain => assert!(toolchain.as_slice() == [key] && program.is_empty()),
@@ -7844,7 +7876,7 @@ mod tests {
             rec.code.extend_from_slice(&0xd65f_03c0u32.to_le_bytes());
         }
         let bytes = encoded(&seal(rec).expect("seal"), alloc);
-        let (target, wrote) = save_opt_cas(&lent, ptr, &bytes).expect("admit extent");
+        let (target, wrote) = save_opt_cas(&lent, ptr, bytes.as_slice()).expect("admit extent");
         assert!(wrote);
         lent.commit().expect("publish pointer");
         let extent = lent.get_extent(target).expect("map").expect("code extent");
@@ -7854,8 +7886,11 @@ mod tests {
         assert_eq!(found, target);
         assert_eq!(proof.bytes(), bytes.as_slice());
         assert!(core::ptr::eq(proof.bytes(), extent.verified_bytes().bytes()));
-        assert_eq!(save_opt_cas(&lent, ptr, &bytes).expect("identical save"), (target, false));
-        assert!(matches!(save_opt_cas(&lent, ptr, b"conflict"), Err(LentError::TwoValues { .. })));
+        assert_eq!(save_opt_cas(&lent, ptr, bytes.as_slice()).expect("identical save"), (target, false));
+        match bstd::test::expect_err(save_opt_cas(&lent, ptr, b"conflict")) {
+            LentError::TwoValues { .. } => {}
+            other => panic!("unexpected failure: {other:?}"),
+        }
         let tag = lent.tag_of(&target).expect("probe tag").expect("target");
         lent.point(tag, &other, &target).expect("plant mismatched logical key");
         assert!(matches!(load_opt_cas(&lent, other, isa).expect("reject alias"), OptLookup::Malformed));
@@ -7890,7 +7925,10 @@ mod tests {
         assert_eq!(loaded_ptr, ptr);
         assert_eq!(loaded_rec, saved_rec);
         assert_eq!(loaded_bytes.bytes(), code_bytes.as_slice());
-        assert!(matches!(save_opt_cas(&lent, ptr, b"conflicting code"), Err(LentError::TwoValues { .. })));
+        match bstd::test::expect_err(save_opt_cas(&lent, ptr, b"conflicting code")) {
+            LentError::TwoValues { .. } => {}
+            other => panic!("unexpected failure: {other:?}"),
+        }
         assert!(matches!(load_opt_cas(&lent, ptr, mac_isa).expect("retained"),
             OptLookup::Hit((p, r, proof)) if (p, r, proof.bytes()) == (ptr, saved_rec, loaded_bytes.bytes())));
         let wrong_isa = Isa { arch: blaze_emit::Arch::X86_64, ..mac_isa };
@@ -9950,10 +9988,10 @@ mod tests {
         bytes[blaze_launch_rt::bzex::HEADER_LEN] ^= 1;
         let corrupt = (keys, blaze_core::Mapping::copy(&bytes));
         for checkpoint in [None, Some(keys.record.0.0)] {
-            assert!(matches!(
-                mapped_image(Some(&corrupt), symbol, geom, false, checkpoint),
-                Err(OwnError::BootImage(crate::boot_image::BootImageError::DigestMismatch))
-            ));
+            match bstd::test::expect_err(mapped_image(Some(&corrupt), symbol, geom, false, checkpoint)) {
+                OwnError::BootImage(crate::boot_image::BootImageError::DigestMismatch) => {}
+                other => panic!("unexpected failure: {other:?}"),
+            }
         }
         let other = Geometry::for_page_size(16_384).expect("geometry");
         for (entry, geometry, prefix) in [([3; 32], geom, false), (symbol, other, false), (symbol, geom, true)] {
@@ -10019,11 +10057,17 @@ mod tests {
         let wrong = CasKey(ContentId([0xde; 32]));
         lent.put(&wrong, Namespace::LOCAL, tag, rows.as_flattened()).expect("miskeyed index");
         lent.point(tag, &keys.0, &wrong).expect("bind miskeyed index");
-        assert!(matches!(slot_index(&lent, name), Err(OwnError::WarmPlan("warm symbol index digest mismatch"))));
+        match bstd::test::expect_err(slot_index(&lent, name)) {
+            OwnError::WarmPlan("warm symbol index digest mismatch") => {}
+            other => panic!("unexpected failure: {other:?}"),
+        }
         let malformed = CasKey(ContentId::of(SLOT_INDEX_RECORD_DOMAIN, &[0]));
         lent.put(&malformed, Namespace::LOCAL, tag, &[0]).expect("malformed index");
         lent.point(tag, &keys.0, &malformed).expect("bind malformed index");
-        assert!(matches!(slot_index(&lent, name), Err(OwnError::WarmPlan("invalid warm symbol index length"))));
+        match bstd::test::expect_err(slot_index(&lent, name)) {
+            OwnError::WarmPlan("invalid warm symbol index length") => {}
+            other => panic!("unexpected failure: {other:?}"),
+        }
         let img_key = crate::boot_image::ImageKey(blaze_ids::ContentId::of("warm zero sota img", b"img"));
         let abi = [0x11u8; 32];
         let pgo = [0x22u8; 32];
@@ -10102,17 +10146,14 @@ mod tests {
             assert!(after_bump == super::CheckpointDelta::TierPolicy);
 
             // Once `WarmLaunchMeta` is refreshed at epoch 2, unchanged reruns hit `DirectMmap` again.
-            assert!(
-                super::save_warm_launch_meta(
-                    &lent,
-                    img_key,
-                    super::WarmLaunchMeta {
-                        manifest: img_key.0.0, image: record.0.0, identity: id2,
-                        closed_crates_digest: closed_digest, first_omission: None, overlay: BootOverlay::default(),
-                    },
-                )
-                .is_ok()
-            );
+            super::save_warm_launch_meta(
+                &lent,
+                img_key,
+                super::WarmLaunchMeta {
+                    manifest: img_key.0.0, image: record.0.0, identity: id2,
+                    closed_crates_digest: closed_digest, first_omission: None, overlay: BootOverlay::default(),
+                },
+            ).expect("refresh warm metadata after tier policy change");
             let refreshed = decide(id2);
             assert!(refreshed == super::CheckpointDelta::Unchanged);
             assert!(super::decide_today_warm_launch(

@@ -699,6 +699,14 @@ fn ok_or_lazy(o: Option<u8>) -> Result<u8, E> {
     o.ok_or_else(|| E::NotFound)
 }
 
+fn transpose_returned(o: Option<Result<Txn, E>>) -> Result<Option<Txn>, E> {
+    o.transpose()
+}
+
+fn transpose_dropped(o: Option<Result<u8, E>>) {
+    let _ = o.transpose();
+}
+
 fn inserted_over(slot: &mut Option<E>) {
     slot.insert(E::NotFound);
 }
@@ -862,6 +870,24 @@ fn set_if_some(s: &mut Slot, e: E) -> Result<(), E> {
         Ok(())
     } else {
         Err(e)
+    }
+}
+
+fn set_if_ok(slot: &mut Result<(), E>) {
+    if slot.is_ok() {
+        *slot = Err(E::NotFound);
+    }
+}
+
+fn set_if_err(slot: &mut Result<(), E>) {
+    if slot.is_err() {
+        *slot = Err(E::NotFound);
+    }
+}
+
+fn overwrite_marked_ok(slot: &mut Result<E, u8>) {
+    if slot.is_ok() {
+        *slot = Err(0);
     }
 }
 
@@ -1543,6 +1569,8 @@ fn a_library_method_that_may_drop_its_argument_is_a_discard() {
         "kept_in_option",
         "ok_or_eager",
         "ok_or_lazy",
+        "transpose_returned",
+        "transpose_dropped",
         "inserted_over",
         "replaced_over",
         "stored_through_mut_dropped",
@@ -1553,6 +1581,8 @@ fn a_library_method_that_may_drop_its_argument_is_a_discard() {
         refused_by(&rows, n, "must_handle");
     }
     refused_by(&rows, "stored_through_mut_dropped", "must_handle");
+    accepted(&rows, "transpose_returned");
+    refused_by(&rows, "transpose_dropped", "must_handle");
     for n in ["kept_in_option", "ok_or_lazy", "stored_through_mut_returned"] {
         accepted(&rows, n);
     }
@@ -1650,14 +1680,17 @@ fn a_place_proved_none_is_written_without_an_overwrite() {
         "set_if_let_none",
         "tuple_proved_none",
         "set_if_some",
+        "set_if_ok",
+        "set_if_err",
+        "overwrite_marked_ok",
         "tuple_proved_some",
         "set_after_a_write",
         "tuple_written_between",
     ]);
-    for n in ["set_if_none", "set_if_not_some", "set_if_let_none", "tuple_proved_none"] {
+    for n in ["set_if_none", "set_if_not_some", "set_if_let_none", "tuple_proved_none", "set_if_ok"] {
         accepted(&rows, n);
     }
-    for n in ["set_if_some", "tuple_proved_some", "set_after_a_write", "tuple_written_between"] {
+    for n in ["set_if_some", "tuple_proved_some", "set_after_a_write", "tuple_written_between", "set_if_err", "overwrite_marked_ok"] {
         refused_by(&rows, n, "must_handle");
     }
 }

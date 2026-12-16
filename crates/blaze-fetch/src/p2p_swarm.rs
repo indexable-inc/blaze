@@ -1219,7 +1219,7 @@ impl<'id> SwarmPeerScheduler<'id> {
         &mut self,
         slot_id: u32,
         now_us: u64,
-        out_actions: &mut impl ActionSink<'id, A>,
+        #[blaze::consumes] out_actions: &mut impl ActionSink<'id, A>,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<FaultResolution, StreamExecError> {
         let resolution = self.machine.on_lazy_slot_fault(slot_id, alloc)?;
@@ -1312,7 +1312,7 @@ impl<'id> SwarmPeerScheduler<'id> {
         merkle_proof: impl Into<Option<&'proof MerkleProof>>,
         elapsed_us: u64,
         now_us: u64,
-        out_actions: &mut impl ActionSink<'id, A>,
+        #[blaze::consumes] out_actions: &mut impl ActionSink<'id, A>,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), StreamExecError> {
         let merkle_proof = merkle_proof.into();

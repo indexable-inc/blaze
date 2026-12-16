@@ -2527,7 +2527,9 @@ impl<'a> TableSet<'a> {
         ids.sort_unstable();
         match held.binary_search_by_key(&tables.krate, |t| t.krate) {
             Ok(at) => {
-                held[at] = tables;
+                // The old index and its defines share the writer's allocator,
+                // which need not be the allocator of the table set.
+                with alloc = held[at].defines.get().1 { held[at] = tables; }
                 held_ids[at] = (ids, OnceCell::new());
             }
             Err(at) => {
