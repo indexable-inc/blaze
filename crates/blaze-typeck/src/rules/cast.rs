@@ -25,16 +25,15 @@
 //! `(_, Int(CEnum) | FnPtr) => NonScalar`, E0605), so a safe `#[target_feature]` fn cast to a
 //! safe fn pointer outside its features (rules/target_feature.rs) is E0605.
 //!
-//! Omitted for now: the metadata rules of wide-pointer casts (`*const [T]` to `*const U`
-//! keeps or drops length), `dyn` upcasts, and the trivial-cast lint.
+//! Raw casts can discard metadata or reuse compatible metadata. They cannot create it.
 
 use crate::diag::{About, At, DiagCode};
 use crate::error::Stop;
-use crate::ids::{ExprId, Safety, UintTy};
+use crate::ids::{ExprId, LangItem, Mutbl, Safety, UintTy};
 use crate::machine::{CastCheck, Expectation, Flow, Frame, Machine, Then};
 use crate::portable::PTy;
 use crate::rules::target_feature::Gate;
-use crate::ty::{Ty, TyView, TypeCtx};
+use crate::ty::{Goal, Ty, TyView, TypeCtx};
 use crate::world::{AdtKind, CtorKind, TypeAttrs, World};
 
 /// rustc's `CastTy`, coarsened to what the rules need.
@@ -46,11 +45,19 @@ enum Kind {
     /// `bool`, `char` or a C-like enum: castable to an integer only.
     IntLike,
     Char,
-    Ptr,
+    Ptr(Mutbl, Ty),
     FnPtr,
     /// A reference to an array: castable to a pointer.
-    RefArray,
+    RefArray(Mutbl, Ty),
     Other,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Metadata {
+    Thin,
+    Slice,
+    Dyn(Ty),
+    UnknownUnsized(Ty),
 }
 
 impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
@@ -80,15 +87,38 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     /// Whether `to` (a cast's target) is a trait object or a reference/pointer to one: the
     /// cast targets for which the operand takes no expectation (see [`Self::expr_cast`]).
     fn dyn_cast_target(&mut self, to: Ty) -> bool {
-        let to = self.ty.shallow_resolve(to);
-        match self.view(to) {
-            TyView::Dynamic(_) => true,
-            TyView::Ref(_, inner) | TyView::Ptr(_, inner) => {
-                let inner = self.ty.shallow_resolve(inner);
-                matches!(self.view(inner), TyView::Dynamic(_))
-            }
-            _ => false,
+        let target = self.view(to);
+        if let TyView::Ref(_, inner) | TyView::Ptr(_, inner) = target {
+            return matches!(self.view(inner), TyView::Dynamic(_));
         }
+        matches!(target, TyView::Dynamic(_))
+    }
+
+    fn cast_metadata(&mut self, inner: Ty) -> Result<Metadata, Stop> {
+        let tail = self.struct_tail(inner)?;
+        if self.ty.prop_state(tail, blaze_ty::Prop::IS_SIZED) == blaze_ty::PropState::True {
+            return Ok(Metadata::Thin);
+        }
+        let view = self.view(tail);
+        if matches!(view, TyView::Foreign(_)) {
+            return Ok(Metadata::Thin);
+        }
+        if matches!(view, TyView::Slice(_) | TyView::Str) {
+            return Ok(Metadata::Slice);
+        }
+        if matches!(view, TyView::Dynamic(_)) {
+            return Ok(Metadata::Dyn(tail));
+        }
+        // A param's arena properties do not include the body's where-clauses.
+        // Ambiguity is insufficient evidence for a one-word pointer.
+        if let Some(sized) = self.lang(LangItem::Sized)? {
+            let args = self.mk_list(&[tail])?;
+            let goal = Goal::Trait { trait_: sized, args };
+            if self.ty.probe_answer(goal, &|_| false, &mut self.reads)?.0 == blaze_solve::Answer::Yes {
+                return Ok(Metadata::Thin);
+            }
+        }
+        Ok(Metadata::UnknownUnsized(tail))
     }
 
     fn cast_kind(&mut self, t: Ty) -> Result<Kind, Stop> {
@@ -98,12 +128,15 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             TyView::Float(_) => Kind::Float,
             TyView::Bool => Kind::IntLike,
             TyView::Char => Kind::Char,
-            TyView::Ptr(..) => Kind::Ptr,
+            TyView::Ptr(m, inner) => Kind::Ptr(m, inner),
             TyView::FnPtr(..) | TyView::FnDef(..) => Kind::FnPtr,
-            TyView::Ref(_, inner) => match self.view(inner) {
-                TyView::Array(..) => Kind::RefArray,
-                _ => Kind::Other,
-            },
+            TyView::Ref(m, inner) => {
+                if let TyView::Array(elem, _) = self.view(inner) {
+                    Kind::RefArray(m, elem)
+                } else {
+                    Kind::Other
+                }
+            }
             TyView::Adt(k, _) => match self.reads.adt(k)? {
                 Some(adt)
                     if adt.kind == AdtKind::Enum
@@ -112,9 +145,15 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                 {
                     Kind::IntLike
                 }
-                _ => Kind::Other,
+                Some(_) | None => Kind::Other,
             },
-            _ => Kind::Other,
+            TyView::Str | TyView::Never | TyView::Tuple(_) | TyView::Record(..) | TyView::Union(_)
+            | TyView::OutRef(_) | TyView::Array(..) | TyView::Slice(_) | TyView::Pat(..)
+            | TyView::Closure(..) | TyView::ClosureOf { .. } | TyView::CoroutineOf { .. }
+            | TyView::Future(..) | TyView::Param(_) | TyView::Alias { .. } | TyView::Opaque(..)
+            | TyView::Infer(_) | TyView::Error | TyView::ConstValue { .. } | TyView::ConstParam(_)
+            | TyView::ConstInfer(_) | TyView::Dynamic(_) | TyView::ExTrait(..) | TyView::ExProj { .. }
+            | TyView::ExAuto(_) | TyView::Foreign(_) => Kind::Other,
         })
     }
 
@@ -149,47 +188,210 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                     self.diag(DiagCode::InvalidCast, At::Expr(c.expr), About::types(to, from));
                     continue;
                 }
-                if let TyView::FnPtr(_, hb) = self.view(to)
-                    && hb.safety == Safety::Safe
-                {
-                    let own = match self.reads.fn_sig(k)? {
-                        Some(sig) => Some(sig.header.safety),
-                        None => None,
-                    };
-                    if let Some(own) = own
-                        && self.feature_gate(attrs, own)? == Gate::Unsafe
-                    {
-                        self.diag(DiagCode::NonPrimitiveCast, At::Expr(c.expr), About::types(to, from));
-                        continue;
+                if let TyView::FnPtr(_, hb) = self.view(to) {
+                    if hb.safety == Safety::Safe {
+                        if let Some(sig) = self.reads.fn_sig(k)? {
+                            if self.feature_gate(attrs, sig.header.safety)? == Gate::Unsafe {
+                                self.diag(DiagCode::NonPrimitiveCast, At::Expr(c.expr), About::types(to, from));
+                                continue;
+                            }
+                        }
                     }
                 }
             }
-            // A trivial cast is a coercion.
-            if self.commit_if(|m| -> Result<Option<()>, Stop> {
-                Ok(if m.coerce(Some(c.operand), from, to, false)? { Some(()) } else { None })
-            })?
-            .is_some()
-            {
-                continue;
+            // References can reborrow the whole array or unsize to a slice. Only
+            // after coercion fails does an array reference cast to its element.
+            // Raw arrays also carry a known length for array-to-slice unsizing.
+            let check_pointer = if let (TyView::Ptr(_, src), TyView::Ptr(_, dst)) = (self.view(from), self.view(to)) {
+                src != dst && !self.is_ty_var(dst)
+                    && !matches!((self.view(src), self.view(dst)), (TyView::Array(..), TyView::Slice(_)))
+            } else {
+                false
+            };
+            if !check_pointer {
+                if self.commit_if(|m| -> Result<Option<()>, Stop> {
+                    Ok(m.coerce(Some(c.operand), from, to, false)?.then_some(()))
+                })?.is_some() {
+                    continue;
+                }
             }
             let ok = match (self.cast_kind(from)?, self.cast_kind(to)?) {
                 (Kind::Int(_) | Kind::Float, Kind::Int(_) | Kind::Float) => Ok(()),
                 (Kind::IntLike | Kind::Char, Kind::Int(_)) => Ok(()),
                 (Kind::Int(true), Kind::Char) => Ok(()),
                 (Kind::Int(false), Kind::Char) => Err(DiagCode::CharCast),
-                (Kind::Ptr | Kind::FnPtr, Kind::Ptr | Kind::Int(_)) => Ok(()),
-                (Kind::Int(_), Kind::Ptr) => Ok(()),
-                (Kind::RefArray, Kind::Ptr) => Ok(()),
+                (Kind::FnPtr, Kind::Int(_)) => Ok(()),
+                (Kind::Ptr(_, inner), Kind::Int(_)) | (Kind::Int(_) | Kind::FnPtr, Kind::Ptr(_, inner)) => {
+                    (self.cast_metadata(inner)? == Metadata::Thin).then_some(()).ok_or(DiagCode::InvalidCast)
+                }
+                (Kind::Ptr(_, src), Kind::Ptr(_, dst)) => {
+                    let target = self.cast_metadata(dst)?;
+                    (target == Metadata::Thin || self.cast_metadata(src)? == target)
+                        .then_some(()).ok_or(DiagCode::InvalidCast)
+                }
+                (Kind::RefArray(r, elem), Kind::Ptr(p, inner)) => {
+                    if r == Mutbl::Not && p == Mutbl::Mut {
+                        Err(DiagCode::InvalidCast)
+                    } else {
+                        self.commit_if(|m| -> Result<Option<()>, Stop> {
+                            Ok(m.unify(elem, inner)?.then_some(()))
+                        })?.ok_or(DiagCode::InvalidCast)
+                    }
+                }
                 (Kind::Other, _) | (_, Kind::Other) => Err(DiagCode::NonPrimitiveCast),
                 // A fn pointer is no cast target past a coercion (rustc's `do_check`,
                 // `(_, Int(CEnum) | FnPtr) => NonScalar`).
                 (_, Kind::FnPtr) => Err(DiagCode::NonPrimitiveCast),
-                _ => Err(DiagCode::InvalidCast),
+                (_, Kind::RefArray(..) | Kind::IntLike)
+                | (Kind::RefArray(..), Kind::Int(_))
+                | (Kind::IntLike | Kind::Char | Kind::Ptr(..) | Kind::FnPtr | Kind::RefArray(..), Kind::Float)
+                | (Kind::Float | Kind::IntLike | Kind::Char | Kind::Ptr(..) | Kind::FnPtr | Kind::RefArray(..), Kind::Char)
+                | (Kind::Float | Kind::IntLike | Kind::Char, Kind::Ptr(..)) => Err(DiagCode::InvalidCast),
             };
             if let Err(code) = ok {
                 self.diag(code, At::Expr(c.expr), About::types(to, from));
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::vec::Vec;
+
+    use super::{DiagCode, LangItem, Mutbl, PTy};
+    use crate::body::Expr;
+    use crate::fixture::{Bb, Fx};
+    use crate::ids::{FnPtrHeader, List};
+    use crate::infer::InferPlant;
+    use crate::machine::Plant;
+    use crate::portable::PNode;
+    use crate::suite::check_body_by;
+
+    // Give each cast its own argument. Compare diagnostic locations too, so an extra
+    // rejection of a valid cast cannot cancel a missed rejection in the same body.
+    fn check(mut fx: Fx, cases: &[(PTy, PTy, bool)]) {
+        let sized = fx.tr("Sized", 1, Vec::new(), &[]);
+        fx.lang(LangItem::Sized, sized);
+        let unit = fx.unit();
+        let inputs: Vec<PTy> = cases.iter().map(|&(src, _, _)| src).collect();
+        let owner = fx.func("casts", 4, &inputs, unit, Vec::new());
+        fx.unsized_fn_param(owner, 1);
+        fx.unsized_fn_param(owner, 2);
+        fx.finish();
+        let mut b = Bb::new();
+        let mut stmts = Vec::new();
+        let mut expected = Vec::new();
+        for (i, &(_, dst, valid)) in cases.iter().enumerate() {
+            let param = b.param(&std::format!("x{i}"));
+            let operand = b.local(param);
+            let ty = b.t.copy_from(fx.t.view(), dst, None).expect("cast target");
+            let cast = b.e(Expr::Cast { operand, ty });
+            stmts.push(b.semi(cast));
+            if !valid {
+                expected.push((DiagCode::InvalidCast, cast.0));
+            }
+        }
+        let root = b.block(&stmts, None);
+        let (checked, _) = check_body_by(&fx, &b, owner, root, Plant::None, InferPlant::None, false);
+        let got: Vec<_> = checked.diags.iter().map(|d| (d.code, d.at.start)).collect();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn only_thin_pointers_interconvert_with_addresses() {
+        let mut fx = Fx::new();
+        let addr = fx.usize();
+        let byte = fx.u8();
+        let thin = fx.ty(PNode::Ptr(Mutbl::Not, byte));
+        let slice = fx.ty(PNode::Slice(byte));
+        let wide = fx.ty(PNode::Ptr(Mutbl::Not, slice));
+        let unit = fx.unit();
+        let sig = fx.list(&[unit]);
+        let func = fx.ty(PNode::FnPtr(sig, FnPtrHeader::RUST));
+        let tail = fx.param(0);
+        let wrapper = fx.strukt("Wrapper", 1, &[("tail", tail)]);
+        let wrapped = fx.adt(wrapper, &[slice]);
+        let wrapped_ptr = fx.ty(PNode::Ptr(Mutbl::Not, wrapped));
+        check(fx, &[
+            (addr, thin, true), (thin, addr, true), (func, thin, true), (func, addr, true),
+            (addr, wide, false), (wide, addr, false), (func, wide, false),
+            (thin, wide, false), (wide, thin, true),
+            (wrapped_ptr, addr, false), (wide, wrapped_ptr, true),
+        ]);
+    }
+
+    #[test]
+    fn raw_casts_preserve_or_drop_metadata() {
+        let mut fx = Fx::new();
+        let byte = fx.u8();
+        let word = fx.u16();
+        let thin = fx.ty(PNode::Ptr(Mutbl::Not, byte));
+        let other = fx.ty(PNode::Ptr(Mutbl::Mut, word));
+        let bytes = fx.ty(PNode::Slice(byte));
+        let words = fx.ty(PNode::Slice(word));
+        let text = fx.ty(PNode::Str);
+        let slice = fx.ty(PNode::Ptr(Mutbl::Not, bytes));
+        let words_ptr = fx.ty(PNode::Ptr(Mutbl::Not, words));
+        let text_ptr = fx.ty(PNode::Ptr(Mutbl::Not, text));
+        let array = fx.array(byte, 4);
+        let array_ptr = fx.ty(PNode::Ptr(Mutbl::Not, array));
+        let object = |fx: &mut Fx, name: &str| {
+            let tr = fx.tr(name, 1, Vec::new(), &[]);
+            let pred = fx.ty(PNode::ExTrait(tr, List::EMPTY));
+            fx.t.dynamic(&[pred]).expect("dyn trait")
+        };
+        let a = object(&mut fx, "A");
+        let b = object(&mut fx, "B");
+        let pa = fx.ty(PNode::Ptr(Mutbl::Not, a));
+        let ma = fx.ty(PNode::Ptr(Mutbl::Mut, a));
+        let pb = fx.ty(PNode::Ptr(Mutbl::Not, b));
+        check(fx, &[
+            (thin, other, true), (slice, words_ptr, true), (text_ptr, slice, true),
+            (array_ptr, slice, true), (array_ptr, words_ptr, false), (slice, pa, false), (pa, slice, false),
+            (pa, ma, true), (pa, pb, false), (pa, thin, true), (thin, pa, false),
+        ]);
+    }
+
+    #[test]
+    fn unknown_metadata_requires_the_same_tail_or_a_thin_target() {
+        let mut fx = Fx::new();
+        let addr = fx.usize();
+        let [sized, x, y, other_sized] = [0, 1, 2, 3].map(|index| {
+            let param = fx.param(index);
+            fx.ty(PNode::Ptr(Mutbl::Not, param))
+        });
+        let t = fx.param(1);
+        let mx = fx.ty(PNode::Ptr(Mutbl::Mut, t));
+        check(fx, &[
+            (sized, addr, true), (addr, sized, true), (x, addr, false), (addr, x, false),
+            (sized, other_sized, true), (other_sized, addr, true),
+            (x, mx, true), (x, y, false), (x, sized, true), (sized, x, false),
+        ]);
+    }
+
+    #[test]
+    fn array_references_require_compatible_mutability_and_the_element_type() {
+        let mut fx = Fx::new();
+        let byte = fx.u8();
+        let word = fx.u16();
+        let arr = fx.array(byte, 4);
+        let shared = fx.r(Mutbl::Not, arr);
+        let unique = fx.r(Mutbl::Mut, arr);
+        let bytes = fx.ty(PNode::Slice(byte));
+        let slice = fx.ty(PNode::Ptr(Mutbl::Not, bytes));
+        let p = fx.ty(PNode::Ptr(Mutbl::Not, byte));
+        let m = fx.ty(PNode::Ptr(Mutbl::Mut, byte));
+        let wrong = fx.ty(PNode::Ptr(Mutbl::Not, word));
+        let wrong_mut = fx.ty(PNode::Ptr(Mutbl::Mut, word));
+        let whole = fx.ty(PNode::Ptr(Mutbl::Not, arr));
+        let hole = fx.ty(PNode::Infer);
+        let inferred = fx.ty(PNode::Ptr(Mutbl::Not, hole));
+        check(fx, &[
+            (shared, p, true), (unique, p, true), (unique, m, true), (shared, m, false),
+            (shared, wrong, false), (shared, wrong_mut, false), (unique, wrong_mut, false),
+            (shared, slice, true), (shared, whole, true), (shared, inferred, true),
+        ]);
     }
 }

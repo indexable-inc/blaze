@@ -36,7 +36,7 @@ use blaze_hash::{FixedState, HashMap, HashSet, Map, MapOpts};
 use blaze_own::{Alloc, Vec};
 use blaze_solve::eval::Answer;
 use blaze_solve::fulfill::{Fulfill, State, Wake};
-use blaze_solve::term::{Def as SDef, List as SList, Polarity, Pred, Ty as STy, TypingMode};
+use blaze_solve::term::{Certainty, Def as SDef, List as SList, Polarity, Pred, Ty as STy, TypingMode};
 use blaze_solve::{Clause, EnvId, Goal as SGoal, Solver, Tys as _};
 use blaze_ty::{AliasKind, ConstKind, FnHeader, Node, Region, TyKind};
 
@@ -2738,69 +2738,50 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
         let alias = self.alias(trait_, name, args);
         let var = self.terms.cx.next_ty_var();
         let pred = Pred::Projection { alias: STy(alias.node().bits()), term: STy(var.node().bits()) };
-        match self.evaluate(pred, reads) {
-            Ok(Answer::Yes) => {
+        let out = match self.evaluate(pred, reads) {
+            Ok(Answer::Yes | Answer::Maybe(Certainty::Yes)) => {
                 self.commit(s);
-                let r = self.terms.cx.resolve_ty(var);
-                let out = Some(Normalized::Certain(Ty(r.node().bits())));
-                if let Some(key) = cache_key
-                    && reads.hole_count() == holes_before
-                    && self.norm_memo.len() < MAX_NORM_MEMO
-                {
-                    let rf = self.terms.cx.tys.node_flags(r.node());
-                    if !rf.has(non_ground_mask) && rf.outer_binder() == 0 {
-                        self.norm_memo.insert(key, out);
-                    }
-                }
-                Ok(out)
+                let resolved = self.terms.cx.resolve_ty(var);
+                Some(Normalized::Certain(Ty(resolved.node().bits())))
             }
-            // Selected, with a nested goal undecided: the answer's constraints are applied, so
-            // the term is the answer when they decided it (`Normalized::Ambiguous`). An
-            // overflow's constraints are not kept (rustc's `MaybeCause::Overflow { keep_constraints:
-            // false }` in the root), nor an unconstrained fresh variable (two candidates left).
-            // A fresh `var` unified with another variable (e.g. `<Arc<?T, ?A> as Deref>::Target
-            // = ?T` while `?A: Allocator` is still undecided) is NOT a singleton and must be kept.
-            Ok(Answer::Maybe(blaze_solve::term::Certainty::Ambiguous)) => {
+            Ok(Answer::Maybe(Certainty::Ambiguous)) => {
+                // Two candidates can leave the fresh variable unconstrained. A variable
+                // unified with another variable (e.g. Deref::Target = ?T) must be kept.
                 if self.terms.cx.is_singleton_ty_var(var) {
                     self.rollback_to(s);
-                    if let Some(key) = cache_key
-                        && reads.hole_count() == holes_before
-                        && self.norm_memo.len() < MAX_NORM_MEMO
-                    {
-                        self.norm_memo.insert(key, None);
-                    }
-                    return Ok(None);
+                    None
+                } else {
+                    let resolved = self.terms.cx.resolve_ty(var);
+                    self.commit(s);
+                    Some(Normalized::Ambiguous(Ty(resolved.node().bits())))
                 }
-                let resolved = self.terms.cx.resolve_ty(var);
-                let r = Ty(resolved.node().bits());
-                self.commit(s);
-                let out = Some(Normalized::Ambiguous(r));
-                if let Some(key) = cache_key
-                    && reads.hole_count() == holes_before
-                    && self.norm_memo.len() < MAX_NORM_MEMO
-                {
-                    let rf = self.terms.cx.tys.node_flags(resolved.node());
-                    if !rf.has(non_ground_mask) && rf.outer_binder() == 0 {
-                        self.norm_memo.insert(key, out);
-                    }
-                }
-                Ok(out)
             }
-            Ok(_) => {
+            Ok(Answer::No) => {
                 self.rollback_to(s);
-                if let Some(key) = cache_key
-                    && reads.hole_count() == holes_before
-                    && self.norm_memo.len() < MAX_NORM_MEMO
-                {
-                    self.norm_memo.insert(key, None);
-                }
-                Ok(None)
+                None
+            }
+            Ok(Answer::Maybe(Certainty::Overflow | Certainty::OverflowLimit)) => {
+                // The memo key does not include the solver's remaining budget.
+                self.rollback_to(s);
+                return Ok(None);
             }
             Err(e) => {
                 self.rollback_to(s);
-                Err(e)
+                return Err(e);
+            }
+        };
+        let Some(key) = cache_key else { return Ok(out) };
+        if reads.hole_count() != holes_before || self.norm_memo.len() >= MAX_NORM_MEMO {
+            return Ok(out);
+        }
+        if let Some(Normalized::Certain(ty) | Normalized::Ambiguous(ty)) = out {
+            let flags = self.terms.cx.tys.node_flags(self.node(ty.0));
+            if flags.has(non_ground_mask) || flags.outer_binder() != 0 {
+                return Ok(out);
             }
         }
+        self.norm_memo.insert(key, out);
+        Ok(out)
     }
 
     fn settle_closure(&mut self, closure: ExprId, kind: crate::ty::ClosureKind, upvars: Option<Ty>) -> Result<(), CheckError> {
@@ -3207,6 +3188,40 @@ mod tests {
         assert_eq!(cx.take_malformed(), Some(error));
         assert!(!cx.has_param(bad));
         assert_eq!(cx.take_malformed(), Some(error));
+        Ok(())
+    }
+
+    #[test]
+    fn projection_overflow_is_retried_with_a_larger_budget() -> Result<(), Stop> {
+        use crate::ids::UintTy;
+
+        let mut world = crate::fixture::Fx::new();
+        let base = world.tr("Base", 1, std::vec![], &[]);
+        let middle = world.tr("Middle", 1, std::vec![], &[]);
+        let project = world.tr("Project", 1, std::vec![], &["Out"]);
+        let input = world.u8();
+        let output = world.u16();
+        let base_bound = world.bound(base, &[input]);
+        let middle_bound = world.bound(middle, &[input]);
+        world.imp("base", 0, input, Some((base, &[])), &[], std::vec![]);
+        world.imp("middle", 0, input, Some((middle, &[])), &[], std::vec![base_bound]);
+        world.imp("project", 0, input, Some((project, &[])), &[("Out", output)], std::vec![middle_bound]);
+        world.finish();
+
+        let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
+        let mut reads = Reads::new_in(&world, cx.alloc);
+        let ty = cx.mk(TyView::Uint(UintTy::U8))?;
+        let args = cx.mk_list(&[ty])?;
+        let name = Name::of("Out");
+        let key = (cx.env(&mut reads)?, project, name, args);
+        cx.solver.set_recursion_limit(1);
+        assert_eq!(cx.normalize(project, args, name, &mut reads)?, None);
+        assert_eq!(cx.norm_memo.get(&key), None);
+
+        cx.solver.set_recursion_limit(64);
+        let expected = Some(Normalized::Certain(cx.mk(TyView::Uint(UintTy::U16))?));
+        assert_eq!(cx.normalize(project, args, name, &mut reads)?, expected);
+        assert_eq!(cx.norm_memo.get(&key), Some(&expected));
         Ok(())
     }
 }

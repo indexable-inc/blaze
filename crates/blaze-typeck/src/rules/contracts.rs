@@ -6,7 +6,7 @@
 //! using [`blaze_formal::octagon::Octagon`] tight integer closure and strengthening.
 //!
 //! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, zero stored allocators
-//! (`BrandedAlloc` / `DropWith`), zero `core::fmt`, zero `as` casts, strictly bounded (Rule 18).
+//! (`BrandedAlloc` / `DropWith`), no formatting or unchecked casts, strictly bounded (Rule 18).
 
 #![blaze::sans_io]
 
@@ -17,7 +17,7 @@ use blaze_formal::{FormalError, ProofDigest};
 use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, Vec, with_brand};
 
 use crate::body::{BinOp, BodyView, Expr, Pat, Stmt, UnOp};
-use crate::ids::{ExprId, PatId};
+use crate::ids::{ExprId, PatId, StmtId};
 
 /// Maximum number of tracked integer variables per verified function contract (Rule 18).
 pub const MAX_CONTRACT_VARS: usize = 64;
@@ -39,6 +39,12 @@ pub struct WireOffsetCheck {
 /// contract violation, contradiction, or out-of-bounds wire offset.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ContractViolation {
+    UnsupportedClause { expr: ExprId },
+    DepthLimitExceeded { expr: ExprId },
+    UnsupportedBodyStmt { stmt: StmtId },
+    UnsupportedTail { expr: ExprId },
+    BodyStmtLimitExceeded { count: usize, max: usize },
+    MalformedBody,
     /// `requires(...)` clauses are mutually contradictory (`Octagon::is_bottom()`).
     UnsatisfiableRequires { expr: ExprId },
     /// A `requires(...)` precondition at a call site is provably violated or not entailed.
@@ -172,47 +178,75 @@ fn collect_pat_bindings(
 ) -> Result<(), ContractViolation> {
     let mut stack: [(PatId, usize); MAX_WORKLIST_ITEMS] = [(pat, start_depth); MAX_WORKLIST_ITEMS];
     let mut top: usize = 1;
+    let mut budget = MAX_WORKLIST_ITEMS;
     while top > 0 {
+        budget = budget.checked_sub(1).ok_or(ContractViolation::MalformedBody)?;
         top -= 1;
-        let Some(&(cur, depth)) = stack.get(top) else {
-            break;
-        };
+        let &(cur, depth) = stack.get(top).ok_or(ContractViolation::MalformedBody)?;
         if depth >= MAX_CONTRACT_DEPTH {
-            continue;
+            return Err(ContractViolation::MalformedBody);
         }
-        let Ok(p) = body.pat(cur) else {
-            continue;
+        let mut push = |child: PatId| -> Result<(), ContractViolation> {
+            *stack.get_mut(top).ok_or(ContractViolation::MalformedBody)? = (child, depth + 1);
+            top += 1;
+            Ok(())
         };
-        match p {
+        match body.pat(cur).map_err(|_| ContractViolation::MalformedBody)? {
             Pat::Bind { sub, .. } => {
-                let _ = vars.intern(cur)?;
-                if let Some(inner) = sub
-                    && let Some(slot) = stack.get_mut(top)
-                {
-                    *slot = (inner, depth + 1);
-                    top += 1;
+                if vars.lookup(cur).is_some() {
+                    return Err(ContractViolation::MalformedBody);
+                }
+                vars.intern(cur)?;
+                if let Some(inner) = sub {
+                    push(inner)?;
                 }
             }
-            Pat::Ref { inner, .. } => {
-                if let Some(slot) = stack.get_mut(top) {
-                    *slot = (inner, depth + 1);
-                    top += 1;
-                }
-            }
+            Pat::Ref { inner, .. } => push(inner)?,
             Pat::Tuple { elems, .. } => {
-                if let Ok(list) = body.pat_list(elems) {
-                    for &child in list.iter().rev() {
-                        if let Some(slot) = stack.get_mut(top) {
-                            *slot = (child, depth + 1);
-                            top += 1;
-                        }
-                    }
+                let list = body.pat_list(elems).map_err(|_| ContractViolation::MalformedBody)?;
+                for &child in list.iter().rev() {
+                    push(child)?;
                 }
             }
-            _ => {}
+            Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) => {}
+            // Skipping nested bindings would shift the dense indices used by wire checks.
+            Pat::Missing | Pat::TupleStruct { .. }
+            | Pat::Struct { .. } | Pat::Record { .. } | Pat::Or { .. } | Pat::Slice { .. }
+            | Pat::Range { .. } | Pat::Regex { .. } => return Err(ContractViolation::MalformedBody),
         }
     }
     Ok(())
+}
+
+/// Only these nodes can participate in a transfer or a clause. Each consumer
+/// must also visit every operand before it can accept the expression.
+enum PureExpr {
+    Paren(ExprId),
+    Integer,
+    Local(PatId),
+    Neg(ExprId),
+    Binary(BinOp, ExprId, ExprId),
+}
+
+fn pure_expr(node: Expr) -> Option<PureExpr> {
+    match node {
+        Expr::Paren(inner) => Some(PureExpr::Paren(inner)),
+        Expr::Lit(crate::body::Lit::Int(_)) => Some(PureExpr::Integer),
+        Expr::Local(pat) => Some(PureExpr::Local(pat)),
+        Expr::Unary { op: UnOp::Neg, operand } => Some(PureExpr::Neg(operand)),
+        Expr::Binary { op, lhs, rhs } => Some(PureExpr::Binary(op, lhs, rhs)),
+        Expr::Missing | Expr::Lit(_) | Expr::Path(_) | Expr::Block { .. } | Expr::If { .. }
+        | Expr::Let { .. } | Expr::Match { .. } | Expr::Loop { .. } | Expr::Break { .. }
+        | Expr::Continue { .. } | Expr::Return { .. } | Expr::Become { .. } | Expr::Call { .. }
+        | Expr::MethodCall { .. } | Expr::Field { .. } | Expr::TupleField { .. }
+        | Expr::Unary { op: UnOp::Not | UnOp::Deref, .. }
+        | Expr::Assign { .. } | Expr::AssignOp { .. } | Expr::Ref { .. } | Expr::Cast { .. }
+        | Expr::Tuple { .. } | Expr::Array { .. } | Expr::Repeat { .. } | Expr::Struct { .. }
+        | Expr::Record { .. } | Expr::Index { .. } | Expr::Closure { .. } | Expr::FormatArgs { .. }
+        | Expr::Await(_) | Expr::Do(_) | Expr::Defer(_) | Expr::AsyncBlock { .. } | Expr::Underscore
+        | Expr::OffsetOf { .. } | Expr::RawRef { .. } | Expr::OutRef { .. } | Expr::ConstBlock { .. }
+        | Expr::Asm { .. } => None,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -229,6 +263,7 @@ fn extract_lin_term(
     vars: &VarMap,
     int_lit: &impl Fn(ExprId) -> Option<i64>,
     start_depth: usize,
+    uninitialized: Option<VarId>,
 ) -> Option<LinTerm> {
     let mut ops: [LinOp; MAX_WORKLIST_ITEMS] = [LinOp::Neg; MAX_WORKLIST_ITEMS];
     let mut op_len: usize = 1;
@@ -238,7 +273,9 @@ fn extract_lin_term(
     let mut vals: [LinTerm; MAX_WORKLIST_ITEMS] = [LinTerm::Const(0); MAX_WORKLIST_ITEMS];
     let mut val_len: usize = 0;
 
+    let mut budget = MAX_WORKLIST_ITEMS;
     while op_len > 0 {
+        budget = budget.checked_sub(1)?;
         op_len -= 1;
         let &op = ops.get(op_len)?;
         match op {
@@ -247,44 +284,45 @@ fn extract_lin_term(
                     return None;
                 }
                 let node = body.expr(cur).ok()?;
-                match node {
-                    Expr::Paren(inner) => {
+                match pure_expr(node)? {
+                    PureExpr::Paren(inner) => {
                         *ops.get_mut(op_len)? = LinOp::Eval(inner, depth + 1);
                         op_len += 1;
                     }
-                    Expr::Lit(_) => {
+                    PureExpr::Integer => {
                         let c = int_lit(cur)?;
                         *vals.get_mut(val_len)? = LinTerm::Const(c);
                         val_len += 1;
                     }
-                    Expr::Local(pat) => {
+                    PureExpr::Local(pat) => {
                         let var = vars.lookup(pat)?;
+                        if Some(var) == uninitialized {
+                            return None;
+                        }
                         *vals.get_mut(val_len)? = LinTerm::VarOffset { var, offset: 0 };
                         val_len += 1;
                     }
-                    Expr::Unary { op: UnOp::Neg, operand } => {
+                    PureExpr::Neg(operand) => {
                         *ops.get_mut(op_len)? = LinOp::Neg;
                         op_len += 1;
                         *ops.get_mut(op_len)? = LinOp::Eval(operand, depth + 1);
                         op_len += 1;
                     }
-                    Expr::Binary { op: BinOp::Add, lhs, rhs } => {
-                        *ops.get_mut(op_len)? = LinOp::Add;
+                    PureExpr::Binary(op, lhs, rhs) => {
+                        *ops.get_mut(op_len)? = match op {
+                            BinOp::Add => LinOp::Add,
+                            BinOp::Sub => LinOp::Sub,
+                            BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::BitAnd | BinOp::BitOr
+                            | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::Eq | BinOp::Ne
+                            | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And
+                            | BinOp::Or => return None,
+                        };
                         op_len += 1;
                         *ops.get_mut(op_len)? = LinOp::Eval(rhs, depth + 1);
                         op_len += 1;
                         *ops.get_mut(op_len)? = LinOp::Eval(lhs, depth + 1);
                         op_len += 1;
                     }
-                    Expr::Binary { op: BinOp::Sub, lhs, rhs } => {
-                        *ops.get_mut(op_len)? = LinOp::Sub;
-                        op_len += 1;
-                        *ops.get_mut(op_len)? = LinOp::Eval(rhs, depth + 1);
-                        op_len += 1;
-                        *ops.get_mut(op_len)? = LinOp::Eval(lhs, depth + 1);
-                        op_len += 1;
-                    }
-                    _ => return None,
                 }
             }
             LinOp::Neg => {
@@ -323,7 +361,10 @@ fn extract_lin_term(
                         LinTerm::VarOffset { var: a, offset: 0 },
                         LinTerm::VarOffset { var: b, offset: 0 },
                     ) => Some(LinTerm::Sum { lhs: a, rhs: b }),
-                    _ => None,
+                    (LinTerm::Sum { .. } | LinTerm::Diff { .. }, _)
+                    | (_, LinTerm::Sum { .. } | LinTerm::Diff { .. })
+                    | (LinTerm::VarOffset { .. } | LinTerm::NegVarOffset { .. },
+                       LinTerm::VarOffset { .. } | LinTerm::NegVarOffset { .. }) => None,
                 }?;
                 *vals.get_mut(val_len)? = res;
                 val_len += 1;
@@ -345,7 +386,9 @@ fn extract_lin_term(
                         LinTerm::VarOffset { var: a, offset: 0 },
                         LinTerm::VarOffset { var: b, offset: 0 },
                     ) => Some(LinTerm::Diff { lhs: a, rhs: b }),
-                    _ => None,
+                    (LinTerm::Sum { .. } | LinTerm::Diff { .. } | LinTerm::NegVarOffset { .. }, _)
+                    | (_, LinTerm::Sum { .. } | LinTerm::Diff { .. } | LinTerm::NegVarOffset { .. })
+                    | (LinTerm::VarOffset { .. }, LinTerm::VarOffset { .. }) => None,
                 }?;
                 *vals.get_mut(val_len)? = res;
                 val_len += 1;
@@ -407,7 +450,10 @@ fn encode_le(lhs: LinTerm, rhs: LinTerm, strict: bool) -> Option<OctConstraint> 
             let bound = offset.checked_sub(c)?.checked_sub(shift)?;
             Some(OctConstraint::Upper { var, bound })
         }
-        _ => None,
+        (LinTerm::Const(_), LinTerm::Const(_))
+        | (LinTerm::VarOffset { .. }, LinTerm::Sum { .. } | LinTerm::Diff { .. } | LinTerm::NegVarOffset { .. })
+        | (LinTerm::Sum { .. } | LinTerm::Diff { .. } | LinTerm::NegVarOffset { .. },
+           LinTerm::VarOffset { .. } | LinTerm::Sum { .. } | LinTerm::Diff { .. } | LinTerm::NegVarOffset { .. }) => None,
     }
 }
 
@@ -426,7 +472,9 @@ fn encode_eq(lhs: LinTerm, rhs: LinTerm) -> Option<OctConstraint> {
             let offset = ob.checked_sub(oa)?;
             Some(OctConstraint::EqOffset { lhs: a, rhs: b, offset })
         }
-        _ => None,
+        (LinTerm::Const(_), LinTerm::Const(_))
+        | (LinTerm::Sum { .. } | LinTerm::Diff { .. } | LinTerm::NegVarOffset { .. }, _)
+        | (_, LinTerm::Sum { .. } | LinTerm::Diff { .. } | LinTerm::NegVarOffset { .. }) => None,
     }
 }
 
@@ -439,72 +487,81 @@ fn extract_constraints<'a>(
     int_lit: &impl Fn(ExprId) -> Option<i64>,
     out: &mut Vec<(ExprId, OctConstraint), Alloc<'a>>,
     start_depth: usize,
-) {
-    let mut stack: [(ExprId, usize); MAX_WORKLIST_ITEMS] = [(expr, start_depth); MAX_WORKLIST_ITEMS];
+) -> Result<(), ContractViolation> {
+    let mut stack = [(expr, start_depth); MAX_WORKLIST_ITEMS];
     let mut top: usize = 1;
+    let mut budget = MAX_WORKLIST_ITEMS;
     while top > 0 {
         top -= 1;
-        let Some(&(cur, depth)) = stack.get(top) else {
-            break;
-        };
+        let &(cur, depth) = stack.get(top).ok_or(ContractViolation::MalformedBody)?;
+        let limit = ContractViolation::DepthLimitExceeded { expr: cur };
+        budget = budget.checked_sub(1).ok_or(limit)?;
         if depth >= MAX_CONTRACT_DEPTH {
-            continue;
+            return Err(limit);
         }
-        let Ok(node) = body.expr(cur) else {
-            continue;
+        let mut push = |child: ExprId| -> Result<(), ContractViolation> {
+            *stack.get_mut(top).ok_or(limit)? = (child, depth + 1);
+            top += 1;
+            Ok(())
         };
-        match node {
-            Expr::Paren(inner) => {
-                if let Some(slot) = stack.get_mut(top) {
-                    *slot = (inner, depth + 1);
-                    top += 1;
-                }
+        let unsupported = ContractViolation::UnsupportedClause { expr: cur };
+        let node = body.expr(cur).map_err(|_| ContractViolation::MalformedBody)?;
+        match pure_expr(node).ok_or(unsupported)? {
+            PureExpr::Paren(inner) => push(inner)?,
+            PureExpr::Binary(BinOp::And, lhs, rhs) => {
+                push(rhs)?;
+                push(lhs)?;
             }
-            Expr::Binary { op: BinOp::And, lhs, rhs } => {
-                if let Some(slot) = stack.get_mut(top) {
-                    *slot = (rhs, depth + 1);
-                    top += 1;
-                }
-                if let Some(slot) = stack.get_mut(top) {
-                    *slot = (lhs, depth + 1);
-                    top += 1;
-                }
-            }
-            Expr::Binary { op, lhs, rhs } => {
-                let Some(l) = extract_lin_term(body, lhs, vars, int_lit, depth + 1) else {
-                    continue;
-                };
-                let Some(r) = extract_lin_term(body, rhs, vars, int_lit, depth + 1) else {
-                    continue;
-                };
+            PureExpr::Binary(op, lhs, rhs) => {
+                let l = extract_lin_term(body, lhs, vars, int_lit, depth + 1, None).ok_or(unsupported)?;
+                let r = extract_lin_term(body, rhs, vars, int_lit, depth + 1, None).ok_or(unsupported)?;
                 let constraint = match op {
                     BinOp::Lt => encode_le(l, r, true),
                     BinOp::Le => encode_le(l, r, false),
                     BinOp::Gt => encode_le(r, l, true),
                     BinOp::Ge => encode_le(r, l, false),
                     BinOp::Eq => encode_eq(l, r),
-                    _ => None,
+                    BinOp::Ne | BinOp::Or | BinOp::And | BinOp::Add | BinOp::Sub | BinOp::Mul
+                    | BinOp::Div | BinOp::Rem | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor
+                    | BinOp::Shl | BinOp::Shr => None,
                 };
-                if let Some(c) = constraint {
-                    out.push((cur, c));
-                }
+                out.push((cur, constraint.ok_or(unsupported)?));
             }
-            _ => {}
+            PureExpr::Integer | PureExpr::Local(_) | PureExpr::Neg(_) => return Err(unsupported),
         }
+    }
+    Ok(())
+}
+
+/// Only fully checked, pure terms may lose precision in an assignment.
+fn lin_term_to_assign(dst: VarId, term: LinTerm) -> OctAssign {
+    match term {
+        LinTerm::Const(value) => OctAssign::Const { dst, value },
+        LinTerm::VarOffset { var, offset } => OctAssign::AddConst { dst, src: var, delta: offset },
+        LinTerm::NegVarOffset { var, offset } => OctAssign::NegAddConst { dst, src: var, delta: offset },
+        LinTerm::Sum { .. } | LinTerm::Diff { .. } => OctAssign::Unknown { dst },
     }
 }
 
-/// Converts a linear expression into an exact [`OctAssign`] for destination variable `dst`.
-fn lin_term_to_assign(dst: VarId, term: Option<LinTerm>) -> OctAssign {
-    match term {
-        Some(LinTerm::Const(value)) => OctAssign::Const { dst, value },
-        Some(LinTerm::VarOffset { var, offset }) => {
-            OctAssign::AddConst { dst, src: var, delta: offset }
+/// The DBM doubles unary bounds. Widening an overflowing goal to infinity
+/// (or clamping it to i64::MIN) would prove a weaker statement. Compare the
+/// recovered interval directly against the original goal instead.
+fn entails_contract(oct: &Octagon<'_>, goal: OctConstraint) -> Result<bool, FormalError> {
+    match goal {
+        OctConstraint::Upper { var, bound } => {
+            let (_, hi) = oct.interval(var)?;
+            Ok(oct.is_bottom() || hi.is_some_and(|v| v <= bound))
         }
-        Some(LinTerm::NegVarOffset { var, offset }) => {
-            OctAssign::NegAddConst { dst, src: var, delta: offset }
+        OctConstraint::Lower { var, bound } => {
+            let (lo, _) = oct.interval(var)?;
+            Ok(oct.is_bottom() || lo.is_some_and(|v| v >= bound))
         }
-        _ => OctAssign::Unknown { dst },
+        OctConstraint::EqConst { var, value } => {
+            let (lo, hi) = oct.interval(var)?;
+            Ok(oct.is_bottom() || (lo == Some(value) && hi == Some(value)))
+        }
+        OctConstraint::Diff { .. } | OctConstraint::SumUpper { .. }
+        | OctConstraint::SumLower { .. } | OctConstraint::EqOffset { .. } => oct.entails(goal),
     }
 }
 
@@ -515,7 +572,7 @@ fn check_entailed_or_violated<'id, A: core::alloc::Allocator>(
     expr: ExprId,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<(), ContractViolation> {
-    if oct.entails(constraint)? {
+    if entails_contract(oct, constraint)? {
         return Ok(());
     }
     // Distinguish provably violated (`oct ∩ constraint == ⊥`) from merely unproven.
@@ -624,7 +681,7 @@ pub fn verify_call_precondition<'a>(
         }
         oct.close();
         for &(expr, req) in callee_requires {
-            if !oct.entails(req)? {
+            if !entails_contract(&oct, req)? {
                 let mut probe =
                     LinearGuard::new(oct.clone_in(&ba)?, |o: Octagon<'_>| o.drop_with(&ba));
                 probe.add_constraint(req)?;
@@ -652,59 +709,77 @@ pub fn verify_body_contracts<'a>(
 ) -> Result<ContractProof, ContractViolation> {
     let mut vars = VarMap::new();
 
-    // 1. Intern parameter bindings, `ensures_ret` binding, and local `let` bindings.
+    // 1. Only parameter bindings are visible in requires clauses.
     for &p in body.params {
         collect_pat_bindings(body, p, &mut vars, 0)?;
     }
-    let ret_var = match body.ensures_ret {
-        Some(ret_pat) => {
-            collect_pat_bindings(body, ret_pat, &mut vars, 0)?;
-            vars.lookup(ret_pat)
-        }
-        None => None,
-    };
 
-    // Walk top-level block statements in `body.root` to intern `let` locals.
-    let mut root_stmts: &[crate::ids::StmtId] = &[];
-    let mut root_tail: Option<ExprId> = Some(body.root);
-    if let Ok(Expr::Block { stmts, tail, .. }) = body.expr(body.root) {
-        if let Ok(sl) = body.stmt_list(stmts) {
-            root_stmts = sl;
-        }
-        root_tail = tail;
-    }
-
-    for &sid in root_stmts.iter().take(MAX_BODY_STMTS) {
-        if let Ok(Stmt::Let { pat, .. }) = body.stmt(sid) {
-            collect_pat_bindings(body, pat, &mut vars, 0)?;
-        }
+    let root = body.expr(body.root).map_err(|_| ContractViolation::MalformedBody)?;
+    let (root_stmts, root_tail): (&[StmtId], Option<ExprId>) =
+        if let Expr::Block { stmts, tail, .. } = root {
+            (body.stmt_list(stmts).map_err(|_| ContractViolation::MalformedBody)?, tail)
+        } else {
+            (&[], Some(body.root))
+        };
+    if root_stmts.len() > MAX_BODY_STMTS {
+        return Err(ContractViolation::BodyStmtLimitExceeded {
+            count: root_stmts.len(),
+            max: MAX_BODY_STMTS,
+        });
     }
 
     // 2. Lower `requires(...)` clauses into octagonal constraints.
     let mut req_constraints: Vec<(ExprId, OctConstraint), Alloc<'a>> = Vec::new_in(alloc);
     for &req_expr in body.requires {
-        extract_constraints(body, req_expr, &vars, &int_lit, &mut req_constraints, 0);
+        extract_constraints(body, req_expr, &vars, &int_lit, &mut req_constraints, 0)?;
+    }
+
+    // Reserve the return slot after requires, preserving the variable order used by wire checks.
+    let ret_var = match body.ensures_ret {
+        Some(pat) => {
+            let pattern = body.pat(pat).map_err(|_| ContractViolation::MalformedBody)?;
+            let Pat::Bind { sub: None, ann, .. } = pattern else {
+                return Err(ContractViolation::MalformedBody);
+            };
+            if ann.by_ref.is_some() || vars.lookup(pat).is_some() || root_tail.is_none() {
+                return Err(ContractViolation::MalformedBody);
+            }
+            Some(vars.intern(pat)?)
+        }
+        None => None,
+    };
+
+    // Postconditions see parameters and the result, never body-local bindings.
+    let mut ens_constraints: Vec<(ExprId, OctConstraint), Alloc<'a>> = Vec::new_in(alloc);
+    for &ens_expr in body.ensures {
+        extract_constraints(body, ens_expr, &vars, &int_lit, &mut ens_constraints, 0)?;
     }
 
     // 3. Lower straight-line `let x = expr;` assignments + return value binding.
     let mut assigns: Vec<OctAssign, Alloc<'a>> = Vec::new_in(alloc);
-    for &sid in root_stmts.iter().take(MAX_BODY_STMTS) {
-        if let Ok(Stmt::Let { pat, init, .. }) = body.stmt(sid)
-            && let Some(dst) = vars.lookup(pat)
-        {
-            let term = init.and_then(|e| extract_lin_term(body, e, &vars, &int_lit, 0));
+    for &sid in root_stmts {
+        let unsupported = ContractViolation::UnsupportedBodyStmt { stmt: sid };
+        let stmt = body.stmt(sid).map_err(|_| ContractViolation::MalformedBody)?;
+        let Stmt::Let { pat, init: Some(init), else_: None, .. } = stmt else {
+            return Err(unsupported);
+        };
+        let pattern = body.pat(pat).map_err(|_| ContractViolation::MalformedBody)?;
+        let Pat::Bind { sub: None, ann, .. } = pattern else {
+            return Err(unsupported);
+        };
+        if ann.by_ref.is_some() || vars.lookup(pat).is_some() {
+            return Err(unsupported);
+        }
+        let term = extract_lin_term(body, init, &vars, &int_lit, 0, ret_var).ok_or(unsupported)?;
+        assigns.push(lin_term_to_assign(vars.intern(pat)?, term));
+    }
+    // Even an unbound return value can mutate a variable mentioned by an ensures clause.
+    if let Some(expr) = root_tail {
+        let term = extract_lin_term(body, expr, &vars, &int_lit, 0, ret_var)
+            .ok_or(ContractViolation::UnsupportedTail { expr })?;
+        if let Some(dst) = ret_var {
             assigns.push(lin_term_to_assign(dst, term));
         }
-    }
-    if let (Some(dst), Some(tail_expr)) = (ret_var, root_tail) {
-        let term = extract_lin_term(body, tail_expr, &vars, &int_lit, 0);
-        assigns.push(lin_term_to_assign(dst, term));
-    }
-
-    // 4. Lower `ensures(...)` clauses into octagonal proof obligations.
-    let mut ens_constraints: Vec<(ExprId, OctConstraint), Alloc<'a>> = Vec::new_in(alloc);
-    for &ens_expr in body.ensures {
-        extract_constraints(body, ens_expr, &vars, &int_lit, &mut ens_constraints, 0);
     }
 
     verify_contract_clauses(
@@ -757,6 +832,200 @@ pub fn prove_wire_offset<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixture::Bb;
+    use crate::ids::ItemKey;
+
+    #[test]
+    fn unsupported_clauses_cannot_disappear_from_a_conjunction() {
+        let h = blaze_own::testing::heap();
+        let mut b = Bb::new();
+        let p = b.param("x");
+        let x = b.local(p);
+        let zero = b.int(None);
+        let eq = b.e(Expr::Binary { op: BinOp::Eq, lhs: x, rhs: zero });
+        let ne = b.e(Expr::Binary { op: BinOp::Ne, lhs: x, rhs: zero });
+        let both = b.e(Expr::Binary { op: BinOp::And, lhs: eq, rhs: ne });
+        let either = b.e(Expr::Binary { op: BinOp::Or, lhs: eq, rhs: ne });
+        let falsity = b.e(Expr::Lit(crate::body::Lit::Bool(false)));
+        let nonlinear = b.e(Expr::Binary { op: BinOp::Mul, lhs: x, rhs: x });
+        let comparison = b.e(Expr::Binary { op: BinOp::Eq, lhs: nonlinear, rhs: zero });
+        let requires = [eq];
+        for (clause, expr) in [
+            (ne, ne), (both, ne), (either, either), (falsity, falsity), (comparison, comparison),
+        ] {
+            let ensures = [clause];
+            let mut body = b.view(ItemKey(1), x);
+            body.requires = &requires;
+            body.ensures = &ensures;
+            assert_eq!(
+                verify_body_contracts(&body, |_| Some(0), &[], h.alloc()),
+                Err(ContractViolation::UnsupportedClause { expr }),
+            );
+        }
+    }
+
+    #[test]
+    fn widened_unary_goals_cannot_prove_contracts() {
+        let h = blaze_own::testing::heap();
+        let expr = ExprId(1);
+        let var = VarId(0);
+        for constraint in [
+            OctConstraint::Upper { var, bound: 1_i64 << 62 },
+            OctConstraint::Lower { var, bound: -(1_i64 << 62) },
+        ] {
+            let goals = [(expr, constraint)];
+            assert_eq!(
+                verify_contract_clauses(1, &[], &[], &[], &goals, h.alloc()),
+                Err(ContractViolation::PostconditionUnproven { expr, constraint }),
+            );
+            assert_eq!(
+                verify_call_precondition(1, &[], &goals, h.alloc()),
+                Err(ContractViolation::PreconditionViolated { expr, constraint, provably_false: false }),
+            );
+        }
+    }
+
+    #[test]
+    fn result_is_only_visible_to_postconditions() {
+        let h = blaze_own::testing::heap();
+        let mut b = Bb::new();
+        let p = b.param("x");
+        let x = b.local(p);
+        let r = b.bind("r");
+        let result = b.local(r);
+        let y = b.bind("y");
+        let local = b.local(y);
+        let init = b.let_(y, None, x);
+        let valid = b.block(&[init], Some(local));
+        let eq = b.e(Expr::Binary { op: BinOp::Eq, lhs: result, rhs: x });
+        let leaked = b.e(Expr::Binary { op: BinOp::Eq, lhs: local, rhs: x });
+        let verify = |root: ExprId, clause: ExprId| {
+            let ensures = [clause];
+            let mut body = b.view(ItemKey(1), root);
+            body.ensures_ret = Some(r);
+            body.ensures = &ensures;
+            verify_body_contracts(&body, |_| None, &[], h.alloc())
+        };
+        assert_eq!(verify(valid, eq).expect("r = y = x").ensures_count(), 1);
+        assert_eq!(verify(result, eq), Err(ContractViolation::UnsupportedTail { expr: result }));
+        assert_eq!(verify(valid, leaked), Err(ContractViolation::UnsupportedClause { expr: leaked }));
+    }
+
+    #[test]
+    fn too_deep_postcondition_is_an_error() {
+        let h = blaze_own::testing::heap();
+        let mut b = Bb::new();
+        let p = b.param("x");
+        let x = b.local(p);
+        let zero = b.int(None);
+        let eq = b.e(Expr::Binary { op: BinOp::Eq, lhs: x, rhs: zero });
+        let mut clause = eq;
+        for _ in 0..MAX_CONTRACT_DEPTH {
+            clause = b.e(Expr::Paren(clause));
+        }
+        let ensures = [clause];
+        let mut body = b.view(ItemKey(1), x);
+        body.ensures = &ensures;
+        assert_eq!(
+            verify_body_contracts(&body, |_| Some(0), &[], h.alloc()),
+            Err(ContractViolation::DepthLimitExceeded { expr: eq }),
+        );
+
+        // A shallow DAG can still exceed the visit budget when expanded.
+        let mut wide = eq;
+        for _ in 0..7 {
+            wide = b.e(Expr::Binary { op: BinOp::And, lhs: wide, rhs: wide });
+        }
+        let ensures = [wide];
+        let mut body = b.view(ItemKey(1), x);
+        body.ensures = &ensures;
+        assert!(matches!(
+            verify_body_contracts(&body, |_| Some(0), &[], h.alloc()),
+            Err(ContractViolation::DepthLimitExceeded { .. }),
+        ));
+    }
+
+    #[test]
+    fn assignments_in_statements_tails_and_initializers_invalidate_the_proof() {
+        let h = blaze_own::testing::heap();
+        let mut b = Bb::new();
+        let p = b.param_mut("x");
+        let x = b.local(p);
+        let zero = b.int(None);
+        let one = b.int(None);
+        let eq = b.e(Expr::Binary { op: BinOp::Eq, lhs: x, rhs: zero });
+        let assign = b.e(Expr::Assign { lhs: x, rhs: one });
+        let update = b.e(Expr::AssignOp { op: BinOp::Add, lhs: x, rhs: one });
+        let call = b.call(x, &[]);
+        let branch = b.if_(eq, x, Some(one));
+        let stmt = b.semi(assign);
+        let block = b.block(&[stmt], Some(x));
+        let y = b.bind("y");
+        let init = b.let_(y, None, block);
+        let nested = b.block(&[init], Some(x));
+        let paren = b.e(Expr::Paren(assign));
+        let tail = b.block(&[], Some(paren));
+        let pure = b.let_(y, None, x);
+        let local = b.local(y);
+        let valid = b.block(&[pure], Some(local));
+        let clauses = [eq];
+        let verify = |root: ExprId| {
+            let mut body = b.view(ItemKey(1), root);
+            body.requires = &clauses;
+            body.ensures = &clauses;
+            verify_body_contracts(&body, |id| Some(i64::from(id == one)), &[], h.alloc())
+        };
+        assert_eq!(verify(valid).expect("identity preserves x").ensures_count(), 1);
+        assert_eq!(verify(block), Err(ContractViolation::UnsupportedBodyStmt { stmt }));
+        assert_eq!(verify(nested), Err(ContractViolation::UnsupportedBodyStmt { stmt: init }));
+        for expr in [assign, update, call, branch] {
+            assert_eq!(verify(expr), Err(ContractViolation::UnsupportedTail { expr }));
+        }
+        assert_eq!(verify(tail), Err(ContractViolation::UnsupportedTail { expr: paren }));
+    }
+
+    #[test]
+    fn malformed_root_or_statement_list_cannot_yield_a_proof() {
+        let h = blaze_own::testing::heap();
+        let mut b = Bb::new();
+        let value = b.int(None);
+        let stmt = b.semi(value);
+        let root = b.block(&[stmt], None);
+        let mut body = b.view(ItemKey(1), root);
+        body.stmt_lists = &[];
+        assert_eq!(
+            verify_body_contracts(&body, |_| Some(0), &[], h.alloc()),
+            Err(ContractViolation::MalformedBody),
+        );
+        body.root = ExprId(u32::MAX);
+        assert_eq!(
+            verify_body_contracts(&body, |_| Some(0), &[], h.alloc()),
+            Err(ContractViolation::MalformedBody),
+        );
+    }
+
+    #[test]
+    fn oversized_body_is_never_truncated() {
+        let h = blaze_own::testing::heap();
+        let mut b = Bb::new();
+        let p = b.param("x");
+        let x = b.local(p);
+        let zero = b.int(None);
+        let eq = b.e(Expr::Binary { op: BinOp::Eq, lhs: x, rhs: zero });
+        let stmt = b.semi(x);
+        let root = b.block(&[stmt; MAX_BODY_STMTS + 1], Some(x));
+        let clauses = [eq];
+        let mut body = b.view(ItemKey(1), root);
+        body.requires = &clauses;
+        body.ensures = &clauses;
+        assert_eq!(
+            verify_body_contracts(&body, |_| Some(0), &[], h.alloc()),
+            Err(ContractViolation::BodyStmtLimitExceeded {
+                count: MAX_BODY_STMTS + 1,
+                max: MAX_BODY_STMTS,
+            }),
+        );
+    }
 
     #[test]
     fn octagon_proves_valid_requires_ensures_and_wire_offset() {
