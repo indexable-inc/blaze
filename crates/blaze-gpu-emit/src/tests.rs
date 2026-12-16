@@ -445,6 +445,17 @@ fn air_safety_enforces_pod_loop_fuel_and_shared_budget_zero_leaks() {
         );
         shared.seal_region(root, &[], &[]);
         shared.push_func("shared_budget", root, true, [32, 1, 1]);
+        let missing = verify_module(&shared).expect("structural verification");
+        assert!(matches!(
+            verify_safe_gpu_air(&shared, &missing, 0, GpuSafetyPolicy::default()),
+            Err(GpuAirVerifyError::InvalidTypeOrTable { .. })
+        ));
+        let buf = shared.region_params(root)[0];
+        shared.shared_tiles.push((buf, crate::gpu::CuteTileAnnotation {
+            layout: crate::gpu::CuteLayoutAnnotation::new_2d(1, 256, 256, 1),
+            swizzle: None,
+            shared_bytes: 1024,
+        }));
         let verified = verify_module(&shared)
             .unwrap_or_else(|e| panic!("verify shared buffer: {}", e.describe()));
         let policy = GpuSafetyPolicy { max_shared_bytes: 1024, ..GpuSafetyPolicy::default() };
@@ -461,6 +472,59 @@ fn air_safety_enforces_pod_loop_fuel_and_shared_budget_zero_leaks() {
             Err(GpuAirVerifyError::SharedMemoryLimitExceeded { bytes: 1024, limit: 1023 })
         ));
         shared.free();
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn fused_streams_require_writable_sinks_and_fit_their_allocations() {
+    use crate::gpu::{CuteLayoutAnnotation, CuteTileAnnotation, FusedSink, RangeU32};
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        for (space, len) in [
+            (AddrSpace::Constant, 1),
+            (AddrSpace::Uniform, 1),
+            (AddrSpace::Global, 5),
+            (AddrSpace::Global, 1),
+        ] {
+            let mut m = AirGpuModule::new();
+            let u = Uniformity::Uniform;
+            let pure = EffectMask::PURE;
+            let elem = ScalarTy::U32;
+            let root = m.create_region(RegionKind::FuncRoot, &[
+                (AirGpuTy::Ptr { elem, space: AddrSpace::Shared }, u, pure),
+                (AirGpuTy::Ptr { elem, space }, u, pure),
+                (AirGpuTy::State, u, pure),
+            ]);
+            let source_buf = m.region_params(root)[0];
+            let out_buf = m.region_params(root)[1];
+            let state = m.region_params(root)[2];
+            m.shared_tiles.push((source_buf, CuteTileAnnotation {
+                layout: CuteLayoutAnnotation::new_2d(1, 4, 4, 1),
+                swizzle: None,
+                shared_bytes: 16,
+            }));
+            let pipeline = m.push_node(
+                NodeKind::FusedPipeline {
+                    source_buf, rhs_buf: None, len, elem, state, stages: RangeU32::EMPTY,
+                    sink: FusedSink::Store { out_buf },
+                },
+                EffectMask::WRITE_MEM, u, NumericPolicy::STRICT,
+                &[(AirGpuTy::U32, u, pure), (AirGpuTy::State, u, EffectMask::WRITE_MEM)],
+            );
+            m.seal_region(root, &[pipeline], &[m.node_outputs(pipeline)[1]]);
+            m.push_func("stream", root, true, [1, 1, 1]);
+            if space == AddrSpace::Global && len == 1 {
+                let verified = verify_module(&m).expect("valid shared prefix");
+                let safe = verify_safe_gpu_air(&m, &verified, 0, GpuSafetyPolicy::default())
+                    .expect("charge full allocation");
+                assert_eq!(safe.cert().shared_memory_bytes, 16);
+            } else {
+                assert!(matches!(verify_module(&m), Err(GpuAirVerifyError::TypeMismatch { .. })));
+            }
+            m.free();
+        }
     }
     counting.assert_empty();
 }

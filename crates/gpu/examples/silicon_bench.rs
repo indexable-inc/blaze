@@ -60,7 +60,7 @@ const ANE_PEAK_FP16_TFLOPS: f64 = 19.0;
 /// Aaltonen single-root-pointer argument struct matching `blaze_gpu_emit::emit_compute_msl` for 2-input
 /// `MatMul` kernels (`[[buffer(0)]]` only).
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, gpu::Pod)]
 struct AirMatMulRoot {
     in0: u64,
     in1: u64,
@@ -74,7 +74,7 @@ struct AirMatMulRoot {
 /// Aaltonen single-root-pointer argument struct matching `blaze_gpu_emit::emit_compute_msl` for 3-input
 /// `FusedFlashAttention` kernels (`[[buffer(0)]]` only).
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, gpu::Pod)]
 struct AirFlashAttnRoot {
     in0: u64,
     in1: u64,

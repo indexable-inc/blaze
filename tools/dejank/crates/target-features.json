@@ -1,0 +1,39 @@
+{
+  "crate": "target-features",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3953,
+  "fixed": [
+    {
+      "pr": 3923,
+      "lane": "H38",
+      "severity": "P1",
+      "summary": "Keep cross-architecture features and static CRT linkage out of multiversion dispatch.",
+      "mechanism": "Resolve CPU levels and explicit feature names through the selected architecture table. Exclude crt-static from CPU metadata and reject it as a requested dispatch feature.",
+      "files": [
+        "crates/target-features/src/multiversion.rs"
+      ]
+    },
+    {
+      "pr": 3953,
+      "lane": "H89",
+      "severity": "P1",
+      "summary": "Prevent invalid feature indices and per-clone changes to internal target settings.",
+      "mechanism": "Reject mask slack at BitIndex conversion. Inspect the implication-closed difference from the unit baseline against the selected architecture’s InternalOnly entries for CPU models and feature lists.",
+      "files": [
+        "crates/target-features/src/lib.rs",
+        "crates/target-features/src/multiversion.rs",
+        "crates/target-features/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Keep feature identities, per-architecture implication tables and multiversion masks under one owner."
+  },
+  "conclusions": [
+    "H89 source audit — CPU expansion and explicit level lists share feature resolution, so both must apply the same architecture restrictions."
+  ]
+}

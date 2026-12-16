@@ -419,6 +419,14 @@ struct Vec4Pod {
     xyzw: [f32; 4],
 }
 
+const _: () = {
+    assert!(core::mem::size_of::<Vec4Pod>() == 16);
+    assert!(core::mem::offset_of!(Vec4Pod, xyzw) == 0);
+};
+
+// SAFETY: The four f32 lanes cover all 16 bytes and accept all bit patterns.
+unsafe impl Pod for Vec4Pod {}
+
 #[test]
 fn pipeline_cache_content_hash_determinism_and_input_sensitivity() {
     let base_src = "kernel void k(device float* a [[buffer(0)]]) { a[0] = 1.0f; }";
@@ -555,14 +563,15 @@ fn graph_format_markers_and_readback_ring_slot_math() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn typed_initialization_accepts_nonzero_values() {
-    use core::num::NonZeroU32;
-
+fn typed_initialization_preserves_nonzero_pod_defaults() {
+    #[repr(transparent)]
     #[derive(Clone, Copy)]
-    struct Marker(NonZeroU32);
+    struct Marker(u32);
+    // SAFETY: Marker is transparent over u32 and imposes no validity constraints.
+    unsafe impl Pod for Marker {}
     impl Default for Marker {
         fn default() -> Self {
-            Self(NonZeroU32::MIN)
+            Self(1)
         }
     }
 
@@ -570,11 +579,11 @@ fn typed_initialization_accepts_nonzero_values() {
         // The sandbox can block device discovery.
         return;
     };
-    let values = [NonZeroU32::MIN, NonZeroU32::MAX];
+    let values = [1, u32::MAX];
     let buffer = metal.new_typed_buffer_from_slice(&values).expect("typed copy");
     assert_eq!(buffer.as_slice(), &values);
     let ring = ReadbackRing::<Marker, 4>::new(&metal, 2).expect("typed defaults");
-    assert_eq!(ring.read_latest_sync(0)[1].0, NonZeroU32::MIN);
+    assert_eq!(ring.read_latest_sync(0)[1].0, 1);
 }
 
 #[cfg(target_os = "macos")]
@@ -834,7 +843,7 @@ kernel void sum_tex_pair_to_u32(
 }
 
 /// 32-byte zero-padding single-root-pointer struct matching MSL 3.2 `struct TwoPassRoot`.
-#[repr(C)]
+#[repr(C, align(8))]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct TwoPassRoot {
     in_ptr: u64,
@@ -844,11 +853,18 @@ struct TwoPassRoot {
     len: u32,
 }
 
-const _: () = assert!(
-    core::mem::size_of::<TwoPassRoot>() == 32 && core::mem::align_of::<TwoPassRoot>() == 8
-);
+const _: () = {
+    use core::mem::offset_of;
+    assert!(core::mem::size_of::<TwoPassRoot>() == 32);
+    assert!(core::mem::align_of::<TwoPassRoot>() == 8);
+    assert!(offset_of!(TwoPassRoot, in_ptr) == 0);
+    assert!(offset_of!(TwoPassRoot, mid_ptr) == 8);
+    assert!(offset_of!(TwoPassRoot, out_ptr) == 16);
+    assert!(offset_of!(TwoPassRoot, scale) == 24);
+    assert!(offset_of!(TwoPassRoot, len) == 28);
+};
 
-// SAFETY: `#[repr(C)]` with 3×u64 + f32 + u32 = 32 bytes, zero padding, all bit patterns valid.
+// SAFETY: 3×u64 + f32 + u32 fill all 32 bytes at alignment 8, and all bit patterns are valid.
 unsafe impl Pod for TwoPassRoot {}
 
 #[test]

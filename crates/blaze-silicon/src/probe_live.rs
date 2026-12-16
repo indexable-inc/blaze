@@ -496,6 +496,21 @@ struct NaGemmRootArgs {
     _pad: u32,
 }
 
+const _: () = {
+    use core::mem::offset_of;
+    assert!(core::mem::size_of::<NaGemmRootArgs>() == 40);
+    assert!(offset_of!(NaGemmRootArgs, a_ptr) == 0);
+    assert!(offset_of!(NaGemmRootArgs, b_ptr) == 8);
+    assert!(offset_of!(NaGemmRootArgs, c_ptr) == 16);
+    assert!(offset_of!(NaGemmRootArgs, m) == 24);
+    assert!(offset_of!(NaGemmRootArgs, n) == 28);
+    assert!(offset_of!(NaGemmRootArgs, k) == 32);
+    assert!(offset_of!(NaGemmRootArgs, _pad) == 36);
+};
+
+// SAFETY: Three u64s and four u32s (including the explicit pad) cover all 40 bytes.
+unsafe impl crate::abi::Pod for NaGemmRootArgs {}
+
 /// Measured live Metal GPU capabilities, raw benchmark summary, and calibrated
 /// `blaze-hw-probe` [`HardwareProfile`].
 #[derive(Clone, Copy)]

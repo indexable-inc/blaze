@@ -192,9 +192,9 @@ impl<'b> DeclsView<'b> {
             let earlier = |t: u32| at(t) < k;
             let ok = match row.kind {
                 tag::VOID => true,
-                tag::BOOL => true,
-                tag::INT => IntKind::from_byte(row.extra).is_some(),
-                tag::FLOAT => FloatKind::from_byte(row.extra).is_some(),
+                tag::BOOL => row.a != 0 && row.b.is_power_of_two(),
+                tag::INT => row.a != 0 && row.b.is_power_of_two() && IntKind::from_byte(row.extra).is_some(),
+                tag::FLOAT => row.a != 0 && row.b.is_power_of_two() && FloatKind::from_byte(row.extra).is_some(),
                 tag::POINTER | tag::VA_LIST => earlier(row.a),
                 tag::REFERENCE => earlier(row.a) && ValueCategory::from_byte(row.extra).is_some(),
                 tag::ARRAY => earlier(row.a),

@@ -731,11 +731,13 @@ fn trace_tlas_unified(tlas: &Tlas, spheres: &[Sphere; 4], ray: Ray) -> Option<Hi
     }
     let mut q = RayQuery::with_mask(tlas, ray, RayFlags::FORCE_OPAQUE, 0xFF);
     while let Some(cand) = q.proceed() {
-        if let Candidate::Procedural { primitive_index, tmin, tmax, .. } = cand
-            && let Some(sphere) = spheres.get(primitive_index as usize)
-            && let Some(t) = intersect_sphere(ray.origin, ray.dir, tmin, tmax, sphere)
-        {
-            q.commit_at(t);
+        if let Candidate::Procedural { primitive_index, tmin, tmax, .. } = cand {
+            if let Some(t) = spheres
+                .get(primitive_index as usize)
+                .and_then(|sphere| intersect_sphere(ray.origin, ray.dir, tmin, tmax, sphere))
+            {
+                q.commit_at(t);
+            }
         }
     }
     q.committed()
@@ -755,12 +757,14 @@ fn scene_occluded(
     let flags = RayFlags::FORCE_OPAQUE | RayFlags::TERMINATE_ON_FIRST_HIT;
     let mut q = RayQuery::with_mask(tlas, ray, flags, 0xFF);
     while let Some(cand) = q.proceed() {
-        if let Candidate::Procedural { primitive_index, tmin, tmax, .. } = cand
-            && ignore_sphere_idx != Some(primitive_index)
-            && let Some(sphere) = spheres.get(primitive_index as usize)
-            && let Some(t) = intersect_sphere(ray.origin, ray.dir, tmin, tmax, sphere)
-        {
-            q.commit_at(t);
+        if let Candidate::Procedural { primitive_index, tmin, tmax, .. } = cand {
+            if let Some(t) = spheres
+                .get(primitive_index as usize)
+                .filter(|_| ignore_sphere_idx != Some(primitive_index))
+                .and_then(|sphere| intersect_sphere(ray.origin, ray.dir, tmin, tmax, sphere))
+            {
+                q.commit_at(t);
+            }
         }
     }
     q.committed().is_some()
@@ -1597,7 +1601,7 @@ const SPHERE_MAT_EMISSIVE_ORB: u32 = 3;
 
 /// Packed 16-byte-aligned triangle record stored in `MetalBuffer` #1 (80 bytes).
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, gpu::Pod)]
 struct MetalTriangle {
     v0: [f32; 4],
     v1: [f32; 4],
@@ -1609,7 +1613,7 @@ struct MetalTriangle {
 
 /// Packed 16-byte-aligned procedural sphere record stored in `MetalBuffer` #2 (32 bytes).
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, gpu::Pod)]
 struct MetalSphere {
     /// `[center.x, center.y, center.z, radius]`
     center_radius: [f32; 4],
@@ -1620,7 +1624,7 @@ struct MetalSphere {
 /// Aaltonen single-root-pointer GPU argument struct bound ONLY at `[[buffer(0)]]` (176 bytes).
 /// Contains real 64-bit Metal `gpuAddress` pointers to all scene buffers, zero binding tables.
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, gpu::Pod)]
 struct MetalSceneRoot {
     triangles: u64,
     spheres: u64,
@@ -1650,7 +1654,9 @@ struct MetalSceneRoot {
 
 const _: () = {
     assert!(core::mem::size_of::<MetalTriangle>() == 80);
+    assert!(core::mem::offset_of!(MetalTriangle, meta) == 64);
     assert!(core::mem::size_of::<MetalSphere>() == 32);
+    assert!(core::mem::offset_of!(MetalSphere, mat_meta) == 16);
     assert!(core::mem::size_of::<MetalSceneRoot>() == 176);
     assert!(core::mem::offset_of!(MetalSceneRoot, camera_pos) == 32);
     assert!(core::mem::offset_of!(MetalSceneRoot, width) == 144);

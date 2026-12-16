@@ -292,42 +292,96 @@ pub struct IrEntry<'a> {
     pub body: &'a [IrStmt<'a>],
 }
 
+impl IrTy {
+    /// Shared MSL/WGSL (stride, alignment). A repr(C) Pod has no implicit gaps,
+    /// so every field must already start at its shader alignment. In particular,
+    /// Metal gives float3 a full 16 bytes where WGSL can reuse its last lane.
+    fn buffer_layout(
+        self,
+        structs: &[IrStruct],
+        depth: usize,
+        wgsl_uniform: bool,
+    ) -> Result<(u32, u32), fmt::Error> {
+        // Bound the stack even for hand-written cyclic array IR.
+        let next = depth.checked_sub(1).ok_or(fmt::Error)?;
+        match self {
+            Self::Void | Self::Bool => Err(fmt::Error),
+            Self::F32 | Self::I32 | Self::U32 => Ok((4, 4)),
+            Self::Vec2 | Self::IVec2 | Self::UVec2 => Ok((8, 8)),
+            Self::Vec3 | Self::IVec3 | Self::UVec3
+            | Self::Vec4 | Self::IVec4 | Self::UVec4 => Ok((16, 16)),
+            Self::Mat2 => Ok((16, 8)),
+            Self::Mat3 => Ok((48, 16)),
+            Self::Mat4 => Ok((64, 16)),
+            Self::Array(elem, n) => {
+                if n == 0 {
+                    return Err(fmt::Error);
+                }
+                let (stride, align) = elem.buffer_layout(structs, next, wgsl_uniform)?;
+                // The WGSL emitter uses plain var<uniform>, without a relaxed layout extension.
+                if wgsl_uniform && stride % 16 != 0 {
+                    return Err(fmt::Error);
+                }
+                Ok((stride.checked_mul(n).ok_or(fmt::Error)?, align))
+            }
+            Self::Struct(name) => {
+                let index = structs.iter().position(|s| s.name == name).ok_or(fmt::Error)?;
+                let mut bytes = 0u32;
+                let mut align = 1u32;
+                let fields = structs[index].fields;
+                for (i, field) in fields.iter().enumerate() {
+                    if matches!(field.ty, Self::Vec3 | Self::IVec3 | Self::UVec3) {
+                        // A packed host triple occupies 12 bytes, unlike a Metal member.
+                        return Err(fmt::Error);
+                    }
+                    // MSL requires nested records to be defined before use.
+                    let (width, required) =
+                        field.ty.buffer_layout(&structs[..index], next, wgsl_uniform)?;
+                    if wgsl_uniform {
+                        // Uniform aggregate members start on a 16-byte boundary. A nested
+                        // record also needs its size rounded up before the next member.
+                        if matches!(field.ty, Self::Struct(_) | Self::Array(..)) && bytes % 16 != 0 {
+                            return Err(fmt::Error);
+                        }
+                        if matches!(field.ty, Self::Struct(_))
+                            && i + 1 < fields.len()
+                            && width % 16 != 0
+                        {
+                            return Err(fmt::Error);
+                        }
+                    }
+                    if bytes % required != 0 {
+                        return Err(fmt::Error);
+                    }
+                    bytes = bytes.checked_add(width).ok_or(fmt::Error)?;
+                    align = align.max(required);
+                }
+                if bytes == 0 || bytes % align != 0 {
+                    return Err(fmt::Error);
+                }
+                Ok((bytes, align))
+            }
+        }
+    }
+}
+
 impl IrEntry<'_> {
-    fn resource_ty(&self, i: usize) -> Result<IrTy, fmt::Error> {
-        let mut bytes = match self.desc.params.get(i).ok_or(fmt::Error)?.kind {
+    fn resource_ty(
+        &self,
+        i: usize,
+        structs: &[IrStruct],
+        lang: ShaderLang,
+    ) -> Result<IrTy, fmt::Error> {
+        let kind = self.desc.params.get(i).ok_or(fmt::Error)?.kind;
+        let bytes = match kind {
             Kind::Uniform { size } => size,
             Kind::Storage { stride } | Kind::RawOut { stride } => stride,
             Kind::VertexIndex | Kind::InstanceIndex | Kind::Varyings(_) | Kind::Thread
             | Kind::Texture2d | Kind::Texture2dWrite | Kind::Sampler | Kind::Tlas => return Ok(IrTy::Void),
         };
-        if bytes == 0 {
-            return Err(fmt::Error);
-        }
         let ty = *self.param_types.get(i).ok_or(fmt::Error)?;
-        // Divide the host footprint exactly at every array dimension. This avoids
-        // overflow and leaves the stride of one leaf, including vector padding.
-        let mut leaf = ty;
-        let stride = loop {
-            match leaf {
-                IrTy::Void | IrTy::Bool => return Err(fmt::Error),
-                IrTy::F32 | IrTy::I32 | IrTy::U32 => break 4,
-                IrTy::Vec2 | IrTy::IVec2 | IrTy::UVec2 => break 8,
-                IrTy::Vec3 | IrTy::IVec3 | IrTy::UVec3
-                | IrTy::Vec4 | IrTy::IVec4 | IrTy::UVec4 | IrTy::Mat2 => break 16,
-                IrTy::Mat3 => break 48,
-                IrTy::Mat4 => break 64,
-                // An entry has no field metadata for named structs.
-                IrTy::Struct(_) => return Ok(ty),
-                IrTy::Array(elem, n) => {
-                    if n == 0 || bytes % n != 0 {
-                        return Err(fmt::Error);
-                    }
-                    bytes /= n;
-                    leaf = *elem;
-                }
-            }
-        };
-        if bytes != stride {
+        let wgsl_uniform = matches!(lang, ShaderLang::Wgsl) && matches!(kind, Kind::Uniform { .. });
+        if bytes != ty.buffer_layout(structs, 64, wgsl_uniform)?.0 {
             return Err(fmt::Error);
         }
         Ok(ty)
@@ -457,7 +511,7 @@ pub fn emit_msl(module: &ShaderModule<'_>, out: &mut dyn Write) -> fmt::Result {
         };
 
         for (i, p) in d.params.iter().enumerate() {
-            let elem_ty = entry.resource_ty(i)?;
+            let elem_ty = entry.resource_ty(i, module.structs, ShaderLang::Msl)?;
             match p.kind {
                 Kind::VertexIndex => {
                     sep(out, &mut first)?;
@@ -1152,7 +1206,7 @@ fn emit_wgsl_inner(module: &ShaderModule<'_>, out: &mut dyn Write, unified_pipel
             if p.slot.table == crate::entry::Table::None {
                 continue;
             }
-            let elem_ty = entry.resource_ty(i)?;
+            let elem_ty = entry.resource_ty(i, module.structs, ShaderLang::Wgsl)?;
             // Independent entry points can share a declaration only at the same slot.
             // Linked stages instead reuse the first slot assigned to this name.
             let fresh = if unified_pipeline {
@@ -1164,7 +1218,8 @@ fn emit_wgsl_inner(module: &ShaderModule<'_>, out: &mut dyn Write, unified_pipel
                     let prefix = if index == entry_index { &params[..i] } else { params };
                     for (j, prev) in prefix.iter().enumerate() {
                         if prev.name == p.name && prev.slot.table != crate::entry::Table::None {
-                            if prev.kind != p.kind || earlier.resource_ty(j)? != elem_ty
+                            if prev.kind != p.kind
+                                || earlier.resource_ty(j, module.structs, ShaderLang::Wgsl)? != elem_ty
                                 || earlier.desc.wgsl_binding(j) != Some((0, next_binding))
                             {
                                 return Err(fmt::Error);
@@ -1618,6 +1673,40 @@ mod resource_tests {
             out.clear();
             assert_eq!(emit_wgsl_pipeline(&module, &mut out).is_ok(), valid);
         }
+    }
+
+    #[test]
+    fn wgsl_uniform_arrays_need_a_sixteen_byte_stride() {
+        const UNIFORM: [ParamDesc; 1] = layout(["buf"], [Kind::Uniform { size: 48 }]);
+        let desc = EntryDesc { params: &UNIFORM, sizes: sizes_slot(&UNIFORM), ..DESC };
+        let scalar = IrEntry { desc: &desc, param_types: &[IrTy::Array(&IrTy::F32, 12)], body: &[] };
+        let vector = IrEntry { desc: &desc, param_types: &[IrTy::Array(&IrTy::Vec4, 3)], body: &[] };
+        assert!(scalar.resource_ty(0, &[], ShaderLang::Wgsl).is_err());
+        assert!(scalar.resource_ty(0, &[], ShaderLang::Msl).is_ok());
+        assert!(vector.resource_ty(0, &[], ShaderLang::Wgsl).is_ok());
+    }
+
+    #[test]
+    fn named_buffers_require_a_complete_padding_free_shader_layout() {
+        let entry = IrEntry { desc: &DESC, param_types: &[IrTy::Struct("Record")], body: &[] };
+        let row = IrStruct { name: "Row", fields: &[IrField { name: "v", ty: IrTy::Vec4 }] };
+        let valid = IrStruct {
+            name: "Record",
+            fields: &[IrField { name: "rows", ty: IrTy::Array(&IrTy::Struct("Row"), 3) }],
+        };
+        let misaligned = IrStruct {
+            name: "Record",
+            fields: &[
+                IrField { name: "a", ty: IrTy::Vec2 },
+                IrField { name: "b", ty: IrTy::Array(&IrTy::Vec4, 2) },
+                IrField { name: "c", ty: IrTy::Vec2 },
+            ],
+        };
+        let short = IrStruct { name: "Record", fields: row.fields };
+        assert!(entry.resource_ty(0, &[valid], ShaderLang::Msl).is_err());
+        assert!(entry.resource_ty(0, &[short], ShaderLang::Msl).is_err());
+        assert!(entry.resource_ty(0, &[misaligned], ShaderLang::Msl).is_err());
+        assert_eq!(entry.resource_ty(0, &[row, valid], ShaderLang::Msl), Ok(IrTy::Struct("Record")));
     }
 
     #[test]

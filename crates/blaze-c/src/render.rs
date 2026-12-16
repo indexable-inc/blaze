@@ -206,6 +206,29 @@ fn c_int_name(kind: IntKind) -> &'static str {
     }
 }
 
+/// Rust spelling and index into the ABI assertions for each supported scalar.
+fn scalar_name(row: TypeRow) -> Result<(&'static str, usize), Fail> {
+    match row.kind {
+        tag::BOOL => Ok(("::core::primitive::bool", 0)),
+        tag::INT => {
+            let kind = IntKind::from_byte(row.extra).expect("checked by open");
+            Ok((c_int_name(kind), 1 + usize::from(kind.byte())))
+        }
+        tag::FLOAT => {
+            let kind = FloatKind::from_byte(row.extra).expect("checked by open");
+            let name = match (kind, row.a) {
+                (FloatKind::Float, 4) => "::core::primitive::f32",
+                (FloatKind::Double | FloatKind::LongDouble, 8) => "::core::primitive::f64",
+                (FloatKind::Float16, _) => return Err(fail(Unexpressed::Float16)),
+                (FloatKind::Float128, _) => return Err(fail(Unexpressed::Float128)),
+                (FloatKind::Float | FloatKind::Double | FloatKind::LongDouble, _) => return Err(fail(Unexpressed::LongDouble)),
+            };
+            Ok((name, 1 + IntKind::ALL.len() + usize::from(kind.byte())))
+        }
+        _ => Err(fail(Unexpressed::NotAValue)),
+    }
+}
+
 fn abi_name(conv: Conv) -> Result<&'static str, Fail> {
     match conv {
         Conv::C => Ok("C"),
@@ -388,25 +411,8 @@ impl<'v, 'r> R<'v, 'r> {
                     Ok(())
                 }
             },
-            tag::BOOL => {
-                out.push_str("::core::primitive::bool");
-                Ok(())
-            }
-            tag::INT => {
-                let kind = IntKind::from_byte(row.extra).expect("checked by open");
-                out.push_str(c_int_name(kind));
-                Ok(())
-            }
-            tag::FLOAT => {
-                let kind = FloatKind::from_byte(row.extra).expect("checked by open");
-                let name = match (kind, row.a) {
-                    (FloatKind::Float, 4) => "::core::primitive::f32",
-                    (FloatKind::Double | FloatKind::LongDouble, 8) => "::core::primitive::f64",
-                    (FloatKind::Float16, _) => return Err(fail(Unexpressed::Float16)),
-                    (FloatKind::Float128, _) => return Err(fail(Unexpressed::Float128)),
-                    (FloatKind::Float | FloatKind::Double | FloatKind::LongDouble, _) => return Err(fail(Unexpressed::LongDouble)),
-                };
-                out.push_str(name);
+            tag::BOOL | tag::INT | tag::FLOAT => {
+                out.push_str(scalar_name(row)?.0);
                 Ok(())
             }
             tag::POINTER => {
@@ -614,7 +620,7 @@ impl<'v, 'r> R<'v, 'r> {
                             exact = false;
                             (size, 1)
                         }
-                        (_, None) => {
+                        (Ok(()) | Err(_), None) => {
                             parts.push(Fail { cause: Unexpressed::LayoutNotReproduced, part });
                             ok = false;
                             break;
@@ -905,6 +911,9 @@ impl<'v, 'r> R<'v, 'r> {
             return Ok(());
         }
         let under = self.ty(self.resolve(e.underlying));
+        if under.kind != tag::INT {
+            return Err(fail(Unexpressed::LayoutNotReproduced));
+        }
         let mut under_text = crate::scoped(String::new());
         self.type_text(&mut under_text, e.underlying, true, false, 0)?;
         let consts = self.v.consts_of(&e);
@@ -1108,9 +1117,10 @@ impl<'v, 'r> R<'v, 'r> {
         let pointee = self.resolve(self.ty(self.resolve(m.ty)).a);
         let function = self.ty(pointee).kind == tag::FUNCTION;
         let index = m.value;
-        let reads = match (m.deref, function) {
-            (1, false) => " The macro reads through the cast pointer (`*(T *)table[i]`): this is that pointer.",
-            _ => "",
+        let reads = if m.deref == 1 && !function {
+            " The macro reads through the cast pointer (`*(T *)table[i]`): this is that pointer."
+        } else {
+            ""
         };
         append(out, core::format_args!(
             "/// `{name}`: entry {index} of the table `{table_name}`, as the header's macro reads it.{reads}\n///\n/// # Safety\n///\n/// `{table_name}` is null until the library's import call has filled it (numpy's\n/// `import_array()` is one), and only the header says entry {index} has this type.\n"
@@ -1269,7 +1279,7 @@ enum Conv2 {
 /// The integer `bits` of type `ty` as a Rust literal: sign-extended for a signed type, masked
 /// to the type's size otherwise.
 fn int_literal(out: &mut String, bits: u64, ty: TypeRow) using alloc: Alloc<'_> {
-    let size_bits = (ty.a * 8).min(64);
+    let size_bits = ty.a.min(8) * 8;
     if ty.flags & tag::SIGNED != 0 {
         let shift = 64 - size_bits;
         let value = i64::from_ne_bytes((bits << shift).to_ne_bytes()) >> shift;
@@ -1410,22 +1420,18 @@ impl<'v> Reach<'v> {
 }
 
 /// A static assert per C scalar the record uses, that `core`'s type has the record's size and
-/// alignment, and of the pointer's size and `char`'s sign: a record for one target does not
+/// alignment, plus pointer layout, byte order and `char`'s sign: a record for one target does not
 /// compile for another.
 fn scalar_asserts(r: &R<'_, '_>, out: &mut String) using alloc: Alloc<'_> {
-    let mut seen = [false; 16];
+    let mut seen = [None; 1 + IntKind::ALL.len() + FloatKind::ALL.len()];
     out.push_str("const _: () = {\n");
     for row in r.v.types.iter() {
-        if row.kind != tag::INT {
+        // Unrenderable scalars have no Rust spelling to assert.
+        let Ok((name, index)) = scalar_name(*row) else { continue };
+        if seen[index] == Some((row.a, row.b)) {
             continue;
         }
-        let Some(kind) = IntKind::from_byte(row.extra) else { continue };
-        let Some(slot) = seen.get_mut(usize::from(kind.byte())) else { continue };
-        if *slot {
-            continue;
-        }
-        *slot = true;
-        let name = c_int_name(kind);
+        seen[index] = Some((row.a, row.b));
         append(out, core::format_args!(
             "    ::core::assert!(::core::mem::size_of::<{name}>() == {});\n    ::core::assert!(::core::mem::align_of::<{name}>() == {});\n",
             row.a,
@@ -1434,8 +1440,10 @@ fn scalar_asserts(r: &R<'_, '_>, out: &mut String) using alloc: Alloc<'_> {
     }
     let abi = r.v.abi;
     append(out, core::format_args!(
-        "    ::core::assert!(::core::mem::size_of::<*const ::core::primitive::u8>() == {});\n    ::core::assert!((::core::ffi::c_char::MIN != 0) == {});\n}};\n",
+        "    ::core::assert!(::core::mem::size_of::<*const ::core::primitive::u8>() == {});\n    ::core::assert!(::core::mem::align_of::<*const ::core::primitive::u8>() == {});\n    ::core::assert!(::core::cfg!(target_endian = \"little\") == {});\n    ::core::assert!((::core::ffi::c_char::MIN != 0) == {});\n}};\n",
         abi.pointer_size,
+        abi.pointer_align,
+        abi.little_endian == 1,
         abi.char_signed == 1
     ));
 }

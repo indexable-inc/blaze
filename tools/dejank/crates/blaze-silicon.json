@@ -1,0 +1,74 @@
+{
+  "crate": "blaze-silicon",
+  "status": "dirty",
+  "wave": 2,
+  "last_pr": 3953,
+  "fixed": [
+    {
+      "pr": 3923,
+      "lane": "H38",
+      "severity": "P0",
+      "summary": "Correct Objective-C aggregate returns and validate Metal and ANE submissions.",
+      "mechanism": "Select the native message entry point for aggregate results, validate grid and binding bounds, retain commands through completion, check BLAS and TLAS inputs and reject malformed ANE blobs and truncated staging paths.",
+      "files": [
+        "crates/blaze-silicon/src/abi.rs",
+        "crates/blaze-silicon/src/abi_driver.rs",
+        "crates/blaze-silicon/src/ane.rs",
+        "crates/blaze-silicon/src/gpu_backend.rs",
+        "crates/blaze-silicon/src/graph.rs",
+        "crates/blaze-silicon/src/metal.rs",
+        "crates/blaze-silicon/src/objc.rs",
+        "crates/blaze-silicon/src/probe_live.rs",
+        "crates/blaze-silicon/src/rt.rs",
+        "crates/blaze-silicon/src/tests.rs",
+        "crates/blaze-silicon/src/window.rs"
+      ]
+    },
+    {
+      "pr": 3953,
+      "lane": "H89",
+      "severity": "P0",
+      "summary": "Prevent invalid typed references and uninitialized writes through shared Metal mappings.",
+      "mechanism": "Zero the raw mapping before forming slices. Require Pod through both views, typed constructors and the readback ring, remove MaybeUninit element access and assert descriptor and root layouts.",
+      "files": [
+        "crates/blaze-silicon/src/abi.rs",
+        "crates/blaze-silicon/src/graph.rs",
+        "crates/blaze-silicon/src/metal.rs",
+        "crates/blaze-silicon/src/probe_live.rs",
+        "crates/blaze-silicon/src/rt.rs",
+        "crates/blaze-silicon/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P0",
+      "summary": "GpuBackend permits releasing a unified view by buffer ID while the returned reference is still live. Subsequent exclusive acquisition or freeing can alias or invalidate that reference.",
+      "files": [
+        "crates/blaze-silicon/src/gpu_backend.rs",
+        "crates/blaze-silicon/src/metal.rs",
+        "crates/blaze-std/src/gpu.rs"
+      ],
+      "blocked_by": "Preserving zero-copy access requires changing the public blaze-std trait and view ownership outside H89. Tie release to a consuming guard or scoped borrow and prevent references escaping it."
+    },
+    {
+      "severity": "P0",
+      "summary": "A shared MetalBuffer reference can both expose a live host slice and bind the same storage for device writes. Pod does not enforce host and device exclusion.",
+      "files": [
+        "crates/blaze-silicon/src/metal.rs",
+        "crates/blaze-silicon/src/graph.rs",
+        "crates/blaze-silicon/src/window.rs",
+        "crates/gpu/examples/storm_vessel_120hz.rs"
+      ],
+      "blocked_by": "Exclusive write bindings or scoped host read guards must cover all dispatch and readback callers, including examples outside H89."
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Keep host device ownership, synchronization and typed buffer access with the native runtime."
+  },
+  "conclusions": [
+    "H89 source audit — Metal buffer validity depends on the element type as well as the allocation size and alignment."
+  ]
+}

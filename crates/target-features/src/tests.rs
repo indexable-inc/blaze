@@ -207,6 +207,12 @@ fn constants_name_their_features() {
 }
 
 #[test]
+#[should_panic(expected = "bit outside the target feature table")]
+fn spare_mask_bits_cannot_become_features() {
+    let _ = TargetFeature::from_bit(COUNT);
+}
+
+#[test]
 fn sets_iterate_in_name_order() {
     let set =
         TargetFeatureSet::of(&[TargetFeature::FMA, TargetFeature::AVX512F, TargetFeature::F16C]);

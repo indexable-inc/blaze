@@ -1126,22 +1126,33 @@ fn push_varyings_fields_expr(out: &mut TokenStream, name: &Ident, span: Span) {
     push_ident(out, "FIELDS", span);
 }
 
-fn has_repr_c_or_transparent(attrs: &[Group]) -> bool {
+// Accept only an explicit stable layout. Alignment can increase tail padding,
+// so Pod still checks the complete size after applying the representation.
+fn supported_repr(attrs: &[Group], allow_transparent: bool) -> bool {
+    let mut c = false;
+    let mut transparent = false;
+    let mut aligned = false;
     for attr in attrs {
         let tokens: Vec<TokenTree> = attr.stream().into_iter().collect();
         let [key, TokenTree::Group(args)] = tokens.as_slice() else { continue };
-        if is_ident(key, "repr") && args.delimiter() == Delimiter::Parenthesis
-        {
-            let inner: Vec<TokenTree> = args.stream().into_iter().collect();
-            for part in split_top_level_commas(&inner) {
-                if part.first().is_some_and(|first| is_ident(first, "C") || is_ident(first, "transparent"))
+        if !is_ident(key, "repr") || args.delimiter() != Delimiter::Parenthesis {
+            continue;
+        }
+        let inner: Vec<TokenTree> = args.stream().into_iter().collect();
+        for part in split_top_level_commas(&inner) {
+            match part {
+                [kind] if is_ident(kind, "C") => c = true,
+                [kind] if is_ident(kind, "transparent") => transparent = true,
+                [kind, TokenTree::Group(value)]
+                    if is_ident(kind, "align") && value.delimiter() == Delimiter::Parenthesis =>
                 {
-                    return true;
+                    aligned = true;
                 }
+                [..] => return false,
             }
         }
     }
-    false
+    (c && !transparent) || (allow_transparent && transparent && !c && !aligned)
 }
 
 fn expand_pod(input: TokenStream) -> Result<TokenStream, Error> {
@@ -1151,27 +1162,28 @@ fn expand_pod(input: TokenStream) -> Result<TokenStream, Error> {
     if let Some(gspan) = s.generic_span {
         return Err(Error::new(gspan, format!("#[derive(gpu::Pod)] {name}: not generic")));
     }
-    if !has_repr_c_or_transparent(&s.attrs) {
+    if !supported_repr(&s.attrs, true) {
         return Err(Error::new(
             span,
-            format!("#[derive(gpu::Pod)] {name}: needs #[repr(C)], so host and device lay it out the same"),
+            format!("#[derive(gpu::Pod)] {name}: expected #[repr(C)] (optionally aligned) or #[repr(transparent)]"),
         ));
     }
     if !s.is_struct {
         return Err(Error::new(span, format!("#[derive(gpu::Pod)] {name}: a struct")));
     }
-    let field_tys: Vec<&[TokenTree]> = match &s.fields {
-        StructFields::Named(fs) | StructFields::Unnamed(fs) => fs.iter().map(|f| f.ty.as_slice()).collect(),
-        StructFields::Unit => Vec::new(),
+    let fields: &[ParsedField] = match &s.fields {
+        StructFields::Named(fs) | StructFields::Unnamed(fs) => fs,
+        StructFields::Unit => &[],
     };
     let padding = format!("#[derive(gpu::Pod)] {name}: has padding, which the host would write as garbage");
 
     let mut out = TokenStream::new();
 
+    // Infer T from the actual field. Re-emitting a type macro could expand it
+    // differently and prove Pod and the size of an unrelated type.
     // const _: () = {
-    //     const fn pod<T: ::gpu::Pod>() {}
-    //     pod::<T0>(); ...
-    //     ::core::assert!(::core::mem::size_of::<#name>() == 0 + ::core::mem::size_of::<T0>() + ..., #padding);
+    //     const fn pod<S, T: ::gpu::Pod>(_: fn(&S) -> &T) -> usize { size_of::<T>() }
+    //     assert!(size_of::<Name>() == 0 + pod(|s: &Name| &s.field) + ...);
     // };
     push_ident(&mut out, "const", span);
     push_ident(&mut out, "_", span);
@@ -1180,27 +1192,41 @@ fn expand_pod(input: TokenStream) -> Result<TokenStream, Error> {
     push_punct(&mut out, '=', Spacing::Alone, span);
 
     let mut block = TokenStream::new();
-    // const fn pod<T: ::gpu::Pod>() {}
-    push_ident(&mut block, "const", span);
-    push_ident(&mut block, "fn", span);
-    push_ident(&mut block, "pod", span);
-    push_punct(&mut block, '<', Spacing::Alone, span);
-    push_ident(&mut block, "T", span);
-    push_punct(&mut block, ':', Spacing::Alone, span);
-    push_path(&mut block, &["gpu", "Pod"], span);
-    push_punct(&mut block, '>', Spacing::Alone, span);
-    push_group(&mut block, Delimiter::Parenthesis, TokenStream::new(), span);
-    push_group(&mut block, Delimiter::Brace, TokenStream::new(), span);
-
-    // pod::<#ty>();
-    for ty in &field_tys {
+    if !fields.is_empty() {
+        push_ident(&mut block, "const", span);
+        push_ident(&mut block, "fn", span);
         push_ident(&mut block, "pod", span);
-        push_colon2(&mut block, span);
         push_punct(&mut block, '<', Spacing::Alone, span);
-        push_tokens(&mut block, ty);
+        push_ident(&mut block, "S", span);
+        push_punct(&mut block, ',', Spacing::Alone, span);
+        push_ident(&mut block, "T", span);
+        push_punct(&mut block, ':', Spacing::Alone, span);
+        push_path(&mut block, &["gpu", "Pod"], span);
         push_punct(&mut block, '>', Spacing::Alone, span);
-        push_group(&mut block, Delimiter::Parenthesis, TokenStream::new(), span);
-        push_punct(&mut block, ';', Spacing::Alone, span);
+        let mut param = TokenStream::new();
+        push_ident(&mut param, "_", span);
+        push_punct(&mut param, ':', Spacing::Alone, span);
+        push_ident(&mut param, "fn", span);
+        let mut arg = TokenStream::new();
+        push_punct(&mut arg, '&', Spacing::Alone, span);
+        push_ident(&mut arg, "S", span);
+        push_group(&mut param, Delimiter::Parenthesis, arg, span);
+        push_punct(&mut param, '-', Spacing::Joint, span);
+        push_punct(&mut param, '>', Spacing::Alone, span);
+        push_punct(&mut param, '&', Spacing::Alone, span);
+        push_ident(&mut param, "T", span);
+        push_group(&mut block, Delimiter::Parenthesis, param, span);
+        push_punct(&mut block, '-', Spacing::Joint, span);
+        push_punct(&mut block, '>', Spacing::Alone, span);
+        push_path(&mut block, &["core", "primitive", "usize"], span);
+        let mut body = TokenStream::new();
+        push_path(&mut body, &["core", "mem", "size_of"], span);
+        push_colon2(&mut body, span);
+        push_punct(&mut body, '<', Spacing::Alone, span);
+        push_ident(&mut body, "T", span);
+        push_punct(&mut body, '>', Spacing::Alone, span);
+        push_group(&mut body, Delimiter::Parenthesis, TokenStream::new(), span);
+        push_group(&mut block, Delimiter::Brace, body, span);
     }
 
     // ::core::assert!(::core::mem::size_of::<#name>() == 0 + ..., #padding);
@@ -1216,14 +1242,24 @@ fn expand_pod(input: TokenStream) -> Result<TokenStream, Error> {
     push_punct(&mut assert_args, '=', Spacing::Joint, span);
     push_punct(&mut assert_args, '=', Spacing::Alone, span);
     push_lit_usize(&mut assert_args, 0, span);
-    for ty in &field_tys {
+    for (index, field) in fields.iter().enumerate() {
         push_punct(&mut assert_args, '+', Spacing::Alone, span);
-        push_path(&mut assert_args, &["core", "mem", "size_of"], span);
-        push_colon2(&mut assert_args, span);
-        push_punct(&mut assert_args, '<', Spacing::Alone, span);
-        push_tokens(&mut assert_args, ty);
-        push_punct(&mut assert_args, '>', Spacing::Alone, span);
-        push_group(&mut assert_args, Delimiter::Parenthesis, TokenStream::new(), span);
+        push_ident(&mut assert_args, "pod", span);
+        let mut projection = TokenStream::new();
+        push_punct(&mut projection, '|', Spacing::Alone, span);
+        push_ident(&mut projection, "__gpu_value", span);
+        push_punct(&mut projection, ':', Spacing::Alone, span);
+        push_punct(&mut projection, '&', Spacing::Alone, span);
+        projection.extend([TokenTree::Ident(name.clone())]);
+        push_punct(&mut projection, '|', Spacing::Alone, span);
+        push_punct(&mut projection, '&', Spacing::Alone, span);
+        push_ident(&mut projection, "__gpu_value", span);
+        push_punct(&mut projection, '.', Spacing::Alone, span);
+        match &field.ident {
+            Some(id) => projection.extend([TokenTree::Ident(id.clone())]),
+            None => push_lit_usize(&mut projection, index, span),
+        }
+        push_group(&mut assert_args, Delimiter::Parenthesis, projection, span);
     }
     push_punct(&mut assert_args, ',', Spacing::Alone, span);
     push_lit_str(&mut assert_args, &padding, span);

@@ -892,6 +892,34 @@ fn verify_node(
             Ok(())
         };
 
+    let writable_elem = |buf| {
+        let AirGpuTy::Ptr { elem, space: AddrSpace::Global | AddrSpace::Shared | AddrSpace::Private } =
+            require_val(module, region, in_scope, buf)?
+        else {
+            return Err(GpuAirVerifyError::TypeMismatch {
+                region,
+                node: Some(node),
+                what: "Output buffer must be a writable pointer",
+            });
+        };
+        Ok(elem)
+    };
+
+    // Stream loops use the declared length directly, including zipped inputs and scan outputs.
+    let check_extent = |buf, len: u32| {
+        if let Some(AirGpuTy::Ptr { elem, space: AddrSpace::Shared }) = module.val_ty(buf) {
+            let capacity = module.shared_tile(buf).map(|tile| tile.shared_bytes / elem.byte_width());
+            if !capacity.is_some_and(|n| len <= n) {
+                return Err(GpuAirVerifyError::TypeMismatch {
+                    region,
+                    node: Some(node),
+                    what: "Stream requires a shared tile covering its full length",
+                });
+            }
+        }
+        Ok(())
+    };
+
     match kind {
         NodeKind::ConstI32(_) => expect_out(0, AirGpuTy::I32, "ConstI32 output must be i32")?,
         NodeKind::ConstU32(_) => expect_out(0, AirGpuTy::U32, "ConstU32 output must be u32")?,
@@ -1017,13 +1045,7 @@ fn verify_node(
         }
 
         NodeKind::Store { buf, idx, val, state } => {
-            let AirGpuTy::Ptr { elem, .. } = require_val(module, region, in_scope, buf)? else {
-                return Err(GpuAirVerifyError::TypeMismatch {
-                    region,
-                    node: Some(node),
-                    what: "Store base must be Ptr",
-                });
-            };
+            let elem = writable_elem(buf)?;
             let idx_ty = require_val(module, region, in_scope, idx)?;
             if !idx_ty.scalar().is_some_and(ScalarTy::is_int) {
                 return Err(GpuAirVerifyError::TypeMismatch {
@@ -1348,6 +1370,7 @@ fn verify_node(
                     what: "Source buffer must be Ptr",
                 });
             };
+            check_extent(buf, len)?;
             if ptr_elem != elem {
                 return Err(GpuAirVerifyError::TypeMismatch {
                     region,
@@ -1505,7 +1528,7 @@ fn verify_node(
         }
 
         NodeKind::Scan { input, init, out_buf, .. } => {
-            let Some((elem, _)) =
+            let Some((elem, len)) =
                 require_val(module, region, in_scope, input)?.stream_elem_and_len()
             else {
                 return Err(GpuAirVerifyError::TypeMismatch {
@@ -1522,15 +1545,8 @@ fn verify_node(
                     what: "Scan init must match Stream elem",
                 });
             }
-            let AirGpuTy::Ptr { elem: out_elem, .. } =
-                require_val(module, region, in_scope, out_buf)?
-            else {
-                return Err(GpuAirVerifyError::TypeMismatch {
-                    region,
-                    node: Some(node),
-                    what: "Scan out_buf must be Ptr",
-                });
-            };
+            let out_elem = writable_elem(out_buf)?;
+            check_extent(out_buf, len)?;
             if out_elem != elem {
                 return Err(GpuAirVerifyError::TypeMismatch {
                     region,
@@ -1688,7 +1704,7 @@ fn verify_node(
             verify_tile_annotation(cute_tile, elem)?;
         }
 
-        NodeKind::FusedPipeline { source_buf, rhs_buf, elem, state, stages, sink, .. } => {
+        NodeKind::FusedPipeline { source_buf, rhs_buf, len, elem, state, stages, sink } => {
             let AirGpuTy::Ptr { elem: src_elem, .. } =
                 require_val(module, region, in_scope, source_buf)?
             else {
@@ -1698,6 +1714,7 @@ fn verify_node(
                     what: "FusedPipeline source_buf must be Ptr",
                 });
             };
+            check_extent(source_buf, len)?;
             if src_elem != elem {
                 return Err(GpuAirVerifyError::TypeMismatch {
                     region,
@@ -1714,6 +1731,7 @@ fn verify_node(
                         what: "FusedPipeline rhs_buf must be Ptr",
                     });
                 };
+                check_extent(rb, len)?;
                 Some(re)
             } else {
                 None
@@ -1822,15 +1840,8 @@ fn verify_node(
                             what: "FusedSink::Scan init mismatch",
                         });
                     }
-                    let AirGpuTy::Ptr { elem: oe, .. } =
-                        require_val(module, region, in_scope, out_buf)?
-                    else {
-                        return Err(GpuAirVerifyError::TypeMismatch {
-                            region,
-                            node: Some(node),
-                            what: "FusedSink::Scan out_buf must be Ptr",
-                        });
-                    };
+                    let oe = writable_elem(out_buf)?;
+                    check_extent(out_buf, len)?;
                     if oe != cur_elem {
                         return Err(GpuAirVerifyError::TypeMismatch {
                             region,
@@ -1846,15 +1857,8 @@ fn verify_node(
                     expect_out(1, AirGpuTy::State, "FusedPipeline output 1 must be State")?;
                 }
                 FusedSink::Store { out_buf } => {
-                    let AirGpuTy::Ptr { elem: oe, .. } =
-                        require_val(module, region, in_scope, out_buf)?
-                    else {
-                        return Err(GpuAirVerifyError::TypeMismatch {
-                            region,
-                            node: Some(node),
-                            what: "FusedSink::Store out_buf must be Ptr",
-                        });
-                    };
+                    let oe = writable_elem(out_buf)?;
+                    check_extent(out_buf, len)?;
                     if oe != cur_elem {
                         return Err(GpuAirVerifyError::TypeMismatch {
                             region,
@@ -2686,11 +2690,6 @@ pub fn verify_safe_gpu_air(
     let mut checked_memory_ops = 0u32;
     let mut shared_memory_bytes = 0u32;
 
-    // Keep the largest explicit footprint per shared pointer; repeated reads allocate no storage.
-    let mut wg_ptr_accounted =
-        LinearGuard::new(CompactVec::<Option<u64>>::new(), |v| v.drop_with(alloc));
-    wg_ptr_accounted.resize(module.val_count(), None);
-
     let mut stack = LinearGuard::new(CompactVec::<SafeGpuFrame>::new(), |v| v.drop_with(alloc));
     stack.push(
         SafeGpuFrame {
@@ -2848,18 +2847,7 @@ pub fn verify_safe_gpu_air(
                     )?;
                 }
 
-                NodeKind::Source { buf, len, .. } => {
-                    account_shared_pointer(
-                        module,
-                        buf,
-                        len,
-                        wg_ptr_accounted.as_mut_slice(),
-                        &mut shared_memory_bytes,
-                        policy.max_shared_bytes,
-                    )?;
-                }
-
-                NodeKind::FusedPipeline { source_buf, rhs_buf, len, stages, sink, .. } => {
+                NodeKind::FusedPipeline { rhs_buf, len, stages, sink, .. } => {
                     if u64::from(len) <= policy.max_static_iters {
                         statically_bounded_loops = statically_bounded_loops.saturating_add(1);
                     } else {
@@ -2868,35 +2856,11 @@ pub fn verify_safe_gpu_air(
                     // Each fused pipeline performs a checked load on `source_buf` (plus `rhs_buf`
                     // if zipped, plus a checked store for `Scan`/`Store` sinks).
                     checked_memory_ops = checked_memory_ops.saturating_add(1);
-                    account_shared_pointer(
-                        module,
-                        source_buf,
-                        len,
-                        wg_ptr_accounted.as_mut_slice(),
-                        &mut shared_memory_bytes,
-                        policy.max_shared_bytes,
-                    )?;
-                    if let Some(rb) = rhs_buf {
+                    if rhs_buf.is_some() {
                         checked_memory_ops = checked_memory_ops.saturating_add(1);
-                        account_shared_pointer(
-                            module,
-                            rb,
-                            len,
-                            wg_ptr_accounted.as_mut_slice(),
-                            &mut shared_memory_bytes,
-                            policy.max_shared_bytes,
-                        )?;
                     }
-                    if let FusedSink::Scan { out_buf, .. } | FusedSink::Store { out_buf } = sink {
+                    if matches!(sink, FusedSink::Scan { .. } | FusedSink::Store { .. }) {
                         checked_memory_ops = checked_memory_ops.saturating_add(1);
-                        account_shared_pointer(
-                            module,
-                            out_buf,
-                            len,
-                            wg_ptr_accounted.as_mut_slice(),
-                            &mut shared_memory_bytes,
-                            policy.max_shared_bytes,
-                        )?;
                     }
                     for &stage in module.fused_stage_slice(stages).iter().rev() {
                         let sr = match stage {
@@ -2925,6 +2889,7 @@ pub fn verify_safe_gpu_air(
                 | NodeKind::Select { .. }
                 | NodeKind::GpuThreadId { .. }
                 | NodeKind::GpuBuiltin { .. }
+                | NodeKind::Source { .. }
                 | NodeKind::Zip { .. }
                 | NodeKind::Reduce { .. }
                 | NodeKind::Scan { .. } => {}
@@ -2934,13 +2899,17 @@ pub fn verify_safe_gpu_air(
         }
     }
 
-    // Account for any root `AddrSpace::Shared` buffer params not already sized by `Source`/`FusedPipeline`.
+    // Charge each emitted allocation once, even when streams access only a prefix.
     for &p in module.region_params(func.root_region) {
-        if let Some(AirGpuTy::Ptr { elem, space: AddrSpace::Shared }) = module.val_ty(p) {
-            if wg_ptr_accounted.as_slice()[p.index()].is_none() {
-                let bytes = module.shared_tile(p).map_or(256 * elem.byte_width(), |t| t.shared_bytes);
-                add_shared_bytes(&mut shared_memory_bytes, u64::from(bytes), policy.max_shared_bytes)?;
-            }
+        if let Some(AirGpuTy::Ptr { space: AddrSpace::Shared, .. }) = module.val_ty(p) {
+            let tile = module.shared_tile(p).ok_or(GpuAirVerifyError::InvalidTypeOrTable {
+                what: "GPU AIR shared pointer requires an explicit allocation",
+            })?;
+            add_shared_bytes(
+                &mut shared_memory_bytes,
+                u64::from(tile.shared_bytes),
+                policy.max_shared_bytes,
+            )?;
         }
         if let Some(AirGpuTy::Tensor { tile: Some(tile), .. }) = module.val_ty(p) {
             add_shared_bytes(
@@ -3029,23 +2998,6 @@ fn output_tile_bytes(module: &AirGpuModule, node: NodeId) -> u64 {
         })
         .max()
         .unwrap_or(0)
-}
-
-fn account_shared_pointer(
-    module: &AirGpuModule,
-    val: ValId,
-    len: u32,
-    accounted: &mut [Option<u64>],
-    total: &mut u32,
-    limit: u32,
-) -> Result<(), GpuAirVerifyError> {
-    if let Some(AirGpuTy::Ptr { elem, space: AddrSpace::Shared }) = module.val_ty(val) {
-        let bytes = u64::from(len) * u64::from(elem.byte_width());
-        let previous = accounted[val.index()].unwrap_or(0);
-        add_shared_bytes(total, bytes.saturating_sub(previous), limit)?;
-        accounted[val.index()] = Some(bytes.max(previous));
-    }
-    Ok(())
 }
 
 fn push_safe_frame(

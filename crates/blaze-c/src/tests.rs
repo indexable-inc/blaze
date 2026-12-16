@@ -460,6 +460,8 @@ fn bitfields_render_as_a_unit_and_accessors() {
     let fields = [bits(a, uint, 0, 3), bits(s, int, 3, 5), bits(c, uint, 8, 1)];
     record(&mut b, "flags", body(4, 4, None, &fields, &[(0, 4)])).unwrap();
     let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
+    assert_has(&rust, "::core::assert!(::core::cfg!(target_endian = \"little\") == true);");
+    assert_has(&rust, "::core::assert!(::core::mem::align_of::<*const ::core::primitive::u8>() == 8);");
     assert_has(&rust, "pub struct flags {\n    pub __bitfield_0: ::core::primitive::u32,\n}\n");
     assert_has(
         &rust,

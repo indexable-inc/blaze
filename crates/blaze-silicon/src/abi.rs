@@ -34,7 +34,9 @@ use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 ///
 /// # Safety
 ///
-/// Every bit pattern of `size_of::<Self>()` bytes is a valid `Self`, and `Self` has no padding.
+/// Every bit pattern of `size_of::<Self>()` bytes is a valid `Self`, and every byte of every value
+/// must be initialized, including after moves and copies. This excludes padding, `MaybeUninit`,
+/// references, pointers, enums, `bool`, `char`, and nonzero integers. All fields must be Pod.
 pub unsafe trait Pod: Copy + 'static {
     /// Views `self` as its exact byte representation (zero copy, no uninitialized padding).
     #[inline]
@@ -92,7 +94,10 @@ macro_rules! impl_pod_prim {
     )+};
 }
 
-impl_pod_prim!(u8, i8, u16, i16, u32, i32, u64, i64, f32, f64, GpuAddr, TexId, TexDesc256);
+impl_pod_prim!(
+    u8, i8, u16, i16, u32, i32, u64, i64, u128, i128, usize, isize, f32, f64, GpuAddr, TexId,
+    TexDesc256
+);
 
 // SAFETY: An array of `Pod` has no padding between its elements and every bit pattern is valid.
 unsafe impl<T: Pod, const N: usize> Pod for [T; N] {}
