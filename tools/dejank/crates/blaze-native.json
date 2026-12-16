@@ -2,7 +2,7 @@
   "crate": "blaze-native",
   "status": "clean",
   "wave": 3,
-  "last_pr": 3984,
+  "last_pr": 4007,
   "fixed": [
     {
       "pr": 3873,
@@ -74,18 +74,32 @@
         "crates/blaze-native/src/unwind.rs",
         "crates/blaze-unwind/src/lib.rs"
       ]
+    },
+    {
+      "pr": 4007,
+      "lane": "H151",
+      "severity": "P1",
+      "summary": "Extract the macOS TAPI v4 stub reader into blaze-tbd",
+      "mechanism": "Move the install-name parser and its unit tests together and re-export blaze-tbd as blaze_native::tbd.",
+      "files": [
+        "crates/blaze-native/Cargo.toml",
+        "crates/blaze-native/src/lib.rs",
+        "crates/blaze-native/src/tbd.rs",
+        "crates/blaze-tbd/src/lib.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "blaze-coff owns COFF objects and Windows import libraries (#3933). blaze-unwind owns Mach-O and ELF unwind indexing (H126)."
+    "notes": "blaze-coff owns COFF objects and Windows import libraries (#3933). blaze-unwind owns Mach-O and ELF unwind indexing (H126). blaze-tbd reads macOS SDK text stubs (H151)."
   },
   "conclusions": [
     "Branch/unwind bounds and quadratic COMDAT scans were fixed in H10 (#3873).",
     "Checked arithmetic, exhaustive finite-enum matching, and linear/indexed layout/unwind placement completed across all 12 blaze-native files in H21 (#3897, 42 files across blaze-native + blaze-export).",
     "H81 (#3933) preserves the blaze_native::coff API through a re-export of the standalone blaze-coff crate.",
-    "H126 preserves the blaze_native::unwind path for existing callers."
+    "H126 preserves the blaze_native::unwind path for existing callers.",
+    "H151 preserves blaze_native::tbd::{read, Stub, TbdError} for existing callers."
   ]
 }

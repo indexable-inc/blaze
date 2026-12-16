@@ -238,6 +238,7 @@ blaze-code.opt-level = 2
 blaze-export.opt-level = 2
 blaze-exttsp.opt-level = 2
 blaze-native.opt-level = 2
+blaze-tbd.opt-level = 2
 blaze-unwind.opt-level = 2
 blaze-manifest.opt-level = 2
 blaze-unit-graph.opt-level = 2
@@ -499,6 +500,7 @@ blaze-swiss = { path = "crates/blaze-swiss" }
 blaze-sys = { path = "crates/blaze-sys" }
 blaze-tab = { path = "crates/blaze-tab" }
 blaze-tar = { path = "crates/blaze-tar" }
+blaze-tbd = { path = "crates/blaze-tbd" }
 blaze-text = { path = "crates/blaze-text" }
 blaze-text-size = { path = "crates/blaze-text-size" }
 blaze-tier = { path = "crates/blaze-tier" }

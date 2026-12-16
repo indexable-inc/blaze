@@ -98,7 +98,7 @@ crates/blaze-math	0	crates/blaze-own
 crates/blaze-mem	0	crates/blaze-check,crates/blaze-meter,crates/blaze-own,crates/blaze-reclaim,crates/blaze-swiss,crates/blaze-sys
 crates/blaze-memchr	0	crates/blaze-int
 crates/blaze-meter	0	crates/blaze-sys
-crates/blaze-native	0	crates/blaze-code,crates/blaze-coff,crates/blaze-hash,crates/blaze-own,crates/blaze-unwind
+crates/blaze-native	0	crates/blaze-code,crates/blaze-coff,crates/blaze-hash,crates/blaze-own,crates/blaze-tbd,crates/blaze-unwind
 crates/blaze-own	0	crates/blaze-check,crates/blaze-fixed,crates/blaze-memchr
 crates/blaze-pack	0	crates/blaze-hex,crates/blaze-ids,crates/blaze-manifest,crates/blaze-own,crates/blaze-text,crates/blaze-unicode,crates/blaze-zstd
 crates/blaze-parquet	0	crates/blaze-columns,crates/blaze-int,crates/blaze-kit,crates/blaze-leb128,crates/blaze-own,crates/blaze-zstd
@@ -139,6 +139,7 @@ crates/blaze-swiss	0	crates/blaze-check,crates/blaze-int,crates/blaze-own
 crates/blaze-sys	0	-
 crates/blaze-tab	0	crates/blaze-data,crates/blaze-hex,crates/blaze-own
 crates/blaze-tar	0	crates/blaze-own
+crates/blaze-tbd	0	-
 crates/blaze-text	0	crates/blaze-hex,crates/blaze-int,crates/blaze-own
 crates/blaze-tier	0	crates/blaze-code,crates/blaze-ids,crates/blaze-lir,crates/blaze-own
 crates/blaze-tls	0	crates/blaze-ed25519,crates/blaze-pqc,crates/blaze-sha256

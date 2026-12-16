@@ -23,6 +23,8 @@ blaze-hash.workspace = true
 blaze-code.workspace = true
 # COFF objects, Windows import libraries and the shared ar header.
 blaze-coff.workspace = true
+# Install names from macOS SDK text stubs.
+blaze-tbd.workspace = true
 # Mach-O and ELF unwind indexes shared with blaze-export.
 blaze-unwind.workspace = true
 
