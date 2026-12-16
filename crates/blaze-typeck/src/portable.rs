@@ -2097,39 +2097,43 @@ fn object_rows(view: PTys<'_>, preds: &[PTy], sort: bool) -> Result<([PTy; MAX_O
     if preds.len() > MAX_OBJECT_PREDS {
         return Err(CheckError::Limit(crate::error::Limit::ObjectPreds));
     }
-    let mut rows = [((0u8, 0u128, 0u64), PTy(0)); MAX_OBJECT_PREDS];
-    let mut n = 0;
-    for &p in preds {
-        let bad = || CheckError::Malformed(crate::error::Malformed::ObjectPreds { node: p.0 });
-        let key = object_pred_key(view.node(p)?).ok_or_else(bad)?;
-        // Insertion by key; an equal key is a repeat (one row per auto trait) unless the rows
-        // differ: two principals are two non-auto traits ("There may not be more than one
-        // non-auto trait"), two bindings of one (trait, name) to two terms are E0719.
-        let mut at = n;
-        while sort && at > 0 && rows[at - 1].0 > key {
-            at -= 1;
-        }
-        let same = match sort {
-            true => (at > 0 && rows[at - 1].0 == key).then(|| at - 1),
-            false => rows[..n].iter().position(|r| r.0 == key),
-        };
-        if let Some(j) = same {
-            if key.0 != 2 && rows[j].1 != p {
-                return Err(bad());
+    let bad = |p: PTy| CheckError::Malformed(Malformed::ObjectPreds { node: p.0 });
+    let mut rows = [((0u8, 0u128, 0u64), 0usize); MAX_OBJECT_PREDS];
+    // Stop at the first invalid node, but check its prefix for an earlier conflict.
+    let mut len = 0;
+    let validation: Result<(), CheckError> = preds.iter().try_for_each(|&p| {
+        let key = object_pred_key(view.node(p)?).ok_or_else(|| bad(p))?;
+        rows[len] = (key, len);
+        len += 1;
+        Ok(())
+    });
+
+    // The input index breaks ties, so the first row of each key is the one to keep.
+    rows[..len].sort_unstable();
+    let mut conflict = len;
+    let mut n = 0usize;
+    for i in 0..len {
+        let (key, index) = rows[i];
+        if n > 0 && rows[n - 1].0 == key {
+            // Only auto traits may repeat a key with a different node.
+            if key.0 != 2 && preds[rows[n - 1].1] != preds[index] {
+                conflict = conflict.min(index);
             }
             continue;
         }
-        let mut i = n;
-        while i > at {
-            rows[i] = rows[i - 1];
-            i -= 1;
-        }
-        rows[at] = (key, p);
+        rows[n] = (key, index);
         n += 1;
+    }
+    if conflict < len {
+        return Err(bad(preds[conflict]));
+    }
+    validation?;
+    if !sort {
+        rows[..n].sort_unstable_by_key(|row| row.1);
     }
     let mut list = [PTy(0); MAX_OBJECT_PREDS];
     for i in 0..n {
-        list[i] = rows[i].1;
+        list[i] = preds[rows[i].1];
     }
     Ok((list, n))
 }

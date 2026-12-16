@@ -896,10 +896,16 @@ fn resign_macho_fd_delta(
     pwrite_all(fd, &digests[..out_at], hash_off).map_err(ClonePatchError::WriteHashes)
 }
 
-/// Zero-copy APFS launcher creation (`< 1 ms`):
-/// 1. Clones `launcher_path` to a sibling temp path beside `output_path` via
-///    `blaze_sys::posix::proc::clone_file` on macOS (falling back to streaming copy ONLY on
-///    `EXDEV`/`ENOTSUP`/`EOPNOTSUPP`, never swallowing real errors).
+#[cfg(any(target_os = "linux", test))]
+const fn ficlone_errno_falls_back_to_copy(errno: blaze_sys::Errno) -> bool {
+    use blaze_sys::Errno;
+    matches!(errno, Errno::XDev | Errno::OpNotSupp | Errno::Inval | Errno::NoTty)
+}
+
+/// Clone and patch a launcher before publishing it atomically.
+/// 1. Clones `launcher_path` beside `output_path` using macOS `clonefile` or Linux `FICLONE`.
+///    Streams a copy when cloning is unavailable, including `ENOTTY` for an unsupported
+///    Linux ioctl. Other errors propagate.
 /// 2. Opens the clone `O_RDWR`, `pwrite`s ONLY the 16 KiB `EMBEDDED_STUB_SLOT` at `geom.slot_off`,
 ///    and applies the 4-page Mach-O `CS_CodeDirectory` SHA-256 delta re-hash (`128 B` `pwrite`
 ///    into `__LINKEDIT`).
@@ -999,7 +1005,7 @@ pub(crate) fn clone_and_patch_launcher(
                 .map_err(ClonePatchError::Clone)?;
             match blaze_sys::linux::ficlone(dst.fd(), src.fd()) {
                 Ok(()) => true,
-                Err(Errno::XDev | Errno::OpNotSupp | Errno::Inval) => {
+                Err(errno) if ficlone_errno_falls_back_to_copy(errno) => {
                     drop(dst);
                     drop(src);
                     cleanup(tmp.as_str());
@@ -1324,6 +1330,18 @@ impl<'a> JitBuildManifest<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ficlone_copies_only_when_cloning_is_unavailable() {
+        use blaze_sys::Errno;
+
+        for errno in [Errno::NoTty, Errno::XDev, Errno::OpNotSupp, Errno::Inval] {
+            assert!(ficlone_errno_falls_back_to_copy(errno), "{errno}");
+        }
+        for errno in [Errno::NoSpc, Errno::Acces, Errno::Io] {
+            assert!(!ficlone_errno_falls_back_to_copy(errno), "{errno}");
+        }
+    }
 
     #[test]
     fn jit_manifest_round_trips_and_refuses_corrupt_or_wrong_version() {
