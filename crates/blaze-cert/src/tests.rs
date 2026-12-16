@@ -368,6 +368,223 @@ goal Box<Node>: Send => yes
 }
 
 #[test]
+fn auto_reference_requires_the_right_pointee_trait() {
+    let mut fx = fixture(
+        "
+case refs = cert shared Send needs Sync
+struct Local
+impl !Send for Local
+env Cell<u8>: Send
+goal Cell<u8>: Send => yes
+goal &'static Cell<u8>: Send => no
+goal &'static mut Cell<u8>: Send => yes
+goal Local: Sync => yes
+goal &'static Local: Send => yes
+goal &'static mut Local: Send => no
+goal &'static Local: Sync => yes
+",
+        "",
+    );
+    // Use a valid Send proof even in the forgery, so only the parent can fail.
+    let cell = (0, by(K::Env(fx.env_index("Send")), &[], &[]));
+    let local = (3, by(K::Auto, &[], &[]));
+    for (goal, child, answer) in [
+        (1, cell, Answer::No),
+        (2, cell, Answer::Yes),
+        (4, local, Answer::Yes),
+        (5, local, Answer::No),
+        (6, local, Answer::Yes),
+    ] {
+        assert_eq!(fx.solve(goal).0, answer);
+        let b = bytes(&mut fx, &[child, (goal, by(K::Auto, &[], &[0]))], &[]);
+        if answer == Answer::Yes {
+            fx.check(&b.0).unwrap_or_else(|e| panic!("goal {goal}: {e}"));
+        } else {
+            assert_eq!(fx.check(&b.0), Err(CheckError::NestedMismatch { step: StepId(1), clause: 0 }));
+        }
+    }
+}
+
+#[test]
+fn auto_raw_pointer_never_inherits_send_or_sync() {
+    let mut fx = fixture(
+        "
+case raw = cert raw pointer exclusions
+goal u8: Send => yes
+goal *const u8: Send => no
+goal u8: Sync => yes
+goal *mut u8: Sync => no
+",
+        "",
+    );
+    for goal in [1, 3] {
+        assert_eq!(fx.solve(goal).0, Answer::No);
+        let b = bytes(&mut fx, &[(goal - 1, by(K::Auto, &[], &[])), (goal, by(K::Auto, &[], &[0]))], &[]);
+        assert_eq!(fx.check(&b.0), Err(CheckError::NotAuto { step: StepId(1) }));
+    }
+}
+
+#[test]
+fn auto_unpin_pointers_have_no_children_but_phantom_owns_its_argument() {
+    let mut fx = fixture(
+        "
+case pin = cert pointer and PhantomData Unpin
+struct Pinned
+impl !Unpin for Pinned
+goal u8: Unpin => yes
+goal *const Pinned: Unpin => yes
+goal *mut Pinned: Unpin => yes
+goal &'static Pinned: Unpin => yes
+goal &'static mut Pinned: Unpin => yes
+goal Pinned: Unpin => no
+goal PhantomData<Pinned>: Unpin => no
+goal PhantomData<u8>: Unpin => yes
+",
+        "",
+    );
+    let leaf = by(K::Auto, &[], &[]);
+    let parent = by(K::Auto, &[], &[0]);
+    for goal in 1..=4 {
+        let b = bytes(&mut fx, &[(goal, leaf)], &[]);
+        fx.check(&b.0).unwrap_or_else(|e| panic!("goal {goal}: {e}"));
+        let b = bytes(&mut fx, &[(0, leaf), (goal, parent)], &[]);
+        assert_eq!(fx.check(&b.0), Err(CheckError::NestedCount { step: StepId(1), want: 0, have: 1 }));
+    }
+    let b = bytes(&mut fx, &[(5, leaf), (6, parent)], &[]);
+    assert_eq!(fx.check(&b.0), Err(CheckError::NotAuto { step: StepId(0) }));
+    let b = bytes(&mut fx, &[(6, leaf)], &[]);
+    assert_eq!(fx.check(&b.0), Err(CheckError::NestedCount { step: StepId(0), want: 1, have: 0 }));
+    let b = bytes(&mut fx, &[(0, leaf), (6, parent)], &[]);
+    assert_eq!(fx.check(&b.0), Err(CheckError::NestedMismatch { step: StepId(1), clause: 0 }));
+    let b = bytes(&mut fx, &[(0, leaf), (7, parent)], &[]);
+    fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn auto_rejects_malformed_trait_and_phantom_arity() {
+    let mut fx = fixture(
+        "
+case arity = cert never discard extra arguments
+goal u8: Send<u16> => no
+goal PhantomData: Send => no
+goal PhantomData<u8, u16>: Send => no
+goal u8: Send => yes
+",
+        "",
+    );
+    let leaf = by(K::Auto, &[], &[]);
+    for goal in [0, 1] {
+        let b = bytes(&mut fx, &[(goal, leaf)], &[]);
+        assert_eq!(fx.check(&b.0), Err(CheckError::NotAuto { step: StepId(0) }));
+    }
+    let b = bytes(&mut fx, &[(3, leaf), (2, by(K::Auto, &[], &[0]))], &[]);
+    assert_eq!(fx.check(&b.0), Err(CheckError::NotAuto { step: StepId(1) }));
+}
+
+#[test]
+fn auto_checks_impl_competition_without_recorded_questions() {
+    let mut fx = fixture(
+        "
+case competition = cert ambient impls preempt structural proofs
+auto trait Blanket
+struct Local
+scoped_impl impl@scoped Send for Local
+impl<T: Clone> Blanket for T
+opaque Named: Send = u8
+goal u8: Send => yes
+goal Rc<u8>: Send => no
+goal Cell<u8>: Send => yes
+goal Local: Blanket => no
+goal Local: Send => yes
+goal opaque#Named: Send => yes
+",
+        "",
+    );
+    let leaf = by(K::Auto, &[], &[]);
+    // Even true goals need their explicit impl (Cell) or declared bound (Named).
+    for goal in [1, 2, 5] {
+        let b = bytes(&mut fx, &[(0, leaf), (goal, by(K::Auto, &[], &[0]))], &[]);
+        assert_eq!(fx.check(&b.0), Err(CheckError::NotAuto { step: StepId(1) }));
+    }
+    assert_eq!(fx.solve(3).0, Answer::No);
+    let b = bytes(&mut fx, &[(3, leaf)], &[]);
+    assert_eq!(fx.check(&b.0), Err(CheckError::NotAuto { step: StepId(0) }));
+    assert_eq!(fx.solve(4).0, Answer::Yes);
+    let b = bytes(&mut fx, &[(4, leaf)], &[]);
+    fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
+    let b = bytes(&mut fx, &[(4, by(K::Impl("scoped"), &[], &[]))], &[]);
+    assert_eq!(fx.check(&b.0), Err(CheckError::HeaderMismatch { step: StepId(0), impl_: imp("scoped") }));
+}
+
+// Override facts the fixture language cannot express.
+mod restricted {
+    use super::{Def, Ty, World, def_of, imp};
+    use blaze_solve::facts::{
+        AdtDef, AdtFlags, AssocDef, ConstHolds, Facts, Fetch, FnSigDef, ImplHeader, ImplSet, OpaqueDef, Seal, TraitDef,
+    };
+    use blaze_solve::term::{Lang, Shape};
+
+    pub(super) struct Restricted<'w>(pub(super) &'w World);
+    impl Facts for Restricted<'_> {
+        fn adt(&self, s: Seal, d: Def) -> Fetch<AdtDef<'_>> {
+            let mut adt = self.0.adt(s, d)?;
+            if d == def_of("adt", "Fixed") {
+                adt.flags.0 |= AdtFlags::IMMOVABLE;
+                adt.digest ^= u64::from(AdtFlags::IMMOVABLE);
+            }
+            Ok(adt)
+        }
+        fn lang(&self, s: Seal, l: Lang) -> Fetch<Option<Def>> {
+            if l == Lang::Sync { Ok(None) } else { self.0.lang(s, l) }
+        }
+        fn trait_def(&self, s: Seal, t: Def) -> Fetch<TraitDef<'_>> { self.0.trait_def(s, t) }
+        fn impls(&self, s: Seal, t: Def, shape: Shape) -> Fetch<ImplSet<'_>> { self.0.impls(s, t, shape) }
+        fn impl_header(&self, s: Seal, i: Def) -> Fetch<ImplHeader<'_>> {
+            let mut h = self.0.impl_header(s, i)?;
+            if i == imp("ranked") {
+                h.where_clause_bounds = &[1];
+                h.digest ^= 1;
+            }
+            Ok(h)
+        }
+        fn fn_sig(&self, s: Seal, d: Def) -> Fetch<FnSigDef<'_>> { self.0.fn_sig(s, d) }
+        fn assoc(&self, s: Seal, d: Def) -> Fetch<AssocDef> { self.0.assoc(s, d) }
+        fn opaque(&self, s: Seal, d: Def) -> Fetch<OpaqueDef<'_>> { self.0.opaque(s, d) }
+        fn is_local(&self, s: Seal, d: Def) -> Fetch<bool> { self.0.is_local(s, d) }
+        fn const_holds(&self, s: Seal, d: Def, args: &[Ty]) -> Fetch<ConstHolds> { self.0.const_holds(s, d, args) }
+        fn specializes(&self, s: Seal, a: Def, b: Def) -> Fetch<bool> { self.0.specializes(s, a, b) }
+    }
+}
+
+use restricted::Restricted;
+
+#[test]
+fn auto_respects_immovable_and_missing_sync_facts() {
+    let mut fx = fixture(
+        "
+case restricted = cert additional facts
+struct Fixed
+goal Fixed: Unpin => yes
+goal Fixed: Send => yes
+goal &'static Fixed: Send => yes
+",
+        "",
+    );
+    let mut checker = Checker::new_in(alloc());
+    let leaf = by(K::Auto, &[], &[]);
+    let b = bytes(&mut fx, &[(0, leaf)], &[]);
+    fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
+    let view = View::read(&b.0).unwrap_or_else(|e| panic!("{e}"));
+    let result = checker.check(view, &mut fx.tys, &Restricted(&fx.world), &[]);
+    assert!(matches!(result, Err(CheckError::NotAuto { step: StepId(0) })));
+    // Fixed stays Send. Its shared reference cannot reuse that proof when Sync is unknown.
+    let b = bytes(&mut fx, &[(1, leaf), (2, by(K::Auto, &[], &[0]))], &[]);
+    let view = View::read(&b.0).unwrap_or_else(|e| panic!("{e}"));
+    let result = checker.check(view, &mut fx.tys, &Restricted(&fx.world), &[]);
+    assert!(matches!(result, Err(CheckError::NotAuto { step: StepId(1) })));
+}
+
+#[test]
 fn control_inductive_cycle() {
     let mut fx = fixture(
         "
@@ -400,6 +617,73 @@ goal u32: Sized => yes
     let rows = [(1, by(SIZED, &[], &[])), (0, by(K::Normalize("ig"), &[UintTy::U32], &[0]))];
     let b = bytes(&mut fx, &rows, &[]);
     fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn projection_rejects_scoped_impl() {
+    let mut fx = fixture(
+        "
+case scoped = cert scoped projection
+trait Get { type Out; }
+scoped_impl impl@ig Get for u32 { type Out = u32; }
+goal <u32 as Get>::Out == u32 => no
+",
+        "",
+    );
+    let b = bytes(&mut fx, &[(0, by(K::Normalize("ig"), &[], &[]))], &[]);
+    assert_eq!(fx.check(&b.0), Err(CheckError::HeaderMismatch { step: StepId(0), impl_: imp("ig") }));
+}
+
+#[test]
+fn impl_and_projection_reject_higher_ranked_where_clauses() {
+    let mut fx = fixture(
+        "
+case binders = cert impl where clauses
+trait Get { type Out; }
+impl@ranked<T> Get for T { type Out = T; }
+goal <u32 as Get>::Out == u32 => yes
+goal u32: Get => yes
+goal u32: Sized => yes
+",
+        "",
+    );
+    let mut checker = Checker::new_in(alloc());
+    for (goal, rule) in [(0, K::Normalize("ranked")), (1, K::Impl("ranked"))] {
+        let rows = [(2, by(SIZED, &[], &[])), (goal, by(rule, &[UintTy::U32], &[0]))];
+        let b = bytes(&mut fx, &rows, &[]);
+        fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
+        let view = View::read(&b.0).unwrap_or_else(|e| panic!("{e}"));
+        let result = checker.check(view, &mut fx.tys, &Restricted(&fx.world), &[]);
+        assert!(matches!(result, Err(CheckError::HigherRanked { step: StepId(1) })));
+    }
+}
+
+#[test]
+fn closure_clone_rejects_opaque_capture_witness() {
+    let mut fx = fixture(
+        "
+case sentinel = cert opaque closure captures
+foreign Witness
+impl@wc Clone for Witness
+goal ?C: Clone => no
+goal Witness: Clone => yes
+goal closure#0<fn, fn((u8,)) -> u8, ()>: Clone => yes
+",
+        "",
+    );
+    // The fixture syntax wraps captures in a tuple. Install the raw sentinel instead.
+    let Pred::Trait { args, .. } = fx.goal(2) else { panic!("expected trait") };
+    let TyKind::Closure(_, parts) = fx.tys.kind(fx.tys.list_get(args, 0)) else { panic!("expected closure") };
+    let def = def_of("foreign", "Witness");
+    let env = fx.tys.mk(TyKind::Foreign(def)).unwrap_or_else(|e| panic!("{e:?}"));
+    let parts = [fx.tys.list_get(parts, 0), fx.tys.list_get(parts, 1), env];
+    let args = fx.tys.mk_list(&parts).unwrap_or_else(|e| panic!("{e:?}"));
+    let closure = fx.tys.mk(TyKind::Closure(def, args)).unwrap_or_else(|e| panic!("{e:?}"));
+    fx.vars.insert(String::from("C"), closure);
+    let rule = Builtin::CopyClone;
+    let rows = [(1, by(K::Impl("wc"), &[], &[])), (0, by(K::Builtin(rule), &[], &[0]))];
+    let b = bytes(&mut fx, &rows, &[]);
+    assert_eq!(fx.check(&b.0), Err(CheckError::Builtin { step: StepId(1), rule }));
 }
 
 #[test]

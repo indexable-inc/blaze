@@ -15,14 +15,17 @@ use blaze_own::cap::Vec as CapVec;
 use blaze_solve::assembly::Rule;
 use blaze_solve::builtin;
 use blaze_solve::eval::Answer;
-use blaze_solve::term::{TyKind, TypingMode, UintTy};
+use blaze_solve::facts::Question;
+use blaze_solve::term::{Lang, Mutbl, Pred, Shape, TyKind, TypingMode, UintTy};
+use blaze_solve::testing::world::def_of;
 use blaze_solve::tys::Tys;
 use blaze_solve::witness::Derivations;
 
-use crate::check::CheckError;
+use crate::check::{CheckError, Checker};
 use crate::derivation::{Builtin, StepId, View};
 use crate::emit::{Emitter, NotCertifiable};
 use crate::guarded::{Guarded, guard};
+use crate::questions::Questions;
 use crate::tests::{CHAIN, Fx, K, Row, SIZED, alloc, by, bytes, chain_rows, fixture, fixture_with, imp};
 
 fn recording() -> Derivations<'static> {
@@ -34,6 +37,14 @@ fn certify(fx: &mut Fx<Derivations<'static>>, em: &mut Emitter<'static>, i: usiz
     let (a, _) = fx.solve(i);
     assert_eq!(a, Answer::Yes, "goal {i} (line {})", fx.case.goals[i].line);
     let pred = fx.goal(i);
+    emit_pred(fx, em, pred)
+}
+
+fn emit_pred(
+    fx: &mut Fx<Derivations<'static>>,
+    em: &mut Emitter<'static>,
+    pred: Pred,
+) -> Result<Guarded<'static, CapVec<u8>>, NotCertifiable> {
     let mut out = guard(CapVec::new(), alloc());
     with alloc = out.1 {
         em.emit(&mut fx.solver, &mut fx.tys, &fx.world, TypingMode::Analysis, fx.env, pred, &mut out.0)?;
@@ -108,6 +119,42 @@ struct P(u32, String)
 goal P: Send => yes
 ";
 
+const BORROWS: &str = "
+case borrows = cert shared Send requires Sync, mutable Send requires Send
+struct Local
+impl !Send for Local
+goal &'static Local: Send => yes
+goal Local: Sync => yes
+goal &'static Local: Sync => yes
+goal &'static mut Cell<u8>: Send => yes
+";
+
+const HANDLES: &str = "
+case handles = cert Unpin without a pointee obligation
+struct Pinned
+impl !Unpin for Pinned
+goal *const Pinned: Unpin => yes
+goal *mut Pinned: Unpin => yes
+goal &'static Pinned: Unpin => yes
+goal &'static mut Pinned: Unpin => yes
+goal _: Unpin => yes
+";
+
+const PHANTOM: &str = "
+case phantom = cert PhantomData owns its argument
+goal PhantomData<u8>: Unpin => yes
+goal u8: Unpin => yes
+goal PhantomData<u8>: Send => yes
+goal u8: Send => yes
+";
+
+const OPAQUE: &str = "
+case hidden = cert auto trait through an opaque hidden type
+opaque Hidden: Clone = u8
+goal opaque#Hidden: Send => yes
+goal u8: Send => yes
+";
+
 const NODE: &str = "
 case node = cert coinductive auto cycle
 struct Node(Box<Node>)
@@ -136,7 +183,109 @@ goal closure#0<fn, fn((u8,)) -> u8, ()>: Fn<(u8,)> => yes
 ";
 
 /// Every fixture whose root is certifiable.
-const CERTIFIABLE: [&str; 10] = [CHAIN, CHAIN_REORDERED, PARAM_ENV, NESTED_IMPLS, TUPLE, SIZED_TUPLE, AUTO, NODE, PROJECTION, OBJECT];
+const CERTIFIABLE: &[&str] = &[
+    CHAIN, CHAIN_REORDERED, PARAM_ENV, NESTED_IMPLS, TUPLE, SIZED_TUPLE, AUTO, NODE, PROJECTION, OBJECT,
+    BORROWS, HANDLES, PHANTOM, OPAQUE,
+];
+
+#[test]
+fn auto_constituents_match_the_recorded_choices() {
+    for (text, root, child) in [(BORROWS, 0, 1), (BORROWS, 2, 1), (PHANTOM, 0, 1), (PHANTOM, 2, 3), (OPAQUE, 0, 1)] {
+        let mut fx = fixture_with(text, "", recording());
+        let mut em = Emitter::new_in(alloc());
+        let b = certify(&mut fx, &mut em, root).unwrap_or_else(|e| panic!("{e:?}"));
+        let rows = [(child, by(K::Auto, &[], &[])), (root, by(K::Auto, &[], &[0]))];
+        assert_eq!(b.0, bytes(&mut fx, &rows, &[]).0);
+        fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
+    }
+    // Cell<u8> is Send by an explicit impl, but !Sync.
+    let mut fx = fixture_with(BORROWS, "", recording());
+    let mut em = Emitter::new_in(alloc());
+    let b = certify(&mut fx, &mut em, 3).unwrap_or_else(|e| panic!("{e:?}"));
+    fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn unpin_handles_are_auto_leaves_and_error_stays_builtin() {
+    let mut fx = fixture_with(HANDLES, "", recording());
+    let mut em = Emitter::new_in(alloc());
+    for i in 0..fx.case.goals.len() {
+        let b = certify(&mut fx, &mut em, i).unwrap_or_else(|e| panic!("{e:?}"));
+        let rule = if i == 4 { K::Builtin(Builtin::Error) } else { K::Auto };
+        assert_eq!(b.0, bytes(&mut fx, &[(i, by(rule, &[], &[]))], &[]).0);
+        fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+#[test]
+fn out_reference_and_extended_coroutine_use_their_send_constituent() {
+    use blaze_own::Vec;
+    use blaze_solve::assembly::Goal;
+    use blaze_solve::term::Polarity;
+
+    // The fixture grammar cannot spell OutRef or Coroutine. The interior is Send
+    // but neither Sync nor Unpin, and neither other coroutine argument is Send.
+    let mut fx = fixture_with(
+        "
+case interior = cert out references and coroutine interiors
+struct Interior
+impl !Sync for Interior
+impl !Unpin for Interior
+goal Interior: Send => yes
+",
+        "",
+        recording(),
+    );
+    let Pred::Trait { args, .. } = fx.goal(0) else { panic!("expected Interior: Send") };
+    let t = fx.tys.list_get(args, 0);
+    let region = fx.tys.mk(TyKind::ReStatic).expect("region");
+    let out = fx.tys.mk(TyKind::OutRef(region, t)).expect("out reference");
+    let ptr = fx.tys.mk(TyKind::RawPtr(t, Mutbl::Not)).expect("pointer");
+    let args = fx.tys.mk_list(&[ptr, t, ptr]).expect("coroutine arguments");
+    let coroutine = fx.tys.mk(TyKind::Coroutine(def_of("coroutine", "Future"), args)).expect("coroutine");
+    let mut em = Emitter::new_in(alloc());
+    for (ty, name, children) in [(out, "Send", 1), (out, "Unpin", 0), (coroutine, "Send", 1)] {
+        let args = fx.tys.mk_list(&[ty]).expect("self");
+        let pred = Pred::Trait { trait_: def_of("trait", name), args, polarity: Polarity::Positive };
+        let goal = Goal { env: fx.env, pred, bound: 0 };
+        let mut reads = Vec::new_in(alloc());
+        let snap = fx.tys.snapshot();
+        let answer = fx.solver.evaluate(&mut fx.tys, &fx.world, TypingMode::Analysis, goal, &mut reads).expect("solve");
+        fx.tys.rollback_to(snap);
+        assert_eq!(answer, Answer::Yes);
+        let b = emit_pred(&mut fx, &mut em, pred).unwrap_or_else(|e| panic!("{e:?}"));
+        let view = View::read(&b.0).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(view.rows(), children + 1);
+        assert_eq!(view.nested_len(StepId(children)), children);
+        assert!(matches!(view.step(StepId(children)), crate::Step::Auto));
+        fx.check(&b.0).unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+#[test]
+fn auto_choice_questions_survive_rechecking() {
+    let hidden = def_of("opaque", "Hidden");
+    for (text, question) in [
+        (BORROWS, Question::Lang(Lang::Sync)),
+        (HANDLES, Question::Impls(def_of("trait", "Unpin"), Shape::Ptr(Mutbl::Not))),
+        (OPAQUE, Question::Opaque(hidden)),
+        (OPAQUE, Question::OpaqueHidden(hidden)),
+    ] {
+        let (_, b) = root_certificate(text, "");
+        let mut fx = fixture(text, "");
+        let (answer, reads) = fx.solve(0);
+        assert_eq!(answer, Answer::Yes);
+        let view = View::read(&b.0).unwrap_or_else(|e| panic!("{e}"));
+        let mut checker = Checker::new_in(alloc());
+        let checked = checker.check(view, &mut fx.tys, &fx.world, fx.solver.env_clauses(fx.env)).unwrap_or_else(|e| panic!("{e}"));
+        let qs = with alloc = alloc() {
+            Questions::from_solve(&reads, &checked).unwrap_or_else(|e| panic!("{e}"))
+        };
+        assert!(checked.reads().iter().any(|r| r.question == question), "{question:?}");
+        assert!(qs.reads().iter().any(|r| r.question == question), "{question:?}");
+        assert!(qs.stands(&fx.world).unwrap_or_else(|e| panic!("{e}")));
+    }
+}
 
 #[test]
 fn every_fixture_root_is_accepted() {
@@ -281,7 +430,7 @@ fn count_line() {
         }
     }
     let c = em.count();
-    assert_eq!(c.goals, 10);
+    assert_eq!(c.goals, u64::try_from(CERTIFIABLE.len()).expect("fixture count"));
     assert_eq!(c.not_certifiable.iter().sum::<u64>(), 1);
     assert_eq!(u64::from(rows), c.steps.iter().sum::<u64>());
     println!("blaze-cert emit: {c}");

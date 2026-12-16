@@ -15,7 +15,7 @@
 //! | trait `Impl` | `Impl` |
 //! | trait `Env(i)` | `Env` (a `MetaSized` goal by a `Sized` clause: refused by `expect`) |
 //! | builtin `Sizedness`, `CopyClone` | `Builtin` Sized / MetaSized / CopyClone |
-//! | builtin `Certain(Yes)` | `Builtin` Error, PointeeSized, Tuple, FnPtr, AnyType by lang; else unsupported |
+//! | builtin `Certain(Yes)` | `Builtin` Error for the error type, childless `Auto` for pointer Unpin, or `Builtin` PointeeSized, Tuple, FnPtr, AnyType by lang |
 //! | structural `Auto` | `Auto` |
 //! | builtin `Object` | `Object` (the auto bound, or the principal itself; a supertrait: unsupported) |
 //! | alias `Bound` (self bounds) on a trait goal | `AliasBound` |
@@ -470,7 +470,7 @@ impl<'a> Emitter<'a> {
                     }
                     Rule::Certain(Certainty::Yes) => {
                         let Source::Builtin(_) = c.source else { return Err(un) };
-                        RowRule::Builtin(self.certain_rule(&*tys, ask, trait_, args)?.ok_or(un)?)
+                        self.certain_rule(&*tys, ask, trait_, args)?.ok_or(un)?
                     }
                     Rule::Certain(Certainty::Ambiguous | Certainty::Overflow | Certainty::OverflowLimit)
                     | Rule::Structural(structural::Rule::WellFormed)
@@ -509,19 +509,23 @@ impl<'a> Emitter<'a> {
 
     /// A builtin candidate that holds with no step (`certain`): which certificate rule, by the
     /// self type and the trait's lang item.
-    fn certain_rule<T: Tys, F: Facts>(&mut self, tys: &T, ask: &Ask<'_, F>, trait_: Def, args: List) -> Result<Option<Builtin>, NotCertifiable> {
+    fn certain_rule<T: Tys, F: Facts>(&mut self, tys: &T, ask: &Ask<'_, F>, trait_: Def, args: List) -> Result<Option<RowRule>, NotCertifiable> {
         if args.len == 0 {
             return Ok(None);
         }
-        if matches!(tys.kind(tys.shallow_resolve(tys.list_get(args, 0))), TyKind::Error) {
-            return Ok(Some(Builtin::Error));
+        let k = tys.kind(tys.shallow_resolve(tys.list_get(args, 0)));
+        if matches!(k, TyKind::Error) {
+            return Ok(Some(RowRule::Builtin(Builtin::Error)));
         }
         let td = ask.trait_def(&mut self.reads, trait_).map_err(NotCertifiable::Stop)?;
-        Ok(match td.lang {
-            Some(Lang::PointeeSized) => Some(Builtin::PointeeSized),
-            Some(Lang::Tuple) => Some(Builtin::Tuple),
-            Some(Lang::FnPtrTrait) => Some(Builtin::FnPtr),
-            Some(Lang::Pointee | Lang::DiscriminantKind | Lang::Destruct) => Some(Builtin::AnyType),
+        if args.len == 1 && crate::check::unconditional_unpin(k, td.lang) {
+            return Ok(Some(RowRule::Auto));
+        }
+        let builtin = match td.lang {
+            Some(Lang::PointeeSized) => Builtin::PointeeSized,
+            Some(Lang::Tuple) => Builtin::Tuple,
+            Some(Lang::FnPtrTrait) => Builtin::FnPtr,
+            Some(Lang::Pointee | Lang::DiscriminantKind | Lang::Destruct) => Builtin::AnyType,
             None | Some(
                 Lang::Sized | Lang::MetaSized | Lang::Copy | Lang::Clone | Lang::Send | Lang::Sync | Lang::Unpin
                 | Lang::Fn | Lang::FnMut | Lang::FnOnce | Lang::FnOnceOutput | Lang::Metadata | Lang::DynMetadata
@@ -530,8 +534,9 @@ impl<'a> Emitter<'a> {
                 | Lang::AsyncFn | Lang::AsyncFnMut | Lang::AsyncFnOnce | Lang::AsyncFnOnceOutput
                 | Lang::CallOnceFuture | Lang::CallRefFuture | Lang::From | Lang::Enum | Lang::UnitEnum
                 | Lang::TryAsDyn | Lang::PartialEq | Lang::Eq | Lang::Hash | Lang::Debug,
-            ) => None,
-        })
+            ) => return Ok(None),
+        };
+        Ok(Some(RowRule::Builtin(builtin)))
     }
 }
 
