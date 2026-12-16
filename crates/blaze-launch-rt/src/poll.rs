@@ -154,7 +154,7 @@ pub enum PollError {
     TooManyValues { header: u32, count: usize },
     /// More moves than [`MAX_MOVES`].
     TooManyMoves,
-    /// A row's register is the frame pointer, the link register or `sp`.
+    /// A row's register holds the poll page, the frame pointer, the link register or `sp`.
     Register { header: u32, reg: u8 },
     /// The signal context cannot supply live FP words or restore saved FP registers.
     MissingFpContext { header: u32 },
@@ -162,7 +162,7 @@ pub enum PollError {
     SavedRegister { dwarf: u16 },
     /// The new stack pointer or a save-area address is below 0.
     StackUnderflow { sp: u64 },
-    /// The stack refused an address.
+    /// A stack address is outside its frame window or was refused by the stack.
     Stack { at: u64 },
 }
 
@@ -232,6 +232,10 @@ pub fn plan_poll_fault(
 ) -> Result<Resume, PollError> {
     let (base, record) = records.holding(pc).ok_or(PollError::NotPlaced { pc })?;
     let offset = pc.checked_sub(base).ok_or(PollError::NotPlaced { pc })?;
+    // Only Arm64 has the two-instruction poll and the x/d register context below.
+    if record.is_x86_64() {
+        return Err(PollError::NotAPoll { offset });
+    }
     // The polls are sorted by `at`; the fault is at the load, one instruction in.
     let load_of = |i: usize| u64::from(record.poll(i).at) + INST;
     let (mut lo, mut hi) = (0usize, record.polls());
@@ -262,6 +266,12 @@ pub fn plan_poll_fault(
     let stack_words = count.saturating_sub(ARG_REGS) as u64;
     let sp = regs.sp;
     let new_sp = sp.checked_sub(8 * stack_words).ok_or(PollError::StackUnderflow { sp })? & !15;
+    // Slot pointers bypass StackMemory entirely. Bound both kinds of live
+    // stack home by the first saved pair (or the frame record if none).
+    let fp = regs.x[29];
+    let saves = 16 * u64::from(frame.x_pairs.count_ones() + frame.d_pairs.count_ones());
+    let locals_end = fp.checked_sub(saves).ok_or(PollError::StackUnderflow { sp: fp })?;
+    let locals = locals_end.checked_sub(sp).ok_or(PollError::Stack { at: locals_end })?;
     let lr = records.exit_stub();
     let mut resume = Resume {
         pc: entry,
@@ -274,15 +284,30 @@ pub fn plan_poll_fault(
         let live = record.live(row);
         let from = match live.place {
             Place::Reg(r) => match r.class() {
-                RegClass::Gpr if r.hw() < 29 => Src::Word(regs.x[r.hw() as usize]),
+                // The poll's ADRP overwrote x16 before the faulting load.
+                RegClass::Gpr if r.hw() < 29 && r.hw() != 16 => Src::Word(regs.x[r.hw() as usize]),
                 RegClass::Gpr => return Err(PollError::Register { header: poll.header, reg: r.0 }),
                 RegClass::Fpr => match available {
                     RegisterSet::GeneralOnly => return Err(PollError::MissingFpContext { header: poll.header }),
                     RegisterSet::Full => Src::Word(regs.d[r.hw() as usize]),
                 },
             },
-            Place::Cell { sp_offset } => Src::Stack(sp + u64::from(sp_offset)),
-            Place::Slot { sp_offset } => Src::Word(sp + u64::from(sp_offset)),
+            Place::Cell { sp_offset } => {
+                let offset = u64::from(sp_offset);
+                let at = sp.checked_add(offset).ok_or(PollError::Stack { at: sp })?;
+                if at % 8 != 0 || offset + 8 > locals {
+                    return Err(PollError::Stack { at });
+                }
+                Src::Stack(at)
+            }
+            Place::Slot { sp_offset } => {
+                let offset = u64::from(sp_offset);
+                let at = sp.checked_add(offset).ok_or(PollError::Stack { at: sp })?;
+                if offset >= locals {
+                    return Err(PollError::Stack { at });
+                }
+                Src::Word(at)
+            }
         };
         let to = match i < ARG_REGS {
             true => Dst::X(i as u8),
@@ -291,7 +316,6 @@ pub fn plan_poll_fault(
         resume.push(Move { from, to })?;
     }
     // The caller's callee-saved registers, from the fast frame's save area.
-    let fp = regs.x[29];
     for (k, (lo, hi)) in frame.pairs().enumerate() {
         let at = fp.checked_sub(16 * (k as u64 + 1)).ok_or(PollError::StackUnderflow { sp: fp })?;
         resume.push(Move { from: Src::Stack(at), to: saved_dst(lo)? })?;
@@ -718,6 +742,45 @@ mod osr_registry_tests {
             }
             self.words[(off / 8) as usize] = word;
             Some(())
+        }
+    }
+
+    #[test]
+    fn poll_refuses_unavailable_homes_before_mutating_the_context() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let registry = OsrRegistry::new();
+        registry.set_exit_stub_for_test(0x3000);
+        let sp = STACK_LO + 512;
+        let high = u64::MAX - 63;
+        // 16 bytes of locals followed by a saved pair and the frame record.
+        for (base, start, x64, place, error) in [
+            (0x1000, sp, true, Place::Reg(Reg(9)), PollError::NotAPoll { offset: 12 }),
+            (0x1100, sp, false, Place::Reg(Reg(16)), PollError::Register { header: 0, reg: 16 }),
+            (0x1200, sp, false, Place::Cell { sp_offset: 16 }, PollError::Stack { at: sp + 16 }),
+            (0x1300, sp, false, Place::Slot { sp_offset: 16 }, PollError::Stack { at: sp + 16 }),
+            (0x1400, sp, false, Place::Slot { sp_offset: 32 }, PollError::Stack { at: sp + 32 }),
+            (0x1500, high, false, Place::Slot { sp_offset: 64 }, PollError::Stack { at: high }),
+            (0x1600, high, false, Place::Cell { sp_offset: 64 }, PollError::Stack { at: high }),
+        ] {
+            let mut e = Emitted::new_in(alloc);
+            with alloc = alloc {
+                e.is_x86_64 = x64;
+                e.code.extend_from_slice(&[0u8; 32]);
+                e.frame = 32;
+                e.unwind_frame = Some(Frame { x_pairs: 1, d_pairs: 0 });
+                e.live.push(Live { value: 1, place });
+                e.loops.push(LoopHeader { at: 0, first: 0, count: 1 });
+                e.polls.push(Poll { at: 8, header: 0 });
+            }
+            let sealed = seal(e).expect("structurally valid record");
+            let bytes = encoded(&sealed, alloc);
+            assert!(registry.register_fast_record(base, 32, std::vec::Vec::from(bytes.as_slice()).leak()));
+            assert!(registry.register_variant(base, 0, 0x2000));
+            let mut regs = ThreadRegs { sp: start, pc: base + 12, ..ThreadRegs::default() };
+            regs.x[29] = start + 32;
+            let before = regs;
+            assert_eq!(on_poll_fault(regs.pc, &mut regs, &registry), Err(error));
+            assert_eq!(regs, before);
         }
     }
 

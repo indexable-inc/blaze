@@ -11,6 +11,8 @@
 
 use core::fmt;
 
+use blaze_code::record::Symbol;
+
 use blaze_ids::extent::{
     EXTENT_ENTRY_LEN, ExtentEntry, ExtentKind, ExtentManifestMode, ExtentRef,
     MANIFEST_HEADER_LEN, ManifestError, ManifestRole, STORE_EXTENT_ALIGNMENT, UnifiedExtentManifest,
@@ -355,6 +357,59 @@ pub struct UnwindSpanEntry {
     pub eh_at_off: u32,
     pub eh_len: u32,
     pub slot: u32,
+}
+
+/// The one CIE, one FDE and zero terminator emitted by blaze_code::eh::entry.
+/// ELF walks lengths without a byte limit. Darwin gets this same run without
+/// the trailing LSDA. Check again after fixups, before OS registration.
+pub(crate) fn validate_eh_run(
+    len: usize,
+    code_at: u64,
+    code_len: u32,
+    word: impl Fn(usize) -> Option<u32>,
+) -> Result<(), BzexError> {
+    let invalid = BzexError::BadSection { what: "invalid BZEX01 unwind entry" };
+    let fde = (word(0).ok_or(invalid)? as usize).checked_add(4).ok_or(invalid)?;
+    // Both entries are padded to 8 bytes. The FDE includes two absptrs
+    // followed by the augmentation length and at least 8 bytes of CFI.
+    if fde < 24 || !fde.is_multiple_of(8) || word(4) != Some(0)
+        || len.checked_sub(fde).is_none_or(|rest| rest < 40 + 4 || rest % 8 != 4)
+        || word(fde) != Some((len - fde - 8) as u32)
+        || word(fde + 4) != Some((fde + 4) as u32)
+        || word(fde + 8) != Some(code_at as u32)
+        || word(fde + 12) != Some((code_at >> 32) as u32)
+        || word(fde + 16) != Some(code_len)
+        || word(fde + 20) != Some(0)
+        || word(len - 4) != Some(0)
+    {
+        return Err(invalid);
+    }
+    // The system unwinder reads the NUL-terminated augmentation and its
+    // LEB128 fields before it can interpret either absolute pointer. A
+    // damaged header must not change the encoding or skip past the FDE.
+    // 0x78 is SLEB128(-8), the data alignment on both architectures.
+    let header = word(8).ok_or(invalid)?.to_le_bytes();
+    let factors = word(12).ok_or(invalid)?.to_le_bytes();
+    let aug = word(16).ok_or(invalid)?.to_le_bytes();
+    let fde_aug = word(fde + 24).ok_or(invalid)?.to_le_bytes()[0];
+    let valid = if header == *b"\x01zR\0" {
+        fde == 24 && matches!(factors, [4, 0x78, 30, 1] | [1, 0x78, 16, 1])
+            && aug[0] == 0 && fde_aug == 0
+    } else {
+        // zPLR has an unaligned personality pointer at 19..27, then
+        // absolute LSDA and PC encodings. The FDE carries an 8-byte LSDA.
+        header == *b"\x01zPL"
+            && matches!((factors, aug, fde),
+                ([b'R', 0, 4, 0x78], [30, 11, 0, _], 32)
+                | ([b'R', 0, 1, 0x78], [16, 11, 0, _], 40))
+            && word(24).ok_or(invalid)?.to_le_bytes()[3] == 0
+            && word(28).ok_or(invalid)?.to_le_bytes()[0] == 0
+            && fde_aug == 8 && len - fde >= 48 + 4
+    };
+    if !valid {
+        return Err(invalid);
+    }
+    Ok(())
 }
 
 /// Decoded header of a `BZEX01` image.
@@ -954,8 +1009,11 @@ impl<'b> BzexView<'b> {
             remaining_text = remaining_text.checked_sub(name_bytes.len()).ok_or(
                 BzexError::BadSection { what: "outside names exceed outside_text length" },
             )?;
-            if core::str::from_utf8(name_bytes).is_err() {
-                return Err(BzexError::BadSection { what: "outside name not UTF-8" });
+            let name = core::str::from_utf8(name_bytes)
+                .map_err(|_| BzexError::BadSection { what: "outside name not UTF-8" })?;
+            // Resolution uses the C spelling while the binding cache uses the symbol.
+            if name_bytes.contains(&0) || Symbol::of_name(name).0 != o.symbol {
+                return Err(BzexError::BadSection { what: "invalid outside name or symbol" });
             }
         }
         for i in 0..self.tls_var_count() {
@@ -1009,6 +1067,17 @@ impl<'b> BzexView<'b> {
             if eh_end > u64::from(area_bytes_len) || span.slot >= slot_count {
                 return Err(BzexError::BadSection { what: "unwind span eh/slot out of range" });
             }
+            let owner = self.slot(span.slot as usize);
+            if owner.code_off != span.code_lo_off || owner.code_len != span.code_hi_off - span.code_lo_off
+                || span.eh_at_off < code_exec_len || !span.eh_at_off.is_multiple_of(8)
+            {
+                return Err(BzexError::BadSection { what: "unwind span does not match placed slot or EH alignment" });
+            }
+            let eh = &self.area_bytes[span.eh_at_off as usize..eh_end as usize];
+            let code_at = u64::from(self.header.geometry.area_start) + u64::from(owner.code_off);
+            validate_eh_run(eh.len(), code_at, owner.code_len, |at| {
+                eh.as_chunks::<4>().0.get(at / 4).copied().map(u32::from_le_bytes)
+            })?;
             if i > 0 && span.code_lo_off < prev_hi {
                 return Err(BzexError::BadSection {
                     what: "unwind spans not strictly sorted and disjoint",
@@ -1715,6 +1784,48 @@ mod extent_tests {
     }
 
     #[test]
+    fn unwind_run_matches_its_slot_and_ends_before_the_lsda() {
+        use blaze_code::{eh, unwind::{Action, Frame, Row, of_rows, of_rows_x86_64}};
+        let alloc = blaze_own::Alloc::global();
+        let cleanup = [Row { start: 8, len: 4, landing: 12, action: Action::Cleanup }];
+        for rows in [&cleanup[..], &[][..]] {
+            for decode in [of_rows, of_rows_x86_64] {
+                let unwind = decode(Some(Frame::PLAIN), rows, 16).expect("frame");
+                let mut bytes = image(4096);
+                let area = u64::from(Geometry::for_page_size(4096).expect("geometry").area_start);
+                let placed = eh::Placed { entry_at: area + 8192, code_at: area, personality: Some(128) };
+                let mut out = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
+                let entry = eh::entry(&unwind, placed, &mut (&mut *out, alloc)).expect("entry");
+                let len = entry.lsda.unwrap_or(out.len());
+                let start = HEADER_LEN + 8192;
+                bytes[start..start + out.len()].copy_from_slice(&out);
+                let slot = HEADER_LEN + (4 * 4096 + 8) + (4096 + 8);
+                bytes[slot + 68..slot + 72].copy_from_slice(&16u32.to_le_bytes());
+                let count = MANIFEST_HEADER_LEN + 104;
+                bytes[count..count + 4].copy_from_slice(&1u32.to_le_bytes());
+                for word in [0u32, 16, 8192, len as u32, 0, 0] {
+                    bytes.extend_from_slice(&word.to_le_bytes());
+                }
+                seal_image(&mut bytes).expect("matching frame");
+                let rebased = area + (1u64 << 32);
+                let validate = |entry_bytes: &[u8]| validate_eh_run(len, rebased, 16, |at| {
+                    entry_bytes.as_chunks::<4>().0.get(at / 4).copied().map(u32::from_le_bytes)
+                });
+                assert!(validate(&out).is_err(), "missing FDE rebase");
+                out[entry.fde + 8..entry.fde + 16].copy_from_slice(&rebased.to_le_bytes());
+                validate(&out).expect("rebased code address");
+                for at in [slot + 68, start, start + 8, start + 11, start + 15, start + 16,
+                    start + entry.fde, start + entry.fde + 4, start + entry.fde + 8,
+                    start + entry.fde + 16, start + entry.fde + 24, start + len - 4] {
+                    bytes[at] ^= 8;
+                    assert!(matches!(seal_image(&mut bytes), Err(BzexError::BadSection { .. })));
+                    bytes[at] ^= 8;
+                }
+            }
+        }
+    }
+
+    #[test]
     fn placed_entry_requires_an_instruction_inside_executable_bytes() {
         let mut bytes = image(4096);
         let first = HEADER_LEN + (4 * 4096 + 8) + (4096 + 8);
@@ -1777,6 +1888,26 @@ mod extent_tests {
     }
 
     #[test]
+    fn outside_symbols_must_identify_the_complete_c_name() {
+        for (name, key) in [("read", "puts"), ("w\0it", "w\0it")] {
+            let mut bytes = image(4096);
+            let count = MANIFEST_HEADER_LEN + 88;
+            bytes[count..count + 4].copy_from_slice(&1u32.to_le_bytes());
+            bytes[count + 4..count + 8].copy_from_slice(&4u32.to_le_bytes());
+            let row = bytes.len();
+            bytes.resize(row + OUTSIDE_ROW_LEN.next_multiple_of(8), 0);
+            bytes[row..row + 32].copy_from_slice(&Symbol::of_name(key).0);
+            bytes[row + 36] = 4;
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.extend_from_slice(&[0; 4]);
+            assert!(matches!(
+                seal_image(&mut bytes),
+                Err(BzexError::BadSection { what: "invalid outside name or symbol" })
+            ));
+        }
+    }
+
+    #[test]
     fn repeated_outside_ranges_cannot_amplify_decoding_work() {
         let mut bytes = image(4096);
         let count = MANIFEST_HEADER_LEN + 88;
@@ -1784,11 +1915,14 @@ mod extent_tests {
         bytes[count + 4..count + 8].copy_from_slice(&8u32.to_le_bytes());
         let rows = bytes.len();
         bytes.resize(rows + 2 * OUTSIDE_ROW_LEN, 0);
+        bytes[rows..rows + 32].copy_from_slice(&Symbol::of_name("abcd").0);
+        bytes[rows + OUTSIDE_ROW_LEN..rows + OUTSIDE_ROW_LEN + 32].copy_from_slice(&Symbol::of_name("efgh").0);
         bytes[rows + 36] = 4;
         bytes[rows + OUTSIDE_ROW_LEN + 32] = 4;
         bytes[rows + OUTSIDE_ROW_LEN + 36] = 4;
         bytes.extend_from_slice(b"abcdefgh");
         seal_image(&mut bytes).expect("packed names");
+        bytes[rows..rows + 32].copy_from_slice(&Symbol::of_name("abcdefgh").0);
         bytes[rows + 36] = 8;
         assert!(matches!(
             seal_image(&mut bytes),

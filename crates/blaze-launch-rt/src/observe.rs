@@ -1259,7 +1259,6 @@ pub unsafe extern "C-unwind" fn unwind_raise_exception(exception: *mut core::ffi
 #[cfg(unix)]
 pub mod test_reads {
     use core::ffi::{CStr, c_char, c_int, c_uint};
-    use core::sync::atomic::{AtomicU64, Ordering};
 
     use blaze_core::lock::Lock;
     use blaze_launch::{KEPT, Kept};
@@ -1320,6 +1319,15 @@ pub mod test_reads {
             };
         }
 
+        fn unresolved(&mut self, op: Op<'_>, why: NotKept) -> Allowed {
+            self.mark_not_kept(why);
+            if matches!(op, Op::Open { access: Access::Write, .. }) {
+                // A write needs positive evidence that its destination is private.
+                return self.record_op(op);
+            }
+            Allowed::Go
+        }
+
         fn record_op(&mut self, op: Op<'_>) -> Allowed {
             let bin_refs = with alloc = RECORDER_ALLOC.handle() {
                 let mut refs = keep(Vec::with_capacity(self.bins.len()));
@@ -1361,43 +1369,34 @@ pub mod test_reads {
 
     static RECORDER: Lock<Option<TestRecorder>> = Lock::new("observe::test_reads", None);
 
-    const MAX_CONCURRENT_OBSERVERS: usize = 64;
-    static ACTIVE_TIDS: [AtomicU64; MAX_CONCURRENT_OBSERVERS] =
-        [const { AtomicU64::new(0) }; MAX_CONCURRENT_OBSERVERS];
+    // Suppress only recursive calls from this thread. A full process-wide table
+    // used to let unrelated threads skip both dependency tracking and refusals.
+    #[thread_local]
+    static IN_OBSERVER: core::cell::Cell<bool> = core::cell::Cell::new(false);
 
-    struct ReentryGuard {
-        slot: usize,
-    }
+    struct ReentryGuard(core::marker::PhantomData<*mut ()>);
 
     impl ReentryGuard {
         fn try_enter() -> Option<ReentryGuard> {
-            let tid = blaze_sys::posix::thread::thread_id();
-            if tid == 0 {
-                return None;
-            }
-            for cell in ACTIVE_TIDS.iter() {
-                if cell.load(Ordering::Acquire) == tid {
-                    return None;
-                }
-            }
-            for (slot, cell) in ACTIVE_TIDS.iter().enumerate() {
-                if cell
-                    .compare_exchange(0, tid, Ordering::Acquire, Ordering::Relaxed)
-                    .is_ok()
-                {
-                    return Some(ReentryGuard { slot });
-                }
-            }
-            None
+            if IN_OBSERVER.replace(true) { None } else { Some(ReentryGuard(core::marker::PhantomData)) }
         }
     }
 
     impl Drop for ReentryGuard {
         fn drop(&mut self) {
-            if let Some(cell) = ACTIVE_TIDS.get(self.slot) {
-                cell.store(0, Ordering::Release);
-            }
+            IN_OBSERVER.set(false);
         }
+    }
+
+    #[test]
+    fn observation_suppresses_only_same_thread_recursion() {
+        let outer = ReentryGuard::try_enter().expect("first entry");
+        assert!(ReentryGuard::try_enter().is_none());
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert!(ReentryGuard::try_enter().is_some()));
+        });
+        drop(outer);
+        assert!(ReentryGuard::try_enter().is_some());
     }
 
     fn set_errno(val: c_int) {
@@ -1504,7 +1503,9 @@ pub mod test_reads {
         }
     }
 
-    fn observe_c_path_at(
+    /// # Safety
+    /// A non-null path must point to a readable, immutable NUL-terminated string for this call.
+    unsafe fn observe_c_path_at(
         dirfd: c_int,
         path: *const c_char,
         make_op: impl FnOnce(Where<'_>) -> Op<'_>,
@@ -1517,17 +1518,14 @@ pub mod test_reads {
             return Allowed::Go;
         };
         if path.is_null() {
-            rec.mark_not_kept(NotKept::Untraced);
-            return Allowed::Go;
+            return rec.unresolved(make_op(Where::Outside("null path")), NotKept::Untraced);
         }
         // SAFETY: `path` is a non-null NUL-terminated C path argument from the intercepted libc call.
         let Ok(raw) = unsafe { CStr::from_ptr(path) }.to_str() else {
-            rec.mark_not_kept(NotKept::Untraced);
-            return Allowed::Go;
+            return rec.unresolved(make_op(Where::Outside("non-UTF-8 path")), NotKept::Untraced);
         };
         if raw.len() > 4096 {
-            rec.mark_not_kept(NotKept::Untraced);
-            return Allowed::Go;
+            return rec.unresolved(make_op(Where::Outside("oversized path")), NotKept::Untraced);
         }
         let mut base_buf = [0u8; 4096];
         let base = if raw.starts_with('/') {
@@ -1536,7 +1534,7 @@ pub mod test_reads {
             match dirfd_path(dirfd, &mut base_buf) {
                 Some(dir) => dir,
                 None => {
-                    return rec.record_op(Op::UnseenDescriptor);
+                    return rec.unresolved(make_op(Where::Outside("unknown directory")), NotKept::Descriptor);
                 }
             }
         };
@@ -1552,8 +1550,38 @@ pub mod test_reads {
                 rec.temp_dir.as_str(),
                 &mut norm,
             );
-            rec.record_op(make_op(resolved))
+            let op = make_op(resolved);
+            // These wrappers forward to libc. Only a seeded provider can
+            // classify entropy as private, and O_RDWR can read it too.
+            if matches!(op, Op::Open { at: Where::Random, .. }) {
+                rec.mark_not_kept(NotKept::Foreign);
+            }
+            rec.record_op(op)
         }
+    }
+
+    #[test]
+    fn raw_entropy_and_unresolved_writes_cannot_be_kept() {
+        let _guard = crate::telemetry::TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        install_test_recorder("/checkout", "/temporary", &[]);
+        // SAFETY: the literal is a static NUL-terminated string.
+        let result = unsafe {
+            observe_c_path_at(io::CWD.raw(), c"/dev/urandom".as_ptr(), |at| Op::Open { at, access: Access::Read })
+        };
+        assert_eq!(result, Allowed::Go);
+        let report = finish_test_recorder().expect("entropy report");
+        assert_eq!(report.keep, Err(NotKept::Foreign));
+
+        install_test_recorder("/checkout", "/temporary", &[]);
+        let path = [b'/', 0xff, 0];
+        // SAFETY: path is NUL-terminated and live, despite its invalid UTF-8.
+        let result = unsafe {
+            observe_c_path_at(io::CWD.raw(), path.as_ptr().cast(), |at| Op::Open { at, access: Access::Write })
+        };
+        assert_eq!(result, Allowed::Stop);
+        let report = finish_test_recorder().expect("write report");
+        assert_eq!(report.keep, Err(NotKept::Untraced));
+        assert_eq!(report.refused.map(|(kind, _)| kind), Some(Refusal::Write));
     }
 
     fn access_of_oflag(oflag: c_int) -> Access {
@@ -1615,7 +1643,8 @@ pub mod test_reads {
         mut args: ...
     ) -> c_int {
         let access = access_of_oflag(oflag);
-        if observe_c_path_at(io::CWD.raw(), path, |at| Op::Open { at, access }) == Allowed::Stop {
+        // SAFETY: the caller supplies the POSIX path for this call.
+        if unsafe { observe_c_path_at(io::CWD.raw(), path, |at| Op::Open { at, access }) } == Allowed::Stop {
             set_errno(c_int::from(Errno::Perm.raw()));
             return -1;
         }
@@ -1642,7 +1671,8 @@ pub mod test_reads {
         mut args: ...
     ) -> c_int {
         let access = access_of_oflag(oflag);
-        if observe_c_path_at(dirfd, path, |at| Op::Open { at, access }) == Allowed::Stop {
+        // SAFETY: the caller supplies the POSIX path for this call.
+        if unsafe { observe_c_path_at(dirfd, path, |at| Op::Open { at, access }) } == Allowed::Stop {
             set_errno(c_int::from(Errno::Perm.raw()));
             return -1;
         }
@@ -1663,7 +1693,8 @@ pub mod test_reads {
     ///
     /// Same ABI and pointer preconditions as POSIX `stat(const char *path, struct stat *buf)`.
     pub unsafe extern "C" fn observe_stat(path: *const c_char, buf: *mut proc::stat) -> c_int {
-        if observe_c_path_at(io::CWD.raw(), path, |at| Op::Stat { at }) == Allowed::Stop {
+        // SAFETY: the caller supplies the POSIX path for this call.
+        if unsafe { observe_c_path_at(io::CWD.raw(), path, |at| Op::Stat { at }) } == Allowed::Stop {
             set_errno(c_int::from(Errno::Perm.raw()));
             return -1;
         }
@@ -1677,7 +1708,8 @@ pub mod test_reads {
     ///
     /// Same ABI and pointer preconditions as POSIX `lstat(const char *path, struct stat *buf)`.
     pub unsafe extern "C" fn observe_lstat(path: *const c_char, buf: *mut proc::stat) -> c_int {
-        if observe_c_path_at(io::CWD.raw(), path, |at| Op::Stat { at }) == Allowed::Stop {
+        // SAFETY: the caller supplies the POSIX path for this call.
+        if unsafe { observe_c_path_at(io::CWD.raw(), path, |at| Op::Stat { at }) } == Allowed::Stop {
             set_errno(c_int::from(Errno::Perm.raw()));
             return -1;
         }
@@ -1696,7 +1728,8 @@ pub mod test_reads {
         buf: *mut proc::stat,
         flags: c_int,
     ) -> c_int {
-        if observe_c_path_at(dirfd, path, |at| Op::Stat { at }) == Allowed::Stop {
+        // SAFETY: the caller supplies the POSIX path for this call.
+        if unsafe { observe_c_path_at(dirfd, path, |at| Op::Stat { at }) } == Allowed::Stop {
             set_errno(c_int::from(Errno::Perm.raw()));
             return -1;
         }
@@ -1710,7 +1743,8 @@ pub mod test_reads {
     ///
     /// Same ABI and pointer preconditions as POSIX `opendir(const char *path)`.
     pub unsafe extern "C" fn observe_opendir(path: *const c_char) -> *mut libc_interpose::DIR {
-        if observe_c_path_at(io::CWD.raw(), path, |at| Op::ReadDir { at }) == Allowed::Stop {
+        // SAFETY: the caller supplies the POSIX path for this call.
+        if unsafe { observe_c_path_at(io::CWD.raw(), path, |at| Op::ReadDir { at }) } == Allowed::Stop {
             set_errno(c_int::from(Errno::Perm.raw()));
             return core::ptr::null_mut();
         }

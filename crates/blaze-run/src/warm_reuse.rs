@@ -524,7 +524,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use blaze_own::testing::{Counting, heap};
-    use blaze_own::{BrandedAlloc, LinearGuard, with_brand};
+    use blaze_own::{BrandedAlloc, LinearGuard};
     use blaze_sim::{Broken, Config, Tape, controls, plants};
 
     fn must_ok<#[blaze::linear] T, E>(res: Result<T, E>, msg: &str) -> T {
@@ -732,14 +732,13 @@ mod tests {
 
         let prev = PrevWarmImage { identity: prev_identity, slots: &prev_slots };
         let counting = Counting::new(heap().alloc());
-        let outcome = with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        let outcome = BrandedAlloc::scope(&counting, |alloc| {
             let plan = LinearGuard::new(
                 must_ok(
-                    plan_warm_launch_planted(Some(prev), cert, &cur_slots, cur_identity, &alloc, plant),
+                    plan_warm_launch_planted(Some(prev), cert, &cur_slots, cur_identity, alloc, plant),
                     "plan_warm_launch",
                 ),
-                |p| p.free(&alloc),
+                |p| p.free(alloc),
             );
 
             // 1. Incompatible ABI MUST yield ColdBuild.
@@ -802,12 +801,12 @@ mod tests {
                         cert,
                         &cur_rev,
                         cur_identity,
-                        &alloc,
+                        alloc,
                         plant,
                     ),
                     "rev plan",
                 ),
-                |p| p.free(&alloc),
+                |p| p.free(alloc),
             );
             let WarmLaunchAction::PatchImage {
                 carry_forward: cf2,
@@ -863,14 +862,13 @@ mod tests {
         assert!(prev_zero_sota.sota_slot_count() == 0);
 
         let counting = Counting::new(heap().alloc());
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let plan = LinearGuard::new(
                 must_ok(
-                    plan_warm_launch(Some(prev_zero_sota), CertMatch::Today, &[], id, &alloc),
+                    plan_warm_launch(Some(prev_zero_sota), CertMatch::Today, &[], id, alloc),
                     "zero sota direct mmap",
                 ),
-                |p| p.free(&alloc),
+                |p| p.free(alloc),
             );
             assert!(matches!(
                 plan.action,
@@ -898,14 +896,13 @@ mod tests {
         assert!(prev_with_sota.sota_slot_count() == 1);
 
         let counting_b = Counting::new(heap().alloc());
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting_b, brand);
+        BrandedAlloc::scope(&counting_b, |alloc| {
             let plan = LinearGuard::new(
                 must_ok(
-                    plan_warm_launch(Some(prev_with_sota), CertMatch::Today, &[], id, &alloc),
+                    plan_warm_launch(Some(prev_with_sota), CertMatch::Today, &[], id, alloc),
                     "nonzero sota direct mmap",
                 ),
-                |p| p.free(&alloc),
+                |p| p.free(alloc),
             );
             assert!(matches!(
                 plan.action,
@@ -967,14 +964,13 @@ mod tests {
 
         let prev = PrevWarmImage { identity: id, slots: &prev_slots };
         let counting = Counting::new(heap().alloc());
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let plan = LinearGuard::new(
                 must_ok(
-                    plan_warm_launch(Some(prev), CertMatch::Other, &cur_slots, id, &alloc),
+                    plan_warm_launch(Some(prev), CertMatch::Other, &cur_slots, id, alloc),
                     "1/500 edit patch",
                 ),
-                |p| p.free(&alloc),
+                |p| p.free(alloc),
             );
             assert!(plan.carry_forward_count() == 499);
             assert!(plan.recompile_count() == 1);
@@ -1054,14 +1050,13 @@ mod tests {
 
         let prev = PrevWarmImage { identity: old_id, slots: &prev_slots };
         let counting = Counting::new(heap().alloc());
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let plan = LinearGuard::new(
                 must_ok(
-                    plan_warm_launch(Some(prev), CertMatch::Today, &cur_slots, new_id, &alloc),
+                    plan_warm_launch(Some(prev), CertMatch::Today, &cur_slots, new_id, alloc),
                     "fresh blzpgo patch",
                 ),
-                |p| p.free(&alloc),
+                |p| p.free(alloc),
             );
             assert!(plan.carry_forward_count() == 2);
             assert!(plan.recompile_count() == 0);
@@ -1090,12 +1085,11 @@ mod tests {
             sota_tier_epoch: 1,
         };
         let counting = Counting::new(heap().alloc());
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             // None -> ColdBuild.
             let cold = LinearGuard::new(
-                must_ok(plan_warm_launch(None, CertMatch::Today, &[], id, &alloc), "cold"),
-                |p| p.free(&alloc),
+                must_ok(plan_warm_launch(None, CertMatch::Today, &[], id, alloc), "cold"),
+                |p| p.free(alloc),
             );
             assert!(cold.is_cold_build());
 
@@ -1114,9 +1108,9 @@ mod tests {
                     desired_tier: PlacedTier::Fast,
                 },
             ];
-            match plan_warm_launch(Some(prev), CertMatch::Other, &cur_dups, id, &alloc) {
+            match plan_warm_launch(Some(prev), CertMatch::Other, &cur_dups, id, alloc) {
                 Ok(plan) => {
-                    plan.free(&alloc);
+                    plan.free(alloc);
                     panic!("expected DuplicateCurrentSymbol error");
                 }
                 Err(err) => {

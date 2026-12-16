@@ -12,9 +12,8 @@
 //! `sink` as it is decided, in the order the runs ended, with its row.
 //!
 //! In a child, the panic path calls [`panicked`] and the launcher's recording wrappers call
-//! [`observe`]; both reach the child's machine through one pointer set before the test's call
-//! (the child is one thread until the test starts one; a second thread's panic waits for the
-//! first's report to end the process).
+//! [`observe`]. Only the thread calling the test can borrow its machine and allocator.
+//! A nested or foreign-thread callback fails the child without touching either.
 //!
 //! Platform facts this rests on, each to verify by a test (fork_smoke runs them on the host):
 //! `sandbox_init` with flags 0 compiles a profile's text and applies it to this process, after
@@ -277,12 +276,22 @@ fn fork<'s>(proof: OneThread, row: u32) -> Result<pid_t, DriverError<'s>> {
 }
 
 struct Pipes {
+    row: u32,
     child: ChildId,
     report: Option<io::OwnedFd>,
     output: Option<io::OwnedFd>,
 }
 
 impl Pipes {
+    // The pool can decide a row at the grace deadline without either EOF.
+    // Retire its descriptors before polling again, even if a descendant
+    // still holds a writer. The driver queues each row exactly once.
+    fn retire(pipes: &mut cap::Vec<Pipes>, row: u32) {
+        if let Some(at) = pipes.iter().position(|one| one.row == row) {
+            drop(pipes.remove_swap(at));
+        }
+    }
+
     fn streams(&self) -> impl Iterator<Item = (Stream, Fd)> + '_ {
         [(Stream::Report, &self.report), (Stream::Output, &self.output)]
             .into_iter()
@@ -323,7 +332,7 @@ impl Pipes {
 fn poll_sources_skip_closed_streams_and_drop_remaining_descriptors_on_error() {
     let [report, report_write] = pipe(Some(1)).unwrap();
     let [output, output_write] = pipe(Some(1)).unwrap();
-    let mut pipes = Pipes { child: ChildId(1), report: Some(report), output: Some(output) };
+    let mut pipes = Pipes { row: 1, child: ChildId(1), report: Some(report), output: Some(output) };
     let mut buf = [0; 1];
     pipes.read_ready(Stream::Output, &mut buf, |_| panic!("empty live pipe")).unwrap();
     drop(report_write);
@@ -346,6 +355,35 @@ fn poll_sources_skip_closed_streams_and_drop_remaining_descriptors_on_error() {
     assert_eq!(io::read(probe.fd(), &mut buf), Err(Errno::Again));
     drop(pipes);
     assert_eq!(io::read(probe.fd(), &mut buf), Ok(0));
+}
+
+#[cfg(test)]
+#[test]
+fn grace_decision_retires_a_pipe_even_without_eof() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let mut pool = Pool::new(2, alloc).unwrap();
+        let mut effects = guard(cap::Vec::<Effect>::new(), alloc);
+        let mut pipes = guard(cap::Vec::<Pipes>::new(), alloc);
+        for row in [4, 5] {
+            pool.ask(row, TestId([0; 32]), Nanos(1_000_000_000)).unwrap();
+        }
+        pool.pump(&mut effects);
+        let [output, _writer] = pipe(Some(4)).unwrap();
+        let [other, _other_writer] = pipe(Some(5)).unwrap();
+        for (row, child, fd) in [(4, ChildId(24), output), (5, ChildId(25), other)] {
+            pool.forked(row, child, Nanos(0)).unwrap();
+            pool.closed(child, Stream::Report, Nanos(1)).unwrap();
+            pipes.push(Pipes { row, child, report: None, output: Some(fd) });
+        }
+        pool.exited(ChildId(24), Status::Exited { code: 0 }, Nanos(2), &mut effects).unwrap();
+        pool.tick(Nanos(2).after(blaze_run::zygote::GRACE), &mut effects);
+        let finished = pool.next_finished().unwrap();
+        Pipes::retire(&mut pipes, finished.row);
+        assert_eq!(pipes.len(), 1);
+        assert_eq!(pipes[0].child, ChildId(25));
+        assert_eq!(pipes[0].streams().count(), 1);
+    }
 }
 
 /// The self-pipe and the `SIGCHLD` handler that writes it, for one [`run`]; dropping it puts
@@ -406,8 +444,8 @@ pub fn run<'s, S: Suite>(
     let mut buf = [0u8; 64 * 1024];
     loop {
         let now = read_clock(clock)?;
-        pool.pump(&mut effects);
         pool.tick(now, &mut effects);
+        pool.pump(&mut effects);
         let mut at = 0;
         while at < effects.len() {
             match effects[at] {
@@ -438,6 +476,7 @@ pub fn run<'s, S: Suite>(
         }
         effects.clear();
         while let Some(finished) = pool.next_finished() {
+            Pipes::retire(&mut pipes, finished.row);
             sink(&finished);
         }
         if pool.idle() {
@@ -456,6 +495,8 @@ pub fn run<'s, S: Suite>(
             }
         }
         let until = pool.next_wake();
+        // Forking the batch and delivering results can consume the whole budget.
+        let now = read_clock(clock)?;
         let timeout_ms = match until {
             Some(until) => until.0.saturating_sub(now.0).div_ceil(1_000_000).min(60_000),
             // Only children decided at a kill and not yet reaped: the reap's SIGCHLD wakes us;
@@ -515,7 +556,9 @@ pub fn run<'s, S: Suite>(
             } else {
                 return Err(DriverError::Call { call: "waitpid: a status neither exited nor signaled", errno: raw_status.0, row: None });
             };
-            pool.exited(ChildId(pid as u32), status, now, &mut effects).map_err(DriverError::Pool)?;
+            // A child can exit during the pipe drain, after both the poll
+            // timestamp and its deadline. Give the pool the actual reap time.
+            pool.exited(ChildId(pid as u32), status, read_clock(clock)?, &mut effects).map_err(DriverError::Pool)?;
         }
     }
     }
@@ -548,13 +591,12 @@ fn fork_one<'s, S: Suite>(
             return Err(sys_err("setpgid", err, Some(row)));
         }
     }
-    Ok(Pipes { child: ChildId(pid as u32), report: Some(report), output: Some(output) })
+    Ok(Pipes { row, child: ChildId(pid as u32), report: Some(report), output: Some(output) })
 }
 
 // In a child.
 
-/// What the panic path and the wrappers reach: set before the test's call, never cleared (the
-/// process ends with `_exit`).
+/// What the panic path and the wrappers reach during the test's call.
 struct Running<'c, 's, 'a> {
     child: &'c mut Child<'s, 'a>,
     suite: &'c dyn Suite,
@@ -572,11 +614,77 @@ unsafe extern "C" {
     static mut environ: *mut *mut c_char;
 }
 
+// The process marker distinguishes a zygote from a child on a non-owner thread.
+// Only the owner has a pointer, and only while no callback is using it.
+static IN_TEST: AtomicBool = AtomicBool::new(false);
+#[thread_local]
 static RUNNING: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
-static REPORTING: AtomicBool = AtomicBool::new(false);
 static ROW: AtomicU32 = AtomicU32::new(0);
 static STACK_LOW: AtomicUsize = AtomicUsize::new(0);
 static STACK_HIGH: AtomicUsize = AtomicUsize::new(0);
+
+impl Drop for Running<'_, '_, '_> {
+    fn drop(&mut self) {
+        // A suite can unwind instead of reaching _exit. Never leave its stack
+        // pointer installed. The process is still a child, so fail closed.
+        RUNNING.store(core::ptr::null_mut(), Ordering::Release);
+    }
+}
+
+fn with_running<R>(f: impl FnOnce(&mut Running<'_, '_, '_>) -> R) -> Option<R> {
+    let ptr = RUNNING.swap(core::ptr::null_mut(), Ordering::AcqRel);
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: child_main publishes its live local only to this thread, and
+    // Drop clears it on unwind. Removing the pointer prevents reentrant
+    // access until the callback's unique borrow ends.
+    let result = f(unsafe { &mut *ptr.cast::<Running<'_, '_, '_>>() });
+    RUNNING.store(ptr, Ordering::Release);
+    Some(result)
+}
+
+fn unavailable() -> ! {
+    write_all(2, b"blaze: test callback outside the test call, on another thread, or reentered\n");
+    signal::exit_now(SETUP + 7)
+}
+
+#[cfg(test)]
+#[test]
+fn child_callbacks_require_an_exclusive_owner_thread_borrow() {
+    struct TestSuite;
+    impl Suite for TestSuite {
+        fn spec(&self, row: u32) -> Spec<'_> {
+            Spec { row, temp: "/tmp/child", env: &[], control: None }
+        }
+        fn call(&self, _: u32) {
+            unreachable!("only the child callback state is exercised")
+        }
+        fn entered(&self, _: &mut cap::Vec<FnName>) using alloc: Alloc<'_> {
+            let _ = alloc;
+            unreachable!("no report is written")
+        }
+        fn control(&self, _: &str) -> Result<(), i32> {
+            unreachable!("no control thread")
+        }
+    }
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let suite = TestSuite;
+    let mut child = Child::new(suite.spec(7), alloc).unwrap();
+    // Drive the setup machine to the same state as child_main before publishing.
+    while child.next().is_some() {}
+    assert!(child.running());
+    {
+        let mut running = Running { child: &mut child, suite: &suite, alloc };
+        RUNNING.store((&mut running as *mut Running<'_, '_, '_>).cast::<()>(), Ordering::Release);
+        let foreign = std::thread::spawn(|| with_running(|_| ())).join().unwrap();
+        assert_eq!(foreign, None);
+        assert_eq!(with_running(|_| with_running(|_| ())), Some(None));
+        assert_eq!(with_running(|r| r.child.saw(Op::Random)), Some(Allowed::Go));
+    }
+    assert_eq!(with_running(|_| ()), None);
+}
 
 /// A fixed buffer `fmt::Write` writes into, for messages written with no allocation.
 struct Line {
@@ -645,6 +753,7 @@ fn child_main<'a>(suite: &dyn Suite, row: u32, child: &mut Child<'_, 'a>, report
     }
     let mut running = Running { child, suite, alloc };
     RUNNING.store((&mut running as *mut Running<'_, '_, '_>).cast::<()>(), Ordering::Release);
+    IN_TEST.store(true, Ordering::Release);
     suite.call(row);
     let _ = &env_keep;
     end(Ending::Returned)
@@ -661,39 +770,24 @@ pub fn panicked(message: &str, at: Option<Place>) -> ! {
 /// ends the test at once, as refused; so only [`Allowed::Go`] returns. In the zygote (no test
 /// running) nothing is a test's and every call goes.
 pub fn observe(op: Op<'_>) -> Allowed {
-    let ptr = RUNNING.load(Ordering::Acquire);
-    if ptr.is_null() {
+    if !IN_TEST.load(Ordering::Acquire) {
         return Allowed::Go;
     }
-    // SAFETY: set by `child_main` to its live `Running`, which lives until `_exit`; the test
-    // is this process's one thread while it observes (a second thread's calls are the
-    // `Threads` reason's, not built here).
-    let running = unsafe { &mut *ptr.cast::<Running<'_, '_, '_>>() };
-    match running.child.saw(op) {
-        Allowed::Go => Allowed::Go,
-        Allowed::Stop => end(Ending::Returned),
+    match with_running(|running| running.child.saw(op)) {
+        Some(Allowed::Go) => Allowed::Go,
+        Some(Allowed::Stop) => end(Ending::Returned),
+        None => unavailable(),
     }
 }
 
 fn end(ending: Ending<'_>) -> ! {
-    if REPORTING.swap(true, Ordering::AcqRel) {
-        // Another thread is writing the report and will end the process; this one waits for
-        // that (the deadline kills the group if it never comes).
-        loop {
-            #[cfg(target_os = "macos")]
-            // SAFETY: waits for a signal; the process ends under it.
-            unsafe { proc::pause() };
-            #[cfg(target_os = "linux")]
-            let _ = proc::pause();
-        }
-    }
-    let ptr = RUNNING.load(Ordering::Acquire);
-    if ptr.is_null() {
-        write_all(2, b"blaze: a test's end was reported outside a test child\n");
-        signal::exit_now(SETUP + 7)
-    }
-    // SAFETY: as in `observe`; REPORTING makes this the only reference made from here on.
-    let running = unsafe { &mut *ptr.cast::<Running<'_, '_, '_>>() };
+    // Exit inside the borrow so a terminal report never republishes the
+    // pointer. Only an unavailable borrow can return to this function.
+    let _: Option<()> = with_running(|running| signal::exit_now(write_report(running, ending)));
+    unavailable()
+}
+
+fn write_report(running: &mut Running<'_, '_, '_>, ending: Ending<'_>) -> i32 {
     // exit_now skips destructors, so finish the scratch scope before either exit.
     let report = with alloc = running.alloc {
         let mut entered = guard(cap::Vec::new(), running.alloc);
@@ -703,13 +797,13 @@ fn end(ending: Ending<'_>) -> ! {
     match report {
         Ok(bytes) => {
             write_all(3, bytes.as_slice());
-            signal::exit_now(0)
+            0
         }
         Err(error) => {
             let mut line = Line { bytes: [0; 256], len: 0 };
             let _ = writeln!(line, "blaze: test row {}: no report: {error}", ROW.load(Ordering::Relaxed));
             write_all(2, &line.bytes[..line.len]);
-            signal::exit_now(SETUP + 7)
+            SETUP + 7
         }
     }
 }

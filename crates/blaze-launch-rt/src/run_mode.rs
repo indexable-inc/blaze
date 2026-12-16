@@ -397,6 +397,14 @@ enum Region {
     Hot,
 }
 
+/// Promotion and OSR replies identify the original run's slots without a generation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastBody {
+    Original,
+    Pinned(u64),
+    Patched,
+}
+
 /// A safeguard taken out, for the simulation's planted-bug control (rule 43).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Plant {
@@ -467,6 +475,12 @@ pub struct Placing<'p> {
 /// The run's memory, as the driver has it: the slot words, their stubs and thunks, the C
 /// names' words, the code area. The simulation's impl records what a reader would see.
 pub trait Memory {
+    /// Architecture that will execute published records. Simulated memory
+    /// can inspect records for either architecture without executing them.
+    fn execution_arch(&self) -> Option<blaze_tier::Arch> {
+        None
+    }
+
     /// Writes `slot`'s stub and entry thunk, then stores its word (the stub's address) and its
     /// address word (the thunk's): before any placed code names the slot.
     fn stub(&mut self, slot: SlotId) -> Result<(), RunModeError>;
@@ -1268,8 +1282,8 @@ pub struct RunMode<'a> {
     cleared_promote_bits: Guarded<'a, cap::Vec<u64>>,
     /// Verified opt `CodeRecord` bytes delivered inline via `TierUpDown::Ready` / `OsrReady`.
     tier_up_records: TierUpRecords<'a>,
-    /// Original fast-tier code base with pinned poll metadata, or 0 if unavailable.
-    fast_code_at: Guarded<'a, cap::Vec<u64>>,
+    /// Local slots, including patched boot-image slots that never pinned poll metadata.
+    fast_code_at: Guarded<'a, cap::Vec<FastBody>>,
     /// Per-local-slot live `FnSigHash` enforced on every `Down::PatchSlot` transaction.
     sig_hashes: Guarded<'a, cap::Vec<Option<FnSigHash>>>,
     /// Queued live `Down::PatchSlot` transactions waiting for `Act::HotPatch`.
@@ -1819,8 +1833,20 @@ impl<'a> RunMode<'a> {
         memory: &mut impl Memory,
         plant: Plant,
     ) -> Result<(), RunModeError> {
-        self.lay(slot, record, source, memory, plant, Region::Hot)?;
-        let _ = self.tier_up.mark_opt(slot);
+        // A patch can commit between decoding and carrying this action. Neither
+        // Ready nor Promote proves that the body or its inlined copies are current.
+        let patched = |s: SlotId| self.fast_code_at.get().0.get(s.index()) == Some(&FastBody::Patched);
+        let stale = self.position_inputs.get().0.front().is_some_and(|(act, _, inlined)| {
+            *act == (Act::Promote { slot, record })
+                && (patched(slot) || inlined.iter().any(|s| patched(SlotId(s.0))))
+        });
+        if stale {
+            let _ = self.position_inputs.get_mut().0.pop_front().expect("matched promotion");
+            let _ = self.tier_up.mark_skipped(slot);
+        } else {
+            self.lay(slot, record, source, memory, plant, Region::Hot)?;
+            let _ = self.tier_up.mark_opt(slot);
+        }
         // Disarm any active `Count` stub even when a proactive PGO `TierUpDown::Ready` arrives
         // on a `TierState::Cold` slot, so promoted opt calls pay zero countdown overhead.
         if slot.0 < self.observe.len()
@@ -1867,10 +1893,20 @@ impl<'a> RunMode<'a> {
         Ok(true)
     }
 
+    fn set_fast_body(&mut self, slot: SlotId, body: FastBody) {
+        let idx = slot.index();
+        if self.fast_code_at.get().0.len() <= idx {
+            with alloc = self.alloc { self.fast_code_at.get_mut().0.resize(idx + 1, FastBody::Original); }
+        }
+        self.fast_code_at.get_mut().0[idx] = body;
+    }
+
     /// OSR replies name a slot and header, without a generation. Only the original
     /// fast body has a known poll layout. A hot patch retires it permanently.
     fn osr_base(&self, slot: SlotId) -> Option<u64> {
-        let base = *self.fast_code_at.get().0.get(slot.index())?;
+        let FastBody::Pinned(base) = *self.fast_code_at.get().0.get(slot.index())? else {
+            return None;
+        };
         if base == 0 || slot.0 >= self.observe.len() {
             return None;
         }
@@ -1939,7 +1975,7 @@ impl<'a> RunMode<'a> {
             Some(bytes) => bytes,
             None => self.received.bytes_of(record, source, &mut scratch)?,
         };
-        let view = read_executable_record(bytes).map_err(|why| RunModeError::Decode { record, why })?;
+        let view = read_executable_record(bytes, memory.execution_arch()).map_err(|why| RunModeError::Decode { record, why })?;
         let unwind = view.unwind().map_err(|why| RunModeError::Unwind { record, why })?;
         let code_at = memory.reserve_hot(view.code().len(), 1 << view.code_align())?;
         let relro_at = memory.reserve(view.relro().len(), 1 << view.relro_align())?;
@@ -2371,7 +2407,7 @@ impl<'a> RunMode<'a> {
             },
             Region::Area => self.received.bytes_of(record, source, &mut scratch)?,
         };
-        let view = read_executable_record(bytes).map_err(|why| RunModeError::Decode { record, why })?;
+        let view = read_executable_record(bytes, memory.execution_arch()).map_err(|why| RunModeError::Decode { record, why })?;
         let unwind = view.unwind().map_err(|why| RunModeError::Unwind { record, why })?;
         let code_at = match region {
             // The record states its own alignments (blaze-code record.rs, form `bzcode06`: a
@@ -2458,10 +2494,6 @@ impl<'a> RunMode<'a> {
             return Err(why);
         }
         if region == Region::Area {
-            let idx = slot.index();
-            if self.fast_code_at.get().0.len() <= idx {
-                with alloc = self.alloc { self.fast_code_at.get_mut().0.resize(idx + 1, 0); }
-            }
             let pinned = view.polls() > 0
                 && pin_osr_fast_record(
                     crate::poll::global_osr_registry(),
@@ -2470,7 +2502,9 @@ impl<'a> RunMode<'a> {
                     bytes,
                     blaze_launch::KEPT,
                 );
-            self.fast_code_at.get_mut().0[idx] = if pinned { code_at } else { 0 };
+            if pinned {
+                self.set_fast_body(slot, FastBody::Pinned(code_at));
+            }
         }
         memory.note(fault_report::Row::new(fault_report::Kind::Code, code_at, code.len() as u64, symbol, record));
         if !relro.is_empty() {
@@ -2588,7 +2622,7 @@ impl<'a> RunMode<'a> {
                     }
                 },
             };
-            let Ok(view) = read_executable_record(raw) else {
+            let Ok(view) = read_executable_record(raw, memory.execution_arch()) else {
                 return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
                     txn,
                     slot: bind.slot,
@@ -2624,7 +2658,7 @@ impl<'a> RunMode<'a> {
                     }
                 },
             };
-            let Ok(view) = read_executable_record(raw) else {
+            let Ok(view) = read_executable_record(raw, memory.execution_arch()) else {
                 return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
                     txn,
                     slot: bind.slot,
@@ -2821,6 +2855,7 @@ impl<'a> RunMode<'a> {
         }
         for p in placed.iter() {
             self.set_sig_hash(p.local, p.sig_hash);
+            self.set_fast_body(p.local, FastBody::Patched);
             self.tier_up.reset_cold(p.local);
             self.record_cleared_promote_slot(p.wire);
             self.retired_code.push(generation, p.local, p.old_body);
@@ -2865,17 +2900,38 @@ impl<'a> RunMode<'a> {
     }
 }
 
+pub(crate) const fn native_arch() -> blaze_tier::Arch {
+    if cfg!(target_arch = "x86_64") { blaze_tier::Arch::X86_64 } else { blaze_tier::Arch::Arm64 }
+}
+
+fn read_executable_record(bytes: &[u8], arch: Option<blaze_tier::Arch>) -> Result<RecordView<'_>, FormError> {
+    let view = blaze_tier::record::read(bytes)?;
+    validate_executable_record(&view, arch)?;
+    Ok(view)
+}
+
 /// A valid container may have no instructions. Never publish an entry pointing
 /// into the next reservation. Only the entry needs a full instruction on Arm,
 /// since inline data can leave the end of the code section unaligned.
-fn read_executable_record(bytes: &[u8]) -> Result<RecordView<'_>, FormError> {
-    let view = blaze_tier::record::read(bytes)?;
+pub(crate) fn validate_executable_record(view: &RecordView<'_>, arch: Option<blaze_tier::Arch>) -> Result<(), FormError> {
+    // Even a leaf with no relocations must match the executing machine.
+    let actual = if view.is_x86_64() { blaze_tier::Arch::X86_64 } else { blaze_tier::Arch::Arm64 };
+    if let Some(expected) = arch {
+        if actual != expected {
+            let section = match expected {
+                blaze_tier::Arch::Arm64 => "architecture flag for AArch64 execution",
+                blaze_tier::Arch::X86_64 => "architecture flag for x86-64 execution",
+                blaze_tier::Arch::Nvptx64 | blaze_tier::Arch::Amdgpu => "architecture flag for GPU execution",
+            };
+            return Err(FormError::Tag { section, row: 0, byte: u8::from(view.is_x86_64()) });
+        }
+    }
     let need = if view.is_x86_64() { 1 } else { 4 };
     let have = view.code().len() as u64;
     if have < need {
         return Err(FormError::Length { need, have });
     }
-    Ok(view)
+    Ok(())
 }
 
 /// Only published records need process-lifetime storage for signal handlers.
@@ -2955,18 +3011,26 @@ impl<M: Memory> Binder<'_, '_, M> {
     }
 
     /// THE BINDER SEAM (run_mode/bind.rs): C name target `symbol` of the record being placed,
-    /// first as what the program defines (a declared slot, a told static: its symbol is the
-    /// name's own), then through the memory's strategy, which needs the name's text.
+    /// checked against its name before looking up a declared slot, a told static or a
+    /// binding through the memory's strategy.
     fn outside(&mut self, symbol: CodeSymbol, weak: bool) -> Result<Bound, RunModeError> {
+        let Some(name) = self.names.name(symbol) else {
+            return Err(RunModeError::Outside { record: self.record, symbol, name: CName::NONE, why: "the record keeps no name for it" });
+        };
+        if CodeSymbol::of_name(name) != symbol {
+            return Err(RunModeError::Outside {
+                record: self.record,
+                symbol,
+                name: CName::new(name),
+                why: "the outside symbol does not match its C name",
+            });
+        }
         if let Some(slot) = self.slots.declared(symbol) {
             return Ok(Bound::Slot(slot));
         }
         if let Some(&at) = self.statics.get(&symbol.0) {
             return Ok(Bound::Static(at));
         }
-        let Some(name) = self.names.name(symbol) else {
-            return Err(RunModeError::Outside { record: self.record, symbol, name: CName::NONE, why: "the record keeps no name for it" });
-        };
         let bound = self.memory.outside(self.record, symbol, name, weak)?;
         self.slots.bound_outside.insert(symbol.0, ());
         Ok(Bound::Outside(bound))
@@ -3987,6 +4051,10 @@ fn reservation(base: u64, next: usize, limit: usize, len: usize, align: usize) -
 }
 
 impl<B: Bind> Memory for NativeMemory<'_, B> {
+    fn execution_arch(&self) -> Option<blaze_tier::Arch> {
+        Some(native_arch())
+    }
+
     fn begin_code_batch(&mut self) {
         self.code.begin_batch();
     }
@@ -5283,16 +5351,17 @@ impl WaitRows {
             .or_insert_with(|| (row, std::collections::VecDeque::new()));
     }
 
-    fn take(&mut self, slot: SlotId, thread: Thread) -> Option<u32> {
-        let key = (slot.0, thread.0);
-        let (first, more) = self.rows.get_mut(&key)?;
-        let row = *first;
-        if let Some(next) = more.pop_front() {
-            *first = next;
-        } else {
-            self.rows.remove(&key);
+    // FirstCall coalesces repeated fires into one wake per (slot, thread).
+    // Each anonymous caller and each nested signal still owns a separate stub row.
+    fn wake(&mut self, slot: SlotId, thread: Thread, mut answer: impl FnMut(u32)) -> bool {
+        let Some((first, more)) = self.rows.remove(&(slot.0, thread.0)) else {
+            return false;
+        };
+        answer(first);
+        for row in more {
+            answer(row);
         }
-        Some(row)
+        true
     }
 
     fn is_empty(&self) -> bool {
@@ -5524,12 +5593,11 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
                 Act::HotPatch => mode.apply_hot_patch(source, &mut memory, Plant::None),
                 Act::UpdateBlob => mode.apply_update_blob(&mut memory),
                 Act::Wake { thread, slot } => {
-                    match waiting.take(slot, thread) {
-                        Some(row) => shared.waiters.answer(row, Answer::Bound),
-                        None => stop_with(format_args!(
+                    if !waiting.wake(slot, thread, |row| shared.waiters.answer(row, Answer::Bound)) {
+                        stop_with(format_args!(
                             "blaze: the run mode woke thread {} in slot {}, which waits there no more: the control thread is out of step",
                             thread.0, slot.0
-                        )),
+                        ));
                     }
                     Ok(())
                 }
@@ -5914,12 +5982,16 @@ mod position_tests {
         rows.push(SlotId(1), Thread(0), 7);
         rows.push(SlotId(0), Thread(1), 11);
         rows.push(SlotId(0), Thread(0), 13);
-        assert_eq!(rows.take(SlotId(1), Thread(1)), None);
-        assert_eq!(rows.take(SlotId(0), Thread(1)), Some(11));
-        assert_eq!(rows.take(SlotId(0), Thread(0)), Some(5));
-        assert_eq!(rows.take(SlotId(1), Thread(0)), Some(7));
-        assert_eq!(rows.take(SlotId(0), Thread(0)), Some(13));
-        assert_eq!(rows.take(SlotId(0), Thread(0)), None);
+        rows.push(SlotId(0), Thread(1), 17);
+        let mut answered = std::vec::Vec::new();
+        assert!(!rows.wake(SlotId(1), Thread(1), |row| answered.push(row)));
+        assert!(rows.wake(SlotId(0), Thread(1), |row| answered.push(row)));
+        assert_eq!(answered.as_slice(), &[11, 17]);
+        assert!(rows.wake(SlotId(0), Thread(0), |row| answered.push(row)));
+        assert_eq!(answered.as_slice(), &[11, 17, 5, 13]);
+        assert!(!rows.wake(SlotId(0), Thread(0), |row| answered.push(row)));
+        assert!(rows.wake(SlotId(1), Thread(0), |row| answered.push(row)));
+        assert_eq!(answered.as_slice(), &[11, 17, 5, 13, 7]);
         assert!(rows.is_empty());
     }
 
@@ -5984,6 +6056,44 @@ mod position_tests {
         fn publish_static(&mut self, _: u32, _: u64, _: &[u8], _: Room) -> Result<(), RunModeError> { unreachable!("no static") }
         fn thread_key(&mut self, _: u64) -> Result<ThreadKey, RunModeError> { unreachable!("no thread local") }
         fn write(&mut self, _: u64, _: &[u8]) -> Result<(), RunModeError> { unreachable!("no thread local") }
+    }
+
+    #[test]
+    fn outside_rejects_a_mismatched_name_even_for_a_declared_slot() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let symbol = CodeSymbol::of_name("foo");
+        let mut code = Emitted::new_in(alloc);
+        with alloc = alloc {
+            code.code.extend_from_slice(&0xd65f03c0u32.to_le_bytes());
+            code.outside("foo");
+            code.text[0] = b'b';
+        }
+        let bytes = encoded(&seal(code).unwrap(), alloc);
+        let view = blaze_tier::record::read(bytes.as_slice()).unwrap();
+        let record = RecordId([7; 32]);
+        let mut mode = RunMode::new(alloc);
+        let mut memory = MemorySeen::default();
+        let mut binder = Binder {
+            record,
+            names: Names::Code(view),
+            slots: &mut mode.slots,
+            statics: &mode.statics,
+            thread_locals: &mut mode.thread_locals,
+            memory: &mut memory,
+            refused: None,
+        };
+        let refused = Err(RunModeError::Outside {
+            record,
+            symbol,
+            name: CName::new("boo"),
+            why: "the outside symbol does not match its C name",
+        });
+        assert_eq!(binder.outside(symbol, false), refused);
+        let (slot, _) = binder.slots.number(symbol).unwrap();
+        binder.slots.declared.insert(symbol.0, slot);
+        assert_eq!(binder.outside(symbol, true), refused);
+        assert!(!binder.slots.bound_outside.contains_key(&symbol.0));
     }
 
     #[test]
@@ -7203,6 +7313,16 @@ mod boot_image_rt {
                 eh_len: u64::from(eh_len),
                 id: u64::from(slot),
             };
+            bzex::validate_eh_run(eh_len as usize, span.code_lo, (code_hi_off - code_lo_off) as u32, |at| {
+                if !at.is_multiple_of(4) || at.checked_add(4)? > eh_len as usize {
+                    return None;
+                }
+                // SAFETY: the checked span is inside the installed, readable area.
+                // Each aligned word stays within one page even when adjacent pages
+                // have different backing. Rebase is complete and no guest is running.
+                let ptr = (span.eh_at as usize + at) as *const u32;
+                Some(u32::from_le(unsafe { ptr.read() }))
+            }).map_err(map_bzex_err)?;
             // SAFETY: every `.eh_frame` entry and machine-code span was copied into the code
             // mapping and rebased by step 4; the code mapping is never rewritten or unmapped in
             // run mode, and spans are validated monotonically disjoint above.
@@ -8391,7 +8511,27 @@ mod tier_up_tests {
             let mut rec = Emitted::new_in(alloc);
             with alloc = alloc { rec.code.extend_from_slice(&[0; 5][..len]); }
             let bytes = encoded(&seal(rec).expect("valid container"), alloc);
-            assert_eq!(read_executable_record(bytes.as_slice()).is_ok(), len >= 4);
+            assert_eq!(read_executable_record(bytes.as_slice(), None).is_ok(), len >= 4);
+        }
+    }
+
+    #[test]
+    fn executable_leaf_must_match_the_executing_architecture() {
+        use blaze_tier::Arch;
+        let alloc = Alloc::global();
+        for arch in [Arch::Arm64, Arch::X86_64] {
+            let mut rec = Emitted::new_in(alloc);
+            rec.is_x86_64 = arch == Arch::X86_64;
+            with alloc = alloc { rec.code.extend_from_slice(&[0; 4]); }
+            let bytes = encoded(&seal(rec).expect("valid leaf"), alloc);
+            for target in [Arch::Arm64, Arch::X86_64] {
+                let result = read_executable_record(bytes.as_slice(), Some(target));
+                if arch == target {
+                    assert!(result.is_ok());
+                } else {
+                    assert!(matches!(result, Err(FormError::Tag { .. })));
+                }
+            }
         }
     }
 
@@ -8799,6 +8939,8 @@ mod tier_up_tests {
         let bind = PatchBind { slot: callee.slot, record: patch, sig_hash };
         mode.down(Down::PatchSlot { txn: Txn(1), binds: List::of(&[bind]), together: false }, &mut acts).expect("patch");
         assert_eq!(acts.as_slice(), &[Act::HotPatch]);
+        // A reply already decoded behind the patch must see the committed edit.
+        mode.on(Event::Frame(frame.as_slice()), &mut acts).expect("queued ready");
         let first = mem.slot_words.len();
         mode.apply_hot_patch(&EmptySource, &mut mem, Plant::None).expect("apply patch");
         assert_eq!(mem.slot_words[first], (local, fast_body), "retreat precedes callee publication");
@@ -8809,6 +8951,32 @@ mod tier_up_tests {
         assert_eq!(mode.observe.body(Slot(local.0)), Some(fast_body));
         let last = mem.slot_words.iter().rev().find(|&&(slot, _)| slot == local);
         assert_eq!(last, Some(&(local, fast_body)));
+
+        mode.drain_cleared_promote_slots(|_| {});
+        mode.enable_tier_up(1, 1);
+        assert!(mode.tier_up.try_queue(local));
+        let edited = mode.slots.local(callee.slot).expect("edited slot");
+        let before = (mem.hot_next, mem.slot_words.len(), mem.body_words.len());
+        mode.down(Down::Promote { slot: callee.slot, record: opt, inlined: List::of(&[]), values: &[] }, &mut acts)
+            .expect("late promotion");
+        assert!(matches!(
+            mode.promote(edited, opt, &EmptySource, &mut mem, Plant::None),
+            Err(RunModeError::PositionOrder { .. })
+        ));
+        mode.promote(local, opt, &EmptySource, &mut mem, Plant::None).expect("skip stale inline");
+        mode.promote(edited, opt, &EmptySource, &mut mem, Plant::None).expect("skip stale body");
+        assert_eq!(mode.tier_up.inflight, 0);
+        assert_eq!(mode.tier_state(local), TierState::Skipped);
+        assert_eq!(mode.tier_state(edited), TierState::Skipped);
+        assert_eq!(mode.cleared_promote_slots.as_slice(), &[caller.slot, callee.slot]);
+        assert_eq!((mem.hot_next, mem.slot_words.len(), mem.body_words.len()), before);
+        assert!(mode.position_inputs.get().0.is_empty());
+
+        // A promotion without the edited dependency is still valid.
+        mode.down(Down::Promote { slot: caller.slot, record: opt, inlined: List::of(&[]), values: &[] }, &mut acts)
+            .expect("independent promotion");
+        mode.promote(local, opt, &EmptySource, &mut mem, Plant::None).expect("promote independent body");
+        assert_eq!(mode.tier_state(local), TierState::Opt);
     }
 
     #[test]

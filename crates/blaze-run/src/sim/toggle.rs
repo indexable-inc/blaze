@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use blaze_own::{BrandedAlloc, LinearGuard, with_brand};
+use blaze_own::{BrandedAlloc, LinearGuard};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::key;
@@ -32,13 +32,12 @@ fn refused(error: crate::parent::Error) -> Broke {
 }
 
 fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(blaze_own::testing::heap().alloc(), brand);
+    BrandedAlloc::scope(blaze_own::testing::heap().alloc(), |alloc| {
         let functions: Vec<_> = functions().into_iter().take(FUNCTIONS as usize).collect();
         let config = ParentConfig { workers: 2, compile_bound: Nanos(u64::MAX / 4), most_waiters: 64 };
         let mut parent = LinearGuard::new(
-            Parent::new(&functions, config, &alloc).map_err(refused)?,
-            |p| p.free(&alloc),
+            Parent::new(&functions, config, alloc).map_err(refused)?,
+            |p| p.free(alloc),
         );
         parent.plant = plant;
         let mut out = GuardedVec::new_in(blaze_own::testing::heap().alloc());

@@ -131,7 +131,7 @@ fn patch_cancels_queued_osr_before_copy_and_blocks_requests_for_retired_layout()
     let (local, _) = mode.declare_pair(WireSymbol(F.0), Slot(7)).unwrap();
     assert!(!mode.request_osr(local, 0, 1, 1).unwrap());
     mode.observe.publish(Slot(local.0), AREA, &mut writes);
-    with alloc = alloc { mode.fast_code_at.get_mut().0.push(AREA); }
+    with alloc = alloc { mode.fast_code_at.get_mut().0.push(super::FastBody::Pinned(AREA)); }
     assert!(mode.request_osr(local, 0, 1, 1).unwrap());
     mode.queue_install_osr(local, 0, source.id, &[], &mut acts);
     mode.observe.publish(Slot(local.0), AREA + 64, &mut writes);

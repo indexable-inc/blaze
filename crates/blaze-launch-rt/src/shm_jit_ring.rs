@@ -126,7 +126,7 @@ pub struct PromoteDone {
 pub enum EnqueueStatus {
     /// Enqueued lock-free into the shared-memory request ring.
     Queued,
-    /// A promotion for this `slot_idx` is already queued or in-flight; deduplicated.
+    /// A promotion is already claimed or, for a conditional enqueue, installed.
     AlreadyPending,
     /// Request ring was full (or CAS race budget exhausted); dropped without blocking so the
     /// caller continues executing immediately in Tier-0.
@@ -350,7 +350,7 @@ impl ShmPromoteRingHeader {
 
 /// One cache-line-isolated Vyukov sequence cell in the request ring.
 #[repr(C, align(64))]
-pub(crate) struct ReqCell {
+struct ReqCell {
     seq: AtomicU64,
     slot_and_kind: AtomicU64,
     key_lo: AtomicU64,
@@ -743,12 +743,22 @@ impl ShmPromoteRing {
     /// - Returns [`EnqueueStatus::SlotOutOfRange`] if `req.slot_idx >= slot_count`.
     #[inline]
     pub fn try_enqueue_nonblocking(&self, req: PromoteReq) -> EnqueueStatus {
-        self.try_enqueue_with_publisher(req, publish_req_cell)
+        self.try_enqueue_with_publisher(req, None, publish_req_cell)
     }
 
-    pub(crate) fn try_enqueue_with_publisher(
+    /// A prior promotion may have finished since the dispatcher's cold-path load.
+    pub(crate) fn try_enqueue_if_cold(
         &self,
         req: PromoteReq,
+        slot_word: &AtomicUsize,
+    ) -> EnqueueStatus {
+        self.try_enqueue_with_publisher(req, Some(slot_word), publish_req_cell)
+    }
+
+    fn try_enqueue_with_publisher(
+        &self,
+        req: PromoteReq,
+        slot_word: Option<&AtomicUsize>,
         publish: impl FnOnce(&ReqCell, u64, PromoteReq),
     ) -> EnqueueStatus {
         if req.slot_idx >= self.layout.slot_count {
@@ -771,6 +781,14 @@ impl ShmPromoteRing {
         // AcqRel: synchronizes with any prior `Release` clear of `bit` and claims exclusive
         // in-flight promotion ownership for `req.slot_idx`.
         if (pending_word.fetch_or(bit, Ordering::AcqRel) & bit) != 0 {
+            header.req_producer.deduped_total.fetch_add(1, Ordering::Relaxed);
+            return EnqueueStatus::AlreadyPending;
+        }
+
+        // The drainer publishes the native word before releasing this bit. Recheck
+        // under the claim, before reserving a cell that would have to be published.
+        if slot_word.is_some_and(|word| word.load(Ordering::Acquire) != 0) {
+            pending_word.fetch_and(!bit, Ordering::Release);
             header.req_producer.deduped_total.fetch_add(1, Ordering::Relaxed);
             return EnqueueStatus::AlreadyPending;
         }
@@ -815,6 +833,15 @@ impl ShmPromoteRing {
         pending_word.fetch_and(!bit, Ordering::Release);
         header.req_producer.dropped_full.fetch_add(1, Ordering::Relaxed);
         EnqueueStatus::RingFullDropped
+    }
+
+    /// Probe the same publication sequence as the pop, including at cursor wrap.
+    /// A reserved but unpublished head cannot yet wake a reader.
+    pub(crate) fn has_ready_request(&self) -> bool {
+        let head = self.header().req_consumer.head.load(Ordering::Relaxed);
+        let index = usize::try_from(head & u64::from(self.req_capacity() - 1))
+            .expect("request index bounded by mapped capacity");
+        self.req_cells()[index].seq.load(Ordering::Acquire) == head.wrapping_add(1)
     }
 
     /// Pops the oldest pending [`PromoteReq`] in FIFO order, or `None` if empty / in-flight.
@@ -995,7 +1022,7 @@ impl ShmPromoteRing {
     /// Ordering guarantee on AArch64:
     /// - Any writes in `before_swap` (e.g., `epoch`) happen-before `slot_word.store(addr, Release)`.
     /// - `slot_word.store(addr, Release)` happens-before any `Release` writes in `after_swap`
-    ///   (e.g., `phase = PHASE_NATIVE`), which in turn happen-before `clear_pending(slot_idx)`.
+    ///   which in turn happen-before `clear_pending(slot_idx)`.
     #[must_use]
     pub fn drain_ready_slots_with_hooks(
         &self,
@@ -1501,6 +1528,41 @@ mod tests {
     }
 
     #[test]
+    fn bridge_observes_published_head_across_u64_wrap() {
+        let bridge = crate::run_mode::in_process::InProcessBridge::with_ring_config(ShmRingConfig {
+            req_capacity: 2,
+            done_capacity: 2,
+            slot_count: 2,
+        }).expect("bridge");
+        let ring = bridge.promote_ring();
+        let header = ring.header();
+        // Empty at MAX. Cell 1 is next, then cell 0 at position zero.
+        header.req_producer.tail.store(u64::MAX, Ordering::Relaxed);
+        header.req_consumer.head.store(u64::MAX, Ordering::Relaxed);
+        header.req_producer.enqueued_total.store(u64::MAX, Ordering::Relaxed);
+        header.req_consumer.popped_total.store(u64::MAX, Ordering::Relaxed);
+        ring.req_cells()[1].seq.store(u64::MAX, Ordering::Relaxed);
+        for slot_idx in 0..2 {
+            let req = PromoteReq {
+                slot_idx,
+                item_key: make_key(1, slot_idx),
+                priority_hits: 64,
+                kind: PromoteKind::HotCall,
+            };
+            let status = ring.try_enqueue_with_publisher(req, None, |cell, pos, request| {
+                assert!(!bridge.has_parent_readable());
+                super::publish_req_cell(cell, pos, request);
+                assert!(bridge.has_parent_readable());
+            });
+            assert_eq!(status, EnqueueStatus::Queued);
+            assert!(bridge.wait_parent_readable(Duration::ZERO));
+            assert_eq!(ring.try_pop_request(), Some(req));
+            ring.clear_pending(slot_idx);
+            assert!(!bridge.has_parent_readable());
+        }
+    }
+
+    #[test]
     fn shm_promote_ring_full_never_blocks_and_preserves_fifo_under_wraparound() {
         // Hostile tiny ring cap = 4 (Rule 43) to force continuous wraparound and ring-full drops.
         const CAP: u32 = 4;
@@ -1786,7 +1848,7 @@ mod tests {
             let producer = scope.spawn(|| {
                 let clock = Monotonic::new();
                 let deadline = Deadline::after(clock.now(), TEST_DEADLINE);
-                let status = ring.try_enqueue_with_publisher(expected, |cell, pos, req| {
+                let status = ring.try_enqueue_with_publisher(expected, None, |cell, pos, req| {
                     // PLANTED BUG: publish `seq` BEFORE writing payload fields!
                     cell.seq.store(pos.wrapping_add(1), Ordering::Release);
                     published_early.store(true, Ordering::Release);

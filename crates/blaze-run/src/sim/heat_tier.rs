@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use blaze_own::{Alloc, BrandedAlloc, LinearGuard, with_brand};
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::{harness, key, oracle};
@@ -39,14 +39,13 @@ fn give(hot: &mut GuardedVec<'_, SlotId>, tier: &mut tier::Tier<'_, '_>, effects
 }
 
 fn heated(tape: &Tape, plant: Plant) -> Result<(), Broke> {
-    with_brand(|brand| {
-        let heap = blaze_own::testing::heap().alloc();
-        let alloc = BrandedAlloc::new(heap, brand);
+    let heap = blaze_own::testing::heap().alloc();
+    BrandedAlloc::scope(heap, |alloc| {
         let mut heat = with alloc = heap { Heat::new(SLOTS, HeatConfig { bound: 40 }).map_err(harness)? };
         heat.plant = plant;
         let mut tier = LinearGuard::new(
-            tier::Tier::new(SLOTS, 2, Snapshot(0), &alloc).map_err(harness)?,
-            |t| t.free(&alloc),
+            tier::Tier::new(SLOTS, 2, Snapshot(0), alloc).map_err(harness)?,
+            |t| t.free(alloc),
         );
         // Each count stub's counter, as the stub counts it down, while its stub is in.
         let mut counters: [Option<u32>; SLOTS as usize] = [Some(heat.bound()); SLOTS as usize];
@@ -189,9 +188,8 @@ impl Optimizer for InlinesAll {
 
 /// Run one tiers `f`, which calls `g` and `h`; run two loads `f` with `g` and `h` edited or not.
 fn reloaded(tape: &Tape, plant: Plant) -> Result<(), Broke> {
-    with_brand(|brand| {
-        let heap = blaze_own::testing::heap().alloc();
-        let alloc = BrandedAlloc::new(heap, brand);
+    let heap = blaze_own::testing::heap().alloc();
+    BrandedAlloc::scope(heap, |alloc| {
         let (f, g, h) = (SlotId(0), SlotId(1), SlotId(2));
         let first = [
             Function { instance: instance(f), code: CodeId(key(10)) },
@@ -200,8 +198,8 @@ fn reloaded(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         ];
         // Run one: f is hot; the optimizer absorbs g and h at their identities of run one.
         let mut tier = LinearGuard::new(
-            tier::Tier::new(3, 1, Snapshot(0), &alloc).map_err(harness)?,
-            |t| t.free(&alloc),
+            tier::Tier::new(3, 1, Snapshot(0), alloc).map_err(harness)?,
+            |t| t.free(alloc),
         );
         let mut effects = GuardedVec::new_in(heap);
         tier.hot(f, instance(f), &mut effects).map_err(harness)?;
@@ -233,8 +231,8 @@ fn reloaded(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         }
         let config = ParentConfig { workers: 2, compile_bound: Nanos(1 << 40), most_waiters: 8 };
         let mut parent = LinearGuard::new(
-            Parent::new(&second, config, &alloc).map_err(harness)?,
-            |p| p.free(&alloc),
+            Parent::new(&second, config, alloc).map_err(harness)?,
+            |p| p.free(alloc),
         );
         parent.plant = plant;
         let mut out = GuardedVec::new_in(heap);
@@ -274,12 +272,11 @@ fn the_oracle_catches_an_optimized_record_trusted_unchecked() {
 
 #[test]
 fn wrong_instance_cannot_publish_and_empty_need_releases_the_worker() {
-    with_brand(|brand| {
-        let heap = blaze_own::testing::heap().alloc();
-        let alloc = BrandedAlloc::new(heap, brand);
+    let heap = blaze_own::testing::heap().alloc();
+    BrandedAlloc::scope(heap, |alloc| {
         let mut tier = LinearGuard::new(
-            tier::Tier::new(2, 1, Snapshot(0), &alloc).expect("tier"),
-            |t| t.free(&alloc),
+            tier::Tier::new(2, 1, Snapshot(0), alloc).expect("tier"),
+            |t| t.free(alloc),
         );
         let mut out = GuardedVec::new_in(heap);
         for slot in [SlotId(0), SlotId(1)] {
@@ -304,12 +301,11 @@ fn wrong_instance_cannot_publish_and_empty_need_releases_the_worker() {
 
 #[test]
 fn shared_needs_and_inlined_bodies_count_each_job_once() {
-    with_brand(|brand| {
-        let heap = blaze_own::testing::heap().alloc();
-        let alloc = BrandedAlloc::new(heap, brand);
+    let heap = blaze_own::testing::heap().alloc();
+    BrandedAlloc::scope(heap, |alloc| {
         let mut tier = LinearGuard::new(
-            tier::Tier::new(128, 128, Snapshot(0), &alloc).expect("tier"),
-            |t| t.free(&alloc),
+            tier::Tier::new(128, 128, Snapshot(0), alloc).expect("tier"),
+            |t| t.free(alloc),
         );
         let mut out = GuardedVec::new_in(heap);
         let a = RecordKey(key(1));
