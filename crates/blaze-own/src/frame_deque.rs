@@ -372,9 +372,14 @@ impl<'a, T> FrameDeque<'a, T> {
         }
     }
 
+    #[inline]
+    fn first_len(&self) -> u32 {
+        if size_of::<T>() == 0 { self.len } else { (self.cap - self.head).min(self.len) }
+    }
+
     /// The values in order, as the part from the head and the wrapped rest.
     pub fn as_slices(&self) -> (&[T], &[T]) {
-        let first = if size_of::<T>() == 0 { self.len } else { (self.cap - self.head).min(self.len) };
+        let first = self.first_len();
         // SAFETY: slots `head..head + first` and `0..len - first` hold the values in order (the
         // invariant), borrowed with `self`; a zero-sized `T`'s are all at the dangling pointer.
         unsafe {
@@ -394,8 +399,10 @@ impl<'a, T> FrameDeque<'a, T> {
 
     /// Drops every value, keeping the room.
     pub fn clear(&mut self) {
-        let (first, rest) = self.as_slices();
-        let (first, rest) = (ptr::from_ref(first).cast_mut(), ptr::from_ref(rest).cast_mut());
+        // Drop may mutate each slot, so keep the allocation's writable pointers.
+        let first_len = self.first_len();
+        let first = ptr::slice_from_raw_parts_mut(self.slot(0), first_len as usize);
+        let rest = ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), (self.len - first_len) as usize);
         // Counted empty first: a drop that panics leaves no value counted twice.
         self.len = 0;
         self.head = 0;
@@ -525,3 +532,50 @@ const _: () = {
     assert!(size_of::<FrameDeque<'static, u64>>() == 24);
     assert!(size_of::<Option<FrameDeque<'static, u64>>>() == 24);
 };
+
+#[cfg(test)]
+#[test]
+fn wrapped_drop_mutates_slots_and_finishes_both_halves_on_unwind() {
+    use core::cell::Cell;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use crate::testing::{TestArena, TestArenaOpts};
+
+    struct Item<'a> {
+        digit: u32,
+        order: &'a Cell<u32>,
+        panic_at: u32,
+    }
+    impl Drop for Item<'_> {
+        fn drop(&mut self) {
+            let digit = core::mem::take(&mut self.digit);
+            self.order.set(10 * self.order.get() + digit);
+            assert_ne!(digit, self.panic_at, "injected drop panic");
+        }
+    }
+
+    let storage = TestArena::new(TestArenaOpts { chunk: 1024 });
+    let arena = storage.arena();
+    for panic_at in [0, 1, 3] {
+        for clear in [true, false] {
+            let order = Cell::new(0);
+            let item = |digit| Item { digit, order: &order, panic_at };
+            let mut ring = FrameDeque::with_capacity_in(&arena, 4);
+            ring.push_front(&arena, item(2));
+            ring.push_front(&arena, item(1));
+            ring.push_back(&arena, item(3));
+            ring.push_back(&arena, item(4));
+            assert_eq!(ring.as_slices().1.len(), 2);
+            let result = if clear {
+                let result = catch_unwind(AssertUnwindSafe(|| ring.clear()));
+                assert!(ring.is_empty());
+                drop(ring);
+                result
+            } else {
+                catch_unwind(AssertUnwindSafe(|| drop(ring)))
+            };
+            assert_eq!(result.is_err(), panic_at != 0);
+            assert_eq!(order.get(), 1234);
+        }
+    }
+}

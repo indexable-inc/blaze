@@ -293,8 +293,9 @@ impl<'id, T> UnmanagedLists<'id, T> {
 
     /// Clears all rows and drops their elements while retaining allocated buffers.
     pub fn clear(&mut self) {
-        self.items.clear();
+        // A panicking item destructor must leave no rows pointing into the cleared buffer.
         self.ends.clear();
+        self.items.clear();
     }
 
     /// Tears down every nested linear/unmanaged element via `f(elem, alloc)` and clears all rows,

@@ -227,11 +227,12 @@ impl<T, A: Allocator> RawBuf<T, A> {
             return Ok(());
         }
         if cap == 0 {
-            // SAFETY: `ptr` is a block of `old` from this allocator (the invariant); it is
-            // forgotten at once.
-            unsafe { self.alloc.deallocate(self.ptr.cast(), old) };
+            let old_ptr = self.ptr;
             self.ptr = NonNull::dangling();
             self.cap = 0;
+            // SAFETY: the buffer owned this block for `old` and has detached it even if
+            // the allocator unwinds after freeing it.
+            unsafe { self.alloc.deallocate(old_ptr.cast(), old) };
             return Ok(());
         }
         // SAFETY: `cap < self.cap`, whose array layout fit.
@@ -254,8 +255,12 @@ impl<T, A: Allocator> RawBuf<T, A> {
 }
 
 #[cfg(test)]
+pub(crate) use tests::PanicDealloc;
+
+#[cfg(test)]
 mod tests {
     use core::alloc::{AllocError, Allocator, Layout};
+    use core::cell::Cell;
     use core::panic::Location;
     use core::ptr::NonNull;
     use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -263,6 +268,53 @@ mod tests {
 
     use super::RawBuf;
     use crate::alloc_ref::{Describe, Full, Parent, Who};
+    use crate::testing::{Counting, TestHeap};
+
+    /// Free the next block before unwinding, then let cleanup run normally.
+    pub(crate) struct PanicDealloc {
+        heap: Counting<TestHeap>,
+        armed: Cell<bool>,
+    }
+
+    impl PanicDealloc {
+        pub(crate) fn new() -> Self {
+            Self { heap: Counting::new(TestHeap), armed: Cell::new(false) }
+        }
+
+        pub(crate) fn arm(&self) {
+            self.armed.set(true);
+        }
+
+        pub(crate) fn assert_empty(&self) {
+            assert!(!self.armed.get(), "the injected deallocation never ran");
+            self.heap.assert_empty();
+        }
+    }
+
+    // SAFETY: all blocks come from the same tracked heap and are released there.
+    unsafe impl Allocator for PanicDealloc {
+        fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+            self.heap.allocate(layout)
+        }
+
+        unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+            // SAFETY: the caller supplies a live block and its layout from this heap.
+            unsafe { self.heap.deallocate(ptr, layout) };
+            assert!(!self.armed.replace(false), "panic after deallocation");
+        }
+    }
+
+    #[test]
+    fn shrink_to_zero_detaches_before_deallocation() {
+        let alloc = PanicDealloc::new();
+        let mut buf = RawBuf::<u32, &PanicDealloc>::with_capacity_in(8, &alloc);
+        alloc.arm();
+        assert!(catch_unwind(AssertUnwindSafe(|| buf.try_shrink_to(0))).is_err());
+        assert_eq!(buf.capacity(), 0);
+        assert_eq!(buf.non_null(), NonNull::dangling());
+        drop(buf);
+        alloc.assert_empty();
+    }
 
     /// An allocator that refuses every take and says why, as a full child of a parent would.
     struct FullChild;

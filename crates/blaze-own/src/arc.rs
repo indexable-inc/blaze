@@ -230,26 +230,25 @@ impl<T, A: Allocator> Arc<T, A> {
         } else if this.weak().load(Relaxed) != 1 {
             // The only owner, with `Weak`s: the value moves to a new block, and the old one is
             // left to the `Weak`s with a strong count of 0, so none upgrades.
-            let alloc = this.alloc.clone();
+            // Until we move the value, an unwind must republish the original owner.
+            let mut owner = DropGuard::new(&mut *this, |arc| arc.strong().store(1, Release));
+            let alloc = owner.alloc.clone();
             let layout = Layout::new::<Inner<T>>();
             let block = match alloc.allocate(layout) {
                 Ok(block) => block.cast::<Inner<T>>(),
-                Err(_) => {
-                    // Release: as the store below; the value never left.
-                    this.strong().store(1, Release);
-                    fail(AllocFailure::Refused { what: type_name::<T>(), layout });
-                }
+                Err(_) => fail(AllocFailure::Refused { what: type_name::<T>(), layout }),
             };
             // SAFETY: the strong count is 0 and this is its only owner, so the value moves out
             // of the old block once; the new block is fresh, of `Inner<T>`'s layout.
             unsafe {
-                let value = ptr::read(&(*this.ptr.as_ptr()).value);
+                let value = ptr::read(&(*owner.ptr.as_ptr()).value);
                 let inner = Inner { strong: AtomicUsize::new(1), weak: AtomicUsize::new(1), value };
                 block.as_ptr().write(inner);
             }
             // The owners' shared weak reference to the old block, given up after the switch.
-            let old = Weak { ptr: this.ptr, alloc };
-            this.ptr = block;
+            let old = Weak { ptr: owner.ptr, alloc };
+            owner.ptr = block;
+            DropGuard::dismiss(owner);
             drop(old);
         } else {
             // The only owner of either kind. Release: synchronizes with a later `upgrade`'s
@@ -655,3 +654,63 @@ impl<T: ?Sized, A: Allocator> Deref for Arc<T, A> {
 }
 
 impl_owner_traits!(Arc);
+
+#[cfg(test)]
+mod tests {
+    use core::alloc::{AllocError, Allocator, Layout};
+    use core::cell::Cell;
+    use core::ptr::NonNull;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use super::Arc;
+    use crate::testing::TestHeap;
+
+    struct PanicOnAllocation(Cell<bool>);
+
+    // SAFETY: the panic precedes allocation. Every block comes from TestHeap.
+    unsafe impl Allocator for PanicOnAllocation {
+        fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+            assert!(!self.0.get(), "injected allocation panic");
+            TestHeap.allocate(layout)
+        }
+
+        unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+            // SAFETY: the caller returns a live TestHeap block with its layout.
+            unsafe { TestHeap.deallocate(ptr, layout) }
+        }
+    }
+
+    #[test]
+    fn make_mut_restores_the_owner_when_allocation_panics() {
+        #[derive(Clone)]
+        struct Counted<'a> {
+            value: u32,
+            drops: &'a Cell<usize>,
+        }
+        impl Drop for Counted<'_> {
+            fn drop(&mut self) {
+                self.drops.set(self.drops.get() + 1);
+            }
+        }
+
+        let alloc = PanicOnAllocation(Cell::new(false));
+        let drops = Cell::new(0);
+        let mut owner = Arc::new_in(Counted { value: 42, drops: &drops }, &alloc);
+        let weak = Arc::downgrade(&owner);
+        alloc.0.set(true);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            Arc::make_mut(&mut owner).value = 99;
+        }));
+        assert!(result.is_err());
+        assert_eq!(Arc::strong_count(&owner), 1);
+        assert_eq!(owner.value, 42);
+        let upgraded = weak.upgrade().expect("original owner is live");
+        assert!(Arc::ptr_eq(&owner, &upgraded));
+        drop(upgraded);
+        assert_eq!(drops.get(), 0);
+        drop(owner);
+        assert!(weak.upgrade().is_none());
+        drop(weak);
+        assert_eq!(drops.get(), 1);
+    }
+}

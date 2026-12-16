@@ -204,7 +204,7 @@ impl<T: Ord, A: Allocator> Heap4<T, A> {
                 unsafe { self.sift_down(0, plant) };
                 value
             }
-            _ => value,
+            Some(_) | None => value,
         }
     }
 
@@ -249,11 +249,15 @@ impl<T: Ord, A: Allocator> Heap4<T, A> {
         // SAFETY: `at` is in bounds (the caller's).
         let mut hole = unsafe { Hole::new(&mut self.data, at) };
         loop {
-            let first = hole.at * ARITY + 1;
+            // Even a heap of zero-sized elements can have at most usize::MAX
+            // slots. A child index beyond that range means this slot is a leaf.
+            let Some(first) = hole.at.checked_mul(ARITY).and_then(|x| x.checked_add(1)) else {
+                break;
+            };
             if first >= len {
                 break;
             }
-            let end = (first + checked).min(len);
+            let end = first.saturating_add(checked).min(len);
             let mut least = first;
             for child in first + 1..end {
                 // SAFETY: children are past the hole and below `len`.
@@ -274,5 +278,43 @@ impl<T: Ord, A: Allocator> Heap4<T, A> {
 impl<T: Ord + core::fmt::Debug, A: Allocator> core::fmt::Debug for Heap4<T, A> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_list().entries(self.data.iter()).finish()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn sift_at_last_parent_and_first_leaf_of_maximal_zst_heap() {
+    use core::{
+        cmp::Ordering,
+        sync::atomic::{AtomicUsize, Ordering::Relaxed},
+    };
+
+    static COMPARISONS: AtomicUsize = AtomicUsize::new(0);
+    #[derive(PartialEq, Eq)]
+    struct Unit;
+    impl Ord for Unit {
+        fn cmp(&self, _: &Self) -> Ordering {
+            COMPARISONS.fetch_add(1, Relaxed);
+            Ordering::Equal
+        }
+    }
+    impl PartialOrd for Unit {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    let mut heap = Heap4::<Unit, std::alloc::Global>::new_in(std::alloc::Global);
+    let parent = usize::MAX / ARITY;
+    COMPARISONS.store(0, Relaxed);
+    // SAFETY: Unit needs no bytes to initialize, capacity is usize::MAX,
+    // and both indices are strictly below that length.
+    unsafe {
+        heap.data.set_len(usize::MAX);
+        heap.sift_down(parent, NoPlant);
+        assert_eq!(COMPARISONS.load(Relaxed), 2);
+        heap.sift_down(parent + 1, NoPlant);
+        assert_eq!(COMPARISONS.load(Relaxed), 2);
+        heap.data.set_len(0);
     }
 }

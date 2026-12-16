@@ -754,13 +754,15 @@ impl<C: Columns, A: Allocator> Soa<C, A> {
                 )
             };
         }
-        if self.cap != 0 {
-            let Some(old) = Soa::<C, A>::layout(self.cap) else { unreachable!("the block was made with it") };
-            // SAFETY: the old block is `alloc`'s for that layout (the invariant), freed once.
-            unsafe { self.alloc.deallocate(self.base, old) };
-        }
+        // All rows now belong to the new block, even if freeing the old one unwinds.
+        let (old_base, old_cap) = (self.base, self.cap);
         self.base = base;
         self.cap = new_cap;
+        if old_cap != 0 {
+            let Some(old) = Soa::<C, A>::layout(old_cap) else { unreachable!("the block was made with it") };
+            // SAFETY: the old block is `alloc`'s for that layout (the invariant), freed once.
+            unsafe { self.alloc.deallocate(old_base, old) };
+        }
         Ok(())
     }
 
@@ -2673,6 +2675,26 @@ mod tests {
             name: &'a str => names / names_mut,
             weight: u32 => weights / weights_mut,
         }
+    }
+
+    #[test]
+    fn growth_keeps_moved_rows_when_freeing_the_old_block_panics() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let alloc = crate::raw::PanicDealloc::new();
+        let mut rows = Soa::new_in(&alloc);
+        rows.push((11u64, 3u8));
+        rows.push((22, 4));
+        let old_cap = rows.capacity();
+        alloc.arm();
+        assert!(catch_unwind(AssertUnwindSafe(|| rows.try_reserve(old_cap))).is_err());
+        assert!(rows.capacity() > old_cap);
+        assert_eq!(rows.column::<0>(), &[11, 22]);
+        assert_eq!(rows.column::<1>(), &[3, 4]);
+        rows.push((33, 5));
+        assert_eq!(rows.pop(), Some((33, 5)));
+        drop(rows);
+        alloc.assert_empty();
     }
 
     #[test]

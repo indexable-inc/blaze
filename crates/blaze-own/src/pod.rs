@@ -803,20 +803,36 @@ impl_nonzero_checked!(
 // Compile-Time-Checked Declarative Macros for Structs
 // -------------------------------------------------------------------------------------------------
 
+/// Infer the field type without an expected type at the call site. The separate
+/// assignment checks it invariantly, so even a lifetime change is rejected.
+#[doc(hidden)]
+pub const fn field_witness<T>(_: &T) -> core::marker::PhantomData<fn(T) -> T> {
+    core::marker::PhantomData
+}
+
 /// Implements [`Zeroable`] for a struct while verifying at compile time that every field is
 /// listed exhaustively, matches its declared type, and implements [`Zeroable`].
+///
+/// A shared reference to the field could dereference to `&u8`, but the witness
+/// records the field's actual type `&'static u8`, which cannot be zeroed.
+///
+/// ```compile_fail
+/// struct Ref { byte: &'static u8 }
+/// blaze_own::impl_zeroable!(Ref { byte: u8 });
+/// ```
 #[macro_export]
 macro_rules! impl_zeroable {
     ($ty:path { $($field:ident : $fty:ty),* $(,)? }) => {
         const _: () = {
             const fn assert_zeroable<T: $crate::pod::Zeroable>() {}
-            #[allow(dead_code)]
             fn assert_fields(v: $ty) {
                 let $ty { $($field),* } = v;
                 $(
-                    let _: &$fty = &$field;
+                    let witness = $crate::pod::field_witness(&$field);
+                    let _: ::core::marker::PhantomData<fn($fty) -> $fty> = witness;
                 )*
             }
+            let _ = assert_fields;
             $(assert_zeroable::<$fty>();)*
         };
         // SAFETY: every field of `$ty` is exhaustively verified `Zeroable` at compile time above.
@@ -825,13 +841,14 @@ macro_rules! impl_zeroable {
     ($ty:ident ( $($bind:ident : $fty:ty),* $(,)? )) => {
         const _: () = {
             const fn assert_zeroable<T: $crate::pod::Zeroable>() {}
-            #[allow(dead_code)]
             fn assert_fields(v: $ty) {
                 let $ty($($bind),*) = v;
                 $(
-                    let _: &$fty = &$bind;
+                    let witness = $crate::pod::field_witness(&$bind);
+                    let _: ::core::marker::PhantomData<fn($fty) -> $fty> = witness;
                 )*
             }
+            let _ = assert_fields;
             $(assert_zeroable::<$fty>();)*
         };
         // SAFETY: every field of `$ty` is exhaustively verified `Zeroable` at compile time above.
@@ -847,19 +864,27 @@ macro_rules! impl_zeroable {
 ///
 /// If a struct has even 1 byte of alignment padding or an omitted field, this macro refuses to
 /// compile.
+///
+/// ```compile_fail
+/// #[repr(C)]
+/// #[derive(Clone, Copy)]
+/// struct Ref(&'static usize);
+/// blaze_own::impl_pod!(Ref(word: usize));
+/// ```
 #[macro_export]
 macro_rules! impl_pod {
     ($ty:path { $($field:ident : $fty:ty),* $(,)? }) => {
         const _: () = {
             const fn assert_pod<T: $crate::pod::Pod>() {}
             const fn assert_copy<T: ::core::marker::Copy + 'static>() {}
-            #[allow(dead_code)]
             fn assert_fields(v: $ty) {
                 let $ty { $($field),* } = v;
                 $(
-                    let _: &$fty = &$field;
+                    let witness = $crate::pod::field_witness(&$field);
+                    let _: ::core::marker::PhantomData<fn($fty) -> $fty> = witness;
                 )*
             }
+            let _ = assert_fields;
             assert_copy::<$ty>();
             $(assert_pod::<$fty>();)*
             let fields_size: usize = 0 $(+ ::core::mem::size_of::<$fty>())*;
@@ -879,13 +904,14 @@ macro_rules! impl_pod {
         const _: () = {
             const fn assert_pod<T: $crate::pod::Pod>() {}
             const fn assert_copy<T: ::core::marker::Copy + 'static>() {}
-            #[allow(dead_code)]
             fn assert_fields(v: $ty) {
                 let $ty($($bind),*) = v;
                 $(
-                    let _: &$fty = &$bind;
+                    let witness = $crate::pod::field_witness(&$bind);
+                    let _: ::core::marker::PhantomData<fn($fty) -> $fty> = witness;
                 )*
             }
+            let _ = assert_fields;
             assert_copy::<$ty>();
             $(assert_pod::<$fty>();)*
             let fields_size: usize = 0 $(+ ::core::mem::size_of::<$fty>())*;
@@ -905,15 +931,36 @@ macro_rules! impl_pod {
 
 /// Implements [`TransparentWrapper`] for a `#[repr(transparent)]` single-field tuple newtype,
 /// verifying identical size, alignment, and exact inner field type at compile time.
+///
+/// ```compile_fail
+/// #[repr(transparent)]
+/// struct Unique(&'static mut u8);
+/// blaze_own::impl_transparent!(Unique(&'static u8));
+/// ```
+///
+/// ```compile_fail
+/// #[repr(transparent)]
+/// struct MutPtr(*mut u8);
+/// blaze_own::impl_transparent!(MutPtr(*const u8));
+/// ```
+///
+/// ```compile_fail
+/// #[repr(transparent)]
+/// struct StaticRef(&'static u8);
+/// fn check<'a>() {
+///     blaze_own::impl_transparent!(StaticRef(&'a u8));
+/// }
+/// ```
 #[macro_export]
 macro_rules! impl_transparent {
     ($outer:ident ( $inner:ty )) => {
         const _: () = {
-            #[allow(dead_code)]
             fn assert_inner(v: $outer) {
                 let $outer(inner) = v;
-                let _: &$inner = &inner;
+                let witness = $crate::pod::field_witness(&inner);
+                let _: ::core::marker::PhantomData<fn($inner) -> $inner> = witness;
             }
+            let _ = assert_inner;
             assert!(
                 ::core::mem::size_of::<$outer>() == ::core::mem::size_of::<$inner>()
                     && ::core::mem::align_of::<$outer>() == ::core::mem::align_of::<$inner>(),
@@ -954,6 +1001,30 @@ mod tests {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct AlignedBlock([u8; 16]);
     impl_pod!(AlignedBlock(bytes: [u8; 16]));
+
+    #[test]
+    fn exact_field_types() {
+        struct Named {
+            witness: bool,
+            value: u32,
+        }
+        impl_zeroable!(Named { witness: bool, value: u32 });
+        struct Pair(bool, u32);
+        impl_zeroable!(Pair(flag: bool, value: u32));
+
+        const BYTE: &'static u8 = &1;
+        const _: core::marker::PhantomData<fn(&'static u8) -> &'static u8> = {
+            let witness = field_witness(&BYTE);
+            witness
+        };
+        let named = zeroed::<Named>();
+        let Pair(flag, value) = zeroed::<Pair>();
+        assert_eq!((named.witness, named.value), (false, 0));
+        assert_eq!((flag, value), (false, 0));
+        assert_eq!(zeroed::<Header>().magic, 0);
+        assert_eq!(zeroed::<AlignedBlock>().0, [0; 16]);
+        assert_eq!(Word::wrap(7).peel(), 7);
+    }
 
     #[repr(u8)]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
