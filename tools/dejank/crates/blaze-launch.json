@@ -1,8 +1,8 @@
 {
   "crate": "blaze-launch",
-  "status": "dirty",
-  "wave": 1,
-  "last_pr": 3867,
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3966,
   "fixed": [
     {
       "pr": 3867,
@@ -14,15 +14,63 @@
         "crates/blaze-launch/src/launch.rs",
         "crates/blaze-launch/src/tests.rs"
       ]
+    },
+    {
+      "pr": 3920,
+      "lane": "H39",
+      "severity": "P0",
+      "summary": "Harden checked image/archive/placement bounds, strict bounded CBOR/wire decoding, atomic staging, and exhaustive finite-enum matching",
+      "mechanism": "Added checked arithmetic across archive/image/placement/page-alignment/TLS/unwind bounds, rejected malformed lengths/offsets/trailing bytes in CBOR and wire decoders, tightened atomic staging and observation ordering, handled telemetry overflow, and eliminated finite-enum wildcards.",
+      "files": [
+        "crates/blaze-launch/src/area.rs",
+        "crates/blaze-launch/src/bundle_archive.rs",
+        "crates/blaze-launch/src/frame.rs",
+        "crates/blaze-launch/src/grants.rs",
+        "crates/blaze-launch/src/image.rs",
+        "crates/blaze-launch/src/launch.rs",
+        "crates/blaze-launch/src/observe.rs",
+        "crates/blaze-launch/src/place.rs",
+        "crates/blaze-launch/src/record.rs",
+        "crates/blaze-launch/src/telemetry.rs",
+        "crates/blaze-launch/src/tests/fault_regs_wire.rs",
+        "crates/blaze-launch/src/tests/grants.rs",
+        "crates/blaze-launch/src/tests/image.rs",
+        "crates/blaze-launch/src/tests/observe.rs",
+        "crates/blaze-launch/src/tests/record.rs",
+        "crates/blaze-launch/src/tests/run_wire.rs",
+        "crates/blaze-launch/src/tests/sim.rs",
+        "crates/blaze-launch/src/tests/telemetry.rs",
+        "crates/blaze-launch/src/tests/wire.rs",
+        "crates/blaze-launch/src/wire.rs",
+        "crates/blaze-launch/src/wire/bytes.rs",
+        "crates/blaze-launch/src/wire/cbor.rs",
+        "crates/blaze-launch/src/wire/fault.rs",
+        "crates/blaze-launch/src/wire/hot_patch.rs",
+        "crates/blaze-launch/src/wire/run.rs",
+        "crates/blaze-launch/src/wire/tier_up.rs"
+      ]
+    },
+    {
+      "pr": 3966,
+      "lane": "H86",
+      "severity": "P1",
+      "summary": "Add additive TestCompletion, PanicPayload, and blaze_test_entry! wire contract preserving legacy unwind sentinel compatibility",
+      "mechanism": "Defined COMPLETION_PREFIX, PANIC_PAYLOAD_MAX (4096), PanicPayload (UTF-8 boundary-safe truncation tracking), TestCompletion::{NormalReturn, Panicked(Option<PanicPayload>)} length-prefixed framing and decoding, and blaze_test_entry! guest wrapper macro with full backward compatibility for the 5-byte legacy unwind sentinel.",
+      "files": [
+        "crates/blaze-launch/src/wire/run.rs",
+        "crates/blaze-launch/src/tests/run_wire.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Pending Wave-2 launcher/factshim audit (H39)."
+    "notes": "Canonical sans-IO launch image, wire protocol, placement, and completion framing crate; clean after H11 (#3867), H39 (#3920), and H86 (#3966)."
   },
   "conclusions": [
-    "Wave-1 launch handshake and extent checks were hardened in H11 (#3867)."
+    "Launch handshake, image/placement/TLS/unwind bounds, and strict CBOR/wire framing were hardened in H11 (#3867) and H39 (#3920).",
+    "Additive TestCompletion and PanicPayload framing distinguishes normal test return from premature exit(0) and carries bounded UTF-8 panic payloads without scraping stderr (#3966).",
+    "Cross-crate seam audit confirmed framing/version alignment with blaze-launcher and blaze-launch-rt with zero remaining P0/P1 issues (#3966)."
   ]
 }

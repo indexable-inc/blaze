@@ -7,8 +7,8 @@ use crate::tests::deterministic;
 use blaze_sim::{Config, Tape};
 
 use crate::wire::run::{
-    Declared, Down, Failure, FnSigHash, HookKind, Needed, PatchBind, RUN_SCHEMA, SlotSig, Symbol,
-    Up,
+    COMPLETION_FRAME_MAX, Declared, Down, Failure, FnSigHash, HookKind, Needed, PANIC_PAYLOAD_MAX,
+    PanicPayload, PatchBind, RUN_SCHEMA, SlotSig, Symbol, TestCompletion, Up,
 };
 use crate::wire::{Ask, List, RecordId, WireError, split};
 use crate::{Slot, Thread, Tier, Txn};
@@ -329,4 +329,96 @@ fn previous_run_schema_6_is_rejected() {
     prev[9] = 0x06;
     assert_eq!(Up::decode(&prev), Err(WireError::RunSchema { said: 6 }));
     assert_eq!(Down::decode(&prev), Err(WireError::RunSchema { said: 6 }));
+}
+
+#[test]
+fn completion_requires_positive_evidence_and_preserves_the_old_unwind_marker() {
+    use TestCompletion::{NormalReturn, Panicked};
+    let mut out = [0; COMPLETION_FRAME_MAX];
+    // A premature exit(0) leaves an empty channel or file.
+    assert!(TestCompletion::decode_frame(&[]).is_err());
+    assert!(TestCompletion::decode_marker(&[]).is_err());
+    assert_eq!(NormalReturn.encode(&mut out), b"\0\0\0\x06BT\x01\0\0\0");
+    assert_eq!(Panicked(None).encode(&mut out), &[0, 0, 0, 1, b'1']);
+    assert_eq!(TestCompletion::decode_marker(b"1"), Ok(Panicked(None)));
+    assert!(TestCompletion::decode_frame(&NEED).is_err());
+
+    for completion in [
+        NormalReturn,
+        Panicked(None),
+        Panicked(Some(PanicPayload::new(""))),
+        Panicked(Some(PanicPayload::new("boom\0\n雪"))),
+    ] {
+        let frame = completion.encode(&mut out);
+        assert_eq!(TestCompletion::decode_frame(frame), Ok(completion));
+        assert_eq!(TestCompletion::decode_marker(&frame[4..]), Ok(completion));
+        for cut in 0..frame.len() {
+            assert!(TestCompletion::decode_frame(&frame[..cut]).is_err());
+            if cut >= 4 {
+                assert!(TestCompletion::decode_marker(&frame[4..cut]).is_err());
+            }
+        }
+        let mut trailing = frame.to_vec();
+        trailing.push(0);
+        assert!(TestCompletion::decode_frame(&trailing).is_err());
+        assert!(TestCompletion::decode_marker(&trailing[4..]).is_err());
+    }
+}
+
+#[test]
+fn panic_text_is_bounded_at_a_character_boundary_and_keeps_its_truncation_flag() {
+    assert_eq!(PanicPayload::from_any(&"boom"), Some(PanicPayload::new("boom")));
+    assert_eq!(PanicPayload::from_any(&17u32), None);
+    let mut out = [0; COMPLETION_FRAME_MAX];
+    let exact = "a".repeat(PANIC_PAYLOAD_MAX);
+    let text = PanicPayload::from_any(&exact).expect("owned string");
+    assert!(!text.truncated());
+    assert_eq!(TestCompletion::Panicked(Some(text)).encode(&mut out).len(), COMPLETION_FRAME_MAX);
+    for spare in 0..4 {
+        let prefix = &exact[..PANIC_PAYLOAD_MAX - spare];
+        let long = format!("{prefix}\u{10000}");
+        let payload = PanicPayload::new(&long);
+        assert_eq!(payload.message(), prefix);
+        assert!(payload.truncated());
+        let completion = TestCompletion::Panicked(Some(payload));
+        assert_eq!(TestCompletion::decode_frame(completion.encode(&mut out)), Ok(completion));
+    }
+}
+
+#[test]
+fn completion_rejects_unknown_tags_invalid_text_and_inconsistent_lengths() {
+    let mut out = [0; COMPLETION_FRAME_MAX];
+    let frame = TestCompletion::Panicked(Some(PanicPayload::new("x"))).encode(&mut out);
+    for (at, value) in [(6, 2), (7, 0), (7, 2), (7, 3), (8, 0x10), (9, 0), (10, 0xff)] {
+        let mut broken = frame.to_vec();
+        broken[at] = value;
+        assert!(TestCompletion::decode_frame(&broken).is_err());
+    }
+    assert!(TestCompletion::decode_frame(&u32::MAX.to_be_bytes()).is_err());
+}
+
+#[test]
+fn guest_reports_only_the_escaping_string_and_resumes_the_original_panic() {
+    use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
+
+    let mut reports = Vec::new();
+    let returned = crate::blaze_test_entry!(|| {
+        assert!(catch_unwind(|| panic!("caught")).is_err());
+        42
+    }, |text: &str| reports.push(text.to_owned()));
+    assert_eq!(returned, 42);
+    assert!(reports.is_empty());
+
+    let long = "x".repeat(PANIC_PAYLOAD_MAX + 1);
+    let escaped = catch_unwind(AssertUnwindSafe(|| {
+        crate::blaze_test_entry!(|| panic_any(long.clone()), |text: &str| reports.push(text.to_owned()))
+    })).expect_err("the guest must resume the panic");
+    assert_eq!(escaped.downcast_ref::<String>(), Some(&long));
+    assert_eq!(reports, [long]);
+
+    let opaque = catch_unwind(AssertUnwindSafe(|| {
+        crate::blaze_test_entry!(|| panic_any(17u32), |text: &str| reports.push(text.to_owned()))
+    })).expect_err("non-string panic");
+    assert_eq!(opaque.downcast_ref::<u32>(), Some(&17));
+    assert_eq!(reports.len(), 1);
 }

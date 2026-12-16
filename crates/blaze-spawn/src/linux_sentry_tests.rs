@@ -482,6 +482,489 @@ fn last_worker_exit_preserves_leader_status() {
     assert_eq!(worker, SentryEffect::Exited { pid: 1000, exit_code: 23, signal: None });
 }
 
+fn unix_stream_pair(flags: u32) -> (SimGuest<'static>, u64, u64, u64) {
+    use crate::linux_abi::{AF_UNIX, SOCK_STREAM, SYS_SOCKETPAIR};
+    let alloc = heap();
+    let elf = with alloc = alloc { build_test_elf64(ET_EXEC, 0x40_1000, 0x40_1000, None) };
+    let mut sentry = LinuxSentry::hermetic(cid(96), "/tmp", alloc);
+    sentry.vfs_mut().seed_base_file("/bin/app", elf.as_slice(), 0o755, true);
+    let mut guest = SimGuest::new(sentry);
+    let _ = guest.load_root("/bin/app", elf.as_slice(), &["/bin/app"], &[], "/tmp").expect("load");
+    let _ = guest.syscall(SYS_BRK, [0; 6]);
+    let buf = guest.regs.x[0];
+    let _ = guest.syscall(SYS_BRK, [buf + 4096, 0, 0, 0, 0, 0]);
+    let _ = guest.syscall(SYS_SOCKETPAIR, [u64::from(AF_UNIX), u64::from(SOCK_STREAM | flags), 0, buf, 0, 0]);
+    assert_eq!(guest.ret_i64(), 0);
+    let space = guest.sentry.active_address_space().expect("space");
+    let a = u64::from(space.read_u32(buf).expect("left"));
+    let b = u64::from(space.read_u32(buf + 4).expect("right"));
+    (guest, buf, a, b)
+}
+
+#[test]
+fn unix_stream_pair_is_duplex_until_the_last_peer_reference_closes() {
+    use crate::linux_abi::{
+        EPIPE, F_GETFD, FD_CLOEXEC, SHUT_WR, SIGPIPE, SOCK_CLOEXEC, SOCK_NONBLOCK,
+        SOCK_STREAM, SYS_DUP, SYS_FCNTL, SYS_GETSOCKOPT, SYS_SHUTDOWN,
+    };
+    let (mut guest, buf, a, b) = unix_stream_pair(SOCK_CLOEXEC | SOCK_NONBLOCK);
+    assert_eq!((a, b), (3, 4));
+    for fd in [a, b] {
+        let _ = guest.syscall(SYS_FCNTL, [fd, u64::from(F_GETFD), 0, 0, 0, 0]);
+        assert_eq!(guest.regs.x[0], u64::from(FD_CLOEXEC));
+    }
+    guest.sentry.active_address_space_mut().expect("space").write_u32(buf + 8, 4).expect("optlen");
+    let _ = guest.syscall(SYS_GETSOCKOPT, [a, 1, 3, buf + 12, buf + 8, 0]);
+    assert_eq!(guest.ret_i64(), 0);
+    assert_eq!(guest.sentry.active_address_space().expect("space").read_u32(buf + 12).expect("type"), SOCK_STREAM);
+    let _ = guest.syscall(SYS_WRITE, [a, buf, 4, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), 4);
+    let _ = guest.syscall(SYS_READ, [a, buf + 8, 4, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), -i64::from(EAGAIN));
+    let _ = guest.syscall(SYS_SHUTDOWN, [a, u64::from(SHUT_WR), 0, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), 0);
+    let _ = guest.syscall(SYS_READ, [b, buf + 8, 4, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), 4);
+    assert_eq!(guest.sentry.active_address_space().expect("space").read_u32(buf + 8).expect("request"), 3);
+    let _ = guest.syscall(SYS_READ, [b, buf + 8, 4, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), 0);
+    let _ = guest.syscall(SYS_DUP, [a, 0, 0, 0, 0, 0]);
+    let duplicate = u64::try_from(guest.ret_i64()).expect("duplicate");
+    let _ = guest.syscall(SYS_CLOSE, [a, 0, 0, 0, 0, 0]);
+    let _ = guest.syscall(SYS_SENDTO, [b, buf + 4, 4, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), 4);
+    let _ = guest.syscall(SYS_RECVFROM, [duplicate, buf + 8, 4, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), 4);
+    assert_eq!(guest.sentry.active_address_space().expect("space").read_u32(buf + 8).expect("reply"), 4);
+    let _ = guest.syscall(SYS_CLOSE, [duplicate, 0, 0, 0, 0, 0]);
+    let no_signal = guest.syscall(SYS_SENDTO, [b, buf, 4, 0x4000, 0, 0]); // MSG_NOSIGNAL
+    assert!(matches!(no_signal, SentryEffect::Resume { .. }));
+    assert_eq!(guest.ret_i64(), -i64::from(EPIPE));
+    let broken = guest.syscall(SYS_WRITE, [b, buf, 4, 0, 0, 0]);
+    assert_eq!(broken, SentryEffect::Exited { pid: 1000, exit_code: 141, signal: Some(SIGPIPE) });
+}
+
+#[test]
+fn unblocking_pending_sigpipe_terminates_immediately() {
+    use crate::linux_abi::{EPIPE, SIG_BLOCK, SIG_UNBLOCK, SIGPIPE, SYS_RT_SIGPENDING, SYS_RT_SIGPROCMASK};
+    let (mut guest, buf, a, b) = unix_stream_pair(0);
+    let bit = 1u64 << (SIGPIPE - 1);
+    guest.sentry.active_address_space_mut().expect("space").write_u64(buf + 8, bit).expect("mask");
+    let _ = guest.syscall(SYS_RT_SIGPROCMASK, [u64::from(SIG_BLOCK), buf + 8, 0, 8, 0, 0]);
+    assert_eq!(guest.ret_i64(), 0);
+    let _ = guest.syscall(SYS_CLOSE, [a, 0, 0, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), 0);
+    let _ = guest.syscall(SYS_WRITE, [b, buf, 1, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), -i64::from(EPIPE));
+    let _ = guest.syscall(SYS_RT_SIGPENDING, [buf + 16, 8, 0, 0, 0, 0]);
+    assert_eq!(guest.sentry.active_address_space().expect("space").read_u64(buf + 16).expect("pending"), bit);
+    let unblock = guest.syscall(SYS_RT_SIGPROCMASK, [u64::from(SIG_UNBLOCK), buf + 8, 0, 8, 0, 0]);
+    assert_eq!(unblock, SentryEffect::Exited { pid: 1000, exit_code: 141, signal: Some(SIGPIPE) });
+}
+
+#[test]
+fn sigreturn_delivers_pending_sigpipe_once_and_preserves_write_result() {
+    use crate::linux_abi::{EPIPE, SIGPIPE, SYS_RT_SIGPENDING};
+    let (mut guest, buf, a, b) = unix_stream_pair(0);
+    let act = LinuxSigAction { sa_handler: 0x40_1200, sa_flags: 0, sa_restorer: 0x40_1300, sa_mask: 0 };
+    guest.sentry.active_address_space_mut().expect("space").write_bytes(buf + 8, &act.to_le_bytes(), true).expect("action");
+    let _ = guest.syscall(SYS_RT_SIGACTION, [u64::from(SIGPIPE), buf + 8, 0, 8, 0, 0]);
+    assert_eq!(guest.ret_i64(), 0);
+    let _ = guest.syscall(SYS_CLOSE, [a, 0, 0, 0, 0, 0]);
+    let saved_pc = guest.regs.pc;
+    let _ = guest.syscall(SYS_WRITE, [b, buf, 1, 0, 0, 0]);
+    assert_eq!(guest.regs.pc, act.sa_handler);
+    // The handler's own broken write queues SIGPIPE while it is masked.
+    let _ = guest.syscall(SYS_WRITE, [b, buf, 1, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), -i64::from(EPIPE));
+    let _ = guest.syscall(SYS_RT_SIGRETURN, [0; 6]);
+    assert_eq!(guest.regs.pc, act.sa_handler);
+    assert_eq!(guest.regs.x[0], u64::from(SIGPIPE));
+    let _ = guest.syscall(SYS_RT_SIGPENDING, [buf + 8, 8, 0, 0, 0, 0]);
+    assert_eq!(guest.sentry.active_address_space().expect("space").read_u64(buf + 8).expect("pending"), 0);
+    let _ = guest.syscall(SYS_RT_SIGRETURN, [0; 6]);
+    assert_eq!(guest.regs.pc, saved_pc);
+    assert_eq!(guest.ret_i64(), -i64::from(EPIPE));
+}
+
+#[test]
+fn unix_receive_parks_until_data_shutdown_or_final_close() {
+    use crate::linux_abi::{CLONE_FILES, SHUT_WR, SYS_SHUTDOWN};
+    const MSG_DONTWAIT: u64 = 0x40;
+    for operation in [SYS_WRITE, SYS_SHUTDOWN, SYS_CLOSE] {
+        let (mut guest, buf, a, b) = unix_stream_pair(0);
+        let _ = guest.syscall(SYS_CLONE, [CLONE_FILES | 17, 0, 0, 0, 0, 0]);
+        let _ = guest.syscall(SYS_RECVFROM, [b, buf + 8, 4, MSG_DONTWAIT, 0, 0]);
+        assert_eq!(guest.ret_i64(), -i64::from(EAGAIN));
+        let wait = guest.syscall(SYS_RECVFROM, [b, buf + 8, 4, 0, 0, 0]);
+        assert!(matches!(wait, SentryEffect::SwitchThread { to_tid: 1001, .. }));
+        let arg = if operation == SYS_WRITE { buf } else { u64::from(SHUT_WR) };
+        let _ = guest.syscall(operation, [a, arg, 4, 0, 0, 0]);
+        let expected = if operation == SYS_WRITE { 4 } else { 0 };
+        assert_eq!(guest.ret_i64(), expected);
+        let exit = guest.syscall(SYS_EXIT_GROUP, [0; 6]);
+        assert!(matches!(exit, SentryEffect::SwitchThread { to_tid: 1000, .. }));
+        assert_eq!(guest.ret_i64(), expected);
+        if operation == SYS_WRITE {
+            let space = guest.sentry.active_address_space().expect("parent");
+            assert_eq!(u64::from(space.read_u32(buf + 8).expect("received")), a);
+        }
+    }
+}
+
+#[test]
+fn unix_full_queue_waits_for_space() {
+    use crate::linux_abi::CLONE_FILES;
+    let (mut guest, buf, a, b) = unix_stream_pair(0);
+    let capacity = u64::try_from(crate::linux_vm::MAX_PIPE_BYTES).expect("capacity");
+    let _ = guest.syscall(SYS_BRK, [buf + capacity, 0, 0, 0, 0, 0]);
+    let _ = guest.syscall(SYS_WRITE, [a, buf, capacity, 0, 0, 0]);
+    assert_eq!(guest.regs.x[0], capacity);
+    let _ = guest.syscall(SYS_CLONE, [CLONE_FILES | 17, 0, 0, 0, 0, 0]);
+    let _ = guest.syscall(SYS_SENDTO, [a, buf, 1, 0x40, 0, 0]); // MSG_DONTWAIT
+    assert_eq!(guest.ret_i64(), -i64::from(EAGAIN));
+    let wait = guest.syscall(SYS_WRITE, [a, buf, 1, 0, 0, 0]);
+    assert!(matches!(wait, SentryEffect::SwitchThread { to_tid: 1001, .. }));
+    let _ = guest.syscall(SYS_READ, [b, buf, 1, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), 1);
+    let exit = guest.syscall(SYS_EXIT_GROUP, [0; 6]);
+    assert!(matches!(exit, SentryEffect::SwitchThread { to_tid: 1000, .. }));
+    assert_eq!(guest.ret_i64(), 1);
+}
+
+#[test]
+fn clone_files_controls_close_visibility_and_exec_detaches() {
+    use crate::linux_abi::{CLONE_FILES, EBADF, F_GETFD, SYS_FCNTL, SYS_SCHED_YIELD};
+    for flags in [CLONE_FILES | 17, CLONE_VM | CLONE_THREAD] {
+        let (mut guest, buf, a, b) = unix_stream_pair(0);
+        let _ = guest.syscall(SYS_CLONE, [flags, 0, 0, 0, 0, 0]);
+        let switch = guest.syscall(SYS_SCHED_YIELD, [0; 6]);
+        assert!(matches!(switch, SentryEffect::SwitchThread { to_tid: 1001, .. }));
+        let _ = guest.syscall(SYS_CLOSE, [a, 0, 0, 0, 0, 0]);
+        assert_eq!(guest.ret_i64(), 0);
+        let shared = flags & CLONE_FILES != 0;
+        if shared {
+            write_str(&mut guest, buf, "/bin/app");
+            let _ = guest.syscall(SYS_EXECVE, [buf, 0, 0, 0, 0, 0]);
+            assert_eq!(guest.regs.pc, 0x40_1000);
+            let _ = guest.syscall(SYS_CLOSE, [b, 0, 0, 0, 0, 0]);
+            assert_eq!(guest.ret_i64(), 0);
+        }
+        let exit = guest.syscall(SYS_EXIT, [0; 6]);
+        assert!(matches!(exit, SentryEffect::SwitchThread { to_tid: 1000, .. }));
+        let _ = guest.syscall(SYS_FCNTL, [a, u64::from(F_GETFD), 0, 0, 0, 0]);
+        assert_eq!(guest.ret_i64(), if shared { -i64::from(EBADF) } else { 0 });
+        let _ = guest.syscall(SYS_FCNTL, [b, u64::from(F_GETFD), 0, 0, 0, 0]);
+        assert_eq!(guest.ret_i64(), 0);
+    }
+}
+
+#[test]
+fn unix_messages_scatter_gather_and_peek_without_consuming() {
+    use crate::linux_abi::{EOPNOTSUPP, SOCK_NONBLOCK, SYS_RECVMSG, SYS_SENDMSG};
+    const MSG_PEEK: u64 = 2;
+    let (mut guest, buf, a, b) = unix_stream_pair(SOCK_NONBLOCK);
+    let hdr = buf + 64;
+    let iov = buf + 128;
+    let space = guest.sentry.active_address_space_mut().expect("space");
+    space.write_u64(hdr + 16, iov).expect("iov");
+    space.write_u64(hdr + 24, 2).expect("iovlen");
+    space.write_u64(hdr + 32, buf + 256).expect("control");
+    space.write_u64(hdr + 40, 16).expect("controllen");
+    space.write_u64(iov, buf + 4).expect("first base");
+    space.write_u64(iov + 8, 4).expect("first length");
+    space.write_u64(iov + 16, buf).expect("second base");
+    space.write_u64(iov + 24, 4).expect("second length");
+    for (nr, fd) in [(SYS_SENDMSG, a), (SYS_RECVMSG, b)] {
+        let _ = guest.syscall(nr, [fd, hdr, 0, 0, 0, 0]);
+        assert_eq!(guest.ret_i64(), -i64::from(EOPNOTSUPP));
+    }
+    guest.sentry.active_address_space_mut().expect("space").write_u64(hdr + 40, 0).expect("no control");
+    let _ = guest.syscall(SYS_SENDMSG, [a, hdr, 0, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), 8);
+    guest.sentry.active_address_space_mut().expect("space").write_u32(buf + 16, 32).expect("addrlen");
+    let _ = guest.syscall(SYS_RECVFROM, [b, buf + 24, 8, MSG_PEEK, buf + 256, buf + 16]);
+    assert_eq!(guest.ret_i64(), 8);
+    let space = guest.sentry.active_address_space_mut().expect("space");
+    assert_eq!(space.read_u32(buf + 16).expect("unnamed"), 0);
+    assert_eq!(u64::from(space.read_u32(buf + 24).expect("first")), b);
+    assert_eq!(u64::from(space.read_u32(buf + 28).expect("second")), a);
+    space.write_u64(iov, buf + 32).expect("first output");
+    space.write_u64(iov + 16, buf + 48).expect("second output");
+    let _ = guest.syscall(SYS_RECVMSG, [b, hdr, 0, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), 8);
+    let space = guest.sentry.active_address_space().expect("space");
+    assert_eq!(u64::from(space.read_u32(buf + 32).expect("first")), b);
+    assert_eq!(u64::from(space.read_u32(buf + 48).expect("second")), a);
+    let _ = guest.syscall(SYS_READ, [b, buf, 1, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), -i64::from(EAGAIN));
+}
+
+#[test]
+fn poll_waits_yield_to_writer_and_rescan_before_timeout() {
+    use crate::linux_abi::{LinuxPollfd, POLLIN, SYS_PPOLL, SYS_SCHED_YIELD};
+    for syscall in [SYS_PPOLL, SYS_EPOLL_PWAIT] {
+        for timed in [false, true] {
+            let (mut guest, buf, a, b) = unix_stream_pair(0);
+            let out = buf + 32;
+            let args = if syscall == SYS_PPOLL {
+                let poll = LinuxPollfd { fd: i32::try_from(b).expect("fd"), events: POLLIN, revents: 0 };
+                let timeout = LinuxTimespec { tv_sec: 1, tv_nsec: 0 };
+                let space = guest.sentry.active_address_space_mut().expect("space");
+                space.write_bytes(out, &poll.to_le_bytes(), true).expect("pollfd");
+                space.write_bytes(buf + 8, &timeout.to_le_bytes(), true).expect("timeout");
+                [out, 1, if timed { buf + 8 } else { 0 }, 0, 0, 0]
+            } else {
+                let _ = guest.syscall(SYS_EPOLL_CREATE1, [0; 6]);
+                let ep = u64::try_from(guest.ret_i64()).expect("epoll");
+                let event = LinuxEpollEvent { events: EPOLLIN, _pad: 0, data: 77 };
+                let space = guest.sentry.active_address_space_mut().expect("space");
+                space.write_bytes(buf + 8, &event.to_le_bytes(), true).expect("event");
+                let _ = guest.syscall(SYS_EPOLL_CTL, [ep, u64::from(EPOLL_CTL_ADD), b, buf + 8, 0, 0]);
+                assert_eq!(guest.ret_i64(), 0);
+                [ep, out, 1, if timed { 1000 } else { u64::MAX }, 0, 0]
+            };
+            let _ = guest.syscall(SYS_CLONE, [17, 0, 0, 0, 0, 0]);
+            assert_eq!(guest.ret_i64(), 1001);
+            let start = guest.sentry.virtual_ns();
+            let wait = guest.syscall(syscall, args);
+            assert!(matches!(wait, SentryEffect::SwitchThread { from_tid: 1000, to_tid: 1001, .. }));
+            let _ = guest.syscall(SYS_WRITE, [a, buf, 1, 0, 0, 0]);
+            assert_eq!(guest.ret_i64(), 1);
+            let wake = guest.syscall(SYS_SCHED_YIELD, [0; 6]);
+            assert!(matches!(wake, SentryEffect::SwitchThread { from_tid: 1001, to_tid: 1000, .. }));
+            assert_eq!(guest.ret_i64(), 1);
+            assert!(guest.sentry.virtual_ns() - start < 1_000_000_000);
+            let space = guest.sentry.active_address_space().expect("parent");
+            if syscall == SYS_PPOLL {
+                let mut raw = [0u8; 8];
+                space.read_bytes(out, &mut raw).expect("pollfd");
+                assert_eq!(LinuxPollfd::from_le_bytes(&raw).revents, POLLIN);
+            } else {
+                assert_eq!(space.read_u32(out).expect("events"), EPOLLIN);
+                assert_eq!(space.read_u64(out + 8).expect("data"), 77);
+            }
+        }
+    }
+}
+
+#[test]
+fn idle_poll_waits_expire_at_their_virtual_deadlines() {
+    use crate::linux_abi::SYS_PPOLL;
+    let (mut guest, buf, _, _) = unix_stream_pair(0);
+    let timeout = LinuxTimespec { tv_sec: 0, tv_nsec: 2_345_678 };
+    let space = guest.sentry.active_address_space_mut().expect("space");
+    space.write_bytes(buf + 8, &timeout.to_le_bytes(), true).expect("timeout");
+    let start = guest.sentry.virtual_ns();
+    let poll = guest.syscall(SYS_PPOLL, [0, 0, buf + 8, 0, 0, 0]);
+    assert!(matches!(poll, SentryEffect::Resume { tid: 1000, .. }));
+    assert_eq!(guest.ret_i64(), 0);
+    assert_eq!(guest.sentry.virtual_ns() - start, 2_345_678);
+
+    let _ = guest.syscall(SYS_EPOLL_CREATE1, [0; 6]);
+    let ep = u64::try_from(guest.ret_i64()).expect("epoll");
+    let start = guest.sentry.virtual_ns();
+    let wait = guest.syscall(SYS_EPOLL_PWAIT, [ep, buf + 32, 1, 7, 0, 0]);
+    assert!(matches!(wait, SentryEffect::Resume { tid: 1000, .. }));
+    assert_eq!(guest.ret_i64(), 0);
+    assert_eq!(guest.sentry.virtual_ns() - start, 7_000_000);
+}
+
+#[test]
+fn poll_masks_unblock_pending_signal_and_sigreturn_restores_original_mask() {
+    use crate::linux_abi::{EINTR, SIG_BLOCK, SIGKILL, SIGSTOP, SYS_EPOLL_PWAIT2, SYS_PPOLL, SYS_RT_SIGPROCMASK};
+    let (mut guest, buf, _, _) = unix_stream_pair(0);
+    let act = LinuxSigAction { sa_handler: 0x40_1200, sa_flags: 0, sa_restorer: 0x40_1300, sa_mask: 0 };
+    let original = (1u64 << 9) | (1u64 << 11);
+    let temporary = buf + 48;
+    let space = guest.sentry.active_address_space_mut().expect("space");
+    space.write_bytes(buf + 8, &act.to_le_bytes(), true).expect("action");
+    space.write_u64(buf + 40, original).expect("original mask");
+    space.write_u64(temporary, (1u64 << (SIGKILL - 1)) | (1u64 << (SIGSTOP - 1))).expect("temporary mask");
+    let _ = guest.syscall(SYS_RT_SIGACTION, [10, buf + 8, 0, 8, 0, 0]);
+    let _ = guest.syscall(SYS_RT_SIGPROCMASK, [u64::from(SIG_BLOCK), buf + 40, 0, 8, 0, 0]);
+    let _ = guest.syscall(SYS_EPOLL_CREATE1, [0; 6]);
+    let ep = u64::try_from(guest.ret_i64()).expect("epoll");
+    for (nr, args) in [
+        (SYS_PPOLL, [0, 0, 0, temporary, 8, 0]),
+        (SYS_EPOLL_PWAIT, [ep, buf + 64, 1, u64::MAX, temporary, 8]),
+        (SYS_EPOLL_PWAIT2, [ep, buf + 64, 1, 0, temporary, 8]),
+    ] {
+        let _ = guest.syscall(SYS_TGKILL, [1000, 1000, 10, 0, 0, 0]);
+        assert_eq!(guest.ret_i64(), 0);
+        let _ = guest.syscall(nr, args);
+        assert_eq!(guest.regs.pc, act.sa_handler);
+        assert_eq!(guest.regs.x[0], 10);
+        let _ = guest.syscall(SYS_RT_SIGPROCMASK, [0, 0, buf + 56, 8, 0, 0]);
+        assert_eq!(guest.sentry.active_address_space().expect("space").read_u64(buf + 56).expect("handler mask"), 1 << 9);
+        let _ = guest.syscall(SYS_RT_SIGRETURN, [0; 6]);
+        assert_eq!(guest.ret_i64(), -i64::from(EINTR));
+        let _ = guest.syscall(SYS_RT_SIGPROCMASK, [0, 0, buf + 56, 8, 0, 0]);
+        assert_eq!(guest.sentry.active_address_space().expect("space").read_u64(buf + 56).expect("saved mask"), original);
+    }
+}
+
+#[test]
+fn peer_signal_runs_before_resume_and_interrupts_blocking_socket_read() {
+    use crate::linux_abi::{EINTR, SYS_SCHED_YIELD};
+    let (mut guest, buf, a, _) = unix_stream_pair(0);
+    let act = LinuxSigAction { sa_handler: 0x40_1200, sa_flags: 0, sa_restorer: 0x40_1300, sa_mask: 0 };
+    let space = guest.sentry.active_address_space_mut().expect("space");
+    space.write_bytes(buf + 8, &act.to_le_bytes(), true).expect("action");
+    let _ = guest.syscall(SYS_RT_SIGACTION, [10, buf + 8, 0, 8, 0, 0]);
+    let _ = guest.syscall(SYS_CLONE, [CLONE_THREAD | CLONE_VM, buf + 4096, 0, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), 1001);
+    for (nr, args, expected) in [
+        (SYS_SCHED_YIELD, [0; 6], 0),
+        (SYS_READ, [a, buf, 1, 0, 0, 0], -i64::from(EINTR)),
+    ] {
+        let saved_pc = guest.regs.pc;
+        let wait = guest.syscall(nr, args);
+        assert!(matches!(wait, SentryEffect::SwitchThread { to_tid: 1001, .. }));
+        let _ = guest.syscall(SYS_TGKILL, [1000, 1000, 10, 0, 0, 0]);
+        assert_eq!(guest.ret_i64(), 0);
+        let wake = guest.syscall(SYS_SCHED_YIELD, [0; 6]);
+        assert!(matches!(wake, SentryEffect::SwitchThread { to_tid: 1000, .. }));
+        assert_eq!(guest.regs.pc, act.sa_handler);
+        assert_eq!(guest.regs.x[0], 10);
+        let _ = guest.syscall(SYS_RT_SIGRETURN, [0; 6]);
+        assert_eq!(guest.regs.pc, saved_pc);
+        assert_eq!(guest.ret_i64(), expected);
+    }
+}
+
+#[test]
+fn peer_signal_interrupts_parked_ppoll_and_sigreturn_restores_eintr() {
+    use crate::linux_abi::{EINTR, SYS_PPOLL, SYS_SCHED_YIELD};
+    let (mut guest, buf, _, _) = unix_stream_pair(0);
+    let act = LinuxSigAction { sa_handler: 0x40_1200, sa_flags: 0, sa_restorer: 0x40_1300, sa_mask: 0 };
+    let space = guest.sentry.active_address_space_mut().expect("space");
+    space.write_bytes(buf + 8, &act.to_le_bytes(), true).expect("action");
+    let _ = guest.syscall(SYS_RT_SIGACTION, [10, buf + 8, 0, 8, 0, 0]);
+    assert_eq!(guest.ret_i64(), 0);
+    let _ = guest.syscall(SYS_CLONE, [CLONE_THREAD | CLONE_VM, buf + 4096, 0, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), 1001);
+    let saved_pc = guest.regs.pc;
+    let wait = guest.syscall(SYS_PPOLL, [0; 6]);
+    assert!(matches!(wait, SentryEffect::SwitchThread { from_tid: 1000, to_tid: 1001, .. }));
+    let _ = guest.syscall(SYS_TGKILL, [1000, 1000, 10, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), 0);
+    let wake = guest.syscall(SYS_SCHED_YIELD, [0; 6]);
+    assert!(matches!(wake, SentryEffect::SwitchThread { from_tid: 1001, to_tid: 1000, .. }));
+    assert_eq!(guest.regs.pc, act.sa_handler);
+    assert_eq!(guest.regs.x[0], 10);
+    let _ = guest.syscall(SYS_RT_SIGRETURN, [0; 6]);
+    assert_eq!(guest.regs.pc, saved_pc);
+    assert_eq!(guest.ret_i64(), -i64::from(EINTR));
+}
+
+#[test]
+fn epoll_rotates_continuously_writable_descriptors_with_one_event_slot() {
+    use crate::linux_abi::EPOLLOUT;
+    let (mut guest, buf, a, b) = unix_stream_pair(0);
+    let _ = guest.syscall(SYS_EPOLL_CREATE1, [0; 6]);
+    let ep = u64::try_from(guest.ret_i64()).expect("epoll");
+    for fd in [a, b] {
+        let event = LinuxEpollEvent { events: EPOLLOUT, _pad: 0, data: fd };
+        let space = guest.sentry.active_address_space_mut().expect("space");
+        space.write_bytes(buf + 8, &event.to_le_bytes(), true).expect("event");
+        let _ = guest.syscall(SYS_EPOLL_CTL, [ep, u64::from(EPOLL_CTL_ADD), fd, buf + 8, 0, 0]);
+        assert_eq!(guest.ret_i64(), 0);
+    }
+    for expected in [a, b, a, b] {
+        let _ = guest.syscall(SYS_EPOLL_PWAIT, [ep, buf + 32, 1, 0, 0, 0]);
+        assert_eq!(guest.ret_i64(), 1);
+        let space = guest.sentry.active_address_space().expect("space");
+        assert_eq!(space.read_u64(buf + 40).expect("data"), expected);
+    }
+}
+
+#[test]
+fn unix_epoll_edges_follow_transitions_and_descriptor_identity() {
+    use crate::linux_abi::{EPOLLET, SYS_DUP, SYS_DUP3};
+    let (mut guest, buf, a, b) = unix_stream_pair(0);
+    let _ = guest.syscall(SYS_EPOLL_CREATE1, [0; 6]);
+    let ep = u64::try_from(guest.ret_i64()).expect("epoll");
+    let event = LinuxEpollEvent { events: EPOLLIN | EPOLLET, _pad: 0, data: 77 };
+    guest.sentry.active_address_space_mut().expect("space").write_bytes(buf + 8, &event.to_le_bytes(), true).expect("event");
+    let add = [ep, u64::from(EPOLL_CTL_ADD), b, buf + 8, 0, 0];
+    let wait = [ep, buf + 32, 1, 0, 0, 0];
+    let _ = guest.syscall(SYS_EPOLL_CTL, add);
+    assert_eq!(guest.ret_i64(), 0);
+    for _ in 0..2 {
+        let _ = guest.syscall(SYS_WRITE, [a, buf, 1, 0, 0, 0]);
+        assert_eq!(guest.ret_i64(), 1);
+        let _ = guest.syscall(SYS_EPOLL_PWAIT, wait);
+        assert_eq!(guest.ret_i64(), 1);
+        let _ = guest.syscall(SYS_EPOLL_PWAIT, wait);
+        assert_eq!(guest.ret_i64(), 0);
+        let _ = guest.syscall(SYS_READ, [b, buf, 1, 0, 0, 0]);
+        assert_eq!(guest.ret_i64(), 1);
+        // No intervening wait may be required to observe a drain and refill.
+    }
+    let _ = guest.syscall(SYS_DUP, [b, 0, 0, 0, 0, 0]);
+    let alias = u64::try_from(guest.ret_i64()).expect("alias");
+    let _ = guest.syscall(SYS_EVENTFD2, [1, 0, 0, 0, 0, 0]);
+    let ready = u64::try_from(guest.ret_i64()).expect("eventfd");
+    let _ = guest.syscall(SYS_DUP3, [ready, b, 0, 0, 0, 0]);
+    assert_eq!(guest.regs.x[0], b);
+    let _ = guest.syscall(SYS_EPOLL_PWAIT, wait);
+    assert_eq!(guest.ret_i64(), 0, "replacement cannot inherit interest");
+    let replacement = LinuxEpollEvent { data: 88, ..event };
+    guest.sentry.active_address_space_mut().expect("space").write_bytes(buf + 8, &replacement.to_le_bytes(), true).expect("event");
+    let _ = guest.syscall(SYS_EPOLL_CTL, add);
+    assert_eq!(guest.ret_i64(), 0);
+    let _ = guest.syscall(SYS_EPOLL_PWAIT, wait);
+    assert_eq!(guest.ret_i64(), 1);
+    assert_eq!(guest.sentry.active_address_space().expect("space").read_u64(buf + 40).expect("new data"), 88);
+    let _ = guest.syscall(SYS_WRITE, [a, buf, 1, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), 1);
+    let _ = guest.syscall(SYS_EPOLL_PWAIT, wait);
+    assert_eq!(guest.ret_i64(), 1);
+    assert_eq!(guest.sentry.active_address_space().expect("space").read_u64(buf + 40).expect("old data"), 77);
+    let _ = guest.syscall(SYS_CLOSE, [alias, 0, 0, 0, 0, 0]);
+    let _ = guest.syscall(SYS_EPOLL_PWAIT, wait);
+    assert_eq!(guest.ret_i64(), 0);
+}
+
+#[test]
+fn unix_shutdown_reports_half_and_full_hangup_while_peer_is_open() {
+    use crate::linux_abi::{
+        EPOLLHUP, EPOLLRDHUP, LinuxPollfd, POLLHUP, SHUT_RD, SHUT_WR, SYS_PPOLL, SYS_SHUTDOWN,
+    };
+    let (mut guest, buf, a, b) = unix_stream_pair(0);
+    let _ = guest.syscall(SYS_EPOLL_CREATE1, [0; 6]);
+    let ep = u64::try_from(guest.ret_i64()).expect("epoll");
+    let event = LinuxEpollEvent { events: EPOLLRDHUP, _pad: 0, data: 88 };
+    let poll = LinuxPollfd {
+        fd: i32::try_from(b).expect("fd"),
+        events: i16::try_from(EPOLLRDHUP).expect("POLLRDHUP"),
+        revents: 0,
+    };
+    let space = guest.sentry.active_address_space_mut().expect("space");
+    space.write_bytes(buf + 8, &event.to_le_bytes(), true).expect("event");
+    space.write_bytes(buf + 24, &poll.to_le_bytes(), true).expect("pollfd");
+    let _ = guest.syscall(SYS_EPOLL_CTL, [ep, u64::from(EPOLL_CTL_ADD), b, buf + 8, 0, 0]);
+    assert_eq!(guest.ret_i64(), 0);
+    for how in [SHUT_WR, SHUT_RD] {
+        let _ = guest.syscall(SYS_SHUTDOWN, [a, u64::from(how), 0, 0, 0, 0]);
+        assert_eq!(guest.ret_i64(), 0);
+        let _ = guest.syscall(SYS_PPOLL, [buf + 24, 1, 0, 0, 0, 0]);
+        assert_eq!(guest.ret_i64(), 1);
+        let _ = guest.syscall(SYS_EPOLL_PWAIT, [ep, buf + 32, 1, 0, 0, 0]);
+        assert_eq!(guest.ret_i64(), 1);
+        let space = guest.sentry.active_address_space().expect("space");
+        let mut raw = [0u8; 8];
+        space.read_bytes(buf + 24, &mut raw).expect("pollfd");
+        let rev = LinuxPollfd::from_le_bytes(&raw).revents;
+        let mask = space.read_u32(buf + 32).expect("events");
+        assert_ne!(rev & poll.events, 0);
+        assert_ne!(mask & EPOLLRDHUP, 0);
+        assert_eq!(rev & POLLHUP != 0, how == SHUT_RD);
+        assert_eq!(mask & EPOLLHUP != 0, how == SHUT_RD);
+    }
+}
+
 #[test]
 fn failed_pipe_read_preserves_bytes_and_close_range_can_defer_close() {
     let alloc = heap();
@@ -569,6 +1052,16 @@ fn zero_trust_virtual_sockets_emit_typed_net_effects_and_hermetic_refuses() {
     let buf = net_guest.regs.x[0];
     let _ = net_guest.syscall(SYS_BRK, [buf + 4096, 0, 0, 0, 0, 0]);
 
+    // Neither failed installation nor live local sockets spend proxy IDs.
+    use crate::linux_abi::{AF_UNIX, EFAULT, SOCK_STREAM, SYS_SOCKETPAIR};
+    let pair = |at| [u64::from(AF_UNIX), u64::from(SOCK_STREAM), 0, at, 0, 0];
+    let _ = net_guest.syscall(SYS_SOCKETPAIR, pair(0));
+    assert_eq!(net_guest.ret_i64(), -i64::from(EFAULT));
+    let _ = net_guest.syscall(SYS_SOCKETPAIR, pair(buf));
+    assert_eq!(net_guest.ret_i64(), 0);
+    let space = net_guest.sentry.active_address_space().expect("space");
+    assert_eq!(space.read_u32(buf).expect("left"), 3);
+    assert_eq!(space.read_u32(buf + 4).expect("right"), 4);
     let eff = net_guest.syscall(SYS_SOCKET, [2, 1, 6, 0, 0, 0]);
     assert!(matches!(eff, SentryEffect::Net { tid: 1000, op: NetOp::Socket { sock_id: SocketId(1), domain: 2, sock_type: 1, protocol: 6 } }));
     let _ = net_guest.complete_net(1000, NetReply::Ok);
@@ -597,6 +1090,28 @@ fn zero_trust_virtual_sockets_emit_typed_net_effects_and_hermetic_refuses() {
     let mut resp = [0u8; 15];
     net_guest.sentry.active_address_space().expect("sp").read_bytes(buf + 128, &mut resp).expect("resp");
     assert_eq!(&resp, b"HTTP/1.1 200 OK");
+
+    // Hold the pair open while filling every external slot. Only the final
+    // alias close releases a slot, and a rejected request returns it too.
+    let _ = net_guest.syscall(crate::linux_abi::SYS_DUP, [sfd, 0, 0, 0, 0, 0]);
+    let alias = u64::try_from(net_guest.ret_i64()).expect("alias");
+    let socket = [2, 1, 6, 0, 0, 0];
+    for _ in 1..crate::linux_vm::MAX_SOCKETS {
+        let request = net_guest.syscall(SYS_SOCKET, socket);
+        assert!(matches!(request, SentryEffect::Net { op: NetOp::Socket { .. }, .. }));
+        let _ = net_guest.complete_net(1000, NetReply::Ok);
+        assert!(net_guest.ret_i64() >= 0);
+    }
+    let _ = net_guest.syscall(SYS_CLOSE, [sfd, 0, 0, 0, 0, 0]);
+    let _ = net_guest.syscall(SYS_SOCKET, socket);
+    assert_eq!(net_guest.ret_i64(), -i64::from(crate::linux_abi::EMFILE));
+    let _ = net_guest.syscall(SYS_CLOSE, [alias, 0, 0, 0, 0, 0]);
+    for reply in [NetReply::Errno(EPERM), NetReply::Ok] {
+        let request = net_guest.syscall(SYS_SOCKET, socket);
+        assert!(matches!(request, SentryEffect::Net { op: NetOp::Socket { .. }, .. }));
+        let _ = net_guest.complete_net(1000, reply);
+    }
+    assert_eq!(net_guest.regs.x[0], sfd);
 }
 
 #[test]

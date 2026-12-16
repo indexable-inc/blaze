@@ -1,0 +1,40 @@
+{
+  "crate": "blaze-fact-shim",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3966,
+  "fixed": [
+    {
+      "pr": 3920,
+      "lane": "H39",
+      "severity": "P0",
+      "summary": "Harden digest length framing, FIFO cleanup, non-blocking regular-file checks, EINTR-safe atomic record I/O, and receipt verification",
+      "mechanism": "Enforced checked digest length framing, explicit FIFO cleanup, non-blocking regular-file verification, EINTR-safe reads and atomic record writes, strict UTF-8 and receipt digest checks, and exhaustive enum matches.",
+      "files": [
+        "crates/blaze-fact-shim/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 3966,
+      "lane": "H86",
+      "severity": "P1",
+      "summary": "Support canonical pinned --target --print=cfg probes matching blaze-proc-macro/src/script.rs regardless of RPC availability",
+      "mechanism": "Added src/print_cfg.rs answering --print=cfg and --print cfg for host and explicit --target triples from compiled-in RUSTC_ANSWERS and OWN_TARGET_ANSWERS tables with consistent host/probe/target/CARGO_CFG_* validation, canonical RUSTC_PROBE_PREFIX receipts, and explicit exit-127 refusals for unsupported flags or invalid targets.",
+      "files": [
+        "crates/blaze-fact-shim/src/lib.rs",
+        "crates/blaze-fact-shim/src/print_cfg.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Standalone build-script rustc/env fact-shim binary over blaze-build-script; clean after H39 (#3920) and H86 (#3966)."
+  },
+  "conclusions": [
+    "FIFO lifecycle, atomic record writes, receipt verification, and regular-file checks were hardened in H39 (#3920).",
+    "--target --print=cfg probes are answered canonically from pinned tables matching blaze-proc-macro/src/script.rs (#3881) in H86 (#3966).",
+    "Zero open P0/P1 issues remain after Wave-2 and cross-crate seam audit (#3966)."
+  ]
+}

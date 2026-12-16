@@ -1,0 +1,61 @@
+{
+  "crate": "blaze-vt",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3966,
+  "fixed": [
+    {
+      "pr": 3920,
+      "lane": "H39",
+      "severity": "P0",
+      "summary": "Harden atomic snapshot restore, page/screen reflow and wide-char/grapheme bounds, terminal/OSC/parser/UTF-8 limits, Kitty graphics caps, and input encoding",
+      "mechanism": "Made snapshot restore atomic with strict replay validation and prompt-redraw/saved-wrap round-trip fidelity; hardened page/screen reflow, wide-char, grapheme, pin, and style-ref invariants; tightened terminal resize, alt-screen, reply, OSC, parser, UTF-8, and tmux bounds; added Kitty image/storage/exec/APC/command/unicode/glyph overflow and allocation caps; and hardened keyboard/mouse/paste encoding.",
+      "files": [
+        "crates/blaze-vt/src/color.rs",
+        "crates/blaze-vt/src/dcs/tmux.rs",
+        "crates/blaze-vt/src/input/function_keys.rs",
+        "crates/blaze-vt/src/input/key.rs",
+        "crates/blaze-vt/src/input/key_tests.rs",
+        "crates/blaze-vt/src/input/kitty_keys.rs",
+        "crates/blaze-vt/src/input/mouse.rs",
+        "crates/blaze-vt/src/input/paste.rs",
+        "crates/blaze-vt/src/kitty/apc.rs",
+        "crates/blaze-vt/src/kitty/command.rs",
+        "crates/blaze-vt/src/kitty/exec.rs",
+        "crates/blaze-vt/src/kitty/glyph/glossary.rs",
+        "crates/blaze-vt/src/kitty/glyph/glyf.rs",
+        "crates/blaze-vt/src/kitty/glyph/mod.rs",
+        "crates/blaze-vt/src/kitty/glyph/request.rs",
+        "crates/blaze-vt/src/kitty/image.rs",
+        "crates/blaze-vt/src/kitty/storage.rs",
+        "crates/blaze-vt/src/kitty/unicode.rs",
+        "crates/blaze-vt/src/osc.rs",
+        "crates/blaze-vt/src/page.rs",
+        "crates/blaze-vt/src/parser.rs",
+        "crates/blaze-vt/src/parser_tests.rs",
+        "crates/blaze-vt/src/reply.rs",
+        "crates/blaze-vt/src/screen.rs",
+        "crates/blaze-vt/src/screen_tests.rs",
+        "crates/blaze-vt/src/snapshot.rs",
+        "crates/blaze-vt/src/snapshot_tests.rs",
+        "crates/blaze-vt/src/terminal/dispatch.rs",
+        "crates/blaze-vt/src/terminal/mod.rs",
+        "crates/blaze-vt/src/terminal/ops.rs",
+        "crates/blaze-vt/src/terminal/osc.rs",
+        "crates/blaze-vt/src/terminal/print.rs",
+        "crates/blaze-vt/src/terminal_tests.rs",
+        "crates/blaze-vt/src/utf8.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Standalone sans-IO virtual terminal parser, screen, Kitty graphics, and snapshot engine; clean after H39 (#3920) and H86 (#3966) cross-crate seam audit."
+  },
+  "conclusions": [
+    "Atomic snapshot restore, reflow/grapheme/style invariants, parser/OSC/UTF-8 bounds, Kitty graphics allocation caps, and input encoders were hardened in H39 (#3920).",
+    "Cross-crate seam audit across launcher/launch/spawn/record/replay/vt confirmed zero framing, version, or serialization mismatches (#3966)."
+  ]
+}

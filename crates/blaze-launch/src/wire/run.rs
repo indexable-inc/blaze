@@ -40,6 +40,175 @@ use crate::{Slot, Thread, Tier, Txn};
 /// updates (wire/hot_patch.rs).
 pub const RUN_SCHEMA: u32 = 7;
 
+/// Prefix the harness's `BLAZE_LAUNCH_UNWOUND_FILE` path or `fd:N` with this to request
+/// one completion per test. The guest must use the single-argument `blaze_test_entry!`
+/// wrapper to signal a normal return. Unprefixed targets receive only the unwind marker.
+/// This channel is independent of the control socket and its [`RUN_SCHEMA`].
+pub const COMPLETION_PREFIX: &str = "completion-v1:";
+
+/// Byte budget for one panic message, excluding the marker and transport headers.
+pub const PANIC_PAYLOAD_MAX: usize = 4096;
+const COMPLETION_MAGIC: &[u8; 3] = b"BT\x01";
+const MARKER_HEADER: usize = COMPLETION_MAGIC.len() + 1 + 2;
+/// Maximum socket frame including the four-byte big-endian length.
+pub const COMPLETION_FRAME_MAX: usize = 4 + MARKER_HEADER + PANIC_PAYLOAD_MAX;
+const _: () = assert!(COMPLETION_FRAME_MAX <= u16::MAX as usize);
+
+/// A panic's UTF-8 message, possibly shortened at a character boundary. A missing
+/// substring in a truncated message cannot disprove an expected panic message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PanicPayload<'a> {
+    message: &'a str,
+    truncated: bool,
+}
+
+impl<'a> PanicPayload<'a> {
+    pub fn new(message: &'a str) -> Self {
+        let mut end = message.len().min(PANIC_PAYLOAD_MAX);
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        Self { message: &message[..end], truncated: end < message.len() }
+    }
+
+    /// Extract text in the runtime that owns the panic. Never reinterpret a foreign
+    /// exception or substitute diagnostic output for a non-string panic.
+    pub fn from_any(value: &'a (dyn core::any::Any + Send)) -> Option<Self> {
+        Self::text(value).map(Self::new)
+    }
+
+    /// Borrow the original text so the receiving launcher can apply the byte limit
+    /// once and distinguish a complete message from a truncated one.
+    pub fn text(value: &'a (dyn core::any::Any + Send)) -> Option<&'a str> {
+        if let Some(text) = value.downcast_ref::<&str>() {
+            return Some(*text);
+        }
+        value.downcast_ref::<alloc::string::String>().map(|text| text.as_str())
+    }
+
+    pub fn message(self) -> &'a str {
+        self.message
+    }
+
+    pub fn truncated(self) -> bool {
+        self.truncated
+    }
+}
+
+/// Use `blaze_test_entry!(|| test())` as the entire body of the guest's unit entry.
+/// Put all test work and drops inside the closure. On return the wrapper reports
+/// success before the runtime runs C exit handlers with its JIT thread still alive.
+/// Use only with a [`COMPLETION_PREFIX`] launcher that binds both callbacks.
+/// The guest owns its panic runtime. Catching here preserves string payloads without
+/// decoding a foreign exception in the host or reporting panics caught by the test.
+/// The launcher commits a panic marker only after the original unwind escapes the entry.
+/// The two-argument form only reports panics to the supplied synchronous reporter.
+#[macro_export]
+macro_rules! blaze_test_entry {
+    ($entry:expr) => {{
+        let () = $crate::blaze_test_entry!($entry, |text: &str| {
+            unsafe extern "C" {
+                fn __blaze_test_panic_v1(ptr: *const u8, len: usize);
+            }
+            // SAFETY: the launcher copies a bounded prefix synchronously. The guest
+            // owns the string and keeps it live and immutable throughout this call.
+            unsafe { __blaze_test_panic_v1(text.as_ptr(), text.len()) }
+        });
+        unsafe extern "C" {
+            fn __blaze_test_return_v1();
+        }
+        // SAFETY: the completion launcher binds this no-argument callback for
+        // the lifetime of the entry. Only the returning path can reach it.
+        unsafe { __blaze_test_return_v1() }
+    }};
+    ($entry:expr, $report:expr) => {{
+        match ::std::panic::catch_unwind($entry) {
+            ::core::result::Result::Ok(value) => value,
+            ::core::result::Result::Err(payload) => {
+                if let ::core::option::Option::Some(text) = $crate::wire::run::PanicPayload::text(payload.as_ref()) {
+                    ($report)(text);
+                }
+                ::std::panic::resume_unwind(payload)
+            }
+        }
+    }};
+}
+
+/// Only a returned entry can produce `NormalReturn`. In completion mode an exit
+/// status of zero without a marker is never evidence that the test returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TestCompletion<'a> {
+    NormalReturn,
+    /// No text is available for a legacy unwind or non-string payload.
+    Panicked(Option<PanicPayload<'a>>),
+}
+
+impl<'a> TestCompletion<'a> {
+    /// Encode one socket frame. A file carries only the marker (`frame[4..]`).
+    /// The marker has its own u16 BE text length so a partial file cannot decode
+    /// as a shorter panic. Tags 0, 1 and 2 mean return, full text and cut text.
+    pub fn encode(self, out: &mut [u8; COMPLETION_FRAME_MAX]) -> &[u8] {
+        let (tag, bytes) = match self {
+            Self::Panicked(None) => {
+                out[..5].copy_from_slice(&[0, 0, 0, 1, b'1']);
+                return &out[..5];
+            }
+            Self::NormalReturn => (0, &[][..]),
+            Self::Panicked(Some(payload)) => (if payload.truncated { 2 } else { 1 }, payload.message.as_bytes()),
+        };
+        // Both lengths fit by PanicPayload's private constructor and the fixed budget.
+        let len = MARKER_HEADER + bytes.len();
+        out[..4].copy_from_slice(&(len as u32).to_be_bytes());
+        out[4..7].copy_from_slice(COMPLETION_MAGIC);
+        out[7] = tag;
+        out[8..10].copy_from_slice(&(bytes.len() as u16).to_be_bytes());
+        out[10..4 + len].copy_from_slice(bytes);
+        &out[..4 + len]
+    }
+
+    /// Require exactly one complete frame. Callers should bound the receive buffer
+    /// by [`COMPLETION_FRAME_MAX`] before reading the body.
+    pub fn decode_frame(frame: &'a [u8]) -> Result<Self, WireError> {
+        let (marker, used) = super::split(frame)?.ok_or(WireError::Short { at: frame.len() })?;
+        if used != frame.len() {
+            return Err(WireError::Left { at: used });
+        }
+        Self::decode_marker(marker)
+    }
+
+    /// Read an entire marker file, or the body of a socket frame.
+    pub fn decode_marker(marker: &'a [u8]) -> Result<Self, WireError> {
+        if marker == b"1" {
+            return Ok(Self::Panicked(None));
+        }
+        let (head, bytes) = marker.split_first_chunk::<MARKER_HEADER>()
+            .ok_or(WireError::Short { at: marker.len() })?;
+        if !head.starts_with(COMPLETION_MAGIC) {
+            return Err(WireError::Type { at: 0, want: "a v1 test completion marker" });
+        }
+        let len = usize::from(u16::from_be_bytes([head[4], head[5]]));
+        if len > PANIC_PAYLOAD_MAX {
+            return Err(WireError::Range { at: 4, what: "panic message exceeds its byte budget" });
+        }
+        if bytes.len() < len {
+            return Err(WireError::Short { at: marker.len() });
+        }
+        if bytes.len() > len {
+            return Err(WireError::Left { at: MARKER_HEADER + len });
+        }
+        let truncated = match head[3] {
+            0 if len == 0 => return Ok(Self::NormalReturn),
+            1 => false,
+            // A UTF-8 scalar occupies at most four bytes.
+            2 if len >= PANIC_PAYLOAD_MAX - 3 => true,
+            _ => return Err(WireError::Variant { at: 3 }),
+        };
+        let message = core::str::from_utf8(bytes)
+            .map_err(|why| WireError::Utf8 { at: MARKER_HEADER + why.valid_up_to() })?;
+        Ok(Self::Panicked(Some(PanicPayload { message, truncated })))
+    }
+}
+
 pub use super::bytes::{BYTES_HELD_MOST, BYTES_PART_MOST, BYTES_RECORD_MOST};
 pub use super::hot_patch::{
     FnSigHash, HOT_PATCH_SCHEMA, HotPatchRefuse, HotPatchUp, MAX_HOT_BLOB_BYTES, MAX_PATCH_BINDS,

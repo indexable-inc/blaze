@@ -1259,6 +1259,10 @@ pub enum StdioKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EpollInterest {
     pub fd: i32,
+    pub desc_id: FileDescId,
+    pub delivered: u32,
+    pub read_epoch: u64,
+    pub write_epoch: u64,
     pub events: u32,
     pub data: u64,
     pub edge_triggered: bool,
@@ -1313,6 +1317,10 @@ pub struct OpenFileDesc<'a> {
     pub kind: OpenFileKind<'a>,
     pub flags: u32,
     pub refcount: u32,
+    // Falling edges survive a drain and refill between epoll waits. Duplicates
+    // share the epochs, but each registration observes them independently.
+    pub read_epoch: u64,
+    pub write_epoch: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

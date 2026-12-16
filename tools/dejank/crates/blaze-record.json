@@ -1,0 +1,31 @@
+{
+  "crate": "blaze-record",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3966,
+  "fixed": [
+    {
+      "pr": 3920,
+      "lane": "H39",
+      "severity": "P0",
+      "summary": "Reject malformed/wrong-base read-lists, eliminate silent u32 length/count truncation and premature iterator termination, and preserve lookup tally accuracy",
+      "mechanism": "Validated read-list base and framing before writes and probes, replaced silent u32 length/count casts with checked conversions, prevented premature iterator termination on boundaries, and kept lookup tallies exact.",
+      "files": [
+        "crates/blaze-record/src/chain.rs",
+        "crates/blaze-record/src/lib.rs",
+        "crates/blaze-record/src/list.rs",
+        "crates/blaze-record/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Focused immutable record/read-list storage crate; clean after H39 (#3920) and H86 (#3966) cross-crate seam audit."
+  },
+  "conclusions": [
+    "Read-list base validation, checked lengths/counts, iterator completeness, and lookup tallies were hardened in H39 (#3920).",
+    "Cross-crate seam audit across launcher/launch/spawn/record/replay/vt confirmed zero framing, version, or serialization mismatches (#3966)."
+  ]
+}
