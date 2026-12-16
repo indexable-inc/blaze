@@ -666,11 +666,18 @@ fn write_stderr(mut bytes: &[u8]) {
 
 // ---- FD 4 pipe transport (matches `blaze-launcher/src/comptime.rs`) ------------------------
 
-/// Both transports consume a prefix at a time. Compact only after consuming at
-/// least half the buffer so each copied byte is charged to a consumed byte.
+/// The protocol has one outstanding request. Only an incomplete frame may
+/// wait for another read. Bytes after the reply cannot belong to a later call.
+fn reply_body(bytes: &[u8]) -> Result<Option<&[u8]>, TransportError> {
+    match split_frame(bytes, WireLimits::SHIPPED) {
+        Ok(None) => Ok(None),
+        Ok(Some((body, took))) if took == bytes.len() => Ok(Some(body)),
+        Ok(Some(_)) | Err(_) => Err(TransportError::Frame),
+    }
+}
+
 struct Pending {
     bytes: LinearGuard<Vec<u8>, fn(Vec<u8>)>,
-    start: usize,
 }
 
 fn release_bytes(bytes: Vec<u8>) {
@@ -679,21 +686,18 @@ fn release_bytes(bytes: Vec<u8>) {
 
 impl Pending {
     fn new() -> Self {
-        Self { bytes: LinearGuard::new(Vec::new(), release_bytes as fn(_)), start: 0 }
+        Self { bytes: LinearGuard::new(Vec::new(), release_bytes as fn(_)) }
     }
 
     fn append(&mut self, bytes: &[u8]) using alloc: Alloc<'_> {
         self.bytes.extend_from_slice(bytes);
     }
 
-    fn consume(&mut self, took: usize) {
-        self.start += took;
-        let remaining = self.bytes.len() - self.start;
-        if remaining <= self.start {
-            self.bytes.copy_within(self.start.., 0);
-            self.bytes.truncate(remaining);
-            self.start = 0;
-        }
+    fn take_reply(&mut self, into: &mut Vec<u8>) -> Result<Option<()>, TransportError> using alloc: Alloc<'_> {
+        let Some(body) = reply_body(&self.bytes)? else { return Ok(None) };
+        into.extend_from_slice(body);
+        self.bytes.clear();
+        Ok(Some(()))
     }
 }
 
@@ -705,6 +709,23 @@ pub(crate) struct Pipe {
 
 impl Transport for Pipe {
     fn send(&mut self, frame: &[u8]) -> Result<(), TransportError> {
+        // A short read or an exact CHUNK boundary can leave an unsolicited
+        // reply in the kernel. Until we send, even one readable byte is invalid.
+        // Bytes arriving after this check need request IDs to disambiguate.
+        loop {
+            match raw_os::poll_in(self.fd, 0) {
+                Ok(0) => break,
+                Err(EINTR) => {}
+                Err(errno) => return Err(TransportError::Io { errno }),
+                // A hangup also wakes poll. Distinguish it from queued data.
+                Ok(_) => match raw_os::read(self.fd, &mut self.chunk[..1]) {
+                    Ok(0) => return Err(TransportError::Closed),
+                    Ok(_) => return Err(TransportError::Frame),
+                    Err(EINTR) => {}
+                    Err(errno) => return Err(TransportError::Io { errno }),
+                },
+            }
+        }
         let mut left = frame;
         while !left.is_empty() {
             match raw_os::write(self.fd, left) {
@@ -721,14 +742,8 @@ impl Transport for Pipe {
         into.clear();
         let deadline = raw_os::mono_ns().map_err(|errno| TransportError::Io { errno })?.saturating_add(ANSWER_WITHIN_NS);
         loop {
-            match split_frame(&self.pending.bytes[self.pending.start..], WireLimits::SHIPPED) {
-                Err(_) => return Err(TransportError::Frame),
-                Ok(Some((body, took))) => {
-                    into.extend_from_slice(body);
-                    self.pending.consume(took);
-                    return Ok(());
-                }
-                Ok(None) => {}
+            if let Some(()) = self.pending.take_reply(into)? {
+                return Ok(());
             }
             let now = raw_os::mono_ns().map_err(|errno| TransportError::Io { errno })?;
             let Some(left) = deadline.checked_sub(now).filter(|&l| l > 0) else {
@@ -740,6 +755,7 @@ impl Transport for Pipe {
                 Err(errno) => return Err(TransportError::Io { errno }),
             }
             match raw_os::read(self.fd, &mut self.chunk) {
+                Ok(0) if !self.pending.bytes.is_empty() => return Err(TransportError::Frame),
                 Ok(0) => return Err(TransportError::Closed),
                 Ok(got) => with alloc = layer_alloc() { self.pending.append(&self.chunk[..got]); },
                 Err(EINTR) => {}
@@ -813,14 +829,9 @@ impl InprocTransport {
         }
         // SAFETY: the frame cap fits isize and the callback keeps this allocation live.
         let reply = unsafe { core::slice::from_raw_parts(ptr, len) };
-        // A callback answers exactly one request. Never carry trailing bytes into another call.
-        match split_frame(reply, WireLimits::SHIPPED) {
-            Ok(Some((_, took))) if took == len => {
-                with alloc = layer_alloc() { self.pending.append(reply); }
-                Ok(())
-            }
-            Ok(Some(_)) | Ok(None) | Err(_) => Err(TransportError::Frame),
-        }
+        reply_body(reply)?.ok_or(TransportError::Frame)?;
+        with alloc = layer_alloc() { self.pending.append(reply); }
+        Ok(())
     }
 }
 
@@ -844,19 +855,7 @@ impl Transport for InprocTransport {
 
     fn receive(&mut self, into: &mut Vec<u8>) -> Result<(), TransportError> using alloc: Alloc<'_> {
         into.clear();
-        match split_frame(&self.pending.bytes[self.pending.start..], WireLimits::SHIPPED) {
-            Err(_) => {
-                self.pending.bytes.clear();
-                self.pending.start = 0;
-                Err(TransportError::Frame)
-            }
-            Ok(Some((body, took))) => {
-                into.extend_from_slice(body);
-                self.pending.consume(took);
-                Ok(())
-            }
-            Ok(None) => Err(TransportError::Closed),
-        }
+        self.pending.take_reply(into)?.ok_or(TransportError::Closed)
     }
 
     fn now(&mut self) -> Nanos {
@@ -1422,6 +1421,66 @@ mod tests {
         let _: unsafe extern "C" fn(*const c_char, c_int, ...) -> c_int = open;
         let _: unsafe extern "C" fn(c_int, *const c_char, c_int, ...) -> c_int = openat;
         let _: unsafe extern "C" fn(c_int, u64, ...) -> c_int = ioctl;
+    }
+
+    #[test]
+    fn pipe_rejects_queued_bytes_and_distinguishes_truncated_eof() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let reply = [0, 0, 0, 2, 7, 8, 0];
+        for end in 0..=reply.len() {
+            let (local, mut host) = UnixStream::pair().unwrap();
+            let chunk = with alloc = layer_alloc() { Vec::from_elem(0, 6) };
+            let mut pipe = Pipe {
+                fd: local.as_raw_fd(),
+                pending: Pending::new(),
+                chunk: LinearGuard::new(chunk, release_bytes as fn(_)),
+            };
+            let mut out = LinearGuard::new(Vec::new(), release_bytes as fn(_));
+            pipe.send(&reply[..6]).unwrap();
+            let mut request = [0; 6];
+            std::io::Read::read_exact(&mut host, &mut request).unwrap();
+            assert_eq!(&request[..], &reply[..6]);
+            host.write_all(&reply[..end]).unwrap();
+            host.shutdown(std::net::Shutdown::Write).unwrap();
+            let result = with alloc = layer_alloc() { pipe.receive(&mut out) };
+            if end < 6 {
+                let err = if end == 0 { TransportError::Closed } else { TransportError::Frame };
+                assert_eq!(result, Err(err));
+            } else {
+                assert_eq!(result, Ok(()));
+                assert_eq!(&out[..], &[7, 8]);
+                let err = if end == 6 { TransportError::Closed } else { TransportError::Frame };
+                assert_eq!(pipe.send(&reply[..6]), Err(err));
+            }
+        }
+    }
+
+    #[test]
+    fn pipe_accepts_fragments_but_never_queues_a_second_reply() {
+        let bytes = [0, 0, 0, 2, 7, 8, 0, 0, 0, 1, 9];
+        let mut pending = Pending::new();
+        let mut out = LinearGuard::new(Vec::new(), release_bytes as fn(_));
+        with alloc = layer_alloc() {
+            for byte in &bytes[..5] {
+                pending.append(core::slice::from_ref(byte));
+                assert_eq!(pending.take_reply(&mut out), Ok(None));
+                assert!(out.is_empty());
+            }
+            pending.append(&bytes[5..6]);
+            assert_eq!(pending.take_reply(&mut out), Ok(Some(())));
+            assert_eq!(&out[..], &[7, 8]);
+            assert!(pending.bytes.is_empty());
+            out.clear();
+            for end in 7..=bytes.len() {
+                let mut extra = Pending::new();
+                extra.append(&bytes[..end]);
+                assert_eq!(extra.take_reply(&mut out), Err(TransportError::Frame));
+                assert!(out.is_empty());
+            }
+        }
     }
 
     #[test]

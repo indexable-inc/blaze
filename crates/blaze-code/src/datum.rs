@@ -42,8 +42,8 @@ pub const DATUM_MAGIC: [u8; 8] = *b"bzdata02";
 /// A [`Word`]'s target meaning this datum's own byte `addend`.
 pub const OWN_DATUM: u32 = u32::MAX;
 
-/// The largest alignment a datum asks, as log2: a 4 KiB page (blaze-build data.rs `MOST_ALIGN`).
-pub const MOST_ALIGN: u8 = 12;
+/// Datums share the log2 alignment limit of code and relro parts.
+pub const MOST_ALIGN: u8 = crate::record::MOST_PART_ALIGN;
 
 /// The bytes before the sections: magic, place, align, six zero, length, four counts.
 const HEAD: usize = 40;
@@ -723,6 +723,16 @@ pub fn fill(datum: &DatumView<'_>, symbol: Symbol, at: u64, words: &mut dyn Word
 #[cfg(test)]
 mod count_tests {
     use super::*;
+
+    #[test]
+    fn datum_alignment_stops_at_one_page() {
+        let mut bytes = [0u8; HEAD];
+        bytes[..8].copy_from_slice(&DATUM_MAGIC);
+        bytes[9] = 12;
+        assert_eq!(DatumView::read(&bytes).map(|view| view.align()), Ok(4096));
+        bytes[9] = 13;
+        assert_eq!(DatumView::read(&bytes).err(), Some(DatumError::Align { align: 13 }));
+    }
 
     #[test]
     #[should_panic(expected = "reserved for OWN_DATUM")]

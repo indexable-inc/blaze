@@ -1290,6 +1290,40 @@ fn path_capacity(os: Os) -> usize {
     }
 }
 
+/// A non-null destination must be a writable PATH_MAX buffer disjoint from `path`.
+/// With a null destination the caller owns the result and releases it with C `free`.
+unsafe fn realpath_output(os: Os, path: &[u8], resolved: *mut c_char) -> Result<*mut c_char, Errno> {
+    let capacity = path_capacity(os);
+    if path.len() >= capacity {
+        return Err(Errno::NameTooLong);
+    }
+    let out = if resolved.is_null() {
+        // Both malloc and free are How::Own. The layer allocator cannot transfer
+        // a buffer to the C caller because it need not be compatible with free.
+        unsafe extern "C" {
+            fn malloc(size: usize) -> *mut c_void;
+        }
+        // SAFETY: the PATH_MAX bound leaves room for the terminator.
+        let ptr = unsafe { malloc(path.len() + 1) }.cast::<c_char>();
+        if ptr.is_null() {
+            return Err(Errno::NoMem);
+        }
+        ptr
+    } else {
+        if !valid_range(resolved, capacity) {
+            return Err(Errno::Inval);
+        }
+        resolved
+    };
+    // SAFETY: either a fresh allocation or the caller's disjoint buffer, both
+    // writable for the path and its trailing NUL.
+    unsafe {
+        core::ptr::copy_nonoverlapping(path.as_ptr(), out.cast::<u8>(), path.len());
+        *out.add(path.len()) = 0;
+    }
+    Ok(out)
+}
+
 unsafe extern "C" fn c_realpath(path: *const c_char, resolved: *mut c_char) -> *mut c_char {
     if path.is_null() {
         return c(|layer| {
@@ -1304,25 +1338,51 @@ unsafe extern "C" fn c_realpath(path: *const c_char, resolved: *mut c_char) -> *
             layer.transport.get().fault(ChildFault::WrongAnswer { want: "Scratch" })
         }
         Ok(Ret::Scratch) => {
-            let got = layer.sys.scratch();
-            // A NULL `resolved` asks the C library to allocate: refused here, as the layer
-            // allocates nothing the code must free (std passes NULL only on old systems).
-            if !valid_range(resolved, path_capacity(os(layer))) || got.len() >= path_capacity(os(layer)) {
-                set_errno(layer, Errno::NameTooLong);
-                return core::ptr::null_mut();
+            // SAFETY: realpath accepts NULL or a caller buffer separate from Sys scratch.
+            match unsafe { realpath_output(os(layer), layer.sys.scratch(), resolved) } {
+                Ok(ptr) => ptr,
+                Err(errno) => {
+                    set_errno(layer, errno);
+                    core::ptr::null_mut()
+                }
             }
-            // SAFETY: a PATH_MAX buffer, as realpath's contract says.
-            unsafe {
-                core::ptr::copy_nonoverlapping(got.as_ptr(), resolved.cast::<u8>(), got.len());
-                *resolved.add(got.len()) = 0;
-            }
-            resolved
         }
         Err(errno) => {
             set_errno(layer, errno);
             core::ptr::null_mut()
         }
     })
+}
+
+#[cfg(test)]
+#[test]
+fn realpath_returns_c_owned_or_caller_storage() {
+    unsafe extern "C" {
+        fn free(ptr: *mut c_void);
+    }
+    for os in [Os::Mac, Os::Linux] {
+        let mut path = *b"/pkg/file";
+        // SAFETY: NULL requests fresh C storage.
+        let owned = unsafe { realpath_output(os, &path, core::ptr::null_mut()) }.unwrap();
+        path.fill(b'x');
+        // SAFETY: the returned NUL-terminated allocation remains ours until free.
+        unsafe {
+            assert_eq!(CStr::from_ptr(owned).to_bytes(), b"/pkg/file");
+            free(owned.cast());
+        }
+
+        let mut buf = [1 as c_char; 4096];
+        let capacity = path_capacity(os);
+        let full = [b'x'; 4096];
+        let ptr = buf.as_mut_ptr();
+        // SAFETY: buf holds PATH_MAX bytes for either system and is disjoint from full.
+        unsafe {
+            assert_eq!(realpath_output(os, &full[..capacity - 1], ptr), Ok(ptr));
+            assert_eq!(buf[capacity - 2], b'x' as c_char);
+            assert_eq!(buf[capacity - 1], 0);
+            assert_eq!(realpath_output(os, &full[..capacity], ptr), Err(Errno::NameTooLong));
+        }
+    }
 }
 
 /// A `DIR *` is the descriptor plus one: never dereferenced by a caller (it is opaque).
@@ -1377,24 +1437,31 @@ unsafe extern "C" fn rewinddir(dir: *mut c_void) {
     })
 }
 
+// readdir_r callers may provide only NAME_MAX + 1 bytes after the header
+// on both systems, even though Darwin's full d_name field has 1024 bytes.
+const READDIR_R_NAME_BYTES: usize = 255 + 1;
+
 /// Lays `entry` out as this system's `struct dirent` at `to` (macOS: 1048 bytes, the name at
 /// 21; Linux `dirent64`: 280 bytes, the name at 19); `d_type` is `DT_UNKNOWN`.
-/// SAFETY: the caller supplies space for the header and NAME_MAX + 1 bytes.
-unsafe fn write_dirent(os: Os, to: *mut u8, entry: DirEnt<'_>) -> Result<(), Errno> {
+/// SAFETY: the caller supplies space for the header and `name_bytes` bytes including NUL.
+unsafe fn write_dirent(os: Os, to: *mut u8, name_bytes: usize, entry: DirEnt<'_>) -> Result<(), Errno> {
     let name = entry.name.strip_suffix(&[0]).ok_or(Errno::Io)?;
-    let (offset, cap, size): (usize, usize, usize) = match os {
-        Os::Mac => (21, 1023, 1048),
-        Os::Linux => (19, 255, 280),
+    let (offset, field_bytes): (usize, usize) = match os {
+        Os::Mac => (21, 1024),
+        Os::Linux => (19, 256),
     };
-    if name.len() > cap {
+    if entry.name.len() > field_bytes {
         return Err(Errno::NameTooLong);
+    }
+    if entry.name.len() > name_bytes {
+        return Err(Errno::Range);
     }
     if name.is_empty() || name.contains(&0) {
         return Err(Errno::Io);
     }
     let next = entry.at.checked_add(1).ok_or(Errno::FBig)?;
     let used = offset + entry.name.len();
-    if !valid_range(to.cast::<u64>(), size / 8) {
+    if !to.cast::<u64>().is_aligned() || !valid_range(to, used) {
         return Err(Errno::Inval);
     }
     // SAFETY: the name limit proves the header and terminator fit. readdir_r may
@@ -1434,7 +1501,7 @@ unsafe extern "C" fn c_readdir(dir: *mut c_void) -> *mut c_void {
                     entry_buffer(&mut layer.buffers.0.dirents, fd.0 as usize)
                 };
                 // SAFETY: entry_buffer holds 1048 aligned bytes for this descriptor.
-                unsafe { write_dirent(os, to, entry) }.map(|()| to.cast())
+                unsafe { write_dirent(os, to, 1024, entry) }.map(|()| to.cast())
             }
             Ok(None) => return core::ptr::null_mut(),
             Err(errno) => Err(errno),
@@ -1458,8 +1525,8 @@ unsafe extern "C" fn readdir_r(dir: *mut c_void, entry: *mut c_void, result: *mu
         unsafe { result.write(core::ptr::null_mut()) };
         match layer.sys.readdir(dir_fd(dir)) {
             Ok(Some(found)) => {
-                // SAFETY: readdir_r supplies storage for one entry.
-                if let Err(errno) = unsafe { write_dirent(os, entry.cast(), found) } {
+                // SAFETY: readdir_r supplies the header and NAME_MAX + 1 bytes.
+                if let Err(errno) = unsafe { write_dirent(os, entry.cast(), READDIR_R_NAME_BYTES, found) } {
                     return errno.code(os);
                 }
                 // SAFETY: as above.
@@ -1507,16 +1574,36 @@ mod layout_tests {
         let to = data.as_mut_ptr().cast::<u8>();
         // SAFETY: data holds the larger platform's struct dirent and a sentinel.
         unsafe {
-            assert_eq!(write_dirent(Os::Linux, to, entry), Err(Errno::NameTooLong));
-            assert_eq!(write_dirent(Os::Mac, to, entry), Ok(()));
+            assert_eq!(write_dirent(Os::Linux, to, 1024, entry), Err(Errno::NameTooLong));
+            assert_eq!(write_dirent(Os::Mac, to, 1024, entry), Ok(()));
             assert_eq!(to.add(18).cast::<u16>().read(), 256);
             assert_eq!(to.add(21 + 256).read(), 0);
-            assert_eq!(write_dirent(Os::Linux, to, DirEnt { name: b"abc\0", ..entry }), Ok(()));
+            assert_eq!(write_dirent(Os::Linux, to, 1024, DirEnt { name: b"abc\0", ..entry }), Ok(()));
             assert_eq!(to.add(19).read(), b'a');
             assert_eq!(to.add(22).read(), 0);
             assert_eq!(to.add(23).read(), b'a');
         }
         assert_eq!((data[0], data[1], data[131]), (23, 5, u64::MAX));
+    }
+
+    #[test]
+    fn readdir_r_respects_the_caller_name_limit() {
+        for (os, offset, errno) in [(Os::Mac, 21, Errno::Range), (Os::Linux, 19, Errno::NameTooLong)] {
+            let mut data = [u64::MAX; 35];
+            let mut name = [b'a'; 257];
+            name[256] = 0;
+            let entry = DirEnt { name: &name, ino: 23, at: 4 };
+            let to = data.as_mut_ptr().cast::<u8>();
+            // SAFETY: 280 aligned bytes cover either header, NAME_MAX + 1 and a sentinel.
+            unsafe {
+                assert_eq!(write_dirent(os, to, READDIR_R_NAME_BYTES, entry), Err(errno));
+                assert_eq!(data, [u64::MAX; 35]);
+                let fits = DirEnt { name: &name[1..], ..entry };
+                assert_eq!(write_dirent(os, to, READDIR_R_NAME_BYTES, fits), Ok(()));
+                assert_eq!(to.add(offset + 255).read(), 0);
+                assert_eq!(to.add(offset + 256).read(), 0xff);
+            }
+        }
     }
 
     #[test]
@@ -2014,26 +2101,63 @@ unsafe extern "C" fn clock_nanosleep(id: c_int, flags: c_int, req: *const Timesp
     })
 }
 
-/// SAFETY: a nonempty output must point to len writable bytes for the whole call.
-unsafe fn random_into(layer: &mut Layer, buf: *mut c_void, len: usize) -> Result<(), Errno> {
-    buffer_range(buf, len)?;
-    if len == 0 {
-        return Ok(());
+/// The wire limit applies to each reply. A single C buffer can span many replies.
+/// Errors include the initialized prefix so getrandom can return a short count.
+fn random_chunks(len: usize, most: u32, mut fill: impl FnMut(usize, u32) -> Result<(), Errno>) -> Result<(), (usize, Errno)> {
+    if most == 0 && len != 0 {
+        return Err((0, Errno::FBig));
     }
-    let len32 = u32::try_from(len).map_err(|_| Errno::Inval)?;
-    ask(layer, |sys| sys.random(len32))?;
-    let got = layer.sys.scratch();
-    if got.len() != len {
-        return Err(Errno::Io);
+    let mut offset = 0;
+    while offset < len {
+        let size = (len - offset).min(most as usize);
+        fill(offset, size as u32).map_err(|errno| (offset, errno))?;
+        offset += size;
     }
-    // SAFETY: `len` writable bytes.
-    unsafe { core::ptr::copy(got.as_ptr(), buf.cast::<u8>(), len) };
     Ok(())
+}
+
+/// SAFETY: a nonempty output must point to len writable bytes for the whole call.
+unsafe fn random_into(layer: &mut Layer, buf: *mut c_void, len: usize) -> Result<(), (usize, Errno)> {
+    buffer_range(buf, len).map_err(|errno| (0usize, errno))?;
+    random_chunks(len, layer.sys.most_random(), |offset, size| {
+        ask(layer, |sys| sys.random(size))?;
+        let got = layer.sys.scratch();
+        if got.len() != size as usize {
+            return Err(Errno::Io);
+        }
+        // SAFETY: offset + size <= len, and scratch contains exactly size bytes.
+        unsafe { core::ptr::copy(got.as_ptr(), buf.cast::<u8>().add(offset), got.len()) };
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn random_chunks_cover_the_buffer_and_stop_on_failure() {
+    let mut calls = [(0, 0); 3];
+    let mut count = 0;
+    let result = random_chunks(7, 3, |offset, size| {
+        calls[count] = (offset, size);
+        count += 1;
+        Ok(())
+    });
+    assert_eq!(result, Ok(()));
+    assert_eq!(calls, [(0, 3), (3, 3), (6, 1)]);
+    assert_eq!(random_chunks(0, 0, |_, _| panic!()), Ok(()));
+    assert_eq!(random_chunks(1, 0, |_, _| panic!()), Err((0, Errno::FBig)));
+    assert_eq!(random_chunks(7, 3, |offset, _| {
+        assert!(offset <= 3);
+        if offset == 3 { Err(Errno::Inval) } else { Ok(()) }
+    }), Err((3, Errno::Inval)));
 }
 
 unsafe extern "C" fn getentropy(buf: *mut c_void, len: usize) -> c_int {
     // SAFETY: getentropy supplies the output buffer.
-    c(|layer| int!(layer, if len > 256 { Err(Errno::Io) } else { unsafe { random_into(layer, buf, len) }.map(|()| 0) }))
+    c(|layer| int!(layer, if len > 256 {
+        Err(Errno::Io)
+    } else {
+        unsafe { random_into(layer, buf, len) }.map(|()| 0).map_err(|(_, errno)| errno)
+    }))
 }
 unsafe extern "C" fn getrandom(buf: *mut c_void, len: usize, flags: c_uint) -> isize {
     // Linux permits NONBLOCK (1), RANDOM (2) and INSECURE (4), but not
@@ -2042,7 +2166,11 @@ unsafe extern "C" fn getrandom(buf: *mut c_void, len: usize, flags: c_uint) -> i
         return c(|layer| long!(layer, Err(Errno::Inval)));
     }
     // SAFETY: getrandom supplies the output buffer.
-    c(|layer| long!(layer, unsafe { random_into(layer, buf, len) }.map(|()| len as i64)))
+    c(|layer| long!(layer, match unsafe { random_into(layer, buf, len) } {
+        Ok(()) => Ok(len as i64),
+        Err((0, errno)) => Err(errno),
+        Err((written, _)) => Ok(written as i64),
+    }))
 }
 unsafe extern "C" fn arc4random_buf(buf: *mut c_void, len: usize) {
     c(|layer| {
