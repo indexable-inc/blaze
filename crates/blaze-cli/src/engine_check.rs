@@ -904,10 +904,47 @@ pub(crate) fn warm_toolchain(
         let Edge { root, opts, mut shown, err, frame, lazy_sdk, unsafe_policy, .. } = edge;
         configure_warm_toolchain_shown(&mut shown);
         let mut check_opts = opts();
-        check_opts.fresh = fresh;
-        let checked = check_live(cx, fs, host, rng, Some(args), net, root, check_opts, unsafe_policy, &mut shown, phases, out, err, None, Some(&lazy_sdk), None, None, crate::store::StoreTeardown::Drop)?;
+        let toolchain = check_opts.toolchain;
+        let place = check_opts.place;
+        let opened = crate::store::open_for_command(
+            cx, fs, host, rng, place.home_root(), place.max_store_bytes, root, place.checkout, phases.clock(), err, heap,
+        )?;
+        phases.mark_cx(cx, "store open", frame);
+        // A certified probe only renews the toolchain lease. Even --fresh must
+        // repair a broken index before the save unions it with newly made keys.
+        let rebuild = match crate::sysroot_stream::prepare_warm_toolchain(&opened.lent, toolchain, target, cx, err, heap) {
+            Ok(rebuild) => rebuild,
+            Err(error) => {
+                drop(opened.lent);
+                opened.home.release_session_lease(cx);
+                return Err(error);
+            }
+        };
+        check_opts.fresh = fresh || rebuild;
+        let mut reused = Some(opened);
+        let checked = match check_live(
+            cx, fs, host, rng, Some(args), net, root, check_opts, unsafe_policy, &mut shown, phases, out, err,
+            None, Some(&lazy_sdk), None, Some(&mut reused), crate::store::StoreTeardown::Drop,
+        ) {
+            Ok(checked) => checked,
+            Err(error) => {
+                if let Some(opened) = reused {
+                    drop(opened.lent);
+                    opened.home.release_session_lease(cx);
+                }
+                return Err(error);
+            }
+        };
+        let opened = reused.ok_or(CliError::Text { what: "warm-toolchain check did not return its committed store" })?;
+        let verified = if checked.status == Status::OK {
+            crate::sysroot_stream::verify_warm_toolchain(&opened.lent, toolchain, target, heap)
+        } else {
+            Ok(())
+        };
+        crate::store::after_answer_printed(cx, opened.lent, &opened.home, false, phases.clock(), err)?;
+        verified?;
         crate::check_cancelled()?;
-        let tc_hex = blaze_toolchain::PINNED.hex();
+        let tc_hex = toolchain.hex();
         let line = format_warm_toolchain_line(
             &tc_hex.as_str()[..16],
             target.as_str(),

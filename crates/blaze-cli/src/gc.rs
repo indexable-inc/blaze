@@ -666,6 +666,7 @@ pub(crate) fn run_with_probe(
         }
         let mut retries = 0;
         let mut totals = Sliced::default();
+        let mut register_targets = true;
         // Open the store ONCE: on a compaction conflict (`slice.aborted`), `Plain` refreshes its
         // manifest in-place and maps only delta segments from the concurrent writer so all
         // existing segment `mmap`s and `ReachCache` survive across conflict retries.
@@ -689,6 +690,11 @@ pub(crate) fn run_with_probe(
         while summary.slices < GC_SLICES_MOST {
             crate::check_cancelled()?;
             refresh_sessions();
+            if register_targets {
+                crate::store::roots::register_toolchain_targets(&lent)
+                    .map_err(|why| CliError::Store(StoreFailure::Root(why)))?;
+                register_targets = false;
+            }
             let par = crate::store::CxPar::new(cx);
             let ran = if opts.background {
                 lent.compact_par(1, &par)
@@ -702,6 +708,7 @@ pub(crate) fn run_with_probe(
                     break;
                 }
                 retries += 1;
+                register_targets = true;
                 // `Plain` already adopted the newer manifest and mapped delta segments in-place;
                 // re-probe any newly discovered same-boot leases and retry compaction directly.
                 let _ = lent.reclaim_dead_leases(pid_check);
