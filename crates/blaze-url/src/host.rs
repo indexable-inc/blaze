@@ -74,11 +74,9 @@ fn given_host_port(host: &str, port: u16) -> FixedString<GIVEN_MOST> {
             break;
         }
     }
-    if let Some(slice) = digits.as_slice().get(at..)
-        && let Ok(text) = core::str::from_utf8(slice)
-    {
-        let _ = given.try_push_str(text);
-    }
+    let text = core::str::from_utf8(&digits[at..]).expect("only decimal digits were written");
+    // FixedString records a cut for Display, as in given_str.
+    let _ = given.try_push_str(text);
     given
 }
 
@@ -98,7 +96,7 @@ pub enum HostPortWhy {
     BadLabel,
     /// A byte that is in no host name or address.
     BadByte,
-    /// A `[` with no `]`, or an IPv6 address with a byte other than hex digits, `:` and `.`.
+    /// A malformed bracketed IPv6 address.
     BadBrackets,
     /// No `:port` after the host.
     NoPort,
@@ -119,9 +117,7 @@ impl HostPortWhy {
             HostPortWhy::BadByte => {
                 "has a byte that is no letter, digit, `-` or `.` in its host name"
             }
-            HostPortWhy::BadBrackets => {
-                "has an IPv6 address that is not hex digits, `:` and `.` inside `[` and `]`"
-            }
+            HostPortWhy::BadBrackets => "has a malformed bracketed IPv6 address",
             HostPortWhy::NoPort => "has no `:port` after its host",
             HostPortWhy::BadPort => "has a port that is not a number from 1 to 65535",
         }
@@ -140,6 +136,86 @@ impl fmt::Display for HostPortError {
 
 impl core::error::Error for HostPortError {}
 
+/// A final IPv4 component occupies two IPv6 groups.
+#[blaze::pure]
+const fn ipv4_tail(bytes: &[u8], mut at: usize, end: usize) -> bool {
+    let mut octets = 0;
+    while at < end {
+        let start = at;
+        let mut value = 0u16;
+        while at < end && bytes[at].is_ascii_digit() {
+            value = value * 10 + (bytes[at] - b'0') as u16;
+            if value > 255 || (at > start && bytes[start] == b'0') {
+                return false;
+            }
+            at += 1;
+        }
+        if at == start {
+            return false;
+        }
+        octets += 1;
+        if at == end {
+            return octets == 4;
+        }
+        if bytes[at] != b'.' || octets == 4 {
+            return false;
+        }
+        at += 1;
+    }
+    false
+}
+
+/// Count explicit 16-bit groups. A single `::` must supply at least one missing group.
+#[blaze::pure]
+const fn bracketed_ipv6(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 || bytes[0] != b'[' || bytes[bytes.len() - 1] != b']' {
+        return false;
+    }
+    let end = bytes.len() - 1;
+    let mut at = 1;
+    let mut compressed = false;
+    if bytes[at] == b':' {
+        if bytes[at + 1] != b':' {
+            return false;
+        }
+        compressed = true;
+        at += 2;
+    }
+    let mut groups = 0;
+    while at < end {
+        let start = at;
+        while at < end && bytes[at].is_ascii_hexdigit() {
+            at += 1;
+        }
+        if at == start || at - start > 4 {
+            return false;
+        }
+        if at < end && bytes[at] == b'.' {
+            if !ipv4_tail(bytes, start, end) {
+                return false;
+            }
+            groups += 2;
+            break;
+        }
+        groups += 1;
+        if at == end {
+            break;
+        }
+        if bytes[at] != b':' || at + 1 == end {
+            return false;
+        }
+        at += 1;
+        if bytes[at] == b':' {
+            if compressed {
+                return false;
+            }
+            compressed = true;
+            at += 1;
+        }
+    }
+    if compressed { groups < 8 } else { groups == 8 }
+}
+
 /// Why `host` is no host, if it is not: a DNS name, an IPv4 address (which is one by these
 /// rules too), or an IPv6 address in brackets. A `const fn`, shared by run time and bstd's
 /// `host!`.
@@ -155,16 +231,8 @@ pub const fn refused_host(host: &str) -> Option<HostPortWhy> {
         return Some(HostPortWhy::HostTooLong);
     }
     if bytes[0] == b'[' {
-        if bytes.len() < 3 || bytes[bytes.len() - 1] != b']' {
+        if !bracketed_ipv6(bytes) {
             return Some(HostPortWhy::BadBrackets);
-        }
-        let mut at = 1;
-        while at < bytes.len() - 1 {
-            let byte = bytes[at];
-            if !(byte.is_ascii_hexdigit() || byte == b':' || byte == b'.') {
-                return Some(HostPortWhy::BadBrackets);
-            }
-            at += 1;
         }
         return None;
     }
@@ -311,8 +379,11 @@ impl HostPort {
     pub fn socket_addr(&self) -> Option<SocketAddr> {
         let host = self.host();
         let host = host.strip_prefix('[').and_then(|it| it.strip_suffix(']')).unwrap_or(host);
-        let ip: core::net::IpAddr = host.parse().ok()?;
-        Some(SocketAddr::new(ip, self.port))
+        match host.parse::<core::net::IpAddr>() {
+            Ok(ip) => Some(SocketAddr::new(ip, self.port)),
+            // A checked non-IP host is a DNS name.
+            Err(_) => None,
+        }
     }
 }
 

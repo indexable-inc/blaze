@@ -50,7 +50,7 @@ impl Crc32Msb {
         let top = (self.state >> 24) ^ u32::from(byte);
         // `top` is below 256: a byte of the register xor a byte.
         let index = usize::from(top.to_le_bytes()[0]);
-        self.state = (self.state << 8) ^ TABLE.get(index).copied().unwrap_or(0);
+        self.state = (self.state << 8) ^ TABLE[index];
     }
 
     /// `bytes` added, one at a time.

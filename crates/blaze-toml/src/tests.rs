@@ -47,6 +47,59 @@ fn refused_in(text: &str, limits: Limits) -> Error {
 }
 
 #[test]
+fn long_headers_preserve_list_order_and_array_depth() {
+    for key in ["x".repeat(128), "x".repeat(129)] {
+        let text = format!("{key} = [{{ n = 1 }}, {{ n = 2 }}, {{ n = 3 }}]");
+        let value = lower(&text);
+        let mut out = String::new_in(heap());
+        write_document(value.as_map().unwrap(), &mut out, DocumentOptions::CARGO).unwrap();
+        assert_eq!(out.as_str().matches(key.as_str()).count(), 3);
+        assert_eq!(lower(out.as_str()), value);
+
+        let depth = Limits::CARGO.most_depth;
+        let text = format!("[{key}]\na = {}1{}\n", "[".repeat(depth), "]".repeat(depth));
+        let value = lower(&text);
+        let mut out = String::new_in(heap());
+        write_document(value.as_map().unwrap(), &mut out, DocumentOptions::CARGO).unwrap();
+        assert_eq!(lower(out.as_str()), value);
+    }
+}
+
+#[test]
+fn inline_insert_cannot_use_a_removed_entry_as_its_separator_anchor() {
+    with_doc("a = { x = 1 # comment\n}", |doc| {
+        let table = doc.root().get("a").unwrap();
+        let mut edit = Edit::new_in(doc, heap());
+        edit.remove(table.get("x").unwrap()).unwrap();
+        edit.set(table, "y", &value!(in heap(); 2)).unwrap();
+        assert!(matches!(edit.finish().unwrap_err().what, EditWhat::Overlap { .. }));
+    });
+}
+
+#[test]
+fn edit_rejects_duplicate_definitions_and_split_scalars() {
+    with_doc("a = { x = 1 }\nb = [# note\n]", |doc| {
+        for table in [doc.root(), doc.root().get("a").unwrap()] {
+            let mut edit = Edit::new_in(doc, heap());
+            for key in ["é", "z", "é"] {
+                edit.set(table, key, &value!(in heap(); 1)).unwrap();
+            }
+            assert!(matches!(edit.finish().unwrap_err().what, EditWhat::Overlap { .. }));
+        }
+        let mut edit = Edit::new_in(doc, heap());
+        for _ in 0..2 {
+            edit.push(doc.root().get("b").unwrap(), &value!(in heap(); 1)).unwrap();
+        }
+        assert!(matches!(edit.finish().unwrap_err().what, EditWhat::Overlap { .. }));
+    });
+    Document::with_parsed_planted("x = 1 # é", Limits::CARGO, heap(), TomlPlant::BodyEndShort, |doc| {
+        let mut edit = Edit::new_in(doc, heap());
+        edit.set(doc.root(), "y", &value!(in heap(); 2)).unwrap();
+        assert!(matches!(edit.finish().unwrap_err().what, EditWhat::Overlap { .. }));
+    }).unwrap();
+}
+
+#[test]
 fn every_form_reads_and_lowers() {
     let text = r#"
 # a comment
@@ -937,7 +990,14 @@ fn warranted(m: Measures, what: What) -> Option<CapPoint> {
         What::TooManyNodes { most } if m.nodes > most => Some(CapPoint::Nodes),
         What::KeyTooLong { most } if m.key_parts > most => Some(CapPoint::KeyParts),
         What::NumberTooLong { most } if m.float_len > most => Some(CapPoint::FloatLen),
-        _ => None,
+        What::TooLarge { .. } | What::TooDeep { .. } | What::TooManyNodes { .. }
+        | What::KeyTooLong { .. } | What::NumberTooLong { .. } | What::End { .. }
+        | What::Unexpected { .. } | What::Control { .. } | What::BareCarriageReturn
+        | What::BadEscape { .. } | What::NotAScalar { .. } | What::LeadingZero
+        | What::Underscore | What::IntegerOutOfRange | What::FloatOutOfRange
+        | What::NoSuchDatetime | What::Duplicate { .. } | What::Redefined { .. }
+        | What::NotATable { .. } | What::Closed { .. } | What::NotAnArrayOfTables { .. }
+        | What::Memory(_) => None,
     }
 }
 
@@ -1022,7 +1082,10 @@ fn expected_text(expected: Expected) -> &'static str {
     match expected {
         Expected::Key => "a key",
         Expected::Quote => "the closing quote",
-        _ => "`,` or `]`",
+        Expected::CommaOrEndArray => "`,` or `]`",
+        Expected::Equals | Expected::Value | Expected::EndOfLine | Expected::CloseHeader
+        | Expected::CloseArrayHeader | Expected::CommaOrEndInline | Expected::Digit
+        | Expected::Hex | Expected::DatetimePart => panic!("no oracle for {expected:?}"),
     }
 }
 
@@ -1145,4 +1208,49 @@ fn toml_1_1_every_refused_allocation_leaks_nothing() {
         Ok(events) => assert!(events >= 3, "expected at least 3 allocations (columns, arena, datetimes), saw {events}"),
         Err(broke) => panic!("{broke}"),
     }
+}
+
+#[test]
+fn root_counts_against_node_limit() {
+    let limits = Limits { most_nodes: 0, ..Limits::CARGO };
+    assert_eq!(refused_in("", limits), Error { at: 0, what: What::TooManyNodes { most: 0 } });
+}
+
+#[test]
+fn dotted_definition_claims_an_implicit_table_once() {
+    with_doc("[a.b.c]\n[a]\nb.d=1\nb.e=2", |doc| {
+        let b = doc.root().get("a").unwrap().get("b").unwrap();
+        assert_eq!(b.origin(), Origin::Dotted);
+        assert_eq!(b.get("d").unwrap().as_integer(), Some(1));
+    });
+    assert_eq!(refused("[a.b.c]\n[a]\nb.d=1\n[a.b]").what, What::Redefined { first: 3 });
+    assert_eq!(refused("[a.b.c]\n[a]\nb.c.d=1").what, What::Redefined { first: 5 });
+}
+
+#[test]
+fn indexed_keys_compare_decoded_text_within_each_parent() {
+    let mut text = StdString::from("'é'=0\n");
+    for i in (0..1024).rev() {
+        text.push_str(&format!("k{i}=1\n"));
+    }
+    let at = text.len();
+    text.push_str("\"\\u00e9\"=2");
+    assert_eq!(refused(&text), Error { at, what: What::Duplicate { first: 0 } });
+    text.truncate(at);
+    text.push_str("[[a]]\n'é'=2\n[[a]]\n'é'=3\n");
+    with_doc(&text, |doc| {
+        assert_eq!(doc.root().children().next().unwrap().as_integer(), Some(0));
+        assert_eq!(doc.root().get("a").unwrap().children().count(), 2);
+    });
+}
+
+#[test]
+fn numeric_boundaries_and_signed_nan_bits() {
+    with_doc("x=+nan\ny=-nan\nz=-9223372036854775808", |doc| {
+        assert_eq!(doc.root().get("x").unwrap().as_float().unwrap().to_bits(), 0x7ff8_0000_0000_0000);
+        assert_eq!(doc.root().get("y").unwrap().as_float().unwrap().to_bits(), 0xfff8_0000_0000_0000);
+        assert_eq!(doc.root().get("z").unwrap().as_integer(), Some(i64::MIN));
+    });
+    assert_eq!(refused("x=-9223372036854775809").what, What::IntegerOutOfRange);
+    assert_eq!(refused("x=1e+é").what, What::Unexpected { found: 'é', expected: Expected::Digit });
 }

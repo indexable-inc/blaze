@@ -30,6 +30,85 @@ fn empty() -> Vec<u8, Alloc<'static>> {
     Vec::new_in(heap())
 }
 
+#[test]
+fn zlib_window_limits_matches_in_both_readers() {
+    // Stored block of 257 zeros, then fixed codes for length 3, distance 257, EOB.
+    let mut stream = StdVec::from([0x08, 0x1d, 0, 1, 1, 0xfe, 0xfe]);
+    stream.extend_from_slice(&[0; 257]);
+    stream.extend_from_slice(&[3, 6, 0, 0]);
+    stream.extend_from_slice(&adler32(&[0; 260]).to_be_bytes());
+    let mut into = ZlibInto::new(LOOSE);
+    let mut out = [0; 260];
+    into.feed(&stream[..1], &mut out).expect("partial header");
+    let error = into.feed(&stream[1..], &mut out).expect_err("256-byte window");
+    assert!(matches!(error.why, Why::TooFar { distance: 257, .. }));
+    assert_eq!(into.finish(), Err(error));
+    let result = unzlib(&stream, LOOSE, heap(), &mut empty());
+    assert!(matches!(result, Err(Error { why: Why::TooFar { distance: 257, .. }, .. })));
+    stream[..2].copy_from_slice(&[0x78, 0x01]);
+    unzlib(&stream, LOOSE, heap(), &mut empty()).expect("32 KiB window");
+}
+
+#[test]
+fn frame_errors_survive_retries_and_read_ahead() {
+    let mut decoder = ZlibDecoder::new_in(LOOSE, heap());
+    let error = decoder.feed(&[0x78, 0x9d], &mut empty()).expect_err("FCHECK");
+    assert_eq!(decoder.feed(&[3, 0, 0, 0, 0, 1], &mut empty()), Err(error));
+    assert_eq!(decoder.finish(), Err(error));
+
+    // Empty fixed block and bad Adler, followed by bytes from the next stream.
+    let bytes = [0x78, 1, 3, 0, 0, 0, 0, 0, 42, 43];
+    let mut decoder = ZlibDecoder::new_in(LOOSE, heap());
+    let error = decoder.feed(&bytes, &mut empty()).expect_err("bad Adler");
+    assert_eq!(error.at, 4);
+    assert_eq!(decoder.stream_len(), 8);
+    assert_eq!(decoder.finish(), Err(error));
+    let mut into = ZlibInto::new(LOOSE);
+    assert_eq!(into.feed(&bytes, &mut []), Err(error));
+    assert_eq!(into.stream_len(), 8);
+
+    let mut gzip = crate::GzipDecoder::new_in(LOOSE, heap());
+    let error = gzip.feed(&[0x1f, 0x8c], &mut empty()).expect_err("bad magic");
+    assert_eq!(gzip.feed(&[0x8b], &mut empty()), Err(error));
+    assert_eq!(gzip.finish(), Err(error));
+}
+
+#[test]
+fn gzip_optional_fields_and_trailer_split_at_every_byte() {
+    let mut member = StdVec::from([0x1f, 0x8b, 8, 0x1e, 0, 0, 0, 0, 0, 3]);
+    member.extend_from_slice(&[4, 0, b'A', b'B', 0, 0]);
+    member.extend_from_slice(b"file\0comment\0");
+    let header_crc = crc32(&member) as u16;
+    member.extend_from_slice(&header_crc.to_le_bytes());
+    member.extend_from_slice(&[3, 0]); // Empty final fixed block.
+    let trailer = member.len();
+    member.extend_from_slice(&[0; 8]);
+    let limits = Limits { most_header: (trailer - 12) as u32, ..LOOSE };
+    let mut decoder = crate::GzipDecoder::new_in(limits, heap());
+    let mut out = empty();
+    for byte in member.chunks(1) {
+        assert_eq!(decoder.finish().map_err(|e| e.why), Err(Why::Truncated));
+        assert_eq!(decoder.feed(byte, &mut out).expect("split member").consumed, 1);
+    }
+    decoder.finish().expect("complete member");
+    for offset in [0, 4] {
+        member[trailer + offset] = 1;
+        let mut decoder = crate::GzipDecoder::new_in(limits, heap());
+        let error = decoder.feed(&member, &mut out).expect_err("corrupt trailer");
+        let expected = if offset == 0 {
+            Why::Crc32 { stored: 1, computed: 0 }
+        } else {
+            Why::Size { stored: 1, computed: 0 }
+        };
+        assert_eq!(error.why, expected);
+        assert_eq!(error.at, (trailer + offset) as u64);
+        assert_eq!(decoder.stream_len(), member.len() as u64);
+        assert_eq!(decoder.feed(&[], &mut out), Err(error));
+        assert_eq!(decoder.finish(), Err(error));
+        member[trailer + offset] = 0;
+    }
+}
+
 /// `data` deflated, written in pieces of the sizes `splits` gives (the rest in one).
 fn compress(data: &[u8], level: Level, splits: &[usize], plant: impl Planted<DeflatePlant>) -> Vec<u8, Alloc<'static>> {
     let mut d = PlantedDeflate::new_planted(level, heap(), plant);
@@ -715,6 +794,58 @@ fn gzip_header_fields_and_bounds() {
 }
 
 #[test]
+fn encoder_refusals_are_terminal() {
+    use blaze_own::testing::FailAt;
+    // Fail each of the input, hash, chain and symbol allocations in turn.
+    for at in 0..4 {
+        let alloc = FailAt::at(heap(), at);
+        let mut encoder = crate::Deflate::new_in(Level::Fast, &alloc);
+        let mut out = empty();
+        let result = encoder.write(b"abc", &mut out).and_then(|()| encoder.finish(&mut out));
+        assert!(matches!(result, Err(crate::DeflateError::Alloc(_))));
+        assert_eq!(encoder.finish(&mut out), result);
+        assert!(out.is_empty());
+    }
+    let fail = FailAt::at(heap(), 0);
+    let mut out = Vec::new_in(&fail);
+    let mut encoder = crate::Deflate::new_in(Level::Store, heap());
+    let result = encoder.write(&std::vec![0; 140_000], &mut out);
+    assert!(matches!(result, Err(crate::DeflateError::Alloc(_))));
+    assert_eq!(encoder.write(b"more", &mut out), result);
+    assert_eq!(encoder.finish(&mut out), result);
+    assert!(out.is_empty());
+}
+
+#[test]
+fn a_large_write_keeps_only_bounded_scratch() {
+    let scratch = blaze_own::testing::Counting::new(heap());
+    let mut encoder = crate::Deflate::new_in(Level::Store, &scratch);
+    let mut out = empty();
+    let data = std::vec![0; 2_000_000];
+    encoder.write(&data, &mut out).expect("write");
+    assert!(scratch.live_bytes() < data.len());
+    encoder.finish(&mut out).expect("finish");
+    assert_eq!(decompress(&out, LOOSE, &[], NoPlant).expect("inflate")[..], data[..]);
+}
+
+#[test]
+fn framing_preserves_fault_at_max_offset() {
+    let error = Error::new(crate::Format::Deflate, u64::MAX - 1, Why::Truncated);
+    assert_eq!(error.framed(crate::Format::Zlib, 2), Error::new(crate::Format::Zlib, u64::MAX, Why::Truncated));
+}
+
+#[test]
+fn vector_helpers_bound_extreme_arguments() {
+    use crate::simd::{adler_run, adler_run_scalar, match_len, match_len_scalar};
+    for (a, from, expected) in [(0, 0, 17), (usize::MAX, 0, 0), (0, usize::MAX, 17)] {
+        assert_eq!(match_len(&[1; 18], a, 1, from, usize::MAX), expected);
+        assert_eq!(match_len_scalar(&[1; 18], a, 1, from, usize::MAX), expected);
+    }
+    assert_eq!(adler_run(u32::MAX, u32::MAX, &[1; 33]), (32, 527));
+    assert_eq!(adler_run_scalar(u32::MAX, u32::MAX, &[1; 33]), (32, 527));
+}
+
+#[test]
 fn deflate_is_deterministic_across_runs() {
     // Equal input and level, equal bytes: the record keys of compressed records rest on it.
     let data: StdVec<u8> = (0..300_000u32).map(|i| (i.wrapping_mul(i) >> 7) as u8).collect();
@@ -741,7 +872,12 @@ fn run_into<P: Planted<DeflatePlant>>(
         let fed = i.feed(&stream[at..end], &mut out);
         feeds.push(fed);
         match fed {
-            Ok(fed) => at += fed.consumed,
+            Ok(fed) => {
+                assert!(fed.consumed <= end - at);
+                assert_eq!(fed.done, i.is_done());
+                assert!(fed.done || fed.consumed == end - at, "a feed left input before the stream's end");
+                at += fed.consumed;
+            }
             Err(_) => break,
         }
     }
@@ -878,10 +1014,31 @@ fn the_fast_loop_equals_the_careful_decoder_at_every_truncation() {
         [compress(file, Level::Default, &[], NoPlant).as_slice().to_vec(), miniz_oxide::deflate::compress_to_vec(file, 9)]
     {
         for keep in 0..=stream.len() {
-            if let Err(Broken::Oracle(why)) = fast_equals_careful(&stream[..keep], LOOSE, file.len() + 300, &[], NoPlant) {
+            if let Err(why) = fast_equals_careful(&stream[..keep], LOOSE, file.len() + 300, &[], NoPlant) {
                 panic!("cut at {keep} of {}: {why}", stream.len());
             }
         }
+    }
+}
+
+#[test]
+fn dynamic_lengths_reject_invalid_precodes_and_repeats() {
+    // Final dynamic block, 257 literal/length and one distance length.
+    // Precode order is 16, 17, 18, 0. A one-bit code for both 16 and 18
+    // leaves no space for 17. Otherwise bit 0 repeats the previous length
+    // and bit 1 emits 11 to 138 zeros.
+    for (len17, runs, expected) in [
+        (1, &[][..], Why::Oversubscribed(Tree::Precode)),
+        (0, &[(0, 1), (0, 2)][..], Why::RepeatFirst),
+        (0, &[(1, 1), (127, 7), (1, 1), (110, 7)][..], Why::RepeatPastEnd),
+        (0, &[(1, 1), (127, 7), (1, 1), (109, 7)][..], Why::NoEndOfBlock),
+    ] {
+        let mut fields = StdVec::from([(5, 3), (0, 14), (1, 3), (len17, 3), (1, 3), (0, 3)]);
+        fields.extend_from_slice(runs);
+        let stream = pack_bits(&fields);
+        let splits = [1; 6];
+        assert_eq!(decompress(&stream, LOOSE, &splits, NoPlant).map(|_| ()).map_err(|e| e.why), Err(expected));
+        assert_eq!(decompress_into(&stream, &mut [], &[]).map_err(|e| e.why), Err(expected));
     }
 }
 
@@ -939,4 +1096,73 @@ fn vector_routines_equal_their_scalar_twins() {
         }
         Ok(())
     });
+}
+
+#[test]
+fn dynamic_distance_slots_and_missing_codes() {
+    // Precode 0 sends length 1, precode 1 sends 11..138 zeros.
+    for hdist in [30, 31] {
+        for (hlit, bit, bad) in [
+            (0, 0, None),
+            (0, 1, Some(Tree::Literals)),
+            (1, 1, Some(Tree::Distances)),
+        ] {
+            let mut fields = StdVec::from([
+                (5, 3), (hlit, 5), (hdist, 5), (14, 4),
+                (0, 6), (1, 3), (0, 32), (0, 10), (1, 3),
+                (1, 1), (127, 7), (1, 1), (107, 7), // 256 zeros
+                (0, 1 + hlit), // end, optionally length 3
+                (1, 1), (hdist - 10, 7), // no distance codes
+            ]);
+            fields.push((bit, 1));
+            let stream = pack_bits(&fields);
+            let expected = match bad {
+                None => Ok(0),
+                Some(tree) => Err(Why::BadCode(tree)),
+            };
+            assert_eq!(decompress_into(&stream, &mut [], &[1; 16]).map_err(|e| e.why), expected);
+            assert_eq!(decompress(&stream, LOOSE, &[], NoPlant).map(|v| v.len()).map_err(|e| e.why), expected);
+        }
+    }
+    for (symbol, bits) in [(30, 15), (31, 31)] {
+        let stream = pack_bits(&[(3, 3), (64, 7), (bits, 5)]);
+        let err = decompress_into(&stream, &mut [], &[]).expect_err("reserved distance");
+        assert_eq!(err.why, Why::BadSymbol { tree: Tree::Distances, symbol });
+    }
+}
+
+#[test]
+fn fast_matches_leave_the_unwritten_suffix_untouched() {
+    for dist_bits in [0, 16] {
+        // Fixed literals 'a', 'b', length 258, distance 1 or 2, EOB.
+        let mut stream = pack_bits(&[(3, 3), (0x89, 8), (0x49, 8), (0xa3, 8), (dist_bits, 5), (0, 7)]);
+        stream.resize(24, 0);
+        let mut out = [0xcc; 300];
+        let mut decoder = crate::InflateInto::new(Limits { most_out: 260, ..LOOSE });
+        assert!(decoder.feed(&stream, &mut out).expect("fixed").done);
+        assert_eq!(decoder.written(), 260);
+        assert_eq!(&out[260..], &[0xcc; 40]);
+    }
+}
+
+#[test]
+fn inflate_refusals_are_terminal() {
+    let mut decoder = crate::InflateInto::new(LOOSE);
+    let mut out = [0; 1];
+    decoder.feed(&[0x4b, 0x04], &mut out).expect("literal");
+    let err = decoder.feed(&[0], &mut []).expect_err("shortened buffer");
+    assert_eq!(err.why, Why::OutputOver { most: 0 });
+    assert_eq!(decoder.feed(&[0], &mut out), Err(err));
+    assert_eq!(decoder.finish(), Err(err));
+
+    let mut decoder = crate::Inflate::new_in(LOOSE, heap());
+    let fail = blaze_own::testing::FailAt::at(heap(), 0);
+    let mut out = Vec::new_in(&fail);
+    let err = decoder.feed(&[0x4b, 0x04, 0], &mut out).expect_err("final flush");
+    assert!(matches!(err.why, Why::Alloc(_)));
+    assert!(!decoder.is_done());
+    assert_eq!(decoder.written(), 0);
+    assert_eq!(decoder.feed(&[], &mut out), Err(err));
+    assert_eq!(decoder.finish(), Err(err));
+    assert_eq!(fail.seen(), 1);
 }

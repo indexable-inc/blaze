@@ -66,7 +66,9 @@
 //! PLAIN_DICTIONARY). Anything else (another codec or encoding, a nested group, a null list
 //! element) is a
 //! [`ParquetError`] naming the column and what it is, never a guess. Every length read is held
-//! to the bytes it lies in.
+//! to the bytes it lies in. Data and dictionary page counts must fit Parquet's signed 32-bit
+//! fields. The writer cuts pages at row boundaries and rejects a single list or dictionary
+//! whose entry count exceeds that range.
 //!
 //! # Merges ([`Concat`])
 //!

@@ -78,15 +78,22 @@ pub(crate) fn decompress<A: Allocator + Copy>(
     if codec == codec::UNCOMPRESSED {
         return Ok(false);
     }
-    if size > MOST_PAGE {
-        return Err(ParquetError::TooLarge { column: column_name(name), what: "a page past 1 GiB uncompressed" });
-    }
     let start = out.len();
+    let end = start.checked_add(size).filter(|&n| n <= MOST_PAGE)
+        .ok_or_else(|| ParquetError::TooLarge { column: column_name(name), what: "a page past 1 GiB uncompressed" })?;
     match codec {
         codec::LZ4_RAW => {
-            out.resize(start + size, 0);
-            lz4::decompress(body, &mut out[start..])
-                .map_err(|lz4::Corrupt(what)| ParquetError::Corrupt { column: column_name(name), what })?;
+            if size > 64 * 1024 {
+                lz4::walk(body, size, None)
+                    .map_err(|lz4::Corrupt(what)| ParquetError::Corrupt { column: column_name(name), what })?;
+            }
+            out.try_reserve_exact(size)
+                .map_err(|_| ParquetError::TooLarge { column: column_name(name), what: "an LZ4 page allocation refused" })?;
+            out.resize(end, 0);
+            if let Err(lz4::Corrupt(what)) = lz4::decompress(body, &mut out[start..]) {
+                out.truncate(start);
+                return Err(ParquetError::Corrupt { column: column_name(name), what });
+            }
             Ok(true)
         }
         codec::ZSTD => {
@@ -107,13 +114,26 @@ pub(crate) fn decompress<A: Allocator + Copy>(
                         column: column_name(name),
                         what: "a zstd page past its memory limit",
                     },
-                    _ => ParquetError::Corrupt {
+                    ZstdError::BadMagic
+                    | ZstdError::Truncated
+                    | ZstdError::ReservedBitSet
+                    | ZstdError::UnsupportedDictionary { .. }
+                    | ZstdError::TooManyFrames { .. }
+                    | ZstdError::BadBlockType
+                    | ZstdError::BlockTooLarge { .. }
+                    | ZstdError::CorruptLiterals
+                    | ZstdError::CorruptHuffman
+                    | ZstdError::CorruptFse
+                    | ZstdError::CorruptSequences
+                    | ZstdError::BadOffset { .. }
+                    | ZstdError::ContentSizeMismatch { .. }
+                    | ZstdError::ChecksumMismatch { .. } => ParquetError::Corrupt {
                         column: column_name(name),
                         what: "a zstd page that does not decompress",
                     },
                 });
             }
-            if out.len() - start != size {
+            if out.len() != end {
                 out.truncate(start);
                 return Err(ParquetError::Corrupt {
                     column: column_name(name),

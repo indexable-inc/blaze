@@ -166,7 +166,7 @@ impl<A: Allocator> ColumnMeta<A> {
     pub fn start(&self) -> i64 {
         match self.dictionary_page_offset {
             Some(it) if it > 0 && it < self.data_page_offset => it,
-            _ => self.data_page_offset,
+            Some(_) | None => self.data_page_offset,
         }
     }
 }
@@ -176,6 +176,16 @@ pub struct ColumnChunk<A: Allocator> {
     pub file_path: Option<String<A>>,
     pub file_offset: i64,
     pub meta: Option<ColumnMeta<A>>,
+}
+
+impl<A: Allocator> ColumnChunk<A> {
+    /// Only local chunks have page offsets relative to this file.
+    pub(crate) fn local_meta(&self) -> Option<&ColumnMeta<A>> {
+        match &self.file_path {
+            Some(path) if !path.as_str().is_empty() => None,
+            Some(_) | None => self.meta.as_ref(),
+        }
+    }
 }
 
 /// `RowGroup`.
@@ -645,6 +655,9 @@ fn read_schema_element<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Res
         }
         Ok(true)
     })?;
+    if it.type_length.is_some_and(|n| n < 0) || it.num_children.is_some_and(|n| n < 0) {
+        return Err(ParquetError::Thrift { what: "a negative schema length or child count", at: input.read() });
+    }
     if !named {
         return Err(ParquetError::Thrift { what: "a schema element with no name", at: input.read() });
     }
@@ -722,8 +735,11 @@ fn read_column_meta<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Result
         }
         Ok(true)
     })?;
-    if it.ty < 0 || it.codec < 0 || it.num_values < 0 || it.total_compressed_size < 0 || it.data_page_offset < 0 {
-        return Err(ParquetError::Thrift { what: "a column chunk missing a required field", at: input.read() });
+    if it.ty < 0 || it.codec < 0 || it.num_values < 0 || it.total_compressed_size < 0
+        || it.total_uncompressed_size < 0 || it.data_page_offset < 0
+        || it.index_page_offset.is_some_and(|n| n < 0) || it.dictionary_page_offset.is_some_and(|n| n < 0)
+    {
+        return Err(ParquetError::Thrift { what: "a missing or negative column field", at: input.read() });
     }
     Ok(it)
 }
@@ -731,7 +747,7 @@ fn read_column_meta<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Result
 fn read_row_group<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Result<RowGroup<A>, ParquetError> {
     let mut it = RowGroup {
         columns: Vec::new_in(alloc),
-        total_byte_size: 0,
+        total_byte_size: -1,
         num_rows: -1,
         file_offset: None,
         total_compressed_size: None,
@@ -742,7 +758,7 @@ fn read_row_group<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Result<R
             1 => {
                 input.expect(ty, LIST, "a row group's columns are not a list")?;
                 input.list(STRUCT, "a row group's columns are not structs", |input| {
-                    let mut chunk = ColumnChunk { file_path: None, file_offset: 0, meta: None };
+                    let mut chunk = ColumnChunk { file_path: None, file_offset: -1, meta: None };
                     input.strukt(|input, id, ty| {
                         match id {
                             1 => {
@@ -758,6 +774,9 @@ fn read_row_group<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Result<R
                         }
                         Ok(true)
                     })?;
+                    if chunk.file_offset < 0 {
+                        return Err(ParquetError::Thrift { what: "a missing or negative chunk offset", at: input.read() });
+                    }
                     it.columns.push(chunk);
                     Ok(())
                 })?;
@@ -774,8 +793,10 @@ fn read_row_group<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Result<R
         }
         Ok(true)
     })?;
-    if it.num_rows < 0 {
-        return Err(ParquetError::Thrift { what: "a row group with no row count", at: input.read() });
+    if it.num_rows < 0 || it.total_byte_size < 0 || it.file_offset.is_some_and(|n| n < 0)
+        || it.total_compressed_size.is_some_and(|n| n < 0)
+    {
+        return Err(ParquetError::Thrift { what: "a missing or negative row group field", at: input.read() });
     }
     Ok(it)
 }
@@ -854,13 +875,24 @@ pub(crate) fn read_file_meta<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Res
     if it.num_rows < 0 || it.schema.is_empty() {
         return Err(ParquetError::Thrift { what: "a footer with no rows or no schema", at: input.read() });
     }
+    let rows = it.row_groups.iter().try_fold(0i64, |sum, group| sum.checked_add(group.num_rows));
+    if rows != Some(it.num_rows) {
+        return Err(ParquetError::Thrift { what: "row group counts disagree with the footer", at: input.read() });
+    }
     Ok(it)
 }
 
 /// A page header at the start of `bytes`, and its encoded length.
 pub(crate) fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize), ParquetError> {
     let mut input = In::new(bytes);
-    let mut it = PageHeader::default();
+    let mut it = PageHeader {
+        ty: -1,
+        uncompressed_page_size: -1,
+        compressed_page_size: -1,
+        data: None,
+        dictionary: None,
+    };
+    let mut kind = None;
     input.strukt(|input, id, ty| {
         match id {
             1 => it.ty = i32_field(input, ty, "a page's type is not an i32")?,
@@ -868,11 +900,26 @@ pub(crate) fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize), Parq
             3 => it.compressed_page_size = i32_field(input, ty, "a page's size is not an i32")?,
             5 | 8 => {
                 input.expect(ty, STRUCT, "a data page header is not a struct")?;
-                let mut data = DataHeader { is_compressed: true, ..DataHeader::default() };
                 let v2 = id == 8;
+                if kind.is_some() {
+                    return Err(ParquetError::Thrift { what: "multiple page subheaders", at: input.read() });
+                }
+                kind = Some(if v2 { page::DATA_PAGE_V2 } else { page::DATA_PAGE });
+                let mut data = DataHeader {
+                    num_values: -1,
+                    encoding: -1,
+                    definition_level_encoding: if v2 { encoding::RLE } else { -1 },
+                    repetition_level_encoding: if v2 { encoding::RLE } else { -1 },
+                    definition_levels_byte_length: if v2 { -1 } else { 0 },
+                    repetition_levels_byte_length: if v2 { -1 } else { 0 },
+                    is_compressed: true,
+                };
+                let (mut nulls, mut rows) = (-1, -1);
                 input.strukt(|input, field, ty| {
                     match (v2, field) {
-                        (_, 1) => data.num_values = i32_field(input, ty, "a page's value count is not an i32")?,
+                        (true, 1) | (false, 1) => data.num_values = i32_field(input, ty, "a page's value count is not an i32")?,
+                        (true, 2) => nulls = i32_field(input, ty, "a page's null count is not an i32")?,
+                        (true, 3) => rows = i32_field(input, ty, "a page's row count is not an i32")?,
                         (false, 2) | (true, 4) => data.encoding = i32_field(input, ty, "a page's encoding is not an i32")?,
                         (false, 3) => {
                             data.definition_level_encoding = i32_field(input, ty, "a page's level encoding is not an i32")?;
@@ -887,15 +934,26 @@ pub(crate) fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize), Parq
                             data.repetition_levels_byte_length = i32_field(input, ty, "a page's level length is not an i32")?;
                         }
                         (true, 7) => data.is_compressed = input.bool_of(ty)?,
-                        _ => return Ok(false),
+                        (true, _) | (false, _) => return Ok(false),
                     }
                     Ok(true)
                 })?;
+                if data.num_values < 0 || data.encoding < 0 || data.definition_level_encoding < 0
+                    || data.repetition_level_encoding < 0 || data.definition_levels_byte_length < 0
+                    || data.repetition_levels_byte_length < 0
+                    || (v2 && (nulls < 0 || nulls > data.num_values || rows < 0 || rows > data.num_values))
+                {
+                    return Err(ParquetError::Thrift { what: "invalid or missing data page field", at: input.read() });
+                }
                 it.data = Some(data);
             }
             7 => {
                 input.expect(ty, STRUCT, "a dictionary page header is not a struct")?;
-                let (mut values, mut encoding) = (0, 0);
+                if kind.is_some() {
+                    return Err(ParquetError::Thrift { what: "multiple page subheaders", at: input.read() });
+                }
+                kind = Some(page::DICTIONARY_PAGE);
+                let (mut values, mut encoding) = (-1, -1);
                 input.strukt(|input, field, ty| {
                     match field {
                         1 => values = i32_field(input, ty, "a dictionary's value count is not an i32")?,
@@ -904,12 +962,23 @@ pub(crate) fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize), Parq
                     }
                     Ok(true)
                 })?;
+                if values < 0 || encoding < 0 {
+                    return Err(ParquetError::Thrift { what: "invalid or missing dictionary page field", at: input.read() });
+                }
                 it.dictionary = Some((values, encoding));
             }
             _ => return Ok(false),
         }
         Ok(true)
     })?;
+    if it.ty < 0 || it.uncompressed_page_size < 0 || it.compressed_page_size < 0 {
+        return Err(ParquetError::Thrift { what: "invalid or missing page type or size", at: input.read() });
+    }
+    if kind.is_some() || matches!(it.ty, page::DATA_PAGE | page::DATA_PAGE_V2 | page::DICTIONARY_PAGE) {
+        if kind != Some(it.ty) {
+            return Err(ParquetError::Thrift { what: "page subheader disagrees with page type", at: input.read() });
+        }
+    }
     Ok((it, input.read()))
 }
 

@@ -81,7 +81,7 @@ impl<'t> Str<'t> {
                         ),
                     }
                 }
-                _ => unreachable!("escape was checked when read"),
+                None | Some(_) => unreachable!("escape was checked when read"),
             };
             out.push(ch);
             run = i + len;
@@ -151,6 +151,7 @@ enum State {
     AfterValue,
     /// The top value is whole.
     Done,
+    Failed(Error),
 }
 
 /// JSON text to [`Event`]s; see the module documentation.
@@ -213,11 +214,21 @@ impl<'t, S: Allocator> Reader<'t, S> {
     }
 
     /// The next event, or `None` once the top value is whole and only blanks follow.
+    /// An error is terminal. Later calls return it without rescanning or accepting a suffix.
     pub fn next(&mut self) -> Result<Option<Item<'t>>, Error> {
+        let result = self.advance();
+        if let Err(error) = result {
+            self.state = State::Failed(error);
+        }
+        result
+    }
+
+    fn advance(&mut self) -> Result<Option<Item<'t>>, Error> {
         loop {
             self.spaces();
             let at = self.at;
             match self.state {
+                State::Failed(error) => return Err(error),
                 State::Done => {
                     return match self.peek() {
                         None => Ok(None),
@@ -246,10 +257,7 @@ impl<'t, S: Allocator> Reader<'t, S> {
                     return Ok(Some(self.close(Event::EndMap)));
                 }
                 State::FirstInMap | State::Key => {
-                    let expected = match self.state {
-                        State::Key => Expected::Key,
-                        _ => Expected::KeyOrEndMap,
-                    };
+                    let expected = if self.state == State::Key { Expected::Key } else { Expected::KeyOrEndMap };
                     if self.peek() != Some(b'"') {
                         return Err(self.unexpected(at, expected));
                     }
@@ -263,10 +271,7 @@ impl<'t, S: Allocator> Reader<'t, S> {
                     return Ok(Some(Item { at, event: Event::Key(key) }));
                 }
                 State::Value | State::FirstInList => {
-                    let expected = match self.state {
-                        State::FirstInList => Expected::ValueOrEndList,
-                        _ => Expected::Value,
-                    };
+                    let expected = if self.state == State::FirstInList { Expected::ValueOrEndList } else { Expected::Value };
                     return self.value(expected).map(Some);
                 }
             }
@@ -311,7 +316,7 @@ impl<'t, S: Allocator> Reader<'t, S> {
             Some(b'f') => self.literal("false", Event::Bool(false))?,
             Some(b'n') => self.literal("null", Event::Null)?,
             Some(b'-' | b'0'..=b'9') => self.number()?,
-            _ => return Err(self.unexpected(at, expected)),
+            None | Some(_) => return Err(self.unexpected(at, expected)),
         };
         self.state = State::AfterValue;
         Ok(Item { at, event })
@@ -367,11 +372,11 @@ impl<'t, S: Allocator> Reader<'t, S> {
                     0xD800..=0xDBFF => {
                         let low = match bytes.get(i + 6..i + 8) {
                             Some(b"\\u") => hex4(bytes, i + 8),
-                            _ => None,
+                            None | Some(_) => None,
                         };
                         match low {
                             Some(0xDC00..=0xDFFF) => Ok(i + 12),
-                            _ => Err(self.err(i, What::LoneSurrogate)),
+                            None | Some(_) => Err(self.err(i, What::LoneSurrogate)),
                         }
                     }
                     0xDC00..=0xDFFF => Err(self.err(i, What::LoneSurrogate)),
@@ -397,8 +402,16 @@ impl<'t, S: Allocator> Reader<'t, S> {
         if negative {
             i += 1;
         }
-        let digits = |i: usize| bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count();
-        let int_digits = digits(i);
+        let most = self.limits.most_number_len;
+        let digits = |i: usize| {
+            let remaining = most.saturating_sub(i - start);
+            let n = bytes[i..].iter().take(remaining.saturating_add(1)).take_while(|b| b.is_ascii_digit()).count();
+            if i - start > most || n > remaining {
+                return Err(Error { at: start, what: What::NumberTooLong { most } });
+            }
+            Ok(n)
+        };
+        let int_digits = digits(i)?;
         if int_digits == 0 {
             return Err(self.unexpected(i, Expected::Digit));
         }
@@ -412,7 +425,7 @@ impl<'t, S: Allocator> Reader<'t, S> {
         if bytes.get(i) == Some(&b'.') {
             float = true;
             i += 1;
-            let n = digits(i);
+            let n = digits(i)?;
             if n == 0 {
                 return Err(self.unexpected(i, Expected::Digit));
             }
@@ -424,24 +437,18 @@ impl<'t, S: Allocator> Reader<'t, S> {
             if let Some(b'+' | b'-') = bytes.get(i) {
                 i += 1;
             }
-            let n = digits(i);
+            let n = digits(i)?;
             if n == 0 {
                 return Err(self.unexpected(i, Expected::Digit));
             }
             i += n;
-        }
-        if i - start > self.limits.most_number_len {
-            return Err(self.err(start, What::NumberTooLong { most: self.limits.most_number_len }));
         }
         self.at = i;
         let written = &self.text[start..i];
         if float {
             return match written.parse::<f64>() {
                 Ok(f) if f.is_finite() => Ok(Event::Float(f)),
-                Ok(_) => Err(self.err(start, What::FloatOutOfRange)),
-                Err(error) => {
-                    unreachable!("{written:?} is a JSON number, which Rust reads: {error}")
-                }
+                Ok(_) | Err(_) => Err(self.err(start, What::FloatOutOfRange)),
             };
         }
         let mut magnitude: u64 = 0;

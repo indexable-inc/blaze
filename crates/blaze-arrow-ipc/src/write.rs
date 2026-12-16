@@ -96,7 +96,7 @@ fn field_table<A: Allocator>(
             b.bool(&mut t, 2, false);
             Some(b.end(t))
         }
-        _ => None,
+        Some((_, None)) | None => None,
     };
     let children = match child {
         Some(it) => b.offsets(&[it]),
@@ -212,10 +212,12 @@ impl<A: Allocator + Clone> Body<A> {
 
     /// Texts `from..` of `texts` as a Utf8 array's two buffers.
     fn texts(&mut self, texts: &Texts<A>, from: usize, field: usize) -> Result<(), IpcError> {
-        let offsets = &texts.offsets()[from..];
+        let bad = IpcError::Corrupt { field: Some(field), what: "a dictionary offset outside its text" };
+        let offsets = texts.offsets().get(from..).ok_or(bad)?;
         self.offsets(offsets, field)?;
         let start = offsets.first().map_or(0, |it| it.widen_to::<usize>());
-        self.buffer(|out| out.extend_from_slice(&texts.text().as_bytes()[start..]));
+        let bytes = texts.text().as_bytes().get(start..).ok_or(bad)?;
+        self.buffer(|out| out.extend_from_slice(bytes));
         Ok(())
     }
 
@@ -277,8 +279,16 @@ fn record_table<A: Allocator>(b: &mut Builder<A>, rows: usize, body: &Body<A>) -
 #[derive(Clone, Copy)]
 struct Block {
     offset: usize,
-    metadata: usize,
+    metadata: i32,
     body: usize,
+}
+
+/// The message length excludes the prefix. A file block includes it in the same signed width.
+pub(crate) fn metadata_lengths(bytes: usize) -> Result<(i32, i32), IpcError> {
+    let large = IpcError::TooLarge { field: 0, what: "message metadata with its prefix past i32::MAX" };
+    let payload = i32::try_from(bytes).map_err(|_| large)?;
+    let framed = payload.checked_add(8).ok_or(large)?;
+    Ok((payload, framed))
 }
 
 /// One message, `header` (made by `make`) and `body`, appended to `out`: where it lies.
@@ -288,23 +298,25 @@ fn message<A: Allocator + Clone>(
     body: &[u8],
     alloc: &A,
     make: impl FnOnce(&mut Builder<A>) -> usize,
-) -> Block {
+) -> Result<Block, IpcError> {
     let mut b = Builder::new_in(alloc.clone());
     let header = make(&mut b);
     let mut t: TableStart = b.start();
     b.i16(&mut t, 0, VERSION);
     b.u8(&mut t, 1, tag);
     b.offset(&mut t, 2, header);
-    b.i64(&mut t, 3, i64::try_from(body.len()).unwrap_or(i64::MAX));
+    let body_len = i64::try_from(body.len()).map_err(|_| IpcError::TooLarge { field: 0, what: "body past i64::MAX" })?;
+    b.i64(&mut t, 3, body_len);
     let root = b.end(t);
     let mut meta = Vec::new_in(alloc.clone());
     b.finish(root, &mut meta);
+    let (payload, metadata) = metadata_lengths(meta.len())?;
     let offset = out.len();
     out.extend_from_slice(&END[..4]);
-    out.extend_from_slice(&i32::try_from(meta.len()).unwrap_or(i32::MAX).to_le_bytes());
+    out.extend_from_slice(&payload.to_le_bytes());
     out.extend_from_slice(&meta);
     out.extend_from_slice(body);
-    Block { offset, metadata: 8 + meta.len(), body: body.len() }
+    Ok(Block { offset, metadata, body: body.len() })
 }
 
 /// A dictionary batch of `values` from `from` on.
@@ -318,18 +330,19 @@ fn dictionary_message<A: Allocator + Clone>(
     alloc: &A,
 ) -> Result<Block, IpcError> {
     let mut body = Body::new(alloc);
-    let rows = values.len() - from;
+    let rows = values.len().checked_sub(from)
+        .ok_or(IpcError::Corrupt { field: Some(field), what: "a dictionary delta past its values" })?;
     body.node(rows, 0);
     body.buffer(|_| {});
     body.texts(values, from, field)?;
-    Ok(message(out, header::DICTIONARY, &body.bytes, alloc, |b| {
+    message(out, header::DICTIONARY, &body.bytes, alloc, |b| {
         let data = record_table(b, rows, &body);
         let mut t = b.start();
         b.i64(&mut t, 0, id);
         b.offset(&mut t, 1, data);
         b.bool(&mut t, 2, delta);
         b.end(t)
-    }))
+    })
 }
 
 /// A record batch of `batch`, each dictionary column's keys from `keys` (by its place among
@@ -345,7 +358,7 @@ fn record_message<A: Allocator + Clone>(
         let own = keys.iter().find(|it| it.0 == at).map(|it| it.1.as_slice());
         body.column(column, own, at)?;
     }
-    Ok(message(out, header::RECORD, &body.bytes, alloc, |b| record_table(b, batch.num_rows(), &body)))
+    message(out, header::RECORD, &body.bytes, alloc, |b| record_table(b, batch.num_rows(), &body))
 }
 
 /// One dictionary of a stream: its values in the order first named, a table of them by text,
@@ -385,17 +398,21 @@ impl<A: Allocator + Clone> Dict<A> {
         if let Some(key) = found {
             return Ok(key);
         }
-        let key = u32::try_from(self.values.len())
-            .ok()
-            .filter(|it| *it != EMPTY)
-            .ok_or(IpcError::TooLarge { field, what: "a dictionary past u32::MAX values" })?;
+        let full = IpcError::TooLarge { field, what: "a dictionary past u32::MAX values" };
+        let key = u32::try_from(self.values.len()).map_err(|_| full)?;
+        if key == EMPTY {
+            return Err(full);
+        }
         self.values.try_push(text).map_err(|error| IpcError::Column { field, error })?;
         self.slots[at] = key;
-        if self.values.len() * 2 > self.slots.len() {
-            let mut slots = Vec::from_elem_in(EMPTY, self.slots.len() * 2, self.slots.allocator().clone());
+        if self.values.len() > self.slots.len() / 2 {
+            let capacity = self.slots.len().checked_mul(2)
+                .filter(|len| core::alloc::Layout::array::<u32>(*len).is_ok())
+                .ok_or(IpcError::TooLarge { field, what: "dictionary table capacity overflow" })?;
+            let mut slots = Vec::from_elem_in(EMPTY, capacity, self.slots.allocator().clone());
             for key in 0..self.values.len() {
                 let (at, _) = Dict::place(&slots, &self.values, self.values.get(key));
-                slots[at] = u32::try_from(key).unwrap_or(EMPTY);
+                slots[at] = u32::try_from(key).map_err(|_| full)?;
             }
             self.slots = slots;
         }
@@ -412,15 +429,18 @@ impl<A: Allocator + Clone> Dict<A> {
         let mut ours = Vec::from_elem_in(EMPTY, values.len(), alloc.clone());
         let mut out = Vec::with_capacity_in(keys.len(), alloc.clone());
         for (row, key) in keys.iter().enumerate() {
-            if valid.is_some_and(|it| !it[row]) {
-                out.push(0);
-                continue;
+            if let Some(bits) = valid {
+                if !*bits.get(row).ok_or(IpcError::FieldsDiffer)? {
+                    out.push(0);
+                    continue;
+                }
             }
             let key = key.widen_to::<usize>();
-            if ours[key] == EMPTY {
-                ours[key] = self.key(values.get(key), field)?;
+            let mapped = ours.get_mut(key).ok_or(IpcError::Corrupt { field: Some(field), what: "a key outside its dictionary" })?;
+            if *mapped == EMPTY {
+                *mapped = self.key(values.get(key), field)?;
             }
-            out.push(ours[key]);
+            out.push(*mapped);
         }
         Ok(out)
     }
@@ -448,15 +468,16 @@ impl<A: Allocator + Clone> StreamWriter<A> {
     }
 
     /// The schema, when the stream has not begun.
-    fn begin(&mut self, out: &mut Vec<u8, A>) {
+    fn begin(&mut self, out: &mut Vec<u8, A>) -> Result<(), IpcError> {
         if self.begun {
-            return;
+            return Ok(());
         }
-        self.begun = true;
         let alloc = self.alloc.clone();
         let pairs = Vec::from_iter_in(self.metadata.iter().map(|(k, v)| (k.as_str(), v.as_str())), alloc.clone());
         let fields = &self.fields;
-        message(out, header::SCHEMA, &[], &alloc, |b| schema_table(b, fields, &pairs, &alloc));
+        message(out, header::SCHEMA, &[], &alloc, |b| schema_table(b, fields, &pairs, &alloc))?;
+        self.begun = true;
+        Ok(())
     }
 
     /// Appends to `out` the schema (at the stream's start), a dictionary batch for each
@@ -468,19 +489,22 @@ impl<A: Allocator + Clone> StreamWriter<A> {
             return Err(IpcError::Failed);
         }
         if batch.fields() != self.fields.as_slice() {
+            self.failed = true;
             return Err(IpcError::FieldsDiffer);
         }
         let before = out.len();
+        let begun = self.begun;
         let written = self.messages(batch, out);
         if written.is_err() {
             self.failed = true;
+            self.begun = begun;
             out.truncate(before);
         }
         written
     }
 
     fn messages(&mut self, batch: &Batch<A>, out: &mut Vec<u8, A>) -> Result<(), IpcError> {
-        self.begin(out);
+        self.begin(out)?;
         let alloc = self.alloc.clone();
         let mut keys = Vec::with_capacity_in(self.dicts.len(), alloc.clone());
         for dict in self.dicts.iter_mut() {
@@ -500,10 +524,17 @@ impl<A: Allocator + Clone> StreamWriter<A> {
         self.dicts.iter().fold((0, 0), |(values, bytes), it| (values + it.values.len(), bytes + it.values.text().len()))
     }
 
-    /// The stream's end: the schema when nothing was written, then [`END`].
-    pub fn finish(mut self, out: &mut Vec<u8, A>) {
-        self.begin(out);
+    fn try_finish(&mut self, out: &mut Vec<u8, A>) -> Result<(), IpcError> {
+        self.begin(out)?;
         out.extend_from_slice(&END);
+        Ok(())
+    }
+
+    /// Appends the schema if no batch was written, then [`END`].
+    /// If the schema and its prefix exceed i32::MAX bytes, this leaves `out` unchanged
+    /// without an end marker. Use [`stream`] to receive [`IpcError::TooLarge`] in that case.
+    pub fn finish(mut self, out: &mut Vec<u8, A>) {
+        let _ = self.try_finish(out);
     }
 }
 
@@ -519,14 +550,14 @@ pub fn stream<A: Allocator + Clone>(
     for batch in batches {
         writer.write(batch, &mut out)?;
     }
-    writer.finish(&mut out);
+    writer.try_finish(&mut out)?;
     Ok(out)
 }
 
 fn block_bytes<A: Allocator>(blocks: &[Block], out: &mut Vec<u8, A>) {
     for block in blocks {
         out.extend_from_slice(&block.offset.widen_to::<u64>().to_le_bytes());
-        out.extend_from_slice(&u32::try_from(block.metadata).unwrap_or(u32::MAX).to_le_bytes());
+        out.extend_from_slice(&block.metadata.to_le_bytes());
         out.extend_from_slice(&[0; 4]);
         out.extend_from_slice(&block.body.widen_to::<u64>().to_le_bytes());
     }
@@ -554,7 +585,7 @@ pub fn file<A: Allocator + Clone>(
     let mut out = Vec::new_in(alloc.clone());
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&[0; 2]);
-    writer.begin(&mut out);
+    writer.begin(&mut out)?;
     let mut dictionaries = Vec::with_capacity_in(writer.dicts.len(), alloc.clone());
     for dict in writer.dicts.iter() {
         dictionaries.push(dictionary_message(&mut out, dict.id, false, &dict.values, 0, dict.field, &alloc)?);
@@ -581,8 +612,9 @@ pub fn file<A: Allocator + Clone>(
     let root = b.end(t);
     let mut footer = Vec::new_in(alloc);
     b.finish(root, &mut footer);
+    let len = i32::try_from(footer.len()).map_err(|_| IpcError::TooLarge { field: 0, what: "file footer past i32::MAX" })?;
     out.extend_from_slice(&footer);
-    out.extend_from_slice(&i32::try_from(footer.len()).unwrap_or(i32::MAX).to_le_bytes());
+    out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(&MAGIC);
     Ok(out)
 }

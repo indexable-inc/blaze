@@ -1420,13 +1420,10 @@ mod tests {
         let total: u32 = counts.iter().copied().sum();
         for log in [5u8, 6, 7, 8] {
             let mut norm = [0i16; 16];
-            let max_sym = normalize_fse_counts(&counts, total, log, &mut norm);
-            assert!(max_sym.is_some());
-            if let Some(m) = max_sym
-                && let Some(slice) = norm.get(..=m)
-            {
-                assert_norm_matches_dec(slice, log);
-            }
+            let max_sym = normalize_fse_counts(&counts, total, log, &mut norm)
+                .expect("custom counts must normalize");
+            let slice = norm.get(..=max_sym).expect("normalized symbol must fit");
+            assert_norm_matches_dec(slice, log);
         }
     }
 }

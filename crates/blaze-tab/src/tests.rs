@@ -488,6 +488,11 @@ fn depth_limits_enforced_iteratively_without_stack_overflow() {
     // Writer succeeds at 400 levels without stack overflow.
     let written = write_with(&v, WriteOptions { most_depth: depth, ..WriteOptions::COMPACT }, a).unwrap();
     assert_eq!(written.as_str(), deep.as_str());
+    let pretty = write_with(&v, WriteOptions { most_depth: depth, ..WriteOptions::PRETTY }, a).unwrap();
+    for (level, line) in pretty.as_str().lines().take(depth + 1).enumerate() {
+        assert_eq!(line.len(), 2 * level + 1);
+    }
+    assert_eq!(pretty.as_str().lines().nth(depth).unwrap().trim_start(), "1");
 }
 
 #[test]
@@ -602,4 +607,76 @@ fn edge_cases_empty_table_quoted_headers_and_smallest_limits() {
         read(b"12", Limits::SMALLEST, a).unwrap_err().what,
         What::TooLarge { len: 2, most: 1 }
     );
+}
+
+#[test]
+fn expanded_keys_have_one_budget_across_tables_and_skip_absences() {
+    let input = b"[[[abcdefghijklmno];[1] [2]] [[abcdefghijklmno];[3] [4]]]";
+    let limits = Limits { most_bytes: input.len(), ..Limits::SHIPPED };
+    assert!(read(input, limits, heap()).is_ok());
+
+    // Two tables exactly fill the 64 KiB expansion budget with present cells.
+    for last in ["_", "1"] {
+        let mut text = String::new_in(heap());
+        text.push('[');
+        for cell in ["_", last] {
+            text.push_str(" [[");
+            for _ in 0..256 {
+                text.push('a');
+            }
+            text.push_str("];");
+            for _ in 0..128 {
+                text.push_str(" [1]");
+            }
+            text.push_str(" [");
+            text.push_str(cell);
+            text.push_str("]]");
+        }
+        text.push(']');
+        let limits = Limits { most_bytes: text.len(), ..Limits::SHIPPED };
+        let result = read(text.as_bytes(), limits, heap());
+        if last == "_" {
+            assert!(result.is_ok());
+        } else {
+            assert_eq!(result.unwrap_err().what, What::TooLarge { len: 65_792, most: 65_536 });
+        }
+    }
+}
+
+#[test]
+fn special_floats_respect_number_limit() {
+    for token in ["inf", "nan", "-inf"] {
+        let most = token.len() - 1;
+        let limits = Limits { most_number_len: most, ..Limits::SHIPPED };
+        let err = read(token.as_bytes(), limits, heap()).unwrap_err();
+        assert_eq!(err.what, What::NumberTooLong { most });
+    }
+}
+
+#[test]
+fn empty_containers_consume_write_depth() {
+    for text in ["[[]]", "[{}]", "{a:[]}"] {
+        let options = WriteOptions { most_depth: 1, ..WriteOptions::COMPACT };
+        let err = write_with(&parse(text), options, heap()).unwrap_err();
+        assert_eq!(err.what, WriteWhat::TooDeep { most: 1 });
+    }
+}
+
+#[test]
+fn sparse_coverage_is_bounded_and_exact_at_integer_limits() {
+    use crate::write::meets_coverage;
+    assert!(meets_coverage(1, 101, 0));
+    assert!(!meets_coverage(1, 101, 1));
+    assert!(!meets_coverage(usize::MAX / 2, usize::MAX, 50));
+    assert!(meets_coverage(usize::MAX / 2 + 1, usize::MAX, 50));
+}
+
+#[test]
+fn malformed_unicode_reports_the_first_bad_scalar() {
+    for text in [r#""中\u12é""#, r#""中\uD800\u12é""#] {
+        let err = refuse(text.as_bytes());
+        assert_eq!(err.at, text.find('é').unwrap());
+        assert_eq!(err.what, What::Unexpected { found: 'é', expected: Expected::HexDigit });
+    }
+    round_trip(&parse(r#"[["é\n😀"];["中\tβ"]]"#));
 }

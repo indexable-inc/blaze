@@ -35,6 +35,44 @@ fn heap() -> Alloc<'static> {
 
 const LOOSE: Limits = Limits { most_level: 9, most_out: 1 << 32 };
 
+#[test]
+fn invalid_tables_cannot_reuse_a_previous_code() {
+    let mut table = crate::huffman::Table::EMPTY;
+    table.build(&[1, 20]);
+    assert_eq!(table.decode(0), Some((0, 1)));
+    assert_eq!(table.decode(1 << 19), Some((1, 20)));
+    assert_eq!(table.decode((1 << 19) + 1), None);
+    assert_eq!(table.decode(1 << 20), None);
+    table.build(&[1, 1, 1, 20]);
+    assert!(table.oversubscribed);
+    assert_eq!(table.decode(1 << 19), None);
+    table.build(&[1, 0]);
+    assert_eq!(table.decode(0), None);
+    table.build(&[1, 21]);
+    assert_eq!(table.decode(0), None);
+    table.build(&[10; crate::huffman::MAX_ALPHA + 1]);
+    assert_eq!(table.decode(0), None);
+}
+
+#[test]
+fn a_single_group_uses_the_incomplete_table() {
+    let stream = encode(b"a", 1, 6, 0, Fault::IncompleteTable);
+    // At bit 187, unary 111110 selects the sixth table.
+    assert_eq!(stream[23] & 0x1f, 0x1f);
+    assert_eq!(stream[24] & 0x80, 0);
+    assert_eq!(decode(&stream).expect("incomplete code").as_slice(), b"a");
+}
+
+#[test]
+fn encoder_clamps_the_header_and_block_level_together() {
+    for (level, digit) in [(0, b'1'), (u8::MAX, b'9')] {
+        let data = [b'x'; 259];
+        let stream = encode(&data, level, 2, 0, Fault::None);
+        assert_eq!(stream[3], digit);
+        assert_eq!(decode(&stream).expect("maximum run").as_slice(), &data[..]);
+    }
+}
+
 /// `stream` decoded with the input fed in pieces of the sizes `splits` gives (cycled; one piece
 /// when empty) and an output slice of `room` bytes.
 fn decode_with(
@@ -212,7 +250,7 @@ fn the_working_set_is_three_allocations() {
     let counting = blaze_own::testing::Counting::new(heap());
     let mut out = Vec::new_in(heap());
     decompress(include_bytes!("vectors/blocks250k.bz2"), LOOSE, &counting, &mut out).expect("three blocks");
-    // `tt` at the header's size, the selectors, the tables: once, for every block.
+    // The bounded block array, selectors and tables are reused across blocks.
     assert_eq!(counting.allocations(), 3);
     // A level the limit refuses allocates nothing.
     let counting = blaze_own::testing::Counting::new(heap());
@@ -566,7 +604,50 @@ fn a_flipped_bit_never_gives_other_bytes() {
         // A refusal is expected; a pass only where the bit is padding, with the same bytes.
         match decode(&stream) {
             Ok(back) if back.as_slice() != &data[..] => Err(Broken::Oracle(FlipBroken::OtherBytes { bit })),
-            _ => Ok(()),
+            Ok(_) | Err(_) => Ok(()),
         }
     });
+}
+
+#[test]
+fn empty_and_header_only_streams_do_not_allocate_a_block() {
+    let counting = blaze_own::testing::Counting::new(heap());
+    let mut out = Vec::new_in(heap());
+    decompress(&EMPTY, LOOSE, &counting, &mut out).expect("empty");
+    let err = decompress(b"BZh9", LOOSE, &counting, &mut out).expect_err("header only");
+    assert_eq!(err.why, Why::Truncated);
+    assert_eq!(counting.allocations(), 0);
+}
+
+#[test]
+fn block_budget_includes_zero_count_bytes() {
+    let stream = encode(b"aaaabbbb", 9, 2, 0, Fault::None);
+    // Eight output bytes require ten BWT entries, including two zero counts.
+    for most_out in [0u64, 7, 8, u64::MAX] {
+        let limits = Limits { most_level: 9, most_out };
+        let got = why_of(decode_with(&stream, limits, &[1], 1, NoPlant));
+        if most_out < 8 {
+            assert_eq!(got, Err(Why::OutputOver { most: most_out }));
+        } else {
+            assert_eq!(got, Ok(8));
+        }
+    }
+}
+
+#[test]
+fn split_fields_report_their_first_bit() {
+    // A one-byte alphabet has one 16-bit range and one 16-bit byte map.
+    // The first selector starts at 137 + 32 + 18. Six unary ones cross a byte.
+    for (fault, bit) in [
+        (Fault::Level(b'0'), 24),
+        (Fault::OrigPtr, 113),
+        (Fault::SelectorIndex, 187),
+        (Fault::Oversubscribed, 188), // the encoder selects table zero with one bit
+    ] {
+        let stream = encode(b"a", 1, 6, 0, fault);
+        let whole = decode(&stream).expect_err("bad field");
+        let split = decode_with(&stream, LOOSE, &[1], 1, NoPlant).expect_err("bad split field");
+        assert_eq!(whole, split);
+        assert_eq!(whole.at.bit, bit);
+    }
 }

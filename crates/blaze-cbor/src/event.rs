@@ -138,13 +138,21 @@ impl<'a, A: Allocator> Decoder<'a, A> {
                 self.reader.end()?;
                 return Ok(None);
             }
-            None => self.place = Place::Begun,
+            None => {}
         }
-        if let Some(top) = self.stack.last_mut() {
-            top.left -= 1;
+        // Commit the parent only after a successful read. A container value
+        // pushes a new frame, so remember the parent's index before reading.
+        let parent = self.stack.len().checked_sub(1);
+        let item = self.value()?;
+        if let Some(index) = parent {
+            let error = Error { at, why: why::END_IN_VALUE };
+            let top = self.stack.get_mut(index).ok_or(error)?;
+            top.left = top.left.checked_sub(1).ok_or(error)?;
             top.due = top.due.after_item();
+        } else {
+            self.place = Place::Begun;
         }
-        self.value().map(Some)
+        Ok(Some(item))
     }
 
     fn key(&mut self) -> Result<Item<'a>, Error> {
@@ -202,13 +210,7 @@ impl<'a, A: Allocator> Decoder<'a, A> {
                 Event::StartList { len }
             }
             major::MAP => {
-                let n = self.reader.number(major::MAP, why::NOT_ARRAY)?;
-                let left = wide(self.reader.input.len() - self.reader.at);
-                if n.checked_mul(2).is_none_or(|items| items > left) {
-                    self.reader.at = start;
-                    return self.fail(start, why::MAP_PAST_INPUT);
-                }
-                let len = usize::try_from(n).unwrap_or_else(|_| unreachable!("checked against the input"));
+                let len = self.reader.map(usize::MAX, why::MAP_PAST_INPUT)?;
                 self.open(start, len, true)?;
                 Event::StartMap { len }
             }
@@ -351,8 +353,9 @@ impl<'o, A: Allocator, S: Allocator> Encoder<'o, A, S> {
     }
 
     pub fn event(&mut self, event: &Event<'_>) -> Result<(), StreamError> {
+        let Some(next) = self.count.checked_add(1) else { return self.fail(StreamWhat::TooMany) };
         let result = self.step(event);
-        self.count += 1;
+        self.count = next;
         result
     }
 
@@ -376,12 +379,14 @@ impl<'o, A: Allocator, S: Allocator> Encoder<'o, A, S> {
             }
             Event::Key(key) => {
                 let start = self.out.len();
-                match self.stack.last() {
-                    Some(top) if top.due == Due::Key => {}
-                    _ => return self.fail(StreamWhat::KeyNotDue),
+                let Some(top) = self.stack.last_mut() else { return self.fail(StreamWhat::KeyNotDue) };
+                if top.due != Due::Key {
+                    return self.fail(StreamWhat::KeyNotDue);
+                }
+                if top.left == 0 {
+                    return self.fail(StreamWhat::TooMany);
                 }
                 write::text(self.out, key);
-                let Some(top) = self.stack.last_mut() else { unreachable!("seen above") };
                 let end = self.out.len();
                 let bytes = self.out.as_slice();
                 if let Err(why) = key_order(&bytes[start..end], &bytes[top.prev.0..top.prev.1]) {
@@ -393,7 +398,8 @@ impl<'o, A: Allocator, S: Allocator> Encoder<'o, A, S> {
                 top.due = Due::Value;
                 return Ok(());
             }
-            _ => {}
+            Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Bytes(_)
+            | Event::Text(_) | Event::StartList { .. } | Event::StartMap { .. } => {}
         }
         match self.stack.last_mut() {
             Some(top) if top.due == Due::Key => return self.fail(StreamWhat::KeyDue),

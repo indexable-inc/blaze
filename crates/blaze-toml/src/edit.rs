@@ -88,6 +88,8 @@ struct Splice<B: Allocator> {
     at: usize,
     end: usize,
     text: String<B>,
+    /// Canonical written key within a new assignment, for duplicate detection.
+    key: Option<core::ops::Range<usize>>,
 }
 
 /// Edits to one [`Document`], applied together by [`Edit::finish`].
@@ -134,8 +136,12 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
     }
 
     fn splice(&mut self, at: usize, end: usize, text: String<B>) {
+        self.splice_entry(at, end, text, None);
+    }
+
+    fn splice_entry(&mut self, at: usize, end: usize, text: String<B>, key: Option<core::ops::Range<usize>>) {
         let seq = self.splices.len();
-        self.splices.push(Splice { seq, at, end, text });
+        self.splices.push(Splice { seq, at, end, text, key });
     }
 
     /// The value at `item` becomes `value`; `item` must be a value, an inline table or a
@@ -145,7 +151,9 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
         let span = item.span();
         match item.origin() {
             Origin::Value | Origin::Inline => {}
-            origin => return Err(EditError { at: span.start, what: EditWhat::NotEditable { origin } }),
+            origin @ (Origin::Header | Origin::Implicit | Origin::Dotted) => {
+                return Err(EditError { at: span.start, what: EditWhat::NotEditable { origin } });
+            }
         }
         let text = self.text_of(value, span.start)?;
         self.splice(span.start, span.end, text);
@@ -163,7 +171,7 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
         if let Some(old) = table.get(key) {
             return match old.origin() {
                 Origin::Value | Origin::Inline => self.replace(old, value),
-                _ => Err(EditError { at: old.key_span().start, what: EditWhat::IsATable }),
+                Origin::Header | Origin::Implicit | Origin::Dotted => Err(EditError { at: old.key_span().start, what: EditWhat::IsATable }),
             };
         }
         let mut text = String::new_in(self.alloc.clone());
@@ -174,11 +182,13 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                 if at == source.len() && !source.is_empty() && !source.ends_with('\n') {
                     text.push('\n');
                 }
+                let start = text.len();
                 write_key(key, &mut text);
+                let written_key = start..text.len();
                 text.push_str(" = ");
                 write_inline(value, &mut text).map_err(|error| EditError { at, what: EditWhat::Value(error) })?;
                 text.push('\n');
-                self.splice(at, at, text);
+                self.splice_entry(at, at, text, Some(written_key));
             }
             Origin::Inline => {
                 // After the last value written in it: before a trailing comma, a comment or
@@ -196,17 +206,25 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                         while before_close > span.start + 1 && blank(bytes[before_close - 1]) {
                             before_close -= 1;
                         }
-                        (before_close, before_close, "", "\n")
+                        // Claim the closing delimiter so a second first entry overlaps.
+                        (before_close, span.end, "", "\n")
                     }
                 };
                 text.push_str(lead);
+                let start = text.len();
                 write_key(key, &mut text);
+                let written_key = start..text.len();
                 text.push_str(" = ");
                 write_inline(value, &mut text).map_err(|error| EditError { at, what: EditWhat::Value(error) })?;
                 text.push_str(tail);
-                self.splice(at, end, text);
+                if last.is_none() && !bare {
+                    text.push_str(&self.doc.text()[at..end]);
+                }
+                self.splice_entry(at, end, text, Some(written_key));
             }
-            origin => return Err(EditError { at: span.start, what: EditWhat::NotEditable { origin } }),
+            origin @ (Origin::Value | Origin::Implicit | Origin::Dotted) => {
+                return Err(EditError { at: span.start, what: EditWhat::NotEditable { origin } });
+            }
         }
         Ok(())
     }
@@ -248,7 +266,8 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                 }
                 text.push_str(item.as_str());
                 text.push('\n');
-                self.splice(before_close, before_close, text);
+                text.push_str(&source[before_close..span.end]);
+                self.splice(before_close, span.end, text);
             }
             return Ok(());
         };
@@ -327,18 +346,18 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                 None => break,
             }
         }
-        match (parent.kind(), enclosing.origin()) {
+        match enclosing.origin() {
             // An array's element: arrays written `[ ]` are closed, and an element of an array
             // of tables is a table with a header (`Origin::Header` on the array).
-            (Kind::Array, Origin::Value) => Err(EditError { at, what: EditWhat::NotEditable { origin: Origin::Value } }),
-            (_, Origin::Inline) => match parent.origin() == Origin::Inline && item.origin() != Origin::Dotted {
+            Origin::Value => Err(EditError { at, what: EditWhat::NotEditable { origin: Origin::Value } }),
+            Origin::Inline => match parent.origin() == Origin::Inline && item.origin() != Origin::Dotted {
                 true => {
                     self.remove_inline_entry(item, parent);
                     Ok(())
                 }
                 false => Err(EditError { at, what: EditWhat::NotEditable { origin: Origin::Dotted } }),
             },
-            _ => {
+            Origin::Header | Origin::Dotted | Origin::Implicit => {
                 self.remove_lines(item);
                 Ok(())
             }
@@ -378,7 +397,12 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
                     text.push_str("{}");
                     self.splice(span.start, span.end, text);
                 }
-                false => self.splice(start, end, text),
+                false => {
+                    // Keep the comment but claim the close so an insertion at `end`
+                    // cannot add a comma after the removed entry.
+                    text.push_str(&source[end..span.end]);
+                    self.splice(start, span.end, text);
+                }
             }
         }
     }
@@ -460,13 +484,29 @@ impl<'d, 't, 'id, B: Allocator + Clone> Edit<'d, 't, 'id, B> {
     pub fn finish(mut self) -> Result<String<B>, EditError<B>> {
         self.splices.sort_unstable_by_key(|s| (s.at, s.seq));
         let source = self.doc.text();
-        let grow: usize = self.splices.iter().map(|s| s.text.len()).sum();
-        let mut out = String::with_capacity_in(source.len() + grow, self.alloc.clone());
+        // Validate ranges and assignments before allocating the result. Two insertions
+        // at one position can share bytes but cannot both define the same TOML key.
+        let mut keys = Vec::new_in(self.alloc.clone());
         let mut done = 0;
         for splice in self.splices.iter() {
-            if splice.at < done {
+            if splice.at < done || source.get(splice.at..splice.end).is_none() {
                 return Err(EditError { at: splice.at, what: EditWhat::Overlap { at: done } });
             }
+            if let Some(range) = &splice.key {
+                keys.push((splice.at, &splice.text.as_str()[range.clone()]));
+            }
+            done = splice.end;
+        }
+        keys.sort_unstable();
+        for pair in keys.as_slice().windows(2) {
+            if pair[0] == pair[1] {
+                let at = pair[0].0;
+                return Err(EditError { at, what: EditWhat::Overlap { at } });
+            }
+        }
+        let mut out = String::new_in(self.alloc.clone());
+        done = 0;
+        for splice in self.splices.iter() {
             out.push_str(&source[done..splice.at]);
             out.push_str(splice.text.as_str());
             done = splice.end;

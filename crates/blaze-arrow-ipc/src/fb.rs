@@ -173,7 +173,13 @@ fn u32_at(bytes: &[u8], at: usize) -> Result<usize, IpcError> {
 
 /// What the offset at `at` points to.
 fn follow(bytes: &[u8], at: usize) -> Result<usize, IpcError> {
-    at.checked_add(u32_at(bytes, at)?).ok_or(IpcError::Flatbuffer { what: "an offset past the buffer", at })
+    let distance = u32_at(bytes, at)?;
+    if distance < 4 || distance % 4 != 0 {
+        return Err(IpcError::Flatbuffer { what: "an invalid forward offset", at });
+    }
+    at.checked_add(distance)
+        .filter(|target| *target <= bytes.len() - 4)
+        .ok_or(IpcError::Flatbuffer { what: "an offset past the buffer", at })
 }
 
 /// A table read in place.
@@ -183,37 +189,55 @@ pub(crate) struct Tab<'a> {
     at: usize,
     vtable: usize,
     vtable_len: usize,
+    object_len: usize,
+    depth: u8,
 }
 
 impl<'a> Tab<'a> {
     /// The root table of a buffer.
     pub(crate) fn root(bytes: &'a [u8]) -> Result<Tab<'a>, IpcError> {
-        Tab::at(bytes, follow(bytes, 0)?)
+        Tab::at(bytes, follow(bytes, 0)?, 1)
     }
 
-    fn at(bytes: &'a [u8], at: usize) -> Result<Tab<'a>, IpcError> {
-        let back = i64::from(i32::from_le_bytes(take(bytes, at)?));
-        let vtable = i64::try_from(at).ok().and_then(|it| it.checked_sub(back)).and_then(|it| usize::try_from(it).ok());
-        let vtable = vtable.ok_or(IpcError::Flatbuffer { what: "a vtable before the buffer", at })?;
-        let vtable_len = usize::from(u16::from_le_bytes(take(bytes, vtable)?));
-        if vtable_len < 4 || vtable.checked_add(vtable_len).is_none_or(|it| it > bytes.len()) {
-            return Err(IpcError::Flatbuffer { what: "a vtable past the buffer", at: vtable });
+    fn at(bytes: &'a [u8], at: usize, depth: u8) -> Result<Tab<'a>, IpcError> {
+        // Message → schema → list → item → dictionary → index type fits in six.
+        if depth > 8 {
+            return Err(IpcError::Flatbuffer { what: "too many nested tables", at });
         }
-        Ok(Tab { bytes, at, vtable, vtable_len })
+        // Shared vtables can lie after the object, so the displacement is signed.
+        let back = i32::from_le_bytes(take(bytes, at)?);
+        let distance = back.unsigned_abs().widen_to::<usize>();
+        let vtable = if back < 0 { at.checked_add(distance) } else { at.checked_sub(distance) };
+        let vtable = vtable.ok_or(IpcError::Flatbuffer { what: "a vtable outside the buffer", at })?;
+        let vtable_len = usize::from(u16::from_le_bytes(take(bytes, vtable)?));
+        if vtable < 4 || vtable % 2 != 0 || vtable_len < 4 || vtable_len % 2 != 0 || vtable_len > bytes.len() - vtable {
+            return Err(IpcError::Flatbuffer { what: "an invalid vtable extent", at: vtable });
+        }
+        let object_len = usize::from(u16::from_le_bytes(take(bytes, vtable + 2)?));
+        if object_len < 4 || object_len > bytes.len() - at || (vtable < at + object_len && at < vtable + vtable_len) {
+            return Err(IpcError::Flatbuffer { what: "an invalid table extent", at });
+        }
+        Ok(Tab { bytes, at, vtable, vtable_len, object_len, depth })
     }
 
     /// Where slot `slot`'s field is, when the table has it.
-    fn slot(&self, slot: usize) -> Result<Option<usize>, IpcError> {
-        let entry = 4 + 2 * slot;
-        if entry + 2 > self.vtable_len {
+    fn slot(&self, slot: usize, width: usize) -> Result<Option<usize>, IpcError> {
+        if slot >= (self.vtable_len - 4) / 2 {
             return Ok(None);
         }
+        let entry = 4 + 2 * slot;
         let offset = usize::from(u16::from_le_bytes(take(self.bytes, self.vtable + entry)?));
-        Ok((offset != 0).then_some(self.at + offset))
+        if offset == 0 {
+            return Ok(None);
+        }
+        if offset < 4 || offset.checked_add(width).is_none_or(|end| end > self.object_len) || (self.at + offset) % width != 0 {
+            return Err(IpcError::Flatbuffer { what: "an invalid field offset", at: self.vtable + entry });
+        }
+        Ok(Some(self.at + offset))
     }
 
     pub(crate) fn u8(&self, slot: usize, default: u8) -> Result<u8, IpcError> {
-        Ok(match self.slot(slot)? {
+        Ok(match self.slot(slot, 1)? {
             Some(at) => take::<1>(self.bytes, at)?[0],
             None => default,
         })
@@ -224,47 +248,51 @@ impl<'a> Tab<'a> {
     }
 
     pub(crate) fn i16(&self, slot: usize, default: i16) -> Result<i16, IpcError> {
-        Ok(match self.slot(slot)? {
+        Ok(match self.slot(slot, 2)? {
             Some(at) => i16::from_le_bytes(take(self.bytes, at)?),
             None => default,
         })
     }
 
     pub(crate) fn i32(&self, slot: usize, default: i32) -> Result<i32, IpcError> {
-        Ok(match self.slot(slot)? {
+        Ok(match self.slot(slot, 4)? {
             Some(at) => i32::from_le_bytes(take(self.bytes, at)?),
             None => default,
         })
     }
 
     pub(crate) fn i64(&self, slot: usize, default: i64) -> Result<i64, IpcError> {
-        Ok(match self.slot(slot)? {
+        Ok(match self.slot(slot, 8)? {
             Some(at) => i64::from_le_bytes(take(self.bytes, at)?),
             None => default,
         })
     }
 
     pub(crate) fn table(&self, slot: usize) -> Result<Option<Tab<'a>>, IpcError> {
-        match self.slot(slot)? {
-            Some(at) => Ok(Some(Tab::at(self.bytes, follow(self.bytes, at)?)?)),
+        match self.slot(slot, 4)? {
+            Some(at) => Ok(Some(Tab::at(self.bytes, follow(self.bytes, at)?, self.depth + 1)?)),
             None => Ok(None),
         }
     }
 
     pub(crate) fn string(&self, slot: usize) -> Result<Option<&'a str>, IpcError> {
         let Some((start, len)) = self.vector(slot, 1)? else { return Ok(None) };
-        let text = &self.bytes[start..start + len];
+        let end = start + len; // vector checked the entire range.
+        if self.bytes.get(end) != Some(&0) {
+            return Err(IpcError::Flatbuffer { what: "a string without a NUL terminator", at: end });
+        }
+        let text = &self.bytes[start..end];
         core::str::from_utf8(text).map(Some).map_err(|_| IpcError::Flatbuffer { what: "a string that is not UTF-8", at: start })
     }
 
     /// Slot `slot`'s vector of elements of `size` bytes: where its elements start and how many.
     fn vector(&self, slot: usize, size: usize) -> Result<Option<(usize, usize)>, IpcError> {
-        let Some(at) = self.slot(slot)? else { return Ok(None) };
+        let Some(at) = self.slot(slot, 4)? else { return Ok(None) };
         let at = follow(self.bytes, at)?;
         let len = u32_at(self.bytes, at)?;
         let start = at + 4;
         let end = len.checked_mul(size).and_then(|it| it.checked_add(start));
-        if end.is_none_or(|it| it > self.bytes.len()) {
+        if size == 0 || end.is_none_or(|it| it > self.bytes.len()) {
             return Err(IpcError::Flatbuffer { what: "a vector past the buffer", at });
         }
         Ok(Some((start, len)))
@@ -273,7 +301,7 @@ impl<'a> Tab<'a> {
     /// Slot `slot`'s vector of tables: how many, each read by [`Tab::nth`].
     pub(crate) fn tables(&self, slot: usize) -> Result<Tables<'a>, IpcError> {
         let (start, len) = self.vector(slot, 4)?.unwrap_or((0, 0));
-        Ok(Tables { bytes: self.bytes, start, len })
+        Ok(Tables { bytes: self.bytes, start, len, depth: self.depth })
     }
 
     /// Slot `slot`'s vector of structs of `size` bytes, as their bytes.
@@ -291,6 +319,7 @@ pub(crate) struct Tables<'a> {
     bytes: &'a [u8],
     start: usize,
     len: usize,
+    depth: u8,
 }
 
 impl<'a> Tables<'a> {
@@ -299,7 +328,11 @@ impl<'a> Tables<'a> {
     }
 
     pub(crate) fn nth(&self, i: usize) -> Result<Tab<'a>, IpcError> {
-        Tab::at(self.bytes, follow(self.bytes, self.start + 4 * i)?)
+        if i >= self.len {
+            return Err(IpcError::Flatbuffer { what: "an index outside the table vector", at: self.start });
+        }
+        // vector checked start + 4 * len before constructing Tables.
+        Tab::at(self.bytes, follow(self.bytes, self.start + 4 * i)?, self.depth + 1)
     }
 }
 

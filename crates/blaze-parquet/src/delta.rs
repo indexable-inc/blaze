@@ -33,6 +33,9 @@ pub(crate) const MINI: usize = BLOCK / MINIS;
 /// `n` integers (value `i` is `value(i)`) as DELTA_BINARY_PACKED, appended to `out`; `narrow`
 /// takes the deltas of INT32s.
 pub(crate) fn encode<A: Allocator>(out: &mut Vec<u8, A>, n: usize, narrow: bool, value: impl Fn(usize) -> i64) -> Result<(), Refused> {
+    if i32::try_from(n).is_err() {
+        return Err(Refused);
+    }
     let delta = |i: usize| -> i64 {
         if narrow {
             i64::from(value(i).truncate_to::<i32>().wrapping_sub(value(i - 1).truncate_to::<i32>()))
@@ -90,7 +93,9 @@ pub(crate) enum DeltaError {
 fn read_varint(bytes: &[u8], at: &mut usize) -> Result<u64, DeltaError> {
     blaze_leb128::read_u64(bytes, at).map_err(|error| match error {
         blaze_leb128::LebError::Truncated => DeltaError::Truncated,
-        _ => DeltaError::Corrupt("a varint past ten bytes or 64 bits"),
+        blaze_leb128::LebError::Overflow
+        | blaze_leb128::LebError::NotShortest { .. }
+        | blaze_leb128::LebError::PlaceTooSmall { .. } => DeltaError::Corrupt("an invalid delta varint"),
     })
 }
 
@@ -101,16 +106,28 @@ fn unzigzag(raw: u64) -> i64 {
 /// DELTA_BINARY_PACKED integers at the start of `bytes`, each given to `each` (in 64-bit
 /// wrapping arithmetic: an INT32's are its low 32 bits). At most `most` are read; the values
 /// the header says, and the bytes read.
-pub(crate) fn decode(bytes: &[u8], most: usize, mut each: impl FnMut(i64)) -> Result<(usize, usize), DeltaError> {
+pub(crate) fn decode(bytes: &[u8], most: usize, each: impl FnMut(i64)) -> Result<(usize, usize), DeltaError> {
+    decode_width(bytes, most, 64, each)
+}
+
+/// INT32 values, including byte lengths and prefix lengths, wrap at 32 bits.
+pub(crate) fn decode_i32(bytes: &[u8], most: usize, mut each: impl FnMut(i64)) -> Result<(usize, usize), DeltaError> {
+    decode_width(bytes, most, 32, |value| each(i64::from(value.truncate_to::<i32>())))
+}
+
+fn decode_width(bytes: &[u8], most: usize, bits_per_value: u8, mut each: impl FnMut(i64)) -> Result<(usize, usize), DeltaError> {
     let mut at = 0;
     let block = usize::try_from(read_varint(bytes, &mut at)?).map_err(|_| DeltaError::Corrupt("a block past memory"))?;
     let minis = usize::try_from(read_varint(bytes, &mut at)?).map_err(|_| DeltaError::Corrupt("miniblocks past memory"))?;
     let total = usize::try_from(read_varint(bytes, &mut at)?).map_err(|_| DeltaError::Corrupt("values past memory"))?;
     let mut value = unzigzag(read_varint(bytes, &mut at)?);
+    if bits_per_value == 32 && i32::try_from(value).is_err() {
+        return Err(DeltaError::Corrupt("first value past INT32"));
+    }
     if block == 0 || block % 128 != 0 || minis == 0 || block % minis != 0 || (block / minis) % 32 != 0 || block > 1 << 16 {
         return Err(DeltaError::Corrupt("a block not of miniblocks of a multiple of 32 values"));
     }
-    if total > most {
+    if total > most || i32::try_from(total).is_err() {
         return Err(DeltaError::Corrupt("more delta values than the page has room for"));
     }
     if total == 0 {
@@ -122,14 +139,18 @@ pub(crate) fn decode(bytes: &[u8], most: usize, mut each: impl FnMut(i64)) -> Re
     let mut scratch = [0u64; 512];
     while left > 0 {
         let least = unzigzag(read_varint(bytes, &mut at)?);
-        let widths = bytes.get(at..at + minis).ok_or(DeltaError::Truncated)?;
-        at += minis;
+        if bits_per_value == 32 && i32::try_from(least).is_err() {
+            return Err(DeltaError::Corrupt("minimum delta past INT32"));
+        }
+        let end = at.checked_add(minis).ok_or(DeltaError::Truncated)?;
+        let widths = bytes.get(at..end).ok_or(DeltaError::Truncated)?;
+        at = end;
         for &width in widths {
             if left == 0 {
                 break;
             }
-            if width > 64 {
-                return Err(DeltaError::Corrupt("a miniblock wider than 64 bits"));
+            if width > bits_per_value {
+                return Err(DeltaError::Corrupt("a miniblock wider than its physical type"));
             }
             let len = bits::packed_len(mini, width);
             let end = at.checked_add(len).filter(|&it| it <= bytes.len()).ok_or(DeltaError::Truncated)?;
@@ -169,5 +190,9 @@ pub(crate) fn encode_prefixed<'t, A: Allocator>(out: &mut Vec<u8, A>, n: usize, 
 /// The bytes DELTA_BYTE_ARRAY would take for `n` texts, without writing them: the suffixes,
 /// and about a byte a text for the two delta-packed lengths.
 pub(crate) fn prefixed_size<'t>(n: usize, text: impl Fn(usize) -> &'t [u8]) -> usize {
-    (0..n).map(|i| text(i).len() - if i == 0 { 0 } else { shared(text(i - 1), text(i)) }).sum::<usize>() + n
+    (0..n).fold(n, |size, i| {
+        let current = text(i);
+        let prefix = if i == 0 { 0 } else { shared(text(i - 1), current) };
+        size.saturating_add(current.len() - prefix)
+    })
 }

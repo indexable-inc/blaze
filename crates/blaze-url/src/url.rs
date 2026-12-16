@@ -36,8 +36,7 @@ pub enum UrlWhy {
     BadScheme,
     /// Nothing after the scheme's `:`.
     Empty,
-    /// A space, a control byte or a backslash (which some parsers read as `/`, so a URL would
-    /// mean one thing here and another there).
+    /// Whitespace, a control character, a backslash or an incomplete or invalid percent escape.
     Forbidden,
     /// A user or password before the host (`user@host`): a secret does not ride in a name.
     UserInfo,
@@ -54,7 +53,7 @@ impl UrlWhy {
                 "has a scheme that is not a letter then letters, digits, `+`, `-` or `.`"
             }
             UrlWhy::Empty => "has nothing after its scheme",
-            UrlWhy::Forbidden => "holds a space, a control byte or a backslash",
+            UrlWhy::Forbidden => "holds whitespace, a control character, a backslash or an invalid percent escape",
             UrlWhy::UserInfo => "names a user before its host: a secret does not ride in a URL",
             UrlWhy::BadAuthority => "has a host or port after `//` that is none",
         }
@@ -189,7 +188,7 @@ pub struct Url {
     scheme: Scheme,
     origin: Option<Origin>,
     /// The path and query, `/` when there is none; for a URL with no authority, what follows
-    /// the scheme.
+    /// the scheme up to the fragment.
     target: Arc<str>,
 }
 
@@ -209,39 +208,48 @@ impl Url {
         if rest.is_empty() {
             return Err(refuse(UrlWhy::Empty));
         }
-        if rest.bytes().any(|byte| byte <= 0x20 || byte == 0x7f || byte == b'\\') {
+        if rest.chars().any(|ch| ch.is_whitespace() || ch.is_control() || ch == '\\') {
             return Err(refuse(UrlWhy::Forbidden));
         }
-        let Some(after) = rest.strip_prefix("//") else {
-            // alloc: once per name, its text and its target.
-            return Ok(Url { raw: Arc::from(raw), scheme, origin: None, target: Arc::from(rest) });
-        };
-        let end = after.find(['/', '?', '#']).unwrap_or(after.len());
-        let (authority, tail) = after.split_at(end);
-        if authority.contains('@') {
-            return Err(refuse(UrlWhy::UserInfo));
-        }
-        let origin = if authority.is_empty() {
-            None
+        let (authority, tail) = if let Some(after) = rest.strip_prefix("//") {
+            let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+            let (authority, tail) = after.split_at(end);
+            (Some(authority), tail)
         } else {
-            let at = match (HostPort::parse(authority), scheme.default_port()) {
-                (Ok(at), _) => at,
-                (Err(_), Some(port)) => {
-                    HostPort::new(authority, port).map_err(|_| refuse(UrlWhy::BadAuthority))?
-                }
-                (Err(_), None) => return Err(refuse(UrlWhy::BadAuthority)),
+            (None, rest)
+        };
+        let origin = if let Some(host) = authority.filter(|name| !name.is_empty()) {
+            if host.contains('@') {
+                return Err(refuse(UrlWhy::UserInfo));
+            }
+            let at = if host.ends_with(']') || !host.contains(':') {
+                let port = scheme.default_port().ok_or_else(|| refuse(UrlWhy::BadAuthority))?;
+                HostPort::new(host, port)
+            } else {
+                HostPort::parse(host)
             };
+            let at = at.map_err(|_| refuse(UrlWhy::BadAuthority))?;
             // clone: the origin's scheme, a refcount.
             Some(Origin { scheme: scheme.clone(), at })
+        } else if scheme.default_port().is_some() {
+            return Err(refuse(UrlWhy::BadAuthority));
+        } else {
+            None
         };
-        let tail = tail.split('#').next().unwrap_or("");
-        let target: Arc<str> = match tail.as_bytes().first() {
-            // alloc: once per name, its target.
-            Some(b'/') => Arc::from(tail),
-            // alloc: once per name, its target.
-            Some(_) => Arc::from(format!("/{tail}")),
-            // alloc: once per name, its target.
-            None => Arc::from("/"),
+        // Validate escapes even in the fragment, preserving the original spelling.
+        for escape in tail.split('%').skip(1) {
+            if !matches!(escape.as_bytes(), [a, b, ..] if a.is_ascii_hexdigit() && b.is_ascii_hexdigit()) {
+                return Err(refuse(UrlWhy::Forbidden));
+            }
+        }
+        let tail = tail.split_once('#').map_or(tail, |(target, _)| target);
+        // alloc: once per name, its target. Opaque schemes do not gain a leading slash.
+        let target: Arc<str> = if tail.is_empty() {
+            Arc::from("/")
+        } else if authority.is_none() || tail.starts_with('/') {
+            Arc::from(tail)
+        } else {
+            Arc::from(format!("/{tail}"))
         };
         // alloc: once per name, its text.
         Ok(Url { raw: Arc::from(raw), scheme, origin, target })

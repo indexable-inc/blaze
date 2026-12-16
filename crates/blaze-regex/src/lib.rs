@@ -401,7 +401,8 @@ impl<A: Allocator> Regex<A> {
     pub fn capture_index(&self, name: &str) -> Option<usize> {
         for &cap in self.named_captures.as_slice() {
             if self.capture_name(cap) == name {
-                return usize::try_from(cap.group).ok();
+                let Ok(index) = usize::try_from(cap.group) else { return None };
+                return Some(index);
             }
         }
         None
@@ -719,10 +720,10 @@ fn push_group_span<A: Allocator>(
     let Some(end_slot) = start_slot.checked_add(1) else {
         return Ok(());
     };
-    if let (Some(Some(s)), Some(Some(e))) = (slots.get(start_slot), slots.get(end_slot))
-        && let Some(slice) = text.get(*s..*e)
-    {
-        out.try_push_str(slice).map_err(RegexError::alloc)?;
+    if let (Some(Some(s)), Some(Some(e))) = (slots.get(start_slot), slots.get(end_slot)) {
+        if let Some(slice) = text.get(*s..*e) {
+            out.try_push_str(slice).map_err(RegexError::alloc)?;
+        }
     }
     Ok(())
 }

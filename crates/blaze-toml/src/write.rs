@@ -18,7 +18,7 @@ use blaze_text::{Dbg, DebugForm, Put, Show, Shown, Writes as _};
 pub struct DocumentOptions {
     /// Tables this many keys deep or deeper are written `{ inline }`; the root is depth 0, so
     /// with 2, `[dependencies]` gets a header and `serde = { version = "1" }` stays inline, as
-    /// Cargo's manifests are written.
+    /// Cargo's manifests are written. Paths exceeding MOST_KEY_PARTS also switch to inline form.
     pub inline_from_depth: usize,
 }
 
@@ -278,10 +278,10 @@ pub fn write_key<B: Allocator>(key: &str, out: &mut String<B>) {
             _ => {}
         }
     }
-    let form = match (codes, backslash, double, single) {
-        (false, false, false, _) => StringForm::Basic,
-        (false, _, _, false) => StringForm::Literal,
-        _ => StringForm::Basic,
+    let form = if !codes && (backslash || double) && !single {
+        StringForm::Literal
+    } else {
+        StringForm::Basic
     };
     write_string_as(key, form, out);
 }
@@ -375,14 +375,29 @@ enum Entry<'v, A: Allocator> {
     Tables(&'v [Value<A>]),
 }
 
-fn entry<'v, A: Allocator>(value: &'v Value<A>, inline: bool) -> Entry<'v, A> {
+#[derive(Clone, Copy)]
+struct Path {
+    depth: usize,
+}
+
+impl Path {
+    fn child(self) -> Self {
+        Self { depth: self.depth + 1 }
+    }
+}
+
+fn entry<'v, A: Allocator>(value: &'v Value<A>, path: Path, options: DocumentOptions, element: usize) -> Entry<'v, A> {
+    if path.depth >= options.inline_from_depth || path.depth > crate::MOST_KEY_PARTS {
+        return Entry::Plain;
+    }
+    // A nonzero cursor is reached only after checking this immutable list once.
     match value {
-        _ if inline => Entry::Plain,
         Value::Map(map) => Entry::Table(map),
-        Value::List(list) if !list.is_empty() && list.iter().all(|v| matches!(v, Value::Map(_))) => {
+        Value::List(list) if element != 0 || (!list.is_empty() && list.iter().all(|v| matches!(v, Value::Map(_)))) => {
             Entry::Tables(list.as_slice())
         }
-        _ => Entry::Plain,
+        Value::List(_) | Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+        | Value::Text(_) | Value::Bytes(_) => Entry::Plain,
     }
 }
 
@@ -391,7 +406,7 @@ fn entry<'v, A: Allocator>(value: &'v Value<A>, inline: bool) -> Entry<'v, A> {
 /// the path lead to it.
 struct Table<'v, A: Allocator> {
     map: &'v Map<A>,
-    depth: usize,
+    path: Path,
     next: usize,
     element: usize,
     steps: usize,
@@ -416,16 +431,17 @@ pub fn write_document<A: Allocator, B: Allocator + Clone>(
     let scratch = out.allocator().clone();
     let mut steps: Vec<Step<'_>, B> = Vec::new_in(scratch.clone());
     let mut stack = Vec::new_in(scratch);
-    plain(map, 0, out, options, &mut steps)?;
-    stack.push(Table { map, depth: 0, next: 0, element: 0, steps: 0 });
+    let root = Path { depth: 0 };
+    plain(map, root, out, options, &mut steps)?;
+    stack.push(Table { map, path: root, next: 0, element: 0, steps: 0 });
     while let Some(top) = stack.last_mut() {
         let table = *top;
         let Some((key, value)) = table.map.entry_at(table.next) else {
             stack.pop();
             continue;
         };
-        let inline_below = table.depth + 1 >= options.inline_from_depth;
-        let (child, array) = match entry(value, inline_below) {
+        let path = table.path.child();
+        let (child, array) = match entry(value, path, options, table.element) {
             Entry::Plain => {
                 top.next += 1;
                 continue;
@@ -449,12 +465,10 @@ pub fn write_document<A: Allocator, B: Allocator + Clone>(
         };
         steps.truncate(table.steps);
         steps.push(Step::Key(key));
-        let depth = table.depth + 1;
         let header_due = match array {
             true => true,
             false => {
-                let below = depth + 1 >= options.inline_from_depth;
-                child.is_empty() || child.iter().any(|(_, v)| matches!(entry(v, below), Entry::Plain))
+                child.is_empty() || child.iter().any(|(_, v)| matches!(entry(v, path.child(), options, 0), Entry::Plain))
             }
         };
         if header_due {
@@ -463,8 +477,8 @@ pub fn write_document<A: Allocator, B: Allocator + Clone>(
         if array {
             steps.push(Step::Index(table.element));
         }
-        plain(child, depth, out, options, &mut steps)?;
-        stack.push(Table { map: child, depth, next: 0, element: 0, steps: steps.len() });
+        plain(child, path, out, options, &mut steps)?;
+        stack.push(Table { map: child, path, next: 0, element: 0, steps: steps.len() });
     }
     Ok(())
 }
@@ -492,14 +506,13 @@ fn header<B: Allocator>(out: &mut String<B>, steps: &[Step<'_>], array: bool) {
 /// lines; `steps` is as it was after.
 fn plain<'v, A: Allocator, B: Allocator + Clone>(
     map: &'v Map<A>,
-    depth: usize,
+    path: Path,
     out: &mut String<B>,
     options: DocumentOptions,
     steps: &mut Vec<Step<'v>, B>,
 ) -> Result<(), WriteError<B>> {
-    let inline_below = depth + 1 >= options.inline_from_depth;
     for (key, value) in map.iter() {
-        if let Entry::Plain = entry(value, inline_below) {
+        if let Entry::Plain = entry(value, path.child(), options, 0) {
             write_key(key, out);
             out.push_str(" = ");
             steps.push(Step::Key(key));

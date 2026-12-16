@@ -62,7 +62,7 @@ impl WriteOptions {
 /// What JSON cannot say.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Unwritable {
-    /// Bytes, under [`BytesAs::Refuse`].
+    /// Bytes, under [`BytesAs::Refuse`] or with a non-ASCII base64 symbol.
     Bytes,
     /// An infinite or NaN float.
     NonFinite(f64),
@@ -189,8 +189,12 @@ fn fail<A: Allocator, B: Allocator + Clone>(out: &String<B>, walk: &Walk<'_, A, 
 fn newline<B: Allocator>(out: &mut String<B>, style: Style, depth: usize) {
     if let Style::Pretty { indent } = style {
         out.push('\n');
-        for _ in 0..depth * usize::from(indent) {
-            out.push(' ');
+        const SPACES: &str = "                                ";
+        let mut remaining = depth.saturating_mul(usize::from(indent));
+        while remaining > 0 {
+            let chunk = remaining.min(SPACES.len());
+            out.push_str(&SPACES[..chunk]);
+            remaining -= chunk;
         }
     }
 }
@@ -213,7 +217,17 @@ fn leaf_into<A: Allocator, B: Allocator>(
             BytesAs::Refuse => return Err(Unwritable::Bytes),
             BytesAs::Base64(engine) => {
                 out.push('"');
-                engine.encode_append(bytes.as_slice(), out);
+                // Custom alphabets can contain JSON syntax or even invalid UTF-8.
+                // Each full chunk is 16 triples, so only the last can have padding.
+                let mut buf = [0u8; 64];
+                for chunk in bytes.as_slice().chunks(48) {
+                    let n = engine.encode_into(chunk, &mut buf).map_err(|_| Unwritable::Bytes)?;
+                    let text = core::str::from_utf8(&buf[..n]).map_err(|_| Unwritable::Bytes)?;
+                    if !text.is_ascii() {
+                        return Err(Unwritable::Bytes);
+                    }
+                    escape_content(text, out, quote);
+                }
                 out.push('"');
             }
         },
@@ -241,6 +255,11 @@ enum Quote {
 /// `text` as a JSON string.
 fn escape<B: Allocator>(text: &str, out: &mut String<B>, quote: Quote) {
     out.push('"');
+    escape_content(text, out, quote);
+    out.push('"');
+}
+
+fn escape_content<B: Allocator>(text: &str, out: &mut String<B>, quote: Quote) {
     let bytes = text.as_bytes();
     let mut run = 0;
     for (i, &b) in bytes.iter().enumerate() {
@@ -263,7 +282,6 @@ fn escape<B: Allocator>(text: &str, out: &mut String<B>, quote: Quote) {
         run = i + 1;
     }
     out.push_str(&text[run..]);
-    out.push('"');
 }
 
 /// A misuse of the [`Writer`], or what JSON cannot say: the event's index and what.
@@ -375,16 +393,18 @@ impl<'o, B: Allocator, S: Allocator> Writer<'o, B, S> {
                 self.due = Due::First;
             }
             Event::Float(x) if !x.is_finite() => return Err(self.refuse(StreamWhat::NonFinite(x))),
-            scalar => {
+            Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
                 self.before(false)?;
-                match scalar {
+                match *event {
                     Event::Null => self.out.push_str("null"),
                     Event::Bool(true) => self.out.push_str("true"),
                     Event::Bool(false) => self.out.push_str("false"),
                     Event::Int(n) => blaze_own::format_into!(self.out, "{n}"),
                     Event::Float(x) => blaze_own::format_into!(self.out, "{x:?}"),
                     Event::Text(text) => string(text, self.out),
-                    _ => unreachable!("the structural events are matched above"),
+                    Event::Key(_) | Event::StartList | Event::EndList | Event::StartMap | Event::EndMap => {
+                        unreachable!("the structural events are matched above")
+                    }
                 }
                 self.after_value();
             }

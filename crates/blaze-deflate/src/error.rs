@@ -33,7 +33,7 @@ pub enum Why {
     BlockType,
     /// A stored block whose length's complement is not its complement.
     StoredLength { len: u16, nlen: u16 },
-    /// A dynamic block that says it has more than 286 literal/length codes or 30 distance codes.
+    /// A dynamic block declaring more than 286 literal/length codes or 32 distance codes.
     TooManyCodes { literals: u16, distances: u16 },
     /// Lengths that give more codes than the code space holds.
     Oversubscribed(Tree),
@@ -49,7 +49,7 @@ pub enum Why {
     BadCode(Tree),
     /// A symbol DEFLATE never sends: literal/length 286 or 287, distance 30 or 31.
     BadSymbol { tree: Tree, symbol: u16 },
-    /// A match reaching back before the stream's first byte.
+    /// A match reaching beyond the available history.
     TooFar { distance: u32, have: u64 },
     /// The output would pass the most the caller allows ([`crate::Limits::most_out`]).
     OutputOver { most: u64 },
@@ -102,7 +102,7 @@ impl Error {
 
     /// The same fault, found inside a frame of `format` whose header was `header` bytes long.
     pub(crate) const fn framed(self, format: Format, header: u64) -> Error {
-        Error { format, at: self.at + header, why: self.why }
+        Error { format, at: self.at.saturating_add(header), why: self.why }
     }
 }
 
@@ -138,7 +138,7 @@ impl fmt::Display for Why {
             }
             Why::TooManyCodes { literals, distances } => write!(
                 f,
-                "a dynamic block of {literals} literal/length codes and {distances} distance codes (at most 286 and 30)"
+                "a dynamic block of {literals} literal/length codes and {distances} distance codes (at most 286 and 32)"
             ),
             Why::Oversubscribed(tree) => write!(f, "the {tree}'s lengths give more codes than fit"),
             Why::Incomplete(tree) => write!(f, "the {tree}'s lengths leave part of the code unused"),
@@ -148,7 +148,7 @@ impl fmt::Display for Why {
             Why::BadCode(tree) => write!(f, "bits that are no code of the {tree}"),
             Why::BadSymbol { tree, symbol } => write!(f, "the {tree}'s symbol {symbol}, which DEFLATE never sends"),
             Why::TooFar { distance, have } => {
-                write!(f, "a match {distance} bytes back with only {have} bytes written")
+                write!(f, "a match {distance} bytes back with only {have} bytes of history")
             }
             Why::OutputOver { most } => write!(f, "output past the most allowed, {most} bytes"),
             Why::RatioOver { input, output, most_ratio } => write!(

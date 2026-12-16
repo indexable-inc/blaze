@@ -94,25 +94,6 @@ enum Token<A: Allocator> {
     AnyExcept(OwnVec<Class, A>),
 }
 
-/// By value, wherever either is allocated (a derive would ask `A: PartialEq`, which no
-/// allocator is).
-impl<A: Allocator> PartialEq for Token<A> {
-    fn eq(&self, other: &Token<A>) -> bool {
-        match (self, other) {
-            (Token::Char(one), Token::Char(other)) => one == other,
-            (Token::AnyChar, Token::AnyChar)
-            | (Token::AnySequence, Token::AnySequence)
-            | (Token::AnyRecursiveSequence, Token::AnyRecursiveSequence) => true,
-            (Token::AnyWithin(one), Token::AnyWithin(other)) | (Token::AnyExcept(one), Token::AnyExcept(other)) => {
-                one == other
-            }
-            _ => false,
-        }
-    }
-}
-
-impl<A: Allocator> Eq for Token<A> {}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Class {
     One(char),
@@ -200,9 +181,8 @@ impl<'a, A: Allocator + Clone> Pattern<'a, A> {
                             } else if at != chars.len() {
                                 return Err(PatternError { pos: at, refusal: Refusal::RecursiveWildcards });
                             }
-                            // `**/**/` is one; glob keeps a second when it is the only token
-                            // before it (`tokens.len() > 1`), which matches the same.
-                            if !(tokens.len() > 1 && tokens.last() == Some(&Token::AnyRecursiveSequence)) {
+                            // Adjacent recursive components match exactly the same runs as one.
+                            if !matches!(tokens.last(), Some(Token::AnyRecursiveSequence)) {
                                 tokens.push(Token::AnyRecursiveSequence);
                             }
                         }
@@ -285,11 +265,11 @@ impl<'a, A: Allocator + Clone> Pattern<'a, A> {
                         }
                     }
                 }
-                one => {
+                Token::Char(_) | Token::AnyChar | Token::AnyWithin(_) | Token::AnyExcept(_) => {
                     rest[n] = false;
                     for p in 0..n {
                         let c = chars[p];
-                        let takes = match one {
+                        let takes = match token {
                             Token::Char(it) => *it == c,
                             Token::AnyChar => true,
                             Token::AnyWithin(classes) => Class::holds(classes, c),
@@ -306,11 +286,11 @@ impl<'a, A: Allocator + Clone> Pattern<'a, A> {
 
     /// Whether its first token is a literal `.`, so that it may match `.` and `..`.
     fn leading_dot(&self) -> bool {
-        self.tokens.first() == Some(&Token::Char('.'))
+        matches!(self.tokens.first(), Some(Token::Char('.')))
     }
 
     fn recursive(&self) -> bool {
-        self.tokens.len() == 1 && self.tokens[0] == Token::AnyRecursiveSequence
+        self.tokens.len() == 1 && matches!(self.tokens.first(), Some(Token::AnyRecursiveSequence))
     }
 }
 

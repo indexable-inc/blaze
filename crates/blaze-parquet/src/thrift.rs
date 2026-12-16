@@ -55,7 +55,7 @@ impl<'a, A: Allocator> Struct<'a, A> {
     }
 
     fn header(&mut self, id: i16, ty: u8) {
-        let delta = id - self.last;
+        let delta = i32::from(id) - i32::from(self.last);
         if (1..=15).contains(&delta) {
             self.out.push(delta.cast_unsigned().truncate_to::<u8>() << 4 | ty);
         } else {
@@ -152,7 +152,7 @@ impl<'a, A: Allocator> Struct<'a, A> {
         self.header(id, LIST);
         match u8::try_from(len) {
             Ok(short @ 0..15) => self.out.push(short << 4 | ty),
-            _ => {
+            Ok(15..=u8::MAX) | Err(_) => {
                 self.out.push(0xF0 | ty);
                 varint(self.out, len.widen_to::<u64>());
             }
@@ -200,7 +200,9 @@ impl<'a> In<'a> {
     pub(crate) fn varint(&mut self) -> Result<u64, ParquetError> {
         blaze_leb128::read_u64(self.bytes, &mut self.at).map_err(|error| match error {
             blaze_leb128::LebError::Truncated => ParquetError::Truncated { what: "thrift", at: self.bytes.len() },
-            _ => self.bad("a varint past 64 bits"),
+            blaze_leb128::LebError::Overflow => self.bad("a varint past 64 bits"),
+            blaze_leb128::LebError::NotShortest { .. } => self.bad("a nonminimal varint"),
+            blaze_leb128::LebError::PlaceTooSmall { .. } => self.bad("a varint buffer too small"),
         })
     }
 
@@ -222,14 +224,17 @@ impl<'a> In<'a> {
         Ok(self.byte()?.cast_signed())
     }
 
+    // Compact sizes are nonnegative i32s encoded without zigzag.
+    fn size(&mut self) -> Result<usize, ParquetError> {
+        let len = i32::try_from(self.varint()?).map_err(|_| self.bad("a size past i32"))?;
+        usize::try_from(len).map_err(|_| self.bad("a size past memory"))
+    }
+
     pub(crate) fn binary(&mut self) -> Result<&'a [u8], ParquetError> {
-        let len = self.varint()?;
-        let len = usize::try_from(len).map_err(|_| self.bad("a binary longer than memory"))?;
-        if len > self.left() {
-            return Err(ParquetError::Truncated { what: "a thrift binary", at: self.at });
-        }
-        let out = &self.bytes[self.at..self.at + len];
-        self.at += len;
+        let len = self.size()?;
+        let end = self.at.checked_add(len).ok_or_else(|| self.bad("a binary past memory"))?;
+        let out = self.bytes.get(self.at..end).ok_or(ParquetError::Truncated { what: "a thrift binary", at: self.at })?;
+        self.at = end;
         Ok(out)
     }
 
@@ -261,7 +266,7 @@ impl<'a> In<'a> {
         let byte = self.byte()?;
         let ty = byte & 0x0F;
         let len = match byte >> 4 {
-            15 => usize::try_from(self.varint()?).map_err(|_| self.bad("a list longer than memory"))?,
+            15 => self.size()?,
             short => usize::from(short),
         };
         if len > self.left() {
@@ -281,10 +286,10 @@ impl<'a> In<'a> {
 
     /// Into a nested struct or list: refused past [`DEPTH`].
     pub(crate) fn enter(&mut self) -> Result<(), ParquetError> {
-        self.depth += 1;
-        if self.depth > DEPTH {
+        if self.depth >= DEPTH {
             return Err(self.bad("structs nested too deep"));
         }
+        self.depth += 1;
         Ok(())
     }
 
@@ -297,7 +302,9 @@ impl<'a> In<'a> {
         match ty {
             TRUE | FALSE => Ok(()),
             BYTE => self.byte().map(drop),
-            I16 | I32 | I64 => self.varint().map(drop),
+            I16 => self.i16().map(drop),
+            I32 => self.i32().map(drop),
+            I64 => self.i64().map(drop),
             DOUBLE => {
                 if self.left() < 8 {
                     return Err(ParquetError::Truncated { what: "a thrift double", at: self.at });
@@ -317,12 +324,12 @@ impl<'a> In<'a> {
             }
             MAP => {
                 self.enter()?;
-                let len = usize::try_from(self.varint()?).map_err(|_| self.bad("a map longer than memory"))?;
+                let len = self.size()?;
                 if len > 0 {
-                    if len > self.left() {
+                    let types = self.byte()?;
+                    if len > self.left() / 2 {
                         return Err(ParquetError::Truncated { what: "a thrift map", at: self.at });
                     }
-                    let types = self.byte()?;
                     for _ in 0..len {
                         self.skip_element(types >> 4)?;
                         self.skip_element(types & 0x0F)?;
@@ -347,7 +354,10 @@ impl<'a> In<'a> {
     /// An element of a list: a boolean is a byte of its own there.
     fn skip_element(&mut self, ty: u8) -> Result<(), ParquetError> {
         match ty {
-            TRUE | FALSE => self.byte().map(drop),
+            TRUE | FALSE => {
+                let value = self.byte()?;
+                self.bool_of(value).map(drop)
+            }
             _ => self.skip(ty),
         }
     }
@@ -383,7 +393,7 @@ impl<'a> In<'a> {
     ) -> Result<(), ParquetError> {
         self.enter()?;
         let (ty, len) = self.list_head()?;
-        if len > 0 && ty != want {
+        if ty != want {
             return Err(self.bad(what));
         }
         for _ in 0..len {

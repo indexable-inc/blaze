@@ -207,6 +207,25 @@ fn greedy_vs_lazy_and_counted_repetitions() {
 }
 
 #[test]
+fn inline_flag_groups_require_unique_flags_and_a_flag_after_minus() {
+    let h = heap();
+    let a = h.alloc();
+    let lim = RegexLimits::USUAL;
+    for pattern in ["(?ii)", "(?s-s:.)", "(?mm)", "(?i-)", "(?s-:.)"] {
+        let err = Regex::compile(pattern, lim, a).expect_err("invalid flags");
+        assert_eq!(err.kind, RegexErrorKind::InvalidFlag);
+    }
+    let re = Regex::compile(r"^(?i-s:[a-c].)[a-c]$", lim, a).expect("compile");
+    assert!(re.is_match("Béa", lim.most_steps, a).expect("match"));
+    assert!(!re.is_match("BéA", lim.most_steps, a).expect("match"));
+    assert!(!re.is_match("B\na", lim.most_steps, a).expect("match"));
+    for pattern in [r"[a-\w]", r"[\d-a]", r"[\d-\w]"] {
+        let err = Regex::compile(pattern, lim, a).expect_err("shorthand range");
+        assert_eq!(err.kind, RegexErrorKind::InvalidEscape);
+    }
+}
+
+#[test]
 fn inline_flags_replace_all_and_split() {
     let h = heap();
     let a = h.alloc();
