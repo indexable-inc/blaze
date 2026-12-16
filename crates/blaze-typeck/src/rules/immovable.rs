@@ -42,7 +42,7 @@ use crate::world::{Adt, ImplPolarity, Shape, World};
 const MAX_WALK_DEPTH: u8 = 32;
 
 /// Maximum type nodes inspected per `is_ty_immovable` query (Rule 18).
-const MAX_WALK_STEPS: usize = 4096;
+const MAX_WALK_STEPS: usize = 32_768;
 
 /// Maximum AST worklist steps per body in `check_immovable` (Rule 18).
 const MAX_BODY_STEPS: usize = 65_536;
@@ -62,18 +62,19 @@ enum UseCtx {
 #[derive(Clone, Copy)]
 enum EnvEntry<'w> {
     Live(Ty),
-    Portable { tys: PTys<'w>, ty: PTy, env: Option<u32> },
+    Portable { owner: ItemKey, tys: PTys<'w>, ty: PTy, env: Option<u32> },
 }
 
 /// Explicit worklist item for transitive immovability walks.
 #[derive(Clone, Copy)]
 enum TyWork<'w> {
     Live(Ty, u8),
-    Portable { tys: PTys<'w>, ty: PTy, env: Option<u32>, depth: u8 },
+    Portable { owner: ItemKey, tys: PTys<'w>, ty: PTy, env: Option<u32>, depth: u8 },
 }
 
 fn push_adt_fields<'w>(
     work: &mut Vec<TyWork<'w>, Alloc<'_>>,
+    owner: ItemKey,
     adt: Adt<'w>,
     env: Option<u32>,
     depth: u8,
@@ -85,7 +86,7 @@ fn push_adt_fields<'w>(
             len: v.fields.len,
         }))?;
         for f in fields {
-            work.push(TyWork::Portable { tys: adt.types, ty: f.ty, env, depth });
+            work.push(TyWork::Portable { owner, tys: adt.types, ty: f.ty, env, depth });
         }
     }
     Ok(())
@@ -135,9 +136,18 @@ impl<'a> ImmovableCache<'a> {
         true
     }
 
-    fn record_movable(&mut self, root_ty: Ty, no_args: Option<ItemKey>, _: ExhaustedWorklist) {
+    fn record_movable(
+        &mut self,
+        root_ty: Ty,
+        no_args: Option<ItemKey>,
+        visited_no_args: &blaze_hash::HashSet<ItemKey, Alloc<'a>>,
+        _: ExhaustedWorklist,
+    ) {
         if let Some(root_k) = no_args {
             self.adt_no_args_memo.entry(root_k).or_insert(false);
+        }
+        for &k in visited_no_args.iter() {
+            self.adt_no_args_memo.entry(k).or_insert(false);
         }
         self.ty_memo.insert(root_ty, false);
     }
@@ -758,7 +768,10 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
         let mut envs: Vec<EnvEntry<'w>, Alloc<'a>> = Vec::new_in(self.alloc);
         let mut env_ranges: Vec<(u32, u32), Alloc<'a>> = Vec::new_in(self.alloc);
         let env_index = |len: usize| u32::try_from(len).map_err(|_| CheckError::Limit(Limit::Steps));
-        let mut visited_no_args = blaze_hash::HashSet::new_in(self.alloc);
+        let mut visited_no_args: blaze_hash::HashSet<ItemKey, Alloc<'a>> = blaze_hash::HashSet::new_in(self.alloc);
+        let mut visited_live: blaze_hash::HashSet<Ty, Alloc<'a>> = blaze_hash::HashSet::new_in(self.alloc);
+        let mut visited_portable: blaze_hash::HashSet<(ItemKey, PTy, Option<u32>), Alloc<'a>> =
+            blaze_hash::HashSet::new_in(self.alloc);
 
         let mut steps = 0usize;
 
@@ -773,6 +786,15 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                         return Err(Stop::Error(CheckError::Limit(Limit::Steps)));
                     }
                     let t = self.ty.shallow_resolve(t);
+                    if let Some(&cached) = cache.ty_memo.get(&t) {
+                        if cached {
+                            return Ok(cache.record_immovable(root_ty, root));
+                        }
+                        continue;
+                    }
+                    if !visited_live.insert(t) {
+                        continue;
+                    }
                     match self.view(t) {
                         TyView::Adt(k, args) => {
                             if Some(k) == phantom_data || Some(k) == owned_box {
@@ -812,7 +834,7 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                             } else {
                                 None
                             };
-                            push_adt_fields(&mut work, adt, env_id, depth + 1)?;
+                            push_adt_fields(&mut work, k, adt, env_id, depth + 1)?;
                         }
                         TyView::Tuple(l) | TyView::Record(_, l) | TyView::Union(l) => {
                             let n = self.ty.list_len(l);
@@ -854,9 +876,12 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                         | TyView::Foreign(_) => {}
                     }
                 }
-                TyWork::Portable { tys, ty, env, depth } => {
+                TyWork::Portable { owner, tys, ty, env, depth } => {
                     if depth >= MAX_WALK_DEPTH {
                         return Err(Stop::Error(CheckError::Limit(Limit::Steps)));
+                    }
+                    if !visited_portable.insert((owner, ty, env)) {
+                        continue;
                     }
                     let node = tys.node(ty)?;
                     match node {
@@ -867,13 +892,14 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                                 && let Some(&entry) = envs.get((start + ix) as usize)
                             {
                                 match entry {
-                                    EnvEntry::Live(t) => work.push(TyWork::Live(t, depth + 1)),
-                                    EnvEntry::Portable { tys: ptys, ty: pty, env: penv } => {
+                                    EnvEntry::Live(t) => work.push(TyWork::Live(t, depth)),
+                                    EnvEntry::Portable { owner: powner, tys: ptys, ty: pty, env: penv } => {
                                         work.push(TyWork::Portable {
+                                            owner: powner,
                                             tys: ptys,
                                             ty: pty,
                                             env: penv,
-                                            depth: depth + 1,
+                                            depth,
                                         });
                                     }
                                 }
@@ -910,23 +936,24 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                                 let id = env_index(env_ranges.len())?;
                                 start.checked_add(args.len).ok_or(CheckError::Limit(Limit::Steps))?;
                                 for &a in arg_slice {
-                                    envs.push(EnvEntry::Portable { tys, ty: a, env });
+                                    envs.push(EnvEntry::Portable { owner, tys, ty: a, env });
                                 }
                                 env_ranges.push((start, args.len));
                                 Some(id)
                             } else {
                                 None
                             };
-                            push_adt_fields(&mut work, adt, child_env, depth + 1)?;
+                            push_adt_fields(&mut work, k, adt, child_env, depth + 1)?;
                         }
                         PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) => {
                             let elems = tys.list(l)?;
                             for &el in elems {
-                                work.push(TyWork::Portable { tys, ty: el, env, depth: depth + 1 });
+                                work.push(TyWork::Portable { owner, tys, ty: el, env, depth: depth + 1 });
                             }
                         }
                         PNode::Array(e, _) | PNode::Slice(e) | PNode::Pat(e, _) => {
                             work.push(TyWork::Portable {
+                                owner,
                                 tys,
                                 ty: e,
                                 env,
@@ -970,7 +997,7 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
             } else {
                 None
             };
-            cache.record_movable(root_ty, no_args, ExhaustedWorklist(()));
+            cache.record_movable(root_ty, no_args, &visited_no_args, ExhaustedWorklist(()));
         }
         Ok(false)
     }
