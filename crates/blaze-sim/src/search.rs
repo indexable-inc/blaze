@@ -145,7 +145,7 @@ impl Config {
     }
 }
 
-/// What the person gave from outside. A tape excludes a seed and a count.
+/// What the person gave from outside. At most one of a tape, a seed or a positive count.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Given {
     /// Run this seed alone (and shrink it if it fails).
@@ -184,25 +184,35 @@ impl Given {
             }
             None => None,
         };
+        Self::validate_selection(seed, seeds, tape.is_some())?;
+        let tape = match tape {
+            Some(text) => Some(text::parse(text).map_err(|error| GivenError::Tape { error })?),
+            None => None,
+        };
+        Ok(Given { seed, seeds, tape })
+    }
+
+    // Public fields let callers construct the same selection without parsing the environment.
+    #[blaze::pure]
+    #[blaze::nonblocking]
+    fn validate_selection(
+        seed: Option<u64>,
+        seeds: Option<u32>,
+        has_tape: bool,
+    ) -> Result<(), GivenError> {
         if seeds == Some(0) {
             return Err(GivenError::ZeroSeeds);
         }
-        let tape = match tape {
-            Some(text) => {
-                if seed.is_some() {
-                    return Err(GivenError::TapeWith { setting: SEED });
-                }
-                if seeds.is_some() {
-                    return Err(GivenError::TapeWith { setting: SEEDS });
-                }
-                Some(text::parse(text).map_err(|error| GivenError::Tape { error })?)
-            }
-            None => None,
-        };
+        if has_tape && seed.is_some() {
+            return Err(GivenError::TapeWith { setting: SEED });
+        }
+        if has_tape && seeds.is_some() {
+            return Err(GivenError::TapeWith { setting: SEEDS });
+        }
         if seed.is_some() && seeds.is_some() {
             return Err(GivenError::SeedWithSeeds);
         }
-        Ok(Given { seed, seeds, tape })
+        Ok(())
     }
 }
 
@@ -567,26 +577,15 @@ pub struct Search {
 }
 
 impl Search {
-    /// A search of `config`. A `Given` with a tape and a seed or a count (which `Given::parse`
-    /// refuses) panics, naming both. `ObserveMode::Enforce` is judged by the driver once the
+    /// A search of `config`. A `Given` mixing selections or requesting zero seeds panics
+    /// with the same reason as `Given::parse`. `ObserveMode::Enforce` is judged by the driver once the
     /// search is done (check.rs `enforced`), from `tally`; the search itself observes either way.
     #[blaze::pure]
     #[blaze::nonblocking]
     pub fn new(config: Config) -> Search {
         let given = &config.given;
-        if let Some(tape) = &given.tape {
-            if let Some(seed) = given.seed {
-                panic!(
-                    "blaze-sim: a given tape excludes a given seed, and this `Given` has both: a tape of {} values and seed {seed}",
-                    tape.len()
-                );
-            }
-            if let Some(seeds) = given.seeds {
-                panic!(
-                    "blaze-sim: a given tape excludes a given count, and this `Given` has both: a tape of {} values and a count of {seeds}",
-                    tape.len()
-                );
-            }
+        if let Err(error) = Given::validate_selection(given.seed, given.seeds, given.tape.is_some()) {
+            panic!("blaze-sim: {error}");
         }
         let (stage, first_seed, count) = match (&given.tape, given.seed) {
             (Some(_), _) => (Stage::Given, 0, 1),

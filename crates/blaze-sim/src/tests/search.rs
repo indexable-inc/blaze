@@ -342,6 +342,20 @@ fn final_replay_checks_even_calm_draws_with_the_same_failure_origin() {
 }
 
 #[test]
+#[should_panic(expected = "excludes `BLAZE_SIM_SEEDS`")]
+fn a_direct_seed_cannot_silently_replace_a_run() {
+    let given = Given { seed: Some(7), seeds: Some(1000), tape: None };
+    let _search = Search::new(Config::DEFAULT.given(given));
+}
+
+#[test]
+#[should_panic(expected = "`BLAZE_SIM_SEEDS` is 0")]
+fn a_direct_count_cannot_request_zero_seeds() {
+    let given = Given { seeds: Some(0), ..Given::NOTHING };
+    let _search = Search::new(Config::DEFAULT.given(given));
+}
+
+#[test]
 fn a_given_seed_runs_alone_and_is_shrunk() {
     let config = Config::DEFAULT.given(Given { seed: Some(7), seeds: None, tape: None });
     let (verdict, phases) = phases(Search::new(config), |tape| at_least(tape, 1));

@@ -824,6 +824,52 @@ fn new_rules_are_off_until_named() {
 }
 
 #[test]
+fn item_rules_round_trip_through_the_tool_registry() {
+    use blaze_lint_defs::{BLAZE_TOOL, Store, groups};
+
+    let store = Store::default();
+    for rule in Rule::ALL {
+        assert_eq!(Rule::from_name(rule.name()), Some(rule));
+        if let Some(name) = rule.lint() {
+            assert_eq!(Rule::from_lint(name), Some(rule));
+            let [lint] = store.lints_named(Some(BLAZE_TOOL), name) else {
+                panic!("expected one registered Blaze lint for {name}");
+            };
+            assert_eq!(lint.name.strip_prefix("blaze::"), Some(name));
+            assert_eq!(Rule::lint_bits(name), rule.bit());
+            if lint.default_level.is_error() {
+                assert_eq!(Step::Edition.levels().of(rule), Level::Error, "{name}");
+                assert_eq!(Step::Strict.levels().of(rule), Level::Error, "{name}");
+            }
+            for group in groups() {
+                if let Some(short) = group.name.strip_prefix("blaze::") {
+                    assert_eq!(Rule::lint_bits(short) & rule.bit() != 0, group.has(lint.id()), "{short}: {name}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn root_and_local_attributes_resolve_tool_groups_and_aliases() {
+    let marks = RootMarks::read("#![forbid(blaze::general)]\n#![warn(blaze::shared_lock, blaze::std_hashmap)]");
+    assert_eq!(marks.levels.of(Rule::SharedLock), Some(LevelSet::Forbid));
+    assert_eq!(marks.levels.of(Rule::AmbientHasher), Some(LevelSet::Warn));
+    assert_eq!(marks.levels.of(Rule::DiscardedError), None);
+    assert!(marks.denies(Rule::WildcardEnumMatch));
+    let rules = marks.rules(Step::Rust.rules());
+    assert!(rules.runs(Rule::SharedLock));
+    assert!(!rules.runs(Rule::WildcardEnumMatch));
+    let group = RootMarks::read(r#"#![expect(blaze::general, reason = "legacy")]"#);
+    assert_eq!(group.levels.of(Rule::SharedLock), Some(LevelSet::Allow));
+    assert_eq!(group.levels.of(Rule::PreferExpectOverAllow), None);
+    let direct = RootMarks::read(r#"#![expect(blaze::prefer_expect_over_allow, reason = "generated")]"#);
+    assert_eq!(direct.levels.of(Rule::PreferExpectOverAllow), Some(LevelSet::Allow));
+    let text = r#"#[expect(blaze::general, reason = "legacy")] fn f() { #[expect(foo)] let a = 0; }"#;
+    assert_eq!(kinds(Rule::PreferExpectOverAllow, text), ["expect-without-reason"]);
+}
+
+#[test]
 fn wildcard_enum_match_is_controlled_by_typed_lint_levels() {
     let rule = Rule::WildcardEnumMatch;
     assert_eq!(rule.id(), 99);

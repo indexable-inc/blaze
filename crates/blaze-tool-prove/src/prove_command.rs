@@ -3507,15 +3507,13 @@ fn extract_unsafe_ops_rec<'s, 'a>(
     depth: u32,
     alloc: Alloc<'a>,
     out: &mut Scratch<'a, ExtractedUnsafeOp<'s, 'a>>,
-) {
+) -> Result<(), &'static str> {
     if depth >= MAX_EXPR_DEPTH {
-        return;
+        return Err("unsafe operation extraction exceeded the expression depth limit");
     }
-    let Some(nd) = tree.get(node) else {
-        return;
-    };
+    let nd = tree.get(node).ok_or("missing syntax node during unsafe operation extraction")?;
     if nd.kind == SyntaxKind::FN {
-        return;
+        return Ok(());
     }
     let span_offset = nd.start.saturating_sub(fn_start);
 
@@ -3721,8 +3719,9 @@ fn extract_unsafe_ops_rec<'s, 'a>(
     }
 
     for c in tree.children(node) {
-        extract_unsafe_ops_rec(tree, c, fn_start, callees, depth + 1, alloc, out);
+        extract_unsafe_ops_rec(tree, c, fn_start, callees, depth + 1, alloc, out)?;
     }
+    Ok(())
 }
 
 fn collect_unsafe_blocks_rec<'s, 'a>(
@@ -3736,15 +3735,20 @@ fn collect_unsafe_blocks_rec<'s, 'a>(
     depth: u32,
     alloc: Alloc<'a>,
     out: &mut Scratch<'a, DiscoveredUnsafe<'s, 'a>>,
-) {
-    if depth >= MAX_EXPR_DEPTH {
-        return;
-    }
-    let Some(n) = tree.get(node) else {
-        return;
-    };
+) -> Result<(), &'static str> {
+    let n = tree.get(node).ok_or("missing syntax node during unsafe block discovery")?;
     if n.kind == SyntaxKind::FN {
-        return;
+        return Ok(());
+    }
+    if depth >= MAX_EXPR_DEPTH {
+        // Nodes are stored in preorder. A complete scan of this subtree can
+        // rule out an unsafe block without descending further on the stack.
+        let start = usize::try_from(node).map_err(|_| "invalid unsafe subtree index")?;
+        let tail = tree.nodes.as_slice().get(start..).ok_or("missing unsafe subtree")?;
+        if tail.iter().take_while(|child| child.start < n.end).any(|child| child.kind == SyntaxKind::UNSAFE_KW) {
+            return Err("unsafe block discovery exceeded the expression depth limit");
+        }
+        return Ok(());
     }
 
     // Track `if cond { ... } else { ... }` branch conditions cleanly.
@@ -3763,14 +3767,14 @@ fn collect_unsafe_blocks_rec<'s, 'a>(
             let cond_src = node_source(tree, exprs[0]);
             collect_unsafe_blocks_rec(
                 tree, exprs[0], Some(node), fn_start, callees, guards, locals, depth + 1, alloc, out,
-            );
+            )?;
             let saved_g = guards.len();
             if !cond_src.is_empty() {
                 with alloc = alloc { guards.push(PathGuard { cond_src, negated: false }) };
             }
             collect_unsafe_blocks_rec(
                 tree, exprs[1], Some(node), fn_start, callees, guards, locals, depth + 1, alloc, out,
-            );
+            )?;
             guards.truncate(saved_g);
             if count >= 3 && exprs[2] != NO_NODE {
                 let saved_else = guards.len();
@@ -3779,10 +3783,10 @@ fn collect_unsafe_blocks_rec<'s, 'a>(
                 }
                 collect_unsafe_blocks_rec(
                     tree, exprs[2], Some(node), fn_start, callees, guards, locals, depth + 1, alloc, out,
-                );
+                )?;
                 guards.truncate(saved_else);
             }
-            return;
+            return Ok(());
         }
     }
 
@@ -3798,7 +3802,9 @@ fn collect_unsafe_blocks_rec<'s, 'a>(
             snapped_locals.extend_from_slice(locals.as_slice());
         };
         let mut ops: Scratch<'a, ExtractedUnsafeOp<'s, 'a>> = with alloc = alloc { Scratch::new() };
-        extract_unsafe_ops_rec(tree, node, fn_start, callees, depth + 1, alloc, &mut ops);
+        if !has_trust {
+            extract_unsafe_ops_rec(tree, node, fn_start, callees, depth + 1, alloc, &mut ops)?;
+        }
         let span_offset = n.start.saturating_sub(fn_start);
         with alloc = alloc {
             out.push(DiscoveredUnsafe {
@@ -3810,17 +3816,17 @@ fn collect_unsafe_blocks_rec<'s, 'a>(
                 ops,
             })
         };
-        return;
+        return Ok(());
     }
 
     if n.kind == SyntaxKind::STMT_LIST {
         let saved_g = guards.len();
         let saved_l = locals.len();
         for c in tree.children(node) {
-            let Some(ch) = tree.get(c) else { continue };
+            let ch = tree.get(c).ok_or("missing statement during unsafe block discovery")?;
             collect_unsafe_blocks_rec(
                 tree, c, Some(node), fn_start, callees, guards, locals, depth + 1, alloc, out,
-            );
+            )?;
             // Record `let name = init;` bindings for subsequent statements.
             if ch.kind == SyntaxKind::LET_STMT {
                 let mut bname: Option<&'s str> = None;
@@ -3874,14 +3880,15 @@ fn collect_unsafe_blocks_rec<'s, 'a>(
         }
         guards.truncate(saved_g);
         locals.truncate(saved_l);
-        return;
+        return Ok(());
     }
 
     for c in tree.children(node) {
         collect_unsafe_blocks_rec(
             tree, c, Some(node), fn_start, callees, guards, locals, depth + 1, alloc, out,
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// Symbolic parameter descriptor inside one `VerifyIr` session (for `ValidEntryArgs` + lowering).
@@ -4068,6 +4075,7 @@ struct VerifyLowerCtx<'id, 'r, 's, 'a> {
     ir: &'r mut VerifyIr<'id>,
     branded: &'r BrandedAlloc<'id, Alloc<'a>>,
     params: &'r [FnParamModel<'s>],
+    stable_names: &'r BTreeMap<&'s str, bool>,
     aliases: Guarded<'a, BTreeMap<&'s str, &'s str>>,
     vars: Guarded<'a, BTreeMap<&'r str, VarId>>,
     alloc: Alloc<'a>,
@@ -4133,6 +4141,9 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
                 return self.resolve_ptr_param(inner, depth + 1);
             }
         }
+        if self.stable_names.get(s) != Some(&true) {
+            return None;
+        }
         if let Some(p) = self.find_param(s) {
             return Some(p);
         }
@@ -4141,9 +4152,10 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
     }
 
     fn lookup_var(&mut self, name: &'r str) -> Option<VarId> {
-        if let Some(p) = self.find_param(name)
-            && let Some(v) = p.val_var
-        {
+        if self.stable_names.get(name) != Some(&true) {
+            return None;
+        }
+        if let Some(v) = self.find_param(name).and_then(|p| p.val_var) {
             return Some(v);
         }
         if let Some(&var) = self.vars.0.get(name) {
@@ -4157,7 +4169,7 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
     fn lower_expr_src(
         &mut self,
         src: &'r str,
-        subst: &[(&str, usize, &'s str)],
+        subst: Option<&[(&str, usize, &'s str)]>,
         depth: u32,
     ) -> Option<VerifyExprId> {
         if depth >= 32 {
@@ -4171,7 +4183,7 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
     fn lower_pred_src(
         &mut self,
         src: &'r str,
-        subst: &[(&str, usize, &'s str)],
+        subst: Option<&[(&str, usize, &'s str)]>,
         depth: u32,
     ) -> Option<VerifyPredId> {
         if depth >= 32 {
@@ -4186,7 +4198,7 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
         &mut self,
         tree: &CstTree<'r, '_>,
         node: u32,
-        subst: &[(&str, usize, &'s str)],
+        subst: Option<&[(&str, usize, &'s str)]>,
         depth: u32,
     ) -> Option<VerifyExprId> {
         if depth >= 32 {
@@ -4213,8 +4225,11 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
             }
             SyntaxKind::PATH_EXPR => {
                 let name = node_source(tree, node);
-                if let Some(arg_src) = Self::argument(subst, name) {
-                    return self.lower_expr_src(arg_src, &[], depth + 1);
+                // A callee's free names are never bindings in the caller, even
+                // when the callee has zero parameters. Only actuals switch scope.
+                if let Some(bindings) = subst {
+                    let arg_src = Self::argument(bindings, name)?;
+                    return self.lower_expr_src(arg_src, None, depth + 1);
                 }
                 let var = self.lookup_var(name)?;
                 self.ir.var(var, self.branded).ok()
@@ -4226,12 +4241,12 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
                     .and_then(|nr| tree.find_token(nr, SyntaxKind::IDENT, 0))?;
                 if method == "len" {
                     let recv_raw = node_source(tree, recv);
-                    let resolved_recv = Self::argument(subst, recv_raw).unwrap_or(recv_raw);
-                    if let Some(param) = self.resolve_ptr_param(resolved_recv, 0)
-                        && let Some(len_var) = param.entry_facts.and_then(|facts| facts.slice_len)
-                    {
-                        return self.ir.var(len_var, self.branded).ok();
-                    }
+                    let resolved_recv = match subst {
+                        Some(bindings) => Self::argument(bindings, recv_raw)?,
+                        None => recv_raw,
+                    };
+                    let len_var = self.resolve_ptr_param(resolved_recv, 0)?.entry_facts?.slice_len?;
+                    return self.ir.var(len_var, self.branded).ok();
                 }
                 None
             }
@@ -4268,7 +4283,7 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
         &mut self,
         tree: &CstTree<'r, '_>,
         node: u32,
-        subst: &[(&str, usize, &'s str)],
+        subst: Option<&[(&str, usize, &'s str)]>,
         depth: u32,
     ) -> Option<VerifyPredId> {
         if depth >= 32 {
@@ -4303,7 +4318,10 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
                     .first_child_of_kind(node, SyntaxKind::NAME_REF)
                     .and_then(|nr| tree.find_token(nr, SyntaxKind::IDENT, 0))?;
                 let recv_raw = node_source(tree, recv);
-                let resolved_recv = Self::argument(subst, recv_raw).unwrap_or(recv_raw);
+                let resolved_recv = match subst {
+                    Some(bindings) => Self::argument(bindings, recv_raw)?,
+                    None => recv_raw,
+                };
                 let param = self.resolve_ptr_param(resolved_recv, 0)?.entry_facts?;
                 match method {
                     "is_null" => {
@@ -4470,20 +4488,20 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
             Some(match access {
                 PointerAccess::Element => DerefAccess::zero_offset_element(self.ir, base, self.branded),
                 PointerAccess::Indexed(index) => {
-                    let offset = self.lower_expr_src(index, &[], 0)?;
+                    let offset = self.lower_expr_src(index, None, 0)?;
                     DerefAccess::single_element(self.ir, base, offset, self.branded)
                 }
                 PointerAccess::Extent(count) => {
-                    let width = self.lower_expr_src(count, &[], 0)?;
+                    let width = self.lower_expr_src(count, None, 0)?;
                     DerefAccess::extent(self.ir, base, width, self.branded)
                 }
                 PointerAccess::OnePastEnd(expr) => {
-                    let offset = self.lower_expr_src(expr, &[], 0)?;
+                    let offset = self.lower_expr_src(expr, None, 0)?;
                     DerefAccess::one_past_end(self.ir, base, offset, self.branded)
                 }
                 PointerAccess::Sub(expr) => {
                     // sub(n) displaces the pointer by -n from its allocation base.
-                    let amount = self.lower_expr_src(expr, &[], 0)?;
+                    let amount = self.lower_expr_src(expr, None, 0)?;
                     self.ir.neg(amount, self.branded).and_then(|offset| {
                         DerefAccess::one_past_end(self.ir, base, offset, self.branded)
                     })
@@ -4519,6 +4537,7 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
     budget: ProveBudget,
     item_name: &str,
     blk: &DiscoveredUnsafe<'s, 'a>,
+    stable_names: &BTreeMap<&'s str, bool>,
     callees: &[UnsafeCalleeEntry<'s, 'a>],
     alloc: Alloc<'a>,
     branded: &BrandedAlloc<'id, Alloc<'a>>,
@@ -4562,6 +4581,7 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
         ir: &mut ir,
         branded,
         params: params.as_slice(),
+        stable_names,
         aliases,
         vars: guard(BTreeMap::new(), alloc),
         alloc,
@@ -4569,11 +4589,12 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
 
     let mut conjoin_clause = |clause| {
         for expr_node in tree.children(clause) {
-            if tree.get(expr_node).is_some_and(|nd| is_expr_kind(nd.kind))
-                && let Some(p) = lower.lower_pred_src(node_source(tree, expr_node), &[], 0)
-                && let Ok(next) = lower.ir.and(caller_ctx, p, branded)
-            {
-                caller_ctx = next;
+            if tree.get(expr_node).is_some_and(|nd| is_expr_kind(nd.kind)) {
+                if let Some(p) = lower.lower_pred_src(node_source(tree, expr_node), None, 0) {
+                    if let Ok(next) = lower.ir.and(caller_ctx, p, branded) {
+                        caller_ctx = next;
+                    }
+                }
             }
         }
     };
@@ -4603,21 +4624,21 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
     }
     // Conjoin scalar local `let x = expr;` equalities (e.g. `let n = s.len();`).
     for lb in blk.locals.as_slice() {
-        if let Some(rhs) = lower.lower_expr_src(lb.init_src, &[], 0)
-            && let Ok(var) = lower.ir.add_var(lb.name, IntSort::Int, branded)
-        {
-            with alloc = alloc { let _ = lower.vars.0.insert(lb.name, var); };
-            if let Ok(lhs) = lower.ir.var(var, branded)
-                && let Ok(eq) = lower.ir.eq(lhs, rhs, branded)
-                && let Ok(next) = lower.ir.and(caller_ctx, eq, branded)
-            {
-                caller_ctx = next;
+        if let Some(rhs) = lower.lower_expr_src(lb.init_src, None, 0) {
+            if let Ok(var) = lower.ir.add_var(lb.name, IntSort::Int, branded) {
+                with alloc = alloc { let _ = lower.vars.0.insert(lb.name, var); };
+                let next = lower.ir.var(var, branded)
+                    .and_then(|lhs| lower.ir.eq(lhs, rhs, branded))
+                    .and_then(|eq| lower.ir.and(caller_ctx, eq, branded));
+                if let Ok(next) = next {
+                    caller_ctx = next;
+                }
             }
         }
     }
     // Conjoin dominating `if` / early-return path guards.
     for g in blk.path_guards.as_slice() {
-        if let Some(mut p) = lower.lower_pred_src(g.cond_src, &[], 0) {
+        if let Some(mut p) = lower.lower_pred_src(g.cond_src, None, 0) {
             if g.negated {
                 if let Ok(np) = lower.ir.not(p, branded) {
                     p = np;
@@ -4646,7 +4667,7 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
         push(PendingObligation {
             kind: CustomInvariant,
             span_offset: blk.span_offset,
-            goal: lower.lower_pred_src(pred_src, &[], 0),
+            goal: lower.lower_pred_src(pred_src, None, 0),
             label: format_scratch(alloc, format_args!("#[blaze::proof({pred_src})]")),
             callee_spec: None,
         });
@@ -4685,6 +4706,14 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
                     push(contract(None, label));
                     continue;
                 }
+                if callee.param_names.len() != args.len() {
+                    return report_refused(
+                        item_name,
+                        ObligationKind::UnsafeProof,
+                        format_scratch(alloc, format_args!("argument count mismatch for unsafe fn `{}`", callee.name)),
+                        alloc,
+                    );
+                }
                 let mut subst = with alloc = alloc { Scratch::new() };
                 let pairs = callee.param_names.as_slice().iter().zip(args.as_slice());
                 for (index, (&param, &arg)) in pairs.enumerate() {
@@ -4693,7 +4722,7 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
                 subst.sort_unstable_by_key(|&(param, index, _)| (param, index));
                 for req in callee.requires_srcs.as_slice() {
                     let src = req.0.as_str();
-                    let goal = lower.lower_pred_src(src, subst.as_slice(), 0);
+                    let goal = lower.lower_pred_src(src, Some(subst.as_slice()), 0);
                     let label = format_scratch(alloc, format_args!(
                         "unsafe fn `{}` requires `{src}`", callee.name,
                     ));
@@ -4797,7 +4826,7 @@ fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
             ExtractedUnsafeOp::Assume { cond_expr, span_offset } => {
                 let (goal, label) = match cond_expr {
                     Some(cond) => (
-                        lower.lower_pred_src(cond, &[], 0),
+                        lower.lower_pred_src(cond, None, 0),
                         format_scratch(alloc, format_args!("assume(`{cond}`)")),
                     ),
                     None => (
@@ -4996,11 +5025,14 @@ fn prove_unsafe_blocks_in_fn<'id, 'a, 's>(
     telemetry: &mut UnsafeProveTelemetry,
     reports: &mut Scratch<'a, ObligationReport<'a>>,
 ) {
+    if fn_has_trust {
+        return;
+    }
     let fn_start = tree.get(fn_node).map_or(0, |n| n.start);
     let mut guards: Scratch<'a, PathGuard<'s>> = with alloc = alloc { Scratch::new() };
     let mut locals: Scratch<'a, LocalBinding<'s>> = with alloc = alloc { Scratch::new() };
     let mut blocks: Scratch<'a, DiscoveredUnsafe<'s, 'a>> = with alloc = alloc { Scratch::new() };
-    collect_unsafe_blocks_rec(
+    if let Err(reason) = collect_unsafe_blocks_rec(
         tree,
         body_node,
         None,
@@ -5011,9 +5043,34 @@ fn prove_unsafe_blocks_in_fn<'id, 'a, 's>(
         0,
         alloc,
         &mut blocks,
-    );
+    ) {
+        with alloc = alloc { reports.push(report_refused(
+            qual, ObligationKind::UnsafeProof, copy_text(reason, alloc), alloc,
+        )) };
+        return;
+    }
     if blocks.is_empty() {
         return;
+    }
+
+    // The expression lowerer has names but no binding IDs or assignment versions.
+    // Only reuse entry facts for immutable, unique bindings, including inside unsafe.
+    let mut stable_names = guard(BTreeMap::new(), alloc);
+    if let Some(function) = tree.get(fn_node) {
+        let mut id = fn_node;
+        while let Some(part) = tree.get(id) {
+            if id == NO_NODE || part.start >= function.end {
+                break;
+            }
+            if part.kind == SyntaxKind::IDENT_PAT {
+                if let Some(name) = tree.find_token(id, SyntaxKind::IDENT, 0) {
+                    let stable = tree.first_child_of_kind(id, SyntaxKind::MUT_KW).is_none()
+                        && !stable_names.0.contains_key(name);
+                    with alloc = alloc { let _ = stable_names.0.insert(name, stable); };
+                }
+            }
+            id += 1;
+        }
     }
 
     // Only the obligation suffix varies within this function.
@@ -5026,7 +5083,7 @@ fn prove_unsafe_blocks_in_fn<'id, 'a, 's>(
             with alloc = item_name.1 { format_into(&mut item_name.0, format_args!("#{idx}")); }
         }
 
-        if blk.has_trust || fn_has_trust {
+        if blk.has_trust {
             continue;
         }
 
@@ -5047,6 +5104,7 @@ fn prove_unsafe_blocks_in_fn<'id, 'a, 's>(
                 opts.budget,
                 item_name.0.as_str(),
                 blk,
+                &stable_names.0,
                 callees,
                 alloc,
                 branded,
@@ -11030,6 +11088,52 @@ fn caller() -> usize { unsafe { b::read(0) } }
         bstd::test::assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].status, ProveStatus::Refused);
         assert!(reports[0].reason.as_ref().is_some_and(|s| s.0.as_str().contains("ambiguous unsafe callee `read`")));
+    }
+
+    #[test]
+    fn unsafe_depth_exhaustion_never_certifies_a_partial_walk() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for (prefix, expr, suffix) in [
+            ("", "unsafe { *p }", ""),
+            ("unsafe { core::hint::assume(true); ", "*p", " }"),
+        ] {
+            let mut src = copy_text("#![feature(blaze_verify)]\nfn f(p: *const u8) -> u8 { ", alloc);
+            with alloc = src.1 {
+                src.0.push_str(prefix);
+                for _ in 0..MAX_EXPR_DEPTH { src.0.push('('); }
+                src.0.push_str(expr);
+                for _ in 0..MAX_EXPR_DEPTH { src.0.push(')'); }
+                src.0.push_str(suffix);
+                src.0.push('}');
+            }
+            let reports = prove_fixture("depth.rs", src.0.as_str());
+            bstd::test::assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].status, ProveStatus::Refused);
+            assert!(reports[0].reason.as_ref().is_some_and(|s| s.0.as_str().contains("depth limit")));
+        }
+    }
+
+    #[test]
+    fn unsafe_contract_requires_exact_callee_bindings() {
+        let reports = prove_fixture("bindings.rs", r#"
+#![feature(blaze_verify)]
+mod inner {
+    const limit: usize = 0;
+    pub unsafe fn checked() -> usize requires(limit > 0) { limit }
+    pub unsafe fn positive(i: usize) -> usize requires(i > 0) { i }
+}
+fn capture(limit: usize) -> usize requires(limit > 0) { unsafe { inner::checked() } }
+fn missing(i: usize) -> usize requires(i > 0) { unsafe { inner::positive() } }
+fn exact(j: usize) -> usize requires(j > 0) { unsafe { inner::positive(j) } }
+fn shadow(i: usize) -> usize requires(i > 0) { unsafe { let i = 0; inner::positive(i) } }
+fn changed(mut i: usize) -> usize requires(i > 0) { i = 0; unsafe { inner::positive(i) } }
+"#);
+        bstd::test::assert_eq!(reports.len(), 5);
+        assert_eq!(reports[0].status, ProveStatus::Refused);
+        assert_eq!(reports[1].status, ProveStatus::Refused);
+        assert_eq!(reports[2].status, ProveStatus::Proved);
+        assert_eq!(reports[3].status, ProveStatus::Refused);
+        assert_eq!(reports[4].status, ProveStatus::Refused);
     }
 
     #[test]

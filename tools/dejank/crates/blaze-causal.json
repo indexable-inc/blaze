@@ -1,0 +1,31 @@
+{
+  "crate": "blaze-causal",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3932,
+  "fixed": [
+    {
+      "pr": 3910,
+      "lane": "H35",
+      "severity": "P0",
+      "summary": "Harden causal graph ancestry/cycle-breaking attribution, linear depth-bucket impact_cone, and strict Parquet forest/schema corruption validation",
+      "mechanism": "Validated ancestry and node identity invariants, replaced quadratic impact_cone traversal with linear depth bucketing, and made cycle-breaking forest attribution exhaustive in graph.rs; enforced strict Parquet forest, totals, and schema validation with exact per-column corruption reporting in parquet.rs; expanded regression tests in tests.rs.",
+      "files": [
+        "crates/blaze-causal/src/graph.rs",
+        "crates/blaze-causal/src/parquet.rs",
+        "crates/blaze-causal/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained causal provenance DAG and strict Parquet codec tested via blaze-sim; clean after H35 (#3910) and H76 cross-crate tuple audit (#3932)."
+  },
+  "conclusions": [
+    "Causal ancestry checks, linear depth-bucket impact_cone, exhaustive cycle-breaking forest attribution, and strict per-column Parquet validation are hardened (#3910).",
+    "Cross-crate audit in H76 (#3932) verified blaze-sim test integration (2 256-case entry points, 3 planted faults) and blaze-lint fixture alignment with zero P0/P1 mismatches.",
+    "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3910, synced in #3932)."
+  ]
+}

@@ -222,6 +222,10 @@ impl Path {
         let mut chars = if schedule == "@" { "" } else { schedule }.chars();
         let mut prev = None;
         while let Some(char) = chars.next() {
+            // Count decoded branches, not bytes: "{30}" is one choice and "!" is a marker.
+            if branches.len() == max {
+                return Err(format!("schedule exceeds the configured limit of {max} branches"));
+            }
             let branch = match char {
                 '0'..='7' | '.' => {
                     let mut threads = [Mark::Skip; MAX_THREADS];
@@ -269,7 +273,7 @@ impl Path {
             };
             branches.push(branch);
         }
-        Ok(Path { mode: Mode::Replay, bound: None, max: max.max(branches.len()), pos: 0, branches, limit })
+        Ok(Path { mode: Mode::Replay, bound: None, max, pos: 0, branches, limit })
     }
 
     pub(crate) fn prefix(schedule: &str, max: usize) -> Result<Path, String> {

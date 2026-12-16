@@ -40,13 +40,16 @@ pub(crate) fn index(view: &View<'_, '_>, masks: &mut Vec<u128>) using alloc: All
                     let name = if qualified { j + 3 } else { j };
                     if name < to && (name + 1 == to || view.punct(name + 1, b',')) {
                         if let Some(word) = view.ident(name) {
-                            if qualified && word == "general" {
-                                bits |= u128::MAX & !Rule::PreferExpectOverAllow.bit();
-                            } else if let Some(rule) = Rule::from_lint(word) {
-                                // This lint can only self-suppress via a documented direct expect.
-                                if rule != Rule::PreferExpectOverAllow || documented {
-                                    bits |= rule.bit();
-                                }
+                            let selected = if qualified {
+                                Rule::lint_bits(word)
+                            } else {
+                                Rule::from_lint(word).map_or(0, Rule::bit)
+                            };
+                            // A group cannot self-suppress this lint, even with a reason.
+                            if documented && Rule::PreferExpectOverAllow.lint() == Some(word) {
+                                bits |= selected;
+                            } else {
+                                bits |= selected & !Rule::PreferExpectOverAllow.bit();
                             }
                         }
                     }

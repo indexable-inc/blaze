@@ -1,0 +1,44 @@
+{
+  "crate": "blaze-lint-defs",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3932,
+  "fixed": [
+    {
+      "pr": 3910,
+      "lane": "H35",
+      "severity": "P1",
+      "summary": "Enforce registry bounds in LintId::from_bit, harden PHF length arithmetic, and eliminate finite-enum wildcards",
+      "mechanism": "Checked registry upper bounds in LintId::from_bit (set.rs), hardened PHF length arithmetic in index.rs, replaced finite-enum wildcard matches with exhaustive arms in lib.rs, and added unit tests in tests.rs.",
+      "files": [
+        "crates/blaze-lint-defs/src/index.rs",
+        "crates/blaze-lint-defs/src/lib.rs",
+        "crates/blaze-lint-defs/src/set.rs",
+        "crates/blaze-lint-defs/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3932,
+      "lane": "H76",
+      "severity": "P1",
+      "summary": "Register 17 missing blaze::* tool lints with matching groups and default levels to align blaze-lint and blaze-lint-defs",
+      "mechanism": "Added all 17 unregistered blaze-lint tool slugs (double_indirection_arc, raw_sandbox_exec, io_ref, unused_import, unused_mut, heap_leak, constant_time, verified_by_construction, manual_wire_codec, manual_state_machine, manual_cap_threading, non_linear_transfer, silent_store_error_drop, incomplete_key_hash_destructure, lossy_map_err, eager_ok_or_construct, large_result_err) to lints.rs and names.rs within existing PHF and bitset capacities, unifying blaze-lint attribute/group/alias resolution against the canonical registry.",
+      "files": [
+        "crates/blaze-lint-defs/src/lints.rs",
+        "crates/blaze-lint-defs/src/names.rs",
+        "crates/blaze-lint-defs/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Canonical #![no_std] lint metadata, PHF index, bitset, and group/level registry shared by blaze-lint, blaze-typeck, and blaze-audit; clean after H35 (#3910) and H76 lint/lint-defs seam alignment (#3932)."
+  },
+  "conclusions": [
+    "LintId::from_bit bounds, PHF length arithmetic, and exhaustive finite-enum matching are enforced (#3910).",
+    "All 109 registered blaze-lint item slugs (121 dense item-rule IDs, 344 Blaze definitions across 9 groups, 153 syntax-wave IDs) match blaze-lint-defs with zero orphan or unregistered tool lints (#3932).",
+    "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3910, #3932)."
+  ]
+}

@@ -419,7 +419,7 @@ impl RootMarks {
                     "deny" => LevelSet::Deny,
                     _ => LevelSet::Forbid,
                 };
-                self.levels = self.levels.set(lint_list(sig), level);
+                self.levels = self.levels.set(lint_list(sig, head), level);
             }
             _ => {}
         }
@@ -603,21 +603,35 @@ fn edition_mark(sig: &mut Peekable<Sig<'_>>) -> bool {
 /// `(blaze::a, blaze::b, other, reason = "..")` after a lint level (`allow`, `expect`, `warn`,
 /// `deny`, `forbid`): the rules of the `blaze::` lints named, as bits; the list read up to and
 /// with its `)`.
-fn lint_list(sig: &mut Peekable<Sig<'_>>) -> u128 {
+fn lint_list(sig: &mut Peekable<Sig<'_>>, head: &str) -> u128 {
     sig.next(); // The caller checked the opening parenthesis.
     let mut bits = 0;
     let mut depth = 1usize;
     let mut at_start = true;
+    let mut direct = false;
+    let mut documented = false;
     while let Some((kind, word)) = sig.next() {
         depth = depth_of(kind, depth);
         if depth == 0 {
+            // As for local attributes, only a documented direct expect may suppress this rule.
+            if head == "allow" || (head == "expect" && !(direct && documented)) {
+                bits &= !Rule::PreferExpectOverAllow.bit();
+            }
             return if kind == TokenKind::CloseParen && peek_is(sig, TokenKind::CloseBracket) { bits } else { 0 };
         }
         if at_start && kind == TokenKind::Ident && word == "blaze" {
-            if let Some(rule) = blaze_path(sig).and_then(Rule::from_lint) {
+            if let Some(name) = blaze_path(sig) {
                 if matches!(sig.peek(), Some(&(TokenKind::Comma | TokenKind::CloseParen, _))) {
-                    bits |= rule.bit();
+                    bits |= Rule::lint_bits(name);
+                    direct |= Rule::PreferExpectOverAllow.lint() == Some(name);
                 }
+            }
+        } else if at_start && kind == TokenKind::Ident && word == "reason" && peek_is(sig, TokenKind::Eq) {
+            sig.next();
+            if let Some(&(TokenKind::Literal { .. }, value)) = sig.peek() {
+                sig.next();
+                documented = crate::engine::says_something(value)
+                    && matches!(sig.peek(), Some(&(TokenKind::Comma | TokenKind::CloseParen, _)));
             }
         }
         at_start = depth == 1 && kind == TokenKind::Comma;

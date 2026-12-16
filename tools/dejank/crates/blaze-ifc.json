@@ -1,0 +1,33 @@
+{
+  "crate": "blaze-ifc",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3932,
+  "fixed": [
+    {
+      "pr": 3910,
+      "lane": "H35",
+      "severity": "P0",
+      "summary": "Harden taint sanitization and sink bounds, generation-stamped zeroizing compartments, tenant tail zeroization, constant-time revocation, and PQC policy enforcement",
+      "mechanism": "Rejected SQL backslashes, HTML ASCII control bytes, empty jail roots, and non-atomic SQL/shell sink capacity overflow in taint.rs; generation-stamped CompartmentOffset/CompartmentSlot/CompartmentSlice handles with volatile zeroization and Drop in compartment.rs; added residual tail zeroization and runtime defense-in-depth tenant checks in tenant.rs; implemented branchless constant-time Choice revocation scan and nonce-length N domain separation in linear_proofs.rs; enforced direct policy flags in pqc_policy.rs.",
+      "files": [
+        "crates/blaze-ifc/src/compartment.rs",
+        "crates/blaze-ifc/src/linear_proofs.rs",
+        "crates/blaze-ifc/src/pqc_policy.rs",
+        "crates/blaze-ifc/src/taint.rs",
+        "crates/blaze-ifc/src/tenant.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained #![no_std] information-flow control, taint, compartment, tenant, linear-proof, and PQC policy crate with zero `as` casts; clean after H35 (#3910) and H76 cross-crate tuple audit (#3932)."
+  },
+  "conclusions": [
+    "Taint sanitizers, generation-stamped zeroizing compartment handles, tenant tail zeroization, constant-time revocation scans, nonce-length domain separation, and PQC policy flags are enforced fail-closed (#3910).",
+    "Cross-crate tuple audit in H76 (#3932) confirmed clean crate boundaries with zero P0/P1 mismatches and zero BrandedAlloc::new usage.",
+    "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3910, synced in #3932)."
+  ]
+}
