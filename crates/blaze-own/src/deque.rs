@@ -210,7 +210,7 @@ impl<T, A: Allocator> VecDeque<T, A> {
         if index >= self.len {
             return None;
         }
-        // SAFETY: as `get`, with `&mut self` the only access.
+        // SAFETY: `index < len` selects an initialized slot exclusively borrowed via `self`.
         Some(unsafe { &mut *self.at(self.slot(index)) })
     }
 
@@ -235,22 +235,24 @@ impl<T, A: Allocator> VecDeque<T, A> {
     /// wrap.
     pub fn as_slices(&self) -> (&[T], &[T]) {
         let (front, back) = self.split();
-        // SAFETY: `split` gives the two runs of slots that hold the `len` values.
+        // SAFETY: `split` gives the two disjoint runs of slots that hold the `len` values.
         unsafe {
             (
-                slice::from_raw_parts(self.at(self.head), front),
-                slice::from_raw_parts(self.buf.ptr(), back),
+                if front == 0 { &[] } else { slice::from_raw_parts(self.at(self.head), front) },
+                if back == 0 { &[] } else { slice::from_raw_parts(self.buf.ptr(), back) },
             )
         }
     }
 
     pub fn as_mut_slices(&mut self) -> (&mut [T], &mut [T]) {
         let (front, back) = self.split();
-        // SAFETY: as `as_slices`; the runs do not overlap, and `&mut self` is the only access.
+        // SAFETY: `split` partitions the initialized slots into disjoint runs starting
+        // at `head` and zero. Returning `&mut []` for empty runs avoids forming a zero-length
+        // `&mut [T]` at `buf.ptr()` that shares address/provenance with `front` when `head == 0`.
         unsafe {
             (
-                slice::from_raw_parts_mut(self.at(self.head), front),
-                slice::from_raw_parts_mut(self.buf.ptr(), back),
+                if front == 0 { &mut [] } else { slice::from_raw_parts_mut(self.at(self.head), front) },
+                if back == 0 { &mut [] } else { slice::from_raw_parts_mut(self.buf.ptr(), back) },
             )
         }
     }
@@ -304,7 +306,8 @@ impl<T, A: Allocator> VecDeque<T, A> {
             // SAFETY: the run's slots held values the ring no longer counts, each dropped once.
             unsafe { ptr::drop_in_place(run) };
         });
-        // SAFETY: as above.
+        // SAFETY: shortening the ring removed this initialized run from its live range.
+        // The guard owns only the disjoint second run.
         unsafe { ptr::drop_in_place(cut_front) };
     }
 
@@ -335,7 +338,8 @@ impl<T, A: Allocator> VecDeque<T, A> {
     #[inline]
     unsafe fn move_value(&mut self, from: usize, to: usize) {
         if from != to {
-            // SAFETY: as the caller promises; distinct slots of one value each.
+            // SAFETY: the caller supplies a live source and an empty destination.
+            // Distinct in-range indices map to disjoint slots.
             unsafe { ptr::copy_nonoverlapping(self.at(self.slot(from)), self.at(self.slot(to)), 1) };
         }
     }
@@ -395,7 +399,8 @@ impl<T, A: Allocator> VecDeque<T, A> {
         // SAFETY: each run of `other` holds values, which move bitwise into room reserved here,
         // in another buffer; `other` then counts none of them, so each is owned once.
         unsafe { self.move_to_back(front, front_len) };
-        // SAFETY: as above, for the second run.
+        // SAFETY: the remaining reservation fits the second run from the separate
+        // source buffer. Clearing `other.len` relinquishes ownership of both runs.
         unsafe { self.move_to_back(back, back_len) };
         other.len = 0;
         other.head = 0;
@@ -414,7 +419,8 @@ impl<T, A: Allocator> VecDeque<T, A> {
         // SAFETY: the free room runs from slot `start` to the end of the buffer, then from slot
         // 0 up to `head`; `first` values fit the first part, the rest the second.
         unsafe { ptr::copy_nonoverlapping(src, self.at(start), first) };
-        // SAFETY: as above; `n - first` is 0 when the room did not wrap.
+        // SAFETY: the disjoint source has `n - first` values left. They fit in
+        // the free prefix, with zero to copy if the destination did not wrap.
         unsafe { ptr::copy_nonoverlapping(src.add(first), self.at(0), n - first) };
         self.len += n;
     }
@@ -611,12 +617,15 @@ impl<T, A: Allocator> Drop for Drain<'_, T, A> {
             // each dropped once.
             unsafe { ptr::drop_in_place(run) };
         });
-        // SAFETY: as above.
+        // SAFETY: the first run contains unyielded values removed from the drain
+        // by setting `front = back`. The second run's guard owns none of them.
         unsafe { ptr::drop_in_place(first) };
     }
 }
 
-// SAFETY (`may_dangle`): the drop drops the `T`s it owns and reads nothing else of them.
+// SAFETY: `RawBuf::_owns: PhantomData<T>` preserves drop checking for owned elements
+// that need drop glue. Truncation only drops the two live runs, without inspecting
+// borrowed data in `T`. The buffer is freed afterwards.
 unsafe impl<#[may_dangle] T, A: Allocator> Drop for VecDeque<T, A> {
     fn drop(&mut self) {
         self.truncate(0);
@@ -656,7 +665,8 @@ impl<T: Clone, A: Allocator + Clone> Clone for VecDeque<T, A> {
         // SAFETY: `out` is new, its head 0, with room for `len` values from slot 0, apart from
         // `self`'s buffer; its length counts each clone as it lands.
         unsafe { <T as CloneSlice>::clone_to(front, base, &mut out.len) };
-        // SAFETY: as above, after the front run.
+        // SAFETY: `out.len` now ends the cloned prefix. The separate output buffer
+        // still has room for `back.len()` more elements.
         unsafe { <T as CloneSlice>::clone_to(back, base, &mut out.len) };
         out
     }
@@ -676,7 +686,8 @@ impl<T, A: Allocator> VecDeque<T, A> {
         // SAFETY: `out` is new, its head 0, with room for `len` values from slot 0, apart from
         // `self`'s buffer; its length counts each copy as it lands, so a refusal drops those.
         unsafe { try_clone_slice_in(front, base, &mut out.len, &alloc)? };
-        // SAFETY: as above, after the front run.
+        // SAFETY: `out.len` counts the first run. The separate output buffer has
+        // room for the second run, and each successful clone advances the count.
         unsafe { try_clone_slice_in(back, base, &mut out.len, &alloc)? };
         Ok(out)
     }
@@ -841,7 +852,8 @@ impl<T> DoubleEndedIterator for IterMut<'_, T> {
 
 impl<T> ExactSizeIterator for IterMut<'_, T> {}
 
-// SAFETY: as `Iter`'s.
+// SAFETY: `size_hint` sums the two remaining slice lengths. Each successful
+// step from either end consumes exactly one element from one of those slices.
 unsafe impl<T> core::iter::TrustedLen for IterMut<'_, T> {}
 impl<T> FusedIterator for IterMut<'_, T> {}
 

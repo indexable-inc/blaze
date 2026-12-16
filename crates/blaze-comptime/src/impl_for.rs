@@ -376,6 +376,10 @@ type NameSlot = (bool, [u8; 32], usize);
 
 /// Deterministic flat expansion output of a `comptime for` block inside an `impl` block
 /// (zero stored allocators; Rule 11).
+///
+/// Keep the allocation region alive through the last access. Use the same allocator
+/// for every append and for `drop_with`, including after a failed append.
+#[blaze::linear]
 pub struct ExpandedAssocList {
     items: CapVec<ExpandedAssocItem>,
     body_keys: CapVec<[u8; 32]>,
@@ -475,11 +479,10 @@ impl fmt::Debug for ExpandedAssocList {
 }
 
 impl DropWith<Alloc<'_>> for ExpandedAssocList {
+    #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'_>) {
-        self.names.drop_with(alloc);
-        self.body_keys.drop_with(alloc);
-        self.items.drop_with(alloc);
-        self.text.drop_with(alloc);
+        let Self { names, body_keys, items, text, .. } = self;
+        ((names, body_keys), (items, text)).drop_with(alloc);
     }
 }
 

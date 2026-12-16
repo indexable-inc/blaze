@@ -102,12 +102,14 @@ impl<'a, T> FrameDeque<'a, T> {
         self.cap as usize
     }
 
-    /// The slot of the `i`-th value from the front (any `i`; the ring wraps).
+    /// The slot of the `i`-th value from the front. For an unallocated ring, callers
+    /// request only slot zero as the start of an empty slice.
     #[inline]
     fn slot(&self, i: u32) -> *mut T {
         let at = self.head.wrapping_add(i) & self.cap.wrapping_sub(1);
-        // SAFETY: `at < cap` (the mask), inside the block; for a zero-sized `T` any offset of
-        // the dangling pointer is the pointer itself.
+        // SAFETY: for positive capacity the mask gives `at < cap`. For zero capacity
+        // both head and i are zero. In that case and for ZSTs the byte offset is zero
+        // and the aligned dangling pointer is unchanged.
         unsafe { self.ptr.as_ptr().add(at as usize) }
     }
 
@@ -423,9 +425,9 @@ impl<T> Default for FrameDeque<'_, T> {
     }
 }
 
-// SAFETY (`may_dangle` on `T` only): the drop drops the owned values (`_owns` tells dropck)
-// and reads nothing a `T` borrows; NOT on `'a`, whose arena holds the values the drop reads
-// (the arena must outlive this drop).
+// SAFETY: `#[may_dangle]` applies only to `T`. `clear` uses ring metadata to locate
+// the values and only runs their drop glue. `_owns: PhantomData<T>` preserves the
+// drop-check requirements of that glue, and `'a` keeps the storage live throughout.
 unsafe impl<'a, #[may_dangle] T> Drop for FrameDeque<'a, T> {
     fn drop(&mut self) {
         if core::mem::needs_drop::<T>() {

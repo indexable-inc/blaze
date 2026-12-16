@@ -70,8 +70,8 @@ fn bucket_range<const K: usize>(ends: &[u32; K], k: usize) -> Range<usize> {
 ///
 /// # Safety
 ///
-/// For every `k < K`, slots `starts[k]..write_at[k]` inside `slots` must hold initialized `T`s
-/// that will not be read or dropped again.
+/// The ranges `starts[k]..write_at[k]` for `k < K` must be disjoint, in bounds and
+/// filled with initialized `T`s. Ownership of those values passes to this function.
 unsafe fn drop_partial_buckets<T, const K: usize>(
     slots: &mut [MaybeUninit<T>],
     starts: &[u32; K],
@@ -393,7 +393,8 @@ impl<'id, T, const K: usize> UnmanagedBucketWriter<'id, T, K> {
     #[blaze::consumes]
     pub fn abort<A: Allocator>(mut self, alloc: &BrandedAlloc<'id, A>) {
         let mut slots = crate::brand::LinearGuard::new(self.slots, |slots| slots.free(alloc));
-        // SAFETY: for every `k < K`, `starts[k]..write_at[k]` holds initialized `T`s.
+        // SAFETY: each cursor advances only after writing within its bucket. The
+        // prefixes are disjoint and the guard frees only MaybeUninit storage.
         unsafe { drop_partial_buckets(slots.as_mut_slice(), &self.starts, &mut self.write_at) };
     }
 }
@@ -454,7 +455,8 @@ impl<'a, T, const K: usize> FrameBucketWriter<'a, T, K> {
 
 impl<T, const K: usize> Drop for FrameBucketWriter<'_, T, K> {
     fn drop(&mut self) {
-        // SAFETY: for every `k < K`, `starts[k]..write_at[k]` holds initialized `T`s.
+        // SAFETY: each cursor advances only after writing within its bucket. The
+        // prefixes are disjoint and dropping the MaybeUninit slots cannot drop T again.
         unsafe { drop_partial_buckets(self.slots.as_mut_slice(), &self.starts, &mut self.write_at) };
     }
 }

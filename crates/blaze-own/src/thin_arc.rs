@@ -486,8 +486,10 @@ impl<H, T, A: Allocator> Clone for ThinArc<H, T, A> {
     }
 }
 
-// SAFETY (`may_dangle`): `Drop` drops the owned `H` and `[T]` (`PhantomData<(H, T, A)>` informs
-// dropck) and reads nothing else of them.
+// SAFETY: `PhantomData<(H, T, A)>` records ownership for dropck. The two
+// `may_dangle` parameters are accessed only by drop glue for the header and
+// elements. The prefix supplies the length independently, and `A` stays live
+// until both destructors and deallocation have completed.
 unsafe impl<#[may_dangle] H, #[may_dangle] T, A: Allocator> Drop for ThinArc<H, T, A> {
     #[inline]
     fn drop(&mut self) {
@@ -943,6 +945,7 @@ mod tests {
     #[test]
     fn zst_drop_count() {
         static ZST_DROPS: AtomicUsize = AtomicUsize::new(0);
+        #[repr(align(64))]
         struct ZstDrop;
         impl Drop for ZstDrop {
             fn drop(&mut self) {
@@ -955,6 +958,10 @@ mod tests {
         {
             let arc = ThinArc::new_in((), (0..7).map(|_| ZstDrop), &counting);
             assert_eq!(arc.len(), 7);
+            let last = arc.clone();
+            drop(arc);
+            assert_eq!(ZST_DROPS.load(Ordering::Relaxed), 0);
+            assert!(last.slice().as_ptr().is_aligned());
         }
         assert_eq!(ZST_DROPS.load(Ordering::Relaxed), 7);
         counting.assert_empty();

@@ -817,6 +817,8 @@ impl<'a> LayoutByteMap<'a> {
     pub fn mark_nonzero_scalar(&mut self, field: u32, ty: Ty) {
         let len = Cast::<usize, u32>::truncate(self.bytes.len());
         if len == 0 {
+            // No scalar exists at this offset. Do not certify an unconstrained ZST.
+            self.flags.first_unsized_or_opaque = Some(field);
             return;
         }
         if let [first] = self.bytes.as_mut_slice() {
@@ -838,6 +840,7 @@ impl<'a> LayoutByteMap<'a> {
     pub fn mark_restricted_scalar(&mut self, field: u32, zero_valid: bool, ty: Ty) {
         let len = Cast::<usize, u32>::truncate(self.bytes.len());
         if len == 0 {
+            self.flags.first_unsized_or_opaque = Some(field);
             return;
         }
         self.constraints.push(ScalarConstraint {
@@ -1229,9 +1232,10 @@ impl core::error::Error for PodError {}
 // Core Analysis Entrypoints
 // -------------------------------------------------------------------------------------------------
 
-/// Verifies that `map` satisfies all `Pod` invariants (zero padding holes, every bit pattern valid,
+/// Verifies the layout side of `Pod` (zero padding holes, every bit pattern valid,
 /// no pointers/references, no `Drop` glue, no interior mutability, no `#[non_exhaustive]` enums,
 /// concrete sized layout) and emits a sealed [`PodProof`].
+/// The caller must separately establish `Copy + 'static`, including for empty arrays.
 pub fn check_pod_layout(map: &LayoutByteMap<'_>) -> Result<PodProof, PodViolation> {
     let flags = map.flags;
     if let Some(field) = flags.first_unsized_or_opaque {
@@ -1273,7 +1277,7 @@ pub fn check_pod_layout(map: &LayoutByteMap<'_>) -> Result<PodProof, PodViolatio
 /// [`ZeroableProof`].
 ///
 /// Padding holes and raw pointers (`*const T`/`*mut T`, null is valid) are permitted; references
-/// (`&T`/`&mut T`), `NonZero*`, `#[non_exhaustive]` enums, and types whose restricted bytes exclude
+/// (`&T`/`&mut T`), drop glue, `NonZero*`, `#[non_exhaustive]` enums, and types whose restricted bytes exclude
 /// `0x00` are rejected.
 pub fn check_zeroable_layout(map: &LayoutByteMap<'_>) -> Result<ZeroableProof, PodViolation> {
     let flags = map.flags;
@@ -1285,6 +1289,10 @@ pub fn check_zeroable_layout(map: &LayoutByteMap<'_>) -> Result<ZeroableProof, P
     }
     if let Some((field, _)) = flags.first_ref {
         return Err(PodViolation::PointerOrRef { field });
+    }
+    // Byte validity cannot establish a user destructor's ownership preconditions.
+    if let Some(field) = flags.first_drop_glue {
+        return Err(PodViolation::DropGlue { field });
     }
     for &c in map.constraints.iter() {
         if !c.kind.allows_zero() {
@@ -1302,8 +1310,8 @@ pub fn check_zeroable_layout(map: &LayoutByteMap<'_>) -> Result<ZeroableProof, P
     Ok(ZeroableProof { size, align: map.align, _sealed: () })
 }
 
-/// Verifies that `map` contains zero uninitialized padding holes and no interior mutability
-/// (`NoUninit`), emitting a sealed [`NoPaddingProof`].
+/// Verifies the layout side of `NoUninit`. Callers must also establish `Copy + 'static`
+/// for the exact type whose layout was supplied.
 pub fn check_no_padding_layout(map: &LayoutByteMap<'_>) -> Result<NoPaddingProof, PodViolation> {
     let flags = map.flags;
     if let Some(field) = flags.first_unsized_or_opaque {
@@ -1311,6 +1319,16 @@ pub fn check_no_padding_layout(map: &LayoutByteMap<'_>) -> Result<NoPaddingProof
     }
     if flags.non_exhaustive_enum {
         return Err(PodViolation::NonExhaustiveEnum);
+    }
+    if flags.invalid_repr {
+        return Err(PodViolation::InvalidRepr { field: flags.first_invalid_repr_field });
+    }
+    if let Some(field) = flags.first_drop_glue {
+        return Err(PodViolation::DropGlue { field });
+    }
+    // An initialized pointer can carry provenance that a byte view cannot read.
+    if let Some((field, _)) = flags.any_pointer_or_ref() {
+        return Err(PodViolation::PointerOrRef { field });
     }
     if let Some(field) = flags.first_interior_mut {
         return Err(PodViolation::InteriorMutability { field });
@@ -1336,7 +1354,10 @@ pub fn check_safe_transmute(
     src: &LayoutByteMap<'_>,
     dst: &LayoutByteMap<'_>,
 ) -> Result<SafeTransmuteProof, TransmuteViolation> {
-    if src.flags.first_unsized_or_opaque.is_some() || dst.flags.first_unsized_or_opaque.is_some() {
+    // Declaration-order maps cannot establish offsets for reorderable fields.
+    if src.flags.first_unsized_or_opaque.is_some() || dst.flags.first_unsized_or_opaque.is_some()
+        || src.flags.invalid_repr || dst.flags.invalid_repr
+    {
         return Err(TransmuteViolation::UnsizedOrOpaque);
     }
     if src.flags.non_exhaustive_enum || dst.flags.non_exhaustive_enum {
@@ -1461,6 +1482,20 @@ mod tests {
             assert!(check_safe_transmute(&zst, &zst).is_err());
         }
         assert!(LayoutByteMap::restricted_scalar(3, 2, true, Ty::ERROR, alloc).is_err());
+    }
+
+    #[test]
+    fn invalid_scalar_annotations_cannot_certify_empty_storage() {
+        let alloc = test_alloc();
+        let mut nonzero = LayoutByteMap::zst(1, alloc);
+        nonzero.mark_nonzero_scalar(0, Ty::ERROR);
+        let mut restricted = LayoutByteMap::zst(1, alloc);
+        restricted.mark_restricted_scalar(0, false, Ty::ERROR);
+        for map in [&nonzero, &restricted] {
+            assert!(check_pod_layout(map).is_err());
+            assert!(check_zeroable_layout(map).is_err());
+            assert!(check_safe_transmute(map, map).is_err());
+        }
     }
 
     #[test]
@@ -1613,16 +1648,20 @@ mod tests {
         let with_ref = LayoutByteMap::from_fields(&[&u32_map, &u32_map, &ref_map], false, false, alloc)
             .expect("with_ref");
         assert_eq!(check_pod_layout(&with_ref), Err(PodViolation::PointerOrRef { field: 2 }));
+        assert_eq!(check_no_padding_layout(&with_ref), Err(PodViolation::PointerOrRef { field: 2 }));
         assert_eq!(check_zeroable_layout(&with_ref), Err(PodViolation::PointerOrRef { field: 2 }));
 
         // 7. `*const T` raw pointer: rejected by Pod, allowed by Zeroable (null ptr is valid).
         let ptr_map = LayoutByteMap::raw_ptr_layout(8, Ty::ERROR, alloc).expect("ptr");
         assert_eq!(check_pod_layout(&ptr_map), Err(PodViolation::PointerOrRef { field: 0 }));
+        assert_eq!(check_no_padding_layout(&ptr_map), Err(PodViolation::PointerOrRef { field: 0 }));
         assert!(check_zeroable_layout(&ptr_map).is_ok());
 
         // 8. Drop glue: rejected by Pod.
         let with_drop = LayoutByteMap::from_fields(&[&u32_map], false, true, alloc).expect("drop");
         assert_eq!(check_pod_layout(&with_drop), Err(PodViolation::DropGlue { field: 0 }));
+        assert_eq!(check_no_padding_layout(&with_drop), Err(PodViolation::DropGlue { field: 0 }));
+        assert_eq!(check_zeroable_layout(&with_drop), Err(PodViolation::DropGlue { field: 0 }));
 
         // 9. `#[non_exhaustive]` enum: rejected by Pod and Zeroable.
         let non_ex = LayoutByteMap::non_exhaustive_enum(1, 1, alloc).expect("non_ex");
@@ -1714,6 +1753,8 @@ mod tests {
         // 2. Nested `#[repr(Rust)]` struct inside `#[repr(C)]` reports `InvalidRepr { field: Some(1) }`.
         let outer = LayoutByteMap::from_fields(&[&u32_map, &rust_repr], false, false, alloc).expect("outer");
         assert_eq!(check_pod_layout(&outer), Err(PodViolation::InvalidRepr { field: Some(1) }));
+        assert_eq!(check_no_padding_layout(&outer), Err(PodViolation::InvalidRepr { field: Some(1) }));
+        assert_eq!(check_safe_transmute(&outer, &outer), Err(TransmuteViolation::UnsizedOrOpaque));
         assert!(check_zeroable_layout(&outer).is_ok());
 
         // 3. `#[repr(C, align(16))]` on single `u32` introduces 12-byte trailing padding hole at offset 4.

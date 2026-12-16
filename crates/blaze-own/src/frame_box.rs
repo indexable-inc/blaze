@@ -102,7 +102,8 @@ impl<'a, T: 'a> FrameBox<'a, [T]> {
         T: Clone,
     {
         let placed = arena.try_place_slice_clone(items)?;
-        // SAFETY: as `try_new_in`.
+        // SAFETY: the arena returned a fully initialized slice of clones for `'a`.
+        // The box takes over the unique borrow and sole responsibility for dropping them.
         Ok(unsafe { FrameBox::from_place(placed) })
     }
 
@@ -135,7 +136,8 @@ impl<'a, T: 'a> FrameBox<'a, [T]> {
         It: IntoIterator<Item = T, IntoIter: ExactSizeIterator>,
     {
         let placed = arena.try_place_iter(items)?;
-        // SAFETY: as `try_new_in`.
+        // SAFETY: successful placement lends the initialized slice exclusively for `'a`.
+        // The iterator has transferred ownership of its elements to that slice.
         Ok(unsafe { FrameBox::from_place(placed) })
     }
 }
@@ -179,9 +181,9 @@ impl<'id, T, I: LenIdx> FrameVecIdx<'id, T, I> {
     }
 }
 
-// SAFETY (`may_dangle` on `T`, as `Box`'s): the drop drops the `T` it owns (`_owns` tells
-// dropck) and reads no borrow the `T` holds; NOT on `'a`, whose arena holds the bytes the
-// drop reads.
+// SAFETY: `#[may_dangle]` applies only to `T`. Drop only invokes its drop glue, and
+// `_owns: PhantomData<T>` preserves the drop-check requirements of that glue.
+// The arena borrow `'a` stays live while the value is destroyed in place.
 unsafe impl<'a, #[may_dangle] T: ?Sized> Drop for FrameBox<'a, T> {
     #[inline]
     fn drop(&mut self) {
@@ -204,7 +206,8 @@ impl<T: ?Sized> Deref for FrameBox<'_, T> {
 impl<T: ?Sized> DerefMut for FrameBox<'_, T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut T {
-        // SAFETY: as `deref`, with `&mut self`.
+        // SAFETY: the box owns the initialized value, and the exclusive borrow of the
+        // box prevents any other access to the value for the returned borrow's lifetime.
         unsafe { self.ptr.as_mut() }
     }
 }

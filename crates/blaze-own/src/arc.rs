@@ -81,14 +81,18 @@ pub struct Weak<T: ?Sized, A: Allocator> {
     alloc: A,
 }
 
-// SAFETY: as std's: an `Arc` on another thread reads the value (`T: Sync`) and may be the last
-// owner, which drops it there (`T: Send`); the allocator is shared and may free there.
+// SAFETY: counts are atomic. A new thread may read the shared value (`T: Sync`) or
+// drop it as last owner (`T: Send`). The allocator can move and be shared there.
 unsafe impl<T: ?Sized + Sync + Send, A: Allocator + Send + Sync> Send for Arc<T, A> {}
-// SAFETY: as `Send`: a `&Arc` clones into an `Arc` on the other thread.
+// SAFETY: shared access exposes only shared references to `T` and `A`, both Sync.
+// Cloning uses atomic counts and both types can be dropped on the cloning thread.
 unsafe impl<T: ?Sized + Sync + Send, A: Allocator + Send + Sync> Sync for Arc<T, A> {}
-// SAFETY: as `Arc`'s: a `Weak` upgrades into an `Arc` wherever it is.
+// SAFETY: the allocator can move and free the block on the receiving thread.
+// Atomic upgrade can grant shared access to `T` or its final drop there, covered
+// by `T: Sync + Send`.
 unsafe impl<T: ?Sized + Sync + Send, A: Allocator + Send + Sync> Send for Weak<T, A> {}
-// SAFETY: as `Send`.
+// SAFETY: clone and upgrade use atomic counts and a shareable allocator. The
+// resulting owners can share `T` and drop either `T` or `A` on the calling thread.
 unsafe impl<T: ?Sized + Sync + Send, A: Allocator + Send + Sync> Sync for Weak<T, A> {}
 
 impl<T: ?Sized, A: Allocator> Unpin for Arc<T, A> {}
@@ -101,7 +105,8 @@ impl<T: ?Sized + Unsize<U>, U: ?Sized, A: Allocator> CoerceUnsized<Weak<U, A>> f
 ///
 /// # Safety
 ///
-/// The block at `ptr` is live.
+/// The block at `ptr` must keep both initialized atomic counters available
+/// for shared access throughout `'a`, even if the value has been dropped.
 unsafe fn counts<'a, T: ?Sized>(ptr: NonNull<Inner<T>>) -> (&'a AtomicUsize, &'a AtomicUsize) {
     let raw = ptr.as_ptr();
     // SAFETY: the block is live (the caller's promise), so its counts are; they are atomics,
@@ -352,7 +357,7 @@ impl<T: ?Sized, A: Allocator> Arc<T, A> {
 
     #[inline]
     fn weak(&self) -> &AtomicUsize {
-        // SAFETY: as `strong`.
+        // SAFETY: this strong owner keeps both counters live for the borrow.
         unsafe { counts(self.ptr) }.1
     }
 
@@ -504,8 +509,9 @@ impl<T: ?Sized, A: AllocatorClone> Clone for Arc<T, A> {
     }
 }
 
-// SAFETY (`may_dangle`): the drop drops the `T` it owns (`PhantomData<Inner<T>>` tells drop check
-// so) and reads nothing else of it.
+// SAFETY: `PhantomData<Inner<T>>` records ownership of `T` for dropck. Under
+// `may_dangle`, only the last strong owner touches the value, solely to run
+// its drop glue. The implicit weak count keeps storage live through that call.
 unsafe impl<#[may_dangle] T: ?Sized, A: Allocator> Drop for Arc<T, A> {
     fn drop(&mut self) {
         // Release: this owner's uses of the value happen before the decrement, so the last
@@ -534,7 +540,8 @@ impl<T: ?Sized, A: Allocator> Weak<T, A> {
 
     #[inline]
     fn weak(&self) -> &AtomicUsize {
-        // SAFETY: as `strong`.
+        // SAFETY: this weak reference keeps both counters live for the borrow,
+        // even after the last strong owner has dropped the value.
         unsafe { counts(self.ptr) }.1
     }
 
@@ -674,6 +681,9 @@ mod tests {
             TestHeap.allocate(layout)
         }
 
+        /// # Safety
+        /// Return a live allocation from this allocator with a fitting layout.
+        /// No access to the block may follow deallocation.
         unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
             // SAFETY: the caller returns a live TestHeap block with its layout.
             unsafe { TestHeap.deallocate(ptr, layout) }

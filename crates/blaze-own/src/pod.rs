@@ -97,6 +97,8 @@ pub unsafe trait Zeroable: Sized {}
 /// Implementing this trait guarantees:
 /// - `Self` has no padding bytes (every byte in `0..size_of::<Self>()` is always initialized),
 /// - `Self` contains no `UnsafeCell` (so reading bytes through `&Self` cannot data-race),
+/// - `Self` contains no references or raw pointers whose provenance would be stripped or
+///   misinterpreted when viewed as plain bytes (matching `blaze_ty::pod_ty::check_no_padding_layout`),
 /// - `Self: Copy + 'static` (no drop glue, no non-`'static` lifetimes).
 pub unsafe trait NoUninit: Sized + Copy + 'static {}
 
@@ -706,11 +708,13 @@ pub fn checked_cast<A: NoUninit, B: CheckedBitPattern>(a: A) -> B {
 macro_rules! impl_primitive_pod {
     ($($t:ty),* $(,)?) => {
         $(
-            // SAFETY: primitive numeric / unit type with no padding, no interior mutability,
-            // and every bit pattern (including all-zeroes) is valid.
+            // SAFETY: zero encodes numeric zero or the sole unit value.
             unsafe impl Zeroable for $t {}
+            // SAFETY: these primitives have no padding or interior mutability.
             unsafe impl NoUninit for $t {}
+            // SAFETY: every representation is valid, including all floating-point NaNs.
             unsafe impl AnyBitPattern for $t {}
+            // SAFETY: each primitive permits both reading and replacing all its bytes.
             unsafe impl Pod for $t {}
         )*
     };
@@ -718,17 +722,24 @@ macro_rules! impl_primitive_pod {
 
 impl_primitive_pod!((), u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64);
 
-// SAFETY: an array `[T; N]` has no padding between elements and inherits `T`'s validity invariants.
+// SAFETY: zeroing the array gives each element a valid zero representation.
 unsafe impl<T: Zeroable, const N: usize> Zeroable for [T; N] {}
+// SAFETY: arrays add no padding or interior mutability to their elements.
 unsafe impl<T: NoUninit, const N: usize> NoUninit for [T; N] {}
+// SAFETY: every pattern splits into N valid element representations.
 unsafe impl<T: AnyBitPattern, const N: usize> AnyBitPattern for [T; N] {}
+// SAFETY: the array consists solely of contiguous, independently writable Pod elements.
 unsafe impl<T: Pod, const N: usize> Pod for [T; N] {}
 
 // SAFETY: `Wrapping<T>` is `#[repr(transparent)]` over `T`.
 unsafe impl<T: Zeroable> Zeroable for Wrapping<T> {}
+// SAFETY: the transparent wrapper adds no padding or interior mutability.
 unsafe impl<T: NoUninit> NoUninit for Wrapping<T> {}
+// SAFETY: Wrapping accepts every representation accepted by T.
 unsafe impl<T: AnyBitPattern> AnyBitPattern for Wrapping<T> {}
+// SAFETY: reading and replacing the wrapper bytes is equivalent to doing so for T.
 unsafe impl<T: Pod> Pod for Wrapping<T> {}
+// SAFETY: Wrapping is repr(transparent) and adds no validity constraints to T.
 unsafe impl<T> TransparentWrapper<T> for Wrapping<T> {}
 
 // SAFETY: `MaybeUninit<T>` has no validity invariant on its bytes, so all-zeroes is always valid.
@@ -736,18 +747,23 @@ unsafe impl<T> Zeroable for MaybeUninit<T> {}
 
 // SAFETY: `PhantomData<T>` is zero-sized (0 bytes).
 unsafe impl<T: ?Sized> Zeroable for PhantomData<T> {}
+// SAFETY: the marker stores neither bytes nor an instance of T.
 unsafe impl<T: ?Sized + 'static> NoUninit for PhantomData<T> {}
+// SAFETY: the only possible representation is the empty byte sequence, which is valid.
 unsafe impl<T: ?Sized + 'static> AnyBitPattern for PhantomData<T> {}
+// SAFETY: reading or writing the empty representation cannot access a T.
 unsafe impl<T: ?Sized + 'static> Pod for PhantomData<T> {}
 
 // SAFETY: a null raw pointer (`0`) is always a valid raw pointer value.
 unsafe impl<T> Zeroable for *const T {}
+// SAFETY: a thin mutable raw pointer also permits the all-zero null value.
 unsafe impl<T> Zeroable for *mut T {}
 
-// SAFETY: `bool` is 1 byte with no padding; `0` is `false` (valid `Zeroable`), and valid bit
-// patterns are `0` and `1` (NOT `Pod` / `AnyBitPattern`).
+// SAFETY: zero encodes false.
 unsafe impl Zeroable for bool {}
+// SAFETY: a bool occupies one initialized byte with no padding or interior mutability.
 unsafe impl NoUninit for bool {}
+// SAFETY: bool has the layout of u8 and the check accepts exactly 0 and 1.
 unsafe impl CheckedBitPattern for bool {
     type Bits = u8;
     #[inline]
@@ -758,6 +774,7 @@ unsafe impl CheckedBitPattern for bool {
 
 // SAFETY: `char` is 4 bytes with no padding; valid bit patterns are Unicode scalar values.
 unsafe impl NoUninit for char {}
+// SAFETY: char has the layout of u32 and from_u32 accepts only Unicode scalar values.
 unsafe impl CheckedBitPattern for char {
     type Bits = u32;
     #[inline]
@@ -769,10 +786,11 @@ unsafe impl CheckedBitPattern for char {
 macro_rules! impl_nonzero_checked {
     ($($nz:ty => $raw:ty),* $(,)?) => {
         $(
-            // SAFETY: `NonZero*` is `#[repr(transparent)]` over `$raw` with no padding;
-            // all non-zero bit patterns are valid, and `Option<NonZero*>` uses `0` for `None`.
+            // SAFETY: the nonzero type has the same fully initialized bytes as its integer.
             unsafe impl NoUninit for $nz {}
+            // SAFETY: Option uses the reserved zero representation for None.
             unsafe impl Zeroable for Option<$nz> {}
+            // SAFETY: the layout matches the integer and the check excludes its only invalid value.
             unsafe impl CheckedBitPattern for $nz {
                 type Bits = $raw;
                 #[inline]
@@ -893,11 +911,13 @@ macro_rules! impl_pod {
                 "impl_pod! refused: struct has hidden padding bytes (size_of != sum of field sizes)"
             );
         };
-        // SAFETY: compile-time proof above exhaustively verified `$ty: Copy + 'static`, every field
-        // is `Pod`, and total size equals the exact sum of field sizes (zero padding bytes).
+        // SAFETY: exhaustive field checks require Pod, so every field accepts zero.
         unsafe impl $crate::pod::Zeroable for $ty {}
+        // SAFETY: the size equality excludes padding and Pod fields exclude interior mutability.
         unsafe impl $crate::pod::NoUninit for $ty {}
+        // SAFETY: every field accepts arbitrary bytes. The struct must impose no extra invariants.
         unsafe impl $crate::pod::AnyBitPattern for $ty {}
+        // SAFETY: the Copy + 'static struct consists entirely of Pod fields with no gaps.
         unsafe impl $crate::pod::Pod for $ty {}
     };
     ($ty:ident ( $($bind:ident : $fty:ty),* $(,)? )) => {
@@ -920,11 +940,13 @@ macro_rules! impl_pod {
                 "impl_pod! refused: struct has hidden padding bytes (size_of != sum of field sizes)"
             );
         };
-        // SAFETY: compile-time proof above exhaustively verified `$ty: Copy + 'static`, every field
-        // is `Pod`, and total size equals the exact sum of field sizes (zero padding bytes).
+        // SAFETY: exhaustive field checks require Pod, so every field accepts zero.
         unsafe impl $crate::pod::Zeroable for $ty {}
+        // SAFETY: the size equality excludes padding and Pod fields exclude interior mutability.
         unsafe impl $crate::pod::NoUninit for $ty {}
+        // SAFETY: every field accepts arbitrary bytes. The struct must impose no extra invariants.
         unsafe impl $crate::pod::AnyBitPattern for $ty {}
+        // SAFETY: the Copy + 'static struct consists entirely of Pod fields with no gaps.
         unsafe impl $crate::pod::Pod for $ty {}
     };
 }
@@ -967,8 +989,8 @@ macro_rules! impl_transparent {
                 "impl_transparent! refused: wrapper layout differs from inner type"
             );
         };
-        // SAFETY: `$outer` is a single-field `#[repr(transparent)]` wrapper around `$inner` with
-        // compile-time-verified identical size and alignment.
+        // SAFETY: the caller supplies a repr(transparent) wrapper with no additional invariants.
+        // The checks above confirm the single field's type, size and alignment.
         unsafe impl $crate::pod::TransparentWrapper<$inner> for $outer {}
     };
 }
@@ -1034,6 +1056,7 @@ mod tests {
         Green = 1,
         Blue = 2,
     }
+    // SAFETY: repr(u8) fixes the layout and the check accepts exactly the three discriminants.
     unsafe impl CheckedBitPattern for Color {
         type Bits = u8;
         fn is_valid_bit_pattern(bits: &u8) -> bool {

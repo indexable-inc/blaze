@@ -12,6 +12,14 @@
 //! installed once by [`install`] before the entry runs. It is sound because a compile-time
 //! child has ONE thread (`pthread_create` is refused), and a reentrant call (a signal handler,
 //! a callback into the layer from the layer) is a typed fault, never a second borrow.
+//!
+//! # Safety of bound addresses
+//! Invoke only with the matching native C prototype on the installing thread, outside
+//! signal handlers. The installer must have supplied the actual libc operations in
+//! `Real`. Foreign buffers must be live in one allocation, initialized for reads and
+//! exclusive for writes, and remain so across callbacks. No callback may unwind into
+//! Rust or invalidate layer storage. These are non-unwinding `extern "C"` boundaries:
+//! a Rust panic reaching one aborts, including a fault with no C error return.
 
 #![expect(unsafe_code, reason = "C ABI entry points and guarded process state for the child")]
 
@@ -31,7 +39,8 @@ pub trait Transport {
     /// One frame, whole (`GuestEffect::Send`).
     fn send(&mut self, frame: &[u8]) -> Result<(), TransportError>;
     /// The next frame's BODY (the length prefix read and checked by `split_frame`), into
-    /// `into`, cleared first.
+    /// `into`, cleared first. Preserve its allocation region: use the supplied
+    /// grant for every growth and never swap in storage from another allocator.
     fn receive(&mut self, into: &mut Vec<u8>) -> Result<(), TransportError> using alloc: Alloc<'_>;
     /// The launcher's clock, for the machines' `now` (never answered to the code).
     fn now(&mut self) -> Nanos;
@@ -109,6 +118,8 @@ pub enum InstallError {
 /// exactly the layer's lifetime, including a failed installation.
 pub(crate) enum TransportSlot {
     Launcher(&'static mut dyn Transport),
+    #[cfg(test)]
+    Mock(crate::tests::child_transport_tests::MockTransport),
     #[cfg(feature = "export-c-abi")]
     Pipe(crate::c_export::Pipe),
     #[cfg(feature = "export-c-abi")]
@@ -119,6 +130,8 @@ impl TransportSlot {
     fn get(&mut self) -> &mut dyn Transport {
         match self {
             Self::Launcher(transport) => &mut **transport,
+            #[cfg(test)]
+            Self::Mock(transport) => transport,
             #[cfg(feature = "export-c-abi")]
             Self::Pipe(pipe) => pipe,
             #[cfg(feature = "export-c-abi")]
@@ -154,15 +167,12 @@ struct LayerBuffers {
 impl LayerBuffers {
     fn release((buffers, alloc): (Self, Alloc<'static>)) {
         let Self { frame, argv, environ, words, envp, gather, dirents, copies, free_copies } = buffers;
-        frame.drop_with(alloc);
-        argv.drop_with(alloc);
-        environ.drop_with(alloc);
-        words.drop_with(alloc);
-        envp.drop_with(alloc);
-        gather.drop_with(alloc);
-        dirents.drop_with_alloc_elems(alloc);
-        copies.drop_with(alloc);
-        free_copies.drop_with(alloc);
+        // The nested vectors need element teardown. Keep them guarded while
+        // tuple DropWith releases the flat buffers, including on unwind.
+        let _dirents = LinearGuard::new(dirents, |slots| slots.drop_with_alloc_elems(alloc));
+        let inputs = ((frame, argv), (environ, words));
+        let scratch = ((envp, gather), (copies, free_copies));
+        (inputs, scratch).drop_with(alloc);
     }
 }
 
@@ -176,9 +186,15 @@ struct Cell {
     environ: UnsafeCell<*const *const c_char>,
 }
 
-// SAFETY: the child ABI confines the transport and escaped C pointers to the
-// installing thread. All Rust access acquires the gate before borrowing any field.
+// SAFETY: the gate serializes installation and access. Only the installing
+// thread may use or drop the !Send payload. The C contract above confines
+// escaped pointers to that thread outside layer calls.
 unsafe impl Sync for Cell {}
+
+// A mutex alone cannot authorize using a launcher transport on a different
+// thread. A fresh thread starts with false even if the OS reuses a thread ID.
+#[thread_local]
+static OWNS_LAYER: core::cell::Cell<bool> = core::cell::Cell::new(false);
 
 static LAYER: Cell = Cell {
     busy: AtomicBool::new(false),
@@ -236,12 +252,32 @@ pub(crate) fn install_layer(
     transport: TransportSlot,
     real: Real,
 ) -> Result<(), InstallError> {
+    // Struct sizes, variadic argument lists and flag values are native ABI facts.
+    let native = match os {
+        Os::Mac => cfg!(target_os = "macos"),
+        Os::Linux => cfg!(all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))),
+    };
+    if !native || !cfg!(all(target_pointer_width = "64", any(target_arch = "aarch64", target_arch = "x86_64"))) {
+        return Err(InstallError::Fault(ChildFault::Unanswerable { name: "native child ABI" }));
+    }
     let _access = Access::acquire(&LAYER.busy).map_err(InstallError::Fault)?;
-    // SAFETY: no outstanding borrow, including during a transport callback.
+    // SAFETY: `_access` serializes access to `LAYER.layer`; read only the Option discriminant
+    // before checking ownership so a non-owner thread never takes `&mut` to a `!Send` `Layer`.
+    if !OWNS_LAYER.get() && unsafe { (*LAYER.layer.get()).is_some() } {
+        return Err(InstallError::Twice);
+    }
+    // SAFETY: `_access` is held and either the slot is empty or the calling thread owns it.
     let cell = unsafe { &mut *LAYER.layer.get() };
     #[cfg(feature = "export-c-abi")]
-    if matches!((&*cell, &transport), (Some(Layer { transport: TransportSlot::Inproc(_), .. }), TransportSlot::Inproc(_))) {
-        *cell = None;
+    if OWNS_LAYER.get() && matches!((&*cell, &transport), (Some(Layer { transport: TransportSlot::Inproc(_), .. }), TransportSlot::Inproc(_))) {
+        OWNS_LAYER.set(false);
+        // SAFETY: `_access` is held; clear C-facing pointers before dropping their backing buffers.
+        unsafe {
+            *LAYER.argc.get() = 0;
+            *LAYER.argv.get() = core::ptr::null();
+            *LAYER.environ.get() = core::ptr::null();
+        }
+        drop(cell.take());
     }
     if cell.is_some() {
         return Err(InstallError::Twice);
@@ -272,6 +308,7 @@ pub(crate) fn install_layer(
     }
     with alloc = alloc { build_argv(&mut layer).map_err(InstallError::Fault)?; }
     *cell = Some(layer);
+    OWNS_LAYER.set(true);
     Ok(())
 }
 
@@ -332,19 +369,40 @@ fn drive(layer: &mut Layer) -> Result<Ret, Errno> {
 /// Runs `body` on the layer, refusing reentry.
 fn with<T>(body: impl FnOnce(&mut Layer) -> Result<T, ChildFault>) -> Result<T, ChildFault> {
     let _access = Access::acquire(&LAYER.busy)?;
+    if !OWNS_LAYER.get() {
+        return Err(ChildFault::NotInstalled);
+    }
     // SAFETY: the guard is held across the entire borrow, including callbacks.
     let layer = unsafe { (*LAYER.layer.get()).as_mut() }.ok_or(ChildFault::NotInstalled)?;
     body(layer)
 }
 
-#[cfg(feature = "export-c-abi")]
+#[cfg(any(feature = "export-c-abi", test))]
 pub(crate) fn clear_inproc() -> Result<(), ChildFault> {
-    with(|layer| {
-        if let TransportSlot::Inproc(transport) = &mut layer.transport {
-            transport.clear();
-        }
-        Ok(())
-    })
+    let _access = Access::acquire(&LAYER.busy)?;
+    if !OWNS_LAYER.get() {
+        return Err(ChildFault::NotInstalled);
+    }
+    // SAFETY: the owner holds the gate and the previous invocation has returned.
+    let cell = unsafe { &mut *LAYER.layer.get() };
+    match cell.as_ref().map(|layer| &layer.transport) {
+        None | Some(TransportSlot::Launcher(_)) => return Ok(()),
+        #[cfg(feature = "export-c-abi")]
+        Some(TransportSlot::Pipe(_)) => return Ok(()),
+        #[cfg(feature = "export-c-abi")]
+        Some(TransportSlot::Inproc(_)) => {}
+        #[cfg(test)]
+        Some(TransportSlot::Mock(_)) => {}
+    }
+    OWNS_LAYER.set(false);
+    // SAFETY: the owner holds `_access`; clear C-facing pointers before dropping backing buffers.
+    unsafe {
+        *LAYER.argc.get() = 0;
+        *LAYER.argv.get() = core::ptr::null();
+        *LAYER.environ.get() = core::ptr::null();
+    }
+    drop(cell.take());
+    Ok(())
 }
 
 fn c<T>(body: impl FnOnce(&mut Layer) -> T) -> T {
@@ -360,8 +418,16 @@ fn os(layer: &Layer) -> Os {
 }
 
 fn set_errno(layer: &Layer, errno: Errno) {
-    // SAFETY: `Real::errno` is the C library's own thread errno accessor.
-    unsafe { *(layer.real.errno)() = errno.code(os(layer)) };
+    set_errno_code(layer, errno.code(os(layer)));
+}
+
+fn set_errno_code(layer: &Layer, code: c_int) {
+    // SAFETY: only bound C calls use Real, with the native TLS accessor
+    // required by the bound-address contract on this thread.
+    let slot = unsafe { (layer.real.errno)() };
+    assert!(valid_range(slot, 1), "invalid child errno slot");
+    // SAFETY: the accessor supplies the calling thread's writable errno word.
+    unsafe { slot.write(code) };
 }
 
 /// `-1` with `errno`, or the value.
@@ -430,9 +496,15 @@ fn as_int(layer: &mut Layer, ret: Result<Ret, Errno>) -> Result<i64, Errno> {
 
 /// The bytes of a C string.
 ///
-/// SAFETY: `p` is a NUL-ended string the caller passed, as the C function's contract says.
+/// # Safety
+/// A non-null `p` must point to one readable, immutable allocation through
+/// the first NUL (inclusive), within isize::MAX bytes, for all of `'p`.
 unsafe fn bytes<'p>(p: *const c_char) -> &'p [u8] {
-    if p.is_null() { &[] } else { unsafe { CStr::from_ptr(p) }.to_bytes() }
+    if p.is_null() {
+        return &[];
+    }
+    // SAFETY: the caller guarantees the complete string and its lifetime.
+    unsafe { CStr::from_ptr(p) }.to_bytes()
 }
 
 
@@ -442,6 +514,9 @@ fn build_argv(layer: &mut Layer) -> Result<(), ChildFault> using alloc: Alloc<'_
     // C main may modify the argument strings. Preserve write permission even
     // though the launcher's public argv accessor returns const pointers.
     let words = layer.sys.args_words_mut().ok_or(ChildFault::AnswerMissing { what: "args words after Args" })?;
+    if !words.is_empty() && words.last() != Some(&0) {
+        return Err(ChildFault::AnswerMissing { what: "argv terminator" });
+    }
     let mut count: c_int = 0;
     for word in words.split_inclusive_mut(|b| *b == 0) {
         layer.buffers.0.argv.push(word.as_mut_ptr().cast::<c_char>().cast_const());
@@ -471,15 +546,18 @@ fn build_environ(layer: &mut Layer) {
     }
     with alloc = layer.buffers.1 {
         layer.buffers.0.environ.clear();
-        if let Some(words) = layer.sys.environ_words() {
-            for word in words.split_inclusive(|b| *b == 0) {
-                layer.buffers.0.environ.push(word.as_ptr().cast());
+        if let Some(words) = layer.sys.environ_words_mut() {
+            if !words.is_empty() && words.last() != Some(&0) {
+                layer.transport.get().fault(ChildFault::AnswerMissing { what: "environ terminator" });
+            }
+            for word in words.split_inclusive_mut(|b| *b == 0) {
+                layer.buffers.0.environ.push(word.as_mut_ptr().cast::<c_char>().cast_const());
             }
         }
         layer.buffers.0.environ.push(core::ptr::null());
     }
     // SAFETY: published under the gate after rebuilding every pointer.
-    unsafe { *LAYER.environ.get() = layer.buffers.0.environ.as_ptr() };
+    unsafe { *LAYER.environ.get() = layer.buffers.0.environ.as_mut_ptr() };
 }
 
 // ---- binding --------------------------------------------------------------------------------
@@ -499,20 +577,34 @@ pub enum Binding {
 /// answered from constants and may be asked from any thread. A row with no function here is a bug of this crate, refused like a
 /// missing row (a test checks every row has one).
 pub fn binding(name: &str, os: Os) -> Result<Binding, BindRefused<'_>> {
-    let row = find(name, os)?;
-    match row.how {
-        How::Own => Ok(Binding::Own),
-        How::Data => data(name).map(Binding::Here).ok_or(BindRefused { name, why: crate::table::Unbound::NotInTable }),
-        How::Local | How::Asks(_) | How::Refused(_) | How::OwnChecked => function(name).map(Binding::Here).ok_or(BindRefused { name, why: crate::table::Unbound::NotInTable }),
-    }
+    Ok(match binding_ptr(name, os)? {
+        None => Binding::Own,
+        Some(ptr) => Binding::Here(ptr as usize),
+    })
 }
 
-fn data(name: &str) -> Option<usize> {
+// Preserve provenance for dlsym. Only the launcher's integer address API
+// needs to expose it. None delegates a table-approved name to the loader.
+fn binding_ptr(name: &str, os: Os) -> Result<Option<*mut c_void>, BindRefused<'_>> {
+    let row = find(name, os)?;
+    let ptr = match row.how {
+        How::Own => return Ok(None),
+        How::Data => data(name),
+        How::Local | How::Asks(_) | How::Refused(_) | How::OwnChecked => function_ptr(name).map(|p| p.cast_mut().cast()),
+    };
+    ptr.map(Some).ok_or(BindRefused { name, why: crate::table::Unbound::NotInTable })
+}
+
+fn data(name: &str) -> Option<*mut c_void> {
     match name {
-        "environ" => c(|layer| {
+        "environ" => match with(|layer| {
             build_environ(layer);
-            Some(LAYER.environ.get() as usize)
-        }),
+            Ok(LAYER.environ.get().cast::<c_void>())
+        }) {
+            Ok(address) => Some(address),
+            Err(ChildFault::NotInstalled | ChildFault::Reentered) => None,
+            Err(fault) => panic!("unexpected child data fault: {fault:?}"),
+        },
         _ => None,
     }
 }
@@ -521,8 +613,12 @@ macro_rules! table_fns {
     ($($c:literal => $f:ident),* $(,)?) => {
         /// The function bound for each `Local`, `Asks`, `Refused` and `OwnChecked` row.
         pub fn function(name: &str) -> Option<usize> {
+            function_ptr(name).map(|address| address as usize)
+        }
+
+        pub(crate) fn function_ptr(name: &str) -> Option<*const ()> {
             match name {
-                $($c => Some($f as usize),)*
+                $($c => Some($f as *const ()),)*
                 _ => None,
             }
         }
@@ -539,6 +635,7 @@ type GroupCount = usize;
 macro_rules! refused {
     ($($name:ident($($ty:ty),*) => $errno:ident;)*) => {
         $(
+            // SAFETY: child ABI only. Denial reads no caller memory and never forks or execs.
             unsafe extern "C" fn $name($(_: $ty),*) -> c_int {
                 c(|layer| {
                     let ret = ask(layer, |sys| sys.denied(stringify!($name).as_bytes(), Errno::$errno));
@@ -579,6 +676,7 @@ refused! {
 macro_rules! socket_calls {
     ($handler:ident -> $ret:ty; $($name:ident($($ty:ty),*);)*) => {
         $(
+            // SAFETY: child ABI only. All socket buffer and address arguments are ignored.
             unsafe extern "C" fn $name(fd: c_int, $(_: $ty),*) -> $ret {
                 // SAFETY: the handler only examines the descriptor.
                 unsafe { $handler(fd) }
@@ -614,7 +712,10 @@ socket_calls! {
 
 macro_rules! fixed_zero {
     ($($name:ident($($ty:ty),*);)*) => {
-        $(unsafe extern "C" fn $name($(_: $ty),*) -> c_int { 0 })*
+        $(
+            // SAFETY: no pointers are followed or retained. The child ignores spawn attributes.
+            unsafe extern "C" fn $name($(_: $ty),*) -> c_int { 0 }
+        )*
     };
 }
 
@@ -622,40 +723,74 @@ fixed_zero! {
     dl_iterate_phdr(*const c_void, *mut c_void);
     dlclose(*mut c_void);
     posix_spawnattr_destroy(*mut c_void);
-    posix_spawnattr_init(*mut c_void);
     posix_spawnattr_setflags(*mut c_void, i16);
     posix_spawnattr_setpgroup(*mut c_void, c_int);
     posix_spawnattr_setsigdefault(*mut c_void, *const c_void);
 }
 
+/// # Safety
+/// The caller supplies writable storage for one native posix_spawnattr_t.
+unsafe extern "C" fn posix_spawnattr_init(attr: *mut c_void) -> c_int {
+    // Darwin uses an opaque pointer. LP64 glibc and musl use 8 bytes for
+    // flags/pgrp, two 128-byte signal sets, 8 scheduling bytes and 64 reserved
+    // bytes (including musl's function pointer). Never guess a foreign size.
+    let size = if cfg!(target_os = "macos") {
+        core::mem::size_of::<*mut c_void>()
+    } else if cfg!(all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        any(target_env = "gnu", target_env = "musl")
+    )) {
+        8 + 2 * 128 + 8 + 64
+    } else {
+        return c(|layer| Errno::NoSys.code(os(layer)));
+    };
+    if !valid_range(attr.cast::<u8>(), size) {
+        return c(|layer| Errno::Inval.code(os(layer)));
+    }
+    // SAFETY: initialize the entire caller-owned object before reporting success.
+    // The child models default attributes without allocating a native handle.
+    unsafe { core::ptr::write_bytes(attr.cast::<u8>(), 0, size) };
+    0
+}
+
+// SAFETY: end of enumeration leaves the output pointer untouched.
 unsafe extern "C" fn sysdir_get_next_search_path_enumeration(_: c_uint, _: *mut c_char) -> c_uint {
     0
 }
 
+// SAFETY: no handles are created and both arguments are scalars.
 unsafe extern "C" fn sysdir_start_search_path_enumeration(_: c_uint, _: c_uint) -> c_uint {
     0
 }
 
+// SAFETY: returns a constant without reading loader state.
 unsafe extern "C" fn image_count() -> c_uint {
     0
 }
 
+// SAFETY: child ABI only. The refusal path requires no writable result storage.
 unsafe extern "C" fn socketpair(domain: c_int, kind: c_int, protocol: c_int, _: *mut c_int) -> c_int {
     // SAFETY: socket creation is refused without touching the output pair.
     unsafe { c_socket(domain, kind, protocol) }
 }
 
+// SAFETY: the child never allocates address records and ignores the pointer.
 unsafe extern "C" fn freeaddrinfo(_: *mut c_void) {}
 
+// SAFETY: a scalar query for the synthetic child process group.
 unsafe extern "C" fn getpgid(_: c_int) -> c_int {
     // SAFETY: pid0 has no preconditions and returns the one synthetic pid.
     unsafe { pid0() }
 }
 
+// SAFETY: child ABI only. No thread handle is dereferenced.
 unsafe extern "C" fn pthread_detach(_: usize) -> c_int {
     c(|layer| Errno::Srch.code(os(layer)))
 }
 
+// SAFETY: child ABI only. Failure leaves the return slot untouched.
 unsafe extern "C" fn pthread_join(thread: usize, _: *mut *mut c_void) -> c_int {
     // SAFETY: no thread handle can be live in the single-threaded child.
     unsafe { pthread_detach(thread) }
@@ -740,25 +875,32 @@ table_fns! {
 
 // ---- small fixed answers ------------------------------------------------------------------
 
+// SAFETY: constant scheduler result with no arguments.
 unsafe extern "C" fn zero0() -> c_int {
     0
 }
+// SAFETY: ignores the image index and touches no loader state.
 unsafe extern "C" fn zero_l1(_: c_uint) -> isize {
     0
 }
+// SAFETY: returns no borrowed image pointer for any index.
 unsafe extern "C" fn null_ptr1(_: c_uint) -> *const c_void {
     core::ptr::null()
 }
 /// One process with a fixed number: no host's pid is ever seen (rule 25).
+// SAFETY: returns a constant without accessing process state.
 unsafe extern "C" fn pid0() -> c_int {
     2
 }
+// SAFETY: returns a constant without accessing parent state.
 unsafe extern "C" fn ppid0() -> c_int {
     1
 }
+// SAFETY: returns a constant without accessing credentials.
 unsafe extern "C" fn uid0() -> c_uint {
     1000
 }
+// SAFETY: caller provides one writable u64. The thread handle is ignored.
 unsafe extern "C" fn threadid(_: usize, id: *mut u64) -> c_int {
     if !valid_range(id, 1) {
         return 22;
@@ -769,9 +911,11 @@ unsafe extern "C" fn threadid(_: usize, id: *mut u64) -> c_int {
     }
     0
 }
+// SAFETY: the returned string is static, NUL-terminated and read-only.
 unsafe extern "C" fn dlerror() -> *const c_char {
     c"dlopen is refused in a compile-time run (blaze-comptime-sys table.rs)".as_ptr()
 }
+// SAFETY: child ABI only. Refusal neither dereferences path nor opens a library.
 unsafe extern "C" fn dlopen(path: *const c_char, _: c_int) -> *mut c_void {
     c(|layer| {
         let _ = path;
@@ -779,22 +923,28 @@ unsafe extern "C" fn dlopen(path: *const c_char, _: c_int) -> *mut c_void {
         core::ptr::null_mut()
     })
 }
+// SAFETY: a non-null name must remain a readable, immutable C string throughout lookup.
 unsafe extern "C" fn c_dlsym(_: *mut c_void, name: *const c_char) -> *mut c_void {
+    if name.is_null() {
+        return core::ptr::null_mut();
+    }
     let (os, real) = c(|layer| (os(layer), layer.real));
-    // SAFETY: a C string.
+    // SAFETY: the non-null name is NUL-terminated by the caller's contract.
     let text = unsafe { bytes(name) };
     let Ok(text) = core::str::from_utf8(text) else { return core::ptr::null_mut() };
-    match binding(text, os) {
-        Ok(Binding::Here(at)) => at as *mut c_void,
+    match binding_ptr(text, os) {
+        Ok(Some(ptr)) => ptr,
         // SAFETY: the real loader, for a name the table admitted as the process's own.
-        Ok(Binding::Own) => unsafe { (real.dlsym)(real.default_handle, name) },
+        Ok(None) => unsafe { (real.dlsym)(real.default_handle, name) },
         // Not in the table: absent, as a weak lookup of a missing symbol is.
         Err(_) => core::ptr::null_mut(),
     }
 }
+// SAFETY: the returned version is a static, read-only C string.
 unsafe extern "C" fn libc_version() -> *const c_char {
     c"2.39".as_ptr()
 }
+// SAFETY: child ABI only. The layer checks the descriptor before use.
 unsafe extern "C" fn isatty(fd: c_int) -> c_int {
     c(|layer| {
         set_errno(layer, if layer.sys.is_open(Fd(fd)) { Errno::NotTy } else { Errno::BadF });
@@ -804,6 +954,7 @@ unsafe extern "C" fn isatty(fd: c_int) -> c_int {
 
 // ---- ends -------------------------------------------------------------------------------------
 
+// SAFETY: only called to terminate the installed child. The transport never returns.
 unsafe extern "C" fn c_exit(code: c_int) -> ! {
     c(|layer| {
         if let Err(fault) = layer.sys.exit(code) {
@@ -819,6 +970,7 @@ unsafe extern "C" fn c_exit(code: c_int) -> ! {
     // above ends the process on every path.
     unreachable!("blaze-comptime-sys: Transport::end returned")
 }
+// SAFETY: child termination has the same preconditions as c_exit.
 unsafe extern "C" fn c_abort() -> ! {
     // SAFETY: as c_exit.
     unsafe { c_exit(134) }
@@ -826,12 +978,16 @@ unsafe extern "C" fn c_abort() -> ! {
 
 // ---- descriptors --------------------------------------------------------------------------
 
+// SAFETY: a non-null path must remain a readable, immutable C string for this call.
 unsafe extern "C" fn c_open(path: *const c_char, flags: c_int, _args: ...) -> c_int {
-    // SAFETY: as `openat`.
+    // SAFETY: openat shares the path contract and never consumes a mode argument.
     unsafe { openat(c(|layer| consts(os(layer)).at_fdcwd), path, flags) }
 }
-/// The mode (a third, variadic argument) is not read: a file in the output root has none the
+/// The mode (a fourth, variadic argument) is not read: a file in the output root has none the
 /// run can see, and on macOS arm64 it is on the stack, which a fixed signature does not reach.
+///
+/// # Safety
+/// A non-null path must remain a readable, immutable C string for this call.
 unsafe extern "C" fn openat(at: c_int, path: *const c_char, flags: c_int, _args: ...) -> c_int {
     if path.is_null() {
         return c(|layer| int!(layer, Err(Errno::Inval)));
@@ -843,6 +999,7 @@ unsafe extern "C" fn openat(at: c_int, path: *const c_char, flags: c_int, _args:
         int!(layer, as_int(layer, ret))
     })
 }
+// SAFETY: child ABI only. The virtual descriptor table validates fd.
 unsafe extern "C" fn c_close(fd: c_int) -> c_int {
     c(|layer| int!(layer,layer.sys.close(Fd(fd)).map(|()| 0)))
 }
@@ -862,8 +1019,12 @@ fn buffer_range(buf: *const c_void, len: usize) -> Result<(), Errno> {
     Ok(())
 }
 
-/// SAFETY: nonempty arrays are initialized and readable for the duration of the call.
-/// Check every entry before any side effect. Output must not mutate this borrowed array.
+/// Check every entry before any side effect, rejecting output into descriptor storage.
+///
+/// # Safety
+/// If count and the array range pass the checks below, iov must designate count
+/// initialized records in one allocation, readable and immutable for all of 'a.
+/// The pointed-to buffers are checked numerically only and never accessed here.
 unsafe fn vectors<'a>(iov: *const IoVec, count: c_int, output: bool) -> Result<(&'a [IoVec], usize), Errno> {
     if count == 0 {
         return Ok((&[], 0));
@@ -893,8 +1054,11 @@ fn position(at: Option<i64>) -> Result<Option<u64>, Errno> {
     at.map(u64::try_from).transpose().map_err(|_| Errno::Inval)
 }
 
-/// SAFETY: the caller provides writable ranges disjoint from the descriptor records.
 /// Copy the initialized prefix only, without forming a reference to uninitialized storage.
+///
+/// # Safety
+/// The records must satisfy vectors for this call. Each nonempty destination must
+/// be writable in one allocation, disjoint from sys and the descriptor records.
 unsafe fn read_many(sys: &mut Sys<'_>, fd: Fd, iov: *const IoVec, count: c_int, at: Option<i64>) -> Result<i64, Errno> {
     let place = position(at)?;
     // SAFETY: the caller supplies the records, including a local record for scalar read.
@@ -927,24 +1091,31 @@ unsafe fn read_many(sys: &mut Sys<'_>, fd: Fd, iov: *const IoVec, count: c_int, 
     Ok(total)
 }
 
+// SAFETY: for nonzero len, provide len writable bytes in one allocation outside the layer.
 unsafe extern "C" fn c_read(fd: c_int, buf: *mut c_void, len: usize) -> isize {
     // SAFETY: caller supplies writable output.
     c(|layer| long!(layer, unsafe { read_many(&mut layer.sys, Fd(fd), &IoVec { base: buf, len }, 1, None) }))
 }
+// SAFETY: same writable buffer contract as c_read. The offset never addresses memory.
 unsafe extern "C" fn c_pread(fd: c_int, buf: *mut c_void, len: usize, at: i64) -> isize {
     // SAFETY: as c_read.
     c(|layer| long!(layer, unsafe { read_many(&mut layer.sys, Fd(fd), &IoVec { base: buf, len }, 1, Some(at)) }))
 }
+// SAFETY: provide count initialized, immutable records with writable ranges as in read_many.
 unsafe extern "C" fn c_readv(fd: c_int, iov: *const IoVec, count: c_int) -> isize {
     // SAFETY: caller supplies count records with writable buffers.
     c(|layer| long!(layer, unsafe { read_many(&mut layer.sys, Fd(fd), iov, count, None) }))
 }
+// SAFETY: same record and buffer contract as c_readv, independent of file offset.
 unsafe extern "C" fn c_preadv(fd: c_int, iov: *const IoVec, count: c_int, at: i64) -> isize {
     // SAFETY: as c_readv.
     c(|layer| long!(layer, unsafe { read_many(&mut layer.sys, Fd(fd), iov, count, Some(at)) }))
 }
 
-/// SAFETY: the caller supplies records with readable buffers for the duration of the write.
+/// # Safety
+/// The records must satisfy vectors for this call. Each nonempty input must be
+/// initialized, readable and immutable in one allocation throughout the write,
+/// disjoint from mutable layer storage (including the gather buffer).
 unsafe fn write_many(layer: &mut Layer, fd: Fd, iov: *const IoVec, count: c_int, at: Option<i64>) -> Result<i64, Errno> {
     let place = position(at)?;
     // SAFETY: the caller supplies the records, including a local record for scalar write.
@@ -975,18 +1146,22 @@ unsafe fn write_many(layer: &mut Layer, fd: Fd, iov: *const IoVec, count: c_int,
     as_int(layer, ret)
 }
 
+// SAFETY: nonempty input must meet write_many's initialized, immutable range contract.
 unsafe extern "C" fn c_write(fd: c_int, buf: *const c_void, len: usize) -> isize {
     // SAFETY: caller supplies initialized input.
     c(|layer| long!(layer, unsafe { write_many(layer, Fd(fd), &IoVec { base: buf.cast_mut(), len }, 1, None) }))
 }
+// SAFETY: same initialized buffer contract as c_write, independent of file offset.
 unsafe extern "C" fn c_pwrite(fd: c_int, buf: *const c_void, len: usize, at: i64) -> isize {
     // SAFETY: as c_write.
     c(|layer| long!(layer, unsafe { write_many(layer, Fd(fd), &IoVec { base: buf.cast_mut(), len }, 1, Some(at)) }))
 }
+// SAFETY: provide count initialized, immutable records with inputs as in write_many.
 unsafe extern "C" fn c_writev(fd: c_int, iov: *const IoVec, count: c_int) -> isize {
     // SAFETY: caller supplies count records with initialized input.
     c(|layer| long!(layer, unsafe { write_many(layer, Fd(fd), iov, count, None) }))
 }
+// SAFETY: same record and buffer contract as c_writev, independent of file offset.
 unsafe extern "C" fn c_pwritev(fd: c_int, iov: *const IoVec, count: c_int, at: i64) -> isize {
     // SAFETY: as c_writev.
     c(|layer| long!(layer, unsafe { write_many(layer, Fd(fd), iov, count, Some(at)) }))
@@ -1046,6 +1221,7 @@ mod descriptor_tests {
     }
 }
 
+// SAFETY: child ABI only. The virtual file offset is never used as a pointer.
 unsafe extern "C" fn c_lseek(fd: c_int, by: i64, whence: c_int) -> i64 {
     c(|layer| match layer.sys.lseek(Fd(fd), by, whence) {
         Ok(at) => at as i64,
@@ -1055,20 +1231,25 @@ unsafe extern "C" fn c_lseek(fd: c_int, by: i64, whence: c_int) -> i64 {
         }
     })
 }
+// SAFETY: child ABI only. The virtual descriptor table checks the source.
 unsafe extern "C" fn c_dup(fd: c_int) -> c_int {
     c(|layer| int!(layer,layer.sys.dup(Fd(fd), 0).map(|fd| fd.0 as i64)))
 }
+// SAFETY: child ABI only. Both descriptors are virtual table indices.
 unsafe extern "C" fn c_dup2(fd: c_int, to: c_int) -> c_int {
     c(|layer| int!(layer,layer.sys.dup2(Fd(fd), Fd(to)).map(|fd| fd.0 as i64)))
 }
+// SAFETY: child ABI only. Checks a virtual descriptor without taking a host lock.
 unsafe extern "C" fn flock(fd: c_int, _: c_int) -> c_int {
     // One process: every lock is free.
     c(|layer| int!(layer,if layer.sys.is_open(Fd(fd)) { Ok(0) } else { Err(Errno::BadF) }))
 }
+// SAFETY: child ABI only. Checks a virtual descriptor without accessing host storage.
 unsafe extern "C" fn fsync(fd: c_int) -> c_int {
     // Each write crossed when made: nothing is held back to sync.
     c(|layer| int!(layer,if layer.sys.is_open(Fd(fd)) { Ok(0) } else { Err(Errno::BadF) }))
 }
+// SAFETY: child ABI only. The length is a file size and describes no caller memory.
 unsafe extern "C" fn ftruncate(fd: c_int, len: i64) -> c_int {
     c(|layer| {
         if len < 0 {
@@ -1080,13 +1261,19 @@ unsafe extern "C" fn ftruncate(fd: c_int, len: i64) -> c_int {
 }
 
 /// `fcntl`: variadic, because its third argument is on the stack on macOS arm64.
+///
+/// # Safety
+/// Supply a promoted int for F_DUPFD, F_DUPFD_CLOEXEC and F_SETFL, or a
+/// writable MAXPATHLEN char pointer for Darwin F_GETPATH.
 unsafe extern "C" fn fcntl(fd: c_int, cmd: c_int, mut args: ...) -> c_int {
     c(|layer| {
         let os = os(layer);
         let result = match cmd {
-            // F_DUPFD, F_DUPFD_CLOEXEC.
-            0 => layer.sys.dup(Fd(fd), unsafe { args.next_arg::<c_int>() }).map(|fd| fd.0 as i64),
-            _ if cmd == consts(os).f_dupfd_cloexec => layer.sys.dup(Fd(fd), unsafe { args.next_arg::<c_int>() }).map(|fd| fd.0 as i64),
+            _ if cmd == 0 || cmd == consts(os).f_dupfd_cloexec => {
+                // SAFETY: F_DUPFD and F_DUPFD_CLOEXEC both require a promoted int.
+                let minimum = unsafe { args.next_arg::<c_int>() };
+                layer.sys.dup(Fd(fd), minimum).map(|fd| fd.0 as i64)
+            }
             // All descriptors are local to the child. F_SETFL changes the
             // open description, so aliases see the same append policy.
             1 => Ok(1),
@@ -1101,6 +1288,7 @@ unsafe extern "C" fn fcntl(fd: c_int, cmd: c_int, mut args: ...) -> c_int {
             // F_GETPATH (50, macOS): the path the descriptor was opened by, into a
             // `MAXPATHLEN` (1024) buffer.
             50 if os == Os::Mac => {
+                // SAFETY: Darwin F_GETPATH requires a char pointer as its third argument.
                 let buf = unsafe { args.next_arg::<*mut c_char>() };
                 match layer.sys.path_of(Fd(fd)) {
                     Ok(path) if path.len() < 1024 => {
@@ -1124,6 +1312,8 @@ unsafe extern "C" fn fcntl(fd: c_int, cmd: c_int, mut args: ...) -> c_int {
     })
 }
 
+/// # Safety
+/// Use the native ioctl ABI. No variadic argument is fetched, even for unknown requests.
 unsafe extern "C" fn ioctl(fd: c_int, request: u64, _args: ...) -> c_int {
     c(|layer| {
         let fioclex = if os(layer) == Os::Mac { 0x2000_6601 } else { 0x5451 };
@@ -1141,7 +1331,8 @@ unsafe extern "C" fn ioctl(fd: c_int, request: u64, _args: ...) -> c_int {
 
 // ---- lookups -------------------------------------------------------------------------------
 
-/// SAFETY: the caller supplies writable space for this platform's stat.
+/// # Safety
+/// `st` must point to an exclusively writable, aligned stat for `os` and this CPU.
 unsafe fn write_stat(os: Os, st: *mut u8, out: StatOut) -> Result<(), Errno> {
     let words = match os {
         Os::Mac => 18,
@@ -1158,8 +1349,8 @@ unsafe fn write_stat(os: Os, st: *mut u8, out: StatOut) -> Result<(), Errno> {
         Kind::Fifo => 0o010_600,
     };
     let blocks = out.len.div_ceil(512) as i64;
-    // SAFETY: `st` is the caller's `struct stat` of this system (144 bytes on macOS arm64,
-    // 128 on Linux arm64), zeroed first so every time is 0 (rule 25: no host time).
+    // SAFETY: the native stat has 144 bytes on Darwin and Linux x86-64, 128 on Linux
+    // arm64. All field stores fit the zeroed extent (last end 116 and 72 respectively).
     unsafe {
         match os {
             Os::Mac => {
@@ -1196,6 +1387,8 @@ unsafe fn write_stat(os: Os, st: *mut u8, out: StatOut) -> Result<(), Errno> {
     Ok(())
 }
 
+/// # Safety
+/// Supply an exclusively writable native struct stat at `st`.
 unsafe extern "C" fn c_fstat(fd: c_int, st: *mut c_void) -> c_int {
     c(|layer| {
         // SAFETY: fstat supplies the caller's writable struct stat.
@@ -1204,12 +1397,17 @@ unsafe extern "C" fn c_fstat(fd: c_int, st: *mut c_void) -> c_int {
         }))
     })
 }
+/// # Safety
+/// Supply a live NUL-terminated path and a separate writable native stat.
 unsafe extern "C" fn c_stat(path: *const c_char, st: *mut c_void) -> c_int {
-    // SAFETY: as fstatat.
+    // SAFETY: stat and fstatat have identical path and output requirements.
     unsafe { fstatat(c(|layer| consts(os(layer)).at_fdcwd), path, st, 0) }
 }
 const LINUX_AT_EMPTY_PATH: c_int = 0x1000;
 
+/// # Safety
+/// A non-null path must remain a readable C string throughout lookup. Supply a
+/// separate exclusively writable native struct stat.
 unsafe extern "C" fn fstatat(at: c_int, path: *const c_char, st: *mut c_void, flags: c_int) -> c_int {
     c(|layer| {
         let os = os(layer);
@@ -1221,7 +1419,7 @@ unsafe extern "C" fn fstatat(at: c_int, path: *const c_char, st: *mut c_void, fl
         if flags & !allowed != 0 || (path.is_null() && !empty) {
             return int!(layer, Err(Errno::Inval));
         }
-        // SAFETY: Linux AT_EMPTY_PATH also permits NULL.
+        // SAFETY: only the non-null branch reads the caller's terminated path.
         let path = if path.is_null() { &[][..] } else { unsafe { bytes(path) } };
         let stat = if empty && path.is_empty() && at != consts(os).at_fdcwd {
             layer.sys.fstat(Fd(at))
@@ -1238,20 +1436,27 @@ unsafe extern "C" fn fstatat(at: c_int, path: *const c_char, st: *mut c_void, fl
     })
 }
 /// `statx`: `ENOSYS`, as a kernel before 4.11 answers; std then calls `fstatat64`.
+///
+/// # Safety
+/// Use the statx ABI. The unsupported call never touches either pointer.
 unsafe extern "C" fn statx(_: c_int, _: *const c_char, _: c_int, _: c_uint, _: *mut c_void) -> c_int {
     c(|layer| int!(layer,Err(Errno::NoSys)))
 }
+/// # Safety
+/// Keep the NUL-terminated path readable and unchanged through the call.
 unsafe extern "C" fn c_chdir(path: *const c_char) -> c_int {
     if path.is_null() {
         return c(|layer| int!(layer, Err(Errno::Inval)));
     }
-    // SAFETY: a C string.
+    // SAFETY: the caller keeps this non-null path readable through its NUL for the call.
     let path = unsafe { bytes(path) };
     c(|layer| {
         let ret = ask(layer, |sys| sys.chdir(path));
         int!(layer, as_int(layer, ret))
     })
 }
+/// # Safety
+/// A non-null buffer must grant exclusive writes to `size` bytes outside Sys storage.
 unsafe extern "C" fn getcwd(buf: *mut c_char, size: usize) -> *mut c_char {
     c(|layer| {
         let cwd = layer.sys.cwd();
@@ -1263,7 +1468,7 @@ unsafe extern "C" fn getcwd(buf: *mut c_char, size: usize) -> *mut c_char {
             set_errno(layer, Errno::Range);
             return core::ptr::null_mut();
         }
-        // SAFETY: `size` writable bytes.
+        // SAFETY: cwd is separate Sys storage and the length check leaves room for NUL.
         unsafe {
             core::ptr::copy_nonoverlapping(cwd.as_ptr(), buf.cast::<u8>(), cwd.len());
             *buf.add(cwd.len()) = 0;
@@ -1271,11 +1476,13 @@ unsafe extern "C" fn getcwd(buf: *mut c_char, size: usize) -> *mut c_char {
         buf
     })
 }
+/// # Safety
+/// Keep the path readable through its NUL. Sys has no links and never returns link bytes.
 unsafe extern "C" fn c_readlink(path: *const c_char, _: *mut c_char, _: usize) -> isize {
     if path.is_null() {
         return c(|layer| long!(layer, Err(Errno::Inval)));
     }
-    // SAFETY: a C string.
+    // SAFETY: the caller keeps this non-null path readable through its NUL for the call.
     let path = unsafe { bytes(path) };
     c(|layer| {
         let at = consts(os(layer)).at_fdcwd;
@@ -1290,6 +1497,7 @@ fn path_capacity(os: Os) -> usize {
     }
 }
 
+/// # Safety
 /// A non-null destination must be a writable PATH_MAX buffer disjoint from `path`.
 /// With a null destination the caller owns the result and releases it with C `free`.
 unsafe fn realpath_output(os: Os, path: &[u8], resolved: *mut c_char) -> Result<*mut c_char, Errno> {
@@ -1300,6 +1508,7 @@ unsafe fn realpath_output(os: Os, path: &[u8], resolved: *mut c_char) -> Result<
     let out = if resolved.is_null() {
         // Both malloc and free are How::Own. The layer allocator cannot transfer
         // a buffer to the C caller because it need not be compatible with free.
+        // SAFETY: C malloc takes size_t and returns a nullable void pointer.
         unsafe extern "C" {
             fn malloc(size: usize) -> *mut c_void;
         }
@@ -1324,6 +1533,9 @@ unsafe fn realpath_output(os: Os, path: &[u8], resolved: *mut c_char) -> Result<
     Ok(out)
 }
 
+/// # Safety
+/// Supply a readable C string and either NULL or a separate writable PATH_MAX buffer.
+/// Release an allocated result with C free.
 unsafe extern "C" fn c_realpath(path: *const c_char, resolved: *mut c_char) -> *mut c_char {
     if path.is_null() {
         return c(|layer| {
@@ -1331,7 +1543,7 @@ unsafe extern "C" fn c_realpath(path: *const c_char, resolved: *mut c_char) -> *
             core::ptr::null_mut()
         });
     }
-    // SAFETY: a C string.
+    // SAFETY: the caller keeps this non-null path readable through its NUL for the call.
     let path = unsafe { bytes(path) };
     c(|layer| match ask(layer, |sys| sys.realpath(path)) {
         Ok(Ret::Int(_) | Ret::Stat(_) | Ret::Nanos(_) | Ret::Env(_) | Ret::State) => {
@@ -1357,6 +1569,7 @@ unsafe extern "C" fn c_realpath(path: *const c_char, resolved: *mut c_char) -> *
 #[cfg(test)]
 #[test]
 fn realpath_returns_c_owned_or_caller_storage() {
+    // SAFETY: C free takes the pointer returned by malloc and returns void.
     unsafe extern "C" {
         fn free(ptr: *mut c_void);
     }
@@ -1387,12 +1600,14 @@ fn realpath_returns_c_owned_or_caller_storage() {
 
 /// A `DIR *` is the descriptor plus one: never dereferenced by a caller (it is opaque).
 fn dir_ptr(fd: i64) -> *mut c_void {
-    (fd as usize + 1) as *mut c_void
+    core::ptr::without_provenance_mut(fd as usize + 1)
 }
 fn dir_fd(dir: *mut c_void) -> Fd {
-    Fd(i32::try_from((dir as usize).wrapping_sub(1)).unwrap_or(-1))
+    Fd(i32::try_from(dir.addr().wrapping_sub(1)).unwrap_or(-1))
 }
 
+/// # Safety
+/// Supply a live NUL-terminated path. Treat the returned stream as an opaque child handle.
 unsafe extern "C" fn c_opendir(path: *const c_char) -> *mut c_void {
     if path.is_null() {
         return c(|layer| {
@@ -1400,13 +1615,15 @@ unsafe extern "C" fn c_opendir(path: *const c_char) -> *mut c_void {
             core::ptr::null_mut()
         });
     }
-    // SAFETY: a C string.
+    // SAFETY: the caller keeps this non-null path readable through its NUL for the call.
     let path = unsafe { bytes(path) };
     c(|layer| {
         let ret = ask(layer, |sys| sys.opendir(path));
         dir_answer(layer, ret)
     })
 }
+/// # Safety
+/// Transfer the descriptor to the stream on success. Never dereference the returned token.
 unsafe extern "C" fn fdopendir(fd: c_int) -> *mut c_void {
     c(|layer| {
         let ret = ask(layer, |sys| sys.fdopendir(Fd(fd)));
@@ -1423,12 +1640,18 @@ fn dir_answer(layer: &mut Layer, ret: Result<Ret, Errno>) -> *mut c_void {
         }
     }
 }
+/// # Safety
+/// Consume a live child stream and stop using its borrowed directory entries.
 unsafe extern "C" fn closedir(dir: *mut c_void) -> c_int {
     c(|layer| int!(layer,layer.sys.close(dir_fd(dir)).map(|()| 0)))
 }
+/// # Safety
+/// Pass a live child stream. Its descriptor remains owned by the stream.
 unsafe extern "C" fn dirfd(dir: *mut c_void) -> c_int {
     dir_fd(dir).0
 }
+/// # Safety
+/// Pass a live child stream. Only its numeric descriptor is used.
 unsafe extern "C" fn rewinddir(dir: *mut c_void) {
     c(|layer| {
         if let Err(errno) = layer.sys.rewinddir(dir_fd(dir)) {
@@ -1443,7 +1666,10 @@ const READDIR_R_NAME_BYTES: usize = 255 + 1;
 
 /// Lays `entry` out as this system's `struct dirent` at `to` (macOS: 1048 bytes, the name at
 /// 21; Linux `dirent64`: 280 bytes, the name at 19); `d_type` is `DT_UNKNOWN`.
-/// SAFETY: the caller supplies space for the header and `name_bytes` bytes including NUL.
+///
+/// # Safety
+/// Supply aligned, exclusively writable space for the header and `name_bytes` bytes
+/// including NUL, disjoint from the borrowed name.
 unsafe fn write_dirent(os: Os, to: *mut u8, name_bytes: usize, entry: DirEnt<'_>) -> Result<(), Errno> {
     let name = entry.name.strip_suffix(&[0]).ok_or(Errno::Io)?;
     let (offset, field_bytes): (usize, usize) = match os {
@@ -1461,15 +1687,19 @@ unsafe fn write_dirent(os: Os, to: *mut u8, name_bytes: usize, entry: DirEnt<'_>
     }
     let next = entry.at.checked_add(1).ok_or(Errno::FBig)?;
     let used = offset + entry.name.len();
-    if !to.cast::<u64>().is_aligned() || !valid_range(to, used) {
+    // A caller may copy exactly d_reclen bytes. Keep the usual alignment when
+    // it fits, but readdir_r need not provide the trailing struct padding.
+    let aligned = used.next_multiple_of(8);
+    let record_len = if aligned - offset <= name_bytes { aligned } else { used };
+    if !to.cast::<u64>().is_aligned() || !valid_range(to, record_len) {
         return Err(Errno::Inval);
     }
-    // SAFETY: the name limit proves the header and terminator fit. readdir_r may
-    // supply only offsetof(d_name) + NAME_MAX + 1, so leave tail padding alone.
+    // SAFETY: every field store fits the aligned header. Both the terminated name
+    // and any padding advertised by d_reclen fit in the caller's name_bytes.
     unsafe {
         to.cast::<u64>().write(entry.ino);
         to.add(8).cast::<u64>().write(next);
-        to.add(16).cast::<u16>().write(used.next_multiple_of(8) as u16);
+        to.add(16).cast::<u16>().write(record_len as u16);
         match os {
             Os::Mac => {
                 to.add(18).cast::<u16>().write(name.len() as u16);
@@ -1477,7 +1707,8 @@ unsafe fn write_dirent(os: Os, to: *mut u8, name_bytes: usize, entry: DirEnt<'_>
             }
             Os::Linux => to.add(18).write(0),
         }
-        core::ptr::copy(entry.name.as_ptr(), to.add(offset), entry.name.len());
+        core::ptr::copy_nonoverlapping(entry.name.as_ptr(), to.add(offset), entry.name.len());
+        core::ptr::write_bytes(to.add(used), 0, record_len - used);
     }
     Ok(())
 }
@@ -1491,6 +1722,9 @@ fn entry_buffer(dirents: &mut Vec<Vec<u64>>, fd: usize) -> *mut u8 using alloc: 
     slot.as_mut_ptr().cast()
 }
 
+/// # Safety
+/// Pass a live child stream. The result is read-only and expires on the next
+/// read or close of that stream, or when the child layer is released.
 unsafe extern "C" fn c_readdir(dir: *mut c_void) -> *mut c_void {
     c(|layer| {
         let os = os(layer);
@@ -1501,7 +1735,7 @@ unsafe extern "C" fn c_readdir(dir: *mut c_void) -> *mut c_void {
                     entry_buffer(&mut layer.buffers.0.dirents, fd.0 as usize)
                 };
                 // SAFETY: entry_buffer holds 1048 aligned bytes for this descriptor.
-                unsafe { write_dirent(os, to, 1024, entry) }.map(|()| to.cast())
+                unsafe { write_dirent(os, to, 1048 - 21, entry) }.map(|()| to.cast())
             }
             Ok(None) => return core::ptr::null_mut(),
             Err(errno) => Err(errno),
@@ -1515,6 +1749,9 @@ unsafe extern "C" fn c_readdir(dir: *mut c_void) -> *mut c_void {
         }
     })
 }
+/// # Safety
+/// Supply a live stream and disjoint writable outputs for one pointer and an
+/// aligned native dirent header followed by NAME_MAX + 1 bytes.
 unsafe extern "C" fn readdir_r(dir: *mut c_void, entry: *mut c_void, result: *mut *mut c_void) -> c_int {
     c(|layer| {
         let os = os(layer);
@@ -1529,7 +1766,7 @@ unsafe extern "C" fn readdir_r(dir: *mut c_void, entry: *mut c_void, result: *mu
                 if let Err(errno) = unsafe { write_dirent(os, entry.cast(), READDIR_R_NAME_BYTES, found) } {
                     return errno.code(os);
                 }
-                // SAFETY: as above.
+                // SAFETY: result is still exclusive and entry now holds a complete record.
                 unsafe { result.write(entry) };
                 0
             }
@@ -1557,7 +1794,7 @@ mod layout_tests {
             unsafe { write_stat(os, data.as_mut_ptr().cast(), stat) }.unwrap();
             assert_eq!((data[1], data[size], data[blocks], data[words]), (17, 513, 2, u64::MAX));
             let huge = StatOut { len: u64::MAX, ..stat };
-            // SAFETY: as above.
+            // SAFETY: the same aligned data array still holds either complete stat.
             assert_eq!(unsafe { write_stat(os, data.as_mut_ptr().cast(), huge) }, Err(Errno::FBig));
             assert_eq!(data[size], 513);
         }
@@ -1581,7 +1818,9 @@ mod layout_tests {
             assert_eq!(write_dirent(Os::Linux, to, 1024, DirEnt { name: b"abc\0", ..entry }), Ok(()));
             assert_eq!(to.add(19).read(), b'a');
             assert_eq!(to.add(22).read(), 0);
-            assert_eq!(to.add(23).read(), b'a');
+            assert_eq!(to.add(16).cast::<u16>().read(), 24);
+            assert_eq!(to.add(23).read(), 0);
+            assert_eq!(to.add(24).read(), b'a');
         }
         assert_eq!((data[0], data[1], data[131]), (23, 5, u64::MAX));
     }
@@ -1600,6 +1839,7 @@ mod layout_tests {
                 assert_eq!(data, [u64::MAX; 35]);
                 let fits = DirEnt { name: &name[1..], ..entry };
                 assert_eq!(write_dirent(os, to, READDIR_R_NAME_BYTES, fits), Ok(()));
+                assert_eq!(usize::from(to.add(16).cast::<u16>().read()), offset + 256);
                 assert_eq!(to.add(offset + 255).read(), 0);
                 assert_eq!(to.add(offset + 256).read(), 0xff);
             }
@@ -1637,36 +1877,44 @@ mod layout_tests {
         let to = core::ptr::addr_of_mut!(result).cast();
         // SAFETY: to is a writable off_t. Handles are opaque integers.
         unsafe {
-            assert_eq!(copy_count(&slots, 1 as *mut c_void, 1, to), Err(Errno::Inval));
-            assert_eq!(copy_count(&slots, 2 as *mut c_void, 8, to), Err(Errno::Inval));
+            assert_eq!(copy_count(&slots, core::ptr::without_provenance_mut(1), 1, to), Err(Errno::Inval));
+            assert_eq!(copy_count(&slots, core::ptr::without_provenance_mut(2), 8, to), Err(Errno::Inval));
             assert_eq!(result, 0);
-            assert_eq!(copy_count(&slots, 3 as *mut c_void, 8, to), Ok(0));
+            assert_eq!(copy_count(&slots, core::ptr::without_provenance_mut(3), 8, to), Ok(0));
             assert_eq!(result, 12);
         }
     }
 }
 
+/// # Safety
+/// Keep the path readable and NUL-terminated for the call.
 unsafe extern "C" fn c_mkdir(path: *const c_char, mode: Mode) -> c_int {
-    // SAFETY: as mkdirat.
+    // SAFETY: mkdirat borrows exactly the same input path.
     unsafe { mkdirat(c(|layer| consts(os(layer)).at_fdcwd), path, mode) }
 }
+/// # Safety
+/// Keep the path readable and NUL-terminated for the call.
 unsafe extern "C" fn mkdirat(at: c_int, path: *const c_char, _: Mode) -> c_int {
     if path.is_null() {
         return c(|layer| int!(layer, Err(Errno::Inval)));
     }
-    // SAFETY: a C string.
+    // SAFETY: the caller keeps this non-null path readable through its NUL for the call.
     let path = unsafe { bytes(path) };
     c(|layer| {
         let ret = ask(layer, |sys| sys.create_dir(at, path));
         int!(layer, as_int(layer, ret))
     })
 }
+/// # Safety
+/// Supply a readable, NUL-terminated file path for the call.
 unsafe extern "C" fn c_unlink(path: *const c_char) -> c_int {
-    // SAFETY: as unlinkat.
+    // SAFETY: unlinkat borrows the same C string without retaining it.
     unsafe { unlinkat(c(|layer| consts(os(layer)).at_fdcwd), path, 0) }
 }
+/// # Safety
+/// Supply a readable, NUL-terminated directory path for the call.
 unsafe extern "C" fn c_rmdir(path: *const c_char) -> c_int {
-    // SAFETY: as unlinkat.
+    // SAFETY: the directory flag does not change the path requirements.
     unsafe { unlinkat(c(|layer| consts(os(layer)).at_fdcwd), path, c(|layer| consts(os(layer)).at_removedir)) }
 }
 fn remove_kind(kind: Kind, directory: bool) -> Result<(), Errno> {
@@ -1679,11 +1927,14 @@ fn remove_kind(kind: Kind, directory: bool) -> Result<(), Errno> {
 
 /// The wire has only one Remove operation. Check the kind before mutating
 /// the child's single-writer output tree.
+///
+/// # Safety
+/// Keep the NUL-terminated path readable and unchanged across both operations.
 unsafe extern "C" fn unlinkat(at: c_int, path: *const c_char, flags: c_int) -> c_int {
     if path.is_null() {
         return c(|layer| int!(layer, Err(Errno::Inval)));
     }
-    // SAFETY: a C string.
+    // SAFETY: the caller keeps this non-null path readable through its NUL for the call.
     let path = unsafe { bytes(path) };
     c(|layer| {
         if flags & !consts(os(layer)).at_removedir != 0 {
@@ -1704,24 +1955,30 @@ unsafe extern "C" fn unlinkat(at: c_int, path: *const c_char, flags: c_int) -> c
         int!(layer, as_int(layer, ret))
     })
 }
+/// # Safety
+/// Both paths must remain readable C strings throughout the call.
 unsafe extern "C" fn c_rename(from: *const c_char, to: *const c_char) -> c_int {
-    // SAFETY: as renameat.
     let at = c(|layer| consts(os(layer)).at_fdcwd);
+    // SAFETY: renameat borrows the two caller-provided paths for this call only.
     unsafe { renameat(at, from, at, to) }
 }
+/// # Safety
+/// Both paths must remain readable C strings throughout the call.
 unsafe extern "C" fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int {
     // The wire has no atomic exclusive/swap rename. Never silently overwrite.
     if flags != 0 {
         return c(|layer| int!(layer, Err(Errno::NotSup)));
     }
-    // SAFETY: as c_rename.
+    // SAFETY: the plain rename case forwards both live paths unchanged.
     unsafe { c_rename(from, to) }
 }
+/// # Safety
+/// Both paths must remain readable C strings throughout the call.
 unsafe extern "C" fn renameat(from_at: c_int, from: *const c_char, to_at: c_int, to: *const c_char) -> c_int {
     if from.is_null() || to.is_null() {
         return c(|layer| int!(layer, Err(Errno::Inval)));
     }
-    // SAFETY: C strings.
+    // SAFETY: both C strings stay live and immutable through the rename request.
     let (from, to) = unsafe { (bytes(from), bytes(to)) };
     c(|layer| {
         let ret = ask(layer, |sys| sys.rename(from_at, from, to_at, to));
@@ -1730,18 +1987,23 @@ unsafe extern "C" fn renameat(from_at: c_int, from: *const c_char, to_at: c_int,
 }
 
 /// `fclonefileat`: `ENOTSUP`, as on a volume that cannot clone; std then calls `fcopyfile`.
+///
+/// # Safety
+/// Use the native fclonefileat ABI. The refusal never reads the path.
 unsafe extern "C" fn fclonefileat(_: c_int, _: c_int, _: *const c_char, _: c_uint) -> c_int {
     c(|layer| int!(layer,Err(Errno::NotSup)))
 }
 /// Handles are one-based slot numbers, never dereferenced.
 fn copy_slot(copies: &[Option<u64>], state: *mut c_void) -> Result<usize, Errno> {
-    let index = (state as usize).checked_sub(1).ok_or(Errno::Inval)?;
+    let index = state.addr().checked_sub(1).ok_or(Errno::Inval)?;
     match copies.get(index) {
         Some(Some(_)) => Ok(index),
         Some(None) | None => Err(Errno::Inval),
     }
 }
 
+/// # Safety
+/// Treat the returned token as opaque and release it only with copyfile_state_free.
 unsafe extern "C" fn copyfile_state_alloc() -> *mut c_void {
     c(|layer| {
         let alloc = layer.buffers.1;
@@ -1757,10 +2019,12 @@ unsafe extern "C" fn copyfile_state_alloc() -> *mut c_void {
                 index
             }
         };
-        (index + 1) as *mut c_void
+        core::ptr::without_provenance_mut(index + 1)
     })
 }
 
+/// # Safety
+/// Consume one live child copy-state token. Its slot may immediately be reused.
 unsafe extern "C" fn copyfile_state_free(state: *mut c_void) -> c_int {
     c(|layer| {
         let alloc = layer.buffers.1;
@@ -1776,6 +2040,9 @@ unsafe extern "C" fn copyfile_state_free(state: *mut c_void) -> c_int {
 
 /// Only COPYFILE_STATE_COPIED has an off_t destination. Other selectors can
 /// supply smaller buffers and cannot be treated as an eight-byte output.
+///
+/// # Safety
+/// For COPYFILE_STATE_COPIED, supply an exclusively writable native off_t at `to`.
 unsafe fn copy_count(copies: &[Option<u64>], state: *mut c_void, flag: c_uint, to: *mut c_void) -> Result<i64, Errno> {
     if flag != 8 || !valid_range(to.cast::<u64>(), 1) {
         return Err(Errno::Inval);
@@ -1787,12 +2054,17 @@ unsafe fn copy_count(copies: &[Option<u64>], state: *mut c_void, flag: c_uint, t
     Ok(0)
 }
 
+/// # Safety
+/// Supply a live child token and writable storage for the selected field (off_t for COPIED).
 unsafe extern "C" fn copyfile_state_get(state: *mut c_void, flag: c_uint, to: *mut c_void) -> c_int {
     // SAFETY: the C caller supplies the output for this selector.
     c(|layer| int!(layer, unsafe { copy_count(&layer.buffers.0.copies, state, flag, to) }))
 }
 /// `fcopyfile(from, to, state, flags)`: the source's held bytes written to the target, one
 /// `WriteFile`.
+///
+/// # Safety
+/// Pass NULL or a live child copy-state token. Only its checked slot index is used.
 unsafe extern "C" fn fcopyfile(from: c_int, to: c_int, state: *mut c_void, _: c_uint) -> c_int {
     c(|layer| {
         let slot = if state.is_null() {
@@ -1829,7 +2101,13 @@ unsafe extern "C" fn fcopyfile(from: c_int, to: c_int, state: *mut c_void, _: c_
 
 // ---- the environment, arguments, the program's own path ---------------------------------
 
+/// # Safety
+/// Supply a readable NUL-terminated name. The borrowed result must not be
+/// modified or used after environment mutation or layer teardown.
 unsafe extern "C" fn c_getenv(name: *const c_char) -> *const c_char {
+    if name.is_null() {
+        return core::ptr::null();
+    }
     // SAFETY: a C string.
     let name = unsafe { bytes(name) };
     // NULL means "unset" and nothing else: a host that does not answer, an answer of another
@@ -1844,6 +2122,8 @@ unsafe extern "C" fn c_getenv(name: *const c_char) -> *const c_char {
         Err(_) => layer.transport.get().fault(ChildFault::Unanswerable { name: "getenv" }),
     })
 }
+/// # Safety
+/// Both non-null inputs must be readable through their first NUL until copied.
 unsafe extern "C" fn c_setenv(name: *const c_char, value: *const c_char, overwrite: c_int) -> c_int {
     if value.is_null() {
         return c(|layer| int!(layer, Err(Errno::Inval)));
@@ -1851,13 +2131,21 @@ unsafe extern "C" fn c_setenv(name: *const c_char, value: *const c_char, overwri
     // SAFETY: the caller supplies NUL-terminated strings.
     unsafe { change_env(name, Some(value), overwrite != 0) }
 }
+/// # Safety
+/// A non-null name must be readable through its first NUL until copied.
 unsafe extern "C" fn c_unsetenv(name: *const c_char) -> c_int {
     // SAFETY: the caller supplies a NUL-terminated name.
     unsafe { change_env(name, None, true) }
 }
 
+/// # Safety
+/// Non-null inputs must satisfy `bytes` through the initial copies. They
+/// may alias the old entry, whose storage the update can release.
 unsafe fn change_env(name: *const c_char, value: Option<*const c_char>, overwrite: bool) -> c_int {
     c(|layer| {
+        if name.is_null() {
+            return int!(layer, Err(Errno::Inval));
+        }
         // Both inputs may point into the very entry being replaced. Copy before
         // touching the overlay or invalidating an already published environ.
         let alloc = layer.buffers.1;
@@ -1868,6 +2156,7 @@ unsafe fn change_env(name: *const c_char, value: Option<*const c_char>, overwrit
             // SAFETY: C string inputs remain valid until the mutation below.
             buffers.words.extend_from_slice(unsafe { bytes(name) });
             if let Some(p) = value {
+                // SAFETY: the old environment is still live and unmodified.
                 buffers.envp.extend_from_slice(unsafe { bytes(p) });
             }
         }
@@ -1885,13 +2174,17 @@ unsafe fn change_env(name: *const c_char, value: Option<*const c_char>, overwrit
         int!(layer, result.map(|()| 0))
     })
 }
+// SAFETY: owner-thread access only. Keep the count initialized between calls.
 unsafe extern "C" fn ns_argc() -> *mut c_int {
     c(|_| LAYER.argc.get())
 }
+// SAFETY: owner-thread access only. The pointer array expires at teardown.
 unsafe extern "C" fn ns_argv() -> *mut *const *const c_char {
     // The cell holding `argv`, which lives as long as the layer.
     c(|_| LAYER.argv.get())
 }
+// SAFETY: owner-thread access only. Reload after mutation and never retain
+// the array or its strings across an environment update or teardown.
 unsafe extern "C" fn ns_environ() -> *mut *const *const c_char {
     c(|layer| {
         build_environ(layer);
@@ -1899,14 +2192,19 @@ unsafe extern "C" fn ns_environ() -> *mut *const *const c_char {
     })
 }
 /// The program's path as the run sees it: one fixed spelling, never the host's.
+///
+/// # Safety
+/// Supply a writable size word. For a non-null buffer it must hold the available
+/// capacity in bytes, and the buffer must be writable up to that capacity.
 unsafe extern "C" fn ns_exe(buf: *mut c_char, size: *mut u32) -> c_int {
     const EXE: &[u8] = b"/comptime/program\0";
     if !valid_range(size, 1) {
         return -1;
     }
-    // SAFETY: the caller's buffer of `*size` bytes.
+    // SAFETY: the checked size word is output-only for a null probe. Otherwise
+    // the caller supplies the capacity, and the copy includes the trailing NUL.
     unsafe {
-        if (*size as usize) < EXE.len() || !valid_range(buf, EXE.len()) {
+        if !valid_range(buf, EXE.len()) || (*size as usize) < EXE.len() {
             *size = EXE.len() as u32;
             return -1;
         }
@@ -1914,6 +2212,8 @@ unsafe extern "C" fn ns_exe(buf: *mut c_char, size: *mut u32) -> c_int {
     }
     0
 }
+/// # Safety
+/// Supply a writable buffer of `len` bytes, separate from child state.
 unsafe extern "C" fn gethostname(buf: *mut c_char, len: usize) -> c_int {
     const NAME: &[u8] = b"blaze\0";
     c(|layer| {
@@ -1923,13 +2223,17 @@ unsafe extern "C" fn gethostname(buf: *mut c_char, len: usize) -> c_int {
         if len < NAME.len() {
             return int!(layer,Err(Errno::NameTooLong));
         }
-        // SAFETY: `len` writable bytes.
+        // SAFETY: the caller's writable range fits NAME including its NUL
+        // and cannot overlap the read-only literal.
         unsafe { core::ptr::copy_nonoverlapping(NAME.as_ptr(), buf.cast::<u8>(), NAME.len()) };
         0
     })
 }
 /// No account database: found nothing (std's `home_dir` then reads `HOME`, a recorded
 /// variable).
+///
+/// # Safety
+/// Supply a writable result pointer slot. The record and string buffer are ignored.
 unsafe extern "C" fn getpwuid_r(_: c_uint, _: *mut c_void, _: *mut c_char, _: usize, result: *mut *mut c_void) -> c_int {
     if !valid_range(result, 1) {
         return 22; // EINVAL on both targets.
@@ -1938,6 +2242,8 @@ unsafe extern "C" fn getpwuid_r(_: c_uint, _: *mut c_void, _: *mut c_char, _: us
     unsafe { *result = core::ptr::null_mut() };
     0
 }
+/// # Safety
+/// Call with the child layer installed. No buffer is accessed on this error path.
 unsafe extern "C" fn confstr(_: c_int, _: *mut c_char, _: usize) -> usize {
     // `_CS_DARWIN_USER_TEMP_DIR` and the rest: none; std's `temp_dir` then reads `TMPDIR`.
     c(|layer| {
@@ -1963,6 +2269,8 @@ fn nanos(layer: &mut Layer, id: c_int) -> Result<u64, Errno> {
     }
 }
 
+/// # Safety
+/// Supply writable storage for one target timespec (two 64-bit words).
 unsafe extern "C" fn clock_gettime(id: c_int, ts: *mut Timespec) -> c_int {
     if !valid_range(ts, 1) {
         return c(|layer| int!(layer, Err(Errno::Inval)));
@@ -1976,6 +2284,8 @@ unsafe extern "C" fn clock_gettime(id: c_int, ts: *mut Timespec) -> c_int {
         Err(errno) => int!(layer,Err(errno)),
     })
 }
+/// # Safety
+/// A non-null `ts` must be writable for one target timespec.
 unsafe extern "C" fn clock_getres(id: c_int, ts: *mut Timespec) -> c_int {
     let system = c(|layer| os(layer));
     let k = consts(system);
@@ -1989,6 +2299,9 @@ unsafe extern "C" fn clock_getres(id: c_int, ts: *mut Timespec) -> c_int {
     }
     0
 }
+/// # Safety
+/// Non-null outputs must be independent writable objects of the target ABI:
+/// a 16-byte timeval and a timezone of two C ints.
 unsafe extern "C" fn gettimeofday(tv: *mut c_void, tz: *mut c_void) -> c_int {
     if !tz.is_null() {
         if !valid_range(tz.cast::<i32>(), 2) {
@@ -2022,6 +2335,8 @@ unsafe extern "C" fn gettimeofday(tv: *mut c_void, tz: *mut c_void) -> c_int {
         }
     })
 }
+/// # Safety
+/// Call in the installed child outside any active layer call. No pointer arguments.
 unsafe extern "C" fn mach_absolute_time() -> u64 {
     // `mach_absolute_time` has no failure value (0 would be a time): an unanswered clock ends
     // the run, as `arc4random_buf` does.
@@ -2030,6 +2345,8 @@ unsafe extern "C" fn mach_absolute_time() -> u64 {
         Err(_) => layer.transport.get().fault(ChildFault::Unanswerable { name: "mach_absolute_time" }),
     })
 }
+/// # Safety
+/// A non-null output must hold two consecutive writable u32 fields.
 unsafe extern "C" fn mach_timebase_info(info: *mut u32) -> c_int {
     if !valid_range(info, 2) {
         return 4; // KERN_INVALID_ARGUMENT
@@ -2041,6 +2358,8 @@ unsafe extern "C" fn mach_timebase_info(info: *mut u32) -> c_int {
     }
     0
 }
+/// # Safety
+/// Call in the installed child outside any active layer call. The deadline is scalar.
 unsafe extern "C" fn mach_wait_until(deadline: u64) -> c_int {
     // KERN_SUCCESS 0; a wait the host did not perform is KERN_FAILURE (5), never success.
     c(|layer| match ask(layer, |sys| sys.wait_until(deadline)) {
@@ -2059,6 +2378,8 @@ impl Timespec {
     }
 }
 
+/// # Safety
+/// Supply a readable, initialized timespec. The remainder pointer is ignored.
 unsafe extern "C" fn nanosleep(req: *const Timespec, _: *mut Timespec) -> c_int {
     c(|layer| {
         if !valid_range(req, 1) {
@@ -2088,6 +2409,8 @@ fn sleep_on(layer: &mut Layer, id: c_int, absolute: bool, ts: Timespec) -> Resul
     Ok(())
 }
 
+/// # Safety
+/// Supply a readable, initialized timespec. The remainder pointer is ignored.
 unsafe extern "C" fn clock_nanosleep(id: c_int, flags: c_int, req: *const Timespec, _: *mut Timespec) -> c_int {
     c(|layer| {
         if !valid_range(req, 1) || !matches!(flags, 0 | 1) {
@@ -2116,7 +2439,9 @@ fn random_chunks(len: usize, most: u32, mut fill: impl FnMut(usize, u32) -> Resu
     Ok(())
 }
 
-/// SAFETY: a nonempty output must point to len writable bytes for the whole call.
+/// # Safety
+/// A nonempty output must remain writable for `len` bytes in one allocation,
+/// disjoint from the layer and its scratch storage across all host callbacks.
 unsafe fn random_into(layer: &mut Layer, buf: *mut c_void, len: usize) -> Result<(), (usize, Errno)> {
     buffer_range(buf, len).map_err(|errno| (0usize, errno))?;
     random_chunks(len, layer.sys.most_random(), |offset, size| {
@@ -2125,7 +2450,8 @@ unsafe fn random_into(layer: &mut Layer, buf: *mut c_void, len: usize) -> Result
         if got.len() != size as usize {
             return Err(Errno::Io);
         }
-        // SAFETY: offset + size <= len, and scratch contains exactly size bytes.
+        // SAFETY: offset + size <= len, scratch contains exactly size bytes,
+        // and the caller keeps the destination separate from that shared slice.
         unsafe { core::ptr::copy(got.as_ptr(), buf.cast::<u8>().add(offset), got.len()) };
         Ok(())
     })
@@ -2151,14 +2477,18 @@ fn random_chunks_cover_the_buffer_and_stop_on_failure() {
     }), Err((3, Errno::Inval)));
 }
 
+/// # Safety
+/// Keep `len` output bytes writable in one allocation separate from child state.
 unsafe extern "C" fn getentropy(buf: *mut c_void, len: usize) -> c_int {
-    // SAFETY: getentropy supplies the output buffer.
     c(|layer| int!(layer, if len > 256 {
         Err(Errno::Io)
     } else {
+        // SAFETY: forward the caller's writable range unchanged for all chunks.
         unsafe { random_into(layer, buf, len) }.map(|()| 0).map_err(|(_, errno)| errno)
     }))
 }
+/// # Safety
+/// Keep `len` output bytes writable in one allocation separate from child state.
 unsafe extern "C" fn getrandom(buf: *mut c_void, len: usize, flags: c_uint) -> isize {
     // Linux permits NONBLOCK (1), RANDOM (2) and INSECURE (4), but not
     // RANDOM and INSECURE together.
@@ -2172,6 +2502,8 @@ unsafe extern "C" fn getrandom(buf: *mut c_void, len: usize, flags: c_uint) -> i
         Err((written, _)) => Ok(written as i64),
     }))
 }
+/// # Safety
+/// Keep `len` output bytes writable in one allocation separate from child state.
 unsafe extern "C" fn arc4random_buf(buf: *mut c_void, len: usize) {
     c(|layer| {
         // SAFETY: arc4random_buf supplies the output buffer.
@@ -2181,6 +2513,8 @@ unsafe extern "C" fn arc4random_buf(buf: *mut c_void, len: usize) {
         }
     })
 }
+/// # Safety
+/// Keep `len` output bytes writable in one allocation separate from child state.
 unsafe extern "C" fn cc_random(buf: *mut c_void, len: usize) -> c_int {
     // kCCSuccess 0; kCCRNGFailure -4307.
     // SAFETY: CCRandomGenerateBytes supplies the output buffer.
@@ -2189,6 +2523,8 @@ unsafe extern "C" fn cc_random(buf: *mut c_void, len: usize) -> c_int {
 
 // ---- spawned commands ---------------------------------------------------------------------
 
+/// # Safety
+/// Supply one writable array of two C ints, separate from child state.
 unsafe extern "C" fn c_pipe(fds: *mut c_int) -> c_int {
     if !valid_range(fds, 2) {
         return c(|layer| int!(layer, Err(Errno::Inval)));
@@ -2205,6 +2541,8 @@ unsafe extern "C" fn c_pipe(fds: *mut c_int) -> c_int {
         Err(errno) => int!(layer,Err(errno)),
     })
 }
+/// # Safety
+/// Supply one writable array of two C ints as for `c_pipe`.
 unsafe extern "C" fn c_pipe2(fds: *mut c_int, flags: c_int) -> c_int {
     // Linux O_CLOEXEC and O_NONBLOCK. No packet or notification pipes.
     if flags & !(0x80000 | 0x800) != 0 {
@@ -2234,6 +2572,10 @@ fn poll_count(fds: *mut PollFd, count: Nfds) -> Result<usize, Errno> {
     Ok(len)
 }
 
+/// # Safety
+/// For nonzero count supply a single array of that many pollfds, separate
+/// from child state, with readable initialized descriptors, readable events
+/// for nonnegative descriptors and writable (possibly uninitialized) revents.
 unsafe extern "C" fn c_poll(fds: *mut PollFd, count: Nfds, timeout: c_int) -> c_int {
     c(|layer| {
         let len = match poll_count(fds, count) {
@@ -2242,8 +2584,9 @@ unsafe extern "C" fn c_poll(fds: *mut PollFd, count: Nfds, timeout: c_int) -> c_
         };
         let mut ready = 0;
         for i in 0..len {
-            // SAFETY: the caller supplies len pollfds. Only fd and events are
-            // initialized on entry. Never borrow or read the output field.
+            // SAFETY: poll_count checked alignment and extent for the caller's
+            // array. Read events only for active descriptors and write revents
+            // without ever loading or borrowing the partially initialized record.
             unsafe {
                 let one = fds.add(i);
                 let fd = (*one).fd;
@@ -2268,27 +2611,45 @@ unsafe extern "C" fn c_poll(fds: *mut PollFd, count: Nfds, timeout: c_int) -> c_
 }
 
 /// A file actions object holds the layer's handle plus one in its first word.
+///
+/// # Safety
+/// A non-null destination must be exclusive storage for the installed ABI's
+/// complete posix_spawn_file_actions_t, with no outstanding live handle.
 unsafe extern "C" fn fa_init(actions: *mut u64) -> c_int {
     c(|layer| {
-        if !valid_range(actions, 1) {
+        // Darwin uses an opaque pointer. LP64 glibc and musl have two
+        // ints, a pointer, and sixteen reserved ints.
+        let words = match os(layer) {
+            Os::Mac => 1,
+            Os::Linux => 10,
+        };
+        if !valid_range(actions, words) {
             return Errno::Inval.code(os(layer));
         }
         let handle = layer.sys.actions_new();
-        // SAFETY: the caller's `posix_spawn_file_actions_t` (a pointer on macOS, 80 bytes on
-        // Linux): its first word is ours.
-        unsafe { actions.write_unaligned(handle as u64 + 1) };
+        // SAFETY: the caller supplies the full object. Initialize every field
+        // before reporting success so Rust callers may assume initialization.
+        unsafe {
+            actions.write_bytes(0, words);
+            actions.write(handle as u64 + 1);
+        }
         0
     })
 }
+/// # Safety
+/// Non-null actions must have a readable, initialized first word. Any
+/// integer value is accepted for decoding, including malformed handles.
 unsafe fn handle(actions: *const u64) -> Option<u32> {
     if !valid_range(actions, 1) {
         return None;
     }
-    // SAFETY: an object fa_init filled.
+    // SAFETY: the first word is initialized per the caller contract.
     let word = unsafe { actions.read_unaligned() };
     let h = word.checked_sub(1)?;
     if h > u32::MAX as u64 { None } else { Some(h as u32) }
 }
+/// # Safety
+/// Pass null or a live file actions object initialized by fa_init.
 unsafe extern "C" fn fa_dup2(actions: *mut u64, fd: c_int, to: c_int) -> c_int {
     // SAFETY: caller passes a file actions object or null.
     c(|layer| match unsafe { handle(actions) } {
@@ -2299,6 +2660,9 @@ unsafe extern "C" fn fa_dup2(actions: *mut u64, fd: c_int, to: c_int) -> c_int {
         None => Errno::Inval.code(os(layer)),
     })
 }
+/// # Safety
+/// Non-null actions must be live and initialized by fa_init. A non-null path
+/// must be a readable, immutable C string until this call returns.
 unsafe extern "C" fn fa_chdir(actions: *mut u64, path: *const c_char) -> c_int {
     if path.is_null() {
         return 22; // EINVAL
@@ -2314,6 +2678,8 @@ unsafe extern "C" fn fa_chdir(actions: *mut u64, path: *const c_char) -> c_int {
         None => Errno::Inval.code(os(layer)),
     })
 }
+/// # Safety
+/// Pass null or exclusive access to a file actions object initialized by fa_init.
 unsafe extern "C" fn fa_destroy(actions: *mut u64) -> c_int {
     // SAFETY: caller passes a file actions object or null.
     c(|layer| match unsafe { handle(actions) } {
@@ -2331,7 +2697,10 @@ unsafe extern "C" fn fa_destroy(actions: *mut u64) -> c_int {
 
 /// Joins a NULL-ended array of C strings (from `skip`) as NUL-ended words into `into`.
 ///
-/// SAFETY: `list` is NULL or a NULL-ended array of C strings.
+/// # Safety
+/// A non-null list is an aligned, readable, null-terminated array in one
+/// allocation. It and its NUL-terminated strings must remain readable and
+/// immutable through the copy, disjoint from the destination storage.
 unsafe fn join(list: *const *const c_char, skip: usize, into: &mut Vec<u8>) using alloc: Alloc<'_> {
     into.clear();
     if list.is_null() {
@@ -2339,7 +2708,8 @@ unsafe fn join(list: *const *const c_char, skip: usize, into: &mut Vec<u8>) usin
     }
     let mut at = 0;
     loop {
-        // SAFETY: as the function says.
+        // SAFETY: at starts at zero and advances only past non-null elements,
+        // so even the final read is within the supplied array.
         let one = unsafe { *list.add(at) };
         if one.is_null() {
             break;
@@ -2354,6 +2724,11 @@ unsafe fn join(list: *const *const c_char, skip: usize, into: &mut Vec<u8>) usin
 }
 
 /// `posix_spawn` and `posix_spawnp`: one `Spawn`; the error is returned, not set.
+///
+/// # Safety
+/// Non-null inputs must be a readable program C string, an initialized file
+/// actions object, and arrays satisfying join's contract for the call. A
+/// non-null pid must be a separate writable pid_t. Attributes are ignored.
 unsafe extern "C" fn posix_spawn(
     pid: *mut c_int,
     program: *const c_char,
@@ -2398,6 +2773,8 @@ unsafe extern "C" fn posix_spawn(
         }
     })
 }
+/// # Safety
+/// A non-null status must be writable for one int for the duration of the call.
 unsafe extern "C" fn waitpid(pid: c_int, status: *mut c_int, _: c_int) -> c_int {
     if !status.is_null() && !valid_range(status, 1) {
         return c(|layer| int!(layer, Err(Errno::Inval)));
@@ -2414,16 +2791,25 @@ unsafe extern "C" fn waitpid(pid: c_int, status: *mut c_int, _: c_int) -> c_int 
     })
 }
 /// `waitid`: std uses it with pidfds only, which this layer has none of.
+///
+/// # Safety
+/// Call on the installed child thread. The siginfo pointer is never accessed.
 unsafe extern "C" fn waitid(_: c_int, _: c_uint, _: *mut c_void, _: c_int) -> c_int {
     c(|layer| int!(layer,Err(Errno::Inval)))
 }
 /// `kill`: signal 0 to the run itself exists; every command already ended (`ESRCH`).
+///
+/// # Safety
+/// Call on the installed child thread. No host signal is raised.
 unsafe extern "C" fn kill(pid: c_int, signal: c_int) -> c_int {
     c(|layer| int!(layer,if pid == 2 && signal == 0 { Ok(0) } else { Err(Errno::Srch) }))
 }
 
 // ---- threads, signals, sockets ------------------------------------------------------------
 
+/// # Safety
+/// Call on the installed child thread. Creation always fails without invoking
+/// the supplied routine or touching any pointer.
 unsafe extern "C" fn pthread_create(_: *mut c_void, _: *const c_void, _: *const c_void, _: *mut c_void) -> c_int {
     c(|layer| match ask(layer, |sys| sys.thread()) {
         Ok(_) => Errno::Again.code(os(layer)),
@@ -2432,6 +2818,10 @@ unsafe extern "C" fn pthread_create(_: *mut c_void, _: *const c_void, _: *const 
 }
 /// The launcher keeps its own handlers (its watchdog, its fault report): a handler the code
 /// installs is accepted and never called; the old action read back is the default.
+///
+/// # Safety
+/// Non-null old must be writable for a full struct sigaction of the installed
+/// ABI. The input action is never accessed.
 unsafe extern "C" fn sigaction(_: c_int, _: *const c_void, old: *mut u8) -> c_int {
     c(|layer| {
         if !old.is_null() {
@@ -2445,6 +2835,8 @@ unsafe extern "C" fn sigaction(_: c_int, _: *const c_void, old: *mut u8) -> c_in
         0
     })
 }
+/// # Safety
+/// Use the native signal ABI. The opaque handler word is never called or retained.
 unsafe extern "C" fn signal(_: c_int, _: usize) -> usize {
     0
 }
@@ -2452,7 +2844,8 @@ unsafe extern "C" fn signal(_: c_int, _: usize) -> usize {
 /// - macOS arm64: `{ ss_sp: 0..8, ss_size: 8..16, ss_flags: 16..20 }` (`SS_DISABLE = 4`)
 /// - Linux arm64: `{ ss_sp: 0..8, ss_flags: 8..12, ss_size: 16..24 }` (`SS_DISABLE = 2`)
 ///
-/// SAFETY: `old` points to 24 writable bytes of the caller's `stack_t`.
+/// # Safety
+/// `old` points to 24 writable bytes of the caller's `stack_t`.
 unsafe fn write_sigaltstack_old(os: Os, old: *mut u8) {
     // SAFETY: caller guarantees 24 writable bytes at `old`.
     unsafe {
@@ -2465,6 +2858,9 @@ unsafe fn write_sigaltstack_old(os: Os, old: *mut u8) {
     }
 }
 
+/// # Safety
+/// A non-null old must be writable for the installed ABI's entire stack_t.
+/// No input stack is accessed or registered.
 unsafe extern "C" fn sigaltstack(_: *const c_void, old: *mut u8) -> c_int {
     c(|layer| {
         if !old.is_null() {
@@ -2477,12 +2873,16 @@ unsafe extern "C" fn sigaltstack(_: *const c_void, old: *mut u8) -> c_int {
         0
     })
 }
+/// # Safety
+/// Call on the installed child thread. Only the simulated socket request runs.
 unsafe extern "C" fn c_socket(_: c_int, _: c_int, _: c_int) -> c_int {
     c(|layer| {
         let ret = ask(layer, |sys| sys.socket());
         int!(layer,ret.and(Err(Errno::Perm)))
     })
 }
+/// # Safety
+/// Non-null res must be writable for one pointer. Inputs are never accessed.
 unsafe extern "C" fn getaddrinfo(_: *const c_char, _: *const c_char, _: *const c_void, res: *mut *mut c_void) -> c_int {
     c(|layer| {
         let _ = ask(layer, |sys| sys.socket());
@@ -2495,15 +2895,24 @@ unsafe extern "C" fn getaddrinfo(_: *const c_char, _: *const c_char, _: *const c
     })
 }
 /// A socket call on a descriptor: none of the run's is a socket.
+///
+/// # Safety
+/// Call on the installed child thread with the int-returning socket adapter.
 unsafe extern "C" fn sock_fd(fd: c_int) -> c_int {
     c(|layer| int!(layer,Err(if layer.sys.is_open(Fd(fd)) { Errno::NotSock } else { Errno::BadF })))
 }
+/// # Safety
+/// Call on the installed child thread with the ssize_t-returning socket adapter.
 unsafe extern "C" fn sock_fd_l(fd: c_int) -> isize {
     c(|layer| long!(layer,Err(if layer.sys.is_open(Fd(fd)) { Errno::NotSock } else { Errno::BadF })))
 }
 
 // ---- memory -------------------------------------------------------------------------------
 
+/// # Safety
+/// Call on the installed child thread with its native mmap ABI and real
+/// mapping hook. The address is only a hint. Check for MAP_FAILED before
+/// using a result and respect the mapping's protection and lifetime.
 unsafe extern "C" fn c_mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void {
     c(|layer| match mmap_allowed(os(layer), prot, flags, fd).and_then(|()| {
         // The Darwin backend allocates anonymous VM directly and cannot
@@ -2520,16 +2929,25 @@ unsafe extern "C" fn c_mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c
         }
     })
 }
+/// # Safety
+/// The caller controls every page touched, including the last partial
+/// page. Changing protections must not invalidate live Rust accesses or
+/// affect the layer, its stack, or the installed protection hook.
 unsafe extern "C" fn c_mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int {
     c(|layer| match mprotect_allowed(prot).and_then(|()| {
         let page = layer_page(layer) as usize;
-        if page == 0 || addr as usize % page != 0 || !valid_range(addr.cast::<u8>(), len) {
+        if !page.is_power_of_two() || addr as usize % page != 0 {
+            return Err(Errno::Inval);
+        }
+        let rounded = len.checked_add(page - 1).ok_or(Errno::Inval)? & !(page - 1);
+        if !valid_range(addr.cast::<u8>(), rounded) {
             Err(Errno::Inval)
         } else {
             Ok(())
         }
     }) {
-        // SAFETY: the real `mprotect`, without PROT_EXEC.
+        // SAFETY: the checked page span is caller-controlled by contract,
+        // and the installed hook receives only non-executable protections.
         Ok(()) => unsafe { (layer.real.mprotect)(addr, len, prot) },
         Err(errno) => {
             if errno == Errno::Perm { let _ = ask(layer, |sys| sys.denied(b"mprotect", errno)); }
@@ -2541,6 +2959,9 @@ unsafe extern "C" fn c_mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c
 // ---- the machine's own facts ---------------------------------------------------------------
 
 /// One processor, the real page size (`Limits::page`), no other limit known.
+///
+/// # Safety
+/// Call on the installed child thread using its native sysconf name values.
 unsafe extern "C" fn sysconf(name: c_int) -> c_long {
     c(|layer| {
         let k = consts(os(layer));
@@ -2558,6 +2979,9 @@ fn layer_page(layer: &Layer) -> u64 {
     layer.sys.limits().page
 }
 /// One processor: CPU 0 set in the caller's mask.
+///
+/// # Safety
+/// A non-null mask must be exclusively writable for size bytes.
 unsafe extern "C" fn sched_getaffinity(_: c_int, size: usize, mask: *mut u8) -> c_int {
     c(|layer| {
         if size == 0 || !valid_range(mask, size) {
@@ -2573,10 +2997,16 @@ unsafe extern "C" fn sched_getaffinity(_: c_int, size: usize, mask: *mut u8) -> 
 }
 /// `sysctlbyname`: nothing is known (std_detect's `hw.optional.*` then reads as absent, so
 /// every run of one system takes the baseline branch).
+///
+/// # Safety
+/// Call on the installed child thread. No input or output pointer is accessed.
 unsafe extern "C" fn sysctlbyname(_: *const c_char, _: *mut c_void, _: *mut usize, _: *mut c_void, _: usize) -> c_int {
     c(|layer| int!(layer,Err(Errno::NoEnt)))
 }
 /// `getauxval`: the page size; the hardware capabilities 0 (the baseline, as above).
+///
+/// # Safety
+/// Call on the installed child thread with the Linux unsigned long ABI.
 unsafe extern "C" fn getauxval(kind: u64) -> u64 {
     c(|layer| match kind {
         6 => layer_page(layer),
@@ -2593,6 +3023,7 @@ use linux_calls::{prctl, syscall};
 // Reading every argument unconditionally would overrun short calls such as gettid.
 pub(crate) mod linux_calls {
     use super::*;
+    use core::sync::atomic::AtomicU32;
 
     #[cfg(target_arch = "x86_64")]
     pub(super) const NUMBERS: (c_long, c_long, c_long) = (202, 318, 186);
@@ -2610,8 +3041,12 @@ pub(crate) mod linux_calls {
     }
 
     /// # Safety
-    /// Caller provides the arguments required by the selected Linux syscall,
-    /// including readable futex words/timeouts and writable random buffers.
+    /// On the installed child thread, pass the selected Linux syscall's C
+    /// arguments. getrandom needs (void *, size_t, unsigned int) and writable
+    /// output. Futex needs (u32 *, int), with (u32, const timespec *) for waits.
+    /// Waiting requires an initialized, aligned word valid for atomic reads
+    /// and writes, no conflicting non-atomic accesses, and a null or readable
+    /// immutable timeout. gettid requires neither arguments nor a layer.
     #[cfg_attr(all(feature = "export-c-abi", target_os = "linux", not(test)), unsafe(no_mangle))]
     pub unsafe extern "C" fn syscall(number: c_long, mut args: ...) -> c_long {
         match number {
@@ -2631,11 +3066,13 @@ pub(crate) mod linux_calls {
                         // SAFETY: WAIT and WAIT_BITSET supply val and timeout.
                         let (expected, timeout) = unsafe { (args.next_arg::<u32>(), args.next_arg::<*const Timespec>()) };
                         c(|layer| {
-                            if !valid_range(word, 1) {
+                            if !valid_range(word.cast::<AtomicU32>(), 1) {
                                 return long!(layer, Err(Errno::Inval)) as c_long;
                             }
-                            // SAFETY: the caller supplies an aligned, initialized futex word.
-                            if unsafe { word.read_volatile() } != expected {
+                            // SAFETY: alignment checked above. The caller supplies
+                            // a live atomic word through this single comparison.
+                            let observed = unsafe { AtomicU32::from_ptr(word.cast_mut()) }.load(Ordering::Relaxed);
+                            if observed != expected {
                                 return long!(layer, Err(Errno::Again)) as c_long;
                             }
                             if timeout.is_null() {
@@ -2652,8 +3089,7 @@ pub(crate) mod linux_calls {
                             if let Err(errno) = sleep_on(layer, id, op & !128 != 0, ts) {
                                 return long!(layer, Err(errno)) as c_long;
                             }
-                            // SAFETY: Real::errno returns the writable Linux errno slot.
-                            unsafe { *(layer.real.errno)() = 110 }; // ETIMEDOUT
+                            set_errno_code(layer, 110); // Linux ETIMEDOUT
                             -1
                         })
                     }

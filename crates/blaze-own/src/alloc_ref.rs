@@ -56,9 +56,13 @@ pub type Grant = Result<NonNull<[u8]>, AllocError>;
 
 /// What an allocator does, as function pointers over its [`Header`].
 ///
-/// Each entry's contract: `header` heads (invariant 1) a live allocator this table was made for,
-/// with provenance over all of it (invariant 2); the rest is the contract of the [`Allocator`]
-/// method of the same name.
+/// # Safety
+/// Every call requires a `header` pointing to the first field of a live allocator of the
+/// type this table was made for. The pointer's provenance must cover the whole allocator.
+/// A shared reference to that allocator must be valid throughout the call, including for
+/// `refusal` and `who`.
+/// For deallocation and resizing, follow the corresponding [`Allocator`] method's block
+/// and layout requirements. For `extend_top`, follow [`ExtendTop::extend_top`] instead.
 pub struct Table {
     pub allocate: unsafe fn(header: NonNull<Header>, layout: Layout) -> Grant,
     pub allocate_zeroed: unsafe fn(header: NonNull<Header>, layout: Layout) -> Grant,
@@ -110,6 +114,8 @@ pub trait ExtendTop {
 }
 
 impl<A: Allocator + ?Sized> ExtendTop for A {
+    /// # Safety
+    /// The block and layouts must satisfy [`ExtendTop::extend_top`], even for a foreign arena.
     #[inline]
     default unsafe fn extend_top(&self, _ptr: NonNull<u8>, _old: Layout, _new: Layout) -> Extension {
         Ok(None)
@@ -279,21 +285,31 @@ unsafe fn this<'t, T: Headed>(header: NonNull<Header>) -> &'t T {
     unsafe { header.cast::<T>().as_ref() }
 }
 
+/// # Safety
+/// `header` must satisfy the [`Table`] contract for `T`.
 unsafe fn allocate<T: Headed>(header: NonNull<Header>, layout: Layout) -> Grant {
     // SAFETY: the entries' contract, passed on.
     unsafe { this::<T>(header) }.allocate(layout)
 }
 
+/// # Safety
+/// `header` must satisfy the [`Table`] contract for `T`.
 unsafe fn allocate_zeroed<T: Headed>(header: NonNull<Header>, layout: Layout) -> Grant {
     // SAFETY: the entries' contract, passed on.
     unsafe { this::<T>(header) }.allocate_zeroed(layout)
 }
 
+/// # Safety
+/// `header` must satisfy the [`Table`] contract for `T`.
+/// `ptr` must be a live allocation of this allocator and `layout` must fit it.
 unsafe fn deallocate<T: Headed>(header: NonNull<Header>, ptr: NonNull<u8>, layout: Layout) {
     // SAFETY: the entries' contract, passed on; `deallocate`'s own is the caller's.
     unsafe { this::<T>(header).deallocate(ptr, layout) }
 }
 
+/// # Safety
+/// `header` must satisfy the [`Table`] contract for `T`.
+/// `ptr` must be live in this allocator, `old` must fit it and `new.size() >= old.size()`.
 unsafe fn grow<T: Headed>(header: NonNull<Header>, ptr: NonNull<u8>, old: Layout, new: Layout) -> Grant {
     // SAFETY: the entries' contract, passed on.
     let this = unsafe { this::<T>(header) };
@@ -307,26 +323,39 @@ unsafe fn grow<T: Headed>(header: NonNull<Header>, ptr: NonNull<u8>, old: Layout
     unsafe { this.grow(ptr, old, new) }
 }
 
+/// # Safety
+/// `header` must satisfy the [`Table`] contract for `T`.
+/// `ptr` must be live in this allocator, `old` must fit it and `new.size() >= old.size()`.
 unsafe fn grow_zeroed<T: Headed>(header: NonNull<Header>, ptr: NonNull<u8>, old: Layout, new: Layout) -> Grant {
     // SAFETY: the entries' contract, passed on; `grow_zeroed`'s own is the caller's.
     unsafe { this::<T>(header).grow_zeroed(ptr, old, new) }
 }
 
+/// # Safety
+/// `header` must satisfy the [`Table`] contract for `T`.
+/// `ptr` must be live in this allocator, `old` must fit it and `new.size() <= old.size()`.
 unsafe fn shrink<T: Headed>(header: NonNull<Header>, ptr: NonNull<u8>, old: Layout, new: Layout) -> Grant {
     // SAFETY: the entries' contract, passed on; `shrink`'s own is the caller's.
     unsafe { this::<T>(header).shrink(ptr, old, new) }
 }
 
+/// # Safety
+/// `header` must satisfy the [`Table`] contract for `T`.
 unsafe fn refusal<T: Headed>(header: NonNull<Header>) -> Option<Full> {
     // SAFETY: the entries' contract, passed on.
     Describe::refusal(unsafe { this::<T>(header) })
 }
 
+/// # Safety
+/// `header` must satisfy the [`Table`] contract for `T`.
 unsafe fn who<T: Headed>(header: NonNull<Header>) -> Option<Who> {
     // SAFETY: the entries' contract, passed on.
     Describe::who(unsafe { this::<T>(header) })
 }
 
+/// # Safety
+/// `header` must satisfy the [`Table`] contract for `T`.
+/// The block and layouts must satisfy [`ExtendTop::extend_top`], even for a foreign arena.
 unsafe fn extend_top<T: Headed>(header: NonNull<Header>, ptr: NonNull<u8>, old: Layout, new: Layout) -> Extension {
     // SAFETY: the entries' contract, passed on; `extend_top`'s own is the caller's.
     unsafe { ExtendTop::extend_top(this::<T>(header), ptr, old, new) }
@@ -572,6 +601,8 @@ unsafe impl Allocator for Alloc<'_> {
         unsafe { (self.table().allocate_zeroed)(self.header, layout) }
     }
 
+    /// # Safety
+    /// `ptr` must be a live allocation of this allocator and `layout` must fit it.
     #[inline]
     #[blaze::pure(trusted = "erased Allocator vtable entry never blocks, suspends, or mutates ambient state")]
     #[blaze::noalloc(trusted = "erased Allocator::deallocate vtable entry never allocates")]
@@ -580,6 +611,8 @@ unsafe impl Allocator for Alloc<'_> {
         unsafe { (self.table().deallocate)(self.header, ptr, layout) }
     }
 
+    /// # Safety
+    /// `ptr` must be live in this allocator, `old` must fit it and `new.size() >= old.size()`.
     #[inline]
     #[blaze::pure(trusted = "erased Allocator vtable entry never blocks, suspends, or mutates ambient state")]
     unsafe fn grow(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Grant {
@@ -587,6 +620,8 @@ unsafe impl Allocator for Alloc<'_> {
         unsafe { (self.table().grow)(self.header, ptr, old, new) }
     }
 
+    /// # Safety
+    /// `ptr` must be live in this allocator, `old` must fit it and `new.size() >= old.size()`.
     #[inline]
     #[blaze::pure(trusted = "erased Allocator vtable entry never blocks, suspends, or mutates ambient state")]
     unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Grant {
@@ -594,6 +629,8 @@ unsafe impl Allocator for Alloc<'_> {
         unsafe { (self.table().grow_zeroed)(self.header, ptr, old, new) }
     }
 
+    /// # Safety
+    /// `ptr` must be live in this allocator, `old` must fit it and `new.size() <= old.size()`.
     #[inline]
     #[blaze::pure(trusted = "erased Allocator vtable entry never blocks, suspends, or mutates ambient state")]
     unsafe fn shrink(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Grant {
@@ -625,6 +662,8 @@ impl Describe for Alloc<'_> {
 // Sound under `min_specialization`, as `Describe`'s. The handle's allocator answers through its
 // table.
 impl ExtendTop for Alloc<'_> {
+    /// # Safety
+    /// The block and layouts must satisfy [`ExtendTop::extend_top`], even for a foreign arena.
     #[inline]
     #[blaze::pure(trusted = "erased ExtendTop vtable entry never blocks, suspends, or mutates ambient state")]
     unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Extension {
@@ -687,6 +726,8 @@ impl Describe for SharedAlloc<'_> {
 
 // Sound under `min_specialization`, as `Alloc`'s.
 impl ExtendTop for SharedAlloc<'_> {
+    /// # Safety
+    /// The block and layouts must satisfy [`ExtendTop::extend_top`], even for a foreign arena.
     #[inline]
     unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Extension {
         // SAFETY: the caller's contract, passed on.
@@ -726,24 +767,32 @@ unsafe impl Allocator for SharedAlloc<'_> {
         self.alloc.allocate_zeroed(layout)
     }
 
+    /// # Safety
+    /// `ptr` must be a live allocation of this allocator and `layout` must fit it.
     #[inline]
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
         // SAFETY: the caller's contract, passed on.
         unsafe { self.alloc.deallocate(ptr, layout) }
     }
 
+    /// # Safety
+    /// `ptr` must be live in this allocator, `old` must fit it and `new.size() >= old.size()`.
     #[inline]
     unsafe fn grow(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Grant {
         // SAFETY: the caller's contract, passed on.
         unsafe { self.alloc.grow(ptr, old, new) }
     }
 
+    /// # Safety
+    /// `ptr` must be live in this allocator, `old` must fit it and `new.size() >= old.size()`.
     #[inline]
     unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Grant {
         // SAFETY: the caller's contract, passed on.
         unsafe { self.alloc.grow_zeroed(ptr, old, new) }
     }
 
+    /// # Safety
+    /// `ptr` must be live in this allocator, `old` must fit it and `new.size() <= old.size()`.
     #[inline]
     unsafe fn shrink(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Grant {
         // SAFETY: the caller's contract, passed on.
@@ -783,6 +832,8 @@ impl Describe for Bump<'_> {
 
 // Sound under `min_specialization`, as `Alloc`'s: the arena's table answers.
 impl ExtendTop for Bump<'_> {
+    /// # Safety
+    /// The block and layouts must satisfy [`ExtendTop::extend_top`], even for a foreign arena.
     #[inline]
     unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Extension {
         // SAFETY: the caller's contract, passed on.
@@ -870,24 +921,32 @@ unsafe impl Allocator for Bump<'_> {
         self.alloc.allocate_zeroed(layout)
     }
 
+    /// # Safety
+    /// `ptr` must be a live allocation of this allocator and `layout` must fit it.
     #[inline]
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
         // SAFETY: the caller's contract, passed on.
         unsafe { self.alloc.deallocate(ptr, layout) }
     }
 
+    /// # Safety
+    /// `ptr` must be live in this allocator, `old` must fit it and `new.size() >= old.size()`.
     #[inline]
     unsafe fn grow(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Grant {
         // SAFETY: the caller's contract, passed on.
         unsafe { self.alloc.grow(ptr, old, new) }
     }
 
+    /// # Safety
+    /// `ptr` must be live in this allocator, `old` must fit it and `new.size() >= old.size()`.
     #[inline]
     unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Grant {
         // SAFETY: the caller's contract, passed on.
         unsafe { self.alloc.grow_zeroed(ptr, old, new) }
     }
 
+    /// # Safety
+    /// `ptr` must be live in this allocator, `old` must fit it and `new.size() <= old.size()`.
     #[inline]
     unsafe fn shrink(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Grant {
         // SAFETY: the caller's contract, passed on.
@@ -1016,24 +1075,32 @@ unsafe impl<A: Allocator> Allocator for Erased<A> {
         self.inner.allocate_zeroed(layout)
     }
 
+    /// # Safety
+    /// `ptr` must be a live allocation of this allocator and `layout` must fit it.
     #[inline(always)]
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
         // SAFETY: the caller's contract, passed on.
         unsafe { self.inner.deallocate(ptr, layout) }
     }
 
+    /// # Safety
+    /// `ptr` must be live in this allocator, `old` must fit it and `new.size() >= old.size()`.
     #[inline(always)]
     unsafe fn grow(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Grant {
         // SAFETY: the caller's contract, passed on.
         unsafe { self.inner.grow(ptr, old, new) }
     }
 
+    /// # Safety
+    /// `ptr` must be live in this allocator, `old` must fit it and `new.size() >= old.size()`.
     #[inline(always)]
     unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Grant {
         // SAFETY: the caller's contract, passed on.
         unsafe { self.inner.grow_zeroed(ptr, old, new) }
     }
 
+    /// # Safety
+    /// `ptr` must be live in this allocator, `old` must fit it and `new.size() <= old.size()`.
     #[inline(always)]
     unsafe fn shrink(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Grant {
         // SAFETY: the caller's contract, passed on.
@@ -1058,6 +1125,8 @@ impl<A: Allocator> Describe for Erased<A> {
 // Sound under `min_specialization`, as `Describe`'s above: the wrapper answers what its
 // allocator answers (the blanket `Ok(None)` unless that allocator's type specializes it).
 impl<A: Allocator> ExtendTop for Erased<A> {
+    /// # Safety
+    /// The block and layouts must satisfy [`ExtendTop::extend_top`], even for a foreign arena.
     #[inline]
     unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Extension {
         // SAFETY: the caller's contract, passed on.

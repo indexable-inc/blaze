@@ -159,7 +159,8 @@ impl<'id, A> BrandedBump<'id, A> {
     where
         A: Allocator,
     {
-        // SAFETY: the caller's contract, passed on.
+        // SAFETY: the caller owns the live nonempty bump block and supplies a
+        // nondecreasing size with unchanged alignment. We forward both layouts intact.
         unsafe { ExtendTop::extend_top(&self.alloc, ptr, old, new) }
     }
 
@@ -264,9 +265,10 @@ impl<T, F: FnOnce(T)> DerefMut for LinearGuard<T, F> {
 impl<T, F: FnOnce(T)> Drop for LinearGuard<T, F> {
     #[inline]
     fn drop(&mut self) {
-        // SAFETY: `Drop::drop` runs at most once (and never after `dismiss`), so `value` and `f`
-        // are each taken out once.
+        // SAFETY: dismissal suppresses Drop, so the guard still owns the initialized value.
         let value = unsafe { ManuallyDrop::take(&mut self.value) };
+        // SAFETY: taking the value left the callback intact. ManuallyDrop prevents a
+        // second drop of the callback even if invoking it unwinds.
         let f = unsafe { ManuallyDrop::take(&mut self.f) };
         f(value);
     }
@@ -647,7 +649,8 @@ unsafe fn fill<'a, T>(dst: NonNull<T>, len: usize, mut make: impl FnMut(usize) -
 /// `at` is valid for writes of one `T`, aligned, live for `'a`, and lent nowhere else.
 #[inline(always)]
 unsafe fn place<'a, T>(at: NonNull<T>, value: T) -> &'a mut T {
-    // SAFETY: the caller's contract.
+    // SAFETY: the caller lends an aligned, exclusive slot for `'a`. The write
+    // initializes it before we form the reference.
     unsafe {
         at.as_ptr().write(value);
         &mut *at.as_ptr()

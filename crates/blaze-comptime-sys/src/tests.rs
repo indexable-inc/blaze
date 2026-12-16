@@ -724,25 +724,27 @@ fn in_memory_round_trip_open_read_stat_getenv_through_sys_and_host() {
 #[cfg(feature = "child")]
 #[expect(
     unsafe_code,
-    reason = "invoking child::function C-ABI shims against an in-memory mock Transport in round-trip test"
+    reason = "invoking child::function_ptr C-ABI shims against an in-memory mock Transport in round-trip test"
 )]
-mod child_transport_tests {
+pub(crate) mod child_transport_tests {
     use core::cell::Cell;
     use core::ffi::{CStr, c_char, c_int, c_void};
     use std::vec::Vec as StdVec;
 
     use blaze_comptime::wire::split_frame;
     use blaze_comptime::{Nanos, WireLimits};
-    use blaze_own::{Alloc, Box, cap::Vec};
+    use blaze_own::{Alloc, LinearGuard, cap::Vec};
 
     use super::{Host, heap};
-    use crate::child::{self, ChildFault, ChildOpts, Real, Transport, TransportError};
+    use crate::child::{self, ChildFault, Real, Transport, TransportError, TransportSlot};
     use crate::{Errno, Limits, Os};
 
     std::thread_local! {
         static MOCK_ERRNO: Cell<c_int> = const { Cell::new(0) };
     }
 
+    /// # Safety
+    /// Use the returned Cell pointer only on this thread while its TLS is live.
     unsafe extern "C" fn mock_errno_ptr() -> *mut c_int {
         MOCK_ERRNO.with(Cell::as_ptr)
     }
@@ -751,19 +753,25 @@ mod child_transport_tests {
         MOCK_ERRNO.with(Cell::get)
     }
 
+    /// # Safety
+    /// No inputs are accessed. The mock returns MAP_FAILED without mapping.
     unsafe extern "C" fn dummy_mmap(_: *mut c_void, _: usize, _: c_int, _: c_int, _: c_int, _: i64) -> *mut c_void {
         usize::MAX as *mut c_void
     }
 
+    /// # Safety
+    /// No inputs are accessed. The mock fails without changing permissions.
     unsafe extern "C" fn dummy_mprotect(_: *mut c_void, _: usize, _: c_int) -> c_int {
         -1
     }
 
+    /// # Safety
+    /// Neither pointer is dereferenced. The mock returns null.
     unsafe extern "C" fn dummy_dlsym(_: *mut c_void, _: *const c_char) -> *mut c_void {
         core::ptr::null_mut()
     }
 
-    struct MockTransport {
+    pub(crate) struct MockTransport {
         host: Host,
         pending: StdVec<u8>,
     }
@@ -803,10 +811,7 @@ mod child_transport_tests {
     fn child_mock_transport_round_trip_open_read_stat_getenv() {
         let os = if cfg!(target_os = "macos") { Os::Mac } else { Os::Linux };
         let alloc = heap();
-        let transport: &'static mut dyn Transport = Box::leak_static(Box::new_in(
-            MockTransport { host: Host::default(), pending: StdVec::new() },
-            alloc,
-        ));
+        let transport = TransportSlot::Mock(MockTransport { host: Host::default(), pending: StdVec::new() });
         let real = Real {
             errno: mock_errno_ptr,
             mmap: dummy_mmap,
@@ -814,13 +819,29 @@ mod child_transport_tests {
             dlsym: dummy_dlsym,
             default_handle: core::ptr::null_mut(),
         };
-        child::install(ChildOpts { os, limits: Limits { page: 16384, .. }, alloc, transport, real }).unwrap();
+        let native_host = cfg!(all(
+            target_pointer_width = "64",
+            any(target_arch = "aarch64", target_arch = "x86_64"),
+            any(target_os = "macos", all(target_os = "linux", any(target_env = "gnu", target_env = "musl")))
+        ));
+        let install_res = child::install_layer(os, Limits { page: 16384, .. }, alloc, transport, real);
+        if !native_host {
+            assert!(matches!(
+                install_res,
+                Err(child::InstallError::Fault(ChildFault::Unanswerable { .. }))
+            ));
+            return;
+        }
+        install_res.unwrap();
+        let cleanup = LinearGuard::new((), |()| child::clear_inproc().unwrap());
+        std::thread::spawn(|| assert!(matches!(child::argv(), Err(ChildFault::NotInstalled)))).join().unwrap();
+        assert!(child::argv().is_ok());
 
-        let stat_addr = child::function("stat").unwrap();
-        let open_addr = child::function("open").unwrap();
-        let read_addr = child::function("read").unwrap();
-        let close_addr = child::function("close").unwrap();
-        let getenv_addr = child::function("getenv").unwrap();
+        let stat_addr = child::function_ptr("stat").unwrap();
+        let open_addr = child::function_ptr("open").unwrap();
+        let read_addr = child::function_ptr("read").unwrap();
+        let close_addr = child::function_ptr("close").unwrap();
+        let getenv_addr = child::function_ptr("getenv").unwrap();
 
         // SAFETY: `child::c_stat` has this exact C-ABI signature.
         let c_stat: unsafe extern "C" fn(*const c_char, *mut c_void) -> c_int = unsafe { core::mem::transmute(stat_addr) };
@@ -887,13 +908,16 @@ mod child_transport_tests {
         let out_dir_ptr = unsafe { c_getenv(c"OUT_DIR".as_ptr()) };
         assert!(out_dir_ptr.is_null());
 
-        // SAFETY: native signatures and valid C strings, including an input
-        // borrowed from the variable being overwritten.
+        // SAFETY: the table entries match the declared C prototypes. The environment
+        // word is stable and points to a null-ended array of NUL-terminated strings
+        // after each update. setenv copies its input before replacing the variable.
+        // Both fcntl updates supply promoted ints. The null value and unaligned
+        // protection request are rejected before access or a real host call.
         unsafe {
             let set: unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> c_int =
-                core::mem::transmute(child::function("setenv").unwrap());
+                core::mem::transmute(child::function_ptr("setenv").unwrap());
             let env: unsafe extern "C" fn() -> *mut *const *const c_char =
-                core::mem::transmute(child::function("_NSGetEnviron").unwrap());
+                core::mem::transmute(child::function_ptr("_NSGetEnviron").unwrap());
             let word = env();
             assert!(!word.is_null());
             let old = c_getenv(c"HOME".as_ptr());
@@ -910,11 +934,11 @@ mod child_transport_tests {
             }
             assert!(!(*entry).is_null());
             assert_eq!(set(c"HOME".as_ptr(), core::ptr::null(), 1), -1);
-            let tty: unsafe extern "C" fn(c_int) -> c_int = core::mem::transmute(child::function("isatty").unwrap());
+            let tty: unsafe extern "C" fn(c_int) -> c_int = core::mem::transmute(child::function_ptr("isatty").unwrap());
             assert_eq!(tty(1), 0);
             assert_eq!(mock_errno(), Errno::NotTy.code(os));
             let flags: unsafe extern "C" fn(c_int, c_int, ...) -> c_int =
-                core::mem::transmute(child::function("fcntl").unwrap());
+                core::mem::transmute(child::function_ptr("fcntl").unwrap());
             let k = crate::consts(os);
             let fd = c_open(c"a.txt".as_ptr(), k.o_rdwr);
             let alias = flags(fd, 0, 0i32);
@@ -924,10 +948,12 @@ mod child_transport_tests {
             assert_eq!(c_close(alias), 0);
             assert_eq!(c_close(fd), 0);
             let protect: unsafe extern "C" fn(*mut c_void, usize, c_int) -> c_int =
-                core::mem::transmute(child::function("mprotect").unwrap());
+                core::mem::transmute(child::function_ptr("mprotect").unwrap());
             assert_eq!(protect(1 as *mut c_void, 4096, 1), -1);
             assert_eq!(mock_errno(), Errno::Inval.code(os));
         }
+        drop(cleanup);
+        assert!(matches!(child::argv(), Err(ChildFault::NotInstalled)));
     }
 }
 

@@ -1225,14 +1225,10 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
         // Reserve before transferring a linear path into the table. A failed
         // insert cannot release the nested buffer on its own.
         self.buffers.0.files.try_reserve(1).map_err(|_| SysError::NoSpace)?;
-        let data = Vec::try_with_capacity(capacity).map_err(|_| SysError::NoSpace)?;
-        let path = match Vec::try_from_slice(&self.work.0.scratch) {
-            Ok(path) => path,
-            Err(_) => {
-                data.drop_with(alloc);
-                return Err(SysError::NoSpace);
-            }
-        };
+        // The path allocation may fail or unwind before the table owns the data.
+        let data = guard(Vec::try_with_capacity(capacity).map_err(|_| SysError::NoSpace)?, alloc);
+        let path = Vec::try_from_slice(&self.work.0.scratch).map_err(|_| SysError::NoSpace)?;
+        let (data, _) = LinearGuard::dismiss(data);
         self.buffers.0.files.insert_shift(pos, OutFile { path, data, dir });
         Ok(pos)
     }

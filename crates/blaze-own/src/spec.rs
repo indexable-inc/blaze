@@ -67,8 +67,10 @@ pub(crate) trait CloneSlice: Clone {
     ///
     /// # Safety
     ///
-    /// The `values.len()` slots from `dst.add(*count)` are in one allocation, hold no value and
-    /// do not overlap `values`.
+    /// `dst` must be non-null and aligned even for an empty copy or zero-sized elements.
+    /// The offset to `dst.add(*count)` must be valid, and the next `values.len()` slots
+    /// must be empty and exclusively writable. Any bytes written must lie in one
+    /// allocation and be disjoint from `values` and `count`. The final count must fit in `usize`.
     unsafe fn clone_to(values: &[Self], dst: *mut Self, count: &mut usize);
 
     /// Whether a clone is a bitwise copy (`TrivialClone`), so a caller may copy bytes itself.
@@ -76,6 +78,8 @@ pub(crate) trait CloneSlice: Clone {
 }
 
 impl<T: Clone> CloneSlice for T {
+    /// # Safety
+    /// Supply the empty, disjoint destination range required by `CloneSlice::clone_to`.
     #[inline]
     default unsafe fn clone_to(values: &[T], dst: *mut T, count: &mut usize) {
         let mut i = 0;
@@ -98,6 +102,8 @@ impl<T: Clone> CloneSlice for T {
 // Sound under `min_specialization`: the one added bound is `TrivialClone`, a specialization
 // trait (the module's notes).
 impl<T: TrivialClone> CloneSlice for T {
+    /// # Safety
+    /// Supply the empty, disjoint destination range required by `CloneSlice::clone_to`.
     #[inline]
     unsafe fn clone_to(values: &[T], dst: *mut T, count: &mut usize) {
         // SAFETY: the caller's slots: in one allocation, empty, apart from `values`. A

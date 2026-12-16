@@ -230,7 +230,8 @@ impl<'a> PathsView<'a> {
     pub fn name(&self, p: PathId) -> &'a str {
         let range = run(self.cols.file_name_ends, p.0 as usize, 0);
         let bytes = &self.cols.file_name_bytes[range.start as usize..range.end as usize];
-        // SAFETY: as `dir_name`.
+        // SAFETY: `new` called `check_names` on these file name columns, validating
+        // each run as UTF-8 with the same boundaries used here.
         unsafe { str::from_utf8_unchecked(bytes) }
     }
 

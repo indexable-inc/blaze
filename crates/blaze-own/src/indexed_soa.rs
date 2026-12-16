@@ -686,10 +686,11 @@ impl<'a, 'id, T> BrandedColMut<'a, 'id, T> {
         let ptr_a = unsafe { base.add(a.as_usize()) };
         // SAFETY: `b.as_usize() < self.0.len()` by invariant brand `'id`.
         let ptr_b = unsafe { base.add(b.as_usize()) };
-        // SAFETY: `a != b` so `ptr_a` and `ptr_b` point to distinct, initialized elements owned
-        // exclusively through `&mut self`.
+        // SAFETY: the exclusive slice owns both initialized elements. Different indices
+        // have disjoint byte ranges, including empty ranges for zero-sized elements.
         let ref_a = unsafe { &mut *ptr_a };
-        // SAFETY: distinct from `ptr_a` (`a != b`) and valid within `self.0`.
+        // SAFETY: index b is in bounds and borrows no bytes held by ref_a, even
+        // when both pointers have the same address for a zero-sized element.
         let ref_b = unsafe { &mut *ptr_b };
         Some((ref_a, ref_b))
     }
@@ -775,6 +776,9 @@ macro_rules! branded_tuple_columns {
             where
                 Self: 'a;
 
+            /// # Safety
+            /// Each input slice must have the fixed length associated with `'id`.
+            /// The wrappers preserve those slices without rechecking their lengths.
             #[inline(always)]
             unsafe fn wrap_slices<'a, 'id>(slices: Self::Slices<'a>) -> Self::Cols<'a, 'id>
             where
@@ -783,6 +787,9 @@ macro_rules! branded_tuple_columns {
                 ($(BrandedCol(slices.$i, PhantomData),)+)
             }
 
+            /// # Safety
+            /// Each input slice must have the fixed length associated with `'id`.
+            /// Each exclusive borrow moves into exactly one wrapper.
             #[inline(always)]
             unsafe fn wrap_slices_mut<'a, 'id>(slices: Self::SlicesMut<'a>) -> Self::ColsMut<'a, 'id>
             where
