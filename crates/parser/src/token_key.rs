@@ -1,5 +1,5 @@
 //! An item's keys from its tokens, not its bytes (docs/plan/design/token-keys.md, plan row
-//! X4): re-formatting an item, or adding, removing or editing a plain comment in it, moves no
+//! X4): re-formatting a lexically valid item, or adding, removing or editing a plain comment in it, moves no
 //! [`token_digest`]; what reads spacing (`stringify!`, `assert!`'s message, a proc macro
 //! printing tokens) reads [`adjacency_digest`] as well, and what reads lines and columns
 //! (`line!()`, `column!()`, a line table) [`line_map_digest`]; and a place kept in a record is a [`TokenPlace`], turned
@@ -48,7 +48,10 @@ impl fmt::Display for TokenKeyError {
 /// The digest of `text`'s tokens in `edition`, in [`TOKEN_DIGEST_DOMAIN`]: the edition as one
 /// byte; then per token in order `1`, its kind (`SyntaxKind` as a little-endian u16), its
 /// lexeme's length (little-endian u32), its lexeme's bytes, and one byte for whether it is
-/// joined to the next token; then `0`. Whitespace and plain comments are no tokens; a doc
+/// joined to the next token; then `0`. If lexing reports errors, insert `2`, the source
+/// length (little-endian u32) and the source bytes before the final `0`. A reserved
+/// prefix can recover as an ordinary identifier, and an unterminated comment as trivia.
+/// Whitespace and plain comments are no tokens; a doc
 /// comment is one (kind `INNER_DOC_COMMENT` or `OUTER_DOC_COMMENT`, its whole text). A token
 /// is joined when it is punctuation
 /// other than a delimiter and the next token is written right against it and is punctuation
@@ -59,13 +62,16 @@ pub fn token_digest(text: &str, edition: Edition) -> Result<ContentId, TokenKeyE
     fits(text)?;
     let mut h = Hasher::of(&TOKENS);
     h.update(&[edition as u8]);
-    key_tokens(text, edition, |token| {
+    let malformed = key_tokens(text, edition, |token| {
         let mut head = [0u8; 7];
         head[0] = 1;
         head[1..3].copy_from_slice(&(token.kind as u16).to_le_bytes());
         head[3..7].copy_from_slice(&narrow(token.lexeme.len()).to_le_bytes());
         h.update(&head).update(token.lexeme.as_bytes()).update(&[u8::from(token.joined)]);
     });
+    if malformed {
+        h.update(&[2]).update(&narrow(text.len()).to_le_bytes()).update(text.as_bytes());
+    }
     h.update(&[0]);
     Ok(h.finish())
 }
@@ -317,8 +323,8 @@ impl TokenPlace {
 
     /// The place of the bytes `start..end` of `text` (an item's text in `edition`): whole
     /// tokens, or a stretch inside one token (an empty range too: at a token's start, inside
-    /// it, or at its end). A range that starts or ends in trivia, or that covers more than one
-    /// token and cuts one, is refused.
+    /// it, or at its end). A range that splits a character, starts or ends in trivia, or covers
+    /// more than one token and cuts one, is refused.
     pub fn from_bytes(text: &str, edition: Edition, Range { start, end }: Range<usize>) -> Result<TokenPlace, PlaceError> {
         fits(text).map_err(|TokenKeyError::TooLong { bytes }| PlaceError::TooLong { bytes })?;
         if end < start || end > text.len() {
@@ -343,11 +349,11 @@ impl TokenPlace {
             }
         });
         if start == end {
-            let Some((index, lo, _)) = from.or(ending_here) else {
+            let Some(at) = from.or(ending_here) else {
                 return Err(PlaceError::InTrivia { at: start });
             };
-            let offset = narrow(start - lo);
-            return Ok(TokenPlace { first: index, last: index, inside: Some((offset, offset)) });
+            from = Some(at);
+            to = Some(at);
         }
         let Some((first, first_lo, _)) = from else {
             return Err(PlaceError::InTrivia { at: start });
@@ -358,7 +364,10 @@ impl TokenPlace {
         if first == last {
             let whole = start == first_lo && end == last_hi;
             let inside = (!whole).then(|| (narrow(start - first_lo), narrow(end - first_lo)));
-            return Ok(TokenPlace { first, last, inside });
+            let place = TokenPlace { first, last, inside };
+            // Use the same UTF-8 boundaries as both paths back to byte ranges.
+            let _ = place.resolved(first_lo, (last_lo, last_hi - last_lo), text)?;
+            return Ok(place);
         }
         if start != first_lo {
             return Err(PlaceError::NotTokenAligned { at: start });
@@ -465,9 +474,10 @@ struct KeyToken<'t> {
 }
 
 /// Each token of `text` in `edition` that counts, in order. The caller has checked `text` fits
-/// a u32 ([`fits`]), so every index and offset does.
-fn key_tokens<'t>(text: &'t str, edition: Edition, mut each: impl FnMut(KeyToken<'t>)) {
+/// a u32 ([`fits`]), so every index and offset does. Returns whether lexing reported errors.
+fn key_tokens<'t>(text: &'t str, edition: Edition, mut each: impl FnMut(KeyToken<'t>)) -> bool {
     let lexed = LexedStr::new(edition, text);
+    let malformed = lexed.errors().next().is_some();
     let mut raw = lexed.kinds_and_lens().peekable();
     let (mut at, mut index) = (0usize, 0u32);
     while let Some((kind, len)) = raw.next() {
@@ -483,6 +493,7 @@ fn key_tokens<'t>(text: &'t str, edition: Edition, mut each: impl FnMut(KeyToken
         each(KeyToken { index, start, lexeme, kind, joined, separated });
         index += 1;
     }
+    malformed
 }
 
 /// Whether a token of `kind` written `lexeme` is one of an item's tokens: everything but

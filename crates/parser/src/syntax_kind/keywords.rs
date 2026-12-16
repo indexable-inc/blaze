@@ -768,6 +768,36 @@ mod tests {
     }
 
     #[test]
+    fn keyword_kinds_reach_full_and_outline_inputs() {
+        for edition in Edition::iter() {
+            for name in texts().chain(["reuse"]) {
+                let strict = strict_by_match(name, edition);
+                let contextual = contextual_by_match(name, edition);
+                if let Some(kind) = strict.or(contextual) {
+                    assert_eq!(kind.fixed_text(), Some(name));
+                    assert_eq!(kind.is_strict_keyword(edition), strict.is_some());
+                    assert_eq!(kind.is_contextual_keyword(edition), contextual.is_some());
+                    assert!(kind.is_keyword(edition));
+                }
+                let text = format!("{name} r#{name}");
+                for lexed in [
+                    crate::LexedStr::new(edition, &text),
+                    crate::LexedStr::new_outline(edition, &text),
+                ] {
+                    let input = lexed.to_input(edition);
+                    let tokens = input.tokens();
+                    assert_eq!(tokens.len(), 2, "{edition} {text}");
+                    assert_eq!(tokens.kind(0), strict.unwrap_or(IDENT), "{edition} {text}");
+                    let expected = if strict.is_some() { EOF } else { contextual.unwrap_or(IDENT) };
+                    assert_eq!(tokens.contextual_kind(0), expected, "{edition} {text}");
+                    assert_eq!(tokens.kind(1), IDENT, "{edition} {text}");
+                    assert_eq!(tokens.contextual_kind(1), IDENT, "{edition} {text}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn edition_keywords() {
         assert_eq!(strict("async", Edition::Edition2015), None);
         assert_eq!(strict("async", Edition::Edition2018), Some(ASYNC_KW));

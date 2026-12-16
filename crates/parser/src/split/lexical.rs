@@ -1,6 +1,6 @@
 use core::ops::Range;
 
-use rustc_lexer::{FrontmatterAllowed, TokenKind, tokenize};
+use rustc_lexer::{FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
 
 // The bootstrap compiler handles a char prefix as one byte. Match all three.
 const BOM: &str = "\u{feff}";
@@ -32,6 +32,8 @@ pub fn split_top_level_chunks(source: &str, target_chunk_bytes: usize) -> Vec<Ra
 }
 
 fn scan(source: &str, target: usize, mut emit: impl FnMut(Range<usize>)) {
+    use TokenKind::*;
+
     // The cursor uses u32 byte lengths, just like LexedStr.
     assert!(source.len() <= u32::MAX as usize, "a text of 4 GiB or more");
     if source.is_empty() {
@@ -42,32 +44,59 @@ fn scan(source: &str, target: usize, mut emit: impl FnMut(Range<usize>)) {
         return;
     }
     let text = source.strip_prefix(BOM).unwrap_or(source);
-    let text = &text[crate::frontmatter::strip_shebang(text).unwrap_or(0)..];
+    let text = &text[crate::lexed_str::script_prefix(text).1..];
     let mut offset = source.len() - text.len();
     let mut start = 0;
     let mut depth = [0usize; 3];
 
     let mut pending = Pending::None;
-    for token in tokenize(text, FrontmatterAllowed::Yes) {
+    for token in tokenize(text, FrontmatterAllowed::No) {
         let at = offset;
         offset += token.len as usize;
-        let kind = &token.kind;
+        let kind = token.kind;
         match kind {
-            TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. } => {
-                continue;
-            }
+            Whitespace | LineComment { .. } | BlockComment { .. } => continue,
             // Only the edition-aware lexer understands Blaze interpolation and
             // regex quoting. Leave that suffix whole instead of guessing.
-            TokenKind::UnknownPrefix if matches!(&source[at..offset], "f" | "re") => break,
+            UnknownPrefix if matches!(&source[at..offset], "f" | "re") => break,
+            // Re-lexing the name after '#' can expose a literal prefix.
+            ForcedKeywordIdent | RawLifetime
+                if matches!(source.as_bytes().get(offset), Some(b'#' | b'"' | b'\'')) => break,
+            // Before 2021 the quote opens an ordinary string. An interior
+            // quote or escape can change its end. A suffix after a closing
+            // hash can itself start a new literal in those editions.
+            Literal { kind: LiteralKind::RawCStr { n_hashes }, suffix_start } => {
+                let Some(hashes) = n_hashes else { break };
+                let end = at + suffix_start as usize;
+                let body = &source.as_bytes()[at + 3 + hashes as usize..end - 1 - hashes as usize];
+                if (hashes != 0 && end != offset) || body.iter().any(|&b| matches!(b, b'"' | b'\\')) {
+                    break;
+                }
+            }
             // A guarded prefix can consume the opening quote as punctuation.
             // The remaining literal contents are unsafe to scan for cuts.
-            TokenKind::GuardedStrPrefix => break,
-            _ => {}
+            GuardedStrPrefix | Eof => break,
+            OpenParen => depth[0] += 1,
+            OpenBracket => depth[1] += 1,
+            OpenBrace => depth[2] += 1,
+            CloseParen if depth[0] != 0 => depth[0] -= 1,
+            CloseBracket if depth[1] != 0 => depth[1] -= 1,
+            CloseBrace if depth[2] != 0 => depth[2] -= 1,
+            CloseParen | CloseBracket | CloseBrace => break,
+            Frontmatter { .. } | Ident | InvalidIdent | RawIdent | ForcedKeywordIdent
+            | UnknownPrefix | UnknownPrefixLifetime | RawLifetime | Literal { .. } | Lifetime { .. }
+            | Semi | Comma | Dot | At | Pound | Tilde | Question | Colon | Dollar | Eq | Bang
+            | Lt | Gt | Minus | And | Or | Plus | Star | Slash | Caret | Percent | Unknown => {}
         }
 
-        pending = match (pending, kind) {
-            (Pending::End(end), TokenKind::Pound) => Pending::Pound(end),
-            (Pending::End(end), TokenKind::Ident) if !item_keyword(&source[at..offset]) => {
+        let mut cut = |end| {
+            emit(start..end);
+            start = end;
+            Pending::None
+        };
+        pending = match pending {
+            Pending::End(end) if kind == Pound => Pending::Pound(end),
+            Pending::End(end) if kind == Ident && !item_keyword(&source[at..offset]) => {
                 // A macro name may precede '!', but "for !" in an impl
                 // and "where !" in a predicate continue the same item.
                 if crate::SyntaxKind::from_keyword(&source[at..offset], crate::Edition::CURRENT).is_some() {
@@ -76,30 +105,15 @@ fn scan(source: &str, target: usize, mut emit: impl FnMut(Range<usize>)) {
                     Pending::Name(end)
                 }
             }
-            (Pending::End(end), TokenKind::RawIdent) => Pending::Name(end),
-            (Pending::End(end), TokenKind::Ident)
-            | (Pending::Pound(end), TokenKind::OpenBracket)
-            | (Pending::Name(end), TokenKind::Bang) => {
-                emit(start..end);
-                start = end;
-                Pending::None
-            }
-            _ => Pending::None,
+            Pending::End(end) if kind == RawIdent => Pending::Name(end),
+            Pending::End(end) if kind == Ident => cut(end),
+            Pending::Pound(end) if kind == OpenBracket => cut(end),
+            Pending::Name(end) if kind == Bang => cut(end),
+            Pending::None | Pending::End(_) | Pending::Pound(_) | Pending::Name(_) => Pending::None,
         };
 
-        match kind {
-            TokenKind::OpenParen => depth[0] += 1,
-            TokenKind::OpenBracket => depth[1] += 1,
-            TokenKind::OpenBrace => depth[2] += 1,
-            TokenKind::CloseParen if depth[0] != 0 => depth[0] -= 1,
-            TokenKind::CloseBracket if depth[1] != 0 => depth[1] -= 1,
-            TokenKind::CloseBrace if depth[2] != 0 => depth[2] -= 1,
-            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => break,
-            TokenKind::Semi => {}
-            _ => continue,
-        }
-        if depth == [0; 3]
-            && matches!(kind, TokenKind::Semi | TokenKind::CloseBrace)
+        if matches!(kind, Semi | CloseBrace)
+            && depth == [0; 3]
             && offset - start >= target
         {
             pending = Pending::End(offset);
@@ -150,6 +164,8 @@ mod tests {
         ]);
         check(&["#! /* comment */ [cfg(x)] fn f() {}", " fn g() {}"]);
         check(&["# /* c */ ![cfg(x)] fn f() {}", " # /* c */ [test] fn g() {}"]);
+        check(&["---cargo\r\n}; fn fake() {}\r\n---\r\nfn f() {}", " fn g() {}"]);
+        check(&["---bad!\nfn f() {}", "\nfn g() {}\n---\n"]);
     }
 
     #[test]
@@ -171,6 +187,18 @@ mod tests {
             &many,
             "struct Real;",
         ]);
+    }
+
+    #[test]
+    fn edition_sensitive_prefixes_keep_ambiguous_suffixes_whole() {
+        for tail in [
+            r###" const A: T = cr"abc\"; fn fake() {}"; struct Real;"###,
+            r###" const A: T = cr#"a"; fn fake() {}"#; struct Real;"###,
+            r###" const A: T = k#f"{ "; fn fake() {}" }"; struct Real;"###,
+            r###" const A: T = 'r#r"abc\"; fn fake() {}"; struct Real;"###,
+        ] {
+            check(&["struct First;", tail]);
+        }
     }
 
     #[test]

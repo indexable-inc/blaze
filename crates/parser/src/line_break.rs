@@ -147,7 +147,7 @@ pub fn without_break_crs(text: &str) -> impl Iterator<Item = &str> {
 pub fn line_comment_text(token: &str, followed_by_lf: bool) -> &str {
     match token.strip_suffix('\r') {
         Some(text) if followed_by_lf => text,
-        _ => token,
+        Some(_) | None => token,
     }
 }
 

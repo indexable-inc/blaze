@@ -62,8 +62,31 @@ pub struct ScriptSource<'s> {
     content: Span,
 }
 
+/// Structural scans need only the boundary, including on malformed input.
+trait ScriptFailure {
+    fn build(diagnostic: impl FnOnce() -> FrontmatterError) -> Self;
+}
+
+impl ScriptFailure for FrontmatterError {
+    fn build(diagnostic: impl FnOnce() -> FrontmatterError) -> Self {
+        diagnostic()
+    }
+}
+
+impl ScriptFailure for () {
+    fn build(_: impl FnOnce() -> FrontmatterError) {}
+}
+
 impl<'s> ScriptSource<'s> {
     pub fn parse(raw: &'s str) -> Result<Self, FrontmatterError> {
+        Self::parse_with(raw)
+    }
+
+    pub(crate) fn parse_prefix(raw: &'s str) -> Result<Self, ()> {
+        Self::parse_with(raw)
+    }
+
+    fn parse_with<E: ScriptFailure>(raw: &'s str) -> Result<Self, E> {
         let content_end = raw.len();
         let mut source = Self {
             raw,
@@ -106,24 +129,24 @@ impl<'s> ScriptSource<'s> {
             }
             1 | 2 => {
                 // either not a frontmatter or invalid frontmatter opening
-                return Err(FrontmatterError::new(
+                return Err(E::build(|| FrontmatterError::new(
                     // alloc: the error path.
                     format!(
                         "found {fence_length} `{FENCE_CHAR}` in rust frontmatter, expected at least 3"
                     ),
                     raw.len()..raw.len(),
-                ).push_visible_span(open_start..open_end));
+                ).push_visible_span(open_start..open_end)));
             }
             _ => {}
         }
         source.open = Some(open_start..open_end);
         let Some(info_nl) = input.find_slice("\n") else {
-            return Err(FrontmatterError::new(
+            return Err(E::build(|| FrontmatterError::new(
                 // alloc: the error path.
                 format!("unclosed frontmatter; expected `{fence_pattern}`"),
                 raw.len()..raw.len(),
             )
-            .push_visible_span(open_start..open_end));
+            .push_visible_span(open_start..open_end)));
         };
         let info = input.next_slice(info_nl.start);
         let info = info.strip_suffix('\r').unwrap_or(info); // already excludes `\n`
@@ -131,6 +154,23 @@ impl<'s> ScriptSource<'s> {
         if !info.is_empty() {
             let info_start = offset_in(raw, info);
             let info_end = info_start + info.len();
+            // Match rustc_lexer's extended identifier after removing the line break.
+            // Otherwise a malformed opener can hide the entire fence from the parser.
+            for (offset, c) in info.char_indices() {
+                let valid = if offset == 0 {
+                    rustc_lexer::is_id_start(c)
+                } else {
+                    rustc_lexer::is_id_continue(c) || matches!(c, '-' | '.')
+                };
+                if !valid {
+                    let start = info_start + offset;
+                    return Err(E::build(|| FrontmatterError::new(
+                        "invalid character in frontmatter info string",
+                        start..start + c.len_utf8(),
+                    )
+                    .push_visible_span(open_start..open_end)));
+                }
+            }
             source.info = Some(info_start..info_end);
         }
 
@@ -153,21 +193,21 @@ impl<'s> ScriptSource<'s> {
             }
             if !shorter.is_empty() {
                 let fewer_dashes = fence_length - shorter.len();
-                return Err(FrontmatterError::new(
+                return Err(E::build(|| FrontmatterError::new(
                     // alloc: the error path.
                     format!(
                         "closing code fence has {fewer_dashes} less `-` than the opening fence"
                     ),
                     shorter,
                 )
-                .push_visible_span(open_start..open_end));
+                .push_visible_span(open_start..open_end)));
             }
-            return Err(FrontmatterError::new(
+            return Err(E::build(|| FrontmatterError::new(
                 // alloc: the error path.
                 format!("unclosed frontmatter; expected `{fence_pattern}`"),
                 raw.len()..raw.len(),
             )
-            .push_visible_span(open_start..open_end));
+            .push_visible_span(open_start..open_end)));
         };
         source.frontmatter = Some(frontmatter_start..close_start);
         let _ = input.next_slice(fence_length);
@@ -182,12 +222,12 @@ impl<'s> ScriptSource<'s> {
         if 0 < extra_dashes {
             let extra_start = close_end;
             let extra_end = extra_start + extra_dashes;
-            return Err(FrontmatterError::new(
+            return Err(E::build(|| FrontmatterError::new(
                 // alloc: the error path.
                 format!("closing code fence has {extra_dashes} more `-` than the opening fence"),
                 extra_start..extra_end,
             )
-            .push_visible_span(open_start..open_end));
+            .push_visible_span(open_start..open_end)));
         } else {
             let after_closing_fence = strip_newline(after_closing_fence);
             let after_closing_fence =
@@ -196,12 +236,12 @@ impl<'s> ScriptSource<'s> {
                 // extra characters beyond the original fence pattern
                 let after_start = offset_in(raw, after_closing_fence);
                 let after_end = after_start + after_closing_fence.len();
-                return Err(FrontmatterError::new(
+                return Err(E::build(|| FrontmatterError::new(
                     // alloc: the error path.
                     format!("unexpected characters after frontmatter close"),
                     after_start..after_end,
                 )
-                .push_visible_span(open_start..open_end));
+                .push_visible_span(open_start..open_end)));
             }
         }
 
@@ -218,13 +258,13 @@ impl<'s> ScriptSource<'s> {
         if 0 < fence_length {
             let fence_start = input.current_token_start();
             let fence_end = fence_start + fence_length;
-            return Err(FrontmatterError::new(
+            return Err(E::build(|| FrontmatterError::new(
                 // alloc: the error path.
                 format!("only one frontmatter is supported"),
                 fence_start..fence_end,
             )
             .push_visible_span(open_start..open_end)
-            .push_visible_span(close_start..close_end));
+            .push_visible_span(close_start..close_end)));
         }
 
         Ok(source)
@@ -348,6 +388,25 @@ impl core::error::Error for FrontmatterError {}
 #[cfg(test)]
 mod tests {
     use super::ScriptSource;
+
+    #[test]
+    fn info_uses_the_lexer_identifier_rules_after_line_break_normalization() {
+        for info in ["", "cargo", "α-b.toml", "_x", "cargo bad", "1cargo", ".cargo", "x€"] {
+            let text = format!("---  {info}\t\n---\nfn f() {{}}");
+            let token = rustc_lexer::Cursor::new(&text, rustc_lexer::FrontmatterAllowed::Yes)
+                .advance_token();
+            let rustc_lexer::TokenKind::Frontmatter { invalid_infostring, .. } = token.kind else {
+                panic!("expected a frontmatter token")
+            };
+            assert_eq!(ScriptSource::parse(&text).is_err(), invalid_infostring, "{info:?}");
+            assert_eq!(ScriptSource::parse_prefix(&text).is_err(), invalid_infostring, "{info:?}");
+            let crlf = text.replace('\n', "\r\n");
+            assert_eq!(ScriptSource::parse(&crlf).is_err(), invalid_infostring, "{info:?}");
+        }
+        let text = "---α€\n---";
+        let error = ScriptSource::parse(text).expect_err("invalid info character");
+        assert_eq!(&text[error.primary_span()], "€");
+    }
 
     #[test]
     fn closing_fence_prefers_first_match_then_earliest_longest_short_fence() {

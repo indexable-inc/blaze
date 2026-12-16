@@ -57,14 +57,11 @@ impl Cpu {
 
     /// This path and every narrower one, widest first: what a test runs against each other.
     pub fn and_narrower(self) -> impl Iterator<Item = Cpu> {
-        let wide = match self.path {
-            Path::Scalar | Path::Portable => None,
+        let (wide, baseline): (Option<Cpu>, Option<Cpu>) = match self.path {
+            Path::Scalar => (None, None),
+            Path::Portable => (None, Some(Cpu::BASELINE)),
             #[cfg(target_arch = "x86_64")]
-            Path::Avx2(_) => Some(self),
-        };
-        let baseline = match self.path {
-            Path::Scalar => None,
-            _ => Some(Cpu::BASELINE),
+            Path::Avx2(_) => (Some(self), Some(Cpu::BASELINE)),
         };
         wide.into_iter().chain(baseline).chain(core::iter::once(Cpu::SCALAR))
     }

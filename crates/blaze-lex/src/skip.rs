@@ -1,6 +1,6 @@
 //! The body skipper: given text that starts at `{`, the offset of the `}` that closes it, equal
 //! on every input to tokenizing the text (`FrontmatterAllowed::No`) and counting `OpenBrace`
-//! and `CloseBrace` tokens, with pre-2024 guarded-prefix splitting and the selected literal forms.
+//! and `CloseBrace` tokens, with the parser's prefix splitting and the selected literal forms.
 //!
 //! Clean 16-byte chunks advance the depth with an ordered brace summary. At a hazard or short
 //! tail, a structural scan uses a 64-byte mask of `{ } " ' / #` and jumps between set bits by
@@ -64,8 +64,10 @@ impl core::error::Error for SkipError {}
 /// Literal forms that hide braces from the body scanner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SkipOptions {
+    /// The 2021 gate also keeps raw lifetimes whole.
     pub c_strings: bool,
     pub f_strings: bool,
+    /// The 2024 gate also consumes reserved `#"` and `##` prefixes whole.
     pub regex_literals: bool,
 }
 
@@ -131,11 +133,9 @@ pub(crate) fn skip_body_in(cpu: Cpu, text: &str, options: SkipOptions, plant: Pl
             b'"' | b'#' => {
                 let quote = bytes[q] == b'"';
                 let before = &bytes[pos..q];
-                // Keep k#ident whole so its tail (e.g. k#r) cannot become a raw prefix.
-                let forced = !quote && before.ends_with(b"k")
-                    && matches!(bytes.get(q + 1), Some(&b) if b.is_ascii_alphabetic() || b == b'_' || b >= 0x80);
-                if forced
-                    || before.ends_with(b"r")
+                // LexedStr splits k#ident after k in every edition. As for an
+                // ordinary identifier, the hash starts a new token here.
+                if before.ends_with(b"r")
                     || (options.regex_literals && before.ends_with(b"re"))
                     || (options.f_strings && quote && before.ends_with(b"f"))
                 {
@@ -145,6 +145,8 @@ pub(crate) fn skip_body_in(cpu: Cpu, text: &str, options: SkipOptions, plant: Pl
                     exact(cpu, text, start, q, options, plant)
                 } else if quote {
                     ordinary_string_end(cpu, text, q + 1, plant)?
+                } else if options.regex_literals && matches!(bytes.get(q + 1), Some(b'#' | b'"')) {
+                    q + 2
                 } else {
                     q + 1
                 }
@@ -333,8 +335,12 @@ fn exact(cpu: Cpu, text: &str, start: usize, q: usize, options: SkipOptions, pla
         let end = cursor.pos();
         if end > q {
             // As in pre-2024 LexedStr, leave the quote in `#"` for the next scan.
-            if token.kind == TokenKind::GuardedStrPrefix {
+            if !options.regex_literals && token.kind == TokenKind::GuardedStrPrefix {
                 return q + 1;
+            }
+            // Before 2021 the name after 'r# can start a fresh literal.
+            if !options.c_strings && token.kind == TokenKind::RawLifetime {
+                return at + 2;
             }
             return end;
         }
@@ -343,7 +349,36 @@ fn exact(cpu: Cpu, text: &str, start: usize, q: usize, options: SkipOptions, pla
 
 #[cfg(test)]
 mod tests {
-    use super::{Cpu, skip_body};
+    use super::{Cpu, SkipOptions, skip_body, skip_body_with};
+
+    #[test]
+    fn parser_prefix_splits_change_the_visible_close() {
+        let forced = r#"{k#r"\"}" }"#;
+        let lifetime = r#"{'r#r"\"}" }"#;
+        let guarded = r#"{#"}" }"#;
+        let after_ident = r#"{bar#"}" }"#;
+        let paired = r#"{##"}" }"#;
+        for cpu in Cpu::BASELINE.and_narrower() {
+            for options in [SkipOptions::RUST_2015, SkipOptions::RUST_2021, SkipOptions::CURRENT] {
+                assert_eq!(skip_body_with(cpu, forced, options), Ok(forced.find('}').unwrap()));
+                let close = if options == SkipOptions::RUST_2015 {
+                    lifetime.find('}').unwrap()
+                } else {
+                    lifetime.len() - 1
+                };
+                assert_eq!(skip_body_with(cpu, lifetime, options), Ok(close));
+                for body in [guarded, after_ident] {
+                    let close = if options == SkipOptions::CURRENT {
+                        body.find('}').unwrap()
+                    } else {
+                        body.len() - 1
+                    };
+                    assert_eq!(skip_body_with(cpu, body, options), Ok(close));
+                }
+                assert_eq!(skip_body_with(cpu, paired, options), Ok(paired.len() - 1));
+            }
+        }
+    }
 
     #[test]
     fn signs_separate_prefixes_except_in_exponents() {

@@ -130,7 +130,7 @@ impl Sel {
 const fn uses_a<const K: usize>(sels: &[Sel; K]) -> bool {
     let mut i = 0;
     while i < K {
-        if let Sel::Table { a, .. } = sels[i] && a != 0 {
+        if matches!(sels[i], Sel::Table { a, .. } if a != 0) {
             return true;
         }
         i += 1;
@@ -141,7 +141,7 @@ const fn uses_a<const K: usize>(sels: &[Sel; K]) -> bool {
 const fn uses_b<const K: usize>(sels: &[Sel; K]) -> bool {
     let mut i = 0;
     while i < K {
-        if let Sel::Table { b, .. } = sels[i] && b != 0 {
+        if matches!(sels[i], Sel::Table { b, .. } if b != 0) {
             return true;
         }
         i += 1;

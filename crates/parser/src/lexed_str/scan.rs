@@ -19,7 +19,7 @@
 //! second set of rules: the tests check both agree at every offset of every test file.
 
 use blaze_phf::{name_hash_finish, name_hash_start, name_hash_word};
-use crate::unescape::{Mode, unescape_byte, unescape_byte_str, unescape_char, unescape_str};
+use crate::unescape::{Mode, check_for_errors, unescape_byte, unescape_char};
 
 use super::{
     CHECKPOINT, KIND_BITS, LONG, LexedStr, can_be_raw,
@@ -534,7 +534,7 @@ fn next_token_byte(text: &str, mut at: usize, classes: &mut Classes<'_>) -> Opti
 }
 
 /// `rustc_lexer`'s `number` and literal suffix at the digit at `at`: an integer or a float, or
-/// `None` for an empty integer or exponent (errors) or a byte of 0x80 or more where an
+/// `None` for invalid digits, nondecimal floats, an empty integer or exponent, or a byte of 0x80 or more where an
 /// identifier character could continue it.
 fn number(bytes: &[u8], at: usize, classes: &mut Classes<'_>) -> Option<(SyntaxKind, usize)> {
     // `rustc_lexer` reads the end of the text as `\0`, which no test below matches either.
@@ -559,12 +559,20 @@ fn number(bytes: &[u8], at: usize, classes: &mut Classes<'_>) -> Option<(SyntaxK
         any.then_some(end)
     };
     let mut i = at + 1;
+    let mut decimal = true;
     if bytes[at] == b'0' {
         match byte(i) {
             base @ (b'b' | b'o' | b'x') => {
+                decimal = false;
                 let (end, any) = digits(i + 1, base == b'x');
                 if !any {
                     return None;
+                }
+                if base != b'x' {
+                    let max = if base == b'b' { b'1' } else { b'7' };
+                    if bytes[i + 1..end].iter().any(|&b| b != b'_' && b > max) {
+                        return None;
+                    }
                 }
                 i = end;
             }
@@ -598,6 +606,9 @@ fn number(bytes: &[u8], at: usize, classes: &mut Classes<'_>) -> Option<(SyntaxK
         }
         _ => SyntaxKind::INT_NUMBER,
     };
+    if !decimal && kind == SyntaxKind::FLOAT_NUMBER {
+        return None;
+    }
     Some((kind, suffix_end(bytes, i, classes)? - at))
 }
 
@@ -701,13 +712,7 @@ fn close_single(bytes: &[u8], i: usize) -> Option<usize> {
 /// would report has no message.
 fn clean_str(text: &str, mode: Mode) -> bool {
     let mut clean = true;
-    let mut check = |error: Option<crate::unescape::EscapeError>| {
-        clean &= error.is_none_or(|e| err_to_msg(&e, mode).is_empty());
-    };
-    match mode {
-        Mode::ByteStr => unescape_byte_str(text, |_, it| check(it.err())),
-        _ => unescape_str(text, |_, it| check(it.err())),
-    }
+    check_for_errors(text, mode, |_, error| clean &= err_to_msg(&error, mode).is_empty());
     clean
 }
 
@@ -819,8 +824,10 @@ fn raw_string(
             Some(_) => from = found + 1,
         }
     };
-    // A bare CR is the converter's error to report.
-    if classes.bare_cr(bytes, open + 1..close) {
+    // The suffix is an identifier, so only bytes inside the quotes must be ASCII.
+    if classes.bare_cr(bytes, open + 1..close)
+        || (kind == SyntaxKind::BYTE_STRING && !bytes[open + 1..close - 1 - n].is_ascii())
+    {
         return None;
     }
     Some((kind, suffix_end(bytes, close, classes)? - at))

@@ -2,7 +2,7 @@
 //! The parser's checked scan also watches recovery points and uses its existing
 //! special-token classifier to validate literals before committing a lazy body.
 
-use super::super::{legacy_c_prefix, opaque_literal};
+use super::super::{legacy_c_prefix, opaque_literal, script_prefix};
 use super::{Classes, LexedStr, NEWLINE, block_end};
 use crate::Edition;
 use core::ops::Range;
@@ -161,7 +161,8 @@ fn prefix_start(text: &str, floor: usize, at: usize) -> usize {
             }
         }
         (b'e', b'"' | b'#') if start > floor && bytes[start - 1] == b'r' => start -= 1,
-        (b'f', b'"') | (b'b', b'\'') | (b'k', b'#') => (),
+        // The parser splits forced keywords, so k#r leaves r at a token boundary.
+        (b'f', b'"') | (b'b', b'\'') => (),
         _ => return at,
     }
     // A normal string's closing quote is handled by parity. An identifier
@@ -216,8 +217,8 @@ impl LexedStr<'_> {
         let mut depth = Depth::default();
         let mut inside = false;
         let mut carry = false;
-        let mut cursor = 0;
-        let mut floor = 0;
+        let (_, mut cursor) = script_prefix(text);
+        let mut floor = cursor;
         while cursor < bytes.len() {
             let base = cursor & !63;
             let end = bytes.len().min(base + 64);
@@ -274,6 +275,10 @@ impl LexedStr<'_> {
                                     && token.kind == rustc_lexer::TokenKind::GuardedStrPrefix
                                 {
                                     start + 1
+                                } else if !edition.at_least_2021()
+                                    && token.kind == rustc_lexer::TokenKind::RawLifetime
+                                {
+                                    start + 2
                                 } else {
                                     start + token.len as usize
                                 }
@@ -359,7 +364,7 @@ mod tests {
             r#"r"\" {}"#, r##"r#"\"# {}"##,
             "r#match { }", "r#struct { }", "r#type { }", r#"foo_r"{""#, r#"foo_r"\"{""#,
             r#"foo_br"\"{""#, r#"foo_cr"\"{""#, "foo_r#\"{}", "foo_br#\"{}", "foo_cr#\"{}",
-            "k#r\"\\\"}\"", "r#\"x\"#r\"\\\"}\"", "r#{ } {}", "r##{ } {}",
+            "r#\"x\"#r\"\\\"}\"", "r#{ } {}", "r##{ } {}",
             r##"r#r"\"}""##, r#"'r"\"{""#,
             r#"名r"\"}""#, r#"b"}""#, r#"c"{""#,
             r#""🦀 {'/* // }""#, "fn 名é() { /* 🦀 } */ }",
@@ -371,6 +376,42 @@ mod tests {
             // A stray close at depth zero is invisible. Inside a body, the same
             // missed quote or comment ends the span at the wrong byte.
             at_boundaries(&format!("{{ {fragment} }}"), " {}");
+        }
+    }
+
+    #[test]
+    fn script_headers_are_opaque_to_the_body_scan() {
+        for header in ["#!/bin/tool {\n", "---\n# {\n---\n", "#!/bin/tool }\r\n---\r\n# {\r\n---\r\n"] {
+            let source = format!("{header}fn a(){{}}");
+            let start = header.len() as u32 + 6;
+            assert_eq!(LexedStr::scan_top_level_body_spans(&source), [start..start + 2]);
+        }
+    }
+
+    #[test]
+    fn split_identifier_tails_can_start_raw_strings() {
+        use crate::{Edition, SyntaxKind};
+
+        for edition in Edition::iter() {
+            for prefix in ["k#", "'r#"] {
+                if prefix == "'r#" && edition.at_least_2021() {
+                    continue;
+                }
+                for pad in [0, 56, 57, 58, 59, 60, 61, 62] {
+                    let padding = " ".repeat(pad);
+                    let source = format!("{{{padding}{prefix}r\"\\\" }} {{}}");
+                    let lexed = LexedStr::new(edition, &source);
+                    assert!((0..lexed.len()).any(|i| {
+                        lexed.kind(i) == SyntaxKind::STRING && lexed.text(i) == "r\"\\\""
+                    }));
+                    let end = source.len() as u32;
+                    assert_eq!(
+                        LexedStr::scan_top_level_body_spans_for(edition, &source),
+                        [0..end - 3, end - 2..end],
+                        "{edition:?} {source}",
+                    );
+                }
+            }
         }
     }
 

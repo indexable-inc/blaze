@@ -68,7 +68,13 @@ pub fn lazy_block_len<'t>(input: impl Into<Tokens<'t>>, start: usize) -> Option<
         let attribute_before = core::mem::replace(&mut after_attribute, false);
         match kind {
             EOF => return None,
-            T!['{'] => depth += 1,
+            // A nested outline token already includes its matching close, just as
+            // it does for the reverse walk in `parser::closed_curlies`.
+            T!['{'] => {
+                if input.contextual_kind(at) != SyntaxKind::LAZY_BODY {
+                    depth += 1;
+                }
+            }
             T!['}'] => {
                 if attribute_before {
                     return None;
@@ -106,6 +112,17 @@ mod tests {
 
     use super::*;
     use crate::{Edition, Input};
+
+    #[test]
+    fn a_nested_lazy_body_does_not_take_its_parents_close() {
+        let mut input = Input::with_capacity(4);
+        input.push(T!['{'], Edition::CURRENT);
+        input.push_word(crate::word(T!['{'], SyntaxKind::LAZY_BODY, Edition::CURRENT));
+        input.push(T!['}'], Edition::CURRENT);
+        input.push(T!['}'], Edition::CURRENT);
+        assert_eq!(lazy_block_len(&input, 1), Some(1));
+        assert_eq!(lazy_block_len(&input, 0), Some(3));
+    }
 
     /// [`lazy_block_len`] as it was before [`WATCHED`]: every token through the `match`.
     fn reference(input: &Input, start: usize) -> Option<u32> {
