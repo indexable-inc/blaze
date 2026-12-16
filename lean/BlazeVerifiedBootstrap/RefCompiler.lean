@@ -2028,7 +2028,9 @@ def NotGuardStart : AArch64.Inst → Prop
 structure SafeBlock (insts : List AArch64.Inst) : Prop where
   noForbidden : ∀ inst ∈ insts,
     (match inst with | .br _ | .bl _ | .blr _ | .csdb => False | .ret rn => rn = LR_REG | _ => True)
-  stackOrSliceMem : ∀ inst ∈ insts, isStackOnlyMem inst = true
+  -- Compiled blocks need no stack frame, including at branch targets.
+  stackOrSliceMem : ∀ inst ∈ insts,
+    (isStackOnlyMem inst && frameOpOK 0 inst && (frameNext 0 inst == 0)) = true
   noPinnedWrite : ∀ inst ∈ insts, (writtenGprs inst).any isPinnedAbiReg = false
   fuelChecked : ∀ i (hi : i < insts.length),
     (writtenGprs insts[i]).any (· == FUEL_REG) = true →
@@ -2161,7 +2163,7 @@ private theorem reg_not_pinned_and_not_fuel {r : Reg} (h : isReservedReg r = fal
 
 private theorem safeBlock_single_alu (inst : AArch64.Inst)
     (hnf : match inst with | .br _ | .bl _ | .blr _ | .csdb => False | .ret rn => rn = LR_REG | _ => True)
-    (hmem : isStackOnlyMem inst = true)
+    (hmem : (isStackOnlyMem inst && frameOpOK 0 inst && (frameNext 0 inst == 0)) = true)
     (hpin : (writtenGprs inst).any isPinnedAbiReg = false)
     (hfuel : (writtenGprs inst).any (· == FUEL_REG) = false)
     (htm : tenantMemOffReg inst = none)
@@ -2923,6 +2925,70 @@ private theorem compileLocalInit_safeBlock (numParams : Nat) :
     · exact safeBlock_single_alu _ trivial rfl (by simp [writtenGprs, hr.1])
         (by simp [writtenGprs, hr.2]) rfl rfl trivial
 
+/-- The reference compiler never allocates a stack frame, even across a return. -/
+private theorem safeBlock_layout (insts : List AArch64.Inst) (hs : SafeBlock insts) :
+    let words := insts.map AArch64.encode
+    (frameLayout words).prologueEnd = 0 ∧ (frameLayout words).bytes = 0 ∧
+      ∀ i, (frameLayout words).depth i = 0 := by
+  let words := insts.map AArch64.encode
+  have hzero : ∀ w ∈ words, ∃ inst, decode w = some inst ∧ frameNext 0 inst = 0 := by
+    intro w hw
+    obtain ⟨inst, hi, rfl⟩ := List.mem_map.mp hw
+    exact ⟨inst, decode_encInst inst, eq_of_beq (Bool.and_eq_true_iff.mp (hs.stackOrSliceMem inst hi)).2⟩
+  have halloc : (frameLayout words).prologueEnd = 0 ∧ (frameLayout words).bytes = 0 := by
+    unfold frameLayout
+    dsimp only
+    apply List.foldlRecOn words.zipIdx _ (motive := fun p : Nat × Nat => p.1 = 0 ∧ p.2 = 0)
+    · exact ⟨rfl, rfl⟩
+    · intro p hp wi hwi
+      obtain ⟨inst, hd, hn⟩ := hzero wi.1 (List.mem_of_getElem? (List.mem_zipIdx_iff_getElem?.mp hwi))
+      simp [hd, hn, hp]
+  refine ⟨halloc.1, halloc.2, ?_⟩
+  intro i
+  simp only [FrameLayout.depth, frameLayout, List.getElem?_toArray, List.getElem?_scanl]
+  split
+  · simp only [Option.getD_some]
+    apply List.foldlRecOn (words.take i) _ (motive := fun d => d = 0)
+    · rfl
+    · intro d hd w hw
+      subst d
+      obtain ⟨inst, hdec, hn⟩ := hzero w (List.mem_of_mem_take hw)
+      conv => lhs; whnf
+      rw [hdec]
+      split
+      · exact halloc.2
+      · rename_i he
+        rw [← Option.some.inj he]
+        exact hn
+      · rfl
+  · rfl
+
+private theorem safeBlock_verify (insts : List AArch64.Inst) (hs : SafeBlock insts)
+    (policy : VerifyPolicy) :
+    let words := insts.map AArch64.encode
+    0 < words.length → 4 * words.length < 2 ^ 64 → checkEntryPolicy words policy = true →
+      checkAllIndices words words.length = true → verifyAarch64Blob words policy = true := by
+  dsimp only
+  intro hpos hlen hentry hcheck
+  obtain ⟨hp, hb, hd⟩ := safeBlock_layout insts hs
+  simp only [verifyAarch64Blob, hpos, hlen, decide_true, hentry, hcheck, Bool.true_and, Bool.and_true]
+  -- Reduce the verifier’s frame checks at zero depth, including both sides of every edge.
+  apply Bool.and_eq_true_iff.mpr
+  refine ⟨?_, List.all_eq_true.mpr ?_⟩
+  · simp [hb, hd]
+  intro i hi
+  have hi' : i < insts.length := by simpa using hi
+  have hm := hs.stackOrSliceMem insts[i] (List.getElem_mem hi')
+  simp only [Bool.and_eq_true, beq_iff_eq] at hm
+  have hdec : (insts.map AArch64.encode).toArray[i]?.bind decode = some insts[i] := by
+    simp [List.getElem?_eq_getElem hi', decode_encInst]
+  conv => lhs; whnf
+  simp only [hdec, hd, hb, hm.1.2, hm.2, Nat.le_refl, decide_true, Bool.true_and, ite_self]
+  conv => lhs; whnf
+  split
+  · split <;> simp [hp, hb, hd]
+  · simp [hp, hb, hd, FrameLayout.inEpilogue]
+
 private theorem checkAllIndices_of_forall (words : List (BitVec 32))
     (h : ∀ i, i < words.length → checkInstAt words i = true) :
     checkAllIndices words words.length = true := by
@@ -3007,6 +3073,9 @@ private theorem safeBlock_to_checkInstAt (insts : List AArch64.Inst) (hs : SafeB
       isGuardInterior words j = false := by
     intro j instT hj hns
     unfold isGuardInterior
+    have hbytes : (frameLayout words).bytes = 0 := (safeBlock_layout insts hs).2.1
+    have hepi : (frameLayout words).inEpilogue j = false := by
+      simp [FrameLayout.inEpilogue, hbytes]
     have hd1 : (1 ≤ j && isFuelCheckStart words (j - 1)) = false := by
       cases h1 : decide (1 ≤ j)
       · rfl
@@ -3034,7 +3103,7 @@ private theorem safeBlock_to_checkInstAt (insts : List AArch64.Inst) (hs : SafeB
         | none => false) = false := by
       rw [hdec_at j, hj]; simp only [Option.map_some, decode_encode]
       cases instT <;> simp [NotGuardStart, tenantMemOffReg] at hns ⊢
-    rw [hd1, hd2, hd3]
+    rw [hepi, hd1, hd2, hd3]
     simp only [Bool.or_eq_false_iff, Bool.false_or]
     have hkill_slh : ∀ (k : Nat),
         (match words[j + k]? with
@@ -3065,7 +3134,9 @@ private theorem safeBlock_to_checkInstAt (insts : List AArch64.Inst) (hs : SafeB
     have hnf := hs.noForbidden inst hmem_i
     cases hinst : inst <;> rw [hinst] at hnf <;> simp_all [isForbiddenInstAt]
   have hallow : isAllowedMemAt words i inst = true := by
-    simp [isAllowedMemAt, hs.stackOrSliceMem inst hmem_i]
+    have hmem := hs.stackOrSliceMem inst hmem_i
+    simp only [Bool.and_eq_true] at hmem
+    simp [isAllowedMemAt, hmem.1.1]
   have hpin : (writtenGprs inst).any isPinnedAbiReg = false := hs.noPinnedWrite inst hmem_i
   have hfuel_ok : !((writtenGprs inst).any (· == FUEL_REG) && !isFuelCheckStart words i) = true := by
     cases hwf : (writtenGprs inst).any (· == FUEL_REG) with
@@ -3086,7 +3157,9 @@ private theorem safeBlock_to_checkInstAt (insts : List AArch64.Inst) (hs : SafeB
       have hmg : isMaskGuardedAt words i rm = true := by
         unfold isMaskGuardedAt
         rw [ite_eq_left_iff.mpr (fun h => absurd hge1 h), hdec_at (i - 1), hprev]
-        simp [decode_encode]
+        simp only [Option.map_some, decode_encode]
+        change (rm == rm && (rm == SLICE_MASK_REG || SLICE_MASK_REG == SLICE_MASK_REG)) = true
+        simp
       simp [bne_iff_ne, hne, hres, hmg]
   unfold checkInstAt
   rw [hwi]; dsimp only
@@ -3179,19 +3252,16 @@ theorem compileToWords_sfi_safe (p : Program) (words : List (BitVec 32))
         simpa [full, pfx, entry, List.length_map] using hlen64
       have hentry_pol : checkEntryPolicy (full.map AArch64.encode) .strict = true := by
         simp [full, pfx, entry, checkEntryPolicy, decode_encode]
-      change verifyAarch64Blob (full.map AArch64.encode) .strict = true
-      unfold verifyAarch64Blob
-      simp only [hpos, hlen_w, decide_true, hentry_pol, Bool.true_and]
-      exact checkAllIndices_of_forall (full.map AArch64.encode)
-        (safeBlock_to_checkInstAt full hSB_full hnoEnd)
+      exact safeBlock_verify full hSB_full .strict hpos hlen_w hentry_pol
+        (checkAllIndices_of_forall (full.map AArch64.encode)
+          (safeBlock_to_checkInstAt full hSB_full hnoEnd))
 
 /--
-**Corollary (`compileToWords_sfi_memory_bounds`)**:
-Combines `compileToWords_sfi_safe` with `BlazeSemantics.AArch64.verified_blob_sfi_memory_bounds`
-(`BlazeAarch64.verifyAarch64Blob_sound`): EVERY program compiled by `compileToWords` is
-mathematically guaranteed to execute zero `SVC`/zero `MRS`, keep EVERY architectural AND
-Spectre-v1 speculative memory access strictly inside `[base, base + 2^k)`, and terminate in
-bounded steps!
+Combining `compileToWords_sfi_safe` with `verified_blob_sfi_memory_bounds` guarantees
+that every address traced by a compiled program lies in the tenant slice, bounded
+stack, or hostcall table. No `SVC` or `MRS` executes. The stack pointer stays in
+bounds and each hostcall targets a valid table slot. Architectural execution
+terminates in bounded steps.
 -/
 theorem compileToWords_sfi_memory_bounds
     (p : Program) (words : List (BitVec 32)) (hostcalls : HostcallTable)
@@ -3205,6 +3275,8 @@ theorem compileToWords_sfi_memory_bounds
     (hhostcallOut : ∀ (slot : BitVec 12) (j : Nat), j < words.length →
       hostcalls slot ≠ basePc + BitVec.ofNat 64 (4 * j))
     (s0 : AArch64.State)
+    (hsp0 : MAX_SFI_FRAME_BYTES ≤ s0.sp.toNat)
+    (hhcBound : hostcallBase.toNat + 8 * HOSTCALL_TABLE_SLOTS ≤ 2 ^ 64)
     (hcode0 : s0.code = loadCode basePc words)
     (hpc0 : s0.pc = basePc)
     (hhcBase0 : readGpr s0 HOSTCALL_TABLE_REG = hostcallBase)
@@ -3215,9 +3287,11 @@ theorem compileToWords_sfi_memory_bounds
     (hfuel0 : 0 ≤ (readGpr s0 FUEL_REG).toInt) :
     (∀ (mispredicts : List Bool) (stEnd : VeriSpecState),
       stepsVeriSpec hostcalls mispredicts ⟨s0, false, false, [], [], []⟩ = some stEnd →
-        (∀ addr, addr ∈ stEnd.memTrace →
-          base.toNat ≤ addr.toNat ∧ addr.toNat < base.toNat + 2 ^ k) ∧
-        (∀ w, w ∈ stEnd.execWords → isSvcWord w = false ∧ isMrsWord w = false)) ∧
+        (∀ addr, addr ∈ stEnd.memTrace → VerifiedAddr base hostcallBase k s0.sp.toNat addr) ∧
+        (∀ w, w ∈ stEnd.execWords → isSvcWord w = false ∧ isMrsWord w = false) ∧
+        (s0.sp.toNat - MAX_SFI_FRAME_BYTES ≤ stEnd.arch.sp.toNat ∧ stEnd.arch.sp.toNat ≤ s0.sp.toNat) ∧
+        (∀ tgt, tgt ∈ stEnd.hostcallTrace →
+          ∃ slot : BitVec 12, slot.toNat < HOSTCALL_TABLE_SLOTS ∧ tgt = hostcalls slot)) ∧
     (∃ steps sEnd,
       steps ≤ (readGpr s0 FUEL_REG).toInt.toNat * (words.length + 2) + words.length + 2 ∧
       stepsVeriArch hostcalls steps s0 = some sEnd ∧
@@ -3225,7 +3299,7 @@ theorem compileToWords_sfi_memory_bounds
   verified_blob_sfi_memory_bounds words .strict hostcalls basePc hostRetPc hostcallBase
     base mask len k hk hmask hbound hlen_pos hlen_le hretOut hhostcallOut
     (compileToWords_sfi_safe p words hc)
-    s0 hcode0 hpc0 hhcBase0 hbase0 hmask0 hlen0 hlr0 hfuel0
+    s0 hsp0 hhcBound hcode0 hpc0 hhcBase0 hbase0 hmask0 hlen0 hlr0 hfuel0
 
 /-! ### Section 7: Concrete End-to-End Verified `MiniBlaze` Programs -/
 
