@@ -15,7 +15,7 @@ use blaze_own::{String as OwnString, Vec as OwnVec};
 
 use crate::StateError;
 use crate::plant::StatePlant;
-use crate::schema::{EnumVariantDesc, FieldDesc, PrimTy, SchemaDesc, TypeDesc};
+use crate::schema::{FieldDesc, PrimTy, SchemaDesc, TypeDesc};
 
 /// Bounded iterative work cap for schema hashing and diffing (rule 18 `bounded-progress`).
 pub const MAX_SCHEMA_WALK: usize = 4096;
@@ -81,7 +81,7 @@ pub enum AutoOp<A: Allocator> {
     DropField { path: OwnString<A>, name: OwnString<A>, preserve_in_unknown: bool },
     /// Lossless scalar or `T -> Option<T>` widening at dotted `path`.
     WidenValue { path: OwnString<A>, cast: WideningCast },
-    /// Enum kept all existing variants (only added new variants or auto-migratable variant fields).
+    /// Enum kept all existing variants unchanged. Nested operations require a selector.
     EnumPreserve { path: OwnString<A>, variant_ops: OwnVec<AutoOp<A>, A> },
 }
 
@@ -215,6 +215,7 @@ pub struct AutoPlan<A: Allocator> {
     pub to_hash: SchemaHash,
     pub plan_digest: ContentId,
     pub ops: OwnVec<AutoOp<A>, A>,
+    sealed_digest: ContentId,
 }
 
 impl<A: Allocator + Clone> Clone for AutoPlan<A> {
@@ -224,6 +225,7 @@ impl<A: Allocator + Clone> Clone for AutoPlan<A> {
             to_hash: self.to_hash,
             plan_digest: self.plan_digest,
             ops: self.ops.clone(),
+            sealed_digest: self.sealed_digest,
         }
     }
 }
@@ -233,6 +235,7 @@ impl<A: Allocator> PartialEq for AutoPlan<A> {
         self.from_hash == other.from_hash
             && self.to_hash == other.to_hash
             && self.plan_digest == other.plan_digest
+            && self.sealed_digest == other.sealed_digest
             && self.ops.as_slice() == other.ops.as_slice()
     }
 }
@@ -666,7 +669,10 @@ fn classify_prim_compat(old: PrimTy, new: PrimTy, plant: impl Planted<StatePlant
                 PrimCompat::Narrow
             }
         }
-        _ => PrimCompat::Incompatible,
+        (PrimTy::Bool | PrimTy::Char | PrimTy::Str | PrimTy::Bytes
+        | PrimTy::U8 | PrimTy::U16 | PrimTy::U32 | PrimTy::U64 | PrimTy::U128 | PrimTy::Usize
+        | PrimTy::I8 | PrimTy::I16 | PrimTy::I32 | PrimTy::I64 | PrimTy::I128 | PrimTy::Isize
+        | PrimTy::F32 | PrimTy::F64, _) => PrimCompat::Incompatible,
     }
 }
 
@@ -735,8 +741,6 @@ enum DiffTask<'a, A: Allocator> {
         parent_path: OwnString<A>,
         v1_fields: &'a [FieldDesc<A>],
         v2_fields: &'a [FieldDesc<A>],
-        /// When `Some`, emitted ops belong to an `AutoOp::EnumPreserve` for this enum path.
-        enum_container: Option<OwnString<A>>,
     },
     CompareTypes {
         path: OwnString<A>,
@@ -786,6 +790,8 @@ pub fn diff_schemas_planted<A: Allocator + Copy>(
     alloc: A,
     plant: impl Planted<StatePlant>,
 ) -> Result<MigrationPlan<A>, StateError> {
+    v1.verify_hash(alloc)?;
+    v2.verify_hash(alloc)?;
     if v1.hash == v2.hash {
         return Ok(MigrationPlan::Trivial { schema_hash: v1.hash });
     }
@@ -800,38 +806,24 @@ pub fn diff_schemas_planted<A: Allocator + Copy>(
             parent_path: OwnString::new_in(alloc),
             v1_fields: v1.fields.as_slice(),
             v2_fields: v2.fields.as_slice(),
-            enum_container: None,
         })
         .map_err(|r| StateError::Alloc(r.why))?;
 
     while let Some(task) = stack.pop() {
         tick_schema_walk(&mut steps)?;
         match task {
-            DiffTask::StructFields { parent_path, v1_fields, v2_fields, enum_container } => {
-                let mut local_ops: OwnVec<AutoOp<A>, A> = OwnVec::new_in(alloc);
+            DiffTask::StructFields { parent_path, v1_fields, v2_fields } => {
                 diff_field_list(
                     parent_path.as_str(),
                     v1_fields,
                     v2_fields,
-                    &mut local_ops,
+                    &mut auto_ops,
                     &mut breaking,
                     &mut stack,
                     &mut steps,
                     plant,
                     alloc,
                 )?;
-                if let Some(enum_path) = enum_container {
-                    auto_ops
-                        .try_push(AutoOp::EnumPreserve {
-                            path: enum_path,
-                            variant_ops: local_ops,
-                        })
-                        .map_err(|r| StateError::Alloc(r.why))?;
-                } else {
-                    for op in local_ops {
-                        auto_ops.try_push(op).map_err(|r| StateError::Alloc(r.why))?;
-                    }
-                }
             }
             DiffTask::CompareTypes { path, v1_ty, v2_ty } => {
                 match check_direct_type(v1_ty, v2_ty, plant) {
@@ -861,6 +853,7 @@ pub fn diff_schemas_planted<A: Allocator + Copy>(
                     }
                     DirectTypeCheck::NeedsWalk => match (v1_ty, v2_ty) {
                         (TypeDesc::Option(a), TypeDesc::Option(b)) => {
+                            let path = join_dotted(path.as_str(), "?", alloc)?;
                             stack
                                 .try_push(DiffTask::CompareTypes {
                                     path,
@@ -904,6 +897,22 @@ pub fn diff_schemas_planted<A: Allocator + Copy>(
                                     .map_err(|r| StateError::Alloc(r.why))?;
                             }
                         }
+                        // Field operations require a single map and a single archive
+                        // location. A collection or nullable parent supplies neither.
+                        (TypeDesc::Struct(_), TypeDesc::Struct(_))
+                        | (TypeDesc::EcsWorld { .. }, TypeDesc::EcsWorld { .. })
+                            if path.as_str().split('.').any(|s| {
+                                s == "*" || s == "?" || s.ends_with("[*]")
+                            }) =>
+                        {
+                            breaking
+                                .try_push(BreakingDelta::IncompatibleTypeChange {
+                                    path,
+                                    old_ty: v1_ty.clone(),
+                                    new_ty: v2_ty.clone(),
+                                })
+                                .map_err(|r| StateError::Alloc(r.why))?;
+                        }
                         (TypeDesc::Struct(s1), TypeDesc::Struct(s2)) => {
                             if s1.hash != s2.hash {
                                 stack
@@ -911,27 +920,63 @@ pub fn diff_schemas_planted<A: Allocator + Copy>(
                                         parent_path: path,
                                         v1_fields: s1.fields.as_slice(),
                                         v2_fields: s2.fields.as_slice(),
-                                        enum_container: None,
                                     })
                                     .map_err(|r| StateError::Alloc(r.why))?;
                             }
                         }
                         (TypeDesc::Enum(e1), TypeDesc::Enum(e2)) => {
-                            diff_enum_variants(
-                                path.as_str(),
-                                e1.variants.as_slice(),
-                                e2.variants.as_slice(),
-                                &mut auto_ops,
-                                &mut breaking,
-                                &mut stack,
-                                &mut steps,
-                                alloc,
-                            )?;
+                            // The wire plan has no active-variant selector. Only additive
+                            // changes can safely leave every existing payload untouched.
+                            let mut removed = false;
+                            let mut changed = false;
+                            for old in e1.variants.as_slice() {
+                                tick_schema_walk(&mut steps)?;
+                                match e2.variants.iter().find(|v| v.name == old.name) {
+                                    None => {
+                                        removed = true;
+                                        breaking
+                                            .try_push(BreakingDelta::RemovedEnumVariant {
+                                                path: path.clone(),
+                                                variant: old.name.clone(),
+                                            })
+                                            .map_err(|r| StateError::Alloc(r.why))?;
+                                    }
+                                    Some(new) => changed |= old != new,
+                                }
+                            }
+                            if changed {
+                                breaking
+                                    .try_push(BreakingDelta::IncompatibleTypeChange {
+                                        path,
+                                        old_ty: v1_ty.clone(),
+                                        new_ty: v2_ty.clone(),
+                                    })
+                                    .map_err(|r| StateError::Alloc(r.why))?;
+                            } else if !removed {
+                                auto_ops
+                                    .try_push(AutoOp::EnumPreserve {
+                                        path,
+                                        variant_ops: OwnVec::new_in(alloc),
+                                    })
+                                    .map_err(|r| StateError::Alloc(r.why))?;
+                            }
                         }
                         (
                             TypeDesc::EcsWorld { components: c1 },
                             TypeDesc::EcsWorld { components: c2 },
                         ) => {
+                            if c1.len() != c2.len()
+                                || c1.iter().any(|old| !c2.iter().any(|new| new.name == old.name))
+                            {
+                                breaking
+                                    .try_push(BreakingDelta::IncompatibleTypeChange {
+                                        path,
+                                        old_ty: v1_ty.clone(),
+                                        new_ty: v2_ty.clone(),
+                                    })
+                                    .map_err(|r| StateError::Alloc(r.why))?;
+                                continue;
+                            }
                             for comp1 in c1.as_slice() {
                                 tick_schema_walk(&mut steps)?;
                                 if let Some(comp2) = c2
@@ -950,7 +995,6 @@ pub fn diff_schemas_planted<A: Allocator + Copy>(
                                                 parent_path: cpath,
                                                 v1_fields: comp1.fields.as_slice(),
                                                 v2_fields: comp2.fields.as_slice(),
-                                                enum_container: None,
                                             })
                                             .map_err(|r| StateError::Alloc(r.why))?;
                                     }
@@ -985,6 +1029,7 @@ pub fn diff_schemas_planted<A: Allocator + Copy>(
             to_hash: v2.hash,
             plan_digest,
             ops: auto_ops,
+            sealed_digest: plan_digest,
         }))
     } else {
         let auto_ops_count = auto_ops.len();
@@ -1002,61 +1047,6 @@ pub fn diff_schemas_planted<A: Allocator + Copy>(
         };
         Ok(MigrationPlan::NeedsSynthesizedMigration { report, prompt_spec })
     }
-}
-
-fn diff_enum_variants<'a, A: Allocator + Copy>(
-    enum_path: &str,
-    v1_variants: &'a [EnumVariantDesc<A>],
-    v2_variants: &'a [EnumVariantDesc<A>],
-    auto_ops: &mut OwnVec<AutoOp<A>, A>,
-    breaking: &mut OwnVec<BreakingDelta<A>, A>,
-    stack: &mut OwnVec<DiffTask<'a, A>, A>,
-    steps: &mut usize,
-    alloc: A,
-) -> Result<(), StateError> {
-    let mut any_removed = false;
-    let mut any_variant_field_diff = false;
-
-    for var1 in v1_variants {
-        tick_schema_walk(steps)?;
-        match v2_variants.iter().find(|v| v.name.as_str() == var1.name.as_str()) {
-            None => {
-                any_removed = true;
-                breaking
-                    .try_push(BreakingDelta::RemovedEnumVariant {
-                        path: OwnString::try_from_str_in(enum_path, alloc)?,
-                        variant: OwnString::try_from_str_in(var1.name.as_str(), alloc)?,
-                    })
-                    .map_err(|r| StateError::Alloc(r.why))?;
-            }
-            Some(var2) => {
-                if var1.fields.as_slice() != var2.fields.as_slice() {
-                    any_variant_field_diff = true;
-                    let vpath = join_dotted(enum_path, var1.name.as_str(), alloc)?;
-                    stack
-                        .try_push(DiffTask::StructFields {
-                            parent_path: vpath,
-                            v1_fields: var1.fields.as_slice(),
-                            v2_fields: var2.fields.as_slice(),
-                            enum_container: Some(OwnString::try_from_str_in(enum_path, alloc)?),
-                        })
-                        .map_err(|r| StateError::Alloc(r.why))?;
-                }
-            }
-        }
-    }
-
-    if !any_removed && !any_variant_field_diff {
-        // Additive new variants only: emit EnumPreserve with empty variant_ops.
-        auto_ops
-            .try_push(AutoOp::EnumPreserve {
-                path: OwnString::try_from_str_in(enum_path, alloc)?,
-                variant_ops: OwnVec::new_in(alloc),
-            })
-            .map_err(|r| StateError::Alloc(r.why))?;
-    }
-
-    Ok(())
 }
 
 fn diff_field_list<'a, A: Allocator + Copy>(
@@ -1078,6 +1068,17 @@ fn diff_field_list<'a, A: Allocator + Copy>(
 
     for (i, f2) in v2_fields.iter().enumerate() {
         tick_schema_walk(steps)?;
+        // A reused stable ID must not silently turn a rename into drop + default,
+        // or redirect an explicit rename to a different source.
+        if let Some(previous) = v1_fields.iter().find(|field| field.id == f2.id) {
+            let source = f2.renamed_from.as_deref().unwrap_or(f2.name.as_str());
+            if previous.name.as_str() != source {
+                ambiguous_renames = true;
+                amb_removed.try_push(previous.name.clone()).map_err(|r| StateError::Alloc(r.why))?;
+                amb_added.try_push(f2.name.clone()).map_err(|r| StateError::Alloc(r.why))?;
+                continue;
+            }
+        }
         if let Some(old_name) = &f2.renamed_from {
             let duplicate_target = v2_fields
                 .iter()
@@ -1095,7 +1096,9 @@ fn diff_field_list<'a, A: Allocator + Copy>(
                 .any(|(j, other)| j != i && other.name.as_str() == old_name.as_str());
             let target_missing_in_v1 = !v1_fields.iter().any(|f1| f1.name.as_str() == old_name.as_str());
 
-            if duplicate_target || target_still_exists || target_missing_in_v1 {
+            let would_overwrite = old_name != &f2.name
+                && v1_fields.iter().any(|f| f.name == f2.name);
+            if duplicate_target || target_still_exists || target_missing_in_v1 || would_overwrite {
                 ambiguous_renames = true;
                 if !amb_removed.iter().any(|s| s.as_str() == old_name.as_str()) {
                     amb_removed
@@ -1312,6 +1315,30 @@ fn diff_field_list<'a, A: Allocator + Copy>(
     Ok(())
 }
 
+impl<A: Allocator + Copy> AutoPlan<A> {
+    /// Check the sealed operation digest before executing this plan.
+    pub fn verify(&self, alloc: A) -> Result<(), StateError> {
+        // No selector exists for nested variant programs. Reject them before hashing.
+        for op in self.ops.as_slice() {
+            let AutoOp::EnumPreserve { path, variant_ops } = op else {
+                continue;
+            };
+            if !variant_ops.is_empty() {
+                return Err(StateError::migration_failed(path.as_str(), "missing variant selector"));
+            }
+        }
+        let wanted = self.sealed_digest;
+        if self.plan_digest != wanted {
+            return Err(StateError::DigestMismatch { found: self.plan_digest, wanted });
+        }
+        let found = compute_auto_plan_digest(self.from_hash, self.to_hash, self.ops.as_slice(), alloc);
+        if found != wanted {
+            return Err(StateError::DigestMismatch { found, wanted });
+        }
+        Ok(())
+    }
+}
+
 fn compute_auto_plan_digest<A: Allocator + Copy>(
     from_hash: SchemaHash,
     to_hash: SchemaHash,
@@ -1369,9 +1396,6 @@ fn hash_auto_op<A: Allocator + Copy>(op: &AutoOp<A>, hasher: &mut Hasher, alloc:
                 .part(b"enum_preserve")
                 .part(path.as_bytes())
                 .part(&u64::try_from(variant_ops.len()).unwrap_or(u64::MAX).to_le_bytes());
-            for child in variant_ops.as_slice() {
-                hash_auto_op(child, hasher, alloc);
-            }
         }
     }
 }

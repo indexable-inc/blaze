@@ -807,9 +807,7 @@ impl Connection {
     fn apply_mmap_size(&self, shown: &str) -> Result<(), Error> {
         let refuse = |what: Text| Error::Pragma { path: Text::of(shown), pragma: MMAP_SIZE, what };
         let got = self.query_int(MMAP_SIZE).map_err(|error| refuse(display(&error)))?;
-        if let Some(size) = got
-            && size < 0
-        {
+        if let Some(size) = got.filter(|size| *size < 0) {
             return Err(refuse(display(&format_args!("read back negative mmap_size {size}"))));
         }
         Ok(())
@@ -900,20 +898,25 @@ impl Connection {
     /// in one transaction: either every table is created or none is.
     pub fn create(&self, schema: &Schema<'_>) -> Result<(), Error> {
         let mut script = Text::empty();
-        script.push_str("begin;\n");
         for table in schema.tables {
             ddl::create_table(table, Backend::Sqlite, &mut script)
                 .map_err(|source| Error::Ddl { table: Text::of(table.name), source })?;
             script.push_str(";\n");
         }
         script.push_str("commit;");
+        // Only a successful BEGIN gives us a transaction to roll back. A nested
+        // BEGIN fails while leaving the caller's transaction open.
+        self.execute_script("begin;")?;
         let Err(create) = self.execute_script(&script) else {
             return Ok(());
         };
         // SAFETY: `Connection::db` is open (the `# Invariants` of [`Connection`]); upheld by
         // `Connection::open_named`. The call only reads the handle's state.
         let in_transaction = unsafe { ffi::sqlite3_get_autocommit(self.db.as_ptr()) } == 0;
-        if in_transaction && let Err(rollback) = self.execute_script("rollback;") {
+        if !in_transaction {
+            return Err(create);
+        }
+        if let Err(rollback) = self.execute_script("rollback;") {
             return Err(Error::Rollback {
                 create: heap::boxed(create),
                 rollback: heap::boxed(rollback),
@@ -1394,22 +1397,41 @@ impl<'c> Raw<'c> {
             }
             ffi::SQLITE_TEXT => {
                 // SAFETY: `Raw::stmt` is live and on a row (the `# Invariants` of [`Raw`]);
-                // upheld above. The value is text, read as text, then its length in bytes (in
-                // that order, as SQLite documents).
-                let (data, length) = unsafe {
-                    let data = ffi::sqlite3_column_text(stmt, at);
-                    (data.cast::<u8>(), ffi::sqlite3_column_bytes(stmt, at))
-                };
-                Ok(RawValue::Text(self.bytes(data, length, "sqlite3_column_text")?))
+                // upheld above. The value is text, read as text.
+                let data = unsafe { ffi::sqlite3_column_text(stmt, at) };
+                // Even empty TEXT has a terminator. Check before the length
+                // call can retry a failed conversion and change the error.
+                if data.is_null() {
+                    return Err(self.connection.failure(
+                        "sqlite3_column_text",
+                        ffi::SQLITE_NOMEM,
+                        &self.text,
+                    ));
+                }
+                // SAFETY: The same row and column remain live and the text is already UTF-8.
+                let length = unsafe { ffi::sqlite3_column_bytes(stmt, at) };
+                Ok(RawValue::Text(self.bytes(data.cast(), length, "sqlite3_column_text")?))
             }
             ffi::SQLITE_BLOB => {
                 // SAFETY: `Raw::stmt` is live and on a row (the `# Invariants` of [`Raw`]);
-                // upheld above. The value is a blob, read as one, then its length.
-                let (data, length) = unsafe {
-                    let data = ffi::sqlite3_column_blob(stmt, at);
-                    (data.cast::<u8>(), ffi::sqlite3_column_bytes(stmt, at))
-                };
-                Ok(RawValue::Blob(self.bytes(data, length, "sqlite3_column_blob")?))
+                // upheld above. The value is a blob, read as one.
+                let data = unsafe { ffi::sqlite3_column_blob(stmt, at) };
+                // A null blob pointer can also mean materialization failed.
+                // Read the live connection's error before another column call.
+                if data.is_null()
+                    // SAFETY: `Raw` borrows the open connection for the statement's lifetime.
+                    && unsafe { ffi::sqlite3_errcode(self.connection.db.as_ptr()) }
+                        == ffi::SQLITE_NOMEM
+                {
+                    return Err(self.connection.failure(
+                        "sqlite3_column_blob",
+                        ffi::SQLITE_NOMEM,
+                        &self.text,
+                    ));
+                }
+                // SAFETY: The same row and column remain live and the blob needs no conversion.
+                let length = unsafe { ffi::sqlite3_column_bytes(stmt, at) };
+                Ok(RawValue::Blob(self.bytes(data.cast(), length, "sqlite3_column_blob")?))
             }
             class => Err(Error::StorageClass {
                 statement: self.text.copy(),
@@ -1502,7 +1524,8 @@ impl Statement<'_> {
 
     /// Binds placeholder `k` (from 1). Text and blobs are copied by SQLite (SQLITE_TRANSIENT).
     /// The value must be of the parameter's storage, null only where it is nullable, and not a
-    /// NaN; only before the first step (after [`Statement::reset`]).
+    /// NaN; only before the first step (after [`Statement::reset`]). A failed rebind
+    /// leaves the placeholder unbound until a successful bind.
     pub fn bind(&mut self, k: u32, value: ValueRef<'_>) -> Result<(), Error> {
         if self.state != State::Ready {
             return Err(self.state_error(core::any::type_name_of_val(&Self::bind)));
@@ -1519,6 +1542,11 @@ impl Statement<'_> {
         let Some(slot) = self.slots.get(at) else {
             return Err(no_placeholder());
         };
+        let Some(bound) = self.bound.get_mut(at) else {
+            return Err(no_placeholder());
+        };
+        // SQLite may discard an old binding even when the replacement fails.
+        *bound = false;
         let Ok(k_c) = c_int::try_from(k) else {
             return Err(no_placeholder());
         };
@@ -1553,9 +1581,7 @@ impl Statement<'_> {
                 got: value.storage(),
             });
         }
-        if let ValueRef::Real(real) = value
-            && real.is_nan()
-        {
+        if matches!(value, ValueRef::Real(real) if real.is_nan()) {
             return Err(Error::BindNan {
                 statement: self.raw.text.copy(),
                 placeholder,
@@ -1563,9 +1589,7 @@ impl Statement<'_> {
             });
         }
         self.raw.bind(k_c, value)?;
-        if let Some(bound) = self.bound.get_mut(at) {
-            *bound = true;
-        }
+        *bound = true;
         Ok(())
     }
 

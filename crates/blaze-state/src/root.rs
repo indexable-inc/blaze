@@ -8,7 +8,7 @@ use core::fmt;
 
 use blaze_cbor::Limits as CborLimits;
 use blaze_data::pointer::{self, PathLimits};
-use blaze_data::{Cursor, Int, Map, Shape, Value};
+use blaze_data::{Cursor, Int, Map, Shape, Step, Value};
 use blaze_format_core::SchemaHash;
 use blaze_ids::ContentId;
 use blaze_own::{Erased, String as OwnString, TextHead, Vec as OwnVec};
@@ -77,7 +77,16 @@ pub(crate) struct DecodedEnvelope<A: Allocator> {
     pub generation: u64,
     pub value: Value<A>,
     pub preserved_unknown: Map<A>,
-    pub digest: ContentId,
+}
+
+fn validate_snapshot_commit(generation: u64, committed: &CommittedGen) -> Result<(), StateError> {
+    if committed.generation != generation {
+        return Err(StateError::invalid_provenance("snapshot generation differs from commit"));
+    }
+    if !committed.has_real_commit() {
+        return Err(StateError::invalid_provenance("snapshot has zero commit or tree provenance"));
+    }
+    Ok(())
 }
 
 /// Encode a canonical CBOR snapshot envelope (`schema_hash`, `generation`, `value`, optional
@@ -88,7 +97,7 @@ pub(crate) fn encode_snapshot_envelope<A: Allocator + Copy>(
     committed: Option<CommittedGen>,
     value: Value<A>,
     preserved_unknown: &Map<A>,
-    max_bytes: usize,
+    limits: CborLimits,
     alloc: A,
 ) -> Result<StateSnapshot<A>, StateError> {
     let mut env = Map::new_in(alloc);
@@ -103,6 +112,7 @@ pub(crate) fn encode_snapshot_envelope<A: Allocator + Copy>(
     );
 
     if let Some(cg) = committed {
+        validate_snapshot_commit(generation, &cg)?;
         let mut cm = Map::new_in(alloc);
         let _ = cm.insert(
             OwnString::try_from_str_in("generation", alloc)?,
@@ -134,9 +144,11 @@ pub(crate) fn encode_snapshot_envelope<A: Allocator + Copy>(
 
     let root_val = Value::Map(env);
     let cbor = blaze_cbor::to_vec_in(&root_val, alloc);
-    if cbor.len() > max_bytes {
-        return Err(StateError::SnapshotTooLarge { len: cbor.len(), limit: max_bytes });
+    if cbor.len() > limits.most_bytes {
+        return Err(StateError::SnapshotTooLarge { len: cbor.len(), limit: limits.most_bytes });
     }
+    // The envelope itself adds nesting. A checkpoint must reopen under the same limits.
+    blaze_cbor::check(cbor.as_slice(), limits, alloc)?;
     let digest = ContentId::of(SNAPSHOT_DOMAIN, cbor.as_slice());
 
     Ok(StateSnapshot {
@@ -157,11 +169,14 @@ pub(crate) fn decode_snapshot_envelope<A: Allocator + Copy>(
     limits: CborLimits,
     alloc: A,
 ) -> Result<DecodedEnvelope<A>, StateError> {
-    let actual_digest = ContentId::of(SNAPSHOT_DOMAIN, bytes);
-    if let Some(wanted) = expected_digest
-        && actual_digest != wanted
-    {
-        return Err(StateError::DigestMismatch { found: actual_digest, wanted });
+    if bytes.len() > limits.most_bytes {
+        return Err(StateError::SnapshotTooLarge { len: bytes.len(), limit: limits.most_bytes });
+    }
+    if let Some(wanted) = expected_digest {
+        let actual_digest = ContentId::of(SNAPSHOT_DOMAIN, bytes);
+        if actual_digest != wanted {
+            return Err(StateError::DigestMismatch { found: actual_digest, wanted });
+        }
     }
 
     let doc = blaze_cbor::read_in(bytes, limits, alloc)?;
@@ -180,13 +195,25 @@ pub(crate) fn decode_snapshot_envelope<A: Allocator + Copy>(
         let generation: u64 = f.take("generation")?;
 
         let committed = match f.cursor_opt("committed")? {
-            Some(cc) if !cc.is_null() => Some(decode_committed_gen(&cc)?),
-            _ => None,
+            Some(cc) => {
+                let stamp = decode_committed_gen(&cc)?;
+                validate_snapshot_commit(generation, &stamp)?;
+                Some(stamp)
+            }
+            None => None,
         };
 
         let preserved_unknown = match f.cursor_opt("unknown")? {
-            Some(uc) if !uc.is_null() => uc.map()?.copy_in(alloc),
-            _ => Map::new_in(alloc),
+            Some(uc) => {
+                let unknown = uc.map()?;
+                if unknown.is_empty() {
+                    return Err(StateError::from_shape(
+                        &uc.invalid("unknown", &"omit the field when empty"),
+                    ));
+                }
+                unknown.copy_in(alloc)
+            }
+            None => Map::new_in(alloc),
         };
 
         let value = f.cursor("value")?.value().copy_in(alloc);
@@ -197,7 +224,6 @@ pub(crate) fn decode_snapshot_envelope<A: Allocator + Copy>(
             generation,
             value,
             preserved_unknown,
-            digest: actual_digest,
         })
     })
 }
@@ -367,7 +393,7 @@ impl<S: StateSchema, A: Allocator + Copy> StateRoot<S, A> {
             self.committed,
             val,
             &self.preserved_unknown,
-            limits.most_bytes,
+            limits,
             self.alloc,
         )
     }
@@ -506,49 +532,43 @@ impl<A: Allocator> fmt::Debug for ValueDiffEntry<A> {
     }
 }
 
-struct DiffWork<'a, A: Allocator> {
-    path: OwnString<A>,
+// One frame per ancestor. The incoming steps double as the reusable path buffer.
+struct DiffFrame<'a, A: Allocator> {
+    step: Step<'a>,
     before: &'a Value<A>,
     after: &'a Value<A>,
+    next: usize,
 }
 
-fn push_diff_entry<A: Allocator + Copy>(
-    out: &mut OwnVec<ValueDiffEntry<A>, A>,
-    max_entries: usize,
-    entry: ValueDiffEntry<A>,
-) -> Result<(), StateError> {
-    if out.len() >= max_entries {
-        return Err(StateError::DiffLimitExceeded { limit: max_entries });
+fn diff_pointer<'a, A: Allocator + Copy>(
+    parents: &[DiffFrame<'a, A>],
+    current: Step<'a>,
+    suffix: Step<'a>,
+    alloc: A,
+) -> Result<OwnString<A>, StateError> {
+    let mut path = OwnString::new_in(alloc);
+    for step in parents.iter().map(|parent| parent.step).chain([current, suffix]) {
+        match step {
+            Step::Root => {}
+            Step::Key(key) => {
+                path.try_push('/')?;
+                // Each escaped byte expands to at most two bytes.
+                path.try_reserve(key.len().saturating_mul(2))?;
+                pointer::escape_token_into(key, &mut path).map_err(|_| StateError::Shape {
+                    path: TextHead::of(path.as_str()),
+                    shape: Shape::Invalid { ty: "pointer" },
+                    note: TextHead::of("failed to escape key"),
+                })?;
+            }
+            Step::Index(index) => {
+                path.try_push('/')?;
+                // A byte contributes fewer than three decimal digits.
+                path.try_reserve(core::mem::size_of::<usize>() * 3)?;
+                blaze_own::format_into!(&mut path, "{index}");
+            }
+        }
     }
-    out.try_push(entry).map_err(|r| StateError::Alloc(r.why))
-}
-
-fn join_pointer_key<A: Allocator + Copy>(
-    parent: &str,
-    key: &str,
-    alloc: A,
-) -> Result<OwnString<A>, StateError> {
-    let mut out = OwnString::try_from_str_in(parent, alloc)?;
-    out.try_push('/')?;
-    pointer::escape_token_into(key, &mut out).map_err(|_| {
-        StateError::from_shape(&blaze_data::ShapeError {
-            path: OwnString::new_in(alloc),
-            shape: Shape::Invalid { ty: "pointer" },
-            note: OwnString::new_in(alloc),
-        })
-    })?;
-    Ok(out)
-}
-
-fn join_pointer_index<A: Allocator + Copy>(
-    parent: &str,
-    idx: usize,
-    alloc: A,
-) -> Result<OwnString<A>, StateError> {
-    let mut out = OwnString::try_from_str_in(parent, alloc)?;
-    out.try_push('/')?;
-    blaze_own::format_into!(&mut out, "{idx}");
-    Ok(out)
+    Ok(path)
 }
 
 /// Iteratively compute the structural diff between two state snapshot [`Value`]s, bounded by
@@ -559,113 +579,64 @@ pub fn diff_state_values<A: Allocator + Copy>(
     max_entries: usize,
     alloc: A,
 ) -> Result<OwnVec<ValueDiffEntry<A>, A>, StateError> {
-    let mut out: OwnVec<ValueDiffEntry<A>, A> = OwnVec::new_in(alloc);
-    let mut stack: OwnVec<DiffWork<'_, A>, A> = OwnVec::new_in(alloc);
-    stack
-        .try_push(DiffWork { path: OwnString::new_in(alloc), before, after })
-        .map_err(|r| StateError::Alloc(r.why))?;
+    let mut out = OwnVec::new_in(alloc);
+    let mut stack: OwnVec<DiffFrame<'_, A>, A> = OwnVec::new_in(alloc);
+    let mut frame = DiffFrame { step: Step::Root, before, after, next: 0 };
 
-    while let Some(work) = stack.pop() {
-        if work.before == work.after {
-            continue;
-        }
-        match (work.before, work.after) {
+    loop {
+        let mut emit = |suffix: Step<'_>, kind, old: Option<&Value<A>>, new: Option<&Value<A>>| {
+            if out.len() >= max_entries {
+                return Err(StateError::DiffLimitExceeded { limit: max_entries });
+            }
+            let entry = ValueDiffEntry {
+                path: diff_pointer(stack.as_slice(), frame.step, suffix, alloc)?,
+                kind,
+                before: old.map(|value| value.copy_in(alloc)),
+                after: new.map(|value| value.copy_in(alloc)),
+            };
+            out.try_push(entry).map_err(|r| StateError::Alloc(r.why))
+        };
+
+        // Emit removals and additions once, then descend into common children in order.
+        let child = match (frame.before, frame.after) {
             (Value::Map(mb), Value::Map(ma)) => {
-                // Collect child tasks in reverse sorted order so LIFO pops in sorted order.
-                let mut child_tasks: OwnVec<DiffWork<'_, A>, A> = OwnVec::new_in(alloc);
-                for (k, vb) in mb.sorted() {
-                    let child_path = join_pointer_key(work.path.as_str(), k, alloc)?;
-                    match ma.get(k) {
-                        Some(va) => {
-                            if vb != va {
-                                child_tasks
-                                    .try_push(DiffWork {
-                                        path: child_path,
-                                        before: vb,
-                                        after: va,
-                                    })
-                                    .map_err(|r| StateError::Alloc(r.why))?;
-                            }
+                if frame.next == 0 {
+                    for (key, value) in mb.sorted() {
+                        if !ma.contains_key(key) {
+                            emit(Step::Key(key), ValueDiffKind::Removed, Some(value), None)?;
                         }
-                        None => {
-                            push_diff_entry(
-                                &mut out,
-                                max_entries,
-                                ValueDiffEntry {
-                                    path: child_path,
-                                    kind: ValueDiffKind::Removed,
-                                    before: Some(vb.copy_in(alloc)),
-                                    after: None,
-                                },
-                            )?;
+                    }
+                    for (key, value) in ma.sorted() {
+                        if !mb.contains_key(key) {
+                            emit(Step::Key(key), ValueDiffKind::Added, None, Some(value))?;
                         }
                     }
                 }
-                for (k, va) in ma.sorted() {
-                    if !mb.contains_key(k) {
-                        let child_path = join_pointer_key(work.path.as_str(), k, alloc)?;
-                        push_diff_entry(
-                            &mut out,
-                            max_entries,
-                            ValueDiffEntry {
-                                path: child_path,
-                                kind: ValueDiffKind::Added,
-                                before: None,
-                                after: Some(va.copy_in(alloc)),
-                            },
-                        )?;
+                let mut child = None;
+                while let Some((key, old)) = mb.sorted_at(frame.next) {
+                    frame.next += 1;
+                    if let Some(new) = ma.get(key) {
+                        child = Some((Step::Key(key), old, new));
+                        break;
                     }
                 }
-                while let Some(task) = child_tasks.pop() {
-                    stack.try_push(task).map_err(|r| StateError::Alloc(r.why))?;
-                }
+                child
             }
             (Value::List(lb), Value::List(la)) => {
                 let common = lb.len().min(la.len());
-                let mut child_tasks: OwnVec<DiffWork<'_, A>, A> = OwnVec::new_in(alloc);
-                for idx in 0..common {
-                    if let (Some(vb), Some(va)) = (lb.get(idx), la.get(idx))
-                        && vb != va
-                    {
-                        let child_path = join_pointer_index(work.path.as_str(), idx, alloc)?;
-                        child_tasks
-                            .try_push(DiffWork { path: child_path, before: vb, after: va })
-                            .map_err(|r| StateError::Alloc(r.why))?;
+                if frame.next == 0 {
+                    for (index, value) in lb.iter().enumerate().skip(common) {
+                        emit(Step::Index(index), ValueDiffKind::Removed, Some(value), None)?;
+                    }
+                    for (index, value) in la.iter().enumerate().skip(common) {
+                        emit(Step::Index(index), ValueDiffKind::Added, None, Some(value))?;
                     }
                 }
-                for idx in common..lb.len() {
-                    if let Some(vb) = lb.get(idx) {
-                        let child_path = join_pointer_index(work.path.as_str(), idx, alloc)?;
-                        push_diff_entry(
-                            &mut out,
-                            max_entries,
-                            ValueDiffEntry {
-                                path: child_path,
-                                kind: ValueDiffKind::Removed,
-                                before: Some(vb.copy_in(alloc)),
-                                after: None,
-                            },
-                        )?;
-                    }
-                }
-                for idx in common..la.len() {
-                    if let Some(va) = la.get(idx) {
-                        let child_path = join_pointer_index(work.path.as_str(), idx, alloc)?;
-                        push_diff_entry(
-                            &mut out,
-                            max_entries,
-                            ValueDiffEntry {
-                                path: child_path,
-                                kind: ValueDiffKind::Added,
-                                before: None,
-                                after: Some(va.copy_in(alloc)),
-                            },
-                        )?;
-                    }
-                }
-                while let Some(task) = child_tasks.pop() {
-                    stack.try_push(task).map_err(|r| StateError::Alloc(r.why))?;
-                }
+                let index = frame.next;
+                lb.get(index).zip(la.get(index)).map(|(old, new)| {
+                    frame.next += 1;
+                    (Step::Index(index), old, new)
+                })
             }
             (Value::Null, _)
             | (Value::Bool(_), _)
@@ -675,21 +646,26 @@ pub fn diff_state_values<A: Allocator + Copy>(
             | (Value::Bytes(_), _)
             | (Value::List(_), _)
             | (Value::Map(_), _) => {
-                push_diff_entry(
-                    &mut out,
-                    max_entries,
-                    ValueDiffEntry {
-                        path: work.path,
-                        kind: ValueDiffKind::Changed,
-                        before: Some(work.before.copy_in(alloc)),
-                        after: Some(work.after.copy_in(alloc)),
-                    },
-                )?;
+                if frame.before != frame.after {
+                    emit(
+                        Step::Root,
+                        ValueDiffKind::Changed,
+                        Some(frame.before),
+                        Some(frame.after),
+                    )?;
+                }
+                None
             }
+        };
+        if let Some((step, before, after)) = child {
+            stack.try_push(frame).map_err(|r| StateError::Alloc(r.why))?;
+            frame = DiffFrame { step, before, after, next: 0 };
+        } else if let Some(parent) = stack.pop() {
+            frame = parent;
+        } else {
+            return Ok(out);
         }
     }
-
-    Ok(out)
 }
 
 /// Render [`diff_state_values`] entries as a compact `blaze-tab` table (`[[after before kind path]; ...]`).

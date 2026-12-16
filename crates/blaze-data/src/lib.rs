@@ -32,8 +32,9 @@
 //!
 //! Nothing here recurses on a value's depth: [`Walk`] and [`Build`] keep their open containers
 //! on a stack in a given allocator, every format's reader and writer goes through them, and
-//! `Value`'s drop moves descendants into the dropping container's own storage. So a value at
-//! any depth a reader accepts is read, written, copied and dropped in a small stack. `Clone`,
+//! `Value`'s drop links parents through vacated child slots without allocating. So a value at
+//! any depth a reader accepts is read, written, copied and dropped in a small stack. Cloning a
+//! list or map uses the outer container's allocator for the traversal and all descendants.
 //! `==` and `Debug` still recurse (they have no allocator for a stack); they are for values a
 //! program built, not ones read from untrusted bytes.
 //!

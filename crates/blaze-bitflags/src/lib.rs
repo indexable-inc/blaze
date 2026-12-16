@@ -459,7 +459,7 @@ macro_rules! __flags {
         impl ::core::ops::BitAndAssign for $Name {
             #[inline]
             fn bitand_assign(&mut self, other: Self) {
-                *self = Self::intersection(*self, other);
+                *self = Self::from_bits_retain(Self::bits(self) & Self::bits(&other));
             }
         }
 

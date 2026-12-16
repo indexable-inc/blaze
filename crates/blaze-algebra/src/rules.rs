@@ -395,9 +395,7 @@ fn fmt_pat_lean<A: Allocator + Copy>(
                     PatNode::Pow(a, b) => {
                         out.push('(');
                         stack.push(LeanFmtStep::Str(")"));
-                        if let Some(&PatNode::Const(bits)) = pat.get(b)
-                            && f64::from_bits(bits) == 2.0
-                        {
+                        if pat.get(b) == Some(&PatNode::lit(2.0)) {
                             stack.push(LeanFmtStep::Str("(2 : ℕ)"));
                         } else {
                             stack.push(LeanFmtStep::Node(b));
@@ -480,6 +478,10 @@ pub fn export_lean_theorems<A: Allocator + Copy>(
     out.push_str("namespace BlazeAlgebra.Verified\n\n");
 
     for r in rules {
+        assert!(
+            PatNode::is_postorder(r.lhs) && PatNode::is_postorder(r.rhs),
+            "rewrite {} has a forward or cyclic pattern reference", r.name
+        );
         if r.lhs.is_empty() || r.rhs.is_empty() {
             continue;
         }

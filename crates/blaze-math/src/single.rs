@@ -6,11 +6,24 @@
 //! functions are exact this way (f64 has more than twice f32's precision plus two bits).
 //!
 //! The vector forms widen with `cast`, run the f64 lane form, and narrow with `cast`: the same
-//! two IEEE conversions per lane as the scalar form, so the same bits.
+//! two IEEE conversions per lane as the scalar form. Fix NaN bits after narrowing, since
+//! conversions can change their payload or sign. Sign operations stay in f32 throughout.
 
-use core::simd::{Simd, num::SimdFloat};
+use core::simd::{Select, Simd, num::SimdFloat};
 
 use crate::fns;
+
+const QUIET_NAN: f32 = f32::from_bits(0x7fc0_0000);
+
+#[inline]
+fn canonical(x: f32) -> f32 {
+    if x.is_nan() { QUIET_NAN } else { x }
+}
+
+#[inline]
+fn canonical_lanes<const N: usize>(x: Simd<f32, N>) -> Simd<f32, N> {
+    x.is_nan().select(Simd::splat(QUIET_NAN), x)
+}
 
 macro_rules! unary_f32 {
     ($($name:ident => $f64:ident, $lanes:ident;)*) => {$(
@@ -18,13 +31,13 @@ macro_rules! unary_f32 {
         #[inline]
         pub fn $name(x: f32) -> f32 {
             // The one rounding to f32 is the method.
-            fns::$f64::<f64>(f64::from(x)) as f32
+            canonical(fns::$f64::<f64>(f64::from(x)) as f32)
         }
 
         #[doc = concat!("`", stringify!($name), "` on each lane, the same bits as the scalar form.")]
         #[inline]
         pub fn $lanes<const N: usize>(x: Simd<f32, N>) -> Simd<f32, N> {
-            fns::$f64::<Simd<f64, N>>(x.cast::<f64>()).cast::<f32>()
+            canonical_lanes(fns::$f64::<Simd<f64, N>>(x.cast::<f64>()).cast::<f32>())
         }
     )*};
 }
@@ -34,13 +47,13 @@ macro_rules! binary_f32 {
         #[doc = concat!("`", stringify!($f64), "` on f32 (see the module).")]
         #[inline]
         pub fn $name(a: f32, b: f32) -> f32 {
-            fns::$f64::<f64>(f64::from(a), f64::from(b)) as f32
+            canonical(fns::$f64::<f64>(f64::from(a), f64::from(b)) as f32)
         }
 
         #[doc = concat!("`", stringify!($name), "` on each lane, the same bits as the scalar form.")]
         #[inline]
         pub fn $lanes<const N: usize>(a: Simd<f32, N>, b: Simd<f32, N>) -> Simd<f32, N> {
-            fns::$f64::<Simd<f64, N>>(a.cast::<f64>(), b.cast::<f64>()).cast::<f32>()
+            canonical_lanes(fns::$f64::<Simd<f64, N>>(a.cast::<f64>(), b.cast::<f64>()).cast::<f32>())
         }
     )*};
 }
@@ -51,7 +64,6 @@ unary_f32! {
     ceilf => ceil, ceilf_lanes;
     roundf => round, roundf_lanes;
     truncf => trunc, truncf_lanes;
-    absf => abs, absf_lanes;
     sinf => sin, sinf_lanes;
     cosf => cos, cosf_lanes;
     tanf => tan, tanf_lanes;
@@ -69,19 +81,42 @@ binary_f32! {
     atan2f => atan2, atan2f_lanes;
     powf => pow, powf_lanes;
     hypotf => hypot, hypotf_lanes;
-    copysignf => copysign, copysignf_lanes;
+}
+
+/// Clear only the sign bit, including on NaNs.
+#[inline]
+pub fn absf(x: f32) -> f32 {
+    x.abs()
+}
+
+/// Clear only the sign bit in each lane.
+#[inline]
+pub fn absf_lanes<const N: usize>(x: Simd<f32, N>) -> Simd<f32, N> {
+    x.abs()
+}
+
+/// Copy only the sign bit, including from NaNs.
+#[inline]
+pub fn copysignf(a: f32, b: f32) -> f32 {
+    a.copysign(b)
+}
+
+/// Copy only the sign bit in each lane.
+#[inline]
+pub fn copysignf_lanes<const N: usize>(a: Simd<f32, N>, b: Simd<f32, N>) -> Simd<f32, N> {
+    a.copysign(b)
 }
 
 /// `x * a + b` rounded once, in f32: IEEE 754's f32 `fusedMultiplyAdd`, only where a caller asks
 /// for it by this name.
 #[inline]
 pub fn mul_addf(x: f32, a: f32, b: f32) -> f32 {
-    core::f32::math::mul_add(x, a, b)
+    canonical(core::f32::math::mul_add(x, a, b))
 }
 
 /// `(sin x, cos x)` on f32.
 #[inline]
 pub fn sin_cosf(x: f32) -> (f32, f32) {
     let (s, c) = fns::sin_cos::<f64>(f64::from(x));
-    (s as f32, c as f32)
+    (canonical(s as f32), canonical(c as f32))
 }

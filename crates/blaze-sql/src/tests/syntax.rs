@@ -20,7 +20,7 @@ use crate::ast::{
 };
 use crate::desc::Storage;
 use crate::lex::keyword;
-use crate::parse::{MAX_DEPTH, STACK_MOST, SyntaxErrorKind, TEXT_MOST, parse};
+use crate::parse::{MAX_DEPTH, STACK_MOST, SyntaxErrorKind, TEXT_MOST, parse, parse_query};
 use crate::print;
 use crate::same::same;
 use crate::tests::stack;
@@ -87,9 +87,10 @@ fn real(tape: &Tape) -> f64 {
     if value == 0.0 { 0.0 } else { value }
 }
 
-/// The source of a text literal: any text with each `'` doubled.
+/// The source of a text literal excludes NUL and doubles each `'`.
 fn text_literal(tape: &Tape) -> &'static str {
-    let raw = tape.text(0..=8, "text literal");
+    let mut raw = tape.text(0..=8, "text literal");
+    raw.retain(|ch| ch != '\0');
     leak(raw.replace('\'', "''"))
 }
 
@@ -576,7 +577,7 @@ fn parses_or_is_refused(text: &str) {
             assert!(!message.is_empty(), "`{text}`: an empty message for {error:?}");
             let span = error.span;
             assert!(
-                span.start <= span.end && span.end as usize <= text.len(),
+                text.get(span.range()).is_some(),
                 "`{text}`: span {span:?} of {error:?} is outside the text"
             );
         }
@@ -702,6 +703,51 @@ macro_rules! refuses {
             $token
         );
     }};
+}
+
+#[test]
+fn rejected_source_spans_cover_whole_characters() {
+    for (sql, bad) in [("select 'é\0a'", "\0"), ("select \"a\0b\"", "\0"), ("select 𠀀", "𠀀")] {
+        let Err(error) = parse(sql, TestHeap) else {
+            panic!("accepted {sql:?}");
+        };
+        assert!(matches!(error.kind, SyntaxErrorKind::UnexpectedByte(_)));
+        assert_eq!(sql.get(error.span.range()), Some(bad));
+    }
+}
+
+#[test]
+fn the_printer_refuses_nul_in_hand_built_literals_and_names() {
+    for in_alias in [false, true] {
+        let Ok(Statement::Select(mut select)) = parse("select 'x' as \"y\"", TestHeap) else {
+            panic!("expected a select");
+        };
+        let Some(ResultColumn::Expr { expr, alias: Some(alias) }) = select.columns.first_mut() else {
+            panic!("expected an aliased expression");
+        };
+        if in_alias {
+            alias.text = "a\0b";
+        } else {
+            expr.kind = ExprKind::Text("a\0b");
+        }
+        assert!(print::print(&Statement::Select(select), &mut String::new()).is_err());
+    }
+}
+
+#[test]
+fn analytic_joins_and_set_operations_share_a_depth_bound() {
+    for suffix in [" cross join t", " union select 1"] {
+        let mut sql = String::from("select 1 from t");
+        for _ in 0..MAX_DEPTH {
+            sql.push_str(suffix);
+        }
+        assert!(parse_query(&sql, TestHeap).is_ok());
+        sql.push_str(" union select 1");
+        let Err(error) = parse_query(&sql, TestHeap) else {
+            panic!("accepted an excessively deep set tree");
+        };
+        assert!(matches!(error.kind, SyntaxErrorKind::NestedTooDeeply));
+    }
 }
 
 #[test]

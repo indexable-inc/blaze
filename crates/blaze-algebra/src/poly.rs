@@ -102,18 +102,14 @@ impl Rat {
         if num == 0 {
             return Ok(Self::ZERO);
         }
-        let (signed_num, pos_den) = if den < 0 {
-            let n = num.checked_neg().ok_or(PolyError::Overflow)?;
-            (n, den.unsigned_abs())
-        } else {
-            (num, den.cast_unsigned())
-        };
-        let g = gcd_u128(signed_num.unsigned_abs(), pos_den);
+        // Reduce unsigned magnitudes before applying the sign. In particular,
+        // MIN / -2 fits even though negating MIN as an intermediate does not.
+        let pos_den = den.unsigned_abs();
+        let g = gcd_u128(num.unsigned_abs(), pos_den);
         let red_den = pos_den / g;
-        let red_mag = signed_num.unsigned_abs() / g;
-        let red_num = if signed_num < 0 {
-            let v = i128::try_from(red_mag).map_err(|_| PolyError::Overflow)?;
-            v.checked_neg().ok_or(PolyError::Overflow)?
+        let red_mag = num.unsigned_abs() / g;
+        let red_num = if (num < 0) != (den < 0) {
+            red_mag.wrapping_neg().cast_signed()
         } else {
             i128::try_from(red_mag).map_err(|_| PolyError::Overflow)?
         };
@@ -515,10 +511,8 @@ impl<A: Allocator + Copy> Poly<A> {
         if self.terms.is_empty() {
             return Some(Rat::ZERO);
         }
-        if let [(m, c)] = self.terms.as_slice()
-            && m.is_one()
-        {
-            return Some(*c);
+        if let [(m, c)] = self.terms.as_slice() {
+            return m.is_one().then_some(*c);
         }
         None
     }
@@ -895,24 +889,24 @@ pub fn expr_to_poly<A: Allocator + Copy>(
             Op::Neg(a) => get_p(&cache, a).and_then(|pa| pa.neg().ok()),
             Op::Add(a, b) => match (get_p(&cache, a), get_p(&cache, b)) {
                 (Some(pa), Some(pb)) => pa.add(pb).ok(),
-                _ => None,
+                (None, _) | (Some(_), None) => None,
             },
             Op::Sub(a, b) => match (get_p(&cache, a), get_p(&cache, b)) {
                 (Some(pa), Some(pb)) => pa.sub(pb).ok(),
-                _ => None,
+                (None, _) | (Some(_), None) => None,
             },
             Op::Mul(a, b) => match (get_p(&cache, a), get_p(&cache, b)) {
                 (Some(pa), Some(pb)) => pa.mul(pb).ok(),
-                _ => None,
+                (None, _) | (Some(_), None) => None,
             },
             Op::Div(a, b) => match (get_p(&cache, a), get_p(&cache, b)) {
                 (Some(pa), Some(pb)) => match pb.as_const() {
                     Some(c) if !c.is_zero() => {
                         Rat::ONE.checked_div(c).ok().and_then(|inv| pa.scale(inv).ok())
                     }
-                    _ => None,
+                    None | Some(_) => None,
                 },
-                _ => None,
+                (None, _) | (Some(_), None) => None,
             },
             Op::Pow(a, b) => {
                 if let Some(exp_f) = g.node(b)?.as_const() {
@@ -929,9 +923,11 @@ pub fn expr_to_poly<A: Allocator + Copy>(
                 (Some(pa), Some(pb), Some(pc)) => {
                     pa.mul(pb).ok().and_then(|ab| ab.add(pc).ok())
                 }
-                _ => None,
+                (None, _, _) | (Some(_), None, _) | (Some(_), Some(_), None) => None,
             },
-            _ => None,
+            Op::Const(_) | Op::Var(_) | Op::Sin(_) | Op::Cos(_) | Op::Tan(_)
+            | Op::Exp(_) | Op::Ln(_) | Op::Sqrt(_) | Op::Tanh(_) | Op::Abs(_)
+            | Op::Select(_, _, _) => None,
         };
         if let Some(slot) = cache.get_mut(idx) {
             *slot = Some(res);
@@ -981,15 +977,14 @@ pub fn poly_to_expr<A: Allocator + Copy>(g: &mut ExprGraph<A>, poly: &Poly<A>) -
             None => term_expr,
             Some(prev) => {
                 if coeff.num() < 0 {
-                    let pos_c = i128::try_from(coeff.den())
-                        .ok()
-                        .and_then(|d| Rat::new(-coeff.num(), d).ok())
-                        .unwrap_or(*coeff);
+                    // Negate after conversion: MIN and denominators above i128::MAX
+                    // need no signed integer intermediate.
+                    let pos_c = -coeff.to_f64();
                     let pos_term = match mono_expr {
-                        None => g.lit(pos_c.to_f64()),
-                        Some(me) if pos_c.is_one() => me,
+                        None => g.lit(pos_c),
+                        Some(me) if coeff.is_neg_one() => me,
                         Some(me) => {
-                            let c_lit = g.lit(pos_c.to_f64());
+                            let c_lit = g.lit(pos_c);
                             g.mul(c_lit, me)
                         }
                     };
@@ -1019,7 +1014,8 @@ pub fn simplify_poly_expr<A: Allocator + Copy>(
                 let var_opt = match (pn.univariate_var(), pd.univariate_var()) {
                     (Some(Some(v1)), Some(Some(v2))) if v1 == v2 => Some(v1),
                     (Some(Some(v)), Some(None)) | (Some(None), Some(Some(v))) => Some(v),
-                    _ => None,
+                    (None, _) | (Some(_), None) | (Some(None), Some(None))
+                    | (Some(Some(_)), Some(Some(_))) => None,
                 };
                 if let Some(var) = var_opt {
                     if let Ok(common) = pn.gcd_univariate(&pd, var) {

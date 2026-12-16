@@ -351,9 +351,7 @@ pub fn encode_array<A: Allocator>(
     }
     for (index, item) in items.iter().enumerate() {
         // A null is an element of any array.
-        if let Some(got) = item.storage()
-            && got != storage
-        {
+        if let Some(got) = item.storage().filter(|got| *got != storage) {
             return Err(EncodeError::ElementStorage { index, expected: storage, got });
         }
         encode(*item, out)?;

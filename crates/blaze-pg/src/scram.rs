@@ -174,7 +174,7 @@ pub fn server_first<'a>(
     let mut attribute = |name: u8, what: &'static str| -> Result<&'a [u8], AuthError> {
         match attributes.next() {
             Some([got, b'=', value @ ..]) if *got == name => Ok(value),
-            _ => Err(AuthError::ServerFirst { what }),
+            Some(_) | None => Err(AuthError::ServerFirst { what }),
         }
     };
     let nonce = attribute(b'r', "does not start with its nonce (r=)")?;
@@ -273,7 +273,7 @@ pub fn server_final(message: &[u8], expected: &[u8; 32]) -> Result<(), AuthError
     let mut got = [0u8; DIGEST_BYTES];
     match STANDARD.decode_into(signature, &mut got) {
         Ok(DIGEST_BYTES) => {}
-        _ => {
+        Ok(_) | Err(_) => {
             return Err(AuthError::ServerFinal {
                 what: "has a verifier that is not base64 of 32 bytes",
             });

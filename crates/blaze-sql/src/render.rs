@@ -129,7 +129,7 @@ pub enum RenderError {
     TooDeep { span: Span },
     /// An `offset` with no `limit`, which the parser refuses: a tree built by hand.
     OffsetWithoutLimit { span: Span },
-    /// Writing a number into the text failed.
+    /// A name cannot be represented by the engine or formatting a number failed.
     Format(fmt::Error),
 }
 
@@ -185,7 +185,7 @@ impl fmt::Display for RenderError {
                 span.start, span.end
             ),
             RenderError::Format(error) => {
-                write!(f, "writing a number into the statement's text failed: {error}")
+                write!(f, "writing a SQL identifier or number failed: {error}")
             }
         }
     }
@@ -335,33 +335,14 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
             .map_err(RenderError::Format)
     }
 
-    /// A name of the schema, quoted.
-    fn schema_name(&mut self, name: &str) {
-        self.put("\"");
-        for piece in name.split_inclusive('"') {
-            self.put(piece);
-            if piece.ends_with('"') {
-                self.put("\"");
-            }
-        }
-        self.put("\"");
-    }
-
-    /// A name from the source (an alias), quoted: its text is the source between its quotes,
-    /// with any `""` still doubled.
-    fn source_name(&mut self, name: &str) {
-        self.put("\"");
-        self.put(name);
-        self.put("\"");
+    fn identifier(&mut self, name: &str) -> Result<(), RenderError> {
+        crate::ddl::quoted(name, self.backend, &mut Bytes(&mut self.text))
+            .map_err(RenderError::Format)
     }
 
     /// What a qualified column names its table by: its alias, or the table's schema name.
-    fn entry_name(&mut self, entry: Entry<'s>) {
-        if entry.alias {
-            self.source_name(entry.name.text);
-        } else {
-            self.schema_name(entry.table.name);
-        }
+    fn entry_name(&mut self, entry: Entry<'s>) -> Result<(), RenderError> {
+        self.identifier(if entry.alias { entry.name.text } else { entry.table.name })
     }
 
     fn placeholder(&mut self, number: u32) {
@@ -528,7 +509,7 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
         for (index, term) in select.order_by.iter().enumerate() {
             self.put(if index == 0 { " order by " } else { ", " });
             match infer::order_alias(&term.expr, &select.columns) {
-                Some(alias) => self.source_name(alias.text),
+                Some(alias) => self.identifier(alias.text)?,
                 None => self.expr(&term.expr)?,
             }
             if term.descending {
@@ -561,10 +542,10 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
 
     fn table_ref(&mut self, table_ref: &TableRef<'s>) -> Result<(), RenderError> {
         let table = self.cx.table(&table_ref.table)?;
-        self.schema_name(table.name);
+        self.identifier(table.name)?;
         if let Some(alias) = &table_ref.alias {
             self.spaced(keyword::AS);
-            self.source_name(alias.text);
+            self.identifier(alias.text)?;
         }
         Ok(())
     }
@@ -580,7 +561,7 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
                 ResultColumn::Star { .. } => {
                     let mut index = 0;
                     while let Some(entry) = self.cx.entry(index).copied() {
-                        self.entry_columns(entry, &mut first);
+                        self.entry_columns(entry, &mut first)?;
                         index += 1;
                     }
                 }
@@ -589,7 +570,7 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
                     let Some(entry) = self.cx.entry(index).copied() else {
                         return Err(RenderError::Inconsistent { span: table.span });
                     };
-                    self.entry_columns(entry, &mut first);
+                    self.entry_columns(entry, &mut first)?;
                 }
                 ResultColumn::Expr { expr, alias } => {
                     if !first {
@@ -599,11 +580,11 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
                     self.expr(expr)?;
                     self.spaced(keyword::AS);
                     match alias {
-                        Some(alias) => self.source_name(alias.text),
+                        Some(alias) => self.identifier(alias.text)?,
                         None => match &expr.kind {
                             ExprKind::Column { table, column } => {
                                 let resolved = self.cx.resolve(table.as_ref(), column)?;
-                                self.schema_name(resolved.column.name);
+                                self.identifier(resolved.column.name)?;
                             }
                             ExprKind::Null
                             | ExprKind::Boolean(_)
@@ -634,18 +615,19 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
         Ok(())
     }
 
-    fn entry_columns(&mut self, entry: Entry<'s>, first: &mut bool) {
+    fn entry_columns(&mut self, entry: Entry<'s>, first: &mut bool) -> Result<(), RenderError> {
         for column in entry.table.columns.iter() {
             if !*first {
                 self.put(", ");
             }
             *first = false;
-            self.entry_name(entry);
+            self.entry_name(entry)?;
             self.put(".");
-            self.schema_name(column.name);
+            self.identifier(column.name)?;
             self.spaced(keyword::AS);
-            self.schema_name(column.name);
+            self.identifier(column.name)?;
         }
+        Ok(())
     }
 
     fn returning<X: Allocator>(
@@ -662,16 +644,16 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
     fn insert<X: Allocator>(&mut self, insert: &ast::Insert<'s, X>) -> Result<(), RenderError> {
         let table = self.cx.table(&insert.table)?;
         self.put("insert into ");
-        self.schema_name(table.name);
+        self.identifier(table.name)?;
         self.put(" (");
         for (index, name) in insert.columns.iter().enumerate() {
             if index > 0 {
                 self.put(", ");
             }
-            let Some(column) = infer::column_of(table, name) else {
+            let Some(column) = infer::column_of(table, name)? else {
                 return Err(RenderError::Inconsistent { span: name.span });
             };
-            self.schema_name(column.name);
+            self.identifier(column.name)?;
         }
         self.put(") values ");
         for (index, row) in insert.rows.iter().enumerate() {
@@ -694,17 +676,17 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
         let table = self.cx.enter_table(&update.table)?;
         self.put(keyword::UPDATE);
         self.put(" ");
-        self.schema_name(table.name);
+        self.identifier(table.name)?;
         for (index, assignment) in update.sets.iter().enumerate() {
             if index == 0 {
                 self.spaced(keyword::SET);
             } else {
                 self.put(", ");
             }
-            let Some(column) = infer::column_of(table, &assignment.column) else {
+            let Some(column) = infer::column_of(table, &assignment.column)? else {
                 return Err(RenderError::Inconsistent { span: assignment.column.span });
             };
-            self.schema_name(column.name);
+            self.identifier(column.name)?;
             self.put(" = ");
             self.expr(&assignment.value)?;
         }
@@ -718,7 +700,7 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
     fn delete<X: Allocator>(&mut self, delete: &ast::Delete<'s, X>) -> Result<(), RenderError> {
         let table = self.cx.enter_table(&delete.table)?;
         self.put("delete from ");
-        self.schema_name(table.name);
+        self.identifier(table.name)?;
         if let Some(filter) = &delete.filter {
             self.spaced(keyword::WHERE);
             self.expr(filter)?;
@@ -781,7 +763,14 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
         match &e.kind {
             ExprKind::Null => self.put(keyword::NULL),
             ExprKind::Boolean(value) => {
-                self.put(if *value { keyword::TRUE } else { keyword::FALSE });
+                // SQLite resolves true and false as column names first. Comparisons also
+                // avoid positional integer references in ORDER BY and GROUP BY.
+                self.put(match (self.backend, *value) {
+                    (Backend::Sqlite, true) => "(1 = 1)",
+                    (Backend::Sqlite, false) => "(1 = 0)",
+                    (Backend::Postgres, true) => keyword::TRUE,
+                    (Backend::Postgres, false) => keyword::FALSE,
+                });
             }
             ExprKind::Integer(value) => {
                 self.put_u64(*value);
@@ -799,13 +788,26 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
                 }
             }
             ExprKind::Text(text) => {
-                self.put("'");
-                self.put(text);
+                // The lexer preserves doubled quotes. Make backslashes literal even when
+                // Postgres has standard_conforming_strings disabled.
+                if postgres && text.contains('\\') {
+                    self.put("E'");
+                    let mut rest = *text;
+                    while let Some((before, after)) = rest.split_once('\\') {
+                        self.put(before);
+                        self.put("\\\\");
+                        rest = after;
+                    }
+                    self.put(rest);
+                } else {
+                    self.put("'");
+                    self.put(text);
+                }
                 self.put("'");
             }
             ExprKind::Blob(hex) => {
                 if postgres {
-                    self.put("'\\x");
+                    self.put("E'\\\\x");
                     self.put(hex);
                     self.put("'::bytea");
                 } else {
@@ -820,16 +822,14 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
                     let Some(entry) = self.cx.entry(resolved.entry).copied() else {
                         return Err(RenderError::Inconsistent { span: e.span });
                     };
-                    self.entry_name(entry);
+                    self.entry_name(entry)?;
                     self.put(".");
                 }
-                self.schema_name(resolved.column.name);
+                self.identifier(resolved.column.name)?;
             }
             ExprKind::Param(name) => self.param(name)?,
             ExprKind::Unary { op: UnaryOp::Neg, operand } => {
-                if let ExprKind::Integer(magnitude) = operand.kind
-                    && magnitude == i64::MIN.unsigned_abs()
-                {
+                if matches!(operand.kind, ExprKind::Integer(n) if n == i64::MIN.unsigned_abs()) {
                     // The one integer whose magnitude is no `bigint`: Postgres negates it as a
                     // numeric, SQLite reads `-9223372036854775808` as an integer.
                     self.put(if postgres {

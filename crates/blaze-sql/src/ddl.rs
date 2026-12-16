@@ -18,13 +18,19 @@ use crate::desc::{Backend, Storage};
 use crate::schema::{Column, Table};
 
 /// Writes `create table` for `table` as `backend`'s text, without a trailing `;`.
+/// Rejects empty names, NULs and names Postgres would truncate before writing any text.
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub fn create_table(table: &Table<'_>, backend: Backend, out: &mut impl fmt::Write) -> fmt::Result {
+    if !valid_name(table.name, backend)
+        || table.columns.iter().any(|column| !valid_name(column.name, backend))
+    {
+        return Err(fmt::Error);
+    }
     let keys = table.columns.iter().filter(|column| column.primary_key).count();
     let key_place = if keys > 1 { KeyPlace::Table } else { KeyPlace::Column };
     out.write_str("create table ")?;
-    quoted(table.name, out)?;
+    quoted(table.name, backend, out)?;
     out.write_str(" (")?;
     for (index, column) in table.columns.iter().enumerate() {
         if index > 0 {
@@ -40,7 +46,7 @@ pub fn create_table(table: &Table<'_>, backend: Backend, out: &mut impl fmt::Wri
                 out.write_str(", ")?;
             }
             first = false;
-            quoted(column.name, out)?;
+            quoted(column.name, backend, out)?;
         }
         out.write_char(')')?;
     }
@@ -69,7 +75,7 @@ fn column_definition(
     backend: Backend,
     out: &mut impl fmt::Write,
 ) -> fmt::Result {
-    quoted(column.name, out)?;
+    quoted(column.name, backend, out)?;
     out.write_char(' ')?;
     out.write_str(type_name(column.storage, backend))?;
     let own_key = key_place == KeyPlace::Column && column.primary_key;
@@ -86,7 +92,7 @@ fn column_definition(
     }
     if backend == Backend::Sqlite && column.storage == Storage::Boolean {
         out.write_str(" check (")?;
-        quoted(column.name, out)?;
+        quoted(column.name, backend, out)?;
         out.write_str(" in (0, 1))")?;
     }
     Ok(())
@@ -126,7 +132,10 @@ pub fn type_name(storage: Storage, backend: Backend) -> &'static str {
 }
 
 /// `name` in double quotes, each `"` in it doubled.
-fn quoted(name: &str, out: &mut impl fmt::Write) -> fmt::Result {
+pub(crate) fn quoted(name: &str, backend: Backend, out: &mut impl fmt::Write) -> fmt::Result {
+    if !valid_name(name, backend) {
+        return Err(fmt::Error);
+    }
     out.write_char('"')?;
     let mut rest = name;
     while let Some((before, after)) = rest.split_once('"') {
@@ -136,4 +145,14 @@ fn quoted(name: &str, out: &mut impl fmt::Write) -> fmt::Result {
     }
     out.write_str(rest)?;
     out.write_char('"')
+}
+
+// Even a quoted identifier is truncated at Postgres's default 63-byte limit.
+fn valid_name(name: &str, backend: Backend) -> bool {
+    !name.is_empty()
+        && !name.contains('\0')
+        && match backend {
+            Backend::Sqlite => true,
+            Backend::Postgres => name.len() <= 63,
+        }
 }

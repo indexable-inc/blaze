@@ -298,7 +298,8 @@ pub enum Utf8Component<'a> {
 impl<'a> Utf8Component<'a> {
     pub fn as_str(&self) -> &'a str {
         match self {
-            Utf8Component::Prefix(prefix) => text(prefix.as_os_str()),
+            // This public variant can also be built from a non-UTF-8 std path.
+            Utf8Component::Prefix(prefix) => prefix.as_os_str().to_str().expect("non-UTF-8 path prefix"),
             Utf8Component::RootDir => path::MAIN_SEPARATOR_STR,
             Utf8Component::CurDir => ".",
             Utf8Component::ParentDir => "..",
@@ -347,4 +348,19 @@ impl<'a> Utf8Components<'a> {
     pub fn as_path(&self) -> &'a Utf8Path {
         Utf8Path::assume_utf8(self.0.as_path())
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[should_panic(expected = "non-UTF-8 path prefix")]
+fn rejects_non_utf8_unc_prefix() {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+
+    let mut wide: Vec<u16> = r"\\server\share".encode_utf16().collect();
+    wide.push(0xd800);
+    let raw = OsString::from_wide(&wide);
+    let Some(Component::Prefix(prefix)) = Path::new(&raw).components().next() else {
+        panic!("expected a UNC prefix");
+    };
+    Utf8Component::Prefix(prefix).as_str();
 }

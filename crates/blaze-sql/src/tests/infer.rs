@@ -18,10 +18,9 @@ use crate::parse::parse;
 use crate::render::{RenderError, render};
 use crate::schema::{Column, Schema, Table};
 
-#[allow(dead_code, reason = "only its TypeId is used, as a column's Rust type")]
-struct PersonId;
-#[allow(dead_code, reason = "only its TypeId is used, as a column's Rust type")]
-struct OrderId;
+// Only the two distinct TypeIds are needed by the schema.
+enum PersonId {}
+enum OrderId {}
 
 const PERSON_ID: RustTy<'static> = RustTy { name: "PersonId", id: TypeId::of::<PersonId>() };
 const ORDER_ID: RustTy<'static> = RustTy { name: "OrderId", id: TypeId::of::<OrderId>() };
@@ -364,6 +363,49 @@ fn person_id_and_order_id_do_not_compare() {
     let error = refuse("select 1 as x from person where $a = $b");
     assert!(matches!(error.kind, TypeErrorKind::ParamsBothSides { left: "a", right: "b", .. }));
     says(&error, &["$a", "$b", "cast"]);
+}
+
+#[test]
+fn a_leading_literal_cannot_erase_a_comparison_newtype() {
+    for text in [
+        "select name from person where $p in (1, id)",
+        "select name from person where $p between 1 and id",
+        "select name from person where case $p when 1 then true when id then false end",
+    ] {
+        let d = describe(text);
+        assert_eq!(d.params[..], [scalar("p", ty(Storage::Integer, PERSON_ID, false))]);
+    }
+    let error = refuse(
+        "select p.name from person as p join orders as o on p.id = o.person \
+         where $x in (1, p.id, o.id)",
+    );
+    assert!(matches!(
+        error.kind,
+        TypeErrorKind::CompareTypes { left: "PersonId", right: "OrderId", .. }
+    ));
+}
+
+#[test]
+fn ambiguous_schema_names_do_not_depend_on_declaration_order() {
+    static COLUMNS: [Column<'static>; 2] = [
+        column("id", Storage::Integer, PERSON_ID, false, true),
+        column("ID", Storage::Integer, ORDER_ID, false, false),
+    ];
+    static TABLE: Table<'static> = Table { name: "t", columns: &COLUMNS };
+    static DUPLICATE: Schema<'static> = Schema { tables: &[&PERSON, &PERSON] };
+    static MIXED: Schema<'static> = Schema { tables: &[&TABLE] };
+    let statement = parse("select name from person", TestHeap).unwrap();
+    let error = infer(&DUPLICATE, &statement, TestHeap).unwrap_err();
+    assert!(matches!(error.kind, TypeErrorKind::TableTwice { name: "person" }));
+
+    for text in ["select id from t", "select t.id from t", "update t set id = 1"] {
+        let statement = parse(text, TestHeap).unwrap();
+        let error = infer(&MIXED, &statement, TestHeap).unwrap_err();
+        assert!(matches!(error.kind, TypeErrorKind::ColumnTwice { column: "id" }));
+    }
+    let quoted = parse(r#"select "ID" from t"#, TestHeap).unwrap();
+    let d = infer(&MIXED, &quoted, TestHeap).unwrap();
+    assert_eq!(rows(&d), [col("ID", ty(Storage::Integer, ORDER_ID, false))]);
 }
 
 #[test]
@@ -1001,13 +1043,52 @@ fn literals_are_written_as_each_engine_reads_them() {
     let (sqlite, _) = text_of(text, Backend::Sqlite, &[]);
     assert_eq!(
         sqlite,
-        r#"select 1 as "i", 1.5 as "r", 'a''b' as "t", x'0aff' as "b", true as "y", -9223372036854775808 as "m""#
+        r#"select 1 as "i", 1.5 as "r", 'a''b' as "t", x'0aff' as "b", (1 = 1) as "y", -9223372036854775808 as "m""#
     );
     let (postgres, _) = text_of(text, Backend::Postgres, &[]);
     assert_eq!(
         postgres,
-        r#"select 1::bigint as "i", 1.5::double precision as "r", 'a''b' as "t", '\x0aff'::bytea as "b", true as "y", (-9223372036854775808)::bigint as "m""#
+        r#"select 1::bigint as "i", 1.5::double precision as "r", 'a''b' as "t", E'\\x0aff'::bytea as "b", true as "y", (-9223372036854775808)::bigint as "m""#
     );
+}
+
+#[test]
+fn backslashes_cannot_change_where_a_literal_ends() {
+    let text = r"select 'é\''; -- $$\' as t";
+    let (sqlite, _) = text_of(text, Backend::Sqlite, &[]);
+    assert_eq!(sqlite, r#"select 'é\''; -- $$\' as "t""#);
+    let (postgres, _) = text_of(text, Backend::Postgres, &[]);
+    assert_eq!(postgres, r#"select E'é\\''; -- $$\\' as "t""#);
+}
+
+#[test]
+fn sqlite_false_cannot_resolve_to_a_column_in_a_delete() {
+    let columns = [column("false", Storage::Boolean, BOOL, false, false)];
+    let table = Table { name: "flags", columns: &columns };
+    let tables = [&table];
+    let schema = Schema { tables: &tables };
+    let checked = crate::check(&schema, "delete from flags where false", TestHeap).unwrap();
+    let out = render(&checked, Backend::Sqlite, &[], TestHeap).unwrap();
+    assert_eq!(out.text.as_slice(), br#"delete from "flags" where (1 = 0)"#);
+}
+
+#[test]
+fn engines_must_preserve_the_entire_identifier() {
+    for (name, backend) in [
+        ("a\0b", Backend::Sqlite),
+        ("a\0b", Backend::Postgres),
+        ("01234567890123456789012345678901234567890123456789012345678901é", Backend::Postgres),
+    ] {
+        let columns = [column(name, Storage::Integer, I64, false, false)];
+        let table = Table { name: "items", columns: &columns };
+        let mut ddl = String::new();
+        assert!(crate::ddl::create_table(&table, backend, &mut ddl).is_err());
+        assert!(ddl.is_empty());
+        let tables = [&table];
+        let schema = Schema { tables: &tables };
+        let checked = crate::check(&schema, "select * from items", TestHeap).unwrap();
+        assert!(render(&checked, backend, &[], TestHeap).is_err());
+    }
 }
 
 #[test]
@@ -1066,7 +1147,7 @@ fn every_result_column_is_written_with_its_name() {
     );
     assert_eq!(
         sqlite,
-        r#"insert into "person" ("name", "age", "active") values (?1, 1, true) returning "id" as "id""#
+        r#"insert into "person" ("name", "age", "active") values (?1, 1, (1 = 1)) returning "id" as "id""#
     );
     assert_eq!(slots, [Slot::Scalar { param: 0 }]);
 }
@@ -1132,7 +1213,7 @@ fn numbered_in_order(text: &[u8], slots: &[Slot], backend: Backend) -> bool {
             .iter()
             .filter_map(|slot| match slot {
                 Slot::ListItem { param: p, index } if *p == param => Some(*index),
-                _ => None,
+                Slot::ListItem { .. } | Slot::Scalar { .. } | Slot::Array { .. } => None,
             })
             .collect();
         indices.iter().copied().eq(0..indices.len() as u32)

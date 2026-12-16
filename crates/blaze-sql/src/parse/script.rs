@@ -18,7 +18,8 @@ use alloc::vec::Vec;
 use core::alloc::Allocator;
 
 use super::{
-    ADD, NEG, NOT, Node, OR, Parsed, Parser, SyntaxError, SyntaxErrorKind, TEXT_MOST, cover, error,
+    ADD, MAX_DEPTH, NEG, NOT, Node, OR, Parsed, Parser, SyntaxError, SyntaxErrorKind, TEXT_MOST,
+    cover, error,
 };
 use crate::ast::{CallArgs, CompareOp, ExprKind, Name, ResultColumn, Span, UnaryOp};
 use crate::lex::{Keyword, Lexer, Punct, Tok};
@@ -104,7 +105,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
         }
         let mut lex = Lexer::for_queries(text);
         let tok = lex.next_token()?;
-        Ok(Parser { text, lex, tok, alloc, depth: 0 })
+        Ok(Parser { text, lex, tok, alloc, depth: 0, boxed_depth: 0 })
     }
 
     // Words.
@@ -129,7 +130,15 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
         match self.tok.tok {
             Tok::Quoted(_) => true,
             Tok::Ident(word) => !CONTEXTUAL.iter().any(|it| it.eq_ignore_ascii_case(word)),
-            _ => false,
+            Tok::Keyword(_)
+            | Tok::Param(_)
+            | Tok::Integer(_)
+            | Tok::Real(_)
+            | Tok::Text(_)
+            | Tok::Blob(_)
+            | Tok::Punct(_)
+            | Tok::At(_)
+            | Tok::End => false,
         }
     }
 
@@ -223,11 +232,24 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
         Ok(Query { with, body, order_by, limit, offset, span: self.since(start) })
     }
 
+    /// A join or set operation wraps both children. Parsing loops over these nodes,
+    /// but dropping the boxes recurses. Each loop isolates its subtree and merges
+    /// the maximum back into the parent so nested queries share the same bound.
+    fn wrap_children(&mut self, span: Span) -> Parsed<'s, ()> {
+        if self.boxed_depth >= MAX_DEPTH {
+            return Err(error(SyntaxErrorKind::NestedTooDeeply, span));
+        }
+        self.boxed_depth += 1;
+        Ok(())
+    }
+
     /// Terms joined by `union`, `except` and `intersect`, left to right.
     fn set_expr(&mut self) -> Parsed<'s, SetExpr<'s, A>> {
+        let outer = core::mem::take(&mut self.boxed_depth);
         let mut left = self.set_term()?;
         // Every turn takes an operator and a term, so the text bounds the loop.
         loop {
+            let span = self.tok.span;
             let op = if self.eat_word("union")?.is_some() {
                 SetOp::Union
             } else if self.eat_word("except")?.is_some() {
@@ -235,6 +257,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
             } else if self.eat_word("intersect")?.is_some() {
                 SetOp::Intersect
             } else {
+                self.boxed_depth = outer.max(self.boxed_depth);
                 return Ok(left);
             };
             let all = self.eat_word("all")?.is_some();
@@ -246,6 +269,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
                 false
             };
             let right = self.set_term()?;
+            self.wrap_children(span)?;
             left = SetExpr::SetOp {
                 op,
                 all,
@@ -343,6 +367,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
 
     /// A `from` item and the joins after it, left to right.
     fn join_tree(&mut self) -> Parsed<'s, FromItem<'s, A>> {
+        let outer = core::mem::take(&mut self.boxed_depth);
         let mut left = self.from_primary()?;
         // Every turn takes a join, so the text bounds the loop.
         loop {
@@ -376,6 +401,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
                     JoinKind::Asof
                 }
             } else {
+                self.boxed_depth = outer.max(self.boxed_depth);
                 return Ok(left);
             };
             let right = self.from_primary()?;
@@ -397,6 +423,7 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
             } else {
                 return Err(self.expected("`on` or `using` and the join's condition"));
             };
+            self.wrap_children(span)?;
             let join = Join { kind, left, right, constraint, span };
             left = FromItem::Join(Box::new_in(join, self.alloc));
         }

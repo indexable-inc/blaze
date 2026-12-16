@@ -18,7 +18,7 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
-#![feature(register_tool, custom_inner_attributes)]
+#![feature(register_tool, custom_inner_attributes, core_float_math)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::std_use)]
@@ -124,10 +124,14 @@ impl fmt::Display for AlgebraError {
 
 impl core::error::Error for AlgebraError {}
 
-/// Canonical bit representation of a constant `f64` (`-0.0` normalized to `+0.0`).
+/// Preserve IEEE-754 bits, including both zeros, and map all NaNs to one quiet NaN.
 #[inline]
 pub const fn canonical_f64_bits(v: f64) -> u64 {
-    if v == 0.0 { 0.0_f64.to_bits() } else { v.to_bits() }
+    if v.is_nan() {
+        f64::NAN.to_bits()
+    } else {
+        v.to_bits()
+    }
 }
 
 /// Lossless `u32 -> usize` index conversion (saturating to `usize::MAX` on 16-bit targets).
@@ -136,16 +140,16 @@ pub(crate) fn u32_to_usize(v: u32) -> usize {
     usize::try_from(v).unwrap_or(usize::MAX)
 }
 
-/// Lossless `usize -> u32` ID conversion (saturating to `u32::MAX` if arena exceeds `u32::MAX`).
+/// Arena IDs must never alias a previously inserted node.
 #[inline]
 pub(crate) fn usize_to_u32(v: usize) -> u32 {
-    u32::try_from(v).unwrap_or(u32::MAX)
+    u32::try_from(v).expect("algebra arena exhausted its u32 ID space")
 }
 
 /// One operation node in a hash-consed [`ExprGraph`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Op {
-    /// Constant `f64` stored as canonical IEEE-754 bits (`-0.0` normalized to `+0.0`).
+    /// Constant `f64` stored using [`canonical_f64_bits`].
     Const(u64),
     /// Named symbolic variable.
     Var(VarId),
@@ -180,8 +184,30 @@ impl Op {
     pub const fn as_const(self) -> Option<f64> {
         match self {
             Self::Const(bits) => Some(f64::from_bits(bits)),
-            _ => None,
+            Self::Var(_) | Self::Neg(_) | Self::Add(..) | Self::Sub(..) | Self::Mul(..)
+            | Self::Div(..) | Self::Pow(..) | Self::Sin(_) | Self::Cos(_) | Self::Tan(_)
+            | Self::Exp(_) | Self::Ln(_) | Self::Sqrt(_) | Self::Tanh(_) | Self::Abs(_)
+            | Self::Select(..) | Self::Fma(..) => None,
         }
+    }
+
+    // Check before normalization so even an identity cannot hide a failed child insertion.
+    const fn validate_children(self, node_count: usize) -> Result<(), AlgebraError> {
+        let expr = match self {
+            Self::Const(_) | Self::Var(_) => return Ok(()),
+            Self::Neg(a) | Self::Sin(a) | Self::Cos(a) | Self::Tan(a) | Self::Exp(a)
+            | Self::Ln(a) | Self::Sqrt(a) | Self::Tanh(a) | Self::Abs(a) => a,
+            Self::Add(a, b) | Self::Sub(a, b) | Self::Mul(a, b) | Self::Div(a, b)
+            | Self::Pow(a, b) => if a.0 > b.0 { a } else { b },
+            Self::Select(a, b, c) | Self::Fma(a, b, c) => {
+                let larger = if a.0 > b.0 { a } else { b };
+                if larger.0 > c.0 { larger } else { c }
+            }
+        };
+        if expr.0 as u64 >= node_count as u64 {
+            return Err(AlgebraError::InvalidExpr { expr, node_count });
+        }
+        Ok(())
     }
 }
 
@@ -190,6 +216,11 @@ impl Op {
 pub fn det_tanh(x: f64) -> f64 {
     if x.is_nan() {
         return f64::NAN;
+    }
+    // Below 2^-28 the cubic correction rounds away. Subtracting exp(-2|x|)
+    // from one here can instead lose the entire value, including the sign of zero.
+    if blaze_math::abs(x) < 1.0 / 268_435_456.0 {
+        return x;
     }
     if x >= 20.0 {
         return 1.0;
@@ -275,7 +306,9 @@ impl<A: Allocator + Copy> ExprGraph<A> {
 
     /// Intern an [`Op`] into the hash-consed DAG in O(1) amortized time with immediate algebraic
     /// normalization (constant folding, identity elimination, and canonical commutative ordering).
+    /// Panics if an operand does not already exist in the DAG or the ID space is exhausted.
     pub fn intern(&mut self, op: Op) -> ExprId {
+        op.validate_children(self.nodes.len()).expect("invalid algebra DAG operand");
         let normalized = self.normalize_op(op);
         if let Some(&existing) = self.intern_map.get(&normalized) {
             return existing;
@@ -407,6 +440,8 @@ impl<A: Allocator + Copy> ExprGraph<A> {
 
     fn normalize_op(&self, op: Op) -> Op {
         match op {
+            Op::Const(bits) => Op::const_f64(f64::from_bits(bits)),
+            Op::Var(_) => op,
             Op::Neg(a) => {
                 if let Some(c) = self.const_of(a) {
                     return Op::const_f64(-c);
@@ -422,41 +457,24 @@ impl<A: Allocator + Copy> ExprGraph<A> {
                 if let (Some(ca), Some(cb)) = (self.const_of(a), self.const_of(b)) {
                     return Op::const_f64(ca + cb);
                 }
-                if self.const_of(a) == Some(0.0) {
-                    if let Some(&bop) = self.nodes.get(u32_to_usize(b.0)) {
-                        return bop;
-                    }
-                }
-                if self.const_of(b) == Some(0.0) {
-                    if let Some(&aop) = self.nodes.get(u32_to_usize(a.0)) {
-                        return aop;
-                    }
-                }
+                // Adding +0 changes -0. Leave real-only identities to the e-graph.
                 if a <= b { Op::Add(a, b) } else { Op::Add(b, a) }
             }
             Op::Sub(a, b) => {
-                if a == b {
-                    return Op::const_f64(0.0);
-                }
                 if let (Some(ca), Some(cb)) = (self.const_of(a), self.const_of(b)) {
                     return Op::const_f64(ca - cb);
                 }
-                if self.const_of(b) == Some(0.0) {
-                    if let Some(&aop) = self.nodes.get(u32_to_usize(a.0)) {
-                        return aop;
-                    }
-                }
-                if self.const_of(a) == Some(0.0) {
-                    return Op::Neg(b);
+                if let Some(&aop) = (self.const_of(b).map(f64::to_bits) == Some(0))
+                    .then(|| self.nodes.get(u32_to_usize(a.0)))
+                    .flatten()
+                {
+                    return aop;
                 }
                 Op::Sub(a, b)
             }
             Op::Mul(a, b) => {
                 if let (Some(ca), Some(cb)) = (self.const_of(a), self.const_of(b)) {
                     return Op::const_f64(ca * cb);
-                }
-                if self.const_of(a) == Some(0.0) || self.const_of(b) == Some(0.0) {
-                    return Op::const_f64(0.0);
                 }
                 if self.const_of(a) == Some(1.0) {
                     if let Some(&bop) = self.nodes.get(u32_to_usize(b.0)) {
@@ -472,12 +490,7 @@ impl<A: Allocator + Copy> ExprGraph<A> {
             }
             Op::Div(a, b) => {
                 if let (Some(ca), Some(cb)) = (self.const_of(a), self.const_of(b)) {
-                    if cb != 0.0 {
-                        return Op::const_f64(ca / cb);
-                    }
-                }
-                if self.const_of(a) == Some(0.0) {
-                    return Op::const_f64(0.0);
+                    return Op::const_f64(ca / cb);
                 }
                 if self.const_of(b) == Some(1.0) {
                     if let Some(&aop) = self.nodes.get(u32_to_usize(a.0)) {
@@ -526,17 +539,13 @@ impl<A: Allocator + Copy> ExprGraph<A> {
             }
             Op::Ln(a) => {
                 if let Some(c) = self.const_of(a) {
-                    if c > 0.0 {
-                        return Op::const_f64(blaze_math::ln(c));
-                    }
+                    return Op::const_f64(blaze_math::ln(c));
                 }
                 Op::Ln(a)
             }
             Op::Sqrt(a) => {
                 if let Some(c) = self.const_of(a) {
-                    if c >= 0.0 {
-                        return Op::const_f64(blaze_math::sqrt(c));
-                    }
+                    return Op::const_f64(blaze_math::sqrt(c));
                 }
                 Op::Sqrt(a)
             }
@@ -574,7 +583,6 @@ impl<A: Allocator + Copy> ExprGraph<A> {
                 }
                 Op::Fma(a, b, c)
             }
-            other => other,
         }
     }
 
@@ -705,6 +713,7 @@ impl<A: Allocator + Copy> ExprGraph<A> {
 
     /// Substitute `var := replacement` across `root`, returning a new interned [`ExprId`].
     pub fn substitute(&mut self, root: ExprId, var: VarId, replacement: ExprId) -> Result<ExprId, AlgebraError> {
+        self.node(replacement)?;
         let n = self.nodes.len();
         if u32_to_usize(root.0) >= n {
             return Err(AlgebraError::InvalidExpr { expr: root, node_count: n });
@@ -950,6 +959,11 @@ impl<'g, A: Allocator + Copy> Clone for Sym<'g, A> {
 impl<'g, A: Allocator + Copy> Copy for Sym<'g, A> {}
 
 impl<'g, A: Allocator + Copy> Sym<'g, A> {
+    fn operand(self, other: Self) -> ExprId {
+        assert!(core::ptr::eq(self.scope, other.scope), "mixed algebra expression scopes");
+        other.id
+    }
+
     #[inline]
     pub const fn id(self) -> ExprId {
         self.id
@@ -996,7 +1010,7 @@ impl<'g, A: Allocator + Copy> Sym<'g, A> {
     }
 
     pub fn pow(self, exp: Self) -> Self {
-        let id = self.scope.graph.borrow_mut().pow(self.id, exp.id);
+        let id = self.scope.graph.borrow_mut().pow(self.id, self.operand(exp));
         Self { scope: self.scope, id }
     }
 
@@ -1008,7 +1022,7 @@ impl<'g, A: Allocator + Copy> Sym<'g, A> {
     }
 
     pub fn select(self, then_val: Self, else_val: Self) -> Self {
-        let id = self.scope.graph.borrow_mut().select(self.id, then_val.id, else_val.id);
+        let id = self.scope.graph.borrow_mut().select(self.id, self.operand(then_val), self.operand(else_val));
         Self { scope: self.scope, id }
     }
 
@@ -1018,22 +1032,22 @@ impl<'g, A: Allocator + Copy> Sym<'g, A> {
     }
 
     pub fn max(self, other: Self) -> Self {
-        let id = self.scope.graph.borrow_mut().max_expr(self.id, other.id);
+        let id = self.scope.graph.borrow_mut().max_expr(self.id, self.operand(other));
         Self { scope: self.scope, id }
     }
 
     pub fn min(self, other: Self) -> Self {
-        let id = self.scope.graph.borrow_mut().min_expr(self.id, other.id);
+        let id = self.scope.graph.borrow_mut().min_expr(self.id, self.operand(other));
         Self { scope: self.scope, id }
     }
 
     pub fn clamp(self, lo: Self, hi: Self) -> Self {
-        let id = self.scope.graph.borrow_mut().clamp_expr(self.id, lo.id, hi.id);
+        let id = self.scope.graph.borrow_mut().clamp_expr(self.id, self.operand(lo), self.operand(hi));
         Self { scope: self.scope, id }
     }
 
     pub fn mul_add(self, b: Self, c: Self) -> Self {
-        let id = self.scope.graph.borrow_mut().fma(self.id, b.id, c.id);
+        let id = self.scope.graph.borrow_mut().fma(self.id, self.operand(b), self.operand(c));
         Self { scope: self.scope, id }
     }
 }
@@ -1049,7 +1063,7 @@ impl<'g, A: Allocator + Copy> Neg for Sym<'g, A> {
 impl<'g, A: Allocator + Copy> Add for Sym<'g, A> {
     type Output = Self;
     fn add(self, rhs: Self) -> Self {
-        let id = self.scope.graph.borrow_mut().add(self.id, rhs.id);
+        let id = self.scope.graph.borrow_mut().add(self.id, self.operand(rhs));
         Self { scope: self.scope, id }
     }
 }
@@ -1057,7 +1071,7 @@ impl<'g, A: Allocator + Copy> Add for Sym<'g, A> {
 impl<'g, A: Allocator + Copy> Sub for Sym<'g, A> {
     type Output = Self;
     fn sub(self, rhs: Self) -> Self {
-        let id = self.scope.graph.borrow_mut().sub(self.id, rhs.id);
+        let id = self.scope.graph.borrow_mut().sub(self.id, self.operand(rhs));
         Self { scope: self.scope, id }
     }
 }
@@ -1065,7 +1079,7 @@ impl<'g, A: Allocator + Copy> Sub for Sym<'g, A> {
 impl<'g, A: Allocator + Copy> Mul for Sym<'g, A> {
     type Output = Self;
     fn mul(self, rhs: Self) -> Self {
-        let id = self.scope.graph.borrow_mut().mul(self.id, rhs.id);
+        let id = self.scope.graph.borrow_mut().mul(self.id, self.operand(rhs));
         Self { scope: self.scope, id }
     }
 }
@@ -1073,7 +1087,7 @@ impl<'g, A: Allocator + Copy> Mul for Sym<'g, A> {
 impl<'g, A: Allocator + Copy> Div for Sym<'g, A> {
     type Output = Self;
     fn div(self, rhs: Self) -> Self {
-        let id = self.scope.graph.borrow_mut().div(self.id, rhs.id);
+        let id = self.scope.graph.borrow_mut().div(self.id, self.operand(rhs));
         Self { scope: self.scope, id }
     }
 }

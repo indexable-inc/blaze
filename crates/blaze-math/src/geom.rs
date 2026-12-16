@@ -5,6 +5,8 @@
 
 use core::ops::{Add, Mul, Neg, Sub};
 
+use crate::Interval;
+
 /// A point or direction in the plane.
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct Vec2 {
@@ -97,6 +99,10 @@ impl Vec3 {
     /// `x1 x2 + y1 y2 + z1 z2`, summed left to right.
     pub fn dot(self, o: Vec3) -> f64 {
         self.x * o.x + self.y * o.y + self.z * o.z
+    }
+
+    fn dot_intervals(self, x: Interval, y: Interval, z: Interval) -> Interval {
+        x.scale(self.x).add(y.scale(self.y)).add(z.scale(self.z))
     }
 
     /// The cross product.
@@ -245,7 +251,8 @@ impl Mat3 {
             + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0])
     }
 
-    /// The inverse by the adjugate, or `None` when the determinant is zero or not finite.
+    /// The inverse by the adjugate, or `None` when the determinant is zero or non-finite,
+    /// the inverse overflows, or rounding prevents certification of invertibility.
     pub fn inverse(&self) -> Option<Mat3> {
         let d = self.det();
         if d == 0.0 || !d.is_finite() {
@@ -258,14 +265,31 @@ impl Mat3 {
             [-c(1, 0, 2, 2), c(0, 0, 2, 2), -c(0, 0, 1, 2)],
             [c(1, 0, 2, 1), -c(0, 0, 2, 1), c(0, 0, 1, 1)],
         ];
-        let inv = 1.0 / d;
         let mut rows = adj;
         for row in &mut rows {
             for v in row.iter_mut() {
-                *v *= inv;
+                // The reciprocal alone can overflow even when the quotient is finite.
+                *v /= d;
+                if !v.is_finite() {
+                    return None;
+                }
             }
         }
-        Some(Mat3 { rows })
+        let inv = Mat3 { rows };
+        // Cancellation can give a singular matrix a nonzero computed determinant.
+        // ||I - M inv||_inf < 1 implies M inv, and therefore M, is invertible.
+        for i in 0..3 {
+            let mut error = 0.0;
+            for j in 0..3 {
+                let v = inv.column(j);
+                let entry = self.row(i).dot_intervals(Interval::point(v.x), Interval::point(v.y), Interval::point(v.z));
+                error = crate::next_up(error + entry.shift(-Mat3::IDENTITY.rows[i][j]).abs().hi());
+            }
+            if error >= 1.0 {
+                return None;
+            }
+        }
+        Some(inv)
     }
 
     /// Each entry's magnitude: `|M| h` bounds `M` applied to a box of half extents `h`.
@@ -317,7 +341,7 @@ pub struct Affine3 {
     metric: Metric,
 }
 
-/// Why an [`Affine3`] was refused: its linear part has no inverse.
+/// An [`Affine3`] could not be given a certified, finite inverse.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Singular {
     /// The determinant found.
@@ -339,8 +363,12 @@ impl Affine3 {
     /// Any invertible map. It keeps distances only when `m` is exactly orthonormal.
     pub fn general(m: Mat3, t: Vec3) -> Result<Affine3, Singular> {
         let inv_m = m.inverse().ok_or(Singular { det: m.det() })?;
+        let inv_t = -inv_m.apply(t);
+        if !inv_t.x.is_finite() || !inv_t.y.is_finite() || !inv_t.z.is_finite() {
+            return Err(Singular { det: m.det() });
+        }
         let metric = if m.is_exactly_orthonormal() { Metric::Keeps } else { Metric::Distorts };
-        Ok(Affine3 { m, t, inv_m, inv_t: -inv_m.apply(t), metric })
+        Ok(Affine3 { m, t, inv_m, inv_t, metric })
     }
 
     /// The linear part.
@@ -397,14 +425,18 @@ impl Affine3 {
         }
     }
 
-    /// A box containing the image of `b`: its centre mapped, its half extents by `|M|`.
+    /// A box containing the image of `b`, rounding outward at every product and sum.
     pub fn apply_box(&self, b: &Aabb3) -> Aabb3 {
         if b.is_empty() {
             return Aabb3::EMPTY;
         }
-        let c = self.apply(b.center());
-        let h = self.m.abs().apply(b.half());
-        Aabb3::around(c, h)
+        // Using a centre loses endpoints under cancellation and is undefined for ALL.
+        let x = Interval::hull_of(b.lo.x, b.hi.x);
+        let y = Interval::hull_of(b.lo.y, b.hi.y);
+        let z = Interval::hull_of(b.lo.z, b.hi.z);
+        let axis = |i: usize, t: f64| self.m.row(i).dot_intervals(x, y, z).shift(t);
+        let axes = [axis(0, self.t.x), axis(1, self.t.y), axis(2, self.t.z)];
+        Aabb3::new(Vec3::from_array(axes.map(Interval::lo)), Vec3::from_array(axes.map(Interval::hi)))
     }
 
     /// A box containing the inverse image of `b`: the query box turned into this map's own
@@ -448,9 +480,18 @@ impl Aabb3 {
         !(self.lo.x <= self.hi.x && self.lo.y <= self.hi.y && self.lo.z <= self.hi.z)
     }
 
-    /// The centre.
+    /// The centre, using a finite split point for non-singleton unbounded axes.
     pub fn center(&self) -> Vec3 {
-        (self.lo + self.hi) * 0.5
+        let mid = |lo: f64, hi: f64| {
+            if lo == hi {
+                lo
+            } else if lo.is_finite() && hi.is_finite() {
+                lo.midpoint(hi)
+            } else {
+                Interval::hull_of(lo, hi).mid()
+            }
+        };
+        Vec3::new(mid(self.lo.x, self.hi.x), mid(self.lo.y, self.hi.y), mid(self.lo.z, self.hi.z))
     }
 
     /// The half extents, rounded up.
@@ -461,11 +502,20 @@ impl Aabb3 {
 
     /// The smallest box holding both.
     pub fn union(&self, o: &Aabb3) -> Aabb3 {
+        if self.is_empty() {
+            return *o;
+        }
+        if o.is_empty() {
+            return *self;
+        }
         Aabb3 { lo: self.lo.min(o.lo), hi: self.hi.max(o.hi) }
     }
 
     /// The common part (maybe empty).
     pub fn intersect(&self, o: &Aabb3) -> Aabb3 {
+        if self.is_empty() || o.is_empty() {
+            return Aabb3::EMPTY;
+        }
         Aabb3 { lo: self.lo.max(o.lo), hi: self.hi.min(o.hi) }
     }
 
@@ -502,10 +552,12 @@ impl Aabb3 {
     pub fn gap(&self, o: &Aabb3) -> f64 {
         let d = |alo: f64, ahi: f64, blo: f64, bhi: f64| {
             let g = if blo > ahi { blo - ahi } else if alo > bhi { alo - bhi } else { 0.0 };
-            crate::next_down(g).max(0.0)
+            Interval::point(crate::next_down(g).max(0.0)).square()
         };
-        let v = Vec3::new(d(self.lo.x, self.hi.x, o.lo.x, o.hi.x), d(self.lo.y, self.hi.y, o.lo.y, o.hi.y), d(self.lo.z, self.hi.z, o.lo.z, o.hi.z));
-        crate::next_down(v.length()).max(0.0)
+        let x = d(self.lo.x, self.hi.x, o.lo.x, o.hi.x);
+        let y = d(self.lo.y, self.hi.y, o.lo.y, o.hi.y);
+        let z = d(self.lo.z, self.hi.z, o.lo.z, o.hi.z);
+        x.add(y).add(z).sqrt().lo()
     }
 
     /// The longest side.
@@ -530,6 +582,9 @@ impl Aabb3 {
 
     /// The eight octants, in corner order.
     pub fn octants(&self) -> [Aabb3; 8] {
+        if self.is_empty() {
+            return [Aabb3::EMPTY; 8];
+        }
         let c = self.center();
         self.corners().map(|k| Aabb3 { lo: k.min(c), hi: k.max(c) })
     }

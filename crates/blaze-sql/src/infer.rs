@@ -107,7 +107,7 @@ pub enum TypeErrorKind<'s> {
     TooDeep { limit: u32 },
     /// A table the schema does not have.
     NoSuchTable { table: &'s str },
-    /// Two tables of one `from` under one name.
+    /// Two tables of the schema or one `from` under one name.
     TableTwice { name: &'s str },
     /// `t.c` or `t.*` with no `t` in scope.
     NotInScope { table: &'s str },
@@ -166,7 +166,7 @@ pub enum TypeErrorKind<'s> {
     Unnamed { what: What<'s> },
     /// Two result columns of one name, without regard to ASCII case.
     DuplicateResultName { name: &'s str },
-    /// A column listed twice in an `insert` or set twice in an `update`.
+    /// A column given twice in the schema, an `insert` or an `update`.
     ColumnTwice { column: &'s str },
     /// An `insert` leaving out a column that is not nullable and is not the table's integer key.
     MissingColumn { table: &'s str, column: &'s str },
@@ -356,10 +356,7 @@ impl fmt::Display for TypeErrorKind<'_> {
                 write!(f, "the expression nests deeper than {limit} levels, the most the checker types")
             }
             K::NoSuchTable { table } => write!(f, "the schema has no table `{table}`"),
-            K::TableTwice { name } => write!(
-                f,
-                "`{name}` names two tables of this `from`; give one an alias with `as`"
-            ),
+            K::TableTwice { name } => write!(f, "`{name}` names two tables"),
             K::NotInScope { table } => {
                 write!(f, "`{table}` is not a table or an alias of this statement's `from`")
             }
@@ -772,28 +769,27 @@ impl Unquoted<'_> {
     }
 }
 
-/// The table of `schema` that `name` names.
+/// The unique column of `table` that `name` names. Only absence permits searching another table.
 #[blaze::noalloc]
 #[blaze::nonblocking]
-pub(crate) fn table_of<'s>(schema: &Schema<'s>, name: &Name<'_>) -> Option<&'s Table<'s>> {
-    schema.tables.iter().copied().find(|table| names_schema(name, table.name))
-}
-
-/// The column of `table` that `name` names.
-#[blaze::noalloc]
-#[blaze::nonblocking]
-pub(crate) fn column_of<'s>(table: &'s Table<'s>, name: &Name<'_>) -> Option<&'s Column<'s>> {
-    table.columns.iter().find(|column| names_schema(name, column.name))
+pub(crate) fn column_of<'s>(
+    table: &'s Table<'s>,
+    name: &Name<'s>,
+) -> Result<Option<&'s Column<'s>>, TypeError<'s>> {
+    let mut hits = table.columns.iter().filter(|column| names_schema(name, column.name));
+    let first = hits.next();
+    if hits.next().is_some() {
+        return err(TypeErrorKind::ColumnTwice { column: name.text }, name.span);
+    }
+    Ok(first)
 }
 
 /// The one primary key column of `table` when it is an Integer: the engine assigns it, so an
 /// `insert` may leave it out.
 fn integer_key<'s>(table: &'s Table<'s>) -> Option<&'s Column<'s>> {
     let mut keys = table.columns.iter().filter(|column| column.primary_key);
-    match (keys.next(), keys.next()) {
-        (Some(key), None) if key.storage == Storage::Integer => Some(key),
-        _ => None,
-    }
+    let key = keys.next()?;
+    (key.storage == Storage::Integer && keys.next().is_none()).then_some(key)
 }
 
 /// The type of `column` read through `entry`: nullable if the column is, or if the entry is
@@ -886,9 +882,10 @@ fn what<'s, X: Allocator>(e: &Expr<'s, X>) -> What<'s> {
     // A chain without links (which the parser never makes) is its first operand; peeled in a
     // loop, not a recursion.
     let mut e = e;
-    while let ExprKind::Chain { first, rest } = &e.kind
-        && rest.is_empty()
-    {
+    while let ExprKind::Chain { first, rest } = &e.kind {
+        if !rest.is_empty() {
+            break;
+        }
         e = first;
     }
     match &e.kind {
@@ -1089,10 +1086,15 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub(crate) fn table(&self, name: &Name<'s>) -> Result<&'s Table<'s>, TypeError<'s>> {
-        match table_of(&self.schema, name) {
-            Some(table) => Ok(table),
-            None => err(TypeErrorKind::NoSuchTable { table: name.text }, name.span),
+        let mut hits =
+            self.schema.tables.iter().copied().filter(|table| names_schema(name, table.name));
+        let Some(table) = hits.next() else {
+            return err(TypeErrorKind::NoSuchTable { table: name.text }, name.span);
+        };
+        if hits.next().is_some() {
+            return err(TypeErrorKind::TableTwice { name: name.text }, name.span);
         }
+        Ok(table)
     }
 
     fn push_entry(&mut self, entry: Entry<'s>) -> Result<(), TypeError<'s>> {
@@ -1182,7 +1184,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
                 let Some(entry) = self.scope.get(index) else {
                     return err(TypeErrorKind::NotInScope { table: table.text }, table.span);
                 };
-                match column_of(entry.table, column) {
+                match column_of(entry.table, column)? {
                     Some(found) => {
                         Ok(Resolved { entry: index, column: found, ty: column_ty(found, entry) })
                     }
@@ -1195,7 +1197,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
             None => {
                 let mut found: Option<(Resolved<'s>, &'s str)> = None;
                 for (index, entry) in self.scope.iter().enumerate() {
-                    let Some(hit) = column_of(entry.table, column) else { continue };
+                    let Some(hit) = column_of(entry.table, column)? else { continue };
                     if let Some((_, first)) = found {
                         return err(
                             TypeErrorKind::AmbiguousColumn {
@@ -1380,9 +1382,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
             ExprKind::Column { table, column } => self.resolve(table.as_ref(), column)?.ty,
             ExprKind::Unary { op: UnaryOp::Neg, operand } => {
                 // `-9223372036854775808` is the one literal above `i64::MAX` that is an integer.
-                if let ExprKind::Integer(magnitude) = operand.kind
-                    && magnitude == i64::MIN.unsigned_abs()
-                {
+                if matches!(operand.kind, ExprKind::Integer(n) if n == i64::MIN.unsigned_abs()) {
                     plain(Storage::Integer)
                 } else {
                     let place = Place::Operand("-");
@@ -1616,7 +1616,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
 
     /// `operand` compared with each of `others` (`=`, `in (..)`, `between`, a `case`'s `when`s):
     /// one storage, and two Rust types that are not plain must be one. A parameter takes the
-    /// storage and Rust type of the first typed operand, non-null (nullable for `is`). Gives
+    /// shared non-plain type when present, otherwise the plain type, nullable only for `is`. Gives
     /// whether the comparison is nullable.
     fn compare<'e, X: Allocator + 'e, I>(
         &mut self,
@@ -1640,7 +1640,13 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
                     nullable |= ty.nullable;
                     match anchor {
                         None => anchor = Some(ty),
-                        Some(first) => Self::comparable(first, ty, place, at)?,
+                        Some(first) => {
+                            Self::comparable(first, ty, place, at)?;
+                            // A leading literal must not hide conflicting newtypes later on.
+                            if is_plain(&first) {
+                                anchor = Some(ty);
+                            }
+                        }
                     }
                 }
                 Shape::Null => nullable = true,
@@ -1707,20 +1713,19 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         for item in items.clone() {
             match self.synth(item)? {
                 Shape::Typed(ty) => {
-                    if let Some(first) = anchor
-                        && (first.storage != ty.storage || first.rust != ty.rust)
-                    {
-                        return err(
-                            TypeErrorKind::BranchTypes {
-                                place,
-                                first: TyName::of(first, Form::Scalar),
-                                other: TyName::of(ty, Form::Scalar),
-                            },
-                            item.span,
-                        );
-                    }
-                    if anchor.is_none() {
-                        anchor = Some(ty);
+                    match anchor {
+                        None => anchor = Some(ty),
+                        Some(first) if first.storage != ty.storage || first.rust != ty.rust => {
+                            return err(
+                                TypeErrorKind::BranchTypes {
+                                    place,
+                                    first: TyName::of(first, Form::Scalar),
+                                    other: TyName::of(ty, Form::Scalar),
+                                },
+                                item.span,
+                            );
+                        }
+                        Some(_) => {}
                     }
                     any_nullable |= ty.nullable;
                     all_nullable &= ty.nullable;
@@ -2080,9 +2085,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         }
 
         let grouped = !select.group_by.is_empty() || self.saw_aggregate;
-        if let Some(having) = &select.having
-            && !grouped
-        {
+        if let Some(having) = select.having.as_ref().filter(|_| !grouped) {
             return err(TypeErrorKind::HavingWithoutGroup, having.span);
         }
         if grouped {
@@ -2262,20 +2265,16 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         Ok(columns.iter().any(|column| match column {
             ResultColumn::Expr { expr, .. } => {
                 same_expr(expr, e)
-                    || match (&expr.kind, resolved) {
-                        (ExprKind::Column { table, column }, Some(want)) => {
-                            self.resolve(table.as_ref(), column).is_ok_and(|got| {
-                                got.entry == want.entry && core::ptr::eq(got.column, want.column)
-                            })
-                        }
-                        _ => false,
-                    }
+                    || resolved.is_some_and(|want| {
+                        let ExprKind::Column { table, column } = &expr.kind else { return false };
+                        self.resolve(table.as_ref(), column).is_ok_and(|got| {
+                            got.entry == want.entry && core::ptr::eq(got.column, want.column)
+                        })
+                    })
             }
             ResultColumn::Star { .. } => resolved.is_some(),
-            ResultColumn::TableStar { table } => match (self.find_entry(table), resolved) {
-                (Ok(index), Some(want)) => index == want.entry,
-                _ => false,
-            },
+            ResultColumn::TableStar { table } => resolved
+                .is_some_and(|want| self.find_entry(table).is_ok_and(|index| index == want.entry)),
         }))
     }
 
@@ -2289,7 +2288,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         let mut listed: Vec<&'s Column<'s>, A> =
             Vec::with_capacity_in(insert.columns.len(), self.alloc);
         for name in insert.columns.iter() {
-            let Some(column) = column_of(table, name) else {
+            let Some(column) = column_of(table, name)? else {
                 return err(
                     TypeErrorKind::NoSuchColumn { table: insert.table.text, column: name.text },
                     name.span,
@@ -2318,7 +2317,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
                     (Some(first), Some(last)) => {
                         Span { start: first.span.start, end: last.span.end }
                     }
-                    _ => insert.table.span,
+                    (None, _) | (Some(_), None) => insert.table.span,
                 };
                 return err(
                     TypeErrorKind::RowWidth {
@@ -2348,7 +2347,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         let mut set: Vec<&'s Column<'s>, A> = Vec::with_capacity_in(update.sets.len(), self.alloc);
         let place = Place::Clause(keyword::SET);
         for assignment in update.sets.iter() {
-            let Some(column) = column_of(table, &assignment.column) else {
+            let Some(column) = column_of(table, &assignment.column)? else {
                 return err(
                     TypeErrorKind::NoSuchColumn {
                         table: update.table.text,

@@ -20,6 +20,50 @@ fn close(a: f64, b: f64, tol: f64) -> bool {
     blaze_math::abs(a - b) <= tol * scale
 }
 
+#[test]
+fn zero_numerators_preserve_ieee_division() {
+    let mut g = ExprGraph::new_in(heap());
+    let (_, x) = g.var("x");
+    let z = g.lit(0.0);
+    let indeterminate = g.div(z, z);
+    assert!(g.eval(indeterminate, &[]).unwrap().is_nan());
+    assert_eq!(indeterminate, g.lit(f64::from_bits(0xfff8_0000_0000_1234)));
+    let quotient = g.div(z, x);
+    let opts = SimplifyOpts { mode: RewriteMode::IeeeExact, ..SimplifyOpts::default() };
+    let (out, _) = simplify_with(&mut g, quotient, opts).unwrap();
+    assert!(g.eval(out, &[0.0]).unwrap().is_nan());
+    assert_eq!(g.eval(out, &[-1.0]).unwrap().to_bits(), (-0.0_f64).to_bits());
+
+    let nz = g.lit(-0.0);
+    let one = g.lit(1.0);
+    let minus_one = g.lit(-1.0);
+    let reciprocal = g.div(one, nz);
+    assert_eq!(g.eval(reciprocal, &[]).unwrap(), f64::NEG_INFINITY);
+    assert_eq!(g.div(z, minus_one), nz);
+    let difference = g.sub(x, nz);
+    assert_eq!(g.eval(difference, &[-0.0]).unwrap().to_bits(), 0);
+    let signed = g.select(x, nz, z);
+    let (out, _) = simplify_with(&mut g, signed, opts).unwrap();
+    assert_eq!(g.eval(out, &[1.0]).unwrap().to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(g.eval(out, &[-1.0]).unwrap().to_bits(), 0);
+
+    let mut cg = ConstGraph::<16>::new();
+    let z = cg.lit(0.0);
+    let nz = cg.lit(-0.0);
+    let one = cg.lit(1.0);
+    let minus_one = cg.lit(-1.0);
+    let reciprocal = cg.div(one, nz);
+    assert_eq!(cg.eval_const(reciprocal, &[]), f64::NEG_INFINITY);
+    assert_eq!(cg.div(z, minus_one), nz);
+}
+
+#[test]
+fn rational_reduction_precedes_sign_conversion() {
+    assert_eq!(Rat::new(i128::MIN, 1).unwrap().num(), i128::MIN);
+    assert_eq!(Rat::new(i128::MIN, -2).unwrap().num(), 1_i128 << 126);
+    assert!(Rat::new(i128::MIN, -1).is_err());
+}
+
 /// True compile-time symbolic differentiation + compile-time evaluation in `const`!
 const COMPTIME_DERIV: (ConstGraph<64>, ConstExpr) = {
     let mut g = ConstGraph::new();
@@ -53,6 +97,32 @@ fn comptime_const_symbolic_diff_evaluates_at_compile_time() {
     let expected = 2.0 * x * blaze_math::cos(x * x);
     let actual = SIN_DERIV.0.eval(SIN_DERIV.1, &[x]);
     assert!(close(actual, expected, 1e-12), "actual={actual}, expected={expected}");
+}
+
+#[test]
+fn inactive_derivatives_skip_undefined_factors() {
+    const DERIV: f64 = {
+        let mut g = ConstGraph::<16>::new();
+        let x = g.var(0);
+        let y = g.var(1);
+        let sine = g.sin(y);
+        let sum = g.add(x, sine);
+        let dx = g.diff(sum, 0);
+        g.eval_const(dx, &[1.0, 0.0])
+    };
+    assert_eq!(DERIV, 1.0);
+
+    let s = SymScope::new_in(heap());
+    let (vx, x) = s.var("x");
+    let (vy, y) = s.var("y");
+    let f = x.pow(y.sin() + s.lit(2.0)).id();
+    let dir = [s.lit(1.0).id(), s.lit(0.0).id()];
+    let mut g = s.into_graph();
+    let dx = diff(&mut g, f, vx).unwrap();
+    let tangent = jvp(&mut g, f, &[vx, vy], &dir).unwrap();
+    for derivative in [dx, tangent] {
+        assert_eq!(g.eval(derivative, &[-2.0, 0.0]).unwrap(), -4.0);
+    }
 }
 
 #[test]
@@ -233,6 +303,32 @@ fn egraph_simplifies_trig_log_and_factoring_identities() {
     assert!(fac_after < fac_before, "expected factoring to lower cost: {fac_before} -> {fac_after}");
     let env = [0.0, 2.5, 3.0, 4.0];
     assert!(close(g.eval(fac_id, &env).unwrap(), g.eval(fac_s, &env).unwrap(), 1e-12));
+}
+
+#[test]
+fn solver_accepts_small_coefficients_and_rejects_lost_roots() {
+    let mut g = ExprGraph::new_in(heap());
+    let (vx, x) = g.var("x");
+    let square = g.mul(x, x);
+    let lhs = g.add(square, x);
+    let rhs = g.lit(1e-8);
+    let Solution::Two(a, b) = solve_for(&mut g, lhs, rhs, vx).unwrap() else {
+        panic!("expected two roots for x² + x = 1e-8");
+    };
+    assert_ne!(a, b);
+    for root in [a, b] {
+        let value = g.eval(root, &[]).unwrap();
+        assert!(close(g.eval(lhs, &[value]).unwrap(), 1e-8, 1e-15));
+    }
+
+    let half = g.lit(0.5);
+    let power = g.pow(x, half);
+    let tiny = g.lit(1e-200);
+    assert_eq!(solve_for(&mut g, power, tiny, vx).unwrap(), Solution::Unsupported);
+    let large = g.lit(1e20);
+    let sum = g.add(x, large);
+    let one = g.lit(1.0);
+    assert_eq!(solve_for(&mut g, sum, one, vx).unwrap(), Solution::Unsupported);
 }
 
 #[test]

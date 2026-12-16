@@ -134,7 +134,7 @@ pub enum SyntaxErrorKind<'s> {
     SecondStatement(&'s str),
     /// A second comparison on a comparison, such as the second `=` of `a = b = c`.
     ChainedComparison(&'s str),
-    /// An expression deeper than [`MAX_DEPTH`].
+    /// An expression or a tree of analytic joins and set operations deeper than [`MAX_DEPTH`].
     NestedTooDeeply,
     /// `in ()`.
     EmptyInList,
@@ -340,7 +340,7 @@ pub fn parse<'s, A: Allocator + Copy>(
     }
     let mut lex = Lexer::new(text);
     let tok = lex.next_token()?;
-    let mut parser = Parser { text, lex, tok, alloc, depth: 0 };
+    let mut parser = Parser { text, lex, tok, alloc, depth: 0, boxed_depth: 0 };
     let statement = parser.statement()?;
     parser.end()?;
     Ok(statement)
@@ -404,8 +404,10 @@ struct Parser<'s, A: Allocator + Copy> {
     /// The current token, not yet taken.
     tok: Token<'s>,
     alloc: A,
-    /// Calls of [`Parser::expr_at`] now open: the parser's only recursion.
+    /// Calls of `expr_at` and `query` now open.
     depth: u32,
+    /// Longest path of joins and set operations in the current analytic subtree.
+    boxed_depth: u32,
 }
 
 impl<'s, A: Allocator + Copy> Parser<'s, A> {

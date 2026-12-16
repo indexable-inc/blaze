@@ -71,9 +71,10 @@ pub enum CostModel {
 impl ENode {
     #[inline]
     fn as_const(self) -> Option<f64> {
-        match self {
-            Self::Const(b) => Some(f64::from_bits(b)),
-            _ => None,
+        if let Self::Const(b) = self {
+            Some(f64::from_bits(b))
+        } else {
+            None
         }
     }
 
@@ -222,7 +223,7 @@ impl<A: Allocator + Copy> EGraph<A> {
 
     fn canonicalize(&self, node: ENode) -> ENode {
         match node {
-            ENode::Const(b) => ENode::Const(b),
+            ENode::Const(b) => ENode::Const(canonical_f64_bits(f64::from_bits(b))),
             ENode::Var(v) => ENode::Var(v),
             ENode::Neg(a) => ENode::Neg(self.find(a)),
             ENode::Add(a, b) => ENode::Add(self.find(a), self.find(b)),
@@ -281,9 +282,7 @@ impl<A: Allocator + Copy> EGraph<A> {
             *slot = keep.0;
         }
         let merge_const = self.const_val.get(merge_idx).copied().flatten();
-        if let Some(keep_c) = self.const_val.get_mut(keep_idx)
-            && keep_c.is_none()
-        {
+        if let Some(keep_c) = self.const_val.get_mut(keep_idx).filter(|slot| slot.is_none()) {
             *keep_c = merge_const;
         }
         let moved_len = self.class_len(merge);
@@ -291,9 +290,7 @@ impl<A: Allocator + Copy> EGraph<A> {
             let Some(n) = self.class_node(merge, i) else {
                 break;
             };
-            if let Some(keep_list) = self.classes.get_mut(keep_idx)
-                && !keep_list.iter().any(|&e| e == n)
-            {
+            if let Some(keep_list) = self.classes.get_mut(keep_idx).filter(|list| !list.contains(&n)) {
                 keep_list.push(n);
             }
         }
@@ -353,7 +350,7 @@ impl<A: Allocator + Copy> EGraph<A> {
     }
 
     fn is_const(&self, id: EClassId, val: f64) -> bool {
-        self.const_of(id) == Some(val)
+        self.const_of(id).map(canonical_f64_bits) == Some(canonical_f64_bits(val))
     }
 
     fn const_of(&self, id: EClassId) -> Option<f64> {
@@ -443,9 +440,28 @@ impl<A: Allocator + Copy> EGraph<A> {
                                 let Some(an) = self.class_node(ra, ai) else {
                                     break;
                                 };
-                                if fuse_fma
-                                    && let ENode::Mul(x, y) = an
-                                {
+                                let fma_mul = match an {
+                                    ENode::Mul(x, y) if fuse_fma => Some((x, y)),
+                                    ENode::Const(_)
+                                    | ENode::Var(_)
+                                    | ENode::Neg(_)
+                                    | ENode::Sin(_)
+                                    | ENode::Cos(_)
+                                    | ENode::Tan(_)
+                                    | ENode::Exp(_)
+                                    | ENode::Ln(_)
+                                    | ENode::Sqrt(_)
+                                    | ENode::Tanh(_)
+                                    | ENode::Abs(_)
+                                    | ENode::Add(..)
+                                    | ENode::Sub(..)
+                                    | ENode::Mul(..)
+                                    | ENode::Div(..)
+                                    | ENode::Pow(..)
+                                    | ENode::Select(..)
+                                    | ENode::Fma(..) => None,
+                                };
+                                if let Some((x, y)) = fma_mul {
                                     let f = self.add(ENode::Fma(x, y, b));
                                     pending_unions.push((me, f));
                                 }
@@ -453,31 +469,27 @@ impl<A: Allocator + Copy> EGraph<A> {
                                     let Some(bn) = self.class_node(rb, bi) else {
                                         break;
                                     };
-                                    match (an, bn) {
-                                        (ENode::Mul(k1, x), ENode::Mul(k2, y))
-                                            if self.find(k1) == self.find(k2) =>
-                                        {
+                                    if let (ENode::Mul(k1, x), ENode::Mul(k2, y)) = (an, bn) {
+                                        if self.find(k1) == self.find(k2) {
                                             let sum = self.add(ENode::Add(x, y));
                                             let fac = self.add(ENode::Mul(k1, sum));
                                             pending_unions.push((me, fac));
                                         }
-                                        (ENode::Pow(p1, e1), ENode::Pow(p2, e2))
-                                            if self.is_const(e1, 2.0) && self.is_const(e2, 2.0) =>
-                                        {
-                                            if self.is_sin_cos_pair(p1, p2) {
-                                                let one = self.add_const(1.0);
-                                                pending_unions.push((me, one));
-                                            }
-                                        }
-                                        (ENode::Mul(s1, s2), ENode::Mul(c1, c2))
-                                            if self.find(s1) == self.find(s2)
-                                                && self.find(c1) == self.find(c2)
-                                                && self.is_sin_cos_pair(s1, c1) =>
+                                        if self.find(k1) == self.find(x)
+                                            && self.find(k2) == self.find(y)
+                                            && self.is_sin_cos_pair(k1, k2)
                                         {
                                             let one = self.add_const(1.0);
                                             pending_unions.push((me, one));
                                         }
-                                        _ => {}
+                                    } else if let (ENode::Pow(p1, e1), ENode::Pow(p2, e2)) = (an, bn) {
+                                        let is_pythag = self.is_const(e1, 2.0)
+                                            && self.is_const(e2, 2.0)
+                                            && self.is_sin_cos_pair(p1, p2);
+                                        if is_pythag {
+                                            let one = self.add_const(1.0);
+                                            pending_unions.push((me, one));
+                                        }
                                     }
                                 }
                             }
@@ -735,13 +747,32 @@ impl<A: Allocator + Copy> EGraph<A> {
         let r2 = self.find(p2);
         for &n1 in self.class_nodes(r1).iter() {
             for &n2 in self.class_nodes(r2).iter() {
-                match (n1, n2) {
-                    (ENode::Sin(u), ENode::Cos(v)) | (ENode::Cos(u), ENode::Sin(v))
-                        if self.find(u) == self.find(v) =>
-                    {
-                        return true;
-                    }
-                    _ => {}
+                let pair = match (n1, n2) {
+                    (ENode::Sin(u), ENode::Cos(v)) | (ENode::Cos(u), ENode::Sin(v)) => Some((u, v)),
+                    (
+                        ENode::Const(_)
+                        | ENode::Var(_)
+                        | ENode::Neg(_)
+                        | ENode::Sin(_)
+                        | ENode::Cos(_)
+                        | ENode::Tan(_)
+                        | ENode::Exp(_)
+                        | ENode::Ln(_)
+                        | ENode::Sqrt(_)
+                        | ENode::Tanh(_)
+                        | ENode::Abs(_)
+                        | ENode::Add(..)
+                        | ENode::Sub(..)
+                        | ENode::Mul(..)
+                        | ENode::Div(..)
+                        | ENode::Pow(..)
+                        | ENode::Select(..)
+                        | ENode::Fma(..),
+                        _,
+                    ) => None,
+                };
+                if pair.is_some_and(|(u, v)| self.find(u) == self.find(v)) {
+                    return true;
                 }
             }
         }
@@ -808,9 +839,9 @@ impl<A: Allocator + Copy> EGraph<A> {
         (costs, best)
     }
 
-    fn extract_into(&self, root: EClassId, best: &[Option<ENode>], g: &mut ExprGraph<A>) -> ExprId {
+    fn extract_into(&self, root: EClassId, best: &[Option<ENode>], g: &mut ExprGraph<A>) -> Option<ExprId> {
         enum Frame {
-            Enter(EClassId, usize),
+            Enter(EClassId),
             Build { idx: usize, node: ENode },
         }
 
@@ -821,30 +852,20 @@ impl<A: Allocator + Copy> EGraph<A> {
         }
         let mut frames: OwnVec<Frame, A> = OwnVec::new_in(self.alloc);
         let mut vals: OwnVec<ExprId, A> = OwnVec::new_in(self.alloc);
-        frames.push(Frame::Enter(root, 0));
+        frames.push(Frame::Enter(root));
 
         while let Some(frame) = frames.pop() {
             match frame {
-                Frame::Enter(id, depth) => {
+                Frame::Enter(id) => {
                     let r = self.find(id);
                     let idx = u32_to_usize(r.0);
                     if let Some(hit) = memo.get(idx).copied().flatten() {
                         vals.push(hit);
                         continue;
                     }
-                    if depth > 128 {
-                        vals.push(g.lit(0.0));
-                        continue;
-                    }
-                    let Some(node) = best
-                        .get(idx)
-                        .copied()
-                        .flatten()
-                        .or_else(|| self.class_node(r, 0))
-                    else {
-                        vals.push(g.lit(0.0));
-                        continue;
-                    };
+                    // Positive node costs strictly decrease along every selected edge.
+                    // An unpriced class (e.g. saturated tree cost) has no proven acyclic choice.
+                    let node = best.get(idx).copied().flatten()?;
                     match node {
                         ENode::Const(b) => {
                             let eid = g.intern(Op::Const(b));
@@ -870,7 +891,7 @@ impl<A: Allocator + Copy> EGraph<A> {
                         | ENode::Tanh(a)
                         | ENode::Abs(a) => {
                             frames.push(Frame::Build { idx, node });
-                            frames.push(Frame::Enter(a, depth + 1));
+                            frames.push(Frame::Enter(a));
                         }
                         ENode::Add(a, b)
                         | ENode::Sub(a, b)
@@ -878,14 +899,14 @@ impl<A: Allocator + Copy> EGraph<A> {
                         | ENode::Div(a, b)
                         | ENode::Pow(a, b) => {
                             frames.push(Frame::Build { idx, node });
-                            frames.push(Frame::Enter(b, depth + 1));
-                            frames.push(Frame::Enter(a, depth + 1));
+                            frames.push(Frame::Enter(b));
+                            frames.push(Frame::Enter(a));
                         }
                         ENode::Select(a, b, c) | ENode::Fma(a, b, c) => {
                             frames.push(Frame::Build { idx, node });
-                            frames.push(Frame::Enter(c, depth + 1));
-                            frames.push(Frame::Enter(b, depth + 1));
-                            frames.push(Frame::Enter(a, depth + 1));
+                            frames.push(Frame::Enter(c));
+                            frames.push(Frame::Enter(b));
+                            frames.push(Frame::Enter(a));
                         }
                     }
                 }
@@ -894,76 +915,76 @@ impl<A: Allocator + Copy> EGraph<A> {
                         ENode::Const(b) => g.intern(Op::Const(b)),
                         ENode::Var(v) => g.intern(Op::Var(v)),
                         ENode::Neg(_) => {
-                            let ea = vals.pop().unwrap_or_else(|| g.lit(0.0));
+                            let ea = vals.pop()?;
                             g.neg(ea)
                         }
                         ENode::Add(_, _) => {
-                            let eb = vals.pop().unwrap_or_else(|| g.lit(0.0));
-                            let ea = vals.pop().unwrap_or_else(|| g.lit(0.0));
+                            let eb = vals.pop()?;
+                            let ea = vals.pop()?;
                             g.add(ea, eb)
                         }
                         ENode::Sub(_, _) => {
-                            let eb = vals.pop().unwrap_or_else(|| g.lit(0.0));
-                            let ea = vals.pop().unwrap_or_else(|| g.lit(0.0));
+                            let eb = vals.pop()?;
+                            let ea = vals.pop()?;
                             g.sub(ea, eb)
                         }
                         ENode::Mul(_, _) => {
-                            let eb = vals.pop().unwrap_or_else(|| g.lit(0.0));
-                            let ea = vals.pop().unwrap_or_else(|| g.lit(0.0));
+                            let eb = vals.pop()?;
+                            let ea = vals.pop()?;
                             g.mul(ea, eb)
                         }
                         ENode::Div(_, _) => {
-                            let eb = vals.pop().unwrap_or_else(|| g.lit(0.0));
-                            let ea = vals.pop().unwrap_or_else(|| g.lit(0.0));
+                            let eb = vals.pop()?;
+                            let ea = vals.pop()?;
                             g.div(ea, eb)
                         }
                         ENode::Pow(_, _) => {
-                            let eb = vals.pop().unwrap_or_else(|| g.lit(0.0));
-                            let ea = vals.pop().unwrap_or_else(|| g.lit(0.0));
+                            let eb = vals.pop()?;
+                            let ea = vals.pop()?;
                             g.pow(ea, eb)
                         }
                         ENode::Sin(_) => {
-                            let ea = vals.pop().unwrap_or_else(|| g.lit(0.0));
+                            let ea = vals.pop()?;
                             g.sin(ea)
                         }
                         ENode::Cos(_) => {
-                            let ea = vals.pop().unwrap_or_else(|| g.lit(0.0));
+                            let ea = vals.pop()?;
                             g.cos(ea)
                         }
                         ENode::Tan(_) => {
-                            let ea = vals.pop().unwrap_or_else(|| g.lit(0.0));
+                            let ea = vals.pop()?;
                             g.tan(ea)
                         }
                         ENode::Exp(_) => {
-                            let ea = vals.pop().unwrap_or_else(|| g.lit(0.0));
+                            let ea = vals.pop()?;
                             g.exp(ea)
                         }
                         ENode::Ln(_) => {
-                            let ea = vals.pop().unwrap_or_else(|| g.lit(0.0));
+                            let ea = vals.pop()?;
                             g.ln(ea)
                         }
                         ENode::Sqrt(_) => {
-                            let ea = vals.pop().unwrap_or_else(|| g.lit(0.0));
+                            let ea = vals.pop()?;
                             g.sqrt(ea)
                         }
                         ENode::Tanh(_) => {
-                            let ea = vals.pop().unwrap_or_else(|| g.lit(0.0));
+                            let ea = vals.pop()?;
                             g.tanh(ea)
                         }
                         ENode::Abs(_) => {
-                            let ea = vals.pop().unwrap_or_else(|| g.lit(0.0));
+                            let ea = vals.pop()?;
                             g.abs(ea)
                         }
                         ENode::Select(_, _, _) => {
-                            let ee = vals.pop().unwrap_or_else(|| g.lit(0.0));
-                            let et = vals.pop().unwrap_or_else(|| g.lit(0.0));
-                            let ec = vals.pop().unwrap_or_else(|| g.lit(0.0));
+                            let ee = vals.pop()?;
+                            let et = vals.pop()?;
+                            let ec = vals.pop()?;
                             g.select(ec, et, ee)
                         }
                         ENode::Fma(_, _, _) => {
-                            let ec = vals.pop().unwrap_or_else(|| g.lit(0.0));
-                            let eb = vals.pop().unwrap_or_else(|| g.lit(0.0));
-                            let ea = vals.pop().unwrap_or_else(|| g.lit(0.0));
+                            let ec = vals.pop()?;
+                            let eb = vals.pop()?;
+                            let ea = vals.pop()?;
                             g.fma(ea, eb, ec)
                         }
                     };
@@ -974,7 +995,7 @@ impl<A: Allocator + Copy> EGraph<A> {
                 }
             }
         }
-        vals.pop().unwrap_or_else(|| g.lit(0.0))
+        vals.pop()
     }
 }
 
@@ -1222,6 +1243,18 @@ pub enum PatNode {
 }
 
 impl PatNode {
+    /// Every traversal step must decrease the pattern index, even on cyclic e-classes.
+    pub(crate) fn is_postorder(pat: &[Self]) -> bool {
+        pat.iter().enumerate().all(|(idx, &node)| match node {
+            Self::Var(_) | Self::Const(_) => true,
+            Self::Neg(a) | Self::Sin(a) | Self::Cos(a) | Self::Tan(a) | Self::Exp(a)
+            | Self::Ln(a) | Self::Sqrt(a) | Self::Tanh(a) | Self::Abs(a) => a < idx,
+            Self::Add(a, b) | Self::Sub(a, b) | Self::Mul(a, b) | Self::Div(a, b)
+            | Self::Pow(a, b) => a < idx && b < idx,
+            Self::Fma(a, b, c) => a < idx && b < idx && c < idx,
+        })
+    }
+
     #[inline]
     pub const fn lit(v: f64) -> Self {
         Self::Const(canonical_f64_bits(v))
@@ -1301,14 +1334,17 @@ impl<A: Allocator + Copy> EGraph<A> {
                     }
                 }
                 PatNode::Const(bits) => {
-                    let want = f64::from_bits(bits);
-                    if self.const_of(cid) == Some(want) {
+                    if self.const_of(cid).map(canonical_f64_bits) == Some(bits) {
                         work.push((cur_subst, rem));
                     } else {
                         goal_pool.truncate(base);
                     }
                 }
-                node_pat => {
+                PatNode::Neg(_) | PatNode::Sin(_) | PatNode::Cos(_) | PatNode::Tan(_)
+                | PatNode::Exp(_) | PatNode::Ln(_) | PatNode::Sqrt(_) | PatNode::Tanh(_)
+                | PatNode::Abs(_) | PatNode::Add(..) | PatNode::Sub(..) | PatNode::Mul(..)
+                | PatNode::Div(..) | PatNode::Pow(..) | PatNode::Fma(..) => {
+                    let node_pat = pnode;
                     scratch.clear();
                     for j in 0..rem {
                         if let Some(&g) = goal_pool.get(base + j) {
@@ -1317,8 +1353,7 @@ impl<A: Allocator + Copy> EGraph<A> {
                     }
                     goal_pool.truncate(base);
                     for &enode in self.class_nodes(cid).iter().rev() {
-                        match (node_pat, enode) {
-                            (PatNode::Neg(pa), ENode::Neg(ea))
+                        if let (PatNode::Neg(pa), ENode::Neg(ea))
                             | (PatNode::Sin(pa), ENode::Sin(ea))
                             | (PatNode::Cos(pa), ENode::Cos(ea))
                             | (PatNode::Tan(pa), ENode::Tan(ea))
@@ -1326,35 +1361,31 @@ impl<A: Allocator + Copy> EGraph<A> {
                             | (PatNode::Ln(pa), ENode::Ln(ea))
                             | (PatNode::Sqrt(pa), ENode::Sqrt(ea))
                             | (PatNode::Tanh(pa), ENode::Tanh(ea))
-                            | (PatNode::Abs(pa), ENode::Abs(ea)) => {
-                                for &g in scratch.iter() {
-                                    goal_pool.push(g);
-                                }
-                                goal_pool.push((pa, ea));
-                                work.push((cur_subst, rem + 1));
+                            | (PatNode::Abs(pa), ENode::Abs(ea)) = (node_pat, enode) {
+                            for &g in scratch.iter() {
+                                goal_pool.push(g);
                             }
-                            (PatNode::Add(pa, pb), ENode::Add(ea, eb))
+                            goal_pool.push((pa, ea));
+                            work.push((cur_subst, rem + 1));
+                        } else if let (PatNode::Add(pa, pb), ENode::Add(ea, eb))
                             | (PatNode::Sub(pa, pb), ENode::Sub(ea, eb))
                             | (PatNode::Mul(pa, pb), ENode::Mul(ea, eb))
                             | (PatNode::Div(pa, pb), ENode::Div(ea, eb))
-                            | (PatNode::Pow(pa, pb), ENode::Pow(ea, eb)) => {
-                                for &g in scratch.iter() {
-                                    goal_pool.push(g);
-                                }
-                                goal_pool.push((pb, eb));
-                                goal_pool.push((pa, ea));
-                                work.push((cur_subst, rem + 2));
+                            | (PatNode::Pow(pa, pb), ENode::Pow(ea, eb)) = (node_pat, enode) {
+                            for &g in scratch.iter() {
+                                goal_pool.push(g);
                             }
-                            (PatNode::Fma(pa, pb, pc), ENode::Fma(ea, eb, ec)) => {
-                                for &g in scratch.iter() {
-                                    goal_pool.push(g);
-                                }
-                                goal_pool.push((pc, ec));
-                                goal_pool.push((pb, eb));
-                                goal_pool.push((pa, ea));
-                                work.push((cur_subst, rem + 3));
+                            goal_pool.push((pb, eb));
+                            goal_pool.push((pa, ea));
+                            work.push((cur_subst, rem + 2));
+                        } else if let (PatNode::Fma(pa, pb, pc), ENode::Fma(ea, eb, ec)) = (node_pat, enode) {
+                            for &g in scratch.iter() {
+                                goal_pool.push(g);
                             }
-                            _ => {}
+                            goal_pool.push((pc, ec));
+                            goal_pool.push((pb, eb));
+                            goal_pool.push((pa, ea));
+                            work.push((cur_subst, rem + 3));
                         }
                     }
                 }
@@ -1461,7 +1492,9 @@ impl<A: Allocator + Copy> EGraph<A> {
         let mut pending: OwnVec<(EClassId, EClassId), A> = OwnVec::new_in(self.alloc);
         let nclasses = self.classes.len();
         for rule in rules {
-            if rule.lhs.is_empty() || rule.rhs.is_empty() {
+            if rule.lhs.is_empty() || rule.rhs.is_empty()
+                || !PatNode::is_postorder(rule.lhs) || !PatNode::is_postorder(rule.rhs)
+            {
                 continue;
             }
             let lhs_root = rule.lhs.len() - 1;
@@ -1543,8 +1576,29 @@ pub fn simplify_with_rules<A: Allocator + Copy>(
         }
     }
 
-    let (_, best) = eg.compute_best(opts.cost_model);
-    let extracted = eg.extract_into(root_cid, best.as_slice(), g);
+    // A false equality contaminates every parent through congruence. Keep the original DAG
+    // when real-algebra rewrites encounter a known pole, non-finite value or conflicting facts.
+    let invalid = eg.classes.iter().enumerate().any(|(idx, nodes)| {
+        nodes.iter().any(|&node| match node {
+            ENode::Const(bits) => {
+                let v = f64::from_bits(bits);
+                !v.is_finite() || !eg.is_const(EClassId(usize_to_u32(idx)), v)
+            }
+            // Both signed zeros are poles, even though they have distinct keys.
+            ENode::Div(_, b) => eg.const_of(b) == Some(0.0),
+            ENode::Ln(a) => eg.const_of(a).is_some_and(|v| v <= 0.0),
+            ENode::Sqrt(a) => eg.const_of(a).is_some_and(|v| v < 0.0),
+            ENode::Var(_) | ENode::Neg(_) | ENode::Add(..) | ENode::Sub(..) | ENode::Mul(..)
+            | ENode::Pow(..) | ENode::Sin(_) | ENode::Cos(_) | ENode::Tan(_) | ENode::Exp(_)
+            | ENode::Tanh(_) | ENode::Abs(_) | ENode::Select(..) | ENode::Fma(..) => false,
+        })
+    });
+    let extracted = if invalid {
+        root
+    } else {
+        let (_, best) = eg.compute_best(opts.cost_model);
+        eg.extract_into(root_cid, best.as_slice(), g).unwrap_or(root)
+    };
     let cost_after = expr_cost_with(g, extracted, opts.cost_model)?;
     let chosen = if cost_after <= cost_before { extracted } else { root };
     let final_cost = cost_after.min(cost_before);

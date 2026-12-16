@@ -1,6 +1,5 @@
-//! Zero-stored-allocator `RawEnumLayout` (`using alloc: Alloc<'_>`), kept in its own submodule
-//! gated by `#[cfg(not(blaze_stage0_rustc))]` so one-time Stage-0 `rustc` bootstrap never parses
-//! Blaze's `using` clause syntax.
+//! Keep `RawEnumLayout` in a separate module so the Stage-0 compiler can skip Blaze's
+//! `using alloc: Alloc<'_>` syntax.
 
 #![blaze::sans_io]
 
@@ -71,6 +70,18 @@ impl RawEnumLayout {
         if specs.len() > MAX_LAYOUT_VARIANTS {
             return Err(HotReloadRefused::bound_exceeded("enum variants", MAX_LAYOUT_VARIANTS));
         }
+        // A zero-width tag is implicit only for a single variant with tag zero.
+        let (min_tag, max_signed, max_unsigned) = match discriminant_size {
+            0 if specs.len() == 1 => (0, 0, 0),
+            1 => (i64::from(i8::MIN), i64::from(i8::MAX), i64::from(u8::MAX)),
+            2 => (i64::from(i16::MIN), i64::from(i16::MAX), i64::from(u16::MAX)),
+            4 => (i64::from(i32::MIN), i64::from(i32::MAX), i64::from(u32::MAX)),
+            8 | 16 => (i64::MIN, i64::MAX, i64::MAX),
+            _ => return Err(crate::StateError::invalid_phase("invalid raw enum tag width").into()),
+        };
+        if specs.is_empty() {
+            return Err(crate::StateError::invalid_phase("raw enum has no variants").into());
+        }
         let Some(disc_end) = discriminant_offset.checked_add(discriminant_size) else {
             return Err(HotReloadRefused::LayoutSizeOverflow {
                 type_name: TextHead::of(name),
@@ -84,8 +95,49 @@ impl RawEnumLayout {
                 struct_size: size,
             });
         }
-        for v in specs {
+        // A tag that loses high bits can select the wrong payload on reload. Negative tags
+        // require a signed representation for every variant of this enum.
+        let max_tag = if specs.iter().any(|v| v.discriminant < 0) {
+            max_signed
+        } else {
+            max_unsigned
+        };
+        for (i, v) in specs.iter().enumerate() {
+            if !(min_tag..=max_tag).contains(&v.discriminant) {
+                return Err(crate::StateError::invalid_phase("invalid raw enum tag value").into());
+            }
+            for previous in &specs[..i] {
+                if previous.name == v.name {
+                    return Err(HotReloadRefused::DuplicateFieldName {
+                        type_name: TextHead::of(name),
+                        field_name: TextHead::of(v.name),
+                    });
+                }
+                if previous.discriminant == v.discriminant {
+                    return Err(crate::StateError::invalid_phase("duplicate raw enum tag").into());
+                }
+            }
+            if v.payload_offset > size {
+                return Err(HotReloadRefused::FieldOutOfBounds {
+                    type_name: TextHead::of(name),
+                    field_name: TextHead::of(v.name),
+                    end: v.payload_offset,
+                    struct_size: size,
+                });
+            }
             validate_reflected_fields(v.name, size, align, v.fields)?;
+            for field in v.fields {
+                // Reflected offsets are absolute. Validation above proved the sum fits.
+                if field.size > 0 && discriminant_size > 0 && field.offset < disc_end
+                    && discriminant_offset < field.offset + field.size
+                {
+                    return Err(HotReloadRefused::OverlappingFields {
+                        type_name: TextHead::of(v.name),
+                        field_a: TextHead::of("<discriminant>"),
+                        field_b: TextHead::of(field.name),
+                    });
+                }
+            }
         }
         let mut h = Hasher::new(TYPE_LAYOUT_DOMAIN);
         h.part(b"raw_enum")

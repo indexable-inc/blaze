@@ -12,7 +12,7 @@ use blaze_own::Vec as OwnVec;
 
 pub use blaze_math::Interval;
 
-use crate::{AlgebraError, ExprGraph, ExprId, Op, det_tanh, u32_to_usize};
+use crate::{AlgebraError, ExprGraph, ExprId, Op, u32_to_usize};
 
 #[inline]
 fn is_finite(iv: Interval) -> bool {
@@ -93,14 +93,10 @@ fn eval_interval_iter<A: Allocator + Copy>(
                             *slot = Some(iv);
                         }
                     }
-                    Op::Tan(_) => {
-                        if let Some(slot) = memo.get_mut(idx) {
-                            *slot = Some(Interval::ENTIRE);
-                        }
-                    }
                     Op::Neg(a)
                     | Op::Sin(a)
                     | Op::Cos(a)
+                    | Op::Tan(a)
                     | Op::Exp(a)
                     | Op::Ln(a)
                     | Op::Sqrt(a)
@@ -156,7 +152,25 @@ fn eval_interval_iter<A: Allocator + Copy>(
                 if memo.get(idx).copied().flatten().is_some() {
                     continue;
                 }
-                let iv = match g.node(id)? {
+                let op = g.node(id)?;
+                // ENTIRE also represents a possible NaN. Applying e.g. cos to it as a
+                // real interval would lose that possibility and could prove a false branch.
+                let finite = |e| is_finite(get_iv(memo.as_slice(), e));
+                let bounded = match op {
+                    Op::Const(_) | Op::Var(_) | Op::Select(_, _, _) => true,
+                    Op::Neg(a) | Op::Sin(a) | Op::Cos(a) | Op::Tan(a) | Op::Exp(a)
+                    | Op::Ln(a) | Op::Sqrt(a) | Op::Tanh(a) | Op::Abs(a) => finite(a),
+                    Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) | Op::Div(a, b)
+                    | Op::Pow(a, b) => finite(a) && finite(b),
+                    Op::Fma(a, b, c) => finite(a) && finite(b) && finite(c),
+                };
+                if !bounded {
+                    if let Some(slot) = memo.get_mut(idx) {
+                        *slot = Some(Interval::ENTIRE);
+                    }
+                    continue;
+                }
+                let iv = match op {
                     Op::Const(bits) => Interval::point(f64::from_bits(bits)),
                     Op::Var(v) => var_bounds
                         .get(u32_to_usize(v.0))
@@ -170,7 +184,7 @@ fn eval_interval_iter<A: Allocator + Copy>(
                     Op::Pow(a, b) => {
                         let ia = get_iv(memo.as_slice(), a);
                         let ib = get_iv(memo.as_slice(), b);
-                        if ib.lo() == ib.hi() && ib.lo().is_finite() {
+                        if ib.lo() == ib.hi() {
                             let k = ib.lo();
                             if k == 0.0 {
                                 Interval::point(1.0)
@@ -178,7 +192,7 @@ fn eval_interval_iter<A: Allocator + Copy>(
                                 ia
                             } else if k == 2.0 {
                                 ia.square()
-                            } else if k > 0.0 && ia.lo() >= 0.0 {
+                            } else if k > 0.0 && (ia.lo() >= 0.0 || blaze_math::trunc(k) == k) {
                                 ia.pow_const(k)
                             } else {
                                 Interval::ENTIRE
@@ -201,12 +215,17 @@ fn eval_interval_iter<A: Allocator + Copy>(
                     }
                     Op::Tanh(a) => {
                         let ia = get_iv(memo.as_slice(), a);
-                        if is_finite(ia) {
-                            let lo = det_tanh(ia.lo()).next_down().max(-1.0);
-                            let hi = det_tanh(ia.hi()).next_up().min(1.0);
-                            Interval::hull_of(lo, hi)
+                        // Enclose the intermediate rounding in det_tanh. Near zero
+                        // subtraction loses far more than one ulp of the final value.
+                        let one = Interval::point(1.0);
+                        let e = ia.abs().scale(-2.0).exp();
+                        let mag = one.sub(e).div(one.add(e)).max(Interval::point(0.0)).min(one);
+                        if ia.lo() >= 0.0 {
+                            mag
+                        } else if ia.hi() <= 0.0 {
+                            mag.neg()
                         } else {
-                            Interval::hull_of(-1.0, 1.0)
+                            mag.hull(mag.neg())
                         }
                     }
                     Op::Abs(a) => get_iv(memo.as_slice(), a).abs(),
@@ -241,9 +260,8 @@ fn eval_interval_iter<A: Allocator + Copy>(
 /// Sound interval-guided simplification pass over `g`:
 /// - Dead-branch elimination on `Op::Select(c, t, e)`: folds to `t` when `c.lo() > 0.0`, `e` when
 ///   `c.hi() <= 0.0`.
-/// - Signed `Op::Abs(x)` elimination: `x.lo() >= 0.0 => x`, `x.hi() <= 0.0 => -x`.
+/// - Signed `Op::Abs(x)` elimination on strictly positive or strictly negative domains.
 /// - Provably non-zero finite `x / x => 1.0`.
-/// - Provably non-negative `sqrt(x)^2 => x`.
 pub fn prune_branches<A: Allocator + Copy>(
     g: &mut ExprGraph<A>,
     root: ExprId,
@@ -362,14 +380,8 @@ fn prune_iter<A: Allocator + Copy>(
             Op::Pow(a, b) => {
                 let pa = get_pruned(memo.as_slice(), a);
                 let pb = get_pruned(memo.as_slice(), b);
-                if g.node(pb)?.as_const() == Some(2.0)
-                    && let Op::Sqrt(inner) = g.node(pa)?
-                    && iv_of(a).lo() >= 0.0
-                {
-                    inner
-                } else {
-                    g.pow(pa, pb)
-                }
+                // Even on a positive domain, squaring a rounded root can change a comparison.
+                g.pow(pa, pb)
             }
             Op::Sin(a) => {
                 let pa = get_pruned(memo.as_slice(), a);
@@ -402,9 +414,9 @@ fn prune_iter<A: Allocator + Copy>(
             Op::Abs(a) => {
                 let pa = get_pruned(memo.as_slice(), a);
                 let ia = iv_of(a);
-                if ia.lo() >= 0.0 {
+                if ia.lo() > 0.0 {
                     pa
-                } else if ia.hi() <= 0.0 {
+                } else if ia.hi() < 0.0 {
                     g.neg(pa)
                 } else {
                     g.abs(pa)

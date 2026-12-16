@@ -356,7 +356,7 @@ impl<A: Allocator + Copy> SchemaDesc<A> {
         Ok(Self { name, version, fields, hash })
     }
 
-    /// Construct a [`SchemaDesc`] with a pre-computed compile-time [`SchemaHash`].
+    /// Construct a [`SchemaDesc`] after checking the supplied compile-time [`SchemaHash`].
     #[inline]
     pub fn from_parts_with_hash(
         name: OwnString<A>,
@@ -364,7 +364,17 @@ impl<A: Allocator + Copy> SchemaDesc<A> {
         fields: OwnVec<FieldDesc<A>, A>,
         hash: SchemaHash,
     ) -> Result<Self, StateError> {
-        Ok(Self { name, version, fields, hash })
+        let schema = Self { name, version, fields, hash };
+        schema.verify_hash(*schema.fields.allocator())?;
+        Ok(schema)
+    }
+
+    pub(crate) fn verify_hash(&self, alloc: A) -> Result<(), StateError> {
+        let wanted = self.recompute_hash(alloc)?;
+        if self.hash != wanted {
+            return Err(StateError::SchemaMismatch { found: self.hash, wanted });
+        }
+        Ok(())
     }
 
     /// Recompute this schema's deterministic [`SchemaHash`] from its fields and types.
@@ -428,6 +438,37 @@ pub struct ReflectedSchemaField<A: Allocator> {
     pub renamed_from: Option<&'static str>,
 }
 
+// Migration resolves names as dotted paths with list and map selectors. Check both
+// name and identity in scratch storage without changing declaration order in the hash.
+fn validate_scope<'a, A: Allocator, K: Copy + Ord>(
+    entries: impl ExactSizeIterator<Item = (&'a str, K)>,
+    alloc: A,
+) -> Result<(), StateError> {
+    if entries.len() > MAX_SCHEMA_WALK {
+        return Err(StateError::WalkLimitExceeded { limit: MAX_SCHEMA_WALK });
+    }
+    let mut keys = OwnVec::try_with_capacity_in(entries.len(), alloc)?;
+    for (name, id) in entries {
+        if name.is_empty() || name.contains('.') || matches!(name, "*" | "?") || name.ends_with("[*]") {
+            return Err(StateError::migration_failed(name, "ambiguous schema path segment"));
+        }
+        keys.try_push((name, id)).map_err(|r| StateError::Alloc(r.why))?;
+    }
+    keys.sort_unstable_by_key(|key| key.0);
+    for (a, b) in keys.iter().zip(keys.iter().skip(1)) {
+        if a.0 == b.0 {
+            return Err(StateError::migration_failed(a.0, "duplicate schema name"));
+        }
+    }
+    keys.sort_unstable_by_key(|key| key.1);
+    for (a, b) in keys.iter().zip(keys.iter().skip(1)) {
+        if a.1 == b.1 {
+            return Err(StateError::migration_failed(a.0, "duplicate field ID or discriminant"));
+        }
+    }
+    Ok(())
+}
+
 /// Compute the canonical [`SchemaHash`] of a struct schema iteratively (zero recursion on deep
 /// nesting, bounded by [`MAX_SCHEMA_WALK`]).
 pub fn compute_struct_schema_hash<A: Allocator + Copy>(
@@ -436,6 +477,7 @@ pub fn compute_struct_schema_hash<A: Allocator + Copy>(
     fields: &[FieldDesc<A>],
     alloc: A,
 ) -> Result<SchemaHash, StateError> {
+    validate_scope(fields.iter().map(|field| (field.name.as_str(), field.id)), alloc)?;
     let mut hasher = Hasher::new(SCHEMA_DOMAIN);
     hasher.part(b"state_struct");
     hasher.part(name.as_bytes());
@@ -458,7 +500,8 @@ enum HashTask<'a, A: Allocator> {
     FinishOption,
     FinishList,
     FinishMap { key: PrimTy },
-    FinishStruct { name: &'a str, version: u32, fields: &'a [FieldDesc<A>], next: usize, hasher: Hasher },
+    EnterStruct(&'a SchemaDesc<A>),
+    FinishStruct { schema: &'a SchemaDesc<A>, next: usize, hasher: Hasher },
     FinishStructField { name: &'a str, id: FieldId },
     FinishEnum { name: &'a str, variants: &'a [EnumVariantDesc<A>], v_idx: usize, f_idx: usize, hasher: Hasher },
     FinishEnumField { name: &'a str, id: FieldId },
@@ -497,21 +540,13 @@ pub fn compute_type_hash<A: Allocator + Copy>(
                     stack.try_push(HashTask::Enter(value)).map_err(|r| StateError::Alloc(r.why))?;
                 }
                 TypeDesc::Struct(s) => {
-                    let mut hasher = Hasher::new(SCHEMA_DOMAIN);
-                    hasher.part(b"state_struct");
-                    hasher.part(s.name.as_bytes());
-                    hasher.part(&u64::from(s.version).to_le_bytes());
-                    stack
-                        .try_push(HashTask::FinishStruct {
-                            name: s.name.as_str(),
-                            version: s.version,
-                            fields: s.fields.as_slice(),
-                            next: 0,
-                            hasher,
-                        })
-                        .map_err(|r| StateError::Alloc(r.why))?;
+                    stack.try_push(HashTask::EnterStruct(s)).map_err(|r| StateError::Alloc(r.why))?;
                 }
                 TypeDesc::Enum(e) => {
+                    validate_scope(
+                        e.variants.as_slice().iter().map(|v| (v.name.as_str(), v.discriminant)),
+                        alloc,
+                    )?;
                     let mut hasher = Hasher::new(SCHEMA_DOMAIN);
                     hasher.part(b"state_enum");
                     hasher.part(e.name.as_bytes());
@@ -526,6 +561,10 @@ pub fn compute_type_hash<A: Allocator + Copy>(
                         .map_err(|r| StateError::Alloc(r.why))?;
                 }
                 TypeDesc::EcsWorld { components } => {
+                    validate_scope(
+                        components.as_slice().iter().enumerate().map(|(i, c)| (c.name.as_str(), i)),
+                        alloc,
+                    )?;
                     let mut hasher = Hasher::new(SCHEMA_DOMAIN);
                     hasher.part(b"ecs_world");
                     stack
@@ -555,13 +594,24 @@ pub fn compute_type_hash<A: Allocator + Copy>(
                 h.part(b"map").part(&key.type_hash().0.0).part(&val.0.0);
                 results.try_push(SchemaHash(h.finish())).map_err(|r| StateError::Alloc(r.why))?;
             }
-            HashTask::FinishStruct { name, version, fields, next, hasher } => {
-                if let Some(field) = fields.get(next) {
+            HashTask::EnterStruct(schema) => {
+                validate_scope(
+                    schema.fields.as_slice().iter().map(|field| (field.name.as_str(), field.id)),
+                    alloc,
+                )?;
+                let mut hasher = Hasher::new(SCHEMA_DOMAIN);
+                hasher.part(b"state_struct");
+                hasher.part(schema.name.as_bytes());
+                hasher.part(&u64::from(schema.version).to_le_bytes());
+                stack
+                    .try_push(HashTask::FinishStruct { schema, next: 0, hasher })
+                    .map_err(|r| StateError::Alloc(r.why))?;
+            }
+            HashTask::FinishStruct { schema, next, hasher } => {
+                if let Some(field) = schema.fields.get(next) {
                     stack
                         .try_push(HashTask::FinishStruct {
-                            name,
-                            version,
-                            fields,
+                            schema,
                             next: next + 1,
                             hasher,
                         })
@@ -576,9 +626,15 @@ pub fn compute_type_hash<A: Allocator + Copy>(
                         .try_push(HashTask::Enter(&field.ty))
                         .map_err(|r| StateError::Alloc(r.why))?;
                 } else {
-                    results
-                        .try_push(SchemaHash(hasher.finish()))
-                        .map_err(|r| StateError::Alloc(r.why))?;
+                    let wanted = SchemaHash(hasher.finish());
+                    if schema.hash != wanted {
+                        return Err(StateError::SchemaMismatch { found: schema.hash, wanted });
+                    }
+                    if let Some(HashTask::FinishEcsWorld { hasher, .. }) = stack.last_mut() {
+                        hasher.part(&wanted.0.0);
+                    } else {
+                        results.try_push(wanted).map_err(|r| StateError::Alloc(r.why))?;
+                    }
                 }
             }
             HashTask::FinishStructField { name, id } => {
@@ -593,6 +649,10 @@ pub fn compute_type_hash<A: Allocator + Copy>(
             HashTask::FinishEnum { name, variants, v_idx, f_idx, mut hasher } => {
                 if let Some(variant) = variants.get(v_idx) {
                     if f_idx == 0 {
+                        validate_scope(
+                            variant.fields.as_slice().iter().map(|f| (f.name.as_str(), f.id)),
+                            alloc,
+                        )?;
                         hasher.part(b"variant");
                         hasher.part(variant.name.as_bytes());
                         hasher.part(&variant.discriminant.to_le_bytes());
@@ -642,15 +702,17 @@ pub fn compute_type_hash<A: Allocator + Copy>(
                 hasher.part(&u64::from(id.0).to_le_bytes());
                 hasher.part(&fhash.0.0);
             }
-            HashTask::FinishEcsWorld { components, next, mut hasher } => {
+            HashTask::FinishEcsWorld { components, next, hasher } => {
                 if let Some(comp) = components.get(next) {
-                    hasher.part(&comp.hash.0.0);
                     stack
                         .try_push(HashTask::FinishEcsWorld {
                             components,
                             next: next + 1,
                             hasher,
                         })
+                        .map_err(|r| StateError::Alloc(r.why))?;
+                    stack
+                        .try_push(HashTask::EnterStruct(comp))
                         .map_err(|r| StateError::Alloc(r.why))?;
                 } else {
                     results
@@ -972,9 +1034,8 @@ impl StateValueCodec for isize {
         cursor: &Cursor<'_, '_, A>,
     ) -> Result<Self, StateError> {
         let n = cursor.value().as_int().ok_or_else(|| cursor.expected(Kind::Int))?;
-        n.as_i64()
-            .and_then(|v| isize::try_from(v).ok())
-            .ok_or_else(|| StateError::from_shape(&cursor.error(Shape::OutOfRange { ty: "isize" })))
+        isize::try_from(n.as_i128())
+            .map_err(|_| StateError::from_shape(&cursor.error(Shape::OutOfRange { ty: "isize" })))
     }
 }
 
@@ -1021,7 +1082,7 @@ impl StateValueCodec for char {
         let mut chars = text.chars();
         match (chars.next(), chars.next()) {
             (Some(c), None) => Ok(c),
-            _ => Err(StateError::from_shape(
+            (None, _) | (Some(_), Some(_)) => Err(StateError::from_shape(
                 &cursor.invalid("char", &"expected single UTF-8 scalar"),
             )),
         }
@@ -1139,7 +1200,13 @@ impl<T: StateFieldType> StateFieldType for Option<T> {
 impl<T: StateValueCodec> StateValueCodec for Option<T> {
     fn encode_state_value<A: Allocator + Copy>(&self, alloc: A) -> Result<Value<A>, StateError> {
         match self {
-            Some(v) => v.encode_state_value(alloc),
+            Some(v) => {
+                let encoded = v.encode_state_value(alloc)?;
+                if encoded.is_null() {
+                    return Err(StateError::invariant("Some(null) would decode as None"));
+                }
+                Ok(encoded)
+            }
             None => Ok(Value::Null),
         }
     }

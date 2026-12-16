@@ -149,6 +149,16 @@ impl Dual {
     }
 }
 
+// Match Dual::abs at the cusp without ever computing 0/0.
+fn abs_slope<A: Allocator + Copy>(g: &mut ExprGraph<A>, u: ExprId) -> ExprId {
+    let one = g.lit(1.0);
+    let zero = g.lit(0.0);
+    let minus_one = g.lit(-1.0);
+    let neg = g.neg(u);
+    let nonpositive = g.select(neg, minus_one, zero);
+    g.select(u, one, nonpositive)
+}
+
 /// Evaluate `root` with forward-mode dual numbers seeded at `wrt` (`d(wrt)/d(wrt) = 1.0`,
 /// all other variables `0.0`), independent of symbolic differentiation rules.
 pub fn eval_dual<A: Allocator + Copy>(
@@ -313,6 +323,17 @@ pub fn diff_with_plant<A: Allocator + Copy>(
     wrt: VarId,
     plant: AlgebraPlant,
 ) -> Result<ExprId, AlgebraError> {
+    forward(g, root, plant, |g, v| g.lit(if v == wrt { 1.0 } else { 0.0 }))
+}
+
+// Both forward sweeps use the interned zero as the inactive tangent. Skip
+// each inactive contribution before building its potentially singular slope.
+fn forward<A: Allocator + Copy>(
+    g: &mut ExprGraph<A>,
+    root: ExprId,
+    plant: AlgebraPlant,
+    seed: impl Fn(&mut ExprGraph<A>, VarId) -> ExprId,
+) -> Result<ExprId, AlgebraError> {
     let n = g.len();
     if u32_to_usize(root.0) >= n {
         return Err(AlgebraError::InvalidExpr { expr: root, node_count: n });
@@ -325,6 +346,9 @@ pub fn diff_with_plant<A: Allocator + Copy>(
     let get_d = |cache: &[Option<ExprId>], e: ExprId| -> ExprId {
         cache.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(zero)
     };
+    let add_terms = |g: &mut ExprGraph<A>, a: ExprId, b: ExprId| {
+        if a == zero { b } else if b == zero { a } else { g.add(a, b) }
+    };
     let mut stack: OwnVec<(ExprId, bool), A> = OwnVec::new_in(g.alloc());
     stack.push((root, false));
     while let Some((id, ready)) = stack.pop() {
@@ -335,17 +359,7 @@ pub fn diff_with_plant<A: Allocator + Copy>(
         let op = g.node(id)?;
         if !ready {
             match op {
-                Op::Const(_) => {
-                    if let Some(slot) = cache.get_mut(idx) {
-                        *slot = Some(zero);
-                    }
-                }
-                Op::Var(v) => {
-                    let val = g.lit(if v == wrt { 1.0 } else { 0.0 });
-                    if let Some(slot) = cache.get_mut(idx) {
-                        *slot = Some(val);
-                    }
-                }
+                Op::Const(_) | Op::Var(_) => {}
                 Op::Neg(u)
                 | Op::Sin(u)
                 | Op::Cos(u)
@@ -357,33 +371,40 @@ pub fn diff_with_plant<A: Allocator + Copy>(
                 | Op::Abs(u) => {
                     stack.push((id, true));
                     stack.push((u, false));
+                    continue;
                 }
                 Op::Add(u, v)
                 | Op::Sub(u, v)
                 | Op::Mul(u, v)
                 | Op::Div(u, v)
+                | Op::Select(_, u, v)
                 | Op::Pow(u, v) => {
                     stack.push((id, true));
                     stack.push((v, false));
                     stack.push((u, false));
-                }
-                Op::Select(_, t, e) => {
-                    stack.push((id, true));
-                    stack.push((e, false));
-                    stack.push((t, false));
+                    continue;
                 }
                 Op::Fma(a, b, c) => {
                     stack.push((id, true));
                     stack.push((c, false));
                     stack.push((b, false));
                     stack.push((a, false));
+                    continue;
                 }
             }
-            continue;
         }
         let out = match op {
             Op::Const(_) => zero,
-            Op::Var(v) => g.lit(if v == wrt { 1.0 } else { 0.0 }),
+            Op::Var(v) => seed(g, v),
+            Op::Neg(u)
+            | Op::Sin(u)
+            | Op::Cos(u)
+            | Op::Tan(u)
+            | Op::Exp(u)
+            | Op::Ln(u)
+            | Op::Sqrt(u)
+            | Op::Tanh(u)
+            | Op::Abs(u) if get_d(cache.as_slice(), u) == zero => zero,
             Op::Neg(u) => {
                 let du = get_d(cache.as_slice(), u);
                 g.neg(du)
@@ -391,39 +412,57 @@ pub fn diff_with_plant<A: Allocator + Copy>(
             Op::Add(u, v) => {
                 let du = get_d(cache.as_slice(), u);
                 let dv = get_d(cache.as_slice(), v);
-                g.add(du, dv)
+                add_terms(g, du, dv)
             }
             Op::Sub(u, v) => {
                 let du = get_d(cache.as_slice(), u);
                 let dv = get_d(cache.as_slice(), v);
-                g.sub(du, dv)
+                if dv == zero { du } else if du == zero { g.neg(dv) } else { g.sub(du, dv) }
             }
-            Op::Mul(u, v) => {
+            Op::Mul(u, v) | Op::Fma(u, v, _) => {
                 let du = get_d(cache.as_slice(), u);
                 let dv = get_d(cache.as_slice(), v);
-                let t1 = g.mul(du, v);
-                let t2 = g.mul(u, dv);
-                g.add(t1, t2)
+                let product = if du == zero {
+                    if dv == zero { zero } else { g.mul(u, dv) }
+                } else if dv == zero {
+                    g.mul(du, v)
+                } else {
+                    let t1 = g.mul(du, v);
+                    let t2 = g.mul(u, dv);
+                    g.add(t1, t2)
+                };
+                if let Op::Fma(_, _, c) = op {
+                    let dc = get_d(cache.as_slice(), c);
+                    add_terms(g, product, dc)
+                } else {
+                    product
+                }
             }
             Op::Div(u, v) => {
                 let du = get_d(cache.as_slice(), u);
                 let dv = get_d(cache.as_slice(), v);
-                let t1 = g.mul(du, v);
-                let t2 = g.mul(u, dv);
-                let num = if plant == AlgebraPlant::WrongQuotientSign {
-                    g.add(t1, t2)
+                if dv == zero {
+                    if du == zero { zero } else { g.div(du, v) }
                 } else {
-                    g.sub(t1, t2)
-                };
-                let two = g.lit(2.0);
-                let den = g.pow(v, two);
-                g.div(num, den)
+                    let t1 = if du == zero { zero } else { g.mul(du, v) };
+                    let t2 = g.mul(u, dv);
+                    let num = if plant == AlgebraPlant::WrongQuotientSign {
+                        g.add(t1, t2)
+                    } else {
+                        g.sub(t1, t2)
+                    };
+                    let two = g.lit(2.0);
+                    let den = g.pow(v, two);
+                    g.div(num, den)
+                }
             }
             Op::Pow(u, v) => {
                 let du = get_d(cache.as_slice(), u);
                 let dv = get_d(cache.as_slice(), v);
                 // Constant exponent fast-path: d/dx (u^c) = c * u^(c - 1) * du
-                if g.node(dv)?.as_const() == Some(0.0) {
+                if du == zero && dv == zero {
+                    zero
+                } else if dv == zero {
                     let one = g.lit(1.0);
                     let vm1 = g.sub(v, one);
                     let up = g.pow(u, vm1);
@@ -433,9 +472,13 @@ pub fn diff_with_plant<A: Allocator + Copy>(
                     // General rule: d/dx (u^v) = u^v * (dv * ln(u) + v * du / u)
                     let ln_u = g.ln(u);
                     let t1 = g.mul(dv, ln_u);
-                    let v_du = g.mul(v, du);
-                    let t2 = g.div(v_du, u);
-                    let sum = g.add(t1, t2);
+                    let sum = if du == zero {
+                        t1
+                    } else {
+                        let v_du = g.mul(v, du);
+                        let t2 = g.div(v_du, u);
+                        g.add(t1, t2)
+                    };
                     g.mul(id, sum)
                 }
             }
@@ -482,26 +525,18 @@ pub fn diff_with_plant<A: Allocator + Copy>(
             }
             Op::Abs(u) => {
                 let du = get_d(cache.as_slice(), u);
-                let sign = g.div(u, id);
+                let sign = abs_slope(g, u);
                 g.mul(sign, du)
             }
             Op::Select(c, t, e) => {
                 let dt = get_d(cache.as_slice(), t);
                 let de = get_d(cache.as_slice(), e);
-                g.select(c, dt, de)
-            }
-            Op::Fma(a, b, c) => {
-                let da = get_d(cache.as_slice(), a);
-                let db = get_d(cache.as_slice(), b);
-                let dc = get_d(cache.as_slice(), c);
-                let t1 = g.mul(da, b);
-                let t2 = g.mul(a, db);
-                let sum = g.add(t1, t2);
-                g.add(sum, dc)
+                if dt == zero && de == zero { zero } else { g.select(c, dt, de) }
             }
         };
         if let Some(slot) = cache.get_mut(idx) {
-            *slot = Some(out);
+            // Either signed zero seed (or folded tangent) denotes inactivity.
+            *slot = Some(if g.const_of(out) == Some(0.0) { zero } else { out });
         }
     }
     Ok(get_d(cache.as_slice(), root))
@@ -566,33 +601,45 @@ pub fn grad_reverse_with_plant<A: Allocator + Copy>(
     collect_reachable_postorder(g, root, &mut visited, &mut order)?;
 
     // 2. Initialize symbolic adjoint table over the original nodes `[0..n)`.
-    let mut adj: OwnVec<Option<ExprId>, A> = OwnVec::with_capacity_in(n, g.alloc());
+    // Store a path predicate alongside each adjoint. A numerically zero adjoint
+    // alone cannot mask an inactive branch's singular local derivative.
+    type Adjoint = Option<(ExprId, ExprId)>;
+    let mut adj: OwnVec<Adjoint, A> = OwnVec::with_capacity_in(n, g.alloc());
     for _ in 0..n {
         adj.push(None);
     }
+    let always = g.lit(1.0);
+    let zero = g.lit(0.0);
     if let Some(slot) = adj.get_mut(u32_to_usize(root.0)) {
-        *slot = Some(g.lit(1.0));
+        *slot = Some((always, always));
     }
 
     // Helper: accumulate `adj[child] += contrib` (or overwrite under `WrongReverseAdjointAccum`).
-    let accum = |g: &mut ExprGraph<A>, adj: &mut [Option<ExprId>], child: ExprId, contrib: ExprId| {
+    let push = |g: &mut ExprGraph<A>, adj: &mut [Adjoint], child: ExprId, contrib: ExprId, mask: ExprId| {
         let Some(slot) = adj.get_mut(u32_to_usize(child.0)) else {
             return;
         };
-        if plant == AlgebraPlant::WrongReverseAdjointAccum {
-            *slot = Some(contrib);
-            return;
-        }
-        *slot = match *slot {
-            None => Some(contrib),
-            Some(prev) => Some(g.add(prev, contrib)),
-        };
+        let guarded = if mask == always { contrib } else { g.select(mask, contrib, zero) };
+        *slot = Some(match *slot {
+            Some((prev, active)) if plant != AlgebraPlant::WrongReverseAdjointAccum => {
+                let either = if mask == always || active == always {
+                    always
+                } else {
+                    g.select(active, always, mask)
+                };
+                (g.add(prev, guarded), either)
+            }
+            None | Some(_) => (guarded, mask),
+        });
     };
 
     // 3. Single reverse sweep: parents precede children in `order.iter().rev()`.
     for &id in order.iter().rev() {
-        let Some(bar) = adj.get(u32_to_usize(id.0)).copied().flatten() else {
+        let Some((bar, active)) = adj.get(u32_to_usize(id.0)).copied().flatten() else {
             continue;
+        };
+        let accum = |g: &mut ExprGraph<A>, adj: &mut [Adjoint], child, contrib| {
+            push(g, adj, child, contrib, active);
         };
         let op = g.node(id)?;
         match op {
@@ -684,16 +731,17 @@ pub fn grad_reverse_with_plant<A: Allocator + Copy>(
                 accum(g, &mut adj, u, c);
             }
             Op::Abs(u) => {
-                let sign = g.div(u, id);
+                let sign = abs_slope(g, u);
                 let c = g.mul(bar, sign);
                 accum(g, &mut adj, u, c);
             }
             Op::Select(cond, t, e) => {
-                let z = g.lit(0.0);
-                let ct = g.select(cond, bar, z);
-                let ce = g.select(cond, z, bar);
-                accum(g, &mut adj, t, ct);
-                accum(g, &mut adj, e, ce);
+                let yes = g.select(cond, always, zero);
+                let no = g.select(cond, zero, always);
+                let ct = g.select(active, yes, zero);
+                let ce = g.select(active, no, zero);
+                push(g, &mut adj, t, bar, ct);
+                push(g, &mut adj, e, bar, ce);
             }
             Op::Fma(a, b, c) => {
                 let ca = g.mul(bar, b);
@@ -706,11 +754,10 @@ pub fn grad_reverse_with_plant<A: Allocator + Copy>(
     }
 
     // 4. Read off each requested variable's accumulated symbolic adjoint.
-    let zero = g.lit(0.0);
     let mut out = OwnVec::with_capacity_in(vars.len(), g.alloc());
     for &v in vars {
         let var_node = g.intern(Op::Var(v));
-        let deriv = adj.get(u32_to_usize(var_node.0)).copied().flatten().unwrap_or(zero);
+        let deriv = adj.get(u32_to_usize(var_node.0)).copied().flatten().map_or(zero, |(d, _)| d);
         out.push(deriv);
     }
     Ok(out)
@@ -798,155 +845,15 @@ pub fn jvp<A: Allocator + Copy>(
     vars: &[VarId],
     dir: &[ExprId],
 ) -> Result<ExprId, AlgebraError> {
-    let n = g.len();
-    if u32_to_usize(root.0) >= n {
-        return Err(AlgebraError::InvalidExpr { expr: root, node_count: n });
+    for &seed in dir {
+        g.node(seed)?;
     }
-    let mut visited: OwnVec<bool, A> = OwnVec::with_capacity_in(n, g.alloc());
-    for _ in 0..n {
-        visited.push(false);
-    }
-    let mut order: OwnVec<ExprId, A> = OwnVec::new_in(g.alloc());
-    collect_reachable_postorder(g, root, &mut visited, &mut order)?;
-
-    let mut tang: OwnVec<Option<ExprId>, A> = OwnVec::with_capacity_in(n, g.alloc());
-    for _ in 0..n {
-        tang.push(None);
-    }
-    let zero = g.lit(0.0);
-    let get_t = |tang: &[Option<ExprId>], e: ExprId| -> ExprId {
-        tang.get(u32_to_usize(e.0)).copied().flatten().unwrap_or(zero)
-    };
-
-    for &id in order.iter() {
-        let dt = match g.node(id)? {
-            Op::Const(_) => zero,
-            Op::Var(v) => {
-                let mut found = zero;
-                for (k, &vr) in vars.iter().enumerate() {
-                    if vr == v {
-                        if let Some(&dv) = dir.get(k) {
-                            found = dv;
-                        }
-                        break;
-                    }
-                }
-                found
-            }
-            Op::Neg(u) => {
-                let du = get_t(tang.as_slice(), u);
-                g.neg(du)
-            }
-            Op::Add(u, v) => {
-                let du = get_t(tang.as_slice(), u);
-                let dv = get_t(tang.as_slice(), v);
-                g.add(du, dv)
-            }
-            Op::Sub(u, v) => {
-                let du = get_t(tang.as_slice(), u);
-                let dv = get_t(tang.as_slice(), v);
-                g.sub(du, dv)
-            }
-            Op::Mul(u, v) => {
-                let du = get_t(tang.as_slice(), u);
-                let dv = get_t(tang.as_slice(), v);
-                let t1 = g.mul(du, v);
-                let t2 = g.mul(u, dv);
-                g.add(t1, t2)
-            }
-            Op::Div(u, v) => {
-                let du = get_t(tang.as_slice(), u);
-                let dv = get_t(tang.as_slice(), v);
-                let t1 = g.mul(du, v);
-                let t2 = g.mul(u, dv);
-                let num = g.sub(t1, t2);
-                let two = g.lit(2.0);
-                let den = g.pow(v, two);
-                g.div(num, den)
-            }
-            Op::Pow(u, v) => {
-                let du = get_t(tang.as_slice(), u);
-                let dv = get_t(tang.as_slice(), v);
-                if g.node(dv)?.as_const() == Some(0.0) {
-                    let one = g.lit(1.0);
-                    let vm1 = g.sub(v, one);
-                    let up = g.pow(u, vm1);
-                    let c_up = g.mul(v, up);
-                    g.mul(c_up, du)
-                } else {
-                    let ln_u = g.ln(u);
-                    let t1 = g.mul(dv, ln_u);
-                    let v_du = g.mul(v, du);
-                    let t2 = g.div(v_du, u);
-                    let sum = g.add(t1, t2);
-                    g.mul(id, sum)
-                }
-            }
-            Op::Sin(u) => {
-                let du = get_t(tang.as_slice(), u);
-                let cu = g.cos(u);
-                g.mul(cu, du)
-            }
-            Op::Cos(u) => {
-                let du = get_t(tang.as_slice(), u);
-                let su = g.sin(u);
-                let nsu = g.neg(su);
-                g.mul(nsu, du)
-            }
-            Op::Tan(u) => {
-                let du = get_t(tang.as_slice(), u);
-                let cu = g.cos(u);
-                let two = g.lit(2.0);
-                let cu2 = g.pow(cu, two);
-                g.div(du, cu2)
-            }
-            Op::Exp(u) => {
-                let du = get_t(tang.as_slice(), u);
-                g.mul(id, du)
-            }
-            Op::Ln(u) => {
-                let du = get_t(tang.as_slice(), u);
-                g.div(du, u)
-            }
-            Op::Sqrt(u) => {
-                let du = get_t(tang.as_slice(), u);
-                let two = g.lit(2.0);
-                let den = g.mul(two, id);
-                g.div(du, den)
-            }
-            Op::Tanh(u) => {
-                let du = get_t(tang.as_slice(), u);
-                let one = g.lit(1.0);
-                let two = g.lit(2.0);
-                let t2 = g.pow(id, two);
-                let sech2 = g.sub(one, t2);
-                g.mul(sech2, du)
-            }
-            Op::Abs(u) => {
-                let du = get_t(tang.as_slice(), u);
-                let sign = g.div(u, id);
-                g.mul(sign, du)
-            }
-            Op::Select(c, t, e) => {
-                let dt_val = get_t(tang.as_slice(), t);
-                let de_val = get_t(tang.as_slice(), e);
-                g.select(c, dt_val, de_val)
-            }
-            Op::Fma(a, b, c) => {
-                let da = get_t(tang.as_slice(), a);
-                let db = get_t(tang.as_slice(), b);
-                let dc = get_t(tang.as_slice(), c);
-                let t1 = g.mul(da, b);
-                let t2 = g.mul(a, db);
-                let sum = g.add(t1, t2);
-                g.add(sum, dc)
-            }
-        };
-        if let Some(slot) = tang.get_mut(u32_to_usize(id.0)) {
-            *slot = Some(dt);
-        }
-    }
-    Ok(get_t(tang.as_slice(), root))
+    forward(g, root, AlgebraPlant::None, |g, v| {
+        vars.iter()
+            .zip(dir)
+            .find_map(|(&var, &seed)| (var == v).then_some(seed))
+            .unwrap_or_else(|| g.lit(0.0))
+    })
 }
 
 /// Exact **O(|V|)** Hessian-Vector Product `H(f)(x) · v = ∇_x (Df(x)[v])` computed in two linear
@@ -985,9 +892,8 @@ pub fn active_vars<A: Allocator + Copy>(
         active.push(false);
     }
     for &id in order.iter() {
-        if let Op::Var(v) = g.node(id)?
-            && let Some(slot) = active.get_mut(u32_to_usize(v.0))
-        {
+        let Op::Var(v) = g.node(id)? else { continue };
+        if let Some(slot) = active.get_mut(u32_to_usize(v.0)) {
             *slot = true;
         }
     }
@@ -1002,22 +908,28 @@ pub fn taylor<A: Allocator + Copy>(
     center: ExprId,
     order: u32,
 ) -> Result<ExprId, AlgebraError> {
+    g.node(root)?;
+    g.node(center)?;
     let x = g.intern(Op::Var(wrt));
     let dx = g.sub(x, center);
     let mut deriv = root;
     let mut sum = g.substitute(deriv, wrt, center)?;
-    let mut fact = 1.0_f64;
-
+    // Horner form uses dx/k at each level instead of materializing k!
+    // (infinite from 171 onward) and dx^k separately.
+    let mut lower = OwnVec::new_in(g.alloc());
     for k in 1..=order {
         deriv = diff(g, deriv, wrt)?;
-        fact *= f64::from(k);
-        let at_c = g.substitute(deriv, wrt, center)?;
-        let inv_fact = g.lit(1.0 / fact);
-        let coeff = g.mul(at_c, inv_fact);
-        let k_lit = g.lit(f64::from(k));
-        let dx_pow = g.pow(dx, k_lit);
-        let term = g.mul(coeff, dx_pow);
-        sum = g.add(sum, term);
+        if g.node(deriv)?.as_const() == Some(0.0) {
+            break;
+        }
+        lower.push((k, sum));
+        sum = g.substitute(deriv, wrt, center)?;
+    }
+    while let Some((k, at_c)) = lower.pop() {
+        let divisor = g.lit(f64::from(k));
+        let step = g.div(dx, divisor);
+        let tail = g.mul(step, sum);
+        sum = g.add(at_c, tail);
     }
     Ok(sum)
 }
