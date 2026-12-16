@@ -672,4 +672,136 @@ theorem stepsArch_add (m n : Nat) (s : ArmState) :
     | none => rfl
     | some s' => exact ih s'
 
+/-! ### Memory footprints and stack depth -/
+
+/-- Effective addresses before writeback, one entry per scalar transfer. -/
+def memAccessAddrs (s : ArmState) : ArmInst → List (BitVec 64)
+  | .ldrImm64 _ rn imm12 | .strImm64 _ rn imm12 =>
+    [readGprSp s rn + (imm12.zeroExtend 64 <<< 3)]
+  | .ldrbImm _ rn imm12 | .strbImm _ rn imm12 =>
+    [readGprSp s rn + imm12.zeroExtend 64]
+  | .ldrReg64 _ rn rm | .strReg64 _ rn rm =>
+    [readGprSp s rn + readGpr s rm]
+  | .stpPre64 _ _ rn imm7 | .stpOff64 _ _ rn imm7 | .ldpOff64 _ _ rn imm7 =>
+    let a := readGprSp s rn + pairOff64 imm7
+    [a, a + 8#64]
+  | .ldpPost64 _ _ rn _ =>
+    let a := readGprSp s rn
+    [a, a + 8#64]
+  | .addImm .. | .addsImm .. | .subImm .. | .subsImm .. | .movz .. | .movk ..
+  | .addReg .. | .addsReg .. | .subReg .. | .subsReg .. | .andReg .. | .orrReg ..
+  | .eorReg .. | .lslv .. | .lsrv .. | .asrv .. | .madd .. | .udiv .. | .sdiv ..
+  | .csel .. | .b .. | .bl .. | .bCond .. | .cbz .. | .cbnz .. | .br .. | .blr ..
+  | .ret .. | .nop | .csdb | .sb | .btiC | .msrSsbs .. | .brk .. => []
+
+/-- Instructions with no memory footprint or exclusively SP-relative transfers. -/
+def stackBased : ArmInst → Bool
+  | .ldrImm64 _ rn _ | .strImm64 _ rn _ | .ldrbImm _ rn _ | .strbImm _ rn _
+  | .stpPre64 _ _ rn _ | .ldpPost64 _ _ rn _ | .stpOff64 _ _ rn _ | .ldpOff64 _ _ rn _ =>
+    rn == SP_REG
+  | .ldrReg64 .. | .strReg64 .. => false
+  | _ => true
+
+/-- Depth in bytes after execution, meaningful under `frameOpOK`. -/
+def frameNext (d : Nat) : ArmInst → Nat
+  | .addImm rd _ imm sh => if rd == SP_REG then d - (aluImm64 imm sh).toNat else d
+  | .subImm rd _ imm sh => if rd == SP_REG then d + (aluImm64 imm sh).toNat else d
+  | .stpPre64 _ _ _ imm => d + (-pairOff64 imm).toNat
+  | .ldpPost64 _ _ _ imm => d - (pairOff64 imm).toNat
+  | _ => d
+
+/-- Check the entire width of each transfer and exclude SP rebasing and over-popping.
+The caller separately bounds the resulting depth and validates non-SP memory bases. -/
+def frameOpOK (d : Nat) : ArmInst → Bool
+  | .addImm rd rn imm sh => rd != SP_REG || (rn == SP_REG && (aluImm64 imm sh).toNat ≤ d)
+  | .subImm rd rn _ _ => rd != SP_REG || rn == SP_REG
+  | .ldrImm64 _ rn imm | .strImm64 _ rn imm =>
+    rn != SP_REG || (imm.zeroExtend 64 <<< 3).toNat + 8 ≤ d
+  | .ldrbImm _ rn imm | .strbImm _ rn imm =>
+    rn != SP_REG || (imm.zeroExtend 64).toNat + 1 ≤ d
+  | .stpOff64 _ _ rn imm | .ldpOff64 _ _ rn imm =>
+    rn != SP_REG || (0 ≤ imm.toInt && (pairOff64 imm).toNat + 16 ≤ d)
+  | .stpPre64 _ _ rn imm =>
+    rn == SP_REG && imm.toInt < 0 && 16 ≤ d + (-pairOff64 imm).toNat
+  | .ldpPost64 _ _ rn imm =>
+    rn == SP_REG && 0 < imm.toInt && 16 ≤ d && (pairOff64 imm).toNat ≤ d
+  | _ => true
+
+private theorem frame_sub (x y : BitVec 64) (h : y.toNat ≤ x.toNat) :
+    (x - y).toNat + y.toNat = x.toNat := by
+  rw [BitVec.toNat_sub]
+  omega
+
+private theorem frame_pre (x off : BitVec 64) (h : (-off).toNat ≤ x.toNat) :
+    (x + off).toNat + (-off).toNat = x.toNat := by
+  simpa only [BitVec.sub_neg] using frame_sub x (-off) h
+
+theorem frame_writeGpr (s : ArmState) (r : Reg) (v : BitVec 64) :
+    (writeGpr s r v).sp = s.sp := by
+  unfold writeGpr
+  split <;> rfl
+
+/-- The checked depth accounts for the architectural SP change without wraparound. -/
+theorem execInst_frame (s s' : ArmState) (inst : ArmInst) (top d : Nat)
+    (hs : s.sp.toNat + d = top) (ht : top < 2 ^ 64)
+    (hok : frameOpOK d inst = true) (hn : frameNext d inst ≤ top)
+    (he : execInst inst s = some s') : s'.sp.toNat + frameNext d inst = top := by
+  unfold execInst at he
+  split at he
+  · cases inst <;> simp only [reduceCtorEq, Option.some.injEq] at he
+    subst s'
+    exact hs
+  cases inst <;> simp only [Option.some.injEq] at he <;> subst s' <;>
+    simp only [frameNext, frame_writeGpr] at hn ⊢ <;> try exact hs
+  case addImm rd rn imm sh =>
+    by_cases hr : rd = SP_REG
+    · simp only [frameOpOK, hr, bne_self_eq_false, Bool.false_or, Bool.and_eq_true,
+        beq_iff_eq, decide_eq_true_eq] at hok
+      simp only [hr, hok.1, writeGprSp, readGprSp, BEq.rfl, ↓reduceIte, addWithCarry,
+        Bool.false_eq_true, Nat.add_zero, BitVec.toNat_ofNat]
+      omega
+    · simp [hr, writeGprSp, hs]
+  case subImm rd rn imm sh =>
+    by_cases hr : rd = SP_REG
+    · simp only [frameOpOK, hr, bne_self_eq_false, Bool.false_or, beq_iff_eq] at hok
+      simp only [hr, hok, writeGprSp, readGprSp, BEq.rfl, ↓reduceIte, addWithCarry,
+        BitVec.toNat_ofNat, BitVec.toNat_not] at hn ⊢
+      omega
+    · simp [hr, writeGprSp, hs]
+  case stpPre64 rt rt2 rn imm =>
+    simp only [frameOpOK, Bool.and_eq_true, beq_iff_eq] at hok
+    simp only [hok.1.1, writeGprSp, readGprSp, BEq.rfl, ↓reduceIte]
+    have := frame_pre s.sp (pairOff64 imm) (by omega)
+    omega
+  case ldpPost64 rt rt2 rn imm =>
+    simp only [frameOpOK, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hok
+    simp only [hok.1.1.1, writeGprSp, readGprSp, BEq.rfl, ↓reduceIte, BitVec.toNat_add]
+    omega
+
+/-- Both transfers of a pair are bounded, including the newly allocated interval
+of a pre-indexed store and the old interval of a post-indexed load. -/
+theorem memAccessAddrs_frame (s : ArmState) (inst : ArmInst) (top d : Nat)
+    (hs : s.sp.toNat + d = top) (ht : top < 2 ^ 64)
+    (hok : frameOpOK d inst = true) (hn : frameNext d inst ≤ top)
+    (hb : stackBased inst = true) (a : BitVec 64) (ha : a ∈ memAccessAddrs s inst) :
+    top - max d (frameNext d inst) ≤ a.toNat ∧ a.toNat < top := by
+  cases inst <;> simp only [memAccessAddrs, List.not_mem_nil] at ha <;>
+    simp only [stackBased, Bool.false_eq_true, beq_iff_eq] at hb
+  all_goals
+    simp only [frameNext] at hn ⊢
+    simp only [frameOpOK, hb, BEq.rfl, bne_self_eq_false, Bool.false_or, Bool.and_eq_true,
+      decide_eq_true_eq] at hok
+    simp only [hb, readGprSp, BEq.rfl, ↓reduceIte, List.mem_cons, List.not_mem_nil,
+      or_false] at ha
+  case stpPre64 rt rt2 rn imm =>
+    have h := frame_pre s.sp (pairOff64 imm) (by omega)
+    rcases ha with rfl | rfl
+    · omega
+    · rw [BitVec.toNat_add, BitVec.toNat_ofNat]
+      omega
+  all_goals first | subst a | rcases ha with rfl | rfl
+  all_goals
+    try simp only [BitVec.toNat_add, BitVec.toNat_ofNat]
+    omega
+
 end BlazeAarch64
