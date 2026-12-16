@@ -2,7 +2,7 @@
   "crate": "blaze-fetch",
   "status": "clean",
   "wave": 2,
-  "last_pr": 3959,
+  "last_pr": 3980,
   "fixed": [
     {
       "pr": 3938,
@@ -56,11 +56,11 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 3980,
       "lane": "H127",
       "severity": "P2",
       "summary": "Deduplication #2 / Tuple #6 delegates tree-v3 listing and validation to blaze-pack",
-      "mechanism": "Pending PR. Fetch sorts entries in place before calling blaze_pack::tree::listing_in. Parsing uses the shared HEADER, bad_path and check_in. TreeRefused preserves allocation failures and reports paths from bounded Cut diagnostics.",
+      "mechanism": "Fetch sorts entries in place before calling blaze_pack::tree::listing_in. Parsing uses the shared HEADER, bad_path and check_in. TreeRefused preserves allocation failures and reports paths from bounded Cut diagnostics.",
       "files": [
         "crates/blaze-fetch/src/tree.rs"
       ]
