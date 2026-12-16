@@ -15,7 +15,7 @@ pub enum Why {
     Target,
     /// A host that is empty or holds a byte no host has.
     Host,
-    /// The header at this index has a name that is no token, or is one the writer sets itself
+    /// The header at this index repeats a singleton, has an invalid name or is set by the writer
     /// (`Host`, `Content-Length`, `Transfer-Encoding`, `Range`, `Connection`).
     HeaderName { index: u16 },
     /// The header at this index has a value with a CR, LF, NUL or other control byte.
@@ -33,11 +33,11 @@ pub enum Why {
     /// A protocol switch (101), which this client never asks for.
     Switching,
     /// A header line that is no `name: value` (a space before the colon, a folded line, a
-    /// control byte).
+    /// control byte), a forbidden trailer, or a repeated singleton.
     HeaderLine,
 
     // The response body's framing.
-    /// A `Content-Length` that is no number, or two that differ.
+    /// An invalid, repeated or forbidden `Content-Length`.
     ContentLength,
     /// Both `Content-Length` and `Transfer-Encoding`: a framing two readers may take apart
     /// differently, which is refused, not guessed.
@@ -63,7 +63,7 @@ pub enum Why {
     /// A ranged request answered with a status other than 206 (a 200 is the whole resource:
     /// taking it as the range would be wrong, and fetching the whole is the caller's choice).
     RangeStatus { status: u16 },
-    /// No `Content-Range`, or one that is no `bytes first-last/length`.
+    /// A missing, repeated or malformed `Content-Range`.
     ContentRange,
     /// A `Content-Range` that is not the range asked for.
     RangeMismatch { first: u64, last: u64 },
@@ -73,7 +73,7 @@ pub enum Why {
     RedirectsOver { most: u8 },
     /// A redirect without a `Location`.
     NoLocation,
-    /// A `Location` that is no absolute URL, `//authority/path` or `/path` (relative paths are
+    /// A repeated `Location` or one that is no absolute URL, `//authority/path` or `/path` (relative paths are
     /// not followed), or that names a user.
     Location,
     /// A redirect to another scheme, which the policy refuses (`https` to `http` most of all).
@@ -100,15 +100,15 @@ impl fmt::Display for Error {
             Why::Method => f.write_str("the method is no token"),
             Why::Target => f.write_str("the request target is no `/path?query`"),
             Why::Host => f.write_str("the host is no host"),
-            Why::HeaderName { index } => write!(f, "request header {index} has a name that is no token or is set by the writer"),
+            Why::HeaderName { index } => write!(f, "request header {index} has an invalid or reserved name or repeats a singleton"),
             Why::HeaderValue { index } => write!(f, "request header {index} has a control byte in its value"),
             Why::RangeOrder { first, last } => write!(f, "the range {first}-{last} ends before it starts"),
             Why::HeadOver { most } => write!(f, "a head longer than the most allowed, {most} bytes"),
             Why::HeadersOver { most } => write!(f, "more than the most header lines allowed, {most}"),
             Why::StatusLine => f.write_str("a status line that is no `HTTP/1.x NNN reason`"),
             Why::Switching => f.write_str("a protocol switch (101), never asked for"),
-            Why::HeaderLine => f.write_str("a header line that is no `name: value`"),
-            Why::ContentLength => f.write_str("a Content-Length that is no number, or two that differ"),
+            Why::HeaderLine => f.write_str("an invalid header line, forbidden trailer or repeated singleton"),
+            Why::ContentLength => f.write_str("an invalid, repeated or forbidden Content-Length"),
             Why::LengthAndChunked => f.write_str("both Content-Length and Transfer-Encoding"),
             Why::TransferEncoding => f.write_str("a Transfer-Encoding other than `chunked`"),
             Why::ChunkSize => f.write_str("a chunk size that is no hex number"),
@@ -118,11 +118,11 @@ impl fmt::Display for Error {
             Why::Truncated { body } => write!(f, "the connection ended after {body} bytes of the body, before its end"),
             Why::AfterEnd => f.write_str("bytes after the response's end"),
             Why::RangeStatus { status } => write!(f, "a ranged request answered {status}, not 206"),
-            Why::ContentRange => f.write_str("no Content-Range of the form `bytes first-last/length`"),
+            Why::ContentRange => f.write_str("a missing, repeated or malformed Content-Range"),
             Why::RangeMismatch { first, last } => write!(f, "the range {first}-{last}, not the one asked for"),
             Why::RedirectsOver { most } => write!(f, "more than {most} redirects"),
             Why::NoLocation => f.write_str("a redirect with no Location"),
-            Why::Location => f.write_str("a Location that is no absolute URL or `/path`"),
+            Why::Location => f.write_str("an invalid or repeated Location"),
             Why::RedirectScheme => f.write_str("a redirect to another scheme"),
             Why::RedirectOrigin => f.write_str("a redirect to another origin"),
             Why::Alloc(failure) => write!(f, "{failure}"),

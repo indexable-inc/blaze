@@ -19,7 +19,7 @@ use blaze_own::{BTreeMap, String, Vec, format_in};
 use super::{
     super::{
         ClientConfig, ConnId, Early, Endpoint, Event, Identity, Length, Range, Request,
-        RequestEnd, RequestId, ServerConfig, Ticket, Transport, endpoint::Plant, varint,
+        RequestEnd, RequestId, ServerConfig, Ticket, Transport, endpoint::Plant, frame, qpack, varint,
     },
     CLIENT, SERVER, Shared, Why, alloc, identity, pinned, why,
 };
@@ -184,6 +184,7 @@ struct World {
     cancels: Vec<(Duration, RequestId), Shared>,
     /// Each request the server was handed: its method and whether it came early.
     served: Vec<(String<Shared>, bool), Shared>,
+    refused: Option<super::super::Error<'static>>,
     tickets: Vec<Ticket<'static>, Shared>,
     /// Every datagram the current client sent, and whether a server datagram had reached it
     /// by then.
@@ -234,6 +235,7 @@ impl World {
             heard: BTreeMap::new_in(alloc()),
             cancels: Vec::new_in(alloc()),
             served: Vec::new_in(alloc()),
+            refused: None,
             tickets: Vec::new_in(alloc()),
             client_sent: Vec::new_in(alloc()),
             heard_server: false,
@@ -253,6 +255,7 @@ impl World {
         self.heard_server = false;
         self.client_sent.clear();
         self.served.clear();
+        self.refused = None;
         self.held = None;
     }
 
@@ -272,6 +275,8 @@ impl World {
             if let Event::Request { request, served } = event {
                 self.served.push((served.method.clone(), served.early));
                 self.answer(request, &served.method, &served.path, served.range.as_deref());
+            } else if let Event::Refused { error, .. } = event {
+                self.refused = Some(error);
             }
         }
         while let Some(event) = self.client.next_event() {
@@ -570,6 +575,63 @@ fn invalid_request_fields_are_refused_before_queueing() {
 }
 
 #[test]
+fn duplicate_response_fields_fail_before_the_client_sees_a_head() {
+    for field in [
+        ("content-length", "0"),
+        ("content-range", "bytes 0-0/1"),
+        ("etag", "\"v1\""),
+        ("location", "/next"),
+    ] {
+        let mut world = World::new(7, false);
+        world.serving = Serving::Hold;
+        let conn = world.client.connect_requests(SERVER, NAME).unwrap();
+        let get = Early::get(text(AUTHORITY), text("/"), None, Length::Exactly(0), DEADLINE);
+        let id = world.client.request(conn, get.request().clone()).unwrap();
+        world.run(DEADLINE, |it| it.held.is_some());
+        let request = world.held.expect("the server received the request");
+        let stream = world.server.raw_response(request, &[(":status", "200"), field, field]);
+        world.run(world.now + HOLD, |_| false);
+        let heard = &world.heard[&world.key(id)];
+        assert_eq!(heard.status, None, "{field:?}");
+        let [(_, RequestEnd::Failed(error))] = heard.ends.as_slice() else {
+            panic!("{field:?}: {:?}", heard.ends);
+        };
+        assert!(error.why.contains("malformed response headers"), "{field:?}: {error}");
+        world.server.assert_message_error(request.conn, stream);
+    }
+}
+
+#[test]
+fn duplicate_or_conflicting_request_fields_are_refused_before_dispatch() {
+    let cases: &[&[(&str, &str)]] = &[
+        &[("content-length", "0"), ("content-length", "0")],
+        &[("host", AUTHORITY), ("host", AUTHORITY)],
+        &[("range", "bytes=0-0"), ("range", "bytes=0-0")],
+        &[("host", "other.test")],
+    ];
+    for &fields in cases {
+        let mut world = World::new(8, false);
+        let conn = world.client.connect_requests(SERVER, NAME).unwrap();
+        world.run(DEADLINE, |it| it.client.peer_settings(conn).is_some());
+        let mut request = Vec::from_slice_in(&[
+            (":method", "GET"), (":scheme", "https"), (":authority", AUTHORITY), (":path", "/"),
+        ], alloc());
+        request.extend_from_slice(fields);
+        let mut head = Vec::new_in(alloc());
+        qpack::encode(&request, &mut head);
+        let mut bytes = Vec::new_in(alloc());
+        frame::put(&mut bytes, frame::HEADERS, &head);
+        // QUIC cannot send STOP_SENDING once it has delivered the request FIN.
+        let stream = world.client.raw_request_with_fin(conn, &bytes, false);
+        world.run(world.now + HOLD, |_| false);
+        world.client.assert_request_message_error(conn, stream);
+        assert!(world.served.is_empty(), "{fields:?}");
+        let error = world.refused.unwrap_or_else(|| panic!("no refusal for {fields:?}"));
+        assert!(error.why.contains("malformed request field section"), "{fields:?}: {error}");
+    }
+}
+
+#[test]
 fn refusing_a_malformed_answer_leaves_the_request_answerable() {
     let mut world = World::new(6, false);
     world.serving = Serving::Hold;
@@ -584,12 +646,17 @@ fn refusing_a_malformed_answer_leaves_the_request_answerable() {
     }
     for field in [
         (":status", "200"), ("X-Test", "x"), ("x-test", "a\rb"), ("connection", "close"),
-        ("content-length", "+1"), ("content-length", "2"),
+        ("content-length", "+1"), ("content-length", "2"), ("content-length", "1, 1"),
+        ("te", "trailers"), ("transfer-encoding", "chunked"),
     ] {
         assert!(world.server.respond(request, 200, &[field], b"x").is_err(), "{field:?}");
     }
     let conflicting = [("content-length", "1"), ("content-length", "2")];
     assert!(world.server.respond(request, 200, &conflicting, b"x").is_err());
+    for name in ["content-length", "host", "content-range", "etag", "location", "range"] {
+        let repeated = [(name, "1"), (name, "1")];
+        assert!(world.server.respond(request, 200, &repeated, b"x").is_err(), "{name}");
+    }
     world.server.respond(request, 200, &[("content-length", "1")], b"x").unwrap();
     world.run(DEADLINE, World::all_ended);
     let heard = &world.heard[&world.key(id)];

@@ -481,6 +481,38 @@ fn refused_body_and_trailers_leave_the_declared_length_recoverable() {
 }
 
 #[test]
+fn trailers_cannot_replace_a_head_etag() {
+    let mut server = server_ready(Limits::DEFAULT);
+    server.received(&hex("000006 01 05 00000001 828784 01 01 61"), Instant::ZERO).unwrap();
+    let id = StreamId(1);
+    let fields = [Field::new(b"etag", b"\"a\"")];
+    server.respond(id, &ResponseHead { status: 200, fields: &fields }, false).unwrap();
+    let fault = HeadFault { index: Some(0), why: HeadWhy::RepeatedField };
+    assert_eq!(server.send_trailers(id, &fields), Err(H2Error::Refused(Refusal::Head(fault))));
+    server.send_trailers(id, &[Field::new(b"x", b"ok")]).unwrap();
+
+    let mut client = client_ready(Limits::DEFAULT);
+    let id = client.request(&get(b"/"), true).unwrap();
+    // :status 200, etag "a", then the same etag in trailers (HPACK name index 34).
+    client.received(&hex("000007 01 04 00000001 88 0f 13 03 226122"), Instant::ZERO).unwrap();
+    client.received(&hex("000006 01 05 00000001 0f 13 03 226122"), Instant::ZERO).unwrap();
+    let rule = Rule::Malformed(HeadWhy::RepeatedField);
+    let by = ResetBy::Us { frame: Some(FrameKind::Headers), rule };
+    assert_eq!(resets(&mut client), [(id, ErrorCode::PROTOCOL_ERROR, by)]);
+}
+
+#[test]
+fn reset_content_has_no_body_even_without_a_length() {
+    let mut server = server_ready(Limits::DEFAULT);
+    server.received(&hex("000006 01 05 00000001 828784 01 01 61"), Instant::ZERO).unwrap();
+    let id = StreamId(1);
+    server.respond(id, &ResponseHead { status: 205, fields: &[] }, false).unwrap();
+    let error = H2Error::Refused(Refusal::Head(HeadFault { index: None, why: HeadWhy::ContentLength }));
+    assert_eq!(server.send_body(id, b"x", true), Err(error));
+    assert_eq!(server.send_body(id, b"", true), Ok(0));
+}
+
+#[test]
 fn a_response_must_send_the_length_it_declares() {
     let mut server = server_ready(Limits::DEFAULT);
     server.received(&hex("000006 01 05 00000001 828784 01 01 61"), Instant::ZERO).unwrap();

@@ -132,8 +132,11 @@ struct Stream<'a> {
     /// Body bytes received and not read, from `buf_at`.
     buf: Buffer<'a, u8>,
     buf_at: usize,
-    /// The body's length the head said (0 for a response to HEAD, a 204 or a 304).
+    /// The body's length the head said (0 for a response to HEAD, a 204, 205 or 304).
     content_length: Option<u64>,
+    /// A trailer may supply an ETag only if the corresponding head omitted it.
+    received_etag: bool,
+    sent_etag: bool,
     received: u64,
     send_remaining: Option<u64>,
     method: Method,
@@ -242,7 +245,7 @@ fn response_length(method: Method, status: u16, length: Option<u64>) -> Result<O
         }
         return Ok(None);
     }
-    if method == Method::Head || status == 204 || status == 304 {
+    if method == Method::Head || matches!(status, 204 | 205 | 304) {
         return Ok(Some(0));
     }
     Ok(length)
@@ -477,6 +480,7 @@ impl<'a> Connection<'a> {
         let mut stream = self.new_stream(id);
         stream.method = Method::framing(head.method == b"HEAD", head.method == b"CONNECT");
         stream.head_sent = true;
+        stream.sent_etag = head.fields.iter().any(|field| field.name == b"etag");
         stream.send_remaining = length;
         stream.state = State::Open;
         if end {
@@ -517,6 +521,7 @@ impl<'a> Connection<'a> {
         }
         let s = &mut self.streams.as_mut_slice()[i];
         s.head_sent = true;
+        s.sent_etag = head.fields.iter().any(|field| field.name == b"etag");
         s.send_remaining = length;
         if s.method == Method::Connect && head.status < 300 {
             // From here on the client's DATA also carries tunnel bytes.
@@ -541,6 +546,14 @@ impl<'a> Connection<'a> {
             return Err(Refusal::HeadFirst { stream: id }.into());
         }
         head::check_outgoing_trailers(fields).map_err(Refusal::Head)?;
+        if s.sent_etag {
+            if let Some(i) = fields.iter().position(|field| field.name == b"etag") {
+                return Err(Refusal::Head(head::HeadFault {
+                    index: Some(u16::try_from(i).unwrap_or(u16::MAX)),
+                    why: head::HeadWhy::RepeatedField,
+                }).into());
+            }
+        }
         check_length(s.send_remaining, 0, true)?;
         self.check_peer_list(fields.iter().copied())?;
         self.send_block(id, fields.iter().copied(), true)?;
@@ -761,6 +774,8 @@ impl<'a> Connection<'a> {
             buf: Buffer::new_in(self.alloc),
             buf_at: 0,
             content_length: None,
+            received_etag: false,
+            sent_etag: false,
             received: 0,
             send_remaining: None,
             method: Method::Other,
@@ -1259,6 +1274,7 @@ impl<'a> Connection<'a> {
             }
             let s = &mut self.streams.as_mut_slice()[i];
             s.final_head = true;
+            s.received_etag = fields.iter().any(|field| field.name == b"etag");
             s.content_length = match response_length(s.method, checked.status, checked.content_length) {
                 Ok(length) => length,
                 Err(why) => return self.stream_error(id, ErrorCode::PROTOCOL_ERROR, kind, Rule::Malformed(why)),
@@ -1274,6 +1290,10 @@ impl<'a> Connection<'a> {
             }
             if let Err(why) = head::check_trailers(&fields) {
                 return self.stream_error(id, ErrorCode::PROTOCOL_ERROR, kind, Rule::Malformed(why));
+            }
+            if self.streams.as_slice()[i].received_etag && fields.iter().any(|field| field.name == b"etag") {
+                let rule = Rule::Malformed(head::HeadWhy::RepeatedField);
+                return self.stream_error(id, ErrorCode::PROTOCOL_ERROR, kind, rule);
             }
         }
         self.head_arrived(i, fields, end)
@@ -1320,6 +1340,7 @@ impl<'a> Connection<'a> {
         let mut stream = self.new_stream(id);
         stream.state = State::Open;
         stream.final_head = true;
+        stream.received_etag = fields.iter().any(|field| field.name == b"etag");
         stream.content_length = checked.content_length;
         stream.method = Method::framing(checked.head_method, connect);
         if end {

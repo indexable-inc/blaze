@@ -416,14 +416,22 @@ fn a_port_change_strips_credentials_and_see_other_drops_the_post_body() {
 
 #[test]
 fn bodyless_answers_do_not_decode_or_bound_the_selected_representation() {
-    for (method, status) in [(Method::Head, 200), (Method::Get, 304)] {
+    for (method, status, length) in [(Method::Head, 200, 900), (Method::Get, 304, 900), (Method::Get, 205, 0)] {
         let mut client = client();
         let request = Request { method, most: 0, ..get("http://example.test/a") };
         let (conn, _) = open(&mut client, 1, request);
-        let head = format_in!(alloc(), "HTTP/1.1 {status} OK\r\nContent-Encoding: gzip\r\nContent-Length: 900\r\n\r\n");
+        let head = format_in!(alloc(), "HTTP/1.1 {status} OK\r\nContent-Encoding: gzip\r\nContent-Length: {length}\r\n\r\n");
         received(&mut client, conn, head.as_bytes());
         assert_answer(&events(&mut client), status, b"");
     }
+}
+
+#[test]
+fn repeated_content_encodings_are_not_decoded_as_one_gzip_layer() {
+    let mut client = client();
+    let (conn, _) = open(&mut client, 1, get("http://example.test/a"));
+    received(&mut client, conn, b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\ncontent-encoding: br\r\nContent-Length: 3\r\n\r\nraw");
+    assert_answer(&events(&mut client), 200, b"raw");
 }
 
 /// More redirects than the client follows fail the request, naming how many.
