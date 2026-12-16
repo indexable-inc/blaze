@@ -2146,7 +2146,7 @@ pub(crate) fn dep_script_spawn_setting(spawn: Option<&SpawnSetting>) -> SpawnSet
 
 /// Native proc-macro shim compiled into each dylib before the host toolchain crates.
 ///
-/// Implements the exact `BlazePmHostCallbacks` ABI consumed by `blaze_proc_macro::host::Runtime`:
+/// Implements the six-field prefix of `blaze_proc_macro::host::BlazePmHostCallbacks`:
 /// - `CURRENT_HOST` is stored in a `std::thread_local!` cell guarded by a RAII `HostGuard`, so
 ///   concurrent worker threads invoking the same `dlopen`'d shared library never race.
 /// - `getenv` overrides `libc::getenv` inside the dylib (via `export_override_crates = &[shim_crate]`)
@@ -2208,16 +2208,21 @@ impl Drop for HostGuard {
 fn answer(ask: impl Fn(*mut u8, usize) -> isize) -> Option<Vec<u8>> {
     let mut bytes = Vec::<u8>::new();
     loop {
-        let len = ask(bytes.as_mut_ptr(), bytes.capacity());
+        // Both hosts construct &mut [u8] over the destination before copying.
+        let len = ask(bytes.as_mut_ptr(), bytes.len());
         let len = usize::try_from(len).ok()?;
-        if len <= bytes.capacity() {
-            unsafe { bytes.set_len(len) };
+        if len <= bytes.len() {
+            bytes.truncate(len);
             return Some(bytes);
         }
-        bytes.reserve_exact(len);
+        bytes.resize(len, 0);
     }
 }
 
+/// # Safety
+/// A non-null name must be a readable, unmodified C string in one allocation
+/// through the call. The result is read-only until the next getenv or thread exit.
+// SAFETY: The dylib binds its getenv imports to this single C ABI override.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn getenv(name: *const std::ffi::c_char) -> *mut std::ffi::c_char {
     if name.is_null() {
@@ -2227,7 +2232,12 @@ pub unsafe extern "C" fn getenv(name: *const std::ffi::c_char) -> *mut std::ffi:
     if host_ptr.is_null() {
         return ptr::null_mut();
     }
+    // Block recursive getenv while the host exclusively borrows its context.
+    let _guard = HostGuard::enter(ptr::null());
+    // SAFETY: Non-null above and NUL-terminated by the caller's C contract.
     let name_bytes = unsafe { CStr::from_ptr(name) }.to_bytes();
+    // SAFETY: The expansion guard keeps the table live. The name and answer's
+    // initialized destination are disjoint and borrowed only for this callback.
     let Some(mut value) = answer(|into, capacity| unsafe {
         let host = &*host_ptr;
         (host.env_var)(host.ctx, name_bytes.as_ptr(), name_bytes.len(), into, capacity)
@@ -2249,8 +2259,8 @@ struct Buffer {
     data: *mut u8,
     len: usize,
     capacity: usize,
-    reserve: extern "C" fn(Buffer, usize) -> Buffer,
-    drop: extern "C" fn(Buffer),
+    reserve: unsafe extern "C" fn(Buffer, usize) -> Buffer,
+    drop: unsafe extern "C" fn(Buffer),
 }
 
 impl Buffer {
@@ -2265,25 +2275,34 @@ impl Buffer {
         }
     }
 
+    /// # Safety
+    /// Only our own reserve/drop callbacks may reclaim a Buffer::of allocation.
     unsafe fn into_vec(self) -> Vec<u8> {
-        let this = ManuallyDrop::new(self);
-        unsafe { Vec::from_raw_parts(this.data, this.len, this.capacity) }
+        // SAFETY: of suppressed the Vec's drop. The bridge transfers sole
+        // ownership back with the original pointer, capacity and initialized prefix.
+        unsafe { Vec::from_raw_parts(self.data, self.len, self.capacity) }
     }
 }
 
-extern "C" fn reserve(buffer: Buffer, additional: usize) -> Buffer {
+/// # Safety
+/// Pass only the owned buffer carrying this callback, with room to grow by additional.
+unsafe extern "C" fn reserve(buffer: Buffer, additional: usize) -> Buffer {
+    // SAFETY: Only Buffer::of installs this callback, preserving allocator identity.
     let mut bytes = unsafe { buffer.into_vec() };
     bytes.reserve(additional);
     Buffer::of(bytes)
 }
 
-extern "C" fn drop_buf(buffer: Buffer) {
+/// # Safety
+/// Pass only the owned buffer carrying this callback, exactly once.
+unsafe extern "C" fn drop_buf(buffer: Buffer) {
+    // SAFETY: Only Buffer::of installs this callback, preserving allocator identity.
     std::mem::drop(unsafe { buffer.into_vec() });
 }
 
 #[repr(C)]
 struct Closure {
-    call: extern "C" fn(*mut u8, Buffer) -> Buffer,
+    call: unsafe extern "C" fn(*mut u8, Buffer) -> Buffer,
     env: *mut u8,
 }
 
@@ -2300,23 +2319,36 @@ pub struct Client {
     run: extern "C" fn(Config) -> Buffer,
 }
 
-extern "C" fn call(env: *mut u8, buffer: Buffer) -> Buffer {
-    let mut bytes = unsafe { buffer.into_vec() };
+/// # Safety
+/// The bridge must pass the active expansion's env unchanged, synchronously
+/// on this thread, with sole ownership of a valid bridge buffer.
+unsafe extern "C" fn call(env: *mut u8, mut buffer: Buffer) -> Buffer {
     if env.is_null() {
-        bytes.clear();
-        return Buffer::of(bytes);
+        buffer.len = 0;
+        return buffer;
     }
+    let _guard = HostGuard::enter(ptr::null());
+    // SAFETY: Config supplies the live, aligned host table as env.
     let host = unsafe { &*env.cast::<BlazePmHostCallbacks>() };
-    let len = unsafe { (host.dispatch)(host.ctx, bytes.as_ptr(), bytes.len()) };
-    bytes.clear();
-    if len > 0 {
-        bytes.reserve(len);
-        unsafe {
-            (host.reply)(host.ctx, bytes.as_mut_ptr());
-            bytes.set_len(len);
-        }
+    // SAFETY: The request prefix is initialized. The host borrows it only
+    // during dispatch, with recursive getenv disabled for this context.
+    let len = unsafe { (host.dispatch)(host.ctx, buffer.data, buffer.len) };
+    if len > buffer.capacity {
+        let additional = len - buffer.len;
+        // SAFETY: Grow through the originating allocator with ownership transferred.
+        buffer = unsafe { (buffer.reserve)(buffer, additional) };
     }
-    Buffer::of(bytes)
+    if len > buffer.len {
+        // SAFETY: The allocation now holds len bytes. Initialize only the
+        // missing suffix before reply constructs its mutable byte slice.
+        unsafe { buffer.data.add(buffer.len).write_bytes(0, len - buffer.len) };
+    }
+    buffer.len = len;
+    if len != 0 {
+        // SAFETY: The preceding dispatch sized this exclusive, initialized buffer.
+        unsafe { (host.reply)(host.ctx, buffer.data) };
+    }
+    buffer
 }
 
 fn panicked(message: &str) -> Vec<u8> {
@@ -2328,18 +2360,27 @@ fn panicked(message: &str) -> Vec<u8> {
     bytes
 }
 
+/// # Safety
+/// Host must supply a live immutable callback table with exclusive context
+/// and synchronous callbacks. Decls points to this loaded dylib's _DECLS
+/// static with the pinned bridge ABI, including matching buffer callbacks.
+/// Nonempty input must be readable in one allocation until copied.
+// SAFETY: The exporter selects this unique entry for the host's NativeExpandFn.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn blaze_proc_macro_expand(
     host: *const BlazePmHostCallbacks,
-    decls: *const &'static [Client],
+    decls: *const std::ffi::c_void,
     index: u32,
     input: *const u8,
     len: usize,
 ) -> u32 {
-    if host.is_null() || decls.is_null() {
+    let decls = decls.cast::<&'static [Client]>();
+    if host.is_null() || !host.is_aligned() || decls.is_null() || !decls.is_aligned() {
         return 1;
     }
-    let decls: &'static [Client] = unsafe { *decls };
+    // SAFETY: The aligned _DECLS static holds a slice of repr(C) clients
+    // whose code and data remain loaded throughout this invocation.
+    let decls = unsafe { *decls };
     let Ok(idx) = usize::try_from(index) else {
         return 1;
     };
@@ -2349,12 +2390,12 @@ pub unsafe extern "C" fn blaze_proc_macro_expand(
     let input_vec = if len == 0 {
         Vec::new()
     } else {
-        if input.is_null() {
+        if input.is_null() || isize::try_from(len).is_err() {
             return 1;
         }
+        // SAFETY: Non-null, byte-aligned, bounded above and readable by contract.
         unsafe { std::slice::from_raw_parts(input, len) }.to_vec()
     };
-    let _guard = HostGuard::enter(host);
     let env_ptr = host.cast_mut().cast::<u8>();
     let config = Config {
         input: Buffer::of(input_vec),
@@ -2362,13 +2403,20 @@ pub unsafe extern "C" fn blaze_proc_macro_expand(
         force_show_panics: true,
     };
     let res = panic::catch_unwind(AssertUnwindSafe(move || {
-        let out_buf = (client.run)(config);
-        unsafe { out_buf.into_vec() }
+        let _guard = HostGuard::enter(host);
+        (client.run)(config)
     }));
+    // SAFETY: Checked non-null and aligned. The host keeps its table live
+    // and immutable until this function returns.
     let host_ref = unsafe { &*host };
     match res {
         Ok(out) => {
-            unsafe { (host_ref.output)(host_ref.ctx, out.as_ptr(), out.len()) };
+            // SAFETY: The bridge transfers its initialized output to us.
+            // Borrow it synchronously, then free through its own allocator.
+            unsafe {
+                (host_ref.output)(host_ref.ctx, out.data, out.len);
+                (out.drop)(out);
+            }
         }
         Err(payload) => {
             let message = match (payload.downcast_ref::<&str>(), payload.downcast_ref::<String>()) {
@@ -2377,6 +2425,7 @@ pub unsafe extern "C" fn blaze_proc_macro_expand(
                 (None, None) => "a payload that is not a string",
             };
             let bytes = panicked(message);
+            // SAFETY: The synchronous callback borrows only the live Vec prefix.
             unsafe { (host_ref.output)(host_ref.ctx, bytes.as_ptr(), bytes.len()) };
         }
     }

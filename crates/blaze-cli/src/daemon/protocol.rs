@@ -34,9 +34,9 @@ impl Rights {
         let mut msg = net::msghdr::ZERO;
         msg.msg_iov = core::ptr::from_mut(part).cast();
         msg.msg_iovlen = 1;
-        msg.msg_control = core::ptr::from_mut(self).cast();
         // Exclude tail padding. On Linux it could hold a fourth descriptor.
         msg.msg_controllen = self.header.cmsg_len;
+        msg.msg_control = core::ptr::from_mut(self).cast();
         msg
     }
 
@@ -58,7 +58,8 @@ pub(super) fn send_stdio(stream: &UnixStream) -> io::Result<()> {
     let mut part = fd::IoSliceMut::new(&mut byte);
     let msg = rights.message(&mut part);
     let socket = Fd::new(stream.as_raw_fd());
-    // SAFETY: msg points to the live iovec, byte and repr(C) rights until sendmsg returns.
+    // SAFETY: one live iovec borrows the marker. CMSG_LEN covers exactly the
+    // repr(C) header and three initialized ints, all live through sendmsg.
     let sent = unsafe { net::sendmsg(socket, &msg, net::MsgFlags::NO_SIGNAL) }.map_err(io::Error::other)?;
     if sent != 1 {
         return Err(io::ErrorKind::WriteZero.into());
@@ -78,19 +79,23 @@ pub(super) fn receive_stdio(stream: &UnixStream) -> io::Result<[OwnedFd; 3]> {
     let flags = net::MsgFlags::CMSG_CLOSE_ON_EXEC;
     #[cfg(target_os = "macos")]
     let flags = net::MsgFlags::NONE;
-    // SAFETY: the writable byte, iovec and aligned control buffer stay live for the call.
+    // SAFETY: the one-byte iovec and repr(C) control buffer are exclusively
+    // borrowed through recvmsg. CMSG_LEN ends at the third descriptor.
     let received = unsafe { net::recvmsg(socket, &mut msg, flags) }.map_err(io::Error::other)?;
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid blazed stdio transfer");
     if rights.header.cmsg_level != net::SOL_SOCKET || rights.header.cmsg_type != net::SCM_RIGHTS {
         return Err(invalid());
     }
-    // Own all delivered rights before rejecting a truncated or malformed transfer.
-    let used = usize::try_from(msg.msg_controllen.min(rights.header.cmsg_len)).map_err(io::Error::other)?;
+    // A second header plus a descriptor cannot fit on either ABI. Own every
+    // complete slot before rejecting even a truncated or mistagged transfer.
+    let used = usize::try_from(msg.msg_controllen.min(rights.header.cmsg_len).min(expected.cmsg_len))
+        .map_err(io::Error::other)?;
     let count = used.saturating_sub(size_of::<net::cmsghdr>()) / size_of::<i32>();
     let mut descriptors = [None, None, None];
     for (slot, raw) in descriptors.iter_mut().zip(rights.descriptors).take(count) {
         if raw >= 0 {
-            // SAFETY: each complete SCM_RIGHTS slot is a newly installed descriptor.
+            // SAFETY: the kernel replaces sender numbers with distinct new
+            // descriptors. Each complete SCM_RIGHTS slot is consumed once.
             *slot = Some(unsafe { OwnedFd::from_raw_fd(raw) });
         }
     }
@@ -100,6 +105,11 @@ pub(super) fn receive_stdio(stream: &UnixStream) -> io::Result<[OwnedFd; 3]> {
         return Err(invalid());
     }
     let [Some(input), Some(output), Some(error)] = descriptors else { return Err(invalid()) };
+    // A closed daemon stream can let recvmsg allocate 0, 1 or 2. Installing
+    // over an owned source with dup2 would leave its owner closing the target.
+    if [&input, &output, &error].iter().any(|fd| STDIO.contains(&fd.as_raw_fd())) {
+        return Err(invalid());
+    }
     #[cfg(target_os = "macos")]
     for descriptor in [&input, &output, &error] {
         fd::set_close_on_exec(Fd::new(descriptor.as_raw_fd()), true).map_err(io::Error::other)?;

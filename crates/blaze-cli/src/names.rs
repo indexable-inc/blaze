@@ -799,6 +799,9 @@ struct Reader {
     frame: Frame,
 }
 
+/// Keeps the arena behind copied queue descriptors alive without exposing the reader.
+pub(crate) struct QueueReader(std::rc::Rc<Reader>);
+
 impl Reader {
     /// The file at `path` under the checkout, held to the end of the command; `None` when
     /// there is none (or it could not be read: the reader that asked says what it lacked).
@@ -1923,10 +1926,12 @@ impl<'f> NamesWorld<'f> {
     /// The mixed queue can lend the immutable columns while the coordinator mutates Names.
     ///
     /// # Safety
-    /// The queue must join its workers and clear its column, job and export views before the
-    /// owning NamesWorld can be released. None of those views may escape into a filed result.
-    #[expect(unsafe_code, reason = "queue callers must join workers before releasing the owning world")]
-    pub(crate) unsafe fn world_for_queue(&self) -> &World<'f> {
+    /// Keep the lease through worker joins and destruction of all column, job and export
+    /// views. Only descriptors backed by the reader or command may outlive this borrow.
+    #[expect(unsafe_code, reason = "the queue must retain its reader lease until all workers join")]
+    pub(crate) unsafe fn world_for_queue(&self, lease: &mut Option<QueueReader>) -> &World<'f> {
+        let held = lease.get_or_insert_with(|| QueueReader(std::rc::Rc::clone(&self.reader)));
+        assert!(std::rc::Rc::ptr_eq(&held.0, &self.reader), "mixed names worlds in one queue");
         &self.world
     }
 
@@ -2712,10 +2717,11 @@ fn make_world<'f>(
         root: root.read_only(),
         frame: Frame::with_reserve(NAMES_FRAME, bstd::mem::Tag::Other).map_err(|_| NamesError::Frame)?,
     });
-    // SAFETY: Rc keeps the reader and arena at fixed addresses. The world owns the
-    // reader and all public views borrow the world. The mixed queue's copied columns
-    // can outlive that borrow only until it joins. Proc callers copy directories and
-    // script jobs copy their inputs. Construction errors own their diagnostic text.
+    // SAFETY: moving the Rc never moves its allocation. No owner mutates the reader
+    // or resets its frame. On error, later locals drop first and errors own their
+    // diagnostics. On success the Rc drops last in NamesWorld. The erased lifetime
+    // stays private: safe views reborrow self, proc directories and script inputs
+    // are copied, and world_for_queue retains another strong owner for copied views.
     #[expect(unsafe_code, reason = "the world owns the pinned reader and bounds the lifetime of its views")]
     let reader: &'static Reader = unsafe { &*std::rc::Rc::as_ptr(&reader_owner) };
     let frame = &reader.frame;

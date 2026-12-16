@@ -2357,6 +2357,8 @@ pub(crate) struct NamesQueue<'j, 'a> {
     /// Each admitted task's producers, (the task, a producer), handed to the times as tasks
     /// are filed ([`NamesQueue::finish`]).
     edges: Vec<(Name, Name), &'j Frame>,
+    // Drop after all queue entries that borrow the reader's arena.
+    reader: Option<crate::names::QueueReader>,
 }
 
 impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
@@ -2366,7 +2368,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
             uncommitted_snap: None, uncommitted_mapped: Vec::new_in(frame), early_digests: Vec::new_in(frame), shared_prepares: None,
             preparsed_outlines: None, lpt_critical_heights: Vec::new_in(Global), max_in_flight: 0,
             width: 1, order: BTreeMap::new_in(frame), waiting: Heap4::new_in(frame), running: BTreeMap::new_in(frame), answered: BTreeMap::new_in(frame),
-            scratch: BTreeMap::new_in(frame), ended: Vec::new_in(frame), edges: Vec::new_in(frame) }
+            scratch: BTreeMap::new_in(frame), ended: Vec::new_in(frame), edges: Vec::new_in(frame), reader: None }
     }
 
     pub(crate) fn is_empty(&self) -> bool { self.order.is_empty() }
@@ -2502,10 +2504,10 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
             Ok(made) => made,
             Err(why) => return Err(EngineCheckError::NamesWorld(why).into()),
         };
-        // SAFETY: the driver drains both queues before releasing Names construction. Jobs'
-        // column views stay in this queue and its joined workers, while results own their data.
-        #[expect(unsafe_code, reason = "the driver joins both queues before releasing Names construction")]
-        let world = unsafe { made.world_for_queue() };
+        // SAFETY: only arena- or command-backed descriptors enter jobs. Results own their
+        // data. drain joins workers and discards queued views before releasing the lease.
+        #[expect(unsafe_code, reason = "the queue holds the reader through worker joins")]
+        let world = unsafe { made.world_for_queue(&mut self.reader) };
         let at = names.crate_at(name.subject).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::WorldCrates, key: name })?;
         let runner = if stage.dag().is_none_or(|dag| dag.uses_proc_macro(at)) {
             NamesStage::runner(cx, names, made, handles, frame)
@@ -2870,21 +2872,19 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
     pub(crate) fn drain(&mut self, cx: &Cx) -> Result<(), CliError> {
         let mut error = None;
         while let Some((_, run)) = self.running.pop_first() {
-            if let Err(why) = run.handle.join(cx)
-                && error.is_none()
-            {
-                error = Some(CliError::Pool(why));
+            if let Err(why) = run.handle.join(cx) {
+                error.get_or_insert(CliError::Pool(why));
             }
             drop(run.output.lock().take());
             self.slots.release();
         }
         while let Some(handle) = self.ended.pop() {
-            if let Err(why) = handle.join(cx)
-                && error.is_none()
-            {
-                error = Some(CliError::Pool(why));
+            if let Err(why) = handle.join(cx) {
+                error.get_or_insert(CliError::Pool(why));
             }
         }
+        // A failed admission can leave jobs that never started.
+        self.waiting.clear();
         self.uncommitted_snap = None;
         self.uncommitted_mapped.clear();
         self.mapped.clear();
@@ -2892,6 +2892,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         self.shared_prepares = None;
         self.preparsed_outlines = None;
         self.lpt_critical_heights.clear();
+        self.reader = None;
         match error {
             Some(err) => Err(err),
             None => Ok(()),
