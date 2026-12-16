@@ -134,7 +134,7 @@ fn ct_eq_packed_u16_mask(vals: &[u16], packed: &[u8]) -> u8 {
     let mut diff = 0u8;
     for (&val, &[p_hi, p_lo]) in vals.iter().zip(packed.as_chunks::<2>().0) {
         let [hi, lo] = val.to_be_bytes();
-        diff |= (hi ^ p_hi) | (lo ^ p_lo);
+        diff |= core::hint::black_box((hi ^ p_hi) | (lo ^ p_lo));
     }
     let diff = core::hint::black_box(diff);
     let [mask, _] = (u16::from(diff).wrapping_sub(1) >> 8).to_le_bytes();
@@ -315,7 +315,7 @@ fn expand_ss24_to_ss32(ss24: &[u8; FRODO976_SS_LEN]) -> SharedSecret {
     xof.update(ss24);
     let mut out = [0u8; SHARED_SECRET_LEN];
     xof.finalize_xof().read(&mut out);
-    SharedSecret::from_bytes(out)
+    SharedSecret::take_from(&mut out)
 }
 
 fn derive_secret(ct: &[u8], key: &[u8; LEN_K], out: &mut [u8; FRODO976_SS_LEN]) {
@@ -670,6 +670,19 @@ impl fmt::Debug for Frodo976Ciphertext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_comparison_checks_both_bytes_of_every_word() {
+        let words = [0x1234, 0xabcd];
+        let packed = [0x12, 0x34, 0xab, 0xcd];
+        assert_eq!(ct_eq_packed_u16_mask(&words, &packed), 0xff);
+        assert_eq!(ct_eq_packed_u16_mask(&words, &packed[..3]), 0);
+        for i in 0..packed.len() {
+            let mut changed = packed;
+            changed[i] ^= 1;
+            assert_eq!(ct_eq_packed_u16_mask(&words, &changed), 0);
+        }
+    }
 
     fn compute_implicit_rejection(
         ct: &[u8; FRODO976_CT_LEN],

@@ -286,6 +286,9 @@ pub fn hkdf_expand_label(
 }
 
 /// RFC 8446 §7.1 `Derive-Secret(Secret, Label, Transcript-Hash)`.
+///
+/// # Panics
+/// Panics if the prefixed label or transcript hash exceeds 255 bytes.
 #[must_use]
 pub fn derive_secret(
     alg: HashAlgorithm,
@@ -295,7 +298,10 @@ pub fn derive_secret(
 ) -> SecretBytes {
     let len = alg.hash_len();
     let mut out = [0u8; MAX_HASH_LEN];
-    let _ok = hkdf_expand_label(alg, secret, label, transcript_hash, &mut out[..len]);
+    assert!(
+        hkdf_expand_label(alg, secret, label, transcript_hash, &mut out[..len]),
+        "HKDF-Expand-Label bounds exceeded"
+    );
     let res = SecretBytes::from_slice(&out[..len]);
     zeroize_bytes(&mut out);
     res
@@ -355,18 +361,24 @@ pub fn derive_traffic_key_and_iv(
 ) -> (SecretBytes, [u8; 12]) {
     let mut key_buf = [0u8; 32];
     let clamped_key = key_len.min(32);
-    let _k_ok = hkdf_expand_label(
-        alg,
-        traffic_secret.as_bytes(),
-        b"key",
-        &[],
-        &mut key_buf[..clamped_key],
+    assert!(
+        hkdf_expand_label(
+            alg,
+            traffic_secret.as_bytes(),
+            b"key",
+            &[],
+            &mut key_buf[..clamped_key],
+        ),
+        "HKDF-Expand-Label bounds exceeded"
     );
     let key = SecretBytes::from_slice(&key_buf[..clamped_key]);
     zeroize_bytes(&mut key_buf);
 
     let mut iv = [0u8; 12];
-    let _iv_ok = hkdf_expand_label(alg, traffic_secret.as_bytes(), b"iv", &[], &mut iv);
+    assert!(
+        hkdf_expand_label(alg, traffic_secret.as_bytes(), b"iv", &[], &mut iv),
+        "HKDF-Expand-Label bounds exceeded"
+    );
     (key, iv)
 }
 

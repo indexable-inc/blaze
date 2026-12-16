@@ -12,8 +12,10 @@
 //!   `PartialOrd`, `Ord`, `Div`, `Rem`, `Index`, `Display`, and transparent `Debug` (formatting
 //!   as `"Secret([REDACTED])"`). Secret data can only flow through constant-time operations or
 //!   leave via the explicit [`Secret::declassify_public`] boundary.
-//! - Every mask construction and memory zeroization passes through [`core::hint::black_box`] so
-//!   optimizing passes cannot re-introduce secret-dependent branches or elide secret wipes.
+//! - Mask construction and comparison use [`core::hint::black_box`] as a best-effort barrier.
+//!   Timing still depends on the target and generated code. Wipes overwrite every element,
+//!   pass the buffer through [`core::hint::black_box`], and emit a sequentially consistent
+//!   compiler fence over the supplied storage.
 
 use core::fmt;
 use core::hint::black_box;
@@ -342,20 +344,22 @@ pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> Choice {
     }
     let mut diff = 0u8;
     for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+        // Keep every byte comparison observable even after an earlier mismatch.
+        diff |= black_box(x ^ y);
     }
     Choice::from_u8_nz(diff).not()
 }
 
 macro_rules! zeroize_slice {
     ($vis:vis fn $name:ident($word:ty)) => {
-        /// Overwrite every element with zero and emit an optimization barrier to protect the wipe.
+        /// Overwrite every element with zero, barrier the buffer, and fence the wipe.
         #[inline]
         $vis fn $name(buf: &mut [$word]) {
             for slot in buf.iter_mut() {
                 *slot = 0;
             }
-            black_box(buf);
+            let _ = black_box(&*buf);
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
         }
     };
 }
@@ -364,7 +368,9 @@ zeroize_slice!(pub fn zeroize_bytes(u8));
 zeroize_slice!(pub fn zeroize_u16(u16));
 zeroize_slice!(pub fn zeroize_u32(u32));
 zeroize_slice!(pub fn zeroize_u64(u64));
+zeroize_slice!(pub(crate) fn zeroize_u128(u128));
 zeroize_slice!(pub(crate) fn zeroize_i16(i16));
+zeroize_slice!(pub(crate) fn zeroize_i32(i32));
 
 #[cfg(test)]
 mod tests {
@@ -498,6 +504,32 @@ mod tests {
         assert_eq!(format!("{arr_a:?}"), "Secret([REDACTED])");
         assert_eq!(Secret::ct_select(Choice::TRUE, arr_a, arr_b).declassify_public(), [0x12u8; 8]);
         assert_eq!(Secret::ct_select(Choice::FALSE, arr_a, arr_b).declassify_public(), [0x34u8; 8]);
+    }
+
+    #[test]
+    fn equality_mask_covers_every_byte() {
+        let a = [0xa5u8; 65];
+        let mut b = a;
+        assert_eq!(crate::ct_eq_mask(&a, &b), u8::MAX);
+        for i in 0..a.len() {
+            b[i] ^= 0x80;
+            assert_eq!(crate::ct_eq_mask(&a, &b), 0);
+            b[i] ^= 0x80;
+        }
+    }
+
+    #[test]
+    fn wipe_respects_slice_boundaries() {
+        let mut words = [u128::MAX; 4];
+        zeroize_u128(&mut words[1..3]);
+        zeroize_u128(&mut words[..0]);
+        assert_eq!(words, [u128::MAX, 0, 0, u128::MAX]);
+        let mut signed = [i16::MIN, -1, i16::MAX];
+        zeroize_i16(&mut signed);
+        assert_eq!(signed, [0; 3]);
+        let mut wide = [i32::MIN, -1, i32::MAX];
+        zeroize_i32(&mut wide);
+        assert_eq!(wide, [0; 3]);
     }
 
     #[test]

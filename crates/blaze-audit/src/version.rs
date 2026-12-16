@@ -2,9 +2,9 @@
 //!
 //! An advisory lists `patched` and `unaffected` ranges; a version is affected when it is in
 //! none of them. A range is a semver requirement (`>= 1.2.3`, `^0.4.1`, `>= 1.0, < 1.5`), and
-//! a version is in it when it satisfies every comparator **by order**: unlike cargo's rule
-//! for choosing a version, a pre-release is not left out of a range that names no
-//! pre-release, because `1.3.0-rc.1` after a `>= 1.2.3` fix has that fix. The comparators'
+//! a version is in it when it satisfies every comparator by SemVer precedence, ignoring
+//! build metadata. A pre-release such as `1.3.0-rc.1` has a `>= 1.2.3` fix, but a strict
+//! upper bound `< 1.3.0` excludes all pre-releases of that endpoint. The comparators'
 //! meaning is cargo's: `^` keeps the left-most non-zero part, `~` the minor (or the major when
 //! only it is given), `=` and a wildcard every part given, a bare version is `^`.
 
@@ -48,38 +48,37 @@ pub fn bounds(c: &Comparator<Global>) -> (Option<End>, Option<End>) {
     let (major, minor, patch) = (c.major, c.minor, c.patch);
     let given = Version { pre: c.pre.clone(), ..at(major, minor.unwrap_or(0), patch.unwrap_or(0)) };
     let whole = minor.is_some() && patch.is_some();
-    // The least version past every version that agrees with `c` on the parts it gives.
+    // Carry past a saturated component. No successor means the upper end is unbounded.
+    let next_major = || major.checked_add(1).map(|m| floor(m, 0, 0));
+    let next_minor = || minor.and_then(|m| m.checked_add(1)).map(|m| floor(major, m, 0)).or_else(next_major);
     let past_given = || match (minor, patch) {
-        (None, _) => floor(major + 1, 0, 0),
-        (Some(minor), None) => floor(major, minor + 1, 0),
-        (Some(minor), Some(patch)) => floor(major, minor, patch + 1),
+        (Some(m), Some(p)) => p.checked_add(1).map(|p| floor(major, m, p)).or_else(next_minor),
+        (None, _) | (Some(_), None) => next_minor(),
     };
     let low_of_given = || if c.pre.is_empty() { floor(given.major, given.minor, given.patch) } else { given.clone() };
     match c.op {
         Op::Exact if whole => (inclusive(given.clone()), inclusive(given)),
-        Op::Exact | Op::Wildcard => (inclusive(low_of_given()), exclusive(past_given())),
+        Op::Exact | Op::Wildcard => (inclusive(low_of_given()), past_given().and_then(exclusive)),
         Op::Greater if whole => (exclusive(given), None),
-        Op::Greater => (inclusive(past_given()), None),
+        Op::Greater => match past_given() {
+            Some(next) => (inclusive(next), None),
+            None => (exclusive(at(u64::MAX, u64::MAX, u64::MAX)), None),
+        },
         Op::GreaterEq => (inclusive(given), None),
+        Op::Less if c.pre.is_empty() => (None, exclusive(floor(major, minor.unwrap_or(0), patch.unwrap_or(0)))),
         Op::Less => (None, exclusive(given)),
         Op::LessEq if whole => (None, inclusive(given)),
-        Op::LessEq => (None, exclusive(past_given())),
-        Op::Tilde => {
-            let high = match minor {
-                None => floor(major + 1, 0, 0),
-                Some(minor) => floor(major, minor + 1, 0),
-            };
-            (inclusive(given), exclusive(high))
-        }
+        Op::LessEq => (None, past_given().and_then(exclusive)),
+        Op::Tilde => (inclusive(given), next_minor().and_then(exclusive)),
         Op::Caret => {
-            let high = match (major, minor, patch) {
-                (0, None, _) => floor(1, 0, 0),
-                (0, Some(0), None) => floor(0, 1, 0),
-                (0, Some(0), Some(patch)) => floor(0, 0, patch + 1),
-                (0, Some(minor), _) => floor(0, minor + 1, 0),
-                (major, _, _) => floor(major + 1, 0, 0),
+            let high = if major != 0 {
+                next_major()
+            } else if minor == Some(0) {
+                past_given()
+            } else {
+                next_minor()
             };
-            (inclusive(given), exclusive(high))
+            (inclusive(given), high.and_then(exclusive))
         }
     }
 }
@@ -87,8 +86,14 @@ pub fn bounds(c: &Comparator<Global>) -> (Option<End>, Option<End>) {
 /// Whether `version` satisfies `c`, by order.
 pub fn admits(c: &Comparator<Global>, version: &Version<Global>) -> bool {
     let (low, high) = bounds(c);
-    let above = low.is_none_or(|it| if it.inclusive { version >= &it.at } else { version > &it.at });
-    let below = high.is_none_or(|it| if it.inclusive { version <= &it.at } else { version < &it.at });
+    let above = low.is_none_or(|it| {
+        let order = version.cmp_precedence(&it.at);
+        order.is_gt() || (it.inclusive && order.is_eq())
+    });
+    let below = high.is_none_or(|it| {
+        let order = version.cmp_precedence(&it.at);
+        order.is_lt() || (it.inclusive && order.is_eq())
+    });
     above && below
 }
 
@@ -120,11 +125,16 @@ pub fn fix(patched: &[VersionReq<Global>], version: &Version<Global>) -> Option<
     for req in patched {
         // Where the range starts: its highest low end, the pre-release floor `-0` dropped
         // (no one publishes `-0`; the release is what a person asks for).
-        let Some(low) = req.comparators.iter().filter_map(|c| bounds(c).0.map(|it| it.at)).max() else {
+        let Some(low) = req.comparators.iter()
+            .filter_map(|c| bounds(c).0.map(|it| it.at))
+            .max_by(Version::cmp_precedence)
+        else {
             continue;
         };
         let low = if low.pre.as_str() == "0" { Version { pre: Prerelease::EMPTY, ..low } } else { low };
-        if within(req, &low) && &low > version && least.as_ref().is_none_or(|it| &low < it) {
+        if within(req, &low) && low.cmp_precedence(version).is_gt()
+            && least.as_ref().is_none_or(|it| low.cmp_precedence(it).is_lt())
+        {
             least = Some(low);
         }
     }

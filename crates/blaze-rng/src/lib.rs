@@ -60,11 +60,21 @@ impl SplitMix64 {
         (self.next_u64() >> 32) as u32
     }
 
-    /// `next_u64() % n`: below `n`, and 0 when `n` is 0.
+    /// Uniform below `n` by rejection sampling. A zero bound consumes one draw and returns 0.
     #[inline]
     pub fn below(&mut self, n: u64) -> u64 {
-        let draw = self.next_u64();
-        if n == 0 { 0 } else { draw % n }
+        let mut draw = self.next_u64();
+        if n == 0 {
+            return 0;
+        }
+        // Skip the first 2^64 mod n values so each residue has equally many representatives.
+        if draw < n {
+            let threshold = n.wrapping_neg() % n;
+            while draw < threshold {
+                draw = self.next_u64();
+            }
+        }
+        draw % n
     }
 
     /// [`SplitMix64::below`] for an index into something `len` long.
@@ -207,9 +217,7 @@ mod tests {
         z ^ (z >> 31)
     }
 
-    /// `blaze_core::sim::Rng` and `blaze-check`'s `rng::Rng` as they were, the same code in
-    /// both. Its `below(0)` drew nothing; [`SplitMix64::below`] draws, so their streams agree
-    /// everywhere but after a draw below 0.
+    /// Simulator-style draws with an independent full-width sampling calculation.
     struct Kept(u64);
 
     impl Kept {
@@ -218,7 +226,17 @@ mod tests {
         }
 
         fn below(&mut self, n: u64) -> u64 {
-            if n == 0 { 0 } else { self.next_u64() % n }
+            if n == 0 {
+                self.next_u64();
+                return 0;
+            }
+            let threshold = (1u128 << 64) % u128::from(n);
+            loop {
+                let draw = self.next_u64();
+                if u128::from(draw) >= threshold {
+                    return draw % n;
+                }
+            }
         }
 
         fn one_in(&mut self, n: u32) -> bool {
@@ -248,6 +266,21 @@ mod tests {
         };
         assert_eq!(draws(7), draws(7));
         assert_ne!(draws(7), draws(8));
+    }
+
+    #[test]
+    fn rejection_consumes_only_the_incomplete_prefix() {
+        // The first draw is mix(0), the second is the first known output from seed zero.
+        for n in [3, (1u64 << 63) + 1, u64::MAX] {
+            let mut rng = SplitMix64::new(GAMMA.wrapping_neg());
+            assert_eq!(rng.below(n), 0xe220_a839_7b1d_cdafu64 % n);
+            assert_eq!(rng.state(), GAMMA);
+        }
+        for n in [0, 1, 1u64 << 63] {
+            let mut rng = SplitMix64::new(GAMMA.wrapping_neg());
+            assert_eq!(rng.below(n), 0);
+            assert_eq!(rng.state(), 0);
+        }
     }
 
     #[test]
@@ -298,14 +331,16 @@ mod tests {
     fn matches_the_reference() {
         blaze_sim::check(Config::DEFAULT, |tape| {
             let seed: u64 = tape.int("seed");
-            let n: u64 = tape.int_in(1..=u64::MAX - 1, "n");
+            let n: u64 = tape.int("n");
             let len: usize = tape.int_in(0..=39, "len");
             let mut state = seed;
             let mut rng = SplitMix64::new(seed);
             for _ in 0..16 {
                 assert_eq!(rng.next_u64(), reference(&mut state));
             }
-            assert_eq!(rng.below(n), reference(&mut state) % n);
+            let mut expected_rng = Kept(state);
+            assert_eq!(rng.below(n), expected_rng.below(n));
+            state = expected_rng.0;
             assert_eq!(rng.next_u32(), (reference(&mut state) >> 32) as u32);
             assert_eq!(rng.state(), state);
             assert_eq!(mix(seed), reference(&mut seed.wrapping_sub(GAMMA)));
@@ -321,8 +356,7 @@ mod tests {
         });
     }
 
-    /// The simulator's and the model checker's draws, as they call them (`below` of a
-    /// nonzero bound, `one_in` of a `u32`, `shuffle`), are the old copy's.
+    /// Simulator and model checker operations consume the same draws as the reference.
     #[test]
     fn matches_the_kept_copy() {
         blaze_sim::check(Config::DEFAULT, |tape| {

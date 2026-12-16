@@ -14,7 +14,7 @@ use blaze_pqc::aes_gcm::{
 };
 use blaze_pqc::zeroize_bytes;
 
-use crate::error::RecordError;
+use crate::error::{HandshakeError, RecordError};
 use crate::key_schedule::{HashAlgorithm, SecretBytes, derive_traffic_key_and_iv};
 
 /// TLS record header length in bytes (`type(1) || legacy_version(2) || length(2)`).
@@ -148,6 +148,18 @@ impl ContentType {
     }
 }
 
+/// RFC 8446 §5.1 requires consecutive fragments of a handshake message.
+/// For encrypted records, check the authenticated inner type.
+pub(crate) fn check_handshake_fragment(ct: ContentType, pending: bool) -> Result<(), HandshakeError> {
+    if pending && ct != ContentType::Handshake {
+        return Err(HandshakeError::UnexpectedMessage {
+            expected: "handshake continuation",
+            got: ct.to_u8(),
+        });
+    }
+    Ok(())
+}
+
 enum AeadEngine {
     Aes128(Aes128Gcm),
     Aes256(Aes256Gcm),
@@ -160,12 +172,16 @@ impl AeadEngine {
             CipherSuite::TlsAes128GcmSha256 => {
                 let mut k = [0u8; AES128_KEY_LEN];
                 k.copy_from_slice(&key_bytes[..AES128_KEY_LEN]);
-                Self::Aes128(Aes128Gcm::new(k))
+                let engine = Self::Aes128(Aes128Gcm::new(k));
+                zeroize_bytes(&mut k);
+                engine
             }
             CipherSuite::TlsAes256GcmSha384 => {
                 let mut k = [0u8; AES256_KEY_LEN];
                 k.copy_from_slice(&key_bytes[..AES256_KEY_LEN]);
-                Self::Aes256(Aes256Gcm::new(k))
+                let engine = Self::Aes256(Aes256Gcm::new(k));
+                zeroize_bytes(&mut k);
+                engine
             }
             CipherSuite::TlsChacha20Poly1305Sha256 => {
                 let mut k = [0u8; CHACHA20_KEY_LEN];
@@ -286,7 +302,8 @@ impl RecordCipher {
     ///
     /// On success, strips RFC 8446 §5.4 trailing zero padding and inner content type byte,
     /// returning `(inner_content_type, plaintext_len)` where plaintext lives in `payload[..plaintext_len]`.
-    /// On failure, wipes `payload` to zeros and does NOT advance `seq`.
+    /// Authentication consumes a sequence number even if the inner plaintext is malformed.
+    /// On any error after decryption, wipes the entire payload.
     pub fn open_record(
         &mut self,
         header: [u8; RECORD_HEADER_LEN],
@@ -316,14 +333,18 @@ impl RecordCipher {
             end -= 1;
         }
         if end == 0 {
+            zeroize_bytes(payload);
             return Err(RecordError::EmptyInnerPlaintext);
         }
         let ct_byte = payload[end - 1];
-        let inner_ct =
-            ContentType::from_u8(ct_byte).ok_or(RecordError::InvalidInnerContentType(ct_byte))?;
+        let Some(inner_ct) = ContentType::from_u8(ct_byte) else {
+            zeroize_bytes(payload);
+            return Err(RecordError::InvalidInnerContentType(ct_byte));
+        };
         let plain_len = end - 1;
         let cap = max_plaintext.min(MAX_PLAINTEXT_LEN);
         if plain_len > cap {
+            zeroize_bytes(payload);
             return Err(RecordError::OversizedPlaintext { len: plain_len, max: cap });
         }
         Ok((inner_ct, plain_len))

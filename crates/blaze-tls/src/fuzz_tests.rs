@@ -927,15 +927,26 @@ fn fuzz_tls13_server_hello_and_downgrade_sentinels() {
         conn.process_new_packets(&roots).map(|_| ())
     };
 
-    // 1. Downgrade sentinels (RFC 8446 §4.1.3): TLS 1.2 & TLS 1.1 downgrade randoms without
-    //    TLS 1.3 supported_versions, and explicit TLS 1.2 / 1.1 / 1.0 / SSL 3.0 versions.
-    let mut rand_down12 = [0xAAu8; 32];
-    rand_down12[24..32].copy_from_slice(&DOWNGRADE_TLS12_SENTINEL);
-    let mut rand_down11 = [0xBBu8; 32];
-    rand_down11[24..32].copy_from_slice(&DOWNGRADE_TLS11_SENTINEL);
+    // 1. Isolate the downgrade sentinel from missing or invalid supported_versions.
+    for sentinel in [DOWNGRADE_TLS12_SENTINEL, DOWNGRADE_TLS11_SENTINEL] {
+        let mut random = [0xAA; 32];
+        random[24..].copy_from_slice(&sentinel);
+        let sh = build_server_hello_msg(
+            random,
+            &session_id,
+            CipherSuite::TlsAes128GcmSha256.wire_code(),
+            Some(TLS_VERSION_13),
+            Some((NamedGroup::X25519.wire_code(), &server_x_pk)),
+            None,
+        );
+        assert!(matches!(
+            run_server_hello_wire(TlsPolicy::ClassicalOnly, sh.as_slice()),
+            Err(TlsError::Handshake(HandshakeError::InvalidServerHello("TLS downgrade sentinel")))
+        ));
+    }
 
-    let sh_no_sv_down12 = build_server_hello_msg(
-        rand_down12,
+    let sh_no_sv = build_server_hello_msg(
+        [0xBB; 32],
         &session_id,
         CipherSuite::TlsAes128GcmSha256.wire_code(),
         None,
@@ -943,26 +954,13 @@ fn fuzz_tls13_server_hello_and_downgrade_sentinels() {
         None,
     );
     assert!(matches!(
-        run_server_hello_wire(TlsPolicy::ClassicalOnly, sh_no_sv_down12.as_slice()),
-        Err(TlsError::Handshake(HandshakeError::MissingExtension(0x002B)))
-    ));
-
-    let sh_no_sv_down11 = build_server_hello_msg(
-        rand_down11,
-        &session_id,
-        CipherSuite::TlsAes128GcmSha256.wire_code(),
-        None,
-        Some((NamedGroup::X25519.wire_code(), &server_x_pk)),
-        None,
-    );
-    assert!(matches!(
-        run_server_hello_wire(TlsPolicy::ClassicalOnly, sh_no_sv_down11.as_slice()),
+        run_server_hello_wire(TlsPolicy::ClassicalOnly, sh_no_sv.as_slice()),
         Err(TlsError::Handshake(HandshakeError::MissingExtension(0x002B)))
     ));
 
     for bad_ver in [0x0300u16, 0x0301, 0x0302, 0x0303, 0x0305, 0x7F12] {
         let sh = build_server_hello_msg(
-            rand_down12,
+            [0xAA; 32],
             &session_id,
             CipherSuite::TlsAes128GcmSha256.wire_code(),
             Some(bad_ver),
@@ -1213,7 +1211,8 @@ fn build_valid_handshake_fixture() -> HandshakeFixture {
         None,
     );
     let valid_ee = frame_handshake_msg::<32>(8, &[0x00, 0x00]); // empty EncryptedExtensions
-    let valid_cr = frame_handshake_msg::<32>(13, &[0x00, 0x00, 0x00]); // empty CertificateRequest
+    // Empty initial handshake context, signature_algorithms containing Ed25519.
+    let valid_cr = frame_handshake_msg::<32>(13, &[0, 0, 8, 0, 13, 0, 4, 0, 2, 8, 7]);
 
     // Server Certificate message: context_len(1)=0 || list_len(3) || cert_len(3) || der || exts(2)=0
     let mut cert_entry = StackBuf::<1100>::new();

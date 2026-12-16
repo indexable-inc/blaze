@@ -730,10 +730,14 @@ impl SlhDsaShake128sSecretKey {
         &self,
         msg: &[u8],
         ctx: &[u8],
-        opt_rand: Option<[u8; N]>,
+        mut opt_rand: Option<[u8; N]>,
     ) -> Result<SlhDsaShake128sSignature, SlhDsaError> {
-        let ctx_len =
-            u8::try_from(ctx.len()).map_err(|_| SlhDsaError::ContextTooLong { len: ctx.len() })?;
+        let ctx_len = u8::try_from(ctx.len()).map_err(|_| {
+            if let Some(rand) = opt_rand.as_mut() {
+                zeroize_bytes(rand);
+            }
+            SlhDsaError::ContextTooLong { len: ctx.len() }
+        })?;
 
         let mut sk_seed = [0u8; N];
         let mut sk_prf = [0u8; N];
@@ -752,9 +756,10 @@ impl SlhDsaShake128sSecretKey {
             pk_root.copy_from_slice(s);
         }
 
-        let mut addrnd = opt_rand.unwrap_or(pk_seed);
-        let r = prf_msg(&sk_prf, &addrnd, ctx_len, ctx, msg);
-        zeroize_bytes(&mut addrnd);
+        let r = prf_msg(&sk_prf, opt_rand.as_ref().unwrap_or(&pk_seed), ctx_len, ctx, msg);
+        if let Some(rand) = opt_rand.as_mut() {
+            zeroize_bytes(rand);
+        }
         let digest = h_msg(&r, &pk_seed, &pk_root, ctx_len, ctx, msg);
         let (md, mut idx_tree, mut idx_leaf) = split_digest(&digest);
 
@@ -922,6 +927,10 @@ mod tests {
 
         // Context > 255 bytes is rejected.
         let long_ctx = [0x41u8; 256];
+        assert_eq!(
+            sk.sign(msg, &long_ctx, Some([0x55; N])).err(),
+            Some(SlhDsaError::ContextTooLong { len: 256 })
+        );
         assert_eq!(
             sk.sign(msg, &long_ctx, None).err(),
             Some(SlhDsaError::ContextTooLong { len: 256 })

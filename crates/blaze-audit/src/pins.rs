@@ -162,7 +162,9 @@ impl SourcePins {
         let from = match (url, commit) {
             (Some(url), Some(commit)) => Some((url, commit)),
             (None, None) => None,
-            _ => return Err(bad("has an `[advisories]` with one of `url` and `commit`: both or neither".to_owned())),
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(bad("has an `[advisories]` with one of `url` and `commit`: both or neither".to_owned()));
+            }
         };
         self.advisories = Some(DatabasePin { from, tree });
         Ok(())
@@ -211,7 +213,7 @@ impl SourcePins {
             (None, Some(new)) => said.push(format!("+ advisories {}", new.tree)),
             (Some(was), Some(new)) if was != new => said.push(format!("~ advisories {} → {}", was.tree, new.tree)),
             (Some(_), None) => said.push("- advisories".to_owned()),
-            _ => {}
+            (None, None) | (Some(_), Some(_)) => {}
         }
         said
     }

@@ -469,6 +469,11 @@ pub(super) fn count32(len: usize) -> u32 {
 // === TCB START: Independent LRAT/RUP Checker (Zero Search, Zero Heuristics) ===
 // =================================================================================================
 
+// Absolute limits also bound dense allocations across many small ID gaps.
+const MAX_LRAT_VARS: u32 = 4_000_000;
+const MAX_LRAT_CLAUSES: u32 = 16_000_000;
+const MAX_LRAT_MAX_ID: u32 = 16_000_000;
+
 /// Maximum clause ID gap in a single LRAT step (guards against OOM on corrupt inputs).
 const MAX_LRAT_ID_GAP: u32 = 1_048_576;
 
@@ -498,15 +503,25 @@ using alloc: Alloc<'a>
                 return Err(format_scratch(alloc, format_args!("duplicate DIMACS header")));
             }
             let (nv, nc) = parse_dimacs_header(line)?;
-            if nv > i32::MAX.cast_unsigned() {
+            if nv > MAX_LRAT_VARS || nc > MAX_LRAT_CLAUSES {
                 return Err(format_scratch(
                     alloc,
-                    format_args!("CNF num_vars {nv} exceeds i32::MAX"),
+                    format_args!("CNF exceeds checker limits ({nv} variables, {nc} clauses)"),
+                ));
+            }
+            // Even empty clauses require a zero and a separator (except the last).
+            let capacity = usize::try_from(nc).map_err(|_| {
+                format_scratch(alloc, format_args!("CNF clause count {nc} does not fit usize"))
+            })?;
+            if capacity > cnf_text.len() / 2 + 1 {
+                return Err(format_scratch(
+                    alloc,
+                    format_args!("CNF too short for {nc} clauses"),
                 ));
             }
             num_vars = Some(nv);
             declared_clauses = nc;
-            clauses.0.reserve(idx(nc));
+            clauses.0.reserve(capacity);
             continue;
         }
         let Some(nv) = num_vars else {
@@ -518,7 +533,15 @@ using alloc: Alloc<'a>
         for tok in line.split_ascii_whitespace() {
             let lit = parse_i32_tok(Some(tok))?;
             if lit == 0 {
-                let end = count32(lit_pool.0.len());
+                if clauses.0.len() > idx(declared_clauses) {
+                    return Err(format_scratch(
+                        alloc,
+                        format_args!("CNF has more than {declared_clauses} clauses"),
+                    ));
+                }
+                let end = u32::try_from(lit_pool.0.len()).map_err(|_| {
+                    format_scratch(alloc, format_args!("CNF literal pool exceeds u32"))
+                })?;
                 clauses.0.push(Some((cur_start, end - cur_start)));
                 cur_start = end;
                 in_clause = false;
@@ -560,6 +583,9 @@ fn verify_lrat_unsat<'a>(
 ) -> Result<u32, Guarded<'a, String>>
 using alloc: Alloc<'a>
 {
+    if num_vars > MAX_LRAT_VARS {
+        return Err(format_scratch(alloc, format_args!("LRAT variable limit exceeded: {num_vars}")));
+    }
     let mut vals: Guarded<'a, Vec<i8>> = guard(Vec::from_elem(0i8, idx(num_vars) + 1), alloc);
     let mut trail: Guarded<'a, Vec<u32>> = guard(Vec::new(), alloc);
     let mut step_lits: Guarded<'a, Vec<i32>> = guard(Vec::new(), alloc);
@@ -577,6 +603,9 @@ using alloc: Alloc<'a>
         let id = parse_u32_tok(it.next())?;
         if id == 0 {
             return Err(format_scratch(alloc, format_args!("LRAT step ID must be positive")));
+        }
+        if id > MAX_LRAT_MAX_ID {
+            return Err(format_scratch(alloc, format_args!("LRAT step ID {id} exceeds limit")));
         }
         let Some(second) = it.next() else {
             return Err(format_scratch(alloc, format_args!("truncated LRAT line for step {id}")));
@@ -690,7 +719,15 @@ using alloc: Alloc<'a>
             };
             let mut unit_lit: i32 = 0;
             let mut unassigned: u32 = 0;
-            for &hlit in &lit_pool.0.as_slice()[idx(start)..idx(start + len)] {
+            let Some(hint) = start.checked_add(len)
+                .and_then(|end| lit_pool.0.as_slice().get(idx(start)..idx(end)))
+            else {
+                return Err(format_scratch(
+                    alloc,
+                    format_args!("LRAT step {id}: invalid literal range for hint {hint_id}"),
+                ));
+            };
+            for &hlit in hint {
                 let v = tcb_lit_val(&vals.0, hlit);
                 if v == 1 {
                     tcb_undo(&mut vals.0, &mut trail.0);
@@ -726,14 +763,25 @@ using alloc: Alloc<'a>
             ));
         }
 
+        let start = u32::try_from(lit_pool.0.len()).map_err(|_| {
+            format_scratch(alloc, format_args!("LRAT step {id}: literal pool exceeds u32"))
+        })?;
+        let len = u32::try_from(step_lits.0.len()).map_err(|_| {
+            format_scratch(alloc, format_args!("LRAT step {id}: clause length exceeds u32"))
+        })?;
+        if start.checked_add(len).is_none() {
+            return Err(format_scratch(
+                alloc,
+                format_args!("LRAT step {id}: literal pool offset overflow"),
+            ));
+        }
         while clauses.0.len() <= idx(id) {
             clauses.0.push(None);
         }
-        let start = count32(lit_pool.0.len());
         for &lit in step_lits.0.as_slice() {
             lit_pool.0.push(lit);
         }
-        clauses.0[idx(id)] = Some((start, count32(step_lits.0.len())));
+        clauses.0[idx(id)] = Some((start, len));
         max_id = id;
         steps_verified += 1;
         if step_lits.0.is_empty() {
@@ -3092,6 +3140,42 @@ mod tests {
         })
         .expect("all solver allocations must be released");
         assert!(events > 0);
+    }
+
+    #[test]
+    fn lrat_bounds_header_allocations_and_step_ids() {
+        let a = alloc();
+        with alloc = a {
+            for (cnf, reason) in [
+                ("p cnf 4000001 0", "CNF exceeds checker limits"),
+                ("p cnf 1 16000001", "CNF exceeds checker limits"),
+                ("p cnf 1 1000", "CNF too short"),
+                ("p cnf 1 0\n0", "CNF has more than"),
+            ] {
+                let err = verify_lrat_text(cnf, "").expect_err("invalid CNF");
+                assert!(err.0.as_str().starts_with(reason));
+            }
+            // Deletions bypass the per-addition gap check but still need an absolute cap.
+            let cnf = "p cnf 1 2\n1 0\n-1 0\n";
+            assert!(verify_lrat_text(cnf, "16000000 d 0\n3 0 1 2 0").is_ok());
+            assert!(verify_lrat_text(cnf, "16000001 d 0\n3 0 1 2 0").is_err());
+        }
+    }
+
+    #[test]
+    fn lrat_rejects_overflowing_and_out_of_pool_hint_ranges() {
+        let a = alloc();
+        with alloc = a {
+            for span in [(u32::MAX, 1), (0, 1)] {
+                let mut clauses = guard(super::Vec::new(), a);
+                clauses.0.push(None);
+                clauses.0.push(Some(span));
+                let pool = guard(super::Vec::new(), a);
+                let err = super::verify_lrat_unsat(0, 1, pool, clauses, "2 0 1 0")
+                    .expect_err("bad hint span");
+                assert!(err.0.as_str().contains("invalid literal range"));
+            }
+        }
     }
 
     #[test]

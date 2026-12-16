@@ -30,7 +30,7 @@ use core::fmt;
 use bstd::brand::LinearGuard;
 use bstd::cap::{Alloc, DropWith, Vec};
 
-use crate::signing::Ed25519SigningKey;
+use crate::signing::{Ed25519SigningKey, ct_eq_32, ct_is_zero_32};
 use crate::tlog::{
     self, InclusionProof, SignedTreeHead, SignerSignature, ThresholdError, ThresholdPolicy,
     ThresholdProof, TlogError, verify_release_in_log, verify_threshold,
@@ -488,10 +488,10 @@ pub fn verify_hop_chain(
             if hop.hop_index != 0 {
                 return Err(HopChainError::InvalidGenesisIndex { actual: hop.hop_index });
             }
-            if hop.prev_hop_hash != [0u8; 32] {
+            if !ct_is_zero_32(&hop.prev_hop_hash) {
                 return Err(HopChainError::NonZeroGenesisPrevHash { actual: hop.prev_hop_hash });
             }
-            if hop.compiler_hash != expected_genesis_mblaze {
+            if !ct_eq_32(&hop.compiler_hash, &expected_genesis_mblaze) {
                 return Err(HopChainError::GenesisCompilerMismatch {
                     expected: expected_genesis_mblaze,
                     actual: hop.compiler_hash,
@@ -504,17 +504,17 @@ pub fn verify_hop_chain(
                     actual: hop.hop_index,
                 });
             }
-            if hop.prev_hop_hash == [0u8; 32] {
+            if ct_is_zero_32(&hop.prev_hop_hash) {
                 return Err(HopChainError::ZeroNonGenesisPrevHash { hop_index: expected_index });
             }
-            if hop.prev_hop_hash != prev_digest {
+            if !ct_eq_32(&hop.prev_hop_hash, &prev_digest) {
                 return Err(HopChainError::BrokenPrevHopHash {
                     hop_index: expected_index,
                     expected: prev_digest,
                     actual: hop.prev_hop_hash,
                 });
             }
-            if hop.compiler_hash != prev_output_seed {
+            if !ct_eq_32(&hop.compiler_hash, &prev_output_seed) {
                 return Err(HopChainError::BrokenCompilerLink {
                     hop_index: expected_index,
                     expected: prev_output_seed,
@@ -556,12 +556,12 @@ pub fn verify_latest_hop_with_tlog(
         return Err(HopChainError::InvalidVersionTag { hop_index: latest.hop.hop_index });
     }
     if latest.hop.hop_index == 0 {
-        if latest.hop.prev_hop_hash != [0u8; 32] {
+        if !ct_is_zero_32(&latest.hop.prev_hop_hash) {
             return Err(HopChainError::NonZeroGenesisPrevHash {
                 actual: latest.hop.prev_hop_hash,
             });
         }
-    } else if latest.hop.prev_hop_hash == [0u8; 32] {
+    } else if ct_is_zero_32(&latest.hop.prev_hop_hash) {
         return Err(HopChainError::ZeroNonGenesisPrevHash { hop_index: latest.hop.hop_index });
     }
     let expected_tree_size = u64::from(latest.hop.hop_index) + 1;

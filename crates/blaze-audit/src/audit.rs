@@ -59,7 +59,7 @@ pub fn verify_database(pins: &SourcePins, path: &str, found: &Digest) -> Result<
             "the advisory database at `{path}` is not pinned in `blaze.lock` (rule `{WEAK_SOURCE_PIN}`): its tree is \
              {found}; run `blaze audit pin` to record it, and review the diff"
         ))),
-        Some(pin) if &pin.tree != found => Err(refused(format!(
+        Some(pin) if !crate::ct_eq_digest(&pin.tree, found) => Err(refused(format!(
             "the advisory database at `{path}` has the tree {found}, not the {} `blaze.lock` pins (rule \
              `{WEAK_SOURCE_PIN}`): it changed since it was pinned; pin it again with `blaze audit pin` once the \
              change is known",
@@ -132,9 +132,10 @@ fn chain(lock: &Lock<'_>, parent: &[Option<usize>], at: usize) -> Vec<String, Gl
     let mut here = Some(at);
     // Bounded: a parent is set once, from a package already seen, so the chain has no cycle
     // and at most one step a package.
-    while let Some(it) = here
-        && out.len() <= lock.packages.len()
-    {
+    while let Some(it) = here {
+        if out.len() > lock.packages.len() {
+            break;
+        }
         out.push(named(&lock.packages[it]));
         here = parent[it];
     }
@@ -152,18 +153,21 @@ pub fn audit(input: Input<'_>) -> Report {
     // The locked package a refusal is about: the least version of that name from that source,
     // so it does not depend on the order of the lock's packages.
     let find = |why: &PinRefused| {
-        let from = |it: &Package<'_>| match (why, &it.source) {
-            (
-                PinRefused::Missing { url, commit, .. }
-                | PinRefused::Mismatch { url, commit, .. }
-                | PinRefused::Tree { url, commit, .. }
-                | PinRefused::NoCommit { url, commit, .. },
-                Source::Git { url: u, commit: c, .. },
-            ) => u.as_str() == url.as_str() && c.as_str() == commit.as_str(),
-            (PinRefused::NoChecksum { version, registry, .. }, Source::Registry { .. }) => {
-                it.source_text.as_str() == registry.as_str() && &it.version.to_string() == version
-            }
-            _ => false,
+        let from = |it: &Package<'_>| match why {
+            PinRefused::Missing { url, commit, .. }
+            | PinRefused::Mismatch { url, commit, .. }
+            | PinRefused::Tree { url, commit, .. }
+            | PinRefused::NoCommit { url, commit, .. } => match &it.source {
+                Source::Git { url: u, commit: c, .. } => u.as_str() == url.as_str() && c.as_str() == commit.as_str(),
+                Source::Registry { .. } | Source::Path => false,
+            },
+            PinRefused::NoChecksum { version, registry, .. } => match &it.source {
+                Source::Registry { .. } => {
+                    it.source_text.as_str() == registry.as_str() && &it.version.to_string() == version
+                }
+                Source::Git { .. } | Source::Path => false,
+            },
+            PinRefused::OutsidePath { .. } => false,
         };
         (0..lock.packages.len())
             .filter(|&at| lock.packages[at].name.as_str() == why.package() && from(&lock.packages[at]))

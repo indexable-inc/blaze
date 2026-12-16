@@ -40,7 +40,7 @@ fn line_of(value: &blaze_data::Value<alloc::alloc::Global>) -> Result<Line<'_>, 
         vers: c.field("vers")?.text()?,
         yanked: match c.field_opt("yanked")? {
             Some(field) if !field.is_null() => field.get::<bool>()?,
-            _ => false,
+            Some(_) | None => false,
         },
     })
 }
@@ -69,8 +69,12 @@ pub fn yanked(package: &str, version: &blaze_semver::Version<Global>, bytes: &[u
         if !line.name.eq_ignore_ascii_case(package) {
             return Yanked::NotChecked(format!("line {} of its index file is of `{}`", at + 1, line.name));
         }
-        if blaze_semver::Version::parse_in(&line.vers, blaze_semver::Limits::CARGO, Global).is_ok_and(|it| &it == version) {
-            found = Some(line.yanked);
+        match blaze_semver::Version::parse_in(line.vers, blaze_semver::Limits::CARGO, Global) {
+            Ok(it) if &it == version => found = Some(line.yanked),
+            Ok(_) => {}
+            Err(why) => {
+                return Yanked::NotChecked(format!("line {} of its index file has an invalid version: {why}", at + 1));
+            }
         }
     }
     match found {

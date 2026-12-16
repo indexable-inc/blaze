@@ -5,6 +5,39 @@ use blaze_sim::Config;
 
 use super::*;
 
+#[test]
+fn hmac_clears_chaining_words_and_buffered_bytes() {
+    assert!(core::mem::needs_drop::<HmacSha256>());
+    let mut mac = HmacSha256::new(&[0xa5; 65]);
+    mac.update(b"partial");
+    for hash in [&mut mac.inner, &mut mac.outer] {
+        hash.clear();
+        assert_eq!(hash.state, [0; 8]);
+        assert_eq!(hash.pending, [0; 64]);
+        assert_eq!((hash.pending_len, hash.len), (0, 0));
+    }
+}
+
+#[test]
+fn last_representable_byte_and_empty_update() {
+    let mut hash = Sha256::new();
+    hash.len = u64::MAX / 8 - 1;
+    hash.pending_len = 62;
+    hash.update(&[1]);
+    assert_eq!(hash.len, u64::MAX / 8);
+    let digest = hash.finish();
+    assert_eq!(hash.update(&[]).finish(), digest);
+}
+
+#[test]
+#[should_panic(expected = "SHA-256 message too long")]
+fn update_rejects_unrepresentable_bit_length() {
+    let mut hash = Sha256::new();
+    hash.len = u64::MAX / 8 - 1;
+    hash.pending_len = 62;
+    hash.update(&[1, 2]);
+}
+
 #[cfg(not(blaze_check))]
 #[global_allocator]
 static ALLOC: blaze_alloc_count::Counting = blaze_alloc_count::Counting;

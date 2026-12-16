@@ -107,7 +107,7 @@ fn xwing_combiner(
     h.update(ct_x);
     h.update(pk_x);
     h.update(&XWING_LABEL);
-    SharedSecret::from_bytes(h.finalize())
+    SharedSecret::take_from(&mut h.finalize())
 }
 
 /// Validated X-Wing hybrid public key (`1216` bytes: `ML-KEM-768 ek || X25519 pk`).
@@ -139,7 +139,9 @@ impl XWingPublicKey {
     /// Encapsulate a fresh hybrid shared secret using explicit 64-byte randomness `rand`
     /// (`rand[0..32]` -> ML-KEM-768 `m`, `rand[32..64]` -> X25519 ephemeral scalar `ek_x`).
     pub fn encapsulate(&self, mut rand: [u8; 64]) -> Result<(XWingCiphertext, SharedSecret), XWingError> {
-        let (ek_slice, pk_x) = self.bytes.split_last_chunk::<32>().ok_or(XWingError::InvalidMlKemKey)?;
+        let (ek_slice, pk_x) = self.bytes.split_last_chunk::<32>()
+            .ok_or(XWingError::InvalidMlKemKey)
+            .inspect_err(|_| zeroize_bytes(&mut rand))?;
 
         let mut m = [0u8; 32];
         let mut ek_x = [0u8; 32];
@@ -183,15 +185,14 @@ impl XWingSecretKey {
     /// Decapsulate an X-Wing ciphertext, combining ML-KEM-768 implicit rejection with checked
     /// X25519 agreement.
     pub fn decapsulate(&self, ct: &XWingCiphertext) -> Result<SharedSecret, XWingError> {
-        let (kp_m, mut sk_x) = expand_xwing_seed(&self.seed);
-        let pk_x = x25519_public_key(sk_x);
-
         let (ct_m_slice, ct_x) = ct.bytes.split_last_chunk::<32>().ok_or(
             XWingError::InvalidLength { expected: XWING_CT_LEN, got: ct.bytes.len() },
         )?;
         let ct_m = MlKem768Ciphertext::from_bytes(ct_m_slice).map_err(|_| {
             XWingError::InvalidLength { expected: MLKEM768_CT_LEN, got: ct_m_slice.len() }
         })?;
+        let (kp_m, mut sk_x) = expand_xwing_seed(&self.seed);
+        let pk_x = x25519_public_key(sk_x);
         let ss_m = kp_m.decap_key().decapsulate(&ct_m);
         let ss_x_res = x25519_checked(sk_x, *ct_x);
         zeroize_bytes(&mut sk_x);
@@ -290,7 +291,7 @@ pub fn mix_psk(shared_secret: &SharedSecret, psk: &Psk, domain: &[u8]) -> Shared
     h.update(domain);
     h.update(shared_secret.as_bytes());
     h.update(psk.as_bytes());
-    SharedSecret::from_bytes(h.finalize())
+    SharedSecret::take_from(&mut h.finalize())
 }
 
 // ---------------------------------------------------------------------------
@@ -420,6 +421,11 @@ mod tests {
         }
         let bad_ct2 = XWingCiphertext::from_bytes(&bad_x25519_ct).expect("len");
         assert_eq!(sk.decapsulate(&bad_ct2).err(), Some(XWingError::WeakClassicalShare));
+
+        let mut weak_pk = *pk.as_bytes();
+        weak_pk[MLKEM768_EK_LEN..].fill(0);
+        let weak = XWingPublicKey::from_bytes(&weak_pk).expect("valid ML-KEM part");
+        assert_eq!(weak.encapsulate([7; 64]).err(), Some(XWingError::WeakClassicalShare));
 
         // Corrupting embedded ML-KEM ek coefficient >= 3329 is rejected in XWingPublicKey::from_bytes.
         let mut bad_pk = *pk.as_bytes();

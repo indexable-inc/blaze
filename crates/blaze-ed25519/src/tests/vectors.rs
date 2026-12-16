@@ -10,6 +10,40 @@ use crate::{Encoding, Refused, VerifyingKey, scalar, sha512, verify, verify_part
 
 use super::data::{self, EDGE, MIXED_KEYS, PRIME_KEY, RFC, TORSION};
 
+#[test]
+fn sha512_last_whole_byte() {
+    let max = u128::MAX / 8;
+    assert_eq!(sha512::updated_byte_count(max - 1, 1), max);
+    assert_eq!(sha512::updated_byte_count(max, 0), max);
+}
+
+#[test]
+#[should_panic(expected = "SHA-512 message must be shorter than 2^128 bits")]
+fn sha512_rejects_unrepresentable_bit_count() {
+    sha512::updated_byte_count(u128::MAX / 8, 1);
+}
+
+#[test]
+fn sha512_family_split_at_padding_and_block_edges() {
+    let mut input = [0u8; 257];
+    for (byte, value) in input.iter_mut().zip((0u8..=255).cycle()) {
+        *byte = value;
+    }
+    for len in [111, 112, 127, 128, 129, 239, 240, 255, 256, 257] {
+        let message = &input[..len];
+        let mut full = sha512::Sha512::new();
+        let mut short = sha512::Sha384::new();
+        for piece in message.chunks(17) {
+            full.update(piece);
+            full.update(&[]);
+            short.update(piece);
+            short.update(&[]);
+        }
+        assert_eq!(full.finalize(), sha512::hash(message));
+        assert_eq!(short.finalize(), sha512::hash_384(message));
+    }
+}
+
 /// T1: each `MIXED_KEYS[i - 1]` is `PRIME_KEY` + `TORSION[i]` by this crate's arithmetic too,
 /// and each is refused as of mixed order; (0, -1) is not the identity.
 #[test]

@@ -5,7 +5,7 @@
 
 use core::fmt;
 
-use crate::ct::Choice;
+use crate::ct::{Choice, zeroize_u64};
 use crate::limb::u128_lo;
 use crate::{ct_eq, zeroize_bytes};
 
@@ -278,6 +278,11 @@ fn cswap(swap: u64, a: &mut Fe, b: &mut Fe) {
 /// where low-order peer keys must be refused, prefer [`x25519_checked`].
 #[must_use]
 pub fn x25519(mut scalar: [u8; 32], u_coord: [u8; 32]) -> [u8; 32] {
+    ladder(&mut scalar, u_coord)
+}
+
+// Borrow each entry point's scalar so the final wipe covers the original argument.
+fn ladder(scalar: &mut [u8; 32], u_coord: [u8; 32]) -> [u8; 32] {
     scalar[0] &= 248;
     scalar[31] &= 127;
     scalar[31] |= 64;
@@ -317,25 +322,30 @@ pub fn x25519(mut scalar: [u8; 32], u_coord: [u8; 32]) -> [u8; 32] {
     cswap(swap, &mut x_2, &mut x_3);
     cswap(swap, &mut z_2, &mut z_3);
 
-    zeroize_bytes(&mut scalar);
-    x_2.mul(z_2.invert()).to_bytes()
+    zeroize_bytes(scalar);
+    let mut affine = x_2.mul(z_2.invert());
+    let out = affine.to_bytes();
+    for coord in [&mut x_2, &mut z_2, &mut x_3, &mut z_3, &mut affine] {
+        zeroize_u64(&mut coord.0);
+    }
+    out
 }
 
 /// Derive the 32-byte X25519 public key from a 32-byte secret key
 /// (`x25519(secret, X25519_BASEPOINT)`).
 #[inline]
 #[must_use]
-pub fn x25519_public_key(secret: [u8; 32]) -> [u8; 32] {
-    x25519(secret, X25519_BASEPOINT)
+pub fn x25519_public_key(mut secret: [u8; 32]) -> [u8; 32] {
+    ladder(&mut secret, X25519_BASEPOINT)
 }
 
 /// RFC 7748 X25519 Diffie-Hellman key agreement that refuses the all-zero low-order shared secret
 /// in constant time (RFC 7748 §6.1).
 pub fn x25519_checked(
-    scalar: [u8; 32],
+    mut scalar: [u8; 32],
     peer_public: [u8; 32],
 ) -> Result<[u8; 32], WeakSharedSecret> {
-    let shared = x25519(scalar, peer_public);
+    let shared = ladder(&mut scalar, peer_public);
     if ct_eq(&shared, &[0u8; 32]) {
         return Err(WeakSharedSecret);
     }
@@ -346,6 +356,23 @@ pub fn x25519_checked(
 mod tests {
     use super::*;
     use crate::decode_hex;
+
+    #[test]
+    fn ladder_wipes_scalar_before_peer_validation() {
+        let mut scalar = [0xff; 32];
+        let mut clamped = scalar;
+        clamped[0] = 248;
+        clamped[31] = 127;
+        assert_eq!(ladder(&mut scalar, X25519_BASEPOINT), x25519_public_key(clamped));
+        assert_eq!(scalar, [0; 32]);
+
+        let mut one = [0; 32];
+        one[0] = 1;
+        let mut weak_scalar = clamped;
+        assert_eq!(ladder(&mut weak_scalar, one), [0; 32]);
+        assert_eq!(weak_scalar, [0; 32]);
+        assert_eq!(x25519_checked(clamped, one), Err(WeakSharedSecret));
+    }
 
     #[test]
     fn rfc7748_test_vectors() {

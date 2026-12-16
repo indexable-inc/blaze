@@ -29,7 +29,7 @@ use blaze_own::cap::{String, Vec};
 use blaze_own::Alloc;
 
 use crate::cic_ir::{
-    CicBinOp, CicExpr, CicFn, Counterexample, bool_expr_to_prop, check_vacuity,
+    CicBinOp, CicExpr, CicFn, CicTy, Counterexample, bool_expr_to_prop, check_vacuity,
     cic_congr_arg, cic_ctor_ne_false, cic_eq, cic_eq_refl, cic_eq_subst, cic_eq_symm,
     cic_eq_trans, cic_false_elim, cic_nat, cic_outcome_ok, cic_outcome_refines, cic_refines_refl,
     cic_refines_ub, cic_word_lit, falsify_fn, falsify_refinement, lower_expr_to_cic,
@@ -193,6 +193,25 @@ pub fn prove_refinement<'a>(
         };
     }
 
+    if before.ret_ty != after.ret_ty
+        || before.params.as_slice().iter().zip(after.params.as_slice()).any(|(b, a)| b.ty != a.ty)
+    {
+        return ProveVerdict::Refused {
+            reason: format_scratch(alloc, format_args!("refinement `{name}` has incompatible signatures")),
+        };
+    }
+
+    for func in [before, after] {
+        if !func.refinement_well_formed() {
+            return ProveVerdict::Refused {
+                reason: format_scratch(alloc, format_args!(
+                    "refinement `{name}` has malformed or over-budget expressions in `{}`",
+                    func.name.as_str()
+                )),
+            };
+        }
+    }
+
     // 1. Vacuity check if `before` has preconditions.
     if opts.check_vacuity
         && !before.requires.is_empty()
@@ -213,6 +232,19 @@ pub fn prove_refinement<'a>(
     let counterexample = with alloc = alloc { falsify_refinement(before, after, opts.falsify_samples, opts.seed) };
     if let Some(ce) = counterexample {
         return ProveVerdict::Refuted(ce);
+    }
+
+    // Concrete counterexamples remain useful even for operations that
+    // cannot yet be faithfully represented by the symbolic proof.
+    let source_ub = matches!(before.expr(before.body), Some(CicExpr::Ub));
+    for func in [before, after] {
+        if !func.refinement_supported(source_ub) {
+            return ProveVerdict::Refused {
+                reason: format_scratch(alloc, format_args!(
+                    "refinement `{name}` uses unsupported machine semantics in `{}`", func.name.as_str()
+                )),
+            };
+        }
     }
 
     // 3. Spin up kernel + prelude.
@@ -240,12 +272,18 @@ pub fn prove_refinement<'a>(
             };
         }
     };
-    let after_out = match lower_fn_to_outcome_cic(&mut env, &prelude, after, fvar_exprs) {
-        Ok(o) => o,
-        Err(e) => {
-            return ProveVerdict::Refused {
-                reason: format_scratch(alloc, format_args!("failed to lower `after` outcome: {e}")),
-            };
+    // Prove the stronger statement ∀ target : Outcome, Refines target ub.
+    // This avoids assigning any symbolic semantics to the replacement.
+    let after_out = if source_ub {
+        env.mk_bvar(0)
+    } else {
+        match lower_fn_to_outcome_cic(&mut env, &prelude, after, fvar_exprs) {
+            Ok(o) => o,
+            Err(e) => {
+                return ProveVerdict::Refused {
+                    reason: format_scratch(alloc, format_args!("failed to lower `after` outcome: {e}")),
+                };
+            }
         }
     };
     let refines_body =
@@ -259,7 +297,12 @@ pub fn prove_refinement<'a>(
         };
 
     // Wrap `before.requires` implications.
-    let mut goal_open = refines_body;
+    let mut goal_open = if source_ub {
+        let target_ty = env.mk_const(prelude.ty_outcome, &[]);
+        env.mk_forall(target_ty, refines_body)
+    } else {
+        refines_body
+    };
     let mut req_storage = with alloc = alloc {
         guard(Vec::with_capacity(before.requires.len()), alloc)
     };
@@ -284,6 +327,21 @@ pub fn prove_refinement<'a>(
         };
         with alloc = alloc {
             req_props.push(req_p);
+        }
+    }
+    // Compare interned propositions in the same environment and parameter
+    // context. Local expression IDs from separate functions are unrelated.
+    for &req in after.requires.as_slice() {
+        let prop = lower_expr_to_cic(&mut env, &prelude, after, req, fvar_exprs, None)
+            .and_then(|b| bool_expr_to_prop(&mut env, &prelude, b));
+        match prop {
+            Ok(p) if req_props.as_slice().contains(&p) => {}
+            Ok(_) => return ProveVerdict::Refused {
+                reason: format_scratch(alloc, format_args!("refinement `{name}` adds a precondition")),
+            },
+            Err(e) => return ProveVerdict::Refused {
+                reason: format_scratch(alloc, format_args!("failed to lower target precondition: {e}")),
+            },
         }
     }
     for &req_p in req_props.as_slice().iter().rev() {
@@ -1179,7 +1237,9 @@ fn try_prove_refinement_direct<'a>(
         // Any `after` refines `before = Ub` directly via `refines_ub`.
         (Some(CicExpr::Ub), _) => {
             budget.steps = 1;
-            cic_refines_ub(env, prelude, val_ty, after_out).ok()?
+            let target_ty = env.mk_const(prelude.ty_outcome, &[]);
+            let proof = cic_refines_ub(env, prelude, val_ty, after_out).ok()?;
+            env.mk_lam(target_ty, proof)
         }
         // `Trap` refines `Trap` directly via `refines_refl`.
         (Some(CicExpr::Trap), Some(CicExpr::Trap)) => {
@@ -2133,10 +2193,198 @@ fn wrap_tail_hyps_as_arrows<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cic_ir::{CicTy, CicUnOp};
+    use crate::cic_ir::{CicExprId, CicUnOp};
 
     fn alloc() -> Alloc<'static> {
         blaze_own::testing::heap().alloc()
+    }
+
+    #[test]
+    fn refinement_bounds_shared_expression_expansion_before_evaluation() {
+        let a = alloc();
+        let mut f = CicFn::new_in("shared", CicTy::Uint(8), a);
+        f.add_param("x", f.ret_ty);
+        let mut prev = f.push_expr(CicExpr::Param(0));
+        for depth in 1..=64 {
+            prev = f.push_expr(CicExpr::BinOp { op: CicBinOp::Add, lhs: prev, rhs: prev });
+            f.set_body(prev);
+            if depth == 11 {
+                assert!(f.refinement_well_formed() && f.refinement_supported(false));
+            }
+        }
+        assert!(matches!(prove_refinement("shared", &f, &f, ProveOpts::default_fast(), a),
+            ProveVerdict::Refused { .. }));
+    }
+
+    #[test]
+    fn refinement_ub_still_checks_target_and_source_requirements() {
+        let a = alloc();
+        let mut source = CicFn::new_in("ub", CicTy::Uint(8), a);
+        let ub = source.push_expr(CicExpr::Ub);
+        source.set_body(ub);
+        let mut target = CicFn::new_in("target", source.ret_ty, a);
+        for expr in [
+            CicExpr::UintLit(256),
+            CicExpr::Param(0),
+            CicExpr::BoolLit(false),
+            CicExpr::UnOp { op: CicUnOp::Neg, arg: CicExprId(u32::MAX) },
+        ] {
+            let id = target.push_expr(expr);
+            target.set_body(id);
+            assert!(matches!(prove_refinement("ub", &source, &target, ProveOpts::default_fast(), a),
+                ProveVerdict::Refused { .. }));
+        }
+        let valid = target.push_expr(CicExpr::UintLit(255));
+        target.set_body(valid);
+        source.add_requires(CicExprId(u32::MAX));
+        assert!(matches!(prove_refinement("ub", &source, &target, ProveOpts::default_fast(), a),
+            ProveVerdict::Refused { .. }));
+    }
+
+    #[test]
+    fn ordinary_lowering_refuses_unmodeled_machine_operations() {
+        let a = alloc();
+        let mut env = KernelEnv::new_in(a);
+        let prelude = Prelude::install(&mut env).unwrap();
+        let mut f = CicFn::new_in("signed", CicTy::Int(64), a);
+        let one = f.push_expr(CicExpr::IntLit(1));
+        for expr in [
+            CicExpr::UnOp { op: CicUnOp::Neg, arg: one },
+            CicExpr::UnOp { op: CicUnOp::BitNot, arg: one },
+            CicExpr::BinOp { op: CicBinOp::Div, lhs: one, rhs: one },
+            CicExpr::BinOp { op: CicBinOp::Rem, lhs: one, rhs: one },
+        ] {
+            let id = f.push_expr(expr);
+            assert!(lower_expr_to_cic(&mut env, &prelude, &f, id, &[], None).is_err());
+        }
+        let yes = f.push_expr(CicExpr::BoolLit(true));
+        let id = f.push_expr(CicExpr::UnOp { op: CicUnOp::BitNot, arg: yes });
+        assert!(lower_expr_to_cic(&mut env, &prelude, &f, id, &[], None).is_ok());
+    }
+
+    #[test]
+    fn refutes_commuted_subtraction_before_symbolic_refusal() {
+        let a = alloc();
+        let mut before = CicFn::new_in("before", CicTy::Uint(8), a);
+        let mut after = CicFn::new_in("after", CicTy::Uint(8), a);
+        for (f, left, right) in [(&mut before, 0, 1), (&mut after, 1, 0)] {
+            f.add_param("x", f.ret_ty);
+            f.add_param("y", f.ret_ty);
+            let lhs = f.push_expr(CicExpr::Param(left));
+            let rhs = f.push_expr(CicExpr::Param(right));
+            let sub = f.push_expr(CicExpr::BinOp { op: CicBinOp::Sub, lhs, rhs });
+            f.set_body(sub);
+        }
+        assert!(matches!(prove_refinement("sub", &before, &after, ProveOpts::default_fast(), a),
+            ProveVerdict::Refuted(_)));
+    }
+
+    #[test]
+    fn only_top_level_effects_have_outcome_lowerings() {
+        let a = alloc();
+        let mut env = KernelEnv::new_in(a);
+        let prelude = Prelude::install(&mut env).unwrap();
+        let mut f = CicFn::new_in("effects", CicTy::Uint(64), a);
+        let cond = f.push_expr(CicExpr::BoolLit(false));
+        let zero = f.push_expr(CicExpr::UintLit(0));
+        for effect in [CicExpr::Trap, CicExpr::Ub] {
+            let bad = f.push_expr(effect);
+            f.set_body(bad);
+            assert!(lower_expr_to_cic(&mut env, &prelude, &f, bad, &[], None).is_err());
+            assert!(lower_fn_to_prop_cic(&mut env, &prelude, &f).is_err());
+            assert!(lower_fn_to_outcome_cic(&mut env, &prelude, &f, &[]).is_ok());
+            let nested = f.push_expr(CicExpr::Select { cond, then_val: bad, else_val: zero });
+            f.set_body(nested);
+            assert!(lower_fn_to_prop_cic(&mut env, &prelude, &f).is_err());
+            assert!(lower_fn_to_outcome_cic(&mut env, &prelude, &f, &[]).is_err());
+        }
+        for op in [CicBinOp::Add, CicBinOp::Sub, CicBinOp::Mul, CicBinOp::Div,
+            CicBinOp::Rem, CicBinOp::Shl, CicBinOp::Shr] {
+            let bad = f.push_expr(CicExpr::BinOp { op, lhs: cond, rhs: cond });
+            assert!(lower_expr_to_cic(&mut env, &prelude, &f, bad, &[], None).is_err());
+        }
+        for op in [CicBinOp::Implies, CicBinOp::Div, CicBinOp::Rem] {
+            let bad = f.push_expr(CicExpr::BinOp { op, lhs: zero, rhs: zero });
+            f.set_body(bad);
+            assert!(lower_fn_to_prop_cic(&mut env, &prelude, &f).is_err());
+        }
+    }
+
+    #[test]
+    fn refinement_requires_matching_signatures_and_preconditions() {
+        let a = alloc();
+        let mut before = CicFn::new_in("before", CicTy::Bool, a);
+        let mut after = CicFn::new_in("after", CicTy::Bool, a);
+        let refused = |b: &CicFn<'static>, t: &CicFn<'static>| {
+            assert!(matches!(prove_refinement("bad", b, t, ProveOpts::default_fast(), a),
+                ProveVerdict::Refused { .. }));
+        };
+        before.add_param("x", CicTy::Bool);
+        let x = before.push_expr(CicExpr::Param(0));
+        before.set_body(x);
+        refused(&before, &after);
+        after.add_param("y", CicTy::Uint(8));
+        refused(&before, &after);
+        let mut target = CicFn::new_in("target", CicTy::Uint(8), a);
+        target.add_param("y", CicTy::Bool);
+        refused(&before, &target);
+        target.ret_ty = CicTy::Bool;
+        let y = target.push_expr(CicExpr::Param(0));
+        target.set_body(y);
+        target.add_requires(y);
+        refused(&before, &target);
+        // Same expression ID in different arenas does not prove equivalence.
+        let mut source = CicFn::new_in("source", CicTy::Bool, a);
+        source.add_param("x", CicTy::Bool);
+        let yes = source.push_expr(CicExpr::BoolLit(true));
+        source.add_requires(yes);
+        let param = source.push_expr(CicExpr::Param(0));
+        source.set_body(param);
+        refused(&source, &target);
+    }
+
+    #[test]
+    fn refinement_rejects_machine_operations_hidden_under_select() {
+        let a = alloc();
+        let mut before = CicFn::new_in("before", CicTy::Uint(64), a);
+        before.add_param("x", CicTy::Uint(64));
+        before.add_param("c", CicTy::Bool);
+        let x = before.push_expr(CicExpr::Param(0));
+        let cond = before.push_expr(CicExpr::Param(1));
+        let zero = before.push_expr(CicExpr::UintLit(0));
+        for expr in [
+            CicExpr::UnOp { op: CicUnOp::BitNot, arg: x },
+            CicExpr::UnOp { op: CicUnOp::Neg, arg: x },
+            CicExpr::BinOp { op: CicBinOp::Div, lhs: x, rhs: zero },
+            CicExpr::BinOp { op: CicBinOp::Rem, lhs: x, rhs: x },
+            CicExpr::BinOp { op: CicBinOp::Sub, lhs: zero, rhs: x },
+            CicExpr::BinOp { op: CicBinOp::Shl, lhs: x, rhs: x },
+            CicExpr::BinOp { op: CicBinOp::Shr, lhs: x, rhs: x },
+        ] {
+            let bad = before.push_expr(expr);
+            let select = before.push_expr(CicExpr::Select { cond, then_val: bad, else_val: zero });
+            before.set_body(select);
+            assert!(matches!(prove_refinement("bad", &before, &before, ProveOpts::default_fast(), a),
+                ProveVerdict::Refused { .. }));
+        }
+    }
+
+    #[test]
+    fn refinement_rejects_signed_order_and_observed_wrapping() {
+        let a = alloc();
+        for ty in [CicTy::Int(8), CicTy::Uint(8)] {
+            let mut f = CicFn::new_in("observe", CicTy::Bool, a);
+            f.add_param("x", ty);
+            let x = f.push_expr(CicExpr::Param(0));
+            for op in [CicBinOp::Add, CicBinOp::Mul] {
+                let value = f.push_expr(CicExpr::BinOp { op, lhs: x, rhs: x });
+                let lhs = if ty.is_signed() { x } else { value };
+                let cmp = f.push_expr(CicExpr::BinOp { op: CicBinOp::Lt, lhs, rhs: x });
+                f.set_body(cmp);
+                assert!(matches!(prove_refinement("bad", &f, &f, ProveOpts::default_fast(), a),
+                    ProveVerdict::Refused { .. }));
+            }
+        }
     }
 
     #[test]

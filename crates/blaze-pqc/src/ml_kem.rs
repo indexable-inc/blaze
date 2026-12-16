@@ -85,6 +85,13 @@ impl SharedSecret {
         Self(bytes)
     }
 
+    /// Transfer a KEM result out of scratch storage, wiping the source.
+    pub(crate) fn take_from(bytes: &mut [u8; SHARED_SECRET_LEN]) -> Self {
+        let secret = Self(*bytes);
+        zeroize_bytes(bytes);
+        secret
+    }
+
     /// Borrow the 32 shared secret bytes.
     #[inline]
     #[must_use]
@@ -213,10 +220,7 @@ impl Poly {
     const ZERO: Self = Self([0u16; N]);
 
     fn zeroize(&mut self) {
-        for c in self.0.iter_mut() {
-            *c = 0;
-        }
-        core::hint::black_box(&self.0);
+        crate::ct::zeroize_u16(&mut self.0);
     }
 
     fn add_assign(&mut self, rhs: &Self) {
@@ -559,15 +563,17 @@ fn mlkem_keygen<const K: usize, const EK_LEN: usize, const DK_LEN: usize>(
         for (j, s_j) in s_hat.iter().enumerate() {
             let col_j = u8::try_from(j).unwrap_or(0);
             let a_ij = sample_ntt(&rho, col_j, row_i);
-            let prod = multiply_ntts(&a_ij, s_j);
+            let mut prod = multiply_ntts(&a_ij, s_j);
             acc.add_assign(&prod);
+            prod.zeroize();
         }
         if let Some(slot) = ek.get_mut(i * 384..(i + 1) * 384) {
             byte_encode(&acc, 12, slot);
         }
         if let Some(slot) = dk.get_mut(i * 384..(i + 1) * 384) {
-            let s_i = s_hat.get(i).copied().unwrap_or(Poly::ZERO);
-            byte_encode(&s_i, 12, slot);
+            if let Some(s_i) = s_hat.get(i) {
+                byte_encode(s_i, 12, slot);
+            }
         }
     }
 
@@ -644,8 +650,9 @@ fn kpke_encrypt<const K: usize, const DU: u32, const DV: u32, const CT_LEN: usiz
             let row_j = u8::try_from(j).unwrap_or(0);
             // (A^T)[i][j] = A[j][i] = SampleNTT(rho || i || j).
             let a_ji = sample_ntt(&rho, col_i, row_j);
-            let prod = multiply_ntts(&a_ji, y_j);
+            let mut prod = multiply_ntts(&a_ji, y_j);
             acc.add_assign(&prod);
+            prod.zeroize();
         }
         acc.inv_ntt();
         if let Some(e1_i) = e1.get(i) {
@@ -657,6 +664,7 @@ fn kpke_encrypt<const K: usize, const DU: u32, const DV: u32, const CT_LEN: usiz
         if let Some(slot) = ct.get_mut(i * u_poly_bytes..(i + 1) * u_poly_bytes) {
             byte_encode(&acc, DU, slot);
         }
+        acc.zeroize();
     }
 
     // mu = Decompress_1(ByteDecode_1(m))
@@ -668,8 +676,9 @@ fn kpke_encrypt<const K: usize, const DU: u32, const DV: u32, const CT_LEN: usiz
     // v = NTT^-1(sum_i t_hat[i] * y_hat[i]) + e2 + mu
     let mut v = Poly::ZERO;
     for (t_i, y_i) in t_hat.iter().zip(y_hat.iter()) {
-        let prod = multiply_ntts(t_i, y_i);
+        let mut prod = multiply_ntts(t_i, y_i);
         v.add_assign(&prod);
+        prod.zeroize();
     }
     v.inv_ntt();
     v.add_assign(&e2);
@@ -690,6 +699,7 @@ fn kpke_encrypt<const K: usize, const DU: u32, const DV: u32, const CT_LEN: usiz
     for p in e1.iter_mut() {
         p.zeroize();
     }
+    v.zeroize();
     e2.zeroize();
     mu.zeroize();
 
@@ -720,8 +730,9 @@ fn kpke_decrypt<const K: usize, const DU: u32, const DV: u32>(
             .get(i * 384..(i + 1) * 384)
             .map(byte_decode_12_mod_q)
             .unwrap_or(Poly::ZERO);
-        let prod = multiply_ntts(&s_i, &u_i);
+        let mut prod = multiply_ntts(&s_i, &u_i);
         inner.add_assign(&prod);
+        prod.zeroize();
         s_i.zeroize();
     }
     inner.inv_ntt();
@@ -752,11 +763,11 @@ fn mlkem_encaps<const K: usize, const DU: u32, const DV: u32, const CT_LEN: usiz
     mut m: [u8; 32],
 ) -> ([u8; CT_LEN], SharedSecret) {
     let h_ek = sha3_256(ek);
-    let (k_shared, mut r) = hash_g(&m, &h_ek);
+    let (mut k_shared, mut r) = hash_g(&m, &h_ek);
     let ct = kpke_encrypt::<K, DU, DV, CT_LEN>(ek, &m, &r);
     zeroize_bytes(&mut m);
     zeroize_bytes(&mut r);
-    (ct, SharedSecret(k_shared))
+    (ct, SharedSecret::take_from(&mut k_shared))
 }
 
 /// FIPS 203 Algorithm 18 (`ML-KEM.Decaps_internal`) with constant-time implicit rejection.
@@ -784,20 +795,21 @@ fn mlkem_decaps<
     let mut m_prime = kpke_decrypt::<K, DU, DV>(dk_pke, ct);
     let (mut k_prime, mut r_prime) = hash_g(&m_prime, h_slice);
     let mut k_bar = hash_j(&z, ct);
-    let ct_prime = kpke_encrypt::<K, DU, DV, CT_LEN>(ek_pke, &m_prime, &r_prime);
+    let mut ct_prime = kpke_encrypt::<K, DU, DV, CT_LEN>(ek_pke, &m_prime, &r_prime);
 
     // Constant-time selection: 0xFF if ct == ct_prime, 0x00 otherwise (with black_box barrier).
     let eq_mask = if PLANT_SKIP_IMPLICIT_REJECT { 0xff } else { ct_eq_mask(ct, &ct_prime) };
     let mut out = [0u8; SHARED_SECRET_LEN];
     ct_select_bytes(eq_mask, &k_prime, &k_bar, &mut out);
 
+    zeroize_bytes(&mut ct_prime);
     zeroize_bytes(&mut m_prime);
     zeroize_bytes(&mut r_prime);
     zeroize_bytes(&mut k_prime);
     zeroize_bytes(&mut k_bar);
     zeroize_bytes(&mut z);
 
-    SharedSecret(out)
+    SharedSecret::take_from(&mut out)
 }
 
 // ---------------------------------------------------------------------------
@@ -946,6 +958,17 @@ pub(crate) fn encapsulate_768_prevalidated(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kem_scratch_wipes_preserve_only_the_result() {
+        let mut bytes = [0xab; SHARED_SECRET_LEN];
+        let secret = SharedSecret::take_from(&mut bytes);
+        assert_eq!(bytes, [0; SHARED_SECRET_LEN]);
+        assert_eq!(secret.as_bytes(), &[0xab; SHARED_SECRET_LEN]);
+        let mut poly = Poly([Q - 1; N]);
+        poly.zeroize();
+        assert_eq!(poly.0, Poly::ZERO.0);
+    }
 
     #[test]
     fn ntt_and_compression_exact_invariants() {

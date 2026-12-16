@@ -136,10 +136,10 @@ impl Fetch {
                 if !is_commit(&commit) {
                     return Err(Refused::NoCommit { url: self.url.clone(), commit });
                 }
-                if let Some(old) = &self.old
-                    && old.from.as_ref().is_some_and(|(url, at)| url == &self.url && at == &commit)
-                    && old.tree != tree
-                {
+                if let Some(old) = self.old.as_ref().filter(|old| {
+                    old.from.as_ref().is_some_and(|(url, at)| url == &self.url && at == &commit)
+                        && !crate::ct_eq_digest(&old.tree, &tree)
+                }) {
                     return Err(Refused::Mismatch {
                         url: self.url.clone(),
                         commit,

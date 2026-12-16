@@ -1,8 +1,7 @@
 //! FIPS 202 SHA-3 and SHAKE extensible-output functions over Keccak-f\[1600\].
 //!
 //! Pure `#![no_std]`, zero `unsafe`, zero heap allocation, zero panicking indexing, and zero
-//! integer narrowing casts. Sponge states zeroize on `Drop` so secret-keyed PRF/KDF invocations
-//! leave no residual key material on the stack.
+//! integer narrowing casts. Sponges and readers wipe their owned lanes on `Drop`.
 
 use crate::ct::zeroize_u64;
 
@@ -359,6 +358,17 @@ pub(crate) fn shake256_parts<const N: usize>(parts: &[&[u8]]) -> [u8; N] {
 mod tests {
     use super::*;
     use crate::decode_hex;
+
+    #[test]
+    fn absorbing_and_squeezing_states_require_drop() {
+        use core::mem::needs_drop;
+
+        assert!(needs_drop::<Sha3_256>());
+        assert!(needs_drop::<Sha3_512>());
+        assert!(needs_drop::<Shake128>());
+        assert!(needs_drop::<Shake256>());
+        assert!(needs_drop::<XofReader>());
+    }
 
     #[test]
     fn fips202_sha3_256_kats() {

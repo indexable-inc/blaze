@@ -75,6 +75,15 @@ pub use x509::{
 use handshake::{HandshakeMachine, Phase};
 use record::{inspect_record, LEGACY_VERSION_TLS12};
 
+/// Wipe transient secret material even when returning early through `?`.
+struct ZeroizeArray<const N: usize>([u8; N]);
+
+impl<const N: usize> Drop for ZeroizeArray<N> {
+    fn drop(&mut self) {
+        blaze_pqc::ct::zeroize_bytes(&mut self.0);
+    }
+}
+
 /// Bounded wire buffer capacity (holds a full max-size 16645-byte TLS 1.3 record + headroom).
 pub(crate) const WIRE_BUF_CAP: usize = 18_432;
 
@@ -259,6 +268,7 @@ pub struct TlsClientConnection {
     early_plain: ByteBuf<EARLY_PLAIN_CAP>,
     hs_buf: ByteBuf<HS_REASSEMBLY_CAP>,
     peer_closed: bool,
+    local_closed: bool,
     closed_or_failed: bool,
     ccs_received_count: u8,
 }
@@ -297,6 +307,7 @@ impl TlsClientConnection {
             early_plain: ByteBuf::new(),
             hs_buf: ByteBuf::new(),
             peer_closed: false,
+            local_closed: false,
             closed_or_failed: false,
             ccs_received_count: 0,
         })
@@ -410,7 +421,7 @@ impl TlsClientConnection {
     /// Returns the number of plaintext bytes accepted (`0` if the outgoing buffer needs draining
     /// via [`write_tls`](Self::write_tls)).
     pub fn write_plaintext(&mut self, plain: &[u8]) -> Result<usize, TlsError> {
-        if self.closed_or_failed {
+        if self.closed_or_failed || self.local_closed {
             return Err(TlsError::ConnectionClosed);
         }
         if plain.is_empty() {
@@ -424,7 +435,7 @@ impl TlsClientConnection {
 
     /// Queue an encrypted `close_notify` alert to shut down the write side cleanly.
     pub fn send_close_notify(&mut self) -> Result<(), TlsError> {
-        if self.closed_or_failed {
+        if self.closed_or_failed || self.local_closed {
             return Ok(());
         }
         let alert_payload = [1u8, AlertDescription::CloseNotify.to_u8()];
@@ -445,6 +456,8 @@ impl TlsClientConnection {
             )?;
             self.out_wire.commit(written);
         }
+        self.local_closed = true;
+        self.early_plain.zeroize();
         Ok(())
     }
 
@@ -465,7 +478,7 @@ impl TlsClientConnection {
             return Err(TlsError::ConnectionClosed);
         }
 
-        loop {
+        while !self.peer_closed {
             let encrypted = self.recv_cipher.is_some();
             let (outer_ct, header, payload_len) =
                 match inspect_record(self.in_wire.as_slice(), encrypted, self.max_record_size) {
@@ -503,18 +516,14 @@ impl TlsClientConnection {
                 self.closed_or_failed = true;
                 return Err(e);
             }
-            if self.peer_closed {
-                break;
-            }
         }
 
         // Flush any early plaintext buffered before the handshake finished.
         if !self.is_handshaking() && !self.early_plain.is_empty() {
-            let mut tmp = [0u8; EARLY_PLAIN_CAP];
+            let mut tmp = ZeroizeArray([0u8; EARLY_PLAIN_CAP]);
             let n = self.early_plain.len();
-            tmp[..n].copy_from_slice(self.early_plain.as_slice());
-            let accepted = self.seal_plaintext_chunks(&tmp[..n])?;
-            zeroize_bytes(&mut tmp[..n]);
+            tmp.0[..n].copy_from_slice(self.early_plain.as_slice());
+            let accepted = self.seal_plaintext_chunks(&tmp.0[..n])?;
             self.early_plain.consume(accepted);
         }
 
@@ -532,6 +541,9 @@ impl TlsClientConnection {
         payload: &mut [u8],
         verifier: &dyn CertVerifier,
     ) -> Result<(), TlsError> {
+        if outer_ct != ContentType::ApplicationData {
+            record::check_handshake_fragment(outer_ct, !self.hs_buf.is_empty())?;
+        }
         match outer_ct {
             ContentType::ChangeCipherSpec => {
                 // RFC 8446 §5: middlebox compatibility CCS (`[0x01]`) is ignored ONLY during
@@ -566,6 +578,7 @@ impl TlsClientConnection {
                     .ok_or(RecordError::UnexpectedPlaintextRecord(outer_ct.to_u8()))?;
                 let (inner_ct, plain_len) =
                     cipher.open_record(header, payload, self.max_record_size)?;
+                record::check_handshake_fragment(inner_ct, !self.hs_buf.is_empty())?;
                 let plain = &payload[..plain_len];
                 match inner_ct {
                     ContentType::ApplicationData => {

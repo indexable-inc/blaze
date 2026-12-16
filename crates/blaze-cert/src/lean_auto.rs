@@ -3466,7 +3466,7 @@ mod tests {
         //   (t : Or a b), motive t
         let or_inl_c = env.mk_const(or_inl_n, &[]);
         let or_inr_c = env.mk_const(or_inr_n, &[]);
-        let or_rec_ty = {
+        let (or_rec_ty, inl_rhs, inr_rhs) = {
             let or_ab_m = env.mk_apps(or_c, &[b1, b0]);
             let motive_ty = env.mk_arrow(or_ab_m, prop).unwrap();
             // inl under (a=b2, b=b1, motive=b0): ∀ (h : a [b2]), motive [b1] (Or.inl a [b3] b [b2] h [b0])
@@ -3485,7 +3485,19 @@ mod tests {
             let s3 = env.mk_forall(inl_ty, s4);
             let s2 = env.mk_forall(motive_ty, s3);
             let s1 = env.mk_forall(prop, s2);
-            env.mk_forall(prop, s1)
+            let ty = env.mk_forall(prop, s1);
+
+            // λ a b motive inl inr h => inl h (or inr h)
+            let mut rule = |field_ty, minor| {
+                let body = env.mk_app(minor, b0);
+                let field = env.mk_lam(field_ty, body);
+                let right = env.mk_lam(inr_ty, field);
+                let left = env.mk_lam(inl_ty, right);
+                let motive = env.mk_lam(motive_ty, left);
+                let b = env.mk_lam(prop, motive);
+                env.mk_lam(prop, b)
+            };
+            (ty, rule(b4, b2), rule(b3, b1))
         };
         env.check_decl(Decl::Recursor {
             name: or_rec_n,
@@ -3496,7 +3508,10 @@ mod tests {
             num_minors: 2,
             level_params: &[],
             ty: or_rec_ty,
-            rules: &[],
+            rules: &[
+                RecRule { ctor_name: or_inl_n, nfields: 1, rhs: inl_rhs },
+                RecRule { ctor_name: or_inr_n, nfields: 1, rhs: inr_rhs },
+            ],
         })
         .unwrap();
 
@@ -3542,7 +3557,7 @@ mod tests {
         // Exists.rec.{u} : ∀ (α : Sort u) (p : α → Prop) (motive : Exists α p → Prop)
         //   (intro : ∀ (w : α) (h : p w), motive (Exists.intro α p w h)) (t : Exists α p), motive t
         let ex_intro_u = env.mk_const(ex_intro_n, &[u_lvl]);
-        let ex_rec_ty = {
+        let (ex_rec_ty, ex_rhs) = {
             let pred_ty = env.mk_arrow(b0, prop).unwrap();
             let ex_ap_m = env.mk_apps(ex_u, &[b1, b0]);
             let motive_ty = env.mk_arrow(ex_ap_m, prop).unwrap();
@@ -3559,7 +3574,17 @@ mod tests {
             let s3 = env.mk_forall(intro_ty, t_ty);
             let s2 = env.mk_forall(motive_ty, s3);
             let s1 = env.mk_forall(pred_ty, s2);
-            env.mk_forall(sort_u, s1)
+            let ty = env.mk_forall(sort_u, s1);
+
+            // λ α p motive intro w h => intro w h
+            let body = env.mk_apps(b2, &[b1, b0]);
+            let proof_ty = env.mk_app(b3, b0);
+            let proof = env.mk_lam(proof_ty, body);
+            let witness = env.mk_lam(b3, proof);
+            let intro = env.mk_lam(intro_ty, witness);
+            let motive = env.mk_lam(motive_ty, intro);
+            let pred = env.mk_lam(pred_ty, motive);
+            (ty, env.mk_lam(sort_u, pred))
         };
         env.check_decl(Decl::Recursor {
             name: ex_rec_n,
@@ -3570,7 +3595,7 @@ mod tests {
             num_minors: 1,
             level_params: &[u_name],
             ty: ex_rec_ty,
-            rules: &[],
+            rules: &[RecRule { ctor_name: ex_intro_n, nfields: 2, rhs: ex_rhs }],
         })
         .unwrap();
 

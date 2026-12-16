@@ -7,7 +7,7 @@ use blaze_fetch::{Algo, Digest};
 use blaze_semver::{Limits, Op};
 use blaze_sim::{Config, Tape};
 
-use crate::advisory::{Advisory, AdvisoryRefused, Database, MOST_ADVISORY_BYTES};
+use crate::advisory::{Advisory, AdvisoryRefused, Database, MOST_ADVISORY_BYTES, MOST_DATABASE_BYTES};
 use crate::audit::{DatabaseInput, Index, Input, audit, verify_database};
 use blaze_manifest::lock::Lock;
 use crate::date::Date;
@@ -15,8 +15,9 @@ use crate::fetch::{Effect, Event, Fetch, Refused};
 use crate::pins::{DatabasePin, GitPin, SourcePins};
 use crate::policy::{Settings, Severity};
 use crate::source::{OutsidePath, PinRefused, Trees, check, require_git};
-use crate::tree::{Kind, TreeFile, TreeRefused, digest};
-use crate::version::{admits, affected, fix};
+use crate::tree::{Kind, TreeFile, TreeRefused, digest, escapes};
+use crate::version::{admits, affected, fix, within};
+use crate::yanked::{Yanked, yanked};
 use crate::{STALE_ACCEPTANCE, UNMAINTAINED, VULNERABLE, WEAK_SOURCE_PIN, YANKED};
 
 type Version = blaze_semver::Version<Global>;
@@ -188,6 +189,47 @@ fn a_pre_release_after_the_fix_has_the_fix() {
 }
 
 #[test]
+fn build_metadata_does_not_change_advisory_precedence() {
+    let locked = version("1.2.3+local.7");
+    assert!(affected(&[version_req("> 1.2.3")], &[], &locked));
+    for range in ["= 1.2.3", "<= 1.2.3", ">= 1.2.3"] {
+        assert!(within(&version_req(range), &locked), "{range}");
+    }
+    let patched = [version_req(">= 1.2.3"), version_req(">= 1.2.4")];
+    assert_eq!(fix(&patched, &locked), Some((version("1.2.4"), true)));
+}
+
+#[test]
+fn less_than_a_release_excludes_its_pre_releases() {
+    for (range, excluded) in [("< 2", "2.0.0-alpha.1"), ("< 1.2", "1.2.0-rc.1"), ("< 1.2.3", "1.2.3-rc.1")] {
+        assert!(!within(&version_req(range), &version(excluded)), "{range}");
+        assert!(within(&version_req(range), &version("1.1.9")), "{range}");
+    }
+    assert!(within(&version_req("< 1.2.3-rc.1"), &version("1.2.3-beta")));
+}
+
+#[test]
+fn bounds_carry_across_maximum_parts_without_wrapping() {
+    let m = u64::MAX;
+    let last = Version::new(m, m, m);
+    for range in [format!("> {m}"), format!("> {m}.{m}")] {
+        let req = version_req(&range);
+        assert!(!within(&req, &last));
+        assert!(!within(&req, &version("0.0.0-0")));
+        assert_eq!(fix(&[req], &version("1.0.0")), None);
+    }
+    for range in [format!("^{m}"), format!("~{m}.{m}"), format!("{m}.*"), format!("<= {m}.{m}")] {
+        assert!(within(&version_req(&range), &last), "{range}");
+    }
+    let next = version("2.0.0-0");
+    assert!(within(&version_req(&format!("> 1.{m}")), &next));
+    assert!(!within(&version_req(&format!("~1.{m}")), &next));
+    let patch = version_req(&format!("^0.0.{m}"));
+    assert!(within(&patch, &Version::new(0, 0, m)));
+    assert!(!within(&patch, &version("0.1.0-0")));
+}
+
+#[test]
 fn the_fix_is_the_least_patched_start_above_the_version() {
     let patched = [version_req(">= 2.0.1"), version_req("^1.4.2")];
     assert_eq!(fix(&patched, &Version::new(1, 4, 0)), Some((Version::new(1, 4, 2), true)));
@@ -281,6 +323,31 @@ fn a_malformed_advisory_is_refused_by_name() {
     assert!(said.contains("```toml fence"), "{said}");
     let said = refused("crates/bar/RUSTSEC-2025-0007.md", &UNMAINTAINED_ADVISORY.replace("unmaintained\"", "abandoned\""));
     assert!(said.contains("`advisory.informational` = `abandoned`"), "{said}");
+}
+
+#[test]
+fn withdrawn_advisories_still_reserve_their_ids() {
+    let foo = "crates/foo/RUSTSEC-2026-0101.md";
+    let bar = "crates/bar/RUSTSEC-2026-0101.md";
+    let withdrawn = ADVISORY.replace("[advisory]", "[advisory]\nwithdrawn = \"2026-10-02\"");
+    let other = withdrawn.replace("foo", "bar");
+    let db = Database::parse(&[(bar, other.as_bytes())]).unwrap();
+    assert!(db.advisories.is_empty());
+    assert_eq!(db.withdrawn, ["RUSTSEC-2026-0101"]);
+    for first in [ADVISORY, withdrawn.as_str()] {
+        let result = Database::parse(&[(foo, first.as_bytes()), (bar, other.as_bytes())]);
+        assert!(matches!(result, Err(AdvisoryRefused::Bad { why, .. }) if why.contains("RUSTSEC-2026-0101")));
+    }
+}
+
+#[test]
+fn database_size_is_checked_before_parsing_files() {
+    let block = vec![0u8; MOST_ADVISORY_BYTES];
+    let files = vec![("crates/foo/test.md", block.as_slice()); MOST_DATABASE_BYTES / block.len() + 1];
+    assert!(matches!(
+        Database::parse(&files),
+        Err(AdvisoryRefused::DatabaseTooBig { bytes }) if bytes == files.len() * block.len()
+    ));
 }
 
 #[test]
@@ -398,6 +465,17 @@ fn report_on(order: &[usize], settings: &Settings, today: &str) -> crate::report
 }
 
 #[test]
+fn an_invalid_index_version_invalidates_even_a_matching_line() {
+    let valid = r#"{"name":"foo","vers":"1.2.3","yanked":false}"#;
+    let bad = r#"{"name":"foo","vers":"broken","yanked":false}"#;
+    let locked = version("1.2.3");
+    assert_eq!(yanked("foo", &locked, valid.as_bytes()), Yanked::No);
+    for lines in [format!("{valid}\n{bad}"), format!("{bad}\n{valid}")] {
+        assert!(matches!(yanked("foo", &locked, lines.as_bytes()), Yanked::NotChecked(why) if why.contains("line")));
+    }
+}
+
+#[test]
 fn a_workspace_reports_each_package_once_with_its_chain_and_fix() {
     let report = report_on(&[0, 1, 2, 3, 4], &Settings::default(), "2026-11-13");
     let foo = report.findings.iter().find(|it| it.rule == VULNERABLE).unwrap();
@@ -476,6 +554,49 @@ fn sources(pins: &SourcePins, trees: &mut Fixed) -> (Vec<PinRefused, Global>, Ve
 }
 
 #[test]
+fn source_findings_bind_versions_only_to_matching_lock_sources() {
+    let blocks = blocks();
+    let registry = blocks[3].replace(&format!("checksum = \"{SUM}\""), "");
+    let lock = read_lock(&format!("version = 4\n{registry}{}", blocks[4]));
+    let report = audit(Input {
+        lock: &lock,
+        members: &[],
+        outside: &[OutsidePath { package: "foo".to_owned(), path: "/local/foo".to_owned() }],
+        pins: &SourcePins::default(),
+        settings: &Settings::default(),
+        database: DatabaseInput::Unset("fixture".to_owned()),
+        trees: &mut fork_on_disk(Ok(None)),
+        index: None,
+        today: Date::parse("2026-11-13").unwrap(),
+    });
+    for (rule, package, version) in [
+        (WEAK_SOURCE_PIN, "forked", "0.2.0"),
+        (WEAK_SOURCE_PIN, "foo", "1.2.0"),
+        (crate::UNPINNED_PATH, "foo", ""),
+    ] {
+        assert!(report.findings.iter().any(|it| it.rule == rule && it.package == package && it.version == version));
+    }
+}
+
+#[test]
+fn digest_equality_covers_the_algorithm_and_every_byte() {
+    let zeros = [0; 64];
+    for algo in Algo::ALL {
+        let digest = Digest::new(algo, &zeros[..algo.len()]).unwrap();
+        assert!(crate::ct_eq_digest(&digest, &digest));
+        for i in 0..algo.len() {
+            let mut changed = zeros;
+            changed[i] = 1;
+            let other = Digest::new(algo, &changed[..algo.len()]).unwrap();
+            assert!(!crate::ct_eq_digest(&digest, &other), "{algo:?} byte {i}");
+        }
+    }
+    let blake = Digest::new(Algo::Blake3, &zeros[..32]).unwrap();
+    let sha = Digest::new(Algo::Sha256, &zeros[..32]).unwrap();
+    assert!(!crate::ct_eq_digest(&blake, &sha));
+}
+
+#[test]
 fn a_git_source_without_its_tree_pinned_is_refused() {
     let (refused, _) = sources(&SourcePins::default(), &mut fork_on_disk(Ok(Some(tree_of("fork")))));
     assert_eq!(refused.len(), 1);
@@ -498,6 +619,46 @@ fn a_git_tree_that_is_its_pin_is_accepted() {
     let (refused, passed) = sources(&pinned_fork(tree_of("fork")), &mut fork_on_disk(Ok(Some(tree_of("fork")))));
     assert_eq!(refused, []);
     assert!(matches!(&passed[..], [crate::source::Pinned::Git { verified: true, .. }]));
+}
+
+#[test]
+fn symlinks_must_stay_inside_the_hashed_tree_at_every_step() {
+    for target in ["", "a\0b", "/abs", "a\\b", "C:rel", ".GiT/../file", "a/../.cargo-ok", ".blaze-ok/../file"] {
+        assert!(escapes("link", target), "{target:?}");
+    }
+    assert!(escapes("/dir/link", "file"));
+    assert!(escapes("dir/../link", "file"));
+    assert!(escapes("dir//./link", "../../file"));
+    assert!(escapes("dir/link", "../.cargo-ok"));
+    assert!(!escapes("dir/link", ".cargo-ok"));
+    assert!(!escapes("dir//./link", "../file"));
+    let invalid = TreeFile { path: "link", kind: Kind::Link, bytes: b"\xff" };
+    assert!(matches!(digest(&[invalid], Algo::Blake3), Err(TreeRefused::Escapes { .. })));
+}
+
+#[test]
+fn link_components_expand_before_the_rest_of_the_target() {
+    let up = TreeFile { path: "dir/up", kind: Kind::Link, bytes: b".." };
+    for target in ["dir/up/../file", "dir/up/.cargo-ok", "dir/up/alias"] {
+        assert!(!escapes("alias", target));
+        let alias = TreeFile { path: "alias", kind: Kind::Link, bytes: target.as_bytes() };
+        assert!(matches!(digest(&[alias, up], Algo::Blake3), Err(TreeRefused::Escapes { .. })), "{target}");
+    }
+    let safe = TreeFile { path: "alias", kind: Kind::Link, bytes: b"dir/up/file" };
+    assert!(digest(&[up, safe], Algo::Blake3).is_ok());
+    let deep = TreeFile { path: "d", kind: Kind::Link, bytes: b"x/y" };
+    let back_in = TreeFile { path: "alias", kind: Kind::Link, bytes: b"d/../../file" };
+    assert!(digest(&[deep, back_in], Algo::Blake3).is_ok());
+}
+
+#[test]
+fn symlink_resolution_allows_forty_hops() {
+    let paths: Vec<String> = (0..=41).map(|i| format!("link{i}")).collect();
+    let links: Vec<TreeFile<'_>> = paths.windows(2)
+        .map(|pair| TreeFile { path: pair[0].as_str(), kind: Kind::Link, bytes: pair[1].as_bytes() })
+        .collect();
+    assert!(digest(&links[1..], Algo::Blake3).is_ok());
+    assert!(matches!(digest(&links, Algo::Blake3), Err(TreeRefused::Escapes { .. })));
 }
 
 #[test]

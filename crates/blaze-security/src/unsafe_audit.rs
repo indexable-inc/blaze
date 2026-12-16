@@ -13,7 +13,7 @@ use core::fmt;
 use bstd::brand::LinearGuard;
 use bstd::cap::{Alloc, DropWith, String, Vec};
 
-use crate::signing::{Ed25519SigningKey, Refused, VerifyingKey};
+use crate::signing::{Ed25519SigningKey, Refused, VerifyingKey, ct_eq_32};
 
 /// Domain separator signed by auditors over `UNSAFE_AUDIT_DOMAIN || def_hash || auditor_id`.
 pub const UNSAFE_AUDIT_DOMAIN: &[u8] = b"blaze-unsafe-audit-v1";
@@ -232,7 +232,7 @@ fn find_trusted_auditor<'a>(
     trusted_auditors: &'a [TrustedAuditor],
     pubkey: &[u8; 32],
 ) -> Option<&'a TrustedAuditor> {
-    trusted_auditors.iter().find(|t| &t.pubkey == pubkey)
+    trusted_auditors.iter().find(|t| ct_eq_32(&t.pubkey, pubkey))
 }
 
 /// Verifies that every `UnsafeBlockRecord` in `blocks` has a non-empty `reason` and at least one
@@ -270,7 +270,7 @@ using alloc: Alloc<'_>
         let mut best_failure: Option<UnsafeAuditFailureKind> = None;
 
         for approval in approvals {
-            if approval.def_hash != block.def_hash {
+            if !ct_eq_32(&approval.def_hash, &block.def_hash) {
                 continue;
             }
             let Some(trusted) = find_trusted_auditor(trusted_auditors, &approval.auditor_pubkey) else {

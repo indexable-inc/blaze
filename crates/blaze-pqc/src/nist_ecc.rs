@@ -705,9 +705,11 @@ fn encode_ecdsa_der_sig<const N: usize>(
     pos
 }
 
-/// Extract raw `B`-byte private scalar from SEC1 `ECPrivateKey` DER, verifying optional
-/// curve OID if present.
-fn parse_sec1_ec_private_key<const B: usize>(der: &[u8], expected_oid: &[u8]) -> Option<[u8; B]> {
+/// Borrow the fixed-width scalar and any embedded public point directly from SEC1 DER.
+fn parse_sec1_ec_private_key<'a, const B: usize>(
+    der: &'a [u8],
+    expected_oid: &[u8],
+) -> Option<(&'a [u8; B], Option<&'a [u8]>)> {
     let (seq, trailing) = read_der_tlv::<2>(der, 0x30)?;
     if !trailing.is_empty() {
         return None;
@@ -717,9 +719,9 @@ fn parse_sec1_ec_private_key<const B: usize>(der: &[u8], expected_oid: &[u8]) ->
         return None;
     }
     let (priv_octets, mut rest) = read_der_tlv::<2>(rest, 0x04)?;
-    if priv_octets.len() > B || priv_octets.is_empty() {
+    let Ok(scalar) = <&[u8; B]>::try_from(priv_octets) else {
         return None;
-    }
+    };
     // Optional [0] parameters (namedCurve OID)
     if let Some((params, next)) = read_der_tlv::<2>(rest, 0xa0) {
         if params != expected_oid {
@@ -728,34 +730,16 @@ fn parse_sec1_ec_private_key<const B: usize>(der: &[u8], expected_oid: &[u8]) ->
         rest = next;
     }
     // Optional [1] publicKey BIT STRING
-    if let Some((_pub_key, next)) = read_der_tlv::<2>(rest, 0xa1) {
-        rest = next;
+    if rest.is_empty() {
+        return Some((scalar, None));
     }
-    if !rest.is_empty() {
+    let (explicit, []) = read_der_tlv::<2>(rest, 0xa1)? else {
         return None;
-    }
-    let mut out = [0u8; B];
-    out.get_mut(B - priv_octets.len()..)?.copy_from_slice(priv_octets);
-    Some(out)
-}
-
-/// Extract raw `B`-byte private scalar from PKCS#8 `PrivateKeyInfo` DER for `expected_alg_id`.
-fn parse_pkcs8_ec_private_key<const B: usize>(
-    der: &[u8],
-    expected_alg_id: &[u8],
-    expected_curve_oid: &[u8],
-) -> Option<[u8; B]> {
-    let (seq, trailing) = read_der_tlv::<2>(der, 0x30)?;
-    if !trailing.is_empty() {
+    };
+    let (bits, []) = read_der_tlv::<2>(explicit, 0x03)? else {
         return None;
-    }
-    let (ver, rest) = read_der_tlv::<2>(seq, 0x02)?;
-    if ver != [0x00] && ver != [0x01] {
-        return None;
-    }
-    let rest = rest.strip_prefix(expected_alg_id)?;
-    let (priv_inner, _rest) = read_der_tlv::<2>(rest, 0x04)?;
-    parse_sec1_ec_private_key(priv_inner, expected_curve_oid)
+    };
+    Some((scalar, Some(bits.strip_prefix(&[0])?)))
 }
 
 const OID_P256_TLV: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
@@ -1024,19 +1008,21 @@ macro_rules! signing_key {
 
             /// Parse a SEC1 DER `ECPrivateKey`.
             pub fn from_sec1_der(der: &[u8]) -> Result<Self, InvalidEccInput> {
-                let mut raw = parse_sec1_ec_private_key::<$bytes>(der, $oid).ok_or(InvalidEccInput)?;
-                let res = Self::from_scalar_be(&raw);
-                zeroize_bytes(&mut raw);
-                res
+                let (raw, embedded) = parse_sec1_ec_private_key::<$bytes>(der, $oid)
+                    .ok_or(InvalidEccInput)?;
+                let key = Self::from_scalar_be(raw)?;
+                if let Some(point) = embedded {
+                    if !crate::ct_eq(point, &key.public_key) {
+                        return Err(InvalidEccInput);
+                    }
+                }
+                Ok(key)
             }
 
-            /// Parse a PKCS#8 DER `PrivateKeyInfo`.
+            /// Parse attribute-free PKCS#8 v0 containing a SEC1 key.
             pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, InvalidEccInput> {
-                let mut raw = parse_pkcs8_ec_private_key::<$bytes>(der, $alg, $oid)
-                    .ok_or(InvalidEccInput)?;
-                let res = Self::from_scalar_be(&raw);
-                zeroize_bytes(&mut raw);
-                res
+                let inner = crate::der::read_pkcs8::<2>(der, $alg).ok_or(InvalidEccInput)?;
+                Self::from_sec1_der(inner)
             }
 
             /// Return the uncompressed SEC1 public key (`0x04 || x || y`).
@@ -1089,6 +1075,25 @@ impl P384SigningKey {
 mod tests {
     use super::*;
     use crate::decode_hex;
+
+    #[test]
+    fn sec1_requires_fixed_width_and_matching_public_key() {
+        let mut der = [0u8; 109];
+        der[..7].copy_from_slice(&[0x30, 107, 2, 1, 1, 4, 32]);
+        der[38] = 1;
+        der[39..44].copy_from_slice(&[0xa1, 68, 3, 66, 0]);
+        let mut scalar = [0u8; 32];
+        scalar[31] = 1;
+        let public = p256_public_key(&scalar).expect("scalar one");
+        der[44..].copy_from_slice(&public);
+        assert!(P256SigningKey::from_sec1_der(&der).is_ok());
+        der[108] ^= 1;
+        assert!(P256SigningKey::from_sec1_der(&der).is_err());
+        der[108] ^= 1;
+        der[43] = 1;
+        assert!(P256SigningKey::from_sec1_der(&der).is_err());
+        assert!(P256SigningKey::from_sec1_der(&[0x30, 6, 2, 1, 1, 4, 1, 1]).is_err());
+    }
 
     #[test]
     fn curve_generators_on_curve_and_prime_order() {
@@ -1205,5 +1210,14 @@ mod tests {
         bad_pub[64] ^= 0x01;
         assert!(!p256_verify_ecdsa_sha256(&bad_pub, b"sample", sig));
         assert_eq!(p256_ecdh(&x256, &bad_pub), Err(InvalidEccInput));
+        let mut bad384 = *sk384.public_key_uncompressed();
+        bad384[96] ^= 1;
+        assert!(!p384_verify_ecdsa_sha384(&bad384, b"sample", sig384));
+        assert_eq!(p384_ecdh(&x384, &bad384), Err(InvalidEccInput));
+        let infinity = [0u8];
+        assert!(!p256_verify_ecdsa_sha256(&infinity, b"sample", sig));
+        assert!(!p384_verify_ecdsa_sha384(&infinity, b"sample", sig384));
+        assert_eq!(p256_ecdh(&x256, &infinity), Err(InvalidEccInput));
+        assert_eq!(p384_ecdh(&x384, &infinity), Err(InvalidEccInput));
     }
 }

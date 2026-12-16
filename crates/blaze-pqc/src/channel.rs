@@ -404,6 +404,17 @@ impl ClientHandshakeState {
         psk: Option<&Psk>,
         server_resp_frame: &[u8],
     ) -> Result<SecureChannel, ChannelError> {
+        let result = self.finish_once(psk, server_resp_frame);
+        // Failed attempts consume the ephemeral keys too.
+        self.secrets = None;
+        result
+    }
+
+    fn finish_once(
+        &self,
+        psk: Option<&Psk>,
+        server_resp_frame: &[u8],
+    ) -> Result<SecureChannel, ChannelError> {
         // 1. Validate u32 frame length, magic, and version.
         let server_x25519_pk = read_handshake(server_resp_frame, SERVER_RESP_FRAME_LEN)?;
         let secrets = self.secrets.as_ref().ok_or(ChannelError::HandshakeAlreadyFinished)?;
@@ -430,7 +441,8 @@ impl ClientHandshakeState {
             multi_hash_combine(DOMAIN_FULL_TRANSCRIPT, &[&sig_digest, slh_sig.as_bytes()]);
 
         // 3. Parse and decapsulate the 4 ephemeral server responses in place.
-        let mut ss_x25519 = x25519_checked(secrets.x25519_sk.0, server_x25519_pk)
+        let ss_x25519 = x25519_checked(secrets.x25519_sk.0, server_x25519_pk)
+            .map(|mut bytes| SharedSecret::take_from(&mut bytes))
             .map_err(|_| ChannelError::InvalidPeerKey)?;
 
         let mlkem_ct_slice = server_resp_frame
@@ -457,7 +469,7 @@ impl ClientHandshakeState {
 
         // 4. Derive directional CascadedAead keys from all 5 shared secrets + optional PSK + transcript.
         let channel = derive_channel_keys(
-            &ss_x25519,
+            ss_x25519.as_bytes(),
             &ss_mlkem,
             &ss_frodo,
             &ss_hqc,
@@ -466,10 +478,7 @@ impl ClientHandshakeState {
             full_transcript_hash,
             true,
         );
-        zeroize_bytes(&mut ss_x25519);
 
-        // Immediately drop and zeroize all ephemeral secrets in place.
-        self.secrets = None;
         Ok(channel)
     }
 }
@@ -501,24 +510,18 @@ impl MaxSkepticHandshake {
         zeroize_bytes(&mut client_entropy);
         let mut reader = xof.finalize_xof();
 
-        let mut x25519_sk_bytes = [0u8; 32];
-        let mut mlkem_d = [0u8; 32];
-        let mut mlkem_z = [0u8; 32];
-        let mut frodo_seed = [0u8; FRODO976_KEYGEN_SEED_LEN];
-        let mut hqc_seed = [0u8; HQC128_KEYGEN_SEED_LEN];
-        let mut mc_rand = [0u8; MCELIECE_348864_SEED_LEN];
-        reader.read(&mut x25519_sk_bytes);
-        reader.read(&mut mlkem_d);
-        reader.read(&mut mlkem_z);
-        reader.read(&mut frodo_seed);
-        reader.read(&mut hqc_seed);
-        reader.read(&mut mc_rand);
+        let mut x25519_sk = EphemeralX25519Secret([0u8; 32]);
+        reader.read(&mut x25519_sk.0);
 
         // 1. Ephemeral X25519 key pair.
-        let x25519_pk = x25519_public_key(x25519_sk_bytes);
+        let x25519_pk = x25519_public_key(x25519_sk.0);
         write_handshake(out, CLIENT_INIT_PAYLOAD_LEN, &x25519_pk)?;
 
         // 2. Ephemeral ML-KEM-1024 key pair.
+        let mut mlkem_d = [0u8; 32];
+        reader.read(&mut mlkem_d);
+        let mut mlkem_z = [0u8; 32];
+        reader.read(&mut mlkem_z);
         let mlkem_kp = MlKem1024KeyPair::generate(mlkem_d, mlkem_z);
         zeroize_bytes(&mut mlkem_d);
         zeroize_bytes(&mut mlkem_z);
@@ -528,10 +531,15 @@ impl MaxSkepticHandshake {
 
         // 3. Ephemeral FrodoKEM-976 key pair (written directly into `out` to avoid a 15 KB stack copy).
         let mut frodo_sk = Frodo976SecretKey::zeroed();
-        frodokem::keygen_into(&frodo_seed, output_field(out, OFF_CI_FRODO)?, frodo_sk.as_bytes_mut());
+        let frodo_out = output_field(out, OFF_CI_FRODO)?;
+        let mut frodo_seed = [0u8; FRODO976_KEYGEN_SEED_LEN];
+        reader.read(&mut frodo_seed);
+        frodokem::keygen_into(&frodo_seed, frodo_out, frodo_sk.as_bytes_mut());
         zeroize_bytes(&mut frodo_seed);
 
         // 4. Ephemeral HQC-128 key pair.
+        let mut hqc_seed = [0u8; HQC128_KEYGEN_SEED_LEN];
+        reader.read(&mut hqc_seed);
         let hqc_kp = Hqc128KeyPair::generate(&hqc_seed);
         zeroize_bytes(&mut hqc_seed);
         if let Some(dst) = out.get_mut(OFF_CI_HQC..OFF_CI_MC) {
@@ -539,6 +547,8 @@ impl MaxSkepticHandshake {
         }
 
         // 5. Static Classic McEliece encapsulation to the server's pinned 261 KiB PK.
+        let mut mc_rand = [0u8; MCELIECE_348864_SEED_LEN];
+        reader.read(&mut mc_rand);
         let (mc_ct, ss_mceliece) = mceliece::encapsulate(server_id.mc_pk, &mc_rand);
         zeroize_bytes(&mut mc_rand);
         if let Some(dst) = out.get_mut(OFF_CI_MC..CLIENT_INIT_FRAME_LEN) {
@@ -554,7 +564,7 @@ impl MaxSkepticHandshake {
 
         let state = ClientHandshakeState {
             secrets: Some(ClientEphemeralSecrets {
-                x25519_sk: EphemeralX25519Secret(x25519_sk_bytes),
+                x25519_sk,
                 mlkem_kp,
                 frodo_sk,
                 hqc_kp,
@@ -564,7 +574,6 @@ impl MaxSkepticHandshake {
             mc_pk_hash,
             server_slh_pk: server_id.slh_pk,
         };
-        zeroize_bytes(&mut x25519_sk_bytes);
 
         Ok((state, CLIENT_INIT_FRAME_LEN))
     }
@@ -580,47 +589,6 @@ impl MaxSkepticHandshake {
         mut server_entropy: [u8; 64],
         out: &mut [u8],
     ) -> Result<(SecureChannel, usize), ChannelError> {
-        check_output(out, SERVER_RESP_FRAME_LEN).inspect_err(|_| zeroize_bytes(&mut server_entropy))?;
-        let client_x25519_pk = read_handshake(client_init_frame, CLIENT_INIT_FRAME_LEN)
-            .inspect_err(|_| zeroize_bytes(&mut server_entropy))?;
-
-        // Parse & validate all remaining handshake components up front.
-        let mlkem_ek = MlKem1024EncapKey::from_bytes(
-            client_init_frame
-                .get(OFF_MLKEM..OFF_CI_FRODO)
-                .ok_or(ChannelError::MalformedFrame)?,
-        )
-        .map_err(|_| {
-            zeroize_bytes(&mut server_entropy);
-            ChannelError::InvalidPeerKey
-        })?;
-        let frodo_pk: &[u8; FRODO976_PK_LEN] = client_init_frame
-            .get(OFF_CI_FRODO..OFF_CI_HQC)
-            .ok_or(ChannelError::MalformedFrame)?
-            .try_into()
-            .map_err(|_| {
-                zeroize_bytes(&mut server_entropy);
-                ChannelError::InvalidPeerKey
-            })?;
-        let hqc_pk = Hqc128PublicKey::from_bytes(
-            client_init_frame
-                .get(OFF_CI_HQC..OFF_CI_MC)
-                .ok_or(ChannelError::MalformedFrame)?,
-        )
-        .map_err(|_| {
-            zeroize_bytes(&mut server_entropy);
-            ChannelError::InvalidPeerKey
-        })?;
-        let mc_ct = McEliece348864Ciphertext::from_bytes(
-            client_init_frame
-                .get(OFF_CI_MC..CLIENT_INIT_FRAME_LEN)
-                .ok_or(ChannelError::MalformedFrame)?,
-        )
-        .map_err(|_| {
-            zeroize_bytes(&mut server_entropy);
-            ChannelError::InvalidPeerKey
-        })?;
-
         // Expand 512-bit explicit server entropy into independent per-primitive coins via SHAKE256.
         let mut xof = Shake256::new();
         xof.update(b"blaze-pqc-channel-server-seeds-v1\0");
@@ -628,35 +596,50 @@ impl MaxSkepticHandshake {
         zeroize_bytes(&mut server_entropy);
         let mut reader = xof.finalize_xof();
 
+        check_output(out, SERVER_RESP_FRAME_LEN)?;
+        let client_x25519_pk = read_handshake(client_init_frame, CLIENT_INIT_FRAME_LEN)?;
+
+        // Parse & validate all remaining handshake components up front.
+        let mlkem_ek = MlKem1024EncapKey::from_bytes(
+            client_init_frame
+                .get(OFF_MLKEM..OFF_CI_FRODO)
+                .ok_or(ChannelError::MalformedFrame)?,
+        )
+        .map_err(|_| ChannelError::InvalidPeerKey)?;
+        let frodo_pk: &[u8; FRODO976_PK_LEN] = client_init_frame
+            .get(OFF_CI_FRODO..OFF_CI_HQC)
+            .ok_or(ChannelError::MalformedFrame)?
+            .try_into()
+            .map_err(|_| ChannelError::InvalidPeerKey)?;
+        let hqc_pk = Hqc128PublicKey::from_bytes(
+            client_init_frame
+                .get(OFF_CI_HQC..OFF_CI_MC)
+                .ok_or(ChannelError::MalformedFrame)?,
+        )
+        .map_err(|_| ChannelError::InvalidPeerKey)?;
+        let mc_ct = McEliece348864Ciphertext::from_bytes(
+            client_init_frame
+                .get(OFF_CI_MC..CLIENT_INIT_FRAME_LEN)
+                .ok_or(ChannelError::MalformedFrame)?,
+        )
+        .map_err(|_| ChannelError::InvalidPeerKey)?;
+
         let mut x25519_sk = [0u8; 32];
-        let mut mlkem_m = [0u8; 32];
-        let mut frodo_mu = [0u8; FRODO976_ENCAPS_SEED_LEN];
-        let mut hqc_rand = [0u8; HQC128_ENCAPS_SEED_LEN];
-        let mut slh_rand = [0u8; 16];
         reader.read(&mut x25519_sk);
-        reader.read(&mut mlkem_m);
-        reader.read(&mut frodo_mu);
-        reader.read(&mut hqc_rand);
-        reader.read(&mut slh_rand);
 
         // 1. Ephemeral X25519 key agreement (reject weak low-order client keys).
         let server_x25519_pk = x25519_public_key(x25519_sk);
         let ss_x25519_res = x25519_checked(x25519_sk, client_x25519_pk);
         zeroize_bytes(&mut x25519_sk);
-        let mut ss_x25519 = match ss_x25519_res {
-            Ok(ss) => ss,
-            Err(_) => {
-                zeroize_bytes(&mut mlkem_m);
-                zeroize_bytes(&mut frodo_mu);
-                zeroize_bytes(&mut hqc_rand);
-                zeroize_bytes(&mut slh_rand);
-                return Err(ChannelError::InvalidPeerKey);
-            }
-        };
+        let ss_x25519 = ss_x25519_res
+            .map(|mut bytes| SharedSecret::take_from(&mut bytes))
+            .map_err(|_| ChannelError::InvalidPeerKey)?;
 
         write_handshake(out, SERVER_RESP_PAYLOAD_LEN, &server_x25519_pk)?;
 
         // 2. ML-KEM-1024 encapsulation.
+        let mut mlkem_m = [0u8; 32];
+        reader.read(&mut mlkem_m);
         let (mlkem_ct, ss_mlkem) = mlkem_ek.encapsulate(mlkem_m);
         zeroize_bytes(&mut mlkem_m);
         if let Some(dst) = out.get_mut(OFF_MLKEM..OFF_SR_FRODO) {
@@ -664,14 +647,15 @@ impl MaxSkepticHandshake {
         }
 
         // 3. FrodoKEM-976 encapsulation (ciphertext written directly into `out`).
-        let ss_frodo = frodokem::encapsulate_ss32_into(
-            frodo_pk,
-            &frodo_mu,
-            output_field(out, OFF_SR_FRODO)?,
-        );
+        let frodo_out = output_field(out, OFF_SR_FRODO)?;
+        let mut frodo_mu = [0u8; FRODO976_ENCAPS_SEED_LEN];
+        reader.read(&mut frodo_mu);
+        let ss_frodo = frodokem::encapsulate_ss32_into(frodo_pk, &frodo_mu, frodo_out);
         zeroize_bytes(&mut frodo_mu);
 
         // 4. HQC-128 encapsulation.
+        let mut hqc_rand = [0u8; HQC128_ENCAPS_SEED_LEN];
+        reader.read(&mut hqc_rand);
         let (hqc_ct, ss_hqc) = hqc_pk.encapsulate(&hqc_rand);
         zeroize_bytes(&mut hqc_rand);
         if let Some(dst) = out.get_mut(OFF_SR_HQC..OFF_SR_SIG) {
@@ -687,11 +671,13 @@ impl MaxSkepticHandshake {
         let mc_pk_hash = multi_hash_combine(DOMAIN_MCPK_HASH, &[server_sk.mc_pk]);
         let sig_digest = signature_digest(out, &client_init_hash, &mc_pk_hash, &server_slh_pk)?;
 
+        let mut slh_rand = [0u8; 16];
+        reader.read(&mut slh_rand);
         let slh_sig = server_sk
             .slh_sk
-            .sign(&sig_digest, SLH_SIG_CONTEXT, Some(slh_rand))
-            .map_err(|_| ChannelError::SignatureVerificationFailed)?;
+            .sign(&sig_digest, SLH_SIG_CONTEXT, Some(slh_rand));
         zeroize_bytes(&mut slh_rand);
+        let slh_sig = slh_sig.map_err(|_| ChannelError::SignatureVerificationFailed)?;
 
         if let Some(dst) = out.get_mut(OFF_SR_SIG..SERVER_RESP_FRAME_LEN) {
             dst.copy_from_slice(slh_sig.as_bytes());
@@ -701,7 +687,7 @@ impl MaxSkepticHandshake {
             multi_hash_combine(DOMAIN_FULL_TRANSCRIPT, &[&sig_digest, slh_sig.as_bytes()]);
 
         let channel = derive_channel_keys(
-            &ss_x25519,
+            ss_x25519.as_bytes(),
             &ss_mlkem,
             &ss_frodo,
             &ss_hqc,
@@ -710,7 +696,6 @@ impl MaxSkepticHandshake {
             full_transcript_hash,
             false,
         );
-        zeroize_bytes(&mut ss_x25519);
 
         Ok((channel, SERVER_RESP_FRAME_LEN))
     }
@@ -1134,6 +1119,12 @@ mod tests {
         assert_eq!(
             MaxSkepticHandshake::client_finish(&mut cstate, None, &tampered_body).err(),
             Some(ChannelError::SignatureVerificationFailed)
+        );
+
+        assert!(cstate.secrets.is_none());
+        assert_eq!(
+            cstate.finish(None, &sresp).err(),
+            Some(ChannelError::HandshakeAlreadyFinished)
         );
 
         // Case 2: Tamper a byte inside the SLH-DSA signature itself -> rejects.

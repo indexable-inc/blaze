@@ -754,18 +754,9 @@ impl RsaSigningKey {
         })
     }
 
-    /// Parse a PKCS#8 DER `PrivateKeyInfo` wrapping a PKCS#1 `RSAPrivateKey`.
+    /// Parse attribute-free PKCS#8 v0 wrapping a PKCS#1 `RSAPrivateKey`.
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, InvalidRsaKey> {
-        let (seq, trailing) = read_der_tlv::<3>(der, 0x30).ok_or(InvalidRsaKey)?;
-        if !trailing.is_empty() {
-            return Err(InvalidRsaKey);
-        }
-        let (ver, rest) = read_der_tlv::<3>(seq, 0x02).ok_or(InvalidRsaKey)?;
-        if ver != [0x00] {
-            return Err(InvalidRsaKey);
-        }
-        let rest = rest.strip_prefix(PKCS8_ALG_ID_RSA).ok_or(InvalidRsaKey)?;
-        let (pkcs1_bytes, _rest) = read_der_tlv::<3>(rest, 0x04).ok_or(InvalidRsaKey)?;
+        let pkcs1_bytes = crate::der::read_pkcs8::<3>(der, PKCS8_ALG_ID_RSA).ok_or(InvalidRsaKey)?;
         Self::from_pkcs1_der(pkcs1_bytes)
     }
 
@@ -1041,5 +1032,21 @@ mod tests {
         let len = sk.sign_pss(RsaHash::Sha384, b"rsa-4096 tls 1.3", &[0x11u8; 48], &mut sig).expect("sign");
         assert_eq!(len, 512);
         assert!(rsa_verify_pss(pub_der, RsaHash::Sha384, b"rsa-4096 tls 1.3", &sig));
+
+        let msg = b"rsa-4096 tls 1.3";
+        let mut extended = [0u8; 513];
+        extended[..512].copy_from_slice(&sig);
+        assert!(!rsa_verify_pss(pub_der, RsaHash::Sha384, msg, &extended));
+        assert!(!rsa_verify_pss(pub_der, RsaHash::Sha384, msg, &sig[..511]));
+        sig[511] ^= 1;
+        assert!(!rsa_verify_pss(pub_der, RsaHash::Sha384, msg, &sig));
+
+        let len = sk.sign_pkcs1v15(RsaHash::Sha384, msg, &mut extended).expect("sign v1.5");
+        assert_eq!(len, 512);
+        assert!(rsa_verify_pkcs1v15(pub_der, RsaHash::Sha384, msg, &extended[..512]));
+        assert!(!rsa_verify_pkcs1v15(pub_der, RsaHash::Sha384, msg, &extended));
+        assert!(!rsa_verify_pkcs1v15(pub_der, RsaHash::Sha384, msg, &extended[..511]));
+        extended[511] ^= 1;
+        assert!(!rsa_verify_pkcs1v15(pub_der, RsaHash::Sha384, msg, &extended[..512]));
     }
 }

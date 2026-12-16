@@ -32,8 +32,8 @@ use crate::handshake::{
     EXT_PSK_KEY_EXCHANGE_MODES, EXT_QUIC_TRANSPORT_PARAMETERS, EXT_SERVER_NAME,
     EXT_SIGNATURE_ALGORITHMS, EXT_SUPPORTED_VERSIONS, HT_CERTIFICATE, HT_CERTIFICATE_VERIFY,
     HT_CLIENT_HELLO, HT_ENCRYPTED_EXTENSIONS, HT_FINISHED, HT_KEY_UPDATE, HT_SERVER_HELLO,
-    MAX_ALPN_LEN, NamedGroup, ProtocolVersion, Reader, SignatureScheme, TLS_VERSION_13, TlsPolicy,
-    Writer,
+    MAX_ALPN_LEN, NamedGroup, ProtocolVersion, Reader, SeenExtensions, SignatureScheme,
+    TLS_VERSION_13, TlsPolicy, Writer,
 };
 use crate::key_schedule::{
     Digest, KeySchedule, SecretBytes, TranscriptHash, compute_finished_verify_data,
@@ -41,11 +41,13 @@ use crate::key_schedule::{
 };
 use crate::record::{
     AEAD_TAG_LEN, CipherSuite, ContentType, LEGACY_VERSION_TLS12, MAX_CIPHERTEXT_LEN,
-    MAX_PLAINTEXT_LEN, MIDDLEBOX_CCS_RECORD, RECORD_HEADER_LEN, RecordCipher, inspect_record,
-    write_plaintext_record,
+    MAX_PLAINTEXT_LEN, MIDDLEBOX_CCS_RECORD, RECORD_HEADER_LEN, RecordCipher,
+    check_handshake_fragment, inspect_record, write_plaintext_record,
 };
 use crate::x509::{PublicKey, parse_certificate};
-use crate::{ByteBuf, EARLY_PLAIN_CAP, HS_REASSEMBLY_CAP, IoState, PLAIN_BUF_CAP, WIRE_BUF_CAP};
+use crate::{
+    ByteBuf, EARLY_PLAIN_CAP, HS_REASSEMBLY_CAP, IoState, PLAIN_BUF_CAP, WIRE_BUF_CAP, ZeroizeArray,
+};
 
 /// Maximum DER byte length of a server leaf certificate held inline.
 pub const MAX_SERVER_CERT_LEN: usize = 4_096;
@@ -107,7 +109,9 @@ impl ServerSigningKey {
             (Self::Ed25519(k), PublicKey::Ed25519(pk)) => k.public_key() == &pk,
             (Self::P256(k), PublicKey::EcdsaP256(pk)) => k.public_key_uncompressed().as_slice() == pk,
             (Self::P384(k), PublicKey::EcdsaP384(pk)) => k.public_key_uncompressed().as_slice() == pk,
-            _ => false,
+            (Self::Ed25519(_), PublicKey::EcdsaP256(_) | PublicKey::EcdsaP384(_) | PublicKey::Rsa(_))
+            | (Self::P256(_), PublicKey::Ed25519(_) | PublicKey::EcdsaP384(_) | PublicKey::Rsa(_))
+            | (Self::P384(_), PublicKey::Ed25519(_) | PublicKey::EcdsaP256(_) | PublicKey::Rsa(_)) => false,
         }
     }
 
@@ -176,7 +180,7 @@ pub struct ServerEntropy {
 impl ServerEntropy {
     /// Deterministically expand a 64-byte CSPRNG seed into domain-separated server handshake entropy.
     #[must_use]
-    pub fn from_seed(seed: [u8; 64]) -> Self {
+    pub fn from_seed(mut seed: [u8; 64]) -> Self {
         let derive32 = |domain: &[u8]| -> [u8; 32] {
             let mut h = blaze_sha256::Sha256::new();
             h.update(b"blaze-tls-server-entropy-v1:");
@@ -184,30 +188,26 @@ impl ServerEntropy {
             h.update(&seed);
             h.finish()
         };
-        let p384_a = derive32(b"p384-a");
-        let p384_b = derive32(b"p384-b");
-        let mut p384_seed = [0u8; 48];
-        p384_seed[..32].copy_from_slice(&p384_a);
-        p384_seed[32..48].copy_from_slice(&p384_b[..16]);
-
-        let tick = derive32(b"ticket");
-        let mut ticket_nonce = [0u8; 8];
-        ticket_nonce.copy_from_slice(&tick[..8]);
-        let ticket_age_add = u32::from_be_bytes([tick[8], tick[9], tick[10], tick[11]]);
-        let mut ticket_aead_nonce = [0u8; 12];
-        ticket_aead_nonce.copy_from_slice(&tick[12..24]);
-
-        Self {
+        let p384_a = ZeroizeArray(derive32(b"p384-a"));
+        let p384_b = ZeroizeArray(derive32(b"p384-b"));
+        let tick = ZeroizeArray(derive32(b"ticket"));
+        let mut entropy = Self {
             server_random: derive32(b"server-random"),
             x25519_sk: derive32(b"x25519-sk"),
             hybrid_x25519_sk: derive32(b"hybrid-x25519-sk"),
             mlkem_m: derive32(b"mlkem-m"),
             p256_seed: derive32(b"p256-sk"),
-            p384_seed,
-            ticket_nonce,
-            ticket_aead_nonce,
-            ticket_age_add,
-        }
+            p384_seed: [0u8; 48],
+            ticket_nonce: [0u8; 8],
+            ticket_aead_nonce: [0u8; 12],
+            ticket_age_add: u32::from_be_bytes([tick.0[8], tick.0[9], tick.0[10], tick.0[11]]),
+        };
+        zeroize_bytes(&mut seed);
+        entropy.p384_seed[..32].copy_from_slice(&p384_a.0);
+        entropy.p384_seed[32..].copy_from_slice(&p384_b.0[..16]);
+        entropy.ticket_nonce.copy_from_slice(&tick.0[..8]);
+        entropy.ticket_aead_nonce.copy_from_slice(&tick.0[12..24]);
+        entropy
     }
 }
 
@@ -272,13 +272,13 @@ impl TlsServerConfig {
 
         let mut cert_buf = [0u8; MAX_SERVER_CERT_LEN];
         cert_buf[..cert_der.len()].copy_from_slice(cert_der);
-        let mut key_buf = [0u8; MAX_SERVER_KEY_LEN];
-        key_buf[..key_pkcs8_der.len()].copy_from_slice(key_pkcs8_der);
+        let mut key_buf = ZeroizeArray([0u8; MAX_SERVER_KEY_LEN]);
+        key_buf.0[..key_pkcs8_der.len()].copy_from_slice(key_pkcs8_der);
 
         Ok(Self {
             cert_der: cert_buf,
             cert_len: cert_der.len(),
-            key_pkcs8: key_buf,
+            key_pkcs8: key_buf.0,
             key_len: key_pkcs8_der.len(),
             policy: TlsPolicy::HybridPostQuantumPreferred,
             alpn: AlpnList::empty(),
@@ -360,8 +360,8 @@ pub(crate) struct ParsedClientHello<'a> {
     pub(crate) offered_suites: [Option<CipherSuite>; 4],
     pub(crate) group: NamedGroup,
     pub(crate) peer_key_share: &'a [u8],
-    pub(crate) offered_sig_schemes: [u16; 16],
-    pub(crate) offered_sig_scheme_count: usize,
+    pub(crate) has_signature_algorithms: bool,
+    offered_sig_schemes: u8,
     pub(crate) negotiated_alpn: Option<&'a [u8]>,
     pub(crate) sni: Option<&'a str>,
     pub(crate) quic_transport_params: Option<&'a [u8]>,
@@ -373,17 +373,24 @@ pub(crate) struct ParsedClientHello<'a> {
     pub(crate) psk_binders_offset: Option<usize>,
 }
 
+const fn signature_scheme_bit(scheme: SignatureScheme) -> u8 {
+    match scheme {
+        SignatureScheme::EcdsaSecp256r1Sha256 => 1,
+        SignatureScheme::EcdsaSecp384r1Sha384 => 1 << 1,
+        SignatureScheme::RsaPssRsaeSha256 => 1 << 2,
+        SignatureScheme::RsaPssRsaeSha384 => 1 << 3,
+        SignatureScheme::RsaPssRsaeSha512 => 1 << 4,
+        SignatureScheme::Ed25519 => 1 << 5,
+    }
+}
+
 impl ParsedClientHello<'_> {
     pub(crate) fn offered_suite(&self, wanted: CipherSuite) -> bool {
         self.offered_suites.iter().any(|s| *s == Some(wanted))
     }
 
     pub(crate) fn offered_signature_scheme(&self, scheme: SignatureScheme) -> bool {
-        if self.offered_sig_scheme_count == 0 {
-            return true;
-        }
-        let code = scheme.wire_code();
-        self.offered_sig_schemes[..self.offered_sig_scheme_count].contains(&code)
+        self.offered_sig_schemes & signature_scheme_bit(scheme) != 0
     }
 }
 
@@ -432,14 +439,17 @@ pub(crate) fn parse_client_hello<'a>(
     }
     let body = &raw_msg[4..];
     let mut r = Reader::new(body);
-    let _legacy_version = r.read_u16("ClientHello.legacy_version")?;
+    let legacy_version = r.read_u16("ClientHello.legacy_version")?;
+    if legacy_version != LEGACY_VERSION_TLS12 {
+        return Err(HandshakeError::UnsupportedVersion(legacy_version).into());
+    }
     let _client_random = r.read_exact(32, "ClientHello.random")?;
     let legacy_session_id = r.read_vec_u8("ClientHello.legacy_session_id")?;
     if legacy_session_id.len() > 32 {
         return Err(HandshakeError::MalformedMessage("ClientHello session_id > 32").into());
     }
     let cs_bytes = r.read_vec_u16("ClientHello.cipher_suites")?;
-    if cs_bytes.is_empty() || !cs_bytes.len().is_multiple_of(2) {
+    if cs_bytes.is_empty() || cs_bytes.len() % 2 != 0 {
         return Err(HandshakeError::MalformedMessage("ClientHello cipher_suites").into());
     }
     let comp_bytes = r.read_vec_u8("ClientHello.compression_methods")?;
@@ -460,12 +470,13 @@ pub(crate) fn parse_client_hello<'a>(
         let mut csr = Reader::new(cs_bytes);
         while !csr.is_empty() {
             let code = csr.read_u16("cipher_suite")?;
-            if let Some(cs) = CipherSuite::from_wire(code)
-                && !offered_suites[..offered_suite_count].contains(&Some(cs))
-                && offered_suite_count < offered_suites.len()
-            {
-                offered_suites[offered_suite_count] = Some(cs);
-                offered_suite_count += 1;
+            if let Some(cs) = CipherSuite::from_wire(code) {
+                if !offered_suites[..offered_suite_count].contains(&Some(cs))
+                    && offered_suite_count < offered_suites.len()
+                {
+                    offered_suites[offered_suite_count] = Some(cs);
+                    offered_suite_count += 1;
+                }
             }
         }
     }
@@ -479,13 +490,13 @@ pub(crate) fn parse_client_hello<'a>(
     let suite = chosen_suite.ok_or(HandshakeError::UnsupportedCipherSuite(0))?;
 
     // Parse ClientHello extensions (rejecting duplicates per RFC 8446 §4.2).
-    let mut seen_exts = [0u16; 32];
-    let mut seen_ext_count = 0usize;
+    let mut seen_exts = SeenExtensions::new();
     let mut supports_tls13 = false;
-    let mut key_shares: [(Option<NamedGroup>, &'a [u8]); 8] = [(None, &[]); 8];
-    let mut key_share_count = 0usize;
-    let mut offered_sig_schemes = [0u16; 16];
-    let mut offered_sig_scheme_count = 0usize;
+    let groups = server_groups_for_policy(policy);
+    let mut chosen_group = None;
+    let mut best_rank = groups.len();
+    let mut has_signature_algorithms = false;
+    let mut offered_sig_schemes = 0u8;
     let mut client_alpn_bytes: Option<&'a [u8]> = None;
     let mut sni: Option<&'a str> = None;
     let mut quic_transport_params: Option<&'a [u8]> = None;
@@ -503,13 +514,7 @@ pub(crate) fn parse_client_hello<'a>(
             return Err(HandshakeError::MalformedMessage("ClientHello extension header").into());
         }
         let ext_type = u16::from_be_bytes([rem[0], rem[1]]);
-        if seen_exts[..seen_ext_count].contains(&ext_type) {
-            return Err(HandshakeError::UnexpectedExtension(ext_type).into());
-        }
-        if seen_ext_count < seen_exts.len() {
-            seen_exts[seen_ext_count] = ext_type;
-            seen_ext_count += 1;
-        }
+        seen_exts.insert(ext_type, "too many ClientHello extensions")?;
         let ext_len = usize::from(u16::from_be_bytes([rem[2], rem[3]]));
         let data_start = ext_pos + 4;
         let data_end = data_start + ext_len;
@@ -524,7 +529,7 @@ pub(crate) fn parse_client_hello<'a>(
                 let mut vr = Reader::new(ext_data);
                 let vlist = vr.read_vec_u8("supported_versions")?;
                 vr.expect_empty("supported_versions trailing")?;
-                if vlist.is_empty() || !vlist.len().is_multiple_of(2) {
+                if vlist.is_empty() || vlist.len() % 2 != 0 {
                     return Err(HandshakeError::MalformedMessage("supported_versions len").into());
                 }
                 let mut lr = Reader::new(vlist);
@@ -538,17 +543,17 @@ pub(crate) fn parse_client_hello<'a>(
                 let mut sr = Reader::new(ext_data);
                 let slist = sr.read_vec_u16("signature_algorithms")?;
                 sr.expect_empty("signature_algorithms trailing")?;
-                if slist.is_empty() || !slist.len().is_multiple_of(2) {
+                if slist.is_empty() || slist.len() % 2 != 0 {
                     return Err(
                         HandshakeError::MalformedMessage("signature_algorithms len").into()
                     );
                 }
+                has_signature_algorithms = true;
                 let mut lr = Reader::new(slist);
                 while !lr.is_empty() {
                     let scheme = lr.read_u16("signature_scheme")?;
-                    if offered_sig_scheme_count < offered_sig_schemes.len() {
-                        offered_sig_schemes[offered_sig_scheme_count] = scheme;
-                        offered_sig_scheme_count += 1;
+                    if let Some(scheme) = SignatureScheme::from_wire_tls13(scheme) {
+                        offered_sig_schemes |= signature_scheme_bit(scheme);
                     }
                 }
             }
@@ -556,15 +561,23 @@ pub(crate) fn parse_client_hello<'a>(
                 let mut kr = Reader::new(ext_data);
                 let list = kr.read_vec_u16("client_shares")?;
                 kr.expect_empty("key_share trailing")?;
+                // Track all 16-bit group codes, including unknown ones, in one linear pass.
+                let mut seen_groups = [0u8; 65536 / 8];
                 let mut lr = Reader::new(list);
                 while !lr.is_empty() {
                     let gcode = lr.read_u16("key_share group")?;
                     let share = lr.read_vec_u16("key_share bytes")?;
-                    if let Some(g) = NamedGroup::from_wire(gcode)
-                        && key_share_count < key_shares.len()
-                    {
-                        key_shares[key_share_count] = (Some(g), share);
-                        key_share_count += 1;
+                    let slot = &mut seen_groups[usize::from(gcode) / 8];
+                    let bit = 1u8 << (gcode % 8);
+                    if *slot & bit != 0 {
+                        return Err(HandshakeError::MalformedMessage("duplicate key_share group").into());
+                    }
+                    *slot |= bit;
+                    if let Some(g) = NamedGroup::from_wire(gcode) {
+                        if let Some(rank) = groups[..best_rank].iter().position(|&wanted| wanted == g) {
+                            chosen_group = Some((g, share));
+                            best_rank = rank;
+                        }
                     }
                 }
             }
@@ -582,10 +595,10 @@ pub(crate) fn parse_client_hello<'a>(
                 while !lr.is_empty() {
                     let kind = lr.read_u8("SNI name_type")?;
                     let name = lr.read_vec_u16("SNI host_name")?;
-                    if kind == 0
-                        && let Ok(s) = core::str::from_utf8(name)
-                    {
-                        sni = Some(s);
+                    if kind == 0 {
+                        if let Ok(s) = core::str::from_utf8(name) {
+                            sni = Some(s);
+                        }
                     }
                 }
             }
@@ -602,6 +615,9 @@ pub(crate) fn parse_client_hello<'a>(
                 let mut pr = Reader::new(ext_data);
                 let modes = pr.read_vec_u8("psk_key_exchange_modes")?;
                 pr.expect_empty("psk_key_exchange_modes trailing")?;
+                if modes.is_empty() {
+                    return Err(HandshakeError::MalformedMessage("empty psk_key_exchange_modes").into());
+                }
                 if modes.contains(&1) {
                     has_psk_dhe_ke = true;
                 }
@@ -675,6 +691,13 @@ pub(crate) fn parse_client_hello<'a>(
     if !supports_tls13 {
         return Err(HandshakeError::UnsupportedVersion(0x0303).into());
     }
+    if seen_exts.contains(EXT_PRE_SHARED_KEY) {
+        if !seen_exts.contains(EXT_PSK_KEY_EXCHANGE_MODES) {
+            return Err(HandshakeError::MissingExtension(EXT_PSK_KEY_EXCHANGE_MODES).into());
+        }
+    } else if has_early_data {
+        return Err(HandshakeError::MissingExtension(EXT_PRE_SHARED_KEY).into());
+    }
 
     // Negotiate ALPN if server specifies ALPN protocols.
     let negotiated_alpn = if !server_alpn.is_empty() {
@@ -708,19 +731,6 @@ pub(crate) fn parse_client_hello<'a>(
         None
     };
 
-    // Select highest-priority group allowed by server policy that client supplied a key_share for.
-    let mut chosen_group: Option<(NamedGroup, &'a [u8])> = None;
-    for &wanted in server_groups_for_policy(policy) {
-        for &(g_opt, share) in &key_shares[..key_share_count] {
-            if g_opt == Some(wanted) {
-                chosen_group = Some((wanted, share));
-                break;
-            }
-        }
-        if chosen_group.is_some() {
-            break;
-        }
-    }
     let (group, peer_key_share) = chosen_group.ok_or(HandshakeError::UnsupportedGroup(0))?;
 
     Ok(ParsedClientHello {
@@ -730,7 +740,7 @@ pub(crate) fn parse_client_hello<'a>(
         group,
         peer_key_share,
         offered_sig_schemes,
-        offered_sig_scheme_count,
+        has_signature_algorithms,
         negotiated_alpn,
         sni,
         quic_transport_params,
@@ -758,31 +768,32 @@ pub(crate) fn server_key_agreement(
             let client_pk: [u8; 32] =
                 peer_share.try_into().map_err(|_| HandshakeError::InvalidKeyShare)?;
             let server_pk = x25519_public_key(entropy.x25519_sk);
-            let mut ss = x25519_checked(entropy.x25519_sk, client_pk)
-                .map_err(|_| HandshakeError::InvalidKeyShare)?;
+            let ss = ZeroizeArray(
+                x25519_checked(entropy.x25519_sk, client_pk)
+                    .map_err(|_| HandshakeError::InvalidKeyShare)?,
+            );
             share_out[..32].copy_from_slice(&server_pk);
-            secret_out[..32].copy_from_slice(&ss);
-            zeroize_bytes(&mut ss);
+            secret_out[..32].copy_from_slice(&ss.0);
             Ok((32, 32))
         }
         NamedGroup::Secp256r1 => {
-            let sk = p256_scalar_from_random(entropy.p256_seed);
-            let server_pk = p256_public_key(&sk).map_err(|_| HandshakeError::InvalidKeyShare)?;
-            let mut ss =
-                p256_ecdh(&sk, peer_share).map_err(|_| HandshakeError::InvalidKeyShare)?;
+            let sk = ZeroizeArray(p256_scalar_from_random(entropy.p256_seed));
+            let server_pk = p256_public_key(&sk.0).map_err(|_| HandshakeError::InvalidKeyShare)?;
+            let ss = ZeroizeArray(
+                p256_ecdh(&sk.0, peer_share).map_err(|_| HandshakeError::InvalidKeyShare)?,
+            );
             share_out[..65].copy_from_slice(&server_pk);
-            secret_out[..32].copy_from_slice(&ss);
-            zeroize_bytes(&mut ss);
+            secret_out[..32].copy_from_slice(&ss.0);
             Ok((65, 32))
         }
         NamedGroup::Secp384r1 => {
-            let sk = p384_scalar_from_random(entropy.p384_seed);
-            let server_pk = p384_public_key(&sk).map_err(|_| HandshakeError::InvalidKeyShare)?;
-            let mut ss =
-                p384_ecdh(&sk, peer_share).map_err(|_| HandshakeError::InvalidKeyShare)?;
+            let sk = ZeroizeArray(p384_scalar_from_random(entropy.p384_seed));
+            let server_pk = p384_public_key(&sk.0).map_err(|_| HandshakeError::InvalidKeyShare)?;
+            let ss = ZeroizeArray(
+                p384_ecdh(&sk.0, peer_share).map_err(|_| HandshakeError::InvalidKeyShare)?,
+            );
             share_out[..97].copy_from_slice(&server_pk);
-            secret_out[..48].copy_from_slice(&ss);
-            zeroize_bytes(&mut ss);
+            secret_out[..48].copy_from_slice(&ss.0);
             Ok((97, 48))
         }
         NamedGroup::X25519MlKem768 => {
@@ -799,16 +810,17 @@ pub(crate) fn server_key_agreement(
 
             let (ct, ml_ss) = ek.encapsulate(entropy.mlkem_m);
             let server_x_pk = x25519_public_key(entropy.hybrid_x25519_sk);
-            let mut x_ss = x25519_checked(entropy.hybrid_x25519_sk, client_x)
-                .map_err(|_| HandshakeError::InvalidKeyShare)?;
+            let x_ss = ZeroizeArray(
+                x25519_checked(entropy.hybrid_x25519_sk, client_x)
+                    .map_err(|_| HandshakeError::InvalidKeyShare)?,
+            );
 
             // draft-ietf-tls-ecdhe-mlkem: server share = ct (1088) || x25519_pk (32)
             share_out[..MLKEM768_CT_LEN].copy_from_slice(ct.as_bytes());
             share_out[MLKEM768_CT_LEN..MLKEM768_CT_LEN + 32].copy_from_slice(&server_x_pk);
             // shared_secret = mlkem768_ss (32) || x25519_ss (32)
             secret_out[..32].copy_from_slice(ml_ss.as_bytes());
-            secret_out[32..64].copy_from_slice(&x_ss);
-            zeroize_bytes(&mut x_ss);
+            secret_out[32..64].copy_from_slice(&x_ss.0);
             Ok((MLKEM768_CT_LEN + 32, 64))
         }
     }
@@ -982,6 +994,7 @@ pub struct TlsServerConnection {
     early_plain: ByteBuf<EARLY_PLAIN_CAP>,
     hs_buf: ByteBuf<HS_REASSEMBLY_CAP>,
     peer_closed: bool,
+    local_closed: bool,
     closed_or_failed: bool,
     ccs_received_count: u8,
 }
@@ -1012,6 +1025,7 @@ impl TlsServerConnection {
             early_plain: ByteBuf::new(),
             hs_buf: ByteBuf::new(),
             peer_closed: false,
+            local_closed: false,
             closed_or_failed: false,
             ccs_received_count: 0,
         }
@@ -1107,7 +1121,7 @@ impl TlsServerConnection {
     }
 
     pub fn write_plaintext(&mut self, plain: &[u8]) -> Result<usize, TlsError> {
-        if self.closed_or_failed {
+        if self.closed_or_failed || self.local_closed {
             return Err(TlsError::ConnectionClosed);
         }
         if plain.is_empty() {
@@ -1120,7 +1134,7 @@ impl TlsServerConnection {
     }
 
     pub fn send_close_notify(&mut self) -> Result<(), TlsError> {
-        if self.closed_or_failed {
+        if self.closed_or_failed || self.local_closed {
             return Ok(());
         }
         let alert_payload = [1u8, AlertDescription::CloseNotify.to_u8()];
@@ -1142,6 +1156,8 @@ impl TlsServerConnection {
             )?;
             self.out_wire.commit(written);
         }
+        self.local_closed = true;
+        self.early_plain.zeroize();
         Ok(())
     }
 
@@ -1151,7 +1167,7 @@ impl TlsServerConnection {
         }
         let max_rec = self.config.effective_max_record_size();
 
-        loop {
+        while !self.peer_closed {
             let encrypted = self.recv_cipher.is_some();
             let (outer_ct, header, payload_len) =
                 match inspect_record(self.in_wire.as_slice(), encrypted, max_rec) {
@@ -1183,17 +1199,13 @@ impl TlsServerConnection {
                 self.closed_or_failed = true;
                 return Err(e);
             }
-            if self.peer_closed {
-                break;
-            }
         }
 
         if !self.is_handshaking() && !self.early_plain.is_empty() {
-            let mut tmp = [0u8; EARLY_PLAIN_CAP];
+            let mut tmp = ZeroizeArray([0u8; EARLY_PLAIN_CAP]);
             let n = self.early_plain.len();
-            tmp[..n].copy_from_slice(self.early_plain.as_slice());
-            let accepted = self.seal_plaintext_chunks(&tmp[..n])?;
-            zeroize_bytes(&mut tmp[..n]);
+            tmp.0[..n].copy_from_slice(self.early_plain.as_slice());
+            let accepted = self.seal_plaintext_chunks(&tmp.0[..n])?;
             self.early_plain.consume(accepted);
         }
 
@@ -1211,9 +1223,12 @@ impl TlsServerConnection {
         payload: &mut [u8],
     ) -> Result<(), TlsError> {
         let max_rec = self.config.effective_max_record_size();
+        if outer_ct != ContentType::ApplicationData {
+            check_handshake_fragment(outer_ct, !self.hs_buf.is_empty())?;
+        }
         match outer_ct {
             ContentType::ChangeCipherSpec => {
-                if matches!(self.phase, ServerPhase::Connected)
+                if !matches!(self.phase, ServerPhase::ExpectClientFinished)
                     || payload != [0x01]
                     || self.ccs_received_count >= 4
                 {
@@ -1241,6 +1256,7 @@ impl TlsServerConnection {
                     .ok_or(RecordError::UnexpectedPlaintextRecord(outer_ct.to_u8()))?;
                 let (inner_ct, plain_len) = cipher.open_record(header, payload, max_rec)?;
                 let plain = &payload[..plain_len];
+                check_handshake_fragment(inner_ct, !self.hs_buf.is_empty())?;
                 match inner_ct {
                     ContentType::ApplicationData => {
                         if !matches!(self.phase, ServerPhase::Connected) {
@@ -1337,6 +1353,9 @@ impl TlsServerConnection {
 
     fn on_client_hello(&mut self, raw_ch: &[u8]) -> Result<bool, TlsError> {
         let parsed = parse_client_hello(raw_ch, self.config.policy, &self.config.alpn)?;
+        if !parsed.has_signature_algorithms {
+            return Err(HandshakeError::MissingExtension(EXT_SIGNATURE_ALGORITHMS).into());
+        }
         let entropy = self
             .entropy
             .take()
@@ -1350,13 +1369,13 @@ impl TlsServerConnection {
         }
 
         let mut server_share = [0u8; MAX_SERVER_SHARE_LEN];
-        let mut shared_secret = [0u8; 64];
+        let mut shared_secret = ZeroizeArray([0u8; 64]);
         let (share_len, ss_len) = server_key_agreement(
             parsed.group,
             parsed.peer_key_share,
             &entropy,
             &mut server_share,
-            &mut shared_secret,
+            &mut shared_secret.0,
         )?;
 
         if let Some(proto) = parsed.negotiated_alpn {
@@ -1403,8 +1422,8 @@ impl TlsServerConnection {
         let ch_to_sh = self.transcript.current_hash(alg);
         let mut ks = KeySchedule::new(alg);
         let (client_hs, server_hs) =
-            ks.derive_handshake_traffic_secrets(&shared_secret[..ss_len], &ch_to_sh);
-        zeroize_bytes(&mut shared_secret);
+            ks.derive_handshake_traffic_secrets(&shared_secret.0[..ss_len], &ch_to_sh);
+        drop(shared_secret);
 
         let mut hs_send = RecordCipher::from_traffic_secret(parsed.suite, &server_hs);
         let hs_recv = RecordCipher::from_traffic_secret(parsed.suite, &client_hs);
@@ -1535,7 +1554,7 @@ impl TlsServerConnection {
         self.recv_cipher = Some(RecordCipher::from_traffic_secret(suite, &next_client));
         self.client_app_secret = Some(next_client);
 
-        if req == 1 {
+        if req == 1 && !self.local_closed {
             let ku_msg = [HT_KEY_UPDATE, 0, 0, 1, 0];
             let max_rec = self.config.effective_max_record_size();
             let send_cipher = self

@@ -343,10 +343,7 @@ impl Poly {
     const ZERO: Self = Self([0i32; N]);
 
     fn zeroize(&mut self) {
-        for c in &mut self.0 {
-            *c = 0;
-        }
-        black_box(&self.0);
+        crate::ct::zeroize_i32(&mut self.0);
     }
 
     fn reduce(&mut self) {
@@ -1480,6 +1477,15 @@ pub fn ml_dsa_65_verify(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wipes_signed_polynomial_storage() {
+        let mut polys = [Poly([i32::MIN; N]), Poly([i32::MAX; N])];
+        zeroize_polys(&mut polys);
+        for poly in &polys {
+            assert_eq!(poly.0, [0; N]);
+        }
+    }
+
     use super::{
         BETA, D, GAMMA1, GAMMA2, ML_DSA_65_PK_LEN, ML_DSA_65_SIG_LEN, ML_DSA_65_SK_LEN,
         MlDsa65KeyPair, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, MlDsaError, N,
@@ -1488,7 +1494,7 @@ mod tests {
         ml_dsa_65_keygen, ml_dsa_65_sign, ml_dsa_65_sign_internal, ml_dsa_65_verify,
         ml_dsa_65_verify_internal, pack_eta, pack_hints, pack_t0, pack_t1, pack_z,
         poly_check_norm_exceeded, poly_pointwise_montgomery, power2round, unpack_eta, unpack_hints,
-        unpack_t0, unpack_t1, unpack_z, use_hint,
+        unpack_t0, unpack_t1, unpack_z, use_hint, zeroize_polys,
     };
 
     #[test]

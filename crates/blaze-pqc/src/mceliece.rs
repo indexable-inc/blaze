@@ -901,13 +901,13 @@ pub fn encapsulate(
     }
 
     // K = SHAKE256(0x01 || e_bytes (436 B) || C (96 B)) (32 bytes).
-    let ss = shake256_parts(&[&[0x01u8], &e_bytes, &ct]);
+    let mut ss = shake256_parts(&[&[0x01u8], &e_bytes, &ct]);
 
     zeroize_u16(&mut pos);
     zeroize_u64(&mut e_words);
     zeroize_bytes(&mut e_bytes);
 
-    (McEliece348864Ciphertext(ct), SharedSecret::from_bytes(ss))
+    (McEliece348864Ciphertext(ct), SharedSecret::take_from(&mut ss))
 }
 
 fn decapsulate_inner(
@@ -977,7 +977,7 @@ fn decapsulate_inner(
     // 4. Verify weight(e') == 64 AND H_g * (e' + v) == 0 in constant time.
     let mut delta_or = 0u16;
     for &d in &delta {
-        delta_or |= d;
+        delta_or |= core::hint::black_box(d);
     }
     let syndrome_ok = ct_zero_mask_u16(delta_or);
     let weight_ok = ct_zero_mask_u16(usize_low_u16(weight ^ MCELIECE_348864_T));
@@ -1002,7 +1002,7 @@ fn decapsulate_inner(
         *dst = (eb & valid_mask_u8) | (sb & !valid_mask_u8);
     }
 
-    let ss = shake256_parts(&[&[prefix], &payload, &ct.0]);
+    let mut ss = shake256_parts(&[&[prefix], &payload, &ct.0]);
 
     zeroize_u16(&mut g);
     zeroize_u16(&mut synd);
@@ -1011,7 +1011,7 @@ fn decapsulate_inner(
     zeroize_bytes(&mut e_bytes);
     zeroize_bytes(&mut payload);
 
-    SharedSecret::from_bytes(ss)
+    SharedSecret::take_from(&mut ss)
 }
 
 /// Decapsulate ciphertext `ct` under secret key `sk` with constant-time implicit rejection.
