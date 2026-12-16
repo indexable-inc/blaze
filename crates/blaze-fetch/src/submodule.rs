@@ -53,7 +53,7 @@ pub enum SubmoduleRefused<'v> {
     /// `.gitmodules` is not UTF-8.
     NotUtf8,
     /// A line of `.gitmodules` (1-based) of a form not read here: a continuation, an escape, an
-    /// unclosed quote or section, an `[include]`.
+    /// unclosed quote or section, a repeated path or URL key, an `[include]`.
     Line { line: u32 },
     /// Two entries of `.gitmodules` give one path.
     TwoEntries { path: &'v str },
@@ -79,7 +79,7 @@ impl Show for SubmoduleRefused<'_> {
                 out.str("`.gitmodules` is not UTF-8");
             }
             SubmoduleRefused::Line { line } => {
-                out.str("`.gitmodules` line ").int(*line).str(" is of a form not read (a continuation, an escape, an unclosed quote or section, an include)");
+                out.str("`.gitmodules` line ").int(*line).str(" is of a form not read (a continuation, an escape, an unclosed quote or section, a repeated path or URL key, an include)");
             }
             SubmoduleRefused::TwoEntries { path } => {
                 out.str("`.gitmodules` gives the path `").str(path).str("` twice");
@@ -110,12 +110,18 @@ pub fn submodules<'v, 'a>(view: &PackView<'v>, parent: &str, alloc: Alloc<'a>) -
     }
     let bytes = file.read_in(alloc).map_err(SubmoduleRefused::Gitmodules)?;
     let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| SubmoduleRefused::NotUtf8)?;
-    let entries = gitmodules(text, alloc)?;
+    let mut entries = gitmodules(text, alloc)?;
+    // Index the declarations once. Only paths with a gitlink participate in resolution.
+    entries.as_mut_slice().sort_unstable_by(|a, b| a.0.cmp(b.0));
+    let entries = entries.as_slice();
     for entry in view.entries().filter(|entry| entry.mode == Mode::Submodule) {
         let path = entry.path;
-        let mut named = entries.iter().filter(|(at, _)| *at == path);
-        let Some((_, written)) = named.next() else { continue };
-        if named.next().is_some() {
+        let first = entries.partition_point(|pair| pair.0 < path);
+        let Some(&(name, written)) = entries.get(first) else { continue };
+        if name != path {
+            continue;
+        }
+        if entries.get(first + 1).is_some_and(|next| next.0 == path) {
             return Err(SubmoduleRefused::TwoEntries { path });
         }
         let commit = Oid(entry.submodule_commit().ok_or(SubmoduleRefused::Row { path })?);
@@ -165,11 +171,14 @@ pub fn gitmodules<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> Result<Vec<(&'t st
         }
         let Some((key, value)) = raw.split_once('=') else { continue };
         let Some((path, url)) = section.as_mut() else { continue };
-        let value = value_of(value).ok_or(bad)?;
-        match key.trim() {
-            key if key.eq_ignore_ascii_case("path") => *path = Some(value),
-            key if key.eq_ignore_ascii_case("url") => *url = Some(value),
-            _ => {}
+        let value = value_of(value).ok_or(bad.clone())?;
+        let slot = match key.trim() {
+            key if key.eq_ignore_ascii_case("path") => path,
+            key if key.eq_ignore_ascii_case("url") => url,
+            _ => continue,
+        };
+        if slot.replace(value).is_some() {
+            return Err(bad);
         }
     }
     close(section.take(), &mut out);

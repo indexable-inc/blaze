@@ -94,7 +94,22 @@ fn is_pack_alloc(why: &PackWhy) -> bool {
     match why {
         PackWhy::Alloc(_) => true,
         PackWhy::Inflate(e) => matches!(e.why, blaze_deflate::Why::Alloc(_)),
-        _ => false,
+        PackWhy::Short
+        | PackWhy::Magic
+        | PackWhy::Version { .. }
+        | PackWhy::Checksum
+        | PackWhy::ObjectsOver { .. }
+        | PackWhy::Header
+        | PackWhy::Type { .. }
+        | PackWhy::ObjectOver { .. }
+        | PackWhy::TotalOver { .. }
+        | PackWhy::Size { .. }
+        | PackWhy::BaseOffset { .. }
+        | PackWhy::Delta(_)
+        | PackWhy::MissingBase { .. }
+        | PackWhy::DepthOver { .. }
+        | PackWhy::Trailing { .. }
+        | PackWhy::Id { .. } => false,
     }
 }
 
@@ -114,7 +129,15 @@ impl UnpackError {
             UnpackError::GitTree(e) => match &e.why {
                 TreeWhy::Alloc(_) => true,
                 TreeWhy::Read(why) => is_pack_alloc(why),
-                _ => false,
+                TreeWhy::Missing { .. }
+                | TreeWhy::NotKind { .. }
+                | TreeWhy::Commit
+                | TreeWhy::Entry
+                | TreeWhy::Name
+                | TreeWhy::Mode { .. }
+                | TreeWhy::PathOver { .. }
+                | TreeWhy::FilesOver { .. }
+                | TreeWhy::DepthOver { .. } => false,
             },
             UnpackError::AfterGzip { .. }
             | UnpackError::Outside { .. }
@@ -263,8 +286,12 @@ pub fn crate_record_in<'a, S: Sink>(
             .map_err(UnpackError::Pack)?;
     let reader = Reader::new_in(tar_limits, alloc);
     // The folder every entry is under: `name-version/`.
-    let mut top: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
-    top.try_reserve(name.len() + version.len() + 2).map_err(UnpackError::Alloc)?;
+    let capacity = [name.len(), version.len()].into_iter().try_fold(1usize, |len, additional| {
+        len.checked_add(additional).ok_or(UnpackError::Alloc(AllocFailure::CapacityOverflow {
+            what: "crate folder", len, additional,
+        }))
+    })?;
+    let mut top: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(capacity, alloc).map_err(UnpackError::Alloc)?;
     top.extend_from_slice(name.as_bytes());
     top.push(b'-');
     top.extend_from_slice(version.as_bytes());
@@ -382,10 +409,10 @@ pub enum TarGzError<E> {
     Callback(E),
 }
 
-/// Validates that a stripped relative path contains no leading/trailing slash, NUL, empty
+/// Validates that a stripped relative path contains no leading/trailing slash, backslash, NUL, empty
 /// segment, `.`, or `..` component, and fits within `most_path`.
 fn check_stripped_rel(rel: &str, most_path: u16) -> bool {
-    if rel.len() > usize::from(most_path) || rel.starts_with('/') || rel.ends_with('/') || rel.as_bytes().contains(&0) {
+    if rel.len() > usize::from(most_path) || rel.contains('\\') || rel.as_bytes().contains(&0) {
         return false;
     }
     for comp in rel.split('/') {
@@ -394,6 +421,98 @@ fn check_stripped_rel(rel: &str, most_path: u16) -> bool {
         }
     }
     true
+}
+
+/// The tar reader removes trailing slashes before reporting entries. Follow only the
+/// framing of bytes it has already checked to retain the effective name's final slash.
+/// File payloads and padding are skipped, even across gzip output boundaries.
+struct TarNameSuffix<'a> {
+    header: [u8; 512],
+    have: usize,
+    skip: u64,
+    meta: Vec<u8, Alloc<'a>>,
+    remaining: usize,
+    long_slash: Option<bool>,
+    pax_size: Option<u64>,
+    slash: bool,
+}
+
+impl TarNameSuffix<'_> {
+    fn take(&mut self, mut bytes: &[u8]) -> Result<(), UnpackError> {
+        while !bytes.is_empty() {
+            if self.remaining != 0 {
+                let n = self.remaining.min(bytes.len());
+                self.meta.try_extend_from_slice(&bytes[..n]).map_err(UnpackError::Alloc)?;
+                self.remaining -= n;
+                bytes = &bytes[n..];
+                if self.remaining == 0 {
+                    if self.header[156] == b'L' {
+                        self.long_slash = Some(Self::ends_in_slash(self.meta.as_slice()));
+                    } else {
+                        let mut data = self.meta.as_slice();
+                        while !data.is_empty() {
+                            let bad = || UnpackError::Outside { path: Cut::of(data) };
+                            let space = data.iter().position(|&b| b == b' ').ok_or_else(bad)?;
+                            let len = core::str::from_utf8(&data[..space]).map_err(|_| bad())?
+                                .parse::<usize>().map_err(|_| bad())?;
+                            let record = data.get(space + 1..len.saturating_sub(1)).ok_or_else(bad)?;
+                            if let Some(path) = record.strip_prefix(b"path=") {
+                                self.long_slash = Some(path.ends_with(b"/"));
+                            } else if let Some(size) = record.strip_prefix(b"size=") {
+                                self.pax_size = Some(core::str::from_utf8(size).map_err(|_| bad())?
+                                    .parse::<u64>().map_err(|_| bad())?);
+                            }
+                            data = data.get(len..).ok_or_else(bad)?;
+                        }
+                    }
+                }
+            } else if self.skip != 0 {
+                let n = usize::try_from(self.skip).unwrap_or(usize::MAX).min(bytes.len());
+                self.skip -= u64::try_from(n).map_err(|_| UnpackError::Outside { path: Cut::of(&self.header[..100]) })?;
+                bytes = &bytes[n..];
+            } else {
+                let n = (512 - self.have).min(bytes.len());
+                self.header[self.have..self.have + n].copy_from_slice(&bytes[..n]);
+                self.have += n;
+                bytes = &bytes[n..];
+                if self.have == 512 {
+                    self.have = 0;
+                    let h = &self.header;
+                    // The reader checked the size field (octal or positive base-256).
+                    let mut size = if h[124] & 128 != 0 {
+                        h[125..136].iter().fold(0u64, |v, &b| (v << 8) | u64::from(b))
+                    } else {
+                        h[124..136].iter().filter(|b| b.is_ascii_digit())
+                            .fold(0u64, |v, &b| (v << 3) | u64::from(b - b'0'))
+                    };
+                    if !matches!(h[156], b'L' | b'K' | b'x' | b'g') {
+                        self.slash = self.long_slash.take().unwrap_or_else(|| {
+                            Self::ends_in_slash(&h[..100])
+                                || (h[0] == 0 && &h[257..263] == b"ustar\0" && h[345] != 0)
+                        });
+                        size = self.pax_size.take().unwrap_or(size);
+                    }
+                    self.skip = (512 - size % 512) % 512;
+                    if matches!(h[156], b'L' | b'x') {
+                        self.meta.clear();
+                        self.remaining = usize::try_from(size)
+                            .map_err(|_| UnpackError::Outside { path: Cut::of(&h[..100]) })?;
+                        if self.remaining == 0 && h[156] == b'L' {
+                            self.long_slash = Some(false);
+                        }
+                    } else {
+                        self.skip = self.skip.saturating_add(size);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn ends_in_slash(name: &[u8]) -> bool {
+        let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+        name[..end].ends_with(b"/")
+    }
 }
 
 /// Streams a single-member `.tar.gz` archive (such as a GitHub codeload commit tarball), stripping
@@ -413,6 +532,10 @@ where
     let tar_limits = tar_limits(limits.pack, limits.pack.most_bytes, limits.pack.most_bytes);
     let mut reader = Reader::new_in(tar_limits, alloc);
     let mut top_folder: Option<Vec<u8, Alloc<'a>>> = None;
+    let mut suffix = TarNameSuffix {
+        header: [0; 512], have: 0, skip: 0, meta: Vec::new_in(alloc), remaining: 0,
+        long_slash: None, pax_size: None, slash: false,
+    };
     let mut in_file = false;
     let mut ended = false;
     let mut files = 0u32;
@@ -422,6 +545,7 @@ where
         let mut at = 0usize;
         while !ended && at < piece.len() {
             let step = reader.step(&piece[at..]).map_err(|e| TarGzError::Unpack(UnpackError::Tar(e)))?;
+            suffix.take(&piece[at..at + step.consumed]).map_err(TarGzError::Unpack)?;
             at += step.consumed;
             match step.event {
                 None => break,
@@ -443,6 +567,9 @@ where
                         in_file = false;
                     }
                     let outside = || TarGzError::Unpack(UnpackError::Outside { path: Cut::of(entry.path.as_bytes()) });
+                    if suffix.slash && matches!(entry.kind, TarKind::File | TarKind::Symlink { .. }) {
+                        return Err(outside());
+                    }
                     if entry.path.is_empty() || entry.path.starts_with('/') || entry.path.as_bytes().contains(&0) {
                         return Err(outside());
                     }
@@ -462,7 +589,10 @@ where
                         saved.try_extend_from_slice(first.as_bytes()).map_err(|e| TarGzError::Unpack(UnpackError::Alloc(e)))?;
                         top_folder = Some(saved);
                     }
-                    let rel = rest.trim_end_matches('/');
+                    let rel = match entry.kind {
+                        TarKind::Dir => rest.strip_suffix('/').unwrap_or(rest),
+                        TarKind::File | TarKind::Symlink { .. } | TarKind::HardLink { .. } => rest,
+                    };
                     if !rel.is_empty() && !check_stripped_rel(rel, limits.pack.most_path) {
                         return Err(outside());
                     }
@@ -496,6 +626,7 @@ where
                         }
                         TarKind::Symlink { target, resolved } => {
                             let stays = !target.starts_with('/')
+                                && !target.contains('\\')
                                 && !target.as_bytes().contains(&0)
                                 && (resolved == first
                                     || resolved.strip_prefix(first).is_some_and(|r| r.starts_with('/')));
@@ -750,7 +881,7 @@ pub fn git_pack_record_in<'a, S: Sink>(
     };
     let root = match root.and_then(|root| index.find(&root)) {
         Some(found) if found.kind == GitKind::Commit => found.oid,
-        _ => return Err(UnpackError::NoCommit),
+        Some(_) | None => return Err(UnpackError::NoCommit),
     };
     // Every file listed first, so the record is sized exactly before a byte is written.
     let mut listed: Vec<Listed<ListedPayload>, Alloc<'a>> = Vec::new_in(alloc);

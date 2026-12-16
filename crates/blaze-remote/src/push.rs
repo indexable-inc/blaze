@@ -114,6 +114,7 @@ struct Seg<'a> {
 #[derive(Debug)]
 enum Doing {
     KeyList,
+    ReadKeyList,
     HeadSeg(usize),
     PutSeg(usize),
     Begin(usize),
@@ -144,13 +145,13 @@ struct Merging<'a> {
     older: Run<'a>,
     i: usize,
     /// Shards loaded, by digest: their entries.
-    loaded: BTreeMap<ContentId, Vec<Entry, Alloc<'a>>, Alloc<'a>>,
+    loaded: BTreeMap<(bool, ContentId), Vec<Entry, Alloc<'a>>, Alloc<'a>>,
     carry: Vec<Entry, Alloc<'a>>,
     out: Vec<ShardRef, Alloc<'a>>,
 }
 
-/// A multipart upload under way: its id and each part's etag once done.
-type Upload<'a> = (String<Alloc<'a>>, Vec<Option<String<Alloc<'a>>>, Alloc<'a>>);
+/// A multipart upload under way: its id, each part's etag and remaining replies.
+type Upload<'a> = (String<Alloc<'a>>, Vec<Option<String<Alloc<'a>>>, Alloc<'a>>, u32);
 
 /// The push machine.
 pub struct Push<'p, 'a> {
@@ -237,14 +238,18 @@ impl<'p, 'a> Push<'p, 'a> {
         }
         entries.dedup_by(|a, b| a.key == b.key);
         for (key, value) in rebuilt {
-            if let Ok(at) = entries.binary_search_by(|it| it.key.cmp(key))
-                && entries[at].value != *value
-            {
-                return Err(refused("this push against its rebuild", Some(About::Record(*key)), Why::NotDeterministic { ours: entries[at].value, theirs: *value }));
+            if let Ok(at) = entries.binary_search_by(|it| it.key.cmp(key)) {
+                if entries[at].value != *value {
+                    return Err(refused("this push against its rebuild", Some(About::Record(*key)), Why::NotDeterministic { ours: entries[at].value, theirs: *value }));
+                }
             }
         }
         let sample: Vec<[u8; 32], Alloc<'a>> = entries.iter().map(|it| it.key).filter(|key| u32::from(u16::from_le_bytes([key[0], key[1]])) % 1024 < sample_per_1024).collect_in(alloc);
 
+        let mut by_digest = BTreeMap::new_in(alloc);
+        for seg in &segs {
+            by_digest.insert(seg.at.digest(), seg.at);
+        }
         let mut outs = Vec::with_capacity_in(bundles.len(), alloc);
         for out in bundles {
             let object = out.id.object(namespace).map_err(bad)?;
@@ -253,12 +258,12 @@ impl<'p, 'a> Push<'p, 'a> {
             }
             let mut refs = Vec::with_capacity_in(out.segments.len(), alloc);
             for digest in &out.segments {
-                let Some(seg) = segs.iter().find(|it| it.at.digest() == *digest) else {
+                let Some(&at) = by_digest.get(digest) else {
                     return Err(refused(&object, Some(About::Segment(digest.0)), Why::Malformed("a bundle names a segment this push does not hold")));
                 };
-                refs.push(seg.at);
+                refs.push(at);
             }
-            let segments = Bounded::new(refs).map_err(|why| refused(&object, None, why))?;
+            let segments = bundle::checked_segments(refs, alloc).map_err(|why| refused(&object, None, why))?;
             let bundle = Bundle { namespace, id: out.id, issued: now_s, keys_serial: list.serial, segments };
             let manifest = bundle.encode_with_sketch(signer, alloc);
             outs.push((bundle, manifest));
@@ -350,6 +355,7 @@ impl<'p, 'a> Push<'p, 'a> {
         let alloc = self.alloc;
         match *doing {
             Doing::KeyList => Op::Put { name: self.keys_object(), bytes: Vec::from_slice_in(self.key_list, alloc), cond: Cond::Absent },
+            Doing::ReadKeyList => Op::Get { name: self.keys_object(), range: None, most: crate::trust::KEY_LIST_MOST },
             Doing::HeadSeg(i) => Op::Head { name: self.seg_object(i) },
             Doing::PutSeg(i) => Op::Put { name: self.seg_object(i), bytes: Vec::from_slice_in(self.segs[i].bytes, alloc), cond: Cond::Absent },
             Doing::Begin(i) => Op::Begin { name: self.seg_object(i) },
@@ -357,10 +363,10 @@ impl<'p, 'a> Push<'p, 'a> {
                 let bytes = self.segs[i].bytes;
                 let at = (n as usize - 1) * self.part;
                 let upload = self.uploads[&i].0.clone();
-                Op::Part { name: self.seg_object(i), upload, number: n, bytes: Vec::from_slice_in(&bytes[at..(at + self.part).min(bytes.len())], alloc) }
+                Op::Part { name: self.seg_object(i), upload, number: n, bytes: Vec::from_slice_in(&bytes[at..at + self.part.min(bytes.len() - at)], alloc) }
             }
             Doing::Finish(i) => {
-                let (upload, etags) = &self.uploads[&i];
+                let (upload, etags, _) = &self.uploads[&i];
                 let mut parts = Vec::with_capacity_in(etags.len(), alloc);
                 for (n, etag) in etags.iter().enumerate() {
                     parts.push((n as u32 + 1, etag.clone().expect("every part done before finish")));
@@ -406,10 +412,35 @@ impl<'p, 'a> Push<'p, 'a> {
         self.pending.ask(out, now, op, doing);
     }
 
+    fn queue_segments(&mut self) {
+        for i in 0..self.segs.len() {
+            self.queue.push_back(Doing::HeadSeg(i));
+        }
+    }
+
     fn on(&mut self, doing: Doing, reply: Reply<'a>) -> Result<(), Failure<'a>> {
         match doing {
             Doing::KeyList => match reply {
-                Reply::Done { .. } | Reply::Precondition => Ok(()),
+                Reply::Done { .. } => {
+                    self.queue_segments();
+                    Ok(())
+                }
+                Reply::Precondition => {
+                    self.queue.push_back(Doing::ReadKeyList);
+                    Ok(())
+                }
+                other => Err(failed(self.keys_object(), other)),
+            },
+            // A serial does not identify the bytes. Compare with the signed
+            // list verified in new before any other put.
+            Doing::ReadKeyList => match reply {
+                Reply::Got { bytes, .. } => {
+                    if bytes.as_slice() != self.key_list {
+                        return Err(refused(&self.keys_object(), None, Why::Malformed("conflicting key lists under one serial")));
+                    }
+                    self.queue_segments();
+                    Ok(())
+                }
                 other => Err(failed(self.keys_object(), other)),
             },
             Doing::HeadSeg(i) => match reply {
@@ -437,7 +468,7 @@ impl<'p, 'a> Push<'p, 'a> {
             Doing::Begin(i) => match reply {
                 Reply::Begun { upload } => {
                     let parts = self.parts_of(i);
-                    self.uploads.insert(i, (upload, Vec::from_elem_in(None, parts as usize, self.alloc)));
+                    self.uploads.insert(i, (upload, Vec::from_elem_in(None, parts as usize, self.alloc), parts));
                     for n in 1..=parts {
                         self.queue.push_back(Doing::Part(i, n));
                     }
@@ -447,9 +478,11 @@ impl<'p, 'a> Push<'p, 'a> {
             },
             Doing::Part(i, n) => match reply {
                 Reply::Done { etag } => {
-                    let (_, etags) = self.uploads.get_mut(&i).expect("begun");
+                    let (_, etags, remaining) = self.uploads.get_mut(&i).expect("begun");
                     etags[n as usize - 1] = Some(etag);
-                    if etags.iter().all(Option::is_some) {
+                    // Pending consumes each part's ticket exactly once.
+                    *remaining -= 1;
+                    if *remaining == 0 {
                         self.queue.push_back(Doing::Finish(i));
                     }
                     Ok(())
@@ -485,8 +518,8 @@ impl<'p, 'a> Push<'p, 'a> {
                 let object = name::shard(self.namespace, &self.toolchain, generation, &shard.digest).expect("named");
                 match reply {
                     Reply::Got { bytes, .. } => {
-                        let entries = shard::decode_whole(&object, &bytes, &shard, self.namespace, &mut self.cache, self.alloc, self.ledger)?;
-                        merging.loaded.insert(shard.digest, entries);
+                        let entries = shard::decode_whole_for(&object, &bytes, &shard, self.namespace, Some(generation), &mut self.cache, self.alloc, self.ledger)?;
+                        merging.loaded.insert((older, shard.digest), entries);
                         Ok(())
                     }
                     other => Err(failed(object, other)),
@@ -525,22 +558,24 @@ impl<'p, 'a> Push<'p, 'a> {
     }
 
     fn after_find(&mut self, answer: Answer<'a>) -> Result<(), Failure<'a>> {
-        if let Some(seen) = &answer.root
-            && seen.root.keys_serial > self.key_serial
-        {
-            return Err(refused(&self.keys_object(), None, Why::StaleKeyList { serial: self.key_serial, seen: seen.root.keys_serial }));
+        if let Some(seen) = &answer.root {
+            if seen.root.keys_serial > self.key_serial {
+                return Err(refused(&self.keys_object(), None, Why::StaleKeyList { serial: self.key_serial, seen: seen.root.keys_serial }));
+            }
         }
         if !self.rereading {
             for theirs in &answer.found {
-                if let Ok(at) = self.entries.binary_search_by(|it| it.key.cmp(&theirs.key))
-                    && self.entries[at].value != theirs.value
-                {
-                    return Err(refused(&self.root_object, Some(About::Record(theirs.key)), Why::NotDeterministic { ours: self.entries[at].value, theirs: theirs.value }));
+                if let Ok(at) = self.entries.binary_search_by(|it| it.key.cmp(&theirs.key)) {
+                    if self.entries[at].value != theirs.value {
+                        return Err(refused(&self.root_object, Some(About::Record(theirs.key)), Why::NotDeterministic { ours: self.entries[at].value, theirs: theirs.value }));
+                    }
                 }
             }
         }
         self.seen = answer.root;
-        self.generation = self.seen.as_ref().map_or(0, |it| it.root.generation) + 1;
+        self.generation = self.seen.as_ref().map_or(0, |it| it.root.generation)
+            .checked_add(1)
+            .ok_or_else(|| refused(&self.root_object, None, Why::Malformed("root generation exhausted")))?;
         if self.rereading {
             self.runs = self.runs_over_seen();
             self.merging = None;
@@ -548,9 +583,6 @@ impl<'p, 'a> Push<'p, 'a> {
         } else {
             self.phase = Phase::Upload;
             self.queue.push_back(Doing::KeyList);
-            for i in 0..self.segs.len() {
-                self.queue.push_back(Doing::HeadSeg(i));
-            }
         }
         Ok(())
     }
@@ -613,50 +645,52 @@ impl<'p, 'a> Push<'p, 'a> {
         // A shard this client already checked (a merge before its root lost) is taken from the
         // cache, its check carried, never fetched and checked again (decision 18).
         let cache = &self.cache;
-        let mut want = |shard: ShardRef, is_older: bool, loaded: &mut BTreeMap<ContentId, Vec<Entry, Alloc<'a>>, Alloc<'a>>| {
-            if loaded.contains_key(&shard.digest) {
+        let (older_gen, newer_gen) = (m.older.generation, m.newer.generation);
+        let mut want = |shard: ShardRef, is_older: bool, loaded: &mut BTreeMap<(bool, ContentId), Vec<Entry, Alloc<'a>>, Alloc<'a>>| {
+            if loaded.contains_key(&(is_older, shard.digest)) {
                 return;
             }
-            match cache.whole(&shard) {
+            match cache.whole(&shard, self.namespace, if is_older { older_gen } else { newer_gen }) {
                 Some(entries) => {
-                    loaded.insert(shard.digest, entries);
+                    loaded.insert((is_older, shard.digest), entries);
                 }
                 None => wanted.push((shard, is_older)),
             }
         };
         want(older, true, &mut m.loaded);
-        let overlapping: Vec<usize, Alloc<'a>> = (0..m.newer.shards().len())
-            .filter(|&j| {
-                let (first, next) = m.newer.covers(j);
-                hi.is_none_or(|hi| first < hi) && match (next, lo) {
-                    (Some(next), Some(lo)) => next > lo,
-                    _ => true,
-                }
-            })
-            .collect_in(alloc);
-        for &j in &overlapping {
+        let first = lo.and_then(|key| m.newer.shard_of(&key)).unwrap_or(0);
+        let end = hi.map_or(m.newer.shards().len(), |key| m.newer.shards().partition_point(|s| s.first < key));
+        for j in first..end {
             want(m.newer.shards()[j], false, &mut m.loaded);
         }
         if !wanted.is_empty() {
-            let (older_gen, newer_gen) = (m.older.generation, m.newer.generation);
             for (shard, is_older) in wanted {
                 let name = self.shard_object(if is_older { older_gen } else { newer_gen }, &shard.digest);
                 self.ask(now, out, Op::Get { name, range: None, most: shard::shard_len(shard.count) as u64 }, Doing::Load(shard, is_older));
             }
             return Ok(());
         }
-        let older_entries = m.loaded.remove(&older.digest).expect("loaded");
-        let in_range = |key: &[u8; 32]| lo.is_none_or(|lo| *key >= lo) && hi.is_none_or(|hi| *key < hi);
-        let mut newer_entries: Vec<Entry, Alloc<'a>> = Vec::new_in(alloc);
-        for &j in &overlapping {
-            newer_entries.extend(m.loaded[&m.newer.shards()[j].digest].iter().filter(|it| in_range(&it.key)).copied());
+        let older_entries = m.loaded.remove(&(true, older.digest)).expect("loaded");
+        if let Some(limit) = hi {
+            if older_entries.last().is_some_and(|it| it.key >= limit) {
+                return Err(refused(&self.root_object, None, Why::Malformed("overlapping older shards")));
+            }
         }
-        // Newer shards whose range ends inside this chunk are not needed again.
-        for &j in &overlapping {
-            if let (Some(next), Some(hi)) = (m.newer.covers(j).1, hi)
-                && next <= hi
-            {
-                m.loaded.remove(&m.newer.shards()[j].digest);
+        let mut newer_entries: Vec<Entry, Alloc<'a>> = Vec::new_in(alloc);
+        for j in first..end {
+            let key = (false, m.newer.shards()[j].digest);
+            let entries = &m.loaded[&key];
+            let next = m.newer.covers(j).1;
+            if let Some(limit) = next {
+                if entries.last().is_some_and(|it| it.key >= limit) {
+                    return Err(refused(&self.root_object, None, Why::Malformed("overlapping newer shards")));
+                }
+            }
+            let start = lo.map_or(0, |k| entries.partition_point(|it| it.key < k));
+            let stop = hi.map_or(entries.len(), |k| entries.partition_point(|it| it.key < k));
+            newer_entries.extend_from_slice(&entries[start..stop]);
+            if hi.is_none_or(|upper| next.is_some_and(|k| k <= upper)) {
+                m.loaded.remove(&key);
             }
         }
         let (mut a, mut b) = (0, 0);
@@ -683,11 +717,15 @@ impl<'p, 'a> Push<'p, 'a> {
             }
         }
         m.i += 1;
-        // At most one full shard is put a step; the rest of the carry waits for the next.
+        // A single older range may intersect many full newer shards. Leave only
+        // the short tail for the next range, including on the final step.
         if m.carry.len() >= SHARD_MOST {
-            let full: Vec<Entry, Alloc<'a>> = m.carry.drain(..SHARD_MOST).collect_in(alloc);
-            let shard = self.put_shard(now, out, generation, &full);
-            self.merging.as_mut().expect("merging").out.push(shard);
+            let full_len = m.carry.len() / SHARD_MOST * SHARD_MOST;
+            let full: Vec<Entry, Alloc<'a>> = m.carry.drain(..full_len).collect_in(alloc);
+            for part in shard::cut(&full) {
+                let shard = self.put_shard(now, out, generation, part);
+                self.merging.as_mut().expect("merging").out.push(shard);
+            }
         }
         Ok(())
     }

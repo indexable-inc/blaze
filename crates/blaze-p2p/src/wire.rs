@@ -517,7 +517,7 @@ fn validate_bloom_frame(f: &RecordHaveBloomFrame<'_>) -> Result<(), WireError> {
     Ok(())
 }
 
-fn validate_want_batch(f: &RecordWantBatchFrame<'_>) -> Result<(), WireError> {
+pub(crate) fn validate_want_batch(f: &RecordWantBatchFrame<'_>) -> Result<(), WireError> {
     let count = usize::from(f.count);
     if count == 0 || count > MAX_WANT_BATCH_KEYS {
         return Err(WireError::InvalidFieldValue { field: "want_count", value: u64::from(f.count) });
@@ -550,28 +550,48 @@ fn validate_statement_frame(f: &RecordStatementFrame<'_>) -> Result<(), WireErro
     Ok(())
 }
 
+fn validate_stripe(
+    stripe_id: u32,
+    stripe_data_slices: u16,
+    slice_len: u16,
+    data: &[u8],
+    total_bytes: u32,
+) -> Result<(), WireError> {
+    let k = usize::from(stripe_data_slices);
+    if k == 0 || k > MAX_STRIPE_DATA_SLICES {
+        return Err(WireError::InvalidFieldValue {
+            field: "stripe_data_slices",
+            value: u64::from(stripe_data_slices),
+        });
+    }
+    let sl = usize::from(slice_len);
+    if sl == 0 || sl > MAX_SLICE_DATA_BYTES || data.len() != sl {
+        return Err(WireError::InvalidFieldValue {
+            field: "slice_len",
+            value: u64::from(slice_len),
+        });
+    }
+    // Only the final stripe may be short. Every preceding stripe therefore
+    // contains at least this many slices. The widened product is at most 2^32 * 64.
+    let min_slices = (u64::from(stripe_id) + 1) * u64::from(stripe_data_slices);
+    if min_slices > u64::from(total_bytes).div_ceil(u64::from(slice_len)) {
+        return Err(WireError::InvalidFieldValue {
+            field: "stripe_data_slices",
+            value: u64::from(stripe_data_slices),
+        });
+    }
+    Ok(())
+}
+
 fn validate_data_slice(f: &DataSliceFrame<'_>) -> Result<(), WireError> {
     if f.total_bytes == 0 {
         return Err(WireError::InvalidFieldValue { field: "total_bytes", value: 0 });
     }
-    let k = usize::from(f.stripe_data_slices);
-    if k == 0 || k > MAX_STRIPE_DATA_SLICES {
-        return Err(WireError::InvalidFieldValue {
-            field: "stripe_data_slices",
-            value: u64::from(f.stripe_data_slices),
-        });
-    }
+    validate_stripe(f.stripe_id, f.stripe_data_slices, f.slice_len, f.data, f.total_bytes)?;
     if f.slice_index >= f.stripe_data_slices {
         return Err(WireError::InvalidFieldValue {
             field: "slice_index",
             value: u64::from(f.slice_index),
-        });
-    }
-    let sl = usize::from(f.slice_len);
-    if sl == 0 || sl > MAX_SLICE_DATA_BYTES || f.data.len() != sl {
-        return Err(WireError::InvalidFieldValue {
-            field: "slice_len",
-            value: u64::from(f.slice_len),
         });
     }
     Ok(())
@@ -584,21 +604,8 @@ fn validate_parity_slice(f: &ParitySliceFrame<'_>) -> Result<(), WireError> {
             value: u64::from(f.parity_index),
         });
     }
-    let k = usize::from(f.stripe_data_slices);
-    if k == 0 || k > MAX_STRIPE_DATA_SLICES {
-        return Err(WireError::InvalidFieldValue {
-            field: "stripe_data_slices",
-            value: u64::from(f.stripe_data_slices),
-        });
-    }
-    let sl = usize::from(f.slice_len);
-    if sl == 0 || sl > MAX_SLICE_DATA_BYTES || f.data.len() != sl {
-        return Err(WireError::InvalidFieldValue {
-            field: "slice_len",
-            value: u64::from(f.slice_len),
-        });
-    }
-    Ok(())
+    // Parity omits total_bytes, but the corresponding data frames must represent it.
+    validate_stripe(f.stripe_id, f.stripe_data_slices, f.slice_len, f.data, u32::MAX)
 }
 
 /// Encodes `frame` with its 16-byte `IXTP01` common header into `out`, returning the exact UDP
@@ -767,16 +774,10 @@ pub fn decode_frame(packet: &[u8]) -> Result<(FrameHeader, Frame<'_>), WireError
     let payload_len = hdr_reader.take_u16()?;
     let session_id = hdr_reader.take_u32()?;
 
-    let expected_total = FRAME_HEADER_LEN + usize::from(payload_len);
-    if packet.len() < expected_total {
-        return Err(WireError::Truncated);
-    }
-    if packet.len() > expected_total {
-        return Err(WireError::TrailingBytes(packet.len() - expected_total));
-    }
+    let payload = hdr_reader.take(usize::from(payload_len))?;
+    hdr_reader.ensure_eof()?;
 
     let header = FrameHeader { version, kind, flags, payload_len, session_id };
-    let payload = &packet[FRAME_HEADER_LEN..expected_total];
     let mut r = Reader::new(payload);
 
     let frame = match kind {

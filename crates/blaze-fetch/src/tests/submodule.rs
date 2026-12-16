@@ -42,6 +42,35 @@ fn a_gitlink_named_by_gitmodules_is_a_unit_of_its_pinned_commit() {
     assert!(submodules(&PackView::open(&no_link).expect("a record"), PARENT, alloc).expect("none").is_empty());
 }
 
+#[test]
+fn declarations_keep_file_order_but_resolution_follows_gitlinks() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let text = "[submodule \"z\"]\npath = z\nurl = ../z.git\n[submodule \"a\"]\npath = a\nurl = ../a.git\n";
+    let pairs = gitmodules(text, alloc).expect("read");
+    assert_eq!(pairs.as_slice(), &[("z", "../z.git"), ("a", "../a.git")]);
+    let bytes = record(&[
+        (".gitmodules", Mode::File, text.as_bytes()),
+        ("a", Mode::Submodule, &FLECS),
+        ("m", Mode::Submodule, &FLECS),
+        ("z", Mode::Submodule, &FLECS),
+    ]);
+    let found = submodules(&PackView::open(&bytes).expect("a record"), PARENT, alloc).expect("resolve");
+    assert_eq!(found.len(), 2);
+    assert_eq!((found[0].path, found[0].url.as_str()), ("a", "https://github.com/indexable-inc/a.git"));
+    assert_eq!((found[1].path, found[1].url.as_str()), ("z", "https://github.com/indexable-inc/z.git"));
+}
+
+#[test]
+fn repeated_submodule_keys_report_the_line_of_the_repeat() {
+    let alloc = blaze_own::testing::heap().alloc();
+    for text in [
+        "[submodule \"a\"]\npath = a\nurl = ../a.git\nPATH = b\n",
+        "[submodule \"a\"]\nurl = ../a.git\npath = a\nUrl = ../b.git\n",
+    ] {
+        assert_eq!(gitmodules(text, alloc).err(), Some(SubmoduleRefused::Line { line: 4 }));
+    }
+}
+
 /// A relative URL is resolved against the superproject's (git's `resolve_relative_url`), and
 /// every result is held to the plan's https rule. Each refusal is a control on the rule that
 /// makes it. Prints nothing; passes.

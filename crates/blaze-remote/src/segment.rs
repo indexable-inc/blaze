@@ -76,14 +76,26 @@ pub fn read<'a>(bytes: &[u8], alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<R
     let segment = SegmentRef::new(id, len, described.index_at, described.count).map_err(|why| StoreError::Wire { what: "a segment's reference", why })?;
     let run = Segment::of(&described, len).run(bytes);
     let mut records = Vec::with_capacity_in(described.count as usize, alloc);
+    // The store checks each range independently. Bound total work as well, so
+    // repeated references to one large payload cannot amplify value hashing.
+    let mut remaining = described.index_at - HEADER as u64;
     for (i, chunk) in run.chunks(ENTRY).enumerate() {
         let at = described.index_at + (i * ENTRY) as u64;
         let entry = plain::Entry::decode(chunk).map_err(|what| StoreError::Layout { segment: id, what, at })?;
+        remaining = remaining.checked_sub(u64::from(entry.len)).ok_or(StoreError::Layout {
+            segment: id,
+            what: "the combined record lengths exceed the segment's payload area",
+            at,
+        })?;
         let payload = entry
             .at
             .checked_add(u64::from(entry.len))
+            .filter(|end| *end <= described.index_at)
             .and_then(|end| bytes.get(entry.at as usize..end as usize))
             .ok_or(StoreError::Layout { segment: id, what: "an entry places its payload outside the segment", at })?;
+        if plain::record_crc(&entry.key, entry.tag, payload) != entry.crc {
+            return Err(StoreError::Layout { segment: id, what: "record CRC-32C mismatch", at });
+        }
         records.push(Rec { key: entry.key.0, at: entry.at, len: entry.len, tag: entry.tag, value: value_digest(entry.tag, payload) });
     }
     Ok(Read { namespace: described.namespace, segment, records })

@@ -115,14 +115,17 @@ impl<'a> CacheTree<'a> {
 
 fn find_child(nodes: &[CacheTreeNode], raw: &[u8], parent_idx: u32, name: &[u8]) -> Option<u32> {
     let mut child = nodes.get(parent_idx as usize)?.first_child;
-    while child != u32::MAX {
-        let node = nodes[child as usize];
-        let node_name = &raw[node.name_start as usize..(node.name_start + node.name_len) as usize];
-        match node_name.cmp(name) {
-            core::cmp::Ordering::Equal => return Some(child),
-            core::cmp::Ordering::Greater => return None,
-            core::cmp::Ordering::Less => child = node.next_sibling,
+    let mut previous = parent_idx;
+    while child != u32::MAX && child > previous {
+        let node = nodes.get(child as usize)?;
+        let end = node.name_start.checked_add(node.name_len)?;
+        let node_name = raw.get(node.name_start as usize..end as usize)?;
+        // Git's cache-tree children sort by length first, then by bytes.
+        if node_name == name {
+            return Some(child);
         }
+        previous = child;
+        child = node.next_sibling;
     }
     None
 }
@@ -339,23 +342,8 @@ fn err(at: usize, kind: ErrorKind) -> GitError {
     GitError { file: GitFile::Index, at: at as u64, kind }
 }
 
-/// Validate a path as safe relative worktree path (no `.`, `..`, empty component, or `.git`).
-fn path_safe(path: &[u8]) -> bool {
-    if path.is_empty() || path[0] == b'/' {
-        return false;
-    }
-    // Sparse directory entries may have a single trailing '/'.
-    let trimmed = path.strip_suffix(b"/").unwrap_or(path);
-    if trimmed.is_empty() {
-        return false;
-    }
-    for part in trimmed.split(|&b| b == b'/') {
-        if part.is_empty() || part == b"." || part == b".." || part.eq_ignore_ascii_case(b".git") {
-            return false;
-        }
-    }
-    true
-}
+// Match bgit's index I/O budget for both mapped and expanded v4 path spans.
+const MAX_INDEX_BYTES: usize = 512 << 20;
 
 /// Parse `.git/index` (`DIRC` v2, v3, or v4) in place into `alloc`.
 pub fn parse_index<'i, 'a>(
@@ -379,6 +367,19 @@ fn index_header(bytes: &[u8], limits: Limits) -> Result<(u32, u32), GitError> {
     if count > limits.most_index_entries {
         return Err(err(8, ErrorKind::TooManyEntries { count, most: limits.most_index_entries }));
     }
+    if bytes.len() > MAX_INDEX_BYTES {
+        return Err(err(0, ErrorKind::BudgetExceeded));
+    }
+    let end = bytes.len() - 20;
+    // 62 fixed bytes plus at least two bytes of path, padding or v4 prefix.
+    if count as usize > (end - 12) / 64 {
+        return Err(err(8, ErrorKind::Malformed));
+    }
+    // index.skipHash writes a zero trailer in place of the SHA-1.
+    let trailer = &bytes[end..];
+    if trailer != &[0u8; 20] && blaze_sha1::digest(&bytes[..end]).as_slice() != trailer {
+        return Err(err(end, ErrorKind::ChecksumMismatch));
+    }
 
     Ok((version, count))
 }
@@ -395,6 +396,7 @@ fn parse_index_body<'i, 'a>(
     let is_v4 = version == 4;
     let mut v4_paths = Scratch::new();
     let mut prev_v4 = Scratch::new();
+    let mut previous: Option<(usize, usize, u8)> = None;
 
     let mut conflicted_count: u32 = 0;
     let mut pending_conflict: Option<(usize, usize, u8)> = None;
@@ -431,6 +433,9 @@ fn parse_index_body<'i, 'a>(
                 return Err(err(start, ErrorKind::Malformed));
             }
             let ext = be16(bytes, at).unwrap();
+            if ext & !0x6000 != 0 {
+                return Err(err(at, ErrorKind::Malformed));
+            }
             skip_worktree = ext & 0x4000 != 0;
             intent_to_add = ext & 0x2000 != 0;
             at += 2;
@@ -454,8 +459,11 @@ fn parse_index_body<'i, 'a>(
                 return Err(err(at, ErrorKind::Malformed));
             }
             let kept = prev_v4.len() - drop as usize;
-            prev_v4.truncate(kept);
             let nul = memchr(0, &bytes[pos..end]).ok_or_else(|| err(pos, ErrorKind::Malformed))?;
+            if kept + nul > MAX_INDEX_BYTES - v4_paths.len() {
+                return Err(err(pos, ErrorKind::BudgetExceeded));
+            }
+            prev_v4.truncate(kept);
             prev_v4.extend_from_slice(&bytes[pos..pos + nul]);
             at = pos + nul + 1;
 
@@ -463,31 +471,39 @@ fn parse_index_body<'i, 'a>(
             v4_paths.extend_from_slice(&prev_v4);
             (p_start, prev_v4.len())
         } else {
-            // Fast path: in v2/v3, `name_len_hint < 0x0fff` gives exact path length!
-            let nul_offset = if name_len_hint < 0x0fff && at + name_len_hint < end && bytes[at + name_len_hint] == 0 {
-                name_len_hint
-            } else {
-                memchr(0, &bytes[at..end]).ok_or_else(|| err(at, ErrorKind::Malformed))?
-            };
+            let nul_offset = memchr(0, &bytes[at..end]).ok_or_else(|| err(at, ErrorKind::Malformed))?;
             let p_start = at;
             let p_len = nul_offset;
             let entry_len = (at + nul_offset) - start;
             // Git pads v2/v3 entries with 1..=8 NUL bytes to a multiple of 8 bytes.
             at = start + ((entry_len + 8) & !7);
-            if at > end {
+            if at > end || bytes[p_start + p_len..at].iter().any(|&b| b != 0) {
                 return Err(err(start, ErrorKind::Malformed));
             }
             (p_start, p_len)
         };
 
-        let path_slice: &[u8] = if is_v4 {
-            &v4_paths[path_start..path_start + path_len]
-        } else {
-            &bytes[path_start..path_start + path_len]
+        let paths: &[u8] = if is_v4 { &v4_paths } else { bytes };
+        let path_slice = &paths[path_start..path_start + path_len];
+        let worktree_path = match mode {
+            0o040000 if skip_worktree && stage == 0 => {
+                path_slice.strip_suffix(b"/").ok_or_else(|| err(start, ErrorKind::Malformed))?
+            }
+            0o100644 | 0o100755 | 0o120000 | 0o160000 => path_slice,
+            _ => return Err(err(start, ErrorKind::Malformed)),
         };
-        if !path_safe(path_slice) {
+        if path_len.min(0x0fff) != name_len_hint
+            || !worktree_path.split(|&b| b == b'/').all(crate::valid_git_component)
+        {
             return Err(err(start, ErrorKind::Malformed));
         }
+        if let Some((offset, len, last_stage)) = previous {
+            let last = &paths[offset..offset + len];
+            if last > path_slice || (last == path_slice && (last_stage == 0 || last_stage >= stage)) {
+                return Err(err(start, ErrorKind::Malformed));
+            }
+        }
+        previous = Some((path_start, path_len, stage));
 
         if stage > 0 {
             if !plant.has(GitStatusPlant::SkipConflictCount) {
@@ -567,9 +583,14 @@ fn parse_index_body<'i, 'a>(
         match sig {
             b"link" => return Err(err(at, ErrorKind::SplitIndexUnsupported)),
             b"TREE" => {
-                cache_tree = Some(parse_cache_tree(bytes, data_start, data_end, limits)?);
+                if cache_tree.is_some() {
+                    return Err(err(at, ErrorKind::Malformed));
+                }
+                cache_tree = Some(parse_cache_tree(bytes, data_start, data_end, limits, count)?);
             }
-            _ => {}
+            b"sdir" if ext_len == 0 => {}
+            tag if tag[0].is_ascii_uppercase() => {}
+            _ => return Err(err(at, ErrorKind::Malformed)),
         }
         at = data_end;
     }
@@ -592,6 +613,7 @@ fn parse_cache_tree<'a>(
     start: usize,
     end: usize,
     limits: Limits,
+    count: u32,
 ) -> Result<CacheTree<'a>, GitError> using alloc: Alloc<'a> {
     let mut nodes = Scratch::<CacheTreeNode>::new();
     // Stack frames: (node_idx, remaining_children, last_child_idx).
@@ -609,6 +631,14 @@ fn parse_cache_tree<'a>(
             ));
         }
         let nul = memchr(0, &bytes[pos..end]).ok_or_else(|| err(pos, ErrorKind::Malformed))?;
+        let name = &bytes[pos..pos + nul];
+        if nodes.is_empty() {
+            if !name.is_empty() {
+                return Err(err(pos, ErrorKind::Malformed));
+            }
+        } else if stack.is_empty() || !crate::valid_git_component(name) {
+            return Err(err(pos, ErrorKind::Malformed));
+        }
         let name_start = pos as u32;
         let name_len = nul as u32;
         pos += nul + 1;
@@ -620,6 +650,11 @@ fn parse_cache_tree<'a>(
             counts_str.split_once(' ').ok_or_else(|| err(pos, ErrorKind::Malformed))?;
         let entry_count: i32 = ec_str.parse().map_err(|_| err(pos, ErrorKind::Malformed))?;
         let subtree_count: u32 = sc_str.parse().map_err(|_| err(pos, ErrorKind::Malformed))?;
+        if entry_count < -1 || entry_count > count as i32
+            || (nodes.is_empty() && entry_count >= 0 && entry_count != count as i32)
+        {
+            return Err(err(pos, ErrorKind::Malformed));
+        }
         pos += nl + 1;
 
         let oid = if entry_count >= 0 {
@@ -670,7 +705,7 @@ fn parse_cache_tree<'a>(
         }
     }
 
-    if !stack.is_empty() {
+    if nodes.is_empty() || !stack.is_empty() {
         return Err(err(end, ErrorKind::Malformed));
     }
 

@@ -373,7 +373,7 @@ fn draw_crate(tape: &Tape, at: usize, unpack: &unpack::Limits) -> Crate {
     match hostile {
         Hostile::TrailerHigh => archive[isize_at..].copy_from_slice(&(u32::MAX - 15).to_le_bytes()),
         Hostile::TrailerLow => archive[isize_at..].copy_from_slice(&(real - 1).to_le_bytes()),
-        _ => {}
+        Hostile::No | Hostile::Outside | Hostile::Bomb | Hostile::Huge | Hostile::Escape | Hostile::BigBlob => {}
     }
     let tampered = gzip(&tar_of(&folder, &other, None));
     let sha256 = blaze_sha256::digest(&archive);
@@ -517,7 +517,17 @@ fn run(
                     let latency = match fate {
                         Fate::Late => limits.ask_ns + 1 + tape.below(limits.ask_ns, "late by"),
                         Fate::Lost => u64::MAX,
-                        _ => tape.below(limits.ask_ns / 2, "latency"),
+                        Fate::Calm
+                        | Fate::Connect
+                        | Fate::Reset
+                        | Fate::Busy
+                        | Fate::Missing
+                        | Fate::Short
+                        | Fate::Flipped
+                        | Fate::Wrong
+                        | Fate::Tampered
+                        | Fate::TooBig
+                        | Fate::TooBigBody => tape.below(limits.ask_ns / 2, "latency"),
                     };
                     wire.push((now.saturating_add(latency), ask, fate, most, advert));
                 }
@@ -715,12 +725,12 @@ fn case_inner(tape: &Tape, crates: &[Crate], limits: Limits) -> Result<(), Broke
     }
     if !first.crashed {
         for (outcome, krate) in first.outcomes.iter().zip(crates) {
-            match (outcome, krate.hostile) {
-                (Outcome::Pending, _) => return Err(Broke::Oracle(format!("a hang: {} has no outcome", krate.name))),
-                (Outcome::Failed(Why::Mismatch { want, got }), _) if want == got => {
+            match outcome {
+                Outcome::Pending => return Err(Broke::Oracle(format!("a hang: {} has no outcome", krate.name))),
+                Outcome::Failed(Why::Mismatch { want, got }) if want == got => {
                     return Err(Broke::Oracle("a mismatch of equal digests".into()));
                 }
-                _ => {}
+                Outcome::Present | Outcome::Fetched { .. } | Outcome::Failed(_) => {}
             }
         }
     }

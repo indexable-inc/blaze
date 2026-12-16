@@ -17,11 +17,39 @@ use blaze_own::{Alloc, Vec as OutputVec, cap::Vec as CapVec};
 use crate::{
     ErrorKind, GitError, GitFile,
     guarded::{Guarded, Scratch, Text, guard},
-    refs::ref_name_safe,
+    refs::valid_ref_name,
+    slab::BorrowedRefTarget,
 };
 
 /// The 20-byte all-zero OID used in Git wire protocols to represent absence (create / delete).
 pub const ZERO_OID: Oid = Oid([0u8; 20]);
+
+/// Count symbolic edges, leaving a terminal lookup after the last permitted hop.
+pub(crate) fn resolve_symbolic<'s>(
+    start: &str,
+    file: GitFile,
+    lookup: impl Fn(&str) -> Result<Option<BorrowedRefTarget<'s>>, GitError>,
+) -> Result<Option<Oid>, GitError> {
+    const MAX_HOPS: u16 = 16;
+    let mut seen = [start; MAX_HOPS as usize + 1];
+    let mut hops = 0usize;
+    loop {
+        match lookup(seen[hops])? {
+            None => return Ok(None),
+            Some(BorrowedRefTarget::Direct(oid)) => return Ok(Some(oid)),
+            Some(BorrowedRefTarget::Symbolic(next)) => {
+                if seen[..=hops].contains(&next) {
+                    return Err(GitError { file, at: 0, kind: ErrorKind::RefCycle });
+                }
+                if hops == usize::from(MAX_HOPS) {
+                    return Err(GitError { file, at: 0, kind: ErrorKind::DepthExceeded { most: MAX_HOPS } });
+                }
+                hops += 1;
+                seen[hops] = next;
+            }
+        }
+    }
+}
 
 pub(crate) fn kind_to_u8(kind: ObjectKind) -> u8 {
     match kind {
@@ -74,6 +102,13 @@ pub enum RefTarget<'a> {
 }
 
 impl<'a> RefTarget<'a> {
+    pub(crate) fn valid(&self) -> bool {
+        match self {
+            RefTarget::Direct(oid) => *oid != ZERO_OID,
+            RefTarget::Symbolic(name) => valid_ref_name(name.as_bytes()),
+        }
+    }
+
     pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> RefTarget<'b> {
         match self {
             RefTarget::Direct(oid) => RefTarget::Direct(*oid),
@@ -139,6 +174,30 @@ pub trait ObjectStore<'a> {
     fn list_oids_into(&self, out: &mut CapVec<Oid>) -> Result<(), GitError> using alloc: Alloc<'a>;
 }
 
+/// Validate the identity of every object supplied by a pluggable store before use.
+pub(crate) fn read_verified<'a, S: ObjectStore<'a> + ?Sized>(
+    store: &S,
+    oid: &Oid,
+    out: &mut CapVec<u8>,
+) -> Result<Option<ObjectKind>, GitError> using alloc: Alloc<'a> {
+    out.clear();
+    match store.read_object_into(oid, out) {
+        Ok(Some(kind)) if oid_of(kind, out) == *oid => Ok(Some(kind)),
+        Ok(Some(_)) => {
+            out.clear();
+            Err(GitError { file: GitFile::LooseObject(*oid), at: 0, kind: ErrorKind::ChecksumMismatch })
+        }
+        Ok(None) => {
+            out.clear();
+            Ok(None)
+        }
+        Err(error) => {
+            out.clear();
+            Err(error)
+        }
+    }
+}
+
 /// Pluggable sans-IO Git reference store (`HEAD` + `refs/*` with atomic CAS transactions).
 pub trait RefStore<'a> {
     fn read_head(&self, alloc: Alloc<'a>) -> Result<Option<RefTarget<'a>>, GitError>;
@@ -170,7 +229,8 @@ pub fn git_tree_name_cmp(a: &[u8], a_is_dir: bool, b: &[u8], b_is_dir: bool) -> 
             let cb = b.get(n).copied().or_else(|| b_is_dir.then_some(b'/'));
             ca.cmp(&cb)
         }
-        ord => ord,
+        Ordering::Less => Ordering::Less,
+        Ordering::Greater => Ordering::Greater,
     }
 }
 
@@ -191,7 +251,7 @@ pub fn encode_tree<'a>(
 ) -> Result<(), GitError> {
     out.clear();
     with alloc = alloc {
-        write_tree(entries, |bytes| out.extend_from_slice(bytes));
+        write_tree(entries, |bytes| out.extend_from_slice(bytes))?;
     }
     Ok(())
 }
@@ -204,14 +264,30 @@ pub fn encode_tree_into(entries: &[TreeBuildEntry<'_>], out: &mut CapVec<u8>) ->
         with alloc = alloc {
             out.extend_from_slice(bytes);
         }
-    });
-    Ok(())
+    })
 }
 
-fn write_tree(entries: &[TreeBuildEntry<'_>], mut write: impl FnMut(&[u8])) using alloc: Alloc<'_> {
+fn write_tree(entries: &[TreeBuildEntry<'_>], mut write: impl FnMut(&[u8])) -> Result<(), GitError>
+    using alloc: Alloc<'_>
+{
     let mut order = Scratch::with_capacity(entries.len());
-    for i in 0..entries.len() {
+    let bad = |i: usize| GitError {
+        file: GitFile::Worktree, at: i as u64, kind: ErrorKind::Malformed,
+    };
+    for (i, entry) in entries.iter().enumerate() {
+        if !crate::valid_git_component(entry.name) || entry.oid == ZERO_OID
+            || !matches!(entry.mode, 0o040000 | 0o100644 | 0o100755 | 0o120000 | 0o160000)
+        {
+            return Err(bad(i));
+        }
         order.push(i);
+    }
+    // A file and a directory of the same name need not be adjacent in Git tree order.
+    order.sort_unstable_by(|&a, &b| entries[a].name.cmp(entries[b].name));
+    for pair in order.windows(2) {
+        if entries[pair[0]].name == entries[pair[1]].name {
+            return Err(bad(pair[1]));
+        }
     }
     order.sort_unstable_by(|&a, &b| {
         let ea = entries[a];
@@ -241,6 +317,7 @@ fn write_tree(entries: &[TreeBuildEntry<'_>], mut write: impl FnMut(&[u8])) usin
         write(b"\0");
         write(&e.oid.0);
     }
+    Ok(())
 }
 
 /// Author or committer identity line (`Name <email> <timestamp> <tz>`).
@@ -344,6 +421,13 @@ pub struct TagObject<'b> {
 
 /// Parses an annotated Git tag object header (`object <hex>\ntype <kind>\ntag <name>\n`).
 pub fn parse_tag(oid: Oid, body: &[u8]) -> Result<TagObject<'_>, GitError> {
+    if oid_of(ObjectKind::Tag, body) != oid {
+        return Err(GitError { file: GitFile::TagObject(oid), at: 0, kind: ErrorKind::ChecksumMismatch });
+    }
+    parse_tag_body(oid, body)
+}
+
+pub(crate) fn parse_tag_body(oid: Oid, body: &[u8]) -> Result<TagObject<'_>, GitError> {
     let bad = |at: usize| GitError { file: GitFile::TagObject(oid), at: at as u64, kind: ErrorKind::Malformed };
     let mut pos = 0usize;
     let mut object = None;
@@ -356,8 +440,18 @@ pub fn parse_tag(oid: Oid, body: &[u8]) -> Result<TagObject<'_>, GitError> {
             break;
         }
         if let Some(rest) = line.strip_prefix(b"object ") {
-            object = Some(Oid::parse_hex(rest).ok_or_else(|| bad(pos))?);
+            if pos != 0 || rest.len() != 40 {
+                return Err(bad(pos));
+            }
+            let target = Oid::parse_hex(rest).ok_or_else(|| bad(pos))?;
+            if target == ZERO_OID {
+                return Err(bad(pos));
+            }
+            object = Some(target);
         } else if let Some(rest) = line.strip_prefix(b"type ") {
+            if object.is_none() || target_kind.is_some() {
+                return Err(bad(pos));
+            }
             target_kind = Some(match rest {
                 b"commit" => ObjectKind::Commit,
                 b"tree" => ObjectKind::Tree,
@@ -366,9 +460,17 @@ pub fn parse_tag(oid: Oid, body: &[u8]) -> Result<TagObject<'_>, GitError> {
                 _ => return Err(bad(pos)),
             });
         } else if let Some(rest) = line.strip_prefix(b"tag ") {
+            if target_kind.is_none() || name.is_some() || rest.is_empty() || rest.contains(&0) {
+                return Err(bad(pos));
+            }
             name = Some(rest);
+        } else if name.is_none() {
+            return Err(bad(pos));
         }
         pos = nl + 1;
+    }
+    if body.get(pos) != Some(&b'\n') {
+        return Err(bad(pos));
     }
     Ok(TagObject {
         object: object.ok_or_else(|| bad(0))?,
@@ -388,19 +490,38 @@ pub fn peel_tag<'a, S: ObjectStore<'a> + ?Sized>(
     with alloc = alloc {
         let mut buf = Scratch::new();
         let mut cur = oid;
-        let mut peeled = false;
-        for _ in 0..max_depth {
-            let Some(kind) = store.read_object_into(&cur, &mut buf)? else {
-                return Ok(if peeled { Some(cur) } else { None });
+        let mut expected = None;
+        for depth in 0..=max_depth {
+            let Some(kind) = read_verified(store, &cur, &mut buf)? else {
+                if expected.is_some() {
+                    return Err(GitError {
+                        file: GitFile::TagObject(oid), at: 0, kind: ErrorKind::ObjectMissing(cur),
+                    });
+                }
+                return Ok(None);
             };
-            if kind != ObjectKind::Tag {
-                return Ok(if peeled { Some(cur) } else { None });
+            if let Some(want) = expected {
+                if kind != want {
+                    return Err(GitError {
+                        file: GitFile::TagObject(oid), at: 0,
+                        kind: ErrorKind::WrongObjectKind { want, got: kind },
+                    });
+                }
             }
-            let tag = parse_tag(cur, &buf)?;
+            if kind != ObjectKind::Tag {
+                return Ok(expected.map(|_| cur));
+            }
+            if depth == max_depth {
+                break;
+            }
+            let tag = parse_tag_body(cur, &buf)?;
             cur = tag.object;
-            peeled = true;
+            expected = Some(tag.target_kind);
         }
-        Err(GitError { file: GitFile::TagObject(cur), at: 0, kind: ErrorKind::RefCycle })
+        Err(GitError {
+            file: GitFile::TagObject(cur), at: 0,
+            kind: ErrorKind::DepthExceeded { most: u16::from(max_depth) },
+        })
     }
 }
 
@@ -438,7 +559,7 @@ impl<'a> MemStore<'a> {
 
     /// Sets a ref directly (symbolic or direct).
     pub fn set_ref(&mut self, name: &str, target: RefTarget<'a>) -> Result<(), GitError> {
-        if !ref_name_safe(name) {
+        if !valid_ref_name(name.as_bytes()) || !target.valid() {
             return Err(GitError { file: GitFile::Ref, at: 0, kind: ErrorKind::Malformed });
         }
         with alloc = self.refs.1 {
@@ -449,20 +570,17 @@ impl<'a> MemStore<'a> {
 
     /// Resolves a ref name (including `"HEAD"`) following up to 16 symbolic hops.
     fn resolve_internal(&self, start: &str) -> Result<Option<Oid>, GitError> {
-        let mut current = start;
-        for _ in 0..16 {
+        resolve_symbolic(start, GitFile::Ref, |current| {
             let target = if current == "HEAD" {
                 self.head.as_ref()
             } else {
                 self.refs.0.get(current)
             };
-            match target {
-                None => return Ok(None),
-                Some(RefTarget::Direct(oid)) => return Ok(Some(*oid)),
-                Some(RefTarget::Symbolic(next)) => current = next.as_str(),
-            }
-        }
-        Err(GitError { file: GitFile::Ref, at: 0, kind: ErrorKind::RefCycle })
+            Ok(target.map(|target| match target {
+                RefTarget::Direct(oid) => BorrowedRefTarget::Direct(*oid),
+                RefTarget::Symbolic(next) => BorrowedRefTarget::Symbolic(next.as_str()),
+            }))
+        })
     }
 
     fn visit_refs(
@@ -517,7 +635,12 @@ impl<'a> ObjectStore<'a> for MemStore<'a> {
 
     fn write_object(&mut self, kind: ObjectKind, body: &[u8]) -> Result<Oid, GitError> {
         let oid = oid_of(kind, body);
-        if self.objects.0.contains_key(&oid) {
+        if let Some(existing) = self.objects.0.get(&oid) {
+            if existing.kind != kind || existing.body.0.as_slice() != body {
+                return Err(GitError {
+                    file: GitFile::LooseObject(oid), at: 0, kind: ErrorKind::ChecksumMismatch,
+                });
+            }
             return Ok(oid);
         }
         with alloc = self.objects.1 {
@@ -543,6 +666,9 @@ impl<'a> RefStore<'a> for MemStore<'a> {
     }
 
     fn write_head(&mut self, target: &RefTarget<'_>) -> Result<(), GitError> {
+        if !target.valid() {
+            return Err(GitError { file: GitFile::Head, at: 0, kind: ErrorKind::Malformed });
+        }
         self.head = Some(target.clone_in(self.refs.1));
         Ok(())
     }
@@ -589,8 +715,9 @@ impl<'a> MemStore<'a> {
     ) -> Result<Scratch<'a, RefUpdateStatus>, GitError> using alloc: Alloc<'a> {
         let mut statuses = Scratch::with_capacity(updates.len());
         let mut all_ok = true;
+        let mut seen = guard(Map::new(), alloc);
         for u in updates {
-            if !ref_name_safe(u.name.as_str()) {
+            if !valid_ref_name(u.name.as_bytes()) || seen.0.insert(u.name.as_str(), ()).is_some() {
                 statuses.push(RefUpdateStatus::InvalidName);
                 all_ok = false;
                 continue;

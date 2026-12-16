@@ -28,7 +28,7 @@ use crate::{
     guarded::{Guarded, Scratch, guard},
     merkle::{
         B3CommitInput, B3Id, B3TagInput, B3TreeBuildEntry, DualAsGitStore, DualObjectStore,
-        blob_dual_id, encode_b3_tree_into_planted, gitlink_b3,
+        B3TreeView, blob_dual_id, canonical_id, encode_b3_tree_into_planted, gitlink_b3,
     },
     objects::{TreeIter, parse_commit},
     plant::GitEnginePlant,
@@ -51,18 +51,24 @@ struct LastBase<'a> {
     bytes: Guarded<'a, Vec<u8>>,
 }
 
+const MAX_TREE_DEPTH: u16 = 1024;
+
+enum DeltaData<'a> {
+    Cached(Guarded<'a, Vec<u8>>),
+    InPack { start: usize, size: u64 },
+}
+
 struct RawEntry<'a> {
     offset: u64,
-    base: Base,
-    inflated: Guarded<'a, Vec<u8>>,
-    resolved: Option<(ObjectKind, Oid)>,
+    delta: DeltaData<'a>,
+    next: Option<usize>,
 }
 
 struct PendingObj<'a> {
     oid: Oid,
     kind: ObjectKind,
     body: Guarded<'a, Vec<u8>>,
-    closed: bool,
+    visiting: bool,
 }
 
 impl PackWriteOpts {
@@ -307,10 +313,20 @@ pub fn assemble_pack_from_chunks<'a>(
     out: &mut CodecVec<u8, impl Allocator>,
 ) -> Result<Scratch<'a, WrittenPackEntry>, GitError> {
     out.clear();
-    let total_entries: usize = chunks.iter().map(|(_, e)| e.len()).sum();
+    let mut total_entries = 0usize;
+    let mut total_bytes = 32usize;
+    for &(bytes, entries) in chunks {
+        total_entries = total_entries.checked_add(entries.len())
+            .ok_or(pack_error(8, ErrorKind::BudgetExceeded))?;
+        total_bytes = total_bytes.checked_add(bytes.len())
+            .filter(|n| *n <= isize::MAX as usize)
+            .ok_or(pack_error(0, ErrorKind::BudgetExceeded))?;
+        if entries.is_empty() != bytes.is_empty() || entries.first().is_some_and(|e| e.offset != 0) {
+            return Err(pack_error(0, ErrorKind::Malformed));
+        }
+    }
     let count = pack_count(total_entries, most_objects)?;
-    let total_bytes: usize = 12 + chunks.iter().map(|(b, _)| b.len()).sum::<usize>() + 20;
-    out.reserve(total_bytes);
+    out.try_reserve(total_bytes).map_err(|_| pack_error(0, ErrorKind::BudgetExceeded))?;
 
     out.extend_from_slice(b"PACK");
     out.extend_from_slice(&2u32.to_be_bytes());
@@ -318,6 +334,7 @@ pub fn assemble_pack_from_chunks<'a>(
 
     let mut entries = Scratch::with_capacity_in(total_entries, alloc);
     for &(chunk_bytes, chunk_entries) in chunks {
+        verify_written(chunk_bytes, chunk_entries, 0, alloc)?;
         let base_off = out.len() as u64;
         out.extend_from_slice(chunk_bytes);
         for e in chunk_entries {
@@ -365,10 +382,12 @@ fn write_pack<'a, S: ObjectStore<'a> + ?Sized, P: Planted<GitEnginePlant>>(
 ) -> Result<Scratch<'a, WrittenPackEntry>, GitError> using alloc: Alloc<'a> {
     out.clear();
     // Deduplicate OIDs preserving order.
-    let mut seen = guard(Map::with_capacity_and_hasher(oids.len(), BuildKeyHasher::default()), alloc);
-    let mut uniq = Scratch::with_capacity(oids.len());
+    let capacity = oids.len().min(opts.most_objects as usize);
+    let mut seen = guard(Map::with_capacity_and_hasher(capacity, BuildKeyHasher::default()), alloc);
+    let mut uniq = Scratch::with_capacity(capacity);
     for &oid in oids {
         if !seen.0.contains_key(&oid) {
+            pack_count(uniq.len() + 1, opts.most_objects)?;
             seen.0.insert(oid, ());
             uniq.push(oid);
         }
@@ -394,6 +413,7 @@ fn write_entries<'a, S: ObjectStore<'a> + ?Sized>(
     opts: PackWriteOpts,
     out: &mut CodecVec<u8, impl Allocator>,
 ) -> Result<Scratch<'a, WrittenPackEntry>, GitError> using alloc: Alloc<'a> {
+    pack_count(oids.len(), opts.most_objects)?;
     let mut entries = Scratch::with_capacity(oids.len());
     let mut body = Scratch::new();
     let mut delta_buf = Scratch::new();
@@ -408,6 +428,9 @@ fn write_entries<'a, S: ObjectStore<'a> + ?Sized>(
             return Err(pack_error(out.len() as u64, ErrorKind::ObjectMissing(oid)));
         };
         let entry_start = out.len();
+        if oid_of(kind, &body) != oid {
+            return Err(pack_error(entry_start as u64, ErrorKind::ChecksumMismatch));
+        }
 
         let mut wrote_delta = false;
         if opts.use_ofs_delta && body.len() >= 64 {
@@ -504,6 +527,76 @@ pub(crate) fn format_usize_dec(mut n: usize, buf: &mut [u8]) -> &[u8] {
     &buf[at..]
 }
 
+// Validate the exact language emitted by write_entries. Every delta points to the
+// latest eligible whole blob or tree, so verification retains at most two bases.
+fn verify_written(
+    bytes: &[u8],
+    entries: &[WrittenPackEntry],
+    start: u64,
+    alloc: Alloc<'_>,
+) -> Result<(), GitError> {
+    let mut inflated = CodecVec::new_in(alloc);
+    let mut result = CodecVec::new_in(alloc);
+    let mut bases = [
+        (ObjectKind::Blob, None, CodecVec::new_in(alloc)),
+        (ObjectKind::Tree, None, CodecVec::new_in(alloc)),
+    ];
+    let mut pos = 0usize;
+    for (i, entry) in entries.iter().enumerate() {
+        let at = entry.offset;
+        if at != start + pos as u64 {
+            return Err(pack_error(at, ErrorKind::Malformed));
+        }
+        let end = match entries.get(i + 1) {
+            Some(next) => next.offset.checked_sub(start)
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or(pack_error(at, ErrorKind::Malformed))?,
+            None => bytes.len(),
+        };
+        let raw = bytes.get(pos..end).ok_or(pack_error(at, ErrorKind::Malformed))?;
+        let mut crc = Crc32::new();
+        crc.update(raw);
+        if crc.finish() != entry.crc32 {
+            return Err(pack_error(at, ErrorKind::ChecksumMismatch));
+        }
+        let invalid = |why| pack_error(at, ErrorKind::ObjectStore(why));
+        let head = store::entry_head(raw).map_err(invalid)?;
+        // Match the local pack reader's per-object ceiling in bgit.
+        store::inflate_entry(raw, &head, 1 << 30, &mut inflated).map_err(invalid)?;
+        let actual = match head.base {
+            Base::Whole(kind) => {
+                let oid = oid_of(kind, &inflated);
+                if inflated.len() <= (4 << 20) {
+                    for (candidate, offset, body) in &mut bases {
+                        if *candidate == kind {
+                            *offset = Some(at);
+                            core::mem::swap(body, &mut inflated);
+                            break;
+                        }
+                    }
+                }
+                oid
+            }
+            Base::Ofs { back } => {
+                let base = at.checked_sub(back).ok_or(pack_error(at, ErrorKind::Malformed))?;
+                let (kind, _, body) = bases.iter().find(|b| b.1 == Some(base))
+                    .ok_or(pack_error(at, ErrorKind::Malformed))?;
+                store::apply_delta(body, &inflated, 16 << 20, &mut result).map_err(invalid)?;
+                oid_of(*kind, &result)
+            }
+            Base::Ref { .. } => return Err(pack_error(at, ErrorKind::Malformed)),
+        };
+        if actual != entry.oid {
+            return Err(pack_error(at, ErrorKind::ChecksumMismatch));
+        }
+        pos = end;
+    }
+    if pos != bytes.len() {
+        return Err(pack_error(start + pos as u64, ErrorKind::Malformed));
+    }
+    Ok(())
+}
+
 /// Generates a standard Git `.idx` version 2 pack index for `pack_bytes` and `entries`
 /// (produced by [`write_pack_from_store`]).
 pub fn write_pack_index_v2(
@@ -519,14 +612,19 @@ fn encode_pack_index(
     entries: &[WrittenPackEntry],
     out: &mut Vec<u8>,
 ) -> Result<(), GitError> using alloc: Alloc<'_> {
-    if pack_bytes.len() < 32 {
-        return Err(pack_error(0, ErrorKind::Malformed));
+    let limits = PackLimits { most_objects: u32::MAX, ..PackLimits::SHIPPED };
+    if verify_pack(pack_bytes, limits)? as usize != entries.len() {
+        return Err(pack_error(8, ErrorKind::Malformed));
     }
+    verify_written(&pack_bytes[12..pack_bytes.len() - 20], entries, 12, alloc)?;
     let pack_sha = &pack_bytes[pack_bytes.len() - 20..];
 
     let mut sorted = Scratch::with_capacity(entries.len());
     sorted.extend_from_iter(entries.iter().enumerate());
     sorted.sort_unstable_by_key(|&(index, entry)| (entry.oid, index));
+    if sorted.windows(2).any(|pair| pair[0].1.oid == pair[1].1.oid) {
+        return Err(pack_error(8, ErrorKind::Malformed));
+    }
 
     out.clear();
     out.extend_from_slice(&[0xff, b't', b'O', b'c']);
@@ -556,6 +654,9 @@ fn encode_pack_index(
         if e.offset < 0x8000_0000 {
             out.extend_from_slice(&(e.offset as u32).to_be_bytes());
         } else {
+            if large_offsets.len() >= 0x8000_0000 {
+                return Err(pack_error(e.offset, ErrorKind::BudgetExceeded));
+            }
             let lidx = large_offsets.len() as u32;
             large_offsets.push(e.offset);
             out.extend_from_slice(&(0x8000_0000 | lidx).to_be_bytes());
@@ -604,8 +705,7 @@ pub fn unpack_pack_into_store_planted<'a, S: ObjectStore<'a> + ?Sized, P: Plante
 }
 
 trait PackSink {
-    // A pending in-pack REF_DELTA base is available but does not count as a thin base.
-    fn ref_base(&self, oid: &Oid) -> Option<bool>;
+    fn has_base(&self, oid: &Oid) -> bool;
     fn read_base(&mut self, oid: &Oid, at: u64) -> Result<(ObjectKind, &[u8]), GitError>;
     fn write(&mut self, kind: ObjectKind, body: &[u8], at: u64, verify: bool) -> Result<Oid, GitError>;
 }
@@ -616,8 +716,8 @@ struct GitSink<'s, 'a, S: ?Sized> {
 }
 
 impl<'a, S: ObjectStore<'a> + ?Sized> PackSink for GitSink<'_, 'a, S> {
-    fn ref_base(&self, oid: &Oid) -> Option<bool> {
-        self.store.has_object(oid).then_some(true)
+    fn has_base(&self, oid: &Oid) -> bool {
+        self.store.has_object(oid)
     }
 
     fn read_base(&mut self, oid: &Oid, at: u64) -> Result<(ObjectKind, &[u8]), GitError> {
@@ -650,6 +750,9 @@ fn verify_pack(pack: &[u8], limits: PackLimits) -> Result<u32, GitError> {
 
     // Verify trailing 20-byte SHA-1 checksum over pack[..len-20].
     let body_end = pack.len() - 20;
+    if u64::from(count) > ((body_end - 12) / 7) as u64 {
+        return Err(pack_error(8, ErrorKind::Malformed));
+    }
     let mut h = Sha1::new();
     h.update(&pack[..body_end]);
     if h.finish() != pack[body_end..] {
@@ -668,125 +771,197 @@ fn unpack_entries<'a>(
     plant: impl Planted<GitEnginePlant>,
 ) -> Result<UnpackStats, GitError> {
     let body_end = pack.len() - 20;
-    let mut entries = with alloc = alloc { Scratch::with_capacity(count as usize) };
-    let mut by_offset = with alloc = alloc {
-        guard(Map::with_capacity(count as usize), alloc)
+    // Each delta waits in exactly one list. Resolving a base releases its children
+    // with the actual chain depth, independent of entry order.
+    let (mut entries, mut ready, mut by_offset, mut by_ref) = with alloc = alloc {
+        (
+            Scratch::new(),
+            Scratch::new(),
+            guard(Map::with_capacity(0), alloc),
+            guard(Map::with_hasher(BuildKeyHasher::default()), alloc),
+        )
     };
     let mut pos = 12usize;
     let mut total_bytes = 0u64;
+    let mut cached_delta_bytes = 0u64;
     let mut stats = UnpackStats::default();
     let mut inflated = CodecVec::new_in(alloc);
+    let inflate = |start: usize, size: u64, out: &mut CodecVec<u8, Alloc<'a>>| {
+        out.clear();
+        let zlimits = blaze_deflate::Limits {
+            most_out: size,
+            most_ratio: blaze_deflate::MAX_RATIO,
+            most_header: 0,
+        };
+        let consumed = blaze_deflate::unzlib_prefix(&pack[start..body_end], zlimits, alloc, out)
+            .map_err(|_| pack_error(start as u64, ErrorKind::Compression))?;
+        if out.len() as u64 != size {
+            return Err(pack_error(start as u64, ErrorKind::Malformed));
+        }
+        Ok(consumed)
+    };
 
-    for i in 0..count as usize {
+    for _ in 0..count {
         if pos >= body_end {
             return Err(pack_error(pos as u64, ErrorKind::Malformed));
         }
         let entry_offset = pos as u64;
         let window = &pack[pos..body_end];
         let head = store::entry_head(window).map_err(|why| pack_error(entry_offset, ErrorKind::ObjectStore(why)))?;
-        if head.size > limits.most_object {
+        if head.size > limits.most_object
+            || (matches!(head.base, Base::Whole(_)) && head.size > limits.most_total - total_bytes)
+        {
             return Err(pack_error(entry_offset, ErrorKind::BudgetExceeded));
         }
-        inflated.clear();
-        let zlimits = blaze_deflate::Limits {
-            most_out: head.size,
-            most_ratio: blaze_deflate::MAX_RATIO,
-            most_header: 0,
-        };
-        let consumed =
-            blaze_deflate::unzlib_prefix(&window[head.data..], zlimits, alloc, &mut inflated)
-                .map_err(|_| pack_error(entry_offset + head.data as u64, ErrorKind::Compression))?;
-        if inflated.len() as u64 != head.size {
-            return Err(pack_error(entry_offset, ErrorKind::Malformed));
-        }
-        pos += head.data + consumed;
+        let start = pos + head.data;
+        pos = start + inflate(start, head.size, &mut inflated)?;
 
-        let resolved = match head.base {
+        let i = entries.len();
+        let next = match head.base {
             Base::Whole(kind) => {
-                total_bytes = total_bytes.saturating_add(inflated.len() as u64);
-                if total_bytes > limits.most_total {
-                    return Err(pack_error(entry_offset, ErrorKind::BudgetExceeded));
-                }
+                total_bytes += head.size;
                 let oid = sink.write(
                     kind, &inflated, entry_offset, !plant.has(GitEnginePlant::SkipPackOidVerify),
                 )?;
                 stats.objects_unpacked += 1;
-                Some((kind, oid))
+                ready.push_in((Some(entry_offset), oid, 0u16));
+                continue;
             }
-            Base::Ofs { .. } | Base::Ref { .. } => None,
+            Base::Ofs { back } => {
+                if back == 0 || back > entry_offset - 12 {
+                    return Err(pack_error(entry_offset, ErrorKind::Malformed));
+                }
+                with alloc = alloc { by_offset.0.insert(entry_offset - back, i) }
+            }
+            Base::Ref { base } => {
+                with alloc = alloc { by_ref.0.insert(base, i) }
+            }
         };
+        // Only resolved bodies count toward most_total. When scratch cache space
+        // runs out, retain the stream offset and reinflate once its base is ready.
         with alloc = alloc {
-            let delta = if resolved.is_none() {
-                guard(Vec::from_slice(&inflated), alloc)
+            let delta = if head.size <= limits.most_cache - cached_delta_bytes {
+                cached_delta_bytes += head.size;
+                DeltaData::Cached(guard(Vec::from_slice(&inflated), alloc))
             } else {
-                guard(Vec::new(), alloc)
+                DeltaData::InPack { start, size: head.size }
             };
-            by_offset.0.insert(entry_offset, i);
-            entries.push(RawEntry { offset: entry_offset, base: head.base, inflated: delta, resolved });
+            entries.push(RawEntry { offset: entry_offset, delta, next });
         }
     }
-    drop(inflated);
 
     if pos != body_end {
         return Err(pack_error(pos as u64, ErrorKind::Malformed));
     }
 
-    // Resolve all OFS_DELTA and REF_DELTA entries iteratively in rounds (bounded by most_depth).
-    let mut result_buf = CodecVec::new_in(alloc);
-    let mut unresolved = entries.iter().filter(|e| e.resolved.is_none()).count();
-    let mut round = 0u16;
-
-    while unresolved > 0 {
-        round += 1;
-        if round > limits.most_depth {
-            return Err(pack_error(0, ErrorKind::DepthExceeded { most: limits.most_depth }));
-        }
-        let mut progressed = 0usize;
-        for i in 0..entries.len() {
-            if entries[i].resolved.is_some() {
-                continue;
-            }
-            let base_oid_opt: Option<(Oid, bool)> = match entries[i].base {
-                Base::Whole(_) => continue,
-                Base::Ofs { back } => {
-                    let Some(target_off) = entries[i].offset.checked_sub(back) else {
-                        return Err(pack_error(entries[i].offset, ErrorKind::Malformed));
-                    };
-                    let Some(&base_idx) = by_offset.0.get(&target_off) else {
-                        return Err(pack_error(entries[i].offset, ErrorKind::Malformed));
-                    };
-                    entries[base_idx].resolved.map(|(_, oid)| (oid, false))
-                }
-                Base::Ref { base } => sink.ref_base(&base).map(|thin| (base, thin)),
-            };
-
-            let Some((base_oid, is_thin_ref)) = base_oid_opt else {
-                continue;
-            };
-            let (kind, base_buf) = sink.read_base(&base_oid, entries[i].offset)?;
-            store::apply_delta(base_buf, &entries[i].inflated.0, limits.most_object, &mut result_buf)
-                .map_err(|why| pack_error(entries[i].offset, ErrorKind::ObjectStore(why)))?;
-            total_bytes = total_bytes.saturating_add(result_buf.len() as u64);
-            if total_bytes > limits.most_total {
-                return Err(pack_error(entries[i].offset, ErrorKind::BudgetExceeded));
-            }
-            let oid = sink.write(kind, &result_buf, entries[i].offset, false)?;
-            entries[i].inflated.0.clear();
-            entries[i].resolved = Some((kind, oid));
-            stats.objects_unpacked += 1;
-            stats.deltas_resolved += 1;
-            if is_thin_ref {
-                stats.thin_bases_used += 1;
-            }
-            unresolved -= 1;
-            progressed += 1;
-        }
-        if progressed == 0 {
-            return Err(pack_error(0, ErrorKind::Malformed));
+    // External bases are eligible only if present before delta resolution. Whole
+    // entries take precedence so a same-pack REF_DELTA isn't counted as thin.
+    let mut external = Scratch::new_in(alloc);
+    for (&oid, _) in by_ref.0.iter() {
+        if sink.has_base(&oid) {
+            external.push_in(oid);
         }
     }
-
+    let mut result_buf = CodecVec::new_in(alloc);
+    loop {
+        let (offset, base_oid, depth) = match ready.pop() {
+            Some(item) => item,
+            None => match external.pop() {
+                Some(oid) => (None, oid, 0),
+                None => break,
+            },
+        };
+        let ofs = offset.and_then(|at| by_offset.0.remove(&at));
+        let refs = by_ref.0.remove(&base_oid);
+        if ofs.is_none() && refs.is_none() {
+            continue;
+        }
+        if depth >= limits.most_depth {
+            return Err(pack_error(offset.unwrap_or(0), ErrorKind::DepthExceeded { most: limits.most_depth }));
+        }
+        for mut pending in [ofs, refs] {
+            while let Some(i) = pending {
+                let entry = &entries[i];
+                pending = entry.next;
+                let at = entry.offset;
+                let (kind, base) = sink.read_base(&base_oid, at)?;
+                if base.len() as u64 > limits.most_object {
+                    return Err(pack_error(at, ErrorKind::BudgetExceeded));
+                }
+                if oid_of(kind, base) != base_oid {
+                    return Err(pack_error(at, ErrorKind::ChecksumMismatch));
+                }
+                let most = limits.most_object.min(limits.most_total - total_bytes);
+                let delta: &[u8] = match &entry.delta {
+                    DeltaData::Cached(bytes) => &bytes.0,
+                    DeltaData::InPack { start, size } => {
+                        inflate(*start, *size, &mut inflated)?;
+                        &inflated
+                    }
+                };
+                store::apply_delta(base, delta, most, &mut result_buf)
+                    .map_err(|why| pack_error(at, ErrorKind::ObjectStore(why)))?;
+                total_bytes += result_buf.len() as u64;
+                let oid = sink.write(kind, &result_buf, at, !plant.has(GitEnginePlant::SkipPackOidVerify))?;
+                ready.push_in((Some(at), oid, depth + 1));
+                stats.objects_unpacked += 1;
+                stats.deltas_resolved += 1;
+                if offset.is_none() {
+                    stats.thin_bases_used += 1;
+                }
+            }
+        }
+    }
+    if stats.objects_unpacked != count {
+        return Err(pack_error(0, ErrorKind::Malformed));
+    }
     Ok(stats)
+}
+
+#[derive(Clone, Copy)]
+struct ChildMeta {
+    b3: B3Id,
+    kind: ObjectKind,
+    files: u32,
+    bytes: u64,
+    depth: u16,
+}
+
+// A store lookup alone does not bind the returned record to the SHA-1 in a
+// parent. Verify both names once, then reuse the checked kind and tree totals.
+fn child_meta_for<'a, S: DualObjectStore<'a> + ?Sized>(
+    store: &S,
+    cache: &mut Map<Oid, ChildMeta, BuildKeyHasher>,
+    scratch: &mut Vec<u8>,
+    oid: Oid,
+    want: ObjectKind,
+) -> Result<ChildMeta, GitError> using alloc: Alloc<'a> {
+    let meta = if let Some(&meta) = cache.get(&oid) {
+        meta
+    } else {
+        let missing = pack_error(0, ErrorKind::ObjectMissing(oid));
+        let b3 = store.sha1_to_b3(&oid).ok_or(missing)?;
+        let kind = store.read_canonical_into(&b3, scratch)?.ok_or(missing)?;
+        let id = canonical_id(kind, scratch)?;
+        if id.sha1 != oid || id.b3 != b3 {
+            return Err(pack_error(0, ErrorKind::ChecksumMismatch));
+        }
+        let (files, bytes) = match kind {
+            ObjectKind::Tree => {
+                let tree = B3TreeView::parse(scratch)?;
+                (tree.subtree_files(), tree.subtree_bytes())
+            }
+            ObjectKind::Blob => (1, scratch.len() as u64),
+            ObjectKind::Commit | ObjectKind::Tag => (0, 0),
+        };
+        let meta = ChildMeta { b3, kind, files, bytes, depth: 0 };
+        cache.insert(oid, meta);
+        meta
+    };
+    if meta.kind != want {
+        return Err(pack_error(0, ErrorKind::WrongObjectKind { want, got: meta.kind }));
+    }
+    Ok(meta)
 }
 
 struct DualSink<'s, 'a, S: ?Sized> {
@@ -794,17 +969,13 @@ struct DualSink<'s, 'a, S: ?Sized> {
     base: Scratch<'a, u8>,
     pending: Scratch<'a, PendingObj<'a>>,
     by_oid: Guarded<'a, Map<Oid, usize, BuildKeyHasher>>,
-    child_meta: Guarded<'a, Map<Oid, (B3Id, u32, u64), BuildKeyHasher>>,
+    child_meta: Guarded<'a, Map<Oid, ChildMeta, BuildKeyHasher>>,
     blobs: u32,
 }
 
 impl<'a, S: DualObjectStore<'a> + ?Sized> PackSink for DualSink<'_, 'a, S> {
-    fn ref_base(&self, oid: &Oid) -> Option<bool> {
-        if self.by_oid.0.contains_key(oid) {
-            Some(false)
-        } else {
-            self.store.has_sha1(oid).then_some(true)
-        }
+    fn has_base(&self, oid: &Oid) -> bool {
+        self.store.has_sha1(oid)
     }
 
     fn read_base(&mut self, oid: &Oid, at: u64) -> Result<(ObjectKind, &[u8]), GitError> {
@@ -827,14 +998,18 @@ impl<'a, S: DualObjectStore<'a> + ?Sized> PackSink for DualSink<'_, 'a, S> {
                 return Err(pack_error(at, ErrorKind::ChecksumMismatch));
             }
             self.store.write_raw_dual(dual, kind, body)?;
-            with alloc = self.child_meta.1 { self.child_meta.0.insert(oid, (dual.b3, 1, body.len() as u64)); }
+            with alloc = self.child_meta.1 {
+                self.child_meta.0.insert(oid, ChildMeta {
+                    b3: dual.b3, kind, files: 1, bytes: body.len() as u64, depth: 0,
+                });
+            }
             self.blobs += 1;
         } else if !self.by_oid.0.contains_key(&oid) {
             let idx = self.pending.len();
             let alloc = self.pending.alloc();
             with alloc = alloc {
                 let body = guard(Vec::from_slice(body), alloc);
-                self.pending.push(PendingObj { oid, kind, body, closed: false });
+                self.pending.push(PendingObj { oid, kind, body, visiting: false });
                 self.by_oid.0.insert(oid, idx);
             }
         }
@@ -883,7 +1058,7 @@ pub fn unpack_pack_into_dual_store_planted<'a, S: DualObjectStore<'a> + ?Sized, 
             base: Scratch::new(),
             pending: Scratch::new(),
             by_oid: guard(Map::with_hasher(BuildKeyHasher::default()), alloc),
-            child_meta: guard(Map::with_capacity_and_hasher(count as usize, BuildKeyHasher::default()), alloc),
+            child_meta: guard(Map::with_hasher(BuildKeyHasher::default()), alloc),
             blobs: 0,
         }
     };
@@ -899,225 +1074,147 @@ pub fn unpack_pack_into_dual_store_planted<'a, S: DualObjectStore<'a> + ?Sized, 
         ..DualUnpackStats::default()
     };
 
-    // Pass 2a: Bottom-up topological closure of Trees (raw Git tree -> canonical B3Tree).
-    let mut tree_pending = pending_non_blobs
-        .iter()
-        .filter(|o| o.kind == ObjectKind::Tree && !o.closed)
-        .count();
-    let mut tree_round = 0u16;
-    let (mut b3_tree_buf, mut store_scratch) = with alloc = alloc {
-        (Scratch::new(), Scratch::new())
-    };
-
-    while tree_pending > 0 {
-        tree_round += 1;
-        if tree_round > limits.most_depth {
-            return Err(pack_error(0, ErrorKind::DepthExceeded { most: limits.most_depth }));
-        }
-        let mut progressed = 0usize;
-        for obj in pending_non_blobs.iter_mut() {
-            if obj.kind != ObjectKind::Tree || obj.closed {
-                continue;
-            }
-            // Check if all children are resolved.
-            let mut iter = TreeIter::new(obj.oid, &obj.body.0);
-            let mut build = with alloc = alloc { Scratch::new() };
-            let mut ready = true;
-            while let Some(e) = iter.next_entry()? {
-                let (child_b3, subtree_files, subtree_bytes) = if e.mode == 0o160000 {
-                    (gitlink_b3(e.oid), 1, 0)
-                } else if let Some(&meta) = child_meta.0.get(&e.oid) {
-                    meta
-                } else if let Some(cb3) = store.sha1_to_b3(&e.oid) {
-                    let (cfiles, cbytes) = if e.is_dir() {
-                        let Some(view) = (with alloc = alloc {
-                            store.read_tree_b3_into(&cb3, &mut store_scratch)
-                        })? else {
-                            return Err(GitError {
-                                file: GitFile::TreeObject(obj.oid),
-                                at: 0,
-                                kind: ErrorKind::ObjectMissing(e.oid),
-                            });
-                        };
-                        (view.subtree_files(), view.subtree_bytes())
-                    } else {
-                        let blen = store.blob_len_b3(&cb3).unwrap_or(0);
-                        (1, blen)
-                    };
-                    let meta = (cb3, cfiles, cbytes);
-                    with alloc = alloc { child_meta.0.insert(e.oid, meta); }
-                    meta
-                } else {
-                    ready = false;
-                    break;
-                };
-                with alloc = alloc {
-                    build.push(B3TreeBuildEntry {
-                        mode: e.mode,
-                        name: e.name,
-                        child_b3,
-                        child_sha1: e.oid,
-                        subtree_files,
-                        subtree_bytes,
-                    });
-                }
-            }
-            if !ready {
-                continue;
-            }
-            let dual = (with alloc = alloc {
-                encode_b3_tree_into_planted(&build, &mut b3_tree_buf, plant)
-            })?;
-            if !plant.has(GitEnginePlant::WrongTreeSortOrder) && dual.sha1 != obj.oid {
-                return Err(GitError {
-                    file: GitFile::TreeObject(obj.oid),
-                    at: 0,
-                    kind: ErrorKind::ChecksumMismatch,
-                });
-            }
-            let mut sum_files = 0u32;
-            let mut sum_bytes = 0u64;
-            for b in build.iter() {
-                sum_files = sum_files.saturating_add(b.subtree_files);
-                sum_bytes = sum_bytes.saturating_add(b.subtree_bytes);
-            }
-            drop(build);
-            store.write_raw_dual(dual, ObjectKind::Tree, &b3_tree_buf)?;
-            with alloc = alloc { child_meta.0.insert(obj.oid, (dual.b3, sum_files, sum_bytes)); }
-            obj.closed = true;
-            obj.body.0.clear();
-            stats.trees_unpacked += 1;
-            tree_pending -= 1;
-            progressed += 1;
-        }
-        if progressed == 0 {
-            return Err(pack_error(0, ErrorKind::Malformed));
-        }
-    }
-
-    // Pass 2b: Topological closure of Commits (parent commits before children).
-    let mut commit_pending = pending_non_blobs
-        .iter()
-        .filter(|o| o.kind == ObjectKind::Commit && !o.closed)
-        .count();
-    let max_commit_rounds = (commit_pending as u32).saturating_add(1);
-    let mut commit_round = 0u32;
-    let mut parent_b3s = with alloc = alloc { Scratch::new() };
-
-    while commit_pending > 0 {
-        commit_round += 1;
-        if commit_round > max_commit_rounds {
-            return Err(pack_error(0, ErrorKind::BudgetExceeded));
-        }
-        let mut progressed = 0usize;
-        for obj in pending_non_blobs.iter_mut() {
-            if obj.kind != ObjectKind::Commit || obj.closed {
-                continue;
-            }
-            let parsed = parse_commit(obj.oid, &obj.body.0)?;
-            let Some(tree_b3) = store.sha1_to_b3(&parsed.tree) else {
-                return Err(GitError {
-                    file: GitFile::CommitObject(obj.oid),
-                    at: 0,
-                    kind: ErrorKind::ObjectMissing(parsed.tree),
-                });
-            };
-            parent_b3s.clear();
-            let mut parents_ready = true;
-            for p_oid in parsed.parents() {
-                if let Some(pb3) = store.sha1_to_b3(&p_oid) {
-                    with alloc = alloc { parent_b3s.push(pb3); }
-                } else if pending_by_oid.0.contains_key(&p_oid) {
-                    parents_ready = false;
-                    break;
-                } else {
-                    return Err(GitError {
-                        file: GitFile::CommitObject(obj.oid),
-                        at: 0,
-                        kind: ErrorKind::ObjectMissing(p_oid),
-                    });
-                }
-            }
-            if !parents_ready {
-                continue;
-            }
-            let input = B3CommitInput {
-                tree_b3,
-                parent_b3s: &parent_b3s,
-                raw_git_commit: &obj.body.0,
-            };
-            let dual = store.write_commit_planted(&input, alloc, plant)?;
-            if !plant.has(GitEnginePlant::DropCommitExtraHeaders) && dual.sha1 != obj.oid {
-                return Err(GitError {
-                    file: GitFile::CommitObject(obj.oid),
-                    at: 0,
-                    kind: ErrorKind::ChecksumMismatch,
-                });
-            }
-            obj.closed = true;
-            obj.body.0.clear();
-            stats.commits_unpacked += 1;
-            commit_pending -= 1;
-            progressed += 1;
-        }
-        if progressed == 0 {
-            return Err(pack_error(0, ErrorKind::Malformed));
-        }
-    }
-
-    // Pass 2c: Annotated Tags (bounded tag-of-tag closure up to 16 hops).
-    let mut tag_pending = pending_non_blobs
-        .iter()
-        .filter(|o| o.kind == ObjectKind::Tag && !o.closed)
-        .count();
-    let mut tag_round = 0u8;
-    while tag_pending > 0 {
-        tag_round += 1;
-        if tag_round > 16 {
-            return Err(pack_error(0, ErrorKind::RefCycle));
-        }
-        let mut progressed = 0usize;
-        for obj in pending_non_blobs.iter_mut() {
-            if obj.kind != ObjectKind::Tag || obj.closed {
-                continue;
-            }
-            let tag = parse_tag(obj.oid, &obj.body.0)?;
-            let Some(target_b3) = store.sha1_to_b3(&tag.object) else {
-                if pending_by_oid.0.contains_key(&tag.object) {
+    // Iterative postorder visits each object and edge at most twice, even for
+    // newest-first histories. Revisiting an active ancestor is a cycle.
+    with alloc = alloc {
+        let mut stack = Scratch::new();
+        let mut scratch = Scratch::new();
+        let mut tree_buf = Scratch::new();
+        let mut parents = Scratch::new();
+        for root in 0..pending_non_blobs.len() {
+            stack.push((root, false));
+            while let Some((i, expanded)) = stack.pop() {
+                let obj = &mut pending_non_blobs[i];
+                if child_meta.0.contains_key(&obj.oid) {
                     continue;
                 }
-                return Err(GitError {
-                    file: GitFile::TagObject(obj.oid),
-                    at: 0,
-                    kind: ErrorKind::ObjectMissing(tag.object),
+                if !expanded {
+                    if obj.visiting {
+                        return Err(pack_error(0, ErrorKind::RefCycle));
+                    }
+                    obj.visiting = true;
+                    stack.push((i, true));
+                    let mut schedule = |oid: Oid| {
+                        if let Some(&child) = pending_by_oid.0.get(&oid) {
+                            stack.push_in((child, false));
+                        }
+                    };
+                    match obj.kind {
+                        ObjectKind::Tree => {
+                            let mut iter = TreeIter::new(obj.oid, &obj.body.0);
+                            while let Some(e) = iter.next_entry()? {
+                                if e.is_dir() {
+                                    schedule(e.oid);
+                                }
+                            }
+                        }
+                        ObjectKind::Commit => {
+                            let commit = parse_commit(obj.oid, &obj.body.0)?;
+                            schedule(commit.tree);
+                            for parent in commit.parents() {
+                                schedule(parent);
+                            }
+                        }
+                        ObjectKind::Tag => schedule(parse_tag(obj.oid, &obj.body.0)?.object),
+                        ObjectKind::Blob => return Err(pack_error(0, ErrorKind::Malformed)),
+                    }
+                    continue;
+                }
+                let mut files = 0u32;
+                let mut bytes = 0u64;
+                let mut depth = 0u16;
+                let dual = match obj.kind {
+                    ObjectKind::Tree => {
+                        let mut iter = TreeIter::new(obj.oid, &obj.body.0);
+                        let mut build = Scratch::new();
+                        while let Some(e) = iter.next_entry()? {
+                            let (child_b3, subtree_files, subtree_bytes) = if e.mode == 0o160000 {
+                                (gitlink_b3(e.oid), 1, 0)
+                            } else {
+                                let want = if e.is_dir() { ObjectKind::Tree } else { ObjectKind::Blob };
+                                let child = child_meta_for(store, &mut child_meta.0, &mut scratch, e.oid, want)?;
+                                depth = depth.max(child.depth);
+                                (child.b3, child.files, child.bytes)
+                            };
+                            files = files.checked_add(subtree_files)
+                                .ok_or(pack_error(0, ErrorKind::BudgetExceeded))?;
+                            bytes = bytes.checked_add(subtree_bytes)
+                                .ok_or(pack_error(0, ErrorKind::BudgetExceeded))?;
+                            build.push(B3TreeBuildEntry {
+                                mode: e.mode, name: e.name, child_b3, child_sha1: e.oid,
+                                subtree_files, subtree_bytes,
+                            });
+                        }
+                        if depth >= MAX_TREE_DEPTH {
+                            return Err(pack_error(0, ErrorKind::DepthExceeded { most: MAX_TREE_DEPTH }));
+                        }
+                        depth += 1;
+                        let dual = encode_b3_tree_into_planted(&build, &mut tree_buf, plant)?;
+                        if !plant.has(GitEnginePlant::WrongTreeSortOrder) && dual.sha1 != obj.oid {
+                            return Err(GitError {
+                                file: GitFile::TreeObject(obj.oid), at: 0, kind: ErrorKind::ChecksumMismatch,
+                            });
+                        }
+                        store.write_raw_dual(dual, ObjectKind::Tree, &tree_buf)?;
+                        stats.trees_unpacked += 1;
+                        dual
+                    }
+                    ObjectKind::Commit => {
+                        let commit = parse_commit(obj.oid, &obj.body.0)?;
+                        let tree = child_meta_for(store, &mut child_meta.0, &mut scratch, commit.tree, ObjectKind::Tree)?;
+                        parents.clear();
+                        for parent in commit.parents() {
+                            let meta = child_meta_for(store, &mut child_meta.0, &mut scratch, parent, ObjectKind::Commit)?;
+                            parents.push(meta.b3);
+                        }
+                        let input = B3CommitInput {
+                            tree_b3: tree.b3, parent_b3s: &parents, raw_git_commit: &obj.body.0,
+                        };
+                        let dual = store.write_commit_planted(&input, alloc, plant)?;
+                        if !plant.has(GitEnginePlant::DropCommitExtraHeaders) && dual.sha1 != obj.oid {
+                            return Err(GitError {
+                                file: GitFile::CommitObject(obj.oid), at: 0, kind: ErrorKind::ChecksumMismatch,
+                            });
+                        }
+                        stats.commits_unpacked += 1;
+                        dual
+                    }
+                    ObjectKind::Tag => {
+                        let tag = parse_tag(obj.oid, &obj.body.0)?;
+                        let target = child_meta_for(store, &mut child_meta.0, &mut scratch, tag.object, tag.target_kind)?;
+                        if target.kind == ObjectKind::Tag {
+                            depth = target.depth;
+                        }
+                        if depth >= 16 {
+                            return Err(pack_error(0, ErrorKind::RefCycle));
+                        }
+                        depth += 1;
+                        let input = B3TagInput { target_b3: target.b3, raw_git_tag: &obj.body.0 };
+                        let dual = store.write_tag(&input, alloc)?;
+                        if dual.sha1 != obj.oid {
+                            return Err(GitError {
+                                file: GitFile::TagObject(obj.oid), at: 0, kind: ErrorKind::ChecksumMismatch,
+                            });
+                        }
+                        stats.tags_unpacked += 1;
+                        dual
+                    }
+                    ObjectKind::Blob => return Err(pack_error(0, ErrorKind::Malformed)),
+                };
+                child_meta.0.insert(obj.oid, ChildMeta {
+                    b3: dual.b3, kind: obj.kind, files, bytes, depth,
                 });
-            };
-            let dual = store.write_tag(&B3TagInput { target_b3, raw_git_tag: &obj.body.0 }, alloc)?;
-            if dual.sha1 != obj.oid {
-                return Err(GitError {
-                    file: GitFile::TagObject(obj.oid),
-                    at: 0,
-                    kind: ErrorKind::ChecksumMismatch,
-                });
+                obj.body.0.clear();
             }
-            obj.closed = true;
-            obj.body.0.clear();
-            stats.tags_unpacked += 1;
-            tag_pending -= 1;
-            progressed += 1;
-        }
-        if progressed == 0 {
-            return Err(pack_error(0, ErrorKind::Malformed));
         }
     }
-
     Ok(stats)
 }
 
-/// Zero-rehash Git PACK v2 exporter directly from any [`DualObjectStore`].
+/// Git PACK v2 exporter directly from any [`DualObjectStore`].
 ///
 /// Reads raw blob payloads directly, reconstructs Git trees on the fly from `B3TreeView`, and
-/// emits verbatim Git commits/tags using already-stored SHA-1 OIDs.
+/// verifies every reconstructed Git body against the requested SHA-1 OID.
 pub fn export_pack_from_dual_store<'a, S: DualObjectStore<'a> + ?Sized>(
     store: &S,
     oids: &[Oid],

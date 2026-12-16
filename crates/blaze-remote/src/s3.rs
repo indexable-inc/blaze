@@ -46,7 +46,7 @@ fn encode_into(out: &mut String<Alloc<'_>>, text: &str, path: bool) {
             out.push(b as char);
         } else {
             // Writing into a `String` does not fail.
-            let _ = write!(out, "%{b:02X}");
+            write!(out, "%{b:02X}").expect("writing to a string");
         }
     }
 }
@@ -115,7 +115,7 @@ pub fn sign<'a>(
         if i > 0 {
             canonical_query.push('&');
         }
-        let _ = write!(canonical_query, "{k}={v}");
+        write!(canonical_query, "{k}={v}").expect("writing to a string");
     }
     let mut headers: Vec<(String<Alloc<'a>>, String<Alloc<'a>>), Alloc<'a>> = Vec::with_capacity_in(4 + extra.len(), alloc);
     headers.push((String::from_str_in("host", alloc), String::from_str_in(host, alloc)));
@@ -130,7 +130,7 @@ pub fn sign<'a>(
     let mut canonical_headers = String::new_in(alloc);
     let mut signed_headers = String::new_in(alloc);
     for (i, (k, v)) in headers.iter().enumerate() {
-        let _ = writeln!(canonical_headers, "{k}:{v}");
+        writeln!(canonical_headers, "{k}:{v}").expect("writing to a string");
         if i > 0 {
             signed_headers.push(';');
         }
@@ -160,13 +160,97 @@ pub fn public<'a>(public_url: &str, name: &str, alloc: Alloc<'a>) -> String<Allo
     out
 }
 
+/// Skip whole comments, including any apparent tags. S3 may also send whitespace
+/// before its decision.
+fn skip_comments(mut text: &str) -> Option<&str> {
+    while let Some(comment) = text.trim_start().strip_prefix("<!--") {
+        let (_, end) = comment.split_once("--")?;
+        text = end.strip_prefix('>')?;
+    }
+    Some(text.trim_start())
+}
+
+/// Multipart results are flat. Consume each scalar and its matching end tag
+/// before looking for another field, and require the entire document to close.
+fn result_field<'a>(xml: &'a [u8], root: &str, field: &str) -> Option<&'a str> {
+    let mut text = core::str::from_utf8(xml).ok()?.trim_start();
+    if let Some(declaration) = text.strip_prefix("<?xml ") {
+        let (attributes, rest) = declaration.split_once("?>")?;
+        if attributes.contains('<') {
+            return None;
+        }
+        text = rest;
+    }
+    text = skip_comments(text)?.strip_prefix('<')?.strip_prefix(root)?;
+    // Consume quoted root attributes (normally xmlns) without treating a
+    // quoted '>' as the end of the opening tag.
+    while text.starts_with(char::is_whitespace) {
+        text = text.trim_start();
+        if text.starts_with('>') {
+            break;
+        }
+        let (name, rest) = text.split_once('=')?;
+        let name = name.trim_end();
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b":_-.".contains(&b)) {
+            return None;
+        }
+        let rest = rest.trim_start();
+        let quote = rest.chars().next()?;
+        if quote != '"' && quote != '\'' {
+            return None;
+        }
+        let (value, tail) = rest.strip_prefix(quote)?.split_once(quote)?;
+        if value.contains('<') {
+            return None;
+        }
+        text = tail;
+    }
+    text = text.strip_prefix('>')?;
+    let mut found = None;
+    loop {
+        text = skip_comments(text)?;
+        if let Some(end) = text.strip_prefix("</") {
+            let tail = end.strip_prefix(root)?.strip_prefix('>')?;
+            return if skip_comments(tail)?.is_empty() { found } else { None };
+        }
+        if let Some(data) = text.strip_prefix("<![CDATA[") {
+            text = data.split_once("]]>")?.1;
+        } else {
+            let (tag, rest) = text.strip_prefix('<')?.split_once('>')?;
+            let name = tag.strip_suffix('/').unwrap_or(tag).trim_end();
+            if !name.starts_with(|c: char| c.is_ascii_alphabetic())
+                || name == "Error"
+                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return None;
+            }
+            if tag.ends_with('/') {
+                if name == field {
+                    return None;
+                }
+                text = rest;
+            } else {
+                let (value, end) = rest.split_once('<')?;
+                text = end.strip_prefix('/')?.strip_prefix(name)?.strip_prefix('>')?;
+                if value.contains("]]>") {
+                    return None;
+                }
+                if name == field {
+                    if found.is_some() || value.trim().is_empty() {
+                        return None;
+                    }
+                    found = Some(value);
+                }
+            }
+        }
+    }
+}
+
 /// The upload id in an `InitiateMultipartUploadResult`.
 pub fn upload_id<'a>(xml: &[u8], alloc: Alloc<'a>) -> Option<String<Alloc<'a>>> {
-    let text = core::str::from_utf8(xml).ok()?;
-    let start = text.find("<UploadId>")? + "<UploadId>".len();
-    let end = start + text[start..].find("</UploadId>")?;
-    let id = &text[start..end];
-    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_graphic() && b != b'<' && b != b'&')).then(|| String::from_str_in(id, alloc))
+    let id = result_field(xml, "InitiateMultipartUploadResult", "UploadId")?;
+    id.bytes().all(|b| b.is_ascii_graphic() && b != b'&')
+        .then(|| String::from_str_in(id, alloc))
 }
 
 /// `text` with `&` and `<` escaped as XML wants, appended to `out`.
@@ -184,7 +268,7 @@ fn escape_into(out: &mut String<Alloc<'_>>, text: &str) {
 pub fn complete_body<'a>(parts: &[(u32, String<Alloc<'_>>)], alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
     let mut out = String::from_str_in("<CompleteMultipartUpload>", alloc);
     for (n, etag) in parts {
-        let _ = write!(out, "<Part><PartNumber>{n}</PartNumber><ETag>");
+        write!(out, "<Part><PartNumber>{n}</PartNumber><ETag>").expect("writing to a string");
         escape_into(&mut out, etag);
         out.push_str("</ETag></Part>");
     }
@@ -194,5 +278,5 @@ pub fn complete_body<'a>(parts: &[(u32, String<Alloc<'_>>)], alloc: Alloc<'a>) -
 
 /// Whether a 200 answer's body is an S3 error (CompleteMultipartUpload can answer one).
 pub fn is_error(xml: &[u8]) -> bool {
-    core::str::from_utf8(xml).is_ok_and(|text| text.contains("<Error>"))
+    result_field(xml, "CompleteMultipartUploadResult", "ETag").is_none()
 }

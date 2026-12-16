@@ -23,7 +23,7 @@
 //!
 //! Everything is made in the caller's allocator (`alloc`; the store in its own, `store`), the
 //! environment is the caller's [`Env`] and the time its `now_s`. `std` is named by path for
-//! what forces it: `std::path::Path` (a root, a file named), the key list's `std::fs::write`
+//! what forces it: `std::path::Path` (a root, a file named), the key list's atomic rename
 //! and its `std::io::Error`, blaze-cas's settings (a `std` string error) and its segment ids (a
 //! `std` vector), and, in [`main`] alone (the binary's edge), the monotonic clock
 //! `std::time::Instant` the HTTP driver's deadlines read.
@@ -612,17 +612,81 @@ impl<'a> FromValue<Alloc<'a>> for KeyInput<'a> {
     }
 }
 
+const STAGING_ATTEMPTS: usize = 64;
+
+/// Publish a complete, synced file. On Unix, also persist the directory entry.
+fn publish_keys(path: &Path, bytes: &[u8], first: usize, alloc: Alloc<'_>) -> std::io::Result<()> {
+    use std::{fs, io::Write};
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    #[cfg(unix)]
+    let directory = fs::File::open(dir)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let destination = path.file_name().and_then(|name| name.to_str());
+    for attempt in 0..STAGING_ATTEMPTS {
+        let nonce = first.wrapping_add(attempt);
+        let leaf = format_in!(alloc, ".blaze-keys-{}-{nonce}.tmp", std::process::id());
+        if destination.is_some_and(|name| name.trim_end_matches([' ', '.']).eq_ignore_ascii_case(leaf.as_str())) {
+            continue;
+        }
+        let staging = crate::settings::joined(dir, &leaf, alloc);
+        let temp = crate::settings::as_path(&staging);
+        let mut file = match options.open(temp) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(error) = written.and_then(|()| fs::rename(temp, path)) {
+            fs::remove_file(temp)?;
+            return Err(error);
+        }
+        #[cfg(unix)]
+        directory.sync_all()?;
+        return Ok(());
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
+#[cfg(test)]
+#[test]
+fn publish_keys_skips_stale_files_and_the_destination() {
+    use std::fs;
+    let alloc = blaze_own::testing::heap().alloc();
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format_in!(alloc, "blaze-remote-keys-{pid}").as_str());
+    fs::create_dir(&dir).unwrap();
+    let stale = dir.join(format_in!(alloc, ".blaze-keys-{pid}-0.tmp").as_str());
+    let path = dir.join(format_in!(alloc, ".blaze-keys-{pid}-1.tmp").as_str());
+    fs::write(&stale, b"stale").unwrap();
+    publish_keys(&path, b"signed", 0, alloc).unwrap();
+    assert_eq!(fs::read(&stale).unwrap().as_slice(), b"stale");
+    assert_eq!(fs::read(&path).unwrap().as_slice(), b"signed");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 fn keys_sign<'a>(env: Env<'_>, json: &str, alloc: Alloc<'a>) -> Result<String<Alloc<'a>>, CmdError<'a>> {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
     let input: SignInput<'a> = read_json(json.as_bytes(), alloc).map_err(CmdError::SignInput)?;
     let Some(anchor) = anchor_seed(env)? else {
         return Err(not_configured("the anchor seed (BLAZE_CACHE_ANCHOR_SEED)", alloc));
     };
     let namespace = name::namespace_named(&input.namespace)?;
     let mut keys = Vec::with_capacity_in(input.keys.len(), alloc);
+    let mut unique = blaze_own::BTreeSet::new_in(alloc);
     for it in input.keys.iter() {
         let Some(key) = PublicKey::from_hex(&it.key) else {
             return Err(CmdError::NotAKey { text: it.key.clone() });
         };
+        if !unique.insert(key) {
+            return Err(CmdError::KeyList { namespace: input.namespace.clone(), why: Why::Malformed("duplicate builder key") });
+        }
         let mut roles = Roles(0);
         for role in it.roles.iter() {
             let one = match role.as_str() {
@@ -640,7 +704,8 @@ fn keys_sign<'a>(env: Env<'_>, json: &str, alloc: Alloc<'a>) -> Result<String<Al
     let keys = Bounded::new(keys).map_err(|why| CmdError::KeyList { namespace: input.namespace.clone(), why })?;
     let list = KeyList { namespace, serial: input.serial, issued: input.issued, keys };
     let bytes = list.encode(&anchor, alloc);
-    std::fs::write(Path::new(input.out.as_str()), &*bytes).map_err(|why| CmdError::Write { path: input.out.clone(), why })?;
+    let first = NEXT.fetch_add(STAGING_ATTEMPTS, Ordering::Relaxed);
+    publish_keys(Path::new(input.out.as_str()), &bytes, first, alloc).map_err(|why| CmdError::Write { path: input.out.clone(), why })?;
     Ok(format_in!(
         alloc,
         "key list serial {} of namespace {} ({} keys, {} bytes) signed by anchor {}, written to {}\n",
@@ -720,11 +785,23 @@ pub fn doctor<'a>(root: &'a Path, env: Env<'_>, now_s: u64, alloc: Alloc<'a>) ->
             return rows;
         }
     };
-    let ledger = Ledger::new(alloc);
-    let decoded = settings.namespaces.iter().find_map(|ns| KeyList::decode(path, &bytes, ns.namespace, &ns.anchors, alloc, &ledger).ok().map(|list| (ns, list)));
-    let Some((ns, list)) = decoded else {
-        rows.push(row("cache key list", Verdict::Fault, format_in!(alloc, "{path}: not signed by an anchor of any namespace set"), Some("sign it again with `blaze cache keys sign`")));
+    // The untrusted header only selects the configured anchors. Decode authenticates it.
+    if bytes.len() < 16 {
+        rows.push(row("cache key list", Verdict::Fault, format_in!(alloc, "{path}: truncated key list namespace ({} bytes)", bytes.len()), None));
         return rows;
+    }
+    let namespace = Namespace(crate::wire::u64_at(&bytes, 8));
+    let Some(ns) = settings.namespace(namespace) else {
+        rows.push(row("cache key list", Verdict::Fault, format_in!(alloc, "{path}: no settings for namespace {}", Space(namespace)), Some("configure the namespace and its anchors")));
+        return rows;
+    };
+    let ledger = Ledger::new(alloc);
+    let list = match KeyList::decode(path, &bytes, ns.namespace, &ns.anchors, alloc, &ledger) {
+        Ok(list) => list,
+        Err(why) => {
+            rows.push(row("cache key list", Verdict::Fault, format_in!(alloc, "{why}"), Some("check the configured anchors and signed key list")));
+            return rows;
+        }
     };
     let me = signer.public();
     let Some(entry) = list.keys.iter().find(|it| it.key == me) else {
@@ -737,10 +814,10 @@ pub fn doctor<'a>(root: &'a Path, env: Env<'_>, now_s: u64, alloc: Alloc<'a>) ->
         (Verdict::Fault, format_in!(alloc, "key {me} expired at {} (unix s); it is {now_s}", entry.until))
     } else if now_s < entry.from {
         (Verdict::Fault, format_in!(alloc, "key {me} is valid only from {} (unix s)", entry.from))
-    } else if entry.until - now_s < EXPIRES_SOON_S {
-        (Verdict::Warn, format_in!(alloc, "key {me} expires in {} days", (entry.until - now_s) / 86_400))
     } else if !entry.roles.has(Roles::BUILD) || !entry.roles.has(Roles::ROOT) {
         (Verdict::Fault, format_in!(alloc, "key {me} lacks the build or root role, both of which a push needs"))
+    } else if entry.until - now_s < EXPIRES_SOON_S {
+        (Verdict::Warn, format_in!(alloc, "key {me} expires in {} days", (entry.until - now_s) / 86_400))
     } else {
         (Verdict::Ok, format_in!(alloc, "key {me}: valid until {} (unix s), serial {} of namespace {}", entry.until, list.serial, ns.name))
     };

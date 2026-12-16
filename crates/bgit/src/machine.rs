@@ -296,6 +296,19 @@ impl<'io, 'a, P: Planted<RefUpdatePlant>> Machine<()> for AtomicRefUpdateMachine
         let Self { dir, bytes, state, plant } = self;
         match state {
             State::Init { lock_path, ref_path, oid_buf } => {
+                // OpenWrite truncates its target. It must never open the live ref.
+                if lock_path == ref_path {
+                    oid_buf.release();
+                    return Turn::Fail(RefUpdateError::UnexpectedState("ref and lock paths coincide"));
+                }
+                let line = oid_buf.as_slice();
+                if line.len() != 41 || line[40] != b'\n'
+                    || !line[..40].iter().all(u8::is_ascii_hexdigit)
+                    || line[..40].iter().all(|&byte| byte == b'0')
+                {
+                    oid_buf.release();
+                    return Turn::Fail(RefUpdateError::UnexpectedState("invalid Git ref OID line"));
+                }
                 let req = dir.lock(LockOpts {
                     path: lock_path.share(),
                     mode: LockMode::Exclusive,
@@ -817,7 +830,13 @@ pub fn atomic_ref_update_graph() -> MachineGraph<'static> {
         },
     ];
 
-    static EDGES: [GraphEdge; 34] = [
+    static EDGES: [GraphEdge; 35] = [
+        GraphEdge {
+            from: INIT,
+            kind: EdgeKind::Fail,
+            handle_op: HandleOp::None,
+            label: "invalid_ref_update",
+        },
         GraphEdge {
             from: INIT,
             kind: EdgeKind::Ask { to: LOCKING },
@@ -1048,6 +1067,36 @@ mod tests {
     };
 
     const OID_LINE: &[u8] = b"0123456789abcdef0123456789abcdef01234567\n";
+
+    #[test]
+    fn invalid_updates_fail_before_opening_the_lock_or_ref() {
+        let h = heap();
+        let alloc = h.alloc();
+        let lock = FileName::new(".git/refs/heads/main.lock").unwrap();
+        let target = FileName::new(".git/refs/heads/main").unwrap();
+        for (path, line) in [
+            (&target, OID_LINE),
+            (&lock, &OID_LINE[..40]),
+            (&lock, b"0123456789abcdef0123456789abcdef0123456g\n".as_slice()),
+            (&lock, b"0000000000000000000000000000000000000000\n".as_slice()),
+        ] {
+            let mut sim = Sim::new(42, Faults::default());
+            with_brand(|brand| {
+                let mut handler = SimHandler::new(&mut sim, TaskId(1), brand, alloc);
+                let machine = AtomicRefUpdateMachine::new(RefUpdateOpts {
+                    dir: handler.root(),
+                    lock_path: (*path).clone(),
+                    ref_path: target.clone(),
+                    oid_buf: DmaBuf::from_slice_in(line, alloc),
+                });
+                let res = drive(&mut handler, &mut (), machine, DriveOpts { max_steps: 16 });
+                assert!(matches!(res, Err(DriveError::Machine(RefUpdateError::UnexpectedState(_)))));
+                assert_eq!(handler.finish_task(ExitKind::Normal), Ok(0));
+            });
+            assert!(!sim.exists(&lock));
+            assert!(!sim.exists(&target));
+        }
+    }
 
     #[test]
     fn atomic_ref_update_graph_verifies_two_linear_handles_and_emits_lean() {

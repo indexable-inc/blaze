@@ -9,7 +9,7 @@ use blaze_cas::plain::{Entry, Namespace, check_segment};
 use blaze_hex::Hex;
 use blaze_ids::ContentId;
 use blaze_keyed::store::{ENTRY, StoreError};
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, BTreeMap, BTreeSet, Vec};
 
 use super::form::{self, Head, Object, PAGE_ENTRIES_MOST, REMOTE_ENTRY, Row};
 use crate::pack::{PackEncodeError, PackRecord, PackSegment, encode_pack_index};
@@ -82,8 +82,12 @@ pub fn publish_bound<'a>(
     page_entries: u32,
     alloc: Alloc<'a>,
 ) -> Result<Vec<Sealed<'a>, Alloc<'a>>, PublishError> {
-    assert!((1..=PAGE_ENTRIES_MOST).contains(&page_entries), "entries a page is 1..={PAGE_ENTRIES_MOST}");
+    if namespace == Namespace::LOCAL || !(1..=PAGE_ENTRIES_MOST).contains(&page_entries) {
+        return Err(PublishError::Segment(StoreError::Other { what: "invalid remote namespace or index page size" }));
+    }
     let mut out: Vec<Sealed<'a>, Alloc<'a>> = Vec::new_in(alloc);
+    let mut summaries = BTreeMap::new_in(alloc);
+    let mut prefix_len = (form::HEAD_LEN + form::MANIFEST_HEADER) as u64;
     let mut rows: Vec<Row, Alloc<'_>> = Vec::new_in(alloc);
     let mut wire_encoder = wire_segment::WireSegmentEncoder::new_in(alloc);
     for &bytes in segments {
@@ -91,10 +95,21 @@ pub fn publish_bound<'a>(
         if described.namespace != namespace {
             return Err(PublishError::Namespace { segment: described.digest, found: described.namespace, wanted: namespace });
         }
-        if rows.iter().any(|row| row.segment == described.digest) {
+        if summaries.contains_key(&described.digest) {
             continue;
         }
+        if rows.len() >= form::ROWS_MOST as usize {
+            return Err(PublishError::TooMany { segments: rows.len() as u64 + 1 });
+        }
+        let pages = described.count.div_ceil(page_entries);
+        if described.count > form::COUNT_MOST || form::SUMMARY_HEADER as u64 + u64::from(pages) * form::FENCE as u64 > form::SUMMARY_MOST {
+            return Err(PublishError::Entry { segment: described.digest, index: described.count, what: "too many records or index pages for a summary" });
+        }
         let count = described.count as usize;
+        if count > isize::MAX as usize / REMOTE_ENTRY {
+            return Err(PublishError::Entry { segment: described.digest, index: described.count, what: "index too large for this platform" });
+        }
+        let mut remaining = described.index_at - blaze_keyed::store::HEADER as u64;
         let run = &bytes[described.index_at as usize..described.index_at as usize + count * ENTRY];
         let mut index: Vec<u8, Alloc<'_>> = Vec::with_capacity_in(count * REMOTE_ENTRY, alloc);
         let mut keys: Vec<ContentId, Alloc<'_>> = Vec::with_capacity_in(count, alloc);
@@ -102,11 +117,13 @@ pub fn publish_bound<'a>(
             let raw = &run[i * ENTRY..(i + 1) * ENTRY];
             let entry = Entry::decode(raw).map_err(|what| PublishError::Entry { segment: described.digest, index: i as u32, what })?;
             let payload = &bytes[entry.at as usize..entry.at as usize + entry.len as usize];
+            remaining = remaining.checked_sub(u64::from(entry.len)).ok_or(PublishError::Entry {
+                segment: described.digest, index: i as u32, what: "records exceed the segment payload area",
+            })?;
             index.extend_from_slice(raw);
             index.extend_from_slice(&crate::segment::value_digest(entry.tag, payload).0);
             keys.push(entry.key);
         }
-        let pages = (count as u32).div_ceil(page_entries);
         let mut digests: Vec<ContentId, Alloc<'_>> = Vec::with_capacity_in(pages as usize, alloc);
         for page in 0..pages as usize {
             let from = page * page_entries as usize * REMOTE_ENTRY;
@@ -115,6 +132,13 @@ pub fn publish_bound<'a>(
         }
         let mut summary = Vec::new_in(alloc);
         form::encode_summary(described.digest, &keys, page_entries, &digests, &mut summary);
+        if summary.len() as u64 > form::SUMMARY_MOST {
+            return Err(PublishError::Entry { segment: described.digest, index: described.count, what: "summary exceeds the reader limit" });
+        }
+        prefix_len += form::ROW as u64 + summary.len() as u64;
+        if prefix_len > form::PREFIX_MOST {
+            return Err(PublishError::PrefixTooLarge { len: prefix_len });
+        }
         let mut wire = Vec::new_in(alloc);
         wire_encoder.encode(bytes, &mut wire).map_err(|error| PublishError::Wire { segment: described.digest, error })?;
         rows.push(Row {
@@ -133,10 +157,8 @@ pub fn publish_bound<'a>(
         out.push(Sealed { object: Object::Segment(described.digest), bytes: whole });
         out.push(Sealed { object: Object::SegmentWire(described.digest), bytes: wire });
         out.push(Sealed { object: Object::Index(described.digest), bytes: index });
+        summaries.insert(described.digest, out.len());
         out.push(Sealed { object: Object::Summary(described.digest), bytes: summary });
-    }
-    if rows.len() > form::ROWS_MOST as usize {
-        return Err(PublishError::TooMany { segments: rows.len() as u64 });
     }
     rows.sort_unstable_by_key(|row| row.segment);
     let mut manifest = Vec::new_in(alloc);
@@ -154,15 +176,12 @@ pub fn publish_bound<'a>(
     });
     // The prefix (published.md): the head, the manifest, then each row's summary in row order,
     // the same bytes as the three objects, so each part is checked as they are.
-    let mut prefix = Vec::new_in(alloc);
+    let mut prefix = Vec::with_capacity_in(prefix_len as usize, alloc);
     prefix.extend_from_slice(&head);
     prefix.extend_from_slice(&manifest);
     for row in rows.iter() {
-        let summary = out.iter().find(|sealed| sealed.object == Object::Summary(row.segment)).expect("each row's summary was sealed above");
+        let summary = &out[summaries[&row.segment]];
         prefix.extend_from_slice(&summary.bytes);
-    }
-    if prefix.len() as u64 > form::PREFIX_MOST {
-        return Err(PublishError::PrefixTooLarge { len: prefix.len() as u64 });
     }
     out.push(Sealed { object: Object::Manifest(digest), bytes: manifest });
     let mut bytes = Vec::with_capacity_in(head.len(), alloc);
@@ -182,6 +201,18 @@ pub fn seal_pack_index<'a>(
 ) -> Result<Sealed<'a>, PublishError> {
     let mut pack_segs: Vec<PackSegment, Alloc<'_>> = Vec::new_in(alloc);
     let mut pack_recs: Vec<PackRecord, Alloc<'_>> = Vec::new_in(alloc);
+    let mut seen = BTreeSet::new_in(alloc);
+    let mut wires = BTreeMap::new_in(alloc);
+    if namespace == Namespace::LOCAL {
+        return Err(PublishError::Segment(StoreError::Other { what: "a local namespace has no remote pack" }));
+    }
+    for sealed in sealed_objects {
+        if let Object::SegmentWire(segment) = sealed.object {
+            if wires.insert(segment, sealed.bytes.as_slice()).is_some() {
+                return Err(PublishError::Entry { segment, index: 0, what: "duplicate wire segment" });
+            }
+        }
+    }
     for sealed in sealed_objects {
         let Object::Segment(seg_digest) = sealed.object else { continue };
         let bytes = sealed.bytes.as_slice();
@@ -193,13 +224,27 @@ pub fn seal_pack_index<'a>(
                 wanted: namespace,
             });
         }
-        if pack_segs.iter().any(|s| s.segment == described.digest) {
+        if seg_digest != described.digest {
+            return Err(PublishError::Entry { segment: seg_digest, index: 0, what: "segment name differs from its digest" });
+        }
+        if !seen.insert(seg_digest) {
             continue;
         }
-        let wire_len = sealed_objects
-            .iter()
-            .find(|s| s.object == Object::SegmentWire(seg_digest))
-            .map_or(0u64, |s| s.bytes.len() as u64);
+        if pack_segs.len() >= form::PACK_SEGMENTS_MOST as usize {
+            return Err(PublishError::TooMany { segments: pack_segs.len() as u64 + 1 });
+        }
+        let size = crate::pack::PACK_HEADER as u64 + (pack_segs.len() as u64 + 1) * crate::pack::PACK_SEG_ROW as u64
+            + (pack_recs.len() as u64 + u64::from(described.count)) * crate::pack::PACK_REC_ROW as u64;
+        if size > form::PACK_INDEX_MOST {
+            return Err(PublishError::Pack(PackEncodeError::TooLarge { len: size, most: form::PACK_INDEX_MOST }));
+        }
+        let wire = *wires.get(&seg_digest).ok_or(PublishError::Entry { segment: seg_digest, index: 0, what: "missing wire segment" })?;
+        let verified = wire_segment::decode_wire_segment_verified(wire, bytes.len() as u64, alloc)
+            .map_err(|error| PublishError::Wire { segment: seg_digest, error })?;
+        if verified.described() != described {
+            return Err(PublishError::Entry { segment: seg_digest, index: 0, what: "wire segment differs from its plain segment" });
+        }
+        let wire_len = wire.len() as u64;
         let seg_idx = u16::try_from(pack_segs.len()).map_err(|_| PublishError::TooMany {
             segments: pack_segs.len() as u64,
         })?;

@@ -1,6 +1,8 @@
 //! A commit's files: its tree walked from an [`Index`](crate::Index), each file handed out with its path,
 //! mode and the blob to read. A name that could leave the checkout or mean something to git (`..`, `.`, `.git`
-//! in any case, a `/` or `\`, not UTF-8) is refused naming its path. A submodule (mode `0o160000`,
+//! in any case, a slash or backslash) is refused naming its path. Sibling names are compared
+//! using per-character Unicode lowercase without normalization. Paths retain their original UTF-8.
+//! A submodule (mode `0o160000`,
 //! a gitlink) is handed out as [`Mode::Submodule`] carrying its pinned commit [`Oid`] with
 //! `object: None`, since its commit lives in another repository rather than this pack.
 
@@ -20,7 +22,8 @@ use crate::{
 /// a real repository is walked under (D165).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Limits {
-    /// The most files (not directories) handed out.
+    /// The most files handed out. Also budgets up to most_depth directory visits per file slot
+    /// (at least one slot), including directories that contain no files.
     pub most_files: u32,
     /// The most bytes of one path.
     pub most_path: u16,
@@ -68,7 +71,7 @@ pub enum TreeWhy {
     Commit,
     /// A tree entry is cut short or has no `mode name\0id` shape.
     Entry,
-    /// A name that is empty, `.`, `..`, `.git`, holds `/` or `\`, or is not UTF-8.
+    /// An unsafe, nonportable or colliding path component.
     Name,
     Mode { mode: u32 },
     PathOver { most: u16 },
@@ -99,6 +102,19 @@ impl TreeError {
         TreeError { path: copy, len: len as u8, why }
     }
 
+    fn child(parent: &[u8], name: &[u8], why: TreeWhy) -> TreeError {
+        let mut error = TreeError::new(parent, why);
+        let mut len = usize::from(error.len);
+        if len > 0 && len < error.path.len() {
+            error.path[len] = b'/';
+            len += 1;
+        }
+        let take = name.len().min(error.path.len() - len);
+        error.path[len..len + take].copy_from_slice(&name[..take]);
+        error.len = (len + take) as u8;
+        error
+    }
+
     /// The path's bytes, as far as kept.
     pub fn path(&self) -> &[u8] {
         &self.path[..usize::from(self.len)]
@@ -120,7 +136,7 @@ impl fmt::Display for TreeError {
             TreeWhy::NotKind { oid, want } => write!(f, "object {oid} is no {}", want.name()),
             TreeWhy::Commit => f.write_str("the commit has no tree"),
             TreeWhy::Entry => f.write_str("a tree entry with no `mode name\\0id` shape"),
-            TreeWhy::Name => f.write_str("a name that is empty, `.`, `..` or `.git`, holds a slash, or is not UTF-8"),
+            TreeWhy::Name => f.write_str("an unsafe, nonportable or colliding path component"),
             TreeWhy::Mode { mode } => write!(f, "mode {mode:o}, no file, link, submodule or directory"),
             TreeWhy::PathOver { most } => write!(f, "a path longer than the most allowed, {most} bytes"),
             TreeWhy::FilesOver { most } => write!(f, "more files than the most allowed, {most}"),
@@ -147,7 +163,7 @@ struct Open<B: Allocator> {
 }
 
 /// Walks `commit`'s tree using `read_object` (which reads `Kind::Commit` and `Kind::Tree` objects
-/// by their verified [`Oid`]) and invokes `visit(path, mode, oid)` for every file entry in
+/// by [`Oid`], verified again here before parsing) and invokes `visit(path, mode, oid)` for every file entry in
 /// deterministic git tree order. Shares the exact entry parsing, path validation, and limits
 /// enforcement with [`files`].
 pub fn walk_with<B: Allocator + Copy>(
@@ -157,64 +173,17 @@ pub fn walk_with<B: Allocator + Copy>(
     mut read_object: impl FnMut(Oid, Kind, &[u8], &mut Vec<u8, B>) -> Result<(), TreeError>,
     mut visit: impl FnMut(&str, Mode, Oid) -> Result<(), TreeError>,
 ) -> Result<(), TreeError> {
-    let at_root = |why| TreeError::new(b"", why);
-    let mut body = Vec::new_in(alloc);
-    read_object(commit, Kind::Commit, b"", &mut body)?;
-    let hex = body.strip_prefix(b"tree ").and_then(|rest| rest.get(..40)).ok_or(at_root(TreeWhy::Commit))?;
-    let root = Oid::parse_hex(hex).ok_or(at_root(TreeWhy::Commit))?;
-    drop(body);
-    let mut path: Vec<u8, B> = Vec::new_in(alloc);
-    let mut stack: Vec<Open<B>, B> = Vec::new_in(alloc);
-    let mut tree = Vec::new_in(alloc);
-    read_object(root, Kind::Tree, b"", &mut tree)?;
-    stack.try_push(Open { tree, pos: 0, path_len: 0 }).map_err(|r| at_root(TreeWhy::Alloc(r.why)))?;
-    let mut count = 0u32;
-    while let Some(top) = stack.last_mut() {
-        if top.pos == top.tree.len() {
-            stack.pop();
-            continue;
-        }
-        let base = top.path_len;
-        path.truncate(base);
-        let slice = top.tree.get(top.pos..).unwrap_or(&[]);
-        let (mode, name, oid, next) = entry(slice).ok_or(TreeError::new(&path, TreeWhy::Entry))?;
-        top.pos += next;
-        if base > 0 {
-            path.try_push(b'/').map_err(|r| TreeError::new(&[], TreeWhy::Alloc(r.why)))?;
-        }
-        path.try_extend_from_slice(name).map_err(|e| TreeError::new(&[], TreeWhy::Alloc(e)))?;
-        let refuse = |why| TreeError::new(&path, why);
-        if !good_name(name, blaze_own::planted::NoPlant) {
-            return Err(refuse(TreeWhy::Name));
-        }
-        if path.len() > usize::from(limits.most_path) {
-            return Err(refuse(TreeWhy::PathOver { most: limits.most_path }));
-        }
-        let mode = match mode {
-            0o040000 => {
-                if stack.len() > usize::from(limits.most_depth) {
-                    return Err(refuse(TreeWhy::DepthOver { most: limits.most_depth }));
-                }
-                let mut tree = Vec::new_in(alloc);
-                read_object(oid, Kind::Tree, &path, &mut tree)?;
-                let len = path.len();
-                stack.try_push(Open { tree, pos: 0, path_len: len }).map_err(|r| refuse(TreeWhy::Alloc(r.why)))?;
-                continue;
+    walk(
+        &mut (), commit, limits, alloc, blaze_own::planted::NoPlant,
+        |_, oid, kind, path, out| {
+            read_object(oid, kind, path, out)?;
+            if crate::oid_of(kind, out) != oid {
+                return Err(TreeError::new(path, TreeWhy::Read(PackWhy::Id { want: oid })));
             }
-            0o100644 | 0o100664 => Mode::File,
-            0o100755 => Mode::Exec,
-            0o120000 => Mode::Symlink,
-            0o160000 => Mode::Submodule,
-            mode => return Err(refuse(TreeWhy::Mode { mode })),
-        };
-        count += 1;
-        if count > limits.most_files {
-            return Err(refuse(TreeWhy::FilesOver { most: limits.most_files }));
-        }
-        let text = core::str::from_utf8(&path).map_err(|_| refuse(TreeWhy::Name))?;
-        visit(text, mode, oid)?;
-    }
-    Ok(())
+            Ok(())
+        },
+        |_, path, mode, oid| visit(path, mode, oid),
+    )
 }
 
 /// Every file of `commit`'s tree, handed to `visit` in tree order: its path, mode and the
@@ -228,18 +197,82 @@ pub fn files<A: Allocator + Clone, B: Allocator + Clone, P: Planted<GitFetchPlan
     alloc: B,
     mut visit: impl FnMut(File<'_>),
 ) -> Result<(), TreeError> {
+    let plant = index.plant();
+    walk(index, commit, limits, alloc, plant, object::<A, B, P>, |index, path, mode, oid| {
+        let object = match mode {
+            Mode::Submodule => None,
+            Mode::File | Mode::Exec | Mode::Symlink => Some(find(index, oid, Kind::Blob, path.as_bytes())?),
+        };
+        visit(File { path, mode, oid, object });
+        Ok(())
+    })
+}
+
+fn walk<S, B: Allocator + Clone>(
+    source: &mut S,
+    commit: Oid,
+    limits: Limits,
+    alloc: B,
+    plant: impl Planted<GitFetchPlant>,
+    mut read: impl FnMut(&mut S, Oid, Kind, &[u8], &mut Vec<u8, B>) -> Result<(), TreeError>,
+    mut visit: impl FnMut(&mut S, &str, Mode, Oid) -> Result<(), TreeError>,
+) -> Result<(), TreeError> {
     let at_root = |why| TreeError::new(b"", why);
     let mut body = Vec::new_in(alloc.clone());
-    object(index, commit, Kind::Commit, b"", &mut body)?;
-    let hex = body.strip_prefix(b"tree ").and_then(|rest| rest.get(..40)).ok_or(at_root(TreeWhy::Commit))?;
-    let root = Oid::parse_hex(hex).ok_or(at_root(TreeWhy::Commit))?;
+    read(source, commit, Kind::Commit, b"", &mut body)?;
+    let root = body
+        .strip_prefix(b"tree ")
+        .and_then(|rest| rest.get(..41))
+        .and_then(|line| line.strip_suffix(b"\n"))
+        .and_then(Oid::parse_hex)
+        .ok_or(at_root(TreeWhy::Commit))?;
     drop(body);
     let mut path: Vec<u8, B> = Vec::new_in(alloc.clone());
     let mut stack: Vec<Open<B>, B> = Vec::new_in(alloc.clone());
-    let mut tree = Vec::new_in(alloc.clone());
-    object(index, root, Kind::Tree, b"", &mut tree)?;
-    stack.try_push(Open { tree, pos: 0, path_len: 0 }).map_err(|r| at_root(TreeWhy::Alloc(r.why)))?;
-    let mut count = 0u32;
+    // Each file can consume at most most_depth ancestors. Charge even empty
+    // directories, so repeated references to empty subtrees cannot escape the budget.
+    let mut dirs_left = u64::from(limits.most_files.max(1)) * u64::from(limits.most_depth);
+    let mut files_left = limits.most_files;
+    let mut open = |source: &mut S, oid: Oid, path: &[u8], depth: usize| -> Result<Open<B>, TreeError> {
+        let mut tree = Vec::new_in(alloc.clone());
+        read(source, oid, Kind::Tree, path, &mut tree)?;
+        let mut remaining = tree.as_slice();
+        let mut names = Vec::new_in(alloc.clone());
+        while !remaining.is_empty() {
+            let (mode, bytes, _, next) = entry(remaining).ok_or_else(|| TreeError::new(path, TreeWhy::Entry))?;
+            remaining = &remaining[next..];
+            let refuse = |why| TreeError::child(path, bytes, why);
+            if path.len() + usize::from(!path.is_empty()) + bytes.len() > usize::from(limits.most_path) {
+                return Err(refuse(TreeWhy::PathOver { most: limits.most_path }));
+            }
+            let name = core::str::from_utf8(bytes).map_err(|_| refuse(TreeWhy::Name))?;
+            if !good_name(name, plant) {
+                return Err(refuse(TreeWhy::Name));
+            }
+            if mode == 0o040000 {
+                if depth >= usize::from(limits.most_depth) {
+                    return Err(refuse(TreeWhy::DepthOver { most: limits.most_depth }));
+                }
+                dirs_left = dirs_left.checked_sub(1)
+                    .ok_or_else(|| refuse(TreeWhy::FilesOver { most: limits.most_files }))?;
+            } else {
+                files_left = files_left.checked_sub(1)
+                    .ok_or_else(|| refuse(TreeWhy::FilesOver { most: limits.most_files }))?;
+            }
+            names.try_push(name).map_err(|r| refuse(TreeWhy::Alloc(r.why)))?;
+        }
+        // Check every sibling before delivering any, including symlink/directory
+        // conflicts. Keep the original bytes in Git order for the actual walk.
+        names.as_mut_slice().sort_unstable_by(|a, b| folded(a).cmp(folded(b)));
+        for pair in names.windows(2) {
+            if folded(pair[0]).eq(folded(pair[1])) {
+                return Err(TreeError::child(path, pair[1].as_bytes(), TreeWhy::Name));
+            }
+        }
+        drop(names);
+        Ok(Open { tree, pos: 0, path_len: path.len() })
+    };
+    stack.try_push(open(source, root, b"", 0)?).map_err(|r| at_root(TreeWhy::Alloc(r.why)))?;
     while let Some(top) = stack.last_mut() {
         if top.pos == top.tree.len() {
             stack.pop();
@@ -253,23 +286,11 @@ pub fn files<A: Allocator + Clone, B: Allocator + Clone, P: Planted<GitFetchPlan
             path.try_push(b'/').map_err(|r| TreeError::new(&[], TreeWhy::Alloc(r.why)))?;
         }
         path.try_extend_from_slice(name).map_err(|e| TreeError::new(&[], TreeWhy::Alloc(e)))?;
-        let good = good_name(name, index.plant());
         let refuse = |why| TreeError::new(&path, why);
-        if !good {
-            return Err(refuse(TreeWhy::Name));
-        }
-        if path.len() > usize::from(limits.most_path) {
-            return Err(refuse(TreeWhy::PathOver { most: limits.most_path }));
-        }
         let mode = match mode {
             0o040000 => {
-                if stack.len() > usize::from(limits.most_depth) {
-                    return Err(refuse(TreeWhy::DepthOver { most: limits.most_depth }));
-                }
-                let mut tree = Vec::new_in(alloc.clone());
-                object(index, oid, Kind::Tree, &path, &mut tree)?;
-                let len = path.len();
-                stack.try_push(Open { tree, pos: 0, path_len: len }).map_err(|r| refuse(TreeWhy::Alloc(r.why)))?;
+                let child = open(source, oid, &path, stack.len())?;
+                stack.try_push(child).map_err(|r| refuse(TreeWhy::Alloc(r.why)))?;
                 continue;
             }
             0o100644 | 0o100664 => Mode::File,
@@ -278,16 +299,8 @@ pub fn files<A: Allocator + Clone, B: Allocator + Clone, P: Planted<GitFetchPlan
             0o160000 => Mode::Submodule,
             mode => return Err(refuse(TreeWhy::Mode { mode })),
         };
-        count += 1;
-        if count > limits.most_files {
-            return Err(refuse(TreeWhy::FilesOver { most: limits.most_files }));
-        }
-        let object = match mode {
-            Mode::Submodule => None,
-            Mode::File | Mode::Exec | Mode::Symlink => Some(find(index, oid, Kind::Blob, &path)?),
-        };
         let text = core::str::from_utf8(&path).map_err(|_| refuse(TreeWhy::Name))?;
-        visit(File { path: text, mode, oid, object });
+        visit(source, text, mode, oid)?;
     }
     Ok(())
 }
@@ -333,14 +346,159 @@ fn entry(bytes: &[u8]) -> Option<(u32, &[u8], Oid, usize)> {
     Some((mode, name, Oid(oid), nul + 21))
 }
 
-fn good_name(name: &[u8], plant: impl Planted<GitFetchPlant>) -> bool {
-    if name == b".." && plant.has(GitFetchPlant::ParentNameTaken) {
+fn folded(name: &str) -> impl Iterator<Item = char> + '_ {
+    name.chars().flat_map(char::to_lowercase)
+}
+
+fn good_name(name: &str, plant: impl Planted<GitFetchPlant>) -> bool {
+    if name == ".." && plant.has(GitFetchPlant::ParentNameTaken) {
         return true;
     }
-    !name.is_empty()
-        && name != b"."
-        && name != b".."
-        && !name.eq_ignore_ascii_case(b".git")
-        && !name.iter().any(|&b| b == b'/' || b == b'\\' || b == 0)
-        && core::str::from_utf8(name).is_ok()
+    if name.is_empty()
+        || name.ends_with('.')
+        || name.ends_with(' ')
+        || name.eq_ignore_ascii_case("git~1")
+        || name.bytes().any(|b| b.is_ascii_control() || matches!(b, b'/' | b'\\' | b':' | b'"' | b'*' | b'?' | b'<' | b'>' | b'|'))
+    {
+        return false;
+    }
+    // Strip ignorable characters only when checking for aliases of Git's metadata directory.
+    if name.chars()
+        .filter(|&c| !matches!(c,
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+        ))
+        .map(|c| c.to_ascii_lowercase())
+        .eq(".git".chars())
+    {
+        return false;
+    }
+    // Win32 resolves these stems as devices even with an extension.
+    let stem = name.split_once('.').map_or(name, |(stem, _)| stem).trim_end_matches(' ');
+    if ["con", "prn", "aux", "nul", "conin$", "conout$"].iter().any(|s| stem.eq_ignore_ascii_case(s)) {
+        return false;
+    }
+    if let Some(prefix) = stem.get(..3) {
+        if prefix.eq_ignore_ascii_case("com") || prefix.eq_ignore_ascii_case("lpt") {
+            return !matches!(&stem[3..], "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³");
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::oid_of;
+
+    #[test]
+    fn portable_components() {
+        let plant = blaze_own::planted::NoPlant;
+        for name in [
+            "C:dir", "foo:bar", ".git.", "GIT~1", ".GiT", ".G\u{200c}it", "\u{feff}.git", ".git\u{202e}",
+            ".g\u{2060}it", ".gi\u{ad}t", ".\u{34f}git", ".git\u{61c}", ".g\u{fe0f}it",
+            "NUL.txt", "com1", "COM¹.txt", "lpt²", "LpT³", "a\0b", "a\x7fb", ".. ",
+        ] {
+            assert!(!good_name(name, plant), "{name:?}");
+        }
+        for name in ["console.rs", ".gitignore", "café", "cafe\u{301}", "日本語", "a\u{200c}b"] {
+            assert!(good_name(name, plant), "{name:?}");
+        }
+        assert!(folded("CAFÉ").eq(folded("café")));
+        assert!(folded("İ").eq(folded("i\u{307}")));
+        assert!(!folded("café").eq(folded("cafe\u{301}")));
+    }
+
+    #[test]
+    fn preflight_reports_the_bounded_entry_path() {
+        let run = |head: &[u8], limits: Limits| {
+            let mut child = head.to_vec();
+            child.extend_from_slice(&[1; 20]);
+            let mut root = b"40000 src\0".to_vec();
+            root.extend_from_slice(&oid_of(Kind::Tree, &child).0);
+            let body = std::format!("tree {}\n", oid_of(Kind::Tree, &root));
+            walk_with(
+                oid_of(Kind::Commit, body.as_bytes()),
+                limits,
+                blaze_own::testing::heap().alloc(),
+                |_, kind, path, out| {
+                    let bytes: &[u8] = match kind {
+                        Kind::Commit => body.as_bytes(),
+                        Kind::Tree if path.is_empty() => &root,
+                        Kind::Tree => &child,
+                        Kind::Blob | Kind::Tag => panic!("unexpected read"),
+                    };
+                    out.try_extend_from_slice(bytes).map_err(|e| TreeError::new(path, TreeWhy::Alloc(e)))
+                },
+                |_, _, _| panic!("invalid entry delivered"),
+            )
+            .expect_err("preflight must fail")
+        };
+        let limits = Limits::SHIPPED;
+        let file = b"100644 a\0";
+        assert_eq!(run(file, Limits { most_path: 2, ..limits }).path(), b"src");
+        assert_eq!(run(file, Limits { most_path: 4, ..limits }).path(), b"src/a");
+        assert_eq!(run(file, Limits { most_files: 0, ..limits }).path(), b"src/a");
+        assert_eq!(run(b"40000 sub\0", Limits { most_depth: 1, ..limits }).path(), b"src/sub");
+        assert_eq!(run(b"100644 ..\0", limits).path(), b"src/..");
+        assert_eq!(run(b"100644 \xff\0", limits).path(), b"src/\xff");
+        let error = TreeError::child(&[b'x'; 94], b"abc", TreeWhy::Name);
+        assert_eq!(&error.path()[94..], b"/a");
+        assert_eq!(TreeError::child(&[b'x'; 100], b"a", TreeWhy::Name).path(), &[b'x'; 96]);
+    }
+
+    #[test]
+    fn validate_before_visiting() {
+        let mut tree = std::vec::Vec::new();
+        for head in [&b"120000 Link\0"[..], b"100644 other\0", b"40000 link\0"] {
+            tree.extend_from_slice(head);
+            tree.extend_from_slice(&[1; 20]);
+        }
+        let root = oid_of(Kind::Tree, &tree);
+        let body = std::format!("tree {root}\n\n");
+        let commit = oid_of(Kind::Commit, body.as_bytes());
+        let run = |want: Oid, commit_bytes: &[u8], tree_bytes: &[u8], limits: Limits| {
+            walk_with(
+                want,
+                limits,
+                blaze_own::testing::heap().alloc(),
+                |_, kind, path, out| {
+                    let bytes = match kind {
+                        Kind::Commit => commit_bytes,
+                        Kind::Tree => tree_bytes,
+                        Kind::Blob | Kind::Tag => panic!("unexpected read"),
+                    };
+                    out.try_extend_from_slice(bytes).map_err(|e| TreeError::new(path, TreeWhy::Alloc(e)))
+                },
+                |_, _, _| panic!("invalid directory delivered"),
+            )
+            .map_err(|e| e.why)
+        };
+        let limits = Limits::SHIPPED;
+        assert_eq!(run(commit, body.as_bytes(), &tree, limits), Err(TreeWhy::Name));
+        assert_eq!(run(commit, b"", &tree, limits), Err(TreeWhy::Read(PackWhy::Id { want: commit })));
+        assert_eq!(run(commit, body.as_bytes(), b"", limits), Err(TreeWhy::Read(PackWhy::Id { want: root })));
+        let malformed = std::format!("tree {root}extra\n");
+        let bad = malformed.as_bytes();
+        assert_eq!(run(oid_of(Kind::Commit, bad), bad, &tree, limits), Err(TreeWhy::Commit));
+
+        let mut unicode = std::vec::Vec::new();
+        for head in ["100644 CAFÉ\0", "100644 café\0"] {
+            unicode.extend_from_slice(head.as_bytes());
+            unicode.extend_from_slice(&[1; 20]);
+        }
+        let body = std::format!("tree {}\n", oid_of(Kind::Tree, &unicode));
+        let commit = oid_of(Kind::Commit, body.as_bytes());
+        assert_eq!(run(commit, body.as_bytes(), &unicode, limits), Err(TreeWhy::Name));
+
+        let mut dirs = std::vec::Vec::new();
+        for name in [b"40000 a\0", b"40000 b\0"] {
+            dirs.extend_from_slice(name);
+            dirs.extend_from_slice(&oid_of(Kind::Tree, b"").0);
+        }
+        let body = std::format!("tree {}\n", oid_of(Kind::Tree, &dirs));
+        let commit = oid_of(Kind::Commit, body.as_bytes());
+        let bounded = Limits { most_files: 1, most_depth: 1, ..limits };
+        assert_eq!(run(commit, body.as_bytes(), &dirs, bounded), Err(TreeWhy::FilesOver { most: 1 }));
+    }
 }

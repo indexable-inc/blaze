@@ -152,6 +152,8 @@ fn pinned(pin: [u8; 32]) -> Trust {
 enum Server {
     /// Answers from its objects.
     Serving,
+    /// Returns the requested bytes with a different Content-Range.
+    RangeField(&'static str),
     /// Takes requests and never answers them.
     Holding,
     /// Is not there: every datagram to it is lost.
@@ -225,7 +227,9 @@ impl Sim {
                     let end = (range.at + range.len).min(object.len() as u64) as usize;
                     let body = &object[range.at as usize..end];
                     let length = format_in!(alloc(), "{}", body.len());
-                    let headers = [("content-length", length.as_str()), ("etag", etag.as_str())];
+                    let span = format_in!(alloc(), "bytes {}-{}/{}", range.at, end - 1, object.len());
+                    let field = if let Server::RangeField(value) = self.mode { value } else { span.as_str() };
+                    let headers = [("content-length", length.as_str()), ("etag", etag.as_str()), ("content-range", field)];
                     self.server.respond(request, 206, &headers, body).unwrap();
                 }
                 None => {
@@ -378,6 +382,19 @@ fn reads_over_http3_are_answered_as_over_http1() {
 }
 
 #[test]
+fn http3_refuses_shifted_and_combined_ranges_even_when_the_body_length_matches() {
+    let objects = objects();
+    let (sim, pin) = Sim::new(&objects);
+    let mut bucket = bucket(sim, pin, &[]);
+    for field in ["bytes 1-3/4", "bytes 0-2/4, bytes 1-3/4"] {
+        bucket.wire().mode = Server::RangeField(field);
+        let read = Op::Get { name: name(objects[1].0), range: Some((0, 3)), most: 3 };
+        let replies = ask_all(&mut bucket, vec_in![alloc(); read], ALLOWED_MS);
+        assert!(matches!(&replies[&Ticket(0)], Reply::Failed { .. }), "{field}");
+    }
+}
+
+#[test]
 fn a_body_past_what_was_asked_is_a_failure_naming_the_object() {
     let objects = objects();
     let (sim, pin) = Sim::new(&objects);
@@ -468,7 +485,8 @@ fn the_tickets_file_round_trips_and_refuses_what_it_is_not() {
     let tickets: Vec<Kept<'static>, SharedAlloc<'static>> =
         (0..TICKETS_KEPT as u64 + 2).map(|i| ticket(i, 3_600)).collect_in(shared());
     let file = encode_tickets(&tickets, alloc());
-    let kept = decode_tickets(&file, 1_000, shared()).unwrap();
+    assert!(decode_tickets(&file, 1_000, shared()).unwrap().is_empty(), "future tickets");
+    let kept = decode_tickets(&file, 1_000 + TICKETS_KEPT as u64 + 2, shared()).unwrap();
     assert_eq!(kept.as_slice(), &tickets[2..], "the newest are kept");
     let past = decode_tickets(&file, 1_000 + 3_600 + TICKETS_KEPT as u64 + 2, shared()).unwrap();
     assert!(past.is_empty(), "all are past their lifetime");
@@ -496,7 +514,39 @@ fn the_origin_of_a_public_address() {
     assert_eq!(origin("https://cache.example").unwrap(), Origin { host: "cache.example", authority: "cache.example", port: 443 });
     assert_eq!(origin("https://localhost:4433/").unwrap(), Origin { host: "localhost", authority: "localhost:4433", port: 4433 });
     assert_eq!(origin("https://[::1]:8443").unwrap(), Origin { host: "::1", authority: "[::1]:8443", port: 8443 });
-    for refused in ["http://cache.example", "https://", "https://a/b", "https://u@a", "https://a:x", "https://[::1"] {
+    for refused in ["http://cache.example", "https://", "https://a/b", "https://u@a", "https://a:x", "https://[::1", "https://a:0", "https://x\r\nfoo", "https://a\\b"] {
         assert!(origin(refused).is_err(), "{refused}");
+    }
+}
+
+#[test]
+fn invalid_reads_never_reach_the_wire() {
+    let objects = objects();
+    let (sim, pin) = Sim::new(&objects);
+    let mut bucket = bucket(sim, pin, &[]);
+    let reads = vec_in![alloc();
+        Op::Get { name: name(objects[0].0), range: Some((u64::MAX, 1)), most: 1 },
+        Op::Get { name: name(objects[0].0), range: Some((0, 0)), most: 1 },
+        Op::Head { name: name("public/../other") }
+    ];
+    let replies = ask_all(&mut bucket, reads, ALLOWED_MS);
+    assert!(replies.values().all(|r| matches!(r, Reply::Failed { .. })));
+    assert!(bucket.wire().served.is_empty());
+}
+
+#[test]
+fn ambiguous_response_headers_are_refused() {
+    use crate::http::{Want, reply};
+    assert!(crate::http::valid_range(Some((4, 3)), Some("bytes 4-6/7"), 3));
+    for field in [None, Some("bytes 3-5/7"), Some("bytes 4-6/6"), Some("bytes 4-7/9")] {
+        assert!(!crate::http::valid_range(Some((4, 3)), field, 3));
+    }
+    for headers in [
+        [("ETag", "\"ok\""), ("etag", "\"other\"")],
+        [("ETag", "\"bad\"\r\nX: 1"), ("Content-Length", "0")],
+        [("Content-Length", "0"), ("content-length", "1")],
+    ] {
+        let got = reply("public/x", Want::Get { ranged: false }, 200, &headers, Vec::new_in(alloc()), alloc());
+        assert!(matches!(got, Reply::Failed { .. }));
     }
 }

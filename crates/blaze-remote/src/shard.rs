@@ -162,7 +162,20 @@ pub struct Head<'a> {
 
 impl<'a> Head<'a> {
     pub fn decode(object: &str, bytes: &[u8], shard: &ShardRef, namespace: Namespace, alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<Head<'a>, Refusal> {
+        Self::decode_for(object, bytes, shard, namespace, None, alloc, ledger).map(|(head, _)| head)
+    }
+
+    pub(crate) fn decode_for(
+        object: &str,
+        bytes: &[u8],
+        shard: &ShardRef,
+        namespace: Namespace,
+        expected_generation: Option<u64>,
+        alloc: Alloc<'a>,
+        ledger: &Ledger<'_>,
+    ) -> Result<(Head<'a>, u64), Refusal> {
         let refuse = |why| Refusal::new(object, None, why);
+        shard.validate().map_err(refuse)?;
         let want = head_len(shard.count);
         if bytes.len() != want {
             return Err(refuse(Why::Length { len: bytes.len() as u64, wanted: want as u64 }));
@@ -177,10 +190,17 @@ impl<'a> Head<'a> {
         if u64_at(bytes, 8) != namespace.0 && !crate::planted(crate::Plant::SkipNamespace) {
             return Err(refuse(Why::Namespace { found: u64_at(bytes, 8), wanted: namespace.0 }));
         }
+        let generation = u64_at(bytes, 24);
+        if expected_generation.is_some_and(|expected| expected != generation) {
+            return Err(refuse(Why::Malformed("shard generation differs from its run")));
+        }
         let n = blocks_of(shard.count as usize);
-        let mut blocks = Vec::with_capacity_in(n, alloc);
+        let mut blocks: Vec<([u8; 32], ContentId), Alloc<'a>> = Vec::with_capacity_in(n, alloc);
         blocks.extend((0..n).map(|i| (key_at(bytes, HEAD + i * HEAD_BLOCK), id_at(bytes, HEAD + i * HEAD_BLOCK + 32))));
-        Ok(Head { count: shard.count, blocks })
+        if blocks[0].0 != shard.first || blocks.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+            return Err(refuse(Why::Malformed("shard block keys disagree with the root or are not strictly sorted")));
+        }
+        Ok((Head { count: shard.count, blocks }, generation))
     }
 
     /// Entries in block `i`.
@@ -204,6 +224,9 @@ impl<'a> Head<'a> {
 /// inside its segment, the block's first key the head's.
 pub fn decode_block<'a>(object: &str, head: &Head<'_>, i: usize, bytes: &[u8], alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<Vec<Entry, Alloc<'a>>, Refusal> {
     let refuse = |why| Refusal::new(object, None, why);
+    if head.count as usize > SHARD_MOST || i >= blocks_of(head.count as usize) || head.blocks.len() != blocks_of(head.count as usize) {
+        return Err(refuse(Why::Malformed("block outside the shard head")));
+    }
     let want = head.block_entries(i) * ENTRY;
     if bytes.len() != want {
         return Err(refuse(Why::Length { len: bytes.len() as u64, wanted: want as u64 }));
@@ -224,6 +247,11 @@ pub fn decode_block<'a>(object: &str, head: &Head<'_>, i: usize, bytes: &[u8], a
     if out.first().map(|it| it.key) != Some(first) {
         return Err(refuse(Why::Malformed("a shard block whose first key is not its head's")));
     }
+    if let Some((next, _)) = head.blocks.get(i + 1) {
+        if out.last().is_some_and(|entry| entry.key >= *next) {
+            return Err(refuse(Why::Malformed("overlapping shard blocks")));
+        }
+    }
     Ok(out)
 }
 
@@ -241,16 +269,30 @@ pub fn decode_whole<'a>(
     alloc: Alloc<'a>,
     ledger: &Ledger<'_>,
 ) -> Result<Vec<Entry, Alloc<'a>>, Refusal> {
+    decode_whole_for(object, bytes, shard, namespace, None, known, alloc, ledger)
+}
+
+pub(crate) fn decode_whole_for<'a>(
+    object: &str,
+    bytes: &[u8],
+    shard: &ShardRef,
+    namespace: Namespace,
+    expected_generation: Option<u64>,
+    known: &mut crate::find::Cache<'a>,
+    alloc: Alloc<'a>,
+    ledger: &Ledger<'_>,
+) -> Result<Vec<Entry, Alloc<'a>>, Refusal> {
+    shard.validate().map_err(|why| Refusal::new(object, None, why))?;
     let len = shard_len(shard.count);
     if bytes.len() != len {
         return Err(Refusal::new(object, None, Why::Length { len: bytes.len() as u64, wanted: len as u64 }));
     }
     let hl = head_len(shard.count);
-    let head = match known.head(&shard.digest) {
+    let head = match known.head(shard, namespace, expected_generation) {
         Some(head) => head.clone(),
         None => {
-            let head = Head::decode(object, &bytes[..hl], shard, namespace, alloc, ledger)?;
-            known.keep_head(shard.digest, head.clone());
+            let (head, generation) = Head::decode_for(object, &bytes[..hl], shard, namespace, expected_generation, alloc, ledger)?;
+            known.keep_head(shard.digest, namespace, generation, head.clone());
             head
         }
     };
@@ -279,6 +321,15 @@ pub struct ShardRef {
     pub count: u32,
 }
 
+impl ShardRef {
+    fn validate(&self) -> Result<(), Why> {
+        if self.count == 0 || self.count as usize > SHARD_MOST {
+            return Err(Why::Malformed("a shard of no entries or too many"));
+        }
+        Ok(())
+    }
+}
+
 /// One run: shards disjoint and sorted by first key. Made only by [`Run::new`], which checks
 /// what a root's reader checks, so every run that exists can be read back.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -294,8 +345,8 @@ impl<'a> Run<'a> {
         if shards.is_empty() {
             return Err(Why::Malformed("a run of no shards"));
         }
-        if shards.iter().any(|it| it.count == 0 || it.count as usize > SHARD_MOST) {
-            return Err(Why::Malformed("a shard of no entries or too many"));
+        for shard in &shards {
+            shard.validate()?;
         }
         if shards.windows(2).any(|pair| pair[0].first >= pair[1].first) {
             return Err(Why::Malformed("a run whose shards are not sorted"));
@@ -385,6 +436,9 @@ impl<'a> Root<'a> {
             return Err(refuse(Why::Namespace { found: u64_at(bytes, 8), wanted: namespace.0 }));
         }
         let runs_n = u32_at(bytes, 40) as usize;
+        if u32_at(bytes, 44) != 0 {
+            return Err(refuse(Why::Malformed("nonzero reserved root field")));
+        }
         if runs_n > RUNS_MOST {
             return Err(refuse(Why::Malformed("a root of more runs than a reader takes")));
         }
@@ -398,6 +452,9 @@ impl<'a> Root<'a> {
             let generation = u64_at(bytes, at);
             let n = u32_at(bytes, at + 8) as usize;
             at += 16;
+            if u32_at(bytes, at - 4) != 0 || n > SHARDS_MOST {
+                return Err(refuse(Why::Malformed("invalid run header")));
+            }
             if n > (end - at) / 72 {
                 return Err(refuse(Why::Malformed("a run of more shards than the root holds")));
             }

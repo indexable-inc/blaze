@@ -162,8 +162,14 @@ pub fn unit_key(sha256: &[u8; 32]) -> ContentId {
 
 /// The archive's URL: `release` then the name percent-encoded (`+` as `%2B`), into `alloc`.
 pub fn url_in<'a>(release: &str, name: &str, alloc: Alloc<'a>) -> Result<String<Alloc<'a>>, AllocFailure> {
-    let mut url = String::new_in(alloc);
-    url.try_reserve(release.len() + name.len() * 3)?;
+    let mut capacity = release.len();
+    // Each name byte expands to at most three ASCII bytes.
+    for _ in 0..3 {
+        capacity = capacity.checked_add(name.len()).ok_or(AllocFailure::CapacityOverflow {
+            what: "native archive URL", len: capacity, additional: name.len(),
+        })?;
+    }
+    let mut url = String::try_with_capacity_in(capacity, alloc)?;
     url.push_str(release);
     for byte in name.bytes() {
         match byte {

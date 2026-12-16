@@ -413,10 +413,23 @@ impl<'a> RemoteResolveMachine<'a> {
                 RemoteState::LsRefs | RemoteState::DownloadTarball(_),
                 RemoteEvent::HttpError(failure),
             ) => Err(self.fail(RemoteResolveError::HttpNet(failure))),
-            (RemoteState::Done(_) | RemoteState::Failed(_), _) => {
-                Err(RemoteResolveError::UnexpectedEvent)
-            }
-            _ => Err(self.fail(RemoteResolveError::UnexpectedEvent)),
+            (
+                RemoteState::Done(_) | RemoteState::Failed(_),
+                RemoteEvent::Start | RemoteEvent::HttpResponse { .. }
+                | RemoteEvent::HttpError(_) | RemoteEvent::CasResult { .. },
+            ) => Err(RemoteResolveError::UnexpectedEvent),
+            (
+                RemoteState::Init,
+                RemoteEvent::HttpResponse { .. } | RemoteEvent::HttpError(_) | RemoteEvent::CasResult { .. },
+            )
+            | (
+                RemoteState::LsRefs | RemoteState::DownloadTarball(_),
+                RemoteEvent::Start | RemoteEvent::CasResult { .. },
+            )
+            | (
+                RemoteState::CheckCas(_),
+                RemoteEvent::Start | RemoteEvent::HttpResponse { .. } | RemoteEvent::HttpError(_),
+            ) => Err(self.fail(RemoteResolveError::UnexpectedEvent)),
         }
     }
 
@@ -450,7 +463,8 @@ impl<'a> RemoteResolveMachine<'a> {
         if let Err(why) = encode_res {
             let mapped = match why {
                 PktWhy::Alloc(e) => RemoteResolveError::Alloc(e),
-                other => RemoteResolveError::GitProtocol(other),
+                PktWhy::Length | PktWhy::Truncated | PktWhy::Remote
+                | PktWhy::Band { .. } | PktWhy::Unexpected => RemoteResolveError::GitProtocol(why),
             };
             return Err(self.fail(mapped));
         }
@@ -566,7 +580,11 @@ pub fn tarball_url<'a>(
 }
 
 pub(crate) fn push_parts<'a>(parts: &[&str], alloc: Alloc<'a>) -> Result<String<Alloc<'a>>, AllocFailure> {
-    let cap: usize = parts.iter().map(|p| p.len()).sum();
+    let cap = parts.iter().try_fold(0usize, |len, part| {
+        len.checked_add(part.len()).ok_or(AllocFailure::CapacityOverflow {
+            what: "URL or git ref", len, additional: part.len(),
+        })
+    })?;
     let mut out = String::try_with_capacity_in(cap, alloc)?;
     for part in parts {
         out.try_push_str(part)?;
@@ -964,6 +982,22 @@ mod tests {
             })
             .unwrap();
         assert!(matches!(eff_cas, RemoteEffect::CheckCas { sha } if sha == target));
+    }
+
+    #[test]
+    fn unexpected_event_fails_active_resolution_but_preserves_terminal_error() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let spec = parse_remote_spec("github:org/repo").unwrap();
+        let mut active = RemoteResolveMachine::new(spec, alloc);
+        active.start().unwrap();
+        assert_eq!(active.start().unwrap_err(), RemoteResolveError::UnexpectedEvent);
+        assert_eq!(active.state(), RemoteState::Failed(RemoteResolveError::UnexpectedEvent));
+
+        let mut failed = RemoteResolveMachine::new(spec, alloc);
+        failed.start().unwrap();
+        let cause = failed.step(RemoteEvent::HttpError(NetFailure::Timeout)).unwrap_err();
+        assert_eq!(failed.start().unwrap_err(), RemoteResolveError::UnexpectedEvent);
+        assert_eq!(failed.state(), RemoteState::Failed(cause));
     }
 
     #[test]

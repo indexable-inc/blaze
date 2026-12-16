@@ -110,7 +110,7 @@ pub const BYTES_PER_MS: u64 = 1 << 10;
 
 /// The deadline of `op` asked at `now_ms`: [`BASE_MS`] plus its bytes at [`BYTES_PER_MS`].
 pub fn deadline(now_ms: u64, op: &Op<'_>) -> u64 {
-    now_ms + BASE_MS + (op.sends() + op.receives().min(4 << 30)) / BYTES_PER_MS
+    now_ms.saturating_add(BASE_MS).saturating_add(op.sends().saturating_add(op.receives().min(4 << 30)) / BYTES_PER_MS)
 }
 
 /// What a machine ended with when it did not succeed.
@@ -223,7 +223,8 @@ pub(crate) fn failed(object: ObjectName, reply: Reply<'_>) -> Failure<'_> {
         Reply::Failed { why } => Failure::Unreachable { object, why },
         Reply::TimedOut => Failure::TimedOut { object },
         Reply::Missing => Failure::Missing { object },
-        other => Failure::Misused(Misuse::WrongAnswer { object, kind: kind(&other) }),
+        other @ (Reply::Got { .. } | Reply::Exists { .. } | Reply::Done { .. } | Reply::Begun { .. } | Reply::Precondition) =>
+            Failure::Misused(Misuse::WrongAnswer { object, kind: kind(&other) }),
     }
 }
 

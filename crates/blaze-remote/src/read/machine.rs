@@ -35,7 +35,7 @@ use core::fmt;
 use blaze_cas::plain::{Entry, Namespace};
 use blaze_ids::ContentId;
 use blaze_keyed::kind::Tag;
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, BTreeMap, Vec};
 
 use super::form::{self, HEAD_LEN, Head, HeadCheck, Object, REMOTE_ENTRY, Refused, Row, Summary};
 
@@ -216,6 +216,7 @@ enum Want {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Phase {
     Idle,
+    Begun,
     Head,
     Prefix,
     Manifest,
@@ -360,7 +361,7 @@ impl<'a> Reader<'a> {
         self.queued = 0;
         self.batch_asks = 0;
         self.began_ns = now;
-        self.phase = Phase::Idle;
+        self.phase = Phase::Begun;
         self.report.batches += 1;
         self.report.keys += keys.len() as u32;
         Ok(())
@@ -394,20 +395,29 @@ impl<'a> Reader<'a> {
         alloc: Alloc<'_>,
         f: impl FnOnce(&mut [super::origin::BatchRead<'_>]) -> R,
     ) -> R {
-        let mut batch: Vec<super::origin::BatchRead<'_>, Alloc<'_>> = Vec::with_capacity_in(ids.len(), alloc);
+        // Reverse insertion gives repeated ids their first rank, with one borrow per slot.
+        let mut ranks = BTreeMap::new_in(alloc);
+        for (rank, &id) in ids.iter().enumerate().rev() {
+            ranks.insert(id, rank);
+        }
+        let mut ranked = Vec::with_capacity_in(ids.len().min(self.slots.len()), alloc);
         for slot in self.slots.iter_mut() {
-            if ids.contains(&slot.ask.id) {
-                batch.push(super::origin::BatchRead {
-                    id: slot.ask.id,
-                    object: slot.ask.object,
-                    at: slot.ask.at,
-                    into: slot.buf.as_mut_slice(),
-                    deadline_ns: slot.ask.deadline_ns,
-                });
+            if let Some(&rank) = ranks.get(&slot.ask.id) {
+                ranked.push((rank, slot));
             }
         }
         // Preserve `ids` order deterministically (matching `outcomes` indexing in `origin::fetch`).
-        batch.sort_by_key(|item| ids.iter().position(|&id| id == item.id).unwrap_or(usize::MAX));
+        ranked.sort_unstable_by_key(|pair| pair.0);
+        let mut batch = Vec::with_capacity_in(ranked.len(), alloc);
+        for (_, slot) in ranked {
+            batch.push(super::origin::BatchRead {
+                id: slot.ask.id,
+                object: slot.ask.object,
+                at: slot.ask.at,
+                into: slot.buf.as_mut_slice(),
+                deadline_ns: slot.ask.deadline_ns,
+            });
+        }
         f(batch.as_mut_slice())
     }
 
@@ -415,6 +425,10 @@ impl<'a> Reader<'a> {
     /// this one is answered, and puts the asks to make into `out`.
     pub fn poll(&mut self, now: u64, out: &mut Vec<Ask, Alloc<'_>>) -> Poll {
         self.expire(now);
+        let batch_deadline = self.began_ns.saturating_add(self.limits.batch_ns);
+        if self.phase == Phase::Idle || self.phase == Phase::Done {
+            return Poll::Done;
+        }
         while self.slots.is_empty() && self.queued == self.queue.len() {
             if self.phase == Phase::Done {
                 return Poll::Done;
@@ -426,9 +440,12 @@ impl<'a> Reader<'a> {
                 self.report.waves += 1;
             }
         }
-        let batch_deadline = self.began_ns.saturating_add(self.limits.batch_ns);
         while self.slots.len() < self.limits.in_flight_most as usize && self.queued < self.queue.len() {
             let (want, object, at, len) = self.queue[self.queued];
+            if now >= batch_deadline || self.limits.ask_ns == 0 {
+                self.fail_all(Unfetched::Late { object, waited_ns: now.saturating_sub(self.began_ns) });
+                return Poll::Done;
+            }
             self.queued += 1;
             let ask = Ask { id: self.next_id, object, at, len, deadline_ns: now.saturating_add(self.limits.ask_ns).min(batch_deadline) };
             self.next_id = self.next_id.wrapping_add(1);
@@ -451,7 +468,7 @@ impl<'a> Reader<'a> {
     }
 
     /// The reply to ask `id`: `Ok(n)` when the origin wrote `n` bytes into its [`buffer`]
-    /// (Self::buffer). A reply to an ask no longer in flight, or after its deadline, is not used.
+    /// (Self::buffer). A reply to an ask no longer in flight, or at or after its deadline, is not used.
     pub fn replied(&mut self, id: u32, result: Result<usize, OriginError>, now: u64) {
         let Some(at) = self.slots.iter().position(|slot| slot.ask.id == id) else {
             self.report.late += 1;
@@ -459,7 +476,7 @@ impl<'a> Reader<'a> {
         };
         let mut slot = self.slots.remove_swap(at);
         let object = slot.ask.object;
-        let outcome = if now > slot.ask.deadline_ns {
+        let outcome = if now >= slot.ask.deadline_ns {
             self.report.late += 1;
             Err(Unfetched::Late { object, waited_ns: now - slot.asked_ns })
         } else {
@@ -546,9 +563,9 @@ impl<'a> Reader<'a> {
             }
             Want::Page { row, page } => {
                 let checked = outcome.and_then(|()| match &self.summaries[row as usize] {
-                    Held::Yes(summary) if form::page_digest(&bytes) == summary.page_digest(page) => Ok(()),
-                    Held::Yes(_) => Err(Unfetched::Refused(Refused::Digest { object: Object::Index(self.rows[row as usize].segment) })),
-                    Held::No | Held::Failed(_) => Err(Unfetched::Refused(Refused::Digest { object: Object::Index(self.rows[row as usize].segment) })),
+                    Held::Yes(summary) => summary.check_page(&self.rows[row as usize], page, &bytes).map_err(Unfetched::Refused),
+                    Held::Failed(why) => Err(*why),
+                    Held::No => Err(Unfetched::Refused(Refused::Digest { object: Object::Index(self.rows[row as usize].segment) })),
                 });
                 match checked {
                     Ok(()) => self.pages.push(Page { row, page, bytes }),
@@ -571,11 +588,14 @@ impl<'a> Reader<'a> {
                             let payload = &self.ranges[range].bytes[start..start + part.entry.len as usize];
                             let checked = crate::planted(crate::Plant::PayloadBeforeDigest)
                                 || unverified
-                                || crate::segment::value_digest(part.entry.tag, payload) == part.digest;
+                                || (blaze_cas::plain::record_crc(&part.entry.key, part.entry.tag, payload) == part.entry.crc
+                                    && crate::segment::value_digest(part.entry.tag, payload) == part.digest);
                             self.answers[part.key as usize] = if checked {
                                 Answer::Found { range: range as u32, at: start as u32, len: part.entry.len, tag: part.entry.tag }
                             } else {
-                                Answer::Unfetched(Unfetched::Refused(Refused::Digest { object: Object::Segment(self.rows[part.row as usize].segment) }))
+                                let why = Unfetched::Refused(Refused::Digest { object: Object::Segment(self.rows[part.row as usize].segment) });
+                                self.fail_row(part.row, why);
+                                Answer::Unfetched(why)
                             };
                         }
                     }
@@ -608,6 +628,8 @@ impl<'a> Reader<'a> {
 
     /// Every key not yet answered, answered `why`.
     fn fail_all(&mut self, why: Unfetched) {
+        // A deadline may interrupt the page wave before lookup sorts the replies.
+        self.pages.sort_unstable_by_key(|page| (page.row, page.page));
         for answer in self.answers.iter_mut() {
             if *answer == Answer::Pending {
                 *answer = Answer::Unfetched(why);
@@ -642,12 +664,14 @@ impl<'a> Reader<'a> {
     /// The wave just answered is taken; the next one's asks are queued.
     fn advance(&mut self) {
         match self.phase {
-            Phase::Idle if self.keys.is_empty() => self.finish(),
-            Phase::Idle if self.limits.prefix_most > 0 && matches!(self.head, Held::No) => {
+            Phase::Begun if self.keys.is_empty() => self.finish(),
+            Phase::Begun if self.limits.prefix_most > 0 && matches!(self.head, Held::No) => {
                 self.phase = Phase::Prefix;
                 // A bound of this reader, not a length from the wire.
                 let most = u64::from(self.limits.prefix_most).min(form::PREFIX_MOST) as u32;
-                let _ = self.want(Want::Prefix, Object::Prefix, 0, most);
+                if let Err(why) = self.want(Want::Prefix, Object::Prefix, 0, most) {
+                    self.fail_all(why);
+                }
             }
             Phase::Prefix => match &self.head {
                 Held::Failed(why) => self.fail_all(*why),
@@ -655,11 +679,13 @@ impl<'a> Reader<'a> {
                 // The head, the manifest and every summary are held: the next turn probes.
                 Held::Yes(_) => self.phase = Phase::Summaries,
             },
-            Phase::Idle => {
+            Phase::Begun => {
                 self.phase = Phase::Head;
                 if matches!(self.head, Held::No) {
                     // The head's length is fixed: nothing from the wire sizes this ask.
-                    let _ = self.want(Want::Head, Object::Head, 0, HEAD_LEN as u32);
+                    if let Err(why) = self.want(Want::Head, Object::Head, 0, HEAD_LEN as u32) {
+                        self.fail_all(why);
+                    }
                 }
             }
             Phase::Head => match &self.head {
@@ -670,7 +696,9 @@ impl<'a> Reader<'a> {
                     self.phase = Phase::Manifest;
                     if matches!(self.manifest, Held::No) {
                         // `manifest_len` is bounded by `Head::decode` (MANIFEST_MOST).
-                        let _ = self.want(Want::Manifest, Object::Manifest(head.manifest), 0, head.manifest_len as u32);
+                        if let Err(why) = self.want(Want::Manifest, Object::Manifest(head.manifest), 0, head.manifest_len as u32) {
+                            self.fail_all(why);
+                        }
                     }
                 }
             },
@@ -699,7 +727,7 @@ impl<'a> Reader<'a> {
                 self.lookup();
             }
             Phase::Payloads => self.finish(),
-            Phase::Done => {}
+            Phase::Idle | Phase::Done => {}
         }
     }
 
@@ -726,7 +754,7 @@ impl<'a> Reader<'a> {
         // Each page once, in segment and page order.
         let mut wanted: Vec<(u32, u32), Alloc<'_>> = Vec::with_capacity_in(self.probes.len(), self.alloc);
         for probe in self.probes.iter() {
-            if !self.pages.iter().any(|page| page.row == probe.row && page.page == probe.page) {
+            if self.pages.binary_search_by_key(&(probe.row, probe.page), |page| (page.row, page.page)).is_err() {
                 wanted.push((probe.row, probe.page));
             }
         }
@@ -734,14 +762,15 @@ impl<'a> Reader<'a> {
         wanted.dedup();
         // The pages held stay within their bound: those this batch does not need go first.
         let room = self.limits.pages_most as usize;
-        if self.pages.len() + wanted.len() > room {
+        if wanted.len() > room.saturating_sub(self.pages.len()) {
+            self.probes.sort_unstable_by_key(|probe| (probe.row, probe.page, probe.key));
             let probes = &self.probes;
-            self.pages.retain(|page| probes.iter().any(|probe| probe.row == page.row && probe.page == page.page));
+            self.pages.retain(|page| probes.binary_search_by_key(&(page.row, page.page), |probe| (probe.row, probe.page)).is_ok());
         }
         for (i, &(row, page)) in wanted.iter().enumerate() {
             let r = self.rows[row as usize];
-            if self.pages.len() + i >= room {
-                self.fail_row(row, Unfetched::Limit { what: "the index pages held", len: (self.pages.len() + i + 1) as u64, most: u64::from(self.limits.pages_most) });
+            if i >= room.saturating_sub(self.pages.len()) {
+                self.fail_row(row, Unfetched::Limit { what: "the index pages held", len: self.pages.len() as u64 + i as u64 + 1, most: u64::from(self.limits.pages_most) });
                 continue;
             }
             let at = u64::from(page) * u64::from(r.page_entries) * REMOTE_ENTRY as u64;
@@ -755,6 +784,7 @@ impl<'a> Reader<'a> {
 
     /// Wave 5: each key's entry from its pages, then the payload ranges.
     fn lookup(&mut self) {
+        self.pages.sort_unstable_by_key(|page| (page.row, page.page));
         self.parts.clear();
         let mut seen: Vec<bool, Alloc<'_>> = Vec::with_capacity_in(self.keys.len(), self.alloc);
         seen.resize(self.keys.len(), false);
@@ -770,7 +800,11 @@ impl<'a> Reader<'a> {
                 }
                 continue;
             }
-            let Some(page) = self.pages.iter().find(|page| page.row == probe.row && page.page == probe.page) else { continue };
+            let Ok(index) = self.pages.binary_search_by_key(&(probe.row, probe.page), |page| (page.row, page.page)) else {
+                self.doubt[probe.key as usize] = Some(Unfetched::Origin { object: Object::Index(row.segment), error: OriginError::Missing });
+                continue;
+            };
+            let page = &self.pages[index];
             match form::lookup(&page.bytes, &row, probe.page, &self.keys[probe.key as usize]) {
                 Ok(Some((entry, digest))) => {
                     seen[probe.key as usize] = true;
@@ -814,6 +848,7 @@ impl<'a> Reader<'a> {
         self.parts.sort_unstable_by_key(|part| (part.row, part.entry.at));
         // Coalesce: one range while the next payload starts within `gap_most` of this range's
         // end and the range stays within `range_most`.
+        let mut gap_budget = limits.batch_bytes_most - total;
         let mut p = 0;
         while p < self.parts.len() {
             let first = self.parts[p];
@@ -823,9 +858,11 @@ impl<'a> Reader<'a> {
             while q < self.parts.len() {
                 let next = self.parts[q];
                 let next_end = next.entry.at + u64::from(next.entry.len);
-                if next.row != row || next.entry.at > end + u64::from(limits.gap_most) || next_end.max(end) - at > u64::from(limits.range_most) {
+                let gap = next.entry.at.saturating_sub(end);
+                if next.row != row || gap > u64::from(limits.gap_most).min(gap_budget) || next_end.max(end) - at > u64::from(limits.range_most) {
                     break;
                 }
+                gap_budget -= gap;
                 end = end.max(next_end);
                 q += 1;
             }

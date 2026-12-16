@@ -218,10 +218,11 @@ impl<'a> Encoder<'a> {
     }
 
     pub fn systematic(&self, index: u16) -> Result<Packet<'a>, Error> {
-        let offset = usize::from(index) * self.shape.width;
         if usize::from(index) >= self.shape.sources {
             return Err(Error::Shape);
         }
+        // Encoder::new checked the product for the entire source slice.
+        let offset = usize::from(index) * self.shape.width;
         Ok(Packet {
             shape: self.shape,
             coefficients: Coefficients::Systematic(index),
@@ -310,16 +311,23 @@ fn zeroed(len: usize, alloc: Alloc<'_>) -> Result<Vec<u8, Alloc<'_>>, Error> {
 }
 
 impl<'a> Decoder<'a> {
+    /// Refuse generations requiring more than 64 MiB of decoder working memory.
+    /// Enforce the combined budget before zeroing even the first matrix.
     pub fn new(shape: Shape, alloc: Alloc<'a>) -> Result<Self, Error> {
         let rows = shape.sources.checked_mul(shape.sources).ok_or(Error::Capacity)?;
         let data = shape.sources.checked_mul(shape.width).ok_or(Error::Capacity)?;
+        let scratch = shape.sources.checked_add(shape.width).ok_or(Error::Capacity)?;
+        let bytes = rows.checked_add(data).and_then(|n| n.checked_add(scratch)).ok_or(Error::Capacity)?;
+        if bytes > 64 * 1024 * 1024 {
+            return Err(Error::Capacity);
+        }
         Ok(Self {
             shape,
             rank: 0,
             mixed: false,
             rows: zeroed(rows, alloc)?,
             data: zeroed(data, alloc)?,
-            scratch: zeroed(shape.sources + shape.width, alloc)?,
+            scratch: zeroed(scratch, alloc)?,
         })
     }
 
@@ -336,7 +344,7 @@ impl<'a> Decoder<'a> {
             return Err(Error::Shape);
         }
         let Shape { sources, width } = self.shape;
-        if !self.mixed && let Coefficients::Systematic(index) = packet.coefficients {
+        if let (false, Coefficients::Systematic(index)) = (self.mixed, packet.coefficients) {
             let pivot = usize::from(index);
             let diagonal = pivot * sources + pivot;
             let data = &mut self.data[pivot * width..][..width];
@@ -570,6 +578,12 @@ mod tests {
         }
         assert_eq!(decoder.rank(), 6);
         assert_eq!(decoder.recovered(), Some(original.as_slice()));
+    }
+
+    #[test]
+    fn decoder_bounds_the_entire_generation_before_allocating() {
+        let shape = Shape::new(u16::MAX, u16::MAX).unwrap();
+        assert!(matches!(Decoder::new(shape, alloc()), Err(Error::Capacity)));
     }
 
     #[test]

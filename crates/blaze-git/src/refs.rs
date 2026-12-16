@@ -33,37 +33,58 @@ pub fn parse_loose_ref(bytes: &[u8]) -> Result<HeadFile<'_>, GitError> {
 
 fn parse_ref(bytes: &[u8], file: GitFile) -> Result<HeadFile<'_>, GitError> {
     let malformed = |at| GitError { file, at, kind: ErrorKind::Malformed };
-    let trimmed = core::str::from_utf8(bytes).map_err(|_| malformed(0))?.trim();
+    let text = core::str::from_utf8(bytes).map_err(|_| malformed(0))?;
+    let trimmed = text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')).unwrap_or(text);
     if let Some(target) = trimmed.strip_prefix("ref:") {
-        let ref_name = target.trim();
-        if !ref_name_safe(ref_name) {
+        let ref_name = target.trim_start_matches(|c| c == ' ' || c == '\t');
+        if !valid_ref_name(ref_name.as_bytes()) {
             return Err(malformed(4));
         }
         return Ok(HeadFile::Symbolic(ref_name));
     }
-    Oid::parse_hex(trimmed.as_bytes()).map(HeadFile::Detached).ok_or_else(|| malformed(0))
+    if trimmed.len() != 40 {
+        return Err(malformed(0));
+    }
+    Oid::parse_hex(trimmed.as_bytes()).filter(|oid| *oid != crate::storage::ZERO_OID)
+        .map(HeadFile::Detached).ok_or_else(|| malformed(0))
 }
 
-/// Validate a ref path stays inside the git directory (`refs/...` with no `..` or `\`).
+/// Validate Git ref syntax, including one-level names such as HEAD.
 pub fn ref_name_safe(name: &str) -> bool {
-    !name.is_empty()
-        && !name.starts_with('/')
-        && !name.ends_with('/')
-        && !name.contains('\\')
-        && name.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+    name != "@"
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.bytes().any(|b| b <= b' ' || b == 127 || b"~^:?*[\\".contains(&b))
+        && name.split('/').all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
+}
+
+pub(crate) fn valid_ref_name(name: &[u8]) -> bool {
+    name.starts_with(b"refs/") && core::str::from_utf8(name).is_ok_and(ref_name_safe)
 }
 
 /// Parse a `.git` file pointing to a worktree/submodule gitdir (`gitdir: <path>`).
 pub fn parse_gitdir_file(bytes: &[u8]) -> Result<&str, GitError> {
     let text = core::str::from_utf8(bytes)
         .map_err(|_| GitError { file: GitFile::GitPointer, at: 0, kind: ErrorKind::Malformed })?;
-    let first = text.lines().next().unwrap_or("");
+    let first = text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')).unwrap_or(text);
     let target = first
         .strip_prefix("gitdir:")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_start_matches(|c| c == ' ' || c == '\t'))
+        .filter(|s| !s.is_empty() && !s.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n')))
         .ok_or(GitError { file: GitFile::GitPointer, at: 0, kind: ErrorKind::Malformed })?;
     Ok(target)
+}
+
+pub(crate) fn packed_record(line: &[u8]) -> Option<(Oid, &str)> {
+    if line.get(40) != Some(&b' ') || !valid_ref_name(&line[41..]) {
+        return None;
+    }
+    let oid = Oid::parse_hex(&line[..40])?;
+    if oid == crate::storage::ZERO_OID {
+        return None;
+    }
+    Some((oid, core::str::from_utf8(&line[41..]).ok()?))
 }
 
 /// Look up `ref_name` in `.git/packed-refs` bytes using SIMD newline scanning.
@@ -71,7 +92,7 @@ pub fn lookup_packed_ref(packed_refs: &[u8], ref_name: &str) -> Option<Oid> {
     let target = ref_name.as_bytes();
     for line in crate::metadata_lines(packed_refs) {
         if line.len() > 41 && line[0] != b'#' && line[0] != b'^' && line[40] == b' ' && &line[41..] == target {
-            return Oid::parse_hex(&line[..40]);
+            return packed_record(line).map(|(oid, _)| oid);
         }
     }
     None
@@ -81,33 +102,18 @@ pub fn lookup_packed_ref(packed_refs: &[u8], ref_name: &str) -> Option<Oid> {
 ///
 /// Returns the tag short name (stripped of `refs/tags/`).
 pub fn find_packed_tag_for_oid<'p>(packed_refs: &'p [u8], target_oid: Oid) -> Option<&'p str> {
-    let target_hex = target_oid.hex();
-    let mut last_tag: Option<&'p [u8]> = None;
+    let mut last_tag = None;
     for line in crate::metadata_lines(packed_refs) {
-        if line.is_empty() || line[0] == b'#' {
-            continue;
-        }
-        if line[0] == b'^' {
-            if let Some(tag) = last_tag
-                && line.len() >= 41
-                && line[1..41].eq_ignore_ascii_case(&target_hex)
-            {
-                return core::str::from_utf8(tag).ok();
+        let previous = last_tag.take();
+        if let Some(peeled) = line.strip_prefix(b"^") {
+            if peeled.len() == 40 && Oid::parse_hex(peeled) == Some(target_oid) && previous.is_some() {
+                return previous;
             }
-            last_tag = None;
-            continue;
-        }
-        if line.len() > 41 && line[40] == b' ' {
-            if let Some(tag) = line[41..].strip_prefix(b"refs/tags/") {
-                if line[..40].eq_ignore_ascii_case(&target_hex) {
-                    return core::str::from_utf8(tag).ok();
-                }
-                last_tag = Some(tag);
-            } else {
-                last_tag = None;
+        } else if let Some((oid, name)) = packed_record(line) {
+            last_tag = name.strip_prefix("refs/tags/");
+            if oid == target_oid && last_tag.is_some() {
+                return last_tag;
             }
-        } else {
-            last_tag = None;
         }
     }
     None
@@ -180,7 +186,7 @@ impl<'a> RepoConfig<'a> {
             } else {
                 config_string(merge)
             };
-            if !ref_name_safe(ref_path.0.as_str()) {
+            if !valid_ref_name(ref_path.0.as_str().as_bytes()) {
                 return None;
             }
             Some(UpstreamRef {
@@ -228,19 +234,15 @@ fn parse_config_inner<'a>(bytes: &[u8], branch: Option<&str>) -> RepoConfig<'a> 
         }
 
         if line[0] == b'[' {
+            section = Section::Other;
             let Some(close) = memchr(b']', line) else {
                 continue;
             };
             let header = trim_ws(&line[1..close]);
             if header.eq_ignore_ascii_case(b"core") {
                 section = Section::Core;
-            } else if let Some(b_name) = branch
-                && let Some(sub) = parse_branch_section(header)
-                && sub == b_name.as_bytes()
-            {
+            } else if branch.is_some_and(|name| parse_branch_section(header) == Some(name.as_bytes())) {
                 section = Section::TargetBranch;
-            } else {
-                section = Section::Other;
             }
             continue;
         }
@@ -271,11 +273,10 @@ fn parse_config_inner<'a>(bytes: &[u8], branch: Option<&str>) -> RepoConfig<'a> 
                     } else if let Some(b) = parse_bool(val) {
                         cfg.autocrlf = if b { AutoCrlf::True } else { AutoCrlf::False };
                     }
-                } else if key.eq_ignore_ascii_case(b"excludesfile")
-                    && let Ok(s) = core::str::from_utf8(val)
-                    && !s.is_empty()
-                {
-                    cfg.excludes_file = Some(config_string(s));
+                } else if key.eq_ignore_ascii_case(b"excludesfile") && !val.is_empty() && !val.contains(&0) {
+                    if let Ok(s) = core::str::from_utf8(val) {
+                        cfg.excludes_file = Some(config_string(s));
+                    }
                 }
             }
             Section::TargetBranch => {
@@ -283,10 +284,10 @@ fn parse_config_inner<'a>(bytes: &[u8], branch: Option<&str>) -> RepoConfig<'a> 
                     if let Ok(s) = core::str::from_utf8(val) {
                         cfg.branch_remote = Some(config_string(s));
                     }
-                } else if key.eq_ignore_ascii_case(b"merge")
-                    && let Ok(s) = core::str::from_utf8(val)
-                {
-                    cfg.branch_merge = Some(config_string(s));
+                } else if key.eq_ignore_ascii_case(b"merge") {
+                    if let Ok(s) = core::str::from_utf8(val) {
+                        cfg.branch_merge = Some(config_string(s));
+                    }
                 }
             }
             Section::Other => {}
@@ -447,6 +448,26 @@ pub fn detect_repo_state(files: &StateFiles<'_>) -> Result<RepoState, GitError> 
 mod tests {
     use super::{StateFiles, detect_repo_state};
     use crate::{ErrorKind, GitFile, RepoState};
+
+    #[test]
+    fn ref_records_require_complete_names_and_oids() {
+        for name in [
+            "/refs/a", "refs//a", "refs/a..b", "refs/a.lock/b", "refs/a.lock", "refs/a.",
+            "refs/.git/a", "refs/a\\b", "refs/a\0b", "refs/a@{b", "refs/a:b", "refs/a b",
+        ] {
+            assert!(!super::ref_name_safe(name));
+        }
+        assert!(super::parse_head(b"ref: refs/heads/a.b\r\n").is_ok());
+        assert!(super::parse_head(b"ref: config\n").is_err());
+        assert!(super::parse_head(&[b'0'; 40]).is_err());
+        assert!(super::packed_record(b"0000000000000000000000000000000000000000 refs/heads/a").is_none());
+        assert!(super::parse_loose_ref(b"ref: refs/heads/a\nextra").is_err());
+        assert!(super::parse_gitdir_file(b"gitdir: ../repo/.git\n").is_ok());
+        assert!(super::parse_gitdir_file(b"gitdir: repo\0extra").is_err());
+        let packed = b"1111111111111111111111111111111111111111 refs/tags/a\n^2222222222222222222222222222222222222222x";
+        assert_eq!(super::find_packed_tag_for_oid(packed, super::Oid([0x22; 20])), None);
+        assert_eq!(super::find_packed_tag_for_oid(&packed[..packed.len() - 1], super::Oid([0x22; 20])), Some("a"));
+    }
 
     /// Class: a state file that exists but cannot be read as its format is an error naming it,
     /// not "absent". Removing the cause (a numeric line, or no file) removes the error.

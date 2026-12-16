@@ -194,14 +194,9 @@ pub fn parse_github_remote(url: &str) -> Option<GitHubRepo> using alloc: Alloc<'
     } else {
         return None;
     };
-    let rest = rest.trim_matches('/');
-    let mut parts = rest.split('/');
-    let owner = parts.next()?.trim();
-    let raw_repo = parts.next()?.trim();
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let (owner, raw_repo) = rest.split_once('/')?;
     let repo = raw_repo.strip_suffix(".git").unwrap_or(raw_repo);
-    if owner.is_empty() || repo.is_empty() {
-        return None;
-    }
     if !is_valid_github_slug(owner) || !is_valid_github_slug(repo) {
         return None;
     }
@@ -212,7 +207,8 @@ pub fn parse_github_remote(url: &str) -> Option<GitHubRepo> using alloc: Alloc<'
 }
 
 fn is_valid_github_slug(s: &str) -> bool {
-    !s.is_empty()
+    !matches!(s, "" | "." | "..")
+        && !s.eq_ignore_ascii_case(".git")
         && s.len() <= 100
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
@@ -298,7 +294,7 @@ pub fn author_badge_rgb(email_or_name: &str) -> [u8; 3] {
         [0x98, 0xc3, 0x79], // sage
     ];
     let h = email_or_name.trim().bytes().fold(blaze_hash::Fnv1a64::new(), |h, b| h.byte(b.to_ascii_lowercase())).get();
-    PALETTE[(h as usize) % PALETTE.len()]
+    PALETTE[usize::from(h.to_le_bytes()[0]) % PALETTE.len()]
 }
 
 /// Parse the output of:
@@ -313,8 +309,11 @@ pub fn parse_dir_commits_in(
     rel_dir: &str,
     max_entries: usize,
 ) -> Vec<DirCommit> using alloc: Alloc<'_> {
-    let prefix = rel_dir.trim_matches('/');
+    let prefix = rel_dir.strip_suffix('/').unwrap_or(rel_dir);
     let mut out = Vec::new();
+    if rel_dir.starts_with('/') || (!prefix.is_empty() && !repo_relative(prefix)) {
+        return out;
+    }
     let mut seen = LinearGuard::new(Set::<&str>::new(), |set| set.drop_with(alloc));
 
     for record in raw.split('\x1e') {
@@ -342,14 +341,22 @@ pub fn parse_dir_commits_in(
             continue;
         };
         let files_block = fields.next().unwrap_or("");
-        if full_sha.len() < 7 || short_sha.is_empty() {
+        if fields.next().is_some()
+            || !matches!(full_sha.len(), 40 | 64)
+            || !full_sha.bytes().all(|b| b.is_ascii_hexdigit())
+            || short_sha.len() < 4
+            || !full_sha.starts_with(short_sha)
+            || !bounded_header(author_name, author_email, subject)
+        {
             continue;
         }
-        let author_time_secs = time_str.parse::<i64>().unwrap_or(0);
+        let Ok(author_time_secs) = time_str.parse::<i64>() else {
+            continue;
+        };
 
         for line in files_block.lines() {
-            let clean = unquote_git_path(line.trim());
-            if clean.is_empty() {
+            let clean = unquote_git_path(line);
+            if !repo_relative(clean) {
                 continue;
             }
             let Some(child) = immediate_child(clean, prefix) else {
@@ -374,6 +381,24 @@ pub fn parse_dir_commits_in(
         }
     }
     out
+}
+
+// A log header can be repeated for every file or blamed line in a commit.
+// Bound the owned copy per result independently of the supplied row limit.
+fn bounded_header(author: &str, email: &str, subject: &str) -> bool {
+    author.len() <= 1024 && email.len() <= 1024 && subject.len() <= 8192
+}
+
+// The shell receives repository-relative names. Keep separators literal and
+// reject Git's C-style escapes until they can be decoded unambiguously.
+fn repo_relative(path: &str) -> bool {
+    path.split('/').all(|part| {
+        !part.is_empty()
+            && !part.ends_with(['.', ' '])
+            && !part.eq_ignore_ascii_case(".git")
+            && !part.eq_ignore_ascii_case("git~1")
+            && !part.bytes().any(|b| b.is_ascii_control() || matches!(b, b'\\' | b':'))
+    })
 }
 
 fn unquote_git_path(s: &str) -> &str {
@@ -450,19 +475,23 @@ fn parse_blame(
         let Some(final_line_s) = hparts.next() else {
             continue;
         };
-        if full_sha.len() < 7 || !full_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !(7..=64).contains(&full_sha.len()) || !full_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
-        let line_no = final_line_s.parse::<u32>().unwrap_or(0);
+        let Ok(line_no) = final_line_s.parse::<u32>() else {
+            continue;
+        };
+        if line_no == 0 {
+            continue;
+        }
 
         // Git omits unchanged headers for repeated commits.
         let meta = commits.entry(full_sha).or_insert_with(BlameCommitCache::default);
-        let mut author_time_secs = None;
-        let mut code_line: &str = "";
+        let mut code_line = None;
 
         for l in lines.by_ref() {
             if let Some(code) = l.strip_prefix('\t') {
-                code_line = code;
+                code_line = Some(code);
                 break;
             }
             if let Some(v) = l.strip_prefix("author ") {
@@ -470,44 +499,61 @@ fn parse_blame(
             } else if let Some(v) = l.strip_prefix("author-mail ") {
                 meta.author_email = v.trim().trim_matches(|c| c == '<' || c == '>');
             } else if let Some(v) = l.strip_prefix("author-time ") {
-                author_time_secs = v.trim().parse::<i64>().ok();
+                let Ok(time) = v.trim().parse::<i64>() else {
+                    return;
+                };
+                meta.author_time_secs = time;
             } else if let Some(v) = l.strip_prefix("summary ") {
                 meta.summary = v.trim();
             }
         }
 
-        if let Some(time) = author_time_secs {
-            meta.author_time_secs = time;
+        let Some(code_line) = code_line else {
+            break;
+        };
+        if !bounded_header(meta.author_name, meta.author_email, meta.summary) {
+            break;
         }
         emit(line_no, full_sha, meta, code_line);
         emitted += 1;
     }
 }
 
-/// Parse the persistent avatar disk cache `index.tsv`.
+fn valid_avatar_fields(key: &str, login: &str) -> bool {
+    key.len() == 16
+        && key.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        && (login.is_empty() || is_valid_github_slug(login))
+}
+
+/// Parse complete rows from the persistent avatar disk cache.
 pub fn parse_avatar_index_in(raw: &str) -> Vec<AvatarIndexRow> using alloc: Alloc<'_> {
     let mut out = Vec::new();
     for line in raw.lines() {
-        let l = line.trim();
-        if l.is_empty() || l.starts_with('#') {
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let mut parts = l.split('\t');
+        let mut parts = line.split('\t');
         let Some(key) = parts.next() else {
             continue;
         };
         let Some(ts_s) = parts.next() else {
             continue;
         };
-        let login = parts.next().unwrap_or("");
-        let status_s = parts.next().unwrap_or("miss");
+        let (Some(login), Some(status_s), None) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if !valid_avatar_fields(key, login) {
+            continue;
+        }
         let Ok(fetched_secs) = ts_s.parse::<i64>() else {
             continue;
         };
         let status = if status_s == "ok" {
             AvatarCacheStatus::Ok
-        } else {
+        } else if status_s == "miss" {
             AvatarCacheStatus::Miss
+        } else {
+            continue;
         };
         out.push(AvatarIndexRow {
             email_key: String::from_str(key),
@@ -519,10 +565,13 @@ pub fn parse_avatar_index_in(raw: &str) -> Vec<AvatarIndexRow> using alloc: Allo
     out
 }
 
-/// Serialize avatar cache index rows deterministically as TSV.
+/// Serialize valid avatar cache index rows deterministically as TSV.
 pub fn format_avatar_index_in(rows: &[AvatarIndexRow]) -> String using alloc: Alloc<'_> {
     let mut out = String::new();
     for r in rows {
+        if !valid_avatar_fields(r.email_key.as_str(), r.github_login.as_str()) {
+            continue;
+        }
         let st = match r.status {
             AvatarCacheStatus::Ok => "ok",
             AvatarCacheStatus::Miss => "miss",
@@ -584,14 +633,19 @@ pub fn parse_git_log_commits_in(
             continue;
         };
         let mut fields = header.splitn(3, '\x1f');
-        let Some(sha) = fields.next().map(str::trim).filter(|s| !s.is_empty()) else {
+        let Some(sha) = fields.next().map(str::trim) else {
             continue;
         };
-        let time_secs = fields
-            .next()
-            .and_then(|s| s.trim().parse::<i64>().ok())
-            .unwrap_or(0);
-        let subject = fields.next().unwrap_or("").trim();
+        if !(4..=64).contains(&sha.len()) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let (Some(timestamp), Some(subject)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let Ok(time_secs) = timestamp.trim().parse::<i64>() else {
+            continue;
+        };
+        let subject = subject.trim();
         let mut stat = ShortStat::default();
         for stat_line in lines {
             let trimmed = stat_line.trim();
@@ -637,8 +691,8 @@ pub fn parse_git_diff_numstat_in(stdout: &str) -> Vec<(String, u32, u32)> using 
         else {
             continue;
         };
-        let path = raw_path.trim_end_matches('\r');
-        if path.is_empty() || a_s == "-" || d_s == "-" {
+        let path = unquote_git_path(raw_path);
+        if !repo_relative(path) || a_s == "-" || d_s == "-" {
             continue;
         }
         if let (Ok(added), Ok(deleted)) = (a_s.parse::<u32>(), d_s.parse::<u32>()) {
@@ -651,6 +705,49 @@ pub fn parse_git_diff_numstat_in(stdout: &str) -> Vec<(String, u32, u32)> using 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_paths_require_complete_relative_components() {
+        for path in ["", "/", "a//b", "x/../y", "./a", "a/.GiT/config", "a\\b", "C:x", "a\0b", "git~1/a"] {
+            assert!(!repo_relative(path));
+        }
+        assert!(repo_relative(".github/workflows/ci.yml"));
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            for url in ["https://github.com/../repo", "git@github.com:org/a/b", "git://github.com/org/.."] {
+                let parsed = parse_github_remote(url);
+                let rejected = parsed.is_none();
+                parsed.drop_with(alloc);
+                assert!(rejected);
+            }
+            let rows = parse_git_diff_numstat_in("1\t2\ta/../b\n1\t2\t.git/x\n1\t2\tsrc/lib.rs\n");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].0.as_str(), "src/lib.rs");
+            rows.drop_with_fn(alloc, |(path, _, _)| path.drop_with(alloc));
+        }
+    }
+
+    #[test]
+    fn incomplete_metadata_never_creates_rows() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let commits = parse_git_log_commits_in("\x1eabcdef1\x1f9223372036854775808\x1fsubject", 1);
+            assert!(commits.is_empty());
+            commits.drop_with_alloc_elems(alloc);
+            let raw = "\x1eaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\x1faaaaaaa\x1fAlice\x1fa@b\x1f1\x1fok\x1f\nsafe/../x\nsrc/lib.rs\n";
+            let entries = parse_dir_commits_in(raw, "", 2);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].entry_name.as_str(), "src");
+            entries.drop_with_alloc_elems(alloc);
+            let lines = parse_blame_porcelain_in("abc1234 1 4294967296\n\tbad\nabc1234 1 1\nsummary incomplete", 3);
+            assert!(lines.is_empty());
+            lines.drop_with_alloc_elems(alloc);
+            let rows = parse_avatar_index_in("../a\t123\tbob\tok\n0123456789abcdef\t1\tbob\n0123456789abcdef\t1\t\tmiss\n");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].status, AvatarCacheStatus::Miss);
+            rows.drop_with_alloc_elems(alloc);
+        }
+    }
 
     #[test]
     fn parses_github_remotes() {

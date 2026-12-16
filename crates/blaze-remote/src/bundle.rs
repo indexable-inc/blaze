@@ -15,7 +15,7 @@
 
 use blaze_cas::plain::Namespace;
 use blaze_ids::ContentId;
-use blaze_own::{Alloc, FixedString, Vec};
+use blaze_own::{Alloc, BTreeSet, FixedString, Vec};
 
 #[cfg(feature = "sign")]
 use crate::{
@@ -82,6 +82,18 @@ pub struct Bundle<'a> {
     pub segments: Bounded<SegmentRef, SEGMENTS_MOST, Alloc<'a>>,
 }
 
+/// A segment is fetched once and consumed once, even when a sketch is used.
+pub(crate) fn checked_segments<'a>(segments: Vec<SegmentRef, Alloc<'a>>, alloc: Alloc<'a>) -> Result<Bounded<SegmentRef, SEGMENTS_MOST, Alloc<'a>>, Why> {
+    let segments = Bounded::new(segments)?;
+    let mut named = BTreeSet::new_in(alloc);
+    for segment in &segments {
+        if !named.insert(segment.digest()) {
+            return Err(Why::Malformed("a bundle names one segment twice"));
+        }
+    }
+    Ok(segments)
+}
+
 #[cfg(feature = "sign")]
 fn padded(out: &mut Vec<u8, Alloc<'_>>, text: &str) {
     let mut field = [0u8; 64];
@@ -131,6 +143,7 @@ impl<'a> Bundle<'a> {
     /// coordinates checked to be the ones asked for (an object binds where it lies).
     pub fn decode(object: &str, bytes: &[u8], namespace: Namespace, id: &BundleId, alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<(Bundle<'a>, PublicKey), Refusal> {
         let refuse = |why| Refusal::new(object, None, why);
+        id.object(namespace).map_err(|why| refuse(Why::Name(why)))?;
         if bytes.len() as u64 > MANIFEST_MOST {
             return Err(refuse(Why::TooLarge { len: bytes.len() as u64, most: MANIFEST_MOST }));
         }
@@ -161,7 +174,7 @@ impl<'a> Bundle<'a> {
             let at = HEADER + i * ROW;
             segments.push(SegmentRef::decode(&bytes[at..at + ROW]).map_err(|why| refuse(Why::Wire(why)))?);
         }
-        let segments = Bounded::new(segments).map_err(refuse)?;
+        let segments = checked_segments(segments, alloc).map_err(refuse)?;
         Ok((Bundle { namespace, id: id.clone(), issued: u64_at(bytes, 16), keys_serial: u64_at(bytes, 24), segments }, signer))
     }
 }

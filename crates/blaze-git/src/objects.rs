@@ -7,8 +7,8 @@
 
 use core::cmp::Ordering;
 
-use blaze_git_fetch::Oid;
-use blaze_hash::{BuildKeyHasher, cap::Map};
+use blaze_git_fetch::{Kind as ObjectKind, Oid, oid_of};
+use blaze_hash::{BuildKeyHasher, cap::{Map, Set}};
 use blaze_memchr::memchr;
 use blaze_own::{
     Alloc,
@@ -25,11 +25,45 @@ use crate::{
 };
 
 pub(crate) fn parse_commit(oid: Oid, body: &[u8]) -> Result<blaze_git_fetch::store::Commit<'_>, GitError> {
-    blaze_git_fetch::store::Commit::parse(body).map_err(|(at, why)| GitError {
+    if oid_of(ObjectKind::Commit, body) != oid {
+        return Err(GitError {
+            file: GitFile::CommitObject(oid), at: 0, kind: ErrorKind::ChecksumMismatch,
+        });
+    }
+    parse_commit_body(oid, body)
+}
+
+pub(crate) fn parse_commit_body(oid: Oid, body: &[u8]) -> Result<blaze_git_fetch::store::Commit<'_>, GitError> {
+    let parsed = blaze_git_fetch::store::Commit::parse(body).map_err(|(at, why)| GitError {
         file: GitFile::CommitObject(oid),
         at,
         kind: ErrorKind::CommitParse(why),
-    })
+    })?;
+    // The fetch parser stops after the committer. Require a complete header
+    // block and keep extension headers from redefining the parsed fields.
+    let malformed = |at| GitError {
+        file: GitFile::CommitObject(oid), at: at as u64, kind: ErrorKind::Malformed,
+    };
+    if parsed.tree == crate::storage::ZERO_OID || parsed.parents().any(|p| p == crate::storage::ZERO_OID) {
+        return Err(malformed(0usize));
+    }
+    let mut pos = 0usize;
+    let mut extensions = false;
+    while pos < body.len() {
+        let n = memchr(b'\n', &body[pos..]).ok_or_else(|| malformed(pos))?;
+        let line = &body[pos..pos + n];
+        if line.is_empty() {
+            return Ok(parsed);
+        }
+        if line.contains(&0) || (extensions && (line.starts_with(b"tree ")
+            || line.starts_with(b"parent ") || line.starts_with(b"author ")
+            || line.starts_with(b"committer "))) {
+            return Err(malformed(pos));
+        }
+        extensions |= line.starts_with(b"committer ");
+        pos += n + 1;
+    }
+    Err(malformed(pos))
 }
 
 /// One entry in a raw Git tree object (`<octal-mode> <name>\0<20-byte-oid>`).
@@ -52,14 +86,20 @@ pub struct TreeIter<'b> {
     bytes: &'b [u8],
     pos: usize,
     tree_oid: Oid,
+    previous: Option<TreeEntry<'b>>,
 }
 
 impl<'b> TreeIter<'b> {
     pub fn new(tree_oid: Oid, bytes: &'b [u8]) -> TreeIter<'b> {
-        TreeIter { bytes, pos: 0, tree_oid }
+        TreeIter { bytes, pos: 0, tree_oid, previous: None }
     }
 
     pub fn next_entry(&mut self) -> Result<Option<TreeEntry<'b>>, GitError> {
+        if self.pos == 0 && oid_of(ObjectKind::Tree, self.bytes) != self.tree_oid {
+            return Err(GitError {
+                file: GitFile::TreeObject(self.tree_oid), at: 0, kind: ErrorKind::ChecksumMismatch,
+            });
+        }
         if self.pos >= self.bytes.len() {
             return Ok(None);
         }
@@ -70,24 +110,18 @@ impl<'b> TreeIter<'b> {
             at: start as u64,
             kind: ErrorKind::Malformed,
         })?;
-        let mut mode: u32 = 0;
-        if sp == 0 || sp > 7 {
-            return Err(GitError {
+        let mode = match &rest[..sp] {
+            b"40000" => 0o040000,
+            b"100644" => 0o100644,
+            b"100755" => 0o100755,
+            b"120000" => 0o120000,
+            b"160000" => 0o160000,
+            _ => return Err(GitError {
                 file: GitFile::TreeObject(self.tree_oid),
                 at: start as u64,
                 kind: ErrorKind::Malformed,
-            });
-        }
-        for &b in &rest[..sp] {
-            if !(b'0'..=b'7').contains(&b) {
-                return Err(GitError {
-                    file: GitFile::TreeObject(self.tree_oid),
-                    at: start as u64,
-                    kind: ErrorKind::Malformed,
-                });
-            }
-            mode = (mode << 3) | u32::from(b - b'0');
-        }
+            }),
+        };
         let name_start = start + sp + 1;
         let nul = memchr(0, &self.bytes[name_start..]).ok_or(GitError {
             file: GitFile::TreeObject(self.tree_oid),
@@ -95,8 +129,17 @@ impl<'b> TreeIter<'b> {
             kind: ErrorKind::Malformed,
         })?;
         let name = &self.bytes[name_start..name_start + nul];
+        if !crate::valid_git_component(name) || self.previous.is_some_and(|prev| {
+            prev.name == name
+                || git_tree_name_cmp(prev.name, prev.is_dir(), name, mode == 0o040000) != Ordering::Less
+                || (mode == 0o040000 && prev.name.starts_with(name) && self.has_file(name))
+        }) {
+            return Err(GitError {
+                file: GitFile::TreeObject(self.tree_oid), at: name_start as u64, kind: ErrorKind::Malformed,
+            });
+        }
         let oid_start = name_start + nul + 1;
-        if oid_start + 20 > self.bytes.len() {
+        if self.bytes.len() - oid_start < 20 {
             return Err(GitError {
                 file: GitFile::TreeObject(self.tree_oid),
                 at: oid_start as u64,
@@ -104,8 +147,30 @@ impl<'b> TreeIter<'b> {
             });
         }
         let oid = Oid(self.bytes[oid_start..oid_start + 20].try_into().expect("20 bytes"));
+        if oid == crate::storage::ZERO_OID {
+            return Err(GitError {
+                file: GitFile::TreeObject(self.tree_oid), at: oid_start as u64, kind: ErrorKind::Malformed,
+            });
+        }
         self.pos = oid_start + 20;
-        Ok(Some(TreeEntry { mode, name, oid }))
+        self.previous = Some(TreeEntry { mode, name, oid });
+        Ok(self.previous)
+    }
+
+    // Only a file and directory can be separated in Git order, and every intervening
+    // name must extend the file name (e.g. a, a.c, a/). Revisit the validated prefix
+    // only in this case so the streaming API needs no allocator.
+    fn has_file(&self, name: &[u8]) -> bool {
+        let mut prior = &self.bytes[..self.pos];
+        while !prior.is_empty() {
+            let nul = memchr(0, prior).expect("validated tree entry");
+            // All accepted leaf modes are six digits followed by a space.
+            if prior[5] != b' ' && &prior[7..nul] == name {
+                return true;
+            }
+            prior = &prior[nul + 21..];
+        }
+        false
     }
 }
 
@@ -136,7 +201,7 @@ pub struct StagedCounts {
 impl StagedCounts {
     #[inline]
     pub const fn total(self) -> u32 {
-        self.added + self.modified + self.deleted + self.typechanged
+        self.added.saturating_add(self.modified).saturating_add(self.deleted).saturating_add(self.typechanged)
     }
 }
 
@@ -151,15 +216,16 @@ pub struct DiffDir<'a> {
 }
 
 impl<'a> DiffDir<'a> {
-    fn child_path(&self, name: &[u8]) -> Guarded<'a, String> using alloc: Alloc<'a> {
+    fn child_path(&self, name: &[u8]) -> Result<Guarded<'a, String>, GitError> using alloc: Alloc<'a> {
+        let name = core::str::from_utf8(name).map_err(|_| GitError {
+            file: GitFile::TreeObject(self.tree_oid), at: 0, kind: ErrorKind::Malformed,
+        })?;
         let mut path = guard(String::from_str(self.prefix.0.as_str()), alloc);
         if !path.0.is_empty() {
             path.0.push('/');
         }
-        if let Ok(s) = core::str::from_utf8(name) {
-            path.0.push_str(s);
-        }
-        path
+        path.0.push_str(name);
+        Ok(path)
     }
 }
 
@@ -171,6 +237,7 @@ pub struct StagedDiff<'a> {
     pub staged_entries: Guarded<'a, Vec<(Guarded<'a, String>, FileStatus)>>,
     detail: Detail,
     limits: Limits,
+    remaining_dirs: u32,
 }
 
 impl<'a> StagedDiff<'a> {
@@ -204,6 +271,7 @@ impl<'a> StagedDiff<'a> {
             staged_entries: guard(Vec::new(), alloc),
             detail,
             limits,
+            remaining_dirs: limits.most_worktree_entries,
         };
         if plant.has(GitStatusPlant::SkipStagedDiff) {
             return diff;
@@ -237,11 +305,23 @@ impl<'a> StagedDiff<'a> {
     /// Collect all tree OIDs needed by currently queued directories.
     pub fn needed_trees(&self, out: &mut Vec<Oid>) using alloc: Alloc<'_> {
         out.clear();
+        let mut seen = guard(Set::with_hasher(BuildKeyHasher::default()), alloc);
+        self.append_missing_trees(out, &mut seen.0, |_| false);
+    }
+
+    /// Preserve queue order across repeated subtrees, sharing the request set with
+    /// the commit walker. Cached trees need no slot in the batch.
+    pub(crate) fn append_missing_trees(
+        &self,
+        out: &mut Vec<Oid>,
+        seen: &mut Set<Oid, BuildKeyHasher>,
+        cached: impl Fn(&Oid) -> bool,
+    ) using alloc: Alloc<'_> {
         if self.is_done() {
             return;
         }
         for item in self.queue.0.iter() {
-            if !out.contains(&item.tree_oid) {
+            if !cached(&item.tree_oid) && seen.insert(item.tree_oid) {
                 out.push(item.tree_oid);
             }
         }
@@ -281,6 +361,11 @@ impl<'a> StagedDiff<'a> {
                     kind: ErrorKind::ObjectMissing(dir.tree_oid),
                 });
             };
+            if tree_bytes.len() as u64 > self.limits.most_object_bytes {
+                return Err(GitError {
+                    file: GitFile::TreeObject(dir.tree_oid), at: 0, kind: ErrorKind::BudgetExceeded,
+                });
+            }
             self.diff_one_dir(index, dir, tree_bytes)?;
         }
         Ok(())
@@ -297,6 +382,11 @@ impl<'a> StagedDiff<'a> {
         let mut tree_iter = TreeIter::new(dir.tree_oid, tree_bytes);
         let mut next_tree = tree_iter.next_entry()?;
         let mut idx_pos = dir.index_start;
+        let mut pending_group: Option<(&[u8], bool, usize, usize)> = None;
+        let bad_index = GitError { file: GitFile::Index, at: idx_pos as u64, kind: ErrorKind::Malformed };
+        if dir.index_end > index.entries.len() {
+            return Err(bad_index);
+        }
 
         loop {
             if self.detail == Detail::Presence && self.counts.total() > 0 {
@@ -304,9 +394,11 @@ impl<'a> StagedDiff<'a> {
             }
 
             // Determine next index group (either a direct file entry or a subdirectory span).
-            let idx_group = if idx_pos < dir.index_end {
+            let idx_group = if pending_group.is_some() {
+                pending_group.take()
+            } else if idx_pos < dir.index_end {
                 let first_path = index.path_bytes(&index.entries[idx_pos]);
-                let rel = &first_path[prefix_len..];
+                let rel = first_path.get(prefix_len..).ok_or(bad_index)?;
                 if let Some(slash) = memchr(b'/', rel) {
                     let sub_name = &rel[..slash];
                     let sub_full_len = prefix_len + slash;
@@ -343,6 +435,8 @@ impl<'a> StagedDiff<'a> {
                 (Some(te), Some((idx_name, idx_is_dir, g_start, g_end))) => {
                     match git_tree_name_cmp(te.name, te.is_dir(), idx_name, idx_is_dir) {
                         Ordering::Less => {
+                            // A run of HEAD-only siblings must not rescan the same index span.
+                            pending_group = idx_group;
                             self.record_head_only(index, te, dir)?;
                             next_tree = tree_iter.next_entry()?;
                         }
@@ -359,7 +453,8 @@ impl<'a> StagedDiff<'a> {
                                 let pruned = child_cache.is_some_and(|c_idx| {
                                     index
                                         .cache_tree
-                                        .and_then(|nodes| nodes[c_idx as usize].oid)
+                                        .and_then(|nodes| nodes.get(c_idx as usize))
+                                        .and_then(|node| node.oid)
                                         == Some(te.oid)
                                 });
                                 if !pruned {
@@ -431,17 +526,13 @@ impl<'a> StagedDiff<'a> {
     ) -> Result<(), GitError> using alloc: Alloc<'a>
     {
         if te.is_dir() {
-            if self.detail == Detail::Presence && index.conflicts.is_empty() {
-                // Any non-empty tree in Git has at least 1 blob leaf.
-                self.counts.deleted = self.counts.deleted.saturating_add(1);
-                return Ok(());
-            }
+            // Even a non-empty Git tree may consist entirely of empty directories.
             self.enqueue_subdir(dir, te.name, te.oid, None, 0, 0)
         } else {
             // Skip paths that are unmerged conflicts in the index (stages 1..=3): Git reports
             // them as unmerged (`UU`/`UD`/etc.), not as staged deletions.
             if !index.conflicts.is_empty() || self.detail == Detail::Full {
-                let full = dir.child_path(te.name);
+                let full = dir.child_path(te.name)?;
                 if !index.conflicts.is_empty() && index.has_conflict(full.0.as_bytes()) {
                     return Ok(());
                 }
@@ -480,21 +571,23 @@ impl<'a> StagedDiff<'a> {
         index_end: usize,
     ) -> Result<(), GitError> using alloc: Alloc<'a>
     {
-        let next_depth = parent.depth.saturating_add(1);
-        if next_depth > self.limits.most_dir_depth {
+        if parent.depth >= self.limits.most_dir_depth {
             return Err(GitError {
                 file: GitFile::TreeObject(tree_oid),
                 at: 0,
                 kind: ErrorKind::DepthExceeded { most: self.limits.most_dir_depth },
             });
         }
+        self.remaining_dirs = self.remaining_dirs.checked_sub(1).ok_or(GitError {
+            file: GitFile::TreeObject(tree_oid), at: 0, kind: ErrorKind::BudgetExceeded,
+        })?;
         self.queue.0.push(DiffDir {
-            prefix: parent.child_path(name),
+            prefix: parent.child_path(name)?,
             tree_oid,
             cache_node,
             index_start,
             index_end,
-            depth: next_depth,
+            depth: parent.depth + 1,
         });
         Ok(())
     }
@@ -544,6 +637,7 @@ impl PartialOrd for QueueItem {
 pub struct CommitInfo {
     pub generation: u32,
     pub commit_time: u64,
+    /// Values above eight mean the fixed array cannot represent this commit.
     pub parent_count: u8,
     pub parents: [Oid; 8],
 }
@@ -552,8 +646,12 @@ impl CommitInfo {
     pub fn from_raw_commit(commit: &blaze_git_fetch::store::Commit<'_>) -> CommitInfo {
         let mut parents = [Oid([0u8; 20]); 8];
         let mut count = 0u8;
-        for p in commit.parents().take(8) {
-            parents[usize::from(count)] = p;
+        for p in commit.parents() {
+            let Some(slot) = parents.get_mut(usize::from(count)) else {
+                count += 1;
+                break;
+            };
+            *slot = p;
             count += 1;
         }
         CommitInfo {
@@ -573,11 +671,13 @@ impl CommitInfo {
         graph.parents_into(layer_idx, &gc, scratch);
         let mut parents = [Oid([0u8; 20]); 8];
         let mut count = 0u8;
-        for &p_pos in scratch.iter().take(8) {
-            if let Some(p_oid) = graph.oid_of(p_pos) {
-                parents[usize::from(count)] = p_oid;
+        for &p_pos in scratch.iter() {
+            let Some(slot) = parents.get_mut(usize::from(count)) else {
                 count += 1;
-            }
+                break;
+            };
+            *slot = graph.oid_of(p_pos)?;
+            count += 1;
         }
         Some(CommitInfo {
             generation: gc.generation,
@@ -709,9 +809,8 @@ impl<'a> AheadBehindWalker<'a> {
                 }
             } else {
                 still_waiting.push((oid, color));
-                if !self.pending_lookup.contains(&oid) {
-                    self.pending_lookup.push(oid);
-                }
+                // Filtering a distinct batch preserves first-seen order and uniqueness.
+                self.pending_lookup.push(oid);
             }
         }
         self.pending_push = still_waiting;
@@ -722,10 +821,7 @@ impl<'a> AheadBehindWalker<'a> {
         // Main paint-down-to-common loop.
         while self.non_common_in_heap > 0 {
             if self.explored >= self.most_commits {
-                let (ahead, behind) = self.tally();
-                let div = Divergence::Capped { ahead_at_least: ahead, behind_at_least: behind };
-                self.done = Some(div);
-                return WalkStep::Done(div);
+                return self.capped();
             }
             let Some(item) = self.heap.0.pop() else {
                 break;
@@ -745,6 +841,9 @@ impl<'a> AheadBehindWalker<'a> {
                 return WalkStep::NeedCommits;
             };
 
+            if usize::from(info.parent_count) > info.parents.len() {
+                return self.capped();
+            }
             let parent_limit = if plant.has(GitStatusPlant::SkipMergeSecondParent) {
                 usize::from(info.parent_count.min(1))
             } else {
@@ -780,9 +879,9 @@ impl<'a> AheadBehindWalker<'a> {
                     }
                 } else {
                     self.pending_push.push((parent, next_color));
-                    if !self.pending_lookup.contains(&parent) {
-                        self.pending_lookup.push(parent);
-                    }
+                    // Each batch comes from one commit. A repeated parent already
+                    // has my_color and skips this branch at the color comparison.
+                    self.pending_lookup.push(parent);
                     need_fetch = true;
                 }
             }
@@ -807,13 +906,20 @@ impl<'a> AheadBehindWalker<'a> {
         if let Some(&info) = self.info_cache.0.get(&oid) {
             return Some(info);
         }
-        if let Some(g) = graph
-            && let Some(info) = CommitInfo::from_graph(g, &oid, &mut self.scratch_parents)
-        {
-            self.info_cache.0.insert(oid, info);
-            return Some(info);
+        if let Some(g) = graph {
+            if let Some(info) = CommitInfo::from_graph(g, &oid, &mut self.scratch_parents) {
+                self.info_cache.0.insert(oid, info);
+                return Some(info);
+            }
         }
         None
+    }
+
+    fn capped(&mut self) -> WalkStep {
+        // Pending walks can still repaint every observed single-sided ancestor as common.
+        let div = Divergence::Capped { ahead_at_least: 0, behind_at_least: 0 };
+        self.done = Some(div);
+        WalkStep::Done(div)
     }
 
     fn tally(&self) -> (u32, u32) {

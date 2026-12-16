@@ -401,8 +401,8 @@ fn sim_udp_multicast_have_has_drives_fetch_machine() {
         let until = blaze_core::wait::Deadline::after(sim.now(), Duration::from_secs(1));
         sim.poll(&mut done_buf, until);
         for c in done_buf.drain(..) {
-            match (c.tag, c.done) {
-                (Tag(10), Done::Datagrams(b)) => {
+            if let Done::Datagrams(b) = c.done {
+                if let Tag(10) = c.tag {
                     let (head, raw) = b.each().next().expect("HAVE datagram");
                     let have = peer::decode_have(raw).expect("valid HAVE");
                     let mut mask = 0u32;
@@ -421,13 +421,11 @@ fn sim_udp_multicast_have_has_drives_fetch_machine() {
                     let mut out = Batch::new();
                     out.push(head.peer, Ecn::NotEct, &reply);
                     effects.push(CoreEffect::SendTo { sock: peer_sock, batch: out, tag: Tag(13) });
-                }
-                (Tag(11), Done::Datagrams(b)) => {
+                } else if let Tag(11) = c.tag {
                     let (head, raw) = b.each().next().expect("HAS datagram");
                     let has = peer::decode_has(raw).expect("valid HAS");
                     client_got_has = Some((head.peer, has));
                 }
-                _ => {}
             }
         }
     }

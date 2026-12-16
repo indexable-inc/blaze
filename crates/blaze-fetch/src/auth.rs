@@ -1319,7 +1319,14 @@ pub fn parse_credential_response_in(
             "token" => match val.event {
                 JsonEvent::Text(text) => token = Some(text.to_string_in(alloc)),
                 JsonEvent::Null => {}
-                _ => return Err(proto_err("`token` field must be a string")),
+                JsonEvent::Bool(_)
+                | JsonEvent::Int(_)
+                | JsonEvent::Float(_)
+                | JsonEvent::Key(_)
+                | JsonEvent::StartList
+                | JsonEvent::EndList
+                | JsonEvent::StartMap
+                | JsonEvent::EndMap => return Err(proto_err("`token` field must be a string")),
             },
             "errors" => {
                 if matches!(val.event, JsonEvent::StartList) {
@@ -1384,7 +1391,7 @@ fn skip_json_value(reader: &mut JsonReader<'_, Alloc<'_>>, event: JsonEvent<'_>)
         while reader.depth() > base {
             match reader.next() {
                 Ok(Some(_)) => {}
-                _ => return Err(()),
+                Ok(None) | Err(_) => return Err(()),
             }
         }
     }
@@ -1830,7 +1837,7 @@ impl<'t> TomlCursor<'t> {
                                     self.at += 1;
                                     true
                                 }
-                                _ => {
+                                Some(_) | None => {
                                     strings.drop_with_alloc_elems(alloc);
                                     return Err(self.err(self.at));
                                 }
@@ -1891,7 +1898,7 @@ impl<'t> TomlCursor<'t> {
                                     self.at += 1;
                                     state = ParseValState::AfterValue(None);
                                 }
-                                _ => return Err(self.err(self.at)),
+                                Some(_) | None => return Err(self.err(self.at)),
                             }
                         }
                     }

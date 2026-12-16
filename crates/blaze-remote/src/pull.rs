@@ -186,7 +186,12 @@ impl<'a> Fetch<'a> {
             Reply::Got { bytes, .. } => bytes,
             other => return Err(failed(if is_bytes { object } else { st_object }, other)),
         };
-        let (_, arriving) = self.arriving.get_mut(&digest).ok_or(Failure::Misused(Misuse::SegmentNotAsked { object }))?;
+        let (want, arriving) = self.arriving.get_mut(&digest).ok_or(Failure::Misused(Misuse::SegmentNotAsked { object }))?;
+        let wanted = if is_bytes { want.size() } else { Statement::LEN as u64 };
+        if got.len() as u64 != wanted {
+            let name = if is_bytes { object } else { st_object };
+            return Err(Refusal::new(&name, None, Why::Length { len: got.len() as u64, wanted }).into());
+        }
         if is_bytes {
             arriving.bytes = Some(got);
         } else {
@@ -218,6 +223,11 @@ impl<'a> Machine<'a> for Fetch<'a> {
     type Item = Fetched<'a>;
 
     fn step(&mut self, now_ms: u64, replies: Replies<'a>) -> Step<'a, usize> {
+        if self.handed == 0 && self.pending.is_empty() {
+            if let Err(why) = name::space(self.namespace) {
+                return Step::Done(Err(Refusal::new("segment fetch", None, Why::Name(why)).into()));
+            }
+        }
         for (ticket, reply) in replies {
             let part = match self.pending.take(ticket) {
                 Ok(it) => it,
@@ -262,10 +272,14 @@ impl<'a> Machine<'a> for GetOne<'a> {
     type Item = ();
 
     fn step(&mut self, now_ms: u64, replies: Replies<'a>) -> Step<'a, Vec<u8, Alloc<'a>>> {
-        // One ask, so at most one answer: the first ends the machine.
-        if let Some((ticket, reply)) = replies.into_iter().next() {
+        // One ask, so every reply after the first has an unknown or reused ticket.
+        let mut replies = replies.into_iter();
+        if let Some((ticket, reply)) = replies.next() {
             if let Err(failure) = self.pending.take(ticket) {
                 return Step::Done(Err(failure));
+            }
+            if let Some((extra, _)) = replies.next() {
+                return Step::Done(Err(Failure::Misused(Misuse::UnknownTicket(extra))));
             }
             return match reply {
                 Reply::Got { bytes, .. } => Step::Done(Ok(bytes)),
@@ -352,6 +366,9 @@ impl<'b, 'a> Remote<'b, 'a> {
         self.report.counts = self.bucket.counts();
         let answer = answer?;
         for entry in &answer.found {
+            self.check_location(namespace, entry.segment())?;
+        }
+        for entry in &answer.found {
             self.located.insert(entry.segment().digest(), namespace);
         }
         self.report.found += answer.found.len();
@@ -399,13 +416,16 @@ impl<'b, 'a> Remote<'b, 'a> {
         }
         let bytes = self.get(Op::Get { name: object, range: None, most: crate::bundle::MANIFEST_MOST }, object)?;
         let (bundle, signer) = Bundle::decode(&object, &bytes, namespace, id, alloc, self.ledger)?;
-        let held_serial = self.trusted.list(namespace).map(|it| it.serial);
-        if held_serial.is_none_or(|serial| serial < bundle.keys_serial) {
-            let keys_object = name::keys(namespace, bundle.keys_serial).map_err(|it| Refusal::new("the key list a bundle names", None, Why::Name(it)))?;
+        let serial = bundle.keys_serial.max(self.trusted.seen(namespace));
+        if self.trusted.list(namespace).is_none_or(|list| list.serial < serial) {
+            let keys_object = name::keys(namespace, serial).map_err(|it| Refusal::new("the bundle's required key list", None, Why::Name(it)))?;
             let keys = self.get(Op::Get { name: keys_object, range: None, most: crate::trust::KEY_LIST_MOST }, keys_object)?;
-            self.trusted.take_list(&keys_object, namespace, &keys, self.ledger)?;
+            self.trusted.take_named_list(&keys_object, namespace, serial, &keys, self.ledger)?;
         }
         self.trusted.list(namespace).ok_or(Failure::Misused(Misuse::NoKeyList))?.allows(&object, &signer, Roles::BUILD, bundle.issued)?;
+        for segment in &bundle.segments {
+            self.check_location(namespace, segment)?;
+        }
         let sketch = if bundle::has_sketch(&bytes) && (known.is_some() || self.held.values().any(|it| it.namespace == namespace)) {
             Some(self.reconcile_bundle(&bundle, &bytes, known)?)
         } else {
@@ -542,6 +562,17 @@ impl<'b, 'a> Remote<'b, 'a> {
         got
     }
 
+    // Source addresses reads by digest alone. A later lookup must never redirect a
+    // pending read or cause a held segment to be served under another namespace.
+    fn check_location(&self, namespace: Namespace, segment: &SegmentRef) -> Result<(), Refusal> {
+        if let Some(found) = self.located.get(&segment.digest()) {
+            if *found != namespace {
+                return Err(Refusal::new("segment location", None, Why::Namespace { found: found.0, wanted: namespace.0 }));
+            }
+        }
+        Ok(())
+    }
+
     fn located(&self, segment: &SegmentId) -> Result<Namespace, StoreError> {
         self.located.get(segment).copied().ok_or(StoreError::Other {
             what: "a segment asked of the remote source before a find or a bundle named it: its namespace is not known, so it is not fetched",
@@ -631,9 +662,12 @@ impl Source for Remote<'_, '_> {
         let id = segment.digest();
         let len = match range.end.checked_sub(range.start) {
             Some(len) if range.end <= segment.size() && len == out.len() as u64 => len,
-            _ => return Err(StoreError::Other { what: "a fetch whose range is not inside its segment, or not its buffer's length" }),
+            Some(_) | None => return Err(StoreError::Other { what: "a fetch whose range is not inside its segment, or not its buffer's length" }),
         };
         let namespace = self.located(&id)?;
+        if len == 0 {
+            return Ok(());
+        }
         if let Some(held) = self.held.get(&id) {
             if held.bytes.len() as u64 != segment.size() {
                 return Err(StoreError::Fetched { segment: id, len: held.bytes.len() as u64, wanted: segment.size() });

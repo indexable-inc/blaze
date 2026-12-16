@@ -142,7 +142,8 @@ fn run<'a>(tape: &Tape, reader: &mut Reader<'_>, world: &World<'_>, keys: &[Cont
         for ask in asks.iter() {
             let bound = match ask.object {
                 Object::Segment(_) => limits.range_most.max(limits.record_most),
-                _ => most_ask,
+                Object::Head | Object::Prefix | Object::Manifest(_) | Object::SegmentWire(_)
+                | Object::Summary(_) | Object::Index(_) | Object::PackIndex(_) => most_ask,
             };
             if ask.len > bound {
                 return Err(Broke::Oracle(std::format!("an ask past its limit: {} bytes of {} (bound {bound})", ask.len, ask.object)));
@@ -163,27 +164,25 @@ fn run<'a>(tape: &Tape, reader: &mut Reader<'_>, world: &World<'_>, keys: &[Cont
                 Object::Index(_) | Object::PackIndex(_) => 4,
                 Object::Segment(_) | Object::SegmentWire(_) => 5,
             };
-            if let Mood::Hostile(target) = mood
-                && (target == 0 || target == kind)
-            {
+            if matches!(mood, Mood::Hostile(target) if target == 0 || target == kind) {
                 match tape.below(18, "misbehave") {
                     0 => delay = limits.ask_ns + 1 + tape.below(limits.ask_ns, "slow"),
                     1 => reply = Err(OriginError::Missing),
                     2 => reply = Err(OriginError::Unreadable),
                     3 => {
-                        if let Ok(bytes) = &mut reply
-                            && !bytes.is_empty()
-                        {
-                            let keep = tape.below(bytes.len() as u64, "short") as usize;
-                            bytes.truncate(keep);
+                        if let Ok(bytes) = &mut reply {
+                            if !bytes.is_empty() {
+                                let keep = tape.below(bytes.len() as u64, "short") as usize;
+                                bytes.truncate(keep);
+                            }
                         }
                     }
                     4 | 6 | 7 => {
-                        if let Ok(bytes) = &mut reply
-                            && !bytes.is_empty()
-                        {
-                            let at = tape.index(bytes.len(), "flip at");
-                            bytes[at] ^= 1 << tape.below(8, "flip bit");
+                        if let Ok(bytes) = &mut reply {
+                            if !bytes.is_empty() {
+                                let at = tape.index(bytes.len(), "flip at");
+                                bytes[at] ^= 1 << tape.below(8, "flip bit");
+                            }
                         }
                     }
                     5 => continue, // never answered
@@ -434,6 +433,49 @@ fn trusted_world(seed: u8, records: usize) -> (Signer, Objects<'static>, Truth<'
 
 fn head_bytes<'a>(objects: &Objects<'a>) -> Vec<u8, Alloc<'a>> {
     objects["head"].clone()
+}
+
+#[test]
+fn a_manifest_needs_a_full_header_and_the_signed_generation() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut bytes = Vec::new_in(alloc);
+    form::encode_manifest(NS, 1, &[], &mut bytes);
+    for len in [0, form::MANIFEST_HEADER - 1, form::MANIFEST_HEADER] {
+        let manifest = ContentId::of(form::MANIFEST_DOMAIN, &bytes[..len]);
+        let head = Head { namespace: NS, generation: 2, manifest, manifest_len: len as u64, signer: PublicKey([0; 32]) };
+        assert!(matches!(form::decode_manifest(&bytes[..len], &head, &mut Vec::new_in(alloc)), Err(Refused::Malformed { .. })));
+    }
+}
+
+#[test]
+fn a_batch_cannot_be_replaced_or_dispatch_after_its_deadline() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let ledger = Ledger::new(alloc);
+    let check = Ed25519Keys { namespace: NS, keys: &[], ledger: &ledger };
+    let mut reader = Reader::new_in(NS, &check, Limits::DEFAULT, alloc);
+    let mut asks = Vec::new_in(alloc);
+    reader.begin(&[ContentId([1; 32])], 0).expect("first batch");
+    assert_eq!(reader.begin(&[], 0), Err(super::BatchError::Busy));
+    assert_eq!(reader.poll(Limits::DEFAULT.batch_ns, &mut asks), Poll::Done);
+    assert!(asks.is_empty());
+    assert!(matches!(reader.answer(0), Answer::Unfetched(super::Unfetched::Late { .. })));
+    reader.begin(&[ContentId([2; 32])], Limits::DEFAULT.batch_ns).expect("next batch");
+    assert!(matches!(reader.poll(Limits::DEFAULT.batch_ns, &mut asks), Poll::Waiting { .. }));
+    let ask = asks[0];
+    asks.clear();
+    assert_eq!(reader.poll(ask.deadline_ns - 1, &mut asks), Poll::Waiting { until: ask.deadline_ns });
+    assert!(asks.is_empty());
+    reader.with_pending_buffers(&[ask.id.wrapping_add(1), ask.id, ask.id], alloc, |batch| {
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].id, ask.id);
+    });
+    reader.replied(ask.id, Ok(0), ask.deadline_ns);
+    assert_eq!(reader.poll(ask.deadline_ns, &mut asks), Poll::Done);
+    assert!(matches!(reader.answer(0), Answer::Unfetched(super::Unfetched::Late { .. })));
+    let mut reader = Reader::new_in(NS, &check, Limits { asks_most: 0, ..Limits::DEFAULT }, alloc);
+    reader.begin(&[ContentId([2; 32])], 0).expect("no requests");
+    assert_eq!(reader.poll(0, &mut asks), Poll::Done);
+    assert!(matches!(reader.answer(0), Answer::Unfetched(super::Unfetched::Limit { .. })));
 }
 
 #[test]

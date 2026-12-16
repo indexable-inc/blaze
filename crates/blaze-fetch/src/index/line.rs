@@ -9,7 +9,8 @@
 //! What cargo does with a line is kept, and nothing is let pass in silence:
 //!
 //! - a line that is not JSON (a torn file), not an object, without a `name` or `vers`, with a
-//!   `vers` that is no version, of another crate, or with a key twice: the file is refused, by
+//!   `vers` that is no version, of another crate, with a key twice, or repeating an exact
+//!   version with differing line bytes: the file is refused, by
 //!   [`IndexRefused`] naming the line and the field (cargo drops such a line; blaze names it);
 //! - a line whose other fields are not what an index line holds (a dependency's `req` no
 //!   requirement, a `cksum` not 64 hex digits, a field of the wrong type, `deps` or `cksum`
@@ -174,7 +175,7 @@ pub enum Bad {
     Json { what: What, column: u32 },
     NotAnObject,
     Missing,
-    /// The key comes twice in one object.
+    /// The key comes twice in one object, or different lines name the same exact version.
     Twice,
     WrongType,
     NotAVersion,
@@ -218,7 +219,7 @@ fn refused(line: u32, field: Field, bad: Bad) -> IndexRefused {
 }
 
 fn json(line: u32, error: blaze_json::Error) -> IndexRefused {
-    let column = u32::try_from(error.at).unwrap_or(u32::MAX - 1) + 1;
+    let column = u32::try_from(error.at).unwrap_or(u32::MAX).saturating_add(1);
     refused(line, Field::Json, Bad::Json { what: error.what, column })
 }
 
@@ -236,19 +237,23 @@ pub fn parse_in<'a>(
         return Err(refused(0, Field::File, Bad::TooLarge { len: bytes.len() as u64, most }));
     }
     let mut table = Table::new_in(alloc);
-    let mut parsed: Vec<(blaze_semver::Version<Alloc<'a>>, u32), Alloc<'a>> = Vec::new_in(alloc);
+    let mut parsed: Vec<(blaze_semver::Version<Alloc<'a>>, u32, &[u8]), Alloc<'a>> = Vec::new_in(alloc);
     let mut scratch = String::new_in(alloc);
     let mut no = 0u32;
-    for line in bytes.split(|it| *it == b'\n') {
+    // A final newline adds no row. Exclude its empty suffix so the one-based
+    // line number fits even for u32::MAX consecutive newlines.
+    for line in bytes.strip_suffix(b"\n").unwrap_or(bytes).split(|it| *it == b'\n') {
         no += 1;
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        if parsed.len() as u64 >= u64::from(limits.most_lines) {
+        let row = u32::try_from(parsed.len())
+            .map_err(|_| refused(no, Field::File, Bad::TooManyLines { most: limits.most_lines }))?;
+        if row >= limits.most_lines {
             return Err(refused(no, Field::File, Bad::TooManyLines { most: limits.most_lines }));
         }
         let version = Line { table: &mut table, scratch: &mut scratch, no, len: line.len(), alloc }.read(name, line)?;
-        parsed.push((version, (table.versions.len() - 1) as u32));
+        parsed.push((version, row, line));
     }
     let mut order = Vec::with_capacity_in(parsed.len(), alloc);
     {
@@ -257,7 +262,17 @@ pub fn parse_in<'a>(
         parsed.as_mut_slice().sort_unstable_by(|a, b| {
             a.0.cmp_precedence(&b.0).then_with(|| vers(a.1).cmp(vers(b.1))).then(a.1.cmp(&b.1))
         });
-        for (_, row) in parsed.as_slice() {
+        // Exact spellings are adjacent in input order. Equal precedence alone
+        // does not make two versions identical (build metadata can differ).
+        let mut previous = None;
+        for (_, row, line) in parsed.as_slice() {
+            let version = vers(*row);
+            if let Some((prior_version, prior_line)) = previous {
+                if prior_version == version && prior_line != *line {
+                    return Err(refused(table.versions[*row as usize].line, Field::Vers, Bad::Twice));
+                }
+            }
+            previous = Some((version, *line));
             order.push(*row);
         }
     }

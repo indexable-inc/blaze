@@ -244,25 +244,27 @@ pub fn fec_encode_stripes(
         });
     }
 
+    // Validate every destination before modifying the first stripe.
     for stripe_idx in 0..num_stripes {
-        let p_buf = &mut parity_p_out[stripe_idx];
-        let q_buf = &mut parity_q_out[stripe_idx];
+        let p_buf = &parity_p_out[stripe_idx];
+        let q_buf = &parity_q_out[stripe_idx];
         if p_buf.len() != slice_len {
             return Err(FecError::SliceLenMismatch { expected: slice_len, actual: p_buf.len() });
         }
         if q_buf.len() != slice_len {
             return Err(FecError::SliceLenMismatch { expected: slice_len, actual: q_buf.len() });
         }
+    }
+
+    // If a whole stripe exceeds usize, the entire payload fits in the first stripe.
+    let stripe_bytes = slice_len.saturating_mul(stripe_data_slices);
+    for (stripe_idx, stripe) in payload.chunks(stripe_bytes).enumerate() {
+        let p_buf = &mut parity_p_out[stripe_idx];
+        let q_buf = &mut parity_q_out[stripe_idx];
         p_buf.fill(0);
         q_buf.fill(0);
 
-        let first_slice = stripe_idx * stripe_data_slices;
-        let this_k = (total_slices - first_slice).min(stripe_data_slices);
-
-        for local_idx in (0..this_k).rev() {
-            let start = (first_slice + local_idx) * slice_len;
-            let end = start.saturating_add(slice_len).min(payload.len());
-            let present = &payload[start..end];
+        for present in stripe.chunks(slice_len).rev() {
             let present_len = present.len();
 
             for ((p_b, q_b), &d_byte) in
@@ -287,7 +289,8 @@ pub fn fec_encode_stripes(
 /// Bit `i` of `present_mask` is `1` when `data_slices[i]` already holds valid received bytes and
 /// `0` when `data_slices[i]` is missing and must be reconstructed in-place.
 ///
-/// Returns the number of data slices recovered (`0`, `1`, or `2`).
+/// Returns the number of data slices recovered (`0`, `1`, or `2`). Erasure
+/// recovery does not authenticate data. Verify the signed digest before delivery.
 pub fn fec_recover_missing(
     data_slices: &mut [&mut [u8]],
     present_mask: u64,
@@ -307,18 +310,13 @@ pub fn fec_recover_missing(
             return Err(FecError::SliceLenMismatch { expected: slice_len, actual: slice.len() });
         }
     }
-    if let Some(p) = parity_p
-        && p.len() != slice_len
-    {
-        return Err(FecError::SliceLenMismatch { expected: slice_len, actual: p.len() });
-    }
-    if let Some(q) = parity_q
-        && q.len() != slice_len
-    {
-        return Err(FecError::SliceLenMismatch { expected: slice_len, actual: q.len() });
+    for parity in [parity_p, parity_q].into_iter().flatten() {
+        if parity.len() != slice_len {
+            return Err(FecError::SliceLenMismatch { expected: slice_len, actual: parity.len() });
+        }
     }
 
-    let mut missing = [0usize; 3];
+    let mut missing = [0usize; PARITY_SLICE_COUNT];
     let mut missing_count = 0usize;
     for idx in 0..k {
         if (present_mask & (1u64 << idx)) == 0 {
@@ -500,187 +498,14 @@ pub fn fec_recover_contiguous(
             actual: stripe_buf.len(),
         });
     }
-    if let Some(p) = parity_p
-        && p.len() != slice_len
-    {
-        return Err(FecError::SliceLenMismatch { expected: slice_len, actual: p.len() });
+
+    // The checked product guarantees exactly one disjoint chunk per slice.
+    let mut slices: [&mut [u8]; MAX_STRIPE_DATA_SLICES] = core::array::from_fn(|_| {
+        <&mut [u8]>::default()
+    });
+    let stripe = &mut slices[..stripe_data_slices];
+    for (dst, chunk) in stripe.iter_mut().zip(stripe_buf.chunks_exact_mut(slice_len)) {
+        *dst = chunk;
     }
-    if let Some(q) = parity_q
-        && q.len() != slice_len
-    {
-        return Err(FecError::SliceLenMismatch { expected: slice_len, actual: q.len() });
-    }
-
-    let mut missing = [0usize; 3];
-    let mut missing_count = 0usize;
-    for idx in 0..stripe_data_slices {
-        if (present_mask & (1u64 << idx)) == 0 {
-            if missing_count < missing.len() {
-                missing[missing_count] = idx;
-            }
-            missing_count += 1;
-        }
-    }
-
-    let parities_available = usize::from(parity_p.is_some()) + usize::from(parity_q.is_some());
-    if missing_count == 0 {
-        return Ok(0);
-    }
-    if missing_count > parities_available {
-        return Err(FecError::InsufficientSlices { missing: missing_count, parities_available });
-    }
-
-    match missing_count {
-        1 => {
-            let x = missing[0];
-            if let Some(p) = parity_p {
-                recover_one_contiguous_p(stripe_buf, slice_len, stripe_data_slices, x, p);
-                Ok(1)
-            } else if let Some(q) = parity_q {
-                recover_one_contiguous_q(stripe_buf, slice_len, stripe_data_slices, x, q);
-                Ok(1)
-            } else {
-                Err(FecError::InsufficientSlices { missing: 1, parities_available: 0 })
-            }
-        }
-        2 => {
-            let (Some(p), Some(q)) = (parity_p, parity_q) else {
-                return Err(FecError::InsufficientSlices { missing: 2, parities_available });
-            };
-            recover_two_contiguous_pq(
-                stripe_buf,
-                slice_len,
-                stripe_data_slices,
-                missing[0],
-                missing[1],
-                p,
-                q,
-            )?;
-            Ok(2)
-        }
-        _ => Err(FecError::InsufficientSlices { missing: missing_count, parities_available }),
-    }
-}
-
-fn recover_one_contiguous_p(
-    stripe_buf: &mut [u8],
-    slice_len: usize,
-    k: usize,
-    x: usize,
-    p: &[u8],
-) {
-    let mut block = [0u8; RECOVERY_BLOCK_BYTES];
-    let mut offset = 0usize;
-    while offset < slice_len {
-        let len = (slice_len - offset).min(RECOVERY_BLOCK_BYTES);
-        block[..len].copy_from_slice(&p[offset..offset + len]);
-        for i in 0..k {
-            if i == x {
-                continue;
-            }
-            let base = i * slice_len + offset;
-            let src = &stripe_buf[base..base + len];
-            for (dst_b, &src_b) in block[..len].iter_mut().zip(src.iter()) {
-                *dst_b ^= src_b;
-            }
-        }
-        let dst_base = x * slice_len + offset;
-        stripe_buf[dst_base..dst_base + len].copy_from_slice(&block[..len]);
-        offset += len;
-    }
-}
-
-fn recover_one_contiguous_q(
-    stripe_buf: &mut [u8],
-    slice_len: usize,
-    k: usize,
-    x: usize,
-    q: &[u8],
-) {
-    let inv_alpha_x = GF_EXP[255 - (x % 255)];
-    let mut block = [0u8; RECOVERY_BLOCK_BYTES];
-    let mut offset = 0usize;
-    while offset < slice_len {
-        let len = (slice_len - offset).min(RECOVERY_BLOCK_BYTES);
-        block[..len].copy_from_slice(&q[offset..offset + len]);
-        for i in 0..k {
-            if i == x {
-                continue;
-            }
-            let alpha_i = gf_exp_index(i);
-            let base = i * slice_len + offset;
-            let src = &stripe_buf[base..base + len];
-            for (dst_b, &src_b) in block[..len].iter_mut().zip(src.iter()) {
-                *dst_b ^= gf_mul(alpha_i, src_b);
-            }
-        }
-        for dst_b in &mut block[..len] {
-            *dst_b = gf_mul(inv_alpha_x, *dst_b);
-        }
-        let dst_base = x * slice_len + offset;
-        stripe_buf[dst_base..dst_base + len].copy_from_slice(&block[..len]);
-        offset += len;
-    }
-}
-
-fn recover_two_contiguous_pq(
-    stripe_buf: &mut [u8],
-    slice_len: usize,
-    k: usize,
-    x: usize,
-    y: usize,
-    p: &[u8],
-    q: &[u8],
-) -> Result<(), FecError> {
-    let alpha_x = gf_exp_index(x);
-    let alpha_y = gf_exp_index(y);
-    let inv_delta = gf_inv(alpha_x ^ alpha_y)?;
-    let coeff_p = gf_mul(alpha_x, inv_delta);
-
-    let mut sp_block = [0u8; RECOVERY_BLOCK_BYTES];
-    let mut sq_block = [0u8; RECOVERY_BLOCK_BYTES];
-    let mut dx_block = [0u8; RECOVERY_BLOCK_BYTES];
-    let mut dy_block = [0u8; RECOVERY_BLOCK_BYTES];
-
-    let mut offset = 0usize;
-    while offset < slice_len {
-        let len = (slice_len - offset).min(RECOVERY_BLOCK_BYTES);
-        sp_block[..len].copy_from_slice(&p[offset..offset + len]);
-        sq_block[..len].copy_from_slice(&q[offset..offset + len]);
-
-        for i in 0..k {
-            if i == x || i == y {
-                continue;
-            }
-            let alpha_i = gf_exp_index(i);
-            let base = i * slice_len + offset;
-            let src = &stripe_buf[base..base + len];
-            for ((sp_b, sq_b), &d_byte) in
-                sp_block[..len].iter_mut().zip(sq_block[..len].iter_mut()).zip(src.iter())
-            {
-                *sp_b ^= d_byte;
-                *sq_b ^= gf_mul(alpha_i, d_byte);
-            }
-        }
-
-        for (((&sp, &sq), dx_b), dy_b) in sp_block[..len]
-            .iter()
-            .zip(sq_block[..len].iter())
-            .zip(dx_block[..len].iter_mut())
-            .zip(dy_block[..len].iter_mut())
-        {
-            let dy = gf_mul(coeff_p, sp) ^ gf_mul(inv_delta, sq);
-            let dx = sp ^ dy;
-            *dx_b = dx;
-            *dy_b = dy;
-        }
-
-        let x_base = x * slice_len + offset;
-        let y_base = y * slice_len + offset;
-        stripe_buf[x_base..x_base + len].copy_from_slice(&dx_block[..len]);
-        stripe_buf[y_base..y_base + len].copy_from_slice(&dy_block[..len]);
-        offset += len;
-    }
-
-    Ok(())
+    fec_recover_missing(stripe, present_mask, parity_p, parity_q)
 }

@@ -34,7 +34,7 @@ pub const BLOCKS_CACHED: usize = 4096;
 #[derive(Debug)]
 pub struct Cache<'a> {
     alloc: Alloc<'a>,
-    heads: BTreeMap<ContentId, Head<'a>, Alloc<'a>>,
+    heads: BTreeMap<ContentId, (Namespace, u64, Head<'a>), Alloc<'a>>,
     blocks: BTreeMap<(ContentId, usize), Vec<Entry, Alloc<'a>>, Alloc<'a>>,
     /// Deterministic LRU tracking for `blocks`: avoids cliff-edge wholesale wipes on huge monorepos.
     block_tick: u64,
@@ -98,15 +98,15 @@ impl<'a> Cache<'a> {
         }
     }
 
-    pub(crate) fn keep_head(&mut self, shard: ContentId, head: Head<'a>) {
-        self.heads.insert(shard, head);
+    pub(crate) fn keep_head(&mut self, shard: ContentId, namespace: Namespace, generation: u64, head: Head<'a>) {
+        self.heads.insert(shard, (namespace, generation, head));
     }
 
     /// Every entry of `shard`, when its head and every block of it are held (each checked once,
     /// when it was kept): a merge that needs the shard again takes them without a fetch.
     #[cfg(feature = "sign")]
-    pub(crate) fn whole(&self, shard: &ShardRef) -> Option<Vec<Entry, Alloc<'a>>> {
-        let head = self.heads.get(&shard.digest)?;
+    pub(crate) fn whole(&self, shard: &ShardRef, namespace: Namespace, generation: u64) -> Option<Vec<Entry, Alloc<'a>>> {
+        let head = self.head(shard, namespace, Some(generation))?;
         let mut out = Vec::with_capacity_in(shard.count as usize, self.alloc);
         for i in 0..head.blocks.len() {
             out.extend_from_slice(self.blocks.get(&(shard.digest, i))?);
@@ -114,8 +114,12 @@ impl<'a> Cache<'a> {
         Some(out)
     }
 
-    pub(crate) fn head(&self, shard: &ContentId) -> Option<&Head<'a>> {
-        self.heads.get(shard)
+    pub(crate) fn head(&self, shard: &ShardRef, namespace: Namespace, expected_generation: Option<u64>) -> Option<&Head<'a>> {
+        let (owner, generation, head) = self.heads.get(&shard.digest)?;
+        if *owner != namespace || expected_generation.is_some_and(|expected| expected != *generation) || head.count != shard.count || head.blocks.first()?.0 != shard.first {
+            return None;
+        }
+        Some(head)
     }
 
     pub(crate) fn block(&self, shard: &ContentId, i: usize) -> Option<&[Entry]> {
@@ -183,7 +187,7 @@ pub struct Find<'a> {
     phase: Phase,
     seen: Option<RootSeen<'a>>,
     /// Shard digest to the generation of the run naming it (for its object's name).
-    generation_of: BTreeMap<ContentId, u64, Alloc<'a>>,
+    generation_of: BTreeMap<ContentId, (u64, [u8; 32], u32), Alloc<'a>>,
 }
 
 impl<'a> Find<'a> {
@@ -212,7 +216,7 @@ impl<'a> Find<'a> {
     }
 
     fn shard_object(&self, digest: &ContentId) -> ObjectName {
-        let generation = self.generation_of.get(digest).copied().unwrap_or(0);
+        let (generation, _, _) = self.generation_of.get(digest).copied().expect("shard named by this root");
         name::shard(self.namespace, &self.toolchain, generation, digest).expect("a namespace and toolchain already named")
     }
 
@@ -222,21 +226,18 @@ impl<'a> Find<'a> {
             Asking::Root => match reply {
                 Reply::Missing => Ok(()),
                 Reply::Got { bytes, etag } => {
+                    if bytes.len() as u64 > shard::ROOT_MOST {
+                        return Err(Refusal::new(&self.root_object, None, Why::TooLarge { len: bytes.len() as u64, most: shard::ROOT_MOST }).into());
+                    }
                     let digest = shard::root_digest(&bytes);
                     let seen = match cache.roots.get(&self.namespace.0) {
                         // The root this client checked last: taken as checked.
                         Some(known) if known.digest == digest => RootSeen { etag, ..known.clone() },
-                        _ => {
+                        Some(_) | None => {
                             let (root, signer) = Root::decode(&self.root_object, &bytes, self.namespace, alloc, ledger)?;
                             RootSeen { root, etag, digest, signer, bytes_len: bytes.len() as u64 }
                         }
                     };
-                    for run in &seen.root.runs {
-                        for shard in run.shards() {
-                            self.generation_of.insert(shard.digest, run.generation);
-                        }
-                    }
-                    cache.roots.insert(self.namespace.0, seen.clone());
                     self.seen = Some(seen);
                     Ok(())
                 }
@@ -246,7 +247,7 @@ impl<'a> Find<'a> {
                 let object = name::keys(self.namespace, serial).expect("a namespace already named");
                 match reply {
                     Reply::Got { bytes, .. } => {
-                        trusted.take_list(&object, self.namespace, &bytes, ledger)?;
+                        trusted.take_named_list(&object, self.namespace, serial, &bytes, ledger)?;
                         Ok(())
                     }
                     other => Err(failed(object, other)),
@@ -256,8 +257,9 @@ impl<'a> Find<'a> {
                 let object = self.shard_object(&shard.digest);
                 match reply {
                     Reply::Got { bytes, .. } => {
-                        let head = Head::decode(&object, &bytes, &shard, self.namespace, alloc, ledger)?;
-                        cache.heads.insert(shard.digest, head);
+                        let expected = self.generation_of[&shard.digest].0;
+                        let (head, generation) = Head::decode_for(&object, &bytes, &shard, self.namespace, Some(expected), alloc, ledger)?;
+                        cache.keep_head(shard.digest, self.namespace, generation, head);
                         Ok(())
                     }
                     other => Err(failed(object, other)),
@@ -269,7 +271,8 @@ impl<'a> Find<'a> {
                     Reply::Got { bytes, .. } => bytes,
                     other => return Err(failed(object, other)),
                 };
-                let head = cache.heads.get(&shard.digest).ok_or(Failure::Misused(Misuse::BlocksWithoutHead { object }))?.clone();
+                let expected = self.generation_of[&shard.digest].0;
+                let head = cache.head(&shard, self.namespace, Some(expected)).ok_or(Failure::Misused(Misuse::BlocksWithoutHead { object }))?.clone();
                 let mut at = 0usize;
                 for i in first..first + n {
                     let len = head.block_entries(i) * shard::ENTRY;
@@ -292,8 +295,18 @@ impl<'a> Find<'a> {
     fn open_keys(&self, seen: &RootSeen<'_>, cache: &Cache<'_>) -> Vec<[u8; 32], Alloc<'a>> {
         match cache.absent.get(&self.namespace.0) {
             Some((digest, absent)) if *digest == seen.digest => self.keys.iter().filter(|k| !absent.contains(*k)).copied().collect_in(self.alloc),
-            _ => self.keys.clone(),
+            Some(_) | None => self.keys.clone(),
         }
+    }
+
+    fn authorize_root(&self, seen: &RootSeen<'_>, trusted: &Trusted<'_>) -> Result<(), Failure<'a>> {
+        let list = trusted.list(self.namespace).ok_or(Failure::Misused(Misuse::NoKeyList))?;
+        let required = seen.root.keys_serial.max(trusted.seen(self.namespace));
+        if list.serial < required {
+            return Err(Refusal::new(&self.root_object, None, Why::StaleKeyList { serial: list.serial, seen: required }).into());
+        }
+        list.allows(&self.root_object, &seen.signer, Roles::ROOT, seen.root.issued)?;
+        Ok(())
     }
 
     /// Moves on once nothing is pending: the next phase's asks, or the answer.
@@ -311,7 +324,7 @@ impl<'a> Find<'a> {
                 }
                 Phase::Root => {
                     let Some(seen) = &self.seen else { return Ok(Some(Answer::none(alloc))) };
-                    let serial = seen.root.keys_serial;
+                    let serial = seen.root.keys_serial.max(trusted.seen(self.namespace));
                     self.phase = Phase::Keys;
                     // A key list is checked once a process: the one held is used while it is the
                     // one the root names or a newer one (which decides revocations).
@@ -323,11 +336,21 @@ impl<'a> Find<'a> {
                 }
                 Phase::Keys => {
                     let seen = self.seen.as_ref().expect("a root");
-                    let list = trusted.list(self.namespace).ok_or(Failure::Misused(Misuse::NoKeyList))?;
-                    if list.serial < seen.root.keys_serial {
-                        return Err(Refusal::new(&self.root_object, None, Why::Malformed("a root naming a key list newer than the one its key list object holds")).into());
+                    self.authorize_root(seen, trusted)?;
+                    for run in &seen.root.runs {
+                        if run.generation > seen.root.generation {
+                            return Err(Refusal::new(&self.root_object, None, Why::Malformed("run newer than its root")).into());
+                        }
+                        for shard in run.shards() {
+                            let identity = (run.generation, shard.first, shard.count);
+                            if let Some(previous) = self.generation_of.insert(shard.digest, identity) {
+                                if previous != identity {
+                                    return Err(Refusal::new(&self.root_object, None, Why::Malformed("inconsistent references to one shard")).into());
+                                }
+                            }
+                        }
                     }
-                    list.allows(&self.root_object, &seen.signer, Roles::ROOT, seen.root.issued)?;
+                    cache.roots.insert(self.namespace.0, seen.clone());
                     self.phase = Phase::Heads;
                     let mut wanted: BTreeMap<ContentId, ShardRef, Alloc<'a>> = BTreeMap::new_in(alloc);
                     for key in self.open_keys(seen, cache) {
@@ -356,7 +379,9 @@ impl<'a> Find<'a> {
                         for run in &seen.root.runs {
                             let Some(i) = run.shard_of(&key) else { continue };
                             let shard = run.shards()[i];
-                            let head = &cache.heads[&shard.digest];
+                            let head = cache.head(&shard, self.namespace, Some(run.generation)).ok_or_else(|| {
+                                Refusal::new(&self.root_object, None, Why::Malformed("cached shard disagrees with the root"))
+                            })?;
                             let Some(b) = head.block_of(&key) else { continue };
                             if !cache.blocks.contains_key(&(shard.digest, b)) {
                                 wanted.entry(shard.digest).or_insert_with(|| (shard, BTreeSet::new_in(alloc))).1.insert(b);
@@ -365,7 +390,7 @@ impl<'a> Find<'a> {
                     }
                     let mut asks = Vec::new_in(alloc);
                     for (digest, (shard, blocks)) in wanted {
-                        let head = &cache.heads[&digest];
+                        let head = &cache.heads[&digest].2;
                         let blocks: Vec<usize, Alloc<'a>> = blocks.into_iter().collect_in(alloc);
                         let mut start = 0;
                         while start < blocks.len() {
@@ -388,12 +413,16 @@ impl<'a> Find<'a> {
                         return Ok(None);
                     }
                 }
-                Phase::Blocks => return Ok(Some(self.answer(cache))),
+                Phase::Blocks => {
+                    // The caller can replace authority between steps, even during block reads.
+                    self.authorize_root(self.seen.as_ref().expect("a root"), trusted)?;
+                    return self.answer(cache).map(Some);
+                }
             }
         }
     }
 
-    fn answer(&mut self, cache: &mut Cache<'a>) -> Answer<'a> {
+    fn answer(&mut self, cache: &mut Cache<'a>) -> Result<Answer<'a>, Failure<'a>> {
         let alloc = self.alloc;
         let seen = self.seen.clone().expect("a root");
         let open = self.open_keys(&seen, cache);
@@ -404,11 +433,17 @@ impl<'a> Find<'a> {
             for run in &seen.root.runs {
                 let Some(i) = run.shard_of(&key) else { continue };
                 let shard = run.shards()[i];
-                let Some(b) = cache.heads.get(&shard.digest).and_then(|head| head.block_of(&key)) else { continue };
-                if let Some(entries) = cache.blocks.get(&(shard.digest, b))
-                    && let Ok(at) = entries.binary_search_by(|it| it.key.cmp(&key))
-                {
-                    hit = Some(entries[at]);
+                let head = cache.head(&shard, self.namespace, Some(run.generation)).ok_or_else(|| {
+                    Failure::Misused(Misuse::BlocksWithoutHead { object: self.shard_object(&shard.digest) })
+                })?;
+                let Some(b) = head.block_of(&key) else { continue };
+                let entries = cache.blocks.get(&(shard.digest, b)).ok_or_else(|| {
+                    Refusal::new(&self.root_object, None, Why::Malformed("missing shard block during lookup"))
+                })?;
+                let hit_at = entries.binary_search_by(|it| it.key.cmp(&key)).map(|at| entries[at]);
+                cache.touch_block((shard.digest, b));
+                if let Ok(entry) = hit_at {
+                    hit = Some(entry);
                     break;
                 }
             }
@@ -422,12 +457,15 @@ impl<'a> Find<'a> {
             *cached = (seen.digest, BTreeSet::new_in(alloc));
         }
         cached.1.extend(absent);
-        Answer { root: Some(seen), found }
+        Ok(Answer { root: Some(seen), found })
     }
 
     /// One step, over the caller's key lists, cache and ledger: the machine's step with what it
     /// reads handed in, so a machine that holds those (a push) can step a find it holds.
     pub fn step_with(&mut self, now_ms: u64, replies: Replies<'a>, trusted: &mut Trusted<'a>, cache: &mut Cache<'a>, ledger: &Ledger<'_>) -> Step<'a, Answer<'a>> {
+        if trusted.toolchain != self.toolchain {
+            return Step::Done(Err(Refusal::new(&self.root_object, None, Why::Toolchain).into()));
+        }
         for (ticket, reply) in replies {
             let asking = match self.pending.take(ticket) {
                 Ok(it) => it,
@@ -464,4 +502,33 @@ impl<'a> Machine<'a> for Finding<'_, 'a> {
     fn step(&mut self, now_ms: u64, replies: Replies<'a>) -> Step<'a, Answer<'a>> {
         self.find.step_with(now_ms, replies, self.trusted, self.cache, self.ledger)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn persisted_serial_governs_lookup_and_missing_authority_blocks_negative_cache() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let ns = Namespace::PUBLIC;
+    let mut trusted = Trusted::new(Toolchain::new("nightly").expect("toolchain"), alloc);
+    let mut cache = Cache::new(alloc);
+    let ledger = Ledger::new(alloc);
+    let mut find = Find::new(ns, "main", blaze_own::vec_in![alloc; [1; 32]], trusted.toolchain.clone(), alloc).expect("find");
+    find.seen = Some(RootSeen {
+        root: Root { namespace: ns, generation: 1, keys_serial: 1, issued: 0, previous: ContentId([0; 32]), runs: crate::wire::Bounded::empty(alloc) },
+        etag: String::new_in(alloc),
+        digest: ContentId([1; 32]),
+        signer: PublicKey([2; 32]),
+        bytes_len: 176,
+    });
+    trusted.saw(ns, 2);
+    find.phase = Phase::Root;
+    let Step::Ask(asks) = find.step_with(0, Vec::new_in(alloc), &mut trusted, &mut cache, &ledger) else { panic!("expected key list request") };
+    assert_eq!(asks[0].op.name(), &name::keys(ns, 2).expect("key list"));
+    assert!(matches!(find.pending.take(asks[0].ticket), Ok(Asking::Keys(2))));
+
+    // Resume at the final boundary with no current list, as after an anchor change.
+    find.phase = Phase::Blocks;
+    let result = find.step_with(1, Vec::new_in(alloc), &mut trusted, &mut cache, &ledger);
+    assert!(matches!(result, Step::Done(Err(Failure::Misused(Misuse::NoKeyList)))));
+    assert!(cache.absent.is_empty());
 }

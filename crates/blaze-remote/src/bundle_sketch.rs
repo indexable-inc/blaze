@@ -48,9 +48,15 @@ fn groups(len: usize) -> impl Iterator<Item = Group> {
 }
 
 pub(crate) fn frame_len(symbols: usize) -> Result<usize, Error> {
-    groups(batch_len(symbols)?).try_fold(0usize, |len, group| {
-        len.checked_add(group.slots().sum()).ok_or(Error::Capacity)
-    })
+    let len = batch_len(symbols)?;
+    let full = Group::new(GROUP_BYTES).slots().sum::<usize>();
+    let tail = match len % GROUP_BYTES {
+        0 => 0,
+        rem => Group::new(rem).slots().sum::<usize>(),
+    };
+    (len / GROUP_BYTES).checked_mul(full)
+        .and_then(|n| n.checked_add(tail))
+        .ok_or(Error::Capacity)
 }
 
 #[cfg(feature = "sign")]
@@ -83,6 +89,9 @@ pub(crate) fn encode_frame(batch: &[u8], out: &mut Vec<u8, Alloc<'_>>) -> Result
 
 pub(crate) fn decode_frame<'a>(mut bytes: &[u8], symbols: usize, alloc: Alloc<'a>) -> Result<Vec<u8, Alloc<'a>>, Error> {
     let len = batch_len(symbols)?;
+    if bytes.len() != frame_len(symbols)? {
+        return Err(Error::Frame);
+    }
     let mut batch = Vec::try_with_capacity_in(len, alloc).map_err(|_| Error::Capacity)?;
     for group in groups(len) {
         let mut decoder = Decoder::new(group.shape, alloc).map_err(|_| Error::Capacity)?;
@@ -103,9 +112,7 @@ pub(crate) fn decode_frame<'a>(mut bytes: &[u8], symbols: usize, alloc: Alloc<'a
         let data = decoder.recovered().ok_or(Error::Incomplete)?;
         batch.extend_from_slice(&data[..data.len().min(len - batch.len())]);
     }
-    if !bytes.is_empty() {
-        return Err(Error::Frame);
-    }
+    debug_assert!(bytes.is_empty());
     Ok(batch)
 }
 

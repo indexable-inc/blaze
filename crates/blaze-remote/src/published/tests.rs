@@ -341,7 +341,8 @@ fn case_in(tape: &Tape, alloc: Alloc<'_>) -> Result<(), Broke> {
                 forged = true;
             }
         }
-        _ => origin.put_all(&laid),
+        Fault::None | Fault::Truncate | Fault::FlipSegment | Fault::FlipIndex | Fault::FlipPrefix
+        | Fault::WrongSegment | Fault::MissingIndex => origin.put_all(&laid),
     }
     match fault {
         Fault::Truncate => {

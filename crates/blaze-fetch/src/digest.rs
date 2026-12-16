@@ -148,17 +148,24 @@ impl Digest {
                 None => DigestRefused::Unknown,
             });
         };
-        if !hex.bytes().all(|it| it.is_ascii_hexdigit()) {
-            return Err(DigestRefused::NotHex { algo });
+        let digits = hex.len();
+        if digits != algo.len() * 2 {
+            // Preserve the diagnostic for non-hex text even when its length is wrong.
+            if !hex.bytes().all(|it| it.is_ascii_hexdigit()) {
+                return Err(DigestRefused::NotHex { algo });
+            }
+            return Err(DigestRefused::Length { algo, digits });
         }
-        let refused = || DigestRefused::Length { algo, digits: hex.len() };
-        // Every digit was checked above, so a decode refuses only the length: `refused`.
-        let digest = match algo.len() {
-            32 => blaze_hex::decode_array::<32>(hex.as_bytes()).ok().and_then(|it| Digest::new(algo, &it)),
-            64 => blaze_hex::decode_array::<64>(hex.as_bytes()).ok().and_then(|it| Digest::new(algo, &it)),
-            _ => None,
+        let bytes = match algo {
+            Algo::Sha256 | Algo::Blake3 => {
+                let decoded = blaze_hex::decode_array::<32>(hex.as_bytes()).map_err(|_| DigestRefused::NotHex { algo })?;
+                let mut padded = [0; 64];
+                padded[..32].copy_from_slice(&decoded);
+                padded
+            }
+            Algo::Sha512 => blaze_hex::decode_array::<64>(hex.as_bytes()).map_err(|_| DigestRefused::NotHex { algo })?,
         };
-        digest.ok_or_else(refused)
+        Ok(Digest { algo, bytes })
     }
 
     /// The digest of `bytes` in `algo`, in one pass.
