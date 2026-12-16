@@ -1200,19 +1200,32 @@ unsafe fn huff_encode_stream_leaf(
     }
 }
 
+fn reserve_huff_stream<A: Allocator>(
+    len: usize,
+    packed_codes: &[u32; 256],
+    dst: &mut Vec<u8, A>,
+) -> Result<(), AllocFailure> {
+    assert!(packed_codes.iter().all(|&entry| entry >> 16 <= 11));
+    // At most 11 bits per symbol, with slack for the unaligned stores and sentinel.
+    let max_bytes = len
+        .checked_add(len >> 1)
+        .and_then(|bytes| bytes.checked_add(24))
+        .ok_or(AllocFailure::CapacityOverflow { what: "u8", len: dst.len(), additional: len })?;
+    dst.try_reserve(max_bytes)
+}
+
 /// Zero-bounds-check reverse Huffman literal stream encoder using balanced 2-pair parallel shift
 /// packing and branchless 64-bit unaligned flushes (4 symbols <= 44 bits + 7 residual = 51 <= 64).
 ///
 /// Each entry in `packed_codes` packs `code | (num_bits << 16)` for byte `0..256`.
+/// Panics if any code exceeds 11 bits.
 #[inline(never)]
 pub fn huff_encode_stream_raw<A: Allocator>(
     segment: &[u8],
     packed_codes: &[u32; 256],
     dst: &mut Vec<u8, A>,
 ) -> Result<(), AllocFailure> {
-    // Upper bound: each symbol <= 11 bits -> <= 1.375 bytes + 24B slack for 8-byte wild writes.
-    let max_bytes = segment.len() + (segment.len() >> 1) + 24;
-    dst.try_reserve(max_bytes)?;
+    reserve_huff_stream(segment.len(), packed_codes, dst)?;
 
     let start_len = dst.len();
     // SAFETY:
@@ -1314,6 +1327,7 @@ unsafe fn huff_encode_stream_checked_leaf(
 
 /// Zero-bounds-check reverse Huffman literal stream encoder that returns `Ok(false)` (leaving
 /// `dst.len()` unchanged) if any symbol in `segment` has `num_bits == 0` in `packed_codes`.
+/// Panics if any code exceeds 11 bits.
 ///
 /// Enables zero-histogram `Treeless` Huffman encoding in `Fast` mode by attempting the previous
 /// block's Huffman table directly and falling back only on an unseen literal byte.
@@ -1323,8 +1337,7 @@ pub fn huff_encode_stream_checked_raw<A: Allocator>(
     packed_codes: &[u32; 256],
     dst: &mut Vec<u8, A>,
 ) -> Result<bool, AllocFailure> {
-    let max_bytes = segment.len() + (segment.len() >> 1) + 24;
-    dst.try_reserve(max_bytes)?;
+    reserve_huff_stream(segment.len(), packed_codes, dst)?;
 
     let start_len = dst.len();
     // SAFETY: Same buffer, table, and capacity invariants as `huff_encode_stream_raw`. On `None`
@@ -1397,7 +1410,7 @@ const _: () = {
 };
 
 #[inline(always)]
-unsafe fn fse_step_indexed<const TT_OFF: usize, const ST_OFF: usize>(
+unsafe fn fse_step_indexed<const TT_OFF: usize, const ST_OFF: usize, const MAX_NB: u32>(
     tables: &FseSeqEncTables,
     sym: u32,
     state: u32,
@@ -1413,7 +1426,8 @@ unsafe fn fse_step_indexed<const TT_OFF: usize, const ST_OFF: usize>(
         let packed = *base.cast::<u64>().add(tt_idx);
         let delta_nb_bits = packed.truncate_to::<u32>();
         let delta_find_state = (packed >> 32).truncate_to::<u32>();
-        let nb = state.wrapping_add(delta_nb_bits) >> 16;
+        // Bound the transition, since RLE legitimately adds u32::MAX to state 1.
+        let nb = (state.wrapping_add(delta_nb_bits) >> 16).min(MAX_NB);
         let bits = state & !u32::MAX.wrapping_shl(nb);
         let st_idx =
             ((state >> nb).wrapping_add(delta_find_state) & 255).widen_to::<usize>() | ST_OFF;
@@ -1544,11 +1558,11 @@ unsafe fn fse_pack_sequences_leaf(
             // block so OoO overlaps all 6 table loads and `next_{of,ml,ll}` stay back-edge-only
             // for in-place co-coloring with zero back-edge state moves.
             let (next_of, of_st_bits, of_st_nb) =
-                fse_step_indexed::<64, 1024>(tables, of_b, of_state);
+                fse_step_indexed::<64, 1024, 8>(tables, of_b, of_state);
             let (next_ml, ml_st_bits, ml_st_nb) =
-                fse_step_indexed::<128, 1280>(tables, ml_code, ml_state);
+                fse_step_indexed::<128, 1280, 9>(tables, ml_code, ml_state);
             let (next_ll, ll_st_bits, ll_st_nb) =
-                fse_step_indexed::<0, 768>(tables, ll_code, ll_state);
+                fse_step_indexed::<0, 768, 9>(tables, ll_code, ll_state);
             of_state = next_of;
             ml_state = next_ml;
             ll_state = next_ll;
@@ -1602,7 +1616,8 @@ unsafe fn fse_pack_sequences_leaf(
     }
 }
 
-/// Zero-bounds-check single-pass reverse FSE sequence packer directly from `&[SeqOp]`.
+/// Reverse FSE sequence packer directly from `&[SeqOp]`. For nonempty input, panics
+/// if sequence lengths, extra bit widths, or table logs exceed the Zstd limits.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub fn fse_pack_sequences_fast<A: Allocator>(
@@ -1625,7 +1640,23 @@ pub fn fse_pack_sequences_fast<A: Allocator>(
     if n == 0 {
         return Ok(());
     }
-    let max_bytes = n.saturating_mul(12).saturating_add(48);
+    assert!(last_ll_bits <= 16 && last_ml_bits <= 16 && last_of_bits <= 31);
+    assert!(tables.ll_log <= 9 && tables.ml_log <= 9 && tables.of_log <= 8);
+    assert!(ll_lut.iter().all(|&p| ((p >> 8) & 0xff) <= 16));
+    assert!(ml_lut.iter().all(|&p| ((p >> 8) & 0xff) <= 16));
+    // The caller already encoded the last sequence in the scalar arguments. For
+    // all others, LL and ML - 3 must each need at most 16 extra bits.
+    for seq in &raw_seqs[..n - 1] {
+        assert!(seq.lit_len < 131_072 && seq.match_len >= 3 && seq.match_len < 131_075);
+    }
+    let max_bytes = n
+        .checked_mul(12)
+        .and_then(|bytes| bytes.checked_add(48))
+        .ok_or(AllocFailure::CapacityOverflow {
+            what: "u8",
+            len: comp_buf.len(),
+            additional: n,
+        })?;
     comp_buf.try_reserve(max_bytes)?;
 
     let start_len = comp_buf.len();
@@ -1721,5 +1752,140 @@ pub fn count_seq_symbols_fast(
             let ml_slot = ml_cnt.add(ml_c);
             *ml_slot = (*ml_slot).wrapping_add(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::alloc::Global;
+    use std::panic::catch_unwind;
+
+    use super::*;
+
+    #[test]
+    fn huffman_checks_the_entire_table_before_encoding() {
+        let mut codes = [1 << 16; 256];
+        codes[1] |= 1;
+        let segment = [1, 0, 0, 0, 1, 1];
+        let mut dst = Vec::new_in(Global);
+        huff_encode_stream_raw(&segment, &codes, &mut dst).unwrap();
+        assert!(huff_encode_stream_checked_raw(&segment, &codes, &mut dst).unwrap());
+        assert_eq!(dst.as_slice(), &[0b1100011, 0b1100011]);
+        assert_eq!(
+            reserve_huff_stream(usize::MAX, &codes, &mut dst),
+            Err(AllocFailure::CapacityOverflow { what: "u8", len: 2, additional: usize::MAX })
+        );
+
+        codes[255] = 12 << 16;
+        assert!(catch_unwind(|| {
+            huff_encode_stream_raw(&segment, &codes, &mut Vec::new_in(Global))
+        }).is_err());
+        assert!(catch_unwind(|| {
+            huff_encode_stream_checked_raw(&segment, &codes, &mut Vec::new_in(Global))
+        }).is_err());
+    }
+
+    const SEQ: SeqOp = SeqOp { lit_len: 0, match_len: 3, offset: 1 };
+    const LL: [u32; 64] = [0; 64];
+    const ML: [u32; 128] = [3 << 16; 128];
+
+    fn pack(
+        seqs: &[SeqOp],
+        ll: &[u32; 64],
+        ml: &[u32; 128],
+        tables: &FseSeqEncTables,
+        init: [u32; 3],
+        widths: [u32; 3],
+    ) -> Result<Vec<u8, Global>, AllocFailure> {
+        let mut dst = Vec::new_in(Global);
+        fse_pack_sequences_fast(
+            seqs, ll, ml, tables, init[0], init[1], init[2],
+            0, widths[0], 0, widths[1], 0, widths[2], &mut dst,
+        )?;
+        Ok(dst)
+    }
+
+    #[test]
+    fn fse_rejects_invalid_lengths_and_widths() {
+        let mut tables = FseSeqEncTables::new_zeroed();
+        let seqs = [SEQ; 2];
+        for bad in [
+            SeqOp { lit_len: 131_072, ..SEQ },
+            SeqOp { match_len: 2, ..SEQ },
+            SeqOp { match_len: 131_075, ..SEQ },
+        ] {
+            assert!(catch_unwind(|| pack(&[bad, SEQ], &LL, &ML, &tables, [0; 3], [0; 3])).is_err());
+        }
+        let mut ll = LL;
+        let mut ml = ML;
+        ll[63] = 17 << 8;
+        ml[127] = 17 << 8;
+        for (l, m) in [(&ll, &ML), (&LL, &ml)] {
+            assert!(catch_unwind(|| pack(&seqs, l, m, &tables, [0; 3], [0; 3])).is_err());
+        }
+        for widths in [[17, 0, 0], [0, 17, 0], [0, 0, 32]] {
+            assert!(catch_unwind(|| pack(&seqs, &LL, &ML, &tables, [0; 3], widths)).is_err());
+        }
+        for [ll_log, of_log, ml_log] in [[10, 0, 0], [0, 9, 0], [0, 0, 10]] {
+            tables.ll_log = ll_log;
+            tables.of_log = of_log;
+            tables.ml_log = ml_log;
+            assert!(catch_unwind(|| pack(&seqs, &LL, &ML, &tables, [0; 3], [0; 3])).is_err());
+        }
+    }
+
+    #[test]
+    fn fse_bounds_every_transition_with_arbitrary_states() {
+        let mut tables = FseSeqEncTables::new_zeroed();
+        tables.ll_tt.fill(u64::MAX);
+        tables.of_tt.fill(u64::MAX);
+        tables.ml_tt.fill(u64::MAX);
+        tables.ll_log = 9;
+        tables.of_log = 8;
+        tables.ml_log = 9;
+        let seqs = [SeqOp { lit_len: 131_071, match_len: 131_074, offset: u32::MAX }; 256];
+        for init in [0, u32::MAX] {
+            let dst = pack(&seqs, &LL, &ML, &tables, [init; 3], [16, 16, 31]).unwrap();
+            // Each transition contributes 26 bits, each sequence 63 extra bits.
+            // The final three states supply the remaining 26 bits before the sentinel.
+            assert_eq!(dst.len(), seqs.len() * 89 / 8 + 1);
+            assert!(dst.len() <= dst.capacity());
+        }
+    }
+
+    #[test]
+    fn fse_rle_and_predefined_symbol_zero() {
+        // Only symbol zero is used in all three alphabets. Mirror set_rle's
+        // wrapping deltas and its single biased state, with unused entries zero.
+        let mut tables = FseSeqEncTables::new_zeroed();
+        tables.ll_tt[0] = u64::MAX;
+        tables.of_tt[0] = u64::MAX;
+        tables.ml_tt[0] = u64::MAX;
+        tables.ll_st[0] = 1;
+        tables.of_st[0] = 1;
+        tables.ml_st[0] = 1;
+        tables.ll_table_size = 1;
+        tables.of_table_size = 1;
+        tables.ml_table_size = 1;
+        let rle = pack(&[SEQ; 2], &LL, &ML, &tables, [1; 3], [0; 3]).unwrap();
+        assert_eq!(rle.as_slice(), &[1]);
+
+        // RFC 8878 predefined symbol-zero counts are 4, 1, 1 respectively.
+        // From the first biased states they emit 4 + 5 + 6 zero bits, then
+        // the final states emit 6 + 5 + 6 more before the sentinel.
+        tables.ll_log = 6;
+        tables.of_log = 5;
+        tables.ml_log = 6;
+        tables.ll_table_size = 64;
+        tables.of_table_size = 32;
+        tables.ml_table_size = 64;
+        tables.ll_st[0] = 64;
+        tables.of_st[0] = 32;
+        tables.ml_st[0] = 64;
+        tables.ll_tt[0] = (0xffff_fffcu64 << 32) | ((5 << 16) - 128);
+        tables.of_tt[0] = (0xffff_ffffu64 << 32) | ((5 << 16) - 32);
+        tables.ml_tt[0] = (0xffff_ffffu64 << 32) | ((6 << 16) - 64);
+        let predefined = pack(&[SEQ; 2], &LL, &ML, &tables, [64, 32, 64], [0; 3]).unwrap();
+        assert_eq!(predefined.as_slice(), &[0, 0, 0, 0, 1]);
     }
 }

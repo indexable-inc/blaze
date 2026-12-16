@@ -346,8 +346,9 @@ impl<'a, T> FrameLists<'a, T> {
     }
 
     pub fn clear(&mut self) {
-        self.items.clear();
+        // A panicking item destructor must leave no rows pointing into the cleared buffer.
         self.ends.clear();
+        self.items.clear();
     }
 
     /// The rows, in push order.
@@ -395,3 +396,43 @@ const _: () = {
     assert!(size_of::<FrameTexts<'static>>() == 32);
     assert!(size_of::<FrameLists<'static, u64>>() == 32);
 };
+
+#[cfg(test)]
+#[test]
+fn clear_detaches_rows_before_panicking_item_drop() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use crate::{
+        BrandedAlloc, UnmanagedLists,
+        testing::{TestArena, TestArenaOpts, TestHeap},
+        with_brand,
+    };
+
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("injected item drop panic");
+        }
+    }
+
+    let storage = TestArena::new(TestArenaOpts { chunk: 1024 });
+    let arena = storage.arena();
+    let mut frame = FrameLists::new();
+    frame.push_row(&arena, [PanicOnDrop]);
+    assert!(catch_unwind(AssertUnwindSafe(|| frame.clear())).is_err());
+    assert_eq!(frame.len(), 0);
+    assert_eq!(frame.items_len(), 0);
+    assert!(frame.iter().next().is_none());
+    drop(frame);
+
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(TestHeap, brand);
+        let mut lists = UnmanagedLists::new();
+        lists.push_row(&alloc, [PanicOnDrop]);
+        assert!(catch_unwind(AssertUnwindSafe(|| lists.clear())).is_err());
+        assert_eq!(lists.len(), 0);
+        assert_eq!(lists.items_len(), 0);
+        assert!(lists.iter().next().is_none());
+        lists.free(&alloc);
+    });
+}
