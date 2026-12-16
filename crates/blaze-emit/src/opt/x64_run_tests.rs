@@ -1159,6 +1159,89 @@ fn x64_shuffle_matches_rule() {
     }
 }
 
+#[test]
+fn x64_pshufd_uses_lir_element_indices() {
+    use super::x86_64::single_source_pshufd;
+    use blaze_lir::Scalar;
+
+    let words = Ty::vector(Scalar::I16, 8).unwrap();
+    let dwords = Ty::vector(Scalar::F32, 4).unwrap();
+    let qwords = Ty::vector(Scalar::I64, 2).unwrap();
+    assert_eq!(single_source_pshufd(words, 1, 2, &[6, 7, 4, 5, 2, 3, 0, 1]), Some((1, 0x1b)));
+    assert_eq!(single_source_pshufd(dwords, 1, 2, &[5, 7, 4, 6]), Some((2, 0x8d)));
+    assert_eq!(single_source_pshufd(qwords, 1, 2, &[1, 0]), Some((1, 0x4e)));
+    assert_eq!(single_source_pshufd(words, 1, 2, &[0, 1, 2, 3]), None);
+    let bytes = Ty::vector(Scalar::I8, 16).unwrap();
+    let mut indices: [u32; 16] = core::array::from_fn(|i| u32::try_from(i).unwrap());
+    indices[15] = 32;
+    assert_eq!(single_source_pshufd(bytes, 1, 1, &indices), None);
+}
+
+#[test]
+fn x64_pshufd_encoding_and_byte_results() {
+    use blaze_lir::Scalar;
+    use blaze_lir::builder::MemAttrs;
+    let alloc = test_alloc();
+    let ty = Ty::vector(Scalar::I8, 16).unwrap();
+    let lanes = |bases: [u32; 4]| -> [u32; 16] {
+        core::array::from_fn(|i| bases[i / 4] + u32::try_from(i % 4).unwrap())
+    };
+    let mut split = lanes([4, 28, 0, 24]);
+    split[1] += 16;
+    let mut broken = lanes([0, 4, 8, 12]);
+    broken.swap(13, 14);
+    for (indices, same, expected) in [
+        (lanes([0, 4, 8, 12]), false, Some(0xe4)),
+        (lanes([12, 8, 4, 0]), false, Some(0x1b)),
+        (lanes([8, 8, 8, 8]), false, Some(0xaa)),
+        (lanes([4, 12, 0, 8]), false, Some(0x8d)),
+        (lanes([20, 28, 16, 24]), false, Some(0x8d)),
+        (split, true, Some(0x8d)),
+        (lanes([4, 28, 0, 24]), false, None),
+        (lanes([1, 4, 8, 12]), false, None),
+        (broken, false, None),
+        (split, false, None),
+    ] {
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR); 3], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let pa = b.param(Ty::PTR);
+        let pb = b.param(Ty::PTR);
+        let pout = b.param(Ty::PTR);
+        let va = b.load(ty, Flags::NONE, pa, 0, MemAttrs::aligned(0));
+        let vb = if same { va } else { b.load(ty, Flags::NONE, pb, 0, MemAttrs::aligned(0)) };
+        let result = b.shuffle(ty, va, vb, &indices);
+        b.store(Flags::NONE, result, pout, 0, MemAttrs::aligned(0));
+        let zero = b.iconst(Ty::I64, 0);
+        b.ret(&[zero]);
+        let f = b.finish_checked().unwrap();
+        let emitted = super::x86_64::emit_opt_x64(f.view(), &NoNames, CallMode::GotSlot, 0, false, alloc).unwrap();
+        let code = emitted.code.as_slice();
+        let mut shuffles = code.windows(4).enumerate().filter(|(_, w)| w[..2] == [0x0f, 0x70]);
+        let actual = shuffles.next().map(|(i, w)| {
+            assert!(matches!(&code[..i], [.., 0x66] | [.., 0x66, 0x40..=0x4f]));
+            assert_eq!(w[2] & 0xc0, 0xc0, "register source");
+            w[3]
+        });
+        assert_eq!(actual, expected, "{indices:?}, same={same}, {code:02x?}");
+        assert!(shuffles.next().is_none());
+        // The fallback stages both inputs with MOVDQU [rsp + disp], xmm.
+        let scratch = code.windows(5).any(|w| {
+            w[..2] == [0x0f, 0x7f] && w[2] & 0xc7 == 0x44 && w[3..] == [0x24, 0xd0]
+        });
+        assert_eq!(scratch, expected.is_none(), "{code:02x?}");
+
+        let exec = place_x64(&emitted).unwrap();
+        let input: [u8; 32] = core::array::from_fn(|i| u8::try_from(i).unwrap());
+        let mut out = [0u8; 16];
+        call(&exec, [addr_u64(input.as_ptr()), addr_u64(input[16..].as_ptr()), addr_u64(out.as_mut_ptr()), 0]);
+        let want = indices.map(|i| input[usize::try_from(if same { i % 16 } else { i }).unwrap()]);
+        assert_eq!(out, want, "{indices:?}, same={same}");
+    }
+}
+
 /// A `shuffle` of two `<16 x i8>` into an `<8 x i8>` (the low half, as core's `simd_shuffle!`
 /// takes it), stored: the store writes exactly its 8 bytes.
 #[test]

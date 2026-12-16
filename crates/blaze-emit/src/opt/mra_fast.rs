@@ -709,6 +709,44 @@ fn pick_cycle_loc(inst: MInst, src: CopyLoc, live: u64) -> Result<CopyLoc, MRaEr
     }
 }
 
+/// Original source per completed destination in this bundle. Only GPR pairs
+/// lower unconditionally to a full-width X-register Mov (see emit_reg_copy).
+struct GprFanout([u8; 31]);
+
+impl GprFanout {
+    #[inline]
+    fn write(&mut self, dst: CopyLoc, completed_src: Option<CopyLoc>) {
+        if let CopyLoc::Reg(PReg::Gpr(d @ 0..=30)) = dst {
+            // Replace the previous alias even on a scratch write or reload.
+            // Other destinations still hold their original source values.
+            let source = if let Some(CopyLoc::Reg(PReg::Gpr(s @ 0..=30))) = completed_src {
+                s
+            } else {
+                NO_REG
+            };
+            self.0[usize::from(d)] = source;
+        }
+    }
+
+    fn redirect_cycle(&self, pending: &mut [(CopyLoc, CopyLoc)]) -> bool {
+        for (dst, src) in pending {
+            let (CopyLoc::Reg(PReg::Gpr(0..=30)), CopyLoc::Reg(PReg::Gpr(s @ 0..=30))) =
+                (*dst, *src)
+            else {
+                continue;
+            };
+            if let Some(d) = (0u8..31).find(|&d| self.0[usize::from(d)] == s) {
+                // Completed destinations are unique and protected from scratch.
+                // None can be a pending destination (including this move's).
+                // Replacing the sole read of s thus makes its writer ready.
+                *src = CopyLoc::Reg(PReg::Gpr(d));
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Validate destinations before dropping identity moves. Once no writer is
 /// ready, every distinct destination has a reader. There are as many sources
 /// as destinations, so each is read exactly once. Saving one source breaks a
@@ -774,6 +812,8 @@ pub(super) fn lower_parallel_copy_locs(
                 swap_remove_fast(pending, i);
             }
         }
+        let initial_len = pending.len();
+        let mut fanout = GprFanout([NO_REG; 31]);
         while let Some(&(_, src)) = pending.first() {
             let mut live = protected;
             for (i, &(_, s)) in pending.iter().enumerate() {
@@ -791,10 +831,12 @@ pub(super) fn lower_parallel_copy_locs(
                 let (dst, source) = pending[i];
                 swap_remove_fast(pending, i);
                 emit(dst, source, live)?;
+                fanout.write(dst, Some(source));
                 protected |= scratch_bit(dst);
-            } else {
+            } else if pending.len() == initial_len || !fanout.redirect_cycle(pending) {
                 let tmp = pick_cycle_loc(inst, src, live)?;
                 emit(tmp, src, live)?;
+                fanout.write(tmp, None);
                 pending[0].1 = tmp;
             }
         }
@@ -2346,19 +2388,110 @@ mod tests {
         }
     }
 
-    use super::{allocate_mfunc_fast, allocate_mfunc_tpde_forward};
+    use super::{
+        CopyLoc, CopyWorkspace, GprFanout, NO_REG, allocate_mfunc_fast,
+        allocate_mfunc_tpde_forward, lower_parallel_copy_locs,
+    };
     use super::super::{MRaOpts, allocate_mfunc};
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     use super::super::MRaOut;
     use crate::opt::mfunc::{
-        DEFAULT_RET_LIVE_GPRS, FpAluOp, MCond, MFunc, MFuncOpts, MInstFlags, MOp, MReg, NO_VFLAG,
-        VReg, VRegClass, VecAluOp, mverify,
+        DEFAULT_RET_LIVE_GPRS, FpAluOp, MCond, MFunc, MFuncOpts, MInst, MInstFlags, MOp, MReg,
+        MemSize, NO_VFLAG, PReg, VReg, VRegClass, VecAluOp, mverify,
     };
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    use crate::opt::mfunc::{AddrMode, MemSize, PReg, mencode};
+    use crate::opt::mfunc::{AddrMode, mencode};
 
     fn test_alloc() -> Alloc<'static> {
         blaze_own::testing::heap().alloc()
+    }
+
+    #[test]
+    fn completed_gpr_fanouts_break_independent_cycles_without_scratch() {
+        let alloc = test_alloc();
+        let mut work = CopyWorkspace::new(0, alloc);
+        let reg = |r| CopyLoc::Reg(PReg::Gpr(r));
+        // (destination, source), including a fanout from a non-first reader.
+        let swap = [(1, 0), (0, 1), (2, 0)];
+        let triple = [(4, 3), (5, 4), (3, 5), (6, 3)];
+        let both = [(1, 0), (0, 1), (4, 3), (5, 4), (3, 5), (2, 1), (6, 3)];
+        for moves in [swap.as_slice(), triple.as_slice(), both.as_slice()] {
+            let mut pending = Vec::new_in(alloc);
+            let mut state: [usize; 7] = core::array::from_fn(|i| i);
+            let mut expected = state;
+            for &(d, s) in moves {
+                pending.push((reg(d), reg(s)));
+                expected[usize::from(d)] = usize::from(s);
+            }
+            let mut count = 0;
+            lower_parallel_copy_locs(MInst(0), &mut pending, &mut work, u64::MAX, |d, s, _| {
+                let (CopyLoc::Reg(PReg::Gpr(dst)), CopyLoc::Reg(PReg::Gpr(src))) = (d, s) else {
+                    panic!("unexpected non-GPR move {d:?} <- {s:?}");
+                };
+                state[usize::from(dst)] = state[usize::from(src)];
+                count += 1;
+                Ok(())
+            }).unwrap();
+            assert_eq!(count, moves.len());
+            assert_eq!(state, expected);
+        }
+    }
+
+    #[test]
+    fn fanout_overwrites_invalidate_only_the_written_destination() {
+        let a = CopyLoc::Reg(PReg::X0);
+        let b = CopyLoc::Reg(PReg::X1);
+        let c = CopyLoc::Reg(PReg::X2);
+        let mut fanout = GprFanout([NO_REG; 31]);
+        let mut cycle = [(b, a), (a, b)];
+        // Duplicate destinations are rejected before scheduling. Exercise
+        // invalidation directly for a second write, reload and scratch save.
+        for replacement in [
+            Some(CopyLoc::Reg(PReg::X3)),
+            Some(CopyLoc::Spill { off: 8, size: MemSize::W32 }),
+            None,
+        ] {
+            fanout.write(c, Some(a));
+            fanout.write(c, replacement);
+            assert!(!fanout.redirect_cycle(&mut cycle));
+        }
+        fanout.write(c, Some(a));
+        fanout.write(a, Some(CopyLoc::Reg(PReg::X3)));
+        assert!(fanout.redirect_cycle(&mut cycle));
+        assert_eq!(cycle, [(b, c), (a, b)]);
+    }
+
+    #[test]
+    fn excluded_fanouts_leave_cycles_to_scratch() {
+        let alloc = test_alloc();
+        let mut work = CopyWorkspace::new(0, alloc);
+        let a = CopyLoc::Reg(PReg::X0);
+        let b = CopyLoc::Reg(PReg::X1);
+        let c = CopyLoc::Reg(PReg::X2);
+        let v = |r| CopyLoc::Reg(PReg::V(r));
+        for (x, y, dst, src) in [
+            (a, b, CopyLoc::Reg(PReg::Sp), a),
+            (a, b, CopyLoc::Reg(PReg::Xzr), a),
+            (a, b, CopyLoc::Spill { off: 0, size: MemSize::W32 }, a),
+            (a, b, c, CopyLoc::Remat { def_inst: 0, is_fp: false }),
+            (a, b, c, CopyLoc::Reg(PReg::Xzr)),
+            (a, b, c, CopyLoc::Reg(PReg::Sp)),
+            (a, b, v(2), v(0)),
+            (v(0), v(1), v(2), v(0)),
+        ] {
+            let mut pending = Vec::new_in(alloc);
+            pending.push((x, y));
+            pending.push((y, x));
+            pending.push((dst, src));
+            let mut saves = 0;
+            lower_parallel_copy_locs(MInst(0), &mut pending, &mut work, 0, |d, _, _| {
+                if super::scratch_bit(d) != 0 {
+                    saves += 1;
+                }
+                Ok(())
+            }).unwrap();
+            assert_eq!(saves, 1, "{dst:?} <- {src:?}");
+        }
     }
 
     fn new_ssa(os: Os) -> MFunc<'static> {

@@ -887,6 +887,42 @@ fn is_x64_vec_ty(ty: Ty, has_avx2: bool, has_avx512: bool) -> Option<(u32, bool,
     None
 }
 
+/// LIR indices count elements, whereas PSHUFD selects four intact dwords.
+/// Resolve the operand per element so even a dword split across two references
+/// to the same SSA value can match.
+pub(super) fn single_source_pshufd(ty: Ty, lhs: u32, rhs: u32, mask: &[u32]) -> Option<(u32, u8)> {
+    let (shift, _) = is_vec128_ty(ty)?;
+    let n = ty.lanes();
+    if mask.len() != to_idx(n) {
+        return None;
+    }
+    let src = if mask[0] < n { lhs } else { rhs };
+    let mut imm = 0u8;
+    let mut next = 0;
+    for (i, &k) in (0u32..).zip(mask) {
+        if k >= 2 * n || (if k < n { lhs } else { rhs }) != src {
+            return None;
+        }
+        let base = (k & (n - 1)) << shift;
+        let out = i << shift;
+        if out & 3 == 0 {
+            if base & 3 != 0 {
+                return None;
+            }
+            let dword = u8_of(base / 4);
+            imm |= dword << (out / 2);
+            if shift == 3 {
+                // A 64-bit element contributes two consecutive dwords.
+                imm |= (dword + 1) << (out / 2 + 2);
+            }
+        } else if base != next {
+            return None;
+        }
+        next = base + (1 << shift);
+    }
+    Some((src, imm))
+}
+
 /// AVX2 `vpmov[sz]x*` opcode (`0x20..=0x25` signed, `0x30..=0x35` unsigned) for widening an
 /// `xmm`-sized integer vector (`64`- or `128`-bit) into a `128`- or `256`-bit integer vector with
 /// the same lane count.
@@ -4512,6 +4548,15 @@ fn emit_x64_vec_inst<'a>(
                 let (lsize, _, aw) = is_x64_vec_ty(input_ty, has_avx2, has_avx512).ok_or(refuse("non-vector x86-64 shuffle"))?;
                 let output_ty = ty_at(view.tys, inst);
                 let (_, _, dw) = is_x64_vec_ty(output_ty, has_avx2, has_avx512).ok_or(refuse("non-vector x86-64 shuffle result"))?;
+                if input_ty == output_ty {
+                    if let Some((src, imm)) = single_source_pshufd(input_ty, a.0, b.0, mask) {
+                        let vs = ctx.load_vec(&mut code, src, XMM14)?;
+                        let (vd, sp) = ctx.dst_vec(inst)?;
+                        x64::pshufd(&mut code, vd, vs, imm);
+                        ctx.store_vec_spill(&mut code, vd, sp);
+                        return Ok((code, true));
+                    }
+                }
                 let bytes = 2 * aw.bytes() + dw.bytes();
                 if bytes > 128 {
                     return Err(refuse("an x86-64 shuffle past the 128-byte red zone"));
