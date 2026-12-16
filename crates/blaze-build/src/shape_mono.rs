@@ -979,17 +979,20 @@ mod tests {
         let va = [crate::vtable::VtableKey(a[0].0)];
         let vb = [crate::vtable::VtableKey(b[0].0)];
         let args = [pointer(UintTy::U8, true, false)];
-        let mut table = ShapeDeduper::new_in(arena.alloc());
-        for deps in [
+        let zero = [0];
+        let high = [1u128 << 100];
+        let dependencies = [
             Dependencies { calls: &a, ..PURE },
             Dependencies { calls: &b, ..PURE },
             Dependencies { drops: &a, ..PURE },
             Dependencies { drops: &b, ..PURE },
             Dependencies { vtables: &va, ..PURE },
             Dependencies { vtables: &vb, ..PURE },
-            Dependencies { constants: &[0], ..PURE },
-            Dependencies { constants: &[1 << 100], ..PURE },
-        ] {
+            Dependencies { constants: &zero, ..PURE },
+            Dependencies { constants: &high, ..PURE },
+        ];
+        let mut table = ShapeDeduper::new_in(arena.alloc());
+        for deps in dependencies {
             table.push(QuotientKey::new(ItemKey(1), ARM, &args, Ok(deps)));
         }
         assert_eq!(table.stats().canonical_shapes, 8);

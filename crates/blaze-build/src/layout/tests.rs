@@ -1394,18 +1394,18 @@ fn bit_packed_header_and_arbitrary_bit_width_layouts() {
     let t_u65 = g.n(PNode::Uint(u65_ty));
     let t_i5 = g.n(PNode::Int(i5_ty));
 
-    assert_eq!(ls.get(lay(&w, &mut g, &mut ls, t_u1).unwrap()).size, 1);
-    assert_eq!(ls.get(lay(&w, &mut g, &mut ls, t_u3).unwrap()).size, 1);
-    assert_eq!(ls.get(lay(&w, &mut g, &mut ls, t_u24).unwrap()).size, 4);
-    assert_eq!(ls.get(lay(&w, &mut g, &mut ls, t_u65).unwrap()).size, 16);
-    assert_eq!(ls.get(lay(&w, &mut g, &mut ls, t_i5).unwrap()).size, 1);
+    for (ty, size) in [(t_u1, 1), (t_u3, 1), (t_u24, 4), (t_u65, 16), (t_i5, 1)] {
+        let id = lay(&w, &mut g, &mut ls, ty).unwrap();
+        assert_eq!(ls.get(id).size, size, "{ty:?}");
+    }
 
     let opt_u7 = g.adt(option, &[t_u7]);
     let opt_u1 = g.adt(option, &[t_u1]);
     let opt_i5 = g.adt(option, &[t_i5]);
-    assert_eq!(ls.get(lay(&w, &mut g, &mut ls, opt_u7).unwrap()).size, 1, "Option<u7> niche must fit in 1 byte");
-    assert_eq!(ls.get(lay(&w, &mut g, &mut ls, opt_u1).unwrap()).size, 1, "Option<u1> niche must fit in 1 byte");
-    assert_eq!(ls.get(lay(&w, &mut g, &mut ls, opt_i5).unwrap()).size, 1, "Option<i5> niche must fit in 1 byte");
+    for (ty, name) in [(opt_u7, "u7"), (opt_u1, "u1"), (opt_i5, "i5")] {
+        let id = lay(&w, &mut g, &mut ls, ty).unwrap();
+        assert_eq!(ls.get(id).size, 1, "Option<{name}> niche must fit in 1 byte");
+    }
 }
 
 #[test]
