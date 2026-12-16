@@ -20,6 +20,12 @@ description: "How a slow thing is found and fixed: open your third eye to the li
    Gate per-body and per-item hot paths with `perfladder` in `< 30s`. Compare `N = 10` vs `N = 100`
    at fixed item size. Assert `α̂ <= 1.15` and `O(1)` bytes per item for both hashing and outlining.
 
+For JIT stalls, sample during Tier-0 compilation. A capture confined to `check_for_start`
+cannot identify a later build stall. In the `--stats` top-function tables, `regular(n=…)`
+counts successful ordinary builds. The totals cover checked-body lowering (`air`),
+verification and address-use scanning (`address_scan`), and direct selection or LIR
+materialization (`stage_b`). JIT `serve` sums per-demand latencies, which can overlap.
+
 ## slow-is-p0-traced (rule 16)
 
 Anything slow is a P0 until a span names it, and anything large until the profile says what held it

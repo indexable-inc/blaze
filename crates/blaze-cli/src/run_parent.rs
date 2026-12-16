@@ -2522,6 +2522,20 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         spec_limit.saturating_add(executed.saturating_mul(2))
     }
 
+    fn can_prefetch(&self, spec_limit: usize, in_flight_cap: usize) -> bool {
+        self.codes == Codes::Pooled
+            && spec_limit != 0
+            && in_flight_cap != 0
+            && self.speculative_begun < self.max_total_speculative(spec_limit)
+            && !self.speculation_full(in_flight_cap)
+    }
+
+    /// Check before consuming a ready parent. Completed jobs release flight
+    /// slots, but only execution or demand earns more cumulative budget.
+    pub(crate) fn can_prefetch_wave(&self, limit: usize) -> bool {
+        self.can_prefetch(limit, limit)
+    }
+
     /// Non-blocking multi-demand lookup for `symbol` under [`Codes::Pooled`]:
     /// - Surfaces any held speculative refusal for `symbol` now that the child actually called it.
     /// - If `symbol` is already in `in_flight`, upgrades it to `FlightKind::Demand` in-place and
@@ -2788,12 +2802,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         in_flight_cap: usize,
         shared: blaze_own::SharedAlloc<'static>,
     ) -> SpeculativeBegin {
-        if self.codes != Codes::Pooled
-            || spec_limit == 0
-            || in_flight_cap == 0
-            || self.speculation_full(in_flight_cap)
-            || self.speculative_begun >= self.max_total_speculative(spec_limit)
-        {
+        if !self.can_prefetch(spec_limit, in_flight_cap) {
             return SpeculativeBegin::Skipped;
         }
         let Some(started) = self.started.as_mut() else {
@@ -2915,12 +2924,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         }
         let cold_limit = cold_spec_limit(spec_limit);
         let active_cap = if cold_run { cold_limit } else { spec_limit };
-        if self.codes != Codes::Pooled
-            || spec_limit == 0
-            || active_cap == 0
-            || self.speculation_full(active_cap)
-            || self.speculative_begun >= self.max_total_speculative(spec_limit)
-        {
+        if !self.can_prefetch(spec_limit, active_cap) {
             return;
         }
         let hot_threshold = crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD;
@@ -2938,10 +2942,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         let mut callees = with alloc = self.alloc { CapScratch::new() };
 
         while eq_idx < expand_queue.len() {
-            if out_callees.len() >= spec_limit
-                || self.speculation_full(active_cap)
-                || self.speculative_begun >= self.max_total_speculative(spec_limit)
-            {
+            if out_callees.len() >= spec_limit || !self.can_prefetch(spec_limit, active_cap) {
                 break;
             }
             let cur_row = expand_queue[eq_idx];
@@ -2968,14 +2969,9 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             }
             callees.sort_by(|a, b| b.3.cmp(&a.3));
             for &(callee, sym, tabled, weight) in callees.as_slice() {
-                if out_callees.len() >= spec_limit
-                    || self.speculative_begun >= self.max_total_speculative(spec_limit)
-                {
-                    break;
-                }
                 let unweighted = weight < hot_threshold;
                 let cap = if unweighted && !wave { cold_limit } else { spec_limit };
-                if self.speculation_full(cap)
+                if out_callees.len() >= spec_limit || !self.can_prefetch(spec_limit, cap)
                     || (unweighted && (!wave || parent_depth > 0) && cold_begun >= cold_fanout)
                 {
                     break;
@@ -3045,11 +3041,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         out_jobs: &mut Covariant<'_, CapVec<(PooledJob, u64)>>,
         out_cached_ready: &mut Covariant<'_, CapVec<([u8; 32], u64)>>,
     ) -> usize {
-        if self.codes != Codes::Pooled
-            || spec_limit == 0
-            || self.speculation_full(spec_limit)
-            || self.speculative_begun >= self.max_total_speculative(spec_limit)
-        {
+        if !self.can_prefetch(spec_limit, spec_limit) {
             return 0;
         }
         if prior_symbols.is_none() && pgo_weights.is_none_or(PgoWeights::is_empty) {
@@ -6663,6 +6655,36 @@ fn opt_publication_requires_walk_rows_for_every_function_target() {
         "the same sealed record can publish once both function targets have walk rows"
     );
     assert!(blaze_tier::record::read(&[]).is_err(), "malformed code cannot obtain a proof");
+}
+
+#[cfg(test)]
+#[test]
+fn wave_budget_needs_progress_even_when_all_compiles_are_finished() {
+    use core::cell::Cell;
+    use blaze_ladder::code_records::MemoryStore;
+    use bstd::io::{Io, Limits, SimWorld};
+    use tests::{HUB, ToyFolder, ToyFront, builder};
+
+    let io = Io::simulated(SimWorld::new(3, Limits::USUAL));
+    let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("a root context");
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut store = MemoryStore::new_in(alloc);
+    let mut folder = ToyFolder::default();
+    let (calls, starts) = (Cell::new(0), Cell::new(0));
+    let front = ToyFront { calls: &calls, starts: &starts, clean: true, root: HUB };
+    let mut lazy = Lazy::new(&cx, front, &mut folder, &mut store, builder(), alloc);
+    lazy.make_by(Codes::Pooled);
+    assert!(!lazy.can_prefetch_wave(0));
+    assert!(lazy.can_prefetch_wave(1));
+    lazy.speculative_begun = 1;
+    assert_eq!(lazy.in_flight_len(), 0);
+    assert!(!lazy.can_prefetch_wave(1));
+    lazy.note_need_rpc();
+    assert!(lazy.can_prefetch_wave(1));
+    lazy.speculative_begun = 3;
+    assert!(!lazy.can_prefetch_wave(1));
+    lazy.note_executed_speculative();
+    assert!(lazy.can_prefetch_wave(1));
 }
 
 #[cfg(test)]

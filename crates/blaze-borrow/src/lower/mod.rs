@@ -7853,6 +7853,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             } else {
                 return self.refuse(Form::UnknownField, e)
             },
+            PNode::Record(..) => match self.field_of(e) {
+                Some(i) => (i, false),
+                None => return self.refuse(Form::UnknownField, e),
+            },
             PNode::Adt(k, _) => {
                 let f = self.adt_facts(k, e)?;
                 is_union = f.union;
@@ -7863,7 +7867,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 }
             }
             PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str
-            | PNode::Never | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..) | PNode::OutRef(..)
+            | PNode::Never | PNode::Union(..) | PNode::Ref(..) | PNode::OutRef(..)
             | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(..) | PNode::Pat(..) | PNode::FnDef(..)
             | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. }
             | PNode::Param(..) | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error
