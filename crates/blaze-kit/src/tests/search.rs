@@ -1,5 +1,7 @@
 //! `StaticSearch` against `partition_point` on the sorted keys.
 
+#![forbid(unsafe_code)]
+
 use std::{collections::BTreeSet, format, vec::Vec as StdVec};
 
 use blaze_sim::{Broke, Config, Tape};

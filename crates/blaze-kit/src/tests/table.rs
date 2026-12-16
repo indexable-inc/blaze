@@ -1,6 +1,8 @@
 //! `Table`, `TableSet`, `TableMap` and the branded reads, against `Vec`, `BTreeSet` and
 //! `BTreeMap`.
 
+#![forbid(unsafe_code)]
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     format,

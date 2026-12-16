@@ -6,6 +6,8 @@
 //! (`refusals/wrong_table_index.txt`). `u32` is an `Id` too, for a structure whose caller has no
 //! id type of its own; a table of `u32` gives that check up, on purpose.
 
+#![forbid(unsafe_code)]
+
 use core::{cmp::Ordering, fmt, hash, num::NonZeroU32};
 
 /// A typed 32-bit id: a dense index, `0..u32::MAX` (the top value is not an id, so an

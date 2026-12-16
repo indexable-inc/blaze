@@ -1,5 +1,7 @@
 //! [`Carried`]: a table that outlives a snapshot.
 
+#![forbid(unsafe_code)]
+
 use core::{alloc::Allocator, fmt, hash::Hash};
 
 use blaze_hash::{FixedState, Map, MapOpts, hash_map};

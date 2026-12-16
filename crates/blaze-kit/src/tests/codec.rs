@@ -1,6 +1,8 @@
 //! The delta column and LEB128 against their definitions, and `Dict` against a list of first
 //! sights.
 
+#![forbid(unsafe_code)]
+
 use std::{format, vec, vec::Vec as StdVec};
 
 use blaze_own::Vec;

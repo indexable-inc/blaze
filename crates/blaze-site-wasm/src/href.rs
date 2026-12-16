@@ -1,5 +1,7 @@
 //! One dependency-free policy for HTML, site navigation, generation and WASM search.
 
+#![forbid(unsafe_code)]
+
 /// Accept local references and explicit web, email and phone links. Reject ambiguous
 /// whitespace, controls and backslashes before a browser can normalize them.
 pub(crate) fn safe_href(href: &str) -> &str {

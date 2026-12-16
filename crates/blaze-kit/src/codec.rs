@@ -28,6 +28,8 @@
 //! Sorted positions with gaps below 300: the delta column is 4.5 times smaller than 8-byte
 //! values, 3.8 ns a value to encode and 1.7 to decode.
 
+#![forbid(unsafe_code)]
+
 use core::fmt;
 
 use blaze_own::{AllocFailure, Vec};

@@ -19,6 +19,8 @@
 //!   `reuse Trait::{...} { self.0 }` for trait delegation). Read-only `Deref` is reserved strictly
 //!   for transparent slice/view wrappers (`view`) whose borrowed target cannot break invariants.
 
+#![forbid(unsafe_code)]
+
 use core::num::NonZeroUsize;
 
 /// Declare explicit, zero-cost (`#[repr(transparent)]`) newtypes with sound algebra or
@@ -738,6 +740,8 @@ impl core::fmt::Display for Alignment {
 
 #[cfg(test)]
 mod tests {
+    #![forbid(unsafe_code)]
+
     use super::*;
 
     newtype! {

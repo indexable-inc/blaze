@@ -2,6 +2,8 @@
 //! `Heap4` (blaze-own's, re-exported here) under every refusal. `Heap4`'s model test and its
 //! planted control live with it, in blaze-own's src/tests/heap4.rs.
 
+#![forbid(unsafe_code)]
+
 use std::{format, vec::Vec as StdVec};
 
 use blaze_sim::{Broke, Config, Tape};

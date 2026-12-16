@@ -8,6 +8,7 @@
 
 use core::fmt::Write as _;
 
+use blaze_ecs::guarded::{dismiss_in, guard_in};
 use blaze_ecs::{EcsError, Entity, World};
 use blaze_own::{Alloc, AllocFailure, String as OwnString, Vec as OwnVec};
 
@@ -98,7 +99,9 @@ pub struct SiteClient<'a> {
 impl<'a> SiteClient<'a> {
     pub fn new(alloc: Alloc<'a>) -> Result<Self, EcsError> {
         with alloc = alloc {
-            let mut w = World::new()?;
+            // Every fallible setup step must release the world before the arena goes away.
+            let mut world = guard_in(World::new()?, alloc);
+            let w = &mut world.0;
             let _ = w.register_copy::<ProjectRow>()?;
             let _ = w.register_copy::<UiState>()?;
 
@@ -136,7 +139,7 @@ impl<'a> SiteClient<'a> {
 
             Ok(Self {
                 alloc,
-                world: w,
+                world: dismiss_in(world),
                 ui_ent,
                 rows,
                 search_docs: OwnVec::new_in(alloc),
@@ -351,15 +354,15 @@ impl<'a> SiteClient<'a> {
         Ok(())
     }
 
-    /// Advance scoreboard animation at `now_ms`. Returns `true` while animation should continue.
-    pub fn tick(&mut self, now_ms: u32, out: &mut OwnString<Alloc<'a>>) -> bool {
+    /// Advance scoreboard animation at `now_ms`. Returns `Ok(true)` while animation should continue.
+    pub fn tick(&mut self, now_ms: u32, out: &mut OwnString<Alloc<'a>>) -> Result<bool, AllocFailure> {
         let Ok(Some(&cur_ui)) = self.world.get::<UiState>(self.ui_ent) else {
-            out.push_str("[]");
-            return false;
+            out.try_push_str("[]")?;
+            return Ok(false);
         };
         if !cur_ui.running {
-            out.push_str("[]");
-            return false;
+            out.try_push_str("[]")?;
+            return Ok(false);
         }
         let mut ui = cur_ui;
         if ui.need_start_stamp {
@@ -367,15 +370,9 @@ impl<'a> SiteClient<'a> {
             ui.need_start_stamp = false;
         }
         let elapsed = now_ms.saturating_sub(ui.run_start_ms);
-        let Some(row) = self
-            .world
-            .get::<ProjectRow>(self.rows[ui.selected_idx])
-            .ok()
-            .flatten()
-            .copied()
-        else {
-            out.push_str("[]");
-            return false;
+        let Ok(Some(&row)) = self.world.get::<ProjectRow>(self.rows[ui.selected_idx]) else {
+            out.try_push_str("[]")?;
+            return Ok(false);
         };
         let cargo_cur = elapsed.min(row.cargo_ms);
         let blaze_cur = elapsed.min(row.blaze_ms);
@@ -385,29 +382,30 @@ impl<'a> SiteClient<'a> {
         if done {
             ui.running = false;
         }
-        let alloc = self.alloc;
-        with alloc = alloc {
-            let _ = self.world.set(self.ui_ent, ui);
-        }
-
-        let mut cargo_txt = OwnString::with_capacity_in(16, self.alloc);
-        let mut blaze_txt = OwnString::with_capacity_in(16, self.alloc);
-        fmt_ms_u32(&mut cargo_txt, cargo_cur);
-        fmt_ms_u32(&mut blaze_txt, blaze_cur);
+        // Reserve before advancing the replay. Besides the static label, the JSON
+        // uses under 128 fixed bytes, two percentages (at most 12 bytes each),
+        // two u32 times (at most 11 each) and a boolean (at most 5).
+        out.try_reserve(192 + row.label.len())?;
+        let Ok(Some(current)) = self.world.get_mut::<UiState>(self.ui_ent) else {
+            out.try_push_str("[]")?;
+            return Ok(false);
+        };
+        *current = ui;
 
         let _ = write!(
             out,
-            "[{{\"op\":\"bars\",\"target\":\"{}\",\"cargoPct\":\"{}.{:02}%\",\"blazePct\":\"{}.{:02}%\",\"cargoText\":\"{}\",\"blazeText\":\"{}\",\"done\":{}}}]",
+            "[{{\"op\":\"bars\",\"target\":\"{}\",\"cargoPct\":\"{}.{:02}%\",\"blazePct\":\"{}.{:02}%\",\"cargoText\":\"",
             row.label,
             cargo_bp / 100,
             cargo_bp % 100,
             blaze_bp / 100,
             blaze_bp % 100,
-            cargo_txt.as_str(),
-            blaze_txt.as_str(),
-            if done { "true" } else { "false" }
         );
-        !done
+        fmt_ms_u32(out, cargo_cur);
+        out.push_str("\",\"blazeText\":\"");
+        fmt_ms_u32(out, blaze_cur);
+        out.push_str(if done { "\",\"done\":true}]" } else { "\",\"done\":false}]" });
+        Ok(!done)
     }
 }
 

@@ -33,10 +33,9 @@
 //!
 //! # Unsafe code
 //!
-//! [`InlineVec`] (its union of inline slots and a heap block), [`ChunkedBitSet`] (its counted
-//! chunk blocks) and [`table::Branded`] (one unchecked read,
-//! proven in range by the brand) hold the crate's `unsafe`; each block names the invariant it
-//! relies on. Everything else is safe code over blaze-own's vectors.
+//! [`InlineVec`] manages inline slots and heap storage. [`ChunkedBitSet`] manages counted
+//! chunk blocks. These two modules contain the crate's unsafe code. Each block documents
+//! the invariant it relies on.
 //!
 //! # Callers
 //!
@@ -55,7 +54,7 @@
 #![deny(blaze::std_use)]
 #![blaze::trust(
     unsafe,
-    reason = "the collections' own memory: `InlineVec`'s union of inline slots and a heap block, `ChunkedBitSet`'s counted chunk blocks and `Branded`'s read proven in range; each block names the invariant it relies on"
+    reason = "InlineVec manages inline slots and heap storage, and ChunkedBitSet manages counted chunk blocks"
 )]
 
 // Tests compare against std's collections and keep the planted bug in a thread-local.

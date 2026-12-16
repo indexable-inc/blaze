@@ -255,8 +255,12 @@ fn render_page_meta<'a>(
             for &t in targets.as_slice() {
                 match (sw.world.get::<PageRoute>(t), sw.world.get::<Title>(t)) {
                     (Ok(Some(r)), Ok(Some(ti))) => deps.push((r.url, ti.text)),
-                    (Ok(_), Ok(_)) => {}
-                    (Err(e), _) | (_, Err(e)) => {
+                    (Ok(None), Ok(Some(_)))
+                    | (Ok(Some(_)), Ok(None))
+                    | (Ok(None), Ok(None)) => {}
+                    (Err(e), Ok(Some(_) | None))
+                    | (Err(e), Err(_))
+                    | (Ok(Some(_) | None), Err(e)) => {
                         res = Err(SiteGenError::from(e));
                         break;
                     }

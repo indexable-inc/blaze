@@ -1,5 +1,7 @@
 //! `SparseSet` against an ordered `Vec`, `IntervalSet` and `ChunkedBitSet` against `BTreeSet`.
 
+#![forbid(unsafe_code)]
+
 use std::{collections::BTreeSet, format, vec::Vec as StdVec};
 
 use blaze_sim::{Broke, Config, Tape};

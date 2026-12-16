@@ -1,6 +1,8 @@
 //! `UnionFind` against a plain parent array with no ranks, no halving and no log, cloned whole
 //! at each snapshot.
 
+#![forbid(unsafe_code)]
+
 use std::{format, vec::Vec as StdVec};
 
 use blaze_sim::{Broke, Config, Tape};
