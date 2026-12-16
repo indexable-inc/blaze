@@ -16113,8 +16113,8 @@ mod tests {
         let v2x64 = Ty::vector(Scalar::I64, 2).expect("<2 x i64> valid");
         let v4xf32 = Ty::vector(Scalar::F32, 4).expect("<4 x f32> valid");
 
-        // 1. Adjacent 16-byte unaligned `Load(Ty::I128)` -> `Store(Ty::I128)` lowers to Q128
-        //    and pairs cleanly into `ldp q, q` / `stp q, q`.
+        // 1. Pair adjacent unaligned I128 loads into `ldp q, q`. Keep separate `str q`
+        //    stores to avoid partial forwarding and cache-line splits on Apple Silicon.
         {
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
@@ -16136,11 +16136,23 @@ mod tests {
                     .expect("misel must emit 16B/32B I128 load/store as Q128");
             assert!(!emitted.code.is_empty());
             assert!(
-                stats.mopt_pre.pairs_formed + stats.mopt_post.pairs_formed >= 2,
-                "expected adjacent Q128 loads & stores to pair into ldp/stp, got pre={} post={}",
+                stats.mopt_pre.pairs_formed + stats.mopt_post.pairs_formed >= 1,
+                "expected adjacent Q128 loads to pair, got pre={} post={}",
                 stats.mopt_pre.pairs_formed,
                 stats.mopt_post.pairs_formed
             );
+            let mut has_ldp_q = false;
+            for chunk in emitted.code.chunks_exact(4) {
+                let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                // Bits 21:0 hold imm7 and the three registers. Reject STP in all addressing modes.
+                let opcode = word & 0xffc0_0000;
+                has_ldp_q |= opcode == 0xad40_0000;
+                assert!(
+                    !matches!(opcode, 0xad00_0000 | 0xad80_0000 | 0xac80_0000),
+                    "unexpected Q128 STP instruction {word:#010x}"
+                );
+            }
+            assert!(has_ldp_q, "expected Q128 LDP with signed offset");
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
