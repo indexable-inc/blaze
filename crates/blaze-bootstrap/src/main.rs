@@ -589,6 +589,7 @@ fn drive<'a>(
     }
     let scope_summary = verify_workspace_scopes(names, crates, alloc)?;
     let bin_krate = crate_index_of_unit(crates, selected_unit, alloc)?;
+    #[cfg(not(target_os = "windows"))]
     if let Some(run) = guest {
         phase("jit")?;
         let result = blaze_bootstrap::front::with_lazy_front(
@@ -1474,7 +1475,7 @@ impl DiskFnCache {
 }
 
 impl FnCodeCache for DiskFnCache {
-    fn get<'a>(&self, key: &FnCacheKey, alloc: Alloc<'a>) -> Option<Buffer<'a, u8>> {
+    fn get<'a>(&self, key: &FnCacheKey, alloc: Alloc<'a>) -> Option<(Buffer<'a, u8>, usize)> {
         let path = self.path(key);
         match fs::read(path.as_str()) {
             Ok(raw) => {
