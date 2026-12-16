@@ -327,3 +327,73 @@ fn verification_blocks_are_block_like_except_in_conditions() {
         assert!(kinds.windows(2).any(|pair| pair == [kw, SyntaxKind::PATH_EXPR]));
     }
 }
+
+#[test]
+fn delegation_paths_follow_a_completed_where_predicate() {
+    for text in [
+        "impl T for S where U: Copy by ::module::value;",
+        "impl T for S where U: Copy by <S as A>::VALUE;",
+    ] {
+        let (tree, errors) = parse_lines(text, Edition::CURRENT);
+        assert!(errors.is_empty(), "{text}: {errors:?}");
+        assert!(has_run(&tree, &["IMPL_DELEGATE", "BY_KW \"by\""]), "{tree:?}");
+    }
+
+    let text = "impl T for S where U: Copy, by::Value: Clone {}";
+    let (tree, errors) = parse_lines(text, Edition::CURRENT);
+    assert!(errors.is_empty(), "{text}: {errors:?}");
+    assert!(!tree.iter().any(|node| node == "IMPL_DELEGATE"));
+
+    let (_, errors) = parse_lines("fn f() where U: Copy by::Value: Clone {}", Edition::CURRENT);
+    assert!(errors.iter().any(|msg| msg.contains("expected comma")), "{errors:?}");
+}
+
+#[test]
+fn comma_before_a_clause_preserves_predicate_starters() {
+    for predicate in ["(b)", "!(b)", "-x < 0", "*ptr", "&x", "[true]", "b", "true"] {
+        let text = format!("fn f() requires a, ensures {predicate} {{}}");
+        let (tree, errors) = parse_lines(&text, Edition::CURRENT);
+        assert!(errors.is_empty(), "{text}: {errors:?}");
+        assert_eq!(tree.iter().filter(|line| line.as_str() == "SPEC_CLAUSE").count(), 2, "{text}");
+    }
+}
+
+#[test]
+fn comma_before_a_clause_accepts_path_predicates() {
+    for text in [
+        "fn f() requires true, ensures ::flags::OK {}",
+        "fn f() requires true, ensures <S as T>::OK {}",
+    ] {
+        let (tree, errors) = parse_lines(text, Edition::CURRENT);
+        assert!(errors.is_empty(), "{text}: {errors:?}");
+        assert_eq!(tree.iter().filter(|line| line.as_str() == "SPEC_CLAUSE").count(), 2, "{text}");
+    }
+}
+
+#[test]
+fn clause_keywords_can_be_predicate_names() {
+    for predicates in [
+        "ensures",
+        "true, ensures",
+        "true, ensures, false",
+        "true, ensures && true",
+        "true, ensures != false",
+        "true, ensures < 5",
+        "true, ensures.ready()",
+    ] {
+        let text = format!("fn f(ensures: bool) requires {predicates} {{}}");
+        let (tree, errors) = parse_lines(&text, Edition::CURRENT);
+        assert!(errors.is_empty(), "{text}: {errors:?}");
+        assert_eq!(tree.iter().filter(|line| line.as_str() == "SPEC_CLAUSE").count(), 1);
+        assert!(tree.iter().any(|line| line == "PATH_EXPR"), "{tree:?}");
+    }
+    let (tree, errors) = parse_lines("fn f() requires true, ensures !false {}", Edition::CURRENT);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(tree.iter().filter(|line| line.as_str() == "SPEC_CLAUSE").count(), 2);
+}
+
+#[test]
+fn empty_contract_requires_a_predicate() {
+    let (_, errors) = parse_lines("fn f() requires {}", Edition::CURRENT);
+    assert!(errors.iter().any(|msg| msg.contains("expected a contract expression")));
+}

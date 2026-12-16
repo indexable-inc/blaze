@@ -59,3 +59,33 @@ fn const_trait_impl_headers_parse() {
         assert!(tree.iter().any(|it| it == "IMPL"), "{text}: {tree:#?}");
     }
 }
+
+#[test]
+fn nested_machines_recover_at_the_body_and_resume_parsing() {
+    let text = format!("{}{}fn after() {{}}", "machine M {".repeat(512), "}".repeat(512));
+    let (tree, errors) = parse_lines(&text, Edition::CURRENT);
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains("recursion limit exceeded"));
+    assert!(tree.iter().any(|node| node == "FN"));
+}
+
+#[test]
+fn unclosed_delimiter_stacks_report_the_innermost_missing_closer_once() {
+    // parse_errors_only also checks that every marker closes and every byte is consumed.
+    for (prefix, opener, leaf) in [
+        ("m!", "(", ""),
+        ("#![cfg(", "all(", "flag"),
+        ("#![", "unsafe(", "foo"),
+        ("#![", "cfg_attr(flag,", "foo"),
+        ("m!", "(", "}"),
+        ("#![cfg(", "all(", "flag]"),
+        ("#![", "unsafe(", "foo]"),
+        ("#![", "cfg_attr(flag,", "foo]"),
+    ] {
+        let text = format!("{prefix}{}{leaf}", opener.repeat(150_001));
+        let errors = super::parse_errors_only(crate::TopEntryPoint::SourceFile, &text);
+        let closers: Vec<_> = errors.iter().map(String::as_str)
+            .filter(|e| e.starts_with("expected R_")).collect();
+        assert_eq!(closers, ["expected R_PAREN"], "{prefix}");
+    }
+}

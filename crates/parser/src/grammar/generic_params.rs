@@ -288,38 +288,48 @@ fn path_type_bound<S: Sink>(p: &mut Parser<'_, S>) -> Result<(), ()> {
 //    <T as Iterator>::Item: 'a
 // {}
 pub(super) fn opt_where_clause<S: Sink>(p: &mut Parser<'_, S>) {
+    opt_where_clause_with_delegation(p, false);
+}
+
+pub(super) fn opt_where_clause_with_delegation<S: Sink>(
+    p: &mut Parser<'_, S>,
+    can_delegate: bool,
+) {
     if !p.at(T![where]) {
         return;
     }
     let m = p.start();
     p.bump(T![where]);
 
-    while is_where_predicate(p) {
+    let mut at_clause = at_where_tail(p);
+    while !at_clause && is_where_predicate(p) {
         where_predicate(p);
 
         let comma = p.eat(T![,]);
-        if verify::clause_after_predicate(p, comma) {
+        // Without a comma there is no new predicate named `by`. Leave
+        // even `by ::path` and `by <T as Trait>::VALUE` to the impl parser.
+        if verify::clause_after_predicate(p, comma)
+            || (can_delegate && !comma && p.at_contextual_kw(T![by]))
+            || matches!(p.current(), T!['{'] | T![;] | T![=])
+        {
             break;
         }
-
-        match p.current() {
-            T!['{'] | T![;] | T![=] => break,
-            _ if p.at_contextual_kw(T![using]) && !p.nth_at(1, T![:]) => break,
-            _ if p.at_contextual_kw(T![by]) && !p.nth_at(1, T![:]) => break,
-            _ => (),
-        }
-
-        if !comma {
+        at_clause = at_where_tail(p);
+        if !comma && !at_clause {
             p.error("expected comma");
         }
     }
 
     m.complete(p, WHERE_CLAUSE);
 
+    fn at_where_tail<S: Sink>(p: &Parser<'_, S>) -> bool {
+        items::at_using_clause(p)
+            || (p.at_contextual_kw(T![by])
+                && expressions::EXPR_FIRST.contains(p.nth(1))
+                && verify::follows_clause_keyword(p))
+    }
+
     fn is_where_predicate<S: Sink>(p: &mut Parser<'_, S>) -> bool {
-        if (p.at_contextual_kw(T![using]) || p.at_contextual_kw(T![by])) && !p.nth_at(1, T![:]) {
-            return false;
-        }
         match p.current() {
             LIFETIME_IDENT => true,
             T![impl] => false,

@@ -73,7 +73,9 @@ fn generic_arg_here<S: Sink>(p: &mut Parser<'_, S>) -> bool {
 
         // test edition_2015_dyn_prefix_inside_generic_arg 2015
         // type A = Foo<dyn T>;
-        T![ident] if !p.current_edition().at_least_2018() && types::is_dyn_weak(p) => type_arg(p),
+        T![ident] if !p.current_edition().at_least_2018() && types::is_dyn_weak(p) => {
+            p.with_generic_closer(true, type_arg);
+        }
         // test macro_inside_generic_arg
         // type A = Foo<syn::Token![_]>;
         k if PATH_NAME_REF_KINDS.contains(k) => {
@@ -86,7 +88,7 @@ fn generic_arg_here<S: Sink>(p: &mut Parser<'_, S>) -> bool {
                     if types::TYPE_FIRST.contains(p.current()) || types::at_record_type_arg(p) {
                         // test assoc_type_eq
                         // type T = StreamingIterator<Item<'a> = &'a T>;
-                        types::type_(p);
+                        p.with_generic_closer(true, types::type_);
                     } else if p.at_ts(GENERIC_ARG_RECOVERY_SET) {
                         // Although `const_arg()` recovers as expected, we want to
                         // handle those here to give the following message because
@@ -123,14 +125,13 @@ fn generic_arg_here<S: Sink>(p: &mut Parser<'_, S>) -> bool {
                     } else {
                         m.precede(p).complete(p, PATH_TYPE)
                     };
-                    let m = types::opt_type_bounds_as_dyn_trait_type(p, m);
-                    // blaze, under `#![blaze::error_unions]`: `Result<(), A | B>`, a union
-                    // whose first member starts with a name.
-                    types::union_after(p, m).precede(p).complete(p, TYPE_ARG);
+                    p.with_generic_closer(true, |p| {
+                        types::finish_path_type(p, m, true).precede(p).complete(p, TYPE_ARG);
+                    });
                 }
             }
         }
-        _ if p.at_ts(types::TYPE_FIRST) => type_arg(p),
+        _ if p.at_ts(types::TYPE_FIRST) => p.with_generic_closer(true, type_arg),
         _ => return false,
     }
     true

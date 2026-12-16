@@ -95,12 +95,17 @@ pub trait Sink {
     fn last_token(&self, end: u32, input: Tokens<'_>) -> Option<SyntaxKind>;
 }
 
-/// Build a forward-parent offset. The offset is always ≥ 1 because the
-/// forward-parent event is created *after* the event it forwards to, so
-/// `NonZeroU32` is always valid here. Panics only on a parser bug.
+/// The parent must come strictly later in the event stream.
 #[inline]
-fn fwd_parent(offset: u32) -> NonZeroU32 {
-    NonZeroU32::new(offset).expect("forward-parent offset must be non-zero")
+fn fwd_parent(child: u32, parent: u32) -> NonZeroU32 {
+    parent.checked_sub(child).and_then(NonZeroU32::new).expect("forward parent must follow child")
+}
+
+/// Even the exclusive end of the last node must fit in a `Done` handle.
+#[inline]
+fn next_event_end(len: usize) -> u32 {
+    u32::try_from(len).expect("parser event count exceeds u32")
+        .checked_add(1).expect("parser event count exceeds u32")
 }
 
 /// The sink of a parse whose tree is built: the flat list of events ([`Event`]) that
@@ -116,6 +121,13 @@ pub struct EventSink {
 }
 
 impl EventSink {
+    #[inline]
+    fn push(&mut self, event: Event) -> u32 {
+        let end = next_event_end(self.events.len());
+        self.events.push(event);
+        end
+    }
+
     /// An empty list with room for the events of `tokens` tokens.
     pub(crate) fn for_tokens(tokens: usize) -> EventSink {
         EventSink {
@@ -140,7 +152,10 @@ impl EventSink {
                 Event::Token { kind, .. } => Some(*kind),
                 // A lazy node is a balanced `{ ... }`.
                 Event::Lazy { .. } => Some(T!['}']),
-                _ => None,
+                Event::Start { .. }
+                | Event::Finish
+                | Event::FloatSplitHack { .. }
+                | Event::Error { .. } => None,
             })
             .or(self.previous)
     }
@@ -148,7 +163,11 @@ impl EventSink {
     fn start_event(&mut self, at: usize) -> (&mut SyntaxKind, &mut Option<NonZeroU32>) {
         match &mut self.events[at] {
             Event::Start { kind, forward_parent } => (kind, forward_parent),
-            _ => unreachable!(),
+            Event::Finish
+            | Event::Token { .. }
+            | Event::FloatSplitHack { .. }
+            | Event::Error { .. }
+            | Event::Lazy { .. } => unreachable!("marker must name a start"),
         }
     }
 }
@@ -156,21 +175,18 @@ impl EventSink {
 impl Sink for EventSink {
     #[inline]
     fn start(&mut self, _at: u32) -> u32 {
-        let pos = self.events.len() as u32;
-        self.events.push(Event::tombstone());
-        pos
+        self.push(Event::tombstone()) - 1
     }
 
     #[inline]
     fn token(&mut self, kind: SyntaxKind, n_raw_tokens: u8) {
-        self.events.push(Event::Token { kind, n_raw_tokens });
+        self.push(Event::Token { kind, n_raw_tokens });
     }
 
     #[inline]
     fn complete(&mut self, mark: u32, kind: SyntaxKind, _at: u32) -> Done {
         *self.start_event(mark as usize).0 = kind;
-        self.events.push(Event::Finish);
-        Done { start: mark, end: self.events.len() as u32 }
+        Done { start: mark, end: self.push(Event::Finish) }
     }
 
     fn abandon(&mut self, mark: u32, _at: u32) { if mark as usize == self.events.len() - 1 {
@@ -183,14 +199,14 @@ impl Sink for EventSink {
     #[inline]
     fn precede(&mut self, done: u32, at: u32) -> u32 {
         let new = self.start(at);
-        *self.start_event(done as usize).1 = Some(fwd_parent(new - done));
+        *self.start_event(done as usize).1 = Some(fwd_parent(done, new));
         new
     }
 
     fn extend_to(&mut self, done: u32, mark: u32) -> u32 {
-            *self.start_event(mark as usize).1 = Some(fwd_parent(done - mark));
-            done
-        }
+        *self.start_event(mark as usize).1 = Some(fwd_parent(mark, done));
+        done
+    }
 
     fn split_float(&mut self, mark: u32, ends_in_dot: bool, at: u32) -> u32 {
         // we have parse `<something>.`
@@ -205,21 +221,21 @@ impl Sink for EventSink {
             let new = self.start(at);
             let (kind, forward_parent) = self.start_event(mark as usize);
             *kind = SyntaxKind::FIELD_EXPR;
-            *forward_parent = Some(fwd_parent(new - mark));
+            *forward_parent = Some(fwd_parent(mark, new));
             open = new;
         }
-        self.events.push(Event::FloatSplitHack { ends_in_dot });
+        self.push(Event::FloatSplitHack { ends_in_dot });
         open
     }
 
     fn error(&mut self, message: Message, _at: u32) {
-        let err = self.errors.len() as u32;
+        let err = u32::try_from(self.errors.len()).expect("parser error count exceeds u32");
         self.errors.push(message);
-        self.events.push(Event::Error { err });
+        self.push(Event::Error { err });
     }
 
     fn lazy(&mut self, kind: SyntaxKind, n_input_tokens: u32, _at: u32) {
-        self.events.push(Event::Lazy { kind, n_input_tokens });
+        self.push(Event::Lazy { kind, n_input_tokens });
     }
 
     fn last_token(&self, end: u32, _input: Tokens<'_>) -> Option<SyntaxKind> {
@@ -339,6 +355,20 @@ impl<S: Sink> Sink for EventMirror<S> {
 mod tests {
     use super::*;
     use crate::{Edition, LexedStr, SyntaxKind::*};
+
+    #[test]
+    #[should_panic(expected = "parser event count exceeds u32")]
+    fn event_end_cannot_wrap_to_zero() {
+        assert_eq!(next_event_end(u32::MAX as usize - 1), u32::MAX);
+        next_event_end(u32::MAX as usize);
+    }
+
+    #[test]
+    #[should_panic(expected = "forward parent must follow child")]
+    fn forward_parent_cannot_wrap_backwards() {
+        assert_eq!(fwd_parent(0, u32::MAX).get(), u32::MAX);
+        fwd_parent(u32::MAX, 0);
+    }
 
     /// The kinds of the nodes a block's parse finishes, in order; with `stop`, satisfied once a
     /// `MACRO_CALL` is finished.

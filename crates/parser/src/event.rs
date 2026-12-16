@@ -270,7 +270,11 @@ fn drive_with<D: EventDrive>(
                             forward_parents.push(kind);
                             forward_parent
                         }
-                        _ => unreachable!(),
+                        Event::Finish
+                        | Event::Token { .. }
+                        | Event::FloatSplitHack { .. }
+                        | Event::Error { .. }
+                        | Event::Lazy { .. } => unreachable!("forward parent must be a start"),
                     };
                     // append `B`'s forward_parent `C` in the next stage.
                 }

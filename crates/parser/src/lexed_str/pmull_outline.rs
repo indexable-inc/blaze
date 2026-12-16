@@ -2,7 +2,9 @@
 //! The parser's checked scan also watches recovery points and uses its existing
 //! special-token classifier to validate literals before committing a lazy body.
 
+use super::super::{legacy_c_prefix, opaque_literal};
 use super::{Classes, LexedStr, NEWLINE, block_end};
+use crate::Edition;
 use core::ops::Range;
 use rustc_lexer::{Cursor, FrontmatterAllowed};
 
@@ -158,17 +160,27 @@ fn prefix_start(text: &str, floor: usize, at: usize) -> usize {
                 start -= 1;
             }
         }
-        (b'b', b'\'') | (b'k', b'#') => (),
+        (b'e', b'"' | b'#') if start > floor && bytes[start - 1] == b'r' => start -= 1,
+        (b'f', b'"') | (b'b', b'\'') | (b'k', b'#') => (),
         _ => return at,
     }
     // A normal string's closing quote is handled by parity. An identifier
     // immediately after it belongs to that literal as a suffix.
     if start > floor {
-        let before = &text[..start];
-        if before.ends_with('"')
-            || before.chars().next_back().is_some_and(rustc_lexer::is_id_continue)
-        {
+        let prev = bytes[start - 1];
+        if prev == b'"' || prev.is_ascii_alphanumeric() || prev == b'_' {
             return at;
+        }
+        // A sign can belong to an exponent (1e+f), and non-ASCII bytes
+        // can continue an identifier. Resolve these from a known boundary.
+        if matches!(prev, b'+' | b'-') || !prev.is_ascii() {
+            let mut lexer = Cursor::new(&text[floor..at], FrontmatterAllowed::No);
+            while lexer.as_str().len() > at - start {
+                lexer.advance_token();
+            }
+            if lexer.as_str().len() != at - start {
+                return at;
+            }
         }
     }
     start
@@ -176,17 +188,27 @@ fn prefix_start(text: &str, floor: usize, at: usize) -> usize {
 
 impl LexedStr<'_> {
     /// Collect half-open UTF-8 byte ranges of balanced outermost bodies, including
-    /// both braces, without constructing a token stream.
+    /// both braces, without constructing a token stream. Uses the current edition.
     pub fn scan_top_level_body_spans(text: &str) -> Vec<Range<u32>> {
+        Self::scan_top_level_body_spans_for(Edition::CURRENT, text)
+    }
+
+    /// Collect outermost body ranges using the source edition's literal syntax.
+    pub fn scan_top_level_body_spans_for(edition: Edition, text: &str) -> Vec<Range<u32>> {
         let mut spans = Vec::new();
-        Self::for_each_top_level_body_span(text, |span| spans.push(span));
+        Self::for_each_top_level_body_span_for(edition, text, |span| spans.push(span));
         spans
     }
 
     /// Visit half-open UTF-8 byte ranges of outermost bodies, including both braces,
     /// in source order without allocating. Ignore stray closes and leave incomplete
     /// spans unreported. Offsets must fit in u32.
-    pub fn for_each_top_level_body_span(text: &str, mut visit: impl FnMut(Range<u32>)) {
+    pub fn for_each_top_level_body_span(text: &str, visit: impl FnMut(Range<u32>)) {
+        Self::for_each_top_level_body_span_for(Edition::CURRENT, text, visit);
+    }
+
+    /// Visit outermost bodies using the source edition's literal syntax.
+    pub fn for_each_top_level_body_span_for(edition: Edition, text: &str, mut visit: impl FnMut(Range<u32>)) {
         assert!(text.len() <= u32::MAX as usize, "outline offsets exceed u32");
         let bytes = text.as_bytes();
         // Only comments need the ring's delimiter searches.
@@ -229,17 +251,33 @@ impl LexedStr<'_> {
                         b'/' => match bytes.get(at + 1) {
                             Some(b'/') => classes.next_bit(NEWLINE, at + 2),
                             Some(b'*') => block_end(bytes, at, &mut classes).unwrap_or(bytes.len()),
-                            _ => continue,
+                            None | Some(_) => continue,
                         },
                         b'\'' | b'#' | b'"' => {
                             let start = prefix_start(text, floor, at);
                             if start == at && bytes[at] == b'"' {
+                                // A parity-skipped string is a safe restart for resolving
+                                // the next prefix. Never replay earlier strings.
+                                floor = at;
                                 continue;
                             }
-                            // Let the lexer distinguish lifetimes, chars, raw identifiers,
-                            // guarded prefixes and raw strings, including error recovery.
-                            let mut lexer = Cursor::new(&text[start..], FrontmatterAllowed::No);
-                            start + lexer.advance_token().len as usize
+                            if let Some(len) = legacy_c_prefix(edition, &text[start..]) {
+                                start + len
+                            } else if let Some(literal) = opaque_literal(edition, &text[start..]) {
+                                start + literal.len
+                            } else {
+                                // Let the lexer distinguish lifetimes, chars, raw identifiers,
+                                // guarded prefixes and raw strings, including error recovery.
+                                let mut lexer = Cursor::new(&text[start..], FrontmatterAllowed::No);
+                                let token = lexer.advance_token();
+                                if !edition.at_least_2024()
+                                    && token.kind == rustc_lexer::TokenKind::GuardedStrPrefix
+                                {
+                                    start + 1
+                                } else {
+                                    start + token.len as usize
+                                }
+                            }
                         }
                         b'\\' => at + 1,
                         _ => unreachable!("unexpected outline event"),
@@ -333,6 +371,67 @@ mod tests {
             // A stray close at depth zero is invisible. Inside a body, the same
             // missed quote or comment ends the span at the wrong byte.
             at_boundaries(&format!("{{ {fragment} }}"), " {}");
+        }
+    }
+
+    #[test]
+    fn legacy_c_prefix_keeps_the_following_body_visible() {
+        use crate::Edition;
+
+        let source = r#"fn a(){ m!(cr#"}"); } fn b(){}"#;
+        let end = source.find("} fn b").unwrap() as u32 + 1;
+        for edition in [Edition::Edition2015, Edition::Edition2018] {
+            assert_eq!(
+                LexedStr::scan_top_level_body_spans_for(edition, source),
+                [6..end, end + 7..end + 9],
+            );
+        }
+    }
+
+    #[test]
+    fn older_editions_treat_regex_prefixes_as_identifiers() {
+        use crate::Edition;
+
+        for source in [
+            r#"fn a(){ m!(re"\"} fn fake"); } fn b(){}"#,
+            r##"fn a(){ m!(re#"\"} fn fake"#); } fn b(){}"##,
+        ] {
+            let end = source.find("} fn b").unwrap() as u32 + 1;
+            for edition in [Edition::Edition2018, Edition::Edition2021] {
+                assert_eq!(
+                    LexedStr::scan_top_level_body_spans_for(edition, source),
+                    [6..end, end + 7..end + 9],
+                    "{source}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn blaze_literals_keep_the_following_body_visible() {
+        for expr in [
+            r##"re#"[}]"#"##,
+            r##"re#"["}]"#"##,
+            r#"re"\""#,
+            r#"x+f"{"}"}""#,
+            r#"x-f"{f"{ "{" }"}""#,
+            r##"f"{re#"["}]"#}""##,
+        ] {
+            for pad in [0, 48, 49, 50, 51, 52, 114] {
+                let padding = " ".repeat(pad);
+                let first = format!("fn f(){{let p={padding}{expr};}}");
+                let source = format!("{first} fn g(){{}}");
+                let end = first.len() as u32;
+                assert_eq!(
+                    LexedStr::scan_top_level_body_spans(&source),
+                    [6..end, end + 7..end + 9],
+                    "{source}",
+                );
+            }
+        }
+        // These apparent prefixes belong to longer identifiers or literal suffixes.
+        for fragment in [r#"1e+f"{"}"}""#, r#"1e-re"\"}""#, r#""s"f"{"}"}""#, r#"名f"{"}"}""#] {
+            check(&format!("{{ {fragment} }} {{}}"));
         }
     }
 

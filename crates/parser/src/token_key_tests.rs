@@ -12,7 +12,7 @@ use std::{
 
 use blaze_ids::ContentId;
 
-use super::{PlaceError, TokenPlace, adjacency_digest, key_tokens, line_map_digest, token_digest};
+use super::{FileTokens, PlaceError, TokenPlace, adjacency_digest, file_tokens, key_tokens, line_map_digest, token_digest};
 use crate::{Edition, LexedStr, SyntaxKind};
 
 const EDITION: Edition = Edition::CURRENT;
@@ -284,6 +284,52 @@ fn token_places_round_trip_and_survive_reformatting() {
                 assert_eq!(&after[moved_range.clone()], &text[range.clone()], "sample {sample} token {i} with {with:?}");
             }
         }
+    }
+}
+
+#[test]
+fn file_places_stop_at_the_last_complete_item_token() {
+    let mut keys = Vec::new();
+    file_tokens("fn a(){} fn b(){}", EDITION, |start, len| keys.push((start, len)), |_, _| {}).expect("short file");
+    let file = FileTokens { keys: &keys, comments: &[] };
+    let item = file.item(0).expect("first item");
+    let text = "fn a(){}";
+    for inside in [None, Some((0, 1))] {
+        let next = TokenPlace { first: 6, last: 6, inside };
+        assert_eq!(next.to_bytes_in(item, text), Err(PlaceError::PastEnd { last: 6, tokens: 6 }));
+        assert_eq!(next.to_bytes_in(item, text), next.to_bytes(text, EDITION));
+        // Even a subrange that fits cannot name part of a straddling token.
+        assert_eq!(next.to_bytes_in(item, "fn a(){} f"), Err(PlaceError::PastEnd { last: 6, tokens: 6 }));
+    }
+    let whole = TokenPlace { first: 0, last: 5, inside: None };
+    assert_eq!(whole.to_bytes_in(item, text), Ok(0..text.len()));
+    assert_eq!(whole.to_bytes_in(file.item(9).expect("second item"), "fn b(){}"), Ok(0..8));
+}
+
+#[test]
+fn item_ranges_require_two_file_token_boundaries() {
+    let text = "a /*x*/ fn b";
+    let mut keys = Vec::new();
+    let mut comments = Vec::new();
+    file_tokens(text, EDITION, |at, len| keys.push((at, len)), |at, len| comments.push((at, len))).expect("short file");
+    let file = FileTokens { keys: &keys, comments: &comments };
+    for (start, end) in [(10, 8), (9, 10), (8, 9), (4, 10), (0, 4)] {
+        assert!(file.item_range(start..end).is_none(), "{start}..{end}");
+    }
+    let item = file.item_range(2..10).expect("whole comment and keyword");
+    let keyword = TokenPlace { first: 0, last: 0, inside: None };
+    assert_eq!(keyword.to_bytes_in(item, &text[2..10]), keyword.to_bytes(&text[2..10], EDITION));
+    assert_eq!(item.keys, &[(8, 2)]);
+    assert!(file.item_range(8..8).expect("empty range").keys.is_empty());
+}
+
+#[test]
+fn file_places_check_whole_token_character_boundaries() {
+    let file = FileTokens { keys: &[(0, 1), (1, 1)], comments: &[] };
+    let item = file.item(0).expect("start");
+    for index in [0, 1] {
+        let place = TokenPlace { first: index, last: index, inside: None };
+        assert!(matches!(place.to_bytes_in(item, "é"), Err(PlaceError::NotCharBoundary { .. })));
     }
 }
 

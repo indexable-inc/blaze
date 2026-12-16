@@ -6,7 +6,7 @@ mod use_item;
 pub(crate) use self::{
     adt::{record_field_list, variant_list},
     expressions::{match_arm_list, record_expr_field_list},
-    traits::{assoc_item_list, trait_item_list},
+    traits::{trait_item, trait_item_list},
     use_item::use_tree_list,
 };
 use super::*;
@@ -703,7 +703,9 @@ fn machine_def<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
     generic_params::opt_generic_param_list(p);
     generic_params::opt_where_clause(p);
     if p.at(T!['{']) {
-        machine_body(p);
+        if p.with_depth(machine_body).is_none() {
+            depth_limit_error(p);
+        }
     } else {
         p.error("expected `{`");
     }
@@ -789,9 +791,13 @@ fn machine_transition<S: Sink>(p: &mut Parser<'_, S>) {
     m.complete(p, MACHINE_TRANSITION);
 }
 
+pub(super) fn at_using_clause<S: Sink>(p: &Parser<'_, S>) -> bool {
+    p.at_contextual_kw(T![using]) && matches!(p.nth(1), IDENT | T![mut] | T!['('] | T!['{'])
+}
+
 /// A `using` clause with bare, parenthesized, or braced capability parameters.
 fn opt_using_clause<S: Sink>(p: &mut Parser<'_, S>) -> bool {
-    if !p.at_contextual_kw(T![using]) {
+    if !at_using_clause(p) {
         return false;
     }
     let m = p.start();
@@ -826,10 +832,10 @@ fn opt_using_clause<S: Sink>(p: &mut Parser<'_, S>) -> bool {
                 break;
             }
         }
-        if let Some(close) = close
-            && !p.eat(close)
-        {
-            p.error(if close == T![')'] { "expected `)`" } else { "expected `}`" });
+        if let Some(close) = close {
+            if !p.eat(close) {
+                p.error(if close == T![')'] { "expected `)`" } else { "expected `}`" });
+            }
         }
     });
     m.complete(p, USING_CLAUSE);
@@ -901,7 +907,7 @@ pub(crate) fn token_tree<S: Sink>(p: &mut Parser<'_, S>) {
         }
     }
     if !matches!(p.current(), T!['{'] | T!['('] | T!['[']) {
-        p.expect(closing_paren_kind);
+        p.close_token_tree_root(closing_paren_kind);
         m.complete(p, TOKEN_TREE);
         return;
     }
@@ -918,23 +924,17 @@ pub(crate) fn token_tree<S: Sink>(p: &mut Parser<'_, S>) {
                         current_marker = p.start().into_raw();
                         p.bump_any();
                     }
-                    T!['}'] => {
-                        p.error("unmatched `}`");
-                        Marker::from_raw(current_marker).complete(p, TOKEN_TREE);
-                        match (stack.pop(), stack.pop()) {
-                            (Some(close_raw), Some(marker_raw)) => {
-                                closing_paren_kind = SyntaxKind::from(close_raw as u16);
-                                current_marker = marker_raw;
-                                continue;
-                            }
-                            _ => return,
-                        }
-                    }
+                    // Leave the brace for the nearest enclosing braced group.
+                    T!['}'] => break,
                     T![')'] | T![']'] => p.err_and_bump("unmatched brace"),
                     _ => p.bump_any(),
                 }
             }
-            p.expect(closing_paren_kind);
+            if stack.is_empty() {
+                p.close_token_tree_root(closing_paren_kind);
+            } else {
+                p.unwind_closer(closing_paren_kind);
+            }
             Marker::from_raw(current_marker).complete(p, TOKEN_TREE);
             match (stack.pop(), stack.pop()) {
                 (Some(close_raw), Some(marker_raw)) => {

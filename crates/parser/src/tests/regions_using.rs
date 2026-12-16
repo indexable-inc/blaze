@@ -103,3 +103,23 @@ fn contextual_keywords_remain_ordinary_idents() {
     assert!(!tree.iter().any(|it| it == "REGION_STMT"), "{tree:#?}");
     assert!(!tree.iter().any(|it| it == "IN_REGION_TYPE"), "{tree:#?}");
 }
+
+#[test]
+fn capabilities_after_where_require_a_type() {
+    let typed = clean!("fn f() where T: Clone using alloc: Alloc {}");
+    assert!(typed.iter().any(|node| node == "USING_PARAM"), "{typed:#?}");
+
+    let (tree, errors) = parse_lines("fn f() where T: Clone using alloc {}", Edition::CURRENT);
+    assert!(tree.iter().any(|node| node == "USING_PARAM"), "{tree:#?}");
+    assert!(errors.iter().any(|error| error.contains("expected COLON")), "{errors:#?}");
+}
+
+#[test]
+fn using_and_by_start_where_predicates_before_and_after_a_comma() {
+    for ty in ["using<T>", "using::Foo", "using!(T)", "by<T>", "by::Foo", "by!(T)"] {
+        let text = format!("fn f<T>() where {ty}: Sized, {ty}: Copy, using cap: Cap {{}}");
+        let tree = clean!(&text);
+        assert_eq!(tree.iter().filter(|node| *node == "WHERE_PRED").count(), 2, "{text}");
+        assert_eq!(tree.iter().filter(|node| *node == "USING_CLAUSE").count(), 1, "{text}");
+    }
+}

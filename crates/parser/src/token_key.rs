@@ -178,7 +178,7 @@ pub enum PlaceError {
     InsideSpansTokens { first: u32, last: u32 },
     /// A place inside a token is reversed or ends past its lexeme.
     InsidePastLexeme { token: u32, inside: (u32, u32), lexeme: u32 },
-    /// A place inside a token does not fall on a character boundary of its lexeme.
+    /// A token boundary or a place inside a token splits a character.
     NotCharBoundary { token: u32, at: u32 },
     /// The byte range is reversed or ends past the text.
     RangeOutside { start: usize, end: usize, text: usize },
@@ -243,12 +243,16 @@ impl TokenPlace {
             }
             count += 1;
         });
-        self.resolved(start, end, count, text)
+        let (Some(start), Some(end)) = (start, end) else {
+            return Err(PlaceError::PastEnd { last, tokens: count });
+        };
+        self.resolved(start, end, text)
     }
 
     /// [`TokenPlace::to_bytes`] from a table of the item's file made once ([`file_tokens`],
-    /// [`FileTokens::item`]): the same range of `text` (the item's text today, from its start),
-    /// with no lex. A file's places are then one lex of the file, however many it holds.
+    /// [`FileTokens::item_range`]), without lexing again. For parity with [`TokenPlace::to_bytes`],
+    /// `text` must be the corresponding file slice and end at a complete file-token boundary.
+    /// If it cuts a token, even an `inside` place in that token is refused.
     pub fn to_bytes_in(self, tokens: ItemTokens<'_>, text: &str) -> Result<Range<usize>, PlaceError> {
         fits(text).map_err(|TokenKeyError::TooLong { bytes }| PlaceError::TooLong { bytes })?;
         let TokenPlace { first, last, inside } = self;
@@ -258,24 +262,43 @@ impl TokenPlace {
         if inside.is_some() && first != last {
             return Err(PlaceError::InsideSpansTokens { first, last });
         }
-        // Every key of an `ItemTokens` starts at or after its item (`FileTokens::item`).
-        let from_item = |(start, len): (u32, u32)| (wide(start - tokens.item), wide(len));
-        let start = tokens.keys.get(wide(first)).map(|&key| from_item(key).0);
-        let end = tokens.keys.get(wide(last)).map(|&key| from_item(key));
-        let count = u32::try_from(tokens.keys.len()).unwrap_or(u32::MAX);
-        self.resolved(start, end, count, text)
+        // File tokens are ordered and disjoint. Bound by their ends so a token cut
+        // by the end of the item cannot be used even for an `inside` place.
+        let bounds = |&(start, len): &(u32, u32)| {
+            let at = start.checked_sub(tokens.item)?;
+            let end = at.checked_add(len)?;
+            (wide(end) <= text.len()).then_some((at, end))
+        };
+        let lookup = |index: u32| {
+            let Some((at, end)) = tokens.keys.get(wide(index)).and_then(bounds) else {
+                // Only a failed lookup needs the count. Successful lookups stay O(1).
+                let count = tokens.keys.partition_point(|key| bounds(key).is_some());
+                return Err(PlaceError::PastEnd { last, tokens: narrow(count) });
+            };
+            let len = end - at;
+            for (byte, offset) in [(at, 0), (end, len)] {
+                if !text.is_char_boundary(wide(byte)) {
+                    return Err(PlaceError::NotCharBoundary { token: index, at: offset });
+                }
+            }
+            Ok((wide(at), wide(len)))
+        };
+        let end = lookup(last)?;
+        let start = if first == last { end.0 } else { lookup(first)?.0 };
+        self.resolved(start, end, text)
     }
 
-    /// The range of a place whose first token starts at `start` and whose last token starts at
-    /// `end.0` with a lexeme of `end.1` bytes, in an item of `count` tokens: [`TokenPlace::to_bytes`]'s
-    /// and [`TokenPlace::to_bytes_in`]'s one rule.
-    fn resolved(self, start: Option<usize>, end: Option<(usize, usize)>, count: u32, text: &str) -> Result<Range<usize>, PlaceError> {
+    /// Resolve the requested portion of the bounded tokens for both lookup paths.
+    fn resolved(self, start: usize, (last_start, last_len): (usize, usize), text: &str) -> Result<Range<usize>, PlaceError> {
         let TokenPlace { last, inside, .. } = self;
-        let (Some(start), Some((last_start, last_len))) = (start, end) else {
-            return Err(PlaceError::PastEnd { last, tokens: count });
-        };
         match inside {
-            None => Ok(start..last_start + last_len),
+            None => {
+                let end = last_start + last_len;
+                if start > end {
+                    return Err(PlaceError::RangeOutside { start, end, text: text.len() });
+                }
+                Ok(start..end)
+            }
             Some((lo, hi)) => {
                 let lexeme = narrow(last_len);
                 if hi < lo || hi > lexeme {
@@ -381,8 +404,8 @@ pub struct FileTokens<'t> {
     pub comments: &'t [(u32, u32)],
 }
 
-/// The key tokens of one item of a file ([`FileTokens::item`]): the file's from the item's start
-/// to its end, each starting at or after `item`, the item's start in the file.
+/// File tokens for an item, bounded by [`FileTokens::item_range`] or supplied from its
+/// start by [`FileTokens::item`] and bounded by the text passed to [`TokenPlace::to_bytes_in`].
 #[derive(Clone, Copy, Debug)]
 pub struct ItemTokens<'t> {
     keys: &'t [(u32, u32)],
@@ -396,18 +419,35 @@ impl<'t> FileTokens<'t> {
     /// there on, one by one (a token's lexing reads no byte before its start). None when `item`
     /// is inside a key token or a plain comment, where a lex from `item` would make other tokens.
     pub fn item(&self, item: u32) -> Option<ItemTokens<'t>> {
-        let inside = |column: &[(u32, u32)]| {
-            let before = column.partition_point(|&(start, _)| start < item);
-            before > 0 && {
-                let (start, len) = column[before - 1];
-                item < start.saturating_add(len)
-            }
-        };
-        if inside(self.keys) || inside(self.comments) {
+        let first = self.boundary(item)?;
+        Some(ItemTokens { keys: &self.keys[first..], item })
+    }
+
+    /// Restrict the table to a byte range of the file. Reject reversed ranges and
+    /// endpoints inside a key token or comment. The caller must check file bounds
+    /// because the table omits trailing whitespace and has no file length.
+    pub fn item_range(&self, range: Range<u32>) -> Option<ItemTokens<'t>> {
+        if range.start > range.end {
             return None;
         }
-        let first = self.keys.partition_point(|&(start, _)| start < item);
-        Some(ItemTokens { keys: &self.keys[first..], item })
+        let first = self.boundary(range.start)?;
+        let end = self.boundary(range.end)?;
+        Some(ItemTokens { keys: &self.keys[first..end], item: range.start })
+    }
+
+    fn boundary(&self, at: u32) -> Option<usize> {
+        let index = |column: &[(u32, u32)]| {
+            let before = column.partition_point(|&(start, _)| start < at);
+            if before > 0 {
+                let (start, len) = column[before - 1];
+                if at - start < len {
+                    return None;
+                }
+            }
+            Some(before)
+        };
+        index(self.comments)?;
+        index(self.keys)
     }
 }
 
@@ -450,11 +490,7 @@ fn key_tokens<'t>(text: &'t str, edition: Edition, mut each: impl FnMut(KeyToken
 /// (`INNER_DOC_COMMENT`, `OUTER_DOC_COMMENT`); a `COMMENT` is read again by rustc_lexer's rule
 /// too, so no doc comment can be dropped as plain whatever kind it came with.
 fn counts(kind: SyntaxKind, lexeme: &str) -> bool {
-    match kind {
-        SyntaxKind::WHITESPACE => false,
-        SyntaxKind::COMMENT => is_doc_comment(lexeme),
-        _ => true,
-    }
+    kind != SyntaxKind::WHITESPACE && (kind != SyntaxKind::COMMENT || is_doc_comment(lexeme))
 }
 
 /// Whether the comment `lexeme` is a doc comment, as `rustc_lexer` says: `//!`, or `///` not

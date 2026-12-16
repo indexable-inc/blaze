@@ -32,7 +32,7 @@ fn attr<S: Sink>(p: &mut Parser<'_, S>, inner: bool) {
 
     if p.expect(T!['[']) {
         meta(p);
-        p.expect(T![']']);
+        p.unwind_closer(T![']']);
     }
 
     attr.complete(p, ATTR);
@@ -129,7 +129,7 @@ pub(super) fn cfg_predicate<S: Sink>(p: &mut Parser<'_, S>) {
                         continue 'parse;
                     }
                 }
-                p.expect(T![')']);
+                p.unwind_closer(T![')']);
                 Marker::from_raw(raw).complete(p, CFG_COMPOSITE);
             }
             return;
@@ -145,7 +145,7 @@ fn cfg_meta<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
     p.bump(T!['(']);
     cfg_predicate(p);
     p.eat(T![,]);
-    p.expect(T![')']);
+    p.unwind_closer(T![')']);
     m.complete(p, CFG_META);
 }
 
@@ -253,7 +253,7 @@ pub(super) fn meta<S: Sink>(p: &mut Parser<'_, S>) {
                     stack.push(META_CFG_ATTR);
                     continue 'parse;
                 }
-                p.expect(T![')']);
+                p.unwind_closer(T![')']);
                 let kind = if tag == META_UNSAFE { UNSAFE_META } else { CFG_ATTR_META };
                 Marker::from_raw(raw).complete(p, kind);
             }

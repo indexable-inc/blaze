@@ -381,6 +381,24 @@ fn expr() {
     );
 }
 
+#[test]
+fn split_tuple_fields_form_one_deep_postfix_chain() {
+    use crate::{Edition, LexedStr, Step, SyntaxKind};
+
+    let splits = 16_384;
+    let text = format!("x.{}0", "0. ".repeat(splits));
+    let lexed = LexedStr::new(Edition::CURRENT, &text);
+    let output = TopEntryPoint::Expr.parse(&lexed.to_input(Edition::CURRENT));
+    let mut steps = output.iter();
+    for _ in 0..=splits {
+        assert_eq!(steps.next(), Some(Step::Enter { kind: SyntaxKind::FIELD_EXPR }));
+    }
+    assert_eq!(steps.next(), Some(Step::Enter { kind: SyntaxKind::PATH_EXPR }));
+    let trailing = steps.filter(|s| matches!(s, Step::FloatSplit { ends_in_dot: true }));
+    assert_eq!(trailing.count(), splits);
+    assert!(!output.iter().any(|s| matches!(s, Step::Error { .. })));
+}
+
 /// The grammar allocates a fixed number of buffers per parse, none per token or node, so this
 /// budget holds for files of any size:
 /// - the event list, sized at 2 events a token, plus one doubling, since a token is about 3.1

@@ -18,8 +18,8 @@ use blaze_sim::{Broke, Config, Tape};
 use crate::lexer::{Plant, tokenize_planted};
 use crate::skip::skip_body_in;
 use crate::{
-    Base, Cpu, DocStyle, FrontmatterAllowed, LiteralKind, Masks, SkipError, Token, TokenKind, classify, skip_body,
-    tokenize, validate,
+    Base, Cpu, DocStyle, FrontmatterAllowed, LiteralKind, Masks, SkipError, SkipOptions, Token, TokenKind,
+    classify, skip_body, skip_body_with, tokenize, validate,
 };
 
 /// The widest path this machine runs, detected once here (the crate itself detects nothing).
@@ -153,18 +153,26 @@ fn same_tokens(what: &str, text: &str, frontmatter: FrontmatterAllowed, cpu: Cpu
     Ok(())
 }
 
-/// Tokenize and count braces: the skipper's reference.
+/// Ordinary Rust reference for RUST_2015. Extension fixtures use known body boundaries.
 fn counted(text: &str) -> Result<usize, SkipError> {
     if !text.starts_with('{') {
         return Err(SkipError::NotAtBrace);
     }
     let mut depth = 0usize;
     let mut at = 0usize;
-    let mut tokens = rustc_lexer::tokenize(text, rustc_lexer::FrontmatterAllowed::No);
-    while let Some(token) = tokens.next() {
+    while at < text.len() {
+        let rest = &text[at..];
+        if rest.starts_with("c\"") {
+            at += 1;
+            continue;
+        }
+        if rest.starts_with("cr\"") || rest.starts_with("cr#") {
+            at += 2;
+            continue;
+        }
+        let token = rustc_lexer::Cursor::new(rest, rustc_lexer::FrontmatterAllowed::No).advance_token();
         if token.kind == rustc_lexer::TokenKind::GuardedStrPrefix {
             at += 1;
-            tokens = rustc_lexer::tokenize(&text[at..], rustc_lexer::FrontmatterAllowed::No);
         } else {
             if token.kind == rustc_lexer::TokenKind::OpenBrace {
                 depth += 1;
@@ -182,7 +190,7 @@ fn counted(text: &str) -> Result<usize, SkipError> {
 
 fn same_skip(what: &str, text: &str, cpu: Cpu, plant: Plant) -> Result<(), Broke> {
     let want = counted(text);
-    let got = skip_body_in(cpu, text, plant);
+    let got = skip_body_in(cpu, text, SkipOptions::RUST_2015, plant);
     if got == want {
         Ok(())
     } else {
@@ -368,7 +376,7 @@ fn shared_byte_scanner_preserves_tokens_and_newline_offsets() {
     let expected_unterminated = reference(&unterminated, FrontmatterAllowed::No);
     for cpu in cpus() {
         assert_eq!(tokenize(&text, FrontmatterAllowed::No, cpu).collect::<Vec<_>>(), expected_tokens);
-        assert_eq!(skip_body(cpu, &text), expected_body);
+        assert_eq!(skip_body_with(cpu, &text, SkipOptions::RUST_2015), expected_body);
         assert_eq!(
             tokenize(&unterminated, FrontmatterAllowed::No, cpu).collect::<Vec<_>>(),
             expected_unterminated,
@@ -731,6 +739,18 @@ fn brace_counts_preserve_order_and_yield_to_hazards() {
 }
 
 #[test]
+fn legacy_c_prefix_leaves_the_ordinary_string_visible() {
+    let source = r#"fn a(){ m!(cr#"}"); } fn b(){}"#;
+    let body = &source[6..];
+    let expected = Ok(body.find("} fn b").unwrap());
+    assert_eq!(counted(body), expected);
+    for cpu in cpus() {
+        assert_eq!(skip_body_with(cpu, body, SkipOptions::RUST_2015), expected);
+        assert_eq!(skip_body_with(cpu, body, SkipOptions::RUST_2021), Err(SkipError::Unclosed));
+    }
+}
+
+#[test]
 fn hashes_before_quotes_keep_string_braces_hidden() {
     for body in [
         r#"{ m!(#"} fn fake") }"#,
@@ -747,8 +767,29 @@ fn hashes_before_quotes_keep_string_braces_hidden() {
         let expected = Ok(body.len() - 1);
         assert_eq!(counted(body), expected, "{body}");
         for cpu in cpus() {
-            assert_eq!(skip_body(cpu, body), expected, "{}: {body}", cpu.name());
+            assert_eq!(skip_body_with(cpu, body, SkipOptions::RUST_2015), expected, "{}: {body}", cpu.name());
         }
+    }
+}
+
+#[test]
+fn literal_prefixes_follow_the_selected_edition() {
+    let source = r#"fn a(){ m!(re"\"} fn fake"); } fn b(){}"#;
+    let body = &source["fn a()".len()..];
+    let close = body.find("} fn b").unwrap();
+    let interpolation = r#"{f"{"}"}"}"#;
+    let regex = r##"{re#"["}]"#}"##;
+    for cpu in cpus() {
+        for options in [SkipOptions::RUST_2015, SkipOptions::RUST_2021] {
+            assert_eq!(skip_body_with(cpu, body, options), Ok(close));
+            assert_eq!(skip_body_with(cpu, regex, options), counted(regex));
+        }
+        assert_eq!(skip_body_with(cpu, interpolation, SkipOptions::RUST_2015), counted(interpolation));
+        for options in [SkipOptions::RUST_2021, SkipOptions::CURRENT] {
+            assert_eq!(skip_body_with(cpu, interpolation, options), Ok(interpolation.len() - 1));
+        }
+        assert_eq!(skip_body_with(cpu, regex, SkipOptions::CURRENT), Ok(regex.len() - 1));
+        assert_eq!(skip_body_with(cpu, body, SkipOptions::CURRENT), Ok(body.find("} fn fake").unwrap()));
     }
 }
 
@@ -768,7 +809,12 @@ fn interpolated_comments_and_raw_strings_end_before_the_next_item() {
         let body = format!("{{ let _ = f\"{{{expr}}}\"; }}");
         let source = format!("{body} fn next() {{}}");
         for cpu in cpus() {
-            assert_eq!(skip_body(cpu, &source), Ok(body.len() - 1), "{}: {source}", cpu.name());
+            assert_eq!(
+                skip_body_with(cpu, &source, SkipOptions::CURRENT),
+                Ok(body.len() - 1),
+                "{}: {source}",
+                cpu.name(),
+            );
         }
     }
 }
