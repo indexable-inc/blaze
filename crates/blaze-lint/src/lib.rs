@@ -57,13 +57,23 @@ pub mod complexity_lint;
 pub mod dup;
 mod engine;
 mod fix;
+mod large_result;
 mod linear_in_loop;
 mod loop_tokens;
 mod marks;
 mod message;
 pub mod pgo;
 mod redundant_auto_derive;
-mod rules;
+// Compose both token streams at the crate boundary so source and ZIR use
+// the same walk, candidate filtering and scratch buffers.
+#[path = "."]
+mod dispatch {
+    pub(crate) mod rules;
+}
+mod rules {
+    pub use crate::dispatch::rules::*;
+    pub(crate) use crate::large_result::{Stream, record_cost};
+}
 pub mod scan;
 mod sequences;
 mod units;
@@ -583,6 +593,10 @@ pub enum Rule {
     /// A discarded underscore-prefixed `map_err` binding. When both rules run,
     /// `SwallowedErrorCause` retains its existing bare-parameter diagnostics.
     LossyMapErr = 115,
+    /// An eager error constructor passed to `Option::ok_or`.
+    EagerOkOrConstruct = 116,
+    /// A large payload, multiple inline errors, or an inline cause of unknown size.
+    LargeResultErr = 117,
 }
 
 impl Rule {
@@ -649,7 +663,7 @@ impl Rule {
     };
 
     /// The rules defined in this file, by id.
-    const BUILT_IN: [Rule; 60] = [
+    const BUILT_IN: [Rule; 62] = [
         Rule::Casts,
         Rule::Clones,
         Rule::Allocs,
@@ -710,6 +724,8 @@ impl Rule {
         Rule::InterleavedBumpVecPush,
         Rule::QuadraticLoopOp,
         Rule::MaxComplexityAttr,
+        Rule::EagerOkOrConstruct,
+        Rule::LargeResultErr,
     ];
 
     /// The ten rules ported from blaze's scripts: what [`Step::Strict`] runs. The rules after
@@ -797,6 +813,8 @@ impl Rule {
             Rule::InterleavedBumpVecPush => "interleaved-bump-vec-push",
             Rule::QuadraticLoopOp => "quadratic-loop-op",
             Rule::MaxComplexityAttr => "max-complexity-attr",
+            Rule::EagerOkOrConstruct => "eager-ok-or-construct",
+            Rule::LargeResultErr => "large-result-err",
             // A module rule is answered above from its row.
             _ => "",
         }
@@ -858,6 +876,8 @@ impl Rule {
             Rule::InterleavedBumpVecPush => Some("interleaved_bump_vec_push"),
             Rule::QuadraticLoopOp => Some("quadratic_loop_op"),
             Rule::MaxComplexityAttr => Some("max_complexity_attr"),
+            Rule::EagerOkOrConstruct => Some("eager_ok_or_construct"),
+            Rule::LargeResultErr => Some("large_result_err"),
             _ => None,
         }
     }
@@ -1162,6 +1182,8 @@ pub enum Template {
     MaxComplexityCall = 473,
     /// Malformed `#[blaze::max_complexity(...)]` attribute payload.
     MaxComplexityMalformed = 474,
+    EagerOkOrConstruct = 475,
+    LargeResultErr = 476,
     // ---- module rules (rules.rs): one template each, numbered `TEMPLATE_BASE` + the rule's
     // id; the kind is the finding's first argument.
     DiscardedError = 1049,
@@ -1278,6 +1300,8 @@ impl Template {
             470 => Rule::InterleavedBumpVecPush,
             471 => Rule::QuadraticLoopOp,
             472..=474 => Rule::MaxComplexityAttr,
+            475 => Rule::EagerOkOrConstruct,
+            476 => Rule::LargeResultErr,
             _ => match rules::by_template(self) {
                 Some(module) => module.rule,
                 None => Rule::VariantCount,
@@ -1389,6 +1413,8 @@ impl Template {
             Template::MaxComplexityDepth => "max-complexity-loop-depth",
             Template::MaxComplexityCall => "max-complexity-callee",
             Template::MaxComplexityMalformed => "max-complexity-malformed",
+            Template::EagerOkOrConstruct => "eager-ok-or-construct",
+            Template::LargeResultErr => "large-result-err",
             // A module rule's template: its rule's name (its kinds are its findings' first
             // argument, `kind_of`).
             module => match rules::by_template(module) {
@@ -2209,7 +2235,7 @@ impl Step {
         Rule::ManualOptionResultCombinator,
     ];
     /// The rules of [`Step::Edition`].
-    pub const EDITION: [Rule; 46] = [
+    pub const EDITION: [Rule; 48] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -2249,6 +2275,8 @@ impl Step {
         Rule::WildcardInIrMatch,
         Rule::SwallowedErrorCause,
         Rule::LossyMapErr,
+        Rule::EagerOkOrConstruct,
+        Rule::LargeResultErr,
         Rule::SilentStoreErrorDrop,
         Rule::IncompleteKeyHashDestructure,
         Rule::BlazeEditionAsCast,
@@ -2311,6 +2339,8 @@ impl Step {
                 .with(Rule::WildcardInIrMatch)
                 .with(Rule::SwallowedErrorCause)
                 .with(Rule::LossyMapErr)
+                .with(Rule::EagerOkOrConstruct)
+                .with(Rule::LargeResultErr)
                 .with(Rule::SilentStoreErrorDrop)
                 .with(Rule::IncompleteKeyHashDestructure)
                 .with(Rule::BlazeEditionAsCast)
