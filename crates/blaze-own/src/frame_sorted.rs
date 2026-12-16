@@ -345,7 +345,7 @@ impl<'m, 'a, K: Ord, V> FrameSortedEntry<'m, 'a, K, V> {
                 change(entry.get_mut());
                 FrameSortedEntry::Occupied(entry)
             }
-            vacant => vacant,
+            FrameSortedEntry::Vacant(entry) => FrameSortedEntry::Vacant(entry),
         }
     }
 }

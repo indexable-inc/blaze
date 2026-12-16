@@ -32,7 +32,7 @@ use core::{
 use crate::{
     brand::{Brand, BrandedAlloc, BrandedBump, DropWith},
     error::{AllocFailure, fail_in},
-    raw::{is_zst, min_non_zero_cap},
+    raw::{growth_capacity, is_zst},
     spec::CloneSlice,
     vec::Refused,
 };
@@ -261,21 +261,9 @@ impl<T, I: LenIdx> RawParts<T, I> {
         let target = if exact {
             required
         } else {
-            let doubled = self.capacity().saturating_mul(2).min(I::MAX_USIZE);
-            required.max(doubled).max(min_non_zero_cap::<T>()).min(I::MAX_USIZE)
+            growth_capacity::<T>(self.capacity(), required).min(I::MAX_USIZE)
         };
-        let layout = match Layout::array::<T>(target) {
-            Ok(layout) => layout,
-            Err(_) if !exact && target > required => {
-                // Doubling exceeded `isize::MAX` bytes; fall back to `required` before refusing.
-                let Ok(layout) = Layout::array::<T>(required) else {
-                    return Err(overflow);
-                };
-                let target_idx = I::from_usize(required).ok_or(overflow)?;
-                return Ok((target_idx, layout));
-            }
-            Err(_) => return Err(overflow),
-        };
+        let layout = Layout::array::<T>(target).map_err(|_| overflow)?;
         let target_idx = I::from_usize(target).ok_or(overflow)?;
         Ok((target_idx, layout))
     }

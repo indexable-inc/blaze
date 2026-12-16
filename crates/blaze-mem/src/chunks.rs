@@ -3,13 +3,13 @@
 //! loop").
 //!
 //! A space is reserved once ([`SPACE_BYTES`] of address space, nothing committed) and carved
-//! in order; a chunk given back goes on its space's lock-free stack and is the next one taken
+//! in order; a chunk given back goes on its space's stack and is the next one taken
 //! there, warm in cache and already backed by pages. A space keeps a burst's chunks warm up to
 //! [`WARM_MOST`]; the give that passes it lets the kernel take the pages of the cache's chunks
 //! past [`WARM_KEEP`] (they stay committed and come back zeroed), so a burst's peak is not kept
 //! resident for the process's life, and a working set under [`WARM_MOST`] never pays for a
 //! purge. [`trim`] does that to every cached chunk, for after a burst. Each chunk is
-//! aligned to a huge page, and on Linux the space is advised to use them.
+//! aligned to a huge page on Unix and to 64 KiB elsewhere.
 //!
 //! There is a space per place: one whose pages the kernel places as it likes (first touch), and
 //! one per NUMA node, reserved on that node ([`Region::reserve_huge_on`]), made the first time a
@@ -17,8 +17,8 @@
 //! chunk taken on a node is the node's for good, and goes back to its own space whichever
 //! thread gives it, so a worker's frames are on its node with no system call per chunk.
 //!
-//! Cost: a take or give is one compare-and-swap on the stack's head; carving is one
-//! `fetch_add`, plus a commit system call every quarter of what is committed.
+//! Shared-stack pops serialize per stack. Pushes are lock-free. Carving is one
+//! compare-and-swap, plus a commit system call every quarter of what is committed.
 
 use core::{
     cell::{Cell, UnsafeCell},
@@ -123,10 +123,7 @@ const _: () = assert!((Cast::<usize, u64>::widen(PLACES) << SHIFT) < Cast::<u32,
 /// is therefore reserved a segment at a time, each when its first chunk is carved: the cost is
 /// in proportion to the chunks used. Linux reserves a readable, writable range in constant
 /// time and keeps one segment, so its huge pages and NUMA placement are as they were.
-const SEGMENT_CHUNKS: u32 = match (cfg!(target_os = "linux"), COUNT < 2048) {
-    (false, false) => 2048,
-    _ => COUNT,
-};
+const SEGMENT_CHUNKS: u32 = if cfg!(target_os = "linux") || COUNT < 2048 { COUNT } else { 2048 };
 
 /// The segments of a space, at most.
 const SEGMENTS: usize = idx(COUNT.div_ceil(SEGMENT_CHUNKS));
@@ -173,7 +170,7 @@ impl<const N: usize> Segments<N> {
         let (segment, _) = self.split(local);
         match self.regions.get(segment).and_then(|slot| slot.get()) {
             Some(region) => region,
-            _ => unreachable!("chunk {local} was carved before its segment was reserved"),
+            None => unreachable!("chunk {local} was carved before its segment was reserved"),
         }
     }
 
@@ -443,7 +440,7 @@ fn space(place: usize) -> Result<&'static Space, MemError> {
 fn made(place: usize) -> &'static Space {
     match SPACES.get(place).and_then(Once::get) {
         Some(space) => space,
-        _ => unreachable!("a chunk outlived its space"),
+        None => unreachable!("a chunk outlived its space"),
     }
 }
 
@@ -468,7 +465,7 @@ impl Chunk {
         self.0
     }
 
-    /// The chunk's first byte; the chunk is `CHUNK` bytes, committed, aligned to `CHUNK`.
+    /// The chunk's first byte; `CHUNK` bytes, committed, aligned to `os::RESERVE_ALIGN`.
     pub(crate) fn ptr(&self) -> NonNull<u8> {
         made(place_of(self.0)).segments.at(local_of(self.0))
     }
@@ -602,20 +599,34 @@ pub(crate) fn take(owner: Tag) -> Result<Chunk, MemError> {
 
 #[cold]
 fn carve<const N: usize>(space: &Space<N>) -> Result<u32, MemError> {
-    let local = space.carved.0.fetch_add(1, Ordering::Relaxed);
     let count = space.segments.count;
-    if local >= count {
-        space.carved.0.store(count, Ordering::Relaxed);
-        return Err(MemError::Exhausted {
-            tag: space.segments.tag,
-            reserved: idx(count) * CHUNK,
-            wanted: (idx(local) + 1) * CHUNK,
-        });
+    let mut local = space.carved.0.load(Ordering::Relaxed);
+    loop {
+        if local >= count {
+            return Err(MemError::Exhausted {
+                tag: space.segments.tag,
+                reserved: idx(count) * CHUNK,
+                wanted: (idx(count) + 1) * CHUNK,
+            });
+        }
+        // Both commitments are idempotent. A refusal must leave the index available
+        // for retry, and a losing thread must never overwrite the winner's link.
+        space.segments.ensure(local)?;
+        space.links.ensure(local)?;
+        match space.carved.0.compare_exchange_weak(
+            local,
+            local + 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => {
+                // SAFETY: only this winner initializes the committed, unpublished slot.
+                unsafe { space.links.init_committed(local) };
+                return Ok(local);
+            }
+            Err(now) => local = now,
+        }
     }
-    space.segments.ensure(local)?;
-    // SAFETY: `local` came from the `fetch_add` just now, so no other thread has it.
-    unsafe { space.links.init(local) }?;
-    Ok(local)
 }
 
 enum GiveMagOutcome {
@@ -1355,10 +1366,10 @@ mod tests {
             "past the space's count a carve is refused"
         );
         let mut at: Vec<usize> = taken.iter().map(|local| space.segments.at(*local).addr().get()).collect();
-        assert!(at.iter().all(|a| a % CHUNK == 0), "each chunk is aligned to a chunk");
-        for (local, addr) in taken.iter().zip(&at) {
+        assert!(at.iter().all(|a| a % crate::os::RESERVE_ALIGN == 0));
+        for &local in &taken {
             // SAFETY: the chunk is the test's, committed whole: its last byte is written.
-            unsafe { (*addr as *mut u8).add(CHUNK - 1).write(*local as u8) };
+            unsafe { space.segments.at(local).add(CHUNK - 1).write(local as u8) };
         }
         at.sort_unstable();
         assert!(at.windows(2).all(|w| w[1] - w[0] >= CHUNK), "no two chunks overlap");

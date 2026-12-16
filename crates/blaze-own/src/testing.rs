@@ -526,7 +526,7 @@ impl<A: Allocator> Counting<A> {
                         *kept = Some(new);
                         carried = Some(old);
                     }
-                    _ => {}
+                    (Some(_), Some(_)) | (None, None) | (Some(_), None) => {}
                 }
             }
         }

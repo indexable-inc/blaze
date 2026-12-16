@@ -961,8 +961,7 @@ impl<T: Clone, A: Allocator + Clone> Clone for Vec<T, A> {
 
 impl<T, A: Allocator> Vec<T, A> {
     /// A deep copy in another allocator: room for exactly the length in `alloc`, and each value
-    /// copied with [`CloneIn`] into `alloc` too, one block copy for `Copy` values. A refusal
-    /// drops what was copied.
+    /// copied with [`CloneIn`] into `alloc` too. A refusal drops what was copied.
     pub fn try_clone_in<B: Allocator + Clone>(&self, alloc: B) -> Result<Vec<T::In, B>, AllocFailure>
     where
         T: CloneIn<B>,
@@ -983,15 +982,14 @@ impl<T, A: Allocator> Vec<T, A> {
     }
 }
 
-/// Copies of `values` in a vector of exactly their length in `alloc`, through
-/// [`CloneIn::try_clone_slice_in`] (one block copy for `Copy` values); a refusal drops what was
-/// copied.
+/// Copies of `values` in a vector of exactly their length in `alloc`. A refusal drops
+/// the initialized prefix.
 pub(crate) fn clone_slice_in<T: CloneIn<B>, B: Allocator + Clone>(values: &[T], alloc: B) -> Result<Vec<T::In, B>, AllocFailure> {
     let mut out = Vec::try_with_capacity_in(values.len(), alloc.clone())?;
     let base = out.buf.ptr();
     // SAFETY: `out` has room for `values.len()` values and holds none; it is a new block, apart
     // from `values`. Its length counts each copy as it lands, so a refusal drops those.
-    unsafe { T::try_clone_slice_in(values, base, &mut out.len, &alloc)? };
+    unsafe { crate::make::try_clone_slice_in(values, base, &mut out.len, &alloc)? };
     Ok(out)
 }
 

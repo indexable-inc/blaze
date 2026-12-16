@@ -890,13 +890,13 @@ impl Rate {
             *out = counters.allocated;
         }
         let mut rate = [0; Tag::COUNT];
-        if let Some((then, before)) = self.last
-            && now_ns > then
-        {
-            let elapsed = u128::from(now_ns - then);
-            for ((out, now), before) in rate.iter_mut().zip(allocated).zip(before) {
-                let bytes = u128::from(now.saturating_sub(before));
-                *out = u64::try_from(bytes * 1_000_000_000 / elapsed).unwrap_or(u64::MAX);
+        if let Some((then, before)) = self.last {
+            if now_ns > then {
+                let elapsed = u128::from(now_ns - then);
+                for ((out, now), before) in rate.iter_mut().zip(allocated).zip(before) {
+                    let bytes = u128::from(now.saturating_sub(before));
+                    *out = u64::try_from(bytes * 1_000_000_000 / elapsed).unwrap_or(u64::MAX);
+                }
             }
         }
         self.last = Some((now_ns, allocated));

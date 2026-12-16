@@ -368,10 +368,7 @@ impl HostPath {
             let empty: &[u8] = &[];
             let (rest, part) = match rfind_byte(bytes, b'/') {
                 None => (empty, bytes),
-                Some(at) => match (bytes.get(..at), at.checked_add(1).and_then(|start| bytes.get(start..))) {
-                    (Some(rest), Some(part)) => (rest, part),
-                    _ => return None,
-                },
+                Some(at) => (bytes.get(..at)?, bytes.get(at.checked_add(1)?..)?),
             };
             if part == b"." {
                 bytes = rest;

@@ -18,7 +18,7 @@
 //! For `n` entries: `get`, `insert` and `remove` are `O(log n)` comparisons (a linear scan of at
 //! most 15 keys per level) and `O(B log n)` moves; iteration in order walks the leaves and climbs
 //! by parent pointers, `O(1)` amortized per entry; `retain` is `O(n)` plus `O(log n)` per entry
-//! removed; `split_off` cuts `O(log n)` nodes and counts the nodes of one side; `append` inserts
+//! removed; `split_off` cuts `O(log n)` nodes and counts until one side runs out; `append` inserts
 //! each entry of the other map. Memory: one node per 7 to 15 entries, no per-entry overhead.
 //!
 //! # Allocation
@@ -149,7 +149,7 @@ impl<K, V> Leaf<K, V> {
     #[inline]
     fn set_len(&mut self, len: usize) {
         debug_assert!(len <= CAPACITY);
-        self.len = u16::try_from(len).unwrap_or(u16::MAX);
+        self.len = u16::try_from(len).expect("B-tree node length fits in u16");
     }
 
     #[inline]
@@ -166,7 +166,7 @@ impl<K, V> Leaf<K, V> {
     fn set_parent(&mut self, up: Node<K, V>, idx: usize) {
         debug_assert!(idx <= CAPACITY);
         self.parent = Some(up);
-        self.parent_idx = u16::try_from(idx).unwrap_or(u16::MAX);
+        self.parent_idx = u16::try_from(idx).expect("B-tree edge index fits in u16");
     }
 
     #[inline]
@@ -567,7 +567,7 @@ impl<K, V> Internal<K, V> {
                     height: child_height - 1,
                     _borrow: PhantomData,
                 };
-                plant::lose(1 + lost_child.count_entries());
+                plant::lose(1 + lost_child.node_lengths().sum::<usize>());
                 rn - 1
             } else {
                 keep
@@ -584,14 +584,14 @@ impl<K, V> Internal<K, V> {
     }
 }
 
-fn node_layout<K, V>(height: usize) -> Layout {
+fn node_layout<K, V>(height: usize) -> Result<Layout, AllocFailure> {
     let plain = if height == 0 { Layout::new::<Leaf<K, V>>() } else { Layout::new::<Internal<K, V>>() };
-    plain.align_to(LINE).unwrap_or(plain)
+    plain.align_to(LINE).map_err(|_| AllocFailure::CapacityOverflow { what: WHAT, len: 0, additional: CAPACITY })
 }
 
 /// A fresh node with no entries, no parent and (internal) no edges written.
 fn new_node<K, V, A: Allocator>(height: usize, alloc: &A) -> Result<Node<K, V>, AllocFailure> {
-    let layout = node_layout::<K, V>(height);
+    let layout = node_layout::<K, V>(height)?;
     let Ok(block) = alloc.allocate(layout) else {
         return Err(AllocFailure::Refused { what: WHAT, layout });
     };
@@ -616,7 +616,7 @@ fn new_node<K, V, A: Allocator>(height: usize, alloc: &A) -> Result<Node<K, V>, 
 /// Frees `node`. The caller has moved or dropped what it held, and nothing reads it after.
 unsafe fn free_node<K, V, A: Allocator>(node: Node<K, V>, height: usize, alloc: &A) {
     // SAFETY: `node` was allocated from `alloc` by `new_node` with `height`'s layout.
-    unsafe { alloc.deallocate(node.0.cast(), node_layout::<K, V>(height)) }
+    unsafe { alloc.deallocate(node.0.cast(), node_layout::<K, V>(height).expect("allocated B-tree node layout")) }
 }
 
 /// Finish repairing the path or advancing the cursor before calling the allocator.
@@ -839,29 +839,23 @@ impl<'a, K, V> NodeRef<'a, K, V> {
         }
     }
 
-    /// Total entries in this subtree.
-    fn count_entries(self) -> usize {
-        if self.height == 0 {
-            return self.leaf().len();
-        }
-        let mut stack: FixedVec<(NodeRef<'a, K, V>, usize), MOST_NODES> = FixedVec::new();
-        let mut total = self.leaf().len();
-        let _ = stack.push((self, 0));
-        while let Some((cur, edge)) = stack.last_mut() {
-            let cur_node = *cur;
-            let idx = *edge;
-            if idx > cur_node.leaf().len() {
-                let _ = stack.pop();
-                continue;
+    /// Visit this subtree in preorder, using the parent links as the traversal stack.
+    fn node_lengths(self) -> impl Iterator<Item = usize> + 'a {
+        core::iter::successors(Some(self), move |node| {
+            if node.height > 0 {
+                return Some(node.child(0));
             }
-            *edge = idx + 1;
-            let child = cur_node.child(idx);
-            total += child.leaf().len();
-            if child.height > 0 {
-                let _ = stack.push((child, 0));
+            let mut cur = *node;
+            while cur.ptr != self.ptr {
+                let (up, edge) = cur.parent().expect("non-root B-tree node has a parent");
+                if edge < up.leaf().len() {
+                    return Some(up.child(edge + 1));
+                }
+                cur = up;
             }
-        }
-        total
+            None
+        })
+        .map(|node| node.leaf().len())
     }
 }
 
@@ -1842,7 +1836,7 @@ impl<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
 
     /// The entries from `key` on, moved into a new map over a clone of this map's allocator,
     /// which frees the nodes it is given (`AllocatorClone`). Cuts one node per level and counts
-    /// the nodes of the part moved; the nodes the cut makes are made first, so a refusal leaves
+    /// until one side runs out; the nodes the cut makes are made first, so a refusal leaves
     /// the map as it was, and the comparisons run before anything moves.
     pub fn try_split_off<Q: Ord + ?Sized>(&mut self, key: &Q) -> Result<BTreeMap<K, V, A>, AllocFailure>
     where
@@ -1898,7 +1892,19 @@ impl<K: Ord, V, A: Allocator> BTreeMap<K, V, A> {
             }
         }
         (right.root, right.height) = (top, self.height);
-        let moved = right.root_ref().map_or(0, NodeRef::count_entries);
+        // Splitting off successive small prefixes must not rescan the entire suffix.
+        // Both trees still have their cut spine, even when one has no entries.
+        let moved = {
+            let mut left_nodes = self.root_ref().expect("left cut root").node_lengths();
+            let mut right_nodes = right.root_ref().expect("right cut root").node_lengths();
+            let (mut left_len, mut right_len) = (0, 0);
+            loop {
+                let Some(l) = left_nodes.next() else { break self.len - left_len };
+                let Some(r) = right_nodes.next() else { break right_len };
+                left_len += l;
+                right_len += r;
+            }
+        };
         right.len = moved;
         self.len -= moved;
         drop(spares);

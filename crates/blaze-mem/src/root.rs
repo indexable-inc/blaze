@@ -57,9 +57,10 @@ use core::{
     fmt, hint,
     ops::Range,
     ptr::{self, NonNull},
-    sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicUsize, Ordering},
 };
 use blaze_own::alloc_ref::{Describe, Full, Who};
+use blaze_own::spin::{SpinMutex, SpinMutexOpts};
 use blaze_own::{
     Alloc, Headed, Header, SharedAlloc,
     blaze_int::{Int, idx},
@@ -153,12 +154,6 @@ enum Refused {
 }
 
 impl Refused {
-    const NONE: u8 = 0;
-    const EXHAUSTED: u8 = 1;
-    const COMMIT: u8 = 2;
-    const TOO_LARGE: u8 = 3;
-    const ALIGN: u8 = 4;
-
     fn of_mem(error: &MemError, wanted: usize) -> Refused {
         match error {
             MemError::Exhausted { .. } => Refused::Exhausted { wanted },
@@ -1201,14 +1196,6 @@ impl LargeHeap {
     }
 }
 
-/// Cold error-reporting slots for [`Root::refused_why`], grouped on their own 128-byte cache line
-/// so cold refusal state never shares a line with hot allocation atomics or free lists.
-struct RefusalSlots {
-    kind: AtomicU8,
-    wanted: AtomicUsize,
-    errno: AtomicI32,
-}
-
 /// The root heap (see the module): made once at a program's or a test's top, handed down as
 /// `&Root`, [`Alloc`] or [`SharedAlloc`].
 ///
@@ -1237,10 +1224,8 @@ pub struct Root {
     shared_mode: AtomicBool,
     /// The end of the carved small/medium part (hot CAS on carve/uncarve).
     carved: Padded<AtomicUsize>,
-    /// The last refusal, for [`Root::refused_why`]: its kind ([`Refused`]'s codes), the size it
-    /// named and the kernel's error number. Written by the refusing thread, read whole only by
-    /// the caller it refused (another thread's refusal at once may mix the fields).
-    refusal: Padded<RefusalSlots>,
+    /// Publish a complete refusal so concurrent errors cannot mix sizes and causes.
+    refusal: Padded<SpinMutex<Option<Refused>, crate::sync::OsYield>>,
     /// Coalescing, splitting, purgeable large-extent allocator (`> 16 KiB`).
     large: Padded<LargeHeap>,
     lists: [List; SMALL_MEDIUM_CLASSES],
@@ -1334,11 +1319,12 @@ impl Root {
             owner_shard: AtomicUsize::new(usize::MAX),
             shared_mode: AtomicBool::new(false),
             carved: Padded(AtomicUsize::new(0)),
-            refusal: Padded(RefusalSlots {
-                kind: AtomicU8::new(Refused::NONE),
-                wanted: AtomicUsize::new(0),
-                errno: AtomicI32::new(0),
-            }),
+            refusal: Padded(SpinMutex::new(SpinMutexOpts {
+                name: "blaze-mem root refusal",
+                value: None,
+                yielder: crate::sync::OsYield,
+                rounds: YIELDS,
+            })),
             large: Padded(LargeHeap::empty()),
             lists: [const { List::EMPTY }; SMALL_MEDIUM_CLASSES],
             shards: [const { Shard::EMPTY }; SHARDS],
@@ -1372,7 +1358,7 @@ impl Root {
     /// The root made the process's for good, at an address that never changes: for an entry
     /// point that still demands `Alloc<'static>` or `SharedAlloc<'static>` (the list in the
     /// lane's report; each is to take a lifetime instead). Its value is moved into its own
-    /// first carved block, and its pages are never given back: deliberately, as the name says,
+    /// next large block, and its pages are never given back: deliberately, as the name says,
     /// and counted by the heap ratchet's `leak` column (scripts/src/bin/ambient/heap.rs) so it
     /// can be driven to zero. Written `Root::leak(root)`, never as a method, so the ratchet reads
     /// every call. Errs when the reservation cannot hold the root itself.
@@ -1382,17 +1368,18 @@ impl Root {
         let page = crate::page_size();
         let size = crate::align::checked_align_up(size_of::<Root>(), page)
             .ok_or_else(|| Refused::TooLarge { wanted: size_of::<Root>() }.error(tag, total_reserved))?;
-        if size > this.large_region.reserved() {
-            return Err(Refused::Exhausted { wanted: size }.error(tag, total_reserved));
-        }
-        this.large_region.ensure(size)?;
-        *this.large.0.carved.get_mut() = size;
-        this.large.0.state.get_mut().carved = size;
-        let place = this.large_region.at(0).cast::<Root>();
-        // SAFETY: `[0, size)` was just carved and committed at the start of `large_region`, which
-        // is aligned to at least `MAX_ALIGN >= align_of::<Root>()`, is at least `size_of::<Root>()`
-        // bytes long, and is reached by no other code (`state.carved = size`, not on any free list).
-        // `this` is moved into it whole.
+        // An already used root can still have free or purged extents at offset zero.
+        // Append after all of them without making the root itself a client allocation.
+        let start = this.large.0.state.get_mut().carved;
+        let end = start.checked_add(size)
+            .filter(|&end| end <= this.large_region.reserved())
+            .ok_or_else(|| Refused::Exhausted { wanted: size }.error(tag, total_reserved))?;
+        this.large_region.ensure(end)?;
+        *this.large.0.carved.get_mut() = end;
+        this.large.0.state.get_mut().carved = end;
+        let place = this.large_region.at(start).cast::<Root>();
+        // SAFETY: the newly committed tail is page-aligned, large enough for Root, and
+        // outside every existing extent. Advancing both cursors keeps it out of future carves.
         unsafe { place.write(this) };
         // SAFETY: the place holds the root just written. Nothing can take it out or drop it (the
         // one path to it is this shared reference), so the regions it owns, whose pages hold it,
@@ -1454,15 +1441,26 @@ impl Root {
     ///
     /// Taking `&mut self` guarantees no [`Alloc`] or [`SharedAlloc`] handle borrowed from this
     /// root is alive. In debug builds with [`LiveAtDrop::Refused`], panics if any block was
-    /// leaked, matching [`Drop`]. Returns the committed bytes given back.
+    /// leaked, matching [`Drop`]. Panics if the OS refuses both discarding and restoring
+    /// purged pages. Returns only the committed bytes actually given back.
     pub fn reset(&mut self) -> usize {
         self.check_live_at_end("reset");
         let small_committed = self.region.committed();
         let large_committed = self.large_region.committed();
         let meta_committed = self.large.0.meta.get().map_or(0, Region::committed);
-        let committed = small_committed + large_committed + meta_committed;
 
         let purged = *self.large.0.purged_bytes.get_mut();
+        // Keep the cold extent map intact until the whole prefix is discarded or usable.
+        // On Windows a failed discard can leave previously purged pages inaccessible.
+        if large_committed != 0 {
+            if let Err(discard) = self.large_region.discard_after(0) {
+                if purged != 0 {
+                    self.large_region.reuse(0, large_committed).unwrap_or_else(|reuse| {
+                        panic!("root reset could neither discard ({discard:?}) nor reuse ({reuse}) large pages")
+                    });
+                }
+            }
+        }
         if purged != 0 {
             *self.large.0.purged_bytes.get_mut() = 0;
             crate::tag::purged_sub(purged);
@@ -1471,9 +1469,7 @@ impl Root {
         *self.owner_shard.get_mut() = usize::MAX;
         *self.shared_mode.get_mut() = false;
         *self.carved.0.get_mut() = 0;
-        *self.refusal.0.kind.get_mut() = Refused::NONE;
-        *self.refusal.0.wanted.get_mut() = 0;
-        *self.refusal.0.errno.get_mut() = 0;
+        *self.refusal.0.get_mut() = None;
         *self.large.0.held.get_mut() = false;
         *self.large.0.carved.get_mut() = 0;
         *self.large.0.meta_committed.get_mut() = 0;
@@ -1498,9 +1494,6 @@ impl Root {
             // A refused discard leaves the pages committed: memory held, nothing broken.
             let _ = self.region.discard_after(0);
         }
-        if large_committed != 0 {
-            let _ = self.large_region.discard_after(0);
-        }
         if let Some(mut meta) = core::mem::replace(
             &mut self.large.0.meta,
             crate::sync::once("blaze-mem root: large extent metadata"),
@@ -1515,7 +1508,9 @@ impl Root {
                 self.large.0.meta.get_or_try_init(|| Ok::<Region, core::convert::Infallible>(meta)),
             );
         }
-        committed
+        (small_committed - self.region.committed())
+            + (large_committed - self.large_region.committed())
+            + (meta_committed - *self.large.0.meta_committed.get_mut())
     }
 
     /// Why its last take was refused ([`MemError::Exhausted`] naming the reservation, a commit
@@ -1524,23 +1519,7 @@ impl Root {
     /// Its exhaustion, with who the root is and what it held, is [`Describe::refusal`]'s
     /// [`Full`], the one way every allocator says it is full; this is the kind of any refusal.
     pub fn refused_why(&self) -> Option<MemError> {
-        // Acquire on `kind` synchronizes with `refuse`'s Release store written after `wanted` and
-        // `errno`, so reading `kind` first guarantees non-stale `wanted` and `errno` on weak
-        // memory models (ARM64).
-        let kind = self.refusal.0.kind.load(Ordering::Acquire);
-        if kind == Refused::NONE {
-            return None;
-        }
-        let wanted = self.refusal.0.wanted.load(Ordering::Relaxed);
-        let why = match kind {
-            Refused::EXHAUSTED => Refused::Exhausted { wanted },
-            Refused::COMMIT => {
-                Refused::Commit { bytes: wanted, errno: self.refusal.0.errno.load(Ordering::Relaxed) }
-            }
-            Refused::TOO_LARGE => Refused::TooLarge { wanted },
-            Refused::ALIGN => Refused::Align { wanted },
-            _ => return None,
-        };
+        let why = (*self.refusal.0.lock().unwrap_or_else(|_| panic!("root refusal lock stuck")))?;
         Some(why.error(self.region.tag(), self.total_reserved()))
     }
 
@@ -1562,16 +1541,7 @@ impl Root {
     /// Keeps `why` for [`Root::refused_why`]; the allocator's error.
     #[cold]
     fn refuse(&self, why: Refused) -> AllocError {
-        let (kind, wanted, errno) = match why {
-            Refused::Exhausted { wanted } => (Refused::EXHAUSTED, wanted, 0),
-            Refused::Commit { bytes, errno } => (Refused::COMMIT, bytes, errno),
-            Refused::TooLarge { wanted } => (Refused::TOO_LARGE, wanted, 0),
-            Refused::Align { wanted } => (Refused::ALIGN, wanted, 0),
-        };
-        self.refusal.0.wanted.store(wanted, Ordering::Relaxed);
-        self.refusal.0.errno.store(errno, Ordering::Relaxed);
-        // Release: publishes `wanted` and `errno` written above to `refused_why`'s Acquire load.
-        self.refusal.0.kind.store(kind, Ordering::Release);
+        *self.refusal.0.lock().unwrap_or_else(|_| panic!("root refusal lock stuck")) = Some(why);
         AllocError
     }
 
@@ -2494,7 +2464,8 @@ impl Root {
                         && self.resize_last(at, class_size(from), class_size(to)));
                 if stays {
                     self.adjust_live_bytes(old.size(), new.size());
-                    return Ok(NonNull::slice_from_raw_parts(ptr, new.size()));
+                    // The caller's pointer may have been reborrowed for just the old bytes.
+                    return Ok(NonNull::slice_from_raw_parts(self.region.at(at), new.size()));
                 }
             }
             (
@@ -2505,19 +2476,19 @@ impl Root {
                 if crate::align::is_aligned(at, new_align) {
                     if new_size == old_size {
                         self.adjust_live_bytes(old.size(), new.size());
-                        return Ok(NonNull::slice_from_raw_parts(ptr, new.size()));
+                        return Ok(NonNull::slice_from_raw_parts(self.large_region.at(at), new.size()));
                     }
                     if new_size < old_size {
                         self.large_shrink_in_place(at, old_size, new_size).map_err(|why| self.refuse(why))?;
                         self.adjust_live_bytes(old.size(), new.size());
-                        return Ok(NonNull::slice_from_raw_parts(ptr, new.size()));
+                        return Ok(NonNull::slice_from_raw_parts(self.large_region.at(at), new.size()));
                     }
                     if self
                         .large_try_grow_in_place(at, old_size, new_size)
                         .map_err(|why| self.refuse(why))?
                     {
                         self.adjust_live_bytes(old.size(), new.size());
-                        return Ok(NonNull::slice_from_raw_parts(ptr, new.size()));
+                        return Ok(NonNull::slice_from_raw_parts(self.large_region.at(at), new.size()));
                     }
                 }
             }
@@ -2780,10 +2751,9 @@ impl Describe for Root {
     /// A commit the kernel refused or a size past its classes is no exhaustion: `None` here,
     /// named by [`Root::refused_why`].
     fn refusal(&self) -> Option<Full> {
-        if self.refusal.0.kind.load(Ordering::Acquire) != Refused::EXHAUSTED {
+        let MemError::Exhausted { wanted, .. } = self.refused_why()? else {
             return None;
-        }
-        let wanted = self.refusal.0.wanted.load(Ordering::Relaxed);
+        };
         let used =
             self.carved.0.load(Ordering::Acquire) + self.large.0.carved.load(Ordering::Acquire);
         Some(Full { who: self.who, bound: self.total_reserved(), used, wanted })

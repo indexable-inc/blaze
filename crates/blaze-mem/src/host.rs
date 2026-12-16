@@ -103,25 +103,13 @@ fn active_mode(text: &str) -> Option<&str> {
     active
 }
 
-#[cfg(target_os = "linux")]
-fn read_defrag(buffer: &mut [u8]) -> Option<&str> {
-    use blaze_sys::posix::io::{OpenFlags, open, read};
-
-    let path = blaze_sys::Path::new(c"/sys/kernel/mm/transparent_hugepage/defrag");
-    let file = open(path, OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0).ok()?;
-    let len = read(file.fd(), buffer).ok()?;
-    if len == buffer.len() {
-        return None;
-    }
-    core::str::from_utf8(&buffer[..len]).ok()
-}
-
 impl ThpSetting {
     /// Capture the host policy when the OS reader supplies `transparent_hugepage/enabled`.
     pub fn parse(text: &str) -> Option<ThpSetting> {
         #[cfg(target_os = "linux")]
         {
-            Self::from_settings(text, read_defrag(&mut [0; 128]))
+            let path = c"/sys/kernel/mm/transparent_hugepage/defrag";
+            Self::from_settings(text, crate::os::read_setting(path, &mut [0; crate::os::SETTING_BYTES]))
         }
         #[cfg(not(target_os = "linux"))]
         {

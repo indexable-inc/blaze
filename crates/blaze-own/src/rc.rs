@@ -170,21 +170,25 @@ impl<T, A: Allocator> Rc<T, A> {
         } else if this.weak().get() != 1 {
             // The only owner, with `Weak`s: the value moves to a new block, and the old one is
             // left to the `Weak`s with a strong count of 0.
-            let alloc = this.alloc.clone();
+            // Allocator callbacks can reenter through a Weak. Block upgrades until the move
+            // commits, restoring the owner if cloning or allocating unwinds.
+            this.strong().set(0);
+            let mut owner = DropGuard::new(&mut *this, |rc| rc.strong().set(1));
+            let alloc = owner.alloc.clone();
             let layout = Layout::new::<Inner<T>>();
             let Ok(block) = alloc.allocate(layout) else {
                 fail(AllocFailure::Refused { what: type_name::<T>(), layout });
             };
             let block = block.cast::<Inner<T>>();
-            this.strong().set(0);
             // SAFETY: this is the only owner and its count is now 0, so the value moves out of
             // the old block once; the new block is fresh, of `Inner<T>`'s layout.
             unsafe {
-                let value = ptr::read(&(*this.ptr.as_ptr()).value);
+                let value = ptr::read(&(*owner.ptr.as_ptr()).value);
                 block.as_ptr().write(Inner { strong: Cell::new(1), weak: Cell::new(1), value });
             }
-            let old = Weak { ptr: this.ptr, alloc };
-            this.ptr = block;
+            let old = Weak { ptr: owner.ptr, alloc };
+            owner.ptr = block;
+            DropGuard::dismiss(owner);
             drop(old);
         }
         // SAFETY: this owner is now the only one of either kind.
@@ -392,7 +396,11 @@ impl<T: ?Sized, A: Allocator> Weak<T, A> {
         if self.strong().get() == 0 {
             return None;
         }
+        // Cloning the allocator may reenter and drop the last owner. Check again before raising.
         let alloc = self.alloc.clone();
+        if self.strong().get() == 0 {
+            return None;
+        }
         raise(self.strong(), type_name::<T>());
         Some(Rc { ptr: self.ptr, alloc, _owns: PhantomData })
     }

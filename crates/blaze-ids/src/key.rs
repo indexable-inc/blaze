@@ -230,35 +230,47 @@ impl Field {
 /// A digest under one domain, fed by fields only.
 pub struct KeyWriter {
     hasher: b3::Hasher,
+    // Set before writing the header. A stopped or unwound walk must never publish a prefix.
+    pending: Option<Field>,
 }
 
 impl KeyWriter {
     pub fn new(domain: &'static Domain) -> KeyWriter {
-        KeyWriter { hasher: b3::Hasher::new_from_context_key(domain.key()) }
+        KeyWriter { hasher: b3::Hasher::new_from_context_key(domain.key()), pending: None }
     }
 
     /// Field `field`, holding `part`.
     pub fn field<P: KeyPart + ?Sized>(&mut self, field: Field, part: &P) -> &mut KeyWriter {
         let mut w = self.start(field);
         part.put(&mut w);
+        self.pending = None;
         self
     }
 
     /// Field `field`, holding one part that `f` writes: for a value whose walk can stop (a type
-    /// by its structure), the stop returned and the key left unfinished.
+    /// by its structure), the stop returned and the key left unfinished. Discard the writer
+    /// on error. Further fields and `finish` panic because the hash may contain a partial part.
     pub fn field_with<E>(&mut self, field: Field, f: impl FnOnce(&mut PartWriter<'_>) -> Result<(), E>) -> Result<&mut KeyWriter, E> {
         let mut w = self.start(field);
         f(&mut w)?;
+        self.pending = None;
         Ok(self)
     }
 
     fn start(&mut self, field: Field) -> PartWriter<'_> {
+        if let Some(Field(id)) = self.pending {
+            panic!("cannot extend a key with unfinished field {id}");
+        }
+        self.pending = Some(field);
         let mut w = PartWriter { feed: Feed::Hash(&mut self.hasher) };
         w.feed(&field.0.to_le_bytes());
         w
     }
 
     pub fn finish(&self) -> ContentId {
+        if let Some(Field(id)) = self.pending {
+            panic!("cannot finish a key with unfinished field {id}");
+        }
         hashed(0, 1);
         ContentId(self.hasher.finalize())
     }
@@ -656,7 +668,6 @@ impl<T: KeyPart> KeyPart for Option<T> {
 macro_rules! tuples {
     ($(($arity:literal $(, $t:ident $i:tt)*))*) => {$(
         impl<$($t: KeyPart),*> KeyPart for ($($t,)*) {
-            #[allow(unused_variables)]
             fn put(&self, w: &mut PartWriter<'_>) {
                 w.feed(&[tag::TUPLE, $arity]);
                 $(self.$i.put(w);)*

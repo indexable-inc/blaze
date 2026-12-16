@@ -38,28 +38,17 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         self.body.super_lets.binary_search_by(|q| q.0.cmp(&s.0)).is_ok()
     }
 
-    /// The block expression (a block or an inline const block) whose statement list holds
-    /// statement `s`.
-    fn block_of_stmt(&self, s: StmtId) -> Result<ExprId, Refusal> {
-        let blocks = self.super_blocks.get_or_init(|| {
-            let mut blocks = blaze_own::BTreeMap::new_in(self.alloc);
-            for (i, e) in self.body.exprs.iter().enumerate() {
-                if let Expr::Block { stmts, .. } | Expr::ConstBlock { stmts, .. } = e
-                    && let Some(ids) = self.body.stmt_lists.get(stmts.range())
-                {
-                    for &id in ids {
-                        if self.is_super_let(id) {
-                            blocks.entry(id.0).or_insert(ExprId(i as u32));
-                        }
-                    }
+    /// Record the owning block while scheduling its statements. Each nested flow
+    /// visits only its own blocks, even when many closures contain `super let`.
+    pub(crate) fn note_super_stmt(&mut self, s: StmtId, block: ExprId) -> Result<(), Refusal> {
+        if self.is_super_let(s) {
+            if let Some(previous) = self.super_blocks.insert(s.0, block) {
+                if previous != block {
+                    return self.refuse(Form::Malformed, block);
                 }
             }
-            blocks
-        });
-        match blocks.get(&s.0) {
-            Some(&block) => Ok(block),
-            None => self.refuse(Form::Malformed, self.body.root),
         }
+        Ok(())
     }
 
     /// A `let`-`else` statement `s` (its `else` block `x`): refused when written `super let`.
@@ -84,7 +73,12 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         if n == 0 {
             return Ok(());
         }
-        let block = self.block_of_stmt(s)?;
+        let Ok(count) = u32::try_from(n) else {
+            return self.refuse(Form::Bound, e);
+        };
+        let Some(&block) = self.super_blocks.get(&s.0) else {
+            return self.refuse(Form::Malformed, e);
+        };
         // A `super let` in an inline const block's own statements, lowered as that block's flow
         // (const_block.rs, `const_init`): the block is the constant's initializer, an extending
         // expression whose extended scope is `'static` (rustc region.rs `resolve_body`), so its
@@ -105,7 +99,10 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
                 // `n` later.
                 self.vars.as_mut_slice()[m..].rotate_right(n);
                 for x in self.scope_marks.iter_mut().skip(d) {
-                    *x += n as u32;
+                    let Some(next) = x.checked_add(count) else {
+                        return self.refuse(Form::Bound, block);
+                    };
+                    *x = next;
                 }
             }
             None => {
@@ -123,12 +120,18 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
                 self.vars.truncate(from);
                 self.temps.locals.as_mut_slice()[m..].rotate_right(n);
                 self.temps.reindex(m);
-                self.temp_marks[k - 1] += n as u32;
+                let Some(next) = self.temp_marks[k - 1].checked_add(count) else {
+                    return self.refuse(Form::Bound, block);
+                };
+                self.temp_marks[k - 1] = next;
                 // A variable scope opened inside temporary scope `k - 2` (the block's, so after
                 // its temporaries so far) has these `n` around it too (`Lower::scope_temps`).
                 for x in self.scope_temps.iter_mut() {
                     if x.1 as usize > k - 2 {
-                        x.0 += n as u32;
+                        let Some(next) = x.0.checked_add(count) else {
+                            return self.refuse(Form::Bound, block);
+                        };
+                        x.0 = next;
                     }
                 }
             }

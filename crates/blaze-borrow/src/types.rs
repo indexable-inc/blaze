@@ -318,22 +318,34 @@ pub fn rule_variance<T: RegionTypes + ?Sized>(types: &T, ty: PTy, at: Pos) -> Re
         (PNode::Ref(..) | PNode::OutRef(_), Pos::Own(_)) | (PNode::Dynamic(_), Pos::Own(_)) => Variance::Co,
         (PNode::Ref(Mutbl::Not, _) | PNode::Ptr(Mutbl::Not, _), Pos::Kid(_)) => Variance::Co,
         (PNode::Ref(Mutbl::Mut, _) | PNode::OutRef(_) | PNode::Ptr(Mutbl::Mut, _), Pos::Kid(_)) => Variance::In,
-        (PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Slice(_) | PNode::Array(..) | PNode::Pat(..), _) => Variance::Co,
+        (PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Slice(_) | PNode::Array(..) | PNode::Pat(..),
+            Pos::Own(_) | Pos::Kid(_)) => Variance::Co,
         (PNode::Adt(adt, _), at) => {
             let i = match at {
                 Pos::Own(k) => k as usize,
-                Pos::Kid(k) => types.own(ty)?.len() + k as usize,
+                Pos::Kid(k) => types.own(ty)?.len().checked_add(k as usize).ok_or(Unknown { node: ty, why: Why::Overflow })?,
             };
             types.adt_variances(adt).and_then(|v| v.get(i).copied()).unwrap_or(Variance::In)
         }
         (PNode::FnPtr(..), Pos::Kid(k)) => {
-            if k + 1 == types.kids(ty)?.len() {
+            let n = types.kids(ty)?.len();
+            if k >= n {
+                return Err(Unknown { node: ty, why: Why::Table });
+            }
+            if k + 1 == n {
                 Variance::Co
             } else {
                 Variance::Contra
             }
         }
-        _ => Variance::In,
+        (PNode::Dynamic(_), Pos::Kid(_)) | (PNode::Ptr(..) | PNode::FnPtr(..), Pos::Own(_)) => Variance::In,
+        (
+            PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str | PNode::Never
+            | PNode::FnDef(..) | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(_)
+            | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::ConstValue { .. }
+            | PNode::ConstParam(_) | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(_) | PNode::Foreign(_),
+            Pos::Own(_) | Pos::Kid(_),
+        ) => Variance::In,
     })
 }
 
@@ -373,7 +385,12 @@ impl RegionTypes for Columns<'_> {
             // column's): that is a count NOT KNOWN to a reader of columns, never 0.
             PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } => Err(Unknown { node: ty, why: Why::BodyType }),
             PNode::Infer => Err(Unknown { node: ty, why: Why::Hole }),
-            _ => region_arity(ty, node, self.arity).map(SlotCount::new).map_err(|n| Unknown { node: n.node, why: Why::Fact(n.what) }),
+            PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str | PNode::Never
+            | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..)
+            | PNode::Array(..) | PNode::Slice(_) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..) | PNode::FnPtr(..)
+            | PNode::Param(_) | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Error | PNode::ConstValue { .. }
+            | PNode::ConstParam(_) | PNode::Dynamic(_) | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(_)
+            | PNode::Foreign(_) => region_arity(ty, node, self.arity).map(SlotCount::new).map_err(|n| Unknown { node: n.node, why: Why::Fact(n.what) }),
         }
     }
 

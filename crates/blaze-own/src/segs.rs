@@ -35,7 +35,7 @@ use blaze_check::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 const FIRST_SHIFT: u32 = 3;
 /// The first segment's length: 8 values.
 const FIRST: usize = 1 << FIRST_SHIFT;
-/// Segments enough for every index below `usize::MAX - FIRST`.
+/// Segments enough for every index through `usize::MAX - FIRST`.
 pub(crate) const SEGMENTS: usize = (usize::BITS - FIRST_SHIFT) as usize;
 
 /// The segment and the offset in it of index `i`: a leading-zeros count and a shift.
@@ -45,6 +45,19 @@ pub(crate) const fn locate(i: usize) -> (usize, usize) {
     let top = usize::BITS - 1 - j.leading_zeros();
     let segment = (top - FIRST_SHIFT) as usize;
     (segment, j - (1 << top))
+}
+
+/// ZST segments never hit a layout limit, but the biased index still has to fit.
+#[inline]
+pub(crate) fn locate_append<T>(i: usize) -> Result<(usize, usize), AllocFailure> {
+    if i > usize::MAX - FIRST {
+        return Err(AllocFailure::CapacityOverflow {
+            what: core::any::type_name::<T>(),
+            len: i,
+            additional: 1,
+        });
+    }
+    Ok(locate(i))
 }
 
 /// The number of values segment `s` holds.
@@ -184,14 +197,19 @@ pub(crate) unsafe fn drop_elements_only<T>(segs: impl Iterator<Item = *mut T>, l
         return;
     }
     let mut left = len;
-    for (s, seg) in segs.enumerate() {
-        if seg.is_null() || left == 0 {
-            break;
-        }
+    let drop_segment = |(s, seg): (usize, *mut T)| {
         let here = left.min(segment_len(s));
         left -= here;
         // SAFETY: the first `here` slots of this segment hold initialized values, dropped once.
         unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(seg, here)) };
+    };
+    // Advance before dropping so unwinding visits only later initialized segments.
+    let initialized = segs.enumerate().take(locate(len - 1).0 + 1);
+    let mut pending = core::mem::DropGuard::new((initialized, drop_segment), |(rest, drop_segment)| {
+        rest.for_each(drop_segment);
+    });
+    while let Some(segment) = pending.0.next() {
+        (pending.1)(segment);
     }
 }
 
@@ -322,7 +340,10 @@ impl<T, A: Allocator> Appender<'_, T, A> {
     #[inline]
     fn push_publishing(&mut self, value: T, publish: Ordering) -> Result<usize, Refused<T>> {
         let i = self.len;
-        let (s, at) = locate(i);
+        let (s, at) = match locate_append::<T>(i) {
+            Ok(slot) => slot,
+            Err(why) => return Err(Refused { value, why }),
+        };
         let mut seg = self.segs.segs[s].load(Ordering::Relaxed);
         if seg.is_null() {
             seg = match allocate_segment::<T, A>(&self.segs.alloc, s, i) {

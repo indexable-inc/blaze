@@ -58,6 +58,7 @@ use core::{
 use crate::{
     FrameBitCol, FrameSoa, FrameVecIdx, LenIdx, Soa, UnmanagedBitCol, cap,
     UnmanagedVecIdx, Vec,
+    bit_col::{bit_count_ones_in, bit_eq, tail_mask},
     blaze_int::Cast,
     soa::{ColumnAt, Columns, col_start_in, starts_in},
 };
@@ -374,10 +375,7 @@ impl<'id> BrandedLen<'id> {
     /// Iterates over every valid [`BrandedIdx<'id>`] in `0..self.len()`.
     #[inline(always)]
     pub const fn iter(&self) -> BrandedRange<'id> {
-        let end = match Cast::<usize, u32>::narrow(self.0) {
-            Ok(n) => n,
-            Err(_) => u32::MAX,
-        };
+        let end = Cast::<usize, u32>::narrow_or_stop(self.0);
         BrandedRange { cur: 0, end, _brand: PhantomData }
     }
 
@@ -396,10 +394,7 @@ impl<'id> BrandedLen<'id> {
     pub const fn check_usize(&self, raw: usize) -> Option<BrandedIdx<'id>> {
         if raw < self.0 {
             // `raw < self.0 <= MAX_BRANDED_LEN == u32::MAX as usize`, so narrowing is exact.
-            match Cast::<usize, u32>::narrow(raw) {
-                Ok(idx) => Some(BrandedIdx(idx, PhantomData)),
-                Err(_) => None,
-            }
+            Some(BrandedIdx(Cast::<usize, u32>::narrow_or_stop(raw), PhantomData))
         } else {
             None
         }
@@ -492,8 +487,9 @@ impl<'id> BrandedLen<'id> {
     ) -> Result<BrandedBitCol<'a, 'id>, LenMismatch> {
         let len = col.bit_col_len();
         let words = col.bit_col_words();
-        if len == self.0 && words.len() >= self.0.div_ceil(64) {
-            Ok(BrandedBitCol { words, len: self.0, _brand: PhantomData })
+        let needed = self.0.div_ceil(64);
+        if len == self.0 && words.len() >= needed {
+            Ok(BrandedBitCol { words: &words[..needed], len: self.0, _brand: PhantomData })
         } else {
             Err(LenMismatch { expected: self.0, actual: len })
         }
@@ -510,8 +506,9 @@ impl<'id> BrandedLen<'id> {
     ) -> Result<BrandedBitColMut<'a, 'id>, LenMismatch> {
         let len = col.bit_col_len();
         let words = col.bit_col_words_mut();
-        if len == self.0 && words.len() >= self.0.div_ceil(64) {
-            Ok(BrandedBitColMut { words, len: self.0, _brand: PhantomData })
+        let needed = self.0.div_ceil(64);
+        if len == self.0 && words.len() >= needed {
+            Ok(BrandedBitColMut { words: &mut words[..needed], len: self.0, _brand: PhantomData })
         } else {
             Err(LenMismatch { expected: self.0, actual: len })
         }
@@ -1090,12 +1087,16 @@ impl<'id> Iterator for BrandedOnesIter<'_, 'id> {
             let &word = self.words.get(self.next_word)?;
             self.current = word;
             self.next_word += 1;
+            // A raw word edit may set padding. Exclude it from both indices and size_hint.
+            if self.next_word == self.words.len() {
+                self.current &= tail_mask(self.len);
+            }
         }
         let tz = Cast::<u32, usize>::widen(self.current.trailing_zeros());
         self.current &= self.current - 1;
         let idx = ((self.next_word - 1) << 6) | tz;
         if idx < self.len {
-            Cast::<usize, u32>::narrow(idx).ok().map(|raw| BrandedIdx(raw, PhantomData))
+            Some(BrandedIdx(Cast::<usize, u32>::narrow_or_stop(idx), PhantomData))
         } else {
             None
         }
@@ -1133,7 +1134,7 @@ impl Clone for BrandedBitCol<'_, '_> {
 impl PartialEq for BrandedBitCol<'_, '_> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.len == other.len && self.words == other.words
+        self.len == other.len && bit_eq(self.words, other.words, self.len)
     }
 }
 
@@ -1182,11 +1183,7 @@ impl<'a, 'id> BrandedBitCol<'a, 'id> {
     /// Counts set (`true`) bits at 64 rows per instruction via `u64::count_ones`.
     #[inline]
     pub fn count_ones(&self) -> usize {
-        let mut total = 0usize;
-        for &w in self.words {
-            total += Cast::<u32, usize>::widen(w.count_ones());
-        }
-        total
+        bit_count_ones_in(self.words, self.len)
     }
 
     /// Counts clear (`false`) bits at 64 rows per instruction.
@@ -1222,7 +1219,7 @@ pub struct BrandedBitColMut<'a, 'id> {
 impl PartialEq for BrandedBitColMut<'_, '_> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.len == other.len && self.words == other.words
+        self.as_ref_col() == other.as_ref_col()
     }
 }
 

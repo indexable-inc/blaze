@@ -396,11 +396,17 @@ pub fn check_self_field_access(
             }
         }
         SelfFieldAccess::View(view) => {
-            if view.readable != FieldSet::ALL {
-                let unknown_fields = view.readable.union(view.writable).difference(plan.all_fields);
-                if let Some(bad_idx) = unknown_fields.first_set() {
-                    return Err(SelfRefError::UnknownField { field: FieldIdx(bad_idx) });
-                }
+            // ALL in the read mask does not make an explicit write mask a
+            // whole-struct borrow. Validate its indices independently.
+            let explicit = if view.is_whole() {
+                FieldSet::EMPTY
+            } else if view.readable == FieldSet::ALL {
+                view.writable
+            } else {
+                view.readable.union(view.writable)
+            };
+            if let Some(bad_idx) = explicit.difference(plan.all_fields).first_set() {
+                return Err(SelfRefError::UnknownField { field: FieldIdx(bad_idx) });
             }
             let mutated_owners = view.writable.intersect(plan.owner_fields);
             if let Some(owner_idx) = mutated_owners.first_set() {

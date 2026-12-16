@@ -707,9 +707,7 @@ impl<'a> RevBitCursor<'a> {
             })
         } else {
             let mut buf = [0u8; 8];
-            if let Some(dst) = buf.get_mut(..n) {
-                dst.copy_from_slice(bytes);
-            }
+            buf[..n].copy_from_slice(bytes);
             let unused_high = (8 - n).truncate_to::<u32>();
             Some(Self {
                 bytes,
@@ -819,9 +817,10 @@ impl<'a> RevBitCursor<'a> {
         shifted.truncate_to::<u16>().widen_to::<usize>()
     }
 
-    /// Branchless advance of `n` bits after a verified fast peek.
+    /// Advance within the current window after a verified fast peek.
     #[inline(always)]
     pub const fn advance_fast(&mut self, n: u32) {
+        assert!(self.bits_consumed <= 64 && n <= 64 - self.bits_consumed, "reverse bit window exhausted");
         self.bits_consumed += n;
     }
 
@@ -858,6 +857,7 @@ impl<'a> RevBitCursor<'a> {
     /// Peek `n` bits (`1..=11`) for Huffman tail lookup, right-padding with zeros near stream end.
     #[inline(always)]
     pub fn peek_bits_padded(&mut self, n: u32) -> u32 {
+        assert!((1..=11).contains(&n), "invalid Huffman peek width");
         if self.bits_consumed + n > 64 && self.avail_bytes() > 0 {
             let _ = self.reload();
         }
@@ -874,14 +874,16 @@ impl<'a> RevBitCursor<'a> {
         if n == 0 {
             return true;
         }
-        if self.bits_consumed + n > 64 {
-            let _ = self.reload();
-        }
-        let next = self.bits_consumed + n;
-        if next > 64 {
+        if n > 32 {
             return false;
         }
-        self.bits_consumed = next;
+        if self.bits_consumed > 64 - n {
+            let _ = self.reload();
+        }
+        if self.bits_consumed > 64 - n {
+            return false;
+        }
+        self.bits_consumed += n;
         true
     }
 
@@ -981,10 +983,11 @@ impl<'a> RevBitSlack8<'a> {
         Some(container << rem_bits)
     }
 
-    /// Branchless advance of `n` bits after a verified [`Self::reload_window_slack8`].
+    /// Advance within the window returned by [`Self::reload_window_slack8`].
     #[inline(always)]
     pub const fn advance(&mut self, n: u64) {
-        self.bits_consumed = self.bits_consumed.wrapping_add(n);
+        assert!(self.bits_consumed <= 64 && n <= 64 - self.bits_consumed, "reverse bit window exhausted");
+        self.bits_consumed += n;
     }
 
     /// Write the updated cursor position and reloaded 64-bit `container` back into `dst`.
@@ -1175,8 +1178,7 @@ macro_rules! write_varint {
                 break;
             }
         }
-        let encoded = tmp.get(..n).unwrap_or(&tmp);
-        $buf.try_extend_from_slice(encoded)
+        $buf.try_extend_from_slice(&tmp[..n])
     }};
 }
 
@@ -1246,14 +1248,14 @@ impl<'a> ScratchBuf<'a> {
     #[inline(always)]
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
-        self.buf.get(..self.pos).unwrap_or(&[])
+        &self.buf[..self.pos]
     }
 
     /// Mutably borrows the written prefix `&mut buf[..len]`.
     #[inline(always)]
     #[must_use]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        self.buf.get_mut(..self.pos).unwrap_or(&mut [])
+        &mut self.buf[..self.pos]
     }
 
     /// Consumes the cursor and returns the written slice `&'a [u8]`.
@@ -1261,7 +1263,7 @@ impl<'a> ScratchBuf<'a> {
     #[must_use]
     pub fn finish(self) -> &'a [u8] {
         let Self { buf, pos } = self;
-        buf.get(..pos).unwrap_or(&[])
+        &buf[..pos]
     }
 
     /// Consumes the cursor and returns the written mutable slice `&'a mut [u8]`.
@@ -1269,7 +1271,7 @@ impl<'a> ScratchBuf<'a> {
     #[must_use]
     pub fn finish_mut(self) -> &'a mut [u8] {
         let Self { buf, pos } = self;
-        buf.get_mut(..pos).unwrap_or(&mut [])
+        &mut buf[..pos]
     }
 
     #[inline(always)]

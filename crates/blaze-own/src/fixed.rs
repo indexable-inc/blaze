@@ -436,7 +436,7 @@ impl<const BYTES: usize> crate::alloc_ref::ExtendTop for &Inline<BYTES> {
                 self.top.set(end.max(self.top.get()));
                 Ok(Some(self.block(start, new.size())))
             }
-            _ => Ok(None),
+            Some(_) | None => Ok(None),
         }
     }
 }

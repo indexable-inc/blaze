@@ -167,7 +167,7 @@ impl<T, F: FnMut(T)> DrainFnGuard<T, F> {
 
 /// Zero-stored-allocator bit-packed boolean column.
 ///
-/// The unused high bits of the final word stay zero so word-wide operations can read every word.
+/// Word-wide operations ignore padding that indexed mutable views may have modified.
 #[blaze::linear]
 #[repr(transparent)]
 pub struct BitCol {
@@ -233,7 +233,7 @@ impl BitCol {
         self.tags.words()
     }
 
-    /// Indexed column access must leave padding above the final bit zero.
+    /// Indexed views may modify padding above the final bit. Logical reads mask it out.
     #[inline]
     pub(crate) fn words_mut(&mut self) -> &mut [u64] {
         self.tags.words.as_mut_slice()
@@ -297,7 +297,7 @@ impl BitCol {
     }
 
     pub fn count_ones(&self) -> usize {
-        self.words().iter().map(|word| word.count_ones() as usize).sum()
+        crate::bit_col::bit_count_ones_in(self.words(), self.len())
     }
 
     pub fn count_zeros(&self) -> usize {
@@ -306,7 +306,7 @@ impl BitCol {
 
     /// Visits the ascending indices of set bits, skipping zero words.
     pub fn ones(&self) -> impl Iterator<Item = usize> + '_ {
-        self.words().iter().copied().enumerate().flat_map(|(i, mut word)| {
+        crate::bit_col::masked_words(self.words(), self.len()).enumerate().flat_map(|(i, mut word)| {
             core::iter::from_fn(move || {
                 if word == 0 {
                     return None;
@@ -359,7 +359,7 @@ impl BitCol {
 
 impl PartialEq for BitCol {
     fn eq(&self, other: &Self) -> bool {
-        self.tags == other.tags
+        self.len() == other.len() && crate::bit_col::bit_eq(self.words(), other.words(), self.len())
     }
 }
 
@@ -486,7 +486,7 @@ impl<const BITS: u32> SmallTagCol<BITS> {
         if lane == 0 {
             self.words.try_push(u64::from(tag)).map_err(|refused| refused.why)?;
         } else {
-            self.words[i / Self::TAGS_PER_WORD] |= u64::from(tag) << (lane as u32 * BITS);
+            self.set_in_bounds(i, tag);
         }
         self.len = next_len;
         Ok(())
@@ -1703,7 +1703,7 @@ impl<T> RawBuf<T> {
 
     #[inline(always)]
     pub const fn needs_to_grow(&self, len: usize, additional: usize) -> bool {
-        additional > self.cap.wrapping_sub(len)
+        len > self.cap || additional > self.cap - len
     }
 
     #[inline]
@@ -1748,7 +1748,7 @@ impl<T> RawBuf<T> {
         let Some(required) = len.checked_add(additional) else {
             return Err(overflow);
         };
-        let target = required.max(self.cap.saturating_mul(2)).max(crate::raw::min_non_zero_cap::<T>());
+        let target = crate::raw::growth_capacity::<T>(self.cap, required);
         self.grow_to(target, overflow)
     }
 
@@ -3582,6 +3582,8 @@ impl<H, T> ThinArc<H, T> {
             unsafe { data_ptr.add(i).write(item) };
             *written = i + 1;
         }
+        assert!(iter.next().is_none(), "blaze_own::cap::ThinArc: ExactSizeIterator exceeded len()");
+        drop(iter);
         DropGuard::dismiss(written);
         // SAFETY: `block` is aligned to `CapThinHeader<H>` and uninitialized in its header prefix.
         unsafe {
@@ -3735,12 +3737,17 @@ unsafe fn release_thin_arc<H, T>(ptr: NonNull<u8>, alloc: Option<&Alloc<'_>>) {
     }
     atomic::fence(Acquire);
     let len = prefix.len as usize;
-    let layout = alloc.and_then(|_| thin_block_layout::<H, T>(len).map(|(l, _)| l));
+    let layout = alloc.map(|_| thin_block_layout::<H, T>(len).expect("invalid ThinArc layout").0);
     let _dealloc = DropGuard::new((alloc, layout), |(alloc, layout)| {
         if let (Some(a), Some(layout)) = (alloc, layout) {
             // SAFETY: `ptr` was allocated in `a` with `layout`, freed once.
             unsafe { a.deallocate(ptr, layout) };
         }
+    });
+    // Drop the header after the tail, even when an element unwinds.
+    let _header = DropGuard::new(ptr, |ptr| {
+        // SAFETY: the initialized header stays live until the deallocation guard runs.
+        unsafe { ptr::drop_in_place(&raw mut (*ptr.as_ptr().cast::<CapThinHeader<H>>()).header) };
     });
     if mem::needs_drop::<T>() && len > 0 {
         // SAFETY: `len` trailing `T` elements are initialized at `thin_data_offset::<H, T>()`.
@@ -3748,10 +3755,6 @@ unsafe fn release_thin_arc<H, T>(ptr: NonNull<u8>, alloc: Option<&Alloc<'_>>) {
             let data = ptr.as_ptr().add(thin_data_offset::<H, T>()).cast::<T>();
             ptr::drop_in_place(ptr::slice_from_raw_parts_mut(data, len));
         }
-    }
-    if mem::needs_drop::<H>() {
-        // SAFETY: `header` is initialized in `CapThinHeader<H>`.
-        unsafe { ptr::drop_in_place(&raw mut (*ptr.as_ptr().cast::<CapThinHeader<H>>()).header) };
     }
 }
 
@@ -4086,7 +4089,7 @@ impl<T: Ord> Heap4<T> {
                 unsafe { self.sift_down(0, plant) };
                 value
             }
-            _ => value,
+            Some(_) | None => value,
         }
     }
 
@@ -4125,11 +4128,11 @@ impl<T: Ord> Heap4<T> {
         // SAFETY: `at < len`.
         let mut hole = unsafe { CapHeapHole::new(self.data.as_mut_slice(), at) };
         loop {
-            let first = hole.at * HEAP4_ARITY + 1;
-            if first >= len {
+            if hole.at >= (len - 1).div_ceil(HEAP4_ARITY) {
                 break;
             }
-            let end = (first + checked).min(len);
+            let first = hole.at * HEAP4_ARITY + 1;
+            let end = first.saturating_add(checked).min(len);
             let mut best = first;
             for child in (first + 1)..end {
                 // SAFETY: `child` and `best` are in bounds and `> hole.at`.
@@ -4839,6 +4842,9 @@ impl<T: Pack, const K: usize> Packed<T, K> {
 
     /// Appends `value` packed end-to-end; on allocation refusal nothing changes.
     pub fn try_push(&mut self, value: &T) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+        let next_len = self.len.checked_add(1).ok_or(AllocFailure::CapacityOverflow {
+            what: type_name::<T>(), len: self.len, additional: 1,
+        })?;
         let size = value.packed_len();
         let checkpoint = K > 0 && self.len.is_multiple_of(K);
         if self.bytes.needs_to_grow(size) {
@@ -4850,14 +4856,16 @@ impl<T: Pack, const K: usize> Packed<T, K> {
             unsafe { self.index.try_grow_in(&alloc, 1, false)? };
         }
         let start = self.bytes.len();
+        let mut bytes = DropGuard::new(&mut self.bytes, |bytes| bytes.truncate(start));
+        // SAFETY: the reservation above ensured space for the entire encoding.
+        unsafe { bytes.extend_elem_unchecked(0u8, size) };
+        value.pack(&mut bytes.as_mut_slice()[start..]);
+        let _ = DropGuard::dismiss(bytes);
         if checkpoint {
             // SAFETY: `self.index` has room for 1 more element.
             unsafe { self.index.push_unchecked(start) };
         }
-        // SAFETY: `self.bytes` has room for `size` more bytes.
-        unsafe { self.bytes.extend_elem_unchecked(0u8, size) };
-        value.pack(&mut self.bytes.as_mut_slice()[start..]);
-        self.len += 1;
+        self.len = next_len;
         Ok(())
     }
 
@@ -5074,7 +5082,10 @@ impl<T> Appender<'_, T> {
     #[inline]
     pub fn try_push(&mut self, value: T) -> Result<usize, Refused<T>> using alloc: Alloc<'_> {
         let i = self.len;
-        let (s, at) = segs::locate(i);
+        let (s, at) = match segs::locate_append::<T>(i) {
+            Ok(slot) => slot,
+            Err(why) => return Err(Refused { value, why }),
+        };
         let mut seg = self.segs.segs[s].load(Relaxed);
         if seg.is_null() {
             seg = match segs::allocate_segment::<T, _>(&alloc, s, i) {

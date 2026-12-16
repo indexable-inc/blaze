@@ -1025,7 +1025,7 @@ fn new_cyclic_refers_to_itself_and_frees() -> Result<(), Broke> {
         let rc = Rc::new_cyclic_in(|me| RcNode { me: me.clone(), token: Token::new(2) }, &alloc);
         match rc.me.upgrade() {
             Some(itself) if Rc::ptr_eq(&itself, &rc) && itself.token.value == 2 => {}
-            _ => return Err(Broke::Oracle(String::from("the cyclic rc::Weak points elsewhere"))),
+            Some(_) | None => return Err(Broke::Oracle(String::from("the cyclic rc::Weak points elsewhere"))),
         }
         drop(rc);
         tokens::check(0)?;

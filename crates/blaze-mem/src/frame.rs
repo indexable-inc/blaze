@@ -14,7 +14,7 @@
 //! its enclosing task's chunk, which the enclosing frame leaves alone until the inner task
 //! ends (it takes another block if it allocates meanwhile), so deep nesting of small tasks
 //! shares one chunk. Past that its chunks come from the thread's shelf ([`SHELF`] chunks, no
-//! atomic), then the process's cache (one compare-and-swap), and go back the same way; its
+//! atomic), then the process's cache, and go back the same way; its
 //! spans come from and go back to the thread's shelf of spans, each with its first chunk's
 //! worth of pages committed and the rest given back to the kernel ([`WARM`]). So nested
 //! tasks to any depth make no global allocation once warm, and no system call while each
@@ -425,14 +425,21 @@ impl Frame {
             return Err(self.exhausted(bytes));
         }
         self.granted.set(self.granted.get() + bytes);
+        self.end.set(self.end.get().min(self.bound_end()));
+        Ok(())
+    }
+
+    /// A nested task can already bump in its parent's window before it owns a block.
+    /// Grants must constrain that window just like a block of the task's own.
+    fn bound_end(&self) -> usize {
         let current = self.current.get();
         if !current.is_null() {
-            let end = self.usable_end(current, header(current).before);
-            if end < self.end.get() {
-                self.end.set(end.max(self.cursor.get().addr()));
-            }
+            self.usable_end(current, header(current).before)
+        } else if self.window.1 != 0 {
+            self.window.1.min(self.window.0.saturating_add(self.bound()))
+        } else {
+            EMPTY
         }
-        Ok(())
     }
 
     /// A child's grant of `bytes` back, at its drop.
@@ -443,9 +450,8 @@ impl Frame {
         // The bump end grows back to the larger bound in the current block, so its tail is not
         // left for a new chunk; not while the block's tail is lent to an inner task (its
         // `take_back` restores the end then, to the bound of that moment).
-        let current = self.current.get();
-        if !current.is_null() && !self.lent.get() {
-            self.end.set(self.usable_end(current, header(current).before));
+        if !self.lent.get() {
+            self.end.set(self.bound_end());
         }
     }
 
@@ -516,9 +522,7 @@ impl Frame {
     fn take_back(&self, end: usize) {
         if self.lent.replace(false) {
             // A child granted meanwhile pulled the bound in: the end comes back no further.
-            let current = self.current.get();
-            let bound = if current.is_null() { end } else { self.usable_end(current, header(current).before) };
-            self.end.set(end.min(bound));
+            self.end.set(end.min(self.bound_end()));
         }
     }
 
@@ -587,12 +591,16 @@ impl Frame {
     /// kernel refuses the memory.
     #[inline]
     pub fn try_alloc_layout(&self, layout: Layout) -> Result<NonNull<u8>, MemError> {
+        if layout.size() == 0 {
+            // No storage or alignment padding is needed, even in a frame with no budget.
+            let align = NonZeroUsize::new(layout.align()).expect("a Layout alignment is never zero");
+            return Ok(NonNull::without_provenance(align));
+        }
         let cursor = self.cursor.get();
         if let Some(at) = checked_align_up(cursor.addr(), layout.align()) {
             if let Some(end) = at.checked_add(layout.size()).filter(|&end| end <= self.end.get()) {
                 self.cursor.set(cursor.with_addr(end));
-                // SAFETY: `at` is in `[cursor, end]`, within the current block's committed bytes,
-                // or `EMPTY` (not null) for a zero-sized value in a frame with no block.
+                // SAFETY: `at` is in `[cursor, end)`, within the current block's committed bytes.
                 return Ok(unsafe { NonNull::new_unchecked(cursor.with_addr(at)) });
             }
         }
@@ -818,8 +826,8 @@ impl Frame {
         };
         let base = chunk.ptr();
         let block = base.cast::<Block>().as_ptr();
-        // SAFETY: the chunk is ours alone, committed, `CHUNK` bytes and aligned to `CHUNK`, so
-        // its start holds a header; what it held before is dead.
+        // SAFETY: the chunk is ours alone, committed, `CHUNK` bytes and aligned to
+        // `os::RESERVE_ALIGN`, so its start holds a header; what it held before is dead.
         unsafe {
             block.write(Block {
                 prev: ptr::null_mut(),
@@ -1375,10 +1383,14 @@ unsafe impl Allocator for Frame {
         old: Layout,
         new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
-        if self.is_top(ptr, old.size()) && ptr.as_ptr().align_offset(new.align()) == 0 {
+        if old.size() != 0 && self.is_top(ptr, old.size()) && ptr.as_ptr().align_offset(new.align()) == 0 {
             if let Some(end) = ptr.addr().get().checked_add(new.size()) {
                 if self.grow_top(end).map_err(|_| AllocError)? {
-                    return Ok(NonNull::slice_from_raw_parts(ptr, new.size()));
+                    // Use the block's provenance, as in `extend_top`: the caller's pointer
+                    // may only cover the old allocation.
+                    // SAFETY: this is the caller's non-null address.
+                    let at = unsafe { NonNull::new_unchecked(self.cursor.get().with_addr(ptr.addr().get())) };
+                    return Ok(NonNull::slice_from_raw_parts(at, new.size()));
                 }
             }
         }
@@ -2406,7 +2418,7 @@ fn check_outer(outer: *const Frame, starting: u32) {
 ///
 /// Once the thread's shelves are warm a task makes no system call and no global allocation:
 /// its frame is a header here, and its blocks come from and go back to the shelves (or the
-/// process's chunk cache, one compare-and-swap each).
+/// process's chunk cache).
 #[track_caller]
 pub fn task<R>(tag: Tag, f: impl FnOnce(&Frame) -> R) -> R {
     struct Back {
@@ -2433,7 +2445,8 @@ pub fn task<R>(tag: Tag, f: impl FnOnce(&Frame) -> R) -> R {
             // What the outer frame grew by while this task ran, counted on top of this one's
             // peak: the two may not have been at once, so this errs high.
             let grew = outer_now.saturating_sub(self.outer_used);
-            let held = self.below + self.frame.peak() + grew;
+            // Telemetry must never unwind before end_task restores the live TLS pointer.
+            let held = self.below.saturating_add(self.frame.peak()).saturating_add(grew);
             end_task(&self.frame, self.outer, self.outer_below, held);
             let tag = self.frame.tag();
             tag::task_ended(tag, self.frame.peak(), self.frame.copied());
@@ -2447,7 +2460,7 @@ pub fn task<R>(tag: Tag, f: impl FnOnce(&Frame) -> R) -> R {
     // its closure, runs; null outside any. `check_outer` refused one that is not.
     let outer_frame = unsafe { outer.as_ref() };
     let outer_used = outer_frame.map_or(0, Frame::used);
-    let below = outer_below + outer_used;
+    let below = outer_below.saturating_add(outer_used);
     let (frame, lent) = match outer_frame {
         Some(outer) => Frame::inner(outer, tag, id),
         None => (Frame::empty(FRAME_RESERVE, tag, id, true), None),
@@ -2625,7 +2638,7 @@ pub fn measure<R>(f: impl FnOnce() -> R) -> (R, usize) {
     impl Restore<'_> {
         /// The most held since the measure began, as the thread stands now.
         fn top(&self) -> usize {
-            let inner = self.frame.map_or(0, |frame| self.below + frame.peak());
+            let inner = self.frame.map_or(0, |frame| self.below.saturating_add(frame.peak()));
             thread_peak().max(inner)
         }
     }
@@ -2643,7 +2656,7 @@ pub fn measure<R>(f: impl FnOnce() -> R) -> (R, usize) {
     // runs end before it returns, so it is the innermost again when `Restore` reads it.
     let frame = unsafe { innermost() };
     let below = STACK.try_with(|stack| stack.below.get()).unwrap_or(0);
-    let base = below + frame.map_or(0, Frame::used);
+    let base = below.saturating_add(frame.map_or(0, Frame::used));
     let frame_peak = frame.map_or(0, |frame| {
         let peak = frame.peak();
         frame.peak.set(frame.used());

@@ -22,19 +22,31 @@ impl LinkTable {
         Ok(LinkTable { region: Region::reserve(bytes, tag)? })
     }
 
-    /// Makes the link of `index` exist, unlinked.
+    /// Commit links through `index` before claiming any slots. Concurrent callers may
+    /// prepare overlapping ranges because this does not initialize or overwrite links.
+    pub(crate) fn ensure(&self, index: u32) -> Result<(), MemError> {
+        let end = (index as usize).checked_add(1)
+            .and_then(|count| count.checked_mul(Self::STRIDE))
+            .ok_or(MemError::TooLarge {
+                tag: self.region.tag(),
+                what: "a link table's index",
+                wanted: index as usize,
+            })?;
+        self.region.ensure(end)
+    }
+
+    /// Initialize a newly claimed link, unlinked.
     ///
     /// # Safety
     ///
-    /// `index` is new: no thread has seen it, so no other thread reaches its link.
-    pub(crate) unsafe fn init(&self, index: u32) -> Result<(), MemError> {
+    /// `ensure` succeeded through `index` and the caller exclusively claimed this new slot.
+    pub(crate) unsafe fn init_committed(&self, index: u32) {
         let offset = index as usize * Self::STRIDE;
-        self.region.ensure(offset + Self::STRIDE)?;
+        debug_assert!(offset + Self::STRIDE <= self.region.committed());
         let link = self.region.at(offset).cast::<AtomicU32>();
-        // SAFETY: the slot is committed (just ensured), aligned (a page-aligned base plus a
+        // SAFETY: the slot is committed by contract, aligned (a page-aligned base plus a
         // multiple of the stride) and, by the caller, reached by no other thread.
         unsafe { link.write(AtomicU32::new(NONE)) };
-        Ok(())
     }
 
     /// The bytes its region committed, counted to its tag.
@@ -49,7 +61,7 @@ impl Links for LinkTable {
     fn link(&self, index: u32) -> &AtomicU32 {
         let offset = index as usize * Self::STRIDE;
         debug_assert!(offset + Self::STRIDE <= self.region.committed());
-        // SAFETY: every index a stack holds was made with `init` first, so its link is
+        // SAFETY: every index a stack holds was made with `init_committed` first, so its link is
         // committed and initialized; the region lives as long as `self`.
         unsafe { self.region.at(offset).cast::<AtomicU32>().as_ref() }
     }

@@ -133,7 +133,7 @@ impl ExtentRef {
             return None;
         }
         let end = offset.checked_add(self.len)?;
-        if end > limit || end > usize::MAX.widen_to::<u64>() {
+        if end > limit || isize::try_from(end).is_err() {
             return None;
         }
         // The checked sum proves offset <= end, so both endpoints fit.
@@ -305,6 +305,8 @@ impl ManifestHeader {
         let prefix_len = count.widen_to::<usize>().checked_mul(EXTENT_ENTRY_LEN)
             .and_then(|n| n.checked_add(MANIFEST_HEADER_LEN))
             .and_then(|n| n.checked_add(contract_len.truncate_to::<usize>()))
+            // A prefix must fit in a single byte slice, even on 32-bit hosts.
+            .filter(|&n| isize::try_from(n).is_ok())
             .ok_or(ManifestError::Overflow)?;
         Ok(Self { mode, role, count, contract_len, root, prefix_len })
     }

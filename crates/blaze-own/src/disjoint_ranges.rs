@@ -39,9 +39,7 @@ impl<'a> DisjointRanges<'a> {
             if start > end {
                 return None;
             }
-            if let Some(pe) = prev_end
-                && start <= pe
-            {
+            if prev_end.is_some_and(|pe| start <= pe) {
                 return None;
             }
             prev_end = Some(end);

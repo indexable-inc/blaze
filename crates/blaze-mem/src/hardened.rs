@@ -117,7 +117,7 @@ impl Default for HardenedConfig {
 pub enum HardenedError {
     /// Requested a zero-byte guarded mapping or zero-byte page-protection range.
     ZeroSize,
-    /// Size or guard/redzone padding arithmetic overflowed `usize`.
+    /// The padded allocation would exceed the maximum pointer offset.
     Overflow { bytes: usize },
     /// Pointer address or byte length was not a multiple of [`crate::page_size`].
     UnalignedRange { addr: usize, bytes: usize, page_size: usize },
@@ -383,6 +383,7 @@ impl GuardedSpan {
             let total = usable_len
                 .checked_add(page)
                 .and_then(|n| n.checked_add(page))
+                .filter(|&n| n <= isize::MAX as usize)
                 .ok_or(HardenedError::Overflow { bytes: usable_bytes })?;
 
             let res = os::reserve(total, false).map_err(HardenedError::Os)?;
@@ -560,6 +561,9 @@ impl RedzoneLayout {
         let Some(total_size) = tail_offset.checked_add(redzone_len) else {
             return Err(HardenedError::Overflow { bytes: payload_len });
         };
+        if total_size > isize::MAX as usize {
+            return Err(HardenedError::Overflow { bytes: payload_len });
+        }
         Ok(Self {
             total_size,
             payload_offset: redzone_len,
@@ -567,6 +571,12 @@ impl RedzoneLayout {
             tail_offset,
             redzone_len,
         })
+    }
+
+    // The fields are public, so the caller's promise of total_size backing bytes
+    // alone cannot establish that both redzones are inside that allocation.
+    fn assert_valid(self) {
+        assert_eq!(Self::with_redzone_len(self.payload_len, self.redzone_len), Ok(self));
     }
 }
 
@@ -609,6 +619,7 @@ pub unsafe fn write_redzones(base: *mut u8, layout: RedzoneLayout, tag: Tag) {
     if layout.redzone_len == 0 {
         return;
     }
+    layout.assert_valid();
     let mut i = 0usize;
     while i < layout.redzone_len {
         let head_byte = redzone_canary_byte(tag, layout.payload_len, false, i);
@@ -644,6 +655,7 @@ pub unsafe fn check_redzones(
     if layout.redzone_len == 0 {
         return Ok(());
     }
+    layout.assert_valid();
     let mut i = 0usize;
     while i < layout.redzone_len {
         let expected = redzone_canary_byte(tag, layout.payload_len, false, i);

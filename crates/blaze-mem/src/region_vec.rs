@@ -50,7 +50,7 @@ impl<T> RegionVec<T> {
             what: "a column's length",
             wanted: max_len,
         })?;
-        Ok(RegionVec::over(Region::reserve(bytes, tag)?))
+        Ok(RegionVec::over(Region::reserve(bytes, tag)?, max_len))
     }
 
     /// As [`RegionVec::new`], on huge pages where the kernel offers them.
@@ -60,11 +60,12 @@ impl<T> RegionVec<T> {
             what: "a column's length",
             wanted: max_len,
         })?;
-        Ok(RegionVec::over(Region::reserve_huge(bytes, tag)?))
+        Ok(RegionVec::over(Region::reserve_huge(bytes, tag)?, max_len))
     }
 
-    fn over(region: Region) -> RegionVec<T> {
-        let max_len = region.reserved() / Self::SIZE;
+    fn over(region: Region, max_len: usize) -> RegionVec<T> {
+        // Page rounding is an OS detail. Slab and other bounded callers rely on
+        // the requested logical limit even when a whole extra slot would fit.
         RegionVec { region, len: 0, capacity: 0, max_len, _owns: PhantomData }
     }
 
@@ -112,7 +113,7 @@ impl<T> RegionVec<T> {
         if want > self.max_len {
             return Err(MemError::Exhausted {
                 tag: self.tag(),
-                reserved: self.region.reserved(),
+                reserved: self.max_len * Self::SIZE,
                 wanted: want.saturating_mul(Self::SIZE),
             });
         }
@@ -151,13 +152,10 @@ impl<T> RegionVec<T> {
     #[inline]
     #[track_caller]
     pub fn push_id(&mut self, value: T) -> u32 {
-        let index = self.push(value);
-        match u32::try_from(index) {
-            Ok(id) => id,
-            Err(_) => {
-                fail(&MemError::TooLarge { tag: self.tag(), what: "a u32 ID", wanted: index })
-            }
+        if self.len >= u32::MAX as usize {
+            fail(&MemError::TooLarge { tag: self.tag(), what: "a u32 ID", wanted: self.len })
         }
+        self.push(value) as u32
     }
 
     pub fn pop(&mut self) -> Option<T> {
@@ -191,8 +189,12 @@ impl<T> RegionVec<T> {
     /// room): after a burst, so resident memory returns to the working set.
     pub fn shrink_to(&mut self, keep_len: usize) {
         let keep = keep_len.max(self.len).saturating_mul(Self::SIZE);
-        if self.region.decommit_after(keep).is_ok() {
-            self.capacity = (self.region.committed() / Self::SIZE).min(self.max_len);
+        let result = self.region.decommit_after(keep);
+        // Remapping can succeed before restoring NUMA placement fails. Even on unwind,
+        // no future push may use the old capacity without recommitting those pages.
+        self.capacity = (self.region.committed() / Self::SIZE).min(self.max_len);
+        if let Err(error) = result {
+            panic!("{}: shrinking a region column failed: {error}", self.tag());
         }
     }
 

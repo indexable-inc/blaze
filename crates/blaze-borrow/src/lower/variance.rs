@@ -73,8 +73,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
     /// [`Lower::position_variances`] in the positions' grain (the old paths', unchanged).
     pub(crate) fn variances_by_positions(&self, t: TyD, out: &mut Vec<Variance, A>, e: ExprId) -> Result<(), Refusal> {
         out.clear();
+        let n = self.npos_d(t, e)?;
+        if n > MOST_POSITIONS {
+            return self.refuse(Form::Bound, e);
+        }
         if self.plant == Plant::NoVariance {
-            return self.invariant_positions(t, self.npos_d(t, e)?, out, e);
+            return self.invariant_positions(t, n, out, e);
         }
         let facts: &'b F = self.facts;
         self.walk_variances(t, out, e, |todo, t, v| {
@@ -167,7 +171,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             }
             Ok(())
         })?;
-        if out.len() as u32 != self.npos_d(t, e)? {
+        if out.len() != n as usize {
             return self.refuse(Form::Malformed, e);
         }
         Ok(())
@@ -220,6 +224,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         use crate::{Columns, Pos, RegionTypes, Variances};
         out.clear();
         let n = self.npos_d(t, e)?;
+        if n > MOST_POSITIONS {
+            return self.refuse(Form::Bound, e);
+        }
         if self.plant == Plant::NoVariance {
             return self.invariant_positions(t, n, out, e);
         }
@@ -243,9 +250,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     Err(u) => self.uncounted(u, e),
                 }
             };
-            if let PNode::Adt(k, _) = self.node(t, e)?
-                && v != Variance::In
-            {
+            if let (PNode::Adt(k, _), true) = (self.node(t, e)?, v != Variance::In) {
                 let given = arity.of(k);
                 let unknown = |j: usize| given.and_then(|g| g.get(j)).is_none();
                 let mut noted = given.map_or(0, |row| row.len()) < own.len();
@@ -254,7 +259,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                         break;
                     }
                     let Some(c) = kids.get(j) else { return self.refuse(Form::Malformed, e) };
-                    noted = unknown(own.len() + j as usize) && types.count(c).is_ok_and(|c| c.get() > 0);
+                    if unknown(own.len() + j as usize) {
+                        noted = match types.count(c) {
+                            Ok(count) => count.get() > 0,
+                            Err(u) => return self.uncounted(u, e),
+                        };
+                    }
                 }
                 if noted {
                     self.coarse_step(Form::Unified { why: crate::lower::Unified::VarianceUnknown { adt: k } }, e);
@@ -269,7 +279,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             }
             Ok(())
         })?;
-        if out.len() as u32 != n {
+        if out.len() != n as usize {
             return self.refuse(Form::Malformed, e);
         }
         Ok(())
@@ -302,7 +312,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         // Children are pushed last first, so they pop in pre-order.
         while let Some(step) = todo.pop() {
             steps += 1;
-            if steps > MOST_POSITIONS || out.len() as u32 > MOST_POSITIONS {
+            if steps > MOST_POSITIONS || out.len() > MOST_POSITIONS as usize {
                 return self.refuse(Form::Bound, e);
             }
             let (t, v) = match step {
@@ -321,6 +331,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
     /// `t`'s count (an inexact place, whose positions are its base's), every one `In`: the
     /// sound answer for positions whose meaning is not known.
     pub(crate) fn variances_for(&self, t: TyD, n: u32, out: &mut Vec<Variance, A>, e: ExprId) -> Result<(), Refusal> {
+        if n > MOST_POSITIONS {
+            return self.refuse(Form::Bound, e);
+        }
         if self.npos_d(t, e)? == n {
             return self.position_variances(t, out, e);
         }

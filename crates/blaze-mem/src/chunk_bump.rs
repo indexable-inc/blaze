@@ -33,6 +33,7 @@ use blaze_own::{Alloc, ExtendTop, Extension, Headed, Header};
 
 use crate::{
     Tag,
+    align::align_up,
     blocks::Kept,
     chunks::{self, CHUNK, Chunk},
 };
@@ -60,6 +61,7 @@ const SUB_MAGIC: u32 = 0xB04D_50BC;
 
 const _: () = {
     assert!(SUB_CHUNK.is_power_of_two());
+    assert!(crate::os::RESERVE_ALIGN % SUB_CHUNK == 0);
     assert!(CHUNK % SUB_CHUNK == 0);
     assert!(SUB_CHUNKS_PER_CHUNK == 32);
     assert!(size_of::<SubChunkHeader>() == SUB_HEADER_SIZE);
@@ -73,12 +75,6 @@ const _: () = {
 #[inline(always)]
 const fn is_oversized(layout: Layout) -> bool {
     layout.size() > MAX_BUMP_SIZE || layout.align() > MAX_BUMP_ALIGN
-}
-
-#[inline(always)]
-const fn align_up(offset: usize, align: usize) -> usize {
-    debug_assert!(align.is_power_of_two());
-    (offset + (align - 1)) & !(align - 1)
 }
 
 #[inline(always)]
@@ -140,6 +136,9 @@ struct ChunkMeta {
 /// `#[repr(C)]` with [`Header`] first so [`Alloc::of`] hands out a one-word erased handle
 /// ([`Headed`]). Single-threaded (`!Sync`) for zero-atomic bump allocation and O(1) bitmask
 /// deallocation; `Send` because all owned chunks and metadata move with it.
+///
+/// Return allocations through `Allocator::deallocate`. Dropping the bump releases its chunks,
+/// but oversized blocks belong to `Kept` and require an individual deallocation.
 #[repr(C)]
 pub struct ChunkBump {
     /// First field so `ChunkBump` satisfies [`Headed`] invariant 1.
@@ -219,8 +218,8 @@ impl ChunkBump {
     fn replace_oversized_bytes(&self, old: Layout, new_len: usize) {
         // Any fitting old layout selects the same class, even if its size differs
         // from the original request.
-        let held = Kept::held(old).unwrap_or(old.size());
-        self.live_bytes.set(self.live_bytes.get().saturating_sub(held) + new_len);
+        let held = Kept::held(old).expect("a live oversized block has a class");
+        self.live_bytes.set(self.live_bytes.get() - held + new_len);
     }
 
     #[inline]
@@ -292,9 +291,12 @@ impl ChunkBump {
         let chunk = chunks::take(self.tag).map_err(|_| AllocError)?;
         let chunk_base = chunk.ptr();
         let chunk_index = chunk.index();
-        debug_assert!(chunk_base.addr().get() % CHUNK == 0);
+        debug_assert!(chunk_base.addr().get() % SUB_CHUNK == 0);
+        // A caller may return a pointer reborrowed from just the payload. Expose the
+        // mapping's provenance for header_from_ptr before handing out any payloads.
+        let _ = chunk_base.as_ptr().expose_provenance();
 
-        // SAFETY: `chunk_base` is a 2 MiB-aligned, 2 MiB-committed block owned by `self`;
+        // SAFETY: `chunk_base` is a 64 KiB-aligned, 2 MiB-committed block owned by `self`;
         // bytes `64..128` are 64-byte aligned and reserved exclusively for `ChunkMeta`.
         let meta_ptr: NonNull<ChunkMeta> = unsafe { chunk_base.add(SUB_HEADER_SIZE) }.cast();
         // SAFETY: `meta_ptr` is valid, 64-byte aligned, and unaliased.
@@ -343,7 +345,7 @@ impl ChunkBump {
             SUB_HEADER_SIZE as u32
         };
 
-        // SAFETY: `sub_idx < 32`, so `sub_idx * SUB_CHUNK < CHUNK`; `chunk_base` is 2 MiB aligned
+        // SAFETY: `sub_idx < 32`, so `sub_idx * SUB_CHUNK < CHUNK`; `chunk_base` is 64 KiB aligned
         // so `sub_ptr` is 64 KiB aligned and within the 2 MiB committed chunk.
         let sub_ptr: NonNull<SubChunkHeader> =
             unsafe { meta.chunk_base.add(sub_idx * SUB_CHUNK) }.cast();
@@ -453,16 +455,16 @@ impl ChunkBump {
     ///
     /// # Safety
     ///
-    /// `ptr` must be a live non-oversized allocation previously returned by `self.allocate`
-    /// (carrying provenance over its parent 2 MiB chunk).
+    /// `ptr` must start a live non-oversized allocation previously returned by `self.allocate`.
     #[inline(always)]
     unsafe fn header_from_ptr(ptr: NonNull<u8>) -> (NonNull<SubChunkHeader>, usize) {
         let addr = ptr.addr().get();
         let sub_addr = addr & !(SUB_CHUNK - 1);
-        // SAFETY: `sub_addr` is a 64 KiB-aligned base of a live mapped 2 MiB chunk, so non-zero.
-        let sub_nz = unsafe { NonZeroUsize::new_unchecked(sub_addr) };
-        // Retain `ptr`'s provenance (which covers the parent 2 MiB chunk from `meta.chunk_base`).
-        let sub_ptr = ptr.with_addr(sub_nz).cast::<SubChunkHeader>();
+        // Recover the provenance exposed in take_new_chunk, not the caller's
+        // potentially narrower payload provenance. The live block pins the chunk.
+        let raw = ptr::with_exposed_provenance_mut::<SubChunkHeader>(sub_addr);
+        // SAFETY: the sub-chunk starts inside the live, non-null chunk mapping.
+        let sub_ptr = unsafe { NonNull::new_unchecked(raw) };
         (sub_ptr, addr - sub_addr)
     }
 
@@ -664,8 +666,8 @@ unsafe impl Allocator for ChunkBump {
             self.replace_oversized_bytes(old, block.len());
             return Ok(block);
         }
-        if !is_oversized(old) && !is_oversized(new) {
-            // SAFETY: caller owns `[ptr, ptr + old.size())` and `new.size() >= old.size()`.
+        if !is_oversized(old) && !is_oversized(new) && old.align() == new.align() {
+            // SAFETY: the live block grows with unchanged alignment as ExtendTop requires.
             if let Some(block) = unsafe { ExtendTop::extend_top(self, ptr, old, new) }? {
                 return Ok(block);
             }

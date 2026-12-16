@@ -188,10 +188,12 @@ impl<A: Allocator + Clone> Keyed<A> {
     fn under(&self, key: &Hash, depth: usize) -> Under {
         let (low, high) = bounds(key, depth);
         let mut found = self.entries.range(low..=high);
-        match (found.next(), found.next()) {
-            (None, _) => Under::Nothing,
-            (Some((_, (_, leaf))), None) => Under::One(*leaf),
-            _ => Under::Many,
+        match found.next() {
+            None => Under::Nothing,
+            Some((_, (_, leaf))) => match found.next() {
+                None => Under::One(*leaf),
+                Some(_) => Under::Many,
+            },
         }
     }
 
