@@ -1232,6 +1232,67 @@ mod tests {
     }
 
     #[test]
+    fn repeated_wrapper_checks_each_by_value_argument() {
+        let mut fx = Fx::new();
+        let doc = fx.strukt("Doc", 0, &[]);
+        fx.set_attrs(doc, TypeAttrs(TypeAttrs::IMMOVABLE));
+        let doc = fx.adt(doc, &[]);
+        let byte = fx.u8();
+        let t = fx.param(0);
+        let u = fx.param(1);
+        let ptr = fx.ty(PNode::Ptr(Mutbl::Not, u));
+        let mut fields = [byte; 34];
+        fields[0] = t;
+        fields[1] = ptr;
+        let wrapper = fx.tuple_strukt("Wrapper", 2, &fields);
+        // Forward<T, U> stores Wrapper<U, T>. The immovable Doc behind *const T
+        // must never propagate, even when replaying a nested substitution.
+        let inner = fx.adt(wrapper, &[u, t]);
+        let forward = fx.strukt("Forward", 2, &[("inner", inner)]);
+        let mut instances = [byte; 128];
+        for (i, instance) in instances.iter_mut().enumerate() {
+            let array = fx.array(byte, i as u64);
+            *instance = fx.adt(forward, &[doc, array]);
+        }
+        // Each instance forwards its own argument. Repeated scalar fields share a type.
+        let ok = fx.tuple_strukt("OkRoot", 0, &instances);
+        // The LIFO walk sees this field last, after warming the same two ADTs.
+        instances[0] = fx.adt(forward, &[byte, doc]);
+        let bad = fx.tuple_strukt("BadRoot", 0, &instances);
+        let ok = fx.adt(ok, &[]);
+        let bad = fx.adt(bad, &[]);
+        let movable = fx.func("move_ok", 0, &[ok], ok, Default::default());
+        let immovable = fx.func("move_bad", 0, &[bad], bad, Default::default());
+        fx.finish();
+
+        let mut b = Bb::new();
+        let x = b.param("x");
+        let root = b.local(x);
+        assert!(check_diags(&fx, &b.view(movable, root)).is_empty());
+        assert!(check_diags(&fx, &b.view(immovable, root)).contains(&DiagCode::ImmovableMove));
+    }
+
+    #[test]
+    fn moving_wide_type_at_immovable_step_limit_fails_closed() {
+        let alloc = heap().alloc();
+        let mut fx = Fx::new();
+        let byte = fx.u8();
+        // Distinct array lengths, no reusable ADT fields, and only three levels deep.
+        let arrays: std::vec::Vec<_> = (0..super::MAX_WALK_STEPS).map(|i| fx.array(byte, i as u64)).collect();
+        let wide = fx.tuple_strukt("Wide", 0, &arrays);
+        let wide = fx.adt(wide, &[]);
+        let owner = fx.func("move_wide", 0, &[wide], wide, Default::default());
+        fx.finish();
+
+        let mut b = Bb::new();
+        let x = b.param("x");
+        let root = b.local(x);
+        let mut cx = InferCtx::new_in(alloc);
+        let result = check(&b.view(owner, root), &fx, &mut cx, &Needs::new_in(alloc), alloc);
+        assert!(matches!(result, Err(CheckError::Limit(Limit::Steps))));
+    }
+
+    #[test]
     fn moving_wrapper_at_immovable_depth_limit_fails_closed() {
         let alloc = heap().alloc();
         let mut fx = Fx::new();
