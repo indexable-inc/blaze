@@ -421,14 +421,18 @@ fn rewrite<'a>(func: &mut MFunc<'a>, br: &Branch, replacement: &Replacement, all
     *func = out;
 }
 
-// Opaque branches, returns and exception instructions have implicit control-flow or
-// register effects. PC-relative instructions also cannot follow a layout rewrite.
+// Layout rewrites and shrink wrapping also need to guard implicit register
+// effects of system instructions, including SP and LR in PACIASP.
 pub(super) const fn raw_cfg_or_layout_dependent(word: u32) -> bool {
-    (word & 0x1c00_0000) == 0x1400_0000
+    (word >> 24) == 0xd5 || raw_control_or_pc_relative(word)
+}
+
+// The branch/exception/system encoding group includes D5 system words such
+// as DMB and CLREX. Local passes can pin these at the instruction itself.
+pub(super) const fn raw_control_or_pc_relative(word: u32) -> bool {
+    ((word & 0x1c00_0000) == 0x1400_0000 && (word >> 24) != 0xd5)
         || (word & 0x1f00_0000) == 0x1000_0000
         || (word & 0x3b00_0000) == 0x1800_0000
-        || (word & 0xfe00_0000) == 0xd600_0000
-        || (word & 0xff00_0000) == 0xd400_0000
 }
 
 pub fn optimize_edge_csel_post_ra<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> EdgeCselStats {

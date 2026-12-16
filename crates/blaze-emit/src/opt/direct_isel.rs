@@ -21,8 +21,8 @@ use blaze_code::record::{Held, Space, TrapKind};
 use blaze_lir::flags::{BulkAccess, NonvolatileBulk};
 use blaze_lir::{
     AtomicRmw, Block, BlockKind, BuildError, Flags, FloatCond, IntCond, LirSink, LirTables,
-    LirTablesView, Op, Sink, Ty, Value,
-    func::{Conv, FnAttrs, ParamKind, RefId, RefKind, Sig, SigId, SigRec, SlotId, SlotKind, SlotRec},
+    LirTablesView, Op, Ordering, Sink, Ty, Value,
+    func::{Conv, Ext, FnAttrs, ParamKind, ParamRec, RefId, RefKind, Sig, SigId, SigRec, SlotId, SlotKind, SlotRec},
     op::{Layout, Word, walk},
 };
 use blaze_own::{Alloc, Vec};
@@ -511,6 +511,15 @@ fn plan_direct_call(
     ArgumentPlan::check_returns(sig.rets).map_err(|err| err.why())?;
     direct_return_masks(sig.rets.iter().map(|r| Ty(r.ty)))?;
     walk.check_areas().map_err(|err| err.why())?;
+    if tail {
+        tables.sigs.get(to_idx(tables.head.sig)).ok_or("missing tail caller signature")?;
+        let caller = tables.sig(SigId(tables.head.sig));
+        if caller.rets.len() != sig.rets.len() || caller.rets.iter().zip(sig.rets)
+            .any(|(a, b)| a.ty != b.ty || a.kind != b.kind || a.ext != b.ext)
+        {
+            return Err("tail call return ABI mismatch");
+        }
+    }
     Ok(walk)
 }
 
@@ -748,7 +757,6 @@ pub struct DirectFastIselSink<'a> {
     slot_flow: crate::pass::frame::SlotFlow<'a>,
     block_first_param: Vec<u32, Alloc<'a>>,
     slot_never_kill: Vec<bool, Alloc<'a>>,
-    slot_prov_incomplete: bool,
     slots_cursor: u32,
     most_slot_align: u32,
     max_outgoing_args: u32,
@@ -822,7 +830,6 @@ impl<'a> DirectFastIselSink<'a> {
             slot_flow: crate::pass::frame::SlotFlow::new(alloc),
             block_first_param: Vec::new_in(alloc),
             slot_never_kill: Vec::new_in(alloc),
-            slot_prov_incomplete: false,
             slots_cursor: 0,
             most_slot_align: 16,
             max_outgoing_args: 0,
@@ -864,6 +871,22 @@ impl<'a> DirectFastIselSink<'a> {
         let id = self.next_vflag;
         self.next_vflag = self.next_vflag.saturating_add(1);
         id
+    }
+
+    // FMINNM/FMAXNM propagate a signaling NaN even when the other operand
+    // is numeric. FMIN(x, x) quiets it without changing numbers or signed zero.
+    fn quiet_numeric_operand(&mut self, src: MReg, ty: Ty) -> MReg {
+        let dst = self.mfunc.alloc_vreg(direct_value_class(ty).expect("admitted float operand"));
+        let double = ty.lane() == Ty::F64;
+        if ty.is_vector() {
+            emit_vec_alu_raw(&mut self.mfunc, dst, Op::Fminimum, VecAluOp::Fmin,
+                if double { 3 } else { 2 }, src, Some(src), None);
+        } else {
+            self.mfunc.push_inst(MOp::FpAlu {
+                op: FpAluOp::Fmin, dst: MReg::V(dst), rn: src, rm: Some(src), ra: None, double,
+            }, MInstFlags::NONE);
+        }
+        MReg::V(dst)
     }
 
     fn emit_fcmp_bool(&mut self, dst: VReg, fc: FloatCond, rn: MReg, rm: MReg, double: bool) {
@@ -1420,6 +1443,10 @@ impl<'a> DirectFastIselSink<'a> {
         }
         let b_idx = target.index();
         for (ordinal, &source) in arg_words.iter().enumerate() {
+            if source >= inst.0 {
+                self.fail_unsupported(op, inst, "forward block argument in direct selection");
+                return false;
+            }
             if self.vals.get(to_idx(source)).is_some_and(|e| e.ty.is_ptr()) {
                 self.slot_flow.edge(
                     self.cur_mblk.0, source, target.0, u32_of(ordinal).unwrap_or(NONE_U32),
@@ -1663,6 +1690,17 @@ impl<'a> DirectFastIselSink<'a> {
         self.bind_alias(val, result, ty)
     }
 
+    // LIR keeps narrow integers zero-extended internally, even for signed ABI lanes.
+    fn outgoing_value(&mut self, val: Value, param: &ParamRec) -> MReg {
+        let ty = Ty(param.ty);
+        let src = self.get_val(val, is_scalar_int_or_ptr(ty));
+        if is_scalar_int_or_ptr(ty) && Ext::from_byte(param.ext) == Some(Ext::Sext) {
+            emit_sign_extend_raw(&mut self.mfunc, src, int_bits(ty), true)
+        } else {
+            src
+        }
+    }
+
     #[expect(clippy::too_many_arguments, reason = "direct call lowering over raw extra operand slice")]
     fn lower_call_direct(
         &mut self,
@@ -1791,7 +1829,7 @@ impl<'a> DirectFastIselSink<'a> {
             let loc = plan.loc();
             match loc {
                 AbiLoc::Gpr(r) => {
-                    let sr = byval.unwrap_or_else(|| self.get_val(arg_val, true));
+                    let sr = byval.unwrap_or_else(|| self.outgoing_value(arg_val, param));
                     arg_pairs.push((MReg::gpr(r), sr));
                 }
                 AbiLoc::Fp(v) => {
@@ -1803,7 +1841,7 @@ impl<'a> DirectFastIselSink<'a> {
                     if size.is_fp_or_vec() {
                         self.uses_fp = true;
                     }
-                    let sr = byval.unwrap_or_else(|| self.get_val(arg_val, !size.is_fp_or_vec()));
+                    let sr = byval.unwrap_or_else(|| self.outgoing_value(arg_val, param));
                     let sr = if size == MemSize::D64 && Ty(param.ty).is_vector() {
                         let tmp = self.mfunc.alloc_vreg(VRegClass::Fp64);
                         emit_vec_extract_raw(&mut self.mfunc, tmp, sr, SplatKind::Float { elem_size: 3 }, 0);
@@ -2105,15 +2143,13 @@ impl<'a> DirectFastIselSink<'a> {
         *operand = addr;
     }
 
-    fn record_slot_op_events(
+    fn check_operands_and_record_slots(
         &mut self, val: Value, op: Op, ty: Ty, data: u32, extra: &[u32],
         tables: &LirTablesView<'_>,
-    ) {
+    ) -> Result<(), &'static str> {
         // The entry block cannot have a back edge. Later blocks can receive
         // slot pointers before the builder has created their underlying slots.
-        if self.slot_prov_incomplete || (self.is_entry_block && self.slot_recs.is_empty()) {
-            return;
-        }
+        let track = !self.is_entry_block || !self.slot_recs.is_empty();
         let layout = op.info().layout;
         let words: &[u32] = match layout {
             Layout::None => &[],
@@ -2121,41 +2157,44 @@ impl<'a> DirectFastIselSink<'a> {
             Layout::Extra(_) => extra,
         };
         let block = self.cur_mblk.0;
-        if self.slot_flow.define(block, val.0, op, ty, words) {
-            return;
-        }
+        let record_uses = track && !self.slot_flow.define(block, val.0, op, ty, words);
         // collect_edge_copies records every argument, including switch cases.
         // Only a switch can also consume a pointer as its condition.
         if matches!(op, Op::Jump | Op::Br | Op::Switch) {
-            if op == Op::Switch {
-                if let Some(&v) = words.first() {
-                    if self.vals.get(to_idx(v)).is_some_and(|e| e.ty.is_ptr()) {
-                        self.slot_flow.operand(block, v, op, 0, words, tables);
-                    }
+            if op != Op::Jump {
+                let &v = words.first().ok_or("missing branch condition")?;
+                if v >= val.0 {
+                    return Err("forward branch condition in direct selection");
+                }
+                if record_uses && op == Op::Switch && self.vals[to_idx(v)].ty.is_ptr() {
+                    self.slot_flow.operand(block, v, op, 0, words, tables);
                 }
             }
-            return;
+            return Ok(());
         }
+        // Dominance does not imply layout order. Never materialize a later
+        // definition as the zero representation reserved for Uninit.
         let mut ordinal = 0;
         let walked = walk::<()>(words, layout.fields(), ty, &[], &mut |word| {
             if let Word::Value(v) = word {
-                let entry = self.vals.get(to_idx(v)).ok_or(())?;
-                if entry.ty.is_ptr() {
+                if v >= val.0 {
+                    return Err(());
+                }
+                if record_uses && self.vals[to_idx(v)].ty.is_ptr() {
                     self.slot_flow.operand(block, v, op, ordinal, words, tables);
                 }
                 ordinal += 1;
             }
             Ok(())
         });
-        self.slot_prov_incomplete = walked.is_err();
+        walked.map(|_| ()).map_err(|_| "invalid or forward operand in direct selection")
     }
 
     /// Runs lifetime-colored stack-slot packing (`crate::pass::frame::pack_slots_from_events`)
     /// over `self.mfunc` for multi-slot frames > 1 KiB before [`Self::resolve_deferred_defs`]
     /// patches `SlotAddr` and `slot_mem_fixups`, reclaiming disjoint/dead local stack bytes.
     fn pack_slots_colored(&mut self) -> Result<(), DirectIselError> {
-        if self.slot_prov_incomplete
-            || self.slot_recs.len() <= 1
+        if self.slot_recs.len() <= 1
             || self.slots_cursor <= 1024
             || self.mfunc.block_order.is_empty()
         {
@@ -2430,6 +2469,10 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             return;
         }
         if self.is_entry_block {
+            if self.opts.machine.arch != blaze_tier::Arch::Arm64 || tables.head.ptr_bits != 64 {
+                self.fail_unsupported(Op::Param, Value(0), "direct selection requires AArch64 with 64-bit pointers");
+                return;
+            }
             self.entry_sig_id = SigId(tables.head.sig);
             let (ret_gpr_mask, ret_fp_mask) = match direct_entry_admission(
                 tables.sig(self.entry_sig_id), tables, self.opts.internal_fast,
@@ -2526,7 +2569,10 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             self.fail_unsupported(op, val, what);
             return;
         }
-        self.record_slot_op_events(val, op, ty, data, extra, tables);
+        if let Err(what) = self.check_operands_and_record_slots(val, op, ty, data, extra, tables) {
+            self.fail_unsupported(op, val, what);
+            return;
+        }
 
         if op != Op::Param {
             self.flush_entry_params();
@@ -2547,8 +2593,24 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
         if let Some((vec_op, elem_size)) = direct_vec_alu(op, ty) {
             let unary = vec_alu_is_unary(op);
             let a = Value(if unary { data } else { extra[0] });
-            let rn = self.get_val(a, false);
-            let rm = (!unary).then(|| self.get_val(Value(extra[1]), false));
+            let mut rn = self.get_val(a, false);
+            let mut rm = (!unary).then(|| self.get_val(Value(extra[1]), false));
+            if matches!(op, Op::Shl | Op::Lshr | Op::Ashr) {
+                // NEON interprets the low byte as a signed count. Reduce each
+                // count modulo the lane width before negating right shifts.
+                let mut bytes = [0; 16];
+                for lane in bytes.chunks_exact_mut(1usize << elem_size) {
+                    lane[0] = (8u8 << elem_size) - 1;
+                }
+                let mask = materialize_vec16_bytes_raw(&mut self.mfunc, bytes);
+                let counts = self.mfunc.alloc_vreg(VRegClass::Vec128);
+                emit_vec_alu_raw(&mut self.mfunc, counts, Op::And, VecAluOp::And, 0,
+                    rm.expect("binary shift"), Some(MReg::V(mask)), None);
+                rm = Some(MReg::V(counts));
+            } else if matches!(op, Op::FminNum | Op::FmaxNum) {
+                rn = self.quiet_numeric_operand(rn, ty);
+                rm = rm.map(|src| self.quiet_numeric_operand(src, ty));
+            }
             let dst = self.alloc_res_vreg(val, ty).expect("supported vector ALU result");
             if vec_op == VecAluOp::Fmla {
                 let acc = self.get_val(Value(extra[2]), false);
@@ -2835,6 +2897,11 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let kind = direct_vector_kind(vec_ty).expect("admitted float lanes");
                 let cls = direct_value_class(ty).expect("scalar float result");
                 let vector = self.get_val(src, false);
+                let vector = if !ordered && vec_ty.lanes() > 1 {
+                    self.quiet_numeric_operand(vector, vec_ty)
+                } else {
+                    vector
+                };
                 let mut acc = ordered.then(|| self.get_val(Value(extra[0]), false));
                 // Preserve source order even when reassociation would be permitted.
                 for lane in 0..vec_ty.lanes() {
@@ -3445,7 +3512,13 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                     }
                     return;
                 }
-                let rm = (!unary).then(|| self.get_val(Value(extra[1]), false));
+                let mut rm = (!unary).then(|| self.get_val(Value(extra[1]), false));
+                let rn = if matches!(op, Op::FminNum | Op::FmaxNum) {
+                    rm = rm.map(|src| self.quiet_numeric_operand(src, ty));
+                    self.quiet_numeric_operand(rn, ty)
+                } else {
+                    rn
+                };
                 let ra = (fp_op == FpAluOp::Madd).then(|| self.get_val(Value(extra[2]), false));
                 self.mfunc.push_inst(
                     MOp::FpAlu { op: fp_op, dst: MReg::V(dst), rn, rm, ra, double },
@@ -3636,7 +3709,8 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let ptr = Value(extra.get(1).copied().unwrap_or(0));
                 let off = extra.get(2).copied().unwrap_or(0).cast_signed();
                 let val_ty = self.vals.get(v.index()).map_or(Ty::NONE, |e| e.ty);
-                if val_ty == Ty::I128 && self.vals[v.index()].vreg == NONE_U32 {
+                // Volatile stores must retain the single Q-width access.
+                if val_ty == Ty::I128 && !flags.contains(Flags::VOLATILE) && self.vals[v.index()].vreg == NONE_U32 {
                     let pair = self.get_i128_pair(v, true);
                     for (src, disp) in [(pair.0, i64::from(off)), (pair.1, i64::from(off) + 8)] {
                         let (addr, slot) = self.memory_addr(ptr, disp, MemSize::X64);
@@ -3736,7 +3810,11 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let size = mem_size_for_ty(ty).expect("admitted atomic width");
                 let ptr_r = self.get_val(Value(data), false);
                 if let Some(dst) = self.alloc_res_vreg(val, ty) {
-                    emit_atomic_load_raw(&mut self.mfunc, dst, ptr_r, size, flags);
+                    let raw = if ty == Ty::I1 { self.mfunc.alloc_vreg(VRegClass::Gpr32) } else { dst };
+                    emit_atomic_load_raw(&mut self.mfunc, raw, ptr_r, size, flags);
+                    if ty == Ty::I1 {
+                        emit_narrow_mask_raw(&mut self.mfunc, MReg::V(dst), MReg::V(raw), 1);
+                    }
                 }
             }
 
@@ -3759,6 +3837,56 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let val_r = self.get_val(v, true);
                 let has_lse = (self.opts.machine.features & Machine::LSE) != 0;
                 if let Some(dst) = self.alloc_res_vreg(val, ty) {
+                    if ty == Ty::I1 {
+                        // Byte RMWs can retain padding bits or set them on NAND.
+                        // Mask inside the exclusive loop so both results are canonical.
+                        let order = flags.ordering().unwrap_or(Ordering::SeqCst);
+                        let acq = matches!(order, Ordering::Acquire | Ordering::AcqRel | Ordering::SeqCst);
+                        let rel = matches!(order, Ordering::Release | Ordering::AcqRel | Ordering::SeqCst);
+                        let retry = self.mfunc.new_block(false);
+                        self.mfunc.push_inst(MOp::B { target: retry }, MInstFlags::TERMINATOR);
+                        self.mfunc.end_block(self.cur_mblk);
+                        self.mfunc.begin_block(retry);
+                        self.cur_mblk = retry;
+                        let atomic = MInstFlags::VOLATILE.union(MInstFlags::PINNED);
+                        let raw = MReg::V(self.mfunc.alloc_vreg(VRegClass::Gpr32));
+                        let load = self.mfunc.push_inst(
+                            MOp::Ldxr { dst: raw, base: ptr_r, size, acq }, atomic.union(MInstFlags::MEM_READ),
+                        );
+                        self.mfunc.attach_note(load, MNoteKind::Volatile);
+                        emit_narrow_mask_raw(&mut self.mfunc, MReg::V(dst), raw, 1);
+                        // Signed true is -1, reversing the unsigned ordering.
+                        let logical = match kind {
+                            AtomicRmw::Add | AtomicRmw::Sub | AtomicRmw::Xor => Some(LogicalKind::Eor),
+                            AtomicRmw::Min | AtomicRmw::Umax | AtomicRmw::Or => Some(LogicalKind::Orr),
+                            AtomicRmw::Max | AtomicRmw::Umin | AtomicRmw::And | AtomicRmw::Nand => Some(LogicalKind::And),
+                            AtomicRmw::Xchg => None,
+                        };
+                        let src = if let Some(logical) = logical {
+                            let result = self.mfunc.alloc_vreg(VRegClass::Gpr32);
+                            emit_scalar_logical_raw(&mut self.mfunc, result, logical, MReg::V(dst), val_r, None, 1);
+                            if kind == AtomicRmw::Nand {
+                                let inv = self.mfunc.alloc_vreg(VRegClass::Gpr32);
+                                emit_scalar_not_raw(&mut self.mfunc, inv, MReg::V(result), 1);
+                                MReg::V(inv)
+                            } else {
+                                MReg::V(result)
+                            }
+                        } else {
+                            val_r
+                        };
+                        let status = MReg::V(self.mfunc.alloc_vreg(VRegClass::Gpr32));
+                        let store = self.mfunc.push_inst(
+                            MOp::Stxr { status, src, base: ptr_r, size, rel },
+                            atomic.union(MInstFlags::MEM_WRITE).union(MInstFlags::MEM_BARRIER),
+                        );
+                        self.mfunc.attach_note(store, MNoteKind::Volatile);
+                        self.mfunc.push_inst(
+                            MOp::Cbnz { rt: status, target: retry, wide: false }, MInstFlags::TERMINATOR,
+                        );
+                        self.split_fallthrough();
+                        return;
+                    }
                     emit_atomic_rmw_raw(
                         &mut self.mfunc,
                         &mut self.cur_mblk,
@@ -3788,7 +3916,9 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let ptr_r = self.get_val(ptr, false);
                 let exp_raw = self.get_val(exp, true);
                 let new_r = self.get_val(new_v, true);
-                let has_lse = (self.opts.machine.features & Machine::LSE) != 0;
+                // CASB compares all eight bits, but the success result compares
+                // only the low bit. LL/SC masks before deciding whether to store.
+                let has_lse = vbits != 1 && (self.opts.machine.features & Machine::LSE) != 0;
                 emit_cmpxchg_raw(
                     &mut self.mfunc,
                     &mut self.cur_mblk,
@@ -4074,7 +4204,14 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let mut pairs: Vec<(MReg, MReg), Alloc<'a>> = Vec::new_in(self.alloc);
                 let mut gr: u8 = 0;
                 let mut fr: u8 = 0;
-                for &w in ret_words {
+                let rets = tables.sig(self.entry_sig_id).rets;
+                if rets.len() != ret_words.len() || rets.iter().zip(ret_words)
+                    .any(|(ret, &w)| Ty(ret.ty) != self.vals[to_idx(w)].ty)
+                {
+                    self.fail_unsupported(op, val, "return values differ from entry signature");
+                    return;
+                }
+                for (&w, ret) in ret_words.iter().zip(rets) {
                     let rv = Value(w);
                     let rty = self.vals.get(rv.index()).map_or(Ty::NONE, |e| e.ty);
                     if rty == Ty::I128 {
@@ -4090,7 +4227,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                         pairs.push((MReg::vec(fr), sr));
                         fr += 1;
                     } else {
-                        let sr = self.get_val(rv, true);
+                        let sr = self.outgoing_value(rv, ret);
                         pairs.push((MReg::gpr(gr), sr));
                         gr += 1;
                     }
@@ -4189,6 +4326,13 @@ impl<'a> DirectFastIselSink<'a> {
         self.emit_deferred_blocks()?;
         self.prune_unreachable_mblocks();
         self.pack_slots_colored()?;
+        // Slot offsets are relative to the end of the outgoing area. Preserve
+        // their alignment after the prologue dynamically aligns SP.
+        self.max_outgoing_args = align_up_u32(self.max_outgoing_args, self.most_slot_align)
+            .ok_or(DirectIselError::Tier(TierError::TooLarge {
+                tier: TierName::Optimizer,
+                what: "aligned outgoing argument area",
+            }))?;
         let slot_fixups_patched = self.resolve_deferred_defs();
         self.mfunc.rebuild_cfg(self.alloc);
 
@@ -4213,7 +4357,8 @@ impl<'a> DirectFastIselSink<'a> {
         };
         let mut mverify_runs: u32 = 0;
         let mra_opts = MRaOpts {
-            allow_x29_leaf: !self.has_calls && !self.uses_fp,
+            // Dynamically aligned frames restore SP from X29 even in leaf functions.
+            allow_x29_leaf: !self.has_calls && !self.uses_fp && self.most_slot_align <= 16,
             scratch_gpr_order: self.opts.scratch_gpr_order,
             block_weights: &[],
             call_clobbers: &mfunc_call_clobbers,
@@ -6968,7 +7113,8 @@ mod tests {
 
     #[test]
     fn direct_isel_benchmark_allocations_and_compile_time() {
-        extern crate std;
+        #[cfg(unix)]
+        use blaze_launch_rt::telemetry::now_ns;
         let base_alloc = heap().alloc();
         const ITERS: usize = 200;
 
@@ -6993,7 +7139,8 @@ mod tests {
             fast_mode: true,
             sfi: None,
         };
-        let t0 = std::time::Instant::now();
+        #[cfg(unix)]
+        let t0 = now_ns();
         for _ in 0..ITERS {
             let mut b: Builder<_, Full> = Builder::new_in(64, fa);
             emit_arith_fn(&mut b);
@@ -7015,7 +7162,8 @@ mod tests {
             let vf = VerifiedFunc::new(b.finish().expect("ok")).expect("vf");
             let _ = emit_mfunc_ssa_a64_with_verify(vf.verified(), &TestNames, mise_opts, false, fa).expect("emit");
         }
-        let func_us = t0.elapsed().as_micros();
+        #[cfg(unix)]
+        let func_us = now_ns().checked_sub(t0).map(|ns| ns / 1_000);
 
         let dir_allocs = Cell::new(0usize);
         let dir_bytes = Cell::new(0usize);
@@ -7027,7 +7175,8 @@ mod tests {
         let da = dir_erased.handle();
         let mut dir_opts = DirectIselOpts::new(MAC_A64, CallMode::DirectBl);
         dir_opts.verify_intermediate = false;
-        let t1 = std::time::Instant::now();
+        #[cfg(unix)]
+        let t1 = now_ns();
         for _ in 0..ITERS {
             let mut b = Builder::with_sink(64, da, DirectFastIselSink::new(&TestNames, dir_opts, da));
             emit_arith_fn(&mut b);
@@ -7049,17 +7198,19 @@ mod tests {
             let out = b.finish_sink().expect("ok").expect("emit");
             assert_eq!(out.stats.lir_op_allocs, 0);
         }
-        let dir_us = t1.elapsed().as_micros();
+        #[cfg(unix)]
+        let timings_us = func_us.zip(now_ns().checked_sub(t1).map(|ns| ns / 1_000));
+        #[cfg(not(unix))]
+        let timings_us: Option<(u64, u64)> = None;
 
-        std::eprintln!(
-            "[Unlock #3 Phase 1] {ITERS}x4 funcs (800 end-to-end compiles): FuncSink+misel_fast = {func_us} us ({} allocs / {} B) vs DirectFastIselSink = {dir_us} us ({} allocs / {} B, lir_op_allocs = 0)",
+        assert!(
+            dir_allocs.get() < func_allocs.get() && dir_bytes.get() < func_bytes.get(),
+            "{ITERS}x4 functions, FuncSink ({} allocs / {} B) vs DirectFastIselSink ({} allocs / {} B), times in us {timings_us:?}",
             func_allocs.get(),
             func_bytes.get(),
             dir_allocs.get(),
             dir_bytes.get(),
         );
-        assert!(dir_allocs.get() < func_allocs.get(), "DirectFastIselSink must cut end-to-end allocations");
-        assert!(dir_bytes.get() < func_bytes.get(), "DirectFastIselSink must cut end-to-end bytes");
     }
 
     /// Causal proof (Bug 2 / Rule 23): `DirectFastIselSink` MUST color disjoint large stack slots

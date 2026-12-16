@@ -729,7 +729,6 @@ fn classify_inst(func: &MFunc<'_>, idx: usize, target: TargetModel) -> InstInfo 
     let op = at(&func.ops, idx, MOp::Nop);
     let flags = at(&func.flags, idx, MInstFlags::NONE);
     let mut info = InstInfo::EMPTY;
-    info.may_trap = flags.contains(MInstFlags::MAY_TRAP);
     let class = classify_op(
         op,
         at(&func.vflag_def, idx, NO_VFLAG),
@@ -772,6 +771,10 @@ fn classify_inst(func: &MFunc<'_>, idx: usize, target: TargetModel) -> InstInfo 
         info.mem = MemKind::Load;
     }
 
+    // Ordinary loads and stores are emitted with MEM_READ/WRITE alone. Either
+    // can fault, including pair and writeback forms. PRFM is only a hint.
+    info.may_trap = flags.contains(MInstFlags::MAY_TRAP)
+        || (!matches!(class, OpClass::Prefetch) && !matches!(info.mem, MemKind::None));
     info
 }
 
@@ -798,12 +801,19 @@ fn is_sched_barrier(func: &MFunc<'_>, idx: usize) -> bool {
             | MOp::BExt
             | MOp::Blr { .. }
             | MOp::ParallelCopy { .. }
-            | MOp::RawWord { is_mem_barrier: true, .. }
+            | MOp::RawWord { .. }
+            | MOp::Ldar { .. }
+            | MOp::Stlr { .. }
+            | MOp::Ldxr { .. }
+            | MOp::Stxr { .. }
+            | MOp::LseRmw { .. }
+            | MOp::LseCas { .. }
     ) {
         return true;
     }
 
-    // Check side-band notes for volatile or jump-table anchor constraints.
+    // A trap site must retain fault order even without MAY_TRAP. Memory
+    // operations already participate in the trap DAG below.
     let n_notes = func.notes.len();
     let mut cur = at(&func.note_idx, idx, NO_NOTE);
     let mut steps = 0usize;
@@ -811,7 +821,10 @@ fn is_sched_barrier(func: &MFunc<'_>, idx: usize) -> bool {
         let Some(note) = func.notes.get(to_idx(cur)) else {
             break;
         };
-        if matches!(note.kind, MNoteKind::Volatile | MNoteKind::JumpTableAnchor { .. }) {
+        if matches!(note.kind, MNoteKind::Volatile | MNoteKind::JumpTableAnchor { .. } | MNoteKind::Unwind { .. })
+            || (matches!(note.kind, MNoteKind::Trap { .. })
+                && !matches!(op, MOp::Ldr { .. } | MOp::Ldp { .. } | MOp::Str { .. } | MOp::Stp { .. }))
+        {
             return true;
         }
         cur = note.next;
@@ -2543,7 +2556,13 @@ fn schedule_window(
 
     for a in 0..len {
         let ga = w_start + a;
-        let ci = classify_inst(func, ga, target);
+        let mut ci = classify_inst(func, ga, target);
+        // A derived address need not mention SP or FP. Keep its access in
+        // the same frame lifetime, including across pre/post-index writeback.
+        if ci.may_trap || !matches!(ci.mem, MemKind::None) {
+            ci.regs.add_use(MReg::SP);
+            ci.regs.add_use(MReg::p(PReg::FP));
+        }
         set(&mut info, a, ci);
         if ci.regs.writes_flags {
             last_flag_writer = Some(a);
@@ -2585,7 +2604,7 @@ fn schedule_window(
                 || vreg_slices_intersect(a_vdefs, b_vdefs)
                 || (ia.regs.writes_flags && ib.regs.writes_flags);
 
-            // Loads reorder freely past loads; stores order against loads and stores.
+            // Store aliasing is independent of the fault-order edges below.
             let mem_dep = !matches!(
                 (ia.mem, ib.mem),
                 (MemKind::None, _) | (_, MemKind::None) | (MemKind::Load, MemKind::Load)
@@ -3274,8 +3293,39 @@ pub fn schedule_mfunc<'a>(
         || func.vflag_def.len() != n_ops
         || func.vflag_use.len() != n_ops
         || func.note_idx.len() != n_ops
+        // A raw PC-relative displacement can name an instruction inside
+        // another window. Pinning the source alone cannot pin its target.
+        || func.ops.iter().any(|op| matches!(op, MOp::RawWord { word, .. }
+            if super::edge_csel::raw_control_or_pc_relative(*word)))
     {
         return stats;
+    }
+
+    // mverify checks each range separately. If two blocks share a suffix,
+    // scheduling the longer block can move a definition across the shorter
+    // block's entry. Ordered ranges prove disjointness without scratch.
+    let mut end = 0;
+    for &block in &func.block_order {
+        let range = func.block_inst_range(block);
+        if range.is_empty() {
+            continue;
+        }
+        if range.start < end {
+            // Layout order can differ from storage order.
+            let mut occupied = vec_filled(n_ops.div_ceil(64), 0u64, alloc);
+            for &blk in &func.block_order {
+                for i in func.block_inst_range(blk) {
+                    let Some(word) = occupied.get_mut(i >> 6) else { return stats };
+                    let bit = 1u64 << (i & 63);
+                    if *word & bit != 0 {
+                        return stats;
+                    }
+                    *word |= bit;
+                }
+            }
+            break;
+        }
+        end = range.end;
     }
 
     // 0. Loop membership walks `block_preds` and liveness walks `block_succs`: build the CFG CSR

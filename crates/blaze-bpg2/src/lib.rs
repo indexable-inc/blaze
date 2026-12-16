@@ -54,8 +54,11 @@ const BPG2_VALUE_BYTES: usize = 58;
 const BPG2_TRAILER_BYTES: usize = 32;
 
 #[inline]
-fn to_u32(v: usize) -> u32 {
-    u32::try_from(v).unwrap_or(u32::MAX)
+fn record_len(branches: usize, values: usize) -> Option<usize> {
+    BPG2_HEADER_BYTES
+        .checked_add(branches.checked_mul(BPG2_BRANCH_BYTES)?)?
+        .checked_add(values.checked_mul(BPG2_VALUE_BYTES)?)?
+        .checked_add(BPG2_TRAILER_BYTES)
 }
 
 #[inline]
@@ -72,6 +75,9 @@ pub enum Bpg2Error {
     BadMagic,
     BadVersion(u32),
     LengthMismatch,
+    NonCanonicalBranch(usize),
+    NonCanonicalValue(usize),
+    Allocation(blaze_own::AllocFailure),
     BadDigest,
 }
 
@@ -82,6 +88,9 @@ impl fmt::Display for Bpg2Error {
             Bpg2Error::BadMagic => write!(f, "BPG2 profile record missing BPG2 magic"),
             Bpg2Error::BadVersion(v) => write!(f, "unsupported BPG2 profile record version {v}"),
             Bpg2Error::LengthMismatch => write!(f, "BPG2 profile record length does not match header counts"),
+            Bpg2Error::NonCanonicalBranch(row) => write!(f, "BPG2 branch key repeated or out of order at row {row}"),
+            Bpg2Error::NonCanonicalValue(row) => write!(f, "BPG2 value key repeated or out of order at row {row}"),
+            Bpg2Error::Allocation(cause) => write!(f, "BPG2 table allocation failed: {cause}"),
             Bpg2Error::BadDigest => write!(f, "BPG2 profile record BLAKE3 integrity check failed"),
         }
     }
@@ -279,11 +288,13 @@ impl<'a> Bpg2View<'a> {
         if block >= view.blocks() {
             return None;
         }
-        let term: usize = view.terminator(Block(to_u32(block)));
-        if view.op(term) != Op::Br {
+        let Ok(block) = u32::try_from(block) else { return None };
+        let term: usize = view.block(Block(block)).next_back()?;
+        if *view.ops.get(term)? != Op::Br.to_byte() {
             return None;
         }
-        self.branch_policy(body, to_u32(term))
+        let Ok(br_inst) = u32::try_from(term) else { return None };
+        self.branch_policy(body, br_inst)
     }
 
     /// Returns observed `(taken, not_taken)` counts for basic block `block`'s `Op::Br` terminator.
@@ -672,15 +683,14 @@ impl Bpg2Profile {
     /// Encodes this profile into a deterministic `BPG2` byte record sealed with a 32-byte
     /// domain-separated BLAKE3 integrity digest (Rule 25 & Rule 26).
     pub fn encode_bytes<'a>(&self, alloc: Alloc<'a>) -> blaze_own::Vec<u8, Alloc<'a>> {
-        let total: usize = BPG2_HEADER_BYTES
-            .saturating_add(self.branches.len().saturating_mul(BPG2_BRANCH_BYTES))
-            .saturating_add(self.values.len().saturating_mul(BPG2_VALUE_BYTES))
-            .saturating_add(BPG2_TRAILER_BYTES);
+        let n_br = u32::try_from(self.branches.len()).expect("BPG2 branch count exceeds u32");
+        let n_val = u32::try_from(self.values.len()).expect("BPG2 value count exceeds u32");
+        let total = record_len(self.branches.len(), self.values.len()).expect("BPG2 byte length overflow");
         let mut out: blaze_own::Vec<u8, Alloc<'a>> = blaze_own::Vec::with_capacity_in(total, alloc);
         out.extend_from_slice(&BPG2_MAGIC);
         out.extend_from_slice(&BPG2_VERSION.to_le_bytes());
-        out.extend_from_slice(&to_u32(self.branches.len()).to_le_bytes());
-        out.extend_from_slice(&to_u32(self.values.len()).to_le_bytes());
+        out.extend_from_slice(&n_br.to_le_bytes());
+        out.extend_from_slice(&n_val.to_le_bytes());
 
         for e in self.branches.iter() {
             out.extend_from_slice(&e.body);
@@ -705,7 +715,8 @@ impl Bpg2Profile {
     }
 
     /// Decodes and verifies a persisted `BPG2` profile record, checking magic, version,
-    /// exact byte length (overflow-checked), and BLAKE3 integrity digest before trusting bytes.
+    /// exact byte length (overflow-checked), BLAKE3 integrity digest and strictly increasing
+    /// branch and value keys.
     pub fn decode_bytes(bytes: &[u8], alloc: Alloc<'_>) -> Result<Self, Bpg2Error> {
         if bytes.len() < BPG2_HEADER_BYTES + BPG2_TRAILER_BYTES {
             return Err(Bpg2Error::TooShort);
@@ -723,13 +734,7 @@ impl Bpg2Profile {
         let n_val: usize = usize::try_from(read_u32_le(bytes, 12).ok_or(Bpg2Error::TooShort)?)
             .map_err(|_| Bpg2Error::LengthMismatch)?;
 
-        let br_bytes: usize = n_br.checked_mul(BPG2_BRANCH_BYTES).ok_or(Bpg2Error::LengthMismatch)?;
-        let val_bytes: usize = n_val.checked_mul(BPG2_VALUE_BYTES).ok_or(Bpg2Error::LengthMismatch)?;
-        let expected: usize = BPG2_HEADER_BYTES
-            .checked_add(br_bytes)
-            .and_then(|n| n.checked_add(val_bytes))
-            .and_then(|n| n.checked_add(BPG2_TRAILER_BYTES))
-            .ok_or(Bpg2Error::LengthMismatch)?;
+        let expected = record_len(n_br, n_val).ok_or(Bpg2Error::LengthMismatch)?;
         if bytes.len() != expected {
             return Err(Bpg2Error::LengthMismatch);
         }
@@ -746,12 +751,19 @@ impl Bpg2Profile {
 
         let mut profile: LinearGuard<Self, _> = Self::guarded(alloc);
         with alloc = alloc {
-            profile.branches.reserve(n_br);
-            profile.values.reserve(n_val);
+            // Packed rows can fit the input slice while their aligned tables
+            // exceed isize::MAX or the decoder's allocation budget.
+            profile.branches.try_reserve_exact(n_br).map_err(Bpg2Error::Allocation)?;
+            profile.values.try_reserve_exact(n_val).map_err(Bpg2Error::Allocation)?;
             let mut cur: usize = BPG2_HEADER_BYTES;
-            for _ in 0..n_br {
+            for row in 0..n_br {
                 let body: [u8; 32] = read_bytes32(bytes, cur).ok_or(Bpg2Error::LengthMismatch)?;
                 let br_inst: u32 = read_u32_le(bytes, cur + 32).ok_or(Bpg2Error::LengthMismatch)?;
+                if let Some(prev) = profile.branches.last() {
+                    if (prev.body, prev.br_inst) >= (body, br_inst) {
+                        return Err(Bpg2Error::NonCanonicalBranch(row));
+                    }
+                }
                 let taken: u64 = read_u64_le(bytes, cur + 36).ok_or(Bpg2Error::LengthMismatch)?;
                 let not_taken: u64 = read_u64_le(bytes, cur + 44).ok_or(Bpg2Error::LengthMismatch)?;
                 let mispredicts: u64 = read_u64_le(bytes, cur + 52).ok_or(Bpg2Error::LengthMismatch)?;
@@ -765,10 +777,15 @@ impl Bpg2Profile {
                 });
             }
 
-            for _ in 0..n_val {
+            for row in 0..n_val {
                 let body: [u8; 32] = read_bytes32(bytes, cur).ok_or(Bpg2Error::LengthMismatch)?;
                 let param_idx: u16 = read_u16_le(bytes, cur + 32).ok_or(Bpg2Error::LengthMismatch)?;
                 let hot_value: u64 = read_u64_le(bytes, cur + 34).ok_or(Bpg2Error::LengthMismatch)?;
+                if let Some(prev) = profile.values.last() {
+                    if (prev.body, prev.param_idx, prev.hot_value) >= (body, param_idx, hot_value) {
+                        return Err(Bpg2Error::NonCanonicalValue(row));
+                    }
+                }
                 let hits: u64 = read_u64_le(bytes, cur + 42).ok_or(Bpg2Error::LengthMismatch)?;
                 let total: u64 = read_u64_le(bytes, cur + 50).ok_or(Bpg2Error::LengthMismatch)?;
                 cur += BPG2_VALUE_BYTES;
@@ -781,7 +798,6 @@ impl Bpg2Profile {
                 });
             }
         }
-        profile.coalesce();
         Ok(LinearGuard::dismiss(profile))
     }
 }

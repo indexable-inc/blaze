@@ -207,6 +207,22 @@ pub fn optimize_mfunc<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> MOptStats {
     if func.ops.is_empty() || func.block_order.is_empty() || func.block_insts.is_empty() {
         return stats;
     }
+    // Even deleting a single instruction can invalidate an opaque displacement.
+    // Raw calls also lack the typed call's implicit register and flag effects.
+    if func.ops.iter().enumerate().any(|(i, op)| {
+        matches!(*op, MOp::RawWord { word, .. }
+            if super::edge_csel::raw_control_or_pc_relative(word)
+                || has_flag(func, i, MInstFlags::CALL))
+    }) {
+        return stats;
+    }
+
+    // Retargeting a branch or changing fallthrough leaves CSR lengths unchanged.
+    // Refresh direct edges before using them for liveness, CSE or pruning.
+    // Rebuilding alone cannot represent extra indirect or unwind edges.
+    if !has_indirect_or_unwind_cfg(func) {
+        func.rebuild_cfg(alloc);
+    }
 
     // Pass 0 (SSA only): Global entry-hoisted multi-instruction `MovImm` CSE & whole-function
     // dead 32-bit truncation `Mov { wide: false }` elision.
@@ -291,11 +307,12 @@ fn is_volatile_inst(func: &MFunc<'_>, idx: usize) -> bool {
     has_flag(func, idx, MInstFlags::VOLATILE) || has_volatile_note(func, idx)
 }
 
-/// True iff instruction `idx` must not be deleted or mutated (`PINNED`, `VOLATILE`, or noted).
+/// True iff instruction `idx` is pinned, volatile, a memory barrier, or noted.
 #[inline]
 pub(super) fn is_protected(func: &MFunc<'_>, idx: usize) -> bool {
     let fl = flags_at(func, idx);
-    fl.contains(MInstFlags::PINNED) || fl.contains(MInstFlags::VOLATILE) || note_at(func, idx) != NO_NOTE
+    fl.contains(MInstFlags::PINNED) || fl.contains(MInstFlags::VOLATILE)
+        || fl.contains(MInstFlags::MEM_BARRIER) || note_at(func, idx) != NO_NOTE
 }
 
 /// Replaces a non-protected instruction at `idx` with a clean removable `MOp::Nop`.
@@ -329,6 +346,8 @@ fn is_call_or_mem_barrier(func: &MFunc<'_>, idx: usize) -> bool {
         || matches!(
             op_at(func, idx),
             MOp::Bl | MOp::BExt | MOp::Blr { .. } | MOp::Brk { .. } | MOp::Udf
+                | MOp::Ldar { .. } | MOp::Stlr { .. } | MOp::Ldxr { .. }
+                | MOp::Stxr { .. } | MOp::LseRmw { .. } | MOp::LseCas { .. }
                 | MOp::RawWord { is_mem_barrier: true, .. }
         )
         || has_volatile_note(func, idx)
@@ -905,6 +924,54 @@ const fn cond_only_z(cond: MCond) -> bool {
     matches!(cond, MCond::Eq | MCond::Ne)
 }
 
+/// Virtual flag uses are block-local, but physical NZCV can pass through any
+/// number of blocks. Seed reads before the first write (including ADC/SBC)
+/// and propagate backwards through blocks with no intervening definition.
+fn nzcv_live_out<'a>(func: &mut MFunc<'_>, alloc: Alloc<'a>) -> Vec<bool, Alloc<'a>> {
+    let mut pending = Vec::new_in(alloc);
+    for &blk in func.block_order.iter() {
+        for i in func.block_inst_range(blk) {
+            let op = op_at(func, i);
+            if op.reads_flags() {
+                pending.push(blk);
+                break;
+            }
+            if op.writes_flags() {
+                break;
+            }
+        }
+    }
+    let n = func.block_insts.len();
+    if pending.is_empty() {
+        return Vec::new_in(alloc);
+    }
+    if has_indirect_or_unwind_cfg(func) {
+        return vec_filled(n, true, alloc);
+    }
+    if func.block_preds_off.len() != n + 1 {
+        func.rebuild_cfg(alloc);
+    }
+    let mut live = vec_filled(n, false, alloc);
+    while let Some(blk) = pending.pop() {
+        for &pred in func.block_preds(blk) {
+            let p = to_idx(pred.0);
+            if at(&live, p, true) {
+                continue;
+            }
+            set(&mut live, p, true);
+            // A tail call after a conditional exit only clobbers the untaken path.
+            let killed = func.block_inst_range(pred)
+                .map(|i| op_at(func, i))
+                .take_while(|op| !op.is_conditional_branch())
+                .any(|op| op.writes_flags());
+            if !killed {
+                pending.push(pred);
+            }
+        }
+    }
+    live
+}
+
 /// Checks whether every consumer of the NZCV flags written at `flag_writer_idx` in
 /// `(flag_writer_idx + 1)..block_end` satisfies `cond_ok`, with at least one in-block consumer.
 fn flags_consumers_satisfy(
@@ -1432,6 +1499,8 @@ impl<'a> ZeroUpper32<'a> {
 /// ALU fusion (works identically on both SSA `VReg`s and post-RA `PReg`s).
 fn mopt_peepholes_and_cse<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>, stats: &mut MOptStats) {
     let mut vreg_uses = compute_vreg_counts(func, alloc, VRegRole::Use);
+    let vreg_defs = compute_vreg_counts(func, alloc, VRegRole::Def);
+    let flags_out = nzcv_live_out(func, alloc);
     let mut zero_hi = ZeroUpper32::new(func, alloc);
     let mut live_after: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
     let live_out_gprs = if !func.is_ssa {
@@ -1447,21 +1516,14 @@ fn mopt_peepholes_and_cse<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>, stats: &mu
             .as_ref()
             .and_then(|v| v.get(to_idx(blk.0)).copied());
 
-        // 1a. Dead self-`Mov` removal (64-bit `Mov`, `MovSp`, `FpAlu::Mov`, `VecAlu::Mov`) +
+        // 1a. Full-width self-move removal (scalar FMOV clears upper SIMD lanes) +
         //     known-zero-upper-32 tracking & redundant `mov wR, wR` elimination (pre- & post-RA).
         for i in start..end {
             if is_protected(func, i) {
                 continue;
             }
             let op_i = op_at(func, i);
-            if matches!(
-                op_i,
-                MOp::Mov { dst, src, wide: true }
-                    | MOp::MovSp { dst, src }
-                    | MOp::FpAlu { op: FpAluOp::Mov, dst, rn: src, .. }
-                    | MOp::VecAlu { op: VecAluOp::Mov, dst, rn: src, .. }
-                    if dst == src
-            ) {
+            if super::mra::is_redundant_self_move(op_i) {
                 dec_op_vreg_uses(&op_i, &func.copy_pairs, &mut vreg_uses);
                 mark_deleted(func, i);
                 stats.movs_eliminated = stats.movs_eliminated.saturating_add(1);
@@ -1486,31 +1548,37 @@ fn mopt_peepholes_and_cse<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>, stats: &mu
         // 1c-2. SSA `cset` (`Csinc(Xzr, Xzr)`) + `AddReg` -> `Csinc(other, other)` (`cinc`).
         peephole_fuse_cset_add(func, start, end, &mut vreg_uses, stats);
 
-        // 1d. `SubImm #1` + `Csinc` (CINC) commutation + `CmpImm #0` deletion (Z-only).
-        peephole_commute_sub1_csinc(func, start, end, &mut vreg_uses, stats);
+        // Local consumer checks can only justify changing NZCV if it cannot escape.
+        let flags_local = !at(&flags_out, to_idx(blk.0), false);
+        peephole_commute_sub1_csinc(func, start, end, flags_local, &mut vreg_uses, stats);
 
         // 1e. `SubImm` + `CmpImm` fusion (ONLY when `dst != rn`!).
         peephole_sink_sub_into_cmp(func, start, end, &mut vreg_uses, stats);
 
         // 1f. Flag fusion (`AddImm`/`SubImm`/`AddReg`/`SubReg` + `CmpImm(rn, 0)`, N/Z-only).
-        peephole_fuse_addsub_cmp_zero(func, start, end, &mut vreg_uses, stats);
+        if flags_local {
+            peephole_fuse_addsub_cmp_zero(func, start, end, &mut vreg_uses, stats);
+        }
 
         // 1g. `Ubfm` LSR + `Ubfm` UBFX fusion (`sh + lsb + w <= width`).
         peephole_fuse_lsr_ubfx(func, start, end, &mut vreg_uses, stats);
 
         // 1h. Single-use `Ubfm`/`Sbfm` shift-into-ALU/`Mvn` fusion (`AddReg`/`SubReg`/`LogicalReg`/`Mvn`),
         //     including zero-upper-32 narrow `LSR` into 64-bit ALU.
-        peephole_fuse_shift_into_alu(func, start, end, &zero_hi, live_out_mask, &mut vreg_uses, stats);
+        peephole_fuse_shift_into_alu(
+            func, start, end, &zero_hi, &vreg_defs, live_out_mask, &mut vreg_uses, stats,
+        );
 
         // 1h-2. Single-use `uxtb`/`uxth`/`uxtw` (`Ubfm` or `And #0xff/#0xffff`) + 64-bit `AddReg`/`SubReg`
         //       -> `AddExt`/`SubExt` (`add/sub xD, xN, wM, uxtb/uxth/uxtw`).
         peephole_fuse_uxt_into_addsub(func, start, end, live_out_mask, &mut vreg_uses, stats);
 
         // 1i. SSA `neg` (optional shift) + `AddReg` -> `SubReg` fusion.
-        peephole_fuse_neg_add(func, start, end, &mut vreg_uses, stats);
-
-        // 1j. `CmpImm(rn, 0) + BCond(Eq|Ls|Ne|Hi)` -> `Cbz`/`Cbnz` (frees `NZCV`, unlocks Pass 5).
-        peephole_fuse_cmp_zero_branch(func, start, end, &mut vreg_uses, stats);
+        peephole_fuse_neg_add(func, start, end, flags_local, &mut vreg_uses, stats);
+        if flags_local {
+            // 1j. CMP + B.cond -> CBZ/CBNZ removes the flag definition.
+            peephole_fuse_cmp_zero_branch(func, start, end, &mut vreg_uses, stats);
+        }
 
         // 1k. `MovImm(0|1) + Csel` -> `Csel(..., Xzr)` / `Csinc(..., Xzr)`.
         peephole_fold_const_csel(func, start, end, live_out_mask, &mut vreg_uses, stats);
@@ -1874,7 +1942,9 @@ fn peephole_local_copy_prop(
         } else {
             continue;
         };
-        if dst == src || !is_trackable_reg(dst) {
+        // SP writes establish the active stack extent even when every explicit
+        // address could be rewritten. SP-based accesses also check alignment.
+        if dst == src || !is_trackable_reg(dst) || dst == MReg::SP || src == MReg::SP {
             continue;
         }
 
@@ -1951,6 +2021,7 @@ fn peephole_commute_sub1_csinc(
     func: &mut MFunc<'_>,
     start: usize,
     end: usize,
+    flags_local: bool,
     vreg_uses: &mut [u32],
     stats: &mut MOptStats,
 ) {
@@ -1992,7 +2063,11 @@ fn peephole_commute_sub1_csinc(
         }
 
         // 2. Commuting across an opaque word or parallel copy is forbidden here.
-        let cmp_to_delete = find_zero_cmp(func, j, end, cinc_rd, wide, ZeroCmpUse::Commute);
+        let cmp_to_delete = if flags_local {
+            find_zero_cmp(func, j, end, cinc_rd, wide, ZeroCmpUse::Commute)
+        } else {
+            None
+        };
 
         // Only commute when we either eliminate `CmpImm #0` or `cinc_rd == rd`.
         if cmp_to_delete.is_none() && cinc_rd != rd {
@@ -2417,6 +2492,7 @@ fn peephole_fuse_shift_into_alu(
     start: usize,
     end: usize,
     zero_hi: &ZeroUpper32<'_>,
+    vreg_defs: &[u32],
     live_out_mask: Option<u32>,
     vreg_uses: &mut [u32],
     stats: &mut MOptStats,
@@ -2448,7 +2524,10 @@ fn peephole_fuse_shift_into_alu(
         };
         // A narrow logical right shift of a zero-extended virtual register has the same
         // result at either width. MVN still requires an exact width match.
-        let can_widen = func.is_ssa && !wide && rn.is_virtual()
+        // The tracker holds block-end facts. A later tied write (e.g. BFXIL)
+        // can clear the high half of a multiply defined virtual register.
+        let can_widen = !wide
+            && matches!(rn, MReg::V(v) if single_def_gpr(func, vreg_defs, to_idx(v.0)))
             && matches!(shift, Some(MShift::Lsr(_))) && zero_hi.is_zero_hi(rn);
         let input = AluInput::Shift { shift, wide, can_widen };
         fuse_alu_input(func, i, end, input, dst, rn, live_out_mask, vreg_uses, stats);
@@ -2506,6 +2585,7 @@ fn peephole_fuse_neg_add(
     func: &mut MFunc<'_>,
     start: usize,
     end: usize,
+    flags_local: bool,
     vreg_uses: &mut [u32],
     stats: &mut MOptStats,
 ) {
@@ -2535,8 +2615,10 @@ fn peephole_fuse_neg_add(
                 (w == wide).then_some((dst, other, sets_flags))
             },
             |j, op| stops_fusion(func, j, op, tmp, y),
-        ) && (!sets_flags || flags_consumers_satisfy(func, j, end, cond_only_nz))
-        {
+        ) {
+            if sets_flags && (!flags_local || !flags_consumers_satisfy(func, j, end, cond_only_nz)) {
+                continue;
+            }
             let fused = MOp::SubReg { dst, rn: other, rm: y, shift, wide, sets_flags };
             apply_fusion(func, i, j, fused, vreg_uses, stats);
         }
@@ -3364,7 +3446,9 @@ impl LoadSlot {
     }
 
     fn can_elide(self, dst: MReg) -> bool {
-        self.val == dst && !self.needs_zext()
+        // A store observes only the low element. Reloading it clears all higher bits.
+        self.val == dst && (!self.from_store || matches!(self.size, MemSize::X64 | MemSize::Q128)
+            || self.stores_zero())
     }
 
     fn forwarding_rank(self, load: Self) -> u8 {
@@ -3501,18 +3585,22 @@ fn mopt_redundant_loads(func: &mut MFunc<'_>, stats: &mut MOptStats) {
 
         for i in start..end {
             let op = op_at(func, i);
-            if matches!(op, MOp::Nop) {
+            // Single-thread fences lower to a barrier-marked Nop. Pinned stack
+            // arguments and relocated GOT accesses still have placeholder offsets.
+            if is_call_or_mem_barrier(func, i)
+                || (is_protected(func, i)
+                    && matches!(op, MOp::Ldr { .. } | MOp::Str { .. } | MOp::Ldp { .. } | MOp::Stp { .. }))
+            {
+                invalidate_all_slots(&mut table);
                 continue;
             }
-            let volatile = is_volatile_inst(func, i);
-            if volatile || is_call_or_mem_barrier(func, i) {
-                invalidate_all_slots(&mut table);
+            if matches!(op, MOp::Nop) {
                 continue;
             }
 
             if let MOp::Ldr { dst, addr: AddrMode::BaseOff { base, off }, size, signed } = op {
                 let load = LoadSlot::load(base, off, size, dst, signed);
-                if !is_protected(func, i) {
+                if !has_flag(func, i, MInstFlags::MAY_TRAP) {
                     // Keep the first equal-ranked hit, preferring deletion over a move.
                     let mut best = LoadSlot::EMPTY;
                     let mut best_rank = 0;
@@ -3713,7 +3801,7 @@ fn mopt_fuse_post_index(func: &mut MFunc<'_>, stats: &mut MOptStats) {
 
             let scan_end = end.min(i.saturating_add(POST_IDX_WINDOW));
             for j in (i + 1)..scan_end {
-                if note_at(func, j) != NO_NOTE {
+                if note_at(func, j) != NO_NOTE || is_call_or_mem_barrier(func, j) {
                     break;
                 }
                 let op_j = op_at(func, j);
@@ -3749,7 +3837,6 @@ fn mopt_fuse_post_index(func: &mut MFunc<'_>, stats: &mut MOptStats) {
                 // the base pointer update up into `i`.
                 if inst_touches_reg(func, j, base)
                     || is_control_or_call(&op_j)
-                    || is_call_or_mem_barrier(func, j)
                     || has_flag(func, j, MInstFlags::MAY_TRAP)
                     || matches!(op_j, MOp::RawWord { .. } | MOp::ParallelCopy { .. })
                 {
@@ -5140,6 +5227,7 @@ fn mopt_fuse_addsub_cbz_post_ra(
         }
     }
 
+    let flags_out = nzcv_live_out(func, alloc);
     let mut suffix: Vec<(bool, bool), Alloc<'_>> = Vec::new_in(alloc);
     let n_order = func.block_order.len();
     for bi in 0..n_order {
@@ -5147,7 +5235,7 @@ fn mopt_fuse_addsub_cbz_post_ra(
             continue;
         };
         let (start, end) = block_range(func, blk);
-        if end.saturating_sub(start) < 2 {
+        if end.saturating_sub(start) < 2 || at(&flags_out, to_idx(blk.0), false) {
             continue;
         }
 
@@ -5283,9 +5371,7 @@ fn compact_nops<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) {
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::Alloc;
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    use blaze_own::Vec;
+    use blaze_own::{Alloc, Vec};
     use blaze_tier::Os;
 
     use super::{MOptStats, mov_imm_inst_cost, optimize_mfunc};
@@ -11725,12 +11811,12 @@ mod tests {
         for wide in [true, false] {
             let chain_len = 20usize;
             let mut s = new_ssa();
-            let mut vs = std::vec::Vec::with_capacity(chain_len + 1);
+            let mut vs = Vec::with_capacity_in(chain_len + 1, alloc);
             for _ in 0..=chain_len {
                 vs.push(s.alloc_vreg(if wide { VRegClass::Gpr64 } else { VRegClass::Gpr32 }));
             }
             let b_entry = s.new_block(false);
-            let mut links = std::vec::Vec::with_capacity(chain_len);
+            let mut links = Vec::with_capacity_in(chain_len, alloc);
             for _ in 0..chain_len {
                 links.push(s.new_block(false));
             }
