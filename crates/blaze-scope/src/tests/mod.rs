@@ -233,6 +233,7 @@ pub(crate) fn path(text: &'static str) -> Path<N> {
 /// The records of a few crates, written by the tests.
 pub(crate) struct World {
     pub(crate) modules: BTreeMap<ItemKey, ModuleInfo<N>>,
+    blocks: BTreeSet<ItemKey>,
     /// The module text of each module, and the expansion of each call.
     pub(crate) decls: BTreeMap<ItemKey, Guarded<'static, DeclsBuilder<N>>>,
     pub(crate) roots: BTreeMap<CrateItemKey, Guarded<'static, CrateRootBuilder<N>>>,
@@ -259,6 +260,7 @@ impl World {
     pub(crate) fn new() -> World {
         World {
             modules: BTreeMap::new(),
+            blocks: BTreeSet::new(),
             decls: BTreeMap::new(),
             roots: BTreeMap::new(),
             owner: BTreeMap::new(),
@@ -341,6 +343,12 @@ impl World {
     /// `mod name;` written at `at` (a module, or a call whose expansion it is in).
     pub(crate) fn module(&mut self, at: ItemKey, name: N, vis: V) -> ItemKey {
         self.module_with(at, name, vis, false, false)
+    }
+
+    pub(crate) fn block(&mut self, at: ItemKey, name: N) -> ItemKey {
+        let module = self.module(at, name, V::Priv);
+        self.blocks.insert(module);
+        module
     }
 
     pub(crate) fn module_with(
@@ -454,6 +462,11 @@ impl World {
 
 impl ScopeFacts for World {
     type Name = N;
+
+    fn module_with_origin(&self, module: ItemKey) -> Result<(ModuleInfo<N>, crate::blocks::ModuleOrigin), SurfaceError> {
+        let origin = if self.blocks.contains(&module) { crate::blocks::ModuleOrigin::AnonBlock } else { crate::blocks::ModuleOrigin::Named };
+        Ok((ScopeFacts::module(self, module)?, origin))
+    }
 
     fn module(&self, module: ItemKey) -> Result<ModuleInfo<N>, SurfaceError> {
         self.modules.get(&module).copied().ok_or(SurfaceError::NoRecord { fact: "ModuleDecls", item: module })

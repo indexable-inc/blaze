@@ -118,7 +118,8 @@ const MAGIC: [u8; 4] = *b"BZIT";
 /// 23: `#[blaze::provide]` traits are indexed in `langs` as `"blaze_provide"`.
 /// 24: complete code identity inventory between the header and the files.
 /// 25: regenerate v24 records that omitted the inventory for held bodies.
-pub const VERSION: u32 = 25;
+/// 26: module rows carry block origin. WASM_IMPORT and export flags use parsed attributes.
+pub const VERSION: u32 = 26;
 const KEY_TAIL: usize = 24;
 const ALIGN: usize = 16;
 const HEADER: usize = 256;
@@ -186,9 +187,9 @@ const CTOR_OR_WRITTEN_BY: u8 = 1 << 2;
 const FOREIGN: u8 = 1 << 3;
 /// Item only: defined inside a `#![blaze::sans_io]` crate, module file, or inline `mod` block.
 const SANS_IO: u8 = 1 << 4;
-/// Item only: function outside an `extern` block whose signature head mentions `no_mangle`.
+/// Item only: function outside an `extern` block with an active `no_mangle` attribute.
 const EXPORT_NO_MANGLE: u8 = 1 << 5;
-/// Item only: function outside an `extern` block whose signature head mentions `export_name`.
+/// Item only: function outside an `extern` block with an active `export_name` attribute.
 const EXPORT_NAME: u8 = 1 << 6;
 /// Item only: foreign item declared inside an `extern` block with `#[link(wasm_import_module = ...)]`.
 const WASM_IMPORT: u8 = 1 << 7;
@@ -210,6 +211,7 @@ const MADE: u32 = 1 << 1;
 const HAS_PATH: u32 = 1 << 2;
 /// Module is inside a `#![blaze::sans_io]` crate, module file, or enclosing inline `mod` block.
 const MOD_SANS_IO: u32 = 1 << 3;
+const MOD_ANON_BLOCK: u32 = 1 << 4;
 
 // Macro flags and body kinds.
 const EXPORT: u8 = 1;
@@ -848,38 +850,79 @@ fn span_in(base: &str, part: &str) -> Option<(u32, u32)> {
     Some((u32::try_from(start).ok()?, u32::try_from(part.len()).ok()?))
 }
 
-/// The ABI of the `extern` block that directly encloses `entry` in `outline` (the outline of
-/// `text`, a file's or a macro call's expansion's): the block's string unquoted as written,
-/// `"C"` for a bare `extern` (the Reference, [items.extern.abi.default]); `None` when `entry`'s
-/// direct parent in `outline` is no `extern` block (or it has none).
-///
-/// The outline's ABI range is the block's `Abi` node, `extern "abi"` (blaze-zir
-/// walk/rows.rs `(EXTERN_BLOCK, ABI)`), relative to the block's start (rule 71). A range outside
-/// the text is [`ItemsRecordError::Range`]; a written ABI that is not one quoted string (a raw
-/// string, an escape) is [`ItemsRecordError::ForeignAbi`], never read as "C" (rule 3).
-/// Whether the `extern` block `block` in `outline` of `text` carries a non-doc attribute naming
-/// `wasm_import_module` (e.g. `#[link(wasm_import_module = "blaze_seed")]`).
-pub fn extern_block_wasm_import(text: &str, outline: &blaze_zir::file_items::Outline<'_>, block: &blaze_surface::Item) -> bool {
-    outline.attrs(block).iter().any(|attr| {
+/// Classify linkage at attribute boundaries. Only the direct children of a `link` list
+/// can name a Wasm module. The value must be a complete unsuffixed string literal.
+fn linkage_flags(
+    text: &str,
+    outline: &blaze_zir::file_items::Outline<'_>,
+    item: &blaze_surface::Item,
+    configured: Option<(&crate::task::Cfg<'_, '_>, Alloc<'_>)>,
+) -> Option<u8> {
+    use crate::task::{SplitTop, args, head, prelude_attr, skip_attr_trivia, strip_attr, unraw};
+    let mut flags = 0;
+    let mut pending = configured.map(|(cfg, alloc)| (cfg, GuardedVec::new_in(alloc)));
+    for attr in outline.attrs(item) {
         if attr.kind == blaze_surface::AttrKind::Doc {
-            return false;
+            continue;
         }
-        let start = usize::try_from(block.range.start.saturating_add(attr.range.start)).unwrap_or(usize::MAX);
-        let end = usize::try_from(block.range.start.saturating_add(attr.range.end)).unwrap_or(usize::MAX);
-        text.get(start..end).is_some_and(|written| written.contains("wasm_import_module"))
-    })
+        let mut next = Some(strip_attr(attr.range.get(item.range.get(text)?)?));
+        while let Some(meta) = next {
+            let meta = unraw(skip_attr_trivia(meta));
+            let path = head(meta);
+            let tail = skip_attr_trivia(&meta[path.len()..]);
+            match prelude_attr(path) {
+                "cfg_attr" if tail.starts_with('(') => {
+                    if let Some((cfg, stack)) = pending.as_mut() {
+                        let mut parts = SplitTop::new(args(meta));
+                        if parts.next().and_then(|pred| cfg.eval(pred)) == Some(true) {
+                            stack.extend(parts);
+                        }
+                    }
+                }
+                "unsafe" if tail.starts_with('(') => {
+                    next = Some(args(meta));
+                    continue;
+                }
+                "link" if tail.starts_with('(') => {
+                    if SplitTop::new(args(meta)).any(|entry| {
+                        unraw(skip_attr_trivia(entry)).strip_prefix("wasm_import_module")
+                            .is_some_and(|rest| blaze_expand::decode_name_value_str(rest, |_| {}))
+                    }) {
+                        flags |= WASM_IMPORT;
+                    }
+                }
+                "no_mangle" if tail.is_empty() => flags |= EXPORT_NO_MANGLE,
+                "export_name" if tail.starts_with('=') => flags |= EXPORT_NAME,
+                _ => {}
+            }
+            next = pending.as_mut().and_then(|(_, stack)| stack.pop());
+        }
+    }
+    Some(flags)
+}
+
+/// Whether this block directly carries `#[link(wasm_import_module = "...")]`.
+/// Record construction also evaluates `cfg_attr` under the crate's configuration.
+pub fn extern_block_wasm_import(text: &str, outline: &blaze_zir::file_items::Outline<'_>, block: &blaze_surface::Item) -> bool {
+    linkage_flags(text, outline, block, None).is_some_and(|flags| flags & WASM_IMPORT != 0)
 }
 
 type ForeignBlock<'a> = (&'a str, bool);
 type ForeignBlocks<'t, 'b> = HashMap<(At, ItemIndex), ForeignBlock<'t>, Alloc<'b>>;
 
-fn read_foreign_block<'t>(text: &'t str, outline: &blaze_zir::file_items::Outline<'_>, block: &blaze_surface::Item, abi: Option<blaze_surface::Range>, item: ItemKey, krate: CrateItemKey) -> Result<ForeignBlock<'t>, ItemsRecordError> {
-    let wasm_import = extern_block_wasm_import(text, outline, block);
+/// The block's ABI node is relative to its start. An omitted ABI defaults to C,
+/// while a malformed or unsupported spelling yields a typed error.
+fn read_foreign_block<'t>(text: &'t str, outline: &blaze_zir::file_items::Outline<'_>, block: &blaze_surface::Item, abi: Option<blaze_surface::Range>, item: ItemKey, names: &CrateNames<'_>) -> Result<ForeignBlock<'t>, ItemsRecordError> {
+    let krate = names.key;
+    let flags = linkage_flags(text, outline, block, Some((&names.cfg, *names.decls.allocator())))
+        .ok_or(ItemsRecordError::Range { krate, start: block.range.start, len: block.range.end.saturating_sub(block.range.start) })?;
+    let wasm_import = flags & WASM_IMPORT != 0;
     let Some(r) = abi else { return Ok(("C", wasm_import)) };
-    let (start, end) = (block.range.start.saturating_add(r.start), block.range.start.saturating_add(r.end));
-    let written = text.get(start as usize..end as usize).ok_or(ItemsRecordError::Range { krate, start, len: end.saturating_sub(start) })?;
-    let written = written.trim();
-    let written = written.strip_prefix("extern").map_or(written, str::trim_start);
+    let written = block.range.get(text).and_then(|block| r.get(block)).ok_or(ItemsRecordError::Range {
+        krate, start: block.range.start.saturating_add(r.start), len: r.end.saturating_sub(r.start),
+    })?;
+    let written = crate::task::skip_attr_trivia(written.trim_end());
+    let written = written.strip_prefix("extern").map_or(written, crate::task::skip_attr_trivia);
     if written.is_empty() {
         return Ok(("C", wasm_import));
     }
@@ -915,7 +958,7 @@ fn foreign_block_with<'t>(
             if let Some(&found) = cache.as_ref().and_then(|entries| entries.get(&(at, parent))) {
                 return Ok(Some(found));
             }
-            let found = read_foreign_block(whole, outline, block, abi, item, names.key)?;
+            let found = read_foreign_block(whole, outline, block, abi, item, names)?;
             if let Some(cache) = cache {
                 cache.insert((at, parent), found);
             }
@@ -933,7 +976,7 @@ fn foreign_block_with<'t>(
         at = parent_at;
         idx = place.item;
     }
-    Ok(None)
+    Err(ItemsRecordError::NoOutline { item })
 }
 
 /// The ABI of the `extern` block that declares `item` (at `at`, outline entry `idx`) in `names`:
@@ -966,25 +1009,17 @@ fn body_holds_items(detail: ItemDetail) -> bool {
 
 /// Whether an attribute's path, as written, is `blaze::sans_io` (spaces around `::` allowed).
 fn is_sans_io_attr(path: &str) -> bool {
-    path.trim_start()
+    skip_ws_and_comments(path)
         .strip_prefix("blaze")
-        .and_then(|rest| rest.trim_start().strip_prefix("::"))
-        .is_some_and(|rest| rest.trim() == "sans_io")
+        .and_then(|rest| skip_ws_and_comments(rest).strip_prefix("::"))
+        .and_then(blaze_expand::meta_list_ident) == Some("sans_io")
 }
 
 /// Skips leading whitespace, `//` line comments, and nested `/* ... */` block comments.
-fn skip_ws_and_comments(mut s: &str) -> &str {
-    loop {
-        let trimmed = s.trim_start();
-        sans_io::record_scan(s.len() - trimmed.len());
-        if trimmed.starts_with("//") || trimmed.starts_with("/*") {
-            let end = crate::task::skip_attr_token_or_comment(trimmed.as_bytes(), 0).unwrap_or(trimmed.len());
-            sans_io::record_scan(end);
-            s = &trimmed[end..];
-        } else {
-            return trimmed;
-        }
-    }
+fn skip_ws_and_comments(s: &str) -> &str {
+    let rest = crate::task::skip_attr_trivia(s);
+    sans_io::record_scan(s.len() - rest.len());
+    rest
 }
 
 /// Scans past a balanced `[` ... `]` attribute body (starting just after `[`), returning
@@ -1485,15 +1520,6 @@ impl ItemWork<'_> {
                 }
             }
         }
-        if self.detail.kind() == ItemKind::Function && self.foreign.is_none() {
-            let head = crate::names_cells::module_head(self.it.text);
-            if head.contains("no_mangle") {
-                self.flags |= EXPORT_NO_MANGLE;
-            }
-            if head.contains("export_name") {
-                self.flags |= EXPORT_NAME;
-            }
-        }
         self.lifetimes = Some(lifetimes_field(self.it.key, self.detail, self.it.text, edition));
     }
 }
@@ -1733,8 +1759,11 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
         if walked.is_some() || made.is_some() {
             flags |= LISTED;
         }
-        if walked.is_none() && made.is_some() {
+        if let (None, Some(module)) = (walked, made) {
             flags |= MADE;
+            if module.origin.is_block() {
+                flags |= MOD_ANON_BLOCK;
+            }
         }
         if module_sans_io.contains(ordinal) {
             flags |= MOD_SANS_IO;
@@ -1869,6 +1898,11 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
                 } else {
                     None
                 };
+                if entry.detail.kind() == ItemKind::Function && foreign.is_none() {
+                    let linkage = linkage_flags(whole, outline, entry, Some((&names.cfg, alloc)))
+                        .ok_or(ItemsRecordError::Range { krate: names.key, start: entry.range.start, len: entry.range.end.saturating_sub(entry.range.start) })?;
+                    flags |= linkage & (EXPORT_NO_MANGLE | EXPORT_NAME);
+                }
                 work.0.push(ItemWork {
                     it,
                     at: *at,
@@ -2190,7 +2224,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     for (i, s) in sections.iter_mut().enumerate() {
         pad(s);
         offsets[i] = at;
-        at += s.len();
+        at = at.checked_add(s.len()).ok_or(ItemsRecordError::TooBig { what: "items offsets" })?;
     }
     offsets[TABLES] = at;
     let root_is_marked = root_may_write_incoherent(names);
@@ -2688,9 +2722,9 @@ pub struct ItemIdentity<'a> {
     /// Whether this item sits inside a `#![blaze::sans_io]` crate, module file, or inline `mod`
     /// block (computed once during solve, covered by `NameCell::Item`, zero whole-crate reads).
     pub sans_io: bool,
-    /// Whether this item is a non-extern function whose signature head mentions `no_mangle`.
+    /// Whether this item is a non-extern function with an active `no_mangle` attribute.
     pub export_no_mangle: bool,
-    /// Whether this item is a non-extern function whose signature head mentions `export_name`.
+    /// Whether this item is a non-extern function with an active `export_name` attribute.
     pub export_name: bool,
     /// Whether this item is declared inside an `extern` block carrying `#[link(wasm_import_module = ...)]`.
     pub wasm_import: bool,
@@ -2770,9 +2804,10 @@ pub struct ImplRow<'a> {
 ///
 /// Row, 48 bytes, sorted by key: key 32; parent u32 (a module row; `u32::MAX`: none); path
 /// at/len u32 (`krate::a::b`: question 20); flags u32 (listed: one `Names::modules` gives, the
-/// rest being keys other rows name as a home; written by a macro; has a path).
+/// rest being keys other rows name as a home; made; has a path; sans-IO; anonymous block).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ModuleRow<'a> {
+    pub origin: crate::blocks::ModuleOrigin,
     pub key: ItemKey,
     pub parent: Option<ItemKey>,
     pub path: Option<&'a str>,
@@ -3072,6 +3107,7 @@ enum StringsMode<'a> {
 /// proof is O(1) and performs zero re-validation across stretches and jobs.
 #[derive(Clone, Copy, Debug)]
 pub struct VerifiedItems<'a> {
+    values: Option<values::ValueTable>,
     bytes: &'a [u8],
     key: CrateItemKey,
     root_module: ItemKey,
@@ -3122,17 +3158,54 @@ impl<'a> VerifiedItems<'a> {
             _ => Err(ItemsRecordError::Short { what, at }),
         };
         for i in 0..TABLES {
+            if offsets[i] < HEADER || !offsets[i].is_multiple_of(ALIGN) || offsets[i] > offsets[i + 1] {
+                return Err(ItemsRecordError::Short { what: WHAT[i], at: offsets[i] });
+            }
             if WIDTHS[i] > 0 {
-                within(WHAT[i], offsets[i], counts[i].checked_mul(WIDTHS[i]))?;
+                let size = counts[i].checked_mul(WIDTHS[i]).and_then(|n| n.checked_next_multiple_of(ALIGN));
+                if size != Some(offsets[i + 1] - offsets[i]) {
+                    return Err(ItemsRecordError::Short { what: WHAT[i], at: offsets[i] });
+                }
             }
         }
-        let item_cols = ItemsCols::open(bytes, offsets[T_ITEMS], counts[T_ITEMS], counts[T_FILES])?;
-        let member_cols = MembersCols::open(bytes, offsets[T_MEMBERS], counts[T_MEMBERS])?;
-        let impl_cols = ImplsCols::open(bytes, offsets[T_IMPLS], counts[T_IMPLS])?;
-        let buckets = buckets::BucketsCols::open(bytes, f(buckets::F_BUCKETS_AT), f(buckets::F_BUCKETS_COUNT))?;
-        let variants = variants::VariantsCols::open(bytes, f(variants::F_VARIANTS_AT), f(variants::F_VARIANTS_COUNT))?;
         let strings_at = offsets[TABLES];
         within("strings", strings_at, Some(strings_len))?;
+        let item_cols = ItemsCols::open(&bytes[..offsets[T_ITEMS + 1]], offsets[T_ITEMS], counts[T_ITEMS], counts[T_FILES])?;
+        let member_cols = MembersCols::open(&bytes[..offsets[T_MEMBERS + 1]], offsets[T_MEMBERS], counts[T_MEMBERS])?;
+        let impl_cols = ImplsCols::open(&bytes[..offsets[T_IMPLS + 1]], offsets[T_IMPLS], counts[T_IMPLS])?;
+        let owners_at = f(owners::F_OWNED_AT);
+        let grain_at = f(grain::F_GRAIN_AT);
+        let strings_end = (strings_at + strings_len).checked_next_multiple_of(ALIGN)
+            .ok_or(ItemsRecordError::TooBig { what: "items strings" })?;
+        if grain_at == 0 {
+            if owners_at != strings_end {
+                return Err(ItemsRecordError::Short { what: "items strings", at: strings_at });
+            }
+        } else {
+            let rows_end = counts[T_ITEMS].checked_mul(grain::GRAIN_ROW)
+                .and_then(|len| grain_at.checked_add(len)).and_then(|end| end.checked_next_multiple_of(ALIGN));
+            if grain_at != strings_end || rows_end.and_then(|end| owners_at.checked_sub(end))
+                .is_none_or(|len| !len.is_multiple_of(32) || len / 32 > counts[T_ITEMS])
+            {
+                return Err(ItemsRecordError::Short { what: "item grain section", at: grain_at });
+            }
+        }
+        let variants_at = f(variants::F_VARIANTS_AT);
+        let buckets_at = f(buckets::F_BUCKETS_AT);
+        let unfiled_at = f(buckets::F_UNFILED_AT);
+        let owned_len = f(owners::F_OWNED_COUNT).checked_mul(owners::OWNED_ROW);
+        if owned_len.and_then(|len| owners_at.checked_add(len)).and_then(|end| end.checked_next_multiple_of(ALIGN)) != Some(variants_at)
+            || variants_at > buckets_at || buckets_at > unfiled_at
+            || !buckets_at.is_multiple_of(ALIGN) || !unfiled_at.is_multiple_of(ALIGN)
+        {
+            return Err(ItemsRecordError::Short { what: "items tail offsets", at: owners_at });
+        }
+        let unfiled_end = f(buckets::F_UNFILED_COUNT).checked_mul(buckets::UNFILED_ROW)
+            .and_then(|len| unfiled_at.checked_add(len)).filter(|&end| end <= bytes.len())
+            .ok_or(ItemsRecordError::Short { what: "the unfiled list", at: unfiled_at })?;
+        let values = values::ValueTable::open(bytes, unfiled_end)?;
+        let buckets = buckets::BucketsCols::open(&bytes[..unfiled_at], buckets_at, f(buckets::F_BUCKETS_COUNT))?;
+        let variants = variants::VariantsCols::open(&bytes[..buckets_at], variants_at, f(variants::F_VARIANTS_COUNT))?;
         let raw_strings = strings_at
             .checked_add(strings_len)
             .and_then(|end| bytes.get(strings_at..end))
@@ -3154,6 +3227,7 @@ impl<'a> VerifiedItems<'a> {
         let std_byte = bytes.get(8 + 4 * F_STD).copied().unwrap_or(u8::MAX);
         std_of(le32(bytes, 8 + 4 * F_STD)).ok_or(ItemsRecordError::Byte { what: "the crate's std", byte: std_byte })?;
         Ok(VerifiedItems {
+            values,
             bytes,
             key: CrateItemKey(id_at(bytes, KEYS_AT)),
             root_module: key_at(bytes, KEYS_AT + 32),
@@ -3189,6 +3263,7 @@ impl<'a> VerifiedItems<'a> {
 /// the first time asked, and each text is checked against its digest the first time asked; both
 /// are kept for the rest of the command.
 pub struct ItemsRecord<'a> {
+    values: Option<values::ValueTable>,
     bytes: &'a [u8],
     key: CrateItemKey,
     root_module: ItemKey,
@@ -3234,6 +3309,7 @@ impl<'a> ItemsRecord<'a> {
 
     fn from_parts(proof: VerifiedItems<'a>, string_checks: usize, alloc: Alloc<'a>) -> ItemsRecord<'a> {
         ItemsRecord {
+            values: proof.values,
             bytes: proof.bytes,
             key: proof.key,
             root_module: proof.root_module,
@@ -3834,7 +3910,7 @@ impl<'a> ItemsRecord<'a> {
         }))
     }
 
-    /// Visits every function item outside an `extern` block whose signature head mentions
+    /// Visits every function item outside an `extern` block with an active attribute
     /// `no_mangle` or `export_name`, scanning only the in-memory `meta` column (zero file reads).
     pub fn each_export_candidate(&self, each: &mut dyn FnMut(ItemKey, Option<&'a str>, bool, bool)) -> Result<(), ItemsRecordError> {
         let c = &self.item_cols;
@@ -4150,12 +4226,23 @@ impl<'a> ItemsRecord<'a> {
         }
         let (b, r) = (self.bytes, self.row(T_MODULES, i));
         let (parent, flags) = (le32(b, r + 32), le32(b, r + 44));
+        if flags & !(LISTED | MADE | HAS_PATH | MOD_SANS_IO | MOD_ANON_BLOCK) != 0
+            || (flags & MADE != 0 && flags & LISTED == 0)
+            || (flags & MOD_ANON_BLOCK != 0 && (flags & MADE == 0 || parent == NONE || parent as usize == i))
+        {
+            return Err(ItemsRecordError::Byte { what: "anonymous module flags", byte: flags as u8 });
+        }
         Ok(Some(ModuleRow {
             key: key_at(b, r),
             parent: if parent == NONE { None } else { Some(self.module_key(parent)?) },
             path: if flags & HAS_PATH != 0 { Some(self.str_at("a module's path", le32(b, r + 36), le32(b, r + 40))?) } else { None },
             listed: flags & LISTED != 0,
             made: flags & MADE != 0,
+            origin: if flags & MOD_ANON_BLOCK != 0 {
+                crate::blocks::ModuleOrigin::AnonBlock
+            } else {
+                crate::blocks::ModuleOrigin::Named
+            },
             sans_io: flags & MOD_SANS_IO != 0,
         }))
     }
@@ -4225,8 +4312,7 @@ pub trait LoadItems<'a>: 'a {
 /// answered `Ok(None)`; a record that does not read, a text that is gone and a text that
 /// changed are typed errors.
 pub struct RecordItems<'a, L> {
-    keys: GuardedVec<'a, CrateItemKey>,
-    by_prefix: HashMap<[u8; 8], usize, Alloc<'a>>,
+    crates: crate::names_record::RecordCrates<'a>,
     open: GuardedVec<'a, OnceCell<Option<ItemsRecord<'a>>>>,
     load: ARc<'a, L>,
     alloc: Alloc<'a>,
@@ -4237,20 +4323,15 @@ impl<'a, L: LoadItems<'a>> RecordItems<'a, L> {
     /// `keys`: each crate by index, as `load` knows them. Nothing is read here.
     pub fn new(keys: &[CrateItemKey], load: L, bump: Bump<'a>) -> RecordItems<'a, L> {
         let alloc = bump.alloc();
-        let mut by_prefix = HashMap::new_in(alloc);
-        for (i, k) in keys.iter().enumerate() {
-            by_prefix.insert(k.prefix(), i);
-        }
+        let crates = with alloc = alloc { crate::names_record::RecordCrates::new(keys) };
         let mut open = GuardedVec::with_capacity_in(keys.len(), alloc);
         open.extend((0..keys.len()).map(|_| OnceCell::new()));
-        RecordItems { keys: GuardedVec::from_slice_in(keys, alloc), by_prefix, open, load: Rc::new_in(load, alloc), alloc, bump }
+        RecordItems { crates, open, load: Rc::new_in(load, alloc), alloc, bump }
     }
 
-    /// The crate whose key `key` (any item of it) begins with (question 4): no record is opened.
+    /// The unique crate whose key `key` begins with (question 4). No record is opened.
     pub fn crate_of(&self, key: ItemKey) -> Option<usize> {
-        let mut p = [0u8; 8];
-        p.copy_from_slice(&key.0.0[..8]);
-        self.by_prefix.get(&p).copied()
+        self.crates.crate_of(key)
     }
 
     /// The crate's record, opened on first ask. A record that does not open is a writer's bug
@@ -4265,12 +4346,14 @@ impl<'a, L: LoadItems<'a>> RecordItems<'a, L> {
                 let alloc = self.alloc;
                 let bump = self.bump;
                 let source = move |index, path, surface, edition, blaze| load.file_items(krate, index, path, surface, edition, blaze, bump);
-                if let Some(proof) = verified {
-                    Some(ItemsRecord::from_verified_with_files(proof, alloc, source))
+                let expected = self.crates.key(krate);
+                let record = if let Some(proof) = verified {
+                    ItemsRecord::from_verified_with_files(proof, alloc, source)
                 } else {
-                    let bytes = bytes?;
-                    Some(ItemsRecord::open_with_files(bytes, alloc, source).unwrap_or_else(|e| panic!("the items record of crate {:?} did not open: {e:?}", self.keys[krate])))
-                }
+                    ItemsRecord::open_with_files(bytes?, alloc, source)
+                        .unwrap_or_else(|e| panic!("the items record of crate {expected:?} did not open: {e:?}"))
+                };
+                (record.key() == expected).then_some(record)
             })
             .as_ref()
     }
@@ -4404,9 +4487,36 @@ mod twins {
     use super::FileItemsId;
 
     #[test]
+    fn linkage_uses_active_meta_items() {
+        use super::{EXPORT_NAME, EXPORT_NO_MANGLE, WASM_IMPORT, extern_block_wasm_import, linkage_flags};
+        let alloc = crate::tests::SyncFrame::leaked().alloc();
+        let cfg = crate::task::Cfg::from_atoms(&[("on", None)], alloc);
+        for (source, flags) in [
+            (r#"#[link(name = "wasm_import_module")] extern "C" {}"#, 0),
+            (r##"#[link(name = r#", wasm_import_module = "x""#, /* wasm_import_module = "y" */ kind = "static")] extern {}"##, 0),
+            (r#"#[link(cfg(wasm_import_module = "x"), wasm_import_module_extra = "y")] extern {}"#, 0),
+            (r#"#[other(wasm_import_module = "x")] extern {}"#, 0),
+            (r#"#[link(wasm_import_module = b"bytes")] extern {}"#, 0),
+            (r##"#[link /* ( */ ( /* a */ wasm_import_module /* , */ = r#"env"#, )] extern {}"##, WASM_IMPORT),
+            (r#"#[cfg_attr(off, link(wasm_import_module = "x"))] extern {}"#, 0),
+            (r#"#[cfg_attr(on, link(wasm_import_module = "x"))] extern {}"#, WASM_IMPORT),
+            (r#"#[doc = "export_name"] fn no_mangle() {}"#, 0),
+            ("#[cfg_attr(on, unsafe(no_mangle))] fn f() {}", EXPORT_NO_MANGLE),
+            (r#"#[unsafe(export_name = concat!("x"))] fn f() {}"#, EXPORT_NAME),
+        ] {
+            let outline = blaze_zir::file_items::outline(source, blaze_surface::Edition::E2021, alloc);
+            let (_, item) = outline.children(None).next().expect("an item");
+            assert_eq!(linkage_flags(source, &outline, item, Some((&cfg, alloc))), Some(flags), "{source}");
+            if source.starts_with("#[link") {
+                assert_eq!(extern_block_wasm_import(source, &outline, item), flags == WASM_IMPORT, "{source}");
+            }
+        }
+    }
+
+    #[test]
     fn sans_io_after_many_inner_attributes() {
         let mut source = "#![doc = \"a\"]\n".repeat(257);
-        source.push_str("#![blaze::sans_io]\n");
+        source.push_str("#![blaze /* lead */ :: /* marker */ sans_io]\n");
         assert!(super::has_leading_inner_sans_io(&source, super::scan_attr_bracket));
     }
 
@@ -4775,6 +4885,9 @@ extern "system" { pub fn host_call(); }
         let bytes = super::encode(solved[0].names, g).expect("encode items record");
         let aligned_bytes = aligned(&bytes, bump);
         let mut record = super::ItemsRecord::open(aligned_bytes, g).expect("open items record");
+        let mut extended = bytes.to_vec();
+        extended.push(0);
+        assert!(super::VerifiedItems::check_header(aligned(&extended, bump)).is_err());
         let expected = solved[0].names.code_inventory(g).expect("complete solve");
         let inventory = record.code_inventory_checked(g).expect("complete record");
         assert!(!expected.expansions.is_empty());

@@ -37,6 +37,7 @@ use blaze_surface::{
 use blaze_surface::builtin_attrs::{BUILTIN_ATTRS, PRELUDE_ATTR_MACROS, read_by_toolchain};
 use blaze_surface::tool_attrs::TOOLS;
 
+use crate::blocks::ModuleOrigin;
 use crate::guarded::{Guarded, GuardedString, GuardedVec, dedup_sorted, guard};
 
 use super::Variant;
@@ -530,7 +531,7 @@ impl<'s, 'a> Cfg<'s, 'a> {
                 None if stack.len() > base => stack.pop().expect("the stack is longer than its base"),
                 None => break,
             };
-            let content = skip_attr_trivia(content);
+            let content = unraw(skip_attr_trivia(content));
             if content.is_empty() {
                 continue;
             }
@@ -601,7 +602,8 @@ impl<'s, 'a> Cfg<'s, 'a> {
                 }
                 "macro_export" => {
                     attrs.macro_export = true;
-                    attrs.local_inner |= args(content).contains("local_inner_macros");
+                    attrs.local_inner |= SplitTop::new(args(content))
+                        .any(|part| blaze_expand::meta_list_ident(part) == Some("local_inner_macros"));
                 }
                 "macro_use" => {
                     attrs.macro_use = true;
@@ -1312,34 +1314,24 @@ pub fn is_builtin_attr(name: &str) -> bool {
 /// The attribute's content: `#[a(b)]` and `#![a(b)]` give `a(b)`.
 pub fn strip_attr(raw: &str) -> &str {
     let s = raw.trim();
-    let s = s.strip_prefix('#').unwrap_or(s).trim_start();
-    let s = s.strip_prefix('!').unwrap_or(s).trim_start();
+    let s = skip_attr_trivia(s.strip_prefix('#').unwrap_or(s));
+    let s = skip_attr_trivia(s.strip_prefix('!').unwrap_or(s));
     let s = s.strip_prefix('[').unwrap_or(s);
     let s = s.strip_suffix(']').unwrap_or(s);
     s.trim()
 }
 
-/// Skips leading ASCII whitespace, `// ...` line comments, and nested `/* ... */` block
+/// Skips Rust Pattern_White_Space, `// ...` line comments, and nested `/* ... */` block
 /// comments from attribute text (the Reference, "Comments": comments are whitespace).
-fn skip_attr_trivia(text: &str) -> &str {
-    let b = text.as_bytes();
-    let mut i = 0;
-    while let Some(&c) = b.get(i) {
-        match c {
-            b' ' | b'\t' | b'\n' | b'\r' => i += 1,
-            b'/' if b.get(i + 1) == Some(&b'/') => {
-                i += 2;
-                while b.get(i).is_some_and(|&ch| ch != b'\n') {
-                    i += 1;
-                }
-            }
-            b'/' if b.get(i + 1) == Some(&b'*') => {
-                i = skip_block_comment(b, i).unwrap_or(b.len());
-            }
-            _ => break,
+pub(crate) fn skip_attr_trivia(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start_matches(|c| matches!(c, '\t'..='\r' | ' ' | '\u{85}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}'));
+        if !text.starts_with('/') {
+            return text;
         }
+        let Some(end) = skip_attr_token_or_comment(text.as_bytes(), 0) else { return text };
+        text = &text[end..];
     }
-    text.get(i..).unwrap_or("")
 }
 
 /// The path an attribute's content starts with.
@@ -1736,12 +1728,23 @@ pub fn to_path_head(abs: bool, segments: &[&str], first_mark: Option<blaze_expan
         (Some("crate"), Root::Crate(k)) if k == krate => (PathKind::Crate, 1),
         (_, Root::Here) => (PathKind::DollarCrate(krate), 1),
         (_, Root::Crate(k)) => (PathKind::DollarCrate(k), 1),
-        (Some("self"), _) => (PathKind::SelfMod, 1),
-        (Some("super"), _) => {
-            let n = segments.iter().take_while(|it| **it == "super").count();
-            (PathKind::Super(u8::try_from(n).unwrap_or(u8::MAX)), n)
+        (Some("self"), Root::NotARoot) => (PathKind::SelfMod, 1),
+        (Some("super"), Root::NotARoot) => {
+            // The borrowed path walker can step through remaining `super` segments.
+            // Only consume the steps actually represented by the head.
+            let n = segments.iter().take(usize::from(u8::MAX)).take_while(|it| **it == "super").count();
+            (PathKind::Super(n as u8), n)
         }
-        _ => (PathKind::Plain, 0),
+        (Some(_) | None, Root::NotARoot) => (PathKind::Plain, 0),
+    }
+}
+
+// A declaration record's resolver takes all parent steps from its head. Refuse
+// an unrepresentable path before writing a suffix it would treat as a name.
+fn fits_path_head(segments: &[&str]) -> bool {
+    match segments.get(..=usize::from(u8::MAX)) {
+        Some(prefix) => !prefix.iter().all(|&name| name == "super"),
+        None => true,
     }
 }
 
@@ -1817,8 +1820,11 @@ fn parse_path_marked_with<'t>(
         match tokens.next() {
             None => break,
             Some(Ok(PTok::Colons)) => {}
-            Some(_) => return None,
+            Some(Ok(PTok::Ident(_) | PTok::Open | PTok::Close | PTok::Comma | PTok::Star) | Err(())) => return None,
         }
+    }
+    if !fits_path_head(&segments) {
+        return None;
     }
     let first_mark = segments.first().copied().and_then(mark_of);
     let (kind, taken) = match fn_macro {
@@ -1885,21 +1891,27 @@ pub fn use_leaves<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> Option<GuardedVec<
                 }
                 Some(PTok::Star) => {
                     at += 1;
+                    if !fits_path_head(&segments) {
+                        return None;
+                    }
                     out.push(UseLeaf { abs, segments: GuardedVec::from_slice_in(&segments, alloc), form: UseForm::Glob });
                     named = false;
                     break;
                 }
-                _ => return None,
+                Some(PTok::Colons | PTok::Close | PTok::Comma) | None => return None,
             }
         }
         if named {
+            if !fits_path_head(&segments) {
+                return None;
+            }
             let mut rename = Rename::Same;
             if t.get(at) == Some(&PTok::Ident("as")) {
                 at += 1;
                 rename = match t.get(at).copied() {
                     Some(PTok::Ident("_")) => Rename::Underscore,
                     Some(PTok::Ident(name)) => Rename::To(name),
-                    _ => return None,
+                    Some(PTok::Colons | PTok::Open | PTok::Close | PTok::Comma | PTok::Star) | None => return None,
                 };
                 at += 1;
             }
@@ -1925,7 +1937,7 @@ pub fn use_leaves<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> Option<GuardedVec<
                     at += 1;
                 }
                 Some(PTok::Close) => at += 1,
-                _ => return None,
+                Some(PTok::Colons | PTok::Open | PTok::Ident(_) | PTok::Star) | None => return None,
             }
             groups.pop();
         }
@@ -2114,16 +2126,26 @@ pub fn walk_rows<'t, 'a: 't>(
 /// name that is inline. A position moves with every item added before it in the file, so the
 /// module tree record keeps a module's name, and a reader of the record finds it here.
 pub fn inline_child(cfg: &Cfg<'_, '_>, o: &Outline<'_>, text: &str, parent: Option<ItemIndex>, name: &str, alloc: Alloc<'_>) -> Option<ItemIndex> {
-    for (at, child) in o.children(parent) {
-        let ItemDetail::Mod { inline: true, .. } = child.detail else { continue };
-        if child.name.map(|r| unraw(child.text(text, r))) != Some(name) {
-            continue;
+    cfg.find_inline_child(o, text, parent, alloc, |child, at| (child == name).then_some(at))
+}
+
+impl Cfg<'_, '_> {
+    /// The enabled inline modules in source order, for one lookup or a whole sibling index.
+    pub(crate) fn find_inline_child<'t>(
+        &self, o: &Outline<'_>, text: &'t str, parent: Option<ItemIndex>, alloc: Alloc<'_>,
+        mut visit: impl FnMut(&'t str, ItemIndex) -> Option<ItemIndex>,
+    ) -> Option<ItemIndex> {
+        for (at, child) in o.children(parent) {
+            let ItemDetail::Mod { inline: true, .. } = child.detail else { continue };
+            let Some(name) = child.name.map(|r| unraw(child.text(text, r))) else { continue };
+            if item_attrs(self, o, child, text, alloc).cfg_ok {
+                if let Some(value) = visit(name, at) {
+                    return Some(value);
+                }
+            }
         }
-        if item_attrs(cfg, o, child, text, alloc).cfg_ok {
-            return Some(at);
-        }
+        None
     }
-    None
 }
 
 /// The most modules one walk makes.
@@ -2751,6 +2773,7 @@ pub struct LangSrc<'t> {
 /// A `mod` item written by a macro, or inside a module one wrote.
 #[derive(Clone, Copy, Debug)]
 pub struct ModMade<'t> {
+    pub origin: ModuleOrigin,
     pub key: ItemKey,
     pub name: &'t str,
     /// The item in the outline it was lowered from.
@@ -3005,6 +3028,8 @@ impl<'t> FragmentTokens<'_, 't> {
 /// One fragment's text and place.
 #[derive(Clone, Copy)]
 pub struct Fragment<'c, 't> {
+    /// Sorted name offsets emitted by the block renderer in `text`, empty for ordinary source.
+    pub synthetic_blocks: &'c [u32],
     /// The module its names are declared in.
     pub module: ItemKey,
     /// Its key: the module's, or the call's.
@@ -3085,6 +3110,7 @@ pub fn lower_in_out<'p: 't, 't, 'o, 's, 'a: 't, W: Walked + ?Sized>(cx: LowerCx<
         written: fragment.written,
         depth: fragment.depth,
         made: fragment.made,
+        synthetic_blocks: fragment.synthetic_blocks,
         kept: fragment.kept,
         order: cx.order,
         marks: fragment.marks,
@@ -3145,6 +3171,18 @@ pub fn lower_in_out<'p: 't, 't, 'o, 's, 'a: 't, W: Walked + ?Sized>(cx: LowerCx<
         }
     }
     with alloc = scratch {
+        // Body readers reconstruct each generated key at index zero. Reserve just those
+        // sibling slots before any identically named user module can claim one.
+        if !fragment.synthetic_blocks.is_empty() {
+            for (_, child) in outline.children(fragment.items) {
+                if matches!(child.detail, ItemDetail::Mod { inline: true, .. })
+                    && ModuleOrigin::of_item(child, fragment.synthetic_blocks).is_block()
+                {
+                    let name = child.name.expect("a rendered block header has a name");
+                    low.seen.0.insert((fragment.owner, "mod", child.text(fragment.text, name)), 1);
+                }
+            }
+        }
         let mut runs = guard(Vec::new(), scratch);
         runs.0.push(children_run(outline, fragment.items));
         while let Some(run) = runs.0.as_mut_slice().last_mut() {
@@ -3192,6 +3230,7 @@ struct Lower<'c, 'o, 's, 't, 'a, W: ?Sized> {
     written: &'t str,
     depth: u32,
     made: bool,
+    synthetic_blocks: &'c [u32],
     /// [`Fragment::kept`].
     kept: Option<u32>,
     /// [`LowerCx::order`].
@@ -3604,9 +3643,14 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                 if self.made || matches!(self.at, Where::Expansion(_)) {
                     // Keyed by the fragment it is written in (the call, or the made module).
                     let pos = self.next_pos();
-                    let key = self.key(self.owner, "mod", name);
+                    let origin = ModuleOrigin::of_item(item, self.synthetic_blocks);
+                    let key = match origin {
+                        ModuleOrigin::Named => self.key(self.owner, "mod", name),
+                        ModuleOrigin::AnonBlock => key_of(self.krate, self.owner, "mod", name, 0),
+                    };
                     let loc = self.loc(at);
                     self.out.mods_made.push(ModMade {
+                        origin,
                         key,
                         name,
                         item: idx,
@@ -4212,6 +4256,27 @@ mod tests {
     use super::{Cfg, skip_attr_token_or_comment, use_leaves};
 
     #[test]
+    fn parent_steps_are_never_discarded() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let krate = super::CrateItemKey(super::ContentId([1; 32]));
+        let supers = ["super"; 256];
+        let (kind, taken) = super::to_path_head(false, &supers, None, krate);
+        assert_eq!(kind, super::PathKind::Super(255));
+        assert_eq!(&supers[taken..], &["super"]);
+        let mut path = super::GuardedString::new_in(alloc);
+        for _ in 0..256 {
+            path.push_str("super::");
+        }
+        path.push_str("X");
+        let limit = &path["super::".len()..];
+        assert!(use_leaves(limit, alloc).is_some());
+        let parsed = super::guard(super::parse_path(limit, krate, alloc).expect("255 steps"), alloc);
+        assert_eq!(parsed.0.kind, super::PathKind::Super(255));
+        assert!(use_leaves(&path, alloc).is_none());
+        assert!(super::parse_path(&path, krate, alloc).is_none());
+    }
+
+    #[test]
     fn use_path_skips_only_closed_nested_comments() {
         let alloc = blaze_own::testing::heap().alloc();
         let leaves = use_leaves("a::/* outer /* inner */ still */X", alloc).expect("valid use path");
@@ -4221,6 +4286,22 @@ mod tests {
         let unclosed = "a::/* outer /* inner */X";
         assert!(use_leaves(unclosed, alloc).is_none());
         assert_eq!(skip_attr_token_or_comment(unclosed.as_bytes(), 3), Some(unclosed.len()));
+    }
+
+    #[test]
+    fn macro_export_uses_only_the_named_option() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let cfg = Cfg::from_atoms(&[], alloc);
+        for (content, local) in [
+            ("macro_export(/* local_inner_macros */)", false),
+            ("macro_export(/* ( */ local_inner_macros,)", true),
+            ("r#macro_export(r#local_inner_macros)", true),
+        ] {
+            let mut attrs = super::Attrs::new_in(alloc);
+            cfg.attr(&mut attrs, content, &mut super::GuardedVec::new_in(alloc));
+            assert!(attrs.macro_export);
+            assert_eq!(attrs.local_inner, local);
+        }
     }
 
     #[test]

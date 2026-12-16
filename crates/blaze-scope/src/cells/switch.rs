@@ -22,6 +22,7 @@ pub const MOST_ROUNDS: u32 = 64;
 /// Why the cell core wrote no scopes for a crate, naming the thing.
 #[derive(Clone, Debug)]
 pub enum Unwritten {
+    TextualLimit { module: ItemKey },
     Load(CellError),
     Run(CellError),
     /// A module with `count` imports or calls the core holds as outside what it follows, or
@@ -41,6 +42,7 @@ pub enum Unwritten {
 impl core::fmt::Display for Unwritten {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Unwritten::TextualLimit { module } => write!(f, "module {module:?}: textual cut exceeds the record limit"),
             Unwritten::Load(e) => write!(f, "the cell core's load: {e}"),
             Unwritten::Run(e) => write!(f, "the cell core's run: {e}"),
             Unwritten::Unknown { module, count, why } => {
@@ -182,7 +184,7 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
         at.sort_unstable();
         at.dedup();
         let mut cuts: GuardedVec<'a, ((ItemKey, u32), u32)> = GuardedVec::with_capacity_in(at.len(), out_alloc);
-        c.textual_cuts(&at, &mut cuts);
+        c.textual_cuts(&at, &mut cuts).map_err(|module| Unwritten::TextualLimit { module })?;
         part(NamesPart::Scopes);
         // A member that read a module the solve holds neither the text nor a record of saw it as
         // unknown: the refusal names the cause, before any scope's unknowns (E13's on-demand
@@ -190,7 +192,7 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
         if let Some(r) = c.member_refusal {
             return Err(Unwritten::Member(r));
         }
-        let ix = c.write_index(solver_alloc);
+        let ix = c.write_index(solver_alloc).map_err(|module| Unwritten::TextualLimit { module })?;
         let mut keys: GuardedVec<'_, ItemKey> = GuardedVec::with_capacity_in(c.modules.len(), solver_alloc);
         keys.extend(c.modules.iter().filter(|m| !m.foreign && !m.unread && m.text != FragId::MAX).map(|m| m.key));
         keys.sort_unstable();
@@ -264,7 +266,7 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
         };
         // A one-group solve writes its members' groups alone.
         part(NamesPart::Groups);
-        let groups = if groups { c.groups(&|k| read(k) && done.contains_key(&k), &own, out_alloc).map_err(Unwritten::Groups)? } else { GuardedVec::new_in(out_alloc) };
+        let groups = if groups { c.groups(&|k| read(k) && done.contains_key(&k), &own, &done, out_alloc).map_err(Unwritten::Groups)? } else { GuardedVec::new_in(out_alloc) };
         let used_dep_prefixes = c.used_dep_prefixes(out_alloc);
         if let Some(r) = c.member_refusal {
             return Err(Unwritten::Member(r));

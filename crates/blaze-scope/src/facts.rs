@@ -38,6 +38,12 @@ pub trait ScopeFacts {
     /// The module's place in its crate: the head of its own `ModuleDecls` record.
     fn module(&self, module: ItemKey) -> Result<ModuleInfo<Self::Name>, SurfaceError>;
 
+    /// Walked declarations are named. Block renderers additionally supply the origin
+    /// of their made modules, independently of the identifiers in the rendered text.
+    fn module_with_origin(&self, module: ItemKey) -> Result<(ModuleInfo<Self::Name>, crate::blocks::ModuleOrigin), SurfaceError> {
+        self.module(module).map(|info| (info, crate::blocks::ModuleOrigin::Named))
+    }
+
     /// Borrow the module's own declarations from its `ModuleDecls` record.
     fn with_decls<R>(&self, module: ItemKey, f: impl FnOnce(&DeclsBuilder<Self::Name>) -> R) -> Result<R, SurfaceError>;
 

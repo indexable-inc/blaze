@@ -33,7 +33,7 @@ use blaze_expand::{AttrLiteralError, attr_literal};
 use blaze_own::Bump;
 use blaze_surface::Edition;
 
-use super::lower::{head, string_value};
+use super::lower::{head, skip_attr_trivia, string_value, unraw};
 
 /// An attribute whose value is a macro call, as written: `attr` is its name (`lang`), `expr`
 /// the value (`stringify ! (panic_const_div_by_zero)`).
@@ -66,17 +66,18 @@ impl fmt::Display for AttrValueRefusal<'_> {
 /// a quoted value read now (as [`string_value`] always read it), or a macro call kept for
 /// [`read_call`]. Neither for content without `=` or a value that is neither.
 pub fn attr_string<'t>(content: &'t str) -> (Option<&'t str>, Option<AttrCall<'t>>) {
+    let content = unraw(skip_attr_trivia(content));
     let attr = head(content);
     let Some(rest) = content.get(attr.len()..) else { return (None, None) };
-    let rest = rest.trim_start();
+    let rest = skip_attr_trivia(rest);
     let Some(value) = rest.strip_prefix('=').filter(|it| !it.starts_with('=')) else { return (None, None) };
     let expr = value.trim();
-    // A call is a path and `!` before any quote: `"a!b"` is a string, `concat!("a")` a call.
-    let bang = expr.find('!');
-    let quote = expr.find('"');
-    match (bang, quote) {
-        (Some(bang), quote) if quote.is_none_or(|q| bang < q) => (None, Some(AttrCall { attr: attr.trim(), expr })),
-        _ => (string_value(expr), None),
+    if crate::attr_values::is_call(expr) {
+        (None, Some(AttrCall { attr: attr.trim(), expr }))
+    } else if blaze_expand::decode_name_value_str(rest, |_| {}) {
+        (string_value(expr), None)
+    } else {
+        (None, None)
     }
 }
 

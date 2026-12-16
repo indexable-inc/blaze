@@ -36,6 +36,8 @@ pub(crate) struct WriteIndex<'a, N> {
     /// Each fragment's explicit entries (no `#[macro_export]`): the non-glob bindings a later
     /// import of the same name is a `Duplicate` of.
     explicit: GuardedVec<'a, GuardedVec<'a, (Namespace, N, Def)>>,
+    /// A body's outer blocks have a place in the sequence but no named declaration.
+    blocks: HashMap<ModId, GuardedVec<'a, TextualMark>, Alloc<'a>>,
     /// Sparse diagnostic rows, preserving the order within each source list.
     diagnostics: HashMap<ModId, ModuleDiagnostics<'a, N>, Alloc<'a>>,
     r8: HashMap<FragId, GuardedVec<'a, usize>, Alloc<'a>>,
@@ -143,15 +145,34 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     }
 
     /// The writer's index over the fragments read so far (made after the run, once).
-    pub(crate) fn write_index(&self, alloc: Alloc<'a>) -> WriteIndex<'a, N> {
+    pub(crate) fn write_index(&self, alloc: Alloc<'a>) -> Result<WriteIndex<'a, N>, ItemKey> {
         let n = self.frags.len();
         let mut ix = WriteIndex {
             uses: GuardedVec::with_capacity_in(n, alloc),
             call: GuardedVec::with_capacity_in(n, alloc),
             explicit: GuardedVec::with_capacity_in(n, alloc),
+            blocks: HashMap::new_in(alloc),
             diagnostics: HashMap::new_in(alloc),
             r8: HashMap::new_in(alloc),
         };
+        // Exactly the cuts a separate body solve receives. Group the queries once,
+        // including bodies written by expansions and bodies of local items.
+        let mut places = GuardedVec::new_in(alloc);
+        places.extend(self.modules.iter().filter_map(|m| m.block_at));
+        places.sort_unstable();
+        places.dedup();
+        let mut cuts = GuardedVec::new_in(alloc);
+        self.textual_cuts(&places, &mut cuts)?;
+        for md in self.modules.iter() {
+            if let (Some(parent), Some(place)) = (md.parent, md.block_at) {
+                // The parent of a separately solved body has no fragment here.
+                // Its cut belongs to HeldBody and is read by BodyWorld instead.
+                if let Ok(i) = cuts.binary_search_by_key(&place, |c| c.0) {
+                    ix.blocks.entry(parent).or_insert_with(|| GuardedVec::new_in(alloc))
+                        .push(TextualMark { child: md.key, len: cuts[i].1 });
+                }
+            }
+        }
         let empty = || -> ModuleDiagnostics<'a, N> {
             ModuleDiagnostics { bad_extern: GuardedVec::new_in(alloc), bad_vis: GuardedVec::new_in(alloc), vis_paths: GuardedVec::new_in(alloc) }
         };
@@ -187,7 +208,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 }
             }
         }
-        ix
+        Ok(ix)
     }
 
     /// The whole scope of `module` as the record holds it, and how many of its imports and
@@ -278,8 +299,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                             }
                         }
                         if it.binds.is_none() {
-                            if let Some((def, _)) = b[ns_at(Namespace::Types)].filter(|(def, _)| def.kind == DefKind::Trait) {
-                                out.traits.push(AnonImport { site, def, vis: it.vis });
+                            if let Some((def, vis)) = b[ns_at(Namespace::Types)].filter(|(def, _)| def.kind == DefKind::Trait) {
+                                out.traits.push(AnonImport { site, def, vis });
                             }
                         }
                     }
@@ -372,6 +393,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     }
                 }
             }
+        }
+        if let Some(blocks) = ix.blocks.get(&m) {
+            out.marks.extend_from_slice(blocks.as_slice());
         }
         out.marks.sort_unstable_by_key(|k| k.child);
         // The `#[macro_export]` macros expansions wrote are listed in the walk's tree order: where

@@ -183,11 +183,11 @@ fn cfg_aliases_pattern_preserves_dollar_crate_and_block_modules() {
     let names_bytes = aligned(&names_record::encode(blaze_own::testing::arena(), app).expect("encode names_record"), bump);
     let nrec = NamesRecord::open(names_record::Verified::check(names_bytes).expect("verify names_record"));
     let has_exp_block = app.done.keys().any(|&m| {
-        app.path_of(m).is_some_and(|p| p.contains(crate::expanded_blocks::EXPANSION_BLOCK))
+        app.anonymous(m) && app.path_of(m).is_some_and(|p| p.contains(crate::expanded_blocks::EXPANSION_BLOCK))
     });
     assert!(has_exp_block, "app must create expansion block modules (__blaze_block_x...)");
     for &m in app.done.keys() {
-        if app.path_of(m).is_some_and(|p| p.contains(crate::expanded_blocks::EXPANSION_BLOCK)) {
+        if app.anonymous(m) && app.path_of(m).is_some_and(|p| p.contains(crate::expanded_blocks::EXPANSION_BLOCK)) {
             assert!(nrec.scope(m).is_some(), "expansion block module {m:?} must be present in names_record");
         }
     }

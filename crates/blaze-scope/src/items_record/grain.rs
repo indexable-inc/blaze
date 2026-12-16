@@ -10,7 +10,7 @@ use super::{ItemsRecord, ItemsRecordError, NONE, T_ITEMS, id_at, le32, pad, put3
 use crate::resolve::{At, CrateNames};
 
 pub(super) const F_GRAIN_AT: usize = 37;
-const GRAIN_ROW: usize = 36;
+pub(super) const GRAIN_ROW: usize = 36;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ItemPieces {
@@ -107,12 +107,19 @@ impl<'a> ItemsRecord<'a> {
         let Some(r) = i.checked_mul(GRAIN_ROW).and_then(|o| base.checked_add(o)).filter(|r| r.checked_add(GRAIN_ROW).is_some_and(|end| end <= self.bytes.len())) else {
             return Err(short);
         };
+        let offset = le32(self.bytes, r + 32);
         let body = match self.at_of(self.item_code(i))? {
-            Some(At::File(file)) => self.file_body_hash(file, self.item_outline(i))?,
+            Some(At::File(file)) => {
+                if offset != NONE {
+                    return Err(short);
+                }
+                self.file_body_hash(file, self.item_outline(i))?
+            }
             Some(At::Expansion(_)) => {
-                let offset = le32(self.bytes, r + 32) as usize;
+                let offset = offset as usize;
+                let limit = self.field(super::owners::F_OWNED_AT) as usize;
                 let hashes = self.counts[T_ITEMS].checked_mul(GRAIN_ROW).and_then(|n| base.checked_add(n)).ok_or(short)?;
-                let pos = hashes.checked_add(offset).filter(|n| n.checked_add(32).is_some_and(|end| end <= self.bytes.len()))
+                let pos = hashes.checked_add(offset).filter(|n| offset.is_multiple_of(32) && n.checked_add(32).is_some_and(|end| end <= limit))
                     .ok_or(ItemsRecordError::Short { what: "an expansion item hash", at: offset })?;
                 id_at(self.bytes, pos)
             }

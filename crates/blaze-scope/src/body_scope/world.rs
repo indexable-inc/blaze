@@ -84,8 +84,15 @@ impl<'r, 'a> World<&'a str> for BodyWorld<'r, 'a> {
         chain.iter().any(|m| self.info(*m).is_some_and(|info| info.no_implicit_prelude))
     }
 
+    fn body_cut(&self, child: ItemKey) -> Option<u32> {
+        self.body.cut.filter(|_| self.body.outermost.binary_search(&child).is_ok())
+    }
+
     fn anonymous(&self, module: ItemKey) -> bool {
-        self.info(module).is_some_and(|info| info.name.is_some_and(crate::blocks::is_block_module))
+        match self.body.solved.made.get(&module) {
+            Some(made) => made.origin.is_block(),
+            None => self.krate.anonymous(module),
+        }
     }
 }
 
@@ -159,6 +166,16 @@ impl<'w, 'a: 'w, 's> crate::names::ScopeRead<'w, &'s str> for RecordBodyScopeRea
                 s.textual.get(..end.min(s.textual.len())).unwrap_or(&[]).iter().rev().find(|d| d.name == name).map(|d| (d.def, d.shapes))
             }
             RecordBodyScopeRead::View(v) => <blaze_surface::ScopeView<'a> as crate::names::ScopeRead<'a, &'s str>>::textual(v, child, name),
+        }
+    }
+
+    fn textual_prefix(self, len: u32, name: &'s str) -> Option<Option<(ItemKey, blaze_surface::MacroShapes)>> {
+        match self {
+            RecordBodyScopeRead::Built(s) => {
+                let prefix = s.textual.get(..len as usize)?;
+                Some(prefix.iter().rev().find(|d| d.name == name).map(|d| (d.def, d.shapes)))
+            }
+            RecordBodyScopeRead::View(v) => <blaze_surface::ScopeView<'a> as crate::names::ScopeRead<'a, &'s str>>::textual_prefix(v, len, name),
         }
     }
 
@@ -243,9 +260,13 @@ impl<'r, 'a, 's> World<&'s str> for RecordBodyWorld<'r, 'a> {
         })
     }
 
+    fn body_cut(&self, child: ItemKey) -> Option<u32> {
+        self.body.cut.filter(|_| self.body.outermost.binary_search(&child).is_ok())
+    }
+
     fn anonymous(&self, module: ItemKey) -> bool {
         match self.body.solved.made.get(&module) {
-            Some(made) => made.info.name.is_some_and(crate::blocks::is_block_module),
+            Some(made) => made.origin.is_block(),
             None => self.host.names.anonymous(module),
         }
     }

@@ -221,7 +221,7 @@ pub(crate) fn render<'a>(
                 emit_cfg_attrs(text, block.attrs, &mut out, copied, alloc);
                 emit_cfg_attrs(text, block.elem_attrs, &mut out, copied, alloc);
                 // Record the exact byte offset of the synthetic block module's name in `out`,
-                // so `resolve::make_modules` identifies synthetic blocks structurally rather than
+                // so `task::lower` identifies synthetic blocks structurally rather than
                 // by name prefix (a user or macro module legitimately named `__blaze_block_*` is
                 // not in this list).
                 let name_start = u32::try_from(out.len() + "mod ".len()).unwrap_or(u32::MAX);

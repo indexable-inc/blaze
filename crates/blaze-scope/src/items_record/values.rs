@@ -143,23 +143,40 @@ pub(super) fn append(out: &mut RecordBytes<'_>, rows: &[ValueRow<'_>]) -> Result
     Ok(())
 }
 
-impl<'a> ItemsRecord<'a> {
-    /// The section's rows' offset and count, and its text's offset and length, checked to lie in
-    /// the record. `None`: the crate wrote no section (no value written as a call).
-    fn value_table(&self) -> Result<Option<(usize, usize, usize, usize)>, ItemsRecordError> {
-        let (base, count) = (self.field(F_VALUES_AT) as usize, self.field(F_VALUES_COUNT) as usize);
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ValueTable {
+    base: usize,
+    count: usize,
+    text_at: usize,
+}
+
+impl ValueTable {
+    /// The unfiled list ends the record unless a final, aligned value table follows.
+    pub(super) fn open(bytes: &[u8], previous_end: usize) -> Result<Option<Self>, ItemsRecordError> {
+        let base = le32(bytes, 8 + 4 * F_VALUES_AT) as usize;
+        let count = le32(bytes, 8 + 4 * F_VALUES_COUNT) as usize;
+        let short = || ItemsRecordError::Short { what: "the value table", at: base };
         if count == 0 {
+            if base != 0 || previous_end != bytes.len() {
+                return Err(short());
+            }
             return Ok(None);
         }
-        let short = || ItemsRecordError::Short { what: "the value table", at: base };
-        let head = count.checked_mul(VALUE_ROW).and_then(|len| base.checked_add(len)).filter(|end| end + TEXT_HEAD <= self.bytes.len()).ok_or_else(short)?;
-        let (text_at, text_len) = (head + TEXT_HEAD, le32(self.bytes, head) as usize);
-        if text_at.checked_add(text_len).is_none_or(|end| end > self.bytes.len()) {
+        if previous_end.checked_next_multiple_of(super::ALIGN) != Some(base)
+            || bytes.get(previous_end..base).is_none_or(|padding| padding.iter().any(|&byte| byte != 0))
+        {
             return Err(short());
         }
-        Ok(Some((base, count, text_at, text_len)))
+        let head = count.checked_mul(VALUE_ROW).and_then(|len| base.checked_add(len)).ok_or_else(short)?;
+        let text_at = head.checked_add(TEXT_HEAD).filter(|&end| end <= bytes.len()).ok_or_else(short)?;
+        if le32(bytes, head) as usize != bytes.len() - text_at {
+            return Err(short());
+        }
+        Ok(Some(Self { base, count, text_at }))
     }
+}
 
+impl<'a> ItemsRecord<'a> {
     /// The value of `attr` (`link_name` or `export_name`) on `item`, written as a macro call and
     /// expanded at the item by the crate's solve: `Ok(value)` its string,
     /// `Err(RowRefusal::Recorded(words))` the refusal's words. One binary search of the section;
@@ -167,7 +184,8 @@ impl<'a> ItemsRecord<'a> {
     /// such attribute).
     pub fn attr_value(&self, item: ItemKey, attr: &str) -> Result<Option<RowValue<'a>>, ItemsRecordError> {
         let Some(attr) = attr_byte(attr) else { return Ok(None) };
-        let Some((base, count, text_at, text_len)) = self.value_table()? else { return Ok(None) };
+        let Some(ValueTable { base, count, text_at }) = self.values else { return Ok(None) };
+        let text_len = self.bytes.len() - text_at;
         let row_key = |i: usize| {
             let r = base + i * VALUE_ROW;
             (&self.bytes[r..r + 32], self.bytes[r + 32])
@@ -223,6 +241,9 @@ mod tests {
         assert!(out.len() > before.len(), "twin: one row writes the section");
         assert_eq!(le32(&out, 8 + 4 * F_VALUES_COUNT), 1);
         assert_ne!(le32(&out, 8 + 4 * F_VALUES_AT), 0);
+        assert!(matches!(ValueTable::open(&out, before.len()), Ok(Some(_))));
+        out.extend_from_slice(&[0]);
+        assert!(ValueTable::open(&out, before.len()).is_err());
     }
 
     /// Pre-sizing `out` with `encoded_len_bound` prevents reallocation even for >250-byte

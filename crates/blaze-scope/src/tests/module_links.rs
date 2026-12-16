@@ -173,6 +173,31 @@ fn ask(h: &Held, module: ItemKey, ns: Namespace, name: &str) -> (Hop, Vec<CellRe
     (hop, log.iter().copied().collect())
 }
 
+#[test]
+fn a_diamond_of_globs_reads_the_shared_source_once() {
+    let mut w = World::new();
+    let root = w.root(1, Edition::E2021);
+    let source = w.module(root, "source", V::Pub);
+    w.fun(source, "shared", V::Pub);
+    let left = w.module(root, "left", V::Pub);
+    let right = w.module(root, "right", V::Pub);
+    let user = w.module(root, "user", V::Pub);
+    w.glob(left, "crate::source", V::Pub);
+    w.glob(right, "crate::source", V::Pub);
+    w.glob(user, "crate::left", V::Priv);
+    w.glob(user, "crate::right", V::Priv);
+    let h = held(&w, root);
+    for name in ["shared", "missing"] {
+        let (hop, log) = ask(&h, user, Namespace::Values, name);
+        if name == "shared" {
+            assert!(matches!(hop, Hop::Found(_)));
+        } else {
+            assert_eq!(hop, Hop::NotInTables);
+        }
+        assert_eq!(log.iter().filter(|read| read.module == source).count(), 1);
+    }
+}
+
 /// The equality harness on `w`'s crate under `root`: every name agrees.
 fn agrees(w: &World, root: ItemKey) -> crate::links::Agreed {
     w.expanded.borrow_mut().clear();
@@ -186,6 +211,41 @@ fn agrees(w: &World, root: ItemKey) -> crate::links::Agreed {
         }
         Err(d) => panic!("{d}"),
     }
+}
+
+#[test]
+fn a_type_only_import_does_not_hide_a_value_glob_read() {
+    let mut w = World::new();
+    let root = w.root(1, Edition::E2021);
+    let types = w.module(root, "types", V::Pub);
+    w.item(types, "shared", Namespace::Types, crate::DefKind::Trait, V::Pub);
+    let values = w.module(root, "values", V::Pub);
+    w.fun(values, "shared", V::Pub);
+    let user = w.module(root, "user", V::Pub);
+    w.use_(user, "crate::types::shared", V::Priv);
+    let before = held(&w, root);
+    let (missing, log) = ask(&before, user, Namespace::Values, "shared");
+    assert_eq!(missing, Hop::NotInTables);
+    w.glob(user, "crate::values", V::Priv);
+    let after = held(&w, root);
+    assert!(matches!(ask(&after, user, Namespace::Values, "shared").0, Hop::Found(..)));
+    let outline = At(&after).table(user, Table::Outline).expect("user outline");
+    assert!(log.iter().any(|r| r.module == user && r.record == Record::Links(Table::Outline) && outline.part(r.cell.0) != r.seen));
+}
+
+#[test]
+fn a_visibility_path_through_an_alias_records_its_decided_ancestor() {
+    let mut w = World::new();
+    let root = w.root(1, Edition::E2021);
+    let a = w.module(root, "a", V::Pub);
+    let b = w.module(a, "b", V::Pub);
+    w.use_as(root, "a", "alias", V::Pub);
+    w.fun(b, "f", V::In("crate::alias"));
+    let h = held(&w, root);
+    let (hop, _) = ask(&h, b, Namespace::Values, "f");
+    let Hop::Found(p) = hop else { panic!("{hop:?}") };
+    assert_eq!(p.vis, Visibility::Restricted(a));
+    agrees(&w, root);
 }
 
 /// `pub(crate) use m::*;` passes `m`'s `pub` names on as `pub(crate)`, and a private name of
@@ -445,24 +505,29 @@ fn an_export_in_a_module_an_expansion_declared_agrees() {
 /// Should print: `test tests::module_links::super_in_a_block_passes_over_the_blocks ... ok`
 #[test]
 fn super_in_a_block_passes_over_the_blocks() {
-    let build = |inner: N, content_length: &'static str| {
+    let build = |anonymous: bool, content_length: &'static str| {
         let mut w = World::new();
         let root = w.root(1, Edition::E2021);
         let stream = w.module(root, "stream", V::Priv);
         w.item(stream, "ContentLength", Namespace::Types, crate::DefKind::Enum, V::Pub);
         let streams = w.module(root, "streams", V::Priv);
         w.item(streams, "OnlyInStreams", Namespace::Types, crate::DefKind::Other, V::Pub);
-        let block = w.module(streams, inner, V::Priv);
+        let block = if anonymous { w.block(streams, "__blaze_block_0") } else { w.module(streams, "__blaze_block_0", V::Priv) };
         w.glob(block, "super", V::Priv);
         w.use_(block, content_length, V::Priv);
-        let nested = w.module(block, "__blaze_block_1", V::Priv);
+        let nested = w.block(block, "__blaze_block_1");
         w.glob(nested, "super", V::Priv);
         w.use_as(nested, "self::OnlyInStreams", "SelfFromNested", V::Priv);
+        // A named child also skips the block on a written `super`. Shadow the target
+        // locally so counting physical parents would silently bind a different item.
+        w.item(nested, "OnlyInStreams", Namespace::Types, crate::DefKind::Other, V::Pub);
+        let named = w.module(nested, "child", V::Priv);
+        w.use_as(named, "super::OnlyInStreams", "FromParent", V::Priv);
         (w, root)
     };
-    let (w, root) = build("__blaze_block_0", "super::stream::ContentLength");
+    let (w, root) = build(true, "super::stream::ContentLength");
     agrees_world(&w, root);
-    let (w, root) = build("named", "super::super::stream::ContentLength");
+    let (w, root) = build(false, "super::super::stream::ContentLength");
     agrees_world(&w, root);
 }
 

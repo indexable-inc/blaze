@@ -295,11 +295,20 @@ impl<'a> CrateEnv<'a> {
     /// The environment of a crate with these facts.
     pub fn of(facts: EnvFacts<'a>, alloc: Alloc<'a>) -> Result<CrateEnv<'a>, CrateEnvError<'a>> {
         with alloc = alloc {
-            Self::build(facts)
+            #[cfg(feature = "build-script")]
+            let result = Self::build(facts, facts.seen, facts.script);
+            #[cfg(not(feature = "build-script"))]
+            let result = Self::build(facts, facts.seen);
+            result
         }
     }
 
-    fn build(facts: EnvFacts<'a>) -> Result<CrateEnv<'a>, CrateEnvError<'a>> using alloc: Alloc<'a> {
+    // Only the root and script are borrowed by the resulting environment.
+    fn build<'f>(
+        facts: EnvFacts<'f>,
+        seen: SeenRoot<'a>,
+        #[cfg(feature = "build-script")] script: Option<OutputsRef<'a>>,
+    ) -> Result<CrateEnv<'a>, CrateEnvError<'f>> using alloc: Alloc<'a> {
         // (name, value, the order it was given in): a later pair of one name wins.
         let mut given = guard(Vec::new(), alloc);
         let put_owned = |given: &mut Vec<Given<'a>>, name: GuardedString<'a>, value: GuardedString<'a>| {
@@ -313,7 +322,7 @@ impl<'a> CrateEnv<'a> {
         read_folder.push_str(folder);
         read_folder.push_str("/");
         let mut dir = GuardedString::new_in(alloc);
-        fmt::write(&mut dir, format_args!("{}", facts.seen)).expect("formatting the manifest directory");
+        fmt::write(&mut dir, format_args!("{}", seen)).expect("formatting the manifest directory");
         let mut manifest = GuardedString::with_capacity_in(dir.len() + "/Cargo.toml".len(), alloc);
         manifest.push_str(dir.as_str());
         manifest.push_str("/Cargo.toml");
@@ -334,7 +343,7 @@ impl<'a> CrateEnv<'a> {
                 }
             }
         }
-        if let SeenRoot::Member { .. } = facts.seen {
+        if let SeenRoot::Member { .. } = seen {
             put(&mut given.0, "CARGO_PRIMARY_PACKAGE", "1");
         }
         if let Some(bin) = facts.bin {
@@ -351,7 +360,7 @@ impl<'a> CrateEnv<'a> {
             }
         }
         #[cfg(feature = "build-script")]
-        if let Some(script) = facts.script {
+        if let Some(script) = script {
             put(&mut given.0, "OUT_DIR", script.out_dir());
             for (name, value) in script.env() {
                 put(&mut given.0, name, value);
@@ -366,7 +375,7 @@ impl<'a> CrateEnv<'a> {
             }
         }
         #[cfg(feature = "build-script")]
-        let has_script = facts.script.is_some();
+        let has_script = script.is_some();
         #[cfg(not(feature = "build-script"))]
         let has_script = false;
         if facts.build_script && !has_script {
@@ -384,11 +393,11 @@ impl<'a> CrateEnv<'a> {
             unknown,
             test_or_bench: facts.test_or_bench,
             bin_exes: GuardedString::from_str_in(facts.bin_exes.joined(), alloc),
-            seen: facts.seen,
+            seen,
             package,
             read_folder,
             #[cfg(feature = "build-script")]
-            script: facts.script,
+            script,
             crate_name: GuardedString::from_str_in(facts.crate_name, alloc),
             bin: facts.bin.map(|bin| GuardedString::from_str_in(bin, alloc)),
             build_script: facts.build_script,
@@ -476,49 +485,16 @@ impl<'a> CrateEnv<'a> {
     /// Copied whole into `alloc`, borrowing nothing of `self`.
     #[cfg(feature = "build-script")]
     pub fn joined<'b>(&self, script: OutputsRef<'b>, alloc: Bump<'b>) -> CrateEnv<'b> {
+        // Rebuild from the original facts. A previous script may have replaced a
+        // package variable or supplied a value the new script no longer emits.
         let bump = alloc;
-        with alloc = bump.alloc() {
-            self.join_script(script, bump)
-        }
-    }
-
-    #[cfg(feature = "build-script")]
-    fn join_script<'b>(&self, script: OutputsRef<'b>, bump: Bump<'b>) -> CrateEnv<'b> using alloc: Alloc<'b> {
-        let text = |s: &str| GuardedString::from_str_in(s, alloc);
-        // (name, value, the order it was given in): cargo's pairs first, then the script's.
-        let mut given = guard(Vec::with_capacity(self.vars.len() + 1), alloc);
-        for (name, value) in self.vars.iter() {
-            let order = given.0.len() as u32;
-            given.0.push((text(name.as_str()), text(value.as_str()), order));
-        }
-        let order = given.0.len() as u32;
-        given.0.push((text("OUT_DIR"), text(script.out_dir()), order));
-        for (name, value) in script.env() {
-            let order = given.0.len() as u32;
-            given.0.push((text(name), text(value), order));
-        }
-        let vars = collect_vars(&mut given.0);
-        let mut unknown: GuardedVec<'b, &'static str> = GuardedVec::with_capacity_in(self.unknown.len(), alloc);
-        unknown.extend(self.unknown.iter().copied().filter(|name| *name != "OUT_DIR"));
         let seen = match self.seen {
             SeenRoot::Package => SeenRoot::Package,
             SeenRoot::Git { dir } => SeenRoot::Git { dir: bump.alloc_str(dir) },
             SeenRoot::Member { dir } => SeenRoot::Member { dir: bump.alloc_str(dir) },
         };
-        let package = self.package.as_ref().map(|(name, version)| (text(name.as_str()), text(version.as_str())));
-        CrateEnv {
-            vars,
-            unknown,
-            test_or_bench: self.test_or_bench,
-            bin_exes: text(self.bin_exes.as_str()),
-            seen,
-            package,
-            read_folder: text(self.read_folder.as_str()),
-            script: Some(script),
-            crate_name: text(self.crate_name.as_str()),
-            bin: self.bin.as_ref().map(|bin| text(bin.as_str())),
-            build_script: self.build_script,
-            meta: self.meta_in(alloc),
+        with alloc = bump.alloc() {
+            CrateEnv::build(self.facts(), seen, Some(script)).expect("package version validated when the environment was built")
         }
     }
 
@@ -882,7 +858,7 @@ mod tests {
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
         let alloc = bump.alloc();
-        let printed = "cargo:rustc-env=VERSION=7\ncargo:rustc-env=CARGO_PKG_NAME=renamed\n";
+        let printed = "cargo:rustc-env=VERSION=7\ncargo:rustc-env=CARGO_PKG_NAME=renamed\ncargo:rustc-env=CARGO_PKG_LICENSE=MIT\n";
         let out = blaze_build_script::Outputs::read(printed.as_bytes(), "/out", blaze_build_script::instr::OutputLimits::DEFAULT, alloc).expect("the instructions read");
         let mut bytes = super::guard(super::Vec::new(), alloc);
         with alloc = alloc { out.encode(&mut bytes.0) }
@@ -895,7 +871,17 @@ mod tests {
         assert_eq!(joined.get("CARGO_PKG_NAME"), Ok(Some("renamed")), "the script's pair is given after cargo's");
         let whole = CrateEnv::of(EnvFacts { build_script: true, script: Some(record), ..facts("1.0.0") }, alloc).expect("a SemVer version");
         assert!(joined.vars().eq(whole.vars()), "the join differs from `of` with the record");
+        assert!(joined.unknown().eq(whole.unknown()));
         assert!(joined.script().is_some());
+        let empty = blaze_build_script::Outputs::read(b"", "/new", blaze_build_script::instr::OutputLimits::DEFAULT, alloc).expect("empty output");
+        let mut replacement = super::guard(super::Vec::new(), alloc);
+        with alloc = alloc { empty.encode(&mut replacement.0) }
+        let next = blaze_build_script::OutputsRef::open(bump.alloc_slice_copy(&replacement.0)).expect("new record");
+        let updated = joined.joined(next, bump);
+        assert_eq!(updated.get("CARGO_PKG_NAME"), Ok(Some("tempo-node")));
+        assert_eq!(updated.get("VERSION"), Ok(None));
+        assert_eq!(updated.get("CARGO_PKG_LICENSE"), Err(EnvUnknown));
+        assert_eq!(updated.get("OUT_DIR"), Ok(Some("/new")));
     }
 
     /// Expected line: `test crate_env::tests::a_copied_environment_answers_alone ... ok`.

@@ -285,7 +285,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// solve's `Cells` borrow its locals, as `decide::check`'s report does).
     pub(crate) fn links_agree<'o>(&self, alloc: Alloc<'a>, report: Alloc<'o>) -> Result<Agreed, Disagreement<'o, N>> {
         let mut totals = Agreed::default();
-        let ix = self.write_index(self.alloc);
+        let ix = self.write_index(self.alloc).map_err(|module| Disagreement::Unwritten(TablesError {
+            module, error: blaze_surface::BuildError::TooLarge { table: "textual cut" },
+        }))?;
         let mut old = ABTreeMap::new_in(alloc);
         for (&key, &m) in self.by_key.iter() {
             let md = &self.modules[m as usize];
@@ -458,11 +460,11 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     }
 
     /// Whether the module just below `at` on `chain` (a module first, its root last: the child
-    /// a textual walk came up from) is a block's module ([`crate::blocks::is_block_module`]).
+    /// a textual walk came up from) is a block's module ([`Cells::anonymous`]).
     fn block_below(&self, chain: &[ItemKey], at: ItemKey) -> bool {
         let Some(i) = chain.iter().position(|&k| k == at) else { return false };
         let Some(&child) = i.checked_sub(1).and_then(|c| chain.get(c)) else { return false };
-        self.by_key.get(&child).is_some_and(|&m| self.modules[m as usize].name.is_some_and(|n| crate::blocks::is_block_module(n.as_ref())))
+        self.by_key.get(&child).is_some_and(|&m| self.anonymous(m))
     }
 
     /// Counts one lookup, or stops with the disagreement.

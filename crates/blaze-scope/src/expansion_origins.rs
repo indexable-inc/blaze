@@ -118,13 +118,19 @@ pub fn write_bytes<'a>(
     // `None`: a check call (never expanded) or an input that is no slice of its text.
     let place = place.ok_or(OriginsError::InputNotInText { call })?;
     let text = place.text.ok_or(OriginsError::Unplaced { call })?;
+    if place.input_start.checked_add(place.input_len).is_none() {
+        return Err(OriginsError::InputNotInText { call });
+    }
     let (tag, file, parent) = match text {
         At::File(file) => (0u32, file, [0u8; 32]),
         At::Expansion(parent) => (1, 0, parent.0.0),
     };
     let name_len = u32::try_from(macro_name.len()).map_err(|_| OriginsError::Column { call: Some(call), error: ColumnError::TooLarge { at: macro_name.len() } })?;
     with alloc = alloc {
-        let capacity = FIXED + pad4(macro_name.len()) + 4 + column.rows().len() * blaze_expand::origin_column::ROW;
+        let capacity = column.rows().len().checked_mul(blaze_expand::origin_column::ROW)
+            .and_then(|rows| rows.checked_add(FIXED + pad4(macro_name.len()) + 8))
+            .filter(|&len| len <= isize::MAX as usize)
+            .ok_or(OriginsError::Column { call: Some(call), error: ColumnError::TooLarge { at: column.rows().len() } })?;
         let mut out = guard(Vec::with_capacity(capacity), alloc);
         out.0.extend_from_slice(&tag.to_le_bytes());
         out.0.extend_from_slice(&file.to_le_bytes());
@@ -311,7 +317,9 @@ fn call_len(bytes: &[u8]) -> Result<usize, OriginsError> {
         return Err(OriginsError::Short { len: bytes.len(), want: FIXED });
     }
     // The path's length is the sixth word after the 40 bytes of tag, file and calling call.
-    let column_at = FIXED + pad4(u32_at(bytes, 40 + 4 * 5) as usize);
+    let path_len = u32_at(bytes, 40 + 4 * 5) as usize;
+    let column_at = path_len.checked_add(FIXED + 3)
+        .ok_or(OriginsError::Short { len: bytes.len(), want: usize::MAX })? & !3;
     if bytes.len() < column_at {
         return Err(OriginsError::Short { len: bytes.len(), want: column_at });
     }
@@ -329,7 +337,10 @@ impl<'s> OriginsView<'s> {
     /// [`OriginsView::open`] of the two joined.
     pub fn open_parts(call: &'s [u8], column: &'s [u8]) -> Result<OriginsView<'s>, OriginsError> {
         let CallView { text, item, input_start, input_len, shape, implicit, macro_name } = CallView::open(call)?;
-        let (column, _) = OriginsRef::open(column).map_err(|error| OriginsError::Column { call: None, error })?;
+        let (column, rest) = OriginsRef::open(column).map_err(|error| OriginsError::Column { call: None, error })?;
+        if !rest.is_empty() {
+            return Err(OriginsError::Head { what: "trailing bytes after origin column", word: u32::try_from(rest.len()).unwrap_or(u32::MAX) });
+        }
         Ok(OriginsView { text, item, input_start, input_len, shape, implicit, macro_name, column })
     }
 }
@@ -362,11 +373,16 @@ impl<'s> CallView<'s> {
         let mut key = [0u8; 32];
         key.copy_from_slice(&bytes[8..40]);
         let text = match u32_at(bytes, 0) {
+            0 if key != [0; 32] => return Err(OriginsError::Head { what: "file tag with expansion parent", word: 0 }),
             0 => At::File(u32_at(bytes, 4)),
+            1 if u32_at(bytes, 4) != 0 => return Err(OriginsError::Head { what: "file index for an expansion", word: u32_at(bytes, 4) }),
             1 => At::Expansion(ItemKey(ContentId(key))),
             word => return Err(OriginsError::Head { what: "text tag", word }),
         };
         let word = |k: usize| u32_at(bytes, 40 + 4 * k);
+        if word(1).checked_add(word(2)).is_none() {
+            return Err(OriginsError::Head { what: "input length overflowing its item", word: word(2) });
+        }
         let shape = InputShape::of_word(word(3)).ok_or(OriginsError::Head { what: "input shape", word: word(3) })?;
         let implicit = match word(4) {
             0 => false,
@@ -377,6 +393,22 @@ impl<'s> CallView<'s> {
         let macro_name = core::str::from_utf8(&bytes[FIXED..name_end]).map_err(|_| OriginsError::Head { what: "macro path (not UTF-8)", word: word(5) })?;
         Ok(CallView { text, item: ItemIndex(word(0)), input_start: word(1), input_len: word(2), shape, implicit, macro_name })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn origins_reject_inconsistent_places_and_trailing_column_bytes() {
+    let mut call = [0u8; FIXED];
+    assert!(OriginsView::open_parts(&call, &[0; 8]).is_ok());
+    assert!(OriginsView::open_parts(&call, &[0; 9]).is_err());
+    call[8] = 1;
+    assert!(CallView::open(&call).is_err());
+    call[8] = 0;
+    call[44..48].copy_from_slice(&u32::MAX.to_le_bytes());
+    call[48] = 1;
+    assert!(CallView::open(&call).is_err());
+    call[60..64].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(split(&call), Err(OriginsError::Short { .. })));
 }
 
 #[cfg(test)]

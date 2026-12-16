@@ -62,16 +62,24 @@ fn textual_table<'n, 'o, N: crate::Name>(scope: &'n ScopeBuilder<N>) -> Option<G
     }
     for m in scope.marks.iter() {
         b.mark(m.child, m.len);
-        let len = m.len as usize;
+    }
+    // Only a redefinition can require a cut row. Between consecutive definitions at j and
+    // k, exactly the marks with j < len <= k see j. Visit only those marks for each pair;
+    // LinksBuilder sorts the resulting rows by cell independently of visitation order.
+    if places.len() < scope.textual.len() && !scope.marks.is_empty() {
+        let mut marks: GuardedVec<'o, (usize, ItemKey)> = GuardedVec::with_capacity_in(scope.marks.len(), alloc);
+        marks.extend(scope.marks.iter().map(|m| (m.len as usize, m.child)));
+        marks.sort_unstable_by_key(|m| m.0);
         for at in places.values() {
-            // Seen before the line: the places below `len`; a cut only where some are not.
-            let seen = at.partition_point(|&i| i < len);
-            if seen == 0 || seen == at.len() {
-                continue;
+            for pair in at.windows(2) {
+                let j = pair[0];
+                let start = marks.partition_point(|m| m.0 <= j);
+                let end = marks.partition_point(|m| m.0 <= pair[1]);
+                let t = &scope.textual[j];
+                for &(_, child) in &marks[start..end] {
+                    b.textual(textual_cut_key(child, t.name.as_ref()).0, t.name.as_ref(), def_of(t), t.expansion, j as u32, at[0] as u32);
+                }
             }
-            let j = at[seen - 1];
-            let t = &scope.textual[j];
-            b.textual(textual_cut_key(m.child, t.name.as_ref()).0, t.name.as_ref(), def_of(t), t.expansion, j as u32, at[0] as u32);
         }
     }
     Some(guard(b, alloc))
@@ -116,7 +124,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         can().find(|&j| binds(j) == Some(true)).or_else(|| can().find(|&j| binds(j).is_none())).or_else(|| can().next())
     }
 
-    /// The path kind a row holds for import `j`: as written, except in a block's module, where a
+    /// The path kind a row holds for import `j`: as written, except in or below a block, where a
     /// written `self` or `super` passes over the blocks around it ([`Cells::up`]) and the row
     /// holds its steps up the module's own chain, which the lookup (links.rs `walk`) takes as
     /// they stand. The Reference, `paths.qualifiers.mod-self` ("`self` resolves the path relative
@@ -126,26 +134,27 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// it the lookup took `super` from a block as the body's module (h2's `use
     /// super::stream::ContentLength;` in `fn send_request`, tokio's `use super::block::Read;`,
     /// alloy's derive-written `const _: () = { use super::*; .. }`: absent; tempo, 21 Nov).
-    fn table_kind(&self, j: ItemId) -> PathKind {
+    fn table_kind(&self, j: ItemId) -> Result<PathKind, BuildError> {
         let it = &self.items[j as usize];
         let n = match it.kind {
             PathKind::SelfMod => 0,
             PathKind::Super(n) => n,
-            kind => return kind,
+            PathKind::Plain | PathKind::Crate | PathKind::Abs | PathKind::DollarCrate(_) => return Ok(it.kind),
         };
-        if !self.anonymous(it.module) || self.lexical_glob(j) {
-            return it.kind;
+        if self.lexical_glob(j) {
+            return Ok(it.kind);
         }
-        let chain = &self.modules[it.module as usize].chain;
-        // Past the root: a step count past the chain, which the lookup answers as nowhere.
-        let past = PathKind::Super(u8::try_from(chain.len()).unwrap_or(u8::MAX));
-        let Some(to) = self.up(it.module, n) else { return past };
-        let to = self.modules[to as usize].key;
-        match chain.iter().position(|&k| k == to) {
-            Some(0) => PathKind::SelfMod,
-            Some(steps) => u8::try_from(steps).map_or(past, PathKind::Super),
-            // `up` walks parents, each on the chain: never.
-            None => past,
+        // An ancestor's chain is a suffix. A walk past the root must still land outside
+        // the chain after encoding, even when there are more than 255 physical levels.
+        let depth = self.modules[it.module as usize].chain.len();
+        let steps = match self.up(it.module, n) {
+            Some(to) => depth - self.modules[to as usize].chain.len(),
+            None => depth,
+        };
+        match u8::try_from(steps) {
+            Ok(0) => Ok(PathKind::SelfMod),
+            Ok(steps) => Ok(PathKind::Super(steps)),
+            Err(_) => Err(BuildError::Disagrees { table: "links", what: "physical module depth does not fit a super path" }),
         }
     }
 
@@ -160,7 +169,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         alloc: Alloc<'o>,
         visit: &mut dyn FnMut(Tables<'_, 'o>) -> Result<(), BuildError>,
     ) -> Result<(), TablesError> {
-        let ix = self.write_index(self.alloc);
+        let ix = self.write_index(self.alloc).map_err(|module| TablesError {
+            module, error: BuildError::TooLarge { table: "textual cut" },
+        })?;
         let mut anon: GuardedVec<'o, GuardedVec<'o, ItemId>> = GuardedVec::with_capacity_in(self.modules.len(), alloc);
         for _ in 0..self.modules.len() {
             anon.push(GuardedVec::new_in(alloc));
@@ -216,7 +227,10 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             // path; its decided value is the `Imports` row of the cell (rule 21).
             if let Some(vp) = self.vis_paths.get(&(m, ns, written_name)) {
                 table.def_written_vis(cell, ns, name, def, vp.kind, vp.segments.iter().map(|s| s.as_ref()), origin, depth);
-                imports.resolved(cell, ns, def, vis, DECLARED_VIS);
+                match self.entry_vis_final(m, ns, written_name, vis) {
+                    Some(final_vis) => imports.resolved(cell, ns, def, final_vis, DECLARED_VIS),
+                    None => imports.undecided(),
+                }
             } else {
                 table.def(cell, ns, name, def, vis, origin, depth);
             }
@@ -228,21 +242,20 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         let mut resolved: ABTreeSet<'o, [u8; 16]> = ABTreeSet::new_in(alloc);
         for (bound, ids) in md.named.iter() {
             let name: &'s str = bound.as_ref();
-            for &j in ids.iter() {
+            // Select the row once per namespace, even if many imports bind this spelling.
+            for ns in NAMESPACES {
+                let Some(j) = self.row_import(ids, ns) else { continue };
+                let cell = cell_key(ns, name).0;
+                if !taken.insert(cell) {
+                    continue;
+                }
                 let it = &self.items[j as usize];
                 let depth = self.depth_u16(it.at);
-                for &ns in self.import_namespaces(j) {
-                    // Each namespace's row is its own import's ([`Cells::row_import`]).
-                    if self.row_import(ids, ns) != Some(j) {
-                        continue;
-                    }
-                    let cell = cell_key(ns, name).0;
-                    if !taken.insert(cell) {
-                        continue;
-                    }
-                    let table = if depth == 0 { &mut outline } else { made.get_or_insert_with(|| LinksBuilder::new(md.key, Table::Made)) };
-                    table.path(cell, ns, name, self.table_kind(j), it.segments.iter().map(|s| s.as_ref()), it.vis, Origin::Import, depth);
-                }
+                let table = if depth == 0 { &mut outline } else { made.get_or_insert_with(|| LinksBuilder::new(md.key, Table::Made)) };
+                table.path(cell, ns, name, self.table_kind(j)?, it.segments.iter().map(|s| s.as_ref()), it.vis, Origin::Import, depth);
+            }
+            for &j in ids.iter() {
+                let it = &self.items[j as usize];
                 match it.outcome {
                     Some(Outcome::Named(b)) => {
                         for ns in NAMESPACES {
@@ -267,7 +280,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             let it = &self.items[j as usize];
             let depth = self.depth_u16(it.at);
             let table = if depth == 0 { &mut outline } else { made.get_or_insert_with(|| LinksBuilder::new(md.key, Table::Made)) };
-            table.glob_path(self.table_kind(j), it.segments.iter().map(|s| s.as_ref()), it.vis, depth);
+            table.glob_path(self.table_kind(j)?, it.segments.iter().map(|s| s.as_ref()), it.vis, depth);
             match (md.edges.get(&it.index), it.outcome) {
                 (Some(&(source, _)), _) => imports.glob_source(self.modules[source as usize].key),
                 (None, Some(Outcome::Failed(why))) => imports.finding(it.index, it.seg, why),

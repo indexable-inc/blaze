@@ -37,9 +37,6 @@ fn surfaces(w: &World) -> Result<Vec<(CrateItemKey, MemSurface<'static>)>, Strin
     Ok(out)
 }
 
-/// `fixtures::prelude`'s place in `fixtures::all`.
-const PRELUDE: usize = 8;
-
 /// `fixtures::negative`'s place (a lookup past the `#[macro_use]` prelude to the standard one).
 const NEGATIVE: usize = 14;
 
@@ -48,8 +45,7 @@ const NEGATIVE: usize = 14;
 #[test]
 fn every_resolved_scope_round_trips_through_its_record() {
     for (i, w) in fixtures::all().iter().enumerate() {
-        // PRELUDE: CELLS GAP G5 (an import under the preludes left unknown).
-        if i == PRELUDE || i == NEGATIVE {
+        if i == NEGATIVE {
             continue;
         }
         let solved = solve(w, None).unwrap_or_else(|e| panic!("fixture {i}: {e}"));

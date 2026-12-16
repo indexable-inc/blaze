@@ -1,7 +1,7 @@
 //! A body's macro calls resolved by the names library: [`Scoped`] is the [`MacroNames`] of
 //! one module, which a [`blaze_zir::body::by_name::ByName`] made with `with_names` expands through. A
 //! call's path becomes a [`Written`] path and goes to blaze-scope's
-//! `Names::macro_definition`, the one place a macro's source becomes a definition (the names
+//! `Names::definition_at`, the one place a macro's source becomes a definition (the names
 //! fill builds its own there too, so an item and a body never disagree on what a path names).
 //!
 //! Where a path is resolved (the Reference, "Macros By Example", Hygiene: "By default, all
@@ -25,11 +25,11 @@
 
 use blaze_expand::{DefAt, DefSite, Export, LocalInner, MacroDefinition, ProcKind};
 use blaze_own::{Alloc, LinearGuard, cap::Vec};
-use crate::names::{Why, Written};
+use crate::names::{PathError as NameError, Unheld, Why, Written};
 // The one home of the prepared definitions, shared with the item-position expansions.
 pub use crate::prepares::Prepares;
 use crate::prepares::Kept;
-use crate::resolve::{ExpandNote, ItemAt, MacroDefError, Names};
+use crate::resolve::{ExpandNote, MacroDefError, Names};
 use crate::task::{MacroBody, MacroSrc};
 use crate::{CallShape, Namespace, PathKind};
 use blaze_surface::ItemKey;
@@ -46,7 +46,7 @@ pub fn macro_lookup_error(error: MacroDefError<'_>) -> MacroLookupError<'_> {
                 Why::NotFound => MacroLookupError::NotFound(path),
                 Why::NotRead { .. } => MacroLookupError::Need(path),
                 Why::Refused { .. } => MacroLookupError::RefusedPath(path),
-                _ => MacroLookupError::Path(path),
+                Why::Private | Why::Ambiguous | Why::NotAModule | Why::SuperPastRoot | Why::Unbounded | Why::Empty => MacroLookupError::Path(path),
             }
         }
         MacroDefError::NoSource { krate, .. } => MacroLookupError::NoSource { krate },
@@ -106,8 +106,27 @@ where
     }
 }
 
-impl<'d, 'p: 'd> MacroNames<'d> for Scoped<'d, 'p> {
-    fn resolve<'a>(&self, path: &str, at: PathAt, kind: ProcKind, alloc: Alloc<'a>) -> Result<Resolved<'d, 'a>, NoMacro<'a>>
+/// A module lookup tied to one held body, including calls without a block module.
+pub struct BodyScoped<'d, 'p: 'd> {
+    scope: Scoped<'d, 'p>,
+    cut: Option<u32>,
+}
+
+impl<'d, 'p: 'd> Scoped<'d, 'p> {
+    /// Use the body's own source position. A module alone cannot distinguish two
+    /// functions separated by a `macro_rules!` definition.
+    pub fn for_body(self, body: ItemKey) -> Result<BodyScoped<'d, 'p>, NameError> {
+        let missing = NameError { module: self.module, at: 0, why: Why::NotRead { module: body, layer: Unheld::Step } };
+        let bodies = &self.names.krate(self.names.crate_of(body).ok_or(missing)?).bodies;
+        let index = bodies.binary_search_by_key(&body, |b| b.src.key).map_err(|_| missing)?;
+        let held = &bodies[index];
+        if held.src.module != self.module {
+            return Err(missing);
+        }
+        Ok(BodyScoped { scope: self, cut: held.cut })
+    }
+
+    fn resolve_at<'a>(&self, path: &str, at: PathAt, kind: ProcKind, alloc: Alloc<'a>, body: Option<&BodyScoped<'d, 'p>>) -> Result<Resolved<'d, 'a>, NoMacro<'a>>
     where
         'd: 'a,
     {
@@ -127,7 +146,7 @@ impl<'d, 'p: 'd> MacroNames<'d> for Scoped<'d, 'p> {
         let site = blaze_zir::body::mark_site::site_of(at.mark, first, absolute, self.module).map_err(NoMacro::Site)?;
         let local_inner_krate = match (kind, site.dollar_crate) {
             (ProcKind::FnLike, None) => blaze_zir::body::mark_site::local_inner_crate(at.mark, first, segments.len(), absolute),
-            _ => None,
+            (ProcKind::Attr | ProcKind::Derive, _) | (ProcKind::FnLike, Some(_)) => None,
         };
         let (written_kind, rest) = match (first, site.dollar_crate, local_inner_krate) {
             _ if absolute => (PathKind::Abs, 0),
@@ -152,24 +171,34 @@ impl<'d, 'p: 'd> MacroNames<'d> for Scoped<'d, 'p> {
             ProcKind::Attr => CallShape::Attr,
             ProcKind::Derive => CallShape::Derive,
         };
-        let module = site.module;
-        // The defining item first: a `macro_rules!` or `macro` is prepared once, by its key.
-        let found = self.prepared.map(|prepared| (prepared, self.names.item_at(module, Namespace::Macros, written, alloc)));
-        let rules_item = match found {
-            Some((prepared, Ok(ItemAt { def, macro_src: Some(MacroSrc { body: MacroBody::Rules(_) | MacroBody::Macro2 { .. }, .. }), .. }))) => {
-                if let Some(kept) = prepared.get(def.key) {
+        let call_site = blaze_zir::body::by_name::call_site_path(path, at.mark);
+        let module = if call_site { at.block.unwrap_or(site.module) } else { site.module };
+        // Resolve once. The prepared key and its source must agree even under shadowing.
+        let found = match body {
+            Some(body) if call_site && module == self.module => self.names.macro_at_cut(module, written, body.cut, alloc),
+            Some(_) | None => self.names.item_at(module, Namespace::Macros, written, alloc),
+        }
+        .and_then(|item| item.for_call(module, written.segments.len(), shape))
+        .map_err(|error| NoMacro::Names(macro_lookup_error(MacroDefError::Path(error))))?;
+        let rules_item = match (self.prepared, found.macro_src) {
+            (Some(prepared), Some(MacroSrc { body: MacroBody::Rules(_) | MacroBody::Macro2 { .. }, .. })) => {
+                if let Some(kept) = prepared.get(found.def.key) {
                     return Ok(resolved(kept));
                 }
-                Some((prepared, def.key))
+                Some((prepared, found.def.key))
             }
-            _ => None,
+            (None, _) | (Some(_), None) => None,
+            (Some(_), Some(MacroSrc {
+                body: MacroBody::BuiltinFn(_) | MacroBody::BuiltinDerive { .. } | MacroBody::BuiltinOther(_) | MacroBody::Proc { .. },
+                ..
+            })) => None,
         };
         let names: &Names<'p> = self.names;
         let built = match rules_item {
-            Some((prepared, item)) => names.macro_definition(module, shape, written, prepared.alloc()).map(|def| resolved(prepared.keep(item, def))),
+            Some((prepared, item)) => names.definition_at(found, shape, prepared.alloc()).map(|def| resolved(prepared.keep(item, def))),
             None => {
                 let names: &Names<'a> = names;
-                names.macro_definition(module, shape, written, alloc).map(Resolved::Def)
+                names.definition_at(found, shape, alloc).map(Resolved::Def)
             }
         };
         match built {
@@ -197,6 +226,28 @@ impl<'d, 'p: 'd> MacroNames<'d> for Scoped<'d, 'p> {
             }
             Err(e) => Err(NoMacro::Names(macro_lookup_error(e))),
         }
+    }
+}
+
+impl<'d, 'p: 'd> MacroNames<'d> for BodyScoped<'d, 'p> {
+    fn resolve<'a>(&self, path: &str, at: PathAt, kind: ProcKind, alloc: Alloc<'a>) -> Result<Resolved<'d, 'a>, NoMacro<'a>>
+    where
+        'd: 'a,
+    {
+        self.scope.resolve_at(path, at, kind, alloc, Some(self))
+    }
+
+    fn local_site(&self) -> Option<DefSite> {
+        self.scope.local_site()
+    }
+}
+
+impl<'d, 'p: 'd> MacroNames<'d> for Scoped<'d, 'p> {
+    fn resolve<'a>(&self, path: &str, at: PathAt, kind: ProcKind, alloc: Alloc<'a>) -> Result<Resolved<'d, 'a>, NoMacro<'a>>
+    where
+        'd: 'a,
+    {
+        self.resolve_at(path, at, kind, alloc, None)
     }
 
     /// The crate of the body's module.

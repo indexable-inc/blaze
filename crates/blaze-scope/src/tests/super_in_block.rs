@@ -48,6 +48,12 @@ pub mod outer {
         pub fn h() { pub(super) struct PS; pub(self) struct PSelf; struct Priv; m!(); }
     }
 }
+pub mod __blaze_block_0 {
+    pub fn f() {
+        mod __blaze_block_1 { pub struct Real; }
+        { struct Inner; }
+    }
+}
 ";
 
 static TEXTS: Texts = Texts(&[&[("/user/lib.rs", TEXT)]]);
@@ -134,7 +140,24 @@ fn written_self_and_super_in_a_block_name_the_module_around_the_body() {
     let block_p = made_under(c, p, "__blaze_block_0");
     let in_outer = def(block_n, written(PathKind::Plain, &["InOuter"]));
 
+    // A user module precedes an anonymous sibling with exactly the same rendered name.
+    // Only the user module binds that name. The block keeps the key computed by body lowering.
+    let named = plain(&["__blaze_block_0"]);
+    let body = made_under(c, named, "__blaze_block_0");
+    let inner = crate::task::key_of(c.key, body, "mod", "__blaze_block_1", 0);
+    let sibling = def(body, written(PathKind::Plain, &["__blaze_block_1"]));
+    assert_ne!(sibling, inner);
+    for (module, anonymous) in [(named, false), (body, true), (sibling, false), (inner, true)] {
+        assert_eq!(World::<&'static str>::anonymous(&fresh, module), anonymous);
+        assert_eq!(World::<&'static str>::anonymous(&read, module), anonymous);
+    }
+    let real = def(sibling, written(PathKind::Plain, &["Real"]));
+    let local = def(inner, written(PathKind::Plain, &["Inner"]));
+
     let probes = [
+        Probe { what: "user module keeps self", module: sibling, kind: PathKind::SelfMod, segments: &["Real"], want: Want::Is(real) },
+        Probe { what: "only the named sibling binds", module: body, kind: PathKind::Plain, segments: &["__blaze_block_1", "Real"], want: Want::Is(real) },
+        Probe { what: "block keeps its own scope", module: inner, kind: PathKind::Plain, segments: &["Inner"], want: Want::Is(local) },
         // tokio's shape: the import, and the same path walked by the names library.
         Probe { what: "a: use super::block::Read", module: block_a, kind: PathKind::Plain, segments: &["Read"], want: Want::Is(read_enum) },
         Probe { what: "a: super::block::Read walked", module: block_a, kind: PathKind::Super(1), segments: &["block", "Read"], want: Want::Is(read_enum) },

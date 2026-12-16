@@ -127,6 +127,18 @@ fn underscore_import_brings_a_trait_into_scope() {
     assert!(s.errors(root).is_empty(), "{:?}", s.errors(root));
 }
 
+#[test]
+fn an_anonymous_reexport_cannot_widen_the_traits_visibility() {
+    let mut w = World::new();
+    let root = w.root(1, Edition::E2021);
+    let a = w.module(root, "a", V::Pub);
+    w.item(a, "T", Namespace::Types, DefKind::Trait, V::Priv);
+    w.use_leaf(a, "self::T", crate::UseForm::Named { rename: crate::Rename::Underscore, types_only: false }, V::Pub);
+    let s = solved(&w);
+    assert!(s.errors(a).iter().any(|e| matches!(e, ScopeError::WiderReexport { .. })));
+    assert_eq!(s.scope(a).traits[0].vis, Visibility::Restricted(a));
+}
+
 /// Rule: a `#[macro_export]` macro an expansion writes is exported from the crate, listed by
 /// the module it was written in for the crate's records.
 #[test]
@@ -244,6 +256,25 @@ fn builtin_types_are_the_last_layer() {
     assert!(bool_def.is_some_and(crate::is_builtin_type));
     assert_eq!(s.def(p, Namespace::Types, "bool"), bool_def);
     assert_eq!(s.def(root, Namespace::Types, "byte"), Some(u8_mod));
+}
+
+#[test]
+fn dollar_crate_visibility_requires_the_defining_crate() {
+    let mut w = World::new();
+    let root = w.root(1, Edition::E2021);
+    let a = w.module(root, "a", V::Pub);
+    let b = w.module(a, "b", V::Pub);
+    for (name, krate) in [("local", 1), ("foreign", 2)] {
+        w.fun(b, name, V::In("crate::a"));
+        let item = w.d(b).items.last_mut().expect("function");
+        let crate::WrittenVis::In(path) = &mut item.vis else { panic!("restricted function") };
+        path.kind = crate::PathKind::DollarCrate(super::crate_key(krate));
+    }
+    let s = solved(&w);
+    let vis = |name: N| s.scope(b).get(Namespace::Values, name).map(|b| b.vis);
+    assert_eq!(vis("local"), Some(Visibility::Restricted(a)));
+    assert_eq!(vis("foreign"), Some(Visibility::Restricted(b)));
+    assert_eq!(s.errors(b).iter().filter(|e| matches!(e, ScopeError::RestrictedNotAncestor { .. })).count(), 1);
 }
 
 /// Rule: `pub(in path)` names a module by path, an alias of an ancestor included (Reference

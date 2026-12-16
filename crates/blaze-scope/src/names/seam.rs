@@ -35,8 +35,10 @@ pub trait ScopeRead<'w, N>: Copy {
     /// The latest `macro_rules!` named `name` visible at the end of its textual scope (`None`)
     /// or at the `mod` line of `child`: the definition and its call shapes.
     fn textual(self, child: Option<ItemKey>, name: N) -> Option<(ItemKey, MacroShapes)>;
-    /// Whether it marks a place in its textual sequence for `child`: a `mod` line of it. A
-    /// body's outermost written block has none (blocks.rs: its `mod` is dropped).
+    /// The latest matching definition in the first `len` entries. Outer `None`
+    /// means the sequence cannot supply that many definitions.
+    fn textual_prefix(self, len: u32, name: N) -> Option<Option<(ItemKey, MacroShapes)>>;
+    /// Whether it marks a place for a child module or body block.
     fn marked(self, child: ItemKey) -> bool;
     /// Each trait it binds in the type namespace and each `use .. as _` import's trait.
     fn each_trait(self, each: &mut dyn FnMut(TraitEntry));
@@ -96,6 +98,11 @@ impl<'w, N: Name> ScopeRead<'w, N> for &'w ScopeBuilder<N> {
         ScopeBuilder::mark(self, child).is_some()
     }
 
+    fn textual_prefix(self, len: u32, name: N) -> Option<Option<(ItemKey, MacroShapes)>> {
+        let prefix = self.textual.get(..len as usize)?;
+        Some(prefix.iter().rev().find(|d| d.name == name).map(|d| (d.def, d.shapes)))
+    }
+
     fn each_trait(self, each: &mut dyn FnMut(TraitEntry)) {
         for entry in self.bindings.iter() {
             if entry.ns == Namespace::Types && entry.binding.def.kind == DefKind::Trait {
@@ -127,6 +134,14 @@ impl<'w, N: Name> ScopeRead<'w, N> for ScopeView<'w> {
 
     fn marked(self, child: ItemKey) -> bool {
         ScopeView::mark(&self, child).is_some()
+    }
+
+    fn textual_prefix(self, len: u32, name: N) -> Option<Option<(ItemKey, MacroShapes)>> {
+        let defs = ScopeView::textual(&self);
+        if len as usize > defs.len() {
+            return None;
+        }
+        Some(defs.take(len as usize).filter(|d| d.name == name.as_ref()).last().map(|d| (d.def, d.shapes)))
     }
 
     fn each_trait(self, each: &mut dyn FnMut(TraitEntry)) {

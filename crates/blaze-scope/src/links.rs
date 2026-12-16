@@ -29,6 +29,7 @@
 //! of the made table; the preludes, `$crate`, a `use` of an extern crate and an enum's variants
 //! (each an [`Unfollowed`] kind the core keeps).
 
+use blaze_hash::HashMap;
 use blaze_id::{CrateItemKey, ItemKey};
 use blaze_own::Alloc;
 use blaze_surface::{
@@ -301,7 +302,18 @@ pub fn lookup<'b>(
     log: &mut GuardedVec<'_, CellRead>,
     stack: &mut GuardedVec<'_, (ItemKey, CellKey)>,
 ) -> Result<Hop, LookupError> {
-    Ok(lookup_name(tables, module, ns, cell_key(ns, name), log, stack)?.0)
+    let done = HashMap::new_in(stack.allocator());
+    let mut state = Lookup { path: stack, done, cyclic: false, peak: 0 };
+    Ok(lookup_name(tables, module, ns, cell_key(ns, name), log, &mut state)?.0)
+}
+
+/// A completed acyclic walk is independent of its caller. Its reads are already
+/// in this lookup's log. Keep its height so reuse cannot bypass MAX_HOPS.
+struct Lookup<'s, 'a> {
+    path: &'s mut GuardedVec<'a, (ItemKey, CellKey)>,
+    done: HashMap<(ItemKey, Namespace, CellKey), (Hop, Via, usize), Alloc<'a>>,
+    cyclic: bool,
+    peak: usize,
 }
 
 /// Where a [`Hop::Found`] binding stands in the module asked: a row of its outline (its own
@@ -321,7 +333,7 @@ fn lookup_in<'b>(
     ns: Namespace,
     cell: CellKey,
     log: &mut GuardedVec<'_, CellRead>,
-    stack: &mut GuardedVec<'_, (ItemKey, CellKey)>,
+    stack: &mut Lookup<'_, '_>,
 ) -> Result<(Hop, Via), LookupError> {
     let Some(outline) = tables.table(module, Table::Outline) else {
         return Ok((Hop::Unfollowed(module, Unfollowed::Unheld), Via::Text));
@@ -353,8 +365,17 @@ fn lookup_in<'b>(
             TargetView::Path { kind, segments } => match follow(tables, module, kind, segments, ns, log, stack)? {
                 // A `use` is as visible as the narrower of itself and its target (E0364, E0365).
                 Hop::Found(p) => return Ok((Hop::Found(Passed { vis: Visibility::narrower(vis, p.vis, asker), ..p }), via)),
-                // A `use` that names nothing in this namespace binds nothing in it: the globs may.
-                Hop::NotInTables => break,
+                // The path row covers the import, but a miss in this namespace
+                // also depends on this table's globs (including there being none).
+                // A missing cell reads precisely that digest. No import binds
+                // the empty spelling; refuse a key collision before using it.
+                Hop::NotInTables => {
+                    let probe = cell_key(ns, "");
+                    if view.get(probe.0).map_err(refused)?.is_some() {
+                        return Err(refused(TableRefused { what: "a link occupies the empty-name glob probe" }));
+                    }
+                    log.push(CellRead { module, record: Record::Links(view.table()), cell: probe, seen: view.part(probe.0) });
+                }
                 h @ Hop::Unfollowed(..) => return Ok((h, via)),
             },
         }
@@ -448,17 +469,38 @@ fn lookup_name<'b>(
     ns: Namespace,
     cell: CellKey,
     log: &mut GuardedVec<'_, CellRead>,
-    stack: &mut GuardedVec<'_, (ItemKey, CellKey)>,
+    stack: &mut Lookup<'_, '_>,
 ) -> Result<(Hop, Via), LookupError> {
-    if stack.iter().any(|&(m, c)| m == module && c == cell) {
+    if stack.path.iter().any(|&(m, c)| m == module && c == cell) {
+        stack.cyclic = true;
         return Ok((Hop::NotInTables, Via::Later));
     }
-    if stack.len() >= MAX_HOPS {
+    let depth = stack.path.len();
+    if depth >= MAX_HOPS {
         return Err(LookupError::TooDeep { module });
     }
-    stack.push((module, cell));
+    let key = (module, ns, cell);
+    if let Some(&(hop, via, height)) = stack.done.get(&key) {
+        if depth + height <= MAX_HOPS {
+            stack.peak = stack.peak.max(depth + height);
+            return Ok((hop, via));
+        }
+        // Walk again to report the exact module at the limit.
+    }
+    let parent_peak = stack.peak;
+    let parent_cyclic = stack.cyclic;
+    stack.peak = depth + 1;
+    stack.cyclic = false;
+    stack.path.push((module, cell));
     let out = lookup_in(tables, module, ns, cell, log, stack);
-    stack.pop();
+    stack.path.pop();
+    if depth != 0 && !stack.cyclic {
+        if let Ok((hop, via)) = out {
+            stack.done.insert(key, (hop, via, stack.peak - depth));
+        }
+    }
+    stack.peak = parent_peak.max(stack.peak);
+    stack.cyclic |= parent_cyclic;
     out
 }
 
@@ -470,7 +512,7 @@ fn follow<'b>(
     segments: Segments<'b>,
     ns: Namespace,
     log: &mut GuardedVec<'_, CellRead>,
-    stack: &mut GuardedVec<'_, (ItemKey, CellKey)>,
+    stack: &mut Lookup<'_, '_>,
 ) -> Result<Hop, LookupError> {
     let n = segments.len();
     if n == 0 {
@@ -529,7 +571,7 @@ fn walk<'b>(
     segments: Segments<'b>,
     upto: usize,
     log: &mut GuardedVec<'_, CellRead>,
-    stack: &mut GuardedVec<'_, (ItemKey, CellKey)>,
+    stack: &mut Lookup<'_, '_>,
 ) -> Result<Walk, LookupError> {
     let chain = tables.chain(from).ok_or(LookupError::NoTable { module: from })?;
     let asker = Asker { krate: tables.krate(), chain };
