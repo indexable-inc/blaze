@@ -127,6 +127,7 @@ typedef struct MbExternSpec {
     const char *path;
     const char *const *features;
     size_t feature_count;
+    const char *manifest_path;
 } MbExternSpec;
 
 /* Private, same-executable transport. Span offsets address the accompanying
@@ -324,6 +325,37 @@ typedef struct CompileOptions {
     size_t cli_feature_count;
     unsigned jobs;
 } CompileOptions;
+
+/* The Stage-0 module namespace is flat. Never silently substitute the first
+ * library for a different one with the same extern name. */
+static bool add_extern(CompileOptions *opts, MbExternSpec spec) {
+    for (size_t i = 0u; i < opts->extern_count; ++i) {
+        MbExternSpec *prev = &opts->externs[i];
+        if (prev->name_len == spec.name_len && memcmp(prev->name, spec.name, spec.name_len) == 0) {
+            /* Explicit --extern entries precede the graph and override one
+             * library. Track its manifest even when the PAL replaces its path. */
+            if (!prev->manifest_path && spec.manifest_path) {
+                prev->manifest_path = spec.manifest_path;
+                return true;
+            }
+            if (!spec.manifest_path && strcmp(prev->path, spec.path) == 0) {
+                return true;
+            }
+            (void)fprintf(stderr, "mblaze error: conflicting extern '%.*s' from '%s' and '%s'\n",
+                          (int)spec.name_len, spec.name,
+                          prev->manifest_path ? prev->manifest_path : prev->path,
+                          spec.manifest_path ? spec.manifest_path : spec.path);
+            return false;
+        }
+    }
+    if (opts->extern_count >= sizeof(opts->externs) / sizeof(opts->externs[0])) {
+        (void)fprintf(stderr, "mblaze error: too many extern crates adding '%.*s' (max 128)\n",
+                      (int)spec.name_len, spec.name);
+        return false;
+    }
+    opts->externs[opts->extern_count++] = spec;
+    return true;
+}
 
 static bool write_shard_file(const char *dir, const char *name, const MbStrBuf *contents) {
     MbStrBuf path = {0};
@@ -656,10 +688,6 @@ int main(int argc, char **argv) {
                 (void)fprintf(stderr, "mblaze error: '--extern' requires <name>=<path>\n");
                 return 1;
             }
-            if (opts.extern_count >= 128u) {
-                (void)fprintf(stderr, "mblaze error: too many '--extern' crates (max 128)\n");
-                return 1;
-            }
             i += 1;
             spec = argv[i];
             eq = strchr(spec, '=');
@@ -667,12 +695,10 @@ int main(int argc, char **argv) {
                 (void)fprintf(stderr, "mblaze error: invalid '--extern' spec '%s' (expected <name>=<path>)\n", spec);
                 return 1;
             }
-            opts.externs[opts.extern_count].name = spec;
-            opts.externs[opts.extern_count].name_len = (size_t)(eq - spec);
-            opts.externs[opts.extern_count].path = eq + 1;
-            opts.externs[opts.extern_count].features = NULL;
-            opts.externs[opts.extern_count].feature_count = 0u;
-            opts.extern_count += 1u;
+            MbExternSpec ext = {spec, (size_t)(eq - spec), eq + 1, NULL, 0u, NULL};
+            if (!add_extern(&opts, ext)) {
+                return 1;
+            }
             continue;
         }
         if (arg[0] == '-') {
@@ -764,6 +790,7 @@ int main(int argc, char **argv) {
 static int compile_crate(const CompileOptions *options, const MbWorkspaceGraph *graph,
                          size_t selected_root_idx, const size_t *order_ptr, size_t order_count) {
     CompileOptions opts = *options;
+    char pal_path_buf[2048];
     const char *root_crate_name = NULL;
     const char *const *root_features = NULL;
     size_t root_feature_count = 0u;
@@ -812,49 +839,36 @@ static int compile_crate(const CompileOptions *options, const MbWorkspaceGraph *
                 }
             }
             if (gn->manifest.has_lib && gn->manifest.lib_path != NULL && gn->manifest.lib_name != NULL) {
-                bool dup = false;
-                size_t k;
-                for (k = 0u; k < opts.extern_count; k += 1u) {
-                    if (strlen(gn->manifest.lib_name) == opts.externs[k].name_len &&
-                        memcmp(gn->manifest.lib_name, opts.externs[k].name, opts.externs[k].name_len) == 0) {
-                        dup = true;
-                        break;
-                    }
+                const char *epath = gn->manifest.lib_path;
+                size_t slot = opts.extern_count;
+                MbExternSpec ext = {gn->manifest.lib_name, strlen(gn->manifest.lib_name), epath,
+                                    (const char *const *)gn->active_features, gn->active_feature_count,
+                                    gn->manifest.manifest_path};
+                if (!add_extern(&opts, ext)) {
+                    return 1;
                 }
-                if (!dup) {
-                    if (opts.extern_count >= sizeof(opts.externs) / sizeof(opts.externs[0])) {
-                        (void)fprintf(stderr, "mblaze workspace error: too many extern crates adding '%s' (max 128)\n",
-                                      gn->manifest.lib_name);
-                        return 1;
-                    }
-                    const char *epath = gn->manifest.lib_path;
-                    /* For C99 Stage-0/Stage-1 bootstrap, back `blaze_sys` with the portable
-                     * `mblaze_sys_pal.h` C99 PAL (`tools/mblaze/runtime/blaze_sys_c99.rs`) when present. */
-                    if (strcmp(gn->manifest.lib_name, "blaze_sys") == 0 && epath != NULL) {
-                        const char *marker = strstr(epath, "/crates/blaze-sys/");
-                        if (marker != NULL) {
-                            static char pal_path_buf[2048];
-                            size_t prefix_len = (size_t)(marker - epath);
-                            const char *suffix = "/tools/mblaze/runtime/blaze_sys_c99.rs";
-                            size_t suffix_len = strlen(suffix);
-                            if (prefix_len + suffix_len + 1u < sizeof(pal_path_buf)) {
-                                FILE *pf;
-                                memcpy(pal_path_buf, epath, prefix_len);
-                                memcpy(pal_path_buf + prefix_len, suffix, suffix_len + 1u);
-                                pf = fopen(pal_path_buf, "rb");
-                                if (pf != NULL) {
-                                    (void)fclose(pf);
-                                    epath = pal_path_buf;
-                                }
+                if (slot == opts.extern_count) {
+                    continue;
+                }
+                /* For C99 Stage-0/Stage-1 bootstrap, back `blaze_sys` with the portable
+                 * `mblaze_sys_pal.h` C99 PAL (`tools/mblaze/runtime/blaze_sys_c99.rs`) when present. */
+                if (strcmp(gn->manifest.lib_name, "blaze_sys") == 0) {
+                    const char *marker = strstr(epath, "/crates/blaze-sys/");
+                    if (marker != NULL) {
+                        size_t prefix_len = (size_t)(marker - epath);
+                        const char *suffix = "/tools/mblaze/runtime/blaze_sys_c99.rs";
+                        size_t suffix_len = strlen(suffix);
+                        if (prefix_len + suffix_len + 1u < sizeof(pal_path_buf)) {
+                            FILE *pf;
+                            memcpy(pal_path_buf, epath, prefix_len);
+                            memcpy(pal_path_buf + prefix_len, suffix, suffix_len + 1u);
+                            pf = fopen(pal_path_buf, "rb");
+                            if (pf != NULL) {
+                                (void)fclose(pf);
+                                opts.externs[slot].path = pal_path_buf;
                             }
                         }
                     }
-                    opts.externs[opts.extern_count].name = gn->manifest.lib_name;
-                    opts.externs[opts.extern_count].name_len = strlen(gn->manifest.lib_name);
-                    opts.externs[opts.extern_count].path = epath;
-                    opts.externs[opts.extern_count].features = (const char *const *)gn->active_features;
-                    opts.externs[opts.extern_count].feature_count = gn->active_feature_count;
-                    opts.extern_count += 1u;
                 }
             }
         }

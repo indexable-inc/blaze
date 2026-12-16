@@ -1,6 +1,7 @@
 #ifndef MBLAZE_RT_H
 #define MBLAZE_RT_H
 
+#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -11,13 +12,29 @@
 #include "mblaze_core.h"
 #include "mblaze_simd.h"
 
+/* Empty extracts have no backing allocation. All nonempty results must
+ * fit a pointer difference before computing their byte size. */
+static inline void *mb_c99_alloc_array(size_t count, size_t stride,
+                                       const char *file, uint32_t line) {
+    void *storage;
+    if (count == 0u) { return NULL; }
+    if (stride == 0u || count > (size_t)PTRDIFF_MAX / stride) {
+        mb_panic_cstr("allocation size overflow", file, line);
+    }
+    storage = malloc(count * stride);
+    if (storage == NULL) { mb_panic_cstr("allocation failed", file, line); }
+    return storage;
+}
+
 /* Generated global Vec<T> uses realloc storage, including push and extend.
  * Publish neither field until growth succeeds. */
 static inline bool mb_c99_vec_reserve(void **storage, size_t *cap, size_t len,
                                       size_t additional, size_t stride, bool exact) {
-    size_t limit = (size_t)PTRDIFF_MAX / stride;
+    size_t limit;
     size_t needed;
     void *grown;
+    if (stride == 0u || len > *cap) { return false; }
+    limit = (size_t)PTRDIFF_MAX / stride;
     if (additional <= *cap - len) { return true; }
     if (len > limit || additional > limit - len) { return false; }
     needed = len + additional;
@@ -608,15 +625,31 @@ static inline int64_t mb_div_i64(int64_t a, int64_t b, const char *file, uint32_
     return a / b;
 }
 
-static inline int64_t mb_rem_i64(int64_t a, int64_t b, const char *file, uint32_t line) {
+static inline int64_t mb_rem_signed(int64_t a, int64_t b, int64_t min_value,
+                                    const char *file, uint32_t line) {
     if (b == 0) { mb_divzero_fail(file, line); }
-    if (a == INT64_MIN && b == -1) { mb_overflow_fail(file, line); }
+    if (a == min_value && b == -1) { mb_overflow_fail(file, line); }
     return a % b;
+}
+
+static inline int64_t mb_rem_i64(int64_t a, int64_t b, const char *file, uint32_t line) {
+    return mb_rem_signed(a, b, INT64_MIN, file, line);
 }
 
 static inline int64_t mb_neg_i64(int64_t a, const char *file, uint32_t line) {
     if (a == INT64_MIN) { mb_overflow_fail(file, line); }
     return -a;
+}
+
+/* Any nonzero high half exceeds every supported shift width, including
+ * negative signed counts converted to their unsigned bit representation. */
+static inline uint64_t mb_shift_operand_u128(MbU128 count) {
+    return count.hi == 0u ? count.lo : UINT64_MAX;
+}
+
+static inline uint32_t mb_shift_count(uint64_t count, size_t width, const char *file, uint32_t line) {
+    if (count >= width) { mb_overflow_fail(file, line); }
+    return (uint32_t)count;
 }
 
 static inline int64_t mb_shl_i64(int64_t a, uint64_t sh, const char *file, uint32_t line) {
@@ -625,16 +658,15 @@ static inline int64_t mb_shl_i64(int64_t a, uint64_t sh, const char *file, uint3
     return (int64_t)(ua << (unsigned int)sh);
 }
 
+/* Count already checked or masked. Complement around an unsigned shift
+ * for sign fill, keeping the conversion back to int64_t in range. */
+static inline int64_t mb_asr_i64(int64_t a, uint32_t sh) {
+    if (a < 0) { return -1 - (int64_t)((~(uint64_t)a) >> sh); }
+    return (int64_t)((uint64_t)a >> sh);
+}
+
 static inline int64_t mb_shr_i64(int64_t a, uint64_t sh, const char *file, uint32_t line) {
-    if (sh >= 64u) { mb_overflow_fail(file, line); }
-    if (a >= 0) {
-        return (int64_t)((uint64_t)a >> (unsigned int)sh);
-    }
-    /* Arithmetic right shift without relying on implementation-defined signed >> */
-    if (sh == 0u) {
-        return a;
-    }
-    return (int64_t)(~((~(uint64_t)a) >> (unsigned int)sh));
+    return mb_asr_i64(a, mb_shift_count(sh, 64u, file, line));
 }
 
 static inline uint64_t mb_add_u64(uint64_t a, uint64_t b, const char *file, uint32_t line) {

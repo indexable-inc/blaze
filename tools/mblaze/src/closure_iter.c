@@ -2584,6 +2584,7 @@ typedef struct CiEmitNode {
     const MbIterPipeline *pipe;
     uint32_t uid;
     struct CiEmitNode **child_nodes; /* parallel to pipe->adapters */
+    bool need_source_len;
     bool *need_elen;                 /* parallel to pipe->adapters: whether s<i>_elen is read */
 } CiEmitNode;
 
@@ -2696,6 +2697,7 @@ static void ci_mark_need_elen(CiEmitNode *node, bool need_output_len) {
         }
         cur_need = need_up;
     }
+    node->need_source_len = cur_need;
 }
 
 /* Emit auto-synthesized typedefs (Enumerate/Zip pairs) at outer scope before result var */
@@ -2747,27 +2749,8 @@ static void ci_emit_exact_len_expr(const CiEmitNode *node, size_t end_idx, MbCiB
             mb_ci_buf_puts(out, "len");
             break;
         case MB_ITER_SRC_RANGE:
-            if (src->inclusive) {
-                mb_ci_buf_puts(out, "((");
-                ci_put_uid_prefix(out, node->uid);
-                mb_ci_buf_puts(out, "end >= ");
-                ci_put_uid_prefix(out, node->uid);
-                mb_ci_buf_puts(out, "start) ? (size_t)((uint64_t)");
-                ci_put_uid_prefix(out, node->uid);
-                mb_ci_buf_puts(out, "end - (uint64_t)");
-                ci_put_uid_prefix(out, node->uid);
-                mb_ci_buf_puts(out, "start + UINT64_C(1)) : (size_t)0u)");
-            } else {
-                mb_ci_buf_puts(out, "((");
-                ci_put_uid_prefix(out, node->uid);
-                mb_ci_buf_puts(out, "end > ");
-                ci_put_uid_prefix(out, node->uid);
-                mb_ci_buf_puts(out, "start) ? (size_t)((uint64_t)");
-                ci_put_uid_prefix(out, node->uid);
-                mb_ci_buf_puts(out, "end - (uint64_t)");
-                ci_put_uid_prefix(out, node->uid);
-                mb_ci_buf_puts(out, "start) : (size_t)0u)");
-            }
+            ci_put_uid_prefix(out, node->uid);
+            mb_ci_buf_puts(out, "range_len");
             break;
         case MB_ITER_SRC_CHUNKS_EXACT:
         case MB_ITER_SRC_CHUNKS_EXACT_MUT:
@@ -2812,6 +2795,60 @@ static void ci_emit_exact_len_expr(const CiEmitNode *node, size_t end_idx, MbCiB
             break;
         }
     }
+}
+
+/* Inline C99 fragments need no caller-provided runtime or stdlib include.
+ * A length that cannot fit size_t must never masquerade as an empty input. */
+static const char ci_length_overflow[] = ") { extern void (abort)(void); (abort)(); }\n";
+
+/* A leading take bounds the length before the inclusive +1. For a reversed
+ * take the cursor can jump straight to the retained endpoint because no
+ * adapter with observable effects precedes it. */
+static void ci_emit_range_len(const CiEmitNode *node, MbCiBuf *out, uint32_t indent) {
+    const MbIterPipeline *pipe = node->pipe;
+    const MbIterSource *src = &pipe->source;
+    bool bounded = pipe->adapter_count > 0u && pipe->adapters[0].kind == MB_ITER_ADAPT_TAKE;
+    char *prefix = ci_make_uid_var(node->uid, "");
+    if (prefix == NULL) {
+        out->oom = true;
+        return;
+    }
+    if (bounded) {
+        mb_ci_buf_put_indent(out, indent);
+        ci_emit_tmpl(out, "size_t {a}s0_lim = (size_t)(", NULL, NULL, prefix, NULL);
+        mb_ci_buf_puts(out, pipe->adapters[0].count_expr);
+        mb_ci_buf_puts(out, ");\n");
+    }
+    mb_ci_buf_put_indent(out, indent);
+    ci_emit_tmpl(out, "size_t {a}range_len = 0u;\n", NULL, NULL, prefix, NULL);
+    mb_ci_buf_put_indent(out, indent);
+    ci_emit_tmpl(out, src->inclusive ? "if ({a}end >= {a}start) {\n" : "if ({a}end > {a}start) {\n",
+                 NULL, NULL, prefix, NULL);
+    mb_ci_buf_put_indent(out, indent + 1u);
+    ci_emit_tmpl(out, "uint64_t {a}span = (uint64_t){a}end - (uint64_t){a}start;\n",
+                 NULL, NULL, prefix, NULL);
+    mb_ci_buf_put_indent(out, indent + 1u);
+    if (bounded) {
+        ci_emit_tmpl(out, "{a}range_len = {a}span >= {a}s0_lim ? {a}s0_lim : (size_t){a}span",
+                     NULL, NULL, prefix, NULL);
+    } else {
+        ci_emit_tmpl(out, src->inclusive ? "if ({a}span >= SIZE_MAX" : "if ({a}span > SIZE_MAX",
+                     NULL, NULL, prefix, NULL);
+        mb_ci_buf_puts(out, ci_length_overflow);
+        mb_ci_buf_put_indent(out, indent + 1u);
+        ci_emit_tmpl(out, "{a}range_len = (size_t){a}span", NULL, NULL, prefix, NULL);
+    }
+    mb_ci_buf_puts(out, src->inclusive ? " + 1u;\n" : ";\n");
+    if (bounded && pipe->source_rev) {
+        mb_ci_buf_put_indent(out, indent + 1u);
+        ci_emit_tmpl(out, "if ({a}range_len != 0u) { {a}cur = ({b})((uint64_t){a}start + ",
+                     NULL, NULL, prefix, src->elem_c_type);
+        ci_emit_tmpl(out, src->inclusive ? "({a}range_len - 1u)); }\n" : "{a}range_len); }\n",
+                     NULL, NULL, prefix, NULL);
+    }
+    mb_ci_buf_put_indent(out, indent);
+    mb_ci_buf_puts(out, "}\n");
+    free(prefix);
 }
 
 /* Pre-loop state declarations for a node and all its sub-pipelines */
@@ -2898,6 +2935,9 @@ static void ci_emit_node_decls(const CiEmitNode *node, MbCiBuf *out, uint32_t in
             mb_ci_buf_puts(out, "start > ");
             ci_put_uid_prefix(out, uid);
             mb_ci_buf_puts(out, "end);\n");
+        }
+        if (node->need_source_len) {
+            ci_emit_range_len(node, out, indent);
         }
         break;
 
@@ -3118,7 +3158,14 @@ static void ci_emit_node_decls(const CiEmitNode *node, MbCiBuf *out, uint32_t in
             break;
 
         case MB_ITER_ADAPT_TAKE:
-            if (node->need_elen[i]) {
+            if (node->need_elen[i] && i == 0u && src->kind == MB_ITER_SRC_RANGE) {
+                mb_ci_buf_put_indent(out, indent);
+                mb_ci_buf_puts(out, "size_t ");
+                ci_put_uid_prefix(out, uid);
+                mb_ci_buf_puts(out, "s0_elen = ");
+                ci_emit_exact_len_expr(node, i, out);
+                mb_ci_buf_puts(out, ";\n");
+            } else if (node->need_elen[i]) {
                 mb_ci_buf_put_indent(out, indent);
                 mb_ci_buf_puts(out, "size_t ");
                 ci_put_uid_prefix(out, uid);
@@ -3166,10 +3213,18 @@ static void ci_emit_node_decls(const CiEmitNode *node, MbCiBuf *out, uint32_t in
                 ci_put_uid_prefix(out, uid);
                 mb_ci_buf_putc(out, 's');
                 mb_ci_buf_put_u64(out, (uint64_t)i);
-                mb_ci_buf_puts(out, "_rem = (size_t)(");
-                mb_ci_buf_puts(out, a->count_expr);
-                mb_ci_buf_puts(out, ");\n");
-            } else {
+                if (node->need_elen[i]) {
+                    mb_ci_buf_puts(out, "_rem = ");
+                    ci_put_uid_prefix(out, uid);
+                    mb_ci_buf_putc(out, 's');
+                    mb_ci_buf_put_u64(out, (uint64_t)i);
+                    mb_ci_buf_puts(out, "_lim;\n");
+                } else {
+                    mb_ci_buf_puts(out, "_rem = (size_t)(");
+                    mb_ci_buf_puts(out, a->count_expr);
+                    mb_ci_buf_puts(out, ");\n");
+                }
+            } else if (i != 0u || src->kind != MB_ITER_SRC_RANGE) {
                 /* Reversed Take(n) skips (in_len - min(in_len, n)) items from the back */
                 mb_ci_buf_put_indent(out, indent);
                 mb_ci_buf_puts(out, "size_t ");
@@ -3423,7 +3478,16 @@ static void ci_emit_node_decls(const CiEmitNode *node, MbCiBuf *out, uint32_t in
                 mb_ci_buf_put_u64(out, (uint64_t)i);
                 mb_ci_buf_puts(out, "_elen = ");
                 ci_emit_exact_len_expr(node, i, out);
-                mb_ci_buf_puts(out, " + ");
+                mb_ci_buf_puts(out, ";\n");
+                mb_ci_buf_put_indent(out, indent);
+                mb_ci_buf_puts(out, "if (");
+                ci_emit_exact_len_expr(child, child->pipe->adapter_count, out);
+                mb_ci_buf_puts(out, " > SIZE_MAX - ");
+                ci_emit_exact_len_expr(node, i + 1u, out);
+                mb_ci_buf_puts(out, ci_length_overflow);
+                mb_ci_buf_put_indent(out, indent);
+                ci_emit_exact_len_expr(node, i + 1u, out);
+                mb_ci_buf_puts(out, " += ");
                 ci_emit_exact_len_expr(child, child->pipe->adapter_count, out);
                 mb_ci_buf_puts(out, ";\n");
             }
@@ -4086,6 +4150,25 @@ static bool ci_emit_pull_range(const CiEmitNode *node,
     for (i = 0u; i < end_idx; i += 1u) {
         if (pipe->adapters[i].kind == MB_ITER_ADAPT_CHAIN) {
             chain_idx = i;
+            start_adapter = i + 1u;
+        }
+    }
+
+    /* Take must stop before any upstream effects. A take inside a chain
+     * branch belongs to that branch's recursive pull and exhaustion action.
+     * Reversed takes already know whether their exact output is empty. */
+    for (i = start_adapter; i < end_idx; i += 1u) {
+        const MbIterAdapter *a = &pipe->adapters[i];
+        if (a->kind == MB_ITER_ADAPT_TAKE) {
+            mb_ci_buf_put_indent(out, indent);
+            mb_ci_buf_puts(out, "if (");
+            ci_put_uid_prefix(out, uid);
+            mb_ci_buf_putc(out, 's');
+            mb_ci_buf_put_u64(out, (uint64_t)i);
+            mb_ci_buf_puts(out, a->stage_rev ? "_elen" : "_rem");
+            mb_ci_buf_puts(out, " == 0u) { ");
+            mb_ci_buf_puts(out, on_exhaust);
+            mb_ci_buf_puts(out, " }\n");
         }
     }
 
@@ -4160,14 +4243,12 @@ static bool ci_emit_pull_range(const CiEmitNode *node,
 
         free(phase_exhaust);
         cur_var = chain_var;
-        start_adapter = chain_idx + 1u;
     } else {
         cur_var = ci_make_uid_var(uid, "raw");
         if (cur_var == NULL) {
             return false;
         }
         ci_emit_source_pull(node, cur_var, true, on_exhaust, out, indent);
-        start_adapter = 0u;
     }
 
     /* Emit adapters [start_adapter .. end_idx) */
@@ -4312,17 +4393,11 @@ static bool ci_emit_pull_range(const CiEmitNode *node,
         }
 
         case MB_ITER_ADAPT_TAKE:
+            if (a->stage_rev && i == 0u && pipe->source.kind == MB_ITER_SRC_RANGE) {
+                break; /* ci_emit_range_len already positioned the cursor. */
+            }
             mb_ci_buf_put_indent(out, indent);
             if (!a->stage_rev) {
-                mb_ci_buf_puts(out, "if (");
-                ci_put_uid_prefix(out, uid);
-                mb_ci_buf_putc(out, 's');
-                mb_ci_buf_put_u64(out, (uint64_t)i);
-                mb_ci_buf_puts(out, "_rem == 0u) { ");
-                mb_ci_buf_puts(out, on_exhaust);
-                mb_ci_buf_puts(out, " }\n");
-
-                mb_ci_buf_put_indent(out, indent);
                 ci_put_uid_prefix(out, uid);
                 mb_ci_buf_putc(out, 's');
                 mb_ci_buf_put_u64(out, (uint64_t)i);

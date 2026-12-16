@@ -3191,9 +3191,9 @@ static MbWasmErr push_wasm_frame(MbWasmInstance *inst, uint32_t func_idx) {
                sizeof(uint64_t) * nparams);
         inst->val_sp -= nparams;
     }
-    if (fn->num_locals_extra > 0u) {
-        memset(inst->locals + inst->locals_sp + nparams, 0,
-               sizeof(uint64_t) * fn->num_locals_extra);
+    for (uint32_t i = 0u; i < fn->num_locals_extra; ++i) {
+        inst->locals[inst->locals_sp + nparams + i] =
+            is_valid_reftype((uint8_t)fn->local_types[i]) ? (uint64_t)MB_WASM_REF_NULL : 0u;
     }
 
     f = &inst->frames[inst->call_sp++];

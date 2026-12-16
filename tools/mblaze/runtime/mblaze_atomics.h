@@ -23,6 +23,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #if !defined(MBLAZE_SINGLE_THREAD_ATOMICS) && \
@@ -112,50 +113,71 @@ static inline uint64_t mb_atom_i64_to_u64(int64_t s) {
     return u;
 }
 
+static inline void mb_atom_invalid_order(const char *message) {
+#ifdef mblaze_panic
+    mblaze_panic(message);
+#else
+    (void)message;
+    abort();
+#endif
+}
+
+static inline void mb_atom_check_rmw(MbOrdering ord) {
+    if (ord < MB_ORD_RELAXED || ord > MB_ORD_SEQCST) {
+        mb_atom_invalid_order("invalid atomic ordering");
+    }
+}
+
+static inline void mb_atom_check_load(MbOrdering ord) {
+    if (ord != MB_ORD_RELAXED && ord != MB_ORD_ACQUIRE && ord != MB_ORD_SEQCST) {
+        mb_atom_invalid_order("invalid atomic load or compare_exchange failure ordering");
+    }
+}
+
+static inline void mb_atom_check_store(MbOrdering ord) {
+    if (ord != MB_ORD_RELAXED && ord != MB_ORD_RELEASE && ord != MB_ORD_SEQCST) {
+        mb_atom_invalid_order("invalid atomic store ordering");
+    }
+}
+
 #if MBLAZE_ATOMICS_HW
 static inline int mb_atom_mo_rmw(MbOrdering ord) {
-    switch (ord) {
-        case MB_ORD_RELAXED: return __ATOMIC_RELAXED;
-        case MB_ORD_ACQUIRE: return __ATOMIC_ACQUIRE;
-        case MB_ORD_RELEASE: return __ATOMIC_RELEASE;
-        case MB_ORD_ACQREL:  return __ATOMIC_ACQ_REL;
-        case MB_ORD_SEQCST:
-        default:             return __ATOMIC_SEQ_CST;
-    }
+    static const int orders[] = {
+        __ATOMIC_RELAXED, __ATOMIC_ACQUIRE, __ATOMIC_RELEASE, __ATOMIC_ACQ_REL, __ATOMIC_SEQ_CST
+    };
+    mb_atom_check_rmw(ord);
+    return orders[ord - MB_ORD_RELAXED];
 }
 
 static inline int mb_atom_mo_load(MbOrdering ord) {
-    switch (ord) {
-        case MB_ORD_RELAXED:
-        case MB_ORD_RELEASE: return __ATOMIC_RELAXED;
-        case MB_ORD_ACQUIRE:
-        case MB_ORD_ACQREL:  return __ATOMIC_ACQUIRE;
-        case MB_ORD_SEQCST:
-        default:             return __ATOMIC_SEQ_CST;
-    }
+    mb_atom_check_load(ord);
+    return mb_atom_mo_rmw(ord);
 }
 
 static inline int mb_atom_mo_store(MbOrdering ord) {
-    switch (ord) {
-        case MB_ORD_RELAXED:
-        case MB_ORD_ACQUIRE: return __ATOMIC_RELAXED;
-        case MB_ORD_RELEASE:
-        case MB_ORD_ACQREL:  return __ATOMIC_RELEASE;
-        case MB_ORD_SEQCST:
-        default:             return __ATOMIC_SEQ_CST;
-    }
+    mb_atom_check_store(ord);
+    return mb_atom_mo_rmw(ord);
 }
 
-static inline int mb_atom_mo_cas_fail(MbOrdering success, MbOrdering failure) {
+/* Only internal RMW retry loops derive a failure order from success.
+ * A failed attempt does not perform a store and cannot release. */
+static inline int mb_atom_mo_retry(int success) {
+    if (success == __ATOMIC_RELEASE) { return __ATOMIC_RELAXED; }
+    if (success == __ATOMIC_ACQ_REL) { return __ATOMIC_ACQUIRE; }
+    return success;
+}
+
+/* The C builtins require failure ordering no stronger than success.
+ * Rust permits stronger failure loads, so strengthen success as needed. */
+static inline int mb_atom_mo_cas_success(MbOrdering success, MbOrdering failure) {
     int s = mb_atom_mo_rmw(success);
     int f = mb_atom_mo_load(failure);
-    if (s == __ATOMIC_RELAXED || s == __ATOMIC_RELEASE) {
-        return __ATOMIC_RELAXED;
+    if (f == __ATOMIC_SEQ_CST) { return __ATOMIC_SEQ_CST; }
+    if (f == __ATOMIC_ACQUIRE) {
+        if (s == __ATOMIC_RELAXED) { return __ATOMIC_ACQUIRE; }
+        if (s == __ATOMIC_RELEASE) { return __ATOMIC_ACQ_REL; }
     }
-    if ((s == __ATOMIC_ACQUIRE || s == __ATOMIC_ACQ_REL) && f == __ATOMIC_SEQ_CST) {
-        return __ATOMIC_ACQUIRE;
-    }
-    return f;
+    return s;
 }
 #endif /* MBLAZE_ATOMICS_HW */
 
@@ -198,21 +220,23 @@ typedef struct MbAtomicCasPtr { bool ok; void *value; } MbAtomicCasPtr;
  * ------------------------------------------------------------------------- */
 
 static inline void mb_atomic_fence(MbOrdering ord) {
+    if (ord == MB_ORD_RELAXED) { mb_atom_invalid_order("atomic fence cannot be relaxed"); }
 #if MBLAZE_ATOMICS_HW
     __atomic_thread_fence(mb_atom_mo_rmw(ord));
 #else
     volatile uint32_t barrier = 0u;
-    (void)ord;
+    mb_atom_check_rmw(ord);
     (void)barrier;
 #endif
 }
 
 static inline void mb_atomic_compiler_fence(MbOrdering ord) {
+    if (ord == MB_ORD_RELAXED) { mb_atom_invalid_order("compiler fence cannot be relaxed"); }
 #if MBLAZE_ATOMICS_HW
     __atomic_signal_fence(mb_atom_mo_rmw(ord));
 #else
     volatile uint32_t barrier = 0u;
-    (void)ord;
+    mb_atom_check_rmw(ord);
     (void)barrier;
 #endif
 }
@@ -237,7 +261,7 @@ static inline bool mb_atomic_bool_load(const MbAtomicBool *a, MbOrdering ord) {
 #if MBLAZE_ATOMICS_HW
     return __atomic_load_n(&a->val, mb_atom_mo_load(ord));
 #else
-    (void)ord;
+    mb_atom_check_load(ord);
     return a->val;
 #endif
 }
@@ -246,7 +270,7 @@ static inline void mb_atomic_bool_store(MbAtomicBool *a, bool v, MbOrdering ord)
 #if MBLAZE_ATOMICS_HW
     __atomic_store_n(&a->val, v, mb_atom_mo_store(ord));
 #else
-    (void)ord;
+    mb_atom_check_store(ord);
     a->val = v;
 #endif
 }
@@ -255,8 +279,8 @@ static inline bool mb_atomic_bool_swap(MbAtomicBool *a, bool v, MbOrdering ord) 
 #if MBLAZE_ATOMICS_HW
     return __atomic_exchange_n(&a->val, v, mb_atom_mo_rmw(ord));
 #else
+    mb_atom_check_rmw(ord);
     bool old = a->val;
-    (void)ord;
     a->val = v;
     return old;
 #endif
@@ -269,11 +293,10 @@ static inline MbAtomicCasBool mb_atomic_bool_compare_exchange(
     bool expected = current;
     r.ok = __atomic_compare_exchange_n(
         &a->val, &expected, desired, false,
-        mb_atom_mo_rmw(success), mb_atom_mo_cas_fail(success, failure));
+        mb_atom_mo_cas_success(success, failure), mb_atom_mo_load(failure));
     r.value = expected;
 #else
-    (void)success;
-    (void)failure;
+    mb_atom_check_rmw(success); mb_atom_check_load(failure);
     if (a->val == current) {
         a->val = desired;
         r.ok = true;
@@ -293,7 +316,7 @@ static inline MbAtomicCasBool mb_atomic_bool_compare_exchange_weak(
     bool expected = current;
     r.ok = __atomic_compare_exchange_n(
         &a->val, &expected, desired, true,
-        mb_atom_mo_rmw(success), mb_atom_mo_cas_fail(success, failure));
+        mb_atom_mo_cas_success(success, failure), mb_atom_mo_load(failure));
     r.value = expected;
 #else
     r = mb_atomic_bool_compare_exchange(a, current, desired, success, failure);
@@ -304,7 +327,7 @@ static inline MbAtomicCasBool mb_atomic_bool_compare_exchange_weak(
 static inline bool mb_atomic_bool_fetch_and(MbAtomicBool *a, bool v, MbOrdering ord) {
 #if MBLAZE_ATOMICS_HW
     int mo = mb_atom_mo_rmw(ord);
-    int fmo = mb_atom_mo_cas_fail(ord, ord);
+    int fmo = mb_atom_mo_retry(mo);
     bool cur = __atomic_load_n(&a->val, __ATOMIC_RELAXED);
     for (;;) {
         bool next = cur && v;
@@ -313,8 +336,8 @@ static inline bool mb_atomic_bool_fetch_and(MbAtomicBool *a, bool v, MbOrdering 
         }
     }
 #else
+    mb_atom_check_rmw(ord);
     bool old = a->val;
-    (void)ord;
     a->val = old && v;
     return old;
 #endif
@@ -323,7 +346,7 @@ static inline bool mb_atomic_bool_fetch_and(MbAtomicBool *a, bool v, MbOrdering 
 static inline bool mb_atomic_bool_fetch_or(MbAtomicBool *a, bool v, MbOrdering ord) {
 #if MBLAZE_ATOMICS_HW
     int mo = mb_atom_mo_rmw(ord);
-    int fmo = mb_atom_mo_cas_fail(ord, ord);
+    int fmo = mb_atom_mo_retry(mo);
     bool cur = __atomic_load_n(&a->val, __ATOMIC_RELAXED);
     for (;;) {
         bool next = cur || v;
@@ -332,8 +355,8 @@ static inline bool mb_atomic_bool_fetch_or(MbAtomicBool *a, bool v, MbOrdering o
         }
     }
 #else
+    mb_atom_check_rmw(ord);
     bool old = a->val;
-    (void)ord;
     a->val = old || v;
     return old;
 #endif
@@ -342,7 +365,7 @@ static inline bool mb_atomic_bool_fetch_or(MbAtomicBool *a, bool v, MbOrdering o
 static inline bool mb_atomic_bool_fetch_xor(MbAtomicBool *a, bool v, MbOrdering ord) {
 #if MBLAZE_ATOMICS_HW
     int mo = mb_atom_mo_rmw(ord);
-    int fmo = mb_atom_mo_cas_fail(ord, ord);
+    int fmo = mb_atom_mo_retry(mo);
     bool cur = __atomic_load_n(&a->val, __ATOMIC_RELAXED);
     for (;;) {
         bool next = (cur != v);
@@ -351,8 +374,8 @@ static inline bool mb_atomic_bool_fetch_xor(MbAtomicBool *a, bool v, MbOrdering 
         }
     }
 #else
+    mb_atom_check_rmw(ord);
     bool old = a->val;
-    (void)ord;
     a->val = (old != v);
     return old;
 #endif
@@ -361,7 +384,7 @@ static inline bool mb_atomic_bool_fetch_xor(MbAtomicBool *a, bool v, MbOrdering 
 static inline bool mb_atomic_bool_fetch_nand(MbAtomicBool *a, bool v, MbOrdering ord) {
 #if MBLAZE_ATOMICS_HW
     int mo = mb_atom_mo_rmw(ord);
-    int fmo = mb_atom_mo_cas_fail(ord, ord);
+    int fmo = mb_atom_mo_retry(mo);
     bool cur = __atomic_load_n(&a->val, __ATOMIC_RELAXED);
     for (;;) {
         bool next = !(cur && v);
@@ -370,8 +393,8 @@ static inline bool mb_atomic_bool_fetch_nand(MbAtomicBool *a, bool v, MbOrdering
         }
     }
 #else
+    mb_atom_check_rmw(ord);
     bool old = a->val;
-    (void)ord;
     a->val = !(old && v);
     return old;
 #endif
@@ -394,7 +417,7 @@ static inline void *mb_atomic_ptr_load(const MbAtomicPtr *a, MbOrdering ord) {
 #if MBLAZE_ATOMICS_HW
     return __atomic_load_n(&a->val, mb_atom_mo_load(ord));
 #else
-    (void)ord;
+    mb_atom_check_load(ord);
     return a->val;
 #endif
 }
@@ -403,7 +426,7 @@ static inline void mb_atomic_ptr_store(MbAtomicPtr *a, void *p, MbOrdering ord) 
 #if MBLAZE_ATOMICS_HW
     __atomic_store_n(&a->val, p, mb_atom_mo_store(ord));
 #else
-    (void)ord;
+    mb_atom_check_store(ord);
     a->val = p;
 #endif
 }
@@ -412,8 +435,8 @@ static inline void *mb_atomic_ptr_swap(MbAtomicPtr *a, void *p, MbOrdering ord) 
 #if MBLAZE_ATOMICS_HW
     return __atomic_exchange_n(&a->val, p, mb_atom_mo_rmw(ord));
 #else
+    mb_atom_check_rmw(ord);
     void *old = a->val;
-    (void)ord;
     a->val = p;
     return old;
 #endif
@@ -426,11 +449,10 @@ static inline MbAtomicCasPtr mb_atomic_ptr_compare_exchange(
     void *expected = current;
     r.ok = __atomic_compare_exchange_n(
         &a->val, &expected, desired, false,
-        mb_atom_mo_rmw(success), mb_atom_mo_cas_fail(success, failure));
+        mb_atom_mo_cas_success(success, failure), mb_atom_mo_load(failure));
     r.value = expected;
 #else
-    (void)success;
-    (void)failure;
+    mb_atom_check_rmw(success); mb_atom_check_load(failure);
     if (a->val == current) {
         a->val = desired;
         r.ok = true;
@@ -450,7 +472,7 @@ static inline MbAtomicCasPtr mb_atomic_ptr_compare_exchange_weak(
     void *expected = current;
     r.ok = __atomic_compare_exchange_n(
         &a->val, &expected, desired, true,
-        mb_atom_mo_rmw(success), mb_atom_mo_cas_fail(success, failure));
+        mb_atom_mo_cas_success(success, failure), mb_atom_mo_load(failure));
     r.value = expected;
 #else
     r = mb_atomic_ptr_compare_exchange(a, current, desired, success, failure);
@@ -460,6 +482,7 @@ static inline MbAtomicCasPtr mb_atomic_ptr_compare_exchange_weak(
 
 /* Integer address arithmetic wraps independently of C object bounds. */
 static inline void *mb_atomic_ptr_fetch_byte_add(MbAtomicPtr *a, size_t bytes, MbOrdering ord) {
+    mb_atom_check_rmw(ord);
     void *old = mb_atomic_ptr_load(a, MB_ORD_RELAXED);
     for (;;) {
         void *next = (void *)((uintptr_t)old + (uintptr_t)bytes);
@@ -499,7 +522,7 @@ static inline void *mb_atomic_ptr_fetch_byte_sub(MbAtomicPtr *a, size_t bytes, M
         CType expected = current; \
         r.ok = __atomic_compare_exchange_n( \
             &a->val, &expected, desired, false, \
-            mb_atom_mo_rmw(success), mb_atom_mo_cas_fail(success, failure)); \
+            mb_atom_mo_cas_success(success, failure), mb_atom_mo_load(failure)); \
         r.value = expected; \
         return r; \
     } \
@@ -509,7 +532,7 @@ static inline void *mb_atomic_ptr_fetch_byte_sub(MbAtomicPtr *a, size_t bytes, M
         CType expected = current; \
         r.ok = __atomic_compare_exchange_n( \
             &a->val, &expected, desired, true, \
-            mb_atom_mo_rmw(success), mb_atom_mo_cas_fail(success, failure)); \
+            mb_atom_mo_cas_success(success, failure), mb_atom_mo_load(failure)); \
         r.value = expected; \
         return r; \
     } \
@@ -533,7 +556,7 @@ static inline void *mb_atomic_ptr_fetch_byte_sub(MbAtomicPtr *a, size_t bytes, M
     } \
     static inline CType mb_atomic_##pfx##_fetch_min(TName *a, CType v, MbOrdering ord) { \
         int mo = mb_atom_mo_rmw(ord); \
-        int fmo = mb_atom_mo_cas_fail(ord, ord); \
+        int fmo = mb_atom_mo_retry(mo); \
         CType cur = __atomic_load_n(&a->val, __ATOMIC_RELAXED); \
         for (;;) { \
             CType next = (v < cur) ? v : cur; \
@@ -544,7 +567,7 @@ static inline void *mb_atomic_ptr_fetch_byte_sub(MbAtomicPtr *a, size_t bytes, M
     } \
     static inline CType mb_atomic_##pfx##_fetch_max(TName *a, CType v, MbOrdering ord) { \
         int mo = mb_atom_mo_rmw(ord); \
-        int fmo = mb_atom_mo_cas_fail(ord, ord); \
+        int fmo = mb_atom_mo_retry(mo); \
         CType cur = __atomic_load_n(&a->val, __ATOMIC_RELAXED); \
         for (;;) { \
             CType next = (v > cur) ? v : cur; \
@@ -559,18 +582,18 @@ static inline void *mb_atomic_ptr_fetch_byte_sub(MbAtomicPtr *a, size_t bytes, M
     static inline CType mb_atomic_##pfx##_into_inner(TName a) { return a.val; } \
     static inline CType *mb_atomic_##pfx##_get_mut(TName *a) { return &a->val; } \
     static inline CType mb_atomic_##pfx##_load(const TName *a, MbOrdering ord) { \
-        (void)ord; return a->val; \
+        mb_atom_check_load(ord); return a->val; \
     } \
     static inline void mb_atomic_##pfx##_store(TName *a, CType v, MbOrdering ord) { \
-        (void)ord; a->val = v; \
+        mb_atom_check_store(ord); a->val = v; \
     } \
     static inline CType mb_atomic_##pfx##_swap(TName *a, CType v, MbOrdering ord) { \
-        CType old = a->val; (void)ord; a->val = v; return old; \
+        mb_atom_check_rmw(ord); CType old = a->val; a->val = v; return old; \
     } \
     static inline CasType mb_atomic_##pfx##_compare_exchange( \
         TName *a, CType current, CType desired, MbOrdering success, MbOrdering failure) { \
         CasType r; \
-        (void)success; (void)failure; \
+        mb_atom_check_rmw(success); mb_atom_check_load(failure); \
         if (a->val == current) { \
             a->val = desired; r.ok = true; r.value = current; \
         } else { \
@@ -583,28 +606,28 @@ static inline void *mb_atomic_ptr_fetch_byte_sub(MbAtomicPtr *a, size_t bytes, M
         return mb_atomic_##pfx##_compare_exchange(a, current, desired, success, failure); \
     } \
     static inline CType mb_atomic_##pfx##_fetch_add(TName *a, CType v, MbOrdering ord) { \
-        CType old = a->val; (void)ord; a->val = (CType)(old + v); return old; \
+        mb_atom_check_rmw(ord); CType old = a->val; a->val = (CType)(old + v); return old; \
     } \
     static inline CType mb_atomic_##pfx##_fetch_sub(TName *a, CType v, MbOrdering ord) { \
-        CType old = a->val; (void)ord; a->val = (CType)(old - v); return old; \
+        mb_atom_check_rmw(ord); CType old = a->val; a->val = (CType)(old - v); return old; \
     } \
     static inline CType mb_atomic_##pfx##_fetch_and(TName *a, CType v, MbOrdering ord) { \
-        CType old = a->val; (void)ord; a->val = (CType)(old & v); return old; \
+        mb_atom_check_rmw(ord); CType old = a->val; a->val = (CType)(old & v); return old; \
     } \
     static inline CType mb_atomic_##pfx##_fetch_or(TName *a, CType v, MbOrdering ord) { \
-        CType old = a->val; (void)ord; a->val = (CType)(old | v); return old; \
+        mb_atom_check_rmw(ord); CType old = a->val; a->val = (CType)(old | v); return old; \
     } \
     static inline CType mb_atomic_##pfx##_fetch_xor(TName *a, CType v, MbOrdering ord) { \
-        CType old = a->val; (void)ord; a->val = (CType)(old ^ v); return old; \
+        mb_atom_check_rmw(ord); CType old = a->val; a->val = (CType)(old ^ v); return old; \
     } \
     static inline CType mb_atomic_##pfx##_fetch_nand(TName *a, CType v, MbOrdering ord) { \
-        CType old = a->val; (void)ord; a->val = (CType)~((uintmax_t)old & (uintmax_t)v); return old; \
+        mb_atom_check_rmw(ord); CType old = a->val; a->val = (CType)~((uintmax_t)old & (uintmax_t)v); return old; \
     } \
     static inline CType mb_atomic_##pfx##_fetch_min(TName *a, CType v, MbOrdering ord) { \
-        CType old = a->val; (void)ord; if (v < old) { a->val = v; } return old; \
+        mb_atom_check_rmw(ord); CType old = a->val; if (v < old) { a->val = v; } return old; \
     } \
     static inline CType mb_atomic_##pfx##_fetch_max(TName *a, CType v, MbOrdering ord) { \
-        CType old = a->val; (void)ord; if (v > old) { a->val = v; } return old; \
+        mb_atom_check_rmw(ord); CType old = a->val; if (v > old) { a->val = v; } return old; \
     }
 #endif /* MBLAZE_ATOMICS_HW */
 
@@ -641,7 +664,7 @@ MB_DEF_ATOMIC_UINT_OPS(MbAtomicUsize, size_t, MbAtomicCasUsize, usize)
         CType expected = current; \
         r.ok = __atomic_compare_exchange_n( \
             &a->val, &expected, desired, false, \
-            mb_atom_mo_rmw(success), mb_atom_mo_cas_fail(success, failure)); \
+            mb_atom_mo_cas_success(success, failure), mb_atom_mo_load(failure)); \
         r.value = expected; \
         return r; \
     } \
@@ -651,13 +674,13 @@ MB_DEF_ATOMIC_UINT_OPS(MbAtomicUsize, size_t, MbAtomicCasUsize, usize)
         CType expected = current; \
         r.ok = __atomic_compare_exchange_n( \
             &a->val, &expected, desired, true, \
-            mb_atom_mo_rmw(success), mb_atom_mo_cas_fail(success, failure)); \
+            mb_atom_mo_cas_success(success, failure), mb_atom_mo_load(failure)); \
         r.value = expected; \
         return r; \
     } \
     static inline CType mb_atomic_##pfx##_fetch_add(TName *a, CType v, MbOrdering ord) { \
         int mo = mb_atom_mo_rmw(ord); \
-        int fmo = mb_atom_mo_cas_fail(ord, ord); \
+        int fmo = mb_atom_mo_retry(mo); \
         CType cur = __atomic_load_n(&a->val, __ATOMIC_RELAXED); \
         for (;;) { \
             CType next = to_s((UType)(to_u(cur) + to_u(v))); \
@@ -668,7 +691,7 @@ MB_DEF_ATOMIC_UINT_OPS(MbAtomicUsize, size_t, MbAtomicCasUsize, usize)
     } \
     static inline CType mb_atomic_##pfx##_fetch_sub(TName *a, CType v, MbOrdering ord) { \
         int mo = mb_atom_mo_rmw(ord); \
-        int fmo = mb_atom_mo_cas_fail(ord, ord); \
+        int fmo = mb_atom_mo_retry(mo); \
         CType cur = __atomic_load_n(&a->val, __ATOMIC_RELAXED); \
         for (;;) { \
             CType next = to_s((UType)(to_u(cur) - to_u(v))); \
@@ -691,7 +714,7 @@ MB_DEF_ATOMIC_UINT_OPS(MbAtomicUsize, size_t, MbAtomicCasUsize, usize)
     } \
     static inline CType mb_atomic_##pfx##_fetch_min(TName *a, CType v, MbOrdering ord) { \
         int mo = mb_atom_mo_rmw(ord); \
-        int fmo = mb_atom_mo_cas_fail(ord, ord); \
+        int fmo = mb_atom_mo_retry(mo); \
         CType cur = __atomic_load_n(&a->val, __ATOMIC_RELAXED); \
         for (;;) { \
             CType next = (v < cur) ? v : cur; \
@@ -702,7 +725,7 @@ MB_DEF_ATOMIC_UINT_OPS(MbAtomicUsize, size_t, MbAtomicCasUsize, usize)
     } \
     static inline CType mb_atomic_##pfx##_fetch_max(TName *a, CType v, MbOrdering ord) { \
         int mo = mb_atom_mo_rmw(ord); \
-        int fmo = mb_atom_mo_cas_fail(ord, ord); \
+        int fmo = mb_atom_mo_retry(mo); \
         CType cur = __atomic_load_n(&a->val, __ATOMIC_RELAXED); \
         for (;;) { \
             CType next = (v > cur) ? v : cur; \
@@ -717,18 +740,18 @@ MB_DEF_ATOMIC_UINT_OPS(MbAtomicUsize, size_t, MbAtomicCasUsize, usize)
     static inline CType mb_atomic_##pfx##_into_inner(TName a) { return a.val; } \
     static inline CType *mb_atomic_##pfx##_get_mut(TName *a) { return &a->val; } \
     static inline CType mb_atomic_##pfx##_load(const TName *a, MbOrdering ord) { \
-        (void)ord; return a->val; \
+        mb_atom_check_load(ord); return a->val; \
     } \
     static inline void mb_atomic_##pfx##_store(TName *a, CType v, MbOrdering ord) { \
-        (void)ord; a->val = v; \
+        mb_atom_check_store(ord); a->val = v; \
     } \
     static inline CType mb_atomic_##pfx##_swap(TName *a, CType v, MbOrdering ord) { \
-        CType old = a->val; (void)ord; a->val = v; return old; \
+        mb_atom_check_rmw(ord); CType old = a->val; a->val = v; return old; \
     } \
     static inline CasType mb_atomic_##pfx##_compare_exchange( \
         TName *a, CType current, CType desired, MbOrdering success, MbOrdering failure) { \
         CasType r; \
-        (void)success; (void)failure; \
+        mb_atom_check_rmw(success); mb_atom_check_load(failure); \
         if (a->val == current) { \
             a->val = desired; r.ok = true; r.value = current; \
         } else { \
@@ -741,46 +764,46 @@ MB_DEF_ATOMIC_UINT_OPS(MbAtomicUsize, size_t, MbAtomicCasUsize, usize)
         return mb_atomic_##pfx##_compare_exchange(a, current, desired, success, failure); \
     } \
     static inline CType mb_atomic_##pfx##_fetch_add(TName *a, CType v, MbOrdering ord) { \
+        mb_atom_check_rmw(ord); \
         CType old = a->val; \
-        (void)ord; \
         a->val = to_s((UType)(to_u(old) + to_u(v))); \
         return old; \
     } \
     static inline CType mb_atomic_##pfx##_fetch_sub(TName *a, CType v, MbOrdering ord) { \
+        mb_atom_check_rmw(ord); \
         CType old = a->val; \
-        (void)ord; \
         a->val = to_s((UType)(to_u(old) - to_u(v))); \
         return old; \
     } \
     static inline CType mb_atomic_##pfx##_fetch_and(TName *a, CType v, MbOrdering ord) { \
+        mb_atom_check_rmw(ord); \
         CType old = a->val; \
-        (void)ord; \
         a->val = to_s((UType)(to_u(old) & to_u(v))); \
         return old; \
     } \
     static inline CType mb_atomic_##pfx##_fetch_or(TName *a, CType v, MbOrdering ord) { \
+        mb_atom_check_rmw(ord); \
         CType old = a->val; \
-        (void)ord; \
         a->val = to_s((UType)(to_u(old) | to_u(v))); \
         return old; \
     } \
     static inline CType mb_atomic_##pfx##_fetch_xor(TName *a, CType v, MbOrdering ord) { \
+        mb_atom_check_rmw(ord); \
         CType old = a->val; \
-        (void)ord; \
         a->val = to_s((UType)(to_u(old) ^ to_u(v))); \
         return old; \
     } \
     static inline CType mb_atomic_##pfx##_fetch_nand(TName *a, CType v, MbOrdering ord) { \
+        mb_atom_check_rmw(ord); \
         CType old = a->val; \
-        (void)ord; \
         a->val = to_s((UType)~((uintmax_t)to_u(old) & (uintmax_t)to_u(v))); \
         return old; \
     } \
     static inline CType mb_atomic_##pfx##_fetch_min(TName *a, CType v, MbOrdering ord) { \
-        CType old = a->val; (void)ord; if (v < old) { a->val = v; } return old; \
+        mb_atom_check_rmw(ord); CType old = a->val; if (v < old) { a->val = v; } return old; \
     } \
     static inline CType mb_atomic_##pfx##_fetch_max(TName *a, CType v, MbOrdering ord) { \
-        CType old = a->val; (void)ord; if (v > old) { a->val = v; } return old; \
+        mb_atom_check_rmw(ord); CType old = a->val; if (v > old) { a->val = v; } return old; \
     }
 #endif /* MBLAZE_ATOMICS_HW */
 

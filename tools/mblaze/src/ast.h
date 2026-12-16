@@ -167,7 +167,7 @@ typedef struct MbVariantDecl {
     MbVariantKind kind;
     MbSpan span;
     MbExpr *discriminant;
-    int64_t discriminant_value;
+    uint64_t discriminant_value; /* Signed discriminants use two's complement bits. */
     MbType **tuple_tys;
     size_t tuple_count;
     MbFieldDecl *fields;
@@ -211,7 +211,9 @@ struct MbPat {
     bool is_const_pattern;  /* Structural value expanded by the resolver */
     MbStr struct_const_name; /* Compare primitive fields against the emitted constant. */
     uint64_t int_val;
+    uint64_t int_val_hi;
     uint64_t range_end_val; /* MB_PAT_RANGE upper bound */
+    uint64_t range_end_val_hi;
     bool range_end_neg;     /* MB_PAT_RANGE negative upper bound */
     bool range_end_path;    /* path_segs denotes the upper, not lower, bound */
     bool range_inclusive;   /* MB_PAT_RANGE: `..=` vs `..` */
@@ -970,6 +972,7 @@ struct MbExpr {
 
     /* Literals / names / paths */
     uint64_t int_val;
+    uint64_t int_val_hi;
     MbPrimKind int_suffix;
     bool bool_val;
     uint32_t char_val;
@@ -1211,7 +1214,8 @@ struct MbItem {
     size_t field_count;
     bool is_tuple_struct;
     uint32_t repr_align; /* Minimum alignment requested by repr(align(N)), zero if absent. */
-    uint8_t repr_tag_bytes; /* Explicit width of a fieldless unsigned enum. */
+    uint8_t repr_tag_bytes; /* Zero for enums without an explicit integer repr. */
+    bool repr_tag_signed;
     bool is_unit_struct;
     bool is_phantom_data; /* Built-in marker has size zero even in aggregate layouts. */
     bool borrows_captures; /* Non-move closure fields do not own the captured storage. */
@@ -1278,6 +1282,14 @@ struct MbItem {
     MbUseEntry *use_entries;
     size_t use_entry_count;
 };
+
+static inline bool mb_enum_unsigned_repr(const MbItem *en) {
+    return en->repr_tag_bytes != 0u && !en->repr_tag_signed;
+}
+
+static inline int64_t mb_i64_from_bits(uint64_t bits) {
+    return bits <= (uint64_t)INT64_MAX ? (int64_t)bits : -1 - (int64_t)~bits;
+}
 
 static inline bool mb_fn_has_definition(const MbItem *fn) {
     return fn->body != NULL || fn->comptime_erased != NULL;

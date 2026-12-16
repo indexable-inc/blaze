@@ -1693,6 +1693,7 @@ bool mb_sys_readdir_sorted(const char *path, MbSysDirList *out, MbSysErr *err_ou
         char *pattern;
         WIN32_FIND_DATAA fd;
         HANDLE h;
+        DWORD e;
 
         if (base_len > SIZE_MAX - 3u) {
             mb_sys_set_err(err_out, MB_SYS_ERR_RANGE);
@@ -1715,9 +1716,9 @@ bool mb_sys_readdir_sorted(const char *path, MbSysDirList *out, MbSysErr *err_ou
         }
 
         h = FindFirstFileA(pattern, &fd);
+        e = h == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
         free(pattern);
         if (h == INVALID_HANDLE_VALUE) {
-            DWORD e = GetLastError();
             if (e == ERROR_FILE_NOT_FOUND) {
                 *out = list;
                 mb_sys_set_err(err_out, MB_SYS_OK);
@@ -1745,7 +1746,13 @@ bool mb_sys_readdir_sorted(const char *path, MbSysDirList *out, MbSysErr *err_ou
                 }
             }
         } while (FindNextFileA(h, &fd) != 0);
+        e = GetLastError();
         (void)FindClose(h);
+        if (e != ERROR_NO_MORE_FILES) {
+            mb_sys_dir_list_free(&list);
+            mb_sys_set_err(err_out, mb_sys_winerr_to_err(e));
+            return false;
+        }
     }
 #else
     mb_sys_set_err(err_out, MB_SYS_ERR_UNSUPPORTED);

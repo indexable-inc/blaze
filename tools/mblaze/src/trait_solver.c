@@ -205,6 +205,8 @@ void mb_ts_free(MbTraitSolver *s) {
     free(s->trait_index);
     free(s->inherent_impls);
     free(s->trait_impls);
+    free(s->impl_index);
+    free(s->impl_next);
     mb_ts_clear_method_index(&s->inherent_methods);
     mb_ts_clear_method_index(&s->trait_methods);
     free(s->assumptions);
@@ -751,7 +753,10 @@ static bool mb_ts_occurs_inner(MbTraitSolver *s, MbTyVar target_root, MbTyId ty,
     const MbTsType *t;
     size_t i;
 
-    if (ty == MB_TY_ID_NONE || depth > s->max_depth * 2u) {
+    if (depth > s->max_depth * 2u) {
+        return target_root == MB_TY_VAR_NONE;
+    }
+    if (ty == MB_TY_ID_NONE) {
         return false;
     }
     ty = mb_ts_resolve_shallow(s, ty);
@@ -762,7 +767,8 @@ static bool mb_ts_occurs_inner(MbTraitSolver *s, MbTyVar target_root, MbTyId ty,
 
     switch (t->kind) {
         case MB_TS_TY_VAR:
-            return mb_ts_find_var(s, t->var) == target_root;
+            /* MB_TY_VAR_NONE asks whether any inference variable remains. */
+            return target_root == MB_TY_VAR_NONE || mb_ts_find_var(s, t->var) == target_root;
         case MB_TS_TY_PRIM:
         case MB_TS_TY_PARAM:
         case MB_TS_TY_CONST_VAL:
@@ -1389,6 +1395,124 @@ static int mb_ts_impl_priority(const MbTsTraitImpl *a, bool a_default,
     return a->specificity > b->specificity ? 1 : -1;
 }
 
+/* One-based links survive trait_impls reallocations. All self types, including
+ * blanket impls, participate in the same chain for a given trait and arity. */
+typedef struct MbTsImplSlot {
+    size_t head;
+    size_t tail;
+} MbTsImplSlot;
+
+static MbTsImplSlot *mb_ts_probe_impls(MbTraitSolver *s, MbStr name, size_t arity) {
+    size_t mask = s->impl_index_cap - 1u;
+    size_t pos = ((size_t)mb_ts_name_hash(name) ^ arity) & mask;
+    for (;;) {
+        MbTsImplSlot *slot = &s->impl_index[pos];
+        if (slot->head == 0u) { return slot; }
+        const MbTsTraitImpl *first = &s->trait_impls[slot->head - 1u];
+        if (first->trait_arg_count == arity && mb_str_eq(first->trait_name, name)) {
+            return slot;
+        }
+        pos = (pos + 1u) & mask;
+    }
+}
+
+static void mb_ts_index_impl(MbTraitSolver *s) {
+    size_t count = s->trait_impl_count;
+    const MbTsTraitImpl *impl = &s->trait_impls[count - 1u];
+    if (count > s->impl_index_cap / 2u) {
+        size_t old_cap = s->impl_index_cap;
+        MbTsImplSlot *old = s->impl_index;
+        if (old_cap > SIZE_MAX / 2u / sizeof(*old)) { mb_ts_oom("impl index"); }
+        s->impl_index_cap = old_cap == 0u ? 16u : old_cap * 2u;
+        s->impl_index = calloc(s->impl_index_cap, sizeof(*old));
+        if (s->impl_index == NULL) { mb_ts_oom("impl index"); }
+        size_t *links = realloc(s->impl_next, (s->impl_index_cap / 2u) * sizeof(*links));
+        if (links == NULL) { mb_ts_oom("impl links"); }
+        s->impl_next = links;
+        for (size_t i = 0u; i < old_cap; i += 1u) {
+            if (old[i].head != 0u) {
+                const MbTsTraitImpl *first = &s->trait_impls[old[i].head - 1u];
+                *mb_ts_probe_impls(s, first->trait_name, first->trait_arg_count) = old[i];
+            }
+        }
+        free(old);
+    }
+    MbTsImplSlot *slot = mb_ts_probe_impls(s, impl->trait_name, impl->trait_arg_count);
+    s->impl_next[count - 1u] = 0u;
+    if (slot->tail == 0u) {
+        slot->head = count;
+    } else {
+        s->impl_next[slot->tail - 1u] = count;
+    }
+    slot->tail = count;
+}
+
+static size_t mb_ts_impl_head(MbTraitSolver *s, MbStr name, size_t arity) {
+    return s->impl_index_cap == 0u ? 0u : mb_ts_probe_impls(s, name, arity)->head;
+}
+
+typedef struct MbTsProbeBinding {
+    MbTyVar var;
+    MbTyId ty;
+    size_t seen;
+} MbTsProbeBinding;
+
+typedef struct MbTsImplRanking {
+    size_t matches;
+    size_t binding_count;
+    MbTsProbeBinding *bindings;
+    bool uncertain;
+} MbTsImplRanking;
+
+/* Compare only bindings of caller variables. Probe-local roots are reused
+ * after rollback, so only fully resolved types can witness agreement. */
+static void mb_ts_rank_impl(MbTraitSolver *s, MbTsSnapshot snap, size_t idx,
+                            MbTsImplRanking *rank, size_t *winner, size_t *count) {
+    size_t bindings = 0u;
+    rank->matches += 1u;
+    for (size_t i = snap.undo_len; !rank->uncertain && i < s->undo_len; i += 1u) {
+        MbTyVar var = s->undo[i].var;
+        if ((size_t)var >= snap.var_count) { continue; }
+        MbTyVar root = mb_ts_find_var(s, var);
+        MbTyId ty = s->vars[root].bound_ty;
+        if (ty == MB_TY_ID_NONE || mb_ts_occurs_inner(s, MB_TY_VAR_NONE, ty, 0u)) {
+            rank->uncertain = true;
+            break;
+        }
+        size_t k = 0u;
+        while (k < rank->binding_count && rank->bindings[k].var != var) { k += 1u; }
+        if (k == rank->binding_count && rank->matches == 1u) {
+            if (k == 0u) {
+                rank->bindings = mb_arena_alloc_array(
+                    s->arena, s->undo_len - i, sizeof(MbTsProbeBinding), 8u
+                );
+            }
+            rank->bindings[k] = (MbTsProbeBinding){ var, mb_ts_deep_resolve(s, ty), 0u };
+            rank->binding_count += 1u;
+        } else if (k == rank->binding_count || !mb_ts_type_eq(s, rank->bindings[k].ty, ty)) {
+            rank->uncertain = true;
+            break;
+        }
+        if (rank->bindings[k].seen != rank->matches) {
+            rank->bindings[k].seen = rank->matches;
+            bindings += 1u;
+        }
+    }
+    if (bindings != rank->binding_count) { rank->uncertain = true; }
+    if (rank->uncertain && rank->matches > 1u) {
+        *count = rank->matches;
+        return;
+    }
+    int priority = *count == 0u ? 1 :
+        mb_ts_impl_priority(&s->trait_impls[idx], false, &s->trait_impls[*winner], false);
+    if (priority > 0) {
+        *count = 1u;
+        *winner = idx;
+    } else if (priority == 0) {
+        *count += 1u;
+    }
+}
+
 int32_t mb_ts_add_trait_impl(MbTraitSolver *s, const MbTsTraitImpl *impl) {
     MbTsTraitImpl copy;
     const MbTsType *target;
@@ -1423,6 +1547,7 @@ int32_t mb_ts_add_trait_impl(MbTraitSolver *s, const MbTsTraitImpl *impl) {
     );
     s->trait_impls[s->trait_impl_count] = copy;
     s->trait_impl_count += 1u;
+    mb_ts_index_impl(s);
     mb_ts_clear_method_index(&s->trait_methods);
     return id;
 }
@@ -1985,6 +2110,7 @@ MbSolveStatus mb_solve_obligation(
 ) {
     MbTsObligationResult res;
     MbTsTraitRef norm_goal;
+    MbTsImplRanking rank = {0};
     MbSolveStatus st;
     size_t i;
     size_t match_count = 0u;
@@ -2087,28 +2213,20 @@ MbSolveStatus mb_solve_obligation(
         return MB_SOLVE_AMBIGUOUS;
     }
 
-    /* 2. Probe all registered trait impls (speculative snapshot + rollback for ambiguity) */
-    for (i = 0u; i < s->trait_impl_count; i += 1u) {
+    /* 2. Probe matching impls with speculative rollback for ambiguity. */
+    for (size_t link = mb_ts_impl_head(s, norm_goal.trait_name, norm_goal.trait_arg_count);
+         link != 0u; link = s->impl_next[link - 1u]) {
         MbTsSnapshot snap;
         MbSolveStatus cs;
-        if (!mb_str_eq(s->trait_impls[i].trait_name, norm_goal.trait_name)
-            || s->trait_impls[i].trait_arg_count != norm_goal.trait_arg_count) {
-            continue;
-        }
+        i = link - 1u;
         snap = mb_ts_snapshot(s);
         cs = mb_ts_try_trait_impl_for_goal(s, &s->trait_impls[i], &norm_goal);
+        if (cs == MB_SOLVE_OK) {
+            mb_ts_rank_impl(s, snap, i, &rank, &winning_impl_idx, &match_count);
+        }
         mb_ts_rollback(s, snap);
 
-        if (cs == MB_SOLVE_OK) {
-            int priority = match_count == 0u ? 1 :
-                mb_ts_impl_priority(&s->trait_impls[i], false, &s->trait_impls[winning_impl_idx], false);
-            if (priority > 0) {
-                match_count = 1u;
-                winning_impl_idx = i;
-            } else if (priority == 0) {
-                match_count += 1u;
-            }
-        } else if (cs == MB_SOLVE_AMBIGUOUS) {
+        if (cs == MB_SOLVE_AMBIGUOUS) {
             ambiguous_count += 1u;
         } else if (cs == MB_SOLVE_CYCLE) {
             hit_cycle = true;
@@ -2322,6 +2440,7 @@ MbSolveStatus mb_project_assoc(
 ) {
     MbTsProjResult res;
     MbTyId norm_self;
+    MbTsImplRanking rank = {0};
     MbTyId *norm_args = NULL;
     MbSolveStatus st;
     size_t i;
@@ -2330,8 +2449,9 @@ MbSolveStatus mb_project_assoc(
     bool hit_cycle = false;
     bool hit_overflow = false;
     bool hit_super_missing = false;
-    size_t winning_idx = 0u;
-    bool winner_is_assumption = false;
+    size_t winning_impl_idx = 0u;
+    size_t winning_assumption_idx = 0u;
+    size_t assumption_matches = 0u;
 
     memset(&res, 0, sizeof(res));
     res.resolved_ty = MB_TY_ID_NONE;
@@ -2409,27 +2529,21 @@ MbSolveStatus mb_project_assoc(
         }
         mb_ts_rollback(s, snap);
         if (ok) {
-            int priority = match_count == 0u ? 1 :
-                mb_ts_impl_priority(&s->trait_impls[i], false, &s->trait_impls[winning_idx], false);
-            if (priority > 0) {
-                match_count = 1u;
-                winning_idx = i;
-            } else if (priority == 0) {
-                match_count += 1u;
-            }
-            winner_is_assumption = true;
+            assumption_matches += 1u;
+            winning_assumption_idx = i;
         }
     }
 
-    if (match_count == 1u && winner_is_assumption) {
+    if (assumption_matches == 1u) {
         MbTyId norm_eq;
-        MbTsType pt_copy = *mb_ts_get_type(s, mb_ts_resolve_shallow(s, s->assumptions[winning_idx].proj_ty));
+        const MbTsWherePred *pred = &s->assumptions[winning_assumption_idx];
+        MbTsType pt_copy = *mb_ts_get_type(s, mb_ts_resolve_shallow(s, pred->proj_ty));
         size_t k;
         (void)mb_ts_unify(s, pt_copy.inner, norm_self);
         for (k = 0u; k < trait_arg_count; k += 1u) {
             (void)mb_ts_unify(s, pt_copy.args[k], norm_args[k]);
         }
-        st = mb_ts_normalize(s, s->assumptions[winning_idx].eq_ty, &norm_eq);
+        st = mb_ts_normalize(s, pred->eq_ty, &norm_eq);
         mb_ts_pop_active_goal(s);
         res.status = st;
         res.resolved_ty = (st == MB_SOLVE_OK) ? mb_ts_deep_resolve(s, norm_eq) : MB_TY_ID_NONE;
@@ -2439,10 +2553,10 @@ MbSolveStatus mb_project_assoc(
         }
         return st;
     }
-    if (match_count > 1u) {
+    if (assumption_matches > 1u) {
         mb_ts_pop_active_goal(s);
         res.status = MB_SOLVE_AMBIGUOUS;
-        res.candidate_count = match_count;
+        res.candidate_count = assumption_matches;
         if (out_res != NULL) {
             *out_res = res;
         }
@@ -2450,24 +2564,22 @@ MbSolveStatus mb_project_assoc(
     }
 
     /* 2. Probe all matching trait impls */
-    for (i = 0u; i < s->trait_impl_count; i += 1u) {
+    for (size_t link = mb_ts_impl_head(s, trait_name, trait_arg_count);
+         link != 0u; link = s->impl_next[link - 1u]) {
         MbTsSnapshot snap;
         MbTyId raw_assoc = MB_TY_ID_NONE;
         MbSolveStatus cs;
-        if (!mb_str_eq(s->trait_impls[i].trait_name, trait_name)
-            || s->trait_impls[i].trait_arg_count != trait_arg_count) {
-            continue;
-        }
+        i = link - 1u;
         snap = mb_ts_snapshot(s);
         cs = mb_ts_try_project_via_impl(
             s, &s->trait_impls[i], norm_self, norm_args, trait_arg_count, assoc_name, &raw_assoc
         );
+        if (cs == MB_SOLVE_OK) {
+            mb_ts_rank_impl(s, snap, i, &rank, &winning_impl_idx, &match_count);
+        }
         mb_ts_rollback(s, snap);
 
-        if (cs == MB_SOLVE_OK) {
-            match_count += 1u;
-            winning_idx = i;
-        } else if (cs == MB_SOLVE_AMBIGUOUS) {
+        if (cs == MB_SOLVE_AMBIGUOUS) {
             ambiguous_count += 1u;
         } else if (cs == MB_SOLVE_CYCLE) {
             hit_cycle = true;
@@ -2490,7 +2602,7 @@ MbSolveStatus mb_project_assoc(
     }
 
     if (match_count == 1u) {
-        const MbTsTraitImpl *winner = &s->trait_impls[winning_idx];
+        const MbTsTraitImpl *winner = &s->trait_impls[winning_impl_idx];
         MbTsSnapshot snap = mb_ts_snapshot(s);
         MbTyId raw_assoc = MB_TY_ID_NONE;
         MbTyId norm_assoc = MB_TY_ID_NONE;

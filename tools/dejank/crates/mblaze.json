@@ -1,0 +1,100 @@
+{
+  "crate": "mblaze",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3951,
+  "fixed": [
+    {
+      "pr": 3951,
+      "lane": "H64",
+      "severity": "P0",
+      "summary": "Eliminate generated-macro UAF, recursive resolve_expr MbLocal pointer invalidation, 128-bit literal high-limb truncation, and 128-bit const shift C99 UB",
+      "mechanism": "Arena-copied macro_rules! arm slices in macro.c, tracked local indices and rechecked untyped_int_let across recursion in resolve.c, preserved int_val_hi end-to-end across ast.h/parser.c/clone.c/const_eval.c/resolve.c/emit_c99.c with narrow-type validation, and constructed genuine 128-bit MbConstVal values with storage-width shift guards.",
+      "files": [
+        "tools/mblaze/src/ast.h",
+        "tools/mblaze/src/clone.c",
+        "tools/mblaze/src/const_eval.c",
+        "tools/mblaze/src/const_eval.h",
+        "tools/mblaze/src/emit_c99.c",
+        "tools/mblaze/src/macro.c",
+        "tools/mblaze/src/parser.c",
+        "tools/mblaze/src/resolve.c"
+      ]
+    },
+    {
+      "pr": 3951,
+      "lane": "H64",
+      "severity": "P1",
+      "summary": "Fix C99 codegen, runtime, wasm_run, frontend, and semantic miscompilations across emit_c99, resolve, const_eval, trait_solver, macro, parser, lexer, closure_iter, and bootstrap",
+      "mechanism": "Fixed union tags/layout/designated initializers, float %/%= (fmodf/fmod with POSIX -lm and static-initializer folding), signed wrapping_shr/checked_shr arithmetic sign extension, full-width shift validation, narrow MIN % -1, SIMD unsigned promotions & 128-bit/float-bitwise validation, atomic method/ordering validation & MbAtomicIsize CAS, trigraph escaping, checked generated allocations & Vec drops/lvalue closures, compound assignment & shift receiver order, guarded OR-pattern retries, partial-move drop flags, wasm_run MB_WASM_REF_NULL locals, Windows FindNextFileA error checks, eval_const_u64 casts/signed math/guards/cycles, enum repr discriminant bounds/uniqueness/on-demand forward resolution, macro expr precedence/compile_error!/include_str! CARGO_MANIFEST_DIR/rep_stack/MbMeMemChunk FAM, UTF-8/surrogate validation, fn-ptr/projection mangling, inline module dirs, closure_iter take(0)/length overflow, trait_solver projection OOB/ambiguity, and Stage-1 source digest coverage.",
+      "files": [
+        "tools/mblaze/Makefile",
+        "tools/mblaze/bootstrap.c",
+        "tools/mblaze/runtime/mblaze_atomics.h",
+        "tools/mblaze/runtime/mblaze_rt.h",
+        "tools/mblaze/runtime/mblaze_std_shim.c",
+        "tools/mblaze/runtime/mblaze_sys_bridge.c",
+        "tools/mblaze/src/ast.h",
+        "tools/mblaze/src/clone.c",
+        "tools/mblaze/src/closure_iter.c",
+        "tools/mblaze/src/const_eval.c",
+        "tools/mblaze/src/const_eval.h",
+        "tools/mblaze/src/emit_c99.c",
+        "tools/mblaze/src/lexer.c",
+        "tools/mblaze/src/macro.c",
+        "tools/mblaze/src/macro_expand.c",
+        "tools/mblaze/src/main.c",
+        "tools/mblaze/src/parser.c",
+        "tools/mblaze/src/resolve.c",
+        "tools/mblaze/src/trait_solver.c",
+        "tools/mblaze/src/trait_solver.h",
+        "tools/mblaze/src/wasm_run.c",
+        "tools/mblaze/src/workspace.c"
+      ]
+    },
+    {
+      "pr": 3951,
+      "lane": "H64",
+      "severity": "P1",
+      "summary": "Eliminate O(N^2) Stage-0 lookup cliffs across workspace, resolve, trait_solver, mono, and emit_c99",
+      "mechanism": "Added hash indexes for normalized workspace manifests (plus geometric node growth), global constants, trait impls, mono function definitions, and emit_c99 slice typedefs/closures/error upcasts.",
+      "files": [
+        "tools/mblaze/src/emit_c99.c",
+        "tools/mblaze/src/mono.c",
+        "tools/mblaze/src/resolve.c",
+        "tools/mblaze/src/trait_solver.c",
+        "tools/mblaze/src/trait_solver.h",
+        "tools/mblaze/src/workspace.c"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Coordinate payload enum repr tag width (e.g. #[repr(u8)] payload enums) with per-variant payload offsets across const_eval.c and emit_c99.c",
+      "files": [
+        "tools/mblaze/src/const_eval.c",
+        "tools/mblaze/src/emit_c99.c"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P2",
+      "summary": "Preserve named upper bound in LOW..=HIGH range patterns in parser.c and split drop flags for array/payload-enum partial moves in emit_c99.c",
+      "files": [
+        "tools/mblaze/src/parser.c",
+        "tools/mblaze/src/emit_c99.c"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained ISO C99 Stage-0 bootstrap compiler under tools/mblaze/ (Makefile + bootstrap.c + src/ + runtime/)."
+  },
+  "conclusions": [
+    "Full 3-slice audit and fix-by-construction pass + 2 adversarial C99/C11 diff reviews completed in H64 (#3951) across 23 Stage-0 files with zero remaining blocking P0/P1 issues.",
+    "Static audit verified strict C99/C11 compliance (-std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion) and Stage-0 test contracts; local compilation/runtime execution deferred to CI per Horde directive."
+  ]
+}

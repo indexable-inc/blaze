@@ -862,6 +862,8 @@ struct MbMonoCtx {
     MbOwnedFnDef *fns;
     size_t fn_count;
     size_t fn_cap;
+    MbHtSlot *fn_ht;
+    size_t fn_ht_cap;
 
     MbOwnedTraitDef *traits;
     size_t trait_count;
@@ -1087,6 +1089,7 @@ void mb_mono_ctx_free(MbMonoCtx *ctx) {
         free(ctx->fns[i].body_ops);
     }
     free(ctx->fns);
+    free(ctx->fn_ht);
 
     for (i = 0u; i < ctx->trait_count; i += 1u) {
         free(ctx->traits[i].name);
@@ -1269,25 +1272,34 @@ static uint32_t compute_type_nodes(const MbMonoCtx *ctx, const MbMonoType *t) {
     return total;
 }
 
-static bool rehash_type_ht(MbMonoCtx *ctx, size_t new_cap) {
-    MbHtSlot *nt = (MbHtSlot *)calloc(new_cap, sizeof(MbHtSlot));
+static bool grow_ht(MbHtSlot **table, size_t *capacity) {
+    size_t new_cap;
     size_t i;
-    size_t mask = new_cap - 1u;
+    MbHtSlot *nt;
+    if (*capacity > SIZE_MAX / 2u) {
+        return false;
+    }
+    new_cap = *capacity == 0u ? 64u : *capacity * 2u;
+    if (new_cap > SIZE_MAX / sizeof(*nt)) {
+        return false;
+    }
+    nt = (MbHtSlot *)calloc(new_cap, sizeof(*nt));
     if (nt == NULL) {
         return false;
     }
-    for (i = 0u; i < ctx->type_ht_cap; i += 1u) {
-        if (ctx->type_ht[i].occupied) {
-            size_t idx = (size_t)(ctx->type_ht[i].hash & (uint64_t)mask);
+    for (i = 0u; i < *capacity; i += 1u) {
+        MbHtSlot slot = (*table)[i];
+        if (slot.occupied) {
+            size_t idx = (size_t)slot.hash & (new_cap - 1u);
             while (nt[idx].occupied) {
-                idx = (idx + 1u) & mask;
+                idx = (idx + 1u) & (new_cap - 1u);
             }
-            nt[idx] = ctx->type_ht[i];
+            nt[idx] = slot;
         }
     }
-    free(ctx->type_ht);
-    ctx->type_ht = nt;
-    ctx->type_ht_cap = new_cap;
+    free(*table);
+    *table = nt;
+    *capacity = new_cap;
     return true;
 }
 
@@ -1306,12 +1318,12 @@ static MbMonoTypeId intern_type(MbMonoCtx *ctx, const MbMonoType *key_in) {
     probe.hash = hash_type_key(&probe);
 
     if (ctx->type_ht_cap == 0u) {
-        if (!rehash_type_ht(ctx, 64u)) {
+        if (!grow_ht(&ctx->type_ht, &ctx->type_ht_cap)) {
             (void)set_err(ctx, MB_MONO_ERR_OOM, "out of memory allocating type hash table");
             return MB_MONO_TYPE_NONE;
         }
     } else if ((ctx->type_count + 1u) * 10u >= ctx->type_ht_cap * 7u) {
-        if (!rehash_type_ht(ctx, ctx->type_ht_cap * 2u)) {
+        if (!grow_ht(&ctx->type_ht, &ctx->type_ht_cap)) {
             (void)set_err(ctx, MB_MONO_ERR_OOM, "out of memory growing type hash table");
             return MB_MONO_TYPE_NONE;
         }
@@ -2421,6 +2433,12 @@ static bool find_enum_def(const MbMonoCtx *ctx, const char *mod, const char *nam
     return false;
 }
 
+static uint64_t hash_fn_def(const char *mod, const char *owner, const char *name) {
+    uint64_t hash = fnv1a_cstr(fnv1a_init(), mod);
+    hash = fnv1a_cstr(hash, owner);
+    return fnv1a_cstr(hash, name);
+}
+
 static bool find_fn_def(
     const MbMonoCtx *ctx,
     const char *mod,
@@ -2428,9 +2446,19 @@ static bool find_fn_def(
     const char *name,
     size_t *out_idx
 ) {
-    size_t i;
-    for (i = 0u; i < ctx->fn_count; i += 1u) {
-        if (mb_str_eq_safe(ctx->fns[i].module_path, mod) &&
+    uint64_t hash;
+    size_t idx;
+    size_t mask;
+    if (ctx->fn_ht_cap == 0u) {
+        return false;
+    }
+    hash = hash_fn_def(mod, owner, name);
+    mask = ctx->fn_ht_cap - 1u;
+    idx = (size_t)hash & mask;
+    while (ctx->fn_ht[idx].occupied) {
+        size_t i = ctx->fn_ht[idx].value;
+        if (ctx->fn_ht[idx].hash == hash &&
+            mb_str_eq_safe(ctx->fns[i].module_path, mod) &&
             mb_str_eq_safe(ctx->fns[i].owner_type, owner) &&
             mb_str_eq_safe(ctx->fns[i].name, name)) {
             if (out_idx != NULL) {
@@ -2438,6 +2466,7 @@ static bool find_fn_def(
             }
             return true;
         }
+        idx = (idx + 1u) & mask;
     }
     return false;
 }
@@ -2599,6 +2628,10 @@ MbMonoStatus mb_mono_register_fn(MbMonoCtx *ctx, const MbMonoFnDef *def) {
             return set_err(ctx, MB_MONO_ERR_INVALID_ARG, "missing call arguments in function '%s'", def->name);
         }
     }
+    if (ctx->fn_count >= UINT32_MAX ||
+        (ctx->fn_count >= ctx->fn_ht_cap / 2u && !grow_ht(&ctx->fn_ht, &ctx->fn_ht_cap))) {
+        return set_err(ctx, MB_MONO_ERR_OOM, "function definition index capacity exhausted");
+    }
     void *grown = mb_grow_array(ctx->fns, &ctx->fn_cap, sizeof(MbOwnedFnDef), ctx->fn_count + 1u);
     if (grown == NULL) {
         return set_err(ctx, MB_MONO_ERR_OOM, "out of memory registering function");
@@ -2676,6 +2709,18 @@ MbMonoStatus mb_mono_register_fn(MbMonoCtx *ctx, const MbMonoFnDef *def) {
             dst->call_args_c == NULL || dst->trait_name == NULL) {
             goto fn_oom;
         }
+    }
+    /* Publish only after the entire definition has been cloned. */
+    {
+        uint64_t hash = hash_fn_def(owned.module_path, owned.owner_type, owned.name);
+        size_t mask = ctx->fn_ht_cap - 1u;
+        size_t idx = (size_t)hash & mask;
+        while (ctx->fn_ht[idx].occupied) {
+            idx = (idx + 1u) & mask;
+        }
+        ctx->fn_ht[idx].hash = hash;
+        ctx->fn_ht[idx].value = (uint32_t)ctx->fn_count;
+        ctx->fn_ht[idx].occupied = true;
     }
     ctx->fns[ctx->fn_count] = owned;
     ctx->fn_count += 1u;
@@ -2840,50 +2885,6 @@ MbMonoStatus mb_mono_register_dyn_impl(MbMonoCtx *ctx, const MbMonoDynImplDef *d
  * Open-Addressed Instantiation Table + Symbol Collision Guard + FIFO Queue
  * ========================================================================= */
 
-static bool rehash_inst_ht(MbMonoCtx *ctx, size_t new_cap) {
-    MbHtSlot *nt = (MbHtSlot *)calloc(new_cap, sizeof(MbHtSlot));
-    size_t i;
-    size_t mask = new_cap - 1u;
-    if (nt == NULL) {
-        return false;
-    }
-    for (i = 0u; i < ctx->inst_ht_cap; i += 1u) {
-        if (ctx->inst_ht[i].occupied) {
-            size_t idx = (size_t)(ctx->inst_ht[i].hash & (uint64_t)mask);
-            while (nt[idx].occupied) {
-                idx = (idx + 1u) & mask;
-            }
-            nt[idx] = ctx->inst_ht[i];
-        }
-    }
-    free(ctx->inst_ht);
-    ctx->inst_ht = nt;
-    ctx->inst_ht_cap = new_cap;
-    return true;
-}
-
-static bool rehash_sym_ht(MbMonoCtx *ctx, size_t new_cap) {
-    MbHtSlot *nt = (MbHtSlot *)calloc(new_cap, sizeof(MbHtSlot));
-    size_t i;
-    size_t mask = new_cap - 1u;
-    if (nt == NULL) {
-        return false;
-    }
-    for (i = 0u; i < ctx->sym_ht_cap; i += 1u) {
-        if (ctx->sym_ht[i].occupied) {
-            size_t idx = (size_t)(ctx->sym_ht[i].hash & (uint64_t)mask);
-            while (nt[idx].occupied) {
-                idx = (idx + 1u) & mask;
-            }
-            nt[idx] = ctx->sym_ht[i];
-        }
-    }
-    free(ctx->sym_ht);
-    ctx->sym_ht = nt;
-    ctx->sym_ht_cap = new_cap;
-    return true;
-}
-
 static bool lookup_inst_by_key(const MbMonoCtx *ctx, const char *key, uint64_t hash, MbMonoInstId *out_id) {
     size_t mask;
     size_t idx;
@@ -3005,21 +3006,21 @@ static MbMonoStatus insert_inst(
     }
 
     if (ctx->inst_ht_cap == 0u) {
-        if (!rehash_inst_ht(ctx, 64u)) {
+        if (!grow_ht(&ctx->inst_ht, &ctx->inst_ht_cap)) {
             return set_err(ctx, MB_MONO_ERR_OOM, "out of memory allocating inst hash table");
         }
     } else if ((ctx->inst_count + 1u) * 10u >= ctx->inst_ht_cap * 7u) {
-        if (!rehash_inst_ht(ctx, ctx->inst_ht_cap * 2u)) {
+        if (!grow_ht(&ctx->inst_ht, &ctx->inst_ht_cap)) {
             return set_err(ctx, MB_MONO_ERR_OOM, "out of memory growing inst hash table");
         }
     }
 
     if (ctx->sym_ht_cap == 0u) {
-        if (!rehash_sym_ht(ctx, 64u)) {
+        if (!grow_ht(&ctx->sym_ht, &ctx->sym_ht_cap)) {
             return set_err(ctx, MB_MONO_ERR_OOM, "out of memory allocating symbol hash table");
         }
     } else if ((ctx->inst_count + 1u) * 10u >= ctx->sym_ht_cap * 7u) {
-        if (!rehash_sym_ht(ctx, ctx->sym_ht_cap * 2u)) {
+        if (!grow_ht(&ctx->sym_ht, &ctx->sym_ht_cap)) {
             return set_err(ctx, MB_MONO_ERR_OOM, "out of memory growing symbol hash table");
         }
     }

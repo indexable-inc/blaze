@@ -3248,9 +3248,9 @@ bool mb_std_fs_read_dir(const char *path, MbDirEntries *out_entries) {
         MbString pattern = mb_std_path_join(path, "*");
         WIN32_FIND_DATAA fd;
         HANDLE h = FindFirstFileA(mb_string_as_cstr(&pattern), &fd);
+        DWORD err = h == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
         mb_string_free(&pattern);
         if (h == INVALID_HANDLE_VALUE) {
-            DWORD err = GetLastError();
             if (err == ERROR_FILE_NOT_FOUND) {
                 mb_std_os_err = MB_OS_OK;
                 *out_entries = list;
@@ -3269,7 +3269,13 @@ bool mb_std_fs_read_dir(const char *path, MbDirEntries *out_entries) {
                 }
             }
         } while (FindNextFileA(h, &fd) != 0);
+        err = GetLastError();
         (void)FindClose(h);
+        if (err != ERROR_NO_MORE_FILES) {
+            mb_std_dir_entries_free(&list);
+            mb_std_os_err = mb_os_winerr_to_err(err);
+            return false;
+        }
     }
 #else
     mb_std_os_err = MB_OS_ERR_UNSUPPORTED;

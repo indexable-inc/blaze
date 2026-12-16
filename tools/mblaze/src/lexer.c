@@ -183,6 +183,10 @@ static MbTokKind lex_keyword_or_ident(MbStr s) {
     return MB_TOK_IDENT;
 }
 
+static bool lex_valid_scalar(uint32_t cp) {
+    return cp <= 0x10FFFFu && (cp < 0xD800u || cp > 0xDFFFu);
+}
+
 static void push_utf8_cp(MbStrBuf *sb, uint32_t cp) {
     if (cp <= 0x7Fu) {
         mb_strbuf_push_char(sb, (char)(uint8_t)cp);
@@ -252,14 +256,14 @@ static bool lex_escape_cp(MbLexer *lx, uint32_t line, uint32_t col, uint32_t *ou
                     lex_error(lx, line, col, "invalid hex digit in \\u{...} unicode escape");
                     return false;
                 }
-                if (digits >= 6u || val > 0x10FFFFu) {
+                if (digits >= 6u) {
                     lex_error(lx, line, col, "unicode escape out of range");
                     return false;
                 }
                 val = (val << 4u) | (uint32_t)d;
                 digits += 1u;
             }
-            if (lex_eof(lx) || lex_peek(lx, 0u) != (unsigned char)'}' || digits == 0u || val > 0x10FFFFu) {
+            if (lex_eof(lx) || lex_peek(lx, 0u) != (unsigned char)'}' || digits == 0u || !lex_valid_scalar(val)) {
                 lex_error(lx, line, col, "invalid or unterminated \\u{...} unicode escape");
                 return false;
             }
@@ -616,21 +620,31 @@ static MbToken lex_char(MbLexer *lx, uint32_t start_line, uint32_t start_col, si
         unsigned char b0 = lex_advance(lx);
         if ((b0 & 0x80u) == 0u) {
             ch = (uint32_t)b0;
-        } else if ((b0 & 0xE0u) == 0xC0u && !lex_eof(lx)) {
-            unsigned char b1 = lex_advance(lx);
-            ch = ((uint32_t)(b0 & 0x1Fu) << 6u) | (uint32_t)(b1 & 0x3Fu);
-        } else if ((b0 & 0xF0u) == 0xE0u && lx->len - lx->pos >= 2u) {
-            unsigned char b1 = lex_advance(lx);
-            unsigned char b2 = lex_advance(lx);
-            ch = ((uint32_t)(b0 & 0x0Fu) << 12u) | ((uint32_t)(b1 & 0x3Fu) << 6u) | (uint32_t)(b2 & 0x3Fu);
-        } else if ((b0 & 0xF8u) == 0xF0u && lx->len - lx->pos >= 3u) {
-            unsigned char b1 = lex_advance(lx);
-            unsigned char b2 = lex_advance(lx);
-            unsigned char b3 = lex_advance(lx);
-            ch = ((uint32_t)(b0 & 0x07u) << 18u) | ((uint32_t)(b1 & 0x3Fu) << 12u) |
-                 ((uint32_t)(b2 & 0x3Fu) << 6u) | (uint32_t)(b3 & 0x3Fu);
         } else {
-            ch = (uint32_t)b0;
+            unsigned int remaining;
+            uint32_t minimum;
+            if (b0 < 0xC2u || b0 > 0xF4u) {
+                lex_error(lx, start_line, start_col, "invalid UTF-8 lead byte in char literal");
+                tok.kind = MB_TOK_ERROR;
+                return tok;
+            }
+            remaining = b0 < 0xE0u ? 1u : b0 < 0xF0u ? 2u : 3u;
+            minimum = remaining == 1u ? 0x80u : remaining == 2u ? 0x800u : 0x10000u;
+            ch = (uint32_t)b0 & (0x3Fu >> remaining);
+            while (remaining > 0u) {
+                if ((lex_peek(lx, 0u) & 0xC0u) != 0x80u) {
+                    lex_error(lx, start_line, start_col, "invalid UTF-8 continuation in char literal");
+                    tok.kind = MB_TOK_ERROR;
+                    return tok;
+                }
+                ch = (ch << 6u) | ((uint32_t)lex_advance(lx) & 0x3Fu);
+                remaining -= 1u;
+            }
+            if (ch < minimum || !lex_valid_scalar(ch)) {
+                lex_error(lx, start_line, start_col, "invalid UTF-8 scalar in char literal");
+                tok.kind = MB_TOK_ERROR;
+                return tok;
+            }
         }
     }
 

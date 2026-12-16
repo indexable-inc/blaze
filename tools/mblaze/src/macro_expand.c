@@ -14,7 +14,7 @@ struct MbMeMemChunk {
     struct MbMeMemChunk *next;
     size_t cap;
     size_t used;
-    unsigned char data[1];
+    unsigned char data[];
 };
 
 static void pool_init(MbMePool *p) {
@@ -59,10 +59,10 @@ static void *pool_alloc(MbMePool *p, size_t size) {
     }
 
     cap = need > 4096u ? need : 4096u;
-    if (cap > SIZE_MAX - sizeof(MbMeMemChunk)) {
+    if (cap > SIZE_MAX - offsetof(MbMeMemChunk, data)) {
         return NULL;
     }
-    ch = (MbMeMemChunk *)malloc(sizeof(MbMeMemChunk) + cap);
+    ch = (MbMeMemChunk *)malloc(offsetof(MbMeMemChunk, data) + cap);
     if (ch == NULL) {
         return NULL;
     }
@@ -74,7 +74,11 @@ static void *pool_alloc(MbMePool *p, size_t size) {
 }
 
 static char *pool_dup_n(MbMePool *p, const char *s, size_t len) {
-    char *dst = (char *)pool_alloc(p, len + 1u);
+    char *dst;
+    if (len == SIZE_MAX) {
+        return NULL;
+    }
+    dst = (char *)pool_alloc(p, len + 1u);
     if (dst == NULL) {
         return NULL;
     }

@@ -1,7 +1,7 @@
 {
   "crate": "blaze-native",
-  "status": "dirty",
-  "wave": 1,
+  "status": "clean",
+  "wave": 2,
   "last_pr": 3933,
   "fixed": [
     {
@@ -13,6 +13,38 @@
       "files": [
         "crates/blaze-native/src/layout.rs",
         "crates/blaze-native/src/resolve.rs",
+        "crates/blaze-native/src/unwind.rs"
+      ]
+    },
+    {
+      "pr": 3897,
+      "lane": "H21",
+      "severity": "P0",
+      "summary": "Eliminate layout/table arithmetic overflow and replace finite-enum wildcards including RelocKind::width",
+      "mechanism": "Converted offset, size, alignment, and table arithmetic across layout, ELF/Mach-O/COFF/ar/descriptor/object/unwind paths to fail-closed checked math (LayoutError::Overflow / typed errors) and replaced finite-enum wildcards with exhaustive matches.",
+      "files": [
+        "crates/blaze-native/src/ar.rs",
+        "crates/blaze-native/src/coff.rs",
+        "crates/blaze-native/src/descriptor.rs",
+        "crates/blaze-native/src/descriptor/so.rs",
+        "crates/blaze-native/src/elf.rs",
+        "crates/blaze-native/src/layout.rs",
+        "crates/blaze-native/src/macho.rs",
+        "crates/blaze-native/src/object.rs",
+        "crates/blaze-native/src/resolve.rs",
+        "crates/blaze-native/src/synthetic.rs",
+        "crates/blaze-native/src/tbd.rs",
+        "crates/blaze-native/src/unwind.rs"
+      ]
+    },
+    {
+      "pr": 3897,
+      "lane": "H21",
+      "severity": "P1",
+      "summary": "Eliminate O(N^2) section-group placement, CIE deduplication, and free-hole splitting/coalescing cliffs",
+      "mechanism": "Replaced quadratic section-group placement, CIE deduplication, and free-hole management with linear/indexed algorithms preserving deterministic ordering.",
+      "files": [
+        "crates/blaze-native/src/layout.rs",
         "crates/blaze-native/src/unwind.rs"
       ]
     },
@@ -31,47 +63,15 @@
       ]
     }
   ],
-  "open": [
-    {
-      "severity": "P0",
-      "summary": "Fix layout arithmetic overflow in blaze-native (H21)",
-      "files": [
-        "crates/blaze-native/src/layout.rs"
-      ],
-      "blocked_by": null
-    },
-    {
-      "severity": "P1",
-      "summary": "Eliminate quadratic section-group placement in blaze-native (H21)",
-      "files": [
-        "crates/blaze-native/src/layout.rs"
-      ],
-      "blocked_by": null
-    },
-    {
-      "severity": "P1",
-      "summary": "Eliminate quadratic CIE deduplication in unwind emission (H21)",
-      "files": [
-        "crates/blaze-native/src/unwind.rs"
-      ],
-      "blocked_by": null
-    },
-    {
-      "severity": "P0",
-      "summary": "Replace wildcard RelocKind width match with exhaustive relocation width table (H21)",
-      "files": [
-        "crates/blaze-native/src/"
-      ],
-      "blocked_by": null
-    }
-  ],
+  "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "blaze-coff owns COFF objects and Windows import libraries. Wave-2 open items tracked in H21."
+    "notes": "blaze-coff owns COFF objects and Windows import libraries (#3933). Wave-2 P0/P1 de-jank audit and fixes completed in H21 (#3897); zero remaining in-scope P0/P1 issues."
   },
   "conclusions": [
     "Branch/unwind bounds and quadratic COMDAT scans were fixed in H10 (#3873).",
-    "H81 preserves the blaze_native::coff API through a re-export of the standalone blaze-coff crate."
+    "Checked arithmetic, exhaustive finite-enum matching, and linear/indexed layout/unwind placement completed across all 12 blaze-native files in H21 (#3897, 42 files across blaze-native + blaze-export).",
+    "H81 (#3933) preserves the blaze_native::coff API through a re-export of the standalone blaze-coff crate."
   ]
 }
