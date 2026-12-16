@@ -105,33 +105,6 @@ pub(super) const CAUSE_READ_MOVED_V7: usize = CAUSE_SHORT_V7 + IDX + IDX + IDX;
 /// One `BEP9` `RECORDS` entry: `name_or_id u32 | key_idx u32`.
 pub(super) const RECORD_V7: usize = IDX + IDX;
 
-#[inline(always)]
-pub(super) const fn kind_u8(kind: Kind) -> u8 {
-    match kind {
-        Kind::Units => 1,
-        Kind::UnitGraph => 2,
-        Kind::Fetch => 3,
-        Kind::FileItems => 4,
-        Kind::ModuleScope => 5,
-        Kind::Group => 6,
-        Kind::Expansion => 7,
-        Kind::Signature => 8,
-        Kind::ImplBucket => 9,
-        Kind::BodyCheck => 10,
-        Kind::Code => 11,
-        Kind::Test => 12,
-        Kind::CrateScope => 13,
-        Kind::MacroModule => 14,
-        Kind::Surface => 15,
-        Kind::Owners => 16,
-        Kind::Script => 17,
-        Kind::Links => 18,
-        Kind::Native => 19,
-        Kind::Given => 20,
-        Kind::Lint => 21,
-    }
-}
-
 /// First 16 bytes of a 32-byte BLAKE3 `ContentId` digest.
 #[inline]
 pub fn digest_prefix16(digest: &ContentId) -> [u8; CELL_PREFIX_LEN] {
@@ -266,7 +239,7 @@ struct NameKey(Name);
 impl DigestKey for NameKey {
     #[inline(always)]
     fn digest_word(&self) -> u64 {
-        fold_part(digest_word(&self.0.subject.0), u64::from(kind_u8(self.0.kind)))
+        fold_part(digest_word(&self.0.subject.0), u64::from(self.0.kind.wire_byte()))
     }
 }
 
@@ -276,7 +249,7 @@ struct CellKey(CellId);
 impl DigestKey for CellKey {
     #[inline(always)]
     fn digest_word(&self) -> u64 {
-        let w0 = fold_part(digest_word(&self.0.of.subject.0), u64::from(kind_u8(self.0.of.kind)));
+        let w0 = fold_part(digest_word(&self.0.of.subject.0), u64::from(self.0.of.kind.wire_byte()));
         let (chunks, _) = self.0.cell.0.as_chunks::<8>();
         let c0 = chunks.first().copied().map_or(0, u64::from_le_bytes);
         let c1 = chunks.get(1).copied().map_or(0, u64::from_le_bytes);

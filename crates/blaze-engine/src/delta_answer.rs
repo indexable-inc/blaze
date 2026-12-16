@@ -538,19 +538,19 @@ impl DeltaRecord {
         out.extend_from_slice(&owed_cell_count.to_le_bytes());
 
         for &name in self.retired_row_ids.as_slice() {
-            put_name(&mut out, name)?;
+            put_name(&mut out, name);
         }
         for row in self.updated_rows.as_slice() {
             put_delta_row(&mut out, row)?;
         }
         for cell in self.cell_updates.as_slice() {
-            put_cell_id(&mut out, &cell.cell)?;
+            put_cell_id(&mut out, &cell.cell);
             out.extend_from_slice(&cell.digest.0);
             out.extend_from_slice(&cell.moved.0.to_le_bytes());
         }
         for edge in self.reader_edits.as_slice() {
-            put_cell_id(&mut out, &edge.cell)?;
-            put_name(&mut out, edge.reader)?;
+            put_cell_id(&mut out, &edge.cell);
+            put_name(&mut out, edge.reader);
             let mut flags = 0u8;
             if edge.added {
                 flags |= READER_FLAG_ADDED;
@@ -564,7 +564,7 @@ impl DeltaRecord {
             }
         }
         for owed in self.owed_cell_edits.as_slice() {
-            put_cell_id(&mut out, &owed.cell)?;
+            put_cell_id(&mut out, &owed.cell);
             match owed.moved {
                 Some(serial) => {
                     out.push(OWED_CELL_ACTIVE);
@@ -2086,21 +2086,14 @@ fn stage_from_u8(byte: u8) -> Result<Stage, DeltaCodecError> {
     }
 }
 
-fn kind_to_u8(kind: Kind) -> Result<u8, DeltaCodecError> {
-    let wire = kind.index().saturating_add(1);
-    u8::try_from(wire).map_err(|_| DeltaCodecError::InvalidKind { byte: u8::MAX })
-}
-
-fn put_name(out: &mut CapVec<u8>, name: Name) -> Result<(), DeltaCodecError> using alloc: Alloc<'_> {
-    out.push(kind_to_u8(name.kind)?);
+fn put_name(out: &mut CapVec<u8>, name: Name) using alloc: Alloc<'_> {
+    out.push(name.kind.wire_byte());
     out.extend_from_slice(&name.subject.0);
-    Ok(())
 }
 
-fn put_cell_id(out: &mut CapVec<u8>, cell: &CellId) -> Result<(), DeltaCodecError> using alloc: Alloc<'_> {
-    put_name(out, cell.of)?;
+fn put_cell_id(out: &mut CapVec<u8>, cell: &CellId) using alloc: Alloc<'_> {
+    put_name(out, cell.of);
     out.extend_from_slice(&cell.cell.0);
-    Ok(())
 }
 
 fn put_delta_row(out: &mut CapVec<u8>, row: &DeltaRow) -> Result<(), DeltaCodecError> using alloc: Alloc<'_> {
@@ -2109,13 +2102,13 @@ fn put_delta_row(out: &mut CapVec<u8>, row: &DeltaRow) -> Result<(), DeltaCodecE
     let reads_len = u32::try_from(row.reads.len())
         .map_err(|_| DeltaCodecError::CountOverflow { what: "row reads" })?;
 
-    put_name(out, row.name)?;
+    put_name(out, row.name);
     out.extend_from_slice(&row.key.0.0);
     out.extend_from_slice(&row.out.0);
     out.extend_from_slice(&row.serial.0.to_le_bytes());
     out.push(stage_to_u8(row.phase.stage));
     out.extend_from_slice(&row.phase.wave.to_le_bytes());
-    put_name(out, row.file)?;
+    put_name(out, row.file);
     out.extend_from_slice(&row.source.0);
     out.push(row.flags.0);
     out.extend_from_slice(&row.findings.to_le_bytes());
@@ -2127,7 +2120,7 @@ fn put_delta_row(out: &mut CapVec<u8>, row: &DeltaRow) -> Result<(), DeltaCodecE
         out.extend_from_slice(&digest.0);
     }
     for &(cell_id, seen) in row.reads.as_slice() {
-        put_cell_id(out, &cell_id)?;
+        put_cell_id(out, &cell_id);
         out.extend_from_slice(&seen.0);
     }
     Ok(())
@@ -2225,7 +2218,8 @@ fn read_array32(bytes: &[u8], at: usize) -> Result<[u8; 32], DeltaCodecError> {
 
 fn take_name(bytes: &[u8], cursor: &mut usize) -> Result<Name, DeltaCodecError> {
     let kind_byte = take_u8(bytes, cursor)?;
-    let kind = Kind::from_u8(kind_byte).ok_or(DeltaCodecError::InvalidKind { byte: kind_byte })?;
+    let kind = Kind::from_wire_byte(kind_byte)
+        .ok_or(DeltaCodecError::InvalidKind { byte: kind_byte })?;
     let subject = ContentId(take_array32(bytes, cursor)?);
     Ok(Name::new(kind, subject))
 }

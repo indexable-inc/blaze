@@ -296,7 +296,7 @@ impl<'b> IndexedHeaders<'b> {
 
     fn lookup(&self, name: Name) -> Option<EntryAt> {
         let mut needle = [0; NAME];
-        needle[0] = name.kind as u8;
+        needle[0] = name.kind.wire_byte();
         needle[1..].copy_from_slice(&name.subject.0);
         let (at, _) = crate::search(self.table.len() / ENTRY, |i| self.table[i * ENTRY..][..NAME].cmp(&needle[..]));
         let b = &self.table[at? * ENTRY..];

@@ -343,9 +343,9 @@
     {
       "crate": "blaze-bpg2",
       "source_crate": "blaze-emit",
-      "status": "in_flight",
-      "ref": "H14",
-      "notes": "The emit ledger records the active move. This tree still defines Bpg2View in opt/bolt.rs. Coordinate with H14.",
+      "status": "done",
+      "ref": "#3900",
+      "notes": "H14 moved Bpg2View, Bpg2Profile and Bpg2BodyKey to crates/blaze-bpg2/src/lib.rs.",
       "ledger": "tools/dejank/crates/blaze-emit.json",
       "loc": 968
     },
@@ -4355,7 +4355,7 @@
         "split_candidates": [
           "blaze-bpg2"
         ],
-        "notes": "blaze-bpg2 extraction out of blaze-emit is in flight in lane H14."
+        "notes": "H14 completed the blaze-bpg2 extraction from blaze-emit in #3900."
       },
       "placement_review": {
         "splits": [
@@ -15542,7 +15542,8 @@
       "rank": 3,
       "source_crate": "blaze-emit",
       "proposed_crate": "blaze-bpg2",
-      "status": "in_flight",
+      "status": "done",
+      "ref": "#3900",
       "source_paths": [
         "crates/blaze-emit/src/opt/bolt.rs"
       ],
@@ -15586,7 +15587,7 @@
           "blaze-bpg2"
         ]
       ],
-      "action": "Move Bpg2View, Bpg2Profile and Bpg2BodyKey. Redirect blaze-cli/src/pgo_store.rs:17. Keep if-conversion decisions in emit.",
+      "action": "H14 moved Bpg2View, Bpg2Profile and Bpg2BodyKey into blaze-bpg2. The CLI profile store now imports blaze-bpg2 directly.",
       "benefit": "Decode and merge profiles without instruction selection. The other blake3 mention in opt/mod.rs:3467 is a comment."
     },
     {
@@ -16152,6 +16153,7 @@
   "deletions_and_merges": [
     {
       "rank": 1,
+      "status": "in_progress",
       "kind": "duplicate",
       "source_paths": [
         "crates/blaze-cli/src/engine_bodies.rs:9623-9647",
@@ -16190,7 +16192,7 @@
         }
       ],
       "lexical_use_sites": 22,
-      "action": "Kind::wire_byte beside from_u8 in crates/blaze-drive/src/key.rs:136 replaces four 21-tag kind_to_u8/kind_u8 matches. Keep delta_answer’s fallible subset separate."
+      "action": "H71 added Kind::wire_byte and Kind::from_wire_byte in crates/blaze-drive/src/key.rs and removed the duplicate 21-tag tables from crates/blaze-engine/src/readers.rs, crates/blaze-engine/src/task_table.rs and crates/blaze-engine/src/pages/bep7.rs. The delta encoder uses Kind::wire_byte and the decoder still returns DeltaCodecError::InvalidKind for invalid tags. Once H58 merges, only crates/blaze-cli/src/engine_bodies.rs remains to migrate."
     },
     {
       "rank": 2,
@@ -17071,7 +17073,8 @@
         "blaze-code",
         "blaze-core"
       ],
-      "invariant": "Confirmed mismatch. Code maps 0xfe12 to OutOfFuel. Core names ten constants and sends 0xfe12 to OTHER.",
+      "status": "fixed",
+      "invariant": "blaze-code decodes 0xfe12 as OutOfFuel and blaze-core reports OUT_OF_FUEL.",
       "evidence": [
         {
           "crate": "blaze-code",
@@ -17082,14 +17085,14 @@
         {
           "crate": "blaze-core",
           "path": "crates/blaze-core/src/interrupt/fault.rs",
-          "lines": "19-53",
-          "symbols": "TRAP_ABORT,trap_reason_name"
+          "lines": "19-138",
+          "symbols": "TRAP_OUT_OF_FUEL,TrapCode,trap_reason_name"
         }
       ],
-      "failure_mode": "A fuel exhaustion fault loses its reason in the signal report.",
+      "failure_mode": "Before H71, signal reports labeled fuel exhaustion as OTHER.",
       "canonical_home": "blaze-code",
       "proposed_proof_type": "TrapCode",
-      "structural_fix": "Export a const, allocation-free trap decoder with Unknown(raw) and symbolic names. Add a normal core to code edge after checking its feature closure. Cover every assigned immediate."
+      "structural_fix": "H71 added TrapCode and TRAP_OUT_OF_FUEL = 0xfe12 in crates/blaze-core/src/interrupt/fault.rs. Regression tests cover all 11 assigned codes, unknown values and fuel exhaustion formatting. A direct blaze-core → blaze-code dependency remains optional pending feature review."
     }
   ],
   "monolith_profiles": [

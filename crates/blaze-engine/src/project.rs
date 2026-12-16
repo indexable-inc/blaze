@@ -63,7 +63,7 @@ struct NameKey(Name);
 impl DigestKey for NameKey {
     #[inline(always)]
     fn digest_word(&self) -> u64 {
-        fold_part(digest_word(&self.0.subject.0), u64::from(self.0.kind as u8))
+        fold_part(digest_word(&self.0.subject.0), u64::from(self.0.kind.wire_byte()))
     }
 }
 

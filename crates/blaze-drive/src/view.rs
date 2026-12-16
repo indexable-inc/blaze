@@ -128,7 +128,7 @@ pub fn at_view(base: Name, view: UnitView) -> Name {
         UnitView::Base => base,
         UnitView::At(v) => {
             let mut h = Hasher::new(AT_VIEW_DOMAIN);
-            h.update(&[base.kind as u8]).id(&base.subject).id(&v.0);
+            h.update(&[base.kind.wire_byte()]).id(&base.subject).id(&v.0);
             Name { kind: base.kind, subject: h.finish() }
         }
     }

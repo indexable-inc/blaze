@@ -169,7 +169,7 @@ pub const PAGE_MAGIC: &[u8; 4] = b"BEP9";
 pub fn readers_slot(id: &CellId) -> Name {
     let word = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().expect("eight bytes"));
     let mut subject = id.of.subject.0;
-    let mut h = word(&subject[..8]) ^ (id.of.kind as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    let mut h = word(&subject[..8]) ^ u64::from(id.of.kind.wire_byte()).wrapping_mul(0xD6E8_FEB8_6659_FD93);
     h ^= word(&id.cell.0[..8]).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     h ^= word(&id.cell.0[8..]).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
     h ^= h >> 30;
@@ -428,6 +428,13 @@ pub struct Kept<'a> {
 }
 
 impl<'a> Kept<'a> {
+    fn whole_answer(&self) -> Result<&Answer<'a>, PagesError> {
+        if self.answer.work().is_some() || self.answer.stored().is_some() {
+            return Err(PagesError::Base { serial: self.answer.serial });
+        }
+        Ok(&self.answer)
+    }
+
     pub fn new_in(alloc: SharedAlloc<'a>) -> Kept<'a> {
         Kept { answer: Answer::new_in(alloc), causes: BTreeMap::new_in(alloc), records: BTreeMap::new_in(alloc), places: BTreeMap::new_in(alloc) }
     }
@@ -701,7 +708,7 @@ fn put_id(out: &mut SVec<'_, u8>, id: &ContentId) {
 }
 
 fn put_name(out: &mut SVec<'_, u8>, name: Name) {
-    out.push(name.kind as u8);
+    out.push(name.kind.wire_byte());
     put_id(out, &name.subject);
 }
 
@@ -988,7 +995,7 @@ impl PageEncodeJob<'_, '_, '_> {
         let mut file_ranges: Vec<(Name, usize, usize), A> = Vec::with_capacity_in(self.files.len(), scratch);
         for &(&file, names) in self.files {
             let start = files_arena.len();
-            files_arena.push(bep7::kind_u8(file.kind));
+            files_arena.push(file.kind.wire_byte());
             files_arena.extend_from_slice(&file.subject.0);
             files_arena.extend_from_slice(&u32::try_from(names.len()).unwrap_or(u32::MAX).to_le_bytes());
             let mut standing = true;
@@ -998,7 +1005,7 @@ impl PageEncodeJob<'_, '_, '_> {
                     .get(&name)
                     .and_then(|row| changes::claim(row, file, self.all_owed_tasks.contains_key(&name)));
                 standing &= claim.is_some();
-                files_arena.push(bep7::kind_u8(name.kind));
+                files_arena.push(name.kind.wire_byte());
                 files_arena.extend_from_slice(&name.subject.0);
                 match claim {
                     Some(c) => {
@@ -1418,7 +1425,7 @@ fn cell_cache_slot(cid: &CellId) -> usize {
     let c = cid.cell.0;
     let a = u16::from_le_bytes([s[0], s[1]]);
     let b = u16::from_le_bytes([c[0], c[1]]);
-    let k = u16::from(bep7::kind_u8(cid.of.kind));
+    let k = u16::from(cid.of.kind.wire_byte());
     usize::from(a ^ b.rotate_left(5) ^ k) & CELL_CACHE_MASK
 }
 
@@ -1426,7 +1433,7 @@ fn cell_cache_slot(cid: &CellId) -> usize {
 fn name_cache_slot(name: &Name) -> usize {
     let s = name.subject.0;
     let a = u16::from_le_bytes([s[0], s[1]]);
-    let k = u16::from(bep7::kind_u8(name.kind));
+    let k = u16::from(name.kind.wire_byte());
     usize::from(a ^ k.rotate_left(7)) & NAME_CACHE_MASK
 }
 
@@ -1781,6 +1788,54 @@ pub struct EncodedPar<'a> {
     pub page_crcs: SVec<'a, Option<u32>>,
 }
 
+fn verify_partition_jobs(
+    part_jobs: &mut [PartitionJob<'_, '_>],
+    built_parts: &mut [PartitionBuilt<'_, '_, '_>],
+) -> Result<(), PagesError> {
+    // Both scan kinds return ScanExtra, so the ranges must travel with their results.
+    if !built_parts.iter().map(|p| p.job).eq(part_jobs.iter().map(|j| j.kind)) {
+        part_jobs.sort_unstable_by_key(|j| j.kind);
+        built_parts.sort_unstable_by_key(|p| p.job);
+        if !built_parts.iter().map(|p| p.job).eq(part_jobs.iter().map(|j| j.kind)) {
+            return Err(PagesError::Total { page: ROOT_PAGE, field: "completed partition jobs" });
+        }
+    }
+    Ok(())
+}
+
+fn verify_page_jobs(
+    jobs: &[WholePageJob<'_, '_, '_>],
+    built: &[WholePageBuilt<'_>],
+    count: usize,
+    chunk_count: Option<usize>,
+    alloc: SharedAlloc<'_>,
+) -> Result<(), PagesError> {
+    let field = if chunk_count.is_some() { "completed page or task chunk jobs" } else { "completed page jobs" };
+    let incomplete = PagesError::Total { page: ROOT_PAGE, field };
+    if built.len() != jobs.len() {
+        return Err(incomplete);
+    }
+    // Sparse page numbers and dense task chunk numbers are distinct namespaces.
+    let mut pages = Vec::from_elem_in(false, count, alloc);
+    let mut chunks = Vec::from_elem_in(false, chunk_count.unwrap_or(0), alloc);
+    for job in jobs {
+        match &job.kind {
+            WholeJobKind::Page(p) => pages[usize::try_from(p.index).map_err(|_| incomplete)?] = true,
+            WholeJobKind::TaskChunk { chunk_idx, .. } => chunks[*chunk_idx] = true,
+        }
+    }
+    for result in built.iter() {
+        let pending = match &result.kind {
+            WholeBuiltKind::Page(p) => pages.get_mut(usize::try_from(p.index).map_err(|_| incomplete)?),
+            WholeBuiltKind::TaskChunk { chunk_idx, .. } => chunks.get_mut(*chunk_idx),
+        };
+        if !pending.is_some_and(core::mem::take) {
+            return Err(incomplete);
+        }
+    }
+    Ok(())
+}
+
 fn run_parts_serial<'k, 'm, 'a>(jobs: &[PartitionJob<'k, 'm>], alloc: SharedAlloc<'a>) -> SVec<'a, PartitionBuilt<'k, 'm, 'a>> {
     let mut out = Vec::with_capacity_in(jobs.len(), alloc);
     for job in jobs {
@@ -2078,10 +2133,7 @@ where
     FP: FnOnce(&[PartitionJob<'k, 'm>]) -> SVec<'a, PartitionBuilt<'k, 'm, 'a>>,
     F: FnOnce(&[WholePageJob<'_, '_, '_>]) -> SVec<'a, WholePageBuilt<'a>>,
 {
-    if kept.answer.work().is_some() {
-        return Err(PagesError::Base { serial: kept.answer.serial });
-    }
-    let answer = &kept.answer;
+    let answer = kept.whole_answer()?;
     let files_kept = plant != PagesPlant::FilesDropped;
     let (bits, total_row_reads) = estimate_whole_bits(kept, last, forced_bits, true, files_kept);
     let count = 1usize << bits;
@@ -2171,14 +2223,7 @@ where
 
     let mut part_jobs = balance_weighted_jobs(weighted_parts, alloc);
     let mut built_parts = run_parts(&part_jobs);
-    // Both scan kinds return ScanExtra, so the ranges must travel with their results.
-    if !built_parts.iter().map(|p| p.job).eq(part_jobs.iter().map(|j| j.kind)) {
-        part_jobs.sort_unstable_by_key(|j| j.kind);
-        built_parts.sort_unstable_by_key(|p| p.job);
-        if !built_parts.iter().map(|p| p.job).eq(part_jobs.iter().map(|j| j.kind)) {
-            return Err(PagesError::Total { page: ROOT_PAGE, field: "completed partition jobs" });
-        }
-    }
+    verify_partition_jobs(&mut part_jobs, &mut built_parts)?;
     drop(part_jobs);
 
     let mut sections = SectionParts::empty(alloc);
@@ -2246,28 +2291,7 @@ where
             if !par_task_chunks {
                 return Ok(built);
             }
-            let incomplete = PagesError::Total { page: ROOT_PAGE, field: "completed page or task chunk jobs" };
-            if built.len() != jobs.len() {
-                return Err(incomplete);
-            }
-            // Sparse page numbers and dense task chunk numbers are distinct namespaces.
-            let mut pages = Vec::from_elem_in(false, count, alloc);
-            let mut chunks = Vec::from_elem_in(false, tasks.chunk_count(), alloc);
-            for job in jobs {
-                match &job.kind {
-                    WholeJobKind::Page(p) => pages[usize::try_from(p.index).map_err(|_| incomplete)?] = true,
-                    WholeJobKind::TaskChunk { chunk_idx, .. } => chunks[*chunk_idx] = true,
-                }
-            }
-            for result in built.iter() {
-                let pending = match &result.kind {
-                    WholeBuiltKind::Page(p) => pages.get_mut(usize::try_from(p.index).map_err(|_| incomplete)?),
-                    WholeBuiltKind::TaskChunk { chunk_idx, .. } => chunks.get_mut(*chunk_idx),
-                };
-                if !pending.is_some_and(core::mem::take) {
-                    return Err(incomplete);
-                }
-            }
+            verify_page_jobs(jobs, &built, count, Some(tasks.chunk_count()), alloc)?;
             Ok(built)
         },
     )
@@ -2311,6 +2335,9 @@ pub fn encode<'a>(kept: &Kept<'_>, last: Option<&Root<'_>>, alloc: SharedAlloc<'
 /// serialize pages, compute per-file plan digests, BLAKE3-hash, and CRC-32C-checksum every
 /// non-empty page in parallel while producing output byte-for-byte identical to serial [`encode`]
 /// (Rule 25).
+///
+/// Panics on a delta or stored-backed answer, or if an executor returns the wrong jobs.
+/// Use [`try_encode_par`] to handle these errors.
 pub fn encode_par<'k, 'm, 'a, 'g, G, FP, F>(
     kept: &'k Kept<'m>,
     last: Option<&Root<'_>>,
@@ -2319,6 +2346,28 @@ pub fn encode_par<'k, 'm, 'a, 'g, G, FP, F>(
     run_parts: FP,
     run_pages: F,
 ) -> EncodedPar<'a>
+where
+    G: FnMut(Key) -> Got<'g>,
+    FP: FnOnce(&[PartitionJob<'k, 'm>]) -> SVec<'a, PartitionBuilt<'k, 'm, 'a>>,
+    F: FnOnce(&[WholePageJob<'_, '_, '_>]) -> SVec<'a, WholePageBuilt<'a>>,
+{
+    try_encode_par(kept, last, get_radix, alloc, run_parts, run_pages).expect(WHOLE_ANSWER_REQUIRED)
+}
+
+const WHOLE_ANSWER_REQUIRED: &str =
+    "whole-answer encoder called on a delta or stored-backed Answer. Use encode_changes_compact or encode_changes_radix";
+
+/// Like [`encode_par`], returning [`PagesError::Base`] for a delta or stored-backed answer
+/// before any partition, page or radix callback runs. Returns [`PagesError::Total`]
+/// if an executor fails to return each scheduled job exactly once.
+pub fn try_encode_par<'k, 'm, 'a, 'g, G, FP, F>(
+    kept: &'k Kept<'m>,
+    last: Option<&Root<'_>>,
+    get_radix: G,
+    alloc: SharedAlloc<'a>,
+    run_parts: FP,
+    run_pages: F,
+) -> Result<EncodedPar<'a>, PagesError>
 where
     G: FnMut(Key) -> Got<'g>,
     FP: FnOnce(&[PartitionJob<'k, 'm>]) -> SVec<'a, PartitionBuilt<'k, 'm, 'a>>,
@@ -2351,6 +2400,7 @@ pub fn encode_at_bits<'a>(kept: &Kept<'_>, bits: u8, alloc: SharedAlloc<'a>) -> 
         |jobs| run_parts_serial(jobs, alloc),
         |jobs| run_whole_serial(jobs, alloc),
     )
+    .expect(WHOLE_ANSWER_REQUIRED)
     .encoded
 }
 
@@ -2367,6 +2417,7 @@ pub fn encode_planted<'a>(kept: &Kept<'_>, last: Option<&Root<'_>>, plant: Pages
         |jobs| run_parts_serial(jobs, alloc),
         |jobs| run_whole_serial(jobs, alloc),
     )
+    .expect(WHOLE_ANSWER_REQUIRED)
     .encoded
 }
 
@@ -2381,18 +2432,13 @@ fn encode_inner<'k, 'm, 'a, 'g, G, FP, F>(
     alloc: SharedAlloc<'a>,
     run_parts: FP,
     run_pages: F,
-) -> EncodedPar<'a>
+) -> Result<EncodedPar<'a>, PagesError>
 where
     G: FnMut(Key) -> Got<'g>,
     FP: FnOnce(&[PartitionJob<'k, 'm>]) -> SVec<'a, PartitionBuilt<'k, 'm, 'a>>,
     F: FnOnce(&[WholePageJob<'_, '_, '_>]) -> SVec<'a, WholePageBuilt<'a>>,
 {
-    let answer = &kept.answer;
-    assert!(
-        answer.work().is_none(),
-        "whole-answer BEP7 encoder called on a delta Answer (serial {:?}); use encode_changes_compact or encode_changes_radix",
-        answer.serial,
-    );
+    let answer = kept.whole_answer()?;
     let files_kept = plant != PagesPlant::FilesDropped;
     let (bits, _) = estimate_whole_bits(kept, last, forced_bits, false, files_kept);
     let count = 1usize << bits;
@@ -2412,7 +2458,8 @@ where
             part_jobs.push(PartitionJob { kept, kind: PartitionJobKind::Section { section, bits, count } });
         }
     }
-    let built_parts = run_parts(&part_jobs);
+    let mut built_parts = run_parts(&part_jobs);
+    verify_partition_jobs(&mut part_jobs, &mut built_parts)?;
     drop(part_jobs);
 
     let mut sections = SectionParts::empty(alloc);
@@ -2431,7 +2478,7 @@ where
             | PartitionedSection::ScanExtra { .. } => {}
         }
     }
-    match encode_after_parts(
+    encode_after_parts(
         kept,
         last,
         bits,
@@ -2445,15 +2492,16 @@ where
         plant,
         get_radix,
         alloc,
-        |jobs| Ok::<_, core::convert::Infallible>(run_pages(jobs)),
-    ) {
-        Ok(encoded) => encoded,
-        Err(never) => match never {},
-    }
+        |jobs| {
+            let built = run_pages(jobs);
+            verify_page_jobs(jobs, &built, count, None, alloc)?;
+            Ok(built)
+        },
+    )
 }
 
 #[expect(clippy::too_many_arguments, reason = "whole-answer BEP9 page & BEX2 chunk encoder")]
-fn encode_after_parts<'k, 'm, 't, 'a, 'g, G, F, E>(
+fn encode_after_parts<'k, 'm, 't, 'a, 'g, G, F>(
     kept: &'k Kept<'m>,
     last: Option<&Root<'_>>,
     bits: u8,
@@ -2468,17 +2516,12 @@ fn encode_after_parts<'k, 'm, 't, 'a, 'g, G, F, E>(
     mut get_radix: G,
     alloc: SharedAlloc<'a>,
     run_pages: F,
-) -> Result<EncodedPar<'a>, E>
+) -> Result<EncodedPar<'a>, PagesError>
 where
     G: FnMut(Key) -> Got<'g>,
-    F: FnOnce(&[WholePageJob<'_, '_, '_>]) -> Result<SVec<'a, WholePageBuilt<'a>>, E>,
+    F: FnOnce(&[WholePageJob<'_, '_, '_>]) -> Result<SVec<'a, WholePageBuilt<'a>>, PagesError>,
 {
     let answer = &kept.answer;
-    assert!(
-        answer.work().is_none(),
-        "whole-answer BEP7 encoder called on a delta Answer (serial {:?}); use encode_changes_compact or encode_changes_radix",
-        answer.serial,
-    );
     let compact = (page_flags & bep7::PAGE_FLAG_TASK_TABLE) != 0;
     let files_kept = plant != PagesPlant::FilesDropped;
     debug_assert!(
@@ -2797,7 +2840,7 @@ impl<'b> Rd<'b> {
 
     fn name(&mut self) -> Result<Name, PagesError> {
         let byte = self.u8()?;
-        let kind = Kind::from_u8(byte).ok_or(self.tag(byte))?;
+        let kind = Kind::from_wire_byte(byte).ok_or(self.tag(byte))?;
         Ok(Name::new(kind, self.id()?))
     }
 
@@ -3214,6 +3257,133 @@ mod codex_regression_tests {
     }
 
     #[test]
+    fn try_encode_par_matches_serial_for_a_whole_answer() {
+        let alloc = blaze_own::testing::heap().shared();
+        let kept = Kept::new_in(alloc);
+        let parallel = try_encode_par(
+            &kept,
+            None,
+            |_| None,
+            alloc,
+            |jobs| run_parts_serial(jobs, alloc),
+            |jobs| run_whole_serial(jobs, alloc),
+        )
+        .expect("whole answer");
+        assert_eq!(parallel.encoded.root, encode(&kept, None, alloc).root);
+    }
+
+    struct TestStored<'p, 'm> {
+        bits: u8,
+        pages: &'m BTreeMap<u32, VerifiedPage<'p>, SharedAlloc<'static>>,
+    }
+    impl crate::StoredPages for TestStored<'_, '_> {
+        fn page(&self, name: Name) -> Result<Option<&VerifiedPage<'_>>, PagesError> {
+            Ok(self.pages.get(&content_page_of(name, self.bits)))
+        }
+        fn page_for(&self, name: Name, ask: crate::Ask) -> Result<Option<&VerifiedPage<'_>>, PagesError> {
+            Ok(self.pages.get(&page_for_ask(name, ask, self.bits)))
+        }
+        fn finding(&self, _: Name) -> Option<u32> { None }
+        fn refusal(&self) -> Option<PagesError> { None }
+        fn visit_rows(&self, visit: &mut dyn FnMut(Name) -> Result<(), crate::LastError>) -> Result<(), crate::LastError> {
+            for (&idx, page) in self.pages.iter() {
+                if idx < half_pages(self.bits) {
+                    for n in page.row_names() {
+                        visit(n)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn try_encode_par_rejects_delta_before_scheduling() {
+        let alloc = blaze_own::testing::heap().shared();
+        let mut kept = Kept::new_in(alloc);
+        let overlay = crate::Overlay::new_in(kept.answer, Gen(8), crate::Plant::None, alloc).expect("overlay");
+        let (answer, work) = overlay.into_parts();
+        kept.answer = answer;
+        kept.answer.serial = work.serial();
+        kept.answer.work = Some(work);
+        let result = try_encode_par(
+            &kept,
+            None,
+            |_| panic!("unexpected radix lookup"),
+            alloc,
+            |_| panic!("unexpected partition jobs"),
+            |_| panic!("unexpected page jobs"),
+        );
+        assert!(matches!(result, Err(PagesError::Base { serial: Gen(8) })));
+    }
+
+    #[test]
+    fn try_encode_par_rejects_stored_before_scheduling() {
+        let alloc = blaze_own::testing::heap().shared();
+        let opened = BTreeMap::new_in(alloc);
+        let stored = TestStored { bits: 1, pages: &opened };
+        let mut kept = Kept::new_in(alloc);
+        kept.answer = Answer::from_pages(&stored, Gen(9), alloc);
+        let result = try_encode_par(
+            &kept,
+            None,
+            |_| panic!("unexpected radix lookup"),
+            alloc,
+            |_| panic!("unexpected partition jobs"),
+            |_| panic!("unexpected page jobs"),
+        );
+        assert!(matches!(result, Err(PagesError::Base { serial: Gen(9) })));
+    }
+
+    #[test]
+    fn try_encode_par_rejects_missing_partition() {
+        let alloc = blaze_own::testing::heap().shared();
+        let mut kept = Kept::new_in(alloc);
+        let of = Name::new(Kind::BodyCheck, ContentId::of("partition", b"task"));
+        kept.answer.owed_cells.insert(CellId { of, cell: Cell([1; 16]) }, Gen(1));
+        let result = try_encode_par(
+            &kept,
+            None,
+            |_| None,
+            alloc,
+            |jobs| run_parts_serial(&jobs[1..], alloc),
+            |_| panic!("unexpected page jobs"),
+        );
+        assert!(matches!(result, Err(PagesError::Total { page: ROOT_PAGE, field: "completed partition jobs" })));
+    }
+
+    #[test]
+    fn try_encode_par_rejects_missing_or_duplicate_pages() {
+        let alloc = blaze_own::testing::heap().shared();
+        let mut kept = Kept::new_in(alloc);
+        let of = Name::new(Kind::BodyCheck, ContentId::of("page", b"producer"));
+        let reader = Name::new(Kind::BodyCheck, ContentId::of("page", b"reader"));
+        let id = CellId { of, cell: Cell([1; 16]) };
+        kept.answer.cells.insert(id, (ContentId::of("page", b"value"), Gen(1)));
+        let mut pairs = Vec::new_in(alloc);
+        pairs.push((id, reader));
+        kept.answer.readers = Readers::from_pairs(pairs, alloc);
+        for duplicate in [false, true] {
+            let result = try_encode_par(
+                &kept,
+                None,
+                |_| None,
+                alloc,
+                |jobs| run_parts_serial(jobs, alloc),
+                |jobs| {
+                    assert_eq!(jobs.len(), 2, "one content page and one readers page");
+                    let mut built = run_whole_serial(&jobs[..1], alloc);
+                    if duplicate {
+                        built.push(jobs[0].run(alloc));
+                    }
+                    built
+                },
+            );
+            assert!(matches!(result, Err(PagesError::Total { page: ROOT_PAGE, field: "completed page jobs" })));
+        }
+    }
+
+    #[test]
     fn encode_par_matches_serial_and_round_trips_out_of_order() {
         let alloc = blaze_own::testing::heap().shared();
         let mut kept = Kept::new_in(alloc);
@@ -3606,30 +3776,6 @@ mod codex_regression_tests {
                 if k != Key::default() {
                     let vp = VerifiedPage::open_whole(Sealed::hashed(k, &store[&k]).expect("page"), idx, bits).expect("open page");
                     opened.insert(idx, vp);
-                }
-            }
-            struct TestStored<'p, 'm> {
-                bits: u8,
-                pages: &'m BTreeMap<u32, VerifiedPage<'p>, SharedAlloc<'static>>,
-            }
-            impl crate::StoredPages for TestStored<'_, '_> {
-                fn page(&self, name: Name) -> Result<Option<&VerifiedPage<'_>>, PagesError> {
-                    Ok(self.pages.get(&content_page_of(name, self.bits)))
-                }
-                fn page_for(&self, name: Name, ask: crate::Ask) -> Result<Option<&VerifiedPage<'_>>, PagesError> {
-                    Ok(self.pages.get(&page_for_ask(name, ask, self.bits)))
-                }
-                fn finding(&self, _: Name) -> Option<u32> { None }
-                fn refusal(&self) -> Option<PagesError> { None }
-                fn visit_rows(&self, visit: &mut dyn FnMut(Name) -> Result<(), crate::LastError>) -> Result<(), crate::LastError> {
-                    for (&idx, page) in self.pages.iter() {
-                        if idx < half_pages(self.bits) {
-                            for n in page.row_names() {
-                                visit(n)?;
-                            }
-                        }
-                    }
-                    Ok(())
                 }
             }
             let stored = TestStored { bits, pages: &opened };
