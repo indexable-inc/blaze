@@ -274,12 +274,16 @@ fn route(argv: &[String]) -> io::Result<Option<Target>> {
     Ok((flags.raw_grants.is_empty() && flags.grants_specs.is_empty()).then_some(Target::Workspace))
 }
 
-// Keep secrets off the wire. Only overlay shell-local presentation,
-// directory and transport variables. Other inputs must agree with the resident process
+// Keep secrets off the wire. Overlay only shell-local presentation, directory,
+// transport and runtime controls read from the request's Env. Store, toolchain,
+// credentials, process settings and unknown inputs must agree with the resident
 // (including values a proc macro or native library may read directly).
 const OVERLAY: &[&str] = &[
     "PWD", "OLDPWD", "_", "COLUMNS", "LINES", "TERM", "NO_COLOR", "CLICOLOR_FORCE",
     "BLAZE_DAEMON", "BLAZE_NO_DAEMON",
+    "BLAZE_UI", "BLAZE_THEME", "BLAZE_NO_UPDATE_CHECK", "BLAZE_NO_TELEMETRY",
+    crate::engine_start::LAUNCHER_ENV, crate::fast_run::BLAZE_INPROC_ENV,
+    "BLAZE_TEST_PROCESSES", "BLAZE_TEST_TIMEOUT",
 ];
 const ENV_ID: &str = "BLZD_ENV_DIGEST";
 
@@ -304,7 +308,13 @@ fn environment(entries: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::
         // Vars::given holds text only. Refuse before submission if it cannot
         // reproduce the native world's byte-valued get_os lookups.
         let value = value.into_string().map_err(|_| io::Error::other("non-UTF8 environment value"))?;
+        if key.contains('\0') || value.contains('\0') {
+            return Err(io::Error::other("NUL in environment"));
+        }
         if OVERLAY.contains(&key.as_str()) {
+            if pairs.iter().any(|(name, _)| name == &key) {
+                return Err(io::Error::other("duplicate environment key"));
+            }
             pairs.push((key, value));
         } else if fixed.insert(key, value).is_some() {
             return Err(io::Error::other("duplicate environment key"));
@@ -323,16 +333,15 @@ fn environment(entries: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::
 
 fn request_env(local: Environment, subset: &[(String, String)]) -> io::Result<bstd::env::Vars> {
     let Some((digest, overlay)) = subset.split_last() else {
-        return Err(io::Error::other(REFUSED));
+        return Err(io::Error::other(server::Refused));
     };
     if Some(digest) != local.wire.last() || overlay.len() > OVERLAY.len() {
-        return Err(io::Error::other(REFUSED));
+        return Err(io::Error::other(server::Refused));
     }
     let mut vars: Vec<_> = local.fixed.into_iter().collect();
-    let mut seen = std::collections::BTreeSet::new();
-    for (key, value) in overlay {
-        if !OVERLAY.contains(&key.as_str()) || !seen.insert(key) || value.contains('\0') {
-            return Err(io::Error::other(REFUSED));
+    for (at, (key, value)) in overlay.iter().enumerate() {
+        if !OVERLAY.contains(&key.as_str()) || overlay[..at].iter().any(|(name, _)| name == key) || value.contains('\0') {
+            return Err(io::Error::other(server::Refused));
         }
         vars.push((key.clone(), value.clone()));
     }
@@ -376,9 +385,10 @@ pub(super) fn dispatch(
             let world = bstd::io::NativeWorld {
                 root: &request.cwd,
                 threads: host.cores().get().clamp(1, 8),
-                env: environment(std::env::vars_os())
-                    .and_then(|local| request_env(local, &request.env_subset))
-                    .map_err(|_| io::Error::other(server::Refused))?,
+                env: request_env(
+                    environment(std::env::vars_os()).map_err(|_| io::Error::other(server::Refused))?,
+                    &request.env_subset,
+                )?,
                 args: bstd::args::ArgList::given(core::mem::take(&mut request.argv)),
                 host_name: host.name(),
                 seed: None,

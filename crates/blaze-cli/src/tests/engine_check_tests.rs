@@ -3352,6 +3352,49 @@ fn scoped_check_and_export_reuse_prior_own_scoped_base() {
     );
 }
 
+/// Reopen the shared store through the command edge with different transport
+/// settings. Both successful and failing certificates must survive the switch.
+#[test]
+fn stats_and_daemon_transport_share_the_check_answer() {
+    let heap = blaze_own::testing::heap();
+    let io = Io::simulated(SimWorld::new(918, Limits::USUAL));
+    let toolchain = shelf(&io);
+    let run = |stats: bool| {
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("request");
+        let transport = if stats {
+            ("BLAZE_NO_DAEMON", "1")
+        } else {
+            (bstd::boot::DEFAULT_DAEMONIZED_MARKER_ENV, bstd::boot::DAEMONIZED_MARKER_VALUE)
+        };
+        let env = bstd::env::Env::from_vars(bstd::env::Vars::from_pairs_in(
+            &[("HOME", "/h"), transport], heap.shared(),
+        ));
+        let mut words = blaze_own::Vec::new_in(cx.frame());
+        words.extend(["blaze", "check", "ws", "--offline", "--workers", "1"]);
+        if stats {
+            words.push("--stats");
+        }
+        let args = bstd::args::Args::from_list(bstd::args::ArgList::from_slices_in(words.as_slice(), heap.shared()));
+        let clock = io.need_clock().expect("clock");
+        let mut phases = boxed(|| Phases::new(clock.clone()));
+        engine_check::run_with_toolchain(
+            &cx, &args, &io.need_fs().expect("fs"), Some(&env), None, &io.need_host().expect("host"),
+            &clock, &mut io.need_rng().expect("rng"), &io.need_out().expect("out"), &io.need_err().expect("err"),
+            &mut phases, heap, toolchain,
+        ).expect("check completes")
+    };
+    typed_crates(&io, Typed::Wrong);
+    assert_eq!(run(true), Status::FAILED);
+    assert!(profile(&io).contains("certificate missed: no readable pointer and lines"));
+    assert_eq!(run(false), Status::FAILED);
+    assert!(profile(&io).contains("certificate stood"));
+    typed_crates(&io, Typed::Plain);
+    assert_eq!(run(false), Status::OK);
+    assert!(profile(&io).contains("certificate missed: moved=true"));
+    assert_eq!(run(true), Status::OK);
+    assert!(profile(&io).contains("certificate stood"));
+}
+
 /// A three-target check reads and outlines each checkout file once. Each target's answer is
 /// byte-identical to its solo answer, including the names and bodies selected by its cfg.
 #[test]

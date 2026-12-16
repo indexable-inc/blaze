@@ -959,7 +959,7 @@ fn serve(
                 flags.active_target = Some(flags.targets()[index]);
                 let _target = session.enter_target(index);
                 let frame = request_frame()?;
-                let status = serve_target(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, why, toolchain, &flags, check_packages, &frame, Some(&mut session.store))?;
+                let status = serve_target(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, why, toolchain, &flags, check_packages, &frame, Some(&mut session.store), crate::store::StoreTeardown::Drop)?;
                 if status != Status::OK {
                     return Ok(status);
                 }
@@ -984,8 +984,17 @@ fn serve(
         }
         return Ok(status);
     }
-    let status = serve_target(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, why, toolchain, &flags, check_packages, &request, None)?;
-    if !cfg!(test) && !cx.is_simulated() && why.is_none() && flags.fix.is_none() {
+    // Only a one-shot check can leave its mappings and arenas to process exit.
+    // blazed injects the marker into every request, including the first one.
+    let teardown = if !cfg!(test) && !cx.is_simulated() && why.is_none() && flags.fix.is_none()
+        && crate::env_var(env, bstd::boot::DEFAULT_DAEMONIZED_MARKER_ENV)?.is_none()
+    {
+        crate::store::StoreTeardown::ForgetForExit
+    } else {
+        crate::store::StoreTeardown::Drop
+    };
+    let status = serve_target(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, why, toolchain, &flags, check_packages, &request, None, teardown)?;
+    if teardown == crate::store::StoreTeardown::ForgetForExit {
         // The one-shot native command exits immediately. Leave its frame to the kernel.
         core::mem::forget(request);
     }
@@ -1012,9 +1021,8 @@ fn serve_target(
     check_packages: &[&str],
     request: &Frame,
     shared_store: Option<&mut Option<crate::store::Opened>>,
+    teardown: crate::store::StoreTeardown,
 ) -> Result<Status, CliError> {
-    let multi = shared_store.is_some();
-    let teardown = if multi { crate::store::StoreTeardown::Drop } else { crate::store::StoreTeardown::ForgetForExit };
     edge(cx, fs, env, net, host, out, err, phases, heap, flags, why, request, |edge, phases| {
         let Edge { root, opts, mut shown, err, caps, view, shown_root, frame, lazy_sdk, member, unsafe_policy, .. } = edge;
         let Some(why_mode) = why else {
@@ -1098,7 +1106,7 @@ fn serve_target(
                 err.line(cx, format_args!("{}", stats_line(&checked, phases.in_main(), frame)))?;
             }
             let status = checked.status;
-            if !multi && !cfg!(test) && !cx.is_simulated() && flags.fix.is_none() {
+            if teardown == crate::store::StoreTeardown::ForgetForExit {
                 core::mem::forget(checked);
             }
             return Ok(status);
@@ -6673,6 +6681,7 @@ fn checking<'f, 's: 'f>(
     let skip_pre_sweep_map_all = SKIP_MAP_ALL_BEFORE_SWEEP.with(core::cell::Cell::get);
     #[cfg(not(test))]
     let skip_pre_sweep_map_all = false;
+    let mut certificate_miss = None;
     if let (Some(pointer), Some(lines)) = (&pointer, &last_lines) {
         // Only the rows the journal's changes reach are looked at; all where it says nothing.
         // Another checkout's leaves: every row looked at (its journal is not this checkout's).
@@ -6820,6 +6829,11 @@ fn checking<'f, 's: 'f>(
                 );
             }
         }
+        // Capture the original decision before a scoped request can change bases.
+        certificate_miss = Some((
+            moved, coverage_matches, facts.printed.replayable, lints_satisfied,
+            facts.owed, own_certifies, other_certifies,
+        ));
     }
     // If a scoped check's own `answer_root` existed but was stale (`own_scoped_moved` or older
     // tools), check whether this checkout's own `whole_root` is strictly fresher (e.g. user ran
@@ -9014,6 +9028,11 @@ fn checking<'f, 's: 'f>(
                 (true, false, false, crate::engine_ready_edit::StoredBase::OtherCheckout | crate::engine_ready_edit::StoredBase::ScopedNarrow) => "started from the stored answer of another checkout (its workspace's base)",
             };
             writeln!(text, "stored answer: {from}; written: {} record(s) put, {} page(s), {} bytes", saved.puts, saved.pages, saved.bytes)?;
+            if let Some((moved, coverage, replayable, lints, owed, own_certifies, other_certifies)) = certificate_miss {
+                writeln!(text, "certificate missed: moved={moved} coverage={coverage} replayable={replayable} lints={lints} owed={owed} own_certifies={own_certifies} other_certifies={other_certifies}")?;
+            } else {
+                writeln!(text, "certificate missed: no readable pointer and lines")?;
+            }
             writeln!(text, "stored answer base: {}", saved.base)?;
             writeln!(text, "stored answer pages read through publication: {task_pages_read} task, {header_pages_read} producer header; changed pages written: {} task ({} bytes, the largest {}), {} producer header", saved.new_pages, saved.new_page_bytes, saved.largest_new_page, saved.new_headers)?;
             writeln!(text, "{pages_read}")?;

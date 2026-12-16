@@ -684,6 +684,8 @@ pub(crate) struct CompileOutcome<B = ()> {
     pub content_key: Option<CodeKey>,
     pub built_lir_key: Option<[u8; 32]>,
     pub dep_body_ir: Option<DepBodyIrRecord>,
+    /// Hits for this job alone, even when the worker keeps its maker across jobs.
+    pub quotient_hits: u64,
     pub make_ns: u64,
     pub verify_ns: u64,
     pub sizes: Option<MakeSizes>,
@@ -1233,6 +1235,7 @@ fn failed_walk<B>(
             content_key: None,
             built_lir_key: None,
             dep_body_ir: None,
+            quotient_hits: 0,
             make_ns: 0,
             verify_ns: 0,
             sizes: None,
@@ -1412,6 +1415,7 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
 
         let mut verify_ns = 0;
         let mut make_ns = 0;
+        let hits_before = maker.poly_stats().quotient_hits;
         let mut adopted_handoff = false;
         let mut lir_bytes: Option<Vec<u8, SharedAlloc<'static>>> = None;
         let made = {
@@ -1627,6 +1631,7 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
                     content_key: content_key_val,
                     built_lir_key,
                     dep_body_ir,
+                    quotient_hits: maker.poly_stats().quotient_hits - hits_before,
                     make_ns,
                     verify_ns,
                     sizes,
