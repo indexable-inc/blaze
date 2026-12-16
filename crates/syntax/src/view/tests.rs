@@ -934,8 +934,20 @@ fn expressions() {
 #[test]
 fn literals() {
     let f = Fixture::source();
-    let mut kinds = [false; 9];
-    for (h, v) in some(f.nodes::<ast::Literal, view::Literal<'_>>()) {
+    let formatted = Fixture::new(r#"fn f() { f"hello"; }"#);
+    assert!(formatted.parse.errors().is_empty());
+    let regex = Fixture::new(r#"fn f() { re"\d+"; }"#);
+    let errors = regex.parse.errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(
+        errors[0].to_string(),
+        r#"regex pattern literals (`re"..."`) are only valid in pattern position under a Blaze edition"#
+    );
+    let mut kinds = [false; 11];
+    let literals = [&f, &formatted, &regex]
+        .into_iter()
+        .flat_map(|fixture| fixture.nodes::<ast::Literal, view::Literal<'_>>());
+    for (h, v) in literals {
         assert_eq!(ht(&h.token()), vt(&v.token()));
         let hk = match h.kind() {
             ast::LiteralKind::String(t) => (0, Some(htk(&t))),
@@ -946,6 +958,8 @@ fn literals() {
             ast::LiteralKind::Char(t) => (5, Some(htk(&t))),
             ast::LiteralKind::Byte(t) => (6, Some(htk(&t))),
             ast::LiteralKind::Bool(b) => (7 + b as usize, None),
+            ast::LiteralKind::FString(t) => (9, Some(ht(&t))),
+            ast::LiteralKind::RegexString(t) => (10, Some(ht(&t))),
         };
         let vk = match v.kind() {
             view::LiteralKind::String(t) => (0, Some(vtk(&t))),
@@ -956,11 +970,41 @@ fn literals() {
             view::LiteralKind::Char(t) => (5, Some(vtk(&t))),
             view::LiteralKind::Byte(t) => (6, Some(vtk(&t))),
             view::LiteralKind::Bool(b) => (7 + b as usize, None),
+            view::LiteralKind::FString(t) => (9, Some(vt(&t))),
+            view::LiteralKind::RegexString(t) => (10, Some(vt(&t))),
         };
         assert_eq!(hk, vk);
         kinds[vk.0] = true;
     }
     assert!(kinds.iter().all(|&it| it), "every literal kind: {kinds:?}");
+}
+
+#[test]
+fn literal_errors_point_into_the_original_utf8_contents() {
+    let cases: &[(&str, &[usize])] = &[
+        ("r\"a\rb\"", &[3]),
+        ("br\"é\"", &[3]),
+        ("br##\"é\"##", &[5]),
+        ("cr\"a\0b\"", &[4]),
+        (r#"b"é\u{1234}""#, &[2, 4]),
+        (r#"c"é\0""#, &[4]),
+    ];
+    let prefix = "fn f() { ";
+    for &(literal, expected) in cases {
+        let source = format!("{prefix}{literal}; }}");
+        let parse = SourceFile::parse(&source, Edition::CURRENT);
+        let mut offsets = Vec::new();
+        for error in parse.errors() {
+            let range = error.range();
+            let start = usize::from(range.start()) - prefix.len();
+            assert!(literal.is_char_boundary(start), "{literal:?} at {start}");
+            // Lexer errors cover the entire token. Validation pinpoints each error.
+            if range.is_empty() {
+                offsets.push(start);
+            }
+        }
+        assert_eq!(offsets.as_slice(), expected, "{literal:?}");
+    }
 }
 
 // endregion

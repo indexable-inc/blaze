@@ -758,6 +758,78 @@ fn multiversion_expands_through_synthetic_exports_without_a_module() {
     assert_eq!(local.comptime_patch_stats().hits, 0);
 }
 
+#[test]
+fn serde_patch_requires_elision_or_a_pinned_registry_release() {
+    use crate::hook::{ComptimePatch, Finding, ProcMacros, Reached};
+    use crate::module::{LockedPackages, Source};
+
+    let runtime = Runtime::new(blaze_own::testing::heap()).expect("the runtime");
+    let store = folder("patch-provenance");
+    let records = records_at(&store);
+    let pkg = package(&store, &[]);
+    let alloc = blaze_own::testing::heap().alloc();
+    let lock = blaze_manifest::lock::Lock::read(
+        b"version = 4\n\n[[package]]\nname = \"serde_derive\"\nversion = \"1.0.219\"\n",
+        alloc,
+    ).expect("path package lock");
+    let path = LockedPackages::of(&lock);
+    let checksum = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let registry_text = format!(
+        "version = 4\n\n[[package]]\nname = \"serde_derive\"\nversion = \"1.0.219\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"{checksum}\"\n"
+    );
+    let registry_lock = blaze_manifest::lock::Lock::read(registry_text.as_bytes(), alloc).expect("registry package lock");
+    let registry = LockedPackages::of(&registry_lock);
+    let name = "serde_derive";
+    let version = "1.0.219";
+    let input = lex("pub struct Config { pub retries: u32 }", EDITION, alloc).expect("derive input");
+    let call = ProcCall { kind: ProcKind::Derive, input: &input, attr_args: None, file: Ok(CALL_FILE_SHOWN), call_path: CallPath::Written };
+    let check = |procs: &ProcMacros<'_>, key, eligible: bool| {
+        let at = blaze_expand::DefAt {
+            site: blaze_expand::DefSite { krate: key, module: None },
+            edition: EDITION,
+            export: blaze_expand::Export::Exported,
+            local_inner: blaze_expand::LocalInner::No,
+            transparency: None,
+        };
+        let def = blaze_expand::MacroDefinition::proc_macro(key, ProcKind::Derive, "Serialize", &["serde"], at, alloc).expect("Serialize");
+        if eligible {
+            assert!(procs.refusal_of(&def).is_none());
+            assert!(procs.run(&def, &call, EDITION, &pkg, alloc).is_ok());
+        } else {
+            assert!(matches!(procs.refusal_of(&def), Some(Finding::MissingModule { .. })));
+            assert!(procs.run(&def, &call, EDITION, &pkg, alloc).is_err());
+        }
+        let stats = procs.comptime_patch_stats();
+        assert_eq!(stats.hits, u64::from(eligible));
+        assert_eq!(stats.declined + stats.bugs, 0);
+    };
+    let key = crate::hook::crate_key("local");
+    let missing = || Err(ModuleError::Missing { name: name.to_owned(), version: version.to_owned(), key: "local".to_owned() });
+    let mut local = hook(&runtime, &records, Limits::STANDARD, ComptimePatch::On);
+    local.add_crate(key, name, version, missing());
+    check(&local, key, false);
+    let mut stored = hook(&runtime, &records, Limits::STANDARD, ComptimePatch::On);
+    stored.add_crate_from_store(&store, key, name, version, missing());
+    check(&stored, key, false);
+    let mut elided = hook(&runtime, &records, Limits::STANDARD, ComptimePatch::On);
+    assert!(elided.add_elided_crate(key, name, version));
+    check(&elided, key, true);
+    for (locked, source, eligible) in [
+        (&registry, Source::Path { files_sha256: "local" }, false),
+        (&registry, Source::Git { commit: "git", path: "." }, false),
+        (&registry, Source::Registry { checksum: "" }, false),
+        (&registry, Source::Registry { checksum: "mismatched" }, false),
+        (&path, Source::Registry { checksum }, false),
+        (&registry, Source::Registry { checksum }, true),
+    ] {
+        let mut procs = hook(&runtime, &records, Limits::STANDARD, ComptimePatch::On);
+        let reached = Reached { name, version, source, features: &[], compiler: "test" };
+        let reached_key = procs.add_reached(&store, locked, &reached).expect("registered");
+        check(&procs, reached_key, eligible);
+    }
+}
+
 /// Default built-in comptime patch library: `serde_derive` expands `Serialize` and `Deserialize`
 /// in-process by default even with NO compiled proc-macro module; an input its predicate
 /// declines is the real macro's alone (counted as declined, never a patch attempt), and a hook

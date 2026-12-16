@@ -27,9 +27,8 @@ impl<'t> ast::Expr<'t> {
     /// HIR has no parentheses); `self` when it is not parenthesized, or a `()` holds nothing.
     pub fn peel_parens(self) -> ast::Expr<'t> {
         let mut expr = self;
-        while let ast::Expr::ParenExpr(paren) = expr
-            && let Some(inner) = paren.expr()
-        {
+        while let ast::Expr::ParenExpr(paren) = expr {
+            let Some(inner) = paren.expr() else { break };
             expr = inner;
         }
         expr
@@ -210,6 +209,8 @@ impl<'t> ast::ArrayExpr<'t> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LiteralKind<'t> {
     String(ast::String<'t>),
+    FString(Token<'t>),
+    RegexString(Token<'t>),
     ByteString(ast::ByteString<'t>),
     CString(ast::CString<'t>),
     IntNumber(ast::IntNumber<'t>),

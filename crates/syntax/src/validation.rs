@@ -4,9 +4,7 @@
 
 mod block;
 
-use parser::unescape::{
-    EscapeError, unescape_byte, unescape_byte_str, unescape_c_str, unescape_char, unescape_str,
-};
+use parser::unescape::{EscapeError, Mode, check_for_errors};
 use syntax_tree::Direction;
 
 use crate::{
@@ -14,7 +12,7 @@ use crate::{
     SyntaxKind::{BLOCK_EXPR, CONST, FN, INT_NUMBER, TYPE_ALIAS},
     T, TextRange, TextSize, WalkEvent, match_ast,
     view::{
-        self as ast, AstNode, HasAttrs as _, HasVisibility as _, IsString as _, Node,
+        self as ast, AstNode, HasAttrs as _, HasVisibility as _, IsString as _, LiteralKind, Node,
         RangeItem as _, Token,
     },
 };
@@ -22,7 +20,6 @@ use crate::{
 pub(crate) fn validate(root: Node<'_>, errors: &mut Vec<SyntaxError>) {
     let _p = blaze_trace::info_span!(target: "blaze", "parser::validate").entered();
     // FIXME:
-    // * Add unescape validation of raw string literals and raw byte string literals
     // * Add validation of doc comments are being attached to nodes
 
     for node in root.descendants() {
@@ -44,16 +41,15 @@ pub(crate) fn validate_outline(
     let mut preorder = root.preorder();
     while let Some(event) = preorder.next() {
         let WalkEvent::Enter(node) = event else { continue };
-        if let Some(&&(range, at)) = lazies.peek()
-            && node.kind() == BLOCK_EXPR
-            && node.text_range() == range
-        {
-            lazies.next();
-            preorder.skip_subtree();
-            if body(at, errors) {
-                validate(node, errors);
+        if let Some(&&(range, at)) = lazies.peek() {
+            if node.kind() == BLOCK_EXPR && node.text_range() == range {
+                lazies.next();
+                preorder.skip_subtree();
+                if body(at, errors) {
+                    validate(node, errors);
+                }
+                continue;
             }
-            continue;
         }
         validate_node(node, errors);
     }
@@ -169,76 +165,38 @@ fn rustc_unescape_error_to_string(err: &EscapeError) -> (&'static str, bool) {
 }
 
 fn validate_literal(literal: ast::Literal<'_>, acc: &mut Vec<SyntaxError>) {
-    // FIXME: move this function to outer scope (https://github.com/rust-lang/rust-analyzer/pull/2834#discussion_r366196658)
-    fn unquote(text: &str, prefix_len: usize, end_delimiter: char) -> Option<&str> {
-        text.rfind(end_delimiter).and_then(|end| text.get(prefix_len..end))
-    }
-
-    let token = literal.token();
-    let text = token.text();
-
-    // FIXME: lift this lambda refactor to `fn` (https://github.com/rust-lang/rust-analyzer/pull/2834#discussion_r366199205)
-    let mut push_err = |prefix_len, off, err: EscapeError| {
-        let off = token.text_range().start() + TextSize::try_from(off + prefix_len).unwrap();
-        let (message, is_err) = rustc_unescape_error_to_string(&err);
-        // FIXME: Emit lexer warnings
-        if is_err {
-            acc.push(SyntaxError::new_at_offset(message, off));
-        }
+    let mode = match literal.kind() {
+        LiteralKind::String(s) if s.is_raw() => Mode::RawStr,
+        LiteralKind::ByteString(s) if s.is_raw() => Mode::RawByteStr,
+        LiteralKind::CString(s) if s.is_raw() => Mode::RawCStr,
+        LiteralKind::String(_) => Mode::Str,
+        LiteralKind::ByteString(_) => Mode::ByteStr,
+        LiteralKind::CString(_) => Mode::CStr,
+        LiteralKind::Char(_) => Mode::Char,
+        LiteralKind::Byte(_) => Mode::Byte,
+        LiteralKind::FString(_)
+        | LiteralKind::RegexString(_)
+        | LiteralKind::IntNumber(_)
+        | LiteralKind::FloatNumber(_)
+        | LiteralKind::Bool(_) => return,
     };
 
-    match literal.kind() {
-        ast::LiteralKind::String(s) => {
-            if !s.is_raw()
-                && let Some(without_quotes) = unquote(text, 1, '"')
-            {
-                unescape_str(without_quotes, |range, char| {
-                    if let Err(err) = char {
-                        push_err(1, range.start, err);
-                    }
-                });
-            }
+    // The lexer diagnoses missing quotes. Use the same byte origin for slicing and
+    // reporting, including the prefix and any raw delimiter hashes.
+    let token = literal.token();
+    let text = token.text();
+    let quote = if mode.in_double_quotes() { '"' } else { '\'' };
+    let Some(open) = text.find(quote) else { return };
+    let start = open + 1;
+    let Some(end) = text.rfind(quote) else { return };
+    let Some(contents) = text.get(start..end) else { return };
+    check_for_errors(contents, mode, |range, err| {
+        let (message, is_err) = rustc_unescape_error_to_string(&err);
+        if is_err {
+            let off = token.text_range().start() + TextSize::try_from(start + range.start).unwrap();
+            acc.push(SyntaxError::new_at_offset(message, off));
         }
-        ast::LiteralKind::ByteString(s) => {
-            if !s.is_raw()
-                && let Some(without_quotes) = unquote(text, 2, '"')
-            {
-                unescape_byte_str(without_quotes, |range, char| {
-                    if let Err(err) = char {
-                        push_err(1, range.start, err);
-                    }
-                });
-            }
-        }
-        ast::LiteralKind::CString(s) => {
-            if !s.is_raw()
-                && let Some(without_quotes) = unquote(text, 2, '"')
-            {
-                unescape_c_str(without_quotes, |range, char| {
-                    if let Err(err) = char {
-                        push_err(1, range.start, err);
-                    }
-                });
-            }
-        }
-        ast::LiteralKind::Char(_) => {
-            if let Some(without_quotes) = unquote(text, 1, '\'')
-                && let Err(err) = unescape_char(without_quotes)
-            {
-                push_err(1, 0, err);
-            }
-        }
-        ast::LiteralKind::Byte(_) => {
-            if let Some(without_quotes) = unquote(text, 2, '\'')
-                && let Err(err) = unescape_byte(without_quotes)
-            {
-                push_err(2, 0, err);
-            }
-        }
-        ast::LiteralKind::IntNumber(_)
-        | ast::LiteralKind::FloatNumber(_)
-        | ast::LiteralKind::Bool(_) => {}
-    }
+    });
 }
 
 pub(crate) fn validate_block_structure(root: Node<'_>) {
@@ -272,8 +230,8 @@ pub(crate) fn validate_block_structure(root: Node<'_>) {
 }
 
 fn validate_numeric_name(name_ref: Option<ast::NameRef<'_>>, errors: &mut Vec<SyntaxError>) {
-    if let Some(int_token) = int_token(name_ref)
-        && int_token.text().chars().any(|c| !c.is_ascii_digit())
+    if let Some(int_token) =
+        int_token(name_ref).filter(|t| t.text().chars().any(|c| !c.is_ascii_digit()))
     {
         errors.push(SyntaxError::new(
             "Tuple (struct) field access is only allowed through \
@@ -343,8 +301,8 @@ fn validate_path_keywords(segment: ast::PathSegment<'_>, errors: &mut Vec<Syntax
                 token.text_range(),
             ));
         }
-    } else if let Some(token) = segment.crate_token()
-        && (!is_path_start || use_prefix(path).is_some())
+    } else if let Some(token) =
+        segment.crate_token().filter(|_| !is_path_start || use_prefix(path).is_some())
     {
         errors.push(SyntaxError::new(
             "The `crate` keyword is only allowed as the first segment of a path",
