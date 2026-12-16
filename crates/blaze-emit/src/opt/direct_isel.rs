@@ -2442,7 +2442,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             };
             self.ret_gpr_mask = ret_gpr_mask;
             self.ret_fp_mask = ret_fp_mask;
-            self.mfunc.ret_live_gprs = DEFAULT_RET_LIVE_GPRS | ret_gpr_mask;
+            self.mfunc.ret_live_gprs = (DEFAULT_RET_LIVE_GPRS & !0xff) | ret_gpr_mask;
             self.entry_abi = Some(AbiWalk::new(self.opts.machine.os, self.opts.internal_fast));
             self.entry_params_pending = true;
         }
@@ -4411,6 +4411,29 @@ mod tests {
             (Op::Trunc, Ty::I8, Ty::I16),
         ] {
             assert!(direct_op_admission(op, dst, 0, &[], |_| src, false).is_err(), "{op:?} {src} -> {dst}");
+        }
+    }
+
+    #[test]
+    fn direct_entry_reserves_only_declared_gpr_returns() {
+        let alloc = heap().alloc();
+        let returns = [Param::of(Ty::I64)];
+        for (rets, mask) in [(&returns[..0], 0u32), (&returns[..], 1u32)] {
+            compile_via_direct_sink(|b| {
+                let sig = b.sig(Conv::C, Variadic::No, &[], rets);
+                b.set_signature(sig);
+                let entry = b.create_block(BlockKind::Normal);
+                b.begin(entry);
+                if rets.is_empty() {
+                    b.ret(&[]);
+                } else {
+                    let result = b.iconst(Ty::I64, 42);
+                    b.ret(&[result]);
+                }
+                let live = b.sink().mfunc.ret_live_gprs;
+                assert_eq!(live & 0xff, mask);
+                assert_eq!(live & !0xff, super::DEFAULT_RET_LIVE_GPRS & !0xff);
+            }, alloc);
         }
     }
 

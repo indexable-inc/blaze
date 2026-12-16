@@ -34,7 +34,6 @@
 //!    check), never a second selector or the Reference tier.
 
 pub mod abi;
-pub mod bolt;
 pub mod direct_isel;
 pub mod edge_csel;
 pub(crate) mod enc_x64;
@@ -75,6 +74,7 @@ mod tests;
 mod x64_run_tests;
 
 use core::sync::atomic::{AtomicUsize, Ordering};
+use blaze_bpg2::{Bpg2BodyKey, Bpg2View};
 use blaze_code::record::{TrapRow, TrapSource};
 use blaze_lir::{
     Block, BlockKind, Op, Verified,
@@ -150,7 +150,7 @@ impl FrameOffForm {
             (Ok(hi), Ok(0)) if hi <= 0xfff => Self::High(hi),
             (Ok(hi), Ok(lo)) if hi <= 0xfff => Self::HighLow(hi, lo),
             // A page count past `imm12` (16 MiB and up): the offset goes in a register.
-            _ => Self::Reg(off),
+            (Ok(_), Ok(_)) | (Err(_), Ok(_)) | (Ok(_), Err(_)) | (Err(_), Err(_)) => Self::Reg(off),
         }
     }
 
@@ -1211,7 +1211,7 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
     auto_vectorize: bool,
     superopt: Option<SuperoptOpts>,
     has_loops: bool,
-    bpg2: Option<(bolt::Bpg2View<'_>, bolt::Bpg2BodyKey)>,
+    bpg2: Option<(Bpg2View<'_>, Bpg2BodyKey)>,
     alloc: Alloc<'a>,
 ) -> Result<(), MidendError> {
     let default_super_arch = match machine.arch {
@@ -1344,7 +1344,7 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
                         &cur_view,
                         body_key,
                         b,
-                        bolt::DEFAULT_IF_CONVERT_PERMILLE,
+                        blaze_bpg2::DEFAULT_IF_CONVERT_PERMILLE,
                     ) {
                         let tp = u16::try_from(entry.taken_permille()).unwrap_or(500);
                         if (101..=899).contains(&tp) { tp } else { 500 }
@@ -1901,7 +1901,7 @@ pub(crate) fn optimize_opt_midend_with_bpg2<'i, 'a>(
     auto_vectorize: bool,
     superopt: Option<SuperoptOpts>,
     plant: Plant,
-    bpg2: Option<(bolt::Bpg2View<'_>, bolt::Bpg2BodyKey)>,
+    bpg2: Option<(Bpg2View<'_>, Bpg2BodyKey)>,
     alloc: Alloc<'a>,
 ) -> Result<Staged<'i, 'a>, MidendError> {
     optimize_opt_midend_inner(
@@ -1958,7 +1958,7 @@ fn optimize_opt_midend_inner<'i, 'a>(
     superopt: Option<SuperoptOpts>,
     plant: Plant,
     verify_each_pass: bool,
-    bpg2: Option<(bolt::Bpg2View<'_>, bolt::Bpg2BodyKey)>,
+    bpg2: Option<(Bpg2View<'_>, Bpg2BodyKey)>,
     alloc: Alloc<'a>,
 ) -> Result<Staged<'i, 'a>, MidendError> {
     let reg_budget = match machine.arch {
@@ -3076,7 +3076,7 @@ fn try_emit_opt_a64_core<'a>(
     profile: EmitProfile,
     sources: (&[TrapSource], &[TrapOrigin]),
     plant: Plant,
-    bpg2: Option<(bolt::Bpg2View<'_>, bolt::Bpg2BodyKey)>,
+    bpg2: Option<(Bpg2View<'_>, Bpg2BodyKey)>,
     alloc: Alloc<'a>,
 ) -> Result<CoreOut<'a>, RecordEmitError> {
     let (traps, origins) = sources;
@@ -3218,7 +3218,7 @@ pub fn emit_opt_record_for_machine_with_abi_and_bpg2<'a>(
     routines: &RoutinePlaces,
     opts: OptRecordAbiOpts<'_>,
     traps: &[TrapSource],
-    bpg2: Option<(bolt::Bpg2View<'_>, bolt::Bpg2BodyKey)>,
+    bpg2: Option<(Bpg2View<'_>, Bpg2BodyKey)>,
     alloc: Alloc<'a>,
 ) -> Result<(Emitted<'a>, u32, Called, CallClobbers), RecordEmitError> {
     let made = emit_opt_record_routed_with_bpg2(func, names, routines, opts, traps, bpg2, alloc)?;
@@ -3232,7 +3232,7 @@ pub fn emit_opt_record_routed_with_bpg2<'a>(
     routines: &RoutinePlaces,
     opts: OptRecordAbiOpts<'_>,
     traps: &[TrapSource],
-    bpg2: Option<(bolt::Bpg2View<'_>, bolt::Bpg2BodyKey)>,
+    bpg2: Option<(Bpg2View<'_>, Bpg2BodyKey)>,
     alloc: Alloc<'a>,
 ) -> Result<OptRecordMade<'a>, RecordEmitError> {
     emit_opt_record_planted_with_bpg2(
@@ -3347,7 +3347,7 @@ fn emit_opt_record_planted_with_bpg2<'a>(
     profile: EmitProfile,
     traps: &[TrapSource],
     plant: Plant,
-    bpg2: Option<(bolt::Bpg2View<'_>, bolt::Bpg2BodyKey)>,
+    bpg2: Option<(Bpg2View<'_>, Bpg2BodyKey)>,
     stack_protector: stack_protect::StackProtectorMode,
     alloc: Alloc<'a>,
 ) -> Result<OptRecordMade<'a>, RecordEmitError> {

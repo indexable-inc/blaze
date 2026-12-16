@@ -12,6 +12,8 @@ crates/blaze-arrow-ipc/src/lib.rs	MAGIC	none
 crates/blaze-arrow-ipc/src/write.rs	SCHEMA	none
 crates/blaze-arrow-ipc/src/write.rs	VERSION	none
 crates/blaze-audit/src/report.rs	VERSION	none
+crates/blaze-bpg2/src/lib.rs	BPG2_MAGIC	none
+crates/blaze-bpg2/src/lib.rs	BPG2_VERSION	none
 crates/blaze-build-script/src/c_tasks.rs	AR_MAGIC	none
 crates/blaze-build-script/src/c_tasks.rs	FILE_RECORD_MAGIC	none
 crates/blaze-build-script/src/c_tasks.rs	PATH_SET_MAGIC	none
@@ -108,8 +110,6 @@ crates/blaze-cli/src/unused_deps.rs	SEMANTIC_DEPS_MAGIC	none
 crates/blaze-code/src/datum.rs	DATUM_MAGIC	none
 crates/blaze-drive/src/lib.rs	FORMATS	test earlier_answer_formats_are_rejected
 crates/blaze-drive/src/record.rs	MAGIC	none
-crates/blaze-emit/src/opt/bolt.rs	BPG2_MAGIC	none
-crates/blaze-emit/src/opt/bolt.rs	BPG2_VERSION	none
 crates/blaze-engine/src/pages.rs	FILE_SHARD_MAGIC	none
 crates/blaze-engine/src/pages.rs	PAGE_MAGIC	test previous_page_magic_bep5_is_rejected
 crates/blaze-engine/src/pages.rs	PLACES_MAGIC	none

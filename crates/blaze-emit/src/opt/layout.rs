@@ -39,10 +39,10 @@
 
 use core::cmp::Reverse;
 
+use blaze_bpg2::{Bpg2BodyKey, Bpg2View};
 use blaze_lir::{Block, BlockKind, Flags, Op, View, cfg::CfgAnalysis};
 use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec, soa, with_brand};
 
-use super::bolt::{Bpg2BodyKey, Bpg2View};
 use super::lir_helpers::for_each_succ;
 use crate::scalar::{
     at_bool, at_u8, at_u32, at_u64, at_u128, at_usize, has_flag, set_at, set_flag, to_idx,
@@ -169,7 +169,7 @@ pub(crate) fn compute_block_layout<'a>(view: &View<'_>, alloc: Alloc<'a>) -> Blo
     compute_block_layout_with_pgo(view, None, alloc)
 }
 
-/// Maps a `BPG2` [`Bpg2View`] [`super::bolt::BranchEntropyEntry`] for `src_block` in `body` to
+/// Maps a `BPG2` [`Bpg2View`] [`blaze_bpg2::BranchEntropyEntry`] for `src_block` in `body` to
 /// `(taken, not_taken)` branch counts for [`compute_block_layout_with_pgo`].
 #[inline]
 pub(crate) fn bpg2_branch_weights(
@@ -862,7 +862,7 @@ fn analyze_cfg<'id, 'a>(
             let (hdr, exit_blk) = match (is_cand_hdr(t_blk), is_cand_hdr(e_blk)) {
                 (true, false) => (t_blk, e_blk),
                 (false, true) => (e_blk, t_blk),
-                _ => continue,
+                (true, true) | (false, false) => continue,
             };
             let exit_outside = at_u32(loop_depth, exit_blk) < l_depth
                 || has_flag(flags, exit_blk, CFG_IS_COLD | CFG_IS_TERMINAL_EXIT);
@@ -900,9 +900,7 @@ fn branch_probs(
     branch_weights: Option<&dyn Fn(usize, usize) -> Option<(u64, u64)>>,
 ) -> (u64, u64) {
     // 1. Optional PGO `(taken, not_taken)` counts override static heuristics.
-    if let Some(cb) = branch_weights
-        && let Some((t_cnt, e_cnt)) = cb(b, t)
-    {
+    if let Some((t_cnt, e_cnt)) = branch_weights.and_then(|cb| cb(b, t)) {
         let total = u128::from(t_cnt) + u128::from(e_cnt);
         if total > 0 {
             let num = u128::from(t_cnt) * u128::from(PROB_SCALE) + (total / 2);
@@ -1254,7 +1252,32 @@ fn collect_block_edge_probs<'a>(
                 push_prob(b_tgt, PROB_SCALE / 2, edge_slot, out);
             }
         }
-        _ => {}
+        // All remaining operations have no outgoing CFG edges.
+        Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst
+        | Op::Null | Op::Uninit | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv
+        | Op::Urem | Op::Srem | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr
+        | Op::Ashr | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat
+        | Op::UsubSat | Op::SsubSat | Op::Umin | Op::Umax | Op::Smin | Op::Smax | Op::UaddOverflow
+        | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow
+        | Op::SmulOverflow | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Icmp
+        | Op::Fcmp | Op::Select | Op::Zext | Op::Sext | Op::Trunc | Op::Fpext | Op::Fptrunc
+        | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast | Op::Fadd | Op::Fsub
+        | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum
+        | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc
+        | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Freeze | Op::Assume | Op::PtrAdd
+        | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr
+        | Op::DataAddr | Op::TlsAddr | Op::SlotAddr | Op::SlotLive | Op::SlotDead | Op::Load
+        | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp | Op::AtomicLoad
+        | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Splat | Op::Extract
+        | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd
+        | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin
+        | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax
+        | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter | Op::Call
+        | Op::CallIndirect | Op::TargetIntrinsic | Op::Asm | Op::Project | Op::FrameAddress
+        | Op::ReturnAddress | Op::StackPointer | Op::Return | Op::Unreachable | Op::Trap
+        | Op::Resume | Op::TailCall | Op::TailCallIndirect | Op::Cancelled | Op::AddrSpaceCast
+        | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv
+        | Op::TexSample | Op::RayQuery | Op::DynAlloca | Op::StackSave | Op::StackRestore => {}
     }
 
     for &(dst, _) in out.iter() {
@@ -3961,10 +3984,10 @@ mod tests {
     fn ext_tsp_honors_bpg2_profile_branch_weights_and_caps() {
         use blaze_code::record::Symbol;
         use blaze_lir::body::BodyId;
-        use blaze_own::testing::TestHeap;
+        use blaze_own::{DropWith, LinearGuard};
 
         use super::compute_block_layout_with_bpg2;
-        use super::super::bolt::{Bpg2Profile, BranchEntropyEntry};
+        use blaze_bpg2::{Bpg2Profile, BranchEntropyEntry};
 
         let alloc = test_alloc();
         let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
@@ -4007,16 +4030,19 @@ mod tests {
         let sym = Symbol::of_name("layout::bpg2_diamond");
         let bid = BodyId(sym.0);
 
-        let prof_favor_b = Bpg2Profile::new_in(
-            &[BranchEntropyEntry {
-                body: sym.0,
-                br_inst,
-                taken: 50,
-                not_taken: 9_950,
-                mispredicts: 10,
-            }],
-            &[],
-            TestHeap,
+        let prof_favor_b: LinearGuard<Bpg2Profile, _> = LinearGuard::new(
+            Bpg2Profile::new_in(
+                &[BranchEntropyEntry {
+                    body: sym.0,
+                    br_inst,
+                    taken: 50,
+                    not_taken: 9_950,
+                    mispredicts: 10,
+                }],
+                &[],
+                alloc,
+            ),
+            move |profile: Bpg2Profile| profile.drop_with(alloc),
         );
         let layout_b = compute_block_layout_with_bpg2(&view, prof_favor_b.as_view(), sym, alloc);
         assert_valid_permutation(&layout_b.order, view.blocks());
@@ -4031,16 +4057,19 @@ mod tests {
                 > layout_b.edge_weight_between(idx_of(entry), idx_of(arm_a))
         );
 
-        let prof_favor_a = Bpg2Profile::new_in(
-            &[BranchEntropyEntry {
-                body: sym.0,
-                br_inst,
-                taken: 9_950,
-                not_taken: 50,
-                mispredicts: 10,
-            }],
-            &[],
-            TestHeap,
+        let prof_favor_a: LinearGuard<Bpg2Profile, _> = LinearGuard::new(
+            Bpg2Profile::new_in(
+                &[BranchEntropyEntry {
+                    body: sym.0,
+                    br_inst,
+                    taken: 9_950,
+                    not_taken: 50,
+                    mispredicts: 10,
+                }],
+                &[],
+                alloc,
+            ),
+            move |profile: Bpg2Profile| profile.drop_with(alloc),
         );
         let layout_a = compute_block_layout_with_bpg2(&view, prof_favor_a.as_view(), bid, alloc);
         assert_valid_permutation(&layout_a.order, view.blocks());

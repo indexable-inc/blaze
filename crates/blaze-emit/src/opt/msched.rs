@@ -110,10 +110,8 @@ fn add_at_u8(s: &mut [u8], i: usize, delta: u8) {
 
 #[inline]
 fn max_at_u16(s: &mut [u16], i: usize, val: u16) {
-    if let Some(slot) = s.get_mut(i)
-        && val > *slot
-    {
-        *slot = val;
+    if let Some(slot) = s.get_mut(i) {
+        *slot = (*slot).max(val);
     }
 }
 
@@ -857,19 +855,20 @@ fn is_adrp_fusion_pair(first: &MOp, second: &MOp) -> bool {
 /// Returns the tested register if `op` is `Cbz` or `Cbnz`.
 #[inline]
 pub(super) fn cbz_tested_reg(op: &MOp) -> Option<MReg> {
-    match *op {
-        MOp::Cbz { rt, .. } | MOp::Cbnz { rt, .. } => Some(rt),
-        _ => None,
+    if let MOp::Cbz { rt, .. } | MOp::Cbnz { rt, .. } = *op {
+        Some(rt)
+    } else {
+        None
     }
 }
 
 /// Returns `true` if `op` (`and` or `ubfm`) macro-op fuses with an adjacent `Cbz`/`Cbnz` testing `rt`.
 #[inline]
 pub(super) fn is_cbz_fusible(op: &MOp, rt: MReg) -> bool {
-    match *op {
-        MOp::LogicalReg { dst, kind: LogicalKind::And, .. } | MOp::Ubfm { dst, .. } => dst == rt,
-        _ => false,
-    }
+    matches!(
+        *op,
+        MOp::LogicalReg { dst, kind: LogicalKind::And, .. } | MOp::Ubfm { dst, .. } if dst == rt
+    )
 }
 
 /// If `op` is a pre-RA SSA pointer-advance step (`AddImm`/`SubImm`/`AddReg`/`SubReg`/
@@ -877,28 +876,19 @@ pub(super) fn is_cbz_fusible(op: &MOp, rt: MReg) -> bool {
 /// registers), returns the candidate base `VReg` ids.
 #[inline]
 fn ssa_ptr_step_bases(op: &MOp) -> (Option<u32>, Option<u32>) {
-    match *op {
-        MOp::AddImm { dst: MReg::V(d), rn: MReg::V(base), .. }
-        | MOp::SubImm { dst: MReg::V(d), rn: MReg::V(base), .. }
-        | MOp::SubReg { dst: MReg::V(d), rn: MReg::V(base), .. }
-        | MOp::AddExt { dst: MReg::V(d), rn: MReg::V(base), .. }
-        | MOp::SubExt { dst: MReg::V(d), rn: MReg::V(base), .. }
-            if d != base =>
-        {
-            (Some(base.0), None)
-        }
-        MOp::AddReg { dst: MReg::V(d), rn, rm, .. } => {
-            let b0 = match rn {
-                MReg::V(v) if v != d => Some(v.0),
-                _ => None,
-            };
-            let b1 = match rm {
-                MReg::V(v) if v != d && Some(v.0) != b0 => Some(v.0),
-                _ => None,
-            };
-            (b0, b1)
-        }
-        _ => (None, None),
+    if let MOp::AddReg { dst: MReg::V(d), rn, rm, .. } = *op {
+        let b0 = rn.as_virt().filter(|&v| v != d);
+        let b1 = rm.as_virt().filter(|&v| v != d && Some(v) != b0);
+        (b0.map(|v| v.0), b1.map(|v| v.0))
+    } else if let MOp::AddImm { dst: MReg::V(d), rn, .. }
+    | MOp::SubImm { dst: MReg::V(d), rn, .. }
+    | MOp::SubReg { dst: MReg::V(d), rn, .. }
+    | MOp::AddExt { dst: MReg::V(d), rn, .. }
+    | MOp::SubExt { dst: MReg::V(d), rn, .. } = *op
+    {
+        (rn.as_virt().filter(|&v| v != d).map(|v| v.0), None)
+    } else {
+        (None, None)
     }
 }
 
@@ -906,22 +896,20 @@ fn ssa_ptr_step_bases(op: &MOp) -> (Option<u32>, Option<u32>) {
 /// `base`, returns `Some(base.0)`.
 #[inline]
 fn mem_base_vreg(op: &MOp) -> Option<u32> {
-    match *op {
-        MOp::Ldr { addr, .. } | MOp::Str { addr, .. } => match addr {
-            AddrMode::BaseOff { base: MReg::V(b), .. }
-            | AddrMode::ScaledIdx { base: MReg::V(b), .. }
-            | AddrMode::UxtwIdx { base: MReg::V(b), .. }
-            | AddrMode::PostIdx { base: MReg::V(b), .. }
-            | AddrMode::PreIdx { base: MReg::V(b), .. } => Some(b.0),
-            AddrMode::BaseOff { .. }
-            | AddrMode::ScaledIdx { .. }
-            | AddrMode::UxtwIdx { .. }
-            | AddrMode::PostIdx { .. }
-            | AddrMode::PreIdx { .. } => None,
-        },
-        MOp::Ldp { base: MReg::V(b), .. } | MOp::Stp { base: MReg::V(b), .. } => Some(b.0),
-        _ => None,
-    }
+    let base = if let MOp::Ldr { addr, .. } | MOp::Str { addr, .. } = *op {
+        match addr {
+            AddrMode::BaseOff { base, .. }
+            | AddrMode::ScaledIdx { base, .. }
+            | AddrMode::UxtwIdx { base, .. }
+            | AddrMode::PostIdx { base, .. }
+            | AddrMode::PreIdx { base, .. } => base,
+        }
+    } else if let MOp::Ldp { base, .. } | MOp::Stp { base, .. } = *op {
+        base
+    } else {
+        return None;
+    };
+    base.as_virt().map(|v| v.0)
 }
 
 // -----------------------------------------------------------------------------
@@ -1069,23 +1057,25 @@ fn for_each_block_succ(func: &MFunc<'_>, block: MBlock, mut f: impl FnMut(MBlock
     }
 }
 
-/// Computes block-level `(upward_uses, block_defs)` for block `b_idx` into flat per-block arrays.
+#[derive(Clone, Copy, Default)]
+struct BlockMasks {
+    up_gpr: u32,
+    up_fp: u32,
+    def_gpr: u32,
+    def_fp: u32,
+}
+
+/// Visit uses before defs, including all sources of a simultaneous copy. The SSA
+/// pass records dense bits while loop analysis stores sparse rows and effects.
 fn compute_block_use_def(
     func: &MFunc<'_>,
     b_idx: usize,
-    slot: usize,
-    num_vwords: usize,
     target: TargetModel,
-    up_gpr: &mut [u32],
-    up_fp: &mut [u32],
-    up_v: &mut [u64],
-    def_gpr: &mut [u32],
-    def_fp: &mut [u32],
-    def_v: &mut [u64],
-) {
+    mut visit_vreg: impl FnMut(u32, bool),
+    mut record: impl FnMut(RegEffects),
+) -> BlockMasks {
     let range = func.block_inst_range(MBlock(u32_of(b_idx)));
     let end = range.end.min(func.ops.len());
-    let vbase = slot * num_vwords;
 
     let mut d_gpr = 0u32;
     let mut d_fp = 0u32;
@@ -1093,6 +1083,8 @@ fn compute_block_use_def(
     let mut u_fp = 0u32;
 
     for i in range.start..end {
+        let info = classify_inst(func, i, target);
+        record(info.regs);
         if let Some(&MOp::ParallelCopy { start, len }) = func.ops.get(i) {
             let cs = to_idx(start);
             let ce = cs.saturating_add(usize::from(len)).min(func.copy_pairs.len());
@@ -1112,13 +1104,7 @@ fn compute_block_use_def(
                             u_fp |= bit;
                         }
                     }
-                    MReg::V(v) => {
-                        let w = to_idx(v.0 >> 6);
-                        let bit = 1u64 << (v.0 & 63);
-                        if w < num_vwords && (at(def_v, vbase + w, 0u64) & bit) == 0 {
-                            bitor_at(up_v, vbase + w, bit);
-                        }
-                    }
+                    MReg::V(v) => visit_vreg(v.0, false),
                     MReg::P(PReg::Gpr(_) | PReg::V(_) | PReg::Sp | PReg::Xzr | PReg::Nzcv) => {}
                 }
             }
@@ -1126,46 +1112,30 @@ fn compute_block_use_def(
                 match dst {
                     MReg::P(PReg::Gpr(r)) if r <= 30 => d_gpr |= 1u32 << r,
                     MReg::P(PReg::V(r)) if r <= 31 => d_fp |= 1u32 << r,
-                    MReg::V(v) => {
-                        let w = to_idx(v.0 >> 6);
-                        if w < num_vwords {
-                            bitor_at(def_v, vbase + w, 1u64 << (v.0 & 63));
-                        }
-                    }
+                    MReg::V(v) => visit_vreg(v.0, true),
                     MReg::P(PReg::Gpr(_) | PReg::V(_) | PReg::Sp | PReg::Xzr | PReg::Nzcv) => {}
                 }
             }
             continue;
         }
 
-        let info = classify_inst(func, i, target);
         // Uses BEFORE defs (e.g. `add x1, x1, #8` is an upward-exposed read of `x1`).
         let ug = info.regs.phys_gpr_uses & 0x7fff_ffff;
         let uf = info.regs.phys_fp_uses;
         u_gpr |= ug & !d_gpr;
         u_fp |= uf & !d_fp;
         for &v in info.regs.vreg_uses_slice() {
-            let w = to_idx(v >> 6);
-            let bit = 1u64 << (v & 63);
-            if w < num_vwords && (at(def_v, vbase + w, 0u64) & bit) == 0 {
-                bitor_at(up_v, vbase + w, bit);
-            }
+            visit_vreg(v, false);
         }
 
         d_gpr |= info.regs.phys_gpr_defs & 0x7fff_ffff;
         d_fp |= info.regs.phys_fp_defs;
         for &v in info.regs.vreg_defs_slice() {
-            let w = to_idx(v >> 6);
-            if w < num_vwords {
-                bitor_at(def_v, vbase + w, 1u64 << (v & 63));
-            }
+            visit_vreg(v, true);
         }
     }
 
-    set(up_gpr, slot, u_gpr);
-    set(up_fp, slot, u_fp);
-    set(def_gpr, slot, d_gpr);
-    set(def_fp, slot, d_fp);
+    BlockMasks { up_gpr: u_gpr, up_fp: u_fp, def_gpr: d_gpr, def_fp: d_fp }
 }
 
 /// Result of natural-loop & loop-carried recurrence analysis over an [`MFunc`].
@@ -1186,10 +1156,10 @@ fn analyze_loop_recurrences<'a>(
     let n_ops = func.ops.len();
     let n_blocks = func.block_insts.len();
     let mut is_recurrence = vec_filled(n_ops, false, alloc);
-    let mut in_loop_block = vec_filled(n_blocks, false, alloc);
+    let mut summary_ready: Vec<bool, Alloc<'a>> = vec_filled(n_blocks, false, alloc);
 
     if n_ops == 0 || n_blocks == 0 || func.block_order.is_empty() {
-        return LoopAnalysis { is_recurrence, in_loop_block };
+        return LoopAnalysis { is_recurrence, in_loop_block: summary_ready };
     }
 
     // Map each `MBlock` index to its position in `block_order`.
@@ -1238,7 +1208,7 @@ fn analyze_loop_recurrences<'a>(
     }
 
     if headers.is_empty() {
-        return LoopAnalysis { is_recurrence, in_loop_block };
+        return LoopAnalysis { is_recurrence, in_loop_block: summary_ready };
     }
 
     let num_vregs = func.vreg_class.len();
@@ -1248,24 +1218,26 @@ fn analyze_loop_recurrences<'a>(
     // hundreds of loop headers never accumulate bump-arena allocations or scan all function
     // vregs per loop.
     let mut block_to_slot = vec_filled(n_blocks, usize::MAX, alloc);
-    let mut loop_blocks: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
     let mut worklist: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
     let mut needed = HybridRegSet::new(num_vwords, alloc);
     let mut consumed_later = HybridRegSet::new(num_vwords, alloc);
     let mut copy_add_srcs: Vec<MReg, Alloc<'a>> = Vec::new_in(alloc);
     let mut copy_kill_dsts: Vec<MReg, Alloc<'a>> = Vec::new_in(alloc);
-    let mut def_stamp = vec_filled(num_vregs, 0u32, alloc);
     let mut vreg_to_local = vec_filled(num_vregs, u32::MAX, alloc);
     let mut local_to_vreg: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
-    let mut cur_stamp = 0u32;
-
-    let mut up_gpr: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    let mut up_fp: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    let mut def_gpr: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    let mut def_fp: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
+    let mut loop_blocks: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
+    // Every visited block belongs to a loop, so summary_ready also supplies in_loop_block.
+    let mut blk_masks: Vec<BlockMasks, Alloc<'a>> = vec_filled(n_blocks, BlockMasks::default(), alloc);
+    let mut blk_up_v_range: Vec<(usize, usize), Alloc<'a>> = vec_filled(n_blocks, (0, 0), alloc);
+    let mut blk_def_v_range: Vec<(usize, usize), Alloc<'a>> = vec_filled(n_blocks, (0, 0), alloc);
+    let mut blk_up_v_data: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
+    let mut blk_def_v_data: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
+    let mut effect_start: Vec<usize, Alloc<'a>> = vec_filled(n_blocks, 0, alloc);
+    let mut effects: Vec<RegEffects, Alloc<'a>> = Vec::new_in(alloc);
+    let mut up_stamp: Vec<usize, Alloc<'a>> = vec_filled(num_vregs, usize::MAX, alloc);
+    let mut def_stamp: Vec<usize, Alloc<'a>> = vec_filled(num_vregs, usize::MAX, alloc);
     let mut live_in_gpr: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
     let mut live_in_fp: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
-    let mut up_v: Vec<u64, Alloc<'a>> = Vec::new_in(alloc);
     let mut def_v: Vec<u64, Alloc<'a>> = Vec::new_in(alloc);
     let mut live_in_v: Vec<u64, Alloc<'a>> = Vec::new_in(alloc);
 
@@ -1285,7 +1257,7 @@ fn analyze_loop_recurrences<'a>(
             };
             edge_cur = next_edge;
             if at(&block_to_slot, b, usize::MAX) == usize::MAX {
-                let slot = loop_blocks.len();
+                let slot: usize = loop_blocks.len();
                 set(&mut block_to_slot, b, slot);
                 loop_blocks.push(b);
                 worklist.push(b);
@@ -1301,7 +1273,7 @@ fn analyze_loop_recurrences<'a>(
                     && at(&order_pos, p, usize::MAX) >= h_pos
                     && at(&block_to_slot, p, usize::MAX) == usize::MAX
                 {
-                    let slot = loop_blocks.len();
+                    let slot: usize = loop_blocks.len();
                     set(&mut block_to_slot, p, slot);
                     loop_blocks.push(p);
                     worklist.push(p);
@@ -1309,77 +1281,49 @@ fn analyze_loop_recurrences<'a>(
             }
         }
 
-        for &b_idx in loop_blocks.iter() {
-            if b_idx < n_blocks {
-                set(&mut in_loop_block, b_idx, true);
+        // 2a. Classify each block once. Block indices double as sparse VReg stamps.
+        // Nested loops reuse both the summaries and the per-instruction register effects.
+        for &b in loop_blocks.iter() {
+            if at(&summary_ready, b, false) {
+                continue;
             }
+            let up_start: usize = blk_up_v_data.len();
+            let def_start: usize = blk_def_v_data.len();
+            set(&mut effect_start, b, effects.len());
+            let masks: BlockMasks = compute_block_use_def(
+                func,
+                b,
+                target,
+                |v, is_def| {
+                    let vi = to_idx(v);
+                    if vi >= num_vregs || at(&def_stamp, vi, usize::MAX) == b {
+                        return;
+                    }
+                    if is_def {
+                        set(&mut def_stamp, vi, b);
+                        blk_def_v_data.push(v);
+                    } else if at(&up_stamp, vi, usize::MAX) != b {
+                        set(&mut up_stamp, vi, b);
+                        blk_up_v_data.push(v);
+                    }
+                },
+                |regs| effects.push(regs),
+            );
+            set(&mut blk_masks, b, masks);
+            set(&mut blk_up_v_range, b, (up_start, blk_up_v_data.len()));
+            set(&mut blk_def_v_range, b, (def_start, blk_def_v_data.len()));
+            set(&mut summary_ready, b, true);
         }
+        let k_len: usize = loop_blocks.len();
 
-        let k_len = loop_blocks.len();
-
-        // 2b. Compact loop-candidate `VReg`s: only vregs upward-exposed in at least one block of
-        //     this loop can ever enter `live_in` of any block in the loop. Block-local SSA vregs
-        //     are excluded without changing the recurrence solution.
-        local_to_vreg.clear();
-        if num_vregs > 0 {
-            for &b_idx in loop_blocks.iter() {
-                if cur_stamp == u32::MAX {
-                    for s in def_stamp.iter_mut() {
-                        *s = 0;
-                    }
-                    cur_stamp = 1;
-                } else {
-                    cur_stamp += 1;
-                }
-                let stamp = cur_stamp;
-                let range = func.block_inst_range(MBlock(u32_of(b_idx)));
-                let end = range.end.min(n_ops);
-                for i in range.start..end {
-                    if let Some(&MOp::ParallelCopy { start, len }) = func.ops.get(i) {
-                        let cs = to_idx(start);
-                        let ce = cs.saturating_add(usize::from(len)).min(func.copy_pairs.len());
-                        let copy_slice = func.copy_pairs.get(cs..ce).unwrap_or(&[]);
-                        for &(_, src) in copy_slice {
-                            if let MReg::V(v) = src {
-                                let vi = to_idx(v.0);
-                                if vi < num_vregs
-                                    && at(&def_stamp, vi, 0u32) != stamp
-                                    && at(&vreg_to_local, vi, u32::MAX) == u32::MAX
-                                {
-                                    let lid = u32_of(local_to_vreg.len());
-                                    set(&mut vreg_to_local, vi, lid);
-                                    local_to_vreg.push(v.0);
-                                }
-                            }
-                        }
-                        for &(dst, _) in copy_slice {
-                            if let MReg::V(v) = dst {
-                                let vi = to_idx(v.0);
-                                if vi < num_vregs {
-                                    set(&mut def_stamp, vi, stamp);
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    let info = classify_inst(func, i, target);
-                    for &v in info.regs.vreg_uses_slice() {
-                        let vi = to_idx(v);
-                        if vi < num_vregs
-                            && at(&def_stamp, vi, 0u32) != stamp
-                            && at(&vreg_to_local, vi, u32::MAX) == u32::MAX
-                        {
-                            let lid = u32_of(local_to_vreg.len());
-                            set(&mut vreg_to_local, vi, lid);
-                            local_to_vreg.push(v);
-                        }
-                    }
-                    for &v in info.regs.vreg_defs_slice() {
-                        let vi = to_idx(v);
-                        if vi < num_vregs {
-                            set(&mut def_stamp, vi, stamp);
-                        }
-                    }
+        // 2b. Compact only upward-exposed VRegs, preserving first-use order.
+        for &b in loop_blocks.iter() {
+            let (lo, hi): (usize, usize) = at(&blk_up_v_range, b, (0, 0));
+            for &v in blk_up_v_data.get(lo..hi).unwrap_or(&[]) {
+                let vi = to_idx(v);
+                if at(&vreg_to_local, vi, u32::MAX) == u32::MAX {
+                    set(&mut vreg_to_local, vi, u32_of(local_to_vreg.len()));
+                    local_to_vreg.push(v);
                 }
             }
         }
@@ -1393,125 +1337,36 @@ fn analyze_loop_recurrences<'a>(
         };
         let total_vwords = k_len.saturating_mul(active_vwords);
 
-        up_gpr.clear();
-        up_gpr.resize(k_len, 0u32);
-        up_fp.clear();
-        up_fp.resize(k_len, 0u32);
-        def_gpr.clear();
-        def_gpr.resize(k_len, 0u32);
-        def_fp.clear();
-        def_fp.resize(k_len, 0u32);
-        up_v.clear();
-        up_v.resize(total_vwords, 0u64);
+        // 2c. Seed live-in directly from the block rows in loop-local numbering.
+        live_in_gpr.clear();
+        live_in_fp.clear();
+        live_in_v.clear();
+        live_in_v.resize(total_vwords, 0u64);
         def_v.clear();
         def_v.resize(total_vwords, 0u64);
-
-        for (slot, &b_idx) in loop_blocks.iter().enumerate() {
-            let range = func.block_inst_range(MBlock(u32_of(b_idx)));
-            let end = range.end.min(n_ops);
-            let vbase = slot * active_vwords;
-            let mut d_gpr = 0u32;
-            let mut d_fp = 0u32;
-            let mut u_gpr = 0u32;
-            let mut u_fp = 0u32;
-
-            for i in range.start..end {
-                if let Some(&MOp::ParallelCopy { start, len }) = func.ops.get(i) {
-                    let cs = to_idx(start);
-                    let ce = cs.saturating_add(usize::from(len)).min(func.copy_pairs.len());
-                    let copy_slice = func.copy_pairs.get(cs..ce).unwrap_or(&[]);
-                    for &(_, src) in copy_slice {
-                        match src {
-                            MReg::P(PReg::Gpr(r)) if r <= 30 => {
-                                let bit = 1u32 << r;
-                                if (d_gpr & bit) == 0 {
-                                    u_gpr |= bit;
-                                }
-                            }
-                            MReg::P(PReg::V(r)) if r <= 31 => {
-                                let bit = 1u32 << r;
-                                if (d_fp & bit) == 0 {
-                                    u_fp |= bit;
-                                }
-                            }
-                            MReg::V(v) if active_vwords > 0 => {
-                                let lid = at(&vreg_to_local, to_idx(v.0), u32::MAX);
-                                if lid != u32::MAX {
-                                    let w = to_idx(lid >> 6);
-                                    let bit = 1u64 << (lid & 63);
-                                    if w < active_vwords && (at(&def_v, vbase + w, 0u64) & bit) == 0 {
-                                        bitor_at(&mut up_v, vbase + w, bit);
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    for &(dst, _) in copy_slice {
-                        match dst {
-                            MReg::P(PReg::Gpr(r)) if r <= 30 => d_gpr |= 1u32 << r,
-                            MReg::P(PReg::V(r)) if r <= 31 => d_fp |= 1u32 << r,
-                            MReg::V(v) if active_vwords > 0 => {
-                                let lid = at(&vreg_to_local, to_idx(v.0), u32::MAX);
-                                if lid != u32::MAX {
-                                    let w = to_idx(lid >> 6);
-                                    if w < active_vwords {
-                                        bitor_at(&mut def_v, vbase + w, 1u64 << (lid & 63));
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    continue;
-                }
-
-                let info = classify_inst(func, i, target);
-                let ug = info.regs.phys_gpr_uses & 0x7fff_ffff;
-                let uf = info.regs.phys_fp_uses;
-                u_gpr |= ug & !d_gpr;
-                u_fp |= uf & !d_fp;
-                if active_vwords > 0 {
-                    for &v in info.regs.vreg_uses_slice() {
-                        let lid = at(&vreg_to_local, to_idx(v), u32::MAX);
-                        if lid != u32::MAX {
-                            let w = to_idx(lid >> 6);
-                            let bit = 1u64 << (lid & 63);
-                            if w < active_vwords && (at(&def_v, vbase + w, 0u64) & bit) == 0 {
-                                bitor_at(&mut up_v, vbase + w, bit);
-                            }
-                        }
-                    }
-                }
-                d_gpr |= info.regs.phys_gpr_defs & 0x7fff_ffff;
-                d_fp |= info.regs.phys_fp_defs;
-                if active_vwords > 0 {
-                    for &v in info.regs.vreg_defs_slice() {
-                        let lid = at(&vreg_to_local, to_idx(v), u32::MAX);
-                        if lid != u32::MAX {
-                            let w = to_idx(lid >> 6);
-                            if w < active_vwords {
-                                bitor_at(&mut def_v, vbase + w, 1u64 << (lid & 63));
-                            }
-                        }
-                    }
+        for (slot, &b) in loop_blocks.iter().enumerate() {
+            let masks: BlockMasks = at(&blk_masks, b, BlockMasks::default());
+            live_in_gpr.push(masks.up_gpr);
+            live_in_fp.push(masks.up_fp);
+            if active_vwords == 0 {
+                continue;
+            }
+            let base = slot * active_vwords;
+            let (lo, hi): (usize, usize) = at(&blk_up_v_range, b, (0, 0));
+            for &v in blk_up_v_data.get(lo..hi).unwrap_or(&[]) {
+                let id: u32 = at(&vreg_to_local, to_idx(v), u32::MAX);
+                bitor_at(&mut live_in_v, base + to_idx(id >> 6), 1u64 << (id & 63));
+            }
+            let (lo, hi): (usize, usize) = at(&blk_def_v_range, b, (0, 0));
+            for &v in blk_def_v_data.get(lo..hi).unwrap_or(&[]) {
+                let id: u32 = at(&vreg_to_local, to_idx(v), u32::MAX);
+                if id != u32::MAX {
+                    bitor_at(&mut def_v, base + to_idx(id >> 6), 1u64 << (id & 63));
                 }
             }
-
-            set(&mut up_gpr, slot, u_gpr);
-            set(&mut up_fp, slot, u_fp);
-            set(&mut def_gpr, slot, d_gpr);
-            set(&mut def_fp, slot, d_fp);
         }
 
-        // 3. Bounded backward liveness inside the natural loop body (`live_in[0]` = header `h` live-in).
-        live_in_gpr.clear();
-        live_in_gpr.extend_from_slice(&up_gpr);
-        live_in_fp.clear();
-        live_in_fp.extend_from_slice(&up_fp);
-        live_in_v.clear();
-        live_in_v.extend_from_slice(&up_v);
-
+        // 3. Bounded backward liveness inside the natural loop body.
         if k_len > 1 {
             for _ in 0..MAX_LOOP_LIVENESS_ITERS {
                 let mut changed = false;
@@ -1546,8 +1401,9 @@ fn analyze_loop_recurrences<'a>(
 
                     let prev_g = at(&live_in_gpr, slot, 0u32);
                     let prev_f = at(&live_in_fp, slot, 0u32);
-                    let new_g = prev_g | (out_gpr & !at(&def_gpr, slot, 0u32));
-                    let new_f = prev_f | (out_fp & !at(&def_fp, slot, 0u32));
+                    let masks: BlockMasks = at(&blk_masks, b_idx, BlockMasks::default());
+                    let new_g = prev_g | (out_gpr & !masks.def_gpr);
+                    let new_f = prev_f | (out_fp & !masks.def_fp);
                     if new_g != prev_g || new_f != prev_f {
                         set(&mut live_in_gpr, slot, new_g);
                         set(&mut live_in_fp, slot, new_f);
@@ -1625,6 +1481,7 @@ fn analyze_loop_recurrences<'a>(
                 }
             }
 
+            let offset: usize = at(&effect_start, b_idx, 0);
             for i in (range.start..end).rev() {
                 let Some(op) = func.ops.get(i) else {
                     continue;
@@ -1653,22 +1510,24 @@ fn analyze_loop_recurrences<'a>(
                     continue;
                 }
 
-                let info = classify_inst(func, i, target);
-                let vdefs = info.regs.vreg_defs_slice();
-                let vuses = info.regs.vreg_uses_slice();
+                let Some(regs) = effects.get(offset + (i - range.start)) else {
+                    continue;
+                };
+                let vdefs = regs.vreg_defs_slice();
+                let vuses = regs.vreg_uses_slice();
 
                 if !is_sched_barrier(func, i)
-                    && needed.hits_unexcluded(&consumed_later, info.regs.phys_gpr_defs, info.regs.phys_fp_defs, vdefs)
+                    && needed.hits_unexcluded(&consumed_later, regs.phys_gpr_defs, regs.phys_fp_defs, vdefs)
                 {
                     set(&mut is_recurrence, i, true);
                 }
 
                 // Kill defined registers from `needed` (earlier defs of the same reg are overwritten).
-                needed.remove_info_mask(info.regs.phys_gpr_defs, info.regs.phys_fp_defs, vdefs);
+                needed.remove_info_mask(regs.phys_gpr_defs, regs.phys_fp_defs, vdefs);
 
                 // Record uses as in-block consumers (except a trailing branch-feeding compare).
                 if i != branch_cmp_idx {
-                    consumed_later.insert_info_mask(info.regs.phys_gpr_uses, info.regs.phys_fp_uses, vuses);
+                    consumed_later.insert_info_mask(regs.phys_gpr_uses, regs.phys_fp_uses, vuses);
                 }
             }
         }
@@ -1683,7 +1542,7 @@ fn analyze_loop_recurrences<'a>(
         }
     }
 
-    LoopAnalysis { is_recurrence, in_loop_block }
+    LoopAnalysis { is_recurrence, in_loop_block: summary_ready }
 }
 
 // -----------------------------------------------------------------------------
@@ -1703,6 +1562,9 @@ struct SsaLiveness<'a> {
     block_live_out_v: Vec<u64, Alloc<'a>>,
     /// Current backward live `VReg` bitset while scanning a block from bottom to top (`num_vwords`).
     cur_live_v: Vec<u64, Alloc<'a>>,
+    // Keep full counts until the query so removals after saturation stay exact.
+    cur_live_gpr: u32,
+    cur_live_fp: u32,
     /// Remaining uses in the active window (+1 sentinel if live-out of window), indexed by `VReg.0`.
     rem_uses: Vec<u16, Alloc<'a>>,
     /// Currently-live flag for `VReg`s touched in the active window, indexed by `VReg.0`.
@@ -1736,26 +1598,27 @@ impl<'a> SsaLiveness<'a> {
             && total_vwords <= MAX_SSA_LIVENESS_WORDS
             && !func.block_order.is_empty()
         {
-            let mut up_gpr = vec_filled(n_blocks, 0u32, alloc);
-            let mut up_fp = vec_filled(n_blocks, 0u32, alloc);
             let mut up_v = vec_filled(total_vwords, 0u64, alloc);
-            let mut def_gpr = vec_filled(n_blocks, 0u32, alloc);
-            let mut def_fp = vec_filled(n_blocks, 0u32, alloc);
             let mut def_v = vec_filled(total_vwords, 0u64, alloc);
 
             for b in 0..n_blocks {
                 compute_block_use_def(
                     func,
                     b,
-                    b,
-                    num_vwords,
                     target,
-                    &mut up_gpr,
-                    &mut up_fp,
-                    &mut up_v,
-                    &mut def_gpr,
-                    &mut def_fp,
-                    &mut def_v,
+                    |v, is_def| {
+                        let word = to_idx(v >> 6);
+                        if word < num_vwords {
+                            let idx = b * num_vwords + word;
+                            let bit = 1u64 << (v & 63);
+                            if is_def {
+                                bitor_at(&mut def_v, idx, bit);
+                            } else if at(&def_v, idx, 0u64) & bit == 0 {
+                                bitor_at(&mut up_v, idx, bit);
+                            }
+                        }
+                    },
+                    |_| {},
                 );
             }
 
@@ -1809,6 +1672,8 @@ impl<'a> SsaLiveness<'a> {
             fp_mask,
             block_live_out_v,
             cur_live_v: vec_filled(num_vwords, 0u64, alloc),
+            cur_live_gpr: 0,
+            cur_live_fp: 0,
             rem_uses: vec_filled(num_vregs, 0u16, alloc),
             vreg_live: vec_filled(num_vregs, false, alloc),
         })
@@ -1824,7 +1689,12 @@ impl<'a> SsaLiveness<'a> {
     fn cur_live_insert(&mut self, v: u32) {
         let w = to_idx(v >> 6);
         if let Some(slot) = self.cur_live_v.get_mut(w) {
-            *slot |= 1u64 << (v & 63);
+            let bit = 1u64 << (v & 63);
+            if *slot & bit == 0 {
+                *slot |= bit;
+                self.cur_live_gpr += u32::from(at(&self.gpr_mask, w, 0u64) & bit != 0);
+                self.cur_live_fp += u32::from(at(&self.fp_mask, w, 0u64) & bit != 0);
+            }
         }
     }
 
@@ -1832,7 +1702,12 @@ impl<'a> SsaLiveness<'a> {
     fn cur_live_remove(&mut self, v: u32) {
         let w = to_idx(v >> 6);
         if let Some(slot) = self.cur_live_v.get_mut(w) {
-            *slot &= !(1u64 << (v & 63));
+            let bit = 1u64 << (v & 63);
+            if *slot & bit != 0 {
+                *slot &= !bit;
+                self.cur_live_gpr -= u32::from(at(&self.gpr_mask, w, 0u64) & bit != 0);
+                self.cur_live_fp -= u32::from(at(&self.fp_mask, w, 0u64) & bit != 0);
+            }
         }
     }
 
@@ -1840,14 +1715,16 @@ impl<'a> SsaLiveness<'a> {
     fn init_block(&mut self, b_idx: usize) {
         let base = b_idx.saturating_mul(self.num_vwords);
         let end = base.saturating_add(self.num_vwords);
-        if let Some(src) = self.block_live_out_v.get(base..end)
-            && src.len() == self.cur_live_v.len()
-        {
-            self.cur_live_v.copy_from_slice(src);
-        } else {
-            for w in self.cur_live_v.iter_mut() {
-                *w = 0;
+        self.cur_live_gpr = 0;
+        self.cur_live_fp = 0;
+        if let Some(src) = self.block_live_out_v.get(base..end) {
+            for (w, (&live, dst)) in src.iter().zip(self.cur_live_v.iter_mut()).enumerate() {
+                *dst = live;
+                self.cur_live_gpr += (live & at(&self.gpr_mask, w, 0u64)).count_ones();
+                self.cur_live_fp += (live & at(&self.fp_mask, w, 0u64)).count_ones();
             }
+        } else {
+            self.cur_live_v.fill(0);
         }
     }
 
@@ -1881,16 +1758,9 @@ impl<'a> SsaLiveness<'a> {
     /// Counts currently live GPR and FP/SIMD `VReg`s in `cur_live_v`.
     #[inline]
     fn count_live_banks(&self) -> (u16, u16) {
-        let mut gpr = 0u32;
-        let mut fp = 0u32;
-        for w in 0..self.num_vwords {
-            let live = at(&self.cur_live_v, w, 0u64);
-            gpr = gpr.saturating_add((live & at(&self.gpr_mask, w, 0u64)).count_ones());
-            fp = fp.saturating_add((live & at(&self.fp_mask, w, 0u64)).count_ones());
-        }
         (
-            u16::try_from(gpr).unwrap_or(u16::MAX),
-            u16::try_from(fp).unwrap_or(u16::MAX),
+            u16::try_from(self.cur_live_gpr).unwrap_or(u16::MAX),
+            u16::try_from(self.cur_live_fp).unwrap_or(u16::MAX),
         )
     }
 
@@ -2648,7 +2518,6 @@ fn beam_search_window(
 /// register-pressure control, post-RA bounded Beam-4 lookahead on hot loops, and Apple Silicon /
 /// Graviton 5 macro-op fusion (`cmp`/`tst`/`adds`/`subs`/`ands`+`b.cc`, `adrp`+`addlo12`/`ldr`,
 /// adjacent `and`/`ubfm`+`cbz`/`cbnz`).
-#[allow(clippy::too_many_arguments)]
 fn schedule_window(
     func: &mut MFunc<'_>,
     blk: MBlock,
@@ -2791,8 +2660,8 @@ fn schedule_window(
     if !func.is_ssa && target.macro_fuse_adrp_add {
         for a in 0..len.saturating_sub(1) {
             let b = a + 1;
-            if let (Some(op_a), Some(op_b)) = (func.ops.get(w_start + a), func.ops.get(w_start + b))
-                && is_adrp_fusion_pair(op_a, op_b)
+            if func.ops.get(w_start + a).zip(func.ops.get(w_start + b))
+                .is_some_and(|(op_a, op_b)| is_adrp_fusion_pair(op_a, op_b))
             {
                 let a_bit = 1u128 << a;
                 let b_bit = 1u128 << b;
@@ -2810,12 +2679,14 @@ fn schedule_window(
     // 3b. Branch Macro-Op Fusion Locks:
     //     - `cmp`/`tst`/`adds`/`subs`/`ands` locked to final slot before `b.cc` (when `succs[f] == 0`),
     //     - post-RA adjacent `and`/`ubfm` locked to final slot before `cbz`/`cbnz` (when `succs[last] == 0`).
-    if target.macro_fuse_cmp_br
-        && followed_by_flag_branch
-        && let Some(f) = last_flag_writer
-        && func.ops.get(w_start + f).is_some_and(is_cmp_br_fusible)
-        && at(&succs, f, 0u128) == 0
-    {
+    let flag_lock = last_flag_writer.filter(|&f| {
+        target.macro_fuse_cmp_br
+            && followed_by_flag_branch
+            && func.ops.get(w_start + f).is_some_and(is_cmp_br_fusible)
+            && at(&succs, f, 0u128) == 0
+    });
+    let cbz_lock = followed_by_cbz_rt.filter(|_| !func.is_ssa && target.macro_fuse_cmp_br);
+    if let Some(f) = flag_lock {
         let f_bit = 1u128 << f;
         for u in 0..len {
             if u == f {
@@ -2826,10 +2697,7 @@ fn schedule_window(
                 add_at_u8(&mut pred_rem, f, 1);
             }
         }
-    } else if !func.is_ssa
-        && target.macro_fuse_cmp_br
-        && let Some(rt) = followed_by_cbz_rt
-    {
+    } else if let Some(rt) = cbz_lock {
         let last = len - 1;
         if func.ops.get(w_start + last).is_some_and(|op| is_cbz_fusible(op, rt))
             && at(&succs, last, 0u128) == 0
@@ -2858,13 +2726,13 @@ fn schedule_window(
         let mut mem_mask = 0u128;
         let mut store_mask = 0u128;
         for j in 0..len {
-            if let Some(op) = func.ops.get(w_start + j)
-                && let Some(base) = mem_base_vreg(op)
-            {
-                set(&mut mem_base, j, Some(base));
-                mem_mask |= 1u128 << j;
-                if matches!(*op, MOp::Str { .. } | MOp::Stp { .. }) {
-                    store_mask |= 1u128 << j;
+            if let Some(op) = func.ops.get(w_start + j) {
+                if let Some(base) = mem_base_vreg(op) {
+                    set(&mut mem_base, j, Some(base));
+                    mem_mask |= 1u128 << j;
+                    if matches!(*op, MOp::Str { .. } | MOp::Stp { .. }) {
+                        store_mask |= 1u128 << j;
+                    }
                 }
             }
         }
@@ -3045,26 +2913,25 @@ fn schedule_window(
                 if let Some(ssa) = ssa_live.as_deref() {
                     for &v in u_info.regs.vreg_uses_slice() {
                         let vi = to_idx(v);
-                        if vi < ssa.num_vregs
-                            && at(&ssa.rem_uses, vi, 0u16) == 1
-                            && let Some(&cls) = func.vreg_class.get(vi)
-                        {
-                            if cls.is_gpr() {
-                                gpr_kills = gpr_kills.saturating_add(1);
-                            } else if cls.is_fp_or_vec() {
-                                fp_kills = fp_kills.saturating_add(1);
+                        if vi < ssa.num_vregs && at(&ssa.rem_uses, vi, 0u16) == 1 {
+                            if let Some(&cls) = func.vreg_class.get(vi) {
+                                if cls.is_gpr() {
+                                    gpr_kills = gpr_kills.saturating_add(1);
+                                } else if cls.is_fp_or_vec() {
+                                    fp_kills = fp_kills.saturating_add(1);
+                                }
                             }
                         }
                     }
                     for &v in u_info.regs.vreg_defs_slice() {
                         let vi = to_idx(v);
-                        if vi < ssa.num_vregs
-                            && let Some(&cls) = func.vreg_class.get(vi)
-                        {
-                            if cls.is_gpr() {
-                                gpr_defs = gpr_defs.saturating_add(1);
-                            } else if cls.is_fp_or_vec() {
-                                fp_defs = fp_defs.saturating_add(1);
+                        if vi < ssa.num_vregs {
+                            if let Some(&cls) = func.vreg_class.get(vi) {
+                                if cls.is_gpr() {
+                                    gpr_defs = gpr_defs.saturating_add(1);
+                                } else if cls.is_fp_or_vec() {
+                                    fp_defs = fp_defs.saturating_add(1);
+                                }
                             }
                         }
                     }
@@ -3893,6 +3760,100 @@ mod tests {
             pos_cmp,
             ops.len() - 2,
             "cmp must be locked immediately before b.lt for macro-op fusion"
+        );
+    }
+
+    #[test]
+    fn live_bank_counts_follow_bitmap_across_blocks_and_duplicate_edits() {
+        let alloc = test_alloc();
+        let mut func = new_ssa(Os::MacOs);
+        let gpr = func.alloc_vreg(VRegClass::Gpr64);
+        for _ in 1..64 {
+            let _ = func.alloc_vreg(VRegClass::Gpr32);
+        }
+        let fp = func.alloc_vreg(VRegClass::Fp64);
+        let dst = func.alloc_vreg(VRegClass::Fp64);
+        let a = func.new_block(false);
+        let b = func.new_block(false);
+        func.begin_block(a);
+        func.push_inst(MOp::B { target: b }, MInstFlags::TERMINATOR);
+        func.end_block(a);
+        func.begin_block(b);
+        func.push_parallel_copy(&[(MReg::V(dst), MReg::V(fp))], MInstFlags::NONE);
+        func.push_inst(MOp::Cbz { rt: MReg::V(gpr), target: b, wide: true }, MInstFlags::TERMINATOR);
+        func.end_block(b);
+        func.rebuild_cfg(alloc);
+
+        let mut live = super::SsaLiveness::new(&func, TargetModel::APPLE_M5, alloc)
+            .expect("SSA function with allocated registers");
+        let check = |state: &super::SsaLiveness<'_>| {
+            let count = |mask: &[u64]| {
+                let mut total = 0u32;
+                for (&bits, &bank) in state.cur_live_v.iter().zip(mask) {
+                    total += (bits & bank).count_ones();
+                }
+                u16::try_from(total).unwrap_or(u16::MAX)
+            };
+            assert_eq!(state.count_live_banks(), (count(&state.gpr_mask), count(&state.fp_mask)));
+        };
+        live.init_block(to_idx(a.0));
+        assert_eq!(live.count_live_banks(), (1, 1));
+        for v in [fp, gpr, fp, gpr] {
+            live.cur_live_remove(v.0);
+            check(&live);
+        }
+        for v in [dst, dst, gpr, fp, gpr] {
+            live.cur_live_insert(v.0);
+            check(&live);
+        }
+        live.init_block(to_idx(b.0));
+        check(&live);
+        assert_eq!(live.count_live_banks(), (1, 1));
+        live.block_live_out_v.clear();
+        live.init_block(to_idx(a.0));
+        check(&live);
+        assert_eq!(live.count_live_banks(), (0, 0));
+    }
+
+    #[test]
+    fn nested_loops_mark_only_the_two_updates_feeding_latch_copies() {
+        let alloc = test_alloc();
+        let mut func = new_ssa(Os::MacOs);
+        let outer = func.new_block(true);
+        let inner = func.new_block(true);
+        let latch = func.new_block(false);
+        let exit = func.new_block(false);
+        let a = MReg::V(func.alloc_vreg(VRegClass::Gpr64));
+        let b = MReg::V(func.alloc_vreg(VRegClass::Gpr64));
+        let a_next = MReg::V(func.alloc_vreg(VRegClass::Gpr64));
+        let b_next = MReg::V(func.alloc_vreg(VRegClass::Gpr64));
+        let update = |dst: MReg, rn: MReg| MOp::AddImm {
+            dst, rn, imm12: 1, shift12: false, wide: true, sets_flags: false,
+        };
+
+        func.begin_block(outer);
+        func.push_inst(MOp::B { target: inner }, MInstFlags::TERMINATOR);
+        func.end_block(outer);
+        func.begin_block(inner);
+        func.push_inst(update(b_next, b), MInstFlags::NONE);
+        func.push_parallel_copy(&[(b, b_next)], MInstFlags::NONE);
+        func.push_inst(MOp::Cbnz { rt: b, target: inner, wide: true }, MInstFlags::TERMINATOR);
+        func.end_block(inner);
+        func.begin_block(latch);
+        func.push_inst(update(a_next, a), MInstFlags::NONE);
+        func.push_parallel_copy(&[(a, a_next)], MInstFlags::NONE);
+        func.push_inst(MOp::Cbnz { rt: a, target: outer, wide: true }, MInstFlags::TERMINATOR);
+        func.end_block(latch);
+        func.begin_block(exit);
+        func.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+        func.end_block(exit);
+        func.rebuild_cfg(alloc);
+
+        let loops = super::analyze_loop_recurrences(&func, TargetModel::APPLE_M5, alloc);
+        assert_eq!(loops.in_loop_block.as_slice(), &[true, true, true, false]);
+        assert_eq!(
+            loops.is_recurrence.as_slice(),
+            &[false, true, false, false, true, false, false, false],
         );
     }
 

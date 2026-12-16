@@ -351,6 +351,7 @@ blaze-bitflags = { path = "crates/blaze-bitflags" }
 blaze-blake3 = { path = "crates/blaze-blake3" }
 blaze-bootstrap = { path = "crates/blaze-bootstrap" }
 blaze-borrow = { path = "crates/blaze-borrow" }
+blaze-bpg2 = { path = "crates/blaze-bpg2" }
 blaze-build = { path = "crates/blaze-build", features = ["borrow"] }
 blaze-build-script = { path = "crates/blaze-build-script", features = ["runner"] }
 blaze-bytes = { path = "crates/blaze-bytes" }

@@ -258,7 +258,7 @@ pub fn optimize_mfunc<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> MOptStats {
 
     // Pass 5 (post-RA only): Apple Silicon macro-op fusion `add/sub + cbz/cbnz` -> `adds/subs + b.eq/b.ne`.
     if !func.is_ssa {
-        mopt_fuse_addsub_cbz_post_ra(func, &mut stats);
+        mopt_fuse_addsub_cbz_post_ra(func, alloc, &mut stats);
     }
 
     stats
@@ -491,10 +491,10 @@ fn find_root_vreg(remap: &mut [u32], v: VReg) -> VReg {
 /// directly to its live root (`remap[root] == u32::MAX`) in a single hop.
 fn flatten_vreg_remap(remap: &mut [u32]) {
     for i in 0..remap.len() {
-        if remap.get(i).copied().unwrap_or(u32::MAX) != u32::MAX
-            && let Some(v_u32) = u32_of(i)
-        {
-            let _ = find_root_vreg(remap, VReg(v_u32));
+        if remap.get(i).copied().unwrap_or(u32::MAX) != u32::MAX {
+            if let Some(v_u32) = u32_of(i) {
+                let _ = find_root_vreg(remap, VReg(v_u32));
+            }
         }
     }
 }
@@ -829,9 +829,7 @@ fn is_reg_dead_after(
     if !is_trackable_reg(reg) {
         return true;
     }
-    if func.is_ssa
-        && let MReg::V(v) = reg
-    {
+    if let (true, MReg::V(v)) = (func.is_ssa, reg) {
         return vreg_uses.get(to_idx(v.0)).copied().unwrap_or(1) == 0;
     }
     for k in (after_idx + 1)..block_end {
@@ -846,14 +844,8 @@ fn is_reg_dead_after(
             return true;
         }
         if matches!(op_k, MOp::Ret) {
-            if !func.is_ssa
-                && let MReg::P(PReg::Gpr(r)) = reg
-                && r < 30
-                && (func.ret_live_gprs & (1u32 << r)) == 0
-            {
-                return true;
-            }
-            return false;
+            return !func.is_ssa && matches!(reg, MReg::P(PReg::Gpr(r))
+                if r < 30 && (func.ret_live_gprs & (1u32 << r)) == 0);
         }
         if is_control_or_call(&op_k) {
             return false;
@@ -1246,9 +1238,7 @@ fn mark_narrow_move_eligibility(func: &MFunc<'_>, eligible: &mut [bool]) {
         // Every parallel-copy source disqualifies its VReg. Avoid rescanning the pairs per use.
         let exclude_all = is_protected(func, j) || matches!(op, MOp::ParallelCopy { .. });
         visit_op_vreg_uses(&op, &func.copy_pairs, |vi| {
-            if let Some(slot) = eligible.get_mut(vi)
-                && *slot
-            {
+            if let Some(slot) = eligible.get_mut(vi).filter(|slot| **slot) {
                 let vreg = MReg::V(VReg(u32_of(vi).unwrap_or(u32::MAX)));
                 if exclude_all || !op_uses_reg_only_low32(&op, &func.copy_pairs, vreg) {
                     *slot = false;
@@ -1443,6 +1433,7 @@ impl<'a> ZeroUpper32<'a> {
 fn mopt_peepholes_and_cse<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>, stats: &mut MOptStats) {
     let mut vreg_uses = compute_vreg_counts(func, alloc, VRegRole::Use);
     let mut zero_hi = ZeroUpper32::new(func, alloc);
+    let mut live_after: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
     let live_out_gprs = if !func.is_ssa {
         compute_post_ra_live_out_gprs(func, alloc)
     } else {
@@ -1528,16 +1519,14 @@ fn mopt_peepholes_and_cse<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>, stats: &mu
         //     and redundant `uxtb`/`uxth` before `strb`/`strh` elimination.
         if !func.is_ssa {
             peephole_post_ra_const_copy_prop(func, start, end, live_out_mask, stats);
-            peephole_post_ra_backward_copy_fold(func, start, end, live_out_mask, stats);
+            peephole_post_ra_backward_copy_fold(func, start, end, live_out_mask, &mut live_after, stats);
             peephole_post_ra_uxtb_str(func, start, end, live_out_mask, stats);
         }
     }
 }
 
 /// Post-RA (`!func.is_ssa`) intra-MBB dead 32-bit truncation elision: deletes an unpinned,
-/// noteless `MOp::Mov { dst: P(Gpr(r)), src: P(Gpr(r)), wide: false }` whenever scanning forward
-/// in the same block proves `r` is definitely overwritten before block exit (or dead at `Ret`)
-/// and every intervening read of `r` strictly reads only the low 32 bits.
+/// noteless `mov wR, wR` when the upper half of R is dead after the move.
 fn peephole_dead_narrow32_mov_post_ra(
     func: &mut MFunc<'_>,
     start: usize,
@@ -1547,49 +1536,43 @@ fn peephole_dead_narrow32_mov_post_ra(
     if func.is_ssa {
         return;
     }
-    for i in start..end {
-        if is_protected(func, i) {
+    // At an unknown exit every high half may escape. A full definition kills
+    // the old high half before wide reads (including RMW uses) generate it.
+    let mut hi32_live = ALL_GPRS_MASK;
+    for i in (start..end).rev() {
+        let mut op = op_at(func, i);
+        if matches!(op, MOp::Nop) {
             continue;
         }
-        let MOp::Mov { dst: MReg::P(PReg::Gpr(r)), src: MReg::P(PReg::Gpr(r2)), wide: false } =
-            op_at(func, i)
-        else {
-            continue;
-        };
-        if r != r2 || r > 30 {
+        if matches!(op, MOp::Ret) {
+            hi32_live = func.ret_live_gprs | (1u32 << 30);
             continue;
         }
-        let reg = MReg::P(PReg::Gpr(r));
-        let mut definitely_dead_or_overwritten = false;
-
-        for k in (i + 1)..end {
-            let op_k = op_at(func, k);
-            if matches!(op_k, MOp::Nop) {
+        if is_control_or_call(&op) {
+            hi32_live = ALL_GPRS_MASK;
+            continue;
+        }
+        if let MOp::Mov { dst, src, wide: false } = op {
+            let bit = gpr_bit(dst);
+            if dst == src && bit != 0 && hi32_live & bit == 0 && !is_protected(func, i) {
+                mark_deleted(func, i);
+                stats.movs_eliminated = stats.movs_eliminated.saturating_add(1);
                 continue;
             }
-            if matches!(op_k, MOp::Ret) {
-                if r < 30 && (func.ret_live_gprs & (1u32 << u32::from(r))) == 0 {
-                    definitely_dead_or_overwritten = true;
-                }
-                break;
-            }
-            if is_control_or_call(&op_k) {
-                break;
-            }
-            // Check reads BEFORE defs so `add wR, w26, wR` (32-bit read + overwrite) succeeds,
-            // while `add xR, x26, xR` (64-bit read + overwrite) is rejected.
-            if !op_uses_reg_only_low32(&op_k, &func.copy_pairs, reg) {
-                break;
-            }
-            if inst_defines_reg(func, k, reg) {
-                definitely_dead_or_overwritten = true;
-                break;
-            }
         }
-
-        if definitely_dead_or_overwritten {
-            mark_deleted(func, i);
-            stats.movs_eliminated = stats.movs_eliminated.saturating_add(1);
+        if let MOp::RawWord { defs_gpr, uses_gpr, .. } = op {
+            hi32_live = (hi32_live & !defs_gpr) | uses_gpr;
+            continue;
+        }
+        visit_op_defs(&op, &func.copy_pairs, |dst| hi32_live &= !gpr_bit(dst));
+        if matches!(op, MOp::ParallelCopy { .. }) {
+            visit_op_uses(&op, &func.copy_pairs, |src| hi32_live |= gpr_bit(src));
+        } else {
+            visit_reg_reads(&mut op, |src, role| {
+                if !role.only_low32() {
+                    hi32_live |= gpr_bit(*src);
+                }
+            });
         }
     }
 }
@@ -1837,10 +1820,8 @@ fn peephole_mov_imm_cse(
                 }
             }
 
-            if !is_protected(func, i)
-                && is_trackable_reg(dst)
-                && let Some(existing) = found_reg
-            {
+            let can_reuse = !is_protected(func, i) && is_trackable_reg(dst);
+            if let (true, Some(existing)) = (can_reuse, found_reg) {
                 if existing == dst {
                     dec_op_vreg_uses(&op, &func.copy_pairs, vreg_uses);
                     mark_deleted(func, i);
@@ -1990,14 +1971,13 @@ fn peephole_commute_sub1_csinc(
         let Some((j, (cinc_rd, cond))) = scan_peephole(
             func, i, end,
             |_, op| {
-                if let MOp::Csinc { dst, rn: a, rm: b, cond, wide: w } = op
-                    && a == rd && b == rd && w == wide
+                let MOp::Csinc { dst, rn: a, rm: b, cond, wide: w } = op else {
+                    return None;
+                };
+                (a == rd && b == rd && w == wide
                     && !matches!(cond, MCond::Al | MCond::Nv)
-                    && !is_sp_or_xzr(dst)
-                {
-                    return Some((dst, cond));
-                }
-                None
+                    && !is_sp_or_xzr(dst))
+                    .then_some((dst, cond))
             },
             |k, op| op.writes_flags() || stops_fusion(func, k, op, rd, rn),
         ) else {
@@ -2087,13 +2067,12 @@ fn peephole_sink_sub_into_cmp(
         if let Some((j, ())) = scan_peephole(
             func, i, end,
             |j, op| {
-                if vflag_use_at(func, j) == NO_VFLAG
-                    && let MOp::CmpImm { rn: src, imm12: imm, shift12: sh, wide: w } = op
-                    && src == rn && imm == imm12 && sh == shift12 && w == wide
-                {
-                    return Some(());
-                }
-                None
+                let MOp::CmpImm { rn: src, imm12: imm, shift12: sh, wide: w } = op else {
+                    return None;
+                };
+                (vflag_use_at(func, j) == NO_VFLAG
+                    && src == rn && imm == imm12 && sh == shift12 && w == wide)
+                    .then_some(())
             },
             |j, op| has_flag(func, j, MInstFlags::MAY_TRAP)
                 || stops_fusion(func, j, op, dst, rn),
@@ -2120,8 +2099,10 @@ fn scan_peephole<T>(
         if matches!(op, MOp::Nop) {
             continue;
         }
-        if !is_protected(func, j) && let Some(found) = candidate(j, op) {
-            return Some((j, found));
+        if !is_protected(func, j) {
+            if let Some(found) = candidate(j, op) {
+                return Some((j, found));
+            }
         }
         if stop(j, op) {
             break;
@@ -2147,12 +2128,10 @@ fn find_zero_cmp(
     let (j, ()) = scan_peephole(
         func, i, end,
         |_, op| {
-            if let MOp::CmpImm { rn, imm12: 0, shift12: false, wide: w } = op
-                && rn == reg && w == wide
-            {
-                return Some(());
-            }
-            None
+            let MOp::CmpImm { rn, imm12: 0, shift12: false, wide: w } = op else {
+                return None;
+            };
+            (rn == reg && w == wide).then_some(())
         },
         |k, op| {
             op.reads_flags() || op.writes_flags()
@@ -2244,7 +2223,7 @@ fn last_fusion_use(
     uses: u32,
     vreg_uses: &[u32],
 ) -> bool {
-    if func.is_ssa && let MReg::V(v) = tmp {
+    if let (true, MReg::V(v)) = (func.is_ssa, tmp) {
         return vreg_uses.get(to_idx(v.0)).copied() == Some(uses);
     }
     is_reg_dead_after(func, end, j, tmp, vreg_uses)
@@ -2308,12 +2287,10 @@ fn peephole_fuse_lsr_ubfx(
         let Some((j, (rd2, lsb, last))) = scan_peephole(
             func, i, end,
             |_, op| {
-                if let MOp::Ubfm { dst, rn: src, immr, imms: hi, wide: w } = op
-                    && src == rd && w == wide && hi >= immr
-                {
-                    return Some((dst, immr, hi));
-                }
-                None
+                let MOp::Ubfm { dst, rn: src, immr, imms: hi, wide: w } = op else {
+                    return None;
+                };
+                (src == rd && w == wide && hi >= immr).then_some((dst, immr, hi))
             },
             |j, op| stops_fusion(func, j, op, rd, rn),
         ) else {
@@ -2388,15 +2365,17 @@ impl AluInput {
         let Self::Shift { shift, wide: input_wide, can_widen } = self else {
             return None;
         };
-        if let MOp::LogicalReg { dst, rn, rm, shift: None, invert_rm, kind, wide } = op
-            && (wide == input_wide || (wide && can_widen))
-        {
-            let other = other_operand(tmp, rn, rm, !invert_rm)?;
-            let fused = MOp::LogicalReg { dst, rn: other, rm: src, shift, invert_rm, kind, wide };
-            return Some((dst, fused));
+        if let MOp::LogicalReg { dst, rn, rm, shift: None, invert_rm, kind, wide } = op {
+            if wide == input_wide || (wide && can_widen) {
+                let other = other_operand(tmp, rn, rm, !invert_rm)?;
+                let fused = MOp::LogicalReg { dst, rn: other, rm: src, shift, invert_rm, kind, wide };
+                return Some((dst, fused));
+            }
         }
-        if let MOp::Mvn { dst, rm, shift: None, wide } = op && wide == input_wide && rm == tmp {
-            return Some((dst, MOp::Mvn { dst, rm: src, shift, wide }));
+        if let MOp::Mvn { dst, rm, shift: None, wide } = op {
+            if wide == input_wide && rm == tmp {
+                return Some((dst, MOp::Mvn { dst, rm: src, shift, wide }));
+            }
         }
         None
     }
@@ -2421,9 +2400,10 @@ fn fuse_alu_input(
         func, i, end,
         |_, op| input.fold(op, tmp, src),
         |j, op| stops_fusion(func, j, op, tmp, src),
-    ) && (dst == tmp || fusion_tmp_dead(func, end, j, tmp, live_out_mask, vreg_uses))
-    {
-        apply_fusion(func, i, j, fused, vreg_uses, stats);
+    ) {
+        if dst == tmp || fusion_tmp_dead(func, end, j, tmp, live_out_mask, vreg_uses) {
+            apply_fusion(func, i, j, fused, vreg_uses, stats);
+        }
     }
 }
 
@@ -2625,7 +2605,7 @@ fn has_indirect_or_unwind_cfg(func: &MFunc<'_>) -> bool {
 
 #[inline]
 fn gpr_bit(reg: MReg) -> u32 {
-    if let MReg::P(PReg::Gpr(r)) = reg && r <= 30 {
+    if let MReg::P(PReg::Gpr(r @ 0..=30)) = reg {
         return 1u32 << r;
     }
     0
@@ -2789,6 +2769,39 @@ fn is_gpr_dead_after_with_liveout(
     live_out
 }
 
+/// Transfer for local copy elimination. Unlike CFG liveness, only the union
+/// of successor masks is available, so each conditional edge adds that union.
+fn step_gpr_liveness_backward(
+    func: &MFunc<'_>,
+    idx: usize,
+    mut live: u32,
+    live_out_bits: u32,
+) -> u32 {
+    let op = op_at(func, idx);
+    if matches!(op, MOp::Nop) {
+        return live;
+    }
+    if matches!(op, MOp::Ret) {
+        return func.ret_live_gprs | (1u32 << 30);
+    }
+    if matches!(op, MOp::B { .. }) {
+        return live_out_bits;
+    }
+    if op.is_conditional_branch() {
+        live |= live_out_bits;
+    } else if matches!(
+        op,
+        MOp::Bl | MOp::BExt | MOp::Blr { .. } | MOp::Br { .. } | MOp::Brk { .. }
+            | MOp::Udf | MOp::ParallelCopy { .. } | MOp::RawWord { .. }
+    ) {
+        return ALL_GPRS_MASK;
+    } else {
+        visit_op_defs(&op, &func.copy_pairs, |dst| live &= !gpr_bit(dst));
+    }
+    visit_op_uses(&op, &func.copy_pairs, |src| live |= gpr_bit(src));
+    live
+}
+
 /// Pass 1j: Fuses `CmpImm { rn, imm12: 0, shift12: false, wide }` + sole consumer
 /// `BCond { cond: Eq | Ls | Ne | Hi, target }` into `Cbz` / `Cbnz`, eliminating the `cmp`
 /// instruction, freeing `NZCV`, and unlocking Pass 5 `add/sub + cbz` macro-op fusion.
@@ -2828,7 +2841,7 @@ fn peephole_fuse_cmp_zero_branch(
                 continue;
             }
             if vflag_use_at(func, j) == vf {
-                if !is_protected(func, j) && let MOp::BCond { cond, target } = op_j {
+                if let (false, MOp::BCond { cond, target }) = (is_protected(func, j), op_j) {
                     if matches!(cond, MCond::Eq | MCond::Ls) {
                         found = Some((j, MOp::Cbz { rt: rn, target, wide }));
                     } else if matches!(cond, MCond::Ne | MCond::Hi) {
@@ -2905,27 +2918,28 @@ fn peephole_fold_const_csel(
             if matches!(op_j, MOp::Nop) {
                 continue;
             }
-            if !is_protected(func, j)
-                && let MOp::Csel { dst, rn, rm, cond, wide } = op_j
-                && !matches!(cond, MCond::Al | MCond::Nv)
-                && ((rn == k) ^ (rm == k))
-            {
-                let replacement = if imm == 0 {
-                    if rn == k {
-                        MOp::Csel { dst, rn: MReg::XZR, rm, cond, wide }
+            if let MOp::Csel { dst, rn, rm, cond, wide } = op_j {
+                if !is_protected(func, j)
+                    && !matches!(cond, MCond::Al | MCond::Nv)
+                    && ((rn == k) ^ (rm == k))
+                {
+                    let replacement = if imm == 0 {
+                        if rn == k {
+                            MOp::Csel { dst, rn: MReg::XZR, rm, cond, wide }
+                        } else {
+                            MOp::Csel { dst, rn, rm: MReg::XZR, cond, wide }
+                        }
+                    } else if rn == k {
+                        MOp::Csinc { dst, rn: rm, rm: MReg::XZR, cond: cond.invert(), wide }
                     } else {
-                        MOp::Csel { dst, rn, rm: MReg::XZR, cond, wide }
-                    }
-                } else if rn == k {
-                    MOp::Csinc { dst, rn: rm, rm: MReg::XZR, cond: cond.invert(), wide }
-                } else {
-                    MOp::Csinc { dst, rn, rm: MReg::XZR, cond, wide }
-                };
-                dec_op_vreg_uses(&op_j, &func.copy_pairs, vreg_uses);
-                set(&mut func.ops, j, replacement);
-                inc_op_vreg_uses(&replacement, &func.copy_pairs, vreg_uses);
-                stats.peepholes = stats.peepholes.saturating_add(1);
-                rewrote_any = true;
+                        MOp::Csinc { dst, rn, rm: MReg::XZR, cond, wide }
+                    };
+                    dec_op_vreg_uses(&op_j, &func.copy_pairs, vreg_uses);
+                    set(&mut func.ops, j, replacement);
+                    inc_op_vreg_uses(&replacement, &func.copy_pairs, vreg_uses);
+                    stats.peepholes = stats.peepholes.saturating_add(1);
+                    rewrote_any = true;
+                }
             }
             if inst_defines_reg(func, j, k) || fusion_barrier(func, j, op_j) {
                 break;
@@ -2987,37 +3001,37 @@ fn peephole_post_ra_const_copy_prop(
             entry.record(&mut table, &mut next_evict, track);
             continue;
         }
-        if !is_protected(func, i)
-            && let MOp::Mov { dst, src, wide: true } = op
-            && dst != src
-            && gpr_bit(dst) != 0
-            && gpr_bit(src) != 0
-            && let Some(entry) = known_imm(&table, src)
-        {
-            let new_op = MOp::MovImm { dst, imm: entry.imm, wide: entry.wide };
-            set(&mut func.ops, i, new_op);
-            set(&mut func.flags, i, MInstFlags::NONE);
-            stats.peepholes = stats.peepholes.saturating_add(1);
-            rewrote_any = true;
-            ImmCseSlot::new(dst, entry.imm, entry.wide).record(&mut table, &mut next_evict, true);
-            continue;
+        if let MOp::Mov { dst, src, wide: true } = op {
+            if dst != src && gpr_bit(dst) != 0 && gpr_bit(src) != 0 && !is_protected(func, i) {
+                if let Some(entry) = known_imm(&table, src) {
+                    let new_op = MOp::MovImm { dst, imm: entry.imm, wide: entry.wide };
+                    set(&mut func.ops, i, new_op);
+                    set(&mut func.flags, i, MInstFlags::NONE);
+                    stats.peepholes = stats.peepholes.saturating_add(1);
+                    rewrote_any = true;
+                    ImmCseSlot::new(dst, entry.imm, entry.wide)
+                        .record(&mut table, &mut next_evict, true);
+                    continue;
+                }
+            }
         }
         let clear_all = is_call_or_mem_barrier(func, i) || is_control_or_call(&op);
         ImmCseSlot::clobber(&mut table, func, i, clear_all);
     }
 
     if rewrote_any {
+        let live_out_bits = live_out_mask.unwrap_or(ALL_GPRS_MASK);
+        let mut live = live_out_bits;
         for i in (start..end).rev() {
-            let (MOp::MovImm { dst, .. } | MOp::Mov { dst, .. }) = op_at(func, i) else {
-                continue;
-            };
-            if !is_protected(func, i)
-                && gpr_bit(dst) != 0
-                && is_gpr_dead_after_with_liveout(func, end, i, dst, live_out_mask)
-            {
-                mark_deleted(func, i);
-                stats.movs_eliminated = stats.movs_eliminated.saturating_add(1);
+            if let MOp::MovImm { dst, .. } | MOp::Mov { dst, .. } = op_at(func, i) {
+                let bit = gpr_bit(dst);
+                if bit != 0 && live & bit == 0 && !is_protected(func, i) {
+                    mark_deleted(func, i);
+                    stats.movs_eliminated = stats.movs_eliminated.saturating_add(1);
+                    continue;
+                }
             }
+            live = step_gpr_liveness_backward(func, i, live, live_out_bits);
         }
     }
 }
@@ -3030,11 +3044,12 @@ fn rewrite_pure_single_gpr_dst(mut op: MOp, new_dst: MReg) -> Option<(MReg, MOp)
     if gpr_bit(new_dst) == 0 {
         return None;
     }
-    if let MOp::Ldr { size, addr, .. } = op
-        && (size.is_fp_or_vec()
-            || !matches!(addr, AddrMode::BaseOff { .. } | AddrMode::ScaledIdx { .. } | AddrMode::UxtwIdx { .. }))
-    {
-        return None;
+    if let MOp::Ldr { size, addr, .. } = op {
+        if size.is_fp_or_vec()
+            || !matches!(addr, AddrMode::BaseOff { .. } | AddrMode::ScaledIdx { .. } | AddrMode::UxtwIdx { .. })
+        {
+            return None;
+        }
     }
     let (
         MOp::MovImm { dst, .. }
@@ -3075,55 +3090,68 @@ fn peephole_post_ra_backward_copy_fold(
     start: usize,
     end: usize,
     live_out_mask: Option<u32>,
+    live_after: &mut Vec<u32, Alloc<'_>>,
     stats: &mut MOptStats,
 ) {
+    let live_out_bits: u32 = live_out_mask.unwrap_or(ALL_GPRS_MASK);
+    let mut live: u32 = live_out_bits;
+    live_after.resize(end.saturating_sub(start), ALL_GPRS_MASK);
+    for i in (start..end).rev() {
+        set(live_after, i - start, live);
+        live = step_gpr_liveness_backward(func, i, live, live_out_bits);
+    }
+    // A fold changes only the producer and copy at or before j. Later suffixes
+    // stay intact, and the next copy can see the newly renamed producer.
     for j in start..end {
-        if is_protected(func, j) {
-            continue;
-        }
-        let MOp::Mov { dst: r_b, src: r_a, wide: true } = op_at(func, j) else {
-            continue;
-        };
-        if r_a == r_b || gpr_bit(r_a) == 0 || gpr_bit(r_b) == 0 {
-            continue;
-        }
-        if !is_gpr_dead_after_with_liveout(func, end, j, r_a, live_out_mask) {
-            continue;
-        }
-
-        let scan_start = j.saturating_sub(PEEPHOLE_WINDOW).max(start);
-        let mut i = j;
-        while i > scan_start {
-            i -= 1;
-            let op_i = op_at(func, i);
-            if matches!(op_i, MOp::Nop) {
-                continue;
-            }
-            if inst_defines_reg(func, i, r_a) {
-                // Preserve in-place `AddImm`/`SubImm { dst == rn }` before Pass 3 so post-index
-                // load/store writeback (`[base], #imm`) is never broken by retargeting `dst`.
-                let is_inplace_ptr_step = matches!(
-                    op_i,
-                    MOp::AddImm { dst, rn, .. } | MOp::SubImm { dst, rn, .. } if dst == rn
-                );
-                if !is_protected(func, i)
-                    && !is_inplace_ptr_step
-                    && let Some((old_dst, rewritten)) = rewrite_pure_single_gpr_dst(op_i, r_b)
-                    && old_dst == r_a
-                {
-                    set(&mut func.ops, i, rewritten);
-                    mark_deleted(func, j);
-                    stats.movs_eliminated = stats.movs_eliminated.saturating_add(1);
-                }
-                break;
-            }
-            if fusion_barrier(func, i, op_i)
-                || has_flag(func, i, MInstFlags::MAY_TRAP)
-                || inst_uses_reg(func, i, r_a)
-                || inst_touches_reg(func, i, r_b)
+        if let MOp::Mov { dst, src, wide: true } = op_at(func, j) {
+            if dst != src && gpr_bit(src) != 0 && gpr_bit(dst) != 0
+                && at(live_after, j - start, ALL_GPRS_MASK) & gpr_bit(src) == 0
+                && !is_protected(func, j)
             {
+                fold_dead_source_copy(func, start, j, src, dst, stats);
+            }
+        }
+    }
+}
+
+fn fold_dead_source_copy(
+    func: &mut MFunc<'_>,
+    start: usize,
+    j: usize,
+    r_a: MReg,
+    r_b: MReg,
+    stats: &mut MOptStats,
+) {
+    let scan_start = j.saturating_sub(PEEPHOLE_WINDOW).max(start);
+    for i in (scan_start..j).rev() {
+        let op_i = op_at(func, i);
+        if matches!(op_i, MOp::Nop) {
+            continue;
+        }
+        if inst_defines_reg(func, i, r_a) {
+            // Keep in-place pointer steps available for post-index writeback.
+            if is_protected(func, i) || matches!(
+                op_i,
+                MOp::AddImm { dst, rn, .. } | MOp::SubImm { dst, rn, .. } if dst == rn
+            ) {
                 break;
             }
+            let Some((old_dst, rewritten)) = rewrite_pure_single_gpr_dst(op_i, r_b) else {
+                break;
+            };
+            if old_dst == r_a {
+                set(&mut func.ops, i, rewritten);
+                mark_deleted(func, j);
+                stats.movs_eliminated = stats.movs_eliminated.saturating_add(1);
+            }
+            break;
+        }
+        if fusion_barrier(func, i, op_i)
+            || has_flag(func, i, MInstFlags::MAY_TRAP)
+            || inst_uses_reg(func, i, r_a)
+            || inst_touches_reg(func, i, r_b)
+        {
+            break;
         }
     }
 }
@@ -3161,8 +3189,10 @@ fn peephole_post_ra_uxtb_str(
                 continue;
             }
             if inst_uses_reg(func, j, r) {
+                let MOp::Str { src, addr, size } = op_j else {
+                    break;
+                };
                 if !is_protected(func, j)
-                    && let MOp::Str { src, addr, size } = op_j
                     && src == r
                     && size == req_size
                     && !addr_uses_reg(addr, r)
@@ -3227,10 +3257,9 @@ fn mopt_cross_block_mov_imm_post_ra<'a>(
         let my_pos = at(&ord_pos, b, u32::MAX);
         let mut table = EMPTY_TABLE;
         let preds = func.block_preds(blk);
-        if bi > 0
-            && let Some((&first, rest)) = preds.split_first()
-            && preds.iter().all(|&p| at(&ord_pos, to_idx(p.0), u32::MAX) < my_pos)
-        {
+        if let Some((&first, rest)) = preds.split_first().filter(|_| {
+            bi > 0 && preds.iter().all(|&p| at(&ord_pos, to_idx(p.0), u32::MAX) < my_pos)
+        }) {
             // Compact in the first predecessor's slot order to preserve eviction choices.
             let mut out_k = 0;
             for cand in at(&exit_tables, to_idx(first.0), EMPTY_TABLE) {
@@ -3691,7 +3720,7 @@ fn mopt_fuse_post_index(func: &mut MFunc<'_>, stats: &mut MOptStats) {
                 if matches!(op_j, MOp::Nop) {
                     continue;
                 }
-                if !is_protected(func, j) && let Some(step) = post_index_step(op_j, base) {
+                if let Some(step) = post_index_step(op_j, base).filter(|_| !is_protected(func, j)) {
                     let legal_step = if is_pair {
                         legal_pair_offset(step, size)
                     } else if (-256..=255).contains(&step) {
@@ -3801,9 +3830,10 @@ fn redirect_branches(
         };
         let (start, end) = block_range(func, blk);
         for i in start..end {
-            if !is_protected(func, i)
-                && let Some(target) = op_at(func, i).branch_target()
-            {
+            if is_protected(func, i) {
+                continue;
+            }
+            if let Some(target) = op_at(func, i).branch_target() {
                 let dest = resolve(func, target);
                 if dest != target {
                     if let Some(op) = func.ops.get_mut(i) {
@@ -3966,9 +3996,10 @@ fn mopt_branch_fold_fallthrough(
         let op_last = op_at(func, last);
 
         // Case 1: Trailing `B { target: uncond_target }`.
-        if !is_protected(func, last)
-            && let MOp::B { target: uncond_target } = op_last
-        {
+        if is_protected(func, last) {
+            continue;
+        }
+        if let MOp::B { target: uncond_target } = op_last {
             let conditional = prev_idx.and_then(|idx| {
                 let op = op_at(func, idx);
                 if !is_protected(func, idx) && op.is_conditional_branch() {
@@ -3984,11 +4015,11 @@ fn mopt_branch_fold_fallthrough(
                 changed = true;
 
                 // If the preceding conditional branch ALSO reaches fallthrough, delete it too.
-                if let Some((prev, prev_target)) = conditional
-                    && fallthrough_reaches(func, next_in_order, next_blk, prev_target, blk)
-                {
-                    mark_deleted(func, prev);
-                    stats.branches_folded = stats.branches_folded.saturating_add(1);
+                if let Some((prev, prev_target)) = conditional {
+                    if fallthrough_reaches(func, next_in_order, next_blk, prev_target, blk) {
+                        mark_deleted(func, prev);
+                        stats.branches_folded = stats.branches_folded.saturating_add(1);
+                    }
                 }
                 continue;
             }
@@ -4040,10 +4071,10 @@ fn mopt_branch_fold_fallthrough(
         }
 
         // Case 2: Trailing conditional branch reaching fallthrough (both paths reach the same block).
-        if !is_protected(func, last)
-            && op_last.is_conditional_branch()
-            && let Some(cond_target) = op_last.branch_target()
-            && fallthrough_reaches(func, next_in_order, next_blk, cond_target, blk)
+        if op_last.is_conditional_branch()
+            && op_last.branch_target().is_some_and(|target| {
+                fallthrough_reaches(func, next_in_order, next_blk, target, blk)
+            })
         {
             mark_deleted(func, last);
             stats.branches_folded = stats.branches_folded.saturating_add(1);
@@ -4243,10 +4274,10 @@ fn mopt_branch_tail_merge_post_ra<'a>(
     // Never redirect or delete a block targeted by a protected (`PINNED`/noted) branch.
     let mut has_protected_ref = vec_filled(num_blocks, false, alloc);
     for i in 0..func.ops.len() {
-        if is_protected(func, i)
-            && let Some(target) = op_at(func, i).branch_target()
-        {
-            set(&mut has_protected_ref, to_idx(target.0), true);
+        if is_protected(func, i) {
+            if let Some(target) = op_at(func, i).branch_target() {
+                set(&mut has_protected_ref, to_idx(target.0), true);
+            }
         }
     }
 
@@ -4647,8 +4678,8 @@ fn mopt_branch_relocate_hot_loop_header_post_ra(
             } else if h_pos >= 2
                 && prev_h != blk_body
                 && prev_h != entry_blk
-                && let Some(&prev_prev_h) = func.block_order.get(h_pos - 2)
-                && block_ends_with_uncond_term(func, prev_prev_h)
+                && func.block_order.get(h_pos - 2)
+                    .is_some_and(|&prev_prev_h| block_ends_with_uncond_term(func, prev_prev_h))
                 && is_short_pure_fallthrough_block(func, prev_h)
                 && !block_has_protected_inst(func, prev_h)
             {
@@ -4739,8 +4770,8 @@ fn mopt_branch_hoist_copy_trampoline_post_ra(
             } else {
                 let mut past_ret = false;
                 for mid_pos in (t_pos + 1)..s_pos {
-                    if let Some(&mid_blk) = func.block_order.get(mid_pos)
-                        && block_ends_with_ret(func, mid_blk)
+                    if func.block_order.get(mid_pos)
+                        .is_some_and(|&mid_blk| block_ends_with_ret(func, mid_blk))
                     {
                         past_ret = true;
                         break;
@@ -5093,28 +5124,23 @@ fn mopt_branch_opt<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>, stats: &mut MOptS
 /// `SubImm`/`AddImm`/`SubReg`/`AddReg` (`sets_flags: false`, GPR `dst`, non-`SP` `rn`) +
 /// `Cbz`/`Cbnz` (same register & width) into `sets_flags: true` + `BCond(Eq/Ne)` with a fresh
 /// virtual flag whenever `NZCV` is dead across the pair.
-fn mopt_fuse_addsub_cbz_post_ra(func: &mut MFunc<'_>, stats: &mut MOptStats) {
+fn mopt_fuse_addsub_cbz_post_ra(
+    func: &mut MFunc<'_>,
+    alloc: Alloc<'_>,
+    stats: &mut MOptStats,
+) {
     if func.is_ssa {
         return;
     }
 
-    let mut max_vflag: Option<u32> = None;
+    let mut next_vflag: u32 = 0;
     for &vf in func.vflag_def.iter().chain(func.vflag_use.iter()) {
         if vf != NO_VFLAG {
-            max_vflag = Some(match max_vflag {
-                Some(cur) if cur >= vf => cur,
-                _ => vf,
-            });
+            next_vflag = next_vflag.max(vf.saturating_add(1));
         }
     }
-    let mut next_vflag: u32 = match max_vflag {
-        Some(m) => match m.checked_add(1) {
-            Some(v) if v != NO_VFLAG => v,
-            _ => return,
-        },
-        None => 0,
-    };
 
+    let mut suffix: Vec<(bool, bool), Alloc<'_>> = Vec::new_in(alloc);
     let n_order = func.block_order.len();
     for bi in 0..n_order {
         let Some(&blk) = func.block_order.get(bi) else {
@@ -5125,8 +5151,48 @@ fn mopt_fuse_addsub_cbz_post_ra(func: &mut MFunc<'_>, stats: &mut MOptStats) {
             continue;
         }
 
-        for i in start..(end - 1) {
-            let next = i + 1;
+        // For each instruction, capture flag reads and returns up to the
+        // next write. Earlier fusions cannot change a later suffix.
+        suffix.clear();
+        let mut flag_live = false;
+        let mut reaches_ret = false;
+        for k in (start..end).rev() {
+            suffix.push((flag_live, reaches_ret));
+            let op = op_at(func, k);
+            if matches!(op, MOp::Nop) {
+                continue;
+            }
+            if op.writes_flags() {
+                flag_live = false;
+                reaches_ret = false;
+            }
+            flag_live |= vflag_use_at(func, k) != NO_VFLAG || op.reads_flags();
+            reaches_ret |= matches!(op, MOp::Ret);
+        }
+
+        let mut previous: Option<usize> = None;
+        let mut unconsumed_flag = false;
+        for next in start..end {
+            let branch = op_at(func, next);
+            if matches!(branch, MOp::Nop) {
+                if is_protected(func, next) {
+                    previous = None;
+                }
+                continue;
+            }
+            if branch.reads_flags() {
+                unconsumed_flag = false;
+            }
+            if branch.writes_flags() {
+                unconsumed_flag = true;
+            }
+            let Some(i) = previous.replace(next) else {
+                continue;
+            };
+            let (flag_live_after, saw_ret_after) = at(&suffix, end - 1 - next, (true, true));
+            if flag_live_after || (saw_ret_after && unconsumed_flag) {
+                continue;
+            }
             let Some((flag_op, dst, rn, wide)) = addsub_setting_flags(func, i) else {
                 continue;
             };
@@ -5139,7 +5205,6 @@ fn mopt_fuse_addsub_cbz_post_ra(func: &mut MFunc<'_>, stats: &mut MOptStats) {
                 continue;
             }
 
-            let branch = op_at(func, next);
             let (cond, target, rt, branch_wide) = if let MOp::Cbz { rt, target, wide: w } = branch {
                 (MCond::Eq, target, rt, w)
             } else if let MOp::Cbnz { rt, target, wide: w } = branch {
@@ -5151,57 +5216,13 @@ fn mopt_fuse_addsub_cbz_post_ra(func: &mut MFunc<'_>, stats: &mut MOptStats) {
                 continue;
             }
 
-            // Verify NZCV is dead after `next`: no subsequent instruction in the block may read
-            // flags (either via `vflag_use` or architectural `reads_flags()`), and if a `Ret`
-            // follows without an intervening flag write, ensure no prior flag write is unconsumed.
-            let mut flag_live_after = false;
-            let mut saw_ret_after = false;
-            for k in (next + 1)..end {
-                let op_k = op_at(func, k);
-                if matches!(op_k, MOp::Nop) {
-                    continue;
-                }
-                if vflag_use_at(func, k) != NO_VFLAG || op_k.reads_flags() {
-                    flag_live_after = true;
-                    break;
-                }
-                if matches!(op_k, MOp::Ret) {
-                    saw_ret_after = true;
-                }
-                if op_k.writes_flags() {
-                    break;
-                }
-            }
-            if flag_live_after {
-                continue;
-            }
-            if saw_ret_after {
-                let mut unconsumed_flag_before = false;
-                for k in start..i {
-                    let op_k = op_at(func, k);
-                    if matches!(op_k, MOp::Nop) {
-                        continue;
-                    }
-                    if op_k.reads_flags() {
-                        unconsumed_flag_before = false;
-                    }
-                    if op_k.writes_flags() {
-                        unconsumed_flag_before = true;
-                    }
-                }
-                if unconsumed_flag_before {
-                    continue;
-                }
-            }
-
             if next_vflag == NO_VFLAG {
                 return;
             }
             let vf = next_vflag;
-            next_vflag = match next_vflag.checked_add(1) {
-                Some(v) => v,
-                None => NO_VFLAG,
-            };
+            next_vflag = next_vflag.saturating_add(1);
+            // The new BCond consumes the new flag immediately.
+            unconsumed_flag = false;
 
             set(&mut func.ops, i, flag_op);
             set(&mut func.vflag_def, i, vf);
@@ -7370,9 +7391,12 @@ mod tests {
         let entry_end = entry_range.end;
         let hoisted_hash_reg = ssa.ops[entry_start..entry_end]
             .iter()
-            .find_map(|op| match *op {
-                MOp::MovImm { dst, imm: HASH_K, wide: true } => Some(dst),
-                _ => None,
+            .find_map(|op| {
+                if let MOp::MovImm { dst, imm: HASH_K, wide: true } = *op {
+                    Some(dst)
+                } else {
+                    None
+                }
             })
             .expect("HASH_K must be defined in entry_blk");
         assert!(
@@ -8739,6 +8763,123 @@ mod tests {
             assert_eq!(f_neg(a), u64::MAX);
         }
         let _ = (pos_enc, neg_enc);
+    }
+
+    #[test]
+    fn post_ra_copy_sweeps_respect_edges_calls_and_return_masks() {
+        let src = MReg::p(PReg::X2);
+        let dst = MReg::p(PReg::X0);
+        for propagate in [false, true] {
+            for (out, ret, call, conditional, returns, dead) in [
+                (Some(1), 0, false, false, false, true),
+                (Some(5), 0, false, false, false, false),
+                (None, 0, false, false, false, false),
+                (Some(5), 1, false, true, true, false),
+                (Some(1), 1, false, true, true, true),
+                (Some(0), 1, true, false, true, false),
+                (Some(0), 5, false, false, true, false),
+                (None, 1, false, false, true, true),
+            ] {
+                let mut f = new_post_ra();
+                f.ret_live_gprs = ret;
+                let block = f.new_block(false);
+                f.begin_block(block);
+                f.push_inst(MOp::MovImm { dst: src, imm: 7, wide: true }, MInstFlags::NONE);
+                f.push_inst(MOp::Mov { dst, src, wide: true }, MInstFlags::NONE);
+                if conditional {
+                    f.push_inst(MOp::Cbz { rt: dst, target: block, wide: true }, MInstFlags::TERMINATOR);
+                }
+                if call {
+                    f.push_inst(MOp::Bl, MInstFlags::CALL);
+                }
+                if returns {
+                    f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+                }
+                f.end_block(block);
+                let end = f.ops.len();
+                let mut stats = MOptStats::default();
+                if propagate {
+                    super::peephole_post_ra_const_copy_prop(&mut f, 0, end, out, &mut stats);
+                    assert_eq!(matches!(f.ops[0], MOp::Nop), dead);
+                    assert!(matches!(f.ops[1], MOp::MovImm { dst: d, imm: 7, .. } if d == dst));
+                } else {
+                    super::peephole_post_ra_backward_copy_fold(
+                        &mut f, 0, end, out, &mut blaze_own::Vec::new_in(test_alloc()), &mut stats,
+                    );
+                    assert_eq!(matches!(f.ops[1], MOp::Nop), dead);
+                    let expected = if dead { dst } else { src };
+                    assert!(matches!(f.ops[0], MOp::MovImm { dst: d, .. } if d == expected));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn post_ra_chained_copies_rename_the_original_producer_twice() {
+        let mut f: MFunc<'static> = new_post_ra();
+        f.ret_live_gprs = 5;
+        let block: super::MBlock = f.new_block(false);
+        f.begin_block(block);
+        let x0: MReg = MReg::p(PReg::X0);
+        let x2: MReg = MReg::p(PReg::X2);
+        let x3: MReg = MReg::p(PReg::X3);
+        let add: fn(MReg) -> MOp = |dst: MReg| MOp::AddImm {
+            dst, rn: MReg::p(PReg::X4), imm12: 1, shift12: false, wide: true, sets_flags: false,
+        };
+        let sub: MOp = MOp::SubImm {
+            dst: x2, rn: MReg::p(PReg::X5), imm12: 1, shift12: false, wide: true, sets_flags: false,
+        };
+        f.push_inst(add(x2), MInstFlags::NONE);
+        f.push_inst(MOp::Mov { dst: x3, src: x2, wide: true }, MInstFlags::NONE);
+        f.push_inst(sub, MInstFlags::NONE);
+        f.push_inst(MOp::Mov { dst: x0, src: x3, wide: true }, MInstFlags::NONE);
+        f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+        f.end_block(block);
+        let end: usize = f.ops.len();
+        let mut stats: MOptStats = MOptStats::default();
+        super::peephole_post_ra_backward_copy_fold(
+            &mut f, 0, end, None, &mut blaze_own::Vec::new_in(test_alloc()), &mut stats,
+        );
+        assert_eq!(stats.movs_eliminated, 2);
+        assert_eq!(f.ops.as_slice(), &[add(x0), MOp::Nop, sub, MOp::Nop, MOp::Ret]);
+    }
+
+    #[test]
+    fn post_ra_cbz_skips_nops_but_respects_flag_reads_and_pending_writes() {
+        let r = MReg::p(PReg::X0);
+        for (prior_write, later_read, pinned) in [
+            (false, false, false), (true, false, false), (false, true, false), (false, false, true),
+        ] {
+            let mut f = new_post_ra();
+            let block = f.new_block(false);
+            f.begin_block(block);
+            if prior_write {
+                f.push_inst(
+                    MOp::CmpImm { rn: r, imm12: 0, shift12: false, wide: true },
+                    MInstFlags::NONE,
+                );
+            }
+            let i = f.ops.len();
+            f.push_inst(
+                MOp::SubImm {
+                    dst: r, rn: r, imm12: 1, shift12: false, wide: true, sets_flags: false,
+                },
+                MInstFlags::NONE,
+            );
+            f.push_inst(MOp::Nop, if pinned { MInstFlags::PINNED } else { MInstFlags::NONE });
+            f.push_inst(MOp::Cbz { rt: r, target: block, wide: true }, MInstFlags::TERMINATOR);
+            if later_read {
+                f.push_inst(MOp::BCond { cond: MCond::Ne, target: block }, MInstFlags::TERMINATOR);
+            }
+            f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+            f.end_block(block);
+            super::mopt_fuse_addsub_cbz_post_ra(&mut f, test_alloc(), &mut MOptStats::default());
+            let fused: bool = !prior_write && !later_read && !pinned;
+            assert_eq!(matches!(f.ops[i], MOp::SubImm { sets_flags: true, .. }), fused);
+            assert_eq!(matches!(f.ops[i + 2], MOp::BCond { cond: MCond::Eq, .. }), fused);
+            assert_eq!(f.vflag_def[i], f.vflag_use[i + 2]);
+            assert_eq!(f.vflag_def[i] != NO_VFLAG, fused);
+        }
     }
 
     #[test]

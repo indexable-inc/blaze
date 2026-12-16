@@ -4,6 +4,7 @@ use blaze_lir::cfg::CfgAnalysis;
 use blaze_own::{Alloc, Vec};
 use blaze_tier::CallClobbers;
 
+use crate::scalar::{at, set_at};
 use super::mfunc::{
     MBlock, MCond, MFunc, MInstFlags, MNoteKind, MOp, MReg, NO_NOTE, NO_VFLAG, PReg,
     a64_abi,
@@ -26,7 +27,7 @@ fn preg_mask(reg: PReg) -> u64 {
         PReg::Gpr(n @ 0..=30) => 1 << n,
         PReg::Sp => 1 << 31,
         PReg::V(n @ 0..=31) => 1 << (32 + n),
-        _ => 0,
+        PReg::Gpr(31..) | PReg::V(32..) | PReg::Xzr | PReg::Nzcv => 0,
     }
 }
 
@@ -72,9 +73,12 @@ fn live_in<'a>(func: &MFunc<'_>, alloc: Alloc<'a>) -> Vec<(u64, u64), Alloc<'a>>
     let n_blocks = func.block_insts.len();
     let mut gen_kill = Vec::with_capacity_in(n_blocks, alloc);
     let mut live = Vec::with_capacity_in(n_blocks, alloc);
+    let mut worklist: Vec<MBlock, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
+    let mut in_queue: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
     for _ in 0..n_blocks {
         gen_kill.push((0, 0));
         live.push((0, 0));
+        in_queue.push(false);
     }
     for &block in &func.block_order {
         let mut incoming = 0;
@@ -82,40 +86,47 @@ fn live_in<'a>(func: &MFunc<'_>, alloc: Alloc<'a>) -> Vec<(u64, u64), Alloc<'a>>
         for i in func.block_inst_range(block).rev() {
             let Some(op) = func.ops.get(i) else { continue };
             let (mut uses, mut defs) = explicit_phys_masks(op, &func.copy_pairs);
-            match op {
-                MOp::Ret => uses |= CALLEE_SAVED | u64::from(func.ret_live_gprs) | (0xffu64 << 32),
-                MOp::Bl | MOp::Blr { .. } => {
-                    uses |= CALL_ARGS | preg_mask(PReg::Sp);
-                    defs |= call_clobbers(func, i);
-                }
-                MOp::BExt | MOp::Br { .. } => uses |= CALL_ARGS | CALLEE_SAVED,
-                _ => {}
+            if matches!(op, MOp::Ret) {
+                uses |= CALLEE_SAVED | u64::from(func.ret_live_gprs) | (0xffu64 << 32);
+            } else if matches!(op, MOp::Bl | MOp::Blr { .. }) {
+                uses |= CALL_ARGS | preg_mask(PReg::Sp);
+                defs |= call_clobbers(func, i);
+            } else if matches!(op, MOp::BExt | MOp::Br { .. }) {
+                uses |= CALL_ARGS | CALLEE_SAVED;
             }
             incoming = uses | (incoming & !defs);
             kill |= defs;
         }
-        if let Some(slot) = gen_kill.get_mut(to_idx(block.0)) {
+        let id = to_idx(block.0);
+        if let Some(slot) = gen_kill.get_mut(id) {
             *slot = (incoming, kill);
+            worklist.push(block);
+            set_at(&mut in_queue, id, true);
         }
     }
-    loop {
-        let mut changed = false;
-        for &block in func.block_order.iter().rev() {
-            let out = func.block_succs(block).iter().fold(0, |mask, succ| {
-                mask | live.get(to_idx(succ.0)).map_or(u64::MAX, |&(ins, _)| ins)
-            });
-            let id = to_idx(block.0);
-            let Some(&(incoming, kill)) = gen_kill.get(id) else { continue };
-            if let Some(slot) = live.get_mut(id) {
-                let ins = incoming | (out & !kill);
-                changed |= slot.0 != ins;
-                *slot = (ins, out);
+    // Pop in reverse layout order initially. Only live-in propagates across an edge.
+    while let Some(block) = worklist.pop() {
+        let id = to_idx(block.0);
+        set_at(&mut in_queue, id, false);
+        let out = func.block_succs(block).iter().fold(0, |mask, succ| {
+            mask | live.get(to_idx(succ.0)).map_or(u64::MAX, |&(ins, _)| ins)
+        });
+        let (incoming, kill): (u64, u64) = at(&gen_kill, id, (u64::MAX, 0));
+        let ins = incoming | (out & !kill);
+        let prev_in: u64 = at(&live, id, (u64::MAX, 0)).0;
+        set_at(&mut live, id, (ins, out));
+        if ins != prev_in {
+            for &pred in func.block_preds(block) {
+                if let Some(queued) = in_queue.get_mut(to_idx(pred.0)) {
+                    if !*queued {
+                        *queued = true;
+                        worklist.push(pred);
+                    }
+                }
             }
         }
-        if !changed {
-            return live;
-        }
     }
+    live
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -161,16 +172,18 @@ fn edge(func: &MFunc<'_>, pred: MBlock, block: MBlock, max: usize) -> Option<Edg
         if !movable(func, i) {
             return None;
         }
-        let (dst, value, wide) = match *func.ops.get(i)? {
-            MOp::Mov { dst, src, wide } if src.as_phys()?.gpr_or_zr_enc().is_some() => {
-                (dst, Value::Reg(src), wide)
-            }
-            MOp::MovImm { dst, imm, wide } => {
-                (dst, Value::Imm(if wide { imm } else { imm & 0xffff_ffff }), wide)
-            }
-            MOp::Nop => continue,
-            MOp::B { target } if target == join && i + 1 == range.end => break,
-            _ => return None,
+        let op = *func.ops.get(i)?;
+        let (dst, value, wide) = if let MOp::Mov { dst, src, wide } = op {
+            src.as_phys()?.gpr_or_zr_enc()?;
+            (dst, Value::Reg(src), wide)
+        } else if let MOp::MovImm { dst, imm, wide } = op {
+            (dst, Value::Imm(if wide { imm } else { imm & 0xffff_ffff }), wide)
+        } else if matches!(op, MOp::Nop) {
+            continue;
+        } else if matches!(op, MOp::B { target } if target == join && i + 1 == range.end) {
+            break;
+        } else {
+            return None;
         };
         if !matches!(dst, MReg::P(PReg::Gpr(0..=30))) || count == max {
             return None;
@@ -193,15 +206,14 @@ struct Branch {
 fn branch(func: &MFunc<'_>, block: MBlock, next: Option<MBlock>) -> Option<Branch> {
     let range = func.block_inst_range(block);
     let mut inst = range.end.checked_sub(1)?;
-    let (other, has_b) = match *func.ops.get(inst)? {
-        MOp::B { target } => {
-            if !movable(func, inst) {
-                return None;
-            }
-            inst = inst.checked_sub(1)?;
-            (target, true)
+    let (other, has_b) = if let MOp::B { target } = *func.ops.get(inst)? {
+        if !movable(func, inst) {
+            return None;
         }
-        _ => (next?, false),
+        inst = inst.checked_sub(1)?;
+        (target, true)
+    } else {
+        (next?, false)
     };
     if inst < range.start || !movable(func, inst) {
         return None;
@@ -233,11 +245,12 @@ impl Replacement {
 }
 
 fn hoist(func: &MFunc<'_>, br: &Branch, live: &[(u64, u64)]) -> Option<Replacement> {
-    let tested = match br.op {
-        MOp::Cbz { rt, .. } | MOp::Cbnz { rt, .. } | MOp::Tbz { rt, .. } | MOp::Tbnz { rt, .. } => {
-            reg_mask(rt)
-        }
-        _ => 0,
+    let tested = if let MOp::Cbz { rt, .. } | MOp::Cbnz { rt, .. }
+        | MOp::Tbz { rt, .. } | MOp::Tbnz { rt, .. } = br.op
+    {
+        reg_mask(rt)
+    } else {
+        0
     };
     for (removed, opposite) in [(br.taken, br.other), (br.other, br.taken)] {
         let Some(edge) = edge(func, br.block, removed, 4) else { continue };
@@ -262,9 +275,10 @@ fn select(dst: MReg, lhs: Value, rhs: Value, cond: MCond, wide: bool) -> Option<
         return Some(MOp::Csel { dst, rn, rm, cond, wide });
     }
     let (rn, imm, cond) = match (lhs, rhs) {
-        (a, Value::Imm(imm)) if reg(a).is_some() => (reg(a)?, imm, cond),
+        (Value::Reg(rn), Value::Imm(imm)) => (rn, imm, cond),
+        (Value::Imm(0), Value::Imm(imm)) => (MReg::XZR, imm, cond),
         (Value::Imm(imm), b) => (reg(b)?, imm, cond.invert()),
-        _ => return None,
+        (Value::Reg(_), Value::Reg(_)) => return None,
     };
     let rm = MReg::XZR;
     match imm {
@@ -308,16 +322,17 @@ fn diamond(func: &MFunc<'_>, br: &Branch) -> Option<Replacement> {
     }
     let t = edge(func, br.block, br.taken, 3);
     let f = edge(func, br.block, br.other, 3);
-    let (a, b, removed) = match (t, f) {
-        (Some(t), _) if t.join == br.other => (t, None, [Some(br.taken), None]),
-        (_, Some(f)) if f.join == br.taken => {
-            cond = cond.invert();
-            (f, None, [Some(br.other), None])
+    let (a, b, removed) = if t.as_ref().is_some_and(|edge| edge.join == br.other) {
+        (t?, None, [Some(br.taken), None])
+    } else if f.as_ref().is_some_and(|edge| edge.join == br.taken) {
+        cond = cond.invert();
+        (f?, None, [Some(br.other), None])
+    } else {
+        let (t, f) = (t?, f?);
+        if t.join != f.join || t.moves().count() != f.moves().count() {
+            return None;
         }
-        (Some(t), Some(f)) if t.join == f.join && t.moves().count() == f.moves().count() => {
-            (t, Some(f), [Some(br.taken), Some(br.other)])
-        }
-        _ => return None,
+        (t, Some(f), [Some(br.taken), Some(br.other)])
     };
     if sequential_dependency(&a) || b.as_ref().is_some_and(sequential_dependency) {
         return None;
@@ -424,12 +439,12 @@ pub fn optimize_edge_csel_post_ra<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) ->
         || func.notes.iter().any(|note| {
             matches!(note.kind, MNoteKind::JumpTableAnchor { .. } | MNoteKind::Unwind { .. })
         })
-        || func.ops.iter().enumerate().any(|(i, op)| match *op {
-            MOp::Br { .. } => !flags(func, i).contains(MInstFlags::CALL),
-            MOp::RawWord { word, .. } => {
+        || func.ops.iter().enumerate().any(|(i, op)| {
+            if let MOp::RawWord { word, .. } = *op {
                 raw_cfg_or_layout_dependent(word) || flags(func, i).contains(MInstFlags::CALL)
+            } else {
+                matches!(op, MOp::Br { .. }) && !flags(func, i).contains(MInstFlags::CALL)
             }
-            _ => false,
         })
     {
         return stats;
@@ -649,6 +664,42 @@ mod tests {
     }
 
     #[test]
+    fn live_in_propagates_around_backedge_and_through_entry_chain() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut func = new_func(alloc);
+        let entry = func.new_block(false);
+        let setup = func.new_block(false);
+        let header = func.new_block(false);
+        let latch = func.new_block(false);
+        func.begin_block(entry);
+        func.push_inst(MOp::B { target: setup }, TERM);
+        func.end_block(entry);
+        func.begin_block(setup);
+        func.push_inst(mov(X9, X1), MInstFlags::NONE);
+        func.push_inst(MOp::B { target: header }, TERM);
+        func.end_block(setup);
+        func.begin_block(header);
+        func.push_inst(mov(X0, X9), MInstFlags::NONE);
+        func.push_inst(MOp::B { target: latch }, TERM);
+        func.end_block(header);
+        func.begin_block(latch);
+        func.push_inst(mov(X3, X2), MInstFlags::NONE);
+        func.push_inst(MOp::B { target: header }, TERM);
+        func.end_block(latch);
+        func.rebuild_cfg(alloc);
+
+        let live = super::live_in(&func, alloc);
+        let before_setup: u64 = (1 << 1) | (1 << 2);
+        let in_loop: u64 = (1 << 2) | (1 << 9);
+        assert_eq!(live.as_slice(), &[
+            (before_setup, before_setup),
+            (before_setup, in_loop),
+            (in_loop, in_loop),
+            (in_loop, in_loop),
+        ]);
+    }
+
+    #[test]
     fn edge_hoist_eliminates_dead_move_trampoline() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut func = trampoline(alloc, X9, X0, false);
@@ -803,8 +854,10 @@ mod tests {
         let mut block = func.block_order[0];
         let slot = |r: MReg| match r {
             MReg::P(PReg::Gpr(n)) => usize::from(n),
-            MReg::XZR => 31,
-            _ => panic!("unexpected register {r:?}"),
+            MReg::P(PReg::Xzr) => 31,
+            MReg::V(_) | MReg::P(PReg::Sp | PReg::V(_) | PReg::Nzcv) => {
+                panic!("unexpected register {r:?}")
+            }
         };
         for _ in &func.block_order {
             let mut target = None;

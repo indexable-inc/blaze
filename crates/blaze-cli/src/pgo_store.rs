@@ -11,10 +11,10 @@
 
 use core::fmt;
 
+use blaze_bpg2::{Bpg2Error, Bpg2Profile, BranchEntropyEntry, ValueProfileEntry};
 use blaze_cas::Key as CasKey;
 use blaze_cas::plain::{Lent, LentError, Namespace};
 use blaze_core::Driver;
-use blaze_emit::opt::bolt::{Bpg2Error, Bpg2Profile, BranchEntropyEntry, ValueProfileEntry};
 use blaze_hash::{BuildKeyHasher, ByHash};
 use blaze_hash::cap::Map;
 use crate::guarded::{Scratch, guard};
@@ -33,7 +33,7 @@ use blaze_lir::portable_pgo::{
 };
 use blaze_own::fixed::FixedString;
 use blaze_own::cap::CompactVec;
-use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec, with_brand};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, Vec, with_brand};
 use blaze_text::Writes as _;
 use bstd::Cx;
 use bstd::fs::{Content, Durable, Fs, FsError, FsKind, HomeError, HomeWhy};
@@ -445,7 +445,7 @@ pub(crate) fn load_bpg2<'m, D: Driver>(
     let Some(held) = lent.get(&rec_key).map_err(PgoStoreError::Store)? else {
         return Ok(None);
     };
-    drop(Bpg2Profile::decode_bytes(held.bytes, alloc).map_err(PgoStoreError::Bpg2)?);
+    Bpg2Profile::decode_bytes(held.bytes, alloc).map_err(PgoStoreError::Bpg2)?.drop_with(alloc);
     Ok(Some((rec_key, held.bytes)))
 }
 
@@ -459,7 +459,7 @@ pub(crate) fn load_bpg2_profile<'a, D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     ptr_key: &CasKey,
     alloc: Alloc<'a>,
-) -> Result<Option<(CasKey, Bpg2Profile<Alloc<'a>>)>, PgoStoreError> {
+) -> Result<Option<(CasKey, LinearGuard<Bpg2Profile, impl FnOnce(Bpg2Profile) + 'a>)>, PgoStoreError> {
     let tag = ReservedTag::Drive.tag();
     let rec_key = match lent.pointed(tag, ptr_key) {
         Ok(Some(key)) => key,
@@ -469,7 +469,10 @@ pub(crate) fn load_bpg2_profile<'a, D: Driver>(
     let Some(held) = lent.get(&rec_key).map_err(PgoStoreError::Store)? else {
         return Ok(None);
     };
-    let profile = Bpg2Profile::decode_bytes(held.bytes, alloc).map_err(PgoStoreError::Bpg2)?;
+    let profile: LinearGuard<Bpg2Profile, _> = LinearGuard::new(
+        Bpg2Profile::decode_bytes(held.bytes, alloc).map_err(PgoStoreError::Bpg2)?,
+        move |profile: Bpg2Profile| profile.drop_with(alloc),
+    );
     Ok(Some((rec_key, profile)))
 }
 
@@ -486,11 +489,19 @@ pub(crate) fn merge_bpg2_profiles<'a>(
     fresh_values: &[ValueProfileEntry],
     alloc: Alloc<'a>,
 ) -> Result<Vec<u8, Alloc<'a>>, PgoStoreError> {
-    let fresh = Bpg2Profile::new_in(fresh_branches, fresh_values, alloc);
-    let merged = match existing_bpg2 {
+    let release = move |profile: Bpg2Profile| profile.drop_with(alloc);
+    let fresh: LinearGuard<Bpg2Profile, _> =
+        LinearGuard::new(Bpg2Profile::new_in(fresh_branches, fresh_values, alloc), release);
+    let merged: LinearGuard<Bpg2Profile, _> = match existing_bpg2 {
         Some(bytes) => {
-            let prev = Bpg2Profile::decode_bytes(bytes, alloc).map_err(PgoStoreError::Bpg2)?;
-            prev.merge_decayed(&fresh, PGO_DECAY_NUM, PGO_DECAY_DEN, alloc)
+            let prev: LinearGuard<Bpg2Profile, _> = LinearGuard::new(
+                Bpg2Profile::decode_bytes(bytes, alloc).map_err(PgoStoreError::Bpg2)?,
+                release,
+            );
+            LinearGuard::new(
+                prev.merge_decayed(&fresh, PGO_DECAY_NUM, PGO_DECAY_DEN, alloc),
+                release,
+            )
         }
         None => fresh,
     };
@@ -1610,7 +1621,7 @@ mod tests {
             must_ok!(load_bpg2_profile(&lent, &ptr, alloc), "load bpg2 profile 1").expect("some");
         let entry1 = prof1.branch_policy(body_a, 5).expect("branch entry");
         assert_eq!(entry1.taken, 400);
-        assert!(entry1.should_if_convert(blaze_emit::opt::bolt::DEFAULT_IF_CONVERT_PERMILLE));
+        assert!(entry1.should_if_convert(blaze_bpg2::DEFAULT_IF_CONVERT_PERMILLE));
         assert_eq!(prof1.hot_value_hints(body_a).len(), 1);
 
         // Second run merges with 7/8 exponential decay: 400 * 7 / 8 + 100 = 450.
