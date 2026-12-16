@@ -342,6 +342,7 @@ fn emitted_row(row: usize, symbol: [u8; 32], result: CompileSuccess) -> WalkComp
         poly_artifact: None,
         built_lir_key: None,
         dep_body_ir: None,
+        quotient_hits: 0,
         make_ns: 0,
         verify_ns: 0,
         sizes: None,
