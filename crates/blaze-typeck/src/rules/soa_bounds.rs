@@ -388,10 +388,33 @@ impl<'a> SoaLenEnv<'a> {
         ScopeMark(self.narrowings.len())
     }
 
-    /// Closes a lexical refinement scope, discarding all narrowings added since `mark`.
-    #[inline]
+    /// Closes a lexical refinement scope, discarding branch-local narrowings added since `mark`
+    /// while preserving mutation invalidations (`binding == None`) for any local that was
+    /// narrowed before `mark`.
+    ///
+    /// A reassignment inside a branch (`if b { i = v.len(); }`) persists after the branch exits,
+    /// so truncating its invalidation entry would resurrect a stale outer bounds proof.
     pub fn pop_scope(&mut self, mark: ScopeMark) {
-        self.narrowings.truncate(mark.0);
+        let base = mark.0.min(self.narrowings.len());
+        let mut write = base;
+        for read in base..self.narrowings.len() {
+            let entry = self.narrowings[read];
+            if entry.binding.is_none() {
+                let outer_has_binding = self.narrowings[..base]
+                    .iter()
+                    .rev()
+                    .find(|e| e.local == entry.local)
+                    .is_some_and(|e| e.binding.is_some());
+                let already_invalidated = self.narrowings[base..write]
+                    .iter()
+                    .any(|e| e.local == entry.local);
+                if outer_has_binding && !already_invalidated {
+                    self.narrowings[write] = entry;
+                    write += 1;
+                }
+            }
+        }
+        self.narrowings.truncate(write);
     }
 
     /// Narrows `idx_local` inside `if idx_local < container.len()` into `LenRefinedIdx(base, len)`.
@@ -1021,6 +1044,52 @@ pub(crate) enum SoaRowKind {
     Record(RecordSchema, TyList),
 }
 
+/// Returns `true` iff casting any non-negative integer value (`>= 0`) of type `src` to `dst`
+/// is strictly value-preserving across both 32-bit and 64-bit targets (never truncates and never
+/// wraps a non-negative value negative).
+pub(crate) fn is_lossless_index_cast(src: IdxIntTy, dst: IdxIntTy) -> bool {
+    const fn max_nonneg_src_bits(t: IdxIntTy) -> u8 {
+        match t {
+            IdxIntTy::Uint(blaze_ty::UintTy::U8) => 8,
+            IdxIntTy::Uint(blaze_ty::UintTy::U16) => 16,
+            IdxIntTy::Uint(blaze_ty::UintTy::U32) => 32,
+            IdxIntTy::Uint(blaze_ty::UintTy::Usize) => 64,
+            IdxIntTy::Uint(blaze_ty::UintTy::U64) => 64,
+            IdxIntTy::Uint(blaze_ty::UintTy::U128) => 128,
+            IdxIntTy::Int(blaze_ty::IntTy::I8) => 7,
+            IdxIntTy::Int(blaze_ty::IntTy::I16) => 15,
+            IdxIntTy::Int(blaze_ty::IntTy::I32) => 31,
+            IdxIntTy::Int(blaze_ty::IntTy::Isize) => 63,
+            IdxIntTy::Int(blaze_ty::IntTy::I64) => 63,
+            IdxIntTy::Int(blaze_ty::IntTy::I128) => 127,
+        }
+    }
+    const fn min_nonneg_dst_bits(t: IdxIntTy) -> u8 {
+        match t {
+            IdxIntTy::Uint(blaze_ty::UintTy::U8) => 8,
+            IdxIntTy::Uint(blaze_ty::UintTy::U16) => 16,
+            IdxIntTy::Uint(blaze_ty::UintTy::U32) => 32,
+            IdxIntTy::Uint(blaze_ty::UintTy::Usize) => 32,
+            IdxIntTy::Uint(blaze_ty::UintTy::U64) => 64,
+            IdxIntTy::Uint(blaze_ty::UintTy::U128) => 128,
+            IdxIntTy::Int(blaze_ty::IntTy::I8) => 7,
+            IdxIntTy::Int(blaze_ty::IntTy::I16) => 15,
+            IdxIntTy::Int(blaze_ty::IntTy::I32) => 31,
+            IdxIntTy::Int(blaze_ty::IntTy::Isize) => 31,
+            IdxIntTy::Int(blaze_ty::IntTy::I64) => 63,
+            IdxIntTy::Int(blaze_ty::IntTy::I128) => 127,
+        }
+    }
+    if src == dst {
+        return true;
+    }
+    // `isize` has `W_ptr - 1` non-negative value bits and `usize` has `W_ptr` on every target.
+    if src == IdxIntTy::ISIZE && dst == IdxIntTy::USIZE {
+        return true;
+    }
+    max_nonneg_src_bits(src) <= min_nonneg_dst_bits(dst)
+}
+
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Interns a [`LenRefinedIdx`] (`base is 0..bound`) into this type context as
     /// `TyView::Pat(base, [ConstValue { ty: u32, bits: bound }])`, matching
@@ -1456,17 +1525,121 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     /// Extracts the underlying local `PatId` of a place/container expression, peeling parens/refs/derefs.
-    fn local_of_expr(&self, mut e: ExprId, peel_cast: bool) -> Result<Option<PatId>, Stop> {
+    fn local_of_expr(&self, mut e: ExprId) -> Result<Option<PatId>, Stop> {
         for _ in 0..8 {
             match self.body.expr(e)? {
                 Expr::Paren(inner) | Expr::Ref { operand: inner, .. } | Expr::Unary { op: UnOp::Deref, operand: inner } => {
                     e = inner;
                 }
-                Expr::Cast { operand: inner, .. } if peel_cast => {
+                Expr::Local(p) => return Ok(Some(p)),
+                Expr::Missing
+                | Expr::Lit(_)
+                | Expr::Path(_)
+                | Expr::Block { .. }
+                | Expr::If { .. }
+                | Expr::Let { .. }
+                | Expr::Match { .. }
+                | Expr::Loop { .. }
+                | Expr::Break { .. }
+                | Expr::Continue { .. }
+                | Expr::Return { .. }
+                | Expr::Become { .. }
+                | Expr::Call { .. }
+                | Expr::MethodCall { .. }
+                | Expr::Field { .. }
+                | Expr::TupleField { .. }
+                | Expr::Unary { op: UnOp::Not | UnOp::Neg, .. }
+                | Expr::Binary { .. }
+                | Expr::Assign { .. }
+                | Expr::AssignOp { .. }
+                | Expr::Cast { .. }
+                | Expr::Tuple { .. }
+                | Expr::Array { .. }
+                | Expr::Repeat { .. }
+                | Expr::Struct { .. }
+                | Expr::Record { .. }
+                | Expr::Index { .. }
+                | Expr::Closure { .. }
+                | Expr::FormatArgs { .. }
+                | Expr::Await(_)
+                | Expr::Do(_)
+                | Expr::Defer(_)
+                | Expr::AsyncBlock { .. }
+                | Expr::Underscore
+                | Expr::OffsetOf { .. }
+                | Expr::RawRef { .. }
+                | Expr::OutRef { .. }
+                | Expr::ConstBlock { .. }
+                | Expr::Asm { .. } => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Extracts the underlying index local `PatId` of an indexing expression, peeling parens,
+    /// refs/derefs, and ONLY provably lossless value-preserving integer casts
+    /// ([`is_lossless_index_cast`]). Narrowing, sign-changing, or unresolved casts stop peeling
+    /// so value-changing casts (such as `i as i8 as usize`) can never inherit a bounds proof.
+    fn index_local_of_expr(&mut self, mut e: ExprId) -> Result<Option<PatId>, Stop> {
+        for _ in 0..8 {
+            match self.body.expr(e)? {
+                Expr::Paren(inner) | Expr::Ref { operand: inner, .. } | Expr::Unary { op: UnOp::Deref, operand: inner } => {
+                    e = inner;
+                }
+                Expr::Cast { operand: inner, .. } => {
+                    let Some(&src_ty) = self.expr_ty.get(inner.ix()) else {
+                        return Ok(None);
+                    };
+                    let Some(&dst_ty) = self.expr_ty.get(e.ix()) else {
+                        return Ok(None);
+                    };
+                    let (Some(src_int), Some(dst_int)) = (self.idx_int_ty_of(src_ty), self.idx_int_ty_of(dst_ty)) else {
+                        return Ok(None);
+                    };
+                    if !is_lossless_index_cast(src_int, dst_int) {
+                        return Ok(None);
+                    }
                     e = inner;
                 }
                 Expr::Local(p) => return Ok(Some(p)),
-                _ => return Ok(None),
+                Expr::Missing
+                | Expr::Lit(_)
+                | Expr::Path(_)
+                | Expr::Block { .. }
+                | Expr::If { .. }
+                | Expr::Let { .. }
+                | Expr::Match { .. }
+                | Expr::Loop { .. }
+                | Expr::Break { .. }
+                | Expr::Continue { .. }
+                | Expr::Return { .. }
+                | Expr::Become { .. }
+                | Expr::Call { .. }
+                | Expr::MethodCall { .. }
+                | Expr::Field { .. }
+                | Expr::TupleField { .. }
+                | Expr::Unary { op: UnOp::Not | UnOp::Neg, .. }
+                | Expr::Binary { .. }
+                | Expr::Assign { .. }
+                | Expr::AssignOp { .. }
+                | Expr::Tuple { .. }
+                | Expr::Array { .. }
+                | Expr::Repeat { .. }
+                | Expr::Struct { .. }
+                | Expr::Record { .. }
+                | Expr::Index { .. }
+                | Expr::Closure { .. }
+                | Expr::FormatArgs { .. }
+                | Expr::Await(_)
+                | Expr::Do(_)
+                | Expr::Defer(_)
+                | Expr::AsyncBlock { .. }
+                | Expr::Underscore
+                | Expr::OffsetOf { .. }
+                | Expr::RawRef { .. }
+                | Expr::OutRef { .. }
+                | Expr::ConstBlock { .. }
+                | Expr::Asm { .. } => return Ok(None),
             }
         }
         Ok(None)
@@ -1652,7 +1825,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     if let Some((soa_pat, field_name, field_id, col_is_mut, owner, src_call)) =
                         self.soa_column_of_expr(base)?
                     {
-                        let idx_local = self.local_of_expr(index, true)?.unwrap_or(pat);
+                        let idx_local = self.index_local_of_expr(index)?.unwrap_or(pat);
                         let acc = SoaColumnAccess {
                             expr: operand,
                             field_id,
@@ -1668,7 +1841,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
 
             // 3. `let alias = tracked_container;`
-            if let Some(src_pat) = self.local_of_expr(init_e, false)? {
+            if let Some(src_pat) = self.local_of_expr(init_e)? {
                 if self.soa_len_env.len_of(ContainerRef::Local(src_pat)).is_some() {
                     let _ = self.soa_len_env.bind_column_slice(pat, ContainerRef::Local(src_pat));
                     if let Some(&(_, row)) = self.soa_locals.iter().rev().find(|&&(p, _)| p == src_pat) {
@@ -1721,7 +1894,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let Some(row) = self.soa_row_kind(recv_ty)? else {
             return Ok(None);
         };
-        let soa_local = self.local_of_expr(receiver, false)?;
+        let soa_local = self.local_of_expr(receiver)?;
         if let Some(soa_pat) = soa_local {
             self.ensure_soa_registered(soa_pat, row)?;
         }
@@ -1808,7 +1981,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if !is_length_mutating_method(name) {
             return Ok(());
         }
-        if let Some(root_pat) = self.local_of_expr(receiver, false)? {
+        if let Some(root_pat) = self.local_of_expr(receiver)? {
             if self.soa_len_env.len_of(ContainerRef::Local(root_pat)).is_some() {
                 self.soa_len_env.invalidate_container(ContainerRef::Local(root_pat));
             }
@@ -1839,13 +2012,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             match self.body.expr(e)? {
                 Expr::Paren(inner) => e = inner,
                 Expr::Binary { op: BinOp::Lt, lhs, rhs } => {
-                    if let (Some(idx), Some(cont)) = (self.local_of_expr(lhs, false)?, self.parse_len_call(rhs)?) {
+                    if let (Some(idx), Some(cont)) = (self.local_of_expr(lhs)?, self.parse_len_call(rhs)?) {
                         return Ok(Some((idx, cont)));
                     }
                     return Ok(None);
                 }
                 Expr::Binary { op: BinOp::Gt, lhs, rhs } => {
-                    if let (Some(cont), Some(idx)) = (self.parse_len_call(lhs)?, self.local_of_expr(rhs, false)?) {
+                    if let (Some(cont), Some(idx)) = (self.parse_len_call(lhs)?, self.local_of_expr(rhs)?) {
                         return Ok(Some((idx, cont)));
                     }
                     return Ok(None);
@@ -1877,13 +2050,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Expr::Paren(inner) => e = inner,
                 Expr::Binary { op: BinOp::Le, lhs, rhs } => {
                     if is_zero_lit(self, lhs)? {
-                        return self.local_of_expr(rhs, false);
+                        return self.local_of_expr(rhs);
                     }
                     return Ok(None);
                 }
                 Expr::Binary { op: BinOp::Ge, lhs, rhs } => {
                     if is_zero_lit(self, rhs)? {
-                        return self.local_of_expr(lhs, false);
+                        return self.local_of_expr(lhs);
                     }
                     return Ok(None);
                 }
@@ -1972,7 +2145,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Invalidates an index local's refinement on reassignment (`rules/op.rs`).
     pub(crate) fn invalidate_assigned_idx(&mut self, lhs: ExprId) -> Result<(), Stop> {
-        if let Some(pat) = self.local_of_expr(lhs, false)? {
+        if let Some(pat) = self.local_of_expr(lhs)? {
             self.soa_len_env.invalidate_idx(pat);
         }
         Ok(())
@@ -2160,7 +2333,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         idx_ty: Ty,
     ) -> Result<(), Stop> {
         let target_opt = self.container_ref_of_expr(base)?;
-        let idx_local = self.local_of_expr(index, true)?;
+        let idx_local = self.index_local_of_expr(index)?;
         let base_ty = self.expr_ty.get(base.ix()).copied().unwrap_or(self.common.err);
 
         // If `base` is a `Soa` column slice, run `SoaSplitBorrowCheck` against active borrows.
@@ -2467,7 +2640,8 @@ mod tests {
         )
         .is_ok());
 
-        // 5. Reassigning `idx` invalidates its refinement inside an inner scope only.
+        // 5. Reassigning `idx` inside an inner branch permanently invalidates its outer refinement
+        //    even after `pop_scope(inner)` exits the branch (mutation persists past `if b { idx = ... }`).
         let inner = env.push_scope();
         env.invalidate_idx(idx);
         assert_eq!(
@@ -2484,13 +2658,21 @@ mod tests {
             })
         );
         env.pop_scope(inner);
-        assert!(check_soa_column_index(
-            &mut env,
-            ExprId(35),
-            ContainerRef::SoaField { soa, field: col_a },
-            idx
-        )
-        .is_ok());
+        assert_eq!(
+            check_soa_column_index(
+                &mut env,
+                ExprId(35),
+                ContainerRef::SoaField { soa, field: col_a },
+                idx
+            ),
+            Err(BoundsCheckRejected::UnguardedIndex {
+                index_local: idx,
+                target: ContainerRef::SoaField { soa, field: col_a },
+                target_len: soa_len,
+            })
+        );
+        // Re-narrow `idx` before step 6 tests container-length invalidation (`LengthMismatch`).
+        assert!(env.narrow_lt_len(idx, IdxIntTy::U32, ContainerRef::Local(soa)).is_ok());
 
         // 6. Mutating `soa` (push/pop/truncate) assigns a fresh SymLen: stale `idx` is rejected
         //    with LengthMismatch, while `col_a` and `col_b` still share the new length!
@@ -3709,5 +3891,167 @@ mod tests {
         assert!(checked.is_bounds_elided(e_soa_ok), "Soa.col_a()[usize is 0..soa.len] must elide bounds check");
         assert!(!checked.is_bounds_elided(e_soa_mismatch), "Soa.col_b()[usize is 0..vec.len] mismatch must NOT elide");
         assert_eq!(checked.bounds_elided.len(), 4);
+    }
+
+    #[test]
+    fn lossless_index_cast_rejects_narrowing_and_sign_changing_casts() {
+        // Lossless non-negative value-preserving casts.
+        assert!(is_lossless_index_cast(IdxIntTy::USIZE, IdxIntTy::USIZE));
+        assert!(is_lossless_index_cast(IdxIntTy::U8, IdxIntTy::USIZE));
+        assert!(is_lossless_index_cast(IdxIntTy::U16, IdxIntTy::USIZE));
+        assert!(is_lossless_index_cast(IdxIntTy::U32, IdxIntTy::USIZE));
+        assert!(is_lossless_index_cast(IdxIntTy::I8, IdxIntTy::USIZE));
+        assert!(is_lossless_index_cast(IdxIntTy::I16, IdxIntTy::USIZE));
+        assert!(is_lossless_index_cast(IdxIntTy::I32, IdxIntTy::USIZE));
+        assert!(is_lossless_index_cast(IdxIntTy::ISIZE, IdxIntTy::USIZE));
+        assert!(is_lossless_index_cast(IdxIntTy::U8, IdxIntTy::I16));
+        assert!(is_lossless_index_cast(IdxIntTy::USIZE, IdxIntTy::U64));
+
+        // Value-changing narrowing or sign-wrapping casts must be rejected.
+        assert!(!is_lossless_index_cast(IdxIntTy::USIZE, IdxIntTy::I8));
+        assert!(!is_lossless_index_cast(IdxIntTy::USIZE, IdxIntTy::U8));
+        assert!(!is_lossless_index_cast(IdxIntTy::USIZE, IdxIntTy::U32));
+        assert!(!is_lossless_index_cast(IdxIntTy::USIZE, IdxIntTy::ISIZE));
+        assert!(!is_lossless_index_cast(IdxIntTy::U8, IdxIntTy::I8));
+        assert!(!is_lossless_index_cast(IdxIntTy::U32, IdxIntTy::I32));
+        assert!(!is_lossless_index_cast(IdxIntTy::U64, IdxIntTy::USIZE));
+        assert!(!is_lossless_index_cast(IdxIntTy::U128, IdxIntTy::USIZE));
+    }
+
+    #[test]
+    fn pop_scope_preserves_nested_invalidations_and_drops_branch_narrowings() {
+        let h = heap();
+        let a = h.alloc();
+        let mut env = SoaLenEnv::new_in(a);
+        let cont = ContainerRef::Local(PatId(1));
+        env.register_container(cont);
+        let i = PatId(2);
+        let branch_local = PatId(3);
+
+        let outer = env.push_scope();
+        assert!(env.narrow_lt_len(i, IdxIntTy::USIZE, cont).is_ok());
+        assert!(env.lookup_idx(i).is_some());
+
+        let mid = env.push_scope();
+        assert!(env.narrow_lt_len(branch_local, IdxIntTy::USIZE, cont).is_ok());
+        let inner = env.push_scope();
+        env.invalidate_idx(i);
+        env.invalidate_idx(branch_local);
+        env.pop_scope(inner);
+        assert!(env.lookup_idx(i).is_none());
+        assert!(env.lookup_idx(branch_local).is_none());
+
+        env.pop_scope(mid);
+        // `i`'s invalidation survives exiting both nested scopes; `branch_local` is gone.
+        assert!(env.lookup_idx(i).is_none());
+        assert!(env.lookup_idx(branch_local).is_none());
+
+        env.pop_scope(outer);
+        assert!(env.narrowings.is_empty(), "outer pop_scope must leave no leaked tombstones");
+    }
+
+    #[test]
+    fn typeck_bounds_elision_rejects_lossy_casts_and_branch_mutations() {
+        use crate::body::IntSuffix;
+        use crate::fixture::Bb;
+        use crate::ids::{IntTy as TcIntTy, UintTy as TcUintTy};
+        use crate::infer::InferCtx;
+        use crate::portable::PNode;
+        use crate::world::Needs;
+        use crate::{Outcome, check};
+
+        let (mut fx, _row20_k, _ref_mut_soa, ref_slice_u32, usize_) = setup_row20_soa_world();
+        let unit = fx.unit();
+        let bool_ = fx.ty(PNode::Bool);
+        let u32_ = fx.u32();
+        let owner = fx.func(
+            "bounds_cast_and_branch_mutation",
+            0,
+            &[ref_slice_u32, usize_, bool_, u32_],
+            unit,
+            Default::default(),
+        );
+        fx.finish();
+
+        let mut b = Bb::new();
+        let slice_p = b.param("slice");
+        let i_p = b.param_mut("i");
+        let flag_p = b.param("flag");
+        let u32_i_p = b.param("u32_i");
+
+        let i8_b = b.ty(PNode::Int(TcIntTy::I8));
+        let usize_b = b.ty(PNode::Uint(TcUintTy::Usize));
+
+        // 1. Inside `for u32_i in slice.indices()`: widening cast `u32_i as usize` (`u32` -> `usize`): ELIDED.
+        let s_wide = b.local(slice_p);
+        let u32_l = b.local(u32_i_p);
+        let u32_as_usize = b.e(Expr::Cast { operand: u32_l, ty: usize_b });
+        let idx_widening_ok = b.index(s_wide, u32_as_usize);
+        let s_wide_stmt = b.semi(idx_widening_ok);
+        let wide_loop_body = b.block(&[s_wide_stmt], None);
+        let wide_loop = b.e(Expr::Loop { body: wide_loop_body });
+        b.mark_for_indices(wide_loop, u32_i_p, slice_p);
+
+        // 2. `if i < slice.len() { slice[i as usize]; slice[i as i8 as usize]; if flag { i = 0usize; } slice[i]; }`
+        let i_lt = b.local(i_p);
+        let s_len_r = b.local(slice_p);
+        let s_len = b.method(s_len_r, "len", &[]);
+        let outer_cond = b.bin(BinOp::Lt, i_lt, s_len);
+
+        let s_id = b.local(slice_p);
+        let i_id = b.local(i_p);
+        let i_as_usize = b.e(Expr::Cast { operand: i_id, ty: usize_b });
+        let idx_identity_cast_ok = b.index(s_id, i_as_usize);
+
+        let s_lossy = b.local(slice_p);
+        let i_lossy = b.local(i_p);
+        let i_as_i8 = b.e(Expr::Cast { operand: i_lossy, ty: i8_b });
+        let i_as_i8_as_usize = b.e(Expr::Cast { operand: i_as_i8, ty: usize_b });
+        let idx_lossy_cast_rejected = b.index(s_lossy, i_as_i8_as_usize);
+
+        let inner_cond = b.local(flag_p);
+        let i_lhs = b.local(i_p);
+        let zero = b.int(Some(IntSuffix::Uint(TcUintTy::Usize)));
+        let assign_i = b.e(Expr::Assign { lhs: i_lhs, rhs: zero });
+        let s_assign = b.semi(assign_i);
+        let inner_then = b.block(&[s_assign], None);
+        let inner_if = b.if_(inner_cond, inner_then, None);
+
+        let s_after = b.local(slice_p);
+        let i_after = b.local(i_p);
+        let idx_after_branch_mutation = b.index(s_after, i_after);
+
+        let outer_stmts = [
+            b.semi(idx_identity_cast_ok),
+            b.semi(idx_lossy_cast_rejected),
+            b.semi(inner_if),
+            b.semi(idx_after_branch_mutation),
+        ];
+        let outer_then = b.block(&outer_stmts, None);
+        let outer_if = b.if_(outer_cond, outer_then, None);
+
+        let root_stmts = [b.semi(wide_loop), b.semi(outer_if)];
+        let root = b.block(&root_stmts, None);
+
+        let h = blaze_own::testing::heap();
+        let alloc = h.alloc();
+        let mut cx = InferCtx::new_in(alloc);
+        let checked = match check(&b.view(owner, root), &fx, &mut cx, &Needs::new_in(alloc), alloc) {
+            Ok(Outcome::Done(c)) => c,
+            Ok(Outcome::Need(n)) => panic!("unexpected Need: {:?}", n.questions),
+            Err(e) => panic!("check failed: {e:?}"),
+        };
+
+        assert!(checked.diags.is_empty(), "expected 0 diags, got {:?}", checked.diags);
+        assert!(checked.is_bounds_elided(idx_widening_ok), "lossless `u32 as usize` cast must still elide");
+        assert!(checked.is_bounds_elided(idx_identity_cast_ok), "lossless `usize as usize` cast must still elide");
+        assert!(
+            !checked.is_bounds_elided(idx_lossy_cast_rejected),
+            "lossy `i as i8 as usize` cast must NOT elide bounds check"
+        );
+        assert!(
+            !checked.is_bounds_elided(idx_after_branch_mutation),
+            "branch mutation `if flag {{ i = 0; }}` must keep `i` invalidated after branch exit"
+        );
     }
 }

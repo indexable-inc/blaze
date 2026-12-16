@@ -318,6 +318,15 @@ pub struct Solver<'a, E = NoDerivation> {
     steps_at: u64,
 }
 
+/// Proof witness constructed solely by [`Solver::marker_of`] that a marker-trait goal is global,
+/// ground, in `TypingMode::Analysis`, and carries an empty `ParamEnv` (so `tys.markers(ty)` is
+/// independent of ambient where-clauses).
+#[derive(Clone, Copy)]
+struct EmptyEnvMarker {
+    ty: Ty,
+    marker: MarkerTrait,
+}
+
 /// The most solver steps (frames pushed, cycle heads rerun, candidates run) one root goal may
 /// take (rule 18): a count, so a goal stops at the same step whoever asks it, never a time.
 /// The depth limit and the fixpoint's rerun limit give their goals an overflow ANSWER (a
@@ -1310,7 +1319,13 @@ impl<'a, E: Emit> Solver<'a, E> {
     }
 
     /// The marker trait a goal asks about, if the fast path may answer it.
-    fn marker_of<T: Tys>(&self, tys: &T, mode: TypingMode, goal: Goal) -> Option<(Ty, MarkerTrait)> {
+    ///
+    /// Requires an empty `ParamEnv` (`self.env_clauses(goal.env).is_empty()`): any ambient
+    /// where-clause (such as `u8: Gate` for `impl<T: Gate + Copy> Copy for W<T>`, or an
+    /// associated-type projection) can flip a nested obligation of `t: trait_`, so reading or
+    /// writing `tys.markers(t)` under a non-empty environment contaminates both empty-env and
+    /// non-empty-env queries.
+    fn marker_of<T: Tys>(&self, tys: &T, mode: TypingMode, goal: Goal) -> Option<EmptyEnvMarker> {
         if mode != TypingMode::Analysis || goal.bound != 0 {
             return None;
         }
@@ -1319,7 +1334,7 @@ impl<'a, E: Emit> Solver<'a, E> {
             return None;
         }
         let lang = |l: Lang| self.langs.state[l as usize] == Some(Some(trait_));
-        let m = if lang(Lang::Sized) {
+        let marker = if lang(Lang::Sized) {
             MarkerTrait::Sized
         } else if lang(Lang::Copy) {
             MarkerTrait::Copy
@@ -1330,23 +1345,22 @@ impl<'a, E: Emit> Solver<'a, E> {
         } else {
             return None;
         };
-        let t = tys.shallow_resolve(tys.list_get(args, 0));
-        if !tys.flags(t).is_global_ground() {
+        let ty = tys.shallow_resolve(tys.list_get(args, 0));
+        if !tys.flags(ty).is_global_ground() {
             return None;
         }
-        let env = self.env_clauses(goal.env);
-        if env.iter().any(|c| matches!(c.pred, Pred::Trait { trait_: d, .. } if d == trait_)) {
+        if !self.env_clauses(goal.env).is_empty() {
             return None;
         }
-        Some((t, m))
+        Some(EmptyEnvMarker { ty, marker })
     }
 
     /// The ground fast path (solve.md (c)): a global ground type's answer for a marker trait,
     /// kept in its `markers` byte, with the reads it was valid by.
     fn fast_path<T: Tys>(&mut self, tys: &T, mode: TypingMode, goal: Goal, reads: Option<&mut Vec<Read, Alloc<'a>>>) -> Option<Answer> {
-        let (t, m) = self.marker_of(tys, mode, goal)?;
-        let holds = tys.markers(t).get(m)?;
-        let &(s, l) = self.marker_reads.get(&(t.0, m as u8))?;
+        let EmptyEnvMarker { ty, marker } = self.marker_of(tys, mode, goal)?;
+        let holds = tys.markers(ty).get(marker)?;
+        let &(s, l) = self.marker_reads.get(&(ty.0, marker as u8))?;
         if let Some(reads) = reads {
             for &id in &self.marker_pool[s as usize..(s + l) as usize] {
                 reads.push(self.reads.read(id));
@@ -1361,13 +1375,13 @@ impl<'a, E: Emit> Solver<'a, E> {
             Answer::No => false,
             Answer::Maybe(_) => return,
         };
-        let Some((t, m)) = self.marker_of(tys, mode, goal) else { return };
+        let Some(EmptyEnvMarker { ty, marker }) = self.marker_of(tys, mode, goal) else { return };
         let s = self.marker_pool.len() as u32;
         let rs = self.reads.seg.from(reads_lo);
         self.marker_pool.extend_from_slice(rs);
-        self.marker_reads.insert((t.0, m as u8), (s, rs.len() as u32));
-        let k = tys.markers(t).with(m, holds);
-        tys.set_markers(t, k);
+        self.marker_reads.insert((ty.0, marker as u8), (s, rs.len() as u32));
+        let k = tys.markers(ty).with(marker, holds);
+        tys.set_markers(ty, k);
     }
 
     fn apply_root<T: Tys>(&mut self, tys: &mut T, ans: Ans, orig_lo: u32) -> Result<Answer, Stop> {
@@ -3376,6 +3390,12 @@ impl<'a, E: Emit> Solver<'a, E> {
     }
 
     /// Reruns a cycle head with its last result as the provisional one.
+    ///
+    /// Preserves the frame's accumulated `reads`, `nested_ids`, `required_depth`, `overflow`, and
+    /// `big` monotonically across fixpoint iterations: when iteration `k` derives `ans` from a
+    /// failing or deeper subgoal and iteration `k + 1` short-circuits earlier on `provisional =
+    /// Some(ans)`, truncating those logs would publish a stabilized cached answer missing the fact
+    /// dependencies and resource requirements that actually produced `ans`.
     fn rerun<T: Tys>(
         &mut self,
         tys: &mut T,
@@ -3394,18 +3414,13 @@ impl<'a, E: Emit> Solver<'a, E> {
         self.dones.truncate(f.dones_lo as usize);
         self.goals.truncate(f.goals_lo as usize);
         self.origs.truncate(f.vars_lo as usize);
-        self.reads.seg.truncate(f.reads_lo as usize);
         self.reads.lo = f.reads_lo;
-        self.nested_ids.truncate(f.nested_lo as usize);
         let fr = &mut self.frames[top];
         fr.provisional = Some(ans);
         fr.iterations += 1;
         fr.scc_changed = false;
         fr.used = 0;
         fr.heads = Heads::default();
-        fr.required_depth = 0;
-        fr.overflow = false;
-        fr.big = false;
         fr.impls_done = false;
         fr.tstate = trait_goals::State::NEW;
         fr.fgoals_hi = fr.goals_lo;
