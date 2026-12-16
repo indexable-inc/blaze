@@ -4,6 +4,7 @@
 
 use core::alloc::Allocator;
 
+use blaze_int::Int;
 use blaze_own::{String, Vec};
 
 use crate::{
@@ -882,9 +883,10 @@ pub(crate) fn read_file_meta<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Res
     Ok(it)
 }
 
-/// A page header at the start of `bytes`, and its encoded length.
-pub(crate) fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize), ParquetError> {
+/// A page header, its encoded length and V2 row and null counts, if present.
+pub(crate) fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize, Option<(usize, usize)>), ParquetError> {
     let mut input = In::new(bytes);
+    let mut counts = None;
     let mut it = PageHeader {
         ty: -1,
         uncompressed_page_size: -1,
@@ -945,6 +947,9 @@ pub(crate) fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize), Parq
                 {
                     return Err(ParquetError::Thrift { what: "invalid or missing data page field", at: input.read() });
                 }
+                if v2 {
+                    counts = Some((rows.cast_unsigned().widen_to::<usize>(), nulls.cast_unsigned().widen_to::<usize>()));
+                }
                 it.data = Some(data);
             }
             7 => {
@@ -979,6 +984,6 @@ pub(crate) fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize), Parq
             return Err(ParquetError::Thrift { what: "page subheader disagrees with page type", at: input.read() });
         }
     }
-    Ok((it, input.read()))
+    Ok((it, input.read(), counts))
 }
 

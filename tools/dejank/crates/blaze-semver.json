@@ -1,0 +1,30 @@
+{
+  "crate": "blaze-semver",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3947,
+  "fixed": [
+    {
+      "pr": 3925,
+      "lane": "H43",
+      "severity": "P1",
+      "summary": "Simplify comparator parsing, remove let-chains and finite-enum wildcards, and expand prerelease/build-metadata VersionReq tests in blaze-semver",
+      "mechanism": "Simplified comparator parsing, removed Stage-0-incompatible let-chains and finite-enum wildcards, and expanded prerelease and build-metadata VersionReq test coverage while preserving Version Eq/Ord/Hash build-metadata semantics.",
+      "files": [
+        "crates/blaze-semver/src/ident.rs",
+        "crates/blaze-semver/src/req.rs",
+        "crates/blaze-semver/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained #![no_std] SemVer parser and requirement matcher; Wave-2 hardening complete in H43 (#3925) and cross-crate seam verified clean in H92 (#3947)."
+  },
+  "conclusions": [
+    "Comparator parsing, Stage-0 compatibility, exhaustive finite-enum matching, and prerelease/build-metadata VersionReq behavior are verified clean (#3925, H43).",
+    "Cross-crate seam audit with blaze-url confirmed no direct dependency or conversion mismatch (#3947, H92)."
+  ]
+}

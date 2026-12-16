@@ -94,7 +94,7 @@ pub enum Duplicates {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Limits {
     /// Raw input byte limit, at least 1. Column keys copied into rows share a separate
-    /// budget of 16 times this limit or 64 KiB, whichever is larger.
+    /// budget of 16 times the actual input size, clamped to 64 KiB through 256 MiB.
     pub most_bytes: usize,
     /// Maximum nested containers open at once ([`What::TooDeep`] past it); at least 1.
     ///
@@ -108,6 +108,10 @@ pub struct Limits {
 }
 
 impl Limits {
+    fn copied_key_budget(input_bytes: usize) -> usize {
+        input_bytes.saturating_mul(16).clamp(64 * 1024, Limits::SHIPPED.most_bytes)
+    }
+
     /// Default maximum nesting depth (matches `blaze-json`).
     pub const MOST_DEPTH: usize = 128;
 

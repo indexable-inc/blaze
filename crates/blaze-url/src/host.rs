@@ -39,10 +39,11 @@ impl Ord for HostPort {
 }
 
 /// What [`HostPort::new`] or [`HostPort::parse`] refused.
-#[derive(Clone, PartialEq, Eq, Debug)] // clone: an error
+#[derive(Clone, PartialEq, Eq)] // clone: an error
 pub struct HostPortError {
     /// What was given: `host:port`, or the host and port joined so; cut past [`GIVEN_MOST`]
-    /// bytes ([`FixedString::is_refused`] says so).
+    /// bytes ([`FixedString::is_refused`] says so). Omitted from diagnostics because it may
+    /// contain proxy credentials.
     pub given: FixedString<GIVEN_MOST>,
     pub why: HostPortWhy,
 }
@@ -124,9 +125,15 @@ impl HostPortWhy {
     }
 }
 
+impl fmt::Debug for HostPortError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostPortError").field("why", &self.why).finish_non_exhaustive()
+    }
+}
+
 impl fmt::Display for HostPortError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "host and port {:?} {}", self.given.as_str(), self.why.says())?;
+        write!(f, "host and port {}", self.why.says())?;
         if self.given.is_refused() {
             write!(f, " [the given text was cut: it was {} bytes]", self.given.needed())?;
         }

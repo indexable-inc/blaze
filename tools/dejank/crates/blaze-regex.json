@@ -1,0 +1,30 @@
+{
+  "crate": "blaze-regex",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3947,
+  "fixed": [
+    {
+      "pr": 3925,
+      "lane": "H43",
+      "severity": "P1",
+      "summary": "Reject malformed inline flags, propagate invalid NFA split-state errors, and remove Stage-0-incompatible let-chains in blaze-regex",
+      "mechanism": "Rejected duplicate and incomplete inline flags during parsing, propagated invalid NFA split-state errors instead of ignoring them, and removed let-chains for Stage-0 mblaze compatibility.",
+      "files": [
+        "crates/blaze-regex/src/lib.rs",
+        "crates/blaze-regex/src/nfa.rs",
+        "crates/blaze-regex/src/parse.rs",
+        "crates/blaze-regex/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained #![no_std] regex parser and NFA engine; Wave-2 hardening complete in H43 (#3925) and re-verified clean in H92 (#3947)."
+  },
+  "conclusions": [
+    "Escape parsing, inline-flag validation, compilation limits, and NFA execution budgets are verified clean with zero remaining P0/P1 issues (#3925, #3947)."
+  ]
+}

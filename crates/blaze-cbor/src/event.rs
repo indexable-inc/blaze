@@ -88,6 +88,8 @@ enum Place {
 pub struct Decoder<'a, A: Allocator> {
     reader: Reader<'a>,
     limits: Limits,
+    values_left: usize,
+    payload_left: usize,
     stack: Vec<Frame, A>,
     place: Place,
 }
@@ -110,7 +112,14 @@ impl<'a, A: Allocator> Decoder<'a, A> {
         if input.len() > limits.most_bytes {
             return Err(Error { at: 0, why: why::TOO_LARGE });
         }
-        Ok(Decoder { reader: Reader::new(input), limits, stack: Vec::new_in(alloc), place: Place::Before })
+        Ok(Decoder {
+            reader: Reader::new(input),
+            limits,
+            values_left: Limits::MOST_VALUES - 1, // the root
+            payload_left: limits.most_bytes.min(Limits::SHIPPED.most_bytes),
+            stack: Vec::new_in(alloc),
+            place: Place::Before,
+        })
     }
 
     /// Where the next event starts.
@@ -162,7 +171,8 @@ impl<'a, A: Allocator> Decoder<'a, A> {
             Some(first) if first >> 5 != major::TEXT => return self.fail(start, why::KEY_NOT_TEXT),
             Some(_) => {}
         }
-        let key = self.reader.text(usize::MAX, why::TEXT_PAST_INPUT)?;
+        let (cap, reason) = self.payload_cap(why::TEXT_PAST_INPUT);
+        let key = self.reader.text(cap, reason)?;
         let end = self.reader.at;
         let Some(top) = self.stack.last_mut() else { unreachable!("a key is read in a map") };
         let input = self.reader.input;
@@ -170,9 +180,20 @@ impl<'a, A: Allocator> Decoder<'a, A> {
             self.reader.at = start;
             return self.fail(start, why);
         }
+        self.payload_left -= key.len();
         top.prev = (start, end);
         top.due = Due::Value;
         Ok(Item { at: start, event: Event::Key(key) })
+    }
+
+    // Check the budget at the head, before UTF-8 validation. When the rest of the
+    // input fits, let Reader diagnose impossible lengths as truncated input.
+    fn payload_cap(&self, past: &'static str) -> (usize, &'static str) {
+        if self.payload_left < self.reader.input.len() - self.reader.at {
+            (self.payload_left, why::TOO_MUCH_PAYLOAD)
+        } else {
+            (usize::MAX, past)
+        }
     }
 
     fn open(&mut self, start: usize, len: usize, map: bool) -> Result<(), Error> {
@@ -180,7 +201,18 @@ impl<'a, A: Allocator> Decoder<'a, A> {
             self.reader.at = start;
             return self.fail(start, why::TOO_DEEP);
         }
-        self.stack.push(Frame { left: len, due: Due::opened(map), prev: (0, 0) });
+        // Charge every child before exposing the length to a builder. Closing a
+        // container keeps its children in the tree, so never refund these slots.
+        let Some(left) = self.values_left.checked_sub(len) else {
+            self.reader.at = start;
+            return self.fail(start, why::TOO_MANY_VALUES);
+        };
+        let frame = Frame { left: len, due: Due::opened(map), prev: (0, 0) };
+        if self.stack.try_push(frame).is_err() {
+            self.reader.at = start;
+            return self.fail(start, why::ALLOCATION);
+        }
+        self.values_left = left;
         Ok(())
     }
 
@@ -202,8 +234,18 @@ impl<'a, A: Allocator> Decoder<'a, A> {
                     }
                 }
             }
-            major::BYTES => Event::Bytes(self.reader.bytes(usize::MAX, why::BYTES_PAST_INPUT)?),
-            major::TEXT => Event::Text(self.reader.text(usize::MAX, why::TEXT_PAST_INPUT)?),
+            major::BYTES => {
+                let (cap, reason) = self.payload_cap(why::BYTES_PAST_INPUT);
+                let bytes = self.reader.bytes(cap, reason)?;
+                self.payload_left -= bytes.len();
+                Event::Bytes(bytes)
+            }
+            major::TEXT => {
+                let (cap, reason) = self.payload_cap(why::TEXT_PAST_INPUT);
+                let text = self.reader.text(cap, reason)?;
+                self.payload_left -= text.len();
+                Event::Text(text)
+            }
             major::ARRAY => {
                 let len = self.reader.array(usize::MAX, why::ARRAY_PAST_INPUT)?;
                 self.open(start, len, false)?;
@@ -270,10 +312,29 @@ impl<'a, A: Allocator> Decoder<'a, A> {
     }
 }
 
+#[test]
+fn payload_is_charged_before_utf8_and_only_once() {
+    let storage = blaze_own::Inline::<1024>::new();
+    let bytes = [0xa1, 0x61, b'k', 0x82, 0x41, 1, 0x61, 0xff];
+    let limits = Limits { most_bytes: usize::MAX, ..Limits::SHIPPED };
+    let mut decoder = Decoder::new_in(&bytes, limits, &storage).unwrap();
+    assert_eq!(decoder.payload_left, Limits::SHIPPED.most_bytes);
+    // Exercise the boundary without a 256 MiB fixture.
+    decoder.payload_left = 2;
+    for _ in 0..4 {
+        assert!(decoder.next().unwrap().is_some());
+    }
+    for _ in 0..2 {
+        assert_eq!(decoder.next(), Err(Error { at: 6, why: why::TOO_MUCH_PAYLOAD }));
+        assert_eq!(decoder.at(), 6);
+        assert_eq!(decoder.payload_left, 0);
+    }
+}
+
 /// `Ok` when `bytes` are exactly one value in this crate's encoding within `limits`: every
 /// rule of the crate's docs held, keys text in their order and none twice, nothing after the
 /// value. Otherwise the first offence and its offset, the [`Error`] [`crate::read_in`] gives
-/// for the same bytes. Reads as [`Decoder`] does and builds nothing: only the decoder's stack
+/// for the same bytes, barring allocation failures. Builds only the [`Decoder`]'s stack
 /// of open containers, in `alloc`. The check a test or a peer holds bytes written by hand to
 /// (blaze-launch's wire), with no type to read them into.
 pub fn check<A: Allocator>(bytes: &[u8], limits: Limits, alloc: A) -> Result<(), Error> {

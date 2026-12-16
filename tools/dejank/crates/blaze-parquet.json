@@ -1,0 +1,54 @@
+{
+  "crate": "blaze-parquet",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3947,
+  "fixed": [
+    {
+      "pr": 3925,
+      "lane": "H43",
+      "severity": "P1",
+      "summary": "Harden Thrift decoding, metadata/page validation, RLE/delta bounds, reservations, and LZ4/compressor rollback in blaze-parquet",
+      "mechanism": "Checked Thrift field-ID/size/nesting/skip bounds, rejected negative metadata/page fields and external chunk.file_path, validated RLE/bit-packing widths/padding and INT32 deltas, bounded initial reservations and fallible level/index buffers, and validated trailing chunk pages plus LZ4/compressor rollback.",
+      "files": [
+        "crates/blaze-parquet/src/compress.rs",
+        "crates/blaze-parquet/src/concat.rs",
+        "crates/blaze-parquet/src/delta.rs",
+        "crates/blaze-parquet/src/levels.rs",
+        "crates/blaze-parquet/src/lib.rs",
+        "crates/blaze-parquet/src/lz4.rs",
+        "crates/blaze-parquet/src/meta.rs",
+        "crates/blaze-parquet/src/read.rs",
+        "crates/blaze-parquet/src/tests.rs",
+        "crates/blaze-parquet/src/thrift.rs",
+        "crates/blaze-parquet/src/write.rs"
+      ]
+    },
+    {
+      "pr": 3947,
+      "lane": "H92",
+      "severity": "P1",
+      "summary": "Harden Parquet expansion preflight, V2 page count/size validation, trailing PLAIN bytes, recoding size checks, and writer/reader limit parity",
+      "mechanism": "Bounded decoded chunks and dictionaries, preflighted repeated dictionary and delta text expansion, capped expandable page counts, validated DataPageV2 counts and sizes before copying levels, rejected trailing PLAIN bytes and inconsistent uncompressed page sizes during recoding, and aligned writer/reader limits across read, write, meta, concat, and compress.",
+      "files": [
+        "crates/blaze-parquet/src/compress.rs",
+        "crates/blaze-parquet/src/concat.rs",
+        "crates/blaze-parquet/src/lib.rs",
+        "crates/blaze-parquet/src/meta.rs",
+        "crates/blaze-parquet/src/read.rs",
+        "crates/blaze-parquet/src/tests.rs",
+        "crates/blaze-parquet/src/write.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained #![no_std] Parquet codec over blaze-columns; Wave-2 hardening complete across H43 (#3925) and H92 (#3947)."
+  },
+  "conclusions": [
+    "Parquet <-> Zstd seam verified clean: output limits, error mapping, and prefix preservation align, and uncompressed page size mismatches are rejected during recoding (#3947, H92).",
+    "Parquet <-> LEB128 seam verified clean with exact integer widths and exhaustive error mapping; no direct blaze-deflate dependency exists; Parquet <-> Arrow IPC share blaze-columns without interface mismatch (#3947, H92)."
+  ]
+}

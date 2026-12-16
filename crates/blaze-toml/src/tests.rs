@@ -10,7 +10,7 @@ use core::fmt;
 use std::{format, string::String as StdString, string::ToString, vec::Vec as StdVec};
 
 use blaze_data::{Int, Map, Value, value};
-use blaze_own::{Alloc, BrandedAlloc, LinearGuard, String, with_brand};
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard, String};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Point, Tape};
 
 use crate::{
@@ -609,9 +609,8 @@ fn remove_takes_its_own_bytes_and_keeps_every_other() {
 #[test]
 fn edits_with_no_one_place_are_refused() {
     let text = "a.b = 1\n[c.d]\n[[e]]\nf = [1]\n";
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(heap(), brand);
-        let doc = LinearGuard::new(Document::parse_in(text, Limits::CARGO, &alloc).unwrap(), |d| d.free(&alloc));
+    BrandedAlloc::scope(heap(), |alloc| {
+        let doc = LinearGuard::new(Document::parse_in(text, Limits::CARGO, alloc).unwrap(), |d| d.free(alloc));
         let root = doc.root();
         let mut e = Edit::new_in(&*doc, heap());
         let what = |r: Result<(), crate::EditError<Alloc<'static>>>| r.unwrap_err().what;
@@ -623,7 +622,7 @@ fn edits_with_no_one_place_are_refused() {
         assert!(matches!(what(e.insert(f, 2, &value!(in heap(); 2))), EditWhat::Index { index: 2, len: 1 }));
         assert!(matches!(what(e.set(f, "x", &value!(in heap(); 1))), EditWhat::NotATable { kind: Kind::Array }));
         assert!(matches!(what(e.push(f, &value!(in heap(); null))), EditWhat::Value(_)));
-        let other = LinearGuard::new(Document::parse_in("x = 1", Limits::CARGO, &alloc).unwrap(), |d| d.free(&alloc));
+        let other = LinearGuard::new(Document::parse_in("x = 1", Limits::CARGO, alloc).unwrap(), |d| d.free(alloc));
         assert!(matches!(what(e.set(other.root(), "y", &value!(in heap(); 1))), EditWhat::OtherDocument));
         e.replace(f, &value!(in heap(); [2])).unwrap();
         e.replace(f, &value!(in heap(); [3])).unwrap();

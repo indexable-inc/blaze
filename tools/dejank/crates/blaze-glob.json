@@ -1,0 +1,51 @@
+{
+  "crate": "blaze-glob",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3947,
+  "fixed": [
+    {
+      "pr": 3925,
+      "lane": "H43",
+      "severity": "P1",
+      "summary": "Consolidate adjacent recursive wildcards and fix linear-time hyphen-before-POSIX-class parsing in blaze-glob",
+      "mechanism": "Collapsed adjacent **/** recursive wildcards and made hyphen-before-POSIX-class bracket parsing linear-time across Unicode and ASCII inputs.",
+      "files": [
+        "crates/blaze-glob/src/lib.rs",
+        "crates/blaze-glob/src/path.rs",
+        "crates/blaze-glob/src/path/tests.rs",
+        "crates/blaze-glob/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3947,
+      "lane": "H92",
+      "severity": "P1",
+      "summary": "Replace recursive literal-path expansion with an explicit worklist in blaze-glob",
+      "mechanism": "Eliminated call-stack exhaustion on deep literal paths by replacing recursive literal-path expansion with an explicit iterative worklist and adding a 16,384-component regression test.",
+      "files": [
+        "crates/blaze-glob/src/lib.rs",
+        "crates/blaze-glob/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Refresh legacy v1 sim-kept.tapes fixture in blaze-glob to v4 PRIMITIVES replay format during the unified test pass",
+      "files": [
+        "crates/blaze-glob/sim-kept.tapes"
+      ],
+      "blocked_by": "Unified test sweep refreshing blaze-engine and blaze-glob sim-kept.tapes fixtures"
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained #![no_std] glob matcher and path-glob engine; zero P0/P1 issues remain after H43 (#3925) and H92 (#3947) (only P2 v1 tape fixture refresh queued for unified test pass)."
+  },
+  "conclusions": [
+    "Recursive wildcard collapse, linear-time bracket-class parsing, and iterative worklist literal-path expansion are fixed by construction (#3925, #3947).",
+    "Legacy v1 crates/blaze-glob/sim-kept.tapes fixture needs v4 PRIMITIVES refresh during the unified test pass (tracked as P2 in open, matching tools/dejank/crates/blaze-sim.json)."
+  ]
+}

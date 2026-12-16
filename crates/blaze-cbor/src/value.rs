@@ -11,9 +11,8 @@ use blaze_own::{
 
 use crate::{CborPlant, Decoder, Error, Event, Limits, wide, why, write};
 
-/// The most room reserved for a list or map ahead of its elements: a head's length is checked
-/// against the bytes left, but each byte may become a whole `Value`, so the reservation is
-/// capped and the rest grows as elements arrive.
+/// Limit speculative allocation for a single head. The decoder has already charged the
+/// full length against [`Limits::MOST_VALUES`], including elements beyond this reservation.
 const MOST_RESERVED: usize = 4096;
 
 /// `value`'s deterministic CBOR in `alloc`.
@@ -62,27 +61,30 @@ pub fn write_into_planted<A: Allocator, B: Allocator, S: Allocator + Clone>(
 
 /// One value read from `bytes` in `alloc`, within `limits`; every rule in the crate's docs
 /// held (a key twice among them), and nothing after the value. The decoder's and the build's
-/// stacks are in `alloc` too.
+/// stacks are in `alloc` too. Decoder stack growth and payload copies report [`why::ALLOCATION`].
+/// [`Build`] still requires sufficient space for its stack and containers.
 pub fn read_in<A: Allocator + Copy>(bytes: &[u8], limits: Limits, alloc: A) -> Result<Value<A>, Error> {
     let mut decoder = Decoder::new_in(bytes, limits, alloc)?;
     let mut build = Build::new_in(alloc, alloc);
     while !build.is_whole() {
         let Some(item) = decoder.next()? else { unreachable!("the decoder ends only after a whole value") };
+        let allocation = |_| Error { at: item.at, why: why::ALLOCATION };
         match item.event {
             Event::Null => build.value(Value::Null),
             Event::Bool(b) => build.value(Value::Bool(b)),
             Event::Int(n) => build.value(Value::Int(n)),
             Event::Float(x) => build.value(Value::Float(x)),
-            Event::Text(text) => build.value(Value::Text(String::from_str_in(text, alloc))),
+            Event::Text(text) => build.value(Value::Text(String::try_from_str_in(text, alloc).map_err(allocation)?)),
             Event::Bytes(bytes) => {
-                let mut out = Vec::with_capacity_in(bytes.len(), alloc);
+                let mut out = Vec::try_with_capacity_in(bytes.len(), alloc).map_err(allocation)?;
                 out.extend_from_slice(bytes);
                 build.value(Value::Bytes(out));
             }
             Event::StartList { len } => build.start_list(len.min(MOST_RESERVED)),
             Event::StartMap { len } => build.start_map(len.min(MOST_RESERVED)),
             Event::Key(key) => {
-                if build.key(String::from_str_in(key, alloc)).is_err() {
+                let key = String::try_from_str_in(key, alloc).map_err(allocation)?;
+                if build.key(key).is_err() {
                     unreachable!("the decoder refuses a key twice by the key order");
                 }
             }

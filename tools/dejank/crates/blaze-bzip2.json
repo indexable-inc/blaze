@@ -1,0 +1,33 @@
+{
+  "crate": "blaze-bzip2",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3947,
+  "fixed": [
+    {
+      "pr": 3925,
+      "lane": "H43",
+      "severity": "P1",
+      "summary": "Harden bzip2 overflow checks, lazy bounded block allocation, selector/alphabet validation, RLE/MTF/BWT bounds, and Huffman lookahead",
+      "mechanism": "Checked stream/block/bit-position/output-counter overflow, deferred block allocation until needed and bounded it against output limits, rejected invalid selectors/alphabets/symbols instead of silent substitution, and hardened RLE arithmetic, MTF bounds, inverse-BWT indexing, and Huffman stale-table/lookahead checks.",
+      "files": [
+        "crates/blaze-bzip2/src/crc.rs",
+        "crates/blaze-bzip2/src/decode.rs",
+        "crates/blaze-bzip2/src/error.rs",
+        "crates/blaze-bzip2/src/huffman.rs",
+        "crates/blaze-bzip2/src/lib.rs",
+        "crates/blaze-bzip2/src/testing.rs",
+        "crates/blaze-bzip2/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained #![no_std] bzip2 decoder; Wave-2 hardening complete in H43 (#3925) and re-verified clean in H92 (#3947)."
+  },
+  "conclusions": [
+    "Deferred bounded block allocation, cumulative output limits, strict selector/alphabet rejection, inverse-BWT indexing, and CRC handling are verified clean with zero remaining P0/P1 issues (#3925, #3947)."
+  ]
+}

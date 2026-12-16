@@ -32,6 +32,7 @@ pub enum KeyOrder {
 }
 
 /// Policy for automatic tabular compression of lists of maps.
+/// Emit ordinary lists of maps when tables could exceed the reader's copied-key budget.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TableMode {
     /// Emit a table for homogeneous lists of `>= 1` non-empty maps, AND for sparse-schema lists
@@ -165,6 +166,7 @@ pub fn write_into<'a, A: Allocator>(
     let mut stack: Vec<WriteFrame<'_, 'a, A>, Alloc<'a>> = Vec::new_in(alloc);
     let mut pending: Option<&Value<A>> = Some(value);
     let mut depth: usize = 0;
+    let mut tables = TableSizes::default();
 
     loop {
         if let Some(current) = pending.take() {
@@ -186,7 +188,7 @@ pub fn write_into<'a, A: Allocator>(
                     let items = list.as_slice();
                     if items.is_empty() {
                         out.push_str("[]");
-                    } else if let Some(cols) = detect_table(items, options, alloc) {
+                    } else if let Some(cols) = detect_table(items, options, alloc, &mut tables) {
                         if depth.saturating_add(2) > options.most_depth {
                             return Err(WriteError {
                                 path: format_write_path(&stack, options.keys, alloc),
@@ -324,10 +326,17 @@ pub fn write_into<'a, A: Allocator>(
     }
 }
 
+#[derive(Default)]
+struct TableSizes {
+    copied_keys: usize,
+    min_bytes: usize,
+}
+
 fn detect_table<'v, 'a, A: Allocator>(
     items: &'v [Value<A>],
     options: WriteOptions,
     alloc: Alloc<'a>,
+    tables: &mut TableSizes,
 ) -> Option<Vec<&'v str, Alloc<'a>>> {
     let min_coverage_pct = match options.tables {
         TableMode::Off => return None,
@@ -341,21 +350,18 @@ fn detect_table<'v, 'a, A: Allocator>(
     let mut seen: BTreeSet<&'v str, Alloc<'a>> = BTreeSet::new_in(alloc);
     let mut cols_insertion: Vec<&'v str, Alloc<'a>> = Vec::new_in(alloc);
     let mut total_present: usize = 0;
+    let mut copied_keys = tables.copied_keys;
+    let mut min_bytes = tables.min_bytes;
 
     for item in items {
         let map = item.as_map()?;
         total_present = total_present.checked_add(map.len())?;
-        match options.keys {
-            KeyOrder::Sorted => {
-                for (k, _) in map.iter() {
-                    let _ = seen.insert(k);
-                }
-            }
-            KeyOrder::Insertion => {
-                for (k, _) in map.iter() {
-                    if seen.insert(k) {
-                        cols_insertion.push(k);
-                    }
+        for (k, _) in map.iter() {
+            copied_keys = copied_keys.checked_add(k.len())?;
+            if seen.insert(k) {
+                min_bytes = min_bytes.checked_add(k.len())?;
+                if options.keys == KeyOrder::Insertion {
+                    cols_insertion.push(k);
                 }
             }
         }
@@ -386,6 +392,14 @@ fn detect_table<'v, 'a, A: Allocator>(
     if !qualify {
         return None;
     }
+
+    // Besides the header names, count a separator (or row opener) and one value byte per cell.
+    // Nested tables contribute their own rows, disjoint from their opening '['.
+    min_bytes = min_bytes.checked_add(total_cells.checked_mul(2)?)?;
+    if copied_keys > Limits::copied_key_budget(min_bytes) {
+        return None;
+    }
+    *tables = TableSizes { copied_keys, min_bytes };
 
     match options.keys {
         KeyOrder::Sorted => {

@@ -335,11 +335,11 @@ impl<E: core::error::Error + 'static, A: Allocator + fmt::Debug> core::error::Er
     }
 }
 
-/// A path to match against the parts from `at` on; `usize::MAX` for one already matched whole.
-struct Todo<A: Allocator> {
-    path: OwnString<A>,
-    dir: bool,
-    at: usize,
+/// Keep both matched prefixes and untested directory entries on the worklist.
+/// Even a chain of literal `./` components can be arbitrarily deep.
+enum Todo<A: Allocator> {
+    Expand { path: OwnString<A>, dir: bool, at: usize },
+    Match { path: OwnString<A>, dir: bool, at: usize },
 }
 
 /// Splits `pattern` into `(scope, rest)`:
@@ -416,22 +416,24 @@ pub fn glob_in<A: Allocator + Clone, T: Tree<A>>(
     let mut todo: OwnVec<Result<Todo<A>, GlobError<T::Error, A>>, A> = OwnVec::new_in(alloc.clone());
     let scope_dir = tree.is_dir(scope.as_str());
     if !parts.is_empty() {
-        fill(tree, &mut todo, &parts, 0, scope.as_str(), scope_dir, &alloc);
+        todo.push(Ok(Todo::Expand { path: scope, dir: scope_dir, at: 0 }));
     }
     while let Some(next) = todo.pop() {
-        let Todo { path, dir, mut at } = match next {
-            Ok(next) => next,
+        let (path, dir, mut at) = match next {
+            Ok(Todo::Match { path, dir, at }) => (path, dir, at),
+            Ok(Todo::Expand { path, dir, at }) => {
+                if at < parts.len() {
+                    fill(tree, &mut todo, &parts, at, path.as_str(), dir, &alloc);
+                } else if !require_dir || dir {
+                    out.push(Ok(path));
+                }
+                continue;
+            }
             Err(e) => {
                 out.push(Err(e));
                 continue;
             }
         };
-        if at == usize::MAX {
-            if !require_dir || dir {
-                out.push(Ok(path));
-            }
-            continue;
-        }
         if parts[at].recursive() {
             let mut last = at;
             while last + 1 < parts.len() && parts[last + 1].recursive() {
@@ -475,11 +477,7 @@ fn fill<A: Allocator + Clone, T: Tree<A>>(
 ) {
     let add = |todo: &mut OwnVec<Result<Todo<A>, GlobError<T::Error, A>>, A>, next: OwnString<A>| {
         let next_dir = tree.is_dir(next.as_str());
-        if at + 1 == parts.len() {
-            todo.push(Ok(Todo { path: next, dir: next_dir, at: usize::MAX }));
-        } else {
-            fill(tree, todo, parts, at + 1, next.as_str(), next_dir, alloc);
-        }
+        todo.push(Ok(Todo::Expand { path: next, dir: next_dir, at: at + 1 }));
     };
     let part = &parts[at];
     let curdir = path == ".";
@@ -497,7 +495,7 @@ fn fill<A: Allocator + Clone, T: Tree<A>>(
                     let child = if curdir { name } else { join_path(path, name.as_str(), alloc.clone()) };
                     // glob follows a link to learn whether it is a directory.
                     let child_dir = is_dir || tree.is_dir(child.as_str());
-                    todo.push(Ok(Todo { path: child, dir: child_dir, at }));
+                    todo.push(Ok(Todo::Match { path: child, dir: child_dir, at }));
                 }
                 if part.leading_dot() {
                     for special in [".", ".."] {

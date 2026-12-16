@@ -633,14 +633,44 @@ fn expanded_keys_have_one_budget_across_tables_and_skip_absences() {
             text.push_str("]]");
         }
         text.push(']');
-        let limits = Limits { most_bytes: text.len(), ..Limits::SHIPPED };
-        let result = read(text.as_bytes(), limits, heap());
-        if last == "_" {
-            assert!(result.is_ok());
-        } else {
-            assert_eq!(result.unwrap_err().what, What::TooLarge { len: 65_792, most: 65_536 });
+        for most_bytes in [text.len(), Limits::SHIPPED.most_bytes, usize::MAX] {
+            let limits = Limits { most_bytes, ..Limits::SHIPPED };
+            let result = read(text.as_bytes(), limits, heap());
+            if last == "_" {
+                assert!(result.is_ok());
+            } else {
+                assert_eq!(result.unwrap_err().what, What::TooLarge { len: 65_792, most: 65_536 });
+            }
         }
     }
+}
+
+#[test]
+fn long_repeated_columns_stay_readable_after_writing() {
+    assert_eq!(Limits::copied_key_budget(8192), 131_072);
+    assert_eq!(Limits::copied_key_budget(usize::MAX), 256 << 20);
+    let mut rows = Vec::new_in(heap());
+    for _ in 0..257 {
+        let mut key = String::new_in(heap());
+        for _ in 0..256 {
+            key.push('a');
+        }
+        let mut map = Map::new_in(heap());
+        map.insert(key, V::Null);
+        rows.push(V::Map(map));
+    }
+    let mut first = V::List(rows);
+    let text = round_trip(&first);
+    assert!(text.as_str().starts_with("[{"));
+
+    // Both tables fit alone. Together they exceed the shared budget by one key.
+    let second = first.as_list_mut().unwrap().split_off(128);
+    let mut siblings = Vec::new_in(heap());
+    siblings.push(first);
+    siblings.push(V::List(second));
+    let text = round_trip(&V::List(siblings));
+    assert!(text.as_str().starts_with("[[["));
+    assert!(text.as_str().contains("]] [{"));
 }
 
 #[test]
