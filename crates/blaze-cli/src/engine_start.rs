@@ -3054,7 +3054,7 @@ fn run_program_with(
                 root, &mut names, &mut ids, typed, hosted, heap, alloc, watch, &[],
                 crate::run_parent::command_make_watch(), None, backing_heads.clone(), None, impl_shelf,
             );
-            return windows_run::run_jit(local, cx, launch, picked.bin, front, hosted, heap);
+            return windows_run::run_jit(local, cx, launch, picked.bin, overrides.launcher, front, hosted, heap);
         }
         let caps = launch.cap_flags;
         let mut policy = crate::fast_run::FastRunPolicy::with_mode(fast_mode);

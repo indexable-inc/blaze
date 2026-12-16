@@ -85,7 +85,7 @@ use crate::front2::builtins_shim::BoundRef;
 use crate::guarded::{Covariant, Guarded, SharedVec, dedup_sorted, guard};
 use crate::run::make_one::quotient_arguments;
 use crate::run::make_one::session::{self, CompileSession, MachineDeclarations};
-use crate::symbols::{static_symbol, tls_symbol};
+use crate::symbols::{TlsAbi, static_symbol, tls_symbol};
 
 /// Magic + format version for bottom-up Merkle-keyed per-SCC post-LTO records (`Namespace::LOCAL`).
 pub const LTO_SCC_CACHE_MAGIC: &[u8; 8] = b"BLZOLT01";

@@ -46,8 +46,8 @@ pub(super) fn test_entry(
     }
     let sealed = seal(body).map_err(|_| RunModeError::NotBuilt { what: "Windows test entry record" })?;
     let bytes = encoded(&sealed, alloc);
-    let record = RecordId(blaze_blake3::hash(&bytes));
-    let view = read_record(&bytes).map_err(|why| RunModeError::Decode { record, why })?;
+    let record = RecordId(blaze_blake3::hash(bytes.as_slice()));
+    let view = read_record(bytes.as_slice()).map_err(|why| RunModeError::Decode { record, why })?;
     let unwind = view.unwind().map_err(|why| RunModeError::Unwind { record, why })?;
     let at = At { code: memory.reserve(view.code().len(), 16)?, relro: memory.reserve(0, 8)? };
     let name = CodeSymbol::of_name("blaze_windows_test_entry");

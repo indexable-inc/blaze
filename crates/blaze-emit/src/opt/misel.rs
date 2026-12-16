@@ -15224,6 +15224,12 @@ mod tests {
             &mut f, &ra, 0, 16, false, false, false, false, 0, 0, &[], alloc,
         ).expect("Windows leaf frame");
         assert_eq!(frame.unwind_frame, Some(blaze_code::unwind::Frame { x_pairs: 0x11, d_pairs: 8 }));
+        // The PE unwinder decodes the final instructions. Exercise the
+        // post-RA pairing and scheduling passes that run after frame layout.
+        let machine = Machine { arch: Arch::Arm64, os: Os::Windows, features: 0 };
+        super::optimize_mfunc(&mut f, alloc);
+        super::optimize_edge_csel_post_ra(&mut f, alloc);
+        super::schedule_mfunc(&mut f, super::TargetModel::from_machine(machine), alloc);
         let encoded = super::mencode(&f, alloc).expect("Windows leaf encodes");
         // Same sparse frame as blaze-export's windows_arm64_unwind_restores_sparse_integer_and_vector_pairs.
         assert_eq!(encoded.words.as_slice(), &[

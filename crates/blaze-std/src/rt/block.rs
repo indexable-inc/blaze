@@ -249,16 +249,40 @@ impl Drop for WindowsEnvironment {
 /// Validate the entire environment, including values. Dropping an entry could
 /// hide an inherited policy. Never include environment contents in a diagnostic.
 #[cfg(any(windows, test))]
-fn parse_windows_env_block(rest: &[u16], mut on_entry: impl FnMut(&[u16])) {
+fn parse_windows_env_block<A: core::alloc::Allocator>(
+    mut rest: &[u16],
+    slab: &mut blaze_own::Vec<u8, A>,
+    spans: &mut blaze_own::Vec<(usize, usize), A>,
+) -> Result<(), &'static str> {
     const EQUALS: u16 = 0x3d;
-    for terminated in rest.split_inclusive(|&unit| unit == 0) {
-        let Some(entry) = terminated.strip_suffix(&[0]) else { break };
+    loop {
+        let Some(nul) = rest.iter().position(|&u| u == 0) else {
+            return Err("bstd::entry: unterminated Windows environment block");
+        };
+        let (entry, tail) = rest.split_at(nul);
         if entry.is_empty() {
-            break;
+            return Ok(());
         }
-        if entry.first().copied() != Some(EQUALS) {
-            on_entry(entry);
+        if !entry.contains(&EQUALS) {
+            return Err("bstd::entry: missing name separator in Windows environment");
         }
+        // Per-drive entries such as `=C:=...` are hidden from Env.
+        let hidden = entry.first().copied() == Some(EQUALS);
+        let start = slab.len();
+        let mut utf8 = [0u8; 4];
+        for decoded in core::char::decode_utf16(entry.iter().copied()) {
+            let Ok(ch) = decoded else {
+                return Err("bstd::entry: unpaired UTF-16 surrogate in Windows environment");
+            };
+            if !hidden {
+                slab.extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes());
+            }
+        }
+        if !hidden {
+            slab.push(0);
+            spans.push((start, slab.len() - start));
+        }
+        rest = &tail[1..];
     }
 }
 

@@ -198,9 +198,10 @@ fn arm64_promotes_the_live_entry_thunk() {
             body.code.extend_from_slice(&RET.to_le_bytes());
         }
         let bytes = encoded(&seal(body).expect("seal leaf"), alloc);
-        let record = RecordId(blaze_blake3::hash(&bytes));
+        let bytes = bytes.as_slice();
+        let record = RecordId(blaze_blake3::hash(bytes));
         let total = u64::try_from(bytes.len()).expect("record length");
-        Down::Bytes { record, at: 0, total, part: &bytes }.encode(id, &mut wire).expect("inline");
+        Down::Bytes { record, at: 0, total, part: bytes }.encode(id, &mut wire).expect("inline");
         let (message, action) = if id == 2 {
             (Down::Publish { slot, tier: Tier::Zero, record }, Act::Place { slot: entry, record })
         } else {
@@ -573,10 +574,11 @@ fn run_lazy(
     let slot = Slot(7);
     let pairs = [Declared { symbol, slot }];
     let bytes = encoded(&seal(body).expect("seal ARM64 entry"), alloc);
-    let record = RecordId(blaze_blake3::hash(&bytes));
+    let bytes = bytes.as_slice();
+    let record = RecordId(blaze_blake3::hash(bytes));
     let total = u64::try_from(bytes.len()).expect("record length");
     let mut reply = Vec::new_in(alloc);
-    Down::Bytes { record, at: 0, total, part: &bytes }.encode(1, &mut reply).expect("inline code");
+    Down::Bytes { record, at: 0, total, part: bytes }.encode(1, &mut reply).expect("inline code");
     Down::Declare { pairs: List::of(&pairs) }.encode(2, &mut reply).expect("declare entry");
     let mut id = 3;
     let mut child_reply = Vec::new_in(alloc);
@@ -605,9 +607,10 @@ fn run_lazy(
             leaf.code.extend_from_slice(&RET.to_le_bytes());
         }
         let bytes = encoded(&seal(leaf).expect("seal leaf"), alloc);
-        let record = RecordId(blaze_blake3::hash(&bytes));
+        let bytes = bytes.as_slice();
+        let record = RecordId(blaze_blake3::hash(bytes));
         let total = u64::try_from(bytes.len()).expect("leaf length");
-        Down::Bytes { record, at: 0, total, part: &bytes }.encode(id + 1, &mut child_reply).expect("inline leaf");
+        Down::Bytes { record, at: 0, total, part: bytes }.encode(id + 1, &mut child_reply).expect("inline leaf");
         Down::Publish { slot, tier: Tier::Zero, record }.encode(id + 2, &mut child_reply).expect("publish leaf");
     }
     if !templates.is_empty() {

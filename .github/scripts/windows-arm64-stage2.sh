@@ -73,6 +73,15 @@ if [[ "$status" == 0 || "$status" == 42 || "$output" != *"cannot enforce inherit
   exit 1
 fi
 
+# An explicit launcher cannot silently fall back to the sibling. An absolute
+# path with a parent traversal fails Windows' local drive path validation.
+status=0
+output=$(BLAZE_LAUNCHER='C:\..\invalid.exe' "${jit[@]}" 2>&1) || status=$?
+if [[ "$status" == 0 || "$status" == 42 || "$output" != *"fully qualified local BLAZE_LAUNCHER path"* ]]; then
+  echo "::error::unexpected launcher override result ($status) '$output'" >&2
+  exit 1
+fi
+
 status=0
 output=$("${jit[@]}") || status=$?
 if [[ "$status" != 42 || "${output//$'\r'/}" != $'windows jit cleanup 1\nwindows jit cleanup 2' ]]; then
@@ -84,7 +93,8 @@ fi
 # ABIs and a real unwind. An explicit exit(101) must not pass should_panic.
 suite=("$cli" test --offline --workers 1 --bin windows-jit)
 status=0
-output=$(BLAZE_TEST_PARENT_ONLY=private "${suite[@]}" 2>&1) || status=$?
+# Confined tests always use the trusted sibling, ignoring run overrides.
+output=$(BLAZE_LAUNCHER='C:\..\invalid.exe' BLAZE_TEST_PARENT_ONLY=private "${suite[@]}" 2>&1) || status=$?
 printf '%s\n' "$output"
 if [[ "$status" != 0 || "$output" != *"ran 3: 3 passed, 0 failed"* ]]; then
   echo "::error::unexpected Windows test result ($status)" >&2

@@ -373,8 +373,16 @@ pub fn freestanding_units<'a>(
     graph: &'a UnitGraph<'_>,
     lock: &'a Lock<'_>,
     members: &[Member<'a>],
-    toolchain: ToolchainView<'a>,
-    triple: &'a str,
+    alloc: Alloc<'a>,
+) -> Result<UnitCrates<'a>, UnitsError<'a>> {
+    with alloc = alloc { collect_units(graph, lock, members, None) }
+}
+
+fn collect_units<'a>(
+    graph: &'a UnitGraph<'_>,
+    lock: &'a Lock<'_>,
+    members: &[Member<'a>],
+    installed: Option<(ToolchainView<'a>, &'a str)>,
 ) -> Result<UnitCrates<'a>, UnitsError<'a>> using alloc: Alloc<'a> {
     let units = graph.units.as_slice();
     // Both sides of the graph share the first directory declared for each package.

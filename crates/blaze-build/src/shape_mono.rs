@@ -1597,14 +1597,14 @@ mod tests {
         let mut table = ShapeDeduper::new_in(arena.alloc());
         let abis = [ARM, X86, TargetAbi::AppleArm64, TargetAbi::WindowsArm64];
         for arg in &args {
-            for abi in [ARM, X86, TargetAbi::AppleArm64] {
+            for abi in abis {
                 table.push(QuotientKey::new(ItemKey(9), abi, arg, Ok(PURE)));
             }
         }
         assert_eq!(table.stats().canonical_shapes, (args.len() * abis.len()) as u64);
         for (i, arg) in args.iter().enumerate() {
             let id = table.push(QuotientKey::new(ItemKey(9), ARM, arg, Ok(PURE)));
-            assert_eq!(id, CanonicalShapeId(i * 3));
+            assert_eq!(id, CanonicalShapeId(i * abis.len()));
         }
     }
 

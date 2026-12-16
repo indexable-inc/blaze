@@ -5860,7 +5860,7 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
                 };
                 let (made, direct_attempt) = make_body_entry_with_vtables(
                     built.body, &names, &mut carried, routines, &mut declared, &read_list, built.traps,
-                    work.isa, fn_alloc,
+                    work.isa, work.builder_meta.as_ref().is_some_and(Builder::windows_hosted_tls), fn_alloc,
                 ).map_err(|error| RunError::CodeRecord { function: name(), error })?;
                 if work.isa.arch == blaze_emit::Arch::Arm64 {
                     work.direct_isel_stats.record(direct_attempt);
