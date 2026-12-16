@@ -88,9 +88,6 @@ impl Messages for Moves {
 pub struct Chan<T, A: Allocator, M: Messages = Copies> {
     name: &'static str,
     queue: Queue<T, A>,
-    /// Slow-path parking gate: never touched on the fast path unless a waiter is parked or the
-    /// channel is closing.
-    wait_lock: Lock<()>,
     send_waiters: CachePadded<AtomicUsize>,
     recv_waiters: CachePadded<AtomicUsize>,
     not_empty: Signal,
@@ -132,7 +129,7 @@ pub struct Closed<T> {
 pub enum SendError<T> {
     /// The channel is closed.
     Closed(Closed<T>),
-    /// It was full ([`Chan::try_send`] only).
+    /// No back slot could be claimed immediately ([`Chan::try_send`] only).
     Full { chan: &'static str, value: T },
     /// The wait for room stopped so.
     Stopped { value: T, stopped: Stopped },
@@ -143,7 +140,7 @@ pub enum SendError<T> {
 pub enum RecvError {
     /// The channel is closed and empty.
     Closed { chan: &'static str },
-    /// It was empty ([`Chan::try_recv`] only).
+    /// No front value could be claimed immediately ([`Chan::try_recv`] only).
     Empty { chan: &'static str },
     /// The wait for a value stopped so.
     Stopped(Stopped),
@@ -230,10 +227,12 @@ pub(crate) enum Offer<T> {
     Closed(T),
 }
 
-/// Why [`Queue::take`] had none.
+/// Why [`Queue::try_pop`] had none.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Take {
     Empty,
+    /// The front is reserved but unpublished, or another receiver won the race.
+    Pending,
     Closed,
 }
 
@@ -290,6 +289,7 @@ impl<T, A: Allocator> Queue<T, A> {
     /// Lock-free MPMC enqueue: writes `value` into the next free slot if open and not full.
     pub(crate) fn try_push(&self, value: T) -> Result<(), Offer<T>> {
         let mut raw_tail = self.tail.load(Ordering::Relaxed);
+        let mut spin = SpinWait::new();
         loop {
             if (raw_tail & CLOSED_BIT) != 0 {
                 return Err(Offer::Closed(value));
@@ -304,7 +304,7 @@ impl<T, A: Allocator> Queue<T, A> {
             let diff = seq.wrapping_sub(want).cast_signed();
             if diff == 0 {
                 let next_raw = pos.wrapping_add(1) << 1;
-                match self.tail.compare_exchange_weak(
+                match self.tail.compare_exchange(
                     raw_tail,
                     next_raw,
                     Ordering::AcqRel,
@@ -328,11 +328,10 @@ impl<T, A: Allocator> Queue<T, A> {
                 if (now_tail & CLOSED_BIT) != 0 {
                     return Err(Offer::Closed(value));
                 }
-                if now_tail != raw_tail {
-                    raw_tail = now_tail;
-                    continue;
+                if now_tail == raw_tail {
+                    return Err(Offer::Full(value));
                 }
-                return Err(Offer::Full(value));
+                raw_tail = now_tail;
             } else {
                 let now_tail = self.tail.load(Ordering::Relaxed);
                 #[cfg(test)]
@@ -341,11 +340,19 @@ impl<T, A: Allocator> Queue<T, A> {
                 }
                 raw_tail = now_tail;
             }
+            // Competing producers must not keep a sender inside this attempt
+            // indefinitely, bypassing its deadline and cancellation checks.
+            if raw_tail & CLOSED_BIT != 0 {
+                return Err(Offer::Closed(value));
+            }
+            if !spin.pause() {
+                return Err(Offer::Full(value));
+            }
         }
     }
 
-    /// Lock-free MPMC dequeue: pops the oldest value, draining any in-flight producers before
-    /// reporting [`Take::Closed`].
+    /// Never wait for a producer. A successful tail CAS commits to publishing the slot
+    /// even across close, so only a closed tail equal to the head proves a full drain.
     pub(crate) fn try_pop(&self) -> Result<T, Take> {
         let mut pos = self.head.load(Ordering::Acquire);
         let mut spin = SpinWait::new();
@@ -356,10 +363,9 @@ impl<T, A: Allocator> Queue<T, A> {
             };
             let seq = slot.seq.load(Ordering::Acquire);
             let want = pos.wrapping_mul(2).wrapping_add(1);
-            let diff = seq.wrapping_sub(want).cast_signed();
-            if diff == 0 {
+            if seq == want {
                 let next_pos = pos.wrapping_add(1);
-                match self.head.compare_exchange_weak(
+                match self.head.compare_exchange(
                     pos,
                     next_pos,
                     Ordering::AcqRel,
@@ -377,35 +383,20 @@ impl<T, A: Allocator> Queue<T, A> {
                     }
                     Err(observed) => pos = observed,
                 }
-            } else if diff < 0 {
-                let raw_tail = self.tail.load(Ordering::Acquire);
-                let tail_pos = raw_tail >> 1;
-                let closed = (raw_tail & CLOSED_BIT) != 0;
-                if tail_pos.wrapping_sub(pos).cast_signed() <= 0 {
-                    let now_head = self.head.load(Ordering::Acquire);
-                    if now_head != pos {
-                        pos = now_head;
-                        continue;
-                    }
-                    return Err(if closed { Take::Closed } else { Take::Empty });
-                }
-                let now_head = self.head.load(Ordering::Acquire);
-                if now_head != pos {
-                    pos = now_head;
-                    continue;
-                }
-                if closed {
-                    // A producer claimed `pos` before `close()` and is finishing writing `T` +
-                    // publishing `slot.seq`. Yield until it publishes or another consumer pops it
-                    // so a closed channel never loses an in-flight message.
-                    if !spin.spin() {
-                        spin = SpinWait::new();
-                    }
-                    continue;
-                }
-                return Err(Take::Empty);
             } else {
-                pos = self.head.load(Ordering::Acquire);
+                let raw_tail = self.tail.load(Ordering::Acquire);
+                let now_head = self.head.load(Ordering::Acquire);
+                if now_head == pos {
+                    if raw_tail >> 1 != pos {
+                        return Err(Take::Pending);
+                    }
+                    return Err(if raw_tail & CLOSED_BIT != 0 { Take::Closed } else { Take::Empty });
+                }
+                pos = now_head;
+            }
+            // Bound retries even under continuous competing head advances.
+            if !spin.pause() {
+                return Err(Take::Pending);
             }
         }
     }
@@ -455,7 +446,6 @@ impl<T, A: Allocator, M: Messages> Chan<T, A, M> {
         Chan {
             name,
             queue: Queue::slipped(capacity, alloc, plant, slip),
-            wait_lock: Lock::new(name, ()),
             send_waiters: CachePadded::new(AtomicUsize::new(0)),
             recv_waiters: CachePadded::new(AtomicUsize::new(0)),
             not_empty: Signal::new(name),
@@ -481,12 +471,21 @@ impl<T, A: Allocator, M: Messages> Chan<T, A, M> {
         self.name
     }
 
+    // Each waiter uses a private lock so neither notification nor Signal's lock
+    // reacquisition can block behind a producer suspended inside try_push.
+    // The Release slot store and paired fences protect registration.
+    // If a notify races the final predicate check and entry to Signal::wait_for,
+    // wait_ready rechecks the slot within the same bounded cancellation slice.
     #[inline]
     fn wake_receiver_if_waiting(&self) {
         fence(Ordering::SeqCst);
         if self.recv_waiters.load(Ordering::Relaxed) > 0 {
-            let _guard = self.wait_lock.lock_briefly();
-            self.not_empty.notify_one();
+            if self.queue.tail.load(Ordering::Acquire) & CLOSED_BIT != 0 {
+                // All receivers must recheck for drain after a late publication.
+                self.not_empty.notify_all();
+            } else {
+                self.not_empty.notify_one();
+            }
         }
     }
 
@@ -494,7 +493,6 @@ impl<T, A: Allocator, M: Messages> Chan<T, A, M> {
     fn wake_sender_if_waiting(&self) {
         fence(Ordering::SeqCst);
         if self.send_waiters.load(Ordering::Relaxed) > 0 {
-            let _guard = self.wait_lock.lock_briefly();
             self.not_full.notify_one();
         }
     }
@@ -529,7 +527,10 @@ impl<T, A: Allocator, M: Messages> Chan<T, A, M> {
                 }
             });
             return match (sent, held) {
-                (Ok(Ok(())), _) => Ok(()),
+                (Ok(Ok(())), _) => {
+                    self.wake_receiver_if_waiting();
+                    Ok(())
+                }
                 (Ok(Err(value)), _) => Err(SendError::Closed(Closed { chan, value })),
                 (Err(stopped), Some(value)) => Err(SendError::Stopped { value, stopped }),
                 (Err(stopped), None) => unreachable!("bstd::sync::chan {chan}: a stopped send kept its value ({stopped})"),
@@ -548,7 +549,7 @@ impl<T, A: Allocator, M: Messages> Chan<T, A, M> {
                     Err(Offer::Full(value)) => held = Some(value),
                 }
             }
-            if let Err(stopped) = cx.check() {
+            if let Err(stopped) = cx.stopped(io) {
                 let value = match held {
                     Some(v) => v,
                     None => unreachable!("bstd::sync::chan {chan}: a stopped send kept its value ({stopped})"),
@@ -560,7 +561,7 @@ impl<T, A: Allocator, M: Messages> Chan<T, A, M> {
         self.send_waiters.fetch_add(1, Ordering::SeqCst);
         let waiter = WaiterGuard(&self.send_waiters);
         fence(Ordering::SeqCst);
-        let sent = wait_ready(cx, &self.wait_lock, &self.not_full, |_| {
+        let sent = wait_ready(cx, &Lock::new(chan, ()), &self.not_full, |_| {
             let value = held.take()?;
             match self.queue.try_push(value) {
                 Ok(()) => Some(Ok(())),
@@ -608,17 +609,20 @@ impl<T, A: Allocator, M: Messages> Chan<T, A, M> {
                 return Ok(value);
             }
             Err(Take::Closed) => return Err(RecvError::Closed { chan }),
-            Err(Take::Empty) => {}
+            Err(Take::Empty | Take::Pending) => {}
         }
         let io = cx.io();
         if io.with_sim(|_| ()).is_some() {
             let got = cx.wait_for(io, || match self.queue.try_pop() {
                 Ok(value) => Some(Ok(value)),
                 Err(Take::Closed) => Some(Err(RecvError::Closed { chan })),
-                Err(Take::Empty) => None,
+                Err(Take::Empty | Take::Pending) => None,
             });
             return match got {
-                Ok(Ok(value)) => Ok(value),
+                Ok(Ok(value)) => {
+                    self.wake_sender_if_waiting();
+                    Ok(value)
+                }
                 Ok(Err(closed)) => Err(closed),
                 Err(stopped) => Err(RecvError::Stopped(stopped)),
             };
@@ -626,24 +630,24 @@ impl<T, A: Allocator, M: Messages> Chan<T, A, M> {
         // Brief bounded spin before parking to catch tight producer/consumer handoffs lock-free.
         let mut spin = SpinWait::new();
         while spin.pause() {
+            cx.stopped(io).map_err(RecvError::Stopped)?;
             match self.queue.try_pop() {
                 Ok(value) => {
                     self.wake_sender_if_waiting();
                     return Ok(value);
                 }
                 Err(Take::Closed) => return Err(RecvError::Closed { chan }),
-                Err(Take::Empty) => {}
+                Err(Take::Empty | Take::Pending) => {}
             }
-            cx.check().map_err(RecvError::Stopped)?;
         }
         // Slow path: Dekker waiter registration + condition wait on `not_empty`.
         self.recv_waiters.fetch_add(1, Ordering::SeqCst);
         let waiter = WaiterGuard(&self.recv_waiters);
         fence(Ordering::SeqCst);
-        let got = wait_ready(cx, &self.wait_lock, &self.not_empty, |_| match self.queue.try_pop() {
+        let got = wait_ready(cx, &Lock::new(chan, ()), &self.not_empty, |_| match self.queue.try_pop() {
             Ok(value) => Some(Ok(value)),
             Err(Take::Closed) => Some(Err(RecvError::Closed { chan })),
-            Err(Take::Empty) => None,
+            Err(Take::Empty | Take::Pending) => None,
         });
         drop(waiter);
         match got {
@@ -664,7 +668,7 @@ impl<T, A: Allocator, M: Messages> Chan<T, A, M> {
                 self.wake_sender_if_waiting();
                 Ok(value)
             }
-            Err(Take::Empty) => Err(RecvError::Empty { chan }),
+            Err(Take::Empty | Take::Pending) => Err(RecvError::Empty { chan }),
             Err(Take::Closed) => Err(RecvError::Closed { chan }),
         }
     }
@@ -673,7 +677,6 @@ impl<T, A: Allocator, M: Messages> Chan<T, A, M> {
     pub fn close(&self) {
         self.queue.close_concurrent();
         fence(Ordering::SeqCst);
-        let _guard = self.wait_lock.lock_briefly();
         self.not_empty.notify_all();
         self.not_full.notify_all();
     }
@@ -729,6 +732,72 @@ mod vyukov_tests {
     use blaze_own::testing::TestHeap;
 
     use super::*;
+
+    /// Pause the first producer immediately after its successful tail CAS.
+    #[cfg(not(blaze_check))]
+    fn pending_front() -> OwnedChan<u32, TestHeap> {
+        let chan = owned("test.pending", NonZeroUsize::new(2).expect("two"), TestHeap);
+        assert_eq!(chan.queue.tail.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Relaxed), Ok(0));
+        chan
+    }
+
+    #[cfg(not(blaze_check))]
+    #[test]
+    fn reserved_front_is_pending_across_close_and_drains_in_order() {
+        let mut chan = pending_front();
+        let empty = Err(RecvError::Empty { chan: chan.name() });
+        assert_eq!(chan.queue.try_pop(), Err(Take::Pending));
+        assert_eq!(chan.try_recv(), empty);
+        chan.try_send(22).expect("second producer publishes first");
+        chan.close();
+        assert_eq!(chan.queue.try_pop(), Err(Take::Pending));
+        assert_eq!(chan.try_recv(), empty);
+        assert!(matches!(chan.try_send(33), Err(SendError::Closed(Closed { value: 33, .. }))));
+
+        let io = crate::io::Io::sim(7);
+        let cx = io.cx(core::time::Duration::from_millis(5), crate::mem::TASK_FRAME).expect("context");
+        cx.stopped(cx.io()).expect("deadline starts in the future");
+        assert!(matches!(chan.recv(&cx), Err(RecvError::Stopped(Stopped::Deadline { .. }))));
+
+        let slot = chan.queue.slots.first_mut().expect("reserved front");
+        slot.val.get_mut().write(11);
+        slot.seq.store(1, Ordering::Release);
+        assert_eq!(chan.try_recv(), Ok(11));
+        assert_eq!(chan.try_recv(), Ok(22));
+        assert_eq!(chan.try_recv(), Err(RecvError::Closed { chan: chan.name() }));
+    }
+
+    #[cfg(not(blaze_check))]
+    #[test]
+    fn cancellation_interrupts_a_parked_receiver_after_close() {
+        use crate::{
+            cx::CancelSource,
+            mem::TASK_FRAME,
+            task::tests::{all_parked, flat, native, root_on, stopped},
+        };
+
+        let chan = pending_front();
+        chan.close();
+        let running = flat(2);
+        let io = native();
+        let cx = root_on(&io, running.pool());
+        all_parked(running.pool());
+        let cancel = CancelSource::new();
+        let scope = cx.scope();
+        let task = scope.must_overlap("pending.recv", TASK_FRAME, |worker| {
+            Ok::<_, &'static str>(chan.recv(&worker.with_cancel_token(&cancel.token())))
+        }).expect("receiver");
+        while chan.recv_waiters.load(Ordering::Acquire) == 0 {
+            cx.stopped(cx.io()).expect("receiver registers before the root deadline");
+            std::thread::yield_now();
+        }
+        cancel.cancel();
+        assert!(matches!(task.join(&cx), Ok(Err(RecvError::Stopped(Stopped::Cancelled { .. })))));
+        assert_eq!(scope.join(&cx), Ok(()));
+        assert_eq!(chan.recv_waiters.load(Ordering::Acquire), 0);
+        drop(cx);
+        stopped(running);
+    }
 
     #[cfg(not(blaze_check))]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1086,7 +1155,7 @@ mod vyukov_tests {
                 match q.try_pop() {
                     Ok(v) => got.push(v),
                     Err(Take::Closed) => break,
-                    Err(Take::Empty) => model_yield(),
+                    Err(Take::Empty | Take::Pending) => model_yield(),
                 }
             }
             let s1 = p1.join().expect("p1");

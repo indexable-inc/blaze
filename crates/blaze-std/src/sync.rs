@@ -292,10 +292,10 @@ pub(crate) fn wait_ready<T, R>(
             if let Some(got) = ready(&mut held) {
                 return Ok(got);
             }
-            if let Some(deadline) = deadline
-                && deadline.passed(io.now())
-            {
-                return Err(Stopped::Deadline { span: cx.name(), at: deadline.get() });
+            if let Some(deadline) = deadline {
+                if deadline.passed(io.now()) {
+                    return Err(Stopped::Deadline { span: cx.name(), at: deadline.get() });
+                }
             }
         }
     })

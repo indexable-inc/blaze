@@ -568,7 +568,7 @@ struct MsghdrX {
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn sendmsg_x(s: c_int, msgp: *const MsghdrX, cnt: c_uint, flags: c_int) -> isize;
-    fn recvmsg_x(s: c_int, msgp: *const MsghdrX, cnt: c_uint, flags: c_int) -> isize;
+    fn recvmsg_x(s: c_int, msgp: *mut MsghdrX, cnt: c_uint, flags: c_int) -> isize;
 }
 
 #[cfg(target_os = "macos")]
@@ -656,7 +656,9 @@ pub(crate) fn recv(socket: &UdpSocket, batch: &mut Batch, slots: Slots) -> io::R
             msg.msg_control = messages.controls[n].0.as_mut_ptr().cast();
             msg.msg_controllen = CONTROL as _;
         }
-        recv_into(socket, &mut messages, most)?
+        // The headers contain raw pointers into names and controls. Keep those fields
+        // outside the mutable borrows passed to the syscall adapter.
+        recv_into(socket, &mut messages.msgs, &mut messages.got, most)?
     };
     let base = batch.bytes.spare_capacity_mut().as_mut_ptr();
     // Each message's bytes moved down to follow the last's, so the batch's bytes are its runs
@@ -691,11 +693,12 @@ pub(crate) fn recv(socket: &UdpSocket, batch: &mut Batch, slots: Slots) -> io::R
 #[cfg(target_os = "linux")]
 fn recv_into(
     socket: &UdpSocket,
-    messages: &mut Messages,
+    msgs: &mut [net::msghdr; MESSAGES],
+    received: &mut [(usize, c_int); MESSAGES],
     most: usize,
 ) -> io::Result<usize> {
     let mut mmsgs = [net::mmsghdr::ZERO; MESSAGES];
-    for (to, from) in mmsgs.iter_mut().zip(&messages.msgs[..most]) {
+    for (to, from) in mmsgs.iter_mut().zip(&msgs[..most]) {
         // A copy of a header whose pointers point into `messages` and the batch.
         to.msg_hdr = *from;
     }
@@ -714,8 +717,8 @@ fn recv_into(
             Ok(n) => {
                 for (at, mmsg) in mmsgs[..n].iter().enumerate() {
                     // The kernel's view of the header: its address and control lengths.
-                    messages.msgs[at] = mmsg.msg_hdr;
-                    messages.got[at] = (mmsg.msg_len as usize, mmsg.msg_hdr.msg_flags);
+                    msgs[at] = mmsg.msg_hdr;
+                    received[at] = (mmsg.msg_len as usize, mmsg.msg_hdr.msg_flags);
                 }
                 return Ok(n);
             }
@@ -728,7 +731,8 @@ fn recv_into(
 #[cfg(target_os = "macos")]
 fn recv_into(
     socket: &UdpSocket,
-    messages: &mut Messages,
+    msgs: &mut [net::msghdr; MESSAGES],
+    received: &mut [(usize, c_int); MESSAGES],
     most: usize,
 ) -> io::Result<usize> {
     let mut xs = [MsghdrX {
@@ -741,22 +745,23 @@ fn recv_into(
         msg_flags: 0,
         msg_datalen: 0,
     }; MESSAGES];
-    for (to, from) in xs.iter_mut().zip(&messages.msgs[..most]) {
+    for (to, from) in xs.iter_mut().zip(&msgs[..most]) {
         *to = to_x(from);
     }
     loop {
-        // SAFETY: as Linux's `recvmmsg`.
+        // SAFETY: as Linux's `recvmmsg`. The kernel also writes lengths and flags
+        // back into the exclusively borrowed headers.
         let got =
-            unsafe { recvmsg_x(socket.as_raw_fd(), xs.as_ptr(), most as c_uint, 0) };
+            unsafe { recvmsg_x(socket.as_raw_fd(), xs.as_mut_ptr(), most as c_uint, 0) };
         match got {
             n if n >= 0 => {
                 let n = n as usize;
                 for (at, x) in xs[..n].iter().enumerate() {
-                    let msg = &mut messages.msgs[at];
+                    let msg = &mut msgs[at];
                     msg.msg_namelen = x.msg_namelen;
                     msg.msg_controllen = x.msg_controllen;
                     msg.msg_flags = x.msg_flags;
-                    messages.got[at] = (x.msg_datalen, x.msg_flags);
+                    received[at] = (x.msg_datalen, x.msg_flags);
                 }
                 return Ok(n);
             }
@@ -773,6 +778,17 @@ fn recv_into(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_and_datagram_sockets_are_close_on_exec() {
+        use std::os::fd::AsRawFd as _;
+
+        let tcp = crate::net::stream_socket(net::AF_INET).unwrap();
+        let udp = bind("127.0.0.1:0".parse().unwrap(), Options::default()).unwrap();
+        for raw in [tcp.as_raw_fd(), udp.as_raw_fd()] {
+            assert!(blaze_sys::posix::io::close_on_exec(Fd::new(raw)).unwrap());
+        }
+    }
 
     /// The private calls this module makes on macOS are in libSystem (rule macos-private-apis):
     /// a system that drops them fails here, by name.

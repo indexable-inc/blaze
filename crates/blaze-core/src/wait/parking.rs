@@ -96,12 +96,14 @@ pub(crate) fn park<K: Futex, C: Clock>(
         // The only other state is a token that came since the look above: taken.
         if word.compare_exchange(EMPTY, PARKED, Ordering::AcqRel, Ordering::Acquire).is_err() {
             kernel.switch();
-            word.store(EMPTY, Ordering::Relaxed);
+            // Another unpark may have published a second token since the failed
+            // compare. Acquire the release whose token we actually consume.
+            _ = word.swap(EMPTY, Ordering::Acquire);
             return Ok(Waited::Ready(()));
         }
     } else {
         if word.load(Ordering::Acquire) == NOTIFIED {
-            word.store(EMPTY, Ordering::Relaxed);
+            _ = word.swap(EMPTY, Ordering::Acquire);
             return Ok(Waited::Ready(()));
         }
         kernel.switch();
@@ -542,7 +544,8 @@ mod theorems {
             (Ended::Done(Ok(Waited::Ready(()))), Ended::Done(())) => tape.reached("a park that took the token"),
             (Ended::Done(Ok(Waited::Deadline)), Ended::Done(())) => tape.reached("a park that left at its deadline"),
             (Ended::Asleep, _) => tape.reached("a park asleep when the schedule ended"),
-            _ => {}
+            (Ended::Running | Ended::Done(Err(_)), _)
+            | (Ended::Done(Ok(_)), Ended::Running | Ended::Asleep) => {}
         }
         match parks(plant, &schedule, now, deadline) {
             true => Ok(()),
@@ -576,7 +579,8 @@ mod theorems {
                     tape.reached("a park that left at its deadline");
                 }
                 (Ended::Asleep, _) => tape.reached("a park asleep when the schedule ended"),
-                _ => {}
+                (Ended::Running | Ended::Done(Err(_)), _)
+                | (Ended::Done(Ok(_)), Ended::Running | Ended::Asleep) => {}
             }
             match no_unpark_is_lost(schedule.clone(), now, deadline) {
                 true => Ok(()),
@@ -586,6 +590,29 @@ mod theorems {
                 ))),
             }
         });
+    }
+
+    /// A second unpark publishes data after the parker sees the first token but
+    /// before it consumes it. Ask the weak world for the oldest permitted data.
+    #[test]
+    fn taking_coalesced_unparks_acquires_the_last_publication() {
+        let word = AtomicU32::new(EMPTY);
+        let data = AtomicU32::new(0);
+        let (parked, published) = threads::two_weak(
+            &[p(0), u(), p(0), u(), u(), p(0), p(1)],
+            || {
+                let result = park(&word, &Shared, "a park", None, &Still(ns(0)), ParkPlant::None);
+                (result, data.load(Ordering::Relaxed))
+            },
+            || {
+                unpark(&word, &Shared);
+                data.store(1, Ordering::Release);
+                unpark(&word, &Shared);
+            },
+        );
+        assert!(matches!(published, Ended::Done(())));
+        assert!(matches!(parked, Ended::Done((Ok(Waited::Ready(())), 1))));
+        assert_eq!(word.load(Ordering::SeqCst), EMPTY);
     }
 
     /// The planted bug, on the schedule that shows it: the park fails its first compare and
@@ -726,7 +753,7 @@ mod theorems {
             match &parked {
                 Ended::Done(Ok(Waited::Deadline)) => tape.reached("a park that left at its deadline"),
                 Ended::Asleep if deadline.is_some() => tape.reached("a park asleep before its deadline"),
-                _ => {}
+                Ended::Asleep | Ended::Running | Ended::Done(Ok(Waited::Ready(())) | Err(_)) => {}
             }
             let said = |what: &str| {
                 Err(Broke::Oracle(format!(

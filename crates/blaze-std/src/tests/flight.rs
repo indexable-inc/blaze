@@ -59,11 +59,15 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     let mut computing: Vec<(u8, u64)> = Vec::new();
     let mut succeeded: Vec<(u8, u64)> = Vec::new();
     for (step, op) in plan.ops.iter().enumerate() {
+        let full = table.len() == plan.capacity;
         match *op {
-            Op::Ask(key) => match table.ask(key, || ()) {
-                Ask::Compute { attempt, .. } => {
+            Op::Ask(key) => match table.ask(&key, || ()) {
+                Ask::Compute { attempt, evicted, .. } => {
                     if computing.iter().any(|&(k, _)| k == key) {
                         return Err(format!("step {step}: key {key} is computed again while it runs"));
+                    }
+                    if evicted.is_some() != full {
+                        return Err(format!("step {step}: only a full table should hand back an eviction"));
                     }
                     computing.push((key, attempt));
                 }
@@ -80,7 +84,10 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
             },
             Op::Finish { pick, ok } if !computing.is_empty() => {
                 let (key, attempt) = computing.remove(pick as usize % computing.len());
-                table.finish(&key, attempt, ok);
+                let removed = table.finish(attempt, ok);
+                if removed.is_some() == ok {
+                    return Err(format!("step {step}: only failed attempts should be removed"));
+                }
                 if ok {
                     succeeded.push((key, attempt));
                 }

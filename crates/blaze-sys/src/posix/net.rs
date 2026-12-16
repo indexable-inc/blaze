@@ -16,7 +16,7 @@
 //!
 //! Every item says what it replaces (`/// replaces libc::<name>`), so a port greps for it.
 
-#![allow(non_camel_case_types, non_snake_case, reason = "the C headers' names, so a port is by name")]
+#![expect(non_camel_case_types, non_snake_case, reason = "the C headers' names, so a port is by name")]
 
 #[cfg(target_os = "macos")]
 pub mod c;
@@ -415,20 +415,23 @@ pub const fn CMSG_DATA(cmsg: *const cmsghdr) -> *mut u8 {
 /// when there is none. As glibc's `__cmsg_nxthdr`, on both systems: null for a header whose
 /// `cmsg_len` is below a header's (macOS's macro would step by 0 and never end), for a next
 /// header that does not fit the buffer, and for one whose own length runs past it.
+/// The next slot may still be zeroed when constructing a message. Its minimum length
+/// is checked when advancing from it, after the caller has written the header.
 /// replaces libc::CMSG_NXTHDR
 ///
 /// # Safety
 ///
 /// `cmsg` is a header within `mhdr`'s control buffer (from [`CMSG_FIRSTHDR`] or this), and
-/// the buffer is `msg_controllen` live bytes.
+/// the buffer is `msg_controllen` live bytes. Both this header's length and any next
+/// header's length must be initialized. Zero the buffer before constructing a message.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn CMSG_NXTHDR(mhdr: &msghdr, cmsg: *const cmsghdr) -> *mut cmsghdr {
     if cmsg.is_null() {
         return CMSG_FIRSTHDR(mhdr);
     }
-    // SAFETY: the caller's: `cmsg` is a header within the live buffer.
-    let len = unsafe { (*cmsg).cmsg_len } as usize;
+    // SAFETY: the caller supplies a live header. A byte buffer may be unaligned.
+    let len = unsafe { (&raw const (*cmsg).cmsg_len).read_unaligned() } as usize;
     if len < size_of::<cmsghdr>() {
         return ptr::null_mut();
     }
@@ -441,14 +444,14 @@ pub unsafe fn CMSG_NXTHDR(mhdr: &msghdr, cmsg: *const cmsghdr) -> *mut cmsghdr {
     };
     match next.checked_add(size_of::<cmsghdr>()) {
         Some(header_end) if header_end <= end => {}
-        _ => return ptr::null_mut(),
+        Some(_) | None => return ptr::null_mut(),
     }
     let next_header = cmsg.cast::<u8>().wrapping_add(cmsg_align(len)).cast::<cmsghdr>().cast_mut();
     // SAFETY: `next_header` and its whole header lie within the live buffer (checked above).
-    let next_len = unsafe { (*next_header).cmsg_len } as usize;
+    let next_len = unsafe { (&raw const (*next_header).cmsg_len).read_unaligned() } as usize;
     match next.checked_add(cmsg_align(next_len)) {
         Some(next_end) if next_end <= end => next_header,
-        _ => ptr::null_mut(),
+        Some(_) | None => ptr::null_mut(),
     }
 }
 
@@ -1863,6 +1866,28 @@ mod tests {
                 b = libc::CMSG_NXTHDR(&theirs, b);
             }
             assert!(a.is_null());
+        }
+    }
+
+    #[test]
+    fn cmsg_walk_handles_unaligned_control_and_rejects_overrun() {
+        #[repr(align(8))]
+        struct Buffer([u8; 65]);
+        let mut buffer = Buffer([0; 65]);
+        let mut message = msghdr::ZERO;
+        message.msg_control = buffer.0[1..].as_mut_ptr().cast();
+        message.msg_controllen = (2 * CMSG_HEADER) as _;
+        let first = CMSG_FIRSTHDR(&message);
+        let second = first.wrapping_add(1);
+        // SAFETY: two contiguous headers fit in the initialized bytes at offset one.
+        unsafe {
+            (&raw mut (*first).cmsg_len).write_unaligned(CMSG_HEADER as _);
+            assert_eq!(CMSG_NXTHDR(&message, first), second);
+            assert!(CMSG_NXTHDR(&message, second).is_null());
+            (&raw mut (*second).cmsg_len).write_unaligned(CMSG_HEADER as _);
+            assert_eq!(CMSG_NXTHDR(&message, first), second);
+            (&raw mut (*second).cmsg_len).write_unaligned((CMSG_HEADER + 1) as _);
+            assert!(CMSG_NXTHDR(&message, first).is_null());
         }
     }
 

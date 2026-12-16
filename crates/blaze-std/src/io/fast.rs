@@ -833,8 +833,7 @@ fn linux_stamp_into(root: blaze_sys::Fd, names: &blaze_core::Names, mut put: imp
             if up.is_empty() {
                 parent_len = 0;
                 dir = Ok(None);
-            } else if let Some((head, tail)) = parent_buf.split_at_mut_checked(up.len())
-                && let Some((nul, _)) = tail.split_first_mut()
+            } else if let Some((nul, head)) = parent_buf.get_mut(..=up.len()).and_then(|buf| buf.split_last_mut())
             {
                 head.copy_from_slice(up);
                 *nul = 0;
@@ -931,7 +930,7 @@ fn linux_stat(root: blaze_sys::Fd, file: &FileName, follow: bool) -> Done {
     let time = |t: &linux::StatxTime, bit: u32| -> u64 {
         match (stat.mask & bit != 0, u64::try_from(t.sec)) {
             (true, Ok(seconds)) => seconds.saturating_mul(1_000_000_000).saturating_add(u64::from(t.nsec)),
-            _ => 0,
+            (false, _) | (true, Err(_)) => 0,
         }
     };
     let modified_ns = time(&stat.mtime, LINUX_STATX_MTIME);

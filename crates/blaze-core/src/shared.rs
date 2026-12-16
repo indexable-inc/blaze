@@ -38,7 +38,7 @@ const WORD: usize = size_of::<u64>();
 /// A file of words mapped shared: what every process that opened it reads and writes.
 pub struct Shared {
     words: NonNull<AtomicU64>,
-    len: usize,
+    layout: core::alloc::Layout,
     path: PathBuf,
 }
 
@@ -70,10 +70,15 @@ impl Shared {
             "a shared file of {len} words with {} initial and {identity} identity words",
             initial.len()
         );
+        // Check both multiplication and the isize::MAX bound of from_raw_parts
+        // before creating a file or interpreting an existing one.
+        let layout = core::alloc::Layout::array::<AtomicU64>(len).map_err(|_| {
+            io("size the mapping")(io::Error::new(io::ErrorKind::InvalidInput, "too many shared words"))
+        })?;
         let file = match open(path) {
             Ok(file) => file,
             Err(missing) if missing.kind() == io::ErrorKind::NotFound => {
-                create(path, initial, len).map_err(io("create"))?;
+                create(path, initial, layout).map_err(io("create"))?;
                 open(path).map_err(io("open the file just made"))?
             }
             Err(other) => return Err(io("open")(other)),
@@ -83,13 +88,13 @@ impl Shared {
         if meta.uid() != mine {
             return Err(error(SharedWhy::Owner { uid: meta.uid(), mine }));
         }
-        let want = (len * WORD) as u64;
+        let want = layout.size() as u64;
         if meta.len() != want {
             return Err(error(SharedWhy::Length { bytes: meta.len(), want }));
         }
-        let words = map(&file, len).map_err(io("mmap"))?;
+        let words = map(&file, layout).map_err(io("mmap"))?;
         // alloc: the path the file's errors name, once it is opened
-        let shared = Shared { words, len, path: path.to_path_buf() };
+        let shared = Shared { words, layout, path: path.to_path_buf() };
         for (word, &want) in initial.iter().enumerate().take(identity) {
             let found = shared.words()[word].load(core::sync::atomic::Ordering::SeqCst);
             if found != want {
@@ -101,8 +106,8 @@ impl Shared {
 
     /// The mapped words.
     pub fn words(&self) -> &[AtomicU64] {
-        // SAFETY: `len` atomics mapped readable and writable until `Drop`, aligned to a page.
-        unsafe { core::slice::from_raw_parts(self.words.as_ptr(), self.len) }
+        // SAFETY: the checked array layout is mapped read/write until Drop, page aligned.
+        unsafe { core::slice::from_raw_parts(self.words.as_ptr(), self.layout.size() / WORD) }
     }
 
     pub fn path(&self) -> &Path {
@@ -133,7 +138,7 @@ impl Drop for Shared {
     fn drop(&mut self) {
         // SAFETY: the mapping `map` made, of this length, unmapped once; no `&` to its words
         // outlives `self`.
-        _ = unsafe { munmap(self.words.cast(), self.len * WORD) };
+        _ = unsafe { munmap(self.words.cast(), self.layout.size()) };
     }
 }
 
@@ -144,16 +149,27 @@ fn open(path: &Path) -> io::Result<File> {
 /// Writes the whole file under a name of this process's, then links it into place: a file at
 /// `path` is never seen part-written. A link that finds one there lost the race to another
 /// first process, whose file is the one.
-fn create(path: &Path, initial: &[u64], len: usize) -> io::Result<()> {
-    let mut temp = OsString::from(path.as_os_str());
-    // alloc: a file name, once the file is made
-    temp.push(format!(".{}.new", blaze_sys::posix::thread::getpid()));
-    let temp = PathBuf::from(temp);
+fn create(path: &Path, initial: &[u64], layout: core::alloc::Layout) -> io::Result<()> {
+    // Another thread can be creating the same file. Only clean up a name we
+    // exclusively acquired, even if a previous process left one behind.
+    let pid = blaze_sys::posix::thread::getpid();
+    let mut attempt = 0u64;
+    let (temp, mut file) = loop {
+        let mut temp = OsString::from(path.as_os_str());
+        // alloc: one candidate name per exclusive open
+        temp.push(if attempt == 0 { format!(".{pid}.new") } else { format!(".{pid}.{attempt}.new") });
+        let temp = PathBuf::from(temp);
+        match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp) {
+            Ok(file) => break (temp, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                attempt = attempt.checked_add(1).ok_or(error)?;
+            }
+            Err(error) => return Err(error),
+        }
+    };
     let written = (|| {
-        let mut file =
-            OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
         // alloc: the file's bytes, once the file is made (a page)
-        let mut bytes = vec![0u8; len * WORD];
+        let mut bytes = vec![0u8; layout.size()];
         for (chunk, word) in bytes.chunks_exact_mut(WORD).zip(initial) {
             chunk.copy_from_slice(&word.to_le_bytes());
         }
@@ -169,7 +185,7 @@ fn create(path: &Path, initial: &[u64], len: usize) -> io::Result<()> {
     removed
 }
 
-fn map(file: &File, len: usize) -> io::Result<NonNull<AtomicU64>> {
+fn map(file: &File, layout: core::alloc::Layout) -> io::Result<NonNull<AtomicU64>> {
     use std::os::fd::AsRawFd as _;
     // SAFETY: a new shared mapping of the whole file, readable and writable; the kernel picks
     // the address (no `FIXED`, so nothing is replaced). The descriptor may close after: the
@@ -177,7 +193,7 @@ fn map(file: &File, len: usize) -> io::Result<NonNull<AtomicU64>> {
     let at = unsafe {
         blaze_sys::posix::io::mmap(
             None,
-            len * WORD,
+            layout.size(),
             Prot::READ | Prot::WRITE,
             MapFlags::SHARED,
             Some(blaze_sys::Fd::new(file.as_raw_fd())),
@@ -238,7 +254,7 @@ impl core::error::Error for SharedError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match &self.why {
             SharedWhy::Io { source, .. } => Some(source),
-            _ => None,
+            SharedWhy::Length { .. } | SharedWhy::Identity { .. } | SharedWhy::Owner { .. } => None,
         }
     }
 }
@@ -280,6 +296,33 @@ mod tests {
         assert_eq!(second.words()[9].load(SeqCst), 77);
         let leftovers = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
         assert_eq!(leftovers, 1, "the file made under a name of its own was left");
+    }
+
+    #[test]
+    fn invalid_array_lengths_fail_before_file_creation() {
+        let held = dir("oversize");
+        let path = held.join("machine.1");
+        for len in [isize::MAX as usize / super::WORD + 1, usize::MAX / super::WORD + 2] {
+            let Err(error) = Shared::open_or_create(&path, &HEADER, len, 2) else {
+                panic!("mapped an invalid array of {len} words");
+            };
+            assert!(matches!(error.why, SharedWhy::Io { source, .. }
+                if source.kind() == std::io::ErrorKind::InvalidInput));
+            assert!(!path.try_exists().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_competing_creator_keeps_its_unpublished_file() {
+        let held = dir("race");
+        let path = held.join("machine.1");
+        let pid = blaze_sys::posix::thread::getpid();
+        let other = held.join(format!("machine.1.{pid}.new"));
+        std::fs::write(&other, b"unfinished").unwrap();
+        let shared = Shared::open_or_create(&path, &HEADER, LEN, 2).unwrap();
+        assert_eq!(shared.words()[0].load(SeqCst), HEADER[0]);
+        assert_eq!(std::fs::read(other).unwrap(), b"unfinished");
+        assert_eq!(std::fs::read_dir(held.path()).unwrap().count(), 2);
     }
 
     /// Invariant: a file of another length is refused naming it, and left as it is.

@@ -393,11 +393,10 @@ impl CxBound {
         {
             return Err(Stopped::Cancelled { span: self.span });
         }
-        if self.plant != Plant::WaitIgnoresDeadline
-            && let Some(deadline) = self.deadline
-            && deadline.passed(self.world.now())
-        {
-            return Err(Stopped::Deadline { span: self.span, at: deadline.get() });
+        if let Some(deadline) = self.deadline {
+            if self.plant != Plant::WaitIgnoresDeadline && deadline.passed(self.world.now()) {
+                return Err(Stopped::Deadline { span: self.span, at: deadline.get() });
+            }
         }
         Ok(())
     }
@@ -1209,14 +1208,13 @@ impl Cx {
             performed: 0,
         };
         let result = blaze_machine::drive(&mut guarded, machine_cx, machine, opts);
-        if guarded.performed == 0
-            && result.is_ok()
-            && let Err(stopped) = child.stopped(child.io())
-        {
-            return Err(blaze_machine::DriveError::Stopped(stopped_to_machine(
-                stopped,
-                guarded.grace,
-            )));
+        if guarded.performed == 0 && result.is_ok() {
+            if let Err(stopped) = child.stopped(child.io()) {
+                return Err(blaze_machine::DriveError::Stopped(stopped_to_machine(
+                    stopped,
+                    guarded.grace,
+                )));
+            }
         }
         result
     }
@@ -1291,9 +1289,10 @@ impl Cx {
     }
 
     fn wait_any_now(&self, io: &Io, tags: &[Tag]) -> Result<(usize, Done), Stopped> {
-        let deadline = match self.plant {
-            Plant::WaitIgnoresDeadline => Deadline::NEVER,
-            _ => self.deadline(),
+        let deadline = if self.plant == Plant::WaitIgnoresDeadline {
+            Deadline::NEVER
+        } else {
+            self.deadline()
         };
         self.waits();
         // Build once outside the world lock, then reuse across every poll.
@@ -1387,7 +1386,11 @@ impl Cx {
                     let settles = matches!(stopped, Stopped::Cancelled { .. }) && self.plant != Plant::CancelSkipsWait;
                     match settles {
                         // Ended or given up: either way its tag is no longer waited on.
-                        true => _ = io.settle(tag, deadline, self.span),
+                        true => {
+                            if let Ok(done) = io.settle(tag, deadline, self.span) {
+                                io.discard_settled(done);
+                            }
+                        }
                         false => io.forget(tag, Ends::Once),
                     }
                 }
@@ -1514,11 +1517,10 @@ impl Cx {
         if self.plant != Plant::WaitIgnoresCancel {
             self.check()?;
         }
-        if let Some(deadline) = self.deadline
-            && self.plant != Plant::WaitIgnoresDeadline
-            && deadline.passed(now)
-        {
-            return Err(Stopped::Deadline { span: self.span, at: deadline.get() });
+        if let Some(deadline) = self.deadline {
+            if self.plant != Plant::WaitIgnoresDeadline && deadline.passed(now) {
+                return Err(Stopped::Deadline { span: self.span, at: deadline.get() });
+            }
         }
         Ok(())
     }
@@ -1530,10 +1532,8 @@ impl Cx {
     pub(crate) fn stopped(&self, io: &Io) -> Result<(), Stopped> {
         match self.deadline {
             Some(_) => self.stopped_by(io.now()),
-            None => match self.plant {
-                Plant::WaitIgnoresCancel => Ok(()),
-                _ => self.check(),
-            },
+            None if self.plant == Plant::WaitIgnoresCancel => Ok(()),
+            None => self.check(),
         }
     }
 
@@ -1799,12 +1799,12 @@ where
         deliver: impl FnOnce(blaze_machine::Perform<R::Answer<'_>>) -> Out,
     ) -> Result<Out, Self::Error> {
         self.performed = self.performed.saturating_add(1);
-        if !self.in_cleanup
-            && let Err(stopped) = self.cx.stopped(self.cx.io())
-        {
-            self.in_cleanup = true;
-            let machine_stopped = stopped_to_machine(stopped, self.grace);
-            return Ok(deliver(blaze_machine::Perform::Stopped(machine_stopped)));
+        if !self.in_cleanup {
+            if let Err(stopped) = self.cx.stopped(self.cx.io()) {
+                self.in_cleanup = true;
+                let machine_stopped = stopped_to_machine(stopped, self.grace);
+                return Ok(deliver(blaze_machine::Perform::Stopped(machine_stopped)));
+            }
         }
         self.inner.perform(request, deliver)
     }
@@ -2117,7 +2117,7 @@ mod drive_machine_tests {
                     request: OpReq::Fetch(handle),
                     next: DemoMachine::WaitingFetch { handle, cleanup_on_cancel },
                 },
-                _ => unreachable!("start called on non-Init state"),
+                DemoMachine::WaitingFetch { .. } | DemoMachine::Closing { .. } => unreachable!("start called on non-Init state"),
             }
         }
 
@@ -2129,7 +2129,9 @@ mod drive_machine_tests {
                 },
                 (DemoMachine::Closing { out: Ok(v) }, OpAns::Closed) => Turn::Done(v),
                 (DemoMachine::Closing { out: Err(reason) }, OpAns::Closed) => Turn::Fail(reason),
-                _ => unreachable!("mismatched answer"),
+                (DemoMachine::Init { .. }, _)
+                | (DemoMachine::WaitingFetch { .. }, OpAns::Closed)
+                | (DemoMachine::Closing { .. }, OpAns::Value(_)) => unreachable!("mismatched answer"),
             }
         }
 
@@ -2145,7 +2147,8 @@ mod drive_machine_tests {
                         next: DemoMachine::Closing { out: Err(stopped.reason) },
                     })
                 }
-                _ => CancelAction::Abandon,
+                DemoMachine::Init { .. } | DemoMachine::Closing { .. }
+                | DemoMachine::WaitingFetch { cleanup_on_cancel: false, .. } => CancelAction::Abandon,
             }
         }
     }
@@ -2502,9 +2505,7 @@ mod structured_cx_tests {
             }
         });
 
-        if let Some(got_deadline) = observed_child_deadline
-            && got_deadline > parent_deadline
-        {
+        if let Some(got_deadline) = observed_child_deadline.filter(|d| *d > parent_deadline) {
             return Err(Broke::Oracle(
                 format_in!(
                     root.frame(),
@@ -2515,9 +2516,7 @@ mod structured_cx_tests {
             ));
         }
 
-        if let Some(got_deadline) = observed_child_deadline
-            && got_deadline != expected_deadline
-        {
+        if let Some(got_deadline) = observed_child_deadline.filter(|d| *d != expected_deadline) {
             return Err(Broke::Oracle(
                 format_in!(
                     root.frame(),

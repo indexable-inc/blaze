@@ -176,10 +176,10 @@ impl Drop for Listener {
         // threads driver ends a listen on its accept thread, after the hang-ups) leaves that
         // one's be. The look and the unlink are two calls: a rename into the name between them
         // is still lost, a window of one system call where it was the whole exit before.
-        if let Listener::Unix { path: Some((path, made)), .. } = self
-            && Made::of(path).is_ok_and(|now| now == *made)
-        {
-            _ = std::fs::remove_file(&*path);
+        if let Listener::Unix { path: Some((path, made)), .. } = self {
+            if Made::of(path).is_ok_and(|now| now == *made) {
+                _ = std::fs::remove_file(&*path);
+            }
         }
     }
 }
@@ -608,11 +608,19 @@ fn set_len(_: &mut sys::sockaddr_storage, _: usize) {}
 
 /// A socket of `domain`, of the kind `connect` takes, not yet connected.
 pub(crate) fn stream_socket(domain: c_int) -> io::Result<OwnedFd> {
-    let fd = sys::socket(domain, sys::SOCK_STREAM, 0)
-        .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
+    socket(domain, sys::SOCK_STREAM).map_err(|(_, error)| error)
+}
+
+/// Set close-on-exec at creation on Linux so a concurrent exec cannot inherit the socket.
+pub(crate) fn socket(domain: c_int, kind: c_int) -> Result<OwnedFd, (&'static str, io::Error)> {
+    #[cfg(target_os = "linux")]
+    let kind = kind | sys::SOCK_CLOEXEC;
+    let fd = sys::socket(domain, kind, 0)
+        .map_err(|error| ("socket", io::Error::from_raw_os_error(i32::from(error.raw()))))?;
     // SAFETY: the call returned a descriptor of its own.
     let fd = unsafe { OwnedFd::from_raw_fd(fd.raw()) };
-    set_cloexec(fd.as_raw_fd())?;
+    #[cfg(not(target_os = "linux"))]
+    set_cloexec(fd.as_raw_fd()).map_err(|error| ("FD_CLOEXEC", error))?;
     Ok(fd)
 }
 

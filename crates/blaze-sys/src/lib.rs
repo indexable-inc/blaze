@@ -51,10 +51,6 @@
     unsafe,
     reason = "the one home of system calls: raw `asm!` system calls on Linux and libSystem's declared symbols on macOS, each `unsafe` block stating the kernel contract it relies on"
 )]
-#![allow(
-    unsafe_code,
-    reason = "the one home of system calls: each `unsafe` block states the kernel contract it relies on"
-)]
 #![deny(blaze::std_use)]
 
 // Tests compare against std and libc (files, threads, processes, clocks) and print what they
@@ -331,7 +327,9 @@ pub mod host {
         (HostOs::Linux, HostArch::X86_64) => "x86_64-unknown-linux-gnu",
         (HostOs::Windows, HostArch::X86_64) => "x86_64-pc-windows-msvc",
         (HostOs::Windows, HostArch::Aarch64) => "aarch64-pc-windows-msvc",
-        _ => "unknown-unknown-unknown",
+        (HostOs::MacOs, HostArch::X86_64)
+        | (HostOs::MacOs | HostOs::Linux | HostOs::Windows, HostArch::Other)
+        | (HostOs::Other, HostArch::Aarch64 | HostArch::X86_64 | HostArch::Other) => "unknown-unknown-unknown",
     };
 
     /// Calling thread's OS-assigned identifier on the host.

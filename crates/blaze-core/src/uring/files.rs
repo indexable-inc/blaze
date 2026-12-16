@@ -42,7 +42,7 @@ use super::{
 };
 
 /// Its opens, and what follows them in its chain.
-const OPENING: u8 = 0;
+pub(super) const OPENING: u8 = 0;
 /// What follows its opens alone, asked again after a short write.
 const OPENED: u8 = 1;
 /// Making the directories its path is in, one at a time.
@@ -141,7 +141,7 @@ fn unlink(path: *const u8, flags: i32, user_data: u64) -> Sqe {
     }
 }
 
-fn statx(path: *const u8, mask: u32, into: *const u8, user_data: u64) -> Sqe {
+fn statx(path: *const u8, mask: u32, into: *mut u8, user_data: u64) -> Sqe {
     Sqe {
         opcode: OP_STATX,
         fd: linux::CWD.raw(),
@@ -172,10 +172,7 @@ fn two_names(opcode: u8, from: *const u8, to: *const u8, link: u8, user_data: u6
 
 /// Which name of a request of `kind` the directories it makes are those of.
 fn made_for(kind: Kind) -> usize {
-    match kind {
-        Kind::Open => 0,
-        _ => 1,
-    }
+    usize::from(kind != Kind::Open)
 }
 
 /// The `u32` at `at` of a `struct statx`.
@@ -257,7 +254,7 @@ fn push_dir_of(into: &mut RegionVec<u8>, path: &Path) -> io::Result<u32> {
         Some(parent) if !parent.as_os_str().is_empty() => {
             push_c(into, parent.as_os_str().as_bytes())
         }
-        _ => push_c(into, b"."),
+        Some(_) | None => push_c(into, b"."),
     }
 }
 
@@ -658,21 +655,19 @@ impl Uring {
             self.on_open.push(id);
             return false;
         }
+        if hot.kind != Kind::Read || hot.flags & WHOLE == 0 || hot.phase == SIZED {
+            return true;
+        }
         let fd = kept.fixed.fd();
-        let done = match hot.kind {
-            Kind::Read if hot.flags & WHOLE != 0 && hot.phase != SIZED => {
-                self.ops.get_mut(id).expect("in flight").phase = SIZED;
-                match size_of_file(fd) {
-                    Ok(0) => Done::Read(mem::take(self.ops.buf_mut(id))),
-                    Ok(size) => {
-                        // alloc: the read's result, handed to its asker.
-                        *self.ops.buf_mut(id) = Vec::with_capacity(size as usize);
-                        return true;
-                    }
-                    Err(error) => Done::Failed(IoError(error.to_string())), // alloc: an error.
-                }
+        self.ops.get_mut(id).expect("in flight").phase = SIZED;
+        let done = match size_of_file(fd) {
+            Ok(0) => Done::Read(mem::take(self.ops.buf_mut(id))),
+            Ok(size) => {
+                // alloc: the read's result, handed to its asker.
+                *self.ops.buf_mut(id) = Vec::with_capacity(size as usize);
+                return true;
             }
-            _ => return true,
+            Err(error) => Done::Failed(IoError(error.to_string())), // alloc: an error.
         };
         self.ready.push(Completion { tag: hot.tag, done });
         self.end(id);
@@ -690,7 +685,15 @@ impl Uring {
             (Kind::WriteAt, OPENING) | (Kind::Open, INSTALLING) => 1,
             (Kind::Write, OPENING) => 2,
             (Kind::Rename, OPENING) => 1 + usize::from(cold.names[3] != cold.names[2]),
-            _ => 0,
+            (
+                Kind::Read | Kind::Load | Kind::Append | Kind::ReadInto | Kind::WriteFrom
+                | Kind::WriteAt | Kind::Sync | Kind::Write | Kind::Rename | Kind::Open
+                | Kind::Close | Kind::Remove | Kind::Link | Kind::Clone | Kind::Map
+                | Kind::Stat | Kind::Watch | Kind::Cancel | Kind::Exit | Kind::Pressure
+                | Kind::Output | Kind::Input | Kind::Accept | Kind::Connect | Kind::Recv
+                | Kind::Send | Kind::Shutdown | Kind::Wake,
+                _,
+            ) => 0,
         };
         if need == 0 || cold.slots[0] != NO_SLOT {
             return true;
@@ -765,7 +768,7 @@ impl Uring {
     }
 
     /// The SQEs the request on a path `id` is, as it now stands, into `sqes`. How many.
-    pub(super) fn path_sqes(&self, id: Id, sqes: &mut [Sqe; LINKS]) -> usize {
+    pub(super) fn path_sqes(&mut self, id: Id, sqes: &mut [Sqe; LINKS]) -> usize {
         let hot = self.ops.get(id).expect("a request in flight");
         let (cold, buf) = (self.ops.cold(id), self.ops.buf(id));
         let name = |n: usize| self.paths.at(arena_of(hot), cold.names[n]).cast_const();
@@ -931,7 +934,8 @@ impl Uring {
                 1
             }
             (Kind::Stat, _) => {
-                sqes[0] = statx(name(0), STATX_META, name(4), ud(0));
+                let into = self.paths.at(arena_of(hot), cold.names[4]);
+                sqes[0] = statx(name(0), STATX_META, into, ud(0));
                 if hot.flags & NO_FOLLOW != 0 {
                     sqes[0].op_flags = linux::AtFlags::NO_FOLLOW.bits();
                 }
@@ -942,8 +946,8 @@ impl Uring {
                 sqes[0] = match phase {
                     OPENING => open(name(0), OpenFlags::READ.bits() as i32, 0, NO_SLOT, spread, ud(0)),
                     _ => {
-                        let (addr, len) = spare_of(buf, buf.capacity());
                         let (fd, off) = (raw(&cold.fds[0]), cold.at + buf.len() as u64);
+                        let (addr, len) = spare_of(self.ops.buf_mut(id));
                         Sqe {
                             opcode: OP_READ,
                             flags: spread,
@@ -966,7 +970,13 @@ impl Uring {
     /// link asked is in, what they mean for it.
     pub(super) fn path_step(&mut self, id: Id, link: usize, res: i32) -> Step {
         let hot = *self.ops.get(id).expect("a request in flight");
-        self.ops.cold_mut(id).results[link] = res;
+        let cold = self.ops.cold_mut(id);
+        cold.results[link] = res;
+        if hot.kind == Kind::Clone && hot.phase == OPENING && res >= 0 {
+            // Own each descriptor immediately. Drop can intervene between the two opens.
+            // SAFETY: both links are NO_SLOT opens, each yielding its own fresh descriptor.
+            cold.fds[link] = Some(unsafe { OwnedFd::from_raw_fd(res) });
+        }
         if hot.links != 0 {
             return Step::Held;
         }
@@ -1289,9 +1299,7 @@ impl Uring {
             return Step::Ends(Some(Done::Failed(IoError(why))));
         }
         let [from, to, ..] = results;
-        // SAFETY: each open's completion, where it opened: a descriptor of the driver's.
-        let [source, target] =
-            [from, to].map(|it| (it >= 0).then(|| unsafe { OwnedFd::from_raw_fd(it) }));
+        let [source, target] = mem::take(&mut self.ops.cold_mut(id).fds);
         // A failed first open cancels the second: nothing was made.
         let Some(source) = source else {
             if from == -i32::from(Errno::Loop.raw()) {
@@ -1429,7 +1437,7 @@ impl Uring {
             (true, Ok(seconds)) => {
                 seconds.saturating_mul(1_000_000_000).saturating_add(u64::from(word(&statx, at + 8)))
             }
-            _ => 0,
+            (false, Ok(_)) | (false, Err(_)) | (true, Err(_)) => 0,
         };
         let (modified_ns, changed_ns) = (time(112, STATX_MTIME), time(96, STATX_CTIME));
         let ino = if mask & STATX_INO != 0 { wide(32) } else { 0 };
@@ -1463,10 +1471,10 @@ impl Uring {
         if res < 0 && res != -i32::from(Errno::Exist.raw()) {
             return self.failed_on(id, "making", 4, res);
         }
-        if res == 0
-            && let Err(error) = self.sync_made(id)
-        {
-            return Step::Ends(Some(Done::Failed(IoError(error.to_string())))); // alloc: an error.
+        if res == 0 {
+            if let Err(error) = self.sync_made(id) {
+                return Step::Ends(Some(Done::Failed(IoError(error.to_string())))); // alloc: an error.
+            }
         }
         match self.next_parent(id) {
             Ok(true) => Step::Again,
@@ -1565,7 +1573,11 @@ impl Uring {
                 drop(cold.fds[0].take());
                 self.unload();
             }
-            _ => {}
+            Kind::Read | Kind::Load | Kind::Append | Kind::ReadInto | Kind::WriteFrom
+            | Kind::WriteAt | Kind::Sync | Kind::Rename | Kind::Close | Kind::Remove
+            | Kind::Link | Kind::Clone | Kind::Map | Kind::Stat | Kind::Watch | Kind::Cancel
+            | Kind::Exit | Kind::Pressure | Kind::Output | Kind::Input | Kind::Accept
+            | Kind::Connect | Kind::Recv | Kind::Send | Kind::Shutdown | Kind::Wake => {}
         }
     }
 }

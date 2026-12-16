@@ -336,8 +336,8 @@ impl fmt::Display for HandleError {
     }
 }
 
-/// Loud error returned when a task exits normally (`Done`/`Fail`) while still holding open
-/// handles (never silently ignored in `Sim` or tests).
+/// Counts handles left open at normal exit (`Done`/`Fail`) or handles whose backend
+/// cleanup could not be confirmed during cancellation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct LeakedHandles {
     pub task: TaskId,
@@ -348,7 +348,7 @@ impl fmt::Display for LeakedHandles {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "task {:?} exited normally with {} unclosed handle(s)",
+            "task {:?} left {} handle(s) open or without confirmed cleanup",
             self.task, self.count
         )
     }
@@ -475,6 +475,23 @@ impl<'io, K, V, P: Planted<HandleTablePlant>> HandleTable<'io, K, V, P> {
         self.retired_count
     }
 
+    /// Check before an irreversible backend operation. Retired slots cannot be reused.
+    pub(crate) fn check_capacity(&self) -> Result<(), HandleError> {
+        if self.live_count + self.retired_count >= self.max_slots {
+            return Err(HandleError::TableFull { max_slots: self.max_slots });
+        }
+        Ok(())
+    }
+
+    /// Visit resources on final teardown without allocating a free list for a dying table.
+    pub(crate) fn for_each_live(&self, mut visit: impl FnMut(&V)) {
+        for slot in self.slots.as_slice() {
+            if let SlotState::Live { value, .. } = &slot.state {
+                visit(value);
+            }
+        }
+    }
+
     /// Inserts `value` owned by `owner`, issuing a deterministic branded [`Handle<'io, K>`].
     pub fn insert(&mut self, owner: TaskId, value: V) -> Result<Handle<'io, K>, HandleError> {
         self.insert_with_initial_gen(owner, value, NonZeroU32::MIN)
@@ -488,6 +505,7 @@ impl<'io, K, V, P: Planted<HandleTablePlant>> HandleTable<'io, K, V, P> {
         value: V,
         initial_gen: NonZeroU32,
     ) -> Result<Handle<'io, K>, HandleError> {
+        self.check_capacity()?;
         if let Some(slot_idx) = self.free_list.pop() {
             let Some(entry) = slot_index(slot_idx).and_then(|i| self.slots.get_mut(i)) else {
                 return Err(HandleError::InvalidSlot { slot: slot_idx });
@@ -503,9 +521,6 @@ impl<'io, K, V, P: Planted<HandleTablePlant>> HandleTable<'io, K, V, P> {
 
         let slot_idx = u32::try_from(self.slots.len())
             .map_err(|_| HandleError::TableFull { max_slots: self.max_slots })?;
-        if slot_idx >= self.max_slots {
-            return Err(HandleError::TableFull { max_slots: self.max_slots });
-        }
         self.slots.push(Slot {
             generation: initial_gen,
             state: SlotState::Live { owner, value },
@@ -629,11 +644,11 @@ impl<'io, K, V, P: Planted<HandleTablePlant>> HandleTable<'io, K, V, P> {
                 let Some(&(recorded_task, slot_idx)) = self.planted_task_slots.get(idx) else {
                     continue;
                 };
-                if recorded_task == task
-                    && let Some(v) = self.release_slot(slot_idx)
-                {
-                    on_reclaim(v);
-                    reclaimed += 1;
+                if recorded_task == task {
+                    if let Some(v) = self.release_slot(slot_idx) {
+                        on_reclaim(v);
+                        reclaimed += 1;
+                    }
                 }
             }
         } else {
@@ -642,12 +657,12 @@ impl<'io, K, V, P: Planted<HandleTablePlant>> HandleTable<'io, K, V, P> {
                     self.slots.get(slot_idx).map(|s| &s.state),
                     Some(SlotState::Live { owner, .. }) if *owner == task
                 );
-                if owned_by_task
-                    && let Ok(slot_u32) = u32::try_from(slot_idx)
-                    && let Some(v) = self.release_slot(slot_u32)
-                {
-                    on_reclaim(v);
-                    reclaimed += 1;
+                if owned_by_task {
+                    let index = u32::try_from(slot_idx).expect("slot allocated with a u32 index");
+                    if let Some(v) = self.release_slot(index) {
+                        on_reclaim(v);
+                        reclaimed += 1;
+                    }
                 }
             }
         }

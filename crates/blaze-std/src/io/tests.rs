@@ -118,8 +118,10 @@ fn moved(step: u64, what: &str, was: Duration, is: Duration) -> Broke {
 /// clock.
 fn clock_script(tape: &Tape, real_clock: bool) -> Result<(), Broke> {
     let mut io = Io::sim(tape.next_u64("seed"));
-    if real_clock && let Reach::Shared { beside, .. } = &mut io.reach {
-        beside.time = Time::Native(blaze_core::wait::Monotonic::new());
+    if real_clock {
+        if let Reach::Shared { beside, .. } = &mut io.reach {
+            beside.time = Time::Native(blaze_core::wait::Monotonic::new());
+        }
     }
     let mut tags: Vec<Tag> = Vec::new();
     let mut last = io.now();

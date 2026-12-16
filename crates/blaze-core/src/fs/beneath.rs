@@ -418,7 +418,7 @@ pub(crate) fn read_at_uninit(file: &File, into: &mut [MaybeUninit<u8>], at: u64)
 
 /// Reads an already-opened regular `file` directly into `into`'s uninitialized spare capacity:
 /// `fstat` for length, `try_reserve(len + 1)` (NO zero-fill!), `pread` directly into spare
-/// capacity, and `set_len` once the full `stated` bytes land. On `NoRoom`, `Moved`, or `Err`,
+/// capacity, and `set_len` once EOF confirms the full `stated` bytes. On `NoRoom`, `Moved`, or `Err`,
 /// `into.len()` stays untouched.
 pub(crate) fn read_open_into_vec<A: Allocator>(file: &File, into: &mut blaze_own::Vec<u8, A>) -> io::Result<LentRead> {
     let meta = file.metadata()?;
@@ -426,34 +426,25 @@ pub(crate) fn read_open_into_vec<A: Allocator>(file: &File, into: &mut blaze_own
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
     }
     let stated = meta.len();
-    let Some(asked) = usize::try_from(stated).ok().and_then(|n| n.checked_add(1)) else {
+    let Some(asked) = super::whole_read_len(stated) else {
         return Ok(LentRead::NoRoom { len: stated });
     };
     if into.try_reserve(asked).is_err() {
         return Ok(LentRead::NoRoom { len: stated });
     }
     let start = into.len();
-    let spare = &mut into.spare_capacity_mut()[..asked];
-    let mut filled = 0usize;
-    while filled < spare.len() {
-        let n = read_at_uninit(file, &mut spare[filled..], filled as u64)?;
-        if n == 0 {
-            break;
+    let outcome = super::read_stated(stated, into.spare_capacity_mut(), |dst, at| {
+        read_at_uninit(file, dst, at)
+    })?;
+    if matches!(outcome, LentRead::Read { .. }) {
+        // SAFETY: try_reserve guaranteed start + asked fits. Read proves pread
+        // initialized exactly the first asked - 1 spare bytes before EOF.
+        #[expect(unsafe_code, reason = "publish only the initialized payload, excluding the probe")]
+        unsafe {
+            into.set_len(start + (asked - 1));
         }
-        filled += n;
-        if filled as u64 >= stated && filled < spare.len() {
-            break;
-        }
     }
-    let read = filled as u64;
-    if read != stated {
-        return Ok(LentRead::Moved { stated, read });
-    }
-    #[expect(unsafe_code, reason = "pread initialized exactly `filled == stated` bytes at `start..start + filled` within reserved capacity")]
-    unsafe {
-        into.set_len(start + filled);
-    }
-    Ok(LentRead::Read { len: stated })
+    Ok(outcome)
 }
 
 /// [`crate::Effect::ReadAll`] straight into `into`'s uninitialized spare capacity (zero

@@ -104,6 +104,46 @@ pub enum LentRead {
     Failed(IoError),
 }
 
+macro_rules! queued_effects {
+    () => {
+        driver_effects!()
+        | Effect::Lock { .. }
+        | Effect::Unlock { .. }
+        | Effect::ReadInto { .. }
+        | Effect::ReadMany { .. }
+        | Effect::WriteFrom { .. }
+        | Effect::Sync { .. }
+        | Effect::SyncDir { .. }
+        | Effect::Barrier { .. }
+        | Effect::WriteBack { .. }
+        | Effect::Truncate { .. }
+        | Effect::Allocate { .. }
+        | Effect::Discard { .. }
+        | Effect::Write { .. }
+        | Effect::WriteUnsynced { .. }
+        | Effect::WriteMany { .. }
+        | Effect::Rename { .. }
+        | Effect::RenameUnsynced { .. }
+        | Effect::Swap { .. }
+        | Effect::Mode { .. }
+        | Effect::Seal { .. }
+        | Effect::Private { .. }
+        | Effect::Times { .. }
+        | Effect::Clone { .. }
+        | Effect::CopyData { .. }
+        | Effect::Prewarm { .. }
+        | Effect::Link { .. }
+        | Effect::List { .. }
+        | Effect::Remove { .. }
+        | Effect::MakeDir { .. }
+        | Effect::RemoveDir { .. }
+        | Effect::Ancestors { .. }
+        | Effect::Above { .. }
+        | Effect::Map { .. }
+        | Effect::MapWrite { .. }
+    };
+}
+
 /// The span name an inline effect's call opens, or `None` for one that keeps its queue (the
 /// module's table, the one place it is decided).
 pub fn inline_op(effect: &Effect) -> Option<&'static str> {
@@ -118,7 +158,7 @@ pub fn inline_op(effect: &Effect) -> Option<&'static str> {
         Effect::ReadAdvise { .. } => Some("read advise"),
         Effect::Append { .. } => Some("append"),
         Effect::WriteAt { .. } => Some("write at"),
-        _ => None,
+        queued_effects!() => None,
     }
 }
 
@@ -139,7 +179,7 @@ fn named(effect: &Effect) -> Option<FileName> {
         | Effect::Append { file, .. }
         | Effect::WriteAt { file, .. } => Some(file.share()),
         Effect::Entries { dir, .. } => dir.name().cloned(),
-        _ => None,
+        Effect::Stamp { .. } | queued_effects!() => None,
     }
 }
 
@@ -217,10 +257,9 @@ impl Inline {
     /// [`Effect::ReadAll`] of `file` straight into the asker's memory: `room(len)` is asked
     /// once, after the `fstat`, for exactly `len + 1` bytes (the last one says the file grew),
     /// and the file is read into it with no copy after the kernel's (blaze-core fs.rs
-    /// `read_whole_into`). The calls: `open`, `fstat`, one `pread`, `close`, where the
-    /// queued route's `std::fs::read` makes `open`, `fstat`, two `read`s and `close` and the
-    /// asker then copies its `Vec`. Ends as the queued `ReadAll` would in what it reads; a
-    /// length that moved is [`LentRead::Moved`].
+    /// `read_whole_into`). Positional reads continue until EOF or the extra byte,
+    /// even when a positive read ends exactly at the stated length. A length
+    /// that moved is [`LentRead::Moved`].
     pub fn read_all_lent<'b>(&self, file: &FileName, room: impl FnOnce(u64) -> Option<&'b mut [u8]>) -> LentRead {
         let done = crate::lock::io_wait("read all", file.as_str(), || {
             super::at(&self.root, file, |path| crate::fs::read_whole_into(path, room))

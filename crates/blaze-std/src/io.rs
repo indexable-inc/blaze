@@ -2024,6 +2024,8 @@ impl Io {
     ) -> PollStep<T> {
         let mut got_yields = 0u32;
         loop {
+            // Drop after the lock. Returning sockets to the driver acquires it again.
+            let mut discarded = DiscardedSockets { io: self, sockets: Vec::new() };
             let mut world = self.lock_for_poll(until);
             if let Some(found) = find(&mut world) {
                 return PollStep::Found(found);
@@ -2094,7 +2096,7 @@ impl Io {
                     if let Some(disk) = disk.as_deref_mut() {
                         disk.completed(&completion);
                     }
-                    keep(got, abandoned, completion);
+                    keep(got, abandoned, completion, &mut discarded);
                 }
                 let found = find(&mut world);
                 let wake_others = moved > 0 || !world.got.is_empty();
@@ -2115,7 +2117,7 @@ impl Io {
                 if let Some(disk) = disk.as_deref_mut() {
                     disk.completed(&completion);
                 }
-                keep(got, abandoned, completion);
+                keep(got, abandoned, completion, &mut discarded);
             }
             if moved == 0 {
                 driver.idle_until(until);
@@ -2129,6 +2131,7 @@ impl Io {
 
     /// Drop buffered completions and discard future ones until the tag ends.
     pub(crate) fn forget(&self, tag: Tag, ends: Ends) {
+        let mut discarded = DiscardedSockets { io: self, sockets: Vec::new() };
         let mut world = self.lock_urgent();
         let World { got, abandoned, .. } = &mut *world;
         let mut finished = false;
@@ -2137,6 +2140,7 @@ impl Io {
                 return true;
             }
             finished |= ends.is_terminal(&completion.done);
+            discarded.collect(&completion.done);
             false
         });
         if finished {
@@ -2231,12 +2235,58 @@ fn deadline_ns(until: Deadline) -> u64 {
         .map_or(u64::MAX, |d| blaze_int::Int::saturate::<u64>(d.get().as_nanos()))
 }
 
+/// Driver handles have no Drop of their own. A stopped waiter never constructs
+/// the Conn or Datagrams that would otherwise take responsibility for closing.
+enum Socket {
+    Stream(blaze_core::Conn),
+    Datagram(blaze_core::Dgram),
+}
+
+struct DiscardedSockets<'a> {
+    io: &'a Io,
+    sockets: Vec<Socket>,
+}
+
+impl DiscardedSockets<'_> {
+    fn collect(&mut self, done: &Done) {
+        if let Done::Accepted { conn } | Done::Connected { conn } = done {
+            self.sockets.push(Socket::Stream(*conn));
+        } else if let Done::Bound { sock, .. } = done {
+            self.sockets.push(Socket::Datagram(*sock));
+        }
+    }
+}
+
+impl Drop for DiscardedSockets<'_> {
+    fn drop(&mut self) {
+        for socket in self.sockets.drain(..) {
+            let tag = self.io.submit(|tag| match socket {
+                Socket::Stream(conn) => Effect::Hangup { conn, tag },
+                Socket::Datagram(sock) => Effect::Unbind { sock, tag },
+            });
+            self.io.forget(tag, Ends::Once);
+        }
+    }
+}
+
+impl Io {
+    pub(crate) fn discard_settled(&self, done: Done) {
+        DiscardedSockets { io: self, sockets: Vec::new() }.collect(&done);
+    }
+}
+
 /// `completion` kept for its waiter, or dropped when its waiter stopped.
-fn keep(got: &mut Vec<Completion>, abandoned: &mut Vec<(Tag, Ends)>, completion: Completion) {
+fn keep(
+    got: &mut Vec<Completion>,
+    abandoned: &mut Vec<(Tag, Ends)>,
+    completion: Completion,
+    discarded: &mut DiscardedSockets<'_>,
+) {
     let Some(at) = abandoned.iter().position(|(tag, _)| *tag == completion.tag) else {
         got.push(completion);
         return;
     };
+    discarded.collect(&completion.done);
     if abandoned[at].1.is_terminal(&completion.done) {
         abandoned.swap_remove(at);
     }
@@ -2402,8 +2452,50 @@ impl fmt::Debug for Io {
 
 #[cfg(test)]
 mod forget_tests {
-    use super::{Completion, Done, Ends, Io, Tag, Vec, World, keep};
-    use blaze_core::{Conn, IoError};
+    use super::{Completion, DiscardedSockets, Done, Ends, Io, Tag, Vec, World, keep};
+    use blaze_core::{Conn, Effect, IoError};
+
+    #[test]
+    fn cancelled_close_submits_one_cleanup_per_socket() {
+        use crate::net::{Addr, DgramOptions, HostPort};
+        let io = Io::sim(7);
+        let cx = io.cx(core::time::Duration::from_secs(10), crate::mem::TASK_FRAME).expect("root");
+        let net = io.need_net().expect("net");
+        let hp = HostPort::parse("127.0.0.1:7100").expect("address");
+        let udp = net.bind_datagrams(&cx, &hp, &DgramOptions::default()).expect("udp");
+        let addr = Addr::Tcp(hp);
+        let mut listener = net.listen(&cx, &addr).expect("listen");
+        let client = net.connect(&cx, &addr).expect("connect");
+        let server = listener.accept(&cx).expect("accept");
+        listener.close(&cx).expect("unlisten");
+        server.finish(&cx).expect("finish server");
+        let cx = cx.scoped();
+        cx.cancel();
+        io.record();
+        assert!(udp.close(&cx).is_err());
+        assert!(client.finish(&cx).is_err());
+        assert!(matches!(io.asked().as_slice(), [Effect::Unbind { .. }, Effect::Hangup { .. }]));
+    }
+
+    #[test]
+    fn late_accept_and_settled_connect_return_their_handles() {
+        let io = Io::sim(5);
+        io.record();
+        let tag = Tag(101);
+        io.forget(tag, Ends::Stream);
+        {
+            let mut discarded = DiscardedSockets { io: &io, sockets: Vec::new() };
+            let mut world = io.lock_urgent();
+            let World { got, abandoned, .. } = &mut *world;
+            keep(got, abandoned, Completion { tag, done: Done::Accepted { conn: Conn(1) } }, &mut discarded);
+            keep(got, abandoned, Completion { tag, done: Done::Unlistened }, &mut discarded);
+            assert!(got.is_empty() && abandoned.is_empty());
+        }
+        io.discard_settled(Done::Connected { conn: Conn(2) });
+        assert!(matches!(io.asked().as_slice(), [
+            Effect::Hangup { conn: Conn(1), .. }, Effect::Hangup { conn: Conn(2), .. }
+        ]));
+    }
 
     #[test]
     fn forget_drains_only_the_buffered_once_tag() {
@@ -2426,10 +2518,11 @@ mod forget_tests {
         let tag = Tag(1);
         io.forget(tag, Ends::Once);
         io.forget(tag, Ends::Once);
+        let mut discarded = DiscardedSockets { io: &io, sockets: Vec::new() };
         let mut world = io.lock_urgent();
         let World { got, abandoned, .. } = &mut *world;
         assert_eq!(abandoned.as_slice(), &[(tag, Ends::Once)]);
-        keep(got, abandoned, Completion { tag, done: Done::Fired });
+        keep(got, abandoned, Completion { tag, done: Done::Fired }, &mut discarded);
         assert!(got.is_empty());
         assert!(abandoned.is_empty());
     }
@@ -2441,14 +2534,20 @@ mod forget_tests {
             (Ends::Watch, Done::Changed { files: Vec::new(), lost: false }, Done::Unwatched),
         ] {
             let io = Io::sim(3);
-            let tag = Tag(1);
+            let tag = Tag(101);
+            io.record();
             io.lock_urgent().got.push(Completion { tag, done: event });
             io.forget(tag, ends);
+            let cleanup = io.asked();
+            let mut discarded = DiscardedSockets { io: &io, sockets: Vec::new() };
             let mut world = io.lock_urgent();
             let World { got, abandoned, .. } = &mut *world;
+            if let [Effect::Hangup { tag: closed, .. }] = cleanup.as_slice() {
+                keep(got, abandoned, Completion { tag: *closed, done: Done::HungUp }, &mut discarded);
+            }
             assert!(got.is_empty());
             assert_eq!(abandoned.as_slice(), &[(tag, ends)]);
-            keep(got, abandoned, Completion { tag, done: terminal });
+            keep(got, abandoned, Completion { tag, done: terminal }, &mut discarded);
             assert!(got.is_empty());
             assert!(abandoned.is_empty());
         }
@@ -2465,7 +2564,8 @@ mod forget_tests {
             (Ends::Watch, changed(), Done::Failed(IoError("watch failed".into()))),
         ] {
             let io = Io::sim(4);
-            let tag = Tag(1);
+            let tag = Tag(101);
+            io.record();
             {
                 let mut world = io.lock_urgent();
                 if matches!(&terminal, Done::Failed(_)) {
@@ -2475,9 +2575,19 @@ mod forget_tests {
                 world.got.push(Completion { tag, done: terminal });
             }
             io.forget(tag, ends);
+            let cleanup = io.asked();
             let world = io.lock_urgent();
             assert!(world.got.is_empty());
-            assert!(world.abandoned.is_empty());
+            match ends {
+                Ends::Stream => {
+                    let [Effect::Hangup { conn: Conn(1), tag: closed }] = cleanup.as_slice() else {
+                        panic!("one buffered accept must be hung up");
+                    };
+                    assert_eq!(world.abandoned.as_slice(), &[(*closed, Ends::Once)]);
+                }
+                Ends::Watch => assert!(world.abandoned.is_empty()),
+                Ends::Once => unreachable!("stream or watch"),
+            }
         }
     }
 }

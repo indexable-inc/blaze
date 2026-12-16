@@ -474,6 +474,8 @@ flag_set! {
 /// filters, for good. [`Errno::Inval`] for an empty filter or one over 4096 instructions
 /// (`BPF_MAXINSNS`) before any call; [`Errno::Acces`] without [`Prctl::NoNewPrivs`] or
 /// `CAP_SYS_ADMIN`. The sandbox's filter (`blaze-cargo/src/sandbox/linux.rs`).
+/// A thread that cannot synchronize gives [`Errno::Srch`]. This interface cannot
+/// return a listener descriptor and rejects requests for one.
 /// replaces libc::syscall(libc::SYS_seccomp) (SECCOMP_SET_MODE_FILTER; as blaze_sys::linux::seccomp_filter(&[SockFilter], SeccompFlags); the sock_fprog is built for you; returns Result<(), Errno>; set no_new_privs first by blaze_sys::linux::prctl)
 /// replaces libc::SYS_seccomp
 /// replaces libc::sock_fprog (none to build: blaze_sys::linux::seccomp_filter takes &[SockFilter] and makes it)
@@ -485,17 +487,44 @@ flag_set! {
 pub fn seccomp_filter(filter: &[SockFilter], flags: SeccompFlags) -> Result<(), Errno> {
     /// `SECCOMP_SET_MODE_FILTER`.
     const SET_MODE_FILTER: usize = 1;
-    let len = match u16::try_from(filter.len()) {
-        Ok(len @ 1..=4096) => len,
-        _ => return Err(Errno::Inval),
-    };
+    let len = filter_length(filter.len(), flags)?;
     let program = SockFprog { len, filter: filter.as_ptr() };
     // SAFETY: `program` is a live `sock_fprog` naming `len` live instructions; the kernel
     // copies them and keeps no pointer.
-    raw::check(unsafe {
+    filter_status(unsafe {
         raw::syscall3(nr::SECCOMP, SET_MODE_FILTER, flags.bits() as usize, core::ptr::from_ref(&program) as usize)
     })
-    .map(|_| ())
+}
+
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn filter_length(count: usize, flags: SeccompFlags) -> Result<u16, Errno> {
+    const NEW_LISTENER: u32 = 1 << 3;
+    match u16::try_from(count) {
+        Ok(len @ 1..=4096) if flags.bits() & NEW_LISTENER == 0 => Ok(len),
+        Ok(_) | Err(_) => Err(Errno::Inval),
+    }
+}
+
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn filter_status(result: usize) -> Result<(), Errno> {
+    // TSYNC reports the first unsynchronized TID as a positive result.
+    // Use the same errno as Linux's TSYNC_ESRCH mode.
+    match raw::check(result)? {
+        0 => Ok(()),
+        1.. => Err(Errno::Srch),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn synchronized_filter_requires_zero_status() {
+    assert_eq!(filter_status(0), Ok(()));
+    assert_eq!(filter_status(17), Err(Errno::Srch));
+    assert_eq!(filter_status(usize::MAX), Err(Errno::Perm));
+    assert_eq!(filter_length(1, SeccompFlags::ALL_THREADS), Ok(1));
+    assert_eq!(filter_length(1, SeccompFlags::from_bits(8)), Err(Errno::Inval));
 }
 
 /// How `rt_sigprocmask` changes the thread's mask.

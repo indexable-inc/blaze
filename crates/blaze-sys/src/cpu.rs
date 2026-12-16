@@ -220,7 +220,7 @@ impl CpuFeatures {
         let mut found = pick(ecx1, &LEAF1_ECX).with(pick(ebx7, &LEAF7_EBX));
         let xcr0 = match words.xcr0 {
             Some(xcr0) if words.leaf1_ecx & OSXSAVE != 0 => xcr0,
-            _ => 0,
+            Some(_) | None => 0,
         };
         if xcr0 & 0b110 == 0b110 {
             found = found.with(pick(ecx1, &LEAF1_ECX_AVX)).with(pick(ebx7, &LEAF7_EBX_AVX)).with(pick(ecx7, &LEAF7_ECX_AVX));
@@ -431,7 +431,6 @@ impl CpuFeatures {
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
-#[allow(unsafe_code, reason = "CPUID and XGETBV: `xgetbv` runs only once CPUID says the OS enabled it")]
 mod x86 {
     use super::{Cpuid, OSXSAVE};
     use core::arch::x86_64::{__cpuid, __cpuid_count};
@@ -440,13 +439,9 @@ mod x86 {
     #[blaze::noalloc(trusted = "CPUID/XGETBV read-only hardware feature queries: inline assembly never allocates")]
     #[blaze::nopanic(trusted = "CPUID/XGETBV read-only hardware feature queries: inline assembly never panics")]
     pub(super) fn cpuid() -> Cpuid {
-        // SAFETY: CPUID exists on every x86-64 CPU, and leaf 0 says the highest leaf; leaf 7 is
-        // read only at or below it. (`allow`: newer `core`s mark CPUID safe.)
-        #[allow(unused_unsafe)]
-        let (leaf1, leaf7) = unsafe {
-            let highest = __cpuid(0).eax;
-            (__cpuid(1), if highest >= 7 { Some(__cpuid_count(7, 0)) } else { None })
-        };
+        let highest = __cpuid(0).eax;
+        let leaf1 = __cpuid(1);
+        let leaf7 = if highest >= 7 { Some(__cpuid_count(7, 0)) } else { None };
         let xcr0 = if leaf1.ecx & OSXSAVE != 0 {
             // SAFETY: OSXSAVE is set, so XGETBV is enabled and XCR0 (register 0) readable.
             Some(unsafe { xcr0() })

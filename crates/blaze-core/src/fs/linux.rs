@@ -41,10 +41,12 @@ pub(crate) enum Plant {
 /// The typed errno as the `io::Error` the drivers carry: the same number, so
 /// `io::Error::kind` and `raw_os_error` say what they said when libc set `errno`.
 pub(crate) fn os_error(errno: Errno, plant: Plant) -> io::Error {
-    let errno = match (plant, errno) {
+    let errno = match plant {
+        Plant::None => errno,
         #[cfg(test)]
-        (Plant::WrongErrno, Errno::NoEnt) => Errno::Acces,
-        _ => errno,
+        Plant::ShortWriteNotContinued => errno,
+        #[cfg(test)]
+        Plant::WrongErrno => if errno == Errno::NoEnt { Errno::Acces } else { errno },
     };
     io::Error::from_raw_os_error(i32::from(errno.raw()))
 }

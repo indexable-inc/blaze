@@ -90,11 +90,19 @@ pub struct UringParams {
 /// it made into `params`. [`Errno::NoSys`] where a seccomp filter refuses io_uring (blaze's
 /// sandbox): the process then waits with the direct driver, chosen once in `main`, never by
 /// trying this call.
+/// Rejects caller-backed ring memory and registered indices with [`Errno::Inval`].
 /// replaces libc::syscall(libc::SYS_io_uring_setup) (as blaze_sys::linux::io_uring_setup(entries, &mut UringParams); returns Result<OwnedFd, Errno>, the site's -1 check becomes the Err; a probe with a null params pointer is blaze_sys::linux::probe_setup_null)
 /// replaces libc::SYS_io_uring_setup
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn io_uring_setup(entries: u32, params: &mut UringParams) -> Result<OwnedFd, Errno> {
+    // NO_MMAP keeps user addresses past this borrow. REGISTERED_FD_ONLY
+    // returns a table index whose numeric value may name an unrelated fd.
+    const NO_MMAP: u32 = 1 << 14;
+    const REGISTERED_FD_ONLY: u32 = 1 << 15;
+    if params.flags & (NO_MMAP | REGISTERED_FD_ONLY) != 0 {
+        return Err(Errno::Inval);
+    }
     // SAFETY: `params` is a live `io_uring_params` the kernel reads and writes.
     owned(unsafe {
         raw::syscall2(nr::IO_URING_SETUP, entries as usize, core::ptr::from_mut(params) as usize)
@@ -561,6 +569,14 @@ pub unsafe fn io_uring_register(ring: Fd, request: Register<'_>) -> Result<(), E
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_requires_kernel_memory_and_an_owned_descriptor() {
+        for flags in [1 << 14, 1 << 15, 3 << 14] {
+            let mut params = UringParams { flags, ..UringParams::default() };
+            assert!(matches!(io_uring_setup(1, &mut params), Err(Errno::Inval)));
+        }
+    }
 
     #[test]
     fn probe_setup_null_returns_kernel_errno() {

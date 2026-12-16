@@ -736,7 +736,6 @@ impl UringProbe {
 
 /// `struct io_uring_sqe`, as the probe ring and the tests fill it. The driver's and the wait
 /// ring's rings keep their own (uring.rs's doc: the rings stay the driver's).
-#[allow(dead_code, reason = "a layout of linux/io_uring.h, read by the kernel")]
 #[expect(blaze::unwired, reason = "wired: a kernel ABI layout whose fields the kernel reads, not Rust")]
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -759,7 +758,6 @@ pub(super) struct Sqe {
 
 /// `struct io_uring_cqe` (without the 32-byte form's tail, which the probe ring does not ask
 /// for).
-#[allow(dead_code, reason = "a layout of linux/io_uring.h, written by the kernel")]
 #[expect(blaze::unwired, reason = "wired: a kernel ABI layout whose fields the kernel writes, not Rust")]
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -1150,11 +1148,10 @@ pub fn probe_ring() -> Result<RingFacts, ProbeError> {
     let known = if probed { u16::from(probe.ops_len) } else { 0 };
     let mut at = 0usize;
     while at < usize::from(known) {
-        if let Some(entry) = probe.ops.get(at)
-            && entry.flags & OP_SUPPORTED != 0
-            && let Some(byte) = ops.get_mut(usize::from(entry.op >> 3))
-        {
-            *byte |= 1u8.rotate_left(u32::from(entry.op & 7));
+        if let Some(entry) = probe.ops.get(at).filter(|entry| entry.flags & OP_SUPPORTED != 0) {
+            if let Some(byte) = ops.get_mut(usize::from(entry.op >> 3)) {
+                *byte |= 1u8.rotate_left(u32::from(entry.op & 7));
+            }
         }
         at = at.wrapping_add(1);
     }
@@ -1386,7 +1383,7 @@ fn probe_calls() -> Result<(u16, u16), ProbeError> {
         MSEAL,
         match raw::check(result) {
             Ok(0) => Presence::Present,
-            _ => answered(Fact::Mseal, result, &[Errno::Inval])?,
+            Ok(_) | Err(_) => answered(Fact::Mseal, result, &[Errno::Inval])?,
         },
     );
     // SAFETY: a null buffer of length 0: a kernel with `PR_GET_AUXV` copies nothing and
@@ -1536,12 +1533,12 @@ impl KernelFacts {
         if calls & !CALLS_ALL != 0 || denied & !CALLS_ALL != 0 || calls & denied != 0 {
             return Err(FromParentError::Invalid { field: "the calls" });
         }
-        let ring_futex = match (futex, state) {
-            (0, _) => RingFutex::Absent,
-            (1, _) => RingFutex::Denied,
-            (2, RingState::Present) => RingFutex::Sound,
-            (3, RingState::Present) => RingFutex::LostWake,
-            _ => return Err(FromParentError::Invalid { field: "the ring futex" }),
+        let ring_futex = match futex {
+            0 => RingFutex::Absent,
+            1 => RingFutex::Denied,
+            2 if matches!(state, RingState::Present) => RingFutex::Sound,
+            3 if matches!(state, RingState::Present) => RingFutex::LostWake,
+            2.. => return Err(FromParentError::Invalid { field: "the ring futex" }),
         };
         let landlock = match (kind, abi) {
             (0, 0) => Landlock::Absent,
@@ -1725,8 +1722,10 @@ impl core::fmt::Display for KernelFacts {
         let shown = |fact: Fact| self.presence(fact).name();
         let pidfd = match (self.presence(Fact::PidfdOpen), self.presence(Fact::PidfdSendSignal)) {
             (Presence::Present, Presence::Present) => "yes",
-            (Presence::Denied, _) | (_, Presence::Denied) => "denied",
-            _ => "no",
+            (Presence::Denied, Presence::Absent | Presence::Present | Presence::Denied)
+            | (Presence::Absent | Presence::Present, Presence::Denied) => "denied",
+            (Presence::Absent, Presence::Absent | Presence::Present)
+            | (Presence::Present, Presence::Absent) => "no",
         };
         write!(
             f,

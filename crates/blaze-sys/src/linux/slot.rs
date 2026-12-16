@@ -635,10 +635,8 @@ fn next_beneath_component<'a>(path: &'a [u8], cursor: &mut usize) -> Option<&'a 
             end = end.saturating_add(1);
         }
         *cursor = if end < path.len() { end.saturating_add(1) } else { path.len() };
-        if let Some(part) = path.get(start..end)
-            && !part.is_empty()
-            && part != b"."
-        {
+        let part = path.get(start..end)?;
+        if !part.is_empty() && part != b"." {
             return Some(part);
         }
     }
@@ -979,7 +977,7 @@ impl AtomicWrite {
     pub fn choose(bounds: Option<(u32, u32)>) -> Result<AtomicWrite, Refused> {
         match bounds {
             Some((min, max)) if min > 0 && min <= max => Ok(AtomicWrite { min, max }),
-            _ => Err(Refused { slot: Slot::AtomicWrite, fact: Fact::AtomicWrite }),
+            Some(_) | None => Err(Refused { slot: Slot::AtomicWrite, fact: Fact::AtomicWrite }),
         }
     }
 

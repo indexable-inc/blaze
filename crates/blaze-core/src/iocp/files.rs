@@ -121,23 +121,48 @@ fn moved(from: &Path, to: &Path) -> io::Result<()> {
     })
 }
 
+/// Only a successful exclusive create gives this writer a temporary file to clean up.
+fn with_temporary(
+    temporary: &Path,
+    place: impl FnOnce(std::fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(temporary)?;
+    if let Err(error) = place(file) {
+        if let Err(cleanup) = std::fs::remove_file(temporary) {
+            return Err(io::Error::new(
+                error.kind(),
+                // alloc: both the write and its cleanup failed.
+                format!("{error}; removing {}: {cleanup}", temporary.display()),
+            ));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_exclusive_create_leaves_the_existing_temporary_alone() {
+    let root = crate::temp::TempDir::for_test("blaze-iocp-collision-");
+    let temporary = root.join("taken");
+    std::fs::write(&temporary, b"other writer").unwrap();
+    let error = with_temporary(&temporary, |_| panic!("opened an existing file")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&temporary).unwrap().as_slice(), b"other writer");
+}
+
 /// `bytes` as the whole of `path`: a temporary file next to it, written and flushed, moved
 /// over it with the move written through, so a crash leaves the old contents or the new.
 pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
     crate::fs::make_parent_synced(path)?;
     let temporary = crate::fs::temporary_next_to(path);
-    let written = (|| {
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+    with_temporary(&temporary, |mut file| {
         file.write_all(bytes)?;
         // `FlushFileBuffers`.
         // durable: `write_atomically` is `Effect::Write` carried out: the bytes are flushed before the move
-        file.sync_all()
-    })();
-    let placed = written.and_then(|()| moved(&temporary, path));
-    if placed.is_err() {
-        _ = std::fs::remove_file(&temporary);
-    }
-    placed
+        file.sync_all()?;
+        drop(file);
+        moved(&temporary, path)
+    })
 }
 
 /// `from` moved over `to`, replacing it, with no write-through: the new name is in the file
@@ -157,14 +182,11 @@ fn moved_unsynced(from: &Path, to: &Path) -> io::Result<()> {
 pub fn write_unsynced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     crate::fs::make_parent_unsynced(path)?;
     let temporary = crate::fs::temporary_next_to(path);
-    let written = (|| {
-        std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?.write_all(bytes)
-    })();
-    let placed = written.and_then(|()| moved_unsynced(&temporary, path));
-    if placed.is_err() {
-        _ = std::fs::remove_file(&temporary);
-    }
-    placed
+    with_temporary(&temporary, |mut file| {
+        file.write_all(bytes)?;
+        drop(file);
+        moved_unsynced(&temporary, path)
+    })
 }
 
 /// [`crate::Effect::RenameUnsynced`]: `from` renamed over `to`, with no write-through.

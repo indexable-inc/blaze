@@ -71,7 +71,7 @@ pub(crate) struct Table<K, H, A: core::alloc::Allocator> {
     plant: Plant,
 }
 
-struct Entry<K, H> {
+pub(crate) struct Entry<K, H> {
     key: K,
     attempt: u64,
     running: bool,
@@ -79,54 +79,58 @@ struct Entry<K, H> {
 }
 
 /// What [`Table::ask`] says to do.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Ask<H> {
+pub(crate) enum Ask<K, H> {
     /// Compute the key, as computation `attempt`, and finish it with [`Table::finish`].
-    Compute { attempt: u64, held: H },
+    Compute { attempt: u64, held: H, evicted: Option<Entry<K, H>> },
     /// Wait for this computation's outcome (one that ended has it already).
     Wait { attempt: u64, held: H },
     /// Every key is running and the table is full.
     Full,
 }
 
-impl<K: Eq, H: Clone, A: core::alloc::Allocator> Table<K, H, A> {
+impl<K: Eq + Clone, H: Clone, A: core::alloc::Allocator> Table<K, H, A> {
     pub(crate) fn with_capacity_in(capacity: NonZeroUsize, alloc: A, plant: Plant) -> Table<K, H, A> {
         Table { entries: Vec::with_capacity_in(capacity.get(), alloc), capacity, next: 0, plant }
     }
 
     /// `key` is asked for; `make` makes what its askers hold of a new computation.
-    pub(crate) fn ask(&mut self, key: K, make: impl FnOnce() -> H) -> Ask<H> {
-        if let Some(at) = self.entries.iter().position(|entry| entry.key == key) {
+    pub(crate) fn ask(&mut self, key: &K, make: impl FnOnce() -> H) -> Ask<K, H> {
+        let replace = if let Some(at) = self.entries.iter().position(|entry| entry.key == *key) {
             let entry = &self.entries[at];
             let again = entry.running && self.plant == Plant::FlightComputesTwice;
             if !again {
                 return Ask::Wait { attempt: entry.attempt, held: entry.held.clone() };
             }
-            self.entries.remove_shift(at);
-        }
-        if self.entries.len() == self.capacity.get() {
+            Some(at)
+        } else if self.entries.len() == self.capacity.get() {
             // The oldest finished key gives its place; entries are in the order they came.
             match self.entries.iter().position(|entry| !entry.running) {
-                Some(at) => drop(self.entries.remove_shift(at)),
+                Some(at) => Some(at),
                 None => return Ask::Full,
             }
-        }
+        } else {
+            None
+        };
         let attempt = self.next;
-        self.next += 1;
+        self.next = attempt.checked_add(1).expect("Flight exhausted its attempt numbers");
         let held = make();
-        self.entries.push(Entry { key, attempt, running: true, held: held.clone() });
-        Ask::Compute { attempt, held }
+        // Prepare the replacement before unlinking anything. A failed allocation or
+        // clone leaves the old entry in place. Its destructor must run after unlock.
+        let entry = Entry { held: held.clone(), key: key.clone(), attempt, running: true };
+        let evicted = replace.map(|at| self.entries.remove_shift(at));
+        self.entries.push(entry);
+        Ask::Compute { attempt, held, evicted }
     }
 
-    /// Computation `attempt` of `key` ended: kept when it `succeeded`, else forgotten so the
-    /// next asker computes again. A computation whose entry is gone already changes nothing.
-    pub(crate) fn finish(&mut self, key: &K, attempt: u64, succeeded: bool) {
-        let Some(at) = self.entries.iter().position(|entry| entry.key == *key && entry.attempt == attempt) else {
-            return;
-        };
-        match succeeded {
-            true => self.entries[at].running = false,
-            false => drop(self.entries.remove_shift(at)),
+    /// The unique attempt number identifies the entry even on the unwind path, without
+    /// invoking a key's equality code there. Return a failed entry for disposal outside the lock.
+    pub(crate) fn finish(&mut self, attempt: u64, succeeded: bool) -> Option<Entry<K, H>> {
+        let at = self.entries.iter().position(|entry| entry.attempt == attempt)?;
+        if succeeded {
+            self.entries[at].running = false;
+            None
+        } else {
+            Some(self.entries.remove_shift(at))
         }
     }
 
@@ -165,8 +169,7 @@ impl<K: Eq + Clone, V: Clone, E: Clone, A: AllocatorClone> Flight<K, V, E, A> {
     pub fn ask(&self, cx: &Cx, key: K, compute: impl FnOnce(&Cx) -> Result<V, E>) -> Result<V, FlightError<E>> {
         let flight = self.name();
         let mut table = self.table.lock(cx).map_err(FlightError::Stopped)?;
-        // clone: the key, kept by the table and named again at the finish.
-        let asked = table.ask(key.clone(), || {
+        let asked = table.ask(&key, || {
             // clone: allocators that are clones of one another free each other's blocks.
             let attempt = Attempt { outcome: Lock::new(flight, None), done: Signal::new(flight) };
             Arc::new_in(attempt, self.alloc.clone())
@@ -181,27 +184,32 @@ impl<K: Eq + Clone, V: Clone, E: Clone, A: AllocatorClone> Flight<K, V, E, A> {
                     Err(stopped) => Err(FlightError::Stopped(stopped)),
                 }
             }
-            Ask::Compute { attempt, held } => {
-                // A panic in `compute` fails its waiters and frees the key, then unwinds on.
+            Ask::Compute { attempt, held, evicted } => {
+                // Arm cleanup before the evicted key or value runs any destructor.
                 let unwinding = DropGuard::new((), |()| {
-                    self.end(&key, attempt, &held, Err(FlightError::Panicked { flight }));
+                    self.end(attempt, &held, Err(FlightError::Panicked { flight }));
                 });
+                drop(evicted);
                 let made = compute(cx).map_err(|error| FlightError::Failed { flight, error });
+                // V::clone and E::clone are user code too. Keep the claim guarded until
+                // the waiters' copy exists, so a panic cannot strand a running entry.
+                let outcome = made.clone();
                 DropGuard::dismiss(unwinding);
-                // clone: the outcome, one copy kept for the waiters.
-                self.end(&key, attempt, &held, made.clone());
+                self.end(attempt, &held, outcome);
                 made
             }
         }
     }
 
-    /// Computation `attempt` of `key` ended with `outcome`: its waiters are told, and the table
+    /// Computation `attempt` ended with `outcome`: its waiters are told, and the table
     /// keeps or forgets the key. Both locks are held only for a move.
-    fn end(&self, key: &K, attempt: u64, held: &Attempt<V, E>, outcome: Result<V, FlightError<E>>) {
+    fn end(&self, attempt: u64, held: &Attempt<V, E>, outcome: Result<V, FlightError<E>>) {
         let succeeded = outcome.is_ok();
+        // A waiter may retry immediately on observing failure, even before notification.
+        let removed = self.table.lock_briefly().finish(attempt, succeeded);
         *held.outcome.lock_briefly() = Some(outcome);
         held.done.notify_all();
-        self.table.lock_briefly().finish(key, attempt, succeeded);
+        drop(removed);
     }
 
     /// The most keys it holds.
@@ -239,4 +247,54 @@ impl<K, V, E, A: AllocatorClone> fmt::Debug for Flight<K, V, E, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Flight").field("name", &self.table.name()).finish()
     }
+}
+
+#[cfg(all(test, panic = "unwind"))]
+#[test]
+fn panicking_outcome_clone_frees_the_claim() {
+    use crate::{io::Io, mem::TASK_FRAME};
+
+    struct FailsToClone;
+    impl Clone for FailsToClone {
+        fn clone(&self) -> Self {
+            panic!("failed to copy the result for waiters");
+        }
+    }
+
+    let io = Io::sim(7);
+    let cx = io.cx(core::time::Duration::from_secs(1), TASK_FRAME).expect("a test frame");
+    let flight: Flight<u8, u32, FailsToClone, _> =
+        Flight::with_capacity_in("test.flight.clone", NonZeroUsize::MIN, blaze_own::testing::heap().alloc());
+    let failed = crate::rt::catch_unwind(core::panic::AssertUnwindSafe(|| flight.ask(&cx, 1, |_| Err(FailsToClone))));
+    assert!(failed.is_err());
+    assert!(flight.is_empty());
+    assert!(matches!(flight.ask(&cx, 1, |_| Ok(42)), Ok(42)));
+}
+
+#[cfg(all(test, panic = "unwind"))]
+#[test]
+fn panicking_eviction_frees_the_replacement_claim() {
+    use crate::{io::Io, mem::TASK_FRAME};
+
+    #[derive(Clone)]
+    struct Value<'a>(&'a core::cell::Cell<bool>);
+    impl Drop for Value<'_> {
+        fn drop(&mut self) {
+            if self.0.replace(false) {
+                panic!("evicted value failed to drop");
+            }
+        }
+    }
+
+    let io = Io::sim(8);
+    let cx = io.cx(core::time::Duration::from_secs(1), TASK_FRAME).expect("a test frame");
+    let fail = core::cell::Cell::new(false);
+    let flight: Flight<u8, Value<'_>, (), _> =
+        Flight::with_capacity_in("test.flight.evict", NonZeroUsize::MIN, blaze_own::testing::heap().alloc());
+    assert!(flight.ask(&cx, 1, |_| Ok(Value(&fail))).is_ok());
+    fail.set(true);
+    let failed = crate::rt::catch_unwind(core::panic::AssertUnwindSafe(|| flight.ask(&cx, 2, |_| Ok(Value(&fail)))));
+    assert!(failed.is_err());
+    assert!(flight.is_empty());
+    assert!(flight.ask(&cx, 2, |_| Ok(Value(&fail))).is_ok());
 }
