@@ -47,13 +47,14 @@ impl<'a> HomeRoot<'a> {
         let refused = |why| bstd::fs::HomeError { home: raw.into(), why };
         let below = blaze_paths::strip_absolute_prefix(raw)
             .ok_or_else(|| refused(bstd::fs::HomeWhy::NotAbsolute))?;
-        if below.split(['/', '\\']).any(|part| part == "." || part == "..") {
+        let separators = ['/', blaze_paths::preferred_sep(raw)];
+        if below.split(separators).any(|part| part == "." || part == "..") {
             return Err(refused(bstd::fs::HomeWhy::Dotted));
         }
         match self {
             HomeRoot::UserHome(home) => Ok((home, HOME_FOLDER)),
             HomeRoot::BlazeHome(raw) => {
-                let trimmed = raw.trim_end_matches(['/', '\\']);
+                let trimmed = raw.trim_end_matches(separators);
                 let Some((parent, leaf)) = blaze_paths::split_parent(trimmed) else {
                     return Err(refused(bstd::fs::HomeWhy::Dotted));
                 };
@@ -157,7 +158,7 @@ impl<'a> HomeRoot<'a> {
         let rel = Self::strip_root_prefix(rel);
         match self {
             HomeRoot::BlazeHome(bh) => {
-                let base = bh.trim_end_matches(['/', '\\']);
+                let base = bh.trim_end_matches(['/', blaze_paths::preferred_sep(bh)]);
                 if rel.is_empty() {
                     bstd::mem::format_in!(frame, "{base}")
                 } else {
@@ -165,7 +166,7 @@ impl<'a> HomeRoot<'a> {
                 }
             }
             HomeRoot::UserHome(uh) => {
-                let base = uh.trim_end_matches(['/', '\\']);
+                let base = uh.trim_end_matches(['/', blaze_paths::preferred_sep(uh)]);
                 if rel.is_empty() {
                     bstd::mem::format_in!(frame, "{base}/{HOME_FOLDER}")
                 } else {
@@ -195,5 +196,7 @@ mod tests {
         assert_eq!(HomeRoot::BlazeHome("/a/../b").split_for_fs().unwrap_err().why, HomeWhy::Dotted);
         assert_eq!(HomeRoot::BlazeHome("/b").split_for_fs().unwrap(), ("/", "b"));
         assert_eq!(HomeRoot::BlazeHome(r"C:\b\").split_for_fs().unwrap(), (r"C:\", "b"));
+        #[cfg(unix)]
+        assert_eq!(HomeRoot::BlazeHome(r"/a/b\").split_for_fs().unwrap(), ("/a", r"b\"));
     }
 }

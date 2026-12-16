@@ -63,7 +63,8 @@ pub fn open_blaze_home_dir(cx: &Cx, fs: &Fs, env: Option<&Env>) -> Option<Dir<Re
     }
 }
 
-/// An absent file is optional. A corrupt or inaccessible file must never become a new ledger.
+/// Only absence is optional. Both startup and environment commands read beneath the
+/// directory grant without following links, even when the file is only advisory.
 pub fn read_opt_file<'a, E>(
     cx: &Cx,
     dir: &Dir<ReadWrite>,
@@ -72,7 +73,7 @@ pub fn read_opt_file<'a, E>(
 ) -> Result<Option<&'a str>, CliError<E>> {
     let path = Path::new(rel_name)?;
     let mut bytes = Bytes::new_in(cx.frame(), "blaze-env file read");
-    match dir.read_all(cx, &path, &mut bytes) {
+    match dir.read_all_confined(cx, &path, &mut bytes) {
         Ok(_) => {
             let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| {
                 CliError::UsageText(crate::cli_util::format_usage_text(&format_args!(

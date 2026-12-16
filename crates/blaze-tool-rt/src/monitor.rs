@@ -9,8 +9,10 @@
 
 use core::fmt::Write as _;
 
+use crate::entry::CliError;
 use crate::home::HomeRoot;
 
+use blaze_own::fixed::TextHead;
 use blaze_screen::{Theme, ThemePreset};
 #[cfg(unix)]
 use blaze_sys::{Errno, Fd};
@@ -20,7 +22,7 @@ use blaze_screen::{
 use bstd::Cx;
 use bstd::args::Args;
 use bstd::env::Env;
-use bstd::fs::{Content, Dir, Fs, ReadWrite, Unsynced};
+use bstd::fs::{Dir, FileLock, Fs, ReadWrite};
 use bstd::path::Path;
 
 /// Maximum byte length of a NUL-terminated host path stored inline for drop cleanup.
@@ -258,14 +260,55 @@ impl Drop for LiveSlotGuard {
     }
 }
 
+/// Permanent directory entry excluded from the live slot scan budget.
+pub const LIVE_SLOT_LOCK: &str = "slots.lock";
+
+/// Serialize publication with the reaper's final comparison and unlink. Slot
+/// inodes change on every publish, so lock a permanent sibling instead.
+pub fn with_live_slot_lock<T>(
+    cx: &Cx,
+    dir: &Dir<ReadWrite>,
+    action: impl FnOnce(&FileLock) -> Result<T, CliError>,
+) -> Result<T, CliError> {
+    // A stalled monitor must not indefinitely delay optional registration.
+    let path = Path::new(LIVE_SLOT_LOCK)?;
+    let acquired = cx.with_timeout(core::time::Duration::from_millis(250), |child| {
+        Ok(dir.lock_exclusive(child, &path))
+    }).map_err(|err| CliError::UsageText(crate::cli_util::format_usage_text(&err)))?;
+    let lock = acquired?;
+    let result = action(&lock);
+    match (result, lock.unlock(cx)) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(err)) => Err(err.into()),
+        (Err(err), Err(unlock)) => Err(CliError::UsageText(crate::cli_util::format_usage_text(
+            // Reserve space for both failures in the 160-byte diagnostic.
+            &format_args!("live slots: {}, unlock failed: {}",
+                TextHead::<62>::shown(&err), TextHead::<62>::shown(&unlock)),
+        ))),
+    }
+}
+
+/// Only a canonical, positive host PID can name a slot in this directory.
+pub fn valid_slot_name(file_name: &str, pid: u32) -> bool {
+    let Some(stem) = file_name.strip_suffix(".slot") else {
+        return false;
+    };
+    !stem.starts_with('0') && !stem.starts_with('+')
+        && stem.parse::<u32>() == Ok(pid) && i32::try_from(pid).is_ok()
+}
+
 /// Publishes a live slot under its PID filename.
 pub fn write_slot_file(cx: &Cx, dir: &Dir<ReadWrite>, file_name: &str, slot: &LiveSlot) -> Result<(), ()> {
+    if !valid_slot_name(file_name, slot.pid) {
+        return Err(());
+    }
     let rel = Path::new(file_name).map_err(|err| bstd::error::ignored(err, Ignore::SlotOptional))?;
     let mut encoded = [0u8; SLOT_BYTES];
     slot.encode(&mut encoded);
-    dir.publish_unsynced(cx, &rel, Content::bytes(&encoded), Unsynced::No)
-        .map(|_| ())
-        .map_err(|err| bstd::error::ignored(err, Ignore::SlotOptional))
+    with_live_slot_lock(cx, dir, |lock| {
+        lock.publish_unsynced(cx, &rel, &encoded)?;
+        Ok(())
+    }).map_err(|err| bstd::error::ignored(err, Ignore::SlotOptional))
 }
 
 fn summarize_args<'a>(kind: LiveKind, args: &'a Args) -> (u8, &'a str, &'static str) {

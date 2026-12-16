@@ -208,11 +208,13 @@ fn classify_response_headers<S: AsRef<str>>(headers: &[(S, S)]) -> ResponseWireF
     let media_type = content_type
         .map(|ct| ct.split(';').next().unwrap_or(ct).trim())
         .unwrap_or("");
-    if media_type.eq_ignore_ascii_case("text/tab-separated-values")
-        && blaze_format.is_some_and(|fmt| fmt.eq_ignore_ascii_case("blaze-tab"))
+    if media_type.eq_ignore_ascii_case(ExecOutputFormat::BlazeTab.accept_header())
+        && blaze_format.is_some_and(|fmt| fmt.eq_ignore_ascii_case(ExecOutputFormat::BlazeTab.wire_name()))
     {
         ResponseWireFormat::BlazeTab
-    } else if media_type.eq_ignore_ascii_case("application/json") {
+    } else if media_type.eq_ignore_ascii_case(ExecOutputFormat::Json.accept_header())
+        && blaze_format.is_none_or(|fmt| fmt.eq_ignore_ascii_case(ExecOutputFormat::Json.wire_name()))
+    {
         ResponseWireFormat::Json
     } else {
         ResponseWireFormat::Other

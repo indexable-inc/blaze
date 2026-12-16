@@ -423,12 +423,18 @@ pub mod pkg_selector {
                 }
             }
 
-            // Entries are sorted by name. Preserve manifest priority up to the catalog cap.
+            // Never fingerprint a truncated workspace as a complete catalog.
             let mut dirs = guard(BTreeSet::<Guarded<'_, String>>::new(), alloc);
-            for item in members.children() {
-                if dirs.0.len() == MAX_WORKSPACE_MEMBERS {
-                    break;
+            let mut add_member = |full| -> Result<(), CliError> {
+                if !exclude_pats.iter().any(|p| p.matches(Guarded::as_str(&full))) {
+                    dirs.0.insert(full);
+                    if dirs.0.len() > MAX_WORKSPACE_MEMBERS {
+                        return Err(CliError::Usage("workspace exceeds the REPL catalog member limit"));
+                    }
                 }
+                Ok(())
+            };
+            for item in members.children() {
                 let raw = item.as_str().ok_or(CliError::Usage("expected workspace member string"))?;
                 let clean = raw.trim_end_matches('/');
                 if clean == "." {
@@ -437,9 +443,7 @@ pub mod pkg_selector {
                 let clean = clean.strip_prefix("./").unwrap_or(clean);
                 Path::new(clean)?;
                 if !clean.contains(['*', '?', '[']) {
-                    if !dirs.0.contains(clean) && !exclude_pats.iter().any(|p| p.matches(clean)) {
-                        dirs.0.insert(guard(String::from_str(clean), alloc));
-                    }
+                    add_member(guard(String::from_str(clean), alloc))?;
                     continue;
                 }
                 let (parent, leaf_pat) = clean.rsplit_once('/').unwrap_or(("", clean));
@@ -456,9 +460,6 @@ pub mod pkg_selector {
                     continue;
                 };
                 for idx in 0..entries.len() {
-                    if dirs.0.len() == MAX_WORKSPACE_MEMBERS {
-                        break;
-                    }
                     if !matches!(entries.kind(idx), EntryKind::Dir) {
                         continue;
                     }
@@ -471,9 +472,7 @@ pub mod pkg_selector {
                     } else {
                         format_scratch(alloc, format_args!("{parent}/{name}"))
                     };
-                    if !exclude_pats.iter().any(|p| p.matches(full.as_str())) {
-                        dirs.0.insert(full);
-                    }
+                    add_member(full)?;
                 }
             }
             let mut out = Vec::with_capacity(dirs.0.len());

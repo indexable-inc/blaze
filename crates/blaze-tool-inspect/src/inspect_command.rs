@@ -35,9 +35,15 @@ const MAX_CONTEXT_BYTES: usize = 2 * 1024 * 1024;
 
 /// Splits `<path[::item_filter]>` or `<path:line-range>` into `(path, target_slice)`.
 fn split_target<'a>(raw: &'a str, lines_flag: Option<LineRange>) -> Result<(&'a str, InspectTarget<'a>), CliError> {
-    if let Some((path, item)) = raw.split_once("::").filter(|(_, item)| !item.is_empty()) {
-        if let Some(lines) = lines_flag {
-            return Ok((path, InspectTarget::Lines(lines)));
+    if raw.is_empty() || raw.starts_with(':') {
+        return Err(CliError::Usage("blaze inspect requires a nonempty path before a slice"));
+    }
+    if let Some((path, item)) = raw.split_once("::") {
+        if item.is_empty() {
+            return Err(CliError::Usage("blaze inspect requires an item name after `::`"));
+        }
+        if lines_flag.is_some() {
+            return Err(CliError::Usage("blaze inspect accepts either an item or --lines"));
         }
         return Ok((path, InspectTarget::Item(item)));
     }
@@ -251,31 +257,38 @@ fn load_workspace_context<'f>(
         Ok(())
     };
 
-    // 1. Sibling `mod foo;` declarations.
+    // Unannotated children of foo.rs live under foo/, whereas #[path] is
+    // relative to the source file's directory even for non-root modules.
+    let dir_name = target_dir.rsplit('/').next().unwrap_or("");
+    let standalone = matches!(dir_name, "tests" | "examples" | "benches")
+        && crate_src_dir.is_none();
+    let child_dir = if target_dir.is_empty() || standalone
+        || target_dir == "src/bin" || target_dir.ends_with("/src/bin")
+        || matches!(target_leaf, "build.rs" | "build.bl") && crate_src_dir.is_none()
+        || edition::is_root_file_name(target_leaf) || edition::is_mod_file_name(target_leaf)
+    {
+        OwnString::from_str_in(target_dir, frame)
+    } else {
+        join_rel(target_dir, target_stem, frame)
+    };
     for (mod_name, explicit_path) in hints.mods.iter() {
         if let Some(explicit) = explicit_path {
+            if explicit.as_str().starts_with('/') {
+                continue;
+            }
             let joined = join_rel(target_dir, explicit.as_str(), frame);
             try_load(joined.as_str(), "crate")?;
             continue;
         }
-        // Standard module paths: `<dir>/<name>.{bl,rs}`, `<dir>/<name>/mod.{bl,rs}`, and `<dir>/<stem>/<name>.{bl,rs}`.
         for ext in edition::SOURCE_EXTENSIONS {
-            let mut c1 = join_rel(target_dir, mod_name.as_str(), frame);
+            let mut c1 = join_rel(child_dir.as_str(), mod_name.as_str(), frame);
             c1.push_str(ext);
             try_load(c1.as_str(), "crate")?;
 
-            let mut c2 = join_rel(target_dir, mod_name.as_str(), frame);
+            let mut c2 = join_rel(child_dir.as_str(), mod_name.as_str(), frame);
             c2.push_str("/mod");
             c2.push_str(ext);
             try_load(c2.as_str(), "crate")?;
-
-            if !edition::is_root_file_name(target_leaf) && !edition::is_mod_file_name(target_leaf) {
-                let mut sub_dir = join_rel(target_dir, target_stem, frame);
-                sub_dir.push('/');
-                sub_dir.push_str(mod_name.as_str());
-                sub_dir.push_str(ext);
-                try_load(sub_dir.as_str(), "crate")?;
-            }
         }
     }
 
@@ -543,7 +556,15 @@ pub(crate) fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::context_text;
+    use super::{LineRange, context_text, split_target};
+
+    #[test]
+    fn invalid_slices_do_not_select_the_current_project_or_drop_an_item() {
+        for target in ["", ":42", "::foo", "file.rs::"] {
+            assert!(split_target(target, None).is_err());
+        }
+        assert!(split_target("file.rs::foo", Some(LineRange { start: 1, end: 2 })).is_err());
+    }
 
     #[test]
     fn context_requires_the_stated_byte_length_and_valid_utf8() {

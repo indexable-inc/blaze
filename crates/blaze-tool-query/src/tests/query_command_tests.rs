@@ -551,6 +551,10 @@ fn http_error_statuses_401_403_422_and_unsafe_responses_map_actionably_without_l
         ResponseWireFormat::Json,
     );
     assert_eq!(
+        classify_response_headers(&[("Content-Type", "application/json"), ("X-Blaze-Format", "json")]),
+        ResponseWireFormat::Json,
+    );
+    assert_eq!(
         classify_response_headers(&[("Content-Type", "text/html; charset=utf-8")]),
         ResponseWireFormat::Other,
     );
@@ -560,6 +564,7 @@ fn http_error_statuses_401_403_422_and_unsafe_responses_map_actionably_without_l
     );
 
     for headers in [
+        &[("Content-Type", "application/json"), ("X-Blaze-Format", "blaze-tab")][..],
         &[("content-type", "text/html"), ("Content-Type", "application/json")][..],
         &[
             ("Content-Type", "text/tab-separated-values"),

@@ -606,6 +606,22 @@ fn complete(
     if words.is_empty() {
         return Ok(Status::OK);
     }
+    // The generic planner treats the first word after `--` as a positional.
+    // Blaze passes it to the guest. Never send it to a target provider, even
+    // when the optional run directory was omitted. The parser distinguishes
+    // a separator from an option value that happens to be `--`.
+    // Stop at the last possible separator so a pending option immediately
+    // before the cursor need not have a value yet.
+    if let Some(last) = previous.iter().rposition(|word| *word == "--") {
+        if let Some(args) = previous.get(1..=last) {
+            match bstd::cli::parse_in(&BLAZE_APP, args, alloc).map_err(parse_error_to_cli)? {
+                ParseOutcome::Matched(prefix) if !prefix.saw_passthrough() => {}
+                ParseOutcome::Matched(_) | ParseOutcome::Help { .. } | ParseOutcome::Version { .. } => {
+                    return Ok(Status::OK);
+                }
+            }
+        }
+    }
     let plan = plan_completions_in(&BLAZE_APP, words.as_slice(), cursor_index, alloc)
         .map_err(|_| CliError::Text { what: "cannot plan completions" })?;
 
@@ -772,6 +788,10 @@ fn resolve_local_dirs_and_rs<'a>(
             EntryKind::File | EntryKind::Link | EntryKind::Other | EntryKind::Gone | EntryKind::Unknown => continue,
         };
         let mut val = OwnString::new_in(alloc);
+        // Protect the first path component, including an already typed directory.
+        if dir_prefix.unwrap_or(name).starts_with('-') {
+            val.push_str("./");
+        }
         if let Some(prefix) = dir_prefix {
             val.push_str(prefix);
             val.push('/');
@@ -1655,6 +1675,18 @@ mod tests {
             assert_eq!(parsed.passthrough(), &["blaze", "run", "--help"]);
             assert!(stdout_of(&io).is_empty());
         }
+    }
+
+    #[test]
+    fn first_guest_word_is_not_a_run_target() {
+        let heap = blaze_own::testing::heap();
+        let io = sim_with(&["blaze", "__complete", "--", "blaze", "run", "--", "rg"], &[]);
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+        complete(
+            &cx, &io.need_args().expect("args"), &io.need_fs().expect("fs"),
+            io.env().as_ref(), &io.need_clock().expect("clock"), &io.need_out().expect("out"), heap,
+        ).expect("guest word");
+        assert!(stdout_of(&io).is_empty());
     }
 
     #[test]

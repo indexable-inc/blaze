@@ -445,6 +445,7 @@ impl fmt::Display for DeployEndpoint {
 /// Loud, typed refusal for `blaze deploy` (rules 3 & 19).
 #[derive(Debug)]
 pub enum DeployError {
+    Interrupted(bstd::procs::By),
     Usage(&'static str),
     InvalidAppName { raw: std::string::String, err: AppNameError },
     InvalidDomain { raw: std::string::String, err: DomainError },
@@ -479,6 +480,7 @@ fn owned_heap(s: &str) -> std::string::String {
 impl fmt::Display for DeployError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            DeployError::Interrupted(by) => write!(f, "blaze deploy: interrupted by {}", by.name()),
             DeployError::Usage(msg) => write!(f, "blaze deploy: {msg}"),
             DeployError::InvalidAppName { raw, err } => {
                 write!(f, "blaze deploy: invalid app name `{raw}`: {err}. Pass --app <name> to choose a DNS label")
@@ -552,7 +554,10 @@ impl fmt::Display for DeployError {
 impl core::error::Error for DeployError {}
 
 fn box_err(err: DeployError, heap: &'static blaze_own::Heap) -> CliError {
-    CliError::Deploy(blaze_own::Box::new_in(err, heap.alloc()))
+    if let DeployError::Interrupted(by) = err {
+        return CliError::Interrupted(by);
+    }
+    CliError::Tool(blaze_own::Box::new_in(err, heap.alloc()))
 }
 
 // ===========================================================================
@@ -1093,16 +1098,7 @@ pub(crate) fn decode_negotiate_response_in<'a>(
     Ok(out)
 }
 
-/// Decodes Step 2 response: `{"ok": true, ...}`.
-pub(crate) fn decode_upload_response(
-    app: &AppName,
-    status: u16,
-    body: &[u8],
-    alloc: Alloc<'_>,
-) -> Result<(), DeployError> {
-    decode_upload_receipt(app, status, body, alloc).map(|_| ())
-}
-
+/// Decodes Step 2 and retains the optional count for comparison with the upload plan.
 fn decode_upload_receipt(
     app: &AppName,
     status: u16,
@@ -2167,6 +2163,9 @@ impl<'a, 'data> DeployTransport<'a, 'data> {
         body: &[u8],
         alloc: Alloc<'b>,
     ) -> Result<HttpReply<'b>, DeployError> {
+        if let Some(by) = bstd::procs::CancelToken::active().reason() {
+            return Err(DeployError::Interrupted(by));
+        }
         match self {
             DeployTransport::BstdHttp { cx, http, server, token } => {
                 let url_str = server.path_url_in(path_and_query, alloc);
@@ -2362,12 +2361,6 @@ fn drive_deploy<'a>(
         match step {
             DeployStep::Done(outcome) => return Ok(outcome),
             DeployStep::Post { endpoint, body } => {
-                if let Some(by) = bstd::procs::CancelToken::active().reason() {
-                    return Err(DeployError::Network {
-                        endpoint,
-                        detail: std::format!("interrupted by {}", by.name()),
-                    });
-                }
                 let reply = transport.post_json(endpoint, body.as_slice(), alloc)?;
                 step = protocol.on_response(reply.status, reply.body.as_slice())?;
             }
@@ -2445,6 +2438,14 @@ pub(crate) fn command(
             DeployError::Usage("cannot combine `--dry-run` with `--rollback` or `--status`"),
             heap,
         ));
+    }
+    if (rollback || status) && (port_flag.is_some() || no_supervisor || domain_flag.is_some()) {
+        return Err(CliError::Usage(
+            "blaze deploy: --port, --no-supervisor and --domain do not apply to --status or --rollback",
+        ));
+    }
+    if status && path_arg.is_some() {
+        return Err(CliError::Usage("blaze deploy --status does not accept a path. Filter services with --app"));
     }
     let port = parse_port_opt(port_flag).map_err(|e| box_err(e, heap))?;
 
@@ -2550,14 +2551,12 @@ pub(crate) fn command(
         return Ok(Status::OK);
     }
 
-    let raw_domain = domain_flag.unwrap_or(DEFAULT_DOMAIN);
-    let domain = DeployDomain::parse(raw_domain).map_err(|err| {
-        box_err(DeployError::InvalidDomain { raw: owned_heap(raw_domain), err }, heap)
-    })?;
-
     let project_label = path_arg.unwrap_or(".");
     match read_target(cx, fs, project_label, frame, alloc).map_err(remote_error)? {
         DeployTarget::Binary { bytes, digest, fallback_name } => {
+            if domain_flag.is_some() {
+                return Err(CliError::Usage("blaze deploy: --domain requires a source project or source file"));
+            }
             let raw_app = app_flag.unwrap_or(fallback_name);
             let app = AppName::parse_normalized(raw_app).map_err(|err| {
                 box_err(DeployError::InvalidAppName { raw: owned_heap(raw_app), err }, heap)
@@ -2609,6 +2608,13 @@ pub(crate) fn command(
             Ok(Status::OK)
         }
         DeployTarget::Source { snapshot, fallback_name } => {
+            if port_flag.is_some() || no_supervisor {
+                return Err(CliError::Usage("blaze deploy: --port and --no-supervisor require an .ixa64 binary"));
+            }
+            let raw_domain = domain_flag.unwrap_or(DEFAULT_DOMAIN);
+            let domain = DeployDomain::parse(raw_domain).map_err(|err| {
+                box_err(DeployError::InvalidDomain { raw: owned_heap(raw_domain), err }, heap)
+            })?;
             let package = match (app_flag, snapshot.root_cargo_toml()) {
                 (None, Some(toml)) => Some(
                     parse_package_name_from_cargo_toml(toml, alloc).map_err(remote_error)?,
@@ -2920,7 +2926,7 @@ mod tests {
             protocol.on_response(200, br#"{"ok":true,"stored":0}"#),
             Err(DeployError::Protocol { endpoint: DeployEndpoint::Upload, .. })
         ));
-        assert!(decode_upload_response(&app, 200, br#"{"ok":true,"stored":-1}"#, alloc).is_err());
+        assert!(decode_upload_receipt(&app, 200, br#"{"ok":true,"stored":-1}"#, alloc).is_err());
         assert!(decode_services_response_in(200, br#"{"services":[],"stats":{}}"#, alloc).is_err());
         assert!(decode_services_response_in(200, br#"{"services":[],"stats":null}"#, alloc).unwrap().stats.is_none());
         let build = decode_build_response_in(
@@ -3141,6 +3147,13 @@ mod tests {
     }
 
     #[test]
+    fn interrupt_reaches_the_sibling_exit_handler() {
+        let by = bstd::procs::By::Interrupt;
+        let err = box_err(DeployError::Interrupted(by), blaze_own::testing::heap());
+        assert!(matches!(err, CliError::Interrupted(signal) if signal == by));
+    }
+
+    #[test]
     fn binary_ixa64_dry_run_makes_no_network_calls() {
         let mut world = SimWorld::new(9, bstd::io::Limits::USUAL);
         world.offers = Offers { net: false, ..Offers::ALL };
@@ -3177,6 +3190,18 @@ mod tests {
         let text = std::string::String::from_utf8(captured.lock().unwrap().clone()).unwrap();
         assert!(text.contains("dry-run: binary game-srv (8 B, 8 B)"), "{text}");
         assert!(text.contains("port 25565 | supervisor false"), "{text}");
+
+        for argv in [
+            ["blaze", "deploy", "game_srv.ixa64", "--domain", "app.ix.dev"],
+            ["blaze", "deploy", "--status", "--port", "8080"],
+            ["blaze", "deploy", "--rollback", "--domain", "app.ix.dev"],
+        ] {
+            let args = Args::from_list(ArgList::from_slices_in(&argv, heap.shared()));
+            assert!(matches!(
+                command(&cx, &args, &fs, io.env().as_ref(), None, &clock, &out, heap),
+                Err(CliError::Usage(_))
+            ));
+        }
     }
 
     #[test]

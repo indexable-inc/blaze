@@ -89,7 +89,7 @@ pub struct ReplDriver<'id, 'a> {
     pipeline_turns: u64,
     committed_cells: Vec<CommittedCell>,
     cached_files: CachedFiles,
-    // Preserve the MCP caller's invariant brand until its own migration.
+    // Keep branded evaluation and teardown in the same allocator scope.
     _brand: core::marker::PhantomData<fn(&'id ()) -> &'id ()>,
     session_rel: Guarded<'a, String>,
     dir_initialized: bool,
@@ -329,7 +329,7 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
             let Some(catalog) = self.workspace_catalog.as_ref() else {
                 unreachable!("workspace_catalog initialized above");
             };
-            let resp = crate::repl_command::eval_pipeline_in_process(
+            let mut resp = crate::repl_command::eval_pipeline_in_process(
                 cx,
                 code,
                 next_turn,
@@ -347,6 +347,9 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
             );
             if resp.ok {
                 self.pipeline_turns = next_turn - self.session.turn();
+            } else {
+                // Failed pipelines leave the snapshot and the committed turn unchanged.
+                resp.turn = self.turn();
             }
             return resp;
         }
@@ -747,17 +750,7 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         phases: &Phases,
         started: Instant,
     ) -> EvalResponse using alloc: Alloc<'a> {
-        // stage computes turn + 1 even for a meta-command.
-        if self.session.turn() == u64::MAX {
-            if cmd_text == ":reset" {
-                self.reset_state(cx, fs);
-                return EvalResponse::ok(
-                    self.turn(), Some(CompactString::from_str("session reset")),
-                    CompactString::new(), CompactString::new(), elapsed_ms(phases, started),
-                );
-            }
-            return error_eval_response(self.turn(), "REPL turn counter exhausted", "", "", 0);
-        }
+        // ReplSession stages meta-commands without advancing the turn counter.
         let staged = match self.session.stage(cmd_text, RenderOpts::default()) {
             Ok(s) => s,
             Err(err) => {
@@ -1029,7 +1022,6 @@ fn error_eval_response(
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::with_brand;
     use bstd::io::{Io, Limits, SimWorld};
     use bstd::mem::TASK_FRAME;
     use bstd::test::BUDGET;
@@ -1044,14 +1036,13 @@ mod tests {
         let mut phases = Phases::new(io.need_clock().expect("clock"));
         let heap = blaze_own::testing::heap();
         let raw_alloc = heap.alloc();
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(raw_alloc, brand);
+        BrandedAlloc::scope(raw_alloc, |branded| {
             let mut repl = LinearGuard::new(
                 ReplDriver::new(
                     crate::guarded::format_scratch(raw_alloc, format_args!("repl")),
                     raw_alloc,
                 ),
-                |driver| driver.free(&alloc),
+                |driver| driver.free(branded),
             );
             let workspace = with alloc = raw_alloc { repl.ensure_workspace(&cx, &fs) };
             let session_dir = match workspace {
@@ -1102,7 +1093,7 @@ mod tests {
                     )
                 };
                 let ok = response.ok;
-                response.free(&alloc);
+                response.free(branded);
                 assert_eq!(ok, !reject);
                 assert_eq!(repl.committed_cells.len(), expected_cells);
                 assert_eq!(ran, expected_defs.is_some());

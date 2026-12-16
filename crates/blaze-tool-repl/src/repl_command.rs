@@ -53,7 +53,7 @@ use bstd::rng::Rng;
 use crate::Phases;
 use crate::CliError;
 use crate::host::pkg_selector::{
-    MAX_MANIFEST_BYTES, MAX_WORKSPACE_MEMBERS, discover_workspace_member_dirs, try_read_utf8_bounded,
+    MAX_MANIFEST_BYTES, discover_workspace_member_dirs, try_read_utf8_bounded,
 };
 use crate::repl_driver::ReplDriver;
 
@@ -128,8 +128,6 @@ pub fn load_workspace_catalog(
         records.push(rec);
     }
 
-    let mut total_bytes = 0usize;
-    let max_total = MAX_MANIFEST_BYTES.saturating_mul(MAX_WORKSPACE_MEMBERS);
     for dir_name in member_dirs.as_slice() {
         let mp = bstd::mem::format_in!(cx.frame(), "{}/Cargo.toml", dir_name.as_str());
         if let Some(toml) = try_read_utf8_bounded(
@@ -139,10 +137,6 @@ pub fn load_workspace_catalog(
             MAX_MANIFEST_BYTES,
             &mut read_buf,
         )? {
-            total_bytes = total_bytes.saturating_add(toml.0.len());
-            if total_bytes > max_total {
-                break;
-            }
             let (has_lib, has_bin) = probe_crate_targets(cx, root, dir_name.as_str())?;
             if let Some(rec) = parse_cargo_toml_crate_record(
                 dir_name.as_str(),
@@ -1094,7 +1088,7 @@ pub fn run(
         let Some(name) = session_name else {
             return Err(CliError::Usage("`--close` requires `--session <name>` or `BLAZE_SESSION`"));
         };
-        return close_session(cx, fs, env, clock, &ws_hex, name, out, heap);
+        return close_session(cx, fs, env, clock, &ws_hex, name, json_mode, out, heap);
     }
 
     // Determine code snippet for `-e` / `blaze eval <expr>`.
@@ -1122,7 +1116,7 @@ pub fn run(
         let Some(name) = session_name else {
             return Err(CliError::Usage("`--reset` without an expression requires `--session <name>`"));
         };
-        return reset_named_session(cx, fs, env, clock, &ws_hex, name, out, heap);
+        return reset_named_session(cx, fs, env, clock, &ws_hex, name, json_mode, out, heap);
     }
 
     // Non-interactive single-expression evaluation (`blaze repl -e '...'` or `blaze eval '...'`).
@@ -1526,13 +1520,7 @@ fn serve_session_worker(
                                     bstd::error::ignored(err, Ignore::SaidInSessionReply);
                                     SessionReply::Error(CompactString::from_str(msg.as_str()))
                                 } else {
-                                    SessionReply::Eval(EvalResponse::ok(
-                                        0,
-                                        Some(CompactString::from_str("session reset")),
-                                        CompactString::new(),
-                                        CompactString::new(),
-                                        0,
-                                    ))
+                                    SessionReply::Eval(reset_response())
                                 }
                             }
                             SessionRequest::Ping => {
@@ -1955,6 +1943,7 @@ fn close_session(
     clock: &Clock,
     ws_hex: &[u8; blaze_repl::WORKSPACE_HASH_HEX_LEN],
     name: &str,
+    json_mode: bool,
     out: &Out,
     heap: &'static Heap,
 ) -> Result<Status, CliError> {
@@ -1990,9 +1979,26 @@ fn close_session(
             Err(SessionRpcError::Failed(err)) => return Err(err),
         }
         // Only the worker owns the socket. Removing it here could unlink a new listener.
-        out.line(cx, format_args!("closed session `{name}` (persisted `.blzrepl` retained)"))?;
+        if json_mode {
+            let reply = SessionReply::Closed;
+            let encoded = encode_session_reply(&reply);
+            reply.free();
+            let text = guard(encoded.map_err(|msg| {
+                CliError::UsageText(crate::format_usage_text(&guard(msg, raw_alloc).0.as_str()))
+            })?, raw_alloc);
+            out.line(cx, text.0.as_str())?;
+        } else {
+            out.line(cx, format_args!("closed session `{name}` (persisted `.blzrepl` retained)"))?;
+        }
         Ok(Status::OK)
     }
+}
+
+fn reset_response() -> EvalResponse using alloc: Alloc<'_> {
+    EvalResponse::ok(
+        0, Some(CompactString::from_str("session reset")),
+        CompactString::new(), CompactString::new(), 0,
+    )
 }
 
 fn reset_named_session(
@@ -2002,6 +2008,7 @@ fn reset_named_session(
     clock: &Clock,
     ws_hex: &[u8; blaze_repl::WORKSPACE_HASH_HEX_LEN],
     name: &str,
+    json_mode: bool,
     out: &Out,
     heap: &'static Heap,
 ) -> Result<Status, CliError> {
@@ -2055,7 +2062,12 @@ fn reset_named_session(
             }
             Err(SessionRpcError::Failed(err)) => return Err(err),
         }
-        out.line(cx, format_args!("reset session `{name}`"))?;
+        if json_mode {
+            let response = guard(reset_response(), raw_alloc);
+            emit_eval_output(cx, out, &response.0, true)?;
+        } else {
+            out.line(cx, format_args!("reset session `{name}`"))?;
+        }
         Ok(Status::OK)
     }
 }
