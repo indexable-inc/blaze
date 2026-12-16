@@ -1,5 +1,5 @@
-//! Column-major `#[repr(C)]` matrices (`Mat2`, `Mat3`, `Mat4`), matching Metal (`float2x2`,
-//! `float3x3`, `float4x4`) and WGSL (`mat2x2<f32>`, `mat3x3<f32>`, `mat4x4<f32>`).
+//! Column-major `#[repr(C)]` matrices (`Mat2`, `Mat3`, `Mat4`), with packed host columns.
+//! A host `Mat3` occupies 36 bytes. Metal and WGSL use a 16-byte column stride (48 bytes).
 
 use crate::math::{abs, cos, sin, tan};
 use crate::vec::{Vec2, Vec3, Vec4, vec2, vec3, vec4};
@@ -7,7 +7,7 @@ use core::ops::{Add, Mul, Sub};
 
 /// A 2×2 column-major `f32` matrix (`[col0, col1]`).
 #[repr(C)]
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, PartialEq, crate::Pod)]
 pub struct Mat2 {
     pub cols: [Vec2; 2],
 }
@@ -107,7 +107,7 @@ impl Sub for Mat2 {
 
 /// A 3×3 column-major `f32` matrix (`[col0, col1, col2]`).
 #[repr(C)]
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, PartialEq, crate::Pod)]
 pub struct Mat3 {
     pub cols: [Vec3; 3],
 }
@@ -207,7 +207,7 @@ impl Sub for Mat3 {
 
 /// A 4×4 column-major `f32` matrix (`[col0, col1, col2, col3]`, 64 bytes).
 #[repr(C)]
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, PartialEq, crate::Pod)]
 pub struct Mat4 {
     pub cols: [Vec4; 4],
 }

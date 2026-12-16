@@ -9,7 +9,7 @@ use core::ffi::c_void;
 
 use bstd::gpu::{GpuBufId, GpuError, UnifiedBytes, UnifiedBytesMut};
 
-use crate::abi::GpuAddr;
+use crate::abi::{GpuAddr, Pod};
 use crate::error::{ErrorMsg, SiliconError};
 #[cfg(target_os = "macos")]
 use crate::objc::{
@@ -422,7 +422,7 @@ pub struct MetalBuffer {
 unsafe impl Send for MetalBuffer {}
 
 /// Type-safe owning handle to a `StorageModeShared` Metal buffer storing `len` elements of `T`.
-pub struct MetalBuf<T: Copy> {
+pub struct MetalBuf<T: Pod> {
     inner: MetalBuffer,
     len: usize,
     _ty: core::marker::PhantomData<T>,
@@ -597,8 +597,10 @@ impl MetalDevice {
                 MTL_RESOURCE_STORAGE_MODE_SHARED,
             )
         };
-        let mut buffer = MetalBuffer::from_raw(raw, len_bytes)?;
-        buffer.as_mut_slice::<u8>().fill(0);
+        let buffer = MetalBuffer::from_raw(raw, len_bytes)?;
+        // SAFETY: The fresh mapping is uniquely owned, non-null, and writable for len_bytes.
+        // Initialize it before creating even a byte slice.
+        unsafe { buffer.contents().write_bytes(0, len_bytes) };
         Ok(buffer)
     }
 
@@ -642,7 +644,7 @@ impl MetalDevice {
     }
 
     /// Allocates a zero-initialized typed `StorageModeShared` GPU buffer of `len` elements of `T`.
-    pub fn new_typed_buffer<T: Copy>(&self, len: usize) -> Result<MetalBuf<T>, SiliconError> {
+    pub fn new_typed_buffer<T: Pod>(&self, len: usize) -> Result<MetalBuf<T>, SiliconError> {
         let elem_size = core::mem::size_of::<T>();
         if elem_size == 0 {
             return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
@@ -672,7 +674,7 @@ impl MetalDevice {
     }
 
     /// Allocates a typed `StorageModeShared` GPU buffer initialized with a copy of `data`.
-    pub fn new_typed_buffer_from_slice<T: Copy>(
+    pub fn new_typed_buffer_from_slice<T: Pod>(
         &self,
         data: &[T],
     ) -> Result<MetalBuf<T>, SiliconError> {
@@ -682,10 +684,7 @@ impl MetalDevice {
             )));
         }
         let mut buf = self.new_typed_buffer::<T>(data.len())?;
-        // A freshly allocated buffer contains zeros, which need not be valid T values.
-        for (dst, &value) in buf.initialization_slots().iter_mut().zip(data) {
-            dst.write(value);
-        }
+        buf.as_mut_slice().copy_from_slice(data);
         Ok(buf)
     }
 
@@ -1660,10 +1659,16 @@ impl MetalBuffer {
 
     /// Views the shared buffer contents as an immutable slice of `T`.
     ///
+    /// ```compile_fail
+    /// fn invalid_zero(buf: &blaze_silicon::MetalBuffer) {
+    ///     let _ = buf.as_slice::<core::num::NonZeroU32>();
+    /// }
+    /// ```
+    ///
     /// # Panics
     /// Panics if `T` is zero-sized, `len_bytes` is not a multiple of `size_of::<T>()`, or the
     /// mapped pointer is null or misaligned for `T`.
-    pub fn as_slice<T: Copy>(&self) -> &[T] {
+    pub fn as_slice<T: Pod>(&self) -> &[T] {
         let elem_size = core::mem::size_of::<T>();
         let align = core::mem::align_of::<T>();
         assert!(elem_size > 0, "MetalBuffer::as_slice does not support zero-sized types");
@@ -1681,16 +1686,23 @@ impl MetalBuffer {
         );
         let count = self.len_bytes / elem_size;
         // SAFETY: `ptr` is non-null, aligned for `T`, valid for `count * elem_size == self.len_bytes`
-        // initialized bytes owned by `self` for the lifetime of `&self`, and `T: Copy`.
+        // initialized bytes owned by `self` for the lifetime of `&self`.
+        // Pod accepts every bit pattern and typed writes leave no uninitialized padding.
         unsafe { core::slice::from_raw_parts(ptr.cast::<T>(), count) }
     }
 
     /// Views the shared buffer contents as a mutable slice of `T`.
     ///
+    /// ```compile_fail
+    /// fn invalidate_bytes(buf: &mut blaze_silicon::MetalBuffer) {
+    ///     buf.as_mut_slice::<core::mem::MaybeUninit<u32>>()[0] = core::mem::MaybeUninit::uninit();
+    /// }
+    /// ```
+    ///
     /// # Panics
     /// Panics if `T` is zero-sized, `len_bytes` is not a multiple of `size_of::<T>()`, or the
     /// mapped pointer is null or misaligned for `T`.
-    pub fn as_mut_slice<T: Copy>(&mut self) -> &mut [T] {
+    pub fn as_mut_slice<T: Pod>(&mut self) -> &mut [T] {
         let elem_size = core::mem::size_of::<T>();
         let align = core::mem::align_of::<T>();
         assert!(elem_size > 0, "MetalBuffer::as_mut_slice does not support zero-sized types");
@@ -1708,7 +1720,8 @@ impl MetalBuffer {
         );
         let count = self.len_bytes / elem_size;
         // SAFETY: `ptr` is non-null, aligned for `T`, exclusively borrowed via `&mut self` for
-        // `count * elem_size == self.len_bytes` bytes, and `T: Copy`.
+        // `count * elem_size == self.len_bytes` bytes.
+        // Pod accepts every bit pattern and typed writes leave no uninitialized padding.
         unsafe { core::slice::from_raw_parts_mut(ptr.cast::<T>(), count) }
     }
 }
@@ -1834,12 +1847,7 @@ impl Drop for SharedMetalBuf {
     }
 }
 
-impl<T: Copy> MetalBuf<T> {
-    /// Initialize without forming references to potentially invalid zero values.
-    pub(crate) fn initialization_slots(&mut self) -> &mut [core::mem::MaybeUninit<T>] {
-        self.inner.as_mut_slice::<core::mem::MaybeUninit<T>>()
-    }
-
+impl<T: Pod> MetalBuf<T> {
     /// Views the typed shared buffer contents as an immutable slice of `T`.
     #[inline]
     pub fn as_slice(&self) -> &[T] {

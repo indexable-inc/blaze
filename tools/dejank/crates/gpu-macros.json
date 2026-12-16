@@ -1,0 +1,39 @@
+{
+  "crate": "gpu-macros",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3953,
+  "fixed": [
+    {
+      "pr": 3923,
+      "lane": "H38",
+      "severity": "P1",
+      "summary": "Prevent silent kernel IR corruption on parser limits and operator ambiguity.",
+      "mechanism": "Check frame slots and argument consumption, reject invalid tuple projections and distinguish compound assignments from comparisons and qualified vector splats.",
+      "files": [
+        "crates/gpu-macros/src/ir.rs",
+        "crates/gpu-macros/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 3953,
+      "lane": "H89",
+      "severity": "P0",
+      "summary": "Bind Pod checks to actual struct fields and reject unsupported representations.",
+      "mechanism": "Infer each field type from a projection, require Pod and assert equality of total and field sizes. Share representation parsing with ShaderStruct. Preserve raw identifiers, spans and usize context for array lengths, exclude trailing generic commas and check the u32 bound before narrowing.",
+      "files": [
+        "crates/gpu-macros/src/ir.rs",
+        "crates/gpu-macros/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "The procedural macro boundary owns token parsing and code generation. Runtime layout traits belong in gpu."
+  },
+  "conclusions": [
+    "H89 source audit — ShaderStruct and Varyings metadata alone cannot establish byte validity for a Pod implementation."
+  ]
+}

@@ -147,7 +147,7 @@ macro_rules! vector {
     ($(#[$doc:meta])* $v:ident, $ctor:ident, $s:ty, $($f:ident),+) => {
         $(#[$doc])*
         #[repr(C)]
-        #[derive(Copy, Clone, Debug, Default, PartialEq)]
+        #[derive(Copy, Clone, Debug, Default, PartialEq, crate::Pod)]
         pub struct $v {
             $(pub $f: $s),+
         }

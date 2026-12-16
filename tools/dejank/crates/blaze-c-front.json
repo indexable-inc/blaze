@@ -1,0 +1,53 @@
+{
+  "crate": "blaze-c-front",
+  "status": "dirty",
+  "wave": 2,
+  "last_pr": 3953,
+  "fixed": [
+    {
+      "pr": 3923,
+      "lane": "H38",
+      "severity": "P1",
+      "summary": "Bound macro rescans and preserve target C literal and scope semantics.",
+      "mechanism": "Limit hide-set growth and nested argument expansion, validate token pastes, diagnose evaluated invalid operations, restore shadowed typedefs on scope exit and use target widths and char signedness for literals.",
+      "files": [
+        "crates/blaze-c-front/src/lex.rs",
+        "crates/blaze-c-front/src/parser.rs",
+        "crates/blaze-c-front/src/pp.rs",
+        "crates/blaze-c-front/src/source.rs",
+        "crates/blaze-c-front/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3953,
+      "lane": "H89",
+      "severity": "P1",
+      "summary": "Prevent resuming a partially failed in-memory preprocessing run.",
+      "mechanism": "Mark setup failed until the first frame is complete and enter the same Tick transition used by the FrontEffect driver. Enumerate invalid state and input combinations explicitly. Regression cases check terminal failure.",
+      "files": [
+        "crates/blaze-c-front/src/pp.rs",
+        "crates/blaze-c-front/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Move AroFrontEnd and its parser into an opt-in blaze-c module while retaining the lightweight header import interface (architecture merge 14).",
+      "files": [
+        "crates/blaze-c-front/src/lib.rs",
+        "crates/blaze-c/src/lib.rs"
+      ],
+      "blocked_by": "Requires workspace manifest and dependency changes outside H89."
+    }
+  ],
+  "placement": {
+    "optimal": false,
+    "split_candidates": [],
+    "notes": "Architecture merge 14 identifies no independent client for this FrontEffect provider. Absorb it into blaze-c behind an opt-in module."
+  },
+  "conclusions": [
+    "H89 source audit — AroFrontEnd::step is the provider boundary for blaze-c. Keep header import independent of parser activation.",
+    "AroFrontEnd::step drives preprocessing. Parsing is separate and requires the Done state."
+  ]
+}

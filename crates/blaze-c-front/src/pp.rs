@@ -1225,6 +1225,9 @@ impl Preprocessor {
         if self.state != FrontState::Begin {
             return Err(PpError::OutOfState { state: self.state });
         }
+        // Setup mutates the source map and macro tables. A partial setup cannot
+        // be retried, and a directive error must never be resumable via Tick.
+        self.state = FrontState::Failed;
         self.init_common(target, dialect, lang)?;
         self.root_headers.push(filename.as_str())?;
         self.next_root_header = 1;
@@ -1232,8 +1235,7 @@ impl Preprocessor {
         let digest = path_digest(Root::Package, filename);
         self.push_frame(header, digest, Root::Package, filename.parent(), None)?;
         self.state = FrontState::Working;
-        self.run_until_wait()?;
-        Ok(())
+        self.step(PpInput::Tick).map(|_| ())
     }
 
     /// Steps the sans-IO state machine with `input`.
@@ -1344,7 +1346,12 @@ impl Preprocessor {
                 self.run_until_wait()?;
                 Ok(self.state)
             }
-            (state, _) => Err(PpError::OutOfState { state }),
+            (FrontState::Begin, PpInput::File { .. } | PpInput::Missing | PpInput::Tick)
+            | (FrontState::Reading, PpInput::Begin { .. } | PpInput::Tick)
+            | (FrontState::Working, PpInput::Begin { .. } | PpInput::File { .. } | PpInput::Missing)
+            | (FrontState::Done | FrontState::Failed, PpInput::Begin { .. } | PpInput::File { .. } | PpInput::Missing | PpInput::Tick) => {
+                Err(PpError::OutOfState { state: self.state })
+            }
         }
     }
 

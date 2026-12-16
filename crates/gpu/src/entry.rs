@@ -7,7 +7,6 @@
 //! like the parameter. The host binds through those; the device backend reads the same constants by
 //! const evaluation, so the two can't number differently.
 
-use crate::mat::{Mat2, Mat3, Mat4};
 use crate::vec::{IVec2, IVec3, IVec4, UVec2, UVec3, UVec4, Vec2, Vec3, Vec4};
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
@@ -575,14 +574,6 @@ pub trait Output {
 
 pub use blaze_silicon::abi::Pod;
 
-macro_rules! pod {
-    ($($t:ty),+) => {$(
-        // SAFETY: a `#[repr(C)]` vector/matrix struct of plain `Pod` numbers of one size, so no padding.
-        unsafe impl Pod for $t {}
-    )+};
-}
-pod!(Vec2, Vec3, Vec4, UVec2, UVec3, UVec4, IVec2, IVec3, IVec4, Mat2, Mat3, Mat4);
-
 /// A value that crosses an interface by itself: its [`ValueTy`].
 pub trait Value: Copy {
     const TY: ValueTy;
@@ -824,8 +815,15 @@ impl<T: Pod> RawOut<T> {
     }
 }
 
+// The sizes table counts bytes in u32 and the device divides by this stride.
+const fn resource_size<T: Pod>() -> u32 {
+    let bytes = core::mem::size_of::<T>();
+    assert!(bytes != 0 && bytes <= u32::MAX as usize, "GPU element size must fit a nonzero u32");
+    bytes as u32
+}
+
 impl<T: Pod> Param for &RawOut<T> {
-    const KIND: Kind = Kind::RawOut { stride: core::mem::size_of::<T>() as u32 };
+    const KIND: Kind = Kind::RawOut { stride: resource_size::<T>() };
 }
 
 /// `SV_Position`: written by the vertex stage as the clip position, read by the fragment stage as
@@ -870,11 +868,11 @@ impl<T> Deref for Linear<T> {
 }
 
 impl<T: Pod> Param for &T {
-    const KIND: Kind = Kind::Uniform { size: core::mem::size_of::<T>() as u32 };
+    const KIND: Kind = Kind::Uniform { size: resource_size::<T>() };
 }
 
 impl<T: Pod> Param for &[T] {
-    const KIND: Kind = Kind::Storage { stride: core::mem::size_of::<T>() as u32 };
+    const KIND: Kind = Kind::Storage { stride: resource_size::<T>() };
 }
 
 /// Texture filtering mode for [`Sampler`].

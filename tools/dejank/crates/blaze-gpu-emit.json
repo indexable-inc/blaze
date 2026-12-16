@@ -1,0 +1,48 @@
+{
+  "crate": "blaze-gpu-emit",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3953,
+  "fixed": [
+    {
+      "pr": 3923,
+      "lane": "H38",
+      "severity": "P1",
+      "summary": "Correct reduction indexing, shader widths and memory ordering across backends.",
+      "mechanism": "Dispatch strided slices with input masks, match WGSL tile coverage to workgroups, preserve pointer width in PTX and switch widths in SPIR-V, fence shared and storage memory and reject unsupported ANE attention scales.",
+      "files": [
+        "crates/blaze-gpu-emit/src/compute_gpu.rs",
+        "crates/blaze-gpu-emit/src/compute_ptx.rs",
+        "crates/blaze-gpu-emit/src/gpu.rs",
+        "crates/blaze-gpu-emit/src/lower_ane.rs",
+        "crates/blaze-gpu-emit/src/lower_gpu.rs",
+        "crates/blaze-gpu-emit/src/lower_ptx.rs",
+        "crates/blaze-gpu-emit/src/lower_spirv.rs",
+        "crates/blaze-gpu-emit/src/sim_dst.rs",
+        "crates/blaze-gpu-emit/src/verify.rs"
+      ]
+    },
+    {
+      "pr": 3953,
+      "lane": "H89",
+      "severity": "P1",
+      "summary": "Reject writes through read-only AIR pointers and shared streams exceeding their allocation.",
+      "mechanism": "Validate store and scan destinations, check shared stream extents and charge the complete declared allocation once per root parameter. Refuse missing shared sizes during safety certification.",
+      "files": [
+        "crates/blaze-gpu-emit/src/hot_gpu.rs",
+        "crates/blaze-gpu-emit/src/tests.rs",
+        "crates/blaze-gpu-emit/src/verify.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Shared IR verification and backend lowering belong together so emitters can enforce the same input contract."
+  },
+  "conclusions": [
+    "H89 source audit — Barrier lowering must cover both shared and storage accesses. Sparse binding numbers cannot be treated as dense declaration indices.",
+    "The hot shader blob key and the Metal pipeline archive path have separate consumers. Only the latter selects a compiled Metal archive and includes the Metal language version."
+  ]
+}

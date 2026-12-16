@@ -1,0 +1,51 @@
+{
+  "crate": "gpu",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3953,
+  "fixed": [
+    {
+      "pr": 3923,
+      "lane": "H38",
+      "severity": "P0",
+      "summary": "Prevent wrapped dispatch indices and shader declarations that disagree with host resources.",
+      "mechanism": "Validate grid axes, volumes and CPU lane coordinates before dispatch, reserve swizzled stage storage, check resource strides and reject conflicting WGSL declarations and missing varying locations.",
+      "files": [
+        "crates/gpu/src/compute.rs",
+        "crates/gpu/src/cpu.rs",
+        "crates/gpu/src/emit.rs",
+        "crates/gpu/src/emit_abi.rs",
+        "crates/gpu/src/emit_lir.rs",
+        "crates/gpu/src/entry.rs",
+        "crates/gpu/src/layout.rs",
+        "crates/gpu/src/schedule.rs",
+        "crates/gpu/src/tests.rs",
+        "crates/gpu/src/worklist.rs"
+      ]
+    },
+    {
+      "pr": 3953,
+      "lane": "H89",
+      "severity": "P1",
+      "summary": "Reject incompatible host and shader buffer layouts.",
+      "mechanism": "Check nonzero u32 resource sizes and recursively validate nested field alignment, array stride and record size for MSL and WGSL. Enforce WGSL uniform aggregate alignment, spacing and array stride. Derive Pod for vectors, matrices and five example Metal records. Replace renderer let-chains with nested checks for Stage-0.",
+      "files": [
+        "crates/gpu/examples/poc_2040_renderer.rs",
+        "crates/gpu/examples/silicon_bench.rs",
+        "crates/gpu/src/emit.rs",
+        "crates/gpu/src/entry.rs",
+        "crates/gpu/src/mat.rs",
+        "crates/gpu/src/vec.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Keep host binding descriptions, CPU execution and shader entry interfaces in the public GPU crate."
+  },
+  "conclusions": [
+    "H89 source audit — The public Pod trait comes from blaze-silicon. Typed host uploads and readback must satisfy that same contract."
+  ]
+}

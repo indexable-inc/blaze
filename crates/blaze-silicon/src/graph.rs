@@ -7,6 +7,7 @@
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 
+use crate::abi::Pod;
 use crate::error::{ErrorMsg, SiliconError};
 use crate::metal::{MetalBuf, MetalBuffer, MetalDevice, MetalTexFormat, MetalTexture2d};
 use crate::rt::MetalAccelStruct;
@@ -222,12 +223,12 @@ impl<F: TexFormatMarker> PingPongTex2d<F> {
 /// `frame_idx >= in_flight_depth`. With `N >= FRAME_RING_LEN + 1` (e.g. `N = 4` for triple
 /// buffering with `in_flight_depth = 3`), the read slot differs from the current write slot.
 /// The caller must still synchronize with the earlier GPU write before reading.
-pub struct ReadbackRing<T: Copy + Default, const N: usize> {
+pub struct ReadbackRing<T: Pod + Default, const N: usize> {
     slots: [MetalBuf<T>; N],
     elems_per_slot: usize,
 }
 
-impl<T: Copy + Default, const N: usize> ReadbackRing<T, N> {
+impl<T: Pod + Default, const N: usize> ReadbackRing<T, N> {
     /// Returns the ring slot index written by GPU frame `frame_idx` (`frame_idx % N`).
     #[inline]
     pub const fn write_slot_index(frame_idx: u64) -> usize {
@@ -265,7 +266,7 @@ impl<T: Copy + Default, const N: usize> ReadbackRing<T, N> {
         let mut init_slots: [Option<MetalBuf<T>>; N] = core::array::from_fn(|_| None);
         for slot in &mut init_slots {
             let mut buf = metal.new_typed_buffer::<T>(elems_per_slot)?;
-            buf.initialization_slots().fill(MaybeUninit::new(T::default()));
+            buf.as_mut_slice().fill(T::default());
             *slot = Some(buf);
         }
         let slots = init_slots.map(|opt| match opt {

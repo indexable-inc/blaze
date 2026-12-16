@@ -1197,37 +1197,34 @@ int sum(const int a[], int n) {
         let mut saw_add_assign = false;
         ast.walk_preorder(root, |row, _| {
             seen[row.kind as usize] = true;
-            match row.kind {
-                NodeKind::VarDecl => {
-                    let decl = ast.var_decl(row.id).expect("variable");
-                    if interner.get_bytes(decl.name) == b"offsets" {
-                        let array = ast.get(decl.ty).expect("array type");
-                        assert_eq!(array.kind, NodeKind::TyArray);
-                        assert_eq!(ast.int_lit_value(NodeId(array.rhs)), Some((4, false)));
-                        let list = ast.list(ast.node_range(decl.init).expect("initializer list"));
-                        assert_eq!(list.len(), 4);
-                        assert_eq!(ast.int_lit_value(list[3]), Some((4, false)));
-                        saw_offsets = true;
-                    }
+            if row.kind == NodeKind::VarDecl {
+                let decl = ast.var_decl(row.id).expect("variable");
+                if interner.get_bytes(decl.name) == b"offsets" {
+                    let array = ast.get(decl.ty).expect("array type");
+                    assert_eq!(array.kind, NodeKind::TyArray);
+                    assert_eq!(ast.int_lit_value(NodeId(array.rhs)), Some((4, false)));
+                    let list = ast.list(ast.node_range(decl.init).expect("initializer list"));
+                    assert_eq!(list.len(), 4);
+                    assert_eq!(ast.int_lit_value(list[3]), Some((4, false)));
+                    saw_offsets = true;
                 }
-                NodeKind::StmtFor => {
-                    let parts = ast.for_stmt(row.id).expect("for parts");
-                    let init = ast.var_decl(parts.init).expect("loop initializer");
-                    assert_eq!(interner.get_bytes(init.name), b"i");
-                    assert_eq!(ast.int_lit_value(init.init), Some((0, false)));
-                    assert_eq!(ast.get(parts.cond).expect("condition").flags, BinaryOp::Lt as u16);
-                    assert_eq!(ast.get(parts.step).expect("step").flags, UnaryOp::PreInc as u16);
-                    assert_eq!(ast.get(parts.body).expect("body").kind, NodeKind::StmtCompound);
-                }
-                NodeKind::StmtIf => {
-                    let arms = ast.if_arms(row.id).expect("if arms");
-                    assert_eq!(ast.get(arms.then_stmt).expect("then arm").kind, NodeKind::StmtContinue);
-                    assert_eq!(arms.else_stmt, NodeId::NONE);
-                }
-                NodeKind::ExprBinary if row.flags == BinaryOp::AddAssign as u16 => {
-                    saw_add_assign = true;
-                }
-                _ => {}
+            }
+            if row.kind == NodeKind::StmtFor {
+                let parts = ast.for_stmt(row.id).expect("for parts");
+                let init = ast.var_decl(parts.init).expect("loop initializer");
+                assert_eq!(interner.get_bytes(init.name), b"i");
+                assert_eq!(ast.int_lit_value(init.init), Some((0, false)));
+                assert_eq!(ast.get(parts.cond).expect("condition").flags, BinaryOp::Lt as u16);
+                assert_eq!(ast.get(parts.step).expect("step").flags, UnaryOp::PreInc as u16);
+                assert_eq!(ast.get(parts.body).expect("body").kind, NodeKind::StmtCompound);
+            }
+            if row.kind == NodeKind::StmtIf {
+                let arms = ast.if_arms(row.id).expect("if arms");
+                assert_eq!(ast.get(arms.then_stmt).expect("then arm").kind, NodeKind::StmtContinue);
+                assert_eq!(arms.else_stmt, NodeId::NONE);
+            }
+            if row.kind == NodeKind::ExprBinary && row.flags == BinaryOp::AddAssign as u16 {
+                saw_add_assign = true;
             }
         })
         .expect("walk");
@@ -1324,14 +1321,14 @@ __attribute__((blaze_safety("raw"))) static Count read_entry(struct Entry *p) {
         let mut casts = 0;
         let mut members = [false; 2];
         let mut seen = [false; 6];
-        ast.walk_preorder(root, |row, _| match row.kind {
-            NodeKind::ExprCast => {
+        ast.walk_preorder(root, |row, _| {
+            if row.kind == NodeKind::ExprCast {
                 casts += 1;
                 let ty = ast.get(NodeId(row.lhs)).expect("cast type");
                 assert_eq!(ty.kind, NodeKind::TyNamed);
                 assert_eq!(interner.get_bytes(Sym(ty.lhs)), b"Count");
             }
-            NodeKind::ExprMember => {
+            if row.kind == NodeKind::ExprMember {
                 assert_eq!(interner.get_bytes(Sym(row.rhs)), b"value");
                 members[row.flags as usize] = true;
                 if row.flags == 1 {
@@ -1340,19 +1337,18 @@ __attribute__((blaze_safety("raw"))) static Count read_entry(struct Entry *p) {
                     assert_eq!(base.flags, BinaryOp::Add as u16);
                 }
             }
-            NodeKind::ExprSizeofType => seen[0] = true,
-            NodeKind::ExprSizeofExpr => seen[1] = true,
-            NodeKind::ExprCall => {
+            seen[0] |= row.kind == NodeKind::ExprSizeofType;
+            seen[1] |= row.kind == NodeKind::ExprSizeofExpr;
+            if row.kind == NodeKind::ExprCall {
                 let callee = ast.get(NodeId(row.lhs)).expect("callee");
                 assert_eq!(callee.kind, NodeKind::ExprIdent);
                 assert_eq!(interner.get_bytes(Sym(callee.lhs)), b"transform");
                 assert_eq!(ast.list(ast.node_range(row.id).expect("arguments")).len(), 1);
                 seen[2] = true;
             }
-            NodeKind::StmtAsm => seen[3] = true,
-            NodeKind::ExprCharLit if row.lhs == u32::from(b'a') => seen[4] = true,
-            NodeKind::ExprBoolLit if row.lhs == 1 => seen[5] = true,
-            _ => {}
+            seen[3] |= row.kind == NodeKind::StmtAsm;
+            seen[4] |= row.kind == NodeKind::ExprCharLit && row.lhs == u32::from(b'a');
+            seen[5] |= row.kind == NodeKind::ExprBoolLit && row.lhs == 1;
         })
         .expect("walk");
         assert_eq!(casts, 2);
@@ -1859,7 +1855,7 @@ fn sim_deterministic_include_dag_and_read_lists() {
                             (Root::Package, "root.h") => Some(root_bytes),
                             (Root::Package, "a.h") => Some(a_bytes),
                             (Root::Package, "inc/b.h") => Some(b_bytes),
-                            _ => None,
+                            (Root::Package | Root::Shelf, _) => None,
                         };
                         if let Some(bytes) = found_bytes {
                             resolved = Some((dir.root, bytes));
@@ -1990,6 +1986,8 @@ fn paste_rejects_multiple_tokens_and_comments() {
                 src.as_bytes(),
             );
             assert!(matches!(result, Err(PpError::MalformedDirective { .. })));
+            assert_eq!(pp.state(), FrontState::Failed);
+            assert!(matches!(pp.step(PpInput::Tick), Err(PpError::OutOfState { state: FrontState::Failed })));
             pp.drop_with(alloc);
         }
     }

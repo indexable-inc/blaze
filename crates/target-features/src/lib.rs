@@ -223,6 +223,8 @@ impl BitIndex for TargetFeature {
 
     #[inline]
     fn from_bit(bit: usize) -> Self {
+        // The final storage word has spare bits that do not name features.
+        assert!(bit < COUNT, "bit outside the target feature table");
         Self(<u16 as BitIndex>::from_bit(bit))
     }
 }
@@ -445,16 +447,20 @@ const ENTRY_COUNT: usize = {
 
 const _: () = assert!(ENTRY_COUNT < index_from_le_bytes(NO_ENTRY.to_le_bytes()));
 
-/// The feature of each entry and the arch of its table.
-const ENTRIES: [(u16, u8); ENTRY_COUNT] = {
-    let mut entries = [(0, 0); ENTRY_COUNT];
+/// Each table row's feature, architecture and any restriction on clone dispatch.
+const ENTRIES: [(u16, u8, Option<&str>); ENTRY_COUNT] = {
+    let mut entries = [(0, 0, None); ENTRY_COUNT];
     let mut at = 0;
     let mut arch = 0;
     while arch < ARCHES {
         let table = TARGET_FEATURE_IMPLICATIONS_RAW[arch];
         let mut i = 0;
         while i < table.len() {
-            entries[at] = (TargetFeature::named(table[i].0).0, arch.to_le_bytes()[0]);
+            let reason = match &table[i].1 {
+                InternalOnly { reason, .. } => Some(*reason),
+                Stable | Unstable(_) => None,
+            };
+            entries[at] = (TargetFeature::named(table[i].0).0, arch.to_le_bytes()[0], reason);
             at += 1;
             i += 1;
         }
@@ -473,13 +479,25 @@ const ENTRY_OF_TABLE: [[u16; COUNT]; ARCHES] = {
     let mut table = [[NO_ENTRY; COUNT]; ARCHES];
     let mut at = 0;
     while at < ENTRY_COUNT {
-        let (feature, arch) = entries[at];
+        let (feature, arch, _) = entries[at];
         table[index_from_le_bytes([arch])][index_from_le_bytes(feature.to_le_bytes())] = low_u16(at);
         at += 1;
     }
     table
 };
 static ENTRY_OF: [[u16; COUNT]; ARCHES] = ENTRY_OF_TABLE;
+
+/// Per-entry restrictions, indexed by the same last definition as the implication rows.
+static INTERNAL_ONLY: [Option<&str>; ENTRY_COUNT] = {
+    let mut reasons = [None; ENTRY_COUNT];
+    let mut at = 0;
+    let entries = ENTRIES;
+    while at < ENTRY_COUNT {
+        reasons[at] = entries[at].2;
+        at += 1;
+    }
+    reasons
+};
 
 /// Each implication of every table: an entry and a feature it implies directly, in that
 /// entry's arch.

@@ -73,8 +73,18 @@ pub struct MtlInstanceDescriptor {
 }
 
 const _: () = {
+    use core::mem::offset_of;
     assert!(core::mem::size_of::<MtlInstanceDescriptor>() == 64);
+    assert!(core::mem::align_of::<MtlInstanceDescriptor>() == 4);
+    assert!(offset_of!(MtlInstanceDescriptor, transformation_matrix) == 0);
+    assert!(offset_of!(MtlInstanceDescriptor, options) == 48);
+    assert!(offset_of!(MtlInstanceDescriptor, mask) == 52);
+    assert!(offset_of!(MtlInstanceDescriptor, intersection_function_table_offset) == 56);
+    assert!(offset_of!(MtlInstanceDescriptor, acceleration_structure_index) == 60);
 };
+
+// SAFETY: Twelve f32s and four u32s occupy every byte and accept all bit patterns.
+unsafe impl crate::abi::Pod for MtlInstanceDescriptor {}
 
 // The final word of each index or instance record selects a vertex or BLAS.
 // Inspect only the submitted prefix, even if the allocation has trailing padding.

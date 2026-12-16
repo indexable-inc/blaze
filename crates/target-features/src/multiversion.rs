@@ -97,6 +97,8 @@ pub enum Refusal<'a> {
     Empty { at: usize },
     /// `name`, in level `level`, is no CPU of the target and no target feature of its arch.
     Unknown { level: &'a str, name: &'a str, triple: &'a str },
+    /// A clone cannot change a target-wide setting such as the calling convention.
+    InternalOnly { level: &'a str, name: &'static str, reason: &'static str },
     /// Two levels come to one set of features: their clones would be one code under two names.
     Same { first: &'a str, second: &'a str },
     /// More than [`MOST_LEVELS`] levels.
@@ -120,6 +122,10 @@ impl fmt::Display for Refusal<'_> {
                 f,
                 "`{name}` in level `{level}` of `#[blaze::multiversion]` is no target feature of \
                  target `{triple}`'s architecture"
+            ),
+            Refusal::InternalOnly { level, name, reason } => write!(
+                f,
+                "level `{level}` of `#[blaze::multiversion]` cannot enable `{name}`: {reason}"
             ),
             Refusal::Same { first, second } => write!(
                 f,
@@ -200,6 +206,13 @@ impl<A: Allocator + Clone> Plan<A> {
             let features = unit.union(&named).implied_in(arch);
             let added: TargetFeatureSet =
                 features.iter().filter(|it| !unit.contains(*it)).collect();
+            // Check the closed delta for both CPU models and explicit lists. A target-wide
+            // setting already present in the unit stays common to every clone.
+            for feature in added.iter() {
+                if let Some(reason) = arch.entry_of(feature).and_then(|at| crate::INTERNAL_ONLY[at]) {
+                    return Err(Refusal::InternalOnly { level: name, name: feature.name(), reason });
+                }
+            }
             if added.is_empty() {
                 // The unit already has the level: its clone would be the baseline again.
                 continue;
@@ -589,6 +602,25 @@ mod tests {
         let wrong_arch =
             Plan::new_in(LINUX, TargetArch::AArch64, &TargetFeatureSet::EMPTY, &["x86-64-v3"], a());
         assert!(matches!(wrong_arch, Err(Refusal::Unknown { .. })));
+    }
+
+    #[test]
+    fn clones_cannot_change_target_wide_settings() {
+        for (arch, name) in [
+            (TargetArch::X86, "soft-float"),
+            (TargetArch::Arm, "atomics-32"),
+            (TargetArch::RiscV, "forced-atomics"),
+            (TargetArch::Xtensa, "windowed"),
+            (TargetArch::AArch64, "fp-armv8"),
+        ] {
+            let result = Plan::new_in("custom", arch, &TargetFeatureSet::EMPTY, &[name], a());
+            assert!(matches!(result, Err(Refusal::InternalOnly { name: bad, .. }) if bad == name));
+        }
+        // The restriction belongs to the architecture's entry, not the global feature name.
+        let arm = Plan::new_in("custom", TargetArch::Arm, &TargetFeatureSet::EMPTY, &["fp-armv8"], a());
+        assert!(arm.is_ok());
+        let unit = baseline().with(feature("retpoline-indirect-calls"));
+        assert!(plan(&unit, &["retpoline-indirect-calls,avx2"]).is_ok());
     }
 
     #[test]
