@@ -1,0 +1,54 @@
+{
+  "crate": "blaze-db",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3911,
+  "fixed": [
+    {
+      "pr": 3890,
+      "lane": "H17",
+      "severity": "P0",
+      "summary": "Restore bstd workspace edition resolution and harden CoW pager recovery, B+Tree splits/allocs, catalog/DML atomicity, and SQL join/group scaling",
+      "mechanism": "Restored edition.workspace = true in Cargo.toml and allocator_api feature in lib.rs, removed Stage-0 let-chains, prevented nonzero-volume auto-formatting, generation overflow, stale superblock caches, future-gen active-tx reads, and unwritten/retired page publication, added rollback-only transaction state on partial mutations, fixed variable-size B+Tree splits/root collapse/fallible allocs, enforced catalog schema-hash and PK consistency, and eliminated quadratic SQL grouping/dedup/equijoins.",
+      "files": [
+        "crates/blaze-db/Cargo.toml",
+        "crates/blaze-db/src/btree.rs",
+        "crates/blaze-db/src/catalog.rs",
+        "crates/blaze-db/src/exec.rs",
+        "crates/blaze-db/src/lib.rs",
+        "crates/blaze-db/src/pager.rs",
+        "crates/blaze-db/src/plan.rs",
+        "crates/blaze-db/src/record.rs",
+        "crates/blaze-db/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3911,
+      "lane": "H57",
+      "severity": "P1",
+      "summary": "Authenticate all on-disk page references against same-address stale-LBA page replay (Format v2) and tighten active-tx/bitmap/trailer invariants",
+      "mechanism": "Replaced bare page addresses with authenticated PageRef bindings carrying (pba, expected_txg, blake3_tag) across superblock catalog root, bitmap pages, catalog chains, table/index B+Tree roots, and internal B+Tree child pointers; verified expected generation and BLAKE3 tag on every page load and before catalog publication; bumped on-disk format version to v2; rejected retired committed pages during active tx and bitmap allocations past high-water mark; validated B+Tree trailer bytes 4084-4087; enforced tx-state checks on empty-tree operations; replaced linear dirty-page searches with direct tx-slot indexing; added stale-LBA replay regression tests across all reference types.",
+      "files": [
+        "crates/blaze-db/src/btree.rs",
+        "crates/blaze-db/src/catalog.rs",
+        "crates/blaze-db/src/error.rs",
+        "crates/blaze-db/src/exec.rs",
+        "crates/blaze-db/src/lib.rs",
+        "crates/blaze-db/src/pager.rs",
+        "crates/blaze-db/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] embedded SQL/B+Tree engine over BlockDriver; clean after H17 (#3890) and H57 (#3911)."
+  },
+  "conclusions": [
+    "Pager-owned TxState machine prevents post-commit rollback corruption (#3824) and partial-mutation rollback-only state prevents half-applied transactions (#3890).",
+    "Format v2 authenticates every persisted page pointer (superblock catalog root, bitmap, catalog chain, table/index roots, B+Tree internal children) with (pba, expected_txg, blake3_tag), loudly rejecting same-address stale-LBA page replay as corruption (#3911).",
+    "Whole-volume rollback of the selected superblock itself is outside single-volume storage authentication scope and assumes a trusted selected superblock.",
+    "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3890, #3911)."
+  ]
+}

@@ -1,0 +1,43 @@
+{
+  "crate": "blaze-hash",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3907,
+  "fixed": [
+    {
+      "pr": 3890,
+      "lane": "H17",
+      "severity": "P0",
+      "summary": "Fix RawTable slot overflow and resize-before-free UAF, unwind/OOM safety in ordered and shared maps, shard admission, and FixedState borrowed/owned hashing",
+      "mechanism": "Checked slot-count overflow in RawTable::groups_for and installed resized table state before freeing old backing storage; made ordered-map and shared-map mutations unwind-safe and allocation-failure-safe; serialized small-cap shard admission and fixed concurrent remove/replace Full false positives; enforced consistent FixedState hashing across borrowed and owned plain keys.",
+      "files": [
+        "crates/blaze-hash/src/cap.rs",
+        "crates/blaze-hash/src/order.rs",
+        "crates/blaze-hash/src/plain.rs",
+        "crates/blaze-hash/src/raw.rs",
+        "crates/blaze-hash/src/shared.rs"
+      ]
+    },
+    {
+      "pr": 3907,
+      "lane": "H66",
+      "severity": "P1",
+      "summary": "Migrate UnmanagedMap allocator lifetime scoping to BrandedAlloc::scope",
+      "mechanism": "Replaced manual allocator scoping in unmanaged_map.rs with BrandedAlloc::scope as part of the workspace blaze-own Batch-1 migration.",
+      "files": [
+        "crates/blaze-hash/src/unmanaged_map.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained in-memory hashing and map/set primitives over blaze-own and blaze-swiss; clean after H17 (#3890), H66 (#3907), and ledger sync in H57 (#3911)."
+  },
+  "conclusions": [
+    "RawTable groups_for overflow, resize-before-free ordering, ordered/shared map unwind and fallible-alloc safety, small-cap shard admission, and FixedState borrowed/owned key hashing are fixed (#3890).",
+    "unmanaged_map.rs uses BrandedAlloc::scope (#3907).",
+    "Zero open P0/P1 issues remain after Wave-2 audit (#3890, #3907, synced in #3911)."
+  ]
+}
