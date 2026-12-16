@@ -1,8 +1,8 @@
 {
   "crate": "blaze-bootstrap",
-  "status": "dirty",
-  "wave": 1,
-  "last_pr": 3871,
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3977,
   "fixed": [
     {
       "pr": 3871,
@@ -14,24 +14,56 @@
         "crates/blaze-bootstrap/src/graph.rs",
         "crates/blaze-bootstrap/src/main.rs"
       ]
-    }
-  ],
-  "open": [
+    },
     {
-      "severity": "P1",
-      "summary": "Wave-2 bootstrap de-jank audit (H33)",
+      "pr": 3903,
+      "lane": "H33",
+      "severity": "P0",
+      "summary": "Fix 8 P0 and 18 P1 bugs across coroutine API, lowering/resolution miscompiles, caching, and quadratic paths",
+      "mechanism": "De-janked coroutine lowering, literal and consteval handling, name/type resolution, incremental caching, bucket indexing, JIT/codegen edge cases, and target/output plumbing across 13 bootstrap files.",
       "files": [
-        "crates/blaze-bootstrap/src/"
-      ],
-      "blocked_by": null
+        "crates/blaze-bootstrap/src/buckets.rs",
+        "crates/blaze-bootstrap/src/cache.rs",
+        "crates/blaze-bootstrap/src/codegen.rs",
+        "crates/blaze-bootstrap/src/consteval.rs",
+        "crates/blaze-bootstrap/src/front.rs",
+        "crates/blaze-bootstrap/src/front/literals.rs",
+        "crates/blaze-bootstrap/src/graph.rs",
+        "crates/blaze-bootstrap/src/jit.rs",
+        "crates/blaze-bootstrap/src/lower.rs",
+        "crates/blaze-bootstrap/src/main.rs",
+        "crates/blaze-bootstrap/src/output.rs",
+        "crates/blaze-bootstrap/src/scope.rs",
+        "crates/blaze-bootstrap/src/target.rs"
+      ]
+    },
+    {
+      "pr": 3977,
+      "lane": "H70",
+      "severity": "P1",
+      "summary": "Wire #3888 caller-aware scope APIs and close all remaining Wave-2 P1s with Stage-0 mblaze compatibility",
+      "mechanism": "Migrated all traits_exported calls to caller-aware traits_exported_for with (target, caller) caching; wired Scoped::for_body and body_macro_path respecting HeldBody::cut (including export discovery); replaced all __blaze_block_ prefix checks with explicit ModuleOrigin; preserved #[no_mangle]/#[export_name] on statics through unified target-normalized export registration and ELF/Mach-O data symbol emission; grounded entry return types with opaque-owner retries to propagate non-unit main() exit status across AOT and JIT; packed lazily-demanded Linux JIT functions at 16-byte alignment into PROT_NONE-guarded memfd dual-mapped slabs to eliminate the 64 KiB page ceiling safely across threads; narrowed --bin selection/scope checks and joined verified per-crate build.rs outputs with Stage-0 lstat and env-presence guards.",
+      "files": [
+        "crates/blaze-bootstrap/src/cli.rs",
+        "crates/blaze-bootstrap/src/codegen.rs",
+        "crates/blaze-bootstrap/src/front.rs",
+        "crates/blaze-bootstrap/src/graph.rs",
+        "crates/blaze-bootstrap/src/jit.rs",
+        "crates/blaze-bootstrap/src/lower.rs",
+        "crates/blaze-bootstrap/src/main.rs",
+        "crates/blaze-bootstrap/src/scope.rs"
+      ]
     }
   ],
+  "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Wave-2 audit active in H33."
+    "notes": "Clean after Wave-2 H33 (#3903) and H70 (#3977). Stage-0 mblaze compatibility preserved across all edits."
   },
   "conclusions": [
-    "Bootstrap graph preserves full PackageEdition and version-aware LockSource::Path (#3871)."
+    "Bootstrap graph preserves full PackageEdition and version-aware LockSource::Path (#3871).",
+    "Wave-2 audit closed 8 P0 and 18 P1 bugs in H33 (#3903) plus all 7 remaining caller-aware scope and bootstrap P1s in H70 (#3977).",
+    "With H55 (#3928) and H70 (#3977) both merged, blaze-scope::traits_exported(target) has ZERO external callers left in the workspace and can now be deleted."
   ]
 }
