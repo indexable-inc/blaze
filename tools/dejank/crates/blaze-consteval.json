@@ -1,8 +1,8 @@
 {
   "crate": "blaze-consteval",
-  "status": "dirty",
-  "wave": 1,
-  "last_pr": 3879,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 4001,
   "fixed": [
     {
       "pr": 3879,
@@ -16,24 +16,66 @@
         "crates/blaze-consteval/src/mem.rs",
         "crates/blaze-consteval/src/tests.rs"
       ]
+    },
+    {
+      "pr": 3939,
+      "lane": "H44",
+      "severity": "P0",
+      "summary": "Preserve mut_static provenance, per-byte init masks, pointer alignment checks, and macro/const dependency tracking (4 Wave-2 P0s)",
+      "mechanism": "Tracked mutable-static provenance across records (ConstRecord::mut_statics), preserved exact initialization bitmasks across record serialization (ConstRecord::init_masks), enforced pointer alignment and packed-place checks during loads/stores/borrows, and recorded complete macro/const dependency hashes in code_id.rs and machine.rs.",
+      "files": [
+        "crates/blaze-consteval/src/code_id.rs",
+        "crates/blaze-consteval/src/error.rs",
+        "crates/blaze-consteval/src/fixture.rs",
+        "crates/blaze-consteval/src/layout.rs",
+        "crates/blaze-consteval/src/machine.rs",
+        "crates/blaze-consteval/src/machine/code.rs",
+        "crates/blaze-consteval/src/machine/late.rs",
+        "crates/blaze-consteval/src/mem.rs",
+        "crates/blaze-consteval/src/record.rs",
+        "crates/blaze-consteval/src/tests.rs",
+        "crates/blaze-consteval/src/tests/read_via_copy.rs"
+      ]
+    },
+    {
+      "pr": 4001,
+      "lane": "H103",
+      "severity": "P1",
+      "summary": "Close all 3 final Wave-3 P1s: recursive safe-reference referent validation, unloaded static projection bounds, and Origin::Fn function-pointer provenance",
+      "mechanism": "Implemented iterative cycle-safe and fuel-budgeted referent validation in validate_parts with exact UnsafeCell (hide_niche) byte-range writability (for both statics and shared temporaries), raw-pointer/union exemptions, shared dynamic tail alignment across validation and execution, full existential predicate preservation in ConstVtable.object, declared static subobject resolution, and deferred self-static transmute checks; enforced declared layout bounds in place_offset via ensure_static_layout(); required live zero-offset Origin::Fn provenance via shared validate_fn_ptr (Valid::FnPtr) and validated reference/wide-pointer metadata on typed loads.",
+      "files": [
+        "crates/blaze-consteval/src/layout.rs",
+        "crates/blaze-consteval/src/lib.rs",
+        "crates/blaze-consteval/src/machine.rs",
+        "crates/blaze-consteval/src/machine/code.rs",
+        "crates/blaze-consteval/src/machine/late.rs",
+        "crates/blaze-consteval/src/mem.rs",
+        "crates/blaze-consteval/src/record.rs",
+        "crates/blaze-consteval/src/tests.rs",
+        "crates/blaze-consteval/src/tests/transmute_unchecked.rs"
+      ]
     }
   ],
   "open": [
     {
-      "severity": "P0",
-      "summary": "Resolve 4 Wave-2 P0 consteval soundness bugs (H44)",
+      "severity": "P2",
+      "summary": "Downstream consumers blaze-bootstrap/src/consteval.rs and blaze-ladder/src/front2/consts.rs should check ConstRecord::init_masks when reading or decoding evaluated constant bytes",
       "files": [
-        "crates/blaze-consteval/src/"
+        "crates/blaze-bootstrap/src/consteval.rs",
+        "crates/blaze-ladder/src/front2/consts.rs"
       ],
-      "blocked_by": null
+      "blocked_by": "blaze-bootstrap / blaze-ladder"
     }
   ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "4 Wave-2 P0s active in H44."
+    "notes": "Canonical constant evaluation, memory model, and CTFE validity crate; zero open in-crate P0/P1 findings after Wave-1 (H13 #3879), Wave-2 (H44 #3939), and Wave-3 (H103 #4001)."
   },
   "conclusions": [
-    "int<->ptr cast provenance and partial pointer overwrite clobbering are hardened and tested (#3879)."
+    "int<->ptr cast provenance and partial pointer overwrite clobbering were hardened and tested in H13 (#3879).",
+    "4 Wave-2 P0 soundness bugs (mut_static preservation, ConstRecord::init_masks, pointer alignment, and macro/const deps) were closed in H44 (#3939).",
+    "All 3 final Wave-3 P1s (recursive safe-reference referent validation with cycle/fuel/UnsafeCell/DST/static-subobject handling, unloaded static place_offset bounds via ensure_static_layout, and Origin::Fn provenance across validate_parts and typed loads) were closed by construction in H103 (#4001); ZERO in-crate P0/P1 findings remain.",
+    "Downstream P2 follow-ups outside blaze-consteval: check ConstRecord::init_masks in blaze-bootstrap/src/consteval.rs and blaze-ladder/src/front2/consts.rs; encode trait key and projection name separately in blaze-build/src/instance.rs:266; and wire structural auto-trait selection (tc::holds) into ConstWorld::implements_trait in blaze-ladder for type_id_vtable."
   ]
 }

@@ -209,6 +209,10 @@ pub struct Tag {
 }
 
 impl Tag {
+    pub(crate) fn scans_discriminants(&self) -> bool {
+        matches!(self.decode, Decode::Direct { .. })
+    }
+
     /// The variant whose tag reads `bits` (blaze-build's `Layouts::variant_of_tag`); a direct
     /// tag is matched against `discrs`, the enum's discriminants by variant.
     pub fn variant(&self, bits: u128, discrs: &[i128]) -> Result<u32, Refusal<'static>> {
@@ -274,33 +278,49 @@ pub(crate) fn int_size(n: PNode, ptr_bytes: u64) -> Option<u64> {
     })
 }
 
-/// How many struct tails [`is_unsized`] follows before it refuses (rule 18).
-const TAIL_DEPTH: u32 = 64;
+/// Match blaze-build's MAX_TAIL_DEPTH for struct, tuple and record tails.
+const TAIL_DEPTH: usize = 1024;
 
 /// Whether a pointer to `pointee` is wide (pointer and metadata: slice length or vtable): a
-/// slice, `str`, trait object (`dyn Trait`), or a struct whose last field is, followed through
-/// each struct's last field (the Reference, "Dynamically sized types": "a struct may contain a
-/// DST as the last field ... making the struct itself a DST"; core's `CStr { inner: [c_char] }`).
+/// slice, `str`, trait object (`dyn Trait`), or a struct, tuple or record ending in one.
+/// Foreign tails are thin. A safe borrow still needs a layout, so an unknown
+/// foreign extent is refused by the layout provider instead of assuming zero.
 pub fn is_unsized<W: LayoutFacts>(world: &W, g: &mut PortableTys<'_>, pointee: PTy, scratch: Alloc<'_>) -> Result<bool, Refusal<'static>> {
+    Ok(wide_tail(world, g, pointee, scratch)?.is_some())
+}
+
+/// Keep pointer width and the type that interprets metadata in agreement.
+pub(crate) fn wide_tail<W: LayoutFacts>(world: &W, g: &mut PortableTys<'_>, pointee: PTy, scratch: Alloc<'_>) -> Result<Option<PTy>, Refusal<'static>> {
     let mut t = pointee;
     for _ in 0..TAIL_DEPTH {
         match g.view().node(t).map_err(|_| bad())? {
-            PNode::Slice(_) | PNode::Str | PNode::Dynamic(_) => return Ok(true),
+            PNode::Slice(_) | PNode::Str | PNode::Dynamic(_) => return Ok(Some(t)),
+            PNode::Tuple(l) | PNode::Record(_, l) => {
+                let view = g.view();
+                let Some(&last) = view.list(l).map_err(|_| bad())?.last() else { return Ok(None) };
+                t = last;
+            }
             PNode::Adt(key, args) => {
                 let Some(adt) = world.adt(key) else { return Err(Refusal::Missing { what: "ADT definition", item: key }) };
                 if adt.kind != blaze_typeck::AdtKind::Struct {
-                    return Ok(false);
+                    return Ok(None);
                 }
-                let Some(v) = adt.variants.first() else { return Ok(false) };
+                let Some(v) = adt.variants.first() else { return Ok(None) };
                 if v.fields.len == 0 {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 t = field_ty(key, &adt, v.fields.start + v.fields.len - 1, args, g, scratch, world)?;
             }
-            _ => return Ok(false),
+            PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
+            | PNode::Never | PNode::Union(..) | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..)
+            | PNode::Array(..) | PNode::Pat(..) | PNode::FnDef(..) | PNode::FnPtr(..)
+            | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(..)
+            | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error
+            | PNode::ConstValue { .. } | PNode::ConstParam(..) | PNode::ExTrait(..)
+            | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..) => return Ok(None),
         }
     }
-    Err(Refusal::Unsupported { what: "a struct tail nested past the evaluator's depth bound" })
+    Err(Refusal::Unsupported { what: "a type tail nested past the evaluator's depth bound" })
 }
 
 fn bad() -> Refusal<'static> {

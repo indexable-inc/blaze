@@ -12,7 +12,7 @@ use core::alloc::Allocator;
 
 use blaze_build::InstanceKey;
 use blaze_own::Vec;
-use blaze_typeck::ItemKey;
+use blaze_typeck::{ItemKey, PTy};
 
 use crate::error::Refusal;
 
@@ -74,6 +74,12 @@ pub struct Allocation {
     /// A `static mut`: its address may be taken (`&raw const` / `&raw mut`), while reading or
     /// writing it in a constant is refused with `Refusal::MutableStatic`.
     pub(crate) mut_static: bool,
+    /// A loaded static can change at runtime. This invalidates a publication
+    /// shortcut, but never grants interpreter writes.
+    pub(crate) record_mutable: bool,
+    /// A shared temporary with interior mutation permits exclusive references
+    /// only within cells of this root type.
+    pub(crate) shared_root: Option<PTy>,
     /// A borrow of a constant's root gets a fresh copy. Its children retain identity.
     pub(crate) decoded_root: bool,
 }
@@ -281,7 +287,10 @@ impl<A: Allocator + Clone> Memory<A> {
         }
         let id = AllocId(self.allocs.len() as u32);
         let start = self.region(size)?;
-        self.allocs.push(Allocation { start, len: size, align_log2, mutable, live: true, origin, loaded: true, mut_static: false, decoded_root: false });
+        self.allocs.push(Allocation {
+            start, len: size, align_log2, mutable, live: true, origin, loaded: true,
+            mut_static: false, record_mutable: false, shared_root: None, decoded_root: false,
+        });
         if self.relocs.len() < self.allocs.len() {
             self.relocs.push(Vec::new_in(self.alloc.clone()));
         }

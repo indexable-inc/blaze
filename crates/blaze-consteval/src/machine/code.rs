@@ -50,11 +50,16 @@ pub(super) enum Valid {
     Num,
     Bool,
     Char,
+    /// The non-null data word of a thin or wide reference.
+    Ref,
+    /// The entry address of a live function allocation.
+    FnPtr,
 }
 
 /// What a type's value is, for the operations that read, write and make it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct TyInfo {
+    pub(super) ty: PTy,
     pub(super) repr: Repr,
     pub(super) size: u64,
     pub(super) align: u8,
@@ -126,6 +131,23 @@ pub(super) enum Meta {
     Need,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum BorrowKind {
+    Mutable,
+    Shared,
+    /// A pattern can bind disjoint parts by `ref` and `ref mut` at once.
+    SharedBinding,
+}
+
+impl From<Mutbl> for BorrowKind {
+    fn from(mutbl: Mutbl) -> Self {
+        match mutbl {
+            Mutbl::Mut => Self::Mutable,
+            Mutbl::Not => Self::Shared,
+        }
+    }
+}
+
 /// One operation, packed to 16 bytes. Immediates live in the unit pool.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Op {
@@ -137,7 +159,7 @@ pub(super) enum Op {
     /// The place of a local held in memory, allocated when first used.
     Local { dst: Reg, slot: u32, ty: u32 },
     /// The place of a constant's value, by its record (`Code::consts`).
-    Const { dst: Reg, k: u32 },
+    Const { dst: Reg, k: u32, ty: PTy },
     /// The place of a static (`Code::statics[k]`).
     Static { dst: Reg, k: u32 },
     /// A place's value (a value stays as it is).
@@ -147,7 +169,7 @@ pub(super) enum Op {
     /// The place a pointer value points to.
     Deref { dst: Reg, src: Reg, align: u8 },
     /// Safe borrows carry the projected pointee, independently of the base pointer.
-    Borrow { dst: Reg, src: Reg, meta: Meta, pointee: PTy, align: u8 },
+    Borrow { dst: Reg, src: Reg, meta: Meta, pointee: PTy, align: u8, kind: BorrowKind },
     RawBorrow { dst: Reg, src: Reg },
     /// A pointer to an array made a slice's pointer and length (`n` fits in `u32`).
     Unsize { dst: Reg, src: Reg, n: u32 },
@@ -165,8 +187,8 @@ pub(super) enum Op {
     Cast { dst: Reg, src: Reg, k: u32 },
     /// The discriminant of the enum (`Code::discr_ops[k]`).
     Discr { dst: Reg, src: Reg, k: u32 },
-    /// A field's place: the base place moved by `off`. `tail`: the field is the unsized tail
-    /// of a dynamically sized struct, whose place keeps the base place's length.
+    /// Static field offset. An unsized tail inherits the base's length or vtable,
+    /// which supplies the remaining alignment for a dynamic offset at execution.
     Field { dst: Reg, src: Reg, off: u32, tail: bool },
     /// A field's place with offset `Code::u64s[k]`.
     FieldWide { dst: Reg, src: Reg, k: u32, tail: bool },
@@ -330,8 +352,8 @@ pub(super) struct Code<A: Allocator + Clone> {
     pub(super) fns: Vec<ConstFn, A>,
     /// The trait-object vtables it names (`Op::UnsizeDyn`).
     pub(super) vtables: Vec<ConstVtable, A>,
-    /// The target `(principal, args)` of trait-object upcasts (`Op::UnsizeDynUpcast`).
-    pub(super) dyn_upcasts: Vec<(ItemKey, List), A>,
+    /// Source and target objects, including all bounds (`Op::UnsizeDynUpcast`).
+    pub(super) dyn_upcasts: Vec<(PTy, PTy), A>,
     pub(super) calls: Vec<Call, A>,
     /// Argument registers of calls and their types.
     pub(super) regs_of: Vec<(Reg, PTy), A>,
@@ -483,7 +505,7 @@ enum C {
     Unary(ExprId),
     Binary(ExprId),
     Cast(ExprId),
-    Ref(ExprId, ExprId),
+    Ref(ExprId, ExprId, Mutbl),
     RawRef(ExprId),
     Deref(ExprId),
     Field(ExprId),
@@ -531,7 +553,7 @@ impl C {
             | C::Unary(e)
             | C::Binary(e)
             | C::Cast(e)
-            | C::Ref(e, _)
+            | C::Ref(e, ..)
             | C::RawRef(e)
             | C::Deref(e)
             | C::Field(e)
@@ -1132,21 +1154,35 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         self.emit(code, cc, op)
     }
 
-    /// Principal trait and its arguments after `Self` of ground trait object `t`, `None` for
-    /// auto-trait-only objects (`dyn Send`).
-    pub(super) fn principal_c(&self, t: PTy) -> R<'a, Option<(ItemKey, List)>> {
+    pub(super) fn vtable_predicate(&self, t: PTy) -> R<'a, (ItemKey, List, List)> {
+        self.object_principal(t)?.ok_or(unsupported("a trait object without a principal trait"))
+    }
+
+    /// PortableTys orders the principal before projections and auto traits.
+    /// An auto-only object is a valid reflection query but has no table.
+    pub(super) fn object_principal(&self, t: PTy) -> R<'a, Option<(ItemKey, List, List)>> {
         let view = self.ground.view();
         let PNode::Dynamic(l) = view.node(t).map_err(|_| malformed("a type past the ground table"))? else {
             return Err(malformed("a trait object's principal asked of another type"));
         };
         let preds = view.list(l).map_err(|_| malformed("a trait object's predicates past the ground table"))?;
-        let Some(&first) = preds.first() else {
-            return Err(unsupported("a trait object with no predicates"));
+        let Some((&predicate, bounds)) = preds.split_first() else {
+            return Err(unsupported("a trait object without a principal trait"));
         };
-        Ok(match view.node(first).map_err(|_| malformed("a type past the ground table"))? {
-            PNode::ExTrait(k, args) => Some((k, args)),
-            _ => None,
-        })
+        let PNode::ExTrait(k, args) = self.node(predicate)? else {
+            for &bound in preds {
+                if !matches!(self.node(bound)?, PNode::ExAuto(_)) {
+                    return Err(unsupported("a trait object without a principal trait"));
+                }
+            }
+            return Ok(None);
+        };
+        for &bound in bounds {
+            if !matches!(self.node(bound)?, PNode::ExAuto(_) | PNode::ExProj { .. }) {
+                return Err(malformed("a trait object with an invalid additional predicate"));
+            }
+        }
+        Ok(Some((k, args, l)))
     }
 
     /// Walks pointees `f` and `g` through matching struct tails (the Reference, "Unsized
@@ -1209,23 +1245,16 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         }
                         (PNode::Dynamic(_), PNode::Dynamic(_)) => {
                             let src = self.as_value(cc, code, out, ty)?;
-                            let Some((principal, args)) = self.principal_c(to)? else {
-                                return Err(unsupported("an unsizing to a trait object of auto traits alone (no principal trait)"));
-                            };
                             let k = u32::try_from(code.dyn_upcasts.len()).map_err(|_| malformed("more trait-object upcasts than fit u32"))?;
-                            code.dyn_upcasts.push((principal, args));
+                            code.dyn_upcasts.push((from, to));
                             let dst = self.reg(cc, Kind::V);
                             self.emit(code, cc, Op::UnsizeDynUpcast { dst, src, k });
                             dst
                         }
                         (_, PNode::Dynamic(_)) => {
                             let src = self.as_value(cc, code, out, ty)?;
-                            let Some((principal, args)) = self.principal_c(to)? else {
-                                return Err(unsupported("an unsizing to a trait object of auto traits alone (no principal trait)"));
-                            };
-                            let key = self.vtable_key_of(from, principal, args)?;
                             let k = u32::try_from(code.vtables.len()).map_err(|_| malformed("more trait-object vtables than fit u32"))?;
-                            code.vtables.push(ConstVtable { key, vtable: blaze_build::vtable::VtableRef { concrete: from, principal, args, slot_mask: None } });
+                            code.vtables.push(self.const_vtable(from, to)?);
                             let dst = self.reg(cc, Kind::V);
                             self.emit(code, cc, Op::UnsizeDyn { dst, src, k });
                             dst
@@ -1529,17 +1558,21 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     /// Binds pattern `p` (of binding type `lt`, by reference when `by_ref`) from place `pl`.
     fn bind_at<A: Allocator + Clone>(&mut self, cc: &mut Cc<'w, '_>, code: &mut Code<A>, p: PatId, pl: Reg, lt: PTy, by_ref: bool) -> R<'a, ()> {
         let target = if by_ref {
-            let PNode::Ref(_, pointee) = self.node(lt)? else {
+            let PNode::Ref(mutbl, pointee) = self.node(lt)? else {
                 return Err(malformed("a by-reference binding without a reference type"));
             };
-            Some(pointee)
+            let kind = match mutbl {
+                Mutbl::Mut => BorrowKind::Mutable,
+                Mutbl::Not => BorrowKind::SharedBinding,
+            };
+            Some((kind, pointee))
         } else {
             None
         };
         match self.home(cc, &mut code.slots, p)? {
             Home::Reg(r) => {
-                if let Some(pointee) = target {
-                    self.emit_borrow(code, cc, r, pl, Meta::Keep, pointee)?;
+                if let Some((kind, pointee)) = target {
+                    self.emit_borrow(code, cc, r, pl, Meta::Keep, pointee, kind)?;
                 } else {
                     let ty = self.ty(code, lt)?;
                     self.emit(code, cc, Op::Load { dst: r, src: pl, ty });
@@ -1547,9 +1580,9 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             }
             Home::Slot(_) => {
                 let local = self.local_place(cc, code, p)?;
-                if let Some(pointee) = target {
+                if let Some((kind, pointee)) = target {
                     let b = self.reg(cc, Kind::V);
-                    self.emit_borrow(code, cc, b, pl, Meta::Keep, pointee)?;
+                    self.emit_borrow(code, cc, b, pl, Meta::Keep, pointee, kind)?;
                     let ty = self.ty(code, lt)?;
                     self.emit(code, cc, Op::Store { place: local, src: b, ty });
                 } else {
@@ -1682,10 +1715,10 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     }
 
     fn emit_borrow<A: Allocator + Clone>(
-        &mut self, code: &mut Code<A>, cc: &mut Cc<'w, '_>, dst: Reg, src: Reg, meta: Meta, pointee: PTy,
+        &mut self, code: &mut Code<A>, cc: &mut Cc<'w, '_>, dst: Reg, src: Reg, meta: Meta, pointee: PTy, kind: BorrowKind,
     ) -> R<'a, ()> {
         let align = self.pointee_align(pointee)?;
-        self.emit(code, cc, Op::Borrow { dst, src, meta, pointee, align });
+        self.emit(code, cc, Op::Borrow { dst, src, meta, pointee, align, kind });
         Ok(())
     }
 
@@ -2139,11 +2172,11 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 }
                 cc.rs.push(dst);
             }
-            C::Ref(_, operand) => {
+            C::Ref(_, operand, mutbl) => {
                 let pointee = self.final_ty_c(cc, operand)?;
                 let src = self.pop_r(cc)?;
                 let dst = self.reg(cc, Kind::V);
-                self.emit_borrow(code, cc, dst, src, Meta::Keep, pointee)?;
+                self.emit_borrow(code, cc, dst, src, Meta::Keep, pointee, mutbl.into())?;
                 cc.rs.push(dst);
             }
             C::RawRef(_) => {
@@ -2302,7 +2335,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         code.consts.push((k, default_args, key));
                         let dst = self.reg(cc, Kind::P);
                         let ck = u32::try_from(code.consts.len() - 1).map_err(|_| malformed("const table past `u32`"))?;
-                        self.emit(code, cc, Op::Const { dst, k: ck });
+                        let ty = self.field_ty(t, variant, idx)?;
+                        self.emit(code, cc, Op::Const { dst, k: ck, ty });
                         vals.push((idx, dst, PTy(0)));
                     }
                 }
@@ -2627,7 +2661,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         let key = RecordKey::of(self.instance(k, args)?);
                         code.consts.push((k, args, key));
                         let dst = self.reg(cc, Kind::P);
-                        self.emit(code, cc, Op::Const { dst, k: code.consts.len() as u32 - 1 });
+                        self.emit(code, cc, Op::Const { dst, k: code.consts.len() as u32 - 1, ty: t });
                         cc.rs.push(dst);
                     }
                     Some(Def::Static(k, m)) => {
@@ -2779,9 +2813,9 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     cc.tasks.push(C::Call(e));
                     if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
                         // [expr.cmp.place]: comparison operators implicitly borrow both operands.
-                        cc.tasks.push(C::Ref(e, rhs));
+                        cc.tasks.push(C::Ref(e, rhs, Mutbl::Not));
                         cc.tasks.push(C::Eval(rhs, Mode::Place));
-                        cc.tasks.push(C::Ref(e, lhs));
+                        cc.tasks.push(C::Ref(e, lhs, Mutbl::Not));
                         cc.tasks.push(C::Eval(lhs, Mode::Place));
                     } else {
                         cc.tasks.push(C::Eval(rhs, Mode::Value));
@@ -2806,7 +2840,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     // [expr.compound-assign.trait]: `a += b` is `AddAssign::add_assign(&mut a, b)`.
                     cc.tasks.push(C::Call(e));
                     cc.tasks.push(C::Eval(rhs, Mode::Value));
-                    cc.tasks.push(C::Ref(e, lhs));
+                    cc.tasks.push(C::Ref(e, lhs, Mutbl::Mut));
                     cc.tasks.push(C::Eval(lhs, Mode::Place));
                 } else {
                     // Both primitive: the modifying operand first (the Reference, "Compound assignment").
@@ -2817,8 +2851,12 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     cc.tasks.push(C::Eval(rhs, Mode::Value));
                 }
             }
-            Expr::Ref { operand, .. } | Expr::OutRef { operand } => {
-                cc.tasks.push(C::Ref(e, operand));
+            Expr::Ref { operand, mutbl } => {
+                cc.tasks.push(C::Ref(e, operand, mutbl));
+                cc.tasks.push(C::Eval(operand, Mode::Place));
+            }
+            Expr::OutRef { operand } => {
+                cc.tasks.push(C::Ref(e, operand, Mutbl::Mut));
                 cc.tasks.push(C::Eval(operand, Mode::Place));
             }
             Expr::Cast { operand, .. } => {
@@ -3056,7 +3094,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             Meta::Keep
         };
         let self_ref = self.reg(cc, Kind::V);
-        self.emit_borrow(code, cc, self_ref, place, meta, ty)?;
+        self.emit_borrow(code, cc, self_ref, place, meta, ty, mutbl.into())?;
         let regs = self.arg_regs(cc, code, &[(self_ref, self_ref_ty)])?;
         let k = u32::try_from(code.calls.len()).map_err(|_| malformed("too many calls in a constant"))?;
         let ret_ref = match call_kind {
@@ -3121,7 +3159,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 AdjustKind::Borrow { raw: false, .. } => {
                     let src = self.as_place(cc, code, out, ty)?;
                     let unsized_ = matches!(self.node(ty)?, PNode::Str | PNode::Slice(_));
-                    let (PNode::Ref(_, pointee) | PNode::Ptr(_, pointee)) = self.node(next)? else {
+                    let (PNode::Ref(mutbl, pointee) | PNode::Ptr(mutbl, pointee)) = self.node(next)? else {
                         return Err(malformed("a borrow adjustment without a pointer type"));
                     };
                     let thin = !layout::is_unsized(self.world, self.ground, pointee, self.alloc)?;
@@ -3133,7 +3171,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         Meta::Keep
                     };
                     let dst = self.reg(cc, Kind::V);
-                    self.emit_borrow(code, cc, dst, src, meta, pointee)?;
+                    self.emit_borrow(code, cc, dst, src, meta, pointee, mutbl.into())?;
                     dst
                 }
                 AdjustKind::ReifyFnPointer => self.reify(code, cc, ty)?,
@@ -3719,7 +3757,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let key = RecordKey::of(self.instance(k, List::EMPTY)?);
                 code.consts.push((k, List::EMPTY, key));
                 let cp = self.reg(cc, Kind::P);
-                self.emit(code, cc, Op::Const { dst: cp, k: code.consts.len() as u32 - 1 });
+                self.emit(code, cc, Op::Const { dst: cp, k: code.consts.len() as u32 - 1, ty: t });
                 self.as_value(cc, code, cp, t)
             }
             _ => Err(malformed("a range pattern's bound that is not a literal or a constant")),

@@ -190,10 +190,9 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     /// Charges a recompile of `item`'s body (`ops` operations) to the evaluation's step bound;
     /// past it, the refusal names the body recompiled.
     pub(super) fn charge_recompile(&mut self, item: ItemKey, ops: usize) -> R<'a, ()> {
-        self.steps = self.steps.saturating_add(ops as u64);
-        if self.steps > self.limits.steps {
+        if let Err(stop) = self.charge_steps(ops as u64) {
             self.at = Some(At { body: item, range: Range::default() });
-            return Err(Stop::Refused(Refusal::StepLimit { limit: self.limits.steps }));
+            return Err(stop);
         }
         Ok(())
     }
