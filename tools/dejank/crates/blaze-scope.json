@@ -1,8 +1,8 @@
 {
   "crate": "blaze-scope",
   "status": "dirty",
-  "wave": 1,
-  "last_pr": 3876,
+  "wave": 3,
+  "last_pr": 3928,
   "fixed": [
     {
       "pr": 3876,
@@ -27,32 +27,108 @@
         "crates/blaze-scope/src/units/macro_crate.rs",
         "crates/blaze-scope/src/units/macro_side.rs"
       ]
+    },
+    {
+      "pr": 3888,
+      "lane": "H27",
+      "severity": "P0",
+      "summary": "Fix HeldBody::cut macro scoping, ModuleOrigin, #[link] parsing, traits_exported_for, and Wave-2 P0/P1 audit findings",
+      "mechanism": "Introduced HeldBody::cut and names::body_macro_path, replaced synthetic block-name checks with explicit ModuleOrigin, hardened #[link] and cfg attribute parsing, and added caller-aware traits_exported_for.",
+      "files": [
+        "crates/blaze-scope/src/attr_values.rs",
+        "crates/blaze-scope/src/blocks.rs",
+        "crates/blaze-scope/src/body_macros.rs",
+        "crates/blaze-scope/src/body_scope.rs",
+        "crates/blaze-scope/src/cells/mod.rs",
+        "crates/blaze-scope/src/crate_env.rs",
+        "crates/blaze-scope/src/crate_scope.rs",
+        "crates/blaze-scope/src/expansion_records.rs",
+        "crates/blaze-scope/src/items_record.rs",
+        "crates/blaze-scope/src/links.rs",
+        "crates/blaze-scope/src/names.rs",
+        "crates/blaze-scope/src/names/seam.rs",
+        "crates/blaze-scope/src/names_record.rs",
+        "crates/blaze-scope/src/resolve.rs",
+        "crates/blaze-scope/src/surface.rs",
+        "crates/blaze-scope/src/task/lower.rs"
+      ]
+    },
+    {
+      "pr": 3928,
+      "lane": "H55",
+      "severity": "P1",
+      "summary": "Clear Wave-3 internal P1s: DepLookup failure preservation, TraitEntry shadowed-glob elimination, strict pub(in) alias rejection, complex impl/fn-ptr public_api traversal, cfg-aware Wasm import attrs, and scaling/directory hardening",
+      "mechanism": "Preserved typed DepFailure causes in Built::lookup_tracked_in and try_lookup; threaded trait spelling and anonymous bindings through TraitEntry with nonempty-cut bounded glob traversal; unified cells/vis.rs to reject use-aliased pub(in) restrictions per Rust Reference; separated const vs type generic params in public_api/paths.rs across complex impl headers and fn pointers; added cfg-aware Wasm import evaluation; indexed PackageBins/UnitCrates::bins_for, reduced ancestor/digest/surface quadratic scans, and enforced directory ordering, bounds, and orphaned-slot rejection.",
+      "files": [
+        "crates/blaze-scope/src/asked.rs",
+        "crates/blaze-scope/src/attr_values.rs",
+        "crates/blaze-scope/src/body_macros.rs",
+        "crates/blaze-scope/src/body_scope/world.rs",
+        "crates/blaze-scope/src/cells/agree.rs",
+        "crates/blaze-scope/src/cells/body.rs",
+        "crates/blaze-scope/src/cells/decide.rs",
+        "crates/blaze-scope/src/cells/deps.rs",
+        "crates/blaze-scope/src/cells/made.rs",
+        "crates/blaze-scope/src/cells/mod.rs",
+        "crates/blaze-scope/src/cells/switch.rs",
+        "crates/blaze-scope/src/cells/vis.rs",
+        "crates/blaze-scope/src/cells/write.rs",
+        "crates/blaze-scope/src/crate_env.rs",
+        "crates/blaze-scope/src/crate_scope.rs",
+        "crates/blaze-scope/src/expansion_records.rs",
+        "crates/blaze-scope/src/items_record.rs",
+        "crates/blaze-scope/src/macro_effect.rs",
+        "crates/blaze-scope/src/names.rs",
+        "crates/blaze-scope/src/names/seam.rs",
+        "crates/blaze-scope/src/names_cells.rs",
+        "crates/blaze-scope/src/names_record.rs",
+        "crates/blaze-scope/src/public_api.rs",
+        "crates/blaze-scope/src/public_api/paths.rs",
+        "crates/blaze-scope/src/resolve.rs",
+        "crates/blaze-scope/src/surface.rs",
+        "crates/blaze-scope/src/units.rs"
+      ]
     }
   ],
   "open": [
     {
-      "severity": "P0",
-      "summary": "Fix HeldBody::cut, ModuleOrigin, and #[link] Wasm parse bugs (H27)",
+      "severity": "P1",
+      "summary": "Migrate blaze-bootstrap (front.rs:4262) and remaining blaze-cli callers to caller-aware traits_exported_for and delete temporary traits_exported compatibility wrapper",
       "files": [
-        "crates/blaze-scope/src/"
+        "crates/blaze-bootstrap/src/front.rs",
+        "crates/blaze-cli/src/",
+        "crates/blaze-scope/src/resolve.rs",
+        "crates/blaze-scope/src/names.rs"
+      ],
+      "blocked_by": "H33"
+    },
+    {
+      "severity": "P1",
+      "summary": "Carry associated-item owner identity or precomputed textual cut in surface::BodyAt so impl/trait member surface macro lookups avoid conservative MacroEffect::ANY fallback",
+      "files": [
+        "crates/blaze-scope/src/surface.rs",
+        "crates/blaze-ladder/src/front2/surface_names.rs"
       ],
       "blocked_by": null
     },
     {
-      "severity": "P1",
-      "summary": "Switch traits_exported(target, caller) cross-crate caller signature once H23 lands",
+      "severity": "P2",
+      "summary": "Switch blaze-world/src/list.rs from standalone package_bins scan to indexed UnitCrates::bins_for / PackageBins",
       "files": [
-        "crates/blaze-scope/src/"
+        "crates/blaze-world/src/list.rs",
+        "crates/blaze-scope/src/crate_env.rs"
       ],
-      "blocked_by": "H23"
+      "blocked_by": null
     }
   ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "H27 active for HeldBody::cut/ModuleOrigin/#[link]; cross-crate traits_exported switch queued after H23."
+    "notes": "Wave-2 (#3888) and Wave-3 (#3928) internal P0/P1s are closed; only external caller migrations (blaze-bootstrap/blaze-cli traits_exported_for + deleting temporary traits_exported wrapper, surface BodyAt associated-item owner cut, and blaze-world PackageBins migration) remain."
   },
   "conclusions": [
-    "Unit key collisions, trait glob visibility, and record/scanner P0s were closed in H9 (#3876)."
+    "Unit key collisions, trait glob visibility, and record/scanner P0s were closed in H9 (#3876).",
+    "HeldBody::cut, ModuleOrigin, #[link] parsing, and caller-aware traits_exported_for landed in H27 (#3888).",
+    "DepLookup failure preservation, TraitEntry shadowed-glob elimination, strict pub(in) alias rejection, complex impl/fn-ptr public_api traversal, cfg-aware Wasm imports, and scaling/directory hardening landed in H55 (#3928)."
   ]
 }
