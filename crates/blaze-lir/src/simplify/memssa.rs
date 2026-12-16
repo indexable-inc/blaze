@@ -266,7 +266,19 @@ fn access_bytes(ty: Ty, ptr_bits: u32) -> Option<i64> {
 }
 
 #[inline]
-fn scalar_int_bytes(ty: Ty) -> Option<i64> {
+fn piece_int_ty(ty: Ty) -> Ty {
+    if ty == Ty::F32 {
+        Ty::I32
+    } else if ty == Ty::F64 {
+        Ty::I64
+    } else {
+        ty
+    }
+}
+
+#[inline]
+fn scalar_piece_bytes(ty: Ty) -> Option<i64> {
+    let ty = piece_int_ty(ty);
     if ty == Ty::I8 {
         Some(1)
     } else if ty == Ty::I16 {
@@ -422,7 +434,11 @@ fn param_speculatively_loadable(
 }
 
 #[inline]
-fn op_may_trap_or_diverge(op: Op) -> bool {
+fn op_may_trap_or_diverge(view: &View<'_>, inst: usize) -> bool {
+    let op = view.op(inst);
+    if op == Op::TargetIntrinsic {
+        return !view.is_pure_target_intrinsic(inst);
+    }
     matches!(
         op,
         Op::Udiv
@@ -437,7 +453,6 @@ fn op_may_trap_or_diverge(op: Op) -> bool {
             | Op::TailCallIndirect
             | Op::Asm
             | Op::AsmBr
-            | Op::TargetIntrinsic
             | Op::Suspend
             | Op::Trap
             | Op::Unreachable
@@ -1362,14 +1377,14 @@ enum LoadRewrite {
     ForwardVal(u32),
     /// Replace `Load` with uniform constant integer `value` of type `ty` (`Iconst` / `IconstWide`).
     ConstInt { ty: Ty, value: u128 },
-    /// Little-endian narrow scalar-int load extracted from an enclosing wider scalar-int store.
+    /// Extract scalar bits from a covering store, including equal-width reinterpretations.
     NarrowFromWide {
         store_val: u32,
         store_ty: Ty,
         load_ty: Ty,
         shift_bits: u32,
     },
-    /// Little-endian wide scalar-int load assembled from disjoint covering narrower stores.
+    /// Little-endian scalar load assembled from disjoint covering narrower stores.
     WideFromPieces {
         load_ty: Ty,
         pieces: [Piece; 8],
@@ -1469,24 +1484,23 @@ fn piece_byte_mask(byte_off: u8, byte_width: u8) -> Option<u8> {
 }
 
 #[inline]
-fn rewrite_inst_count(rw: LoadRewrite) -> usize {
+fn rewrite_inst_count(view: &View<'_>, rw: LoadRewrite) -> usize {
     match rw {
         LoadRewrite::ForwardVal(_) => 0,
         LoadRewrite::Keep | LoadRewrite::ConstInt { .. } => 1,
-        LoadRewrite::NarrowFromWide { shift_bits, .. } => {
-            if shift_bits == 0 {
-                1
-            } else {
-                3
-            }
+        LoadRewrite::NarrowFromWide { store_ty, load_ty, shift_bits, .. } => {
+            usize::from(store_ty.is_float())
+                + 2 * usize::from(shift_bits != 0)
+                + usize::from(piece_int_ty(store_ty) != piece_int_ty(load_ty))
+                + usize::from(load_ty.is_float())
         }
-        LoadRewrite::WideFromPieces { count, .. } => {
+        LoadRewrite::WideFromPieces { load_ty, pieces, count } => {
             let k = usize::from(count);
-            if k <= 1 {
-                1
-            } else {
-                1usize.saturating_add(4usize.saturating_mul(k.saturating_sub(1)))
-            }
+            let casts = pieces.iter().take(k)
+                .filter(|p| Ty(at_u16(view.tys, to_idx(p.val))).is_float())
+                .count();
+            // One initial zext, then zext + shift constant + shl + or for each later piece.
+            1 + 4 * k.saturating_sub(1) + casts + usize::from(load_ty.is_float())
         }
     }
 }
@@ -1750,7 +1764,7 @@ struct LoopModSummary {
     /// `TailCallIndirect`) executes in the loop. Under Tree Borrows (PLDI '25), protected
     /// non-escaping `NOALIAS` parameters survive opaque calls.
     opaque_call: bool,
-    /// `true` if a hard opaque memory barrier (`Atomic*`, `Fence`, `Asm`, `TargetIntrinsic`,
+    /// `true` if a hard opaque memory barrier (`Atomic*`, `Fence`, `Asm`, impure `TargetIntrinsic`,
     /// `MaskedStore`, `Scatter`, `Suspend`, or volatile write) executes in the loop.
     hard_opaque_heap: bool,
 }
@@ -1861,6 +1875,7 @@ fn scan_loop_modifications<A: Allocator + Copy>(
                     summary.mod_heap = true;
                     summary.opaque_call = true;
                 }
+                Op::TargetIntrinsic if view.is_pure_target_intrinsic(inst) => {}
                 Op::AtomicLoad
                 | Op::AtomicStore
                 | Op::AtomicRmw
@@ -2601,44 +2616,50 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                     // `WideFromPieces` forwarding on proven non-escaping stack slots.
                     // Blaze LIR targets (aarch64, x86-64, wasm32/64) are little-endian.
                     let mut subword_matched = false;
-                    if matches!(partition, Partition::NonEscapingSlot(_))
-                        && let Some(load_bytes) = scalar_int_bytes(load_ty)
+                    if let Some(load_bytes) = scalar_piece_bytes(load_ty)
+                        .filter(|_| matches!(partition, Partition::NonEscapingSlot(_)))
                     {
-                        // Case 2a: Narrow scalar-int load completely inside an enclosing wider store.
+                        // Case 2a: Extract a sub-word or reinterpret a same-width scalar.
                         for &w in cur_writes.iter() {
                             if w.partition != partition || w.base != key_base {
                                 continue;
                             }
-                            if let WriteValue::Ssa { val, ty: store_ty } = w.value
-                                && let Some(st_bytes) = scalar_int_bytes(store_ty)
-                                && load_bytes < st_bytes
-                                && loc.off >= w.off
-                                && w.off.checked_add(st_bytes).is_some_and(|w_end| load_end <= w_end)
-                                && cfg.graph.dominates(at_u32(&cfg.inst_block, to_idx(val)), b)
-                                && let Some(delta) = loc.off.checked_sub(w.off)
-                                && let Some(bits_i64) = delta.checked_mul(8)
-                                && let Ok(shift_bits) = u32::try_from(bits_i64)
+                            let WriteValue::Ssa { val, ty: store_ty } = w.value else {
+                                continue;
+                            };
+                            let Some(st_bytes) = scalar_piece_bytes(store_ty) else {
+                                continue;
+                            };
+                            if store_ty == load_ty || st_bytes < load_bytes
+                                || !cfg.graph.dominates(at_u32(&cfg.inst_block, to_idx(val)), b)
                             {
-                                set_at(
-                                    &mut rewrites,
-                                    inst,
-                                    LoadRewrite::NarrowFromWide {
-                                        store_val: val,
-                                        store_ty,
-                                        load_ty,
-                                        shift_bits,
-                                    },
-                                );
-                                forwarded = forwarded.saturating_add(1);
-                                subword_matched = true;
-                                break;
+                                continue;
                             }
+                            let Some(shift_bits) = loc.off.checked_sub(w.off)
+                                .filter(|&delta| delta <= st_bytes - load_bytes)
+                                .and_then(|delta| u32::try_from(delta).ok())
+                                .map(|delta| delta * 8)
+                            else {
+                                continue;
+                            };
+                            set_at(
+                                &mut rewrites,
+                                inst,
+                                LoadRewrite::NarrowFromWide {
+                                    store_val: val,
+                                    store_ty,
+                                    load_ty,
+                                    shift_bits,
+                                },
+                            );
+                            forwarded = forwarded.saturating_add(1);
+                            subword_matched = true;
+                            break;
                         }
 
-                        // Case 2b: `I16`/`I32`/`I64` load reconstructed from strictly disjoint active
-                        // narrower scalar-int stores (`I8`/`I16`/`I32`) completely covering `[loc.off, load_end)`.
-                        if !subword_matched
-                            && let Some(full_mask) = load_full_byte_mask(load_bytes)
+                        // Case 2b: Disjoint narrower scalar stores covering the entire load.
+                        if let Some(full_mask) = load_full_byte_mask(load_bytes)
+                            .filter(|_| !subword_matched)
                         {
                             let mut pieces = [EMPTY_PIECE; 8];
                             let mut count: usize = 0;
@@ -2655,7 +2676,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                                     partial_conflict = true;
                                     break;
                                 };
-                                let Some(st_bytes) = scalar_int_bytes(store_ty) else {
+                                let Some(st_bytes) = scalar_piece_bytes(store_ty) else {
                                     partial_conflict = true;
                                     break;
                                 };
@@ -2697,9 +2718,8 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                                 if let Some(slice) = pieces.get_mut(..count) {
                                     slice.sort_unstable_by_key(|p| p.byte_off);
                                 }
-                                if pieces.first().is_some_and(|p| p.byte_off == 0)
-                                    && let Ok(piece_count) = u8::try_from(count)
-                                {
+                                // Full, disjoint coverage guarantees the first offset is zero.
+                                if let Ok(piece_count) = u8::try_from(count) {
                                     set_at(
                                         &mut rewrites,
                                         inst,
@@ -2773,6 +2793,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                     cur_heap_ver = graph.push_def(to_u32(inst), cur_heap_ver);
                     clobber_heap_across_opaque_call(&mut cur_writes, alias);
                 }
+                Op::TargetIntrinsic if view.is_pure_target_intrinsic(inst) => {}
                 Op::TailCall
                 | Op::TailCallIndirect
                 | Op::AtomicLoad
@@ -2850,7 +2871,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
     let mut next_idx: usize = 0;
     for inst in 0..len {
         let rw = rewrites.get(inst).copied().unwrap_or(LoadRewrite::Keep);
-        let emitted = rewrite_inst_count(rw);
+        let emitted = rewrite_inst_count(&view, rw);
         if emitted > 0 {
             let result_idx = next_idx.saturating_add(emitted.saturating_sub(1));
             set_at(&mut val_map, inst, to_u32(result_idx));
@@ -2902,7 +2923,18 @@ fn forward_loads_memssa<A: Allocator + Copy>(
     let or_op = Op::Or.to_byte();
     let trunc_op = Op::Trunc.to_byte();
     let zext_op = Op::Zext.to_byte();
+    let bitcast_op = Op::Bitcast.to_byte();
     let ptr_bits = view.head.ptr_bits;
+    // All byte operations use integer carriers. Bitcasts preserve NaN payloads and signed zero.
+    let source_bits = |func: &mut Func<A>, val: u32, loc: u32| {
+        let ty = Ty(at_u16(view.tys, to_idx(val)));
+        let src = at_u32(&val_map, to_idx(val));
+        if ty.is_float() {
+            push_data_inst(func, bitcast_op, piece_int_ty(ty), src, loc)
+        } else {
+            src
+        }
+    };
 
     for b in 0..blocks {
         let b32 = to_u32(b);
@@ -2930,28 +2962,37 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                     );
                 }
                 LoadRewrite::NarrowFromWide { store_val, store_ty, load_ty, shift_bits } => {
-                    let src_new = at_u32(&val_map, to_idx(store_val));
-                    if shift_bits == 0 {
-                        let _ = push_data_inst(&mut func, trunc_op, load_ty, src_new, loc);
-                    } else {
-                        let sh = push_data_inst(&mut func, iconst_op, store_ty, shift_bits, loc);
-                        let shifted = push_vv_inst(&mut func, lshr_op, store_ty, src_new, sh, loc);
-                        let _ = push_data_inst(&mut func, trunc_op, load_ty, shifted, loc);
+                    let from = piece_int_ty(store_ty);
+                    let to = piece_int_ty(load_ty);
+                    let mut bits = source_bits(&mut func, store_val, loc);
+                    if shift_bits != 0 {
+                        let sh = push_data_inst(&mut func, iconst_op, from, shift_bits, loc);
+                        bits = push_vv_inst(&mut func, lshr_op, from, bits, sh, loc);
+                    }
+                    if from != to {
+                        bits = push_data_inst(&mut func, trunc_op, to, bits, loc);
+                    }
+                    if load_ty.is_float() {
+                        push_data_inst(&mut func, bitcast_op, load_ty, bits, loc);
                     }
                 }
                 LoadRewrite::WideFromPieces { load_ty, pieces, count } => {
+                    let to = piece_int_ty(load_ty);
                     let k = usize::from(count);
                     let first_old = pieces.first().map_or(NONE, |p| p.val);
-                    let first_new = at_u32(&val_map, to_idx(first_old));
-                    let mut acc = push_data_inst(&mut func, zext_op, load_ty, first_new, loc);
+                    let first_new = source_bits(&mut func, first_old, loc);
+                    let mut acc = push_data_inst(&mut func, zext_op, to, first_new, loc);
                     for j in 1..k {
                         let piece = pieces.get(j).copied().unwrap_or(EMPTY_PIECE);
-                        let p_new = at_u32(&val_map, to_idx(piece.val));
-                        let ext = push_data_inst(&mut func, zext_op, load_ty, p_new, loc);
+                        let p_new = source_bits(&mut func, piece.val, loc);
+                        let ext = push_data_inst(&mut func, zext_op, to, p_new, loc);
                         let shift_bits = u32::from(piece.byte_off).saturating_mul(8);
-                        let sh = push_data_inst(&mut func, iconst_op, load_ty, shift_bits, loc);
-                        let part = push_vv_inst(&mut func, shl_op, load_ty, ext, sh, loc);
-                        acc = push_vv_inst(&mut func, or_op, load_ty, acc, part, loc);
+                        let sh = push_data_inst(&mut func, iconst_op, to, shift_bits, loc);
+                        let part = push_vv_inst(&mut func, shl_op, to, ext, sh, loc);
+                        acc = push_vv_inst(&mut func, or_op, to, acc, part, loc);
+                    }
+                    if load_ty.is_float() {
+                        push_data_inst(&mut func, bitcast_op, load_ty, acc, loc);
                     }
                 }
             }
@@ -3462,6 +3503,7 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
                         *live = true;
                     }
                 }
+                Op::TargetIntrinsic if view.is_pure_target_intrinsic(inst) => {}
                 Op::Call
                 | Op::CallIndirect
                 | Op::Invoke
@@ -3551,7 +3593,7 @@ fn header_unconditionally_reaches(
         let range = view.block(Block(cur));
         let stop = if cur == target_bb { target_inst } else { range.end };
         for i in range.start..stop {
-            if op_may_trap_or_diverge(view.op(i)) {
+            if op_may_trap_or_diverge(view, i) {
                 return false;
             }
         }
@@ -3897,6 +3939,7 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
                     | Op::TailCallIndirect => {
                         has_call_clobber = true;
                     }
+                    Op::TargetIntrinsic if view.is_pure_target_intrinsic(inst) => {}
                     Op::MaskedStore
                     | Op::Scatter
                     | Op::AtomicStore
@@ -4301,8 +4344,8 @@ fn blocks_temp_copy_elision(
         | Op::Fence
         | Op::Asm
         | Op::AsmBr
-        | Op::TargetIntrinsic
         | Op::Suspend => true,
+        Op::TargetIntrinsic => !view.is_pure_target_intrinsic(inst),
         Op::Load => Flags(at_u8(view.flags, inst)).contains(Flags::VOLATILE),
         Op::SlotLive | Op::SlotDead => {
             let k_slot = at_u32(view.data, inst);
@@ -5498,6 +5541,95 @@ mod tests {
                 RefId(0) => Some((BodyId([2; 32]), self.view)),
                 _ => None,
             }
+        }
+    }
+
+    #[test]
+    fn memssa_only_forwards_heap_store_across_register_intrinsics() {
+        for (name, expected) in [(Some("llvm.aarch64.crc32w"), 1), (Some("llvm.x86.pause"), 0), (None, 0)] {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I32)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let p = b.param(Ty::PTR);
+            let x = b.iconst(Ty::I32, 42);
+            b.store(Flags::NONE, x, p, 0, MemAttrs::default());
+            match name {
+                Some("llvm.aarch64.crc32w") => {
+                    let word = Param::of(Ty::I32);
+                    let crc_sig = b.sig(Conv::C, Variadic::No, &[word, word], &[word]);
+                    let crc = b.intrinsic("llvm.aarch64.crc32w", crc_sig);
+                    b.target_intrinsic(crc, &[x, x]);
+                }
+                Some(opaque) => {
+                    let void = b.sig(Conv::C, Variadic::No, &[], &[]);
+                    let pause = b.intrinsic(opaque, void);
+                    b.target_intrinsic(pause, &[]);
+                }
+                None => {
+                    let asm = b.asm_block(&[crate::builder::AsmPiece::Text("nop")], &[], 0, "");
+                    b.asm(asm, Ty::NONE, &[]);
+                }
+            }
+            let value = b.load(Ty::I32, Flags::NONE, p, 0, MemAttrs::default());
+            b.ret(&[value]);
+            let func = b.finish_checked().expect("valid heap store and load");
+            let out = optimize_memssa(func.view(), TestHeap).expect("optimize heap load");
+            verify::verify_in(out.func.view(), TestHeap).expect("valid forwarded function");
+            assert_eq!(out.stats.loads_forwarded, expected, "{name:?}");
+            assert_eq!(out.func.ops.contains(&Op::Load.to_byte()), expected == 0, "{name:?}");
+        }
+    }
+
+    fn check_float_pieces(stores: &[(Ty, u128, i32)], load_ty: Ty, off: i32, expected: u128) {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(load_ty)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let slot = b.slot(8, 3, SlotKind::Named);
+        let p = b.slot_addr(slot);
+        for &(ty, bits, offset) in stores {
+            let v = if ty.is_float() { b.fconst(ty, bits) } else { b.iconst(ty, bits) };
+            b.store(Flags::NONE, v, p, offset, MemAttrs::default());
+        }
+        let v = b.load(load_ty, Flags::NONE, p, off, MemAttrs::default());
+        b.ret(&[v]);
+        let func = b.finish_checked().expect("valid scalar slot accesses");
+        let out = optimize_memssa(func.view(), TestHeap).expect("forward scalar pieces");
+        verify::verify_in(out.func.view(), TestHeap).expect("valid scalar piece rewrite");
+        assert_eq!(out.stats.loads_forwarded, 1, "{stores:?} -> {load_ty:?} at {off}");
+        assert!(!out.func.ops.contains(&Op::Load.to_byte()));
+        let result = run_in(out.func.view(), &[], 1000, TestHeap).expect("evaluate forwarded bits");
+        assert!(
+            matches!(result, Outcome::Returned(ref vals) if vals.as_slice() == [Val::Int(expected)]),
+            "{stores:?} -> {load_ty:?} at {off} returned {result:?}"
+        );
+    }
+
+    #[test]
+    fn memssa_extracts_float_and_integer_subwords_without_rounding() {
+        let packed = 0x7fc1_2345_8000_0000;
+        check_float_pieces(&[(Ty::I64, packed, 0)], Ty::F32, 0, 0x8000_0000);
+        check_float_pieces(&[(Ty::I64, packed, 0)], Ty::F32, 4, 0x7fc1_2345);
+        check_float_pieces(&[(Ty::F64, packed, 0)], Ty::I32, 4, 0x7fc1_2345);
+        check_float_pieces(&[(Ty::F64, packed, 0)], Ty::F32, 4, 0x7fc1_2345);
+        check_float_pieces(&[(Ty::F32, 0x7fc1_2345, 4)], Ty::I16, 6, 0x7fc1);
+        check_float_pieces(&[(Ty::I32, 0x8000_0000, 4)], Ty::F32, 4, 0x8000_0000);
+        check_float_pieces(&[(Ty::F64, packed, 0)], Ty::I64, 0, packed);
+    }
+
+    #[test]
+    fn memssa_merges_float_and_integer_pieces_preserving_nan_payloads() {
+        let nan = 0x7ff8_abcd_8000_0000;
+        for (high, low, load) in [
+            (Ty::F32, Ty::F32, Ty::I64),
+            (Ty::F32, Ty::F32, Ty::F64),
+            (Ty::I32, Ty::I32, Ty::F64),
+            (Ty::I32, Ty::F32, Ty::F64),
+        ] {
+            check_float_pieces(&[(high, 0x7ff8_abcd, 4), (low, 0x8000_0000, 0)], load, 0, nan);
         }
     }
 

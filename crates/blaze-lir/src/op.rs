@@ -491,6 +491,270 @@ ops! {
     StackRestore = "stack_restore": V, None, None, None, No;
 }
 
+const PURE_BLAZE_INTRINSICS: &[&str] = &[
+    "a64.crc32b",
+    "a64.crc32cb",
+    "a64.crc32ch",
+    "a64.crc32cw",
+    "a64.crc32cx",
+    "a64.crc32h",
+    "a64.crc32w",
+    "a64.crc32x",
+    "a64.sha256h",
+    "a64.sha256h2",
+    "a64.sha256su0",
+    "a64.sha256su1",
+    "neon.bf16.widen.hi",
+    "neon.bf16.widen.lo",
+    "neon.bfcvtn.4s",
+    "neon.fcvtl.4h",
+    "neon.fcvtl2.8h",
+    "neon.fcvtn.4s",
+    "neon.sdot",
+    "neon.tbl16",
+    "neon.tbl64",
+    "neon.udot",
+    "neon.unpack.i4.hi",
+    "neon.unpack.i4.lo",
+    "neon.unpack.u4.hi",
+    "neon.unpack.u4.lo",
+];
+
+const PURE_AARCH64_EXACT: &[&str] = &[
+    "crc32b",
+    "crc32cb",
+    "crc32ch",
+    "crc32cw",
+    "crc32cx",
+    "crc32h",
+    "crc32w",
+    "crc32x",
+    "crypto.aesd",
+    "crypto.aese",
+    "crypto.aesimc",
+    "crypto.aesmc",
+    "crypto.rax1",
+    "crypto.sha1c",
+    "crypto.sha1h",
+    "crypto.sha1m",
+    "crypto.sha1p",
+    "crypto.sha1su0",
+    "crypto.sha1su1",
+    "crypto.sha256h",
+    "crypto.sha256h2",
+    "crypto.sha256su0",
+    "crypto.sha256su1",
+    "crypto.sha512h",
+    "crypto.sha512h2",
+    "crypto.sha512su0",
+    "crypto.sha512su1",
+    "crypto.xar",
+    "neon.pmull.v8i16",
+    "neon.pmull64",
+    "neon.sdot.v2i32.v8i8",
+    "neon.sdot.v4i32.v16i8",
+    "neon.udot.v2i32.v8i8",
+    "neon.udot.v4i32.v16i8",
+];
+
+const PURE_X86_EXACT: &[&str] = &[
+    "aesni.aesimc",
+    "aesni.aeskeygenassist",
+    "avx.vpermilvar.pd",
+    "avx.vpermilvar.pd.256",
+    "avx.vpermilvar.ps",
+    "avx.vpermilvar.ps.256",
+    "avx2.mpsadbw",
+    "avx2.packssdw",
+    "avx2.packsswb",
+    "avx2.packusdw",
+    "avx2.packuswb",
+    "avx2.permd",
+    "avx2.permps",
+    "avx2.pmadd.ub.sw",
+    "avx2.pmul.hr.sw",
+    "avx2.pshuf.b",
+    "avx2.psign.b",
+    "avx2.psign.d",
+    "avx2.psign.w",
+    "avx2.psllv.d",
+    "avx2.psllv.d.256",
+    "avx2.psllv.q",
+    "avx2.psllv.q.256",
+    "avx2.psrav.d",
+    "avx2.psrav.d.256",
+    "avx2.psrlv.d",
+    "avx2.psrlv.d.256",
+    "avx2.psrlv.q",
+    "avx2.psrlv.q.256",
+    "pclmulqdq",
+    "pclmulqdq.256",
+    "pclmulqdq.512",
+    "sha1msg1",
+    "sha1msg2",
+    "sha1nexte",
+    "sha1rnds4",
+    "sha256msg1",
+    "sha256msg2",
+    "sha256rnds2",
+    "sse2.packssdw.128",
+    "sse2.packsswb.128",
+    "sse2.packuswb.128",
+    "sse41.insertps",
+    "sse41.mpsadbw",
+    "sse41.packusdw",
+    "sse41.phminposuw",
+    "sse41.ptestnzc",
+    "sse42.crc32.32.16",
+    "sse42.crc32.32.32",
+    "sse42.crc32.32.8",
+    "sse42.crc32.64.64",
+    "ssse3.pmadd.ub.sw.128",
+    "ssse3.pmul.hr.sw.128",
+    "ssse3.pshuf.b.128",
+    "ssse3.psign.b.128",
+    "ssse3.psign.d.128",
+    "ssse3.psign.w.128",
+];
+
+const PURE_X86_BMI: &[&str] = &[
+    "bextr.32", "bextr.64", "bzhi.32", "bzhi.64", "pdep.32", "pdep.64", "pext.32", "pext.64",
+];
+
+const PURE_X86_AESNI: &[&str] = &[
+    "aesdec",
+    "aesdec.256",
+    "aesdec.512",
+    "aesdeclast",
+    "aesdeclast.256",
+    "aesdeclast.512",
+    "aesenc",
+    "aesenc.256",
+    "aesenc.512",
+    "aesenclast",
+    "aesenclast.256",
+    "aesenclast.512",
+];
+
+const PURE_X86_SSE2_AVX2: &[&str] = &[
+    "pavg.b", "pavg.w", "pmadd.wd", "pmulh.w", "pmulhu.w", "psad.bw", "psll.d", "psll.q", "psll.w",
+    "psra.d", "psra.w", "psrl.d", "psrl.q", "psrl.w",
+];
+
+const PURE_LLVM_FP_STEMS: &[&str] = &[
+    "llvm.ceil",
+    "llvm.copysign",
+    "llvm.fabs",
+    "llvm.floor",
+    "llvm.fma",
+    "llvm.maximum",
+    "llvm.maxnum",
+    "llvm.minimum",
+    "llvm.minnum",
+    "llvm.round",
+    "llvm.roundeven",
+    "llvm.sqrt",
+    "llvm.trunc",
+];
+
+const PURE_LLVM_FP_SUFFIXES: &[&str] = &["f32", "f64", "v1f64", "v2f32", "v2f64", "v4f32"];
+
+const PURE_AARCH64_V8_V16_V4_V2_I: &[&str] = &["v16i8", "v2i32", "v4i16", "v4i32", "v8i16", "v8i8"];
+const PURE_AARCH64_SHIFT_I: &[&str] = &[
+    "v16i8", "v1i64", "v2i32", "v2i64", "v4i16", "v4i32", "v8i16", "v8i8",
+];
+const PURE_AARCH64_VEC_ALL: &[&str] = &["v16i8", "v2i64", "v4i32", "v8i16"];
+const PURE_AARCH64_NARROW_V: &[&str] = &["v2i32", "v4i16", "v8i8"];
+const PURE_AARCH64_MULH_V: &[&str] = &["v2i32", "v4i16", "v4i32", "v8i16"];
+
+#[inline]
+fn has_sorted(table: &[&str], key: &str) -> bool {
+    table.binary_search(&key).is_ok()
+}
+
+/// Whether a target operation can be speculated and reused solely by its inputs.
+/// Match whole link names, including overloads. SIMD families include memory
+/// accesses, and Blaze kernels can write through pointer arguments.
+pub fn is_pure_target_intrinsic(name: &str) -> bool {
+    if let Some(op) = name.strip_prefix("blaze.") {
+        return has_sorted(PURE_BLAZE_INTRINSICS, op);
+    }
+    if let Some(op) = name.strip_prefix("llvm.aarch64.") {
+        if has_sorted(PURE_AARCH64_EXACT, op) {
+            return true;
+        }
+        let Some((stem, suffix)) = op.rsplit_once('.') else {
+            return false;
+        };
+        if has_sorted(&["crypto.bcaxs", "crypto.bcaxu", "crypto.eor3s", "crypto.eor3u"], stem) {
+            return has_sorted(PURE_AARCH64_VEC_ALL, suffix);
+        }
+        if has_sorted(
+            &[
+                "neon.tbl1", "neon.tbl2", "neon.tbl3", "neon.tbl4", "neon.tbx1", "neon.tbx2",
+                "neon.tbx3", "neon.tbx4",
+            ],
+            stem,
+        ) {
+            return suffix == "v8i8" || suffix == "v16i8";
+        }
+        if stem == "neon.ushl" || stem == "neon.sshl" {
+            return has_sorted(PURE_AARCH64_SHIFT_I, suffix);
+        }
+        if has_sorted(&["neon.smaxp", "neon.sminp", "neon.umaxp", "neon.uminp"], stem) {
+            return has_sorted(PURE_AARCH64_V8_V16_V4_V2_I, suffix);
+        }
+        if stem == "neon.sqdmulh" || stem == "neon.sqrdmulh" {
+            return has_sorted(PURE_AARCH64_MULH_V, suffix);
+        }
+        if stem == "neon.sqshrn" || stem == "neon.uqshrn" {
+            return suffix == "i32" || has_sorted(PURE_AARCH64_NARROW_V, suffix);
+        }
+        if has_sorted(
+            &["neon.rshrn", "neon.sqrshrn", "neon.sqrshrun", "neon.sqshrun", "neon.uqrshrn"],
+            stem,
+        ) {
+            return has_sorted(PURE_AARCH64_NARROW_V, suffix);
+        }
+        return false;
+    }
+    if let Some(op) = name.strip_prefix("llvm.x86.") {
+        if has_sorted(PURE_X86_EXACT, op) {
+            return true;
+        }
+        let Some((family, rest)) = op.split_once('.') else {
+            return false;
+        };
+        if family == "bmi" {
+            return has_sorted(PURE_X86_BMI, rest);
+        }
+        if family == "aesni" {
+            return has_sorted(PURE_X86_AESNI, rest);
+        }
+        if family == "sse2" || family == "avx2" {
+            return has_sorted(PURE_X86_SSE2_AVX2, rest);
+        }
+        return false;
+    }
+    // Generic, unconstrained FP operations in the frontend's float table.
+    // Keep operations that read the active rounding mode (rint, nearbyint) opaque.
+    let Some((stem, suffix)) = name.rsplit_once('.') else {
+        return false;
+    };
+    has_sorted(PURE_LLVM_FP_STEMS, stem) && has_sorted(PURE_LLVM_FP_SUFFIXES, suffix)
+}
+
+impl View<'_> {
+    /// Decode the intrinsic operand only for a checked target instruction.
+    pub(crate) fn is_pure_target_intrinsic(&self, inst: usize) -> bool {
+        if self.op(inst) != Op::TargetIntrinsic {
+            return false;
+        }
+        let name = self.intrinsic_name(self.operands(inst).intrinsic());
+        core::str::from_utf8(name).is_ok_and(is_pure_target_intrinsic)
+    }
+}
+
 /// Immediate sub-op for [`Op::SubgroupOp`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(u32)]
@@ -1117,7 +1381,57 @@ fn rewrite_target<S: RewriteSink>(words: &[u32], at: usize, sink: &mut S) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::{INFOS, Layout, Op};
+    use super::{INFOS, Layout, Op, is_pure_target_intrinsic};
+
+    #[test]
+    fn register_intrinsics_accept_only_known_overloads() {
+        for table in [
+            super::PURE_BLAZE_INTRINSICS,
+            super::PURE_AARCH64_EXACT,
+            super::PURE_X86_EXACT,
+            super::PURE_X86_BMI,
+            super::PURE_X86_AESNI,
+            super::PURE_X86_SSE2_AVX2,
+            super::PURE_LLVM_FP_STEMS,
+            super::PURE_LLVM_FP_SUFFIXES,
+            super::PURE_AARCH64_V8_V16_V4_V2_I,
+            super::PURE_AARCH64_SHIFT_I,
+            super::PURE_AARCH64_VEC_ALL,
+            super::PURE_AARCH64_NARROW_V,
+            super::PURE_AARCH64_MULH_V,
+        ] {
+            for pair in table.windows(2) {
+                assert!(pair[0] < pair[1], "unsorted intrinsic table: {} >= {}", pair[0], pair[1]);
+            }
+        }
+        for name in [
+            "blaze.a64.crc32cx", "blaze.a64.sha256su1", "blaze.neon.tbl64", "blaze.neon.sdot",
+            "blaze.neon.bf16.widen.hi", "llvm.aarch64.neon.pmull64", "llvm.aarch64.neon.tbl1.v16i8",
+            "llvm.aarch64.neon.sqshrn.i32", "llvm.aarch64.crypto.aese", "llvm.aarch64.crypto.sha256h",
+            "llvm.aarch64.crypto.bcaxu.v2i64", "llvm.x86.sse42.crc32.32.8", "llvm.x86.ssse3.pshuf.b.128",
+            "llvm.x86.avx2.pshuf.b", "llvm.x86.aesni.aesenc.256", "llvm.x86.bmi.pext.64", "llvm.fabs.v4f32",
+        ] {
+            assert!(is_pure_target_intrinsic(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn target_effects_and_unrecognized_spellings_stay_opaque() {
+        for name in [
+            "llvm.aarch64.neon.ld1.v16i8", "llvm.aarch64.neon.st1.v16i8", "llvm.x86.avx2.gather.d.d",
+            "llvm.x86.avx512.scatter.dpi.512", "llvm.masked.load.v4i32.p0", "llvm.masked.store.v4i32.p0",
+            "llvm.x86.sse2.maskmov.dqu", "llvm.atomic.load.add.i32", "llvm.aarch64.dmb", "llvm.aarch64.isb",
+            "llvm.aarch64.dsb", "llvm.x86.sse2.mfence", "llvm.trap", "llvm.aarch64.brk", "llvm.x86.ud2",
+            "llvm.prefetch.p0", "blaze.prefetch.r1", "llvm.x86.sse2.clflush", "llvm.x86.sse2.pause",
+            "llvm.aarch64.hint", "llvm.aarch64.yield", "llvm.x86.cpuid", "llvm.x86.xgetbv", "llvm.read_register.i64",
+            "llvm.x86.rdrand.64", "llvm.x86.rdseed.32", "llvm.x86.rdtsc", "llvm.aarch64.cntvct",
+            "blaze.sme2.gemm_f32", "blaze.va_start", "llvm.nearbyint.f32", "llvm.rint.v4f32",
+            "llvm.aarch64.neon.tbl1.v4i16", "llvm.aarch64.crypto.eor3u.v1i64", "llvm.x86.aesni.aesenc.load",
+            "llvm.x86.avx2.unknown", "blaze.a64.crc32cx.extra", "unknown", "",
+        ] {
+            assert!(!is_pure_target_intrinsic(name), "{name}");
+        }
+    }
 
     #[test]
     fn every_op_is_named_once_and_found_by_its_name() {

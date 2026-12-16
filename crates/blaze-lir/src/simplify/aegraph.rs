@@ -1481,7 +1481,10 @@ fn extra_triple(view: &View<'_>, at: usize) -> Option<(u32, u32, u32)> {
     Some((a, b, c))
 }
 
-fn is_pure_non_sret_call(view: &View<'_>, inst: usize) -> bool {
+fn is_pure_call_or_intrinsic(view: &View<'_>, inst: usize) -> bool {
+    if view.op(inst) == Op::TargetIntrinsic {
+        return view.is_pure_target_intrinsic(inst);
+    }
     if view.op(inst) != Op::Call {
         return false;
     }
@@ -1511,18 +1514,26 @@ fn pure_call_key(
     inst: usize,
     prefixes: &mut OrderSet<(u32, u32), FixedState, Alloc<'_>>,
 ) -> Option<GvnKey> {
-    // The caller has already established a pure, direct non-sret call.
+    // Intrinsic IDs bind both name and signature. Keep the opcode in the key
+    // so an intrinsic can never alias a direct call with the same numeric ID.
     let ty = *view.tys.get(inst)?;
     if Ty(ty) == Ty::NONE {
         return None;
     }
+    let op = view.op(inst);
     let at = u32_ix(*view.data.get(inst)?);
-    let (callee, sig, count) = extra_triple(view, at)?;
-    let args = view.extra.get(at + 3..at + 3 + u32_ix(count))?;
+    let (callee, sig, count, start) = if op == Op::TargetIntrinsic {
+        let (id, count) = extra_pair(view, at)?;
+        (id, NONE, count, at + 2)
+    } else {
+        let (callee, sig, count) = extra_triple(view, at)?;
+        (callee, sig, count, at + 3)
+    };
+    let args = view.extra.get(start..start.checked_add(u32_ix(count))?)?;
     let mut prefix = NONE;
     for &arg in args {
         let arg_ty = Ty(*view.tys.get(u32_ix(arg))?);
-        if !arg_ty.is_scalar() || arg_ty.is_ptr() {
+        if op == Op::Call && (!arg_ty.is_scalar() || arg_ty.is_ptr()) {
             return None;
         }
         let class = *inst_class.get(u32_ix(arg))?;
@@ -1535,7 +1546,7 @@ fn pure_call_key(
         assert!(prefix != NONE, "aegraph call prefix index exhausted");
     }
     Some(GvnKey {
-        op: Op::Call.to_byte(),
+        op: op.to_byte(),
         cond: 0,
         ty,
         a: callee,
@@ -1564,7 +1575,7 @@ fn compute_can_inherit_idom_mem<'a>(
             let op = view.op(inst);
             let flags = Flags(view.flags.get(inst).copied().unwrap_or(0));
             let is_writer = match op {
-                Op::Call if is_pure_non_sret_call(view, inst) => false,
+                Op::Call | Op::TargetIntrinsic if is_pure_call_or_intrinsic(view, inst) => false,
                 Op::Load => flags.contains(Flags::VOLATILE),
                 Op::Store
                 | Op::Call
@@ -1835,8 +1846,11 @@ pub fn aegraph_optimize<'a>(
                             }
                             continue;
                         }
-                        Op::Call if is_pure_non_sret_call(&view, inst) => {
-                            // Verified pure calls never clobber `mem_known`.
+                        Op::Call | Op::TargetIntrinsic if is_pure_call_or_intrinsic(&view, inst) => {
+                            // Register-only intrinsics are also safe to discard when unused.
+                            if op == Op::TargetIntrinsic {
+                                inst_kept[inst] = false;
+                            }
                             let key = pure_call_key(&view, &eg, &inst_class, inst, &mut prefixes);
                             if let Some(prev) = key.and_then(|key| gvn.lookup(key)) {
                                 let prev_cls = eg.find(prev);
@@ -4185,8 +4199,7 @@ fn elaborate<'a>(
                 || op.info().result == Res::None
                 || op.info().flags.meanings_only(flags).0 != 0
                 || match op {
-                    Op::Load => inst_kept.get(inst).copied().unwrap_or(true),
-                    Op::Call => inst_kept.get(inst).copied().unwrap_or(true),
+                    Op::Load | Op::Call | Op::TargetIntrinsic => inst_kept.get(inst).copied().unwrap_or(true),
                     Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem => {
                         !trap_free.get(inst).copied().unwrap_or(false)
                     }
@@ -4833,6 +4846,71 @@ mod tests {
         func::{BlockKind, Conv, SlotKind},
         verify::{verify, verify_in},
     };
+
+    #[test]
+    fn intrinsic_cse_preserves_identity_and_ordered_vector_operands() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+        let ty = Ty::vector(crate::Scalar::I32, 4).unwrap();
+        let p = Param::of(ty);
+        let sig = b.sig(Conv::C, Variadic::No, &[p, p, p], &[p]);
+        let h = b.intrinsic("llvm.aarch64.crypto.sha256h", sig);
+        let h2 = b.intrinsic("llvm.aarch64.crypto.sha256h2", sig);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(ty);
+        let y = b.param(ty);
+        let z = b.param(ty);
+        let a = b.target_intrinsic(h, &[x, y, z]);
+        let duplicate = b.target_intrinsic(h, &[x, y, z]);
+        let other_arg = b.target_intrinsic(h, &[x, y, x]);
+        let other_id = b.target_intrinsic(h2, &[x, y, z]);
+        let pair = b.target_intrinsic(h2, &[a, duplicate, other_arg]);
+        let result = b.target_intrinsic(h, &[pair, other_id, z]);
+        b.ret(&[result]);
+        let func = b.finish_verified().unwrap();
+        let out = aegraph_optimize(func.view(), AegraphOpts::new(true), alloc).unwrap();
+        let v = out.func.view();
+        verify_in(v, alloc).unwrap();
+        let mut calls = (0..v.len()).filter(|&i| v.op(i) == Op::TargetIntrinsic);
+        for (id, args) in [
+            (h, [0, 1, 2]),
+            (h, [0, 1, 0]),
+            (h2, [0, 1, 2]),
+            (h2, [3, 3, 4]),
+            (h, [6, 5, 2]),
+        ] {
+            let i = calls.next().unwrap();
+            assert_eq!(v.tys[i], ty.0);
+            let mut operands = v.operands(i);
+            assert_eq!(operands.intrinsic(), id);
+            assert_eq!(operands.values().0, &args);
+        }
+        assert_eq!(calls.next(), None);
+    }
+
+    #[test]
+    fn intrinsic_cse_keeps_both_clock_reads() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+        let clock = b.intrinsic("llvm.readcyclecounter", sig);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let start = b.target_intrinsic(clock, &[]);
+        let end = b.target_intrinsic(clock, &[]);
+        let elapsed = b.binary(Op::Sub, Flags::NONE, end, start);
+        b.ret(&[elapsed]);
+        let func = b.finish_verified().unwrap();
+        let out = aegraph_optimize(func.view(), AegraphOpts::new(true), alloc).unwrap();
+        let v = out.func.view();
+        verify_in(v, alloc).unwrap();
+        assert_eq!((0..v.len()).filter(|&i| v.op(i) == Op::TargetIntrinsic).count(), 2);
+    }
 
     /// Builds a rich multi-pattern SSA function exercising every single-pass aegraph rule:
     /// - Algebraic identities: `x + 0`, `x * 1`, `x * 0`, `x ^ x`, `x & x`, `x | x`, `x - x`,
