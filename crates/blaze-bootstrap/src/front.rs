@@ -2851,7 +2851,8 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         };
 
         let mut preds = Buffer::new_in(self.alloc);
-        let (repr, valid_range, attrs) = parse_adt_attrs(&view, kind == AdtKind::Enum);
+        let (repr, valid_range, attrs) = parse_adt_attrs(&view, kind == AdtKind::Enum)
+            .map_err(|e| BootstrapError::Front(fmt_msg(format_args!("{e} on {:?}", info.name), self.alloc)))?;
         let mut variants = Buffer::new_in(self.alloc);
         let mut fields = Buffer::new_in(self.alloc);
         let mut field_vis = Buffer::new_in(self.alloc);

@@ -2853,9 +2853,126 @@ pub fn parse_fn_meta<'a>(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnsupportedRepr(&'static str);
+
+impl core::fmt::Display for UnsupportedRepr {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "unsupported #[repr] attribute ({})", self.0)
+    }
+}
+
+enum ReprPart {
+    Rust,
+    C,
+    Transparent,
+    Simd,
+    Soa,
+    Integer(IntRepr),
+    Packed(u8),
+    Align(u8),
+    Wire(u16),
+}
+
+impl ReprPart {
+    fn parse(part: &str) -> Result<Self, UnsupportedRepr> {
+        if let Some((key, rest)) = part.split_once('(') {
+            let arg = rest.strip_suffix(')').ok_or(UnsupportedRepr("missing closing parenthesis"))?.trim();
+            let alignment = || {
+                parse_int_literal(arg)
+                    .filter(|n| n.is_power_of_two() && *n <= 1 << 29)
+                    .and_then(|n| u8::try_from(n.trailing_zeros()).ok())
+                    .ok_or(UnsupportedRepr("expected a power of two in 1..=2^29"))
+            };
+            return match key.trim() {
+                "align" => Ok(Self::Align(alignment()?)),
+                "packed" => Ok(Self::Packed(alignment()?)),
+                "wire" => arg.strip_prefix('v')
+                    .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .filter(|v| *v != 0)
+                    .map(Self::Wire)
+                    .ok_or(UnsupportedRepr("expected wire(vN) with N in 1..=65535")),
+                _unknown => Err(UnsupportedRepr("unknown representation with arguments")),
+            };
+        }
+        Ok(match part {
+            "Rust" => Self::Rust,
+            "C" => Self::C,
+            "transparent" => Self::Transparent,
+            "simd" => Self::Simd,
+            "soa" => Self::Soa,
+            "packed" => Self::Packed(0),
+            "wire" => return Err(UnsupportedRepr("wire requires a version")),
+            "" => return Err(UnsupportedRepr("empty representation")),
+            name => match parse_prim(name) {
+                Some(Prim::Int(i)) => Self::Integer(IntRepr::Signed(i)),
+                Some(Prim::Uint(u)) => Self::Integer(IntRepr::Unsigned(u)),
+                Some(Prim::Bool | Prim::Char | Prim::Str | Prim::Float(_)) | None => {
+                    return Err(UnsupportedRepr("unknown representation"));
+                }
+            },
+        })
+    }
+}
+
+fn parse_repr(args: &str, repr: &mut ReprAttrs) -> Result<(), UnsupportedRepr> {
+    let inner = args.trim().strip_prefix('(').and_then(|s| s.strip_suffix(')'))
+        .ok_or(UnsupportedRepr("expected a parenthesized list"))?.trim();
+    // No argument accepts a nested list. A comma inside an argument leaves an
+    // unclosed part, which ReprPart::parse rejects.
+    for part in inner.strip_suffix(',').unwrap_or(inner).split(',') {
+        match ReprPart::parse(part.trim())? {
+            ReprPart::Rust => {}
+            ReprPart::C => repr.c = true,
+            ReprPart::Transparent => repr.transparent = true,
+            ReprPart::Simd => repr.simd = true,
+            ReprPart::Soa => repr.soa = true,
+            ReprPart::Integer(int) => {
+                if let Some(prev) = repr.int {
+                    if prev != int {
+                        return Err(UnsupportedRepr("conflicting integer representations"));
+                    }
+                }
+                repr.int = Some(int);
+            }
+            ReprPart::Packed(log2) => {
+                if repr.align.is_some() {
+                    return Err(UnsupportedRepr("packed and align cannot be combined"));
+                }
+                repr.packed = Some(match repr.packed {
+                    Some(prev) => if prev < log2 { prev } else { log2 },
+                    None => log2,
+                });
+            }
+            ReprPart::Align(log2) => {
+                if repr.packed.is_some() {
+                    return Err(UnsupportedRepr("packed and align cannot be combined"));
+                }
+                repr.align = Some(match repr.align {
+                    Some(prev) => if prev > log2 { prev } else { log2 },
+                    None => log2,
+                });
+            }
+            ReprPart::Wire(version) => {
+                if let Some(prev) = repr.wire_version {
+                    if prev != version {
+                        return Err(UnsupportedRepr("conflicting wire versions"));
+                    }
+                }
+                repr.wire_version = Some(version);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Parses `#[repr(..)]`, `#[non_exhaustive]`, `#[fundamental]`, `#[lang = "unsafe_cell"]`, and
 /// `#[rustc_layout_scalar_valid_range_*]` attributes on an ADT.
-pub fn parse_adt_attrs(view: &ZirBodyView<'_>, is_enum: bool) -> (ReprAttrs, ValidRange, TypeAttrs) {
+pub fn parse_adt_attrs(
+    view: &ZirBodyView<'_>,
+    is_enum: bool,
+) -> Result<(ReprAttrs, ValidRange, TypeAttrs), UnsupportedRepr> {
     let mut repr = ReprAttrs::RUST;
     let mut valid = ValidRange::default();
     let mut attrs = TypeAttrs::default();
@@ -2870,63 +2987,7 @@ pub fn parse_adt_attrs(view: &ZirBodyView<'_>, is_enum: bool) -> (ReprAttrs, Val
             };
             let args = view.text_at(attr.args).ok().unwrap_or("");
             match path {
-                "repr" => {
-                    let trimmed = args.trim();
-                    let inner = trimmed
-                        .strip_prefix('(')
-                        .and_then(|s| s.strip_suffix(')'))
-                        .unwrap_or(trimmed);
-                    for part in inner.split(',') {
-                        let p = part.trim();
-                        if let Some(n_str) = p.strip_prefix("align(").and_then(|s| s.strip_suffix(')')) {
-                            if let Some(n) = parse_int_literal(n_str).filter(|n| n.is_power_of_two()) {
-                                let lg = u8::try_from(n.trailing_zeros()).unwrap_or(0);
-                                repr.align = Some(lg);
-                                attrs = attrs.with_repr_align_log2(Some(lg));
-                            }
-                        } else if let Some(n_str) =
-                            p.strip_prefix("packed(").and_then(|s| s.strip_suffix(')'))
-                        {
-                            if let Some(n) = parse_int_literal(n_str).filter(|n| n.is_power_of_two()) {
-                                let lg = u8::try_from(n.trailing_zeros()).unwrap_or(0);
-                                repr.packed = Some(lg);
-                                attrs = attrs.with_repr_packed_log2(Some(lg));
-                            }
-                        } else {
-                            match p {
-                                "C" => {
-                                    repr.c = true;
-                                    attrs.0 |= TypeAttrs::REPR_C;
-                                }
-                                "transparent" => {
-                                    repr.transparent = true;
-                                    attrs.0 |= TypeAttrs::REPR_TRANSPARENT;
-                                }
-                                "simd" => {
-                                    repr.simd = true;
-                                    attrs.0 |= TypeAttrs::SIMD;
-                                }
-                                "packed" => {
-                                    repr.packed = Some(0);
-                                    attrs = attrs.with_repr_packed_log2(Some(0));
-                                }
-                                "i8" => repr.int = Some(IntRepr::Signed(IntTy::I8)),
-                                "i16" => repr.int = Some(IntRepr::Signed(IntTy::I16)),
-                                "i32" => repr.int = Some(IntRepr::Signed(IntTy::I32)),
-                                "i64" => repr.int = Some(IntRepr::Signed(IntTy::I64)),
-                                "i128" => repr.int = Some(IntRepr::Signed(IntTy::I128)),
-                                "isize" => repr.int = Some(IntRepr::Signed(IntTy::Isize)),
-                                "u8" => repr.int = Some(IntRepr::Unsigned(UintTy::U8)),
-                                "u16" => repr.int = Some(IntRepr::Unsigned(UintTy::U16)),
-                                "u32" => repr.int = Some(IntRepr::Unsigned(UintTy::U32)),
-                                "u64" => repr.int = Some(IntRepr::Unsigned(UintTy::U64)),
-                                "u128" => repr.int = Some(IntRepr::Unsigned(UintTy::U128)),
-                                "usize" => repr.int = Some(IntRepr::Unsigned(UintTy::Usize)),
-                                _ => {}
-                            }
-                        }
-                    }
-                }
+                "repr" => parse_repr(args, &mut repr)?,
                 "non_exhaustive" => attrs.0 |= TypeAttrs::NON_EXHAUSTIVE,
                 "fundamental" => attrs.0 |= TypeAttrs::FUNDAMENTAL,
                 "lang" => {
@@ -2959,6 +3020,25 @@ pub fn parse_adt_attrs(view: &ZirBodyView<'_>, is_enum: bool) -> (ReprAttrs, Val
         }
     }
 
+    Ok((repr, valid, repr_type_attrs(repr, attrs, is_enum)))
+}
+
+fn repr_type_attrs(repr: ReprAttrs, mut attrs: TypeAttrs, is_enum: bool) -> TypeAttrs {
+    if repr.c {
+        attrs.0 |= TypeAttrs::REPR_C;
+    }
+    if repr.transparent {
+        attrs.0 |= TypeAttrs::REPR_TRANSPARENT;
+    }
+    if repr.simd {
+        attrs.0 |= TypeAttrs::SIMD;
+    }
+    if repr.soa {
+        attrs.0 |= TypeAttrs::SOA;
+    }
+    if repr.wire_version.is_some() {
+        attrs.0 |= TypeAttrs::WIRE;
+    }
     if is_enum {
         let discr = match repr.int {
             Some(IntRepr::Signed(i)) => DiscrRepr::Int(i),
@@ -2968,7 +3048,74 @@ pub fn parse_adt_attrs(view: &ZirBodyView<'_>, is_enum: bool) -> (ReprAttrs, Val
         attrs = attrs.with_discr(discr);
     }
 
-    (repr, valid, attrs)
+    attrs.with_repr_align_log2(repr.align).with_repr_packed_log2(repr.packed)
+}
+
+#[cfg(test)]
+#[test]
+fn repr_layout_and_type_attrs_agree() {
+    let parse = |args, is_enum| {
+        let mut repr = ReprAttrs::RUST;
+        parse_repr(args, &mut repr).expect("supported repr");
+        (repr, repr_type_attrs(repr, TypeAttrs::default(), is_enum))
+    };
+    for (args, version) in [("(wire(v1),)", 1), ("(wire(v65535))", 65535)] {
+        let (repr, attrs) = parse(args, false);
+        assert_eq!(repr.wire_version, Some(version));
+        assert_ne!(attrs.0 & TypeAttrs::WIRE, 0);
+    }
+    let (repr, attrs) = parse("(wire ( v42 ), align ( 16 ))", false);
+    assert_eq!(repr.wire_version, Some(42));
+    assert_ne!(attrs.0 & TypeAttrs::WIRE, 0);
+    assert_eq!(repr.align, Some(4));
+    assert_eq!(attrs.repr_min_align(), 16);
+    for args in ["(align(0x10))", "(align(1_6))"] {
+        let (repr, attrs) = parse(args, false);
+        assert_eq!(repr.align, Some(4));
+        assert_eq!(attrs.repr_min_align(), 16);
+    }
+    let (repr, attrs) = parse("(Rust, packed)", false);
+    assert_eq!(repr, ReprAttrs { packed: Some(0), ..ReprAttrs::RUST });
+    assert_ne!(attrs.0 & TypeAttrs::PACKED, 0);
+    assert_eq!(attrs.repr_packed_max_align(), Some(1));
+    let (repr, attrs) = parse("(C, packed(4))", false);
+    assert!(repr.c && repr.packed == Some(2));
+    let flags = TypeAttrs::REPR_C | TypeAttrs::PACKED;
+    assert_eq!(attrs.0 & flags, flags);
+    assert_eq!(attrs.repr_packed_max_align(), Some(4));
+    let (repr, attrs) = parse("(soa)", false);
+    assert!(repr.soa && attrs.0 & TypeAttrs::SOA != 0);
+    let (repr, attrs) = parse("(transparent)", false);
+    assert!(repr.transparent && attrs.0 & TypeAttrs::REPR_TRANSPARENT != 0);
+    let (repr, attrs) = parse("(simd)", false);
+    assert!(repr.simd && attrs.0 & TypeAttrs::SIMD != 0);
+    let (repr, attrs) = parse("(align(16), align(4))", false);
+    assert_eq!(repr.align, Some(4));
+    assert_eq!(attrs.repr_min_align(), 16);
+    let (repr, attrs) = parse("(packed(4), packed(2))", false);
+    assert_eq!(repr.packed, Some(1));
+    assert_eq!(attrs.repr_packed_max_align(), Some(2));
+    let (repr, attrs) = parse("(u16)", true);
+    assert_eq!(repr.int, Some(IntRepr::Unsigned(UintTy::U16)));
+    assert_eq!(attrs.discr(), DiscrRepr::Uint(UintTy::U16));
+}
+
+#[cfg(test)]
+#[test]
+fn malformed_repr_is_refused() {
+    for args in [
+        "", "C", "()", "(,)", "(,C)", "(C,,)", "(C, ,packed)", "(bogus)", "(C,bogus)",
+        "(wire)", "(wire(v0))", "(wire(42))", "(wire(v+2))", "(wire(v65536))",
+        "(wire(v1),wire(v2))", "(u8, u16)", "(packed, align(8))", "(align(8), packed(2))",
+        "(align(3))", "(packed(0))", "(align(1073741824))",
+        "(align(4,8))", "(packed(4)", "(align(16)))", "(C)(packed)", "(wire(v1)junk)",
+    ] {
+        let mut repr = ReprAttrs::RUST;
+        assert!(parse_repr(args, &mut repr).is_err(), "accepted {args}");
+    }
+    let mut repr = ReprAttrs::RUST;
+    parse_repr("(wire(v1))", &mut repr).expect("first version");
+    assert!(parse_repr("(wire(v2))", &mut repr).is_err());
 }
 
 /// Parses a Rust primitive type name.

@@ -163,26 +163,18 @@ fn run_over_reader<R: std::io::BufRead>(
     let session_rel =
         guarded::format_scratch(raw_alloc, format_args!(".blaze/mcp-sessions/s-{session_id}"));
 
-    let outcome = with_brand(|brand| {
-        let alloc = BrandedAlloc::new(raw_alloc, brand);
+    let outcome = with_brand(|brand| with alloc = raw_alloc {
+        let brand_alloc = BrandedAlloc::new(raw_alloc, brand);
         let mut core = McpCore::new();
+        let session = blaze_own::cap::String::from_str(session_rel.0.as_str());
         let mut repl = LinearGuard::new(
-            ReplDriver::new(
-                with alloc = raw_alloc {
-                    guarded::guard(
-                        blaze_own::cap::String::from_str(session_rel.0.as_str()),
-                        raw_alloc,
-                    )
-                },
-                raw_alloc,
-            ),
-            |r| r.free(&alloc),
+            ReplDriver::new(guarded::guard(session, raw_alloc), raw_alloc),
+            |r| r.free(&brand_alloc),
         );
-        let mut line_buf = with alloc = raw_alloc { guarded::Scratch::with_capacity(4096) };
+        let mut line_buf = guarded::Scratch::with_capacity(4096);
 
         loop {
-            let read = with alloc = raw_alloc { read_bounded_line(reader, &mut line_buf) };
-            match read {
+            match read_bounded_line(reader, &mut line_buf) {
                 Ok(false) => break Ok(Status::OK),
                 Ok(true) => {}
                 Err(io_err) => {
@@ -197,11 +189,11 @@ fn run_over_reader<R: std::io::BufRead>(
                 continue;
             }
 
-            match core.step(line_buf.as_slice(), &alloc) {
-                no @ Step::NoReply => no.free(&alloc),
+            match core.step(line_buf.as_slice()) {
+                no @ Step::NoReply => no.free(),
                 Step::Reply(reply) => {
                     let res = out.line(cx, reply.as_str());
-                    reply.free(&alloc);
+                    reply.free();
                     res?;
                 }
                 Step::CallEval { id, code, reset, edition } => {
@@ -218,24 +210,18 @@ fn run_over_reader<R: std::io::BufRead>(
                         rng,
                         phases,
                         heap,
-                        &alloc,
+                        &brand_alloc,
                     );
                     let is_error = !eval_resp.ok;
-                    let summary = format_eval_summary_in(&eval_resp, &alloc);
+                    let summary = format_eval_summary_in(&eval_resp);
                     let structured = eval_resp.to_value(raw_alloc);
-                    let reply = encode_tool_result_in(
-                        &id,
-                        summary.as_str(),
-                        &structured,
-                        is_error,
-                        &alloc,
-                    );
+                    let reply = encode_tool_result_in(&id, summary.as_str(), &structured, is_error);
                     let res = out.line(cx, reply.as_str());
-                    reply.free(&alloc);
-                    summary.free(&alloc);
-                    eval_resp.free(&alloc);
-                    code.free(&alloc);
-                    id.free(&alloc);
+                    reply.free();
+                    summary.free();
+                    eval_resp.free(&brand_alloc);
+                    code.free();
+                    id.free();
                     res?;
                 }
                 Step::CallRpc { id, request } => {
@@ -244,19 +230,13 @@ fn run_over_reader<R: std::io::BufRead>(
                         Response::Err { .. } => true,
                         Response::Ok { exit_code, .. } => *exit_code != 0,
                     };
-                    let summary = format_rpc_summary_in(&rpc_resp, &alloc);
+                    let summary = format_rpc_summary_in(&rpc_resp);
                     let structured = rpc_resp.to_value(raw_alloc);
-                    let reply = encode_tool_result_in(
-                        &id,
-                        summary.as_str(),
-                        &structured,
-                        is_error,
-                        &alloc,
-                    );
+                    let reply = encode_tool_result_in(&id, summary.as_str(), &structured, is_error);
                     let res = out.line(cx, reply.as_str());
-                    reply.free(&alloc);
-                    summary.free(&alloc);
-                    id.free(&alloc);
+                    reply.free();
+                    summary.free();
+                    id.free();
                     drop(request);
                     res?;
                 }
@@ -373,42 +353,30 @@ mod tests {
             )
             .as_bytes(),
         );
-        let (mut line, mut replies) = with alloc = alloc {
-            (guarded::Scratch::new(), guarded::Scratch::new())
-        };
-        with_brand(|brand| {
-            let balloc = BrandedAlloc::new(alloc, brand);
+        with alloc = alloc {
+            let mut line = guarded::Scratch::new();
+            let mut replies = guarded::Scratch::new();
             let mut core = McpCore::new();
-            loop {
-                let read = with alloc = alloc { read_bounded_line(&mut cursor, &mut line) };
-                if !read.expect("read") {
-                    break;
-                }
-                match core.step(line.as_slice(), &balloc) {
-                    no @ Step::NoReply => no.free(&balloc),
-                    Step::Reply(r) => {
-                        with alloc = alloc {
-                            let text = blaze_own::cap::String::from_str(r.as_str());
-                            replies.push(guarded::guard(text, alloc));
-                        }
-                        r.free(&balloc);
-                    }
+            while read_bounded_line(&mut cursor, &mut line).expect("read") {
+                match core.step(line.as_slice()) {
+                    no @ Step::NoReply => no.free(),
+                    Step::Reply(r) => replies.push(guarded::guard(r, alloc)),
                     Step::CallEval { id, code, .. } => {
                         bstd::test::assert_eq!(code.as_str(), ":help");
-                        id.free(&balloc);
-                        code.free(&balloc);
+                        id.free();
+                        code.free();
                     }
                     Step::CallRpc { id, request } => {
-                        id.free(&balloc);
+                        id.free();
                         drop(request);
                         panic!("unexpected rpc step");
                     }
                 }
             }
-        });
-        bstd::test::assert_eq!(replies.len(), 2);
-        assert!(replies[0].0.as_str().contains("\"protocolVersion\":\"2025-03-26\""));
-        assert!(replies[1].0.as_str().contains("\"blaze_eval\""));
-        assert!(replies[1].0.as_str().contains("\"blaze_rpc\""));
+            bstd::test::assert_eq!(replies.len(), 2);
+            assert!(replies[0].0.as_str().contains("\"protocolVersion\":\"2025-03-26\""));
+            assert!(replies[1].0.as_str().contains("\"blaze_eval\""));
+            assert!(replies[1].0.as_str().contains("\"blaze_rpc\""));
+        }
     }
 }
