@@ -2,7 +2,7 @@
   "crate": "blaze-http",
   "status": "clean",
   "wave": 2,
-  "last_pr": 3957,
+  "last_pr": 3982,
   "fixed": [
     {
       "pr": 3913,
@@ -52,17 +52,32 @@
         "crates/blaze-http/src/tests.rs",
         "crates/blaze-http/src/tls.rs"
       ]
+    },
+    {
+      "pr": 3982,
+      "lane": "H123",
+      "severity": "P1",
+      "summary": "Reject duplicate HTTP/3 singleton headers before delivery and align H1/H2/H3 trailer and 205 parity",
+      "mechanism": "Replaced single-occurrence fields.get lookups in HTTP/3 request/response/CONNECT validation with full-section Regular validation rejecting duplicate or conflicting content-length, content-range, etag, host, location, and range, comma-separated content-length, :authority/host mismatch, nonzero 205 lengths, forbidden trailer fields (content-length, host, range, content-range, location, content-type, content-encoding, trailer), and trailer etag replacing head etag with H3_MESSAGE_ERROR before delivering Event::ResponseHead or Event::Request; aligned HTTP/1.1 client redirect Location and 205 gzip handling with blaze-h1/blaze-h2.",
+      "files": [
+        "crates/blaze-http/src/client.rs",
+        "crates/blaze-http/src/h3/endpoint.rs",
+        "crates/blaze-http/src/h3/endpoint/requests.rs",
+        "crates/blaze-http/src/h3/tests/requests.rs",
+        "crates/blaze-http/src/tests.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Unified #![no_std] #![forbid(unsafe_code)] HTTP/1.1 + optional HTTP/3/WebTransport client/endpoint over blaze-h1, blaze-tls, blaze-quic, and blaze-core; clean after #3913 (H47) and #3957 (H79)."
+    "notes": "Unified #![no_std] #![forbid(unsafe_code)] HTTP/1.1 + optional HTTP/3/WebTransport client/endpoint over blaze-h1, blaze-tls, blaze-quic, and blaze-core; clean after #3913 (H47), #3957 (H79), and #3982 (H123)."
   },
   "conclusions": [
     "HTTP/1.1 client offers http/1.1 ALPN, rejects protocol mismatch before releasing requests, and requires authenticated TLS close_notify for close-delimited HTTPS responses (#3957).",
     "Persisted HTTP/3 resumption tickets bind server name and trust policy hash (H3T1), preventing cross-policy certificate-check bypass on resumption (#3957).",
-    "Zero open P0/P1 issues remain after Wave-2 protocol hardening (#3913) and (tls, quic, http) cross-crate seam audit (#3957)."
+    "HTTP/3, HTTP/2, and HTTP/1.1 reject duplicate singleton headers (Content-Length, Content-Range, ETag, Host, Location, Range), forbidden trailer fields, trailer ETag replacement, and nonempty 205 bodies before delivery (#3982).",
+    "Zero open P0/P1 issues remain after Wave-2 protocol hardening (#3913), (tls, quic, http) seam audit (#3957), and H1/H2/H3 singleton-header & trailer parity audit (#3982)."
   ]
 }

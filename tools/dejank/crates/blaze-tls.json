@@ -2,7 +2,7 @@
   "crate": "blaze-tls",
   "status": "clean",
   "wave": 2,
-  "last_pr": 3936,
+  "last_pr": 3982,
   "fixed": [
     {
       "pr": 3912,
@@ -21,18 +21,43 @@
         "crates/blaze-tls/src/tests.rs",
         "crates/blaze-tls/src/x509.rs"
       ]
+    },
+    {
+      "pr": 3957,
+      "lane": "H79",
+      "severity": "P0",
+      "summary": "Add RFC 9001 §5.8 QUIC v1 Retry Integrity Tag AEAD and harden (blaze-tls, blaze-quic, blaze-http) seam",
+      "mechanism": "Added #![no_std], zero-unsafe compute_quic_retry_integrity_tag and constant-time verify_quic_retry_integrity_tag using AES-128-GCM over the RFC 9001 §5.8 Retry Pseudo-Packet with Appendix A.4 vectors and tampering/bounds regressions; preserved RFC 8446 AlertDescription in QUIC CRYPTO_ERROR mapping, enforced mandatory QUIC ALPN and complete server ALPN list validation, distinguished forbidden vs unsolicited EncryptedExtensions, validated EXT_SUPPORTED_GROUPS encoding, and distinguished authenticated close_notify from raw transport EOF.",
+      "files": [
+        "crates/blaze-tls/src/handshake.rs",
+        "crates/blaze-tls/src/lib.rs",
+        "crates/blaze-tls/src/quic_keys.rs",
+        "crates/blaze-tls/src/server.rs",
+        "crates/blaze-tls/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3982,
+      "lane": "H123",
+      "severity": "P2",
+      "summary": "Sync blaze-tls ledger with #3957 RFC 9001 Retry Integrity Tag AEAD and verify zero-unsafe #![no_std] transport audit",
+      "mechanism": "Verified unconditional #![no_std], #![forbid(unsafe_code)], and zero unsafe blocks across blaze-tls, blaze-quic, blaze-compute-quic, and blaze-ssh, and synced #3957 H79 Retry Integrity Tag AEAD changes into blaze-tls.json.",
+      "files": [
+        "tools/dejank/crates/blaze-tls.json"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Self-contained #![no_std] #![forbid(unsafe_code)] sans-IO TLS 1.3, QUIC key schedule, and X.509 engine over blaze-pqc, blaze-ed25519, and blaze-sha256; clean after H46 (#3912) and H78 (#3936) seam audit."
+    "notes": "Self-contained #![no_std] #![forbid(unsafe_code)] sans-IO TLS 1.3, QUIC key schedule, and X.509 engine over blaze-pqc, blaze-ed25519, and blaze-sha256; clean after H46 (#3912), H78 (#3936), H79 (#3957), and H123 (#3982)."
   },
   "conclusions": [
     "Handshake, HRR/PQ downgrade, RFC 8446 record-interleaving, X.509 EKU/DER, QUIC PSK binder, and RAII secret-zeroization invariants are hardened by construction (#3912).",
     "Cross-crate crypto seam verified (#3936): key_schedule.rs binds SHA-256 (blaze-sha256) and SHA-384 (blaze-ed25519::sha512) with 48-byte max digest bounds, delegates Finished checks to blaze-pqc::ct_eq_bytes, and delegates Ed25519 verification in handshake.rs/x509.rs to blaze-ed25519.",
-    "Unconditional #![no_std] and #![forbid(unsafe_code)] with zero dependency on non-cryptographic blaze-rng (#3936).",
-    "Zero open P0/P1 issues remain after Wave-2 hardening and cross-crate seam audit (#3912, #3936)."
+    "RFC 9001 §5.8 QUIC v1 Retry Integrity Tag AES-128-GCM compute/verify, RFC 8446 alert preservation, and strict QUIC ALPN/extension validation are wired and tested (#3957).",
+    "Unconditional #![no_std] and #![forbid(unsafe_code)] with zero unsafe blocks and zero dependency on non-cryptographic blaze-rng (#3936, #3982).",
+    "Zero open P0/P1 issues remain after Wave-2 hardening, crypto/network seam audits, and ledger sync (#3912, #3936, #3957, #3982)."
   ]
 }

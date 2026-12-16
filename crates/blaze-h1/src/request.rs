@@ -92,10 +92,11 @@ pub fn write_request<O: Out + ?Sized>(request: &Request<'_>, out: &mut O) -> Res
             return Err(fail(Why::Target));
         }
     }
+    let mut seen = crate::response::Singletons::default();
     for (i, &(name, value)) in request.headers.iter().enumerate() {
         let index = u16::try_from(i).unwrap_or(u16::MAX);
         match check_header(name, value) {
-            Ok(()) => {}
+            Ok(()) => seen.record(name.as_bytes()).map_err(|_| fail(Why::HeaderName { index }))?,
             Err(HeaderFault::NotToken | HeaderFault::Owned) => return Err(fail(Why::HeaderName { index })),
             Err(HeaderFault::ControlByte) => return Err(fail(Why::HeaderValue { index })),
         }

@@ -44,7 +44,7 @@ pub(super) fn valid_value(value: &str) -> bool {
         && value.bytes().all(|b| b == b'\t' || (b >= b' ' && b != 127))
 }
 
-pub(super) fn valid_regular(name: &str, value: &str) -> bool {
+fn valid_regular(name: &str, value: &str) -> bool {
     token(name)
         && !name.bytes().any(|b| b.is_ascii_uppercase())
         && valid_value(value)
@@ -63,63 +63,72 @@ pub(super) fn valid_target(authority: &str, path: &str) -> bool {
         && path.bytes().all(|b| b.is_ascii_graphic() && b != b'#')
 }
 
-// RFC 9110 §8.6 permits coalesced identical decimal lengths. A sign is never valid.
-fn add_length(length: &mut Option<u64>, value: &str) -> bool {
-    for part in value.split(',') {
-        let digits = part.trim_matches([' ', '\t']);
-        if !digits.bytes().all(|b| b.is_ascii_digit()) {
+/// Validate every occurrence before any first-value lookup. RFC 9110 §8.6
+/// allows rejecting repeated lengths even when the decimal values agree.
+#[derive(Default)]
+pub(super) struct Regular {
+    seen: u8,
+    pub(super) length: Option<u64>,
+}
+
+impl Regular {
+    pub(super) fn add(&mut self, name: &str, value: &str) -> bool {
+        if !valid_regular(name, value) {
             return false;
         }
-        let Ok(n) = digits.parse::<u64>() else { return false };
-        if length.is_some_and(|prior| prior != n) {
-            return false;
+        if name == "content-length" {
+            if self.length.is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            let Ok(n) = value.parse::<u64>() else { return false };
+            self.length = Some(n);
         }
-        *length = Some(n);
+        const SINGLE: &[&str] = &["host", "range", "content-range", "etag", "location"];
+        if let Some(i) = SINGLE.iter().position(|field| *field == name) {
+            if self.seen & (1 << i) != 0 {
+                return false;
+            }
+            self.seen |= 1 << i;
+        }
+        true
     }
-    true
 }
 
 const REQUEST_FIELDS: &[&str] = &[":method", ":scheme", ":authority", ":path", ":protocol"];
 
 /// Enforce pseudo-field uniqueness and ordering before using first-value lookups.
-fn valid_section(fields: &qpack::Section<'_, SharedAlloc<'_>>, pseudo: &[&str]) -> bool {
+fn valid_section(fields: &qpack::Section<'_, SharedAlloc<'_>>, pseudo: &[&str]) -> Option<Regular> {
     let mut regular = false;
     let mut seen = 0u8;
-    let mut length = None;
-    let mut host = false;
+    let mut headers = Regular::default();
     for (name, value) in fields.iter() {
         if name.starts_with(':') {
-            let Some(i) = pseudo.iter().position(|p| *p == name) else { return false };
+            let i = pseudo.iter().position(|p| *p == name)?;
             if regular || seen & (1 << i) != 0 || !valid_value(value) {
-                return false;
+                return None;
             }
             seen |= 1 << i;
         } else {
             regular = true;
-            if !valid_regular(name, value) {
-                return false;
-            }
-            if name == "content-length" && (pseudo.is_empty() || !add_length(&mut length, value)) {
-                return false;
-            }
-            if name == "te" && pseudo != REQUEST_FIELDS {
-                return false;
-            }
-            if name == "host" {
-                if host || pseudo.is_empty() {
-                    return false;
-                }
-                host = true;
+            if !headers.add(name, value)
+                || (pseudo.is_empty() && matches!(name,
+                    "content-length" | "host" | "range" | "content-range" | "location"
+                    | "content-type" | "content-encoding" | "trailer"))
+                || (name == "te" && pseudo != REQUEST_FIELDS)
+            {
+                return None;
             }
         }
     }
-    true
+    Some(headers)
 }
 
-pub(super) fn valid_request(fields: &qpack::Section<'_, SharedAlloc<'_>>) -> bool {
-    if !valid_section(fields, REQUEST_FIELDS) {
-        return false;
-    }
+pub(super) fn valid_request(fields: &qpack::Section<'_, SharedAlloc<'_>>) -> Option<Regular> {
+    let headers = valid_section(fields, REQUEST_FIELDS)?;
+    valid_request_target(fields).then_some(headers)
+}
+
+fn valid_request_target(fields: &qpack::Section<'_, SharedAlloc<'_>>) -> bool {
     let Some(method) = fields.get(":method") else { return false };
     let host = fields.get("host");
     let Some(authority) = fields.get(":authority").or(host) else { return false };
@@ -149,21 +158,110 @@ pub(super) fn valid_request(fields: &qpack::Section<'_, SharedAlloc<'_>>) -> boo
         && ((method == "OPTIONS" && path == "*") || valid_target(authority, path))
 }
 
-pub(super) fn valid_response(fields: &qpack::Section<'_, SharedAlloc<'_>>) -> Option<u16> {
-    if !valid_section(fields, &[":status"]) {
-        return None;
-    }
+fn valid_trailers(fields: &qpack::Section<'_, SharedAlloc<'_>>, head_etag: bool) -> bool {
+    valid_section(fields, &[]).is_some() && !(head_etag && fields.get("etag").is_some())
+}
+
+pub(super) fn valid_response(fields: &qpack::Section<'_, SharedAlloc<'_>>) -> Option<(u16, Option<u64>)> {
+    let length = valid_section(fields, &[":status"])?.length;
     let text = fields.get(":status")?;
     if text.len() != 3 || !text.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let Ok(status) = text.parse::<u16>() else { return None };
     if !(100..=599).contains(&status) || status == 101
-        || ((status < 200 || status == 204) && fields.get("content-length").is_some())
+        || ((status < 200 || status == 204) && length.is_some())
+        || (status == 205 && length.is_some_and(|n| n != 0))
     {
         return None;
     }
-    Some(status)
+    Some((status, length))
+}
+
+#[cfg(test)]
+mod field_tests {
+    use super::{Vec, qpack, valid_request, valid_response, valid_trailers};
+    use crate::h3::tests::alloc;
+
+    #[test]
+    fn decoded_singletons_are_unique_before_lookup() {
+        let request = [
+            (":method", "GET"), (":scheme", "https"), (":authority", "a"), (":path", "/"),
+        ];
+        let response = [(":status", "200")];
+        for prefix in [&request[..], &response[..], &[][..]] {
+            for (name, first, second) in [
+                ("content-length", "1", "1"), ("content-length", "1", "2"),
+                ("content-range", "bytes 0-0/2", "bytes 1-1/2"),
+                ("etag", "\"one\"", "\"two\""), ("host", "a", "a"),
+                ("location", "/a", "/b"), ("range", "bytes=0-", "bytes=1-"),
+            ] {
+                let mut lines = Vec::from_slice_in(prefix, alloc());
+                lines.extend_from_slice(&[(name, first), ("x", "ok"), (name, second)]);
+                let mut block = Vec::new_in(alloc());
+                qpack::encode(lines.as_slice(), &mut block);
+                let fields = qpack::decode(block.as_slice(), alloc()).unwrap();
+                let rejected = if prefix.is_empty() {
+                    !valid_trailers(&fields, false)
+                } else if prefix == &request[..] {
+                    valid_request(&fields).is_none()
+                } else {
+                    valid_response(&fields).is_none()
+                };
+                assert!(rejected, "{lines:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn representation_and_trailer_fields_belong_in_the_head() {
+        for field in [("content-type", "text/plain"), ("content-encoding", "gzip"), ("trailer", "etag")] {
+            let mut block = Vec::new_in(alloc());
+            qpack::encode(&[field], &mut block);
+            let fields = qpack::decode(block.as_slice(), alloc()).unwrap();
+            assert!(!valid_trailers(&fields, false), "{field:?}");
+            let mut head = Vec::new_in(alloc());
+            qpack::encode(&[(":status", "200"), field], &mut head);
+            assert!(valid_response(&qpack::decode(head.as_slice(), alloc()).unwrap()).is_some());
+        }
+    }
+
+    #[test]
+    fn trailers_can_supply_but_cannot_replace_an_etag() {
+        let mut block = Vec::new_in(alloc());
+        qpack::encode(&[("etag", "\"v1\"")], &mut block);
+        let fields = qpack::decode(block.as_slice(), alloc()).unwrap();
+        assert!(valid_trailers(&fields, false));
+        assert!(!valid_trailers(&fields, true));
+    }
+
+    #[test]
+    fn authority_te_and_length_depend_on_the_message() {
+        for (name, value, accepted) in [
+            ("host", "A", true), ("host", "b", false), ("te", "trailers", true),
+            ("te", "gzip", false), ("connection", "close", false), ("upgrade", "h2", false),
+            ("keep-alive", "1", false), ("transfer-encoding", "chunked", false),
+            ("content-length", "1, 1", false), ("content-length", "1, 2", false),
+        ] {
+            let mut block = Vec::new_in(alloc());
+            qpack::encode(&[
+                (":method", "GET"), (":scheme", "https"), (":authority", "a"), (":path", "/"),
+                (name, value),
+            ], &mut block);
+            let fields = qpack::decode(block.as_slice(), alloc()).unwrap();
+            assert_eq!(valid_request(&fields).is_some(), accepted, "{name}: {value}");
+        }
+        for (status, length, expected) in [
+            ("103", "0", None), ("204", "0", None), ("205", "1", None),
+            ("205", "0", Some((205, Some(0)))), ("304", "9", Some((304, Some(9)))),
+            ("200", "1, 1", None), ("200", "1, 2", None),
+        ] {
+            let mut block = Vec::new_in(alloc());
+            qpack::encode(&[(":status", status), ("content-length", length)], &mut block);
+            let fields = qpack::decode(block.as_slice(), alloc()).unwrap();
+            assert_eq!(valid_response(&fields), expected);
+        }
+    }
 }
 
 /// A connection's requests, either side's.
@@ -232,6 +330,7 @@ pub(crate) enum Plant {
 
 struct Incoming<'a> {
     id: StreamId,
+    head_etag: bool,
     pending: Option<Served<'a>>,
     head: bool,
     remaining: Option<u64>,
@@ -476,6 +575,42 @@ impl<'a> Endpoint<'a> {
         });
     }
 
+    /// Bypass response validation and leave the stream open for the client's STOP_SENDING.
+    #[cfg(test)]
+    pub(crate) fn raw_response(&mut self, request: RequestId, fields: &[(&str, &str)]) -> StreamId {
+        self.with(request.conn, |conn, cx| {
+            let id = conn.reqs.served[&request.n].id;
+            let mut head = Vec::new_in(conn.alloc);
+            qpack::encode(fields, &mut head);
+            conn.send_frame(id, frame::HEADERS, &head, cx);
+            Ok(id)
+        }).unwrap()
+    }
+
+    /// Probe the peer's STOP_SENDING code without adding any response bytes.
+    #[cfg(test)]
+    pub(crate) fn assert_message_error(&mut self, conn: super::ConnId, id: StreamId) {
+        let conn = self.conns.get_mut(&conn).unwrap();
+        assert_eq!(
+            conn.quic.send_stream(id).write(&[]),
+            Err(blaze_quic::WriteError::Stopped(h3_code(code::H3_MESSAGE_ERROR)))
+        );
+    }
+
+    /// A rejected request stops the upload and resets the response on the same stream.
+    #[cfg(test)]
+    pub(crate) fn assert_request_message_error(&mut self, conn: super::ConnId, id: StreamId) {
+        self.assert_message_error(conn, id);
+        let conn = self.conns.get_mut(&conn).unwrap();
+        let mut recv = conn.quic.recv_stream(id);
+        let mut chunks = recv.read(true).unwrap();
+        assert_eq!(
+            chunks.next(1).err(),
+            Some(blaze_quic::ReadError::Reset(h3_code(code::H3_MESSAGE_ERROR)))
+        );
+        _ = chunks.finalize();
+    }
+
     /// Answers a request this server was handed ([`Event::Request`]): `status`, `headers`
     /// (lowercase names, no pseudo-fields) and `body`, in DATA frames of at most
     /// [`DATA_FRAME`] bytes, then FIN.
@@ -504,19 +639,20 @@ impl<'a> Endpoint<'a> {
                     format_args!("request {}'s client cancelled it", request.n),
                 ));
             };
-            let mut length = None;
+            let mut regular = Regular::default();
             let mut size = 32 + ":status".len() + 3;
             if headers.len() >= qpack::MOST_FIELDS || !(200..=599).contains(&status) {
                 return Err(conn.error(Step::Request, format_args!("invalid response status or field count")));
             }
             for &(name, value) in headers {
                 size = size.saturating_add(32).saturating_add(name.len()).saturating_add(value.len());
-                if size > frame::MOST_FRAME as usize || !valid_regular(name, value)
-                    || name == "te" || (name == "content-length" && !add_length(&mut length, value))
+                if size > frame::MOST_FRAME as usize || !regular.add(name, value)
+                    || name == "te"
                 {
                     return Err(conn.error(Step::Request, format_args!("invalid response field")));
                 }
             }
+            let length = regular.length;
             let metadata = incoming.head || status == 304;
             if ((metadata || matches!(status, 204 | 205)) && !body.is_empty())
                 || (status == 204 && length.is_some())
@@ -831,7 +967,8 @@ impl<'a> Conn<'a> {
                         framing.trailers = true;
                         match qpack::decode(block, alloc) {
                             Ok(fields) => {
-                                if !valid_section(&fields, &[]) {
+                                let Some(incoming) = self.reqs.served.get(&n) else { return };
+                                if !valid_trailers(&fields, incoming.head_etag) {
                                     return self.reject_message(id, n, cx);
                                 }
                             }
@@ -893,8 +1030,8 @@ impl<'a> Conn<'a> {
         let Some(get) = self.reqs.gets.get_mut(&n) else { return };
         get.responded = true;
         self.reqs.answered = self.reqs.answered.max(get.stream.map(u64::from));
-        if get.head.is_some() {
-            if !valid_section(&fields, &[]) {
+        if let Some(head) = &get.head {
+            if !valid_trailers(&fields, head.etag.is_some()) {
                 let error = request_error(alloc, peer,
                     format_args!("{}: invalid trailers", get.request.object()));
                 return self.finish_get(n, RequestEnd::Failed(error), code::H3_MESSAGE_ERROR, cx);
@@ -903,21 +1040,13 @@ impl<'a> Conn<'a> {
             return;
         }
         let field = |name: &str| fields.get(name);
-        let Some(status) = valid_response(&fields) else {
+        let Some((status, mut content_length)) = valid_response(&fields) else {
             let error = request_error(alloc, peer,
                 format_args!("{}: malformed response headers", get.request.object()));
             return self.finish_get(n, RequestEnd::Failed(error), code::H3_MESSAGE_ERROR, cx);
         };
         if status < 200 {
             return;
-        }
-        let mut content_length = None;
-        if let Some(value) = field("content-length") {
-            if !add_length(&mut content_length, value) || (status == 205 && content_length != Some(0)) {
-                let error = request_error(alloc, peer,
-                    format_args!("{}: invalid content-length", get.request.object()));
-                return self.finish_get(n, RequestEnd::Failed(error), code::H3_MESSAGE_ERROR, cx);
-            }
         }
         let owned = |text: &str| String::from_str_in(text, alloc);
         let head = ResponseHead {
@@ -1009,6 +1138,7 @@ impl<'a> Conn<'a> {
         &mut self,
         id: StreamId,
         fields: &qpack::Section<'_, SharedAlloc<'a>>,
+        remaining: Option<u64>,
         cx: &mut Cx<'_, 'a>,
     ) -> bool {
         if !self.reqs.serves {
@@ -1036,13 +1166,6 @@ impl<'a> Conn<'a> {
             stream.kind = Kind::Serve(n);
             stream.inbuf.clear();
         }
-        let mut remaining = None;
-        if let Some(value) = fields.get("content-length") {
-            if !add_length(&mut remaining, value) {
-                self.reject_message(id, n, cx);
-                return true;
-            }
-        }
         let head = method.as_str() == "HEAD";
         let served = Served {
             peer: self.peer,
@@ -1054,6 +1177,7 @@ impl<'a> Conn<'a> {
         };
         self.reqs.served.insert(n, Incoming {
             id,
+            head_etag: fields.get("etag").is_some(),
             pending: Some(served),
             head,
             remaining,

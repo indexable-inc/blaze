@@ -12,7 +12,7 @@
 //! **Framing** (RFC 9112 section 6.3): no body for a HEAD request, a 204 or a 304; `chunked`
 //! when `Transfer-Encoding` says so; `Content-Length` bytes when it says so; else the body ends
 //! when the connection does ([`Response::closed`]). A response with both `Content-Length` and
-//! `Transfer-Encoding`, two `Content-Length`s that differ, or a body coding other than `chunked` is
+//! `Transfer-Encoding`, repeated `Content-Length`, or a body coding other than `chunked` is
 //! refused, never guessed at. Interim responses (1xx but 101) are read past.
 
 #![blaze::sans_io]
@@ -100,6 +100,39 @@ struct Field {
     value: (u32, u32),
 }
 
+/// Non-framing singletons in one head. Framing fields have their own typed slots.
+#[derive(Default)]
+pub(crate) struct Singletons {
+    host: bool,
+    range: bool,
+    etag: bool,
+    location: bool,
+    content_range: bool,
+}
+
+impl Singletons {
+    pub(crate) fn record(&mut self, name: &[u8]) -> Result<(), Why> {
+        let (slot, why) = if name.eq_ignore_ascii_case(b"etag") {
+            (&mut self.etag, Why::HeaderLine)
+        } else if name.eq_ignore_ascii_case(b"location") {
+            (&mut self.location, Why::Location)
+        } else if name.eq_ignore_ascii_case(b"content-range") {
+            (&mut self.content_range, Why::ContentRange)
+        } else if name.eq_ignore_ascii_case(b"host") {
+            (&mut self.host, Why::HeaderLine)
+        } else if name.eq_ignore_ascii_case(b"range") {
+            (&mut self.range, Why::HeaderLine)
+        } else {
+            return Ok(());
+        };
+        if *slot {
+            return Err(why);
+        }
+        *slot = true;
+        Ok(())
+    }
+}
+
 /// The `x` of a status line's `HTTP/1.x`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Version {
@@ -122,7 +155,7 @@ enum Chunk {
     Data { left: u64 },
     DataCr,
     DataLf,
-    Trailer { fields: u16, bytes: u32 },
+    Trailer { fields: u16, bytes: u32, etag: bool },
 }
 
 /// How a whole head says its body is read.
@@ -351,11 +384,7 @@ impl<A: Allocator> Response<A> {
         if status != 206 {
             return Err(fail(Why::RangeStatus { status }));
         }
-        let mut ranges = self.headers().filter(|(name, _)| name.eq_ignore_ascii_case(b"content-range"));
-        let (_, value) = ranges.next().ok_or(fail(Why::ContentRange))?;
-        if ranges.next().is_some() {
-            return Err(fail(Why::ContentRange));
-        }
+        let value = self.header("content-range").ok_or(fail(Why::ContentRange))?;
         let got = content_range(value).ok_or(fail(Why::ContentRange))?;
         let mismatch = fail(Why::RangeMismatch { first: got.first, last: got.last });
         let ends_right = match (asked.last, got.complete) {
@@ -429,7 +458,10 @@ impl<A: Allocator> Response<A> {
                         false => State::Body { whole, framing },
                     };
                 }
-                State::Body { framing: Framing::Close, .. } => {
+                State::Body { whole, framing: Framing::Close } => {
+                    if whole.status == 205 && !rest.is_empty() {
+                        return Err(Why::BodyOver { most: 0 });
+                    }
                     self.emit(rest, out)?;
                     *at += rest.len();
                     return Ok(());
@@ -484,11 +516,18 @@ impl<A: Allocator> Response<A> {
                     return Ok(());
                 }
                 let left = chunk_size(&self.line[..self.line.len() - 2])?;
+                if whole.status == 205 && left != 0 {
+                    return Err(Why::BodyOver { most: 0 });
+                }
                 if left > self.limits.most_body - self.body {
                     return Err(Why::BodyOver { most: self.limits.most_body });
                 }
                 self.line.clear();
-                if left == 0 { Chunk::Trailer { fields: 0, bytes: 0 } } else { Chunk::Data { left } }
+                if left == 0 {
+                    Chunk::Trailer { fields: 0, bytes: 0, etag: self.header("etag").is_some() }
+                } else {
+                    Chunk::Data { left }
+                }
             }
             Chunk::DataCr if rest[0] == b'\r' => {
                 *at += 1;
@@ -499,7 +538,7 @@ impl<A: Allocator> Response<A> {
                 Chunk::Size
             }
             Chunk::DataCr | Chunk::DataLf => return Err(Why::ChunkEnd),
-            Chunk::Trailer { fields, bytes } => {
+            Chunk::Trailer { fields, bytes, etag } => {
                 let most = self.limits.most_head;
                 let limit = (most - bytes) as usize;
                 if !read_line(&mut self.line, input, at, limit, Why::HeadOver { most }, Why::HeaderLine)? {
@@ -515,14 +554,18 @@ impl<A: Allocator> Response<A> {
                 let (name, _) = field_parts(&self.line[..self.line.len() - 2])?;
                 let forbidden: &[&[u8]] = &[
                     b"content-length", b"transfer-encoding", b"host", b"connection", b"trailer",
-                    b"upgrade", b"content-range", b"content-encoding", b"content-type",
+                    b"upgrade", b"content-range", b"content-encoding", b"content-type", b"range", b"location",
                 ];
                 if forbidden.iter().any(|field| name.eq_ignore_ascii_case(field)) {
                     return Err(Why::HeaderLine);
                 }
+                let is_etag = name.eq_ignore_ascii_case(b"etag");
+                if etag && is_etag {
+                    return Err(Why::HeaderLine);
+                }
                 let bytes = bytes + self.line.len() as u32;
                 self.line.clear();
-                Chunk::Trailer { fields: fields + 1, bytes }
+                Chunk::Trailer { fields: fields + 1, bytes, etag: etag || is_etag }
             }
         };
         self.state = State::Body { whole, framing: Framing::Chunked(next) };
@@ -589,6 +632,7 @@ impl<A: Allocator> Response<A> {
     fn framing(&self, version: Version, status: u16) -> Result<(Framing, Option<u64>), Why> {
         let mut coding: Option<&[u8]> = None;
         let mut length: Option<u64> = None;
+        let mut seen = Singletons::default();
         for (name, value) in self.headers() {
             if name.eq_ignore_ascii_case(b"transfer-encoding") {
                 if coding.is_some() {
@@ -597,10 +641,12 @@ impl<A: Allocator> Response<A> {
                 coding = Some(value);
             } else if name.eq_ignore_ascii_case(b"content-length") {
                 let n = digits(value).ok_or(Why::ContentLength)?;
-                if length.is_some_and(|l| l != n) {
+                if length.is_some() || (status == 205 && n != 0) {
                     return Err(Why::ContentLength);
                 }
                 length = Some(n);
+            } else {
+                seen.record(name)?;
             }
         }
         let forbidden = status < 200 || status == 204;

@@ -372,6 +372,18 @@ fn line_and_framing_errors_survive_every_split() {
         ("HTTP/1.1 600 Invalid\r\n\r\n", Why::StatusLine),
         ("HTTP/1.1 200 OK\r\nX: a\rb\r\n\r\n", Why::HeaderLine),
         ("HTTP/1.1 200 OK\r\nContent-Length: 0, 0\r\n\r\n", Why::ContentLength),
+        ("HTTP/1.1 200 OK\r\nContent-Length: 1\r\ncontent-length: 01\r\n\r\nx", Why::ContentLength),
+        ("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n", Why::ContentLength),
+        ("HTTP/1.1 200 OK\r\nETag: \"a\"\r\netag: \"a\"\r\n\r\n", Why::HeaderLine),
+        ("HTTP/1.1 200 OK\r\nHost: a\r\nHOST: b\r\n\r\n", Why::HeaderLine),
+        ("HTTP/1.1 200 OK\r\nRange: bytes=0-\r\nrange: bytes=1-\r\n\r\n", Why::HeaderLine),
+        ("HTTP/1.1 200 OK\r\nLocation: /a\r\nlocation: /a\r\n\r\n", Why::Location),
+        ("HTTP/1.1 200 OK\r\nContent-Range: bytes 0-0/1\r\ncontent-range: bytes 0-0/1\r\n\r\n", Why::ContentRange),
+        ("HTTP/1.1 205 Reset\r\nContent-Length: 1\r\n\r\n", Why::ContentLength),
+        ("HTTP/1.1 205 Reset\r\n\r\nx", Why::BodyOver { most: 0 }),
+        ("HTTP/1.1 205 Reset\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n", Why::BodyOver { most: 0 }),
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nETag: a\r\n\r\n0\r\netag: b\r\n\r\n", Why::HeaderLine),
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nETag: a\r\netag: b\r\n\r\n", Why::HeaderLine),
         ("HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551616\r\n\r\n", Why::ContentLength),
         ("HTTP/1.1 204 Empty\r\nContent-Length: 0\r\n\r\n", Why::ContentLength),
         ("HTTP/1.1 103 Hints\r\nTransfer-Encoding: chunked\r\n\r\n", Why::TransferEncoding),
@@ -387,8 +399,8 @@ fn line_and_framing_errors_survive_every_split() {
             assert_eq!(parse(wire.as_bytes(), &[cut], false).map_err(|e| e.why), Err(why), "{wire:?} at {cut}");
         }
     }
-    let same = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\ncontent-length: 01\r\n\r\nx";
-    assert_eq!(parse(same, &[], false).expect("equal lengths").1, b"x");
+    let reset = b"HTTP/1.1 205 Reset\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+    assert_eq!(parse(reset, &[], false).expect("empty reset").0, 205);
     let chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1 ; x = \"a\\\"b\"\r\nx\r\n0\r\nX: a\r\nY: b\r\n\r\n";
     assert_eq!(parse(chunk, &[], false).expect("quoted extension").1, b"x");
     let limits = Limits { most_headers: 1, ..LIMITS };
@@ -520,6 +532,10 @@ fn requests_are_written_in_one_order_and_checked() {
     assert_eq!(refuse(Request { headers: &[("X", "a\r\nInjected: 1")], ..request }), Err(Why::HeaderValue { index: 0 }));
     assert_eq!(refuse(Request { headers: &[("Bad Name", "a")], ..request }), Err(Why::HeaderName { index: 0 }));
     assert_eq!(refuse(Request { headers: &[("a", "b"), ("host", "evil")], ..request }), Err(Why::HeaderName { index: 1 }));
+    for (first, second) in [("ETag", "etag"), ("Content-Range", "content-range"), ("Location", "location")] {
+        let headers = [(first, "a"), (second, "b")];
+        assert_eq!(refuse(Request { headers: &headers, ..request }), Err(Why::HeaderName { index: 1 }));
+    }
     assert_eq!(refuse(Request { target: "/a b", ..request }), Err(Why::Target));
     assert_eq!(refuse(Request { method: "GET\n", ..request }), Err(Why::Method));
     for host in ["[]", "[::1]x", "host:", "host:+80", "host:65536", "a@b"] {

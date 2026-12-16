@@ -711,16 +711,13 @@ impl<'a> Endpoint<'a> {
         if !requests::valid_target(&authority, parsed.target()) {
             return Err(fail(format_args!("invalid CONNECT target")));
         }
-        let mut host = false;
+        let mut regular = requests::Regular::default();
         for &(name, value) in headers {
-            if !requests::valid_regular(name, value) || name == "content-length" {
+            if !regular.add(name, value) || name == "content-length" {
                 return Err(fail(format_args!("invalid CONNECT header")));
             }
-            if name == "host" {
-                if host || !value.eq_ignore_ascii_case(&authority) {
-                    return Err(fail(format_args!("duplicate Host or Host differs from :authority")));
-                }
-                host = true;
+            if name == "host" && !value.eq_ignore_ascii_case(&authority) {
+                return Err(fail(format_args!("Host differs from :authority")));
             }
         }
         let mut head = Vec::new_in(alloc);
@@ -1030,18 +1027,24 @@ impl<'a> Endpoint<'a> {
         Ok(())
     }
 
-    /// Opens a bidirectional stream on connection `conn` and writes `bytes` on it, with no
+    /// Opens a bidirectional stream on connection `conn` and writes `bytes` and FIN, with no
     /// session: a test's hand-made request.
     #[cfg(test)]
-    pub(crate) fn raw_request(&mut self, conn: ConnId, bytes: &[u8]) {
-        _ = self.with(conn, |conn, cx| {
+    pub(crate) fn raw_request(&mut self, conn: ConnId, bytes: &[u8]) -> StreamId {
+        self.raw_request_with_fin(conn, bytes, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn raw_request_with_fin(&mut self, conn: ConnId, bytes: &[u8], fin: bool) -> StreamId {
+        self.with(conn, |conn, cx| {
             let id = conn.quic.streams().open(Dir::Bi).expect("the peer allows a stream");
             let mut stream = Stream::new(Kind::Request, conn.alloc);
             stream.out.extend_from_slice(bytes);
+            stream.fin = fin;
             conn.streams.insert(id, stream);
             conn.flush(id, cx);
-            Ok(())
-        });
+            Ok(id)
+        }).unwrap()
     }
 
     /// The peer of connection `conn`, while it is open.
@@ -2062,7 +2065,9 @@ impl<'a> Conn<'a> {
             }
         };
         let connect = fields.get(":method") == Some("CONNECT");
-        if !requests::valid_request(&fields) || (connect && fields.get("content-length").is_some()) {
+        let Some(headers) = requests::valid_request(&fields)
+            .filter(|headers| !connect || headers.length.is_none())
+        else {
             let malformed = h3_code(code::H3_MESSAGE_ERROR);
             _ = self.quic.recv_stream(id).stop(malformed);
             _ = self.quic.send_stream(id).reset(malformed);
@@ -2071,8 +2076,8 @@ impl<'a> Conn<'a> {
             let error = self.error(Step::Connect, format_args!("malformed request field section"));
             cx.events.push_back(Event::Refused { peer: self.peer, error });
             return;
-        }
-        if !connect && self.serve_came(id, &fields, cx) {
+        };
+        if !connect && self.serve_came(id, &fields, headers.length, cx) {
             return;
         }
         let field = |name: &str| fields.get(name);
@@ -2148,9 +2153,9 @@ impl<'a> Conn<'a> {
                 );
             }
         };
-        let status = requests::valid_response(&fields).filter(|status| {
-            *status >= 300 || fields.get("content-length").is_none()
-        });
+        let status = requests::valid_response(&fields)
+            .filter(|(status, length)| *status >= 300 || length.is_none())
+            .map(|(status, _)| status);
         match status {
             Some(100..=199) => {}
             Some(200..=299) => {

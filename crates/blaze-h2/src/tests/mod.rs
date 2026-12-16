@@ -158,10 +158,77 @@ fn framing_fields_obey_the_section_context() {
     let conflict = [length, Field::new(b"content-length", b"3")];
     let response = ResponseHead { status: 200, fields: &conflict };
     assert_eq!(head::check_outgoing_response(&response).unwrap_err().index, Some(1));
-    for status in [103, 204] {
+    for status in [103, 204, 205] {
         let response = ResponseHead { status, fields: &[length] };
         assert_eq!(head::check_outgoing_response(&response).unwrap_err().why, HeadWhy::ContentLength);
     }
     let response = ResponseHead { status: 200, fields: &[Field::new(b"te", b"trailers")] };
     assert_eq!(head::check_outgoing_response(&response).unwrap_err().why, HeadWhy::ConnectionSpecific);
+    head::check_outgoing_response(&ResponseHead { status: 304, fields: &[length] }).unwrap();
+    let zero = Field::new(b"content-length", b"0");
+    head::check_outgoing_response(&ResponseHead { status: 205, fields: &[zero] }).unwrap();
+    let list = Field::new(b"content-length", b"2, 2");
+    assert_eq!(head::check_outgoing_fields(&[list]).unwrap_err().why, HeadWhy::ContentLength);
+}
+
+#[test]
+fn representation_and_trailer_fields_belong_in_the_head() {
+    use crate::{Field, Fields, HeadWhy, head};
+
+    for field in [
+        Field::new(b"content-type", b"text/plain"),
+        Field::new(b"content-encoding", b"gzip"),
+        Field::new(b"trailer", b"etag"),
+    ] {
+        head::check_outgoing_fields(&[field]).unwrap();
+        assert_eq!(head::check_outgoing_trailers(&[field]).unwrap_err().why, HeadWhy::ForbiddenTrailer);
+        let mut trailers = Fields::new_in(alloc());
+        trailers.push(field.name, field.value, false).unwrap();
+        assert_eq!(head::check_trailers(&trailers), Err(HeadWhy::ForbiddenTrailer));
+    }
+}
+
+#[test]
+fn repeated_singletons_fail_before_delivery_or_encoding() {
+    use crate::HeadWhy::{AuthorityHost, ContentLength, ForbiddenTrailer, RepeatedField};
+    use crate::{Field, Fields, RequestHead, ResponseHead, head};
+
+    for (field, why, trailer_why) in [
+        (Field::new(b"content-length", b"2"), ContentLength, ContentLength),
+        (Field::new(b"host", b"example.org"), AuthorityHost, AuthorityHost),
+        (Field::new(b"range", b"bytes=0-1"), RepeatedField, ForbiddenTrailer),
+        (Field::new(b"content-range", b"bytes 0-1/2"), RepeatedField, ForbiddenTrailer),
+        (Field::new(b"etag", b"\"v1\""), RepeatedField, RepeatedField),
+        (Field::new(b"location", b"/next"), RepeatedField, ForbiddenTrailer),
+    ] {
+        let fields = [field, Field::new(b"x", b"ok"), field];
+        let request = RequestHead {
+            method: b"GET",
+            scheme: Some(b"https"),
+            authority: Some(b"example.org"),
+            path: Some(b"/"),
+            fields: &fields,
+        };
+        let fault = head::check_outgoing_request(&request).unwrap_err();
+        assert_eq!(fault.index, Some(2));
+        assert_eq!(fault.why, why);
+        assert_eq!(head::check_outgoing_trailers(&fields).unwrap_err().why, trailer_why);
+        assert_eq!(head::check_outgoing_response(&ResponseHead { status: 200, fields: &fields }), Err(fault));
+        let mut req = Fields::new_in(alloc());
+        req.push(b":method", b"GET", false).unwrap();
+        req.push(b":scheme", b"https", false).unwrap();
+        req.push(b":authority", b"example.org", false).unwrap();
+        req.push(b":path", b"/", false).unwrap();
+        let mut res = Fields::new_in(alloc());
+        res.push(b":status", b"200", false).unwrap();
+        let mut trailers = Fields::new_in(alloc());
+        for item in fields {
+            req.push(item.name, item.value, false).unwrap();
+            res.push(item.name, item.value, false).unwrap();
+            trailers.push(item.name, item.value, false).unwrap();
+        }
+        assert_eq!(head::check_request(&req), Err(why));
+        assert_eq!(head::check_response(&res), Err(why));
+        assert_eq!(head::check_trailers(&trailers), Err(trailer_why));
+    }
 }

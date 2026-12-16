@@ -170,6 +170,10 @@ pub enum HeadWhy {
     ConnectionSpecific,
     /// `te` with a value other than `trailers`.
     TeNotTrailers,
+    /// A repeated singleton field, including an `etag` repeated in trailers.
+    RepeatedField,
+    /// A field forbidden in trailers by RFC 9110 section 6.5.1.
+    ForbiddenTrailer,
     /// An undefined pseudo-header or an invalid scheme or request target.
     PseudoUnknown,
     /// A pseudo-header after a regular field.
@@ -191,7 +195,7 @@ pub enum HeadWhy {
     Status,
     /// `:authority` and `host` that differ (section 8.3.1).
     AuthorityHost,
-    /// A `content-length` that is no number, or two that differ.
+    /// An invalid, repeated or forbidden `content-length`.
     ContentLength,
     /// A HEADERS after the final response's that does not end the stream (trailers end it,
     /// section 8.1).
@@ -210,6 +214,8 @@ impl fmt::Display for HeadWhy {
             HeadWhy::ValueEdgeSpace => f.write_str("a field value with space at an end (RFC 9113 section 8.2.1)"),
             HeadWhy::ConnectionSpecific => f.write_str("a connection-specific field (RFC 9113 section 8.2.2)"),
             HeadWhy::TeNotTrailers => f.write_str("`te` other than `trailers` (RFC 9113 section 8.2.2)"),
+            HeadWhy::RepeatedField => f.write_str("a repeated singleton field"),
+            HeadWhy::ForbiddenTrailer => f.write_str("a field forbidden in trailers"),
             HeadWhy::PseudoUnknown => f.write_str("an invalid pseudo-header or request target (RFC 9113 section 8.3)"),
             HeadWhy::PseudoAfterRegular => f.write_str("a pseudo-header after a regular field (RFC 9113 section 8.3)"),
             HeadWhy::PseudoTwice { which } => write!(f, "{which:?} twice (RFC 9113 section 8.3)"),
@@ -220,7 +226,7 @@ impl fmt::Display for HeadWhy {
             HeadWhy::Method => f.write_str("a :method that is no token (RFC 9113 section 8.3.1)"),
             HeadWhy::Status => f.write_str("an invalid HTTP/2 :status (RFC 9113 sections 8.3.2, 8.6)"),
             HeadWhy::AuthorityHost => f.write_str("invalid or inconsistent :authority or host (RFC 9113 section 8.3.1)"),
-            HeadWhy::ContentLength => f.write_str("an invalid, conflicting or forbidden content-length (RFC 9113 section 8.1.1)"),
+            HeadWhy::ContentLength => f.write_str("an invalid, repeated or forbidden content-length (RFC 9113 section 8.1.1)"),
             HeadWhy::TrailersNotEnd => f.write_str("trailers that do not end the stream (RFC 9113 section 8.1)"),
             HeadWhy::InformationalEnd => f.write_str("a 1xx response that ends the stream (RFC 9113 section 8.1)"),
         }
@@ -483,6 +489,8 @@ fn check_regulars<'a>(
 ) -> Result<Option<u64>, HeadFault> {
     let mut length = None;
     let mut host = None;
+    const SINGLETONS: [&[u8]; 4] = [b"range", b"content-range", b"etag", b"location"];
+    let mut seen = [false; SINGLETONS.len()];
     for (i, field) in fields.enumerate() {
         let fault = |why| HeadFault { index: Some(u16::try_from(i).unwrap_or(u16::MAX)), why };
         if field.name.first() == Some(&b':') {
@@ -493,7 +501,19 @@ fn check_regulars<'a>(
             }));
         }
         check_regular(field.name, field.value).map_err(fault)?;
+        if let Some(slot) = SINGLETONS.iter().position(|&name| name == field.name) {
+            if matches!(section, Section::Trailers) && field.name != b"etag" {
+                return Err(fault(HeadWhy::ForbiddenTrailer));
+            }
+            if seen[slot] {
+                return Err(fault(HeadWhy::RepeatedField));
+            }
+            seen[slot] = true;
+        }
         match field.name {
+            b"content-type" | b"content-encoding" | b"trailer" if matches!(section, Section::Trailers) => {
+                return Err(fault(HeadWhy::ForbiddenTrailer));
+            }
             b"te" if matches!(section, Section::Response(_) | Section::Trailers) => {
                 return Err(fault(HeadWhy::ConnectionSpecific));
             }
@@ -513,7 +533,7 @@ fn check_regulars<'a>(
                     return Err(fault(HeadWhy::ContentLength));
                 }
                 let n = parse_length(field.value).ok_or(fault(HeadWhy::ContentLength))?;
-                if length.is_some_and(|before| before != n) {
+                if length.is_some() || (matches!(section, Section::Response(205)) && n != 0) {
                     return Err(fault(HeadWhy::ContentLength));
                 }
                 length = Some(n);

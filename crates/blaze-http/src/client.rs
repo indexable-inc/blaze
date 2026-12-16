@@ -1242,12 +1242,6 @@ impl<'a> Client<'a> {
         fn text(value: &[u8]) -> Option<&str> {
             value.iter().all(|&b| (32..127).contains(&b) || b == b'\t').then(|| core::str::from_utf8(value).unwrap_or_default())
         }
-        // Location is a singleton. Never choose between conflicting redirect targets.
-        let (location, repeated_location) = {
-            let mut fields = answer.headers().filter(|(name, _)| name.eq_ignore_ascii_case(b"location"));
-            let first = fields.next().and_then(|(_, value)| text(value));
-            (first.map(|it| String::from_str_in(it, alloc)), fields.next().is_some())
-        };
         let gzip = {
             let mut fields = answer.headers().filter(|(name, _)| name.eq_ignore_ascii_case(b"content-encoding"));
             fields.next().is_some_and(|(_, value)| value.eq_ignore_ascii_case(b"gzip")) && fields.next().is_none()
@@ -1266,11 +1260,9 @@ impl<'a> Client<'a> {
         // The connection is the request's until this says otherwise, so a failure closes it.
         let Some(it) = self.conns.get_mut(&conn) else { return };
         it.work = Work::Body { request, answer };
-        let follow = blaze_h1::is_redirect(status) || (status == 300 && (location.is_some() || repeated_location));
-        if follow && repeated_location {
-            let error = blaze_h1::Error { at: 0, why: blaze_h1::Why::Location };
-            return self.conn_failed(conn, Step::Head, IoWhy::Answer(error));
-        }
+        // blaze-h1 rejects repeated Location before publishing the head.
+        let location = headers.iter().find(|(name, _)| name.as_str() == "location").map(|(_, value)| value.as_str());
+        let follow = blaze_h1::is_redirect(status) || (status == 300 && location.is_some());
         let now = self.now;
         let timeout = self.config.timeout;
         let redirects = self.config.redirects;
@@ -1279,7 +1271,7 @@ impl<'a> Client<'a> {
             let Some(location) = location else {
                 return self.fail(request, Kind::RedirectsNowhere { status });
             };
-            let next = match redirect_to(&exchange.url, &location, exchange.request.https_only, alloc) {
+            let next = match redirect_to(&exchange.url, location, exchange.request.https_only, alloc) {
                 Ok(next) => next,
                 Err(kind) => return self.fail(request, kind),
             };
@@ -1323,7 +1315,7 @@ impl<'a> Client<'a> {
         if let Some(length) = length.filter(|it| *it > most) {
             return self.fail(request, Kind::TooBig { most, said: Some(length), decoded: false });
         }
-        if gzip && exchange.request.gzip && exchange.request.method != Method::Head && !matches!(status, 204 | 304) {
+        if gzip && exchange.request.gzip && exchange.request.method != Method::Head && !matches!(status, 204 | 205 | 304) {
             exchange.gzip = Some(Gunzip::new(most, alloc));
         }
         exchange.answered = true;
