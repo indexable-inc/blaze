@@ -317,13 +317,16 @@ fn sniff_magic(head: &[u8], base: &str) -> Option<SniffResult> {
             });
         }
         // GIF87a / GIF89a + width/height!
-        [b'G', b'I', b'F', b'8'] if head.len() >= 10 => {
-            let w = u16::from_le_bytes([head[6], head[7]]) as u32;
-            let h = u16::from_le_bytes([head[8], head[9]]) as u32;
+        [b'G', b'I', b'F', b'8'] if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") => {
+            let dims = head.get(6..10).map(|screen| {
+                let w = u16::from_le_bytes([screen[0], screen[1]]) as u32;
+                let h = u16::from_le_bytes([screen[2], screen[3]]) as u32;
+                (w, h)
+            });
             return Some(SniffResult {
                 category: FileCategory::Image,
                 label: "GIF",
-                dims: Some((w, h)),
+                dims,
                 is_binary: true,
             });
         }

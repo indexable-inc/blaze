@@ -130,8 +130,8 @@ pub enum SourceError<'a> {
     NotFetched { package: Text<'a>, version: Text<'a>, source: Text<'a>, key: [u8; 32] },
     /// The lock gives no source blaze can fetch and verify (blaze-fetch's `Skip`).
     NotFetchable { package: Text<'a>, version: Text<'a>, why: Text<'a> },
-    /// The lock cannot be made into a fetch plan (a name, version, checksum or commit that is
-    /// not one).
+    /// The lock cannot be made into a fetch plan, including a Git object format the
+    /// pack store cannot represent.
     Plan { why: Text<'a> },
     /// The record found is refused by the reader.
     Refused { package: Text<'a>, version: Text<'a>, why: PackRefused },
@@ -181,7 +181,16 @@ impl fmt::Display for SourceError<'_> {
 impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
     /// The sources of `lock`'s packages in `records`, each record opened with `open`.
     pub fn new(lock: &'l Lock<'a>, records: R, open: Open<'b>, alloc: Alloc<'a>) -> Result<StoreSources<'l, 'b, 'a, R>, SourceError<'a>> {
-        let plan = plan::plan(lock, alloc).map_err(|why| SourceError::Plan { why: shown(&why, alloc) })?;
+        let plan = plan::plan(lock, alloc).map_err(|why| {
+            // Lock resolution supports both widths. The pack store's Oid is still
+            // 20 bytes: never alias a SHA-256 checkout to its SHA-1-sized prefix.
+            if let plan::PlanRefused::Commit { line, name } = why {
+                return SourceError::Plan {
+                    why: blaze_own::format_in!(alloc, "Cargo.lock line {line}, package {name}: the pack store requires a SHA-1 Git commit and cannot fetch SHA-256 repositories"),
+                };
+            }
+            SourceError::Plan { why: shown(&why, alloc) }
+        })?;
         let mut place = scratch_capacity(lock.packages.len(), alloc);
         place.resize(lock.packages.len(), Where::Path);
         let mut git: Scratch<'a, (Oid, u32)> = scratch(alloc);
@@ -199,8 +208,12 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
                 // Only planned repositories may share a commit's record. An HTTP
                 // skip can carry the very same OID as a planned HTTPS package.
                 if plan::repo_url(url.as_str()) {
-                    let oid = Oid::parse_hex(commit.as_bytes()).expect("plan validated git commit");
-                    let i = git.as_slice().binary_search_by_key(&oid, |pair| pair.0).expect("plan indexed git commit");
+                    let oid = Oid::parse_hex(commit.as_bytes()).ok_or_else(|| SourceError::Plan {
+                        why: blaze_own::format_in!(alloc, "{}: pack store cannot represent Git commit {commit}", p.name),
+                    })?;
+                    let i = git.as_slice().binary_search_by_key(&oid, |pair| pair.0).map_err(|_| SourceError::Plan {
+                        why: blaze_own::format_in!(alloc, "{}: fetch plan omitted Git commit {commit}", p.name),
+                    })?;
                     place[id] = Where::Unit(git[i].1);
                 }
             }
@@ -367,7 +380,9 @@ fn locate_inner<'l, 'b, 'a, R: Records<'b>>(
             }
         }
         Some(plan::Unit::Git { commit, .. }) => {
-            let at = commits.binary_search_by_key(commit, |c| c.commit).expect("git unit indexed when planning sources");
+            let at = commits.binary_search_by_key(commit, |c| c.commit).map_err(|_| SourceError::Plan {
+                why: blaze_own::format_in!(alloc, "{name}: source index omitted Git commit {commit}"),
+            })?;
             let (package, dir) = git_package(&mut commits[at], &view, name, &version, alloc)?;
             if let Some(slot) = dirs.get_mut(id.index()) {
                 *slot = Some(own(dir.as_str(), alloc));
@@ -571,6 +586,23 @@ fn shown<'a, T: blaze_text::Show + Clone>(value: &T, alloc: Alloc<'a>) -> Text<'
     let mut v = String::new_in(alloc);
     let _ = core::fmt::Write::write_fmt(&mut v, format_args!("{}", blaze_text::Shown(value.clone())));
     v
+}
+
+#[test]
+fn sha256_lock_is_resolvable_but_not_a_sha1_pack_key() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let lock = Lock::read(br#"
+[[package]]
+name = "sha1"
+version = "1.0.0"
+source = "git+https://host/repo#0123456789abcdef0123456789abcdef01234567"
+[[package]]
+name = "sha256"
+version = "1.0.0"
+source = "git+https://host/repo#0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+"#, alloc).expect("both Git object formats are valid lock sources");
+    let sources = StoreSources::new(&lock, ExternalRecords, PackView::open_source, alloc);
+    assert!(matches!(sources, Err(SourceError::Plan { why }) if why.contains("SHA-256") && why.contains("sha256")));
 }
 
 #[test]

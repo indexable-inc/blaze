@@ -9,8 +9,8 @@
 //! | a path inside the workspace    | the workspace itself: what is being built     |
 //! | a path outside the workspace   | nothing: refused unless `allow-unpinned-paths` |
 //!
-//! A git commit id alone is no pin: SHA-1 collides, and a repository that is moved or
-//! rewritten can serve another tree under an id. So a git package is accepted only with its
+//! A git commit id alone does not verify the bytes of the checkout. For both SHA-1 and
+//! SHA-256 repositories, a git package is accepted only with its
 //! tree's digest recorded ([`require_git`], which the build's load calls before it asks for
 //! the checkout), and the tree that was fetched must be that digest ([`verify_git`], which
 //! the git fetcher calls before the checkout is used). [`check`] is the same rule over a
@@ -83,7 +83,7 @@ impl fmt::Display for PinRefused {
             PinRefused::Missing { package, url, commit } => write!(
                 f,
                 "`{package}` comes from git `{url}` at {commit}, which `blaze.lock` does not pin: a commit id \
-                 (SHA-1) is no pin (rule `{rule}`); run `{PIN_COMMAND}` to record its tree's BLAKE3, and review \
+                 alone is no pin (rule `{rule}`); run `{PIN_COMMAND}` to record its tree's BLAKE3, and review \
                  the diff of `blaze.lock`"
             ),
             PinRefused::Mismatch { package, url, commit, recorded, found } => write!(
@@ -116,25 +116,35 @@ impl fmt::Display for PinRefused {
     }
 }
 
+// Public package and pin fields can also be supplied without going through either lock reader.
+fn validate_git(package: &str, url: &str, commit: &str) -> Result<(), PinRefused> {
+    if !is_commit(commit) {
+        return Err(PinRefused::NoCommit { package: package.to_owned(), url: url.to_owned(), commit: commit.to_owned() });
+    }
+    if !blaze_manifest::lock::is_git_url(url) {
+        return Err(PinRefused::Tree {
+            package: package.to_owned(),
+            url: url.to_owned(),
+            commit: commit.to_owned(),
+            why: "invalid git repository URL".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// The digest `blaze.lock` pins `url` at `commit` by, or why `package` is refused: the check
 /// the load makes before it asks for a git package's checkout.
 pub fn require_git<'a>(pins: &'a SourcePins, package: &str, url: &str, commit: &str) -> Result<&'a Digest, PinRefused> {
-    let named = || (package.to_owned(), url.to_owned(), commit.to_owned());
-    if !is_commit(commit) {
-        let (package, url, commit) = named();
-        return Err(PinRefused::NoCommit { package, url, commit });
-    }
+    validate_git(package, url, commit)?;
     match pins.git(url, commit) {
         Some(pin) => Ok(&pin.tree),
-        None => {
-            let (package, url, commit) = named();
-            Err(PinRefused::Missing { package, url, commit })
-        }
+        None => Err(PinRefused::Missing { package: package.to_owned(), url: url.to_owned(), commit: commit.to_owned() }),
     }
 }
 
 /// Whether the tree fetched, `found` (in the recorded digest's algorithm), is the one pinned.
 pub fn verify_git(recorded: &Digest, found: &Digest, package: &str, url: &str, commit: &str) -> Result<(), PinRefused> {
+    validate_git(package, url, commit)?;
     if crate::ct_eq_digest(recorded, found) {
         return Ok(());
     }

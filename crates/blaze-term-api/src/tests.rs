@@ -407,6 +407,20 @@ fn json_rpc_all_ops_and_error_paths() {
             Some("logo")
         );
 
+        // A name and a codepoint must identify the same symbol in both wire formats.
+        let (resp, mutated) = reg.apply_json(
+            br#"{"op":"symbol.get","name":"logo","codepoint":"U+E200"}"#,
+            TEST_META,
+            alloc,
+        );
+        assert!(!mutated);
+        assert_eq!(parse_response(resp).get("ok").unwrap().as_bool(), Some(true));
+        let conflict = reg.apply_osc_7770(b"op=symbol.get;name=logo;cp=U+E201", TEST_META, alloc);
+        assert!(!conflict.mutated);
+        let error = parse_json(conflict.response_json.as_str(), alloc);
+        assert_eq!(error.get("code").unwrap().as_str(), Some("invalid_field"));
+        conflict.drop_with(alloc);
+
         // symbol.list (sorted by name)
         let (resp, mutated) = reg.apply_json(br#"{"op":"symbol.list"}"#, TEST_META, alloc);
         assert!(!mutated);

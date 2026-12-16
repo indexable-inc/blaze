@@ -105,7 +105,7 @@ pub enum SynthError {
     /// Hardware profile had no backing main memory level (`Hbm` or `UnifiedDram`).
     MissingMainMemory,
     /// Hardware profile had invalid zero execution parameters (`warp_lanes`, `max_threads_per_group`,
-    /// register limit, bandwidth, bank count, word size or matrix-unit tile dimensions).
+    /// register limit, bandwidth, L2 capacity, bank count, word size or matrix-unit tile dimensions).
     InvalidProfile,
     /// Every candidate violated at least one hard constraint (SRAM capacity, threads, registers,
     /// or bank conflicts).
@@ -346,8 +346,10 @@ impl<'a> SynthContext<'a> {
         }
         let sram = profile.fast_sram().ok_or(SynthError::MissingFastSram)?;
         let main_mem = profile.main_mem().ok_or(SynthError::MissingMainMemory)?;
+        let l2 = profile.l2_cache();
         if sram.bandwidth_gb_s == 0 || main_mem.bandwidth_gb_s == 0
             || sram.bank_count == 0 || sram.word_bytes == 0
+            || l2.is_some_and(|cache| cache.bandwidth_gb_s == 0 || cache.capacity_bytes == 0)
         {
             return Err(SynthError::InvalidProfile);
         }
@@ -395,7 +397,7 @@ impl<'a> SynthContext<'a> {
             profile,
             sram,
             main_mem,
-            l2: profile.l2_cache(),
+            l2,
             neural_accel,
             align_m,
             align_n,
@@ -445,11 +447,11 @@ fn compute_l2_swizzle_group_m(
     l2: Option<&MemLevel>,
 ) -> u32 {
     let exceeds_l2 = match l2 {
-        Some(cache) if cache.capacity_bytes > 0 => {
+        Some(cache) => {
             unique_ab_bytes > u128::from(cache.capacity_bytes)
                 || unique_ab_bytes > L2_SWIZZLE_MIN_BYTES
         }
-        Some(_) | None => unique_ab_bytes > L2_SWIZZLE_MIN_BYTES,
+        None => unique_ab_bytes > L2_SWIZZLE_MIN_BYTES,
     };
     if !exceeds_l2 || grid_n < 4 {
         return 0;
@@ -764,10 +766,10 @@ fn evaluate_candidate(
 
     let l2_swizzle_group_m = compute_l2_swizzle_group_m(grid_m, grid_n, unique_ab_bytes, ctx.l2);
     let base_l2_hit_pct: u128 = match ctx.l2 {
-        Some(l2) if l2.capacity_bytes > 0 => {
+        Some(l2) => {
             (u128::from(l2.capacity_bytes) * 100 / unique_ab_bytes.max(1)).min(85)
         }
-        Some(_) | None => 0,
+        None => 0,
     };
     let swizzle_l2_hit_pct: u128 = match ctx.l2 {
         Some(_) if l2_swizzle_group_m >= 8 => 82,
@@ -794,8 +796,8 @@ fn evaluate_candidate(
 
     let main_mem_ns = main_mem_bytes.div_ceil(u128::from(ctx.main_mem.bandwidth_gb_s));
     let l2_ns = match ctx.l2 {
-        Some(l2) if l2.bandwidth_gb_s > 0 => l2_bytes.div_ceil(u128::from(l2.bandwidth_gb_s)),
-        Some(_) | None => 0,
+        Some(l2) => l2_bytes.div_ceil(u128::from(l2.bandwidth_gb_s)),
+        None => 0,
     };
     let sram_ns = sram_bytes.div_ceil(u128::from(ctx.sram.bandwidth_gb_s));
     let mem_ns = ((main_mem_ns + l2_ns / 2 + sram_ns / 4) * vec_penalty_pct) / 100;

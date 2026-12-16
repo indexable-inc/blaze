@@ -473,6 +473,93 @@ fn source_key(source: &str) -> (&str, &str) {
     (source, source)
 }
 
+/// A full SHA-1 or SHA-256 object name in either ASCII case, as accepted by `rev`.
+pub fn is_git_oid(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A canonical SHA-1 or SHA-256 object name in a lock fragment or a tree pin.
+pub fn is_git_commit(commit: &str) -> bool {
+    is_git_oid(commit) && !commit.bytes().any(|b| b.is_ascii_uppercase())
+}
+
+/// A requested revision can also be a short hash or a case-sensitive symbolic name.
+pub(crate) fn git_rev<'a>(mut rev: Text<'a>) -> Text<'a> {
+    if is_git_oid(rev.as_str()) {
+        rev.as_mut_str().make_ascii_lowercase();
+    }
+    rev
+}
+
+/// A repository URL before Cargo adds its selector and locked commit. Transport
+/// policy (for example, fetching only HTTPS repositories) belongs to the fetcher.
+pub fn is_git_url(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once(":/") else { return false };
+    if !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        || rest.contains(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '\\' | '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`'))
+    {
+        return false;
+    }
+    for escape in rest.split('%').skip(1) {
+        if escape.len() < 2 || !escape.as_bytes()[..2].iter().all(u8::is_ascii_hexdigit) {
+            return false;
+        }
+    }
+    let file = scheme.eq_ignore_ascii_case("file");
+    let Some(rest) = rest.strip_prefix('/') else {
+        return file && !rest.is_empty();
+    };
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if file {
+        if path.trim_start_matches('/').is_empty() {
+            return false;
+        }
+        if authority.is_empty() {
+            return true;
+        }
+    }
+    let server = match authority.split_once('@') {
+        Some((user, host)) if !user.is_empty() && !host.contains('@') && !user.contains(['[', ']']) => host,
+        Some(_) => return false,
+        None => authority,
+    };
+    let tail = if let Some(ip) = server.strip_prefix('[') {
+        let Some((ip, tail)) = ip.split_once(']') else { return false };
+        if ip.parse::<core::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        tail
+    } else {
+        let host = server.split(':').next().unwrap_or("");
+        if host.is_empty() || host.starts_with('.') || host.contains("..") || host.contains(['[', ']', '%']) {
+            return false;
+        }
+        &server[host.len()..]
+    };
+    match tail.strip_prefix(':') {
+        None => tail.is_empty(),
+        Some(port) => port.bytes().all(|b| b.is_ascii_digit()) && matches!(port.parse::<u16>(), Ok(1..=u16::MAX)),
+    }
+}
+
+/// Use the same repository spelling for a dependency and its lock entry.
+pub fn git_url<'a>(url: &str, alloc: Alloc<'a>) -> Option<Text<'a>> {
+    if !is_git_url(url) {
+        return None;
+    }
+    let (scheme, path) = url.split_once(":/")?;
+    if !scheme.eq_ignore_ascii_case("file") || (path.starts_with('/') && !path.starts_with("//")) {
+        return Some(String::from_str_in(url, alloc));
+    }
+    // Only local file URLs may omit the empty authority.
+    let path = path.strip_prefix("//").unwrap_or(path);
+    let mut canonical = String::with_capacity_in("file:///".len() + path.len(), alloc);
+    canonical.push_str("file:///");
+    canonical.push_str(path);
+    Some(canonical)
+}
+
 /// `source` as written read, `Path` for none; `None` when it is no source cargo writes.
 fn source_of<'a>(source: &str, format: LockFormat, alloc: Alloc<'a>) -> Option<LockSource<'a>> {
     if source.is_empty() {
@@ -492,14 +579,17 @@ fn source_of<'a>(source: &str, format: LockFormat, alloc: Alloc<'a>) -> Option<L
     }
     let rest = source.strip_prefix("git+")?;
     let (rest, commit) = rest.split_once('#')?;
-    let (url, query) = rest.split_once('?').unwrap_or((rest, ""));
-    if url.is_empty() || commit.is_empty() || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let (url, query) = match rest.split_once('?') {
+        Some((url, query)) => (url, Some(query)),
+        None => (rest, None),
+    };
+    if !is_git_commit(commit) {
         return None;
     }
-    let mut reference = GitReference::DefaultBranch;
-    for pair in query.split('&').filter(|it| !it.is_empty()) {
+    let url = git_url(url, alloc)?;
+    let reference = if let Some(pair) = query {
         let (key, value) = pair.split_once('=')?;
-        if value.is_empty() || !matches!(reference, GitReference::DefaultBranch) {
+        if value.is_empty() || value.contains(['&', '?']) || value.contains(char::is_whitespace) {
             return None;
         }
         let value = if format.0 == Some(4) {
@@ -525,20 +615,76 @@ fn source_of<'a>(source: &str, format: LockFormat, alloc: Alloc<'a>) -> Option<L
         } else {
             String::from_str_in(value, alloc)
         };
-        reference = match key {
+        if value.as_str().contains(char::is_control) {
+            return None;
+        }
+        match key {
             "branch" => GitReference::Branch(value),
             "tag" => GitReference::Tag(value),
-            "rev" => GitReference::Rev(value),
+            "rev" => GitReference::Rev(git_rev(value)),
             _ => return None,
-        };
-    }
-    Some(LockSource::Git { url: String::from_str_in(url, alloc), reference, commit: String::from_str_in(commit, alloc) })
+        }
+    } else {
+        GitReference::DefaultBranch
+    };
+    Some(LockSource::Git { url, reference, commit: String::from_str_in(commit, alloc) })
 }
 
 #[cfg(test)]
 mod tests {
 
     use super::{Checksum, GitReference, Lock, LockFormat, LockRefused, LockSource, MOST_LOCK_BYTES};
+
+    const OID: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn read_git(source: &str) -> Result<Lock<'static>, LockRefused<'static>> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let text = std::format!("version = 4\n[[package]]\nname = 'lib'\nversion = '1.0.0'\nsource = 'git+{source}'");
+        Lock::read(text.as_bytes(), alloc)
+    }
+
+    #[test]
+    fn git_fragments_are_whole_canonical_ids_but_revisions_are_selectors() {
+        for n in [40, 64] {
+            let oid = "af".repeat(n / 2);
+            let upper = oid.to_ascii_uppercase();
+            let lock = read_git(&std::format!("https://host/repo?rev={upper}#{oid}")).unwrap();
+            assert!(matches!(&lock.packages[0].source, LockSource::Git { reference: GitReference::Rev(rev), commit, .. }
+                if rev.as_str() == oid.as_str() && commit.as_str() == oid.as_str()));
+            for bad in [upper, std::format!("{}g", &oid[1..]), std::format!("{}é", &oid[2..])] {
+                assert!(read_git(&std::format!("https://host/repo#{bad}")).is_err());
+            }
+        }
+        for n in [0, 7, 39, 41, 63, 65] {
+            assert!(read_git(&std::format!("https://host/repo#{}", "a".repeat(n))).is_err());
+        }
+        assert!(read_git("https://host/repo").is_err());
+    }
+
+    #[test]
+    fn git_urls_check_hosts_and_preserve_the_original_lock_source() {
+        for bad in [
+            "", "repo", "://host", "https://", "https:///repo", "https://host:bad/repo", "https://ho st/repo",
+            "https://host/%x", "https://host/repo#extra", "https://host/repo?", "https://host/repo?rev=",
+            "https://host/repo?branch=main&", "https://host/repo?tag=x&rev=y", "https://host/repo?tag=%00",
+            "file:", "file:/", "file://", "file:///", "file:////", "file://host", "file://host/", "file://host//",
+            "file:/tmp/ repo", "file:/tmp/%x", "https:/repo", "https://ho%2Fst/repo", "ssh://git@ho%00st/repo",
+            "file://ho%20st/repo", "https://ho%73t/repo",
+            "https://%2F/repo", "https://%00/repo", "https://%20/repo", "https://[u]@host/repo",
+        ] {
+            assert!(read_git(&std::format!("{bad}#{OID}")).is_err(), "{bad}");
+        }
+        for url in ["file:///repo", "file://host/repo", "ssh://git@host:22/repo", "https://[::1]/repo", "ssh://a%40b@host/a%20b"] {
+            assert!(read_git(&std::format!("{url}#{OID}")).is_ok());
+        }
+        for spelling in ["file:/tmp/repo", "file:///tmp/repo", "FILE:/tmp/repo", "File:///tmp/repo"] {
+            let source = std::format!("{spelling}?branch=main#{OID}");
+            let lock = read_git(&source).unwrap();
+            let package = &lock.packages[0];
+            assert_eq!(package.source_text.as_str(), std::format!("git+{source}"));
+            assert!(matches!(&package.source, LockSource::Git { url, .. } if url.as_str() == "file:///tmp/repo"));
+        }
+    }
 
     #[test]
     fn crates_io_index_identity_ignores_trailing_slashes_only() {
@@ -560,14 +706,14 @@ mod tests {
         let raw = "topic%2Fone%2Btwo%26three+%C3%A9";
         for (format, expected) in [(3, raw), (4, "topic/one+two&three é")] {
             let base = std::format!("git+https://host/repo?branch={raw}");
-            let text = std::format!("version = {format}\n[[package]]\nname = 'lib'\nversion = '1.0.0'\nsource = '{base}#abc'");
+            let text = std::format!("version = {format}\n[[package]]\nname = 'lib'\nversion = '1.0.0'\nsource = '{base}#{OID}'");
             let lock = Lock::read(text.as_bytes(), alloc).unwrap();
             let id = lock.entry(&std::format!("lib 1.0.0 ({base})")).unwrap();
             assert!(matches!(&lock.package(id).source, LockSource::Git { reference: GitReference::Branch(branch), .. }
                 if branch.as_str() == expected));
         }
         for invalid in ["%", "%fg", "%ff"] {
-            let source = std::format!("git+https://host/repo?tag={invalid}#abc");
+            let source = std::format!("git+https://host/repo?tag={invalid}#{OID}");
             assert!(super::source_of(&source, LockFormat(Some(4)), alloc).is_none());
         }
     }
@@ -605,7 +751,7 @@ source = "sparse+https://my.registry.example/index/"
 [[package]]
 name = "tool"
 version = "0.3.0"
-source = "git+https://github.com/o/tool?rev=abc123#abc123def456"
+source = "git+https://github.com/o/tool?rev=abc123#abc123def456abc123def456abc123def456abcd"
 "#;
 
     #[test]
@@ -625,7 +771,7 @@ source = "git+https://github.com/o/tool?rev=abc123#abc123def456"
         assert_eq!(lock.packages[3].checksum, Checksum::Absent);
         match &lock.packages[4].source {
             LockSource::Git { url, reference: GitReference::Rev(rev), commit } => {
-                assert_eq!((url.as_str(), rev.as_str(), commit.as_str()), ("https://github.com/o/tool", "abc123", "abc123def456"));
+                assert_eq!((url.as_str(), rev.as_str(), commit.as_str()), ("https://github.com/o/tool", "abc123", "abc123def456abc123def456abc123def456abcd"));
             }
             other => panic!("{other:?}"),
         }
@@ -645,7 +791,7 @@ source = "git+https://github.com/o/tool?rev=abc123#abc123def456"
         text.push_str("]\n");
         for i in (0..N).rev() {
             writeln!(text, "[[package]]\nname = 'lib'\nversion = '1.0.{i}'").unwrap();
-            writeln!(text, "[[package]]\nname = 'lib'\nversion = '2.0.0'\nsource = 'git+https://git/{i}#fe'").unwrap();
+            writeln!(text, "[[package]]\nname = 'lib'\nversion = '2.0.0'\nsource = 'git+https://git/{i}#{OID}'").unwrap();
         }
         let lock = Lock::read(text.as_bytes(), blaze_own::testing::heap().alloc()).unwrap();
         assert!(lock.named("lib").map(|id| id.index()).eq(1..=2 * N));
@@ -657,7 +803,7 @@ source = "git+https://github.com/o/tool?rev=abc123#abc123def456"
         for i in 0..N {
             let at = 2 * (N - i);
             assert_eq!(lock.entry(&std::format!("lib 1.0.{i}")).map(|id| id.index()), Some(at - 1));
-            assert_eq!(lock.entry(&std::format!("lib 2.0.0 (git+https://git/{i}#fe)")).map(|id| id.index()), Some(at));
+            assert_eq!(lock.entry(&std::format!("lib 2.0.0 (git+https://git/{i}#{OID})")).map(|id| id.index()), Some(at));
         }
     }
 
@@ -666,15 +812,15 @@ source = "git+https://github.com/o/tool?rev=abc123#abc123def456"
         use core::fmt::Write;
 
         let mut text = std::string::String::new();
-        for source in ["git+https://host/repo#b", "registry+https://host/index#c", "git+https://host/repo#a"] {
+        for source in ["git+https://host/repo#bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "registry+https://host/index#c", "git+https://host/repo#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
             writeln!(text, "[[package]]\nname = 'lib'\nversion = '1.0.0-rc+01'\nsource = '{source}'").unwrap();
         }
         let lock = Lock::read(text.as_bytes(), blaze_own::testing::heap().alloc()).unwrap();
         assert!(matches!(lock.select_entry("lib 1.0.0-rc+01 (git+https://host/repo)"), super::EntryMatch::Ambiguous));
-        assert_eq!(lock.entry("lib 1.0.0-rc+01 (git+https://host/repo#a)"), Some(super::LockId(2)));
+        assert_eq!(lock.entry("lib 1.0.0-rc+01 (git+https://host/repo#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)"), Some(super::LockId(2)));
         assert_eq!(lock.entry("lib 1.0.0-rc+01 (registry+https://host/index#c)"), Some(super::LockId(1)));
         assert_eq!(lock.entry("lib 1.0.0-rc+01 (registry+https://host/index)"), None);
-        assert_eq!(lock.entry("lib 1.0.0-rc (git+https://host/repo#a)"), None);
+        assert_eq!(lock.entry("lib 1.0.0-rc (git+https://host/repo#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)"), None);
     }
 
     const LEGACY: [&str; 3] = ["", "version = 1", "version = 2"];

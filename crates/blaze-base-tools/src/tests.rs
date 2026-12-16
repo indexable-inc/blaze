@@ -408,6 +408,21 @@ fn the_reader_refuses_what_is_not_the_schema() {
     assert_eq!(refused(&riscv), Err((PinsWhy::UnknownPlatform, "riscv64gc-unknown-linux-gnu".to_owned())));
     // Another form.
     assert_eq!(refused(&base.replace("\"form\": 1", "\"form\": 2")), Err((PinsWhy::Form, StdString::new())));
+    // A release needs a host and any explicit port must be usable.
+    for url in [
+        "https://", "https:///archive", "https://:443/tools", "https://?archive", "https://bad host/tools",
+        "https://host/a b", "https://[]/a", "https://[not-ip]/a", "https://[::1]extra/a", "https://host]/a",
+        "https://ho%73t/a", "https://.host/a", "https://host..com/a", "https://ho|st/a", "https://host:bogus/a",
+        "https://host:/a", "https://host:0/a", "https://host:+1/a", "https://host:65536/a",
+        "https://bad%zz@host/a", "https://host/%zz",
+    ] {
+        let text = base.replace("https://example.invalid/base-tools", url);
+        assert_eq!(refused(&text), Err((PinsWhy::Shape("an https URL or PENDING"), url.to_owned())));
+    }
+    for url in ["https://[::1]:443/a", "https://example.com:8443/a"] {
+        let text = base.replace("https://example.invalid/base-tools", url);
+        assert_eq!(PinsFile::parse(&text, alloc).unwrap().release, Pinned::Is(url));
+    }
     // A key of no schema, and a missing one.
     assert_eq!(refused(&base.replace("\"archive\"", "\"archives\"")), Err((PinsWhy::UnknownKey, "archives".to_owned())));
     let no_answers = base.replace(", \"answers\": {\"hostname\": \"localhost\", \"uname\": {\"m\": \"arm64\", \"o\": \"Darwin\", \"p\": \"arm\", \"r\": \"20.0.0\", \"s\": \"Darwin\", \"v\": \"Darwin Kernel Version 20.0.0\"}}", "");

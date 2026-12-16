@@ -744,6 +744,29 @@ fn m5_max_neural_accelerator_and_l2_swizzle_synthesis() {
 }
 
 #[test]
+fn synthesis_rejects_free_or_impossible_l2_hits() {
+    let problem = ProblemSpec {
+        m: 4096,
+        n: 4096,
+        k: 4096,
+        elem_bytes: 2,
+        goal: SynthGoal::MaxThroughput,
+    };
+    let mut profile = calibrate_nvidia_h100_like();
+    let cache = *profile.l2_cache().expect("NVIDIA L2");
+    let index = profile.levels.iter().position(|level| *level == Some(cache)).expect("L2 slot");
+    for invalid in [
+        MemLevel { bandwidth_gb_s: 0, ..cache },
+        MemLevel { capacity_bytes: 0, ..cache },
+    ] {
+        profile.levels[index] = Some(invalid);
+        assert_eq!(synthesize_schedule(problem, &profile), Err(SynthError::InvalidProfile));
+    }
+    profile.levels[index] = None;
+    assert!(synthesize_schedule(problem, &profile).is_ok());
+}
+
+#[test]
 fn swizzle_handles_large_offsets_and_vectors() {
     assert_eq!(verify_tile_swizzle(8, 1 << 31, 16, 32, 4, 3, 4), 1);
     assert_eq!(verify_tile_swizzle(8, 1 << 31, 1 << 31, 32, 4, 0, 0), u16::MAX);

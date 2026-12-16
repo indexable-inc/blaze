@@ -224,7 +224,7 @@ pub fn build_preview(
 
     // 3. Lockfiles (`uv.lock`, `Cargo.lock`, `blaze.lock`) -> crisp package table!
     if matches!(sniff.label, "Cargo lock" | "uv lock" | "Blaze lock") {
-        if let Some(tbl) = preview_lockfile_packages(sniff.label, text, limits) {
+        if let Some(tbl) = preview_lockfile_packages(sniff.label, text, truncated, limits) {
             return PreviewDoc {
                 sniff,
                 file_size: total_file_size,
@@ -294,6 +294,7 @@ pub fn build_preview(
 fn preview_lockfile_packages(
     label: &str,
     text: &str,
+    truncated: bool,
     limits: PreviewLimits,
 ) -> Option<PreviewTable> using alloc: Alloc<'_> {
     if limits.max_cols == 0 {
@@ -360,7 +361,9 @@ fn preview_lockfile_packages(
             }
         }
     }
-    if in_pkg {
+    // A prefix can end before the source field, even at a line boundary.
+    // Only a following section or the real EOF proves the package is complete.
+    if in_pkg && !truncated {
         flush(&mut cur_name, &mut cur_ver, &mut cur_src, &mut rows);
     }
 
@@ -373,7 +376,8 @@ fn preview_lockfile_packages(
     for name in ["package", "version", "source"].iter().take(limits.max_cols) {
         headers.push(String::from_str(name));
     }
-    let sub = formatted(|out| write!(out, "{total} packages"));
+    let suffix = if truncated { " (partial)" } else { "" };
+    let sub = formatted(|out| write!(out, "{total} packages{suffix}"));
     Some(PreviewTable {
         title: String::from_str(label),
         subtitle: sub,

@@ -110,21 +110,33 @@ impl Drop for RestoreMeasurement {
 static TRACE: OnceLock<bool> = OnceLock::new();
 static PANIC_HOOK: Once = Once::new();
 
+fn install_panic_hook_once(once: &Once, install: impl FnOnce()) {
+    // A destructor can start the first traced measurement during unwind.
+    // Both hook APIs panic on a panicking thread. Leave the Once for a later caller.
+    if !std::thread::panicking() {
+        once.call_once(install);
+    }
+}
+
 /// Chains a panic hook that prints [`panic_report`] after the previous hook's output.
 fn install_panic_hook() {
-    PANIC_HOOK.call_once(|| {
-        own(|| {
-            let previous = std::panic::take_hook();
-            std::panic::set_hook(Box::new(move |info| {
-                // User hooks can run measurements of their own. Recording an allocation
-                // now only clones the measurement site, even under std's backtrace lock.
-                previous(info);
-                if let Some(report) = panic_report() {
-                    own(|| eprintln!("{report}"));
-                }
-            }));
-        });
+    own(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // User hooks can run measurements of their own. Recording an allocation
+            // now only clones the measurement site, even under std's backtrace lock.
+            previous(info);
+            if let Some(report) = panic_report() {
+                own(|| eprintln!("{report}"));
+            }
+        }));
     });
+}
+
+fn write_traces(out: &mut String, traces: &[(usize, Rc<Backtrace>)]) {
+    for (n, (size, trace)) in traces.iter().enumerate() {
+        let _ = write!(out, "\nallocation {} ({size} bytes):\nmeasurement site:\n{trace}", n + 1);
+    }
 }
 
 /// The traces this thread's last measurement kept, if it kept any. `try_`: a panic may come
@@ -140,9 +152,7 @@ fn panic_report() -> Option<String> {
                 "this thread's last allocation measurement made {} traced allocations:",
                 traces.len()
             );
-            for (n, (size, trace)) in traces.iter().enumerate() {
-                let _ = write!(out, "\nallocation {} ({size} bytes):\nmeasurement site:\n{trace}", n + 1);
-            }
+            write_traces(&mut out, &traces);
             Some(out)
         });
         report.ok().flatten()
@@ -245,7 +255,7 @@ fn measure_traced<R>(f: impl FnOnce() -> R) -> (R, Used, usize) {
     }) || forced();
     let was_on = ACTIVE.with(|active| active.get().is_some());
     if tracing {
-        install_panic_hook();
+        install_panic_hook_once(&PANIC_HOOK, install_panic_hook);
     }
     let start = own(|| {
         TRACES.with(|traces| {
@@ -277,9 +287,7 @@ fn traces_since(start: usize) -> String {
                 return "\n(set BLAZE_ALLOC_TRACE=1 for the measurement site of each allocation)".to_owned();
             }
             let mut out = String::new();
-            for (n, (size, trace)) in traces[start..].iter().enumerate() {
-                let _ = write!(out, "\nallocation {} ({size} bytes):\nmeasurement site:\n{trace}", n + 1);
-            }
+            write_traces(&mut out, &traces[start..]);
             out
         })
     })
@@ -419,6 +427,34 @@ mod tests {
         FORCE_TRACE.with(|f| f.set(true));
         let _ = measure(Backtrace::force_capture);
         FORCE_TRACE.with(|f| f.set(false));
+    }
+
+    #[test]
+    fn traced_measurement_can_start_during_unwind() {
+        struct OnDrop<'a>(&'a Cell<u64>, &'a Once);
+
+        impl Drop for OnDrop<'_> {
+            fn drop(&mut self) {
+                install_panic_hook_once(self.1, || {});
+                FORCE_TRACE.with(|flag| flag.set(true));
+                let (_, used) = measure(|| record(13));
+                FORCE_TRACE.with(|flag| flag.set(false));
+                self.0.set(used.bytes);
+            }
+        }
+
+        let bytes = Cell::new(0);
+        // Another test may have initialized PANIC_HOOK already.
+        let once = Once::new();
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = OnDrop(&bytes, &once);
+            panic!("unwind");
+        }));
+        assert!(failed.is_err());
+        assert_eq!(bytes.get(), 13);
+        assert!(!once.is_completed());
+        install_panic_hook_once(&once, || {});
+        assert!(once.is_completed());
     }
 
     #[test]

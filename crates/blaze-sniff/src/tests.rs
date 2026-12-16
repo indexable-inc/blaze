@@ -41,6 +41,22 @@ fn sniffs_magic_headers_images_binaries_and_git_worktree() {
 }
 
 #[test]
+fn gif_magic_requires_the_version_and_dimensions_require_both_fields() {
+    let text = sniff_file("notes.txt", b"GIF8 is just a prefix");
+    assert!(!text.is_binary);
+    assert_eq!(text.dims, None);
+    for header in [b"GIF87a\x40\x01\xf0\x00", b"GIF89a\x40\x01\xf0\x00"] {
+        for len in 6..10 {
+            let partial = sniff_file("image", &header[..len]);
+            assert!(partial.is_binary);
+            assert_eq!(partial.label, "GIF");
+            assert_eq!(partial.dims, None);
+        }
+        assert_eq!(sniff_file("image", header).dims, Some((320, 240)));
+    }
+}
+
+#[test]
 fn sniffs_dotfiles_shebangs_and_directories() {
     assert_eq!(sniff_file(".clippy.toml", b"").label, "Clippy config");
     assert_eq!(sniff_file(".rustfmt.toml", b"").label, "Rustfmt config");

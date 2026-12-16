@@ -3,7 +3,7 @@
 //! reached whatever order the work is taken in (the property tests take it in drawn orders).
 
 use blaze_manifest::layout::{DepKind, ExtraKind};
-use blaze_manifest::lock::{GitReference, Lock, LockId, LockSource};
+use blaze_manifest::lock::{GitReference, Lock, LockId, LockSource, git_url, is_git_oid};
 use blaze_own::cap::{BTreeMap, CompactVec, Vec as CapVec};
 use blaze_own::{Alloc, DropWith, LinearGuard, String, swap_linear};
 
@@ -168,6 +168,41 @@ enum SourceKind {
 fn repository(url: &str) -> &str {
     let base = url.trim_end_matches('/');
     base.strip_suffix(".git").unwrap_or(base)
+}
+
+// Callers can supply package facts directly without going through the manifest
+// reader. Reject malformed repositories before singleton or patch selection, and
+// canonicalize local `file:` spellings and full rev OIDs. The selector value
+// here is already decoded.
+fn prepare_git<'a>(url: &mut Text<'a>, alloc: Alloc<'a>) -> bool {
+    let Some((base, query)) = url.as_str().split_once('?') else {
+        let Some(canonical) = git_url(url.as_str(), alloc) else { return false };
+        *url = canonical;
+        return true;
+    };
+    let Some((kind, value)) = query.split_once('=') else { return false };
+    if !matches!(kind, "branch" | "tag" | "rev") || value.is_empty() || value.contains(char::is_control) {
+        return false;
+    }
+    let Some(canonical_base) = git_url(base, alloc) else { return false };
+    let fold_oid = kind == "rev" && is_git_oid(value);
+    if canonical_base.as_str() == base {
+        if fold_oid {
+            let start = url.len() - value.len();
+            url.as_mut_str()[start..].make_ascii_lowercase();
+        }
+        return true;
+    }
+    let mut rebuilt = String::with_capacity_in(canonical_base.len() + 1 + query.len(), alloc);
+    rebuilt.push_str(canonical_base.as_str());
+    rebuilt.push('?');
+    rebuilt.push_str(query);
+    if fold_oid {
+        let start = rebuilt.len() - value.len();
+        rebuilt.as_mut_str()[start..].make_ascii_lowercase();
+    }
+    *url = rebuilt;
+    true
 }
 
 fn git_key(url: &str) -> (SourceKind, &str, &str, &str) {
@@ -446,8 +481,9 @@ impl<'l, 'a> Resolution<'l, 'a> {
 
     /// A workspace member's facts (its dev-dependencies count; it may be a root).
     pub fn member(&mut self, id: LockId, package: Package<'a>) -> Result<(), UnitError<'a>> {
+        self.package(id, Some(package))?;
         self.members[id.index()] = true;
-        self.package(id, Some(package))
+        Ok(())
     }
 
     /// The answer to [`crate::Need`] `id`: its facts, or `None` when its manifest is not
@@ -460,9 +496,14 @@ impl<'l, 'a> Resolution<'l, 'a> {
         with alloc = self.alloc { self.record_package(id, package) }
     }
 
-    fn record_package(&mut self, id: LockId, package: Package<'a>) -> Result<(), UnitError<'a>> using alloc: Alloc<'_> {
+    fn record_package(&mut self, id: LockId, mut package: Package<'a>) -> Result<(), UnitError<'a>> using alloc: Alloc<'_> {
         let mut holds = LinearGuard::new(CompactVec::with_capacity(package.deps.len()), move |v: CompactVec<(bool, bool)>| v.drop_with(alloc));
-        for dep in package.deps.iter() {
+        for dep in package.deps.iter_mut() {
+            if let DepSource::Git { url } = &mut dep.source {
+                if !prepare_git(url, self.alloc) {
+                    return Err(UnitError::NotLocked { package: package.name.clone(), dep: dep.key.clone() });
+                }
+            }
             let pair = match &dep.platform {
                 None => (true, true),
                 Some(platform) => {
@@ -1514,19 +1555,20 @@ struct Tmp<'s, 'a> {
 #[test]
 fn git_path_sibling_must_share_its_parents_checkout() {
     let alloc = blaze_own::testing::heap().alloc();
+    // The first candidate's entire SHA-1 is a prefix of the parent's SHA-256.
     let lock = Lock::read(br#"
 [[package]]
 name = "app"
 version = "1.0.0"
-source = "git+https://host/repo#bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-[[package]]
-name = "foo"
-version = "1.0.0"
-source = "git+https://host/repo#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+source = "git+https://host/repo#bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 [[package]]
 name = "foo"
 version = "1.0.0"
 source = "git+https://host/repo#bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+[[package]]
+name = "foo"
+version = "1.0.0"
+source = "git+https://host/repo#bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 "#, alloc).expect("lock");
     let ids = [LockId(1), LockId(2)];
     assert!(matches!(select_child(&lock, LockId(0), &ids, &DepSource::Path, alloc), CachedLock::Found(LockId(2))));

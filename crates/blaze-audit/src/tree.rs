@@ -1,7 +1,6 @@
 //! The digest of a source tree: what pins a git checkout (and the advisory database) where a
-//! commit id cannot. A git commit is named by SHA-1, which is broken for collisions (SHAttered,
-//! 2017; chosen-prefix, 2020): two repositories, or one moved, can show two trees under one
-//! commit id. So the tree itself is hashed, by blaze-fetch's one canonical listing.
+//! commit id cannot. Git names commits by SHA-1 or SHA-256. In either case, blaze hashes
+//! the checked-out tree independently using blaze-fetch's canonical listing.
 //!
 //! **What is hashed, exactly.** The listing `blaze tree 2` ([`blaze_fetch::tree`]) of the
 //! tree's files: one line a file, sorted by the path's bytes, each `<kind> <BLAKE3 of its

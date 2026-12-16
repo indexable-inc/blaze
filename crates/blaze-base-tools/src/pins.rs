@@ -325,6 +325,45 @@ pub(crate) fn answer_ok(text: &str) -> bool {
     !text.is_empty() && text.len() <= MOST_NAME && !text.ends_with(' ') && text.bytes().all(|b| (0x20..0x7f).contains(&b))
 }
 
+fn release_ok(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else { return false };
+    if !answer_ok(url) || url.contains([' ', '\\']) {
+        return false;
+    }
+    for escape in rest.split('%').skip(1) {
+        if escape.len() < 2 || !escape.as_bytes()[..2].iter().all(u8::is_ascii_hexdigit) {
+            return false;
+        }
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let server = match authority.split_once('@') {
+        None => authority,
+        Some((user, host)) if !user.is_empty() && !host.contains('@') && !user.contains(['[', ']']) => host,
+        Some(_) => return false,
+    };
+    let tail = if let Some(literal) = server.strip_prefix('[') {
+        let Some((ip, tail)) = literal.split_once(']') else { return false };
+        if ip.parse::<core::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        tail
+    } else {
+        let host = server.split(':').next().unwrap_or("");
+        if host.is_empty()
+            || host.starts_with('.')
+            || host.contains("..")
+            || !host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            return false;
+        }
+        &server[host.len()..]
+    };
+    match tail.strip_prefix(':') {
+        None => tail.is_empty(),
+        Some(port) => port.bytes().all(|b| b.is_ascii_digit()) && matches!(port.parse::<u16>(), Ok(1..=u16::MAX)),
+    }
+}
+
 fn error_at<'t>(text: &'t str, at: usize, found: &'t str, why: PinsWhy) -> PinsError<'t> {
     let (line, column) = blaze_json::line_col(text.as_bytes(), at);
     PinsError { line, column, found, why }
@@ -436,7 +475,7 @@ impl<'t, 'a> Parse<'t, 'a> {
                     let url = self.plain("a URL or PENDING")?;
                     release = match url {
                         PENDING => Pinned::Pending,
-                        url if url.starts_with("https://") && answer_ok(url) => Pinned::Is(url),
+                        url if release_ok(url) => Pinned::Is(url),
                         _ => return Err(self.error(url, PinsWhy::Shape("an https URL or PENDING"))),
                     };
                 }
