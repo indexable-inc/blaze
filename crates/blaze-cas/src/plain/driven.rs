@@ -32,7 +32,7 @@ use crate::{Corrupt, Key};
 
 mod extent_write;
 
-/// The tags the store asks with; the driver's own (a fetched segment's write) follow them.
+/// The store's default tags precede the driver's head, extent and pull requests.
 const STORE_TAGS: u64 = 1 << 50;
 const OWN_TAGS: u64 = STORE_TAGS + TAGS;
 
@@ -1430,7 +1430,16 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         self.map_all_for_maintenance()?;
         let mut adopted = Vec::with_capacity_in(wanted.len(), self.core.alloc().clone());
         let mut ids = Vec::with_capacity_in(wanted.len(), self.core.alloc().clone());
-        for (i, want) in wanted.iter().enumerate() {
+        // Requests run one at a time. The head and extent operations own offsets 0..=4.
+        // A custom PlainConfig can relocate the core's entire tag range over this pair.
+        let first = if self.core.owns(EffectTag(OWN_TAGS + 5)) || self.core.owns(EffectTag(OWN_TAGS + 6)) {
+            5
+        } else {
+            OWN_TAGS + 5
+        };
+        let write_tag = EffectTag(first);
+        let barrier_tag = EffectTag(first + 1);
+        let staged = wanted.iter().try_for_each(|want| {
             let segment = want.digest();
             let statement = source.statement(want)?;
             if statement.namespace != namespace {
@@ -1451,58 +1460,59 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
             }
             let mut seg = Segment::of(&described, want.size());
             seg.temperature = format::temperature(&bytes);
-            let file = FileName::new(&format!("{}/seg-{:016x}", self.core.dir().as_str(), seg.id)).expect("a store's file");
-            let write_tag = EffectTag(OWN_TAGS + i as u64);
-            self.effects.push(Effect::WriteUnsynced { file: file.share(), bytes, tag: write_tag });
-            self.run("writing a fetched segment")?;
+            let temp = self.core.fresh_pull_temp();
+            let write = Effect::WriteUnsynced { file: temp.share(), bytes, tag: write_tag };
+            let barrier = Effect::Barrier { file: temp.share(), tag: barrier_tag };
+            adopted.push((seg, Some(temp)));
             #[cfg(test)]
             let ignore_broken = self.core.plant() == super::core::Plant::PullIgnoresBroken;
             #[cfg(not(test))]
             let ignore_broken = false;
-            let mut wrote = false;
-            for completion in self.own.drain(..) {
-                if completion.tag != write_tag {
-                    continue;
+            for (tag, effect, doing) in [
+                (write_tag, write, "writing a fetched segment"),
+                (barrier_tag, barrier, "ordering a fetched segment"),
+            ] {
+                if self.driver.in_flight() != 0 || self.own.iter().any(|c| c.tag == tag) {
+                    return Err(StoreError::Busy { phase: doing });
                 }
-                match completion.done {
-                    Done::Written => wrote = true,
-                    Done::Failed(error) => {
-                        return Err(StoreError::Io {
-                            doing: "writing a fetched segment",
-                            file: StoreFile::Segment { id: seg.id },
-                            error: error.0,
-                        });
-                    }
-                    Done::Broken { error, .. } => {
-                        if ignore_broken {
-                            wrote = true;
-                        } else {
-                            return Err(StoreError::Io {
-                                doing: "writing a fetched segment",
-                                file: StoreFile::Segment { id: seg.id },
-                                error: error.0,
-                            });
-                        }
-                    }
-                    other => {
-                        return Err(StoreError::Io {
-                            doing: "writing a fetched segment",
-                            file: StoreFile::Segment { id: seg.id },
-                            error: format!("unexpected completion {other:?}"),
-                        });
-                    }
+                self.effects.push(effect);
+                self.run(doing)?;
+                let at = self.own.iter().position(|c| c.tag == tag).ok_or(StoreError::Unfinished { what: doing })?;
+                let done = self.own.swap_remove(at).done;
+                let completed = if tag == write_tag {
+                    matches!(done, Done::Written) || (ignore_broken && matches!(done, Done::Broken { .. }))
+                } else {
+                    matches!(done, Done::Ordered | Done::Synced)
+                };
+                if !completed {
+                    let error = if let Done::Failed(error) | Done::Broken { error, .. } = done {
+                        error.0
+                    } else {
+                        format!("unexpected completion {}", done.kind())
+                    };
+                    return Err(StoreError::Io { doing, file: StoreFile::Segment { id: seg.id }, error });
                 }
-            }
-            if !wrote {
-                return Err(StoreError::Unfinished { what: "writing a fetched segment" });
             }
             ids.push(seg.id);
-            adopted.push(seg);
+            Ok(())
+        });
+        if let Err(why) = staged {
+            // Include the current file even when its write only partially completed.
+            for (_, temp) in adopted {
+                if let Some(file) = temp {
+                    self.effects.push(self.core.remove_staged(file));
+                }
+            }
+            if !self.effects.is_empty() {
+                // Cleanup is best effort. Preserve the original staging error.
+                let _ = self.run("discarding fetched segments");
+            }
+            return Err(why);
         }
         if adopted.is_empty() {
             return Ok(ids);
         }
-        self.core.adopt(adopted, &mut self.effects)?;
+        self.core.adopt_staged(adopted, &mut self.effects)?;
         self.run("naming fetched segments")?;
         Ok(ids)
     }
@@ -1793,6 +1803,108 @@ mod sota10_commit_floor_tests {
     fn fill_payload(n: u32, dst: &mut [u8]) {
         for (i, slot) in dst.iter_mut().enumerate() {
             *slot = n.to_le_bytes()[0].wrapping_mul(31).wrapping_add(i.to_le_bytes()[0]);
+        }
+    }
+
+    struct PullSource {
+        bytes: Vec<u8>,
+        statement: Statement,
+    }
+
+    impl Source for PullSource {
+        fn find(&mut self, _: Namespace, _: &[RecordRef], _: &mut [Option<Located>]) -> Result<(), StoreError> {
+            panic!("a direct pull already knows its segment")
+        }
+
+        fn fetch_into(&mut self, segment: &SegmentRef, range: Range<u64>, out: &mut [u8]) -> Result<(), StoreError> {
+            assert_eq!(segment.digest(), self.statement.segment);
+            assert_eq!(range, 0..segment.size());
+            out.copy_from_slice(&self.bytes);
+            Ok(())
+        }
+
+        fn statement(&mut self, segment: &SegmentRef) -> Result<Statement, StoreError> {
+            assert_eq!(segment.digest(), self.statement.segment);
+            Ok(self.statement)
+        }
+    }
+
+    struct ExpectedStatement(Statement);
+
+    impl Verifier for ExpectedStatement {
+        fn verify(&self, statement: &Statement, segment: &SegmentRef) -> Result<(), Refused> {
+            assert_eq!(statement, &self.0);
+            assert_eq!(statement.segment, segment.digest());
+            assert_eq!(statement.len.get(), segment.size());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn pull_survives_power_cut_and_preserves_a_sealed_local_file() {
+        let key = test_key(23);
+        let mut payload = [0u8; 4096];
+        fill_payload(23, &mut payload);
+        let mut bytes = Vec::new_in(Global);
+        let records = [(RecordRef { key: key.0, tag: TAG }, payload.as_slice())];
+        let desc = format::seal_segment(Namespace::PUBLIC, &records, &mut bytes).expect("seal fixture");
+        let id = format::segment_id(&desc.digest);
+        let len = u64::try_from(bytes.len()).expect("fixture size");
+        let segment = SegmentId(desc.digest);
+        let want = SegmentRef::new(segment, len, desc.index_at, desc.count).expect("reference");
+        let statement = Statement {
+            namespace: Namespace::PUBLIC,
+            segment,
+            len: SegmentLen::new(len).expect("segment length"),
+            records: desc.count,
+            tier: blaze_keyed::kind::Tier::Top,
+            toolchain: ContentId([7; 32]),
+            issued: 1,
+            signer: [3; 32],
+            signature: [5; 64],
+        };
+        let verifier = ExpectedStatement(statement);
+        let mut source = PullSource { bytes, statement };
+        for seed in 1..=16 {
+            let root = test_root();
+            let open = |sim: Sim, boot: u64, durable: bool| {
+                let mut cfg = make_cfg(boot, boot, durable, Liveness::Everything, u64::MAX, &root);
+                cfg.reads.push(Namespace::PUBLIC);
+                Driven::with(sim, Path::new("/sim"), cfg, &root).expect("open pull store")
+            };
+            let durable = seed % 2 == 0 || !cfg!(unix);
+            let mut store = open(Sim::new(seed, Faults::default()), 1, true);
+            let file = store.core().segment_file(id);
+            let sealed = if seed % 4 >= 2 {
+                store.pull(&mut source, &verifier, Namespace::PUBLIC, &[want]).expect("initial pull");
+                assert!(store.seal_foreground().expect("seal fetched segment"));
+                let local = store.core().segment(id).expect("sealed segment").0;
+                assert!(local.sealed);
+                store = open(store.into_driver(), 2, durable);
+                Some((local, store.driver().stamp(&file)))
+            } else {
+                if !durable {
+                    store.set_commit_durability(CommitDurability::Unsynced);
+                }
+                None
+            };
+            let ids = store.pull(&mut source, &verifier, Namespace::PUBLIC, &[want]).expect("pull");
+            assert_eq!(ids.as_slice(), &[id]);
+            let row = store.core().segment(id).expect("adopted").0;
+            assert!(row.local && row.published);
+            if let Some((previous, stamp)) = sealed {
+                assert_eq!(row, previous);
+                assert_eq!(store.driver().stamp(&file), stamp, "pull replaced a sealed file");
+            } else {
+                assert!(!row.sealed);
+            }
+            let mut sim = store.into_driver();
+            sim.crash();
+            assert_eq!(sim.contents(&file), source.bytes, "seed {seed}");
+            let mut reader = open(sim, 3, durable);
+            assert_eq!(reader.core().segment(id).expect("recovered segment").0.sealed, row.sealed);
+            let found = reader.get(&key).expect("read after crash").expect("adopted record");
+            assert_eq!(reader.got(found).bytes, payload.as_slice());
         }
     }
 

@@ -329,7 +329,7 @@ pub struct LentCounts {
     /// Puts and points copied into the arena: each one a copy of its bytes in this process's
     /// heap (rule 51's measure; blaze-cli engine_store.rs `Ledger`).
     pub copied: u64,
-    /// Bytes of the arena's puts alive now: a commit frees every chunk that lent nothing.
+    /// Live arena bytes and pinned copies of uncommitted store records, rounded to blocks.
     pub held_bytes: u64,
     /// Chunks freed by commits.
     pub freed_chunks: u32,
@@ -508,9 +508,11 @@ struct Inner<D: Driver, A: Allocator + Clone> {
     shared_pending: Vec<usize, A>,
     /// The prefix of `order` already sealed in a snapshot.
     sealed: usize,
-    /// Arenas a get lent from, kept to the `Lent`'s end (`lend`'s contract), in the arena's
-    /// shared allocator: a commit drops the current one otherwise.
+    /// Arenas a get lent from, retained across commits until exclusive
+    /// reclamation between requests or until this `Lent` drops.
     kept_arenas: Vec<Arc<Arena, Kept>, A>,
+    /// Copies lent from the store's growable batches. Only the outer vector grows.
+    kept_held: Vec<Vec<Block, A>, A>,
 }
 
 impl PutAt {
@@ -543,7 +545,7 @@ pub struct Lent<D: Driver, A: Allocator + Clone> {
 /// the [`Driven`] inside a [`Lent`], or in one of that `Lent`'s arena chunks. The store never
 /// unmaps a segment while it is open; a retired file may be unlinked and its mapping stands.
 /// A chunk is never moved (made at its capacity, pushed only within it), and a chunk any lend
-/// was made from is never freed before the `Lent`: [`Lent::get`], the one place arena bytes
+/// was made from survives the commit. [`Lent::get`], the one place arena bytes
 /// are lent beyond a call, marks the chunk (`Inner::lent`) before it lends, and a commit frees
 /// only an unmarked chunk (whose bytes no reference outlives: every other read of a chunk, a
 /// put's compare, a commit's layout, a pointer's decode, ends inside its call), and takes every
@@ -551,9 +553,11 @@ pub struct Lent<D: Driver, A: Allocator + Clone> {
 /// that `Lent`'s current shared arena (arena.rs: `AppendVec`s, whose reservations never move
 /// and whose published slots are never written again): a get that lends from it marks it
 /// (`Inner::shared_lent`) and the commit that drops it moves it into `Inner::kept_arenas`
-/// instead, to the `Lent`'s end. The caller borrows that `Lent` for `'l`,
-/// so it lives, with nothing lent of it dropped, for `'l`; no `&mut` to those bytes is ever made
-/// (a mapping is read-only, a block is written once, before its first lend).
+/// instead. Finally, a store batch may move or be freed on commit, so its bytes are lent
+/// only from immutable copies in `Inner::kept_held`. The caller borrows the `Lent` for
+/// `'l`, preventing both drop and [`Lent::reclaim_between_requests`] (which needs
+/// `&mut self`) throughout the lend. Mappings are read-only and each block is written
+/// once, before its first lend.
 unsafe fn lend<'l>(ptr: *const u8, len: usize) -> &'l [u8] {
     // SAFETY: the function's contract, above.
     unsafe { core::slice::from_raw_parts(ptr, len) }
@@ -598,6 +602,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             shared_pending: Vec::new_in(alloc.clone()),
             sealed: 0,
             kept_arenas: Vec::new_in(alloc.clone()),
+            kept_held: Vec::new_in(alloc.clone()),
         };
         Lent { inner: RefCell::new(inner), alloc, plant, visibility, arena_caps: ArenaCaps::DEFAULT }
     }
@@ -667,9 +672,12 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         if got.tag == ReservedTag::Pointer.tag() {
             return Err(LentError::PointerTag { key: *key });
         }
+        if inner.store.core().placed(found).is_none() {
+            return Ok(CommittedLend::InArena);
+        }
         let (ptr, len, tag, namespace) = (got.bytes.as_ptr(), got.bytes.len(), got.tag, got.namespace);
         inner.counts.from_segments += 1;
-        // SAFETY: `got` comes from a proved segment mapping held by `inner.store`, which stays
+        // SAFETY: `placed(found)` proved this is a segment mapping held by `inner.store`, which stays
         // mapped for the life of this `Lent` (`lend`'s contract).
         Ok(CommittedLend::Found(Lend { tag, namespace, bytes: unsafe { lend(ptr, len) }, own: false, shared: false }))
     }
@@ -785,12 +793,35 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             // Found in the largest-first order, which may be an older value of it.
             return Err(LentError::PointerTag { key: *key });
         }
-        let (ptr, len, tag, namespace) = (got.bytes.as_ptr(), got.bytes.len(), got.tag, got.namespace);
+        let (len, tag, namespace) = (got.bytes.len(), got.tag, got.namespace);
+        if inner.store.core().placed(found).is_none() {
+            let bytes: &[u8] = if len == 0 {
+                &[]
+            } else {
+                let need = len.div_ceil(16);
+                let mut copy: Vec<Block, A> = Vec::new_in(self.alloc.clone());
+                copy.try_reserve_exact(need).map_err(|_| LentError::Arena { bytes: len })?;
+                inner.kept_held.try_reserve(1).map_err(|_| LentError::Arena { bytes: len })?;
+                for part in got.bytes.chunks(16) {
+                    let mut block = Block([0; 16]);
+                    block.0[..part.len()].copy_from_slice(part);
+                    copy.push(block);
+                }
+                let slot = inner.kept_held.len();
+                inner.kept_held.push(copy);
+                inner.counts.held_bytes += need.widen_to::<u64>() * 16;
+                let ptr = inner.kept_held[slot].as_ptr().cast::<u8>();
+                // SAFETY: these initialized blocks never change or move. Growing kept_held
+                // moves only vector headers, and commits leave every buffer alive for &self.
+                unsafe { lend(ptr, len) }
+            };
+            inner.counts.from_puts += 1;
+            return Ok(Some(Lend { tag, namespace, bytes, own: true, shared: false }));
+        }
+        let ptr = got.bytes.as_ptr();
         inner.counts.from_segments += 1;
-        // SAFETY: the store answers from a proved segment's mapping held by the `Driven` inside
-        // this `Lent`, or from a record held uncommitted by it (only roots are put into the
-        // `Driven` itself, and they are never read through a `Lent`); the lend is for `&self`
-        // (`lend`'s contract).
+        // SAFETY: `placed(found)` proved the bytes are in a segment mapping that
+        // `inner.store` retains for the life of this `Lent`.
         Ok(Some(Lend { tag, namespace, bytes: unsafe { lend(ptr, len) }, own: false, shared: false }))
     }
 
@@ -1751,6 +1782,15 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         if inner.kept_arenas.capacity() > 16 && inner.kept_arenas.len() <= 16 {
             inner.kept_arenas.shrink_to_fit();
         }
+        for buffer in inner.kept_held.drain(..) {
+            let bytes = buffer.len().widen_to::<u64>().saturating_mul(16);
+            inner.counts.held_bytes = inner.counts.held_bytes.saturating_sub(bytes);
+            inner.counts.freed_chunks = inner.counts.freed_chunks.saturating_add(1);
+            reclaimed += 1;
+        }
+        if inner.kept_held.capacity() > 16 {
+            inner.kept_held.shrink_to_fit();
+        }
         while let Some(chunk) = inner.chunks.pop() {
             if chunk.capacity() > 0 {
                 let bytes = chunk.len().widen_to::<u64>().saturating_mul(16);
@@ -1841,3 +1881,84 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
 #[cfg(test)]
 #[path = "lent_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod held_tests {
+    use std::path::Path;
+
+    use blaze_core::sim::{Faults, Sim};
+    use blaze_mem::Frame;
+
+    use super::{CommittedLend, ContentId, Driven, Key, Lent, Namespace, ReservedTag, Tag};
+    use crate::plain::{root_commit_tests::durable_local, test_root};
+
+    fn with_held_leaf(frame: &Frame) -> (Lent<Sim, &Frame>, Key) {
+        let sim = Sim::new(722, Faults::default());
+        let mut store = Driven::with(sim, Path::new("/sim"), durable_local(1, 722, frame), frame).expect("open");
+        let leaf = Key(ContentId::of("held leaf", b"value"));
+        store.put(leaf, Namespace::LOCAL, Tag(1), b"value").expect("put before Lent");
+        (Lent::new(store, frame), leaf)
+    }
+
+    #[test]
+    fn committed_lends_require_a_segment_mapping() {
+        let frame = test_root();
+        let (lent, leaf) = with_held_leaf(&frame);
+        let index = lent.index(&[leaf]).expect("index");
+        let root = lent.root("held", &[leaf]).expect("root");
+        for key in [leaf, index, root] {
+            assert!(matches!(lent.get_committed(&key).expect("probe batch"), CommittedLend::InArena));
+        }
+        assert_eq!(lent.counts().held_bytes, 0);
+        lent.commit().expect("commit");
+        for key in [leaf, index, root] {
+            let CommittedLend::Found(record) = lent.get_committed(&key).expect("probe segment") else {
+                panic!("missing committed record {key:?}");
+            };
+            assert!(!record.own);
+            assert_eq!(record.bytes, if key == leaf { &b"value"[..] } else { &leaf.0.0[..] });
+        }
+    }
+
+    #[test]
+    fn held_lends_survive_batch_growth_and_commit() {
+        let frame = test_root();
+        let (mut lent, leaf) = with_held_leaf(&frame);
+        let index = lent.index(&[leaf]).expect("index");
+        let root = lent.root("held", &[leaf]).expect("root");
+        let empty = lent.index(&[]).expect("empty index");
+        let value = lent.get(&leaf).expect("get").expect("held leaf");
+        let indexed = lent.get(&index).expect("get").expect("held index");
+        let rooted = lent.get(&root).expect("get").expect("held root");
+        let zero = lent.get(&empty).expect("get").expect("empty index");
+        for record in [value, indexed, rooted, zero] {
+            assert!(record.own && !record.shared);
+            assert_eq!(record.namespace, Namespace::LOCAL);
+        }
+        assert_eq!(indexed.tag, ReservedTag::Index.tag());
+        assert_eq!(rooted.tag, ReservedTag::Root.tag());
+        assert_eq!(lent.counts().from_puts, 4);
+        assert_eq!(lent.counts().held_bytes, 80);
+        let check = || {
+            assert_eq!(value.bytes, b"value");
+            assert_eq!(indexed.bytes, &leaf.0.0[..]);
+            assert_eq!(rooted.bytes, &leaf.0.0[..]);
+            assert!(zero.bytes.is_empty());
+        };
+        check();
+        for n in 0..512u32 {
+            let key = Key(ContentId::of("held growth", &n.to_le_bytes()));
+            let next = lent.index(&[key]).expect("grow the batch");
+            let record = lent.get(&next).expect("get").expect("grow the pinned list");
+            assert_eq!(record.bytes, &key.0.0[..]);
+        }
+        check();
+        lent.commit().expect("free the batch");
+        check();
+        let before = lent.counts();
+        assert_eq!(lent.reclaim_between_requests(), 515);
+        assert_eq!(lent.counts().freed_chunks, before.freed_chunks + 515);
+        assert_eq!(lent.counts().held_bytes, 0);
+        assert_eq!(lent.reclaim_between_requests(), 0);
+    }
+}
