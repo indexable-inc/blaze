@@ -73,7 +73,7 @@ use crate::patches::{
 };
 
 /// Versioned digest domain used when caching pure comptime-patch expansions.
-pub const COMPTIME_PATCH_VERSION: &[u8] = b"blaze-comptime-patch-v9";
+pub const COMPTIME_PATCH_VERSION: &[u8] = b"blaze-comptime-patch-v10";
 
 /// Cumulative telemetry counters for the built-in comptime patch library: each call of a
 /// patched macro is counted once, by the route [`route`] chose for it.
@@ -722,7 +722,7 @@ fn attributed_item_end(tokens: &TokenStream<'_>, at: usize) -> Option<usize> {
                 TokenKind::Punct { char: ';', .. } if depth == 0 => return Some(at + 1),
                 TokenKind::Punct { char: '<', .. } => depth += 1,
                 TokenKind::Punct { char: '>', .. } if !arrow_end(tokens, at) => depth = depth.saturating_sub(1),
-                _ => {}
+                TokenKind::Ident { .. } | TokenKind::Literal { .. } | TokenKind::Punct { .. } | TokenKind::Close(_) => {}
             }
             at += 1;
         }
@@ -774,7 +774,8 @@ pub(crate) fn has_hygiene_sensitive_tokens(stream: &TokenStream<'_>) -> bool {
             {
                 return true;
             }
-            _ => {}
+            TokenKind::Ident { .. } | TokenKind::Literal { .. } | TokenKind::Punct { .. }
+            | TokenKind::Open(_) | TokenKind::Close(_) => {}
         }
     }
     false
@@ -792,7 +793,7 @@ fn well_formed_tokens(stream: &TokenStream<'_>) -> bool {
                     return false;
                 }
             }
-            _ => {}
+            TokenKind::Ident { .. } | TokenKind::Punct { .. } | TokenKind::Close(_) => {}
         }
     }
     groups.is_empty()
@@ -825,6 +826,9 @@ pub fn route<'a>(
             out.origins.push(TokenOrigin::Input(u32::try_from(at).map_err(|_| bug(PatchStep::Emit))?));
         }
         return Ok(Route::Patch(out));
+    }
+    if let Planned::Paste(words) = &plan.what {
+        return emit_paste(call.input, words, alloc).map(Route::Patch).ok_or_else(|| bug(PatchStep::Emit));
     }
     let code = emit(&plan, call.input).ok_or_else(|| bug(PatchStep::Emit))?;
     let produced = lex_to_produced(&code, edition, alloc).ok_or_else(|| bug(PatchStep::Lex))?;
@@ -869,17 +873,17 @@ pub fn plan_with_attr(
     if !has_patch(crate_name, kind, macro_name) {
         return Err(Declined::NotPatched);
     }
-    if is_identity_macro(crate_name) {
-        return Ok(Plan { what: Planned::Identity });
-    }
-    if has_hygiene_sensitive_tokens(input) || attr_args.is_some_and(has_hygiene_sensitive_tokens) {
-        return Err(Declined::HygieneSensitive);
-    }
     if !well_formed_tokens(input) {
         return Err(Declined::Unparsed);
     }
     if attr_args.is_some_and(|args| !well_formed_tokens(args)) {
         return Err(Declined::Attribute);
+    }
+    if is_identity_macro(crate_name) {
+        return Ok(Plan { what: Planned::Identity });
+    }
+    if has_hygiene_sensitive_tokens(input) || attr_args.is_some_and(has_hygiene_sensitive_tokens) {
+        return Err(Declined::HygieneSensitive);
     }
     let norm = normalize_crate_name(crate_name);
     let (_, version) = crate_label(crate_name);
@@ -901,7 +905,7 @@ pub fn plan_with_attr(
         ("async_trait", ProcKind::Attr, "async_trait") => Planned::Source(async_trait::plan_async_trait(input, attr_args)?),
         ("pin_project_internal", ProcKind::Attr, "pin_project") => Planned::PinProject(plan_pin_project(input, attr_args, version)?),
         ("paste", ProcKind::FnLike, "paste") => Planned::Paste(plan_paste(input)?),
-        _ => return Err(Declined::NotPatched),
+        (_, ProcKind::Attr | ProcKind::Derive | ProcKind::FnLike, _) => return Err(Declined::NotPatched),
     };
     Ok(Plan { what })
 }
@@ -921,7 +925,10 @@ fn emit(plan: &Plan, input: &TokenStream<'_>) -> Option<String> {
         Planned::Zerocopy(p) => Some(emit_zerocopy(p)),
         Planned::NumEnum(p) => Some(emit_num_enum(p)),
         Planned::PinProject(p) => Some(emit_pin_project(p)),
-        Planned::Paste(pasted) => emit_paste(input, pasted),
+        Planned::Paste(pasted) => {
+            let out = emit_paste(input, pasted, input.allocator())?;
+            Some(render_tokens(&out.tokens, 0, out.tokens.len()))
+        }
     }
 }
 
@@ -1175,7 +1182,7 @@ pub(crate) fn render_tokens(stream: &TokenStream<'_>, start: usize, end: usize) 
                         prev_word,
                         Some("if" | "while" | "match" | "for" | "return" | "in" | "as" | "let")
                     ),
-                    _ => true,
+                    Delim::Bracket | Delim::Brace | Delim::Invisible => true,
                 };
                 if space_before_open
                     && !out.is_empty()
@@ -1358,7 +1365,7 @@ pub(crate) fn find_top_level(stream: &TokenStream<'_>, start: usize, end: usize,
             TokenKind::Punct { char: c, .. } if c != '>' && angle_depth == 0 && stop.contains(&c) => {
                 return i;
             }
-            _ => {}
+            TokenKind::Ident { .. } | TokenKind::Literal { .. } | TokenKind::Punct { .. } | TokenKind::Close(_) => {}
         }
         i += 1;
     }
@@ -1430,7 +1437,7 @@ pub(crate) fn parse_where_clause(stream: &TokenStream<'_>, i: &mut usize, end: u
             TokenKind::Punct { char: ';', .. } if angle == 0 => break,
             TokenKind::Punct { char: '<', .. } => angle += 1,
             TokenKind::Punct { char: '>', .. } if !arrow_end(stream, clause_end) => angle = angle.saturating_sub(1),
-            _ => {}
+            TokenKind::Ident { .. } | TokenKind::Literal { .. } | TokenKind::Punct { .. } | TokenKind::Close(_) => {}
         }
         clause_end += 1;
     }
@@ -1468,8 +1475,12 @@ fn parse_fields(stream: &TokenStream<'_>, open: usize, close: usize, shape: Fiel
             None
         };
         let comma = find_top_level(stream, p, close, &[',']);
-        // Only named fields may have a default `= expr` (RFC 3681).
-        let ty_end = if name.is_some() { find_top_level(stream, p, comma, &['=']).min(comma) } else { comma };
+        // A comparison in a default expression can look like an unclosed generic
+        // and hide later fields from an unsafe derive's per-field checks.
+        if find_top_level(stream, p, comma, &['=']) != comma {
+            return None;
+        }
+        let ty_end = comma;
         let ty = render_tokens(stream, p, ty_end);
         if ty.is_empty() {
             return None;
@@ -1559,7 +1570,8 @@ pub(crate) fn parse_adt(stream: &TokenStream<'_>) -> Option<ParsedAdt> {
                 let shape = match tokens.get(p).map(|token| token.kind) {
                     Some(TokenKind::Open(Delim::Brace)) if p < close => FieldsShape::Named,
                     Some(TokenKind::Open(Delim::Paren)) if p < close => FieldsShape::Tuple,
-                    _ => FieldsShape::Unit,
+                    None | Some(TokenKind::Open(_) | TokenKind::Close(_) | TokenKind::Punct { .. }
+                        | TokenKind::Ident { .. } | TokenKind::Literal { .. }) => FieldsShape::Unit,
                 };
                 let fields = if shape == FieldsShape::Unit {
                     Vec::new()
@@ -1833,18 +1845,45 @@ struct SerdeBounds {
     deserialize: Option<String>,
 }
 
+/// Only splice simple paths into generated Rust. More complex expression paths
+/// require the original derive's parser.
+fn attribute_path_value(value: &str) -> Option<String> {
+    let value = unquote_str(value)?;
+    let value = value.trim();
+    let path = value.strip_prefix("::").unwrap_or(value);
+    for part in path.split("::") {
+        let part = part.trim();
+        let mut chars = part.strip_prefix("r#").unwrap_or(part).chars();
+        if !chars.next().is_some_and(|c| c == '_' || c.is_alphabetic())
+            || !chars.all(|c| c == '_' || c.is_alphanumeric())
+        {
+            return None;
+        }
+    }
+    Some(value.to_owned())
+}
+
 impl SerdeBounds {
     fn parse(&mut self, item: &str) -> Option<()> {
+        let simple_bounds = |value: &str| {
+            let text = unquote_str(value)?;
+            let simple = text.chars().all(|c| c.is_alphanumeric() || c.is_whitespace()
+                || matches!(c, '_' | ':' | ',' | '+' | '\'' | '<' | '>' | '=' | '?'));
+            simple.then_some(text)
+        };
         let tail = item.strip_prefix("bound")?.trim_start();
         if let Some(value) = tail.strip_prefix('=') {
-            let bound = unquote_str(value)?;
+            if self.serialize.is_some() || self.deserialize.is_some() {
+                return None;
+            }
+            let bound = simple_bounds(value)?;
             self.serialize = Some(bound.clone());
             self.deserialize = Some(bound);
         } else {
             let args = tail.strip_prefix('(')?.strip_suffix(')')?;
             for entry in split_meta_items(args) {
                 let (direction, value) = entry.split_once('=')?;
-                let bound = Some(unquote_str(value)?);
+                let bound = Some(simple_bounds(value)?);
                 match direction.trim() {
                     "serialize" if self.serialize.is_none() => self.serialize = bound,
                     "deserialize" if self.deserialize.is_none() => self.deserialize = bound,
@@ -1884,8 +1923,7 @@ fn parse_serde_container_attrs(attrs: &[RawAttr], ignore_unknown: bool) -> Optio
         if attr.path != "serde" {
             continue;
         }
-        let args = attr.args.as_deref()?;
-        for item in split_meta_items(args) {
+        for item in attr.meta_items()? {
             if item == "transparent" {
                 out.transparent = true;
             } else if item == "default" {
@@ -1907,9 +1945,9 @@ fn parse_serde_container_attrs(attrs: &[RawAttr], ignore_unknown: bool) -> Optio
                     "rename_all_fields" => out.rename_all_fields = RenameRule::parse(&unquote_str(v)?)?,
                     "default" => {
                         out.default = true;
-                        out.default_path = Some(unquote_str(v)?);
+                        out.default_path = Some(attribute_path_value(v)?);
                     }
-                    "crate" => out.crate_path = Some(unquote_str(v)?),
+                    "crate" => out.crate_path = Some(attribute_path_value(v)?),
                     "tag" => out.tag = Some(unquote_str(v)?),
                     "content" => out.content = Some(unquote_str(v)?),
                     _ if ignore_unknown => {}
@@ -1929,8 +1967,7 @@ fn parse_serde_field_attrs(attrs: &[RawAttr], variant: bool, ignore_unknown: boo
         if attr.path != "serde" {
             continue;
         }
-        let args = attr.args.as_deref()?;
-        for item in split_meta_items(args) {
+        for item in attr.meta_items()? {
             if item == "default" && !variant {
                 out.default = true;
             } else if item == "skip" {
@@ -1959,14 +1996,14 @@ fn parse_serde_field_attrs(attrs: &[RawAttr], variant: bool, ignore_unknown: boo
                     "alias" => out.aliases.push(unquote_str(v)?),
                     "default" if !variant => {
                         out.default = true;
-                        out.default_path = Some(unquote_str(v)?);
+                        out.default_path = Some(attribute_path_value(v)?);
                     }
-                    "skip_serializing_if" if !variant => out.skip_serializing_if = Some(unquote_str(v)?),
+                    "skip_serializing_if" if !variant => out.skip_serializing_if = Some(attribute_path_value(v)?),
                     "borrow" if !variant => out.borrow = Some(unquote_str(v)?),
-                    "serialize_with" => out.serialize_with = Some(unquote_str(v)?),
-                    "deserialize_with" => out.deserialize_with = Some(unquote_str(v)?),
+                    "serialize_with" => out.serialize_with = Some(attribute_path_value(v)?),
+                    "deserialize_with" => out.deserialize_with = Some(attribute_path_value(v)?),
                     "with" => {
-                        let module = unquote_str(v)?;
+                        let module = attribute_path_value(v)?;
                         out.serialize_with = Some(format!("{module}::serialize"));
                         out.deserialize_with = Some(format!("{module}::deserialize"));
                     }
@@ -2041,9 +2078,10 @@ fn serde_field_name(rule: RenameRule, field: &str) -> String {
     let field = field.strip_prefix("r#").unwrap_or(field);
     match rule {
         RenameRule::None | RenameRule::Lower | RenameRule::Snake => field.to_owned(),
+        RenameRule::ScreamingSnake => field.to_ascii_uppercase(),
         RenameRule::Kebab => field.replace('_', "-"),
         RenameRule::ScreamingKebab => field.to_ascii_uppercase().replace('_', "-"),
-        _ => rule.apply(field),
+        RenameRule::Camel | RenameRule::Pascal | RenameRule::Upper => rule.apply(field),
     }
 }
 
@@ -2070,7 +2108,7 @@ fn serde_variant_name(rule: RenameRule, variant: &str) -> String {
             }
             name
         }
-        _ => rule.apply(variant),
+        RenameRule::None | RenameRule::Lower | RenameRule::Upper => rule.apply(variant),
     }
 }
 
@@ -2459,7 +2497,7 @@ impl{decl_g} {sp}::Serialize for {wrapper}{use_g}{where_c} {{
                         &format!("{custom}({args}__serializer)"));
                     let _ = writeln!(out, "        {sp}::Serializer::serialize_newtype_variant(__serializer, {container_wire}, {index}u32, {wire}, {wrapped})");
                 }
-                _ => return None,
+                SerdeSerMode::Struct | SerdeSerMode::Internal { .. } => return None,
             }
             Some(())
         } else {
@@ -2513,8 +2551,8 @@ impl{decl_g} {sp}::Serialize for {wrapper}{use_g}{where_c} {{
             (false, SerdeSerMode::Struct) => ("TupleStruct", format!("tuple_struct(__serializer, {container_wire}, {len})")),
             (false, SerdeSerMode::Untagged) => ("Tuple", format!("tuple(__serializer, {len})")),
             (true, SerdeSerMode::Internal { .. }) => ("Struct", format!("struct(__serializer, {container_wire}, 1 + {len})")),
-            (true, _) => ("Struct", format!("struct(__serializer, {container_wire}, {len})")),
-            _ => return None,
+            (true, SerdeSerMode::Struct | SerdeSerMode::Untagged) => ("Struct", format!("struct(__serializer, {container_wire}, {len})")),
+            (false, SerdeSerMode::Internal { .. }) => return None,
         };
         let method = format!("{sp}::ser::Serialize{kind}");
         let _ = writeln!(out, "        let mut __state = {sp}::Serializer::serialize_{args}?;");
@@ -3361,7 +3399,7 @@ pub(crate) fn bytemuck_repr(attrs: &[RawAttr]) -> Option<BytemuckRepr> {
         (value.is_power_of_two() && value <= 1 << 29).then_some(value)
     };
     for attr in attrs.iter().filter(|a| a.path == "repr") {
-        for item in split_meta_items(attr.args.as_deref()?) {
+        for item in attr.meta_items()? {
             match item {
                 "Rust" => {}
                 "C" if !repr.c => repr.c = true,
@@ -3390,22 +3428,12 @@ pub(crate) fn bytemuck_repr(attrs: &[RawAttr]) -> Option<BytemuckRepr> {
 fn bytemuck_crate_path(attrs: &[RawAttr]) -> Option<String> {
     let mut path = None;
     for attr in attrs.iter().filter(|a| a.path == "bytemuck") {
-        for item in split_meta_items(attr.args.as_deref()?) {
+        for item in attr.meta_items()? {
             let (key, value) = item.split_once('=')?;
             if key.trim() != "crate" || path.is_some() {
                 return None;
             }
-            let value = unquote_str(value)?;
-            let value = value.trim();
-            if !value.strip_prefix("::").unwrap_or(value).split("::").all(|part| {
-                let part = part.trim();
-                let mut chars = part.strip_prefix("r#").unwrap_or(part).chars();
-                chars.next().is_some_and(|c| c == '_' || c.is_alphabetic())
-                    && chars.all(|c| c == '_' || c.is_alphanumeric())
-            }) {
-                return None;
-            }
-            path = Some(value.to_owned());
+            path = Some(attribute_path_value(value)?);
         }
     }
     Some(path.unwrap_or_else(|| "::bytemuck".to_owned()))
@@ -3569,7 +3597,7 @@ fn skip_angle_group(stream: &TokenStream<'_>, start: usize, end: usize) -> Optio
                     return Some(i + 1);
                 }
             }
-            _ => {}
+            TokenKind::Ident { .. } | TokenKind::Literal { .. } | TokenKind::Punct { .. } | TokenKind::Close(_) => {}
         }
         i += 1;
     }
@@ -3664,7 +3692,8 @@ pub(crate) fn generic_inner_range(
         {
             return None;
         }
-        _ => {}
+        TokenKind::Open(Delim::Paren | Delim::Bracket | Delim::Invisible)
+        | TokenKind::Close(_) | TokenKind::Punct { .. } | TokenKind::Ident { .. } => {}
     }
 
     // Verify a single type argument (no top-level `,` or `=`, while allowing them inside
@@ -3690,7 +3719,7 @@ pub(crate) fn generic_inner_range(
             TokenKind::Punct { char: '<', .. } => angle_depth += 1,
             TokenKind::Punct { char: '>', .. } => angle_depth = angle_depth.checked_sub(1)?,
             TokenKind::Punct { char: ',' | '=', .. } if angle_depth == 0 => return None,
-            _ => {}
+            TokenKind::Ident { .. } | TokenKind::Literal { .. } | TokenKind::Punct { .. } | TokenKind::Close(_) => {}
         }
         j += 1;
     }
@@ -4104,8 +4133,9 @@ fn parse_thiserror_attr(
         let target = if is_struct {
             match (v.shape, v.fields[0].name.as_deref()) {
                 (FieldsShape::Named, Some(field)) => format!("&self.{field}"),
-                (FieldsShape::Tuple, _) => "&self.0".to_owned(),
-                (FieldsShape::Named | FieldsShape::Unit, _) => return Err(Declined::Shape),
+                (FieldsShape::Tuple, None) => "&self.0".to_owned(),
+                (FieldsShape::Named, None) | (FieldsShape::Tuple, Some(_))
+                | (FieldsShape::Unit, None | Some(_)) => return Err(Declined::Shape),
             }
         } else {
             "__f0".to_owned()
@@ -4168,7 +4198,7 @@ fn format_thiserror(args: &str, v: &ParsedVariant, is_struct: bool) -> Option<(S
     }
     if fmt_args.is_empty() {
         Some((
-            format!("::core::fmt::Formatter::write_str(__f, {})", quote_str(&new_fmt)),
+            format!("::core::fmt::Formatter::write_str(__f, {})", quote_str(&new_fmt.replace("{{", "{").replace("}}", "}"))),
             false,
             display_fields,
         ))
@@ -4195,128 +4225,63 @@ fn format_thiserror(args: &str, v: &ParsedVariant, is_struct: bool) -> Option<(S
 /// to a non-empty word. Its answer: the pasted words, in the order the emitter meets them.
 fn plan_paste(stream: &TokenStream<'_>) -> Result<Vec<String>, Declined> {
     let mut pasted = Vec::new();
-    collect_paste(stream, 0, stream.tokens().len(), &mut pasted)?;
+    walk_paste(stream, |start, end| {
+        if end > start + 1 {
+            pasted.push(eval_paste_group(stream, start + 2, end - 2)?);
+        }
+        Some(())
+    }).ok_or(Declined::PasteSyntax)?;
     Ok(pasted)
 }
 
-/// Whether the bracket group `open..=close` is a paste group `[< ... >]`.
-fn is_paste_group(stream: &TokenStream<'_>, open: usize, close: usize) -> bool {
-    open + 2 < close && is_punct(stream, open + 1, '<') && is_punct(stream, close - 1, '>')
-}
-
-/// [`plan_paste`]'s walk over `start..end`: the groups the emitter's walk meets, in its order.
-fn collect_paste(stream: &TokenStream<'_>, start: usize, end: usize, pasted: &mut Vec<String>) -> Result<(), Declined> {
-    let tokens = stream.tokens();
-    let mut i = start;
-    while i < end {
-        match tokens[i].kind {
-            TokenKind::Open(d) => {
-                let close = stream.close_of(i).ok_or(Declined::Unparsed)?;
-                if matches!(d, Delim::Bracket) && is_paste_group(stream, i, close) {
-                    pasted.push(eval_paste_group(stream, i + 2, close - 1).ok_or(Declined::PasteSyntax)?);
-                } else {
-                    collect_paste(stream, i + 1, close, pasted)?;
-                }
-                i = close + 1;
+/// Visit one input token or one entire paste group per step. Pair brackets once,
+/// without recursing through arbitrarily deep user input.
+fn walk_paste(stream: &TokenStream<'_>, mut visit: impl FnMut(usize, usize) -> Option<()>) -> Option<()> {
+    let mut stack = Vec::new();
+    let mut ends = vec![0usize; stream.len()];
+    for (at, token) in stream.tokens().iter().enumerate() {
+        if matches!(token.kind, TokenKind::Open(Delim::Bracket)) {
+            // Attribute strings have separate concatenation rules in paste.
+            if at > 0 && is_punct(stream, at - 1, '#') {
+                return None;
             }
-            _ => i += 1,
+            stack.push(at);
+        } else if matches!(token.kind, TokenKind::Close(Delim::Bracket)) {
+            let open = stack.pop()?;
+            if open + 2 < at && is_punct(stream, open + 1, '<') && is_punct(stream, at - 1, '>') {
+                ends[open] = at + 1;
+            }
         }
     }
-    Ok(())
+    let mut at = 0;
+    while at < stream.len() {
+        let end = ends[at].max(at + 1);
+        visit(at, end)?;
+        at = end;
+    }
+    Some(())
 }
 
-/// paste's emitter over an accepted plan's words; `None` only for a bug (a group met that
-/// the plan did not paste, or one it pasted left unmet).
-fn emit_paste(stream: &TokenStream<'_>, pasted: &[String]) -> Option<String> {
-    let mut out = String::new();
+/// Copy untouched tokens verbatim. A text round trip changes spacing, spans and origins.
+fn emit_paste<'a>(stream: &TokenStream<'_>, pasted: &[String], alloc: Alloc<'a>) -> Option<Produced<'a>> {
+    let mut out = with alloc = alloc {
+        crate::record::new_produced(TokenStream::new_in(alloc), Reads::new_in(alloc))
+    };
     let mut groups = pasted.iter();
-    expand_paste_range(stream, 0, stream.tokens().len(), &mut out, &mut groups)?;
+    walk_paste(stream, |start, end| {
+        if end == start + 1 {
+            out.tokens.push_from(stream, start).ok()?;
+            out.origins.push(TokenOrigin::Input(u32::try_from(start).ok()?));
+        } else {
+            out.tokens.ident(groups.next()?, stream.tokens()[start].ctx).ok()?;
+            out.origins.push(TokenOrigin::Made(Transparency::Transparent));
+        }
+        Some(())
+    })?;
     if groups.next().is_some() {
         return None;
     }
     Some(out)
-}
-
-fn separate_paste_word(out: &mut String, prev_joint: bool) {
-    if !out.is_empty()
-        && !prev_joint
-        && !out.ends_with(['(', '[', '{', '<', ':', '\'', '.', '&', '#', ' '])
-    {
-        out.push(' ');
-    }
-}
-
-fn expand_paste_range(stream: &TokenStream<'_>, start: usize, end: usize, out: &mut String, groups: &mut core::slice::Iter<'_, String>) -> Option<()> {
-    let tokens = stream.tokens();
-    let mut i = start;
-    let mut prev_joint = false;
-    while i < end {
-        match tokens[i].kind {
-            TokenKind::Open(d) => {
-                let close = stream.close_of(i)?;
-                if d == Delim::Bracket && is_paste_group(stream, i, close) {
-                    let pasted = groups.next()?;
-                    separate_paste_word(out, prev_joint);
-                    out.push_str(pasted);
-                    prev_joint = false;
-                    i = close + 1;
-                    continue;
-                }
-                let (o, c) = match d {
-                    Delim::Paren => ('(', ')'),
-                    Delim::Brace => ('{', '}'),
-                    Delim::Bracket => ('[', ']'),
-                    Delim::Invisible => return None,
-                };
-                out.push(o);
-                expand_paste_range(stream, i + 1, close, out, groups)?;
-                out.push(c);
-                prev_joint = false;
-                i = close + 1;
-            }
-            TokenKind::Close(_) => {
-                prev_joint = false;
-                i += 1;
-            }
-            TokenKind::Punct { char: ch, spacing } => {
-                if !out.is_empty()
-                    && !prev_joint
-                    && (must_separate_punct(out, prev_joint, ch)
-                        || (!matches!(ch, ',' | ';' | ':' | '.' | '>' | '!' | '?')
-                            && !out.ends_with(['(', '[', '{', ':', '\'', '<', '&', '#', ' '])))
-                {
-                    out.push(' ');
-                }
-                out.push(ch);
-                if spacing == Spacing::Alone && matches!(ch, ',' | ';') {
-                    out.push(' ');
-                }
-                prev_joint = spacing == Spacing::Joint;
-                i += 1;
-            }
-            TokenKind::Ident { raw, .. } => {
-                separate_paste_word(out, prev_joint);
-                if raw == Raw::Yes {
-                    out.push_str("r#");
-                }
-                out.push_str(stream.text_at(i));
-                prev_joint = false;
-                i += 1;
-            }
-            TokenKind::Literal { kind, suffix_len, .. } => {
-                if !out.is_empty()
-                    && !prev_joint
-                    && !out.ends_with(['(', '[', '{', '<', ':', '\'', '.', '&', ' '])
-                {
-                    out.push(' ');
-                }
-                write_literal(out, kind, stream.text_at(i), suffix_len);
-                prev_joint = false;
-                i += 1;
-            }
-        }
-    }
-    Some(())
 }
 
 fn eval_paste_group(stream: &TokenStream<'_>, start: usize, end: usize) -> Option<String> {
@@ -4326,31 +4291,59 @@ fn eval_paste_group(stream: &TokenStream<'_>, start: usize, end: usize) -> Optio
     while i < end {
         let mut part = match tokens[i].kind {
             TokenKind::Ident { .. } => stream.text_at(i).strip_prefix("r#").unwrap_or(stream.text_at(i)).to_owned(),
-            TokenKind::Literal { kind, .. } => {
+            TokenKind::Literal { kind, suffix_len: 0, .. } => {
                 let t = stream.text_at(i);
                 match kind {
-                    LitKind::Str | LitKind::StrRaw(_) | LitKind::DocStrRaw(_) => t.to_owned(),
+                    LitKind::Str | LitKind::StrRaw(_) => t.replace('-', "_"),
                     LitKind::Integer => t.to_owned(),
-                    _ => return None,
+                    LitKind::Byte | LitKind::Char | LitKind::Float | LitKind::ByteStr | LitKind::ByteStrRaw(_)
+                    | LitKind::CStr | LitKind::CStrRaw(_) | LitKind::Err | LitKind::DocStrRaw(_) => return None,
                 }
             }
-            _ => return None, // other paste syntax (like nested groups): declined
+            TokenKind::Punct { .. } | TokenKind::Open(_) | TokenKind::Close(_)
+            | TokenKind::Literal { .. } => return None, // other paste syntax (like nested groups): declined
         };
         i += 1;
+        if !part.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric()) {
+            return None;
+        }
         // Apply `:modifier` chain (`:lower`, `:upper`, `:snake`, `:camel`).
         while i + 1 < end && is_punct(stream, i, ':') && is_any_ident(stream, i + 1) {
             match stream.text_at(i + 1) {
                 "lower" => part = part.to_ascii_lowercase(),
                 "upper" => part = part.to_ascii_uppercase(),
-                "snake" => part = to_snake_case(&part),
-                "camel" => part = to_pascal_case(&part),
+                "snake" => {
+                    let mut previous = '_';
+                    let mut snake = String::new();
+                    for ch in part.chars() {
+                        if ch.is_ascii_uppercase() && previous != '_' {
+                            snake.push('_');
+                        }
+                        snake.push(ch.to_ascii_lowercase());
+                        previous = ch;
+                    }
+                    part = snake;
+                }
+                "camel" => {
+                    let mut previous = '_';
+                    let mut camel = String::new();
+                    for ch in part.chars() {
+                        if ch != '_' {
+                            camel.push(if previous == '_' { ch.to_ascii_uppercase() }
+                                else if previous.is_ascii_uppercase() { ch.to_ascii_lowercase() }
+                                else { ch });
+                        }
+                        previous = ch;
+                    }
+                    part = camel;
+                }
                 _ => return None,
             }
             i += 2;
         }
         out.push_str(&part);
     }
-    if out.is_empty() {
+    if out.is_empty() || out.as_bytes()[0].is_ascii_digit() {
         return None;
     }
     Some(out)
@@ -4521,9 +4514,9 @@ mod tests {
             ("serde_derive", d, "Serialize", "pub struct S<T>(T, $crate::X);", Declined::HygieneSensitive),
             ("serde_derive", d, "Serialize", "pub union U { a: u32 }", Declined::Unparsed),
             ("serde_derive", d, "Serialize", "pub struct S { #[cfg(x)] a: u32 }", Declined::CfgOnMembers),
-            ("serde_derive", d, "Serialize", "#[serde(tag = \"t\")] pub enum E { A { x: u32 } }", Declined::Attribute),
-            ("serde_derive", d, "Deserialize", "pub struct S<'a> { a: &'a str }", Declined::Generics),
-            ("serde_derive", d, "Deserialize", "pub enum E { A { x: u32 } }", Declined::Shape),
+            ("serde_derive", d, "Deserialize", "#[serde(tag = \"t\")] pub enum E { A { x: u32 } }", Declined::Attribute),
+            ("serde_derive", d, "Deserialize", "pub struct S<'de> { a: &'de str }", Declined::Generics),
+            ("serde_derive", d, "Deserialize", "pub enum E { A(#[serde(skip)] u32) }", Declined::Shape),
             ("thiserror_impl", d, "Error", "#[error(\"x\")] pub struct E { source: Box<dyn std::error::Error> }", Declined::FieldType),
             ("thiserror_impl", d, "Error", "#[error(\"{0:?}\")] pub struct E(u32);", Declined::Format),
             ("bytemuck_derive", d, "Pod", "pub struct P { a: u32 }", Declined::Attribute),
@@ -4600,18 +4593,22 @@ mod tests {
         assert!(ser_e.contains("\"payload\""));
         assert!(de_e.contains("deserialize_enum"));
 
-        // 4. Exotic serde attribute: declined by the predicate (the real macro's).
+        // 4. Internal tagging is supported for serialization only.
         let exotic = r#"
             #[serde(tag = "type")]
             pub enum Tagged { A { x: u32 } }
         "#;
-        assert!(expand_code("serde_derive", ProcKind::Derive, "Serialize", exotic).is_none());
+        let tagged = expand_code("serde_derive", ProcKind::Derive, "Serialize", exotic).unwrap();
+        assert!(tagged.contains("\"type\"") && tagged.contains("\"A\""));
         assert!(expand_code("serde_derive", ProcKind::Derive, "Deserialize", exotic).is_none());
+        let external = expand_code("serde_derive", ProcKind::Derive, "Deserialize", "enum E { A { x: u32 } }").unwrap();
+        assert!(external.contains("struct_variant"));
 
-        // 5. Lifetimes on Deserialize cleanly fall back to serde_derive!
+        // 5. Borrowed strings constrain the deserializer's lifetime.
         let borrowed = "pub struct Borrowed<'a> { pub s: &'a str }";
         assert!(expand_code("serde_derive", ProcKind::Derive, "Serialize", borrowed).is_some());
-        assert!(expand_code("serde_derive", ProcKind::Derive, "Deserialize", borrowed).is_none());
+        let de_borrowed = expand_code("serde_derive", ProcKind::Derive, "Deserialize", borrowed).unwrap();
+        assert!(de_borrowed.replace(' ', "").contains("'de:'a"));
     }
 
     #[test]
@@ -4654,9 +4651,9 @@ mod tests {
     fn comptime_patch_previous_version_is_distinct() {
         assert_ne!(
             COMPTIME_PATCH_VERSION,
-            b"blaze-comptime-patch-v8",
+            b"blaze-comptime-patch-v9",
         );
-        assert_eq!(COMPTIME_PATCH_VERSION, b"blaze-comptime-patch-v9");
+        assert_eq!(COMPTIME_PATCH_VERSION, b"blaze-comptime-patch-v10");
     }
 
     #[test]
@@ -4795,6 +4792,8 @@ mod tests {
         assert!(any.contains("unsafe impl ::bytemuck::Zeroable for Any"), "{any}");
 
         for (mac, src, why) in [
+            // The shift must not hide the non-Zeroable reference from the field check.
+            ("Zeroable", "struct Bad { x: u8 = 1 << 2, y: &'static u8 }", Declined::Unparsed),
             ("Pod", "#[repr(NotC)] struct Bad(u16);", Declined::Attribute),
             ("Pod", "#[repr(align(8))] struct Bad(u16);", Declined::Attribute),
             ("Pod", "#[repr(C, packed(2))] struct Bad<T>(u8, T);", Declined::Generics),
@@ -5457,6 +5456,17 @@ fn main() {{
     #[test]
     fn paste_and_render_tokens_preserve_alone_punct_boundaries() {
         let alloc = heap().alloc();
+        let input = lex("before [<foo bar>] after", Edition::E2021, alloc).unwrap();
+        let words = plan_paste(&input).unwrap();
+        let output = emit_paste(&input, &words, alloc).unwrap();
+        assert_eq!(output.tokens.text_at(1), "foobar");
+        assert_eq!(output.origins.as_slice(), &[
+            TokenOrigin::Input(0), TokenOrigin::Made(Transparency::Transparent), TokenOrigin::Input(7),
+        ]);
+        assert_eq!(
+            declined("paste", ProcKind::FnLike, "paste", r#"[<foo "; bar">]"#),
+            Some(Declined::PasteSyntax)
+        );
 
         // `paste!` must not fuse `Spacing::Alone` `&` + `&` into short-circuit `&&`, and must
         // preserve `Spacing::Joint` `&&` and raw identifiers (`r#type`).

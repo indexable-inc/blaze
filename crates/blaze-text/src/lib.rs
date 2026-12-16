@@ -124,8 +124,8 @@
 //! The writers stand. The parses were changed after this run, not yet measured: `parse_all`
 //! of an integer is `core`'s parse straight; a prefix parse reads its first eight digits by a
 //! plain byte loop and only longer ones eight at a time by SWAR (the vector digit run lost at
-//! every length and is gone); a float prefix finds its token's end in one pass over a
-//! 256-entry table and hands a plain decimal to `core` with no scan of ours.
+//! every length and is gone); a float prefix scans just the token and uses exact conversion
+//! for long decimals.
 
 #![no_std]
 // blaze's lints (`blaze::trust`, `blaze::sans_io`) name their tool; inert under rustc.
@@ -133,15 +133,11 @@
 // `core::simd`: digit runs, escape scanning and hex encoding (`simd`).
 #![feature(portable_simd)]
 // The debug form read by reflection (`debug`): `type_info` to read a type and find its own
-// form, `core_intrinsics` for `discriminant_value` and the reflection intrinsics
+// form, `core_intrinsics` for the reflection intrinsic
 // `type_name`, `rustc_attrs` for `#[rustc_comptime]` on what calls reflection's
 // compile-time-only functions, `const_heap` to keep its tables as exact-size slices,
 // `ptr_metadata` to call a field's type through its vtable.
 #![feature(type_info, core_intrinsics, rustc_attrs, const_heap, ptr_metadata)]
-#![allow(
-    internal_features,
-    reason = "`core_intrinsics` and `rustc_attrs` for the reflection the debug form is read by (`debug`)"
-)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![blaze::trust(
@@ -156,9 +152,9 @@
 #![deny(blaze::implicit_allocator)]
 #![deny(blaze::process_static)]
 
-// The tests compare against `core::fmt` through std's `format!`.
+// The tests compare against `core::fmt` through `alloc::format!`.
 #[cfg(test)]
-extern crate std;
+extern crate alloc;
 
 pub mod adapt;
 mod ascii;

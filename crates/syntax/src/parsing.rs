@@ -11,7 +11,7 @@ use syntax_tree::{FlatTree, FlatTreeSink, Language, Text, TextRange, TextSize};
 use crate::{SyntaxError, SyntaxKind, Tree, syntax_node::RustLanguage};
 
 pub(crate) use crate::parsing::reparsing::{
-    edit_between, incremental_reparse, incremental_reparse_onto, reparse_all,
+    braced, edit_between, incremental_reparse, incremental_reparse_onto, reparse_all,
 };
 
 /// Direct [`parser::TreeSink`] writing straight into [`FlatTreeSink`]'s SoA columns with zero
@@ -80,7 +80,11 @@ impl TreeSink for DirectSink {
     #[inline(always)]
     fn finish_node(&mut self) {
         if self.expected_root.is_some() {
-            self.depth = self.depth.saturating_sub(1);
+            let Some(depth) = self.depth.checked_sub(1) else {
+                self.stray = true;
+                return;
+            };
+            self.depth = depth;
             if self.stray || self.roots > 1 {
                 return;
             }
@@ -175,7 +179,7 @@ pub(crate) fn reparse_node(
     let mut sink = DirectSink::new(source, range, Some(kind));
     let verification = tokens.verification();
     let is_eof = reparser.parse_into_tree(tokens, lexed, outline, &mut sink);
-    if !is_eof || sink.stray || sink.roots != 1 {
+    if !is_eof || sink.stray || sink.roots != 1 || sink.depth != 0 {
         sink.abort();
         return None;
     }
@@ -207,7 +211,7 @@ pub(crate) fn build_node(
 ) -> Option<(FlatTree, Vec<SyntaxError>)> {
     let mut sink = DirectSink::new(source, range, Some(kind));
     let is_eof = lexed.intersperse_output_into(parser_output, &mut sink);
-    if !is_eof || sink.stray || sink.roots != 1 {
+    if !is_eof || sink.stray || sink.roots != 1 || sink.depth != 0 {
         sink.abort();
         return None;
     }

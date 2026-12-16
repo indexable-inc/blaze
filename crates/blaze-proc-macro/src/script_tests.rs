@@ -68,6 +68,12 @@ fn script_root_mounts_a_dependency_at_package_and_a_member_in_its_workspace() {
     assert_eq!(member.cwd(), "/workspace/crates/app");
     assert_eq!(ScriptRoot::member("").expect("the root package").seen().to_string(), "/workspace");
     assert!(ScriptRoot::member("../x").is_err());
+    assert_eq!(member.root.git_folder(".").as_deref(), Some("crates/app"));
+    assert_eq!(member.root.git_folder("./src//").as_deref(), Some("crates/app/src"));
+    assert_eq!(member.root.git_folder("/workspace/./src").as_deref(), Some("src"));
+    for invalid in ["", "../other", "/elsewhere/../workspace", "/workspace/../workspace"] {
+        assert_eq!(member.root.git_folder(invalid), None);
+    }
 }
 
 const COMMIT_A: &str = "1939939b0c2d4e6f8a1b3c5d7e9f0a2b4c6d8e0f";

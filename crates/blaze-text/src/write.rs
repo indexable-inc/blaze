@@ -166,8 +166,12 @@ pub trait Writes: Put {
     #[doc(hidden)]
     #[inline]
     fn radix<I: Integer>(&mut self, x: I, shift: u32, upper: bool, width: usize) -> &mut Self {
+        assert!((1..=4).contains(&shift), "radix shift must address the 16-digit table");
         let mut digits = Digits::at_end();
         radix_pow2_into(x.bits(), shift, table(upper), width, &mut digits);
+        if width > digits.len() {
+            self.repeat('0', width - digits.len());
+        }
         self.put_str(digits.as_str());
         self
     }

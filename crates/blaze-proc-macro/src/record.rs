@@ -61,8 +61,10 @@ const RECORD_BUDGET: Duration = Duration::from_secs(60);
 enum Held {
     /// No file under the name.
     Absent,
-    /// One file's bytes, all of them.
+    /// A single read supplied all bytes.
     Whole(Vec<u8>),
+    /// Multiple reads by name may span two publications. Always verify the seal.
+    Split(Vec<u8>),
     /// A longer file took the name between the read's two effects: only its start was read.
     Replaced,
 }
@@ -140,12 +142,8 @@ impl OnDir {
     /// The bytes at `name`, in a buffer of the file's own length (no frame, no fixed block: a
     /// file of any length is read): [`Held::Absent`] when nothing is there.
     ///
-    /// Two effects: the file's length, then ONE read of that length and a byte more. One read
-    /// is one file's bytes (another command's publish replaces the name, never the bytes
-    /// under a read), so what comes back is a whole file whenever the read met the file's end:
-    /// at the length asked, or sooner (a shorter file took the name between the two effects).
-    /// A read that filled the byte more met a LONGER file put there in between and holds only
-    /// its start: [`Held::Replaced`], which the caller answers by name.
+    /// Accumulate short reads until EOF or the extra byte proves growth. Preserve whether
+    /// the bytes came from a single read for the table's boot voucher.
     fn read(&self, name: &RecordName) -> Result<Held, FilesError> {
         let cx = self.cx(name)?;
         let file = match self.dir.open_read(&cx, &Self::path(name)?) {
@@ -158,13 +156,24 @@ impl OnDir {
             Err(error) if error.kind == FsKind::NotFound => return Ok(Held::Absent),
             Err(error) => return Err(FilesError::Effect(error)),
         };
-        let mut bytes = vec![0u8; len + 1];
-        let read = file.read_into(&mut bytes, 0).wait(&cx).map_err(FilesError::Effect)?;
+        let cap = len.checked_add(1).ok_or(FilesError::Stopped { name: *name })?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(cap).map_err(|_| FilesError::Stopped { name: *name })?;
+        bytes.resize(cap, 0u8);
+        let mut read = file.read_into(&mut bytes, 0).wait(&cx).map_err(FilesError::Effect)?;
+        let first = read;
+        while read != 0 && read < cap {
+            let step = file.read_into(&mut bytes[read..], read as u64).wait(&cx).map_err(FilesError::Effect)?;
+            if step == 0 {
+                break;
+            }
+            read += step;
+        }
         if read > len {
             return Ok(Held::Replaced);
         }
         bytes.truncate(read);
-        Ok(Held::Whole(bytes))
+        Ok(if read == first { Held::Whole(bytes) } else { Held::Split(bytes) })
     }
 
     /// `name` made to hold `whole` (a record's body with its seal at its end), replaced all
@@ -190,24 +199,41 @@ impl OnDir {
         self.dir.lock_exclusive(&cx, &Self::path(name)?).map_err(FilesError::Effect)
     }
 
-    /// Compares the seal-verified body of `name` with `expected` through the lock's opened
-    /// directory. A missing or invalid record has no body to compare.
-    #[cfg(feature = "runtime")]
-    fn compare_sealed_bounded_under_lock(
+    /// Recheck under the same lock and directory used to repair a torn record.
+    /// A competing writer's whole answer always wins.
+    fn repair_sealed(
         &self,
-        guard: &bstd::fs::FileLock,
+        lock: RecordName,
         name: &RecordName,
-        max_bytes: u64,
-        single_read_plant: bool,
         expected: &[u8],
-    ) -> Result<Option<bool>, FilesError> using alloc: Alloc<'_> {
-        let cx = self.cx(name)?;
-        let bytes = match guard.read_bounded(&cx, &Self::path(name)?, max_bytes, single_read_plant, alloc).map_err(FilesError::Effect)? {
-            bstd::fs::BoundedRead::Absent | bstd::fs::BoundedRead::Oversized => return Ok(None),
-            bstd::fs::BoundedRead::Grew => return Err(FilesError::OtherBytes { name: *name }),
-            bstd::fs::BoundedRead::Whole(bytes) => bytes,
-        };
-        Ok(unseal_record(bytes.as_slice()).map(|body| body == expected))
+        whole: &[u8],
+        limit: Option<u64>,
+        single_read_plant: bool,
+    ) -> Result<(), FilesError> using alloc: Alloc<'_> {
+        let guard = self.lock_exclusive(&lock)?;
+        let result = self.cx(name).and_then(|cx| {
+            // For ordinary records, a file too large for the read buffer is an error.
+            // Only probe records have a format limit above which they are invalid.
+            let max = limit.unwrap_or((isize::MAX as u64) - 1);
+            let held = guard.read_bounded(&cx, &Self::path(name)?, max, single_read_plant, alloc).map_err(FilesError::Effect)?;
+            match held {
+                bstd::fs::BoundedRead::Absent => {}
+                bstd::fs::BoundedRead::Oversized => {
+                    if limit.is_none() {
+                        return Err(FilesError::Stopped { name: *name });
+                    }
+                }
+                bstd::fs::BoundedRead::Grew => return Err(FilesError::OtherBytes { name: *name }),
+                bstd::fs::BoundedRead::Whole(bytes) => {
+                    if let Some(body) = unseal_record(bytes.as_slice()) {
+                        return if body == expected { Ok(()) } else { Err(FilesError::OtherBytes { name: *name }) };
+                    }
+                }
+            }
+            self.publish_under_lock(&guard, name, whole)
+        });
+        let unlocked = self.cx(&lock).and_then(|cx| guard.unlock(&cx).map_err(FilesError::Effect));
+        combine_repair_and_unlock(result, unlocked)
     }
 
     /// Atomically publishes `whole` at `name` through `guard`'s opened root capability so the
@@ -647,6 +673,22 @@ impl Store for DirStore {
 }
 
 impl DirStore {
+    /// Serialize competing cache fills for one spawn across commands. The name fits
+    /// RecordName (7 prefix bytes + 64 hex digits) and is separate from the answer.
+    /// Publication can take the repair lock inside this lock, never the reverse.
+    #[cfg(feature = "runtime")]
+    pub(crate) fn with_spawn_lock<T>(
+        &self,
+        key: &ContentId,
+        fill: impl FnOnce() -> T,
+    ) -> Result<(T, Result<(), FilesError>), FilesError> {
+        let name = Self::named(b"spawns/", key);
+        let guard = self.files.lock_exclusive(&name)?;
+        let result = fill();
+        let unlocked = self.files.cx(&name).and_then(|cx| guard.unlock(&cx).map_err(FilesError::Effect));
+        Ok((result, unlocked))
+    }
+
     /// A spawn's answer record (`spawn_records::Recorded`): `spawn/<64 hex of the request key>`.
     pub(crate) fn get_spawn(&self, key: &ContentId) -> Result<Option<Vec<u8>>, FilesError> {
         self.get_at(Self::named(b"spawn/", key))
@@ -727,40 +769,20 @@ impl DirStore {
     fn repair_c_probe_after_invalid(&self, name: &RecordName, bytes: &[u8]) -> Result<(), FilesError> using alloc: Alloc<'_> {
         let whole = sealed_probe(bytes);
         let lock_name = RecordName::from_ascii(b"c-probe/.repair.lock");
-        let repair_guard = if self.plant == RecordPlant::UnserializedRepair {
-            None
-        } else {
-            Some(self.files.lock_exclusive(&lock_name)?)
-        };
-        let single_read = self.plant == RecordPlant::SingleReadCProbe;
-        let result = if let Some(guard) = repair_guard.as_ref() {
-            let compared = self.files.compare_sealed_bounded_under_lock(
-                guard, name, crate::probe_clang::MAX_RECORD_BYTES, single_read, bytes,
-            );
-            match compared {
-                Ok(Some(true)) => Ok(()),
-                Ok(Some(false)) => Err(FilesError::OtherBytes { name: *name }),
-                Ok(None) => self.files.publish_under_lock(guard, name, whole.as_slice()),
-                Err(err) => Err(err),
-            }
-        } else {
-            self.files.publish(name, whole.as_slice())
-        };
-        if let Some(guard) = repair_guard {
-            let unlocked = match self.files.cx(&lock_name) {
-                Ok(unlock_cx) => guard.unlock(&unlock_cx).map_err(FilesError::Effect),
-                Err(err) => Err(err),
-            };
-            return combine_repair_and_unlock(result, unlocked);
+        if self.plant == RecordPlant::UnserializedRepair {
+            return self.files.publish(name, whole.as_slice());
         }
-        result
+        self.files.repair_sealed(
+            lock_name, name, bytes, whole.as_slice(),
+            Some(crate::probe_clang::MAX_RECORD_BYTES), self.plant == RecordPlant::SingleReadCProbe,
+        )
     }
 
     /// The record at `name`, its seal checked: `None` when absent or torn.
     fn get_at(&self, name: RecordName) -> Result<Option<Vec<u8>>, FilesError> {
         let mut bytes = match self.files.read(&name)? {
             Held::Absent => return Ok(None),
-            Held::Whole(bytes) => bytes,
+            Held::Whole(bytes) | Held::Split(bytes) => bytes,
             // A record of this store is written once and never by other bytes (`put`), so a
             // longer file under its name is not a record of it: refused by name.
             Held::Replaced => return Err(FilesError::OtherBytes { name }),
@@ -784,7 +806,15 @@ impl DirStore {
         let mut whole = Vec::with_capacity(bytes.len() + SEAL_LEN);
         whole.extend_from_slice(bytes);
         whole.extend_from_slice(&ContentId::of(SEAL, bytes).0);
-        self.files.publish(&name, &whole)
+        if self.files.publish_if_absent(&name, &whole)? {
+            return Ok(());
+        }
+        // Another writer may have won after the initial miss. Serialize repairs and
+        // compare again through the lock before replacing a torn record.
+        let lock = RecordName::from_ascii(b".record-repair.lock");
+        with alloc = Alloc::global() {
+            self.files.repair_sealed(lock, &name, bytes, &whole, None, false)
+        }
     }
 }
 
@@ -919,7 +949,9 @@ fn stream_pieces(stream: &TokenStream<'_>, mut out: impl FnMut(&[u8])) {
 /// `Span::file` of `call_site` / `mixed_site` answered for a written call; the key holds where
 /// each token and the call's path were written. 8: doc comments carry provenance
 /// (`LitKind::DocStrRaw`) and arrive as cooked `LitKind::Str` literals.
-pub const HOST_VERSION: u32 = 8;
+/// 9: track working directory and environment enumeration and invalidate answers
+/// produced under the earlier bridge semantics.
+pub const HOST_VERSION: u32 = 9;
 
 /// The base of `call`'s record: computed from text, before the run.
 pub fn base_key(module_wasm_sha256: &str, export: &Exported, edition: Edition, call: &ProcCall<'_>) -> ContentId {
@@ -1218,7 +1250,8 @@ fn tail_of(mut c: Cursor<'_>, out: &mut Produced<'_>) -> Result<(), Corrupt> {
                 let message = Text { at: c.u32("a message")?, len: c.u32("a message")? };
                 let at = match c.u8("a diagnostic's place")? {
                     0 => None,
-                    _ => Some(c.origin()?),
+                    1 => Some(c.origin()?),
+                    _ => return Err(Corrupt("a diagnostic's place tag")),
                 };
                 ProcDiagnostic::Emitted { level, message, at }
             }
@@ -1230,6 +1263,14 @@ fn tail_of(mut c: Cursor<'_>, out: &mut Produced<'_>) -> Result<(), Corrupt> {
     let text = c.bytes_u32("the text")?;
     if !c.bytes.is_empty() {
         return Err(Corrupt("bytes after the record's end"));
+    }
+    let messages = core::str::from_utf8(text).map_err(|_| Corrupt("diagnostic text is not UTF-8"))?;
+    for diagnostic in out.diagnostics.iter() {
+        let message = match *diagnostic {
+            ProcDiagnostic::Emitted { message, .. } | ProcDiagnostic::Panicked { message } => message,
+        };
+        let end = message.at.checked_add(message.len).ok_or(Corrupt("diagnostic range overflow"))?;
+        messages.get(message.at as usize..end as usize).ok_or(Corrupt("diagnostic range outside text"))?;
     }
     out.text.extend_from_slice(text);
     Ok(())

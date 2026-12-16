@@ -190,8 +190,11 @@ pub(crate) fn interpret(source: &str, host: &mut impl Host) -> Result<String, Ba
         vm.local("main", Vec::new())
     })();
     match run {
-        Ok(V::Unit) if vm.checked.iter().all(|done| *done) => Ok(vm.stdout),
-        Ok(_) => Err(Unsupported),
+        Ok(V::Unit) => {
+            if vm.checked.iter().all(|done| *done) { Ok(vm.stdout) } else { Err(Unsupported) }
+        }
+        Ok(V::MissingEnv | V::Bool(_) | V::Int(_) | V::Text(_) | V::Path(_) | V::Bytes(_)
+            | V::Array(_) | V::Variant(..) | V::Command { .. } | V::Output(..) | V::Status(_)) => Err(Unsupported),
         Err(Stop::Bail(reason)) => Err(reason),
         Err(Stop::Return(_)) => Err(BailReason::Syntax),
     }
@@ -352,14 +355,23 @@ impl<'a, H: Host> Machine<'a, H> {
                 self.stdout.push('\n');
                 return Ok(V::Unit);
             }
-            "std::env::current_dir" if args.is_empty() => V::variant("Ok", V::Path(self.host.cwd()?.into())),
+            "std::env::current_dir" if args.is_empty() => {
+                let path = self.host.cwd()?;
+                self.charge(path.len())?;
+                V::variant("Ok", V::Path(path.into()))
+            }
             "std::env::var" | "std::env::var_os" => {
                 let [key] = args_ref else { return Err(Unsupported.into()) };
                 let key = key.string()?;
                 if key.eq_ignore_ascii_case("OUT_DIR") { return Err(BailReason::OutDir.into()); }
                 let os = name.ends_with("_os");
                 match self.host.var(key)? {
-                    Some(value) => V::variant(if os { "Some" } else { "Ok" }, V::text(value)),
+                    Some(value) => {
+                        // A retained Result or Option may never be unwrapped,
+                        // so eval's direct text charge would miss this copy.
+                        self.charge(value.len())?;
+                        V::variant(if os { "Some" } else { "Ok" }, V::text(value))
+                    }
                     None => V::variant(if os { "None" } else { "Err" }, V::MissingEnv),
                 }
             }
@@ -877,6 +889,17 @@ fn set_git_revision_hash() {
         let mut host = RecordingHost::default();
         assert_eq!(interpret(source, &mut host).expect("pure script"), "cargo::rustc-env=OS={windows}\n");
         assert_eq!(host.vars, ["CARGO_CFG_TARGET_OS"]);
+    }
+
+    #[test]
+    fn operators_apply_to_the_whole_if_chain() {
+        let source = r#"fn main() {
+            let label = if true { " a " } else if false { " b " } else { " c " }.trim();
+            let enabled = if true { true } else if false { true } else { false } && false;
+            println!("cargo:warning={label}-{enabled}");
+        }"#;
+        assert_eq!(interpret(source, &mut RecordingHost::default()).expect("if chain"),
+            "cargo:warning=a-false\n");
     }
 
     #[test]

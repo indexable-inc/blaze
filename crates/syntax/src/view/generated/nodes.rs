@@ -1,7 +1,5 @@
 //! Borrowed views for the shared syntax grammar.
 
-#![allow(non_snake_case)]
-#![allow(clippy::needless_pass_by_value, reason = "an `AnyHas*` wrapper takes any node of its trait by value")]
 use crate::{
     node_schema::syntax_nodes,
     SyntaxKind::{self, *},
@@ -100,11 +98,9 @@ macro_rules! view_choice {
             fn can_cast(kind: SyntaxKind) -> bool { matches!(kind, $($kind)|+) }
             #[inline]
             fn cast(syntax: Node<'t>) -> Option<Self> {
-                let res = match syntax.kind() {
-                    $($kind => $name::$variant($variant { syntax }),)+
-                    _ => return None,
-                };
-                Some(res)
+                let kind = syntax.kind();
+                $(if kind == $kind { return Some($name::$variant($variant { syntax })); })+
+                None
             }
             #[inline]
             fn syntax(&self) -> Node<'t> {

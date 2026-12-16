@@ -16,7 +16,12 @@ pub fn ancestors_at_offset(
     node: &SyntaxNode,
     offset: TextSize,
 ) -> impl Iterator<Item = SyntaxNode> {
-    node.token_at_offset(offset)
+    let tokens = if node.text_range().contains_inclusive(offset) {
+        node.token_at_offset(offset)
+    } else {
+        crate::TokenAtOffset::None
+    };
+    tokens
         .map(|token| token.parent_ancestors())
         .kmerge_by(|node1, node2| node1.text_range().len() < node2.text_range().len())
 }
@@ -35,6 +40,9 @@ pub fn find_node_at_offset<N: AstNode>(syntax: &SyntaxNode, offset: TextSize) ->
 }
 
 pub fn find_node_at_range<N: AstNode>(syntax: &SyntaxNode, range: TextRange) -> Option<N> {
+    if !syntax.text_range().contains_range(range) {
+        return None;
+    }
     syntax.covering_element(range).ancestors().find_map(N::cast)
 }
 

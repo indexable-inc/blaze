@@ -1,4 +1,4 @@
-use std::{
+use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
@@ -265,7 +265,7 @@ fn nfd_by_insertion(s: &str, out: &mut String) {
                     put(out, &mut run, char::from_u32(part).expect("a decomposition is characters"));
                 }
             }
-            _ => put(out, &mut run, c),
+            Some(_) | None => put(out, &mut run, c),
         }
     }
 }
@@ -280,7 +280,7 @@ fn nfd_chars_is_the_insertion_sort() {
         assert_eq!(nfd_of(&s), want, "{s:?}");
         let mut out = String::from("a\u{301}");
         nfd(&s, &mut out);
-        assert_eq!(out, std::format!("a\u{301}{want}"), "{s:?}");
+        assert_eq!(out, alloc::format!("a\u{301}{want}"), "{s:?}");
     });
 }
 

@@ -139,21 +139,6 @@ impl<I: Iterator, F: FnMut(&I::Item, &I::Item) -> bool> Iterator for KMergeBy<I,
     }
 }
 
-/// Asserts that the condition is true and evaluates to it, so always to `true`: a false one
-/// panics, with `format!`-style arguments when given.
-macro_rules! always {
-    ($cond:expr) => {
-        $crate::util::always!($cond, "assertion failed: {}", stringify!($cond))
-    };
-
-    ($cond:expr, $fmt:literal $($arg:tt)*) => {{
-        let cond: bool = $cond;
-        assert!(cond, $fmt $($arg)*);
-        cond
-    }};
-}
-pub(crate) use always;
-
 /// Appends formatted text to any `core::fmt::Write`.
 macro_rules! format_to {
     ($buf:expr) => ();

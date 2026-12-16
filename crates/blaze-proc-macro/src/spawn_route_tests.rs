@@ -241,6 +241,10 @@ fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
 #[test]
 fn child_env_follows_command_semantics() {
     let parent = pairs(&[("B", "2"), ("A", "1")]);
+    assert_eq!(
+        child_env(&pairs(&[("A", "first"), ("B", "old"), ("A", "last")]), &decoded(false, &[(false, "B", ""), (true, "B", "new")])),
+        pairs(&[("A", "last"), ("B", "new")]),
+    );
     assert_eq!(child_env(&parent, &decoded(false, &[])), pairs(&[("A", "1"), ("B", "2")]), "inherited, sorted");
     assert_eq!(
         child_env(&parent, &decoded(false, &[(true, "C", "3"), (true, "A", "9"), (false, "B", "")])),
@@ -250,6 +254,22 @@ fn child_env_follows_command_semantics() {
     assert_eq!(child_env(&parent, &decoded(true, &[(true, "Z", "1"), (false, "Z", ""), (true, "Y", "2")])), pairs(&[("Y", "2")]), "cleared first, then in order");
     assert_eq!(child_env(&parent, &decoded(false, &[(true, "X", "1"), (true, "X", "2")])), pairs(&[("A", "1"), ("B", "2"), ("X", "2")]), "the later set wins");
     assert_eq!(child_env(&parent, &decoded(false, &[(false, "Q", "")])), pairs(&[("A", "1"), ("B", "2")]), "unsetting an absent name is nothing");
+}
+
+#[test]
+fn cargo_version_respects_inherited_output_and_consumes_exactly_one_request() {
+    let mut sandbox = ScriptSandbox::new(script(CMode::Built, None, SpawnSetting::off()));
+    let mut request = shim(&["cargo", "-V"], false, &[], None, b"", [0, 2]);
+    if let Err(stop) = sandbox.spawn(&request) {
+        panic!("cargo version stopped: {}", stop.0);
+    }
+    assert!(sandbox.stdout.starts_with(b"cargo "));
+    assert_eq!(sandbox.reply.as_slice(), &[0u8; 12]);
+    request.push(1);
+    assert!(crate::spawn_route::decode_full(&request).is_err());
+    let mut invalid = shim(&["cargo"], false, &[], None, b"", [2, 2]);
+    invalid[4 + 4 + "cargo".len()] = 2;
+    assert!(crate::spawn_route::decode_full(&invalid).is_err());
 }
 
 /// The oracle: `perl` in a build with no executor is refused, never deferred (a deferred
@@ -336,7 +356,7 @@ fn a_model_executor_answers_and_its_files_land_in_out_dir() {
     };
     let spawner: Arc<dyn Executor + Send + Sync> = Arc::clone(&model) as Arc<dyn Executor + Send + Sync>;
     let mut sandbox = ScriptSandbox::new(script(CMode::Built, Some(spawner), setting));
-    if let Err(stop) = sandbox.spawn(&shim(&["perl", "gen.pl"], false, &[], None, b"", [0, 2])) {
+    if let Err(stop) = sandbox.spawn(&shim(&["perl", "gen.pl"], false, &[], Some("."), b"", [0, 2])) {
         panic!("the model's spawn stopped: {}", stop.0);
     }
     assert_eq!(&sandbox.reply[..4], &0i32.to_le_bytes(), "exit 0");

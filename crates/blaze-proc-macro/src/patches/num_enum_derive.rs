@@ -106,7 +106,7 @@ pub(crate) fn emit_num_enum(plan: &NumEnumPlan) -> String {
             Derive::TryFrom => {
                 let _ = writeln!(body, "__V{index} => ::core::result::Result::Ok(Self::{variant}),");
             }
-            _ => {
+            Derive::From { .. } | Derive::Into => {
                 let _ = writeln!(body, "__V{index} => Self::{variant},");
             }
         }
@@ -120,7 +120,7 @@ pub(crate) fn emit_num_enum(plan: &NumEnumPlan) -> String {
             Derive::From { default: Some(default) } => {
                 let _ = writeln!(body, "_ => Self::{},", adt.variants[*default].name);
             }
-            _ => {}
+            Derive::From { default: None } | Derive::Into => {}
         }
     }
     body.push('}');
@@ -142,7 +142,7 @@ pub(crate) fn emit_num_enum(plan: &NumEnumPlan) -> String {
                  }}
              }}"
         ),
-        _ => format!(
+        Derive::From { .. } | Derive::Into => format!(
             "#[automatically_derived] impl ::num_enum::FromPrimitive for {name} {{
                  type Primitive = {primitive};
                  fn from_primitive(number: {primitive}) -> Self {{ {body} }}

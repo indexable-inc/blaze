@@ -1,0 +1,27 @@
+{
+  "crate": "blaze-text-size",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3926,
+  "fixed": [
+    {
+      "pr": 3926,
+      "lane": "H48",
+      "severity": "P1",
+      "summary": "Prevent release-mode arithmetic wraparound in TextSize/TextRange and add fallible UTF-8-safe range/slicing helpers",
+      "mechanism": "Enforced checked addition/subtraction in TextSize and checked range-end arithmetic before constructing TextRange; added fallible range constructors and UTF-8 boundary-safe slicing helpers while preserving existing infallible indexing contracts.",
+      "files": [
+        "crates/blaze-text-size/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Minimal #![no_std] text-offset/range primitive crate; Wave-3 audit and adversarial review complete."
+  },
+  "conclusions": [
+    "TextSize and TextRange arithmetic is wrap-safe in release builds and exposes fallible UTF-8-safe slicing helpers (#3926)."
+  ]
+}

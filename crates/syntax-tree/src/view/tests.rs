@@ -1,6 +1,15 @@
 //! The views answer as the cursors do, element by element, on random trees with lazy nodes.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    borrow::ToOwned,
+    boxed::Box,
+    collections::HashMap,
+    format,
+    string::{String, ToString},
+    sync::Arc,
+    vec,
+    vec::Vec,
+};
 
 use blaze_ids::rng::SplitMix64;
 
@@ -239,7 +248,7 @@ fn check(tree: &Arc<FlatTree>) {
     let same = |it: Option<ViewElement<'_>>, of: Option<usize>| match (it, of) {
         (Some(it), Some(of)) => it == views[of],
         (None, None) => true,
-        _ => false,
+        (Some(_), None) | (None, Some(_)) => false,
     };
 
     for (i, (c, v)) in cursors.iter().zip(&views).enumerate() {
@@ -419,7 +428,10 @@ fn check(tree: &Arc<FlatTree>) {
                 assert_eq!(v.parent_ancestors().count(), c.parent_ancestors().count());
                 assert_eq!(format!("{v:?}"), format!("{c:?}"));
             }
-            _ => panic!("element {i} is a node in one walk and a token in the other"),
+            (NodeOrToken::Node(_), NodeOrToken::Token(_))
+            | (NodeOrToken::Token(_), NodeOrToken::Node(_)) => {
+                panic!("element {i} is a node in one walk and a token in the other")
+            }
         }
     }
 }

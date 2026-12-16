@@ -11,6 +11,7 @@
 //! ([`charging`]).
 
 use core::cell::Cell;
+use std::thread_local;
 
 use blaze_mem::{frame, Tag};
 
@@ -44,6 +45,8 @@ pub(super) fn charging<R>(tag: Tag, f: impl FnOnce() -> R) -> R {
 
 #[cfg(test)]
 mod tests {
+    use std::{boxed::Box, vec::Vec};
+
     use blaze_mem::{frame, tag, Tag};
 
     use crate::{FlatTreeBuilder, SyntaxKind};

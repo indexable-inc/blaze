@@ -2,7 +2,7 @@
 
 use core::fmt::Write as _;
 
-use blaze_expand::TokenStream;
+use blaze_expand::{Raw, TokenKind, TokenStream};
 
 use crate::comptime_patch::{
     AdtKind, Declined, FieldsShape, ParsedAdt, ParsedField, RawAttr, generic_inner_range,
@@ -151,14 +151,21 @@ enum FieldShape {
 
 fn wrapper(stream: &TokenStream<'_>, range: (usize, usize), name: &str) -> Option<(usize, usize)> {
     let (start, end) = range;
-    if !is_ident(stream, start, name)
+    // Clap checks the sole path segment, including whether it is raw. The
+    // shared type helper can otherwise peel the *last* segment of a path
+    // such as Option<T>::Option<U> and silently select optional extraction.
+    if start >= end
+        || !matches!(stream.tokens()[start].kind, TokenKind::Ident { raw: Raw::No, .. })
+        || !is_ident(stream, start, name)
         || !(is_punct(stream, start + 1, '<')
             || is_punct(stream, start + 1, ':') && is_punct(stream, start + 2, ':')
                 && is_punct(stream, start + 3, '<'))
     {
         return None;
     }
-    generic_inner_range(stream, start, end, name)
+    let inner = generic_inner_range(stream, start, end, name)?;
+    let open = if is_punct(stream, start + 1, '<') { start + 1 } else { start + 3 };
+    (inner.0 == open + 1).then_some(inner)
 }
 
 fn field_shape(stream: &TokenStream<'_>, field: &ParsedField) -> Result<(FieldShape, String), Declined> {
@@ -204,7 +211,7 @@ fn argument(
     let default_action = match shape {
         FieldShape::Repeated | FieldShape::OptionalRepeated => "Append",
         FieldShape::Scalar if inner == "bool" => "SetTrue",
-        _ => "Set",
+        FieldShape::Scalar | FieldShape::Optional | FieldShape::OptionalOptional => "Set",
     };
     let mut seen = Vec::new();
     let mut methods = String::new();
@@ -280,7 +287,7 @@ fn argument(
     let arity = match shape {
         FieldShape::Repeated | FieldShape::OptionalRepeated if positional => ".num_args(1..)",
         FieldShape::OptionalOptional => ".num_args(0..=1)",
-        _ => "",
+        FieldShape::Repeated | FieldShape::OptionalRepeated | FieldShape::Scalar | FieldShape::Optional => "",
     };
     let required = if shape == FieldShape::Scalar && !has_default {
         format!(".required(({action}).takes_values())")
@@ -497,7 +504,7 @@ fn subcommand_impl(
     if adt.variants.is_empty() {
         return Err(Declined::Shape);
     }
-    let mut names = Vec::new();
+    let mut names = std::collections::BTreeSet::new();
     let mut normal = String::new();
     let mut update = String::new();
     let mut construct = String::new();
@@ -510,7 +517,9 @@ fn subcommand_impl(
             None => quote_str(&derived_name(variant_name)?.replace('_', "-")),
         };
         let decoded = unquote_str(&child_name).ok_or(Declined::Attribute)?;
-        unique(&mut names, &decoded)?;
+        if !names.insert(decoded) {
+            return Err(Declined::Attribute);
+        }
         let configure = command.configure();
         let (build, rebuild, value, pattern, updater) = match variant.shape {
             FieldsShape::Unit if !command.subcommand => (
@@ -542,7 +551,7 @@ fn subcommand_impl(
                     format!("<{ty} as ::clap::FromArgMatches>::update_from_arg_matches_mut(__clap_value, {MATCHES})?;"),
                 )
             }
-            _ => return Err(Declined::Shape),
+            FieldsShape::Unit | FieldsShape::Named | FieldsShape::Tuple => return Err(Declined::Shape),
         };
         let reset_required = if command.subcommand {
             "__clap_cmd = __clap_cmd.subcommand_required(false).arg_required_else_help(false);"

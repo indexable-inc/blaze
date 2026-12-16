@@ -82,18 +82,13 @@ impl<'t> ast::IfExpr<'t> {
     }
 
     pub fn then_branch(self) -> Option<ast::BlockExpr<'t>> {
-        match support::children(self.syntax).nth(1)? {
-            ast::Expr::BlockExpr(block) => Some(block),
-            _ => None,
-        }
+        let block = self.syntax.children().filter(|it| ast::Expr::can_cast(it.kind())).nth(1)?;
+        ast::BlockExpr::cast(block)
     }
 
     pub fn else_branch(self) -> Option<ElseBranch<'t>> {
-        match support::children(self.syntax).nth(2)? {
-            ast::Expr::BlockExpr(block) => Some(ElseBranch::Block(block)),
-            ast::Expr::IfExpr(elif) => Some(ElseBranch::IfExpr(elif)),
-            _ => None,
-        }
+        let branch = self.syntax.children().filter(|it| ast::Expr::can_cast(it.kind())).nth(2)?;
+        ElseBranch::cast(branch)
     }
 }
 

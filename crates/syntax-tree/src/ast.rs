@@ -16,11 +16,10 @@
 use core::{
     fmt,
     hash::{Hash, Hasher},
-    iter::successors,
     marker::PhantomData,
 };
 
-use crate::{Language, SyntaxNode, SyntaxNodeChildren, TextRange};
+use crate::{Language, SyntaxNode, SyntaxNodeChildren, TextRange, WalkEvent};
 
 /// The main trait to go from untyped [`SyntaxNode`] to a typed AST. The
 /// conversion itself has zero runtime cost: AST and syntax nodes have exactly
@@ -80,19 +79,34 @@ impl<L: Language> SyntaxNodePtr<L> {
     /// Also returns `None` if `root` is not actually a root (i.e. it has a
     /// parent).
     ///
-    /// The complexity is linear in the depth of the tree and logarithmic in
-    /// tree width. As most trees are shallow, thinking about this as
-    /// `O(log(N))` in the size of the tree is not too wrong!
+    /// An empty range can belong to several siblings. If the first descent
+    /// misses, resolving it may visit all nodes touching the offset and
+    /// their immediate children.
     pub fn try_to_node(&self, root: &SyntaxNode<L>) -> Option<SyntaxNode<L>> {
         if root.parent().is_some() {
             return None;
         }
-        if let Some(found) = root.flat_node_at_range(self.range, L::kind_to_raw(self.kind)) {
+        let found = root.descendant_at_range(self.range, self.kind);
+        if found.is_some() || !self.range.is_empty() {
             return found;
         }
-        // clone: the walk's owned first cursor, for an empty range only; a count bump
-        successors(Some(root.clone()), |node| node.child_or_token_at_range(self.range)?.into_node())
-            .find(|it| it.text_range() == self.range && it.kind() == self.kind)
+        // At a boundary either adjacent subtree can contain the empty node.
+        // Prune on entry, before a lazy node outside the offset expands.
+        let mut walk = root.preorder();
+        while let Some(event) = walk.next() {
+            if let WalkEvent::Enter(node) = event {
+                let range = node.text_range();
+                if range.start() > self.range.start() {
+                    break;
+                }
+                if !range.contains_range(self.range) {
+                    walk.skip_subtree();
+                } else if range == self.range && node.kind() == self.kind {
+                    return Some(node);
+                }
+            }
+        }
+        None
     }
 
     /// Casts this to an [`AstPtr`] to the given node type if possible.

@@ -56,8 +56,17 @@ fn changes_scope(stream: &TokenStream<'_>, start: usize, end: usize) -> bool {
 
 fn fresh_ident(stream: &TokenStream<'_>, base: &str) -> String {
     let mut name = base.to_owned();
-    while (0..stream.tokens().len()).any(|at| is_ident(stream, at, &name)) {
-        name.push('_');
+    for (at, token) in stream.tokens().iter().enumerate() {
+        if matches!(token.kind, TokenKind::Ident { .. }) {
+            let ident = stream.text_at(at);
+            if ident.len() >= name.len()
+                && ident.strip_prefix(base).is_some_and(|tail| tail.bytes().all(|byte| byte == b'_'))
+            {
+                name.clear();
+                name.push_str(ident);
+                name.push('_');
+            }
+        }
     }
     name
 }
@@ -187,7 +196,7 @@ fn emit_projection(
     let _ = write!(out, "#[doc(hidden)] {vis} struct {name}{generics}");
     match plan.shape {
         FieldsShape::Named => { let _ = write!(out, "{where_clause} {{"); }
-        _ => out.push('('),
+        FieldsShape::Tuple | FieldsShape::Unit => out.push('('),
     }
     for field in fields {
         let _ = write!(out, "{} ", field.vis);
@@ -207,7 +216,7 @@ fn emit_projection(
     }
     match plan.shape {
         FieldsShape::Named => out.push('}'),
-        _ => { let _ = write!(out, "){where_clause};"); }
+        FieldsShape::Tuple | FieldsShape::Unit => { let _ = write!(out, "){where_clause};"); }
     }
 }
 

@@ -14,7 +14,7 @@
 #[global_allocator]
 static ALLOC: blaze_alloc_count::Counting = blaze_alloc_count::Counting;
 
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "cursor roots use intrusive reference counting")]
 pub mod cursor;
 
 pub mod api;

@@ -62,6 +62,7 @@ fn jobserver_returns_a_dead_childs_tokens_by_count_and_is_its_owners_alone() {
     // A run whose child takes two tokens and is killed holding them.
     let lent = server.lend().unwrap_or_else(|e| panic!("{e}"));
     let other = server.lend().unwrap_or_else(|e| panic!("{e}"));
+    assert!(server.end().is_err(), "shutdown must preserve active leases");
     {
         let mut child = client(server.fifo());
         assert_eq!(take(&mut child, 2), 2);
@@ -95,6 +96,10 @@ fn jobserver_returns_a_dead_childs_tokens_by_count_and_is_its_owners_alone() {
     server.end().unwrap_or_else(|e| panic!("{e}"));
     assert!(std::fs::metadata(server.fifo()).is_err(), "the fifo is removed at the end");
     assert!(server.lend().is_err(), "no run is lent after the end");
+    let next = Jobserver::new(JobserverOpts { work: &work, workers: NonZeroU32::MIN, id: 7 }).expect("reuse id");
+    server.end().expect("repeat shutdown");
+    drop(client(next.fifo()));
+    next.end().expect("next shutdown");
     println!("jobserver: 3 tokens at rest, 2 kept by a killed child returned by count, fifo removed");
     _ = std::fs::remove_dir_all(&work);
 }

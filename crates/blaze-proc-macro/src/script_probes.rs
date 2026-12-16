@@ -17,13 +17,7 @@
 //! new front end, a new list of implemented features or new target definitions run the
 //! scripts that probe again (rule 21).
 
-use std::{
-    ptr,
-    sync::{
-        Arc,
-        atomic::{AtomicPtr, AtomicUsize, Ordering},
-    },
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 use blaze_build_script::guarded::GuardedVec;
 use blaze_build_script::probe_ask::Snippet;
@@ -94,45 +88,22 @@ impl ProbeStore for DirStore {
     }
 }
 
-struct ProbeRow {
-    key: ProbeKey,
-    bytes: Vec<u8>,
-    next: *mut ProbeRow,
-}
-
-/// Answers held in memory, for a run without a store folder and for tests; [`Self::len`] is
-/// how many records were written.
+/// In-memory write-once answers. A single map operation decides publication,
+/// so readers observe the same rows as len() and no raw nodes need reclamation.
 pub struct MemProbeStore {
-    head: AtomicPtr<ProbeRow>,
-    count: AtomicUsize,
+    rows: blaze_core::lock::Lock<BTreeMap<ProbeKey, Arc<[u8]>>>,
 }
-
-// SAFETY: `ProbeRow` owns `(ProbeKey, Vec<u8>)` and moves across threads via Acquire/Release CAS.
-unsafe impl Send for MemProbeStore {}
-// SAFETY: Published nodes are immutable until `Drop` frees them under exclusive `&mut self`.
-unsafe impl Sync for MemProbeStore {}
 
 impl Default for MemProbeStore {
     fn default() -> Self {
-        Self { head: AtomicPtr::new(ptr::null_mut()), count: AtomicUsize::new(0) }
-    }
-}
-
-impl Drop for MemProbeStore {
-    fn drop(&mut self) {
-        let mut cur = *self.head.get_mut();
-        while !cur.is_null() {
-            // SAFETY: `&mut self` guarantees exclusive ownership; every node came from `Box::into_raw`.
-            let row = unsafe { Box::from_raw(cur) };
-            cur = row.next;
-        }
+        Self { rows: blaze_core::lock::Lock::new("build script probe answers", BTreeMap::new()) }
     }
 }
 
 impl MemProbeStore {
     /// How many records are held.
     pub fn len(&self) -> usize {
-        self.count.load(Ordering::Acquire)
+        self.rows.lock().len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -142,49 +113,14 @@ impl MemProbeStore {
 
 impl ProbeStore for MemProbeStore {
     fn get<'a>(&self, key: &ProbeKey, alloc: Alloc<'a>) -> Result<Option<GuardedVec<'a, u8>>, ProbeStoreError> {
-        let mut cur = self.head.load(Ordering::Acquire);
-        while !cur.is_null() {
-            // SAFETY: Published nodes live until `self` is dropped.
-            let row = unsafe { &*cur };
-            if row.key == *key {
-                return Ok(Some(GuardedVec::from_slice_in(&row.bytes, alloc)));
-            }
-            cur = row.next;
-        }
-        Ok(None)
+        let held = self.rows.lock().get(key).cloned();
+        Ok(held.map(|bytes| GuardedVec::from_slice_in(&bytes, alloc)))
     }
 
     fn put(&self, key: &ProbeKey, bytes: &[u8]) -> Result<(), ProbeStoreError> {
-        let node = Box::into_raw(Box::new(ProbeRow {
-            key: *key,
-            bytes: bytes.to_vec(),
-            next: ptr::null_mut(),
-        }));
-        let mut checked_to: *mut ProbeRow = ptr::null_mut();
-        loop {
-            let head = self.head.load(Ordering::Acquire);
-            let mut cur = head;
-            while cur != checked_to {
-                // SAFETY: Published nodes in `head..checked_to` live until `self` drops.
-                let row = unsafe { &*cur };
-                if row.key == *key {
-                    let equal = row.bytes.as_slice() == bytes;
-                    // SAFETY: `node` was never published; reclaim it here.
-                    drop(unsafe { Box::from_raw(node) });
-                    return if equal { Ok(()) } else { Err(ProbeStoreError::Twice(*key)) };
-                }
-                cur = row.next;
-            }
-            // SAFETY: `node` is unlinked and exclusively owned here.
-            unsafe { (*node).next = head };
-            match self.head.compare_exchange_weak(head, node, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => {
-                    self.count.fetch_add(1, Ordering::Release);
-                    return Ok(());
-                }
-                Err(_) => checked_to = head,
-            }
-        }
+        let incoming = Arc::<[u8]>::from(bytes);
+        let held = self.rows.lock().entry(*key).or_insert(incoming).clone();
+        if held.as_ref() == bytes { Ok(()) } else { Err(ProbeStoreError::Twice(*key)) }
     }
 }
 
@@ -261,8 +197,9 @@ pub fn answer_probe_keyed(
     let key = match &probe {
         probe_check::Probe::Asks(question) => question.key(&probes.checker.id()).0,
         probe_check::Probe::Version { verbose, host } => {
-            let mut h = blaze_ids::Hasher::new("blaze build-script probe version key 1");
-            h.update(&[u8::from(*verbose)]).part(host.as_bytes());
+            let mut h = blaze_ids::Hasher::new("blaze build-script probe version key 2");
+            h.update(&[u8::from(*verbose)]).part(host.as_bytes())
+                .part(blaze_build_script::probe::version(*verbose, host, alloc).as_str().as_bytes());
             h.finish()
         }
         probe_check::Probe::Rejected { stderr } => {

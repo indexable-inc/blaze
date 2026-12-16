@@ -18,6 +18,21 @@ pub(crate) mod zerocopy_derive;
 #[cfg(test)]
 mod tests;
 
+// These attribute patches render their input as text. A nested macro can
+// observe its original span (line!, column!, or a user macro forwarding to
+// either), which the re-lexed wrapper no longer has.
+fn check_attribute_spans(stream: &blaze_expand::TokenStream<'_>) -> Result<(), crate::comptime_patch::Declined> {
+    use crate::comptime_patch::{Declined, is_any_ident, is_punct};
+    for at in 1..stream.len() {
+        if is_punct(stream, at, '!') && is_any_ident(stream, at - 1)
+            && matches!(stream.tokens().get(at + 1).map(|token| token.kind), Some(blaze_expand::TokenKind::Open(_)))
+        {
+            return Err(Declined::HygieneSensitive);
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PatchKind {
     ProcMacro,

@@ -1,8 +1,8 @@
 {
   "crate": "syntax",
-  "status": "dirty",
-  "wave": 2,
-  "last_pr": 3881,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3926,
   "fixed": [
     {
       "pr": 3866,
@@ -30,16 +30,51 @@
         "crates/syntax/src/parsing/reparsing.rs",
         "crates/syntax/src/view/traits.rs"
       ]
+    },
+    {
+      "pr": 3926,
+      "lane": "H48",
+      "severity": "P1",
+      "summary": "Harden incremental reparsing, parser event depth, image syntax-kind/lazy-block/error-table validation, literal decoding, iterative AST/view/precedence walks, and validation caching",
+      "mechanism": "Required full reparse on frontmatter fence changes, compared token jointness, re-evaluated outline bodies, and coalesced overlapping edits in reparsing.rs; rejected unbalanced parser event depth/roots in parsing.rs; validated stored SyntaxKind discriminants, lazy blocks, literal/path-segment structure, and checked error-table allocations in image.rs; unified raw/C-string literal decoding and delimiter bounds across ast/view/c_string; replaced recursive metadata/precedence walks with iterative loops and fixed precedence/let-else rules; cached && let chain validation in validation.rs; hardened fuzz.rs oracle; removed finite-enum wildcards.",
+      "files": [
+        "crates/syntax/src/algo.rs",
+        "crates/syntax/src/ast/expr_ext.rs",
+        "crates/syntax/src/ast/generated.rs",
+        "crates/syntax/src/ast/generated/nodes.rs",
+        "crates/syntax/src/ast/node_ext.rs",
+        "crates/syntax/src/ast/prec.rs",
+        "crates/syntax/src/ast/token_ext.rs",
+        "crates/syntax/src/builtin_attrs.rs",
+        "crates/syntax/src/c_string.rs",
+        "crates/syntax/src/fuzz.rs",
+        "crates/syntax/src/image.rs",
+        "crates/syntax/src/parsing.rs",
+        "crates/syntax/src/parsing/reparsing.rs",
+        "crates/syntax/src/syntax_node.rs",
+        "crates/syntax/src/tests.rs",
+        "crates/syntax/src/util.rs",
+        "crates/syntax/src/utils.rs",
+        "crates/syntax/src/validation.rs",
+        "crates/syntax/src/view.rs",
+        "crates/syntax/src/view/expr_ext.rs",
+        "crates/syntax/src/view/generated.rs",
+        "crates/syntax/src/view/generated/nodes.rs",
+        "crates/syntax/src/view/node_ext.rs",
+        "crates/syntax/src/view/prec.rs",
+        "crates/syntax/src/view/token_ext.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Two waves landed (#3866, #3881); awaiting final clean sign-off check."
+    "notes": "Three waves landed (#3866, #3881, #3926); AST and view layers have verified parity and zero known P0/P1s."
   },
   "conclusions": [
     "LiteralKind::FString and RegexString are exhaustively handled in AST/view literal helpers and validation (#3866).",
-    "Embedded syntax images validate bounds, alignment, and UTF-8; covering() is O(log N) binary search (#3881)."
+    "Embedded syntax images validate bounds, alignment, UTF-8, SyntaxKind discriminants, lazy blocks, structural invariants, and checked error-table allocations; covering() is O(log N) (#3881, #3926).",
+    "Incremental reparsing handles frontmatter fences, token jointness, outline bodies, and coalesced edits without quadratic rescanning; AST/view metadata and precedence walks are iterative (#3926)."
   ]
 }

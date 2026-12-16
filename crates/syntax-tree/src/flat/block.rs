@@ -26,11 +26,12 @@ use core::{
     fmt,
     hash::{Hash, Hasher},
     marker::PhantomData,
-    mem::{align_of, needs_drop, size_of},
+    mem::{align_of, needs_drop, size_of, size_of_val},
     ops::{Deref, DerefMut},
     ptr::{self, NonNull},
     slice,
 };
+use std::boxed::Box;
 
 use blaze_bytes::Bytes;
 use blaze_mem::{Kept, Tag};
@@ -101,9 +102,19 @@ pub(super) fn bytes_of<T: Plain>(values: &[T]) -> &[u8] {
 /// The bytes a block needs for `len` `T`s placed after `bytes` bytes of columns, as
 /// [`Block::put`] and [`Block::fill`] place them: at the next multiple of `T`'s alignment.
 pub(super) fn room<T>(bytes: usize, len: usize) -> usize {
+    column_range::<T>(bytes, len).end
+}
+
+fn column_range<T>(bytes: usize, len: usize) -> core::ops::Range<usize> {
     let size = len.checked_mul(size_of::<T>()).expect("a column of under usize::MAX bytes");
-    let at = bytes.next_multiple_of(align_of::<T>());
-    at.checked_add(size).expect("a block of under usize::MAX bytes")
+    let at = Layout::from_size_align(bytes, align_of::<T>())
+        .expect("aligned column offset exceeds isize::MAX")
+        .pad_to_align()
+        .size();
+    let end = at.checked_add(size)
+        .filter(|&end| end <= isize::MAX as usize)
+        .expect("column end exceeds isize::MAX");
+    at..end
 }
 
 /// One allocation of `size` bytes, aligned to [`ALIGN`], that columns are placed in one after
@@ -133,7 +144,8 @@ impl Block {
     pub(super) fn new(size: usize) -> Block {
         let tag = budget::now();
         if size == 0 {
-            let ptr = NonNull::<u64>::dangling().cast();
+            // AtomicU64 has eight-byte alignment even where u64 only requires four.
+            let ptr = NonNull::<core::sync::atomic::AtomicU64>::dangling().cast();
             return Block { ptr, size, filled: 0, tag, held: None };
         }
         let layout =
@@ -206,8 +218,8 @@ impl Block {
     /// Room for `len` `T`s past every column placed so far, aligned for `T`.
     fn place<T>(&mut self, len: usize) -> NonNull<T> {
         const { assert!(align_of::<T>() <= ALIGN && !needs_drop::<T>()) };
-        let at = self.filled.next_multiple_of(align_of::<T>());
-        let end = room::<T>(self.filled, len);
+        let range = column_range::<T>(self.filled, len);
+        let (at, end) = (range.start, range.end);
         assert!(end <= self.size, "a column of {len} past its block's {} bytes", self.size);
         self.filled = end;
         // SAFETY: `at <= end <= size` (the assert above): the offset is in the allocation or one
@@ -352,6 +364,7 @@ impl<T: fmt::Debug> fmt::Debug for Col<T> {
 #[cfg(test)]
 mod tests {
     use core::{mem::size_of, ops::Range};
+    use std::{vec, vec::Vec};
 
     use blaze_bytes::Bytes;
     use blaze_ids::rng::SplitMix64;
@@ -396,7 +409,6 @@ mod tests {
     }
 
     /// Every column of `tree` copied out, the `Vec`-per-column layout the block replaced.
-    #[allow(clippy::type_complexity)]
     fn columns(
         tree: &FlatTree,
     ) -> (Vec<Vec<u32>>, Vec<Vec<u64>>, Vec<Vec<(u32, u32)>>, Vec<(u32, u16)>, Vec<u128>) {

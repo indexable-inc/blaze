@@ -55,10 +55,19 @@ pub(crate) struct Decoded {
 /// numbers u32 LE, strings length-first.
 pub(crate) fn decode_full(bytes: &[u8]) -> Result<Decoded, Malformed> {
     let ends = |err: cursor::Error| Malformed::EndsAt(err.at);
+    let flag = |r: &mut cursor::Reader<'_>, field: &'static str| match r.u8().map_err(ends)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(Malformed::Invalid(field)),
+    };
     let text = |r: &mut cursor::Reader<'_>, what: &'static str| -> Result<String, Malformed> {
         r.str_u32().map(str::to_owned).map_err(|err| match err.wanted {
             cursor::Wanted::Utf8 { .. } => Malformed::NotUtf8(what),
-            _ => Malformed::EndsAt(err.at),
+            cursor::Wanted::Bytes { .. }
+            | cursor::Wanted::Leb(_)
+            | cursor::Wanted::Nul { .. }
+            | cursor::Wanted::Count { .. }
+            | cursor::Wanted::End { .. } => Malformed::EndsAt(err.at),
         })
     };
     let mut r = cursor::Reader::new(bytes);
@@ -70,47 +79,45 @@ pub(crate) fn decode_full(bytes: &[u8]) -> Result<Decoded, Malformed> {
     for _ in 0..argc {
         argv.push(text(&mut r, "an argument")?);
     }
-    let env_clear = r.u8().map_err(ends)? != 0;
+    let env_clear = flag(&mut r, "env_clear flag")?;
     let mut env_ops = Vec::new();
     // Each operation takes at least nine bytes, so a count past the request's length ends at
     // its end (`EndsAt`) rather than growing the list without bound.
     for _ in 0..r.u32().map_err(ends)? {
-        let set = r.u8().map_err(ends)? != 0;
+        let set = flag(&mut r, "environment operation")?;
         let name = text(&mut r, "an environment name")?;
         let value = text(&mut r, "an environment value")?;
         env_ops.push((set, name, value));
     }
-    let has_cwd = r.u8().map_err(ends)? != 0;
+    let has_cwd = flag(&mut r, "folder flag")?;
     let cwd = text(&mut r, "the folder")?;
+    if !has_cwd && !cwd.is_empty() {
+        return Err(Malformed::Invalid("folder without a folder flag"));
+    }
     let stdin = r.bytes_u32().map_err(ends)?.to_vec();
     let &modes = r.array::<2>().map_err(ends)?;
+    r.finish().map_err(|_| Malformed::Invalid("trailing bytes after output modes"))?;
     Ok(Decoded { argv, env_clear, env_ops, cwd: has_cwd.then_some(cwd), stdin, modes })
 }
 
 /// The child's environment by std's `Command` semantics: the script's own unless `env_clear`,
 /// then each operation in order (a set inserts or replaces, an unset removes); sorted by name.
 pub(crate) fn child_env(script_env: &[(String, String)], d: &Decoded) -> Vec<(String, String)> {
-    let mut env: Vec<(String, String)> = if d.env_clear { Vec::new() } else { script_env.to_vec() };
-    env.sort_by(|a, b| a.0.cmp(&b.0));
-    // A name given twice in the script's list keeps its last value, as a later `env` call does.
-    env.dedup_by(|later, earlier| {
-        let same = later.0 == earlier.0;
-        if same {
-            core::mem::swap(&mut earlier.1, &mut later.1);
-        }
-        same
-    });
-    for (set, name, value) in &d.env_ops {
-        match (env.binary_search_by(|(have, _)| have.as_str().cmp(name.as_str())), *set) {
-            (Ok(at), true) => env[at].1.clone_from(value),
-            (Err(at), true) => env.insert(at, (name.clone(), value.clone())),
-            (Ok(at), false) => {
-                env.remove(at);
-            }
-            (Err(_), false) => {}
+    // Apply updates in order without shifting a sorted vector for every insert or removal.
+    let mut env = std::collections::BTreeMap::new();
+    if !d.env_clear {
+        for (name, value) in script_env {
+            env.insert(name.as_str(), value.as_str());
         }
     }
-    env
+    for (set, name, value) in &d.env_ops {
+        if *set {
+            env.insert(name.as_str(), value.as_str());
+        } else {
+            env.remove(name.as_str());
+        }
+    }
+    env.into_iter().map(|(name, value)| (name.to_owned(), value.to_owned())).collect()
 }
 
 /// Which answerer takes a spawn ([`route`]). (No derives: `Fact` is W5's, whose derives this
@@ -176,10 +183,10 @@ pub(crate) fn route_with_stdin<'s>(
     if shell_git || git_words(name, args).is_some() {
         return Route::Git;
     }
-    if let Some(fact) = facts::question(name, args)
-        && !((has_stdin || is_path_qualified) && matches!(fact, Fact::CcProbe { .. }))
-    {
-        return Route::Fact(fact);
+    if let Some(fact) = facts::question(name, args) {
+        if !((has_stdin || is_path_qualified) && matches!(fact, Fact::CcProbe { .. })) {
+            return Route::Fact(fact);
+        }
     }
     if (probe::is_deferred_tool(program, args) || (has_stdin && probe::is_c_tool(name))) && c_mode == CMode::Deferred {
         return Route::Deferred;
@@ -597,7 +604,7 @@ impl ScriptSandbox {
     /// stdout joins the script's own through the line limit (a child's `cargo:` lines count
     /// as the script's, as under cargo); a pipe (2) goes back in the reply; null (1) is
     /// dropped; a file (3) is refused by name.
-    fn deliver(&mut self, program: &str, modes: [u8; 2], code: i32, stdout: &[u8], stderr: &[u8]) -> Result<(), Stop> {
+    pub(crate) fn deliver(&mut self, program: &str, modes: [u8; 2], code: i32, stdout: &[u8], stderr: &[u8]) -> Result<(), Stop> {
         let mut reply_out: &[u8] = &[];
         let mut reply_err: &[u8] = &[];
         for (stream, (mode, bytes)) in ["stdout", "stderr"].into_iter().zip([(modes[0], stdout), (modes[1], stderr)]) {
@@ -833,7 +840,11 @@ impl ScriptSandbox {
             for (key, value) in child_env(&script.env, spawned) {
                 env.push((text(&key), text(&value)));
             }
-            let cwd = spawned.cwd.clone().unwrap_or_else(|| script.cwd());
+            let cwd = match spawned.cwd.as_deref() {
+                None => script.cwd(),
+                Some(path) if path.is_empty() || path.starts_with('/') => path.to_owned(),
+                Some(path) => format!("{}/{path}", script.cwd()),
+            };
             let stdin = cap::Vec::from_slice(&spawned.stdin);
             let mut reads = cap::Vec::new();
             reads.push(Input::Tree { path: text(script.root.seen().mount()), digest: tree_digest(tree) });
@@ -1007,14 +1018,18 @@ impl ScriptSandbox {
                 }
                 None => match self.out.get(rel) {
                     Some(Some(old)) => {
+                        if self.out_file_open(rel) {
+                            return Err(self.refuse(Refusal::Path(format!("the spawned `{program}` removed {path}, which the script still has open"))));
+                        }
                         let len = old.len() as u64;
                         self.out.edit().remove(rel);
                         self.out_bytes -= len;
                     }
-                    Some(None) if self.out.keys().any(|key| key.len() > rel.len() && key.starts_with(rel) && key.as_bytes()[rel.len()] == b'/') => {
-                        return Err(self.refuse(Refusal::Path(format!("the spawned `{program}` removed {path}, a folder of OUT_DIR that is not empty"))));
-                    }
                     Some(None) => {
+                        let prefix = format!("{rel}/");
+                        if self.out.range(prefix.clone()..).next().is_some_and(|(key, _)| key.starts_with(prefix.as_str())) {
+                            return Err(self.refuse(Refusal::Path(format!("the spawned `{program}` removed {path}, a folder of OUT_DIR that is not empty"))));
+                        }
                         self.out.edit().remove(rel);
                     }
                     None => {

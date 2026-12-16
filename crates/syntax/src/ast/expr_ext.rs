@@ -89,18 +89,13 @@ impl ast::IfExpr {
     }
 
     pub fn then_branch(&self) -> Option<ast::BlockExpr> {
-        match support::children(self.syntax()).nth(1)? {
-            ast::Expr::BlockExpr(block) => Some(block),
-            _ => None,
-        }
+        let block = self.syntax().children().filter(|it| ast::Expr::can_cast(it.kind())).nth(1)?;
+        ast::BlockExpr::cast(block)
     }
 
     pub fn else_branch(&self) -> Option<ElseBranch> {
-        match support::children(self.syntax()).nth(2)? {
-            ast::Expr::BlockExpr(block) => Some(ElseBranch::Block(block)),
-            ast::Expr::IfExpr(elif) => Some(ElseBranch::IfExpr(elif)),
-            _ => None,
-        }
+        let branch = self.syntax().children().filter(|it| ast::Expr::can_cast(it.kind())).nth(2)?;
+        ElseBranch::cast(branch)
     }
 }
 
@@ -162,12 +157,21 @@ fn if_condition_with_if_inside() {
     assert_eq!(else_.syntax().text(), r#"{ "else" }"#);
 }
 
+// A token classifier recognizes a subset of SyntaxKind. Other tokens have no
+// entry (including trivia interleaved with the operator).
+macro_rules! classify_token {
+    ($kind:expr, $missing:expr; $($key:expr => $value:expr,)+) => {{
+        let kind = $kind;
+        $(if kind == $key { $value } else)+ { $missing }
+    }};
+}
+pub(crate) use classify_token;
+
 pub(crate) fn unary_op(kind: SyntaxKind) -> Option<UnaryOp> {
-    match kind {
+    classify_token! { kind, None;
         T![*] => Some(UnaryOp::Deref),
         T![!] => Some(UnaryOp::Not),
         T![-] => Some(UnaryOp::Neg),
-        _ => None,
     }
 }
 
@@ -202,8 +206,11 @@ fn test_prefix_expr_with_attr() {
 }
 
 pub(crate) fn binary_op(kind: SyntaxKind) -> Option<BinaryOp> {
+    if kind.is_trivia() {
+        return None;
+    }
     #[rustfmt::skip]
-    let op = match kind {
+    let op = classify_token! { kind, return None;
         T![||] => BinaryOp::LogicOp(LogicOp::Or),
         T![&&] => BinaryOp::LogicOp(LogicOp::And),
 
@@ -239,8 +246,6 @@ pub(crate) fn binary_op(kind: SyntaxKind) -> Option<BinaryOp> {
 
         T![?:]  => BinaryOp::Coalesce,
         T![|>]  => BinaryOp::Pipe,
-
-        _ => return None,
     };
     Some(op)
 }
@@ -291,10 +296,9 @@ macro_rules! range_details {
     ($syntax:expr) => {
         $syntax.children_with_tokens().enumerate().find_map(|(ix, child)| {
             let token = child.into_token()?;
-            let bin_op = match token.kind() {
+            let bin_op = $crate::ast::expr_ext::classify_token! { token.kind(), return None;
                 T![..] => RangeOp::Exclusive,
                 T![..=] => RangeOp::Inclusive,
-                _ => return None,
             };
             Some((ix, token, bin_op))
         })
@@ -382,7 +386,7 @@ pub enum LiteralKind {
 
 macro_rules! literal_kind {
     ($token:ident, $invalid:expr) => {
-        match $token.kind() {
+        $crate::ast::expr_ext::classify_token! { $token.kind(), $invalid;
             INT_NUMBER => LiteralKind::IntNumber(ast::IntNumber { syntax: $token }),
             FLOAT_NUMBER => LiteralKind::FloatNumber(ast::FloatNumber { syntax: $token }),
             STRING => LiteralKind::String(ast::String { syntax: $token }),
@@ -394,7 +398,6 @@ macro_rules! literal_kind {
             BYTE => LiteralKind::Byte(ast::Byte { syntax: $token }),
             TRUE_KW => LiteralKind::Bool(true),
             FALSE_KW => LiteralKind::Bool(false),
-            _ => $invalid,
         }
     };
 }
@@ -454,14 +457,13 @@ macro_rules! standalone_block {
     ($syntax:expr) => {{
         let block = $syntax;
         match block.parent() {
-            Some(parent) => match parent.kind() {
-                FOR_EXPR | IF_EXPR => parent
+            Some(parent) if matches!(parent.kind(), FOR_EXPR | IF_EXPR | WHILE_EXPR) => {
+                parent
                     .children()
                     .find(|it| ast::Expr::can_cast(it.kind()))
-                    .is_none_or(|it| it == *block),
-                LET_ELSE | FN | WHILE_EXPR | LOOP_EXPR | CONST_BLOCK_PAT => false,
-                _ => true,
-            },
+                    .is_none_or(|it| it == *block)
+            }
+            Some(parent) => !matches!(parent.kind(), LET_ELSE | FN | LOOP_EXPR | CONST_BLOCK_PAT),
             None => true,
         }
     }};

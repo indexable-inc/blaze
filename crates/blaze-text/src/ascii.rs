@@ -112,8 +112,7 @@ impl<const N: usize> Ascii<N> {
     /// Digit `d` of `table` before the first.
     #[inline(always)]
     pub(crate) fn front_digit(&mut self, table: &[u8; 16], d: usize) {
-        self.start -= 1;
-        self.bytes[self.start] = table[d];
+        self.front(table[d]);
     }
 
     #[inline(always)]

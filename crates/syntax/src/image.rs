@@ -161,73 +161,24 @@ pub fn read_with_verification(
     if record[messages_end..tree_at].iter().any(|&byte| byte != 0) {
         return Err(wrong("nonzero parse record padding"));
     }
-    // FlatTree layout 1 has eight fixed words and sixteen offset/count pairs.
-    // Its decoder allocates the kept slots before validating the hash column
-    // (third pair). Bound that allocation by this record, not the whole image.
+    // Only the enclosing record length and expander settings are parse-specific.
+    // FlatTree checks all columns and nested records before exposing any element.
     const _: () = assert!(syntax_tree::IMAGE_LAYOUT == 1);
-    const TREE_HEAD: usize = (8 + 2 * 16) * 4;
     let stored = &record[tree_at..];
-    let word = |bytes: &[u8], n: usize| {
-        size(u32_at(bytes, n * 4).ok_or(wrong("truncated embedded tree field"))?)
-    };
-    let validate_tree = |tree: &[u8]| {
-        if tree.len() < TREE_HEAD || word(tree, 1)? != tree.len()
-            || tree.len() % 8 != 0 || tree.as_ptr().align_offset(8) != 0
-        {
-            return Err(wrong("invalid embedded tree length or alignment"));
-        }
-        let hashes = word(tree, 12)?;
-        let kept = word(tree, 13)?;
-        if hashes < TREE_HEAD || hashes > tree.len() || kept > (tree.len() - hashes) / 16 {
-            return Err(wrong("embedded tree hashes outside their record"));
-        }
-        Ok(())
-    };
-    validate_tree(stored)?;
-    let data = parsing::lazy_data(edition, extensions, verification);
-    if word(stored, 3)? == 1 {
-        if !outline || u32_at(stored, 16) != Some(data) {
-            return Err(wrong("lazy bodies with incompatible parse settings"));
-        }
-        // The decoder reads each part recursively before rejecting nested lazy trees.
-        // Validate the single permitted level and its allocation bounds first.
-        let table = |index, width: usize| {
-            let start = word(stored, index)?;
-            let count = word(stored, index + 1)?;
-            let end = count.checked_mul(width).and_then(|len| start.checked_add(len))
-                .ok_or(wrong("embedded table overflow"))?;
-            stored.get(start..end).ok_or(wrong("embedded table outside tree"))
-        };
-        let errors = table(36, 16)?;
-        let mut first = 0usize;
-        let mut previous = TREE_HEAD;
-        for row in table(34, 24)?.chunks_exact(24) {
-            let start = word(row, 1)?;
-            let end = start.checked_add(word(row, 2)?).ok_or(wrong("body length overflow"))?;
-            let part = stored.get(start..end).ok_or(wrong("body outside tree"))?;
-            if start < previous || end > word(stored, 34)? || word(part, 3)? != 0 {
-                return Err(wrong("overlapping or nested lazy body"));
-            }
-            validate_tree(part)?;
-            previous = end;
-            if word(row, 3)? != first {
-                return Err(wrong("nonconsecutive body errors"));
-            }
-            first = first.checked_add(word(row, 4)?).ok_or(wrong("body error count overflow"))?;
-        }
-        if first != errors.len() / 16 {
-            return Err(wrong("inconsistent body error count"));
-        }
-        for row in errors.chunks_exact(16) {
-            if text.as_str().get(word(row, 0)?..word(row, 1)?).is_none() {
-                return Err(wrong("body error outside source character boundaries"));
-            }
-        }
+    if u32_at(stored, 4) != Some(head[9]) {
+        return Err(wrong("invalid embedded tree length"));
+    }
+    if u32_at(stored, 12) == Some(1)
+        && (!outline || u32_at(stored, 16) != Some(parsing::lazy_data(edition, extensions, verification)))
+    {
+        return Err(wrong("lazy bodies with incompatible parse settings"));
     }
     let text_len = TextSize::try_from(text.len()).map_err(|_| wrong("source too long"))?;
     let whole = TextRange::up_to(text_len);
     let rows = &record[rows..messages];
     let messages = &record[messages..messages_end];
+    core::alloc::Layout::array::<SyntaxError>(count)
+        .map_err(|_| wrong("too many parse errors"))?;
     // alloc: the parse's errors, as parsing makes them
     let mut errors = Vec::with_capacity(count);
     let mut next = 0usize;
@@ -261,6 +212,70 @@ pub fn read_with_verification(
         || tree.kind(0) != file || tree.range(0) != whole
     {
         return Err(wrong("a tree that is not a file of this text's length"));
+    }
+    // Validation calls infallible AST accessors. Check the direct edges
+    // those accessors require, without forcing unparsed bodies.
+    let check_nodes = |flat: &FlatTree| {
+        use crate::{AstNode, ast::AnyAttr};
+        use SyntaxKind::{FALSE_KW, F_STRING, REGEX_STRING, TRUE_KW};
+
+        // Check all raw kinds before converting even a forward child reference.
+        for at in 0..flat.len() {
+            let raw = flat.kind(at).0;
+            if raw <= SyntaxKind::EOF as u16 || raw >= SyntaxKind::__LAST as u16
+                || raw == SyntaxKind::LAZY_BODY as u16
+            {
+                return Err(wrong("invalid stored Rust syntax kind"));
+            }
+        }
+        for node in 0..flat.len() {
+            let raw = flat.kind(node).0;
+            if raw == SyntaxKind::PATH_SEGMENT as u16 {
+                let parent = flat.parent(node).filter(|&p| p < node);
+                if parent.is_none_or(|p| flat.kind(p).0 != SyntaxKind::PATH as u16) {
+                    return Err(wrong("stored path segment outside a path"));
+                }
+            } else if raw == SyntaxKind::LITERAL as u16 {
+                let leading = flat.children_with_tokens(node).find(|&child| {
+                    let kind = SyntaxKind::from(flat.kind(child).0);
+                    !AnyAttr::can_cast(kind) && !kind.is_trivia()
+                });
+                let valid = leading.is_some_and(|child| {
+                    let kind = SyntaxKind::from(flat.kind(child).0);
+                    flat.is_token(child)
+                        && (kind.is_literal()
+                            || matches!(kind, TRUE_KW | FALSE_KW | F_STRING | REGEX_STRING))
+                });
+                if !valid {
+                    return Err(wrong("stored literal lacks a leading literal token"));
+                }
+            }
+        }
+        Ok(())
+    };
+    check_nodes(&tree)?;
+    let mut previous_end = TextSize::new(0);
+    for node in tree.lazies() {
+        if !tree.is_lazy(node) || tree.kind(node).0 != SyntaxKind::BLOCK_EXPR as u16 {
+            return Err(wrong("lazy node is not a block"));
+        }
+        let range = tree.range(node);
+        if range.start() < previous_end {
+            return Err(wrong("overlapping lazy blocks"));
+        }
+        previous_end = range.end();
+        if tree.is_parsed(node) {
+            check_nodes(tree.part(node))?;
+        } else {
+            // Expansion requires exactly one complete block. An arbitrary
+            // source slice can otherwise make the reparser stop short.
+            let body = text.as_str().get(Range::<usize>::from(range))
+                .ok_or(wrong("lazy block outside source character boundaries"))?;
+            let lexed = parser::LexedStr::new(edition, body);
+            if !parsing::braced(&lexed, edition) {
+                return Err(wrong("invalid unparsed block"));
+            }
+        }
     }
     // alloc: the parse's shared tree, once per file read
     let tree = Tree::new(Arc::new(tree));

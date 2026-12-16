@@ -183,7 +183,9 @@ impl Table {
         let inside = |at: usize, len: usize| at >= data_at && at.checked_add(len).is_some_and(|end| end <= body.len());
         for list in 0..lists {
             let entry = lists_at + list * LIST;
-            if !inside(place_at(&body, entry), u32_at(&body, entry + 8)) {
+            let at = place_at(&body, entry);
+            let len = u32_at(&body, entry + 8);
+            if len < 4 || !inside(at, len) || u32_at(&body, at) != u32_at(&body, entry + 12) {
                 return Err("a read list's place");
             }
         }
@@ -342,7 +344,9 @@ fn dense_produced<'a>(atoms: &Atoms<'_>, list: &[u8], answer: &[u8], edition: Ed
     let (count, runs, rows) = dense_head(&mut c)?;
     let tokens = TokenStream::from_rows(atoms, rows, Ctx::root(edition), alloc).map_err(|error| match error {
         AtomsError::NoSuchAtom { .. } => Corrupt("a token row past the table's atoms"),
-        _ => Corrupt("tokens that do not fit a stream"),
+        AtomsError::CutAtom { .. } | AtomsError::TextNotUtf8 | AtomsError::TextEnd { .. }
+        | AtomsError::TextLeft { .. } | AtomsError::Word { .. } | AtomsError::Suffix { .. }
+        | AtomsError::CutRow { .. } | AtomsError::TooLarge | AtomsError::Stream(_) => Corrupt("tokens that do not fit a stream"),
     })?;
     let mut out = with alloc = alloc { super::new_produced(tokens, reads) };
     for _ in 0..runs {
@@ -539,6 +543,9 @@ fn list_holds(list: &[u8], package: &Package, file: Option<&str>, valued: &Atomi
             return Ok(Valued { holds: false, of_call });
         }
     }
+    if !c.bytes.is_empty() {
+        return Err(Corrupt("bytes after the read list's end"));
+    }
     Ok(Valued { holds: true, of_call })
 }
 
@@ -549,9 +556,11 @@ struct New {
     answer: Bytes,
 }
 
-/// The rows a command ran for one crate, sorted by key then list bytes.
+/// Append in execution order, indexing by key and read-list digest. Sorting once in
+/// `file_of` avoids shifting the entire pending table on every insert.
 struct Pending {
     rows: Vec<New>,
+    index: std::collections::BTreeMap<([u8; 32], [u8; 32]), usize>,
     /// How many of them the last [`CrateResults::keep`] wrote.
     written: usize,
 }
@@ -688,9 +697,10 @@ fn file_of(krate: &ContentId, old: Option<&Atoms<'_>>, rows: &mut Vec<(&[u8], &[
 /// [`DirStore::replaced`]: this command runs the crate's calls again, as the loser of two
 /// commands' keeps does).
 fn read_whole(store: &DirStore, krate: &ContentId) -> Result<Option<Whole>, FilesError> {
-    let mut bytes = match store.files.read(&table_file(krate))? {
+    let (mut bytes, single) = match store.files.read(&table_file(krate))? {
         Held::Absent => return Ok(None),
-        Held::Whole(bytes) => bytes,
+        Held::Whole(bytes) => (bytes, true),
+        Held::Split(bytes) => (bytes, false),
         Held::Replaced => {
             store.replaced.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
@@ -703,10 +713,10 @@ fn read_whole(store: &DirStore, krate: &ContentId) -> Result<Option<Whole>, File
     // A host with no boot fact vouches for nothing: the body is hashed at every open.
     let boot = store.files.boot;
     let mut vouched = false;
-    if let Some(boot) = &boot
-        && let Held::Whole(said) = store.files.read(&whole_file(krate))?
-    {
-        vouched = said.len() == boot.0.len() + SEAL_LEN && said[..boot.0.len()] == boot.0 && said[boot.0.len()..] == bytes[body_len..];
+    if let (true, Some(boot)) = (single, &boot) {
+        if let Held::Whole(said) = store.files.read(&whole_file(krate))? {
+            vouched = said.len() == boot.0.len() + SEAL_LEN && said[..boot.0.len()] == boot.0 && said[boot.0.len()..] == bytes[body_len..];
+        }
     }
     if !vouched && store.plant != RecordPlant::SealSkipped {
         if ContentId::of(TABLE_SEAL, &bytes[..body_len]).0 != bytes[body_len..] {
@@ -762,7 +772,11 @@ pub fn open(store: &DirStore, krate: ContentId, alloc: SharedAlloc<'static>) -> 
     Ok(CrateResults {
         krate,
         table,
-        pending: Lock::new("a crate's proc-macro results of this command", Pending { rows: Vec::new(), written: 0 }),
+        pending: Lock::new("a crate's proc-macro results of this command", Pending {
+            rows: Vec::new(),
+            index: std::collections::BTreeMap::new(),
+            written: 0,
+        }),
         pending_rows: AtomicU64::new(0),
         valued: AtomicU64::new(0),
         alloc,
@@ -838,10 +852,10 @@ impl CrateResults {
             return Ok(None);
         }
         let pending = self.pending(store)?;
-        let first = pending.rows.partition_point(|row| row.key.0 < base.0);
         // Another package of this name may have run the row: its reads are valued here, as a
         // table row's are (a call's own package's hold; a repeat inside one command is rare).
-        for row in pending.rows[first..].iter().take_while(|row| row.key == *base) {
+        for (_, &at) in pending.index.range((base.0, [0; 32])..=(base.0, [u8::MAX; 32])) {
+            let row = &pending.rows[at];
             if list_holds(row.list.0.as_slice(), package, file, &self.valued).map_err(corrupt)?.holds {
                 return produced_of(row.list.0.as_slice(), row.answer.0.as_slice(), edition, alloc).map(Some).map_err(corrupt);
             }
@@ -853,6 +867,9 @@ impl CrateResults {
     /// Another answer under the same key, reads and digests is refused
     /// ([`RecordError::TwoAnswers`], rule 21); the same one again is taken once.
     pub fn insert(&self, store: &DirStore, base: ContentId, produced: &Produced<'_>) -> Result<(), RecordError> {
+        if produced.origins.len() != produced.tokens.len() {
+            return Err(RecordError::Corrupt { base, what: "one origin required per token" });
+        }
         // Each in ONE block of its own length: measured, then written (the 2026-11-18 heap log
         // held 380 MB of answers grown a push at a time, up to twice their length each).
         let mut list_len = 0usize;
@@ -888,15 +905,18 @@ impl CrateResults {
                 return if held.as_slice() == answer.0.as_slice() { Ok(()) } else { Err(RecordError::TwoAnswers { base }) };
             }
         }
+        let key = (base.0, ContentId::of("blaze proc-macro pending read list", list.0.as_slice()).0);
         let mut pending = self.pending(store)?;
-        let at = pending.rows.partition_point(|row| (row.key.0, row.list.0.as_slice()) < (base.0, list.0.as_slice()));
-        if let Some(row) = pending.rows.get(at)
-            && row.key == base
-            && row.list.0.as_slice() == list.0.as_slice()
-        {
+        if let Some(&at) = pending.index.get(&key) {
+            let row = &pending.rows[at];
+            if row.list.0.as_slice() != list.0.as_slice() {
+                return Err(RecordError::Corrupt { base, what: "read-list digest collision" });
+            }
             return if row.answer.0.as_slice() == answer.0.as_slice() { Ok(()) } else { Err(RecordError::TwoAnswers { base }) };
         }
-        pending.rows.insert(at, New { key: base, list, answer });
+        let at = pending.rows.len();
+        pending.rows.push(New { key: base, list, answer });
+        pending.index.insert(key, at);
         self.pending_rows.store(pending.rows.len() as u64, Ordering::Release);
         Ok(())
     }

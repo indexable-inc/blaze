@@ -1,7 +1,5 @@
 //! Precedence representation.
 
-use crate::util::always;
-
 use crate::{
     AstNode, Direction, SyntaxNode, T,
     algo::skip_trivia_token,
@@ -59,7 +57,11 @@ impl ExprPrecedence {
             // We need to wrap all binary like things, thats everything below prefix except for
             // jumps (as those are prefix operations as well)
             ExprPrecedence::Prefix => ExprPrecedence::Jump < self && self < ExprPrecedence::Prefix,
-            parent => self <= parent,
+            ExprPrecedence::Jump | ExprPrecedence::Assign | ExprPrecedence::Range
+            | ExprPrecedence::LOr | ExprPrecedence::LAnd | ExprPrecedence::Compare
+            | ExprPrecedence::Coalesce | ExprPrecedence::Pipe | ExprPrecedence::BitOr
+            | ExprPrecedence::BitXor | ExprPrecedence::BitAnd | ExprPrecedence::Shift
+            | ExprPrecedence::Sum | ExprPrecedence::Product | ExprPrecedence::Cast => self <= other,
         }
     }
 }
@@ -232,72 +234,80 @@ macro_rules! expression_precedence {
                 ContinueExpr(_) => true,
                 YieldExpr(e) => e.expr().is_none(),
                 BecomeExpr(e) => e.expr().is_none(),
-                _ => false,
+                YeetExpr(e) => e.expr().is_none(),
+                ArrayExpr(_) | AsmExpr(_) | AwaitExpr(_) | BinExpr(_) | BlockExpr(_)
+                | CallExpr(_) | CastExpr(_) | CfgPredExpr(_) | ClosureExpr(_) | FieldExpr(_)
+                | ForExpr(_) | FormatArgsExpr(_) | IfExpr(_) | IncludeBytesExpr(_)
+                | IndexExpr(_) | LetExpr(_) | Literal(_) | LoopExpr(_) | MacroExpr(_)
+                | MatchExpr(_) | MethodCallExpr(_) | OffsetOfExpr(_) | ParenExpr(_)
+                | PathExpr(_) | PrefixExpr(_) | RangeExpr(_) | RecordExpr(_) | RefExpr(_)
+                | TryExpr(_) | TupleExpr(_) | UnderscoreExpr(_) | UnsafeBinderCastExpr(_)
+                | WhileExpr(_) => false,
             }
         }
 
-        fn child_is_followed_by_a_block($($borrow)? self) -> bool {
+        fn child_is_followed_by_a_block(
+            $($borrow)? self,
+            mut place: syntax_tree::TextRange,
+        ) -> bool {
             use Expr::*;
 
-            match self {
-                ArrayExpr(_)
-                | AwaitExpr(_)
-                | BlockExpr(_)
-                | CallExpr(_)
-                | CastExpr(_)
-                | ClosureExpr(_)
-                | FieldExpr(_)
-                | IndexExpr(_)
-                | Literal(_)
-                | LoopExpr(_)
-                | MacroExpr(_)
-                | MethodCallExpr(_)
-                | ParenExpr(_)
-                | PathExpr(_)
-                | RecordExpr(_)
-                | TryExpr(_)
-                | TupleExpr(_)
-                | UnderscoreExpr(_)
-                | OffsetOfExpr(_)
-                | FormatArgsExpr(_)
-                | AsmExpr(_)
-                | CfgPredExpr(_)
-                | UnsafeBinderCastExpr(_) => false,
-
-                // For BinExpr and RangeExpr this is technically wrong -- the child can be on the left...
-                BinExpr(_) | RangeExpr(_) | BreakExpr(_) | ContinueExpr(_) | PrefixExpr(_)
-                | RefExpr(_) | ReturnExpr(_) | BecomeExpr(_) | YieldExpr(_) | YeetExpr(_)
-                | LetExpr(_) => self
-                    .syntax()
-                    .parent()
-                    .and_then(Expr::cast)
-                    .map(|e| e.child_is_followed_by_a_block())
-                    .unwrap_or(false),
-
-                ForExpr(_) | IfExpr(_) | MatchExpr(_) | WhileExpr(_) | IncludeBytesExpr(_) => true,
+            let mut current = self.clone();
+            loop {
+                match current {
+                    ForExpr(_) | IfExpr(_) | MatchExpr(_) | WhileExpr(_) => return true,
+                    BinExpr(_) | RangeExpr(_) | BreakExpr(_) | ContinueExpr(_) | PrefixExpr(_)
+                    | RefExpr(_) | ReturnExpr(_) | BecomeExpr(_) | YieldExpr(_) | YeetExpr(_)
+                    | LetExpr(_) | AwaitExpr(_) | CallExpr(_) | CastExpr(_) | FieldExpr(_)
+                    | MethodCallExpr(_) | TryExpr(_) => {}
+                    IndexExpr(ref index) => {
+                        // Only the base is exterior. Brackets protect the index.
+                        if !index.base().is_some_and(|base| {
+                            base.syntax().text_range().contains_range(place)
+                        }) {
+                            return false;
+                        }
+                    }
+                    ArrayExpr(_) | AsmExpr(_) | BlockExpr(_) | CfgPredExpr(_) | ClosureExpr(_)
+                    | FormatArgsExpr(_) | IncludeBytesExpr(_) | Literal(_)
+                    | LoopExpr(_) | MacroExpr(_) | OffsetOfExpr(_)
+                    | ParenExpr(_) | PathExpr(_) | RecordExpr(_) | TupleExpr(_)
+                    | UnderscoreExpr(_) | UnsafeBinderCastExpr(_) => return false,
+                }
+                place = current.syntax().text_range();
+                let Some(parent) = current.syntax().parent().and_then(Expr::cast) else {
+                    return false;
+                };
+                current = parent;
             }
         }
 
         fn contains_let_expr($($borrow)? self) -> bool {
-            use Expr::*;
-
-            match self {
-                LetExpr(_) => true,
-                BinExpr(e) => {
-                    // if we find something other than a `&&`, then this can't be a let chain
-                    e.op_kind() == Some(ast::BinaryOp::LogicOp(ast::LogicOp::And))
-                        && (e.lhs().is_none_or(|it| it.contains_let_expr())
-                            || e.rhs().is_none_or(|it| it.contains_let_expr()))
+            let mut pending = blaze_mem::scratch::Scratch::new();
+            let pending = pending.take();
+            pending.push(self.clone());
+            while let Some(current) = pending.pop() {
+                if matches!(current, Expr::LetExpr(_)) {
+                    return true;
                 }
-                _ => false,
+                if let Expr::BinExpr(bin) = current {
+                    if bin.op_kind() == Some(ast::BinaryOp::LogicOp(ast::LogicOp::And)) {
+                        let (Some(lhs), Some(rhs)) = bin.sub_exprs() else {
+                            return true;
+                        };
+                        pending.push(rhs);
+                        pending.push(lhs);
+                    }
+                }
             }
+            false
         }
     };
 }
 pub(crate) use expression_precedence;
 
 macro_rules! expression_parens {
-    ($node:ty, $expr:ty $(, $borrow:tt)?) => {
+    ($node:ty, $expr:ty, $stmt:ty $(, $borrow:tt)?) => {
         // Implementation is based on
         // - https://doc.rust-lang.org/reference/expressions.html#expression-precedence
         // - https://matklad.github.io/2020/04/13/simple-but-powerful-pratt-parsing.html
@@ -312,8 +322,11 @@ macro_rules! expression_parens {
         /// Returns `true` if `self` would need to be wrapped in parentheses if it replaces `place_of`
         /// given that `place_of`'s parent is `parent`.
         pub fn needs_parens_in_place_of($($borrow)? self, parent: $node, place_of: $node) -> bool {
-            if !check_ancestry(parent, place_of) {
-                return false;
+            // A stale placement has no reliable binding context. Keep the parens.
+            if !parent.text_range().contains_range(place_of.text_range())
+                || !place_of.ancestors().skip(1).any(|anc| $($borrow)? anc == parent)
+            {
+                return true;
             }
 
             match_ast! {
@@ -328,29 +341,108 @@ macro_rules! expression_parens {
             }
         }
 
-        /// If an expression ends with `}`, returns the innermost expression ending in this `}`.
-        fn trailing_brace(mut self) -> Option<Self> {
+        fn needs_parens_in_stmt($($borrow)? self, stmt: Option<$stmt>) -> bool {
             use Expr::*;
 
+            // Prevent false-positives in cases like `fn x() -> u8 { ({ 0 } + 1) }`,
+            // `{ { 0 } + 1 }` won't parse -- `{ 0 }` would be parsed as a self-contained stmt,
+            // leaving `+ 1` as a parse error.
+            let mut innermost = self.clone();
             loop {
-                let rhs = match self {
-                    RefExpr(e) => e.expr(),
-                    BinExpr(e) => e.rhs(),
-                    BreakExpr(e) => e.expr(),
-                    LetExpr(e) => e.expr(),
-                    RangeExpr(e) => e.end(),
-                    ReturnExpr(e) => e.expr(),
-                    PrefixExpr(e) => e.expr(),
-                    YieldExpr(e) => e.expr(),
-                    ClosureExpr(e) => e.body(),
-
-                    BlockExpr(..) | ForExpr(..) | IfExpr(..) | LoopExpr(..) | MatchExpr(..)
-                    | RecordExpr(..) | WhileExpr(..) => break Some(self),
-                    _ => break None,
+                let next = match innermost {
+                    BinExpr(e) => e.lhs(),
+                    CallExpr(e) => e.expr(),
+                    CastExpr(e) => e.expr(),
+                    IndexExpr(e) => e.base(),
+                    ArrayExpr(_) | AsmExpr(_) | AwaitExpr(_) | BecomeExpr(_) | BlockExpr(_)
+                    | BreakExpr(_) | CfgPredExpr(_) | ClosureExpr(_) | ContinueExpr(_)
+                    | FieldExpr(_) | ForExpr(_) | FormatArgsExpr(_) | IfExpr(_)
+                    | IncludeBytesExpr(_) | LetExpr(_) | Literal(_) | LoopExpr(_) | MacroExpr(_)
+                    | MatchExpr(_) | MethodCallExpr(_) | OffsetOfExpr(_) | ParenExpr(_)
+                    | PathExpr(_) | PrefixExpr(_) | RangeExpr(_) | RecordExpr(_) | RefExpr(_)
+                    | ReturnExpr(_) | TryExpr(_) | TupleExpr(_) | UnderscoreExpr(_)
+                    | UnsafeBinderCastExpr(_) | WhileExpr(_) | YeetExpr(_) | YieldExpr(_) => break,
                 };
 
-                self = rhs?;
+                if let Some(next) = next {
+                    innermost = next;
+                    if !innermost.requires_semi_to_be_stmt() {
+                        return true;
+                    }
+                } else {
+                    break;
+                }
             }
+
+            // Not every expression can be followed by `else` in the `let-else`
+            if let Some(ast::Stmt::LetStmt(e)) = stmt {
+                if e.let_else().is_some() {
+                    if let BinExpr(bin) = self {
+                        if matches!(bin.op_kind(), Some(BinaryOp::LogicOp(_))) {
+                            return true;
+                        }
+                    }
+                    return self.syntax().last_token().is_some_and(|t| t.kind() == T!['}']);
+                }
+            }
+            false
+        }
+
+        /// Expressions that syntactically contain an "exterior" struct literal i.e., not surrounded by any
+        /// parens or other delimiters, e.g., `X { y: 1 }`, `X { y: 1 }.method()`, `foo == X { y: 1 }` and
+        /// `X { y: 1 } == foo` all do, but `(X { y: 1 }) == foo` does not.
+        fn contains_exterior_struct_lit($($borrow)? self) -> bool {
+            use Expr::*;
+
+            let mut worklist = blaze_mem::scratch::Scratch::new();
+            let worklist = worklist.take();
+            let mut next = Some(self.clone());
+            while let Some(curr) = next.or_else(|| worklist.pop()) {
+                next = match curr {
+                    RecordExpr(..) => return true,
+
+                    // X { y: 1 } + X { y: 2 }
+                    BinExpr(e) => {
+                        let (lhs, rhs) = e.sub_exprs();
+                        if let Some(rhs) = rhs {
+                            worklist.push(rhs);
+                        }
+                        lhs
+                    }
+                    RangeExpr(e) => match (e.start(), e.end()) {
+                        (Some(lhs), Some(rhs)) => {
+                            worklist.push(rhs);
+                            Some(lhs)
+                        }
+                        (Some(child), None) | (None, Some(child)) => Some(child),
+                        (None, None) => None,
+                    },
+
+                    // `&X { y: 1 }`, `X { y: 1 }.y`, `X { y: 1 }.bar(...)`, etc
+                    IndexExpr(e) => e.base(),
+                    AwaitExpr(e) => e.expr(),
+                    PrefixExpr(e) => e.expr(),
+                    CastExpr(e) => e.expr(),
+                    FieldExpr(e) => e.expr(),
+                    MethodCallExpr(e) => e.receiver(),
+
+                    RefExpr(e) => e.expr(),
+                    TryExpr(e) => e.expr(),
+                    CallExpr(e) => e.expr(),
+                    LetExpr(e) => e.expr(),
+                    ReturnExpr(e) => e.expr(),
+                    BecomeExpr(e) => e.expr(),
+                    YieldExpr(e) => e.expr(),
+                    YeetExpr(e) => e.expr(),
+                    BreakExpr(e) => e.expr(),
+                    ArrayExpr(_) | AsmExpr(_) | BlockExpr(_) | CfgPredExpr(_) | ClosureExpr(_)
+                    | ContinueExpr(_) | ForExpr(_) | FormatArgsExpr(_) | IfExpr(_)
+                    | IncludeBytesExpr(_) | Literal(_) | LoopExpr(_) | MacroExpr(_)
+                    | MatchExpr(_) | OffsetOfExpr(_) | ParenExpr(_) | PathExpr(_) | TupleExpr(_)
+                    | UnderscoreExpr(_) | UnsafeBinderCastExpr(_) | WhileExpr(_) => None,
+                };
+            }
+            false
         }
 
         fn needs_parens_in_expr(
@@ -372,49 +464,45 @@ macro_rules! expression_parens {
             };
 
             // Special-case block weirdness
-            if parent.child_is_followed_by_a_block() {
-                use Expr::*;
-                match self {
-                    // Cases like `if return {}` (need parens or else `{}` is returned, instead of being `if`'s body)
-                    ReturnExpr(e) if e.expr().is_none() => return true,
-                    BreakExpr(e) if e.expr().is_none() => return true,
-                    YieldExpr(e) if e.expr().is_none() => return true,
-
-                    // Same but with `..{}`
-                    RangeExpr(e) if matches!(e.end(), Some(BlockExpr(..))) => return true,
-
-                    // Similarly with struct literals, e.g. `if S{} == 1 {}`
-                    _ if self.contains_exterior_struct_lit() => return true,
-                    _ => {}
+            if parent.child_is_followed_by_a_block(place_of.text_range()) {
+                if self.is_ret_like_with_no_value() || self.contains_exterior_struct_lit() {
+                    return true;
+                }
+                if let Expr::RangeExpr(e) = self {
+                    if matches!(e.end(), Some(Expr::BlockExpr(..))) {
+                        return true;
+                    }
                 }
             }
 
-            // Special-case `return.f()`
+            // A dot or question mark cannot begin the value of a jump.
+            // Parentheses and brackets can: `(return)()` differs from `return ()`.
             if self.is_ret_like_with_no_value() && parent.is_postfix() {
-                return false;
+                return matches!(parent, Expr::CallExpr(_) | Expr::IndexExpr(_))
+                    && self.is_ordered_before_parent_in_place_of(parent, place_of);
             }
 
             // Keep parens when a ret-like expr is followed by `||` or `&&`.
             // For `||`, removing parens could reparse as `<ret-like> || <closure>`.
             // For `&&`, we avoid introducing `<ret-like> && <expr>` into a binary chain.
 
+            let next_kind = || place_of_parent()
+                .and_then(|node| next_token_of($($borrow)? node))
+                .map(|token| token.kind());
             if self.precedence() == ExprPrecedence::Jump
-                && let Some(node) = place_of_parent()
-                && let Some(next) = next_token_of($($borrow)? node)
-                && matches!(next.kind(), T![||] | T![&&])
+                && matches!(next_kind(), Some(T![||] | T![&&]))
             {
                 return true;
             }
 
             // Special-case `2 as x < 3`
-            if let ast::Expr::CastExpr(it) = self
-                && let Some(ty) = it.ty()
-                && ty.syntax().last_token().and_then(|it| ast::NameLike::cast(it.parent()?)).is_some()
-                && let Some(node) = place_of_parent()
-                && let Some(next) = next_token_of($($borrow)? node)
-                && matches!(next.kind(), T![<] | T![<<])
-            {
-                return true;
+            if let ast::Expr::CastExpr(it) = self {
+                if it.ty().and_then(|ty| ty.syntax().last_token())
+                    .and_then(|token| ast::NameLike::cast(token.parent()?)).is_some()
+                    && matches!(next_kind(), Some(T![<] | T![<<]))
+                {
+                    return true;
+                }
             }
 
             if self.is_paren_like()
@@ -430,11 +518,12 @@ macro_rules! expression_parens {
             }
 
             // Special-case `cond && <let-chain>`
-            if let ast::Expr::BinExpr(parent) = parent
-                && parent.op_kind() == Some(ast::BinaryOp::LogicOp(ast::LogicOp::And))
-                && self.contains_let_expr()
-            {
-                return false;
+            if let ast::Expr::BinExpr(bin) = parent {
+                if bin.op_kind() == Some(ast::BinaryOp::LogicOp(ast::LogicOp::And))
+                    && self.contains_let_expr()
+                {
+                    return false;
+                }
             }
 
             let (left, right, inv) = match self.is_ordered_before_parent_in_place_of(parent, place_of) {
@@ -445,7 +534,8 @@ macro_rules! expression_parens {
             let (_, left_right_bp) = left.binding_power();
             let (right_left_bp, _) = right.binding_power();
 
-            (left_right_bp < right_left_bp) ^ inv
+            // Equal powers denote non-associative comparisons and ranges.
+            left_right_bp == right_left_bp || ((left_right_bp < right_left_bp) ^ inv)
         }
 
         fn is_ordered_before_parent_in_place_of(
@@ -456,21 +546,11 @@ macro_rules! expression_parens {
             use Expr::*;
             use syntax_tree::TextSize;
 
-            let self_range = self.syntax().text_range();
-            let place_of_range = place_of.text_range();
-
-            let self_order_adjusted = order(self) - self_range.start() + place_of_range.start();
-
-            let parent_order = order(parent);
-            let parent_order_adjusted = if parent_order <= place_of_range.start() {
-                parent_order
-            } else if parent_order >= place_of_range.end() {
-                parent_order - place_of_range.len() + self_range.len()
-            } else {
-                return false;
-            };
-
-            return self_order_adjusted < parent_order_adjusted;
+            // Replacement cannot cross the parent's operator. Comparing in the
+            // original tree avoids constructing potentially overflowing offsets.
+            let place = place_of.text_range();
+            let op = order(parent);
+            return place.start() < op && place.end() <= op;
 
             /// Returns text range that can be used to compare two expression for order (which goes first).
             fn order(this: $expr) -> TextSize {
@@ -528,22 +608,6 @@ pub fn precedence(expr: &ast::Expr) -> ExprPrecedence {
     expr.precedence()
 }
 
-fn check_ancestry(ancestor: &SyntaxNode, descendent: &SyntaxNode) -> bool {
-    let bail = || always!(false, "{} is not an ancestor of {}", ancestor, descendent);
-
-    if !ancestor.text_range().contains_range(descendent.text_range()) {
-        return bail();
-    }
-
-    for anc in descendent.ancestors() {
-        if anc == *ancestor {
-            return true;
-        }
-    }
-
-    bail()
-}
-
 fn next_token_of(node: &SyntaxNode) -> Option<ast::SyntaxToken> {
     let last = node.last_token()?;
     skip_trivia_token(last.next_token()?, Direction::Next)
@@ -551,98 +615,7 @@ fn next_token_of(node: &SyntaxNode) -> Option<ast::SyntaxToken> {
 
 impl Expr {
     expression_precedence!(&);
-    expression_parens!(&SyntaxNode, &Expr, &);
-
-    fn needs_parens_in_stmt(&self, stmt: Option<&ast::Stmt>) -> bool {
-        use Expr::*;
-
-        // Prevent false-positives in cases like `fn x() -> u8 { ({ 0 } + 1) }`,
-        // `{ { 0 } + 1 }` won't parse -- `{ 0 }` would be parsed as a self-contained stmt,
-        // leaving `+ 1` as a parse error.
-        let mut innermost = self.clone();
-        loop {
-            let next = match &innermost {
-                BinExpr(e) => e.lhs(),
-                CallExpr(e) => e.expr(),
-                CastExpr(e) => e.expr(),
-                IndexExpr(e) => e.base(),
-                _ => break,
-            };
-
-            if let Some(next) = next {
-                innermost = next;
-                if !innermost.requires_semi_to_be_stmt() {
-                    return true;
-                }
-            } else {
-                break;
-            }
-        }
-
-        // Not every expression can be followed by `else` in the `let-else`
-        if let Some(ast::Stmt::LetStmt(e)) = stmt
-            && e.let_else().is_some()
-        {
-            match self {
-                BinExpr(e)
-                    if e.op_kind()
-                        .map(|op| matches!(op, BinaryOp::LogicOp(_)))
-                        .unwrap_or(false) =>
-                {
-                    return true;
-                }
-                _ if self.clone().trailing_brace().is_some() => return true,
-                _ => {}
-            }
-        }
-
-        false
-    }
-
-    /// Expressions that syntactically contain an "exterior" struct literal i.e., not surrounded by any
-    /// parens or other delimiters, e.g., `X { y: 1 }`, `X { y: 1 }.method()`, `foo == X { y: 1 }` and
-    /// `X { y: 1 } == foo` all do, but `(X { y: 1 }) == foo` does not.
-    fn contains_exterior_struct_lit(&self) -> bool {
-        fn children(expr: &Expr) -> Result<(Option<Expr>, Option<Expr>), ()> {
-            use Expr::*;
-            match expr {
-                RecordExpr(..) => Err(()),
-                // X { y: 1 } + X { y: 2 }
-                BinExpr(e) => Ok((e.lhs(), e.rhs())),
-                // `&X { y: 1 }`, `X { y: 1 }.y`, `X { y: 1 }.bar(...)`, etc
-                IndexExpr(e) => Ok((e.base(), None)),
-                AwaitExpr(e) => Ok((e.expr(), None)),
-                PrefixExpr(e) => Ok((e.expr(), None)),
-                CastExpr(e) => Ok((e.expr(), None)),
-                FieldExpr(e) => Ok((e.expr(), None)),
-                MethodCallExpr(e) => Ok((e.receiver(), None)),
-                _ => Ok((None, None)),
-            }
-        }
-
-        let mut worklist = blaze_mem::scratch::Scratch::new();
-        let worklist = worklist.take();
-        let Ok((mut first, mut second)) = children(self) else {
-            return true;
-        };
-        loop {
-            let next = match (first, second) {
-                (Some(lhs), Some(rhs)) => {
-                    worklist.push(rhs);
-                    Some(lhs)
-                }
-                (Some(child), None) | (None, Some(child)) => Some(child),
-                (None, None) => None,
-            };
-            let Some(curr) = next.or_else(|| worklist.pop()) else {
-                return false;
-            };
-            let Ok(pair) = children(&curr) else {
-                return true;
-            };
-            (first, second) = pair;
-        }
-    }
+    expression_parens!(&SyntaxNode, &Expr, &ast::Stmt, &);
 }
 
 impl ast::Type {

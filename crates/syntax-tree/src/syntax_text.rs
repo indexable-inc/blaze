@@ -1,4 +1,5 @@
 use core::fmt;
+use std::string::String;
 
 use crate::{
     cursor::{SyntaxNode, SyntaxToken},
@@ -25,56 +26,40 @@ impl SyntaxText {
         self.range.is_empty()
     }
 
+    // All nodes, including expanded lazy parts, index one contiguous source.
+    fn as_str(&self) -> &str {
+        let tree = self.node.flat_tree().expect("every syntax node belongs to a flat tree");
+        &tree.text()[self.range]
+    }
+
     pub fn contains_char(&self, c: char) -> bool {
-        self.try_for_each_chunk(|chunk| if chunk.contains(c) { Err(()) } else { Ok(()) }).is_err()
+        self.as_str().contains(c)
     }
 
     pub fn find_char(&self, c: char) -> Option<TextSize> {
-        let mut acc: TextSize = 0.into();
-        let res = self.try_for_each_chunk(|chunk| {
-            if let Some(pos) = chunk.find(c) {
-                let pos: TextSize = (pos as u32).into();
-                return Err(acc + pos);
-            }
-            acc += TextSize::of(chunk);
-            Ok(())
-        });
-        found(res)
+        // A match lies strictly inside this TextSize-bounded slice.
+        self.as_str().find(c).map(|pos| TextSize::from(pos as u32))
     }
 
+    /// Returns None outside the text or inside a UTF-8 scalar.
     pub fn char_at(&self, offset: TextSize) -> Option<char> {
-        let offset = offset.into();
-        let mut start: TextSize = 0.into();
-        let res = self.try_for_each_chunk(|chunk| {
-            let end = start + TextSize::of(chunk);
-            if start <= offset && offset < end {
-                let off: usize = u32::from(offset - start) as usize;
-                return Err(chunk[off..].chars().next().unwrap());
-            }
-            start = end;
-            Ok(())
-        });
-        found(res)
+        self.as_str().get(usize::from(offset)..)?.chars().next()
     }
 
+    /// Panics for inverted or out-of-bounds ranges or endpoints inside a UTF-8 scalar.
     pub fn slice<R: private::SyntaxTextRange>(&self, range: R) -> SyntaxText {
-        let asked = range.bounds();
-        let start = asked.0.unwrap_or_default();
-        let end = asked.1.unwrap_or(self.len());
-        assert!(start <= end);
-        let len = end - start;
-        let start = self.range.start() + start;
-        let end = start + len;
-        assert!(start <= end, "invalid slice, range: {:?}, slice: {:?}", self.range, asked,);
-        let range = TextRange::new(start, end);
-        assert!(
-            self.range.contains_range(range),
-            "invalid slice, range: {:?}, slice: {:?}",
-            self.range,
-            range,
-        );
+        self.try_slice(range).expect("invalid syntax text range or UTF-8 boundary")
+    }
+
+    /// Checks both relative byte offsets before constructing the absolute range.
+    pub fn try_slice<R: private::SyntaxTextRange>(&self, range: R) -> Option<SyntaxText> {
+        let (start, end) = range.bounds();
+        let start = start.unwrap_or_default();
+        let end = end.unwrap_or(self.len());
+        self.as_str().get(usize::from(start)..usize::from(end))?;
+        let range = TextRange::new(start, end).checked_add(self.range.start())?;
         // clone: the slice holds its node, a count bump
-        SyntaxText { node: self.node.clone(), range }
+        Some(SyntaxText { node: self.node.clone(), range })
     }
 
     pub fn try_fold_chunks<T, F, E>(&self, init: T, mut f: F) -> Result<T, E>
@@ -112,45 +97,27 @@ impl SyntaxText {
     }
 }
 
-fn found<T>(res: Result<(), T>) -> Option<T> {
-    match res {
-        Ok(()) => None,
-        Err(it) => Some(it),
-    }
-}
-
 impl fmt::Debug for SyntaxText {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        // alloc: debug output only
-        fmt::Debug::fmt(&self.to_string(), f)
+        fmt::Debug::fmt(self.as_str(), f)
     }
 }
 
 impl fmt::Display for SyntaxText {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        self.try_for_each_chunk(|chunk| fmt::Display::fmt(chunk, f))
+        fmt::Display::fmt(self.as_str(), f)
     }
 }
 
 impl From<SyntaxText> for String {
     fn from(text: SyntaxText) -> String {
-        let mut out = String::with_capacity(usize::from(text.len()));
-        text.for_each_chunk(|chunk| out.push_str(chunk));
-        out
+        String::from(text.as_str())
     }
 }
 
 impl PartialEq<str> for SyntaxText {
-    fn eq(&self, mut rhs: &str) -> bool {
-        self.try_for_each_chunk(|chunk| {
-            if !rhs.starts_with(chunk) {
-                return Err(());
-            }
-            rhs = &rhs[chunk.len()..];
-            Ok(())
-        })
-        .is_ok()
-            && rhs.is_empty()
+    fn eq(&self, rhs: &str) -> bool {
+        self.as_str() == rhs
     }
 }
 
@@ -174,35 +141,7 @@ impl PartialEq<SyntaxText> for &'_ str {
 
 impl PartialEq for SyntaxText {
     fn eq(&self, other: &SyntaxText) -> bool {
-        if self.range.len() != other.range.len() {
-            return false;
-        }
-        let mut lhs = self.tokens_with_ranges();
-        let mut rhs = other.tokens_with_ranges();
-        zip_texts(&mut lhs, &mut rhs).is_none()
-            && lhs.all(|it| it.1.is_empty())
-            && rhs.all(|it| it.1.is_empty())
-    }
-}
-
-fn zip_texts<I: Iterator<Item = (SyntaxToken, TextRange)>>(xs: &mut I, ys: &mut I) -> Option<()> {
-    let mut x = xs.next()?;
-    let mut y = ys.next()?;
-    loop {
-        while x.1.is_empty() {
-            x = xs.next()?;
-        }
-        while y.1.is_empty() {
-            y = ys.next()?;
-        }
-        let x_text = &x.0.text()[x.1];
-        let y_text = &y.0.text()[y.1];
-        if !(x_text.starts_with(y_text) || y_text.starts_with(x_text)) {
-            return Some(());
-        }
-        let advance = core::cmp::min(x.1.len(), y.1.len());
-        x.1 = TextRange::new(x.1.start() + advance, x.1.end());
-        y.1 = TextRange::new(y.1.start() + advance, y.1.end());
+        self.as_str() == other.as_str()
     }
 }
 
@@ -250,7 +189,7 @@ mod private {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{string::ToString, sync::Arc};
 
     use crate::{FlatTreeBuilder, SyntaxKind};
 
@@ -264,6 +203,27 @@ mod tests {
         }
         builder.finish_node();
         SyntaxNode::new_flat_root(Arc::new(builder.finish()))
+    }
+
+    #[test]
+    fn byte_offsets_in_nested_utf8_slices() {
+        let text = build_tree(&["xé", "🦀", "yz"]).text();
+        let inner = text.slice(TextSize::from(1)..TextSize::from(8));
+        assert_eq!(inner, "é🦀y");
+        assert_eq!(inner.char_at(0.into()), Some('é'));
+        assert_eq!(inner.char_at(1.into()), None);
+        assert_eq!(inner.char_at(2.into()), Some('🦀'));
+        assert_eq!(inner.char_at(5.into()), None);
+        assert_eq!(inner.char_at(inner.len()), None);
+        assert!(inner.try_slice(TextSize::from(1)..).is_none());
+        assert!(inner.try_slice(..TextSize::from(3)).is_none());
+        assert!(inner.try_slice(..TextSize::from(8)).is_none());
+        assert!(inner.try_slice(..TextSize::from(u32::MAX)).is_none());
+        assert!(inner.try_slice(TextSize::from(6)..TextSize::from(2)).is_none());
+        let crab = inner.try_slice(TextSize::from(2)..TextSize::from(6)).unwrap();
+        assert_eq!(crab, "🦀");
+        assert_eq!(crab.char_at(0.into()), Some('🦀'));
+        assert_eq!(crab.char_at(4.into()), None);
     }
 
     #[test]

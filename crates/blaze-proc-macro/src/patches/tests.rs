@@ -28,7 +28,7 @@ impl MacroCase {
         match (self.kind, unsupported) {
             (ProcKind::Derive, true) => (format!("{} {}", self.exotic, self.item), None),
             (ProcKind::Attr, true) => (self.item.to_owned(), Some(self.exotic)),
-            _ => (self.item.to_owned(), self.args),
+            (ProcKind::Derive | ProcKind::Attr, false) | (ProcKind::FnLike, _) => (self.item.to_owned(), self.args),
         }
     }
 
@@ -227,6 +227,23 @@ fn ecosystem_elision_oracle_catches_ignored_unknown_attr() {
     let planted = scan(ElisionPlant::IgnoreUnknownAttr);
     assert!(!oracle(planted));
     assert_eq!(planted, ElisionVerdict::Elided { checked_calls: 1 });
+}
+
+#[test]
+fn attribute_wrappers_preserve_source_observing_macros_by_declining() {
+    let alloc = heap().alloc();
+    for (krate, name, input, args) in [
+        ("tokio_macros", "test", "async fn t() { let n = line!(); }", None),
+        ("async_trait", "async_trait", "impl T for U { async fn f() -> u32 { column!() } }", None),
+        ("tracing_attributes", "instrument", "fn f() {}", Some("fields(location = here!())")),
+    ] {
+        let input = lex(input, Edition::E2021, alloc).unwrap();
+        let args = args.map(|text| lex(text, Edition::E2021, alloc).unwrap());
+        assert_eq!(
+            plan_with_attr(krate, ProcKind::Attr, name, args.as_ref(), &input).err(),
+            Some(Declined::HygieneSensitive),
+        );
+    }
 }
 
 #[test]

@@ -1,0 +1,30 @@
+{
+  "crate": "blaze-tokens",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3926,
+  "fixed": [
+    {
+      "pr": 3926,
+      "lane": "H48",
+      "severity": "P1",
+      "summary": "Harden token stream construction and decoding against malformed delimiters, deep nesting, stale syntax-extension masks, offset overflow, and quadratic context interning",
+      "mechanism": "Added iterative delimiter, invisible-group, and hygiene-chain validation (1,024 depth cap) during build and open; expanded the syntax-extension mask from 4 to all 7 parser bits and rejected invalid contextual kinds/placeholders; preserved valid empty ERROR token spellings while rejecting invalid empty/malformed lexemes; returned BuildError on relative column-offset overflow; replaced quadratic context interning with hash lookup; hardened inverted ranges and foreign-context lookups.",
+      "files": [
+        "crates/blaze-tokens/src/build.rs",
+        "crates/blaze-tokens/src/form.rs",
+        "crates/blaze-tokens/src/lib.rs",
+        "crates/blaze-tokens/src/view.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Focused #![no_std] token-record crate; Wave-3 audit and adversarial review complete."
+  },
+  "conclusions": [
+    "Token record construction and view decoding enforce bounded iterative delimiter/invisible-group/hygiene validation, full 7-bit syntax-extension masks, checked offsets, and O(1) context interning (#3926)."
+  ]
+}

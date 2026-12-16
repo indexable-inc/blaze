@@ -231,12 +231,67 @@ pub fn run_tasks<'a, 'b>(
     alloc: Alloc<'a>,
 ) -> Result<TasksRun<'a, 'b>, TasksError<'a, 'b>> {
     let no_worker = |words: &str| TasksError::Worker { package, words: GuardedString::from_str_in(words, alloc) };
+    if toolchain.kind != c_tasks::CompilerKind::ShelfClang || toolchain.compiler != setting.shelf.digest || toolchain.target != setting.target {
+        return Err(no_worker("C task cache identity disagrees with the selected compiler or target"));
+    }
+    let mut selected = *setting;
+    let mut keyed_toolchain = *toolchain;
+    let tree_digest;
+    if let Sysroot::Pinned { sha256 } = setting.sysroot {
+        // native_runner_c::PinnedDarwin passes the SDK version/build key and
+        // its SHA-256. Check both against disk before keying tasks by the tree.
+        let apple = setting.target.ends_with("-apple-darwin")
+            && toolchain.sdk.len() == blaze_apple_sdk::SdkId::KEY_LEN;
+        if apple {
+            let key = crate::native_setting::apple_sdk_key(setting.sdk.host, alloc)
+                .map_err(|e| no_worker(&format!("reading Darwin SDK identity: {e}")))?;
+            if toolchain.sdk != key.as_slice() || blaze_sha256::digest(&key) != sha256 {
+                return Err(no_worker("the pinned Darwin SDK identity changed before C task lookup"));
+            }
+        } else if toolchain.sdk != sha256.as_slice() {
+            return Err(no_worker("C task cache identity disagrees with the pinned sysroot"));
+        }
+        let pin = blaze_build_script::toolchain::cross_sysroot_pin(blaze_pins::CLANG_JSON, setting.target)
+            .map_err(|e| no_worker(&format!("invalid cross sysroot pin: {e:?}")))?;
+        tree_digest = crate::native_setting::pinned_digest(setting.sdk.host, pin.marker, alloc)
+            .map_err(|e| no_worker(&format!("hashing pinned sysroot: {e}")))?;
+        if !apple && tree_digest != sha256 {
+            return Err(no_worker("the pinned sysroot is missing or changed before C task lookup"));
+        }
+        keyed_toolchain.sdk = &tree_digest;
+        selected.sysroot = Sysroot::Pinned { sha256: tree_digest };
+        selected.sdk.digest = tree_digest;
+    }
+    let toolchain = &keyed_toolchain;
+    let setting = &selected;
     let world = setting.fs_root.world();
     let clock = world.need_clock().map_err(|missing| no_worker(missing.capability))?;
     let started = clock.now().since_start();
 
     let plan = c_tasks::plan(outputs, &roots, demand, alloc).map_err(|why| TasksError::Task(TaskError::Plan { package, why }))?;
     let c_tasks::Plan { units, planned, archives, counts, trees: tree_requests } = plan;
+
+    // Worker numbers, state numbers and tree keys can coincide across live runs.
+    // Give each invocation exclusive ownership before any directory is cleared.
+    let work_root = subdir_for_abs(setting.fs_root, setting.work)
+        .map_err(|e| no_worker(crate::record::home_why_str(&e.why)))?;
+    let mut cleanup = crate::native_unit::RunWorkGuard::with_world(setting.fs_root, work_root, alloc);
+    static NEXT_RUN: AtomicUsize = AtomicUsize::new(0);
+    let work = loop {
+        let sequence = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
+        let name = format!("run-{}-{sequence}", std::process::id());
+        let path = format!("{}/{name}", setting.work);
+        match std::fs::create_dir(&path) {
+            Ok(()) => {
+                cleanup.push_dir(&name);
+                break path;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(no_worker(&format!("{path}: {e}"))),
+        }
+    };
+    let isolated = CTasksSetting { work: work.as_str(), ..*setting };
+    let setting = &isolated;
 
     // The process tree first (c_tasks_tree.rs): what it makes is under `OUT_DIR`, found by its
     // key or run once, sandboxed, by [`ShelfTree`].
@@ -275,7 +330,8 @@ pub fn run_tasks<'a, 'b>(
                 .map_err(TasksError::Task)?;
             if matches!(one, Looked::Miss { .. }) {
                 let (request, state) = (unit.request, unit.state);
-                jobs.push(Job { request, state, text: texts[request as usize] });
+                let text = texts.get(request as usize).ok_or_else(|| no_worker("a planned compile has no recorded request"))?;
+                jobs.push(Job { request, state, text: *text });
             }
             looked.push(one);
         }
@@ -289,7 +345,7 @@ pub fn run_tasks<'a, 'b>(
         let mut wanted = Scratch::with_capacity(states);
         wanted.resize(states, false);
         for job in jobs.iter() {
-            wanted[job.state as usize] = true;
+            *wanted.get_mut(job.state as usize).ok_or_else(|| no_worker("a planned compile has no recorded OUT_DIR state"))? = true;
         }
         let record = blaze_hex::encode_in(&outputs.crate_digest().0, alloc);
         let mut folders = Scratch::with_capacity(states);
@@ -401,12 +457,15 @@ pub fn run_tasks<'a, 'b>(
     }
 
     // The archives, from the demanded objects alone.
+    if planned > units.len() || report.compiled as usize != jobs.len() {
+        return Err(no_worker("the compile plan has missing object answers"));
+    }
     let mut area = FileArea { folder: setting.area };
     let mut made = GuardedVec::with_capacity_in(archives.len(), alloc);
     for plan in archives.iter() {
         let (one, ran) = c_tasks::archive(package, plan, &units[..planned], &objects[..planned], &mut area, store, alloc).map_err(TasksError::Task)?;
         report.archives_made += u32::from(ran);
-        report.archive_bytes += one.file.len;
+        report.archive_bytes = report.archive_bytes.checked_add(one.file.len).ok_or_else(|| no_worker("archive byte count overflow"))?;
         made.push(one);
     }
     report.ms = clock.now().since_start().saturating_sub(started).as_millis() as u64;
@@ -431,14 +490,19 @@ fn lay_state<'a>(
     }
     std::fs::create_dir_all(folder).map_err(|e| crate::guarded::format_scratch(alloc, format_args!("{folder}: {e}")))?;
     for (name, bytes) in entries.iter() {
-        if name.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+        if name.contains('\\') || name.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
             return Err(crate::guarded::format_scratch(alloc, format_args!("the state names `{name}`, which is not a path under OUT_DIR")));
         }
         let path = joined(&[folder, "/", name]);
         let path = path.0.as_str();
         let done = match bytes {
             None => std::fs::create_dir_all(path),
-            Some(bytes) => std::fs::write(path, bytes),
+            Some(bytes) => {
+                if let Some((parent, _)) = path.rsplit_once('/') {
+                    std::fs::create_dir_all(parent).map_err(|e| crate::guarded::format_scratch(alloc, format_args!("{parent}: {e}")))?;
+                }
+                std::fs::write(path, bytes)
+            }
         };
         done.map_err(|e| crate::guarded::format_scratch(alloc, format_args!("{path}: {e}")))?;
     }
@@ -491,7 +555,7 @@ fn decode(bytes: &[u8]) -> Answer<'_> {
                 _ => Answer::Refused { words: answer_text(&rest[4..]) },
             }
         }
-        _ => Answer::Refused { words: "a compile worker's answer is malformed (native_c_tasks.rs `decode`)" },
+        Some(_) | None => Answer::Refused { words: "a compile worker's answer is malformed (native_c_tasks.rs `decode`)" },
     }
 }
 
@@ -576,6 +640,10 @@ fn worker<'b>(
         }
         let at = next.fetch_add(1, Ordering::AcqRel);
         let Some(job) = jobs.get(at) else { break };
+        let Some(&laid) = sources.get(job.state as usize) else {
+            stop.store(true, Ordering::Release);
+            return Err(format!("C request {} has no laid OUT_DIR state {}", job.request, job.state));
+        };
         let mut clang = ShelfClang {
             hermetic: &hermetic,
             cx: &cx,
@@ -586,7 +654,7 @@ fn worker<'b>(
             sdk_extra: setting.sdk_extra,
             sysroot: setting.sysroot,
             target: setting.target,
-            sources: sources[job.state as usize],
+            sources: laid,
             roots,
             task_out: &task_out,
             area: setting.area,
@@ -608,9 +676,13 @@ fn worker<'b>(
                         encode_text(REFUSED, 0, refused.words.as_str(), &mut bytes.0);
                     }
                 },
-                _ => {
+                Ok(Request::Archive(_)) | Ok(Request::Tree { .. }) | Ok(Request::Probe { .. }) => {
                     stop.store(true, Ordering::Release);
                     encode_text(REFUSED, 0, "the request is no object compile when read again (native_c_tasks.rs `worker`)", &mut bytes.0);
+                }
+                Err(error) => {
+                    stop.store(true, Ordering::Release);
+                    encode_text(REFUSED, 0, &format!("rereading C request: {error:?}"), &mut bytes.0);
                 }
             }
             answers.0.push((at as u32, bytes));
@@ -805,7 +877,7 @@ fn lay_tree<'a>(
 ) -> Result<(), Guarded<'a, CapString>> using alloc: Alloc<'a> {
     let laid_at = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(LAID_MTIME);
     for (name, bytes) in entries {
-        if name.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+        if name.contains('\\') || name.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
             return Err(crate::guarded::format_scratch(alloc, format_args!("the state names `{name}`, which is not a path under OUT_DIR")));
         }
         let path = joined(&[folder, "/", name]);
@@ -1076,7 +1148,8 @@ impl TreeRunner for ShelfTree<'_> {
                     embed_runtime_paths: runs_out_dir,
                 };
                 let cfg_path = with alloc = alloc { joined(&[linux_cfg_stage_dir, "/clang.cfg"]) };
-                let clang_major = blaze_build_script::toolchain::clang_major(blaze_pins::CLANG_JSON).unwrap_or("23");
+                let clang_major = blaze_build_script::toolchain::clang_major(blaze_pins::CLANG_JSON)
+                    .map_err(|e| fail(&["invalid clang pin: ", &format!("{e:?}")]))?;
                 let cfg_text = format_linux_clang_cfg(sdk, link, &shown, Shelf { dir: shelf, clang_major }, alloc);
                 write_tree_file(cfg_path.0.as_str(), cfg_text.as_bytes(), |_| {
                     fail(&[cfg_path.0.as_str(), ": could not write process-tree clang config"])
@@ -1085,13 +1158,16 @@ impl TreeRunner for ShelfTree<'_> {
             }
             Sysroot::Pinned { sha256 } => {
                 let cfg_path = with alloc = alloc { joined(&[linux_cfg_stage_dir, "/clang.cfg"]) };
-                let clang_major = blaze_build_script::toolchain::clang_major(blaze_pins::CLANG_JSON).unwrap_or("23");
+                let clang_major = blaze_build_script::toolchain::clang_major(blaze_pins::CLANG_JSON)
+                    .map_err(|e| fail(&["invalid clang pin: ", &format!("{e:?}")]))?;
+                let pin = blaze_build_script::toolchain::cross_sysroot_pin(blaze_pins::CLANG_JSON, setting.target)
+                    .map_err(|e| fail(&["invalid cross sysroot pin: ", &format!("{e:?}")]))?;
                 let verified = verify_pinned_sysroot(
                     setting.target,
                     sdk,
                     PinnedSysrootSource::EnvVar,
                     sha256,
-                    |_| Some(sha256),
+                    |path| crate::native_setting::probe_pinned_sysroot_sha256(path, pin.marker, alloc),
                 )
                 .map_err(|err| with alloc = alloc { refused(alloc, &[err.format_message().as_str()]) })?;
                 let cfg_text = format_pinned_cross_clang_cfg(&verified, &shown, Shelf { dir: shelf, clang_major }, alloc);
@@ -1159,9 +1235,15 @@ impl TreeRunner for ShelfTree<'_> {
             // built) a program under OUT_DIR by its guest path.
             let (program, digest) = match first.contains('/') {
                 true => {
-                    let host = with alloc = alloc { to_host(first, &pairs) };
-                    if !runs_out_dir || !host.0.as_str().starts_with(out) {
+                    let relative = first.strip_prefix(self.roots.out).and_then(|rest| rest.strip_prefix('/'));
+                    let Some(relative) = relative.filter(|path| runs_out_dir && !path.contains('\\')
+                        && path.split('/').all(|part| !part.is_empty() && part != "." && part != "..")) else {
                         return Err(fail(&["`", first, "` is under no folder a process tree may start a program from"]));
+                    };
+                    let host = with alloc = alloc { joined(&[out, "/", relative]) };
+                    let real = std::fs::canonicalize(host.0.as_str()).map_err(|e| fail(&[first, ": ", &e.to_string()]))?;
+                    if !real.starts_with(Path::new(out)) || !real.is_file() {
+                        return Err(fail(&["the tree program is not a file under OUT_DIR: ", first]));
                     }
                     (host, key.0)
                 }
@@ -1243,7 +1325,7 @@ impl TreeRunner for ShelfTree<'_> {
                     let (name, value) = (name.0.as_str(), value.0.as_str());
                     match env.last_mut() {
                         Some(last) if last.0 == name => *last = (name, value),
-                        _ => env.push((name, value)),
+                        Some(_) | None => env.push((name, value)),
                     }
                 }
                 env

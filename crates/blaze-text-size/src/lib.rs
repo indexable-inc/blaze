@@ -94,7 +94,7 @@ impl Add<TextSize> for TextSize {
     type Output = TextSize;
     #[inline]
     fn add(self, other: TextSize) -> TextSize {
-        TextSize { raw: self.raw + other.raw }
+        self.checked_add(other).expect("TextSize addition exceeds u32::MAX")
     }
 }
 
@@ -121,7 +121,7 @@ impl Sub<TextSize> for TextSize {
     type Output = TextSize;
     #[inline]
     fn sub(self, other: TextSize) -> TextSize {
-        TextSize { raw: self.raw - other.raw }
+        self.checked_sub(other).expect("TextSize subtraction goes below zero")
     }
 }
 
@@ -228,14 +228,46 @@ impl TextRange {
     /// `start..end`; panics when `end < start`.
     #[inline]
     pub const fn new(start: TextSize, end: TextSize) -> TextRange {
-        assert!(start.raw <= end.raw, "a `TextRange` ends before it starts");
-        TextRange { start, end }
+        match Self::checked_new(start, end) {
+            Some(range) => range,
+            None => panic!("a `TextRange` ends before it starts"),
+        }
     }
 
-    /// `offset..offset + len`.
+    /// Returns `None` for inverted bounds.
+    #[inline]
+    pub const fn checked_new(start: TextSize, end: TextSize) -> Option<TextRange> {
+        if start.raw <= end.raw { Some(TextRange { start, end }) } else { None }
+    }
+
+    /// `offset..offset + len`. Panics if the end exceeds `u32::MAX`.
     #[inline]
     pub const fn at(offset: TextSize, len: TextSize) -> TextRange {
-        TextRange::new(offset, TextSize::new(offset.raw + len.raw))
+        match Self::checked_at(offset, len) {
+            Some(range) => range,
+            None => panic!("TextRange end exceeds u32::MAX"),
+        }
+    }
+
+    /// Returns `None` if the end exceeds `u32::MAX`.
+    #[inline]
+    pub const fn checked_at(offset: TextSize, len: TextSize) -> Option<TextRange> {
+        match offset.checked_add(len) {
+            Some(end) => Some(TextRange { start: offset, end }),
+            None => None,
+        }
+    }
+
+    /// Returns `None` if either endpoint is out of bounds or splits a UTF-8 scalar.
+    #[inline]
+    pub fn checked_slice(self, text: &str) -> Option<&str> {
+        text.get(Range::<usize>::from(self))
+    }
+
+    /// Mutable counterpart of [`Self::checked_slice`].
+    #[inline]
+    pub fn checked_slice_mut(self, text: &mut str) -> Option<&mut str> {
+        text.get_mut(Range::<usize>::from(self))
     }
 
     #[inline]
@@ -292,10 +324,7 @@ impl TextRange {
     pub fn intersect(self, other: TextRange) -> Option<TextRange> {
         let start = Ord::max(self.start, other.start);
         let end = Ord::min(self.end, other.end);
-        if end < start {
-            return None;
-        }
-        Some(TextRange::new(start, end))
+        TextRange::checked_new(start, end)
     }
 
     /// The smallest range holding both.
@@ -340,7 +369,7 @@ impl Index<TextRange> for str {
     type Output = str;
     #[inline]
     fn index(&self, index: TextRange) -> &str {
-        &self[Range::<usize>::from(index)]
+        index.checked_slice(self).expect("TextRange outside text or splits a UTF-8 scalar")
     }
 }
 
@@ -348,21 +377,21 @@ impl Index<TextRange> for String {
     type Output = str;
     #[inline]
     fn index(&self, index: TextRange) -> &str {
-        &self[Range::<usize>::from(index)]
+        &self.as_str()[index]
     }
 }
 
 impl IndexMut<TextRange> for str {
     #[inline]
     fn index_mut(&mut self, index: TextRange) -> &mut str {
-        &mut self[Range::<usize>::from(index)]
+        index.checked_slice_mut(self).expect("TextRange outside text or splits a UTF-8 scalar")
     }
 }
 
 impl IndexMut<TextRange> for String {
     #[inline]
     fn index_mut(&mut self, index: TextRange) -> &mut str {
-        &mut self[Range::<usize>::from(index)]
+        &mut self.as_mut_str()[index]
     }
 }
 

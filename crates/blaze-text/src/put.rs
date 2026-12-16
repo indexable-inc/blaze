@@ -35,6 +35,12 @@ pub trait Put {
         let _ = additional;
     }
 
+    /// Active reflection frames. Forward this through sink adapters to bound recursive debug output.
+    #[doc(hidden)]
+    fn debug_depth(&self) -> usize {
+        0
+    }
+
     /// Whether debug forms written here take `{:#?}`'s multi-line layout: false for a plain
     /// sink, true inside [`crate::Writes::debug_pretty`] and a `{:#?}` bridge, and inside each
     /// field of a pretty form (where the sink also indents). As `Formatter::alternate` reaches
@@ -46,6 +52,10 @@ pub trait Put {
 }
 
 impl<P: Put + ?Sized> Put for &mut P {
+    fn debug_depth(&self) -> usize {
+        (**self).debug_depth()
+    }
+
     #[inline]
     fn pretty(&self) -> bool {
         (**self).pretty()
@@ -153,15 +163,15 @@ impl Count {
 impl Put for Count {
     #[inline]
     fn put_str(&mut self, text: &str) {
-        self.bytes += text.len();
-        // A character starts at every byte that is not a continuation byte.
-        self.chars += text.bytes().filter(|&b| b & 0xC0 != 0x80).count();
+        self.bytes = self.bytes.checked_add(text.len()).expect("text byte count overflow");
+        self.chars = self.chars.checked_add(text.chars().count()).expect("text character count overflow");
     }
 
     #[inline]
-    fn put_byte(&mut self, _byte: u8) {
-        self.bytes += 1;
-        self.chars += 1;
+    fn put_byte(&mut self, byte: u8) {
+        assert!(byte.is_ascii(), "Put::put_byte requires ASCII");
+        self.bytes = self.bytes.checked_add(1).expect("text byte count overflow");
+        self.chars = self.chars.checked_add(1).expect("text character count overflow");
     }
 }
 

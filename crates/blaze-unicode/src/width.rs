@@ -92,7 +92,9 @@ fn step(c: char, mut next: Next) -> (usize, Next) {
                 let styled = match next {
                     Next::Zwj => Next::EmojiStyleZwj,
                     Next::KeycapZwj => Next::EmojiStyleKeycapZwj,
-                    _ => Next::EmojiStyle,
+                    Next::Free | Next::LineFeed | Next::Emoji | Next::Modifier | Next::Regional
+                    | Next::Regionals | Next::TextStyle | Next::EmojiStyle | Next::EmojiStyleZwj
+                    | Next::EmojiStyleKeycapZwj => Next::EmojiStyle,
                 };
                 return (0, styled);
             }
@@ -105,14 +107,19 @@ fn step(c: char, mut next: Next) -> (usize, Next) {
             }
             next = Next::Free;
         }
-        match (next, c) {
-            (Next::Modifier, _) if in_set(tables::EMOJI_MODIFIER_BASE, c) => return (0, Next::Emoji),
-            (Next::Regional | Next::Regionals, _) if is_regional(c) => return (1, Next::Regionals),
-            (Next::Emoji | Next::Regionals | Next::Modifier, ZWJ) => return (0, Next::Zwj),
-            (Next::Zwj, '\u{20e3}') => return (0, Next::KeycapZwj),
-            (Next::Zwj, '\u{1f3fb}'..='\u{1f3ff}') => return (0, Next::Modifier),
-            (Next::Zwj, _) if class(c) == EMOJI => return (0, Next::Emoji),
-            _ => {}
+        match next {
+            Next::Modifier if in_set(tables::EMOJI_MODIFIER_BASE, c) => return (0, Next::Emoji),
+            Next::Regional | Next::Regionals if is_regional(c) => return (1, Next::Regionals),
+            Next::Emoji | Next::Regionals | Next::Modifier if c == ZWJ => return (0, Next::Zwj),
+            Next::Zwj => match c {
+                '\u{20e3}' => return (0, Next::KeycapZwj),
+                '\u{1f3fb}'..='\u{1f3ff}' => return (0, Next::Modifier),
+                _ if class(c) == EMOJI => return (0, Next::Emoji),
+                _ => {}
+            },
+            Next::Free | Next::LineFeed | Next::Emoji | Next::Modifier | Next::Regional
+            | Next::Regionals | Next::TextStyle | Next::EmojiStyle | Next::EmojiStyleZwj
+            | Next::KeycapZwj | Next::EmojiStyleKeycapZwj => {}
         }
     }
     let made = match c {

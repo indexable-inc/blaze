@@ -7,7 +7,7 @@ use crate::ast::token_ext::marked_comment_contents;
 use crate::{
     NodeOrToken, SyntaxKind, T, TextSize, WalkEvent,
     ast::node_ext::{
-        block_head, is_slice_prefix, item_variants, node_variants, range_pat_op, range_pattern,
+        block_head, is_slice_prefix, item_variants, meta_path, node_variants, range_pat_op, range_pattern,
         second_or_first, segment_kind, token_tree_next, visibility_kind,
     },
     view::{
@@ -22,21 +22,21 @@ pub use crate::ast::{AttrKind, SelfParamKind};
 impl<'t> ast::Lifetime<'t> {
     #[inline]
     pub fn text(self) -> &'t str {
-        text_of_first_token(self.syntax)
+        self.syntax.text()
     }
 }
 
 impl<'t> ast::Name<'t> {
     #[inline]
     pub fn text(self) -> &'t str {
-        text_of_first_token(self.syntax)
+        self.syntax.text()
     }
 }
 
 impl<'t> ast::NameRef<'t> {
     #[inline]
     pub fn text(self) -> &'t str {
-        text_of_first_token(self.syntax)
+        self.syntax.text()
     }
 
     pub fn as_tuple_field(self) -> Option<usize> {
@@ -47,11 +47,6 @@ impl<'t> ast::NameRef<'t> {
     pub fn token_kind(self) -> SyntaxKind {
         self.syntax.first_token().map_or(SyntaxKind::ERROR, |it| it.kind())
     }
-}
-
-#[inline]
-fn text_of_first_token(node: Node<'_>) -> &str {
-    node.first_child_token_text().expect("a name's first child is its token")
 }
 
 fn into_comma(it: Element<'_>) -> Option<Token<'_>> {
@@ -82,7 +77,7 @@ impl<'t> ast::Fn<'t> {
 }
 
 impl<'t> ast::BlockExpr<'t> {
-    pub fn statements(self) -> impl Iterator<Item = ast::Stmt<'t>> + use<'t> {
+    pub fn statements(self) -> impl Iterator<Item = ast::Stmt<'t>> {
         self.stmt_list().into_iter().flat_map(|it| it.statements())
     }
 
@@ -96,7 +91,7 @@ impl<'t> ast::BlockExpr<'t> {
     pub fn may_carry_attributes(self) -> bool {
         matches!(
             self.syntax.parent().map(|it| it.kind()),
-            Some(SyntaxKind::BLOCK_EXPR | SyntaxKind::EXPR_STMT)
+            Some(SyntaxKind::STMT_LIST | SyntaxKind::EXPR_STMT)
         )
     }
 }
@@ -164,29 +159,24 @@ impl<'t> ast::Meta<'t> {
         match self {
             ast::Meta::CfgAttrMeta(_) => Some("cfg_attr"),
             ast::Meta::CfgMeta(_) => Some("cfg"),
-            _ => {
+            ast::Meta::KeyValueMeta(_) | ast::Meta::PathMeta(_)
+            | ast::Meta::TokenTreeMeta(_) | ast::Meta::UnsafeMeta(_) => {
                 let path = self.path()?;
                 match (path.segment(), path.qualifier()) {
                     (Some(segment), None) => Some(segment.syntax.first_token()?.text()),
-                    _ => None,
+                    (None, _) | (Some(_), Some(_)) => None,
                 }
             }
         }
     }
 
     pub fn path(self) -> Option<ast::Path<'t>> {
-        match self {
-            ast::Meta::CfgAttrMeta(_) | ast::Meta::CfgMeta(_) => None,
-            ast::Meta::KeyValueMeta(it) => it.path(),
-            ast::Meta::PathMeta(it) => it.path(),
-            ast::Meta::TokenTreeMeta(it) => it.path(),
-            ast::Meta::UnsafeMeta(it) => it.meta()?.path(),
-        }
+        meta_path!(self)
     }
 
     /// This meta, or for a `cfg_attr` the metas it holds, nested `cfg_attr`s included (without
     /// considering the predicate), in source order.
-    pub fn skip_cfg_attrs(self) -> impl Iterator<Item = ast::Meta<'t>> + Clone + use<'t> {
+    pub fn skip_cfg_attrs(self) -> impl Iterator<Item = ast::Meta<'t>> + Clone {
         SkipCfgAttrs { walk: self.syntax().preorder() }
     }
 
@@ -248,7 +238,7 @@ impl<'t> ast::Attr<'t> {
     }
 
     /// Includes `cfg_attr()` inner metas (without considering the predicate).
-    pub fn skip_cfg_attrs(self) -> impl Iterator<Item = ast::Meta<'t>> + Clone + use<'t> {
+    pub fn skip_cfg_attrs(self) -> impl Iterator<Item = ast::Meta<'t>> + Clone {
         self.meta().into_iter().flat_map(ast::Meta::skip_cfg_attrs)
     }
 }
@@ -276,7 +266,7 @@ impl<'t> ast::DocComment<'t> {
     /// Returns the text with the `/**...*/` or `/*!...*/` or `///...` or `//!...` markers.
     #[inline]
     pub fn text_with_markers(self) -> &'t str {
-        text_of_first_token(self.syntax)
+        self.syntax.text()
     }
 
     /// Returns the textual content of a doc comment node as a single string with prefix and suffix removed.
@@ -373,7 +363,7 @@ impl<'t> ast::Path<'t> {
         self.first_qualifier_or_self().segment()
     }
 
-    pub fn segments(self) -> impl Iterator<Item = ast::PathSegment<'t>> + Clone + use<'t> {
+    pub fn segments(self) -> impl Iterator<Item = ast::PathSegment<'t>> + Clone {
         let path_range = self.syntax.text_range();
         successors(self.first_segment(), move |p| {
             p.parent_path().parent_path().and_then(|p| {
@@ -382,7 +372,7 @@ impl<'t> ast::Path<'t> {
         })
     }
 
-    pub fn qualifiers(self) -> impl Iterator<Item = ast::Path<'t>> + Clone + use<'t> {
+    pub fn qualifiers(self) -> impl Iterator<Item = ast::Path<'t>> + Clone {
         successors(self.qualifier(), |p| p.qualifier())
     }
 
@@ -436,7 +426,7 @@ impl<'t> ast::UseTreeList<'t> {
             .any(|it| ast::Comment::can_cast(it.kind()))
     }
 
-    pub fn comma(self) -> impl Iterator<Item = Token<'t>> + use<'t> {
+    pub fn comma(self) -> impl Iterator<Item = Token<'t>> {
         self.syntax
             .children_with_tokens()
             .filter_map(|it| it.into_token().filter(|it| it.kind() == T![,]))
@@ -556,14 +546,14 @@ impl<'t> NameLike<'t> {
     pub fn as_name_ref(self) -> Option<ast::NameRef<'t>> {
         match self {
             NameLike::NameRef(name_ref) => Some(name_ref),
-            _ => None,
+            NameLike::Name(_) | NameLike::Lifetime(_) => None,
         }
     }
 
     pub fn as_lifetime(self) -> Option<ast::Lifetime<'t>> {
         match self {
             NameLike::Lifetime(lifetime) => Some(lifetime),
-            _ => None,
+            NameLike::Name(_) | NameLike::NameRef(_) => None,
         }
     }
 
@@ -638,7 +628,7 @@ impl<'t> ast::RecordPatField<'t> {
         let candidate = field_name.syntax.parent().and_then(ast::RecordPatField::cast)?;
         match candidate.field_name()? {
             NameOrNameRef::NameRef(name_ref) if name_ref == field_name => Some(candidate),
-            _ => None,
+            NameOrNameRef::Name(_) | NameOrNameRef::NameRef(_) => None,
         }
     }
 
@@ -646,7 +636,7 @@ impl<'t> ast::RecordPatField<'t> {
         let candidate = field_name.syntax.ancestors().nth(2).and_then(ast::RecordPatField::cast)?;
         match candidate.field_name()? {
             NameOrNameRef::Name(name) if name == field_name => Some(candidate),
-            _ => None,
+            NameOrNameRef::Name(_) | NameOrNameRef::NameRef(_) => None,
         }
     }
 
@@ -786,10 +776,6 @@ pub enum TypeBoundKind<'t> {
 }
 
 impl<'t> ast::TypeBound<'t> {
-    /// # Panics
-    ///
-    /// On a bound with none of a path type, a `for` type, `use<..>` or a lifetime in it, which
-    /// the parser never makes.
     pub fn kind(self) -> Option<TypeBoundKind<'t>> {
         if let Some(path_type) = support::child::<ast::PathType<'t>>(self.syntax) {
             Some(TypeBoundKind::PathType(self.for_binder(), path_type))
@@ -798,10 +784,8 @@ impl<'t> ast::TypeBound<'t> {
             Some(TypeBoundKind::PathType(for_binder.for_binder(), path_type))
         } else if let Some(args) = self.use_bound_generic_args() {
             Some(TypeBoundKind::Use(args))
-        } else if let Some(lifetime) = self.lifetime() {
-            Some(TypeBoundKind::Lifetime(lifetime))
         } else {
-            panic!("a type bound at {:?} has no bound in it", self.syntax.text_range())
+            self.lifetime().map(TypeBoundKind::Lifetime)
         }
     }
 }
@@ -864,7 +848,7 @@ impl<'t> ast::VisibilityInner<'t> {
 }
 
 impl<'t> ast::LifetimeParam<'t> {
-    pub fn lifetime_bounds(self) -> impl Iterator<Item = Token<'t>> + use<'t> {
+    pub fn lifetime_bounds(self) -> impl Iterator<Item = Token<'t>> {
         self.type_bound_list()
             .into_iter()
             .flat_map(|it| it.bounds())
@@ -887,7 +871,7 @@ impl<'t> RangeItem<'t> for ast::RangePat<'t> {
 impl<'t> ast::TokenTree<'t> {
     pub fn token_trees_and_tokens(
         self,
-    ) -> impl Iterator<Item = NodeOrToken<ast::TokenTree<'t>, Token<'t>>> + use<'t> {
+    ) -> impl Iterator<Item = NodeOrToken<ast::TokenTree<'t>, Token<'t>>> {
         self.syntax.children_with_tokens().filter_map(|not| match not {
             NodeOrToken::Node(node) => ast::TokenTree::cast(node).map(NodeOrToken::Node),
             NodeOrToken::Token(t) => Some(NodeOrToken::Token(t)),
@@ -914,34 +898,31 @@ impl<'t> ast::TokenTree<'t> {
 }
 
 impl<'t> ast::GenericArgList<'t> {
-    pub fn lifetime_args(self) -> impl Iterator<Item = ast::LifetimeArg<'t>> + use<'t> {
+    pub fn lifetime_args(self) -> impl Iterator<Item = ast::LifetimeArg<'t>> {
         self.generic_args().filter_map(|arg| match arg {
             ast::GenericArg::LifetimeArg(it) => Some(it),
-            _ => None,
+            ast::GenericArg::AssocTypeArg(_) | ast::GenericArg::ConstArg(_)
+            | ast::GenericArg::TypeArg(_) => None,
         })
     }
 }
 
 impl<'t> ast::GenericParamList<'t> {
-    pub fn lifetime_params(self) -> impl Iterator<Item = ast::LifetimeParam<'t>> + use<'t> {
+    pub fn lifetime_params(self) -> impl Iterator<Item = ast::LifetimeParam<'t>> {
         self.generic_params().filter_map(|param| match param {
             ast::GenericParam::LifetimeParam(it) => Some(it),
             ast::GenericParam::TypeParam(_) | ast::GenericParam::ConstParam(_) => None,
         })
     }
 
-    pub fn type_or_const_params(self) -> impl Iterator<Item = TypeOrConstParam<'t>> + use<'t> {
-        self.generic_params().filter_map(|param| match param {
-            ast::GenericParam::TypeParam(it) => Some(TypeOrConstParam::Type(it)),
-            ast::GenericParam::LifetimeParam(_) => None,
-            ast::GenericParam::ConstParam(it) => Some(TypeOrConstParam::Const(it)),
-        })
+    pub fn type_or_const_params(self) -> AstChildren<'t, TypeOrConstParam<'t>> {
+        support::children(self.syntax)
     }
 }
 
 impl<'t> ast::ArgList<'t> {
     /// Comma separated args, argument may be empty
-    pub fn args_maybe_empty(self) -> impl Iterator<Item = Option<ast::Expr<'t>>> + use<'t> {
+    pub fn args_maybe_empty(self) -> impl Iterator<Item = Option<ast::Expr<'t>>> {
         // (Expr? ','?)*
         let mut after_arg = false;
         self.syntax.children_with_tokens().filter_map(move |it| {

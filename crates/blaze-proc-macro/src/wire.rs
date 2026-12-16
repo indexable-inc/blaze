@@ -82,7 +82,11 @@ impl<'a> Reader<'a> {
     pub(crate) fn str(&mut self) -> Result<&'a str, Malformed> {
         self.bytes.str_u64().map_err(|err| match err.wanted {
             cursor::Wanted::Utf8 { .. } => Malformed::NotUtf8,
-            _ => Malformed::Short("a string"),
+            cursor::Wanted::Bytes { .. }
+            | cursor::Wanted::Leb(_)
+            | cursor::Wanted::Nul { .. }
+            | cursor::Wanted::Count { .. }
+            | cursor::Wanted::End { .. } => Malformed::Short("a string"),
         })
     }
 
