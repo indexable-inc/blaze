@@ -12,6 +12,8 @@
 //! [`check_overlaps`] (apply is order-independent within a file because it
 //! splices right-to-left).
 
+#![forbid(unsafe_code)]
+
 use core::fmt;
 use std::path::PathBuf;
 

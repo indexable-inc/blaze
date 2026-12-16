@@ -662,7 +662,7 @@ fn check_replacement(regex: &regex::Regex, replacement: &str) -> Result<(), Stri
                 Some(cut) if !braced && cut > 0 => {
                     format!(": for group {} followed by `{}`, write `${{{}}}`", &name[..cut], &name[cut..], &name[..cut])
                 }
-                _ => String::new(),
+                Some(_) | None => String::new(),
             };
             return Err(format!(
                 "`${name}` names no group of the pattern, which has {groups} groups{hint}"
@@ -947,7 +947,7 @@ fn parse_action<L: Language>(form: &Sexpr) -> Result<Option<Action<L::Action>>, 
             TextKind::Replace | TextKind::InsertBefore | TextKind::InsertAfter,
             [Sexpr::Atom { text: target, .. }, Sexpr::Str { text: template, line }],
         ) => (target, parse_template::<L::Error>(L::TEMPLATE, template, *line)?),
-        _ => {
+        (TextKind::Delete | TextKind::Replace | TextKind::InsertBefore | TextKind::InsertAfter, _) => {
             let shape = if kind == TextKind::Delete { "var" } else { "var \"template\"" };
             return Err(Error::Dsl {
                 line: form.line(),
@@ -1001,7 +1001,7 @@ fn parse_body_atom<L: Language>(form: &Sexpr) -> Result<BodyAtom<L::Atom>, LErro
         return match parse_body_atom::<L>(inner)? {
             BodyAtom::App(app) => Ok(BodyAtom::Negation(app)),
             BodyAtom::Source(source) => Ok(BodyAtom::NegatedSource(source)),
-            _ => Err(Error::Dsl {
+            BodyAtom::Negation(_) | BodyAtom::NegatedSource(_) | BodyAtom::Count(_) => Err(Error::Dsl {
                 line: form.line(),
                 message: "(not ...) may only negate a relation or a source atom".to_owned(),
             }),
@@ -1043,7 +1043,7 @@ fn parse_body_atom<L: Language>(form: &Sexpr) -> Result<BodyAtom<L::Atom>, LErro
         Some(Term::Text(pattern)) if REGEX_BUILTINS.contains(&name) => {
             Some(compile_regex(name, pattern, form.line())?)
         }
-        _ => None,
+        Some(Term::Var(_) | Term::Text(_) | Term::Int(_)) | None => None,
     };
     Ok(BodyAtom::App(AppAtom { name: name.to_owned(), args, line: form.line(), regex }))
 }

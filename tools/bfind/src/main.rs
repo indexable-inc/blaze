@@ -817,7 +817,7 @@ fn resolve_index_path(
     let fname = index_filename_for_hash(root_hash, alloc);
     let base_dir = match env::var("HOME") {
         Ok(home) if !home.is_empty() => Path::new(&home).join(".cache").join("bfind"),
-        _ => env::temp_dir().join("bfind-cache"),
+        Ok(_) | Err(_) => env::temp_dir().join("bfind-cache"),
     };
     base_dir.join(fname.as_str())
 }
@@ -846,7 +846,7 @@ fn resolve_signals_path(custom: Option<&str>) -> PathBuf {
     }
     let base_dir = match env::var("HOME") {
         Ok(home) if !home.is_empty() => Path::new(&home).join(".cache").join("bfind"),
-        _ => env::temp_dir().join("bfind-cache"),
+        Ok(_) | Err(_) => env::temp_dir().join("bfind-cache"),
     };
     base_dir.join("signals.bsg1")
 }

@@ -37,7 +37,7 @@ use blaze_sys::posix::io::{
     Advice, CWD, LockOp, MapFlags, OpenFlags, OwnedFd, Prot, close, flock, madvise, mmap, munmap,
     openat, pread, pwrite,
 };
-use blaze_sys::posix::proc::stat_fd;
+use blaze_sys::posix::proc::{S_IFMT, S_IFREG, stat_fd};
 use blaze_sys::posix::signal::kill;
 use blaze_sys::{Errno, Fd, Path as SysPath};
 
@@ -50,7 +50,7 @@ use bfind::gpu_search::{
 };
 use bfind::ignore::{FileClass, IgnoreStack, classify_file, is_default_noise_dir, is_project_marker};
 use bfind::index::{
-    CHECKSUM_CHUNK_SIZE, ChangedFileInput, DirInput, ExtractOutcome, IndexBuilder, IndexConfig,
+    CHECKSUM_CHUNK_SIZE, ChangedFileInput, DirInput, ExtractOutcome, FileInput, IndexBuilder, IndexConfig,
     IndexError, IndexView, KeptFileInput, REFRESH_LOCK_MAX_AGE_SECS, TrigramExtractor,
     collect_query_posting_chunks, format_refresh_lock_payload, inspect_merkle_prefix,
     is_refresh_lock_stale, parse_refresh_lock_payload, query_candidates_with_verified,
@@ -200,7 +200,8 @@ struct DirMarkers {
 impl WorkerScratch {
     fn new() -> Self {
         Self {
-            bulk_buf: vec![0u8; BULK_BUF_SIZE],
+            // Reserve up to three leading bytes to align the macOS attribute buffer.
+            bulk_buf: vec![0u8; BULK_BUF_SIZE + 3],
             read_buf: vec![0u8; INITIAL_READ_BUF],
             name_pool: Vec::with_capacity(16 << 10),
             entries: Vec::with_capacity(256),
@@ -748,7 +749,8 @@ fn pread_exact_into(fd: Fd, target: &mut [u8]) -> Option<usize> {
     while filled < target.len() {
         match pread(fd, &mut target[filled..], filled as u64) {
             Ok(0) => break,
-            Ok(n) => filled += n,
+            Ok(n) => filled = filled.checked_add(n).filter(|&end| end <= target.len())?,
+            Err(Errno::Intr) => continue,
             Err(_) => return None,
         }
     }
@@ -843,8 +845,15 @@ fn list_dir_entries<F: FnMut(RawEntry<'_>)>(dir_fd: Fd, buf: &mut [u8], mut put:
         forkattr: 0,
     };
 
+    let skip = buf.as_ptr().align_offset(4);
+    let Some(buf) = buf.get_mut(skip..).and_then(|b| b.get_mut(..BULK_BUF_SIZE)) else {
+        return false;
+    };
     loop {
-        // SAFETY: `dir_fd` is an open directory FD; `attrs` and `buf` are valid live memory.
+        // SAFETY: The directory owner lives through this call. The initialized repr(C)
+        // attrlist and the 4-byte-aligned output slice are disjoint, exclusively borrowed
+        // and live for the call. The kernel writes at most buf.len() bytes and retains
+        // neither pointer. All output bytes are initialized even on buffer reuse.
         let count = unsafe {
             proc::getattrlistbulk(
                 dir_fd.raw(),
@@ -858,84 +867,168 @@ fn list_dir_entries<F: FnMut(RawEntry<'_>)>(dir_fd: Fd, buf: &mut [u8], mut put:
             return true;
         }
         if count < 0 {
+            if blaze_sys::posix::signal::errno() == Errno::Intr {
+                continue;
+            }
+            return false;
+        }
+        let Ok(count) = usize::try_from(count) else {
+            return false;
+        };
+        // A record contains at least a u32 length and five returned attribute masks.
+        const MIN_ENTRY: usize = 24;
+        if count > buf.len() / MIN_ENTRY {
             return false;
         }
 
         let mut at = 0usize;
         for _ in 0..count {
-            let Some(len_bytes) = buf.get(at..at + 4) else {
+            let Some(header_end) = at.checked_add(4) else {
+                return false;
+            };
+            let Some(len_bytes) = buf.get(at..header_end) else {
                 return false;
             };
             let entry_len = u32::from_ne_bytes(len_bytes.try_into().unwrap()) as usize;
-            if entry_len < 24 || at + entry_len > buf.len() {
+            let Some(end) = at.checked_add(entry_len) else {
+                return false;
+            };
+            if entry_len < MIN_ENTRY || end > buf.len() {
                 return false;
             }
-            let entry = &buf[at..at + entry_len];
-            at += entry_len;
+            let entry = &buf[at..end];
+            at = end;
 
-            if let Some(parsed) = decode_bulk_entry(entry) {
-                put(parsed);
+            match decode_bulk_entry(entry) {
+                BulkDecode::Entry(parsed) => put(parsed),
+                BulkDecode::Skip => {}
+                BulkDecode::Malformed => return false,
             }
         }
     }
 }
 
 #[cfg(target_os = "macos")]
-fn decode_bulk_entry(entry: &[u8]) -> Option<RawEntry<'_>> {
+enum BulkDecode<'a> {
+    Entry(RawEntry<'a>),
+    Skip,
+    Malformed,
+}
+
+#[cfg(target_os = "macos")]
+fn decode_bulk_entry(entry: &[u8]) -> BulkDecode<'_> {
     use blaze_sys::posix::proc;
     const ATTR_CMN_ERROR: u32 = 0x2000_0000;
 
     let mut pos = 4usize;
     let read_u32 = |p: &mut usize| -> Option<u32> {
-        let b = entry.get(*p..*p + 4)?;
-        *p += 4;
+        let end = (*p).checked_add(4)?;
+        let b = entry.get(*p..end)?;
+        *p = end;
         Some(u32::from_ne_bytes(b.try_into().ok()?))
     };
     let read_u64 = |p: &mut usize| -> Option<u64> {
-        let b = entry.get(*p..*p + 8)?;
-        *p += 8;
+        let end = (*p).checked_add(8)?;
+        let b = entry.get(*p..end)?;
+        *p = end;
         Some(u64::from_ne_bytes(b.try_into().ok()?))
     };
 
-    let common = read_u32(&mut pos)?;
-    let _vol = read_u32(&mut pos)?;
-    let _dir = read_u32(&mut pos)?;
-    let of_file = read_u32(&mut pos)?;
-    let _fork = read_u32(&mut pos)?;
+    let Some(common) = read_u32(&mut pos) else {
+        return BulkDecode::Malformed;
+    };
+    if read_u32(&mut pos).is_none() || read_u32(&mut pos).is_none() {
+        return BulkDecode::Malformed;
+    }
+    let Some(of_file) = read_u32(&mut pos) else {
+        return BulkDecode::Malformed;
+    };
+    if read_u32(&mut pos).is_none() {
+        return BulkDecode::Malformed;
+    }
 
     let has = |bit: u32| (common & bit) != 0;
 
-    let err_code = if has(ATTR_CMN_ERROR) { read_u32(&mut pos)? } else { 0 };
+    let err_code = if has(ATTR_CMN_ERROR) {
+        let Some(code) = read_u32(&mut pos) else {
+            return BulkDecode::Malformed;
+        };
+        code
+    } else {
+        0
+    };
+    if err_code != 0 {
+        return BulkDecode::Skip;
+    }
     if !has(proc::ATTR_CMN_NAME) {
-        return None;
+        return BulkDecode::Malformed;
     }
 
     let name_ref_start = pos;
-    let name_off = usize::try_from(read_u32(&mut pos)? as i32).ok()?;
-    let name_len = read_u32(&mut pos)? as usize;
-    let name_raw = entry.get(name_ref_start + name_off..name_ref_start + name_off + name_len)?;
-    let nul_pos = blaze_memchr::memchr(0, name_raw).unwrap_or(name_raw.len());
-    let name = core::str::from_utf8(&name_raw[..nul_pos]).ok()?;
+    let Some(raw_name_off) = read_u32(&mut pos) else {
+        return BulkDecode::Malformed;
+    };
+    let Ok(name_off) = usize::try_from(raw_name_off as i32) else {
+        return BulkDecode::Malformed;
+    };
+    let Some(raw_name_len) = read_u32(&mut pos) else {
+        return BulkDecode::Malformed;
+    };
+    let Ok(name_len) = usize::try_from(raw_name_len) else {
+        return BulkDecode::Malformed;
+    };
+    let Some(name_start) = name_ref_start.checked_add(name_off) else {
+        return BulkDecode::Malformed;
+    };
+    let Some(name_end) = name_start.checked_add(name_len) else {
+        return BulkDecode::Malformed;
+    };
 
-    if err_code != 0 {
-        return None;
-    }
-
-    let vtype = if has(proc::ATTR_CMN_OBJTYPE) { read_u32(&mut pos)? } else { 0 };
+    let vtype = if has(proc::ATTR_CMN_OBJTYPE) {
+        let Some(v) = read_u32(&mut pos) else {
+            return BulkDecode::Malformed;
+        };
+        v
+    } else {
+        0
+    };
     let mtime_secs = if has(proc::ATTR_CMN_MODTIME) {
-        let secs = read_u64(&mut pos)?;
-        let _nanos = read_u64(&mut pos)?;
-        secs
+        let Some(secs) = read_u64(&mut pos) else {
+            return BulkDecode::Malformed;
+        };
+        if read_u64(&mut pos).is_none() {
+            return BulkDecode::Malformed;
+        }
+        (secs as i64).max(0) as u64
     } else {
         0
     };
     let file_size = if (of_file & proc::ATTR_FILE_DATALENGTH) != 0 {
-        read_u64(&mut pos)?
+        let Some(sz) = read_u64(&mut pos) else {
+            return BulkDecode::Malformed;
+        };
+        sz
     } else {
         0
     };
 
-    Some(RawEntry {
+    if name_start < pos {
+        return BulkDecode::Malformed;
+    }
+    let Some(name_raw) = entry.get(name_start..name_end) else {
+        return BulkDecode::Malformed;
+    };
+    let Some(nul_pos) = blaze_memchr::memchr(0, name_raw) else {
+        return BulkDecode::Malformed;
+    };
+    // Darwin `ATTR_CMN_NAME` packs a non-empty NUL-terminated name (`attr_length == len + 1`).
+    if nul_pos == 0 || nul_pos + 1 != name_raw.len() {
+        return BulkDecode::Malformed;
+    }
+    let Ok(name) = core::str::from_utf8(&name_raw[..nul_pos]) else {
+        return BulkDecode::Skip;
+    };
+    BulkDecode::Entry(RawEntry {
         name,
         is_dir: vtype == 2,
         is_file: vtype == 1,
@@ -946,47 +1039,49 @@ fn decode_bulk_entry(entry: &[u8]) -> Option<RawEntry<'_>> {
 
 #[cfg(target_os = "linux")]
 fn list_dir_entries<F: FnMut(RawEntry<'_>)>(dir_fd: Fd, buf: &mut [u8], mut put: F) -> bool {
-    use blaze_sys::linux::{AtFlags, DT_DIR, DT_REG, DT_UNKNOWN, fstatat, getdents64};
-    use blaze_sys::posix::proc::{S_IFDIR, S_IFMT, S_IFREG};
+    use blaze_sys::linux::{EntryKind as DirentKind, getdents64};
+    use blaze_sys::posix::proc::{AT_SYMLINK_NOFOLLOW, S_IFDIR, stat_at};
 
     loop {
-        let n = match getdents64(dir_fd, buf) {
-            Ok(0) => return true,
-            Ok(n) => n,
+        // Entries bounds-checks each record and its NUL-terminated name against
+        // the bytes returned by this call, including the final short batch.
+        let mut entries = match getdents64(dir_fd, buf) {
+            Ok(batch) => batch.peekable(),
+            Err(Errno::Intr) => continue,
             Err(_) => return false,
         };
-        let mut at = 0usize;
-        while at < n {
-            if at + 19 > n {
-                break;
-            }
-            let reclen = u16::from_ne_bytes([buf[at + 16], buf[at + 17]]) as usize;
-            if reclen < 19 || at + reclen > n {
-                break;
-            }
-            let d_type = buf[at + 18];
-            let name_field = &buf[at + 19..at + reclen];
-            let nul = blaze_memchr::memchr(0, name_field).unwrap_or(name_field.len());
-            if let Ok(name) = core::str::from_utf8(&name_field[..nul]) {
-                let mut is_dir = d_type == DT_DIR;
-                let mut is_file = d_type == DT_REG;
+        if entries.peek().is_none() {
+            return true;
+        }
+        for entry in entries {
+            if let Ok(name) = core::str::from_utf8(entry.name) {
+                let mut is_dir = entry.kind == DirentKind::Dir;
+                let mut is_file = entry.kind == DirentKind::Regular;
                 let mut size = 0u64;
                 let mut mtime_secs = 0u64;
-                if d_type == DT_UNKNOWN || is_file {
+                if entry.kind == DirentKind::Unknown || is_file {
                     let mut pbuf = [0u8; 4096];
-                    if let Ok(cpath) = SysPath::in_buffer(&name_field[..nul], &mut pbuf) {
-                        if let Ok(st) = fstatat(dir_fd, cpath, AtFlags::SYMLINK_NOFOLLOW) {
-                            let kind = st.mode & S_IFMT;
-                            is_dir = kind == S_IFDIR;
-                            is_file = kind == S_IFREG;
-                            size = st.size as u64;
-                            mtime_secs = st.mtime_sec.max(0) as u64;
+                    let Ok(cpath) = SysPath::in_buffer(entry.name, &mut pbuf) else {
+                        continue;
+                    };
+                    let st = loop {
+                        match stat_at(dir_fd, cpath, AT_SYMLINK_NOFOLLOW) {
+                            Ok(st) => break Some(st),
+                            Err(Errno::Intr) => continue,
+                            Err(_) => break None,
                         }
-                    }
+                    };
+                    let Some(st) = st else {
+                        continue;
+                    };
+                    let kind = st.st_mode & S_IFMT;
+                    is_dir = kind == S_IFDIR;
+                    is_file = kind == S_IFREG;
+                    size = st.st_size.max(0) as u64;
+                    mtime_secs = st.st_mtime.max(0) as u64;
                 }
                 put(RawEntry { name, is_dir, is_file, size, mtime_secs });
             }
-            at += reclen;
         }
     }
 }
@@ -1014,26 +1109,26 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Zero-copy read-only memory-mapped index file (backed directly by the kernel page cache;
 /// zero heap allocation, zero `pread` copy!). Falls back to an owned buffer only for tiny files.
-pub enum IndexStorage {
+pub struct IndexStorage(IndexStorageInner);
+
+enum IndexStorageInner {
     Mapped { ptr: core::ptr::NonNull<u8>, len: usize },
     Owned(Vec<u8>),
 }
 
-// SAFETY: `Mapped` points to an immutable `PROT_READ | MAP_PRIVATE` file mapping whose lifetime is
-// owned by `IndexStorage` and unmapped exclusively in `Drop`.
-unsafe impl Send for IndexStorage {}
-unsafe impl Sync for IndexStorage {}
-
 impl IndexStorage {
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Mapped { ptr, len } => {
-                // SAFETY: `mmap` succeeded for `len` bytes with `PROT_READ | MAP_PRIVATE`; the
-                // `.bidx` file is only ever replaced atomically via `rename`, never mutated in-place.
+        match &self.0 {
+            IndexStorageInner::Mapped { ptr, len } => {
+                // SAFETY: The private constructor owns one non-null, page-aligned,
+                // readable mapping of len initialized bytes (len <= isize::MAX).
+                // The mapped range cannot wrap. Published index inodes remain
+                // immutable, no mutable reference is exposed, and borrowing self
+                // keeps the mapping live until all borrowed slices expire.
                 unsafe { core::slice::from_raw_parts(ptr.as_ptr(), *len) }
             }
-            Self::Owned(v) => v.as_slice(),
+            IndexStorageInner::Owned(v) => v.as_slice(),
         }
     }
 
@@ -1041,10 +1136,12 @@ impl IndexStorage {
     /// untouched posting-list pages out of page-table faults during on-demand Merkle verification!).
     #[inline]
     pub fn advise_willneed_prefix(&self, prefix_len: usize) {
-        if let Self::Mapped { ptr, len } = *self {
+        if let IndexStorageInner::Mapped { ptr, len } = self.0 {
             let clamped = prefix_len.min(len);
             if clamped > 0 {
-                // SAFETY: `ptr..ptr+clamped` lies within our live read-only mapping; `WillNeed` is advisory.
+                // SAFETY: ptr is the page-aligned base of the live mapping.
+                // The nonempty prefix lies inside it and WillNeed neither writes
+                // nor discards bytes, so outstanding shared slices remain valid.
                 let _ = unsafe { madvise(ptr, clamped, Advice::WillNeed) };
             }
         }
@@ -1053,69 +1150,64 @@ impl IndexStorage {
 
 impl Drop for IndexStorage {
     fn drop(&mut self) {
-        if let Self::Mapped { ptr, len } = *self {
-            if len > 0 {
-                // SAFETY: `ptr..ptr+len` was mapped by `mmap` in `map_index_storage` and
-                // no borrowed `&[u8]` slices can outlive `&self`.
-                let _ = unsafe { munmap(ptr, len) };
-            }
+        if let IndexStorageInner::Mapped { ptr, len } = self.0 {
+            // SAFETY: This unique owner releases the original page-aligned base
+            // and nonzero length exactly once. No slice borrowed from self can
+            // outlive the owner, so nothing can access these pages after unmap.
+            let _ = unsafe { munmap(ptr, len) };
         }
     }
 }
 
 /// Maps an index file read-only directly from the kernel page cache with ZERO eager hashing or
 /// page-faulting of untouched posting chunks!
+///
+/// Index writers must publish by rename as in `write_index_atomic`. MAP_PRIVATE
+/// does not protect readers from another process overwriting or truncating the
+/// same inode in place.
 pub fn map_index_storage(path: &Path) -> Result<IndexStorage, String> {
     let cpath = path_to_cstring(path)?;
     let sys_path = SysPath::new(cpath.as_c_str());
     // Open FIRST and stat that exact open descriptor so concurrent atomic replacement by a
     // detached refresh cannot shrink the underlying file relative to the mapped length (no SIGBUS!).
-    let owned_fd = openat(CWD, sys_path, OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0)
+    // NONBLOCK lets us reject a FIFO without first waiting for a writer.
+    // OwnedFd closes on drop on both platforms, including early returns and unwind.
+    let flags = OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NONBLOCK;
+    let owned_fd = openat(CWD, sys_path, flags, 0)
         .map_err(|e| format!("{}: failed to open index: {e}", path.display()))?;
 
-    let st = match stat_fd(owned_fd.fd()) {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = close(owned_fd);
-            return Err(format!("{}: failed to fstat index: {e}", path.display()));
-        }
-    };
+    let st = stat_fd(owned_fd.fd())
+        .map_err(|e| format!("{}: failed to fstat index: {e}", path.display()))?;
+    if st.st_mode & S_IFMT != S_IFREG {
+        return Err(format!("{}: index is not a regular file", path.display()));
+    }
     let raw_size = st.st_size;
     if raw_size < 0 {
-        let _ = close(owned_fd);
         return Err(format!("{}: negative index file size ({raw_size})", path.display()));
     }
-    let file_len = match usize::try_from(raw_size as u64) {
-        Ok(n) => n,
-        Err(_) => {
-            let _ = close(owned_fd);
-            return Err(format!("{}: index file size overflows usize", path.display()));
-        }
-    };
+    let file_len = usize::try_from(raw_size)
+        .map_err(|_| format!("{}: index file size overflows usize", path.display()))?;
+    if file_len > isize::MAX as usize {
+        return Err(format!("{}: index exceeds maximum slice length", path.display()));
+    }
 
     if file_len < CHECKSUM_CHUNK_SIZE * 2 || file_len < 64 {
         let mut bytes = vec![0u8; file_len];
-        let filled = if file_len == 0 {
-            Some(0)
-        } else {
-            pread_exact_into(owned_fd.fd(), &mut bytes)
-        };
-        let _ = close(owned_fd);
-        let Some(n) = filled else {
-            return Err(format!("{}: failed to read index", path.display()));
-        };
-        bytes.truncate(n);
-        return Ok(IndexStorage::Owned(bytes));
+        if pread_exact_into(owned_fd.fd(), &mut bytes) != Some(file_len) {
+            return Err(format!("{}: failed to read complete index", path.display()));
+        }
+        return Ok(IndexStorage(IndexStorageInner::Owned(bytes)));
     }
 
-    // SAFETY: `owned_fd` is a valid open read-only FD and `file_len` was obtained via `fstat`
-    // on this exact descriptor; `Prot::READ | MapFlags::PRIVATE` creates a read-only private
-    // mapping (never mutated; `.bidx` is replaced atomically via `rename`).
-    let mapped = unsafe { mmap(None, file_len, Prot::READ, MapFlags::PRIVATE, Some(owned_fd.fd()), 0) };
-    let _ = close(owned_fd);
-    let ptr = mapped.map_err(|e| format!("{}: mmap failed: {e}", path.display()))?;
+    // SAFETY: fstat verified this open read-only regular file and its nonzero
+    // length <= isize::MAX. Offset zero is page-aligned. Without MAP_FIXED, mmap
+    // chooses a fresh range. PROT_READ and MAP_PRIVATE expose no writable alias.
+    // Atomic publication leaves this inode unchanged. The mapping survives
+    // closing owned_fd and its sole owner below releases it in Drop.
+    let ptr = unsafe { mmap(None, file_len, Prot::READ, MapFlags::PRIVATE, Some(owned_fd.fd()), 0) }
+        .map_err(|e| format!("{}: mmap failed: {e}", path.display()))?;
 
-    Ok(IndexStorage::Mapped { ptr, len: file_len })
+    Ok(IndexStorage(IndexStorageInner::Mapped { ptr, len: file_len }))
 }
 
 /// Opens a `BFX1` v3 index with parallel per-1-MiB-chunk Merkle verification!
@@ -1612,12 +1704,14 @@ pub fn parallel_walk_and_build_index(
         let tri_slice = batch.trigrams.as_slice();
         for f in batch.files {
             builder.add_file_with_trigrams(
-                &f.rel_path,
-                &f.project_bucket,
-                f.depth,
-                f.size,
-                f.mtime_secs,
-                f.file_class,
+                FileInput {
+                    rel_path: &f.rel_path,
+                    project_bucket: &f.project_bucket,
+                    depth: f.depth,
+                    size: f.size,
+                    mtime_secs: f.mtime_secs,
+                    file_class: f.file_class,
+                },
                 f.doc_len_approx,
                 f.always_scan,
                 f.content_indexed,
@@ -1894,7 +1988,7 @@ fn process_directory_for_build(
                 let pm = score_path_against_query(child_rel, &cq.legacy, false);
                 (!pm.excluded || cq.strict_boolean, pm)
             }
-            _ => (false, PathMatchSummary::empty()),
+            Some(_) | None => (false, PathMatchSummary::empty()),
         };
 
         let mut read_filled: Option<usize> = None;
@@ -3468,7 +3562,7 @@ fn evaluate_file_rich_with_bytes(
         Some(bytes) if !bytes.is_empty() && !query.terms.is_empty() && !cfg.names_only => {
             scan_content(bytes, query, if is_pdf { 2 } else { 0 }, alloc)
         }
-        _ => None,
+        Some(_) | None => None,
     };
 
     // 7. Fast path for simple Google-style queries (ZERO AST eval overhead!).
@@ -4566,6 +4660,72 @@ mod driver_tests {
         let _ = close(root_owned);
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn map_index_storage_rejects_directory() {
+        let dir = unique_tmp("non-regular-index");
+        let result = map_index_storage(&dir);
+        fs::remove_dir(&dir).unwrap();
+        assert!(matches!(result, Err(message) if message.contains("not a regular file")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bulk_name_must_fit_after_fixed_attributes() {
+        use blaze_sys::posix::proc::{
+            ATTR_CMN_MODTIME, ATTR_CMN_NAME, ATTR_CMN_OBJTYPE, ATTR_CMN_RETURNED_ATTRS,
+            ATTR_FILE_DATALENGTH,
+        };
+
+        let mut entry = [0u8; 36];
+        entry[..4].copy_from_slice(&36u32.to_ne_bytes());
+        entry[4..8].copy_from_slice(&(ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME).to_ne_bytes());
+        entry[24..28].copy_from_slice(&8i32.to_ne_bytes());
+        entry[28..32].copy_from_slice(&2u32.to_ne_bytes());
+        entry[32] = b'x';
+        assert!(matches!(decode_bulk_entry(&entry), BulkDecode::Entry(raw) if raw.name == "x"));
+
+        for offset in [-1, 0, 7, 9, 11, i32::MAX] {
+            entry[24..28].copy_from_slice(&offset.to_ne_bytes());
+            assert!(matches!(decode_bulk_entry(&entry), BulkDecode::Malformed));
+        }
+        // Excessive length, missing NUL, empty name, and embedded NUL are all malformed.
+        entry[24..28].copy_from_slice(&8i32.to_ne_bytes());
+        entry[28..32].copy_from_slice(&u32::MAX.to_ne_bytes());
+        assert!(matches!(decode_bulk_entry(&entry), BulkDecode::Malformed));
+
+        entry[28..32].copy_from_slice(&1u32.to_ne_bytes());
+        entry[32] = b'x';
+        assert!(matches!(decode_bulk_entry(&entry), BulkDecode::Malformed));
+
+        entry[32] = 0;
+        assert!(matches!(decode_bulk_entry(&entry), BulkDecode::Malformed));
+
+        entry[28..32].copy_from_slice(&3u32.to_ne_bytes());
+        entry[32..35].copy_from_slice(b"x\0y");
+        assert!(matches!(decode_bulk_entry(&entry), BulkDecode::Malformed));
+
+        // Optional attributes + negative pre-1970 mtime clamped to 0.
+        let mut full = [0u8; 64];
+        full[..4].copy_from_slice(&64u32.to_ne_bytes());
+        full[4..8].copy_from_slice(
+            &(ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE | ATTR_CMN_MODTIME)
+                .to_ne_bytes(),
+        );
+        full[16..20].copy_from_slice(&ATTR_FILE_DATALENGTH.to_ne_bytes());
+        full[24..28].copy_from_slice(&36i32.to_ne_bytes());
+        full[28..32].copy_from_slice(&4u32.to_ne_bytes());
+        full[32..36].copy_from_slice(&1u32.to_ne_bytes());
+        full[36..44].copy_from_slice(&(-5i64 as u64).to_ne_bytes());
+        full[44..52].copy_from_slice(&0u64.to_ne_bytes());
+        full[52..60].copy_from_slice(&42u64.to_ne_bytes());
+        full[60..64].copy_from_slice(b"a.r\0");
+        assert!(matches!(
+            decode_bulk_entry(&full),
+            BulkDecode::Entry(raw)
+                if raw.name == "a.r" && raw.is_file && !raw.is_dir && raw.size == 42 && raw.mtime_secs == 0
+        ));
     }
 
     #[test]

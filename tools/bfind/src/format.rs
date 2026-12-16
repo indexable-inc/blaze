@@ -1257,7 +1257,7 @@ fn build_facets_value<'a>(
                     let lower = to_ascii_lowercase_in(ext, alloc);
                     bump_facet(&mut exts, lower.as_str(), alloc);
                 }
-                _ => bump_facet(&mut exts, "none", alloc),
+                Some(_) | None => bump_facet(&mut exts, "none", alloc),
             }
         }
         if !hit.canonical_stem.is_empty() {

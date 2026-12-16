@@ -1,5 +1,6 @@
 //! Operator-facing rendering for a Rust error and its source chain, and the command-line reader
 //! ([`args`]) whose refusals it renders: the two ends of a command the person runs.
+#![forbid(unsafe_code)]
 #![expect(clippy::print_stderr, reason = "`main` prints the error chain on stderr for CLIs")]
 
 pub mod args;

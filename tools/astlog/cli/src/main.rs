@@ -1,5 +1,6 @@
 //! Thin CLI over `astlog-core`: evaluate a rules file against paths, print
 //! derived relations, emit lint findings, or apply rewrites.
+#![forbid(unsafe_code)]
 #![expect(clippy::print_stdout, clippy::print_stderr, reason = "astlog CLI output")]
 
 #[cfg(unix)]

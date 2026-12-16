@@ -3,7 +3,7 @@
 
 #![feature(allocator_api, register_tool)]
 #![register_tool(blaze)]
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 use blaze_tool_repl::{CliError, Phases, repl_command};
 use blaze_tool_rt::guarded::Scratch;

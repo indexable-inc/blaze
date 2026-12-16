@@ -94,7 +94,7 @@ impl Args {
                 let next = self.items[at + 1..self.flags_end].first_mut().and_then(Option::take);
                 match next {
                     Some(value) if !is_flag(&value) => value,
-                    _ => return Err(ArgError::MissingValue { flag: name.to_owned() }),
+                    Some(_) | None => return Err(ArgError::MissingValue { flag: name.to_owned() }),
                 }
             } else if let Some(value) = arg.strip_prefix(name).and_then(|it| it.strip_prefix('=')) {
                 value.to_owned()
