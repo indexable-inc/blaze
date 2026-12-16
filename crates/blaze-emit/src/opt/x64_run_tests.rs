@@ -76,7 +76,13 @@ fn outside(symbol: Symbol, poll: u64) -> Option<u64> {
 /// Places a leaf record: own code, own relro, the poll page and the C memory routines are the
 /// only targets bound.
 fn place_x64(e: &Emitted<'_>) -> Option<Executable> {
-    let poll_only = e.targets.iter().all(|t| t.space == Space::Outside && outside(t.symbol, 0).is_some());
+    // Purity markers have target rows but no references. Only the relocations
+    // need external bindings here, since words below must be local.
+    let poll_only = e.relocs.iter().all(|r| match r.target {
+        OWN_CODE | OWN_RELRO => true,
+        index => e.targets.get(usize::try_from(index).expect("target index fits usize"))
+            .is_some_and(|t| t.space == Space::Outside && outside(t.symbol, 0).is_some()),
+    });
     let kinds_ok = e.relocs.iter().all(|r| matches!(r.kind, RelocKind::Pc32 | RelocKind::GotPc32 | RelocKind::Abs64));
     let words_ok = e.words.iter().all(|w| w.target == OWN_CODE || w.target == OWN_RELRO);
     if !(poll_only && kinds_ok && words_ok) {
@@ -100,10 +106,6 @@ fn place_x64(e: &Emitted<'_>) -> Option<Executable> {
         let got_skip = (8 - rest.as_ptr().addr() % 8) % 8;
         let got = &mut rest[got_skip..got_skip + got_bytes];
         let got_at = addr_u64(got.as_ptr());
-        for (slot, t) in got.chunks_exact_mut(8).zip(e.targets.iter()) {
-            let word = outside(t.symbol, poll_at).expect("checked above");
-            slot.copy_from_slice(&word.to_le_bytes());
-        }
         let addr = |target: u32| match target {
             OWN_CODE => code_at,
             OWN_RELRO => relro_at,
@@ -114,6 +116,11 @@ fn place_x64(e: &Emitted<'_>) -> Option<Executable> {
             relro[at..at + 8].copy_from_slice(&addr(w.target).wrapping_add_signed(w.addend).to_le_bytes());
         }
         for r in e.relocs.iter() {
+            if r.target != OWN_CODE && r.target != OWN_RELRO {
+                let index = usize::try_from(r.target).expect("target index fits usize");
+                let word = outside(e.targets[index].symbol, poll_at).expect("checked above");
+                got[8 * index..8 * index + 8].copy_from_slice(&word.to_le_bytes());
+            }
             let at = usize::try_from(r.at).expect("reloc offset fits usize");
             if r.kind == RelocKind::Abs64 {
                 let v = addr(r.target).wrapping_add_signed(r.addend).to_le_bytes();

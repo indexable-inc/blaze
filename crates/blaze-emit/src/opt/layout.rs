@@ -41,7 +41,7 @@ use core::cmp::Reverse;
 
 use blaze_bpg2::{Bpg2BodyKey, Bpg2View};
 use blaze_lir::{Block, BlockKind, Flags, Op, View, cfg::CfgAnalysis};
-use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec, soa, with_brand};
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec, soa};
 
 use super::lir_helpers::for_each_succ;
 use crate::scalar::{
@@ -293,11 +293,10 @@ pub(crate) fn compute_block_layout_with_pgo<'a>(
     }
 
     // Stage 1: Exact RPO, cold/exit classification, natural loop headers & depths.
-    with_brand(|brand| {
-    let balloc = BrandedAlloc::new(alloc, brand);
+    BrandedAlloc::scope(alloc, |balloc| {
     let mut cfg = LinearGuard::new(
-        analyze_cfg(view, &balloc, alloc),
-        |c| c.data.free(&balloc),
+        analyze_cfg(view, balloc, alloc),
+        |c| c.data.free(balloc),
     );
 
     // Stage 2: Principled BlockFreq & flat CSR edge-weight solver.
@@ -1569,11 +1568,10 @@ fn ext_tsp_order<'a>(
     let blocks = cfg.blocks;
 
     // Initialize flat single-slab SoA intrusive singleton chains + scoring scratch for every block.
-    with_brand(|brand| {
-    let balloc = BrandedAlloc::new(alloc, brand);
+    BrandedAlloc::scope(alloc, |balloc| {
     let mut tsp = LinearGuard::new(
         ExtTspBlocks::from_elem_in(
-            &balloc,
+            balloc,
             ExtTspRow {
                 chain_head: usize::MAX,
                 next_blk: usize::MAX,
@@ -1589,7 +1587,7 @@ fn ext_tsp_order<'a>(
             },
             blocks,
         ),
-        |v| v.free(&balloc),
+        |v| v.free(balloc),
     );
     let (
         chain_head,
@@ -1991,6 +1989,31 @@ mod tests {
             assert!(!seen[b], "duplicate block id {b} in order={order:?}");
             seen[b] = true;
         }
+    }
+
+    #[test]
+    fn nested_cfg_and_ext_tsp_scopes_release_scratch() {
+        use blaze_own::{Erased, testing::{Counting, TestHeap}};
+
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, test_alloc());
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let exit = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        b.jump((exit, &[]));
+        b.begin(exit);
+        b.ret(&[]);
+        let func = b.finish_checked().unwrap();
+
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        {
+            let layout = compute_block_layout(&func.view(), erased.handle());
+            assert_eq!(layout.order.as_slice(), &[idx_of(entry), idx_of(exit)]);
+            assert!(counting.frees() > 0);
+        }
+        counting.assert_empty();
     }
 
     #[test]

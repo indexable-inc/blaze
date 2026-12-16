@@ -1515,6 +1515,24 @@ pub(crate) fn rdtsc(buf: &mut impl ByteSink) {
     buf.extend_from_slice(&[0x0f, 0x31]);
 }
 
+/// Read the timestamp into EDX:EAX and IA32_TSC_AUX into ECX.
+pub(crate) fn rdtscp(buf: &mut impl ByteSink) {
+    buf.extend_from_slice(&[0x0f, 0x01, 0xf9]);
+}
+
+/// RDRAND (0F C7 /6) or RDSEED (0F C7 /7), register form only.
+pub(crate) fn random_gpr(buf: &mut impl ByteSink, seed: bool, dst: XReg, bits: u32) -> Result<(), &'static str> {
+    if !matches!(bits, 16 | 32 | 64) {
+        return Err("rdrand/rdseed requires a 16-, 32- or 64-bit general register");
+    }
+    if bits == 16 {
+        buf.push(0x66);
+    }
+    emit_rex(buf, bits == 64, 0, 0, dst);
+    buf.extend_from_slice(&[0x0f, 0xc7, modrm(3, if seed { 7 } else { 6 }, dst)]);
+    Ok(())
+}
+
 /// Single-byte `nop` (`90`).
 pub(crate) fn nop(buf: &mut impl ByteSink) {
     buf.push(0x90);

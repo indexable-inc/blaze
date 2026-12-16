@@ -41,7 +41,7 @@ pub use super::mra_chordal::ChordalRaStats;
 
 use core::fmt;
 
-use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec, with_brand};
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec};
 use blaze_tier::{CallClobbers, Reg, RegSet};
 
 use super::mfunc::{
@@ -514,9 +514,11 @@ pub enum MRaError {
     NotInSsa,
     /// Function exceeds `u32` indexing limits.
     FunctionTooLarge,
-    /// The spill base register is invalid or clobbered, the base offset is not 16-byte aligned,
+    /// The spill base register is invalid, the base offset is not 16-byte aligned,
     /// or a spill slot offset passes `u32`.
     InvalidSpillOffset { off: u32 },
+    /// A physical write or call can change the register anchoring spill slots.
+    ClobberedSpillBase { reg: PReg },
     /// A `VReg` operand carries unsupported class `VRegClass::Nzcv`.
     UnsupportedVRegClass { vreg: VReg, class: VRegClass },
     /// A `ParallelCopy` contains duplicate destinations, mismatched banks, or illegal registers.
@@ -2154,7 +2156,7 @@ impl RegWrites {
         if !self.writes_sp || opts.spill_base_reg != PReg::Sp || spills.count == 0 {
             return Ok(());
         }
-        let invalid = MRaError::InvalidSpillOffset { off: opts.spill_base_off };
+        let invalid = MRaError::ClobberedSpillBase { reg: PReg::Sp };
         let mut pending = Vec::new_in(alloc);
         let mut sources = Vec::new_in(alloc);
         for &block in func.block_order.iter() {
@@ -2236,7 +2238,7 @@ impl RegWrites {
             preg_mask(opts.spill_base_reg)
         };
         if spill_bytes != 0 && clobbered.0 & base_mask != 0 {
-            return Err(MRaError::InvalidSpillOffset { off: opts.spill_base_off });
+            return Err(MRaError::ClobberedSpillBase { reg: opts.spill_base_reg });
         }
         if opts.verify_ir {
             mverify(func).map_err(MRaError::OutputMalformed)?;
@@ -3002,28 +3004,27 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
         func.rebuild_cfg(alloc);
     }
 
-    with_brand(|brand| -> Result<MRaOut, MRaError> {
-    let balloc = BrandedAlloc::new(alloc, brand);
+    BrandedAlloc::scope(alloc, |balloc| -> Result<MRaOut, MRaError> {
 
     // -------------------------------------------------------------------------
     // Phase 1: Linearize in dominance order without changing emitted layout.
     // -------------------------------------------------------------------------
     let mut block_ra = LinearGuard::new(
         BlockRaSoa::from_elem_in(
-            &balloc,
+            balloc,
             BlockRaRow { lin_range: (0, 0), ord_pos: NONE_U32, flags: BlockRaFlags::NONE, is_hot: false },
             n_blocks,
         ),
-        |v| v.free(&balloc),
+        |v| v.free(balloc),
     );
     let (block_lin_range, block_ord_pos, block_flags, block_is_hot) = block_ra.columns_mut();
     let mut block_phys = LinearGuard::new(
         BlockPhysSoa::from_elem_in(
-            &balloc,
+            balloc,
             BlockPhysRow { col0: 0, col1: 0, col2: 0 },
             n_blocks,
         ),
-        |v| v.free(&balloc),
+        |v| v.free(balloc),
     );
     let (phys_reach_in, phys_reach_out, block_phys_kill) = block_phys.columns_mut();
 
@@ -3176,12 +3177,12 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
     // masks in one pass. A `VReg` never upward-exposed in any block is strictly block-local and
     // can never appear in `live_in` or `live_out` of any block.
     let mut vreg_ra = LinearGuard::new(
-        VRegRaSoa::with_capacity_in(&balloc, n_vregs),
-        |v| v.free(&balloc),
+        VRegRaSoa::with_capacity_in(balloc, n_vregs),
+        |v| v.free(balloc),
     );
     for &cls in func.vreg_class.iter() {
         vreg_ra.push(
-            &balloc,
+            balloc,
             VRegRaRow {
                 def_stamp: 0,
                 use_stamp: 0,
@@ -8088,6 +8089,20 @@ pub(super) mod tests {
             "GPR post-store must run before FP post-store using X16 as addr scratch: ops={:?}",
             out2.ops
         );
+    }
+
+    #[test]
+    fn call_clobber_of_live_spill_base_names_the_register() {
+        let f = new_ssa(Os::MacOs);
+        let mut slots = super::SpillSlots::new(0);
+        slots.alloc_slot(crate::opt::mfunc::MemSize::X64).unwrap();
+        for (reg, bit) in [(PReg::Sp, 31), (PReg::X28, 28)] {
+            let opts = MRaOpts { spill_base_reg: reg, ..MRaOpts::default() };
+            let err = super::RegWrites::default()
+                .finish(&f, opts, true, RegSet(1u64 << bit), &slots, super::MRaStats::default())
+                .unwrap_err();
+            assert_eq!(err, super::MRaError::ClobberedSpillBase { reg });
+        }
     }
 
     #[test]

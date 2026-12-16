@@ -35,7 +35,7 @@ use blaze_lir::{
     lto::tarjan_sccs,
     ty::Form,
 };
-use blaze_own::{BrandedAlloc, DropWith, Erased, LinearGuard, Vec, cap, with_brand};
+use blaze_own::{BrandedAlloc, DropWith, Erased, LinearGuard, Vec, cap};
 use blaze_tier::{CallClobbers, Reg, RegSet};
 
 /// AAPCS64 C-ABI argument GPR cap (`x0..x7`).
@@ -1412,15 +1412,14 @@ fn compute_scc_pinned_params<A: Allocator + Copy>(
     }
 
     // Single-slab per-node table: union-find parent, normalized root, and 6 packed boolean flags.
-    with_brand(|brand| {
-    let balloc = BrandedAlloc::new(alloc, brand);
+    BrandedAlloc::scope(alloc, |balloc| {
     let mut pin_nodes = LinearGuard::new(
         PinNodeSoa::from_elem_in(
-            &balloc,
+            balloc,
             PinNodeRow { parent: 0, comp_root: 0, flags: PinFlags(PinFlags::VALID) },
             node_count,
         ),
-        |v| v.free(&balloc),
+        |v| v.free(balloc),
     );
     let (parents, comp_roots, flags) = pin_nodes.columns_mut();
     for (i, slot) in parents.iter_mut().enumerate() {
