@@ -36,8 +36,8 @@
 //! strict ascending canonical sort order **once**, returning a zero-copy [`VerifiedPortablePgo`]
 //! proof wrapper.
 //!
-//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero `core::fmt`, zero
-//! `as` casts, zero stored allocators (`cap::Vec` + `BrandedAlloc` + `DropWith`).
+//! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, no production
+//! formatting or stored allocators (`cap::Vec` + `BrandedAlloc` + `DropWith`).
 
 #![blaze::sans_io]
 #![forbid(unsafe_code)]
@@ -53,6 +53,7 @@ use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard};
 
 use crate::body::BodyId;
+pub use crate::pgo::{MatchConfidence, StaleMatchPolicy, StaleMatchStats};
 use crate::pgo::{
     BodyIdentity, BodyWeight, IndirectSiteEntry, IndirectTargetCount, MAX_INDIRECT_TARGETS,
     PgoSiteTable, PgoTier, SiteEntry,
@@ -291,7 +292,7 @@ impl<'id> PortablePgo<'id> {
         )
     }
 
-    pub(crate) fn from_observations_planted<A: Allocator>(
+    fn from_observations_planted<A: Allocator>(
         raw_bodies: &[BodyObservation],
         raw_calls: &[CallSiteObservation],
         raw_indirects: &[IndirectObservation],
@@ -341,7 +342,7 @@ impl<'id> PortablePgo<'id> {
         self.join_planted(other, alloc, NoPlant)
     }
 
-    pub(crate) fn join_planted<'out, A: Allocator>(
+    fn join_planted<'out, A: Allocator>(
         &self,
         other: &PortablePgo<'_>,
         alloc: &BrandedAlloc<'out, A>,
@@ -788,7 +789,7 @@ pub fn decode_blzpgo<'a>(bytes: &'a [u8]) -> Result<VerifiedPortablePgo<'a>, Por
     decode_blzpgo_planted(bytes, NoPlant)
 }
 
-pub(crate) fn decode_blzpgo_planted<'a>(
+fn decode_blzpgo_planted<'a>(
     bytes: &'a [u8],
     plant: impl Planted<PortablePgoPlant>,
 ) -> Result<VerifiedPortablePgo<'a>, PortablePgoError> {
@@ -975,167 +976,6 @@ impl SourceBucketWeights {
             PgoSourceBucket::ReleaseAttested(_) => u64::from(self.release_attested),
             PgoSourceBucket::LocalRun(_) => u64::from(self.local_run),
         }
-    }
-}
-
-/// Confidence tier assigned by the 2-tier Wax/BOLT-style stale-profile matcher.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-#[repr(u8)]
-pub enum MatchConfidence {
-    /// Tier 1: exact `(item_body_digest, cfg_shape_digest)` (or exact `BodyId`) match — 100% weight.
-    Exact = 0,
-    /// Tier 2a: stale body digest after an edit, matched by stable item identity + exact
-    /// `cfg_shape_digest` (or unambiguous unique `cfg_shape_digest`) — decayed weight (default 75%).
-    StaleShapeExact = 1,
-    /// Tier 2b: stale body digest / CFG shape, matched by stable item/symbol identity alone
-    /// with bounded decay (default 50%).
-    StaleSymbol = 2,
-}
-
-/// Deterministic integer permille confidence-decay policy for 2-tier stale-profile matching.
-///
-/// - Tier 1 ([`MatchConfidence::Exact`]): `1000‰` (100%).
-/// - Tier 2a ([`MatchConfidence::StaleShapeExact`]): `stale_shape_permille` (default `750‰` = 75%).
-/// - Tier 2b ([`MatchConfidence::StaleSymbol`]): `stale_symbol_permille` (default `500‰` = 50%).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct StaleMatchPolicy {
-    /// Weight multiplier in permille (`0..=1000`) retained on Tier 2a exact-CFG-shape hits.
-    pub stale_shape_permille: u32,
-    /// Weight multiplier in permille (`0..=1000`) retained on Tier 2b symbol-only hits.
-    pub stale_symbol_permille: u32,
-    /// When `true`, Tier 2a may match an unambiguous unique `cfg_shape_digest` in the profile
-    /// when no prior symbol-to-key mapping is known; ambiguous shapes (2+ bodies) are never
-    /// guessed (Rule 3).
-    pub allow_unique_shape_fallback: bool,
-}
-
-impl StaleMatchPolicy {
-    /// Default Wax/BOLT-style confidence decay: 100% exact, 75% stale-shape-exact, 50% stale-symbol.
-    pub const DEFAULT: Self = Self {
-        stale_shape_permille: 750,
-        stale_symbol_permille: 500,
-        allow_unique_shape_fallback: true,
-    };
-
-    /// Strict exact-only matching (disables Tier 2 stale fallbacks).
-    pub const STRICT: Self = Self {
-        stale_shape_permille: 0,
-        stale_symbol_permille: 0,
-        allow_unique_shape_fallback: false,
-    };
-
-    /// Permille weight multiplier (`0..=1000`) for `confidence`.
-    #[inline]
-    pub const fn permille(self, confidence: MatchConfidence) -> u32 {
-        match confidence {
-            MatchConfidence::Exact => 1_000,
-            MatchConfidence::StaleShapeExact => {
-                if self.stale_shape_permille > 1_000 {
-                    1_000
-                } else {
-                    self.stale_shape_permille
-                }
-            }
-            MatchConfidence::StaleSymbol => {
-                if self.stale_symbol_permille > 1_000 {
-                    1_000
-                } else {
-                    self.stale_symbol_permille
-                }
-            }
-        }
-    }
-
-    /// Deterministic integer confidence decay (`weight * permille / 1000`), preserving a minimum
-    /// weight of `1` whenever `weight > 0` and `permille > 0`.
-    #[inline]
-    pub fn decay_weight(self, weight: u64, confidence: MatchConfidence) -> u64 {
-        if weight == 0 {
-            return 0;
-        }
-        let pm = self.permille(confidence);
-        if pm == 0 {
-            return 0;
-        }
-        if pm >= 1_000 {
-            return weight;
-        }
-        let scaled = u128::from(weight).saturating_mul(u128::from(pm)) / 1_000u128;
-        u64::try_from(scaled).unwrap_or(u64::MAX).max(1)
-    }
-}
-
-impl Default for StaleMatchPolicy {
-    #[inline]
-    fn default() -> Self {
-        Self::DEFAULT
-    }
-}
-
-/// Causal lookup telemetry for 2-tier stale-profile matching (Rule 23).
-#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
-pub struct StaleMatchStats {
-    /// Tier 1 exact `(item_body_digest, cfg_shape_digest)` (or exact `BodyId`) hits.
-    pub exact_hits: u64,
-    /// Tier 2a stale hits where body digest changed but `cfg_shape_digest` matched.
-    pub stale_shape_hits: u64,
-    /// Tier 2b stale hits where only stable item/symbol identity matched.
-    pub stale_symbol_hits: u64,
-    /// Queries that matched no exact or stale entry.
-    pub misses: u64,
-}
-
-impl StaleMatchStats {
-    pub const ZERO: Self = Self {
-        exact_hits: 0,
-        stale_shape_hits: 0,
-        stale_symbol_hits: 0,
-        misses: 0,
-    };
-
-    #[inline]
-    pub fn record_hit(&mut self, confidence: MatchConfidence) {
-        match confidence {
-            MatchConfidence::Exact => {
-                self.exact_hits = self.exact_hits.saturating_add(1);
-            }
-            MatchConfidence::StaleShapeExact => {
-                self.stale_shape_hits = self.stale_shape_hits.saturating_add(1);
-            }
-            MatchConfidence::StaleSymbol => {
-                self.stale_symbol_hits = self.stale_symbol_hits.saturating_add(1);
-            }
-        }
-    }
-
-    #[inline]
-    pub fn record_miss(&mut self) {
-        self.misses = self.misses.saturating_add(1);
-    }
-
-    #[inline]
-    pub const fn total_hits(&self) -> u64 {
-        self.exact_hits
-            .saturating_add(self.stale_shape_hits)
-            .saturating_add(self.stale_symbol_hits)
-    }
-
-    #[inline]
-    pub const fn total_stale_hits(&self) -> u64 {
-        self.stale_shape_hits.saturating_add(self.stale_symbol_hits)
-    }
-
-    #[inline]
-    pub const fn total_queries(&self) -> u64 {
-        self.total_hits().saturating_add(self.misses)
-    }
-
-    #[inline]
-    pub fn merge(&mut self, other: Self) {
-        self.exact_hits = self.exact_hits.saturating_add(other.exact_hits);
-        self.stale_shape_hits = self.stale_shape_hits.saturating_add(other.stale_shape_hits);
-        self.stale_symbol_hits = self.stale_symbol_hits.saturating_add(other.stale_symbol_hits);
-        self.misses = self.misses.saturating_add(other.misses);
     }
 }
 
@@ -2328,10 +2168,10 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use core::fmt;
+    use std::fmt;
 
     use blaze_own::testing::{Counting, TestHeap};
-    use blaze_own::{Alloc, BrandedAlloc, Erased, LinearGuard};
+    use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard, cap};
     use blaze_sim::{Broken, Config, Tape, controls, plants};
 
     fn must_ok<#[blaze::linear] T, E>(res: Result<T, E>, msg: &str) -> T {
@@ -2353,9 +2193,13 @@ mod tests {
     use crate::body::BodyId;
     use crate::pgo::PgoTier;
 
-    fn encoded<'a>(pgo: &PortablePgo<'_>, label: &str, alloc: Alloc<'a>) -> crate::GuardedVec<'a, u8> {
+    fn encoded<'a>(
+        pgo: &PortablePgo<'_>,
+        label: &str,
+        alloc: Alloc<'a>,
+    ) -> LinearGuard<cap::Vec<u8>, impl FnOnce(cap::Vec<u8>) + 'a> {
         let bytes = with alloc = alloc { must_ok(encode_blzpgo(pgo), label) };
-        crate::guard_vec(bytes, alloc)
+        LinearGuard::new(bytes, move |v| v.drop_with(alloc))
     }
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2864,16 +2708,32 @@ mod tests {
         seal_bytes_with_valid_trailer(&mut bad_tag);
         assert!(decode_blzpgo(&bad_tag) == Err(PortablePgoError::InvalidSourceBucket { tag: 9 }));
 
-        // 9. Empty profile round-trips cleanly with zero leaks
+        // A valid digest cannot authorize nonzero bucket padding. Decode from a
+        // one-byte offset to exercise unaligned little-endian loads as well.
+        let mut padded = std::vec![0u8];
+        padded.extend_from_slice(&bad_tag);
+        let row = &mut padded[1..];
+        row[PORTABLE_PGO_HEADER_SIZE + 64] = 0;
+        row[PORTABLE_PGO_HEADER_SIZE + 65] = 1;
+        seal_bytes_with_valid_trailer(row);
+        assert!(decode_blzpgo(row) == Err(PortablePgoError::NonZeroReserved));
+        row[PORTABLE_PGO_HEADER_SIZE + 65] = 0;
+        seal_bytes_with_valid_trailer(row);
+        let verified = must_ok(decode_blzpgo(row), "unaligned profile");
+        assert!(verified.bodies().next().is_some_and(|obs| obs.count == 5));
+
+        // Empty profile round-trips cleanly with zero leaks.
         let counting = Counting::new(TestHeap);
         BrandedAlloc::scope(&counting, |alloc| {
             let erased = Erased::new(&counting);
             let bytes_alloc = erased.handle();
             let empty = PortablePgo::empty();
-            let bytes = encoded(&empty, "enc empty", bytes_alloc);
+            {
+                let bytes = encoded(&empty, "enc empty", bytes_alloc);
+                let verified = must_ok(decode_blzpgo(bytes.as_slice()), "decode empty");
+                assert!(verified.is_empty());
+            }
             empty.free(alloc);
-            let verified = must_ok(decode_blzpgo(bytes.as_slice()), "decode empty");
-            assert!(verified.is_empty());
         });
         counting.assert_empty();
     }

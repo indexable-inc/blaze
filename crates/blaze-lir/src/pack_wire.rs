@@ -5,7 +5,7 @@
 //! The digest detects damage, it does not replace validation of untrusted input.
 //!
 //! A record admits at most 64 MiB of decoded columns. Decoding checks
-//! structural validity and operation tags without allocating verifier
+//! structural validity, operation tags and literal widths without allocating verifier
 //! scratch. Call [`crate::verify_in`] for type and dominance proofs.
 //! The packed bytes can start at any address. Word alignment is relative
 //! to the start of the record.
@@ -988,9 +988,14 @@ fn validate(view: View<'_>) -> Result<()> {
         {
             return Err(Error::InvalidFlags(i));
         }
-        let none = Ty(view.tys[i]).is_none();
+        let ty = Ty(view.tys[i]);
+        let none = ty.is_none();
         if (info.result == Res::Some && none) || (info.result == Res::None && !none) {
             return Err(Error::InvalidType);
+        }
+        if op == Op::Switch || op.constant_kind() != crate::op::ConstKind::None {
+            verify::check_literal(&view, view.operands(i), op, ty, |_| {})
+                .map_err(|rule| Error::InvalidData(verify::inst(&view, i, rule)))?;
         }
         let imm = || view.operands(i).imm();
         if (op == Op::SubgroupOp && crate::SubgroupKind::from_word(imm()).is_none())
@@ -1292,12 +1297,64 @@ mod codec_tests {
         assert_eq!(tamper(1, 1, 255), Error::CorruptStream);
         // Two palette entries, I32 and NONE. Reserved bit 13 is invalid.
         assert_eq!(tamper(2, 3, 0x20), Error::InvalidType);
+        // The type is legal, but narrowing the palette leaves high bits in the literal.
+        assert!(matches!(tamper(2, 2, Ty::I8.0 as u8), Error::InvalidData(_)));
         assert_eq!(tamper(2, 4, Ty::I32.0 as u8), Error::InvalidType);
         assert_eq!(tamper(2, 6, 0x20), Error::BadPaletteIndex);
         // Three indices leave the last high nibble unused, even for an in-range index.
         assert_eq!(tamper(2, 7, 0x11), Error::BadPaletteIndex);
         assert_eq!(tamper(3, 0, 255), Error::CorruptStream);
         assert!(matches!(tamper(8, 0, 255), Error::InvalidData(_)));
+    }
+
+    #[test]
+    fn literal_padding_and_widths_are_checked_before_packing() {
+        let mut b = Builder::<TestHeap>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let exit = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.iconst(Ty::I8, 255);
+        let half = b.fconst(Ty::F16, 0xffff);
+        let vector = b.vconst(Ty::vector(crate::Scalar::I1, 4).unwrap(), &[15]);
+        let full_ty = Ty::vector(crate::Scalar::I8, 4).unwrap();
+        let full = b.vconst(full_ty, &[u32::MAX]);
+        let wide = b.iconst(Ty::I64, 1u128 << 32);
+        let quad = b.fconst(Ty::F128, u128::MAX);
+        let null = b.null();
+        b.switch(x, (exit, &[]), &[(u128::MAX, (exit, &[]))]);
+        b.begin(exit);
+        b.ret(&[]);
+        let mut f = b.finish_checked().unwrap();
+        let bytes = pack_lir(&f.view(), TestHeap).unwrap();
+        assert_eq!(unpack_lir_in(&bytes, TestHeap).unwrap().view(), f.view());
+
+        f.data[half.index()] |= 1 << 16;
+        assert!(matches!(pack_lir(&f.view(), TestHeap), Err(Error::InvalidData(_))));
+        f.data[half.index()] = 0xffff;
+        let at = f.data[vector.index()] as usize;
+        f.extra[at] |= 16;
+        assert!(matches!(pack_lir(&f.view(), TestHeap), Err(Error::InvalidData(_))));
+        f.extra[at] = 15;
+        f.tys[full.index()] = full_ty.with_elem(crate::Scalar::Sampler).0;
+        assert!(matches!(pack_lir(&f.view(), TestHeap), Err(Error::InvalidData(_))));
+        f.tys[full.index()] = full_ty.0;
+        let at = f.data[wide.index()] as usize + 1;
+        f.extra[at] = 0;
+        assert!(matches!(pack_lir(&f.view(), TestHeap), Err(Error::InvalidData(_))));
+        f.extra[at] = 1;
+        f.tys[quad.index()] = Ty::I128.0;
+        assert!(matches!(pack_lir(&f.view(), TestHeap), Err(Error::InvalidData(_))));
+        f.tys[quad.index()] = Ty::F128.0;
+        f.tys[null.index()] = Ty::I64.0;
+        assert!(matches!(pack_lir(&f.view(), TestHeap), Err(Error::InvalidData(_))));
+        f.tys[null.index()] = Ty::PTR.0;
+        // Scrutinee, default block, zero arguments, case count, first case.
+        let at = f.data[f.view().terminator(entry)] as usize + 4;
+        assert_eq!(f.extra[at], 255);
+        f.extra[at] |= 256;
+        assert!(matches!(pack_lir(&f.view(), TestHeap), Err(Error::InvalidData(_))));
     }
 
     #[test]

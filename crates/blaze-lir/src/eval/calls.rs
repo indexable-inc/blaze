@@ -23,9 +23,11 @@ use core::alloc::Allocator;
 
 use super::{EvalError, Memory, Outcome, Run, Val};
 use crate::{
-    Block, Op, View,
-    func::{RefId, RefKind},
+    Block, Op, Value, View,
+    arith::{mask, sext},
+    func::{RefId, RefKind, SigId},
     op::CallKind,
+    ty::Form,
 };
 
 /// Moved to [`crate::body`] (one home: the inliner runs in a build, the evaluator only in tests).
@@ -73,21 +75,50 @@ pub fn run_calls_in<A: Allocator + Clone>(
     bodies: &dyn Bodies,
     alloc: A,
 ) -> Result<Outcome<A>, EvalError> {
-    let values = fresh(view, &alloc);
-    let mut memory = Memory::new_in(alloc.clone());
-    let Some(base) = memory.open(view) else {
-        return Err(EvalError::Unsupported { inst: 0, op: view.op(0), what: "more stack slots than a run numbers" });
-    };
-    let frames = Vec::with_capacity_in(0, alloc.clone());
-    let tuples = Vec::new_in(alloc.clone());
-    let mut run = Run { view, values, memory, base, tuples, alloc, body: root, frames, bodies };
     let entry = view.params(Block(0));
     if entry.len() != args.len() {
         return Err(EvalError::Args { want: entry.len(), given: args.len() });
     }
+    let mut values = fresh(view, &alloc);
     for (inst, &arg) in entry.zip(args) {
-        run.values[inst] = Some(arg);
+        // The verifier checks the function, not these external values. Arithmetic relies
+        // on zero high bits and tuple indices can only originate in this run.
+        let ty = view.ty(Value(inst as u32));
+        let valid = match arg {
+            Val::Int(bits) => {
+                let width = ty.bits(view.head.ptr_bits);
+                (ty.is_scalar() || ty.form() == Form::Vector) && (ty.is_int() || ty.is_float())
+                    && width <= 128 && bits & !mask(width) == 0
+            }
+            Val::Ptr { .. } => ty.is_scalar() && ty.is_ptr(),
+            Val::Uninit => ty.is_scalar(),
+            Val::Pair(..) | Val::Tuple { .. } => false,
+        };
+        if !valid {
+            return Err(EvalError::Unsupported { inst, op: Op::Param, what: "an argument outside its parameter type" });
+        }
+        // Use the same canonical representation as a pointer load or wrapping add.
+        values[inst] = Some(match arg {
+            Val::Ptr { slot, offset } => {
+                let width = view.head.ptr_bits;
+                let offset = if slot == Val::NO_SLOT {
+                    (offset as u128 & mask(width)) as i128
+                } else {
+                    sext(offset as u128, width)
+                };
+                Val::Ptr { slot, offset }
+            }
+            Val::Int(_) | Val::Uninit | Val::Pair(..) | Val::Tuple { .. } => arg,
+        });
     }
+    let mut memory = Memory::new_in(alloc.clone());
+    memory.reserve_inputs(args);
+    let Some(base) = memory.open(view) else {
+        return Err(EvalError::Unsupported { inst: 0, op: view.op(0), what: "stack slots beyond the evaluator's capacity" });
+    };
+    let frames = Vec::new_in(alloc.clone());
+    let tuples = Vec::new_in(alloc.clone());
+    let mut run = Run { view, values, memory, base, tuples, alloc, body: root, frames, bodies };
     run.go(Block(0), fuel)
 }
 
@@ -105,7 +136,7 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
         let op = Op::Call;
         let mut o = self.view.operands(inst);
         let reference = o.reference();
-        let _sig = o.sig();
+        let sig = o.sig();
         let args = o.values();
         if self.view.reference(reference).kind != RefKind::Func as u32 {
             return Err(EvalError::Unsupported { inst, op, what: "a call of a reference that is not a function" });
@@ -114,6 +145,13 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
         let Some((callee, view)) = bodies.callee(self.body, reference) else {
             return Err(EvalError::Unsupported { inst, op, what: "a call whose callee the run's bodies do not give" });
         };
+        let want = self.view.sig(sig);
+        let have = view.sig(SigId(view.head.sig));
+        if self.view.head.ptr_bits != view.head.ptr_bits
+            || !crate::interp::same_sig(want, have).map_err(|what| self.refuse(inst, what))?
+        {
+            return Err(self.refuse(inst, "a direct callee with a different signature or pointer width"));
+        }
         self.enter_call(inst, op, callee, view, args)
     }
 
@@ -146,7 +184,7 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
             values[param] = Some(self.get(inst, value)?);
         }
         let Some(base) = self.memory.open(view) else {
-            return Err(EvalError::Unsupported { inst, op, what: "more stack slots over one run than it numbers" });
+            return Err(EvalError::Unsupported { inst, op, what: "callee stack slots beyond the evaluator's capacity" });
         };
         let caller = Frame {
             body: self.body,
@@ -159,6 +197,19 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
         self.body = callee;
         self.view = view;
         Ok(first)
+    }
+
+    /// Record a compound result. Prove the entire extent fits before publishing its handle.
+    pub(super) fn tuple(&mut self, inst: usize, members: &[Val]) -> Result<Val, EvalError> {
+        let at = self.tuples.len();
+        let Some(end) = at.checked_add(members.len()) else {
+            return Err(self.refuse(inst, "a tuple beyond host address space"));
+        };
+        if end > u32::MAX as usize || self.tuples.try_reserve(members.len()).is_err() {
+            return Err(self.refuse(inst, "a tuple beyond the evaluator's capacity"));
+        }
+        self.tuples.extend_from_slice(members);
+        Ok(Val::Tuple { at: at as u32, len: members.len() as u32 })
     }
 
     /// Pass the returned values to the waiting caller, or finish the run at the root.
@@ -196,13 +247,7 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
         match returned[..] {
             [] => {}
             [value] => self.values[call] = Some(value),
-            [_, _, ..] => {
-                let Ok(at) = u32::try_from(self.tuples.len()) else {
-                    return Err(EvalError::Unsupported { inst: call, op, what: "more call values over one run than it numbers" });
-                };
-                self.tuples.extend_from_slice(&returned);
-                self.values[call] = Some(Val::Tuple { at, len: returned.len() as u32 });
-            }
+            [_, _, ..] => self.values[call] = Some(self.tuple(call, &returned)?),
         }
         Ok(Resume::At(call + 1))
     }

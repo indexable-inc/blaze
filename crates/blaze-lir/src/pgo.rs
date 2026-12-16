@@ -111,6 +111,173 @@ impl BodyIdentity {
     }
 }
 
+/// Confidence tier assigned by the 2-tier Wax/BOLT-style stale-profile matcher.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[repr(u8)]
+pub enum MatchConfidence {
+    /// Tier 1: exact `(item_body_digest, cfg_shape_digest)` (or exact `BodyId`) match — 100% weight.
+    Exact = 0,
+    /// Tier 2a: stale body digest after an edit, matched by stable item identity + exact
+    /// `cfg_shape_digest` (or unambiguous unique `cfg_shape_digest`) — decayed weight (default 75%).
+    StaleShapeExact = 1,
+    /// Tier 2b: stale body digest / CFG shape, matched by stable item/symbol identity alone
+    /// with bounded decay (default 50%).
+    StaleSymbol = 2,
+}
+
+/// Deterministic integer permille confidence-decay policy for 2-tier stale-profile matching.
+///
+/// - Tier 1 ([`MatchConfidence::Exact`]): `1000‰` (100%).
+/// - Tier 2a ([`MatchConfidence::StaleShapeExact`]): `stale_shape_permille` (default `750‰` = 75%).
+/// - Tier 2b ([`MatchConfidence::StaleSymbol`]): `stale_symbol_permille` (default `500‰` = 50%).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct StaleMatchPolicy {
+    /// Weight multiplier in permille (`0..=1000`) retained on Tier 2a exact-CFG-shape hits.
+    pub stale_shape_permille: u32,
+    /// Weight multiplier in permille (`0..=1000`) retained on Tier 2b symbol-only hits.
+    pub stale_symbol_permille: u32,
+    /// When `true`, Tier 2a may match an unambiguous unique `cfg_shape_digest` in the profile
+    /// when no prior symbol-to-key mapping is known; ambiguous shapes (2+ bodies) are never
+    /// guessed (Rule 3).
+    pub allow_unique_shape_fallback: bool,
+}
+
+impl StaleMatchPolicy {
+    /// Default Wax/BOLT-style confidence decay: 100% exact, 75% stale-shape-exact, 50% stale-symbol.
+    pub const DEFAULT: Self = Self {
+        stale_shape_permille: 750,
+        stale_symbol_permille: 500,
+        allow_unique_shape_fallback: true,
+    };
+
+    /// Strict exact-only matching (disables Tier 2 stale fallbacks).
+    pub const STRICT: Self = Self {
+        stale_shape_permille: 0,
+        stale_symbol_permille: 0,
+        allow_unique_shape_fallback: false,
+    };
+
+    /// Permille weight multiplier (`0..=1000`) for `confidence`.
+    #[inline]
+    pub const fn permille(self, confidence: MatchConfidence) -> u32 {
+        match confidence {
+            MatchConfidence::Exact => 1_000,
+            MatchConfidence::StaleShapeExact => {
+                if self.stale_shape_permille > 1_000 {
+                    1_000
+                } else {
+                    self.stale_shape_permille
+                }
+            }
+            MatchConfidence::StaleSymbol => {
+                if self.stale_symbol_permille > 1_000 {
+                    1_000
+                } else {
+                    self.stale_symbol_permille
+                }
+            }
+        }
+    }
+
+    /// Deterministic integer confidence decay (`weight * permille / 1000`), preserving a minimum
+    /// weight of `1` whenever `weight > 0` and `permille > 0`.
+    #[inline]
+    pub fn decay_weight(self, weight: u64, confidence: MatchConfidence) -> u64 {
+        if weight == 0 {
+            return 0;
+        }
+        let pm = self.permille(confidence);
+        if pm == 0 {
+            return 0;
+        }
+        if pm >= 1_000 {
+            return weight;
+        }
+        scale_count(weight, u64::from(pm), 1_000).max(1)
+    }
+}
+
+/// Multiply at full precision. Saturation belongs after division, even for identity decay.
+#[inline]
+fn scale_count(count: u64, numerator: u64, denominator: u128) -> u64 {
+    let scaled = u128::from(count) * u128::from(numerator) / denominator.max(1);
+    u64::try_from(scaled).unwrap_or(u64::MAX)
+}
+
+impl Default for StaleMatchPolicy {
+    #[inline]
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Causal lookup telemetry for 2-tier stale-profile matching (Rule 23).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
+pub struct StaleMatchStats {
+    /// Tier 1 exact `(item_body_digest, cfg_shape_digest)` (or exact `BodyId`) hits.
+    pub exact_hits: u64,
+    /// Tier 2a stale hits where body digest changed but `cfg_shape_digest` matched.
+    pub stale_shape_hits: u64,
+    /// Tier 2b stale hits where only stable item/symbol identity matched.
+    pub stale_symbol_hits: u64,
+    /// Queries that matched no exact or stale entry.
+    pub misses: u64,
+}
+
+impl StaleMatchStats {
+    pub const ZERO: Self = Self {
+        exact_hits: 0,
+        stale_shape_hits: 0,
+        stale_symbol_hits: 0,
+        misses: 0,
+    };
+
+    #[inline]
+    pub fn record_hit(&mut self, confidence: MatchConfidence) {
+        match confidence {
+            MatchConfidence::Exact => {
+                self.exact_hits = self.exact_hits.saturating_add(1);
+            }
+            MatchConfidence::StaleShapeExact => {
+                self.stale_shape_hits = self.stale_shape_hits.saturating_add(1);
+            }
+            MatchConfidence::StaleSymbol => {
+                self.stale_symbol_hits = self.stale_symbol_hits.saturating_add(1);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn record_miss(&mut self) {
+        self.misses = self.misses.saturating_add(1);
+    }
+
+    #[inline]
+    pub const fn total_hits(&self) -> u64 {
+        self.exact_hits
+            .saturating_add(self.stale_shape_hits)
+            .saturating_add(self.stale_symbol_hits)
+    }
+
+    #[inline]
+    pub const fn total_stale_hits(&self) -> u64 {
+        self.stale_shape_hits.saturating_add(self.stale_symbol_hits)
+    }
+
+    #[inline]
+    pub const fn total_queries(&self) -> u64 {
+        self.total_hits().saturating_add(self.misses)
+    }
+
+    #[inline]
+    pub fn merge(&mut self, other: Self) {
+        self.exact_hits = self.exact_hits.saturating_add(other.exact_hits);
+        self.stale_shape_hits = self.stale_shape_hits.saturating_add(other.stale_shape_hits);
+        self.stale_symbol_hits = self.stale_symbol_hits.saturating_add(other.stale_symbol_hits);
+        self.misses = self.misses.saturating_add(other.misses);
+    }
+}
+
 /// Result of 2-tier stale-profile matching against a [`PgoSiteTable`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct PgoBodyMatch {
@@ -273,9 +440,18 @@ impl IndirectSiteEntry {
         if swap {
             self.top_targets.swap(0, 1);
         }
-        let sum = self.top_targets[0].count.saturating_add(self.top_targets[1].count);
-        if self.total_count < sum {
-            self.total_count = sum;
+        let first = self.top_targets[0].count;
+        let second = self.top_targets[1].count;
+        if let Some(sum) = first.checked_add(second) {
+            self.total_count = self.total_count.max(sum);
+        } else {
+            // Two valid portable counters can exceed the BPG1 total. Preserve their
+            // ratio within the saturated total, assigning the remainder to the leader.
+            let sum = u128::from(first) + u128::from(second);
+            let runner_up = scale_count(second, u64::MAX, sum).max(1);
+            self.top_targets[0].count = u64::MAX - runner_up;
+            self.top_targets[1].count = runner_up;
+            self.total_count = u64::MAX;
         }
     }
 
@@ -322,40 +498,72 @@ impl IndirectSiteEntry {
     /// Merges `other` (for the same `(caller, site_inst)`) into `self`, preserving the top 2
     /// hottest targets deterministically.
     pub fn merge_with(&mut self, other: &Self) {
-        let mut cands = [IndirectTargetCount::EMPTY; 4];
-        let mut len = 0usize;
-        for &src in self.top_targets.iter().chain(other.top_targets.iter()) {
-            if src.count == 0 {
-                continue;
+        let mut targets = [
+            self.top_targets[0], self.top_targets[1], other.top_targets[0], other.top_targets[1],
+        ];
+        self.merge_targets(&mut targets, u128::from(self.total_count) + u128::from(other.total_count));
+    }
+
+    // Rank once per site. Scaling or discarding any target before gathering all
+    // its observations makes the result depend on the order of equal site keys.
+    fn merge_targets(&mut self, targets: &mut [IndirectTargetCount], total: u128) {
+        targets.sort_unstable_by_key(|t| t.target);
+        let mut best = [(0u128, BodyId([0; 32])); MAX_INDIRECT_TARGETS];
+        let mut i = 0;
+        while i < targets.len() {
+            let target = targets[i].target;
+            let mut count = 0u128;
+            while i < targets.len() && targets[i].target == target {
+                count += u128::from(targets[i].count);
+                i += 1;
             }
-            if let Some(existing) = cands[..len].iter_mut().find(|c| c.target == src.target) {
-                existing.count = existing.count.saturating_add(src.count);
-            } else if len < cands.len() {
-                cands[len] = src;
-                len += 1;
+            // Strict comparisons retain ascending BodyId on ties.
+            if count > best[0].0 {
+                best[1] = best[0];
+                best[0] = (count, target);
+            } else if count > best[1].0 {
+                best[1] = (count, target);
             }
         }
-        cands[..len].sort_unstable_by(|a, b| {
-            b.count.cmp(&a.count).then_with(|| a.target.cmp(&b.target))
-        });
-        self.top_targets[0] = if len > 0 { cands[0] } else { IndirectTargetCount::EMPTY };
-        self.top_targets[1] = if len > 1 { cands[1] } else { IndirectTargetCount::EMPTY };
-        self.total_count = self.total_count.saturating_add(other.total_count);
+        let total = total.max(best[0].0 + best[1].0);
+        self.total_count = u64::try_from(total).unwrap_or(u64::MAX);
+        for (slot, (count, target)) in self.top_targets.iter_mut().zip(best) {
+            let scaled = if total <= u128::from(u64::MAX) {
+                u64::try_from(count).expect("target count bounded by total")
+            } else if let Ok(n) = u64::try_from(count) {
+                scale_count(n, u64::MAX, total).max(u64::from(n != 0))
+            } else {
+                // Long division of count * (2^64 - 1) by total. A slice of
+                // entries fits in isize bytes, so 3 * total fits in u128.
+                let mut quotient = 0u128;
+                let mut rem = 0u128;
+                for _ in 0..64 {
+                    rem = rem * 2 + count;
+                    quotient = quotient * 2 + rem / total;
+                    rem %= total;
+                }
+                u64::try_from(quotient).expect("scaled count bounded by u64::MAX")
+            };
+            *slot = IndirectTargetCount { target, count: scaled };
+        }
+        if total > u128::from(u64::MAX) && total == best[0].0 + best[1].0 {
+            self.top_targets[0].count = u64::MAX - self.top_targets[1].count;
+        }
         self.normalize();
     }
 
     /// Exponentially decays all counts by `decay_num / decay_den`, returning `None` if all
     /// targets decay to `0`.
     pub fn decayed(&self, decay_num: u64, decay_den: u64) -> Option<Self> {
-        let den = decay_den.max(1);
+        let den = u128::from(decay_den);
         let mut out = *self;
         for slot in &mut out.top_targets {
-            slot.count = slot.count.saturating_mul(decay_num) / den;
+            slot.count = scale_count(slot.count, decay_num, den);
             if slot.count == 0 {
                 slot.target = BodyId([0u8; 32]);
             }
         }
-        out.total_count = out.total_count.saturating_mul(decay_num) / den;
+        out.total_count = scale_count(out.total_count, decay_num, den);
         out.normalize();
         if out.total_count == 0 || out.top_targets[0].count == 0 {
             None
@@ -470,17 +678,31 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
             a.caller.cmp(&b.caller).then_with(|| a.site_inst.cmp(&b.site_inst))
         });
         let mut iwrite = 0usize;
-        for read in 0..indirect_sites.len() {
-            let entry = indirect_sites[read];
-            if iwrite > 0
-                && indirect_sites[iwrite - 1].caller == entry.caller
-                && indirect_sites[iwrite - 1].site_inst == entry.site_inst
+        let mut candidates = OwnVec::<IndirectTargetCount, A>::new_in(alloc);
+        let mut read = 0;
+        while read < indirect_sites.len() {
+            let mut entry = indirect_sites[read];
+            let start = read;
+            read += 1;
+            while read < indirect_sites.len()
+                && indirect_sites[read].caller == entry.caller
+                && indirect_sites[read].site_inst == entry.site_inst
             {
-                indirect_sites[iwrite - 1].merge_with(&entry);
-            } else {
-                indirect_sites[iwrite] = entry;
-                iwrite += 1;
+                read += 1;
             }
+            if read - start == 2 {
+                entry.merge_with(&indirect_sites[start + 1]);
+            } else if read - start > 2 {
+                candidates.clear();
+                let mut total = 0u128;
+                for row in &indirect_sites.as_slice()[start..read] {
+                    total += u128::from(row.total_count);
+                    candidates.extend_from_slice(&row.top_targets);
+                }
+                entry.merge_targets(candidates.as_mut_slice(), total);
+            }
+            indirect_sites[iwrite] = entry;
+            iwrite += 1;
         }
         indirect_sites.truncate(iwrite);
 
@@ -976,10 +1198,10 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
         decay_den: u64,
         alloc: A,
     ) -> PgoSiteTable<A> {
-        let den = decay_den.max(1);
+        let den = u128::from(decay_den);
         let mut merged_sites = OwnVec::with_capacity_in(self.sites.len() + fresh.sites.len(), alloc);
         for s in self.sites.iter() {
-            let decayed = s.weight.saturating_mul(decay_num) / den;
+            let decayed = scale_count(s.weight, decay_num, den);
             if decayed > 0 {
                 merged_sites.push(SiteEntry { caller: s.caller, site_inst: s.site_inst, weight: decayed });
             }
@@ -988,7 +1210,7 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
 
         let mut merged_bodies = OwnVec::with_capacity_in(self.bodies.len() + fresh.bodies.len(), alloc);
         for b in self.bodies.iter() {
-            let decayed = b.weight.saturating_mul(decay_num) / den;
+            let decayed = scale_count(b.weight, decay_num, den);
             if decayed > 0 {
                 merged_bodies.push(BodyWeight { body: b.body, weight: decayed });
             }
@@ -998,7 +1220,7 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
         let mut merged_indirect =
             OwnVec::with_capacity_in(self.indirect_sites.len() + fresh.indirect_sites.len(), alloc);
         for ind in self.indirect_sites.iter() {
-            if let Some(decayed) = ind.decayed(decay_num, den) {
+            if let Some(decayed) = ind.decayed(decay_num, decay_den) {
                 merged_indirect.push(decayed);
             }
         }
@@ -1254,20 +1476,6 @@ impl<A: Allocator + Copy> crate::lto::IndirectProfiles for PgoSiteTable<A> {
     }
 }
 
-pub use crate::portable_pgo::{
-    BODY_OBS_WIRE_SIZE, BRANCH_OBS_WIRE_SIZE, BodyObservation, BranchObservation,
-    CALL_OBS_WIRE_SIZE, CallSiteObservation, INDIRECT_OBS_WIRE_SIZE, IndirectObservation,
-    MAX_PORTABLE_BODY_OBS, MAX_PORTABLE_BRANCH_OBS, MAX_PORTABLE_CALL_OBS,
-    MAX_PORTABLE_INDIRECT_OBS, MAX_PORTABLE_PGO_BYTES, MatchConfidence, PORTABLE_PGO_HEADER_SIZE,
-    PORTABLE_PGO_MAGIC, PORTABLE_PGO_TRAILER_SIZE, PORTABLE_PGO_VERSION, PgoSourceBucket,
-    PortableBodyKey, PortableBranchKey, PortableCallSiteKey, PortableIndirectKey, PortablePgo,
-    PortablePgoError, ProjectedBodyWeight, ProjectedBranchWeight, ProjectedCallWeight,
-    ProjectedIndirectWeight, ProjectedPortableWeights, SourceBucketWeights, StaleBodyMatch,
-    StaleBodyQuery, StaleBranchMatch, StaleMatchPolicy, StaleMatchStats, VerifiedBodyIter,
-    VerifiedBranchIter, VerifiedCallIter, VerifiedIndirectIter, VerifiedPortablePgo,
-    decode_blzpgo, encode_blzpgo, project_verified_weights, project_weights,
-};
-
 #[cfg(test)]
 mod tests {
     use blaze_own::testing::TestHeap;
@@ -1430,6 +1638,47 @@ mod tests {
             Some(300),
             "indirect site decays 75% of 400"
         );
+    }
+
+    #[test]
+    fn rank_indirect_targets_before_scaling_the_whole_site() {
+        let caller = BodyId([1; 32]);
+        let row = |id| IndirectSiteEntry::monomorphic(caller, 2, BodyId([id; 32]), u64::MAX, u64::MAX);
+        let mut rows = [row(4), row(3), row(2), row(4)];
+        let table = PgoSiteTable::new_with_indirect_in(&[], &[], &rows, 0, TestHeap);
+        let entry = table.indirect_site(caller, 2).expect("merged site");
+        assert!(entry.is_canonical());
+        assert_eq!(entry.top_targets[0], IndirectTargetCount { target: BodyId([4; 32]), count: u64::MAX / 2 });
+        assert_eq!(entry.top_targets[1], IndirectTargetCount { target: BodyId([2; 32]), count: u64::MAX / 4 });
+        rows.rotate_left(1);
+        let rotated = PgoSiteTable::new_with_indirect_in(&[], &[], &rows, 0, TestHeap);
+        assert_eq!(rotated.indirect_site_entries(), table.indirect_site_entries());
+    }
+
+    #[test]
+    fn full_width_counts_survive_merge_identity_decay_and_wire_round_trip() {
+        let caller = BodyId([1; 32]);
+        let table = PgoSiteTable::new_with_indirect_in(
+            &[SiteEntry { caller, site_inst: 1, weight: u64::MAX }],
+            &[BodyWeight { body: caller, weight: u64::MAX }],
+            &[
+                IndirectSiteEntry::monomorphic(caller, 2, BodyId([2; 32]), u64::MAX, u64::MAX),
+                IndirectSiteEntry::monomorphic(caller, 2, BodyId([3; 32]), u64::MAX, u64::MAX),
+            ],
+            0,
+            TestHeap,
+        );
+        let merged = table.indirect_site(caller, 2).expect("merged indirect site");
+        assert!(merged.is_canonical());
+        assert_eq!(merged.top_targets[1].count, u64::MAX / 2);
+        assert_eq!(merged.top_targets[0].count, u64::MAX / 2 + 1);
+        let empty = PgoSiteTable::new_in(&[], &[], 0, TestHeap);
+        let decayed = table.merge_decayed(&empty, 1_000, 1_000, TestHeap);
+        let bytes = decayed.encode(TestHeap);
+        let decoded = PgoSiteTable::decode(&bytes, TestHeap).expect("canonical BPG1");
+        assert_eq!(decoded.indirect_site_entries(), table.indirect_site_entries());
+        assert_eq!(decoded.site_entries(), table.site_entries());
+        assert_eq!(decoded.body_entries(), table.body_entries());
     }
 
     #[test]

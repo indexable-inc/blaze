@@ -44,13 +44,14 @@ use core::alloc::Allocator;
 
 use super::{
     EvalError, Outcome, Run, Val,
-    memory::{Alloc, Byte, plain},
+    memory::{Alloc, Byte, put_pointer},
 };
 use crate::{
     IntCond, Op,
-    arith::mask,
+    arith::{mask, sext},
     body::{Bodies, BodyId, DatumId, Target},
-    func::{DataId, PositionField, RefId, RefKind, Sig, SigId},
+    func::{DataId, PositionField, RefId, RefKind, SigId},
+    interp::same_sig,
 };
 
 /// The refusal of a call, direct or through a pointer, of a function outside the program.
@@ -63,10 +64,6 @@ pub(super) const NO_POSITION: &str =
 
 /// The most alignment a datum may ask: `1 << 29`, Rust's largest (`#[repr(align)]`).
 const MOST_ALIGN: u32 = 29;
-
-/// A type's bit 15: a compound, a row of its own function's `compounds` table (ty.rs, "The
-/// encoding"), so not comparable across bodies.
-const COMPOUND: u16 = 1 << 15;
 
 /// What an allocation of the run's memory is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -228,10 +225,9 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
     /// bytes (relocation words still plain until `write_pointer`), inserted at the end of the
     /// data's bytes, before every stack slot's (whose starts move up by its size).
     fn make(&mut self, inst: usize, what: Placed) -> Result<u32, EvalError> {
-        let id = self.memory.next;
-        if id >= Val::NO_SLOT {
+        let Some(id) = self.memory.fresh_ids(1) else {
             return Err(self.refuse(inst, "more allocations over one run than it numbers"));
-        }
+        };
         let bodies: &'a dyn Bodies = self.bodies;
         let (kind, bytes, align): (Kind, &[u8], u32) = match what {
             Placed::Own(_, row) => {
@@ -259,17 +255,22 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
         let Ok(size) = u32::try_from(bytes.len()) else {
             return Err(self.refuse(inst, "a datum of 2^32 bytes or more"));
         };
+        if self.view.head.ptr_bits == 32 && size > i32::MAX as u32 {
+            return Err(self.refuse(inst, "a datum larger than target isize::MAX"));
+        }
+        if self.memory.bytes.try_reserve(bytes.len()).is_err() {
+            return Err(self.refuse(inst, "a datum exceeding the evaluator's memory capacity"));
+        }
         let start = self.memory.data.end;
         // Inserted at `start`: appended, then rotated into place (`splice` needs a nightly
         // allocator bound `A` does not carry).
-        self.memory.bytes.extend(bytes.iter().map(|&it| plain(it)));
+        self.memory.bytes.extend(bytes.iter().copied().map(Byte::Plain));
         self.memory.bytes[start..].rotate_right(bytes.len());
         for slot in self.memory.allocs.iter_mut() {
             slot.start += bytes.len();
         }
         self.memory.data.end += bytes.len();
         self.memory.data.fixed.push(Alloc { id, start, size, align: align as u8, live: true, kind });
-        self.memory.next = id + 1;
         self.memory.data.placed.insert(what, id);
         Ok(id)
     }
@@ -282,14 +283,15 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
         };
         let width = (self.view.head.ptr_bits / 8) as usize;
         let offset = offset as usize;
-        if offset + width > alloc.size as usize {
+        if offset.checked_add(width).is_none_or(|end| end > alloc.size as usize) {
             return Err(self.refuse(inst, "a relocation past its datum's bytes"));
         }
-        let bits = i128::from(addend) as u128;
         let first = alloc.start + offset;
-        for (i, at) in (first..first + width).enumerate() {
-            self.memory.bytes[at] = Byte { value: (bits >> (8 * i)) as u8, init: true, index: i as u8, prov: to };
+        let bytes = &mut self.memory.bytes[first..first + width];
+        if bytes.iter().any(|byte| matches!(byte, Byte::Pointer { .. })) {
+            return Err(self.refuse(inst, "overlapping pointer relocations in a datum"));
         }
+        put_pointer(bytes, to, sext(addend as u128, self.view.head.ptr_bits) as i64);
         Ok(())
     }
 
@@ -300,12 +302,12 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
             return Err(self.refuse(inst, "a source position of a datum the run did not place"));
         };
         let offset = offset as usize;
-        if offset + 4 > alloc.size as usize {
+        if offset.checked_add(4).is_none_or(|end| end > alloc.size as usize) {
             return Err(self.refuse(inst, "a source position past its datum's bytes"));
         }
         let first = alloc.start + offset;
         for (i, byte) in value.to_le_bytes().into_iter().enumerate() {
-            self.memory.bytes[first + i] = plain(byte);
+            self.memory.bytes[first + i] = Byte::Plain(byte);
         }
         Ok(())
     }
@@ -340,11 +342,21 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
             return Some(Err(self.refuse(inst, "an ordering of function pointers: a function has no address")));
         }
         let width = self.view.head.ptr_bits;
-        let known = |slot: u32, offset: i128| slot != Val::NO_SLOT || offset as u128 & mask(width) == 0;
-        if !known(sa, oa) || !known(sb, ob) {
-            return Some(Err(self.refuse(inst, "a function pointer compared with a pointer of no provenance")));
+        // A displaced function address can wrap to null or into another
+        // allocation. Only a shared base cancels out of such a comparison.
+        let known = |slot: u32, offset: i128| {
+            if slot == Val::NO_SLOT {
+                return offset as u128 & mask(width) == 0;
+            }
+            self.memory.find(slot).is_some_and(|alloc| match alloc.kind {
+                Kind::Func { .. } => offset == 0,
+                Kind::Stack | Kind::Writable | Kind::ReadOnly => (0..i128::from(alloc.size)).contains(&offset),
+            })
+        };
+        if sa != sb && (!known(sa, oa) || !known(sb, ob)) {
+            return Some(Err(self.refuse(inst, "a function comparison requiring an unknown address")));
         }
-        let equal = sa == sb && oa == ob;
+        let equal = sa == sb && (oa as u128 & mask(width)) == (ob as u128 & mask(width));
         Some(Ok(Val::Int(u128::from(equal == (cond == IntCond::Eq)))))
     }
 
@@ -375,6 +387,9 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
         let Some(view) = bodies.body(id) else {
             return Err(self.refuse(inst, OUTSIDE));
         };
+        if self.view.head.ptr_bits != view.head.ptr_bits {
+            return Err(self.refuse(inst, "a call between bodies with different pointer widths"));
+        }
         let want = self.view.sig(sig);
         let have = view.sig(SigId(view.head.sig));
         match same_sig(want, have) {
@@ -384,22 +399,4 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
         }
         self.enter_call(inst, op, id, view, args).map(Ok)
     }
-}
-
-/// Whether a call of signature `a` may run a body of signature `b`: the same convention and
-/// form, and the same parameter and return types in order (types that are compounds are rows
-/// of their own function's table, so refused).
-fn same_sig(a: Sig<'_>, b: Sig<'_>) -> Result<bool, &'static str> {
-    if a.conv != b.conv || a.bits != b.bits || a.params.len() != b.params.len() || a.rets.len() != b.rets.len() {
-        return Ok(false);
-    }
-    for (x, y) in a.params.iter().chain(a.rets).zip(b.params.iter().chain(b.rets)) {
-        if (x.ty | y.ty) & COMPOUND != 0 {
-            return Err("a signature of a compound type compared across bodies");
-        }
-        if x.ty != y.ty {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }

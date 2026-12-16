@@ -5,15 +5,34 @@
 use core::ops::Range;
 
 use blaze_ids::b3;
-use blaze_own::cap::Vec;
+use blaze_own::cap::{BTreeMap, Vec};
 use blaze_own::{Alloc, DropWith};
 
-use crate::arith::{self, mask as width_mask, sext as sign_extend};
+use crate::arith::{self, float, mask as width_mask, sext as sign_extend};
 use crate::func::{DataId, MemAttrsRec, RefId, RefKind, SigId};
 use crate::guard_vec;
 use crate::op::Target;
 use crate::ty::{Form, Scalar};
 use crate::{Block, Flags, Op, Ty, Value, View};
+
+/// Compound rows belong to the defining body. By-value aggregates require a private copy.
+pub(crate) fn same_sig(a: crate::func::Sig<'_>, b: crate::func::Sig<'_>) -> Result<bool, &'static str> {
+    if a.conv != b.conv || a.bits != b.bits || a.params.len() != b.params.len() || a.rets.len() != b.rets.len() {
+        return Ok(false);
+    }
+    for (x, y) in a.params.iter().chain(a.rets).zip(b.params.iter().chain(b.rets)) {
+        if Ty(x.ty).compound_row().is_some() || Ty(y.ty).compound_row().is_some() {
+            return Err("a signature of a compound type compared across bodies");
+        }
+        if x.ty != y.ty || x.ext != y.ext || x.kind != y.kind {
+            return Ok(false);
+        }
+        if x.kind == crate::func::ParamKind::Byval.to_byte() {
+            return Err("a by-value aggregate requiring a separate argument copy");
+        }
+    }
+    Ok(true)
+}
 
 /// Resolve a direct call in the caller's local reference table.
 pub trait CalleeProvider {
@@ -116,6 +135,7 @@ struct PointerByte {
     alloc: u32,
     offset: i64,
     byte: u8,
+    width: u8,
 }
 
 struct Buffer {
@@ -127,7 +147,6 @@ struct Buffer {
     readonly: bool,
     is_stack_slot: bool,
     is_static_data: bool,
-    align: u8,
 }
 
 struct ExclusiveSlice {
@@ -163,7 +182,9 @@ pub struct EvalMem {
     bufs: Vec<Buffer>,
     aliases: SliceAliasTracker,
     writes: u64,
-    next_base: u64,
+    // None means the synthetic address space is exhausted. The public allocation
+    // API still admits external bytes, but no evaluation may use such a layout.
+    next_base: Option<u64>,
 }
 
 impl EvalMem {
@@ -172,19 +193,19 @@ impl EvalMem {
             bufs: Vec::new(),
             aliases: SliceAliasTracker { slices: Vec::new() },
             writes: 0,
-            next_base: 0x0001_0000,
+            next_base: Some(0x0001_0000),
         }
     }
 
     fn allocate(&mut self, len: usize, state: ByteState, readonly: bool, align: u8, alloc: Alloc<'_>) -> AllocId {
         let id = AllocId(u32::try_from(self.bufs.len()).expect("allocation ID exhausted"));
-        let base = self.next_base;
-        let stride = (len as u64).max(1).checked_add(0xffff)
-            .expect("synthetic address stride exhausted") & !0xffff;
-        self.next_base = base.checked_add(stride).expect("synthetic address space exhausted");
+        let base = self.next_base.and_then(|next| {
+            next.checked_next_multiple_of(1u64.checked_shl(u32::from(align))?)
+        });
+        self.next_base = base.and_then(|addr| addr.checked_add((len as u64).max(1)));
         with alloc = alloc {
             self.bufs.push(Buffer {
-                base,
+                base: base.unwrap_or(0), // Reserved invalid address when next_base is None.
                 alive: true,
                 bytes: Vec::from_elem(0, len),
                 states: Vec::from_elem(state, len),
@@ -192,10 +213,19 @@ impl EvalMem {
                 readonly,
                 is_stack_slot: false,
                 is_static_data: false,
-                align,
             });
         }
         id
+    }
+
+    fn check_layout(&self, ptr_bits: u32) -> Result<(), EvalOutcome> {
+        if self.bufs.len() > u32::MAX as usize {
+            return Err(EvalOutcome::EvalFailed("allocation ID space exhausted"));
+        }
+        if self.next_base.is_none_or(|end| u128::from(end) > width_mask(ptr_bits)) {
+            return Err(EvalOutcome::EvalFailed("synthetic address space exhausted"));
+        }
+        Ok(())
     }
 
     pub fn alloc_buf(&mut self, len: usize, alloc: Alloc<'_>) -> u32 {
@@ -250,13 +280,28 @@ impl EvalMem {
         let start = usize::try_from(offset).map_err(|_| EvalOutcome::OutOfBounds)?;
         let end = start.checked_add(len).filter(|&end| end <= buf.bytes.len())
             .ok_or(EvalOutcome::OutOfBounds)?;
-        if align > buf.align || (u128::from(start as u64) & width_mask(u32::from(align))) != 0 {
+        if self.ptr_addr(id, offset).trailing_zeros() < u32::from(align) {
             return Err(ub(UbKind::MisalignedAccess));
         }
         if write && buf.readonly && len != 0 {
             return Err(ub(UbKind::ReadonlyWrite));
         }
         Ok(start..end)
+    }
+
+    fn bulk_range(
+        &self, id: u32, offset: i64, len: usize, align: u8, write: bool, ptr_bits: u32,
+    ) -> Result<Range<usize>, EvalOutcome> {
+        if len != 0 {
+            return self.range(id, offset, len, align, write);
+        }
+        // An empty operation touches no allocation, including for a null pointer.
+        // The explicit alignment promise still applies to the address.
+        let address = u128::from(self.ptr_addr(id, offset)) & width_mask(ptr_bits);
+        if address.trailing_zeros() < u32::from(align) {
+            return Err(ub(UbKind::MisalignedAccess));
+        }
+        Ok(0..0)
     }
 
     fn digest(&self, volatile_digest: [u8; 32]) -> [u8; 32] {
@@ -335,7 +380,7 @@ impl Buffer {
                     if let Some(p) = self.provenance[i] {
                         hash.update(&p.alloc.to_le_bytes());
                         hash.update(&p.offset.to_le_bytes());
-                        hash.update(&[p.byte]);
+                        hash.update(&[p.byte, p.width]);
                     }
                 }
             }
@@ -385,6 +430,9 @@ fn write_bits(bytes: &mut [u8], start: usize, width: u32, value: u128) {
 
 fn lane(value: SimVal, index: usize, width: u32) -> Result<u128, EvalOutcome> {
     if let SimVal::Vec { bytes, init_mask, .. } = value {
+        if !(1..=128).contains(&width) || index >= 256 / width as usize {
+            return Err(EvalOutcome::EvalFailed("unsupported vector lane"));
+        }
         let start = index * width as usize;
         let end = start + width as usize;
         let mask = byte_mask(end.div_ceil(8)) & !byte_mask(start / 8);
@@ -399,7 +447,9 @@ fn lane(value: SimVal, index: usize, width: u32) -> Result<u128, EvalOutcome> {
 
 fn vector_shape(ty: Ty, ptr_bits: u32) -> Result<(usize, u32), EvalOutcome> {
     let width = ty.lane().bits(ptr_bits);
-    if ty.form() != Form::Vector || ty.bits(ptr_bits) > 256 || !(1..=128).contains(&width) {
+    if ty.form() != Form::Vector || ty.is_ptr() || ty.is_handle()
+        || ty.bits(ptr_bits) > 256 || !(1..=128).contains(&width)
+    {
         return Err(EvalOutcome::EvalFailed("unsupported vector shape"));
     }
     Ok((ty.lanes() as usize, width))
@@ -422,12 +472,10 @@ fn map_lanes(
 // Shared by execution and preflight so unsupported instructions cannot drift.
 macro_rules! unsupported_ops {
     () => {(
-        Op::Umulhi | Op::Smulhi | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow
-        | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow | Op::Sqrt | Op::Floor | Op::Ceil
-        | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Expose
+        Op::Expose
         | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr | Op::TlsAddr | Op::AtomicLoad
-        | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::ReduceFmin
-        | Op::ReduceFmax | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter
+        | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence
+        | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter
         | Op::CallIndirect | Op::TargetIntrinsic | Op::Asm | Op::FrameAddress | Op::ReturnAddress
         | Op::StackPointer | Op::Resume | Op::Invoke | Op::InvokeIndirect | Op::TailCallIndirect
         | Op::AsmBr | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast | Op::GpuBarrier
@@ -440,7 +488,7 @@ macro_rules! int_binary_ops {
     () => {(
         Op::Add | Op::Sub | Op::Mul | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem | Op::And | Op::Or
         | Op::Xor | Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr | Op::Umin | Op::Umax | Op::Smin
-        | Op::Smax | Op::UaddSat | Op::UsubSat | Op::SaddSat | Op::SsubSat
+        | Op::Smax | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::UsubSat | Op::SaddSat | Op::SsubSat
     )};
 }
 
@@ -453,7 +501,7 @@ macro_rules! float_binary_ops {
 
 macro_rules! unary_ops {
     () => {(
-        Op::Neg | Op::Not | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Fneg | Op::Fabs
+        Op::Neg | Op::Not | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev
     )};
 }
 
@@ -461,6 +509,20 @@ macro_rules! reduction_ops {
     () => {(
         Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin
         | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul
+        | Op::ReduceFmin | Op::ReduceFmax
+    )};
+}
+
+macro_rules! overflow_ops {
+    () => {(
+        Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow
+        | Op::UmulOverflow | Op::SmulOverflow
+    )};
+}
+
+macro_rules! float_unary_ops {
+    () => {(
+        Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround
     )};
 }
 
@@ -478,6 +540,7 @@ macro_rules! direct_ops {
         | Op::UitoFp | Op::SitoFp | Op::Bitcast | Op::Icmp | Op::Fcmp | Op::Select | Op::Splat
         | Op::Insert | Op::Extract | Op::Shuffle | Op::Swizzle | Op::Bitmask | Op::Call | Op::Project
         | Op::Return | Op::Trap | Op::Unreachable | Op::Param | Op::TailCall
+        | overflow_ops!() | float_unary_ops!() | Op::Fma
     )};
 }
 
@@ -487,240 +550,105 @@ macro_rules! memory_ops {
     )};
 }
 
-macro_rules! other_ops {
-    () => {(direct_ops!() | memory_ops!() | unsupported_ops!())};
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IntError {
+    Trap(arith::Trap),
+    Promise(UbKind),
+    StrictOverflow,
 }
 
-fn int_bin(
+impl From<IntError> for EvalOutcome {
+    fn from(error: IntError) -> Self {
+        match error {
+            IntError::Trap(_) | IntError::StrictOverflow => EvalOutcome::ArithTrap,
+            IntError::Promise(kind) => ub(kind),
+        }
+    }
+}
+
+pub(crate) fn int_bin(
     op: Op, flags: Flags, a: u128, b: u128, width: u32, strict: bool,
-) -> Result<u128, EvalOutcome> {
+) -> Result<u128, IntError> {
     let mask = width_mask(width);
-    let a = a & mask;
-    let b = b & mask;
-    let sa = sign_extend(a, width);
-    let sb = sign_extend(b, width);
-    let min = sign_extend(1 << (width - 1), width);
-    let max = !min;
-    let checked = |unsigned: Option<u128>, signed: Option<i128>, wrapped| {
-        let signed_overflow = !signed.is_some_and(|s| (min..=max).contains(&s));
-        let unsigned_overflow = !unsigned.is_some_and(|u| u <= mask);
-        if flags.contains(Flags::NSW) && signed_overflow {
-            return Err(ub(UbKind::SignedOverflow));
-        }
-        if flags.contains(Flags::NUW) && unsigned_overflow {
-            return Err(ub(UbKind::UnsignedOverflow));
-        }
-        if strict && (signed_overflow || unsigned_overflow) {
-            return Err(EvalOutcome::ArithTrap);
-        }
-        Ok(wrapped)
-    };
-    if matches!(op, Op::Udiv | Op::Urem | Op::Sdiv | Op::Srem) && b == 0 {
-        return Err(if flags.contains(Flags::NONZERO) {
-            ub(UbKind::ZeroViolation)
-        } else {
-            EvalOutcome::ArithTrap
-        });
-    }
-    let shift = || {
-        if flags.contains(Flags::IN_RANGE) && b >= u128::from(width) {
-            return Err(ub(UbKind::ShiftOutOfRange));
-        }
-        let n = (b % u128::from(width)) as u32;
-        if matches!(op, Op::Lshr | Op::Ashr)
-            && flags.contains(Flags::EXACT) && a & width_mask(n) != 0
-        {
-            return Err(ub(UbKind::InexactOp));
-        }
-        Ok(n)
-    };
-    let result = match op {
-        Op::Add => checked(a.checked_add(b), sa.checked_add(sb), a.wrapping_add(b))?,
-        Op::Sub => checked(a.checked_sub(b), sa.checked_sub(sb), a.wrapping_sub(b))?,
-        Op::Mul => checked(a.checked_mul(b), sa.checked_mul(sb), a.wrapping_mul(b))?,
-        Op::Urem => a % b,
-        Op::Srem if flags.contains(Flags::NSW) && sa == min && sb == -1 => {
-            return Err(ub(UbKind::SignedOverflow));
-        }
-        Op::Srem => sa.wrapping_rem(sb) as u128,
-        Op::Udiv => {
-            if flags.contains(Flags::EXACT) && a % b != 0 {
-                return Err(ub(UbKind::InexactOp));
+    let (a, b) = (a & mask, b & mask);
+    // Promises only change which inputs are defined. Keep the actual arithmetic in arith.
+    if flags != Flags::NONE || strict {
+        let check = |signed, unsigned| {
+            let so = (strict || flags.contains(Flags::NSW)) && arith::overflow(signed, a, b, width).1;
+            let uo = (strict || flags.contains(Flags::NUW)) && arith::overflow(unsigned, a, b, width).1;
+            if so && flags.contains(Flags::NSW) {
+                return Err(IntError::Promise(UbKind::SignedOverflow));
             }
-            a / b
-        }
-        Op::Sdiv => {
-            if sa == min && sb == -1 {
-                return Err(if flags.contains(Flags::NSW) {
-                    ub(UbKind::SignedOverflow)
-                } else {
-                    EvalOutcome::ArithTrap
-                });
+            if uo && flags.contains(Flags::NUW) {
+                return Err(IntError::Promise(UbKind::UnsignedOverflow));
             }
-            if flags.contains(Flags::EXACT) && sa % sb != 0 {
-                return Err(ub(UbKind::InexactOp));
+            if so || uo {
+                return Err(IntError::StrictOverflow);
             }
-            (sa / sb) as u128
-        }
-        Op::And => a & b,
-        Op::Or => {
-            if flags.contains(Flags::DISJOINT) && a & b != 0 {
-                return Err(ub(UbKind::DisjointViolation));
+            Ok(())
+        };
+        if op == Op::Add {
+            check(Op::SaddOverflow, Op::UaddOverflow)?;
+        } else if op == Op::Sub {
+            check(Op::SsubOverflow, Op::UsubOverflow)?;
+        } else if op == Op::Mul {
+            check(Op::SmulOverflow, Op::UmulOverflow)?;
+        } else if matches!(op, Op::Udiv | Op::Urem | Op::Sdiv | Op::Srem) {
+            if b == 0 && flags.contains(Flags::NONZERO) {
+                return Err(IntError::Promise(UbKind::ZeroViolation));
             }
-            a | b
-        }
-        Op::Xor => a ^ b,
-        Op::Shl => {
-            let n = shift()?;
-            if flags.contains(Flags::NUW) && a >> (width - n - 1) > 1 {
-                return Err(ub(UbKind::UnsignedOverflow));
+            if matches!(op, Op::Sdiv | Op::Srem) && flags.contains(Flags::NSW)
+                && a == 1 << (width - 1) && b == mask
+            {
+                return Err(IntError::Promise(UbKind::SignedOverflow));
             }
-            let shifted = a << n;
-            if flags.contains(Flags::NSW) && sign_extend(shifted, width) >> n != sa {
-                return Err(ub(UbKind::SignedOverflow));
-            }
-            shifted
-        }
-        Op::Lshr => a >> shift()?,
-        Op::Ashr => (sa >> shift()?) as u128,
-        Op::Rotl | Op::Rotr => arith::binary(op, a, b, width).map_err(|_| EvalOutcome::ArithTrap)?,
-        Op::Umin => a.min(b),
-        Op::Umax => a.max(b),
-        Op::Smin => sa.min(sb) as u128,
-        Op::Smax => sa.max(sb) as u128,
-        Op::UaddSat => a.saturating_add(b).min(mask),
-        Op::UsubSat => a.saturating_sub(b),
-        Op::SaddSat => sa.saturating_add(sb).clamp(min, max) as u128,
-        Op::SsubSat => sa.saturating_sub(sb).clamp(min, max) as u128,
-        float_binary_ops!() | unary_ops!() | reduction_ops!() | branch_ops!()
-        | other_ops!() => return Err(EvalOutcome::EvalFailed("unsupported integer binary operation")),
-    };
-    Ok(result & mask)
-}
-
-fn int_unary(op: Op, flags: Flags, a: u128, width: u32, strict: bool) -> Result<u128, EvalOutcome> {
-    let mask = width_mask(width);
-    let a = a & mask;
-    let result = match op {
-        Op::Neg => {
-            if a == 1 << (width - 1) {
-                if flags.contains(Flags::NSW) {
-                    return Err(ub(UbKind::SignedOverflow));
-                }
-                if strict {
-                    return Err(EvalOutcome::ArithTrap);
+            if flags.contains(Flags::EXACT) {
+                let rem = if op == Op::Sdiv { Op::Srem } else { Op::Urem };
+                if arith::binary(rem, a, b, width).map_err(IntError::Trap)? != 0 {
+                    return Err(IntError::Promise(UbKind::InexactOp));
                 }
             }
-            a.wrapping_neg()
-        }
-        Op::Not => !a,
-        Op::Clz | Op::Ctz => {
-            if a == 0 && flags.contains(Flags::NONZERO) {
-                return Err(ub(UbKind::ZeroViolation));
+        } else if op == Op::Or && flags.contains(Flags::DISJOINT) && a & b != 0 {
+            return Err(IntError::Promise(UbKind::DisjointViolation));
+        } else if matches!(op, Op::Shl | Op::Lshr | Op::Ashr) {
+            if flags.contains(Flags::IN_RANGE) && b >= u128::from(width) {
+                return Err(IntError::Promise(UbKind::ShiftOutOfRange));
             }
-            let count = if op == Op::Clz {
-                a.leading_zeros() - (128 - width)
-            } else {
-                a.trailing_zeros().min(width)
-            };
-            u128::from(count)
-        }
-        Op::Popcnt => u128::from(a.count_ones()),
-        Op::Bswap if width < 16 => a,
-        Op::Bswap => a.swap_bytes() >> (128 - width),
-        Op::Bitrev => a.reverse_bits() >> (128 - width),
-        Op::Fneg => a ^ (1 << (width - 1)),
-        Op::Fabs => a & !(1 << (width - 1)),
-        int_binary_ops!() | float_binary_ops!() | reduction_ops!() | branch_ops!()
-        | other_ops!() => return Err(EvalOutcome::EvalFailed("unsupported unary operation")),
-    };
-    Ok(result & mask)
-}
-
-#[derive(Clone, Copy)]
-enum Precision {
-    Single,
-    Double,
-}
-
-fn precision(ty: Ty) -> Result<Precision, EvalOutcome> {
-    match ty.elem() {
-        Scalar::F32 => Ok(Precision::Single),
-        Scalar::F64 => Ok(Precision::Double),
-        Scalar::None | Scalar::I1 | Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64
-        | Scalar::I128 | Scalar::F16 | Scalar::F128 | Scalar::Ptr | Scalar::Tex2d
-        | Scalar::Sampler | Scalar::Tlas => Err(EvalOutcome::EvalFailed("unsupported floating-point width")),
-    }
-}
-
-fn float_value(ty: Ty, bits: u128) -> Result<f64, EvalOutcome> {
-    match precision(ty)? {
-        Precision::Single => Ok(f64::from(f32::from_bits(bits as u32))),
-        Precision::Double => Ok(f64::from_bits(bits as u64)),
-    }
-}
-
-fn int_to_float(op: Op, bits: u128, from_width: u32, to: Ty) -> Result<u128, EvalOutcome> {
-    let raw = bits & width_mask(from_width);
-    match (op == Op::SitoFp, precision(to)?) {
-        (true, Precision::Single) => Ok(u128::from((sign_extend(raw, from_width) as f32).to_bits())),
-        (true, Precision::Double) => Ok(u128::from((sign_extend(raw, from_width) as f64).to_bits())),
-        (false, Precision::Single) => Ok(u128::from((raw as f32).to_bits())),
-        (false, Precision::Double) => Ok(u128::from((raw as f64).to_bits())),
-    }
-}
-
-fn float_to_int(op: Op, flags: Flags, value: f64, width: u32) -> Result<u128, EvalOutcome> {
-    let signed = op == Op::FptoSi;
-    let upper = f64::from_bits((1023 + u64::from(width - u32::from(signed))) << 52);
-    let lower = if signed { -upper } else { 0.0 };
-    if flags.contains(Flags::IN_RANGE) {
-        // The integer is rounded toward zero. At large widths, lower - 1 rounds to lower.
-        let above_min = value >= lower || value > lower - 1.0;
-        if !(above_min && value < upper) {
-            return Err(ub(UbKind::FloatToIntOutOfRange));
+            let n = (b % u128::from(width)) as u32;
+            if op == Op::Shl {
+                if flags.contains(Flags::NUW) && a > mask >> n {
+                    return Err(IntError::Promise(UbKind::UnsignedOverflow));
+                }
+                if flags.contains(Flags::NSW) && sign_extend(a << n, width) >> n != sign_extend(a, width) {
+                    return Err(IntError::Promise(UbKind::SignedOverflow));
+                }
+            } else if flags.contains(Flags::EXACT) && a & width_mask(n) != 0 {
+                return Err(IntError::Promise(UbKind::InexactOp));
+            }
         }
     }
-    let mask = width_mask(width);
-    if signed {
-        let max = (mask >> 1) as i128;
-        Ok((value as i128).clamp(-max - 1, max) as u128 & mask)
-    } else {
-        Ok((value as u128).min(mask))
-    }
+    arith::binary(op, a, b, width).map_err(IntError::Trap)
 }
 
-fn float_bin(op: Op, ty: Ty, a: u128, b: u128) -> Result<u128, EvalOutcome> {
-    // Arithmetic must round at the lane's own precision.
-    macro_rules! evaluate {
-        ($float:ty, $bits:ty) => {{
-            let a = <$float>::from_bits(a as $bits);
-            let b = <$float>::from_bits(b as $bits);
-            let result = match op {
-                Op::Fadd => a + b,
-                Op::Fsub => a - b,
-                Op::Fmul => a * b,
-                Op::Fdiv => a / b,
-                Op::Frem => a % b,
-                Op::FminNum => a.min(b),
-                Op::FmaxNum => a.max(b),
-                Op::Fcopysign => a.copysign(b),
-                Op::Fminimum | Op::Fmaximum if a.is_nan() || b.is_nan() => a + b,
-                Op::Fminimum if a == b => <$float>::from_bits(a.to_bits() | b.to_bits()),
-                Op::Fmaximum if a == b => <$float>::from_bits(a.to_bits() & b.to_bits()),
-                Op::Fminimum => a.min(b),
-                Op::Fmaximum => a.max(b),
-                int_binary_ops!() | unary_ops!() | reduction_ops!() | branch_ops!()
-                | other_ops!() => return Err(EvalOutcome::EvalFailed("unsupported floating-point operation")),
-            };
-            Ok(u128::from(result.to_bits()))
-        }};
+pub(crate) fn int_unary(op: Op, flags: Flags, a: u128, width: u32, strict: bool) -> Result<u128, IntError> {
+    let a = a & width_mask(width);
+    if op == Op::Neg && a == 1 << (width - 1) {
+        if flags.contains(Flags::NSW) {
+            return Err(IntError::Promise(UbKind::SignedOverflow));
+        }
+        if strict {
+            return Err(IntError::StrictOverflow);
+        }
     }
-    match precision(ty)? {
-        Precision::Single => evaluate!(f32, u32),
-        Precision::Double => evaluate!(f64, u64),
+    if matches!(op, Op::Clz | Op::Ctz) && a == 0 && flags.contains(Flags::NONZERO) {
+        return Err(IntError::Promise(UbKind::ZeroViolation));
     }
+    Ok(arith::unary(op, a, width))
 }
+
+// The entry view and provider borrow their columns for the duration of this run.
+// Use their identities solely as keys, never as simulated addresses or for dereference.
+type DataBuffers = BTreeMap<(*const u8, *const crate::func::DataRec), u32>;
 
 impl EvalMem {
     fn ptr_addr(&self, id: u32, offset: i64) -> u64 {
@@ -728,31 +656,73 @@ impl EvalMem {
         base.wrapping_add(offset as u64)
     }
 
-    fn materialize_data(
-        &mut self, view: View<'_>, reference: RefId, data_bufs: &mut [Option<u32>], alloc: Alloc<'_>,
+    fn ptr_offset(
+        &self, id: u32, offset: i64, delta: i128, ptr_bits: u32, flags: Flags,
+    ) -> Result<i64, EvalOutcome> {
+        let start = i128::from(offset);
+        if flags.contains(Flags::INBOUNDS) && delta != 0 {
+            if sign_extend(delta as u128, ptr_bits) != delta {
+                return Err(ub(UbKind::OutOfBoundsPtrAdd));
+            }
+            let buf = self.bufs.get(id as usize).filter(|b| b.alive)
+                .ok_or(ub(UbKind::DanglingPointer))?;
+            let bounds = 0..=buf.bytes.len() as i128;
+            if !bounds.contains(&start) || !start.checked_add(delta).is_some_and(|end| bounds.contains(&end)) {
+                return Err(ub(UbKind::OutOfBoundsPtrAdd));
+            }
+        }
+        Ok(sign_extend(start.wrapping_add(delta) as u128, ptr_bits) as i64)
+    }
+
+    fn queue_data(
+        &mut self, view: View<'_>, reference: RefId, data_bufs: &mut DataBuffers,
+        pending: &mut Vec<(DataId, u32)>, alloc: Alloc<'_>,
     ) -> Result<u32, EvalOutcome> {
         let reference = view.reference(reference);
         if reference.kind != RefKind::Data as u32 {
             return Err(EvalOutcome::EvalFailed("unsupported data relocation target"));
         }
         let data = DataId(reference.place);
-        if let Some(id) = data_bufs[data.index()] {
+        let key = (view.ops.as_ptr(), core::ptr::from_ref(&view.datas[data.index()]));
+        if let Some(&id) = data_bufs.get(&key) {
             return Ok(id);
         }
+        if !view.data_positions_of(data).is_empty() {
+            return Err(EvalOutcome::EvalFailed("data requires source position placement"));
+        }
         let id = self.alloc_bytes(view.data_bytes_of(data), true, view.datas[data.index()].align as u8, alloc).0;
-        // Publish the allocation before recursing so self-references and cycles resolve.
-        data_bufs[data.index()] = Some(id);
+        self.check_layout(view.head.ptr_bits)?;
+        // Publish before visiting edges. Cycles and long chains consume no host stack.
         self.bufs[id as usize].is_static_data = true;
-        let ptr_len = view.head.ptr_bits as usize / 8;
-        for reloc in view.data_relocs_of(data) {
-            let target = self.materialize_data(view, RefId(reloc.target), data_bufs, alloc)?;
-            let address = self.ptr_addr(target, reloc.addend).to_le_bytes();
-            let start = reloc.offset as usize;
-            let range = start..start + ptr_len;
-            let buf = &mut self.bufs[id as usize];
-            buf.bytes.as_mut_slice()[range.clone()].copy_from_slice(&address[..ptr_len]);
-            for (byte, tag) in buf.provenance.as_mut_slice()[range].iter_mut().enumerate() {
-                *tag = Some(PointerByte { alloc: target, offset: reloc.addend, byte: byte as u8 });
+        with alloc = alloc {
+            let _ = data_bufs.insert(key, id);
+            pending.push((data, id));
+        }
+        Ok(id)
+    }
+
+    fn materialize_data(
+        &mut self, view: View<'_>, reference: RefId, data_bufs: &mut DataBuffers, alloc: Alloc<'_>,
+    ) -> Result<u32, EvalOutcome> {
+        let mut pending = guard_vec(Vec::new(), alloc);
+        let id = self.queue_data(view, reference, data_bufs, &mut pending, alloc)?;
+        let width = view.head.ptr_bits;
+        let ptr_len = width as usize / 8;
+        while let Some((data, owner)) = pending.pop() {
+            for reloc in view.data_relocs_of(data) {
+                let target = self.queue_data(view, RefId(reloc.target), data_bufs, &mut pending, alloc)?;
+                let offset = sign_extend(reloc.addend as u128, width) as i64;
+                let address = self.ptr_addr(target, offset).to_le_bytes();
+                let start = reloc.offset as usize;
+                let range = start..start + ptr_len;
+                let buf = &mut self.bufs[owner as usize];
+                if buf.provenance.as_slice()[range.clone()].iter().any(Option::is_some) {
+                    return Err(EvalOutcome::EvalFailed("overlapping pointer relocations"));
+                }
+                buf.bytes.as_mut_slice()[range.clone()].copy_from_slice(&address[..ptr_len]);
+                for (byte, tag) in buf.provenance.as_mut_slice()[range].iter_mut().enumerate() {
+                    *tag = Some(PointerByte { alloc: target, offset, byte: byte as u8, width: width as u8 });
+                }
             }
         }
         Ok(id)
@@ -785,6 +755,9 @@ impl EvalMem {
                     init_mask |= 1 << i;
                 }
             }
+            if bits % 8 != 0 {
+                bytes[(bits / 8) as usize] &= width_mask(bits % 8) as u8;
+            }
             return Ok(SimVal::Vec { bytes, init_mask, ty });
         }
         if states.contains(&ByteState::Uninit) {
@@ -795,14 +768,48 @@ impl EvalMem {
             let provenance = &buf.provenance.as_slice()[range.clone()];
             if let Some(first) = provenance[0] {
                 if provenance.iter().enumerate().all(|(byte, p)| {
-                    *p == Some(PointerByte { byte: byte as u8, ..first })
+                    *p == Some(PointerByte { byte: byte as u8, width: bits as u8, ..first })
                 }) {
                     return Ok(SimVal::Ptr { alloc: first.alloc, offset: first.offset });
                 }
             }
-            return Ok(SimVal::Ptr { alloc: u32::MAX, offset: raw as i64 });
+            if provenance.iter().any(Option::is_some) {
+                return Err(EvalOutcome::EvalFailed("pointer reconstructed from partial provenance"));
+            }
+            return Ok(SimVal::Ptr { alloc: u32::MAX, offset: sign_extend(raw, bits) as i64 });
         }
         Ok(SimVal::Scalar(raw))
+    }
+
+    fn check_load(
+        &self, view: View<'_>, id: u32, ty: Ty, attrs: MemAttrsRec, value: SimVal,
+    ) -> Result<(), EvalOutcome> {
+        if attrs.bits & MemAttrsRec::INVARIANT != 0 && !self.bufs[id as usize].readonly {
+            return Err(EvalOutcome::EvalFailed("invariance of mutable memory is unchecked"));
+        }
+        let ptr_bits = view.head.ptr_bits;
+        if attrs.range != 0 {
+            if !ty.is_scalar() || !ty.is_int() {
+                return Err(EvalOutcome::EvalFailed("range on a non-integer load"));
+            }
+            let rec = view.range(attrs.range).ok_or(EvalOutcome::EvalFailed("missing load range"))?;
+            let mask = width_mask(ty.bits(ptr_bits));
+            let span = rec.end.wrapping_sub(rec.start) & mask;
+            if scalar(value)?.wrapping_sub(rec.start) & mask > span {
+                return Err(ub(UbKind::AssumedFalse));
+            }
+        }
+        if attrs.bits & MemAttrsRec::NONNULL != 0 || attrs.pointee_align != 0 {
+            let (target, offset) = pointer(value)?;
+            let address = u128::from(self.ptr_addr(target, offset)) & width_mask(ptr_bits);
+            if attrs.bits & MemAttrsRec::NONNULL != 0 && address == 0 {
+                return Err(ub(UbKind::AssumedFalse));
+            }
+            if address.trailing_zeros() < u32::from(attrs.pointee_align) {
+                return Err(ub(UbKind::MisalignedAccess));
+            }
+        }
+        Ok(())
     }
 
     fn store(
@@ -810,9 +817,9 @@ impl EvalMem {
     ) -> Result<(), EvalOutcome> {
         let mut bytes = [0; 32];
         let ptr = match value {
-            SimVal::Ptr { alloc, offset } => {
+            SimVal::Ptr { alloc, offset } if matches!(bits, 32 | 64) => {
                 write_bits(&mut bytes, 0, bits, u128::from(self.ptr_addr(alloc, offset)));
-                Some((alloc, offset))
+                (alloc != u32::MAX).then_some((alloc, offset))
             }
             SimVal::Vec { bytes: data, init_mask, .. } => {
                 if byte_mask(range.len()) & !init_mask != 0 {
@@ -822,17 +829,19 @@ impl EvalMem {
                 None
             }
             SimVal::Uninit => None,
-            other => {
-                write_bits(&mut bytes, 0, bits, scalar(other)?);
+            SimVal::Scalar(value) if bits <= 128 => {
+                write_bits(&mut bytes, 0, bits, value);
                 None
             }
+            SimVal::Poison(kind) => return Err(ub(kind)),
+            SimVal::Ptr { .. } | SimVal::Scalar(_) => return Err(EvalOutcome::EvalFailed("invalid scalar store width")),
         };
         let buf = &mut self.bufs[id as usize];
         buf.bytes.as_mut_slice()[range.clone()].copy_from_slice(&bytes[..range.len()]);
         let state = if value == SimVal::Uninit { ByteState::Uninit } else { ByteState::Init };
         buf.states.as_mut_slice()[range.clone()].fill(state);
         for (byte, tag) in buf.provenance.as_mut_slice()[range.clone()].iter_mut().enumerate() {
-            *tag = ptr.map(|(alloc, offset)| PointerByte { alloc, offset, byte: byte as u8 });
+            *tag = ptr.map(|(alloc, offset)| PointerByte { alloc, offset, byte: byte as u8, width: bits as u8 });
         }
         self.writes += range.len() as u64;
         Ok(())
@@ -915,6 +924,7 @@ type Returns = ([SimVal; 2], usize);
 
 struct Interpreter<'m, C> {
     mem: &'m mut EvalMem,
+    data_bufs: &'m mut DataBuffers,
     callees: &'m C,
     config: InterpConfig,
     steps: u64,
@@ -925,7 +935,7 @@ struct Interpreter<'m, C> {
 // Each operand of a verified body has an SSA definition, including block parameters.
 // Checking each definition once also covers source types of conversions and extracts.
 fn supported_value(ty: Ty, ptr_bits: u32) -> bool {
-    let numeric = ty.is_int() || (ty.is_float() && precision(ty).is_ok());
+    let numeric = ty.is_int() || ty.is_float();
     match ty.form() {
         Form::Scalar => numeric || ty == Ty::PTR,
         // Initialization is tracked per byte. Neighboring lanes must never share one.
@@ -939,11 +949,18 @@ pub fn supports_body(view: View<'_>) -> bool {
     let ptr_bits = view.head.ptr_bits;
     let signature = |id| {
         let sig = view.sig(id);
-        sig.rets.len() <= 2 && sig.params.iter().chain(sig.rets).all(|p| supported_value(Ty(p.ty), ptr_bits))
+        sig.rets.len() <= 2 && sig.params.iter().chain(sig.rets).all(|p| {
+            p.kind != crate::func::ParamKind::Byval.to_byte() && supported_value(Ty(p.ty), ptr_bits)
+        })
     };
     signature(SigId(view.head.sig)) && (0..view.len()).all(|i| {
         let op = view.op(i);
-        if !supports_op(op) || view.flags(i).contains(Flags::VOLATILE) {
+        if !supports_op(op) || view.flags(i).contains(Flags::VOLATILE)
+            || unmodelled_float_flags(op, view.flags(i))
+        {
+            return false;
+        }
+        if op == Op::Load && view.mem_attrs(i).is_some_and(|a| a.bits & MemAttrsRec::INVARIANT != 0) {
             return false;
         }
         if matches!(op, Op::Call | Op::TailCall) {
@@ -955,8 +972,15 @@ pub fn supports_body(view: View<'_>) -> bool {
             return operands.values().len() == view.sig(id).params.len() && signature(id);
         }
         let ty = view.ty(Value(i as u32));
+        if matches!(op, overflow_ops!()) {
+            return view.members(ty).iter().all(|&member| supported_value(Ty(member), ptr_bits));
+        }
         ty.is_none() || supported_value(ty, ptr_bits)
     })
+}
+
+fn unmodelled_float_flags(op: Op, flags: Flags) -> bool {
+    flags != Flags::NONE && matches!(op.info().flags, crate::flags::FlagClass::Float)
 }
 
 /// Operations eligible for isolated direct execution of verified LIR bodies.
@@ -966,7 +990,8 @@ fn supports_op(op: Op) -> bool {
     match op {
         direct_ops!() | int_binary_ops!() | float_binary_ops!() | unary_ops!()
         | reduction_ops!() | branch_ops!() => true,
-        memory_ops!() | unsupported_ops!() => false,
+        // Fmuladd is refused when fused and separate rounding would disagree.
+        Op::Fmuladd | memory_ops!() | unsupported_ops!() => false,
     }
 }
 
@@ -980,10 +1005,22 @@ impl<C: CalleeProvider> Interpreter<'_, C> {
     }
 
     fn frame(&mut self, view: View<'_>, args: &[SimVal], depth: u32, alloc: Alloc<'_>) -> Result<Returns, EvalOutcome> {
-        if depth > self.config.max_call_depth {
-            return Err(EvalOutcome::OutOfFuel);
+        if depth == 0 {
+            // A nested call passes through same_sig before entry. Apply the
+            // same representation restrictions to the public entry point.
+            let sig = view.sig(SigId(view.head.sig));
+            same_sig(sig, sig).map_err(EvalOutcome::EvalFailed)?;
         }
+        self.mem.check_layout(view.head.ptr_bits)?;
         let first = self.mem.bufs.len();
+        // Caller-supplied provenance must predate this frame and its static data.
+        for arg in args {
+            if let SimVal::Ptr { alloc, .. } = *arg {
+                if alloc != u32::MAX && alloc as usize >= first {
+                    return Err(ub(UbKind::DanglingPointer));
+                }
+            }
+        }
         let result = self.run(view, args, depth, alloc);
         self.mem.kill_stack_slots(first..first + view.slots.len(), alloc);
         result
@@ -995,7 +1032,6 @@ impl<C: CalleeProvider> Interpreter<'_, C> {
         let mut second = guard_vec(Vec::<Option<SimVal>>::new(), alloc);
         // Mark freeze and ordinary uses separately so each load checks its users in O(1).
         let mut uses = guard_vec(with alloc = alloc { Vec::from_elem(0u8, view.len()) }, alloc);
-        let mut data_bufs = guard_vec(with alloc = alloc { Vec::from_elem(None, view.datas.len()) }, alloc);
         let mut scratch = guard_vec(Vec::new(), alloc);
         // Frame slots form a contiguous allocation range before any heap or static allocations.
         let first_slot = self.mem.bufs.len();
@@ -1003,20 +1039,39 @@ impl<C: CalleeProvider> Interpreter<'_, C> {
             let id = self.mem.allocate(slot.size as usize, ByteState::Uninit, false, slot.align, alloc);
             self.mem.bufs[id.0 as usize].is_stack_slot = true;
         }
+        self.mem.check_layout(ptr_bits)?;
         for inst in 0..view.len() {
             let kind = if view.op(inst) == Op::Freeze { 1 } else { 2 };
             view.each_value(inst, |v| uses[v as usize] |= kind);
-            if view.op(inst) == Op::SlotLive {
-                let slot = view.operands(inst).slot().index();
-                self.mem.bufs[first_slot + slot].alive = false;
-            }
         }
         let params = view.params(Block(0));
         if params.len() != args.len() {
             return Err(EvalOutcome::EvalFailed("argument count mismatch"));
         }
         for (p, &arg) in params.zip(args) {
-            vals[p] = arg;
+            let ty = view.ty(Value(p as u32));
+            vals[p] = match arg {
+                SimVal::Ptr { alloc, offset } if ty.is_scalar() && ty.is_ptr() => {
+                    SimVal::Ptr { alloc, offset: sign_extend(offset as u128, ptr_bits) as i64 }
+                }
+                SimVal::Scalar(raw) if ty.is_scalar() && !ty.is_ptr() => {
+                    SimVal::Scalar(raw & width_mask(ty.bits(ptr_bits)))
+                }
+                SimVal::Vec { ty: actual, mut bytes, init_mask } if actual == ty => {
+                    vector_shape(ty, ptr_bits)?;
+                    let bits = ty.bits(ptr_bits);
+                    let len = bits.div_ceil(8) as usize;
+                    bytes[len..].fill(0);
+                    if bits % 8 != 0 {
+                        bytes[len - 1] &= width_mask(bits % 8) as u8;
+                    }
+                    SimVal::Vec { bytes, init_mask: init_mask & byte_mask(len), ty }
+                }
+                SimVal::Uninit | SimVal::Poison(_) => arg,
+                SimVal::Scalar(_) | SimVal::Ptr { .. } | SimVal::Vec { .. } => {
+                    return Err(EvalOutcome::EvalFailed("argument type mismatch"));
+                }
+            };
         }
         let mut block = Block(0);
         'blocks: loop {
@@ -1027,14 +1082,20 @@ impl<C: CalleeProvider> Interpreter<'_, C> {
                 self.steps += 1;
                 let op = view.op(inst);
                 let flags = view.flags(inst);
+                if unmodelled_float_flags(op, flags) {
+                    return Err(EvalOutcome::EvalFailed("unsupported fast-math promises"));
+                }
                 let ty = view.ty(Value(inst as u32));
                 let mut o = view.operands(inst);
                 let width = ty.lane().bits(ptr_bits);
                 let mut vector = ty.is_vector();
                 let attrs = view.mem_attrs(inst).copied().unwrap_or_default();
+                if op != Op::Load && (attrs.range != 0 || attrs.bits != 0 || attrs.pointee_align != 0) {
+                    return Err(EvalOutcome::EvalFailed("load promise on another operation"));
+                }
                 let result = match op {
                     Op::Iconst => SimVal::Scalar(arith::iconst_value(view.data[inst], width)),
-                    Op::Fconst => SimVal::Scalar(u128::from(view.data[inst])),
+                    Op::Fconst => SimVal::Scalar(u128::from(view.data[inst]) & width_mask(width)),
                     Op::IconstWide | Op::FconstWide => SimVal::Scalar(arith::wide_value(o.constant(), width)),
                     Op::Vconst => {
                         vector_shape(ty, ptr_bits)?;
@@ -1054,7 +1115,7 @@ impl<C: CalleeProvider> Interpreter<'_, C> {
                         SimVal::Uninit
                     }
                     Op::DataAddr => {
-                        let id = self.mem.materialize_data(view, o.reference(), data_bufs.as_mut_slice(), alloc)?;
+                        let id = self.mem.materialize_data(view, o.reference(), self.data_bufs, alloc)?;
                         SimVal::Ptr { alloc: id, offset: 0 }
                     }
                     Op::SlotAddr => SimVal::Ptr { alloc: (first_slot + o.slot().index()) as u32, offset: 0 },
@@ -1072,16 +1133,7 @@ impl<C: CalleeProvider> Interpreter<'_, C> {
                         let delta = o.value();
                         let delta_width = view.ty(delta).bits(ptr_bits);
                         let delta = sign_extend(scalar(vals[delta.index()])?, delta_width);
-                        if flags.contains(Flags::INBOUNDS) && delta != 0 {
-                            let buf = self.mem.bufs.get(id as usize).filter(|b| b.alive)
-                                .ok_or(ub(UbKind::DanglingPointer))?;
-                            let bounds = 0..=buf.bytes.len() as i128;
-                            let valid = bounds.contains(&i128::from(offset))
-                                && i128::from(offset).checked_add(delta).is_some_and(|off| bounds.contains(&off));
-                            if !valid {
-                                return Err(ub(UbKind::OutOfBoundsPtrAdd));
-                            }
-                        }
+                        let next = self.mem.ptr_offset(id, offset, delta, ptr_bits, flags)?;
                         if flags.contains(Flags::NUW) {
                             let mask = width_mask(ptr_bits);
                             let addr = u128::from(self.mem.ptr_addr(id, offset)) & mask;
@@ -1090,7 +1142,7 @@ impl<C: CalleeProvider> Interpreter<'_, C> {
                                 return Err(ub(UbKind::UnsignedOverflow));
                             }
                         }
-                        SimVal::Ptr { alloc: id, offset: offset.wrapping_add(delta as i64) }
+                        SimVal::Ptr { alloc: id, offset: next }
                     }
                     Op::PtrAddr => {
                         let (id, offset) = pointer(vals[o.value().index()])?;
@@ -1108,7 +1160,7 @@ impl<C: CalleeProvider> Interpreter<'_, C> {
                             return Err(EvalOutcome::EvalFailed("unsupported memory width"));
                         }
                         let (id, off) = pointer(vals[o.value().index()])?;
-                        let off = off.checked_add(i64::from(o.offset())).ok_or(EvalOutcome::OutOfBounds)?;
+                        let off = self.mem.ptr_offset(id, off, i128::from(o.offset()), ptr_bits, flags)?;
                         let range = self.mem.range(id, off, bits.div_ceil(8) as usize, attrs.align, value.is_some())?;
                         if let Some(v) = value {
                             self.mem.store(id, &range, vals[v.index()], bits)?;
@@ -1126,31 +1178,28 @@ impl<C: CalleeProvider> Interpreter<'_, C> {
                             if uses[inst] != 1 || attrs.bits & MemAttrsRec::NOUNDEF != 0 {
                                 initialized(value, ptr_bits)?;
                             }
+                            self.mem.check_load(view, id, ty, attrs, value)?;
                             value
                         }
                     }
                     Op::Memcmp => {
-                        let lhs = vals[o.value().index()];
-                        let rhs = vals[o.value().index()];
+                        let (dst, dst_off) = pointer(vals[o.value().index()])?;
+                        let (src, src_off) = pointer(vals[o.value().index()])?;
                         let len = usize::try_from(scalar(vals[o.value().index()])?)
                             .map_err(|_| EvalOutcome::OutOfBounds)?;
+                        let to = self.mem.bulk_range(dst, dst_off, len, attrs.align, false, ptr_bits)?;
+                        let from = self.mem.bulk_range(src, src_off, len, attrs.src_align, false, ptr_bits)?;
                         if len == 0 {
                             SimVal::Scalar(0)
                         } else {
-                            let (dst, dst_off) = pointer(lhs)?;
-                            let (src, src_off) = pointer(rhs)?;
-                            let to = self.mem.range(dst, dst_off, len, attrs.align, false)?;
-                            let from = self.mem.range(src, src_off, len, attrs.src_align, false)?;
                             let dst = &self.mem.bufs[dst as usize];
                             let src = &self.mem.bufs[src as usize];
                             check_byte_states([
                                 &dst.states.as_slice()[to.clone()],
                                 &src.states.as_slice()[from.clone()],
                             ])?;
-                            let diff = dst.bytes.as_slice()[to].iter().zip(&src.bytes.as_slice()[from])
-                                .find_map(|(&a, &b)| (a != b).then_some(i32::from(a) - i32::from(b)))
-                                .unwrap_or(0);
-                            SimVal::Scalar(diff as u32 as u128)
+                            let order = dst.bytes.as_slice()[to].cmp(&src.bytes.as_slice()[from]);
+                            SimVal::Scalar(order as i8 as i32 as u32 as u128)
                         }
                     }
                     Op::Memcpy | Op::Memmove | Op::Memset => {
@@ -1158,23 +1207,25 @@ impl<C: CalleeProvider> Interpreter<'_, C> {
                         let source = vals[o.value().index()];
                         let len = usize::try_from(scalar(vals[o.value().index()])?)
                             .map_err(|_| EvalOutcome::OutOfBounds)?;
-                        let to = self.mem.range(dst, off, len, attrs.align, true)?;
+                        let to = self.mem.bulk_range(dst, off, len, attrs.align, true, ptr_bits)?;
                         if op == Op::Memset {
                             let byte = scalar(source)? as u8;
-                            let buf = &mut self.mem.bufs[dst as usize];
-                            buf.bytes.as_mut_slice()[to.clone()].fill(byte);
-                            buf.states.as_mut_slice()[to.clone()].fill(ByteState::Init);
-                            buf.provenance.as_mut_slice()[to.clone()].fill(None);
-                            self.mem.writes += len as u64;
+                            if len != 0 {
+                                let buf = &mut self.mem.bufs[dst as usize];
+                                buf.bytes.as_mut_slice()[to.clone()].fill(byte);
+                                buf.states.as_mut_slice()[to.clone()].fill(ByteState::Init);
+                                buf.provenance.as_mut_slice()[to.clone()].fill(None);
+                                self.mem.writes += len as u64;
+                            }
                         } else {
                             let (src, off) = pointer(source)?;
-                            let from = self.mem.range(src, off, len, attrs.src_align, false)?;
-                            if flags.contains(Flags::VOLATILE) {
+                            let from = self.mem.bulk_range(src, off, len, attrs.src_align, false, ptr_bits)?;
+                            if len != 0 && flags.contains(Flags::VOLATILE) {
                                 self.volatile_access(Op::Load, src, &from);
                             }
                             self.mem.transfer(op, dst, &to, src, &from)?;
                         }
-                        if flags.contains(Flags::VOLATILE) {
+                        if len != 0 && flags.contains(Flags::VOLATILE) {
                             self.volatile_access(op, dst, &to);
                         }
                         SimVal::Uninit
@@ -1184,60 +1235,98 @@ impl<C: CalleeProvider> Interpreter<'_, C> {
                         let b = vals[o.value().index()];
                         map_lanes(ty, ptr_bits, |i| {
                             int_bin(op, flags, lane(a, i, width)?, lane(b, i, width)?, width, self.config.strict_overflow_traps)
+                                .map_err(EvalOutcome::from)
                         })?
+                    }
+                    overflow_ops!() => {
+                        let lhs = o.value();
+                        let input = view.ty(lhs);
+                        vector = input.is_vector();
+                        let w = input.lane().bits(ptr_bits);
+                        let a = vals[lhs.index()];
+                        let b = vals[o.value().index()];
+                        let mut flags = [0; 32];
+                        let value = map_lanes(input, ptr_bits, |i| {
+                            let (bits, overflow) = arith::overflow(op, lane(a, i, w)?, lane(b, i, w)?, w);
+                            write_bits(&mut flags, i, 1, u128::from(overflow));
+                            Ok(bits)
+                        })?;
+                        if second.is_empty() {
+                            with alloc = alloc { second.resize(view.len(), None); }
+                        }
+                        second[inst] = Some(map_lanes(input.with_elem(Scalar::I1), ptr_bits, |i| {
+                            Ok(read_bits(&flags, i, 1))
+                        })?);
+                        value
                     }
                     float_binary_ops!() => {
                         let a = vals[o.value().index()];
                         let b = vals[o.value().index()];
-                        map_lanes(ty, ptr_bits, |i| float_bin(op, ty.lane(), lane(a, i, width)?, lane(b, i, width)?))?
+                        map_lanes(ty, ptr_bits, |i| {
+                            float::float_bin(op, ty.lane(), lane(a, i, width)?, lane(b, i, width)?)
+                                .map_err(EvalOutcome::EvalFailed)
+                        })?
+                    }
+                    float_unary_ops!() => {
+                        let a = vals[o.value().index()];
+                        map_lanes(ty, ptr_bits, |i| {
+                            float::float_unary(op, ty.lane(), lane(a, i, width)?).map_err(EvalOutcome::EvalFailed)
+                        })?
+                    }
+                    Op::Fma | Op::Fmuladd => {
+                        let a = vals[o.value().index()];
+                        let b = vals[o.value().index()];
+                        let c = vals[o.value().index()];
+                        map_lanes(ty, ptr_bits, |i| {
+                            float::float_ternary(op, ty.lane(), lane(a, i, width)?, lane(b, i, width)?, lane(c, i, width)?)
+                                .map_err(EvalOutcome::EvalFailed)
+                        })?
                     }
                     unary_ops!() => {
                         let a = vals[o.value().index()];
-                        map_lanes(ty, ptr_bits, |i| int_unary(op, flags, lane(a, i, width)?, width, self.config.strict_overflow_traps))?
+                        map_lanes(ty, ptr_bits, |i| {
+                            int_unary(op, flags, lane(a, i, width)?, width, self.config.strict_overflow_traps)
+                                .map_err(EvalOutcome::from)
+                        })?
                     }
                     Op::Zext | Op::Sext | Op::Trunc => {
                         let a = o.value();
                         let from = view.ty(a).lane().bits(ptr_bits);
                         map_lanes(ty, ptr_bits, |i| {
                             let bits = lane(vals[a.index()], i, from)? & width_mask(from);
-                            let bits = if op == Op::Sext { sign_extend(bits, from) as u128 } else { bits };
-                            Ok(bits & width_mask(width))
+                            Ok(arith::convert(op, bits, from, width))
                         })?
                     }
-                    Op::Fpext | Op::Fptrunc => {
+                    Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp => {
                         let input = o.value();
                         let from = view.ty(input).lane();
                         let from_width = from.bits(ptr_bits);
                         map_lanes(ty, ptr_bits, |i| {
-                            let value = float_value(from, lane(vals[input.index()], i, from_width)?)?;
-                            match precision(ty.lane())? {
-                                Precision::Single => Ok(u128::from((value as f32).to_bits())),
-                                Precision::Double => Ok(u128::from(value.to_bits())),
+                            let bits = lane(vals[input.index()], i, from_width)?;
+                            if matches!(op, Op::FptoUi | Op::FptoSi) {
+                                let (value, in_range) = float::float_to_int(op, from, bits, width)
+                                    .map_err(EvalOutcome::EvalFailed)?;
+                                if flags.contains(Flags::IN_RANGE) && !in_range {
+                                    return Err(ub(UbKind::FloatToIntOutOfRange));
+                                }
+                                Ok(value)
+                            } else if matches!(op, Op::UitoFp | Op::SitoFp) {
+                                float::int_to_float(op, bits, from_width, ty.lane()).map_err(EvalOutcome::EvalFailed)
+                            } else {
+                                float::float_convert(op, from, ty.lane(), bits).map_err(EvalOutcome::EvalFailed)
                             }
-                        })?
-                    }
-                    Op::FptoUi | Op::FptoSi => {
-                        let input = o.value();
-                        let from = view.ty(input).lane();
-                        let from_width = from.bits(ptr_bits);
-                        map_lanes(ty, ptr_bits, |i| {
-                            let value = float_value(from, lane(vals[input.index()], i, from_width)?)?;
-                            float_to_int(op, flags, value, width)
-                        })?
-                    }
-                    Op::UitoFp | Op::SitoFp => {
-                        let input = o.value();
-                        let from = view.ty(input).lane();
-                        let from_width = from.bits(ptr_bits);
-                        let to = ty.lane();
-                        map_lanes(ty, ptr_bits, |i| {
-                            int_to_float(op, lane(vals[input.index()], i, from_width)?, from_width, to)
                         })?
                     }
                     Op::Bitcast => {
                         let a = o.value();
                         let from = view.ty(a);
                         vector |= from.is_vector();
+                        if from.is_vector() {
+                            vector_shape(from, ptr_bits)?;
+                        }
+                        if ty.is_vector() {
+                            vector_shape(ty, ptr_bits)?;
+                        }
                         match initialized(vals[a.index()], ptr_bits)? {
                             SimVal::Vec { bytes, init_mask, .. } if ty.is_vector() => SimVal::Vec { bytes, init_mask, ty },
                             SimVal::Vec { bytes, .. } => SimVal::Scalar(read_bits(&bytes, 0, width)),
@@ -1247,7 +1336,10 @@ impl<C: CalleeProvider> Interpreter<'_, C> {
                                 bytes[..len].copy_from_slice(&bits.to_le_bytes()[..len]);
                                 SimVal::Vec { bytes, init_mask: byte_mask(len), ty }
                             }
-                            value => value,
+                            value @ SimVal::Scalar(_) => value,
+                            SimVal::Ptr { .. } | SimVal::Poison(_) | SimVal::Uninit => {
+                                return Err(EvalOutcome::EvalFailed("invalid bitcast operand"));
+                            }
                         }
                     }
                     Op::Icmp | Op::Fcmp => {
@@ -1263,15 +1355,16 @@ impl<C: CalleeProvider> Interpreter<'_, C> {
                         map_lanes(ty, ptr_bits, |i| {
                             let bits = |v: Value| match vals[v.index()] {
                                 SimVal::Ptr { alloc, offset } => Ok(u128::from(self.mem.ptr_addr(alloc, offset))),
-                                val => lane(val, i, w),
+                                SimVal::Scalar(_) | SimVal::Vec { .. } | SimVal::Poison(_) | SimVal::Uninit => {
+                                    lane(vals[v.index()], i, w)
+                                }
                             };
                             let x = bits(a)?;
                             let y = bits(b)?;
                             let cond = if let Some(cond) = int {
                                 arith::compare(cond, x & width_mask(w), y & width_mask(w), w)
                             } else if let Some(cond) = float {
-                                arith::fold_float_cmp(cond, a_ty.lane(), x, y)
-                                    .ok_or(EvalOutcome::EvalFailed("unsupported float comparison"))?
+                                float::float_cmp(cond, a_ty.lane(), x, y).map_err(EvalOutcome::EvalFailed)?
                             } else {
                                 return Err(EvalOutcome::EvalFailed("missing comparison predicate"));
                             };
@@ -1296,9 +1389,6 @@ impl<C: CalleeProvider> Interpreter<'_, C> {
                         let value = scalar(vals[o.value().index()])?;
                         let index = o.imm() as usize;
                         let (_, w) = vector_shape(ty, ptr_bits)?;
-                        if w < 8 {
-                            return Err(EvalOutcome::EvalFailed("sub-byte vector insert"));
-                        }
                         let (mut bytes, mut init_mask) = match vec {
                             SimVal::Uninit => ([0; 32], 0),
                             SimVal::Vec { bytes, init_mask, .. } => (bytes, init_mask),
@@ -1308,6 +1398,10 @@ impl<C: CalleeProvider> Interpreter<'_, C> {
                             }
                         };
                         let start = index * w as usize;
+                        // A write to one bit cannot initialize its neighbors.
+                        if w == 1 && init_mask & (1 << (start / 8)) == 0 {
+                            return Err(EvalOutcome::EvalFailed("partial initialization of a packed mask"));
+                        }
                         write_bits(&mut bytes, start, w, value);
                         init_mask |= byte_mask(w as usize / 8) << (start / 8);
                         SimVal::Vec { bytes, init_mask, ty }
@@ -1351,44 +1445,53 @@ impl<C: CalleeProvider> Interpreter<'_, C> {
                         SimVal::Scalar(mask)
                     }
                     reduction_ops!() => {
-                        let float = matches!(op, Op::ReduceFadd | Op::ReduceFmul);
-                        let start = if float { Some(scalar(vals[o.value().index()])?) } else { None };
+                        let start = if matches!(op, Op::ReduceFadd | Op::ReduceFmul) {
+                            Some(scalar(vals[o.value().index()])?)
+                        } else {
+                            None
+                        };
                         let v = o.value();
                         let (lanes, w) = vector_shape(view.ty(v), ptr_bits)?;
-                        let op = match op {
-                            Op::ReduceAdd => Op::Add, Op::ReduceMul => Op::Mul,
-                            Op::ReduceAnd => Op::And, Op::ReduceOr => Op::Or, Op::ReduceXor => Op::Xor,
-                            Op::ReduceUmin => Op::Umin, Op::ReduceUmax => Op::Umax,
-                            Op::ReduceSmin => Op::Smin, Op::ReduceSmax => Op::Smax,
-                            Op::ReduceFadd => Op::Fadd, Op::ReduceFmul => Op::Fmul,
-                            int_binary_ops!() | float_binary_ops!() | unary_ops!() | branch_ops!()
-                            | other_ops!() => unreachable!("reduction dispatch"),
-                        };
+                        let op = op.reduction_scalar_op().expect("reduction dispatch");
                         let (mut sum, first) = match start {
                             Some(value) => (value, 0),
                             None => (lane(vals[v.index()], 0, w)?, 1),
                         };
                         for i in first..lanes {
                             let value = lane(vals[v.index()], i, w)?;
-                            sum = if float { float_bin(op, ty, sum, value)? }
-                            else { int_bin(op, Flags::NONE, sum, value, w, self.config.strict_overflow_traps)? };
+                            sum = if ty.is_float() {
+                                float::float_bin(op, ty, sum, value).map_err(EvalOutcome::EvalFailed)?
+                            } else {
+                                int_bin(op, Flags::NONE, sum, value, w, self.config.strict_overflow_traps)?
+                            };
                         }
                         vector = true;
                         SimVal::Scalar(sum)
                     }
                     Op::Call | Op::TailCall => {
+                        let next_depth = depth.checked_add(1).ok_or(EvalOutcome::OutOfFuel)?;
+                        if next_depth > self.config.max_call_depth {
+                            return Err(EvalOutcome::OutOfFuel);
+                        }
                         let callee = self.callees.lookup_callee_from(view, o.reference())
                             .ok_or(EvalOutcome::EvalFailed("missing direct callee"))?;
-                        let _ = o.sig();
+                        if callee.head.ptr_bits != ptr_bits {
+                            return Err(EvalOutcome::EvalFailed("callee pointer width mismatch"));
+                        }
+                        let want = view.sig(o.sig());
+                        let have = callee.sig(SigId(callee.head.sig));
+                        if !same_sig(want, have).map_err(EvalOutcome::EvalFailed)? {
+                            return Err(EvalOutcome::EvalFailed("callee signature mismatch"));
+                        }
                         scratch.clear();
                         for arg in o.values().iter() {
                             with alloc = alloc { scratch.push(vals[arg.index()]); }
                         }
                         if op == Op::TailCall {
                             self.mem.kill_stack_slots(first_slot..first_slot + view.slots.len(), alloc);
-                            return self.frame(callee, scratch.as_slice(), depth + 1, alloc);
+                            return self.frame(callee, scratch.as_slice(), next_depth, alloc);
                         }
-                        let (values, count) = self.frame(callee, scratch.as_slice(), depth + 1, alloc)?;
+                        let (values, count) = self.frame(callee, scratch.as_slice(), next_depth, alloc)?;
                         if count == 2 {
                             if second.is_empty() {
                                 with alloc = alloc { second.resize(view.len(), None); }
@@ -1425,7 +1528,7 @@ impl<C: CalleeProvider> Interpreter<'_, C> {
                                     .unwrap_or(default)
                             }
                             int_binary_ops!() | float_binary_ops!() | unary_ops!() | reduction_ops!()
-                            | other_ops!() => unreachable!("branch dispatch"),
+                            | Op::Fmuladd | direct_ops!() | memory_ops!() | unsupported_ops!() => unreachable!("branch dispatch"),
                         };
                         block = take_edge(view, target, vals.as_mut_slice(), &mut scratch, alloc);
                         continue 'blocks;
@@ -1467,7 +1570,10 @@ pub fn eval_with_config<C: CalleeProvider>(
     view: View<'_>, args: &[SimVal], mem: &mut EvalMem, callees: &C, config: InterpConfig, alloc: Alloc<'_>,
 ) -> EvalReport {
     let writes_before = mem.writes;
-    let mut interpreter = Interpreter { mem, callees, config, steps: 0, vec_ops: 0, volatile: b3::Hasher::new() };
+    let mut data_bufs = blaze_own::LinearGuard::new(DataBuffers::new(), |map| map.drop_with(alloc));
+    let mut interpreter = Interpreter {
+        mem, data_bufs: &mut data_bufs, callees, config, steps: 0, vec_ops: 0, volatile: b3::Hasher::new(),
+    };
     let result = if config.check_slice_aliasing && interpreter.mem.aliases.conflicts(alloc) {
         Err(ub(UbKind::OverlappingSliceAlias))
     } else {
@@ -1505,15 +1611,76 @@ mod tests {
 
     #[test]
     fn signed_remainder_checks_the_overflow_promise_at_lane_width() {
-        for width in [8, 16, 32, 64, 128] {
+        for width in 1..=128 {
             let min = 1u128 << (width - 1);
             let neg_one = width_mask(width);
+            assert_eq!(int_bin(Op::Umulhi, Flags::NONE, neg_one, neg_one, width, false), Ok(neg_one - 1));
+            assert_eq!(int_bin(Op::Smulhi, Flags::NONE, neg_one, neg_one, width, false), Ok(0));
+            assert_eq!(
+                int_bin(Op::Sdiv, Flags::NONE, min, neg_one, width, false),
+                Err(IntError::Trap(arith::Trap::DivOverflow)),
+            );
+            for op in [Op::Sdiv, Op::Srem, Op::Udiv, Op::Urem] {
+                assert_eq!(int_bin(op, Flags::NONE, min, 0, width, false), Err(IntError::Trap(arith::Trap::DivByZero)));
+                assert_eq!(int_bin(op, Flags::NONZERO, min, 0, width, false), Err(IntError::Promise(UbKind::ZeroViolation)));
+            }
+            for op in [Op::Shl, Op::Lshr, Op::Ashr, Op::Rotl, Op::Rotr] {
+                assert_eq!(int_bin(op, Flags::NONE, min, u128::from(width), width, false), Ok(min));
+            }
             assert_eq!(int_bin(Op::Srem, Flags::NONE, min, neg_one, width, false), Ok(0));
             assert_eq!(
                 int_bin(Op::Srem, Flags::NSW, min, neg_one, width, false),
-                Err(ub(UbKind::SignedOverflow)),
+                Err(IntError::Promise(UbKind::SignedOverflow)),
             );
         }
+    }
+
+    #[test]
+    fn vector_overflow_projects_independent_wrapped_values_and_mask_bits() {
+        let alloc = heap().alloc();
+        let mut b = Builder::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I32), Param::of(Ty::I8)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let ty = Ty::vector(Scalar::I8, 4).unwrap();
+        let x = b.vconst(ty, &[0xff01_807f]);
+        let pair = b.overflow(Op::UaddOverflow, x, x);
+        let sum = b.project(pair, 0);
+        let bits = b.convert(Op::Bitcast, Flags::NONE, Ty::I32, sum);
+        let flags = b.project(pair, 1);
+        let one = b.iconst(Ty::I1, 1);
+        let flags = b.insert(flags, one, 0);
+        let mask = b.convert(Op::Bitmask, Flags::NONE, Ty::I8, flags);
+        b.ret(&[bits, mask]);
+        let func = b.finish_verified().expect("verified vector overflow");
+        let mut mem = LinearGuard::new(EvalMem::new(), |mem| mem.drop_with(alloc));
+        let result = eval(func.view(), &[], &mut mem, &NoCallees, alloc);
+        assert_eq!(result.outcome, EvalOutcome::Returned([0xfe02_00fe, 0b1011], 2));
+    }
+
+    #[test]
+    fn half_float_arithmetic_and_reductions_use_shared_rounding() {
+        assert!(unmodelled_float_flags(Op::Fmul, Flags::NNAN));
+        assert!(!unmodelled_float_flags(Op::FptoSi, Flags::IN_RANGE));
+        let alloc = heap().alloc();
+        let mut b = Builder::new_in(64, alloc);
+        let half = Param::of(Ty::F16);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[half, half]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let ty = Ty::vector(Scalar::F16, 2).unwrap();
+        let x = b.vconst(ty, &[0x3c00_4000]);
+        let neg = b.unary(Op::Fneg, Flags::NONE, x);
+        let square = b.ternary(Op::Fma, Flags::NONE, neg, neg, x);
+        let lo = b.convert(Op::ReduceFmin, Flags::NONE, Ty::F16, square);
+        let hi = b.convert(Op::ReduceFmax, Flags::NONE, Ty::F16, square);
+        b.ret(&[lo, hi]);
+        let func = b.finish_verified().expect("verified half reductions");
+        let mut mem = LinearGuard::new(EvalMem::new(), |mem| mem.drop_with(alloc));
+        let result = eval(func.view(), &[], &mut mem, &NoCallees, alloc);
+        assert_eq!(result.outcome, EvalOutcome::Returned([0x4000, 0x4600], 2));
     }
 
     #[test]
@@ -1584,6 +1751,45 @@ mod tests {
         assert!(!supports_body(caller.view()));
     }
 
+    struct OneCallee<'a>(RefId, View<'a>);
+    impl CalleeProvider for OneCallee<'_> {
+        fn lookup_callee_from(&self, _caller: View<'_>, id: RefId) -> Option<View<'_>> {
+            (id == self.0).then_some(self.1)
+        }
+    }
+
+    #[test]
+    fn repeated_calls_share_a_data_address() {
+        let alloc = heap().alloc();
+        let ptr = Param::of(Ty::PTR);
+        let mut b = Builder::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[ptr]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let data = b.data(&[7], 0, &[]);
+        let addr = b.data_addr(data);
+        b.ret(&[addr]);
+        let callee = b.finish_verified().expect("verified data owner");
+
+        let mut b = Builder::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I1)]);
+        b.set_signature(sig);
+        let target_sig = b.sig(Conv::C, Variadic::No, &[], &[ptr]);
+        let target = b.reference(RefKind::Func, 0);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let left = b.call(Flags::NONE, target, target_sig, &[]);
+        let right = b.call(Flags::NONE, target, target_sig, &[]);
+        let same = b.icmp(crate::IntCond::Eq, left, right);
+        b.ret(&[same]);
+        let caller = b.finish_verified().expect("verified address comparison");
+        let mut mem = LinearGuard::new(EvalMem::new(), |mem| mem.drop_with(alloc));
+        let provider = OneCallee(target, callee.view());
+        let report = eval(caller.view(), &[], &mut mem, &provider, alloc);
+        assert_eq!(report.outcome, EvalOutcome::Returned([1, 0], 1));
+    }
+
     #[test]
     fn direct_calls_share_the_entry_step_budget() {
         let alloc = heap().alloc();
@@ -1610,13 +1816,18 @@ mod tests {
         let lo = b.project(result, 0);
         b.ret(&[hi, lo]);
         let caller = b.finish_verified().expect("verified caller");
-        struct Double<'a>(RefId, View<'a>);
-        impl CalleeProvider for Double<'_> {
-            fn lookup_callee_from(&self, _caller: View<'_>, id: RefId) -> Option<View<'_>> {
-                (id == self.0).then_some(self.1)
-            }
-        }
-        let callees = Double(target, double.view());
+        let callees = OneCallee(target, double.view());
+        let mut b = Builder::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[word], &[word]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I32);
+        b.ret(&[x]);
+        let wrong = b.finish_verified().expect("verified incompatible callee");
+        let mut mem = LinearGuard::new(EvalMem::new(), |mem| mem.drop_with(alloc));
+        let result = eval(caller.view(), &[SimVal::Scalar(2)], &mut mem, &OneCallee(target, wrong.view()), alloc);
+        assert_eq!(result.outcome, EvalOutcome::EvalFailed("callee signature mismatch"));
         for view in [caller.view(), double.view()] {
             assert!(supports_body(view));
         }
@@ -1677,6 +1888,133 @@ mod tests {
     }
 
     #[test]
+    fn a_future_slot_cannot_be_named_by_an_argument_and_live_only_resets_at_execution() {
+        let alloc = heap().alloc();
+        let mut b = Builder::new_in(32, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I8)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let arg = b.param(Ty::PTR);
+        let slot = b.slot(1, 0, crate::func::SlotKind::Temp);
+        let local = b.slot_addr(slot);
+        let step = b.iconst(Ty::I64, 1 << 32);
+        let ptr = b.ptr_add(Flags::NONE, arg, step);
+        let byte = b.load(Ty::I8, Flags::NONE, ptr, 0, MemAttrs::aligned(0));
+        b.store(Flags::NONE, byte, local, 0, MemAttrs::aligned(0));
+        let result = b.load(Ty::I8, Flags::NONE, local, 0, MemAttrs::aligned(0));
+        b.slot_dead(slot);
+        b.slot_live(slot);
+        b.ret(&[result]);
+        let func = b.finish_verified().expect("verified slot restart");
+        let mut mem = LinearGuard::new(EvalMem::new(), |mem| mem.drop_with(alloc));
+        let args = [SimVal::Ptr { alloc: 0, offset: 0 }];
+        assert_eq!(eval(func.view(), &args, &mut mem, &NoCallees, alloc).outcome, ub(UbKind::DanglingPointer));
+        assert_eq!(mem.alloc_bytes(&[17], false, 0, alloc), AllocId(0));
+        assert_eq!(eval(func.view(), &args, &mut mem, &NoCallees, alloc).outcome, EvalOutcome::Returned([17, 0], 1));
+    }
+
+    #[test]
+    fn data_relocations_have_target_width_and_aligned_addresses() {
+        let alloc = heap().alloc();
+        let mut b = Builder::new_in(32, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I8)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let target = b.data(&[7], 18, &[]);
+        let reloc = crate::builder::DataReloc { offset: 0, target, addend: 1 << 32 };
+        let data = b.data(&[0; 4], 2, &[reloc]);
+        let root = b.data_addr(data);
+        let attrs = MemAttrs { pointee_align: 18, ..MemAttrs::aligned(2) };
+        let ptr = b.load(Ty::PTR, Flags::NONE, root, 0, attrs);
+        let value = b.load(Ty::I8, Flags::NONE, ptr, 0, MemAttrs::aligned(0));
+        b.ret(&[value]);
+        let func = b.finish_verified().expect("verified relocation");
+        let mut mem = LinearGuard::new(EvalMem::new(), |mem| mem.drop_with(alloc));
+        assert_eq!(eval(func.view(), &[], &mut mem, &NoCallees, alloc).outcome, EvalOutcome::Returned([7, 0], 1));
+        assert_eq!(mem.ptr_addr(1, 0) & ((1 << 18) - 1), 0);
+    }
+
+    #[test]
+    fn data_relocations_cannot_overlap() {
+        let alloc = heap().alloc();
+        let mut b = Builder::new_in(32, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::PTR)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let target = b.data(&[7], 0, &[]);
+        let reloc = crate::builder::DataReloc { offset: 0, target, addend: 0 };
+        let data = b.data(&[0; 5], 0, &[reloc, crate::builder::DataReloc { offset: 1, ..reloc }]);
+        let root = b.data_addr(data);
+        b.ret(&[root]);
+        let func = b.finish_verified().expect("relocations are individually in bounds");
+        let mut mem = LinearGuard::new(EvalMem::new(), |mem| mem.drop_with(alloc));
+        assert_eq!(
+            eval(func.view(), &[], &mut mem, &NoCallees, alloc).outcome,
+            EvalOutcome::EvalFailed("overlapping pointer relocations"),
+        );
+    }
+
+    #[test]
+    fn wrapped_ranges_nonnull_and_pointee_alignment_are_load_promises() {
+        let alloc = heap().alloc();
+        let range = MemAttrs { range: Some((254, 1)), ..MemAttrs::default() };
+        let nonnull = MemAttrs { bits: MemAttrsRec::NONNULL, ..MemAttrs::default() };
+        let aligned = MemAttrs { pointee_align: 2, ..MemAttrs::default() };
+        let invariant = MemAttrs { bits: MemAttrsRec::INVARIANT, ..MemAttrs::default() };
+        for (ty, attrs, byte, expected) in [
+            (Ty::I8, range, 1, EvalOutcome::Returned([1, 0], 1)),
+            (Ty::I8, range, 2, ub(UbKind::AssumedFalse)),
+            (Ty::PTR, nonnull, 0, ub(UbKind::AssumedFalse)),
+            (Ty::PTR, aligned, 1, ub(UbKind::MisalignedAccess)),
+            (Ty::I8, invariant, 0, EvalOutcome::EvalFailed("invariance of mutable memory is unchecked")),
+        ] {
+            let mut b = Builder::new_in(32, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(ty)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let ptr = b.param(Ty::PTR);
+            let value = b.load(ty, Flags::NONE, ptr, 0, attrs);
+            b.ret(&[value]);
+            let func = b.finish_verified().expect("verified promised load");
+            let mut mem = LinearGuard::new(EvalMem::new(), |mem| mem.drop_with(alloc));
+            let id = mem.alloc_bytes(&[byte, 0, 0, 0], false, 0, alloc);
+            let arg = SimVal::Ptr { alloc: id.0, offset: 0 };
+            assert_eq!(eval(func.view(), &[arg], &mut mem, &NoCallees, alloc).outcome, expected);
+        }
+    }
+
+    #[test]
+    fn partial_pointer_bytes_cannot_be_reinterpreted_at_a_narrower_width() {
+        let alloc = heap().alloc();
+        let mut mem = LinearGuard::new(EvalMem::new(), |mem| mem.drop_with(alloc));
+        let id = mem.alloc_buf(8, alloc);
+        let ptr = SimVal::Ptr { alloc: id, offset: 1 };
+        assert_eq!(mem.ptr_offset(id, -1, 1, 32, Flags::NONE), Ok(0));
+        assert_eq!(mem.ptr_offset(id, -1, 1, 32, Flags::INBOUNDS), Err(ub(UbKind::OutOfBoundsPtrAdd)));
+        assert_eq!(mem.ptr_offset(id, 0, 1 << 32, 32, Flags::INBOUNDS), Err(ub(UbKind::OutOfBoundsPtrAdd)));
+        assert!(mem.store(id, &(0..8), ptr, 256).is_err());
+        assert!(mem.store(id, &(0..8), SimVal::Scalar(1), 256).is_err());
+        mem.store(id, &(0..8), ptr, 64).expect("stored pointer");
+        assert_eq!(mem.load(id, &(0..8), Ty::PTR, 64), Ok(ptr));
+        assert!(mem.load(id, &(0..4), Ty::PTR, 32).is_err());
+        mem.store(id, &(1..2), SimVal::Scalar(0), 8).expect("partial overwrite");
+        assert!(mem.load(id, &(0..8), Ty::PTR, 64).is_err());
+        assert_eq!(mem.bulk_range(u32::MAX, 0, 0, 2, true, 32), Ok(0..0));
+        assert_eq!(mem.bulk_range(u32::MAX, 1, 0, 2, false, 32), Err(ub(UbKind::MisalignedAccess)));
+        let weak = mem.alloc_bytes(&[0; 8], false, 0, alloc).0;
+        assert_eq!(mem.range(weak, 0, 1, 3, false), Ok(0..1));
+        assert_eq!(mem.bulk_range(weak, 0, 0, 3, false, 32), Ok(0..0));
+        assert_eq!(mem.range(weak, 1, 1, 3, false), Err(ub(UbKind::MisalignedAccess)));
+        let _ = mem.alloc_bytes(&[0], false, 32, alloc);
+        assert!(mem.check_layout(32).is_err());
+        assert_eq!(mem.check_layout(64), Ok(()));
+    }
+
+    #[test]
     fn float_and_int_conversions_round_trip_and_saturate() {
         let alloc = heap().alloc();
         let eval_one = |op: Op, from_ty: Ty, to_ty: Ty, input_bits: u128| -> u128 {
@@ -1691,12 +2029,16 @@ mod tests {
             let func = b.finish_verified().expect("verified conversion");
             let mut mem = LinearGuard::new(EvalMem::new(), |mem| mem.drop_with(alloc));
             let report = eval(func.view(), &[SimVal::Scalar(input_bits)], &mut mem, &NoCallees, alloc);
-            match report.outcome {
-                EvalOutcome::Returned([bits, _], 1) => bits,
-                other => panic!("{op:?} {from_ty:?}->{to_ty:?} unexpected outcome: {other:?}"),
-            }
+            let EvalOutcome::Returned([bits, _], 1) = report.outcome else {
+                panic!("{op:?} {from_ty:?}->{to_ty:?} unexpected outcome: {:?}", report.outcome);
+            };
+            bits
         };
 
+        assert_eq!(eval_one(Op::Fpext, Ty::F16, Ty::F128, 1), 16359u128 << 112);
+        assert_eq!(eval_one(Op::Fptrunc, Ty::F128, Ty::F16, 16359u128 << 112), 1);
+        assert_eq!(eval_one(Op::FptoSi, Ty::F128, Ty::I64, 16446u128 << 112), i64::MAX as u128);
+        assert_eq!(eval_one(Op::UitoFp, Ty::I8, Ty::F16, 1), 0x3c00);
         // u32 -> f64, i64 -> f64, i128 -> f64, u128 -> f64
         assert_eq!(eval_one(Op::UitoFp, Ty::I32, Ty::F64, u128::from(u32::MAX)), u128::from(f64::from(u32::MAX).to_bits()));
         assert_eq!(eval_one(Op::SitoFp, Ty::I64, Ty::F64, (-42i64) as u64 as u128), u128::from((-42.0f64).to_bits()));

@@ -19,6 +19,37 @@ const F: BodyId = BodyId([1; 32]);
 const G: BodyId = BodyId([2; 32]);
 const H: BodyId = BodyId([3; 32]);
 
+#[test]
+fn external_arguments_cannot_forge_internal_values_or_supply_high_bits() {
+    let (f, _) = h();
+    for arg in [
+        Val::Int(1u128 << 32),
+        Val::Tuple { at: u32::MAX, len: 1 },
+        Val::Pair(0, false),
+        Val::Ptr { slot: 1, offset: 0 },
+    ] {
+        assert!(matches!(run_in(f.view(), &[arg], FUEL, TestHeap),
+            Err(EvalError::Unsupported { op: Op::Param, .. })));
+    }
+}
+
+#[test]
+fn direct_call_checks_types_even_when_arity_matches() {
+    let (f, call, _) = f_and_g();
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32), Param::of(Ty::I32)], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let _x = b.param(Ty::I32);
+    let _y = b.param(Ty::I32);
+    let wide = b.iconst(Ty::I64, 1u128 << 32);
+    b.ret(&[wide]);
+    let bodies = FG { g: b.finish_checked().expect("wide return builds") };
+    let result = run_calls_in(f.view(), F, &[Val::Int(0), Val::Int(1)], FUEL, &bodies, TestHeap);
+    assert!(matches!(result, Err(EvalError::Unsupported { inst, op: Op::Call, .. }) if inst == call.index()));
+}
+
 /// `f(a, b) = g(a, b) + 1`, its call's instruction, and `g(x, y) = x - y`, all `i32`.
 fn f_and_g() -> (Func<TestHeap>, Value, Func<TestHeap>) {
     let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);

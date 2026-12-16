@@ -10,9 +10,10 @@
 //!
 //! Values are `u128`s holding a `width`-bit integer, the bits above the width zero.
 
-use blaze_own::Int;
-
 use crate::{FloatCond, IntCond, Op, Ty};
+
+#[path = "eval/float.rs"]
+pub(crate) mod float;
 
 // Group the rejected operations by evaluator. Each dispatch still has to account for every
 // opcode, including new ones, without repeating the entire set of unrelated operations.
@@ -109,7 +110,7 @@ const fn smax(width: u32) -> i128 {
 }
 
 /// The 256-bit product of `a` and `b`: its high and low halves.
-const fn wide_mul(a: u128, b: u128) -> (u128, u128) {
+pub(crate) const fn wide_mul(a: u128, b: u128) -> (u128, u128) {
     let (a1, a0) = (a >> 64, a & (u64::MAX as u128));
     let (b1, b0) = (b >> 64, b & (u64::MAX as u128));
     let (p00, p01, p10, p11) = (a0 * b0, a0 * b1, a1 * b0, a1 * b1);
@@ -288,326 +289,116 @@ pub(crate) fn low_u32(v: u128) -> u32 {
 }
 
 #[inline]
-fn low_u64(v: u128) -> u64 {
-    let b = v.to_le_bytes();
-    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-}
-
-/// Saturating `f64 -> u128` matching Rust's `as u128` (`NaN` / negative -> `0`, `>= 2^128` -> `u128::MAX`).
-pub(crate) fn f64_to_u128_sat(f: f64) -> u128 {
-    let bits = f.to_bits();
-    let sign = bits >> 63;
-    let exp_bits = (bits >> 52) & 0x7ff;
-    let frac = bits & ((1u64 << 52) - 1);
-    if (exp_bits == 0x7ff && frac != 0) || sign != 0 {
-        return 0;
-    }
-    if exp_bits >= 1023 + 128 {
-        return u128::MAX;
-    }
-    if exp_bits < 1023 {
-        return 0;
-    }
-    let exp = (exp_bits - 1023).saturate::<u32>();
-    let sig = u128::from(frac | (1u64 << 52));
-    if exp >= 52 {
-        sig << (exp - 52)
-    } else {
-        sig >> (52 - exp)
-    }
-}
-
-/// Saturating `f64 -> i128` matching Rust's `as i128` (`NaN` -> `0`, `>= 2^127` -> `i128::MAX`, `<= -2^127` -> `i128::MIN`).
-pub(crate) fn f64_to_i128_sat(f: f64) -> i128 {
-    let bits = f.to_bits();
-    let sign = bits >> 63;
-    let exp_bits = (bits >> 52) & 0x7ff;
-    let frac = bits & ((1u64 << 52) - 1);
-    if (exp_bits == 0x7ff && frac != 0) || exp_bits < 1023 {
-        return 0;
-    }
-    if exp_bits >= 1023 + 127 {
-        return if sign != 0 { i128::MIN } else { i128::MAX };
-    }
-    let exp = (exp_bits - 1023).saturate::<u32>();
-    let sig = u128::from(frac | (1u64 << 52));
-    let mag = if exp >= 52 {
-        sig << (exp - 52)
-    } else {
-        sig >> (52 - exp)
-    };
-    let pos = mag.cast_signed();
-    if sign != 0 { -pos } else { pos }
-}
-
-/// Bit-exact IEEE-754 round-to-nearest-even `u128 -> f64` without 128-bit hardware `UitoFp`.
-pub(crate) fn u128_to_f64(v: u128) -> f64 {
-    if v <= u128::from(u64::MAX) {
-        return low_u64(v) as f64;
-    }
-    let bits = 128 - v.leading_zeros();
-    let shift = bits - 53;
-    let sig = low_u64(v >> shift);
-    let rem = v & ((1u128 << shift) - 1);
-    let half = 1u128 << (shift - 1);
-    let round_up = rem > half || (rem == half && (sig & 1) != 0);
-    let mut sig_r = sig + u64::from(round_up);
-    let mut exp = u64::from(bits - 1) + 1023;
-    if sig_r == (1u64 << 53) {
-        sig_r >>= 1;
-        exp += 1;
-    }
-    f64::from_bits((exp << 52) | (sig_r & ((1u64 << 52) - 1)))
-}
-
-/// Bit-exact IEEE-754 round-to-nearest-even `i128 -> f64`.
-#[inline]
-pub(crate) fn i128_to_f64(v: i128) -> f64 {
-    let mag = u128_to_f64(v.unsigned_abs());
-    if v < 0 { -mag } else { mag }
-}
-
-/// Bit-exact IEEE-754 round-to-nearest-even `u128 -> f32` without 128-bit hardware `UitoFp`.
-pub(crate) fn u128_to_f32(v: u128) -> f32 {
-    if v <= u128::from(u64::MAX) {
-        return low_u64(v) as f32;
-    }
-    let bits = 128 - v.leading_zeros();
-    let shift = bits - 24;
-    let sig = low_u32(v >> shift);
-    let rem = v & ((1u128 << shift) - 1);
-    let half = 1u128 << (shift - 1);
-    let round_up = rem > half || (rem == half && (sig & 1) != 0);
-    let mut sig_r = sig + u32::from(round_up);
-    let mut exp = (bits - 1) + 127;
-    if sig_r == (1u32 << 24) {
-        sig_r >>= 1;
-        exp += 1;
-    }
-    f32::from_bits((exp << 23) | (sig_r & ((1u32 << 23) - 1)))
-}
-
-/// Bit-exact IEEE-754 round-to-nearest-even `i128 -> f32`.
-#[inline]
-pub(crate) fn i128_to_f32(v: i128) -> f32 {
-    let mag = u128_to_f32(v.unsigned_abs());
-    if v < 0 { -mag } else { mag }
-}
-
-/// Scalar formats supported by host arithmetic in folding and evaluation.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum HostFloat {
-    F32,
-    F64,
-}
-
-#[inline]
-pub(crate) fn host_format(ty: Ty) -> Option<HostFloat> {
-    if !ty.is_scalar() {
+pub(crate) fn fold_float_unary(op: Op, ty: Ty, bits: u128) -> Option<u128> {
+    // The e-graph can only materialize binary32 and binary64 constants.
+    if !matches!(ty, Ty::F32 | Ty::F64) || !matches!(op, Op::Fneg | Op::Fabs) {
         return None;
     }
-    let format = ty.elem().float_format()?;
-    if format.bits == 32 {
-        Some(HostFloat::F32)
-    } else if format.bits == 64 {
-        Some(HostFloat::F64)
-    } else {
-        None
-    }
+    let Ok(value) = float::float_unary(op, ty, bits) else { return None };
+    Some(value)
 }
 
-/// Bit-exact IEEE-754 unary float constant folding (`Fneg`, `Fabs`) for `f32` and `f64`.
+/// Use the evaluator's arithmetic, leaving target-dependent NaN payloads and
+/// zero ties to the backend. Copying a sign is exact even on signaling NaNs.
 #[inline]
-pub(crate) fn fold_float_unary(op: Op, ty: Ty, bits: u128) -> Option<u128> {
-    let (value, sign) = match host_format(ty)? {
-        HostFloat::F32 => (u128::from(low_u32(bits)), 1u128 << 31),
-        HostFloat::F64 => (u128::from(low_u64(bits)), 1u128 << 63),
-    };
-    match float_op(op)? {
-        FloatOp::Unary(FloatUnary::Fneg) => Some(value ^ sign),
-        FloatOp::Unary(FloatUnary::Fabs) => Some(value & !sign),
-        FloatOp::Unary(FloatUnary::Sqrt | FloatUnary::Floor | FloatUnary::Ceil
-            | FloatUnary::Ftrunc | FloatUnary::Nearest | FloatUnary::Fround)
-        | FloatOp::Binary(_) | FloatOp::Fma | FloatOp::Fmuladd | FloatOp::Fcmp
-        | FloatOp::Fconst | FloatOp::FconstWide | FloatOp::Fpext | FloatOp::Fptrunc
-        | FloatOp::FptoUi | FloatOp::FptoSi | FloatOp::UitoFp | FloatOp::SitoFp
-        | FloatOp::Bitcast => None,
+pub(crate) fn fold_float_binary(op: Op, ty: Ty, a: u128, b: u128) -> Option<u128> {
+    if !matches!(ty, Ty::F32 | Ty::F64) || op == Op::Frem {
+        return None;
     }
-}
-
-/// Deterministic IEEE-754 binary float constant folding for `f32` and `f64`.
-/// Skips NaN-producing ops so NaN payload conventions remain 100% target- and eval-identical.
-#[inline]
-pub(crate) fn fold_float_binary(op: Op, ty: Ty, a_bits: u128, b_bits: u128) -> Option<u128> {
-    let op = match float_op(op)? {
-        FloatOp::Binary(binary) => binary,
-        FloatOp::Unary(_) | FloatOp::Fma | FloatOp::Fmuladd | FloatOp::Fcmp
-        | FloatOp::Fconst | FloatOp::FconstWide | FloatOp::Fpext | FloatOp::Fptrunc
-        | FloatOp::FptoUi | FloatOp::FptoSi | FloatOp::UitoFp | FloatOp::SitoFp
-        | FloatOp::Bitcast => return None,
-    };
-    match host_format(ty)? {
-        HostFloat::F32 => {
-            let (au, bu) = (low_u32(a_bits), low_u32(b_bits));
-            if op == FloatBinary::Fcopysign {
-                let sign = 1u32 << 31;
-                return Some(u128::from((au & !sign) | (bu & sign)));
-            }
-            let (fa, fb) = (f32::from_bits(au), f32::from_bits(bu));
-            if fa.is_nan() || fb.is_nan() {
-                return None;
-            }
-            let r = match op {
-                FloatBinary::Fadd => fa + fb,
-                FloatBinary::Fsub => fa - fb,
-                FloatBinary::Fmul => fa * fb,
-                FloatBinary::Fdiv => fa / fb,
-                FloatBinary::FminNum | FloatBinary::Fminimum if fa != 0.0 || fb != 0.0 => fa.min(fb),
-                FloatBinary::FmaxNum | FloatBinary::Fmaximum if fa != 0.0 || fb != 0.0 => fa.max(fb),
-                FloatBinary::FminNum | FloatBinary::Fminimum | FloatBinary::FmaxNum
-                | FloatBinary::Fmaximum | FloatBinary::Frem | FloatBinary::Fcopysign => return None,
-            };
-            (!r.is_nan()).then(|| u128::from(r.to_bits()))
-        }
-        HostFloat::F64 => {
-            let (au, bu) = (low_u64(a_bits), low_u64(b_bits));
-            if op == FloatBinary::Fcopysign {
-                let sign = 1u64 << 63;
-                return Some(u128::from((au & !sign) | (bu & sign)));
-            }
-            let (fa, fb) = (f64::from_bits(au), f64::from_bits(bu));
-            if fa.is_nan() || fb.is_nan() {
-                return None;
-            }
-            let r = match op {
-                FloatBinary::Fadd => fa + fb,
-                FloatBinary::Fsub => fa - fb,
-                FloatBinary::Fmul => fa * fb,
-                FloatBinary::Fdiv => fa / fb,
-                FloatBinary::FminNum | FloatBinary::Fminimum if fa != 0.0 || fb != 0.0 => fa.min(fb),
-                FloatBinary::FmaxNum | FloatBinary::Fmaximum if fa != 0.0 || fb != 0.0 => fa.max(fb),
-                FloatBinary::FminNum | FloatBinary::Fminimum | FloatBinary::FmaxNum
-                | FloatBinary::Fmaximum | FloatBinary::Frem | FloatBinary::Fcopysign => return None,
-            };
-            (!r.is_nan()).then(|| u128::from(r.to_bits()))
-        }
+    let format = float::Format::of(ty)?;
+    if op != Op::Fcopysign && (format.is_nan(a) || format.is_nan(b)) {
+        return None;
     }
+    if matches!(op, Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum)
+        && (a | b) & mask(ty.bits(64) - 1) == 0
+    {
+        return None;
+    }
+    let Ok(value) = float::float_bin(op, ty, a, b) else { return None };
+    (op == Op::Fcopysign || !format.is_nan(value)).then_some(value)
 }
 
-/// Bit-exact IEEE-754 float comparison constant folding across all 16 [`FloatCond`] predicates
-/// (including `NaN`, `-0.0`, `+0.0`, and `±Inf`).
+/// All predicates use the same unordered and signed-zero rules as execution.
 #[inline]
-pub(crate) fn fold_float_cmp(cond: FloatCond, ty: Ty, a_bits: u128, b_bits: u128) -> Option<bool> {
-    let (unordered, ord_eq, ord_lt, ord_gt) = match host_format(ty)? {
-        HostFloat::F32 => {
-            let (fa, fb) = (f32::from_bits(low_u32(a_bits)), f32::from_bits(low_u32(b_bits)));
-            (fa.is_nan() || fb.is_nan(), fa == fb, fa < fb, fa > fb)
-        }
-        HostFloat::F64 => {
-            let (fa, fb) = (f64::from_bits(low_u64(a_bits)), f64::from_bits(low_u64(b_bits)));
-            (fa.is_nan() || fb.is_nan(), fa == fb, fa < fb, fa > fb)
-        }
-    };
-    Some(match cond {
-        FloatCond::False => false,
-        FloatCond::True => true,
-        FloatCond::Ord => !unordered,
-        FloatCond::Uno => unordered,
-        FloatCond::Oeq => !unordered && ord_eq,
-        FloatCond::Ogt => !unordered && ord_gt,
-        FloatCond::Oge => !unordered && (ord_gt || ord_eq),
-        FloatCond::Olt => !unordered && ord_lt,
-        FloatCond::Ole => !unordered && (ord_lt || ord_eq),
-        FloatCond::One => !unordered && !ord_eq,
-        FloatCond::Ueq => unordered || ord_eq,
-        FloatCond::Ugt => unordered || ord_gt,
-        FloatCond::Uge => unordered || ord_gt || ord_eq,
-        FloatCond::Ult => unordered || ord_lt,
-        FloatCond::Ule => unordered || ord_lt || ord_eq,
-        FloatCond::Une => unordered || !ord_eq,
-    })
+pub(crate) fn fold_float_cmp(cond: FloatCond, ty: Ty, a: u128, b: u128) -> Option<bool> {
+    let Ok(value) = float::float_cmp(cond, ty, a, b) else { return None };
+    Some(value)
 }
 
-/// Bit-exact IEEE-754 constant folding for `UitoFp`, `SitoFp`, `Fpext`, `Fptrunc`, `FptoUi`,
-/// `FptoSi`, and scalar `Bitcast`, matching [`crate::eval`] bit-for-bit (Rule 30: one home shared
-/// by `prop.rs` and `egraph.rs`).
-///
-/// Skips `NaN` payloads on `Fpext`/`Fptrunc` so target quietening conventions remain identical.
+/// Fold flag-free scalar conversions. Float casts producing a NaN are left
+/// to the backend because its choice of payload may be observable.
 #[inline]
 pub(crate) fn fold_float_convert(
     op: Op,
     from_ty: Ty,
     to_ty: Ty,
     ptr_bits: u32,
-    a_bits: u128,
+    bits: u128,
 ) -> Option<u128> {
     if !from_ty.is_scalar() || !to_ty.is_scalar() {
         return None;
     }
-    let op = float_op(op)?;
-    match op {
-        FloatOp::UitoFp => {
+    let from = from_ty.bits(ptr_bits);
+    let to = to_ty.bits(ptr_bits);
+    let bits = bits & mask(from);
+    match float_op(op)? {
+        FloatOp::UitoFp | FloatOp::SitoFp => {
             if !from_ty.is_int() {
                 return None;
             }
-            let v = a_bits & mask(from_ty.bits(ptr_bits));
-            match host_format(to_ty)? {
-                HostFloat::F32 => Some(u128::from(u128_to_f32(v).to_bits())),
-                HostFloat::F64 => Some(u128::from(u128_to_f64(v).to_bits())),
-            }
+            let Ok(value) = float::int_to_float(op, bits, from, to_ty) else { return None };
+            Some(value)
         }
-        FloatOp::SitoFp => {
-            if !from_ty.is_int() {
+        FloatOp::Fpext | FloatOp::Fptrunc => {
+            if (op == Op::Fpext && from >= to) || (op == Op::Fptrunc && from <= to)
+                || float::Format::of(from_ty)?.is_nan(bits)
+            {
                 return None;
             }
-            let from_w = from_ty.bits(ptr_bits);
-            let sv = sext(a_bits & mask(from_w), from_w);
-            match host_format(to_ty)? {
-                HostFloat::F32 => Some(u128::from(i128_to_f32(sv).to_bits())),
-                HostFloat::F64 => Some(u128::from(i128_to_f64(sv).to_bits())),
-            }
-        }
-        FloatOp::Fpext => {
-            if from_ty != Ty::F32 || to_ty != Ty::F64 {
-                return None;
-            }
-            let f = f32::from_bits(low_u32(a_bits));
-            (!f.is_nan()).then(|| u128::from((f as f64).to_bits()))
-        }
-        FloatOp::Fptrunc => {
-            if from_ty != Ty::F64 || to_ty != Ty::F32 {
-                return None;
-            }
-            let f = f64::from_bits(low_u64(a_bits));
-            (!f.is_nan()).then(|| u128::from((f as f32).to_bits()))
+            let Ok(value) = float::float_convert(op, from_ty, to_ty, bits) else { return None };
+            Some(value)
         }
         FloatOp::FptoUi | FloatOp::FptoSi => {
             if !to_ty.is_int() {
                 return None;
             }
-            let f = match host_format(from_ty)? {
-                HostFloat::F32 => f32::from_bits(low_u32(a_bits)) as f64,
-                HostFloat::F64 => f64::from_bits(low_u64(a_bits)),
-            };
-            let m = mask(to_ty.bits(ptr_bits));
-            if op == FloatOp::FptoUi {
-                return Some(f64_to_u128_sat(f).min(m));
-            }
-            let smax = (m >> 1).cast_signed();
-            let smin = -smax - 1;
-            Some(f64_to_i128_sat(f).clamp(smin, smax).cast_unsigned() & m)
+            let Ok((value, _)) = float::float_to_int(op, from_ty, bits, to) else { return None };
+            Some(value)
         }
         FloatOp::Bitcast => {
-            let from_ok = from_ty.is_int() || host_format(from_ty).is_some();
-            let to_ok = to_ty.is_int() || host_format(to_ty).is_some();
-            let bits = to_ty.bits(ptr_bits);
-            if !from_ok || !to_ok || from_ty.bits(ptr_bits) != bits {
-                return None;
-            }
-            Some(a_bits & mask(bits))
+            let numeric = |ty: Ty| ty.is_int() || ty.is_float();
+            (numeric(from_ty) && numeric(to_ty) && from == to).then_some(bits)
         }
         FloatOp::Unary(_) | FloatOp::Binary(_) | FloatOp::Fma | FloatOp::Fmuladd
         | FloatOp::Fcmp | FloatOp::Fconst | FloatOp::FconstWide => None,
+    }
+}
+
+#[cfg(test)]
+mod float_fold_tests {
+    use super::{FloatCond, Op, Ty, fold_float_binary, fold_float_cmp, fold_float_convert, mask};
+
+    #[test]
+    fn preserve_nan_payloads_and_leave_zero_ties_to_the_target() {
+        let snan = 0x7f80_0001;
+        let sign = 1 << 31;
+        assert_eq!(fold_float_binary(Op::Fcopysign, Ty::F32, snan, sign), Some(snan | sign));
+        assert_eq!(fold_float_binary(Op::Fminimum, Ty::F32, snan, 0), None);
+        assert_eq!(fold_float_binary(Op::Fdiv, Ty::F32, 0, 0), None);
+        assert_eq!(fold_float_binary(Op::FmaxNum, Ty::F32, sign, 0), None);
+        assert_eq!(fold_float_convert(Op::Fpext, Ty::F32, Ty::F64, 64, snan), None);
+        assert_eq!(fold_float_cmp(FloatCond::Uno, Ty::F16, 0x7c01, 0), Some(true));
+    }
+
+    #[test]
+    fn casts_round_once_and_saturate_at_the_destination_width() {
+        // 1 + 2^-11 + 2^-112 is just above a binary16 midpoint.
+        let above = (0x3fffu128 << 112) | (1 << 101) | 1;
+        assert_eq!(fold_float_convert(Op::Fptrunc, Ty::F128, Ty::F16, 64, above), Some(0x3c01));
+        let two63 = 0x43e0_0000_0000_0000;
+        assert_eq!(fold_float_convert(Op::FptoSi, Ty::F64, Ty::I64, 64, two63), Some(mask(63)));
+        assert_eq!(fold_float_convert(Op::FptoUi, Ty::F16, Ty::I8, 64, 0x7c00), Some(255));
+        assert_eq!(fold_float_convert(Op::SitoFp, Ty::I1, Ty::F16, 64, 1), Some(0xbc00));
     }
 }
 

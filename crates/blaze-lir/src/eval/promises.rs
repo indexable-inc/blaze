@@ -22,11 +22,54 @@
 //! `0..=size` (one past the end is in bounds: `vec.as_ptr().offset(vec.len() as isize)` "is
 //! always safe", the same file).
 //!
+//! Loads and stores check `inbounds` on their implicit pointer step. Integer
+//! operations share the interpreter's promise checks on each lane.
+//! Float-to-integer conversions check `in_range` after truncating toward zero.
 //! The evaluator also accepts `pure` on calls, tail calls and direct invokes, and ignores
 //! optimization hints. It refuses all other flags, including `ptr_add nuw` (its promise
 //! is about the absolute address, which the evaluator does not hold).
 
-use crate::{Flags, Op, flags::FlagKind, op::CallKind};
+use core::alloc::Allocator;
+
+use super::Outcome;
+use crate::{
+    Flags, Op,
+    flags::{FlagClass, FlagKind},
+    interp::{IntError, UbKind, int_bin, int_unary},
+    op::CallKind,
+};
+
+pub(super) const FLOAT_RANGE: &str = "a float-to-integer conversion outside its promised range";
+
+/// A scalar operation or one vector lane. Strict overflow traps are a simulator
+/// option, never part of the reference semantics.
+pub(super) fn integer<A: Allocator>(
+    inst: usize, op: Op, flags: Flags, a: u128, b: Option<u128>, width: u32,
+) -> Result<u128, Outcome<A>> {
+    let value = match b {
+        Some(b) => int_bin(op, flags, a, b, width, false),
+        None => int_unary(op, flags, a, width, false),
+    };
+    value.map_err(|error| match error {
+        IntError::Trap(trap) => Outcome::Trapped(trap),
+        IntError::StrictOverflow => unreachable!("strict overflow traps are disabled"),
+        IntError::Promise(kind) => {
+            let why = match kind {
+                UbKind::SignedOverflow => "signed overflow with `nsw`",
+                UbKind::UnsignedOverflow => "unsigned overflow with `nuw`",
+                UbKind::InexactOp => "discarded nonzero bits or remainder with `exact`",
+                UbKind::ZeroViolation => "zero operand with `nonzero`",
+                UbKind::ShiftOutOfRange => "shift outside its promised range",
+                UbKind::DisjointViolation => "overlapping bits with `disjoint`",
+                UbKind::DanglingPointer | UbKind::Uninitialized | UbKind::PoisonedByte
+                | UbKind::OutOfBoundsPtrAdd | UbKind::FloatToIntOutOfRange | UbKind::OverlappingMemcpy
+                | UbKind::OverlappingSliceAlias | UbKind::AssumedFalse | UbKind::MisalignedAccess
+                | UbKind::ReadonlyWrite | UbKind::Unreachable => unreachable!("noninteger promise"),
+            };
+            Outcome::Undefined { inst, why }
+        }
+    })
+}
 
 /// Why instruction flags `flags` on `op` are outside the modelled core, or `None` when the
 /// evaluator models every one of them.
@@ -41,7 +84,14 @@ pub(super) fn unmodelled(op: Op, flags: Flags) -> Option<&'static str> {
         return Some("`nuw` on a `ptr_add` (its promise is about the absolute address, which a run does not hold)");
     }
     let modelled = match op.call_kind() {
-        CallKind::None if op == Op::PtrAdd => Flags::INBOUNDS,
+        // Div and Rem share their tables across signed and unsigned ops.
+        // The MIN / -1 overflow promise is vacuous for unsigned operations.
+        CallKind::None if matches!(
+            op.info().flags,
+            FlagClass::Wrap | FlagClass::Neg | FlagClass::Div | FlagClass::Rem | FlagClass::Or
+            | FlagClass::Shl | FlagClass::Shr | FlagClass::Count | FlagClass::Cvt
+        ) => op.info().flags.of_kind(FlagKind::Promise),
+        CallKind::None if matches!(op, Op::PtrAdd | Op::Load | Op::Store) => Flags::INBOUNDS,
         CallKind::DirectCall | CallKind::IndirectCall | CallKind::DirectInvoke
         | CallKind::DirectTailCall | CallKind::IndirectTailCall => Flags::PURE,
         CallKind::None | CallKind::IndirectInvoke => Flags::NONE,

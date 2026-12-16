@@ -22,6 +22,96 @@ use crate::{
 
 const FUEL: u64 = 10_000;
 
+#[test]
+fn integer_promises_distinguish_undefined_from_arithmetic_traps() {
+    for (op, flags, x, y) in [
+        (Op::Add, Flags::NSW, 127, Some(1)),
+        (Op::Shl, Flags::NUW, 128, Some(1)),
+        (Op::Lshr, Flags::EXACT, 3, Some(1)),
+        (Op::Ashr, Flags::IN_RANGE, 7, Some(8)),
+        (Op::Or, Flags::DISJOINT, 1, Some(1)),
+        (Op::Srem, Flags::NSW, 128, Some(255)),
+        (Op::Urem, Flags::NSW, 128, Some(255)),
+        (Op::Udiv, Flags::NSW, 128, Some(255)),
+        (Op::Udiv, Flags::NONZERO, 1, Some(0)),
+        (Op::Udiv, Flags::EXACT, 7, Some(2)),
+        (Op::Sdiv, Flags::EXACT, 249, Some(2)),
+        (Op::Udiv, Flags::EXACT, 1, Some(0)),
+        (Op::Sdiv, Flags::EXACT, 128, Some(255)),
+        (Op::Ctz, Flags::NONZERO, 0, None),
+        (Op::Neg, Flags::NSW, 128, None),
+    ] {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I8)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let a = b.iconst(Ty::I8, x);
+        let result = match y {
+            Some(y) => {
+                let rhs = b.iconst(Ty::I8, y);
+                b.binary(op, flags, a, rhs)
+            }
+            None => b.unary(op, flags, a),
+        };
+        b.ret(&[result]);
+        let f = b.finish_checked().expect("integer promise builds");
+        let out = run_in(f.view(), &[], FUEL, TestHeap).expect("integer promise runs");
+        if flags == Flags::NSW && matches!(op, Op::Udiv | Op::Urem) {
+            let expected = if op == Op::Udiv { 0 } else { 128 };
+            assert_eq!(out, Outcome::<TestHeap>::Returned([Val::Int(expected)].to_vec_in(TestHeap)));
+        } else if flags == Flags::EXACT && y == Some(0) {
+            assert!(matches!(out, Outcome::Trapped(super::Trap::DivByZero)));
+        } else if flags == Flags::EXACT && op == Op::Sdiv && y == Some(255) {
+            assert!(matches!(out, Outcome::Trapped(super::Trap::DivOverflow)));
+        } else {
+            assert!(matches!(out, Outcome::Undefined { inst, .. } if inst == result.index()));
+        }
+    }
+}
+
+#[test]
+fn pointer_steps_wrap_at_target_width_only_without_inbounds() {
+    for flags in [Flags::NONE, Flags::INBOUNDS] {
+        let mut b = Builder::<TestHeap, Full>::new_in(32, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I32)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let slot = b.slot(4, 2, SlotKind::Temp);
+        let base = b.slot_addr(slot);
+        let value = b.iconst(Ty::I32, 17);
+        b.store(Flags::NONE, value, base, 0, MemAttrs::default());
+        let by = b.iconst(Ty::I64, 1u128 << 32);
+        let p = b.ptr_add(flags, base, by);
+        let read = b.load(Ty::I32, Flags::NONE, p, 0, MemAttrs::default());
+        b.ret(&[read]);
+        let f = b.finish_checked().expect("32-bit pointer steps build");
+        let out = run_in(f.view(), &[], FUEL, TestHeap).expect("pointer steps run");
+        if flags == Flags::NONE {
+            assert_eq!(out, Outcome::<TestHeap>::Returned([Val::Int(17)].to_vec_in(TestHeap)));
+        } else {
+            assert!(matches!(out, Outcome::Undefined { inst, .. } if inst == p.index()));
+        }
+    }
+}
+
+#[test]
+fn allocation_cannot_exceed_target_signed_offset_limit() {
+    let mut b = Builder::<TestHeap, Full>::new_in(32, TestHeap);
+    let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let size = b.iconst(Ty::I32, 1u128 << 31);
+    let align = b.iconst(Ty::I32, 1);
+    let _p = b.dyn_alloca(size, align);
+    b.ret(&[]);
+    let f = b.finish_checked().expect("32-bit dynamic allocation builds");
+    assert!(matches!(run_in(f.view(), &[], FUEL, TestHeap),
+        Err(EvalError::Unsupported { op: Op::DynAlloca, .. })));
+}
+
 /// `f(by: i64) -> i32`: an 8-byte slot holds `0x11` at byte 0 and `0x22` at byte 4;
 /// `p = ptr_add <flags> base, by`, `q = ptr_add <flags> p, 4 - by` (back to byte 4), and `f`
 /// returns the `i32` at `q`: `0x22` whenever both steps are defined. Also `p`'s instruction.
