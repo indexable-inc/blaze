@@ -421,6 +421,9 @@ fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
     raw.extend(args.each());
     let erased = blaze_own::Erased::new(frame);
     let norm = normalize_tool_argv("mcp", &["mcp"], raw.as_slice(), erased.handle());
+    if blaze_tool_rt::entry::print_version_if_requested(cx, norm.as_slice(), &out)? {
+        return Ok(Status::OK);
+    }
     let raw_alloc = heap.alloc();
     match bstd::cli::parse_in(
         &blaze_cli_spec::blaze_app::BLAZE_APP,

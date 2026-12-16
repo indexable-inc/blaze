@@ -283,8 +283,6 @@ pub(crate) fn command(
     } else {
         None
     };
-    let home = HomeRoot::from_env(env)?
-        .ok_or_else(|| prof_err("blaze prof: BLAZE_HOME and HOME are unset"))?;
     let prof_args = ProfArgs {
         action,
         rest,
@@ -298,6 +296,34 @@ pub(crate) fn command(
         jit_trace: parsed.opt("jit-trace"),
         pid: parsed.opt("pid"),
     };
+    // Validate before selecting the JIT branch or issuing a state-changing RPC.
+    let jit = prof_args.jit || prof_args.jit_trace.is_some();
+    if jit && !pos.is_empty() && action != "show" {
+        return Err(CliError::Usage("blaze prof: JIT telemetry cannot be combined with this action"));
+    }
+    if prof_args.jit_trace.is_some() && !rest.is_empty() {
+        return Err(CliError::Usage("blaze prof: specify only one JIT trace"));
+    }
+    if matches!(action, "ls" | "list") && !rest.is_empty() {
+        return Err(CliError::Usage("blaze prof ls takes no arguments"));
+    }
+    if matches!(action, "show" | "advise") && rest.len() > 1 {
+        return Err(CliError::Usage("blaze prof: specify at most one snapshot"));
+    }
+    if prof_args.pid.is_some() && (matches!(action, "ls" | "list" | "show") || (action == "advise" && !rest.is_empty())) {
+        return Err(CliError::Usage("blaze prof: --pid requires a live process action without a saved snapshot"));
+    }
+    if (prof_args.reset || prof_args.no_save) && action != "snapshot" {
+        return Err(CliError::Usage("blaze prof: --reset and --no-save require snapshot"));
+    }
+    if (prof_args.level.is_some() || sampler.is_some()) && !matches!(action, "on" | "off") {
+        return Err(CliError::Usage("blaze prof: --level, --sampler and --no-sampler require on or off"));
+    }
+    if (prof_args.json || prof_args.cbor) && !jit && !matches!(action, "snapshot" | "show") {
+        return Err(CliError::Usage("blaze prof: --json and --cbor require snapshot or show, or use --jit --json"));
+    }
+    let home = HomeRoot::from_env(env)?
+        .ok_or_else(|| prof_err("blaze prof: BLAZE_HOME and HOME are unset"))?;
     run(cx, clock, fs, home, out, err, prof_args, frame)
 }
 

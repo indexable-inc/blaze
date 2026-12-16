@@ -128,6 +128,16 @@ fn telemetry_level(_args: &Args) -> bstd::telemetry::Level {
     bstd::telemetry::Level::Totals
 }
 
+/// Only the root command declares a version. Handle a standalone request after
+/// normalization so option values and passthrough arguments stay with the parser.
+pub fn print_version_if_requested(cx: &Cx, argv: &[&str], out: &Out) -> Result<bool, OutError> {
+    if matches!(argv, ["blaze", _, "--version" | "-V"]) {
+        out.line(cx, format_args!("blaze {}", crate::BLAZE_VERSION.trim()))?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn requests_help(args: &Args, alloc: blaze_own::Alloc<'_>) -> bool {
     // Only the parser knows whether "--help" is an option value, a flag,
     // or part of a passthrough. Completion receives an opaque command line.
@@ -159,6 +169,9 @@ fn run<E: fmt::Debug + fmt::Display>(
     };
     let name = tool.subcommand();
     let argv = normalize_tool_argv(name, &[name], raw.as_slice(), erased.handle());
+    if print_version_if_requested(cx, argv.as_slice(), &io.need_out()?)? {
+        return Ok(Status::OK);
+    }
     let args = Args::from_list(ArgList::from_slices_in(argv.as_slice(), heap.shared()));
     if requests_help(&args, erased.handle()) {
         return print_help::<E>(cx, Some(name), &io.need_out()?).map_err(Error::from);

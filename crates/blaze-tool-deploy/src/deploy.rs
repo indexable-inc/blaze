@@ -1869,6 +1869,13 @@ fn read_project_snapshot<'a>(
                         continue;
                     }
                     if is_root {
+                        // A directory in a manifest slot must not turn the project
+                        // into a manifest-free deployment with a different app name.
+                        if should_include_path(name) {
+                            return Err(DeployError::WalkLimit {
+                                why: std::format!("{name} must be a regular file, found a directory"),
+                            });
+                        }
                         if matches!(name, "src" | "crates") {
                             enter.enter(i);
                         }

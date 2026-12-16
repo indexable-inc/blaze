@@ -12,7 +12,6 @@ mod driver;
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal as _, Write as _};
-use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -23,7 +22,7 @@ use bfind::format::{
     ColorSupport, IndexFreshness, OutputFormat, RenderMeta, render_output, render_spill_file,
     spill_filename,
 };
-use bfind::gpu_search::{emit_all_msl_text, format_gpu_info};
+use bfind::gpu_search::format_gpu_info;
 use bfind::index::{IndexError, IndexView, hash_root_path, index_filename_for_hash};
 use bfind::rank::{
     CorpusStats, RankConfig, RankSignals, fuse_branches_rrf, rank_and_diversify,
@@ -46,19 +45,37 @@ use driver::{
 /// path+content, and rarest-clause hits are prioritized ahead of single common terms).
 const DEFAULT_MAX_CONTENT_CANDIDATES: usize = 450;
 
+fn stdout_status(result: io::Result<()>) -> ExitCode {
+    match result.and_then(|()| io::stdout().flush()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "bfind: stdout write failed: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let alloc = process_alloc();
-    let owned_args: Vec<String> = env::args().skip(1).collect();
+    let mut owned_args = Vec::new();
+    for arg in env::args_os().skip(1) {
+        match arg.into_string() {
+            Ok(text) => owned_args.push(text),
+            Err(_) => {
+                let _ = writeln!(io::stderr(), "bfind: expected UTF-8 arguments");
+                return ExitCode::from(2);
+            }
+        }
+    }
     let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
 
     let cli = match parse_args(&arg_refs, alloc) {
         Ok(CliOutcome::Help(text)) => {
-            let _ = io::stdout().write_all(text.as_bytes());
-            return ExitCode::SUCCESS;
+            return stdout_status(io::stdout().write_all(text.as_bytes()));
         }
         Ok(CliOutcome::Version(ver)) => {
-            let _ = writeln!(io::stdout(), "{ver}");
-            return ExitCode::SUCCESS;
+            return stdout_status(writeln!(io::stdout(), "{ver}"));
         }
         Ok(CliOutcome::Vote(vote)) => {
             return run_vote_command(&vote, alloc);
@@ -74,15 +91,18 @@ fn main() -> ExitCode {
     };
 
     if cli.emit_msl {
-        let msl = emit_all_msl_text(alloc);
-        let _ = io::stdout().write_all(msl.as_bytes());
-        return ExitCode::SUCCESS;
+        return match bfind_gpu::emit_all_msl_in(alloc) {
+            Ok(msl) => stdout_status(io::stdout().write_all(msl.as_bytes())),
+            Err(e) => {
+                let _ = writeln!(io::stderr(), "bfind: MSL emission failed: {e}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     if cli.gpu_info {
         let info = format_gpu_info(alloc);
-        let _ = io::stdout().write_all(info.as_bytes());
-        return ExitCode::SUCCESS;
+        return stdout_status(io::stdout().write_all(info.as_bytes()));
     }
 
     let t0 = Instant::now();
@@ -114,8 +134,7 @@ fn main() -> ExitCode {
     if cli.explain && cli.root.is_none() {
         if let Some(ref cq) = compiled_opt {
             let text = cq.format_explain(alloc);
-            let _ = io::stdout().write_all(text.as_bytes());
-            return ExitCode::SUCCESS;
+            return stdout_status(io::stdout().write_all(text.as_bytes()));
         }
     }
 
@@ -136,7 +155,7 @@ fn main() -> ExitCode {
     }
 
     let canonical_root = fs::canonicalize(&root_path).unwrap_or_else(|_| root_path.clone());
-    let root_hash = hash_root_path(canonical_root.as_os_str().as_bytes());
+    let root_hash = hash_root_path(canonical_root.as_os_str().as_encoded_bytes());
     let index_path = resolve_index_path(&cli, &root_hash, alloc);
 
     if cli.index_only {
@@ -557,42 +576,6 @@ fn main() -> ExitCode {
 
     let root_display = root_path.display().to_string();
     let query_label = compiled.display_query.as_str();
-    let shown = outcome.top_dirs.len() + outcome.top_results.len();
-    let total = outcome.all_ranked.len();
-    let is_truncated = total > shown;
-
-    let mut spill_path_str: Option<String> = None;
-    let should_spill = (!cli.no_spill && is_truncated) || cli.spill_path_override.is_some();
-    if should_spill && total > 0 {
-        let spill_target = match cli.spill_path_override {
-            Some(ref custom) => PathBuf::from(custom.as_str()),
-            None => {
-                let fname = spill_filename(query_label, &root_display, alloc);
-                env::temp_dir().join(fname.as_str())
-            }
-        };
-        let spill_meta = RenderMeta {
-            query: query_label,
-            root_display: &root_display,
-            elapsed_ms,
-            color: ColorSupport::None,
-            spill_path: None,
-            highlight_terms: &[],
-            case_sensitive: query.case_sensitive,
-            index_freshness,
-            show_explain: false,
-        };
-        let spill_body = render_spill_file(&outcome, &stats, spill_meta, alloc);
-        if let Err(e) = write_spill_atomic(&spill_target, spill_body.as_bytes()) {
-            let _ = writeln!(
-                io::stderr(),
-                "bfind: warning: failed to write spill file {}: {e}",
-                spill_target.display()
-            );
-        } else {
-            spill_path_str = Some(spill_target.display().to_string());
-        }
-    }
 
     let color = resolve_color_support(cli.color);
 
@@ -631,27 +614,65 @@ fn main() -> ExitCode {
         root_display: &root_display,
         elapsed_ms,
         color,
-        spill_path: spill_path_str.as_deref(),
+        spill_path: None,
         highlight_terms: highlight_terms.as_slice(),
         case_sensitive: query.case_sensitive,
         index_freshness,
         show_explain: cli.explain,
     };
 
+    write_search_output(&cli, &compiled, &outcome, &stats, meta, alloc)
+}
+
+fn write_search_output(
+    cli: &CliArgs<'_>,
+    compiled: &CompiledQuery<'static>,
+    outcome: &bfind::rank::SearchOutcome<'_>,
+    stats: &CorpusStats,
+    meta: RenderMeta<'_>,
+    alloc: blaze_own::SharedAlloc<'static>,
+) -> ExitCode {
+    let shown = outcome.top_dirs.len() + outcome.top_results.len();
+    let total = outcome.all_ranked.len();
+    let is_truncated = total > shown;
+
+    let mut spill_path_str: Option<String> = None;
+    let should_spill = (!cli.no_spill && is_truncated) || cli.spill_path_override.is_some();
+    if should_spill {
+        let spill_target = match cli.spill_path_override {
+            Some(ref custom) => PathBuf::from(custom.as_str()),
+            None => {
+                let fname = spill_filename(meta.query, meta.root_display, alloc);
+                env::temp_dir().join(fname.as_str())
+            }
+        };
+        let spill_meta = RenderMeta {
+            color: ColorSupport::None,
+            highlight_terms: &[],
+            show_explain: false,
+            ..meta
+        };
+        let spill_body = render_spill_file(outcome, stats, spill_meta, alloc);
+        if let Err(e) = driver::write_index_atomic(&spill_target, spill_body.as_bytes()) {
+            if cli.spill_path_override.is_some() {
+                let _ = writeln!(io::stderr(), "bfind: failed to write spill file: {e}");
+                return ExitCode::FAILURE;
+            }
+            let _ = writeln!(io::stderr(), "bfind: warning: failed to write spill file: {e}");
+        } else {
+            spill_path_str = Some(spill_target.display().to_string());
+        }
+    }
+    let meta = RenderMeta { spill_path: spill_path_str.as_deref(), ..meta };
     let mut out = io::stdout().lock();
     if cli.explain && cli.format == OutputFormat::Pretty {
         let plan = compiled.format_explain(alloc);
-        let _ = out.write_all(plan.as_bytes());
-        let _ = out.write_all(b"\n");
-    }
-    let rendered = render_output(&outcome, &stats, cli.format, meta, alloc);
-    if let Err(e) = out.write_all(rendered.as_bytes()) {
-        if e.kind() != io::ErrorKind::BrokenPipe {
-            let _ = writeln!(io::stderr(), "bfind: stdout write failed: {e}");
-            return ExitCode::FAILURE;
+        if let Err(e) = writeln!(out, "{}", plan.as_str()) {
+            return stdout_status(Err(e));
         }
     }
-    ExitCode::SUCCESS
+    let rendered = render_output(outcome, stats, cli.format, meta, alloc);
+    stdout_status(out.write_all(rendered.as_bytes()))
 }
 
 struct BgLockGuard {
@@ -760,7 +781,7 @@ fn run_index_only(
     let size_mib = stats.index_bytes as f64 / (1024.0 * 1024.0);
     let read_mib = stats.bytes_read as f64 / (1024.0 * 1024.0);
     let mut out = io::stdout().lock();
-    let _ = writeln!(
+    let summary = writeln!(
         out,
         "bfind index {action}: {}\n  root:      {}\n  dirs:      {}\n  files:     {} ({} content-indexed, {} always-scan)\n  trigrams:  {}\n  size:      {:.2} MiB ({} bytes)\n  delta:     {} unchanged, {} reindexed, {} removed ({} read, {:.2} MiB)\n  elapsed:   {} ms",
         index_path.display(),
@@ -779,10 +800,10 @@ fn run_index_only(
         read_mib,
         elapsed_ms,
     );
-    if let Some(lim) = stats.hit_limit {
-        let _ = writeln!(out, "  warning:   walk stopped at bound ({lim})");
-    }
-    ExitCode::SUCCESS
+    stdout_status(summary.and_then(|()| match stats.hit_limit {
+        Some(lim) => writeln!(out, "  warning:   walk stopped at bound ({lim})"),
+        None => Ok(()),
+    }))
 }
 
 fn resolve_index_path(
@@ -812,15 +833,6 @@ fn expand_tilde(raw: &str) -> PathBuf {
         }
     }
     PathBuf::from(raw)
-}
-
-fn write_spill_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    fs::write(path, bytes)
 }
 
 fn resolve_signals_path(custom: Option<&str>) -> PathBuf {
@@ -883,8 +895,7 @@ fn run_vote_command(vote: &VoteArgs<'_>, alloc: blaze_own::SharedAlloc<'static>)
         vote.format,
         alloc,
     );
-    let _ = io::stdout().write_all(ack.as_bytes());
-    ExitCode::SUCCESS
+    stdout_status(io::stdout().write_all(ack.as_bytes()))
 }
 
 fn run_signal_command(sig: &SignalArgs<'_>, alloc: blaze_own::SharedAlloc<'static>) -> ExitCode {
@@ -928,8 +939,7 @@ fn run_signal_command(sig: &SignalArgs<'_>, alloc: blaze_own::SharedAlloc<'stati
         sig.format,
         alloc,
     );
-    let _ = io::stdout().write_all(ack.as_bytes());
-    ExitCode::SUCCESS
+    stdout_status(io::stdout().write_all(ack.as_bytes()))
 }
 
 fn run_multi_branch_search(
@@ -1104,20 +1114,7 @@ fn run_multi_branch_search(
         show_explain: cli.explain,
     };
 
-    let mut out = io::stdout().lock();
-    if cli.explain && cli.format == OutputFormat::Pretty {
-        let plan = compiled.format_explain(alloc);
-        let _ = out.write_all(plan.as_bytes());
-        let _ = out.write_all(b"\n");
-    }
-    let rendered = render_output(&outcome, &total_stats, cli.format, meta, alloc);
-    if let Err(e) = out.write_all(rendered.as_bytes()) {
-        if e.kind() != io::ErrorKind::BrokenPipe {
-            let _ = writeln!(io::stderr(), "bfind: stdout write failed: {e}");
-            return ExitCode::FAILURE;
-        }
-    }
-    ExitCode::SUCCESS
+    write_search_output(cli, compiled, &outcome, &total_stats, meta, alloc)
 }
 
 /// Resolves terminal color capability (`TrueColor` vs `Ansi16` vs `None`) from CLI mode + env.

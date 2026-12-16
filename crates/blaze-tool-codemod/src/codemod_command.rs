@@ -439,9 +439,12 @@ fn read_source(
     let expected = usize::try_from(meta.len)
         .map_err(|_| CliError::Usage("`blaze codemod`: source length exceeds address space"))?;
     // One extra byte detects growth without allocating for an unbounded file.
-    if dir.read_range_confined(cx, rel, 0, expected.saturating_add(1), buf)? != expected {
+    if dir.read_range_confined(cx, rel, 0, expected.saturating_add(1), buf)? != expected
+        || buf.len() != expected
+        || dir.stat(cx, rel)? != Some(meta)
+    {
         return Err(CliError::UsageText(crate::format_usage_text(&format_args!(
-            "`blaze codemod`: size changed while reading `{}`", rel.as_str()
+            "`blaze codemod`: source changed while reading `{}`", rel.as_str()
         ))));
     }
     Ok(())

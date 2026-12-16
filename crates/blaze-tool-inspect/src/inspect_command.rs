@@ -54,7 +54,10 @@ fn split_target<'a>(raw: &'a str, lines_flag: Option<LineRange>) -> Result<(&'a 
         let path = &raw[..colon];
         let spec = &raw[colon + 1..];
         if let Some(range) = LineRange::parse(spec) {
-            return Ok((path, InspectTarget::Lines(lines_flag.unwrap_or(range))));
+            if lines_flag.is_some_and(|lines| lines != range) {
+                return Err(CliError::Usage("blaze inspect: path slice conflicts with --lines"));
+            }
+            return Ok((path, InspectTarget::Lines(range)));
         }
         return Err(CliError::Usage(
             "`blaze inspect`: invalid `:line` slice (expected `:42`, `:10-80`, or `:10..=80`)",

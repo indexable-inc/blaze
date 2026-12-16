@@ -42,6 +42,9 @@ fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
         raw
     };
     let norm = normalize_tool_argv("repl", &["repl", "eval"], raw.as_slice(), erased.handle());
+    if blaze_tool_rt::entry::print_version_if_requested(cx, norm.as_slice(), &out)? {
+        return Ok(Status::OK);
+    }
     let arg_list = ArgList::from_slices_in(norm.as_slice(), heap.shared());
     let norm_args = Args::from_list(arg_list);
 

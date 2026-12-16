@@ -13,7 +13,7 @@ use blaze_text::{DebugForm, Put, Show, Writes};
 use bstd::{
     cx::Cx,
     env::Env,
-    fs::{Dir, EntryKind, FileMode, Fs, FsKind, ReadWrite, Unsynced},
+    fs::{Content, Dir, Durable, EntryKind, FileMode, Fs, FsKind, ReadWrite, Unsynced},
     json::{Event, Reader},
     mem::{Bytes, Frame},
     path::Path,
@@ -291,21 +291,27 @@ pub fn save_auth_json(
     let nonce = rng.next_u64();
     let tmp_name = bstd::mem::format_in!(frame, ".auth.{nonce:016x}.tmp");
     let tmp_path = Path::new(tmp_name.as_str()).map_err(|_| AuthError::Write)?;
-    let file = home.create(cx, &tmp_path).map_err(|_| AuthError::Write)?;
-    let written = (|| {
+    // Reserve the name before changing permissions. Dir::create truncates an existing
+    // entry, which may belong to another writer even in a private home.
+    if !home.publish_if_absent(cx, &tmp_path, Content::bytes(&[]), Durable::No)
+        .map_err(|_| AuthError::Write)?
+    {
+        return Err(AuthError::Write);
+    }
+    let result = (|| {
         if AuthModePolicy::for_host() == AuthModePolicy::Posix0600 {
             home.set_mode_synced(cx, &tmp_path, MODE_0600)?;
         }
-        file.write_at_synced(cx, 0, json.as_str().as_bytes())
-    })();
-    let result = if written.is_ok() {
-        file.close_synced(cx).map(|_| ()).and_then(|()| home.rename_replacing_synced(cx, &tmp_path, &path))
-    } else {
-        if let Err(cleanup) = file.close_unsynced(Unsynced::No) {
-            bstd::error::ignored(cleanup, Ignore::CleanupAfterFailure);
+        let file = home.open(cx, &tmp_path)?;
+        if let Err(error) = file.write_at_synced(cx, 0, json.as_str().as_bytes()) {
+            if let Err(cleanup) = file.close_unsynced(Unsynced::No) {
+                bstd::error::ignored(cleanup, Ignore::CleanupAfterFailure);
+            }
+            return Err(error);
         }
-        written.map(|_| ())
-    };
+        file.close_synced(cx)?;
+        home.rename_replacing_synced(cx, &tmp_path, &path)
+    })();
     if result.is_err() {
         if let Err(cleanup) = home.remove_unsynced(cx, &tmp_path, Unsynced::No) {
             bstd::error::ignored(cleanup, Ignore::CleanupAfterFailure);

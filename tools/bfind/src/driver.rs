@@ -17,6 +17,10 @@ use core::fmt::Write as _;
 use std::collections::VecDeque;
 use std::ffi::CString;
 use std::fs;
+use std::io::{Read as _, Write as _};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt as _;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -753,7 +757,7 @@ fn pread_exact_into(fd: Fd, target: &mut [u8]) -> Option<usize> {
 
 fn read_small_file_at(dir_fd: Fd, name: &core::ffi::CStr, cap: usize) -> Option<Vec<u8>> {
     let sys_path = SysPath::new(name);
-    let flags = OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NO_FOLLOW;
+    let flags = OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NO_FOLLOW | OpenFlags::NONBLOCK;
     let fd = openat(dir_fd, sys_path, flags, 0).ok()?;
     let mut out = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
@@ -994,18 +998,11 @@ fn open_dir_fd(parent: Fd, path: &CString) -> Result<OwnedFd, blaze_sys::Errno> 
 
 fn open_dir_fd_bytes(parent: Fd, rel: &str) -> Result<OwnedFd, blaze_sys::Errno> {
     let mut stack_buf = [0u8; 4096];
-    let sys_path = SysPath::in_buffer(rel.as_bytes(), &mut stack_buf)?;
-    openat(
-        parent,
-        sys_path,
-        OpenFlags::READ | OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NO_FOLLOW,
-        0,
-    )
+    open_beneath_no_symlinks(parent, rel, &mut stack_buf, OpenFlags::DIRECTORY)
 }
 
 fn path_to_cstring(p: &Path) -> Result<CString, String> {
-    use std::os::unix::ffi::OsStrExt as _;
-    CString::new(p.as_os_str().as_bytes())
+    CString::new(p.as_os_str().as_encoded_bytes())
         .map_err(|_| format!("path contains NUL byte: {}", p.display()))
 }
 
@@ -1206,7 +1203,7 @@ pub fn write_index_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
-                .map_err(|e| format!("{}: failed to create index directory: {e}", parent.display()))?;
+                .map_err(|e| format!("{}: failed to create output directory: {e}", parent.display()))?;
         }
     }
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -1215,13 +1212,36 @@ pub fn write_index_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     tmp_os.push(format!(".tmp.{pid}.{seq}"));
     let tmp_path = PathBuf::from(tmp_os);
 
-    if let Err(e) = fs::write(&tmp_path, bytes) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("{}: failed to write index temp file: {e}", tmp_path.display()));
-    }
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("{}: failed to atomically rename index file: {e}", path.display()));
+    // Indexes, signal ledgers and spill files may contain private paths and source text.
+    // Only clean up after exclusive creation succeeds, even in a shared temp directory.
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(&tmp_path)
+        .map_err(|e| format!("{}: failed to create temp file: {e}", tmp_path.display()))?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let published = written.and_then(|()| {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if !meta.is_file() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to replace a non-regular destination",
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        fs::rename(&tmp_path, path)
+    });
+    if let Err(e) = published {
+        let mut message = format!("{}: failed to publish {}: {e}", path.display(), tmp_path.display());
+        if let Err(cleanup) = fs::remove_file(&tmp_path) {
+            message.push_str(&format!("; failed to remove temp file: {cleanup}"));
+        }
+        return Err(message);
     }
     Ok(())
 }
@@ -1322,7 +1342,10 @@ pub fn try_acquire_refresh_lock(
 /// (when running under `blaze jit-exec`, which spawns the target as its direct child), or the
 /// spawning foreground `handoff_pid`.
 pub fn release_refresh_lock_if_owned(lock_path: &Path, my_pid: u32, handoff_pid: Option<u32>) {
+    #[cfg(unix)]
     let parent_pid = std::os::unix::process::parent_id();
+    #[cfg(not(unix))]
+    let parent_pid = 0;
     if let Ok(bytes) = fs::read(lock_path) {
         if let Some(p) = parse_refresh_lock_payload(&bytes) {
             if p.pid == my_pid || (parent_pid > 1 && p.pid == parent_pid) || handoff_pid == Some(p.pid) {
@@ -1382,6 +1405,7 @@ pub fn spawn_detached_refresh(
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::null());
     // Detach into its own process group so foreground signals / pipes never stall or kill it.
+    #[cfg(unix)]
     cmd.process_group(0);
 
     match cmd.spawn() {
@@ -2842,15 +2866,33 @@ pub fn search_with_index(
                 }
             }
             if !clause_term_bytes.is_empty() {
-                let doc_paths: Vec<&[u8]> = to_scan
-                    .iter()
-                    .filter_map(|&fid| view.file_rel_path_and_depth(fid).map(|(p, _)| p.as_bytes()))
-                    .collect();
-                if doc_paths.len() == to_scan.len() {
-                    let clauses_slice: [&[&[u8]]; 1] = [clause_term_bytes.as_slice()];
-                    // Dispatch `bfind_gpu::trigram_bloom_filter` to verify GPU kernel path cleanly.
-                    let _ = screen_trigram_bloom_via_gpu(&doc_paths, &clauses_slice, alloc);
+                let mut doc_paths = Vec::with_capacity(to_scan.len());
+                for &fid in &to_scan {
+                    let (path, _) = view.file_rel_path_and_depth(fid)
+                        .ok_or_else(|| format!("--gpu-filter: invalid index path for file ID {fid}"))?;
+                    doc_paths.push(path.as_bytes());
                 }
+                let clauses_slice: [&[&[u8]]; 1] = [clause_term_bytes.as_slice()];
+                let masks = screen_trigram_bloom_via_gpu(&doc_paths, &clauses_slice, alloc)
+                    .map_err(|e| format!("--gpu-filter: trigram Bloom dispatch failed: {e}"))?;
+                if masks.len() != to_scan.len() {
+                    return Err(format!(
+                        "--gpu-filter: received {} masks for {} candidates",
+                        masks.len(),
+                        to_scan.len(),
+                    ));
+                }
+                // Bit zero is the single path clause. Schedule likely matches first,
+                // retaining every negative because its contents can still match.
+                let mut prioritized = Vec::with_capacity(to_scan.len());
+                for expected in [1, 0] {
+                    for (&fid, &mask) in to_scan.iter().zip(masks.as_slice().iter()) {
+                        if mask & 1 == expected {
+                            prioritized.push(fid);
+                        }
+                    }
+                }
+                to_scan = prioritized;
             }
         }
 
@@ -2867,7 +2909,8 @@ pub fn search_with_index(
             // Build sorted path_hit lookup slice for fast O(log P) path_match retrieval per fid.
             let path_hits_ref = &path_hits;
 
-            if to_scan.len() >= 8 && num_threads > 1 {
+            let parallel = to_scan.len() >= 8 && num_threads > 1;
+            if parallel {
                 // Dynamic work-stealing across all cores (batch of 2) so slow/large APFS files
                 // never stall a single static worker slice!
                 const BATCH: usize = 2;
@@ -2920,8 +2963,6 @@ pub fn search_with_index(
                     stats.total_bytes_read += br;
                     rich_hits.extend(hits);
                 }
-                // Restore strict ascending `file_id` order for the 2-way sorted merge below!
-                rich_hits.sort_unstable_by_key(|&(fid, _)| fid);
             } else {
                 let mut read_buf = vec![0u8; INITIAL_READ_BUF];
                 let mut pbuf = [0u8; 4096];
@@ -2946,6 +2987,10 @@ pub fn search_with_index(
                 stats.total_bytes_read += local_stats.total_bytes_read;
             }
 
+            // Parallel workers and GPU scheduling can both disturb the merge order.
+            if parallel || cfg.gpu_filter {
+                rich_hits.sort_unstable_by_key(|&(fid, _)| fid);
+            }
             let _ = close(root_owned);
         }
         timings.candidate_read_us = elapsed_us(t_read);
@@ -3160,65 +3205,35 @@ fn open_file_beneath_no_symlinks(
     rel_or_leaf: &str,
     pbuf: &mut [u8; 4096],
 ) -> Option<OwnedFd> {
-    if rel_or_leaf.is_empty() || rel_or_leaf.starts_with('/') {
-        return None;
-    }
-    let leaf_flags = OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NO_FOLLOW;
-    if !rel_or_leaf.contains('/') {
-        if rel_or_leaf == "." || rel_or_leaf == ".." {
-            return None;
-        }
-        let sys_path = SysPath::in_buffer(rel_or_leaf.as_bytes(), pbuf).ok()?;
-        return openat(dir_fd, sys_path, leaf_flags, 0).ok();
-    }
+    // A cached file may have become a FIFO since indexing.
+    open_beneath_no_symlinks(dir_fd, rel_or_leaf, pbuf, OpenFlags::NONBLOCK).ok()
+}
 
-    let dir_flags =
-        OpenFlags::READ | OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NO_FOLLOW;
+/// Queued directory paths and cached file paths can both become stale during a walk.
+fn open_beneath_no_symlinks(
+    dir_fd: Fd,
+    rel_or_leaf: &str,
+    pbuf: &mut [u8; 4096],
+    leaf_mode: OpenFlags,
+) -> Result<OwnedFd, Errno> {
+    let flags = OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NO_FOLLOW;
     let mut cur_owned: Option<OwnedFd> = None;
     let mut iter = rel_or_leaf.split('/').peekable();
     while let Some(comp) = iter.next() {
-        if comp.is_empty() || comp == "." || comp == ".." {
-            if let Some(fd) = cur_owned {
-                let _ = close(fd);
-            }
-            return None;
-        }
         let parent_fd = cur_owned.as_ref().map(|f| f.fd()).unwrap_or(dir_fd);
-        let sys_comp = match SysPath::in_buffer(comp.as_bytes(), pbuf) {
-            Ok(p) => p,
-            Err(_) => {
-                if let Some(fd) = cur_owned {
-                    let _ = close(fd);
-                }
-                return None;
-            }
+        let mode = if iter.peek().is_none() { leaf_mode } else { OpenFlags::DIRECTORY };
+        let next = if comp.is_empty() || comp == "." || comp == ".." {
+            Err(Errno::Inval)
+        } else {
+            SysPath::in_buffer(comp.as_bytes(), pbuf)
+                .and_then(|path| openat(parent_fd, path, flags | mode, 0))
         };
-        let is_last = iter.peek().is_none();
-        if is_last {
-            let res = openat(parent_fd, sys_comp, leaf_flags, 0).ok();
-            if let Some(fd) = cur_owned {
-                let _ = close(fd);
-            }
-            return res;
+        if let Some(prev) = cur_owned.take() {
+            let _ = close(prev);
         }
-        match openat(parent_fd, sys_comp, dir_flags, 0) {
-            Ok(next_dir) => {
-                if let Some(prev) = cur_owned.replace(next_dir) {
-                    let _ = close(prev);
-                }
-            }
-            Err(_) => {
-                if let Some(fd) = cur_owned {
-                    let _ = close(fd);
-                }
-                return None;
-            }
-        }
+        cur_owned = Some(next?);
     }
-    if let Some(fd) = cur_owned {
-        let _ = close(fd);
-    }
-    None
+    cur_owned.ok_or(Errno::Inval)
 }
 
 #[inline]
@@ -4038,10 +4053,22 @@ pub fn load_signal_ledger(
     path: &Path,
     alloc: SharedAlloc<'static>,
 ) -> Result<Option<SignalLedger<SharedAlloc<'static>>>, String> {
-    if !path.exists() {
-        return Ok(None);
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags((OpenFlags::NO_FOLLOW | OpenFlags::NONBLOCK).bits().cast_signed());
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: failed to open BSG1 signal ledger: {e}", path.display())),
+    };
+    let meta = file.metadata()
+        .map_err(|e| format!("{}: failed to stat BSG1 signal ledger: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{}: BSG1 signal ledger is not a regular file", path.display()));
     }
-    let bytes = fs::read(path)
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
         .map_err(|e| format!("{}: failed to read BSG1 signal ledger: {e}", path.display()))?;
     let ledger = SignalLedger::decode_bsg1(&bytes, alloc)
         .map_err(|e| format!("{}: corrupt BSG1 signal ledger: {e}", path.display()))?;
@@ -4085,7 +4112,8 @@ where
     let lock_fd = openat(
         CWD,
         sys_lock,
-        OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::CLOSE_ON_EXEC,
+        OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::CLOSE_ON_EXEC
+            | OpenFlags::NO_FOLLOW | OpenFlags::NONBLOCK,
         0o600,
     )
     .map_err(|e| format!("{}: failed to open signal ledger lock: {e}", lock_path.display()))?;
@@ -4463,7 +4491,6 @@ pub fn extract_git_cochange_groups(canonical_root: &Path, root_prefix: &str) -> 
 mod driver_tests {
     use super::*;
     use bfind::signals::ActorKind;
-    use std::os::unix::fs::symlink;
 
     fn unique_tmp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -4506,8 +4533,10 @@ mod driver_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn open_beneath_rejects_intermediate_symlinks() {
+        use std::os::unix::fs::symlink;
         let root = unique_tmp("symlink-root");
         let outside = unique_tmp("symlink-outside");
         fs::write(outside.join("secret.txt"), b"outside secret").unwrap();

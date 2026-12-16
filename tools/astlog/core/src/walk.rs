@@ -20,10 +20,61 @@
 
 use std::alloc::Global;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use crate::error::SourceError;
+
+pub(crate) fn open_regular(path: &Path, write: bool) -> io::Result<(fs::File, fs::Metadata)> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(write);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK | O_NOFOLLOW, from blaze-sys's OpenFlags in posix/io/fd.rs
+        // and linux/fs.rs. Linux's O_NOFOLLOW differs between supported ABIs.
+        let flags = if cfg!(target_os = "macos") {
+            0x0004 | 0x0100
+        } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            0o4000 | 0o400000
+        } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            0o4000 | 0o100000
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "no verified nonblocking open flags",
+            ));
+        };
+        options.custom_flags(flags);
+    }
+    // Avoid opening known devices. Only the descriptor check below establishes
+    // what we actually opened if the directory entry changed in the meantime.
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(io::Error::other("expected a regular file"));
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("expected a regular file"));
+    }
+    Ok((file, metadata))
+}
+
+pub(crate) fn read_regular(path: &Path) -> io::Result<(Vec<u8>, fs::Metadata)> {
+    let (file, metadata) = open_regular(path, false)?;
+    // Tree-sitter offsets are 32-bit. Probe one extra byte to detect growth
+    // without accepting an input silently truncated at the limit.
+    let limit = u64::from(u32::MAX);
+    if metadata.len() > limit {
+        return Err(io::Error::other("input exceeds the 32-bit byte limit"));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if u32::try_from(bytes.len()).is_err() {
+        return Err(io::Error::other("input exceeds the 32-bit byte limit"));
+    }
+    Ok((bytes, metadata))
+}
 
 /// Push every file below `root` that the walk keeps onto `out`, each as `root` joined with its
 /// path below it, sorted within each directory.
@@ -138,11 +189,16 @@ impl Layer {
     /// `dir`'s `.gitignore`, if it has one.
     fn read(dir: &Path) -> Result<Option<Self>, SourceError> {
         let path = dir.join(".gitignore");
-        let text = match fs::read(&path) {
-            Ok(text) => text,
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_symlink() => return Ok(None),
+            Ok(meta) if !meta.is_file() => {
+                return Err(walk_error(&path, io::Error::other("expected a regular .gitignore file")));
+            }
+            Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(source) => return Err(SourceError::Walk { path, source }),
-        };
+        }
+        let (text, _) = read_regular(&path).map_err(|source| walk_error(&path, source))?;
         let patterns = text.split(|&c| c == b'\n').filter_map(Pattern::parse).collect();
         Ok(Some(Self { base: dir.to_path_buf(), patterns }))
     }

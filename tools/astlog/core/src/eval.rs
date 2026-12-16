@@ -38,6 +38,8 @@ impl<'a> TreeFacts<'a> {
     /// compiled query does not know, or a match that leaves a capture out.
     pub(crate) fn new(program: &Program, corpus: &'a Corpus) -> Result<Self, Error> {
         let mut matches = HashMap::new_in(Global);
+        // The engine's own row limit only takes effect after materialization.
+        let mut remaining = astlog_engine::MAX_ROWS;
         let rule_atoms = program.rules.iter().flat_map(|rule| &rule.body);
         let rewrite_atoms = program.rewrites.iter().flat_map(|rewrite| &rewrite.body);
         for atom in rule_atoms.chain(rewrite_atoms) {
@@ -50,7 +52,9 @@ impl<'a> TreeFacts<'a> {
             };
             let key = MatchKey { lang: m.lang, query: m.query.clone() };
             if let blaze_hash::hash_map::Entry::Vacant(entry) = matches.entry(key) {
-                entry.insert(materialize(corpus, m, source.line)?);
+                let rows = materialize(corpus, m, source.line, remaining)?;
+                remaining -= rows.len();
+                entry.insert(rows);
             }
         }
         Ok(Self { corpus, matches })
@@ -183,7 +187,12 @@ impl Facts for TreeFacts<'_> {
 
 /// Run one `match` query over every file of its language: one row per match, one column per
 /// capture in [`MatchAtom::captures`] order.
-fn materialize(corpus: &Corpus, m: &MatchAtom, line: usize) -> Result<Vec<Row<NodeRef>>, Error> {
+fn materialize(
+    corpus: &Corpus,
+    m: &MatchAtom,
+    line: usize,
+    remaining: usize,
+) -> Result<Vec<Row<NodeRef>>, Error> {
     if has_predicate(&m.query) {
         return Err(SourceError::PredicateUnsupported { line }).map_err(Into::into);
     }
@@ -199,6 +208,9 @@ fn materialize(corpus: &Corpus, m: &MatchAtom, line: usize) -> Result<Vec<Row<No
         let mut cursor = tree_sitter::QueryCursor::new();
         let mut matches = cursor.matches(&query, file.root(), file.text.as_bytes());
         while let Some(found) = matches.next() {
+            if rows.len() >= remaining {
+                return Err(Error::TooManySourceRows { line, cap: astlog_engine::MAX_ROWS });
+            }
             let mut row: Vec<Option<Value>> = vec![None; m.captures.len()];
             for capture in found.captures {
                 let Ok(index) = usize::try_from(capture.index) else {
@@ -241,6 +253,14 @@ fn materialize(corpus: &Corpus, m: &MatchAtom, line: usize) -> Result<Vec<Row<No
                 })
                 .collect::<Result<Row<NodeRef>, Error>>()?;
             rows.push(row);
+        }
+        drop(matches);
+        // Tree-sitter can discard unfinished matches and still return a partial result.
+        if cursor.did_exceed_match_limit() {
+            return Err(Error::Dsl {
+                line,
+                message: format!("tree-sitter match limit exceeded in {}", file.path.display()),
+            });
         }
     }
     Ok(rows)
