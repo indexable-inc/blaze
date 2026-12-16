@@ -148,13 +148,16 @@ fn parts_hash_as_the_whole() {
     assert_eq!(hasher.finish(), digest(b"abcd"));
 }
 
-/// RFC 2202 section 3: test cases 1, 2, 3, 6 and 7 (a key past one block is hashed first).
+/// RFC 2202 section 3 gives all seven full tags, including case 5 before truncation.
 #[test]
 fn hmac_rfc2202_vectors() {
-    let cases: [(&[u8], &[u8], &str); 5] = [
+    let ascending_key: Vec<u8> = (1..=25).collect();
+    let cases: [(&[u8], &[u8], &str); 7] = [
         (&[0x0b; 20], b"Hi There", "b617318655057264e28bc0b6fb378c8ef146be00"),
         (b"Jefe", b"what do ya want for nothing?", "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"),
         (&[0xaa; 20], &[0xdd; 50], "125d7342b9ac11cd91a39af48aa17b4f63f175d3"),
+        (&ascending_key, &[0xcd; 50], "4c9007f4026250c6bc8414f9bf50c86c2d7235da"),
+        (&[0x0c; 20], b"Test With Truncation", "4c1a03424b55e07fe7f27be1d58bb9324a9a5a04"),
         (
             &[0xaa; 80],
             b"Test Using Larger Than Block-Size Key - Hash Key First",

@@ -431,6 +431,22 @@ pub fn prove_param_refinement<'a>(
         };
     }
 
+    // Pred.InRange compares unsigned naturals. Do not truncate a bound
+    // in the concrete theorem while proving the original bound in CIC.
+    let ty = func.params.as_slice()[idx(param_idx)].ty;
+    let valid = match kind {
+        ParamFactKind::NonZero => ty.is_word() || ty == CicTy::Nat,
+        ParamFactKind::InRange { lo, hi } => ty.is_unsigned() && lo <= hi
+            && ty.bit_width().map_or(true, |w| hi <= crate::cic_ir::mask_u64(w)),
+    };
+    if !valid || !func.exact_preconditions() {
+        return ProveVerdict::Refused {
+            reason: format_scratch(alloc, format_args!(
+                "unsupported parameter predicate or preconditions in `{}`", func.name.as_str()
+            )),
+        };
+    }
+
     // 1. Vacuity check.
     if opts.check_vacuity && !(with alloc = alloc { check_vacuity(func, opts.falsify_samples, opts.seed) }) {
         return ProveVerdict::Vacuous {
@@ -2242,6 +2258,36 @@ mod tests {
     }
 
     #[test]
+    fn contracts_and_parameter_facts_require_exact_word_arithmetic() {
+        let a = alloc();
+        let opts = ProveOpts::default_fast();
+        let mut env = KernelEnv::new_in(a);
+        let prelude = Prelude::install(&mut env).unwrap();
+        let mut f = CicFn::new_in("bounded", CicTy::Bool, a);
+        f.add_param("x", CicTy::Uint(8));
+        f.add_param("y", CicTy::Uint(8));
+        let x = f.push_expr(CicExpr::Param(0));
+        let y = f.push_expr(CicExpr::Param(1));
+        let one = f.push_expr(CicExpr::UintLit(1));
+        let inc = f.push_expr(CicExpr::BinOp { op: CicBinOp::Add, lhs: x, rhs: one });
+        let le = f.push_expr(CicExpr::BinOp { op: CicBinOp::Le, lhs: inc, rhs: y });
+        f.set_body(le);
+        f.set_theorem(true);
+        assert!(lower_fn_to_prop_cic(&mut env, &prelude, &f).is_err());
+        let lt = f.push_expr(CicExpr::BinOp { op: CicBinOp::Lt, lhs: x, rhs: y });
+        f.add_requires(lt);
+        assert!(lower_fn_to_prop_cic(&mut env, &prelude, &f).is_ok());
+        let range = ParamFactKind::InRange { lo: 0, hi: 256 };
+        assert!(matches!(prove_param_refinement(&f, 0, range, opts, a),
+            ProveVerdict::Refused { .. }));
+        // A premise cannot borrow an overflow bound from another premise.
+        f.add_requires(le);
+        assert!(lower_fn_to_prop_cic(&mut env, &prelude, &f).is_err());
+        assert!(matches!(prove_param_refinement(&f, 0, ParamFactKind::NonZero, opts, a),
+            ProveVerdict::Refused { .. }));
+    }
+
+    #[test]
     fn ordinary_lowering_refuses_unmodeled_machine_operations() {
         let a = alloc();
         let mut env = KernelEnv::new_in(a);
@@ -2253,6 +2299,10 @@ mod tests {
             CicExpr::UnOp { op: CicUnOp::BitNot, arg: one },
             CicExpr::BinOp { op: CicBinOp::Div, lhs: one, rhs: one },
             CicExpr::BinOp { op: CicBinOp::Rem, lhs: one, rhs: one },
+            CicExpr::BinOp { op: CicBinOp::Shl, lhs: one, rhs: one },
+            CicExpr::BinOp { op: CicBinOp::Shr, lhs: one, rhs: one },
+            CicExpr::BinOp { op: CicBinOp::Sub, lhs: one, rhs: one },
+            CicExpr::BinOp { op: CicBinOp::Lt, lhs: one, rhs: one },
         ] {
             let id = f.push_expr(expr);
             assert!(lower_expr_to_cic(&mut env, &prelude, &f, id, &[], None).is_err());
