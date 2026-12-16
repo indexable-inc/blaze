@@ -1,0 +1,90 @@
+{
+  "crate": "blaze-shell",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3898,
+  "fixed": [
+    {
+      "pr": 3898,
+      "lane": "H40",
+      "severity": "P0",
+      "summary": "Prevent unsafe process environment changes after worker startup",
+      "mechanism": "Moved terminal server initialization ahead of AppKit and published the socket and API variables after binding but before spawning the listener.",
+      "files": [
+        "crates/blaze-shell/src/main.rs",
+        "crates/blaze-shell/src/term_server.rs"
+      ]
+    },
+    {
+      "pr": 3898,
+      "lane": "H40",
+      "severity": "P1",
+      "summary": "Release owned terminal sockets and prevent stale registry writes",
+      "mechanism": "Used weak server references in listener and client threads, restricted socket cleanup to successful binds, serialized registry mutations through atomic rename, and reported changes applied in memory when persistence failed.",
+      "files": [
+        "crates/blaze-shell/src/term_server.rs"
+      ]
+    },
+    {
+      "pr": 3898,
+      "lane": "H40",
+      "severity": "P1",
+      "summary": "Keep PTYs responsive and preserve child status, agent identity, and shared history",
+      "mechanism": "Required nonblocking close-on-exec masters, queued partial writes in order, bounded reads per frame, and cached waitpid results. Tied managed agents to active PTYs, pinned task drafts to their targets across row changes, and reclaimed cleared blocks only after checking branch and fork references.",
+      "files": [
+        "crates/blaze-shell/src/agent_hub.rs",
+        "crates/blaze-shell/src/blocks.rs",
+        "crates/blaze-shell/src/main.rs",
+        "crates/blaze-shell/src/pty.rs"
+      ]
+    },
+    {
+      "pr": 3898,
+      "lane": "H40",
+      "severity": "P1",
+      "summary": "Prevent subprocess pipe stalls and reject incomplete output",
+      "mechanism": "Drained both streams under one deadline for help probes and Rust cells, distinguished bounded prefixes from complete captures, required EOF for successful host capture, parsed cell results only on the final line after success, and discarded partial Git diffs on failure.",
+      "files": [
+        "crates/blaze-shell/src/cli_spec_driver.rs",
+        "crates/blaze-shell/src/host.rs",
+        "crates/blaze-shell/src/lib.rs",
+        "crates/blaze-shell/src/rust_cell.rs",
+        "crates/blaze-shell/src/yazi.rs"
+      ]
+    },
+    {
+      "pr": 3898,
+      "lane": "H40",
+      "severity": "P1",
+      "summary": "Prevent duplicate background work, stale probe publication, and allocation leaks",
+      "mechanism": "Reserved scan and lookup slots under lock, released reservations on spawn failure, serialized provisional CLI cache publication with probe completion, and scoped allocator-owned Git metadata and remote responses.",
+      "files": [
+        "crates/blaze-shell/src/cli_spec_driver.rs",
+        "crates/blaze-shell/src/dust_driver.rs",
+        "crates/blaze-shell/src/git_meta_driver.rs",
+        "crates/blaze-shell/src/remote_driver.rs"
+      ]
+    },
+    {
+      "pr": 3898,
+      "lane": "H40",
+      "severity": "P1",
+      "summary": "Preserve UTF-8 boundaries and round-trip directory history",
+      "mechanism": "Advanced past whole Unicode separators, rejected stale hint offsets that split characters, kept non-ASCII text intact after escape bytes, preserved root paths, and JSON-encoded host and path fields with append error reporting.",
+      "files": [
+        "crates/blaze-shell/src/editor.rs",
+        "crates/blaze-shell/src/layout.rs",
+        "crates/blaze-shell/src/zoxide.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "The desktop shell owns AppKit integration, PTYs, subprocess drivers, and terminal registry persistence."
+  },
+  "conclusions": [
+    "H40 static review covered all 16 shell files in #3898, including regression cases for inherited pipe descriptors, partial PTY writes, concurrent registry updates, and stale completion hints."
+  ]
+}

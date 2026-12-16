@@ -103,7 +103,11 @@ theorem indexAt_same (p : Pointer) (n : Nat) :
 theorem indexBy_same (p : Pointer) (arr : Value) :
     ∀ (i : Value) (q : Pointer), indexBy p arr i = Outcome.ok q →
       q.frame = p.frame ∧ q.slot = p.slot
-  | Value.int _ i, q, h => indexAt_same p i.val.toNat arr q h
+  | Value.int ty i, q, h => by
+    cases ty <;>
+      first
+      | exact undefined_ne_ok h
+      | exact indexAt_same p i.val.toNat arr q h
   | Value.unit, _, h => undefined_ne_ok h
   | Value.bool _, _, h => undefined_ne_ok h
   | Value.adt _ _, _, h => undefined_ne_ok h

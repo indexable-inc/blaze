@@ -8,9 +8,8 @@ import BlazeAarch64.SotaRefinement
 Machine-checked zero-`sorry` proofs over raw emitted 32-bit AArch64 machine words (`BitVec 32`)
 establishing Blaze's serverless bare-metal isolation guarantees:
 
-1. **`aarch64_fuel_terminates`**: Every loop / CFG instrumented with
-   `[encSubsImm X27 X27 weight false, encBCond .le trapOff]` (`weight ≥ 1`) terminates or traps
-   in at most `initial_fuel + 1` iterations — zero infinite loops on bare AArch64.
+1. **`aarch64_fuel_terminates`**: A loop with the two-word fuel check and a total,
+   fuel-nonincreasing body exits or traps in at most `initial_fuel + 1` header visits.
 2. **`aarch64_slh_speculative_slice_isolation`**: Under explicit adversarial speculative
    execution (`stepSpec` where a mispredicted `B.HS` falls through despite `idx ≥ len`), the
    exact 5-word sequence `[CMP, B.HS, CSEL LO, CSDB, LDR]` ALWAYS issues memory addresses
@@ -25,7 +24,7 @@ establishing Blaze's serverless bare-metal isolation guarantees:
 
 namespace BlazeAarch64
 
-/-! ### Theorem 1: Bare-Metal AArch64 Fuel Termination (`aarch64_fuel_terminates`) -/
+/-! ### Theorem 1: Bare-Metal AArch64 Fuel Termination (`aarch64_fuel_terminates_trace`) -/
 
 /-- Exact 2-word serverless fuel check emitted at function entries and loop backedges. -/
 def emitFuelCheck (weight : BitVec 12) (trapOff : BitVec 19) : List (BitVec 32) :=
@@ -144,13 +143,99 @@ inductive LoopBodyResult where
   | exited (sOut : ArmState)
   | backedge (sHead : ArmState)
 
+/-- A trace counts header visits. The machine executes the check and trap, while
+    the supplied total function summarizes execution of the body on fallthrough. -/
+inductive FuelLoopRun (weight : BitVec 12) (bodyStep : ArmState → LoopBodyResult) :
+    ArmState → Nat → ArmState → Prop where
+  | trap {s t out : ArmState} :
+      (readGpr s X27).toInt ≤ (weight.toNat : Int) →
+      stepsArch 2 s = some t → stepArch t = some out →
+      (∃ imm, out.trapped = some imm) → FuelLoopRun weight bodyStep s 1 out
+  | exited {s f out : ArmState} :
+      ¬ ((readGpr s X27).toInt ≤ (weight.toNat : Int)) →
+      stepsArch 2 s = some f → bodyStep f = .exited out →
+      FuelLoopRun weight bodyStep s 1 out
+  | backedge {s f next out : ArmState} {n : Nat} :
+      ¬ ((readGpr s X27).toInt ≤ (weight.toNat : Int)) →
+      stepsArch 2 s = some f → bodyStep f = .backedge next →
+      FuelLoopRun weight bodyStep next n out → FuelLoopRun weight bodyStep s (n + 1) out
+
 /--
-Bare-Metal AArch64 Fuel Termination (`aarch64_fuel_terminates`):
-Executing ANY AArch64 loop whose header emits `[SUBS x27, x27, #weight; B.LE trap]`
-(`weight ≥ 1`) with trap block `BRK #trapImm`, and whose body never increases `x27`'s signed
-fuel, is mathematically guaranteed to either exit the loop or trap (`trapped = some trapImm`)
-in at most `(readGpr s0 X27).toInt.toNat + 1` iterations — zero infinite loops on bare AArch64.
+Bare-Metal AArch64 Fuel Termination (`aarch64_fuel_terminates_trace`):
+For a header `[SUBS x27, x27, #weight; B.LE trap]` with trap block `BRK #trapImm`,
+the trace reaches an exit or trap within the fuel bound plus one header visit.
+The body must return an exit or a backedge satisfying `hbody` on every fallthrough.
 -/
+theorem aarch64_fuel_terminates_trace
+    (headerPc : BitVec 64) (weight : BitVec 12) (trapOff : BitVec 19) (trapImm : BitVec 16)
+    (hw : 1 ≤ weight.toNat)
+    (bodyStep : ArmState → LoopBodyResult)
+    (hbody : ∀ sF, sF.pc = headerPc + 8#64 → sF.trapped = none → sF.btiActive = false →
+      0 < (readGpr sF X27).toInt →
+      match bodyStep sF with
+      | .exited _ => True
+      | .backedge sNext =>
+        sNext.pc = headerPc ∧ sNext.trapped = none ∧ sNext.btiActive = false ∧
+        sNext.code = sF.code ∧
+        0 ≤ (readGpr sNext X27).toInt ∧
+        (readGpr sNext X27).toInt ≤ (readGpr sF X27).toInt) :
+    ∀ (bound : Nat) (s0 : ArmState),
+      s0.pc = headerPc →
+      s0.trapped = none →
+      s0.btiActive = false →
+      0 ≤ (readGpr s0 X27).toInt →
+      (readGpr s0 X27).toInt.toNat ≤ bound →
+      CodeMatches s0.code headerPc (emitFuelCheck weight trapOff) →
+      s0.code (headerPc + 4#64 + branchOff19 trapOff) = some (encBrk trapImm) →
+      ∃ (iters : Nat) (sEnd : ArmState),
+        iters ≤ bound + 1 ∧
+        FuelLoopRun weight bodyStep s0 iters sEnd ∧
+        (sEnd.trapped = some trapImm ∨
+         ∃ sF, bodyStep sF = .exited sEnd) := by
+  intro bound
+  induction bound with
+  | zero =>
+    intro s0 hpc htrap hbti hnn hle hcode htrapCode
+    have hfuel0 : (readGpr s0 X27).toInt ≤ (weight.toNat : Int) := by omega
+    have hchk := fuel_check_step s0 weight trapOff hw htrap hbti hnn (hpc ▸ hcode)
+    dsimp only at hchk
+    simp only [hfuel0, ↓reduceIte] at hchk
+    rcases hchk with ⟨sT, hsteps, hpcT, htrapT, hbtiT, hcodeT⟩
+    let sTrapped : ArmState := { sT with trapped := some trapImm }
+    have hbrk : stepArch sT = some sTrapped := by
+      simp only [stepArch, htrapT, hcodeT, hpcT, hpc, htrapCode, decode_encBrk, execInst,
+        hbtiT, Bool.false_eq_true, ↓reduceIte, sTrapped]
+    exact ⟨1, sTrapped, Nat.le_refl 1, .trap hfuel0 hsteps hbrk ⟨trapImm, rfl⟩, Or.inl rfl⟩
+  | succ k ih =>
+    intro s0 hpc htrap hbti hnn hle hcode htrapCode
+    have hchk := fuel_check_step s0 weight trapOff hw htrap hbti hnn (hpc ▸ hcode)
+    dsimp only at hchk
+    by_cases hlow : (readGpr s0 X27).toInt ≤ (weight.toNat : Int)
+    · simp only [hlow, ↓reduceIte] at hchk
+      rcases hchk with ⟨sT, hsteps, hpcT, htrapT, hbtiT, hcodeT⟩
+      let sTrapped : ArmState := { sT with trapped := some trapImm }
+      have hbrk : stepArch sT = some sTrapped := by
+        simp only [stepArch, htrapT, hcodeT, hpcT, hpc, htrapCode, decode_encBrk, execInst,
+          hbtiT, Bool.false_eq_true, ↓reduceIte, sTrapped]
+      exact ⟨1, sTrapped, by omega, .trap hlow hsteps hbrk ⟨trapImm, rfl⟩, Or.inl rfl⟩
+    · simp only [hlow, ↓reduceIte] at hchk
+      rcases hchk with ⟨sF, hsteps, hpcF, htrapF, hbtiF, hcodeF, hposF, hdecF⟩
+      have hb := hbody sF (hpc ▸ hpcF) htrapF hbtiF hposF
+      cases hres : bodyStep sF with
+      | exited sOut =>
+        exact ⟨1, sOut, by omega, .exited hlow hsteps hres, Or.inr ⟨sF, hres⟩⟩
+      | backedge sNext =>
+        rw [hres] at hb
+        rcases hb with ⟨hpcN, htrapN, hbtiN, hcodeN, hnnN, hleN⟩
+        have hdrop : (readGpr sNext X27).toInt.toNat ≤ k := by omega
+        have hcodeN' : CodeMatches sNext.code headerPc (emitFuelCheck weight trapOff) := by
+          rw [hcodeN, hcodeF]; exact hcode
+        have htrapCodeN' : sNext.code (headerPc + 4#64 + branchOff19 trapOff) = some (encBrk trapImm) := by
+          rw [hcodeN, hcodeF]; exact htrapCode
+        obtain ⟨iters, sEnd, hiters, hrun, hend⟩ := ih sNext hpcN htrapN hbtiN hnnN hdrop hcodeN' htrapCodeN'
+        exact ⟨iters + 1, sEnd, by omega, .backedge hlow hsteps hres hrun, hend⟩
+
+/-- The termination bound and outcome follow by forgetting the execution trace. -/
 theorem aarch64_fuel_terminates
     (headerPc : BitVec 64) (weight : BitVec 12) (trapOff : BitVec 19) (trapImm : BitVec 16)
     (hw : 1 ≤ weight.toNat)
@@ -175,49 +260,9 @@ theorem aarch64_fuel_terminates
       ∃ (iters : Nat) (sEnd : ArmState),
         iters ≤ bound + 1 ∧
         (sEnd.trapped = some trapImm ∨
-         ∃ sF, bodyStep sF = .exited sEnd) := by
-  intro bound
-  induction bound with
-  | zero =>
-    intro s0 hpc htrap hbti hnn hle hcode htrapCode
-    have hfuel0 : (readGpr s0 X27).toInt ≤ (weight.toNat : Int) := by omega
-    have hchk := fuel_check_step s0 weight trapOff hw htrap hbti hnn (hpc ▸ hcode)
-    dsimp only at hchk
-    simp only [hfuel0, ↓reduceIte] at hchk
-    rcases hchk with ⟨sT, _, hpcT, htrapT, hbtiT, hcodeT⟩
-    let sTrapped : ArmState := { sT with trapped := some trapImm }
-    have hbrk : stepArch sT = some sTrapped := by
-      simp only [stepArch, htrapT, hcodeT, hpcT, hpc, htrapCode, decode_encBrk, execInst,
-        hbtiT, Bool.false_eq_true, ↓reduceIte, sTrapped]
-    exact ⟨1, sTrapped, Nat.le_refl 1, Or.inl rfl⟩
-  | succ k ih =>
-    intro s0 hpc htrap hbti hnn hle hcode htrapCode
-    have hchk := fuel_check_step s0 weight trapOff hw htrap hbti hnn (hpc ▸ hcode)
-    dsimp only at hchk
-    by_cases hlow : (readGpr s0 X27).toInt ≤ (weight.toNat : Int)
-    · simp only [hlow, ↓reduceIte] at hchk
-      rcases hchk with ⟨sT, _, hpcT, htrapT, hbtiT, hcodeT⟩
-      let sTrapped : ArmState := { sT with trapped := some trapImm }
-      have hbrk : stepArch sT = some sTrapped := by
-        simp only [stepArch, htrapT, hcodeT, hpcT, hpc, htrapCode, decode_encBrk, execInst,
-          hbtiT, Bool.false_eq_true, ↓reduceIte, sTrapped]
-      exact ⟨1, sTrapped, by omega, Or.inl rfl⟩
-    · simp only [hlow, ↓reduceIte] at hchk
-      rcases hchk with ⟨sF, _, hpcF, htrapF, hbtiF, hcodeF, hposF, hdecF⟩
-      have hb := hbody sF (hpc ▸ hpcF) htrapF hbtiF hposF
-      cases hres : bodyStep sF with
-      | exited sOut =>
-        exact ⟨1, sOut, by omega, Or.inr ⟨sF, hres⟩⟩
-      | backedge sNext =>
-        rw [hres] at hb
-        rcases hb with ⟨hpcN, htrapN, hbtiN, hcodeN, hnnN, hleN⟩
-        have hdrop : (readGpr sNext X27).toInt.toNat ≤ k := by omega
-        have hcodeN' : CodeMatches sNext.code headerPc (emitFuelCheck weight trapOff) := by
-          rw [hcodeN, hcodeF]; exact hcode
-        have htrapCodeN' : sNext.code (headerPc + 4#64 + branchOff19 trapOff) = some (encBrk trapImm) := by
-          rw [hcodeN, hcodeF]; exact htrapCode
-        obtain ⟨iters, sEnd, hiters, hend⟩ := ih sNext hpcN htrapN hbtiN hnnN hdrop hcodeN' htrapCodeN'
-        exact ⟨iters + 1, sEnd, by omega, hend⟩
+         ∃ sF, bodyStep sF = .exited sEnd) := fun bound s0 hpc ht hb hn hf hc htrap => by
+  obtain ⟨iters, sEnd, hle, _, hres⟩ := aarch64_fuel_terminates_trace headerPc weight trapOff trapImm hw bodyStep hbody bound s0 hpc ht hb hn hf hc htrap
+  exact ⟨iters, sEnd, hle, hres⟩
 
 /-! ### Theorem 2: Bare-Metal AArch64 Spectre v1 SLH + Contiguous Slice Isolation -/
 

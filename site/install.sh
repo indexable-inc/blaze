@@ -44,8 +44,13 @@ REPO=indexable-inc/blaze
 RELEASES="${BLAZE_RELEASES:-https://blaze-releases.ix.dev}"
 RELEASES="${RELEASES%/}"
 case "$RELEASES" in
+    *[[:space:][:cntrl:]]* | *'?'* | *'#'* | *'\'*) fail "BLAZE_RELEASES must be an HTTPS base URL without whitespace, backslashes, a query or a fragment." ;;
     https://*) ;;
-    *) fail "BLAZE_RELEASES is $RELEASES, which is not an https:// address." "A release and its checksums come from there together, so they are fetched over HTTPS only." ;;
+    *) fail "BLAZE_RELEASES must be an https:// address." "A release and its checksums come from there together, so they are fetched over HTTPS only." ;;
+esac
+authority=${RELEASES#https://}
+case "${authority%%/*}" in
+    "" | :* | *@*) fail "BLAZE_RELEASES requires a host without user information." ;;
 esac
 VERSION="${BLAZE_VERSION:-}"
 CHANNEL="${BLAZE_CHANNEL:-}"
@@ -58,10 +63,11 @@ VERBOSE=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --version)
-            [ $# -gt 1 ] || fail "--version needs a version, such as --version 0.2"
+            [ -n "${2:-}" ] || fail "--version needs a version, such as --version 0.2"
             VERSION="$2"
             shift 2
             ;;
+        --version=) fail "--version needs a version, such as --version 0.2" ;;
         --version=*) VERSION="${1#--version=}"; shift ;;
         --channel)
             [ $# -gt 1 ] || fail "--channel needs a channel: stable or canary"
@@ -84,6 +90,16 @@ done
 
 # A workspace pins blaze with a version or a channel's name, and so does --version.
 case "$VERSION" in stable | canary) CHANNEL="$VERSION"; VERSION="" ;; esac
+is_version() {
+    case "$1" in
+        *[!0-9.]* | .* | *. | *..* | *.*.*.*) return 1 ;;
+        [0-9]*.[0-9]*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+if [ -n "$VERSION" ]; then
+    is_version "${VERSION#v}" || fail "invalid blaze version: $VERSION"
+fi
 case "$CHANNEL" in
     "" | stable) CHANNEL=stable ;;
     canary) ;;
@@ -144,9 +160,23 @@ esac
 # Downloading
 
 if command -v curl >/dev/null 2>&1; then
-    fetch() { curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$2" "$1"; }
+    fetch() { curl -q --globoff --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 -o "$2" "$1"; }
 elif command -v wget >/dev/null 2>&1; then
-    fetch() { wget -q -O "$2" "$1"; }
+    wget_help=$(LC_ALL=C wget --help 2>&1 || :)
+    fetch() {
+        set -- -O "$2" "$1"
+        if [ -z "$VERBOSE" ]; then set -- -q "$@"; fi
+        case "$wget_help" in
+            *--https-only*) set -- --https-only "$@" ;;
+        esac
+        # Wget2 can enforce HTTPS. Wget 1.x only filters recursive links with
+        # --https-only, so block proxied HTTP/FTP redirects without changing no_proxy.
+        case "$wget_help" in
+            *"GNU Wget 1."*) set -- -e http_proxy=http:// -e ftp_proxy=http:// "$@" ;;
+            *--https-enforce*) set -- --https-enforce=hard "$@" ;;
+        esac
+        wget "$@"
+    }
 else
     fail "downloading blaze needs curl or wget, and neither is installed."
 fi
@@ -156,24 +186,38 @@ if ! command -v gzip >/dev/null 2>&1; then
 fi
 
 if command -v sha256sum >/dev/null 2>&1; then
-    sha256() { sha256sum "$1" | cut -d ' ' -f 1; }
+    sha256() { sha256sum < "$1"; }
 elif command -v shasum >/dev/null 2>&1; then
-    sha256() { shasum -a 256 "$1" | cut -d ' ' -f 1; }
+    sha256() { shasum -a 256 < "$1"; }
 elif command -v openssl >/dev/null 2>&1; then
-    sha256() { openssl dgst -sha256 -r "$1" | cut -d ' ' -f 1; }
+    sha256() { openssl dgst -sha256 -r < "$1"; }
 else
     fail "checking the download needs sha256sum, shasum or openssl, and none is installed."
 fi
 
-tmp=$(mktemp -d 2>/dev/null || mktemp -d -t blaze)
-trap 'rm -rf "$tmp"' EXIT
-trap 'exit 130' INT TERM
+tmp_base=${TMPDIR:-/tmp}
+case "$tmp_base" in /*) ;; *) tmp_base="$PWD/$tmp_base" ;; esac
+tmp=$(mktemp -d "$tmp_base/blaze.XXXXXXXXXX") || fail "cannot create a temporary install directory"
+pending=""
+cleanup() {
+    if [ -n "$pending" ]; then rm -rf -- "$pending"; fi
+    rm -rf -- "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 130' HUP INT TERM
 
 staged="$tmp/staged"
 mkdir -p "$staged"
 
 sha256sums_lookup() {
-    awk -v n="$1" '$2 == n || $2 == "*" n { print $1; exit }' "$tmp/SHA256SUMS"
+    awk -v n="$1" '
+        { sub(/\r$/, "") }
+        $2 == n || $2 == "*" n {
+            if (NF != 2 || (seen && ("x" hash) != ("x" $1))) exit 1
+            seen = 1; hash = $1
+        }
+        END { if (seen) print tolower(hash) }' "$tmp/SHA256SUMS" ||
+        fail "cannot read an unambiguous checksum for $1 from SHA256SUMS"
 }
 
 is_sha256_hex() {
@@ -184,7 +228,8 @@ is_sha256_hex() {
 }
 
 verify_sha256() {
-    _got_sha=$(sha256 "$1")
+    _got_sha=$(sha256 "$1") || fail "could not calculate SHA-256 for $2"
+    _got_sha=${_got_sha%% *}
     [ "$_got_sha" = "$3" ] || fail "$4, so it was not installed. Running this again downloads it again." \
         "$2: sha256 $_got_sha, the release's SHA256SUMS says $3"
 }
@@ -197,7 +242,10 @@ stream_gz_binary() {
     is_sha256_hex "$_want_sha" ||
         fail "invalid SHA-256 entry in SHA256SUMS for $_label." "$_want_sha"
     step "streaming $_label"
-    if ! fetch "$_url" - 2>"$tmp/error" | gzip -dc > "$_dst" 2>>"$tmp/error" || [ ! -s "$_dst" ]; then
+    # POSIX sh reports only gzip's status. Record successful transport separately.
+    rm -f "$tmp/fetched"
+    if ! (fetch "$_url" - && : > "$tmp/fetched") 2>"$tmp/error" |
+        gzip -dc > "$_dst" 2>>"$tmp/error" || [ ! -f "$tmp/fetched" ] || [ ! -s "$_dst" ]; then
         fail "streaming $_label stopped before it finished; running this again retries it." \
             "$(cat "$tmp/error")
 $_url"
@@ -210,6 +258,18 @@ unpack_archive() {
     _arc_path="$1"
     _arc_name="$2"
     mkdir -p "$tmp/unpacked"
+    # Accept a single release tree of regular files and directories only.
+    LC_ALL=C tar -tf "$_arc_path" > "$tmp/names" &&
+        LC_ALL=C awk '
+            $0 == "." || $0 == "./" { if (seen["."]++) exit 1; next }
+            { sub(/^\.\//, ""); sub(/\/$/, "") }
+            !/^[A-Za-z0-9_+.-]+(\/[A-Za-z0-9_+.-]+)*$/ || /(^|\/)\.\.?($|\/)/ { exit 1 }
+            { split($0, parts, "/"); if (!length(root)) root = "x" parts[1] }
+            ("x" parts[1]) != root || seen["x" $0]++ { exit 1 }
+            END { if (!length(root)) exit 1 }' "$tmp/names" &&
+        LC_ALL=C tar -tvf "$_arc_path" > "$tmp/types" &&
+        awk '!/^[-d]/ || / link to / { exit 1 }' "$tmp/types" ||
+        fail "$_arc_name must contain one release folder with regular files and directories only."
     # -o: as root, tar gives files the archive's owner, which a container's user namespace may not have.
     # tar tells .tar.xz from .tar.gz itself.
     tar -xof "$_arc_path" -C "$tmp/unpacked" 2>"$tmp/error" ||
@@ -220,7 +280,7 @@ unpack_archive() {
             "Download blaze-<version>-$target.tar.xz from https://github.com/$REPO/releases and name it in BLAZE_ARCHIVE."
     fi
     staged="${1%/}"
-    [ -x "$staged/blaze" ] ||
+    [ -f "$staged/blaze" ] && [ -x "$staged/blaze" ] ||
         fail "$_arc_name is not a blaze release's archive: it has no blaze in $(basename "$staged")." \
             "Download blaze-<version>-$target.tar.xz from https://github.com/$REPO/releases and name it in BLAZE_ARCHIVE."
 }
@@ -230,6 +290,7 @@ want_sysroot_sha=""
 sysroot_asset=""
 
 if [ -n "$ARCHIVE" ]; then
+    case "$ARCHIVE" in /*) ;; *) ARCHIVE="$PWD/$ARCHIVE" ;; esac
     [ -f "$ARCHIVE" ] || fail "there is no file $ARCHIVE to install blaze from." "BLAZE_ARCHIVE names a single-file blaze-<ver>-$target.gz stream, release .tar.xz/.tar.gz archive, or executable blaze binary."
     asset=$(basename "$ARCHIVE")
     tag=""
@@ -262,12 +323,9 @@ else
             fail "which release is blaze's $CHANNEL could not be read; is the network up?" \
                 "$(cat "$tmp/error")
 $releases/channels/$CHANNEL"
-        named=$(tr -d ' \r\n' < "$tmp/channel")
-        case "$named" in
-            *[!0-9.]* | .* | *. | *..* | *.*.*.*) fail "blaze's $CHANNEL channel names $named, which is not a version." "$releases/channels/$CHANNEL" ;;
-            [0-9]*.[0-9]*) tag="v$named" ;;
-            *) fail "blaze's $CHANNEL channel names $named, which is not a version." "$releases/channels/$CHANNEL" ;;
-        esac
+        named=$(sed 's/[[:space:]]*$//' "$tmp/channel")
+        is_version "$named" || fail "blaze's $CHANNEL channel names $named, which is not a version." "$releases/channels/$CHANNEL"
+        tag="v$named"
     fi
     step "release $tag from $releases ($CHANNEL)"
 
@@ -354,21 +412,32 @@ fi
 # Installing
 
 blaze_home="${BLAZE_HOME:-$HOME/.blaze}"
+case "$blaze_home" in /*) ;; *) blaze_home="$PWD/$blaze_home" ;; esac
 bin="$blaze_home/bin"
 mkdir -p "$bin" 2>"$tmp/error" || fail "blaze's folder could not be made." "$(cat "$tmp/error")"
 
 # Each program is copied beside its place and renamed into it, so that a process running the
 # one before goes on running it, and is replaced atomically for the next command.
 put() {
-    cp "$1" "$bin/.$2.blaze-new"
-    chmod 755 "$bin/.$2.blaze-new"
-    mv -f "$bin/.$2.blaze-new" "$bin/$2"
+    dest=${4:-$bin}
+    [ ! -d "$dest/$2" ] || fail "cannot replace directory $dest/$2"
+    pending=$(mktemp -d "$dest/.blaze-new.XXXXXXXXXX")
+    if [ "${3:-755}" = link ]; then
+        ln -s "$1" "$pending/new"
+    else
+        cp "$1" "$pending/new"
+        chmod "${3:-755}" "$pending/new"
+    fi
+    mv -f "$pending/new" "$dest/$2"
+    rmdir "$pending"
+    pending=""
 }
 blaze_ver=""
 if [ -n "$tag" ]; then
     blaze_ver="${tag#v}"
 elif [ -x "$staged/blaze" ]; then
     blaze_ver=$("$staged/blaze" --version 2>/dev/null | awk '{print $2; exit}' || true)
+    if ! is_version "$blaze_ver"; then blaze_ver=""; fi
 fi
 promoted=0
 if "$staged/blaze" self --help >/dev/null 2>&1; then
@@ -385,14 +454,8 @@ else
         [0-9]*)
             step "installing blaze-$blaze_ver (linked from blaze)"
             put "$staged/blaze" "blaze-$blaze_ver"
-            rm -f "$bin/.blaze.blaze-new"
-            ln -s "blaze-$blaze_ver" "$bin/.blaze.blaze-new"
-            mv -f "$bin/.blaze.blaze-new" "$bin/blaze"
-            for stale in "$bin"/blaze-[0-9]*; do
-                if [ -f "$stale" ] && [ "$(basename "$stale")" != "blaze-$blaze_ver" ]; then
-                    rm -f "$stale"
-                fi
-            done
+            # Other versions may still be in use or awaiting publication by another install.
+            put "blaze-$blaze_ver" blaze link
             ;;
         *)
             step "installing blaze"
@@ -421,9 +484,7 @@ if [ "$install_mode" = archive ]; then
     done
     if [ -f "$staged/explore-core.wasm" ]; then
         step "installing explore-core.wasm"
-        cp "$staged/explore-core.wasm" "$bin/.explore-core.wasm.blaze-new"
-        chmod 644 "$bin/.explore-core.wasm.blaze-new"
-        mv -f "$bin/.explore-core.wasm.blaze-new" "$bin/explore-core.wasm"
+        put "$staged/explore-core.wasm" explore-core.wasm 644
     fi
     if [ -d "$staged/toolchain" ]; then
         shelf="$blaze_home/toolchain"
@@ -437,9 +498,7 @@ if [ "$install_mode" = archive ]; then
                 shelf_kept=$((shelf_kept + 1))
                 continue
             fi
-            cp "$entry" "$shelf/.$name.blaze-new"
-            chmod 644 "$shelf/.$name.blaze-new"
-            mv -f "$shelf/.$name.blaze-new" "$shelf/$name"
+            put "$entry" "$name" 644 "$shelf"
             shelf_new=$((shelf_new + 1))
         done
         step "installed toolchain shelf in $shelf ($shelf_new new, $shelf_kept already there)"
@@ -462,8 +521,11 @@ names_channel() {
 if [ "$CHANNEL" = canary ] && [ -z "$VERSION" ] && ! { [ -f "$blaze_home/config.toml" ] && names_channel "$blaze_home/config.toml"; }; then
     mkdir -p "$blaze_home"
     if [ -f "$blaze_home/config.toml" ] && awk -v h="$update_header" '$0 ~ h { found = 1 } END { exit !found }' "$blaze_home/config.toml"; then
-        awk -v h="$update_header" '{ print } !done && $0 ~ h { print "channel = \"canary\""; done = 1 }' "$blaze_home/config.toml" > "$blaze_home/.config.toml.new" &&
-            mv -f "$blaze_home/.config.toml.new" "$blaze_home/config.toml"
+        pending=$(mktemp "$blaze_home/.config.toml.XXXXXXXXXX")
+        awk -v h="$update_header" '{ print } !done && $0 ~ h { print "channel = \"canary\""; done = 1 }' "$blaze_home/config.toml" > "$pending" ||
+            fail "could not update the canary channel in $blaze_home/config.toml"
+        mv -f "$pending" "$blaze_home/config.toml"
+        pending=""
     else
         printf '\n[update]\nchannel = "canary"\n' >> "$blaze_home/config.toml"
     fi
@@ -488,7 +550,9 @@ else
     if [ -n "${tag:-}" ] && [ -n "${want_sysroot_sha:-}" ]; then
         is_sha256_hex "$want_sysroot_sha" ||
             fail "invalid SHA-256 entry in SHA256SUMS for $sysroot_asset." "$want_sysroot_sha"
-        if [ -d "$blaze_home/store" ] && [ -n "$(ls -A "$blaze_home/store" 2>/dev/null)" ]; then
+        # Signed shard fetches require the wire checksum even on a warm store.
+        if [ -z "${BLAZE_SHARD_UNITS+set}" ] && [ -d "$blaze_home/store" ] &&
+            [ -n "$(ls -A "$blaze_home/store" 2>/dev/null)" ]; then
             # Warm non-empty store: probe BZEX01 prefix via HTTP Range and pull ONLY missing BZWC01
             # segments (each verified against its canonical BLPS BLAKE3 digest; falls back to full GET on 200 OK).
             if BLAZE_HOME="$blaze_home" BLAZE_RELEASES="$RELEASES" "$bin/blaze" sysroot fetch \

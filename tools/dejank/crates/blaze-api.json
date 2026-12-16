@@ -1,0 +1,29 @@
+{
+  "crate": "blaze-api",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3898,
+  "fixed": [
+    {
+      "pr": 3898,
+      "lane": "H40",
+      "severity": "P1",
+      "summary": "Reject empty and duplicate package names without quadratic pairwise comparisons",
+      "mechanism": "Shared validation across BuildSpec and Target::Packages, sorted borrowed names to detect adjacent duplicates without reordering requests, and attached each option error to the field that failed first.",
+      "files": [
+        "crates/blaze-api/src/build_spec.rs",
+        "crates/blaze-api/src/lib.rs",
+        "crates/blaze-api/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Request and BuildSpec package validation belongs with the shared wire types."
+  },
+  "conclusions": [
+    "An empty build selection remains valid. Target::Packages still requires at least one name (#3898)."
+  ]
+}

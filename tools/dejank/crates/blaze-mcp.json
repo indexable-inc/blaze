@@ -1,0 +1,40 @@
+{
+  "crate": "blaze-mcp",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3898,
+  "fixed": [
+    {
+      "pr": 3898,
+      "lane": "H40",
+      "severity": "P1",
+      "summary": "Enforce single-frame limits and preserve JSON-RPC request IDs on errors",
+      "mechanism": "Stripped at most one LF or CRLF before checking the payload limit, rejected remaining line breaks, validated IDs before version and method checks, and distinguished initialized notifications from calls with IDs.",
+      "files": [
+        "crates/blaze-mcp/src/lib.rs",
+        "crates/blaze-mcp/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3898,
+      "lane": "H40",
+      "severity": "P1",
+      "summary": "Avoid recursive result cloning and redundant RPC request serialization",
+      "mechanism": "Decoded blaze_rpc through a value cursor and wrote borrowed results with the iterative JSON writer. Unwritable values discard the partial reply and produce an internal error with the original ID.",
+      "files": [
+        "crates/blaze-mcp/src/lib.rs",
+        "crates/blaze-mcp/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "The sans-IO core owns frame validation and JSON-RPC replies. The stdio driver owns bounded reads."
+  },
+  "conclusions": [
+    "H40 covered complete LF and CRLF frames, deep results and encoding errors in PR #3898.",
+    "Track the out-of-scope reader bug in blaze-tool-mcp’s own lane and ledger. In crates/blaze-tool-mcp/src/main.rs, read_bounded_line uses max_keep = MAX_MESSAGE_BYTES + 1, truncating the trailing '\\n' on a valid MAX_MESSAGE_BYTES payload terminated by CRLF ('\\r\\n')."
+  ]
+}

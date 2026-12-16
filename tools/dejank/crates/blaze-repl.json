@@ -1,0 +1,69 @@
+{
+  "crate": "blaze-repl",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3898,
+  "fixed": [
+    {
+      "pr": 3898,
+      "lane": "H40",
+      "severity": "P0",
+      "summary": "Prevent type confusion and overlapping mutable access in generated REPL cells",
+      "mechanism": "Checked TypeId and layout hashes before accessing erased slots, emitted moves before borrows, and split mixed borrows into unique slot views. Rebinding now places the newest definition last for reverse-order teardown.",
+      "files": [
+        "crates/blaze-repl/src/session.rs",
+        "crates/blaze-repl/src/state.rs",
+        "crates/blaze-repl/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3898,
+      "lane": "H40",
+      "severity": "P1",
+      "summary": "Bound session frames and staging work and keep operator lookahead on UTF-8 boundaries",
+      "mechanism": "Checked JSON byte, nesting, field and diagnostic limits before building the value tree, capped snippets at 64 KiB and restricted mutations after 4096 turns. Reworked operator lookahead and scanned attributes and qualifiers once per snippet unit.",
+      "files": [
+        "crates/blaze-repl/src/lib.rs",
+        "crates/blaze-repl/src/session.rs",
+        "crates/blaze-repl/src/session_wire.rs",
+        "crates/blaze-repl/src/syntax.rs",
+        "crates/blaze-repl/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3898,
+      "lane": "H40",
+      "severity": "P1",
+      "summary": "Bound pipeline evaluation, join expansion and snapshot growth across turns",
+      "mechanism": "Walked nested let prefixes iteratively, limited tokens and expression depth, charged copies, captures and escaped binding bytes, and priced matching row ranges before materializing joins. Snapshot saves count and omit unrestorable bindings as whole units.",
+      "files": [
+        "crates/blaze-repl/src/pipeline.rs",
+        "crates/blaze-repl/src/pipeline_data.rs",
+        "crates/blaze-repl/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3898,
+      "lane": "H40",
+      "severity": "P1",
+      "summary": "Reject stale workspace selections and invalid run observations and preserve fractional KPI samples",
+      "mechanism": "Checked crate indices before dispatch, validated runs.ab arguments and paired observations, rejected malformed KPI fields and non-finite changepoint inputs, and retained floating-point samples through table rendering.",
+      "files": [
+        "crates/blaze-repl/src/pipeline.rs",
+        "crates/blaze-repl/src/pipeline_data.rs",
+        "crates/blaze-repl/src/runs.rs",
+        "crates/blaze-repl/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Session staging, persistent bindings, wire codecs and pipeline evaluation share the sans-IO REPL core."
+  },
+  "conclusions": [
+    "H40 static review confirmed that bare evaluation responses and wrapped session replies share bounded frame decoding (#3898).",
+    "Regression cases cover rejected staging, failed rebinding, mixed slot access, stale crate sets and join amplification (#3898)."
+  ]
+}

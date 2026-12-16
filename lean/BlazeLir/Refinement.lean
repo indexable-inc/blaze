@@ -17,14 +17,12 @@ Proves the soundness of Blaze's core `blaze-lir` optimization passes against
 5. **`pic_devirt_guard_refinement` & `pic_devirt_bimorphic_refinement`**: guarded mono/bi
    PIC devirtualization (`devirt.rs`) is observationally identical for ALL inputs whenever
    `resolve expectedVt = directFn`!
-6. **Core bitvector `egraph.rs` algebraic rewrites** (`x + 0 = x`, `x ^ x = 0`,
+6. **Core bitvector `aegraph.rs` algebraic rewrites** (`x + 0 = x`, `x ^ x = 0`,
    `(x + c1) + c2 = x + (c1 + c2)`, `(x - c1) - c2 = x - (c1 + c2)`, `x + (y - x) = y`,
    `x + (-x) = 0` including `i64::MIN`, `x * {3, 5, 9}` shift-add strength reductions,
    `rotl` equivalence, `u4` mask idempotence, `i4` sign-ext idempotence, `trunc(zext x) = x`).
-7. **Formal Audit Finding (`poison_gvn_counterexample`)**: constructive proof that
-   GVN-replacing flagless `add a, b` with dominating `add nuw a, b` without clearing `NUW`
-   violates Alive2 refinement on `(u64::MAX, 1)` (flagged from our audit of
-   `crates/blaze-lir/src/simplify/egraph.rs` lines 1366, 1723, 2183!).
+7. **Promise counterexample (`poison_gvn_counterexample`)**. Adding `NUW` to a wrapping
+   addition changes its outcome on `(u64::MAX, 1)`.
 
 Core Lean 4 only (no Mathlib, zero `sorry`, zero custom axioms).
 -/
@@ -196,37 +194,36 @@ theorem pic_devirt_bimorphic_refinement
     · have hb2 : (vt == vt2) = false := beq_false_of_ne h2
       simp [hb1, hb2]
 
-/-! ### 4. Core `egraph.rs` Bitvector Algebraic Rewrites (BitVec 64) -/
+/-! ### 4. Core `aegraph.rs` Bitvector Algebraic Rewrites (BitVec 64) -/
 
-/-- `x + 0 = x` (`egraph.rs` line 1442). -/
+/-- `x + 0 = x`. -/
 theorem egraph_add_zero (x : BitVec 64) : x + 0#64 = x := by
   simp
 
-/-- `x ^ x = 0` (`egraph.rs` line 1562). -/
+/-- `x ^ x = 0`. -/
 theorem egraph_xor_self (x : BitVec 64) : x ^^^ x = 0#64 := by
   simp
 
-/-- `(x + c1) + c2 = x + (c1 + c2)` (`egraph.rs` line 4883). -/
+/-- `(x + c1) + c2 = x + (c1 + c2)`. -/
 theorem egraph_add_assoc_const (x c1 c2 : BitVec 64) :
     (x + c1) + c2 = x + (c1 + c2) := by
   rw [BitVec.add_assoc]
 
-/-- `(x - c1) - c2 = x - (c1 + c2)` (`egraph.rs` line 5308). -/
+/-- `(x - c1) - c2 = x - (c1 + c2)`. -/
 theorem egraph_sub_const_reassoc (x c1 c2 : BitVec 64) :
     (x - c1) - c2 = x - (c1 + c2) := by
   apply BitVec.eq_of_toNat_eq
   simp only [BitVec.toNat_sub, BitVec.toNat_add]
   omega
 
-/-- `x + (y - x) = y` (`egraph.rs` line 4898). -/
+/-- `x + (y - x) = y`. -/
 theorem egraph_add_sub_cancel (x y : BitVec 64) :
     x + (y - x) = y := by
   apply BitVec.eq_of_toNat_eq
   simp only [BitVec.toNat_add, BitVec.toNat_sub]
   omega
 
-/-- `x + (-x) = 0` for ALL 64-bit bitvectors including `i64::MIN = 0x8000_0000_0000_0000`
-    (`egraph.rs` line 1446). -/
+/-- `x + (-x) = 0` for all 64-bit bitvectors including `i64::MIN = 0x8000_0000_0000_0000`. -/
 theorem egraph_add_neg_self (x : BitVec 64) :
     x + (-x) = 0#64 := by
   apply BitVec.eq_of_toNat_eq
@@ -234,7 +231,7 @@ theorem egraph_add_neg_self (x : BitVec 64) :
   have hx := x.isLt
   omega
 
-/-- Shift-add strength reduction for `x * 3`, `x * 5`, `x * 9` (`egraph.rs` lines 4773–4789):
+/-- Shift-add strength reduction for `x * 3`, `x * 5`, `x * 9`:
     `x * 3 = x + (x <<< 1)`, `x * 5 = x + (x <<< 2)`, `x * 9 = x + (x <<< 3)`. -/
 theorem egraph_mul_3_5_9_shift_add (x : BitVec 64) :
     x * 3#64 = x + (x <<< 1) ∧
@@ -293,7 +290,7 @@ private theorem nat_add_eq_or_of_and_zero :
         have hyrec : b' + 1 = 2 * ((b' + 1) / 2) + (b' + 1) % 2 := (Nat.div_add_mod _ 2).symm
         omega
 
-/-- Bit-disjoint rotate recognition (`egraph.rs` line 4678 `try_rotate`):
+/-- Bit-disjoint rotate recognition:
     for `0 < k < 64`, `(x <<< k) ||| (x >>> (64 - k)) = (x <<< k) + (x >>> (64 - k))`
     because the shifted halves occupy disjoint bit positions! -/
 theorem egraph_rotl_or_eq_add (x : BitVec 64) (k : Nat) (hk0 : 0 < k) (hk64 : k < 64) :
@@ -340,7 +337,7 @@ theorem egraph_i4_sext_idempotent (x : BitVec 64) :
   · have hnotlt : ¬ (60 + i < 64) := by omega
     simp [hnotlt]
 
-/-- `trunc(zext(x))` round-trip (`egraph.rs` line 1748):
+/-- `trunc(zext(x))` round-trip:
     zero-extending an 8-bit scalar to 64 bits and truncating back to 8 bits recovers `x`. -/
 theorem egraph_trunc_zext_roundtrip (x : BitVec 8) :
     (x.zeroExtend 64).truncate 8 = x := by
@@ -348,14 +345,11 @@ theorem egraph_trunc_zext_roundtrip (x : BitVec 8) :
   intro i hi
   simp [hi]
 
-/-! ### 5. Formal Audit Finding on `crates/blaze-lir/src/simplify/egraph.rs` -/
+/-! ### 5. Refinement under integer promises -/
 
-/-- **Audit Counterexample (`poison_gvn_counterexample`):**
-    Constructive Alive2 refutation of GVN merging a flagless `add a, b` with a dominating
-    `add nuw a, b` WITHOUT clearing `Flags::NUW` on the leader (spotted in
-    `crates/blaze-lir/src/simplify/egraph.rs` lines 1366, 1723, 1907, 2183, where `ENodeKey`
-    omits promise flags and `aegraph` never intersects/clears promise flags on the leader):
-    on `a = u64::MAX`, `b = 1`, `evalAddPlain` returns `ok 0` while `evalAddNuw` returns `ub`,
+/-- The standalone expressions differ when the unsigned sum overflows. This theorem
+    makes no claim about the reachability or dominance conditions of the Rust optimizer.
+    On `a = u64::MAX`, `b = 1`, `evalAddPlain` returns `ok 0` while `evalAddNuw` returns `ub`,
     so `¬ Refines (evalAddPlain a b) (evalAddNuw a b)`! -/
 theorem poison_gvn_counterexample :
     ∃ a b : BitVec 64, ¬ Refines (evalAddPlain a b) (evalAddNuw a b) := by
