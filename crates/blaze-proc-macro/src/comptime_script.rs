@@ -21,6 +21,7 @@ use std::{
     },
 };
 use std::{
+    collections::BTreeMap,
     ffi::c_void,
     fs,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -42,7 +43,7 @@ use blaze_build_script::{
 use blaze_comptime::HostState;
 use blaze_comptime::{
     BuildScriptOpts, Call, CallKey, Crash, Deadline as ComptimeDeadline, Done, Effect, Ended, EnvGrant, EnvValue,
-    Event, FactKind, Found, Fuel, Grants, GrantsError, Host, HostError, HostOpts, Nanos, OutputCaps, Spawns,
+    Event, Found, Fuel, Grants, GrantsError, Host, HostError, HostOpts, Nanos, OutputCaps, Spawns,
     WireError, WireLimits, Words,
     wire::{split_frame, write_call},
 };
@@ -67,12 +68,12 @@ use crate::{
     script::ScriptRun,
     script_probes::{self, ScriptProbes},
     script_sandbox::{
-        Node, Read, ScriptRoot, Tree, TreeFault, TreeRead, answer_digest,
+        Node, Read, ScriptRoot, Tree, TreeFault, answer_digest, file_answer, listing_answer,
         dep_mount::DepViews,
         git_question, git_subject, git_words, scope_answer, stat_answer, status_scope,
     },
     spawn_route::{FactPins, Route, absent_digest, absent_subject, program_found, reply_digest, route_with_stdin},
-    vfs::pack_dir_words,
+    vfs::{Filetype, pack_dir_words},
 };
 
 /// FD number inherited by the `VerifiedSafe` child for `blaze-comptime-sys`'s `Pipe` transport
@@ -467,6 +468,7 @@ pub struct TracedDriver<'s, P: Planted<ComptimePlant> = NoPlant> {
     pub table: &'s [Row],
     pub probes: Option<&'s ScriptProbes>,
     pub spawn_reads: Vec<Read>,
+    looks: BTreeMap<RootId, BTreeMap<String, ObservedLook>>,
     pub spawns: u32,
     pub plant: P,
 }
@@ -482,6 +484,15 @@ enum LookupValue {
     File(Vec<u8>),
     Dir(Vec<u8>),
     Absent,
+}
+
+/// Both identities come from the same lookup. The protocol hashes just names for a
+/// listing, while replay also distinguishes a file from a directory of that name.
+struct ObservedLook {
+    seen: Seen,
+    answer: Option<ContentId>,
+    // Only the host knows whether the script listed this directory or just stat'ed it.
+    listing_moved: bool,
 }
 
 /// Packed spawn answer owning stdout/stderr long enough to deliver [`Event::Spawned`].
@@ -500,7 +511,6 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
         .with_probes(script.probes)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn new_planted(
         package: &'s str,
         tree: &'s Tree,
@@ -527,6 +537,7 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
             table,
             probes: None,
             spawn_reads: Vec::new(),
+            looks: BTreeMap::new(),
             spawns: 0,
             plant,
         }
@@ -556,10 +567,12 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
     }
 
     /// Resolves an [`Effect::Look`] against `self.tree` or `self.deps`.
-    fn answer_look(&self, root: RootId, path: &[u8]) -> Result<LookupValue, ComptimeScriptError> {
-        let Ok(rel) = core::str::from_utf8(path) else {
-            return Ok(LookupValue::Absent);
-        };
+    fn answer_look(&mut self, root: RootId, path: &[u8]) -> Result<LookupValue, ComptimeScriptError> {
+        let rel = core::str::from_utf8(path).map_err(|error| ComptimeScriptError::ReadDigest {
+            package: self.package.to_owned(),
+            subject: format!("{root:?}:{path:?}"),
+            why: error.to_string(),
+        })?;
         let tree_error = |why| ComptimeScriptError::Tree {
             package: self.package.to_owned(),
             path: rel.to_owned(),
@@ -588,11 +601,39 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
         } else {
             None
         };
-        Ok(match found {
-            None => LookupValue::Absent,
-            Some(Node::File(bytes)) => LookupValue::File(bytes.into_owned()),
-            Some(Node::Folder(entries)) => LookupValue::Dir(pack_dir_words(&entries)),
-        })
+        let invalid = |why: String| ComptimeScriptError::ReadDigest {
+            package: self.package.to_owned(),
+            subject: format!("{root:?}:{rel}"),
+            why,
+        };
+        let (reply, seen, answer) = match found {
+            None => (LookupValue::Absent, Seen::Absent, None),
+            Some(Node::File(bytes)) => {
+                let seen = Seen::File { digest: Digest(blaze_ids::b3::hash(&bytes)), len: bytes.len() as u64 };
+                let answer = file_answer(&bytes);
+                (LookupValue::File(bytes.into_owned()), seen, Some(answer))
+            }
+            Some(Node::Folder(entries)) => {
+                let words = pack_dir_words(&entries);
+                let names = core::str::from_utf8(&words).map_err(|e| invalid(e.to_string()))?;
+                let digest = blaze_roots::listing_digest(names.split_terminator('\0'))
+                    .map_err(|_| invalid("directory entries are not in canonical order".to_owned()))?;
+                let answer = listing_answer(entries.iter().map(|(name, kind)| (name.as_slice(), *kind == Filetype::Directory)));
+                (LookupValue::Dir(words), Seen::Listing { digest }, Some(answer))
+            }
+        };
+        let paths = self.looks.entry(root).or_default();
+        if let Some(previous) = paths.get_mut(rel) {
+            if previous.seen != seen || previous.answer != answer {
+                if !matches!((previous.seen, seen), (Seen::Listing { .. }, Seen::Listing { .. })) {
+                    return Err(invalid("lookup changed during one run".to_owned()));
+                }
+                previous.listing_moved = true;
+            }
+        } else {
+            paths.insert(rel.to_owned(), ObservedLook { seen, answer, listing_moved: false });
+        }
+        Ok(reply)
     }
 
     /// Routes an [`Effect::Spawn`] through `crate::spawn_route` and records exact reads.
@@ -842,7 +883,12 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
                     let found = self.answer_look(root, path)?;
                     let event = match &found {
                         LookupValue::File(bytes) => Event::Looked(Found::File { bytes }),
-                        LookupValue::Dir(words) => Event::Looked(Found::Dir { names: Words::new(words).unwrap_or(Words::EMPTY) }),
+                        LookupValue::Dir(words) => Event::Looked(Found::Dir {
+                            names: Words::new(words).ok_or_else(|| ComptimeScriptError::Wire {
+                                package: self.package.to_owned(),
+                                error: WireError::Words,
+                            })?,
+                        }),
                         LookupValue::Absent => Event::Looked(Found::Absent),
                     };
                     host.step(now, event).map_err(|error| ComptimeScriptError::HostProtocol {
@@ -867,8 +913,8 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
     }
 
     /// Converts a finished [`Done`] into a [`ScriptRun`]: parses `cargo:` instructions, adds all
-    /// generated `Done.files` into [`Outputs`], and converts `Done.reads` + `Done.facts` +
-    /// `self.spawn_reads` into exact sorted [`Read`]s recognized by `script_sandbox::answer_now`
+    /// generated `Done.files` into [`Outputs`], and converts checked lookups and routed
+    /// spawn reads into exact sorted [`Read`]s recognized by `script_sandbox::answer_now`
     /// and `fact_pins::read_now`.
     pub fn finish_done<'a>(
         &self,
@@ -917,10 +963,9 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
         }
         let reads = convert_done_reads(
             self.package,
-            self.tree,
+            &self.looks,
             self.deps,
             &done.reads,
-            &done.facts,
             &self.spawn_reads,
             self.plant,
         )?;
@@ -928,19 +973,47 @@ impl<'s, P: Planted<ComptimePlant>> TracedDriver<'s, P> {
     }
 }
 
-/// Converts [`blaze_roots::Checked`] + [`blaze_comptime::Facts`] + routed spawn reads into the
-/// canonical sorted `Vec<Read>` consumed by `script_sandbox::answer_now` and `fact_pins::read_now`.
-pub fn convert_done_reads<P: Planted<ComptimePlant>>(
+/// Join the host's checked reads to the original replies. No checkout is available here.
+fn convert_done_reads<P: Planted<ComptimePlant>>(
     package: &str,
-    tree: &Tree,
+    looks: &BTreeMap<RootId, BTreeMap<String, ObservedLook>>,
     deps: &DepViews,
     checked: &Checked<'_>,
-    facts: &blaze_comptime::Facts<'_>,
     spawn_reads: &[Read],
     plant: P,
 ) -> Result<Vec<Read>, ComptimeScriptError> {
     let mut reads: Vec<Read> = Vec::with_capacity(checked.len() + spawn_reads.len());
     for entry in checked.entries() {
+        let rel = entry.path.as_str();
+        let invalid = |why: &str| ComptimeScriptError::ReadDigest {
+            package: package.to_owned(),
+            subject: format!("{:?}:{rel}", entry.root),
+            why: why.to_owned(),
+        };
+        let observed = looks.get(&entry.root).and_then(|paths| paths.get(rel))
+            .ok_or_else(|| invalid("no lookup for checked read"))?;
+        let (kind, digest) = match entry.seen {
+            // The host's globs can hide either kind of node from the script.
+            Seen::Absent => ("stat", None),
+            Seen::Dir => {
+                if !matches!(observed.seen, Seen::Listing { .. }) {
+                    return Err(invalid("directory stat disagrees with lookup"));
+                }
+                ("stat", Some(stat_answer(true, 0)))
+            }
+            Seen::File { .. } => {
+                if observed.seen != entry.seen {
+                    return Err(invalid("checked file disagrees with lookup"));
+                }
+                ("file", observed.answer)
+            }
+            Seen::Listing { .. } => {
+                if observed.listing_moved || observed.seen != entry.seen {
+                    return Err(invalid("directory listing changed or disagrees with lookup"));
+                }
+                ("dir", observed.answer)
+            }
+        };
         let is_reader_tree = entry.root == TREE_ROOT
             || (entry.root.0 >= FIRST_DEP_ROOT
                 && deps.mount_is_reader_tree(usize::from(entry.root.0 - FIRST_DEP_ROOT)));
@@ -948,43 +1021,103 @@ pub fn convert_done_reads<P: Planted<ComptimePlant>>(
             // Non-reader-tree dep mounts are immutable keyed content already bound into `base`.
             continue;
         }
-        let rel = entry.path.as_str();
-        let (subject, digest) = match entry.seen {
-            Seen::File { .. } => {
-                let subject = format!("file:{rel}");
-                let digest = TreeRead::File.answer(tree, rel).map_err(|e| ComptimeScriptError::ReadDigest {
-                    package: package.to_owned(),
-                    subject: subject.clone(),
-                    why: e.0,
-                })?;
-                (subject, digest)
-            }
-            Seen::Listing { .. } => {
-                let subject = format!("dir:{rel}");
-                let digest = TreeRead::Listing.answer(tree, rel).map_err(|e| ComptimeScriptError::ReadDigest {
-                    package: package.to_owned(),
-                    subject: subject.clone(),
-                    why: e.0,
-                })?;
-                (subject, digest)
-            }
-            Seen::Dir => (format!("stat:{rel}"), Some(stat_answer(true, 0))),
-            Seen::Absent => (format!("stat:{rel}"), None),
-        };
-        reads.push(Read { subject, digest });
+        reads.push(Read { subject: format!("{kind}:{rel}"), digest });
     }
-    // Every routed spawn fact (`git:`, `git-scope:`, `pkg-config`, `sw_vers`, `cc-version`,
-    // `absent-program`) was verified against `Host`'s recorded `FactKind::Spawn` entries.
-    let _spawn_fact_count = facts.iter().filter(|f| f.kind == FactKind::Spawn).count();
     for read in spawn_reads {
         reads.push(read.clone());
     }
     reads.sort_by(|a, b| a.subject.cmp(&b.subject));
+    for pair in reads.windows(2) {
+        if pair[0].subject == pair[1].subject && pair[0].digest != pair[1].digest {
+            return Err(ComptimeScriptError::ReadDigest {
+                package: package.to_owned(),
+                subject: pair[0].subject.clone(),
+                why: "different answers for the same replay subject".to_owned(),
+            });
+        }
+    }
     reads.dedup_by(|a, b| a.subject == b.subject);
     if plant.has(ComptimePlant::OmitRead) && !reads.is_empty() {
         reads.pop();
     }
     Ok(reads)
+}
+
+#[cfg(test)]
+#[test]
+fn commit_uses_the_lookup_even_if_the_checkout_moves() {
+    use blaze_build_script::guarded::GuardedVec;
+    use blaze_roots::{Limits, ReadList, ReadListOpts, RelPath};
+    use crate::script_sandbox::RealRoot;
+
+    let dir = blaze_core::temp::TempDir::for_test("blaze-traced-lookup-");
+    fs::write(dir.join("input"), b"old").unwrap();
+    let alloc = blaze_own::testing::heap().alloc();
+    let env = Env { vars: GuardedVec::with_capacity_in(0, alloc) };
+    let tree = Tree::Dir(RealRoot::resolve(&dir).unwrap());
+    let root = ScriptRoot::member("").unwrap();
+    let deps = DepViews::none();
+    let mut driver = TracedDriver::new_planted(
+        "test", &tree, &root, &deps, &env, "target", "host", CMode::Built, None, &[], NoPlant,
+    );
+    let LookupValue::File(bytes) = driver.answer_look(TREE_ROOT, b"input").unwrap() else {
+        panic!("missing input")
+    };
+    assert_eq!(bytes.as_slice(), b"old");
+    let LookupValue::Dir(words) = driver.answer_look(TREE_ROOT, b"").unwrap() else {
+        panic!("missing root")
+    };
+    assert_eq!(words.as_slice(), b"input\0");
+    let roots = [Root { name: "tree", kind: RootKind::Tree { tree: Digest([0; 32]) } }];
+    let roots = Roots::new(&roots).unwrap();
+    let checked = |input, directory| {
+        let mut list = ReadList::new(ReadListOpts { limits: Limits::SHIPPED, alloc });
+        list.push(TREE_ROOT, RelPath::new("input", u32::MAX).unwrap(), input).unwrap();
+        list.push(TREE_ROOT, RelPath::new("", u32::MAX).unwrap(), directory).unwrap();
+        list.under(&roots).unwrap()
+    };
+    let file = |len| Seen::File { digest: Digest(blaze_ids::b3::hash(&bytes)), len };
+    let listing = Seen::Listing { digest: blaze_roots::listing_digest(["input"]).unwrap() };
+    let reads = checked(file(3), listing);
+    fs::write(dir.join("input"), b"new").unwrap();
+    fs::write(dir.join("other"), b"").unwrap();
+    let committed = convert_done_reads("test", &driver.looks, &deps, &reads, &[], NoPlant).unwrap();
+    assert_eq!(committed.len(), 2);
+    assert_eq!(committed[0].subject, "dir:");
+    assert_eq!(committed[0].digest, Some(listing_answer([(b"input".as_slice(), false)])));
+    assert_eq!(committed[1].subject, "file:input");
+    assert_eq!(committed[1].digest, Some(file_answer(b"old")));
+    assert!(matches!(
+        convert_done_reads("test", &driver.looks, &deps, &checked(file(4), listing), &[], NoPlant),
+        Err(ComptimeScriptError::ReadDigest { .. })
+    ));
+    let changed = Seen::Listing { digest: blaze_roots::listing_digest(["input", "other"]).unwrap() };
+    assert!(matches!(
+        convert_done_reads("test", &driver.looks, &deps, &checked(file(3), changed), &[], NoPlant),
+        Err(ComptimeScriptError::ReadDigest { .. })
+    ));
+    assert!(matches!(
+        convert_done_reads("test", &BTreeMap::new(), &deps, &reads, &[], NoPlant),
+        Err(ComptimeScriptError::ReadDigest { .. })
+    ));
+    assert!(matches!(driver.answer_look(TREE_ROOT, b"input"), Err(ComptimeScriptError::ReadDigest { .. })));
+    // A second lookup sees a new entry. Restoring the first answer cannot undo that.
+    assert!(matches!(driver.answer_look(TREE_ROOT, b""), Ok(LookupValue::Dir(_))));
+    fs::remove_file(dir.join("other")).unwrap();
+    assert!(matches!(driver.answer_look(TREE_ROOT, b""), Ok(LookupValue::Dir(_))));
+    let commit = |input, directory| {
+        convert_done_reads("test", &driver.looks, &deps, &checked(input, directory), &[], NoPlant)
+    };
+    assert!(matches!(commit(file(3), listing), Err(ComptimeScriptError::ReadDigest { .. })));
+    assert!(matches!(commit(Seen::Dir, Seen::Dir), Err(ComptimeScriptError::ReadDigest { .. })));
+    let stats = commit(Seen::Absent, Seen::Dir).unwrap();
+    assert_eq!(stats[0].subject, "stat:");
+    assert_eq!(stats[0].digest, Some(stat_answer(true, 0)));
+    assert_eq!(stats[1].subject, "stat:input");
+    assert_eq!(stats[1].digest, None);
+    let hidden = commit(Seen::Absent, Seen::Absent).unwrap();
+    assert_eq!(hidden[0].subject, "stat:");
+    assert_eq!(hidden[0].digest, None);
 }
 
 /// Maps a non-finished [`Ended`] into a [`ComptimeScriptError`].
@@ -1811,7 +1944,6 @@ pub fn run_traced_inproc<'a>(
 }
 
 #[cfg(unix)]
-#[allow(clippy::too_many_arguments)]
 fn process_buffered_frames(
     incoming: &mut CapVec<u8>,
     host: &mut Host<'_, '_>,

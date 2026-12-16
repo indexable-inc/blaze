@@ -37,7 +37,7 @@ use bstd::sync::PublishOnce;
 
 use crate::{
     host::{CallError, CompiledFinding, ExpandError, Limits, Loaded, Runtime, RuntimeError},
-    module::{Exported, ModuleError, ModuleRecord},
+    module::{Exported, ModuleError, ModuleRecord, Source},
     parts::Part,
     record::{
         DirStore, RecordError, base_key,
@@ -132,13 +132,39 @@ impl core::fmt::Display for Finding {
     }
 }
 
+/// A crate label alone never authorizes a patch. Only the elision gate can
+/// grant synthetic exports, including the archive-audited identity macro.
+enum PatchProvenance {
+    Elided(Vec<Exported>),
+    VerifiedRegistry,
+    Unverified,
+}
+
+impl PatchProvenance {
+    fn reached(locked: &crate::module::LockedPackages<'_, '_>, reached: &Reached<'_>) -> Self {
+        match reached.source {
+            Source::Registry { checksum } if !checksum.is_empty()
+                && locked.has_registry_checksum(reached.name, reached.version, checksum)
+                && crate::patches::supports_proc_macro_version(reached.name, reached.version) => Self::VerifiedRegistry,
+            Source::Registry { .. } | Source::Path { .. } | Source::Git { .. } => Self::Unverified,
+        }
+    }
+
+    fn admitted(&self, mode: ComptimePatch) -> bool {
+        match self {
+            Self::Elided(_) | Self::VerifiedRegistry => mode == ComptimePatch::On,
+            Self::Unverified => false,
+        }
+    }
+}
+
 /// One registered macro crate.
 struct MacroCrate {
     key: CrateItemKey,
     /// `name version`.
     label: String,
     module: Result<ModuleRecord, ModuleError>,
-    elided_exports: Option<Vec<Exported>>,
+    provenance: PatchProvenance,
     /// Module store root (`<home>/.blaze`) for late-published modules compiled on demand by a
     /// `MacroModule` task after `ProcRunner` was initialized.
     module_store: Option<std::path::PathBuf>,
@@ -486,10 +512,7 @@ impl<'r> ProcMacros<'r> {
 
     /// Whether the patch is on and holds a patch for `kind` `name` of `macro_crate`.
     fn patched(&self, macro_crate: &MacroCrate, kind: ProcKind, name: &str) -> bool {
-        // A path or git crate can reuse the published name. Its attribute
-        // is not necessarily an identity, so only use the admitted export.
-        self.comptime_patch == ComptimePatch::On
-            && (macro_crate.elided_exports.is_some() || !crate::comptime_patch::is_identity_macro(&macro_crate.label))
+        macro_crate.provenance.admitted(self.comptime_patch)
             && crate::comptime_patch::has_patch(&macro_crate.label, kind, name)
     }
 
@@ -561,25 +584,31 @@ impl<'r> ProcMacros<'r> {
     /// gave it) under `key`, the crate key its definitions carry. A crate with no module is
     /// registered all the same: its calls are refused, and it is reported once.
     pub fn add_crate(&mut self, key: CrateItemKey, name: &str, version: &str, module: Result<ModuleRecord, ModuleError>) {
-        self.add_crate_in(None, key, name, version, module, None);
+        self.add_crate_in(None, key, name, version, module, PatchProvenance::Unverified);
     }
 
     /// Registers synthetic exports after the caller has checked consumer coverage or,
     /// for the identity attribute, verified the complete package against the audited archive.
     pub fn add_elided_crate(&mut self, key: CrateItemKey, name: &str, version: &str) -> bool {
-        if self.comptime_patch != ComptimePatch::On || crate::patches::proc_macro_version_entry(name, version).is_none() {
+        // A bare label (including after trimming an empty version) can list
+        // candidate exports for discovery, but cannot prove a release.
+        if crate::patches::proc_macro_version_entry(name, version).is_none() {
             return false;
         }
         let label = format!("{name} {version}");
         let Some(exports) = crate::comptime_patch::patched_module_exports(&label) else {
             return false;
         };
+        let provenance = PatchProvenance::Elided(exports);
+        if !provenance.admitted(self.comptime_patch) {
+            return false;
+        }
         let missing = ModuleError::Missing {
             name: name.to_owned(),
             version: version.to_owned(),
             key: String::from("elided by comptime patch"),
         };
-        self.add_crate_in(None, key, name, version, Err(missing), Some(exports));
+        self.add_crate_in(None, key, name, version, Err(missing), provenance);
         self.patch_elided_crates.fetch_add(1, Ordering::Relaxed);
         true
     }
@@ -588,15 +617,15 @@ impl<'r> ProcMacros<'r> {
     /// (because a `MacroModule` task is still self-compiling it on demand in the same command),
     /// the first consumer call after `MacroModule` finishes picks up the published module cleanly.
     pub fn add_crate_from_store(&mut self, store: &Path, key: CrateItemKey, name: &str, version: &str, module: Result<ModuleRecord, ModuleError>) {
-        self.add_crate_in(Some(store.to_path_buf()), key, name, version, module, None);
+        self.add_crate_in(Some(store.to_path_buf()), key, name, version, module, PatchProvenance::Unverified);
     }
 
-    fn add_crate_in(&mut self, module_store: Option<std::path::PathBuf>, key: CrateItemKey, name: &str, version: &str, module: Result<ModuleRecord, ModuleError>, elided_exports: Option<Vec<Exported>>) {
+    fn add_crate_in(&mut self, module_store: Option<std::path::PathBuf>, key: CrateItemKey, name: &str, version: &str, module: Result<ModuleRecord, ModuleError>, provenance: PatchProvenance) {
         self.crates.push(MacroCrate {
             key,
             label: format!("{name} {version}"),
             module,
-            elided_exports,
+            provenance,
             module_store,
             published: PublishOnce::new(),
             reported: AtomicBool::new(false),
@@ -625,7 +654,7 @@ impl<'r> ProcMacros<'r> {
         match crate::module::read_module(store, &id) {
             Err(e) if !matches!(e, ModuleError::Missing { .. }) => Err(named(AddWhy::Module(e))),
             module => {
-                self.add_crate_from_store(store, key, reached.name, reached.version, module);
+                self.add_crate_in(Some(store.to_path_buf()), key, reached.name, reached.version, module, PatchProvenance::reached(locked, reached));
                 Ok(key)
             }
         }
@@ -642,9 +671,10 @@ impl<'r> ProcMacros<'r> {
         };
         match krate.resolve_module() {
             Ok(module) => Ok(Some(module.macros.as_slice())),
-            Err(error @ ModuleError::Missing { .. }) if self.comptime_patch == ComptimePatch::On => {
-                krate.elided_exports.as_deref().map(Some).ok_or(error)
-            }
+            Err(error @ ModuleError::Missing { .. }) => match &krate.provenance {
+                PatchProvenance::Elided(exports) => Ok(Some(exports.as_slice())),
+                PatchProvenance::VerifiedRegistry | PatchProvenance::Unverified => Err(error),
+            },
             Err(error) => Err(error),
         }
     }

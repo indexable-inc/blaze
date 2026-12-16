@@ -67,6 +67,8 @@ pub enum ServerError {
     NoSuchSpan { method: Method, handle: u32 },
     /// A `Punct` whose character is not one rustc's lexer makes.
     BadPunct(u8),
+    /// An input group's delimiters do not pair.
+    UnbalancedGroup { at: usize },
     /// A limit of [`ServerLimits`].
     Limit(ProcLimit),
     /// Bytes after a request's last argument.
@@ -107,6 +109,7 @@ impl std::fmt::Display for ServerError {
                 write!(f, "passed `{}` the span {handle}, which the server never gave", method.name())
             }
             ServerError::BadPunct(ch) => write!(f, "made a `Punct` of the byte {ch}, which is no punctuation"),
+            ServerError::UnbalancedGroup { at } => write!(f, "received an unmatched delimiter at token {at}"),
             ServerError::Limit(limit) => write!(f, "went past its {limit:?} limit"),
             ServerError::Trailing { method } => write!(f, "sent `{}` bytes after its last argument", method.name()),
             ServerError::Position { method } => write!(
@@ -280,6 +283,113 @@ fn lit_read(r: &mut Reader<'_>) -> Result<LitKind, Malformed> {
 /// The punctuation rustc's lexer makes one `Punct` of.
 fn is_punct(ch: u8) -> bool {
     b"=<>!~+-*/%^&|@.,;:#$?'".contains(&ch)
+}
+
+/// The source slices needed before expansion lexing (which repairs groups),
+/// also used to discover script modules. Skip trivia, keep quoted text whole,
+/// and split punctuation. The lexer still owns validation of token contents.
+pub(crate) fn source_tokens(text: &str) -> impl Iterator<Item = &str> {
+    source_tokens_in(text, Edition::E2024)
+}
+
+fn source_tokens_in(text: &str, edition: Edition) -> impl Iterator<Item = &str> {
+    fn word(c: char) -> bool {
+        c == '_' || c.is_ascii_alphanumeric() || (!c.is_ascii() && !c.is_whitespace())
+    }
+
+    let mut chars = text.chars();
+    std::iter::from_fn(move || loop {
+        let start = chars.as_str();
+        let ch = chars.next()?;
+        match ch {
+            c if c.is_whitespace() => continue,
+            '/' if chars.as_str().starts_with('/') => {
+                chars.find(|&c| c == '\n')?;
+                continue;
+            }
+            '/' if chars.as_str().starts_with('*') => {
+                chars.next()?;
+                let mut depth = 1usize;
+                while depth != 0 {
+                    let c = chars.next()?;
+                    if c == '/' && chars.as_str().starts_with('*') {
+                        chars.next()?;
+                        depth += 1;
+                    } else if c == '*' && chars.as_str().starts_with('/') {
+                        chars.next()?;
+                        depth -= 1;
+                    }
+                }
+                continue;
+            }
+            '"' | '\'' => {
+                // A character contains one scalar or an escape. An apostrophe
+                // before a word without a closing quote starts a lifetime.
+                let mut look = chars.clone();
+                if ch == '\'' && look.next().is_some_and(word) && !look.as_str().starts_with('\'') {
+                    chars = chars.as_str().trim_start_matches(word).chars();
+                } else {
+                    while let Some(c) = chars.next() {
+                        if c == ch {
+                            break;
+                        }
+                        if c == '\\' {
+                            chars.next();
+                        }
+                    }
+                }
+            }
+            c if word(c) => {
+                let tail = chars.as_str().trim_start_matches(word);
+                let prefix = &start[..start.len() - tail.len()];
+                chars = tail.chars();
+                if matches!(prefix, "r" | "br") || (prefix == "cr" && edition >= Edition::E2021) {
+                    let after = tail.trim_start_matches('#');
+                    if let Some(body) = after.strip_prefix('"') {
+                        let hashes = &tail[..tail.len() - after.len()];
+                        chars = body.chars();
+                        // Each failed match examines only the hashes up to the
+                        // next non-hash byte, so all quote probes together are linear.
+                        while chars.find(|&c| c == '"').is_some() {
+                            if let Some(rest) = chars.as_str().strip_prefix(hashes) {
+                                chars = rest.chars();
+                                break;
+                            }
+                        }
+                    } else if prefix == "r" && tail.starts_with('#') && tail[1..].chars().next().is_some_and(word) {
+                        chars = tail[1..].trim_start_matches(word).chars();
+                    }
+                }
+            }
+            _ => {}
+        }
+        return Some(&start[..start.len() - chars.as_str().len()]);
+    })
+}
+
+fn balanced_source(text: &str, edition: Edition) -> bool {
+    // A bracket after trivia starts an inner attribute, not a shebang.
+    let text = match text.strip_prefix("#!") {
+        Some(rest) if source_tokens_in(rest, edition).next() != Some("[") => {
+            rest.split_once('\n').map_or("", |(_, body)| body)
+        }
+        Some(_) | None => text,
+    };
+    let mut expected = Vec::<char>::new();
+    for token in source_tokens_in(text, edition) {
+        match token {
+            "(" => expected.push(')'),
+            "[" => expected.push(']'),
+            "{" => expected.push('}'),
+            ")" | "]" | "}" => {
+                if expected.pop() != token.chars().next() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    expected.is_empty()
 }
 
 /// Appends `text`'s source form of a literal: its quotes and prefix around the symbol, then the
@@ -461,13 +571,33 @@ impl Server {
     /// (whole groups get a span from their opening to their closing token).
     fn import(&mut self, stream: &TokenStream<'_>, span_of: impl Fn(u32) -> SpanData) -> Result<Vec<Tok, Global>, ServerError> {
         let tokens = stream.tokens();
+        // Pair each opener once, including invisible groups. Searching forward
+        // independently at every opener visits inner tokens once per ancestor.
+        let mut closes = vec![0u32; tokens.len()];
+        let mut stack = Vec::new();
+        for (at, token) in tokens.iter().enumerate() {
+            match token.kind {
+                TokenKind::Open(delim) => stack.push((at, delim)),
+                TokenKind::Close(delim) => {
+                    let (open, expected) = stack.pop().ok_or(ServerError::UnbalancedGroup { at })?;
+                    if delim != expected {
+                        return Err(ServerError::UnbalancedGroup { at });
+                    }
+                    closes[open] = at as u32;
+                }
+                TokenKind::Ident { .. } | TokenKind::Punct { .. } | TokenKind::Literal { .. } => {}
+            }
+        }
+        if let Some((at, _)) = stack.pop() {
+            return Err(ServerError::UnbalancedGroup { at });
+        }
         let mut out = Vec::with_capacity_in(tokens.len(), Global);
         for (i, token) in tokens.iter().enumerate() {
             let i = i as u32;
             let text = stream.text_of(token);
             let tok = match token.kind {
                 TokenKind::Open(delim) => {
-                    let close = stream.close_of(i as usize).map_or(i, |it| it as u32);
+                    let close = closes[i as usize];
                     let open = self.span(span_of(i))?;
                     let close_span = self.span(span_of(close))?;
                     let mut entire = span_of(i);
@@ -907,18 +1037,11 @@ impl Server {
     /// `text` lexed as the edition's tokens, each spanned `call_site`; `None` when it is not
     /// tokens.
     fn from_str(&mut self, text: &str) -> Result<Option<Vec<Tok, Global>>, ServerError> {
-        let Ok(stream) = lex(text, self.edition, self.scratch) else { return Ok(None) };
-        let mut depth = 0usize;
-        for token in stream.tokens() {
-            match token.kind {
-                TokenKind::Open(_) => depth += 1,
-                TokenKind::Close(_) if depth == 0 => return Ok(None),
-                TokenKind::Close(_) => depth -= 1,
-                TokenKind::Literal { kind: LitKind::Err, .. } => return Ok(None),
-                _ => {}
-            }
+        if !balanced_source(text, self.edition) {
+            return Ok(None);
         }
-        if depth != 0 {
+        let Ok(stream) = lex(text, self.edition, self.scratch) else { return Ok(None) };
+        if stream.tokens().iter().any(|t| matches!(t.kind, TokenKind::Literal { kind: LitKind::Err, .. })) {
             return Ok(None);
         }
         let site = SpanData { place: Place::CallSite, hygiene: TokenOrigin::Made(Transparency::Transparent) };
@@ -1136,6 +1259,67 @@ mod tests {
         let mut run_input = Vec::new();
         let server = Server::new(Edition::E2021, ServerLimits::STANDARD, &call, alloc, &mut run_input).expect("the server starts");
         (server, alloc)
+    }
+
+    #[test]
+    fn source_tokens_preserves_module_names_and_quoted_paths() {
+        let src = r##"/* mod fake; */ #[path = r#"foo/[mod x;]/file.rs"#] mod r#type;"##;
+        let tokens: Vec<_> = super::source_tokens(src).collect();
+        assert_eq!(tokens, ["#", "[", "path", "=", r##"r#"foo/[mod x;]/file.rs"#"##, "]", "mod", "r#type", ";"]);
+    }
+
+    #[test]
+    fn balance_respects_shebangs_and_edition_specific_prefixes() {
+        use super::balanced_source;
+
+        assert!(balanced_source("#!/bin/tool (\nfn f() {}", Edition::E2021));
+        assert!(!balanced_source("#! [cfg(]", Edition::E2021));
+        assert!(!balanced_source("#!/bin/tool\n(", Edition::E2021));
+        assert!(balanced_source(r#"re"(""#, Edition::E2021));
+        assert!(balanced_source(r#"re"\"(""#, Edition::E2021));
+        assert!(balanced_source(r#"cr"\"(""#, Edition::E2018));
+        assert!(!balanced_source(r#"cr"\"(""#, Edition::E2021));
+
+        let (mut server, _) = start_server("", ProcKind::FnLike);
+        assert!(server.from_str("#!/bin/tool (\nfn f() {}").expect("bridge succeeds").is_some());
+        // Expansion lexing refuses Blaze regex literals even when delimiters balance.
+        assert!(server.from_str(r#"re"(""#).expect("bridge succeeds").is_none());
+    }
+
+    #[test]
+    fn from_str_refuses_delimiters_that_expansion_lexing_would_repair() {
+        let (mut server, _) = start_server("", ProcKind::FnLike);
+        for src in ["(1", ")", "([)", "(]", "{ [ } ]", "{ /* } */", r##"r#"{ "#]"##] {
+            assert!(server.from_str(src).expect("bridge succeeds").is_none(), "{src}");
+        }
+        for src in [
+            r##"("(", r#"["#, '(', /* /* ( */ */ 1)"##,
+            r###"[br##"("] "##, cr#"}"#, b')', '\'', '\u{28}']"###,
+            r#"{"\"}", b"\"", c"["}"#,
+            "fn f<'a>(x: &'a str) { // ]\n 'outer: loop { break 'outer; } }",
+            "({[]})",
+        ] {
+            assert!(server.from_str(src).expect("bridge succeeds").is_some(), "{src}");
+        }
+    }
+
+    #[test]
+    fn import_pairs_every_nested_group_with_its_own_endpoints() {
+        use super::Place;
+
+        let depth = 2000u32;
+        let src = format!("{}x{}", "(".repeat(depth as usize), ")".repeat(depth as usize));
+        let (server, _) = start_server(&src, ProcKind::FnLike);
+        let place = |id: SpanId| server.spans[id as usize - 1].place;
+        for lo in 0..depth {
+            let hi = 2 * depth - lo;
+            let Tok::Open { open, close, entire, .. } = server.input[lo as usize] else {
+                panic!("missing opener at {lo}");
+            };
+            assert_eq!(place(open), Place::Input { lo, hi: lo });
+            assert_eq!(place(close), Place::Input { lo: hi, hi });
+            assert_eq!(place(entire), Place::Input { lo, hi });
+        }
     }
 
     fn produce_literal(kind: LitKind, text: &str) -> blaze_expand::TokenStream<'static> {

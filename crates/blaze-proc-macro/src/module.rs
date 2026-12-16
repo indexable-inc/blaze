@@ -136,6 +136,19 @@ impl<'l, 'a, A: core::alloc::Allocator + Copy> LockedPackages<'l, 'a, A> {
         LockedPackages { lock, corrections, alloc }
     }
 
+    pub(crate) fn has_registry_checksum(&self, name: &str, version: &str, checksum: &str) -> bool {
+        self.lock.named(name).any(|id| {
+            let package = self.lock.package(id);
+            match (&package.source, &package.checksum) {
+                (LockSource::Registry { .. }, Checksum::Sha256(sum)) => {
+                    sum.as_str() == checksum && display_eq(&package.version, version)
+                }
+                (LockSource::Registry { .. }, Checksum::Absent)
+                | (LockSource::Path | LockSource::Git { .. }, Checksum::Sha256(_) | Checksum::Absent) => false,
+            }
+        })
+    }
+
     /// The digest of the macro crate `name` `version`'s dependency closure as the lock pins it
     /// (the `deps` line of [`identity`]): every package reachable from it through the lock's
     /// `dependencies` lists, the crate itself left out, each as `name version pin` (the
@@ -560,7 +573,7 @@ pub(crate) fn sorted_unit_features<'u, 'a>(
     features
 }
 
-/// Folds the resolved host unit-graph dependency closure's unified feature sets (bound to
+/// Folds the host root's effective edition and the dependency closure's editions and features (bound to
 /// each package's source pin — registry checksum/source, git commit+URL, or path files digest)
 /// into a proc-macro crate's `deps` digest so enabling, removing, or swapping features across
 /// dependencies (including same-name/same-version packages from different sources and dependency
@@ -616,14 +629,15 @@ pub fn deps_with_unit_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
         } else {
             None
         };
-        let Some(matched_root) = matched else {
+        let missing_root = || {
             let root_pkg = lock.package(package);
             let version = format_scratch(scratch_alloc, format_args!("{}", root_pkg.version));
-            return Err(ClosureError::ProcMacroRootMissing {
+            ClosureError::ProcMacroRootMissing {
                 name: root_pkg.name.as_str().to_owned(),
                 version: version.0.as_str().to_owned(),
-            });
+            }
         };
+        let matched_root = matched.ok_or_else(missing_root)?;
         let root_idx = match matched_root {
             MatchedRoot::Exact(i) | MatchedRoot::Superset(i) => i,
         };
@@ -649,35 +663,48 @@ pub fn deps_with_unit_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
                 }
             }
         };
-        let push_build_script = |u: &blaze_unit_graph::Unit<'_>,
-                                 visited: &mut [bool],
-                                 stack: &mut CapVec<usize>| {
-            if let Some(bs_id) = u.build_script
-                && let Some(slot) = visited.get_mut(bs_id.index())
-                && !*slot
-            {
-                *slot = true;
-                if let Some(bs_unit) = unit_graph.units.get(bs_id.index()) {
-                    push_deps(bs_unit, visited, stack);
-                }
-            }
-        };
-        if let Some(slot) = visited.get_mut(root_idx) {
-            *slot = true;
-        }
-        if let Some(root_u) = unit_graph.units.get(root_idx) {
-            push_deps(root_u, &mut visited, &mut stack);
-            push_build_script(root_u, &mut visited, &mut stack);
-        }
+        // Both matches carry an index from enumerating this same immutable graph.
+        let root_u = &unit_graph.units[root_idx];
+        visited[root_idx] = true;
         let mut path_cache: Scratch<'_, Option<Guarded<'_, CapString>>> =
             Scratch::with_capacity(lock.packages.len());
         for _ in 0..lock.packages.len() {
             path_cache.push(None);
         }
         let mut rows = Scratch::new();
-        if matches!(matched_root, MatchedRoot::Superset(_))
-            && let Some(root_u) = unit_graph.units.get(root_idx)
-        {
+        // PackageEdition has two independent inputs to compilation. Preserve both even
+        // when a Blaze edition shares its Rust syntax year with another edition.
+        let append_edition = |row: &mut CapString, unit: &blaze_unit_graph::Unit<'_>| {
+            with alloc = scratch_alloc {
+                format_into(row, format_args!("{}", unit.edition.syntax));
+                if let Some(blaze) = unit.edition.blaze {
+                    format_into(row, format_args!("/{blaze}"));
+                }
+            }
+        };
+        // A build script shares its owner's source pin, but compiles as a separate unit.
+        // Bind its edition to every owner even when its dependencies were visited already.
+        let visit_unit = |row: &mut CapString, u: &blaze_unit_graph::Unit<'_>,
+                          visited: &mut [bool], stack: &mut CapVec<usize>| -> Result<(), ClosureError> {
+            append_edition(row, u);
+            push_deps(u, visited, stack);
+            if let Some(id) = u.build_script {
+                let script = unit_graph.units.get(id.index()).ok_or_else(missing_root)?;
+                with alloc = scratch_alloc {
+                    row.push_str(" build-script-edition:");
+                }
+                append_edition(row, script);
+                if !visited[id.index()] {
+                    visited[id.index()] = true;
+                    push_deps(script, visited, stack);
+                }
+            }
+            Ok(())
+        };
+        let mut edition = guard(CapString::from_str("root-unit-edition "), scratch_alloc);
+        visit_unit(&mut edition.0, root_u, &mut visited, &mut stack)?;
+        rows.push(edition);
+        if matches!(matched_root, MatchedRoot::Superset(_)) {
             let rfeats = sorted_unit_features(root_u);
             let mut row = guard(CapString::from_str("root-unit-features "), scratch_alloc);
             for (i, f) in rfeats.iter().enumerate() {
@@ -690,15 +717,15 @@ pub fn deps_with_unit_features<S: AsRef<str>, D: AsRef<str>, A: core::alloc::All
         }
         while let Some(idx) = stack.pop() {
             let Some(u) = unit_graph.units.get(idx) else { continue };
-            push_deps(u, &mut visited, &mut stack);
-            push_build_script(u, &mut visited, &mut stack);
             let ufeats = sorted_unit_features(u);
             let kind_word = match u.kind {
                 blaze_unit_graph::UnitKind::ProcMacro => "proc-macro",
                 _ => "lib",
             };
             let pkg = lock.package(u.package);
-            let mut row = format_scratch(scratch_alloc, format_args!("{} {} {} ", u.name.as_str(), u.version.as_str(), kind_word));
+            let mut row = format_scratch(scratch_alloc, format_args!("{} {} {} edition:", u.name.as_str(), u.version.as_str(), kind_word));
+            visit_unit(&mut row.0, u, &mut visited, &mut stack)?;
+            row.0.push(' ');
             match (&pkg.checksum, &pkg.source) {
                 (Checksum::Sha256(sum), _) => {
                     format_into(&mut row.0, format_args!("checksum:{} {}", sum.as_str(), pkg.source_text.as_str()));
@@ -1174,24 +1201,18 @@ mod header_tests {
     }
 
     #[cfg(feature = "runtime")]
-    #[test]
-    fn deps_with_unit_features_invalidates_when_dep_feature_changes() {
+    fn demo_graph<'a>(alloc: Alloc<'a>) -> (Lock<'a>, blaze_unit_graph::UnitGraph<'a>) {
         use blaze_manifest::lock::LockId;
         use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
-        let alloc = blaze_own::testing::heap().alloc();
 
         let lock_text = "version = 4\n\n\
             [[package]]\nname = \"demo_pm\"\nversion = \"0.1.0\"\ndependencies = [\"dep_helper\"]\n\n\
             [[package]]\nname = \"dep_helper\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"1111111111111111111111111111111111111111111111111111111111111111\"\n";
         let lock = Lock::read(lock_text.as_bytes(), alloc).expect("lock");
 
-        let mk_unit_graph = |dep_feats_in: &[&str]| {
+        let graph = {
             let mut pm_deps = graph_column(alloc);
             pm_deps.push(UnitDep { name: Text::from_str_in("dep_helper", alloc), unit: UnitId(1) });
-            let mut dep_feats = graph_column(alloc);
-            for f in dep_feats_in {
-                dep_feats.push(Text::from_str_in(f, alloc));
-            }
             let mut units = graph_column(alloc);
             units.push(Unit {
                 package: LockId(0),
@@ -1219,7 +1240,7 @@ mod header_tests {
                 edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
                 crate_name: Text::from_str_in("dep_helper", alloc),
                 root: Text::from_str_in("src/lib.rs", alloc),
-                features: dep_feats,
+                features: graph_column(alloc),
                 cfg: graph_column(alloc),
                 deps: graph_column(alloc),
                 build_script: None,
@@ -1228,11 +1249,56 @@ mod header_tests {
             UnitGraph { units, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) }
         };
 
-        let ug_on = mk_unit_graph(&["extra_feat"]);
-        let ug_off = mk_unit_graph(&[]);
-        let d_on = deps_with_unit_features("same-lock-closure", &lock, &ug_on, LockId(0), &[] as &[&str], |_| None::<&str>, alloc).expect("d_on");
-        let d_off = deps_with_unit_features("same-lock-closure", &lock, &ug_off, LockId(0), &[] as &[&str], |_| None::<&str>, alloc).expect("d_off");
+        (lock, graph)
+    }
+
+    #[cfg(feature = "runtime")]
+    #[test]
+    fn deps_with_unit_features_invalidates_when_dep_feature_changes() {
+        use blaze_manifest::lock::LockId;
+        let alloc = blaze_own::testing::heap().alloc();
+        let (lock, mut graph) = demo_graph(alloc);
+        let d_off = deps_with_unit_features("same-lock-closure", &lock, &graph, LockId(0), &[] as &[&str], |_| None::<&str>, alloc).expect("d_off");
+        graph.units[1].features.push(blaze_unit_graph::Text::from_str_in("extra_feat", alloc));
+        let d_on = deps_with_unit_features("same-lock-closure", &lock, &graph, LockId(0), &[] as &[&str], |_| None::<&str>, alloc).expect("d_on");
         assert_ne!(d_on.as_str(), d_off.as_str(), "proc-macro deps digest must change when a dep feature toggles");
+    }
+
+    #[cfg(feature = "runtime")]
+    #[test]
+    fn effective_editions_invalidate_deps_and_module_key_for_exact_and_superset_roots() {
+        use blaze_manifest::lock::LockId;
+        use blaze_unit_graph::{Text, UnitGraph};
+        let alloc = blaze_own::testing::heap().alloc();
+        let (lock, mut graph) = demo_graph(alloc);
+        let keys = |graph: &UnitGraph<'_>| {
+            let deps = deps_with_unit_features(
+                "same-lock-closure", &lock, graph, LockId(0), &[] as &[&str], |_| None::<&str>, alloc,
+            ).expect("demo host closure");
+            let key = module_key(&CrateId {
+                name: "demo_pm",
+                version: "0.1.0",
+                source: Source::Path { files_sha256: "unchanged" },
+                deps: deps.as_str(),
+                features: &[],
+                compiler: "same-compiler",
+            });
+            (deps, key)
+        };
+        for superset in [false, true] {
+            if superset {
+                graph.units[0].features.push(Text::from_str_in("unified", alloc));
+            }
+            let (deps, key) = keys(&graph);
+            for index in [0, 1] {
+                let old = graph.units[index].edition;
+                graph.units[index].edition = edition::PackageEdition::of_manifest("2024").expect("2024");
+                let (changed_deps, changed_key) = keys(&graph);
+                assert_ne!(deps.as_str(), changed_deps.as_str(), "unit {index}, superset {superset}");
+                assert_ne!(key, changed_key, "unit {index}, superset {superset}");
+                graph.units[index].edition = old;
+            }
+        }
     }
 
     #[cfg(feature = "runtime")]
@@ -1380,7 +1446,7 @@ mod header_tests {
         units.push(mk_unit(1, "dep_lib", UnitKind::Lib, &[], &[], Some(2)));
         units.push(mk_unit(1, "dep_lib", UnitKind::BuildScript, &[], &[("bs_helper", 3)], None));
         units.push(mk_unit(2, "bs_helper", UnitKind::Lib, &[], &[], None));
-        let ug = UnitGraph { units, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) };
+        let mut ug = UnitGraph { units, resolver: Resolver::V2, meta: graph_column(alloc), left_out: graph_column(alloc) };
 
         // 1. Mismatched feature set (asking for ["feat_b"] when unit_graph only has ["feat_a"])
         //    must return `Err(ClosureError::ProcMacroRootMissing)` instead of folding another variant.
@@ -1401,6 +1467,21 @@ mod header_tests {
             d_v2.as_str(),
             "editing a dependency build-script's path helper must move the proc-macro key"
         );
+        let original = ug.units[2].edition;
+        ug.units[2].edition = edition::PackageEdition::of_manifest("2024").expect("2024");
+        let script_changed = deps_with_unit_features(
+            "base", &lock, &ug, LockId(0), &["feat_a"], |id| (id == LockId(2)).then_some("helper-v1"), alloc,
+        ).expect("changed build-script edition");
+        assert_ne!(d_v1.as_str(), script_changed.as_str(), "linked build-script edition must enter the digest");
+        ug.units[2].edition = original;
+        for owner in [0, 1] {
+            let original = ug.units[owner].build_script;
+            ug.units[owner].build_script = Some(UnitId(4));
+            let missing = deps_with_unit_features("base", &lock, &ug, LockId(0), &["feat_a"], |_| Some("helper-v1"), alloc)
+                .expect_err("dangling build-script link must be rejected");
+            assert_eq!(missing, err_mismatch);
+            ug.units[owner].build_script = original;
+        }
 
         // 3. Unpinned/missing digest for a reachable path dependency must return `Err(ClosureError::Unpinned)`
         //    instead of silently succeeding with `"path:unpinned"`.

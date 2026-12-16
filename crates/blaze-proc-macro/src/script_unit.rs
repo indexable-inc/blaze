@@ -612,22 +612,185 @@ fn script_deps_digest_inner<'a, S: AsRef<str>, E>(
     }
 }
 
-/// Relative paths under a package directory that contribute to a workspace-member or path
-/// package's build script (`Cargo.toml`, `script_root`, top-level `*.rs` and `*.bl`, and any such files under
-/// `script_root`'s parent directory when that directory is neither `""` nor `"src"`). Never
-/// descends into `src/`, `tests/`, `benches/`, or `examples/`, so ordinary edits to library or
-/// binary sources do not recompile `build.rs` (rule 60) while edits to `build.rs`, its helper
-/// modules, or `Cargo.toml` immediately invalidate the build-script module key (rule 21).
+/// Split after an opening delimiter. Literals are single tokens, so delimiters
+/// inside a quoted path or macro argument never affect the depth.
+fn script_group<'a, 's>(tokens: &'a [&'s str]) -> (&'a [&'s str], &'a [&'s str]) {
+    let mut depth = 0usize;
+    for (i, token) in tokens.iter().enumerate() {
+        match *token {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" if depth == 0 => return (&tokens[..i], &tokens[i + 1..]),
+            ")" | "]" | "}" => depth -= 1,
+            _ => {}
+        }
+    }
+    (tokens, &[])
+}
+
+/// The bridge scanner keeps literals atomic and drops comments. Walk only declarations,
+/// retaining a path attribute across other attributes and restricted visibility.
+fn script_modules(
+    file: &Path,
+    explicit_path_anchor: bool,
+    text: &str,
+    mut visit: impl FnMut(&Path, bool) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let parent = file.parent().expect("a package-relative script file");
+    let stem = file.file_stem().expect("a script file has a stem");
+    let module_dir = if explicit_path_anchor || stem == "mod" { parent.to_owned() } else { parent.join(stem) };
+    let tokens: Vec<&str> = crate::server::source_tokens(text).collect();
+    let mut rest = tokens.as_slice();
+    let mut paths = Vec::new();
+    let mut use_default = true;
+    let mut dirs = vec![module_dir];
+    let mut in_inline = false;
+    let mut scopes = Vec::new();
+    while !rest.is_empty() {
+        match rest {
+            [ident, "!", "(" | "[" | "{", more @ ..]
+                if ident.starts_with('_') || ident.starts_with(char::is_alphabetic) =>
+            {
+                paths.clear();
+                use_default = true;
+                rest = script_group(more).1;
+            }
+            ["#", "[", more @ ..] => {
+                let (attr, tail) = script_group(more);
+                rest = tail;
+                if let ["path", "=", literal] = attr {
+                    paths.push(*literal);
+                    use_default = false;
+                } else if let ["cfg_attr", "(", args @ .., ")"] = attr {
+                    // Only attributes after the predicate can set a path. Enter nested
+                    // cfg_attr lists, skipping predicates and unrelated attribute groups.
+                    let mut args = args;
+                    while !args.is_empty() {
+                        args = match args {
+                            [",", "path", "=", literal, tail @ ..] => {
+                                paths.push(*literal);
+                                tail
+                            }
+                            [",", "cfg_attr", "(", tail @ ..] => tail,
+                            ["(" | "[" | "{", tail @ ..] => script_group(tail).1,
+                            _ => &args[1..],
+                        };
+                    }
+                }
+            }
+            ["pub", "(", more @ ..] => {
+                let Some(end) = more.iter().position(|&t| t == ")") else { break };
+                rest = &more[end + 1..];
+            }
+            ["pub", more @ ..] => rest = more,
+            ["mod", name, ";" | "{", more @ ..] => {
+                let name = name.strip_prefix("r#").unwrap_or(*name);
+                let mut children = Vec::new();
+                for literal in paths.drain(..) {
+                    let mut decoded = String::new();
+                    if !blaze_expand::decode_str_literal(literal, |ch| decoded.push(ch)) {
+                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("invalid #[path] in {}", file.display())));
+                    }
+                    for dir in &dirs {
+                        let base = if in_inline { dir.as_path() } else { parent };
+                        if rest[2] == "{" {
+                            children.push(base.join(&decoded));
+                        } else {
+                            visit(&base.join(&decoded), true)?;
+                        }
+                    }
+                }
+                if use_default {
+                    for dir in &dirs {
+                        if rest[2] == "{" {
+                            children.push(dir.join(name));
+                        } else {
+                            let sibling = (!in_inline && dir != parent).then_some(parent);
+                            for base in std::iter::once(dir.as_path()).chain(sibling) {
+                                let child = base.join(name);
+                                for ext in ["rs", "bl"] {
+                                    visit(&child.with_extension(ext), false)?;
+                                    visit(&child.join("mod").with_extension(ext), false)?;
+                                }
+                            }
+                        }
+                    }
+                }
+                if rest[2] == "{" {
+                    scopes.push(Some((std::mem::replace(&mut dirs, children), in_inline)));
+                    in_inline = true;
+                }
+                use_default = true;
+                rest = more;
+            }
+            _ => {
+                paths.clear();
+                use_default = true;
+                if rest[0] == "{" {
+                    scopes.push(None);
+                } else if rest[0] == "}" {
+                    if let Some(Some((outer, was_inline))) = scopes.pop() {
+                        dirs = outer;
+                        in_inline = was_inline;
+                    }
+                }
+                rest = &rest[1..];
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolve only package-local module files. Missing candidates are normal for alternative
+/// spellings and cfg-disabled modules. Check both lexical traversal and symlink targets.
+fn script_module_file(pkg: &Path, rel: &Path) -> std::io::Result<Option<(String, PathBuf)>> {
+    use std::io::{Error, ErrorKind};
+    use std::path::Component;
+
+    let escape = || Error::new(ErrorKind::PermissionDenied, format!("script module escapes package: {}", rel.display()));
+    let mut normalized = PathBuf::new();
+    for part in rel.components() {
+        match part {
+            Component::Normal(name) => normalized.push(name),
+            Component::CurDir => {}
+            Component::ParentDir if normalized.pop() => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return Err(escape()),
+        }
+    }
+    let full = match pkg.join(rel).canonicalize() {
+        Ok(full) => full,
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    full.strip_prefix(pkg).map_err(|_| escape())?;
+    if !full.metadata()?.is_file() {
+        return Ok(None);
+    }
+    // A symlink followed by ".." can change the meaning of lexical normalization.
+    // Never reopen a normalized name that resolves to a different file.
+    if normalized != rel && pkg.join(&normalized).canonicalize()? != full {
+        return Err(escape());
+    }
+    let name = normalized.to_str().ok_or_else(|| Error::new(ErrorKind::InvalidData, format!("non-UTF-8 script path: {}", rel.display())))?;
+    Ok(Some((name.replace(std::path::MAIN_SEPARATOR, "/"), full)))
+}
+
+/// Hash the manifest, top-level sources, dedicated script directory and the transitive
+/// module files of the script. Ordinary library and test edits stay out of the key unless
+/// the script names those files.
 pub fn script_files_digest(pkg_dir: &Path, script_root: &str) -> Result<String, std::io::Error> {
-    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let package = pkg_dir.canonicalize()?;
+    let (root, canonical) = script_module_file(&package, Path::new(script_root))?.ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, format!("missing script root: {}", package.join(script_root).display()))
+    })?;
+    let mut seen = std::collections::BTreeMap::<String, Option<String>>::new();
     let mut add_path = |rel: &str| {
         let norm = rel.trim_start_matches("./");
         if !norm.is_empty() {
-            seen.insert(norm.to_owned());
+            seen.insert(norm.to_owned(), None);
         }
     };
     add_path("Cargo.toml");
-    add_path(script_root);
+    add_path(&root);
     for entry in std::fs::read_dir(pkg_dir)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -636,9 +799,8 @@ pub fn script_files_digest(pkg_dir: &Path, script_root: &str) -> Result<String, 
             add_path(s);
         }
     }
-    let script_rel = script_root.trim_start_matches("./");
-    if let Some((parent, _)) = script_rel.rsplit_once('/').filter(|&(parent, _)| {
-        !parent.is_empty() && parent != "src" && !parent.starts_with("src/")
+    if let Some((parent, _)) = root.rsplit_once('/').filter(|&(parent, _)| {
+        !matches!(parent.split('/').next(), Some("src" | "tests" | "benches" | "examples"))
     }) {
         let mut stack = vec![parent.to_owned()];
         while let Some(dir_rel) = stack.pop() {
@@ -659,11 +821,63 @@ pub fn script_files_digest(pkg_dir: &Path, script_root: &str) -> Result<String, 
             }
         }
     }
-    // `BTreeSet<String>` iterates in ascending byte order of relative path.
+    // Only ancestors form cycles. Two aliases of one file can have different
+    // child directories, as can default and explicit paths to the same file.
+    enum Pending {
+        Enter { rel: String, canonical: PathBuf, explicit_path_anchor: bool },
+        Leave(PathBuf),
+    }
+    let mut visited_canonical = std::collections::BTreeSet::new();
+    let mut scanned = std::collections::BTreeSet::new();
+    let mut checked = std::collections::BTreeSet::new();
+    let mut pending = vec![Pending::Enter { rel: root, canonical, explicit_path_anchor: true }];
+    while let Some(step) = pending.pop() {
+        match step {
+            Pending::Leave(canonical) => {
+                visited_canonical.remove(&canonical);
+            }
+            Pending::Enter { rel, canonical, explicit_path_anchor } => {
+                // Preserve link spelling even for identical targets. Trailing slashes
+                // distinguish these sorted records from ordinary source files.
+                for part in Path::new(&rel).ancestors() {
+                    if part.as_os_str().is_empty() || !checked.insert(part.to_owned()) {
+                        break;
+                    }
+                    let path = package.join(part);
+                    if path.symlink_metadata()?.is_symlink() {
+                        let target = std::fs::read_link(&path)?;
+                        let local = target.strip_prefix(&package).or_else(|_| target.strip_prefix(pkg_dir)).unwrap_or(&target);
+                        let text = local.to_str().ok_or_else(|| {
+                            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("non-UTF-8 link target: {}", path.display()))
+                        })?;
+                        seen.insert(format!("{}/", part.display()), Some(text.replace(std::path::MAIN_SEPARATOR, "/")));
+                    }
+                }
+                let source = seen.entry(rel.clone()).or_default();
+                if !visited_canonical.contains(&canonical) && scanned.insert((rel.clone(), explicit_path_anchor)) {
+                    visited_canonical.insert(canonical.clone());
+                    pending.push(Pending::Leave(canonical));
+                    if source.is_none() {
+                        *source = Some(std::fs::read_to_string(package.join(&rel))?);
+                    }
+                    let text = source.as_deref().expect("script source loaded");
+                    script_modules(Path::new(&rel), explicit_path_anchor, text, |candidate, explicit_path_anchor| {
+                        if let Some((rel, canonical)) = script_module_file(&package, candidate)? {
+                            pending.push(Pending::Enter { rel, canonical, explicit_path_anchor });
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+        }
+    }
+    // Keep the wire order independent of discovery order.
     let mut hasher = crate::module::FilesHasher::new();
-    for norm in seen.iter() {
-        let full = pkg_dir.join(norm);
-        let bytes = std::fs::read(&full)?;
+    for (norm, source) in seen {
+        let bytes = match source {
+            Some(text) => text.into_bytes(),
+            None => std::fs::read(pkg_dir.join(&norm))?,
+        };
         hasher.update_file(norm.as_str(), bytes.as_slice());
     }
     Ok(blaze_hex::Hex(&hasher.finish()).to_string())
@@ -777,7 +991,6 @@ pub const PRODUCED_ID_PREFIX: &str = "producer ";
 ///
 /// Two matching records in the selected tier are a typed refusal (`Ambiguous`), never the first in
 /// the listing's order.
-#[allow(clippy::too_many_arguments)]
 fn module_where(
     store: &Path,
     name: &str,
@@ -900,7 +1113,6 @@ fn package(unit: &Unit<'_>) -> String {
 /// the `links` metadata of the served unit's
 /// direct dependencies ([`dep_metadata`] of each of [`links_inputs`]); it is in the
 /// environment, so in the run's key.
-#[allow(clippy::too_many_arguments)]
 pub fn prepare<'a>(
     runtime: &ScriptRuntime,
     setting: &Setting<'_>,
@@ -917,7 +1129,6 @@ pub fn prepare<'a>(
 /// [`prepare`] with `views`, the read-only mounts of the script's `links` dependencies
 /// ([`dep_mount::view`], brief S1); `deps` are then the values as the script sees them
 /// ([`dep_mount::Viewed::values`]).
-#[allow(clippy::too_many_arguments)]
 pub fn prepare_viewing<'a>(
     runtime: &ScriptRuntime,
     setting: &Setting<'_>,
@@ -936,7 +1147,6 @@ pub fn prepare_viewing<'a>(
 /// `OUT_DIR` configuration are made from it): the cfg of the crate of the list the run is for
 /// (ruling D115 (2): a macro-side run sees wasm32-wasip1's atoms, with `setting.target` that
 /// triple). `None`: the served unit's cfg as the graph holds it.
-#[allow(clippy::too_many_arguments)]
 pub fn prepare_viewing_on<'a>(
     runtime: &ScriptRuntime,
     setting: &Setting<'_>,
@@ -996,7 +1206,6 @@ pub fn prepare_viewing_on<'a>(
 }
 
 /// `script`'s outputs, using the same execution tiers as [`crate::native_unit::native_outputs`].
-#[allow(clippy::too_many_arguments)]
 pub fn outputs<'a>(
     _runtime: &ScriptRuntime,
     setting: &Setting<'_>,
@@ -1014,7 +1223,6 @@ pub fn outputs<'a>(
 /// [`outputs`] for a script whose `links` dependencies' runs are `producers` (each with its
 /// `links`), so the paths in `deps` are served natively (laid read-only under the run's folder,
 /// brief N8).
-#[allow(clippy::too_many_arguments)]
 pub fn outputs_viewing<'a>(
     runtime: &ScriptRuntime,
     setting: &Setting<'_>,
@@ -1031,7 +1239,6 @@ pub fn outputs_viewing<'a>(
 
 /// [`outputs_viewing`] for the side whose cfg is `side_cfg`. Refused when `side_cfg` names a
 /// cross-target side (`setting.target != setting.host`, [`UnitScriptError::NativeOnSide`]).
-#[allow(clippy::too_many_arguments)]
 pub fn outputs_viewing_on<'a>(
     _runtime: &ScriptRuntime,
     setting: &Setting<'_>,
@@ -1144,7 +1351,6 @@ pub fn served_links<'g, 'r: 'g>(graph: &UnitGraph<'_>, script: UnitId, given: &'
 /// runs `given` of its `links` closure ([`served_links`]): THE run a command's `Script` task and
 /// the census's exporter both make, wasm or native as [`placed`] says, the producers' files
 /// served to either alike.
-#[allow(clippy::too_many_arguments)]
 pub fn outputs_given<'a>(
     runtime: &ScriptRuntime,
     setting: &Setting<'_>,
@@ -2123,6 +2329,96 @@ mod tests {
                 "fallback mode must call path_files at most once for LockId({pkg_idx})"
             );
         }
+    }
+
+    #[test]
+    fn script_digest_follows_declared_modules_only_and_breaks_cycles() {
+        let dir = env::temp_dir().join(format!("blaze-script-modules-{}", process::id()));
+        for folder in ["helper", "top", "custom/inner", "src"] {
+            fs::create_dir_all(dir.join(folder)).expect("script folder");
+        }
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"s\"\nbuild = \"entry.rs\"\n").expect("manifest");
+        fs::write(dir.join("entry.rs"), r##"
+            mod /* outer /* nested */ */ helper;
+            mod top;
+            #[path = "custom/foo.rs"] pub(crate) mod alternate;
+            mod choices {
+                #[cfg_attr(all(), path = "config.rs")]
+                #[cfg_attr(any(), cfg_attr(all(), path = "other.rs"))]
+                mod configured;
+            }
+            const A: &str = stringify!(#[path = "../x.rs"] mod x;);
+            const B: &str = stringify![#[path = "../y.rs"] mod y;];
+            const C: &str = stringify!{#[path = "../z.rs"] mod z;};
+            // #[path = "src/lib.rs"] mod ignored;
+            /* mod src; */
+            const TEXT: &str = r#"#[path = "src/lib.rs"] mod ignored;"#;
+            fn main() {}
+        "##).expect("entry");
+        fs::write(dir.join("helper/mod.rs"), "mod sub;").expect("helper");
+        fs::write(dir.join("helper/sub.rs"), "#[path = \"../entry.rs\"] mod cycle;").expect("cycle");
+        fs::write(dir.join("top.rs"), "mod leaf;").expect("top");
+        fs::write(dir.join("top/leaf.bl"), "").expect("leaf");
+        fs::write(dir.join("custom/foo.rs"), "mod inner { mod leaf; }").expect("custom");
+        fs::write(dir.join("custom/inner/leaf.rs"), "").expect("inline child");
+        fs::create_dir_all(dir.join("choices")).expect("conditional folder");
+        fs::write(dir.join("choices/config.rs"), "").expect("conditional");
+        fs::write(dir.join("choices/other.rs"), "").expect("nested conditional");
+        fs::write(dir.join("choices/configured.rs"), "").expect("default");
+        fs::write(dir.join("src/lib.rs"), "").expect("library");
+        let digest = || super::script_files_digest(&dir, "entry.rs").expect("digest");
+        let mut before = digest();
+        fs::write(dir.join("src/lib.rs"), "// unrelated").expect("library edit");
+        assert_eq!(before, digest());
+        for file in [
+            "helper/mod.rs", "helper/sub.rs", "top/leaf.bl", "custom/foo.rs",
+            "custom/inner/leaf.rs", "choices/config.rs", "choices/other.rs", "choices/configured.rs",
+        ] {
+            let path = dir.join(file);
+            let source = fs::read_to_string(&path).expect("module");
+            fs::write(path, format!("{source}\n// edited")).expect("module edit");
+            let after = digest();
+            assert_ne!(before, after, "ignored change to {file}");
+            before = after;
+        }
+        fs::remove_dir_all(dir).expect("clean up");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn script_digest_tracks_alias_children_and_identical_link_retargets() {
+        use std::os::unix::fs::symlink;
+
+        let dir = env::temp_dir().join(format!("blaze-script-links-{}", process::id()));
+        fs::create_dir_all(dir.join("custom")).expect("script folder");
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"s\"\n").expect("manifest");
+        fs::write(dir.join("build.rs"), r#"#[path = "custom/foo.rs"] mod helper;"#).expect("entry");
+        for file in ["a.rs", "b.rs"] {
+            fs::write(dir.join(file), "mod child;").expect("link target");
+        }
+        let link = dir.join("custom/foo.rs");
+        symlink("../a.rs", &link).expect("link");
+        fs::write(dir.join("custom/child.rs"), "").expect("child");
+        let digest = || super::script_files_digest(&dir, "build.rs").expect("digest");
+        let before = digest();
+        fs::write(dir.join("custom/child.rs"), "// edited").expect("child edit");
+        let edited = digest();
+        assert_ne!(before, edited);
+        fs::remove_file(&link).expect("unlink");
+        symlink("../b.rs", &link).expect("retarget");
+        assert_ne!(edited, digest());
+        fs::remove_dir_all(dir).expect("clean up");
+    }
+
+    #[test]
+    fn script_digest_rejects_module_escape_even_for_missing_files() {
+        let dir = env::temp_dir().join(format!("blaze-script-escape-{}", process::id()));
+        fs::create_dir_all(&dir).expect("script folder");
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"s\"\n").expect("manifest");
+        fs::write(dir.join("build.rs"), r#"#[path = "../outside.rs"] mod helper;"#).expect("entry");
+        let error = super::script_files_digest(&dir, "build.rs").expect_err("outside package");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        fs::remove_dir_all(dir).expect("clean up");
     }
 
     #[test]

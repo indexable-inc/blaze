@@ -369,6 +369,8 @@ impl ast::ArrayExpr {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum LiteralKind {
     String(ast::String),
+    FString(SyntaxToken),
+    RegexString(SyntaxToken),
     ByteString(ast::ByteString),
     CString(ast::CString),
     IntNumber(ast::IntNumber),
@@ -384,6 +386,8 @@ macro_rules! literal_kind {
             INT_NUMBER => LiteralKind::IntNumber(ast::IntNumber { syntax: $token }),
             FLOAT_NUMBER => LiteralKind::FloatNumber(ast::FloatNumber { syntax: $token }),
             STRING => LiteralKind::String(ast::String { syntax: $token }),
+            F_STRING => LiteralKind::FString($token),
+            REGEX_STRING => LiteralKind::RegexString($token),
             BYTE_STRING => LiteralKind::ByteString(ast::ByteString { syntax: $token }),
             C_STRING => LiteralKind::CString(ast::CString { syntax: $token }),
             CHAR => LiteralKind::Char(ast::Char { syntax: $token }),
