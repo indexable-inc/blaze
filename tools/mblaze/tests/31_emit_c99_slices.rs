@@ -58,6 +58,33 @@ fn counted(calls: &mut usize, value: usize) -> usize {
     value
 }
 
+fn destination<'a>(calls: &mut usize, block: &'a mut [u8; 32]) -> &'a mut [u8; 32] {
+    *calls += 1;
+    block
+}
+
+fn replace_array() {
+    let mut block = [0u8; 32];
+    let mut value = [0u8; 32];
+    for i in 0..32usize {
+        block[i] = i as u8;
+        value[i] = 100u8 + i as u8;
+    }
+    let old = core::mem::replace(&mut block, value);
+    for i in 0..32usize {
+        assert_eq!(old[i], i as u8);
+        assert_eq!(block[i], 100u8 + i as u8);
+    }
+    // Saving the old array and installing its replacement share one destination.
+    let mut calls = 0usize;
+    let previous = core::mem::replace(destination(&mut calls, &mut block), old);
+    assert_eq!(calls, 1usize);
+    for i in 0..32usize {
+        assert_eq!(previous[i], 100u8 + i as u8);
+        assert_eq!(block[i], i as u8);
+    }
+}
+
 fn lane_total(input: Option<usize>, calls: &mut usize) -> usize {
     let widths: &[usize] = match input {
         Some(n) => {

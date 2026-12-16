@@ -9425,21 +9425,14 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
                     }
                     return mb_str_empty();
                 }
-                MbStr dst = emit_expr(em, e->args[0]);
-                MbStr src = emit_expr(em, e->args[1]);
-                MbStr tmp = em_fresh_tmp(em, "_mb_rep");
-                em_indent(em);
-                push_c_decl(em->out, e->resolved_ty, tmp);
-                mb_strbuf_push_cstr(em->out, " = *(");
-                mb_strbuf_push_str(em->out, dst);
-                mb_strbuf_push_cstr(em->out, ");\n");
-                em_indent(em);
-                mb_strbuf_push_cstr(em->out, "*(");
-                mb_strbuf_push_str(em->out, dst);
-                mb_strbuf_push_cstr(em->out, ") = ");
-                mb_strbuf_push_str(em->out, src);
-                mb_strbuf_push_cstr(em->out, ";\n");
-                return tmp;
+                /* Evaluate both arguments once, in order, before reading the old value. */
+                const MbExpr *arg = e->args[0];
+                MbStr dst = emit_value_temp(em, arg->resolved_ty, emit_expr(em, arg));
+                MbStr src = emit_value_temp(em, e->resolved_ty, emit_expr_as(em, e->args[1], e->resolved_ty));
+                MbStr place = emit_deref_value(em, dst);
+                MbStr old = emit_value_temp(em, e->resolved_ty, place);
+                emit_element_copy(em, e->resolved_ty, place, src, old, false);
+                return old;
             }
             if (e->rt_method == MB_RT_STR_FROM_UTF8 || e->rt_method == MB_RT_STR_FROM_UTF8_UNCHECKED) {
                 const MbItem *en;
