@@ -205,6 +205,7 @@ const SC_NPROCESSORS_ONLN: std::ffi::c_int = 58;
 /// `os.cpu_count()`: `sysconf(_SC_NPROCESSORS_ONLN)`, as Python 3.13 asks it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn cpu_count() -> Result<i64, String> {
+    // SAFETY: POSIX declares sysconf as long sysconf(int).
     unsafe extern "C" {
         fn sysconf(name: std::ffi::c_int) -> std::ffi::c_long;
     }
@@ -226,11 +227,12 @@ fn cpu_count() -> Result<i64, String> {
 /// use are what a per-core measure divides by.
 #[cfg(target_os = "linux")]
 fn cores() -> Result<i64, String> {
+    // SAFETY: Linux uses int for pid_t, size_t for the byte count and a pointer to the CPU mask.
     unsafe extern "C" {
         fn sched_getaffinity(pid: std::ffi::c_int, size: usize, mask: *mut std::ffi::c_ulong) -> std::ffi::c_int;
     }
     let mut mask = [std::ffi::c_ulong::MIN; 128 / std::mem::size_of::<std::ffi::c_ulong>()];
-    // SAFETY: cpu_set_t is 1024 bits aligned for unsigned long. Pass the full byte size.
+    // SAFETY: mask is aligned for unsigned long and writable for the supplied byte count.
     if unsafe { sched_getaffinity(0, std::mem::size_of_val(&mask), mask.as_mut_ptr()) } != 0 {
         return Err(format!("sched_getaffinity of this process: {}", std::io::Error::last_os_error()));
     }
