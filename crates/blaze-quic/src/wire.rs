@@ -41,7 +41,7 @@ pub enum PacketHeader {
         version: u32,
         dcid: ConnectionId,
         scid: ConnectionId,
-        /// Start of packet number field inside the packet slice.
+        /// Start of the packet number, or the token for a v1 Retry.
         pn_offset: usize,
         /// End of this coalesced packet inside the UDP datagram slice.
         packet_end: usize,
@@ -94,7 +94,7 @@ pub fn inspect_packet(datagram: &[u8], local_cid_len: usize) -> Result<PacketHea
             // Version Negotiation lists one or more versions. A v1 Retry has
             // a nonempty token followed by its 16-byte integrity tag.
             if (version == 0 && (remaining == 0 || remaining % 4 != 0))
-                || (version == QUIC_VERSION_1 && remaining <= 16)
+                || (version == QUIC_VERSION_1 && remaining <= AEAD_TAG_LEN)
             {
                 return Err(());
             }
@@ -276,10 +276,31 @@ pub fn write_long_packet<A: core::alloc::Allocator>(
     keys: &QuicPacketKeys,
     out: &mut Vec<u8, A>,
 ) {
-    if ty == LongPacketType::Retry || pn > MAX_PACKET_NUMBER || pad_to_min_total > 65_527 {
+    write_long_packet_with_token(ty, dcid, scid, &[], pn, payload, pad_to_min_total, keys, out);
+}
+
+/// Include the Retry token in both the Initial header and the authenticated data.
+pub(crate) fn write_long_packet_with_token<A: core::alloc::Allocator>(
+    ty: LongPacketType,
+    dcid: &ConnectionId,
+    scid: &ConnectionId,
+    token: &[u8],
+    pn: u64,
+    payload: &[u8],
+    pad_to_min_total: usize,
+    keys: &QuicPacketKeys,
+    out: &mut Vec<u8, A>,
+) {
+    if ty == LongPacketType::Retry || pn > MAX_PACKET_NUMBER || pad_to_min_total > 65_527
+        || token.len() > 65_527 || (ty != LongPacketType::Initial && !token.is_empty())
+    {
         return;
     }
-    let header_so_far = 7 + dcid.len() + scid.len() + usize::from(ty == LongPacketType::Initial);
+    let token_len = VarInt::from_u32(token.len() as u32);
+    let mut header_so_far = 7 + dcid.len() + scid.len();
+    if ty == LongPacketType::Initial {
+        header_so_far += token_len.encoded_len() + token.len();
+    }
     let unpadded = 4 + payload.len() + AEAD_TAG_LEN;
     // Find the smallest legal length including padding. At a varint width
     // transition reducing padding by the full width delta can undershoot.
@@ -310,11 +331,12 @@ pub fn write_long_packet<A: core::alloc::Allocator>(
     out.extend_from_slice(dcid.as_bytes());
     out.push(scid.len() as u8);
     out.extend_from_slice(scid.as_bytes());
-    if ty == LongPacketType::Initial {
-        out.push(0); // token length = 0
-    }
-
     let mut len_buf = [0u8; 8];
+    if ty == LongPacketType::Initial {
+        let n = token_len.encode(&mut len_buf).expect("8 bytes hold VarInt");
+        out.extend_from_slice(&len_buf[..n]);
+        out.extend_from_slice(token);
+    }
     let lb_n = length.encode(&mut len_buf).expect("8 bytes hold VarInt");
     out.extend_from_slice(&len_buf[..lb_n]);
 
@@ -411,6 +433,7 @@ const TP_ACTIVE_CID_LIMIT: u64 = 0x0e;
 const TP_INITIAL_SCID: u64 = 0x0f;
 const TP_RETRY_SCID: u64 = 0x10;
 const TP_MAX_DATAGRAM_FRAME_SIZE: u64 = 0x20;
+const MIN_ACTIVE_CID_LIMIT: u64 = 2;
 
 /// Decoded QUIC transport parameters (RFC 9000 §18.2).
 #[derive(Clone, Copy, Debug)]
@@ -427,6 +450,7 @@ pub struct TransportParams {
     pub initial_max_streams_uni: u64,
     pub ack_delay_exponent: u64,
     pub max_ack_delay_ms: u64,
+    pub active_connection_id_limit: u64,
     pub max_datagram_frame_size: Option<u64>,
 }
 
@@ -445,6 +469,7 @@ impl Default for TransportParams {
             initial_max_streams_uni: 0,
             ack_delay_exponent: 3,
             max_ack_delay_ms: 25,
+            active_connection_id_limit: MIN_ACTIVE_CID_LIMIT,
             max_datagram_frame_size: None,
         }
     }
@@ -473,9 +498,8 @@ impl TransportParams {
             initial_max_stream_data_uni: cfg.initial_max_stream_data,
             initial_max_streams_bidi: cfg.initial_max_streams_bidi,
             initial_max_streams_uni: cfg.initial_max_streams_uni,
-            ack_delay_exponent: 3,
-            max_ack_delay_ms: 25,
             max_datagram_frame_size: cfg.max_datagram_frame_size,
+            ..Self::default()
         }
     }
 
@@ -487,6 +511,7 @@ impl TransportParams {
             || self.initial_max_streams_uni > MAX_STREAM_COUNT
             || self.ack_delay_exponent > 20
             || self.max_ack_delay_ms >= 1 << 14
+            || self.active_connection_id_limit < MIN_ACTIVE_CID_LIMIT
         {
             return None;
         }
@@ -543,6 +568,9 @@ impl TransportParams {
         put_param_varint(out, &mut pos, TP_INITIAL_MAX_STREAMS_UNI, self.initial_max_streams_uni)?;
         put_param_varint(out, &mut pos, TP_ACK_DELAY_EXPONENT, self.ack_delay_exponent)?;
         put_param_varint(out, &mut pos, TP_MAX_ACK_DELAY, self.max_ack_delay_ms)?;
+        if self.active_connection_id_limit != MIN_ACTIVE_CID_LIMIT {
+            put_param_varint(out, &mut pos, TP_ACTIVE_CID_LIMIT, self.active_connection_id_limit)?;
+        }
         if let Some(scid) = self.initial_scid {
             put_param_bytes(out, &mut pos, TP_INITIAL_SCID, scid.as_bytes())?;
         }
@@ -555,18 +583,36 @@ impl TransportParams {
     /// Decode transport parameters from TLS extension `0x0039` payload, enforcing RFC 9000 §18
     /// duplicate-ID rejection and value range bounds.
     pub fn decode(bytes: &[u8]) -> Result<Self, TransportErrorCode> {
-        Self::decode_inner(bytes, None)
+        Self::decode_inner(bytes, None, None)
+    }
+
+    /// RFC 9000 §7.4.1 excludes connection IDs and ACK timing from 0-RTT state.
+    pub(crate) fn decode_remembered(bytes: &[u8]) -> Result<Self, TransportErrorCode> {
+        let defaults = Self::default();
+        Ok(Self {
+            orig_dcid: None,
+            initial_scid: None,
+            ack_delay_exponent: defaults.ack_delay_exponent,
+            max_ack_delay_ms: defaults.max_ack_delay_ms,
+            ..Self::decode(bytes)?
+        })
     }
 
     pub(crate) fn decode_for_peer(
         bytes: &[u8],
         local_side: Side,
+        expected_retry_scid: Option<ConnectionId>,
     ) -> Result<Self, TransportErrorCode> {
-        Self::decode_inner(bytes, Some(local_side))
+        Self::decode_inner(bytes, Some(local_side), expected_retry_scid)
     }
 
-    fn decode_inner(mut bytes: &[u8], local_side: Option<Side>) -> Result<Self, TransportErrorCode> {
+    fn decode_inner(
+        mut bytes: &[u8],
+        local_side: Option<Side>,
+        expected_retry_scid: Option<ConnectionId>,
+    ) -> Result<Self, TransportErrorCode> {
         let mut tp = Self::default();
+        let mut retry_scid = None;
         // TLS bounds the extension. Each ID and length require at least one byte each.
         if bytes.len() > MAX_QUIC_TRANSPORT_PARAMS_LEN {
             return Err(TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
@@ -577,10 +623,9 @@ impl TransportParams {
             let (id, n1) = VarInt::decode(bytes).ok_or(TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?;
             bytes = &bytes[n1..];
             let id_val = id.into_inner();
-            // This endpoint never sends or accepts Retry.
-            if (local_side == Some(Side::Server)
-                && matches!(id_val, TP_ORIG_DCID | TP_STATELESS_RESET_TOKEN | TP_PREFERRED_ADDRESS))
-                || (local_side.is_some() && id_val == TP_RETRY_SCID)
+            if local_side == Some(Side::Server)
+                && matches!(id_val,
+                    TP_ORIG_DCID | TP_STATELESS_RESET_TOKEN | TP_PREFERRED_ADDRESS | TP_RETRY_SCID)
             {
                 return Err(TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
             }
@@ -625,9 +670,11 @@ impl TransportParams {
                     }
                 }
                 TP_ACTIVE_CID_LIMIT => {
-                    if read_vi(val)? < 2 {
+                    let limit = read_vi(val)?;
+                    if limit < MIN_ACTIVE_CID_LIMIT {
                         return Err(TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
                     }
+                    tp.active_connection_id_limit = limit;
                 }
                 TP_PREFERRED_ADDRESS => {
                     // IPv4 + port, IPv6 + port, CID length and CID, reset token.
@@ -638,9 +685,10 @@ impl TransportParams {
                     }
                 }
                 TP_RETRY_SCID => {
-                    if ConnectionId::from_slice(val).is_none() {
-                        return Err(TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
-                    }
+                    retry_scid = Some(
+                        ConnectionId::from_slice(val)
+                            .ok_or(TransportErrorCode::TRANSPORT_PARAMETER_ERROR)?,
+                    );
                 }
                 TP_MAX_UDP_PAYLOAD => {
                     let v = read_vi(val)?;
@@ -699,7 +747,12 @@ impl TransportParams {
         }
         let ids = &mut seen_ids[..seen_count];
         ids.sort_unstable();
-        if ids.windows(2).any(|pair| pair[0] == pair[1]) {
+        // RFC 9000 §7.3 requires presence exactly when a Retry was accepted.
+        // A zero-length CID remains distinct from an absent parameter.
+        if (local_side.is_some() && retry_scid != expected_retry_scid)
+            || (tp.initial_scid == Some(ConnectionId::empty()) && ids.contains(&TP_PREFERRED_ADDRESS))
+            || ids.windows(2).any(|pair| pair[0] == pair[1])
+        {
             return Err(TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
         }
         Ok(tp)
@@ -730,6 +783,64 @@ impl TransportParams {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod transport_parameter_tests {
+    use super::{ConnectionId, Side, TransportParams};
+
+    #[test]
+    fn retry_scid_must_match_accepted_retry() {
+        let cid = ConnectionId::from_slice(&[42]);
+        let raw = &[0x10, 1, 42];
+        assert!(TransportParams::decode_for_peer(raw, Side::Client, cid).is_ok());
+        assert!(TransportParams::decode_for_peer(raw, Side::Server, cid).is_err());
+        assert!(TransportParams::decode_for_peer(raw, Side::Client, None).is_err());
+        assert!(TransportParams::decode_for_peer(&[], Side::Client, cid).is_err());
+        assert!(TransportParams::decode_for_peer(&[0x10, 1, 43], Side::Client, cid).is_err());
+        assert!(TransportParams::decode_for_peer(
+            &[0x10, 1, 42, 0x40, 0x10, 1, 42], Side::Client, cid,
+        ).is_err());
+        assert!(TransportParams::decode_for_peer(
+            &[0x10, 0], Side::Client, Some(ConnectionId::empty()),
+        ).is_ok());
+    }
+
+    #[test]
+    fn zero_length_server_cid_forbids_preferred_address_in_either_order() {
+        let mut raw = [0u8; 46];
+        raw[..2].copy_from_slice(&[0x0d, 42]);
+        raw[26] = 1;
+        raw[44] = 0x0f;
+        assert!(TransportParams::decode(&raw[..44]).is_ok());
+        assert!(TransportParams::decode(&raw).is_err());
+        raw.rotate_right(2);
+        assert!(TransportParams::decode(&raw).is_err());
+    }
+
+    #[test]
+    fn zero_rtt_remembers_active_cid_limit() {
+        assert_eq!(TransportParams::decode_remembered(&[]).unwrap().active_connection_id_limit, 2);
+        let mut tp = TransportParams::decode_remembered(&[0x0e, 1, 7]).unwrap();
+        assert_eq!(tp.active_connection_id_limit, 7);
+        let mut buf = [0u8; 128];
+        let len = tp.encode(&mut buf).unwrap();
+        assert_eq!(TransportParams::decode(&buf[..len]).unwrap().active_connection_id_limit, 7);
+        tp.active_connection_id_limit = 1;
+        assert!(tp.encode(&mut buf).is_none());
+    }
+
+    #[test]
+    fn zero_rtt_remembers_flow_control_without_cids_or_ack_settings() {
+        let tp = TransportParams::decode_remembered(&[
+            0, 1, 42, 0x0f, 1, 43, 0x10, 1, 44, 0x0a, 1, 2, 0x0b, 1, 13, 4, 1, 47,
+        ]).unwrap();
+        assert_eq!(tp.orig_dcid, None);
+        assert_eq!(tp.initial_scid, None);
+        assert_eq!(tp.ack_delay_exponent, 3);
+        assert_eq!(tp.max_ack_delay_ms, 25);
+        assert_eq!(tp.initial_max_data, 47);
     }
 }
 

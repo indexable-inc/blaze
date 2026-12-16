@@ -107,8 +107,8 @@ pub struct Ticket<'a> {
     pub issued_unix_s: u64,
     /// How long after `issued_unix_s` the server takes it.
     pub lifetime_s: u32,
-    /// The ticket, its secret and the server's transport parameters in `blaze-tls`'s native
-    /// `QuicTicketData` layout. Secret: whoever has them can resume as this client.
+    /// Opaque resumption state including the PSK. Storage must protect both confidentiality
+    /// and integrity. The context digest avoids accidental reuse across trust policies.
     pub bytes: Vec<u8, SharedAlloc<'a>>,
 }
 
@@ -132,6 +132,7 @@ struct Kept<'a> {
 /// The client's TLS 1.3 tickets, by server name, held directly in the endpoint's allocator.
 pub(crate) struct Tickets<'a> {
     by_server: FixedVec<Kept<'a>, MOST_TICKET_SERVERS>,
+    trust: [u8; 32],
 }
 
 impl fmt::Debug for Tickets<'_> {
@@ -152,8 +153,29 @@ fn push_evicting<T, const N: usize>(into: &mut FixedVec<T, N>, value: T) -> usiz
 }
 
 impl<'a> Tickets<'a> {
-    fn new() -> Self {
-        Self { by_server: FixedVec::new() }
+    fn new(trust: &Trust) -> Self {
+        // A resumed handshake skips certificate verification. A change of trust
+        // policy must force a fresh handshake before application data can flow.
+        let mut hash = blaze_sha256::Sha256::new();
+        match trust {
+            Trust::Pinned(pins) => {
+                hash.update(b"h3 pins");
+                for pin in pins.iter() {
+                    hash.update(pin);
+                }
+            }
+            Trust::Roots(roots) => {
+                hash.update(b"h3 roots");
+                for root in roots.certificate_hashes() {
+                    hash.update(root);
+                }
+            }
+        }
+        Self { by_server: FixedVec::new(), trust: hash.finish() }
+    }
+
+    fn context(&self, server_name: &str) -> [u8; 32] {
+        blaze_sha256::Sha256::new().update(&self.trust).update(server_name.as_bytes()).finish()
     }
 
     fn keep(
@@ -182,11 +204,15 @@ impl<'a> Tickets<'a> {
     ) -> Option<Ticket<'a>> {
         let mut raw = [0u8; MAX_SERIALIZED_TICKET_LEN];
         let n = value.encode(&mut raw)?;
+        let mut bytes = Vec::with_capacity_in(4 + 32 + n, alloc);
+        bytes.extend_from_slice(b"H3T1");
+        bytes.extend_from_slice(&self.context(server_name));
+        bytes.extend_from_slice(&raw[..n]);
         let ticket = Ticket {
             server_name: String::from_str_in(server_name, alloc),
             issued_unix_s: value.issued_unix_s,
             lifetime_s: value.lifetime_s,
-            bytes: Vec::from_slice_in(&raw[..n], alloc),
+            bytes,
         };
         self.keep(server_name, value, alloc);
         Some(ticket)
@@ -203,7 +229,13 @@ impl<'a> Tickets<'a> {
                 ),
             ));
         }
-        let value = QuicTicketData::decode(ticket.bytes.as_slice()).ok_or_else(|| {
+        let bytes = ticket.bytes.as_slice();
+        let (context, raw) = match bytes.strip_prefix(b"H3T1") {
+            Some(rest) if rest.len() >= 32 => rest.split_at(32),
+            Some(_) => return Err(config_error(alloc, format_args!("truncated HTTP/3 ticket context"))),
+            None => (&[][..], bytes),
+        };
+        let value = QuicTicketData::decode(raw).ok_or_else(|| {
             config_error(
                 alloc,
                 format_args!(
@@ -221,7 +253,11 @@ impl<'a> Tickets<'a> {
                 format_args!("ticket for {} has inconsistent times or a non-h3 ALPN", ticket.server_name),
             ));
         }
-        self.keep(ticket.server_name.as_str(), OwnBox::new_in(value, alloc), alloc);
+        // Legacy tickets have no context. Treat them and tickets for a
+        // different server or policy as expired, even for a 0-RTT request.
+        if context == &self.context(ticket.server_name.as_str())[..] {
+            self.keep(ticket.server_name.as_str(), OwnBox::new_in(value, alloc), alloc);
+        }
         Ok(())
     }
 
@@ -302,7 +338,7 @@ pub(crate) fn client<'a>(
     };
     let tp = transport(&config.transport, alloc)?;
     let quic = blaze_quic::ClientConfig::new(tls, verifier, tp);
-    Ok(Client { quic, tickets: Tickets::new() })
+    Ok(Client { quic, tickets: Tickets::new(&config.trust) })
 }
 
 /// `serverCertificateHashes` verifier implementing [`blaze_tls::CertVerifier`].

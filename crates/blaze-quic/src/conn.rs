@@ -26,7 +26,7 @@ use crate::wire::{
     decode_frame, inspect_packet, put_ack, put_connection_close_app,
     put_connection_close_transport, put_crypto, put_datagram, put_max_data, put_max_stream_data,
     put_max_streams, put_reset_stream, put_stop_sending, put_stream, unprotect_and_open,
-    write_long_packet, write_short_packet,
+    write_long_packet, write_long_packet_with_token, write_short_packet,
 };
 
 const INITIAL_RTT: Duration = Duration::from_millis(333);
@@ -218,13 +218,18 @@ impl<'a> CryptoRecv<'a> {
         Self { next_offset: 0, buffered_bytes: 0, chunks: BTreeMap::new_in(alloc), alloc }
     }
 
-    fn insert(&mut self, offset: u64, data: &[u8]) -> Result<(), TransportErrorCode> {
+    fn insert(&mut self, offset: u64, data: &[u8], past_level: bool) -> Result<(), TransportErrorCode> {
         let end = offset
             .checked_add(data.len() as u64)
             .filter(|&end| end <= crate::varint::VARINT_MAX)
             .ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;
         if data.is_empty() || end <= self.next_offset {
             return Ok(());
+        }
+        // RFC 9001 §4.1.3 permits retransmissions, but no extension of a
+        // completed CRYPTO stream, even if there is a gap before these bytes.
+        if past_level {
+            return Err(TransportErrorCode::PROTOCOL_VIOLATION);
         }
         // Reject far-future gaps beyond the bounded CRYPTO buffer window.
         if end.saturating_sub(self.next_offset) > MAX_CRYPTO_BUFFER_BYTES as u64 {
@@ -678,11 +683,127 @@ enum TlsRole<'a> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CloseCode {
+    Application(VarInt),
+    Transport(TransportErrorCode),
+}
+
+impl CloseCode {
+    fn encode<A: core::alloc::Allocator>(
+        self,
+        space: PnSpaceId,
+        reason: &[u8],
+        frame_limit: usize,
+        out: &mut Vec<u8, A>,
+    ) {
+        match self {
+            Self::Application(code) if space == PnSpaceId::AppData => {
+                put_connection_close_app(out, code, reason);
+            }
+            // RFC 9000 §10.2.3: never expose application details at lower levels.
+            Self::Application(_) => {
+                put_connection_close_transport(out, TransportErrorCode::APPLICATION_ERROR, &[]);
+            }
+            Self::Transport(code) => {
+                // A large Retry token may leave little room for an Initial.
+                // Drop the entire reason to avoid splitting a UTF-8 code point.
+                let reason = if reason.len() + 12 > frame_limit { &[][..] } else { reason };
+                put_connection_close_transport(out, code, reason);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum CloseState {
     Open,
-    Closing { is_app: bool, code: u64, deadline: Duration, need_send: bool, rx_count: u32 },
+    Closing { code: CloseCode, deadline: Duration, next: Option<PnSpaceId>, rx_count: u32 },
     Draining { deadline: Duration },
     Drained,
+}
+
+struct AcceptedRetry<'a> {
+    source_connection_id: ConnectionId,
+    token: Vec<u8, SharedAlloc<'a>>,
+}
+
+// RFC 9001 §6.5. Reordering can lower the smallest current PN and raise
+// the largest previous PN, but the two ranges must never overlap.
+#[derive(Default)]
+struct PhaseBounds {
+    previous_floor: u64,
+    current_floor: u64,
+    current_min: Option<u64>,
+}
+
+impl PhaseBounds {
+    fn advance(&mut self, largest: Option<u64>, pn: u64) {
+        self.previous_floor = self.current_floor;
+        self.current_floor = largest.map_or(0, |n| n + 1);
+        self.current_min = Some(pn);
+    }
+
+    fn record_current(&mut self, pn: u64) -> bool {
+        if pn < self.current_floor {
+            return false;
+        }
+        self.current_min = Some(self.current_min.map_or(pn, |n| n.min(pn)));
+        true
+    }
+
+    fn record_previous(&mut self, pn: u64) -> bool {
+        if pn < self.previous_floor || self.current_min.is_none_or(|n| pn >= n) {
+            return false;
+        }
+        self.current_floor = self.current_floor.max(pn + 1);
+        true
+    }
+}
+
+#[cfg(test)]
+mod epoch_tests {
+    use super::{CloseCode, CryptoRecv, PhaseBounds, PnSpaceId, TransportErrorCode, VarInt, Vec};
+
+    #[test]
+    fn application_close_details_only_appear_in_one_rtt() {
+        let mut payload = Vec::new_in(blaze_own::testing::heap().shared());
+        let code = CloseCode::Application(VarInt::from_u32(42));
+        for space in [PnSpaceId::Initial, PnSpaceId::Handshake] {
+            code.encode(space, b"bye", 20, &mut payload);
+            assert_eq!(payload.as_slice(), &[0x1c, 0x0c, 0, 0]);
+            payload.clear();
+        }
+        code.encode(PnSpaceId::AppData, b"bye", 20, &mut payload);
+        assert_eq!(payload.as_slice(), b"\x1d\x2a\x03bye");
+    }
+
+    #[test]
+    fn past_crypto_level_only_permits_retransmission() {
+        let alloc = blaze_own::testing::heap().shared();
+        let mut recv = CryptoRecv::new(alloc);
+        recv.insert(0, b"hello", false).unwrap();
+        let mut bytes = Vec::new_in(alloc);
+        recv.drain_contiguous(&mut bytes);
+        recv.insert(2, b"llo", true).unwrap();
+        assert_eq!(recv.insert(4, b"o!", true), Err(TransportErrorCode::PROTOCOL_VIOLATION));
+        assert_eq!(recv.insert(77, b"x", true), Err(TransportErrorCode::PROTOCOL_VIOLATION));
+        assert_eq!(recv.buffered_bytes, 0);
+    }
+
+    #[test]
+    fn reordered_phase_ranges_can_shrink_the_gap_but_never_overlap() {
+        let mut bounds = PhaseBounds::default();
+        bounds.advance(Some(8), 20);
+        assert!(bounds.record_current(16));
+        assert!(!bounds.record_previous(17));
+        assert!(bounds.record_previous(13));
+        assert!(!bounds.record_current(12));
+        assert!(bounds.record_current(14));
+        bounds.advance(Some(20), 25);
+        assert!(!bounds.record_previous(13));
+        assert!(bounds.record_previous(22));
+        assert!(!bounds.record_current(22));
+    }
 }
 
 /// A single sans-IO QUIC connection (RFC 9000 / 9001 / 9002 / 9221).
@@ -693,6 +814,7 @@ pub struct Connection<'a> {
     local_cid: ConnectionId,
     orig_dcid: ConnectionId,
     remote_cid: ConnectionId,
+    retry: Option<AcceptedRetry<'a>>,
     peer_scid_locked: bool,
     has_authenticated_pkt: bool,
     addr_validated: bool,
@@ -710,7 +832,9 @@ pub struct Connection<'a> {
     handshake_keys: Option<QuicKeyPair>,
     one_rtt_keys: Option<QuicKeyPair>,
     one_rtt_key_phase: bool,
-    previous_remote_keys: Option<(QuicPacketKeys, u64, Duration)>,
+    previous_remote_keys: Option<(QuicPacketKeys, Duration)>,
+    phase_bounds: PhaseBounds,
+    next_one_rtt_keys: Option<QuicKeyPair>,
 
     // CRYPTO buffers per level.
     crypto_send: [CryptoSend<'a>; 3], // Initial=0, Handshake=1, OneRtt=2
@@ -850,7 +974,7 @@ impl<'a> Connection<'a> {
         let has_0rtt = tls.has_0rtt();
         let remembered_tp = tls
             .peer_transport_params()
-            .map(TransportParams::decode)
+            .map(TransportParams::decode_remembered)
             .transpose()
             .map_err(|_| ConnectError::Tls(TlsError::Handshake(
                 blaze_tls::HandshakeError::MalformedMessage("cached QUIC parameters"),
@@ -932,6 +1056,7 @@ impl<'a> Connection<'a> {
             local_cid: open.local_cid,
             orig_dcid: open.orig_dcid,
             remote_cid: open.remote_cid,
+            retry: None,
             peer_scid_locked: open.side == Side::Server,
             has_authenticated_pkt: false,
             addr_validated: open.side == Side::Client,
@@ -948,6 +1073,8 @@ impl<'a> Connection<'a> {
             one_rtt_keys: None,
             one_rtt_key_phase: false,
             previous_remote_keys: None,
+            phase_bounds: PhaseBounds::default(),
+            next_one_rtt_keys: None,
             crypto_send: [CryptoSend::new(alloc), CryptoSend::new(alloc), CryptoSend::new(alloc)],
             crypto_recv: [CryptoRecv::new(alloc), CryptoRecv::new(alloc), CryptoRecv::new(alloc)],
             spaces: [PnSpace::new(alloc), PnSpace::new(alloc), PnSpace::new(alloc)],
@@ -1096,10 +1223,9 @@ impl<'a> Connection<'a> {
         let drain_dur = self.pto_duration(true).saturating_mul(3);
         self.close_reason = CloseReason::from_bytes(reason);
         self.close_state = CloseState::Closing {
-            is_app: true,
-            code: error_code.into_inner(),
+            code: CloseCode::Application(error_code),
             deadline: now.saturating_add(drain_dur),
-            need_send: true,
+            next: Some(PnSpaceId::Initial),
             rx_count: 0,
         };
         self.emit_lost(ConnectionError::LocallyClosed);
@@ -1113,10 +1239,9 @@ impl<'a> Connection<'a> {
         let close_reason = CloseReason::from_bytes(reason);
         self.close_reason = close_reason.clone();
         self.close_state = CloseState::Closing {
-            is_app: false,
-            code: code.into_inner(),
+            code: CloseCode::Transport(code),
             deadline: now.saturating_add(drain_dur),
-            need_send: true,
+            next: Some(PnSpaceId::Initial),
             rx_count: 0,
         };
         self.emit_lost(ConnectionError::TransportError(TransportError {
@@ -1257,7 +1382,7 @@ impl<'a> Connection<'a> {
             consider(space.loss_time);
             consider(space.ack_due);
         }
-        if let Some((_, _, expiry)) = &self.previous_remote_keys {
+        if let Some((_, expiry)) = &self.previous_remote_keys {
             consider(Some(*expiry));
         }
         consider(self.pto_deadline().map(|(_, due)| due));
@@ -1281,7 +1406,7 @@ impl<'a> Connection<'a> {
             CloseState::Open => {}
         }
 
-        if self.previous_remote_keys.as_ref().is_some_and(|(_, _, expiry)| now >= *expiry) {
+        if self.previous_remote_keys.as_ref().is_some_and(|(_, expiry)| now >= *expiry) {
             self.previous_remote_keys = None;
         }
 
@@ -1334,7 +1459,6 @@ impl<'a> Connection<'a> {
             ConnectionEvent::Datagram { now, remote, bytes } => {
                 let consumed = self.handle_datagram_inner(now, remote, bytes.as_slice(), None);
                 if let Some(nonce) = consumed {
-                    self.pending_replay_check = true;
                     self.endpoint_events.push_back(EndpointEvent::CheckTicketNonce(nonce));
                 }
             }
@@ -1343,19 +1467,21 @@ impl<'a> Connection<'a> {
                     return;
                 }
                 self.pending_replay_check = false;
+                if !matches!(self.close_state, CloseState::Open) {
+                    self.zero_rtt_keys = None;
+                    self.buffered_0rtt.clear();
+                    return;
+                }
                 if !accepted {
                     self.zero_rtt_keys = None;
                     self.accepted_0rtt = false;
                     self.buffered_0rtt.clear();
-                    // TLS already signalled acceptance. Continuing would silently
-                    // lose early stream data that the client believes was accepted.
+                    // TLS committed acceptance to its transcript. We cannot
+                    // change that decision and continue this handshake.
                     self.close_transport(self.last_activity, TransportErrorCode::CONNECTION_REFUSED,
                         b"early data replay rejected");
                 } else {
                     self.replay_buffered_0rtt(self.last_activity);
-                    if self.connected {
-                        self.zero_rtt_keys = None;
-                    }
                 }
             }
         }
@@ -1371,9 +1497,70 @@ impl<'a> Connection<'a> {
         self.handle_datagram_inner(now, remote, datagram, Some(is_ticket_replayed))
     }
 
-    fn cid_matches_local(&self, dcid: &ConnectionId) -> bool {
+    fn cid_matches_local(&self, dcid: &ConnectionId, header: &PacketHeader) -> bool {
+        // Reordered early data still addresses the client's original DCID.
         *dcid == self.local_cid
-            || (self.side == Side::Server && !self.handshake_confirmed && *dcid == self.orig_dcid)
+            || (self.side == Side::Server
+                && *dcid == self.orig_dcid
+                && (!self.handshake_confirmed
+                    || (self.zero_rtt_keys.is_some()
+                        && matches!(header, PacketHeader::Long { ty: LongPacketType::ZeroRtt, .. }))))
+    }
+
+    fn initial_token(&self) -> &[u8] {
+        match &self.retry {
+            Some(retry) => retry.token.as_slice(),
+            None => &[],
+        }
+    }
+
+    fn initial_frame_limit(&self, token_len: usize) -> usize {
+        // The server can replace the Retry SCID with a full-length Initial SCID.
+        // Each length fits in two bytes at the guaranteed 1200-byte path MTU.
+        let overhead = 7 + self.local_cid.len() + crate::MAX_CID_LEN
+            + 2 + token_len + 2 + 4 + blaze_tls::AEAD_TAG_LEN;
+        crate::DEFAULT_MAX_UDP_PAYLOAD.saturating_sub(overhead).min(MAX_FRAME_PAYLOAD)
+    }
+
+    // RFC 9000 §17.2.5. The envelope parser already checked version, destination
+    // CID length, and the presence of a nonempty token followed by a full tag.
+    fn handle_retry(&mut self, now: Duration, scid: ConnectionId, packet: &[u8], token_start: usize) {
+        if self.side != Side::Client || self.retry.is_some() || self.has_authenticated_pkt
+            || self.spaces[0].next_pn == 0 || scid == self.orig_dcid
+        {
+            return;
+        }
+        let (body, tag) = packet.split_at(packet.len() - blaze_tls::AEAD_TAG_LEN);
+        let token = &body[token_start..];
+        // One ACK range needs at most 19 bytes, plus a possible probe PING.
+        if self.initial_frame_limit(token.len()) < 20
+            || !blaze_tls::verify_quic_retry_integrity_tag(self.orig_dcid.as_bytes(), body, tag)
+        {
+            return;
+        }
+
+        self.retry = Some(AcceptedRetry {
+            source_connection_id: scid,
+            token: Vec::from_slice_in(token, self.alloc),
+        });
+        // Only the server's first Initial locks its SCID, which can differ from Retry.
+        self.remote_cid = scid;
+        self.discard_space(PnSpaceId::Initial as usize);
+        self.initial_keys = Some(derive_initial_keys(scid.as_bytes(), true));
+        self.crypto_send[0].next_send = 0;
+
+        // RFC 9002 §6.3. Forget outstanding sends without congestion loss.
+        // Reuse the exact ClientHello and 0-RTT keys, never packet numbers.
+        let app = &mut self.spaces[PnSpaceId::AppData as usize];
+        app.ping_needed = false;
+        app.loss_time = None;
+        let sent = core::mem::replace(&mut app.sent, BTreeMap::new_in(self.alloc));
+        for (_, packet) in sent {
+            self.requeue_packet_contents(packet);
+        }
+        self.bytes_in_flight = 0;
+        self.last_activity = now;
+        self.sent_since_last_recv = false;
     }
 
     fn handle_datagram_inner(
@@ -1390,11 +1577,16 @@ impl<'a> Connection<'a> {
             // Ignore packets from unexpected peer addresses (migration not active).
             return None;
         }
-        if let CloseState::Closing { ref mut need_send, ref mut rx_count, .. } = self.close_state {
+        if let CloseState::Closing { ref mut next, ref mut rx_count, .. } = self.close_state {
+            if matches!(inspect_packet(datagram, self.local_cid.len()), Ok(PacketHeader::Long {
+                version: QUIC_VERSION_1, ty: LongPacketType::Retry, ..
+            })) {
+                return None;
+            }
             // Rate-limit CONNECTION_CLOSE replies exponentially (RFC 9000 §10.2.1).
             *rx_count = rx_count.saturating_add(1);
-            if rx_count.is_power_of_two() {
-                *need_send = true;
+            if rx_count.is_power_of_two() && next.is_none() {
+                *next = Some(PnSpaceId::Initial);
             }
             return None;
         }
@@ -1412,7 +1604,16 @@ impl<'a> Connection<'a> {
                 | PacketHeader::Short { dcid, packet_end, .. } => (dcid, packet_end),
             };
             // Every coalesced packet in the datagram MUST address this connection's CID.
-            if !self.cid_matches_local(&dcid) {
+            if !self.cid_matches_local(&dcid, &hdr) {
+                break;
+            }
+            if let PacketHeader::Long {
+                version: QUIC_VERSION_1, ty: LongPacketType::Retry, scid, pn_offset, ..
+            } = hdr {
+                // Retry has no length field and occupies a datagram by itself.
+                if offset == 0 {
+                    self.handle_retry(now, scid, slice, pn_offset);
+                }
                 break;
             }
             if let Some(first) = datagram_cid {
@@ -1437,6 +1638,7 @@ impl<'a> Connection<'a> {
                         // Version Negotiation packet (RFC 9000 §17.2.1): ignore once any packet authenticated.
                         if self.side == Side::Client
                             && !self.has_authenticated_pkt
+                            && self.retry.is_none()
                             && scid == self.orig_dcid
                             && !slice[pn_offset..].chunks_exact(4)
                                 .any(|v| v == QUIC_VERSION_1.to_be_bytes())
@@ -1569,9 +1771,7 @@ impl<'a> Connection<'a> {
                                 is_ticket_replayed,
                             );
                         }
-                        // No Retry integrity verifier is available here. Never
-                        // adopt a token, CID, or keys from an unverified Retry.
-                        LongPacketType::Retry => break,
+                        LongPacketType::Retry => break, // Handled before packet allocation.
                     }
                 }
                 PacketHeader::Short { pn_offset, .. } => {
@@ -1589,9 +1789,9 @@ impl<'a> Connection<'a> {
                         &keys.remote,
                     ) {
                         Ok(o) => {
-                            if o.key_phase != self.one_rtt_key_phase {
+                            if o.key_phase != self.one_rtt_key_phase || !self.phase_bounds.record_current(o.pn) {
                                 self.close_transport(now, TransportErrorCode(0x0e),
-                                    b"key phase changed without key update");
+                                    b"invalid current key phase");
                                 break;
                             }
                             o
@@ -1604,12 +1804,14 @@ impl<'a> Connection<'a> {
                         Err(OpenPacketError::DecryptFailed) => {
                             // Reordering across a key update is legal for three PTOs.
                             let mut previous = None;
-                            if let Some((old, first, expiry)) = self.previous_remote_keys.as_ref() {
+                            if let Some((old, expiry)) = self.previous_remote_keys.as_ref() {
                                 if now < *expiry {
                                     pkt_buf.as_mut_slice().copy_from_slice(&slice[..pkt_end]);
                                     match unprotect_and_open(&mut pkt_buf, pn_offset, false, largest, old) {
                                         Ok(o) => {
-                                            if o.pn >= *first || o.key_phase == self.one_rtt_key_phase {
+                                            if o.key_phase == self.one_rtt_key_phase
+                                                || !self.phase_bounds.record_previous(o.pn)
+                                            {
                                                 self.close_transport(now, TransportErrorCode(0x0e),
                                                     b"invalid previous key phase");
                                                 break;
@@ -1628,11 +1830,7 @@ impl<'a> Connection<'a> {
                             if let Some(o) = previous {
                                 o
                             } else {
-                                let next_pair = match &self.tls {
-                                    TlsRole::Client { tls, .. } => tls.peek_next_one_rtt_keys(keys),
-                                    TlsRole::Server { tls } => tls.peek_next_one_rtt_keys(keys),
-                                };
-                                let Some(next) = next_pair else { continue };
+                                let Some(next) = self.next_one_rtt_keys.as_ref() else { continue };
                                 pkt_buf.as_mut_slice().copy_from_slice(&slice[..pkt_end]);
                                 let o = match unprotect_and_open(
                                     &mut pkt_buf, pn_offset, false, largest, &next.remote,
@@ -1645,7 +1843,8 @@ impl<'a> Connection<'a> {
                                         break;
                                     }
                                 };
-                                if !self.connected || o.key_phase == self.one_rtt_key_phase
+                                // A server can initiate before HANDSHAKE_DONE reaches the client.
+                                if o.key_phase == self.one_rtt_key_phase
                                     || largest.is_some_and(|pn| o.pn <= pn)
                                 {
                                     self.close_transport(now, TransportErrorCode(0x0e),
@@ -1657,13 +1856,20 @@ impl<'a> Connection<'a> {
                                     TlsRole::Client { tls, .. } => tls.commit_one_rtt_key_update(),
                                     TlsRole::Server { tls } => tls.commit_one_rtt_key_update(),
                                 }
-                                self.previous_remote_keys = self.one_rtt_keys.replace(next)
-                                    .map(|old| (old.remote, o.pn, expiry));
+                                self.phase_bounds.advance(largest, o.pn);
+                                self.previous_remote_keys = self.one_rtt_keys.take()
+                                    .map(|old| (old.remote, expiry));
+                                self.one_rtt_keys = self.next_one_rtt_keys.take();
                                 self.one_rtt_key_phase = o.key_phase;
                                 o
                             }
                         }
                     };
+                    // RFC 9001 §4.9.3: client Finished can overtake early data.
+                    // Retire the server's read keys only after authenticating 1-RTT.
+                    if self.side == Side::Server {
+                        self.zero_rtt_keys = None;
+                    }
                     if !self.spaces[PnSpaceId::AppData as usize].record_recv(opened.pn, now) {
                         continue;
                     }
@@ -1723,6 +1929,8 @@ impl<'a> Connection<'a> {
         if !self.spaces[PnSpaceId::AppData as usize].record_recv(opened.pn, now) {
             return;
         }
+        // 0-RTT and 1-RTT share packet numbers, even across client Finished.
+        self.phase_bounds.current_floor = self.phase_bounds.current_floor.max(opened.pn + 1);
         self.has_authenticated_pkt = true;
         self.last_activity = now;
         self.sent_since_last_recv = false;
@@ -1819,14 +2027,14 @@ impl<'a> Connection<'a> {
                     }
                 }
                 Frame::Crypto { offset, data } => {
-                    let level_idx = match level {
-                        QuicEncryptionLevel::Initial => 0,
-                        QuicEncryptionLevel::Handshake => 1,
-                        QuicEncryptionLevel::OneRtt => 2,
+                    let (level_idx, past_level) = match level {
+                        QuicEncryptionLevel::Initial => (0, self.handshake_keys.is_some() || self.connected),
+                        QuicEncryptionLevel::Handshake => (1, self.connected),
+                        QuicEncryptionLevel::OneRtt => (2, false),
                         QuicEncryptionLevel::ZeroRtt => unreachable!(),
                     };
-                    if let Err(code) = self.crypto_recv[level_idx].insert(offset, data) {
-                        self.close_transport(now, code, b"CRYPTO buffer exceeded");
+                    if let Err(code) = self.crypto_recv[level_idx].insert(offset, data, past_level) {
+                        self.close_transport(now, code, b"invalid CRYPTO range or encryption level");
                         return consumed_nonce;
                     }
                     crypto_touched = true;
@@ -1999,12 +2207,24 @@ impl<'a> Connection<'a> {
         match res {
             Ok(()) => {
                 let consumed = out.consumed_ticket_nonce;
+                // TLS sees only contiguous bytes. Reject any undelivered tail
+                // before publishing keys, tickets, early data or Connected.
+                if (out.handshake_keys.is_some() || out.handshake_complete)
+                    && self.crypto_recv[level_idx].buffered_bytes != 0
+                {
+                    self.close_transport(now, TransportErrorCode::PROTOCOL_VIOLATION,
+                        b"unconsumed CRYPTO at encryption level change");
+                    return None;
+                }
                 // If ClientHello completed outside `accept()` (multi-packet PQ ClientHello),
                 // defer exposing early data until Endpoint confirms the ticket nonce!
                 if consumed.is_some() && is_ticket_replayed.is_none() {
                     self.pending_replay_check = true;
                 }
                 self.apply_tls_output(&mut out, now);
+                if self.is_closed() {
+                    return None;
+                }
                 // Only replay or discard buffered 0-RTT packets AFTER ClientHello has been processed
                 // and any async replay check has finished!
                 let ch_done = match &self.tls {
@@ -2017,12 +2237,12 @@ impl<'a> Connection<'a> {
                 consumed
             }
             Err(err) => {
-                let alert = tls_error_to_alert(&err);
+                let code = tls_error_code(err, self.side, level);
                 let mut reason_buf = [0u8; MAX_CLOSE_REASON_LEN];
                 let reason_len = write_error_summary(&err, &mut reason_buf);
                 self.close_transport(
                     now,
-                    TransportErrorCode::crypto(alert.to_u8()),
+                    code,
                     &reason_buf[..reason_len],
                 );
                 None
@@ -2030,30 +2250,19 @@ impl<'a> Connection<'a> {
         }
     }
 
-    fn apply_tls_output(&mut self, out: &mut QuicTlsOutput, now: Duration) {
-        if !out.crypto_initial().is_empty() {
-            self.crypto_send[0].push(out.crypto_initial());
-        }
-        if !out.crypto_handshake().is_empty() {
-            self.crypto_send[1].push(out.crypto_handshake());
-        }
-        if !out.crypto_one_rtt().is_empty() {
-            self.crypto_send[2].push(out.crypto_one_rtt());
-        }
-        if let Some(zrtt) = out.zero_rtt_keys.take() {
-            self.zero_rtt_keys = Some(zrtt);
-        }
-        if let Some(hs) = out.handshake_keys.take() {
-            self.handshake_keys = Some(hs);
-        }
-        if let Some(app) = out.one_rtt_keys.take() {
-            self.one_rtt_keys = Some(app);
-        }
-        if let Some(ticket) = out.new_ticket.take() {
-            self.events.push_back(Event::Ticket(Box::new_in(ticket, self.alloc)));
-        }
+    // Derive once per generation, never on a failed decryption. After a
+    // rotation, defer the next generation until we ACK this one (§6.2).
+    fn prepare_next_phase(&mut self) {
+        let Some(keys) = self.one_rtt_keys.as_ref() else { return };
+        self.next_one_rtt_keys = match &self.tls {
+            TlsRole::Client { tls, .. } => tls.peek_next_one_rtt_keys(keys),
+            TlsRole::Server { tls } => tls.peek_next_one_rtt_keys(keys),
+        };
+    }
 
-        // Validate and apply peer transport parameters once TLS receives them from the peer.
+    fn apply_tls_output(&mut self, out: &mut QuicTlsOutput, now: Duration) {
+        // Validate before publishing a flight or installing its keys. A peer
+        // that has not received ServerHello can only read an Initial close.
         let peer_tp_raw = match &self.tls {
             TlsRole::Client { tls, .. } => {
                 // Until EncryptedExtensions arrives this accessor still exposes
@@ -2074,7 +2283,8 @@ impl<'a> Connection<'a> {
             return;
         }
         if let Some(raw) = peer_tp_raw {
-            match TransportParams::decode_for_peer(raw, self.side).and_then(|tp| {
+            let retry_scid = self.retry.as_ref().map(|retry| retry.source_connection_id);
+            match TransportParams::decode_for_peer(raw, self.side, retry_scid).and_then(|tp| {
                 tp.validate_for_peer(self.side, self.remote_cid, self.orig_dcid)?;
                 Ok(tp)
             }) {
@@ -2086,6 +2296,7 @@ impl<'a> Connection<'a> {
                         && out.early_data_accepted
                         && self.remembered_0rtt_params.is_some_and(|rem| {
                             tp.initial_max_data < rem.initial_max_data
+                            || tp.active_connection_id_limit < rem.active_connection_id_limit
                             || tp.initial_max_streams_bidi < rem.initial_max_streams_bidi
                             || tp.initial_max_streams_uni < rem.initial_max_streams_uni
                             || tp.initial_max_stream_data_bidi_remote
@@ -2128,7 +2339,30 @@ impl<'a> Connection<'a> {
             }
         }
 
+        if !out.crypto_initial().is_empty() {
+            self.crypto_send[0].push(out.crypto_initial());
+        }
+        if !out.crypto_handshake().is_empty() {
+            self.crypto_send[1].push(out.crypto_handshake());
+        }
+        if !out.crypto_one_rtt().is_empty() {
+            self.crypto_send[2].push(out.crypto_one_rtt());
+        }
+        if let Some(zrtt) = out.zero_rtt_keys.take() {
+            self.zero_rtt_keys = Some(zrtt);
+        }
+        if let Some(hs) = out.handshake_keys.take() {
+            self.handshake_keys = Some(hs);
+        }
+        if let Some(app) = out.one_rtt_keys.take() {
+            self.one_rtt_keys = Some(app);
+        }
+        if let Some(ticket) = out.new_ticket.take() {
+            self.events.push_back(Event::Ticket(Box::new_in(ticket, self.alloc)));
+        }
+
         if out.handshake_complete && !self.connected {
+            self.prepare_next_phase();
             self.connected = true;
             self.accepted_0rtt = out.early_data_accepted;
 
@@ -2168,14 +2402,13 @@ impl<'a> Connection<'a> {
                 });
                 self.bytes_in_flight = self.bytes_in_flight.saturating_sub(discarded_bytes);
             }
-            if !self.pending_replay_check {
+            if self.side == Side::Client {
                 self.zero_rtt_keys = None;
             }
 
             if self.side == Side::Server {
                 self.handshake_confirmed = true;
                 self.pending_controls.push_back(RetransmitControl::HandshakeDone);
-                self.discard_space(PnSpaceId::Initial as usize);
                 self.discard_space(PnSpaceId::Handshake as usize);
             }
             // Reset idle clock on handshake completion and emit Connected!
@@ -2295,11 +2528,6 @@ impl<'a> Connection<'a> {
                 self.smoothed_rtt = smooth(self.smoothed_rtt, adjusted, 8);
                 self.rttvar = smooth(self.rttvar, self.smoothed_rtt.abs_diff(adjusted), 4);
             }
-        }
-
-        // Discard Initial keys + space once Handshake packets are ACKed (client).
-        if space_idx == PnSpaceId::Handshake as usize && self.side == Side::Client && self.initial_keys.is_some() {
-            self.discard_space(PnSpaceId::Initial as usize);
         }
 
         // Losses in this ACK enter recovery before any congestion window growth.
@@ -2659,55 +2887,59 @@ impl<'a> Connection<'a> {
             return None;
         }
 
-        // 1. CONNECTION_CLOSE when locally closing.
-        if let CloseState::Closing { is_app, code, need_send, .. } = &mut self.close_state {
-            if !*need_send {
-                return None;
-            }
-            *need_send = false;
-            let mut payload = Vec::new_in(self.alloc);
-            if *is_app && self.one_rtt_keys.is_some() {
-                put_connection_close_app(
-                    &mut payload,
-                    VarInt::from_u64(*code).expect("close stores a VarInt application code"),
-                    self.close_reason.as_bytes(),
-                );
-            } else if *is_app {
-                // RFC 9000 §10.2.3: application close before 1-RTT sends transport APPLICATION_ERROR (0x0c) with empty reason.
-                put_connection_close_transport(
-                    &mut payload,
-                    TransportErrorCode::APPLICATION_ERROR,
-                    &[],
-                );
-            } else {
-                put_connection_close_transport(
-                    &mut payload,
-                    TransportErrorCode(*code),
-                    self.close_reason.as_bytes(),
-                );
-            }
-
-            if let Some(keys) = self.one_rtt_keys.as_ref() {
-                let pn = self.spaces[PnSpaceId::AppData as usize].next_pn;
-                if pn > MAX_PACKET_NUMBER {
-                    return None;
+        // RFC 9000 §10.2.3: the peer may have missed any part of our flight.
+        // Send one datagram per available level, preserving the Initial padding
+        // and anti-amplification checks on every poll.
+        if let CloseState::Closing { code, next, .. } = &mut self.close_state {
+            let app = self.one_rtt_keys.as_ref().map(|_| PnSpaceId::AppData);
+            let handshake = self.handshake_keys.as_ref().map(|_| PnSpaceId::Handshake);
+            let (space, keys, pn) = loop {
+                let space = (*next)?;
+                let keys = match space {
+                    PnSpaceId::Initial => {
+                        *next = handshake.or(app);
+                        self.initial_keys.as_ref()
+                    }
+                    PnSpaceId::Handshake => {
+                        *next = app;
+                        self.handshake_keys.as_ref()
+                    }
+                    PnSpaceId::AppData => {
+                        *next = None;
+                        self.one_rtt_keys.as_ref()
+                    }
+                };
+                if let Some(keys) = keys {
+                    let pn = self.spaces[space as usize].next_pn;
+                    if pn <= MAX_PACKET_NUMBER
+                        && (!self.handshake_confirmed || space == PnSpaceId::AppData)
+                    {
+                        break (space, keys, pn);
+                    }
                 }
-                self.spaces[PnSpaceId::AppData as usize].next_pn += 1;
-                write_short_packet(
+            };
+            let code = *code;
+            self.spaces[space as usize].next_pn += 1;
+            let mut payload = Vec::new_in(self.alloc);
+            let limit = if space == PnSpaceId::Initial {
+                self.initial_frame_limit(self.initial_token().len())
+            } else {
+                MAX_FRAME_PAYLOAD
+            };
+            code.encode(space, self.close_reason.as_bytes(), limit, &mut payload);
+            match space {
+                PnSpaceId::Initial => write_long_packet_with_token(
+                    LongPacketType::Initial,
                     &self.remote_cid,
+                    &self.local_cid,
+                    self.initial_token(),
                     pn,
-                    self.one_rtt_key_phase,
                     &payload,
+                    if self.side == Side::Client { 1200 } else { 0 },
                     &keys.local,
                     out,
-                );
-            } else if let Some(keys) = self.handshake_keys.as_ref() {
-                let pn = self.spaces[PnSpaceId::Handshake as usize].next_pn;
-                if pn > MAX_PACKET_NUMBER {
-                    return None;
-                }
-                self.spaces[PnSpaceId::Handshake as usize].next_pn += 1;
-                write_long_packet(
+                ),
+                PnSpaceId::Handshake => write_long_packet(
                     LongPacketType::Handshake,
                     &self.remote_cid,
                     &self.local_cid,
@@ -2716,26 +2948,15 @@ impl<'a> Connection<'a> {
                     0,
                     &keys.local,
                     out,
-                );
-            } else if let Some(keys) = self.initial_keys.as_ref() {
-                let pn = self.spaces[PnSpaceId::Initial as usize].next_pn;
-                if pn > MAX_PACKET_NUMBER {
-                    return None;
-                }
-                self.spaces[PnSpaceId::Initial as usize].next_pn += 1;
-                let pad = if self.side == Side::Client { 1200 } else { 0 };
-                write_long_packet(
-                    LongPacketType::Initial,
+                ),
+                PnSpaceId::AppData => write_short_packet(
                     &self.remote_cid,
-                    &self.local_cid,
                     pn,
+                    self.one_rtt_key_phase,
                     &payload,
-                    pad,
                     &keys.local,
                     out,
-                );
-            } else {
-                return None;
+                ),
             }
             self.last_send = now;
             let size = out.len() - start;
@@ -2747,6 +2968,12 @@ impl<'a> Connection<'a> {
         }
 
         if !matches!(self.close_state, CloseState::Open) {
+            return None;
+        }
+
+        // Do not advertise 0-RTT acceptance before the endpoint has reserved
+        // the ticket nonce, even if the caller polls transmission first.
+        if self.pending_replay_check {
             return None;
         }
 
@@ -2825,15 +3052,23 @@ impl<'a> Connection<'a> {
         let mut ack_eliciting = false;
         let mut crypto_range = None;
 
+        let frame_limit = if ty == LongPacketType::Initial {
+            self.initial_frame_limit(self.initial_token().len())
+        } else {
+            MAX_FRAME_PAYLOAD
+        };
         if self.spaces[space_idx].ack_needed && !self.spaces[space_idx].recv_ranges.is_empty() {
-            put_ack(&mut payload, &self.spaces[space_idx].recv_ranges, 0);
+            let ranges = self.spaces[space_idx].recv_ranges.as_slice();
+            // Worst case 19 bytes for the first range, 16 per extra range.
+            let count = 1 + frame_limit.saturating_sub(20) / 16;
+            put_ack(&mut payload, &ranges[ranges.len().saturating_sub(count)..], 0);
             self.spaces[space_idx].ack_needed = false;
             self.spaces[space_idx].ack_due = None;
             self.spaces[space_idx].ack_eliciting_since_ack = 0;
         }
 
         let budget = if can_send {
-            MAX_FRAME_PAYLOAD.saturating_sub(payload.len()).saturating_sub(16)
+            frame_limit.saturating_sub(payload.len()).saturating_sub(16)
         } else {
             0
         };
@@ -2877,7 +3112,10 @@ impl<'a> Connection<'a> {
             LongPacketType::Handshake => &self.handshake_keys.as_ref()?.local,
             LongPacketType::Retry | LongPacketType::ZeroRtt => return None,
         };
-        write_long_packet(ty, &self.remote_cid, &self.local_cid, pn, &payload, pad, keys, out);
+        let token = if ty == LongPacketType::Initial { self.initial_token() } else { &[] };
+        write_long_packet_with_token(
+            ty, &self.remote_cid, &self.local_cid, token, pn, &payload, pad, keys, out,
+        );
         let size = out.len() - start;
         self.last_send = now;
         if self.side == Side::Server && !self.addr_validated {
@@ -2932,10 +3170,10 @@ impl<'a> Connection<'a> {
         let mut controls = Vec::new_in(self.alloc);
 
         // 1. ACK (1-RTT only; never in 0-RTT per RFC 9000 §12.5).
-        if !is_zero_rtt
+        let send_ack = !is_zero_rtt
             && self.spaces[space_idx].ack_needed
-            && !self.spaces[space_idx].recv_ranges.is_empty()
-        {
+            && !self.spaces[space_idx].recv_ranges.is_empty();
+        if send_ack {
             let delay_us = now
                 .saturating_sub(self.spaces[space_idx].largest_recv_time)
                 .as_micros();
@@ -3085,6 +3323,10 @@ impl<'a> Connection<'a> {
                 keys,
                 out,
             );
+            // The highest acknowledged PN belongs to the latest phase.
+            if send_ack && self.connected && self.next_one_rtt_keys.is_none() && out.len() > start {
+                self.prepare_next_phase();
+            }
         }
         let size = out.len() - start;
         self.last_send = now;
@@ -3375,37 +3617,89 @@ impl<'a> Datagrams<'_, 'a> {
 // Internal TLS Error -> RFC 9001 CRYPTO_ERROR Alert Mapping
 // ---------------------------------------------------------------------------
 
-fn tls_error_to_alert(err: &TlsError) -> AlertDescription {
-    match err {
-        TlsError::AlertReceived { description, .. } => *description,
-        TlsError::Certificate(_) => AlertDescription::BadCertificate,
-        TlsError::Handshake(h) => match h {
-            blaze_tls::HandshakeError::InvalidAlpn => AlertDescription::NoApplicationProtocol,
-            blaze_tls::HandshakeError::InvalidFinishedMac
-            | blaze_tls::HandshakeError::InvalidCertificateVerify => AlertDescription::DecryptError,
-            blaze_tls::HandshakeError::MissingExtension(_) => AlertDescription::MissingExtension,
-            blaze_tls::HandshakeError::UnexpectedExtension(_) => {
-                AlertDescription::UnsupportedExtension
-            }
-            blaze_tls::HandshakeError::UnsupportedVersion(_) => AlertDescription::ProtocolVersion,
-            blaze_tls::HandshakeError::UnexpectedMessage { .. }
-            | blaze_tls::HandshakeError::MalformedMessage(_)
-            | blaze_tls::HandshakeError::UnsupportedCipherSuite(_)
-            | blaze_tls::HandshakeError::UnsupportedGroup(_)
-            | blaze_tls::HandshakeError::UnsupportedSignatureScheme(_)
-            | blaze_tls::HandshakeError::InvalidKeyShare
-            | blaze_tls::HandshakeError::InvalidServerHello(_)
-            | blaze_tls::HandshakeError::SecondHelloRetryRequest
-            | blaze_tls::HandshakeError::InvalidHelloRetryRequest(_)
-            | blaze_tls::HandshakeError::EmptyCertificateChain
-            | blaze_tls::HandshakeError::MessageTooLarge { .. }
-            | blaze_tls::HandshakeError::PolicyViolation(_)
-            | blaze_tls::HandshakeError::BufferTooSmall => AlertDescription::HandshakeFailure,
+fn tls_error_code(err: TlsError, side: Side, level: QuicEncryptionLevel) -> TransportErrorCode {
+    use blaze_tls::{HandshakeError as H, RecordError as R, X509Error as X};
+
+    let alert = match err {
+        TlsError::AlertReceived { description, .. } => description,
+        TlsError::Certificate(e) => match e {
+            X::Expired { .. } | X::NotYetValid { .. } => AlertDescription::CertificateExpired,
+            X::UnknownIssuer => AlertDescription::UnknownCa,
+            X::UnsupportedVersion(_) | X::UnsupportedSignatureAlgorithm
+            | X::UnsupportedPublicKey => AlertDescription::UnsupportedCertificate,
+            X::RootStoreFull => AlertDescription::InternalError,
+            X::UnexpectedEof | X::UnexpectedTag { .. } | X::InvalidDerLength | X::TrailingData
+            | X::InvalidBitString | X::InvalidOid | X::SignatureAlgorithmMismatch
+            | X::InvalidPublicKey | X::InvalidValidityTime | X::DuplicateExtension
+            | X::UnsupportedCriticalExtension | X::InvalidExtension(_) | X::HostnameMismatch
+            | X::InvalidExtendedKeyUsage | X::InvalidKeyUsage | X::InvalidCaConstraints
+            | X::BadSignature | X::ChainTooDeep => AlertDescription::BadCertificate,
         },
-        TlsError::Record(_) => AlertDescription::BadRecordMac,
+        TlsError::Handshake(h) => match h {
+            H::QUIC_TRAILING_CRYPTO | H::QUIC_INVALID_EARLY_DATA_SIZE => {
+                return TransportErrorCode::PROTOCOL_VIOLATION;
+            }
+            // RFC 9001 §4.4 forbids post-handshake CertificateRequest (13).
+            H::UnexpectedMessage { got: 13, .. }
+                if side == Side::Client && level == QuicEncryptionLevel::OneRtt =>
+            {
+                return TransportErrorCode::PROTOCOL_VIOLATION;
+            }
+            // Includes TLS KeyUpdate, explicitly 0x010a in RFC 9001 §6.
+            H::UnexpectedMessage { .. } | H::SecondHelloRetryRequest => {
+                AlertDescription::UnexpectedMessage
+            }
+            H::InvalidAlpn => AlertDescription::NoApplicationProtocol,
+            H::InvalidFinishedMac | H::InvalidCertificateVerify => AlertDescription::DecryptError,
+            H::MissingExtension(_) => AlertDescription::MissingExtension,
+            H::UnexpectedExtension(_) => AlertDescription::UnsupportedExtension,
+            H::UnsupportedVersion(_) => AlertDescription::ProtocolVersion,
+            H::MalformedMessage(_) | H::MessageTooLarge { .. } | H::EmptyCertificateChain => {
+                AlertDescription::DecodeError
+            }
+            H::UnsupportedCipherSuite(_) | H::UnsupportedGroup(_)
+            | H::UnsupportedSignatureScheme(_) => match side {
+                Side::Server => AlertDescription::HandshakeFailure,
+                Side::Client => AlertDescription::IllegalParameter,
+            },
+            H::InvalidKeyShare | H::InvalidServerHello(_) | H::InvalidHelloRetryRequest(_)
+            | H::PolicyViolation(_) => AlertDescription::IllegalParameter,
+            H::BufferTooSmall => AlertDescription::InternalError,
+        },
+        TlsError::Record(e) => match e {
+            R::OversizedPlaintext { .. } | R::OversizedCiphertext { .. } => {
+                AlertDescription::RecordOverflow
+            }
+            R::TruncatedCiphertext { .. } | R::DecryptionFailed => AlertDescription::BadRecordMac,
+            R::InvalidContentType(_) | R::InvalidInnerContentType(_) | R::BadRecordVersion(_)
+            | R::EmptyInnerPlaintext | R::InvalidChangeCipherSpec
+            | R::UnexpectedPlaintextRecord(_) => AlertDescription::UnexpectedMessage,
+            R::SequenceOverflow | R::OutputBufferFull => AlertDescription::InternalError,
+        },
         TlsError::InvalidServerName => AlertDescription::UnrecognizedName,
         TlsError::ConnectionClosed | TlsError::BufferFull => AlertDescription::InternalError,
+    };
+    TransportErrorCode::crypto(alert.to_u8())
+}
+
+#[test]
+fn quic_preserves_tls_alert_codes_and_transport_exceptions() {
+    use blaze_tls::{HandshakeError as H, X509Error};
+    let code = |err| tls_error_code(err, Side::Client, QuicEncryptionLevel::OneRtt).into_inner();
+    for byte in 0..=u8::MAX {
+        let err = TlsError::AlertReceived { level: 2, description: AlertDescription::from_u8(byte) };
+        assert_eq!(code(err), 0x100 + u64::from(byte));
     }
+    assert_eq!(code(H::UnexpectedMessage { expected: "NewSessionTicket", got: 24 }.into()), 0x10a);
+    assert_eq!(code(H::UnexpectedMessage { expected: "NewSessionTicket", got: 13 }.into()), 0x0a);
+    assert_eq!(code(H::QUIC_TRAILING_CRYPTO.into()), 0x0a);
+    assert_eq!(code(H::InvalidAlpn.into()), 0x178);
+    assert_eq!(code(H::MissingExtension(57).into()), 0x16d);
+    assert_eq!(code(H::PolicyViolation("key_share in EncryptedExtensions").into()), 0x12f);
+    assert_eq!(code(H::UnexpectedExtension(0xfafa).into()), 0x16e);
+    assert_eq!(code(H::MalformedMessage("length").into()), 0x132);
+    assert_eq!(code(X509Error::UnknownIssuer.into()), 0x130);
+    assert_eq!(code(X509Error::Expired { now: 2, not_after: 1 }.into()), 0x12d);
 }
 
 pub(crate) fn write_error_summary(err: &TlsError, out: &mut [u8; MAX_CLOSE_REASON_LEN]) -> usize {

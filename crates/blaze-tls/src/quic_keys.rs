@@ -5,6 +5,7 @@
 //!
 //! Provides:
 //! - RFC 9001 §5.2 Initial secret derivation (`QUIC_V1_INITIAL_SALT`, `"client in"`, `"server in"`).
+//! - RFC 9001 §5.8 QUIC v1 Retry Integrity Tag computation and verification.
 //! - RFC 9001 §5.1 / §5.4 packet protection (`"quic key"`, `"quic iv"`, `"quic hp"`) and key
 //!   update (`"quic ku"`), supporting `AES-128-GCM`, `AES-256-GCM`, and `ChaCha20-Poly1305`.
 //! - Sans-IO [`QuicTlsClient`] and [`QuicTlsServer`] driving raw TLS 1.3 handshake messages
@@ -29,7 +30,7 @@ use blaze_pqc::zeroize_bytes;
 
 use crate::error::{AlertDescription, HandshakeError, RecordError, TlsError};
 use crate::handshake::{
-    AlpnList, ClientEntropy, EXT_ALPN, EXT_EARLY_DATA, EXT_KEY_SHARE, EXT_PRE_SHARED_KEY,
+    AlpnList, ClientEntropy, EXT_ALPN, EXT_COOKIE, EXT_EARLY_DATA, EXT_KEY_SHARE, EXT_PRE_SHARED_KEY,
     EXT_PSK_KEY_EXCHANGE_MODES, EXT_QUIC_TRANSPORT_PARAMETERS, EXT_SERVER_NAME,
     EXT_SIGNATURE_ALGORITHMS, EXT_SUPPORTED_GROUPS, EXT_SUPPORTED_VERSIONS,
     HELLO_RETRY_REQUEST_RANDOM, HT_CERTIFICATE, HT_CERTIFICATE_VERIFY, HT_CLIENT_HELLO,
@@ -57,6 +58,65 @@ pub const QUIC_V1_INITIAL_SALT: [u8; 20] = [
     0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad,
     0xcc, 0xbb, 0x7f, 0x0a,
 ];
+
+/// Compute the QUIC v1 Retry Integrity Tag (RFC 9001 §5.8).
+///
+/// Pass the original client-chosen destination CID and the exact Retry wire bytes
+/// through the token, preserving the unused header bits. Returns `None` for a CID
+/// over 20 bytes or a tagged packet exceeding the 65,527-byte UDP payload limit.
+#[must_use]
+pub fn compute_quic_retry_integrity_tag(
+    odcid: &[u8],
+    retry_packet_without_tag: &[u8],
+) -> Option<[u8; AES_GCM_TAG_LEN]> {
+    const MAX_PACKET: usize = 65_527 - AES_GCM_TAG_LEN;
+    const MAX_CID: usize = 20;
+    if odcid.len() > MAX_CID || retry_packet_without_tag.len() > MAX_PACKET {
+        return None;
+    }
+
+    // GCM takes contiguous AAD. Keep the full UDP scratch space off the common path.
+    #[inline(never)]
+    fn seal<const N: usize>(odcid: &[u8], packet: &[u8]) -> Option<[u8; AES_GCM_TAG_LEN]> {
+        const KEY: [u8; AES128_KEY_LEN] = [
+            0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a,
+            0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e,
+        ];
+        const NONCE: [u8; 12] = [
+            0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb,
+        ];
+        let Ok(len) = u8::try_from(odcid.len()) else { return None };
+        let mut aad = ByteBuf::<N>::new();
+        if !aad.try_extend(&[len]) || !aad.try_extend(odcid) || !aad.try_extend(packet) {
+            return None;
+        }
+        Some(Aes128Gcm::new(KEY).seal_in_place(NONCE, aad.as_slice(), &mut []))
+    }
+
+    if retry_packet_without_tag.len() <= 1_500 {
+        seal::<{ 1 + MAX_CID + 1_500 }>(odcid, retry_packet_without_tag)
+    } else {
+        seal::<{ 1 + MAX_CID + MAX_PACKET }>(odcid, retry_packet_without_tag)
+    }
+}
+
+/// Verify all 16 bytes of a QUIC v1 Retry tag in constant time for fixed input lengths.
+/// The public Retry key binds this packet to the original DCID. Server identity
+/// still requires the TLS handshake and authenticated transport parameters.
+#[must_use]
+pub fn verify_quic_retry_integrity_tag(
+    odcid: &[u8],
+    retry_packet_without_tag: &[u8],
+    tag: &[u8],
+) -> bool {
+    if tag.len() != AES_GCM_TAG_LEN {
+        return false;
+    }
+    match compute_quic_retry_integrity_tag(odcid, retry_packet_without_tag) {
+        Some(expected) => ct_eq_bytes(&expected, tag).declassify_bool(),
+        None => false,
+    }
+}
 
 /// Maximum encoded QUIC transport parameters byte length carried in TLS extension `0x0039`.
 pub const MAX_QUIC_TRANSPORT_PARAMS_LEN: usize = 256;
@@ -546,34 +606,26 @@ impl Drop for QuicTicketData {
 
 /// Hash the connection-independent QUIC transport parameter limits (excluding per-connection CIDs
 /// and stateless reset tokens: IDs `0x00`, `0x02`, `0x0f`, `0x10`) for 0-RTT ticket validation.
-fn hash_stable_transport_params(tp: &[u8]) -> [u8; 32] {
+fn hash_stable_transport_params(tp: &[u8]) -> Option<[u8; 32]> {
     let mut h = blaze_sha256::Sha256::new();
     h.update(b"blaze-quic-tp-limits-v1:");
-    let mut i = 0usize;
-    while i < tp.len() {
-        let Some((id, id_n)) = decode_quic_varint(&tp[i..]) else {
-            break;
+    // A truncated suffix must never authenticate as a shorter list of 0-RTT limits.
+    let mut remaining = tp;
+    while !remaining.is_empty() {
+        let (id, id_n) = decode_quic_varint(remaining)?;
+        let (len, len_n) = decode_quic_varint(&remaining[id_n..])?;
+        let Ok(size) = usize::try_from(len) else {
+            return None;
         };
-        i += id_n;
-        let Some((len, len_n)) = decode_quic_varint(&tp[i..]) else {
-            break;
-        };
-        i += len_n;
-        let Ok(len_usize) = usize::try_from(len) else {
-            break;
-        };
-        if i + len_usize > tp.len() {
-            break;
-        }
-        let val = &tp[i..i + len_usize];
-        i += len_usize;
+        let (val, rest) = remaining[id_n + len_n..].split_at_checked(size)?;
+        remaining = rest;
         if !matches!(id, 0x00 | 0x02 | 0x0f | 0x10) {
             h.update(&id.to_be_bytes());
-            h.update(&(len_usize as u64).to_be_bytes());
+            h.update(&len.to_be_bytes());
             h.update(val);
         }
     }
-    h.finish()
+    Some(h.finish())
 }
 
 fn decode_quic_varint(buf: &[u8]) -> Option<(u64, usize)> {
@@ -843,13 +895,12 @@ pub struct QuicTlsClient {
     resumption_master_secret: Option<SecretBytes>,
     leaf_public_key: Option<OwnedPublicKey>,
     hs_buf: ByteBuf<QUIC_HS_BUF_CAP>,
-    hs_buf_level: Option<QuicEncryptionLevel>,
 }
 
 impl QuicTlsClient {
     /// Start a QUIC TLS 1.3 client handshake, returning `(client, initial_output)` with
     /// `ClientHello` queued in `initial_output.crypto_initial()` (and `zero_rtt_keys` if a
-    /// valid `ticket` was supplied).
+    /// valid early-data `ticket` was supplied for an offered protocol). QUIC requires ALPN.
     pub fn new(
         config: &TlsClientConfig,
         server_name: ServerName,
@@ -858,6 +909,9 @@ impl QuicTlsClient {
         entropy: ClientEntropy,
         now_unix_secs: u64,
     ) -> Result<(Self, QuicTlsOutput), TlsError> {
+        if config.alpn.is_empty() {
+            return Err(HandshakeError::InvalidAlpn.into());
+        }
         if local_transport_params.len() > MAX_QUIC_TRANSPORT_PARAMS_LEN {
             return Err(HandshakeError::BufferTooSmall.into());
         }
@@ -907,9 +961,10 @@ impl QuicTlsClient {
             }
         }
 
-        // Check whether ticket is usable under this client's cipher-suite policy and not expired.
+        // Never expose early keys for an application protocol the client no longer offers.
         let usable_ticket = ticket.filter(|t| {
             client_suites_for_policy(config.policy).contains(&t.suite)
+                && config.alpn.contains(t.alpn())
                 && ticket_is_current(t.issued_unix_s, t.lifetime_s, now_unix_secs)
         });
 
@@ -973,8 +1028,8 @@ impl QuicTlsClient {
             w.push_u16(code)?;
         }
 
-        // 5. ALPN
-        if !config.alpn.is_empty() {
+        // 5. ALPN (RFC 9001 §8.1)
+        {
             w.push_u16(EXT_ALPN)?;
             let ext_at = w.reserve_u16()?;
             let list_at = w.reserve_u16()?;
@@ -1138,7 +1193,6 @@ impl QuicTlsClient {
             resumption_master_secret: None,
             leaf_public_key: None,
             hs_buf: ByteBuf::new(),
-            hs_buf_level: None,
         };
         Ok((client, out))
     }
@@ -1252,10 +1306,22 @@ impl QuicTlsClient {
         if data.is_empty() {
             return Ok(());
         }
-        if !self.hs_buf.is_empty() && self.hs_buf_level != Some(level) {
-            return Err(
-                HandshakeError::MalformedMessage("CRYPTO message spans encryption levels").into(),
-            );
+        // Check even a one-byte fragment before it can enter the shared reassembly buffer.
+        // A transition below requires that the previous level was completely consumed.
+        let expected_level = match self.phase {
+            QuicClientPhase::ExpectServerHello => QuicEncryptionLevel::Initial,
+            QuicClientPhase::ExpectEncryptedExtensions
+            | QuicClientPhase::ExpectCertificate
+            | QuicClientPhase::ExpectCertificateVerify
+            | QuicClientPhase::ExpectServerFinished => QuicEncryptionLevel::Handshake,
+            QuicClientPhase::Connected => QuicEncryptionLevel::OneRtt,
+        };
+        if level != expected_level {
+            return Err(HandshakeError::UnexpectedMessage {
+                expected: "CRYPTO at the current encryption level",
+                got: data[0],
+            }
+            .into());
         }
         if !self.hs_buf.try_extend(data) {
             return Err(HandshakeError::MessageTooLarge {
@@ -1264,7 +1330,6 @@ impl QuicTlsClient {
             }
             .into());
         }
-        self.hs_buf_level = Some(level);
 
         while self.hs_buf.len() >= 4 {
             let buf = self.hs_buf.as_slice();
@@ -1287,12 +1352,9 @@ impl QuicTlsClient {
             self.hs_buf.consume(total);
 
             if matches!(msg[0], HT_SERVER_HELLO | HT_FINISHED) && !self.hs_buf.is_empty() {
-                return Err(HandshakeError::MalformedMessage("trailing CRYPTO bytes at level change").into());
+                return Err(HandshakeError::QUIC_TRAILING_CRYPTO.into());
             }
-            self.handle_one_message(level, &msg[..total], verifier, out)?;
-        }
-        if self.hs_buf.is_empty() {
-            self.hs_buf_level = None;
+            self.handle_one_message(&msg[..total], verifier, out)?;
         }
         Ok(())
     }
@@ -1311,7 +1373,6 @@ impl QuicTlsClient {
 
     fn handle_one_message(
         &mut self,
-        level: QuicEncryptionLevel,
         raw_msg: &[u8],
         verifier: &dyn CertVerifier,
         out: &mut QuicTlsOutput,
@@ -1321,7 +1382,7 @@ impl QuicTlsClient {
 
         match self.phase {
             QuicClientPhase::ExpectServerHello => {
-                if level != QuicEncryptionLevel::Initial || msg_type != HT_SERVER_HELLO {
+                if msg_type != HT_SERVER_HELLO {
                     return Err(HandshakeError::UnexpectedMessage {
                         expected: "ServerHello",
                         got: msg_type,
@@ -1331,7 +1392,7 @@ impl QuicTlsClient {
                 self.on_server_hello(raw_msg, body, out)
             }
             QuicClientPhase::ExpectEncryptedExtensions => {
-                if level != QuicEncryptionLevel::Handshake || msg_type != HT_ENCRYPTED_EXTENSIONS {
+                if msg_type != HT_ENCRYPTED_EXTENSIONS {
                     return Err(HandshakeError::UnexpectedMessage {
                         expected: "EncryptedExtensions",
                         got: msg_type,
@@ -1341,7 +1402,7 @@ impl QuicTlsClient {
                 self.on_encrypted_extensions(raw_msg, body)
             }
             QuicClientPhase::ExpectCertificate => {
-                if level != QuicEncryptionLevel::Handshake || msg_type != HT_CERTIFICATE {
+                if msg_type != HT_CERTIFICATE {
                     return Err(HandshakeError::UnexpectedMessage {
                         expected: "Certificate",
                         got: msg_type,
@@ -1351,7 +1412,7 @@ impl QuicTlsClient {
                 self.on_certificate(raw_msg, body, verifier)
             }
             QuicClientPhase::ExpectCertificateVerify => {
-                if level != QuicEncryptionLevel::Handshake || msg_type != HT_CERTIFICATE_VERIFY {
+                if msg_type != HT_CERTIFICATE_VERIFY {
                     return Err(HandshakeError::UnexpectedMessage {
                         expected: "CertificateVerify",
                         got: msg_type,
@@ -1361,7 +1422,7 @@ impl QuicTlsClient {
                 self.on_certificate_verify(raw_msg, body)
             }
             QuicClientPhase::ExpectServerFinished => {
-                if level != QuicEncryptionLevel::Handshake || msg_type != HT_FINISHED {
+                if msg_type != HT_FINISHED {
                     return Err(HandshakeError::UnexpectedMessage {
                         expected: "Finished",
                         got: msg_type,
@@ -1371,13 +1432,6 @@ impl QuicTlsClient {
                 self.on_server_finished(raw_msg, body, out)
             }
             QuicClientPhase::Connected => {
-                if level != QuicEncryptionLevel::OneRtt {
-                    return Err(HandshakeError::UnexpectedMessage {
-                        expected: "1-RTT post-handshake",
-                        got: msg_type,
-                    }
-                    .into());
-                }
                 if msg_type == HT_NEW_SESSION_TICKET {
                     self.on_new_session_ticket(body, out)
                 } else {
@@ -1562,6 +1616,8 @@ impl QuicTlsClient {
         let exts = r.read_vec_u16("EE.extensions")?;
         r.expect_empty("EE.trailing")?;
 
+        let mut selected_alpn = None;
+        let mut transport_params = None;
         let mut seen = SeenExtensions::new();
         let mut er = Reader::new(exts);
         while !er.is_empty() {
@@ -1579,15 +1635,13 @@ impl QuicTlsClient {
                     if !self.alpn_offered.contains(proto) || proto.len() > MAX_ALPN_LEN {
                         return Err(HandshakeError::InvalidAlpn.into());
                     }
-                    self.negotiated_alpn[..proto.len()].copy_from_slice(proto);
-                    self.negotiated_alpn_len = proto.len();
+                    selected_alpn = Some(proto);
                 }
                 EXT_QUIC_TRANSPORT_PARAMETERS => {
                     if ed.len() > MAX_QUIC_TRANSPORT_PARAMS_LEN {
                         return Err(HandshakeError::BufferTooSmall.into());
                     }
-                    self.peer_transport_params[..ed.len()].copy_from_slice(ed);
-                    self.peer_transport_params_len = ed.len();
+                    transport_params = Some(ed);
                 }
                 EXT_EARLY_DATA => {
                     if !ed.is_empty() || !self.psk_accepted || !self.has_0rtt {
@@ -1599,31 +1653,58 @@ impl QuicTlsClient {
                         return Err(HandshakeError::UnexpectedExtension(et).into());
                     }
                 }
-                EXT_SUPPORTED_GROUPS => {}
-                other => return Err(HandshakeError::UnexpectedExtension(other).into()),
+                EXT_SUPPORTED_GROUPS => {
+                    let mut gr = Reader::new(ed);
+                    let list = gr.read_vec_u16("EE supported_groups")?;
+                    gr.expect_empty("EE supported_groups trailing")?;
+                    if list.is_empty() || list.len() % 2 != 0 {
+                        return Err(HandshakeError::MalformedMessage("EE supported_groups").into());
+                    }
+                }
+                // RFC 8446 §§4.2, 4.3.1: a known extension in the wrong message
+                // is illegal_parameter. Unsolicited extensions use unsupported_extension.
+                other => {
+                    let violation = match other {
+                        0x0005 => "status_request in EncryptedExtensions",
+                        EXT_SIGNATURE_ALGORITHMS => "signature_algorithms in EncryptedExtensions",
+                        0x0012 => "signed_certificate_timestamp in EncryptedExtensions",
+                        0x0015 => "padding in EncryptedExtensions",
+                        EXT_PRE_SHARED_KEY => "pre_shared_key in EncryptedExtensions",
+                        EXT_SUPPORTED_VERSIONS => "supported_versions in EncryptedExtensions",
+                        EXT_COOKIE => "cookie in EncryptedExtensions",
+                        EXT_PSK_KEY_EXCHANGE_MODES => "psk_key_exchange_modes in EncryptedExtensions",
+                        0x002f => "certificate_authorities in EncryptedExtensions",
+                        0x0030 => "oid_filters in EncryptedExtensions",
+                        0x0031 => "post_handshake_auth in EncryptedExtensions",
+                        0x0032 => "signature_algorithms_cert in EncryptedExtensions",
+                        EXT_KEY_SHARE => "key_share in EncryptedExtensions",
+                        unknown => return Err(HandshakeError::UnexpectedExtension(unknown).into()),
+                    };
+                    return Err(HandshakeError::PolicyViolation(violation).into());
+                }
             }
         }
-        if !seen.contains(EXT_QUIC_TRANSPORT_PARAMETERS) {
-            return Err(HandshakeError::MissingExtension(EXT_QUIC_TRANSPORT_PARAMETERS).into());
-        }
-        if !self.alpn_offered.is_empty() && self.negotiated_alpn_len == 0 {
-            return Err(TlsError::AlertReceived {
-                level: 2,
-                description: AlertDescription::NoApplicationProtocol,
-            });
-        }
+        let params = transport_params
+            .ok_or(HandshakeError::MissingExtension(EXT_QUIC_TRANSPORT_PARAMETERS))?;
+        let proto = selected_alpn.ok_or(TlsError::AlertReceived {
+            level: 2,
+            description: AlertDescription::NoApplicationProtocol,
+        })?;
         // RFC 8446 §4.2.10: early_data acceptance requires exact cipher suite and ALPN match.
         let seen_early = seen.contains(EXT_EARLY_DATA);
         if seen_early {
             if self.offered_psk_suite != self.negotiated_suite {
                 return Err(HandshakeError::InvalidServerHello("0-RTT suite mismatch").into());
             }
-            if self.offered_psk_alpn[..self.offered_psk_alpn_len]
-                != self.negotiated_alpn[..self.negotiated_alpn_len]
-            {
+            if &self.offered_psk_alpn[..self.offered_psk_alpn_len] != proto {
                 return Err(HandshakeError::InvalidAlpn.into());
             }
         }
+        // Publish the new peer settings together only after validating the entire message.
+        self.negotiated_alpn[..proto.len()].copy_from_slice(proto);
+        self.negotiated_alpn_len = proto.len();
+        self.peer_transport_params[..params.len()].copy_from_slice(params);
+        self.peer_transport_params_len = params.len();
         self.early_data_accepted = self.psk_accepted && seen_early;
         self.transcript.update(raw_msg);
         self.phase = if self.psk_accepted {
@@ -1793,10 +1874,7 @@ impl QuicTlsClient {
                 }
                 let max_early = u32::from_be_bytes([ed[0], ed[1], ed[2], ed[3]]);
                 if max_early != u32::MAX {
-                    return Err(
-                        HandshakeError::MalformedMessage("QUIC NST max_early_data_size != 0xffffffff")
-                            .into(),
-                    );
+                    return Err(HandshakeError::QUIC_INVALID_EARLY_DATA_SIZE.into());
                 }
                 early_data_allowed = true;
             }
@@ -1860,6 +1938,7 @@ pub struct QuicTlsServer {
     failed: bool,
     local_transport_params: [u8; MAX_QUIC_TRANSPORT_PARAMS_LEN],
     local_transport_params_len: usize,
+    local_tp_hash: [u8; 32],
     peer_transport_params: [u8; MAX_QUIC_TRANSPORT_PARAMS_LEN],
     peer_transport_params_len: usize,
     transcript: TranscriptHash,
@@ -1876,7 +1955,6 @@ pub struct QuicTlsServer {
     ticket_aead_nonce: [u8; 12],
     ticket_age_add: u32,
     hs_buf: ByteBuf<QUIC_HS_BUF_CAP>,
-    hs_buf_level: Option<QuicEncryptionLevel>,
 }
 
 impl QuicTlsServer {
@@ -1904,6 +1982,8 @@ impl QuicTlsServer {
             failed: false,
             local_transport_params: tp,
             local_transport_params_len: local_transport_params.len(),
+            local_tp_hash: hash_stable_transport_params(local_transport_params)
+                .ok_or(HandshakeError::MalformedMessage("local QUIC transport parameters"))?,
             peer_transport_params: [0u8; MAX_QUIC_TRANSPORT_PARAMS_LEN],
             peer_transport_params_len: 0,
             transcript: TranscriptHash::new(),
@@ -1920,7 +2000,6 @@ impl QuicTlsServer {
             ticket_aead_nonce,
             ticket_age_add,
             hs_buf: ByteBuf::new(),
-            hs_buf_level: None,
         })
     }
 
@@ -2035,10 +2114,17 @@ impl QuicTlsServer {
         if data.is_empty() {
             return Ok(());
         }
-        if !self.hs_buf.is_empty() && self.hs_buf_level != Some(level) {
-            return Err(
-                HandshakeError::MalformedMessage("CRYPTO message spans encryption levels").into(),
-            );
+        let valid_level = match self.phase {
+            QuicServerPhase::ExpectClientHello => level == QuicEncryptionLevel::Initial,
+            QuicServerPhase::ExpectClientFinished => level == QuicEncryptionLevel::Handshake,
+            QuicServerPhase::Connected => false,
+        };
+        if !valid_level {
+            return Err(HandshakeError::UnexpectedMessage {
+                expected: "ClientHello at Initial or Finished at Handshake",
+                got: data[0],
+            }
+            .into());
         }
         if !self.hs_buf.try_extend(data) {
             return Err(HandshakeError::MessageTooLarge {
@@ -2047,7 +2133,6 @@ impl QuicTlsServer {
             }
             .into());
         }
-        self.hs_buf_level = Some(level);
 
         while self.hs_buf.len() >= 4 {
             let buf = self.hs_buf.as_slice();
@@ -2070,27 +2155,13 @@ impl QuicTlsServer {
             self.hs_buf.consume(total);
 
             if matches!(msg[0], HT_CLIENT_HELLO | HT_FINISHED) && !self.hs_buf.is_empty() {
-                return Err(HandshakeError::MalformedMessage("trailing CRYPTO bytes at level change").into());
+                return Err(HandshakeError::QUIC_TRAILING_CRYPTO.into());
             }
             match self.phase {
                 QuicServerPhase::ExpectClientHello => {
-                    if level != QuicEncryptionLevel::Initial {
-                        return Err(HandshakeError::UnexpectedMessage {
-                            expected: "Initial ClientHello",
-                            got: msg[0],
-                        }
-                        .into());
-                    }
                     self.on_client_hello(&msg[..total], &is_ticket_replayed, out)?;
                 }
                 QuicServerPhase::ExpectClientFinished => {
-                    if level != QuicEncryptionLevel::Handshake {
-                        return Err(HandshakeError::UnexpectedMessage {
-                            expected: "Handshake Client Finished",
-                            got: msg[0],
-                        }
-                        .into());
-                    }
                     self.on_client_finished(&msg[..total], out)?;
                 }
                 QuicServerPhase::Connected => {
@@ -2101,9 +2172,6 @@ impl QuicTlsServer {
                     .into());
                 }
             }
-        }
-        if self.hs_buf.is_empty() {
-            self.hs_buf_level = None;
         }
         Ok(())
     }
@@ -2141,22 +2209,16 @@ impl QuicTlsServer {
         if peer_tp.len() > MAX_QUIC_TRANSPORT_PARAMS_LEN {
             return Err(HandshakeError::BufferTooSmall.into());
         }
+        let proto = parsed.negotiated_alpn.ok_or(HandshakeError::InvalidAlpn)?;
         self.peer_transport_params[..peer_tp.len()].copy_from_slice(peer_tp);
         self.peer_transport_params_len = peer_tp.len();
-
-        if let Some(proto) = parsed.negotiated_alpn {
-            let n = proto.len().min(MAX_ALPN_LEN);
-            self.negotiated_alpn[..n].copy_from_slice(&proto[..n]);
-            self.negotiated_alpn_len = n;
-        }
+        self.negotiated_alpn[..proto.len()].copy_from_slice(proto);
+        self.negotiated_alpn_len = proto.len();
 
         let entropy = self
             .entropy
             .take()
             .ok_or(HandshakeError::MalformedMessage("missing server entropy"))?;
-
-        let local_tp_hash =
-            hash_stable_transport_params(&self.local_transport_params[..self.local_transport_params_len]);
 
         // Check if client offered a valid, unexpired, policy-permitted, non-replayed PSK ticket.
         let mut chosen_suite = parsed.suite;
@@ -2197,7 +2259,7 @@ impl QuicTlsServer {
                     let age_window_ok = client_age_ms.abs_diff(server_age_ms) <= 60_000;
                     chosen_suite = opened.suite;
                     allow_early_for_ticket =
-                        parsed.has_early_data && age_window_ok && opened.tp_hash == local_tp_hash;
+                        parsed.has_early_data && age_window_ok && opened.tp_hash == self.local_tp_hash;
                     accepted_psk = Some(opened);
                 }
             }
@@ -2382,9 +2444,6 @@ impl QuicTlsServer {
             let rms = master.derive_resumption_master_secret(&ch_to_cf);
             let lifetime_s: u32 = 3_600;
             let psk = derive_resumption_psk(alg, &rms, &self.ticket_nonce);
-            let tp_hash = hash_stable_transport_params(
-                &self.local_transport_params[..self.local_transport_params_len],
-            );
             let spec = ServerTicketSpec {
                 aead_nonce: self.ticket_aead_nonce,
                 replay_nonce: self.ticket_nonce,
@@ -2394,7 +2453,7 @@ impl QuicTlsServer {
                 age_add: self.ticket_age_add,
                 psk: &psk,
                 alpn: &self.negotiated_alpn[..self.negotiated_alpn_len],
-                tp_hash,
+                tp_hash: self.local_tp_hash,
             };
             let mut blob = [0u8; MAX_OPAQUE_TICKET_LEN];
             if let Some(blob_len) = seal_server_ticket(&self.config.ticket_key, &spec, &mut blob) {
@@ -2496,8 +2555,10 @@ mod tests {
         ticket: Option<&QuicTicketData>,
         now: u64,
     ) -> (QuicTlsClient, QuicTlsOutput) {
+        let mut config = TlsClientConfig::with_policy(TlsPolicy::ClassicalOnly);
+        assert!(config.alpn.push(b"h3"));
         QuicTlsClient::new(
-            &TlsClientConfig::with_policy(TlsPolicy::ClassicalOnly),
+            &config,
             ServerName::try_from_str(name).unwrap(),
             &[],
             ticket,
@@ -2509,6 +2570,7 @@ mod tests {
 
     fn server(now: u64) -> QuicTlsServer {
         let mut config = crate::tests::test_server_config();
+        assert!(config.alpn.push(b"h3"));
         config.policy = TlsPolicy::ClassicalOnly;
         config.accept_early_data = true;
         config.ticket_key = TICKET_KEY;
@@ -2525,13 +2587,15 @@ mod tests {
             age_add: 42,
             psk,
             alpn,
-            tp_hash: hash_stable_transport_params(&[]),
+            tp_hash: hash_stable_transport_params(&[]).unwrap(),
         }
     }
 
     fn ticket() -> QuicTicketData {
         let psk = SecretBytes::from_slice(&[5; 32]);
-        let spec = ticket_spec(&psk, &[]);
+        let spec = ticket_spec(&psk, b"h3");
+        let mut alpn = [0; MAX_ALPN_LEN];
+        alpn[..2].copy_from_slice(b"h3");
         let mut ticket = [0; MAX_OPAQUE_TICKET_LEN];
         let ticket_len = seal_server_ticket(&TICKET_KEY, &spec, &mut ticket).unwrap();
         QuicTicketData {
@@ -2541,8 +2605,8 @@ mod tests {
             age_add: spec.age_add,
             early_data_allowed: true,
             psk,
-            alpn: [0; MAX_ALPN_LEN],
-            alpn_len: 0,
+            alpn,
+            alpn_len: 2,
             ticket,
             ticket_len,
             transport_params: [0; MAX_QUIC_TRANSPORT_PARAMS_LEN],
@@ -2575,6 +2639,125 @@ mod tests {
         assert_eq!(blob, [0xaa; MAX_OPAQUE_TICKET_LEN]);
         let len = seal_server_ticket(&[0; 32], &ticket_spec(&psk, &[]), &mut blob).unwrap();
         assert!(open_server_ticket(&[0; 32], &blob[..len]).is_none());
+    }
+
+    #[test]
+    fn ticket_limits_require_complete_parameter_framing() {
+        assert!(hash_stable_transport_params(&[4, 1, 7]).is_some());
+        assert!(hash_stable_transport_params(&[4, 1, 7, 5]).is_none());
+        assert!(hash_stable_transport_params(&[4, 1, 7, 5, 2, 0]).is_none());
+    }
+
+    #[test]
+    fn quic_requires_alpn_and_filters_tickets_before_sending_early_data() {
+        let config = TlsClientConfig::new();
+        assert_eq!(
+            QuicTlsClient::new(
+                &config,
+                ServerName::try_from_str("example.com").unwrap(),
+                &[],
+                None,
+                ClientEntropy::from_seed([1; 64]),
+                ISSUED,
+            ).err(),
+            Some(HandshakeError::InvalidAlpn.into())
+        );
+        let mut old = ticket();
+        old.alpn[..2].copy_from_slice(b"h2");
+        let (mut c, ch) = client("example.com", Some(&old), ISSUED);
+        assert!(c.offered_psk.is_none() && ch.zero_rtt_keys.is_none());
+        let mut s = server(ISSUED);
+        s.config.alpn = AlpnList::empty();
+        assert_eq!(
+            s.handle_crypto(Initial, ch.crypto_initial(), |_| false).err(),
+            Some(HandshakeError::InvalidAlpn.into())
+        );
+        let missing = [0, 4, 0, 57, 0, 0];
+        assert_eq!(
+            c.on_encrypted_extensions(&missing, &missing),
+            Err(TlsError::AlertReceived {
+                level: 2,
+                description: AlertDescription::NoApplicationProtocol,
+            })
+        );
+    }
+
+    #[test]
+    fn encrypted_extensions_distinguish_forbidden_from_unsolicited() {
+        let (mut c, _) = client("example.com", None, ISSUED);
+        for ty in [
+            EXT_KEY_SHARE, EXT_SUPPORTED_VERSIONS, EXT_SIGNATURE_ALGORITHMS, EXT_COOKIE,
+            EXT_PSK_KEY_EXCHANGE_MODES, EXT_PRE_SHARED_KEY, 5, 18, 21, 47, 48, 49, 50,
+        ] {
+            let [hi, lo] = ty.to_be_bytes();
+            let body = [0, 4, hi, lo, 0, 0];
+            assert!(matches!(
+                c.on_encrypted_extensions(&body, &body),
+                Err(TlsError::Handshake(HandshakeError::PolicyViolation(_)))
+            ));
+        }
+        let unknown = [0, 4, 0xfa, 0xfa, 0, 0];
+        assert_eq!(
+            c.on_encrypted_extensions(&unknown, &unknown),
+            Err(HandshakeError::UnexpectedExtension(0xfafa).into())
+        );
+    }
+
+    #[test]
+    fn encrypted_extensions_require_one_transport_extension_and_an_offered_protocol() {
+        let (mut c, _) = client("example.com", None, ISSUED);
+        let missing = [0, 9, 0, 16, 0, 5, 0, 3, 2, b'h', b'3'];
+        assert_eq!(
+            c.on_encrypted_extensions(&missing, &missing),
+            Err(HandshakeError::MissingExtension(EXT_QUIC_TRANSPORT_PARAMETERS).into())
+        );
+        assert!(c.negotiated_alpn().is_none());
+        let duplicate = [0, 8, 0, 57, 0, 0, 0, 57, 0, 0];
+        assert_eq!(
+            c.on_encrypted_extensions(&duplicate, &duplicate),
+            Err(HandshakeError::UnexpectedExtension(EXT_QUIC_TRANSPORT_PARAMETERS).into())
+        );
+        let unoffered = [0, 13, 0, 57, 0, 0, 0, 16, 0, 5, 0, 3, 2, b'h', b'2'];
+        assert_eq!(
+            c.on_encrypted_extensions(&unoffered, &unoffered),
+            Err(HandshakeError::InvalidAlpn.into())
+        );
+    }
+
+    #[test]
+    fn client_hello_rejects_empty_alpn_entry_after_a_match() {
+        let (_, ch) = client("example.com", None, ISSUED);
+        let mut bytes = ch.crypto_initial().to_vec();
+        let at = bytes.windows(9).position(|w| w == [0, 16, 0, 5, 0, 3, 2, b'h', b'3']).unwrap();
+        bytes[at + 6..at + 9].copy_from_slice(&[1, b'h', 0]);
+        let mut s = server(ISSUED);
+        assert!(s.config.alpn.push(b"h"));
+        assert_eq!(
+            s.handle_crypto(Initial, &bytes, |_| false).err(),
+            Some(HandshakeError::MalformedMessage("empty ALPN entry").into())
+        );
+    }
+
+    #[test]
+    fn wrong_level_is_fatal_even_for_a_partial_header() {
+        let roots = RootCertStore::empty();
+        let verifier = RootStoreVerifier(&roots);
+        for level in [QuicEncryptionLevel::ZeroRtt, Handshake, QuicEncryptionLevel::OneRtt] {
+            let (mut c, ch) = client("example.com", None, ISSUED);
+            let mut s = server(ISSUED);
+            assert!(matches!(
+                c.handle_crypto(level, &[HT_SERVER_HELLO], &verifier),
+                Err(TlsError::Handshake(HandshakeError::UnexpectedMessage { .. }))
+            ));
+            assert!(matches!(
+                s.handle_crypto(level, &[HT_CLIENT_HELLO], |_| false),
+                Err(TlsError::Handshake(HandshakeError::UnexpectedMessage { .. }))
+            ));
+            assert_eq!(
+                s.handle_crypto(Initial, ch.crypto_initial(), |_| false).err(),
+                Some(TlsError::ConnectionClosed)
+            );
+        }
     }
 
     #[test]
@@ -2647,7 +2830,7 @@ mod tests {
     #[test]
     fn server_name_acknowledgment_requires_dns_offer_and_empty_body() {
         // Each list also carries the mandatory QUIC transport parameters.
-        let empty = [0, 8, 0, 0, 0, 0, 0, 57, 0, 0];
+        let empty = [0, 17, 0, 0, 0, 0, 0, 57, 0, 0, 0, 16, 0, 5, 0, 3, 2, b'h', b'3'];
         let nonempty = [0, 9, 0, 0, 0, 1, 1, 0, 57, 0, 0];
         let (mut dns, _) = client("example.com", None, ISSUED);
         let (mut ip, _) = client("127.0.0.1", None, ISSUED);
