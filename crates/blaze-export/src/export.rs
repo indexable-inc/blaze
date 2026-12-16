@@ -662,14 +662,13 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
     if let Some(tls) = program.tls.filter(|tls| !has(tls.ender)) {
         return Err(ExportError::TlsEnderNotPlaced { ender: tls.ender }.into());
     }
-    if let Some(symbol) = program.bootstrap_init {
-        if !has(symbol) {
-            return Err(ExportError::BootstrapInitNotPlaced { symbol }.into());
-        }
-    }
     let start = LinearGuard::new(start_with_mode(program.entry, program.tls, platform, link_mode)?, move |s| {
         with alloc = alloc { s.free() }
     });
+    let pinned_exports = LinearGuard::new(
+        sorted_export_symbols(program.exports, &[]), move |v| v.drop_with(alloc),
+    );
+    let init_plan = InitPlan::for_export(program, start.tls_init, platform, sections, pinned_exports.as_slice())?;
     let mut members = LinearGuard::new(Vec::<Member<'_>>::with_capacity(program.functions.len() + start.records.len()), move |v| v.drop_with(alloc));
     for f in program.functions {
         members.push(Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
@@ -708,7 +707,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
         }
     });
     let debug_lines = debug_lines.filter(|info| info.functions.iter().any(|f| !f.rows.is_empty()));
-    let (plan, initial_root, native_tail_len, ver_tail) = match platform {
+    let (plan, initial_root, ver_tail) = match platform {
         Platform::MacosArm64 => {
             let (extra_const, extra_data) = count_macho_custom_sections(program.data, sections)?;
             let ver_tail = u64::try_from(producer.len().saturating_add(1))
@@ -722,7 +721,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
             } else {
                 macho::plan_for_with_sections(libraries, extra_const, extra_data)
             };
-            (plan, 0u64, 0u64, ver_tail)
+            (plan, 0u64, ver_tail)
         }
         Platform::LinuxArm64 | Platform::LinuxX86_64 => {
             let arch = elf::ElfArch::of_platform(platform);
@@ -731,33 +730,15 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
             #[cfg(not(feature = "native"))]
             let libs = None;
             #[cfg(feature = "native")]
-            let native_inits_len = natives.as_ref().and_then(|(image, _)| image.region(NativeRegion::Inits)).map_or(0, |r| r.len);
-            #[cfg(not(feature = "native"))]
-            let native_inits_len = 0;
-            let has_rust_inits = program.bootstrap_init.is_some() || !program.inits.is_empty();
-            let has_inits = has_rust_inits || native_inits_len > 0;
-            let native_tail_len = if has_rust_inits { native_inits_len } else { 0 };
-            #[cfg(feature = "native")]
             let root_off = elf::tls_root_offset_for(arch, natives.as_ref().map(|(image, _)| *image)).map_err(ExportError::Native)?;
             #[cfg(not(feature = "native"))]
             let root_off = elf::tls_root_offset_without_native(arch);
-            (elf::plan_for_arch_with_mode(arch, link_mode, libs, has_inits), root_off | blaze_code::tls::ROOT_OWN, native_tail_len, 0u64)
+            let plan = elf::plan_for_arch_with_mode(arch, link_mode, libs, init_plan.has_inits());
+            (plan, root_off | blaze_code::tls::ROOT_OWN, 0u64)
         }
-        Platform::WindowsX86_64 | Platform::WindowsArm64 => (pe::plan_for(), 0u64, 0u64, 0u64),
+        Platform::WindowsX86_64 | Platform::WindowsArm64 => (pe::plan_for(), 0u64, 0u64),
     };
     let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, initial_root });
-    let pinned_exports = LinearGuard::new(
-        sorted_export_symbols(program.exports, &[]), move |v| v.drop_with(alloc),
-    );
-    let init_plan = InitPlan {
-        tls_init_fn: start.tls_init,
-        bootstrap_init_fn: program.bootstrap_init,
-        statics: program.inits,
-        native_tail_len,
-        platform,
-        sections,
-        pinned_exports: pinned_exports.as_slice(),
-    };
     let t_eh_room = runner.now_ns();
     let room = eh_room_with_par(&members, program.personality, platform, program.natives, runner)?;
     times.eh_room_ns = runner.now_ns().saturating_sub(t_eh_room);
@@ -1053,6 +1034,10 @@ pub(crate) fn export_records_dylib_inner<'a, R: ExportRunner>(
         },
     );
     let tls_init_sym = tls_init_rec.as_ref().map(|(sym, _)| *sym);
+    let pinned_exports = LinearGuard::new(
+        sorted_export_symbols(program.exports, exported_symbols), move |v| v.drop_with(alloc),
+    );
+    let init_plan = InitPlan::for_export(program, tls_init_sym, platform, sections, pinned_exports.as_slice())?;
     let layout_entry = exported_symbols
         .iter()
         .find_map(|&(_, sym)| has(sym).then_some(sym))
@@ -1102,7 +1087,7 @@ pub(crate) fn export_records_dylib_inner<'a, R: ExportRunner>(
             libraries.drop_with_alloc_elems(alloc);
         }
     });
-    let (plan, initial_root, native_tail_len, ver_tail) = match platform {
+    let (plan, initial_root, ver_tail) = match platform {
         Platform::MacosArm64 => {
             let (extra_const, extra_data) = count_macho_custom_sections(program.data, sections)?;
             let ver_tail = u64::try_from(producer.len().saturating_add(1))
@@ -1114,7 +1099,6 @@ pub(crate) fn export_records_dylib_inner<'a, R: ExportRunner>(
             (
                 macho::plan_for_dylib_with_sections(install_name, libraries, extra_const, extra_data),
                 0u64,
-                0u64,
                 ver_tail,
             )
         }
@@ -1125,33 +1109,15 @@ pub(crate) fn export_records_dylib_inner<'a, R: ExportRunner>(
             #[cfg(not(feature = "native"))]
             let libs = None;
             #[cfg(feature = "native")]
-            let native_inits_len = natives.as_ref().and_then(|(image, _)| image.region(NativeRegion::Inits)).map_or(0, |r| r.len);
-            #[cfg(not(feature = "native"))]
-            let native_inits_len = 0;
-            let has_rust_inits = !program.inits.is_empty() || tls_init_sym.is_some();
-            let has_inits = has_rust_inits || native_inits_len > 0;
-            let native_tail_len = if has_rust_inits { native_inits_len } else { 0 };
-            #[cfg(feature = "native")]
             let root_off = elf::tls_root_offset_for(arch, natives.as_ref().map(|(image, _)| *image)).map_err(ExportError::Native)?;
             #[cfg(not(feature = "native"))]
             let root_off = elf::tls_root_offset_without_native(arch);
-            (elf::plan_for_arch(arch, libs, has_inits), root_off | blaze_code::tls::ROOT_OWN, native_tail_len, 0u64)
+            let plan = elf::plan_for_arch(arch, libs, init_plan.has_inits());
+            (plan, root_off | blaze_code::tls::ROOT_OWN, 0u64)
         }
-        Platform::WindowsX86_64 | Platform::WindowsArm64 => (pe::plan_for(), 0u64, 0u64, 0u64),
+        Platform::WindowsX86_64 | Platform::WindowsArm64 => (pe::plan_for(), 0u64, 0u64),
     };
     let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, initial_root });
-    let pinned_exports = LinearGuard::new(
-        sorted_export_symbols(program.exports, exported_symbols), move |v| v.drop_with(alloc),
-    );
-    let init_plan = InitPlan {
-        tls_init_fn: tls_init_sym,
-        bootstrap_init_fn: program.bootstrap_init,
-        statics: program.inits,
-        native_tail_len,
-        platform,
-        sections,
-        pinned_exports: pinned_exports.as_slice(),
-    };
     let t_eh_room = runner.now_ns();
     let room = eh_room_with_par(&members, program.personality, platform, program.natives, runner)?;
     times.eh_room_ns = runner.now_ns().saturating_sub(t_eh_room);
