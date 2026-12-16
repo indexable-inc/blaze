@@ -7,9 +7,9 @@
 //! (front2 index.rs `Index`, built once a job over the job's lang crates) and a set of prepared
 //! definitions (`Prepares`). The names source is a view of the job's records recording into the
 //! evaluation's OWN recorder, apart from the freeze's, so what the evaluation read is known
-//! apart ([`eval_reads`]). The prepared set is made on the first constant a head asks
-//! ([`HeadConsts`]) and is that head's alone: a set shared by two heads would let the second
-//! use a definition the first read, and its read list would miss that text (rule 21). The step
+//! apart ([`eval_reads`]). Standalone heads prepare definitions lazily. Body seeds reuse the stretch's
+//! prepared definitions. Each lookup records the definition text before the cache probe
+//! (front2 scoped.rs and tables/view.rs), preserving the evaluator's read list. The step
 //! cap stays the front end's (`MOST_FREEZE_CONSTS` constants a freeze, check.rs `MOST_STEPS`).
 //!
 //! A names lookup records its metadata. A text operation additionally records which tokens
@@ -38,7 +38,7 @@ use crate::engine_heads::Subjects;
 use crate::engine_tasks::WHOLE;
 
 /// One head's constant evaluator: front2's store evaluator over a names view of its own, with
-/// a prepared set made when the head first asks for a constant and a reusable buckets scratch
+/// a borrowed or lazily created preparation table and a reusable buckets scratch
 /// frame so repeated constant evaluations do not repeatedly reserve/unmap 512 MiB.
 pub(crate) struct HeadConsts<'r, 'n, S> {
     pub(crate) names: S,
@@ -54,6 +54,16 @@ pub(crate) struct HeadConsts<'r, 'n, S> {
 impl<'r, 'n, S> HeadConsts<'r, 'n, S> {
     pub(crate) fn new(names: S, index: &'r Index<'n>, bump: Bump<'n>) -> HeadConsts<'r, 'n, S> {
         HeadConsts { names, index, bump, prepared: None, sources: None, bucket_scratch: None, asked: 0 }
+    }
+
+    /// A body seed borrows its stretch's preparation table, including on the first constant.
+    pub(crate) fn over_prepared(names: S, index: &'r Index<'n>, prepared: &'n Prepares<'n>) -> Self {
+        Self { prepared: Some(prepared), ..Self::new(names, index, prepared.bump()) }
+    }
+
+    fn prepares(&mut self) -> &'n Prepares<'n> {
+        let bump = self.bump;
+        *self.prepared.get_or_insert_with(|| Prepares::new_in(bump))
     }
 
     /// Attaches the body expansion sources (`include_str!`, `include_bytes!`, `env!`) used while
@@ -76,8 +86,7 @@ impl<'r, 'n, S> HeadConsts<'r, 'n, S> {
         S: NamesSource<'n>,
     {
         self.asked = self.asked.saturating_add(1);
-        let bump = self.bump;
-        let prepared = *self.prepared.get_or_insert_with(|| Prepares::new_in(bump));
+        let prepared = self.prepares();
         let prev = store.sources;
         if self.sources.is_some() {
             store.sources = self.sources;
@@ -91,12 +100,7 @@ impl<'r, 'n, S> HeadConsts<'r, 'n, S> {
 impl<'n, S: NamesSource<'n>> ConstValues<'n> for HeadConsts<'_, 'n, S> {
     fn eval(&mut self, store: &mut Store<'n>, keys: &mut Keys, c: LibKey) -> Result<(), ConstFail> {
         self.asked = self.asked.saturating_add(1);
-        let bump = self.bump;
-        let prepared = *self.prepared.get_or_insert_with(|| Prepares::new_in(bump));
-        let prev = store.sources;
-        if self.sources.is_some() {
-            store.sources = self.sources;
-        }
+        let prepared = self.prepares();
         let bucket_scratch = match self.bucket_scratch.as_mut() {
             Some(scratch) => scratch,
             None => {
@@ -105,10 +109,34 @@ impl<'n, S: NamesSource<'n>> ConstValues<'n> for HeadConsts<'_, 'n, S> {
                 self.bucket_scratch.insert(scratch)
             }
         };
+        let prev = store.sources;
+        if self.sources.is_some() {
+            store.sources = self.sources;
+        }
         let res = StoreConsts { names: self.names, index: self.index, prepared }.eval_in_scratch(store, keys, c, bucket_scratch);
         store.sources = prev;
         res
     }
+}
+
+#[cfg(test)]
+#[test]
+fn repeated_body_seeds_reuse_the_stretch_preparations() {
+    let names = crate::front_load::tests::solved();
+    let frame = blaze_mem::Frame::new(blaze_mem::Tag::Infer).expect("stretch");
+    let erased = blaze_own::Erased::new(&frame);
+    let bump = erased.bump();
+    let index = Index::from_source_in(&names, &[], bump.alloc()).expect("lang index");
+    let prepared = Prepares::new_in(bump);
+    let before = frame.used();
+    for _ in 0..256 {
+        let mut seed = HeadConsts::over_prepared(&names, &index, prepared);
+        assert!(core::ptr::eq(seed.prepares(), prepared));
+    }
+    assert_eq!(frame.used(), before);
+    let mut standalone = HeadConsts::new(&names, &index, bump);
+    assert!(!core::ptr::eq(standalone.prepares(), prepared));
+    assert!(frame.used() > before, "control: a fresh preparation table consumes frame space");
 }
 
 /// The lang index a freeze's constant evaluator reads (front2 index.rs `Index`), over the view

@@ -37,7 +37,7 @@ use bstd::cx::Cx;
 use bstd::mem::Frame;
 use bstd::sync::CachePadded;
 
-use blaze_scope::expansion_records::{ExpansionRecord, ExpansionRecordsError};
+use blaze_scope::expansion_records::{Entry as ExpansionEntry, ExpansionRecord, ExpansionRecordsError};
 
 use crate::CliError;
 use crate::names::expansion_texts::ExpansionTexts;
@@ -2111,8 +2111,8 @@ impl SharedExpansionCache {
         usize::try_from(h ^ (h >> 16)).unwrap_or(0) & (EXPANSION_CACHE_BUCKETS - 1)
     }
 
-    fn node_for(&self, key: Key) -> Option<&ExpansionCacheNode> {
-        use core::sync::atomic::Ordering::Relaxed;
+    fn node_for(&self, key: Key, size: usize) -> Option<&ExpansionCacheNode> {
+        use core::sync::atomic::Ordering::{Acquire, Relaxed};
         let buckets = self.buckets.get_or_init("expansion_cache.buckets", self.clock, || {
             Vec::from_iter_in((0..EXPANSION_CACHE_BUCKETS).map(|_| bstd::sync::PublishOnce::new()), self.heap.shared())
         });
@@ -2125,9 +2125,17 @@ impl SharedExpansionCache {
                 slot = &node.next;
                 continue;
             }
-            if self.entries.load(Relaxed) >= MOST_CACHED_EXPANSIONS
-                || self.bytes.load(Relaxed) >= MOST_CACHED_EXPANSION_BYTES
+            // Admission applies only to a vacant link. A worker that consumed the
+            // remaining budget may already be publishing this key in the chain.
+            // Acquire the maker's byte reservation before rechecking the link.
+            if size > MOST_CACHED_EXPANSION_BYTES.saturating_sub(self.bytes.load(Acquire))
+                || self.entries.fetch_update(Relaxed, Relaxed, |count| {
+                    (count < MOST_CACHED_EXPANSIONS).then_some(count + 1)
+                }).is_err()
             {
+                if slot.get().is_some() {
+                    continue;
+                }
                 return None;
             }
             let candidate = blaze_own::Box::new_in(
@@ -2139,13 +2147,9 @@ impl SharedExpansionCache {
                 self.heap.shared(),
             );
             match slot.set(candidate) {
-                Ok(()) => {
-                    self.entries.fetch_add(1, Relaxed);
-                    if let Some(node) = slot.get() {
-                        return Some(node);
-                    }
-                }
+                Ok(()) => return slot.get().map(|node| &**node),
                 Err(_) => {
+                    self.entries.fetch_sub(1, Relaxed);
                     bstd::sync::SpinWait::until("expansion_cache.chain_node", || slot.get().is_some());
                 }
             }
@@ -2167,17 +2171,18 @@ impl SharedExpansionCache {
     }
 
     /// Returns a command/stage-lived [`ExpansionRecord`] for compressed or uncompressed record
-    /// `bytes` under `key`, opening/decompressing at most once across all workers into
+    /// `bytes` under the directory entry's record key, opening admitted records once into
     /// `SharedAlloc<'static>` (0 bytes in `BODIES_FRAME`/`HEADS_FRAME`). Returns `Ok(None)` when
-    /// the cache has reached its Rule 18 cap so callers open directly in their local bump.
+    /// the cache has reached its cap so the loader can retain just the decoded payload.
     fn get_or_open<'s>(
         &'s self,
-        key: Key,
+        entry: ExpansionEntry<'_>,
         bytes: &[u8],
         cx: Option<&Cx>,
     ) -> Result<Option<ExpansionRecord<'s>>, ExpansionRecordsError> {
-        use core::sync::atomic::Ordering::Relaxed;
-        let Some(node) = self.node_for(key) else {
+        use core::sync::atomic::Ordering::{Relaxed, Release};
+        let size = usize::try_from(u64::from(entry.text_len) + u64::from(entry.column_len)).unwrap_or(usize::MAX);
+        let Some(node) = self.node_for(Key(entry.record), size) else {
             return Ok(None);
         };
         if let Some(arc) = node.slot.get() {
@@ -2190,11 +2195,18 @@ impl SharedExpansionCache {
             self.clock,
             if cx.is_some() { Some(&stopped) } else { None },
             || {
+                // Only the maker needs room. Waiters can reuse its result even
+                // when that result fills the cache.
+                if size > MOST_CACHED_EXPANSION_BYTES.saturating_sub(self.bytes.load(Relaxed)) {
+                    return Ok(SlotBuild::Uncached(()));
+                }
                 blaze_mem::frame::task(blaze_mem::Tag::Expand, |scratch| {
                     let erased = blaze_own::Erased::new(scratch);
                     let record = ExpansionRecord::open_in(bytes, erased.bump())?;
                     let payload_bytes = record.text.len().saturating_add(record.column.len());
-                    if self.bytes.load(Relaxed).saturating_add(payload_bytes) > MOST_CACHED_EXPANSION_BYTES {
+                    if self.bytes.fetch_update(Release, Relaxed, |used| {
+                        used.checked_add(payload_bytes).filter(|&total| total <= MOST_CACHED_EXPANSION_BYTES)
+                    }).is_err() {
                         return Ok(SlotBuild::Uncached(()));
                     }
                     let text = blaze_own::String::from_str_in(record.text, shared).into_boxed_str();
@@ -2202,7 +2214,6 @@ impl SharedExpansionCache {
                     col.extend_from_slice(record.column);
                     let column = col.into_boxed_slice();
                     let arc = blaze_own::Arc::new_in(DecompressedExpansion { text, column }, shared);
-                    self.bytes.fetch_add(payload_bytes, Relaxed);
                     Ok(SlotBuild::Publish(arc))
                 })
             },
@@ -2293,6 +2304,9 @@ pub(crate) struct StoreLoad<'n> {
     snapshot: Option<&'n StoreSnapshot>,
     expansion_keys: Option<&'n SharedSet<Key, blaze_own::SharedAlloc<'static>>>,
     expansion_cache: Option<&'n SharedExpansionCache>,
+    /// One retained decode per distinct compressed record outside the stage cache.
+    /// The directory supplies each call's own header, even when calls share a payload.
+    local_expansions: RefCell<crate::guarded::Guarded<'n, blaze_hash::cap::Map<Key, ExpansionRecord<'n>>>>,
     outlines: Option<&'n [crate::engine_tasks::Outlined<'n>]>,
     /// Bounded per-loader cache of outlined `CurrentFile` views for `CratesFrom::Opened` (e.g.
     /// `blaze run`), keyed by `(krate, file_index, edition_byte)`.
@@ -2395,6 +2409,7 @@ impl<'n> StoreLoad<'n> {
             snapshot,
             expansion_keys,
             expansion_cache,
+            local_expansions: RefCell::new(crate::guarded::guard(blaze_hash::cap::Map::new(), bump.alloc())),
             outlines,
             opened_file_items: RefCell::new(crate::guarded::guard(blaze_hash::cap::Map::new(), alloc)),
             unserved: RefCell::new(with alloc = alloc { crate::guarded::Scratch::new() }),
@@ -2403,9 +2418,8 @@ impl<'n> StoreLoad<'n> {
         }
     }
 
-    /// Attaches a command/stage-wide bounded [`SharedExpansionCache`] so both compressed and
-    /// uncompressed expansion records are opened at most once across stretches and allocate 0
-    /// bytes in `BODIES_FRAME`/`HEADS_FRAME`.
+    /// Admitted records are shared across stretches. Unadmitted raw records borrow the
+    /// snapshot and compressed records share one retained payload per loader and key.
     pub(crate) fn with_expansion_cache(mut self, cache: &'n SharedExpansionCache) -> Self {
         self.expansion_cache = Some(cache);
         self
@@ -2472,37 +2486,55 @@ impl<'n> StoreLoad<'n> {
         None
     }
 
-    /// The ONE store read of `call`'s expansion record: its text and both origin parts, each
-    /// borrowed where it lies (F4: the text and its marks never read the record twice).
-    fn expansion_read(&self, krate: usize, call: ItemKey) -> Result<Option<LoadedExpansion<'n>>, ExpansionReadError> {
+    fn expansion_entry(&self, krate: usize, call: ItemKey) -> Result<Option<ExpansionEntry<'n>>, ExpansionReadError> {
         let Some(records) = self.records_of(krate) else { return Ok(None) };
-        let Some(entry) = records.expansions.entry(call).map_err(ExpansionReadError::Record)? else { return Ok(None) };
+        records.expansions.entry(call).map_err(ExpansionReadError::Record)
+    }
+
+    /// Only the final text and column must live as long as the items reader. Decoder tables,
+    /// intermediate delta streams and growth buffers die at the end of this read.
+    fn expansion_payload(&self, entry: ExpansionEntry<'n>) -> Result<ExpansionRecord<'n>, ExpansionReadError> {
+        let call = entry.call;
         let key = Key(entry.record);
-        let snapshot = self.snapshot.ok_or_else(|| ExpansionReadError::NoSnapshot { call, key })?;
+        let snapshot = self.snapshot.ok_or(ExpansionReadError::NoSnapshot { call, key })?;
         if let Some(keys) = self.expansion_keys {
             keys.pin().insert(key);
         }
-        let record = if let Some(cache) = self.expansion_cache {
-            if let Some(cached) = cache.get(key) {
-                cached
-            } else {
-                let bytes = snapshot
-                    .expansion_get(key)
-                    .map_err(|error| ExpansionReadError::Snapshot { call, key, error })?
-                    .ok_or_else(|| ExpansionReadError::Record(ExpansionRecordsError::Missing { call, key: entry.record }))?;
-                if let Some(cached) = cache.get_or_open(key, bytes, self.cx).map_err(ExpansionReadError::Record)? {
-                    cached
-                } else {
-                    ExpansionRecord::open_in(bytes, self.bump).map_err(ExpansionReadError::Record)?
-                }
-            }
-        } else {
-            let bytes = snapshot
-                .expansion_get(key)
-                .map_err(|error| ExpansionReadError::Snapshot { call, key, error })?
-                .ok_or_else(|| ExpansionReadError::Record(ExpansionRecordsError::Missing { call, key: entry.record }))?;
-            ExpansionRecord::open_in(bytes, self.bump).map_err(ExpansionReadError::Record)?
-        };
+        if let Some(record) = self.expansion_cache.and_then(|cache| cache.get(key)) {
+            return Ok(record);
+        }
+        if let Some(record) = self.local_expansions.borrow().0.get(&key).copied() {
+            return Ok(record);
+        }
+        let bytes = snapshot
+            .expansion_get(key)
+            .map_err(|error| ExpansionReadError::Snapshot { call, key, error })?
+            .ok_or_else(|| ExpansionReadError::Record(ExpansionRecordsError::Missing { call, key: entry.record }))?;
+        if let Some(cache) = self.expansion_cache
+            && let Some(record) = cache.get_or_open(entry, bytes, self.cx).map_err(ExpansionReadError::Record)?
+        {
+            return Ok(record);
+        }
+        if !ExpansionRecord::needs_decode(bytes) {
+            return ExpansionRecord::open_in(bytes, self.bump).map_err(ExpansionReadError::Record);
+        }
+        let record = blaze_mem::frame::task(blaze_mem::Tag::Expand, |scratch| {
+            let erased = blaze_own::Erased::new(scratch);
+            let decoded = ExpansionRecord::open_in(bytes, erased.bump()).map_err(ExpansionReadError::Record)?;
+            Ok::<_, ExpansionReadError>(ExpansionRecord {
+                text: blaze_own::String::from_str_in(decoded.text, self.bump).into_bump_str(),
+                column: Vec::from_slice_in(decoded.column, self.bump).into_bump_slice(),
+            })
+        })?;
+        with alloc = self.bump.alloc() {
+            self.local_expansions.borrow_mut().0.insert(key, record);
+        }
+        Ok(record)
+    }
+
+    fn expansion_read(&self, krate: usize, call: ItemKey) -> Result<Option<LoadedExpansion<'n>>, ExpansionReadError> {
+        let Some(entry) = self.expansion_entry(krate, call)? else { return Ok(None) };
+        let record = self.expansion_payload(entry)?;
         let text = entry.text(&record).map_err(ExpansionReadError::Record)?;
         Ok(Some(LoadedExpansion { text, origins: Some((entry.call_part, record.column)) }))
     }
@@ -2645,6 +2677,11 @@ impl<'n> Load<'n> for StoreLoad<'n> {
     fn expansion(&self, krate: usize, call: ItemKey) -> Option<LoadedExpansion<'n>> {
         self.served(krate, call, self.expansion_read(krate, call))
     }
+
+    fn expansion_call_part(&self, krate: usize, call: ItemKey) -> Option<Option<&'n [u8]>> {
+        let entry = self.served(krate, call, self.expansion_entry(krate, call))?;
+        Some(Some(entry.call_part))
+    }
 }
 
 #[cfg(test)]
@@ -2652,7 +2689,7 @@ impl<'n> Load<'n> for StoreLoad<'n> {
 mod origins_parts_tests;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     //! Piece 6's proof: crates solved in memory, their sections written as names.rs `run`
     //! writes them (`sections::write`), read back through [`StoreLoad`] under `Records`: every
     //! answer about every item equals the in-memory names' (the comparison of blaze-ladder's
@@ -2708,7 +2745,7 @@ mod tests {
         }
     }
 
-    pub(super) fn solved() -> Names<'static> {
+    pub(crate) fn solved() -> Names<'static> {
         let inputs = [input("app", "/0/app/lib.rs", &[("lib", 1)]), input("lib", "/1/lib/lib.rs", &[])];
         let sysroot = Sysroot::default();
         let names = blaze_scope::resolve::resolve_crates(&inputs, sysroot, &Files, &blaze_scope::task::Serial, blaze_own::testing::bump());
@@ -4271,6 +4308,7 @@ mod tests {
     /// `ScopeRecords::with_expansion_cache` wires it automatically into `StoreLoad::from_crates`.
     #[test]
     fn shared_expansion_cache_caches_uncompressed_and_skips_snapshot_on_hit() {
+        use core::sync::atomic::Ordering::Relaxed;
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let names = solved();
@@ -4302,15 +4340,26 @@ mod tests {
             .find_map(|(&call, exp)| exp.made.is_some().then_some(call))
             .expect("macro-expanded item call");
 
-        // 1. First read against `full_snap` populates `cache` (even for uncompressed records).
+        // Worker A misses, then worker B publishes the last admissible payload
+        // before A reaches get_or_open with its snapshot bytes.
+        let entry = read[1].expansions.entry(call_key).expect("directory").expect("entry");
+        assert_eq!(Key(entry.record), rec_key);
+        let size = usize::try_from(u64::from(entry.text_len) + u64::from(entry.column_len)).expect("fixture size");
+        assert!(size > 0);
+        cache.bytes.store(MOST_CACHED_EXPANSION_BYTES - size, Relaxed);
+        cache.entries.store(MOST_CACHED_EXPANSIONS - 1, Relaxed);
         assert!(cache.get(rec_key).is_none());
         let load1 = StoreLoad::from_parts(&read, &packages, &Files, Some(&full_snap), None, None, bump, g)
             .with_expansion_cache(&cache);
         let first = load1.expansion(1, call_key).expect("first expansion read must succeed");
         assert!(load1.unserved().is_empty());
         assert!(cache.get(rec_key).is_some(), "uncompressed expansion record must be cached");
+        assert_eq!(cache.bytes.load(Relaxed), MOST_CACHED_EXPANSION_BYTES);
+        assert_eq!(cache.entries.load(Relaxed), MOST_CACHED_EXPANSIONS);
+        let resumed = cache.get_or_open(entry, &first_rec.bytes, None).expect("resume").expect("published record");
+        assert!(core::ptr::eq(resumed.text, first.text));
 
-        // 2. Second read against `empty_snap` (which lacks the expansion record!) hits `cache`
+        // The second read against `empty_snap` (which lacks the expansion record!) hits `cache`
         //    directly without touching `StoreSnapshot` and returns identical `(text, origins)`.
         let scope_records = ScopeRecords::new(&empty_snap, read.len(), heap)
             .with_expansion_cache(blaze_own::Share::share(&cache));
@@ -4321,6 +4370,95 @@ mod tests {
         assert!(load2.unserved().is_empty());
         assert_eq!(second.text, first.text);
         assert_eq!(second.origins, first.origins);
+    }
+
+    /// A signature's file lookup needs only the directory, even when no text has been loaded.
+    #[test]
+    fn repeated_call_text_reads_the_directory_without_the_expansion_payload() {
+        let names = solved();
+        let payloads = payloads(&names);
+        let empty = kept(&names, false);
+        let frame = Frame::new(bstd::mem::Tag::Infer).expect("stretch");
+        let erased = blaze_own::Erased::new(&frame);
+        let bump = erased.bump();
+        let alloc = bump.alloc();
+        let key = names.crates()[1].key;
+        let read = [crate_records(scope_name(key), &payloads[1], key, bump).expect("lib records")];
+        let call = read[0].expansions.call_at(0).expect("write_two call");
+        let expected = read[0].expansions.call(call).expect("directory").expect("entry").expect("call part").text;
+        let load: &StoreLoad<'_> = frame.alloc(StoreLoad::from_parts(&read, &["/"], &Files, Some(&empty), None, None, bump, alloc));
+        let log: &Log<'_> = frame.alloc(Log::new(&["lib"], alloc));
+        let records: &Records<'_> = frame.alloc(Records::new(load.keys(&frame), load, log, &frame, alloc));
+        let before = frame.used();
+        for _ in 0..256 {
+            assert_eq!(records.call_text(0, call), Some(expected));
+        }
+        assert_eq!(frame.used(), before);
+        assert_eq!(empty.expansion_demands(), 0);
+        assert!(log.is_empty());
+        assert!(load.unserved().is_empty());
+        assert!(load.expansion(0, call).is_none(), "control: payload is absent");
+        assert_eq!(load.unserved_len(), 1);
+    }
+
+    /// Once the stage cache stops admitting records, repeated full reads in one stretch
+    /// must still share a single decode. Check the loader without a stage cache too.
+    #[test]
+    fn repeated_compressed_expansion_reads_stop_growing_the_stretch() {
+        struct Repeated;
+        impl<'a> SourceTexts<'a> for Repeated {
+            fn read(&self, _krate: usize, path: &str) -> Option<&'a str> {
+                (path == "/lib.rs").then_some(r#"#![no_core]
+                    macro_rules! write_const {
+                        () => { pub const TEXT: &str = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"; };
+                    }
+                    write_const!();
+                "#)
+            }
+        }
+        let heap = blaze_own::testing::heap();
+        let inputs = [input("lib", "/lib.rs", &[])];
+        let names = blaze_scope::resolve::resolve_crates(
+            &inputs, Sysroot::default(), &Repeated, &blaze_scope::task::Serial, blaze_own::testing::bump(),
+        ).expect("macro fixture");
+        let payloads = payloads(&names);
+        let snapshot = kept(&names, true);
+        let key = names.crates()[0].key;
+        let full = SharedExpansionCache::new(heap);
+        full.entries.store(MOST_CACHED_EXPANSIONS, core::sync::atomic::Ordering::Relaxed);
+        let tight = SharedExpansionCache::new(heap);
+        tight.bytes.store(MOST_CACHED_EXPANSION_BYTES - 1, core::sync::atomic::Ordering::Relaxed);
+        let mut stretch = Frame::new(bstd::mem::Tag::Infer).expect("stretch");
+        for stage in [Some(&full), Some(&tight), None] {
+            assert_eq!(stretch.used(), 0);
+            let cycle = stretch.reset_guard(0);
+            let erased = blaze_own::Erased::new(cycle.frame());
+            let bump = erased.bump();
+            let read = [crate_records(scope_name(key), &payloads[0], key, bump).expect("lib records")];
+            let call = read[0].expansions.call_at(0).expect("write_const call");
+            let entry = read[0].expansions.entry(call).expect("directory").expect("entry");
+            let bytes = snapshot.get(Key(entry.record)).expect("read").expect("payload");
+            let load = StoreLoad::from_parts(&read, &["/"], &Repeated, Some(&snapshot), None, None, bump, bump.alloc());
+            let load = match stage {
+                Some(cache) => load.with_expansion_cache(cache),
+                None => load,
+            };
+            let first = load.expansion(0, entry.call).expect("first read");
+            assert!(ExpansionRecord::needs_decode(bytes), "fixture must compress");
+            let demands = snapshot.expansion_demands();
+            let used = cycle.used();
+            for _ in 0..256 {
+                let next = load.expansion(0, entry.call).expect("repeat read");
+                assert!(core::ptr::eq(next.text, first.text));
+                assert_eq!(next.origins, first.origins);
+            }
+            assert_eq!(cycle.used(), used);
+            assert_eq!(snapshot.expansion_demands(), demands);
+            assert!(stage.is_none_or(|cache| cache.get(Key(entry.record)).is_none()));
+            assert!(load.unserved().is_empty());
+        }
+        assert_eq!(stretch.used(), 0);
+        assert_eq!(tight.entries.load(core::sync::atomic::Ordering::Relaxed), 0, "oversized record left an empty cache node");
     }
 
     /// Rule 23 causal test: `HeadsSnaps` + `ScopeRecords::advance_snapshot` preserve already-opened
