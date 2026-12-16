@@ -151,6 +151,19 @@ pub struct Config<'r> {
     pub fail_fast: FailFast,
 }
 
+impl Config<'_> {
+    /// Select a raw test path before computing its identity or qualifying its display name.
+    pub fn matches_test(&self, path: &str, ignored: bool) -> bool {
+        let named = match self.filter {
+            Filter::All => true,
+            Filter::Substring(text) => path.contains(text),
+            Filter::Exact(text) => path == text,
+        };
+        named && (self.ignored != Ignored::Only || ignored)
+            && !self.skip.iter().any(|text| path.contains(*text))
+    }
+}
+
 /// Why a test ran although kept results were asked for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Missed {
@@ -392,10 +405,7 @@ impl<'a, 'r> Plan<'a, 'r> {
         // The candidates: each test a moved ask names, with the least such ask (for `Missed`).
         let mut candidates = GuardedVec::new_in(self.alloc);
         #[cfg(test)]
-        let looked_up = match self.plant {
-            Plant::FirstMovedOnly => moved.len().min(1),
-            _ => moved.len(),
-        };
+        let looked_up = if self.plant == Plant::FirstMovedOnly { moved.len().min(1) } else { moved.len() };
         #[cfg(not(test))]
         let looked_up = moved.len();
         for ask in &moved[..looked_up] {
@@ -471,17 +481,9 @@ impl<'a, 'r> Plan<'a, 'r> {
         Ok(())
     }
 
-    /// Whether the filter, `--skip` and the ignore mode let `one` through: the one home of the
-    /// filter, read by `decide` and by `blaze test --list`.
+    /// Apply the same selection as the suite prefilter and `blaze test --list`.
     pub fn lets_through(&self, one: &Asked<'_>) -> bool {
-        let named = match self.config.filter {
-            Filter::All => true,
-            Filter::Substring(text) => one.path.contains(text),
-            Filter::Exact(text) => one.path == text,
-        };
-        let skipped = self.config.skip.iter().any(|text| one.path.contains(*text));
-        let ignore_mode = self.config.ignored != Ignored::Only || one.ignore.is_some();
-        named && !skipped && ignore_mode
+        self.config.matches_test(one.path, one.ignore.is_some())
     }
 
     /// Queues row `at` to run because of `missed`.
@@ -554,7 +556,7 @@ impl<'a, 'r> Plan<'a, 'r> {
             (State::Killing { after }, _) => Err(Failure::TimedOut { after }),
             (State::Running { .. }, Exit::Killed) => return Err(PlanError::KilledUnasked { test }),
             (State::Running { .. }, exit) => judge(row.should_panic, exit),
-            _ => return Err(PlanError::NotRunning { test }),
+            (State::Looking { .. } | State::Queued | State::Done, _) => return Err(PlanError::NotRunning { test }),
         };
         self.rows[at].state = State::Done;
         self.rows[at].priority = ran.micros;
@@ -612,7 +614,7 @@ impl<'a, 'r> Plan<'a, 'r> {
             .iter()
             .filter_map(|row| match row.state {
                 State::Running { deadline, .. } => Some(deadline),
-                _ => None,
+                State::Looking { .. } | State::Queued | State::Killing { .. } | State::Done => None,
             })
             .min()
     }

@@ -661,10 +661,11 @@ fn copy_bytes(dst: &mut [u8], src: &[u8]) {
     }
 }
 
+/// Length of the masked directory prefix of an absolute path, including its trailing slash.
+/// The test launcher cannot open a path beneath it unless the mount was explicitly preserved.
 #[blaze::noalloc]
 #[blaze::nopanic]
-fn masked_prefix_len(path: &CStr) -> Option<usize> {
-    let bytes = cstr_bytes(path);
+pub fn masked_prefix_len(bytes: &[u8]) -> Option<usize> {
     for &(_, prefix) in &MASKED_DIRS {
         if bytes_starts_with(bytes, prefix) {
             return Some(prefix.len());
@@ -842,7 +843,7 @@ fn mirror_dir_into(
                         _ => EntryKind::Other(0),
                     }
                 }
-                other => other,
+                EntryKind::Link | EntryKind::Dir | EntryKind::Regular | EntryKind::Other(_) => entry.kind,
             };
             match kind {
                 EntryKind::Link => {
@@ -875,7 +876,7 @@ fn mirror_dir_into(
                     mount(Some(src_p), dst_p, None, MountFlags::BIND, None)
                         .map_err(|errno| TestConfineError::Mount { which: "bind mirror file", errno })?;
                 }
-                _ => {}
+                EntryKind::Unknown | EntryKind::Other(_) => {}
             }
         }
         if !any {
@@ -998,7 +999,7 @@ pub fn enter_test_sandbox(
     let mut saved_ro: [Option<(LocalFd, usize)>; 6] = [None, None, None, None, None, None];
     let mut i = 0usize;
     while let (Some(&path), Some(slot)) = (keep_ro.get(i), saved_ro.get_mut(i)) {
-        if let Some(prefix_len) = masked_prefix_len(path) {
+        if let Some(prefix_len) = masked_prefix_len(cstr_bytes(path)) {
             let tree = open_tree_clone("open_tree keep_ro", path)?;
             *slot = Some((tree, prefix_len));
         }
@@ -1118,6 +1119,20 @@ mod tests {
         build_domain_filter, build_test,
     };
     use crate::effects::{DomainMask, compile_seccomp_bpf};
+
+    #[test]
+    fn test_mount_masks_respect_directory_boundaries() {
+        for (path, prefix) in [
+            ("/run/user/42", "/run/"),
+            ("/var/tmp/home", "/var/tmp/"),
+            ("/dev/shm/cache", "/dev/shm/"),
+            ("/tmp/.blaze/store/extents", "/tmp/"),
+        ] {
+            assert_eq!(super::masked_prefix_len(path.as_bytes()), Some(prefix.len()));
+        }
+        assert_eq!(super::masked_prefix_len(b"/home/user/.blaze/store/extents"), None);
+        assert_eq!(super::masked_prefix_len(b"/tmpfiles/cache"), None);
+    }
 
     fn check_well_formed(filter: &[SockFilter]) {
         let last = filter.last().copied().expect("a filter");

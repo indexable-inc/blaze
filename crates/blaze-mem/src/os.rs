@@ -54,7 +54,7 @@ fn last_error(call: &'static str) -> OsError {
 #[cfg(unix)]
 use crate::syscalls::{Kind, timed};
 #[cfg(unix)]
-use blaze_sys::posix::io::{Advice, MapFlags, Prot, madvise, mmap, mprotect, munmap};
+use blaze_sys::posix::io::{Advice, MapFlags, Prot, madvise, mmap_anonymous, mprotect, munmap};
 
 /// Alignment of every reservation: a huge page on Unix (so a huge region starts on one);
 /// Windows' allocation granularity, which `VirtualAlloc` always gives.
@@ -209,14 +209,7 @@ fn reserve_with(bytes: usize, huge: bool, prot: Prot) -> OsResult<Reservation> {
     // SAFETY: a fresh anonymous mapping at an address the kernel picks: it overlaps nothing the
     // program holds.
     let raw_base = timed(Kind::Reserve, || unsafe {
-        mmap(
-            None,
-            padded,
-            prot,
-            MapFlags::PRIVATE | MapFlags::ANONYMOUS | MapFlags::NO_RESERVE,
-            None,
-            0,
-        )
+        mmap_anonymous(None, padded, prot, MapFlags::NO_RESERVE)
     })
     .map_err(|code| refused_reservation(padded, prot, code))?;
     let raw_base = raw_base.cast::<u8>();
@@ -683,18 +676,11 @@ pub(crate) unsafe fn commit_reserved(
     // pool's pages to the populate below, which reports their want as an error.
     // SAFETY: the range is uncommitted space of a live reservation of ours that nothing reaches.
     let got = timed(Kind::MapFixed, || unsafe {
-        mmap(
+        mmap_anonymous(
             Some(ptr),
             bytes,
             Prot::READ | Prot::WRITE,
-            MapFlags::FIXED
-                | MapFlags::PRIVATE
-                | MapFlags::ANONYMOUS
-                | MapFlags::NO_RESERVE
-                | MapFlags::HUGETLB
-                | MapFlags::HUGE_2MB,
-            None,
-            0,
+            MapFlags::FIXED | MapFlags::NO_RESERVE | MapFlags::HUGETLB | MapFlags::HUGE_2MB,
         )
     });
     if let Err(code) = got {
@@ -799,14 +785,7 @@ pub(crate) unsafe fn decommit(
     }
     // SAFETY: as above; a fixed mapping over it replaces only those pages.
     let got = timed(Kind::MapFixed, || unsafe {
-        mmap(
-            Some(ptr),
-            bytes,
-            Prot::READ | Prot::WRITE,
-            MapFlags::FIXED | MapFlags::PRIVATE | MapFlags::ANONYMOUS | MapFlags::NO_RESERVE,
-            None,
-            0,
-        )
+        mmap_anonymous(Some(ptr), bytes, Prot::READ | Prot::WRITE, MapFlags::FIXED | MapFlags::NO_RESERVE)
     });
     if let Err(code) = got {
         return Err(OsError::Call { call: "mmap(MAP_FIXED)", code });
@@ -831,14 +810,7 @@ pub(crate) unsafe fn decommit(
     // zero-on-demand anonymous pages while keeping `PROT_READ | PROT_WRITE` so regrow never needs
     // `mprotect`.
     let got = timed(Kind::MapFixed, || unsafe {
-        mmap(
-            Some(ptr),
-            bytes,
-            Prot::READ | Prot::WRITE,
-            MapFlags::FIXED | MapFlags::PRIVATE | MapFlags::ANONYMOUS | MapFlags::NO_RESERVE,
-            None,
-            0,
-        )
+        mmap_anonymous(Some(ptr), bytes, Prot::READ | Prot::WRITE, MapFlags::FIXED | MapFlags::NO_RESERVE)
     });
     if let Err(code) = got {
         return Err(OsError::Call { call: "mmap(MAP_FIXED)", code });
@@ -859,14 +831,7 @@ pub(crate) unsafe fn decommit(
     // SAFETY: the caller says the range is inside a live reservation of ours that nothing uses;
     // a fixed mapping over it replaces only those pages.
     let got = timed(Kind::MapFixed, || unsafe {
-        mmap(
-            Some(ptr),
-            bytes,
-            Prot::NONE,
-            MapFlags::FIXED | MapFlags::PRIVATE | MapFlags::ANONYMOUS | MapFlags::NO_RESERVE,
-            None,
-            0,
-        )
+        mmap_anonymous(Some(ptr), bytes, Prot::NONE, MapFlags::FIXED | MapFlags::NO_RESERVE)
     });
     if let Err(code) = got {
         return Err(OsError::Call { call: "mmap(MAP_FIXED)", code });
@@ -1003,12 +968,11 @@ pub(crate) fn decommit_zeroed(slice: &mut [u8]) -> Result<(), i32> {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let flags = MapFlags::FIXED | MapFlags::PRIVATE | MapFlags::ANONYMOUS;
             // SAFETY: `slice` is exclusively borrowed and `[ptr, ptr + body_len)` is a
             // page-aligned subrange of a private `PROT_READ | PROT_WRITE` mapping; `MAP_FIXED`
             // atomically replaces those pages with fresh zero-on-demand anonymous pages.
             timed(Kind::MapFixed, || unsafe {
-                mmap(Some(ptr), body_len, Prot::READ | Prot::WRITE, flags, None, 0)
+                mmap_anonymous(Some(ptr), body_len, Prot::READ | Prot::WRITE, MapFlags::FIXED)
             })
             .map(|_| ())
             .map_err(|error| i32::try_from(error.raw()).unwrap_or(22))

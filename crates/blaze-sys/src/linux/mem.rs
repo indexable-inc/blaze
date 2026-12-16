@@ -130,6 +130,23 @@ pub unsafe fn mmap(
     mapped(at).ok_or(Errno::NoMem)
 }
 
+/// Map private, anonymous zero pages.
+///
+/// # Safety
+///
+/// With [`MapFlags::FIXED`], nothing still uses the range being replaced.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub unsafe fn mmap_anonymous(
+    hint: Option<NonNull<u8>>,
+    len: usize,
+    prot: Prot,
+    flags: MapFlags,
+) -> Result<NonNull<u8>, Errno> {
+    // SAFETY: the caller owns any fixed range. None supplies fd -1 to the raw syscall.
+    unsafe { mmap(hint, len, prot, flags.private_anonymous(), None, 0) }
+}
+
 /// The address the kernel mapped, as a pointer; `None` for address 0.
 #[blaze::noalloc]
 #[blaze::nopanic]

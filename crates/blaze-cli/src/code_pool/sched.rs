@@ -1382,6 +1382,8 @@ pub(crate) struct MultiSuitePool<'s, 'n> {
     hand_wait: Duration,
     procs: Procs<'n>,
     worker_count: usize,
+    busy: Cell<usize>,
+    asks_above_reserve: Cell<usize>,
     channels: Arc<MultiSuiteChannels, SharedAlloc<'static>>,
     relay: RefCell<PoolRelay<'static, SuiteRequest, CodeRefusal, SuiteMade>>,
     entry_suite: RefCell<SMap<'static, EngineCodeKey, SuiteId>>,
@@ -1401,6 +1403,13 @@ impl<'s, 'n> MultiSuitePool<'s, 'n> {
     #[inline]
     pub(crate) fn worker_count(&self) -> usize {
         self.worker_count
+    }
+
+    /// Consult actual dispatches, including test and binary demands. Limiting
+    /// speculative children alone would still let them queue behind busy workers.
+    /// Always reserve a worker for demand, even when only one worker started.
+    pub(crate) fn can_prefetch(&self) -> bool {
+        self.worker_count.saturating_sub(self.busy.get()) > 1 && self.asks_above_reserve.get() != 0
     }
 
     #[inline]
@@ -1424,6 +1433,7 @@ impl<'s, 'n> MultiSuitePool<'s, 'n> {
         let mut drained = false;
         while let Ok((worker, result)) = self.channels.done.try_recv() {
             drained = true;
+            self.busy.set(self.busy.get() - 1);
             match result {
                 Ok(made) => relay.made(now, worker, made),
                 Err(why) => relay.refused(now, worker, why),
@@ -1436,6 +1446,7 @@ impl<'s, 'n> MultiSuitePool<'s, 'n> {
                 *slot = job.suite;
             }
             self.give_job(worker, job)?;
+            self.busy.set(self.busy.get() + 1);
         }
         Ok(drained)
     }
@@ -1485,6 +1496,8 @@ impl<'s, 'n> MultiSuitePool<'s, 'n> {
             .borrow_mut()
             .ask(self.now_time(), child, engine_key, Affinity(suite.0), job)
             .map_err(MultiSuiteError::Relay)?;
+        // Even a join or an immediate cache hit consumes a relay demand.
+        self.asks_above_reserve.set(self.asks_above_reserve.get().saturating_sub(1));
         if let Some(slot) = self.child_key.borrow_mut().get_mut(child.0) {
             *slot = engine_key;
         }
@@ -1636,12 +1649,16 @@ impl MultiSuiteDriver {
             return Err(MultiSuiteError::NoWorkers { have: scope.workers() });
         }
 
+        // The relay counts speculative asks against its lifetime demand limit.
+        // When speculation is possible, share the first half, then reserve the
+        // entire original budget for demand.
+        let asks = if worker_count > 1 { config.most_asks.saturating_mul(2) } else { config.most_asks };
         let opts = code_relay::Options {
             alloc: shared,
             hash_seed: config.hash_seed,
             children: config.children,
             workers: worker_count,
-            asks: config.most_asks,
+            asks,
             deadline: Time(u64::MAX),
             code_wait: u64::try_from(config.code_wait.as_nanos()).unwrap_or(u64::MAX),
             most_bytes: config.most_kept,
@@ -1678,6 +1695,8 @@ impl MultiSuiteDriver {
             hand_wait,
             procs,
             worker_count,
+            busy: Cell::new(0),
+            asks_above_reserve: Cell::new(asks - config.most_asks),
             channels,
             relay: RefCell::new(relay),
             entry_suite: RefCell::new(SMap::new_in(shared)),

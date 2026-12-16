@@ -72,7 +72,7 @@ type SuiteSerialMaker<'h> =
     SerialMaker<'h, Runnable, ByKind<crate::engine_body_record::StoreTyped<'h>>>;
 
 /// Cap on warm suite functions queued for batch pre-publishing per suite (rule 18).
-const WARM_CAP: usize = 16_384;
+pub(super) const WARM_CAP: usize = 16_384;
 
 fn copy_bytes<'a>(bytes: &[u8]) -> CapScratch<'a, u8> using alloc: Alloc<'a> {
     let mut copy = CapScratch::with_capacity(bytes.len());
@@ -345,6 +345,19 @@ pub(crate) enum EnsureCached {
 enum StepRow {
     Ready(Stepped, CapScratch<'static, u8>),
     Need(NeedCode),
+}
+
+/// A first visit either completes the row or transfers its pending make to a worker.
+enum StartedRow {
+    Ready(Stepped),
+    Ask(NeedAsk),
+}
+
+pub(crate) enum SpeculativeStep {
+    CachedReady,
+    Ask(NeedAsk),
+    AlreadyDone,
+    Skipped,
 }
 
 /// Per-child tracking of which statics/vtables and inline record bytes have been sent to THIS
@@ -900,6 +913,58 @@ impl<'h> SuiteCache<'h> {
         )
     }
 
+    /// Direct function edges in declaration order. No publication, static traversal or
+    /// child-specific accounting happens on this path.
+    pub(crate) fn declared_instance_callees<'a>(
+        &self,
+        symbol: [u8; 32],
+        alloc: Alloc<'a>,
+    ) -> CapScratch<'a, (usize, [u8; 32], ItemKey)> {
+        let mut callees = with alloc = alloc { CapScratch::new() };
+        let Some(row) = self.walk.row_of(&CodeSymbol(symbol)) else { return callees };
+        for &child in self.walk.declared(row) {
+            let Ok(child) = usize::try_from(child) else { continue };
+            match self.walk.kind(child) {
+                RowKind::Static | RowKind::ThreadLocal => continue,
+                RowKind::Instance => {}
+            }
+            let sym = self.walk.symbol(child).0;
+            let tabled = self.walk.tabled(child);
+            if !crate::code_pool::Locality::cold(tabled, self.shared_front.as_ref(), || self.name_of(sym)) {
+                with alloc = alloc { callees.push((child, sym, tabled)); }
+            }
+        }
+        callees
+    }
+
+    /// A speculative hit only needs the walk's declarations. Leave copying the entry,
+    /// preparing its publication, and reporting refusals to the actual first call.
+    pub(crate) fn try_begin_speculative(
+        &mut self,
+        row: usize,
+        roots: &Roots<'_>,
+        ids: &ReadableRunIds<'h>,
+        store: &mut dyn CodeStore,
+        cx: &Cx,
+        watch: &dyn Watch,
+    ) -> SpeculativeStep {
+        match self.walk.how(row) {
+            How::Done(_) => return SpeculativeStep::AlreadyDone,
+            How::Making => return SpeculativeStep::Skipped,
+            How::Waiting => {}
+        }
+        let span = cx.span(FIRST_CALL_SPAN);
+        match self.begin_waiting_row(row, Codes::Pooled, roots, ids, store, watch) {
+            Ok(StartedRow::Ready(_)) => {
+                span.event(HOW_FOUND);
+                watch.see(Step::Answered(Answered::Found));
+                SpeculativeStep::CachedReady
+            }
+            Ok(StartedRow::Ask(need)) => SpeculativeStep::Ask(need),
+            Err(_) => SpeculativeStep::Skipped,
+        }
+    }
+
     /// Steps `row` in the shared walk if `How::Waiting`, returns its stored/unkeyed entry if
     /// already `How::Done`, or returns [`StepRow::Need`] under `Codes::Pooled` on a cold miss (or
     /// when another child in this suite already began compiling `row`).
@@ -916,7 +981,6 @@ impl<'h> SuiteCache<'h> {
         counts: &mut StepCounts,
     ) -> Result<StepRow, ParentError> {
         let symbol = self.walk.symbol(row).0;
-        let tabled = self.walk.tabled(row);
         match self.walk.how(row) {
             How::Done(stepped @ (Stepped::Found(key) | Stepped::Made(key))) => {
                 let bytes = store
@@ -924,9 +988,10 @@ impl<'h> SuiteCache<'h> {
                     .map_err(|why| ParentError::Store { symbol, why })?
                     .ok_or_else(|| ParentError::NotStored { symbol })?;
                 let copy = with alloc = self.tables { copy_bytes(bytes) };
-                match stepped {
-                    Stepped::Made(_) => counts.made += 1,
-                    _ => counts.found += 1,
+                if matches!(stepped, Stepped::Made(_)) {
+                    counts.made += 1;
+                } else {
+                    counts.found += 1;
                 }
                 Ok(StepRow::Ready(stepped, copy))
             }
@@ -958,86 +1023,10 @@ impl<'h> SuiteCache<'h> {
                 }
             }
             How::Waiting => {
-                let proof = ids
-                    .runnable(tabled)
-                    .map_err(|why| ParentError::NotChecked { function: tabled, path: self.shown_of(tabled).and_then(|s| s.path().map(Into::into)), symbol, why })?;
-                let shown = watch.paths().then(|| self.shown_of(tabled)).flatten();
-                let path = shown.as_ref().and_then(|s| s.path());
-                watch.see(Step::Resolving { path: path.as_deref() });
-                let enclosers = self.local_enclosers(row, tabled);
                 let span = cx.span(FIRST_CALL_SPAN);
-                let mut vm = LazyVerifyingMaker {
-                    names: self.names,
-                    builder: self.builder,
-                    typed: self.typed,
-                    tables: self.tables,
-                    make_watch: self.make_watch,
-                    entry: roots.maker_entry(),
-                    start: roots.maker_start,
-                    ids: *ids,
-                    enclosers,
-                    shared_front: self.shared_front.as_ref(),
-                    maker: &mut self.maker,
-                    checked_body_digest: None,
-                    verified_closed: &mut self.verified_closed,
-                    verified_workspace: &mut self.verified_workspace,
-                    verified_dirty: &mut self.verified_dirty,
-                };
-                let stepped = match codes {
-                    Codes::Serial => CodePool::walk_one(
-                        &mut self.walk,
-                        row,
-                        ids,
-                        store,
-                        self.builder,
-                        &self.builder.producer,
-                        &mut vm,
-                        &proof,
-                        &EntryForm,
-                        MOST_WALKED,
-                        &mut self.scratch,
-                    )
-                    .map_err(|why| ParentError::Walk { symbol, why })?
-                    .stepped,
-                    Codes::Pooled => {
-                        let stale_before = self.walk.counts().stale_reads;
-                        match self
-                            .walk
-                            .begin(row, ids, store, self.builder, &self.builder.producer, &mut vm, &EntryForm, MOST_WALKED, &mut self.scratch)
-                            .map_err(|why| ParentError::Walk { symbol, why })?
-                        {
-                            Begun::Stepped(one) => one.stepped,
-                            Begun::Make(pending) => {
-                                let epoch = self.next_epoch;
-                                self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
-                                // If `HomeCodeStore` already held a stale entry under `pending.key()`
-                                // (e.g. another suite with a different `#[global_allocator]` wrote
-                                // its entry under the same `CodeKey`), bypass `CodeRelay`'s shared
-                                // key immediately so this suite compiles its own entry directly.
-                                let key = if self.walk.counts().stale_reads > stale_before { None } else { pending.key() };
-                                let order = pending.order();
-                                let entry = roots.maker_entry();
-                                let start = roots.maker_start;
-                                self.in_flight.insert(
-                                    row,
-                                    InFlight {
-                                        pending,
-                                        epoch,
-                                        key,
-                                        order,
-                                        proof,
-                                        symbol,
-                                        entry,
-                                        start,
-                                        enclosers,
-                                        waiters: 1,
-                                        private_active: false,
-                                    },
-                                );
-                                return Ok(StepRow::Need(NeedCode::Ask(NeedAsk { row, epoch, symbol, key, order, proof, entry, start, enclosers })));
-                            }
-                        }
-                    }
+                let stepped = match self.begin_waiting_row(row, codes, roots, ids, store, watch)? {
+                    StartedRow::Ready(stepped) => stepped,
+                    StartedRow::Ask(need) => return Ok(StepRow::Need(NeedCode::Ask(need))),
                 };
                 match stepped {
                     Stepped::Found(_) => {
@@ -1072,6 +1061,78 @@ impl<'h> SuiteCache<'h> {
                 Ok(StepRow::Ready(stepped, copy))
             }
         }
+    }
+
+    /// Demand and speculation share the runnable proof, stored-entry validation, and
+    /// ownership of a newly issued make. Only a waiting row can acquire its first waiter.
+    fn begin_waiting_row(
+        &mut self,
+        row: usize,
+        codes: Codes,
+        roots: &Roots<'_>,
+        ids: &ReadableRunIds<'h>,
+        store: &mut dyn CodeStore,
+        watch: &dyn Watch,
+    ) -> Result<StartedRow, ParentError> {
+        let symbol = self.walk.symbol(row).0;
+        let tabled = self.walk.tabled(row);
+        let proof = ids.runnable(tabled).map_err(|why| ParentError::NotChecked {
+            function: tabled,
+            path: self.shown_of(tabled).and_then(|s| s.path().map(Into::into)),
+            symbol,
+            why,
+        })?;
+        let shown = watch.paths().then(|| self.shown_of(tabled)).flatten();
+        let path = shown.as_ref().and_then(|s| s.path());
+        watch.see(Step::Resolving { path: path.as_deref() });
+        let enclosers = self.local_enclosers(row, tabled);
+        let entry = roots.maker_entry();
+        let start = roots.maker_start;
+        let mut vm = LazyVerifyingMaker {
+            names: self.names,
+            builder: self.builder,
+            typed: self.typed,
+            tables: self.tables,
+            make_watch: self.make_watch,
+            entry,
+            start,
+            ids: *ids,
+            enclosers,
+            shared_front: self.shared_front.as_ref(),
+            maker: &mut self.maker,
+            checked_body_digest: None,
+            verified_closed: &mut self.verified_closed,
+            verified_workspace: &mut self.verified_workspace,
+            verified_dirty: &mut self.verified_dirty,
+        };
+        let stale_before = self.walk.counts().stale_reads;
+        let pending = match codes {
+            Codes::Serial => {
+                let one = CodePool::walk_one(
+                    &mut self.walk, row, ids, store, self.builder, &self.builder.producer, &mut vm,
+                    &proof, &EntryForm, MOST_WALKED, &mut self.scratch,
+                ).map_err(|why| ParentError::Walk { symbol, why })?;
+                return Ok(StartedRow::Ready(one.stepped));
+            }
+            Codes::Pooled => match self.walk.begin(
+                row, ids, store, self.builder, &self.builder.producer, &mut vm,
+                &EntryForm, MOST_WALKED, &mut self.scratch,
+            ).map_err(|why| ParentError::Walk { symbol, why })? {
+                Begun::Stepped(one) => return Ok(StartedRow::Ready(one.stepped)),
+                Begun::Make(pending) => pending,
+            },
+        };
+        let epoch = self.next_epoch;
+        self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
+        // A stale shared entry (e.g. different global allocator) requires a private make.
+        let key = if self.walk.counts().stale_reads > stale_before { None } else { pending.key() };
+        let order = pending.order();
+        self.in_flight.insert(row, InFlight {
+            pending, epoch, key, order, proof, symbol, entry, start, enclosers,
+            waiters: 1,
+            private_active: false,
+        });
+        Ok(StartedRow::Ask(NeedAsk { row, epoch, symbol, key, order, proof, entry, start, enclosers }))
     }
 
     /// Collects any body-local keys (`LibKey::INNER` set) in `tabled` or the encoded generic
@@ -1307,7 +1368,7 @@ impl<'h> SuiteCache<'h> {
                 flight.waiters = flight.waiters.saturating_sub(1);
                 flight.waiters == 0
             }
-            _ => false,
+            Some(_) | None => false,
         };
         if drop_it {
             let flight = self.in_flight.remove(&row).expect("last waiter owns this in-flight row");
@@ -1622,11 +1683,15 @@ impl<'h> SuiteCache<'h> {
         &self,
         head: StartHead,
         geom: crate::boot_image::Geometry,
+        test_calls: Option<&[Symbol]>,
         scratch: Alloc<'_>,
         out_image: &mut Vec<u8>,
         out_frontier: &mut Vec<u8>,
     ) -> Result<usize, crate::boot_image::BootImageError> {
-        if self.warm_order.is_empty() {
+        // Test entry shims and test functions are deliberately absent from warm_order. Use
+        // this child's own demands, including its entry, without baking sibling code into it.
+        let warm = test_calls.unwrap_or(self.warm_order.as_slice());
+        if warm.is_empty() {
             return Ok(0);
         }
         let tls_desc_sym = blaze_ladder::symbols::tls_desc_symbol().0;
@@ -1634,8 +1699,8 @@ impl<'h> SuiteCache<'h> {
 
         // Canonical deterministic ordering (Rule 25): entry symbol first (if warm), then every
         // other warm symbol sorted ascending and deduplicated.
-        let mut syms = with alloc = scratch { CapScratch::with_capacity(self.warm_order.len()) };
-        for &sym in self.warm_order.iter() {
+        let mut syms = with alloc = scratch { CapScratch::with_capacity(warm.len()) };
+        for &sym in warm {
             if self.pubs.contains_key(&sym.0) {
                 with alloc = scratch {
                     syms.push(sym.0);

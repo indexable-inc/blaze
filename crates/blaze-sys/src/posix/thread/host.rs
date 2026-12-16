@@ -190,11 +190,12 @@ unsafe extern "C" {
     pub safe fn sysconf(name: c_int) -> c_long;
 }
 
-/// `_SC_PAGESIZE` (unistd.h): 29 on macOS.
-///
-/// replaces libc::_SC_PAGESIZE
-#[cfg(target_os = "macos")]
-pub const _SC_PAGESIZE: c_int = 29;
+posix_int! {
+    /// System page size in bytes. replaces libc::_SC_PAGESIZE
+    _SC_PAGESIZE = { linux: 30, macos: 29 };
+    /// Number of processors online. replaces libc::_SC_NPROCESSORS_ONLN
+    _SC_NPROCESSORS_ONLN = { linux: 84, macos: 58 };
+}
 
 /// `_SC_CLK_TCK` (unistd.h): 3 on macOS.
 ///
@@ -211,7 +212,7 @@ pub const _SC_GETPW_R_SIZE_MAX: c_int = 71;
 // The page size and the clock ticks a second are facts of the process, handed in: the
 // runtime's `crate::facts::Aux` (`aux.page_size()`, `aux.clock_ticks()`), built once from the
 // auxiliary vector on Linux and by `sysconf` in `Aux::from_system()` on macOS. No function
-// here looks them up. `_SC_PAGESIZE` and `_SC_CLK_TCK` above stay for that one caller.
+// here looks them up.
 
 /// `_CS_DARWIN_USER_TEMP_DIR` (unistd.h, macOS): the user's own temporary directory
 /// (`/var/folders/.../T/`).

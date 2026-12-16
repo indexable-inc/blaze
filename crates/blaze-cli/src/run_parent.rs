@@ -147,6 +147,11 @@ pub(crate) const fn cold_spec_limit(spec_limit: usize) -> usize {
     if floor < spec_limit { floor } else { spec_limit }
 }
 
+/// Only a real first call or proven execution earns more speculative makes.
+pub(crate) const fn speculative_budget(initial: usize, executed: usize) -> usize {
+    initial.saturating_add(executed.saturating_mul(2))
+}
+
 /// The records folder beneath the home: content-named, so two runs of one program share it.
 pub(crate) const RECORDS: &str = blaze_paths::home::RUN_RECORDS;
 
@@ -399,8 +404,8 @@ impl ParentError {
     /// hold; a fn that may not run and a record that lands with no personality routine are
     /// the instance's; every other (the wire and the protocol of the run, its roots, the names
     /// records it opened, the store, the relay's own invariants, and the program's builder
-    /// before any instance, `Build`) is the suite's. Before 2026-11-21 those were
-    /// test_drive.rs `refused_instance`'s `_ => return None`.
+    /// before any instance, `Build`) is the suite's. The test driver consults this
+    /// classification before attributing an error to a single instance.
     pub fn scope(&self) -> blaze_ladder::scope::Scope {
         use blaze_ladder::scope::Scope;
         match self {
@@ -1606,7 +1611,7 @@ fn position_values(
         let site = (ItemKey(row.item), row.site);
         let answer = match previous {
             Some((last, answer)) if last == site => answer,
-            _ => {
+            Some(_) | None => {
                 let answer = source(site.0, site.1).map_err(|why| ParentError::Position { symbol, row, why, detail: None })?;
                 previous = Some((site, answer));
                 answer
@@ -2538,7 +2543,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
     #[inline]
     fn max_total_speculative(&self, spec_limit: usize) -> usize {
         let executed = usize::try_from(self.tally.need_rpcs.saturating_add(self.executed_speculative)).unwrap_or(usize::MAX);
-        spec_limit.saturating_add(executed.saturating_mul(2))
+        speculative_budget(spec_limit, executed)
     }
 
     fn can_prefetch(&self, spec_limit: usize, in_flight_cap: usize) -> bool {
@@ -5793,7 +5798,7 @@ impl<'a> Needs<'a> {
     pub(crate) fn symbol_slot_key(&self, symbol: &[u8; 32]) -> Option<(Slot, CodeKey)> {
         match self.met.get(symbol).copied() {
             Some(Met::Published { slot, key: Some(key), .. }) => Some((slot, key)),
-            _ => None,
+            Some(Met::Declared(_) | Met::Unknown { .. } | Met::Published { key: None, .. }) | None => None,
         }
     }
 
@@ -5801,7 +5806,7 @@ impl<'a> Needs<'a> {
     pub(crate) fn published_record(&self, symbol: &[u8; 32]) -> Option<RecordId> {
         match self.met.get(symbol).copied() {
             Some(Met::Published { record, .. }) => Some(record),
-            _ => None,
+            Some(Met::Declared(_) | Met::Unknown { .. }) | None => None,
         }
     }
 

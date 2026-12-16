@@ -465,13 +465,6 @@ struct BinBootImage<'a> {
     warm_count: usize,
 }
 
-/// Latest GC-rootable CAS keys for a helper binary's `BZEX01` warm-boot image + `BZBF01` frontier.
-#[derive(Clone, Copy)]
-struct BinBootRoot {
-    root_id: blaze_ids::ContentId,
-    keys: [blaze_cas::Key; 5],
-}
-
 struct BinRuntime<'a, 'h, 'm> {
     package: &'a str,
     bin_name: &'a str,
@@ -491,7 +484,7 @@ struct BinRuntime<'a, 'h, 'm> {
     boot_key: Option<crate::boot_image::ImageKey>,
     boot_geom: Option<crate::boot_image::Geometry>,
     boot_images: RefCell<Scratch<'a, BinBootImage<'a>>>,
-    boot_root: RefCell<Option<BinBootRoot>>,
+    boot_root: RefCell<Option<crate::boot_image::WarmRoot>>,
     boot_from_cas: bool,
     boot_rebuilds: Cell<usize>,
 }
@@ -1894,17 +1887,14 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
         let bound_count = bin
             .suite_cache
             .borrow()
-            .build_warm_boot_image(head, geom, self.alloc, &mut img_buf, &mut frontier_buf)
+            .build_warm_boot_image(head, geom, None, self.alloc, &mut img_buf, &mut frontier_buf)
             .map_err(make_err)?;
         if bound_count == 0 {
             return Ok(());
         }
-        let keys = crate::boot_image::save_cas(lent, boot_key, img_buf.as_slice()).map_err(make_err)?;
-        let rec = keys.record;
-        let (fptr, frec) =
-            crate::boot_image::save_bin_frontier(lent, rec, frontier_buf.as_slice()).map_err(make_err)?;
-        crate::boot_image::materialize_record(cx, &self.records_dir, rec, img_buf.as_slice())
-            .map_err(make_err)?;
+        let (rec, root) = crate::boot_image::save_warm_image(
+            cx, &self.records_dir, lent, boot_key, img_buf.as_slice(), frontier_buf.as_slice(),
+        ).map_err(make_err)?;
         let name_buf = crate::boot_image::record_file_name(rec);
         let file_name = core::str::from_utf8(&name_buf).map_err(|_| {
             make_err(crate::boot_image::BootImageError::BadSection { what: "BZEX01 file name not UTF-8" })
@@ -1923,10 +1913,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                 warm_count: warm_len,
             });
         }
-        *bin.boot_root.borrow_mut() = Some(BinBootRoot {
-            root_id: boot_key.root_id(),
-            keys: keys.with_companion(fptr, frec),
-        });
+        *bin.boot_root.borrow_mut() = Some(root);
         bin.boot_rebuilds.set(bin.boot_rebuilds.get().saturating_add(1));
         Ok(())
     }
@@ -2165,6 +2152,9 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                         }
                     }
                     BinCame::Failed(cause) => {
+                        // Cross-suite verification can fail before finish consumes the flight.
+                        // The session has already cleared its parked waiter.
+                        bin.suite_cache.borrow_mut().release_in_flight(park.row, park.epoch, park.private_retry);
                         let err = BinServeError {
                             owner,
                             package: owned_text(bin.package, self.tables),
@@ -2556,19 +2546,11 @@ fn load_cached_bin_boot_image<'a, 'm>(
     geom: crate::boot_image::Geometry,
     store: &str,
     alloc: Alloc<'a>,
-) -> Result<Option<(BinBootImage<'a>, BinBootRoot, &'m [u8])>, crate::boot_image::BootImageError> {
-    let Some((keys, img_bytes)) = crate::boot_image::load_cas(lent, boot_key)? else {
+) -> Result<Option<(BinBootImage<'a>, crate::boot_image::WarmRoot, &'m [u8])>, crate::boot_image::BootImageError> {
+    let Some(image) = crate::boot_image::load_warm_image(cx, records_dir, lent, boot_key, head, geom)? else {
         return Ok(None);
     };
-    let rec = keys.record;
-    let view = crate::boot_image::ImageView::verify_record(img_bytes, rec)?;
-    if view.header.entry_symbol != head.line.symbol.0 || view.header.geometry != geom {
-        return Ok(None);
-    }
-    let Some((fptr, frec, frontier_bytes)) = crate::boot_image::load_bin_frontier(lent, rec)? else {
-        return Ok(None);
-    };
-    crate::boot_image::materialize_record(cx, records_dir, rec, img_bytes)?;
+    let rec = image.record;
     let name_buf = crate::boot_image::record_file_name(rec);
     let file_name = core::str::from_utf8(&name_buf)
         .map_err(|_| crate::boot_image::BootImageError::BadSection { what: "BZEX01 file name not UTF-8" })?;
@@ -2580,13 +2562,10 @@ fn load_cached_bin_boot_image<'a, 'm>(
             path,
             path_hex,
             rec_key: rec,
-            warm_count: view.slot_count(),
+            warm_count: image.view.slot_count(),
         },
-        BinBootRoot {
-            root_id: boot_key.root_id(),
-            keys: keys.with_companion(fptr, frec),
-        },
-        frontier_bytes,
+        image.root,
+        image.frontier,
     )))
 }
 
@@ -2773,7 +2752,7 @@ fn prepare_shared_row_stub_files<'a, 'f>(
                 }
                 (abs, shandle)
             }
-            _ => {
+            (None, None) | (None, Some(_)) | (Some(_), None) => {
                 return Err(BinStubError::StubSlot {
                     path: owned_text(launcher_abs, tables),
                     why: "shared stub directory uninitialized",
@@ -3079,10 +3058,7 @@ mod dst_tests {
             })?;
             if self.inject_parent_err {
                 self.inject_parent_err = false;
-                let err_owner = match self.bug {
-                    PlantedBug::WrongErrorOwner => Some((999, 999)),
-                    _ => owner,
-                };
+                let err_owner = if self.bug == PlantedBug::WrongErrorOwner { Some((999, 999)) } else { owner };
                 return Err(BinServeError {
                     owner: err_owner,
                     package: owned_text(self.bin_names(bin_id).0, self.tables),
@@ -3475,12 +3451,9 @@ mod dst_tests {
                 } else {
                     (Ok(0), PollEvents::NONE)
                 };
-                let listener = match bug {
-                    PlantedBug::SwallowListenerPollError => match interpret_listener_poll(poll_res, poll_found) {
-                        ListenerPoll::Err(_) => ListenerPoll::Queued,
-                        other => other,
-                    },
-                    _ => interpret_listener_poll(poll_res, poll_found),
+                let listener = match interpret_listener_poll(poll_res, poll_found) {
+                    ListenerPoll::Err(_) if bug == PlantedBug::SwallowListenerPollError => ListenerPoll::Queued,
+                    poll @ (ListenerPoll::Idle | ListenerPoll::Queued | ListenerPoll::Err(_)) => poll,
                 };
                 let mut drained_entered = with alloc = alloc { Scratch::new() };
                 let mut drained_keep: Result<(), NotKept> = Ok(());
@@ -3705,7 +3678,9 @@ mod dst_tests {
                                 }
                             }
                         }
-                        _ => return Err("BZTV round-trip failed under matching certificate"),
+                        VerifiedDecode::Loaded(..) | VerifiedDecode::StaleCertificate | VerifiedDecode::Corrupt => {
+                            return Err("BZTV round-trip failed under matching certificate");
+                        }
                     }
                     let mut stale_closed: Set<([u8; 32], [u8; 32]), FixedState, Alloc<'static>> =
                         Set::new(SetOpts { hasher: FixedState::default(), alloc, capacity: None });

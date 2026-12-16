@@ -101,6 +101,7 @@ pub(crate) use blaze_launch_rt::bzex::{
 pub(crate) const FULL_KEY_DOMAIN: &str = "blaze-cli warm boot image key 3";
 pub(crate) const CLOSED_KEY_DOMAIN: &str = "blaze-cli warm boot closed image key 4";
 pub(crate) const BIN_KEY_DOMAIN: &str = "blaze-cli test bin warm boot image key 3";
+const TEST_KEY_DOMAIN: &str = "blaze-cli warm boot test key 1";
 pub(crate) const BIN_FRONTIER_PTR_DOMAIN: &str = "blaze-cli test bin warm boot frontier ptr 1";
 pub(crate) const BIN_FRONTIER_REC_DOMAIN: &str = "blaze-cli test bin warm boot frontier rec 1";
 pub(crate) const PTR_DOMAIN: &str = "blaze-cli local image manifest ptr 1";
@@ -230,7 +231,32 @@ impl ImageKey {
         isa: Isa,
         native_library: Option<[u8; 32]>,
     ) -> ImageKey {
-        let mut h = Hasher::new(BIN_KEY_DOMAIN);
+        Self::for_suite(BIN_KEY_DOMAIN, certificate, cache_id, head, geometry, isa, native_library)
+    }
+
+    /// A test's entry is unique within the suite. Both certificates must still stand before
+    /// this image can suppress even one demand from a row unkeepable at launch.
+    pub(crate) fn for_test(
+        certificate: &Certificate,
+        suite_cert: [u8; 32],
+        head: StartHead,
+        geometry: Geometry,
+        isa: Isa,
+        native_library: Option<[u8; 32]>,
+    ) -> ImageKey {
+        Self::for_suite(TEST_KEY_DOMAIN, certificate, ContentId(suite_cert), head, geometry, isa, native_library)
+    }
+
+    fn for_suite(
+        domain: &'static str,
+        certificate: &Certificate,
+        cache_id: ContentId,
+        head: StartHead,
+        geometry: Geometry,
+        isa: Isa,
+        native_library: Option<[u8; 32]>,
+    ) -> ImageKey {
+        let mut h = Hasher::new(domain);
         h.update(&MANIFEST_MAGIC);
         h.update(certificate.bytes());
         h.id(&cache_id);
@@ -601,7 +627,6 @@ impl<'b> ImageView<'b> {
     }
 
     /// Authenticates the boot manifest and its inline extents.
-    #[cfg(test)]
     pub(crate) fn verify(bytes: &'b [u8]) -> Result<ImageView<'b>, BootImageError> {
         let inner = BzexView::verify(bytes).map_err(BootImageError::from_bzex)?;
         Ok(ImageView { header: Header::from_bzex(inner.header), inner })
@@ -2354,6 +2379,56 @@ pub(crate) fn load_bin_frontier<'m, D: Driver>(
     Ok(Some((ptr, frec, held.bytes)))
 }
 
+/// The image and its walk frontier have a single lifetime under GC.
+#[derive(Clone, Copy)]
+pub(crate) struct WarmRoot {
+    pub(crate) root_id: ContentId,
+    pub(crate) keys: [CasKey; 5],
+}
+
+pub(crate) struct WarmImage<'m> {
+    pub(crate) view: ImageView<'m>,
+    pub(crate) frontier: &'m [u8],
+    pub(crate) record: CasKey,
+    pub(crate) root: WarmRoot,
+}
+
+pub(crate) fn load_warm_image<'m, D: Driver>(
+    cx: &Cx,
+    records_dir: &Dir<ReadWrite>,
+    lent: &'m Lent<D, StoreAlloc>,
+    key: ImageKey,
+    head: StartHead,
+    geom: Geometry,
+) -> Result<Option<WarmImage<'m>>, BootImageError> {
+    let Some((keys, bytes)) = load_cas(lent, key)? else { return Ok(None) };
+    let record = keys.record;
+    // load_cas authenticated the outer record digest on this immutable slice.
+    // Verify its inline extents without hashing the entire record a second time.
+    let view = ImageView::verify(bytes)?;
+    if view.header.entry_symbol != head.line.symbol.0 || view.header.geometry != geom {
+        return Ok(None);
+    }
+    let Some((ptr, rec, frontier)) = load_bin_frontier(lent, record)? else { return Ok(None) };
+    materialize_record(cx, records_dir, record, bytes)?;
+    let root = WarmRoot { root_id: key.root_id(), keys: keys.with_companion(ptr, rec) };
+    Ok(Some(WarmImage { view, frontier, record, root }))
+}
+
+pub(crate) fn save_warm_image<D: Driver>(
+    cx: &Cx,
+    records_dir: &Dir<ReadWrite>,
+    lent: &Lent<D, StoreAlloc>,
+    key: ImageKey,
+    bytes: &[u8],
+    frontier: &[u8],
+) -> Result<(CasKey, WarmRoot), BootImageError> {
+    let keys = save_cas(lent, key, bytes)?;
+    let (ptr, rec) = save_bin_frontier(lent, keys.record, frontier)?;
+    materialize_record(cx, records_dir, keys.record, bytes)?;
+    Ok((keys.record, WarmRoot { root_id: key.root_id(), keys: keys.with_companion(ptr, rec) }))
+}
+
 fn record_path(record: CasKey) -> Result<Path, BootImageError> {
     let name = record_file_name(record);
     let text = core::str::from_utf8(&name).map_err(|_| BootImageError::BadSection { what: "file name not UTF-8" })?;
@@ -3488,6 +3563,34 @@ mod tests {
             records.read_all(&cx, &path, &mut read).expect("read both revisions");
             assert_eq!(read.as_slice(), image.as_slice());
         }
+    }
+
+    #[test]
+    fn test_image_key_covers_both_certificates_and_launch_inputs() {
+        let cert = Certificate::for_tests([1; 32]);
+        let suite = [2; 32];
+        let head = StartHead {
+            line: EntryLine { form: EntryForm::Unit, symbol: CodeSymbol([3; 32]) },
+            personality: None,
+        };
+        let geom = Geometry::for_page_size(16_384).expect("16K geometry");
+        let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs };
+        let key = ImageKey::for_test(&cert, suite, head, geom, isa, None);
+        assert_eq!(key, ImageKey::for_test(&cert, suite, head, geom, isa, None));
+        assert_ne!(key, ImageKey::for_bin(&cert, ContentId(suite), head, geom, isa, None));
+        assert_ne!(key, ImageKey::for_test(&Certificate::for_tests([4; 32]), suite, head, geom, isa, None));
+        assert_ne!(key, ImageKey::for_test(&cert, [5; 32], head, geom, isa, None));
+        for other in [
+            StartHead { line: EntryLine { symbol: CodeSymbol([6; 32]), ..head.line }, ..head },
+            StartHead { line: EntryLine { form: EntryForm::CMain, ..head.line }, ..head },
+            StartHead { personality: Some(CodeSymbol([7; 32])), ..head },
+        ] {
+            assert_ne!(key, ImageKey::for_test(&cert, suite, other, geom, isa, None));
+        }
+        let small = Geometry::for_page_size(4096).expect("4K geometry");
+        assert_ne!(key, ImageKey::for_test(&cert, suite, head, small, isa, None));
+        assert_ne!(key, ImageKey::for_test(&cert, suite, head, geom, Isa { lse: false, ..isa }, None));
+        assert_ne!(key, ImageKey::for_test(&cert, suite, head, geom, isa, Some([8; 32])));
     }
 
     #[test]
