@@ -49,7 +49,7 @@ impl<'n, H: Heads, S: NamesSource<'n>> Builder<'_, H, S> {
         let text = v.text_at(v.type_range(t)?)?;
         // Select the token-mark column that covers `text` (`self.marks` or `self.expanded_marks`).
         let text_marks = self.marks_for_slice(text);
-        let x = super::type_expand::expand_type_text(self.resolver.names, env.module, text, text_marks, r, tys.alloc())?;
+        let x = super::type_expand::expand_type_text(self.resolver.names, env.module, self.macro_owner, text, text_marks, r, tys.alloc())?;
         // A fn's return type with a macro in it is expanded whole by `heads.rs` `fn_head`
         // before its opaques are numbered, so no return opaque arrives here. An `impl Trait`
         // a type macro writes anywhere else (a parameter's type, a field, an alias) is refused
@@ -82,6 +82,7 @@ impl<'n, H: Heads, S: NamesSource<'n>> Builder<'_, H, S> {
             heads: self.heads,
             marks: text_marks,
             owner: self.owner,
+            macro_owner: self.macro_owner,
             owner_key: self.owner_key,
             expanded,
             expanded_marks: exp_marks,

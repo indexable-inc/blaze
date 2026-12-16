@@ -140,9 +140,9 @@ pub struct IndexIn {
 
 // SAFETY: all the guards, including the string guards, use the same allocator from the only
 // constructor's SharedAlloc. Its allocator supports calls from any thread, including on drop.
-// Once constructed the index only lends shared access to its strings, keys and scope.
-// The runtime proof table synchronizes its own initialization and slot accesses.
 unsafe impl Send for IndexIn {}
+// SAFETY: once constructed the index only lends shared access to its strings, keys and scope.
+// The runtime proof table synchronizes its own initialization and slot accesses.
 unsafe impl Sync for IndexIn {}
 
 const _: () = {

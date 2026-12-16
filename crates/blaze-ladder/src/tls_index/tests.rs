@@ -7,11 +7,14 @@
 use std::alloc::Global;
 
 use blaze_build::data::{DataAlloc, DataError, DataRecord, DataReloc, DataTarget};
+#[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
 use blaze_build::tls::index;
 use blaze_build::tls::{SelfPointer, TlsError};
 use blaze_typeck::ItemKey;
 
-use super::{TlsVars, create_key, template_key};
+#[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
+use super::create_key;
+use super::{TlsVars, template_key};
 use crate::run::RunError;
 
 const A: ItemKey = ItemKey(0xa);
@@ -100,21 +103,22 @@ fn a_missing_record_and_a_self_pointer_are_refused_by_name() {
     println!("refused: no record for {:#x}; A points into itself", B.0);
 }
 
-unsafe extern "C" fn no_op_ender(_table: *mut core::ffi::c_void) {}
+#[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
+extern "C" fn no_op_ender(_table: *mut core::ffi::c_void) {}
 
 /// `create_key` makes the key in the descriptor's first word and writes `root`: macOS the key's
 /// TSD slot offset `key * 8` with `ROOT_OWN` clear (D2: "macOS `key * 8` from
 /// `tpidrro_el0 & !7`"); Linux an offset from `tpidr_el0` with `ROOT_OWN` set. Without an
 /// ender's address it refuses (`PlaceError::NoEnder`).
 /// Prints: "create_key: key <k>, root <hex>".
+#[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
 #[test]
 fn create_key_writes_the_key_and_the_root() {
-    let desc = std::boxed::Box::new([0u64; 5]);
-    let at = desc.as_ptr() as u64;
+    let mut desc = [0u64; 5];
+    let at = desc.as_mut_ptr() as u64;
     assert!(matches!(create_key(at, 0), Err(crate::place::PlaceError::NoEnder)));
     create_key(at, no_op_ender as usize as u64).expect("the key is made");
-    // SAFETY: `desc` is alive and was written only by `create_key` on this thread.
-    let (key, root) = unsafe { ((at as *const u64).read(), ((at + 8) as *const u64).read()) };
+    let (key, root) = (desc[0], desc[1]);
     if cfg!(target_os = "macos") {
         assert_eq!(root, key * 8, "macOS: the key's TSD slot");
         assert_eq!(root & index::ROOT_OWN, 0);
@@ -122,8 +126,8 @@ fn create_key_writes_the_key_and_the_root() {
         assert_ne!(root & index::ROOT_OWN, 0, "Linux: the getter stores the root itself");
     }
     println!("create_key: key {key}, root {root:#x}");
-    // SAFETY: the key was made above; no thread holds a value under it.
     assert_eq!(
+        // SAFETY: the key was made above and no thread holds a value under it.
         unsafe { blaze_sys::posix::thread::pthread_key_delete(key as blaze_sys::posix::thread::pthread_key_t) },
         0,
     );

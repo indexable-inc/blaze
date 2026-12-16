@@ -2352,10 +2352,20 @@ fn crate_ptr_bytes<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, mut item: Ite
     8
 }
 
-/// A constant's value as an unsigned integer of at most 16 bytes, from its record's root.
+/// A fully initialized root of at most 16 bytes, read as an unsigned integer.
 pub fn int_of(record: &ConstRecord<Alloc<'_>>) -> Option<u128> {
     let root = record.data.allocs.first()?;
-    if !root.relocs.is_empty() || root.bytes.len() > 16 {
+    if !root.relocs.is_empty() || root.bytes.len() > 16 || record.init_masks.len() != record.data.allocs.len() {
+        return None;
+    }
+    // The evaluator zeroes unwritten bytes. Only the mask distinguishes them from real zeros.
+    let words = record.init_masks[0].as_slice();
+    if root.bytes.is_empty() {
+        return words.is_empty().then_some(0);
+    }
+    let &[mask] = words else { return None };
+    let required = (1u64 << root.bytes.len()) - 1;
+    if mask & required != required {
         return None;
     }
     let mut v = 0u128;
@@ -2363,4 +2373,44 @@ pub fn int_of(record: &ConstRecord<Alloc<'_>>) -> Option<u128> {
         v |= u128::from(b) << (8 * k);
     }
     Some(v)
+}
+
+#[cfg(test)]
+#[test]
+fn int_of_requires_an_initialized_root() {
+    use blaze_consteval::DataRecord;
+    use blaze_own::Vec;
+
+    let alloc = Alloc::global();
+    let value = (1u128 << 127) | 0x1234;
+    let mut record = ConstRecord {
+        key: RecordKey(ContentId([0; 32])),
+        data: DataRecord::literal(&value.to_le_bytes(), alloc),
+        init_masks: Vec::new_in(alloc),
+        mut_statics: Vec::new_in(alloc),
+        reads: Vec::new_in(alloc),
+        fns: Vec::new_in(alloc),
+        vtables: Vec::new_in(alloc),
+        type_ids: Vec::new_in(alloc),
+    };
+    assert_eq!(int_of(&record), None);
+    record.init_masks.push(Vec::new_in(alloc));
+    assert_eq!(int_of(&record), None);
+    record.init_masks[0].push(0xffff);
+    assert_eq!(int_of(&record), Some(value));
+    for byte in 0..16 {
+        record.init_masks[0][0] = 0xffff ^ (1u64 << byte);
+        assert_eq!(int_of(&record), None);
+    }
+    record.data = DataRecord::literal(&[0x34, 0x12], alloc);
+    record.init_masks[0][0] = 0b11;
+    assert_eq!(int_of(&record), Some(0x1234));
+    record.init_masks[0].push(0);
+    assert_eq!(int_of(&record), None);
+
+    record.data = DataRecord::literal(&[], alloc);
+    record.init_masks[0].clear();
+    assert_eq!(int_of(&record), Some(0));
+    record.init_masks.push(Vec::new_in(alloc));
+    assert_eq!(int_of(&record), None);
 }

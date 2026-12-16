@@ -13322,6 +13322,9 @@ pub extern "C" fn main() -> i32 {
 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         #[expect(unsafe_code, reason = "native ARM64 JIT equivalence check between DirectFastIselSink and FuncSink/misel_fast")]
+        // SAFETY: both emitters target this host. The three fixtures take and
+        // return only scalars, with the AArch64 C register assignments of the
+        // function types below. Each mapping stays live through its calls.
         unsafe {
             let arith_code = blaze_tier::record::read(&streamed_arith).expect("read streamed arith");
             let e_dir_a = blaze_launch_rt::exec::Executable::new(arith_code.code(), 0).expect("map streamed arith");

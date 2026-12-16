@@ -313,7 +313,7 @@ impl<'n> DefinitionSearch<'n, '_> {
             let module = self.names.home_of(decl.container).ok_or_else(|| missing("the defining module"))?;
             let marks = super::item_site::member_marks(self.names, decl.container, decl.member.and_then(|m| m.written_by), text)
                 .map_err(|_| missing("the defining signature's token marks"))?;
-            expanded = super::type_expand::expand_type_text(self.names, module, written, marks, range, self.alloc)
+            expanded = super::type_expand::expand_type_text(self.names, module, decl.lib, written, marks, range, self.alloc)
                 .map_err(|_| missing("the expanded return type"))?;
             ids.clear();
             if super::types::return_impls(&expanded.view(), expanded.root, &mut ids).map_err(|_| missing("the expanded opaque types"))? {

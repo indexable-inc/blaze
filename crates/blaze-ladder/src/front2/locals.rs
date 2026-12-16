@@ -451,6 +451,13 @@ pub(super) struct HeadAnon<'n> {
     pub edits: &'n [super::anon::TextEdit],
 }
 
+/// Where textual macro lookup starts for a synthetic constant.
+pub(super) enum AnonMacroContext {
+    Block(LibKey),
+    Head(LibKey),
+    Body(ItemKey),
+}
+
 struct RawBlock {
     ptr: NonNull<u8>,
     layout: Layout,
@@ -478,8 +485,9 @@ impl BodyArena {
             return &[];
         }
         let ptr = with alloc = self.alloc { self.reserve_slice::<T>(values.len()) };
-        // SAFETY: the aligned buffer holds at least `values.len()` elements. The copy initializes
-        // those elements. No borrowers survive the arena's teardown.
+        // SAFETY: fresh, aligned storage holds values.len() elements disjoint from the source.
+        // Copying initializes the slice. Its users must finish before clear or drop.
+        // FIXME: 'n is independent of the arena borrow, so copied rows can escape this boundary.
         unsafe {
             ptr.as_ptr().copy_from_nonoverlapping(values.as_ptr(), values.len());
             core::slice::from_raw_parts(ptr.as_ptr(), values.len())
@@ -488,8 +496,9 @@ impl BodyArena {
 
     fn alloc_slice_fill<'n, T: Copy>(&mut self, len: usize, value: T) -> &'n mut [T] {
         let ptr = with alloc = self.alloc { self.reserve_slice::<T>(len) };
-        // SAFETY: the newly allocated buffer is unique. Initialize each slot before exposing
-        // the slice. No borrowers survive the arena's teardown.
+        // SAFETY: reserve_slice provides unique, aligned storage for len elements.
+        // Each slot is initialized before exposure. As above, the slice must not
+        // outlive the arena's next clear or drop, which 'n does not enforce.
         unsafe {
             for i in 0..len {
                 ptr.as_ptr().add(i).write(value);
@@ -650,6 +659,39 @@ impl<'n> Locals<'n> {
         with alloc = self.arena.alloc {
             self.anons.insert(key, (owner, scope));
         }
+    }
+
+    fn enclosing_scope(&self, key: ItemKey) -> Option<(ItemKey, u32)> {
+        match self.head(key) {
+            Some(h) => Some((h.enclosing, h.scope)),
+            None => self.anons.get().0.get(&key).copied(),
+        }
+    }
+
+    /// Each scope already inherits its nearest block module. Cross synthetic
+    /// bodies and local declarations only while no such module intervenes.
+    pub(super) fn anon_macro_context(&self, key: ItemKey) -> Option<AnonMacroContext> {
+        if let Some(head) = self.head_anon(key) {
+            return Some(AnonMacroContext::Head(head.owner_item));
+        }
+        let (mut owner, mut scope) = *self.anons.get().0.get(&key)?;
+        for _ in 0..self.heads.len() + self.anons.len() {
+            if let Some(at) = self.scope_at(owner, scope) {
+                // A local item's type environment may already name its declaring
+                // block. Use the modules recorded by keep, even in that case.
+                if self.block_owner(at.module()).is_some() {
+                    return Some(AnonMacroContext::Block(at.module()));
+                }
+            }
+            if let Some(head) = self.head_anon(owner) {
+                return Some(AnonMacroContext::Head(head.owner_item));
+            }
+            let Some(parent) = self.enclosing_scope(owner) else {
+                return Some(AnonMacroContext::Body(owner));
+            };
+            (owner, scope) = parent;
+        }
+        None
     }
 
     /// Files the head-level anonymous constant `key` as originating from `owner` in its enclosing
@@ -1282,10 +1324,7 @@ impl<'n> Locals<'n> {
                     s = b.parents.get(here as usize).copied().flatten();
                 }
             }
-            let (enclosing, scope) = match self.heads.get().0.get(&body) {
-                Some(h) => (h.enclosing, h.scope),
-                None => *self.anons.get().0.get(&body)?,
-            };
+            let (enclosing, scope) = self.enclosing_scope(body)?;
             body = enclosing;
             at = Some(scope);
         }

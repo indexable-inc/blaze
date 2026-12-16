@@ -33,10 +33,10 @@ use blaze_emit::{
 use blaze_hash::cap::{Map as CapMap, Set as CapSet};
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_lir::{
-    Block, BlockKind, Flags, Op, Ty,
+    Block, BlockKind, Flags, Op, Ty, VtableMethodOffset, VtableSlotOffset, find_vtable_load_slot,
     body::{Bodies, BodyId, DatumId, Target},
     defunc::{ClosedDefault, DEFAULT_MAX_AUTO_TARGETS, DefuncSite, defunctionalize, defunctionalize_auto},
-    func::{FnAttrs, Inline, ParamKind, RefId, RefKind, RefRec, SigId},
+    func::{FnAttrs, Inline, RefId, RefKind, RefRec, SigId},
     inline::{
         ImportedRef, InlineError, InlinePolicy, NoWeights, inline_guided_with_cache,
     },
@@ -50,7 +50,7 @@ use blaze_lir::{
         HeapFwdCallRole, RegBudget, SimplifyError,
         devirt::{
             DirectTarget, IndirectTarget, direct_devirt, find_direct_func_addr_site,
-            find_vtable_load_site, sig_fingerprint, speculative_devirt,
+            sig_fingerprint, speculative_devirt,
         },
         rules::{RuleFuel, apply_rules},
         simplify_linear,
@@ -2498,6 +2498,37 @@ fn symbols_for_key<K: Ord + Copy>(entries: &[(K, Symbol)], key: K) -> &[(K, Symb
     entries.get(start..end).unwrap_or(&[])
 }
 
+/// Drop glue is callable through a known table. Only methods are candidates
+/// for a dynamic table load, using the same target width as the LIR recognizer.
+fn absorb_vtable(
+    ptr_bits: u8,
+    vsym: Symbol,
+    bytes: &[u8],
+    exact: &mut CapVec<(Symbol, VtableSlotOffset, Symbol)>,
+    dynamic: &mut CapVec<(VtableMethodOffset, Symbol)>,
+) -> Result<(), ExportLtoError> using alloc: Alloc<'_> {
+    let datum = DatumView::read(bytes).map_err(|error| ExportLtoError::Record {
+        symbol: vsym.0, error: CodeRecordError::VtableDatum(error),
+    })?;
+    for wi in 0..datum.words() {
+        let word = datum.word(wi);
+        if word.target == OWN_DATUM || word.addend != 0 {
+            continue;
+        }
+        // DatumView has checked every non-self target index.
+        let target = datum.target(u32_idx(word.target));
+        if target.space == Space::Func {
+            if let Some(slot) = VtableSlotOffset::from_u64_ptr_bits(ptr_bits, u64::from(word.at)) {
+                exact.push((vsym, slot, target.symbol));
+                if let Some(method) = slot.as_method() {
+                    dynamic.push((method, target.symbol));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// SCC-pure, deterministic whole-program CHA + vtable + PGO devirtualization over the current
 /// wavefront batch BEFORE `lto_optimize_module_par`.
 ///
@@ -2573,9 +2604,11 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
         if batch_profiles.get(b_idx).copied().unwrap_or(EmitProfile::Fast) == EmitProfile::Fast {
             continue;
         }
-        if !mod_bodies.get(b_idx).is_some_and(|mb| non_cold_indirects(&mb.func.view()).next().is_some()) {
+        let Some(mb) = mod_bodies.get(b_idx) else { continue };
+        if non_cold_indirects(&mb.func.view()).next().is_none() {
             continue;
         }
+        let Ok(ptr_bits) = u8::try_from(mb.func.view().head.ptr_bits) else { continue };
         let Some(my_scc) = batch_origins
             .get(b_idx)
             .and_then(|o| node_scc.get(o.node_idx).copied())
@@ -2610,38 +2643,6 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
         dyn_vt_slots.0.clear();
         addr_taken_by_sig.0.clear();
 
-        let absorb_vtable = |vsym: Symbol,
-                             vt_bytes: &[u8],
-                             exact_out: &mut CapVec<(Symbol, i32, Symbol)>,
-                             dyn_out: &mut CapVec<(i32, Symbol)>| {
-            let Ok(dv) = DatumView::read(vt_bytes) else {
-                return;
-            };
-            let tlen = dv.targets();
-            for wi in 0..dv.words() {
-                let word = dv.word(wi);
-                if word.target == OWN_DATUM || word.addend != 0 {
-                    continue;
-                }
-                let Ok(t_idx) = usize::try_from(word.target) else {
-                    continue;
-                };
-                if t_idx >= tlen {
-                    continue;
-                }
-                let target = dv.target(t_idx);
-                if target.space != Space::Func {
-                    continue;
-                }
-                if let Ok(off) = i32::try_from(word.at) {
-                    exact_out.push((vsym, off, target.symbol));
-                    if off >= 24 && (off & 7) == 0 {
-                        dyn_out.push((off, target.symbol));
-                    }
-                }
-            }
-        };
-
         let lookup_sig_fp = |sym: Symbol| -> Option<u64> {
             if let Some(bi) = find_body_idx(batch_by_sym, sym.0)
                 && batch_sccs.0.get(bi).copied().flatten() == Some(my_scc)
@@ -2659,7 +2660,7 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
         for &csym in adj_callee_syms.0.iter() {
             if let Some(ib) = frontier.get_inline_body(&csym.0) {
                 for (vsym, bytes) in ib.vtable_data.iter() {
-                    absorb_vtable(*vsym, bytes.as_slice(), &mut exact_vt_slots.0, &mut dyn_vt_slots.0);
+                    absorb_vtable(ptr_bits, *vsym, bytes.as_slice(), &mut exact_vt_slots.0, &mut dyn_vt_slots.0)?;
                 }
             }
         }
@@ -2668,7 +2669,7 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
                 continue;
             };
             for (vsym, bytes) in m_orig.vtable_data.iter() {
-                absorb_vtable(*vsym, bytes.as_slice(), &mut exact_vt_slots.0, &mut dyn_vt_slots.0);
+                absorb_vtable(ptr_bits, *vsym, bytes.as_slice(), &mut exact_vt_slots.0, &mut dyn_vt_slots.0)?;
             }
             if let Some(m_mb) = mod_bodies.get(m) {
                 let mv = m_mb.func.view();
@@ -2718,17 +2719,15 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
                     direct_ready.0.push(DirectTarget::new(inst_u32, callee_ref, sig_id));
                     continue;
                 }
-                if let Some((Some(vt_ref), off, sig_id)) = find_vtable_load_site(view, inst)
-                    && let Some(vrec) = orig.orig_refs.get(vt_ref.index())
-                    && RefKind::from_word(vrec.kind) == Some(RefKind::Vtable)
-                    && let Ok(vplace) = usize::try_from(vrec.place)
-                    && let Some(&vsym) = orig.vtables.get(vplace)
-                {
-                    let start = exact_vt_slots.0.partition_point(|e| (e.0.0, e.1) < (vsym.0, off));
-                    if let Some(&(ev_sym, ev_off, callee_sym)) = exact_vt_slots.0.get(start)
-                        && ev_sym == vsym
-                        && ev_off == off
-                    {
+                let Some((Some(vt_ref), slot, sig_id)) = find_vtable_load_slot(view, inst) else { continue };
+                let Some(vrec) = orig.orig_refs.get(vt_ref.index()) else { continue };
+                if RefKind::from_word(vrec.kind) != Some(RefKind::Vtable) {
+                    continue;
+                }
+                let Some(&vsym) = orig.vtables.get(u32_idx(vrec.place)) else { continue };
+                let start = exact_vt_slots.0.partition_point(|e| (e.0.0, e.1) < (vsym.0, slot));
+                if let Some(&(ev_sym, ev_slot, callee_sym)) = exact_vt_slots.0.get(start) {
+                    if ev_sym == vsym && ev_slot == slot {
                         direct_syms.0.push((inst_u32, sig_id, callee_sym));
                     }
                 }
@@ -2798,7 +2797,7 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
                 let Some((inst_u32, sig_id, call_sig_fp)) = indirect_call_sig(&view, inst) else { continue };
 
                 // Try dynamic vtable slot match first (filtering candidates by signature when known).
-                if let Some((None, off, _)) = find_vtable_load_site(view, inst) {
+                if let Some((None, VtableSlotOffset::Method(off), _)) = find_vtable_load_slot(view, inst) {
                     let mut matched: [Option<Symbol>; 3] = [None; 3];
                     let mut mlen = 0usize;
                     for &(_, csym) in symbols_for_key(dyn_vt_slots.0.as_slice(), off) {
@@ -2885,7 +2884,7 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
 
                 let cand_start = defunc_cand_syms.0.len();
                 let mut overflowed = false;
-                if let Some((None, off, _)) = find_vtable_load_site(view, inst) {
+                if let Some((None, VtableSlotOffset::Method(off), _)) = find_vtable_load_slot(view, inst) {
                     for &(_, csym) in symbols_for_key(dyn_vt_slots.0.as_slice(), off) {
                         if let Some(cfp) = lookup_sig_fp(csym)
                             && cfp != call_sig_fp
@@ -3065,34 +3064,11 @@ fn estimate_caller_live_pressure(view: blaze_lir::View<'_>) -> (RegSet, RegSet) 
     (gpr_set, fp_set)
 }
 
-/// Returns `true` iff `view`'s own signature passes strictly more than 8 GPR arguments or strictly
+/// Returns `true` iff `view`'s own signature passes strictly more than 8 GPR words or strictly
 /// more than 8 FP/NEON arguments (the only case where `InternalFast` saves stack argument traffic
 /// over AAPCS64).
 fn has_wide_abi_args(view: blaze_lir::View<'_>) -> bool {
-    let Some(sig) = view.sigs.get(usize::try_from(view.head.sig).unwrap_or(usize::MAX)) else {
-        return false;
-    };
-    let Some(first) = usize::try_from(sig.first).ok() else {
-        return false;
-    };
-    let Some(end) = first.checked_add(usize::from(sig.params)) else {
-        return false;
-    };
-    let params = view.sig_params.get(first..end).unwrap_or(&[]);
-    let mut gpr = 0u16;
-    let mut fp = 0u16;
-    for p in params {
-        let kind = ParamKind::from_byte(p.kind).unwrap_or(ParamKind::Value);
-        if kind == ParamKind::Sret {
-            continue;
-        }
-        let ty = Ty(p.ty);
-        if kind == ParamKind::Value && (ty.is_float() || ty.is_vector()) {
-            fp = fp.saturating_add(1);
-        } else {
-            gpr = gpr.saturating_add(1);
-        }
-    }
+    let (gpr, fp) = blaze_emit::opt::abi::count_sig_arg_classes(view);
     gpr > 8 || fp > 8
 }
 
@@ -9223,11 +9199,42 @@ mod tests {
     use blaze_lir::{
         Builder, Full,
         builder::{Param, Variadic},
-        func::Conv,
+        func::{Conv, ParamKind},
     };
     use blaze_tier::Os as TierOs;
     use blaze_lir::lto::{DagReadyHeap, lto_optimize_module_par};
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
+    #[test]
+    fn wide_abi_counts_register_words_per_class_and_excludes_sret() {
+        let wide = |params: &[Param]| {
+            let mut b = Builder::<_, Full>::new_in(64, blaze_own::testing::heap().alloc());
+            let sig = b.sig(Conv::C, Variadic::No, params, &[]);
+            b.set_signature(sig);
+            has_wide_abi_args(b.view())
+        };
+        let pair = Param::of(Ty::I128);
+        let sret = Param { kind: ParamKind::Sret, ..Param::of(Ty::PTR) };
+        assert!(!wide(&[pair; 4]));
+        assert!(wide(&[pair; 5]));
+        assert!(wide(&[pair, pair, pair, pair, Param::of(Ty::I64)]));
+        assert!(!wide(&[sret, pair, pair, pair, pair]));
+        assert!(!wide(&[Param::of(Ty::F64); 8]));
+        assert!(wide(&[Param::of(Ty::F64); 9]));
+    }
+
+    #[test]
+    fn wide_abi_rejects_missing_signature_or_truncated_params() {
+        let mut b = Builder::<_, Full>::new_in(64, blaze_own::testing::heap().alloc());
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I128); 5], &[]);
+        b.set_signature(sig);
+        let mut missing = b.view();
+        missing.head.sig = u32::MAX;
+        assert!(!has_wide_abi_args(missing));
+        let mut truncated = b.view();
+        truncated.sig_params = &[];
+        assert!(!has_wide_abi_args(truncated));
+    }
 
     #[test]
     fn foreign_static_imports_preserve_caller_then_first_import_order() {
@@ -9274,6 +9281,54 @@ mod tests {
         assert_eq!(table.lookup(ItemKey(5)), Some(&rows[0]));
         assert_eq!(table.lookup(ItemKey(8)), Some(&rows[1]));
         assert_eq!(table.lookup(ItemKey(0)), None);
+    }
+
+    #[test]
+    fn vtable_slots_index_drop_only_for_exact_calls() {
+        use blaze_code::datum::{Datum, Place};
+        use blaze_code::record::Word;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let table = Symbol([1; 32]);
+        let drop_glue = Symbol([2; 32]);
+        let method = Symbol([3; 32]);
+        let mut datum = Datum::new_in(Place::ReadOnly, 3, alloc);
+        with alloc = alloc {
+            datum.bytes.extend_from_slice(&[0; 32]);
+            // Even a function relocation in a size or alignment word is not callable.
+            for (at, symbol) in [(0, drop_glue), (8, method), (16, method), (24, method)] {
+                let target = datum.target(CodeTarget { space: Space::Func, symbol });
+                datum.words.push(Word { at, target, addend: 0 });
+            }
+        }
+        let mut bytes = crate::code_records::EncodedRecord::new_in(alloc);
+        datum.seal().unwrap().encode(&mut bytes);
+        let mut exact = guard(CapVec::new(), alloc);
+        let mut dynamic = guard(CapVec::new(), alloc);
+        with alloc = alloc {
+            absorb_vtable(64, table, bytes.as_slice(), &mut exact.0, &mut dynamic.0).unwrap();
+        }
+        let first = VtableMethodOffset::from_slot_index(64, 0).unwrap();
+        assert_eq!(exact.0.as_slice(), &[
+            (table, VtableSlotOffset::DropInPlace, drop_glue),
+            (table, VtableSlotOffset::Method(first), method),
+        ]);
+        assert_eq!(dynamic.0.as_slice(), &[(first, method)]);
+    }
+
+    #[test]
+    fn vtable_slots_follow_target_word_width() {
+        for (bits, word) in [(32, 4u64), (64, 8u64)] {
+            for at in [word, 2 * word, 3 * word + 1, 1u64 << 31] {
+                assert_eq!(VtableSlotOffset::from_u64_ptr_bits(bits, at), None);
+                assert_eq!(VtableMethodOffset::from_u64_ptr_bits(bits, at), None);
+            }
+            for index in [0, 1] {
+                let method = VtableMethodOffset::from_slot_index(bits, index).unwrap();
+                let at = (3 + u64::from(index)) * word;
+                assert_eq!(VtableSlotOffset::from_u64_ptr_bits(bits, at), Some(VtableSlotOffset::Method(method)));
+            }
+        }
     }
 
     #[test]
@@ -14055,6 +14110,8 @@ mod tests {
 
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             #[expect(unsafe_code, reason = "execute scalar and wide AOT code with their shared C ABI signature")]
+            // SAFETY: both builders specify C (i64, i64) -> i64, even for the
+            // internal i128 multiply. Both native mappings outlive every call.
             unsafe {
                 let e_dir = blaze_launch_rt::exec::Executable::new(rec_view.code(), 0).expect("map direct aot");
                 let e_ref = blaze_launch_rt::exec::Executable::new(&ref_emitted.code, 0).expect("map ref aot");

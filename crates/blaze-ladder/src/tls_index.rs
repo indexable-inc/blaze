@@ -252,10 +252,10 @@ pub fn create_key(desc: u64, ender: u64) -> Result<(), PlaceError> {
     // pointer argument, no result: the ABI of pthread's destructor type.
     let destructor: PthreadDtor = unsafe { core::ptr::read((&raw const ender).cast::<PthreadDtor>()) };
     let key_at = (desc + index::DESC_KEY as u64) as *mut blaze_sys::posix::thread::pthread_key_t;
-    // SAFETY: `desc` is the descriptor static in the image `load_statics` wrote, 8-aligned
-    // (checked above), its `key` word 8 bytes; `pthread_key_t` (4 bytes on Linux, 8 on macOS)
-    // fits in it, the rest of the word left zero as the image wrote it.
     let key = {
+        // SAFETY: the runtime caller must supply a valid, writable, 8-byte-aligned
+        // 40-byte descriptor before starting threads and keep the `ender` thunk
+        // live while pthread can call it. The 8-byte key word fits pthread_key_t.
         let errno = unsafe { blaze_sys::posix::thread::pthread_key_create(key_at, Some(destructor)) };
         if errno != 0 {
             return Err(PlaceError::TlsKey { errno });
