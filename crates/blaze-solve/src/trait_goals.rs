@@ -74,10 +74,8 @@ impl State {
 fn malformed() -> Stop { Stop::Error(SolveError::Malformed(crate::error::bad_pred())) }
 
 fn parts(p: Pred) -> Result<(Def, List, Polarity), Stop> {
-    match p {
-        Pred::Trait { trait_, args, polarity } => Ok((trait_, args, polarity)),
-        _ => Err(malformed()),
-    }
+    let Pred::Trait { trait_, args, polarity } = p else { return Err(malformed()) };
+    Ok((trait_, args, polarity))
 }
 
 /// The goal as a [`TraitGoal`] with the frame's self type.
@@ -201,8 +199,8 @@ fn direct_self_match<T: Tys>(tys: &T, self_ty: Ty, clause_self: Ty) -> bool {
 }
 
 /// `assemble_param_env_candidates`: every clause of the env the goal may match
-/// (`fast_reject_assumption`: the same trait and polarity, or a `MetaSized` goal against a
-/// `Sized` clause). When `skip_unquantified` is true, `bound == 0` clauses are deferred to
+/// (`fast_reject_assumption`: the same trait and polarity, or a positive `MetaSized` goal against
+/// a positive `Sized` clause). When `skip_unquantified` is true, `bound == 0` clauses are deferred to
 /// [`assemble_deferred_global_env`].
 ///
 /// Clauses are ordered in three tiers: (0) direct self-type matches (`direct_self_match`,
@@ -231,7 +229,7 @@ fn assemble_env<T: Tys, F: Facts>(
             }
             let Pred::Trait { trait_, args, polarity } = c.pred else { continue };
             let same = trait_ == g.trait_ && polarity == g.polarity;
-            let sizedness = meta && Some(trait_) == sized && g.polarity == Polarity::Positive;
+            let sizedness = meta && Some(trait_) == sized && polarity == Polarity::Positive && g.polarity == Polarity::Positive;
             if !same && !sizedness {
                 continue;
             }
@@ -276,7 +274,7 @@ pub fn assemble_deferred_global_env<T: Tys, F: Facts>(
         }
         let Pred::Trait { trait_, polarity, .. } = c.pred else { continue };
         let same = trait_ == g.trait_ && polarity == g.polarity;
-        let sizedness = meta && Some(trait_) == sized && g.polarity == Polarity::Positive;
+        let sizedness = meta && Some(trait_) == sized && polarity == Polarity::Positive && g.polarity == Polarity::Positive;
         if !same && !sizedness {
             continue;
         }
@@ -353,9 +351,16 @@ pub fn step<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, rule: 
 /// (only the self types for a `MetaSized` goal against a `Sized` clause).
 fn step_env<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, i: u32, stage: u8) -> Result<Step, Stop> {
     let Some(&clause) = cx.env.get(i as usize) else { return Err(malformed()) };
-    let Pred::Trait { trait_, args, .. } = clause.pred else { return Err(malformed()) };
+    let (trait_, args, polarity) = parts(clause.pred)?;
     if stage == 0 {
-        let (gt, gargs, _) = parts(cx.goal.pred)?;
+        let (gt, gargs, gpol) = parts(cx.goal.pred)?;
+        if trait_ == gt {
+            if polarity != gpol {
+                return Ok(Step::No);
+            }
+        } else if polarity != Polarity::Positive || gpol != Polarity::Positive {
+            return Ok(Step::No);
+        }
         let args = if clause.bound > 0 {
             let with = cx.fresh_args(clause.bound)?;
             let mut f = |cx: &mut Cx<'_, '_, T, F>, t: Ty| cx.instantiate_bound(t, with);
@@ -414,7 +419,7 @@ fn step_impl<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, impl_: Def) -> Result<
         return Ok(Step::No);
     }
     let max = match (h.polarity, polarity) {
-        (ImplPolarity::Reservation, _) => match cx.mode {
+        (ImplPolarity::Reservation, Polarity::Positive | Polarity::Negative) => match cx.mode {
             TypingMode::Coherence => Certainty::Ambiguous,
             TypingMode::Analysis | TypingMode::PostAnalysis => return Ok(Step::No),
         },
@@ -428,7 +433,7 @@ fn step_impl<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, impl_: Def) -> Result<
             }
             return Ok(Step::No);
         }
-        _ => return Ok(Step::No),
+        (ImplPolarity::Positive, Polarity::Negative) => return Ok(Step::No),
     };
     // The header against the goal in place, before importing it: a rigid head that differs at
     // any depth fails the relation below anyway.

@@ -64,6 +64,18 @@ goal CustomClone: Copy => yes
 goal CustomCopy: Copy => yes
 goal CustomCopy: Clone => yes
 
+case auto_copy_pub_conditional_clone = builtin.rs::step_copy_clone
+extern impl Copy for u8
+extern impl Clone for u8
+trait Gate
+impl Gate for u32
+auto_copy_pub struct W<T>(T)
+impl<T: Gate> Clone for W<T>
+goal W<u8>: Clone => no
+goal W<u8>: Copy => no
+goal W<u32>: Clone => yes
+goal W<u32>: Copy => yes
+
 case auto_copy_pub_negative_impl_overrides = builtin.rs::step_copy_clone
 auto_copy_pub struct BigBuf(i32, i32)
 impl !Copy for BigBuf
@@ -197,7 +209,7 @@ fn auto_copy_pub_solver_cases() {
     let prelude = parse_file(PRELUDE).expect("prelude parses");
     let mut report = Report::default();
     run_text("auto_copy_pub", &prelude, CASES, &|_| true, &mut report).expect("auto_copy_pub cases parse");
-    assert_eq!(report.cases, 6, "expected 6 cases");
+    assert_eq!(report.cases, 7, "expected 7 cases");
     assert!(report.failures.is_empty(), "failures: {:#?}", report.failures);
 }
 

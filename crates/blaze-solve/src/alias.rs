@@ -751,7 +751,7 @@ fn normalize_opaque_type<T: Tys, F: Facts>(
             //   future's interior holds `O` on both sides of a relation).
             // - any other term: equal to the hidden type as the two infinite unfoldings are
             //   ([`eq_revealing`]: a non-rigid opaque met against another term is revealed one
-            //   more layer, each such pair assumed once, coinductively). The LAZY relation this
+            //   more layer, with coinduction guarded by matching constructors). The LAZY relation this
             //   took deferred the inner `O` against a non-alias as `Projection { O, ?x }` with
             //   `?x` generalized from that term, the `O` inside it a fresh `?y` with its own
             //   `Projection { O, ?y }`; `?y` bound first to the hidden type `F[O]` made the
@@ -763,7 +763,7 @@ fn normalize_opaque_type<T: Tys, F: Facts>(
             //   (`coroutine_hidden_types`); blaze's future carries its interior as a term, so
             //   two recursive futures are equal as regular trees are (equi-recursive types:
             //   Amadio and Cardelli, "Subtyping recursive types", 1993: equal iff their
-            //   unfoldings are, decided by assuming each visited pair).
+            //   unfoldings are, assuming pairs only after matching a constructor).
             //
             // In this mode every opaque the caller hands in is non-rigid too (blaze-typeck
             // infer/mod.rs `mk`, `TyView::Opaque`): a rigid `O` in a goal met this hidden type's
@@ -787,8 +787,7 @@ fn normalize_opaque_type<T: Tys, F: Facts>(
     }
 }
 
-/// Pairs [`eq_revealing`] relates at most: each is a pair of nodes of the two finite terms or
-/// of a hidden type revealed once per assumed pair, so a correct walk ends far below it.
+/// Bound the whole relation, including every step spent unfolding opaque heads.
 const MOST_REVEALING_PAIRS: u32 = 1 << 16;
 
 /// `term == alias` after type checking (`TypingMode::PostAnalysis`), `value` the one layer
@@ -797,8 +796,8 @@ const MOST_REVEALING_PAIRS: u32 = 1 << 16;
 /// - an inference variable on either side binds by structure (the opaque kept unrevealed);
 /// - a pair with no non-rigid alias is the solver's own relation ([`Cx::eq`]);
 /// - a non-rigid OPAQUE against another term is revealed one layer (its hidden type, rigid
-///   when it has none), the pair assumed equal first: met again, it holds (coinduction over
-///   the finitely many pairs of nodes of finite terms);
+///   when it has none). Repeating a pair before matching a constructor fails. Once a
+///   constructor matches, those pairs can close cycles coinductively;
 /// - another non-rigid alias (a projection, a constant) is the solver's lazy relation, a
 ///   nested goal as everywhere else;
 /// - two constructors equal at their heads, their children paired; else not equal.
@@ -808,74 +807,109 @@ fn eq_revealing<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, term: Ty, alias: Ty
     let mut work: Vec<(Ty, Ty), Alloc<'_>> = Vec::with_capacity_in(16, cx.alloc);
     let mut assumed: Set<(Ty, Ty), FixedState, Alloc<'_>> =
         Set::new(SetOpts { hasher: FixedState, alloc: cx.alloc, capacity: Some(8) });
-    assumed.insert((cx.resolve(term), cx.resolve(alias)));
+    let mut unfolding: Set<(Ty, Ty), FixedState, Alloc<'_>> =
+        Set::new(SetOpts { hasher: FixedState, alloc: cx.alloc, capacity: Some(8) });
+    let mut seen_a: Set<Ty, FixedState, Alloc<'_>> =
+        Set::new(SetOpts { hasher: FixedState, alloc: cx.alloc, capacity: Some(4) });
+    let mut seen_b: Set<Ty, FixedState, Alloc<'_>> =
+        Set::new(SetOpts { hasher: FixedState, alloc: cx.alloc, capacity: Some(4) });
     work.push((term, value));
     let mut pairs = 0u32;
-    while let Some((a, b)) = work.pop() {
-        pairs += 1;
-        if pairs > MOST_REVEALING_PAIRS {
-            return Err(Stop::Error(SolveError::Limit(Limit::Walk)));
+    while let Some((mut a, mut b)) = work.pop() {
+        unfolding.clear();
+        seen_a.clear();
+        seen_b.clear();
+        if pairs == 0 {
+            // The caller already unfolded the right side once.
+            let rterm = cx.resolve(term);
+            let ralias = cx.resolve(alias);
+            unfolding.insert((rterm, ralias));
+            seen_b.insert(ralias);
         }
-        let (a, b) = (cx.resolve(a), cx.resolve(b));
-        if a == b {
-            continue;
-        }
-        let (ka, kb) = (cx.tys.kind(a), cx.tys.kind(b));
-        if matches!(ka, TyKind::Infer(_)) || matches!(kb, TyKind::Infer(_)) {
-            if !cx.eq_structurally(a, b)? {
+        loop {
+            pairs += 1;
+            if pairs > MOST_REVEALING_PAIRS {
+                return Err(Stop::Error(SolveError::Limit(Limit::Walk)));
+            }
+            a = cx.resolve(a);
+            b = cx.resolve(b);
+            if a == b || assumed.contains(&(a, b)) || seen_b.contains(&a) || seen_a.contains(&b) {
+                break;
+            }
+            let (ka, kb) = (cx.tys.kind(a), cx.tys.kind(b));
+            if matches!(ka, TyKind::Infer(_)) || matches!(kb, TyKind::Infer(_)) {
+                if !cx.eq_structurally(a, b)? {
+                    return Ok(false);
+                }
+                break;
+            }
+            let non_rigid = |f: Flags| f.has(Flags::HAS_NON_RIGID_ALIAS);
+            if !non_rigid(cx.tys.flags(a)) && !non_rigid(cx.tys.flags(b)) {
+                if !cx.eq(a, b)? {
+                    return Ok(false);
+                }
+                break;
+            }
+            let opaque = |k: TyKind| matches!(k, TyKind::Alias(Rigid::No, AliasKind::Opaque, ..));
+            let oa = opaque(ka);
+            let ob = opaque(kb);
+            if oa || ob {
+                if oa && !seen_a.contains(&a) {
+                    seen_a.insert(a);
+                    unfolding.insert((a, b));
+                    a = reveal_one(cx, a)?;
+                    continue;
+                }
+                if ob && !seen_b.contains(&b) {
+                    seen_b.insert(b);
+                    unfolding.insert((a, b));
+                    b = reveal_one(cx, b)?;
+                    continue;
+                }
                 return Ok(false);
             }
-            continue;
-        }
-        let non_rigid = |f: Flags| f.has(Flags::HAS_NON_RIGID_ALIAS);
-        if !non_rigid(cx.tys.flags(a)) && !non_rigid(cx.tys.flags(b)) {
-            if !cx.eq(a, b)? {
+            if matches!(ka, TyKind::Alias(Rigid::No, ..)) || matches!(kb, TyKind::Alias(Rigid::No, ..)) {
+                if !cx.eq(a, b)? {
+                    return Ok(false);
+                }
+                break;
+            }
+            if !same_head(ka, kb) {
                 return Ok(false);
             }
-            continue;
-        }
-        let opaque = |k: TyKind| matches!(k, TyKind::Alias(Rigid::No, AliasKind::Opaque, ..));
-        if opaque(ka) || opaque(kb) {
-            if !assumed.insert((a, b)) {
-                continue;
+            // Only a matching constructor guards the recursive hypotheses.
+            for &pair in unfolding.iter() {
+                assumed.insert(pair);
             }
-            if opaque(ka) {
-                let h = reveal_one(cx, a)?;
-                work.push((h, b));
-            } else {
-                let h = reveal_one(cx, b)?;
-                work.push((a, h));
-            }
-            continue;
-        }
-        if matches!(ka, TyKind::Alias(Rigid::No, ..)) || matches!(kb, TyKind::Alias(Rigid::No, ..)) {
-            if !cx.eq(a, b)? {
-                return Ok(false);
-            }
-            continue;
-        }
-        if !same_head(ka, kb) {
-            return Ok(false);
-        }
-        match (children(ka), children(kb)) {
-            (Children::None, Children::None) => {}
-            (Children::One(x), Children::One(y)) => work.push((x, y)),
-            (Children::Two(x1, x2), Children::Two(y1, y2)) => {
-                work.push((x1, y1));
-                work.push((x2, y2));
-            }
-            (Children::List(l), Children::List(m)) => {
-                for i in 0..l.len {
-                    work.push((cx.arg(l, i), cx.arg(m, i)));
+            let right = children(kb);
+            match children(ka) {
+                Children::None => {
+                    let Children::None = right else { return Ok(false) };
+                }
+                Children::One(x) => {
+                    let Children::One(y) = right else { return Ok(false) };
+                    work.push((x, y));
+                }
+                Children::Two(x1, x2) => {
+                    let Children::Two(y1, y2) = right else { return Ok(false) };
+                    work.push((x1, y1));
+                    work.push((x2, y2));
+                }
+                Children::List(l) => {
+                    let Children::List(m) = right else { return Ok(false) };
+                    for i in 0..l.len {
+                        work.push((cx.arg(l, i), cx.arg(m, i)));
+                    }
+                }
+                Children::ListThen(l, x) => {
+                    let Children::ListThen(m, y) = right else { return Ok(false) };
+                    for i in 0..l.len {
+                        work.push((cx.arg(l, i), cx.arg(m, i)));
+                    }
+                    work.push((x, y));
                 }
             }
-            (Children::ListThen(l, x), Children::ListThen(m, y)) => {
-                for i in 0..l.len {
-                    work.push((cx.arg(l, i), cx.arg(m, i)));
-                }
-                work.push((x, y));
-            }
-            _ => return Ok(false),
+            break;
         }
     }
     Ok(true)
