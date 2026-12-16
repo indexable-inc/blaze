@@ -596,6 +596,14 @@ pub enum Rule {
     EagerOkOrConstruct = 116,
     /// A large payload, multiple inline errors, or an inline cause of unknown size.
     LargeResultErr = 117,
+    /// A budget check breaks out of a search that then reports success.
+    FailOpenBudgetBreak = 118,
+    /// A fallible operation can bypass restoration of a boolean field.
+    BoolStateAcrossTry = 119,
+    /// A digest computation can silently omit directory entries.
+    LossyIoInDigest = 120,
+    /// A loop performs a linear search via UFCS or a visible helper.
+    NestedLinearScan = 121,
 }
 
 impl Rule {
@@ -1247,6 +1255,10 @@ pub enum Template {
     IncompleteKeyHashDestructure = 1114,
     /// The unused parameter of a lossy error conversion.
     LossyMapErr = 1115,
+    FailOpenBudgetBreak = 1118,
+    BoolStateAcrossTry = 1119,
+    LossyIoInDigest = 1120,
+    NestedLinearScan = 1121,
 }
 
 impl Template {
@@ -1759,6 +1771,8 @@ pub struct Scope {
     pub battery_bound: u128,
     /// Constructor names bound to capability collections in the current lexical scope.
     pub(crate) cap_types: u16,
+    /// The enclosing file or module imports a digest API.
+    pub(crate) has_digest_context: bool,
     pub context: Context,
 }
 
@@ -1828,6 +1842,7 @@ impl Scope {
             unsafe_proven: false,
             battery_bound: 0,
             cap_types: 0,
+            has_digest_context: false,
             context: Context {
                 clone_above: Walk::NONE,
                 clone_after: None,
@@ -1967,7 +1982,8 @@ impl Scope {
             | (self.in_fmt_impl as u128) << 81
             | (self.unsafe_proven as u128) << 82
             | (self.blaze_edition as u128) << 83
-            | (self.cap_types as u128) << 84;
+            | (self.cap_types as u128) << 84
+            | (self.has_digest_context as u128) << 100;
         let lo = base.to_le_bytes();
         let hi = self.battery_bound.to_le_bytes();
         let mut out = [0u8; ScopeKey::BYTES];
@@ -2111,6 +2127,7 @@ impl RuleSet {
     /// Whether direct use items must supply name bindings to sibling lint units.
     pub const fn reads_module_bindings(&self) -> bool {
         self.runs(Rule::PreferBstdBattery)
+            || self.runs(Rule::LossyIoInDigest)
             || self.runs(Rule::AmbientHeap)
             || self.runs(Rule::AmbientRead)
             || self.runs(Rule::AmbientHasher)
@@ -2238,7 +2255,7 @@ impl Step {
         Rule::ManualOptionResultCombinator,
     ];
     /// The rules of [`Step::Edition`].
-    pub const EDITION: [Rule; 47] = [
+    pub const EDITION: [Rule; 51] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -2286,6 +2303,10 @@ impl Step {
         Rule::QuadraticLoopOp,
         Rule::MaxComplexityAttr,
         Rule::RedundantAutoDerive,
+        Rule::FailOpenBudgetBreak,
+        Rule::BoolStateAcrossTry,
+        Rule::LossyIoInDigest,
+        Rule::NestedLinearScan,
     ];
 
     /// The step as configuration writes it (`rust`, `suggest`, `edition`, `strict`).
@@ -2349,12 +2370,16 @@ impl Step {
                 .with(Rule::InterleavedBumpVecPush)
                 .with(Rule::QuadraticLoopOp)
                 .with(Rule::MaxComplexityAttr)
-                .with(Rule::RedundantAutoDerive),
+                .with(Rule::RedundantAutoDerive)
+                .with(Rule::FailOpenBudgetBreak)
+                .with(Rule::BoolStateAcrossTry)
+                .with(Rule::LossyIoInDigest)
+                .with(Rule::NestedLinearScan),
         }
     }
 
-    /// The levels this step prints its findings at: advice for every token rule (one a step
-    /// does not run makes no finding). A typed rule ([`Rule::typed`]) files its findings at
+    /// Token rules default to advice unless overridden below. A token rule a step does
+    /// not run makes no finding. A typed rule ([`Rule::typed`]) files its findings at
     /// every step, so its level is what turns it on: `args-inline` is off below
     /// [`Step::Edition`] (a blaze-edition API rule), advice there, an error in [`Step::Strict`];
     /// `unsafe-op-in-unsafe-fn` is Rust's own warning, advice at every step (the levels start
@@ -2365,13 +2390,17 @@ impl Step {
             Step::Edition => Level::Advice,
             Step::Strict => Level::Error,
         };
-        let wildcard_enum_match = match self {
+        let edition_error = match self {
             Step::Rust | Step::Suggest => Level::Off,
             Step::Edition | Step::Strict => Level::Error,
         };
         Levels::ADVICE
             .with(Rule::ArgsInline, args_inline)
-            .with(Rule::WildcardEnumMatch, wildcard_enum_match)
+            .with(Rule::WildcardEnumMatch, edition_error)
+            .with(Rule::FailOpenBudgetBreak, edition_error)
+            .with(Rule::BoolStateAcrossTry, edition_error)
+            .with(Rule::LossyIoInDigest, edition_error)
+            .with(Rule::NestedLinearScan, edition_error)
             .with(Rule::CostContract, Level::Error)
             .with(Rule::CapabilityInSansIo, Level::Error)
             .with(Rule::LocalBorrowAcrossDo, Level::Error)

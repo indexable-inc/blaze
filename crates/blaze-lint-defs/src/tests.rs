@@ -68,7 +68,7 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
     let lint = lint("blaze::const_impure").expect("blaze's lint");
     assert_eq!(lint.default_level, Level::Warn);
     // Pin the registered tool lint count independently of the generated index.
-    assert_eq!(blaze_lints().len(), 323);
+    assert_eq!(blaze_lints().len(), 327);
     assert_eq!(crate::lint("blaze::redundant_auto_derive").expect("blaze::redundant_auto_derive").default_level, Level::Warn);
     assert_eq!(crate::lint("blaze::duplicate_container").expect("blaze::duplicate_container").default_level, Level::Allow);
     assert_eq!(crate::lint("blaze::chained_str_match").expect("blaze::chained_str_match").default_level, Level::Warn);
@@ -158,6 +158,10 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
         "blaze::interleaved_bump_vec_push",
         "blaze::quadratic_loop_op",
         "blaze::max_complexity_attr",
+        "blaze::fail_open_budget_break",
+        "blaze::bool_state_across_try",
+        "blaze::lossy_io_in_digest",
+        "blaze::nested_linear_scan",
         // A dependency doing what the workspace did not grant it.
         "blaze::dependency_capability",
         "blaze::dependency_unsafe",
@@ -1132,6 +1136,10 @@ fn high_perf_warn_by_default_lints_are_registered_in_general() {
         "interleaved_bump_vec_push",
         "quadratic_loop_op",
         "max_complexity_attr",
+        "fail_open_budget_break",
+        "bool_state_across_try",
+        "lossy_io_in_digest",
+        "nested_linear_scan",
     ] {
         let full = format!("blaze::{short}");
         let entry = lint(&full).unwrap_or_else(|| panic!("missing lint `{full}`"));
@@ -1139,5 +1147,22 @@ fn high_perf_warn_by_default_lints_are_registered_in_general() {
         assert!(entry.is_externally_loaded, "`{full}` is externally loaded by blaze-lint");
         assert!(general.has(entry.id()), "`{full}` must belong to `blaze::general`");
         assert_eq!(store.check(short, Some(BLAZE_TOOL)), Checked::Tool(entry.id().alone(), None));
+    }
+}
+
+#[test]
+fn budget_state_digest_and_scan_ids_round_trip_through_the_store() {
+    const IDS: [LintId; 4] = [
+        LintId::named("blaze::fail_open_budget_break"),
+        LintId::named("blaze::bool_state_across_try"),
+        LintId::named("blaze::lossy_io_in_digest"),
+        LintId::named("blaze::nested_linear_scan"),
+    ];
+    let store = Store::default();
+    for id in IDS {
+        let entry = id.lint();
+        assert_eq!(LintId::of(entry), id);
+        assert_eq!(store.find_lints(entry.name), Some(id.alone()));
+        assert_eq!(blaze_lints().iter().filter(|lint| lint.id() == id).count(), 1);
     }
 }

@@ -224,6 +224,7 @@ pub const fn is_perf_rule(rule: Rule) -> bool {
             | Rule::ImpureCombinatorCapture
             | Rule::InterleavedBumpVecPush
             | Rule::QuadraticLoopOp
+            | Rule::NestedLinearScan
             | Rule::MaxComplexityAttr
     )
 }

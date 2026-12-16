@@ -138,6 +138,10 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::interleaved_bump_vec_push",
             "blaze::quadratic_loop_op",
             "blaze::max_complexity_attr",
+            "blaze::fail_open_budget_break",
+            "blaze::bool_state_across_try",
+            "blaze::lossy_io_in_digest",
+            "blaze::nested_linear_scan",
         ],
     ),
     (

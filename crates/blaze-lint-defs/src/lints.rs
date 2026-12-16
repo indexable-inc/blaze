@@ -716,4 +716,12 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::redundant_auto_derive", Warn, "detects redundant `#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]` entries on all-`pub`-field structs in Blaze editions where `bstd::reflect` synthesizes them automatically (machine-applicable autofix)")
         .externally_loaded(),
+    l("blaze::fail_open_budget_break", Deny, "detects loops that break on budget exhaustion and report `Ok(false)` or `Ok(())`")
+        .externally_loaded(),
+    l("blaze::bool_state_across_try", Deny, "detects boolean state changes whose reset can be skipped by propagating an error with `?`")
+        .externally_loaded(),
+    l("blaze::lossy_io_in_digest", Deny, "detects discarded directory errors and catch-all file type matches during digest computation")
+        .externally_loaded(),
+    l("blaze::nested_linear_scan", Deny, "detects linear scans through qualified calls or helpers in loops without a small constant bound")
+        .externally_loaded(),
 ];
