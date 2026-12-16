@@ -1252,7 +1252,7 @@ pub fn assume_hint_to_tv_inst(
 mod tests {
     use super::*;
     use blaze_own::testing::{Counting, TestHeap};
-    use blaze_own::{Erased, with_brand};
+    use blaze_own::Erased;
 
     use crate::ir::VerifyLimits;
 
@@ -1383,23 +1383,22 @@ mod tests {
     #[test]
     fn verify_contract_and_lower_assumes_produces_bce_hints_and_tv_assume_inst() {
         let erased = Erased::new(Counting::new(TestHeap));
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(Alloc::of(&erased), brand);
+        BrandedAlloc::scope(Alloc::of(&erased), |alloc| {
             let mut ir = VerifyIr::new(VerifyLimits::SHIPPED);
-            let i = ir.add_var("i", IntSort::Nat, &alloc).expect("var i");
-            let arr = ir.add_var("arr", IntSort::Nat, &alloc).expect("var arr");
-            let e_i = ir.var(i, &alloc).expect("e_i");
-            let e_len = ir.len(arr, &alloc).expect("e_len");
-            let req = ir.cmp(CmpOp::Lt, e_i, e_len, &alloc).expect("i < len(arr)");
-            let ens = ir.pred_true(&alloc).expect("true");
-            let check = ir.index_check(e_i, e_len, 1, &alloc).expect("index_check");
+            let i = ir.add_var("i", IntSort::Nat, alloc).expect("var i");
+            let arr = ir.add_var("arr", IntSort::Nat, alloc).expect("var arr");
+            let e_i = ir.var(i, alloc).expect("e_i");
+            let e_len = ir.len(arr, alloc).expect("e_len");
+            let req = ir.cmp(CmpOp::Lt, e_i, e_len, alloc).expect("i < len(arr)");
+            let ens = ir.pred_true(alloc).expect("true");
+            let check = ir.index_check(e_i, e_len, 1, alloc).expect("index_check");
             let contract =
-                ir.make_contract("safe_get", req, ens, check, &alloc).expect("contract");
+                ir.make_contract("safe_get", req, ens, check, alloc).expect("contract");
 
             let mut hints: [Option<AssumeHint>; 8] = [None; 8];
 
             let (verdict, report_opt) =
-                verify_contract_and_lower_assumes(&mut ir, &contract, &alloc, &mut hints)
+                verify_contract_and_lower_assumes(&mut ir, &contract, alloc, &mut hints)
                     .expect("verify_contract_and_lower_assumes");
             assert!(verdict.is_proved());
             let report = report_opt.expect("proved contract emits assume hints");
@@ -1427,8 +1426,8 @@ mod tests {
                 rhs: TvExprId(1),
             });
 
-            verdict.free(&alloc);
-            ir.free(&alloc);
+            verdict.free(alloc);
+            ir.free(alloc);
         });
         erased.inner().assert_empty();
     }

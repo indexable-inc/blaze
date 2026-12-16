@@ -30,7 +30,7 @@ use blaze_code::record::{OWN_CODE, OWN_RELRO, Space, Symbol, Target, Word};
 use blaze_code::tls::{CAP as TLS_CAP, DESC_VARS, ROW_BYTES as TLS_ROW_BYTES, ROW_INIT, descriptor as tls_descriptor, var_row as tls_var_row};
 use blaze_ids::Hasher;
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, with_brand};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard};
 use blaze_tier::record::stencil::{StencilDigest, stencil_digest};
 use blaze_tier::record::{RecordView, Reloc, RelocKind, calls, page_offset};
 
@@ -3930,10 +3930,9 @@ pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
     runner: &R,
     times: &mut ExportLinkTimes,
 ) -> Result<Laid<'a, 'r>, ExportError> using alloc: Alloc<'a> {
-    with_brand(|brand| {
-        let balloc = BrandedAlloc::new(alloc, brand);
+    BrandedAlloc::scope(alloc, |balloc| {
         let (laid, text_plan) = lay_out_plan_par(
-            members, data, entry, profile, plan, tail, tls_plan, init_plan, is_x86_64, IncrementalLayoutConfig::COMPACT, &balloc, runner, times,
+            members, data, entry, profile, plan, tail, tls_plan, init_plan, is_x86_64, IncrementalLayoutConfig::COMPACT, balloc, runner, times,
         )?;
         let laid = LinearGuard::new(laid, move |v| { with alloc = alloc { v.free(); } });
         let text_plan = LinearGuard::new(text_plan, move |v| { with alloc = alloc { v.free(); } });

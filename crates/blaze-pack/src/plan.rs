@@ -11,7 +11,7 @@
 
 use blaze_ids::{ContentId, Hasher, git_oid::Oid};
 use blaze_manifest::lock::{Checksum, Lock, LockId, LockSource};
-use blaze_own::{Alloc, Brand, BrandedAlloc, DropWith, Int as _, LinearGuard, String, Vec, cap, with_brand};
+use blaze_own::{Alloc, Brand, BrandedAlloc, DropWith, Int as _, LinearGuard, String, Vec, cap};
 use blaze_text::{Put, PutDisplay as _, Show, Writes as _};
 
 /// The record key's domain of a registry crate's files. A change to the record's form
@@ -154,9 +154,8 @@ impl<'id, 'mem> DropWith<&BrandedAlloc<'id, Alloc<'mem>>> for PlannedWithRegistr
 
 /// The plan of `lock`, allowing packages from `crates.io` and git `https://` sources.
 pub fn plan<'l, 'a>(lock: &'l Lock<'_>, alloc: Alloc<'a>) -> Result<Plan<'l, 'a>, PlanRefused<'l>> {
-    with_brand(|brand| {
-        let reg_alloc = BrandedAlloc::new(alloc, brand);
-        let PlannedWithRegistries { plan, unit_registries, .. } = plan_with_registries(lock, &[], alloc, &reg_alloc)?;
+    BrandedAlloc::scope(alloc, |reg_alloc| {
+        let PlannedWithRegistries { plan, unit_registries, .. } = plan_with_registries(lock, &[], alloc, reg_alloc)?;
         unit_registries.drop_with(alloc);
         Ok(plan)
     })

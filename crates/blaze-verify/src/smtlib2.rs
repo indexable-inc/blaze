@@ -18,7 +18,7 @@
 
 use core::fmt::{self, Write};
 
-use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec as OwnVec, with_brand};
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec as OwnVec};
 
 use crate::ir::{
     CmpOp, Expr, ExprId, FuncSymId, IntSort, Pred, PredId, VarId, VerifyError, VerifyIr,
@@ -154,17 +154,16 @@ pub fn emit_smtlib2<W: Write>(
             emit_smtlib2_for_slice(ir, pred, label, kind, TheorySlice::BitVector, out, scratch)
                 .map(|r| r.bytes_written)
         }
-        SmtLogic::QfLia => with_brand(|brand| {
-            let balloc = BrandedAlloc::new(scratch, brand);
-            let pruned = prune_and_isolate_context(ir, pred, &balloc).map_err(map_verify_err)?;
+        SmtLogic::QfLia => BrandedAlloc::scope(scratch, |balloc| {
+            let pruned = prune_and_isolate_context(ir, pred, balloc).map_err(map_verify_err)?;
             let pruned = if pruned.slice == TheorySlice::BitVector {
-                pruned.free(&balloc);
-                prune_context_for_slice(ir, pred, TheorySlice::LinearInt, &balloc)
+                pruned.free(balloc);
+                prune_context_for_slice(ir, pred, TheorySlice::LinearInt, balloc)
                     .map_err(map_verify_err)?
             } else {
                 pruned
             };
-            let pruned = LinearGuard::new(pruned, |p: PrunedObligation<'_>| p.free(&balloc));
+            let pruned = LinearGuard::new(pruned, |p: PrunedObligation<'_>| p.free(balloc));
             emit_pruned_core(ir, &pruned, label, kind, out, scratch).map(|r| r.bytes_written)
         }),
     }
@@ -181,10 +180,9 @@ pub fn emit_smtlib2_isolated<W: Write>(
     out: &mut W,
     scratch: Alloc<'_>,
 ) -> Result<SmtEmitReport, SmtEmitError> {
-    with_brand(|brand| {
-        let balloc = BrandedAlloc::new(scratch, brand);
-        let pruned = prune_and_isolate_context(ir, pred, &balloc).map_err(map_verify_err)?;
-        let pruned = LinearGuard::new(pruned, |p: PrunedObligation<'_>| p.free(&balloc));
+    BrandedAlloc::scope(scratch, |balloc| {
+        let pruned = prune_and_isolate_context(ir, pred, balloc).map_err(map_verify_err)?;
+        let pruned = LinearGuard::new(pruned, |p: PrunedObligation<'_>| p.free(balloc));
         emit_pruned_core(ir, &pruned, label, kind, out, scratch)
     })
 }
@@ -200,10 +198,9 @@ pub fn emit_smtlib2_for_slice<W: Write>(
     out: &mut W,
     scratch: Alloc<'_>,
 ) -> Result<SmtEmitReport, SmtEmitError> {
-    with_brand(|brand| {
-        let balloc = BrandedAlloc::new(scratch, brand);
-        let pruned = prune_context_for_slice(ir, pred, slice, &balloc).map_err(map_verify_err)?;
-        let pruned = LinearGuard::new(pruned, |p: PrunedObligation<'_>| p.free(&balloc));
+    BrandedAlloc::scope(scratch, |balloc| {
+        let pruned = prune_context_for_slice(ir, pred, slice, balloc).map_err(map_verify_err)?;
+        let pruned = LinearGuard::new(pruned, |p: PrunedObligation<'_>| p.free(balloc));
         emit_pruned_core(ir, &pruned, label, kind, out, scratch)
     })
 }
@@ -803,9 +800,8 @@ fn bv_order_preserves_the_high_unsigned_bit() {
     use crate::ir::VerifyLimits;
 
     let erased = Erased::new(Counting::new(TestHeap));
-    with_brand(|brand| {
-        let scratch = Alloc::of(&erased);
-        let alloc = &BrandedAlloc::new(scratch, brand);
+    let scratch = Alloc::of(&erased);
+    BrandedAlloc::scope(scratch, |alloc| {
         let mut ir = LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |v: VerifyIr<'_>| {
             v.free(alloc);
         });

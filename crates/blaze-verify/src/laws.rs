@@ -1183,15 +1183,12 @@ pub fn emit_lean_law_obligation<W: fmt::Write>(ob: &LawObligation, out: &mut W) 
 mod tests {
     use super::*;
     use blaze_own::testing::{Counting, TestHeap};
-    use blaze_own::{Erased, FixedString, with_brand};
+    use blaze_own::{Erased, FixedString};
     use blaze_sim::{Config, Tape, broke, check};
 
     fn run_leak_checked<R>(f: impl for<'id, 'a> FnOnce(&BrandedAlloc<'id, Alloc<'a>>) -> R) -> R {
         let erased = Erased::new(Counting::new(TestHeap));
-        let out = with_brand(|brand| {
-            let alloc = BrandedAlloc::new(Alloc::of(&erased), brand);
-            f(&alloc)
-        });
+        let out = BrandedAlloc::scope(Alloc::of(&erased), f);
         erased.inner().assert_empty();
         out
     }

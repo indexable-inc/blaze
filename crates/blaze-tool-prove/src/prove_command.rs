@@ -55,7 +55,7 @@ use blaze_manifest::layout::{
 use blaze_own::cap::{BTreeMap, String as CapString};
 #[cfg(test)]
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, BrandedAlloc, Erased, LinearGuard, TextHead, with_brand};
+use blaze_own::{Alloc, BrandedAlloc, Erased, LinearGuard, TextHead};
 use blaze_verify::{
     BodyDigest, CmpOp, DerefAccess, EntryParamFacts, EntryParamKind, ExprId as VerifyExprId, IntSort, ItemId,
     Model, ModelKey, PredId as VerifyPredId, ProofDb, ProofDbLimits, ProofHint, ProofKey, ProveBudget, SpecDigest,
@@ -5257,10 +5257,9 @@ pub(crate) fn prove_source_text<'a, 's>(
 ) where
     'a: 's,
 {
-    with_brand(|brand| {
-        let branded = BrandedAlloc::new(alloc, brand);
+    BrandedAlloc::scope(alloc, |branded| {
         let mut proof_db = LinearGuard::new(ProofDb::new(ProofDbLimits::SHIPPED), |db: ProofDb<'_>| {
-            db.free(&branded);
+            db.free(branded);
         });
         let mut telemetry = UnsafeProveTelemetry::default();
         prove_source_text_with_db(
@@ -5268,7 +5267,7 @@ pub(crate) fn prove_source_text<'a, 's>(
             source,
             opts,
             alloc,
-            &branded,
+            branded,
             &mut proof_db,
             &mut telemetry,
             reports,
@@ -11141,15 +11140,14 @@ fn caller(len: usize, idx: usize) -> usize
 }
 "#;
         let alloc = blaze_own::testing::heap().alloc();
-        with_brand(|brand| {
-            let branded = BrandedAlloc::new(alloc, brand);
+        BrandedAlloc::scope(alloc, |branded| {
             let mut db = LinearGuard::new(ProofDb::new(ProofDbLimits::SHIPPED), |d: ProofDb<'_>| {
-                d.free(&branded);
+                d.free(branded);
             });
 
             let mut t1 = UnsafeProveTelemetry::default();
             let mut r1 = with alloc = alloc { Scratch::new() };
-            prove_source_text_with_db("mod_cache.rs", v1, test_opts(), alloc, &branded, &mut db, &mut t1, &mut r1);
+            prove_source_text_with_db("mod_cache.rs", v1, test_opts(), alloc, branded, &mut db, &mut t1, &mut r1);
             bstd::test::assert_eq!(r1.len(), 1);
             assert_eq!(r1[0].status, ProveStatus::Proved);
             bstd::test::assert_eq!(t1.fresh_proofs, 1);
@@ -11157,7 +11155,7 @@ fn caller(len: usize, idx: usize) -> usize
 
             let mut t2 = UnsafeProveTelemetry::default();
             let mut r2 = with alloc = alloc { Scratch::new() };
-            prove_source_text_with_db("mod_cache.rs", v2_same_spec, test_opts(), alloc, &branded, &mut db, &mut t2, &mut r2);
+            prove_source_text_with_db("mod_cache.rs", v2_same_spec, test_opts(), alloc, branded, &mut db, &mut t2, &mut r2);
             bstd::test::assert_eq!(r2.len(), 1);
             assert_eq!(r2[0].status, ProveStatus::Proved);
             bstd::test::assert_eq!(t2.cache_hits, 1, "callee body edit with same spec MUST hit modular ProofDb cache");
@@ -11166,7 +11164,7 @@ fn caller(len: usize, idx: usize) -> usize
 
             let mut t3 = UnsafeProveTelemetry::default();
             let mut r3 = with alloc = alloc { Scratch::new() };
-            prove_source_text_with_db("mod_cache.rs", v3_changed_spec, test_opts(), alloc, &branded, &mut db, &mut t3, &mut r3);
+            prove_source_text_with_db("mod_cache.rs", v3_changed_spec, test_opts(), alloc, branded, &mut db, &mut t3, &mut r3);
             bstd::test::assert_eq!(r3.len(), 1);
             assert_eq!(r3[0].status, ProveStatus::Refuted, "strengthened callee requires must bust cache and refute caller");
             bstd::test::assert_eq!(t3.cache_hits, 0);
@@ -11187,7 +11185,7 @@ fn caller(len: usize, idx: usize) -> usize
 "#;
             let mut t4 = UnsafeProveTelemetry::default();
             let mut r4 = with alloc = alloc { Scratch::new() };
-            prove_source_text_with_db("mod_cache.rs", changed_caller, test_opts(), alloc, &branded, &mut db, &mut t4, &mut r4);
+            prove_source_text_with_db("mod_cache.rs", changed_caller, test_opts(), alloc, branded, &mut db, &mut t4, &mut r4);
             bstd::test::assert_eq!(r4.len(), 1);
             assert_eq!(r4[0].status, ProveStatus::Refuted);
             bstd::test::assert_eq!(t4.cache_hits, 0);
