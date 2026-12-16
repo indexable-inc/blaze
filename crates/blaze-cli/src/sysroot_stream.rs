@@ -30,7 +30,7 @@ use blaze_core::chan;
 use blaze_ids::ContentId;
 use blaze_ids::extent::ExtentId;
 use blaze_keyed::exec::RecordRef;
-use blaze_keyed::kind::{ReservedTag, Tag, TagReach, reach_of};
+use blaze_keyed::kind::{ReservedTag, Tag, TagReach};
 use blaze_keyed::store::StoreError;
 use blaze_own::{Alloc, Heap, SharedAlloc, Vec as OwnVec};
 use blaze_remote::store_bundle::{
@@ -61,7 +61,7 @@ use crate::CliError;
 use crate::engine_check::global;
 use crate::graph::TargetTriple;
 use crate::store::plain_place::StoreAlloc;
-use crate::store::roots::{RootError, RootName, keep_toolchain};
+use crate::store::roots::{RootError, RootName, keep_toolchain, toolchain_keys};
 use crate::store::{HomeRoot, open_for_command};
 
 /// Default public R2 base URL serving `sysroot/<pin>/sysroot-<target>.bzex01` bundles.
@@ -167,7 +167,6 @@ pub enum SysrootError {
     EmptyBundle,
     WalkStore { root: RootName, why: LentError },
     WalkMissing { root: RootName, key: CasKey },
-    WalkNotIndexed { root: RootName, key: CasKey },
     GlobalShard(&'static str),
     RemoteShard(blaze_fetch::shard_cas::RemoteShardError),
     ReadExtent(blaze_cas::plain::ExtentError),
@@ -209,12 +208,6 @@ impl fmt::Display for SysrootError {
             Self::WalkMissing { root, key } => write!(
                 f,
                 "sysroot root `{}` references missing record {}",
-                root.as_str(),
-                blaze_hex::Hex(&key.0.0)
-            ),
-            Self::WalkNotIndexed { root, key } => write!(
-                f,
-                "sysroot root `{}` points at non-index record {}",
                 root.as_str(),
                 blaze_hex::Hex(&key.0.0)
             ),
@@ -443,11 +436,15 @@ fn local_segment_cached_keys<D: Driver>(
         .ok_or(SysrootError::GlobalShard("malformed segment receipt"))?;
     for key in &cas_keys {
         if lent.tag_of(key).map_err(read_error)?.is_none() {
-            return Err(SysrootError::WalkMissing { root, key: *key });
+            return Ok(None);
         }
     }
     for (ptr_key, tgt_key) in &pointers {
-        let pointed = lent.pointed(ReservedTag::Code.tag(), ptr_key).map_err(read_error)?;
+        let pointed = match lent.pointed(ReservedTag::Code.tag(), ptr_key) {
+            Ok(pointed) => pointed,
+            Err(LentError::TargetGone { .. }) => return Ok(None),
+            Err(why) => return Err(read_error(why)),
+        };
         // A subsequent install can legitimately retarget a mutable code pointer.
         if pointed != Some(*tgt_key) {
             return Ok(None);
@@ -816,6 +813,129 @@ pub(crate) struct FetchReport {
     pub segments_cached: u32,
 }
 
+/// Pack and warm must agree on the whole graph. A pointer's newest target
+/// can differ from the code key originally filed beside it in the index.
+fn walk_toolchain<'a, D: Driver>(
+    lent: &'a Lent<D, StoreAlloc>,
+    toolchain: ToolchainId,
+    target: TargetTriple,
+    mut missing: impl FnMut(SysrootError) -> Result<(), SysrootError>,
+    mut visit: impl FnMut(CasKey, CasKey, blaze_cas::plain::Lend<'a>) -> Result<(), SysrootError>,
+) -> Result<(), SysrootError> {
+    let root = RootName::toolchain(toolchain);
+    let Some(at) = lent.root_named(root.as_str()) else {
+        return Err(SysrootError::NoToolchainRecords { root, target: target.as_str() });
+    };
+    let Some(indexes) = toolchain_keys(lent, root, at, TagReach::Indexes).map_err(SysrootError::StoreRoot)? else {
+        return missing(SysrootError::WalkMissing { root, key: at });
+    };
+    if indexes.is_empty() {
+        return Err(SysrootError::NoToolchainRecords { root, target: target.as_str() });
+    }
+    for &raw in indexes {
+        let index = CasKey(ContentId(raw));
+        let Some(keys) = toolchain_keys(lent, root, index, TagReach::IndexKeys).map_err(SysrootError::StoreRoot)? else {
+            missing(SysrootError::WalkMissing { root, key: index })?;
+            continue;
+        };
+        for &raw in keys {
+            let key = CasKey(ContentId(raw));
+            let store = |why| SysrootError::WalkStore { root, why };
+            let (resolved, record) = match lent.get(&key) {
+                Ok(Some(record)) => (key, record),
+                Ok(None) => {
+                    missing(SysrootError::WalkMissing { root, key })?;
+                    continue;
+                }
+                Err(LentError::PointerTag { .. }) => {
+                    let code = match lent.pointed(ReservedTag::Code.tag(), &key) {
+                        Ok(Some(code)) => code,
+                        Ok(None) => {
+                            missing(SysrootError::WalkMissing { root, key })?;
+                            continue;
+                        }
+                        Err(why @ LentError::TargetGone { .. }) => {
+                            missing(store(why))?;
+                            continue;
+                        }
+                        Err(why) => return Err(store(why)),
+                    };
+                    let Some(record) = lent.get(&code).map_err(store)? else {
+                        missing(SysrootError::WalkMissing { root, key: code })?;
+                        continue;
+                    };
+                    (code, record)
+                }
+                Err(why) => return Err(store(why)),
+            };
+            visit(key, resolved, record)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn prepare_warm_toolchain<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    toolchain: ToolchainId,
+    target: TargetTriple,
+    cx: &Cx,
+    err: &Out,
+    heap: &'static Heap,
+) -> Result<bool, CliError> {
+    let fail = |why| CliError::Sysroot(blaze_own::Box::new_in(why, heap.alloc()));
+    let root = RootName::toolchain(toolchain);
+    let expected_base = lent.root_named(root.as_str());
+    let Err(why) = walk_toolchain(lent, toolchain, target, Err, |_, _, _| Ok(())) else {
+        return Ok(false);
+    };
+    if matches!(why, SysrootError::NoToolchainRecords { .. }) {
+        return Ok(true);
+    }
+    if !matches!(why, SysrootError::WalkMissing { .. }
+        | SysrootError::WalkStore { why: LentError::TargetGone { .. }, .. })
+    {
+        return Err(fail(why));
+    }
+    err.line(cx, format_args!("sysroot: {why}; rebuilding {}", root.as_str()))?;
+    // A normal save unions the broken indexes back in. Keep intact pins from
+    // other projects and targets, including the current value of every pointer.
+    // Only the repair pass may skip missing edges. Propagate all other errors.
+    let mut keys = std::vec::Vec::new_in(*lent.alloc());
+    let mut lost = 0usize;
+    walk_toolchain(lent, toolchain, target, |_gap| {
+        lost += 1;
+        Ok(())
+    }, |key, resolved, _| {
+        keys.push(key);
+        if key != resolved {
+            keys.push(resolved);
+        }
+        Ok(())
+    }).map_err(fail)?;
+    keys.sort_unstable();
+    keys.dedup();
+    let mut indexes = std::vec::Vec::new_in(*lent.alloc());
+    for chunk in keys.chunks(blaze_cas::plain::INDEX_KEYS_MOST) {
+        indexes.push(lent.index(chunk).map_err(|why| fail(SysrootError::WalkStore { root, why }))?);
+    }
+    let reset = blaze_cas::plain::IndexedRootUnion { indexes: &indexes, added: &indexes, expected_base };
+    lent.root_through_union(root.as_str(), reset, crate::store::roots::TOOLCHAIN_LIFE_NS)
+        .map_err(|why| fail(SysrootError::WalkStore { root, why }))?;
+    lent.commit().map_err(|why| fail(SysrootError::StoreCommit(why)))?;
+    err.line(cx, format_args!("sysroot: removed {lost} missing references from {}", root.as_str()))?;
+    Ok(true)
+}
+
+pub(crate) fn verify_warm_toolchain<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    toolchain: ToolchainId,
+    target: TargetTriple,
+    heap: &'static Heap,
+) -> Result<(), CliError> {
+    walk_toolchain(lent, toolchain, target, Err, |_, _, _| Ok(()))
+        .map_err(|why| CliError::Sysroot(blaze_own::Box::new_in(why, heap.alloc())))
+}
+
 /// Walks every record reachable from `tool.<toolchain>` in `lent` (deduplicated, preserving code
 /// pointers via `BZPT01`), optionally embeds the verified pinned toolchain shelf (`BZSH01`) from
 /// `shelf_dir`, partitions into ~2 MiB canonical `BLPS` segments, packs into one deterministic
@@ -830,99 +950,54 @@ pub(crate) fn pack_sysroot_from_lent<D: Driver>(
     alloc: Alloc<'static>,
 ) -> Result<PackReport, SysrootError> {
     let root = RootName::toolchain(toolchain);
-    let Some(at) = lent.root_named(root.as_str()) else {
-        return Err(SysrootError::NoToolchainRecords { root, target: target.as_str() });
-    };
-    let Some(indexes) = lent.get(&at).map_err(|why| SysrootError::WalkStore { root, why })? else {
-        return Err(SysrootError::WalkMissing { root, key: at });
-    };
-    if reach_of(indexes.tag) != TagReach::Indexes || !indexes.bytes.len().is_multiple_of(32) {
-        return Err(SysrootError::WalkNotIndexed { root, key: at });
-    }
-
     let mut owned_envelopes: std::vec::Vec<(RecordRef, std::vec::Vec<u8>)> = std::vec::Vec::new();
     let mut borrowed_records: std::vec::Vec<(RecordRef, &[u8])> = std::vec::Vec::new();
 
     let mut indexed_keys = std::vec::Vec::new();
     let mut has_shard_pins = false;
-    for index in indexes.bytes.chunks_exact(32).map(key_of) {
-        let Some(keys) = lent.get(&index).map_err(|why| SysrootError::WalkStore { root, why })? else {
-            return Err(SysrootError::WalkMissing { root, key: index });
-        };
-        if reach_of(keys.tag) != TagReach::IndexKeys || !keys.bytes.len().is_multiple_of(32) {
-            return Err(SysrootError::WalkNotIndexed { root, key: index });
+    walk_toolchain(lent, toolchain, target, Err, |key, resolved, record| {
+        indexed_keys.push(key);
+        if key != resolved {
+            let mut env = std::vec::Vec::with_capacity(6 + 32 + 32);
+            env.extend_from_slice(&PTR_RECORD_MAGIC);
+            env.extend_from_slice(&key.0.0);
+            env.extend_from_slice(&resolved.0.0);
+            owned_envelopes.push((
+                RecordRef { key: pointer_record_key(&key.0.0), tag: ReservedTag::Drive.tag() },
+                env,
+            ));
+            borrowed_records.push((RecordRef { key: resolved.0, tag: record.tag }, record.bytes));
+            return Ok(());
         }
-        for key in keys.bytes.chunks_exact(32).map(key_of) {
-            // Select by the index, even for a damaged record whose payload
-            // no longer identifies it as a shard. Export validates active slots.
-            indexed_keys.push(key);
-            match lent.get(&key) {
-                Ok(Some(record)) => {
-                    if record.tag == CAS_EXTENT_TAG {
-                        let extent = lent.get_extent(key).map_err(SysrootError::ReadExtent)?
-                            .ok_or(SysrootError::WalkMissing { root, key })?;
-                        if !global::is_shard_extent(extent.spec) || !extent.verify_bytes() {
-                            return Err(SysrootError::GlobalShard("unsupported or corrupt toolchain extent"));
-                        }
-                        has_shard_pins = true;
-                        continue;
-                    }
-                    if record.tag == ReservedTag::Drive.tag()
-                        && global::is_head_shard(record.bytes).map_err(SysrootError::GlobalShard)?
-                    {
-                        has_shard_pins = true;
-                        continue;
-                    }
-                    if record.tag == SHARD_DIRECTORY_TAG || global::is_directory(record.bytes) {
-                        // Historical imports remain pinned but must still have a valid envelope.
-                        validate_directory(key.0, record.tag, record.bytes)?;
-                        has_shard_pins = true;
-                        continue;
-                    }
-                    if record.tag == ReservedTag::Pointer.tag()
-                        || is_segment_membership_record(key, record.tag, record.bytes)
-                        || is_bundle_sha256_record(key, record.tag, record.bytes)
-                    {
-                        continue;
-                    }
-                    borrowed_records.push((RecordRef { key: key.0, tag: record.tag }, record.bytes));
-                }
-                Ok(None) => return Err(SysrootError::WalkMissing { root, key }),
-                Err(LentError::PointerTag { .. }) => {
-                    match lent.pointed(ReservedTag::Code.tag(), &key) {
-                        Ok(Some(target_key)) => {
-                            let Some(record) = lent
-                                .get(&target_key)
-                                .map_err(|why| SysrootError::WalkStore { root, why })?
-                            else {
-                                return Err(SysrootError::WalkMissing { root, key: target_key });
-                            };
-                            if record.tag != ReservedTag::Pointer.tag() {
-                                borrowed_records.push((
-                                    RecordRef { key: target_key.0, tag: record.tag },
-                                    record.bytes,
-                                ));
-                            }
-                            let mut env = std::vec::Vec::with_capacity(6 + 32 + 32);
-                            env.extend_from_slice(&PTR_RECORD_MAGIC);
-                            env.extend_from_slice(&key.0.0);
-                            env.extend_from_slice(&target_key.0.0);
-                            owned_envelopes.push((
-                                RecordRef {
-                                    key: pointer_record_key(&key.0.0),
-                                    tag: ReservedTag::Drive.tag(),
-                                },
-                                env,
-                            ));
-                        }
-                        Ok(None) => return Err(SysrootError::WalkMissing { root, key }),
-                        Err(why) => return Err(SysrootError::WalkStore { root, why }),
-                    }
-                }
-                Err(why) => return Err(SysrootError::WalkStore { root, why }),
+        if record.tag == CAS_EXTENT_TAG {
+            let extent = lent.get_extent(key).map_err(SysrootError::ReadExtent)?
+                .ok_or(SysrootError::WalkMissing { root, key })?;
+            if !global::is_shard_extent(extent.spec) || !extent.verify_bytes() {
+                return Err(SysrootError::GlobalShard("unsupported or corrupt toolchain extent"));
             }
+            has_shard_pins = true;
+            return Ok(());
         }
-    }
+        if record.tag == ReservedTag::Drive.tag()
+            && global::is_head_shard(record.bytes).map_err(SysrootError::GlobalShard)?
+        {
+            has_shard_pins = true;
+            return Ok(());
+        }
+        if record.tag == SHARD_DIRECTORY_TAG || global::is_directory(record.bytes) {
+            // Historical imports remain pinned but must still have a valid envelope.
+            validate_directory(key.0, record.tag, record.bytes)?;
+            has_shard_pins = true;
+            return Ok(());
+        }
+        if is_segment_membership_record(key, record.tag, record.bytes)
+            || is_bundle_sha256_record(key, record.tag, record.bytes)
+        {
+            return Ok(());
+        }
+        borrowed_records.push((RecordRef { key: resolved.0, tag: record.tag }, record.bytes));
+        Ok(())
+    })?;
 
     // Intersect the current directory with this toolchain's pins. Neither older
     // retained generations nor another toolchain's records belong in the bundle.
@@ -2614,6 +2689,9 @@ pub(crate) fn run(
                     "signed shard fetch needs --digest or --sha256 to authenticate the HTTPS sysroot, or a trusted --file",
                 ));
             }
+            // Repair the old pins before a range hit or a full install can union
+            // them into the verified bundle's root.
+            prepare_warm_toolchain(&opened.lent, blaze_toolchain::PINNED, target, cx, err, heap)?;
             let quiet = parsed.flag("quiet");
             let workers = host.cores().get().clamp(1, MAX_DECODE_WORKERS);
 

@@ -2334,7 +2334,17 @@ impl<'a> FactCache<'a> {
         // a gap the world could not decide. A gap is no "not": it sets `DYN_UNDECIDED`, and a
         // solver goal that needs the verdict stops naming the trait (blaze-solve builtin.rs
         // `dyn_compatible`, rule 3) instead of answering No for every `dyn Tr + Send: Send`.
-        let dyn_verdict = crate::dyn_compat::verdict(reads, k)?;
+        // Record every `TraitDef` read directly from `dyn_compat::verdict_recording` so cached
+        // replay can never drift from the verdict's BFS walk (for example, a trait with both
+        // `Sized` and `Copy` supertraits like `core::sync::atomic::AtomicPrimitive` reads both
+        // supertraits before returning `Not { member: None, rule: SizedSupertrait }`).
+        let mut dyn_reads: Vec<ItemKey, Alloc<'_>> = Vec::new_in(reads.alloc());
+        let record_dyn = self.reuse_mode;
+        let dyn_verdict = crate::dyn_compat::verdict_recording(reads, k, |tr| {
+            if record_dyn && tr != k && !dyn_reads.contains(&tr) {
+                dyn_reads.push(tr);
+            }
+        })?;
         // Only lang traits whose builtin proof descends through the
         // structural input. Never promote provisional trait information.
         if reads.structural_reads.is_some()
@@ -2353,56 +2363,8 @@ impl<'a> FactCache<'a> {
             crate::dyn_compat::Verdict::Not { .. } => {}
         }
         if self.reuse_mode && reusable {
-            // Replay-capture the exact supertrait `TraitDef` reads that `dyn_compat::verdict`
-            // performed in the same BFS order and stopping at the same `by` trait.
-            let mut list = [ItemKey(0); crate::dyn_compat::MAX_SUPERTRAITS];
-            list[0] = k;
-            let mut len = 1usize;
-            let mut at = 0usize;
-            while at < len {
-                let Some(&cur) = list.get(at) else {
-                    reusable = false;
-                    break;
-                };
-                at += 1;
-                if cur != k {
-                    self.push_read(reads, Question::TraitDef(cur), &mut reusable);
-                }
-                if matches!(dyn_verdict, crate::dyn_compat::Verdict::Not { by, member: None, .. } if by == cur) {
-                    break;
-                }
-                if let Some(def) = reads.trait_def(cur)? {
-                    for clause in def.supertraits {
-                        let PClause::Trait { trait_: st, args } = *clause else { continue };
-                        let Ok(list_args) = def.types.list(args) else {
-                            reusable = false;
-                            break;
-                        };
-                        let Some((&first, _)) = list_args.split_first() else { continue };
-                        if def.types.node(first).ok() != Some(PNode::Param(0)) {
-                            continue;
-                        }
-                        self.push_read(reads, Question::TraitDef(st), &mut reusable);
-                        if reads.trait_def(st)?.is_some_and(|d| d.lang == Some(LangItem::Sized)) {
-                            continue;
-                        }
-                        if list.get(..len).is_some_and(|s| s.contains(&st)) {
-                            continue;
-                        }
-                        if let Some(slot) = list.get_mut(len) {
-                            *slot = st;
-                            len += 1;
-                        } else {
-                            reusable = false;
-                            break;
-                        }
-                    }
-                } else {
-                    reusable = false;
-                }
-                if matches!(dyn_verdict, crate::dyn_compat::Verdict::Not { by, .. } if by == cur) {
-                    break;
-                }
+            for tr in dyn_reads {
+                self.push_read(reads, Question::TraitDef(tr), &mut reusable);
             }
         }
         let lang = match t.lang.and_then(solver_lang) {
@@ -3556,6 +3518,83 @@ mod fingerprint_tests {
         assert!(!cache.has(bucket(SShape::Char)));
         assert_eq!(cache.impl_columns.len(), size);
         assert_eq!(&cache.impl_defs[..], &[SDef(imp.0)]);
+        Ok(())
+    }
+
+    /// Regression test for `ReadsDiffer { second_only: [TraitDef(core::marker::Copy)] }` on
+    /// `core::sync::atomic::AtomicPtr<T>::new`: `trait AtomicPrimitive: Sized + Copy` has
+    /// `Sized` as a supertrait, so `dyn_compat::verdict` returns `Verdict::Not { by, member: None,
+    /// rule: SizedSupertrait }` AFTER iterating all supertraits (reading both `Sized` and `Copy`).
+    /// A warm `FactCache` hit on `TraitDef(AtomicPrimitive)` must replay the exact same `TraitDef`
+    /// read set (including `TraitDef(Copy)`) as a fresh check.
+    #[test]
+    fn trait_reuse_replays_all_dyn_compat_supertrait_reads_past_sized() -> Result<(), super::Stop> {
+        use super::{LangItem, PClause, Reads, SDef, SQ};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut world = crate::fixture::Fx::new();
+        world.impl_scope = Some(1);
+        let sized = world.tr("Sized", 1, Default::default(), &[]);
+        world.lang(LangItem::Sized, sized);
+        let copy = world.tr("Copy", 1, Default::default(), &[]);
+        world.lang(LangItem::Copy, copy);
+        let param0 = world.ty(PNode::Param(0));
+        let self_list = world.list(&[param0]);
+        let atomic_primitive = world.tr(
+            "AtomicPrimitive",
+            1,
+            std::vec![
+                PClause::Trait { trait_: sized, args: self_list },
+                PClause::Trait { trait_: copy, args: self_list },
+            ],
+            &[],
+        );
+        world.finish();
+
+        // Pass 1 (fresh check): record the ground-truth reads for `SQ::TraitDef(AtomicPrimitive)`.
+        let mut fresh_reads = Reads::new_in(&world, alloc);
+        let mut fresh_cache = FactCache::new_in(alloc);
+        fresh_cache.fill(SQ::TraitDef(SDef(atomic_primitive.0)), &mut fresh_reads)?;
+        let (fresh_list, _) = fresh_reads.finish(alloc);
+        let mut fresh_set: std::vec::Vec<(Question, u64)> = fresh_list
+            .questions()
+            .iter()
+            .map(|&q| (q, fresh_list.hash_of(&q).expect("recorded digest")))
+            .collect();
+        fresh_set.sort();
+        fresh_set.dedup();
+        assert!(
+            fresh_set.iter().any(|&(q, _)| q == Question::TraitDef(copy)),
+            "fresh check must read TraitDef(Copy) while checking AtomicPrimitive's supertraits"
+        );
+        assert!(
+            fresh_set.iter().any(|&(q, _)| q == Question::TraitDef(sized)),
+            "fresh check must read TraitDef(Sized) while checking AtomicPrimitive's supertraits"
+        );
+
+        // Pass 2 (warm cache population in body 100, then cache hit in body 101).
+        let mut cache = FactCache::new_in(alloc);
+        {
+            let mut pop_reads = Reads::new_in(&world, alloc);
+            cache.begin_body_reuse(ItemKey(100));
+            cache.fill(SQ::TraitDef(SDef(atomic_primitive.0)), &mut pop_reads)?;
+            cache.end_body_reuse(true);
+        }
+        assert!(cache.has(SQ::TraitDef(SDef(atomic_primitive.0))));
+
+        cache.begin_body_reuse(ItemKey(101));
+        let row = cache.traits.get(&atomic_primitive.0).expect("cached trait");
+        cache.touch_row(&row.touched_gen, row.reads);
+        let mut replayed_set: std::vec::Vec<(Question, u64)> = std::vec::Vec::new();
+        cache.for_each_replayed_read(|q, d| replayed_set.push((q, d)));
+        cache.end_body_reuse(true);
+        replayed_set.sort();
+        replayed_set.dedup();
+
+        assert_eq!(
+            replayed_set, fresh_set,
+            "warm FactCache replay must match fresh reads exactly (no missing TraitDef(Copy))"
+        );
         Ok(())
     }
 

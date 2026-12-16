@@ -321,7 +321,18 @@ pub enum Verdict {
 /// [`MAX_SUPERTRAITS`] traits (a supertrait is a `PClause::Trait` on `Param(0)`); a supertrait
 /// that is the `Sized` lang item is [`DynRule::SizedSupertrait`].
 pub(crate) fn verdict<W: World>(reads: &mut Reads<'_, '_, W>, trait_: ItemKey) -> Result<Verdict, Stop> {
-    verdict_planted(reads, trait_, NoPlant)
+    verdict_planted_recording(reads, trait_, NoPlant, |_| {})
+}
+
+/// [`verdict`] reporting every `TraitDef` key read during the BFS walk so callers caching
+/// the verdict (such as `FactCache::fill_trait`) replay the exact read set without duplicating
+/// the traversal or drifting on early exits.
+pub(crate) fn verdict_recording<W: World>(
+    reads: &mut Reads<'_, '_, W>,
+    trait_: ItemKey,
+    on_trait_read: impl FnMut(ItemKey),
+) -> Result<Verdict, Stop> {
+    verdict_planted_recording(reads, trait_, NoPlant, on_trait_read)
 }
 
 /// [`verdict`] with its plant taken through the seam (the machine's `Plant::DynAllCompatible`).
@@ -329,6 +340,15 @@ pub(crate) fn verdict_planted<W: World>(
     reads: &mut Reads<'_, '_, W>,
     trait_: ItemKey,
     plant: impl Planted<DynPlant>,
+) -> Result<Verdict, Stop> {
+    verdict_planted_recording(reads, trait_, plant, |_| {})
+}
+
+fn verdict_planted_recording<W: World>(
+    reads: &mut Reads<'_, '_, W>,
+    trait_: ItemKey,
+    plant: impl Planted<DynPlant>,
+    mut on_trait_read: impl FnMut(ItemKey),
 ) -> Result<Verdict, Stop> {
     let alloc = reads.alloc();
     const { assert!(MAX_SUPERTRAITS <= 64); }
@@ -342,6 +362,7 @@ pub(crate) fn verdict_planted<W: World>(
         let Some(def) = reads.trait_def(t)? else {
             return Err(CheckError::Malformed(Malformed::NoRecord(Question::TraitDef(t))).into());
         };
+        on_trait_read(t);
         // `dyn Sized`: the trait is its own supertrait (rustc's `trait_has_sized_self` walks the
         // elaborated bounds, the trait's own `Self: Sized` first).
         if def.lang == Some(LangItem::Sized) {
@@ -358,7 +379,9 @@ pub(crate) fn verdict_planted<W: World>(
             if names_self(def.types, rest, alloc)? {
                 return Ok(Verdict::Gap { trait_, by: t, why: GapWhy::SelfInSupertraitArgs });
             }
-            if reads.trait_def(st)?.is_some_and(|d| d.lang == Some(LangItem::Sized)) {
+            let st_def = reads.trait_def(st)?;
+            on_trait_read(st);
+            if st_def.is_some_and(|d| d.lang == Some(LangItem::Sized)) {
                 sized = true;
                 continue;
             }
