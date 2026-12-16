@@ -240,7 +240,8 @@ impl<A: Allocator + Copy> Analysis<'_, '_, A> {
         let params = view.params(Block(header));
         let pos = to_idx(iv) - params.start;
         let rem = plan.insert(params.end, len, Insert::Param);
-        let mut steps = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
+        let mut steps: Map<u32, u32, FixedState, A> =
+            Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
         let mut entry = false;
         let mut back = false;
         for &source in self.preds.get(to_idx(header))? {
