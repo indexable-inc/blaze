@@ -35,11 +35,20 @@ pub(super) const TYPE_RECOVERY_SET: TokenSet = TokenSet::new(&[
 ]);
 
 pub(crate) fn type_<S: Sink>(p: &mut Parser<'_, S>) {
-    type_or_union(p, true);
+    let _ = type_or_union(p, true);
+}
+
+/// Parses a type and reports whether it completed a single root syntax node.
+///
+/// Top-level `TopEntryPoint::Type` uses this so malformed prefixes that abandon an inner
+/// marker after consuming tokens (`unsafe`, `extern "C"`) are still wrapped in a single
+/// root `ERROR` node instead of producing a rootless tree.
+pub(crate) fn type_checked<S: Sink>(p: &mut Parser<'_, S>) -> bool {
+    type_or_union(p, true)
 }
 
 pub(super) fn type_no_bounds<S: Sink>(p: &mut Parser<'_, S>) {
-    type_or_union(p, false);
+    let _ = type_or_union(p, false);
 }
 
 /// Parses a type optionally followed by an inline refinement predicate (`T where <expr>`)
@@ -108,19 +117,19 @@ pub(super) fn opt_effect_row<S: Sink>(p: &mut Parser<'_, S>) -> bool {
 /// A type, or under `#![blaze::error_unions]` an error union `A | B | C`.
 /// Without the extension, or where Rust lets a `|` follow a type (a closure's parameters, after
 /// `as`: [`Parser::with_unions`]), this is the type alone and the parse is Rust's.
-fn type_or_union<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) {
+fn type_or_union<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) -> bool {
     if !p.unions() {
-        type_with_bounds_cond(p, allow_bounds);
-        return;
+        return type_with_bounds_cond(p, allow_bounds);
     }
     let m = p.start();
-    union_member(p, allow_bounds);
+    let parsed = union_member(p, allow_bounds);
     if at_union_bar(p) {
         union_members(p, allow_bounds);
         m.complete(p, UNION_TYPE);
-        return;
+        return true;
     }
     m.abandon(p);
+    parsed
 }
 
 /// Whether the parser is at a literal singleton type (`"GET"`, `200`, `-1`, `true`, `false`)
@@ -139,7 +148,7 @@ fn at_literal_union_member<S: Sink>(p: &Parser<'_, S>) -> bool {
 
 /// Parses one union member: a literal singleton (`"GET"`, `200`, `-1`, `true`, `false`) under
 /// `#![blaze::error_unions]`, or an ordinary non-union type.
-fn union_member<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) {
+fn union_member<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) -> bool {
     if at_literal_union_member(p) {
         if p.at(T![-]) {
             let lm = p.start();
@@ -149,9 +158,11 @@ fn union_member<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) {
         } else {
             expressions::literal(p);
         }
-        return;
+        return true;
     }
-    p.with_unions(false, |p| type_with_bounds_cond(p, allow_bounds));
+    let mut parsed = false;
+    p.with_unions(false, |p| parsed = type_with_bounds_cond(p, allow_bounds));
+    parsed
 }
 
 /// The `| B | C` of a union (`io::Error | ParseIntError`, `"GET" | "POST"`, `200 | 404`),
@@ -189,52 +200,95 @@ fn at_union_bar<S: Sink>(p: &Parser<'_, S>) -> bool {
     p.at(T![|]) && !p.at(T![||]) && !p.at(T![|=]) && p.union_bar_gate()
 }
 
-fn type_with_bounds_cond<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) {
-    if p.with_depth(|p| {
+fn type_with_bounds_cond<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) -> bool {
+    match p.with_depth(|p| {
         let m = p.start();
-        type_with_bounds_cond_here(p, allow_bounds);
+        let parsed = type_with_bounds_cond_here(p, allow_bounds);
         if p.at(T![in]) && p.nth_at(1, IDENT) {
             p.bump(T![in]);
             name(p);
             m.complete(p, IN_REGION_TYPE);
+            true
         } else {
             m.abandon(p);
+            parsed
         }
-    })
-    .is_none()
-    {
-        depth_limit_error(p);
+    }) {
+        Some(parsed) => parsed,
+        None => {
+            depth_limit_error(p);
+            false
+        }
     }
 }
 
-fn type_with_bounds_cond_here<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) {
+fn type_with_bounds_cond_here<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) -> bool {
     match p.current() {
-        T!['('] => paren_or_tuple_type(p),
-        T![!] => never_type(p),
-        T![*] => ptr_type(p),
-        T!['['] => array_or_slice_type(p),
-        T![&] => ref_type(p),
-        T![_] => infer_type(p),
-        T![unsafe] if p.nth_at(1, T![<]) => unsafe_binder_type(p),
+        T!['('] => {
+            paren_or_tuple_type(p);
+            true
+        }
+        T![!] => {
+            never_type(p);
+            true
+        }
+        T![*] => {
+            ptr_type(p);
+            true
+        }
+        T!['['] => {
+            array_or_slice_type(p);
+            true
+        }
+        T![&] => {
+            ref_type(p);
+            true
+        }
+        T![_] => {
+            infer_type(p);
+            true
+        }
+        T![unsafe] if p.nth_at(1, T![<]) => {
+            unsafe_binder_type(p);
+            true
+        }
         T![fn] | T![unsafe] | T![extern] => fn_ptr_type(p),
         IDENT if p.at_contextual_kw(T![pure]) && is_fn_ptr_after_pure(p) => fn_ptr_type(p),
-        T![for] => for_type(p, allow_bounds),
-        T![impl] => impl_trait_type(p),
-        T![dyn] => dyn_trait_type(p),
+        T![for] => {
+            for_type(p, allow_bounds);
+            true
+        }
+        T![impl] => {
+            impl_trait_type(p);
+            true
+        }
+        T![dyn] => {
+            dyn_trait_type(p);
+            true
+        }
         // Some path types are not allowed to have bounds (no plus)
-        T![<] => path_type_bounds(p, allow_bounds),
+        T![<] => {
+            path_type_bounds(p, allow_bounds);
+            true
+        }
         T![ident] if !p.current_edition().at_least_2018() && is_dyn_weak(p) => {
-            dyn_trait_type_weak(p)
+            dyn_trait_type_weak(p);
+            true
         }
-        _ if paths::is_path_start(p) => path_or_macro_type(p, allow_bounds),
-        LIFETIME_IDENT if p.nth_at(1, T![+]) => bare_dyn_trait_type(p),
-        T!['{'] if p.records_gate() => record_type(p),
-        T!['{'] => {
-            p.err_recover("expected type, found `{`", TYPE_RECOVERY_SET);
+        _ if paths::is_path_start(p) => {
+            path_or_macro_type(p, allow_bounds);
+            true
         }
-        _ => {
-            p.err_recover("expected type", TYPE_RECOVERY_SET);
+        LIFETIME_IDENT if p.nth_at(1, T![+]) => {
+            bare_dyn_trait_type(p);
+            true
         }
+        T!['{'] if p.records_gate() => {
+            record_type(p);
+            true
+        }
+        T!['{'] => !p.err_recover("expected type, found `{`", TYPE_RECOVERY_SET),
+        _ => !p.err_recover("expected type", TYPE_RECOVERY_SET),
     }
 }
 
@@ -499,7 +553,7 @@ fn infer_type<S: Sink>(p: &mut Parser<'_, S>) {
 // type B = unsafe fn();
 // type C = unsafe extern "C" fn();
 // type D = extern "C" fn ( u8 , ... ) -> u8;
-fn fn_ptr_type<S: Sink>(p: &mut Parser<'_, S>) {
+fn fn_ptr_type<S: Sink>(p: &mut Parser<'_, S>) -> bool {
     let m = p.start();
     if p.at_contextual_kw(T![pure]) && is_fn_ptr_after_pure(p) {
         p.bump_remap(T![pure]);
@@ -516,7 +570,7 @@ fn fn_ptr_type<S: Sink>(p: &mut Parser<'_, S>) {
     if !p.eat(T![fn]) {
         m.abandon(p);
         p.error("expected `fn`");
-        return;
+        return false;
     }
     if p.at(T!['(']) {
         params::param_list_fn_ptr(p);
@@ -528,6 +582,7 @@ fn fn_ptr_type<S: Sink>(p: &mut Parser<'_, S>) {
     opt_ret_type(p);
     opt_effect_row(p);
     m.complete(p, FN_PTR_TYPE);
+    true
 }
 
 pub(super) fn for_binder<S: Sink>(p: &mut Parser<'_, S>) {
@@ -788,7 +843,8 @@ fn pattern_type<S: Sink>(p: &mut Parser<'_, S>) {
         p.expect(T![')']);
         m.complete(p, PATTERN_TYPE);
     } else {
-        m.abandon(p);
+        p.error("expected `pattern_type`");
+        m.complete(p, ERROR);
     }
 }
 

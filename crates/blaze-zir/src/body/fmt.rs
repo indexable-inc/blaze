@@ -12,19 +12,8 @@ use blaze_surface::Range;
 use parser::{LexedStr, OutlineStep, PrefixEntryPoint, Step, SyntaxKind};
 
 use crate::body::form::*;
+use crate::body::lit;
 use crate::body::machine::{Machine, V, idx};
-
-/// The byte offsets of a string token's contents in `text`: `"..."` and `r#"..."#`.
-pub(crate) fn string_contents(text: &str) -> Option<(usize, usize)> {
-    if let Some(raw) = text.strip_prefix('r') {
-        let hashes = raw.len() - raw.trim_start_matches('#').len();
-        let start = 1 + hashes + 1;
-        let end = text.len().checked_sub(hashes + 1)?;
-        return (start <= end).then_some((start, end));
-    }
-    let end = text.len().checked_sub(1)?;
-    (text.starts_with('"') && text.ends_with('"') && end >= 1).then_some((1, end))
-}
 
 /// A template literal's VALUE, the string a format string is (the Reference, "String
 /// literals": a non-raw literal's escapes applied, a raw literal's value its text), with the
@@ -148,14 +137,13 @@ impl Machine<'_, '_, '_, '_> {
         if !matches!(Expr::decode(self.out.buffers.0.exprs[t.0 as usize]), Ok(Expr::Lit(_))) {
             return Err(Why::NonStringTemplate);
         }
-        let Some((cs, ce)) = string_contents(tr.of(self.text())) else { return Err(Why::NonStringTemplate) };
+        let Some((cs, ce, raw)) = lit::str_contents(tr.of(self.text())) else { return Err(Why::NonStringTemplate) };
         let template = Range::new(tr.start + idx(cs), tr.start + idx(ce));
         let mut written = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<Written>| with alloc = alloc { v.free() });
         for &(node, range) in args {
             let a = FmtArg::decode(node).map_err(|_| Why::NonStringTemplate)?;
             written.push(Written { name: a.name, expr: a.expr, range });
         }
-        let raw = tr.of(self.text()).starts_with('r');
         self.format_args_of(template, raw, &written, false, r)
     }
 
@@ -196,8 +184,7 @@ impl Machine<'_, '_, '_, '_> {
         }
         let tok_start = inner.start + idx(lexed.text_start(first));
         let tok_text = lexed.text(first);
-        let raw = tok_text.starts_with('r');
-        let Some((cs, ce)) = string_contents(tok_text) else { return Err(Why::NonStringTemplate) };
+        let Some((cs, ce, raw)) = lit::str_contents(tok_text) else { return Err(Why::NonStringTemplate) };
         let template = Range::new(tok_start + idx(cs), tok_start + idx(ce));
         let mut at = inner.start + idx(lexed.text_start(first) + lexed.text_len(first));
         // The written arguments, each `, [name =] expr`.

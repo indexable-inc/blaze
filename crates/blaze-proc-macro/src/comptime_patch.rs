@@ -73,7 +73,7 @@ use crate::patches::{
 };
 
 /// Versioned digest domain used when caching pure comptime-patch expansions.
-pub const COMPTIME_PATCH_VERSION: &[u8] = b"blaze-comptime-patch-v8";
+pub const COMPTIME_PATCH_VERSION: &[u8] = b"blaze-comptime-patch-v9";
 
 /// Cumulative telemetry counters for the built-in comptime patch library: each call of a
 /// patched macro is counted once, by the route [`route`] chose for it.
@@ -1129,6 +1129,36 @@ fn write_literal(out: &mut String, kind: LitKind, text: &str, suffix_len: u32) {
     out.push_str(suffix);
 }
 
+/// Whether emitting `next` immediately after `prev` without intervening whitespace would fuse
+/// two `Spacing::Alone` punctuation tokens into a compound Rust operator or comment when re-lexed.
+const fn punct_pair_can_glue(prev: char, next: char) -> bool {
+    matches!(
+        (prev, next),
+        ('&', '&' | '=')
+            | ('|', '|' | '=' | '>')
+            | ('<', '<' | '=' | '-')
+            | ('>', '>' | '=')
+            | (':', ':')
+            | ('.', '.')
+            | ('/', '/' | '*' | '=')
+            | ('!', '=')
+            | ('=', '=' | '>')
+            | ('+', '=')
+            | ('-', '=' | '>')
+            | ('*', '=')
+            | ('%', '=')
+            | ('^', '=')
+            | ('?', ':')
+            | ('#', '!' | '#')
+    )
+}
+
+/// Whether `out` (whose previous token was not `Spacing::Joint`) needs a space before `next`
+/// so re-lexing preserves the original punctuation token boundaries.
+fn must_separate_punct(out: &str, prev_joint: bool, next: char) -> bool {
+    !prev_joint && out.chars().last().is_some_and(|prev| punct_pair_can_glue(prev, next))
+}
+
 /// Render a token slice `[start..end)` back into valid Rust source text.
 pub(crate) fn render_tokens(stream: &TokenStream<'_>, start: usize, end: usize) -> String {
     let tokens = stream.tokens();
@@ -1150,7 +1180,7 @@ pub(crate) fn render_tokens(stream: &TokenStream<'_>, start: usize, end: usize) 
                 if space_before_open
                     && !out.is_empty()
                     && !prev_joint
-                    && !out.ends_with(['(', '[', '{', '<', ':'])
+                    && !out.ends_with(['(', '[', '{', '<', ':', '#'])
                 {
                     out.push(' ');
                 }
@@ -1184,17 +1214,17 @@ pub(crate) fn render_tokens(stream: &TokenStream<'_>, start: usize, end: usize) 
                                 | "ref" | "mut" | "dyn" | "if" | "else" | "while"
                         )
                     );
-                let colon_after_colon = c == ':' && !prev_joint && out.ends_with(':');
+                let must_separate = must_separate_punct(&out, prev_joint, c);
                 if !out.is_empty()
                     && !prev_joint
-                    && (colon_after_colon
+                    && (must_separate
                         || ((is_leading_path_sep || !matches!(c, ',' | ';' | ':' | '.' | '>' | '!' | '?'))
                             && !out.ends_with(['(', '[', '{', ':', '\'', '<', '&', '#'])))
                 {
                     out.push(' ');
                 }
                 out.push(c);
-                prev_joint = spacing == Spacing::Joint || matches!(c, '\'' | '#');
+                prev_joint = spacing == Spacing::Joint;
                 prev_word = None;
             }
             TokenKind::Ident { raw, .. } => {
@@ -1216,7 +1246,7 @@ pub(crate) fn render_tokens(stream: &TokenStream<'_>, start: usize, end: usize) 
             TokenKind::Literal { kind, suffix_len, .. } => {
                 if !out.is_empty()
                     && !prev_joint
-                    && !out.ends_with(['(', '[', '{', '<', ':', '\'', '.', '&', '#'])
+                    && !out.ends_with(['(', '[', '{', '<', ':', '\'', '.', '&'])
                 {
                     out.push(' ');
                 }
@@ -4251,8 +4281,9 @@ fn expand_paste_range(stream: &TokenStream<'_>, start: usize, end: usize, out: &
             TokenKind::Punct { char: ch, spacing } => {
                 if !out.is_empty()
                     && !prev_joint
-                    && !matches!(ch, ',' | ';' | ':' | '.' | '>' | '!' | '?')
-                    && !out.ends_with(['(', '[', '{', ':', '\'', '<', '&', '#', ' '])
+                    && (must_separate_punct(out, prev_joint, ch)
+                        || (!matches!(ch, ',' | ';' | ':' | '.' | '>' | '!' | '?')
+                            && !out.ends_with(['(', '[', '{', ':', '\'', '<', '&', '#', ' '])))
                 {
                     out.push(' ');
                 }
@@ -4260,17 +4291,25 @@ fn expand_paste_range(stream: &TokenStream<'_>, start: usize, end: usize, out: &
                 if spacing == Spacing::Alone && matches!(ch, ',' | ';') {
                     out.push(' ');
                 }
-                prev_joint = spacing == Spacing::Joint || matches!(ch, '\'' | '#');
+                prev_joint = spacing == Spacing::Joint;
                 i += 1;
             }
-            TokenKind::Ident { .. } => {
+            TokenKind::Ident { raw, .. } => {
                 separate_paste_word(out, prev_joint);
+                if raw == Raw::Yes {
+                    out.push_str("r#");
+                }
                 out.push_str(stream.text_at(i));
                 prev_joint = false;
                 i += 1;
             }
             TokenKind::Literal { kind, suffix_len, .. } => {
-                separate_paste_word(out, prev_joint);
+                if !out.is_empty()
+                    && !prev_joint
+                    && !out.ends_with(['(', '[', '{', '<', ':', '\'', '.', '&', ' '])
+                {
+                    out.push(' ');
+                }
                 write_literal(out, kind, stream.text_at(i), suffix_len);
                 prev_joint = false;
                 i += 1;
@@ -4615,9 +4654,9 @@ mod tests {
     fn comptime_patch_previous_version_is_distinct() {
         assert_ne!(
             COMPTIME_PATCH_VERSION,
-            b"blaze-comptime-patch-v7",
+            b"blaze-comptime-patch-v8",
         );
-        assert_eq!(COMPTIME_PATCH_VERSION, b"blaze-comptime-patch-v8");
+        assert_eq!(COMPTIME_PATCH_VERSION, b"blaze-comptime-patch-v9");
     }
 
     #[test]
@@ -5413,5 +5452,80 @@ fn main() {{
         let errors: Vec<&str> = outline.errors().iter().map(|error| outline.message(error)).collect();
         assert!(errors.is_empty(), "the patch's expansions do not parse: {errors:?}\n--- SOURCE ---\n{program}");
         assert!(program.contains("fn compute_answer"), "paste's expansion is in the program:\n{program}");
+    }
+
+    #[test]
+    fn paste_and_render_tokens_preserve_alone_punct_boundaries() {
+        let alloc = heap().alloc();
+
+        // `paste!` must not fuse `Spacing::Alone` `&` + `&` into short-circuit `&&`, and must
+        // preserve `Spacing::Joint` `&&` and raw identifiers (`r#type`).
+        let pasted = expand_code(
+            "paste",
+            ProcKind::FnLike,
+            "paste",
+            "fn [<run _ it>](r#type: bool) -> bool { false & &probe() && r#type }",
+        )
+        .expect("paste expands bitwise-and-ref and raw ident");
+        assert!(
+            pasted.contains("& &probe()"),
+            "Spacing::Alone `&` followed by `&` must not fuse into short-circuit `&&`: {pasted}"
+        );
+        let relexed = lex(&pasted, Edition::E2021, alloc).expect("pasted output re-lexes");
+        let has_alone_amp_pair = relexed.tokens().windows(2).any(|w| {
+            matches!(
+                (w[0].kind, w[1].kind),
+                (
+                    TokenKind::Punct { char: '&', spacing: Spacing::Alone },
+                    TokenKind::Punct { char: '&', .. }
+                )
+            )
+        });
+        assert!(has_alone_amp_pair, "re-lexed paste output must keep first `&` as Alone: {pasted}");
+        let has_joint_and = relexed.tokens().windows(2).any(|w| {
+            matches!(
+                (w[0].kind, w[1].kind),
+                (
+                    TokenKind::Punct { char: '&', spacing: Spacing::Joint },
+                    TokenKind::Punct { char: '&', .. }
+                )
+            )
+        });
+        assert!(has_joint_and, "re-lexed paste output must preserve Joint `&&`: {pasted}");
+        let has_raw_type = relexed.tokens().iter().enumerate().any(|(i, tok)| {
+            matches!(tok.kind, TokenKind::Ident { raw: Raw::Yes, .. }) && relexed.text_at(i) == "type"
+        });
+        assert!(has_raw_type, "re-lexed paste output must preserve raw ident `r#type`: {pasted}");
+
+        // `render_tokens` must preserve `Spacing::Alone` boundaries across all gluable punct
+        // pairs (including Blaze's `|>` and `?:`) and keep `# "s"` separate from Rust 2024
+        // guarded string prefix `#"s"`.
+        let stream = lex(
+            "false & &probe(); x < < y; a : : b; p | > q; r ? : s; #[attr] # \"s\"",
+            Edition::E2024,
+            alloc,
+        )
+        .expect("lexes test tokens");
+        let rendered = render_tokens(&stream, 0, stream.tokens().len());
+        assert!(rendered.contains("& &probe()"), "render_tokens must not fuse `& &`: {rendered}");
+        assert!(rendered.contains("#[attr]"), "render_tokens must keep `#[attr]` intact: {rendered}");
+        assert!(rendered.contains("# \"s\""), "render_tokens must not fuse `# \"s\"`: {rendered}");
+        let roundtrip = lex(&rendered, Edition::E2024, alloc).expect("rendered tokens re-lex cleanly");
+        let has_alone_pair = |first: char, second: char| {
+            roundtrip.tokens().windows(2).any(|w| {
+                matches!(
+                    (w[0].kind, w[1].kind),
+                    (
+                        TokenKind::Punct { char: a, spacing: Spacing::Alone },
+                        TokenKind::Punct { char: b, .. }
+                    ) if a == first && b == second
+                )
+            })
+        };
+        assert!(has_alone_pair('&', '&'), "roundtrip must preserve Alone `& &`: {rendered}");
+        assert!(has_alone_pair('<', '<'), "roundtrip must preserve Alone `< <`: {rendered}");
+        assert!(has_alone_pair(':', ':'), "roundtrip must preserve Alone `: :`: {rendered}");
+        assert!(has_alone_pair('|', '>'), "roundtrip must preserve Alone `| >`: {rendered}");
+        assert!(has_alone_pair('?', ':'), "roundtrip must preserve Alone `? :`: {rendered}");
     }
 }

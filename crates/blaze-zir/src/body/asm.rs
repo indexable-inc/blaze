@@ -768,7 +768,7 @@ impl Machine<'_, '_, '_, '_> {
 
     /// The name of a string token's contents (an explicit register, an ABI).
     fn string_name(&mut self, tok: Range) -> Option<NameIdx> {
-        let (cs, ce) = crate::body::fmt::string_contents(tok.of(self.text()))?;
+        let (cs, ce, _) = crate::body::lit::str_contents(tok.of(self.text()))?;
         Some(self.name(Range::new(tok.start + idx(cs), tok.start + idx(ce))))
     }
 
@@ -958,14 +958,14 @@ impl Machine<'_, '_, '_, '_> {
                 return Err(Refusal::Rule(AsmRule::TemplateNotString, tr));
             };
             let tok = lexed.text(last);
-            let Some((cs, ce)) = crate::body::fmt::string_contents(tok) else {
+            let Some((cs, ce, is_raw)) = crate::body::lit::str_contents(tok) else {
                 return Err(Refusal::Rule(AsmRule::TemplateNotString, tr));
             };
             let at = tr.start + idx(lexed.text_start(last) + cs);
             if k > 0 {
                 pieces.push((AsmPiece::Line.encode(), Range::new(at, at)));
             }
-            let cooked = !tok.starts_with('r');
+            let cooked = !is_raw;
             let raw = has(AsmForm::RAW);
             template_pieces(&tok[cs..ce], at, cooked, raw, &named, npos, &mut next, &mut used, &mut pieces)?;
         }

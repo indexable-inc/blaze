@@ -151,8 +151,8 @@ pub enum CfgAnswer {
     Need,
 }
 
-/// The build's cfg set. `name` is the atom's name, `value` its string's contents (quotes
-/// off, as written: an escape stays an escape).
+/// The build's cfg set. `name` is the atom's name, `value` its decoded string value
+/// (unescaped via `parser::unescape`, with `\r\n` normalized to `\n`).
 pub trait Cfg {
     fn atom(&mut self, name: &str, value: Option<&str>) -> CfgAnswer;
 
