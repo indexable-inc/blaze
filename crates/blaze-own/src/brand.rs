@@ -24,7 +24,7 @@ use crate::{
 ///
 /// Used with [`UnmanagedVecIdx<'id, T, I>`](crate::UnmanagedVecIdx) and
 /// [`UnmanagedStringIdx<'id, I>`](crate::UnmanagedStringIdx) to tie growth and [`DropWith`]
-/// teardown to a brand. The brand alone cannot establish allocator identity or liveness.
+/// teardown to a brand. Use [`BrandedAlloc::scope`] to bind a fresh brand to a live allocator.
 /// Marked `#[blaze::capability]` so `#![blaze::sans_io]` ADTs cannot store it as a field and
 /// must accept `&BrandedAlloc<'id, A>` as a method argument instead.
 #[blaze::capability]
@@ -34,9 +34,56 @@ pub struct BrandedAlloc<'id, A> {
     brand: Brand<'id>,
 }
 
+impl<A> BrandedAlloc<'_, A> {
+    /// Lends a single allocator under a fresh invariant brand for the duration of `f`.
+    ///
+    /// The scope owns `alloc` throughout the call, keeping any borrows in `A` live. The
+    /// callback must work for every `'id`, so neither its result `R` nor an outer binding
+    /// can carry a container with that brand. Consume unmanaged containers inside `f`.
+    ///
+    /// Each call binds its brand to one allocator. Even nested calls get distinct brands,
+    /// so growth and teardown stay with the original allocator without a runtime check.
+    /// This guarantee requires using only scoped construction. Until [`BrandedAlloc::new`]
+    /// is removed or made unsafe, it can still pair the same brand with a different allocator.
+    ///
+    /// A vector cannot escape the scope.
+    ///
+    /// ```compile_fail
+    /// use blaze_own::{BrandedAlloc, Inline, UnmanagedVecIdx};
+    /// let storage = Inline::<256>::new();
+    /// let escaped = BrandedAlloc::scope(&storage, |alloc| {
+    ///     UnmanagedVecIdx::<u8, u32>::from_slice_in(alloc, &[1])
+    /// });
+    /// ```
+    ///
+    /// An inner allocator cannot free an outer vector.
+    ///
+    /// ```compile_fail
+    /// use blaze_own::{BrandedAlloc, Inline, UnmanagedVecIdx};
+    /// let first = Inline::<256>::new();
+    /// let second = Inline::<256>::new();
+    /// BrandedAlloc::scope(&first, |outer| {
+    ///     let v = UnmanagedVecIdx::<u8, u32>::from_slice_in(outer, &[1]);
+    ///     BrandedAlloc::scope(&second, |inner| v.free(inner));
+    /// });
+    /// ```
+    #[inline]
+    pub fn scope<#[blaze::linear] R>(
+        alloc: A,
+        #[blaze::consumes] f: impl for<'id> FnOnce(&BrandedAlloc<'id, A>) -> R,
+    ) -> R {
+        with_brand(move |brand| f(&BrandedAlloc { alloc, brand }))
+    }
+}
+
 impl<'id, A> BrandedAlloc<'id, A> {
-    /// Pairs `alloc` with `brand`. Use a fresh brand per allocator and keep the allocator
-    /// alive until all containers using its storage have been torn down.
+    /// Legacy pairing for callers migrating to [`BrandedAlloc::scope`].
+    ///
+    /// Container safety relies on every use of `'id` naming the same allocator and on its
+    /// storage remaining live through the last access and teardown. Reusing a copied brand
+    /// with another allocator can send a block to the wrong allocator for growth or release.
+    /// Dropping a borrowed arena early can leave dangling slices. This constructor enforces
+    /// neither invariant. Never use [`Brand::PHANTOM`] or rebind a scope's brand here.
     #[inline]
     pub const fn new(alloc: A, brand: Brand<'id>) -> Self {
         Self { alloc, brand }

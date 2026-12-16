@@ -70,11 +70,61 @@
 use blaze_own::Vec;
 use core::alloc::Allocator;
 
-use blaze_flow::flow::{BorrowKind, Flow, FlowBuilder, Local, Operand, Origin, Place, StmtKind};
+use blaze_flow::flow::{Block, BorrowKind, Flow, FlowBuilder, Local, Operand, Origin, Place, StmtKind};
 use blaze_typeck::{BodyView, CaptureKind, Checked, ClosureKind, Expr, ExprId, ItemKey, Mutbl, PNode, PTy, PatId, PortableTys, Range};
 
 use crate::lower::identity::{Identity, Role};
 use crate::lower::{At, AwaitUnrelated, BodyOut, External, Facts, Form, Lower, LowerFacts, Refusal, Region, Task, TyD, range_of};
+
+/// A run of declarations having no intervening temporary or variable scope.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Run {
+    Variables(usize),
+    Extensions(usize),
+    Temporaries(usize),
+}
+
+struct CancelRun<A: Allocator> {
+    run: Run,
+    outer: Block,
+    /// Increasing exclusive ends. Each block drops just the suffix after
+    /// the preceding checkpoint and jumps to it (or to outer).
+    checkpoints: Vec<(usize, Block), A>,
+}
+
+struct Delta {
+    run: Run,
+    range: core::ops::Range<usize>,
+    entry: Block,
+    tail: Block,
+}
+
+pub(super) struct Cancellation<A: Allocator> {
+    end: Option<Block>,
+    runs: Vec<CancelRun<A>, A>,
+    pending: Vec<Delta, A>,
+    vars_prefix: usize,
+    tails_depth: usize,
+}
+
+impl<A: Allocator + Copy> Cancellation<A> {
+    pub(super) fn new_in(alloc: A) -> Self {
+        Self {
+            end: None,
+            runs: Vec::new_in(alloc),
+            pending: Vec::new_in(alloc),
+            vars_prefix: 0,
+            tails_depth: 0,
+        }
+    }
+
+    /// A closing child splices its tail into vars. Neither that tail slot
+    /// nor the displaced variable suffix can identify a saved prefix again.
+    pub(super) fn close_scope(&mut self, mark: usize, depth: usize) {
+        self.vars_prefix = self.vars_prefix.min(mark);
+        self.tails_depth = self.tails_depth.min(depth);
+    }
+}
 
 /// An async block's body lowered as its own flow.
 pub struct LoweredAsync<A: Allocator + Copy> {
@@ -567,6 +617,118 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         self.upvar_places.get(&p).copied()
     }
 
+    fn cancel_local(&self, run: Run, i: usize) -> Local {
+        match run {
+            Run::Variables(_) => self.vars[i],
+            Run::Extensions(d) => self.var_tails[d][i],
+            Run::Temporaries(_) => self.temps.local(i),
+        }
+    }
+
+    /// Visit nonempty runs outside in. A different continuation invalidates
+    /// the entire run, even when its own locals stayed put. Within a run
+    /// keep only whole blocks below the first changed or removed entry.
+    fn cancel_run(&mut self, slot: &mut usize, run: Run, end: usize, outer: Block) -> Block {
+        let (start, unchanged) = match run {
+            Run::Variables(start) => (start, self.cancel.vars_prefix),
+            Run::Extensions(d) => (0, if d < self.cancel.tails_depth { end } else { 0 }),
+            Run::Temporaries(start) => (start, self.temps.cancel_prefix),
+        };
+        if start >= end {
+            return outer;
+        }
+        if *slot == self.cancel.runs.len() {
+            self.cancel.runs.push(CancelRun { run, outer, checkpoints: Vec::new_in(self.alloc) });
+        }
+        let saved = &mut self.cancel.runs[*slot];
+        *slot += 1;
+        if saved.run != run || saved.outer != outer {
+            saved.checkpoints.clear();
+            saved.run = run;
+            saved.outer = outer;
+        }
+        let valid = unchanged.min(end);
+        while saved.checkpoints.last().is_some_and(|&(n, _)| n > valid) {
+            saved.checkpoints.pop();
+        }
+        let (from, tail) = saved.checkpoints.last().copied().unwrap_or((start, outer));
+        if from == end {
+            return tail;
+        }
+        let entry = self.b.block();
+        saved.checkpoints.push((end, entry));
+        self.cancel.pending.push(Delta { run, range: from..end, entry, tail });
+        entry
+    }
+
+    /// A suspension owns its entry and any cleanup expressions, which can
+    /// themselves suspend. After the last defer, share the exact drop suffix.
+    /// Leave Drop and StorageDead as ordinary flow statements: initialization
+    /// and liveness still flow over the incoming edges from each suspension.
+    pub(super) fn cancel_drops(&mut self, cancel: Block, e: ExprId) -> Result<(), Refusal> {
+        self.b.start(cancel);
+        let depth = self.scope_marks.len();
+        if self.scope_temps.len() != depth || self.var_tails.len() != depth {
+            return self.refuse(Form::Malformed, e);
+        }
+        let (scopes, temps) = match self.defer_scopes.first().copied() {
+            Some((n, _)) => {
+                let d = n as usize;
+                if d == 0 || d > depth {
+                    return self.refuse(Form::Malformed, e);
+                }
+                let t = self.scope_temp_mark(d - 1).min(self.temps.len());
+                self.unwind_defers(n, t, e, super::UnwindEnd::Cancel)?;
+                (d, t)
+            }
+            None => (depth, self.temps.len()),
+        };
+        let span = self.span(e);
+        let end = self.cancel.end.unwrap_or_else(|| self.b.block());
+        let mut slot = 0;
+        let mut next = end;
+        let mut start = 0;
+        for d in 0..scopes {
+            let tm = self.scope_temp_mark(d).min(temps);
+            next = self.cancel_run(&mut slot, Run::Temporaries(start), tm, next);
+            start = tm;
+            let vm = self.scope_marks[d] as usize;
+            let vend = self.scope_marks.get(d + 1).map_or(self.vars.len(), |&m| m as usize);
+            if vm > vend || vend > self.vars.len() {
+                return self.refuse(Form::Malformed, e);
+            }
+            next = self.cancel_run(&mut slot, Run::Variables(vm), vend, next);
+            if d + 1 < depth {
+                next = self.cancel_run(&mut slot, Run::Extensions(d + 1), self.var_tails[d + 1].len(), next);
+            }
+        }
+        next = self.cancel_run(&mut slot, Run::Temporaries(start), temps, next);
+        self.cancel.runs.truncate(slot);
+        self.cancel.vars_prefix = self.vars.len();
+        self.cancel.tails_depth = depth;
+        self.temps.cancel_prefix = temps;
+        self.b.goto(next, span);
+        // Emit the delta inside out so any refusal still names the first
+        // failing drop in execution order. Shared statements keep the span
+        // of their first suspension; each incoming goto has its own span.
+        while let Some(Delta { run, range, entry, tail }) = self.cancel.pending.pop() {
+            self.b.start(entry);
+            for i in range.rev() {
+                let local = self.cancel_local(run, i);
+                self.drop_local(local, e)?;
+            }
+            self.b.goto(tail, span);
+        }
+        if self.cancel.end.is_none() {
+            self.b.start(end);
+            let ret = self.place_of(Local(0));
+            self.b.assign(ret, Operand::Const, span);
+            self.b.ret(span);
+            self.cancel.end = Some(end);
+        }
+        Ok(())
+    }
+
     /// `.await` at `e`, its operand's value on the stack (the module doc's lowering).
     pub(crate) fn await_done(&mut self, e: ExprId) -> Result<(), Refusal> {
         let v = self.pop(e)?;
@@ -654,17 +816,12 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         self.b.suspend(head, cancel);
         self.points.push(e);
         // Dropped while parked here: what a `return` here drops, `fut` first.
-        self.b.start(cancel);
-        self.exit_drops(0, 0, e)?;
-        let ret = self.place_of(Local(0));
-        self.b.assign(ret, Operand::Const, span);
-        self.b.ret(span);
+        self.cancel_drops(cancel, e)?;
         // Step 6: Ready; the future is done with, `r` is the await's value.
         self.b.start(ready);
-        if self.temps.locals.last() != Some(&fut) {
+        if self.temps.pop() != Some(fut) {
             return self.refuse(Form::Malformed, e);
         }
-        self.temps.locals.pop();
         self.drop_local(fut, e)?;
         if out.wrap.is_none() && matches!(self.node(out.ty, e)?, PNode::Never) {
             self.b.stmt(StmtKind::StorageDead(r), span);

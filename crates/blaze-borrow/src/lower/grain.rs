@@ -1000,7 +1000,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         let tys = self.facts.region_tys().unwrap_or(self.tys);
         let mut matched: Option<(PTy, Vec<Option<Region>, A>)> = None;
         let Ok(arity) = u32::try_from(arg_tys.len()) else { return None };
-        for &row in self.param_implied.projection_rows(owner_clauses, tys, (trait_, name, arity)) {
+        let group = self.param_implied.projection_group(owner_clauses, tys, (trait_, name, arity))?;
+        for row in group.matching(tys, arg_tys, mine) {
             let cv = owner_clauses.get(row)?;
             let Ok(PNode::ExProj { trait_: ct, name: cn, .. }) = heads.node(cv.col.ty()) else {
                 continue;
@@ -1012,9 +1013,6 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 continue;
             };
             if c_args.len() != arg_tys.len() || cv.col.own().len() != own_len {
-                continue;
-            }
-            if !arg_tys.iter().zip(c_args.iter()).all(|(&dk, &ck)| crate::lower::param_outlives::erased_pty_eq(tys, dk, tys, ck)) {
                 continue;
             }
             let Ok(c_args_u32) = u32::try_from(c_args.len()) else {

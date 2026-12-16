@@ -30,7 +30,7 @@ use core::{
 };
 
 use crate::{
-    brand::{Brand, BrandedAlloc, BrandedBump, DropWith},
+    brand::{Brand, BrandedAlloc, BrandedBump, DropWith, LinearGuard},
     error::{AllocFailure, fail_in},
     raw::{growth_capacity, is_zst},
     spec::CloneSlice,
@@ -796,10 +796,11 @@ impl_vec_ref_iter!(LenIdx, FrameVecIdx<'_, T, I>);
 /// Branded, linear, heap-backed unmanaged vector (`16` bytes for `I = u32`, `12` bytes for `I = u16`,
 /// `24` bytes for `I = usize`).
 ///
-/// Stores **no allocator** and has **no `Drop` impl**: it must be explicitly consumed via
-/// [`UnmanagedVecIdx::free`] or [`DropWith::drop_with`] with the matching `&BrandedAlloc<'id, A>`.
-/// Under blaze's linear-type checker (`docs/plan/design/drop-with.md`), teardown is inserted
-/// automatically whenever a single live `&BrandedAlloc<'id, A>` binding is in scope.
+/// Stores **no allocator** and has **no `Drop` impl**. Use [`BrandedAlloc::scope`] and the
+/// supplied allocator for all growth and explicit teardown via [`Self::free`],
+/// [`Self::free_elements_with`] or [`DropWith::drop_with`]. Even reads require the original
+/// allocator to remain live. A caller using [`BrandedAlloc::new`] must maintain that lifetime
+/// and the single allocator binding manually.
 #[blaze::linear]
 pub struct UnmanagedVecIdx<'id, T, I: LenIdx> {
     raw: RawParts<T, I>,
@@ -968,8 +969,8 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
         additional: usize,
         exact: bool,
     ) -> Result<(), AllocFailure> {
-        // SAFETY: `ptr` is a live block allocated by `alloc.alloc()` (guaranteed by `'id`
-        // invariance and `RawParts` invariant).
+        // SAFETY: RawParts records the block's layout. The single live allocator binding
+        // for 'id (maintained manually with BrandedAlloc::new) supplies its owner.
         unsafe { self.raw.try_grow_in(alloc.alloc(), additional, exact) }
     }
 
@@ -1073,8 +1074,8 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
     /// `alloc` (even if an element's destructor unwinds).
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        // SAFETY: `self.raw`'s block, if any, was allocated by `alloc.alloc()` (guaranteed by
-        // `'id` invariance and `RawParts` invariant), and `self` is consumed so it is freed once.
+        // SAFETY: the same allocator binding as in try_grow_cold must still be live.
+        // Consuming self transfers sole ownership of the block to free_in.
         unsafe { self.raw.free_in(alloc.alloc()) };
     }
 
@@ -1086,48 +1087,14 @@ impl<'id, T, I: LenIdx> UnmanagedVecIdx<'id, T, I> {
     /// still torn down via `drop_with` and the outer backing block is still deallocated in
     /// `alloc`.
     #[blaze::consumes]
-    pub fn free_elements_with<'a, A: Allocator>(mut self, alloc: &'a BrandedAlloc<'id, A>)
+    pub fn free_elements_with<'a, A: Allocator>(self, alloc: &'a BrandedAlloc<'id, A>)
     where
         T: DropWith<&'a BrandedAlloc<'id, A>>,
     {
-        let ptr = self.raw.ptr_non_null();
-        let len = self.raw.len();
-        let layout = self.raw.current_layout();
-        self.raw.len = I::ZERO;
-        self.raw.cap = if is_zst::<T>() { I::MAX } else { I::ZERO };
-        self.raw.ptr = I::Ptr::<T>::DANGLING;
-
-        // Outer guard: always deallocate the backing block after element teardown finishes or
-        // unwinds.
-        let _dealloc = DropGuard::new(layout, |layout| {
-            if let Some(layout) = layout {
-                // SAFETY: `ptr` was allocated by `alloc.alloc()` with `layout` (guaranteed by
-                // `'id` invariance and `RawParts` invariant), and `self` is consumed so this block
-                // is freed at most once.
-                unsafe { alloc.alloc().deallocate(ptr.cast(), layout) };
-            }
-        });
-
-        // Inner guard: tracks the remaining unconsumed prefix `0..*rem`. If one element's
-        // `drop_with` unwinds, the guard tears down all earlier elements before `_dealloc` runs.
-        let mut rem = DropGuard::new(len, |mut remaining| {
-            while remaining > 0 {
-                remaining -= 1;
-                // SAFETY: slots `0..remaining` have not been consumed yet; decrementing first
-                // guarantees each element is read out and dropped at most once.
-                let elem = unsafe { ptr.as_ptr().add(remaining).read() };
-                elem.drop_with(alloc);
-            }
-        });
-
-        while *rem > 0 {
-            *rem -= 1;
-            // SAFETY: `*rem` was decremented from an initialized index `< len`, so slot `*rem`
-            // holds an owned `T` and will never be read again (here or in the unwind guard).
-            let elem = unsafe { ptr.as_ptr().add(*rem).read() };
-            elem.drop_with(alloc);
-        }
-        DropGuard::dismiss(rem);
+        // clear_elements_with takes the entire prefix before calling user code. Its guard
+        // finishes that prefix before this outer guard frees the empty vector on unwind.
+        let mut guard = LinearGuard::new(self, |v| v.free(alloc));
+        guard.clear_elements_with(alloc, |elem, _cx| elem.drop_with(alloc));
     }
 }
 
@@ -1502,3 +1469,67 @@ const _: () = {
     assert!(size_of::<UnmanagedVecIdx<'_, u64, usize>>() == 24);
     assert!(size_of::<Option<UnmanagedVecIdx<'_, u64, usize>>>() == 24);
 };
+
+#[cfg(test)]
+mod tests {
+    use core::cell::Cell;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use super::{BrandedAlloc, DropWith, UnmanagedVecIdx};
+    use crate::testing::{Counting, TestHeap};
+
+    #[test]
+    fn nested_allocator_scopes_copy_values_between_allocators() {
+        let first = Counting::new(TestHeap);
+        let second = Counting::new(TestHeap);
+        let result = BrandedAlloc::scope(&first, |outer| {
+            let source = UnmanagedVecIdx::<u32, u16>::from_slice_in(outer, &[10, 20]);
+            let result = BrandedAlloc::scope(&second, |inner| {
+                let mut copy = UnmanagedVecIdx::<u32, u16>::from_slice_in(inner, source.as_slice());
+                copy.push(inner, 30);
+                let sum = copy.as_slice().iter().copied().sum::<u32>();
+                copy.drop_with(inner);
+                sum
+            });
+            second.assert_empty();
+            assert_eq!(source.as_slice(), &[10, 20]);
+            source.free(outer);
+            result
+        });
+        assert_eq!(result, 60);
+        first.assert_empty();
+    }
+
+    #[test]
+    fn scoped_free_finishes_reverse_teardown_after_panic() {
+        struct Item<'a> {
+            digit: u32,
+            order: &'a Cell<u32>,
+        }
+
+        impl<'a, 'id, A> DropWith<&'a BrandedAlloc<'id, A>> for Item<'_> {
+            #[blaze::consumes]
+            fn drop_with(self, _alloc: &'a BrandedAlloc<'id, A>) {
+                self.order.set(self.order.get() * 10 + self.digit);
+                if self.digit == 2 {
+                    panic!("mid-teardown panic");
+                }
+            }
+        }
+
+        let counting = Counting::new(TestHeap);
+        let order = Cell::new(0);
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            BrandedAlloc::scope(&counting, |alloc| {
+                let mut items = UnmanagedVecIdx::<_, u32>::new();
+                for digit in 1..=3 {
+                    items.push(alloc, Item { digit, order: &order });
+                }
+                items.free_elements_with(alloc);
+            });
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(order.get(), 321);
+        counting.assert_empty();
+    }
+}

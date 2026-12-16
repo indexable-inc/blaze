@@ -256,6 +256,93 @@ fn interior_of(k: &Case, plant: InteriorPlant) -> vec::Vec<PTy> {
     }
 }
 
+#[test]
+fn uninitialized_super_let_ends_before_the_next_statement() {
+    use blaze_flow::flow::StmtKind;
+    use crate::lower::identity::Identity;
+
+    let k = case(|b| {
+        let x = b.bind("x");
+        let ty = b.ty(PNode::Uint(UintTy::U8));
+        let decl = b.let_uninit(x, Some(ty));
+        assert_eq!(decl, blaze_typeck::StmtId(0));
+        let inner = b.block(&[decl], None);
+        let stmt = b.semi(inner);
+        let ready = b.path(&["ready"]);
+        let call = b.call(ready, &[]);
+        let wait = b.await_(call);
+        let next = b.semi(wait);
+        b.block(&[stmt, next], None)
+    });
+    let mut view = k.b.view(k.it.owner, k.block);
+    view.super_lets = &[blaze_typeck::StmtId(0)];
+    let with = WithRegions { base: &k.facts, regions: &k.regions };
+    let l = lower_async_checked(&view, &k.c, k.block, &with, alloc()).expect("super let");
+    let end = l.flow.stmts.iter().position(|row| {
+        matches!(row.kind, StmtKind::StorageDead(local) if matches!(l.identity[local.index()], Identity::Binding(_)))
+    }).expect("binding storage ends");
+    let suspend = l.flow.stmts.iter().position(|row| matches!(row.kind, StmtKind::Suspend { .. })).expect("await");
+    assert!(end < suspend);
+}
+
+#[test]
+fn cancellation_shares_one_block_per_binding_delta() {
+    use blaze_flow::flow::StmtKind;
+    use crate::lower::identity::Identity;
+
+    let k = case(|b| {
+        let mut stmts = vec::Vec::new();
+        for pair in [["a", "b"], ["c", "d"]] {
+            for name in pair {
+                let value = b.int(Some(IntSuffix::Uint(UintTy::U8)));
+                let pat = b.bind(name);
+                stmts.push(b.let_(pat, None, value));
+            }
+            let ready = b.path(&["ready"]);
+            let call = b.call(ready, &[]);
+            let wait = b.await_(call);
+            stmts.push(b.semi(wait));
+        }
+        b.block(&stmts, None)
+    });
+    let l = lowered(&k);
+    let mut bindings = vec::Vec::new();
+    let mut paths = vec::Vec::new();
+    for row in l.flow.stmts.iter() {
+        if let StmtKind::StorageLive(local) = row.kind {
+            if matches!(l.identity[local.index()], Identity::Binding(_)) {
+                bindings.push(local);
+            }
+        }
+        if let StmtKind::Suspend { cancel, .. } = row.kind {
+            let mut path = vec::Vec::new();
+            let mut block = cancel;
+            let mut remaining = l.flow.blocks.len();
+            loop {
+                remaining = remaining.checked_sub(1).expect("acyclic cancellation path");
+                let ops = l.flow.blocks[block.index()];
+                for stmt in &l.flow.stmts[ops.start as usize..ops.end as usize] {
+                    if let StmtKind::StorageDead(local) = stmt.kind {
+                        if matches!(l.identity[local.index()], Identity::Binding(_)) {
+                            path.push((block, local));
+                        }
+                    }
+                }
+                let Some(next) = l.flow.nth_block_succ(block, 0) else { break };
+                block = next;
+            }
+            paths.push(path);
+        }
+    }
+    assert_eq!(bindings.len(), 4);
+    assert_eq!(paths.len(), 2);
+    let first = paths[0][0].0;
+    let second = paths[1][0].0;
+    assert_ne!(first, second);
+    assert_eq!(paths[0], vec![(first, bindings[1]), (first, bindings[0])]);
+    assert_eq!(paths[1], vec![(second, bindings[3]), (second, bindings[2]), (first, bindings[1]), (first, bindings[0])]);
+}
+
 /// `let x = 1u8; let r = &x; ready().await; read(r)`.
 fn borrow_across(b: &mut Bb) -> ExprId {
     let e0 = b.int(Some(IntSuffix::Uint(UintTy::U8)));

@@ -45,8 +45,10 @@ use blaze_typeck::region_facts::{ClauseView, Outlives, RegionFacts, UnreadWhy};
 use blaze_typeck::regions::{NotKnown, Region, Unknown, region_arity};
 use blaze_typeck::{ExprId, ItemKey, List, Name, PNode, PTy, PTys};
 use core::alloc::Allocator;
+use core::hash::{Hash, Hasher};
 
 use crate::lower::{CallBounds, Facts, Form, Lower, MOST_POSITIONS, OutlivesType, Plant, Refusal, SigLife, TyD};
+use crate::relate::StructuralHash;
 
 pub use blaze_typeck::borrow_air::ParamOrigin;
 
@@ -73,7 +75,108 @@ pub(super) struct ParamBounds<A: Allocator> {
     by_param: BTreeMap<u32, Vec<Origin, A>, A>,
     seen: BTreeSet<(u32, Origin), A>,
     declared: Option<BTreeMap<u32, Vec<Region, A>, A>>,
-    projections: core::cell::OnceCell<BTreeMap<(ItemKey, Name, u32), Vec<usize, A>, A>>,
+    projections: core::cell::OnceCell<BTreeMap<(ItemKey, Name, u32), ProjectionGroup<A>, A>>,
+}
+
+/// Rigid inputs use the complete region key. A clause that binds an input
+/// lifetime must still be unified against the actual slots in grain.rs.
+pub(super) struct ProjectionGroup<A: Allocator> {
+    // Each erased argument class is identified by its first clause row.
+    shapes: BTreeMap<u64, Vec<(List, usize), A>, A>,
+    rows: BTreeMap<(usize, Option<u64>), Vec<usize, A>, A>,
+    // Before comparing argument types, implied bounds validate each plain
+    // column and, at the first valid one, the body's slot range. Keep that
+    // refusal order even for columns the structural index rules out.
+    plain_before_error: bool,
+    error: Option<Form>,
+}
+
+fn region_key(regions: impl Iterator<Item = Option<Region>>) -> u64 {
+    let mut h = StructuralHash::new();
+    for r in regions {
+        r.hash(&mut h);
+    }
+    h.finish()
+}
+
+impl<A: Allocator + Copy> ProjectionGroup<A> {
+    fn class(&self, hash: u64, heads: PTys<'_>, tys: PTys<'_>, args: &[PTy]) -> Option<usize> {
+        for &(list, first) in self.shapes.get(&hash)?.iter() {
+            // Only readable lists enter the index.
+            let Ok(other) = heads.list(list) else { return None };
+            if other.len() == args.len() && args.iter().zip(other).all(|(&a, &b)| erased_pty_eq(tys, a, heads, b)) {
+                return Some(first);
+            }
+        }
+        None
+    }
+
+    fn add(&mut self, tys: PTys<'_>, args: List, cv: ClauseView<'_>, row: usize, alloc: A) {
+        let inputs = cv.col.child(args.len)
+            .and_then(|rhs| cv.col.as_slice().len().checked_sub(rhs.len()))
+            .and_then(|n| cv.col.as_slice().get(..n));
+        let types = tys.list(args);
+        if cv.binders == 0 && self.error.is_none() {
+            if types.is_err() {
+                self.error = Some(Form::SigColumnType);
+            } else if cv.col.children().checked_sub(1) != Some(args.len) || inputs.is_none() {
+                self.error = Some(Form::SigUnaligned);
+            } else {
+                self.plain_before_error = true;
+            }
+        }
+        let (Ok(types), Some(inputs)) = (types, inputs) else { return };
+        let Some(hash) = erased_args_key(tys, types) else { return };
+        let shape = match self.class(hash, tys, tys, types) {
+            Some(first) => first,
+            None => {
+                self.shapes.entry(hash).or_insert_with(|| Vec::new_in(alloc)).push((args, row));
+                row
+            }
+        };
+        let regions = if inputs.iter().any(|r| matches!(r, Region::Late { binder: 0, var } if *var < cv.binders)) {
+            None
+        } else {
+            Some(region_key(inputs.iter().copied().map(Some)))
+        };
+        self.rows.entry((shape, regions)).or_insert_with(|| Vec::new_in(alloc)).push(row);
+    }
+
+    fn bucket(&self, shape: usize, regions: Option<u64>) -> &[usize] {
+        self.rows.get(&(shape, regions)).map_or(&[], |rows| rows.as_slice())
+    }
+
+    pub(super) fn matching(&self, tys: PTys<'_>, args: &[PTy], mine: &[Option<Region>]) -> ProjectionRows<'_> {
+        let class = erased_args_key(tys, args).and_then(|hash| self.class(hash, tys, tys, args));
+        let Some(shape) = class else { return ProjectionRows { exact: &[], bound: &[] } };
+        ProjectionRows {
+            exact: self.bucket(shape, Some(region_key(mine.iter().copied()))),
+            bound: self.bucket(shape, None),
+        }
+    }
+}
+
+/// Merge the two disjoint buckets in the original declaration order.
+pub(super) struct ProjectionRows<'a> {
+    exact: &'a [usize],
+    bound: &'a [usize],
+}
+
+impl Iterator for ProjectionRows<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        let rows = match (self.exact.first(), self.bound.first()) {
+            (Some(a), Some(b)) if b < a => &mut self.bound,
+            (Some(_), Some(_) | None) => &mut self.exact,
+            (None, Some(_)) => &mut self.bound,
+            (None, None) => return None,
+        };
+        let current = *rows;
+        let (&row, rest) = current.split_first()?;
+        *rows = rest;
+        Some(row)
+    }
 }
 
 impl<A: Allocator + Copy> ParamBounds<A> {
@@ -88,21 +191,24 @@ impl<A: Allocator + Copy> ParamBounds<A> {
 
     /// Index this owner's clauses once. The structural and region checks at
     /// each use still distinguish different instances of the same projection.
-    pub(super) fn projection_rows(&self, views: &[ClauseView<'_>], tys: PTys<'_>, key: (ItemKey, Name, u32)) -> &[usize] {
+    pub(super) fn projection_group(&self, views: &[ClauseView<'_>], tys: PTys<'_>, key: (ItemKey, Name, u32)) -> Option<&ProjectionGroup<A>> {
         let rows = self.projections.get_or_init(|| {
             let alloc = *self.by_param.allocator();
             let mut index = BTreeMap::new_in(alloc);
             for (i, cv) in views.iter().enumerate() {
                 if let Ok(PNode::ExProj { trait_, name, args, .. }) = tys.node(cv.col.ty()) {
-                    index.entry((trait_, name, args.len)).or_insert_with(|| Vec::new_in(alloc)).push(i);
+                    let group = index.entry((trait_, name, args.len)).or_insert_with(|| ProjectionGroup {
+                        shapes: BTreeMap::new_in(alloc),
+                        rows: BTreeMap::new_in(alloc),
+                        plain_before_error: false,
+                        error: None,
+                    });
+                    group.add(tys, args, *cv, i, alloc);
                 }
             }
             index
         });
-        match rows.get(&key) {
-            Some(xs) => xs.as_slice(),
-            None => &[],
-        }
+        rows.get(&key)
     }
 
     fn record(&mut self, param: u32, outer: Origin, precomputed: bool) {
@@ -758,7 +864,35 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 PNode::Alias { trait_, name, args } => {
                     let Some(views) = owner_views else { continue };
                     let Ok(a_args) = cur_tys.list(args) else { return self.refuse(Form::Malformed, e) };
-                    for &row in self.param_implied.projection_rows(views, head_tys, (trait_, name, args.len)) {
+                    let Some(group) = self.param_implied.projection_group(views, head_tys, (trait_, name, args.len)) else { continue };
+                    if !group.plain_before_error {
+                        if let Some(form) = group.error {
+                            return self.refuse(form, e);
+                        }
+                        continue;
+                    }
+                    let (regions, origins) = match slots {
+                        // The positions grain collapses the whole alias to one
+                        // origin, so only an empty input key can be proved.
+                        ArgumentSlots::Body(_) if !<R::Grain as crate::lower::grain::Grain>::SLOTS => (region_key(core::iter::empty()), None),
+                        ArgumentSlots::Body(at) => {
+                            let Some(end) = at.checked_add(self.npos(t, e)?) else { return self.refuse(Form::Bound, e) };
+                            let Some(actual) = self.origs.get(at as usize..end as usize) else { return self.refuse(Form::SigUnaligned, e) };
+                            // universal() appends freshly allocated origins in increasing order.
+                            let hash = region_key(actual.iter().map(|o| match self.uni.binary_search_by_key(o, |pair| pair.1) {
+                                Ok(i) => Some(self.uni[i].0),
+                                Err(_) => None,
+                            }));
+                            (hash, Some(actual))
+                        }
+                        ArgumentSlots::Clause(rs) => (region_key(rs.iter().copied().map(Some)), None),
+                    };
+                    if let Some(form) = group.error {
+                        return self.refuse(form, e);
+                    }
+                    let Some(hash) = erased_args_key(cur_tys, a_args) else { continue };
+                    let Some(shape) = group.class(hash, head_tys, cur_tys, a_args) else { continue };
+                    for &row in group.bucket(shape, Some(regions)) {
                         let Some(cv) = views.get(row) else { return self.refuse(Form::SigUnaligned, e) };
                         if cv.binders != 0 {
                             continue;
@@ -767,10 +901,6 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                             continue;
                         };
                         if et != trait_ || en != name {
-                            continue;
-                        }
-                        let Ok(e_args) = head_tys.list(eargs) else { return self.refuse(Form::SigColumnType, e) };
-                        if a_args.len() != e_args.len() {
                             continue;
                         }
                         // The projection key is its own trait/GAT lifetimes plus
@@ -782,20 +912,14 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                         let Some(rhs) = cv.col.child(eargs.len) else { return self.refuse(Form::SigUnaligned, e) };
                         let Some(end) = cv.col.as_slice().len().checked_sub(rhs.len()) else { return self.refuse(Form::SigUnaligned, e) };
                         let key = &cv.col.as_slice()[..end];
-                        let same_regions = match slots {
-                            // The old positions grain collapses the whole alias
-                            // to one origin, so only an empty key can be proved.
-                            ArgumentSlots::Body(_) if !<R::Grain as crate::lower::grain::Grain>::SLOTS => key.is_empty(),
-                            ArgumentSlots::Body(at) => {
-                                let Some(end) = at.checked_add(self.npos(t, e)?) else { return self.refuse(Form::Bound, e) };
-                                let Some(actual) = self.origs.get(at as usize..end as usize) else { return self.refuse(Form::SigUnaligned, e) };
+                        let same_regions = match (slots, origins) {
+                            (ArgumentSlots::Body(_), None) => key.is_empty(),
+                            (ArgumentSlots::Body(_), Some(actual)) => {
                                 actual.len() == key.len() && actual.iter().zip(key).all(|(o, r)| self.uni_index.get(r) == Some(o))
                             }
-                            ArgumentSlots::Clause(rs) => rs == key,
+                            (ArgumentSlots::Clause(rs), None | Some(_)) => rs == key,
                         };
-                        if same_regions && !key.iter().any(|r| matches!(r, Region::Late { .. }))
-                            && a_args.iter().zip(e_args.iter()).all(|(&a, &b)| erased_pty_eq(cur_tys, a, head_tys, b))
-                        {
+                        if same_regions && !key.iter().any(|r| matches!(r, Region::Late { .. })) {
                             if followed.insert((term, rhs)) {
                                 stack.push((term, ArgumentSlots::Clause(rhs)));
                             }
@@ -1061,13 +1185,22 @@ pub(crate) fn extract_adt_param_outlives<F: Facts, A: Allocator + Copy>(
     }
 }
 
-/// Structural region-erased equality between `a` (in `tys_a`) and `b` (in `tys_b`), bounded by
-/// an explicit fixed stack so malformed cycles never recurse or grow unboundedly.
-pub(super) fn erased_pty_eq(tys_a: PTys<'_>, a: PTy, tys_b: PTys<'_>, b: PTy) -> bool {
-    const MAX_EQ_DEPTH: u32 = 16;
-    const MAX_EQ_STACK: usize = 64;
-    // Compare node payloads with the call rule, but visit const children across
-    // tables too. Push ExProj's term before its arguments as in the bounded walk.
+const MAX_EQ_STACK: usize = 64;
+
+/// Hashing and comparison read the same bounded stream of node payloads.
+/// node_shape clears table-local handles but keeps list lengths and const bits.
+struct ErasedNodes {
+    stack: [(PTy, u32); MAX_EQ_STACK],
+    len: usize,
+    remaining: u32,
+}
+
+impl ErasedNodes {
+    fn new(root: PTy) -> Self {
+        Self { stack: [(root, 0); MAX_EQ_STACK], len: 1, remaining: MOST_POSITIONS }
+    }
+
+    // Push ExProj's term before its arguments to preserve the stack limit.
     fn children(node: PNode) -> (Option<PTy>, Option<PTy>, Option<List>) {
         match node {
             PNode::Ref(_, t) | PNode::Ptr(_, t) | PNode::OutRef(t) | PNode::Slice(t)
@@ -1083,52 +1216,61 @@ pub(super) fn erased_pty_eq(tys_a: PTys<'_>, a: PTy, tys_b: PTys<'_>, b: PTy) ->
             | PNode::ExAuto(_) | PNode::Infer | PNode::Error => (None, None, None),
         }
     }
-    let mut stack = [(a, b, 0u32); MAX_EQ_STACK];
-    let mut len = 1usize;
-    let mut remaining = MOST_POSITIONS;
-    while len > 0 {
-        if remaining == 0 {
-            return false;
-        }
-        remaining -= 1;
-        len -= 1;
-        let Some(&(ca, cb, depth)) = stack.get(len) else {
-            return false;
-        };
+
+    /// Called only with pending nodes. None means the comparison cannot succeed.
+    fn step(&mut self, tys: PTys<'_>) -> Option<PNode> {
+        const MAX_EQ_DEPTH: u32 = 16;
+        self.remaining = self.remaining.checked_sub(1)?;
+        self.len = self.len.checked_sub(1)?;
+        let &(ty, depth) = self.stack.get(self.len)?;
         if depth > MAX_EQ_DEPTH {
-            return false;
+            return None;
         }
-        let (Ok(na), Ok(nb)) = (tys_a.node(ca), tys_b.node(cb)) else {
-            return false;
-        };
-        if let (PNode::ConstValue { bits: x, .. }, PNode::ConstValue { bits: y, .. }) = (na, nb) {
-            if x != y {
-                return false;
-            }
-        } else if matches!(na, PNode::Infer | PNode::Error) || !crate::head_eq(na, nb) {
-            return false;
+        let Ok(node) = tys.node(ty) else { return None };
+        if matches!(node, PNode::Infer | PNode::Error) {
+            return None;
         }
-        let (a1, a2, la) = children(na);
-        let (b1, b2, lb) = children(nb);
-        for (x, y) in [(a1, b1), (a2, b2)] {
-            if let (Some(x), Some(y)) = (x, y) {
-                let Some(slot) = stack.get_mut(len) else { return false };
-                *slot = (x, y, depth + 1);
-                len += 1;
+        let (a, b, list) = Self::children(node);
+        for child in [a, b].into_iter().flatten() {
+            *self.stack.get_mut(self.len)? = (child, depth + 1);
+            self.len += 1;
+        }
+        if let Some(list) = list {
+            let Ok(xs) = tys.list(list) else { return None };
+            if xs.len() > MAX_EQ_STACK - self.len {
+                return None;
+            }
+            for &x in xs {
+                self.stack[self.len] = (x, depth + 1);
+                self.len += 1;
             }
         }
-        if let (Some(la), Some(lb)) = (la, lb) {
-            let (Ok(xs), Ok(ys)) = (tys_a.list(la), tys_b.list(lb)) else { return false };
-            if xs.len() != ys.len() || xs.len() > MAX_EQ_STACK - len {
-                return false;
-            }
-            for (&x, &y) in xs.iter().zip(ys.iter()) {
-                stack[len] = (x, y, depth + 1);
-                len += 1;
-            }
+        Some(blaze_typeck::node_shape(node))
+    }
+}
+
+fn erased_args_key(tys: PTys<'_>, args: &[PTy]) -> Option<u64> {
+    let mut h = StructuralHash::new();
+    for &arg in args {
+        let mut nodes = ErasedNodes::new(arg);
+        while nodes.len != 0 {
+            nodes.step(tys)?.hash(&mut h);
         }
     }
-    true
+    Some(h.finish())
+}
+
+/// Exact cross-table comparison, including const children, even on a hash collision.
+pub(super) fn erased_pty_eq(tys_a: PTys<'_>, a: PTy, tys_b: PTys<'_>, b: PTy) -> bool {
+    let mut left = ErasedNodes::new(a);
+    let mut right = ErasedNodes::new(b);
+    while left.len != 0 {
+        let (Some(x), Some(y)) = (left.step(tys_a), right.step(tys_b)) else { return false };
+        if x != y {
+            return false;
+        }
+    }
+    right.len == 0
 }
 
 const MAX_TRAIT_LTS: usize = 16;

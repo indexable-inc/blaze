@@ -132,7 +132,7 @@ impl<A: Allocator + Copy> Params<A> {
 pub(crate) struct CallOneScratch<'b, A: Allocator> {
     // The owning Lower has one immutable Checked record. Retain this
     // trait index across calls, preserving row order within a trait.
-    by_trait: OnceCell<Vec<usize, A>>,
+    by_trait: OnceCell<RowIndex<A>>,
     bodies: Vec<(PTy, SlotCount), A>,
     body_seen: BTreeSet<PTy, A>,
     col: Vec<Origin, A>,
@@ -511,7 +511,8 @@ struct CallSel<'s, F: Facts, A: Allocator> {
     /// (e.g. `Expr::Await`, where `blaze-typeck::rules::await_impl` selects `IntoFuture` without
     /// duplicating its operand call's `projected` rows at the `.await` expression).
     body_rows: &'s [Projected],
-    by_trait: &'s OnceCell<Vec<usize, A>>,
+    local: OnceCell<RowIndex<A>>,
+    by_trait: &'s OnceCell<RowIndex<A>>,
     alloc: A,
     facts: &'s F,
     /// The checked record's table: a row's arguments and impl arguments are its types, and the
@@ -587,23 +588,191 @@ fn same_selected(a: blaze_typeck::Selected, b: blaze_typeck::Selected) -> bool {
     a == b || matches!((a, b), (blaze_typeck::Selected::Impl { imp: i1, .. }, blaze_typeck::Selected::Impl { imp: i2, .. }) if i1 == i2)
 }
 
-impl<F: Facts, A: Allocator + Copy> CallSel<'_, F, A> {
+/// A named projection can use another associated item's impl at a matching
+/// prefix. Index every prefix incrementally, including the empty prefix.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RowKey {
+    All,
+    Unread,
+    Loose(u32),
+    Exact(u32, u64),
+}
+
+type RowEntry = (ItemKey, RowKey, usize);
+type RowIndex<A> = Vec<RowEntry, A>;
+
+/// Merge by original ordinal. In particular an unread or loose row may
+/// precede the first exact row and participate in ambiguity diagnostics.
+struct Candidates<'a> {
+    rows: &'a [Projected],
+    direct: core::ops::Range<usize>,
+    buckets: [&'a [RowEntry]; 3],
+    deferred: &'a [RowEntry],
+}
+
+impl<'a> Iterator for Candidates<'a> {
+    type Item = (usize, &'a Projected);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(i) = self.direct.next() {
+            return Some((i, &self.rows[i]));
+        }
+        let i = self.buckets.iter().filter_map(|b| b.first().map(|row| row.2)).min()?;
+        for bucket in self.buckets.iter_mut() {
+            if bucket.first().is_some_and(|row| row.2 == i) {
+                *bucket = &bucket[1..];
+            }
+        }
+        Some((i, &self.rows[i]))
+    }
+}
+
+/// Within an exact bucket, different associated names and GAT suffixes
+/// often share the same interned argument prefix. Keep the last checked
+/// slice per comparison mode for this ask only. A hash alone is never proof.
+#[derive(Default)]
+struct LastMatch<'a> {
+    full: Option<(&'a [PTy], Keyed)>,
+    prefix: Option<(&'a [PTy], bool)>,
+}
+
+impl<'a> LastMatch<'a> {
+    fn compare(&mut self, list: &'a [PTy], args: &dyn AskArgs) -> Keyed {
+        if let Some((prev, answer)) = self.full {
+            if prev == list {
+                return answer;
+            }
+        }
+        // Exact buckets can run before earlier deferred rows. Neither may
+        // turn a mismatch in the other into Unknown by exhausting its fuel.
+        args.begin_row();
+        let mut answer = Keyed::Same;
+        for (k, &ty) in (0u32..).zip(list) {
+            match args.compare(k, ty) {
+                Keyed::Differ => {
+                    answer = Keyed::Differ;
+                    break;
+                }
+                Keyed::Unknown => answer = Keyed::Unknown,
+                Keyed::Same => {}
+            }
+        }
+        self.full = Some((list, answer));
+        answer
+    }
+
+    fn same(&mut self, list: &'a [PTy], args: &dyn AskArgs) -> bool {
+        if let Some((prev, answer)) = self.prefix {
+            if prev == list {
+                return answer;
+            }
+        }
+        args.begin_row();
+        let answer = (0u32..).zip(list).all(|(k, &ty)| args.compare(k, ty) == Keyed::Same);
+        self.prefix = Some((list, answer));
+        answer
+    }
+}
+
+impl<'s, F: Facts, A: Allocator + Copy> CallSel<'s, F, A> {
+    fn row_index(&self, rows: &[Projected], body: bool) -> RowIndex<A> {
+        let mut index = Vec::new_in(self.alloc);
+        let arity = FactsArity { facts: self.facts };
+        let types = Columns::new(self.tys, &arity, &arity);
+        let mut seen = BTreeMap::new_in(self.alloc);
+        for (i, row) in rows.iter().enumerate() {
+            if body && matches!(row.selected, blaze_typeck::Selected::Unanswered) {
+                continue;
+            }
+            let tr = row.trait_;
+            let Ok(list) = self.tys.list(row.args) else {
+                index.push((tr, RowKey::All, i));
+                index.push((tr, RowKey::Unread, i));
+                continue;
+            };
+            // One checked table interns types. Identical slices
+            // compare together. Retain the first answer and first conflict,
+            // separately for impl-only and unrestricted queries.
+            let imp = matches!(row.selected, blaze_typeck::Selected::Impl { .. });
+            let group = (tr, row.name, imp, list);
+            if let Some((first, conflict)) = seen.get_mut(&group) {
+                if *conflict || same_selected(*first, row.selected) {
+                    continue;
+                }
+                *conflict = true;
+            } else {
+                seen.insert(group, (row.selected, false));
+            }
+            index.push((tr, RowKey::All, i));
+            let mut key = crate::relate::SelectionKey::new();
+            index.push((tr, RowKey::Exact(0, key.prefix().0), i));
+            for (n, &ty) in (1u32..).zip(list) {
+                if key.push_row(ty, &types).is_none() {
+                    index.push((tr, RowKey::Unread, i));
+                    break;
+                }
+                let (hash, open) = key.prefix();
+                index.push((tr, RowKey::Exact(n, hash), i));
+                if open && !body {
+                    index.push((tr, RowKey::Loose(n), i));
+                }
+            }
+        }
+        index.sort_unstable();
+        index
+    }
+
+    fn candidates(&self, tr: ItemKey, args: &dyn AskArgs, prefix: Option<u32>, body: bool) -> Candidates<'_> {
+        let (rows, cache) = if body { (self.body_rows, self.by_trait) } else { (self.rows, &self.local) };
+        let mut result = Candidates { rows, direct: 0..0, buckets: [&[]; 3], deferred: &[] };
+        // A small call-local scan is bounded and needs no arena storage.
+        if !body && rows.len() <= 4 {
+            result.direct = 0..rows.len();
+            return result;
+        }
+        let index = cache.get_or_init(|| self.row_index(rows, body));
+        let get = |key| {
+            let lo = index.partition_point(|&(t, k, _)| (t, k) < (tr, key));
+            let hi = index.partition_point(|&(t, k, _)| (t, k) <= (tr, key));
+            &index[lo..hi]
+        };
+        if get(RowKey::All).is_empty() {
+            return result;
+        }
+        // Short RPITIT rows use match_row at the ask's full arity.
+        let count = args.count();
+        let n = prefix.or(count);
+        let keyed = n.filter(|&n| count.is_some_and(|c| c >= n)).and_then(|n| args.prefix_key(n).map(|key| (n, key)));
+        if let Some((n, (hash, open))) = keyed {
+            result.buckets[0] = get(RowKey::Exact(n, hash));
+            result.buckets[1] = get(RowKey::Unread);
+            if prefix.is_some() {
+                // RPITIT reports loose conflicts even alongside an exact answer.
+                result.buckets[2] = if open { get(RowKey::All) } else { get(RowKey::Loose(n)) };
+            } else if !body {
+                // Ordinary asks only consult loose answers after an exact miss.
+                result.deferred = if open { get(RowKey::All) } else { get(RowKey::Loose(n)) };
+            }
+        } else {
+            result.buckets[0] = get(RowKey::All);
+        }
+        result
+    }
+
     /// How row `r`'s arguments compare against the ask's: `Differ` if any differs, `Same` if
     /// every argument matches structurally, `Unknown` otherwise.
-    fn match_row(&self, r: &Projected, args: &dyn AskArgs) -> Keyed {
+    fn match_row(&self, r: &Projected, args: &dyn AskArgs, last: &mut LastMatch<'s>) -> Keyed {
         let (Ok(list), Some(n)) = (self.tys.list(r.args), args.count()) else { return Keyed::Unknown };
         if u32::try_from(list.len()).ok() != Some(n) {
             return Keyed::Differ;
         }
-        let mut exact = true;
-        for (k, &t) in (0..n).zip(list.iter()) {
-            match args.compare(k, t) {
-                Keyed::Differ => return Keyed::Differ,
-                Keyed::Unknown => exact = false,
-                Keyed::Same => {}
-            }
-        }
-        if exact { Keyed::Same } else { Keyed::Unknown }
+        last.compare(list, args)
+    }
+
+    fn match_prefix_exact(&self, r: &Projected, args: &dyn AskArgs, last: &mut LastMatch<'s>) -> bool {
+        let (Ok(list), Some(n)) = (self.tys.list(r.args), args.count()) else { return false };
+        let Ok(n) = usize::try_from(n) else { return false };
+        n != 0 && list.get(..n).is_some_and(|prefix| last.same(prefix, args))
     }
 
     /// The head of row `r`'s `Self` argument (its first).
@@ -755,31 +924,15 @@ impl<F: Facts, A: Allocator + Copy> Selected for CallSel<'_, F, A> {
         };
         let mut exact: Option<&Projected> = None;
         let mut loose: Option<&Projected> = None;
-        for r in self.rows.iter().filter(answers) {
+        let mut last = LastMatch::default();
+        let prefix = usize::try_from(info.trait_types);
+        for (_, r) in self.candidates(info.trait_, args, Some(info.trait_types), false).filter(|(_, r)| answers(r)) {
             let keyed = match self.tys.list(r.args) {
-                Ok(list) if usize::try_from(info.trait_types).is_ok_and(|tt| list.len() >= tt) => {
-                    let mut all_exact = true;
-                    let mut differ = false;
-                    for (k, &t) in (0..info.trait_types).zip(list.iter()) {
-                        match args.compare(k, t) {
-                            Keyed::Differ => {
-                                differ = true;
-                                break;
-                            }
-                            Keyed::Unknown => all_exact = false,
-                            Keyed::Same => {}
-                        }
-                    }
-                    if differ {
-                        Keyed::Differ
-                    } else if all_exact {
-                        Keyed::Same
-                    } else {
-                        Keyed::Unknown
-                    }
-                }
-                Ok(_) | Err(_) if r.name.is_some() => self.match_row(r, args),
-                Ok(_) => Keyed::Differ,
+                Ok(list) => match prefix {
+                    Ok(n) if n <= list.len() => last.compare(&list[..n], args),
+                    Ok(_) | Err(_) if r.name.is_some() => self.match_row(r, args, &mut last),
+                    Ok(_) | Err(_) => Keyed::Differ,
+                },
                 Err(_) => Keyed::Unknown,
             };
             match keyed {
@@ -861,21 +1014,18 @@ impl<F: Facts, A: Allocator + Copy> Selected for CallSel<'_, F, A> {
                 && r.name != ask.name
                 && matches!(r.selected, blaze_typeck::Selected::Impl { .. })
         };
-        let match_prefix_exact = |r: &Projected| -> bool {
-            let (Ok(list), Some(n)) = (self.tys.list(r.args), args.count()) else { return false };
-            let Some(n_usize) = usize::try_from(n).ok() else { return false };
-            if n_usize == 0 || list.len() < n_usize {
-                return false;
-            }
-            (0..n).zip(list.iter()).all(|(k, &t)| args.compare(k, t) == Keyed::Same)
-        };
+        let mut last = LastMatch::default();
         let mut exact: Option<&Projected> = None;
         let mut exact_conflict = false;
         let mut loose: Option<&Projected> = None;
         let mut loose_conflict = false;
-        for r in self.rows.iter() {
+        let candidates = self.candidates(ask.trait_, args, None, false);
+        let checked = candidates.buckets;
+        let deferred = candidates.deferred;
+        let mut first_loose = usize::MAX;
+        for (i, r) in candidates {
             if answers(&r) {
-                match self.match_row(r, args) {
+                match self.match_row(r, args, &mut last) {
                     Keyed::Differ => continue,
                     Keyed::Same => match exact {
                         None => exact = Some(r),
@@ -883,16 +1033,38 @@ impl<F: Facts, A: Allocator + Copy> Selected for CallSel<'_, F, A> {
                         Some(_) => exact_conflict = true,
                     },
                     Keyed::Unknown => match loose {
-                        None => loose = Some(r),
+                        None => {
+                            loose = Some(r);
+                            first_loose = i;
+                        }
                         Some(f) if same_selected(f.selected, r.selected) => {}
                         Some(_) => loose_conflict = true,
                     },
                 }
-            } else if other_assoc_impl(r) && match_prefix_exact(r) {
+            } else if other_assoc_impl(r) && self.match_prefix_exact(r, args, &mut last) {
                 match exact {
                     None => exact = Some(r),
                     Some(f) if same_selected(f.selected, r.selected) => {}
                     Some(_) => exact_conflict = true,
+                }
+            }
+        }
+        if exact.is_none() {
+            for &(_, _, i) in deferred {
+                let r = &self.rows[i];
+                if !answers(&r) || checked.iter().any(|bucket| bucket.binary_search_by_key(&i, |row| row.2).is_ok()) {
+                    continue;
+                }
+                // Hash mismatch forbids Same, but an alias or hole can still
+                // compare Unknown. The earliest such row controls precedence.
+                if self.match_row(r, args, &mut last) == Keyed::Unknown {
+                    if loose.is_some_and(|f| !same_selected(f.selected, r.selected)) {
+                        loose_conflict = true;
+                    }
+                    if i < first_loose {
+                        loose = Some(r);
+                        first_loose = i;
+                    }
                 }
             }
         }
@@ -912,24 +1084,9 @@ impl<F: Facts, A: Allocator + Copy> Selected for CallSel<'_, F, A> {
             // operand in the same call) shadow an exact body match or the owner's own impl.
             let mut body_exact: Option<&Projected> = None;
             let mut body_conflict = false;
-            let by_trait = self.by_trait.get_or_init(|| {
-                let mut index = Vec::with_capacity_in(self.body_rows.len(), self.alloc);
-                for (i, r) in self.body_rows.iter().enumerate() {
-                    if !matches!(r.selected, blaze_typeck::Selected::Unanswered) {
-                        index.push(i);
-                    }
-                }
-                index.sort_unstable_by_key(|&i| (self.body_rows[i].trait_, i));
-                index
-            });
-            let lo = by_trait.partition_point(|&i| self.body_rows[i].trait_ < ask.trait_);
-            for &i in &by_trait[lo..] {
-                let r = &self.body_rows[i];
-                if r.trait_ != ask.trait_ {
-                    break;
-                }
-                let matched = (answers(&r) && self.match_row(r, args) == Keyed::Same)
-                    || (other_assoc_impl(r) && match_prefix_exact(r));
+            for (_, r) in self.candidates(ask.trait_, args, None, true) {
+                let matched = (answers(&r) && self.match_row(r, args, &mut last) == Keyed::Same)
+                    || (other_assoc_impl(r) && self.match_prefix_exact(r, args, &mut last));
                 if matched {
                     match body_exact {
                         None => body_exact = Some(r),
@@ -1340,6 +1497,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             let sel = CallSel {
                 rows: self.ck.call_selections(e),
                 body_rows: &self.ck.selected,
+                local: OnceCell::new(),
                 by_trait: &sc.by_trait,
                 alloc: self.alloc,
                 facts,
@@ -1832,6 +1990,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         let sel = CallSel {
             rows: self.ck.call_selections(e),
             body_rows: &self.ck.selected,
+            local: OnceCell::new(),
             by_trait: &sc.by_trait,
             alloc: self.alloc,
             facts,
@@ -2557,6 +2716,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             let sel = CallSel {
                 rows: self.ck.call_selections(e),
                 body_rows: &self.ck.selected,
+                local: OnceCell::new(),
                 by_trait: &sc.by_trait,
                 alloc: self.alloc,
                 facts,
@@ -2814,6 +2974,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             let sel = CallSel {
                 rows: self.ck.call_selections(e),
                 body_rows: &self.ck.selected,
+                local: OnceCell::new(),
                 by_trait: &sc.by_trait,
                 alloc: self.alloc,
                 facts,
@@ -2965,6 +3126,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             let sel = CallSel {
                 rows: self.ck.call_selections(e),
                 body_rows: &self.ck.selected,
+                local: OnceCell::new(),
                 by_trait: &sc.by_trait,
                 alloc: self.alloc,
                 facts,
@@ -3485,6 +3647,30 @@ mod wave26c_select_keyed_tests {
         fn callee(&self, _: ItemKey) -> Option<blaze_typeck::borrow_air::CalleeFacts> { None }
     }
 
+    #[test]
+    fn structural_fuel_is_shared_within_each_row_only() {
+        struct OneStep(core::cell::Cell<bool>);
+        impl AskArgs for OneStep {
+            fn count(&self) -> Option<u32> { Some(2) }
+            fn begin_row(&self) { self.0.set(true); }
+            fn compare(&self, _: u32, ty: PTy) -> Keyed {
+                if !self.0.replace(false) {
+                    Keyed::Unknown
+                } else if ty == PTy(0) {
+                    Keyed::Same
+                } else {
+                    Keyed::Differ
+                }
+            }
+        }
+
+        let args = OneStep(core::cell::Cell::new(true));
+        let mut last = LastMatch::default();
+        assert_eq!(last.compare(&[PTy(0), PTy(1)], &args), Keyed::Unknown);
+        assert_eq!(last.compare(&[PTy(1), PTy(0)], &args), Keyed::Differ);
+        assert!(last.same(&[PTy(0)], &args));
+    }
+
     struct ExactArgs<'a>(&'a [PTy]);
     impl AskArgs for ExactArgs<'_> {
         fn count(&self) -> Option<u32> { Some(self.0.len() as u32) }
@@ -3544,6 +3730,7 @@ mod wave26c_select_keyed_tests {
         let sel = CallSel {
             rows: &[rpitit_row],
             body_rows: &[],
+            local: OnceCell::new(),
             by_trait: &OnceCell::new(),
             alloc: a,
             facts: &facts,
@@ -3576,7 +3763,7 @@ mod wave26c_select_keyed_tests {
 
         // NEGATIVE 3: `Selected::Generic` on another assoc item MUST NOT be reused.
         let generic_row = Projected { selected: TcSelected::Generic, ..rpitit_row };
-        let sel_gen = CallSel { rows: &[generic_row], ..sel };
+        let sel_gen = CallSel { rows: &[generic_row], local: OnceCell::new(), ..sel };
         let got_gen = sel_gen.select_keyed(ask_rej, &ExactArgs(&[bytes_ty, state_ty, marker_ty]));
         assert!(
             matches!(got_gen, Selection::Not(NotSelected::Unanswered)),

@@ -1093,31 +1093,131 @@ struct Target {
     temps: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnwindEnd {
+    /// Stop before running the retained scope's defers.
+    ScopeBoundary,
+    /// Run the retained scope's defers, leaving its variables for the shared chain.
+    Cancel,
+}
+
+/// Binding inserted before a still-live temporary suffix. Both coordinates
+/// are monotone: only the innermost mark can receive a new binding.
+struct TempInsertion {
+    depth: usize,
+    physical: usize,
+    logical: usize,
+    local: Local,
+}
+
+#[derive(Clone, Copy)]
+struct ScopeTemps {
+    mark: usize,
+    depth: usize,
+    growth: usize,
+}
+
 /// Live temporaries in drop order, with a reverse index for operand settlement.
 /// Each local has one stack entry. A pop or truncation needs no index writes
 /// because lookup verifies the local still occupies its recorded position.
 struct TempStack<A: Allocator> {
+    /// Leading entries unchanged since the last cancellation chain was built.
+    cancel_prefix: usize,
     locals: Vec<Local, A>,
+    insertions: Vec<TempInsertion, A>,
     positions: Vec<usize, A>,
 }
 
 impl<A: Allocator + Copy> TempStack<A> {
     fn new_in(alloc: A) -> Self {
-        Self { locals: Vec::new_in(alloc), positions: Vec::new_in(alloc) }
+        Self {
+            cancel_prefix: 0,
+            locals: Vec::new_in(alloc),
+            insertions: Vec::new_in(alloc),
+            positions: Vec::new_in(alloc),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.locals.len() + self.insertions.len()
+    }
+
+    fn local(&self, i: usize) -> Local {
+        if self.insertions.last().is_none_or(|x| x.logical < i) {
+            return self.locals[i - self.insertions.len()];
+        }
+        let n = self.insertions.partition_point(|x| x.logical < i);
+        match self.insertions.get(n) {
+            Some(x) if x.logical == i => x.local,
+            Some(_) | None => self.locals[i - n],
+        }
     }
 
     fn index_of(&self, local: u32) -> Option<usize> {
         let &at = self.positions.get(local as usize)?;
-        (self.locals.get(at) == Some(&Local(local))).then_some(at)
+        if self.locals.get(at) == Some(&Local(local)) {
+            if self.insertions.last().is_none_or(|x| x.physical <= at) {
+                return Some(at + self.insertions.len());
+            }
+            return Some(at + self.insertions.partition_point(|x| x.physical <= at));
+        }
+        self.insertions.get(at).filter(|x| x.local == Local(local)).map(|x| x.logical)
     }
 
     fn push(&mut self, l: Local) {
+        self.cancel_prefix = self.cancel_prefix.min(self.len());
+        self.record(l, self.locals.len());
+        self.locals.push(l);
+    }
+
+    fn record(&mut self, l: Local, at: usize) {
         let i = l.0 as usize;
         if i >= self.positions.len() {
             self.positions.resize(i + 1, usize::MAX);
         }
-        self.positions[i] = self.locals.len();
-        self.locals.push(l);
+        self.positions[i] = at;
+    }
+
+    fn insert_before_temps(&mut self, depth: usize, mark: usize, bindings: &[Local]) {
+        if mark == self.len() {
+            self.extend_from_slice(bindings);
+            return;
+        }
+        self.cancel_prefix = self.cancel_prefix.min(mark);
+        let physical = mark - self.insertions.len();
+        for &local in bindings {
+            let at = self.insertions.len();
+            self.record(local, at);
+            self.insertions.push(TempInsertion { depth, physical, logical: physical + at, local });
+        }
+    }
+
+    /// Merge the closing frame once, newest first so unread locals survive.
+    /// A full merge (depth zero) also exposes contiguous slices for saved exits.
+    fn materialize(&mut self, depth: usize) {
+        let mut first = self.insertions.len();
+        while first > 0 && self.insertions[first - 1].depth >= depth {
+            first -= 1;
+        }
+        let Some(start) = self.insertions.get(first).map(|x| x.physical) else { return };
+        let mut end = self.locals.len();
+        self.locals.resize(end + self.insertions.len() - first, Local(0));
+        for i in (first..self.insertions.len()).rev() {
+            let x = &self.insertions[i];
+            let dest = x.logical - first;
+            self.locals.as_mut_slice().copy_within(x.physical..end, dest + 1);
+            self.locals[dest] = x.local;
+            end = x.physical;
+        }
+        self.insertions.truncate(first);
+        self.reindex(start);
+    }
+
+    fn pop(&mut self) -> Option<Local> {
+        if self.insertions.last().is_some_and(|x| x.physical == self.locals.len()) {
+            return self.insertions.pop().map(|x| x.local);
+        }
+        self.locals.pop()
     }
 
     fn extend_from_slice(&mut self, locals: &[Local]) {
@@ -1133,8 +1233,13 @@ impl<A: Allocator + Copy> TempStack<A> {
     }
 
     fn remove_shift(&mut self, at: usize) -> Local {
-        let l = self.locals.remove_shift(at);
-        self.reindex(at);
+        self.cancel_prefix = self.cancel_prefix.min(at);
+        if self.insertions.last().is_some_and(|x| x.logical >= at) {
+            self.materialize(0);
+        }
+        let physical = at - self.insertions.len();
+        let l = self.locals.remove_shift(physical);
+        self.reindex(physical);
         l
     }
 }
@@ -1478,11 +1583,19 @@ struct Lower<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule = one_
     tasks: Vec<Task, A>,
     vars: Vec<Local, A>,
     scope_marks: Vec<u32, A>,
+    /// While scope d is open, extensions of its parent accumulate immediately
+    /// before d's mark in logical declaration order. Only splice them into
+    /// vars once the child's own locals are gone.
+    var_tails: Vec<Vec<Local, A>, A>,
+    var_tail_count: usize,
     /// Per open variable scope, beside `scope_marks`: the count of `temps` and of `temp_marks`
     /// when it opened. The temporaries above the first were made inside the scope (its current
     /// statement's and deeper), so an exit drops them before its variables; those under it are
     /// of a statement around the scope, dropped after (`exit_drops`).
-    scope_temps: Vec<(u32, u32), A>,
+    scope_temps: Vec<ScopeTemps, A>,
+    /// Total insertions around scopes at each temporary depth. Each scope
+    /// snapshots its own depth's counter, so siblings never inherit a shift.
+    temp_growth: Vec<usize, A>,
     /// Registered `defer { body }` cleanup expressions paired with `scope_marks.len()` at
     /// declaration (non-decreasing). Emitted in strict LIFO order whenever control leaves that
     /// scope (normal exit, `return`, `break`, `continue`, `?`, `become`, and suspend cancel).
@@ -1570,6 +1683,7 @@ struct Lower<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule = one_
     field_places: Vec<Option<(Place, TyD, Option<Mutbl>)>, A>,
     /// Per suspension, in statement order, its `Expr::Await`.
     points: Vec<ExprId, A>,
+    cancel: coroutine::Cancellation<A>,
     /// Per local: what it stands for (identity.rs): the one table of identities, emitted in
     /// `LoweredAsync::identity`.
     identity: Vec<Identity, A>,
@@ -1937,7 +2051,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             tasks: Vec::new_in(alloc),
             vars: Vec::new_in(alloc),
             scope_marks: Vec::new_in(alloc),
+            var_tails: Vec::new_in(alloc),
+            var_tail_count: 0,
             scope_temps: Vec::new_in(alloc),
+            temp_growth: Vec::new_in(alloc),
             defer_scopes: Vec::new_in(alloc),
             temps: TempStack::new_in(alloc),
             temp_marks: Vec::new_in(alloc),
@@ -1979,6 +2096,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             captures_index: capture_places::CaptureIndex::new_in(alloc),
             field_places: Vec::new_in(alloc),
             points: Vec::new_in(alloc),
+            cancel: coroutine::Cancellation::new_in(alloc),
             identity: Vec::new_in(alloc),
             lin: None,
             awaiting: Vec::new_in(alloc),
@@ -4176,7 +4294,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     fn eval_defer_body(&mut self, defer_body: ExprId, e: ExprId) -> Result<(), Refusal> {
         let tasks_base = self.tasks.len();
         let vals_base = self.vals.len();
-        let temps_base = self.temps.locals.len();
+        let temps_base = self.temps.len();
         self.tasks.push(Task::CloseScope(defer_body));
         self.tasks.push(Task::CloseTemps(defer_body));
         self.tasks.push(Task::Discard);
@@ -4193,7 +4311,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             let Some(t) = self.tasks.pop() else { break };
             self.step(t)?;
         }
-        if self.vals.len() != vals_base || self.temps.locals.len() != temps_base {
+        if self.vals.len() != vals_base || self.temps.len() != temps_base {
             return self.refuse(Form::Malformed, e);
         }
         Ok(())
@@ -4226,31 +4344,40 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     /// borrowing it, a false "goes out of scope while the borrow is live" (tempo corpus
     /// fuzz.rs:390, :391; precompiles storage_tests/vecs.rs:28, tip403_registry/mod.rs:1147).
     fn exit_drops(&mut self, scopes: u32, temps: u32, e: ExprId) -> Result<(), Refusal> {
-        if self.scope_temps.len() != self.scope_marks.len() || scopes as usize > self.scope_marks.len() {
+        if self.scope_temps.len() != self.scope_marks.len()
+            || self.var_tails.len() != self.scope_marks.len()
+            || scopes as usize > self.scope_marks.len()
+        {
             return self.refuse(Form::Malformed, e);
         }
         let tlo = temps as usize;
         if !self.has_defers_above(scopes) {
-            let (mut tend, mut vend) = (self.temps.locals.len(), self.vars.len());
+            let (mut tend, mut vend) = (self.temps.len(), self.vars.len());
             // Marks are nondecreasing. Without variables to interleave, only
             // the final temporary sweep is needed. Without temporaries one
             // sweep down to the outermost departing variable mark suffices.
             let first = scopes as usize;
             let depth = match self.scope_marks.get(first) {
                 Some(&mark) if mark as usize > vend => return self.refuse(Form::Malformed, e),
-                Some(&mark) if mark as usize == vend => first,
-                Some(_) if tlo >= tend => first + 1,
+                Some(&mark) if mark as usize == vend && self.var_tail_count == 0 => first,
+                Some(_) if tlo >= tend && self.var_tail_count == 0 => first + 1,
                 Some(_) => self.scope_marks.len(),
                 None => first,
             };
             for d in (first..depth).rev() {
-                let (vm, tm) = (self.scope_marks[d] as usize, self.scope_temps[d].0 as usize);
+                let (vm, tm) = (self.scope_marks[d] as usize, self.scope_temp_mark(d));
                 let inside = tm.clamp(tlo, tend.max(tlo));
                 for i in (inside..tend).rev() {
-                    let l = self.temps.locals[i];
+                    let l = self.temps.local(i);
                     self.drop_local(l, e)?;
                 }
                 tend = tend.min(inside);
+                if d + 1 < self.var_tails.len() {
+                    for i in (0..self.var_tails[d + 1].len()).rev() {
+                        let l = self.var_tails[d + 1][i];
+                        self.drop_local(l, e)?;
+                    }
+                }
                 let vlo = vm.min(vend);
                 for i in (vlo..vend).rev() {
                     let l = self.vars[i];
@@ -4263,37 +4390,50 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 vend = vlo;
             }
             for i in (tlo..tend).rev() {
-                let l = self.temps.locals[i];
+                let l = self.temps.local(i);
                 self.drop_local(l, e)?;
             }
             return Ok(());
         }
 
+        self.unwind_defers(scopes, tlo, e, UnwindEnd::ScopeBoundary)
+    }
+
+    fn unwind_defers(&mut self, scopes: u32, tlo: usize, e: ExprId, end: UnwindEnd) -> Result<(), Refusal> {
         // At least one `defer` block is active inside the scopes being exited: unwind scope by
         // scope so each defer sees the exact live outer scopes/locals (and already-popped inner
         // defers), then restore the stacks unconditionally for sibling branches and normal exits.
+        self.temps.materialize(0);
         let scopes_ix = scopes as usize;
         let vars_keep = self
             .scope_marks
             .get(scopes_ix)
             .map_or(self.vars.len(), |&m| (m as usize).min(self.vars.len()));
-        let temps_keep = tlo.min(self.temps.locals.len());
-        let defer_keep = self.defer_scopes.partition_point(|&(dep, _)| dep <= scopes);
+        let temps_keep = tlo.min(self.temps.len());
+        let defer_keep = match end {
+            UnwindEnd::ScopeBoundary => self.defer_scopes.partition_point(|&(dep, _)| dep <= scopes),
+            UnwindEnd::Cancel => 0,
+        };
 
         let saved_scope_marks = Vec::from_slice_in(&self.scope_marks[scopes_ix..], self.alloc);
-        let saved_scope_temps = Vec::from_slice_in(&self.scope_temps[scopes_ix..], self.alloc);
+        let mut saved_scope_temps = Vec::from_slice_in(&self.scope_temps[scopes_ix..], self.alloc);
+        for (i, s) in saved_scope_temps.iter_mut().enumerate() {
+            s.mark = self.scope_temp_mark(scopes_ix + i);
+        }
         let saved_vars = Vec::from_slice_in(&self.vars[vars_keep..], self.alloc);
         let saved_temps = Vec::from_slice_in(&self.temps.locals[temps_keep..], self.alloc);
         let saved_defers = Vec::from_slice_in(&self.defer_scopes[defer_keep..], self.alloc);
+        let mut saved_tails = Vec::new_in(self.alloc);
+        let saved_tail_count = self.var_tail_count;
 
         let res = (|| -> Result<(), Refusal> {
             while self.scope_marks.len() > scopes_ix {
                 let d = self.scope_marks.len() - 1;
                 let vm = (self.scope_marks[d] as usize).min(self.vars.len());
-                let tm = (self.scope_temps[d].0 as usize).min(self.temps.locals.len());
+                let tm = self.scope_temp_mark(d).min(self.temps.len());
                 let inside = tm.max(temps_keep);
-                while self.temps.locals.len() > inside {
-                    if let Some(l) = self.temps.locals.pop() {
+                while self.temps.len() > inside {
+                    if let Some(l) = self.temps.pop() {
                         self.drop_local(l, e)?;
                     }
                 }
@@ -4301,26 +4441,52 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 self.run_defers_closing(depth, e)?;
                 self.scope_marks.pop();
                 self.scope_temps.pop();
+                let Some(tail) = self.var_tails.pop() else { return self.refuse(Form::Malformed, e) };
+                self.cancel.close_scope(vm, d);
+                self.var_tail_count -= tail.len();
+                saved_tails.push(tail);
                 while self.vars.len() > vm {
                     if let Some(l) = self.vars.pop() {
                         self.drop_local(l, e)?;
                     }
                 }
+                if d > scopes_ix || end == UnwindEnd::Cancel {
+                    // As on normal close, the parent now sees its whole tail,
+                    // including during a nested exit inside a defer.
+                    let Some(tail) = saved_tails.last() else { return self.refuse(Form::Malformed, e) };
+                    self.vars.extend_from_slice(tail);
+                }
             }
-            while self.temps.locals.len() > temps_keep {
-                if let Some(l) = self.temps.locals.pop() {
+            while self.temps.len() > temps_keep {
+                if let Some(l) = self.temps.pop() {
                     self.drop_local(l, e)?;
                 }
             }
-            Ok(())
+            match end {
+                UnwindEnd::ScopeBoundary => Ok(()),
+                UnwindEnd::Cancel => self.run_defers_closing(scopes, e),
+            }
         })();
 
         self.scope_marks.truncate(scopes_ix);
         self.scope_marks.extend_from_slice(&saved_scope_marks);
+        self.var_tails.truncate(self.scope_marks.len() - saved_tails.len());
+        self.var_tail_count = saved_tail_count;
+        while let Some(tail) = saved_tails.pop() {
+            self.var_tails.push(tail);
+        }
         self.scope_temps.truncate(scopes_ix);
+        for s in saved_scope_temps.iter_mut() {
+            s.growth = self.growth_at(s.depth);
+        }
         self.scope_temps.extend_from_slice(&saved_scope_temps);
+        // A defer may itself have suspended with the unwound stack.
+        self.cancel.close_scope(vars_keep, scopes_ix);
         self.vars.truncate(vars_keep);
         self.vars.extend_from_slice(&saved_vars);
+        // A refused defer can leave its innermost temporary frame open.
+        // Pending entries all belong to this unwind, never to the saved stack.
+        self.temps.insertions.clear();
         self.temps.locals.truncate(temps_keep);
         self.temps.extend_from_slice(&saved_temps);
         self.defer_scopes.truncate(defer_keep);
@@ -4415,7 +4581,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         self.ret_block = self.b.block();
         self.b.start(entry);
         self.scope_marks.push(0);
-        self.scope_temps.push((self.temps.locals.len() as u32, self.temp_marks.len() as u32));
+        self.var_tails.push(Vec::new_in(self.alloc));
+        self.record_scope_temps();
     }
 
     fn drain_tasks(&mut self, root: ExprId) -> Result<(), Refusal> {
@@ -5886,14 +6053,26 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
 
     /// Emit the drops without consuming the stack, so sibling edges see the same locals.
     fn drop_temps_from(&mut self, mark: usize, e: ExprId) -> Result<(), Refusal> {
-        if mark > self.temps.locals.len() {
+        if mark > self.temps.len() {
             return self.refuse(Form::Malformed, e);
         }
-        for i in (mark..self.temps.locals.len()).rev() {
-            let l = self.temps.locals[i];
+        for i in (mark..self.temps.len()).rev() {
+            let l = self.temps.local(i);
             self.drop_local(l, e)?;
         }
         Ok(())
+    }
+
+    /// After this frame's insertions have been merged, all pending ones
+    /// precede the mark. Thus its own suffix is physically contiguous.
+    fn pop_temp_mark(&mut self, e: ExprId) -> Result<usize, Refusal> {
+        let Some(mark) = self.temp_marks.pop() else { return self.refuse(Form::Malformed, e) };
+        self.temps.materialize(self.temp_marks.len() + 1);
+        let mark = mark as usize;
+        if mark > self.temps.len() || self.temps.insertions.last().is_some_and(|x| x.logical >= mark) {
+            return self.refuse(Form::Malformed, e);
+        }
+        Ok(mark)
     }
 
     fn step(&mut self, t: Task) -> Result<(), Refusal> {
@@ -5902,22 +6081,17 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             Task::Adjust(e, skip) => self.adjust(e, skip),
             Task::Stmt(s) => self.stmt(s),
             Task::OpenTemps => {
-                self.temp_marks.push(self.temps.locals.len() as u32);
+                self.temp_marks.push(self.temps.len() as u32);
                 Ok(())
             }
             Task::CloseTemps(e) => {
-                let Some(mark) = self.temp_marks.pop() else { return self.refuse(Form::Malformed, e) };
-                let mark = mark as usize;
+                let mark = self.pop_temp_mark(e)?;
                 self.drop_temps_from(mark, e)?;
-                self.temps.locals.truncate(mark);
+                self.temps.locals.truncate(mark - self.temps.insertions.len());
                 Ok(())
             }
             Task::HoldTemps(e) => {
-                let Some(mark) = self.temp_marks.pop() else { return self.refuse(Form::Malformed, e) };
-                let mark = mark as usize;
-                if mark > self.temps.locals.len() {
-                    return self.refuse(Form::Malformed, e);
-                }
+                let mark = self.pop_temp_mark(e)? - self.temps.insertions.len();
                 self.held_marks.push(self.cond_temps.len() as u32);
                 self.cond_temps.extend_from_slice(&self.temps.locals[mark..]);
                 self.temps.locals.truncate(mark);
@@ -5985,12 +6159,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             Task::Branch(e, t, f) => self.branch(e, t, f),
             Task::BranchOn(e, t, f) => {
                 let v = self.pop(e)?;
-                let Some(mark) = self.temp_marks.pop() else { return self.refuse(Form::Malformed, e) };
-                let Ok(mark) = usize::try_from(mark) else { return self.refuse(Form::Malformed, e) };
-                if mark > self.temps.locals.len() {
-                    return self.refuse(Form::Malformed, e);
-                }
-                if self.temps.locals.len() == mark {
+                let mark = self.pop_temp_mark(e)?;
+                if self.temps.len() == mark {
                     let p = self.as_place(v, e)?;
                     self.b.switch(p, &[t, f], self.span(e));
                     return Ok(());
@@ -6003,8 +6173,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 self.b.stmt(StmtKind::StorageLive(c), span);
                 let cp = self.place_of(c);
                 self.assign_val(cp, v.ty, v, e)?;
-                while self.temps.locals.len() > mark {
-                    let Some(l) = self.temps.locals.pop() else { break };
+                while self.temps.len() > mark {
+                    let Some(l) = self.temps.pop() else { break };
                     self.drop_local(l, e)?;
                 }
                 let (te, fe) = (self.b.block(), self.b.block());
@@ -6102,7 +6272,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     return self.refuse(Form::Malformed, e);
                 };
                 let mark = temp_mark as usize;
-                if mark > self.temps.locals.len() {
+                if mark > self.temps.len() {
                     return self.refuse(Form::Malformed, e);
                 }
                 for idx in start..self.vals.len() {
@@ -6117,6 +6287,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     self.assign_val(tp, v.ty, v, e)?;
                     self.vals[idx] = Val { at: At::Place(tp), ty: v.ty };
                 }
+                self.temps.materialize(0);
                 let saved = self.temps.locals.split_off(mark);
                 let res = self.exit_drops(0, 0, e);
                 self.temps.extend_from_slice(&saved);
@@ -6270,16 +6441,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     /// CONTROL: `Plant::ArmTempsToStatement` keeps them to the statement's end (the mark is
     /// popped, its temporaries left to the scope below).
     fn close_arm_temps(&mut self, e: ExprId) -> Result<(), Refusal> {
-        let Some(mark) = self.temp_marks.pop() else { return self.refuse(Form::Malformed, e) };
-        let mark = mark as usize;
-        if mark > self.temps.locals.len() {
-            return self.refuse(Form::Malformed, e);
-        }
+        let mark = self.pop_temp_mark(e)?;
         if self.plant == Plant::ArmTempsToStatement {
             return Ok(());
         }
         self.drop_temps_from(mark, e)?;
-        self.temps.locals.truncate(mark);
+        self.temps.locals.truncate(mark - self.temps.insertions.len());
         Ok(())
     }
 
@@ -6287,18 +6454,36 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     /// `temp_marks` hold now is around it (`scope_temps`).
     pub(crate) fn open_scope(&mut self) {
         self.scope_marks.push(self.vars.len() as u32);
-        self.scope_temps.push((self.temps.locals.len() as u32, self.temp_marks.len() as u32));
+        self.var_tails.push(Vec::new_in(self.alloc));
+        self.record_scope_temps();
+    }
+
+    fn growth_at(&self, depth: usize) -> usize {
+        self.temp_growth.get(depth).copied().unwrap_or(0)
+    }
+
+    fn record_scope_temps(&mut self) {
+        let depth = self.temp_marks.len();
+        let growth = self.growth_at(depth);
+        self.scope_temps.push(ScopeTemps { mark: self.temps.len(), depth, growth });
+    }
+
+    fn scope_temp_mark(&self, d: usize) -> usize {
+        let s = self.scope_temps[d];
+        s.mark + (self.growth_at(s.depth) - s.growth)
     }
 
     /// `temps[at]` leaves its place (removed, or moved to the end once its value is whole): a
     /// scope opened after it was made has one fewer temporary around it.
     fn temp_left(&mut self, at: usize) {
         // Scope marks are nondecreasing. Only the innermost suffix moved.
-        for s in self.scope_temps.iter_mut().rev() {
-            if s.0 as usize <= at {
+        for d in (0..self.scope_temps.len()).rev() {
+            let mark = self.scope_temp_mark(d);
+            if mark <= at {
                 break;
             }
-            s.0 -= 1;
+            let depth = self.scope_temps[d].depth;
+            self.scope_temps[d] = ScopeTemps { mark: mark - 1, depth, growth: self.growth_at(depth) };
         }
     }
 
@@ -6317,6 +6502,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             self.drop_local(l, e)?;
         }
         self.vars.truncate(mark);
+        let Some(mut tail) = self.var_tails.pop() else { return self.refuse(Form::Malformed, e) };
+        self.cancel.close_scope(mark, self.var_tails.len());
+        self.var_tail_count -= tail.len();
+        self.vars.append(&mut tail);
         Ok(())
     }
 
@@ -6324,8 +6513,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     /// 1. Consumes the evaluated request operand `v` before suspending (moving linear requests
     ///    into the handler so borrow/move/linear checks see `req` consumed before `Suspend`).
     /// 2. Emits `StmtKind::Suspend { resume, cancel }` and records `e` in `self.points`.
-    /// 3. In `cancel`: runs active `defer` blocks and local/temp drops in strict LIFO order via
-    ///    `exit_drops(0, 0, e)`, initializes `_0 = Const`, and returns.
+    /// 3. In `cancel`: runs active `defer` blocks and local/temp drops in strict LIFO order,
+    ///    initializes `_0 = Const`, and returns.
     /// 4. In `resume`: binds the resumed `<R as Request>::Answer` value in a fresh temporary
     ///    (propagating request lifetimes into the answer when both carry lifetime positions).
     fn do_done(&mut self, e: ExprId) -> Result<(), Refusal> {
@@ -6347,12 +6536,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         self.b.suspend(resume, cancel);
         self.points.push(e);
 
-        // Cancel / unwind path: run active `defer` blocks and drops in strict LIFO order.
-        self.b.start(cancel);
-        self.exit_drops(0, 0, e)?;
-        let ret = self.place_of(Local(0));
-        self.b.assign(ret, Operand::Const, span);
-        self.b.ret(span);
+        self.cancel_drops(cancel, e)?;
 
         // Resume path: bind the resumed answer value.
         self.b.start(resume);
@@ -6361,12 +6545,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         self.b.stmt(StmtKind::StorageLive(r), span);
         let rp = self.place_of(r);
         self.b.call(&[], rp, span);
-        if let At::Place(vp) = v.at
-            && R::RELATES
-            && self.info(rp).len > 0
-            && self.info(vp).len > 0
-        {
-            self.unify(&[vp, rp]);
+        if let At::Place(vp) = v.at {
+            if R::RELATES && self.info(rp).len > 0 && self.info(vp).len > 0 {
+                self.unify(&[vp, rp]);
+            }
         }
         if out.wrap.is_none() && matches!(self.node(out.ty, e)?, PNode::Never) {
             self.b.stmt(StmtKind::StorageDead(r), span);
@@ -6400,7 +6582,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     }
 
     fn open_target(&mut self, e: ExprId, head: Option<Block>, exit: Block, dest: Option<Local>) -> Result<(), Refusal> {
-        let (Ok(scopes), Ok(temps)) = (u32::try_from(self.scope_marks.len()), u32::try_from(self.temps.locals.len())) else {
+        let (Ok(scopes), Ok(temps)) = (u32::try_from(self.scope_marks.len()), u32::try_from(self.temps.len())) else {
             return self.refuse(Form::Bound, e);
         };
         if self.targets.insert(e, Target { head, exit, dest, scopes, temps }).is_some() {
@@ -6480,7 +6662,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 self.tasks.push(Task::Eval(value, false));
                 return Ok(());
             }
-            let Ok(temp_mark) = u32::try_from(self.temps.locals.len()) else { return self.refuse(Form::Bound, e) };
+            let Ok(temp_mark) = u32::try_from(self.temps.len()) else { return self.refuse(Form::Bound, e) };
             let Some(n_vals) = n.checked_add(u32::from(value_callee)) else { return self.refuse(Form::Bound, e) };
             self.tasks.push(Task::BecomeReturnDone(outer, temp_mark));
             let (lo, hi) = self.adjust_rows(e);
@@ -7984,8 +8166,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     /// of the block holding the `let`, `depth` the drop scopes open when that `let` was reached
     /// (`mark_extended`), after that block's variables declared so far and so before the
     /// `let`'s own bindings (bound after its initializer): it dies at that block's end, after
-    /// them. Scopes opened since (a block, an `if` or `match` arm of the initializer: their
-    /// variables are `vars[scope_marks[depth]..]`) each start one later. Before, it joined the
+    /// them. If another scope is open, queue it alongside the `super let` extensions of
+    /// the same scope, preserving their relative order. Before, it joined the
     /// INNERMOST scope: `let x = { &mk() };` and `let x = match v { _ => &mk() };` ended
     /// `mk()` at the block's or arm's end, a false finding at every use of `x`.
     /// The temporary at the root of place `p`, extended where expression `e`'s row says
@@ -8005,7 +8187,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
 
     fn extend_temp(&mut self, at: usize, depth: u32, e: ExprId) -> Result<(), Refusal> {
         let d = depth as usize;
-        if at >= self.temps.locals.len() || (depth != STATIC_EXTENDED && d > self.scope_marks.len()) {
+        if at >= self.temps.len() || (depth != STATIC_EXTENDED && d > self.scope_marks.len()) {
             return self.refuse(Form::Malformed, e);
         }
         let l = self.temps.remove_shift(at);
@@ -8026,12 +8208,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         if depth == STATIC_EXTENDED {
             return Ok(());
         }
-        match self.scope_marks.get(d) {
-            Some(&m) => {
-                self.vars.insert_shift(m as usize, l);
-                for x in self.scope_marks.iter_mut().skip(d) {
-                    *x += 1;
-                }
+        match self.var_tails.get_mut(d) {
+            Some(tail) => {
+                tail.push(l);
+                self.var_tail_count += 1;
             }
             None => self.vars.push(l),
         }
@@ -13184,7 +13364,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     }
                     self.sub_pats(x, &mut stack)?;
                 }
-                self.place_super_let(s, from, self.body.root)?;
+                self.place_super_let(s, from, None)?;
             }
             TStmt::Let { pat, init: Some(init), else_, .. } => {
                 // RFC 2229 (disjoint capture in closures): `let _ = path;` (wildcard/non-binding
@@ -13375,7 +13555,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 self.extend_root(p, init)?;
                 let vars_from = self.vars.len();
                 self.bind_pattern_from(pat, Val { at: At::Place(p), ty: v.ty }, Some(self.span(init)))?;
-                self.place_super_let(s, vars_from, root)?;
+                self.place_super_let(s, vars_from, Some(init))?;
             }
         }
         Ok(())
