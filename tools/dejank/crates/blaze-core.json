@@ -78,13 +78,24 @@
         "crates/blaze-core/src/uring/files.rs",
         "crates/blaze-core/src/uring/flight.rs"
       ]
+    },
+    {
+      "lane": "H133",
+      "severity": "P0",
+      "summary": "Close interrupt.rs trap re-exports, macOS signal-handler errno preservation, wake-FD lifetime/generation pinning, and temp.rs exclusive random creation",
+      "mechanism": "Re-exported TRAP_OUT_OF_FUEL and TrapCode from blaze_core::interrupt; preserved full 32-bit c_int errno across macOS on_signal and on_fault via warmed errno_ptr() RAII SavedErrno guard; separated wake_writers/wake_readers and in_signal Readers with SeqCst Dekker unpublish, unwind-safe disposition restore, writer-close EOF wakeup before reader drain, generation-isolated CancelToken, and RAII WakeFdGuard/wake_borrowed_fd; replaced temp.rs predictable remove_dir_all+create_dir_all with prefix validation, OS CSPRNG + atomic counter suffixes, 64-attempt exclusive mode-0700 creation, and compact socket-dir length bounds.",
+      "files": [
+        "crates/blaze-core/src/interrupt.rs",
+        "crates/blaze-core/src/interrupt/fault.rs",
+        "crates/blaze-core/src/temp.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Wave-3 cross-crate tuple audit (H74) closed the Effect::Truncate and Flush TOCTOU hazards via Effect::TruncateExisting/Effect::SyncExisting and cleared all in-scope P1 driver/offset/channel/sim defects. Note for interrupt-owning lane (H71, untouched by H74): verify macOS signal-handler errno preservation and raw wake-FD lifetime in crates/blaze-core/src/interrupt.rs."
+    "notes": "Wave-3 cross-crate tuple audit (H74) and final runtime handoff closure (H133) cleared all in-scope blaze-core P0/P1 findings across interrupt.rs, interrupt/fault.rs, and temp.rs."
   },
   "conclusions": [
     "Rendezvous channel uses monotonic ticket pairing with checked timeout deadlines (#3877).",
@@ -92,6 +103,7 @@
     "Inotify ungrown watch-growth starvation, read_open_into_vec i32::MAX growth-probe skip, and Wave-2 io_uring/IOCP/request-handler/watch races are fixed (#3893).",
     "Effect::TruncateExisting and Effect::SyncExisting eliminate check-then-truncate and check-then-sync TOCTOU races across request/handler.rs, request/direct.rs, reserve.rs, threads, uring, kqueue, iocp, and sim while preserving creating Effect::Truncate and Effect::Sync for external callers (H74).",
     "Positional file I/O rejects offsets/spans outside signed i64 range before submission across uring, iocp, threads, spans, and sim so u64::MAX cannot alias kernel current-position/append sentinels (H74).",
-    "Linux errno sign conversion, short/zero I/O loops, CLOEXEC on open/pipe/dup/socket/accept, thread parking (wait/parking.rs + wait/retry.rs), and fanotify hash-assisted byte confirmation were source-verified clean across the sys/core/std seam (H74)."
+    "Linux errno sign conversion, short/zero I/O loops, CLOEXEC on open/pipe/dup/socket/accept, thread parking (wait/parking.rs + wait/retry.rs), and fanotify hash-assisted byte confirmation were source-verified clean across the sys/core/std seam (H74).",
+    "CommandInterrupt preserves full c_int errno on macOS signal handlers, re-exports TRAP_OUT_OF_FUEL/TrapCode, pins wake-FD lifetimes via WakeFdGuard + split writer/reader/signal Readers + monotonic generation isolation, and TempDir creates exclusively with OS CSPRNG suffixes without ever removing pre-existing paths (H133)."
   ]
 }

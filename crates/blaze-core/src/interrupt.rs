@@ -34,13 +34,12 @@
 //!   `exit_code()`, `wake_fd()`, `requests()`, `register_child_pgid()`, `cancel()`).
 
 use core::fmt;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
-use core::time::Duration;
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 #[cfg(unix)]
-use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 
-use crate::run_signals::{By, ParentSignals, Requests, SignalError};
+use crate::run_signals::{By, Requests};
 
 /// Bounded lock-free table of active child process groups / PIDs tracked for signal propagation
 /// and double-Ctrl-C `SIGKILL` cleanup (Rule 18).
@@ -66,6 +65,7 @@ pub enum SignalMode {
     ForegroundChild = 1,
 }
 
+#[cfg(unix)]
 impl SignalMode {
     const fn from_u8(raw: u8) -> SignalMode {
         match raw & 1 {
@@ -186,7 +186,7 @@ impl CommandInterruptOpts {
 /// syscall. The owner unpublishes the number before checking the count. With
 /// SeqCst on both words a reader that saw the old number must have entered
 /// before that check. Only ordinary teardown code waits, never a handler.
-struct Readers(AtomicU32);
+struct Readers(AtomicU64);
 
 impl Readers {
     #[cfg(unix)]
@@ -204,7 +204,7 @@ impl Readers {
 }
 
 #[cfg(unix)]
-struct Reading<'a>(&'a AtomicU32);
+struct Reading<'a>(&'a AtomicU64);
 
 #[cfg(unix)]
 impl Drop for Reading<'_> {
@@ -218,15 +218,24 @@ impl Drop for Reading<'_> {
 /// no user pointer, so the single active command's flags, self-pipe fd, and bounded child PGID
 /// table live in one static struct.
 struct InterruptGlobal {
+    #[cfg(not(unix))]
+    held: AtomicBool,
     installed: AtomicBool,
     // Bit zero owns foreground mode. Returning to command clears both requests atomically.
     mode: AtomicU8,
     sigint_count: AtomicU32,
     stderr_tty_restore: AtomicBool,
+    #[cfg(unix)]
     wake_read_fd: AtomicI32,
+    #[cfg(unix)]
     wake_write_fd: AtomicI32,
     #[cfg(unix)]
-    wake_users: Readers,
+    wake_writers: Readers,
+    #[cfg(unix)]
+    wake_readers: Readers,
+    #[cfg(unix)]
+    in_signal: Readers,
+    wake_generation: AtomicU64,
     broadcasts: Readers,
     requests: Requests,
     /// Each non-zero slot holds a POSIX `kill(target, sig)` target: `-pgid` for an `own_group`
@@ -237,22 +246,31 @@ struct InterruptGlobal {
 impl InterruptGlobal {
     const fn new() -> InterruptGlobal {
         InterruptGlobal {
+            #[cfg(not(unix))]
+            held: AtomicBool::new(false),
             installed: AtomicBool::new(false),
             mode: AtomicU8::new(SignalMode::Command as u8),
             sigint_count: AtomicU32::new(0),
             stderr_tty_restore: AtomicBool::new(false),
+            #[cfg(unix)]
             wake_read_fd: AtomicI32::new(-1),
+            #[cfg(unix)]
             wake_write_fd: AtomicI32::new(-1),
             #[cfg(unix)]
-            wake_users: Readers(AtomicU32::new(0)),
-            broadcasts: Readers(AtomicU32::new(0)),
+            wake_writers: Readers(AtomicU64::new(0)),
+            #[cfg(unix)]
+            wake_readers: Readers(AtomicU64::new(0)),
+            #[cfg(unix)]
+            in_signal: Readers(AtomicU64::new(0)),
+            wake_generation: AtomicU64::new(0),
+            broadcasts: Readers(AtomicU64::new(0)),
             requests: Requests::new(),
             child_targets: [const { AtomicI32::new(0) }; MAX_CHILD_PGIDS],
         }
     }
 
     fn reset_state(&self, tty_restore: bool) {
-        self.mode.store(SignalMode::Command as u8, Ordering::Release);
+        self.mode.store(SignalMode::Command as u8, Ordering::SeqCst);
         self.sigint_count.store(0, Ordering::Release);
         self.stderr_tty_restore.store(tty_restore, Ordering::Release);
         self.requests.clear();
@@ -263,15 +281,15 @@ impl InterruptGlobal {
     const WINCH: u8 = 4;
 
     fn take_foreground(&self, bit: u8) -> bool {
-        self.mode.fetch_and(!bit, Ordering::AcqRel) & bit != 0
+        self.mode.fetch_and(!bit, Ordering::SeqCst) & bit != 0
     }
 
     // Publish only while foreground mode is active, including during setup rollback.
     #[cfg(unix)]
     fn request_foreground(&self, bit: u8) -> bool {
-        let mut mode = self.mode.load(Ordering::Acquire);
+        let mut mode = self.mode.load(Ordering::SeqCst);
         while SignalMode::from_u8(mode) == SignalMode::ForegroundChild {
-            match self.mode.compare_exchange(mode, mode | bit, Ordering::AcqRel, Ordering::Acquire) {
+            match self.mode.compare_exchange(mode, mode | bit, Ordering::SeqCst, Ordering::SeqCst) {
                 Ok(_) => return true,
                 Err(current) => mode = current,
             }
@@ -284,7 +302,7 @@ impl InterruptGlobal {
     #[cfg(unix)]
     #[inline]
     fn ring_wake(&self) {
-        let _reading = self.wake_users.enter();
+        let _writing = self.wake_writers.enter();
         let fd = self.wake_write_fd.load(Ordering::SeqCst);
         if fd >= 0 {
             let byte = [1u8; 1];
@@ -302,7 +320,7 @@ impl InterruptGlobal {
     /// Drain a bounded batch. Any excess still makes the pipe readable.
     #[cfg(unix)]
     fn drain_wake(&self) {
-        let _reading = self.wake_users.enter();
+        let _reading = self.wake_readers.enter();
         let fd = self.wake_read_fd.load(Ordering::SeqCst);
         if fd < 0 {
             return;
@@ -316,7 +334,7 @@ impl InterruptGlobal {
             }
         }
         // Taking one foreground request may have drained the other's byte.
-        if self.mode.load(Ordering::Acquire) & (Self::TERMINATE | Self::WINCH) != 0 {
+        if self.mode.load(Ordering::SeqCst) & (Self::TERMINATE | Self::WINCH) != 0 {
             self.ring_wake();
         }
     }
@@ -386,39 +404,113 @@ impl Drop for ChildPgidGuard {
     }
 }
 
+/// Keeps the active self-pipe open through a poll or read. Release this pin
+/// before dropping the installing command on the same thread. Teardown waits
+/// for every pin after closing the writer to wake cross-thread pollers.
+#[cfg(unix)]
+#[must_use]
+pub struct WakeFdGuard {
+    fd: RawFd,
+    _reading: Reading<'static>,
+}
+
+#[cfg(unix)]
+impl WakeFdGuard {
+    pub fn fd(&self) -> RawFd {
+        self.fd
+    }
+
+    pub fn as_raw_fd(&self) -> RawFd {
+        self.fd
+    }
+
+    pub fn as_fd(&self) -> BorrowedFd<'_> {
+        // SAFETY: only pin_wake_fd constructs this guard. Its reader was
+        // counted before loading the live fd and prevents close until drop.
+        unsafe { BorrowedFd::borrow_raw(self.fd) }
+    }
+}
+
+#[cfg(unix)]
+impl AsFd for WakeFdGuard {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        WakeFdGuard::as_fd(self)
+    }
+}
+
+#[cfg(unix)]
+impl AsRawFd for WakeFdGuard {
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd
+    }
+}
+
 /// Cheap `Copy + Send + Sync` cancellation token handed to commands, loops, and worker pools.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct CancelToken {
     active: bool,
+    // Zero follows the process-wide registration. Other values identify one installation.
+    wake_generation: u64,
 }
 
 impl CancelToken {
     /// Inert token that is never cancelled (for pure sans-IO tests without signal installation).
-    pub const NONE: CancelToken = CancelToken { active: false };
+    pub const NONE: CancelToken = CancelToken {
+        active: false,
+        wake_generation: 0,
+    };
 
     /// Returns a token wired to the process's active [`CommandInterrupt`], or [`CancelToken::NONE`]
     /// if no [`CommandInterrupt`] is installed.
     #[inline]
     pub fn active() -> CancelToken {
-        CancelToken { active: INTERRUPT.installed.load(Ordering::Acquire) }
+        let wake_generation = INTERRUPT.wake_generation.load(Ordering::SeqCst);
+        if !INTERRUPT.installed.load(Ordering::SeqCst) {
+            return Self::NONE;
+        }
+        if wake_generation != INTERRUPT.wake_generation.load(Ordering::SeqCst) {
+            return Self::NONE;
+        }
+        CancelToken {
+            active: true,
+            wake_generation,
+        }
     }
 
     /// Returns a token bound to the process-wide interrupt state regardless of installation state.
     #[inline]
     pub const fn global() -> CancelToken {
-        CancelToken { active: true }
+        CancelToken {
+            active: true,
+            wake_generation: 0,
+        }
+    }
+
+    #[inline]
+    fn is_current_generation(self) -> bool {
+        if !self.active {
+            return false;
+        }
+        if self.wake_generation != 0 {
+            return INTERRUPT.installed.load(Ordering::SeqCst)
+                && self.wake_generation == INTERRUPT.wake_generation.load(Ordering::SeqCst);
+        }
+        true
     }
 
     /// Whether a stop signal (`SIGINT` or `SIGTERM`) has cancelled this command.
     #[inline]
     pub fn is_cancelled(self) -> bool {
-        self.active && INTERRUPT.requests.stop().is_some()
+        self.reason().is_some()
     }
 
     /// The first stop signal that cancelled this command, if any.
     #[inline]
     pub fn reason(self) -> Option<By> {
-        if self.active { INTERRUPT.requests.stop() } else { None }
+        // Validate after the snapshot. A replacement's stop can never pass
+        // the generation check, and the common no-stop path needs no pin.
+        let by = INTERRUPT.requests.stop()?;
+        self.is_current_generation().then_some(by)
     }
 
     /// POSIX shell exit status `128 + signum` (`130` for `SIGINT`, `143` for `SIGTERM`) when
@@ -429,29 +521,41 @@ impl CancelToken {
     }
 
     /// The process-wide [`Requests`] board shared with `engine_status::Board` (zero duplication).
+    /// The generation is checked on lookup. An already returned reference
+    /// remains process-wide across command installations.
     #[inline]
     pub fn requests(self) -> Option<&'static Requests> {
-        if self.active { Some(&INTERRUPT.requests) } else { None }
+        self.is_current_generation().then_some(&INTERRUPT.requests)
     }
 
-    /// The read end of the async-signal-safe self-pipe woken immediately on `SIGINT`/`SIGTERM`,
-    /// suitable for multiplexing into `poll()` / `kevent()`. The installing
-    /// `CommandInterrupt` must stay alive throughout use of this raw descriptor.
+    /// Pin this installation through the last syscall. A stale token cannot
+    /// borrow a replacement pipe, even if its descriptor number is identical.
+    #[cfg(unix)]
+    #[inline]
+    pub fn pin_wake_fd(self) -> Option<WakeFdGuard> {
+        let reading = INTERRUPT.wake_readers.enter();
+        if !self.is_current_generation()
+            || (self.wake_generation == 0 && !INTERRUPT.installed.load(Ordering::SeqCst))
+        {
+            return None;
+        }
+        let fd = INTERRUPT.wake_read_fd.load(Ordering::SeqCst);
+        (fd >= 0).then_some(WakeFdGuard { fd, _reading: reading })
+    }
+
+    /// Raw snapshot only. Keep the installing command alive through use,
+    /// or retain a guard from [`Self::pin_wake_fd`] instead.
     #[cfg(unix)]
     #[inline]
     pub fn wake_fd(self) -> Option<RawFd> {
-        if !self.active {
-            return None;
-        }
-        let fd = INTERRUPT.wake_read_fd.load(Ordering::Acquire);
-        (fd >= 0).then_some(fd)
+        self.pin_wake_fd().map(|guard| guard.fd())
     }
 
     /// Drains any pending bytes from the self-pipe after observing wakeup.
     #[cfg(unix)]
     #[inline]
     pub fn drain_wake(self) {
-        if self.active {
+        if let Some(_pin) = self.pin_wake_fd() {
             INTERRUPT.drain_wake();
         }
     }
@@ -459,7 +563,9 @@ impl CancelToken {
     /// Programmatically triggers cancellation (for tests or cooperative shutdown) and rings
     /// `wake_fd`.
     pub fn cancel(self, by: By) {
-        if !self.active {
+        #[cfg(unix)]
+        let _pin = INTERRUPT.wake_readers.enter();
+        if !self.is_current_generation() {
             return;
         }
         INTERRUPT.requests.ask_stop(by);
@@ -470,7 +576,9 @@ impl CancelToken {
     /// Registers a child process group (`pgid > 1`, signalled as `-pgid`) so 1st `SIGINT`/`SIGTERM`
     /// sends `SIGTERM` and 2nd `SIGINT` sends `SIGKILL` to the entire group.
     pub fn register_child_pgid(self, pgid: i32) -> ChildPgidGuard {
-        if !self.active || pgid <= 0 {
+        #[cfg(unix)]
+        let _pin = INTERRUPT.wake_readers.enter();
+        if !self.is_current_generation() || pgid <= 1 {
             return ChildPgidGuard::NONE;
         }
         INTERRUPT.register_target(-pgid)
@@ -478,7 +586,9 @@ impl CancelToken {
 
     /// Registers a single child PID (`pid > 0`) for signal propagation and 2nd-`SIGINT` cleanup.
     pub fn register_child_pid(self, pid: i32) -> ChildPgidGuard {
-        if !self.active || pid <= 0 {
+        #[cfg(unix)]
+        let _pin = INTERRUPT.wake_readers.enter();
+        if !self.is_current_generation() || pid <= 0 {
             return ChildPgidGuard::NONE;
         }
         INTERRUPT.register_target(pid)
@@ -496,11 +606,13 @@ impl fmt::Debug for CancelToken {
 #[cfg(unix)]
 #[inline]
 pub(crate) fn active_wake_fd() -> Option<RawFd> {
-    if !INTERRUPT.installed.load(Ordering::Acquire) {
-        return None;
-    }
-    let fd = INTERRUPT.wake_read_fd.load(Ordering::Acquire);
-    (fd >= 0).then_some(fd)
+    pin_active_wake_fd().map(|guard| guard.fd())
+}
+
+#[cfg(unix)]
+#[inline]
+pub(crate) fn pin_active_wake_fd() -> Option<WakeFdGuard> {
+    CancelToken::global().pin_wake_fd()
 }
 
 /// Fast crate-internal hook for `blaze_core::linked::LinkedChild` to auto-register `own_group`
@@ -516,7 +628,7 @@ mod native {
     use core::ffi::c_int;
     use core::sync::atomic::Ordering;
     use core::time::Duration;
-    use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
+    use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
 
     use blaze_sys::{
         Errno, Fd,
@@ -598,8 +710,41 @@ mod native {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) struct SavedErrno {
+        cell: *mut c_int,
+        value: c_int,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl SavedErrno {
+        #[inline]
+        pub(super) fn capture() -> Self {
+            let cell = sig::errno_ptr();
+            // SAFETY: __error returns this thread's live, aligned c_int cell.
+            let value = unsafe { cell.read() };
+            Self { cell, value }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for SavedErrno {
+        #[inline]
+        fn drop(&mut self) {
+            // SAFETY: the pointer keeps this guard thread-bound. Restore
+            // the full C word, including values outside the Errno domain.
+            unsafe { self.cell.write(self.value) };
+        }
+    }
+
     /// Unified async-signal-safe handler for `SIGINT`, `SIGTERM`, `SIGQUIT`, `SIGUSR1`, `SIGINFO`.
     extern "C" fn on_signal(signal: c_int) {
+        let _handler = INTERRUPT.in_signal.enter();
+        #[cfg(target_os = "macos")]
+        let _errno = SavedErrno::capture();
+        if !INTERRUPT.installed.load(Ordering::SeqCst) {
+            return;
+        }
         match signal {
             sig::SIGUSR1 => {
                 INTERRUPT.requests.ask_status(By::User1);
@@ -629,7 +774,7 @@ mod native {
                 }
             }
             sig::SIGINT => {
-                let mode = SignalMode::from_u8(INTERRUPT.mode.load(Ordering::Acquire));
+                let mode = SignalMode::from_u8(INTERRUPT.mode.load(Ordering::SeqCst));
                 match mode {
                     SignalMode::ForegroundChild => {
                         // Interactive child in the foreground group handles Ctrl-C directly (D103).
@@ -669,6 +814,7 @@ mod native {
         interrupt: Option<Action>,
         terminate: Option<Action>,
         user1: Option<Action>,
+        #[cfg(target_os = "macos")]
         info: Option<Action>,
         wake_read: Option<OwnedFd>,
         wake_write: Option<OwnedFd>,
@@ -690,6 +836,7 @@ mod native {
             // async-signal-safe!
             #[cfg(target_os = "macos")]
             {
+                let _ = sig::errno_ptr();
                 let _ = sig::kill(blaze_sys::posix::thread::getpid(), 0);
             }
             let (read_fd, write_fd) = match crate::raw::pipe() {
@@ -714,9 +861,14 @@ mod native {
 
             let tty_restore = opts.tty_restore.unwrap_or_else(stderr_is_tty);
             INTERRUPT.reset_state(tty_restore);
-            INTERRUPT.wake_read_fd.store(read_fd.as_raw_fd(), Ordering::Release);
-            INTERRUPT.wake_write_fd.store(write_fd.as_raw_fd(), Ordering::Release);
-            INTERRUPT.installed.store(true, Ordering::Release);
+            // The holder serializes writers. Never recycle a generation.
+            let next = INTERRUPT.wake_generation.load(Ordering::SeqCst)
+                .checked_add(1)
+                .expect("command wake generation exhausted");
+            INTERRUPT.wake_generation.store(next, Ordering::SeqCst);
+            INTERRUPT.wake_read_fd.store(read_fd.as_raw_fd(), Ordering::SeqCst);
+            INTERRUPT.wake_write_fd.store(write_fd.as_raw_fd(), Ordering::SeqCst);
+            INTERRUPT.installed.store(true, Ordering::SeqCst);
 
             // Construct the guard BEFORE installing handlers so any partial failure restores
             // already-changed dispositions via `Drop`.
@@ -724,6 +876,7 @@ mod native {
                 interrupt: None,
                 terminate: None,
                 user1: None,
+                #[cfg(target_os = "macos")]
                 info: None,
                 wake_read: Some(read_fd),
                 wake_write: Some(write_fd),
@@ -741,7 +894,7 @@ mod native {
         /// Returns a cheap `Copy + Send + Sync` [`CancelToken`] bound to this guard.
         #[inline]
         pub fn token(&self) -> CancelToken {
-            CancelToken { active: true }
+            CancelToken::active()
         }
 
         /// Returns the unified [`Requests`] board read by `engine_status::Board`.
@@ -755,35 +908,47 @@ mod native {
         pub fn wake_fd(&self) -> RawFd {
             self.wake_read.as_ref().map_or(-1, |fd| fd.as_raw_fd())
         }
+
+        /// Borrow the read end directly for the lifetime of this command.
+        pub fn wake_borrowed_fd(&self) -> Option<BorrowedFd<'_>> {
+            self.wake_read.as_ref().map(|fd| fd.as_fd())
+        }
     }
 
     impl Drop for CommandInterrupt {
         fn drop(&mut self) {
-            // Restore dispositions. A handler may still be running on another thread.
-            if let Some(old) = &self.info {
+            // A failed restore must not unwind past a published descriptor.
+            let mut restore_err = None;
+            for (signal, saved) in [
                 #[cfg(target_os = "macos")]
-                put_back(sig::SIGINFO, old);
-                #[cfg(not(target_os = "macos"))]
-                let _never_set = old;
+                (sig::SIGINFO, &self.info),
+                (sig::SIGUSR1, &self.user1),
+                (sig::SIGTERM, &self.terminate),
+                (sig::SIGINT, &self.interrupt),
+            ] {
+                let Some(old) = saved else { continue };
+                if let Err(error) = sigaction(signal, Some(old)) {
+                    restore_err.get_or_insert(error);
+                }
             }
-            if let Some(old) = &self.user1 {
-                put_back(sig::SIGUSR1, old);
-            }
-            if let Some(old) = &self.terminate {
-                put_back(sig::SIGTERM, old);
-            }
-            if let Some(old) = &self.interrupt {
-                put_back(sig::SIGINT, old);
-            }
-            // 2. Publish uninstalled + invalid fds BEFORE dropping `OwnedFd`s.
-            INTERRUPT.installed.store(false, Ordering::Release);
+            // Unpublish before waiting for outstanding users of either end.
+            INTERRUPT.installed.store(false, Ordering::SeqCst);
+            INTERRUPT.mode.store(SignalMode::Command as u8, Ordering::SeqCst);
             INTERRUPT.wake_write_fd.store(-1, Ordering::SeqCst);
             INTERRUPT.wake_read_fd.store(-1, Ordering::SeqCst);
-            INTERRUPT.wake_users.wait();
-            INTERRUPT.reset_state(false);
+            // Signal handlers never wait. A same-thread handler runs to
+            // completion before teardown resumes, including nested signals.
+            INTERRUPT.in_signal.wait();
+            INTERRUPT.wake_writers.wait();
+            // A poller may need POLLHUP before it will release its read pin.
             drop(self.wake_write.take());
+            INTERRUPT.wake_readers.wait();
+            INTERRUPT.reset_state(false);
             drop(self.wake_read.take());
             run_signals::release_holder();
+            if let Some(error) = restore_err {
+                panic!("{error}: putting back a disposition this process read for it");
+            }
         }
     }
 
@@ -819,12 +984,12 @@ mod native {
 
     impl ForegroundGuard {
         pub fn enter() -> Result<ForegroundGuard, SignalError> {
-            if INTERRUPT.installed.load(Ordering::Acquire) {
+            if INTERRUPT.installed.load(Ordering::SeqCst) {
                 let prev = INTERRUPT.mode.compare_exchange(
                     SignalMode::Command as u8,
                     SignalMode::ForegroundChild as u8,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
                 );
                 if prev.is_err() {
                     return Err(SignalError::AlreadyHeld);
@@ -834,7 +999,7 @@ mod native {
                 let saved_quit = match catch(sig::SIGQUIT, on_signal, true) {
                     Ok(saved) => saved,
                     Err(err) => {
-                        INTERRUPT.mode.store(SignalMode::Command as u8, Ordering::Release);
+                        INTERRUPT.mode.store(SignalMode::Command as u8, Ordering::SeqCst);
                         return Err(err);
                     }
                 };
@@ -844,7 +1009,7 @@ mod native {
                         if let Some(old) = saved_quit {
                             put_back(sig::SIGQUIT, &old);
                         }
-                        INTERRUPT.mode.store(SignalMode::Command as u8, Ordering::Release);
+                        INTERRUPT.mode.store(SignalMode::Command as u8, Ordering::SeqCst);
                         return Err(err);
                     }
                 };
@@ -892,7 +1057,7 @@ mod native {
                 if let Some(old) = saved_quit.take() {
                     put_back(sig::SIGQUIT, &old);
                 }
-                INTERRUPT.mode.store(SignalMode::Command as u8, Ordering::Release);
+                INTERRUPT.mode.store(SignalMode::Command as u8, Ordering::SeqCst);
             }
         }
     }
@@ -918,7 +1083,7 @@ mod fallback {
     use super::{CancelToken, CommandInterruptOpts, INTERRUPT, SignalMode};
     use crate::run_signals::{ParentSignals, Requests, SignalError};
 
-    pub struct CommandInterrupt;
+    pub struct CommandInterrupt(());
 
     impl CommandInterrupt {
         pub fn install() -> Result<CommandInterrupt, SignalError> {
@@ -926,15 +1091,20 @@ mod fallback {
         }
 
         pub fn install_with(_opts: CommandInterruptOpts) -> Result<CommandInterrupt, SignalError> {
-            if INTERRUPT.installed.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            if INTERRUPT.held.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
                 return Err(SignalError::AlreadyHeld);
             }
             INTERRUPT.reset_state(false);
-            Ok(CommandInterrupt)
+            let next = INTERRUPT.wake_generation.load(Ordering::SeqCst)
+                .checked_add(1)
+                .expect("command wake generation exhausted");
+            INTERRUPT.wake_generation.store(next, Ordering::SeqCst);
+            INTERRUPT.installed.store(true, Ordering::SeqCst);
+            Ok(CommandInterrupt(()))
         }
 
         pub fn token(&self) -> CancelToken {
-            CancelToken { active: true }
+            CancelToken::active()
         }
 
         pub fn requests(&self) -> &'static Requests {
@@ -944,8 +1114,9 @@ mod fallback {
 
     impl Drop for CommandInterrupt {
         fn drop(&mut self) {
-            INTERRUPT.installed.store(false, Ordering::Release);
+            INTERRUPT.installed.store(false, Ordering::SeqCst);
             INTERRUPT.reset_state(false);
+            INTERRUPT.held.store(false, Ordering::SeqCst);
         }
     }
 
@@ -953,7 +1124,7 @@ mod fallback {
 
     impl ForegroundGuard {
         pub fn enter() -> Result<ForegroundGuard, SignalError> {
-            INTERRUPT.mode.store(SignalMode::ForegroundChild as u8, Ordering::Release);
+            INTERRUPT.mode.store(SignalMode::ForegroundChild as u8, Ordering::SeqCst);
             Ok(ForegroundGuard)
         }
     }
@@ -966,7 +1137,7 @@ mod fallback {
 
     impl Drop for ForegroundGuard {
         fn drop(&mut self) {
-            INTERRUPT.mode.store(SignalMode::Command as u8, Ordering::Release);
+            INTERRUPT.mode.store(SignalMode::Command as u8, Ordering::SeqCst);
         }
     }
 }
@@ -978,13 +1149,114 @@ mod fault;
 pub use self::fault::{
     DecodedTrap, FaultContext, FaultLine, FaultReport, MAX_FAULT_FRAMES, TRAP_ABORT,
     TRAP_ASYNC_RESUMED, TRAP_BAD_ROW, TRAP_DIV_OVERFLOW, TRAP_DIV_ZERO, TRAP_KEY_CREATE_FAILED,
-    TRAP_NO_MEMORY, TRAP_NO_STATE, TRAP_SET_FAILED, TRAP_UNREACHABLE, X86Trap, decode_aarch64_brk,
+    TRAP_NO_MEMORY, TRAP_NO_STATE, TRAP_OUT_OF_FUEL, TRAP_SET_FAILED, TRAP_UNREACHABLE, TrapCode,
+    X86Trap, decode_aarch64_brk,
     decode_x86_trap, format_fault_line, trap_reason_name, walk_fault_frames,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::run_signals::{ParentSignals, SignalError};
+
+    #[test]
+    fn fuel_trap_is_exported() {
+        use crate::interrupt::{TRAP_OUT_OF_FUEL, TrapCode};
+
+        assert_eq!(TrapCode::decode(TRAP_OUT_OF_FUEL), TrapCode::OutOfFuel);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unpublished_writer_cannot_ring_the_old_pipe() {
+        use blaze_sys::{Errno, Fd, posix::io};
+
+        let state = InterruptGlobal::new();
+        let (read, write) = crate::raw::pipe().expect("self-pipe");
+        let reader = Fd::new(read.as_raw_fd());
+        io::set_nonblocking(reader, true).expect("nonblocking reader");
+        state.wake_write_fd.store(write.as_raw_fd(), Ordering::SeqCst);
+        state.ring_wake();
+        assert_eq!(io::read(reader, &mut [0]), Ok(1));
+        state.wake_write_fd.store(-1, Ordering::SeqCst);
+        state.ring_wake();
+        assert_eq!(io::read(reader, &mut [0]), Err(Errno::Again));
+    }
+
+    // Exercise process-global installations within the existing signal test
+    // so separate tests cannot race to own the same signal dispositions.
+    #[cfg(unix)]
+    fn wake_pin_expires_at_reinstall() {
+        use blaze_sys::posix::io::{self, PollEvents, PollFd};
+        use blaze_sys::{Fd, Timespec};
+        use core::time::Duration;
+
+        let command = CommandInterrupt::install().expect("install for pin");
+        let token = command.token();
+        let pin = token.pin_wake_fd().expect("pin active pipe");
+        assert_eq!(pin.as_raw_fd(), command.wake_fd());
+        assert_eq!(pin.as_fd().as_raw_fd(), command.wake_borrowed_fd().unwrap().as_raw_fd());
+        assert_eq!(INTERRUPT.wake_readers.0.load(Ordering::SeqCst), 1);
+        // The pin stays live until poll returns. Waiting for it before
+        // closing the writer would force poll to run out its deadline.
+        let poller = std::thread::spawn(move || {
+            let reader = Fd::new(pin.fd());
+            let mut fds = [PollFd::new(reader, PollEvents::IN)];
+            let timeout = Timespec::from_duration(Duration::from_secs(2));
+            assert_eq!(io::poll(&mut fds, Some(timeout)), Ok(1));
+            assert!(fds[0].found().contains(PollEvents::HUP));
+            assert_eq!(io::read(reader, &mut [0]), Ok(0));
+            drop(pin);
+        });
+        drop(command);
+        poller.join().expect("wake reader observed EOF");
+        assert_eq!(INTERRUPT.wake_readers.0.load(Ordering::SeqCst), 0);
+        assert!(pin_active_wake_fd().is_none());
+        let next = CommandInterrupt::install().expect("reinstall for pin");
+        assert!(next.token().wake_generation > token.wake_generation);
+        assert!(token.pin_wake_fd().is_none());
+        assert_eq!(active_wake_fd(), Some(next.wake_fd()));
+        token.cancel(By::Interrupt);
+        assert!(!next.token().is_cancelled());
+        next.token().cancel(By::Terminate);
+        assert_eq!(next.token().reason(), Some(By::Terminate));
+        assert!(!token.is_cancelled());
+        assert_eq!(token.reason(), None);
+        assert!(token.requests().is_none());
+        assert!(token.register_child_pid(42).slot.is_none());
+        assert!(token.register_child_pgid(42).slot.is_none());
+        token.drain_wake();
+        assert_eq!(io::read(Fd::new(next.wake_fd()), &mut [0]), Ok(1));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn signal_restores_errno_after_failed_wake() {
+        use blaze_sys::{Errno, Fd, posix::{io, signal as sig}};
+
+        let _command = CommandInterrupt::install().expect("install for errno");
+        let mut foreground = ForegroundGuard::enter().expect("catch SIGWINCH");
+        let writer = Fd::new(INTERRUPT.wake_write_fd.load(Ordering::SeqCst));
+        // Fill even the last partial page so the handler's one-byte write
+        // must fail with EAGAIN and clobber errno without the guard.
+        for bytes in [&[0u8; 4096][..], &[0u8][..]] {
+            loop {
+                match io::write(writer, bytes) {
+                    Ok(0) => panic!("zero-length wake write"),
+                    Ok(_) => {}
+                    Err(Errno::Again) => break,
+                    Err(error) => panic!("fill wake pipe: {error:?}"),
+                }
+            }
+        }
+        sig::set_errno(Errno::Inval);
+        let result = sig::raise_signal(sig::SIGWINCH);
+        let after = sig::errno();
+        assert_eq!(result, Ok(()));
+        assert_eq!(after, Errno::Inval);
+        assert!(foreground.take_winch());
+        assert_eq!(INTERRUPT.in_signal.0.load(Ordering::SeqCst), 0);
+    }
 
     #[test]
     fn child_targets_exclude_posix_broadcasts() {
@@ -997,30 +1269,30 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn draining_one_request_preserves_a_pending_foreground_wake() {
-        use std::os::fd::AsRawFd as _;
         use blaze_sys::{Fd, posix::io};
         let state = InterruptGlobal::new();
         let (read, write) = crate::raw::pipe().unwrap();
         let reader = Fd::new(read.as_raw_fd());
         io::set_nonblocking(reader, true).unwrap();
         io::set_nonblocking(Fd::new(write.as_raw_fd()), true).unwrap();
-        state.wake_read_fd.store(read.as_raw_fd(), Ordering::Release);
-        state.wake_write_fd.store(write.as_raw_fd(), Ordering::Release);
+        state.wake_read_fd.store(read.as_raw_fd(), Ordering::SeqCst);
+        state.wake_write_fd.store(write.as_raw_fd(), Ordering::SeqCst);
         assert!(!state.request_foreground(InterruptGlobal::TERMINATE));
-        state.mode.store(SignalMode::ForegroundChild as u8, Ordering::Release);
+        state.mode.store(SignalMode::ForegroundChild as u8, Ordering::SeqCst);
         assert!(state.request_foreground(InterruptGlobal::TERMINATE));
         state.ring_wake();
         state.drain_wake();
         assert_eq!(io::read(reader, &mut [0u8; 1]), Ok(1));
-        assert_eq!(state.wake_users.0.load(Ordering::SeqCst), 0);
-        state.mode.store(SignalMode::Command as u8, Ordering::Release);
+        assert_eq!(state.wake_readers.0.load(Ordering::SeqCst), 0);
+        assert_eq!(state.wake_writers.0.load(Ordering::SeqCst), 0);
+        state.mode.store(SignalMode::Command as u8, Ordering::SeqCst);
         assert!(!state.take_foreground(InterruptGlobal::TERMINATE));
     }
 
     #[cfg(unix)]
     #[test]
     fn nested_signal_readers_keep_the_outer_registration_pinned() {
-        let readers = Readers(AtomicU32::new(0));
+        let readers = Readers(AtomicU64::new(0));
         let outer = readers.enter();
         let inner = readers.enter();
         assert_eq!(readers.0.load(Ordering::SeqCst), 2);
@@ -1079,7 +1351,6 @@ mod tests {
     #[test]
     fn real_os_sigint_first_wake_child_cleanup_foreground_and_double_sigint_force_abort() {
         use std::ffi::OsString;
-        use std::os::fd::AsRawFd as _;
         use std::path::PathBuf;
         use std::time::{Duration, Instant};
 
@@ -1095,6 +1366,10 @@ mod tests {
         // Ensure SIGINT starts as default in this test process.
         // SAFETY: SIG_DFL is always valid for SIGINT.
         let _ = unsafe { sig::set_action(sig::SIGINT, &sig::sigaction::DEFAULT) };
+
+        wake_pin_expires_at_reinstall();
+        #[cfg(target_os = "macos")]
+        signal_restores_errno_after_failed_wake();
 
         // -----------------------------------------------------------------
         // 1. 1st SIGINT: wakes poll() via wake_fd in < 50 ms, sets exit_code 130,

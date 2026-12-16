@@ -375,6 +375,8 @@ mod native {
     use super::decode_x86_signal_trap;
     use super::{DecodedTrap, FAULT, FaultContext, FaultLine, format_fault_line, walk_fault_frames};
     use crate::interrupt::native::write_all_async_safe;
+    #[cfg(target_os = "macos")]
+    use crate::interrupt::native::SavedErrno;
 
     const FAULT_SIGNALS: [c_int; 4] = [sig::SIGTRAP, sig::SIGSEGV, sig::SIGBUS, sig::SIGILL];
 
@@ -570,6 +572,9 @@ mod native {
     }
 
     extern "C" fn on_fault(signal: c_int, info: *mut sig::siginfo_t, ctx: *mut c_void) {
+        // Even a fatal handler can return if restoring or re-raising fails.
+        #[cfg(target_os = "macos")]
+        let _errno = SavedErrno::capture();
         if FAULT.in_handler.swap(true, Ordering::AcqRel) {
             reraise_default(signal);
             return;
@@ -625,6 +630,7 @@ mod native {
             // the dynamic linker inside a signal handler.
             #[cfg(target_os = "macos")]
             {
+                let _ = sig::errno_ptr();
                 let me = blaze_sys::posix::thread::pthread_self();
                 // SAFETY: `me` is the calling thread.
                 let _ = unsafe {
@@ -684,6 +690,30 @@ impl FaultReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn nested_fault_returns_restore_each_errno() {
+        use crate::interrupt::native::SavedErrno;
+        use blaze_sys::{Errno, posix::signal as sig};
+
+        let cell = sig::errno_ptr();
+        // SAFETY: all raw accesses use the calling thread's live errno cell.
+        let original = unsafe { cell.read() };
+        for value in [i32::from(Errno::Inval.raw()), -17, 0x1234_5678] {
+            let _outer = SavedErrno::capture();
+            // SAFETY: this thread alone writes its errno cell.
+            unsafe { cell.write(value) };
+            {
+                let _inner = SavedErrno::capture();
+                sig::set_errno(Errno::Again);
+            }
+            // SAFETY: read the same thread-local c_int without narrowing.
+            assert_eq!(unsafe { cell.read() }, value);
+        }
+        // SAFETY: the cell remains live on this thread through both drops.
+        assert_eq!(unsafe { cell.read() }, original);
+    }
 
     #[test]
     fn decodes_all_aarch64_brk_codes_and_rejects_non_brk() {
