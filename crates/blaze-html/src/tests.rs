@@ -118,6 +118,48 @@ fn parses_html_tables_lists_code_and_skips_scripts_styles() {
 }
 
 #[test]
+fn rendered_links_and_images_check_decoded_attribute_values() {
+    let h = heap();
+    let a = h.alloc();
+    let html = concat!(
+        "<p><a href='d&#97;ta:x'>label</a></p>",
+        "<picture><source srcset='//host/x 1x'><img src='local.png'></picture>",
+        "<img src='FiLe:///x'>",
+    );
+    let blocks = with alloc = a { render_html(html, ColorScheme::Dark, HtmlLimits::SHIPPED, 64) };
+    let blocks = LinearGuard::new(blocks, |blocks| blocks.drop_with_alloc_elems(a));
+    assert_eq!(blocks.len(), 2);
+    assert!(matches!(blocks.first(), Some(RenderBlock::Paragraph { spans, .. })
+        if spans.first().is_some_and(|s| s.href.is_none() && s.text.as_str() == "label")));
+    assert!(matches!(blocks.get(1), Some(RenderBlock::Image { src, .. })
+        if src.as_str() == "local.png"));
+}
+
+#[test]
+fn html_ignores_trailing_slashes_on_hidden_containers() {
+    let h = heap();
+    let a = h.alloc();
+    let html = concat!(
+        "<SCRIPT/>é &amp; <img src='hidden'></script>",
+        "<style/>hidden</style><template/>hidden</template><p>visible</p>",
+    );
+    let doc = with alloc = a { parse_html(html, HtmlLimits::SHIPPED) };
+    let doc = LinearGuard::new(doc, |doc| doc.drop_with(a));
+    assert!(matches!(
+        doc.nodes.get(2).map(|node| &node.kind),
+        Some(crate::NodeKind::Text(text)) if text.as_str() == "é &amp; <img src='hidden'>"
+    ));
+    let blocks = with alloc = a { render_html(html, ColorScheme::Dark, HtmlLimits::SHIPPED, 64) };
+    let blocks = LinearGuard::new(blocks, |blocks| blocks.drop_with_alloc_elems(a));
+    assert_eq!(blocks.len(), 1);
+    assert!(matches!(
+        blocks.first(),
+        Some(RenderBlock::Paragraph { spans, .. })
+            if spans.first().is_some_and(|s| s.text.as_str() == "visible")
+    ));
+}
+
+#[test]
 fn bounded_rendering_releases_nested_owners() {
     let counting = blaze_own::testing::Counting::new(heap().alloc());
     let erased = blaze_own::Erased::new(&counting);

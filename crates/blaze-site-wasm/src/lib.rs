@@ -14,6 +14,10 @@
 //! - `site_wasm_query_search(handle: u32, ptr: u32, len: u32) -> i32`: rank docs/RFCs search matches
 //! - `site_wasm_dispatch(handle: u32, event_kind: u32, ptr: u32, len: u32) -> i32`: handle UI event -> JSON DOM patches
 //! - `site_wasm_tick(handle: u32, now_ms: u32) -> i32`: advance scoreboard replay -> JSON DOM patches
+//!
+//! String calls return 0 on success, -1 for a rejected handle, -2 for a bad span, -3 for
+//! invalid UTF-8, -4 for an invalid index or event code, and -5 for allocation failure.
+//! Only consume output on success, before the next query, dispatch, tick or free.
 
 #![no_std]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
@@ -40,7 +44,7 @@ use core::ptr::{self, NonNull};
 
 use blaze_own::{Alloc, Box as OwnBox, Erased, String as OwnString};
 
-use crate::state::{EventKind, SiteClient};
+use crate::state::{EventKind, SearchError, SiteClient};
 
 #[cfg(all(target_arch = "wasm32", not(test)))]
 #[panic_handler]
@@ -383,6 +387,8 @@ pub unsafe extern "C" fn site_wasm_out_len(handle: u32) -> u32 {
     u32::try_from(h.output.len()).unwrap_or(0)
 }
 
+/// Return -4 for malformed index data or -5 on allocation failure, preserving the live index.
+///
 /// # Safety
 /// `handle` must be live; when `len > 0`, `(ptr_u32, len)` must be a readable buffer allocated via [`site_wasm_alloc`].
 #[unsafe(no_mangle)]
@@ -392,8 +398,11 @@ pub unsafe extern "C" fn site_wasm_load_search(handle: u32, ptr_u32: u32, len: u
     // SAFETY: upheld by caller contract.
     let Some(bytes) = (unsafe { slice_from_host(ptr_u32, len) }) else { return -2 };
     let Ok(text) = core::str::from_utf8(bytes) else { return -3 };
-    h.client.load_search_json(text);
-    0
+    match h.client.load_search_json(text) {
+        Ok(()) => 0,
+        Err(SearchError::InvalidIndex) => -4,
+        Err(SearchError::Capacity(_)) => -5,
+    }
 }
 
 /// # Safety
@@ -406,7 +415,10 @@ pub unsafe extern "C" fn site_wasm_query_search(handle: u32, ptr_u32: u32, len: 
     let Some(bytes) = (unsafe { slice_from_host(ptr_u32, len) }) else { return -2 };
     let Ok(query) = core::str::from_utf8(bytes) else { return -3 };
     h.output.clear();
-    h.client.query_search_html(query, &mut h.output);
+    if h.client.query_search_html(query, &mut h.output).is_err() {
+        h.output.clear();
+        return -5;
+    }
     0
 }
 
@@ -421,7 +433,10 @@ pub unsafe extern "C" fn site_wasm_dispatch(handle: u32, event_code: u32, ptr_u3
     let Ok(arg) = core::str::from_utf8(bytes) else { return -3 };
     let Some(kind) = EventKind::from_code(event_code) else { return -4 };
     h.output.clear();
-    h.client.dispatch(kind, arg, &mut h.output);
+    if h.client.dispatch(kind, arg, &mut h.output).is_err() {
+        h.output.clear();
+        return -5;
+    }
     0
 }
 

@@ -382,7 +382,7 @@ pub(crate) fn render_home<'a>(
         .meta_prop("og:title", page_title)
         .meta_prop("og:description", desc);
     if !served.origin.is_empty() {
-        let origin = crate::href::safe_href(served.origin);
+        let origin = served.origin;
         doc.raw("<link rel=\"canonical\" href=\"").text(origin).text(served.base)
             .raw("/\" />\n<meta property=\"og:url\" content=\"").text(origin).text(served.base)
             .raw("/\" />\n<meta property=\"og:image\" content=\"").text(origin).text(served.base)

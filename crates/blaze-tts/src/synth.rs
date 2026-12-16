@@ -874,7 +874,7 @@ pub fn synthesize_frames(
         });
     }
 
-    let mut samples = CompactVec::with_capacity(total_samples);
+    let mut samples = CompactVec::try_with_capacity(total_samples).map_err(TtsError::Allocation)?;
 
     let fs = u32_to_f32(SAMPLE_RATE_HZ);
     let master_gain = f32_clamp(opts.master_gain, 0.1, 2.0);
@@ -1009,7 +1009,13 @@ pub fn synthesize_sustained_phoneme(
     opts: SynthOpts,
 ) -> Result<AudioTrack, TtsError> using alloc: Alloc<'_> {
     let n = usize::from(duration_frames.max(1));
-    let mut frames = CompactVec::with_capacity(n);
+    if n > MAX_SYNTH_SAMPLES / FRAME_HOP_SAMPLES {
+        return Err(TtsError::OutputLimitExceeded {
+            what: "synth_samples",
+            limit: MAX_SYNTH_SAMPLES,
+        });
+    }
+    let mut frames = CompactVec::try_with_capacity(n).map_err(TtsError::Allocation)?;
     let denom = usize_to_f32(n);
     for i in 0..n {
         let progress = (usize_to_f32(i) + 0.5) / denom;

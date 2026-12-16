@@ -30,11 +30,26 @@ impl<'a> CssSheet<'a> {
         Self { buf: OwnString::with_capacity_in(cap, alloc) }
     }
 
+    // The surrounding single quotes belong to the declaration, not the value.
+    fn string_content(&mut self, value: &str) {
+        for ch in value.chars() {
+            match ch {
+                '\'' => self.buf.push_str("\\'"),
+                '\\' => self.buf.push_str("\\\\"),
+                '\n' => self.buf.push_str("\\a "),
+                '\r' => self.buf.push_str("\\d "),
+                '\u{c}' => self.buf.push_str("\\c "),
+                '\0' => self.buf.push('\u{fffd}'),
+                c => self.buf.push(c),
+            }
+        }
+    }
+
     pub fn font_face(&mut self, f: FontFace) -> &mut Self {
         self.buf.push_str("@font-face{font-family:'");
-        self.buf.push_str(f.family);
+        self.string_content(f.family);
         self.buf.push_str("';src:url('");
-        self.buf.push_str(f.src_woff2);
+        self.string_content(crate::href::safe_href(f.src_woff2));
         self.buf.push_str("') format('woff2');font-weight:");
         self.buf.push_str(f.weight);
         self.buf.push_str(";font-style:normal;font-display:");

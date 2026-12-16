@@ -1016,7 +1016,8 @@ impl<'a> VimMachine<'a> {
                 let n = self.take_count();
                 if let Some((kind, target)) = self.last_find {
                     let eff = if ch == ',' { kind.invert() } else { kind };
-                    if let Some(dest) = find_char_on_line(buf.text(), self.cursor, eff, target, n) {
+                    let anchor = repeat_find_anchor(buf.text(), self.cursor, eff);
+                    if let Some(dest) = find_char_on_line(buf.text(), anchor, eff, target, n) {
                         self.cursor = dest;
                         self.desired_col = None;
                     }
@@ -1673,12 +1674,10 @@ impl<'a> VimMachine<'a> {
             ';' | ',' => {
                 let (kind, target) = self.last_find?;
                 let eff = if ch == ',' { kind.invert() } else { kind };
-                let dest = find_char_on_line(text, start, eff, target, count)?;
-                if dest >= start {
-                    Some((Span::new(start, next_char(text, dest)), MotionKind::Charwise))
-                } else {
-                    Some((Span::new(dest, start), MotionKind::Charwise))
-                }
+                let anchor = repeat_find_anchor(text, start, eff);
+                let dest = find_char_on_line(text, anchor, eff, target, count)?;
+                let span = find_operator_span(text, start, eff, dest)?;
+                Some((span, MotionKind::Charwise))
             }
             _ => None,
         }
@@ -1692,14 +1691,12 @@ impl<'a> VimMachine<'a> {
         count: usize,
         buf: &mut B,
     ) -> Outcome {
-        let Some(dest) = find_char_on_line(buf.text(), self.cursor, kind, target, count) else {
+        let text = buf.text();
+        let span = find_char_on_line(text, self.cursor, kind, target, count)
+            .and_then(|dest| find_operator_span(text, self.cursor, kind, dest));
+        let Some(span) = span else {
             self.cancel_recording();
             return Outcome::Handled { mutated: false, yanked: false };
-        };
-        let span = if dest >= self.cursor {
-            Span::new(self.cursor, next_char(buf.text(), dest))
-        } else {
-            Span::new(dest, self.cursor)
         };
         self.apply_operator(op, span, MotionKind::Charwise, buf)
     }
@@ -1997,6 +1994,26 @@ fn find_kind_for(ch: char) -> Option<FindKind> {
         't' => Some(FindKind::TillForward),
         'T' => Some(FindKind::TillBackward),
         _ => None,
+    }
+}
+
+// A repeated till must skip the adjacent match that would leave the cursor stationary.
+fn repeat_find_anchor(text: &str, cursor: usize, kind: FindKind) -> usize {
+    match kind {
+        FindKind::Forward | FindKind::Backward => cursor,
+        FindKind::TillForward => horizontal_end(text, cursor, 1, false),
+        FindKind::TillBackward => horizontal_end(text, cursor, 1, true),
+    }
+}
+
+fn find_operator_span(text: &str, cursor: usize, kind: FindKind, dest: usize) -> Option<Span> {
+    // T on the previous character lands back at the cursor. A backward
+    // motion excludes the cursor, so it cannot delete or change anything.
+    match kind {
+        FindKind::Forward | FindKind::TillForward => Some(Span::new(cursor, next_char(text, dest))),
+        FindKind::Backward | FindKind::TillBackward => {
+            (dest < cursor).then_some(Span::new(dest, cursor))
+        }
     }
 }
 

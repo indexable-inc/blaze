@@ -25,7 +25,7 @@ pub struct InlineStyle {
 pub struct RenderSpan {
     pub text: String,
     pub style: InlineStyle,
-    /// Owned per span. `javascript:` targets and URLs over 8 KiB remain in the DOM only.
+    /// Owned per span. Rejected targets and URLs over 8 KiB remain in the DOM only.
     pub href: Option<String>,
 }
 
@@ -712,15 +712,7 @@ fn append_collapsed_text(
     href: Option<&str>,
 ) using alloc: Alloc<'_> {
     // A single ancestor's URL can otherwise be compared and cloned for every styled run.
-    let href = href.filter(|url| {
-        // Entity decoding has already run. Ignore leading C0/space and embedded URL tabs/newlines.
-        url.len() <= 8 * 1024 && !url.bytes()
-            .skip_while(|b| *b <= b' ')
-            .filter(|b| !matches!(*b, b'\t' | b'\n' | b'\r'))
-            .take(b"javascript:".len())
-            .map(|b| b.to_ascii_lowercase())
-            .eq(b"javascript:".iter().copied())
-    });
+    let href = href.filter(|url| url.len() <= 8 * 1024 && crate::href::safe_href(url) == *url);
     let mut buf = String::with_capacity(raw.len());
     let mut prev_ws = spans
         .last()

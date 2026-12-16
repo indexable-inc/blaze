@@ -22,6 +22,7 @@ pub fn write_escaped<'a>(out: &mut OwnString<Alloc<'a>>, text: &str) {
     let mut i = 0usize;
     while i < bytes.len() {
         let rep = match bytes[i] {
+            0 => "\u{fffd}",
             b'&' => "&amp;",
             b'<' => "&lt;",
             b'>' => "&gt;",
@@ -57,16 +58,30 @@ pub fn write_xml_escaped<'a>(out: &mut OwnString<Alloc<'a>>, text: &str) {
     }
 }
 
+/// The mount path also prefixes single-candidate srcset values.
+pub(crate) fn mount_path(base: &str) -> Option<&str> {
+    if base.is_empty() {
+        return Some("");
+    }
+    if !base.starts_with('/') || crate::href::safe_href(base) != base
+        || base.contains(['?', '#', ',', ' '])
+    {
+        return None;
+    }
+    Some(base.trim_end_matches('/'))
+}
+
 /// Resolve a site-relative href against `Served.base` (`/rfcs/x` -> `/blaze/rfcs/x`).
 pub fn write_href<'a>(out: &mut OwnString<Alloc<'a>>, served: Served, path: &str) {
-    if path.starts_with('/') && !path.starts_with("//") {
-        if crate::href::safe_href(served.base) != served.base {
+    let path = crate::href::safe_href(path);
+    if path.starts_with('/') {
+        let Some(base) = mount_path(served.base) else {
             out.push('#');
             return;
-        }
-        write_escaped(out, served.base);
+        };
+        write_escaped(out, base);
     }
-    write_escaped(out, crate::href::safe_href(path));
+    write_escaped(out, path);
 }
 
 /// Typed zero-overhead HTML5 writer over an explicit-allocator `blaze_own::String`.
@@ -95,7 +110,9 @@ impl<'a> HtmlDoc<'a> {
         self.buf.push(' ');
         self.buf.push_str(name);
         self.buf.push_str("=\"");
-        write_escaped(&mut self.buf, value);
+        let url = ["href", "src", "action", "formaction", "poster", "xlink:href"]
+            .iter().any(|key| name.eq_ignore_ascii_case(key));
+        write_escaped(&mut self.buf, if url { crate::href::safe_href(value) } else { value });
         self.buf.push('"');
         self
     }

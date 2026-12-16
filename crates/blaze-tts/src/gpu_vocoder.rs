@@ -772,6 +772,9 @@ impl QuantizedWeightTable {
         let hid_c = u32_to_usize(config.hidden_channels).ok_or(TtsError::InvalidVocoderConfig)?;
         let ksz = u32_to_usize(config.kernel_size).ok_or(TtsError::InvalidVocoderConfig)?;
         let conv_w_elems = config.conv_elements()?;
+        // One byte per convolution weight and three f32 vectors of hidden width.
+        tensors.try_reserve_exact(4).map_err(TtsError::Allocation)?;
+        payload.try_reserve_exact(conv_w_elems + 3 * hid_c * 4).map_err(TtsError::Allocation)?;
         let conv_w_off = usize_to_u32(payload.len()).ok_or(TtsError::InvalidVocoderConfig)?;
         let mut idx_seq: u32 = 0;
         for oc in 0..hid_c {
@@ -950,7 +953,8 @@ impl QuantizedWeightTable {
         {
             return Err(TtsError::InvalidVocoderConfig);
         }
-        let mut out = LinearGuard::new(CompactVec::with_capacity(count), |v| v.drop_with(alloc));
+        let out = CompactVec::try_with_capacity(count).map_err(TtsError::Allocation)?;
+        let mut out = LinearGuard::new(out, |v| v.drop_with(alloc));
         match desc.quant {
             QuantFormat::Int8PerChannel => {
                 for &b in raw {
@@ -1092,8 +1096,7 @@ pub fn kernel_layer_norm_exec(
             let d = f32_sanitize(x) / scale - mean;
             var += d * d;
         }
-        let epsilon = if eps > 1.0e-8 { eps } else { 1.0e-5 };
-        let denom = sqrtf(var * inv_c + (epsilon / scale) / scale);
+        let denom = sqrtf(var * inv_c + (eps / scale) / scale);
         let inv_std = if denom > 0.0 { 1.0 / denom } else { 0.0 };
         for c in 0..ch {
             let x = f32_sanitize(row[c]) / scale;
@@ -1140,14 +1143,18 @@ pub fn kernel_harmonic_osc_exec(
     let fs = u32_to_f32(u.sample_rate_hz);
     let nyq = 0.45 * fs;
     let inv_nh = 1.0 / usize_to_f32(nh);
+    // Integrate pitch in cycles. Multiplying absolute time by the current
+    // frame's pitch jumps at every pitch change and loses low bits on long runs.
+    let mut phase = 0.0_f32;
+    let mut correction = 0.0_f32;
     for t in 0..seq {
         let f0 = f32_sanitize(frame_f0[t]);
         let amp_base = t * nh;
+        let step = if f0 > 40.0 && f0 < nyq { f0 / fs } else { 0.0 };
         for s in 0..hop {
             let global_s = t * hop + s;
-            let time_s = usize_to_f32(global_s) / fs;
             let mut sum = 0.0_f32;
-            if f0 > 40.0 && f0 < nyq {
+            if step > 0.0 {
                 for h in 0..nh {
                     let h_mul = usize_to_f32(h + 1);
                     let freq = f0 * h_mul;
@@ -1155,8 +1162,13 @@ pub fn kernel_harmonic_osc_exec(
                         break;
                     }
                     let a = f32_sanitize(harmonic_amps[amp_base + h]);
-                    sum += (a / h_mul) * sinf(TAU_F32 * freq * time_s);
+                    sum += (a / h_mul) * sinf(TAU_F32 * (phase * h_mul));
                 }
+                // Compensate rounding even for a step smaller than one phase ulp.
+                let delta = step - correction;
+                let next = phase + delta;
+                correction = (next - phase) - delta;
+                phase = if next >= 1.0 { next - 1.0 } else { next };
             }
             output[global_s] = f32_sanitize(sum * inv_nh * 2.0);
         }
@@ -1744,10 +1756,9 @@ pub fn extract_acoustic_features(
     if frames.len() > limit / VOCODER_IN_CHANNELS {
         return Err(TtsError::OutputLimitExceeded { what: "acoustic feature elements", limit });
     }
-    let mut feats = CompactVec::new();
-    let mut f0s = CompactVec::new();
-    feats.reserve(frames.len() * VOCODER_IN_CHANNELS);
-    f0s.reserve(frames.len());
+    let mut feats = LinearGuard::new(CompactVec::new(), |v| v.drop_with(alloc));
+    feats.try_reserve_exact(frames.len() * VOCODER_IN_CHANNELS).map_err(TtsError::Allocation)?;
+    let mut f0s = CompactVec::try_with_capacity(frames.len()).map_err(TtsError::Allocation)?;
     for frame in frames {
         let frame = frame.bounded();
         let t = formant_target(frame.phoneme).at_progress(frame.progress);
@@ -1761,7 +1772,7 @@ pub fn extract_acoustic_features(
         feats.push(t.frication);
         f0s.push(frame.f0_hz);
     }
-    Ok((feats, f0s))
+    Ok((LinearGuard::dismiss(feats), f0s))
 }
 
 /// Projects hidden vocoder activations `[seq_len, hidden_channels]` into harmonic amplitudes,
@@ -1769,18 +1780,17 @@ pub fn extract_acoustic_features(
 fn project_vocoder_heads(
     hidden: &[f32],
     layout: &VocoderLayout,
-) -> (CompactVec<f32>, CompactVec<f32>, CompactVec<f32>) using alloc: Alloc<'_> {
+) -> Result<(CompactVec<f32>, CompactVec<f32>, CompactVec<f32>), TtsError> using alloc: Alloc<'_> {
     let hid_c = VOCODER_IN_CHANNELS;
     let seq_len = layout.hidden_len / hid_c;
     let nh = layout.harmonic_len / seq_len;
     let n_bins = layout.spectral_len / seq_len;
 
-    let mut harm_amps = CompactVec::new();
-    let mut log_mag = CompactVec::new();
-    let mut phase = CompactVec::new();
-    harm_amps.reserve(layout.harmonic_len);
-    log_mag.reserve(layout.spectral_len);
-    phase.reserve(layout.spectral_len);
+    let mut harm_amps = LinearGuard::new(CompactVec::new(), |v| v.drop_with(alloc));
+    let mut log_mag = LinearGuard::new(CompactVec::new(), |v| v.drop_with(alloc));
+    harm_amps.try_reserve_exact(layout.harmonic_len).map_err(TtsError::Allocation)?;
+    log_mag.try_reserve_exact(layout.spectral_len).map_err(TtsError::Allocation)?;
+    let mut phase = CompactVec::try_with_capacity(layout.spectral_len).map_err(TtsError::Allocation)?;
 
     for t in 0..seq_len {
         let base = t * hid_c;
@@ -1799,7 +1809,7 @@ fn project_vocoder_heads(
             phase.push(ph);
         }
     }
-    (harm_amps, log_mag, phase)
+    Ok((LinearGuard::dismiss(harm_amps), LinearGuard::dismiss(log_mag), phase))
 }
 
 const fn ceil_div_u32(n: u32, d: u32) -> u32 {
@@ -2015,12 +2025,12 @@ pub fn run_vocoder_gpu<B: GpuBackend>(
     LinearGuard::dismiss(buf_in).free(gpu, backend).map_err(TtsError::Gpu)?;
 
     // Download hidden activations to feed harmonic & ISTFT heads.
-    let mut hidden_host = LinearGuard::new(alloc_zero_f32(hidden_len), |v| v.drop_with(alloc));
+    let mut hidden_host = LinearGuard::new(alloc_zero_f32(hidden_len)?, |v| v.drop_with(alloc));
     buf_gelu_out.download(gpu, backend, hidden_host.as_mut_slice()).map_err(TtsError::Gpu)?;
     LinearGuard::dismiss(buf_gelu_out).free(gpu, backend).map_err(TtsError::Gpu)?;
 
     let (harm_raw, mag_raw, phase_raw) =
-        project_vocoder_heads(hidden_host.as_slice(), &layout);
+        project_vocoder_heads(hidden_host.as_slice(), &layout)?;
     drop(hidden_host);
     let harm_amps = LinearGuard::new(harm_raw, |v| v.drop_with(alloc));
     let log_mag = LinearGuard::new(mag_raw, |v| v.drop_with(alloc));
@@ -2126,7 +2136,7 @@ pub fn run_vocoder_gpu<B: GpuBackend>(
         (need, outcome)
     };
 
-    let mut samples = LinearGuard::new(alloc_zero_f32(out_len), |v| v.drop_with(alloc));
+    let mut samples = LinearGuard::new(alloc_zero_f32(out_len)?, |v| v.drop_with(alloc));
     buf_audio.download(gpu, backend, samples.as_mut_slice()).map_err(TtsError::Gpu)?;
 
     // Explicitly free every remaining linear GPU buffer and host staging buffer.
@@ -2188,7 +2198,7 @@ pub fn run_vocoder_cpu_reference(
     let ln_beta =
         LinearGuard::new(weights.dequantize_tensor("layernorm.beta")?, |v| v.drop_with(alloc));
 
-    let mut conv_out = LinearGuard::new(alloc_zero_f32(hidden_len), |v| v.drop_with(alloc));
+    let mut conv_out = LinearGuard::new(alloc_zero_f32(hidden_len)?, |v| v.drop_with(alloc));
     kernel_conv1d_exec(
         feats.as_slice(),
         conv_w.as_slice(),
@@ -2202,7 +2212,7 @@ pub fn run_vocoder_cpu_reference(
         },
     )?;
 
-    let mut ln_out = LinearGuard::new(alloc_zero_f32(hidden_len), |v| v.drop_with(alloc));
+    let mut ln_out = LinearGuard::new(alloc_zero_f32(hidden_len)?, |v| v.drop_with(alloc));
     kernel_layer_norm_exec(
         conv_out.as_slice(),
         ln_gamma.as_slice(),
@@ -2217,7 +2227,7 @@ pub fn run_vocoder_cpu_reference(
     )?;
     drop(conv_out);
 
-    let mut gelu_out = LinearGuard::new(alloc_zero_f32(hidden_len), |v| v.drop_with(alloc));
+    let mut gelu_out = LinearGuard::new(alloc_zero_f32(hidden_len)?, |v| v.drop_with(alloc));
     kernel_gelu_exec(
         ln_out.as_slice(),
         feats.as_slice(),
@@ -2232,13 +2242,13 @@ pub fn run_vocoder_cpu_reference(
     drop(ln_out);
 
     let (harm_raw, mag_raw, phase_raw) =
-        project_vocoder_heads(gelu_out.as_slice(), &layout);
+        project_vocoder_heads(gelu_out.as_slice(), &layout)?;
     drop(gelu_out);
     let harm_amps = LinearGuard::new(harm_raw, |v| v.drop_with(alloc));
     let log_mag = LinearGuard::new(mag_raw, |v| v.drop_with(alloc));
     let phase = LinearGuard::new(phase_raw, |v| v.drop_with(alloc));
 
-    let mut exc = LinearGuard::new(alloc_zero_f32(exc_len), |v| v.drop_with(alloc));
+    let mut exc = LinearGuard::new(alloc_zero_f32(exc_len)?, |v| v.drop_with(alloc));
     kernel_harmonic_osc_exec(
         f0s.as_slice(),
         harm_amps.as_slice(),
@@ -2251,7 +2261,7 @@ pub fn run_vocoder_cpu_reference(
         },
     )?;
 
-    let mut audio = LinearGuard::new(alloc_zero_f32(out_len), |v| v.drop_with(alloc));
+    let mut audio = LinearGuard::new(alloc_zero_f32(out_len)?, |v| v.drop_with(alloc));
     kernel_overlap_add_istft_exec(
         log_mag.as_slice(),
         phase.as_slice(),
@@ -2279,8 +2289,6 @@ pub fn run_vocoder_cpu_reference(
     Ok(LinearGuard::dismiss(audio))
 }
 
-fn alloc_zero_f32(len: usize) -> CompactVec<f32> using alloc: Alloc<'_> {
-    let mut v = CompactVec::with_capacity(len);
-    v.resize(len, 0.0_f32);
-    v
+fn alloc_zero_f32(len: usize) -> Result<CompactVec<f32>, TtsError> using alloc: Alloc<'_> {
+    CompactVec::try_from_elem(0.0_f32, len).map_err(TtsError::Allocation)
 }

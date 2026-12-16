@@ -523,7 +523,8 @@ impl Document {
                 if tag == Tag::Source && matched_src.is_none() {
                     let media = self.attr(cid, "media").unwrap_or("");
                     if media_matches_scheme(media, scheme) {
-                        matched_src = self.attr(cid, "srcset").and_then(first_srcset_url);
+                        matched_src = self.attr(cid, "srcset").and_then(first_srcset_url)
+                            .filter(|url| crate::href::safe_href(url) == *url);
                     }
                 } else if tag == Tag::Img && fallback_img.is_none() {
                     fallback_img = Some(cid);
@@ -533,7 +534,8 @@ impl Document {
 
         let img_id = fallback_img;
         let src = matched_src
-            .or_else(|| img_id.and_then(|id| self.attr(id, "src")))
+            .or_else(|| img_id.and_then(|id| self.attr(id, "src"))
+                .filter(|url| crate::href::safe_href(url) == *url))
             .unwrap_or("");
         if src.is_empty() {
             return None;
@@ -551,7 +553,9 @@ impl Document {
 
     /// Resolve a standalone `<img>` element into [`PictureChoice`].
     pub fn resolve_img(&self, img_id: NodeId) -> Option<PictureChoice> using alloc: Alloc<'_> {
-        let src = self.attr(img_id, "src").unwrap_or("");
+        let src = self.attr(img_id, "src")
+            .filter(|url| crate::href::safe_href(url) == *url)
+            .unwrap_or("");
         let alt = self.attr(img_id, "alt").unwrap_or("");
         if src.is_empty() && alt.is_empty() {
             return None;
@@ -624,7 +628,12 @@ pub fn parse_html(src: &str, limits: HtmlLimits) -> Document using alloc: Alloc<
                 if raw.is_empty() {
                     continue;
                 }
-                let decoded = decode_entities(raw);
+                // Script and style are raw text. Title and textarea still decode references.
+                let decoded = if matches!(open.last(), Some(&(_, Tag::Script | Tag::Style))) {
+                    String::from_str(raw)
+                } else {
+                    decode_entities(raw)
+                };
                 let parent = open.last().map_or(NodeId::ROOT, |&(id, _)| id);
                 let _ = doc.append_node(parent, NodeKind::Text(decoded));
             }
@@ -633,7 +642,13 @@ pub fn parse_html(src: &str, limits: HtmlLimits) -> Document using alloc: Alloc<
                 apply_implicit_closes(&mut open, tag);
 
                 // Flattening would expose descendants of non-visual elements as siblings.
-                let opens = !self_closing && !tag.is_void();
+                // HTML ignores a trailing slash on hidden containers and RCDATA elements.
+                // Keep their contents inside the element even for e.g. `<script/>`.
+                let opens = !tag.is_void()
+                    && (!self_closing || tag.is_non_visual() || name.eq_ignore_ascii_case("textarea"));
+                if opens && self_closing {
+                    tok.enter_text_mode(name);
+                }
                 // The root occupies one slot, so open.len() is the incoming element's depth.
                 if opens && open.len() > limits.max_depth {
                     attrs.drop_with(alloc);

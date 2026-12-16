@@ -29,10 +29,12 @@ pub const fn f32_clamp(x: f32, lo: f32, hi: f32) -> f32 {
     }
 }
 
-/// Sanitizes non-finite `f32` values to `0.0` and canonicalizes `-0.0` to `+0.0`.
+/// Map non-finite values, subnormals and both signed zeros to positive zero.
+/// Inspect the exponent so the result is independent of hardware denormal modes.
 #[inline]
 pub const fn f32_sanitize(x: f32) -> f32 {
-    if !x.is_finite() || x == 0.0 {
+    let exponent = x.to_bits() & 0x7f80_0000;
+    if exponent == 0 || exponent == 0x7f80_0000 {
         0.0
     } else {
         x

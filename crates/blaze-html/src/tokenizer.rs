@@ -255,18 +255,18 @@ impl<'src> Tokenizer<'src> {
         }
 
         if !self_closing {
-            if name.eq_ignore_ascii_case("script") {
-                self.raw_text_end = Some("script");
-            } else if name.eq_ignore_ascii_case("style") {
-                self.raw_text_end = Some("style");
-            } else if name.eq_ignore_ascii_case("textarea") {
-                self.raw_text_end = Some("textarea");
-            } else if name.eq_ignore_ascii_case("title") {
-                self.raw_text_end = Some("title");
-            }
+            self.enter_text_mode(name);
         }
 
         Token::StartTag { name, attrs, self_closing }
+    }
+
+    // The HTML tree builder also calls this when it ignores a self-closing flag.
+    // Standalone XML/SVG consumers still see an empty element for `<style/>`.
+    pub(crate) fn enter_text_mode(&mut self, name: &str) {
+        self.raw_text_end = ["script", "style", "textarea", "title"]
+            .into_iter()
+            .find(|tag| name.eq_ignore_ascii_case(tag));
     }
 
     fn skip_ws(&mut self) {

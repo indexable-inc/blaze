@@ -366,6 +366,39 @@ pub fn split_tag(s: &str) -> bool {
 }
 
 #[test]
+fn integer_literals_preserve_exact_values_and_declared_bigints() {
+    let src = r#"
+pub fn mask() -> u32 { 0x__ff32 }
+pub fn count() -> u32 { 0001__2_ }
+pub fn exact() -> u64 { 9_007_199_254_740_992u64 }
+pub fn wide() -> u128 { 9_007_199_254_740_993u128 }
+pub fn fraction() -> f64 { 00_0.2_5f64 }
+"#;
+    run_leak_checked(|cx| with alloc = cx {
+        let opts = JsCompileOpts::ES2024_MODULE;
+        let out = scoped(compile_source_to_js(src, opts).expect("exact literals"));
+        let js = out.js.as_str();
+        assert!(js.contains("return 0xff32;"));
+        assert!(js.contains("return 12;"));
+        assert!(js.contains("return 9007199254740992;"));
+        assert!(js.contains("return 9007199254740993n;"));
+        assert!(js.contains("return 0.25;"));
+        let err = expect_error(
+            "pub fn bad() -> f64 { 1.25unknown }",
+            opts,
+            "an unknown suffix cannot be emitted as JavaScript",
+        );
+        assert!(matches!(err, JsEmitError::UnsupportedSyntax { .. } | JsEmitError::ParseError { .. }));
+        let err = expect_error(
+            "pub fn rounded() -> u64 { 9_007_199_254_740_993u64 }",
+            opts,
+            "a Number literal must preserve all significant bits",
+        );
+        assert!(matches!(err, JsEmitError::UnsupportedSyntax { .. }));
+    });
+}
+
+#[test]
 fn async_cycles_and_compact_declarations() {
     let src = r#"
 pub type Names = CompactVec<CompactString>;

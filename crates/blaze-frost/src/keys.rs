@@ -6,7 +6,7 @@
 use core::fmt;
 use core::num::NonZeroU16;
 
-use crate::group::{GroupElement, Point, Scalar};
+use crate::group::{GroupElement, Point, Scalar, SecretScalar};
 use crate::{FrostError, MAX_PARTICIPANTS, MIN_THRESHOLD, ParticipantId, SCALAR_LEN};
 
 /// A participant's long-lived secret signing share `s_i` (`1 <= s_i < L`).
@@ -375,12 +375,23 @@ pub(crate) fn validate_threshold_params(min_signers: u16, max_signers: u16) -> R
     Ok(())
 }
 
+/// Owns the coefficients from generation through the last share evaluation.
+pub(crate) struct SecretPolynomial(pub(crate) [Scalar; MAX_PARTICIPANTS]);
+
+impl Drop for SecretPolynomial {
+    fn drop(&mut self) {
+        for coeff in &mut self.0 {
+            coeff.zeroize();
+        }
+    }
+}
+
 /// Evaluates a secret polynomial `f(x) = sum_{k=0}^{t-1} coeffs[k] * x^k mod L` using Horner's method.
-pub(crate) fn eval_polynomial(coeffs: &[Scalar], x: ParticipantId) -> Scalar {
+pub(crate) fn eval_polynomial(coeffs: &[Scalar], x: ParticipantId) -> SecretScalar {
     let x_scalar = x.to_scalar();
     let mut acc = Scalar::ZERO;
     for coeff in coeffs.iter().rev() {
         acc = acc.mul(&x_scalar).add(coeff);
     }
-    acc
+    SecretScalar::new(acc)
 }

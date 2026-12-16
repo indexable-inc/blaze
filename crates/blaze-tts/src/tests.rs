@@ -191,6 +191,21 @@ fn klatt_synthesizes_clean_audio_and_valid_wav_pcm16_and_float32() {
         assert_eq!(hdr_f32.byte_rate, SAMPLE_RATE_HZ * 4);
 
         wav_f32.free();
+        let edge = encode_wav(
+            &[
+                -0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY,
+                f32::from_bits(1), f32::from_bits(0x807f_ffff), f32::MIN_POSITIVE,
+            ],
+            WavEncodeOpts {
+                pcm: Pcm { rate: SAMPLE_RATE_HZ, channels: 1 },
+                format: WavFormat::Float32,
+            },
+        )
+        .expect("encode Float32 edge samples");
+        let data = &edge.as_bytes()[WAV_HEADER_BYTES..];
+        assert_eq!(&data[..24], &[0u8; 24]);
+        assert_eq!(&data[24..], &f32::MIN_POSITIVE.to_le_bytes());
+        edge.free();
         wav_pcm.free();
         track.free();
         plan.free();

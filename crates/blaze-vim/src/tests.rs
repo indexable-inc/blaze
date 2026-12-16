@@ -227,6 +227,8 @@ fn pluggable_shell_and_custom_text_objects() {
         }
     }
     let custom = ChainObjects { primary: AtTag, fallback: BuiltinObjects };
+    assert_eq!(custom.resolve("", 0, ObjectScope::Inner, '@', 1), None);
+    assert_eq!(custom.resolve("猫", 0, ObjectScope::Inner, '@', 1), None);
     let mut tbuf = OwnedBuf::from_str_in("ping @alice today", alloc);
     let mut tvim = VimMachine::new(VimOpts::default(), alloc);
     feed_str(&mut tvim, &mut tbuf, &custom, "f@ci@bob\x1b");
@@ -256,6 +258,44 @@ fn visual_multiline_registers_and_bracket_jump() {
     let mut v2 = VimMachine::new(VimOpts::default(), alloc);
     feed_str(&mut v2, &mut b2, &BuiltinObjects, "f(d%");
     assert_eq!(b2.as_str(), "fn f {}");
+}
+
+#[test]
+fn failed_edits_leave_multibyte_text_and_history_intact() {
+    let alloc = test_alloc();
+    let mut buf = OwnedBuf::from_str_in("猫λ\nnext", alloc);
+    let mut vim = VimMachine::new(VimOpts::default(), alloc);
+    feed_str(&mut vim, &mut buf, &BuiltinObjects, "ldT猫d;2rX");
+    assert_eq!(buf.text(), "猫λ\nnext");
+    assert!(!vim.undo(&mut buf));
+}
+
+#[test]
+fn repeated_till_skips_stationary_matches() {
+    let alloc = test_alloc();
+    let mut buf = OwnedBuf::from_str_in("a猫b猫c", alloc);
+    let mut vim = VimMachine::new(VimOpts::default(), alloc);
+    feed_str(&mut vim, &mut buf, &BuiltinObjects, "t猫d;");
+    assert_eq!(buf.text(), "猫c");
+    feed_str(&mut vim, &mut buf, &BuiltinObjects, "u$T猫;");
+    assert_eq!(vim.cursor(), "a猫".len());
+}
+
+#[test]
+fn edits_follow_unicode_case_and_late_quote_boundaries() {
+    let alloc = test_alloc();
+    let mut buf = OwnedBuf::from_str_in("ſab", alloc);
+    let mut vim = VimMachine::new(VimOpts::default(), alloc);
+    feed_str(&mut vim, &mut buf, &BuiltinObjects, "~x");
+    assert_eq!(buf.text(), "Sb");
+
+    let line = concat!(
+        "''''''''''''''''", "''''''''''''''''", "''''''''''''''''", "''''''''''''''''", "'猫'",
+    );
+    let mut quoted = OwnedBuf::from_str_in(line, alloc);
+    feed_str(&mut vim, &mut quoted, &BuiltinObjects, "$di'");
+    assert_eq!(quoted.text().len(), line.len() - '猫'.len_utf8());
+    assert!(!quoted.text().contains('猫'));
 }
 
 #[test]

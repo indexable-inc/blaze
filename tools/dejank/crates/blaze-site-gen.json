@@ -1,7 +1,7 @@
 {
   "crate": "blaze-site-gen",
   "status": "clean",
-  "wave": 1,
+  "wave": 2,
   "last_pr": 3894,
   "fixed": [
     {
@@ -48,6 +48,7 @@
     "notes": "Clean split between sans-IO library core and thin bstd::fs CLI driver in main.rs."
   },
   "conclusions": [
+    "H111 source review. Links, URL attributes and font sources use the identical crate-local src/href.rs policy. Generation validates mount, origin and routes before joining metadata and sitemap URLs. Quoted font strings and inline JSON use context-specific escapes.",
     "Deterministic page declaration order and UTF-8-safe syntax highlighter advancement verified (#3894).",
     "Preserves #![no_std] library core, #![forbid(unsafe_code)], explicit allocators, and Stage-0 compatibility (#3894)."
   ]

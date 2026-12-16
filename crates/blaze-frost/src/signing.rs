@@ -14,7 +14,6 @@
 //!   [`blaze_ed25519::verify`].
 
 use core::fmt;
-use core::mem;
 use core::num::NonZeroU16;
 
 use crate::group::{GroupElement, Point, Scalar, SecretScalar, ct_bytes_eq, lagrange_coefficient};
@@ -41,8 +40,8 @@ pub struct SigningNonces {
     identifier: ParticipantId,
     verifying_share: VerifyingShare,
     group_public_key: GroupElement,
-    hiding: Scalar,
-    binding: Scalar,
+    hiding: SecretScalar,
+    binding: SecretScalar,
     commitments: SigningCommitments,
 }
 
@@ -57,26 +56,6 @@ impl SigningNonces {
     #[must_use]
     pub const fn commitments(&self) -> SigningCommitments {
         self.commitments
-    }
-
-    /// Consumes these nonces by value, moving `(hiding, binding)` into RAII zeroizing guards so
-    /// every exit path of [`sign`] clears secret nonces.
-    fn consume(
-        mut self,
-    ) -> (SecretScalar, SecretScalar, SigningCommitments, VerifyingShare, GroupElement) {
-        let hiding = mem::replace(&mut self.hiding, Scalar::ZERO);
-        let binding = mem::replace(&mut self.binding, Scalar::ZERO);
-        let commitments = self.commitments;
-        let verifying_share = self.verifying_share;
-        let group_public_key = self.group_public_key;
-        (SecretScalar::new(hiding), SecretScalar::new(binding), commitments, verifying_share, group_public_key)
-    }
-}
-
-impl Drop for SigningNonces {
-    fn drop(&mut self) {
-        self.hiding.zeroize();
-        self.binding.zeroize();
     }
 }
 
@@ -199,33 +178,17 @@ pub fn commit(
         return Err(FrostError::InvalidEntropy);
     }
 
-    let mut d = h3_nonce(&rand_d, key_package.signing_share().as_scalar());
-    let mut e = h3_nonce(&rand_e, key_package.signing_share().as_scalar());
+    let secret = key_package.signing_share().as_scalar();
+    let d = SecretScalar::new(h3_nonce(&rand_d, secret));
+    let e = SecretScalar::new(h3_nonce(&rand_e, secret));
     crate::group::zeroize_bytes(&mut rand_d);
     crate::group::zeroize_bytes(&mut rand_e);
 
-    if d.is_zero() || e.is_zero() {
-        d.zeroize();
-        e.zeroize();
+    if d.as_scalar().is_zero() | e.as_scalar().is_zero() {
         return Err(FrostError::ZeroNonce);
     }
-
-    let hiding = match GroupElement::mul_base(&d) {
-        Ok(elem) => elem,
-        Err(err) => {
-            d.zeroize();
-            e.zeroize();
-            return Err(err);
-        }
-    };
-    let binding = match GroupElement::mul_base(&e) {
-        Ok(elem) => elem,
-        Err(err) => {
-            d.zeroize();
-            e.zeroize();
-            return Err(err);
-        }
-    };
+    let hiding = GroupElement::mul_base(d.as_scalar())?;
+    let binding = GroupElement::mul_base(e.as_scalar())?;
 
     let commitments =
         SigningCommitments { identifier: key_package.identifier(), hiding, binding };
@@ -290,12 +253,11 @@ pub fn sign(
     key_package: &KeyPackage,
     signing_package: &SigningPackage<'_>,
 ) -> Result<SignatureShare, FrostError> {
-    let (hiding, binding, own_commitments, nonce_verifying_share, nonce_group_pk) =
-        nonces.consume();
+    let own_commitments = nonces.commitments;
     let my_id = key_package.identifier();
     if own_commitments.identifier != my_id
-        || nonce_verifying_share != key_package.verifying_share()
-        || nonce_group_pk != key_package.group_public_key()
+        || nonces.verifying_share != key_package.verifying_share()
+        || nonces.group_public_key != key_package.group_public_key()
     {
         return Err(FrostError::CommitmentMismatch(my_id));
     }
@@ -335,11 +297,12 @@ pub fn sign(
     let lambda_i = lagrange_coefficient(my_id, &ids[..commitments.len()])?;
     let rho_i = binding_factors[my_idx];
 
-    let secret = SecretScalar::new(*key_package.signing_share().as_scalar());
-    let z_i = hiding
+    let secret = key_package.signing_share().as_scalar();
+    let z_i = nonces
+        .hiding
         .as_scalar()
-        .add(&binding.as_scalar().mul(&rho_i))
-        .add(&lambda_i.mul(secret.as_scalar()).mul(&challenge));
+        .add(&nonces.binding.as_scalar().mul(&rho_i))
+        .add(&lambda_i.mul(secret).mul(&challenge));
 
     Ok(SignatureShare { identifier: my_id, share: z_i })
 }

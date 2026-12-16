@@ -49,11 +49,28 @@ pub fn render_all<'a>(
     inputs: &BuildInputs<'_>,
     alloc: Alloc<'a>,
 ) -> Result<OwnVec<GeneratedFile<'a>, Alloc<'a>>, SiteGenError> {
-    let served = sw
+    let mut served = sw
         .world
         .get::<Served>(sw.site_root)?
         .copied()
         .unwrap_or(Served { origin: "https://ix.dev", base: "/blaze" });
+    // Canonical, Open Graph and sitemap URLs concatenate these components.
+    // Require an absolute web origin and a local mount path before joining.
+    if !served.origin.is_empty() {
+        let Some((scheme, host)) = served.origin.split_once("://") else {
+            return Err(SiteGenError::InvalidData { what: "site origin" });
+        };
+        let host = host.trim_end_matches('/');
+        if crate::href::safe_href(served.origin) != served.origin
+            || !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+            || host.is_empty() || host.contains(['/', '?', '#', '@', ' '])
+        {
+            return Err(SiteGenError::InvalidData { what: "site origin" });
+        }
+        served.origin = served.origin.trim_end_matches('/');
+    }
+    served.base = crate::html::mount_path(served.base)
+        .ok_or(SiteGenError::InvalidData { what: "site base" })?;
 
     let mut files: OwnVec<GeneratedFile<'a>, Alloc<'a>> = OwnVec::with_capacity_in(24, alloc);
 
@@ -88,6 +105,9 @@ pub fn render_all<'a>(
             .get::<PageRoute>(page_ent)?
             .copied()
             .ok_or(SiteGenError::MissingEntity { path: "PageRoute" })?;
+        if !route.url.starts_with('/') || crate::href::safe_href(route.url) != route.url {
+            return Err(SiteGenError::InvalidData { what: "page route" });
+        }
         let title = sw
             .world
             .get::<Title>(page_ent)?
@@ -166,6 +186,10 @@ fn push_json_str<'a>(out: &mut OwnString<Alloc<'a>>, s: &str) {
     for ch in s.chars() {
         match ch {
             '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),

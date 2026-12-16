@@ -241,7 +241,7 @@ fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, TtsError> {
 }
 
 /// Deterministically encodes interleaved `f32` audio samples (`[-1.0, 1.0]`) into a RIFF/WAVE
-/// buffer using explicit `alloc`.
+/// buffer using explicit `alloc`. Non-finite and subnormal samples encode as silence.
 pub fn encode_wav(
     samples: &[f32],
     opts: WavEncodeOpts,
@@ -301,8 +301,7 @@ pub fn encode_wav(
         WavFormat::Float32 => {
             for &s in samples {
                 let clean = f32_clamp(f32_sanitize(s), -1.0, 1.0);
-                let canon = if clean == 0.0 { 0.0_f32 } else { clean };
-                out.extend_from_slice(&canon.to_le_bytes());
+                out.extend_from_slice(&clean.to_le_bytes());
             }
         }
     }
