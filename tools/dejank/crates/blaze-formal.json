@@ -1,0 +1,46 @@
+{
+  "crate": "blaze-formal",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3932,
+  "fixed": [
+    {
+      "pr": 3910,
+      "lane": "H35",
+      "severity": "P0",
+      "summary": "Harden integer octagon closure/overflow, fail-closed SCT bounds, guard-aware TV canonicalization, complete-prefix CEGAR gating, rely-guarantee stabilization, and stuttering divergence checks",
+      "mechanism": "Fixed tight integer octagon closure, strengthening, narrowing, bottom propagation, and checked overflow in octagon.rs; added fail-closed SCT closure bounds in sct.rs; implemented guard-aware branch/select canonicalization and malformed-SSA rejection in tv.rs; gated CEGAR safety proofs on complete prefixes with multi-interpolant discovery in cegar.rs; made rely-guarantee stabilization fail-closed in rely_guarantee.rs; added bounded stuttering simulation and divergence detection in stutter.rs.",
+      "files": [
+        "crates/blaze-formal/src/cegar.rs",
+        "crates/blaze-formal/src/octagon.rs",
+        "crates/blaze-formal/src/rely_guarantee.rs",
+        "crates/blaze-formal/src/sct.rs",
+        "crates/blaze-formal/src/stutter.rs",
+        "crates/blaze-formal/src/tests.rs",
+        "crates/blaze-formal/src/tv.rs"
+      ]
+    },
+    {
+      "pr": 3932,
+      "lane": "H76",
+      "severity": "P1",
+      "summary": "Migrate all 11 BrandedAlloc::new call sites to sound generative BrandedAlloc::scope",
+      "mechanism": "Replaced the 1 production BrandedAlloc::new call in cegar.rs and all 10 test call sites in tests.rs with BrandedAlloc::scope and removed unused with_brand imports, eliminating all remaining unguarded brand construction in blaze-formal.",
+      "files": [
+        "crates/blaze-formal/src/cegar.rs",
+        "crates/blaze-formal/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained #![no_std] formal verification analyses (octagon, SCT, TV, CEGAR, rely-guarantee, stuttering simulation) over blaze-own; clean after H35 (#3910) and H76 BrandedAlloc::scope migration + formal/verify/tool-prove/qtt seam audit (#3932)."
+  },
+  "conclusions": [
+    "Octagon, SCT, TV, CEGAR, rely-guarantee, and stuttering simulation analyses fail closed on overflow, malformed SSA, incomplete prefixes, and bound exhaustion (#3910).",
+    "All 11 BrandedAlloc::new call sites in blaze-formal are migrated to sound generative BrandedAlloc::scope, and all 8 formal hash domains are verified distinct from blaze-verify's 15 domains (#3932).",
+    "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3910, #3932)."
+  ]
+}

@@ -1,0 +1,32 @@
+{
+  "crate": "blaze-qtt",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3932,
+  "fixed": [
+    {
+      "pr": 3910,
+      "lane": "H35",
+      "severity": "P0",
+      "summary": "Harden QTT multiplicity scaling and post-erasure validation, checked Bellman-Ford refinement checking, and lexicographic termination analysis",
+      "mechanism": "Fixed QTT multiplicity scaling, unreachable-statement handling, and post-erasure validation in qtt.rs; hardened refinement checking with checked arithmetic, floor-division Bellman-Ford, and fail-closed capacity/fuel/memoized implication-premise handling in refine.rs; repaired component-wise lexicographic termination checks and arena-reuse safety in termination.rs.",
+      "files": [
+        "crates/blaze-qtt/src/qtt.rs",
+        "crates/blaze-qtt/src/refine.rs",
+        "crates/blaze-qtt/src/termination.rs",
+        "crates/blaze-qtt/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained #![no_std] quantitative type theory, refinement, and termination checker with zero `as` casts; clean after H35 (#3910) and H76 cross-crate formal/verify/tool-prove/qtt seam audit (#3932)."
+  },
+  "conclusions": [
+    "QTT multiplicity scaling, post-erasure validation, checked floor-div Bellman-Ford refinement discharging, and lexicographic termination checks fail closed on capacity/fuel exhaustion (#3910).",
+    "Cross-crate audit in H76 (#3932) confirmed zero split-brain QTT/refinement conversion drift and zero BrandedAlloc::new usage.",
+    "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3910, synced in #3932)."
+  ]
+}

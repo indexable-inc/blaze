@@ -1,0 +1,58 @@
+{
+  "crate": "blaze-check",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3932,
+  "fixed": [
+    {
+      "pr": 3910,
+      "lane": "H35",
+      "severity": "P0",
+      "summary": "Harden C++20/Rust release-sequence & SC memory-model soundness, atomic/UnsafeCell modeling, DPOR scheduling/replay, and timed-park overflow handling",
+      "mechanism": "Fixed release-sequence and sequentially consistent memory-model tracking in rt/memory.rs and clock.rs; modeled CAS/weak/fetch_update/get_mut atomics and callback-scoped UnsafeCell access; repaired DPOR dependency/eligibility/preemption/replay/PCT-priority invariants and centralized unwind-safe scheduling and DPOR release tracking; fixed timed park and Duration::MAX overflow across rt/locks.rs, sync/lock.rs, sync/lock/lot.rs, sync/once.rs, thread.rs, linear.rs, and coro.rs.",
+      "files": [
+        "crates/blaze-check/src/cell.rs",
+        "crates/blaze-check/src/clock.rs",
+        "crates/blaze-check/src/coro.rs",
+        "crates/blaze-check/src/explore.rs",
+        "crates/blaze-check/src/explore/search.rs",
+        "crates/blaze-check/src/explore/search/tests.rs",
+        "crates/blaze-check/src/lib.rs",
+        "crates/blaze-check/src/linear.rs",
+        "crates/blaze-check/src/path.rs",
+        "crates/blaze-check/src/path/schedules.rs",
+        "crates/blaze-check/src/rt.rs",
+        "crates/blaze-check/src/rt/locks.rs",
+        "crates/blaze-check/src/rt/memory.rs",
+        "crates/blaze-check/src/sync/atomic.rs",
+        "crates/blaze-check/src/sync/lock.rs",
+        "crates/blaze-check/src/sync/lock/lot.rs",
+        "crates/blaze-check/src/sync/once.rs",
+        "crates/blaze-check/src/tests.rs",
+        "crates/blaze-check/src/thread.rs"
+      ]
+    },
+    {
+      "pr": 3932,
+      "lane": "H76",
+      "severity": "P1",
+      "summary": "Reject over-budget replay schedules in Path::replay instead of silently raising the configured branch limit",
+      "mechanism": "Enforced decoded branch-count checks against the configured max bound inside Path::replay and preserved max unchanged instead of widening it with max.max(branches.len()); added regression test coverage in explore/search/tests.rs.",
+      "files": [
+        "crates/blaze-check/src/explore/search/tests.rs",
+        "crates/blaze-check/src/path.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained deterministic concurrency model checker (DPOR/PCT/memory model/replay); clean after H35 (#3910) and H76 cross-crate check/sim replay seam audit (#3932)."
+  },
+  "conclusions": [
+    "C++20/Rust release-sequence, SC ordering, atomic/UnsafeCell tracking, unwind-safe DPOR scheduling, and timed-park overflow paths are hardened (#3910).",
+    "Path::replay enforces the configured max branch budget fail-closed before execution, matching deterministic replay budget expectations alongside blaze-sim (#3932).",
+    "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3910, #3932)."
+  ]
+}
