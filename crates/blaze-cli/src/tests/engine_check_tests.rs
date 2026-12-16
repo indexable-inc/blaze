@@ -119,6 +119,13 @@ pub(super) fn boxed<T>(make: impl FnOnce() -> T) -> std::boxed::Box<T> {
 
 pub(super) fn engine_view(cx: &bstd::Cx, io: &Io, opts: engine_check::Opts<'static>, view: View) -> (std::vec::Vec<(std::string::String, std::string::String)>, engine_check::Checked) {
     let fresh = opts.fresh;
+    try_engine_view(cx, io, opts, view).unwrap_or_else(|error| panic!("engine-check (fresh {fresh}) answers: {error:?}"))
+}
+
+fn try_engine_view(
+    cx: &bstd::Cx, io: &Io, opts: engine_check::Opts<'static>, view: View,
+) -> Result<(std::vec::Vec<(std::string::String, std::string::String)>, engine_check::Checked), CliError> {
+    let fresh = opts.fresh;
     let frame = cx.frame();
     let root = io.need_fs().expect("files").open_dir(cx, &Path::new("ws").expect("a path")).expect("open");
     let out = io.need_out().expect("out");
@@ -130,14 +137,11 @@ pub(super) fn engine_view(cx: &bstd::Cx, io: &Io, opts: engine_check::Opts<'stat
     let mut rng = io.need_rng().expect("rng");
     let args = io.args();
     let net = io.net();
-    let checked = match engine_check::check(cx, &fs, &host, &mut rng, args.as_ref(), net.as_ref(), &root, opts, &mut shown, &mut phases, &out, &err) {
-        Ok(checked) => checked,
-        Err(error) => panic!("engine-check (fresh {fresh}) answers: {error:?}"),
-    };
+    let checked = engine_check::check(cx, &fs, &host, &mut rng, args.as_ref(), net.as_ref(), &root, opts, &mut shown, &mut phases, &out, &err)?;
     // Every body's file is a member's: none "in files no crate holds" (engine_bodies.rs `reached`).
     assert_eq!(checked.ownerless.0, 0, "bodies in files no member crate holds (fresh {fresh}): first files {:?}", checked.ownerless.1);
     let ids = shown.listed.iter().map(|l| (l.code().to_owned(), l.id.as_str().to_owned())).collect();
-    (ids, checked)
+    Ok((ids, checked))
 }
 
 /// Every phase entered each task it planned, once.
@@ -3266,6 +3270,34 @@ fn check_after_run_reuses_own_scoped_base() {
     );
 }
 
+fn write_dep_and_app(io: &Io) {
+    write(
+        io,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"dep\", \"app\"]\nresolver = \"2\"\n",
+    );
+    write(
+        io,
+        "dep/Cargo.toml",
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write(
+        io,
+        "dep/src/lib.rs",
+        "pub fn d1() -> u32 { 1 }\npub fn d2() -> u32 { 2 }\npub fn d3() -> u32 { 3 }\npub fn d4() -> u32 { d1() + d2() + d3() }\n",
+    );
+    write(
+        io,
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    );
+    write(
+        io,
+        "app/src/main.rs",
+        "fn helper() -> u32 { dep::d4() }\nfn main() { let _ = helper(); }\n",
+    );
+}
+
 /// Layered scoped checks (`blaze check -p dep` -> `blaze check -p app` -> `blaze build -p app
 /// --bin app`, i.e. `CheckScope::Test` -> `CheckScope::Test` -> `CheckScope::Export`) must adopt
 /// this checkout's richest warm `OwnScoped` base instead of falling back to `tool-base` and
@@ -3273,31 +3305,7 @@ fn check_after_run_reuses_own_scoped_base() {
 #[test]
 fn scoped_check_and_export_reuse_prior_own_scoped_base() {
     let io = Io::simulated(SimWorld::new(42, Limits::USUAL));
-    write(
-        &io,
-        "Cargo.toml",
-        "[workspace]\nmembers = [\"dep\", \"app\"]\nresolver = \"2\"\n",
-    );
-    write(
-        &io,
-        "dep/Cargo.toml",
-        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-    );
-    write(
-        &io,
-        "dep/src/lib.rs",
-        "pub fn d1() -> u32 { 1 }\npub fn d2() -> u32 { 2 }\npub fn d3() -> u32 { 3 }\npub fn d4() -> u32 { d1() + d2() + d3() }\n",
-    );
-    write(
-        &io,
-        "app/Cargo.toml",
-        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
-    );
-    write(
-        &io,
-        "app/src/main.rs",
-        "fn helper() -> u32 { dep::d4() }\nfn main() { let _ = helper(); }\n",
-    );
+    write_dep_and_app(&io);
 
     // 1. Warm `dep` in its own scoped root (`CheckScope::Test { packages: &["dep"] }`).
     let mut dep_opts = opts(&io, 2, false);
@@ -3385,8 +3393,12 @@ fn stats_and_daemon_transport_share_the_check_answer() {
     };
     typed_crates(&io, Typed::Wrong);
     assert_eq!(run(true), Status::FAILED);
-    assert!(profile(&io).contains("certificate missed: no readable pointer and lines"));
+    let failed = profile(&io);
+    assert!(failed.contains("certificate missed: no readable pointer and lines"));
+    assert!(failed.contains("driver: phases ("));
+    assert!(failed.contains("entered because"));
     assert_eq!(run(false), Status::FAILED);
+    assert!(profile(&io).contains("driver: certificate"));
     assert!(profile(&io).contains("certificate stood"));
     typed_crates(&io, Typed::Plain);
     assert_eq!(run(false), Status::OK);
@@ -3559,27 +3571,17 @@ pub fn unsupported() -> u32 { "not-a-u32" }
     );
 }
 
-/// Rule 43 end-to-end DST: a poisoned stored answer whose pointer, `.answer`, and `.reach` roots
-/// are all live (`verify_reach_roots` passes) while a standing `CrateScope` record it lists is
-/// missing from the store MUST be detected BEFORE `Stage::Heads` runs or any incomplete output is
-/// printed, cleanly recovered via `StoredRecovery` (`SkipOwn` -> `Fresh`), rebuilt with 0 errors
-/// and 0 unchecked items, and hit a clean warm certificate on the immediate next `blaze check`.
-#[test]
-fn stale_missing_names_record_recovers_cleanly_with_zero_unchecked_items_and_warm_cert() {
+/// Change a stored answer while retaining its rows, lines, checkout leaves and live reach roots.
+fn corrupt_answer(
+    io: &Io,
+    scope: engine_check::CheckScope<'_>,
+    change: impl FnOnce(&mut blaze_engine::pages::Kept<'_>),
+) {
     use blaze_cas::plain::{ROOT_LIFE_NS, Settings};
-    use blaze_drive::{Key, Kind};
+    use blaze_drive::Key;
     use blaze_ids::ContentId;
     use crate::store::Store as _;
 
-    let io = Io::simulated(SimWorld::new(97, Limits::USUAL));
-    three_crates(&io);
-    let (first_ids, first) = engine_from(&io, 2, false);
-    assert!(first.entered > 0, "cold check must enter tasks");
-    assert_eq!(first.status, bstd::entry::Status::OK, "cold check must succeed");
-
-    // Rewrite this checkout's stored answer so its pointer, `.answer`, and `.reach` roots stay
-    // completely live, while one standing `CrateScope` row's record key points to an unheld key
-    // (simulating an interrupted/poisoned stored answer whose `Names` record is absent).
     let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
     let frame = cx.frame();
     let erased = blaze_own::Erased::new(frame);
@@ -3588,7 +3590,7 @@ fn stale_missing_names_record_recovers_cleanly_with_zero_unchecked_items_and_war
     let err = io.need_err().expect("err");
     let heap = blaze_own::testing::heap();
     let alloc = heap.shared();
-    let answer_root = crate::engine_answer::root_name("ws", frame);
+    let answer_root = crate::engine_answer::scoped_root_name("ws", scope, frame);
     let reach_root = bstd::mem::format_in!(frame, "{}.{}", answer_root.as_str(), crate::engine_answer::REACH_ROOT);
     let answer_index_root = bstd::mem::format_in!(frame, "{}.{}", answer_root.as_str(), crate::engine_answer::ANSWER_ROOT);
     let store_home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
@@ -3610,17 +3612,7 @@ fn stale_missing_names_record_recovers_cleanly_with_zero_unchecked_items_and_war
             alloc,
         )
         .expect("decode stored answer");
-        let poisoned_scopes: std::vec::Vec<_> = decoded
-            .records
-            .keys()
-            .copied()
-            .filter(|n| n.kind == Kind::CrateScope)
-            .collect();
-        assert!(!poisoned_scopes.is_empty(), "cold check must record at least one CrateScope");
-        let unheld_scope_key = Key(ContentId::of("poisoned missing cratescope", b"absent-record"));
-        for scope in poisoned_scopes {
-            decoded.records.insert(scope, unheld_scope_key);
-        }
+        change(&mut decoded);
 
         let encoded = blaze_engine::pages::encode(&decoded, None, alloc);
         for (k, b) in encoded.puts.iter() {
@@ -3656,12 +3648,12 @@ fn stale_missing_names_record_recovers_cleanly_with_zero_unchecked_items_and_war
         ptr_bytes.extend_from_slice(&[0u8; 32 * blaze_engine::pages::HeaderPages::COUNT]);
         ptr_bytes.extend_from_slice(ptr.journal.bytes());
         let sealed = crate::seal::seal(&ptr_bytes, ptr.leaves_bytes, frame).expect("seal poisoned pointer");
-        let new_ptr_key = Key(ContentId::of("blaze-cli engine answer pointer 1", &sealed));
+        let new_ptr_key = Key(ContentId::of("blaze-cli engine-check pointer", &sealed));
         store.put_local(&cx, new_ptr_key, &sealed).expect("put poisoned pointer");
         lent.root_through(reach_root.as_str(), &page_indexes, ROOT_LIFE_NS).expect("pin poisoned reach");
         lent.root_through(answer_index_root.as_str(), &[answer_idx], ROOT_LIFE_NS).expect("pin poisoned answer");
         store.pin(answer_root.as_str(), &[new_ptr_key]).expect("pin poisoned pointer");
-        // Drop workspace bases so `StoredRecovery` exercises full recovery (`SkipOwn` -> `Fresh`).
+        // Keep a healthy workspace fallback from masking the planted hole.
         for (name, _) in lent.roots() {
             if name.starts_with("engine.bases") {
                 lent.unroot(name.as_str());
@@ -3669,6 +3661,183 @@ fn stale_missing_names_record_recovers_cleanly_with_zero_unchecked_items_and_war
         }
         lent.commit().expect("commit poisoned answer");
     }
+}
+
+#[test]
+fn scoped_fallback_orders_by_coverage_then_tools_then_generation() {
+    use engine_check::fallback_rank;
+    let unrelated = fallback_rank(4, 0, true, 100);
+    let partial = fallback_rank(4, 3, false, 1);
+    let complete = fallback_rank(4, 4, false, 1);
+    assert!(complete > partial && partial > unrelated);
+    assert!(fallback_rank(4, 3, true, 1) > fallback_rank(4, 3, false, 100));
+    assert!(fallback_rank(4, 3, true, 2) > fallback_rank(4, 3, true, 1));
+    assert!(partial > fallback_rank(0, 0, true, 100));
+}
+
+#[test]
+fn app_prefers_its_dependency_to_a_larger_unrelated_answer() {
+    use engine_check::CheckScope;
+    let io = Io::simulated(SimWorld::new(95, Limits::USUAL));
+    write_dep_and_app(&io);
+    write(&io, "Cargo.toml", "[workspace]\nmembers = [\"dep\", \"app\", \"other\"]\nresolver = \"2\"\n");
+    write(&io, "other/Cargo.toml", "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+    write(&io, "other/src/lib.rs", "pub mod one; pub mod two; pub mod three;\n");
+    for module in ["one", "two", "three"] {
+        write(&io, &std::format!("other/src/{module}.rs"), "pub fn unrelated() -> u8 { 0 }\n");
+    }
+    let selections: [&'static [&'static str]; 2] = [&["dep"], &["other"]];
+    for packages in selections {
+        let mut warm = opts(&io, 2, false);
+        warm.scope = CheckScope::Test { packages, bin: None, bin_roots: &[] };
+        let (ids, _) = engine_opts(&io, warm);
+        assert!(ids.is_empty());
+    }
+    let mut app = opts(&io, 2, false);
+    app.scope = CheckScope::Test { packages: &["app"], bin: None, bin_roots: &[] };
+    let (ids, checked) = engine_opts(&io, app);
+    assert!(ids.is_empty() && checked.from_last);
+    assert_eq!(checked.stages[blaze_engine::Stage::Bodies.index()].entered, 2, "only app should enter");
+}
+
+#[test]
+fn scoped_ready_requires_overlap_and_refuses_blocking_debt() {
+    use crate::engine_ready_edit::{Chosen, DriverFacts, PhasesWhy, StoredBase, choose_driver};
+    use blaze_engine::pages::{self, Kept, Sealed};
+    let alloc = blaze_own::testing::heap().shared();
+    let encoded = pages::encode(&Kept::new_in(alloc), None, alloc);
+    let get = |key| encoded.puts.iter().find(|(k, _)| *k == key).map(|(_, bytes)| Sealed::hashed(key, bytes));
+    let mut root = pages::decode_root_with(get(encoded.root).expect("root").expect("seal"), get, alloc).expect("directory");
+    let decide = |root: &pages::Root<'_>, overlap, lines| {
+        let facts = DriverFacts {
+            forced: None, root: Some(root), base: StoredBase::ScopedNarrow { overlap },
+            changed: &[], stood: true, lines,
+        };
+        choose_driver(&facts, || panic!("no scripts")).expect("decision").expect("auto")
+    };
+    assert_eq!(decide(&root, 0, true), Chosen::Phases(PhasesWhy::ScopedCoverage));
+    assert_eq!(decide(&root, 1, false), Chosen::Phases(PhasesWhy::NoLines));
+    assert_eq!(decide(&root, 1, true), Chosen::Wake { files: 0 });
+    let name = blaze_drive::Name::unit_graph();
+    root.owed_tasks.insert(name, blaze_engine::Planned {
+        name, file: name, source: blaze_ids::ContentId([0; 32]), phase: blaze_engine::Phase::new(blaze_engine::Stage::Units, 1),
+    });
+    assert_eq!(decide(&root, 1, true), Chosen::Phases(PhasesWhy::Owed { tasks: 1, cells: 0 }));
+}
+
+#[test]
+fn scoped_ready_repairs_only_the_unbacked_body() {
+    use crate::engine_ready_edit::Driver;
+    let io = Io::simulated(SimWorld::new(97, Limits::USUAL));
+    write_dep_and_app(&io);
+    let scope = engine_check::CheckScope::Test { packages: &["app"], bin: None, bin_roots: &[] };
+    let mut warm = opts(&io, 2, false);
+    warm.scope = scope;
+    let (ids, _) = engine_opts(&io, warm);
+    assert!(ids.is_empty());
+    corrupt_answer(&io, scope, |decoded| {
+        let body = decoded.records.keys().copied().find(|n| n.kind == blaze_drive::Kind::BodyCheck).expect("a body");
+        assert!(decoded.records.remove(&body).is_some());
+    });
+    // Different pointer name, identical selected targets and graph.
+    let mut next = opts(&io, 2, false);
+    next.scope = engine_check::CheckScope::Test { packages: &["app"], bin: Some("app"), bin_roots: &[] };
+    next.driver = Some(Driver::Ready);
+    let (ids, checked) = engine_opts(&io, next);
+    assert!(ids.is_empty() && checked.from_last && !checked.certified);
+    assert_eq!(checked.stages[blaze_engine::Stage::Bodies.index()].entered, 1);
+    assert!(profile(&io).contains("driver: ready"));
+}
+
+#[test]
+fn refused_scoped_widening_replaces_the_previous_profile() {
+    use crate::engine_ready_edit::{Driver, PhasesWhy, ReadyRefused};
+    let io = Io::simulated(SimWorld::new(93, Limits::USUAL));
+    write_dep_and_app(&io);
+    let mut warm = opts(&io, 2, false);
+    warm.scope = engine_check::CheckScope::Test { packages: &["dep"], bin: None, bin_roots: &[] };
+    let _ = engine_opts(&io, warm);
+    let mut next = opts(&io, 2, false);
+    next.scope = engine_check::CheckScope::Test { packages: &["app"], bin: None, bin_roots: &[] };
+    next.driver = Some(Driver::Ready);
+    let cx = io.cx(BUDGET, TASK_FRAME).expect("context");
+    let result = try_engine_view(&cx, &io, next, View::Person);
+    assert!(matches!(result, Err(CliError::EngineCheck(engine_check::EngineCheckError::ReadyRefused(
+        ReadyRefused::Root(PhasesWhy::ScopedCoverage)
+    )))));
+    let text = profile(&io);
+    for part in ["driver: ready refused", PhasesWhy::ScopedCoverage.words(), "scope: overlap=", "certificate missed:", "uncovered=", "entered because"] {
+        assert!(text.contains(part), "missing {part} in {text}");
+    }
+}
+
+#[test]
+fn widening_repairs_a_missing_signature_and_reuses_standing_bodies() {
+    use blaze_engine::Stage;
+    use crate::engine_check::CheckScope;
+
+    let widen = |remove_record: bool| {
+        let io = Io::simulated(SimWorld::new(97, Limits::USUAL));
+        write_dep_and_app(&io);
+        let mut dep = opts(&io, 2, false);
+        let scope = CheckScope::Test { packages: &["dep"], bin: None, bin_roots: &[] };
+        dep.scope = scope;
+        let (ids, narrow) = engine_opts(&io, dep);
+        assert!(ids.is_empty());
+        assert!(narrow.stages[Stage::Bodies.index()].entered >= 4);
+        corrupt_answer(&io, scope, |decoded| {
+            let sig = decoded.records.keys().copied().find(|name| name.kind == blaze_drive::Kind::Signature)
+                .expect("dep produced a Signature");
+            assert!(decoded.answer.rows.contains_key(&sig));
+            if remove_record {
+                assert!(decoded.records.remove(&sig).is_some());
+            }
+        });
+
+        let mut app = opts(&io, 2, false);
+        app.scope = CheckScope::Test { packages: &["app"], bin: None, bin_roots: &[] };
+        let (ids, widened) = engine_opts(&io, app);
+        assert!(ids.is_empty());
+        assert_eq!(widened.status, bstd::entry::Status::OK);
+        assert!(widened.from_last && !widened.certified);
+        assert_eq!(widened.failures, 0);
+        assert_eq!(widened.stages[Stage::Bodies.index()].entered, 2, "only app bodies enter");
+        widened.stages[Stage::Heads.index()].entered
+    };
+    let clean_heads = widen(false);
+    assert!(clean_heads > 0, "app needs new heads");
+    assert!(widen(true) > clean_heads, "the missing dep Signature must also enter");
+}
+
+/// Rule 43 end-to-end DST: a poisoned stored answer whose pointer, `.answer`, and `.reach` roots
+/// are all live (`verify_reach_roots` passes) while a standing `CrateScope` record it lists is
+/// missing from the store MUST be detected BEFORE `Stage::Heads` runs or any incomplete output is
+/// printed, cleanly recovered via `StoredRecovery` (`SkipOwn` -> `Fresh`), rebuilt with 0 errors
+/// and 0 unchecked items, and hit a clean warm certificate on the immediate next `blaze check`.
+#[test]
+fn stale_missing_names_record_recovers_cleanly_with_zero_unchecked_items_and_warm_cert() {
+    use blaze_drive::{Key, Kind};
+    use blaze_ids::ContentId;
+
+    let io = Io::simulated(SimWorld::new(97, Limits::USUAL));
+    three_crates(&io);
+    let (first_ids, first) = engine_from(&io, 2, false);
+    assert!(first.entered > 0, "cold check must enter tasks");
+    assert_eq!(first.status, bstd::entry::Status::OK, "cold check must succeed");
+
+    corrupt_answer(&io, engine_check::CheckScope::Whole, |decoded| {
+        let poisoned_scopes: std::vec::Vec<_> = decoded
+            .records
+            .keys()
+            .copied()
+            .filter(|n| n.kind == Kind::CrateScope)
+            .collect();
+        assert!(!poisoned_scopes.is_empty(), "cold check must record at least one CrateScope");
+        let unheld_scope_key = Key(ContentId::of("poisoned missing cratescope", b"absent-record"));
+        for scope in poisoned_scopes {
+            decoded.records.insert(scope, unheld_scope_key);
+        }
+    });
 
     // Add a new pub fn so the check enters `Phases` (restoring standing `CrateScope` rows from
     // the poisoned base, just like a real edit across crates) and verify `StoredRecovery` heals it
