@@ -144,6 +144,7 @@ enum End {
 #[derive(Clone, Copy)]
 struct Asked {
     key: CodeKey,
+    started: u64,
     due: u64,
 }
 
@@ -192,6 +193,8 @@ impl KeptEntry for SVec<'_, u8> {
 struct Entry<E, M> {
     /// `None`: the make was refused.
     made: Option<M>,
+    /// Debit exactly the charge admitted, even if the borrowed view has interior mutability.
+    charge: usize,
     /// The make's refusal, handed to every asker (never taken).
     refusal: Option<E>,
     unkeyed: bool,
@@ -286,7 +289,7 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
         #[cfg(test)]
         let key = if self.plant == Plant::MakeTwice { self.fresh() } else { key };
         let due = now.0.saturating_add(self.opts.code_wait);
-        self.askers[child.0].asked = Some(Asked { key, due });
+        self.askers[child.0].asked = Some(Asked { key, started: now.0, due });
         self.due.insert((due, child.0));
         // A key the pool has never seen is made by this ask's order; otherwise it is made or
         // being made already, and this ask only waits for it.
@@ -303,11 +306,16 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
 
     /// `worker` made its key's entry.
     pub fn made(&mut self, now: Time, worker: Worker, made: M) -> Result<(), RelayError> {
+        // Withdraw expired waiters before Finished can consume their deadline entries.
+        self.expire(now)?;
         let (key, unkeyed) = self.owned(worker)?;
         // An unkeyed make whose one asker ended is answered to no one: nothing is kept.
         if !unkeyed || self.asked(key) {
             let len = made.held_bytes();
-            while self.held.saturating_add(len) > self.opts.most_bytes {
+            if len > self.opts.most_bytes {
+                return Err(RelayError::Full { key, bytes: len, most: self.opts.most_bytes });
+            }
+            while len > self.opts.most_bytes - self.held {
                 if !self.evict_one_kept() {
                     return Err(RelayError::Full { key, bytes: len, most: self.opts.most_bytes });
                 }
@@ -317,29 +325,31 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
                 self.kept_order.push_back(key);
             }
             self.entries.insert(key, Entry {
-                made: Some(made), refusal: None, unkeyed,
+                made: Some(made), charge: len, refusal: None, unkeyed,
                 #[cfg(test)]
                 answered: 0,
             });
         }
+        // Full leaves the pool's worker busy. Preserve its ownership until admission succeeds.
+        self.building[worker.0] = None;
         self.feed(now, Event::Finished { worker, key, result: Finished::Made(Record { identity: key.0, direct: &[] }) })?;
-        self.feed(now, Event::Free(worker))?;
-        self.expire(now)
+        self.feed(now, Event::Free(worker))
     }
 
     /// `worker` refused its key's make: `why`.
     pub fn refused(&mut self, now: Time, worker: Worker, why: E) -> Result<(), RelayError> {
+        self.expire(now)?;
         let (key, unkeyed) = self.owned(worker)?;
         if !unkeyed || self.asked(key) {
             self.entries.insert(key, Entry {
-                made: None, refusal: Some(why), unkeyed,
+                made: None, charge: 0, refusal: Some(why), unkeyed,
                 #[cfg(test)]
                 answered: 0,
             });
         }
+        self.building[worker.0] = None;
         self.feed(now, Event::Finished { worker, key, result: Finished::Refused(Cause::Build(key.0)) })?;
-        self.feed(now, Event::Free(worker))?;
-        self.expire(now)
+        self.feed(now, Event::Free(worker))
     }
 
     /// The clock moved: each ask past its deadline is answered late.
@@ -361,11 +371,8 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
             self.due.remove(&(asked.due, child.0));
         }
         // An unkeyed answer it never took is no one else's.
-        if let Some(Got::Made(key) | Got::Refused(key)) = untaken
-            && self.entries.get(&key).is_some_and(|entry| entry.unkeyed)
-            && let Some(entry) = self.entries.remove(&key)
-        {
-            self.held -= entry.made.as_ref().map_or(0, KeptEntry::held_bytes);
+        if let Some(Got::Made(key) | Got::Refused(key)) = untaken {
+            self.release_unkeyed(key);
         }
         #[cfg(test)]
         if self.plant == Plant::PublishExited {
@@ -383,7 +390,7 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
     /// children without leaking per-child state or silently tolerating duplicate exits.
     pub fn reopen(&mut self, now: Time, child: Child) -> Result<(), RelayError> {
         self.expire(now)?;
-        let asker = self.askers.get_mut(child.0).ok_or(RelayError::UnknownChild(child))?;
+        let asker = self.askers.get(child.0).ok_or(RelayError::UnknownChild(child))?;
         if asker.end != End::Exited {
             return Err(RelayError::ChildAlreadyLive(child));
         }
@@ -391,10 +398,9 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
         if self.plant == Plant::NoReopen {
             return Ok(());
         }
-        asker.end = End::Live;
-        asker.asked = None;
-        asker.got = None;
-        self.feed(now, Event::Reopen(child))
+        self.feed(now, Event::Reopen(child))?;
+        self.askers[child.0] = Asker { end: End::Live, asked: None, got: None };
+        Ok(())
     }
 
     /// `child`'s answer, handed to `with` once; `None`: none has come.
@@ -415,12 +421,16 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
             }
         };
         // An unkeyed entry is its one child's: gone once taken.
-        if self.entries.get(&key).is_some_and(|entry| entry.unkeyed)
-            && let Some(entry) = self.entries.remove(&key)
-        {
-            self.held -= entry.made.as_ref().map_or(0, KeptEntry::held_bytes);
-        }
+        self.release_unkeyed(key);
         Ok(Some(answered))
+    }
+
+    fn release_unkeyed(&mut self, key: CodeKey) {
+        if self.entries.get(&key).is_some_and(|entry| entry.unkeyed) {
+            if let Some(entry) = self.entries.remove(&key) {
+                self.held -= entry.charge;
+            }
+        }
     }
 
     fn fresh(&mut self) -> CodeKey {
@@ -428,22 +438,22 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
         CodeKey(ContentId::of(UNKEYED, &self.unkeyed.to_le_bytes()))
     }
 
-    fn owned(&mut self, worker: Worker) -> Result<(CodeKey, bool), RelayError> {
-        self.building.get_mut(worker.0).and_then(Option::take).ok_or(RelayError::NotOwner { worker })
+    fn owned(&self, worker: Worker) -> Result<(CodeKey, bool), RelayError> {
+        self.building.get(worker.0).copied().flatten().ok_or(RelayError::NotOwner { worker })
     }
 
     /// Whether a live child's ask of `key` is open (an unkeyed key has one asker at most).
     fn asked(&self, key: CodeKey) -> bool {
-        self.askers.iter().any(|asker| asker.end == End::Live && asker.asked.is_some_and(|asked| asked.key == key))
+        self.pool.find(key).is_some_and(|id| !self.pool.rows[id].callers.is_empty())
     }
 
     /// Whether any live child has an open ask or an untaken answer for `key`.
     fn pinned(&self, key: CodeKey) -> bool {
-        self.askers.iter().any(|asker| {
-            asker.end == End::Live
-                && (asker.asked.is_some_and(|asked| asked.key == key)
-                    || matches!(asker.got, Some(Got::Made(k) | Got::Refused(k)) if k == key))
-        })
+        self.pool.find(key).is_some_and(|id| self.pool.rows[id].callers.iter().any(|child| {
+            let asker = &self.askers[child.0];
+            asker.asked.is_some_and(|asked| asked.key == key)
+                || matches!(asker.got, Some(Got::Made(k) | Got::Refused(k)) if k == key)
+        }))
     }
 
     /// Evicts the oldest idle made entry so `self.held` stays within `self.opts.most_bytes`.
@@ -464,7 +474,7 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
                 continue;
             }
             if let Some(removed) = self.entries.remove(&evict_key) {
-                self.held -= removed.made.as_ref().map_or(0, KeptEntry::held_bytes);
+                self.held -= removed.charge;
                 return true;
             }
         }
@@ -479,7 +489,7 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
             self.due.remove(&(due, child));
             let asker = &mut self.askers[child];
             let Some(asked) = asker.asked.take() else { continue };
-            let waited = now.0.saturating_sub(due.saturating_sub(self.opts.code_wait));
+            let waited = now.0 - asked.started;
             asker.got = Some(Got::Late { key: asked.key, waited });
             asker.end = End::Late;
             // Withdrawn: the pool answers it nothing more (its make, if begun, still returns once).
@@ -540,7 +550,7 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
                 self.due.remove(&(asked.due, child.0));
                 Ok(())
             }
-            _ => Err(RelayError::NotAsking { child, key }),
+            Some(_) | None => Err(RelayError::NotAsking { child, key }),
         }
     }
 }

@@ -85,6 +85,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use blaze_answer::{CellDigest, Flags, Serial};
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{ABSENT, Key, Kind, Name};
+use blaze_hash::hash_map::Entry;
 use blaze_hash::{DigestState, Map, MapOpts, Set, SetOpts};
 use blaze_id::ContentId;
 use blaze_own::{Alloc, BTreeMap, BTreeSet, SharedAlloc, Vec};
@@ -333,7 +334,7 @@ impl<'a> ReadAudit<'a> {
             if answer.row_facts(reader)?.is_some_and(|row| row.phase.stage == Stage::Heads) {
                 audit.heads += 1;
             }
-            for (cell, _) in answer.observations(reader)?.into_iter().flatten() {
+            for cell in answer.read_cells(reader)?.into_iter().flatten() {
                 if answer.row_facts(cell.of)?.is_none() && !answer.has_cell(&cell)? {
                     audit.membership(reader, cell, true);
                 }
@@ -397,7 +398,7 @@ impl<'a> ReadAudit<'a> {
                 continue;
             }
             previous = Some(reader);
-            for (id, _) in answer.seen(reader).into_iter().flatten() {
+            for id in answer.reads(reader).into_iter().flatten() {
                 if self.missing.contains(&(reader, id)) {
                     let Some(slot) = slots.next() else { break };
                     *slot = Some((reader, id));
@@ -531,6 +532,21 @@ impl<'a> Answer<'a> {
             return;
         };
         prior.serial = next.serial;
+        // A later row supersedes earlier filter writes even when its edge
+        // membership is unchanged. Keep the clear relative to the stored root.
+        if !prior.reader_blooms.is_empty() {
+            for (&reader, row) in next.rows.iter() {
+                let old = prior.rows.get(&reader).and_then(Option::as_ref);
+                for changed in old.into_iter().chain(row.as_ref()) {
+                    for &(id, _) in changed.reads.iter() {
+                        if let Some(filter) = prior.reader_blooms.get_mut(&(id, reader)) {
+                            *filter = None;
+                            self.reader_blooms.remove(&(id, reader));
+                        }
+                    }
+                }
+            }
+        }
         prior.rows.append(&mut next.rows);
         prior.by_file.append(&mut next.by_file);
         prior.findings.append(&mut next.findings);
@@ -577,10 +593,19 @@ impl<'a> Answer<'a> {
             missing: BTreeSet::new_in(alloc), examples: [None; 8], examples_changed: false,
         };
         let mut last = None;
+        // Generation rows have no seen digests. Decode each reader's delta-coded
+        // cell list once, even when many of its reads are missing.
+        let mut reads = BTreeSet::new_in(alloc);
         for (reader, id) in record.missing {
+            if last.map(|(name, _)| name) != Some(reader) {
+                reads.clear();
+                for cell in self.read_cells(reader)?.into_iter().flatten() {
+                    reads.insert(cell);
+                }
+            }
             if last.is_some_and(|pair| pair >= (reader, id))
                 || id.of.kind == Kind::Signature || self.row_facts(id.of)?.is_some() || self.has_cell(&id)?
-                || !matches!(self.read_of(reader, id)?.found, Found::Saw(_))
+                || !reads.contains(&id)
             {
                 return Err(EngineError::AuditWitness { base, reader, cell: id });
             }
@@ -756,12 +781,17 @@ impl<'a> Work<'a> {
             }
         } else {
             for (name, row) in self.rows.into_iter() {
-                match row {
-                    Some(row) => {
-                        answer.rows.insert(name, row);
-                    }
-                    None => {
-                        answer.rows.remove(&name);
+                let previous = match row {
+                    Some(row) => answer.rows.insert(name, row),
+                    None => answer.rows.remove(&name),
+                };
+                // Filters describe the old row's lookups, even for edges the
+                // replacement still reads. Fresh filters are installed below.
+                if let Some(previous) = previous {
+                    if !answer.reader_blooms.is_empty() {
+                        for &(id, _) in previous.reads.iter() {
+                            answer.reader_blooms.remove(&(id, name));
+                        }
                     }
                 }
             }
@@ -1518,6 +1548,9 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         if let Some(slot) = self.work.reader_blooms.get(&(*id, reader)) {
             return *slot;
         }
+        if self.work.rows.contains_key(&reader) {
+            return None;
+        }
         let cell = self.last.cell(id)?;
         let task = self.last.task(&reader)?;
         self.last.reader_bloom(cell, task)
@@ -1547,14 +1580,12 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         if let Some(cell) = self.last.cell(&effective.id) {
             let mut query_tasks: SVec<'a, L::Task> = Vec::with_capacity_in(candidates.len(), alloc);
             let mut query_indices: SVec<'a, usize> = Vec::with_capacity_in(candidates.len(), alloc);
-            let has_work_blooms = !self.work.reader_blooms.is_empty();
             for (index, &reader) in candidates.iter().enumerate() {
-                if has_work_blooms
-                    && let Some(&overridden) = self.work.reader_blooms.get(&(effective.id, reader))
-                {
-                    if let Some(slot) = blooms.get_mut(index) {
-                        *slot = overridden;
-                    }
+                if let Some(&overridden) = self.work.reader_blooms.get(&(effective.id, reader)) {
+                    blooms[index] = overridden;
+                    continue;
+                }
+                if self.work.rows.contains_key(&reader) {
                     continue;
                 }
                 if let Some(task) = self.last.task(&reader) {
@@ -1564,18 +1595,14 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
             }
             if !query_tasks.is_empty() {
                 self.last.for_each_reader_bloom(cell, &query_tasks, |t_idx, bloom| {
-                    if let Some(&c_idx) = query_indices.get(t_idx)
-                        && let Some(slot) = blooms.get_mut(c_idx)
-                    {
-                        *slot = Some(bloom);
+                    if let Some(&c_idx) = query_indices.get(t_idx) {
+                        blooms[c_idx] = Some(bloom);
                     }
                 });
             }
         } else if !self.work.reader_blooms.is_empty() {
-            for (index, &reader) in candidates.iter().enumerate() {
-                if let Some(&overridden) = self.work.reader_blooms.get(&(effective.id, reader))
-                    && let Some(slot) = blooms.get_mut(index)
-                {
+            for (slot, &reader) in blooms.iter_mut().zip(candidates) {
+                if let Some(&overridden) = self.work.reader_blooms.get(&(effective.id, reader)) {
                     *slot = overridden;
                 }
             }
@@ -1613,11 +1640,36 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         if !self.replaced_again.is_empty() {
             let last = &self.last;
             let replaced_again = &self.replaced_again;
+            // A compact generation row stores delta-coded reads. Point probing
+            // every reversed edge would decode the same prefixes quadratically.
+            let alloc = self.work.alloc;
+            let mut original = Map::new(MapOpts { hasher: DigestState, alloc, capacity: None });
             edits.try_retain(|id, reader, added| -> Result<bool, EngineError> {
                 if replaced_again.contains(&reader) {
                     let had = match (last.task(&reader), last.cell(&id)) {
-                        (Some(task), Some(cell)) => last.read_of(task, cell)?.found != Found::NotRead,
-                        _ => false,
+                        (Some(task), Some(cell)) => {
+                            let cached = match original.entry(NameKey(reader)) {
+                                Entry::Occupied(entry) => entry.into_mut(),
+                                Entry::Vacant(entry) => {
+                                    let ids = match last.batch_reads(task)? {
+                                        BatchReads::Generation(_, _, reads) => {
+                                            let mut ids = Set::new(SetOpts { hasher: DigestState, alloc, capacity: None });
+                                            for read in reads {
+                                                ids.insert(self.id_of(read, reader)?);
+                                            }
+                                            Some(ids)
+                                        }
+                                        BatchReads::Point | BatchReads::Missing | BatchReads::Seen(..) => None,
+                                    };
+                                    entry.insert(ids)
+                                }
+                            };
+                            match cached {
+                                Some(ids) => ids.contains(&id),
+                                None => last.read_of(task, cell)?.found != Found::NotRead,
+                            }
+                        }
+                        (None, _) | (Some(_), None) => false,
                     };
                     if added == had {
                         return Ok(false);

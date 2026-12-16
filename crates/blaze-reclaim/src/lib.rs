@@ -67,7 +67,7 @@ struct Slot {
     /// [`OUT`], or the epoch its thread saw when its task began.
     since: AtomicU64,
     taken: AtomicBool,
-    /// The depth of the task parked with this slot ([`park`]); 0 otherwise.
+    /// Depth detached from LOCAL during a park or thread-local teardown; 0 otherwise.
     parked: AtomicUsize,
 }
 
@@ -165,8 +165,14 @@ struct Local {
 impl Drop for Local {
     fn drop(&mut self) {
         if let Some(slot) = self.slot.get() {
-            slot.since.store(OUT, Ordering::Release);
-            slot.taken.store(false, Ordering::Release);
+            // A later TLS destructor can still use a guard it owns. Keep the slot
+            // pinned until the last such guard drops, even after LOCAL is gone.
+            if self.depth.get() != 0 {
+                slot.parked.store(self.depth.get(), Ordering::Relaxed);
+            } else {
+                slot.since.store(OUT, Ordering::Release);
+                slot.taken.store(false, Ordering::Release);
+            }
         }
     }
 }
@@ -190,6 +196,7 @@ pub fn scans() -> u64 {
 /// outermost guard of the thread is dropped. Not `Send`: it is the thread's.
 #[must_use = "a guard dropped at once ends the task before anything is read"]
 pub struct Guard {
+    slot: &'static Slot,
     _thread: PhantomData<*const ()>,
 }
 
@@ -198,8 +205,7 @@ pub struct Guard {
 ///
 /// Out of line, as is the guard's drop: a guard is held across waits (a job's whole task), and
 /// a fiber that waits may resume on another thread, so the thread-local this reads must not be
-/// inlined into a caller that could keep its address across the wait (AGENTS.md rule 27). A
-/// hot reader that never waits inside its read takes [`pinned`] instead.
+/// inlined into a caller that could keep its address across the wait (AGENTS.md rule 27).
 #[inline(never)]
 pub fn enter() -> Guard {
     LOCAL.with(|local| {
@@ -207,39 +213,19 @@ pub fn enter() -> Guard {
         if depth == 0 {
             begin(local);
         }
-        local.depth.set(depth + 1);
-    });
-    Guard { _thread: PhantomData }
+        local.depth.set(depth.checked_add(1).expect("reclaim guard depth exhausted"));
+        Guard { slot: local.slot.get().expect("a task has a slot"), _thread: PhantomData }
+    })
 }
 
 /// Runs `f` in a task: in the one this thread is in, nested, or in one begun for it and ended
 /// as it returns (or unwinds). What `f` reads from a shared table stays valid until it returns,
-/// and nothing of it after. One thread-local access, which spans `f`, so `f` must never wait: a
-/// fiber that waits may resume on another thread, and this would then end the task of the
-/// thread it left (AGENTS.md rule 27). This crate is below the scheduler, so it cannot check
-/// that; a caller that can marks `f` a `NoWait` region (blaze-graph). For a lookup of a hot
-/// table that probes it and returns (hir-ty's interner index), where [`enter`]'s guard costs
-/// two out-of-line calls.
+/// and nothing of it after. Never keep a thread-local reference across `f`: a waiting
+/// fiber may resume on another thread.
 #[inline(never)]
 pub fn pinned<R>(f: impl FnOnce() -> R) -> R {
-    /// Ends the task of [`pinned`] as a guard's drop does, on return or unwind.
-    struct Leave<'a>(&'a Local);
-
-    impl Drop for Leave<'_> {
-        fn drop(&mut self) {
-            leave(self.0);
-        }
-    }
-
-    LOCAL.with(|local| {
-        let depth = local.depth.get();
-        if depth == 0 {
-            begin(local);
-        }
-        local.depth.set(depth + 1);
-        let _leave = Leave(local);
-        f()
-    })
+    let _guard = enter();
+    f()
 }
 
 /// The outermost [`enter`]: writes the thread's slot.
@@ -268,7 +254,13 @@ fn begin(local: &Local) {
 /// the job read before it parked stays valid until it ends; the thread takes a fresh slot at
 /// its next task. A word for [`unpark`] (or [`end_parked`]); `None` when the thread is in no
 /// task.
-pub fn park() -> Option<NonZeroUsize> {
+///
+/// # Safety
+/// Suspend every guard and protected borrow on this thread until this exact task is
+/// resumed. Transfer the returned word with synchronization, for exactly one call to
+/// [`unpark`] or [`end_parked`].
+#[inline(never)]
+pub unsafe fn park() -> Option<NonZeroUsize> {
     LOCAL.with(|local| {
         let depth = local.depth.replace(0);
         if depth == 0 {
@@ -286,18 +278,26 @@ pub fn park() -> Option<NonZeroUsize> {
 ///
 /// Where this thread is in a task. The parked task is ended first ([`end_parked`]), so its
 /// slot does not go on pinning its epoch.
-pub fn unpark(parked: NonZeroUsize) {
+///
+/// # Safety
+/// Consume the unique outstanding word from [`park`] after a synchronized handoff.
+/// Resume only its suspended task here. If this thread is busy, all suspended guards
+/// and protected borrows must already be abandoned as required by [`end_parked`].
+#[inline(never)]
+pub unsafe fn unpark(parked: NonZeroUsize) {
     LOCAL.with(|local| {
         let depth = local.depth.get();
         if depth != 0 {
-            end_parked(parked);
+            // SAFETY: the caller guarantees abandonment on refusal.
+            unsafe { end_parked(parked) };
             panic!("a parked task put on a thread in a task {depth} deep");
         }
         if let Some(spare) = local.slot.get() {
             spare.since.store(OUT, Ordering::Release);
             spare.taken.store(false, Ordering::Release);
         }
-        let slot = parked_slot(parked);
+        // SAFETY: the caller transferred the live park word exactly once.
+        let slot = unsafe { parked_slot(parked) };
         local.slot.set(Some(slot));
         local.depth.set(slot.parked.swap(0, Ordering::Relaxed));
     });
@@ -306,15 +306,21 @@ pub fn unpark(parked: NonZeroUsize) {
 /// Ends a task [`park`] moved off a thread whose job ended without putting it back (a guard it
 /// forgot): its slot leaves the task, so it pins no epoch, and goes back for any thread to
 /// claim, as a thread's slot does when the thread ends.
-pub fn end_parked(parked: NonZeroUsize) {
-    let slot = parked_slot(parked);
+///
+/// # Safety
+/// Consume the unique outstanding word from [`park`] after a synchronized handoff.
+/// No guard from that task may ever be dropped or used again, and all accesses
+/// through protected borrows must have ended.
+pub unsafe fn end_parked(parked: NonZeroUsize) {
+    // SAFETY: the caller transferred the live park word exactly once.
+    let slot = unsafe { parked_slot(parked) };
     slot.parked.store(0, Ordering::Relaxed);
     slot.since.store(OUT, Ordering::Release);
     slot.taken.store(false, Ordering::Release);
 }
 
 /// The slot a [`park`] word names.
-fn parked_slot(parked: NonZeroUsize) -> &'static Slot {
+unsafe fn parked_slot(parked: NonZeroUsize) -> &'static Slot {
     // SAFETY: `parked` is the address of a slot `park` gave, and slots are never freed (their
     // blocks are leaked); it was taken off its thread, so it is this task's alone.
     unsafe { &*ptr::with_exposed_provenance::<Slot>(parked.get()) }
@@ -329,7 +335,23 @@ impl Drop for Guard {
     /// Out of line, as [`enter`] is.
     #[inline(never)]
     fn drop(&mut self) {
-        LOCAL.with(leave);
+        // A later TLS destructor can encounter a freshly initialized LOCAL on
+        // platforms that permit resurrection. Never decrement another slot's depth.
+        let left = LOCAL.try_with(|local| {
+            if local.slot.get().is_some_and(|slot| ptr::eq(slot, self.slot)) {
+                leave(local);
+                return true;
+            }
+            false
+        });
+        if matches!(left, Ok(true)) {
+            return;
+        }
+        // Local::drop detached this thread's remaining guards to their slot.
+        if self.slot.parked.fetch_sub(1, Ordering::Relaxed) == 1 {
+            self.slot.since.store(OUT, Ordering::Release);
+            self.slot.taken.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -337,9 +359,8 @@ impl Drop for Guard {
 fn leave(local: &Local) {
     let depth = local.depth.get() - 1;
     local.depth.set(depth);
-    if depth == 0
-        && let Some(slot) = local.slot.get()
-    {
+    if depth == 0 {
+        let slot = local.slot.get().expect("a task has a slot");
         // Release: every read of the task happens before a writer that sees it out frees what
         // was read.
         slot.since.store(OUT, Ordering::Release);
@@ -355,7 +376,13 @@ impl Grace {
     /// Starts one. Call it after the release stores that unlinked what it covers.
     pub fn start() -> Grace {
         fence(Ordering::SeqCst);
-        Grace(EPOCH.0.fetch_add(1, Ordering::SeqCst))
+        // Never publish OUT or reuse an old epoch. At exhaustion MAX cannot pass
+        // even with no readers, so further retirements remain held.
+        let epoch = EPOCH.0.fetch_update(Ordering::SeqCst, Ordering::Relaxed, |n| n.checked_add(1));
+        Grace(match epoch {
+            Ok(previous) => previous,
+            Err(exhausted) => exhausted,
+        })
     }
 
     /// Whether it has passed: one scan of every thread's slot. To ask of many graces, take one

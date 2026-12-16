@@ -3,7 +3,7 @@
 //! `[package]` (name, edition, targets, dependencies, features), every piece with the byte
 //! range of its line. Nothing here knows another manifest or a file.
 
-use blaze_own::{Alloc, String, Vec};
+use blaze_own::{Alloc, BTreeMap, String, Vec};
 use blaze_toml::{Document, Item, Kind, Limits, Origin};
 use edition::PackageEdition;
 
@@ -16,11 +16,12 @@ type It<'d, 't, 'id> = Item<'d, 't, 'id>;
 pub(super) struct RawWorkspace<'a> {
     /// `members`, each with the range of its entry; `None` when the key is absent.
     pub members: Option<Vec<(Text<'a>, Span), Alloc<'a>>>,
-    pub exclude: Vec<Text<'a>, Alloc<'a>>,
+    /// Normalized literal prefixes for exclusion. Explicit membership takes precedence.
+    prefixes: BTreeMap<Text<'a>, bool, Alloc<'a>>,
     /// `workspace.package.edition`, read.
     pub edition: Option<PackageEdition>,
-    /// `workspace.dependencies`, each by its key.
-    pub dependencies: Vec<RawDep<'a>, Alloc<'a>>,
+    /// Sorted by key once for every inherited edge.
+    dependencies: Vec<RawDep<'a>, Alloc<'a>>,
     /// `workspace.package.version`.
     pub version: Option<Text<'a>>,
     /// `workspace.package`'s metadata keys ([`META_KEYS`]' order), each in the form a crate
@@ -28,6 +29,31 @@ pub(super) struct RawWorkspace<'a> {
     pub meta: [Option<Text<'a>>; 8],
     /// `workspace.resolver`, as written, with its line.
     pub resolver: Option<(Text<'a>, Span)>,
+}
+
+impl<'a> RawWorkspace<'a> {
+    pub(super) fn excluded(&self, mut dir: &str) -> bool {
+        if self.prefixes.is_empty() {
+            return false;
+        }
+        let mut excluded = false;
+        loop {
+            match self.prefixes.get(dir) {
+                Some(true) => return false,
+                Some(false) => excluded = true,
+                None => {}
+            }
+            let Some(up) = super::parent(dir) else { return excluded };
+            dir = up;
+        }
+    }
+
+    pub(super) fn dependency(&self, key: &str) -> Option<&RawDep<'a>> {
+        match self.dependencies.binary_search_by(|dep| dep.key.as_str().cmp(key)) {
+            Ok(index) => Some(&self.dependencies[index]),
+            Err(_) => None,
+        }
+    }
 }
 
 /// A package's metadata key ([`META_KEYS`]) as written.
@@ -112,6 +138,7 @@ pub(super) struct RawPackage<'a> {
     /// The `[[test]]`, `[[example]]` and `[[bench]]` tables, in that order, each in written order.
     pub extras: Vec<RawExtra<'a>, Alloc<'a>>,
     pub dependencies: Vec<RawDep<'a>, Alloc<'a>>,
+    pub underscored_table: Option<Span>,
     pub features: Vec<Feature<'a>, Alloc<'a>>,
     pub build: RawBuild<'a>,
     pub links: Option<Text<'a>>,
@@ -282,13 +309,18 @@ pub(super) fn read<'a>(text: &str, id: ManifestId, path: &str, alloc: Alloc<'a>)
         let r = Reader { text, id, alloc };
         let root = doc.root();
         let workspace = match root.get("workspace") {
-            Some(ws) => Some(r.workspace(ws)?),
+            Some(ws) => Some(r.workspace(ws, path.rsplit_once('/').map_or("", |(dir, _)| dir))?),
             None => None,
         };
         let package = match root.get("package") {
             Some(package) => Some(r.package(root, package)?),
             None => None,
         };
+        if workspace.is_some() {
+            if let Some((_, at)) = package.as_ref().and_then(|package| package.workspace.as_ref()) {
+                return Err(LayoutError::Expected { at: *at, key: "package.workspace", kind: "absent in a workspace root" });
+            }
+        }
         let mut patches = Vec::new_in(alloc);
         if let Some(patch) = root.get("patch") {
             r.table(patch, "patch")?;
@@ -373,11 +405,11 @@ impl<'s, 'a> Reader<'s, 'a> {
     fn table(&self, item: It<'_, '_, '_>, key: &'static str) -> Result<(), LayoutError<'a>> {
         match item.kind() {
             Kind::Table => Ok(()),
-            _ => Err(self.expected(item, key, "a table")),
+            Kind::Array | Kind::String | Kind::Integer | Kind::Float | Kind::Bool | Kind::Datetime => Err(self.expected(item, key, "a table")),
         }
     }
 
-    fn workspace(&self, ws: It<'_, '_, '_>) -> Result<RawWorkspace<'a>, LayoutError<'a>> {
+    fn workspace(&self, ws: It<'_, '_, '_>, root: &str) -> Result<RawWorkspace<'a>, LayoutError<'a>> {
         self.table(ws, "workspace")?;
         let members = match ws.get("members") {
             Some(members) => {
@@ -392,10 +424,22 @@ impl<'s, 'a> Reader<'s, 'a> {
             }
             None => None,
         };
-        let exclude = match ws.get("exclude") {
-            Some(exclude) => self.texts(exclude, "workspace.exclude")?,
-            None => Vec::new_in(self.alloc),
-        };
+        let mut prefixes = BTreeMap::new_in(self.alloc);
+        if let Some(exclude) = ws.get("exclude") {
+            for entry in self.texts(exclude, "workspace.exclude")? {
+                // An exclusion outside the anchor cannot match a directory here.
+                if let Some(path) = super::join(root, &entry, self.alloc) {
+                    prefixes.insert(path, false);
+                }
+            }
+            if let Some(entries) = &members {
+                for (entry, _) in entries.iter() {
+                    if let Some(path) = super::join(root, entry, self.alloc) {
+                        prefixes.insert(path, true);
+                    }
+                }
+            }
+        }
         let mut edition = None;
         let mut version = None;
         let mut meta: [Option<Text<'a>>; 8] = core::array::from_fn(|_| None);
@@ -414,9 +458,10 @@ impl<'s, 'a> Reader<'s, 'a> {
         let mut dependencies = Vec::new_in(self.alloc);
         if let Some(deps) = ws.get("dependencies") {
             self.deps(deps, "workspace.dependencies", DepKind::Normal, None, &mut dependencies)?;
+            dependencies.sort_unstable_by(|a, b| a.key.as_str().cmp(b.key.as_str()));
         }
         let resolver = self.resolver(ws, "workspace.resolver")?;
-        Ok(RawWorkspace { members, exclude, edition, dependencies, version, meta, resolver })
+        Ok(RawWorkspace { members, prefixes, edition, dependencies, version, meta, resolver })
     }
 
     /// The metadata key `META_KEYS[at]`'s value `item` in the form a crate reads it (meta.rs):
@@ -435,10 +480,10 @@ impl<'s, 'a> Reader<'s, 'a> {
             }
             return Ok(joined);
         }
-        if at == README
-            && let Some(on) = item.as_bool()
-        {
-            return Ok(String::from_str_in(if on { "README.md" } else { "" }, self.alloc));
+        if at == README {
+            if let Some(on) = item.as_bool() {
+                return Ok(String::from_str_in(if on { "README.md" } else { "" }, self.alloc));
+            }
         }
         self.text(item, key)
     }
@@ -466,7 +511,7 @@ impl<'s, 'a> Reader<'s, 'a> {
         }
         match self.opt_bool(item, "workspace")? {
             Some(true) => Ok(true),
-            _ => Err(self.expected(item, key, "a value or `{ workspace = true }`")),
+            None | Some(false) => Err(self.expected(item, key, "a value or `{ workspace = true }`")),
         }
     }
 
@@ -521,18 +566,15 @@ impl<'s, 'a> Reader<'s, 'a> {
                 }
             }
         }
-        let underscores_refused = match &edition {
-            RawEdition::Written(edition, _) => edition.syntax >= edition::Edition::Edition2024,
-            RawEdition::Absent | RawEdition::Inherited(_) => false,
-        };
+        let mut underscored_table = None;
         let mut dependencies = Vec::new_in(self.alloc);
-        self.dep_tables(root, None, underscores_refused, &mut dependencies)?;
+        self.dep_tables(root, None, &mut underscored_table, &mut dependencies)?;
         if let Some(targets) = root.get("target") {
             self.table(targets, "target")?;
             for cfg in targets.children() {
                 self.table(cfg, "target")?;
                 let target = String::from_str_in(cfg.key(), self.alloc);
-                self.dep_tables(cfg, Some(&target), underscores_refused, &mut dependencies)?;
+                self.dep_tables(cfg, Some(&target), &mut underscored_table, &mut dependencies)?;
             }
         }
         let mut features = Vec::new_in(self.alloc);
@@ -587,6 +629,7 @@ impl<'s, 'a> Reader<'s, 'a> {
             autobenches,
             extras,
             dependencies,
+            underscored_table,
             features,
             build,
             links,
@@ -648,7 +691,7 @@ impl<'s, 'a> Reader<'s, 'a> {
         &self,
         table: It<'_, '_, '_>,
         target: Option<&Text<'a>>,
-        underscores_refused: bool,
+        underscored_table: &mut Option<Span>,
         out: &mut Vec<RawDep<'a>, Alloc<'a>>,
     ) -> Result<(), LayoutError<'a>> {
         const TABLES: [(&str, &str, DepKind); 3] = [
@@ -660,15 +703,16 @@ impl<'s, 'a> Reader<'s, 'a> {
             if let Some(deps) = table.get(dashed) {
                 self.deps(deps, dashed, kind, target, out)?;
             }
-            if dashed != underscored
-                && let Some(deps) = table.get(underscored)
-            {
-                // cargo reads the underscored spelling before the 2024 edition and refuses it
-                // from 2024 on (`[dev_dependencies]`).
-                if underscores_refused {
-                    return Err(LayoutError::Underscored { at: self.line(deps) });
+            if dashed != underscored {
+                if let Some(deps) = table.get(underscored) {
+                    // Edition may be inherited. Before 2024 the dashed table takes precedence.
+                    if underscored_table.is_none() {
+                        *underscored_table = Some(self.line(deps));
+                    }
+                    if table.get(dashed).is_none() {
+                        self.deps(deps, dashed, kind, target, out)?;
+                    }
                 }
-                self.deps(deps, dashed, kind, target, out)?;
             }
         }
         Ok(())
@@ -725,8 +769,16 @@ impl<'s, 'a> Reader<'s, 'a> {
         raw.version = self.opt_text(dep, "version")?;
         raw.path = self.opt_text(dep, "path")?;
         raw.registry = self.opt_text(dep, "registry")?;
-        raw.workspace = self.opt_bool(dep, "workspace")?.unwrap_or(false);
+        raw.workspace = match self.opt_bool(dep, "workspace")? {
+            None => false,
+            Some(true) if key != "workspace.dependencies" && key != "patch" => true,
+            Some(true) => return Err(self.expected(dep, "workspace", "absent outside a package dependency")),
+            Some(false) => return Err(self.expected(dep, "workspace", "`true` when specified")),
+        };
         raw.optional = self.opt_bool(dep, "optional")?.unwrap_or(false);
+        if raw.optional && (key == "workspace.dependencies" || kind == DepKind::Dev) {
+            return Err(self.expected(dep, "optional", "false for workspace and dev dependencies"));
+        }
         raw.default_features = match self.opt_bool(dep, "default-features")? {
             Some(it) => Some(it),
             None => self.opt_bool(dep, "default_features")?,
@@ -760,12 +812,20 @@ impl<'s, 'a> Reader<'s, 'a> {
                 (Some(branch), None, None) => GitRef::Branch(branch),
                 (None, Some(tag), None) => GitRef::Tag(tag),
                 (None, None, Some(rev)) => GitRef::Rev(rev),
-                _ => return Err(LayoutError::GitReferences { at: raw.span }),
+                (Some(_), Some(_), _) | (Some(_), None, Some(_)) | (None, Some(_), Some(_)) => return Err(LayoutError::GitReferences { at: raw.span }),
             };
             raw.git = Some((url, reference));
+        } else if dep.get("branch").is_some() || dep.get("tag").is_some() || dep.get("rev").is_some() {
+            return Err(self.expected(dep, "git", "specified with a branch, tag or rev"));
         }
         if raw.git.is_some() && raw.path.is_some() {
             return Err(LayoutError::GitAndPath { at: raw.span });
+        }
+        if raw.git.is_some() && raw.registry.is_some() {
+            return Err(self.expected(dep, "registry", "absent for git dependencies"));
+        }
+        if raw.workspace && (raw.version.is_some() || raw.path.is_some() || raw.git.is_some() || raw.registry.is_some()) {
+            return Err(self.expected(dep, key, "inherited without a local version or source"));
         }
         Ok(raw)
     }

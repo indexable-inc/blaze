@@ -298,7 +298,7 @@ fn a_workspace_from_a_member() {
     assert_eq!(spanned(&units, &tree, deps[0].span), "shared.workspace = true");
     match &deps[1].source {
         Source::Registry { req: Some(req), registry: None } => assert_eq!(req.as_str(), "1"),
-        _ => panic!("serde is from the registry"),
+        Source::Member(_) | Source::Path(_) | Source::Registry { req: None, .. } | Source::Registry { req: Some(_), registry: Some(_) } | Source::Git { .. } | Source::Outside(_) => panic!("serde is from the registry"),
     }
     assert!(!deps[1].default_features);
     let features: std::vec::Vec<&str> = deps[1].features.iter().map(|f| f.as_str()).collect();
@@ -341,7 +341,7 @@ fn a_path_dependency_out_of_the_anchor_is_outside() {
         .iter()
         .map(|dep| match &dep.source {
             Source::Outside(path) => path.as_str(),
-            _ => panic!("a path out of the anchor is outside"),
+            Source::Member(_) | Source::Path(_) | Source::Registry { .. } | Source::Git { .. } => panic!("a path out of the anchor is outside"),
         })
         .collect();
     assert_eq!(outside, ["../b", "/abs/blaze-std"]);
@@ -632,7 +632,7 @@ b64.workspace = true
     assert!(units.members.iter().map(|m| m.name.as_str()).eq(["shell"]), "a path package outside the root's folder is no member");
     match &units.members[0].dependencies[0].source {
         Source::Path(dir) => assert_eq!(dir.as_str(), "crates/bgit"),
-        _ => panic!("`../bgit` from crates/shell is the path package at crates/bgit"),
+        Source::Member(_) | Source::Outside(_) | Source::Registry { .. } | Source::Git { .. } => panic!("`../bgit` from crates/shell is the path package at crates/bgit"),
     }
     assert!(
         units
@@ -646,7 +646,7 @@ b64.workspace = true
     assert_eq!(bgit.lib.as_ref().map(|lib| lib.root.as_str()), Some("crates/bgit/src/lib.rs"), "anchor-relative, like a member's");
     match &bgit.dependencies[0].source {
         Source::Path(dir) => assert_eq!(dir.as_str(), "crates/b64", "inherited from bgit's own workspace root, not shell's"),
-        _ => panic!("bgit's `b64.workspace = true` is the outer root's path package"),
+        Source::Member(_) | Source::Outside(_) | Source::Registry { .. } | Source::Git { .. } => panic!("bgit's `b64.workspace = true` is the outer root's path package"),
     }
 
     // CONTROL: the anchor at the nested workspace's own folder.
@@ -654,7 +654,7 @@ b64.workspace = true
     let (units, _) = own.read_opts("", true, true).expect("the nested workspace alone");
     match &units.members[0].dependencies[0].source {
         Source::Outside(path) => assert_eq!(path.as_str(), "../bgit"),
-        _ => panic!("`../bgit` leaves an anchor at crates/shell"),
+        Source::Member(_) | Source::Path(_) | Source::Registry { .. } | Source::Git { .. } => panic!("`../bgit` leaves an anchor at crates/shell"),
     }
     assert!(units.path_packages.is_empty(), "a path package was found outside the anchor");
 }

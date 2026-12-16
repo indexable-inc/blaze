@@ -964,6 +964,32 @@ fn dev_dependencies_only_with_tests() {
     );
 }
 
+#[test]
+fn selected_members_dev_features_stay_out_of_their_host_builds() {
+    let world = [
+        pkg("app").member().build().dep(dep("p").build()),
+        pkg("p").member().dep(dep("shared")).dep(dep("shared").dev().features(&["dev"])),
+        pkg("shared").feature("dev", &[]),
+    ];
+    for resolver in [Resolver::V2, Resolver::V3] {
+        let got = ok(&world, &Opts { tests: true, ..opts(resolver) });
+        assert_eq!(
+            features_of(&got, "shared "),
+            vec_t!["shared 1.0.0 lib target [dev] -> ".own(), "shared 1.0.0 lib host [] -> ".own()]
+        );
+    }
+}
+
+#[test]
+fn normal_and_build_edges_can_close_unit_cycles() {
+    let normal = [pkg("app").member().dep(dep("h")), pkg("h").dep(dep("app"))];
+    let build = [pkg("app").member().build().dep(dep("h").build()), pkg("h").dep(dep("app"))];
+    for resolver in [Resolver::V1, Resolver::V2] {
+        assert!(matches!(solve(&normal, &opts(resolver)), Err(UnitError::Cycle { .. })));
+        assert!(matches!(solve(&build, &opts(resolver)), Err(UnitError::Cycle { .. })));
+    }
+}
+
 /// Rule 8, Cargo's "Development dependencies": "Dev-dependencies are not used when compiling a
 /// package for building, but are used for compiling tests, examples, and benchmarks." A
 /// dev-dependency that itself depends on the package under test (a test helper) is no cycle:
@@ -1050,6 +1076,8 @@ fn cfg_predicates() {
     let m = mac();
     let holds = |p: &str| m.holds(&Platform::parse(p, a()));
     assert_eq!(holds("cfg(unix)"), Ok(true));
+    assert_eq!(holds("cfg (unix)"), Ok(true));
+    assert!(holds("cfg(unix").is_err());
     assert_eq!(holds("cfg(all(unix, not(windows)))"), Ok(true));
     assert_eq!(holds("cfg(any(windows, target_os = \"linux\"))"), Ok(false));
     assert_eq!(holds("cfg(target_os = \"macos\")"), Ok(true));
@@ -1891,7 +1919,7 @@ fn record_encode_cfg_is_accepts_valid_and_rejects_mutated() {
     res.package(LockId(1), Some(ps[1].facts())).expect("pkg pm");
     let mut graph = match res.pass().expect("resolve") {
         Pass::Done(g) => g,
-        _ => panic!("expected Done"),
+        Pass::Need(_) | Pass::Partial(_) => panic!("expected Done"),
     };
     let encoded = record::encode(&graph, &target, &host, a()).expect("valid cfg encodes");
     let decoded = record::decode(encoded.as_slice(), a()).expect("valid record decodes");
@@ -1971,7 +1999,7 @@ fn host_units_resolves_target_specific_renamed_deps_weak_features_and_dep_build_
     }
     let host_graph = match host_res.pass().expect("host pass") {
         Pass::Done(g) => g,
-        _ => panic!("expected Done on host"),
+        Pass::Need(_) | Pass::Partial(_) => panic!("expected Done on host"),
     };
     let host_rustix = host_graph
         .units
@@ -1991,7 +2019,7 @@ fn host_units_resolves_target_specific_renamed_deps_weak_features_and_dep_build_
     host_res.move_packages_into(&mut wasm_res).expect("move packages");
     let wasm_graph = match wasm_res.pass().expect("wasi pass") {
         Pass::Done(g) => g,
-        _ => panic!("expected Done on wasi"),
+        Pass::Need(_) | Pass::Partial(_) => panic!("expected Done on wasi"),
     };
 
     assert!(!wasm_graph.units.iter().any(|u| u.name.as_str() == "normal_only"), "BuildScript must not pull in normal deps");
@@ -2056,7 +2084,7 @@ fn host_units_preserves_target_and_host_build_script_feature_namespaces_distinct
     host_res.package(LockId(1), Some(ps[1].facts())).expect("shared");
     let host_graph = match host_res.pass().expect("host pass") {
         Pass::Done(g) => g,
-        _ => panic!("expected Done on host"),
+        Pass::Need(_) | Pass::Partial(_) => panic!("expected Done on host"),
     };
 
     // Host graph must have two distinct BuildScript units for `shared`: Target(`feat_a`) and Host(`feat_b`).
@@ -2065,7 +2093,7 @@ fn host_units_preserves_target_and_host_build_script_feature_namespaces_distinct
         let kind = match unit.kind {
             UnitKind::BuildScript => HostUnitKind::BuildScript,
             UnitKind::ProcMacro => HostUnitKind::ProcMacro,
-            _ => continue,
+            UnitKind::Lib | UnitKind::Bin(_) | UnitKind::Test { .. } | UnitKind::IntegrationTest(_) | UnitKind::Example(_) | UnitKind::Bench(_) => continue,
         };
         let features = unit.features.iter().cloned().collect();
         wasm_roots.push(HostUnitAsk {
@@ -2082,7 +2110,7 @@ fn host_units_preserves_target_and_host_build_script_feature_namespaces_distinct
     host_res.move_packages_into(&mut wasm_res).expect("move packages");
     let wasm_graph = match wasm_res.pass().expect("wasi pass") {
         Pass::Done(g) => g,
-        _ => panic!("expected Done on wasi"),
+        Pass::Need(_) | Pass::Partial(_) => panic!("expected Done on wasi"),
     };
 
     let mut shared_bs_feats = scratch(a());
@@ -2139,7 +2167,7 @@ fn host_units_resolver_v1_unifies_features_from_inactive_linux_and_active_wasi_b
     }
     let wasm_graph = match wasm_res.pass().expect("wasi resolver 1 pass") {
         Pass::Done(g) => g,
-        _ => panic!("expected Done"),
+        Pass::Need(_) | Pass::Partial(_) => panic!("expected Done"),
     };
 
     assert!(!wasm_graph.units.iter().any(|u| u.name.as_str() == "normal_only"), "BuildScript must not walk normal deps");
@@ -2191,7 +2219,7 @@ fn host_only_build_script_preserves_host_feature_side_without_server_and_across_
     }
     let host_graph = match host_res.pass().expect("host pass") {
         Pass::Done(g) => g,
-        _ => panic!("expected Done on host"),
+        Pass::Need(_) | Pass::Partial(_) => panic!("expected Done on host"),
     };
 
     let (host_libc_idx, host_libc_bs) = host_graph
@@ -2210,7 +2238,7 @@ fn host_only_build_script_preserves_host_feature_side_without_server_and_across_
         let kind = match unit.kind {
             UnitKind::BuildScript => HostUnitKind::BuildScript,
             UnitKind::ProcMacro => HostUnitKind::ProcMacro,
-            _ => continue,
+            UnitKind::Lib | UnitKind::Bin(_) | UnitKind::Test { .. } | UnitKind::IntegrationTest(_) | UnitKind::Example(_) | UnitKind::Bench(_) => continue,
         };
         let features = unit.features.iter().cloned().collect();
         wasm_roots.push(HostUnitAsk {
@@ -2224,7 +2252,7 @@ fn host_only_build_script_preserves_host_feature_side_without_server_and_across_
     host_res.move_packages_into(&mut wasm_res).expect("move packages");
     let wasm_graph = match wasm_res.pass().expect("wasi pass") {
         Pass::Done(g) => g,
-        _ => panic!("expected Done on wasi"),
+        Pass::Need(_) | Pass::Partial(_) => panic!("expected Done on wasi"),
     };
 
     // On WASI (`cfg(unix)` false), `libc` has NO Lib server unit (`saw_server == false`).
@@ -2287,7 +2315,7 @@ fn dual_side_same_feature_build_scripts_stay_distinct_without_servers() {
     }
     let host_graph = match host_res.pass().expect("host pass") {
         Pass::Done(g) => g,
-        _ => panic!("expected Done on host"),
+        Pass::Need(_) | Pass::Partial(_) => panic!("expected Done on host"),
     };
 
     let mut wasm_roots = scratch(a());
@@ -2295,7 +2323,7 @@ fn dual_side_same_feature_build_scripts_stay_distinct_without_servers() {
         let kind = match unit.kind {
             UnitKind::BuildScript => HostUnitKind::BuildScript,
             UnitKind::ProcMacro => HostUnitKind::ProcMacro,
-            _ => continue,
+            UnitKind::Lib | UnitKind::Bin(_) | UnitKind::Test { .. } | UnitKind::IntegrationTest(_) | UnitKind::Example(_) | UnitKind::Bench(_) => continue,
         };
         let features = unit.features.iter().cloned().collect();
         wasm_roots.push(HostUnitAsk {
@@ -2309,7 +2337,7 @@ fn dual_side_same_feature_build_scripts_stay_distinct_without_servers() {
     host_res.move_packages_into(&mut wasm_res).expect("move packages");
     let wasm_graph = match wasm_res.pass().expect("wasi pass") {
         Pass::Done(g) => g,
-        _ => panic!("expected Done on wasi"),
+        Pass::Need(_) | Pass::Partial(_) => panic!("expected Done on wasi"),
     };
 
     let encoded = record::encode(&wasm_graph, &wasi_desc, &wasi_desc, a()).expect("encode wasm graph");
@@ -2359,7 +2387,7 @@ fn resolver_v1_host_unit_side_keeps_proc_macro_host_and_build_script_target() {
     }
     let host_graph = match host_res.pass().expect("host pass") {
         Pass::Done(g) => g,
-        _ => panic!("expected Done on host"),
+        Pass::Need(_) | Pass::Partial(_) => panic!("expected Done on host"),
     };
 
     let mut wasm_roots = scratch(a());
@@ -2373,7 +2401,7 @@ fn resolver_v1_host_unit_side_keeps_proc_macro_host_and_build_script_target() {
                 assert_eq!(host_graph.host_unit_side(UnitId(u32::try_from(idx).expect("unit index fits in u32"))), HostFeatureSide::Host);
                 HostUnitKind::ProcMacro
             }
-            _ => continue,
+            UnitKind::Lib | UnitKind::Bin(_) | UnitKind::Test { .. } | UnitKind::IntegrationTest(_) | UnitKind::Example(_) | UnitKind::Bench(_) => continue,
         };
         let features = unit.features.iter().cloned().collect();
         wasm_roots.push(HostUnitAsk {
@@ -2387,7 +2415,7 @@ fn resolver_v1_host_unit_side_keeps_proc_macro_host_and_build_script_target() {
     host_res.move_packages_into(&mut wasm_res).expect("move packages");
     let wasm_graph = match wasm_res.pass().expect("wasi pass") {
         Pass::Done(g) => g,
-        _ => panic!("expected Done on wasi"),
+        Pass::Need(_) | Pass::Partial(_) => panic!("expected Done on wasi"),
     };
 
     let pm_wasm = wasm_graph

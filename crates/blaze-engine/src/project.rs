@@ -10,7 +10,7 @@
 //! [`project_kept_base`] flips the work to **`O(kept_files)`**: it reads ONLY the content pages
 //! of `kept_files` (plus their transitive grown tasks and surviving inline `Made` definers),
 //! touches **ZERO `READERS` pages**, preserves exact `Row`s, `CellId` digests/generations,
-//! `ModBloom`s, `records`, `causes`, and `with_findings`, and records any cross-boundary cell
+//! `records`, `causes`, and `with_findings`, and records any cross-boundary cell
 //! whose definer was dropped in `owed_cells` so kept readers wake with the exact
 //! `Cause::ReadMoved { now: ABSENT }`.
 
@@ -20,8 +20,7 @@ use blaze_id::ContentId;
 use blaze_own::{BTreeMap, SharedAlloc, Vec};
 
 use crate::engine::{Answer, Cause, CellId, Gen, Planned, Readers, SMap, SVec};
-use crate::last_mem::{Ask, StoredPages};
-use crate::overlay::ModBloom;
+use crate::last_mem::{Ask, StoredPages, compact_digest, compact_tasks};
 use crate::pages::PagesError;
 
 /// Minimum number of retired files before switching from complement retirement to
@@ -68,30 +67,19 @@ impl DigestKey for NameKey {
     }
 }
 
-fn stored_cell_digest(stored: &dyn StoredPages, id: &CellId) -> Result<Option<ContentId>, PagesError> {
+fn stored_cell(stored: &dyn StoredPages, id: &CellId) -> Result<Option<(ContentId, Gen)>, PagesError> {
     let Some(page) = stored.page_for(id.of, Ask::Cell(id.cell))? else {
         return Ok(None);
     };
     if page.is_compact() {
-        let Some(tasks) = stored.task_table()? else {
+        let tasks = compact_tasks(stored)?;
+        let Some((prefix, moved_at)) = page.cell_prefix(id, Some(tasks)) else {
             return Ok(None);
         };
-        let Some((prefix, _)) = page.cell_prefix(id, Some(tasks)) else {
-            return Ok(None);
-        };
-        let full = page
-            .row_define_of_with_tasks(id.of, id.cell, Some(tasks))
-            .filter(|d| crate::pages::digest_prefix16(d) == prefix)
-            .unwrap_or_else(|| {
-                let mut bytes = [0u8; 32];
-                if let Some(dst) = bytes.get_mut(..prefix.len()) {
-                    dst.copy_from_slice(&prefix);
-                }
-                ContentId(bytes)
-            });
-        return Ok(Some(full));
+        let full = compact_digest(page, tasks, id, prefix)?;
+        return Ok(Some((full, moved_at)));
     }
-    Ok(page.cell(id).map(|(digest, _)| digest))
+    Ok(page.cell(id))
 }
 
 fn stored_cell_moved_at(stored: &dyn StoredPages, id: &CellId) -> Result<Option<Gen>, PagesError> {
@@ -99,9 +87,7 @@ fn stored_cell_moved_at(stored: &dyn StoredPages, id: &CellId) -> Result<Option<
         return Ok(None);
     };
     if page.is_compact() {
-        let Some(tasks) = stored.task_table()? else {
-            return Ok(None);
-        };
+        let tasks = compact_tasks(stored)?;
         return Ok(page.cell_prefix(id, Some(tasks)).map(|(_, moved_at)| moved_at));
     }
     Ok(page.cell(id).map(|(_, moved_at)| moved_at))
@@ -165,7 +151,7 @@ pub fn project_kept_base<'a>(
             continue;
         };
         let tasks = if page.is_compact() {
-            stored.task_table()?
+            Some(compact_tasks(stored)?)
         } else {
             None
         };
@@ -206,7 +192,7 @@ pub fn project_kept_base<'a>(
                 continue;
             };
             let tasks = if page.is_compact() {
-                stored.task_table()?
+                Some(compact_tasks(stored)?)
             } else {
                 None
             };
@@ -218,11 +204,12 @@ pub fn project_kept_base<'a>(
                 continue;
             };
             let is_gen = stored_row.is_gen_reads();
-            let row = stored_row.to_owned_with_blooms(tasks, alloc, |cid, bloom| {
-                if bloom != ModBloom::ALL {
-                    answer.reader_blooms.insert((cid, name), bloom);
-                }
-            });
+            // Filter-only edits update READERS without rewriting ROWS. Projection
+            // skips READERS, so wake conservatively instead of using stale row hints.
+            let row = match tasks {
+                Some(table) => stored_row.to_owned_with_tasks(table, alloc),
+                None => stored_row.to_owned(alloc),
+            };
             let rec_key = match tasks {
                 Some(t) => page.record_with_tasks(name, t),
                 None => page.record(name),
@@ -247,7 +234,11 @@ pub fn project_kept_base<'a>(
             for &(cell, digest) in row.defines.iter() {
                 let cid = CellId { of: name, cell };
                 let moved_at = if page.is_compact() {
-                    page.cell_prefix(&cid, tasks).map_or(row.serial, |(_, at)| at)
+                    match page.cell_prefix(&cid, tasks) {
+                        Some((prefix, at)) if prefix == crate::pages::digest_prefix16(&digest) => at,
+                        Some(_) => return Err(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "cell definition digest" }),
+                        None => row.serial,
+                    }
                 } else {
                     page.cell(&cid).map_or(row.serial, |(_, at)| at)
                 };
@@ -303,7 +294,7 @@ pub fn project_kept_base<'a>(
                     continue;
                 };
                 let tasks = if page.is_compact() {
-                    stored.task_table()?
+                    Some(compact_tasks(stored)?)
                 } else {
                     None
                 };
@@ -311,10 +302,7 @@ pub fn project_kept_base<'a>(
                     Some(t) => page.row_with_tasks(cid.of, t),
                     None => page.row(cid.of),
                 };
-                if let Some(ext) = ext_row
-                    && ext.facts.inline
-                    && visited.insert(def_key)
-                {
+                if ext_row.is_some_and(|ext| ext.facts.inline) && visited.insert(def_key) {
                     stats.inline_tasks = stats.inline_tasks.saturating_add(1);
                     worklist.push(cid.of);
                     found_inline = true;
@@ -343,7 +331,7 @@ pub fn project_kept_base<'a>(
     //    `owed_cells` for reads whose definer was dropped, and build the CSR `Readers` index
     //    directly from kept rows' reads (ZERO `READERS` pages read!).
     let mut reader_pairs: SVec<'a, (CellId, Name)> = Vec::with_capacity_in(total_reads, alloc);
-    let mut dropped_cell_cache: Map<CellId, Option<ContentId>, DigestState, SharedAlloc<'a>> =
+    let mut dropped_cell_cache: Map<CellId, Option<(ContentId, Gen)>, DigestState, SharedAlloc<'a>> =
         Map::new(MapOpts { hasher: DigestState, alloc, capacity: None });
     let mut kept_absent_moved_cache: Map<CellId, Gen, DigestState, SharedAlloc<'a>> =
         Map::new(MapOpts { hasher: DigestState, alloc, capacity: None });
@@ -384,25 +372,24 @@ pub fn project_kept_base<'a>(
                         *seen = ABSENT;
                     }
                 } else {
-                    let old_dig = if let Some(&cached) = dropped_cell_cache.get(cid) {
+                    let old = if let Some(&cached) = dropped_cell_cache.get(cid) {
                         cached
                     } else {
-                        let fetched = stored_cell_digest(stored, cid)?;
+                        let fetched = stored_cell(stored, cid)?;
                         let _ = dropped_cell_cache.insert(*cid, fetched);
                         fetched
                     };
-                    if let Some(dig) = old_dig
-                        && dig != ABSENT
-                    {
+                    // A later move invalidated this read before projection. The producer's
+                    // current digest cannot stand in for what the older reader observed.
+                    let moved_at = old.map(|(_, at)| at).max(base.owed_cells.get(cid).copied());
+                    if let Some(at) = moved_at.filter(|at| *at > row.serial) {
+                        answer.owed_cells.entry(*cid).or_insert(at);
+                        force_owe_row = true;
+                    } else if let Some((dig, _)) = old.filter(|(dig, _)| *dig != ABSENT) {
                         *seen = dig;
                         if answer.owed_cells.insert(*cid, base.serial).is_none() {
                             stats.cross_boundary_owed = stats.cross_boundary_owed.saturating_add(1);
                         }
-                    } else if let Some(&at) = base.owed_cells.get(cid)
-                        && at > row.serial
-                    {
-                        answer.owed_cells.entry(*cid).or_insert(at);
-                        force_owe_row = true;
                     } else {
                         *seen = ABSENT;
                     }
@@ -412,9 +399,7 @@ pub fn project_kept_base<'a>(
                     if answer.owed_cells.insert(*cid, base.serial).is_none() {
                         stats.cross_boundary_owed = stats.cross_boundary_owed.saturating_add(1);
                     }
-                } else if let Some(&at) = base.owed_cells.get(cid)
-                    && at > row.serial
-                {
+                } else if let Some(at) = base.owed_cells.get(cid).copied().filter(|at| *at > row.serial) {
                     answer.owed_cells.entry(*cid).or_insert(at);
                     force_owe_row = true;
                 }

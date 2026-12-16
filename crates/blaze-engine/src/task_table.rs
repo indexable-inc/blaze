@@ -225,10 +225,15 @@ impl<'a> TaskChunk<'a> {
         usize::from(self.live_count)
     }
 
-    /// Cached content key (or `Key::default()` if not yet encoded since the last mutation).
+    /// Last encoded key for comparison on write, even if the chunk has since changed.
     #[inline]
     pub fn key(&self) -> Key {
         self.key
+    }
+
+    /// Only an unchanged chunk can prove its current contents by the cached key.
+    pub(crate) fn current_key(&self) -> Option<Key> {
+        (!self.dirty).then_some(self.key)
     }
 
     /// Whether `slot` has its tombstone bit set.
@@ -642,6 +647,8 @@ fn append_task_slot<'a>(
             .is_none_or(|c| c.names.len() >= TASK_CHUNK_SIZE);
     if need_next_chunk {
         let target_c = *task_chunks_len;
+        TaskId::from_parts(target_c, 0)
+            .ok_or(PagesError::Count { page: ROOT_PAGE, count: u32::MAX })?;
         if target_c == chunks.len() {
             let next_idx = u32::try_from(target_c)
                 .map_err(|_| PagesError::Count { page: ROOT_PAGE, count: u32::MAX })?;
@@ -677,6 +684,8 @@ fn append_cell_slot<'a>(
             .is_none_or(|c| c.cells.len() >= CELL_CHUNK_SIZE);
     if need_next_chunk {
         let target_c = *cell_chunks_len;
+        CellNo::from_parts(target_c, 0)
+            .ok_or(PagesError::Count { page: ROOT_PAGE, count: u32::MAX })?;
         if target_c == chunks.len() {
             let next_idx = u32::try_from(target_c)
                 .map_err(|_| PagesError::Count { page: ROOT_PAGE, count: u32::MAX })?;
@@ -1004,27 +1013,23 @@ impl<'a> TaskTable<'a> {
     /// directly into exact-sized `BEX2` chunks and builds the CSR per-`TaskId` offset index in
     /// `O(M)` with zero SwissTable allocations or hash probes.
     pub fn intern_sorted_cells(&mut self, cells: &[(TaskId, Cell)]) -> Result<(), PagesError> {
-        if cells.is_empty() {
-            return Ok(());
-        }
-        if self.cell_chunks_len == 0
-            && let Some(count_u32) = crate::pages::bep7::opt_u32(cells.len())
-        {
+        let Some(&(last_of, _)) = cells.last() else { return Ok(()) };
+        if let (0, Some(count_u32)) = (self.cell_chunks_len, crate::pages::bep7::opt_u32(cells.len())) {
             let mut strictly_ascending = true;
             let mut prev: Option<(TaskId, Cell)> = None;
             for &pair in cells.iter() {
-                if let Some(p) = prev
-                    && pair <= p
-                {
+                if prev.is_some_and(|p| pair <= p) {
                     strictly_ascending = false;
                     break;
                 }
                 prev = Some(pair);
             }
-            let max_tid = cells.last().map_or(0, |&(of, _)| of.0);
-            let offset_tasks = crate::pages::bep7::sat_usize(max_tid).saturating_add(1);
-            let max_allowed = self.total_slots().max(cells.len()).saturating_add(64);
-            if strictly_ascending && offset_tasks <= max_allowed {
+            if strictly_ascending {
+                // Task slots are dense, including tombstones. The largest ID proves all
+                // definers exist before we allocate offsets or publish the sorted prefix.
+                if self.raw_name_of(last_of).is_none() {
+                    return Err(PagesError::Count { page: ROOT_PAGE, count: last_of.0 });
+                }
                 let need_chunks = cells.len().div_ceil(CELL_CHUNK_SIZE);
                 while self.chunks.len() < need_chunks {
                     let next_idx = u32::try_from(self.chunks.len())
@@ -1040,7 +1045,7 @@ impl<'a> TaskTable<'a> {
                 self.cell_chunks_len = need_chunks;
                 self.sorted_cells = count_u32;
                 self.cell_offsets =
-                    build_cell_offsets_from_chunks(&self.chunks, count_u32, max_tid, self.alloc);
+                    build_cell_offsets_from_chunks(&self.chunks, count_u32, last_of.0, self.alloc);
                 return Ok(());
             }
         }
@@ -1265,6 +1270,9 @@ impl<'a> TaskTable<'a> {
     /// Returns the existing [`CellNo`] for `(of, cell)`, or appends a new [`CellNo`] into the
     /// active cell tail chunk (creating a new chunk every [`CELL_CHUNK_SIZE`] cells).
     pub fn intern_cell_parts(&mut self, of: TaskId, cell: Cell) -> Result<CellNo, PagesError> {
+        if self.raw_name_of(of).is_none() {
+            return Err(PagesError::Count { page: ROOT_PAGE, count: of.0 });
+        }
         if let Some(cno) = self.lookup_sorted_cell(of, cell) {
             return Ok(cno);
         }
@@ -1504,9 +1512,7 @@ impl<'a> TaskTable<'a> {
         for (i, &key) in chunk_keys.iter().enumerate() {
             let expected_idx = u32::try_from(i)
                 .map_err(|_| PagesError::Count { page: ROOT_PAGE, count: u32::MAX })?;
-            let sealed = get(key)
-                .ok_or(PagesError::Missing { page: ROOT_PAGE, key })?
-                .map_err(|torn| torn.at(ROOT_PAGE))?;
+            let sealed = crate::pages::requested(get(key), key, ROOT_PAGE)?;
             let chunk = TaskChunk::decode(sealed, expected_idx, alloc)?;
             if chunk.names.is_empty() {
                 tasks_closed = true;
@@ -1552,7 +1558,8 @@ impl<'a> TaskTable<'a> {
             for (slot, &name) in chunk.names.iter().enumerate() {
                 let _id = TaskId::from_parts(c_idx, slot)
                     .ok_or(PagesError::Count { page: ROOT_PAGE, count: u32::MAX })?;
-                if task_prefix_open {
+                // The exclusive prefix bound is u32. Keep ID u32::MAX in the delta.
+                if task_prefix_open && sorted_tasks < u32::MAX {
                     if prev_name.is_none_or(|p| name > p) {
                         prev_name = Some(name);
                         sorted_tasks = sorted_tasks.saturating_add(1);
@@ -1588,7 +1595,7 @@ impl<'a> TaskTable<'a> {
                 }
                 let _cno = CellNo::from_parts(c_idx, slot)
                     .ok_or(PagesError::Count { page: ROOT_PAGE, count: u32::MAX })?;
-                if cell_prefix_open {
+                if cell_prefix_open && sorted_cells < u32::MAX {
                     let pair = (of, cell);
                     if prev_cell.is_none_or(|p| pair > p) {
                         prev_cell = Some(pair);
@@ -1630,16 +1637,10 @@ impl<'a> TaskTable<'a> {
         };
 
         // 3. Populate and duplicate-check any post-prefix delta tasks (`id >= sorted_tasks`).
-        let mut task_id_cur = 0u32;
+        let mut skip_tasks = crate::pages::bep7::sat_usize(table.sorted_tasks);
         for (c_idx, chunk) in table.chunks.iter().take(table.task_chunks_len).enumerate() {
-            let chunk_len_u32 = crate::pages::bep7::sat_u32(chunk.names.len());
-            if task_id_cur.saturating_add(chunk_len_u32) <= table.sorted_tasks {
-                task_id_cur = task_id_cur.saturating_add(chunk_len_u32);
-                continue;
-            }
-            let start_slot = crate::pages::bep7::sat_usize(
-                table.sorted_tasks.saturating_sub(task_id_cur),
-            );
+            let start_slot = skip_tasks.min(chunk.names.len());
+            skip_tasks -= start_slot;
             for slot in start_slot..chunk.names.len() {
                 if let Some(name) = chunk.get(slot) {
                     let id = TaskId::from_parts(c_idx, slot)
@@ -1666,20 +1667,13 @@ impl<'a> TaskTable<'a> {
                     }
                 }
             }
-            task_id_cur = task_id_cur.saturating_add(chunk_len_u32);
         }
 
         // 4. Populate and duplicate-check any post-prefix delta cells (`cno >= sorted_cells`).
-        let mut cell_no_cur = 0u32;
+        let mut skip_cells = crate::pages::bep7::sat_usize(table.sorted_cells);
         for (c_idx, chunk) in table.chunks.iter().take(table.cell_chunks_len).enumerate() {
-            let chunk_len_u32 = crate::pages::bep7::sat_u32(chunk.cells.len());
-            if cell_no_cur.saturating_add(chunk_len_u32) <= table.sorted_cells {
-                cell_no_cur = cell_no_cur.saturating_add(chunk_len_u32);
-                continue;
-            }
-            let start_slot = crate::pages::bep7::sat_usize(
-                table.sorted_cells.saturating_sub(cell_no_cur),
-            );
+            let start_slot = skip_cells.min(chunk.cells.len());
+            skip_cells -= start_slot;
             for (rel, &(of, cell)) in chunk.cells.get(start_slot..).unwrap_or(&[]).iter().enumerate() {
                 let slot = start_slot.saturating_add(rel);
                 let cno = CellNo::from_parts(c_idx, slot)
@@ -1705,7 +1699,6 @@ impl<'a> TaskTable<'a> {
                     }
                 }
             }
-            cell_no_cur = cell_no_cur.saturating_add(chunk_len_u32);
         }
 
         Ok(table)

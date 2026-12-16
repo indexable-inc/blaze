@@ -1176,11 +1176,8 @@ impl PageEncodeJob<'_, '_, '_> {
             order_id.sort_unstable_by_key(|&(k, _)| k);
             if let Some(sec) = sections.get_mut(FILES) {
                 for &(_, i) in order_id.iter() {
-                    if let Some(&(_, start, end)) = file_ranges.get(i)
-                        && let Some(slice) = files_arena.get(start..end)
-                    {
-                        sec.push(bep7::EntrySource::FileFlat(slice));
-                    }
+                    let (_, start, end) = file_ranges[i];
+                    sec.push(bep7::EntrySource::FileFlat(&files_arena[start..end]));
                 }
             }
 
@@ -1508,7 +1505,7 @@ fn split_weighted_ranges<'a, K: Copy>(
     shards
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum PartitionJobKind {
     Section { section: usize, bits: u8, count: usize },
     CollectBaseNames,
@@ -1554,6 +1551,7 @@ enum PartitionedSection<'k, 'm, 'a> {
 
 /// The partitioned CSR page buckets or collected `TaskTable` name/cell slice produced by one [`PartitionJob`].
 pub struct PartitionBuilt<'k, 'm, 'a> {
+    job: PartitionJobKind,
     section: PartitionedSection<'k, 'm, 'a>,
 }
 
@@ -1662,8 +1660,8 @@ impl<'k, 'm> PartitionJob<'k, 'm> {
                 let mut extra_cells: SVec<'a, CellId> = Vec::new_in(alloc);
                 let mut extra_names: SVec<'a, Name> = Vec::new_in(alloc);
                 for (_, &(_, cause)) in sorted_join_names(self.kept.causes.iter(), answer.rows.keys()) {
-                    if let Cause::ReadMoved { read, .. } = cause
-                        && !answer.cells.contains_key(&read)
+                    let Cause::ReadMoved { read, .. } = cause else { continue };
+                    if !answer.cells.contains_key(&read)
                         && !answer.owed_cells.contains_key(&read)
                         && answer.readers.get(&read).is_none()
                     {
@@ -1772,7 +1770,7 @@ impl<'k, 'm> PartitionJob<'k, 'm> {
                 PartitionedSection::ScanExtra { extra_names, extra_cells: Vec::new_in(alloc) }
             }
         };
-        PartitionBuilt { section }
+        PartitionBuilt { job: self.kind, section }
     }
 }
 
@@ -2171,8 +2169,16 @@ where
         }
     }
 
-    let part_jobs = balance_weighted_jobs(weighted_parts, alloc);
-    let built_parts = run_parts(&part_jobs);
+    let mut part_jobs = balance_weighted_jobs(weighted_parts, alloc);
+    let mut built_parts = run_parts(&part_jobs);
+    // Both scan kinds return ScanExtra, so the ranges must travel with their results.
+    if !built_parts.iter().map(|p| p.job).eq(part_jobs.iter().map(|j| j.kind)) {
+        part_jobs.sort_unstable_by_key(|j| j.kind);
+        built_parts.sort_unstable_by_key(|p| p.job);
+        if !built_parts.iter().map(|p| p.job).eq(part_jobs.iter().map(|j| j.kind)) {
+            return Err(PagesError::Total { page: ROOT_PAGE, field: "completed partition jobs" });
+        }
+    }
     drop(part_jobs);
 
     let mut sections = SectionParts::empty(alloc);
@@ -2221,7 +2227,7 @@ where
     } else {
         tasks.encode_dirty(alloc)
     };
-    Ok(encode_after_parts(
+    encode_after_parts(
         kept,
         last,
         bits,
@@ -2235,8 +2241,36 @@ where
         plant,
         get_radix,
         alloc,
-        run_pages,
-    ))
+        |jobs| {
+            let built = run_pages(jobs);
+            if !par_task_chunks {
+                return Ok(built);
+            }
+            let incomplete = PagesError::Total { page: ROOT_PAGE, field: "completed page or task chunk jobs" };
+            if built.len() != jobs.len() {
+                return Err(incomplete);
+            }
+            // Sparse page numbers and dense task chunk numbers are distinct namespaces.
+            let mut pages = Vec::from_elem_in(false, count, alloc);
+            let mut chunks = Vec::from_elem_in(false, tasks.chunk_count(), alloc);
+            for job in jobs {
+                match &job.kind {
+                    WholeJobKind::Page(p) => pages[usize::try_from(p.index).map_err(|_| incomplete)?] = true,
+                    WholeJobKind::TaskChunk { chunk_idx, .. } => chunks[*chunk_idx] = true,
+                }
+            }
+            for result in built.iter() {
+                let pending = match &result.kind {
+                    WholeBuiltKind::Page(p) => pages.get_mut(usize::try_from(p.index).map_err(|_| incomplete)?),
+                    WholeBuiltKind::TaskChunk { chunk_idx, .. } => chunks.get_mut(*chunk_idx),
+                };
+                if !pending.is_some_and(core::mem::take) {
+                    return Err(incomplete);
+                }
+            }
+            Ok(built)
+        },
+    )
 }
 
 struct SectionParts<'k, 'm, 'a> {
@@ -2397,7 +2431,7 @@ where
             | PartitionedSection::ScanExtra { .. } => {}
         }
     }
-    encode_after_parts(
+    match encode_after_parts(
         kept,
         last,
         bits,
@@ -2411,12 +2445,15 @@ where
         plant,
         get_radix,
         alloc,
-        run_pages,
-    )
+        |jobs| Ok::<_, core::convert::Infallible>(run_pages(jobs)),
+    ) {
+        Ok(encoded) => encoded,
+        Err(never) => match never {},
+    }
 }
 
 #[expect(clippy::too_many_arguments, reason = "whole-answer BEP9 page & BEX2 chunk encoder")]
-fn encode_after_parts<'k, 'm, 't, 'a, 'g, G, F>(
+fn encode_after_parts<'k, 'm, 't, 'a, 'g, G, F, E>(
     kept: &'k Kept<'m>,
     last: Option<&Root<'_>>,
     bits: u8,
@@ -2431,10 +2468,10 @@ fn encode_after_parts<'k, 'm, 't, 'a, 'g, G, F>(
     mut get_radix: G,
     alloc: SharedAlloc<'a>,
     run_pages: F,
-) -> EncodedPar<'a>
+) -> Result<EncodedPar<'a>, E>
 where
     G: FnMut(Key) -> Got<'g>,
-    F: FnOnce(&[WholePageJob<'_, '_, '_>]) -> SVec<'a, WholePageBuilt<'a>>,
+    F: FnOnce(&[WholePageJob<'_, '_, '_>]) -> Result<SVec<'a, WholePageBuilt<'a>>, E>,
 {
     let answer = &kept.answer;
     assert!(
@@ -2551,7 +2588,7 @@ where
     }
 
     let jobs = balance_weighted_jobs(weighted_jobs, alloc);
-    let built_all = run_pages(&jobs);
+    let built_all = run_pages(&jobs)?;
     drop(jobs);
     drop(sections);
 
@@ -2626,13 +2663,17 @@ where
             if unchanged || old_shard_key == Key::default() {
                 old_shards.push(None);
             } else {
-                let decoded = get_radix(old_shard_key)
-                    .and_then(Result::ok)
-                    .and_then(|sealed| decode_radix_shard(sealed, shard_u32, bits, alloc).ok());
-                if decoded.is_none() {
-                    all_old_shards_known = false;
+                // Old shards are optional here. Without an authenticated comparison,
+                // emit every rebuilt page in this shard and omit the delta proof.
+                match requested(get_radix(old_shard_key), old_shard_key, ROOT_PAGE)
+                    .and_then(|sealed| decode_radix_shard(sealed, shard_u32, bits, alloc))
+                {
+                    Ok(shard) => old_shards.push(Some(shard)),
+                    Err(_) => {
+                        all_old_shards_known = false;
+                        old_shards.push(None);
+                    }
                 }
-                old_shards.push(decoded);
             }
         }
         for one in built {
@@ -2702,7 +2743,7 @@ where
     directory.compact = compact;
     directory.task_chunks = task_chunks;
     let encoded = directory.finish_whole(pages, same_paging, puts, task_puts, records, page_deltas, plant, alloc);
-    EncodedPar { encoded, page_crcs }
+    Ok(EncodedPar { encoded, page_crcs })
 }
 
 
@@ -2910,11 +2951,20 @@ pub fn decode_root_with<'a, 'g>(root: Sealed<'_>, get: impl FnMut(Key) -> Got<'g
 /// as [`Sealed`], or the [`Torn`] that [`Sealed::hashed`] found.
 pub type Got<'g> = Option<Result<Sealed<'g>, Torn>>;
 
+/// A seal proves the bytes belong to its own key. Bind it to the requested edge too.
+pub(crate) fn requested<'g>(got: Got<'g>, key: Key, page: u32) -> Result<Sealed<'g>, PagesError> {
+    let sealed = got.ok_or(PagesError::Missing { page, key })?.map_err(|torn| torn.at(page))?;
+    if sealed.key() != key {
+        return Err(PagesError::Digest { page, want: key, got: sealed.key() });
+    }
+    Ok(sealed)
+}
+
 /// The answer the root `key` names, every record through `get`, each known once to be its
 /// key's ([`Sealed`]), then walked whole (the module docs, "Checked once"). Works on both
 /// self-contained and compact `TaskTable` `BER7` roots.
 pub fn decode<'a, 'g>(key: Key, mut get: impl FnMut(Key) -> Got<'g>, alloc: SharedAlloc<'a>) -> Result<Kept<'a>, PagesError> {
-    let root = get(key).ok_or(PagesError::Missing { page: ROOT_PAGE, key })?.map_err(|torn| torn.at(ROOT_PAGE))?;
+    let root = requested(get(key), key, ROOT_PAGE)?;
     let root = decode_root_with(root, &mut get, alloc)?;
     decode_at(&root, get, alloc)
 }
@@ -2926,13 +2976,35 @@ pub fn decode_compact<'a, 'g>(
     mut get: impl FnMut(Key) -> Got<'g>,
     alloc: SharedAlloc<'a>,
 ) -> Result<(Kept<'a>, TaskTable<'a>), PagesError> {
-    let sealed_root = get(key)
-        .ok_or(PagesError::Missing { page: ROOT_PAGE, key })?
-        .map_err(|torn| torn.at(ROOT_PAGE))?;
+    let sealed_root = requested(get(key), key, ROOT_PAGE)?;
     let root = decode_root_with(sealed_root, &mut get, alloc)?;
     let tasks = TaskTable::decode_all(&root.task_chunks, &mut get, alloc)?;
     let kept = decode_compact_at(&root, &tasks, get, alloc)?;
     Ok((kept, tasks))
+}
+
+fn require_task_table(
+    root: &Root<'_>,
+    tasks: &TaskTable<'_>,
+    alloc: SharedAlloc<'_>,
+) -> Result<(), PagesError> {
+    if !root.compact {
+        return Err(PagesError::Magic { page: ROOT_PAGE });
+    }
+    // The same numeric task and cell IDs can denote different inputs in another root.
+    if tasks.chunk_count() != root.task_chunks.len() {
+        return Err(PagesError::Count {
+            page: ROOT_PAGE,
+            count: u32::try_from(tasks.chunk_count()).unwrap_or(u32::MAX),
+        });
+    }
+    for (chunk, &want) in tasks.chunks().iter().zip(root.task_chunks.iter()) {
+        let got = chunk.current_key().unwrap_or_else(|| chunk.encode(alloc).0);
+        if got != want {
+            return Err(PagesError::Digest { page: ROOT_PAGE, want, got });
+        }
+    }
+    Ok(())
 }
 
 /// Exhaustive read of a compact `BER7` root using an already-decoded [`TaskTable`].
@@ -2942,6 +3014,7 @@ pub fn decode_compact_at<'a, 'g>(
     mut get: impl FnMut(Key) -> Got<'g>,
     alloc: SharedAlloc<'a>,
 ) -> Result<Kept<'a>, PagesError> {
+    require_task_table(root, tasks, alloc)?;
     let mut kept = Kept::new_in(alloc);
     kept.answer.serial = root.serial;
     kept.places.extend(root.places.iter().map(|(&file, &place)| (file, place)));
@@ -2950,51 +3023,69 @@ pub fn decode_compact_at<'a, 'g>(
         for (index, &key) in root.pages.iter().enumerate() {
             if key == Key::default() { continue; }
             let index = u32::try_from(index).unwrap_or(u32::MAX);
-            let sealed = get(key).ok_or(PagesError::Missing { page: index, key })?.map_err(|torn| torn.at(index))?;
+            let sealed = requested(get(key), key, index)?;
             let page = VerifiedPage::open_whole_compact(sealed, index, root.bits, tasks)?;
-            page.restore_compact(tasks, &mut kept, &mut reader_pairs, alloc);
+            page.restore_compact(tasks, &mut kept, &mut reader_pairs, alloc, index)?;
         }
     } else {
         for (shard_idx, &shard_key) in root.page_shards.iter().enumerate() {
             if shard_key == Key::default() { continue; }
             let shard_u32 = u32::try_from(shard_idx).unwrap_or(u32::MAX);
-            let sealed_shard = get(shard_key).ok_or(PagesError::Missing { page: ROOT_PAGE, key: shard_key })?.map_err(|torn| torn.at(ROOT_PAGE))?;
+            let sealed_shard = requested(get(shard_key), shard_key, ROOT_PAGE)?;
             let shard = decode_radix_shard(sealed_shard, shard_u32, root.bits, alloc)?;
             let base_index = shard_idx << RADIX_LEAF_BITS;
             for (slot, &key) in shard.keys.iter().enumerate() {
                 if key == Key::default() { continue; }
                 let index = u32::try_from(base_index + slot).unwrap_or(u32::MAX);
-                let sealed = get(key).ok_or(PagesError::Missing { page: index, key })?.map_err(|torn| torn.at(index))?;
+                let sealed = requested(get(key), key, index)?;
                 let page = VerifiedPage::open_whole_compact(sealed, index, root.bits, tasks)?;
-                page.restore_compact(tasks, &mut kept, &mut reader_pairs, alloc);
+                page.restore_compact(tasks, &mut kept, &mut reader_pairs, alloc, index)?;
             }
         }
     }
     kept.answer.readers = Readers::from_pairs(reader_pairs, alloc);
     // Compact `CELLS` entries store only a 16-byte BLAKE3 digest prefix; hydrate the full 32-byte
     // digest from each defining row's `defines` while preserving `moved_at`.
-    for (&name, row) in kept.answer.rows.iter() {
-        for &(cell, full_digest) in row.defines.iter() {
-            let cid = CellId { of: name, cell };
-            let existing = kept.answer.cells.get(&cid).copied();
-            if let Some((prefix_digest, moved_at)) = existing
-                && bep7::digest_prefix16(&full_digest) == bep7::digest_prefix16(&prefix_digest)
-            {
-                kept.answer.cells.insert(cid, (full_digest, moved_at));
+    for (cid, (digest, _)) in kept.answer.cells.values_mut_with_ids() {
+        let full = kept.answer.rows.get(&cid.of).and_then(|row| {
+            match row.defines.binary_search_by_key(&cid.cell, |&(cell, _)| cell) {
+                Ok(at) => Some(row.defines[at].1),
+                Err(_) => None,
             }
+        });
+        if let Some(full) = full {
+            if bep7::digest_prefix16(&full) != bep7::digest_prefix16(digest) {
+                return Err(PagesError::Total { page: content_page_of(cid.of, root.bits), field: "cell definition digest" });
+            }
+            *digest = full;
+        } else if *digest != blaze_drive::key::ABSENT {
+            // Inspection can expose orphan prefixes. An engine must never reuse
+            // the padded prefix as a full observation of a non-absent cell.
+            kept.answer.invalid_page.store(true, core::sync::atomic::Ordering::Release);
         }
     }
-    // Compact generation-checked `ROWS.reads` omit per-read digests (`ABSENT` on restore); hydrate
-    // every standing read whose cell is not owed and last moved at or before `row.serial`.
-    for row in kept.answer.rows.values_mut() {
+    if !kept.answer.owed_cells.iter().eq(root.owed_cells.iter())
+        || !kept.answer.owed_tasks.iter().eq(root.owed_tasks.iter())
+    {
+        return Err(PagesError::Base { serial: root.serial });
+    }
+    // Owned rows compare digests. An omitted observation's ABSENT placeholder must
+    // never certify a read if the producer has disappeared or disappears next.
+    for (&name, row) in kept.answer.rows.iter_mut() {
+        let mut force_owe = false;
         for (cid, seen) in row.reads.iter_mut() {
-            let cid = *cid;
-            if let Some(&(full_digest, moved_at)) = kept.answer.cells.get(&cid)
-                && moved_at.0 <= row.serial.0
-                && !kept.answer.owed_cells.contains_key(&cid)
-            {
-                *seen = full_digest;
+            if kept.answer.owed_cells.contains_key(cid) {
+                force_owe = true;
+            } else if let Some(&(full_digest, moved_at)) = kept.answer.cells.get(cid) {
+                if moved_at > row.serial {
+                    force_owe = true;
+                } else {
+                    *seen = full_digest;
+                }
             }
+        }
+        if force_owe {
+            kept.answer.owed_tasks.entry(name).or_insert_with(|| crate::RowFacts::of(row).planned(name));
         }
     }
     Ok(kept)
@@ -3015,7 +3106,7 @@ pub fn decode_at<'a, 'g>(root: &Root<'_>, mut get: impl FnMut(Key) -> Got<'g>, a
         for (index, &key) in root.pages.iter().enumerate() {
             if key == Key::default() { continue; }
             let index = u32::try_from(index).unwrap_or(u32::MAX);
-            let sealed = get(key).ok_or(PagesError::Missing { page: index, key })?.map_err(|torn| torn.at(index))?;
+            let sealed = requested(get(key), key, index)?;
             let page = VerifiedPage::open_whole(sealed, index, root.bits)?;
             page.restore(&mut kept, &mut reader_pairs, alloc);
         }
@@ -3023,13 +3114,13 @@ pub fn decode_at<'a, 'g>(root: &Root<'_>, mut get: impl FnMut(Key) -> Got<'g>, a
         for (shard_idx, &shard_key) in root.page_shards.iter().enumerate() {
             if shard_key == Key::default() { continue; }
             let shard_u32 = u32::try_from(shard_idx).unwrap_or(u32::MAX);
-            let sealed_shard = get(shard_key).ok_or(PagesError::Missing { page: ROOT_PAGE, key: shard_key })?.map_err(|torn| torn.at(ROOT_PAGE))?;
+            let sealed_shard = requested(get(shard_key), shard_key, ROOT_PAGE)?;
             let shard = decode_radix_shard(sealed_shard, shard_u32, root.bits, alloc)?;
             let base_index = shard_idx << RADIX_LEAF_BITS;
             for (slot, &key) in shard.keys.iter().enumerate() {
                 if key == Key::default() { continue; }
                 let index = u32::try_from(base_index + slot).unwrap_or(u32::MAX);
-                let sealed = get(key).ok_or(PagesError::Missing { page: index, key })?.map_err(|torn| torn.at(index))?;
+                let sealed = requested(get(key), key, index)?;
                 let page = VerifiedPage::open_whole(sealed, index, root.bits)?;
                 page.restore(&mut kept, &mut reader_pairs, alloc);
             }

@@ -39,7 +39,7 @@ use crate::{Ask, CfgAtom, ExtraUnit, HostFeatureSide, LeftOut, LeftOutKind, Pack
 /// `BUG5`: bit 1 of each unit's flags byte stores `feature_side == HostFeatureSide::Host`.
 pub const MAGIC: &[u8; 4] = b"BUG5";
 /// The domain of [`Source`]'s digest.
-pub const SOURCE_DOMAIN: &str = "blaze-unit-graph: what a request's unit graph read, v2";
+pub const SOURCE_DOMAIN: &str = "blaze-unit-graph: what a request's unit graph read, v3";
 
 fn resolver_tag(resolver: Resolver) -> u8 {
     match resolver {
@@ -106,7 +106,8 @@ pub fn encode<'g, 'r>(graph: &UnitGraph<'g>, target: &TargetDesc<'g>, host: &Tar
                 w.u8(match &unit.kind {
                     UnitKind::IntegrationTest(_) => 6,
                     UnitKind::Example(_) => 7,
-                    _ => 8,
+                    UnitKind::Bench(_) => 8,
+                    UnitKind::Lib | UnitKind::ProcMacro | UnitKind::Bin(_) | UnitKind::BuildScript | UnitKind::Test { .. } => unreachable!("extra target"),
                 });
                 w.text(&extra.name);
                 w.u8(u8::from(extra.harness) | (u8::from(extra.test) << 1));
@@ -411,6 +412,9 @@ pub fn decode<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<Decoded<'a>, RecordR
     if r.at != bytes.len() {
         return r.refuse("bytes after the record");
     }
+    if crate::cycle(units.as_slice(), alloc).is_some() {
+        return r.refuse("cycle in unit dependencies");
+    }
     Ok(Decoded { graph: UnitGraph { units, resolver, meta, left_out }, target, host })
 }
 
@@ -457,8 +461,8 @@ pub struct ScannedUnit<'b> {
 
 /// Zero-copy, zero-excess-alloc scan of a `BUG5` unit-graph record: validates the entire record
 /// (magic, version, platforms, unit indices, UTF-8, metadata order, left-out order, trailing
-/// bytes) identically to [`decode`], while borrowing every string directly from `bytes` and
-/// skipping `unit_cfg`, `deps`, `meta`, and `left_out` allocations.
+/// bytes) while borrowing every string directly from `bytes` and skipping `unit_cfg`, `deps`,
+/// `meta`, and `left_out` allocations. Only [`decode`] checks the graph for cycles.
 pub fn scan_units<'b, 'a>(bytes: &'b [u8], alloc: Alloc<'a>) -> Result<Scratch<'a, ScannedUnit<'b>>, RecordRefused> {
     let mut r = Reader { bytes, at: 0, alloc };
     if r.take(4)? != MAGIC {
@@ -499,7 +503,14 @@ pub fn scan_units<'b, 'a>(bytes: &'b [u8], alloc: Alloc<'a>) -> Result<Scratch<'
                 with alloc = alloc {
                     req_scratch.reserve(nr);
                     for _ in 0..nr {
-                        req_scratch.push(r.str_ref()?);
+                        let required = r.str_ref()?;
+                        // Resolution::required_off already checked dep/feature before
+                        // admitting this target. Only local names occur in unit.features.
+                        if !required.split_once('/').is_some_and(|(dep, feature)| {
+                            !dep.is_empty() && !feature.is_empty() && !feature.contains('/')
+                        }) {
+                            req_scratch.push(required);
+                        }
                     }
                 }
                 extra_info = Some((tag, target_name, flags & 1 != 0, flags & 2 != 0));

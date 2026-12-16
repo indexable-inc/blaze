@@ -69,7 +69,9 @@ pub(crate) fn groups_for(capacity: usize) -> Result<usize, AllocFailure> {
         return Ok(0);
     }
     let overflow = AllocFailure::CapacityOverflow { what: WHAT, len: 0, additional: capacity };
-    capacity.div_ceil(SLOTS - 1).checked_next_power_of_two().ok_or(overflow)
+    capacity.div_ceil(SLOTS - 1).checked_next_power_of_two()
+        .filter(|groups| *groups <= usize::MAX / SLOTS)
+        .ok_or(overflow)
 }
 
 /// The allocation of `groups` groups of `T`, and the offset of the slots in it.
@@ -480,12 +482,16 @@ impl<T, A: Allocator> RawTable<T, A> {
     fn resize(&mut self, capacity: usize, hasher: impl Fn(&T) -> u64) -> Result<(), AllocFailure> {
         debug_assert!(capacity >= self.items);
         let groups = groups_for(capacity)?;
+        // Install the replacement before calling the allocator. A deallocator
+        // can unwind after releasing the block, leaving stale pointers otherwise.
+        let (old_ctrl, old_groups) = (self.ctrl, self.groups);
         if groups == 0 {
-            self.free();
             self.ctrl = NonNull::dangling();
             self.slots = NonNull::dangling();
             self.groups = 0;
             self.growth_left = 0;
+            // SAFETY: shrinking to zero requires an empty table.
+            unsafe { deallocate::<T, A>(old_ctrl, old_groups, &self.alloc) };
             return Ok(());
         }
         let (ctrl, slots) = allocate::<T, A>(&self.alloc, groups)?;
@@ -499,18 +505,13 @@ impl<T, A: Allocator> RawTable<T, A> {
         grown.items = unsafe { rehash(from, held, Parts { ctrl, slots, groups }, &hasher) };
         let items = grown.finish();
         debug_assert_eq!(items, self.items);
-        self.free();
         self.ctrl = ctrl;
         self.slots = slots;
         self.groups = groups;
         self.growth_left = limit(groups) - items;
+        // SAFETY: every value from the old allocation now belongs to the replacement.
+        unsafe { deallocate::<T, A>(old_ctrl, old_groups, &self.alloc) };
         Ok(())
-    }
-
-    /// Frees the allocation; the values must already be dropped or moved.
-    fn free(&mut self) {
-        // SAFETY: the table owns the allocation, and its values were dropped or moved.
-        unsafe { deallocate::<T, A>(self.ctrl, self.groups, &self.alloc) };
     }
 
     /// Drops every value and marks every slot empty; the allocation is kept.
@@ -636,7 +637,8 @@ unsafe impl<#[may_dangle] T, A: Allocator> Drop for RawTable<T, A> {
                 unsafe { self.slot_ptr(index).drop_in_place() };
             }
         }
-        self.free();
+        // SAFETY: the table owns the allocation and its values were dropped or moved.
+        unsafe { deallocate::<T, A>(self.ctrl, self.groups, &self.alloc) };
     }
 }
 

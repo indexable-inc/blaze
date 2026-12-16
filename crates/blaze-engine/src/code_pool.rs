@@ -207,7 +207,7 @@ impl State {
         match self {
             Self::Ready { record, .. } => Some(Ok(record)),
             Self::Refused(cause) => Some(Err(cause)),
-            _ => None,
+            Self::Lookup | Self::Queued | Self::Building(_) | Self::WaitingForProducer(_) | Self::Dormant(_) => None,
         }
     }
 }
@@ -227,14 +227,13 @@ struct Row<'a> {
     /// Bounded bypass count when an idle warm worker picks a matching suite ahead of this row.
     affinity_skips: u8,
     /// Live children which demanded this caller, even after their reply.
-    callers: SVec<'a, Child>,
+    callers: SSet<'a, Child>,
     /// Live children sponsoring preparation of this key.
-    sponsors: SVec<'a, Child>,
+    sponsors: SSet<'a, Child>,
     direct: SVec<'a, CodeKey>,
 }
 
 struct ChildState<'a> {
-    live: bool,
     slots: SMap<'a, CodeKey, Slot>,
     /// This child's demands not yet answered, in its own order (D194: the delivery order is
     /// per child; a global queue let one test's 77 s make hold every other test's reply).
@@ -253,6 +252,10 @@ pub struct CodePool<'a> {
     index: Table<Probe, RowId, SharedAlloc<'a>>,
     rows: SVec<'a, Row<'a>>,
     children: SVec<'a, ChildState<'a>>,
+    live: SSet<'a, Child>,
+    waiting: SSet<'a, Child>,
+    /// Demanded rows still draining, including after their last child exited.
+    outstanding: SSet<'a, RowId>,
     workers: SVec<'a, WorkerState>,
     worker_affinity: SVec<'a, [Option<Affinity>; WORKER_AFFINITY_SLOTS]>,
     idle: VecDeque<Worker, SharedAlloc<'a>>,
@@ -273,9 +276,14 @@ impl<'a> CodePool<'a> {
         }
         let a = opts.alloc;
         let mut children = SVec::with_capacity_in(opts.children, a);
-        children.resize_with(opts.children, || ChildState { live: true, slots: SMap::new_in(a), pending: VecDeque::new_in(a) });
+        children.resize_with(opts.children, || ChildState { slots: SMap::new_in(a), pending: VecDeque::new_in(a) });
+        let mut live = SSet::new_in(a);
+        for i in 0..opts.children {
+            live.insert(Child(i));
+        }
         Ok(Self {
             opts, index: Table::new_in(a), rows: SVec::new_in(a), children,
+            live, waiting: SSet::new_in(a), outstanding: SSet::new_in(a),
             workers: SVec::from_elem_in(WorkerState::Unavailable { warm: false }, opts.workers, a),
             worker_affinity: SVec::from_elem_in([None; WORKER_AFFINITY_SLOTS], opts.workers, a),
             idle: VecDeque::new_in(a),
@@ -289,10 +297,10 @@ impl<'a> CodePool<'a> {
     /// The first child's head demand names the critical wait. With no waiter, outstanding
     /// operations still need draining, including builds whose last interested child has exited.
     pub fn next_wait(&self) -> Option<(Wait, Time)> {
-        let waiting = self.children.iter().find_map(|c| c.pending.front().and_then(|(id, _)| self.row_wait(*id)))
+        let waiting = self.waiting.first().and_then(|child| self.children[child.0].pending.front()).and_then(|(id, _)| self.row_wait(*id))
             .or_else(|| self.frontier.first().and_then(|&id| self.row_wait(id)))
-            .or_else(|| self.children.iter().position(|c| c.live).map(|i| Wait::Child(Child(i))))
-            .or_else(|| (0..self.rows.len()).find_map(|id| self.row_wait(id)))?;
+            .or_else(|| self.live.first().copied().map(Wait::Child))
+            .or_else(|| self.outstanding.first().and_then(|&id| self.row_wait(id)))?;
         Some((waiting, self.opts.deadline))
     }
 
@@ -320,7 +328,7 @@ impl<'a> CodePool<'a> {
         if !matches!(self.rows[id].state, State::Ready { .. }) {
             return false;
         }
-        if self.children.iter().any(|c| c.live && c.pending.iter().any(|&(row, _)| row == id)) {
+        if self.rows[id].callers.iter().any(|c| self.children[c.0].pending.iter().any(|&(row, _)| row == id)) {
             return false;
         }
         self.index.remove(&Probe { key, seed: self.opts.hash_seed });
@@ -338,8 +346,8 @@ impl<'a> CodePool<'a> {
             demanded: false,
             affinity: None,
             affinity_skips: 0,
-            callers: SVec::new_in(a),
-            sponsors: SVec::new_in(a),
+            callers: SSet::new_in(a),
+            sponsors: SSet::new_in(a),
             direct: SVec::new_in(a),
         });
         self.index.insert(Probe { key, seed: self.opts.hash_seed }, id);
@@ -349,15 +357,20 @@ impl<'a> CodePool<'a> {
 
     fn live(&self, child: Child) -> Result<(), Error> {
         match self.children.get(child.0) {
-            Some(c) if c.live => Ok(()),
+            Some(_) if self.live.contains(&child) => Ok(()),
             Some(_) => Err(Error::ExitedChild(child)),
             None => Err(Error::UnknownChild(child)),
         }
     }
 
     pub fn step(&mut self, now: Time, event: Event<'_>, out: &mut SVec<'_, Action>) -> Result<(), Error> {
-        if now.0 >= self.opts.deadline.0 && let Some((waiting, deadline)) = self.next_wait() {
-            return Err(Error::Deadline { waiting, deadline });
+        if now.0 >= self.opts.deadline.0 {
+            if let Some((waiting, deadline)) = self.next_wait() {
+                return Err(Error::Deadline { waiting, deadline });
+            }
+            if let Event::Reopen(child) = event {
+                return Err(Error::Deadline { waiting: Wait::Child(child), deadline: self.opts.deadline });
+            }
         }
         match event {
             Event::Demand { child, thread, key, affinity } => self.demand(child, thread, key, affinity, out)?,
@@ -376,7 +389,7 @@ impl<'a> CodePool<'a> {
                         self.idle.push_back(worker);
                     }
                 }
-                _ => return Err(Error::WorkerNotAvailable(worker)),
+                Some(WorkerState::Busy { .. } | WorkerState::Free) | None => return Err(Error::WorkerNotAvailable(worker)),
             },
             Event::Looked { key, result } => {
                 let id = self.find(key).filter(|&id| self.rows[id].state == State::Lookup)
@@ -384,7 +397,7 @@ impl<'a> CodePool<'a> {
                 match result {
                     Ok(Some(record)) => self.record(id, record, Source::Hit, out)?,
                     Ok(None) => self.queue_miss(id),
-                    Err(cause) => self.settle(id, State::Refused(cause)),
+                    Err(cause) => self.settle(id, State::Refused(cause), out),
                 }
             }
             Event::Direct { key, worker, callees } => {
@@ -395,7 +408,7 @@ impl<'a> CodePool<'a> {
                 let (id, speculative) = self.owner(worker, key)?;
                 match result {
                     Finished::Made(record) => self.record(id, record, Source::Made, out)?,
-                    Finished::Refused(cause) => self.settle(id, State::Refused(cause)),
+                    Finished::Refused(cause) => self.settle(id, State::Refused(cause), out),
                     Finished::Need(producer) => {
                         if self.rows[id].demanded || !self.rows[id].sponsors.is_empty() {
                             self.await_producer(id, producer, out);
@@ -414,12 +427,11 @@ impl<'a> CodePool<'a> {
                     .ok_or(Error::UnexpectedProducer { key, producer })?;
                 match result {
                     Ok(()) => self.queue_miss(id),
-                    Err(diagnostic) => self.settle(id, State::Refused(Cause::Producer { producer, diagnostic })),
+                    Err(diagnostic) => self.settle(id, State::Refused(Cause::Producer { producer, diagnostic }), out),
                 }
             }
             Event::Tick => {}
         }
-        self.deliver(out);
         self.dispatch(out);
         Ok(())
     }
@@ -427,7 +439,7 @@ impl<'a> CodePool<'a> {
     fn owner(&self, worker: Worker, key: CodeKey) -> Result<(RowId, bool), Error> {
         match self.workers.get(worker.0).copied() {
             Some(WorkerState::Busy { row, speculative }) if self.rows[row].key == key => Ok((row, speculative)),
-            _ => Err(Error::NotOwner { key, worker }),
+            Some(WorkerState::Busy { .. } | WorkerState::Free | WorkerState::Unavailable { .. }) | None => Err(Error::NotOwner { key, worker }),
         }
     }
 
@@ -441,6 +453,9 @@ impl<'a> CodePool<'a> {
         let state = &mut self.children[child.0];
         let next = Slot(state.slots.len());
         let slot = *state.slots.entry(key).or_insert(next);
+        if state.pending.is_empty() {
+            self.waiting.insert(child);
+        }
         state.pending.push_back((id, Demand { child, thread, key, slot }));
         let row = &mut self.rows[id];
         if row.affinity.is_none() {
@@ -450,6 +465,9 @@ impl<'a> CodePool<'a> {
             self.frontier.remove(&id);
             row.sponsors.clear();
             row.demanded = true;
+            if row.state.outcome().is_none() {
+                self.outstanding.insert(id);
+            }
             if row.state == State::Queued {
                 self.queue.remove(&(true, id));
                 self.queue.insert((false, id));
@@ -459,10 +477,12 @@ impl<'a> CodePool<'a> {
         if self.plant == Plant::DoubleOwner && matches!(row.state, State::Building(_)) {
             self.queue.insert((false, id));
         }
-        if !row.callers.contains(&child) {
-            row.callers.push(child);
+        if row.callers.insert(child) {
             self.resume(id, out);
             self.expand(id, child, out);
+        }
+        if self.rows[id].state.outcome().is_some() {
+            self.deliver(id, Some(child), out);
         }
         Ok(())
     }
@@ -483,10 +503,11 @@ impl<'a> CodePool<'a> {
                 }
             }
         }
-        for i in 0..row.callers.len() {
-            let child = self.rows[id].callers[i];
+        let callers = core::mem::replace(&mut row.callers, SSet::new_in(self.opts.alloc));
+        for &child in callers.iter() {
             self.expand(id, child, out);
         }
+        self.rows[id].callers = callers;
         Ok(())
     }
 
@@ -494,7 +515,7 @@ impl<'a> CodePool<'a> {
         for i in 0..self.rows[caller].direct.len() {
             let key = self.rows[caller].direct[i];
             let known = self.find(key);
-            if let Some(id) = known && (self.rows[id].demanded || self.rows[id].state.outcome().is_some()) {
+            if known.is_some_and(|id| self.rows[id].demanded || self.rows[id].state.outcome().is_some()) {
                 continue;
             }
             if !known.is_some_and(|id| self.frontier.contains(&id)) && self.frontier.len() == self.opts.frontier {
@@ -510,9 +531,7 @@ impl<'a> CodePool<'a> {
             };
             self.frontier.insert(id);
             let row = &mut self.rows[id];
-            if !row.sponsors.contains(&child) {
-                row.sponsors.push(child);
-            }
+            row.sponsors.insert(child);
             #[cfg(test)]
             if self.plant == Plant::EnterHint {
                 row.demanded = true;
@@ -525,7 +544,7 @@ impl<'a> CodePool<'a> {
         match self.rows[id].state {
             State::Dormant(Some(producer)) => self.await_producer(id, producer, out),
             State::Dormant(None) => self.queue_miss(id),
-            _ => {}
+            State::Lookup | State::Queued | State::Building(_) | State::WaitingForProducer(_) | State::Ready { .. } | State::Refused(_) => {}
         }
     }
 
@@ -545,15 +564,17 @@ impl<'a> CodePool<'a> {
         }
     }
 
-    fn settle(&mut self, id: RowId, state: State) {
+    fn settle(&mut self, id: RowId, state: State, out: &mut SVec<'_, Action>) {
         self.rows[id].state = state;
         self.rows[id].sponsors.clear();
         self.frontier.remove(&id);
+        self.outstanding.remove(&id);
+        self.deliver(id, None, out);
     }
 
     fn record(&mut self, id: RowId, record: Record<'_>, source: Source, out: &mut SVec<'_, Action>) -> Result<(), Error> {
         self.edges(id, record.direct, out)?;
-        self.settle(id, State::Ready { record: record.identity, source });
+        self.settle(id, State::Ready { record: record.identity, source }, out);
         Ok(())
     }
 
@@ -610,29 +631,21 @@ impl<'a> CodePool<'a> {
                 break;
             }
             let mut id = head_id;
-            if !speculative
-                && let Some(head_row) = self.rows.get(head_id)
-                && let Some(head_aff) = head_row.affinity
-                && head_row.affinity_skips < MAX_AFFINITY_SKIPS
-                && !self.idle.iter().any(|&w| self.worker_has_affinity(w, head_aff) || self.worker_is_cold(w))
+            let head = &self.rows[head_id];
+            if !speculative && head.affinity_skips < MAX_AFFINITY_SKIPS
+                && head.affinity.is_some_and(|aff| !self.idle.iter().any(|&w| self.worker_has_affinity(w, aff) || self.worker_is_cold(w)))
             {
-                let mut matched = None;
-                for &(is_spec, cand_id) in self.queue.iter().skip(1) {
+                // Bound the search too: all-cold suites otherwise rescan the entire tail
+                // on every dispatch, even when no head is ever bypassed.
+                for &(is_spec, cand_id) in self.queue.iter().skip(1).take(usize::from(MAX_AFFINITY_SKIPS)) {
                     if is_spec {
                         break;
                     }
-                    if let Some(cand_aff) = self.rows.get(cand_id).and_then(|r| r.affinity)
-                        && self.idle.iter().any(|&w| self.worker_has_affinity(w, cand_aff))
-                    {
-                        matched = Some(cand_id);
+                    if self.rows[cand_id].affinity.is_some_and(|aff| self.idle.iter().any(|&w| self.worker_has_affinity(w, aff))) {
+                        self.rows[head_id].affinity_skips += 1;
+                        id = cand_id;
                         break;
                     }
-                }
-                if let Some(cand_id) = matched {
-                    if let Some(head_mut) = self.rows.get_mut(head_id) {
-                        head_mut.affinity_skips = head_mut.affinity_skips.saturating_add(1);
-                    }
-                    id = cand_id;
                 }
             }
             let affinity = self.rows.get(id).and_then(|r| r.affinity);
@@ -646,19 +659,23 @@ impl<'a> CodePool<'a> {
         }
     }
 
-    /// Each child's ready heads, in child order then that child's demand order.
-    fn deliver(&mut self, out: &mut SVec<'_, Action>) {
+    /// Only a new demand on a settled key or settlement itself can unblock a head.
+    fn deliver(&mut self, id: RowId, new_caller: Option<Child>, out: &mut SVec<'_, Action>) {
         #[cfg(test)]
         let plant = self.plant;
         let rows = &self.rows;
-        for child in self.children.iter_mut() {
+        let mut drain = |caller: Child| {
+            let child = &mut self.children[caller.0];
             #[cfg(test)]
             if plant == Plant::CompletionOrder {
                 child.pending.retain(|&(id, demand)| match rows[id].state.outcome() {
                     Some(result) => { Self::reply(demand, result, out); false }
                     None => true,
                 });
-                continue;
+                if child.pending.is_empty() {
+                    self.waiting.remove(&caller);
+                }
+                return;
             }
             while let Some(&(id, demand)) = child.pending.front() {
                 let Some(result) = rows[id].state.outcome() else { break };
@@ -668,6 +685,16 @@ impl<'a> CodePool<'a> {
                 }
                 child.pending.pop_front();
                 Self::reply(demand, result, out);
+            }
+            if child.pending.is_empty() {
+                self.waiting.remove(&caller);
+            }
+        };
+        if let Some(child) = new_caller {
+            drain(child);
+        } else {
+            for &child in rows[id].callers.iter() {
+                drain(child);
             }
         }
     }
@@ -681,11 +708,12 @@ impl<'a> CodePool<'a> {
 
     fn exit(&mut self, child: Child, out: &mut SVec<'_, Action>) -> Result<(), Error> {
         self.live(child)?;
-        self.children[child.0].live = false;
+        self.live.remove(&child);
+        self.waiting.remove(&child);
         self.children[child.0].pending.clear();
         for key in self.children[child.0].slots.keys() {
             if let Some(&id) = self.index.get(&Probe { key: *key, seed: self.opts.hash_seed }) {
-                self.rows[id].callers.retain(|&c| c != child);
+                self.rows[id].callers.remove(&child);
             }
         }
         self.children[child.0].slots.clear();
@@ -695,9 +723,7 @@ impl<'a> CodePool<'a> {
         }
         self.frontier.retain(|&id| {
             let row = &mut self.rows[id];
-            let Some(i) = row.sponsors.iter().position(|&c| c == child) else { return true };
-            row.sponsors.remove_swap(i);
-            if !row.sponsors.is_empty() || matches!(row.state, State::Building(_)) {
+            if !row.sponsors.remove(&child) || !row.sponsors.is_empty() || matches!(row.state, State::Building(_)) {
                 return true;
             }
             out.push(Action::Cancel(row.key));
@@ -714,12 +740,11 @@ impl<'a> CodePool<'a> {
 
     fn reopen(&mut self, child: Child) -> Result<(), Error> {
         let state = self.children.get_mut(child.0).ok_or(Error::UnknownChild(child))?;
-        if state.live {
+        if !self.live.insert(child) {
             return Err(Error::ChildAlreadyLive(child));
         }
         state.slots.clear();
         state.pending.clear();
-        state.live = true;
         Ok(())
     }
 }

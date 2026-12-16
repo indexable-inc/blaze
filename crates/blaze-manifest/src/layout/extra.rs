@@ -206,7 +206,6 @@ impl<'l, 'a> Passing<'l, 'a> {
     /// A target refused by these rules is left out and returned as a [`RefusedTarget`] (a
     /// finding on its manifest's line), never a [`LayoutError`]: one bad `[[example]]` must not
     /// hide the rest of the workspace from `check`.
-    #[allow(clippy::type_complexity)]
     pub(super) fn extras(
         &mut self,
         found: &Found<'l, 'a>,
@@ -395,7 +394,7 @@ impl<'l, 'a> Passing<'l, 'a> {
             // `regression_tests.rs` was refused "no file" while there (turso: eight tests).
             Some(path) => match join(dir, path, alloc) {
                 Some(root) if within(&root, dir) && root.as_str() != dir => root,
-                _ => return refuse(name, TargetRefused::OutsidePackage { path: path.clone_in(alloc) }),
+                Some(_) | None => return refuse(name, TargetRefused::OutsidePackage { path: path.clone_in(alloc) }),
             },
         };
         Ok(ExtraTarget {

@@ -13,7 +13,6 @@ use core::cmp::Ordering;
 use core::fmt::Write as _;
 use core::str;
 
-use blaze_int::Int;
 use blaze_own::{String, Vec};
 use blaze_sql::Checked;
 use blaze_sql::ast::{
@@ -22,6 +21,8 @@ use blaze_sql::ast::{
 };
 use blaze_sql::desc::{Description, Returns, Storage, ValueRef};
 use blaze_sql::funcs;
+use bstd::map::HashMap;
+use bstd::set::HashSet;
 use bstd::storage::BlockDriver;
 
 use crate::btree::{self, KeyBound};
@@ -204,7 +205,7 @@ fn validate_params<A: Allocator>(
     params: &[ParamBind<'_>],
 ) -> Result<(), DbError> {
     for (idx, p) in desc.params.iter().enumerate() {
-        let Some(bound) = params.iter().find(|b| b.name.eq_ignore_ascii_case(p.name)) else {
+        let Some(bound) = params.iter().find(|b| b.name == p.name) else {
             return Err(DbError::MissingParameter { index: idx });
         };
         match (p.list, bound.value) {
@@ -254,13 +255,38 @@ fn validate_params<A: Allocator>(
 ///
 /// The caller owns transaction boundaries (`begin_tx` / `commit_tx` / `rollback_tx`).
 /// DML statements (`INSERT`, `UPDATE`, `DELETE`) require an active transaction on `pager` and
-/// persist the updated catalog root into the active transaction before returning.
+/// persist the updated catalog root into the active transaction before returning. A failed DML
+/// statement rolls back the whole transaction and reloads the committed catalog.
 pub fn execute_checked<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
     pager: &mut Pager<D, A>,
     catalog: &mut Catalog<A>,
     checked: &Checked<'_, B>,
     params: &[ParamBind<'_>],
 ) -> Result<ResultSet<A>, DbError> {
+    let result = execute_statement(pager, catalog, checked, params);
+    if result.is_err() && pager.can_rollback() && !matches!(checked.statement(), Statement::Select(_)) {
+        pager.rollback_tx()?;
+        let alloc = pager.allocator();
+        let root = pager.catalog_root_pba();
+        // Never leave tentative roots accessible if the recovery read itself fails.
+        *catalog = Catalog::empty(alloc);
+        *catalog = Catalog::load(pager, root, alloc)?;
+    }
+    result
+}
+
+// Database already holds the committed catalog and restores it without recovery I/O.
+pub(crate) fn execute_statement<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
+    pager: &mut Pager<D, A>,
+    catalog: &mut Catalog<A>,
+    checked: &Checked<'_, B>,
+    params: &[ParamBind<'_>],
+) -> Result<ResultSet<A>, DbError> {
+    match checked.statement() {
+        Statement::Select(_) => pager.require_readable()?,
+        Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => pager.require_active()?,
+    }
+    catalog.verify_schema(checked.schema())?;
     validate_params(checked.description(), params)?;
     let alloc = pager.allocator();
     let reads_before = pager.stats().disk_reads;
@@ -294,6 +320,56 @@ struct ScannedRow<A: Allocator> {
     values: Vec<Value<A>, A>,
 }
 
+fn decode_table_row<A: Allocator + Copy>(
+    table: &CatalogTable<A>,
+    key: &[u8],
+    mut raw: Vec<u8, A>,
+    alloc: A,
+) -> Result<Vec<Value<A>, A>, DbError> {
+    let values = decode_row(raw.as_slice(), alloc)?;
+    validate_row_against_catalog(table, values.as_slice())?;
+    if let Some(column) = table.pk_col_index {
+        let pk = values.get(usize::try_from(column).unwrap_or(usize::MAX))
+            .ok_or(DbError::CorruptCatalog { reason: "primary key column out of range" })?;
+        // Reuse the consumed record buffer to verify the canonical key bytes.
+        raw.clear();
+        record::append_sort_key(pk.as_value_ref(), &mut raw)?;
+        if raw.as_slice() != key {
+            return Err(DbError::CorruptRecord { reason: "primary key disagrees with row" });
+        }
+    } else if !matches!(
+        record::decode_sort_key(key, alloc)?,
+        Value::Int(id) if id > 0 && id.saturating_add(1) <= table.next_rowid
+    ) {
+        return Err(DbError::CorruptRecord { reason: "invalid implicit rowid" });
+    }
+    Ok(values)
+}
+
+fn fetch_index_row<D: BlockDriver, A: Allocator + Copy>(
+    pager: &mut Pager<D, A>,
+    table: &CatalogTable<A>,
+    column: u32,
+    key: &[u8],
+    alloc: A,
+) -> Result<ScannedRow<A>, DbError> {
+    let (prefix, suffix) = split_composite_index_key(key)?;
+    let raw = btree::get(pager, table.root_pba, suffix)?.ok_or(DbError::CorruptRecord {
+        reason: "secondary index references a missing primary key",
+    })?;
+    let values = decode_table_row(table, suffix, raw, alloc)?;
+    let indexed = values.get(usize::try_from(column).unwrap_or(usize::MAX))
+        .ok_or(DbError::CorruptRecord { reason: "indexed column missing from row" })?;
+    let mut pk_key = Vec::try_with_capacity_in(prefix.len().max(suffix.len()), alloc)?;
+    record::append_sort_key(indexed.as_value_ref(), &mut pk_key)?;
+    if pk_key.as_slice() != prefix {
+        return Err(DbError::CorruptRecord { reason: "secondary index disagrees with row" });
+    }
+    pk_key.clear();
+    pk_key.try_extend_from_slice(suffix)?;
+    Ok(ScannedRow { pk_key, values })
+}
+
 fn scan_with_access<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
     pager: &mut Pager<D, A>,
     catalog: &Catalog<A>,
@@ -316,7 +392,7 @@ fn scan_with_access<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
             let pk_bytes = encode_sort_key(key_val.as_value_ref(), alloc)?;
             if let Some(raw_row) = btree::get(pager, table.root_pba, pk_bytes.as_slice())? {
                 stats.rows_scanned = stats.rows_scanned.saturating_add(1);
-                let values = decode_row(raw_row.as_slice(), alloc)?;
+                let values = decode_table_row(table, pk_bytes.as_slice(), raw_row, alloc)?;
                 out.try_push(ScannedRow { pk_key: pk_bytes, values })
                     .map_err(|_| DbError::AllocFailed)?;
             }
@@ -342,7 +418,7 @@ fn scan_with_access<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
             let entries = btree::scan_range(pager, table.root_pba, start, end)?;
             for (k, raw_row) in entries {
                 stats.rows_scanned = stats.rows_scanned.saturating_add(1);
-                let values = decode_row(raw_row.as_slice(), alloc)?;
+                let values = decode_table_row(table, k.as_slice(), raw_row, alloc)?;
                 out.try_push(ScannedRow { pk_key: k, values })
                     .map_err(|_| DbError::AllocFailed)?;
             }
@@ -365,16 +441,9 @@ fn scan_with_access<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
                 btree::scan_range(pager, ix.root_pba, KeyBound::Included(prefix.as_slice()), end)?;
             for (idx_key, _) in idx_entries {
                 stats.index_entries_scanned = stats.index_entries_scanned.saturating_add(1);
-                let (_, pk_suffix) = split_composite_index_key(idx_key.as_slice())?;
-                if let Some(raw_row) = btree::get(pager, table.root_pba, pk_suffix)? {
-                    stats.rows_scanned = stats.rows_scanned.saturating_add(1);
-                    let values = decode_row(raw_row.as_slice(), alloc)?;
-                    out.try_push(ScannedRow {
-                        pk_key: Vec::from_slice_in(pk_suffix, alloc),
-                        values,
-                    })
-                    .map_err(|_| DbError::AllocFailed)?;
-                }
+                let row = fetch_index_row(pager, table, ix.column_index, idx_key.as_slice(), alloc)?;
+                stats.rows_scanned = stats.rows_scanned.saturating_add(1);
+                out.try_push(row).map_err(|_| DbError::AllocFailed)?;
             }
             Ok(out)
         }
@@ -395,7 +464,7 @@ fn scan_with_access<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
                     Some(nk) => Some(nk),
                     None => return Ok(out),
                 },
-                _ => None,
+                (None, _) | (Some(_), true) => None,
             };
             let tag_floor: [u8; 1] = [hi_key.as_ref().and_then(|k| k.first().copied()).unwrap_or(1)];
             let start = match (&lo_key, lo_inc, &lo_next) {
@@ -408,7 +477,7 @@ fn scan_with_access<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
             // - Excluded(hi): Excluded(hi) — excludes all (hi, *)
             let hi_next = match (&hi_key, hi_inc) {
                 (Some(k), true) => next_prefix_upper_bound(k.as_slice(), alloc)?,
-                _ => None,
+                (None, _) | (Some(_), false) => None,
             };
             let end = match (&hi_key, hi_inc, &hi_next) {
                 (Some(_), true, Some(nk)) => KeyBound::Excluded(nk.as_slice()),
@@ -419,16 +488,9 @@ fn scan_with_access<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
             let idx_entries = btree::scan_range(pager, ix.root_pba, start, end)?;
             for (idx_key, _) in idx_entries {
                 stats.index_entries_scanned = stats.index_entries_scanned.saturating_add(1);
-                let (_, pk_suffix) = split_composite_index_key(idx_key.as_slice())?;
-                if let Some(raw_row) = btree::get(pager, table.root_pba, pk_suffix)? {
-                    stats.rows_scanned = stats.rows_scanned.saturating_add(1);
-                    let values = decode_row(raw_row.as_slice(), alloc)?;
-                    out.try_push(ScannedRow {
-                        pk_key: Vec::from_slice_in(pk_suffix, alloc),
-                        values,
-                    })
-                    .map_err(|_| DbError::AllocFailed)?;
-                }
+                let row = fetch_index_row(pager, table, ix.column_index, idx_key.as_slice(), alloc)?;
+                stats.rows_scanned = stats.rows_scanned.saturating_add(1);
+                out.try_push(row).map_err(|_| DbError::AllocFailed)?;
             }
             Ok(out)
         }
@@ -437,7 +499,7 @@ fn scan_with_access<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
             let entries = btree::scan_all(pager, table.root_pba)?;
             for (k, raw_row) in entries {
                 stats.rows_scanned = stats.rows_scanned.saturating_add(1);
-                let values = decode_row(raw_row.as_slice(), alloc)?;
+                let values = decode_table_row(table, k.as_slice(), raw_row, alloc)?;
                 out.try_push(ScannedRow { pk_key: k, values })
                     .map_err(|_| DbError::AllocFailed)?;
             }
@@ -538,14 +600,16 @@ fn exec_select<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
             let right_col_count = right_table.columns.len();
             let right_entries = btree::scan_all(pager, right_table.root_pba)?;
             let mut right_rows = Vec::try_with_capacity_in(right_entries.len(), alloc)?;
-            for (_, raw_row) in right_entries {
+            for (key, raw_row) in right_entries {
                 stats.rows_scanned = stats.rows_scanned.saturating_add(1);
                 right_rows
-                    .try_push(decode_row(raw_row.as_slice(), alloc)?)
+                    .try_push(decode_table_row(right_table, key.as_slice(), raw_row, alloc)?)
                     .map_err(|_| DbError::AllocFailed)?;
             }
 
-            let equi = plan::extract_equi_join(join, left_quals.as_slice(), right_qual, alloc);
+            let equi = plan::extract_equi_join_with_columns(
+                join, left_quals.as_slice(), right_qual, Some(right_table), alloc,
+            );
             let mut right_scope = RowScope::empty(alloc);
             right_scope.push_table(right_table, right_alias, alloc)?;
 
@@ -555,14 +619,9 @@ fn exec_select<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
 
             if let Some(equi_keys) = equi {
                 join_strategy = JoinStrategy::HashJoin;
-                // Build simple open-chained hash table over right rows keyed by encoded sort key.
-                let bucket_count = (right_rows.len().next_power_of_two()).max(16);
-                let mut buckets: Vec<Vec<(Vec<u8, A>, usize), A>, A> =
-                    Vec::try_with_capacity_in(bucket_count, alloc)?;
-                for _ in 0..bucket_count {
-                    buckets.try_push(Vec::new_in(alloc)).map_err(|_| DbError::AllocFailed)?;
-                }
-                for (ri, rrow) in right_rows.as_slice().iter().enumerate() {
+                // A join expression need not fit in a persisted B+Tree key.
+                let mut buckets: HashMap<Value<A>, Vec<&[Value<A>], A>, A> = HashMap::new_in(alloc);
+                for rrow in right_rows.as_slice() {
                     let rkey_val = eval_expr(
                         equi_keys.right_expr,
                         &right_scope,
@@ -573,11 +632,9 @@ fn exec_select<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
                     if rkey_val.is_null() {
                         continue;
                     }
-                    let rkey_bytes = encode_sort_key(rkey_val.as_value_ref(), alloc)?;
-                    let b_idx = hash_bytes(rkey_bytes.as_slice()) % bucket_count;
-                    if let Some(bucket) = buckets.get_mut(b_idx) {
-                        bucket.try_push((rkey_bytes, ri)).map_err(|_| DbError::AllocFailed)?;
-                    }
+                    buckets.try_reserve(1)?;
+                    buckets.entry(rkey_val).or_insert_with(|| Vec::new_in(alloc))
+                        .try_push(rrow.as_slice()).map_err(|_| DbError::AllocFailed)?;
                 }
 
                 for lrow in combined_rows.as_slice() {
@@ -585,17 +642,9 @@ fn exec_select<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
                     let lkey_val =
                         eval_expr(equi_keys.left_expr, &scope, lrow.as_slice(), params, alloc)?;
                     if !lkey_val.is_null() {
-                        let lkey_bytes = encode_sort_key(lkey_val.as_value_ref(), alloc)?;
-                        let b_idx = hash_bytes(lkey_bytes.as_slice()) % bucket_count;
-                        if let Some(bucket) = buckets.get(b_idx) {
-                            for (rk, ri) in bucket.as_slice() {
-                                if rk.as_slice() != lkey_bytes.as_slice() {
-                                    continue;
-                                }
-                                let Some(rrow) = right_rows.get(*ri) else {
-                                    continue;
-                                };
-                                let merged = concat_rows(lrow.as_slice(), rrow.as_slice(), alloc)?;
+                        if let Some(bucket) = buckets.get(&lkey_val) {
+                            for &rrow in bucket.as_slice() {
+                                let merged = concat_rows(lrow.as_slice(), rrow, alloc)?;
                                 if eval_predicate(&join.on, &scope, merged.as_slice(), params, alloc)?
                                 {
                                     matched_any = true;
@@ -658,6 +707,12 @@ fn exec_select<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
 
     let col_names = collect_result_column_names(desc, alloc)?;
 
+    let mut order_aliases = Vec::try_with_capacity_in(select.order_by.len(), alloc)?;
+    for term in select.order_by.iter() {
+        let pos = order_alias_position(term, select.columns.as_slice(), col_names.as_slice());
+        order_aliases.try_push(pos).map_err(|_| DbError::AllocFailed)?;
+    }
+
     // Build `(projected_row, order_keys)` tuples so ORDER BY can reference columns not projected
     // (or aliases of projected columns!).
     let mut output_items: Vec<(Vec<Value<A>, A>, Vec<Value<A>, A>), A> = Vec::new_in(alloc);
@@ -694,17 +749,14 @@ fn exec_select<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
                 alloc,
             )?;
             let mut order_keys = Vec::try_with_capacity_in(select.order_by.len(), alloc)?;
-            for term in select.order_by.iter() {
-                let kv = eval_order_term_group(
-                    term,
-                    &col_names,
-                    projected.as_slice(),
-                    &scope,
-                    filtered_rows.as_slice(),
-                    group_indices.as_slice(),
-                    params,
-                    alloc,
-                )?;
+            for (term, alias) in select.order_by.iter().zip(order_aliases.iter()) {
+                let kv = match *alias {
+                    Some(pos) => projected.get(pos).ok_or(DbError::ColumnNotFound)?.clone_in(alloc),
+                    None => eval_group_expr(
+                        &term.expr, &scope, filtered_rows.as_slice(), group_indices.as_slice(),
+                        params, alloc,
+                    )?,
+                };
                 order_keys.try_push(kv).map_err(|_| DbError::AllocFailed)?;
             }
             output_items.try_push((projected, order_keys)).map_err(|_| DbError::AllocFailed)?;
@@ -714,16 +766,11 @@ fn exec_select<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
             let projected =
                 project_row(select.columns.as_slice(), &scope, row.as_slice(), params, alloc)?;
             let mut order_keys = Vec::try_with_capacity_in(select.order_by.len(), alloc)?;
-            for term in select.order_by.iter() {
-                let kv = eval_order_term_row(
-                    term,
-                    &col_names,
-                    projected.as_slice(),
-                    &scope,
-                    row.as_slice(),
-                    params,
-                    alloc,
-                )?;
+            for (term, alias) in select.order_by.iter().zip(order_aliases.iter()) {
+                let kv = match *alias {
+                    Some(pos) => projected.get(pos).ok_or(DbError::ColumnNotFound)?.clone_in(alloc),
+                    None => eval_expr(&term.expr, &scope, row.as_slice(), params, alloc)?,
+                };
                 order_keys.try_push(kv).map_err(|_| DbError::AllocFailed)?;
             }
             output_items.try_push((projected, order_keys)).map_err(|_| DbError::AllocFailed)?;
@@ -732,18 +779,7 @@ fn exec_select<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
 
     // Apply DISTINCT before ORDER BY / LIMIT (deduping identical projected rows).
     if select.distinct {
-        let mut deduped: Vec<(Vec<Value<A>, A>, Vec<Value<A>, A>), A> =
-            Vec::try_with_capacity_in(output_items.len(), alloc)?;
-        for item in output_items {
-            let already = deduped.as_slice().iter().any(|(existing, _)| {
-                existing.len() == item.0.len()
-                    && existing.iter().zip(item.0.iter()).all(|(a, b)| a == b)
-            });
-            if !already {
-                deduped.try_push(item).map_err(|_| DbError::AllocFailed)?;
-            }
-        }
-        output_items = deduped;
+        retain_distinct(&mut output_items, |item| item.0.as_slice(), alloc)?;
     }
 
     // Apply deterministic ORDER BY (breaking ties by original index for stable ordering).
@@ -787,9 +823,7 @@ fn exec_select<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
         if i < offset_usize {
             continue;
         }
-        if let Some(lim) = limit_opt
-            && final_rows.len() >= lim
-        {
+        if limit_opt.is_some_and(|lim| final_rows.len() >= lim) {
             break;
         }
         final_rows.try_push(Row { values: proj }).map_err(|_| DbError::AllocFailed)?;
@@ -816,20 +850,33 @@ fn exec_insert<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
 
     // Resolve target column indices once.
     let mut target_col_indices = Vec::try_with_capacity_in(insert.columns.len(), alloc)?;
-    let table_col_count = {
+    let (table_col_count, pk_idx, table_name_owned) = {
         let table = catalog.tables.get(table_idx).ok_or(DbError::TableNotFound)?;
         for col_name in insert.columns.iter() {
             let (ci, _) = table.find_column(col_name.text).ok_or(DbError::ColumnNotFound)?;
             target_col_indices.try_push(ci).map_err(|_| DbError::AllocFailed)?;
         }
-        table.columns.len()
+        let pk_idx = table.pk_col_index.map(usize::try_from).transpose()
+            .map_err(|_| DbError::ColumnNotFound)?;
+        (table.columns.len(), pk_idx, String::try_from_str_in(table.name.as_str(), alloc)?)
     };
 
     let mut ret_scope = RowScope::empty(alloc);
-    {
+    let supplied_key = {
         let table = catalog.tables.get(table_idx).ok_or(DbError::TableNotFound)?;
         ret_scope.push_table(table, None, alloc)?;
-    }
+        match pk_idx {
+            Some(idx) => {
+                let col = table.columns.get(idx).ok_or(DbError::ColumnNotFound)?;
+                if col.storage == Storage::Integer && !target_col_indices.as_slice().contains(&idx) {
+                    None
+                } else {
+                    Some(idx)
+                }
+            }
+            None => None,
+        }
+    };
 
     let mut returning_rows = Vec::new_in(alloc);
     let mut changed = 0u64;
@@ -846,44 +893,38 @@ fn exec_insert<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
             }
         }
 
-        // Strict schema validation against catalog table definition.
-        {
-            let table = catalog.tables.get(table_idx).ok_or(DbError::TableNotFound)?;
-            validate_row_against_catalog(table, row_vals.as_slice())?;
-        }
-
-        // Compute primary key (explicit PK column or synthetic auto-increment rowid).
-        let (pk_val_ref_owned, new_next_rowid) = {
-            let table = catalog.tables.get(table_idx).ok_or(DbError::TableNotFound)?;
-            match table.pk_col_index {
-                Some(pk_ci) => {
-                    let idx = usize::try_from(pk_ci).unwrap_or(usize::MAX);
-                    let pk_val = row_vals
-                        .get(idx)
-                        .ok_or(DbError::ColumnNotFound)?
-                        .clone_in(alloc);
-                    (pk_val, table.next_rowid)
-                }
-                None => {
-                    let rowid = table.next_rowid;
-                    let next = rowid.checked_add(1).ok_or(DbError::IntegerOverflow)?;
-                    (Value::Int(rowid), next)
-                }
+        // blaze_sql permits omitting a single integer PK. Assign it before validation
+        // and RETURNING, distinguishing omission from an explicitly supplied NULL.
+        let table = catalog.tables.get(table_idx).ok_or(DbError::TableNotFound)?;
+        let current_root = table.root_pba;
+        let mut next = table.next_rowid;
+        let (pk, pk_key) = if let Some(idx) = supplied_key {
+            let value = row_vals.get(idx).ok_or(DbError::ColumnNotFound)?.as_value_ref();
+            let key = encode_sort_key(value, alloc)?;
+            if btree::get(pager, current_root, key.as_slice())?.is_some() {
+                return Err(DbError::DuplicatePrimaryKey);
             }
+            (value, key)
+        } else {
+            // Older catalogs did not advance next_rowid for explicit integer keys.
+            let key = loop {
+                let candidate = encode_sort_key(ValueRef::Integer(next), alloc)?;
+                if btree::get(pager, current_root, candidate.as_slice())?.is_none() {
+                    break candidate;
+                }
+                next = next.checked_add(1).ok_or(DbError::IntegerOverflow)?;
+            };
+            if let Some(idx) = pk_idx {
+                *row_vals.get_mut(idx).ok_or(DbError::ColumnNotFound)? = Value::Int(next);
+            }
+            (ValueRef::Integer(next), key)
         };
-        let pk_key = encode_sort_key(pk_val_ref_owned.as_value_ref(), alloc)?;
-
-        // Check PK uniqueness.
-        let current_root = catalog.tables.get(table_idx).ok_or(DbError::TableNotFound)?.root_pba;
-        if btree::get(pager, current_root, pk_key.as_slice())?.is_some() {
-            return Err(DbError::DuplicatePrimaryKey);
+        if let ValueRef::Integer(id) = pk {
+            next = next.max(id.saturating_add(1));
         }
+        validate_row_against_catalog(table, row_vals.as_slice())?;
 
         // Check unique secondary index constraints BEFORE mutating.
-        let table_name_owned = String::from_str_in(
-            catalog.tables.get(table_idx).ok_or(DbError::TableNotFound)?.name.as_str(),
-            alloc,
-        );
         check_unique_indexes(
             pager,
             catalog,
@@ -898,7 +939,7 @@ fn exec_insert<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
         let ins_out = btree::insert(pager, current_root, pk_key.as_slice(), encoded_row.as_slice())?;
         if let Some(table) = catalog.tables.get_mut(table_idx) {
             table.root_pba = ins_out.root_pba;
-            table.next_rowid = new_next_rowid;
+            table.next_rowid = next;
         }
 
         // Insert into every secondary index for this table.
@@ -907,7 +948,7 @@ fn exec_insert<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
             catalog,
             table_name_owned.as_str(),
             row_vals.as_slice(),
-            pk_val_ref_owned.as_value_ref(),
+            pk,
             alloc,
         )?;
 
@@ -1033,12 +1074,21 @@ fn exec_update<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
         let mut root = current_root;
         if pk_changed {
             let del = btree::delete(pager, root, old.pk_key.as_slice())?;
+            if !del.deleted {
+                return Err(DbError::CorruptRecord { reason: "missing primary key during update" });
+            }
             root = del.root_pba;
         }
         let encoded_new = encode_row(new_vals.as_slice(), alloc)?;
         let ins = btree::insert(pager, root, new_pk_key.as_slice(), encoded_new.as_slice())?;
+        if ins.replaced == pk_changed {
+            return Err(DbError::CorruptRecord { reason: "unexpected primary key during update" });
+        }
         if let Some(table) = catalog.tables.get_mut(table_idx) {
             table.root_pba = ins.root_pba;
+            if let Value::Int(id) = &new_pk_val {
+                table.next_rowid = table.next_rowid.max(id.saturating_add(1));
+            }
         }
 
         // Insert new secondary index entries.
@@ -1116,6 +1166,9 @@ fn exec_delete<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
         )?;
         let current_root = catalog.tables.get(table_idx).ok_or(DbError::TableNotFound)?.root_pba;
         let del = btree::delete(pager, current_root, old.pk_key.as_slice())?;
+        if !del.deleted {
+            return Err(DbError::CorruptRecord { reason: "missing primary key during delete" });
+        }
         if let Some(table) = catalog.tables.get_mut(table_idx) {
             table.root_pba = del.root_pba;
         }
@@ -1155,7 +1208,12 @@ fn validate_row_against_catalog<A: Allocator>(
     }
     for (idx, (col, val)) in table.columns.as_slice().iter().zip(values.iter()).enumerate() {
         let col_idx = u32::try_from(idx).unwrap_or(u32::MAX);
-        validate_value_for_column(val.as_value_ref(), col.storage, col.nullable, col_idx)?;
+        validate_value_for_column(
+            val.as_value_ref(),
+            col.storage,
+            col.nullable && !col.primary_key,
+            col_idx,
+        )?;
     }
     Ok(())
 }
@@ -1215,6 +1273,9 @@ fn insert_secondary_indexes<D: BlockDriver, A: Allocator + Copy>(
         };
         let key = encode_composite_index_key(val.as_value_ref(), pk_val, alloc)?;
         let ins = btree::insert(pager, ix.root_pba, key.as_slice(), &[])?;
+        if ins.replaced {
+            return Err(DbError::CorruptRecord { reason: "duplicate secondary index entry" });
+        }
         ix.root_pba = ins.root_pba;
     }
     Ok(())
@@ -1238,6 +1299,9 @@ fn delete_secondary_indexes<D: BlockDriver, A: Allocator + Copy>(
         };
         let key = encode_composite_index_key(val.as_value_ref(), pk_val, alloc)?;
         let del = btree::delete(pager, ix.root_pba, key.as_slice())?;
+        if !del.deleted {
+            return Err(DbError::CorruptRecord { reason: "missing secondary index entry" });
+        }
         ix.root_pba = del.root_pba;
     }
     Ok(())
@@ -1258,12 +1322,12 @@ pub fn backfill_index<D: BlockDriver, A: Allocator + Copy>(
             ix.unique,
         )
     };
-    let table_root = catalog.find_table(table_name.as_str()).ok_or(DbError::TableNotFound)?.1.root_pba;
-    let rows = btree::scan_all(pager, table_root)?;
+    let (_, table) = catalog.find_table(table_name.as_str()).ok_or(DbError::TableNotFound)?;
+    let rows = btree::scan_all(pager, table.root_pba)?;
     let mut ix_root = 0u64;
     for (pk_bytes, raw_row) in rows {
         let pk_val = record::decode_sort_key(pk_bytes.as_slice(), alloc)?;
-        let vals = decode_row(raw_row.as_slice(), alloc)?;
+        let vals = decode_table_row(table, pk_bytes.as_slice(), raw_row, alloc)?;
         let col_val = vals.get(col_idx).ok_or(DbError::ColumnNotFound)?;
         if unique && !col_val.is_null() {
             let prefix = encode_sort_key(col_val.as_value_ref(), alloc)?;
@@ -1292,6 +1356,29 @@ pub fn backfill_index<D: BlockDriver, A: Allocator + Copy>(
 // Grouping, Projection, and Ordering Helpers
 // ============================================================================
 
+// Preserve encounter order for LIMIT and aggregate accumulation. Borrow the keys until
+// the first-occurrence indices are known, then compact without cloning row payloads.
+fn retain_distinct<T, K: core::hash::Hash + Eq + ?Sized, A: Allocator + Copy>(
+    items: &mut Vec<T, A>,
+    key: impl Fn(&T) -> &K,
+    alloc: A,
+) -> Result<(), DbError> {
+    let mut seen = HashSet::new_in(alloc);
+    let mut first = Vec::new_in(alloc);
+    for (i, item) in items.iter().enumerate() {
+        seen.try_reserve(1)?;
+        if seen.insert(key(item)) {
+            first.try_push(i).map_err(|_| DbError::AllocFailed)?;
+        }
+    }
+    drop(seen);
+    for (dst, &src) in first.iter().enumerate() {
+        items.as_mut_slice().swap(dst, src);
+    }
+    items.truncate(first.len());
+    Ok(())
+}
+
 fn build_groups<A: Allocator + Copy, B: Allocator>(
     rows: &[Vec<Value<A>, A>],
     group_by: &[Expr<'_, B>],
@@ -1300,7 +1387,8 @@ fn build_groups<A: Allocator + Copy, B: Allocator>(
     implicit_single_group: bool,
     alloc: A,
 ) -> Result<Vec<Vec<usize, A>, A>, DbError> {
-    let mut groups: Vec<(Vec<Value<A>, A>, Vec<usize, A>), A> = Vec::new_in(alloc);
+    let mut groups: Vec<Vec<usize, A>, A> = Vec::new_in(alloc);
+    let mut positions: HashMap<Vec<Value<A>, A>, usize, A> = HashMap::new_in(alloc);
     if implicit_single_group {
         let mut all_idx = Vec::try_with_capacity_in(rows.len(), alloc)?;
         for i in 0..rows.len() {
@@ -1317,22 +1405,16 @@ fn build_groups<A: Allocator + Copy, B: Allocator>(
             let v = eval_expr(expr, scope, row.as_slice(), params, alloc)?;
             key.try_push(v).map_err(|_| DbError::AllocFailed)?;
         }
-        if let Some((_, members)) = groups.as_mut_slice().iter_mut().find(|(gk, _)| {
-            gk.len() == key.len() && gk.iter().zip(key.iter()).all(|(a, b)| a == b)
-        }) {
-            members.try_push(ri).map_err(|_| DbError::AllocFailed)?;
-        } else {
-            let mut members = Vec::try_with_capacity_in(1, alloc)?;
-            members.try_push(ri).map_err(|_| DbError::AllocFailed)?;
-            groups.try_push((key, members)).map_err(|_| DbError::AllocFailed)?;
+        positions.try_reserve(1)?;
+        let next = groups.len();
+        let pos = *positions.entry(key).or_insert(next);
+        if pos == next {
+            groups.try_push(Vec::new_in(alloc)).map_err(|_| DbError::AllocFailed)?;
         }
+        groups[pos].try_push(ri).map_err(|_| DbError::AllocFailed)?;
     }
 
-    let mut out = Vec::try_with_capacity_in(groups.len(), alloc)?;
-    for (_, members) in groups {
-        out.try_push(members).map_err(|_| DbError::AllocFailed)?;
-    }
-    Ok(out)
+    Ok(groups)
 }
 
 fn project_row<A: Allocator + Copy, B: Allocator>(
@@ -1413,47 +1495,29 @@ fn project_group_row<A: Allocator + Copy, B: Allocator>(
     Ok(out)
 }
 
-fn eval_order_term_row<A: Allocator + Copy, B: Allocator>(
+// A bare ORDER BY name binds to an explicit result alias before an input column.
+fn order_alias_position<A: Allocator, B: Allocator>(
     term: &OrderTerm<'_, B>,
+    columns: &[ResultColumn<'_, B>],
     col_names: &[String<A>],
-    projected: &[Value<A>],
-    scope: &RowScope<A>,
-    row: &[Value<A>],
-    params: &[ParamBind<'_>],
-    alloc: A,
-) -> Result<Value<A>, DbError> {
-    if let ExprKind::Column { table: None, column } = &term.expr.kind
-        && let Some(pos) = col_names
-            .iter()
-            .position(|c| c.as_str().eq_ignore_ascii_case(column.text))
-        && scope.resolve_column(None, column.text).is_err()
-        && let Some(val) = projected.get(pos)
-    {
-        return Ok(val.clone_in(alloc));
+) -> Option<usize> {
+    let ExprKind::Column { table: None, column } = &term.expr.kind else {
+        return None;
+    };
+    for result in columns {
+        if let ResultColumn::Expr { alias: Some(alias), .. } = result {
+            let same = match (alias.quoted, column.quoted) {
+                (false, false) => alias.text.eq_ignore_ascii_case(column.text),
+                (true, true) => alias.text == column.text,
+                (true, false) => alias.text.bytes().eq(column.text.bytes().map(|b| b.to_ascii_lowercase())),
+                (false, true) => column.text.bytes().eq(alias.text.bytes().map(|b| b.to_ascii_lowercase())),
+            };
+            if same {
+                return col_names.iter().position(|c| c.as_str() == alias.text);
+            }
+        }
     }
-    eval_expr(&term.expr, scope, row, params, alloc)
-}
-
-fn eval_order_term_group<A: Allocator + Copy, B: Allocator>(
-    term: &OrderTerm<'_, B>,
-    col_names: &[String<A>],
-    projected: &[Value<A>],
-    scope: &RowScope<A>,
-    rows: &[Vec<Value<A>, A>],
-    group_indices: &[usize],
-    params: &[ParamBind<'_>],
-    alloc: A,
-) -> Result<Value<A>, DbError> {
-    if let ExprKind::Column { table: None, column } = &term.expr.kind
-        && let Some(pos) = col_names
-            .iter()
-            .position(|c| c.as_str().eq_ignore_ascii_case(column.text))
-        && scope.resolve_column(None, column.text).is_err()
-        && let Some(val) = projected.get(pos)
-    {
-        return Ok(val.clone_in(alloc));
-    }
-    eval_group_expr(&term.expr, scope, rows, group_indices, params, alloc)
+    None
 }
 
 /// Compares two values for `ORDER BY` respecting `ASC`/`DESC` and `NullsOrder`.
@@ -1526,6 +1590,45 @@ fn eval_non_neg_limit<A: Allocator + Copy, B: Allocator>(
     }
 }
 
+fn eval_in_param<A: Allocator + Copy>(
+    lv: &Value<A>,
+    name: &str,
+    negated: bool,
+    params: &[ParamBind<'_>],
+    alloc: A,
+) -> Result<Value<A>, DbError> {
+    let bound = params
+        .iter()
+        .find(|b| b.name == name)
+        .ok_or(DbError::MissingParameter { index: 0 })?;
+    let ParamValue::List(items) = bound.value else {
+        return Err(DbError::ParameterTypeMismatch {
+            expected: Storage::Integer,
+            found: None,
+        });
+    };
+    if items.is_empty() {
+        return Ok(Value::Bool(negated));
+    }
+    if lv.is_null() {
+        return Ok(Value::Null);
+    }
+    let mut saw_null = false;
+    for &vr in items {
+        let rv = Value::from_value_ref(vr, alloc)?;
+        if rv.is_null() {
+            saw_null = true;
+        } else if values_sql_equal(lv, &rv) {
+            return Ok(Value::Bool(!negated));
+        }
+    }
+    if saw_null {
+        Ok(Value::Null)
+    } else {
+        Ok(Value::Bool(negated))
+    }
+}
+
 fn eval_expr<A: Allocator + Copy, B: Allocator>(
     expr: &Expr<'_, B>,
     scope: &RowScope<A>,
@@ -1556,7 +1659,7 @@ fn eval_expr<A: Allocator + Copy, B: Allocator>(
         ExprKind::Param(name) => {
             let bound = params
                 .iter()
-                .find(|b| b.name.eq_ignore_ascii_case(name.text))
+                .find(|b| b.name == name.text)
                 .ok_or(DbError::MissingParameter { index: 0 })?;
             match bound.value {
                 ParamValue::Scalar(vr) => Value::from_value_ref(vr, alloc),
@@ -1569,8 +1672,7 @@ fn eval_expr<A: Allocator + Copy, B: Allocator>(
         ExprKind::Unary { op, operand } => {
             // Special case: `-9223372036854775808` (`i64::MIN`).
             if *op == UnaryOp::Neg
-                && let ExprKind::Integer(mag) = operand.kind
-                && mag == 9_223_372_036_854_775_808u64
+                && matches!(operand.kind, ExprKind::Integer(9_223_372_036_854_775_808u64))
             {
                 return Ok(Value::Int(i64::MIN));
             }
@@ -1617,33 +1719,7 @@ fn eval_expr<A: Allocator + Copy, B: Allocator>(
         }
         ExprKind::InParam { operand, list, negated } => {
             let lv = eval_expr(operand, scope, row, params, alloc)?;
-            if lv.is_null() {
-                return Ok(Value::Null);
-            }
-            let bound = params
-                .iter()
-                .find(|b| b.name.eq_ignore_ascii_case(list.text))
-                .ok_or(DbError::MissingParameter { index: 0 })?;
-            let ParamValue::List(items) = bound.value else {
-                return Err(DbError::ParameterTypeMismatch {
-                    expected: Storage::Integer,
-                    found: None,
-                });
-            };
-            let mut saw_null = false;
-            for &vr in items {
-                let rv = Value::from_value_ref(vr, alloc)?;
-                if rv.is_null() {
-                    saw_null = true;
-                } else if values_sql_equal(&lv, &rv) {
-                    return Ok(Value::Bool(!*negated));
-                }
-            }
-            if saw_null {
-                Ok(Value::Null)
-            } else {
-                Ok(Value::Bool(*negated))
-            }
+            eval_in_param(&lv, list.text, *negated, params, alloc)
         }
         ExprKind::Between { operand, low, high, negated } => {
             let v = eval_expr(operand, scope, row, params, alloc)?;
@@ -1772,8 +1848,7 @@ fn eval_group_expr<A: Allocator + Copy, B: Allocator>(
         }
         ExprKind::Unary { op, operand } => {
             if *op == UnaryOp::Neg
-                && let ExprKind::Integer(mag) = operand.kind
-                && mag == 9_223_372_036_854_775_808u64
+                && matches!(operand.kind, ExprKind::Integer(9_223_372_036_854_775_808u64))
             {
                 return Ok(Value::Int(i64::MIN));
             }
@@ -1860,33 +1935,7 @@ fn eval_group_expr<A: Allocator + Copy, B: Allocator>(
         }
         ExprKind::InParam { operand, list, negated } => {
             let lv = eval_group_expr(operand, scope, rows, group_indices, params, alloc)?;
-            if lv.is_null() {
-                return Ok(Value::Null);
-            }
-            let bound = params
-                .iter()
-                .find(|b| b.name.eq_ignore_ascii_case(list.text))
-                .ok_or(DbError::MissingParameter { index: 0 })?;
-            let ParamValue::List(items) = bound.value else {
-                return Err(DbError::ParameterTypeMismatch {
-                    expected: Storage::Integer,
-                    found: None,
-                });
-            };
-            let mut saw_null = false;
-            for &vr in items {
-                let rv = Value::from_value_ref(vr, alloc)?;
-                if rv.is_null() {
-                    saw_null = true;
-                } else if values_sql_equal(&lv, &rv) {
-                    return Ok(Value::Bool(!*negated));
-                }
-            }
-            if saw_null {
-                Ok(Value::Null)
-            } else {
-                Ok(Value::Bool(*negated))
-            }
+            eval_in_param(&lv, list.text, *negated, params, alloc)
         }
         ExprKind::Like { operand, pattern, negated } => {
             let v = eval_group_expr(operand, scope, rows, group_indices, params, alloc)?;
@@ -1951,10 +2000,10 @@ fn eval_aggregate<A: Allocator + Copy, B: Allocator>(
         if v.is_null() {
             continue;
         }
-        if *distinct && non_null.as_slice().iter().any(|existing| existing == &v) {
-            continue;
-        }
         non_null.try_push(v).map_err(|_| DbError::AllocFailed)?;
+    }
+    if *distinct {
+        retain_distinct(&mut non_null, |v| v, alloc)?;
     }
 
     match func_name {
@@ -2627,14 +2676,4 @@ fn pad_null_row<A: Allocator + Copy>(
         out.try_push(Value::Null).map_err(|_| DbError::AllocFailed)?;
     }
     Ok(out)
-}
-
-/// FNV-1a 64-bit hash for pure `#![no_std]` hash join bucketing.
-fn hash_bytes(bytes: &[u8]) -> usize {
-    let mut h = 0xCBF2_9CE4_8422_2325u64;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01B3);
-    }
-    h.truncate_to::<usize>()
 }

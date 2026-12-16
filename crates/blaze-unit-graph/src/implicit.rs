@@ -123,12 +123,12 @@ pub fn implicit(edition: PackageEdition, kind: &UnitKind<'_>) -> Implicit {
     let host_side = matches!(kind, UnitKind::BuildScript | UnitKind::ProcMacro);
     let (std, prelude) = match edition.blaze {
         Some(blaze) if !host_side => (StdIs::Bstd(blaze), Prelude::Blaze(blaze)),
-        _ => (StdIs::Rust, Prelude::Rust(edition.syntax)),
+        None | Some(_) => (StdIs::Rust, Prelude::Rust(edition.syntax)),
     };
     let it = Implicit { std, prelude, proc_macro: matches!(kind, UnitKind::ProcMacro), entry: false };
     match kind {
         UnitKind::Bin(_) | UnitKind::Example(_) => it.binary(),
-        _ => it,
+        UnitKind::Lib | UnitKind::ProcMacro | UnitKind::BuildScript | UnitKind::Test { .. } | UnitKind::IntegrationTest(_) | UnitKind::Bench(_) => it,
     }
 }
 

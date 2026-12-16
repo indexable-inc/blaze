@@ -205,8 +205,12 @@ impl<A: Allocator + Copy> Catalog<A> {
 
     /// Registers all tables of a [`blaze_sql::schema::Schema`].
     pub fn create_schema(&mut self, schema: &Schema<'_>, alloc: A) -> Result<(), DbError> {
+        let original_len = self.tables.len();
         for table in schema.tables {
-            let _ = self.create_table(table, alloc)?;
+            if let Err(err) = self.create_table(table, alloc) {
+                self.tables.truncate(original_len);
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -324,12 +328,17 @@ impl<A: Allocator + Copy> Catalog<A> {
         root_pba: u64,
         alloc: A,
     ) -> Result<Self, DbError> {
+        let current_root = root_pba == pager.catalog_root_pba();
         if root_pba == 0 {
+            if current_root && pager.schema_hash() != [0; 32] {
+                return Err(DbError::CorruptCatalog { reason: "schema hash without catalog" });
+            }
             return Ok(Self::empty(alloc));
         }
         let mut stream = Vec::new_in(alloc);
         let mut current = root_pba;
         let mut hops = 0u32;
+        let mut chain_txg = None;
         while current != 0 {
             hops += 1;
             if hops > 1024 {
@@ -337,10 +346,25 @@ impl<A: Allocator + Copy> Catalog<A> {
             }
             let block = pager.read_page(current)?;
             let (next_pba, chunk) = verify_catalog_page(current, &block)?;
+            // A save rewrites the whole chain. A later empty transaction may retain it.
+            let txg_low = read_u32_le(block.as_bytes(), 36)?;
+            // The catalog stores only the low word. Zero first occurs at generation 2^32.
+            if pager.page_txg_limit(current) <= u64::from(u32::MAX)
+                && (txg_low == 0 || u64::from(txg_low) > pager.page_txg_limit(current))
+            {
+                return Err(DbError::CorruptCatalog { reason: "invalid catalog generation" });
+            }
+            if *chain_txg.get_or_insert(txg_low) != txg_low {
+                return Err(DbError::CorruptCatalog { reason: "mixed catalog generations" });
+            }
             stream.try_extend_from_slice(chunk)?;
             current = next_pba;
         }
-        decode_catalog_stream(stream.as_slice(), alloc)
+        let catalog = decode_catalog_stream(stream.as_slice(), alloc)?;
+        if current_root && catalog.schema_hash() != pager.schema_hash() {
+            return Err(DbError::CorruptCatalog { reason: "catalog schema hash mismatch" });
+        }
+        Ok(catalog)
     }
 
     /// Saves the catalog to fresh CoW pages, retiring all pages of the previous catalog chain only
@@ -415,7 +439,10 @@ impl<A: Allocator + Copy> Catalog<A> {
         pager.set_catalog_root(root_pba, hash)?;
         // Only retire old catalog chain pages once the new catalog root is staged and published.
         for &old_pba in old_pbas.as_slice() {
-            pager.retire_page(old_pba)?;
+            if let Err(err) = pager.retire_page(old_pba) {
+                pager.mark_rollback_only(err);
+                return Err(err);
+            }
         }
         Ok((root_pba, hash))
     }
@@ -512,6 +539,9 @@ fn decode_catalog_stream<A: Allocator + Copy>(
         };
         let col_count = read_u32_le(bytes, cursor)?.widen_to::<usize>();
         cursor += 4;
+        if pk_col_index.is_some_and(|idx| idx.widen_to::<usize>() >= col_count) {
+            return Err(DbError::CorruptCatalog { reason: "primary key column out of bounds" });
+        }
         // Minimum encoded column is 7 bytes (4 name len + 3 flags).
         if col_count > bytes.len().saturating_sub(cursor) / 7 {
             return Err(DbError::CorruptCatalog {
@@ -519,7 +549,7 @@ fn decode_catalog_stream<A: Allocator + Copy>(
             });
         }
         let mut columns = Vec::try_with_capacity_in(col_count, alloc)?;
-        for _ in 0..col_count {
+        for column in 0..col_count {
             let col_name = read_str(bytes, &mut cursor, alloc)?;
             let storage_byte = *bytes
                 .get(cursor)
@@ -534,6 +564,10 @@ fn decode_catalog_stream<A: Allocator + Copy>(
             let storage = storage_from_u8(storage_byte)?;
             let nullable = byte_to_bool(nullable_byte)?;
             let primary_key = byte_to_bool(pk_byte)?;
+            // The schema hash covers the flags, but DML routes by the redundant index.
+            if primary_key != (pk_col_index.map(|idx| idx.widen_to::<usize>()) == Some(column)) {
+                return Err(DbError::CorruptCatalog { reason: "inconsistent primary key column" });
+            }
             columns
                 .try_push(CatalogColumn { name: col_name, storage, nullable, primary_key })
                 .map_err(|_| DbError::AllocFailed)?;

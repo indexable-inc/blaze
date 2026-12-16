@@ -199,6 +199,11 @@ impl<'a, V> CellTable<'a, V> {
     pub fn keys(&self) -> impl ExactSizeIterator<Item = &CellId> + DoubleEndedIterator {
         self.iter().map(|(id, _)| id)
     }
+
+    /// Visit every value in storage order without permitting changes to the indexed keys.
+    pub(crate) fn values_mut_with_ids(&mut self) -> impl Iterator<Item = (&CellId, &mut V)> {
+        self.rows.iter_mut().map(|(id, value)| (&*id, value))
+    }
 }
 
 impl<'a, V> CellTable<'a, Option<V>> {
@@ -253,9 +258,8 @@ impl<'a, V> CellTable<'a, Option<V>> {
         let order = if keep_order {
             let mut order = SVec::with_capacity_in(present, alloc);
             for &old_row in self.order.iter() {
-                if let Some(&new_row) = remap.get(old_row)
-                    && new_row != usize::MAX
-                {
+                let new_row = remap[old_row];
+                if new_row != usize::MAX {
                     order.push(new_row);
                 }
             }

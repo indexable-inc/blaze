@@ -105,7 +105,7 @@ impl<'m> Effects<'m> {
         let buffers = &mut *self.buffers;
         // Contiguous groups let the sink expand a shared record once regardless
         // of the order in which its tasks completed.
-        buffers.records.sort_unstable_by_key(|&(name, record)| (name.kind, record));
+        buffers.records.sort_unstable_by_key(|&(name, record)| (name.kind, record, name.subject));
         with (alloc = buffers.alloc) {
             buffers.writes.reserve(1);
             let bytes = encode_root(self.serial, tree, &self.lines, summary, &buffers.segments);
@@ -540,6 +540,9 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
     /// last. Past [`MAX_SEGMENTS`] segments or [`MAX_RUNS`] runs it is
     /// [`AnswerError::CompactionOwed`], and nothing is written.
     pub fn finish(mut self, tree: &TreeDigest, summary: &[u8], lines: &LinesKey) -> Result<Effects<'m>, AnswerError> {
+        if self.serial.0 == u64::MAX {
+            return Err(AnswerError::Cap { what: "request serial", cap: u64::MAX - 1 });
+        }
         if summary.len() > MAX_SUMMARY {
             return Err(AnswerError::Cap { what: "summary bytes", cap: u64::try_from(MAX_SUMMARY).expect("summary cap fits in u64") });
         }

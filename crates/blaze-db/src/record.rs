@@ -13,6 +13,7 @@
 
 use core::alloc::Allocator;
 use core::cmp::Ordering;
+use core::hash::{Hash, Hasher};
 use core::str;
 
 use blaze_int::Int;
@@ -162,6 +163,20 @@ impl<A: Allocator, B: Allocator> PartialEq<Value<B>> for Value<A> {
 
 impl<A: Allocator> Eq for Value<A> {}
 
+impl<A: Allocator> Hash for Value<A> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        core::mem::discriminant(self).hash(state);
+        match self {
+            Value::Null => {}
+            Value::Bool(v) => v.hash(state),
+            Value::Int(v) => v.hash(state),
+            Value::Real(v) => f64_order_bits(*v).hash(state),
+            Value::Text(v) => v.as_str().hash(state),
+            Value::Blob(v) => v.as_slice().hash(state),
+        }
+    }
+}
+
 impl<A: Allocator> PartialOrd for Value<A> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
@@ -258,8 +273,8 @@ pub fn validate_value_for_column(
             }
             Ok(())
         }
-        other => {
-            let found = other.storage();
+        ValueRef::Boolean(_) | ValueRef::Integer(_) | ValueRef::Text(_) | ValueRef::Blob(_) => {
+            let found = val.storage();
             if found != Some(expected) {
                 return Err(DbError::TypeMismatch { expected, found });
             }
@@ -604,14 +619,7 @@ pub fn decode_sort_key_prefix<A: Allocator + Copy>(
             let i = (raw ^ (1u64 << 63)).cast_signed();
             Ok((Value::Int(i), 9))
         }
-        TAG_REAL => {
-            let ord = read_u64_be(bytes, 1)?;
-            let r = f64_from_order_bits(ord);
-            if !r.is_finite() {
-                return Err(DbError::CorruptRecord { reason: "non-finite real sort key" });
-            }
-            Ok((Value::Real(normalize_f64(r)), 9))
-        }
+        TAG_REAL => Ok((Value::Real(read_sort_real(bytes)?), 9)),
         TAG_TEXT => {
             let (raw, consumed) = decode_escaped_bytes(bytes.get(1..).unwrap_or(&[]), alloc)?;
             let text = str::from_utf8(raw.as_slice())
@@ -643,6 +651,9 @@ pub fn decode_sort_key<A: Allocator + Copy>(
 /// suffix bytes of the encoded primary key (validating both components and ensuring no trailing
 /// bytes remain).
 pub fn split_composite_index_key<'a>(bytes: &'a [u8]) -> Result<(&'a [u8], &'a [u8]), DbError> {
+    if bytes.len() > MAX_KEY_BYTES {
+        return Err(DbError::CorruptRecord { reason: "oversized composite index key" });
+    }
     let first_len = sort_key_encoded_len(bytes)?;
     let (Some(first), Some(rest)) = (bytes.get(..first_len), bytes.get(first_len..)) else {
         return Err(DbError::CorruptRecord { reason: "truncated composite index key" });
@@ -673,6 +684,19 @@ pub fn next_prefix_upper_bound<A: Allocator + Copy>(
     Ok(None)
 }
 
+fn read_sort_real(bytes: &[u8]) -> Result<f64, DbError> {
+    let ord = read_u64_be(bytes, 1)?;
+    let r = f64_from_order_bits(ord);
+    if !r.is_finite() {
+        return Err(DbError::CorruptRecord { reason: "non-finite real sort key" });
+    }
+    // Raw index suffixes are used directly for lookup. Accept only the encoder's zero.
+    if r.to_bits() == (-0.0f64).to_bits() {
+        return Err(DbError::CorruptRecord { reason: "noncanonical real sort key" });
+    }
+    Ok(r)
+}
+
 fn sort_key_encoded_len(bytes: &[u8]) -> Result<usize, DbError> {
     let Some(&tag) = bytes.first() else {
         return Err(DbError::CorruptRecord { reason: "empty sort key" });
@@ -680,12 +704,16 @@ fn sort_key_encoded_len(bytes: &[u8]) -> Result<usize, DbError> {
     match tag {
         TAG_NULL => Ok(1),
         TAG_BOOL => {
-            if bytes.len() < 2 {
-                return Err(DbError::CorruptRecord { reason: "truncated bool sort key" });
+            if !matches!(bytes.get(1).copied(), Some(0 | 1)) {
+                return Err(DbError::CorruptRecord { reason: "invalid bool sort key" });
             }
             Ok(2)
         }
-        TAG_INT | TAG_REAL => {
+        TAG_REAL => {
+            read_sort_real(bytes)?;
+            Ok(9)
+        }
+        TAG_INT => {
             if bytes.len() < 9 {
                 return Err(DbError::CorruptRecord { reason: "truncated numeric sort key" });
             }
@@ -693,11 +721,21 @@ fn sort_key_encoded_len(bytes: &[u8]) -> Result<usize, DbError> {
         }
         TAG_TEXT | TAG_BLOB => {
             let mut i = 1usize;
+            let mut start = i;
             while i < bytes.len() {
                 let Some(&b) = bytes.get(i) else {
                     break;
                 };
                 if b == ESC_LEAD {
+                    // NUL is a character boundary, so check UTF-8 without allocating.
+                    if tag == TAG_TEXT {
+                        let chunk = bytes.get(start..i).ok_or(DbError::CorruptRecord {
+                            reason: "truncated text sort key",
+                        })?;
+                        str::from_utf8(chunk).map_err(|_| DbError::CorruptRecord {
+                            reason: "invalid UTF-8 in text sort key",
+                        })?;
+                    }
                     let Some(&next) = bytes.get(i + 1) else {
                         return Err(DbError::CorruptRecord { reason: "truncated escape in sort key" });
                     };
@@ -706,6 +744,7 @@ fn sort_key_encoded_len(bytes: &[u8]) -> Result<usize, DbError> {
                     }
                     if next == ESC_ZERO_TAIL {
                         i += 2;
+                        start = i;
                         continue;
                     }
                     return Err(DbError::CorruptRecord { reason: "invalid escape byte in sort key" });

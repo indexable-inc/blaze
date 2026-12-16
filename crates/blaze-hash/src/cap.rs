@@ -1780,27 +1780,15 @@ impl<K, V, S> OrderMap<K, V, S> {
 
     /// Keeps only entries where `keep(&k, &mut v)` returns `true`, preserving order.
     pub fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
-        let mut write = 0usize;
         let len = self.entries.len();
-        let mut changed = false;
-        for read in 0..len {
-            let keep_row = {
-                let slot = &mut self.entries[read];
-                keep(&slot.key, &mut slot.value)
-            };
-            if keep_row {
-                if write != read {
-                    self.entries.as_mut_slice().swap(write, read);
-                }
-                write += 1;
-            } else {
-                changed = true;
+        // CompactVec restores its surviving prefix and unvisited suffix before this
+        // guard runs, including when a predicate or an element destructor panics.
+        let mut map = DropGuard::new(self, |map| {
+            if map.entries.len() != len {
+                map.relink();
             }
-        }
-        if changed {
-            self.entries.truncate(write);
-            self.relink();
-        }
+        });
+        map.entries.retain_mut(|slot| keep(&slot.key, &mut slot.value));
     }
 
     /// Sorts entries by key in ascending order and relinks the index table.
@@ -1808,8 +1796,9 @@ impl<K, V, S> OrderMap<K, V, S> {
     where
         K: Ord,
     {
-        self.entries.as_mut_slice().sort_unstable_by(|a, b| a.key.cmp(&b.key));
-        self.relink();
+        // A panicking comparison can leave a partial permutation.
+        let mut map = DropGuard::new(self, Self::relink);
+        map.entries.as_mut_slice().sort_unstable_by(|a, b| a.key.cmp(&b.key));
     }
 
     /// Drops every entry and frees both buffers via `using alloc: Alloc<'_>`.
@@ -2299,12 +2288,12 @@ pub mod shared {
     #[repr(align(128))]
     struct Shard<K, V, S> {
         locked: AtomicBool,
-        len: AtomicUsize,
         map: UnsafeCell<ShardState<K, V, S>>,
     }
 
     struct ShardGuard<'a, K, V, S> {
         shard: &'a Shard<K, V, S>,
+        count: Option<(&'a AtomicUsize, usize)>,
     }
 
     impl<'a, K, V, S> ShardGuard<'a, K, V, S> {
@@ -2316,7 +2305,7 @@ pub mod shared {
                     .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
                     .is_ok()
                 {
-                    return Self { shard };
+                    return Self { shard, count: None };
                 }
                 hint::spin_loop();
             }
@@ -2337,14 +2326,26 @@ pub mod shared {
         }
 
         #[inline]
-        fn sync_len(&self) {
-            self.shard.len.store(self.map_ref().len(), Ordering::Relaxed);
+        fn lock_for_update(shard: &'a Shard<K, V, S>, total: &'a AtomicUsize) -> Self {
+            let mut guard = Self::lock(shard);
+            guard.count = Some((total, guard.map_ref().len()));
+            guard
         }
     }
 
     impl<K, V, S> Drop for ShardGuard<'_, K, V, S> {
         #[inline]
         fn drop(&mut self) {
+            // Commit the count before unlocking, including on callback or destructor
+            // unwind. Entry access synchronizes through the shard lock.
+            if let Some((total, before)) = self.count {
+                let after = self.map_ref().len();
+                if after > before {
+                    total.fetch_add(after - before, Ordering::Relaxed);
+                } else if after < before {
+                    total.fetch_sub(before - after, Ordering::Relaxed);
+                }
+            }
             self.shard.locked.store(false, Ordering::Release);
         }
     }
@@ -2435,7 +2436,6 @@ pub mod shared {
             for i in 0..SHARDS {
                 let shard = Shard {
                     locked: AtomicBool::new(false),
-                    len: AtomicUsize::new(0),
                     map: UnsafeCell::new(ShardState {
                         ctrl: NonNull::dangling(),
                         groups: 0,
@@ -2512,15 +2512,16 @@ pub mod shared {
             &self.shard_slice()[idx]
         }
 
-        /// Exact entry count summed across all shards.
+        /// Read one snapshot. Summing separately sampled shards can report zero
+        /// even if a concurrent insert precedes removal of the last old entry.
         pub fn len(&self) -> usize {
-            self.shard_slice().iter().map(|s| s.len.load(Ordering::Relaxed)).sum()
+            self.approx_len.load(Ordering::Relaxed)
         }
 
         /// O(1) approximate entry count.
         #[inline]
         pub fn approx_len(&self) -> usize {
-            self.approx_len.load(Ordering::Relaxed)
+            self.len()
         }
 
         #[inline]
@@ -2546,27 +2547,16 @@ pub mod shared {
         /// Keeps only entries where `keep(&k, &mut v)` returns `true`.
         pub fn retain(&self, mut keep: impl FnMut(&K, &mut V) -> bool) {
             for shard in self.shard_slice() {
-                let mut guard = ShardGuard::lock(shard);
-                let before = guard.map_ref().len();
+                let mut guard = ShardGuard::lock_for_update(shard, &self.approx_len);
                 guard.map_mut().retain(&mut keep);
-                let after = guard.map_ref().len();
-                guard.sync_len();
-                if before > after {
-                    self.approx_len.fetch_sub(before - after, Ordering::Relaxed);
-                }
             }
         }
 
         /// Clears all entries from every shard while keeping backing allocations.
         pub fn clear(&self) {
             for shard in self.shard_slice() {
-                let mut guard = ShardGuard::lock(shard);
-                let before = guard.map_ref().len();
+                let mut guard = ShardGuard::lock_for_update(shard, &self.approx_len);
                 guard.map_mut().clear();
-                guard.sync_len();
-                if before > 0 {
-                    self.approx_len.fetch_sub(before, Ordering::Relaxed);
-                }
             }
         }
 
@@ -2662,13 +2652,8 @@ pub mod shared {
         {
             let hash = self.hash_of(&key);
             let shard = self.shard_for_hash(hash);
-            let mut guard = ShardGuard::lock(shard);
-            let prev = guard.map_mut().try_insert(key, value)?;
-            if prev.is_none() {
-                guard.sync_len();
-                self.approx_len.fetch_add(1, Ordering::Relaxed);
-            }
-            Ok(prev)
+            let mut guard = ShardGuard::lock_for_update(shard, &self.approx_len);
+            guard.map_mut().try_insert(key, value)
         }
 
         #[inline]
@@ -2728,15 +2713,9 @@ pub mod shared {
             S: KeyHash<Q>,
         {
             let hash = self.hash_of(key);
-            let mut guard = ShardGuard::lock(self.shard_for_hash(hash));
-            let before = guard.map_ref().len();
+            let mut guard = ShardGuard::lock_for_update(self.shard_for_hash(hash), &self.approx_len);
             let val = guard.map_mut().try_get_or_insert_with(key, make)?;
-            let out = f(val);
-            if guard.map_ref().len() > before {
-                guard.sync_len();
-                self.approx_len.fetch_add(1, Ordering::Relaxed);
-            }
-            Ok(out)
+            Ok(f(val))
         }
 
         #[inline]
@@ -2780,13 +2759,8 @@ pub mod shared {
             S: KeyHash<Q>,
         {
             let hash = self.hash_of(key);
-            let mut guard = ShardGuard::lock(self.shard_for_hash(hash));
-            let removed = guard.map_mut().remove_entry(key);
-            if removed.is_some() {
-                guard.sync_len();
-                self.approx_len.fetch_sub(1, Ordering::Relaxed);
-            }
-            removed
+            let mut guard = ShardGuard::lock_for_update(self.shard_for_hash(hash), &self.approx_len);
+            guard.map_mut().remove_entry(key)
         }
     }
 

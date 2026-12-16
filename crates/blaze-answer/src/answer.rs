@@ -103,8 +103,13 @@ impl<'a> RootView<'a> {
                 whole |= bit;
             }
         }
+        // Commit::new must be able to assign the next request a strictly newer serial.
+        let serial = Serial(u64_at(bytes, 8));
+        if serial.0 == u64::MAX {
+            return Err(AnswerError::Cap { what: "request serial", cap: u64::MAX - 1 });
+        }
         Ok(RootView {
-            serial: Serial(u64_at(bytes, 8)),
+            serial,
             tree: TreeDigest(arr(bytes, 16)),
             lines: LinesKey(arr(bytes, 48)),
             summary: &bytes[ROOT_HEAD..ROOT_HEAD + summary_len],
@@ -140,14 +145,19 @@ impl<'a> RootView<'a> {
     /// Explicitly check the contents of every child against this root and verify its indexes.
     /// A scrub reads all segment bytes. Certificate lookup uses the directory alone.
     pub fn scrub<'s>(&'s self, fetch: impl FnMut(&SegmentRef) -> Option<&'s [u8]>, alloc: SharedAlloc<'s>) -> Result<(), AnswerError> {
-        let view = AnswerView::read_segments(*self, fetch, |segment, child, bytes| {
+        RootView::verified_view(*self, fetch, Plant::None, alloc).map(|_| ())
+    }
+
+    fn verified_view(self, fetch: impl FnMut(&SegmentRef) -> Option<&'a [u8]>, plant: Plant, alloc: SharedAlloc<'a>) -> Result<AnswerView<'a>, AnswerError> {
+        let view = AnswerView::read_segments(self, fetch, |segment, child, bytes| {
             let found = ContentId::of(SEGMENT_DOMAIN, bytes);
             if found != child.id {
                 return Err(AnswerError::SegmentDigest { segment, expected: child.id, found });
             }
             Ok(())
-        }, Plant::None, alloc)?;
-        view.verify()
+        }, plant, alloc)?;
+        view.verify()?;
+        Ok(view)
     }
 }
 
@@ -262,10 +272,10 @@ impl<'a> AnswerView<'a> {
     }
 
     /// The answer `root` names, each segment's bytes from `fetch` (a mapping of the store's
-    /// segment of that id). Checks the root, each segment's head and length against the root, and
-    /// every bound an accessor indexes by (rule 74: once, here); each refusal names the segment.
+    /// segment of that id). Authenticate each child and verify its indexes before lookup.
+    /// For children already authenticated by the store, use [`Self::from_root`].
     pub fn open<F: FnMut(&SegmentRef) -> Option<&'a [u8]>>(root: &'a [u8], fetch: F, plant: Plant, alloc: SharedAlloc<'a>) -> Result<AnswerView<'a>, AnswerError> {
-        Self::from_root(RootView::parse(root)?, fetch, plant, alloc)
+        RootView::parse(root)?.verified_view(fetch, plant, alloc)
     }
 
     /// Open store-held segments of a previously parsed root. The store supplies the bytes
@@ -286,6 +296,8 @@ impl<'a> AnswerView<'a> {
         view.tree = parsed.tree;
         view.lines = parsed.lines;
         view.summary = parsed.summary;
+        let mut newest_allowed = parsed.serial;
+        let mut kinds = 0u16;
         for (i, one) in parsed.segments().enumerate() {
             let segment = u32::try_from(i).expect("root segment index is capped");
             let Some(bytes) = fetch(&one) else { return Err(AnswerError::MissingSegment { segment, id: one.id }) };
@@ -304,6 +316,21 @@ impl<'a> AnswerView<'a> {
                 SegmentKind::Owed => view.owed = Some((segment, OwedView::open(bytes, segment)?)),
                 SegmentKind::OwedCells => view.owed_cells = Some((segment, CellsView::open(bytes, SegmentKind::OwedCells, segment)?)),
             }
+            // Each opener checked the common header. A request emits at most one
+            // segment of each kind, and lookup relies on the newest one coming first.
+            let serial = Serial(u64_at(bytes, 16));
+            if serial.0 == 0 || serial > newest_allowed {
+                return Err(AnswerError::Bounds { segment, section: "segment serial", at: i });
+            }
+            if serial < newest_allowed {
+                newest_allowed = serial;
+                kinds = 0;
+            }
+            let bit = 1u16 << one.kind.as_u8();
+            if kinds & bit != 0 {
+                return Err(AnswerError::Unsorted { segment, section: "duplicate kind at serial", at: i });
+            }
+            kinds |= bit;
             view.segments.push(one);
         }
         view.dicts.reverse();
@@ -328,7 +355,7 @@ impl<'a> AnswerView<'a> {
         if directory.tree != *tree {
             return Err(AnswerError::TreeMismatch);
         }
-        Self::from_root(directory, fetch, plant, alloc)
+        directory.verified_view(fetch, plant, alloc)
     }
 
     /// The request that made this answer.
@@ -540,14 +567,13 @@ impl<'a> AnswerView<'a> {
         sum
     }
 
-    /// The order of every key (what open does not check: a wrong order reads wrong answers, never
-    /// out of bounds). For segments from elsewhere and for the simulation.
+    /// Check the key order and dictionary filters required by binary search.
     pub fn verify(&self) -> Result<(), AnswerError> {
         for (segment, dict) in self.dicts.iter() {
             dict.verify(*segment)?;
         }
         for (segment, rows) in self.rows.iter() {
-            rows.verify(*segment)?;
+            rows.verify(*segment, self.tasks, self.cell_count)?;
         }
         for (segment, cells) in self.cells.iter() {
             cells.verify(*segment)?;

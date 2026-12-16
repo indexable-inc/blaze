@@ -518,9 +518,57 @@ impl<'a> UnitGraph<'a> {
     }
 }
 
+/// Walk resolved units, not packages. A test can depend on a helper that uses the
+/// plain library. Only an edge back into the current unit path closes a cycle.
+pub(crate) fn cycle(units: &[Unit<'_>], alloc: Alloc<'_>) -> Option<UnitId> {
+    #[derive(Clone, Copy)]
+    enum Visit {
+        Unseen,
+        Active,
+        Done,
+    }
+    let mut visits = scratch_capacity(units.len(), alloc);
+    visits.resize(units.len(), Visit::Unseen);
+    let mut stack = scratch(alloc);
+    for root in 0..units.len() {
+        if matches!(visits[root], Visit::Done) {
+            continue;
+        }
+        visits[root] = Visit::Active;
+        stack.push((root, 0usize));
+        while !stack.is_empty() {
+            let top = stack.len() - 1;
+            let (id, next) = stack[top];
+            let unit = &units[id];
+            let edge = if next == unit.deps.len() {
+                unit.build_script
+            } else {
+                unit.deps.get(next).map(|dep| dep.unit)
+            };
+            let Some(child) = edge else {
+                visits[id] = Visit::Done;
+                stack.remove_swap(top);
+                continue;
+            };
+            stack[top].1 += 1;
+            match visits[child.index()] {
+                Visit::Active => return Some(child),
+                Visit::Done => {}
+                Visit::Unseen => {
+                    visits[child.index()] = Visit::Active;
+                    stack.push((child.index(), 0));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Why no graph: each names the package and what of it.
 #[derive(Debug)]
 pub enum UnitError<'a> {
+    /// A resolved unit depends on itself, directly or transitively.
+    Cycle { package: Text<'a> },
     /// A feature value names a feature the package lacks.
     NoSuchFeature { package: Text<'a>, feature: Text<'a>, asked_by: Text<'a> },
     /// A feature value names a dependency the package lacks.
@@ -551,6 +599,7 @@ pub enum UnitError<'a> {
 impl fmt::Display for UnitError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            UnitError::Cycle { package } => write!(f, "cyclic unit dependency involving package `{package}`"),
             UnitError::NoSuchFeature { package, feature, asked_by } => {
                 write!(f, "package `{package}` has no feature `{feature}` (asked by `{asked_by}`)")
             }

@@ -16,11 +16,9 @@
 //! Each specializing impl here is in `min_specialization`'s sound subset: it is "always
 //! applicable", which is what makes choosing it independent of lifetimes (the unsound part of
 //! full `specialization`, where an impl could apply for `'static` and not for `'a`, and
-//! codegen, which erases lifetimes, could not tell). Concretely: its self type is the concrete
-//! [`FixedState`]; its one type parameter appears once in the impl header (no repeated
-//! parameter, which would mean "when these two are equal", a condition on lifetimes too); it
-//! has no lifetime parameter and no lifetime bound; and its only bound beyond what the base
-//! impl asks is [`PlainKey`], a `#[rustc_specialization_trait]`, whose every impl must itself
+//! codegen, which erases lifetimes, could not tell). Each parameter appears once, with no
+//! lifetime bound. Allocator and index bounds come from the owner types themselves. The
+//! only extra bound is [`PlainKey`], a `#[rustc_specialization_trait]`, whose every impl must itself
 //! be always applicable: each is lifetime-free and says nothing of `'static`.
 //!
 //! # What specialization does not buy here
@@ -167,7 +165,7 @@ pub trait KeyHash<Q: ?Sized> {
     fn hash_key(&self, key: &Q) -> u64;
 }
 
-/// The base impl, which the two below specialize for `FixedState`.
+/// The base impl, specialized only for FixedState.
 impl<Q: Hash + ?Sized, S: BuildHasher> KeyHash<Q> for S {
     #[inline(always)]
     default fn hash_key(&self, key: &Q) -> u64 {
@@ -175,47 +173,79 @@ impl<Q: Hash + ?Sized, S: BuildHasher> KeyHash<Q> for S {
     }
 }
 
-// In min_specialization's sound subset (always applicable): the self type is the concrete
-// `FixedState`; `K` appears once in the header; no lifetime parameter or bound; the one bound
-// beyond the base impl's (`FixedState: BuildHasher` holds, and `K: Hash` is `PlainKey`'s
-// supertrait) is `K: PlainKey`, a `#[rustc_specialization_trait]` whose impls are always
-// applicable themselves. Only `FixedState`: a seeded `SipKey` keeps its seeded hash, and
-// `BuildKeyHasher` its identity fold.
-impl<K: PlainKey> KeyHash<K> for FixedState {
+impl<Q: Hash + ?Sized> KeyHash<Q> for FixedState {
     #[inline(always)]
-    fn hash_key(&self, key: &K) -> u64 {
-        hash_plain(key)
+    fn hash_key(&self, key: &Q) -> u64 {
+        match BorrowedHash::borrowed_hash(key) {
+            Some(word) => word,
+            None => self.hash_one(key),
+        }
     }
 }
 
-// In min_specialization's sound subset, as the impl above: concrete `FixedState`, `T` once,
-// no lifetimes, the one added bound `T: PlainKey` (`[T]: Hash` follows from `T: Hash`). It
-// does not overlap the impl above: `[T]` is unsized and a `PlainKey` is `Sized`. It is the
-// probe side of an array key: `map.get(&bytes[..])` on a table of `[u8; 16]` hashes the
-// slice's bytes exactly as `hash_plain` hashes the array's, so it finds the key.
-impl<T: PlainKey> KeyHash<[T]> for FixedState {
+// The choice is constant per type. A slice and an array of the same elements must
+// hash alike because [T; N] implements Borrow<[T]>.
+trait PlainHash {
+    fn plain_hash(&self) -> Option<u64>;
+}
+
+impl<Q: ?Sized> PlainHash for Q {
     #[inline(always)]
-    fn hash_key(&self, key: &[T]) -> u64 {
-        hash_bytes(bytes_of_slice(key), T::UNIFORM)
+    default fn plain_hash(&self) -> Option<u64> {
+        None
     }
 }
 
-// Keep `Borrow<[T]>` hash parity for owned slice containers under `FixedState`: `Map<Vec<u8, A>, V>`
-// and `Map<Box<[u8], A>, V>` queried with `&[u8]` must hash the stored key by the exact same
-// `hash_bytes(bytes_of_slice(..), T::UNIFORM)` path that `KeyHash<[T]>` uses for the probe.
-impl<T: PlainKey, A: core::alloc::Allocator> KeyHash<blaze_own::Vec<T, A>> for FixedState {
+impl<K: PlainKey> PlainHash for K {
     #[inline(always)]
-    fn hash_key(&self, key: &blaze_own::Vec<T, A>) -> u64 {
-        KeyHash::<[T]>::hash_key(self, key.as_slice())
+    fn plain_hash(&self) -> Option<u64> {
+        Some(hash_plain(self))
     }
 }
 
-impl<T: PlainKey, A: core::alloc::Allocator> KeyHash<blaze_own::Box<[T], A>> for FixedState {
+impl<T: PlainKey> PlainHash for [T] {
     #[inline(always)]
-    fn hash_key(&self, key: &blaze_own::Box<[T], A>) -> u64 {
-        KeyHash::<[T]>::hash_key(self, key.as_ref())
+    fn plain_hash(&self) -> Option<u64> {
+        Some(hash_bytes(bytes_of_slice(self), T::UNIFORM))
     }
 }
+
+// Peel references and owners recursively so even &&T hashes like its Borrow
+// target &T. Dispatch separately because &T and K: PlainKey can overlap.
+trait BorrowedHash {
+    fn borrowed_hash(&self) -> Option<u64>;
+}
+
+impl<Q: ?Sized> BorrowedHash for Q {
+    #[inline(always)]
+    default fn borrowed_hash(&self) -> Option<u64> {
+        PlainHash::plain_hash(self)
+    }
+}
+
+macro_rules! borrow_hash {
+    ([$($params:tt)*] $owner:ty) => {
+        impl<$($params)*> BorrowedHash for $owner {
+            #[inline(always)]
+            fn borrowed_hash(&self) -> Option<u64> {
+                BorrowedHash::borrowed_hash(&**self)
+            }
+        }
+    };
+}
+
+borrow_hash!([T: ?Sized] &T);
+borrow_hash!([T: ?Sized] &mut T);
+borrow_hash!([T: ?Sized] blaze_own::FrameBox<'_, T>);
+borrow_hash!([T] blaze_own::cap::Arc<T>);
+borrow_hash!([T] blaze_own::cap::Rc<T>);
+borrow_hash!([T: ?Sized, A: core::alloc::Allocator] blaze_own::Box<T, A>);
+borrow_hash!([T: ?Sized, A: core::alloc::Allocator] blaze_own::Arc<T, A>);
+borrow_hash!([T: ?Sized, A: core::alloc::Allocator] blaze_own::Rc<T, A>);
+borrow_hash!([T, A: core::alloc::Allocator] blaze_own::Vec<T, A>);
+borrow_hash!([T, I: blaze_own::LenIdx] blaze_own::cap::VecIdx<T, I>);
+borrow_hash!([T, I: blaze_own::LenIdx] blaze_own::FrameVecIdx<'_, T, I>);
+borrow_hash!([T, I: blaze_own::LenIdx] blaze_own::UnmanagedVecIdx<'_, T, I>);
 
 #[cfg(test)]
 mod tests {
