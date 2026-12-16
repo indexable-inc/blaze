@@ -699,7 +699,7 @@ fn expand_block_into(
     );
     let mut bindings_buf = [("", ""); MAX_ITEM_FOR_TUPLE_ARITY];
 
-    for (row_idx, row) in rows.as_slice().iter().enumerate() {
+    for row in rows.as_slice() {
         let bind_len = fill_bindings(binding, *row, &mut bindings_buf);
         substituted.clear();
         substitute_type_bindings(
@@ -708,10 +708,6 @@ fn expand_block_into(
             edition,
             &mut substituted,
         )?;
-
-        if row_idx > 0 {
-            out.try_push('\n')?;
-        }
 
         // Recursively expand any nested item-level `comptime for` inside the substituted body.
         if substituted.as_str().contains("comptime") {
@@ -770,7 +766,8 @@ fn expand_block_into(
 }
 
 /// Emits expanded item text into `out`, attaching `outer_attrs` before each top-level item when
-/// `outer_attrs` is non-empty.
+/// `outer_attrs` is non-empty. Terminate every emission so a trailing line comment cannot
+/// absorb the next row or the source spliced after a top-level or nested block.
 fn emit_with_outer_attrs(
     text: &str,
     outer_attrs: &str,
@@ -785,6 +782,7 @@ fn emit_with_outer_attrs(
     }
     if outer_attrs.is_empty() {
         out.try_push_str(trimmed)?;
+        out.try_push('\n')?;
         return Ok(());
     }
     let lowered = LinearGuard::new(
@@ -800,16 +798,15 @@ fn emit_with_outer_attrs(
         let Some(item_src) = view.item_source_text(i) else {
             continue;
         };
-        if emitted {
-            out.try_push('\n')?;
-        }
         out.try_push_str(outer_attrs)?;
         out.try_push('\n')?;
         out.try_push_str(item_src)?;
+        out.try_push('\n')?;
         emitted = true;
     }
     if !emitted {
         out.try_push_str(trimmed)?;
+        out.try_push('\n')?;
     }
     Ok(())
 }
@@ -2012,6 +2009,31 @@ mod tests {
                     expr: TextHead::of("42")
                 }
             );
+        }
+    }
+
+    #[test]
+    fn trailing_line_comments_cannot_hide_the_item_after_an_expansion() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let ext = BlazeEdition::Blaze2026_11.default_extensions();
+        with alloc = alloc {
+            for src in [
+                "comptime for T in [u8] { fn f() {} // comment\n } fn next() {}",
+                "#[inline] comptime for T in [u8] { fn f() {} // comment\n } fn next() {}",
+                "comptime for U in [u16] { comptime for T in [u8] { fn f() {} // comment\n } fn next() {} }",
+                "comptime for U in [u16] { #[inline] comptime for T in [u8] { fn f() {} // comment\n } fn next() {} }",
+            ] {
+                let ExpandedFileItemFors::Expanded(boxed) =
+                    expand_file_item_comptime_fors(src, Edition::Edition2024, ext).expect("expand file")
+                else {
+                    panic!("expected expansion for {src}");
+                };
+                let payload = guard(boxed.into_inner(), alloc);
+                let view = payload.slab.view();
+                assert_eq!(count_top_level_items(view), 2, "{src}");
+                assert_eq!(view.item_kind[1], ItemKind::Fn as u8, "{src}");
+                assert_eq!(view.item_name_text(1), "next", "{src}");
+            }
         }
     }
 

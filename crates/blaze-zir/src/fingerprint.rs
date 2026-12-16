@@ -126,7 +126,10 @@ fn cfg_attr_contains_inline<'a, I: Iterator<Item = &'a str>>(
 fn is_inline_attr(view: ZirView<'_>, inst: usize) -> bool {
     let tokens = view.inst_tokens[inst].as_range();
     let mut text = tokens
-        .filter(|&token| !ignored(parser::word_kind(view.raw_tokens[token])))
+        .filter(|&token| {
+            let kind = parser::word_kind(view.raw_tokens[token]);
+            !kind.is_trivia() && !is_doc_comment(kind)
+        })
         .map(|token| view.raw_token_text(token));
     if text.next() != Some("#") || text.next() != Some("[") {
         return false;
@@ -200,8 +203,43 @@ fn item_exports_body_with_cache(
     }
 }
 
-fn ignored(kind: K) -> bool {
-    matches!(kind, K::COMMENT | K::WHITESPACE | K::OUTER_DOC_COMMENT | K::INNER_DOC_COMMENT)
+fn is_doc_comment(kind: K) -> bool {
+    matches!(kind, K::OUTER_DOC_COMMENT | K::INNER_DOC_COMMENT)
+}
+
+/// Doc comments become attributes in macro and attribute input. Once inside a
+/// macro call, macro definition, or attribute token tree, only delimiter depth
+/// matters, including groups nested inside other groups.
+#[derive(Default)]
+struct MacroTtTracker {
+    path_end: bool,
+    after_bang: bool,
+    after_pound: bool,
+    depth: usize,
+}
+
+impl MacroTtTracker {
+    fn keep(&mut self, kind: K, macro_item: bool) -> bool {
+        if kind.is_trivia() {
+            return false;
+        }
+        if macro_item {
+            return true;
+        }
+        if is_doc_comment(kind) {
+            return self.depth != 0;
+        }
+        let opens_attr = self.after_pound && kind == K::L_BRACK;
+        if kind.is_l_delimiter() && (self.depth != 0 || self.after_bang || opens_attr) {
+            self.depth += 1;
+        } else if self.depth != 0 && kind.is_r_delimiter() {
+            self.depth -= 1;
+        }
+        self.after_bang = (self.path_end && kind == K::BANG) || (self.after_bang && kind == K::IDENT);
+        self.after_pound = kind == K::POUND || (self.after_pound && kind == K::BANG);
+        self.path_end = matches!(kind, K::IDENT | K::SELF_KW | K::SUPER_KW | K::CRATE_KW | K::R_PAREN);
+        true
+    }
 }
 
 #[inline]
@@ -228,13 +266,14 @@ fn hash_token(hash: &mut Hasher, kind: K, text: &str, joint: bool) {
 }
 
 #[blaze::max_complexity(O(N))]
-fn hash_normalized_tokens(
-    hash: &mut Hasher, view: ZirView<'_>, range: RangeU32, preserve_adjacency: bool,
+fn hash_normalized_tokens<const N: usize>(
+    mut hashes: [&mut Hasher; N], view: ZirView<'_>, range: RangeU32, preserve_adjacency: bool,
 ) {
+    let mut tracker = MacroTtTracker::default();
     let mut tokens = range.as_range().filter_map(|index| {
         let word = view.raw_tokens[index];
         let kind = parser::word_kind(word);
-        (!ignored(kind)).then_some((index, word, kind))
+        tracker.keep(kind, preserve_adjacency).then_some((index, word, kind))
     }).peekable();
     let has_ctx = !view.token_contexts.is_empty();
     while let Some((index, word, kind)) = tokens.next() {
@@ -244,50 +283,17 @@ fn hash_normalized_tokens(
                 view.token_ranges[index].end == view.token_ranges[next].start
                     && (preserve_adjacency || parser::token_key::joined(kind, next_kind))
             });
-            hash_token_bytes(hash, kind, bytes, joint);
+            for hash in &mut hashes {
+                hash_token_bytes(hash, kind, bytes, joint);
+            }
         } else {
             let mut header = [0u8; 8];
             header[..4].copy_from_slice(&word.to_le_bytes());
             header[4..8].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
-            hash.update(&header);
-            hash.update(bytes);
-        }
-    }
-}
-
-/// Feeds the exact normalized token framing of `range` into two hashers in one pass (avoids
-/// double-scanning exported bodies into both `sig_hash` and `body_hash`).
-#[blaze::max_complexity(O(N))]
-fn hash_normalized_tokens_pair(
-    first: &mut Hasher,
-    second: &mut Hasher,
-    view: ZirView<'_>,
-    range: RangeU32,
-    preserve_adjacency: bool,
-) {
-    let mut tokens = range.as_range().filter_map(|index| {
-        let word = view.raw_tokens[index];
-        let kind = parser::word_kind(word);
-        (!ignored(kind)).then_some((index, word, kind))
-    }).peekable();
-    let has_ctx = !view.token_contexts.is_empty();
-    while let Some((index, word, kind)) = tokens.next() {
-        let bytes = &view.strings[view.token_ranges[index].as_range()];
-        if !has_ctx {
-            let joint = tokens.peek().is_some_and(|&(next, _, next_kind)| {
-                view.token_ranges[index].end == view.token_ranges[next].start
-                    && (preserve_adjacency || parser::token_key::joined(kind, next_kind))
-            });
-            hash_token_bytes(first, kind, bytes, joint);
-            hash_token_bytes(second, kind, bytes, joint);
-        } else {
-            let mut header = [0u8; 8];
-            header[..4].copy_from_slice(&word.to_le_bytes());
-            header[4..8].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
-            first.update(&header);
-            first.update(bytes);
-            second.update(&header);
-            second.update(bytes);
+            for hash in &mut hashes {
+                hash.update(&header);
+                hash.update(bytes);
+            }
         }
     }
 }
@@ -296,10 +302,11 @@ fn hash_normalized_tokens_pair(
 pub fn normalized_token_hash(text: &str, edition: Edition, domain: &str) -> [u8; 32] {
     let mut hash = Hasher::new_derive_key(domain);
     let mut previous: Option<(K, core::ops::Range<usize>)> = None;
+    let mut tracker = MacroTtTracker::default();
     parser::LexedStr::new(edition, text).each_input_token(
         edition, &mut parser::Joiner::new(), |word, range, _| {
             let kind = parser::word_kind(word);
-            if ignored(kind) {
+            if !tracker.keep(kind, false) {
                 return;
             }
             if let Some((prior, bytes)) = previous.take() {
@@ -348,17 +355,24 @@ fn hash_item<P: FingerprintPolicy>(
     for field in [metadata.repr.flags, metadata.repr.align, metadata.repr.packed, metadata.blaze] {
         sig_hash.update(&field.to_le_bytes());
     }
+    let item_kind = kind(view, item);
     let preserve_adjacency = matches!(
-        kind(view, item),
+        item_kind,
         ItemKind::MacroCall | ItemKind::MacroRules | ItemKind::MacroDef
     );
-    hash_normalized_tokens(&mut sig_hash, view, signature, preserve_adjacency);
+    // Lowering stores an opaque invocation entirely in the signature range.
+    // Its input is also the body, so feed both digests on the same walk.
+    if item_kind == ItemKind::MacroCall {
+        hash_normalized_tokens([&mut sig_hash, &mut body_hash], view, signature, preserve_adjacency);
+    } else {
+        hash_normalized_tokens([&mut sig_hash], view, signature, preserve_adjacency);
+    }
     let includes_body = exports_body && !P::OMIT_EXPORTED_BODY_FROM_SIG;
     sig_hash.update(&[includes_body as u8]);
     if includes_body {
-        hash_normalized_tokens_pair(&mut sig_hash, &mut body_hash, view, body, preserve_adjacency);
+        hash_normalized_tokens([&mut sig_hash, &mut body_hash], view, body, preserve_adjacency);
     } else {
-        hash_normalized_tokens(&mut body_hash, view, body, preserve_adjacency);
+        hash_normalized_tokens([&mut body_hash], view, body, preserve_adjacency);
     }
     if P::LEAK_ABSOLUTE_SPAN {
         let absolute = view.item_file_starts[item].to_le_bytes();

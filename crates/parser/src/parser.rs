@@ -311,8 +311,7 @@ impl<'t, S: Sink> Parser<'t, S> {
     }
 
     /// Runs `parse` on the outer return type of a `fn` or `fn(...)` pointer right after `->`:
-    /// until a delimiter opens, `! E` or a spaced/generic `! {Effects}` belongs to the
-    /// function's effect row rather than a `MACRO_TYPE`.
+    /// until a delimiter opens, a spaced `! {Effects}` can be a Blaze effect row.
     pub(crate) fn with_ret_type(&mut self, parse: impl FnOnce(&mut Parser<'t, S>)) {
         let before = core::mem::replace(&mut self.ret_type, true);
         parse(self);
@@ -337,34 +336,45 @@ impl<'t, S: Sink> Parser<'t, S> {
         if self.pos > 0 && self.inp.kind(self.pos - 1) == T![>] {
             return true;
         }
-        !self.inp.is_joint(self.pos) && self.is_braced_effect_row(1)
+        // After a bare path even an empty row is a valid Rust macro token tree.
+        !self.inp.extensions_at(self.pos).is_none()
+            && !self.inp.is_joint(self.pos)
+            && self.is_braced_effect_row(1)
     }
 
-    /// Bounded check whether `self.pos + brace_offset` is `{}` or `{Ident (, Ident)* (| Ident | , ..Ident)?}`.
+    /// Check the entire row before committing to a non-macro parse. A tail can
+    /// stand alone, follow the last name with `|`, or follow a comma with `..`.
     fn is_braced_effect_row(&self, brace_offset: usize) -> bool {
-        let limit = self.inp.len();
-        let start = self.pos + brace_offset;
-        if start >= limit || self.inp.kind(start) != T!['{'] {
+        let mut offset = brace_offset + 1;
+        while self.peek_kind(offset) == SyntaxKind::IDENT {
+            offset += 1;
+            if self.peek_kind(offset) != T![,] {
+                break;
+            }
+            offset += 1;
+        }
+        if self.peek_kind(offset) == T!['}'] {
+            return true;
+        }
+        if self.peek_kind(offset) == T![|] {
+            offset += 1;
+        } else if self.peek_kind(offset) == T![.]
+            && self.inp.is_joint(self.pos + offset)
+            && self.peek_kind(offset + 1) == T![.]
+            && (offset == brace_offset + 1 || self.peek_kind(offset - 1) == T![,])
+        {
+            offset += 2;
+        } else {
             return false;
         }
-        let mut pos = start + 1;
-        for _ in 0..128 {
-            if pos >= limit {
-                return false;
-            }
-            match self.inp.kind(pos) {
-                T!['}'] => return true,
-                SyntaxKind::IDENT | T![,] | T![|] => pos += 1,
-                T![.] if pos + 1 < limit
-                    && self.inp.is_joint(pos)
-                    && self.inp.kind(pos + 1) == T![.] =>
-                {
-                    pos += 2;
-                }
-                _ => return false,
-            }
+        if self.peek_kind(offset) != SyntaxKind::IDENT {
+            return false;
         }
-        false
+        offset += 1;
+        if self.peek_kind(offset) == T![,] {
+            offset += 1;
+        }
+        self.peek_kind(offset) == T!['}']
     }
 
     /// In an outline, the number of tokens of the `fn` body at the current `{` when it can be

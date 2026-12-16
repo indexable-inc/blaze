@@ -14,6 +14,12 @@ pub(super) fn opt_generic_param_list<S: Sink>(p: &mut Parser<'_, S>) {
 // test_err generic_param_list_recover
 // fn f<T: Clone,, U:, V>() {}
 pub(super) fn generic_param_list<S: Sink>(p: &mut Parser<'_, S>) {
+    if p.with_depth(generic_param_list_here).is_none() {
+        depth_limit_error(p);
+    }
+}
+
+fn generic_param_list_here<S: Sink>(p: &mut Parser<'_, S>) {
     assert!(p.at(T![<]));
     let m = p.start();
     delimited(
@@ -143,6 +149,16 @@ pub(super) fn bounds_without_colon_m<S: Sink>(p: &mut Parser<'_, S>, marker: Mar
 }
 
 fn type_bound<S: Sink>(p: &mut Parser<'_, S>) -> bool {
+    match p.with_depth(type_bound_here) {
+        Some(parsed) => parsed,
+        None => {
+            depth_limit_error(p);
+            false
+        }
+    }
+}
+
+fn type_bound_here<S: Sink>(p: &mut Parser<'_, S>) -> bool {
     let m = p.start();
     let has_paren = p.eat(T!['(']);
     match p.current() {

@@ -784,7 +784,8 @@ fn hostile_deep_nesting_hits_recursion_limit_cleanly() {
     std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
         .spawn(|| {
-            let cases: [(&str, String); 10] = [
+            let binders = format!("{}Copy{}", "for<U: ".repeat(600), "> ".repeat(600));
+            let cases: [(&str, String); 12] = [
                 (
                     "paren_expr",
                     format!("fn f() {{ {}1{} }}", "(".repeat(2_000), ")".repeat(2_000)),
@@ -805,6 +806,8 @@ fn hostile_deep_nesting_hits_recursion_limit_cleanly() {
                 ),
                 ("nested_mod", format!("{}{}", "mod m { ".repeat(500), "}".repeat(500))),
                 ("paren_type", format!("type T = {}u8{};", "(".repeat(2_000), ")".repeat(2_000))),
+                ("for_type", format!("type T = {binders}fn();")),
+                ("for_bound", format!("fn f<T: {binders}>() {{}}")),
                 (
                     "generic_arg",
                     format!("type T = {}u8{};", "Foo<".repeat(2_000), ">".repeat(2_000)),

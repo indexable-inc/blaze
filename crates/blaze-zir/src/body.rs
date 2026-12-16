@@ -392,6 +392,7 @@ fn spelled_words<'a>(text: &str, edition: Edition) -> Option<SpelledWords<'a>> u
         return None;
     }
     let mut folded = blaze_expand::TokenStream::new_in(alloc);
+    let mut folded_any = false;
     // Compact places in the same order. Folding only consumes tokens, so
     // the next output slot never overtakes the unread input.
     let mut i = 0;
@@ -402,6 +403,7 @@ fn spelled_words<'a>(text: &str, edition: Edition) -> Option<SpelledWords<'a>> u
                 if lexed.text_of(next) == "crate" && places[i].1 == places[i + 1].0 {
                     places[folded.len()] = (places[i].0, places[i + 1].1);
                     folded.push(next.kind, "$crate", t.ctx).ok()?;
+                    folded_any = true;
                     i += 2;
                     continue;
                 }
@@ -412,6 +414,9 @@ fn spelled_words<'a>(text: &str, edition: Edition) -> Option<SpelledWords<'a>> u
         }
         folded.push(t.kind, lexed.text_of(&t), t.ctx).ok()?;
         i += 1;
+    }
+    if !folded_any {
+        return None;
     }
     let pw = blaze_expand::parser_words(&folded, alloc);
     let n = pw.words.len().saturating_sub(parser::Tokens::PAD);
@@ -562,13 +567,11 @@ fn lower_body_text<'a, 't>(
     expand: Option<&mut dyn Expand>,
     alloc: Alloc<'a>,
 ) -> Result<ZirBody<'a, 't>, Need<'a>> {
-    // Only non-expanding bodies with explicit extensions always use the text lexer.
-    // Expanding bodies fold `$crate` into a single word marked at `$` even with extensions.
-    if expand.is_some() || extensions.is_none() {
-        let spelled = with alloc = alloc { spelled_words(text, edition) };
-        if let Some(w) = spelled {
-            return lower_body_from_words(text, w.item_words(), marks, edition, context, cfg, values, expand, alloc);
-        }
+    let spelled = with alloc = alloc { spelled_words(text, edition) };
+    if let Some(w) = spelled {
+        return lower_body_from_words(
+            text, w.item_words(), marks, edition, context, extensions, cfg, values, expand, alloc,
+        );
     }
     let pe = parser_edition(edition);
     let lexed = parser::LexedStr::new(pe, text);
@@ -675,7 +678,9 @@ pub fn lower_body_words_expanding_in_context<'a, 't>(
     expand: &mut dyn Expand,
     alloc: Alloc<'a>,
 ) -> Result<ZirBody<'a, 't>, Need<'a>> {
-    lower_body_from_words(text, words, None, edition, context, cfg, values, Some(expand), alloc)
+    lower_body_from_words(
+        text, words, None, edition, context, parser::Extensions::NONE, cfg, values, Some(expand), alloc,
+    )
 }
 
 fn lower_body_from_words<'a, 't>(
@@ -684,13 +689,15 @@ fn lower_body_from_words<'a, 't>(
     marks: Option<mark_site::ItemMarks<'t>>,
     edition: Edition,
     context: ItemContext,
+    extensions: parser::Extensions,
     cfg: &mut dyn Cfg,
     values: &mut dyn ValueNames,
     mut expand: Option<&mut dyn Expand>,
     alloc: Alloc<'a>,
 ) -> Result<ZirBody<'a, 't>, Need<'a>> {
     let mut m = machine::Machine::new(text, Mode::Body, edition, cfg, Some(values), alloc);
-    let output = context.reparser().parse(parser::Tokens::new(words.words, false).with_verification(m.verification()));
+    let tokens = parser::Tokens::new(words.words, false).with_extensions(extensions);
+    let output = context.reparser().parse(tokens.with_verification(m.verification()));
     if let Some(marks) = marks {
         m.mark_item(marks);
     }
@@ -758,4 +765,69 @@ pub fn lower_anon_const_expanding_with_marks<'a, 't>(
     expand.begin_body();
     feed::feed_expanding(&mut m, &lexed, &output, range.start, expand);
     m.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spelled_words_requires_a_folded_path_root() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            for text in [
+                r#"fn f() { let s = "$crate"; }"#,
+                r##"fn f() { let s = r#"$crate"#; }"##,
+                r#"fn f() { let s = b"$crate"; }"#,
+                "fn f() { // $crate\n }",
+                "fn f() { /* $crate */ }",
+                "fn f() { $crate_name(); }",
+            ] {
+                assert!(spelled_words(text, Edition::E2024).is_none(), "{text}");
+            }
+            assert!(spelled_words("fn f() { $crate::foo(); }", Edition::E2024).is_some());
+        }
+    }
+
+    #[test]
+    fn record_syntax_survives_literal_and_folded_crate_spellings() {
+        struct NoCfg;
+        impl Cfg for NoCfg {
+            fn atom(&mut self, _: &str, _: Option<&str>) -> CfgAnswer {
+                panic!("unexpected cfg")
+            }
+        }
+        struct NoCalls;
+        impl Expand for NoCalls {
+            fn expand_body<'out>(
+                &mut self, _: BodyCall<'_>, _: &mut dyn Cfg, _: &mut BodyOut<'out>,
+            ) -> Expansion using alloc: Alloc<'out> {
+                panic!("unexpected macro call")
+            }
+        }
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let extensions = parser::Extensions::RECORDS;
+        for text in [
+            r#"fn f() { let s = "$crate"; .{ a: 1 } }"#,
+            r##"fn f() { let s = r#"$crate"#; .{ a: 1 } }"##,
+            r#"fn f() { let s = b"$crate"; .{ a: 1 } }"#,
+            "fn f() { // $crate\n .{ a: 1 } }",
+            "fn f() { /* $crate */ .{ a: 1 } }",
+            "fn f() { $crate::foo(); .{ a: 1 } }",
+        ] {
+            let plain = lower_body_with_extensions(
+                text, Edition::E2024, extensions, &mut NoCfg, &mut NoModule, alloc,
+            ).expect("body");
+            let expanded = lower_body_expanding_with_extensions(
+                text, Edition::E2024, extensions, &mut NoCfg, &mut NoModule, &mut NoCalls, alloc,
+            ).expect("expanding body");
+            for view in [plain.view(), expanded.view()] {
+                assert!(view.diags.is_empty(), "{text}: {:?}", view.diags);
+                assert!((0..view.exprs.len()).any(|i| {
+                    matches!(view.expr(ExprId(i as u32)), Ok(Expr::Record { .. }))
+                }), "{text}");
+            }
+        }
+    }
 }

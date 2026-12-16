@@ -193,7 +193,8 @@ fn joints_lexemes_and_the_edition_count() {
     assert!(moved("fn f() {}", "/*! a */fn f() {}"), "`/*!` is a doc comment");
     // Only punctuation against punctuation (or a lifetime) is joined: spacing elsewhere is layout.
     assert!(!moved("fn f() { a + b }", "fn f() { a+b }"), "`+` against an identifier is not joined");
-    assert!(!moved("fn f() { g(x)(y) }", "fn f() { g (x) (y) }"), "delimiters are never joined");
+    assert!(!moved("fn f() { g(x)(y) }", "fn f() { g (x) (y) }"), "call delimiters");
+    assert!(moved("fn g() -> m!{}", "fn g() -> m! {}"), "macro versus effect row");
     let text = "async fn f() {}";
     assert_ne!(
         token_digest(text, Edition::Edition2015),
