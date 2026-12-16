@@ -205,8 +205,17 @@ impl Layout {
         let seen_at = slot_words.checked_mul(words(config.corpus_tapes)).ok_or(too_large)?;
         let scratch_at = seen_at.checked_add(words(config.coverage_words)).ok_or(too_large)?;
         let total = scratch_at.checked_add(words(config.tape_choices)).ok_or(too_large)?;
+        // The caller allocates a slice of u64. A word count may fit usize while
+        // the corresponding byte length exceeds the largest addressable slice.
+        core::alloc::Layout::array::<u64>(total).map_err(|_| too_large)?;
         Ok(Layout { slot_words, seen_at, scratch_at, total })
     }
+}
+
+#[test]
+fn a_guided_workspace_must_fit_in_bytes() {
+    let config = GuidedConfig::new(1).corpus_tapes(1 << 30).tape_choices(1 << 30);
+    assert!(matches!(config.memory_words(), Err(GuidedError::TooLarge { .. })));
 }
 
 /// What the guided phase refuses.

@@ -652,6 +652,7 @@ impl Rule {
         while m < rules::MODULES.len() {
             let r = rules::MODULES[m].rule;
             assert!(!filled[r as usize - 1], "a module rule's id is taken once");
+            assert!(rules::MODULES[m].template.rule() as u16 == r.id(), "module template routes to its own rule");
             all[r as usize - 1] = r;
             filled[r as usize - 1] = true;
             m += 1;
@@ -664,6 +665,7 @@ impl Rule {
         // Bounded: one turn per rule. `Levels` and `Cost` index by `id - 1`.
         while check < Rule::COUNT {
             assert!(filled[check] && all[check] as usize == check + 1, "Rule::ALL is in id order without a gap");
+            assert!(!all[check].name().is_empty(), "every rule has a name");
             check += 1;
         }
         all
@@ -757,138 +759,100 @@ impl Rule {
     }
 
     pub const fn name(self) -> &'static str {
-        if let Some(module) = rules::module(self) {
-            return module.name;
-        }
-        match self {
-            Rule::Casts => "casts",
-            Rule::Clones => "clones",
-            Rule::Allocs => "allocs",
-            Rule::Untyped => "untyped",
-            Rule::Recursion => "recursion",
-            Rule::Stops => "stops",
-            Rule::Ambient => "ambient",
-            Rule::UnsafeComment => "unsafe-comment",
-            Rule::FormatMacro => "format-macro",
-            Rule::Renamed => "renamed",
-            Rule::AmbientHeap => "ambient-heap",
-            Rule::NoAsync => "no-async",
-            Rule::AmbientRead => "ambient-read",
-            Rule::LeftUndone => "left-undone",
-            Rule::UnboundedWait => "unbounded-wait",
-            Rule::AmbientHasher => "ambient-hasher",
-            Rule::VariantCount => "variant-count",
-            Rule::ArgsInline => "args-inline",
-            Rule::UnsafeOpInUnsafeFn => "unsafe-op-in-unsafe-fn",
-            Rule::ProcessStatic => "process-static",
-            Rule::SansIoCore => "sans-io-core",
-            Rule::LockWithoutReason => "lock-without-reason",
-            Rule::WorkspaceUnsafe => "workspace-unsafe",
-            Rule::SeqCstUnexplained => "seqcst-unexplained",
-            Rule::RawSync => "raw-sync",
-            Rule::BlockingOnPool => "blocking-on-pool",
-            Rule::Transmute => "transmute",
-            Rule::BoolParam => "bool-param",
-            Rule::SwappableParameters => "swappable-parameters",
-            Rule::PrimitiveMeaning => "primitive-meaning",
-            Rule::AnonTupleReturn => "anon-tuple-return",
-            Rule::HandWrittenDerivable => "hand-written-derivable",
-            Rule::ProcMacroDef => "proc-macro-def",
-            Rule::DoubleIndirectionArc => "double-indirection-arc",
-            Rule::RawSandboxExec => "raw-sandbox-exec",
-            Rule::MutRef => "mut-ref",
-            Rule::MagicSliceLen => "magic-slice-len",
-            Rule::BoolAsInt => "bool-as-int",
-            Rule::ManualSliceIdioms => "manual-slice-idioms",
-            Rule::TestAmbientLeak => "test-ambient-leak",
-            Rule::MutForUniqBorrow => "mut-for-uniq-borrow",
-            Rule::IoRef => "io-ref",
-            Rule::UnusedImport => "unused-import",
-            Rule::UnusedMut => "unused-mut",
-            Rule::HeapLeak => "heap-leak",
-            Rule::ParallelVecs => "parallel-vecs",
-            Rule::CostContract => "cost-contract",
-            Rule::CapabilityInSansIo => "capability-in-sans-io",
-            Rule::LocalBorrowAcrossDo => "local-borrow-across-do",
-            Rule::SuspendInSansIo => "suspend-in-sans-io",
-            Rule::LinearInLoop => "linear-in-loop",
-            Rule::CoarseKeyInItemQuery => "coarse-key-in-item-query",
-            Rule::UnsafeDisallowed => "unsafe-disallowed",
-            Rule::PodInvariant => "pod-invariant",
-            Rule::ZeroableInvariant => "zeroable-invariant",
-            Rule::ConstantTime => "constant-time",
-            Rule::UnprovenUnsafe => "unproven-unsafe",
-            Rule::WildcardEnumMatch => "wildcard-enum-match",
-            Rule::InterleavedBumpVecPush => "interleaved-bump-vec-push",
-            Rule::QuadraticLoopOp => "quadratic-loop-op",
-            Rule::MaxComplexityAttr => "max-complexity-attr",
-            Rule::EagerOkOrConstruct => "eager-ok-or-construct",
-            Rule::LargeResultErr => "large-result-err",
-            // A module rule is answered above from its row.
-            _ => "",
-        }
+        self.metadata().0
     }
 
-    /// The tool lint a crate names this rule by in an attribute (`#![deny(blaze::std_use)]`),
-    /// without its `blaze::`: one rule per lint, so a level a crate sets lands on one rule. The
-    /// lints are blaze-lint-defs' (`lints.rs`); a rule no lint names has none.
+    /// Attribute spelling without the `blaze::` prefix, when the rule has one.
     pub const fn lint(self) -> Option<&'static str> {
-        if let Some(module) = rules::module(self) {
-            return Some(module.lint);
-        }
+        self.metadata().1
+    }
+
+    /// Keep the name, attribute, cache version and test exemptions together.
+    /// A new rule must choose all four or identify itself as a module rule.
+    const fn metadata(self) -> (&'static str, Option<&'static str>, u16, TestBits) {
         match self {
-            Rule::Casts => Some("as_cast"),
-            Rule::Untyped => Some("untyped_error"),
-            Rule::Ambient => Some("std_use"),
-            Rule::AmbientHeap => Some("implicit_allocator"),
-            Rule::NoAsync => Some("async_fn"),
-            Rule::UnboundedWait => Some("unbounded_wait"),
-            Rule::AmbientHasher => Some("default_hasher"),
-            Rule::ProcessStatic => Some("process_static"),
-            Rule::SansIoCore => Some("sans_io_core"),
-            Rule::LockWithoutReason => Some("lock_without_reason"),
-            Rule::WorkspaceUnsafe => Some("workspace_unsafe"),
-            Rule::SeqCstUnexplained => Some("seqcst_unexplained"),
-            Rule::RawSync => Some("raw_sync"),
-            Rule::BlockingOnPool => Some("blocking_on_pool"),
-            Rule::Transmute => Some("transmute"),
-            Rule::BoolParam => Some("bool_param"),
-            Rule::SwappableParameters => Some("swappable_parameters"),
-            Rule::PrimitiveMeaning => Some("primitive_meaning"),
-            Rule::AnonTupleReturn => Some("anon_tuple_return"),
-            Rule::HandWrittenDerivable => Some("hand_written_derivable"),
-            Rule::ProcMacroDef => Some("proc_macro_derive"),
-            Rule::DoubleIndirectionArc => Some("double_indirection_arc"),
-            Rule::RawSandboxExec => Some("raw_sandbox_exec"),
-            Rule::MutRef => Some("mut_ref"),
-            Rule::MagicSliceLen => Some("magic_slice_len"),
-            Rule::BoolAsInt => Some("bool_as_int"),
-            Rule::ManualSliceIdioms => Some("manual_slice_idioms"),
-            Rule::TestAmbientLeak => Some("test_ambient_leak"),
-            Rule::MutForUniqBorrow => Some("mut_for_uniq_borrow"),
-            Rule::IoRef => Some("io_ref"),
-            Rule::UnusedImport => Some("unused_import"),
-            Rule::UnusedMut => Some("unused_mut"),
-            Rule::HeapLeak => Some("heap_leak"),
-            Rule::ParallelVecs => Some("parallel_vecs"),
-            Rule::CostContract => Some("cost_contract"),
-            Rule::CapabilityInSansIo => Some("capability_in_sans_io"),
-            Rule::LocalBorrowAcrossDo => Some("local_borrow_across_do"),
-            Rule::SuspendInSansIo => Some("suspend_in_sans_io"),
-            Rule::LinearInLoop => Some("linear_in_loop"),
-            Rule::CoarseKeyInItemQuery => Some("coarse_key_in_item_query"),
-            Rule::UnsafeDisallowed => Some("unsafe_disallowed"),
-            Rule::PodInvariant => Some("pod_invariant"),
-            Rule::ZeroableInvariant => Some("zeroable_invariant"),
-            Rule::ConstantTime => Some("constant_time"),
-            Rule::UnprovenUnsafe => Some("unproven_unsafe"),
-            Rule::WildcardEnumMatch => Some("wildcard_enum_match"),
-            Rule::InterleavedBumpVecPush => Some("interleaved_bump_vec_push"),
-            Rule::QuadraticLoopOp => Some("quadratic_loop_op"),
-            Rule::MaxComplexityAttr => Some("max_complexity_attr"),
-            Rule::EagerOkOrConstruct => Some("eager_ok_or_construct"),
-            Rule::LargeResultErr => Some("large_result_err"),
-            _ => None,
+            Rule::Casts => ("casts", Some("as_cast"), 1, TestBits::ANY),
+            Rule::Clones => ("clones", None, 2, TestBits::ANY),
+            Rule::Allocs => ("allocs", None, 3, TestBits::CFG),
+            Rule::Untyped => ("untyped", Some("untyped_error"), 2, TestBits::ANY),
+            Rule::Recursion => ("recursion", None, 2, TestBits::ANY),
+            Rule::Stops => ("stops", None, 1, TestBits::ANY),
+            Rule::Ambient => ("ambient", Some("std_use"), 1, TestBits::ANY),
+            Rule::UnsafeComment => ("unsafe-comment", None, 1, TestBits::NONE),
+            Rule::FormatMacro => ("format-macro", None, 1, TestBits::ANY),
+            Rule::Renamed => ("renamed", None, 3, TestBits::ANY),
+            Rule::AmbientHeap => ("ambient-heap", Some("implicit_allocator"), 3, TestBits::ANY),
+            Rule::NoAsync => ("no-async", Some("async_fn"), 1, TestBits::ANY),
+            Rule::AmbientRead => ("ambient-read", None, 2, TestBits::ANY),
+            Rule::LeftUndone => ("left-undone", None, 1, TestBits::ANY),
+            Rule::UnboundedWait => ("unbounded-wait", Some("unbounded_wait"), 1, TestBits::ANY),
+            Rule::AmbientHasher => ("ambient-hasher", Some("default_hasher"), 3, TestBits::ANY),
+            Rule::VariantCount => ("variant-count", None, 2, TestBits::NONE),
+            Rule::ArgsInline => ("args-inline", None, 1, TestBits::ANY),
+            Rule::UnsafeOpInUnsafeFn => ("unsafe-op-in-unsafe-fn", None, 1, TestBits::ANY),
+            Rule::ProcessStatic => ("process-static", Some("process_static"), 1, TestBits::ANY),
+            Rule::SansIoCore => ("sans-io-core", Some("sans_io_core"), 1, TestBits::ANY),
+            Rule::LockWithoutReason => ("lock-without-reason", Some("lock_without_reason"), 1, TestBits::ANY),
+            Rule::WorkspaceUnsafe => ("workspace-unsafe", Some("workspace_unsafe"), 1, TestBits::ANY),
+            Rule::SeqCstUnexplained => ("seqcst-unexplained", Some("seqcst_unexplained"), 1, TestBits::ANY),
+            Rule::RawSync => ("raw-sync", Some("raw_sync"), 2, TestBits::ANY),
+            Rule::BlockingOnPool => ("blocking-on-pool", Some("blocking_on_pool"), 1, TestBits::ANY),
+            Rule::Transmute => ("transmute", Some("transmute"), 1, TestBits::ANY),
+            Rule::BoolParam => ("bool-param", Some("bool_param"), 2, TestBits::ANY),
+            Rule::SwappableParameters => ("swappable-parameters", Some("swappable_parameters"), 2, TestBits::ANY),
+            Rule::PrimitiveMeaning => ("primitive-meaning", Some("primitive_meaning"), 2, TestBits::ANY),
+            Rule::AnonTupleReturn => ("anon-tuple-return", Some("anon_tuple_return"), 2, TestBits::ANY),
+            Rule::HandWrittenDerivable => ("hand-written-derivable", Some("hand_written_derivable"), 1, TestBits::ANY),
+            Rule::ProcMacroDef => ("proc-macro-def", Some("proc_macro_derive"), 1, TestBits::ANY),
+            Rule::DoubleIndirectionArc => ("double-indirection-arc", Some("double_indirection_arc"), 1, TestBits::ANY),
+            Rule::RawSandboxExec => ("raw-sandbox-exec", Some("raw_sandbox_exec"), 1, TestBits::ANY),
+            Rule::MutRef => ("mut-ref", Some("mut_ref"), 1, TestBits::NONE),
+            Rule::MagicSliceLen => ("magic-slice-len", Some("magic_slice_len"), 1, TestBits::ANY),
+            Rule::BoolAsInt => ("bool-as-int", Some("bool_as_int"), 1, TestBits::ANY),
+            Rule::ManualSliceIdioms => ("manual-slice-idioms", Some("manual_slice_idioms"), 2, TestBits::ANY),
+            Rule::TestAmbientLeak => ("test-ambient-leak", Some("test_ambient_leak"), 1, TestBits::NONE),
+            Rule::MutForUniqBorrow => ("mut-for-uniq-borrow", Some("mut_for_uniq_borrow"), 1, TestBits::NONE),
+            Rule::IoRef => ("io-ref", Some("io_ref"), 1, TestBits::ANY),
+            Rule::UnusedImport => ("unused-import", Some("unused_import"), 2, TestBits::NONE),
+            Rule::UnusedMut => ("unused-mut", Some("unused_mut"), 3, TestBits::NONE),
+            Rule::HeapLeak => ("heap-leak", Some("heap_leak"), 2, TestBits::ANY),
+            Rule::ParallelVecs => ("parallel-vecs", Some("parallel_vecs"), 2, TestBits::ANY),
+            Rule::CostContract => ("cost-contract", Some("cost_contract"), 1, TestBits::ANY),
+            Rule::CapabilityInSansIo => ("capability-in-sans-io", Some("capability_in_sans_io"), 1, TestBits::ANY),
+            Rule::LocalBorrowAcrossDo => ("local-borrow-across-do", Some("local_borrow_across_do"), 1, TestBits::ANY),
+            Rule::SuspendInSansIo => ("suspend-in-sans-io", Some("suspend_in_sans_io"), 1, TestBits::ANY),
+            Rule::LinearInLoop => ("linear-in-loop", Some("linear_in_loop"), 4, TestBits::ANY),
+            Rule::CoarseKeyInItemQuery => ("coarse-key-in-item-query", Some("coarse_key_in_item_query"), 1, TestBits::ANY),
+            Rule::UnsafeDisallowed => ("unsafe-disallowed", Some("unsafe_disallowed"), 1, TestBits::NONE),
+            Rule::PodInvariant => ("pod-invariant", Some("pod_invariant"), 1, TestBits::ANY),
+            Rule::ZeroableInvariant => ("zeroable-invariant", Some("zeroable_invariant"), 1, TestBits::ANY),
+            Rule::ConstantTime => ("constant-time", Some("constant_time"), 1, TestBits::ANY),
+            Rule::UnprovenUnsafe => ("unproven-unsafe", Some("unproven_unsafe"), 3, TestBits::ANY),
+            Rule::WildcardEnumMatch => ("wildcard-enum-match", Some("wildcard_enum_match"), 3, TestBits::NONE),
+            Rule::InterleavedBumpVecPush => ("interleaved-bump-vec-push", Some("interleaved_bump_vec_push"), 4, TestBits::ANY),
+            Rule::QuadraticLoopOp => ("quadratic-loop-op", Some("quadratic_loop_op"), 4, TestBits::ANY),
+            Rule::MaxComplexityAttr => ("max-complexity-attr", Some("max_complexity_attr"), 5, TestBits::ANY),
+            Rule::EagerOkOrConstruct => ("eager-ok-or-construct", Some("eager_ok_or_construct"), 1, TestBits::ANY),
+            Rule::LargeResultErr => ("large-result-err", Some("large_result_err"), 1, TestBits::ANY),
+            Rule::DiscardedError | Rule::PathBySpelling | Rule::HostTargetFact | Rule::CapabilityShadowed
+            | Rule::CoreAssertEq | Rule::QueryOption | Rule::ThreadBoundCache | Rule::FreestandingBound
+            | Rule::RawKeyBytes | Rule::FmtIdiom | Rule::StringDispatch | Rule::ParallelSameKeyMaps
+            | Rule::ParallelBuckets | Rule::NoExpectTooManyArgs | Rule::SharedLock | Rule::AllocInLoop
+            | Rule::PointerChasingCollection | Rule::CloneInLoop | Rule::IndexedSliceLoop | Rule::ZipTruncating
+            | Rule::CompileInLoop | Rule::CollectThenIter | Rule::PreferBstdBattery | Rule::SequentialFloatAccum
+            | Rule::AssertInsteadOfRefinement | Rule::RawThreadMath | Rule::BranchDivergentInnerLoop
+            | Rule::DynDispatchInHotLoop | Rule::AosHotTraversal | Rule::VerifiedByConstruction | Rule::ManualWireCodec
+            | Rule::ManualStateMachine | Rule::ManualCapThreading | Rule::NonLinearTransfer | Rule::ManualAnyAllFind
+            | Rule::ManualMapFilterPush | Rule::ManualFoldReduce | Rule::TempVecBetweenLoops
+            | Rule::ImpureCombinatorCapture | Rule::ManualOptionResultCombinator | Rule::PreferExpectOverAllow
+            | Rule::SwallowedErrorCause | Rule::BlazeEditionForget | Rule::BlazeEditionProcMacro
+            | Rule::BlazeEditionMacroRules | Rule::BlazeEditionDerefImpl | Rule::BlazeEditionManualFuture
+            | Rule::BlazeEditionAsCast | Rule::DuplicateContainer | Rule::ChainedStrMatch | Rule::RedundantAutoDerive
+            | Rule::SilentStoreErrorDrop | Rule::IncompleteKeyHashDestructure | Rule::LossyMapErr
+            | Rule::FailOpenBudgetBreak | Rule::BoolStateAcrossTry | Rule::LossyIoInDigest | Rule::NestedLinearScan => {
+                let Some(module) = rules::module(self) else { panic!("module rule missing from MODULES") };
+                (module.name, Some(module.lint), module.version, module.exempt)
+            }
         }
     }
 
@@ -925,20 +889,7 @@ impl Rule {
     /// The rule's version: raised whenever what it finds changes, so a record of the old one is
     /// not read as the new one's (the version joins [`RuleSet::id`]).
     pub const fn version(self) -> u16 {
-        if let Some(module) = rules::module(self) {
-            return module.version;
-        }
-        match self {
-            Rule::AmbientHeap | Rule::Allocs | Rule::Renamed | Rule::AmbientHasher | Rule::WildcardEnumMatch => 3,
-            Rule::Clones | Rule::RawSync | Rule::ManualSliceIdioms | Rule::VariantCount | Rule::AmbientRead
-            | Rule::Recursion | Rule::Untyped | Rule::UnprovenUnsafe | Rule::BoolParam
-            | Rule::SwappableParameters | Rule::PrimitiveMeaning | Rule::AnonTupleReturn
-            | Rule::UnusedMut | Rule::UnusedImport | Rule::HeapLeak | Rule::ParallelVecs => 2,
-            // Collection classification affects every consumer of the complexity loop frames.
-            Rule::LinearInLoop | Rule::QuadraticLoopOp | Rule::InterleavedBumpVecPush => 4,
-            Rule::MaxComplexityAttr => 5,
-            _ => 1,
-        }
+        self.metadata().2
     }
 
     /// The rule's bit in a [`RuleSet`] and in `LintLevels`' masks: room for 127 rules.
@@ -953,15 +904,7 @@ impl Rule {
     /// anywhere.
     #[inline]
     pub const fn exempt(self) -> TestBits {
-        if let Some(module) = rules::module(self) {
-            return module.exempt;
-        }
-        match self {
-            Rule::Allocs => TestBits::CFG,
-            Rule::UnsafeComment | Rule::UnsafeDisallowed | Rule::VariantCount | Rule::MutRef | Rule::TestAmbientLeak
-            | Rule::MutForUniqBorrow | Rule::UnusedImport | Rule::UnusedMut | Rule::WildcardEnumMatch => TestBits::NONE,
-            _ => TestBits::ANY,
-        }
+        self.metadata().3
     }
 }
 
@@ -1263,179 +1206,141 @@ pub enum Template {
 
 impl Template {
     pub const fn rule(self) -> Rule {
-        match self as u16 {
-            1 => Rule::Casts,
-            2..=5 => Rule::Clones,
-            10..=13 => Rule::Allocs,
-            20..=24 => Rule::Untyped,
-            30 => Rule::Recursion,
-            40..=46 => Rule::Stops,
-            50..=52 => Rule::Ambient,
-            60 => Rule::UnsafeComment,
-            70 => Rule::FormatMacro,
-            80..=81 => Rule::Renamed,
-            90..=93 => Rule::AmbientHeap,
-            100..=101 => Rule::NoAsync,
-            110..=114 => Rule::AmbientRead,
-            120..=123 => Rule::LeftUndone,
-            130..=131 => Rule::UnboundedWait,
-            140..=141 => Rule::AmbientHasher,
-            150..=151 => Rule::VariantCount,
-            160..=162 => Rule::ProcessStatic,
-            170..=173 => Rule::SansIoCore,
-            180..=181 => Rule::LockWithoutReason,
-            190 => Rule::WorkspaceUnsafe,
-            200 => Rule::SeqCstUnexplained,
-            210 => Rule::RawSync,
-            220 => Rule::BlockingOnPool,
-            230 => Rule::Transmute,
-            240 => Rule::BoolParam,
-            250 => Rule::SwappableParameters,
-            260 => Rule::PrimitiveMeaning,
-            270 => Rule::AnonTupleReturn,
-            280 => Rule::HandWrittenDerivable,
-            290 => Rule::ProcMacroDef,
-            300 => Rule::DoubleIndirectionArc,
-            310 => Rule::RawSandboxExec,
-            320..=321 => Rule::MutRef,
-            330..=334 => Rule::MagicSliceLen,
-            340 => Rule::BoolAsInt,
-            350..=352 => Rule::ManualSliceIdioms,
-            360..=361 => Rule::TestAmbientLeak,
-            370 => Rule::MutForUniqBorrow,
-            380 => Rule::IoRef,
-            390 => Rule::UnusedImport,
-            400 => Rule::UnusedMut,
-            410 => Rule::HeapLeak,
-            420 => Rule::ParallelVecs,
-            430..=431 => Rule::LinearInLoop,
-            440 => Rule::UnsafeDisallowed,
-            450 => Rule::ConstantTime,
-            460 => Rule::UnprovenUnsafe,
-            470 => Rule::InterleavedBumpVecPush,
-            471 => Rule::QuadraticLoopOp,
-            472..=474 => Rule::MaxComplexityAttr,
-            475 => Rule::EagerOkOrConstruct,
-            476 => Rule::LargeResultErr,
-            _ => match rules::by_template(self) {
-                Some(module) => module.rule,
-                None => Rule::VariantCount,
-            },
-        }
+        self.metadata().0
     }
 
     /// The kind's name, as the scripts name their kinds (`blaze-findings/1`'s `kind`).
     pub const fn kind(self) -> &'static str {
+        self.metadata().1
+    }
+
+    /// Stable wire numbers do not decide which lint level or exemption a finding uses.
+    const fn metadata(self) -> (Rule, &'static str) {
         match self {
-            Template::CastToInt => "cast",
-            Template::CloneHandle => "handle",
-            Template::CloneErrorPath => "error-path",
-            Template::CloneDeep => "deep",
-            Template::CloneUnknown => "unknown",
-            Template::AllocGlobal => "global",
-            Template::AllocSignature => "signature",
-            Template::AllocComment => "comment",
-            Template::AllocExpect => "expect",
-            Template::UntypedString => "string",
-            Template::UntypedStr => "str",
-            Template::UntypedBoxed => "boxed",
-            Template::UntypedAnyhow => "anyhow",
-            Template::UntypedAlias => "alias",
-            Template::Recursion => "recursion",
-            Template::StopUnwrap => "unwrap",
-            Template::StopExpect => "expect",
-            Template::StopPanic => "panic",
-            Template::StopUnreachable => "unreachable",
-            Template::StopTodo => "todo",
-            Template::StopUnimplemented => "unimplemented",
-            Template::StopIndex => "index",
-            Template::AmbientStd => "std",
-            Template::AmbientAlloc => "alloc",
-            Template::AmbientCollection => "vec_box",
-            Template::UnsafeNoComment => "no-safety-comment",
-            Template::FormatMacro => "format",
-            Template::RenamedFixed => "fixed",
-            Template::RenamedReport => "for-a-person",
-            Template::HeapReach => "reach",
-            Template::HeapConstructor => "constructor",
-            Template::HeapMacro => "macro",
-            Template::HeapMethod => "method",
-            Template::Async => "async",
-            Template::Await => "await",
-            Template::ReadClock => "clock",
-            Template::ReadEnv => "env",
-            Template::ReadRandom => "random",
-            Template::ReadHashSeed => "hash-seed",
-            Template::ReadProcess => "process",
-            Template::UndoneTodo => "todo",
-            Template::UndoneUnimplemented => "unimplemented",
-            Template::UndoneDbg => "dbg",
-            Template::UndoneUnreachable => "unreachable-no-message",
-            Template::WaitCall => "call",
-            Template::WaitLoop => "loop",
-            Template::HasherStd => "std-table",
-            Template::HasherDefault => "default-hasher",
-            Template::VariantCount => "count",
-            Template::VariantCountMany => "count-many",
-            Template::StaticThreadLocal => "thread-local",
-            Template::StaticMut => "static-mut",
-            Template::StaticState => "static-state",
-            Template::SansIoPath => "io",
-            Template::SansIoBlocking => "blocking",
-            Template::SansIoClock => "clock",
-            Template::SansIoPrint => "print",
-            Template::LockNoReason => "no-reason",
-            Template::LockBadReason => "bad-reason",
-            Template::WorkspaceUnsafe => "workspace-unsafe",
-            Template::SeqCstUnexplained => "seqcst-unexplained",
-            Template::RawSync => "raw-sync",
-            Template::BlockingOnPool => "blocking-on-pool",
-            Template::Transmute => "transmute",
-            Template::BoolParam => "bool-param",
-            Template::SwappableParameters => "swappable-parameters",
-            Template::PrimitiveMeaning => "primitive-meaning",
-            Template::AnonTupleReturn => "anon-tuple-return",
-            Template::HandWrittenDiscriminant => "hand-written-discriminant",
-            Template::ProcMacroDef => "proc-macro-def",
-            Template::DoubleIndirectionArc => "double-indirection-arc",
-            Template::RawSandboxExec => "raw-sandbox-exec",
-            Template::MutRef => "mut-ref",
-            Template::RefMut => "ref-mut",
-            Template::MagicSlicePrefix => "magic-slice-prefix",
-            Template::MagicSlicePrefixMismatch => "magic-slice-prefix-mismatch",
-            Template::MagicSliceAdvance => "magic-slice-advance",
-            Template::MagicSliceBytes => "magic-slice-bytes",
-            Template::MagicSliceRange => "magic-slice-range",
-            Template::BoolAsInt => "bool-as-int",
-            Template::LenZeroCheck => "len-zero-check",
-            Template::IndexLoop => "index-loop",
-            Template::ManualFindSplit => "manual-find-split",
-            Template::TestGlobalAlloc => "test-global-alloc",
-            Template::TestExternStd => "test-extern-std",
-            Template::MutForUniqBorrow => "mut-for-uniq-borrow",
-            Template::IoRef => "io-ref",
-            Template::UnusedImport => "unused-import",
-            Template::UnusedMut => "unused-mut",
-            Template::HeapLeak => "heap-leak",
-            Template::ParallelVecs => "parallel-vecs",
-            Template::LinearShiftInLoop => "linear-shift-in-loop",
-            Template::LinearScanInLoop => "linear-scan-in-loop",
-            Template::UnsafeDisallowed => "unsafe-disallowed",
-            Template::ConstantTimeDiv => "constant-time-div",
-            Template::UnprovenUnsafe => "unproven-unsafe",
-            Template::InterleavedBumpVecPush => "interleaved-bump-vec-push",
-            Template::QuadraticLoopOp => "quadratic-loop-op",
-            Template::MaxComplexityDepth => "max-complexity-loop-depth",
-            Template::MaxComplexityCall => "max-complexity-callee",
-            Template::MaxComplexityMalformed => "max-complexity-malformed",
-            Template::EagerOkOrConstruct => "eager-ok-or-construct",
-            Template::LargeResultErr => "large-result-err",
-            // A module rule's template: its rule's name (its kinds are its findings' first
-            // argument, `kind_of`).
-            module => match rules::by_template(module) {
-                Some(module) => module.name,
-                None => "?",
-            },
+            Template::CastToInt => (Rule::Casts, "cast"),
+            Template::CloneHandle => (Rule::Clones, "handle"),
+            Template::CloneErrorPath => (Rule::Clones, "error-path"),
+            Template::CloneDeep => (Rule::Clones, "deep"),
+            Template::CloneUnknown => (Rule::Clones, "unknown"),
+            Template::AllocGlobal => (Rule::Allocs, "global"),
+            Template::AllocSignature => (Rule::Allocs, "signature"),
+            Template::AllocComment => (Rule::Allocs, "comment"),
+            Template::AllocExpect => (Rule::Allocs, "expect"),
+            Template::UntypedString => (Rule::Untyped, "string"),
+            Template::UntypedStr => (Rule::Untyped, "str"),
+            Template::UntypedBoxed => (Rule::Untyped, "boxed"),
+            Template::UntypedAnyhow => (Rule::Untyped, "anyhow"),
+            Template::UntypedAlias => (Rule::Untyped, "alias"),
+            Template::Recursion => (Rule::Recursion, "recursion"),
+            Template::StopUnwrap => (Rule::Stops, "unwrap"),
+            Template::StopExpect => (Rule::Stops, "expect"),
+            Template::StopPanic => (Rule::Stops, "panic"),
+            Template::StopUnreachable => (Rule::Stops, "unreachable"),
+            Template::StopTodo => (Rule::Stops, "todo"),
+            Template::StopUnimplemented => (Rule::Stops, "unimplemented"),
+            Template::StopIndex => (Rule::Stops, "index"),
+            Template::AmbientStd => (Rule::Ambient, "std"),
+            Template::AmbientAlloc => (Rule::Ambient, "alloc"),
+            Template::AmbientCollection => (Rule::Ambient, "vec_box"),
+            Template::UnsafeNoComment => (Rule::UnsafeComment, "no-safety-comment"),
+            Template::FormatMacro => (Rule::FormatMacro, "format"),
+            Template::RenamedFixed => (Rule::Renamed, "fixed"),
+            Template::RenamedReport => (Rule::Renamed, "for-a-person"),
+            Template::HeapReach => (Rule::AmbientHeap, "reach"),
+            Template::HeapConstructor => (Rule::AmbientHeap, "constructor"),
+            Template::HeapMacro => (Rule::AmbientHeap, "macro"),
+            Template::HeapMethod => (Rule::AmbientHeap, "method"),
+            Template::Async => (Rule::NoAsync, "async"),
+            Template::Await => (Rule::NoAsync, "await"),
+            Template::ReadClock => (Rule::AmbientRead, "clock"),
+            Template::ReadEnv => (Rule::AmbientRead, "env"),
+            Template::ReadRandom => (Rule::AmbientRead, "random"),
+            Template::ReadHashSeed => (Rule::AmbientRead, "hash-seed"),
+            Template::ReadProcess => (Rule::AmbientRead, "process"),
+            Template::UndoneTodo => (Rule::LeftUndone, "todo"),
+            Template::UndoneUnimplemented => (Rule::LeftUndone, "unimplemented"),
+            Template::UndoneDbg => (Rule::LeftUndone, "dbg"),
+            Template::UndoneUnreachable => (Rule::LeftUndone, "unreachable-no-message"),
+            Template::WaitCall => (Rule::UnboundedWait, "call"),
+            Template::WaitLoop => (Rule::UnboundedWait, "loop"),
+            Template::HasherStd => (Rule::AmbientHasher, "std-table"),
+            Template::HasherDefault => (Rule::AmbientHasher, "default-hasher"),
+            Template::VariantCount => (Rule::VariantCount, "count"),
+            Template::VariantCountMany => (Rule::VariantCount, "count-many"),
+            Template::StaticThreadLocal => (Rule::ProcessStatic, "thread-local"),
+            Template::StaticMut => (Rule::ProcessStatic, "static-mut"),
+            Template::StaticState => (Rule::ProcessStatic, "static-state"),
+            Template::SansIoPath => (Rule::SansIoCore, "io"),
+            Template::SansIoBlocking => (Rule::SansIoCore, "blocking"),
+            Template::SansIoClock => (Rule::SansIoCore, "clock"),
+            Template::SansIoPrint => (Rule::SansIoCore, "print"),
+            Template::LockNoReason => (Rule::LockWithoutReason, "no-reason"),
+            Template::LockBadReason => (Rule::LockWithoutReason, "bad-reason"),
+            Template::WorkspaceUnsafe => (Rule::WorkspaceUnsafe, "workspace-unsafe"),
+            Template::SeqCstUnexplained => (Rule::SeqCstUnexplained, "seqcst-unexplained"),
+            Template::RawSync => (Rule::RawSync, "raw-sync"),
+            Template::BlockingOnPool => (Rule::BlockingOnPool, "blocking-on-pool"),
+            Template::Transmute => (Rule::Transmute, "transmute"),
+            Template::BoolParam => (Rule::BoolParam, "bool-param"),
+            Template::SwappableParameters => (Rule::SwappableParameters, "swappable-parameters"),
+            Template::PrimitiveMeaning => (Rule::PrimitiveMeaning, "primitive-meaning"),
+            Template::AnonTupleReturn => (Rule::AnonTupleReturn, "anon-tuple-return"),
+            Template::HandWrittenDiscriminant => (Rule::HandWrittenDerivable, "hand-written-discriminant"),
+            Template::ProcMacroDef => (Rule::ProcMacroDef, "proc-macro-def"),
+            Template::DoubleIndirectionArc => (Rule::DoubleIndirectionArc, "double-indirection-arc"),
+            Template::RawSandboxExec => (Rule::RawSandboxExec, "raw-sandbox-exec"),
+            Template::MutRef => (Rule::MutRef, "mut-ref"),
+            Template::RefMut => (Rule::MutRef, "ref-mut"),
+            Template::MagicSlicePrefix => (Rule::MagicSliceLen, "magic-slice-prefix"),
+            Template::MagicSlicePrefixMismatch => (Rule::MagicSliceLen, "magic-slice-prefix-mismatch"),
+            Template::MagicSliceAdvance => (Rule::MagicSliceLen, "magic-slice-advance"),
+            Template::MagicSliceBytes => (Rule::MagicSliceLen, "magic-slice-bytes"),
+            Template::MagicSliceRange => (Rule::MagicSliceLen, "magic-slice-range"),
+            Template::BoolAsInt => (Rule::BoolAsInt, "bool-as-int"),
+            Template::LenZeroCheck => (Rule::ManualSliceIdioms, "len-zero-check"),
+            Template::IndexLoop => (Rule::ManualSliceIdioms, "index-loop"),
+            Template::ManualFindSplit => (Rule::ManualSliceIdioms, "manual-find-split"),
+            Template::TestGlobalAlloc => (Rule::TestAmbientLeak, "test-global-alloc"),
+            Template::TestExternStd => (Rule::TestAmbientLeak, "test-extern-std"),
+            Template::MutForUniqBorrow => (Rule::MutForUniqBorrow, "mut-for-uniq-borrow"),
+            Template::IoRef => (Rule::IoRef, "io-ref"),
+            Template::UnusedImport => (Rule::UnusedImport, "unused-import"),
+            Template::UnusedMut => (Rule::UnusedMut, "unused-mut"),
+            Template::HeapLeak => (Rule::HeapLeak, "heap-leak"),
+            Template::ParallelVecs => (Rule::ParallelVecs, "parallel-vecs"),
+            Template::LinearShiftInLoop => (Rule::LinearInLoop, "linear-shift-in-loop"),
+            Template::LinearScanInLoop => (Rule::LinearInLoop, "linear-scan-in-loop"),
+            Template::UnsafeDisallowed => (Rule::UnsafeDisallowed, "unsafe-disallowed"),
+            Template::ConstantTimeDiv => (Rule::ConstantTime, "constant-time-div"),
+            Template::UnprovenUnsafe => (Rule::UnprovenUnsafe, "unproven-unsafe"),
+            Template::InterleavedBumpVecPush => (Rule::InterleavedBumpVecPush, "interleaved-bump-vec-push"),
+            Template::QuadraticLoopOp => (Rule::QuadraticLoopOp, "quadratic-loop-op"),
+            Template::MaxComplexityDepth => (Rule::MaxComplexityAttr, "max-complexity-loop-depth"),
+            Template::MaxComplexityCall => (Rule::MaxComplexityAttr, "max-complexity-callee"),
+            Template::MaxComplexityMalformed => (Rule::MaxComplexityAttr, "max-complexity-malformed"),
+            Template::EagerOkOrConstruct => (Rule::EagerOkOrConstruct, "eager-ok-or-construct"),
+            Template::LargeResultErr => (Rule::LargeResultErr, "large-result-err"),
+            Template::DiscardedError | Template::PathBySpelling | Template::HostTargetFact | Template::CapabilityShadowed
+            | Template::CoreAssertEq | Template::QueryOption | Template::ThreadBoundCache | Template::FreestandingBound
+            | Template::RawKeyBytes | Template::FmtIdiom | Template::StringDispatch | Template::ParallelSameKeyMaps
+            | Template::ParallelBuckets | Template::NoExpectTooManyArgs | Template::SharedLock | Template::AllocInLoop
+            | Template::PointerChasingCollection | Template::CloneInLoop | Template::IndexedSliceLoop | Template::ZipTruncating
+            | Template::CompileInLoop | Template::CollectThenIter | Template::PreferBstdBattery | Template::SequentialFloatAccum
+            | Template::AssertInsteadOfRefinement | Template::RawThreadMath | Template::BranchDivergentInnerLoop
+            | Template::DynDispatchInHotLoop | Template::AosHotTraversal | Template::VerifiedByConstruction
+            | Template::ManualWireCodec | Template::ManualStateMachine | Template::ManualCapThreading
+            | Template::NonLinearTransfer | Template::ManualAnyAllFind | Template::ManualMapFilterPush
+            | Template::ManualFoldReduce | Template::TempVecBetweenLoops | Template::ImpureCombinatorCapture
+            | Template::ManualOptionResultCombinator | Template::PreferExpectOverAllow | Template::SwallowedErrorCause
+            | Template::BlazeEditionForget | Template::BlazeEditionProcMacro | Template::BlazeEditionMacroRules
+            | Template::BlazeEditionDerefImpl | Template::BlazeEditionManualFuture | Template::BlazeEditionAsCast
+            | Template::DuplicateContainer | Template::ChainedStrMatch | Template::RedundantAutoDerive
+            | Template::SilentStoreErrorDrop | Template::IncompleteKeyHashDestructure | Template::LossyMapErr
+            | Template::FailOpenBudgetBreak | Template::BoolStateAcrossTry | Template::LossyIoInDigest
+            | Template::NestedLinearScan => {
+                let Some(module) = rules::by_template(self) else { panic!("template missing from MODULES") };
+                (module.rule, module.name)
+            }
         }
     }
 }
@@ -1581,7 +1486,7 @@ impl<'a> Findings<'a> {
         // variants.rs's names, copied from the file's text at token bounds).
         match self.text.get(run.range()).map(core::str::from_utf8) {
             Some(Ok(text)) => text,
-            _ => unreachable_text(),
+            Some(Err(_)) | None => unreachable_text(),
         }
     }
 }
@@ -2157,9 +2062,8 @@ impl RuleSet {
     /// with another count keys every record apart, so an older record is a miss, never read with
     /// the wrong width (rule 21).
     pub fn id(&self) -> [u8; 32] {
-        // Shared scope resolution, signature scanning and sequence row indices
-        // changed together. Invalidate records even for partial rule sets.
-        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 2");
+        // Shared token and suppression semantics affect partial rule sets too.
+        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 3");
         hasher.update(&(Rule::COUNT as u32).to_le_bytes());
         for rule in Rule::ALL {
             if self.runs(rule) {

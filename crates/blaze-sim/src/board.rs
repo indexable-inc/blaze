@@ -28,7 +28,7 @@
 //!   record capacity (u32, 1 to [`RECORD_CAP`]: the most values a case's tape or record holds
 //!   on the board); 60 the coverage bytes (u32, a multiple of 8, at most [`COVERAGE_CAP`]).
 //! - PROGRESS, 64..192, the child's: 64 the state word (u64: byte 0 the state, 0 fresh, 1
-//!   writing a case's tape, 2 running the case, 3 closing, 4 ended; byte 1 the end, when ended:
+//!   writing a check or case's tape, 2 running the case, 3 closing, 4 ended; byte 1 the end, when ended:
 //!   1 passed, 2 failed, 3 drew nothing, 4 all discarded, 5 unreached, 6 misfit; byte 2 the
 //!   failed case's origin: 1 oracle, 2 harness, 3 error, 4 overran; byte 3 zero; bytes 4..8 the
 //!   case, from 1 across the check: the given tapes first, then the seed phase); 72 the check
@@ -871,6 +871,7 @@ fn progress<'b>(shape: &Shape, board: &'b [u8], opens_torn: bool) -> Result<Prog
     let check = le32(board, CHECK);
     let state = match state {
         STATE_WRITING if opens_torn => STATE_RUNNING,
+        STATE_WRITING if case == 0 => return Err(BoardError::Torn { case, state: "starting the check" }),
         STATE_WRITING => return Err(BoardError::Torn { case, state: "writing the case's tape" }),
         STATE_CLOSING => return Err(BoardError::Torn { case, state: "closing the run" }),
         STATE_FRESH | STATE_RUNNING | STATE_ENDED => state,
@@ -1141,12 +1142,14 @@ impl<P: Page> Writer<P> {
         self.put(STATE, &word)
     }
 
-    /// A check begins: the whole progress block, fresh, in one write.
+    /// A short write can leave the previous check's fields in the block. Publish
+    /// the fresh state only once the whole block has landed.
     pub fn begin(&mut self, check: u32, given_run: u32, declared: Declared) -> Result<(), BoardError> {
         if check == 0 {
             return Err(BoardError::Bound { what: "a check (from 1)", value: 0, bound: 1 });
         }
         let mut block = [0u8; PROGRESS];
+        block[0] = STATE_WRITING;
         let field = |at: usize| at - PROGRESS_AT;
         put32(&mut block, field(CHECK), check);
         put32(&mut block, field(GIVEN_RUN), given_run);
@@ -1154,7 +1157,8 @@ impl<P: Page> Writer<P> {
         put32(&mut block, field(DECLARED_CASES), declared.cases);
         put32(&mut block, field(DECLARED_SHRINK), declared.shrink_runs);
         put32(&mut block, field(MOST_CHOICES), declared.most_choices);
-        self.put(PROGRESS_AT, &block)
+        self.put(PROGRESS_AT, &block)?;
+        self.put(STATE, &[STATE_FRESH])
     }
 
     /// Case `case` starts on `tail` after `prefix`, with `tally` the cases before it.

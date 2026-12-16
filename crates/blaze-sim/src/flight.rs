@@ -95,7 +95,7 @@ impl<T> Flight<T> {
             let due = waiting[i].0;
             earliest = Some(match earliest {
                 Some(cur) if cur <= due => cur,
-                _ => due,
+                Some(_) | None => due,
             });
             i += 1;
         }

@@ -528,16 +528,28 @@ impl<'id> CodeDb<'id> {
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<ProofKey, CodeDbError> {
         let record = self.item(item_id)?;
+        // Dense IDs reflect registration order. Order only this caller's dependencies
+        // by full symbol, breaking ties between equal names by contract digest.
+        let mut callees = LinearGuard::new(
+            CompactVec::new(),
+            move |v: CompactVec<(&str, SpecDigest)>| v.drop_with(*alloc.alloc()),
+        );
+        let edges = self.call_edges.as_slice();
+        let first = edges.partition_point(|edge| edge.caller < item_id);
+        for edge in edges.iter().skip(first).take_while(|edge| edge.caller == item_id) {
+            let rec = self.item(edge.callee)?;
+            with alloc = *alloc.alloc() { callees.try_push((self.item_name(&rec), rec.spec_digest)) }
+                .map_err(|_| CodeDbError::AllocFailure)?;
+        }
+        callees.as_mut_slice().sort_unstable();
+
         let mut callee_specs =
             LinearGuard::new(CompactVec::new(), move |v: CompactVec<SpecDigest>| {
                 v.drop_with(*alloc.alloc());
             });
 
-        let edges = self.call_edges.as_slice();
-        let first = edges.partition_point(|edge| edge.caller < item_id);
-        for edge in edges.iter().skip(first).take_while(|edge| edge.caller == item_id) {
-            let callee_rec = self.item(edge.callee)?;
-            with alloc = *alloc.alloc() { callee_specs.try_push(callee_rec.spec_digest) }
+        for &(_, digest) in callees.as_slice() {
+            with alloc = *alloc.alloc() { callee_specs.try_push(digest) }
                 .map_err(|_| CodeDbError::AllocFailure)?;
         }
 

@@ -289,8 +289,10 @@ pub(super) fn check(
         ManualStrRepeat => manual_str_repeat(v, i)?,
         BoxCollection => box_collection(v, i)?,
         CastNanToInt => cast_nan_to_int(v, i)?,
-        IneffectiveOpenOptions | SuspiciousOpenOptions => open_options(v, i, check)?,
-        JoinAbsolutePaths | PathBufPushOverwrite => absolute_path_argument(v, i, check)?,
+        IneffectiveOpenOptions => open_options(v, i, "append")?,
+        SuspiciousOpenOptions => open_options(v, i, "create")?,
+        JoinAbsolutePaths => absolute_path_argument(v, i, "Path", "new", "join")?,
+        PathBufPushOverwrite => absolute_path_argument(v, i, "PathBuf", "from", "push")?,
         ManualClear => manual_clear(v, i)?,
         DoubleEndedIteratorLast => {
             let iter = string_iterator(v, i)?;
@@ -528,7 +530,7 @@ fn constructor(v: Tokens<'_>, at: usize, method: &str) -> Option<usize> {
     v.close(at + 4)
 }
 
-fn open_options(v: Tokens<'_>, i: usize, check: Check) -> Option<usize> {
+fn open_options(v: Tokens<'_>, i: usize, other: &str) -> Option<usize> {
     let ty = std_item(v, i, "fs", "OpenOptions")?;
     let new = constructor(v, ty, "new")?;
     if new != ty + 5 {
@@ -538,28 +540,20 @@ fn open_options(v: Tokens<'_>, i: usize, check: Check) -> Option<usize> {
         let end = method1(v, receiver, name)?;
         v.is(end - 1, "true").then_some(end)
     };
-    let (a, b) = match check {
-        Check::IneffectiveOpenOptions => ("write", "append"),
-        Check::SuspiciousOpenOptions => ("write", "create"),
-        _ => return None,
-    };
-    let options = option(new, a).and_then(|first| option(first, b))
-        .or_else(|| option(new, b).and_then(|first| option(first, a)))?;
+    let options = option(new, "write").and_then(|first| option(first, other))
+        .or_else(|| option(new, other).and_then(|first| option(first, "write")))?;
     method1(v, options, "open")
 }
 
-fn absolute_path_argument(v: Tokens<'_>, i: usize, check: Check) -> Option<usize> {
-    let (ty, constructor_name, method) = match check {
-        Check::JoinAbsolutePaths => ("Path", "new", "join"),
-        Check::PathBufPushOverwrite => ("PathBuf", "from", "push"),
-        _ => return None,
-    };
+fn absolute_path_argument(
+    v: Tokens<'_>, i: usize, ty: &str, constructor_name: &str, method: &str,
+) -> Option<usize> {
     let path = std_item(v, i, "path", ty)?;
     let receiver = constructor(v, path, constructor_name)?;
     if receiver != path + 6 || !string(v, receiver - 1) {
         return None;
     }
-    let target = if matches!(check, Check::PathBufPushOverwrite) {
+    let target = if method == "push" {
         local_receiver(v, i - 2, receiver).unwrap_or(receiver)
     } else {
         receiver
@@ -622,13 +616,13 @@ fn repeated_allocation(v: Tokens<'_>, i: usize, check: Check) -> Option<usize> {
         return None;
     }
     let allocation = open + 3;
-    let (ty, method) = match check {
-        Check::RepeatVecWithCapacity => (std_item(v, allocation, "vec", "Vec")?, "with_capacity"),
-        Check::RcCloneInVecInit => (
+    let (ty, method) = if matches!(check, Check::RepeatVecWithCapacity) {
+        (std_item(v, allocation, "vec", "Vec")?, "with_capacity")
+    } else {
+        (
             std_item(v, allocation, "rc", "Rc").or_else(|| std_item(v, allocation, "sync", "Arc"))?,
             "new",
-        ),
-        _ => return None,
+        )
     };
     let separator = constructor(v, ty, method)? + 1;
     let count = v.at(separator + 1);

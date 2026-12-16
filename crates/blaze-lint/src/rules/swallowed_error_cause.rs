@@ -13,7 +13,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::SwallowedErrorCause,
     name: "swallowed-error-cause",
     lint: "swallowed_error_cause",
-    version: 2,
+    version: 3,
     exempt: TestBits::NONE,
     kinds: &[
         Kind {
@@ -34,7 +34,8 @@ pub(crate) fn err_arm<'u>(
     if !v.punct(i + 1, b'(')
         || !v.punct(i + 3, b')')
         || !v.pair(i + 4, b'=', b'>')
-        || !name.starts_with('_')
+        // A bare upper-case path can be a constant pattern, not a binding.
+        || !name.starts_with('_') && !name.chars().next().is_some_and(char::is_lowercase)
         || in_match_of_not_an_error(v, brace)
     {
         return;
@@ -53,10 +54,12 @@ pub(crate) fn err_arm<'u>(
     while v.ident(at).is_some() && v.colons(at + 1) {
         at += 3;
     }
-    if v.is_ident(at, "Err") && v.punct(at + 1, b'(')
-        && let Some(close) = v.closing(at + 1)
-        && (returns && matches!(v.kind(close + 1), Some(K::P(b';' | b',' | b'}')))
-            || !returns && is_arm_value(v, body, close + 1))
+    if !v.is_ident(at, "Err") || !v.punct(at + 1, b'(') {
+        return;
+    }
+    let Some(close) = v.closing(at + 1) else { return };
+    if returns && matches!(v.kind(close + 1), Some(K::P(b';' | b',' | b'}')))
+        || !returns && is_arm_value(v, body, close + 1)
     {
         bindings.track(name, v.span(i, i + 3), Template::SwallowedErrorCause, 1, at + 2, close);
     }
@@ -108,6 +111,10 @@ mod tests {
 
     #[test]
     fn replacing_an_err_arm_drops_its_cause() {
+        assert_eq!(
+            found(R, "fn f() { match read() { Err(cause) => return Err(E::Io), Ok(x) => x } }", FILE),
+            [("err-arm", "Err(cause)")]
+        );
         assert_eq!(
             found(R, "fn f() { match read() { Ok(v) => Ok(v), Err(_) => Err(MyErr::Io) } }", FILE),
             [("err-arm", "Err(_)")]

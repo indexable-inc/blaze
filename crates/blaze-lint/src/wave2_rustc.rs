@@ -125,14 +125,12 @@ fn drop_trait(check: Check, v: Tokens<'_>, i: usize, in_use: bool) -> Option<Spa
     {
         return None;
     }
-    let hit = match check {
-        Check::DynDrop => v.prev(start) == "dyn",
-        Check::DropBounds => {
-            let parameter = start.checked_sub(2)?;
-            v.ident(parameter) && v.is(parameter + 1, ":")
-                && matches!(v.prev(parameter), "<" | "where")
-        }
-        _ => false,
+    let hit = if matches!(check, Check::DynDrop) {
+        v.prev(start) == "dyn"
+    } else {
+        let parameter = start.checked_sub(2)?;
+        v.ident(parameter) && v.is(parameter + 1, ":")
+            && matches!(v.prev(parameter), "<" | "where")
     };
     hit.then(|| v.span(start, i + 6))
 }
@@ -201,7 +199,10 @@ fn attribute(check: Check, v: Tokens<'_>, i: usize) -> Option<Span> {
             && first + 2 == end && v.is(first + 1, ")")
             && (matches!(v.at(item), "fn" | "type" | "struct" | "enum" | "mod" | "trait")
                 || v.is(item, "extern") && v.is(item + 1, "crate") && v.is(item + 2, "self")),
-        _ => false,
+        MissingAbi | UnsafeExtern | ImportBraces | Ellipsis | RawBorrow | NegativeLiteral
+        | OverflowingLiteral | DefaultFnTypeParameter | BreakWithLabelAndLoop | IrrefutableLet
+        | VarargsWithoutPattern | InvalidNanComparisons | DynDrop | DropBounds
+        | ForLoopsOverFallibles | UnusedUnsafe => false,
     };
     hit.then(|| v.span(i, end))
 }
@@ -265,8 +266,7 @@ fn negative_literal(v: Tokens<'_>, i: usize) -> Option<Span> {
 
 fn overflowing_literal(v: Tokens<'_>, i: usize) -> Option<Span> {
     let raw = v.at(i);
-    // Fixed-width suffixes have the same limits on every target. Bound conversion by
-    // the maximum number of decimal digits representable by u128.
+    // Fixed-width suffixes have the same limits on every target.
     let (bits, suffix_len) = match raw.as_bytes() {
         [.., b'u' | b'i', b'8'] => (8, 2),
         [.., b'u' | b'i', b'1', b'6'] => (16, 3),
@@ -276,21 +276,23 @@ fn overflowing_literal(v: Tokens<'_>, i: usize) -> Option<Span> {
         _ => return None,
     };
     let (digits, suffix) = raw.split_at(raw.len() - suffix_len);
-    if digits.len() > 39 {
-        return None;
-    }
+    let (value, overflow) = Tokens::integer_digits(digits)?;
     let signed = suffix.starts_with('i');
     let max = if signed {
-        let negative = v.prev(i) == "-";
+        // A subtraction does not grant its RHS the extra negative magnitude.
+        // Keep ambiguous cases conservative, e.g. a label before a break value.
+        let left = i.wrapping_sub(2);
+        // A closing attribute leaves the following minus unary.
+        let bracket_expr = v.is(left, "]") && v.toks.get(left).is_some_and(|t| !t.in_attr());
+        let subtraction = bracket_expr || matches!(v.at(left), ")" | "?")
+            || v.atom(left) && !matches!(v.at(left), "return" | "break" | "yield" | "if"
+                | "while" | "match" | "in" | "else" | "become");
+        let negative = v.prev(i) == "-" && !subtraction;
         (1u128 << (bits - 1)) - u128::from(!negative)
     } else {
         u128::MAX >> (128 - bits)
     };
-    let overflows = match digits.parse::<u128>() {
-        Ok(value) => value > max,
-        Err(error) => *error.kind() == core::num::IntErrorKind::PosOverflow,
-    };
-    overflows.then(|| v.span(i, i))
+    (overflow || value > max).then(|| v.span(i, i))
 }
 
 fn break_with_label_and_loop(v: Tokens<'_>, i: usize) -> Option<Span> {

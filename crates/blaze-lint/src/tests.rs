@@ -190,6 +190,7 @@ fn untyped() {
     assert_eq!(kinds(rule, "fn f(e: anyhow::Error) {}"), ["anyhow"]);
     assert_eq!(kinds(rule, "type R = Result<u8, String>;"), ["alias"]);
     assert_eq!(kinds(rule, "fn f() -> Result<String, String> { g() }"), ["string"]);
+    assert_eq!(kinds(rule, "fn f() -> Result<fn() -> Result<T, String>, E> { g() }"), ["string"]);
     none(rule, &[
         "fn f() -> Result<u8, MyError> { g() }",
         "fn f() -> Result<String> { g() }",
@@ -868,7 +869,7 @@ fn edition_module_rules_follow_step_and_file_levels() {
         assert_eq!(rule.lint(), Some(lint_name));
         assert_eq!(Rule::from_name(name), Some(rule));
         assert_eq!(Rule::from_lint(lint_name), Some(rule));
-        assert_eq!(rule.version(), 1);
+        assert_eq!(rule.version(), 2);
         assert_eq!(rule.exempt(), TestBits::ANY);
         assert!(!rule.typed());
         for (step, level) in [
@@ -2103,6 +2104,27 @@ pub(super) fn parsed_zir<'a>(text: &str, alloc: Alloc<'a>) -> LinearGuard<ZirFil
 }
 
 #[test]
+fn zir_rejects_an_identifier_ending_inside_a_code_point() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let zir = parsed_zir("fn μ() {}", alloc);
+    let mut view = zir.view();
+    let units = Units::plan_zir(view, alloc).expect("plan ZIR fixture");
+    let mut copy = [view.token_ranges[0]; 16];
+    let ranges = &mut copy[..view.token_ranges.len()];
+    ranges.copy_from_slice(view.token_ranges);
+    let ident = ranges.iter_mut().find(|range| range.start == 3).expect("identifier");
+    assert_eq!(ident.end, 5);
+    ident.end = 4;
+    view.token_ranges = ranges;
+    let rules = RuleSet::only(&[Rule::Stops]);
+    let mut out = Findings::new_in(alloc);
+    let mut scratch = Vec::new();
+    let result = units.lint_all_zir(&rules, view, FILE, alloc, &mut out, &mut scratch, |_| {});
+    with alloc = alloc { scratch.free(); }
+    assert_eq!(result, Err(crate::LintError::BadZirUnit { unit: 1 }));
+}
+
+#[test]
 fn zir_tokens_match_text_lint_around_item_holes() {
     let text = concat!(
         "#![no_std]\nmod μ {\n    enum ReadErr { Bad([u8; 128]) }\n    /// A documented item.\n",
@@ -2357,11 +2379,18 @@ fn significant(text: &str) -> (Vec<(u32, u32)>, bool) using alloc: Alloc<'_> {
         at = end;
         match token.kind {
             TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. } | TokenKind::Eof => {}
-            TokenKind::Unknown | TokenKind::InvalidIdent | TokenKind::UnknownPrefix => {
+            TokenKind::Unknown | TokenKind::InvalidIdent | TokenKind::UnknownPrefix | TokenKind::UnknownPrefixLifetime => {
                 bad = true;
                 out.push((start, end));
             }
-            _ => out.push((start, end)),
+            TokenKind::Frontmatter { .. } | TokenKind::Ident | TokenKind::RawIdent | TokenKind::ForcedKeywordIdent
+            | TokenKind::RawLifetime | TokenKind::GuardedStrPrefix | TokenKind::Literal { .. } | TokenKind::Lifetime { .. }
+            | TokenKind::Semi | TokenKind::Comma | TokenKind::Dot | TokenKind::OpenParen | TokenKind::CloseParen
+            | TokenKind::OpenBrace | TokenKind::CloseBrace | TokenKind::OpenBracket | TokenKind::CloseBracket
+            | TokenKind::At | TokenKind::Pound | TokenKind::Tilde | TokenKind::Question | TokenKind::Colon
+            | TokenKind::Dollar | TokenKind::Eq | TokenKind::Bang | TokenKind::Lt | TokenKind::Gt | TokenKind::Minus
+            | TokenKind::And | TokenKind::Or | TokenKind::Plus | TokenKind::Star | TokenKind::Slash | TokenKind::Caret
+            | TokenKind::Percent => out.push((start, end)),
         }
     }
     (out, bad)
@@ -4439,6 +4468,25 @@ fn local_blaze_trust_boundary_silences_unproven_unsafe() {
 }
 
 #[test]
+fn unsafe_fn_inherits_local_trust_but_still_needs_a_contract_under_proof() {
+    let only = RuleSet::only(&[Rule::UnprovenUnsafe]);
+    let alloc = blaze_own::testing::heap().alloc();
+    let child = "unsafe fn f() {}";
+    let parent_scope = |text: &str| {
+        let start = text.find(child).expect("child item") as u32;
+        let holes = [Span::new(start, start + child.len() as u32)];
+        let mut out = Findings::new_in(alloc);
+        let result = lint(&only, &Unit { text, holes: &holes, scope: FILE }, alloc, &mut out).expect("parent");
+        result.children[0]
+    };
+    let proof = parent_scope("#[blaze::proof(true)] mod m { unsafe fn f() {} }");
+    let trust = parent_scope("#[blaze::trust(unsafe, reason = \"ABI\")] mod m { unsafe fn f() {} }");
+    assert_ne!(proof.key(), trust.key());
+    assert_eq!(found(&only, child, proof), [("unproven-unsafe", "unsafe")]);
+    assert!(found(&only, child, trust).is_empty());
+}
+
+#[test]
 fn unproven_unsafe_covers_unsafe_fn_and_unsafe_impl() {
     let rule = Rule::UnprovenUnsafe;
     let only = RuleSet::only(&[rule]);
@@ -4448,6 +4496,12 @@ fn unproven_unsafe_covers_unsafe_fn_and_unsafe_impl() {
         "unsafe fn read_raw(p: *const u8) -> u8 { *p }",
         // Parameter literally named `is` must NOT be misread as an `is` pattern-type refinement.
         "unsafe fn read_raw_is(is: *const u8) -> u8 { *is }",
+        "unsafe fn returns_type() -> requires { loop {} }",
+        "unsafe fn takes_type(x: is) {}",
+        "unsafe fn takes_path(x: module::is) {}",
+        "unsafe fn generic() -> Wrapper<requires> { loop {} }",
+        "unsafe fn empty() requires() {}",
+        "unsafe fn generic_bound<T>() where T: requires {}",
         "pub unsafe extern \"C\" fn ffi_entry(x: u32) -> u32 { x }",
         // `ensures` alone is not a caller-facing safety precondition for `unsafe fn`.
         "unsafe fn f(x: u32) -> (r: u32) ensures(r >= x) { x }",

@@ -22,6 +22,8 @@ const SUM_NONNEG: Pred<'static> = Pred::Cmp {
     rhs: ZERO,
 };
 const NAT_PARAM: &[VerificationParam<'static>] = &[VerificationParam { name: "n", sort: Sort::Nat }];
+const BYTE: Sort = Sort::Bv { width: 8, signed: false };
+const BYTE_PARAM: &[VerificationParam<'static>] = &[VerificationParam { name: "n", sort: BYTE }];
 
 fn check_module<'src>(
     module: VerificationModule<'_, 'src>,
@@ -83,6 +85,78 @@ const CHECK_DOUBLE: VerificationBody<'static> = VerificationBody {
 fn double_unfolds_at_the_callers_argument() {
     check_module(VerificationModule { specs: &[DOUBLE], bodies: &[CHECK_DOUBLE] }, |reports| {
         assert_eq!(reports[0].outcome, Outcome::Verified);
+    });
+}
+
+#[test]
+fn word_loop_havoc_preserves_the_source_width() {
+    let countdown = VerificationBody {
+        name: "countdown",
+        mode: FnMode::Exec,
+        params: BYTE_PARAM,
+        requires: Pred::True,
+        ensures: Pred::Cmp { op: CmpOp::Eq, lhs: N, rhs: ZERO },
+        decreases: None,
+        body: Stmt::While {
+            invariant: Pred::Cmp { op: CmpOp::Ge, lhs: N, rhs: ZERO },
+            cond: POSITIVE,
+            body: &Stmt::Assign { var: "n", expr: PREV },
+        },
+        body_digest: BodyDigest([13; 32]),
+    };
+    check_module(VerificationModule { specs: &[], bodies: &[countdown] }, |reports| {
+        assert_eq!(reports[0].outcome, Outcome::Verified);
+    });
+}
+
+#[test]
+fn word_spec_termination_checks_the_wrapping_branch() {
+    let spec = VerificationSpecFn {
+        name: "next",
+        params: BYTE_PARAM,
+        result_sort: BYTE,
+        body: Expr::Ite {
+            cond: &Pred::Cmp { op: CmpOp::Eq, lhs: Expr::Add(&N, &Expr::Const(1)), rhs: ZERO },
+            then_expr: &Expr::App { callee: "next", args: &[N] },
+            else_expr: &ZERO,
+        },
+        decreases: Some(N),
+    };
+    with_brand(|brand| {
+        let a = BrandedAlloc::new(blaze_own::testing::heap().alloc(), brand);
+        let mut db = LinearGuard::new(ProofDb::new(ProofDbLimits::SHIPPED), |db: ProofDb<'_>| {
+            db.free(&a);
+        });
+        let module = VerificationModule { specs: &[spec], bodies: &[] };
+        assert!(matches!(
+            prove_verification_module(&module, &mut db, ProveBudget::DEFAULT, &a),
+            Err(VerificationError::Termination { outcome: Outcome::Counterexample, .. })
+        ));
+        assert!(db.is_empty());
+    });
+}
+
+#[test]
+fn spec_call_requires_the_same_arithmetic_domain() {
+    with_brand(|brand| {
+        let a = BrandedAlloc::new(blaze_own::testing::heap().alloc(), brand);
+        let mut db = LinearGuard::new(ProofDb::new(ProofDbLimits::SHIPPED), |db: ProofDb<'_>| {
+            db.free(&a);
+        });
+        let word_double = VerificationSpecFn {
+            params: &[VerificationParam { name: "x", sort: BYTE }], result_sort: BYTE, ..DOUBLE
+        };
+        for (spec, body) in [
+            (word_double, CHECK_DOUBLE),
+            (DOUBLE, VerificationBody { params: BYTE_PARAM, ..CHECK_DOUBLE }),
+        ] {
+            let module = VerificationModule { specs: &[spec], bodies: &[body] };
+            assert!(matches!(
+                prove_verification_module(&module, &mut db, ProveBudget::DEFAULT, &a),
+                Err(VerificationError::InvalidCall(_))
+            ));
+            assert!(db.is_empty());
+        }
     });
 }
 

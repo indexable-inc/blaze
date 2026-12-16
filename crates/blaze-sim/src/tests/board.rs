@@ -330,3 +330,31 @@ fn opens_only_whole(tape: &Tape, plant: Plant) -> Result<(), Broke> {
 fn a_torn_board_is_refused() {
     control(Config::cases(256), Plant::None, Plant::OpensTorn, "a torn board opened", opens_only_whole);
 }
+
+#[test]
+fn a_short_write_cannot_publish_a_mixture_of_two_checks() {
+    struct Short<'p>(Bytes<'p>);
+
+    impl Page for Short<'_> {
+        fn put(&mut self, at: usize, bytes: &[u8]) -> Result<(), PageError> {
+            // The state word and check number land, but the declared limits stay stale.
+            self.0.put(at, &bytes[..bytes.len().min(12)])?;
+            Err(PageError { at, len: bytes.len(), os: None })
+        }
+    }
+
+    check(Config::cases(8), |tape: &Tape| -> Result<(), Broke> {
+        let (mut page, shape, _given) = fresh(tape)?;
+        let previous = begin(tape, shape, &mut page)?;
+        let declared = Declared { first: !previous.declared.first, ..previous.declared };
+        let mut writer = Writer::new(Short(Bytes(&mut page)), shape);
+        let result = writer.begin(previous.check + 1, 0, declared);
+        if !matches!(result, Err(BoardError::Page(_))) {
+            return Err(Broke::Harness(format!("expected a short write, got {result:?}")));
+        }
+        match Board::open(&page) {
+            Err(BoardError::Torn { .. }) => Ok(()),
+            other => Err(oracle(format!("a partially written check opened as {other:?}"))),
+        }
+    });
+}

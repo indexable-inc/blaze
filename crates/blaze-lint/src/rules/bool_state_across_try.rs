@@ -13,7 +13,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::BoolStateAcrossTry,
     name: "bool-state-across-try",
     lint: "bool_state_across_try",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "bool-across-try",
@@ -26,18 +26,112 @@ fn assigned_field<'u>(v: &View<'u, '_>, i: usize) -> Option<&'u str> {
     if !v.is_ident(i, "self") || !v.punct(i + 1, b'.') || !v.punct(i + 3, b'=') || v.punct(i + 4, b'=') {
         return None;
     }
+    if v.kind(i + 2) == Some(K::Int) {
+        return Some(v.str_at(i + 2));
+    }
     v.path_ident(i + 2)
 }
 
-fn literal_value(v: &View<'_, '_>, at: usize) -> Option<bool> {
-    let value = v.is_ident(at, "true");
-    (value || v.is_ident(at, "false")).then_some(value)
+fn literal_value(v: &View<'_, '_>, at: usize, end: usize) -> Option<(bool, usize)> {
+    let last = if v.punct(at, b'(') { v.closing(at)? } else { at };
+    if last > end || (last != end && !matches!(v.kind(last + 1), Some(K::P(b';' | b'}')))) {
+        return None;
+    }
+    let mut literal = at;
+    let mut close = last;
+    while literal < close && v.punct(literal, b'(') && v.closing(literal) == Some(close) {
+        literal += 1;
+        close -= 1;
+    }
+    let value = v.is_ident(literal, "true");
+    (literal == close && (value || v.is_ident(literal, "false"))).then_some((value, last))
 }
 
 // Number of distinct propagation sites guarded by a particular reset. Counting
 // per field lets one error handler restore several flags without hiding other
 // unguarded sites or rescanning the statements between each pair of writes.
-type Guards<'u> = Map<(&'u str, bool), (usize, usize)>;
+#[derive(Default)]
+struct Guard {
+    counts: [usize; 2],
+    site: usize,
+    handler: usize,
+    value: Option<bool>,
+}
+
+type Guards<'u> = Map<&'u str, Guard>;
+
+impl Guard {
+    fn observe(&mut self, site: usize, handler: usize, value: Option<bool>, unconditional: bool) {
+        if self.site != site {
+            self.site = site;
+            self.handler = handler;
+            self.value = None;
+        }
+        if self.handler != handler || value == self.value {
+            return;
+        }
+        if let Some(old) = self.value.take() {
+            self.counts[usize::from(old)] -= 1;
+        }
+        if let Some(reset) = value.filter(|_| unconditional) {
+            self.value = Some(reset);
+            self.counts[usize::from(reset)] += 1;
+        }
+    }
+}
+
+fn async_end(v: &View<'_, '_>, j: usize) -> Option<usize> {
+    if !v.punct(j, b'{') || j == 0 {
+        return None;
+    }
+    let keyword = j - 1 - usize::from(j >= 2 && v.is_ident(j - 1, "move"));
+    v.closing(j).filter(|_| v.is_ident(keyword, "async"))
+}
+
+// Handlers are visited in reverse call order, but each body in source order.
+// Credit only direct resets that cannot be bypassed by an earlier exit. A
+// later write in the same handler can invalidate that credit, even in a branch.
+fn count_handler<'u>(v: &View<'u, '_>, pipe: usize, limit: usize, site: usize, guards: &mut Guards<'u>) using alloc: Alloc<'_> {
+    let Some(end) = closure_end(v, pipe, limit) else { return };
+    let mut j = pipe + 1;
+    while j < end && !v.punct(j, b'|') {
+        j = v.closing(j).unwrap_or(j) + 1;
+    }
+    j += 1;
+    if v.pair(j, b'-', b'>') {
+        let Some(open) = v.opening(end) else { return };
+        j = open;
+    }
+    if v.punct(j, b'{') {
+        j += 1;
+    }
+    let start = j;
+    let mut depth = 0usize;
+    let mut may_exit = false;
+    while j <= end {
+        if let Some(last) = super::macro_input_end(v, j)
+            .or_else(|| nested_item_end(v, j))
+            .or_else(|| closure_end(v, j, end + 1))
+            .or_else(|| async_end(v, j))
+        {
+            j = last + 1;
+            continue;
+        }
+        if v.closing(j).is_some() {
+            depth += 1;
+        } else if v.opening(j).is_some() {
+            depth = depth.saturating_sub(1);
+        } else if v.is_ident(j, "return") || v.punct(j, b'?') {
+            may_exit = true;
+        } else if let Some(field) = assigned_field(v, j) {
+            let guard = guards.get_or_insert_with(field, |_| (field, Guard::default()));
+            let value = literal_value(v, j + 4, end).map(|(value, _)| value);
+            let direct = j == start || matches!(v.kind(j - 1), Some(K::P(b';' | b'}') | K::Hole));
+            guard.observe(site, pipe, value, !may_exit && depth == 0 && direct);
+        }
+        j += 1;
+    }
+}
 
 fn count_guards<'u>(v: &View<'u, '_>, mut at: usize, site: usize, guards: &mut Guards<'u>) using alloc: Alloc<'_> {
     // Follow error handlers through calls that preserve an error. Stop at
@@ -56,37 +150,14 @@ fn count_guards<'u>(v: &View<'u, '_>, mut at: usize, site: usize, guards: &mut G
             break;
         }
         let pipe = open + 1 + usize::from(v.is_ident(open + 1, "move"));
-        if v.punct(pipe, b'|') && let Some(end) = closure_end(v, pipe, at - 1) {
-            let mut j = pipe + 1;
-            while j < end && !v.punct(j, b'|') {
-                j += 1;
-            }
-            j += 1;
-            while j <= end {
-                if let Some(last) = nested_item_end(v, j).or_else(|| closure_end(v, j, end + 1)) {
-                    j = last + 1;
-                    continue;
-                }
-                if let Some(field) = assigned_field(v, j)
-                    && let Some(value) = literal_value(v, j + 4)
-                    && (j + 4 == end || matches!(v.kind(j + 5), Some(K::P(b';' | b'}'))))
-                {
-                    let key = (field, value);
-                    let (count, last) = guards.get_or_insert_with(&key, |&k| (k, (0, 0)));
-                    if *last != site {
-                        *count += 1;
-                        *last = site;
-                    }
-                }
-                j += 1;
-            }
-        }
+        count_handler(v, pipe, at - 1, site, guards);
         at = open - 2;
     }
 }
 
 struct Write {
     at: usize,
+    last: usize,
     value: bool,
     unguarded: usize,
     previous: Option<usize>,
@@ -95,8 +166,10 @@ struct Write {
 
 pub(crate) fn check_fn(v: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
     let Some((params, params_end, body, end)) = find_fn_parts(v, i) else { return };
-    let receiver = params + 2 + usize::from(v.kind(params + 2) == Some(K::Life));
-    if !v.punct(params + 1, b'&') || !v.is_ident(receiver, "mut") || !v.is_ident(receiver + 1, "self")
+    let typed = v.is_ident(params + 1, "self") && v.punct(params + 2, b':');
+    let borrow = if typed { params + 3 } else { params + 1 };
+    let receiver = borrow + 1 + usize::from(v.kind(borrow + 1) == Some(K::Life));
+    if !v.punct(borrow, b'&') || !v.is_ident(receiver, "mut") || !v.is_ident(receiver + 1, if typed { "Self" } else { "self" })
         || !(receiver + 2 == params_end || v.punct(receiver + 2, b','))
     {
         return;
@@ -110,22 +183,20 @@ pub(crate) fn check_fn(v: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
         let mut sites = 0usize;
         let mut j = body + 1;
         while j < end {
-            if let Some(last) = super::macro_input_end(v, j) {
-                j = last + 1;
-                continue;
-            }
-            if let Some(last) = nested_item_end(v, j).or_else(|| closure_end(v, j, end)) {
+            if let Some(last) = super::macro_input_end(v, j)
+                .or_else(|| nested_item_end(v, j))
+                .or_else(|| closure_end(v, j, end))
+                .or_else(|| async_end(v, j))
+            {
                 j = last + 1;
                 continue;
             }
             if v.punct(j, b'{') {
-                // These blocks give `?` a different propagation target.
-                if (matches!(v.ident(j - 1), Some("async" | "try"))
-                    || (v.is_ident(j - 1, "move") && v.is_ident(j - 2, "async")))
-                    && let Some(last) = v.closing(j)
-                {
-                    j = last + 1;
-                    continue;
+                if v.is_ident(j - 1, "try") {
+                    if let Some(last) = v.closing(j) {
+                        j = last + 1;
+                        continue;
+                    }
                 }
                 blocks.push(j);
             } else if v.punct(j, b'}') {
@@ -135,22 +206,24 @@ pub(crate) fn check_fn(v: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
             {
                 sites += 1;
                 count_guards(v, j, sites, &mut guards);
-            } else if matches!(v.kind(j - 1), Some(K::P(b'{' | b'}' | b';') | K::Hole))
-                && let Some(field) = assigned_field(v, j)
+            } else if (matches!(v.kind(j - 1), Some(K::P(b'{' | b'}' | b';') | K::Hole)) || v.toks[j - 1].in_attr())
                 && !v.toks[j].in_attr()
             {
+                let Some(field) = assigned_field(v, j) else {
+                    j += 1;
+                    continue;
+                };
                 let block = blocks.last().copied().unwrap_or(body);
                 // Restoring a saved value also ends a literal write's lifetime.
-                let Some(value) = literal_value(v, j + 4)
-                    .filter(|_| matches!(v.kind(j + 5), Some(K::P(b';' | b'}'))))
-                else {
+                let Some((value, last)) = literal_value(v, j + 4, end) else {
                     let _ = latest.remove(&(block, field));
                     j += 1;
                     continue;
                 };
                 let mut previous = latest.insert((block, field), writes.len());
-                if let Some(index) = previous && writes[index].value != value {
-                    let now = sites - guards.get(&(field, value)).map_or(0, |pair| pair.0);
+                let unguarded_for = |reset: bool| sites - guards.get(field).map_or(0, |g| g.counts[usize::from(reset)]);
+                if previous.is_some_and(|index| writes[index].value != value) {
+                    let now = unguarded_for(value);
                     // Each write joins one chain and is retired at its first opposite write.
                     while let Some(index) = previous {
                         let write = &mut writes[index];
@@ -158,14 +231,13 @@ pub(crate) fn check_fn(v: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
                         previous = write.previous;
                     }
                 }
-                let unguarded = sites - guards.get(&(field, !value)).map_or(0, |pair| pair.0);
-                writes.push(Write { at: j, value, unguarded, previous, report: false });
+                writes.push(Write { at: j, last, value, unguarded: unguarded_for(!value), previous, report: false });
             }
             j += 1;
         }
         for write in writes.iter() {
             if write.report && !is_locally_allowed(v, write.at, RULE.lint) {
-                sink.report(v.span(write.at, write.at + 4), 0);
+                sink.report(v.span(write.at, write.last), 0);
             }
         }
         guards.free();
@@ -199,6 +271,12 @@ mod tests {
     #[test]
     fn reset_is_specific_to_the_error_site_field_and_value() {
         for text in [
+            "fn f(&mut self) { self.x = true; op().map_err(|e| { if flag { self.x = false; } e })?; self.x = false; }",
+            "fn f(&mut self) { self.x = true; op().map_err(|e| { if flag { return e; } self.x = false; e })?; self.x = false; }",
+            "fn f(&mut self) { self.x = true; op().or_else(|e| { b()?; self.x = false; Err(e) })?; self.x = false; }",
+            "fn f(&mut self) { self.x = true; op().inspect_err(|_| { self.x = false; self.x = true; })?; self.x = false; }",
+            "fn f(&mut self) { self.x = true; op().inspect_err(|_| { stringify!(self.x = false;); })?; self.x = false; }",
+            "fn f(&mut self) { self.x = true; op().inspect_err(|_| { let _ = async { self.x = false; }; })?; self.x = false; }",
             "fn f(&mut self) { self.x = true; op().map_err(|e| { self.y = false; e })?; self.x = false; }",
             "fn f(&mut self) { self.x = true; op().inspect_err(|_| self.x = true)?; self.x = false; }",
             "fn f(&mut self) { self.x = true; op().inspect_err(|_| self.x = false)?; b()?; self.x = false; }",
@@ -212,8 +290,16 @@ mod tests {
     }
 
     #[test]
+    fn typed_borrow_and_grouped_tuple_field_write_preserve_the_span() {
+        let src = "fn f<'a>(self: &'a mut Self) { self.0 = ((true)); op()?; self.0 = (false); }";
+        assert_eq!(found(R, src, FILE), [("bool-across-try", "self.0 = ((true))")]);
+    }
+
+    #[test]
     fn ignores_transitions_without_an_exposed_reset() {
         none(R, &[
+            "fn f(&mut self) { self.x = true; self.y = true; op().inspect_err(|_| { self.x = false; self.y = false; })?; self.x = false; self.y = false; }",
+            "fn f(&mut self) { self.x = true; op().inspect_err(|_| { self.x = true; self.x = false; })?; self.x = false; }",
             "fn f(&mut self) { self.in_tx = true; self.wal.flush()?; Ok(()) }",
             "fn f(&mut self) { self.busy = true; let r = self.step(); self.busy = false; r?; Ok(()) }",
             "fn f(&mut self) { self.x = true; self.x = saved; op()?; self.x = false; }",

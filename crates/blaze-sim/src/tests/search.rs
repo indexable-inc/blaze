@@ -320,6 +320,28 @@ fn phases(
 }
 
 #[test]
+fn final_replay_checks_even_calm_draws_with_the_same_failure_origin() {
+    for extra in [false, true] {
+        let mut calls = 0;
+        let (verdict, order) = phases(Search::new(Config::cases(1).shrink_runs(1)), |tape| {
+            calls += 1;
+            let value = tape.next_u64(if calls == 3 && !extra { "different" } else { "x" });
+            if calls == 3 && extra {
+                tape.next_u64("extra");
+            }
+            Err(format!("failed on {value}"))
+        });
+        assert_eq!(order, [Phase::Generate, Phase::Shrink, Phase::Final]);
+        let Verdict::NotAFunction { tape, first, again: Ended::Failed(again), .. } = verdict else {
+            panic!("a changed choice trace was accepted as an exact replay");
+        };
+        assert!(tape.is_empty());
+        assert_eq!(first.text, "failed on 0");
+        assert_eq!(first, again);
+    }
+}
+
+#[test]
 fn a_given_seed_runs_alone_and_is_shrunk() {
     let config = Config::DEFAULT.given(Given { seed: Some(7), seeds: None, tape: None });
     let (verdict, phases) = phases(Search::new(config), |tape| at_least(tape, 1));

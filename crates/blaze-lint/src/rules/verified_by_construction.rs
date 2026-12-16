@@ -13,7 +13,7 @@
 
 use blaze_own::{Alloc, DropWith, cap::Vec};
 
-use crate::engine::K;
+use crate::rules::thread_bound_cache::struct_body_open;
 use crate::rules::scope_track::{is_locally_allowed, matching_angle_close};
 use crate::rules::{Kind, Module, Sink, View, find_fn_parts, nested_item_end};
 use crate::{Rule, Template, TestBits};
@@ -23,7 +23,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::VerifiedByConstruction,
     name: "verified-by-construction",
     lint: "verified_by_construction",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
@@ -78,9 +78,7 @@ impl Stream {
         while self.fields.last().is_some_and(|frame| i >= frame.close) {
             self.fields.pop();
         }
-        if let Some(frame) = self.fields.last_mut()
-            && i > frame.open && i >= frame.skip_to
-        {
+        if let Some(frame) = self.fields.last_mut().filter(|f| i > f.open && i >= f.skip_to) {
             if let Some(close) = view.closing(i) {
                 frame.skip_to = close + 1;
             } else if view.is_ident(i, "pub") && !is_locally_allowed(view, i, "verified_by_construction") {
@@ -91,39 +89,39 @@ impl Stream {
         }
 
         let Some(tok) = view.tok(i) else { return };
-        if !tok.in_attr()
-            && let Some(frame) = self.ctors.last_mut()
-            && i > frame.open && i >= frame.skip_to
-        {
+        if tok.in_attr() {
+            return;
+        }
+        if let Some(frame) = self.ctors.last_mut().filter(|f| i > f.open && i >= f.skip_to) {
             if let Some(end) = nested_item_end(view, i) {
                 frame.skip_to = end + 1;
             } else if !tok.after_dot() && !tok.after_colons()
                 && matches!(view.ident(i), Some("struct" | "enum"))
-                && view.ident(i + 1).is_some()
+                && view.path_ident(i + 1).is_some()
             {
                 frame.skip_to = local_adt_end(view, i + 2, frame.close);
-            } else if let Some(name) = view.ident(i)
-                && is_verified_proof_type(name) && !tok.after_dot()
-            {
+            } else if !tok.after_dot() && view.path_ident(i).is_some_and(is_verified_proof_type) {
                 check_ctor(view, sink, i, frame.close);
             }
         }
 
-        if tok.in_attr() || tok.after_dot() || tok.after_colons() {
+        if tok.after_dot() || tok.after_colons() {
             return;
         }
-        if view.is_ident(i, "struct") && let Some((open, close)) = checked_fields(view, sink, i) {
-            with alloc = sink.alloc {
-                self.fields.push(Frame { open, close, skip_to: 0 });
+        if view.is_ident(i, "struct") {
+            if let Some((open, close)) = checked_fields(view, sink, i) {
+                with alloc = sink.alloc {
+                    self.fields.push(Frame { open, close, skip_to: 0 });
+                }
             }
         } else if view.is_ident(i, "fn")
-            && let Some(fn_name) = view.ident(i + 1)
-            && !is_verifier_fn_name(fn_name)
+            && view.path_ident(i + 1).is_some_and(|name| !is_verifier_fn_name(name))
             && !is_locally_allowed(view, i, "verified_by_construction")
-            && let Some((_, _, open, close)) = find_fn_parts(view, i)
         {
-            with alloc = sink.alloc {
-                self.ctors.push(Frame { open, close, skip_to: 0 });
+            if let Some((_, _, open, close)) = find_fn_parts(view, i) {
+                with alloc = sink.alloc {
+                    self.ctors.push(Frame { open, close, skip_to: 0 });
+                }
             }
         }
     }
@@ -131,27 +129,38 @@ impl Stream {
 
 fn local_adt_end(view: &View<'_, '_>, mut i: usize, limit: usize) -> usize {
     while i < limit {
-        match view.kind(i) {
-            Some(K::P(b';')) => return i + 1,
-            Some(K::P(b'{')) => return view.closing(i).map_or(limit, |end| end + 1),
-            Some(K::P(b'(' | b'[')) => i = view.closing(i).map_or(limit, |end| end + 1),
-            _ => i += 1,
+        if view.punct(i, b';') {
+            return i + 1;
         }
+        if view.punct(i, b'{') {
+            return view.closing(i).map_or(limit, |end| end + 1);
+        }
+        i = view.closing(i).unwrap_or(i) + 1;
     }
     limit
 }
 
 fn check_ctor(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, limit: usize) {
-    let mut brace = i + 1;
-    if brace + 2 < limit && view.colons(brace) && view.punct(brace + 2, b'<')
-        && let Some(close) = matching_angle_close(view, brace + 2)
-    {
-        brace = close + 1;
+    let mut open = i + 1;
+    if open + 2 < limit && view.colons(open) && view.punct(open + 2, b'<') {
+        let Some(close) = matching_angle_close(view, open + 2) else { return };
+        open = close + 1;
     }
-    if brace < limit && view.punct(brace, b'{') && !is_type_decl_context(view, i)
-        && !is_locally_allowed(view, i, "verified_by_construction")
+    if open >= limit || !view.punct(open, b'{') || is_type_decl_context(view, i) {
+        return;
+    }
+    let Some(close) = view.closing(open) else { return };
+    // A destructuring pattern binds an existing proof. Equality comparisons
+    // of constructed values still need verification.
+    let after = close + 1;
+    if (view.punct(after, b'=') && !view.pair(after, b'=', b'='))
+        || matches!(view.ident(after), Some("if" | "in"))
+        || (view.punct(after, b':') && !view.colons(after))
     {
-        sink.report(view.span(i, brace), UNCHECKED_CTOR);
+        return;
+    }
+    if !is_locally_allowed(view, i, "verified_by_construction") {
+        sink.report(view.span(i, open), UNCHECKED_CTOR);
     }
 }
 
@@ -178,12 +187,10 @@ fn checked_fields(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, struct_idx: usiz
     let mut p = struct_idx;
     // Walk back past visibility (`pub`, `pub(...)`).
     if p > 0 {
-        if view.punct(p - 1, b')')
-            && let Some(open) = view.opening(p - 1)
-            && open > 0
-            && view.is_ident(open - 1, "pub")
-        {
-            p = open - 1;
+        if view.punct(p - 1, b')') {
+            if let Some(open) = view.opening(p - 1).filter(|&o| o > 0 && view.is_ident(o - 1, "pub")) {
+                p = open - 1;
+            }
         } else if view.is_ident(p - 1, "pub") {
             p -= 1;
         }
@@ -213,23 +220,8 @@ fn checked_fields(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, struct_idx: usiz
         return None;
     }
 
-    // Advance past `struct Name<...> [where ...]` to `{ ... }` or `( ... )`.
-    let mut cur = struct_idx + 2;
-    if view.punct(cur, b'<') {
-        let close_ang = matching_angle_close(view, cur)?;
-        cur = close_ang + 1;
-    }
-    let len = view.len();
-    while cur < len {
-        if view.punct(cur, b';') {
-            return None;
-        }
-        if view.punct(cur, b'{') || view.punct(cur, b'(') {
-            return Some((cur, view.closing(cur)?));
-        }
-        cur += 1;
-    }
-    None
+    let open = struct_body_open(view, struct_idx)?;
+    Some((open, view.closing(open)?))
 }
 
 /// Returns `Some(true)` if `open..close` is a valid `#[blaze::verified_by(ident_path)]`,
@@ -238,9 +230,9 @@ fn checked_fields(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, struct_idx: usiz
 fn parse_verified_by_attr_tokens(view: &View<'_, '_>, open: usize, close: usize) -> Option<bool> {
     let k = open + 1;
     if !(k + 3 < close
-        && view.is_ident(k, "blaze")
+        && view.path_ident(k) == Some("blaze")
         && view.colons(k + 1)
-        && view.is_ident(k + 3, "verified_by"))
+        && view.path_ident(k + 3) == Some("verified_by"))
     {
         return None;
     }
@@ -259,7 +251,7 @@ fn parse_verified_by_attr_tokens(view: &View<'_, '_>, open: usize, close: usize)
     let mut expect_ident = true;
     while cur < paren_close {
         if expect_ident {
-            if view.ident(cur).is_none() {
+            if !view.path_ident(cur).is_some_and(|name| name != "_") {
                 return Some(false);
             }
             cur += 1;
@@ -298,6 +290,19 @@ mod tests {
         for step in [Step::Rust, Step::Suggest, Step::Edition, Step::Strict] {
             assert!(step.levels().of(R) == Level::Error);
         }
+    }
+
+    #[test]
+    fn bounds_raw_names_and_destructuring() {
+        assert!(found(R, "#[blaze::verified_by(check_f)] pub(crate) struct S<F> where F: Fn() { pub f: F }", FILE)
+            == [("pub-field-in-verified-by", "pub")]);
+        assert!(found(R, "fn r#type() { let _ = m::r#VerifiedValue::<u8> { x: 0 }; }", FILE)
+            == [("unchecked-verified-ctor", "r#VerifiedValue::<u8> {")]);
+        none(R, &[
+            "#[blaze::verified_by(checks::r#type)] struct S { x: u8 }",
+            "fn f(v: VerifiedValue) { let VerifiedValue { x } = v; }",
+            "fn f(v: VerifiedValue) { match v { VerifiedValue { x } => x } }",
+        ]);
     }
 
     #[test]

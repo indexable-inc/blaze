@@ -70,7 +70,7 @@ const BINARY_BASE_F32: f32 = 2.0;
 
 /// The most elements `Any for Vec<T>` and characters `Any for String` draw: the most a contract
 /// test's argument needs to show a case, while each case stays small to run and to read.
-const ANY_LONGEST: usize = 16;
+const ANY_LONGEST: usize = crate::any_in::LONGEST;
 
 /// The whole numbers a float's first kind draws, as zigzag offsets: magnitudes up to 2^53 (2^24
 /// for `f32`), where every whole number is exact.
@@ -265,18 +265,28 @@ impl Tape {
     /// `sizes` characters of `char`, each its own span; calm is the least size of spaces.
     pub fn text(&self, sizes: RangeInclusive<usize>, label: &'static str) -> String {
         let mut out = String::new();
+        self.text_into(sizes, label, &mut out);
+        out
+    }
+
+    /// Both string allocators must take the same edge gate and record the same choices.
+    pub(crate) fn text_into(
+        &self,
+        sizes: RangeInclusive<usize>,
+        label: &'static str,
+        out: &mut impl Extend<char>,
+    ) {
         // With `edge-first`: a gate first (calm: the draw below), then a shape of `TEXT_SHAPES`
         // of a count of characters in `sizes`.
         #[cfg(feature = "edge-first")]
         {
-            if edge_text::text(self, &sizes, label, &mut out).is_some() {
-                return out;
+            if edge_text::text(self, &sizes, label, out).is_some() {
+                return;
             }
         }
         // The elements are pushed as they are drawn, so `vec` decides the length and the spans
         // and its own list holds only `()`, which allocates nothing.
-        let _drawn: Vec<()> = self.vec(sizes, label, |tape| out.push(tape.char(label)));
-        out
+        let _drawn: Vec<()> = self.vec(sizes, label, |tape| out.extend([tape.char(label)]));
     }
 
     /// `sizes` characters, each one of `alphabet`'s and its own span; calm is its first. An
@@ -526,7 +536,8 @@ impl Tape {
             !weights.is_empty(),
             "`{label}`: weighted with no weights: there is no alternative to pick"
         );
-        let total: u64 = weights.iter().map(|&weight| u64::from(weight)).sum();
+        // A slice may hold more than 2^32 weights. Even usize::MAX u32s fit in a u128 sum.
+        let total: u128 = weights.iter().map(|&weight| u128::from(weight)).sum();
         assert!(
             total > 0,
             "`{label}`: weighted with every one of {} weights 0: no alternative can be picked",
@@ -534,9 +545,9 @@ impl Tape {
         );
         // Each alternative owns a stretch of `0..total` as long as its weight, in order, so 0
         // falls in the first one with a weight and an empty stretch is never hit.
-        let mut left = self.below(total, label);
+        let mut left = self.below_wide(Some(total), label);
         for (at, &weight) in weights.iter().enumerate() {
-            let weight = u64::from(weight);
+            let weight = u128::from(weight);
             if left < weight {
                 return at;
             }

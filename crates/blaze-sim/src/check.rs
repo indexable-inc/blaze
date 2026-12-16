@@ -435,6 +435,16 @@ fn search_on_board_observing<O: Outcome, P: Page>(
         }
         given_run = plan.tapes_len();
     }
+    let seeds = match (&config.given.tape, config.given.seed) {
+        (Some(_), _) | (None, Some(_)) => 1,
+        (None, None) => config.given.seeds.unwrap_or(config.cases),
+    };
+    // One-based case numbers and the combined verdict must both fit the board's u32.
+    let total = given_run.checked_add(seeds).ok_or(BoardError::OverCap {
+        what: "given tapes plus seed cases",
+        value: u64::from(given_run) + u64::from(seeds),
+        cap: u64::from(u32::MAX),
+    })?;
     board.begin(check, given_run, Declared { most_choices: config.most_choices, ..declared })?;
     let tape = Tape::new(&[], Tail::Calm, config.most_choices);
     let mut record = Record::new();
@@ -457,7 +467,7 @@ fn search_on_board_observing<O: Outcome, P: Page>(
                     let verdict = Verdict::Failed(Failed {
                         seed: None,
                         case,
-                        cases: given_run,
+                        cases: total,
                         failure,
                         first_len: drawn_u32(&record),
                         least: record.clone(),
@@ -469,10 +479,6 @@ fn search_on_board_observing<O: Outcome, P: Page>(
         }
     }
     let given_tally = tally;
-    let seeds = match (&config.given.tape, config.given.seed) {
-        (Some(_), _) | (None, Some(_)) => 1,
-        (None, None) => config.given.seeds.unwrap_or(config.cases),
-    };
     if seeds == 0 && given_run > 0 {
         let verdict = if tally.choices == 0 {
             Verdict::DrewNothing { cases: given_run }
@@ -520,6 +526,28 @@ fn search_on_board_observing<O: Outcome, P: Page>(
     panic!(
         "blaze-sim: the search on the case board proposed more than its {most_runs} runs (its cases and no shrink runs)"
     )
+}
+
+#[test]
+fn board_refuses_unrepresentable_case_numbers_before_running() {
+    let spec = board::Spec {
+        target_check: 1,
+        given: &[&[1]],
+        seeds: Seeds::Declared,
+        budget: board::Budget::NONE,
+        record_cap: 1,
+        coverage_bytes: 0,
+    };
+    let shape = Shape::of(&spec).expect("small board");
+    let mut bytes = vec![0; shape.end()];
+    board::encode(&spec, &mut bytes).expect("sized board");
+    let front = bytes[..shape.tape_at()].to_vec();
+    let plan = Plan::open(&shape, &front).expect("valid plan");
+    let mut writer = Writer::new(board::Bytes(&mut bytes), shape);
+    let result = search_on_board(Config::cases(u32::MAX), 1, &plan, &mut writer, |_| -> () {
+        panic!("the first case must not run");
+    });
+    assert!(matches!(result, Err(BoardError::OverCap { .. })));
 }
 
 /// The choices a record holds.
@@ -773,7 +801,7 @@ fn check_on_board<O: Outcome>(
     file: File,
     at: &Location<'_>,
     body: impl FnMut(&Tape) -> O,
-) {
+) -> bool {
     let page_len = match file.metadata() {
         Ok(metadata) => metadata.len(),
         Err(error) => board_refused("its length did not read", &error),
@@ -799,6 +827,15 @@ fn check_on_board<O: Outcome>(
         Err(error) => board_refused("its plan", &error),
     };
     let (_turn, check) = OnBoard::take();
+    let declared = if check != shape.target_check {
+        given_is_declared(&config.given, config.cases)
+    } else {
+        let same_seeds = match shape.seeds {
+            Seeds::Declared => given_is_declared(&config.given, config.cases),
+            Seeds::Range { first, count } => first == config.first && count == config.cases,
+        };
+        plan.tapes_len() == 0 && same_seeds
+    };
     let mut writer = Writer::new(FilePage { file }, shape);
     let mode = config.observe;
     let mut observed = observe::Tally::new();
@@ -814,6 +851,7 @@ fn check_on_board<O: Outcome>(
     match &verdict {
         Verdict::Passed(passed) => {
             say_passed(&here, passed.cases, passed.choices);
+            declared
         }
         Verdict::Failed(_)
         | Verdict::NotAFunction { .. }
@@ -833,6 +871,19 @@ fn check_on_board<O: Outcome>(
 /// seed, a count or a tape as well is refused, naming both.
 #[track_caller]
 pub fn check<O: Outcome>(config: Config, body: impl FnMut(&Tape) -> O) {
+    check_declared(config, body);
+}
+
+/// Whether a selection still runs the whole declared range. A one-case replay can
+/// have exactly the same count and yet exercise a different input.
+#[blaze::pure]
+pub(crate) fn given_is_declared(given: &Given, cases: u32) -> bool {
+    given.tape.is_none() && given.seed.is_none() && given.seeds.unwrap_or(cases) == cases
+}
+
+/// Run the check and tell the differential judge whether it saw the declared cases.
+#[track_caller]
+pub(crate) fn check_declared<O: Outcome>(config: Config, body: impl FnMut(&Tape) -> O) -> bool {
     let given = given_by_the_person();
     if let Some(file) = board_by_the_runner() {
         if given != Given::NOTHING {
@@ -841,11 +892,12 @@ pub fn check<O: Outcome>(config: Config, body: impl FnMut(&Tape) -> O) {
                 board::SETTING
             );
         }
-        check_on_board(config, file, Location::caller(), body);
-        return;
+        return check_on_board(config, file, Location::caller(), body);
     }
     let given = if given == Given::NOTHING { config.given.clone() } else { given };
+    let declared = given_is_declared(&given, config.cases);
     check_given(config, given, body);
+    declared
 }
 
 /// `check` with `given` in place of what the environment says: runs the search with

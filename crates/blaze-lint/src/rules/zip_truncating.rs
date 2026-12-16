@@ -13,7 +13,7 @@
 
 use crate::rules::scope_track::is_locally_allowed;
 use crate::rules::{Kind, Module, Sink, View};
-use crate::sequences::{W_INTO_ITER, W_ITER, W_ITER_MUT, W_MIN};
+use crate::sequences::W_MIN;
 use crate::{Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
@@ -21,7 +21,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::ZipTruncating,
     name: "zip-truncating",
     lint: "zip_truncating",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "zip-truncating",
@@ -79,30 +79,22 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
     };
     let dot = i - 1;
 
-    // 1. Exclude `Option::zip` chains (`opt_a.zip(opt_b).is_none_or(...)`).
     if view.punct(close_paren + 1, b'.')
-        && let Some(after) = view.ident(close_paren + 2)
-        && OPTION_METHODS_AFTER.contains(&after)
+        && view.path_ident(close_paren + 2).is_some_and(|after| OPTION_METHODS_AFTER.contains(&after))
     {
         return;
     }
-
-    // 2. Determine whether receiver or argument is a slice/collection iterator.
-    let recv_iter = receiver_is_iter(view, dot);
-    let arg_iter = arg_is_iter(view, i + 2, close_paren);
-    if !recv_iter && !arg_iter {
+    let start = i + 2;
+    let end = if view.punct(close_paren - 1, b',') { close_paren - 1 } else { close_paren };
+    if start >= end {
         return;
     }
-    // If only `arg_iter` matched, guard against `Option::zip` on the receiver side.
-    if !recv_iter && receiver_looks_like_option_or_infinite(view, dot) {
-        return;
-    }
-
-    // 3. Exclude intentional truncation: `.take(...)`, `.min(...)`, `repeat(...)`, `0..`.
-    if receiver_truncates(view, dot) || arg_is_infinite_or_truncating(view, i + 2, close_paren) {
-        return;
-    }
-    if statement_has_min_truncation(view, i) {
+    let receiver = operand(view, 0, dot);
+    let arg = operand(view, start, end);
+    if matches!(receiver, Operand::Intentional | Operand::Option)
+        || matches!(arg, Operand::Intentional)
+        || !(matches!(receiver, Operand::Iter) || matches!(arg, Operand::Iter))
+    {
         return;
     }
 
@@ -112,151 +104,118 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
     sink.report(view.span(dot, close_paren), ZIP_TRUNCATING);
 }
 
-/// True when the expression ending at `dot - 1` is an iterator producer (`.iter()`, `.iter_mut()`,
-/// `.into_iter()`, `.bytes()`, `.chars()`, ...) or a slice expression (`xs[..]` / `&xs[..]`).
-fn receiver_is_iter(view: &View<'_, '_>, dot: usize) -> bool {
-    if dot == 0 {
-        return false;
-    }
-    let prev = dot - 1;
-    if view.punct(prev, b')')
-        && let Some(open) = view.opening(prev)
-        && open >= 2
-        && view.tok(open - 1).is_some_and(|t| t.after_dot())
-        && let Some(method) = view.ident(open - 1)
-    {
-        return ITER_PRODUCERS.contains(&method);
-    }
-    false
+#[derive(Clone, Copy)]
+enum Operand {
+    Iter,
+    Option,
+    Intentional,
+    Unknown,
 }
 
-/// True when the expression ending at `dot - 1` is an `Option`-returning call or `repeat(...)`
-/// / open-ended range `(0..)`.
-fn receiver_looks_like_option_or_infinite(view: &View<'_, '_>, dot: usize) -> bool {
-    if dot == 0 {
-        return true;
-    }
-    let prev = dot - 1;
-    if view.punct(prev, b')')
-        && let Some(open) = view.opening(prev)
-    {
-        if open >= 1
-            && let Some(callee) = view.ident(open - 1)
+/// Follow only the outer chain. Each call jumps over its arguments via
+/// match_pos, including closures and nested zips. A zip itself ends the
+/// walk so successive zips never rescan the same chain.
+fn operand(view: &View<'_, '_>, mut start: usize, mut end: usize) -> Operand {
+    while start < end {
+        let last = end - 1;
+        if last > start && view.pair(last - 1, b'.', b'.') {
+            return Operand::Intentional;
+        }
+        if view.punct(last, b']') {
+            // Inspect just this slice's range, skipping nested calls and groups.
+            let Some(open) = view.opening(last).filter(|&k| k >= start) else { break };
+            let mut k = open + 1;
+            let mut range = false;
+            while k < last {
+                range |= view.pair(k, b'.', b'.');
+                if range && view.is_ident(k, "min") && view.punct(k + 1, b'(') {
+                    return Operand::Intentional;
+                }
+                k = view.closing(k).unwrap_or(k) + 1;
+            }
+            if range && statement_has_min_truncation(view, open) {
+                return Operand::Intentional;
+            }
+            return if range { Operand::Iter } else { Operand::Unknown };
+        }
+        if !view.punct(last, b')') {
+            break;
+        }
+        let Some(open) = view.opening(last).filter(|&k| k >= start) else { break };
+        if open == start || matches!(view.ident(open - 1), Some("in" | "return" | "break" | "match"))
+            || (view.path_ident(open - 1).is_none() && !view.punct(open - 1, b')'))
         {
-            if OPTION_PRODUCERS.contains(&callee)
-                || matches!(callee, "Some" | "repeat" | "repeat_with" | "repeat_n")
-            {
-                return true;
+            start = open + 1;
+            end = last;
+            continue;
+        }
+        let Some(callee) = view.path_ident(open - 1) else { break };
+        let method = view.tok(open - 1).is_some_and(|tok| tok.after_dot());
+        if callee == "min" {
+            return Operand::Intentional;
+        }
+        if !method {
+            return match callee {
+                "repeat" | "repeat_with" => Operand::Intentional,
+                "repeat_n" => Operand::Iter,
+                "Some" => Operand::Option,
+                _ => Operand::Unknown,
+            };
+        }
+        if ITER_PRODUCERS.contains(&callee) {
+            if open >= start + 3 && view.punct(open - 3, b']') && statement_has_min_truncation(view, open - 2) {
+                return Operand::Intentional;
             }
+            return Operand::Iter;
         }
-        // `(0..).zip(b.iter())`
-        if open + 2 <= prev && view.pair(prev - 2, b'.', b'.') {
-            return true;
+        if OPTION_PRODUCERS.contains(&callee) {
+            return Operand::Option;
+        }
+        if matches!(callee, "take" | "cycle") {
+            return Operand::Intentional;
+        }
+        if matches!(callee, "map" | "filter" | "filter_map" | "flat_map" | "flatten" | "inspect"
+            | "enumerate" | "rev" | "copied" | "cloned" | "skip" | "step_by" | "fuse" | "peekable")
+            && open >= start + 2
+        {
+            end = open - 2;
+        } else {
+            break;
         }
     }
-    false
+    Operand::Unknown
 }
 
-/// True when the receiver chain ends in `.take(...)` or slices with `.min(`.
-fn receiver_truncates(view: &View<'_, '_>, dot: usize) -> bool {
-    if dot == 0 {
-        return false;
-    }
-    let prev = dot - 1;
-    if view.punct(prev, b')')
-        && let Some(open) = view.opening(prev)
-        && open >= 2
-        && view.tok(open - 1).is_some_and(|t| t.after_dot())
-        && view.is_ident(open - 1, "take")
-    {
-        return true;
-    }
-    false
-}
-
-/// True when the `.zip(arg)` argument ends with `.iter()`, `.iter_mut()`, `.into_iter()`,
-/// `.bytes()`, or `.chars()`.
-fn arg_is_iter(view: &View<'_, '_>, start: usize, close_paren: usize) -> bool {
-    if close_paren <= start {
-        return false;
-    }
-    let last = close_paren - 1;
-    if view.punct(last, b')')
-        && let Some(open) = view.opening(last)
-        && open >= start + 2
-        && let Some(tok) = view.tok(open - 1)
-        && tok.after_dot()
-    {
-        if matches!(tok.word(), W_ITER | W_ITER_MUT | W_INTO_ITER) {
-            return true;
-        }
-        if let Some(m) = view.ident(open - 1) {
-            return ITER_PRODUCERS.contains(&m);
-        }
-    }
-    false
-}
-
-/// True when the `.zip(arg)` argument is an open-ended range (`0..`, `1..`), `repeat(..)` /
-/// `repeat_with(..)`, `.take(..)`, or contains `.min(`.
-fn arg_is_infinite_or_truncating(view: &View<'_, '_>, start: usize, close_paren: usize) -> bool {
-    if close_paren <= start {
-        return true;
-    }
-    // Open-ended range at top level: `0..`, `(0..)`, `idx..`
-    let mut last = close_paren - 1;
-    let mut first = start;
-    while first < last && view.punct(first, b'(') && view.closing(first) == Some(last) {
-        first += 1;
-        last -= 1;
-    }
-    if last >= first + 1 && view.pair(last - 1, b'.', b'.') {
-        return true;
-    }
-    let mut k = first;
-    // Bounded: walks tokens inside `.zip(...)`.
-    while k <= last {
-        if let Some(tok) = view.tok(k) {
-            if tok.word() == W_MIN && view.punct(k + 1, b'(') {
-                return true;
-            }
-            if let Some(w) = view.ident(k) {
-                if matches!(w, "repeat" | "repeat_with" | "repeat_n") && view.punct(k + 1, b'(') {
-                    return true;
-                }
-                if w == "take" && tok.after_dot() && view.punct(k + 1, b'(') {
-                    return true;
-                }
-            }
-        }
-        k += 1;
-    }
-    false
-}
-
-/// True when the enclosing expression or the statement immediately preceding `.zip(` explicitly
+/// True when the enclosing expression or the statement immediately preceding a slice explicitly
 /// computes a minimum length via `.min(` or `min(a.len(), b.len())`.
-fn statement_has_min_truncation(view: &View<'_, '_>, zip_at: usize) -> bool {
+fn statement_has_min_truncation(view: &View<'_, '_>, slice_at: usize) -> bool {
     // Walk back at most 48 tokens (stopping at `{` or second `;`) looking for `.min(` / `min(`.
-    let floor = zip_at.saturating_sub(48);
+    let floor = slice_at.saturating_sub(48);
     let mut semis = 0u8;
-    let mut k = zip_at;
+    let mut k = slice_at;
     // Bounded: at most 48 steps backward.
     while k > floor {
         k -= 1;
-        let Some(tok) = view.tok(k) else { break };
-        match tok.k {
-            crate::engine::K::P(b'{') => break,
-            crate::engine::K::P(b';') => {
-                semis += 1;
-                if semis >= 2 {
-                    break;
-                }
+        // Skip call arguments, including closures on the other zip operand.
+        // The callee remains visible for a length computed with min(...).
+        if view.punct(k, b')') {
+            let Some(open) = view.opening(k) else { break };
+            if open > 0 && view.path_ident(open - 1).is_some() {
+                k = open;
             }
-            crate::engine::K::Ident if tok.word() == W_MIN && view.punct(k + 1, b'(') => {
-                return true;
+            continue;
+        }
+        if view.punct(k, b'{') {
+            break;
+        }
+        if view.punct(k, b';') {
+            semis += 1;
+            if semis >= 2 {
+                break;
             }
-            _ => {}
+        }
+        if view.tok(k).is_some_and(|tok| tok.word() == W_MIN) && view.punct(k + 1, b'(') {
+            return true;
         }
     }
     false
@@ -321,6 +280,28 @@ mod tests {
         assert!(msg.as_str().contains("zip_exact"), "msg: {}", msg.as_str());
         assert!(msg.as_str().contains("try_zip_exact"), "msg: {}", msg.as_str());
         assert!(msg.as_str().contains("zip_exact_mut_left"), "msg: {}", msg.as_str());
+    }
+
+    #[test]
+    fn nested_calls_do_not_exempt_the_outer_zip() {
+        assert!(found(R, "fn f() { a.iter().zip(b.iter().map(|x| x.min(4))); }", FILE)
+            == [("zip-truncating", ".zip(b.iter().map(|x| x.min(4)))")]);
+        assert!(found(R, "fn f() { a.iter().map(|x| x.min(4)).zip(b.iter()); }", FILE)
+            == [("zip-truncating", ".zip(b.iter())")]);
+        assert!(found(R, "fn f() { a.iter().map(|x| x.min(4)).zip(&b[..n]); }", FILE)
+            == [("zip-truncating", ".zip(&b[..n])")]);
+        assert!(found(R, "fn f() { a.iter().copied().zip(b); }", FILE)
+            == [("zip-truncating", ".zip(b)")]);
+        assert!(found(R, "fn f() { xs.zip(b.iter(),); }", FILE)
+            == [("zip-truncating", ".zip(b.iter(),)")]);
+        assert!(found(R, "fn f() { a.iter().zip(core::iter::repeat_n(0, n)); }", FILE)
+            == [("zip-truncating", ".zip(core::iter::repeat_n(0, n))")]);
+        none(R, &[
+            "fn f() { a.iter().zip((0..),); }",
+            "fn f() { for x in (0..).zip(b.iter()) {} }",
+            "fn f() { a.iter().zip(&b[..a.len().min(b.len())]); }",
+            "fn f() { a.iter().take(n).copied().zip(b.iter()); }",
+        ]);
     }
 
     #[test]

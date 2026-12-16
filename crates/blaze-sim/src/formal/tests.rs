@@ -1365,14 +1365,13 @@ fn the_oracle_catches_quorum_planted_split_brain_and_byzantine_violations() {
             .ok()
             .expect("n=4,r=2,w=2 must build");
         let split = LinearGuard::new(split, move |v| v.drop_with(alloc));
-        match split.verify_intersection() {
-            Err(QuorumViolation::DisjointWriteWrite { w1, w2, .. }) => {
-                assert!(w1.intersect(w2).is_empty(), "witness writes must be disjoint");
-                assert_eq!(w1.len(), 2);
-                assert_eq!(w2.len(), 2);
-            }
-            _ => panic!("n=4, r=2, w=2 must fail with DisjointWriteWrite"),
-        }
+        let Err(QuorumViolation::DisjointWriteWrite { w1, w2, .. }) = split.verify_intersection()
+        else {
+            panic!("n=4, r=2, w=2 must fail with DisjointWriteWrite");
+        };
+        assert!(w1.intersect(w2).is_empty(), "witness writes must be disjoint");
+        assert_eq!(w1.len(), 2);
+        assert_eq!(w2.len(), 2);
         drop(split);
 
         // Planted stale-read bug: n = 5, r = 2, w = 3 -> writes intersect (3+3>5), reads miss!
@@ -1380,12 +1379,11 @@ fn the_oracle_catches_quorum_planted_split_brain_and_byzantine_violations() {
             .ok()
             .expect("n=5,r=2,w=3 must build");
         let stale = LinearGuard::new(stale, move |v| v.drop_with(alloc));
-        match stale.verify_intersection() {
-            Err(QuorumViolation::DisjointWriteRead { w, r, .. }) => {
-                assert!(w.intersect(r).is_empty(), "witness write and read must be disjoint");
-            }
-            _ => panic!("n=5, r=2, w=3 must fail with DisjointWriteRead"),
-        }
+        let Err(QuorumViolation::DisjointWriteRead { w, r, .. }) = stale.verify_intersection()
+        else {
+            panic!("n=5, r=2, w=3 must fail with DisjointWriteRead");
+        };
+        assert!(w.intersect(r).is_empty(), "witness write and read must be disjoint");
         drop(stale);
 
         // Planted Byzantine bug: n = 3, f = 1 (q = 2) passes crash intersection, fails f=1 Byzantine!
@@ -1394,17 +1392,16 @@ fn the_oracle_catches_quorum_planted_split_brain_and_byzantine_violations() {
             .expect("byzantine(3, 1) must build");
         let weak_byz = LinearGuard::new(weak_byz, move |v| v.drop_with(alloc));
         assert!(weak_byz.verify_intersection().is_ok());
-        match weak_byz.verify_byzantine(1) {
-            Err(ByzantineQuorumViolation::InsufficientWriteWriteOverlap {
-                overlap,
-                required,
-                ..
-            }) => {
-                assert_eq!(overlap, 1);
-                assert_eq!(required, 2);
-            }
-            _ => panic!("n=3, f=1 must fail Byzantine intersection with overlap=1 < required=2"),
-        }
+        let Err(ByzantineQuorumViolation::InsufficientWriteWriteOverlap {
+            overlap,
+            required,
+            ..
+        }) = weak_byz.verify_byzantine(1)
+        else {
+            panic!("n=3, f=1 must fail Byzantine intersection with overlap=1 < required=2");
+        };
+        assert_eq!(overlap, 1);
+        assert_eq!(required, 2);
         drop(weak_byz);
     }
     counting.assert_empty();

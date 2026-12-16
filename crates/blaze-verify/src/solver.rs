@@ -442,8 +442,10 @@ pub fn verify_spec_def_termination<'id>(
     budget: ProveBudget,
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<SpecVerdict<'id>, VerifyError> {
-    let vcs = crate::vc::generate_spec_termination_vcs(ir, def, env, alloc)?;
     let limits = ir.limits().with_budget(budget);
+    let vcs = crate::vc::generate_spec_termination_vcs_budgeted(
+        ir, def, env, limits.max_steps, alloc,
+    )?;
     let budget = ProveBudget::from_limits(limits, budget.seed);
     let verdict = discharge_vcs(ir, vcs, None, alloc, |ir, pred| {
         let mut steps = StepBudget::new(limits.max_steps);

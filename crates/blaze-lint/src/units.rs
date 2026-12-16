@@ -142,7 +142,7 @@ impl Iterator for ChildHoles<'_> {
         };
         // An entry's `end` is past itself; one that is not would loop, so it is refused.
         let after = child.end.at();
-        if after <= at {
+        if after <= at || after > self.stop || finish < start {
             self.bad = Some(LintError::BadHole { index: at, hole: Span::new(start, finish) });
             return None;
         }
@@ -206,7 +206,14 @@ impl<'a> Units<'a> {
                 };
                 let from = count(units.holes.len())?;
                 let mut children = ChildHoles::of(items, unit);
+                let width = end.checked_sub(base)
+                    .ok_or(LintError::BadHole { index: unit, hole: Span::new(base, end) })?;
+                let mut previous_end = 0;
                 for (entry, hole) in children.by_ref() {
+                    if hole.start < previous_end || hole.end > width {
+                        return Err(LintError::BadHole { index: entry, hole });
+                    }
+                    previous_end = hole.end;
                     units.holes.columns_mut().push(hole);
                     units.children.columns_mut().push(count(entry + 1)?);
                 }
@@ -220,7 +227,8 @@ impl<'a> Units<'a> {
         }
     }
 
-    /// Plan file root and item units from the ZIR forest. Each direct child contributes one hole.
+    /// Plan file root and item units from a published ZIR forest. ZIR admission
+    /// establishes the private topology. Each direct child contributes one hole.
     pub fn plan_zir(view: ZirView<'_>, alloc: Alloc<'a>) -> Result<Self, LintError> {
         let tree = view.item_bp_tree();
         let len = tree.len() as usize;
@@ -270,7 +278,10 @@ impl<'a> Units<'a> {
     /// `alloc`: its bytes between its children, each child one [`HOLE_MARK`]. A hole out of
     /// order, past the unit or inside a character is refused by name (rule 3).
     pub fn own<'b>(&self, at: usize, text: &str, alloc: Alloc<'b>) -> Result<OwnUnit<'b>, LintError> {
-        own_text(self.list[at], self.holes_of(at), text, alloc)
+        let bad = LintError::BadZirUnit { unit: at };
+        let plan = *self.list.get(at).ok_or(bad)?;
+        let holes = self.holes.get(plan.children.range()).ok_or(bad)?;
+        own_text(plan, holes, text, alloc)
     }
 
     /// Unit `at`'s parent unit: `None` for the file's (unit 0). From the outline's entries the
@@ -310,11 +321,24 @@ pub fn holes_in<'h>(plan: UnitPlan, holes: &'h [Span]) -> &'h [Span] {
 /// ([`holes_in`]), in `alloc`: [`Units::own`] from the columns alone.
 pub fn own_text<'b>(plan: UnitPlan, holes: &[Span], text: &str, alloc: Alloc<'b>) -> Result<OwnUnit<'b>, LintError> {
     let whole = text.get(plan.base as usize..plan.end as usize).ok_or(LintError::BadHole { index: 0, hole: Span::new(plan.base, plan.end) })?;
-    let cut: usize = holes.iter().map(|hole| hole.end.saturating_sub(hole.start) as usize).sum();
+    // Validate before reserving. Disjoint holes cut at most whole.len() bytes.
+    let mut cut = 0usize;
+    let mut previous = 0;
+    for (index, &hole) in holes.iter().enumerate() {
+        if hole.start < previous || whole.get(hole.start as usize..hole.end as usize).is_none() {
+            return Err(LintError::BadHole { index, hole });
+        }
+        cut += (hole.end - hole.start) as usize;
+        previous = hole.end;
+    }
+    let size = holes.len().checked_mul(HOLE_MARK.len())
+        .and_then(|marks| (whole.len() - cut).checked_add(marks))
+        .ok_or(LintError::TooMany)?;
+    count(size)?;
     with alloc = alloc {
         let mut result = LintOutput::keep(UnitText { text: String::new(), holes: Vec::new() }, alloc);
         let UnitText { text: own, holes: marks } = result.columns_mut();
-        own.reserve(whole.len().saturating_sub(cut) + holes.len() * HOLE_MARK.len());
+        own.reserve(size);
         marks.reserve(holes.len());
         let mut from = 0usize;
         for (index, hole) in holes.iter().enumerate() {
@@ -351,6 +375,8 @@ impl<'a> Units<'a> {
 
     /// Lint each unit from the prelexed source and items of the ZIR used to plan it. The same
     /// token DFA and rule walk run as in [`Self::lint_all`], with item-relative findings.
+    /// Use a published view with the topology and packed token words validated by ZIR.
+    /// Here we check the column lengths and source ranges used with this independent plan.
     pub fn lint_all_zir<'f>(
         &self,
         rules: &RuleSet,
@@ -364,7 +390,11 @@ impl<'a> Units<'a> {
         let bad = LintError::BadZirUnit { unit: 0 };
         let bytes = view.strings.get(..view.source_len as usize).ok_or(bad)?;
         let text = core::str::from_utf8(bytes).map_err(|_| bad)?;
-        if self.list.len() != view.item_tokens.len() + 1 {
+        let items = view.item_tokens.len();
+        if self.list.len() != items + 1 || view.item_parent.len() != items
+            || view.item_file_starts.len() != items || view.item_kind.len() != items
+            || view.item_sig_tokens.len() != items || view.raw_tokens.len() != view.token_ranges.len()
+        {
             return Err(bad);
         }
         self.lint_all_from(rules, text, file, alloc, out, scratch, each, Some(view))
@@ -381,6 +411,10 @@ impl<'a> Units<'a> {
         mut each: impl FnMut(UnitLinted),
         view: Option<ZirView<'_>>,
     ) -> Result<(), LintError> {
+        let root = self.list.first().ok_or(LintError::BadZirUnit { unit: 0 })?;
+        if root.base != 0 || root.end as usize != text.len() {
+            return Err(LintError::BadZirUnit { unit: 0 });
+        }
         with alloc = alloc {
             scratch.clear();
             scratch.resize(self.list.len(), file);
@@ -392,20 +426,25 @@ impl<'a> Units<'a> {
         };
         let mut pass_scratch = Scratch::new_in(alloc);
         for at in 0..self.list.len() {
-            let mut scope = scratch[at];
             let plan = self.list[at];
+            let bad = LintError::BadZirUnit { unit: at };
+            let mut unit = Unit {
+                text: text.get(plan.base as usize..plan.end as usize).ok_or(bad)?,
+                holes: self.holes.get(plan.children.range()).ok_or(bad)?,
+                scope: scratch[at],
+            };
+            let children = self.children.get(plan.children.range()).ok_or(bad)?;
             let done = if let Some(view) = view {
                 if zir_unit_span(view, at)? != Span::new(plan.base, plan.end) {
                     return Err(LintError::BadZirUnit { unit: at });
                 }
                 if rules.reads_module_bindings()
-                    && scope.test == TestBits::NONE
+                    && unit.scope.test == TestBits::NONE
                     && (at == 0 || view.item_kind.get(at - 1) == Some(&(ItemKind::Mod as u8)))
                 {
                     let bound = crate::module_bindings_zir(view, at);
-                    scope = scope.with_module_bindings(bound, at != 0);
+                    unit.scope = unit.scope.with_module_bindings(bound, at != 0);
                 }
-                let unit = self.unit(at, text, scope);
                 let tokens = ZirTokens::new(view, at, plan.base)?;
                 let mut done = with alloc = alloc {
                     run_with_zir(rules, &unit, &mut pass_scratch, out, tokens)?
@@ -413,16 +452,63 @@ impl<'a> Units<'a> {
                 crate::finish_scratch(rules, &unit, &variants, plan.base, out, &mut done)?;
                 done
             } else {
-                if rules.reads_module_bindings() && scope.test == TestBits::NONE && !self.holes_of(at).is_empty() {
-                    scope = crate::ModuleBindings::text_scope(self.unit(at, text, scope), at == 0)?;
+                if rules.reads_module_bindings() && unit.scope.test == TestBits::NONE && !unit.holes.is_empty() {
+                    unit.scope = crate::ModuleBindings::text_scope(unit, at == 0)?;
                 }
-                lint_in_scratch(rules, &self.unit(at, text, scope), &variants, plan.base, &mut pass_scratch, out)?
+                lint_in_scratch(rules, &unit, &variants, plan.base, &mut pass_scratch, out)?
             };
-            for (child, given) in self.children_of(at).iter().zip(pass_scratch.children().iter()) {
-                scratch[*child as usize] = *given;
+            if children.len() != pass_scratch.children().len() {
+                return Err(bad);
             }
-            each(UnitLinted { unit: at, scope, findings: done.findings, test_at_end: done.test_at_end });
+            for (&child, &given) in children.iter().zip(pass_scratch.children()) {
+                *scratch.as_mut_slice().get_mut(child as usize).ok_or(bad)? = given;
+            }
+            each(UnitLinted { unit: at, scope: unit.scope, findings: done.findings, test_at_end: done.test_at_end });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_plan_rejects_split_utf8_and_unplanned_suffix() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let units = Units::plan(&[], 1, alloc).expect("plan single byte");
+        let file = Scope::file(TestBits::NONE, false, false);
+        let mut out = Findings::new_in(alloc);
+        let mut scratch = Vec::new();
+        for text in ["π", "ab", ""] {
+            let linted = units.lint_all(&RuleSet::ALL, text, file, alloc, &mut out, &mut scratch, |_| {});
+            assert_eq!(linted, Err(LintError::BadZirUnit { unit: 0 }));
+        }
+        with alloc = alloc { scratch.free(); }
+        assert!(matches!(units.own(1, "x", alloc), Err(LintError::BadZirUnit { unit: 1 })));
+    }
+
+    #[test]
+    fn reject_missing_zir_item_column_before_module_scan() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let zir = crate::tests::parsed_zir("mod μ {}", alloc);
+        let mut view = zir.view();
+        let units = Units::plan_zir(view, alloc).expect("plan module");
+        view.item_kind = &[];
+        let mut out = Findings::new_in(alloc);
+        let mut scratch = Vec::new();
+        let file = Scope::file(TestBits::NONE, false, false);
+        let linted = units.lint_all_zir(&RuleSet::ALL, view, file, alloc, &mut out, &mut scratch, |_| {});
+        with alloc = alloc { scratch.free(); }
+        assert_eq!(linted, Err(LintError::BadZirUnit { unit: 0 }));
+    }
+
+    #[test]
+    fn reject_reversed_hole_before_copying_text() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let plan = UnitPlan { base: 0, end: 3, children: Run { from: 0, to: 1 } };
+        let hole = Span::new(2, 1);
+        assert!(matches!(own_text(plan, &[hole], "abc", alloc),
+            Err(LintError::BadHole { index: 0, hole: rejected }) if rejected == hole));
     }
 }

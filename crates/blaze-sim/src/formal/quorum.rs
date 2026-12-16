@@ -402,16 +402,35 @@ impl QuorumSystem {
         if w == 0 || w > n {
             return Err(QuorumError::InvalidThreshold { n, threshold: w });
         }
+        // Check both sides before allocating either. Even usize::MAX cannot
+        // bound C(128, 64) tightly enough to prevent exhausting the heap.
+        let exceeded = QuorumError::QuorumLimitExceeded { limit: max_quorums };
+        for k in [r, w] {
+            let mut count = 1u128;
+            for i in 1..=k.min(n - k) {
+                // Counts increase up to n/2. Even after division by i <= 64,
+                // an overflowing numerator would exceed any usize cap.
+                count = count.checked_mul(u128::from(n - i + 1)).ok_or(exceeded)?
+                    / u128::from(i);
+            }
+            if usize::try_from(count).map_err(|_| exceeded)? > max_quorums {
+                return Err(exceeded);
+            }
+            // CompactVec indexes with u32.
+            if count > u128::from(u32::MAX) {
+                return Err(QuorumError::AllocFailure);
+            }
+        }
         let mut read_quorums = LinearGuard::new(
             CompactVec::new(),
             move |v: CompactVec<NodeSet>| v.drop_with(alloc),
         );
-        generate_k_subsets(n, r, max_quorums, &mut read_quorums)?;
+        generate_k_subsets(n, r, &mut read_quorums)?;
         let mut write_quorums = LinearGuard::new(
             CompactVec::new(),
             move |v: CompactVec<NodeSet>| v.drop_with(alloc),
         );
-        generate_k_subsets(n, w, max_quorums, &mut write_quorums)?;
+        generate_k_subsets(n, w, &mut write_quorums)?;
         Ok(QuorumSystem {
             nodes,
             read_quorums: LinearGuard::dismiss(read_quorums),
@@ -443,7 +462,7 @@ impl QuorumSystem {
     ) -> Result<QuorumSystem, QuorumError> using alloc: Alloc<'_> {
         let total = match rows.checked_mul(cols) {
             Some(t) if rows > 0 && cols > 0 && t <= MAX_NODES => t,
-            _ => return Err(QuorumError::InvalidGrid { rows, cols }),
+            Some(_) | None => return Err(QuorumError::InvalidGrid { rows, cols }),
         };
         let nodes = NodeSet::all_first(total)?;
         let mut read_quorums = LinearGuard::new(
@@ -742,17 +761,12 @@ fn grid_col_mask(rows: u8, cols: u8, col: u8) -> NodeSet {
     NodeSet(bits)
 }
 
-/// Generates all `k`-element subsets of `0..n` iteratively (zero recursion), refusing cleanly if
-/// the subset count would exceed `max_quorums`.
+/// Generates the preflighted `k`-element subsets of `0..n` iteratively.
 fn generate_k_subsets(
     n: u8,
     k: u8,
-    max_quorums: usize,
     out: &mut CompactVec<NodeSet>,
 ) -> Result<(), QuorumError> using alloc: Alloc<'_> {
-    if max_quorums == 0 {
-        return Err(QuorumError::QuorumLimitExceeded { limit: 0 });
-    }
     let k_usize = usize::from(k);
     let mut combo = [0u8; 128];
     let mut i = 0u8;
@@ -762,9 +776,6 @@ fn generate_k_subsets(
     }
 
     loop {
-        if out.len() >= max_quorums {
-            return Err(QuorumError::QuorumLimitExceeded { limit: max_quorums });
-        }
         let mut bits = 0u128;
         let mut j = 0usize;
         while j < k_usize {
@@ -1094,7 +1105,9 @@ pub struct PartialSyncLivenessWitness {
 }
 
 impl PartialSyncLivenessWitness {
-    /// Constructs a liveness witness from verified proofs and a non-zero `GstBound`.
+    /// The witness covers the entire partition, so use its latest stabilization
+    /// tick and largest post-stabilization delay. A zero maximum delay means
+    /// no claim declared partial synchrony.
     #[blaze::pure]
     #[blaze::nopanic]
     #[blaze::noalloc]
@@ -1105,7 +1118,10 @@ impl PartialSyncLivenessWitness {
         flp: FlpPartitionProof,
         gst: GstBound,
     ) -> Option<PartialSyncLivenessWitness> {
-        if gst.max_message_delay_ticks == 0 {
+        if flp.max_delta_ticks == 0
+            || gst.gst_ticks != flp.max_gst_ticks
+            || gst.max_message_delay_ticks != flp.max_delta_ticks
+        {
             return None;
         }
         Some(PartialSyncLivenessWitness { quorum, flp, gst })
@@ -1149,5 +1165,46 @@ impl PartialSyncLivenessWitness {
     #[inline]
     pub const fn stabilized_at(self, now_ticks: u64) -> bool {
         now_ticks >= self.gst.gst_ticks
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn threshold_preflights_both_tables_and_witness_uses_verified_bounds() {
+    use blaze_own::{Erased, testing::{FailAt, TestHeap}};
+
+    let heap = FailAt::at(TestHeap, 0);
+    let erased = Erased::new(&heap);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        // A large but representable read side must not be materialized before
+        // discovering that the write side cannot fit.
+        match QuorumSystem::read_write_threshold(128, 5, 64, usize::MAX) {
+            Err(err) => assert!(err == QuorumError::QuorumLimitExceeded { limit: usize::MAX }),
+            Ok(system) => {
+                system.drop_with(alloc);
+                panic!("oversized write quorum table accepted");
+            }
+        }
+        assert_eq!(heap.seen(), 0);
+        heap.fail_at(usize::MAX);
+        let system = QuorumSystem::read_write_threshold(128, 128, 128, 1)
+            .unwrap_or_else(|_| panic!("one full quorum fits"));
+        let system = LinearGuard::new(system, move |v| v.drop_with(alloc));
+        let quorum = system.verify_intersection().unwrap_or_else(|_| panic!("full overlap"));
+        let gst = GstBound { gst_ticks: 100, max_message_delay_ticks: 10 };
+        let claim = LivenessClaim {
+            id: 1,
+            assumptions: AssumptionMask::GST_PARTIAL_SYNCHRONY,
+            gst: Some(gst),
+        };
+        let proof = verify_flp_partition(&[], &[claim]).unwrap_or_else(|_| panic!("valid GST"));
+        let empty = verify_flp_partition(&[], &[]).unwrap_or_else(|_| panic!("empty partition"));
+        assert!(PartialSyncLivenessWitness::new(quorum, empty, gst).is_none());
+        assert!(PartialSyncLivenessWitness::new(quorum, proof, gst).is_some());
+        let early = GstBound { gst_ticks: 0, ..gst };
+        let short = GstBound { max_message_delay_ticks: 1, ..gst };
+        assert!(PartialSyncLivenessWitness::new(quorum, proof, early).is_none());
+        assert!(PartialSyncLivenessWitness::new(quorum, proof, short).is_none());
     }
 }

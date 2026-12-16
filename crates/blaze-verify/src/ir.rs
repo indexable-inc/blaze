@@ -144,6 +144,18 @@ pub struct VarInfo {
     pub(crate) source_var: VarId,
 }
 
+impl VarInfo {
+    /// Source of a widened loop variable. Its word width and signedness
+    /// survive havoc, while entry refinements must be proved again.
+    pub fn havoc_source(&self, id: VarId) -> Option<VarId> {
+        if self.synthetic && self.sort == IntSort::Int && self.source_var != id {
+            Some(self.source_var)
+        } else {
+            None
+        }
+    }
+}
+
 /// Arity of an uninterpreted function symbol.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[repr(transparent)]
@@ -810,6 +822,7 @@ impl<'id> VerifyIr<'id> {
     pub(crate) fn add_synthetic_var(
         &mut self,
         base: VarId,
+        sort: IntSort,
         suffix: &str,
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<VarId, VerifyError> {
@@ -842,7 +855,7 @@ impl<'id> VerifyIr<'id> {
             self.vars.try_push(VarInfo {
                 name_offset: offset,
                 name_len,
-                sort: info.sort,
+                sort,
                 synthetic: true,
                 source_var: base,
             }).map_err(|_| VerifyError::AllocFailure)?;

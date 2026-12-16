@@ -34,7 +34,8 @@ use crate::vc::{
 pub enum SmtLogic {
     /// Quantifier-free linear (or non-linear when `*` appears) integer arithmetic.
     QfLia,
-    /// Quantifier-free 64-bit bit-vectors (`(_ BitVec 64)`).
+    /// Quantifier-free 64-bit bit-vectors. Arithmetic wraps at 64 bits, while
+    /// comparisons extend operands to preserve signedness.
     QfBv64,
 }
 
@@ -227,7 +228,7 @@ fn emit_pruned_core<W: Write>(
     let mut has_nonlinear_mul = false;
     let kept = pruned.kept_assumptions.as_slice();
     for pred in kept.iter().copied().chain(core::iter::once(pruned.goal)) {
-        walk_pred(ir, pred, smt_logic, scratch, |token| match token {
+        walk_pred(ir, pred, smt_logic, scratch, false, |token| match token {
             Token::Var(v) => push_unique(&mut vars, v),
             Token::Len(v) => {
                 push_unique(&mut vars, v)?;
@@ -428,7 +429,83 @@ enum Token<'a> {
 enum Frame {
     Predicate(PredId, u32),
     Expression(ExprId, u32),
+    BvOperand(ExprId, u32, bool),
     Text(&'static str),
+}
+
+// The IR stores sorts on variables, not on each operation. Follow the
+// value operands (never a shift count or an ITE guard). Uninterpreted
+// results retain the signed BV64 convention. Literal-only words have
+// no declared signedness and take the order of the other operand.
+fn unsigned_bv_result(
+    ir: &VerifyIr<'_>,
+    expr: ExprId,
+    depth: u32,
+    scratch: Alloc<'_>,
+) -> Result<Option<bool>, SmtEmitError> {
+    let mut work = OwnVec::new_in(scratch);
+    work.try_push((expr, depth)).map_err(|_| SmtEmitError::AllocFailure)?;
+    let mut unsigned: Option<bool> = None;
+    let mut record = |value: bool| {
+        if unsigned.is_some_and(|old| old != value) {
+            // A mixed expression has no single BV order. Report the invalid
+            // operand through the existing public IR error channel.
+            return Err(SmtEmitError::IrError(VerifyError::InvalidExpr {
+                expr, count: ir.expr_count(),
+            }));
+        }
+        unsigned = Some(value);
+        Ok(())
+    };
+    let mut remaining = ir.limits().max_smtlib_bytes;
+    while let Some((id, depth)) = work.pop() {
+        remaining = remaining.checked_sub(1).ok_or(SmtEmitError::BufferLimitExceeded {
+            limit: ir.limits().max_smtlib_bytes,
+        })?;
+        if depth > ir.limits().max_depth {
+            return Err(SmtEmitError::DepthExceeded { depth, limit: ir.limits().max_depth });
+        }
+        let next = depth.saturating_add(1);
+        match ir.expr(id).map_err(map_verify_err)? {
+            Expr::Var(v) => {
+                let info = ir.var_info(v).map_err(map_verify_err)?;
+                // Havoc forgets entry refinements but retains the source word order.
+                let sort = match info.havoc_source(v) {
+                    Some(source) => ir.var_info(source).map_err(map_verify_err)?.sort,
+                    None => info.sort,
+                };
+                match sort {
+                    IntSort::U64 | IntSort::Nat | IntSort::Bool => record(true)?,
+                    IntSort::Range { min, max } => record(min >= 0 && max > i128::from(i64::MAX))?,
+                    IntSort::Int | IntSort::I64 => record(false)?,
+                }
+            }
+            Expr::Len(_) | Expr::Bool(_) => record(true)?,
+            Expr::Const(_) => {}
+            Expr::Neg(a) => work.try_push((a, next)).map_err(|_| SmtEmitError::AllocFailure)?,
+            Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b)
+            | Expr::Ite { then_expr: a, else_expr: b, .. } => {
+                work.try_push((a, next)).map_err(|_| SmtEmitError::AllocFailure)?;
+                work.try_push((b, next)).map_err(|_| SmtEmitError::AllocFailure)?;
+            }
+            Expr::App { func, args_start, args_len } => {
+                let name = ir.func_name(func);
+                if !is_builtin_smt_bv_op(name) || args_len != (if name == "bvnot" { 1 } else { 2 }) {
+                    record(false)?;
+                } else if matches!(name, "bvudiv" | "bvurem" | "bvlshr") {
+                    record(true)?;
+                } else if matches!(name, "bvsdiv" | "bvsrem" | "bvashr") {
+                    record(false)?;
+                } else {
+                    let count = if name == "bvshl" { 1 } else { usize::from(args_len) };
+                    for &arg in ir.app_args(args_start, args_len).iter().take(count) {
+                        work.try_push((arg, next)).map_err(|_| SmtEmitError::AllocFailure)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(unsigned)
 }
 
 // Share the exact traversal between declarations and terms. In particular, a
@@ -438,9 +515,10 @@ fn walk_pred<'a>(
     pred: PredId,
     logic: SmtLogic,
     scratch: Alloc<'_>,
+    emit_terms: bool,
     mut visit: impl FnMut(Token<'a>) -> Result<(), SmtEmitError>,
 ) -> Result<(), SmtEmitError> {
-    use Frame::{Expression, Predicate, Text};
+    use Frame::{BvOperand, Expression, Predicate, Text};
     let limit = ir.limits().max_depth;
     let bv = logic == SmtLogic::QfBv64;
     let mut stack = OwnVec::new_in(scratch);
@@ -454,7 +532,7 @@ fn walk_pred<'a>(
         })?;
         let depth = match frame {
             Text(_) => 0,
-            Predicate(_, depth) | Expression(_, depth) => depth,
+            Predicate(_, depth) | Expression(_, depth) | BvOperand(_, depth, _) => depth,
         };
         if depth > limit {
             return Err(SmtEmitError::DepthExceeded { depth, limit });
@@ -496,11 +574,31 @@ fn walk_pred<'a>(
                     };
                     visit(Token::Text(symbol))?;
                     stack.push(Text(if op == CmpOp::Ne { "))" } else { ")" }));
-                    stack.push(Expression(rhs, next));
-                    stack.push(Text(" "));
-                    stack.push(Expression(lhs, next));
+                    if emit_terms && bv {
+                        // Signed order on 65 bits covers both i64 and u64
+                        // without treating bit 63 of an unsigned word as negative.
+                        // Equality must use the same embedding as ordering.
+                        let left = unsigned_bv_result(ir, lhs, next, scratch)?;
+                        let right = unsigned_bv_result(ir, rhs, next, scratch)?;
+                        stack.push(BvOperand(rhs, next, right.or(left) == Some(true)));
+                        stack.push(Text(" "));
+                        stack.push(BvOperand(lhs, next, left.or(right) == Some(true)));
+                    } else {
+                        stack.push(Expression(rhs, next));
+                        stack.push(Text(" "));
+                        stack.push(Expression(lhs, next));
+                    }
                 }
             },
+            BvOperand(id, depth, unsigned) => {
+                visit(Token::Text(if unsigned {
+                    "((_ zero_extend 1) "
+                } else {
+                    "((_ sign_extend 1) "
+                }))?;
+                stack.push(Text(")"));
+                stack.push(Expression(id, depth));
+            }
             Expression(id, _) => match ir.expr(id).map_err(map_verify_err)? {
                 Expr::Const(c) => visit(Token::Constant(c))?,
                 Expr::Var(v) => visit(Token::Var(v))?,
@@ -575,7 +673,7 @@ fn emit_pred<W: Write>(
     logic: SmtLogic,
     scratch: Alloc<'_>,
 ) -> Result<(), SmtEmitError> {
-    walk_pred(ir, pred, logic, scratch, |token| match token {
+    walk_pred(ir, pred, logic, scratch, true, |token| match token {
         Token::Text(text) => write_checked(w, text),
         Token::Constant(c) => match logic {
             SmtLogic::QfLia => write_lia_int(w, c),
@@ -695,4 +793,58 @@ fn push_unique<T: Copy + PartialEq>(
         vec.try_push(val).map_err(|_| SmtEmitError::AllocFailure)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn bv_order_preserves_the_high_unsigned_bit() {
+    use blaze_own::testing::{Counting, TestHeap};
+    use blaze_own::{Erased, String as OwnString};
+    use crate::ir::VerifyLimits;
+
+    let erased = Erased::new(Counting::new(TestHeap));
+    with_brand(|brand| {
+        let scratch = Alloc::of(&erased);
+        let alloc = &BrandedAlloc::new(scratch, brand);
+        let mut ir = LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |v: VerifyIr<'_>| {
+            v.free(alloc);
+        });
+        let u = ir.add_var("u", IntSort::U64, alloc).unwrap();
+        let s = ir.add_var("s", IntSort::I64, alloc).unwrap();
+        let x = ir.var(u, alloc).unwrap();
+        let y = ir.var(s, alloc).unwrap();
+        let high = ir.const_int(1i128 << 63, alloc).unwrap();
+        let mixed = ir.lt(x, y, alloc).unwrap();
+        let bound = ir.ge(x, high, alloc).unwrap();
+        let pred = ir.and(mixed, bound, alloc).unwrap();
+        let mut out = OwnString::new_in(scratch);
+        emit_smtlib2(&ir, pred, "order", None, SmtLogic::QfBv64, &mut out, scratch).unwrap();
+        assert!(out.as_str().contains("(bvslt ((_ zero_extend 1) u_v0) ((_ sign_extend 1) s_v1))"));
+        assert!(out.as_str().contains("((_ zero_extend 1) #x8000000000000000)"));
+        for (comparison, expected) in [
+            (ir.eq(x, y, alloc).unwrap(), "(= ((_ zero_extend 1) u_v0) ((_ sign_extend 1) s_v1))"),
+            (ir.ne(x, y, alloc).unwrap(), "(not (= ((_ zero_extend 1) u_v0) ((_ sign_extend 1) s_v1)))"),
+        ] {
+            let mut query = OwnString::new_in(scratch);
+            emit_smtlib2(&ir, comparison, "equality", None, SmtLogic::QfBv64, &mut query, scratch)
+                .unwrap();
+            assert!(query.as_str().contains(expected));
+        }
+        let sum = ir.add(x, y, alloc).unwrap();
+        let ambiguous = ir.lt(sum, high, alloc).unwrap();
+        assert_eq!(
+            emit_smtlib2(&ir, ambiguous, "mixed", None, SmtLogic::QfBv64, &mut out, scratch),
+            Err(SmtEmitError::IrError(VerifyError::InvalidExpr {
+                expr: sum, count: ir.expr_count(),
+            })),
+        );
+        let range = IntSort::Range { min: 0, max: 1i128 << 63 };
+        let r = ir.add_var("r", range, alloc).unwrap();
+        let havoc = ir.add_synthetic_var(u, IntSort::Int, "_loop", alloc).unwrap();
+        for var in [r, havoc] {
+            let value = ir.var(var, alloc).unwrap();
+            assert_eq!(unsigned_bv_result(&ir, value, 0, scratch), Ok(Some(true)));
+        }
+    });
+    erased.inner().assert_empty();
 }

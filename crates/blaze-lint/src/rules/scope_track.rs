@@ -1,102 +1,119 @@
 //! Scope and attribute queries shared by token rules.
-//!
-//! No recursion, no heap allocation, `#![no_std]`, `#![forbid(unsafe_code)]`.
 
+use blaze_own::{Alloc, cap::Vec};
+
+use crate::Rule;
 use crate::engine::K;
-use crate::rules::View;
-use crate::sequences::{W_ALLOW, W_EXPECT};
+use crate::rules::{View, prefer_expect_over_allow::has_non_empty_reason};
+use crate::sequences::{W_ALLOW, W_CFG_ATTR, W_EXPECT};
 
-/// Fast O(1)-skipping check for whether token `target_idx` is suppressed by an active
-/// `#![allow/expect(..)]` or `#[allow/expect(..)]` attribute naming `blaze::<lint_name>`,
-/// `<lint_name>`, or `blaze::general`.
-///
-/// Costs 1 branch (`0 ns`) whenever `view.saw_allow_attr` is `false` (98%+ of units). When
-/// `true`, jumps past every `{ ... }` block closing before `target_idx` in O(1) via
-/// `view.closing`, inspecting only attributes on the direct ancestor chain.
-#[inline]
-pub(crate) fn is_locally_allowed(view: &View<'_, '_>, target_idx: usize, lint_name: &str) -> bool {
-    if !view.saw_allow_attr {
-        return false;
-    }
-    is_locally_allowed_slow(view, target_idx, lint_name)
-}
-
-#[cold]
-fn is_locally_allowed_slow(view: &View<'_, '_>, target_idx: usize, lint_name: &str) -> bool {
-    let limit = target_idx.min(view.len());
-    let mut i = 0usize;
-    // Bounded: `i` strictly increases each iteration up to `limit`.
-    while i < limit {
-        let Some(tok) = view.tok(i) else { break };
-        match tok.k {
-            K::P(b'#') => {
-                let inner = view.punct(i + 1, b'!');
-                let open_at = if inner { i + 2 } else { i + 1 };
-                if view.punct(open_at, b'[')
-                    && let Some(close) = view.closing(open_at)
-                {
-                    if attr_allows_lint(view, open_at, close, lint_name) {
-                        if inner {
-                            // Every `{` that closed before `target_idx` was skipped below, so this
-                            // inner attribute is at unit root or inside a block enclosing `target_idx`.
-                            return true;
-                        }
-                        if target_idx <= annotated_end(view, close + 1) {
-                            return true;
+/// The lexer has already paired delimiters. Index only units with allow/expect tokens,
+/// and allocate only for recognized suppressions. Attribute starts are monotone, so
+/// each rule paints each covered token at most once, even with nested duplicate masks.
+pub(crate) fn index(view: &View<'_, '_>, masks: &mut Vec<u128>) using alloc: Alloc<'_> {
+    let mut covered = [0usize; 128];
+    let mut inner_end = view.len();
+    let mut i = 0;
+    while i < view.len() {
+        if !view.punct(i, b'#') {
+            // Inner attributes must immediately follow the opener or other inner attributes.
+            inner_end = if view.punct(i, b'{') { view.closing(i).unwrap_or(i) } else { 0 };
+            i += 1;
+            continue;
+        }
+        let mut outer_end = None;
+        // Adjacent outer attributes share a single target scan.
+        while view.punct(i, b'#') {
+            let inner = view.punct(i + 1, b'!');
+            let open = if inner { i + 2 } else { i + 1 };
+            let Some(close) = view.closing(open).filter(|_| view.punct(open, b'[')) else {
+                i += 1;
+                break;
+            };
+            i = close + 1;
+            let mut bits = 0;
+            lint_attrs(view, open + 1, close, |expect, from, to| {
+                let documented = expect && from == open + 3 && has_non_empty_reason(view, from, to);
+                let mut j = from;
+                while j < to {
+                    let qualified = view.is_ident(j, "blaze") && view.colons(j + 1);
+                    let name = if qualified { j + 3 } else { j };
+                    if name < to && (name + 1 == to || view.punct(name + 1, b',')) {
+                        if let Some(word) = view.ident(name) {
+                            if qualified && word == "general" {
+                                bits |= u128::MAX & !Rule::PreferExpectOverAllow.bit();
+                            } else if let Some(rule) = Rule::from_lint(word) {
+                                // This lint can only self-suppress via a documented direct expect.
+                                if rule != Rule::PreferExpectOverAllow || documented {
+                                    bits |= rule.bit();
+                                }
+                            }
                         }
                     }
-                    i = close + 1;
-                    continue;
-                }
-            }
-            K::P(b'{') => {
-                if let Some(close) = view.closing(i)
-                    && close < target_idx
-                {
-                    i = close + 1;
-                    continue;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    false
-}
-
-/// True when `view[open_bracket + 1 .. close_bracket]` contains `allow(..)` or `expect(..)` naming
-/// `blaze::<lint_name>`, `<lint_name>`, or `blaze::general` (directly or inside `cfg_attr`).
-fn attr_allows_lint(view: &View<'_, '_>, open_bracket: usize, close_bracket: usize, lint_name: &str) -> bool {
-    let mut k = open_bracket + 1;
-    // Bounded: advances `k` strictly up to `close_bracket`.
-    while k < close_bracket {
-        if view.tok(k).is_some_and(|t| t.word() == W_ALLOW || t.word() == W_EXPECT) && view.punct(k + 1, b'(') {
-            if let Some(end_paren) = view.closing(k + 1) {
-                let limit = end_paren.min(close_bracket);
-                let mut j = k + 2;
-                // Bounded: walks tokens inside `allow(..)` / `expect(..)`.
-                while j < limit {
-                    if view.is_ident(j, lint_name) {
-                        let preceded_by_colons = j >= 2 && view.colons(j - 2);
-                        if !preceded_by_colons || (j >= 3 && view.is_ident(j - 3, "blaze")) {
-                            return true;
-                        }
-                    } else if view.is_ident(j, "general")
-                        && j >= 3
-                        && view.colons(j - 2)
-                        && view.is_ident(j - 3, "blaze")
-                    {
-                        return true;
+                    while j < to && !view.punct(j, b',') {
+                        j = view.closing(j).unwrap_or(j) + 1;
                     }
                     j += 1;
                 }
-                k = end_paren + 1;
+            });
+            if bits == 0 {
                 continue;
             }
+            let end = if inner {
+                inner_end
+            } else {
+                *outer_end.get_or_insert_with(|| annotated_end(view, i) + 1)
+            };
+            if i >= end {
+                continue;
+            }
+            if masks.is_empty() {
+                masks.resize(view.len(), 0);
+            }
+            while bits != 0 {
+                let id = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let start = i.max(covered[id]);
+                if start < end {
+                    for mask in &mut masks[start..end] {
+                        *mask |= 1u128 << id;
+                    }
+                    covered[id] = end;
+                }
+            }
         }
-        k += 1;
     }
-    false
+}
+
+/// Visit direct lint attributes and cfg_attr payloads in token order. Skip each
+/// predicate and unrelated meta item as a group. Nested cfg_attr needs no recursion.
+pub(crate) fn lint_attrs(view: &View<'_, '_>, mut at: usize, end: usize, mut visit: impl FnMut(bool, usize, usize)) {
+    while at < end {
+        let Some(tok) = view.tok(at) else { break };
+        let word = tok.word();
+        if matches!(word, W_ALLOW | W_EXPECT | W_CFG_ATTR) && view.punct(at + 1, b'(') {
+            let Some(close) = view.closing(at + 1).filter(|&close| close < end) else { break };
+            if word == W_CFG_ATTR {
+                at += 2;
+                while at < close && !view.punct(at, b',') {
+                    at = view.closing(at).unwrap_or(at) + 1;
+                }
+            } else {
+                visit(word == W_EXPECT, at + 2, close);
+                at = close;
+            }
+        }
+        while at < end && !view.punct(at, b',') {
+            at = view.closing(at).unwrap_or(at) + 1;
+        }
+        at += 1;
+    }
+}
+
+#[inline]
+pub(crate) fn is_locally_allowed(view: &View<'_, '_>, target_idx: usize, lint_name: &str) -> bool {
+    let Some(&mask) = view.local_allows.get(target_idx) else { return false };
+    mask != 0 && Rule::from_lint(lint_name).is_some_and(|rule| mask & rule.bit() != 0)
 }
 
 /// Inclusive last token index covered by an outer attribute whose `]` is at `at - 1`.
@@ -147,6 +164,9 @@ pub(crate) fn annotated_end(view: &View<'_, '_>, mut at: usize) -> usize {
         break;
     }
 
+    if view.kind(at) == Some(K::Hole) {
+        return at;
+    }
     if at >= len {
         return len.saturating_sub(1);
     }
@@ -154,6 +174,18 @@ pub(crate) fn annotated_end(view: &View<'_, '_>, mut at: usize) -> usize {
         return view.closing(at).unwrap_or(len.saturating_sub(1));
     }
 
+    // A braced macro invocation is a complete item even without a semicolon.
+    // Its expectation must not leak onto following functions.
+    let mut path = if view.colons(at) { at + 2 } else { at };
+    while view.path_ident(path).is_some() && view.colons(path + 1) {
+        path += 3;
+    }
+    if view.path_ident(path).is_some() && view.punct(path + 1, b'!') {
+        let body = if view.is_ident(path, "macro_rules") { path + 3 } else { path + 2 };
+        if view.punct(body, b'{') {
+            return view.closing(body).unwrap_or(body);
+        }
+    }
     let lead = view.ident(at);
     let is_block_item = matches!(
         lead,
@@ -163,44 +195,20 @@ pub(crate) fn annotated_end(view: &View<'_, '_>, mut at: usize) -> usize {
 
     if is_block_item {
         let mut p = at + 1;
-        let mut group = 0u32;
-        // Bounded: advances `p` up to `len`.
+        // Skip groups in one step, including nested attributed operands.
         while p < len {
-            if view.punct(p, b'(') || view.punct(p, b'[') {
-                group = group.saturating_add(1);
-            } else if view.punct(p, b')') || view.punct(p, b']') {
-                group = group.saturating_sub(1);
-            } else if group == 0 && view.punct(p, b';') {
+            if view.punct(p, b';') || view.punct(p, b'}') || view.kind(p) == Some(K::Hole) {
                 return p;
-            } else if group == 0 && view.punct(p, b'{') {
-                let mut end = view.closing(p).unwrap_or(len.saturating_sub(1));
-                if is_if {
-                    // Follow chained `else { .. }` / `else if .. { .. }`.
-                    // Bounded: advances `end` strictly forward each turn.
-                    while view.is_ident(end + 1, "else") {
-                        let mut q = end + 2;
-                        let mut g = 0u32;
-                        let mut next_end = None;
-                        while q < len {
-                            if view.punct(q, b'(') || view.punct(q, b'[') {
-                                g = g.saturating_add(1);
-                            } else if view.punct(q, b')') || view.punct(q, b']') {
-                                g = g.saturating_sub(1);
-                            } else if g == 0 && view.punct(q, b'{') {
-                                next_end = Some(view.closing(q).unwrap_or(len.saturating_sub(1)));
-                                break;
-                            }
-                            q += 1;
-                        }
-                        match next_end {
-                            Some(e) if e > end => end = e,
-                            _ => break,
-                        }
-                    }
-                }
-                return end;
             }
-            p += 1;
+            if view.punct(p, b'{') {
+                let end = view.closing(p).unwrap_or(p);
+                if !is_if || !view.is_ident(end + 1, "else") {
+                    return end;
+                }
+                p = end + 2;
+            } else {
+                p = view.closing(p).unwrap_or(p) + 1;
+            }
         }
         return len.saturating_sub(1);
     }
@@ -208,19 +216,16 @@ pub(crate) fn annotated_end(view: &View<'_, '_>, mut at: usize) -> usize {
     // Statement, `use`, `type`, `const`/`static`, or struct field: scan to `;`, top-level `,`
     // (outside `<..>` generic arguments), or unmatched closing delimiter.
     let mut p = at;
-    let mut depth = 0u32;
     let mut angles = 0u32;
     let mut saw_eq = false;
     // Bounded: advances `p` up to `len`.
     while p < len {
         if view.punct(p, b'(') || view.punct(p, b'[') || view.punct(p, b'{') {
-            depth = depth.saturating_add(1);
+            let Some(close) = view.closing(p) else { return p };
+            p = close;
         } else if view.punct(p, b')') || view.punct(p, b']') || view.punct(p, b'}') {
-            if depth == 0 {
-                return p.saturating_sub(1);
-            }
-            depth = depth.saturating_sub(1);
-        } else if depth == 0 {
+            return p.saturating_sub(1);
+        } else {
             if view.punct(p, b';') {
                 return p;
             }
@@ -292,4 +297,21 @@ pub(crate) fn matching_angle_close(view: &View<'_, '_>, open: usize) -> Option<u
 #[inline]
 pub(crate) fn is_decl_name(view: &View<'_, '_>, i: usize) -> bool {
     view.tok(i).is_some_and(|t| t.is_decl_name())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Rule;
+    use crate::rules::tests::{FILE, found};
+
+    #[test]
+    fn suppressions_require_a_real_lint_attribute_and_end_at_the_target() {
+        let src = r#"
+            #[expect(blaze::clone_in_loop, reason = "generated")]
+            make_items! {}
+            #[custom(expect(blaze::clone_in_loop))]
+            fn f(s: &String) { loop { let x = s.clone(); break; } }
+        "#;
+        assert!(found(Rule::CloneInLoop, src, FILE) == [("clone-in-loop", ".clone()")]);
+    }
 }

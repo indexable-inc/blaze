@@ -104,7 +104,14 @@ impl<'a> Lower<'_, '_, 'a> {
         if let Some(&id) = self.vars.0.get(&var) {
             return Ok(id);
         }
-        let sort = self.ir.var_info(var)?.sort;
+        let info = self.ir.var_info(var)?;
+        // A loop can invalidate entry refinements. Validate its declared
+        // source width, then let the havoced value range over the whole word.
+        let havoc = info.havoc_source(var);
+        let sort = match havoc {
+            Some(source) => self.ir.var_info(source)?.sort,
+            None => info.sort,
+        };
         let (min, max) = self.width.bounds();
         let (Some(lo), Some(hi)) = sort.bounds() else {
             return Err(BvLowerError::WidthMismatch { var, sort, width: self.width });
@@ -114,7 +121,7 @@ impl<'a> Lower<'_, '_, 'a> {
         }
         let id = self.builder.add_bv_var(self.ir.var_name(var), self.width.bits);
         for (op, bound, full) in [(CmpOp::Ge, lo, min), (CmpOp::Le, hi, max)] {
-            if bound != full {
+            if havoc.is_none() && bound != full {
                 let value = self.literal(bound)?;
                 let domain = self.builder.cmp(self.width.cmp(op), id, value);
                 self.builder.add_assume(domain);

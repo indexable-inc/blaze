@@ -318,41 +318,30 @@ const fn theoretical_growth(bound: ScalingBound, n_small: usize, n_large: usize)
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
-const fn floor_max_ratio_x100(num: u128, den: u128, slack_pct: u32) -> u64 {
-    if den == 0 {
-        return u64::MAX;
-    }
-    let scale = 100u128.wrapping_add(slack_pct as u128);
-    let ratio = match num.checked_mul(scale) {
-        Some(prod) => match prod.checked_div(den) {
-            Some(v) => v,
-            None => return u64::MAX,
-        },
-        None => {
-            // Avoid overflow when `num` is near u128::MAX (e.g. ON2 on huge usize).
-            let q = match num.checked_div(den) {
-                Some(v) => v,
-                None => return u64::MAX,
-            };
-            let r = match num.checked_rem(den) {
-                Some(v) => v,
-                None => 0,
-            };
-            let main = q.saturating_mul(scale);
-            let rem_part = match r.checked_mul(scale) {
-                Some(p) => match p.checked_div(den) {
-                    Some(v) => v,
-                    None => 0,
-                },
-                None => match r.checked_div(den) {
-                    Some(v) => v.saturating_mul(scale),
-                    None => 0,
-                },
-            };
-            main.saturating_add(rem_part)
+fn floor_max_ratio_x100(num: u128, den: u128, slack_pct: u32) -> u64 {
+    // Even the remainder times the scale can overflow u128 for quadratic bounds.
+    // Construct the greatest representable quotient whose product fits, high bit first.
+    let scaled = mul_wide_u128(num, 100 + u128::from(slack_pct));
+    let mut ratio = 0u64;
+    let mut bit = 1u64 << 63;
+    while bit != 0 {
+        let candidate = ratio | bit;
+        if mul_wide_u128(u128::from(candidate), den) <= scaled {
+            ratio = candidate;
         }
-    };
-    if ratio > u64::MAX as u128 { u64::MAX } else { ratio as u64 }
+        bit >>= 1;
+    }
+    ratio
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+#[test]
+fn quadratic_violation_keeps_the_scaled_remainder() {
+    // (13 / 3)^2 = 18 + 7/9. Even the remainder 7 * unit^2 times 100 overflows.
+    let unit = 1usize << 60;
+    let err = check_scaling(ScalingBound::ON2, 3 * unit, 13 * unit, 1, 19, 0)
+        .expect_err("19 exceeds 169/9");
+    assert_eq!(err.max_allowed_ratio_x100, 1877);
 }
 
 /// Check one measurement axis against `bound` using exact integer ratio arithmetic.

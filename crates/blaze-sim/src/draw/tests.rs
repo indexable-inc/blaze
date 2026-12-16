@@ -197,7 +197,7 @@ fn finite_and_in(what: &str, x: f64, range: Option<(f64, f64)>) -> Result<(), St
         Some((lo, hi)) if !(lo <= x && x <= hi) => {
             Err(format!("{what} gave {x:?}, outside {lo:?}..={hi:?}"))
         }
-        _ => Ok(()),
+        Some(_) | None => Ok(()),
     }
 }
 
@@ -213,7 +213,7 @@ fn reaches_both_ends(lo: f64, hi: f64, draw: impl Fn(&Tape) -> f64) -> Result<()
     }
     match (low, high) {
         (true, true) => Ok(()),
-        _ => Err(format!(
+        (false, false) | (false, true) | (true, false) => Err(format!(
             "in 2,000 draws over {lo:?}..={hi:?}: start reached {low}, end reached {high}"
         )),
     }
