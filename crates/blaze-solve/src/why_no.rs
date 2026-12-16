@@ -30,6 +30,24 @@ pub const MAX_WHY_ROWS: usize = 1 << 12;
 /// The most steps one chain walks (deeper than any real nesting of where-clauses and fields).
 pub const MAX_WHY_DEPTH: usize = 256;
 
+/// Rows stay fixed during a diagnostic walk. Track visited row indices so each
+/// edge takes constant time, including on a cycle back to the root.
+pub(crate) struct Path([u64; MAX_WHY_ROWS.div_ceil(64)]);
+
+impl Path {
+    pub(crate) fn new() -> Self {
+        Self([0; MAX_WHY_ROWS.div_ceil(64)])
+    }
+
+    pub(crate) fn revisit(&mut self, row: usize) -> bool {
+        let word = &mut self.0[row / 64];
+        let mask = 1u64 << (row % 64);
+        let seen = *word & mask != 0;
+        *word |= mask;
+        seen
+    }
+}
+
 /// How a candidate's rule added one nested goal: what the goal is of the goal above it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Reach {
@@ -118,7 +136,9 @@ impl Reached {
             (source, Reach::Nth(nth), _) => Reached::Other { source, goal_source, nth },
             // A reach whose goal above is not of the kind the rule reads it from (never by
             // construction): said as the rule's own order, not guessed.
-            (source, _, _) => Reached::Other { source, goal_source, nth: u32::MAX },
+            (source, Reach::Clause(_) | Reach::Field(_) | Reach::AdtArg(_) | Reach::Captures | Reach::Interior | Reach::Hidden, _) => {
+                Reached::Other { source, goal_source, nth: u32::MAX }
+            }
         }
     }
 }
@@ -215,10 +235,8 @@ impl<'a> NoLog<'a> {
         let Some(idx) = self.index.remove(&input) else { return };
         let Ok(i) = usize::try_from(idx) else { return };
         let Some(last) = self.rows.pop() else { return };
-        if last.input != input
-            && let Some(slot) = self.rows.get_mut(i)
-        {
-            *slot = last;
+        if last.input != input {
+            self.rows[i] = last;
             self.index.insert(last.input, idx);
         }
     }
@@ -251,11 +269,10 @@ impl<'a> NoLog<'a> {
         if row.first_refused.is_none() {
             row.first_refused = Some((c, why));
         }
-        if negative
-            && row.negative.is_none()
-            && let Source::Impl(d) = c.source
-        {
-            row.negative = Some(d);
+        if negative && row.negative.is_none() {
+            if let Source::Impl(d) = c.source {
+                row.negative = Some(d);
+            }
         }
     }
 
@@ -268,12 +285,6 @@ impl<'a> NoLog<'a> {
         }
     }
 
-    fn row(&self, input: u32) -> Option<&Row> {
-        let &idx = self.index.get(&input)?;
-        let Ok(i) = usize::try_from(idx) else { return None };
-        self.rows.get(i)
-    }
-
     /// The chain from `root` (see the module doc). `holds`: the root's answer was not No.
     pub fn walk(&self, root: u32, holds: bool, alloc: Alloc<'a>) -> WhyNo<'a> {
         let mut steps: Vec<WhyStep, Alloc<'a>> = Vec::new_in(alloc);
@@ -282,18 +293,20 @@ impl<'a> NoLog<'a> {
             return WhyNo { steps, leaf: Leaf::NotNo };
         }
         let mut input = root;
+        let mut path = Path::new();
         let leaf = loop {
+            let Some(&idx) = self.index.get(&input) else { break Leaf::NotKept };
+            let Ok(i) = usize::try_from(idx) else { break Leaf::NotKept };
+            let Some(row) = self.rows.get(i) else { break Leaf::NotKept };
+            if path.revisit(i) {
+                let _ = steps.pop();
+                break Leaf::Cycle;
+            }
             if steps.len() >= MAX_WHY_DEPTH {
                 break Leaf::NotKept;
             }
-            // No row: the goal was never framed here (a provisional answer inside a cycle) or
-            // the table was full: said, never taken for "no impl".
-            let Some(row) = self.row(input) else { break Leaf::NotKept };
             match row.failed {
                 Some(f) => {
-                    if steps.iter().any(|s| s.input == f.child) {
-                        break Leaf::Cycle;
-                    }
                     steps.push(WhyStep { input: f.child, reached: f.reached });
                     input = f.child;
                 }
@@ -302,7 +315,8 @@ impl<'a> NoLog<'a> {
                         (Some(impl_), _) => Leaf::NegativeImpl { impl_ },
                         (None, Some((first, why))) => match first.source {
                             Source::Builtin(source) if row.refused == 1 => Leaf::BuiltinNo { source },
-                            _ => Leaf::Refused { first, why, count: row.refused },
+                            Source::Builtin(_) | Source::ParamEnv { .. } | Source::AliasBound { .. }
+                            | Source::Impl(_) | Source::CoherenceUnknowable => Leaf::Refused { first, why, count: row.refused },
                         },
                         (None, None) => Leaf::NoImpl,
                     };
@@ -318,17 +332,59 @@ impl<'a> NoLog<'a> {
 /// closure or future: the step to the tuple and the step to its element are one step, the
 /// capture or slot ([`Reached::Capture`], [`Reached::CoroutineSlot`]).
 pub(crate) fn fold_tuples(steps: &mut Vec<WhyStep, Alloc<'_>>) {
-    let mut i = 0;
-    while i + 1 < steps.len() {
-        let folded = match (steps[i].reached, steps[i + 1].reached) {
-            (Reached::Captures { closure }, Reached::TupleElement { index }) => Some(Reached::Capture { closure, capture: index }),
-            (Reached::Interior { coroutine }, Reached::TupleElement { index }) => Some(Reached::CoroutineSlot { coroutine, slot: index }),
-            _ => None,
-        };
-        if let Some(reached) = folded {
-            steps[i + 1].reached = reached;
-            let _ = steps.remove_shift(i);
+    let mut written = 0usize;
+    for i in 0..steps.len() {
+        let mut step = steps[i];
+        if let Reached::TupleElement { index } = step.reached {
+            if written > 0 {
+                let prev = steps[written - 1].reached;
+                if let Reached::Captures { closure } = prev {
+                    step.reached = Reached::Capture { closure, capture: index };
+                    written -= 1;
+                } else if let Reached::Interior { coroutine } = prev {
+                    step.reached = Reached::CoroutineSlot { coroutine, slot: index };
+                    written -= 1;
+                }
+            }
         }
-        i += 1;
+        steps[written] = step;
+        written += 1;
     }
+    steps.truncate(written);
+}
+
+#[cfg(test)]
+#[test]
+fn diagnostic_walk_keeps_only_the_first_visit_and_folds_adjacent_pairs() {
+    use crate::why_maybe::{Cause, MaybeLog, Verdict};
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut no = NoLog::new_in(alloc);
+    let mut maybe = MaybeLog::new_in(alloc);
+    let cand = Choice {
+        source: Source::Builtin(BuiltinSource::Misc),
+        rule: crate::assembly::Rule::Structural(crate::structural::Rule::Auto),
+        def: Def(1),
+        n: 0,
+    };
+    for (input, child, reached) in [
+        (90, 91, Reached::Captures { closure: Def(2) }),
+        (91, 92, Reached::TupleElement { index: 3 }),
+        (92, 93, Reached::Interior { coroutine: Def(4) }),
+        (93, 94, Reached::TupleElement { index: 5 }),
+        (94, 91, Reached::Element),
+    ] {
+        no.failed(input, Failed { child, reached });
+        maybe.verdict(input, Verdict::Cand { cand, cause: Cause::Nested { child, reached } });
+    }
+    let expected = [
+        WhyStep { input: 90, reached: Reached::Root },
+        WhyStep { input: 92, reached: Reached::Capture { closure: Def(2), capture: 3 } },
+        WhyStep { input: 94, reached: Reached::CoroutineSlot { coroutine: Def(4), slot: 5 } },
+    ];
+    let failed = no.walk(90, false, alloc);
+    let ambiguous = maybe.walk(90, true, alloc);
+    assert_eq!(failed.leaf, Leaf::Cycle);
+    assert_eq!(ambiguous.leaf, crate::why_maybe::Leaf::Cycle);
+    assert_eq!(&failed.steps[..], &expected);
+    assert_eq!(&ambiguous.steps[..], &expected);
 }

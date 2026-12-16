@@ -253,6 +253,49 @@ pub struct ImplHeader<'w> {
     pub digest: u64,
 }
 
+impl ImplHeader<'_> {
+    /// An empty column encodes all zeroes. A partial column would silently
+    /// drop binders on the trailing clauses in every consumer.
+    fn checked_binders(self) -> Result<Self, Stop> {
+        if !self.where_clause_bounds.is_empty() && self.where_clause_bounds.len() != self.where_clauses.len() {
+            return Err(Stop::Error(crate::error::SolveError::Malformed(crate::error::bad_pred())));
+        }
+        Ok(self)
+    }
+
+    /// Only the argument list is unified by candidates. Check the trait
+    /// identity separately when an impl came from a trait's shape bucket.
+    #[track_caller]
+    pub(crate) fn for_trait(self, expected: Def) -> Result<Self, Stop> {
+        if self.trait_ != expected {
+            return Err(Stop::Error(crate::error::SolveError::Malformed(crate::error::bad_pred())));
+        }
+        Ok(self)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn impl_header_checks_trait_and_binder_column() {
+    let h = ImplHeader {
+        generics: 0,
+        polarity: ImplPolarity::Positive,
+        flags: ImplFlags(0),
+        trait_: Def(1),
+        args: List { start: 0, len: 1 },
+        where_clauses: &[Pred::WellFormed(Ty(0)), Pred::WellFormed(Ty(0))],
+        where_clause_bounds: &[],
+        assoc: &[],
+        portable: Portable { nodes: &[TyKind::Bool], lists: &[Ty(0)] },
+        digest: 0,
+    };
+    assert!(h.checked_binders().unwrap().for_trait(Def(1)).is_ok());
+    assert!(h.for_trait(Def(2)).is_err());
+    assert!(ImplHeader { where_clause_bounds: &[1], ..h }.checked_binders().is_err());
+    assert!(ImplHeader { where_clause_bounds: &[1, 0], ..h }.checked_binders().is_ok());
+    assert!(ImplHeader { where_clause_bounds: &[1, 0, 1], ..h }.checked_binders().is_err());
+}
+
 /// The impls of a trait that may apply to a self shape: the shape's bucket, then the blanket
 /// bucket (blaze-impls' `candidates`), with the fingerprint columns (solve.md (d)).
 #[derive(Clone, Copy, Debug)]
@@ -260,6 +303,47 @@ pub struct ImplSet<'w> {
     pub impls: &'w [Def],
     pub columns: Columns<'w>,
     pub digest: u64,
+}
+
+impl ImplSet<'_> {
+    fn checked_columns(self) -> Result<Self, Stop> {
+        // Columns::EMPTY means the world omitted the optimization. Otherwise
+        // every candidate must have one byte in every padded SIMD column.
+        crate::error::row(self.impls.len())?;
+        let cols = self.columns;
+        let absent = cols.len == 0 && cols.stride == 0 && cols.bytes.is_empty();
+        if !absent && (cols.len as usize != self.impls.len() || !cols.valid_layout()) {
+            return Err(Stop::Error(crate::error::SolveError::Malformed(crate::error::bad_pred())));
+        }
+        Ok(self)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn optional_columns_must_cover_every_padded_row() {
+    use crate::prefilter::{WIDTH, filter, filter_scalar, filter_width};
+
+    let bytes = [2u8; WIDTH * 32];
+    let valid = Columns { len: 2, stride: 32, bytes: &bytes };
+    let set = ImplSet { impls: &[Def(1), Def(2)], columns: valid, digest: 1 };
+    assert!(set.checked_columns().is_ok());
+    assert!(ImplSet { columns: Columns::EMPTY, ..set }.checked_columns().is_ok());
+    assert!(ImplSet { columns: Columns { len: 1, ..valid }, ..set }.checked_columns().is_err());
+    let mut out = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
+    for columns in [
+        Columns { stride: 0, bytes: &[], ..valid },
+        Columns { stride: 2, bytes: &bytes[..2 * WIDTH], ..valid },
+        Columns { bytes: &bytes[..bytes.len() - 1], ..valid },
+    ] {
+        assert!(ImplSet { columns, ..set }.checked_columns().is_err());
+        out.clear();
+        let goal = [1u8; WIDTH];
+        filter(&goal, columns, &mut out);
+        filter_scalar(&goal, columns, &mut out);
+        filter_width(&goal, columns, &mut out, 32);
+        assert_eq!(out.as_slice(), &[0, 1, 0, 1, 0, 1]);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -535,12 +619,12 @@ impl<'f, F: Facts> Ask<'f, F> {
 
     pub fn impls<L: Log + ?Sized>(&self, log: &mut L, t: Def, shape: Shape) -> Result<ImplSet<'f>, Stop> {
         let got = self.facts.impls(Self::seal(), t, shape);
-        Self::note(log, Question::Impls(t, shape), got, |a| a.digest)
+        Self::note(log, Question::Impls(t, shape), got, |a| a.digest)?.checked_columns()
     }
 
     pub fn impl_header<L: Log + ?Sized>(&self, log: &mut L, i: Def) -> Result<ImplHeader<'f>, Stop> {
         let got = self.facts.impl_header(Self::seal(), i);
-        Self::note(log, Question::ImplHeader(i), got, |a| a.digest)
+        Self::note(log, Question::ImplHeader(i), got, |a| a.digest)?.checked_binders()
     }
 
     pub fn adt<L: Log + ?Sized>(&self, log: &mut L, d: Def) -> Result<AdtDef<'f>, Stop> {
@@ -549,16 +633,17 @@ impl<'f, F: Facts> Ask<'f, F> {
     }
 
     pub fn adt_always_sized<L: Log + ?Sized>(&self, log: &mut L, d: Def) -> Result<bool, Stop> {
-        match self.facts.adt_always_sized(Self::seal(), d) {
-            Ok(true) => {
-                log.note(Read { question: Question::AdtAlwaysSized(d), digest: 1 });
-                Ok(true)
-            }
-            // When `false`, `step_sizedness` immediately reads `Question::Adt(d)`, whose digest
-            // covers the ADT's tail field and subsumes `AdtAlwaysSized(d)` with no duplicate read.
-            Ok(false) => Ok(false),
-            Err(Missing) => Err(Stop::Need(Question::AdtAlwaysSized(d))),
+        let got = self.facts.adt_always_sized(Self::seal(), d);
+        Self::note_sized_header(log, d, got)
+    }
+
+    fn note_sized_header<L: Log + ?Sized>(log: &mut L, d: Def, got: Fetch<bool>) -> Result<bool, Stop> {
+        // A negative shortcut always leads to the complete Adt(d) read in step_sizedness.
+        // Its digest subsumes the shortcut. A positive shortcut stands on this read alone.
+        if got == Ok(false) {
+            return Ok(false);
         }
+        Self::note(log, Question::AdtAlwaysSized(d), got, |a| u64::from(*a))
     }
 
     pub fn fn_sig<L: Log + ?Sized>(&self, log: &mut L, d: Def) -> Result<FnSigDef<'f>, Stop> {
@@ -610,12 +695,15 @@ impl<'f, F: Facts> Ask<'f, F> {
     /// bodies named a required trait fn's `+ Send` future, hiding their real cause).
     /// Noted nowhere: each read is in the list already.
     pub fn first_hidden_unknown(&self, reads: &[Read], mut skip: impl FnMut(Def) -> bool) -> Option<Def> {
-        reads.iter().find_map(|r| match r.question {
-            Question::OpaqueHidden(d) if !skip(d) => match self.facts.opaque(Self::seal(), d) {
+        reads.iter().find_map(|r| {
+            let Question::OpaqueHidden(d) = r.question else { return None };
+            if skip(d) {
+                return None;
+            }
+            match self.facts.opaque(Self::seal(), d) {
                 Ok(o) if o.hidden.is_none() => Some(d),
-                _ => None,
-            },
-            _ => None,
+                Ok(_) | Err(Missing) => None,
+            }
         })
     }
 
@@ -626,8 +714,14 @@ impl<'f, F: Facts> Ask<'f, F> {
         let s = Self::seal;
         let got = match q {
             Question::TraitDef(t) => self.facts.trait_def(s(), t).map(|a| a.digest),
-            Question::Impls(t, shape) => self.facts.impls(s(), t, shape).map(|a| a.digest),
-            Question::ImplHeader(i) => self.facts.impl_header(s(), i).map(|a| a.digest),
+            Question::Impls(t, shape) => {
+                let set = self.facts.impls(s(), t, shape).map_err(|Missing| Stop::Need(q))?;
+                Ok(set.checked_columns()?.digest)
+            }
+            Question::ImplHeader(i) => {
+                let header = self.facts.impl_header(s(), i).map_err(|Missing| Stop::Need(q))?;
+                Ok(header.checked_binders()?.digest)
+            }
             Question::Adt(d) => self.facts.adt(s(), d).map(|a| a.digest),
             Question::AdtAlwaysSized(d) => self.facts.adt_always_sized(s(), d).map(u64::from),
             Question::FnSig(d) => self.facts.fn_sig(s(), d).map(|a| a.digest),
@@ -653,4 +747,26 @@ impl<'f, F: Facts> Ask<'f, F> {
         let got = self.facts.const_holds(Self::seal(), cond, args);
         Self::note(log, Question::ConstHolds(cond, list), got, |a| *a as u64)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn sized_header_requires_a_recorded_read() {
+    use crate::error::{Limit, SolveError};
+    struct Full;
+    impl Log for Full {
+        fn note(&mut self, _: Read) -> Result<(), SolveError> {
+            Err(SolveError::Limit(Limit::Table))
+        }
+    }
+
+    type Recorder = Ask<'static, crate::testing::world::World>;
+    let mut reads = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
+    let question = Question::AdtAlwaysSized(Def(1));
+    assert_eq!(Recorder::note_sized_header(&mut reads, Def(1), Err(Missing)), Err(Stop::Need(question)));
+    assert_eq!(Recorder::note_sized_header(&mut reads, Def(1), Ok(false)), Ok(false));
+    assert!(reads.is_empty());
+    assert_eq!(Recorder::note_sized_header(&mut reads, Def(1), Ok(true)), Ok(true));
+    assert_eq!(&reads[..], &[Read { question, digest: 1 }]);
+    assert_eq!(Recorder::note_sized_header(&mut Full, Def(1), Ok(true)), Err(Stop::Error(SolveError::Limit(Limit::Table))));
 }

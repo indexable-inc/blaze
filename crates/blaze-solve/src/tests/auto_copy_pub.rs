@@ -136,6 +136,19 @@ goal Point: PartialEq<i32> => no
 goal UnsizedTail: Debug => no
 goal UnsizedTail: PartialEq<UnsizedTail> => no
 
+case scoped_impl_does_not_suppress_global_defaults = builtin.rs::has_explicit_adt_impl
+auto_copy_pub struct Local(i32)
+scoped_impl impl@local_clone Clone for Local
+scoped_impl impl@local_debug Debug for Local
+auto_copy_pub struct Blocked(i32)
+scoped_impl impl@local_blocked Clone for Blocked
+impl@global_blocked !Clone for Blocked
+goal Local: Clone => yes
+goal Local: Copy => yes
+goal Local: Debug => yes
+goal Blocked: Clone => no
+goal Blocked: Copy => no
+
 case auto_structural_private_field_gets_none = builtin.rs::step_auto_pub_structural
 struct Private(i32)
 goal Private: Debug => no
@@ -219,6 +232,6 @@ fn auto_structural_pub_solver_cases() {
     let mut report = Report::default();
     run_text("auto_structural_pub", &prelude, STRUCTURAL_CASES, &|_| true, &mut report)
         .expect("auto_structural_pub cases parse");
-    assert_eq!(report.cases, 5, "expected 5 cases");
+    assert_eq!(report.cases, 6, "expected 6 cases");
     assert!(report.failures.is_empty(), "failures: {:#?}", report.failures);
 }

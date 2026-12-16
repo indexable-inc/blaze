@@ -27,7 +27,7 @@ use blaze_own::{Alloc, Vec};
 
 use crate::assembly::Cand;
 use crate::term::Def;
-use crate::why_no::{MAX_WHY_DEPTH, MAX_WHY_ROWS, Reached, WhyStep, fold_tuples};
+use crate::why_no::{MAX_WHY_DEPTH, MAX_WHY_ROWS, Path, Reached, WhyStep, fold_tuples};
 use crate::witness::Choice;
 
 /// Which limit an evaluation met.
@@ -251,10 +251,8 @@ impl<'a> MaybeLog<'a> {
             let Some(idx) = self.index.remove(&input) else { return };
             let Ok(i) = usize::try_from(idx) else { return };
             let Some(last) = self.rows.pop() else { return };
-            if last.input != input
-                && let Some(slot) = self.rows.get_mut(i)
-            {
-                *slot = last;
+            if last.input != input {
+                self.rows[i] = last;
                 self.index.insert(last.input, idx);
             }
             return;
@@ -273,12 +271,6 @@ impl<'a> MaybeLog<'a> {
         }
     }
 
-    fn row(&self, input: u32) -> Option<&Row> {
-        let &idx = self.index.get(&input)?;
-        let Ok(i) = usize::try_from(idx) else { return None };
-        self.rows.get(i)
-    }
-
     /// The chain from `root` (see the module doc). `maybe`: the root's answer was ambiguous.
     pub fn walk(&self, root: u32, maybe: bool, alloc: Alloc<'a>) -> WhyMaybe<'a> {
         let mut steps: Vec<WhyStep, Alloc<'a>> = Vec::new_in(alloc);
@@ -287,11 +279,18 @@ impl<'a> MaybeLog<'a> {
             return WhyMaybe { steps, leaf: Leaf::NotMaybe };
         }
         let mut input = root;
+        let mut path = Path::new();
         let leaf = loop {
+            let Some(&idx) = self.index.get(&input) else { break Leaf::NotKept };
+            let Ok(i) = usize::try_from(idx) else { break Leaf::NotKept };
+            let Some(row) = self.rows.get(i) else { break Leaf::NotKept };
+            if path.revisit(i) {
+                let _ = steps.pop();
+                break Leaf::Cycle;
+            }
             if steps.len() >= MAX_WHY_DEPTH {
                 break Leaf::NotKept;
             }
-            let Some(row) = self.row(input) else { break Leaf::NotKept };
             match row.verdict {
                 Verdict::Bail(b) => break Leaf::Candidates { first: b.first, second: b.second, count: b.count },
                 Verdict::Limit(l) => break Leaf::Limit(l),
@@ -305,9 +304,6 @@ impl<'a> MaybeLog<'a> {
                     Cause::Limit(l) => break Leaf::Limit(l),
                     Cause::Unknown => break Leaf::NotKept,
                     Cause::Nested { child, reached } => {
-                        if steps.iter().any(|s| s.input == child) {
-                            break Leaf::Cycle;
-                        }
                         steps.push(WhyStep { input: child, reached });
                         input = child;
                     }

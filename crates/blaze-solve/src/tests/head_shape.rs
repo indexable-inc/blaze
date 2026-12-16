@@ -128,7 +128,7 @@ fn len(t: &Tape, side: Side) -> Len {
     match (side, t.below(3, "length")) {
         (_, 0) => Len::Lit(t.below(2, "length value") as u8),
         (Side::Goal, 1) => Len::Var,
-        _ => Len::Param(t.below(2, "const parameter") as u8),
+        (Side::Goal | Side::Impl, _) => Len::Param(t.below(2, "const parameter") as u8),
     }
 }
 

@@ -126,12 +126,15 @@ impl ReferenceWorld {
 
     fn is_trait_coherent(&self, trait_id: TraitId) -> bool {
         let root = self.trait_meta(trait_id);
-        if root.flags.has(TraitFlags::COHERENT) || root.intrinsic_inherited || root.intrinsic_root_only {
+        if root.flags.has(TraitFlags::COHERENT) || root.flags.has(TraitFlags::AUTO)
+            || root.intrinsic_inherited || root.intrinsic_root_only
+        {
             return true;
         }
         self.transitive_supers(trait_id).into_iter().any(|sup| {
             let meta = self.trait_meta(sup);
-            meta.flags.has(TraitFlags::COHERENT) || meta.intrinsic_inherited
+            meta.flags.has(TraitFlags::COHERENT) || meta.flags.has(TraitFlags::AUTO)
+                || meta.intrinsic_inherited
         })
     }
 
@@ -139,11 +142,12 @@ impl ReferenceWorld {
         if impl_head == SelfHeadKey::BLANKET {
             return true;
         }
-        match query.0 {
-            Shape::AnyInt => matches!(impl_head.0, Shape::Int(_) | Shape::Uint(_)),
-            Shape::AnyFloat => matches!(impl_head.0, Shape::Float(_)),
-            Shape::Blanket => false,
-            _ => impl_head == query,
+        if query.0 == Shape::AnyInt {
+            matches!(impl_head.0, Shape::Int(_) | Shape::Uint(_))
+        } else if query.0 == Shape::AnyFloat {
+            matches!(impl_head.0, Shape::Float(_))
+        } else {
+            impl_head == query
         }
     }
 
@@ -524,6 +528,35 @@ fn rule23_single_impl_edit_is_o_delta_across_1000_goals() {
                 after: SolveOutcome::Unsatisfied,
             }]
         );
+    }
+}
+
+#[test]
+fn auto_metadata_reclassifies_scoped_impls_on_root_and_descendants() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let mut solver = guard(IncrementalTraitSolver::new(), alloc);
+        let root = ImplEntry::new(
+            imp(1), tr(1), adt_head(1), ImplPolarity::Positive, ImplFlags(ImplFlags::SCOPED), 1,
+        );
+        let sub = ImplEntry { impl_id: imp(2), trait_id: tr(3), ..root };
+        let edges = [(SuperTraitEdge::new(tr(2), tr(1)), 1), (SuperTraitEdge::new(tr(3), tr(2)), 1)];
+        solver.0.apply_supertrait_delta(SuperTraitDelta::from_slice(&edges))
+            .expect("supertraits").drop_with(alloc);
+        solver.0.apply_impl_delta(ImplDelta::from_slice(&[(sub, 1), (root, 1)]))
+            .expect("scoped impls").drop_with(alloc);
+        assert!(!solver.0.has_coherence_conflicts());
+        let report = guard(
+            solver.0.register_trait(TraitMeta::new(tr(1), TraitFlags(TraitFlags::AUTO)))
+                .expect("enable auto"), alloc,
+        );
+        assert_eq!(report.0.coherence_conflicts.as_slice(), &[
+            CoherenceConflict::ScopedCoherentTrait { trait_id: tr(1), impl_id: imp(1) },
+            CoherenceConflict::ScopedCoherentTrait { trait_id: tr(3), impl_id: imp(2) },
+        ]);
+        solver.0.register_trait(TraitMeta::new(tr(1), TraitFlags(0)))
+            .expect("remove auto").drop_with(alloc);
+        assert!(!solver.0.has_coherence_conflicts());
     }
 }
 
@@ -1054,6 +1087,9 @@ fn run_dst(tape: &Tape, plant: TraitDbspPlant) -> Result<(), Broke> {
                 }
                 if tape.coin("coherent flag") {
                     bits |= TraitFlags::COHERENT;
+                }
+                if tape.coin("auto flag") {
+                    bits |= TraitFlags::AUTO;
                 }
                 let meta = TraitMeta {
                     trait_id,

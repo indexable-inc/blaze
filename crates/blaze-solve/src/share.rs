@@ -69,7 +69,7 @@ use crate::witness::Emit;
 
 /// The solver's code id in every shared key: bumped with any change to what a goal answers or
 /// to the key's layout, so a table never serves an answer of other rules (rule 52).
-pub const SOLVER_CODE_ID: u32 = 2;
+pub const SOLVER_CODE_ID: u32 = 3;
 
 /// The most words a shared key holds (rule 18): an environment and a goal of
 /// `canon::MAX_WORDS` each.
@@ -351,10 +351,10 @@ impl<'a> DbspSolverState<'a> {
         let invalidated = with alloc = storage {
             cache.index.apply_impl_delta_with_plant(delta, plant, &mut self.stats)
         }?;
-        if self.stats.delta_impls_applied != before
-            && let Some(epoch) = &self.epoch
-        {
-            epoch.0.store(self.stats.delta_impls_applied, Ordering::Relaxed);
+        if self.stats.delta_impls_applied != before {
+            if let Some(epoch) = &self.epoch {
+                epoch.0.store(self.stats.delta_impls_applied, Ordering::Relaxed);
+            }
         }
         for digest in invalidated.iter() {
             let _ = cache.goals.entries.swap_remove(digest);

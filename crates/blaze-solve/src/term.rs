@@ -760,14 +760,11 @@ impl Certainty {
     pub fn or(self, other: Certainty) -> Certainty {
         match (self, other) {
             (Certainty::Yes, x) | (x, Certainty::Yes) => x,
-            (Certainty::Ambiguous, _) | (_, Certainty::Ambiguous) => Certainty::Ambiguous,
-            (a, b) => {
-                if a <= b {
-                    a
-                } else {
-                    b
-                }
-            }
+            (Certainty::Ambiguous, Certainty::Ambiguous | Certainty::Overflow | Certainty::OverflowLimit)
+            | (Certainty::Overflow | Certainty::OverflowLimit, Certainty::Ambiguous) => Certainty::Ambiguous,
+            (Certainty::Overflow, Certainty::Overflow | Certainty::OverflowLimit)
+            | (Certainty::OverflowLimit, Certainty::Overflow) => Certainty::Overflow,
+            (Certainty::OverflowLimit, Certainty::OverflowLimit) => Certainty::OverflowLimit,
         }
     }
 
@@ -1037,7 +1034,19 @@ impl Pred {
     pub fn trait_of(&self) -> Option<Def> {
         match *self {
             Pred::Trait { trait_, .. } | Pred::HostEffect { trait_, .. } => Some(trait_),
-            _ => None,
+            Pred::Projection { .. }
+            | Pred::NormalizesTo { .. }
+            | Pred::TypeOutlives { .. }
+            | Pred::RegionOutlives { .. }
+            | Pred::WellFormed(_)
+            | Pred::ConstEvaluatable(_)
+            | Pred::Subtype { .. }
+            | Pred::Coerce { .. }
+            | Pred::DynCompatible(_)
+            | Pred::ConstHolds { .. }
+            | Pred::ForFields { .. }
+            | Pred::ConstArgHasType { .. }
+            | Pred::Eq { .. } => None,
         }
     }
 }

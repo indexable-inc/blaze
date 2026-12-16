@@ -87,6 +87,17 @@ impl Assoc {
             Assoc::CallRefFuture => ClosureKind::FnMut,
         }
     }
+
+    /// The trait contributes Self and Args. Only CallRefFuture may retain
+    /// an additional lifetime when the caller has not erased it.
+    pub(crate) fn accepts_args<T: Tys>(self, tys: &T, args: List) -> bool {
+        match self {
+            Assoc::Output | Assoc::CallOnceFuture => args.len == 2,
+            Assoc::CallRefFuture => {
+                args.len == 2 || (args.len == 3 && crate::term::is_region(tys.kind(tys.shallow_resolve(tys.list_get(args, 2)))))
+            }
+        }
+    }
 }
 
 /// The closure kind of an async trait's lang item; `None` for every other lang item.
@@ -95,7 +106,14 @@ pub fn goal_kind(l: Lang) -> Option<ClosureKind> {
         Lang::AsyncFn => Some(ClosureKind::Fn),
         Lang::AsyncFnMut => Some(ClosureKind::FnMut),
         Lang::AsyncFnOnce => Some(ClosureKind::FnOnce),
-        _ => None,
+        Lang::Sized | Lang::MetaSized | Lang::PointeeSized | Lang::Copy | Lang::Clone | Lang::Send
+        | Lang::Sync | Lang::Unpin | Lang::Fn | Lang::FnMut | Lang::FnOnce | Lang::FnOnceOutput
+        | Lang::FnPtrTrait | Lang::Tuple | Lang::Pointee | Lang::Metadata | Lang::DynMetadata
+        | Lang::DiscriminantKind | Lang::Discriminant | Lang::Destruct | Lang::Drop | Lang::Unsize
+        | Lang::CoerceUnsized | Lang::DispatchFromDyn | Lang::PhantomData | Lang::OwnedBox
+        | Lang::ManuallyDrop | Lang::Future | Lang::FutureOutput | Lang::AsyncFnOnceOutput
+        | Lang::CallOnceFuture | Lang::CallRefFuture | Lang::From | Lang::Enum | Lang::UnitEnum
+        | Lang::TryAsDyn | Lang::PartialEq | Lang::Eq | Lang::Hash | Lang::Debug => None,
     }
 }
 
@@ -112,6 +130,9 @@ pub(crate) fn assemble_async_fn_trait<T: Tys, F: Facts>(
 ) -> Result<(), Stop> {
     if g.polarity != Polarity::Positive {
         return Ok(());
+    }
+    if g.args.len != 2 {
+        return Err(builtin::malformed());
     }
     match builtin::callable(cx, self_ty, goal_kind)? {
         Callable::No => {}
@@ -167,28 +188,26 @@ pub(crate) fn normalize<T: Tys, F: Facts>(
     term: Ty,
     which: Assoc,
 ) -> Result<Step, Stop> {
+    if !which.accepts_args(&*cx.tys, goal_args) {
+        return Err(builtin::malformed());
+    }
     let (inputs, output) = match builtin::callable(cx, self_ty, which.trait_kind())? {
         Callable::No => return Ok(Step::No),
         Callable::Ambiguous => return Ok(Step::Done(Certainty::Ambiguous)),
         Callable::Sig(i, o) => (i, o),
     };
-    // `Self`, `Args`, and for `CallRefFuture<'a>` its lifetime where the terms keep one.
-    if goal_args.len < 2 {
-        return Err(builtin::malformed());
-    }
     if !cx.eq(cx.arg(goal_args, 1), inputs)? {
         return Ok(Step::No);
     }
     let value = match which {
         Assoc::CallOnceFuture | Assoc::CallRefFuture => output,
-        Assoc::Output => match cx.kind(output) {
-            TyKind::Coroutine(_, a) => {
+        Assoc::Output => {
+            if let TyKind::Coroutine(_, a) = cx.kind(output) {
                 if a.len < 2 {
                     return Err(builtin::malformed());
                 }
                 cx.arg(a, 0)
-            }
-            _ => {
+            } else {
                 let fo = builtin::require_lang(cx, Lang::FutureOutput)?;
                 let l = cx.mk_list(&[output])?;
                 cx.mk(TyKind::Alias(Rigid::No, AliasKind::Projection, fo, l))?
@@ -202,4 +221,24 @@ pub(crate) fn normalize<T: Tys, F: Facts>(
     let p = builtin::trait_pred(cx, future, &[output])?;
     cx.add(GoalSource::ImplWhereBound, p);
     Ok(Step::Done(Certainty::Yes))
+}
+
+#[cfg(test)]
+#[test]
+fn only_call_ref_future_accepts_an_extra_region() {
+    let mut tys = crate::testing::tys::TestTys::new();
+    let t = tys.mk(TyKind::Bool).unwrap();
+    let args = tys.mk(TyKind::Tuple(List::EMPTY)).unwrap();
+    let region = tys.mk(TyKind::ReStatic).unwrap();
+    let erased = tys.mk_list(&[t, args]).unwrap();
+    let retained = tys.mk_list(&[t, args, region]).unwrap();
+    let wrong_sort = tys.mk_list(&[t, args, t]).unwrap();
+    let extra = tys.mk_list(&[t, args, region, region]).unwrap();
+    for assoc in Assoc::ALL {
+        assert!(assoc.accepts_args(&tys, erased));
+        assert_eq!(assoc.accepts_args(&tys, retained), assoc == Assoc::CallRefFuture);
+        assert!(!assoc.accepts_args(&tys, wrong_sort));
+        assert!(!assoc.accepts_args(&tys, extra));
+        assert!(!assoc.accepts_args(&tys, List::EMPTY));
+    }
 }

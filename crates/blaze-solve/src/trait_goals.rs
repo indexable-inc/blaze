@@ -162,40 +162,35 @@ fn is_global_ground_goal<T: Tys, F: Facts>(cx: &Cx<'_, '_, T, F>, g: TraitGoal) 
 
 /// Whether `clause_self` directly matches `self_ty` (exact term equality, or the same alias
 /// ignoring rigidity: Stage 0 normalizes rigid aliases while `ParamEnv` stores non-rigid ones).
-fn direct_self_match<T: Tys>(tys: &T, self_ty: Ty, clause_self: Ty) -> bool {
+fn direct_self_match<T: Tys>(tys: &T, scratch: &mut crate::fold::Scratch<'_>, self_ty: Ty, clause_self: Ty) -> Result<bool, Stop> {
     if clause_self == self_ty {
-        return true;
+        return Ok(true);
     }
-    let mut stack = [(self_ty, clause_self); 32];
-    let mut top = 1usize;
-    while top > 0 {
-        top -= 1;
-        let Some(&(a, b)) = stack.get(top) else {
-            return false;
-        };
-        if a == b {
-            continue;
-        }
+    let stack = &mut scratch.prematch_work;
+    let seen = &mut scratch.direct_pairs;
+    stack.clear();
+    seen.clear();
+    stack.push((self_ty, clause_self));
+    let mut fuel = crate::fold::MAX_WALK;
+    while let Some((a, b)) = stack.pop() {
         let (TyKind::Alias(_, k1, d1, l1), TyKind::Alias(_, k2, d2, l2)) = (tys.kind(a), tys.kind(b)) else {
-            return false;
+            return Ok(false);
         };
         if k1 != k2 || d1 != d2 || l1.len != l2.len {
-            return false;
+            return Ok(false);
         }
+        fuel = fuel.checked_sub(l1.len as usize).ok_or(SolveError::Limit(crate::error::Limit::Walk))?;
         for i in 0..l1.len {
             let next_a = tys.shallow_resolve(tys.list_get(l1, i));
-            let next_b = tys.list_get(l2, i);
-            if next_a == next_b {
-                continue;
+            let next_b = tys.shallow_resolve(tys.list_get(l2, i));
+            // Shared aliases can double the number of paths at every level.
+            // Schedule each nontrivial pair once, independent of fanout.
+            if next_a != next_b && seen.insert((next_a, next_b)) {
+                stack.push((next_a, next_b));
             }
-            let Some(slot) = stack.get_mut(top) else {
-                return false;
-            };
-            *slot = (next_a, next_b);
-            top += 1;
         }
     }
-    true
+    Ok(true)
 }
 
 /// `assemble_param_env_candidates`: every clause of the env the goal may match
@@ -233,9 +228,13 @@ fn assemble_env<T: Tys, F: Facts>(
             if !same && !sizedness {
                 continue;
             }
-            let c_tier = if args.len > 0 && direct_self_match(&*cx.tys, g.self_ty, cx.arg(args, 0)) {
+            if args.len == 0 {
+                return Err(malformed());
+            }
+            let clause_self = cx.arg(args, 0);
+            let c_tier = if direct_self_match(&*cx.tys, cx.scratch, g.self_ty, clause_self)? {
                 0u8
-            } else if args.len > 0 && cx.tys.flags(cx.arg(args, 0)).has(Flags::HAS_NON_RIGID_ALIAS) {
+            } else if cx.tys.flags(clause_self).has(Flags::HAS_NON_RIGID_ALIAS) {
                 2u8
             } else {
                 1u8
@@ -250,7 +249,7 @@ fn assemble_env<T: Tys, F: Facts>(
                 }
                 continue;
             }
-            let Ok(idx) = u32::try_from(i) else { continue };
+            let idx = crate::error::row(i)?;
             // The probe classifies the matched assumption in its parameter environment.
             out.push(Cand::new(Source::ParamEnv { global: false }, crate::assembly::Rule::Trait(Rule::Env(idx))));
         }
@@ -278,7 +277,7 @@ pub fn assemble_deferred_global_env<T: Tys, F: Facts>(
         if !same && !sizedness {
             continue;
         }
-        out.push(Cand::new(Source::ParamEnv { global: true }, crate::assembly::Rule::Trait(Rule::Env(i as u32))));
+        out.push(Cand::new(Source::ParamEnv { global: true }, crate::assembly::Rule::Trait(Rule::Env(crate::error::row(i)?))));
     }
     Ok(())
 }
@@ -318,7 +317,7 @@ pub fn assemble_impls<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, st: &State, o
     } else {
         // The world gave no columns: every impl is a candidate.
         for i in 0..set.impls.len() {
-            keep.push(i as u32);
+            keep.push(crate::error::row(i)?);
         }
     }
     let mut push_err = Ok(());
@@ -371,6 +370,9 @@ fn step_env<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, i: u32
         let ok = if trait_ == gt {
             cx.eq_lists(gargs, args)?
         } else {
+            if args.len != 1 || gargs.len != 1 {
+                return Err(malformed());
+            }
             cx.eq(cx.arg(gargs, 0), cx.arg(args, 0))?
         };
         if !ok {
@@ -411,8 +413,8 @@ fn step_env<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, i: u32
 /// `consider_impl_candidate` (trait_goals.rs): polarity, the impl's header related with the
 /// goal's trait ref, its where-clauses as `ImplWhereBound` goals.
 fn step_impl<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, impl_: Def) -> Result<Step, Stop> {
-    let (_, gargs, polarity) = parts(cx.goal.pred)?;
-    let h = cx.impl_header(impl_)?;
+    let (trait_, gargs, polarity) = parts(cx.goal.pred)?;
+    let h = cx.impl_header(impl_)?.for_trait(trait_)?;
     // `#[blaze::scoped_impl]` impls never enter ambient global trait selection; they are
     // injected strictly through explicit lexical `with` scopes.
     if h.flags.has(ImplFlags::SCOPED) {
@@ -455,8 +457,8 @@ fn step_impl<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, impl_: Def) -> Result<
     }
     for (i, &w) in h.where_clauses.iter().enumerate() {
         let p = cx.import_pred(h.portable, w, args)?;
-        let bound = h.where_clause_bounds.get(i).copied().unwrap_or(0);
-        cx.add_bound_from(GoalSource::ImplWhereBound, p, bound, crate::why_no::Reach::Clause(i as u32));
+        let bound = if h.where_clause_bounds.is_empty() { 0 } else { h.where_clause_bounds[i] };
+        cx.add_bound_from(GoalSource::ImplWhereBound, p, bound, crate::why_no::Reach::Clause(crate::error::row(i)?));
     }
     Ok(Step::Done(max))
 }
@@ -539,13 +541,50 @@ pub fn merge(
         return Ok(Some(merge_or_bail(m, cands, Via::AliasBound)?));
     }
     crate::assembly::filter_specialized_impls(m, mode, crate::assembly::InferenceConstraints::NotAllowed, cands, specializes)?;
-    // `unsound_prefer_builtin_dyn_impl`.
-    if cands.iter().find(|c| c.cand.source == Source::Builtin(BuiltinSource::Object)).is_some_and(|c| m.no_constraints(c.resp)) {
-        cands.retain(|c| !matches!(c.cand.source, Source::Impl(_)));
-    }
+    // An object candidate with no inference constraints does not establish
+    // that its vtable and a competing impl agree on associated items.
+    // Keep both for the ordinary non-marker ambiguity check below.
     if cands.iter().all(|c| c.cand.source == Source::ParamEnv { global: true }) {
         return Ok(Some(merge_or_bail(m, cands, Via::ParamEnv)?));
     }
     cands.retain(|c| c.cand.source != Source::ParamEnv { global: true });
     Ok(Some(merge_impls_or_bail(m, st.marker, cands)?))
+}
+
+#[cfg(test)]
+#[test]
+fn direct_match_walks_shared_alias_pairs_once() {
+    use crate::term::{AliasKind, Rigid};
+    let mut tys = crate::testing::tys::TestTys::new();
+    let mut scratch = crate::fold::Scratch::new_in(blaze_own::testing::heap().alloc());
+    let mut a = tys.mk(TyKind::Bool).unwrap();
+    let mut b = a;
+    for _ in 0..48 {
+        let left = tys.mk_list(&[a, a]).unwrap();
+        let right = tys.mk_list(&[b, b]).unwrap();
+        a = tys.mk(TyKind::Alias(Rigid::Yes, AliasKind::Free, Def(1), left)).unwrap();
+        b = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Free, Def(1), right)).unwrap();
+    }
+    assert!(direct_self_match(&tys, &mut scratch, a, b).unwrap());
+    assert_eq!(scratch.direct_pairs.len(), 47);
+    let other = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Free, Def(2), List::EMPTY)).unwrap();
+    assert!(!direct_self_match(&tys, &mut scratch, a, other).unwrap());
+}
+
+#[cfg(test)]
+#[test]
+fn object_candidate_cannot_hide_a_competing_impl() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut resps = crate::canon::Responses::new_in(alloc);
+    let resp = resps.no_constraints(0, Certainty::Yes, Via::None).unwrap();
+    let mut m = Merger { resps: &mut resps, vars: 0, bail: None };
+    let mut rows = Vec::new_in(alloc);
+    for source in [Source::Builtin(BuiltinSource::Object), Source::Impl(Def(1))] {
+        rows.push(Done { cand: Cand::new(source, crate::assembly::Rule::Certain(Certainty::Yes)), resp });
+    }
+    let (answer, via) = merge(&mut m, TypingMode::Analysis, &State::NEW, &mut rows, &mut |_, _| Ok(false))
+        .unwrap()
+        .unwrap();
+    assert_eq!(m.certainty(answer), Certainty::Ambiguous);
+    assert_eq!(via, Via::None);
 }

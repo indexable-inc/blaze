@@ -303,7 +303,7 @@ pub fn parse_file(text: &str) -> Parsed<FileA> {
         let mut p = P { t: &toks, i: 0, line };
         let first = match &toks[0] {
             Tok::Ident(w) => w.as_str(),
-            _ => "",
+            Tok::Num(_) | Tok::P(_) => "",
         };
         match first {
             "case" => {
@@ -443,7 +443,7 @@ impl P<'_> {
                 self.i += 1;
                 Ok(w)
             }
-            _ => Err(self.err("expected a name")),
+            None | Some(Tok::Num(_) | Tok::P(_)) => Err(self.err("expected a name")),
         }
     }
 
@@ -454,7 +454,7 @@ impl P<'_> {
                 self.i += 1;
                 Ok(n)
             }
-            _ => Err(self.err("expected a number")),
+            None | Some(Tok::Ident(_) | Tok::P(_)) => Err(self.err("expected a number")),
         }
     }
 
@@ -507,7 +507,7 @@ impl P<'_> {
                 self.i += 1;
                 Ok(s)
             }
-            _ => Err(self.err("expected a variable")),
+            None | Some(Tok::P(_)) => Err(self.err("expected a variable")),
         }
     }
 
@@ -553,7 +553,7 @@ impl P<'_> {
                     }
                     _ => return Ok(a),
                 },
-                _ => return Ok(a),
+                None | Some(Tok::Num(_) | Tok::P(_)) => return Ok(a),
             }
             self.i += 1;
         }
@@ -982,10 +982,10 @@ impl P<'_> {
                     Frame::Ref(lt, m) => val = TyA::Ref(lt, Box::new(val), m),
                     Frame::Ptr(m) => val = TyA::Ptr(Box::new(val), m),
                     Frame::Rigid => {
-                        val = match val {
-                            TyA::Opaque(n, a, _) => TyA::Opaque(n, a, true),
-                            _ => return Err(self.err("`rigid` takes an alias")),
+                        let TyA::Opaque(n, a, _) = val else {
+                            return Err(self.err("`rigid` takes an alias"));
                         };
+                        val = TyA::Opaque(n, a, true);
                     }
                     Frame::Tuple { start } => {
                         buf.push(val);

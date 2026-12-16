@@ -16,7 +16,7 @@
 //! the shape from [`shape_with_principal`] (one home: the principal is the FIRST predicate of
 //! a `Dynamic` list, term.rs `TyKind::Dynamic`: "`ExTrait` principal first").
 
-use crate::term::{Def, List, Shape, Ty, TyKind, shape_of_kind};
+use crate::term::{List, Shape, Ty, TyKind, shape_of_kind};
 use crate::tys::Tys;
 
 /// The shape of a term of kind `k`, as [`shape_of_kind`], except that an object's shape names
@@ -24,13 +24,12 @@ use crate::tys::Tys;
 /// an empty list), read from whichever arena `k` came from (the solver's terms, or an impl
 /// header's portable nodes). An object with no principal (`dyn Send`) is `Dynamic(Def(0))`.
 pub fn shape_with_principal(k: TyKind, first: impl FnOnce(List) -> Option<TyKind>) -> Option<Shape> {
-    match k {
-        TyKind::Dynamic(preds, _) => Some(Shape::Dynamic(match first(preds) {
-            Some(TyKind::ExTrait(d, _)) => d,
-            _ => Def(0),
-        })),
-        _ => shape_of_kind(k),
+    if let TyKind::Dynamic(preds, _) = k {
+        if let Some(TyKind::ExTrait(d, _)) = first(preds) {
+            return Some(Shape::Dynamic(d));
+        }
     }
+    shape_of_kind(k)
 }
 
 /// The shape of the solver's term `t` after resolving its top ([`shape_with_principal`] over
