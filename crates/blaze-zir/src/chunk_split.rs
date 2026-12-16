@@ -20,11 +20,11 @@
 #![forbid(unsafe_code)]
 #![blaze::sans_io]
 
-use blaze_lex::{Cpu, validate};
+use blaze_lex::{Cpu, SkipOptions, validate};
 use blaze_own::{Alloc, cap::Vec};
 use crate::scratch::guard;
 use crate::split::{End, scan};
-use blaze_surface::Range;
+use blaze_surface::{Edition, Range};
 
 /// Files strictly smaller than 64 KiB take the O(1) whole-file fast path with zero scanning.
 pub const MEGA_FILE_THRESHOLD_BYTES: usize = 64 * 1024;
@@ -125,9 +125,28 @@ using alloc: Alloc<'a> {
     split_bytes_chunks_with(bytes, SplitConfig::DEFAULT)
 }
 
+/// Default thresholds with the source edition's literal rules.
+pub fn split_source_chunks_for_edition<'a>(text: &str, edition: Edition) -> Result<ChunkPlan<'a>, ChunkSplitError>
+using alloc: Alloc<'a> {
+    split_source_chunks_with_options(text, SplitConfig::DEFAULT, crate::skip_options(edition))
+}
+
+/// Raw bytes with default thresholds and the source edition's literal rules.
+pub fn split_bytes_chunks_for_edition<'a>(bytes: &[u8], edition: Edition) -> Result<ChunkPlan<'a>, ChunkSplitError>
+using alloc: Alloc<'a> {
+    split_bytes_chunks_with_options(bytes, SplitConfig::DEFAULT, crate::skip_options(edition))
+}
+
 /// Splits raw source bytes with explicit [`SplitConfig`] thresholds.
 pub fn split_bytes_chunks_with<'a>(bytes: &[u8], cfg: SplitConfig) -> Result<ChunkPlan<'a>, ChunkSplitError>
 using alloc: Alloc<'a> {
+    split_bytes_chunks_with_options(bytes, cfg, SkipOptions::CURRENT)
+}
+
+/// Splits raw bytes with explicit thresholds and literal rules.
+pub fn split_bytes_chunks_with_options<'a>(
+    bytes: &[u8], cfg: SplitConfig, options: SkipOptions,
+) -> Result<ChunkPlan<'a>, ChunkSplitError> using alloc: Alloc<'a> {
     if cfg.target_chunk_bytes == 0 {
         return Err(ChunkSplitError::ZeroTargetChunkBytes);
     }
@@ -137,12 +156,19 @@ using alloc: Alloc<'a> {
     }
     let validated = validate(Cpu::BASELINE, bytes)
         .map_err(|invalid| ChunkSplitError::InvalidUtf8 { valid_up_to: invalid.valid_up_to })?;
-    scan_mega_file(validated.as_str(), end, cfg.target_chunk_bytes)
+    scan_mega_file(validated.as_str(), end, cfg.target_chunk_bytes, options)
 }
 
 /// Splits UTF-8 source text with explicit [`SplitConfig`] thresholds.
 pub fn split_source_chunks_with<'a>(text: &str, cfg: SplitConfig) -> Result<ChunkPlan<'a>, ChunkSplitError>
 using alloc: Alloc<'a> {
+    split_source_chunks_with_options(text, cfg, SkipOptions::CURRENT)
+}
+
+/// Splits UTF-8 text with explicit thresholds and literal rules.
+pub fn split_source_chunks_with_options<'a>(
+    text: &str, cfg: SplitConfig, options: SkipOptions,
+) -> Result<ChunkPlan<'a>, ChunkSplitError> using alloc: Alloc<'a> {
     if cfg.target_chunk_bytes == 0 {
         return Err(ChunkSplitError::ZeroTargetChunkBytes);
     }
@@ -150,7 +176,7 @@ using alloc: Alloc<'a> {
     if text.len() < cfg.threshold_bytes {
         return fast_whole_file(end);
     }
-    scan_mega_file(text, end, cfg.target_chunk_bytes)
+    scan_mega_file(text, end, cfg.target_chunk_bytes, options)
 }
 
 fn to_u32_offset(at: usize) -> Result<u32, ChunkSplitError> {
@@ -173,6 +199,7 @@ fn scan_mega_file<'a>(
     text: &str,
     end: u32,
     target_chunk_bytes: usize,
+    options: SkipOptions,
 ) -> Result<ChunkPlan<'a>, ChunkSplitError>
 using alloc: Alloc<'a> {
     let bytes = text.as_bytes();
@@ -185,7 +212,7 @@ using alloc: Alloc<'a> {
     let mut chunk_start = 0u32;
     // The caller already proved that every offset fits u32. Only allocation
     // failure stops the visitor; an unclosed group belongs to the final chunk.
-    let outcome = scan(text, 0, |cut| {
+    let outcome = scan(text, 0, options, |cut| {
         let size = usize::try_from(cut - chunk_start).expect("chunk fits the source slice");
         if size >= target_chunk_bytes {
             let pushed = with alloc = alloc { chunks.try_push(Range::new(chunk_start, cut)) };
@@ -209,11 +236,37 @@ using alloc: Alloc<'a> {
 mod tests {
     use blaze_ids::ContentId;
     use blaze_own::{cap::String, testing::heap};
-    use blaze_surface::Edition;
 
     use super::*;
     use crate::scratch::Guarded;
     use crate::file_items::{Assembled, Outline, outline, outline_item};
+
+    #[test]
+    fn byte_and_text_chunks_obey_edition_boundaries() {
+        let cfg = SplitConfig { threshold_bytes: 0, target_chunk_bytes: 1 };
+        for (edition, text, count) in [
+            (Edition::E2015, r#"m!(c"}"); fn b() {}"#, 2),
+            (Edition::E2018, r##"m!(cr#"}"); fn b() {}"##, 2),
+            (Edition::E2021, r##"m!(cr#"}"); fn b() {}"##, 1),
+            (Edition::E2021, r##"m!(re#"}"#); fn b() {}"##, 2),
+            (Edition::E2024, r##"m!(re#"}"#); fn b() {}"##, 2),
+            (Edition::E2021, r##"m!(re#"}"); fn b() {}"##, 2),
+            (Edition::E2024, r##"m!(re#"}"); fn b() {}"##, 1),
+            (Edition::E2021, r#"const A: T = f"{f"{ "{" }"}"; fn b() {}"#, 2),
+            (Edition::E2024, r#"fn a() { f"{f"{ "{" }"}" } fn b() {}"#, 2),
+        ] {
+            let options = crate::skip_options(edition);
+            with alloc = heap().alloc() {
+                let Ok(plan) = split_source_chunks_with_options(text, cfg, options) else { panic!("{text}") };
+                let Ok(raw) = split_bytes_chunks_with_options(text.as_bytes(), cfg, options) else { panic!("{text}") };
+                assert_eq!(plan.chunks(), raw.chunks(), "{text}");
+                assert_eq!(plan.len(), count, "{text}");
+                if count == 2 {
+                    assert_eq!(&text[plan.chunks()[1].to_usize()], " fn b() {}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn mega_file_keeps_inner_attributes_with_the_first_macro_only() {

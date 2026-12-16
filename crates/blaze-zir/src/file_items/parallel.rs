@@ -4,7 +4,7 @@ use blaze_surface::{Edition, Range};
 use super::{Assembled, Bodies, ByTokens, Extensions, Outline, OutlineScratch, SideBySide, walk};
 use crate::parallel::{OutlinePar, SharedResult};
 use crate::scratch::{Guarded, guard};
-use crate::{parser_edition, split_top_level_par};
+use crate::{parser_edition, skip_options, split_top_level_par_with};
 
 /// [`super::outline_with_extensions`] using the caller's scoped parallel driver.
 /// A file with just one part is parsed as a whole. If a part needs syntax
@@ -22,7 +22,9 @@ pub fn outline_parallel<'a>(
         return super::outline_with_extensions(text, edition, bodies, extensions, alloc);
     }
     let shared = par.shared_alloc();
-    let ranges = with alloc = shared.local() { split_top_level_par(text, chunks, par) };
+    let ranges = with alloc = shared.local() {
+        split_top_level_par_with(text, chunks, skip_options(edition), par)
+    };
     outline_parts(text, edition, bodies, extensions, chunks, par, &ranges)
 }
 
@@ -37,7 +39,7 @@ pub fn outline_parallel_with_ranges<'a>(
     par: &impl OutlinePar,
 ) -> (Outline<'a>, crate::Guarded<'a, Vec<Range>>) using alloc: Alloc<'a> {
     // The CLI retains these ranges alongside its outline through this boundary.
-    let ranges = split_top_level_par(text, chunks, par);
+    let ranges = split_top_level_par_with(text, chunks, skip_options(edition), par);
     let outline = outline_parts(text, edition, bodies, extensions, chunks, par, &ranges);
     (outline, ranges)
 }

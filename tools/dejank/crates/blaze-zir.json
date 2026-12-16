@@ -1,8 +1,8 @@
 {
   "crate": "blaze-zir",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3937,
+  "wave": 3,
+  "last_pr": 3983,
   "fixed": [
     {
       "pr": 3869,
@@ -90,6 +90,27 @@
         "crates/blaze-zir/tests/outline.rs",
         "crates/blaze-zir/tests/outline/token_keys.rs"
       ]
+    },
+    {
+      "pr": 3983,
+      "lane": "H104",
+      "severity": "P1",
+      "summary": "Wire edition-derived SkipOptions into split/chunk_split/parallel outlining, upgrade body/fmt.rs interpolation to nested-opaque scanner semantics, and add canonical CheckedReprArgs proof type",
+      "mechanism": "Added syntax::skip_options(Edition) and shared opaque.rs (in sync with blaze-lex H93 #3952) wired through split.rs (skip_body_with + top-level legacy C/forced-keyword/guarded-prefix/opaque scanning + resplit token-fusion & join rescan-byte fixes), chunk_split.rs, file_items/parallel.rs, and body/fmt.rs; added public CheckedReprArgs in repr.rs matching H82 (#3967) 2^29 cap, wire(v1..=v65535), and atomic merge rules while sharing token walking with lower.rs.",
+      "files": [
+        "crates/blaze-zir/src/body/fmt.rs",
+        "crates/blaze-zir/src/chunk_split.rs",
+        "crates/blaze-zir/src/file_items.rs",
+        "crates/blaze-zir/src/file_items/parallel.rs",
+        "crates/blaze-zir/src/lib.rs",
+        "crates/blaze-zir/src/lower.rs",
+        "crates/blaze-zir/src/opaque.rs",
+        "crates/blaze-zir/src/repr.rs",
+        "crates/blaze-zir/src/split.rs",
+        "crates/blaze-zir/src/split/tests.rs",
+        "crates/blaze-zir/src/syntax.rs",
+        "crates/blaze-zir/src/tests.rs"
+      ]
     }
   ],
   "open": [
@@ -121,6 +142,7 @@
     "H2 closed the Wave-1 ZIR/parser/lex seam P0s across body, comptime_item_for, fingerprint, header, and syntax (#3869).",
     "H31 closed 2 soundness P0s (unsafe #[may_dangle], syntactic .indices() bounds elision) and 46 P1s across 33 blaze-zir files (#3901).",
     "H68 closed the final two in-crate polish items (O(N) descendant by_bytes propagation in file_items/digest.rs + outline oracle/regression tests, and exhaustive closed-enum/SyntaxKind classifiers) and marked blaze-zir clean (#3937).",
-    "Remaining follow-ups are strictly cross-crate P2 feature enhancements: type-directed ForIndices resolution in blaze-typeck, typed wildcards, loop contracts, guarded machine transitions, {1:.*} format specifiers, and inline-asm ABI extensions."
+    "H104 closed both H32 (#3927) (blaze-zir, blaze-lex) call-site items (edition-derived SkipOptions/skip_body_with in split/chunk_split/parallel outlining and nested-opaque interpolation scanning in body/fmt.rs synced with H93 #3952) and added canonical CheckedReprArgs in repr.rs synced with H82 #3967 (#3983).",
+    "Remaining follow-ups are strictly cross-crate P2 feature enhancements: type-directed ForIndices resolution in blaze-typeck, typed wildcards, loop contracts, guarded machine transitions, {1:.*} format specifiers, inline-asm ABI extensions, and migrating blaze-ladder/blaze-cli callers onto CheckedReprArgs and edition-aware split_top_level_with."
   ]
 }

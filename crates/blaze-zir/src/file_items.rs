@@ -326,8 +326,9 @@ pub use digest::{ByBytes, ByTokens, Feed};
 
 pub use crate::{
     Compress, OneByOne, PART_DOMAIN, Part, Resplit, SideBySide, Speculated, chunk_starts,
-    common_prefix, common_suffix, join, part_digest, part_digests, resplit, speculate,
-    split_top_level, split_top_level_par,
+    SkipOptions, common_prefix, common_suffix, join, join_with, part_digest, part_digests, resplit,
+    resplit_with, skip_options, speculate, speculate_with, split_top_level, split_top_level_par,
+    split_top_level_par_with, split_top_level_with,
 };
 
 /// What [`outline`] gives: plain data in the allocator `'a` names, the working form of a file's

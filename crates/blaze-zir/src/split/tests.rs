@@ -4,12 +4,137 @@
 
 use core::fmt::Write;
 
+use blaze_lex::{SkipOptions, Token, TokenKind};
 use blaze_own::{Alloc, cap::{String, Vec}, testing::heap};
 use blaze_sim::{Broke, Config, Tape};
 
-use super::{Part, Plant, join, part_digest, resplit_in, speculate, split_top_level};
+use super::{
+    Part, Plant, join, join_with, part_digest, resplit_in, resplit_with, speculate, speculate_with,
+    split_top_level, split_top_level_with,
+};
 use crate::chunk_split::{SplitConfig, split_source_chunks_with};
 use crate::scratch::{Guarded, string, vector};
+
+#[test]
+fn literal_rules_apply_in_brace_groups_and_at_top_level() {
+    let alloc = heap().alloc();
+    for (text, options) in [
+        (r#"m!(c"}"); fn b() {}"#, SkipOptions::RUST_2015),
+        (r#"m!(cr"}"); fn b() {}"#, SkipOptions::RUST_2015),
+        (r#"m!(cr#"}"); fn b() {}"#, SkipOptions::RUST_2015),
+        (r#"fn a() { m!(cr#"}"); } fn b() {}"#, SkipOptions::RUST_2015),
+        (r##"m!(f"{k#re#"x"}"#}"); fn b() {}"##, SkipOptions::CURRENT),
+        ("m!('r#a); fn b() {}", SkipOptions::RUST_2015),
+        (r##"m!(re#"}"#); fn b() {}"##, SkipOptions::RUST_2021),
+        (r##"m!(re#"}"#); fn b() {}"##, SkipOptions::CURRENT),
+        (r##"m!(re#"["}]"#); fn b() {}"##, SkipOptions::CURRENT),
+        (r#"fn a() { f"{f"{ "{" }"}" } fn b() {}"#, SkipOptions::RUST_2021),
+        (r#"const C: T = f"{f"{ "{" }"}"; fn b() {}"#, SkipOptions::RUST_2021),
+        (r#"m!(f"{f"{ "{" }"}"); fn b() {}"#, SkipOptions::CURRENT),
+    ] {
+        let ranges = with alloc = alloc { split_top_level_with(text, options) };
+        assert_eq!(ranges.len(), 2, "{text}");
+        assert_eq!(&text[ranges[1].to_usize()], " fn b() {}", "{text}");
+    }
+}
+
+#[test]
+fn prefix_recovery_preserves_item_boundaries_by_edition() {
+    let forced = r##"m!(k#r#"a" ); fn fake() {} "#); fn b() {}"##;
+    let guarded = r#"m!(#"{"); fn b() {}"#;
+    with alloc = heap().alloc() {
+        for options in [SkipOptions::RUST_2015, SkipOptions::RUST_2021, SkipOptions::CURRENT] {
+            let parts = split_top_level_with(forced, options);
+            assert_eq!(parts.len(), 2);
+            assert_eq!(&forced[parts[1].to_usize()], " fn b() {}");
+        }
+        assert_eq!(split_top_level_with(guarded, SkipOptions::RUST_2021).len(), 2);
+        assert_eq!(split_top_level_with(guarded, SkipOptions::CURRENT).len(), 1);
+    }
+}
+
+#[test]
+fn expression_prefixes_follow_edition_rules() {
+    for prefix in ["##", "#\""] {
+        assert_eq!(
+            crate::opaque::token(prefix, SkipOptions::RUST_2021),
+            Some(Token { kind: TokenKind::Pound, len: 1 }),
+        );
+        assert_eq!(
+            crate::opaque::token(prefix, SkipOptions::CURRENT),
+            Some(Token { kind: TokenKind::GuardedStrPrefix, len: 2 }),
+        );
+    }
+    assert_eq!(
+        crate::opaque::token("k#r", SkipOptions::CURRENT),
+        Some(Token { kind: TokenKind::Ident, len: 1 }),
+    );
+    assert_eq!(
+        crate::opaque::token("'r#a", SkipOptions::RUST_2015),
+        Some(Token { kind: TokenKind::Lifetime { starts_with_number: false }, len: 2 }),
+    );
+    assert_eq!(
+        crate::opaque::token("'r#a", SkipOptions::RUST_2021),
+        Some(Token { kind: TokenKind::RawLifetime, len: 4 }),
+    );
+}
+
+#[test]
+fn appending_to_a_token_can_invalidate_the_preceding_cut() {
+    with alloc = heap().alloc() {
+        for (old, new) in [
+            ("fn a() {} f", r#"fn a() {} f"x""#),
+            ("fn a() {} re", r##"fn a() {} re#"}"#"##),
+            ("fn a() {} els", "fn a() {} else"),
+        ] {
+            let prev = parts(old);
+            assert_eq!(prev.len(), 2, "{old}");
+            let edited = resplit_with(old, &prev, new, SkipOptions::CURRENT);
+            let want = parts(new);
+            assert_eq!(want.len(), 1, "{new}");
+            assert_eq!(&edited.parts[..], &want[..], "{new}");
+        }
+    }
+}
+
+#[test]
+fn missing_raw_terminator_is_edition_specific() {
+    for (text, old, new) in [
+        (r#"m!(cr#"}"); fn b() {}"#, SkipOptions::RUST_2015, SkipOptions::RUST_2021),
+        (r#"m!(re#"}"); fn b() {}"#, SkipOptions::RUST_2021, SkipOptions::CURRENT),
+        (r#"fn a() { re#"}" } fn b() {}"#, SkipOptions::RUST_2021, SkipOptions::CURRENT),
+    ] {
+        let alloc = heap().alloc();
+        let ordinary = with alloc = alloc { split_top_level_with(text, old) };
+        let raw = with alloc = alloc { split_top_level_with(text, new) };
+        assert_eq!(ordinary.len(), 2, "{text}");
+        assert_eq!(raw.len(), 1, "{text}");
+    }
+}
+
+#[test]
+fn incremental_and_speculative_rescans_keep_legacy_rules() {
+    let text = r#"fn a() {} m!(cr#"}"); fn b() {}"#;
+    let options = SkipOptions::RUST_2015;
+    with alloc = heap().alloc() {
+        let want = split_top_level_with(text, options);
+        assert_eq!(want.len(), 3);
+        let prev = parts("fn a() {} fn b() {}");
+        let edited = resplit_with("fn a() {} fn b() {}", &prev, text, options);
+        assert!(edited.parts.iter().map(|part| part.range).eq(want.iter().copied()));
+
+        let end = u32::try_from(text.len()).expect("small");
+        // A guess inside the macro forces the true scan to resume after a().
+        let guess = u32::try_from(text.find("cr#").expect("legacy prefix")).expect("small");
+        let chunks = [
+            speculate_with(text, 0, 1, options),
+            speculate_with(text, guess, end, options),
+        ];
+        let (joined, again) = join_with(text, &chunks, options);
+        assert!(again > 0);
+        assert_eq!(&joined[..], &want[..]);
+    }
+}
 
 #[test]
 fn both_scanners_keep_continuations_and_cut_after_complete_items() {
@@ -127,7 +252,7 @@ fn place(tape: &Tape, text: &str) -> usize using alloc: Alloc<'_> {
     }
     let mut choices = vector::<usize>(alloc);
     if kind == 0 {
-        super::serial_ranges(text, |range| with alloc = alloc {
+        super::serial_ranges(text, SkipOptions::CURRENT, |range| with alloc = alloc {
             choices.push(usize::try_from(range.start).expect("small"));
         });
     } else {
@@ -158,7 +283,7 @@ fn edit<'a>(tape: &Tape, text: &str) -> Guarded<'a, String> using alloc: Alloc<'
 
 fn parts<'a>(text: &str) -> Guarded<'a, Vec<Part>> using alloc: Alloc<'a> {
     let mut parts = vector::<Part>(alloc);
-    super::serial_ranges(text, |range| with alloc = alloc {
+    super::serial_ranges(text, SkipOptions::CURRENT, |range| with alloc = alloc {
         parts.push(Part {
             range,
             digest: part_digest(&text.as_bytes()[range.to_usize()]),
@@ -178,7 +303,7 @@ fn check_resplit(tape: &Tape, plant: Plant) -> Result<(), Broke> using alloc: Al
         after = edit(tape, &after);
     }
     let prev = parts(&before);
-    let made = resplit_in(&before, &prev, &after, plant);
+    let made = resplit_in(&before, &prev, &after, SkipOptions::CURRENT, plant);
     let want = parts(&after);
     if made.parts[..] != want[..] {
         let mut why = string(alloc);
@@ -235,6 +360,22 @@ fn joined_equals_split(text: &str, starts: &[u32]) -> Result<(), Broke> using al
         return Err(Broke::oracle(&why[..]));
     }
     Ok(())
+}
+
+#[test]
+fn join_counts_rescans_across_seams_and_the_tail() {
+    let text = "a; b; c;";
+    with alloc = heap().alloc() {
+        let chunks = [
+            speculate(text, 0, 2),
+            speculate(text, 2, 5),
+            speculate(text, 5, 8),
+        ];
+        let (joined, again) = join(text, &chunks);
+        assert_eq!(&joined[..], &split_top_level(text)[..]);
+        // The scan resumes at 2, syncs at 5, then scans the remaining tail.
+        assert_eq!(again, 6);
+    }
 }
 
 #[test]

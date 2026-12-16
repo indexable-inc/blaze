@@ -8,6 +8,7 @@
 //! format specs' meaning (kept as ranges).
 
 use blaze_hash::cap::Map;
+use blaze_lex::SkipOptions;
 use blaze_own::{Alloc, DropWith, LinearGuard, cap};
 use blaze_surface::Range;
 use parser::{LexedStr, OutlineStep, PrefixEntryPoint, Step, SyntaxKind};
@@ -98,16 +99,27 @@ fn non_trivia(lexed: &LexedStr<'_>, from: usize) -> Option<usize> {
 
 /// Scan only to this interpolation's end. Comments and literals are single lexer
 /// tokens. After a format colon, fill characters obey string rules again.
-fn interpolation(text: &str, start: usize) -> Option<(Option<usize>, usize)> {
-    use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind as K, tokenize};
+fn interpolation(text: &str, start: usize, options: SkipOptions) -> Option<(Option<usize>, usize)> {
+    use blaze_lex::TokenKind as K;
 
     let mut pos = start;
     let mut braces = 0usize;
     let mut groups = 0usize;
     let mut label = false;
     let mut joint = false;
-    for token in tokenize(&text[start..], FrontmatterAllowed::No, Cpu::BASELINE) {
+    while pos < text.len() {
         let at = pos;
+        let rest = &text[at..];
+        if let Some(literal) = crate::opaque::scan_nested(rest, options) {
+            if literal.error.is_some() {
+                return None;
+            }
+            pos += literal.len;
+            label = false;
+            joint = false;
+            continue;
+        }
+        let token = crate::opaque::token(rest, options)?;
         pos += token.len as usize;
         let kind = token.kind;
         if kind == K::OpenBrace {
@@ -282,6 +294,7 @@ impl Machine<'_, '_, '_, '_> {
         let mut owned = LinearGuard::new(cap::String::new(), move |s: cap::String| with alloc = alloc { s.free() });
         owned.push_str(template.of(self.text()));
         let pe = crate::body::parser_edition(self.edition);
+        let options = crate::skip_options(self.edition);
         let bytes = owned.as_bytes();
         let base = template.start;
 
@@ -296,13 +309,13 @@ impl Machine<'_, '_, '_, '_> {
                 b'\\' => {
                     if bytes.get(i + 1..i + 3) == Some(b"u{") {
                         // Keep `\u{...}` unicode escapes intact inside literal text.
-                        i += 3;
-                        while i < bytes.len() && bytes[i] != b'}' {
-                            i += 1;
-                        }
-                        if i < bytes.len() {
-                            i += 1;
-                        }
+                        i = match crate::opaque::unicode_end(bytes, i + 3) {
+                            Ok(end) => end,
+                            Err(end) => {
+                                self.diag(DiagKind::Syntax, Range::new(base + idx(i), base + idx(end)));
+                                end
+                            }
+                        };
                     } else {
                         i += if i + 1 < bytes.len() { 2 } else { 1 };
                     }
@@ -318,7 +331,7 @@ impl Machine<'_, '_, '_, '_> {
                         let piece = BodyRange::building(Range::new(base + idx(run), base + idx(i)));
                         pieces.push((FmtPiece::Text(piece).encode(), template));
                     }
-                    let Some((colon_pos, close)) = interpolation(owned.as_str(), i + 1) else {
+                    let Some((colon_pos, close)) = interpolation(owned.as_str(), i + 1, options) else {
                         self.diag(DiagKind::Syntax, Range::new(base + idx(i), template.end));
                         run = bytes.len();
                         break;
@@ -790,9 +803,21 @@ mod tests {
             "1 /* /* } */ : */ + 2",
             "1 // } :\n + 2",
             r##"r#"a" } : "#.len()"##,
+            r###"br##"a" } : "##.len()"###,
+            r##"cr#"a" } : "#.len()"##,
+            "b'}'",
             "if ok { '}' } else { ':' }",
             "'a: loop { break 'a 1 }",
+            "'a /* : */ : loop { break 'a 1 }",
             "m::f(x ?: y)",
+            "m::x ?: y",
+            r#"f"{ '{' }""#,
+            r#"f"{ "{" }""#,
+            r#"f"{x:x}""#,
+            r#"f"{f"{ "}" }"}""#,
+            r#"f"{{\u{7b}{x:x}}}""#,
+            r##"f"{re#"["}]"#}""##,
+            r##"f"{k#re#"x"}"#}""##,
         ] {
             let alloc = blaze_own::testing::heap().alloc();
             let mut text = crate::scratch::string(alloc);
@@ -800,10 +825,61 @@ mod tests {
                 text.push_str(expr);
                 text.push_str(":x}more");
             }
-            assert_eq!(interpolation(text.as_str(), 0), Some((Some(expr.len()), expr.len() + 2)), "{expr}");
+            assert_eq!(interpolation(text.as_str(), 0, SkipOptions::CURRENT), Some((Some(expr.len()), expr.len() + 2)), "{expr}");
         }
-        assert_eq!(interpolation("1 /* } */ + 2}", 0), Some((None, 13)));
-        assert_eq!(interpolation("1 /* } */", 0), None);
+        assert_eq!(interpolation("1 /* } */ + 2}", 0, SkipOptions::CURRENT), Some((None, 13)));
+        assert_eq!(interpolation("1 /* } */", 0, SkipOptions::CURRENT), None);
+    }
+
+    #[test]
+    fn interpolation_uses_the_edition_at_each_literal_boundary() {
+        let guarded = r#"#"}"}"#;
+        assert_eq!(interpolation(guarded, 0, SkipOptions::RUST_2021), Some((None, guarded.len() - 1)));
+        assert_eq!(interpolation(guarded, 0, SkipOptions::CURRENT), Some((None, 2)));
+        let inner = r##"f"{#"}"}"}"##;
+        assert_eq!(interpolation(inner, 0, SkipOptions::RUST_2021), Some((None, inner.len() - 1)));
+        assert_eq!(interpolation(inner, 0, SkipOptions::CURRENT), Some((None, inner.len() - 3)));
+        let regex = r##"re#"["}]"#}"##;
+        assert_eq!(interpolation(regex, 0, SkipOptions::CURRENT), Some((None, regex.len() - 1)));
+        assert_eq!(interpolation(regex, 0, SkipOptions::RUST_2021), Some((None, 6)));
+        let slash = r#"re"\"}"#;
+        assert_eq!(interpolation(slash, 0, SkipOptions::CURRENT), Some((None, slash.len() - 1)));
+        assert_eq!(interpolation(slash, 0, SkipOptions::RUST_2021), None);
+        let legacy = r#"cr#"}"}"#;
+        assert_eq!(interpolation(legacy, 0, SkipOptions::RUST_2015), Some((None, legacy.len() - 1)));
+        assert_eq!(interpolation(legacy, 0, SkipOptions::RUST_2021), None);
+        let nested = r#"before{f"{x:x}"}after"#;
+        assert_eq!(interpolation(nested, 7, SkipOptions::RUST_2021), Some((None, nested.len() - 6)));
+    }
+
+    #[test]
+    fn incomplete_nested_literals_do_not_expose_inner_braces() {
+        for text in [
+            r#"f"{x}"#, r#"f"{f"{x}"}"#, r#"f"{ "}" }"#,
+            r##"re#"x"}"##, r#"f"\u{1"}"#, r#"f"}"}"#,
+        ] {
+            assert_eq!(interpolation(text, 0, SkipOptions::CURRENT), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn nesting_limit_counts_the_enclosing_string() {
+        for depth in [127, 128] {
+            let alloc = blaze_own::testing::heap().alloc();
+            let mut text = crate::scratch::string(alloc);
+            with alloc = alloc {
+                for _ in 0..depth {
+                    text.push_str("f\"{");
+                }
+                text.push_str("x");
+                for _ in 0..depth {
+                    text.push_str("}\"");
+                }
+                text.push_str("}");
+            }
+            let expected = (depth == 127).then_some((None, text.len() - 1));
+            assert_eq!(interpolation(text.as_str(), 0, SkipOptions::CURRENT), expected);
+        }
     }
 
     #[test]

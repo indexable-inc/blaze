@@ -3,7 +3,7 @@
 //! # The scan, and why a cut is a place to resume it
 //!
 //! One scan ([`scan`]) makes every cut: a token scan outside top-level brace groups, whose ends
-//! `blaze_lex::skip_body` finds. Its state tracks bracket depth, a possible macro path and a cut it may
+//! `blaze_lex::skip_body_with` finds. Its state tracks bracket depth, a possible macro path and a cut it may
 //! make once it reads the next token ([`Pending`]). A cut is made only when that pending cut is
 //! decided, and a pending cut is only ever set at depth 0; so right after a cut is made, the
 //! state is the same however the scan got there: depth 0 (moved only by the tokens that decided
@@ -14,7 +14,7 @@
 //! reads too: [`resplit`] and [`join`] rest on these two facts.
 
 use blaze_ids::{ContentId, Domain};
-use blaze_lex::{Cpu, DocStyle, FrontmatterAllowed, TokenKind, skip_body, tokenize};
+use blaze_lex::{Cpu, DocStyle, FrontmatterAllowed, SkipOptions, TokenKind, skip_body_with, tokenize};
 use blaze_memchr::simd::try_for_each_newline;
 use blaze_own::{Alloc, cap::Vec};
 use blaze_surface::Range;
@@ -113,7 +113,7 @@ pub fn part_digest(bytes: &[u8]) -> ContentId {
 /// The parts of `text` its top-level items are in, in order, contiguous, covering it: each
 /// part is one item or more, with the trivia, attributes and doc comments before them.
 ///
-/// The scan lexes only outside top-level brace groups, whose ends `blaze_lex::skip_body` finds.
+/// The scan lexes only outside top-level brace groups, whose ends `blaze_lex::skip_body_with` finds.
 /// It cuts after a `;` outside brackets unless an inner attribute or doc comment follows (that
 /// is an error entry, which the walk tells apart only after an item), and after a top-level
 /// `}` outside nested macro input when what follows can only start an item: an identifier
@@ -122,14 +122,22 @@ pub fn part_digest(bytes: &[u8]) -> ContentId {
 /// has a `;` outside brackets, or a `}` followed by such a token, inside one item. A brace
 /// group with no end (an unclosed `{`) ends the cutting; the rest is one part.
 pub fn split_top_level<'a>(text: &str) -> crate::Guarded<'a, Vec<Range>> using alloc: Alloc<'a> {
+    split_top_level_with(text, SkipOptions::CURRENT)
+}
+
+/// Split with the same literal rules inside and outside brace groups.
+pub fn split_top_level_with<'a>(
+    text: &str,
+    options: SkipOptions,
+) -> crate::Guarded<'a, Vec<Range>> using alloc: Alloc<'a> {
     let mut parts = vector::<Range>(alloc);
-    serial_ranges(text, |range| with alloc = alloc { parts.push(range) });
+    serial_ranges(text, options, |range| with alloc = alloc { parts.push(range) });
     parts.freeze()
 }
 
-fn serial_ranges(text: &str, mut emit: impl FnMut(Range)) {
+fn serial_ranges(text: &str, options: SkipOptions, mut emit: impl FnMut(Range)) {
     let mut start = 0;
-    scan(text, 0, |cut| {
+    scan(text, 0, options, |cut| {
         emit(Range::new(start, cut));
         start = cut;
         true
@@ -144,10 +152,20 @@ pub fn split_top_level_par<'a>(
     chunks: usize,
     par: &impl OutlinePar,
 ) -> crate::Guarded<'a, Vec<Range>> using alloc: Alloc<'a> {
-    if let Some(cuts) = parallel_cuts(text, chunks, par) {
+    split_top_level_par_with(text, chunks, SkipOptions::CURRENT, par)
+}
+
+/// Parallel [`split_top_level_with`] using the same options for speculation and reconciliation.
+pub fn split_top_level_par_with<'a>(
+    text: &str,
+    chunks: usize,
+    options: SkipOptions,
+    par: &impl OutlinePar,
+) -> crate::Guarded<'a, Vec<Range>> using alloc: Alloc<'a> {
+    if let Some(cuts) = parallel_cuts(text, chunks, options, par) {
         return collect_ranges(&cuts, text.len());
     }
-    split_top_level(text)
+    split_top_level_with(text, options)
 }
 
 /// Reconcile speculative cuts in shared storage. A single chunk uses the
@@ -155,6 +173,7 @@ pub fn split_top_level_par<'a>(
 fn parallel_cuts<'a>(
     text: &str,
     chunks: usize,
+    options: SkipOptions,
     par: &'a impl OutlinePar,
 ) -> Option<Guarded<'a, Vec<u32>>> {
     struct Job<'a> {
@@ -178,7 +197,7 @@ fn parallel_cuts<'a>(
         }));
     }
     par.for_each_mut(jobs.as_mut_slice(), |job, _| {
-        let scan = with alloc = shared.local() { speculate(text, job.start, job.until) };
+        let scan = with alloc = shared.local() { speculate_with(text, job.start, job.until, options) };
         // SAFETY: the scan owns only offsets and its vector uses the shared allocator.
         job.scan = Some(unsafe { SharedResult::new(scan) });
     });
@@ -188,7 +207,7 @@ fn parallel_cuts<'a>(
         for job in jobs.iter_mut() {
             scans.push(blaze_own::take_option(&mut job.scan).expect("scan job completed").into_inner());
         }
-        Some(join_cuts(text, &scans).0)
+        Some(join_cuts(text, &scans, options).0)
     }
 }
 
@@ -228,7 +247,7 @@ pub(super) enum End {
 
 /// The scan from `from`, 0 or a cut (module docs), giving each cut to `cut` in order until it
 /// returns false.
-pub(super) fn scan(text: &str, from: usize, mut cut: impl FnMut(u32) -> bool) -> End {
+pub(super) fn scan(text: &str, from: usize, options: SkipOptions, mut cut: impl FnMut(u32) -> bool) -> End {
     let cpu = Cpu::BASELINE;
     let bytes = text.as_bytes();
     let (mut pos, mut frontmatter) = match from {
@@ -248,10 +267,26 @@ pub(super) fn scan(text: &str, from: usize, mut cut: impl FnMut(u32) -> bool) ->
     let mut nested_bang = false;
     'restart: while pos < bytes.len() {
         let mut at = pos;
-        for token in tokenize(&text[pos..], frontmatter, cpu) {
+        let mut tokens = tokenize(&text[pos..], frontmatter, cpu);
+        while at < bytes.len() {
             let start = at;
-            at += wide(token.len);
-            let kind = token.kind;
+            let rest = &text[start..];
+            // Decide before advancing the lexer. An unterminated legacy cr#
+            // would otherwise search to EOF at each such prefix.
+            let (kind, len, restart) = if let Some(len) = crate::opaque::legacy_c_prefix(rest, options) {
+                (TokenKind::Ident, len, true)
+            } else if let Some(literal) = crate::opaque::scan(rest, options) {
+                // Opaque literals have no structural role, even on errors.
+                (TokenKind::Unknown, literal.len, true)
+            } else {
+                let token = tokens.next().expect("a token where text is left");
+                if let Some(prefix) = crate::opaque::token_prefix(token.kind, options) {
+                    (prefix.kind, wide(prefix.len), true)
+                } else {
+                    (token.kind, wide(token.len), false)
+                }
+            };
+            at += len;
             if is_trivia(kind) {
                 continue;
             }
@@ -298,8 +333,13 @@ pub(super) fn scan(text: &str, from: usize, mut cut: impl FnMut(u32) -> bool) ->
                 prev_ident = ident;
                 prev_pound = kind == TokenKind::Pound;
             }
+            if restart {
+                pos = at;
+                frontmatter = FrontmatterAllowed::No;
+                continue 'restart;
+            }
             if kind == TokenKind::OpenBrace && depth == 0 {
-                let Ok(inside) = skip_body(cpu, &text[start..]) else { return End::Unclosed };
+                let Ok(inside) = skip_body_with(cpu, rest, options) else { return End::Unclosed };
                 pos = start + inside + 1;
                 if !macro_input {
                     pending = Pending::Brace(offset(pos));
@@ -382,13 +422,25 @@ enum Plant {
 ///
 /// When `prev` is not the parts of `prev_text` (they do not cover it in order).
 pub fn resplit<'a>(prev_text: &str, prev: &[Part], text: &str) -> Resplit<'a> using alloc: Alloc<'a> {
-    resplit_in(prev_text, prev, text, Plant::Clean)
+    resplit_with(prev_text, prev, text, SkipOptions::CURRENT)
+}
+
+/// Rescan an edit using the same literal rules used to produce `prev`.
+/// A change of edition requires a fresh [`split_top_level_with`].
+pub fn resplit_with<'a>(
+    prev_text: &str,
+    prev: &[Part],
+    text: &str,
+    options: SkipOptions,
+) -> Resplit<'a> using alloc: Alloc<'a> {
+    resplit_in(prev_text, prev, text, options, Plant::Clean)
 }
 
 fn resplit_in<'a>(
     prev_text: &str,
     prev: &[Part],
     text: &str,
+    options: SkipOptions,
     plant: Plant,
 ) -> Resplit<'a> using alloc: Alloc<'a> {
     assert!(
@@ -404,8 +456,9 @@ fn resplit_in<'a>(
     let prefix = offset(prefix);
     let mut parts = vector::<Part>(alloc);
     parts.reserve(prev.len() + 4);
-    // The old parts wholly before the first change, but the last of them, are kept.
-    let before = prev.partition_point(|part| part.range.end <= prefix);
+    // An edit can extend a part's only token and invalidate the cut before it.
+    // Rescan its predecessor too, even when the edit is an append.
+    let before = prev.partition_point(|part| part.range.end < prefix);
     let from = match before {
         0 => 0,
         before => prev[before - 1].range.start,
@@ -414,7 +467,7 @@ fn resplit_in<'a>(
     let retained = parts.len();
     let mut start = from;
     let mut synced = None;
-    scan(text, wide(from), |cut| {
+    scan(text, wide(from), options, |cut| {
         if cut >= new_end {
             let old_cut = old_end + (cut - new_end);
             if let Ok(at) = prev.binary_search_by_key(&old_cut, |part| part.range.start) {
@@ -496,18 +549,29 @@ pub struct Speculated<'a> {
     start: u32,
     cuts: Guarded<'a, Vec<u32>>,
     end: End,
+    options: SkipOptions,
 }
 
 /// The speculative scan of the chunk of `text` from `start` (one of [`chunk_starts`]) to
 /// `until` (the next one, or the text's length): run on any thread, one per chunk, and given to
 /// [`join`] in order.
 pub fn speculate<'a>(text: &str, start: u32, until: u32) -> Speculated<'a> using alloc: Alloc<'a> {
+    speculate_with(text, start, until, SkipOptions::CURRENT)
+}
+
+/// Scan one speculative chunk with the literal rules for [`join_with`].
+pub fn speculate_with<'a>(
+    text: &str,
+    start: u32,
+    until: u32,
+    options: SkipOptions,
+) -> Speculated<'a> using alloc: Alloc<'a> {
     let mut cuts = vector::<u32>(alloc);
-    let end = scan(text, wide(start), |cut| {
+    let end = scan(text, wide(start), options, |cut| {
         with alloc = alloc { cuts.push(cut) }
         cut < until
     });
-    Speculated { start, cuts, end }
+    Speculated { start, cuts, end, options }
 }
 
 /// The parts of `text` from its chunks' speculative scans, in order: equal to
@@ -520,14 +584,25 @@ pub fn join<'a>(
     text: &str,
     chunks: &[Speculated<'_>],
 ) -> (crate::Guarded<'a, Vec<Range>>, usize) using alloc: Alloc<'a> {
-    let (cuts, again) = join_cuts(text, chunks);
+    join_with(text, chunks, SkipOptions::CURRENT)
+}
+
+/// Reconcile scans from [`speculate_with`]. Panics if their literal rules differ from `options`.
+pub fn join_with<'a>(
+    text: &str,
+    chunks: &[Speculated<'_>],
+    options: SkipOptions,
+) -> (crate::Guarded<'a, Vec<Range>>, usize) using alloc: Alloc<'a> {
+    let (cuts, again) = join_cuts(text, chunks, options);
     (collect_ranges(&cuts, text.len()), again)
 }
 
 fn join_cuts<'a>(
     text: &str,
     chunks: &[Speculated<'_>],
+    options: SkipOptions,
 ) -> (Guarded<'a, Vec<u32>>, usize) using alloc: Alloc<'a> {
+    assert!(chunks.iter().all(|chunk| chunk.options == options), "inconsistent literal rules");
     let mut cuts = vector::<u32>(alloc);
     let mut again = 0usize;
     let Some(first) = chunks.first() else {
@@ -551,9 +626,10 @@ fn join_cuts<'a>(
         if synced.is_none() {
             let mut look = next;
             let resumed = wide(last);
-            end = scan(text, resumed, |cut| {
+            let before = again;
+            end = scan(text, resumed, options, |cut| {
                 with alloc = alloc { cuts.push(cut) }
-                again = wide(cut) - resumed;
+                again = before + (wide(cut) - resumed);
                 while look < chunks.len()
                     && chunks[look].end == End::Stopped
                     && chunks[look].cuts.last().is_some_and(|last| *last < cut)
@@ -569,7 +645,7 @@ fn join_cuts<'a>(
                 }
             });
             if synced.is_none() {
-                again = text.len() - resumed;
+                again = before + (text.len() - resumed);
                 break;
             }
         }
@@ -581,7 +657,7 @@ fn join_cuts<'a>(
     // The last chunk's scan stopped at its first cut past `until`, the text's end: it ran out.
     if end == End::Stopped && next >= chunks.len() {
         let resumed = wide(cuts.last().copied().unwrap_or(0));
-        scan(text, resumed, |cut| {
+        scan(text, resumed, options, |cut| {
             with alloc = alloc { cuts.push(cut) }
             true
         });
