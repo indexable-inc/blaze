@@ -77,7 +77,10 @@ pub enum CicBinOp {
     BitAnd,
     BitOr,
     BitXor,
+    /// Raw bitvector shift, zero-filled for counts at least the word width.
     Shl,
+    /// Raw bitvector shift with an unsigned count. Signed words replicate
+    /// their sign bit even on overshift, as in the CIC-to-BV lowering.
     Shr,
     Eq,
     Ne,
@@ -160,13 +163,16 @@ enum RefinementMode {
     WellFormed,
     Exact,
     Modular,
+    /// Exact contract body or postcondition, under checked preconditions.
+    Contract,
 }
 
 impl RefinementMode {
     fn child(self, modular: bool) -> Self {
         match self {
             Self::WellFormed => Self::WellFormed,
-            Self::Exact | Self::Modular if modular => Self::Modular,
+            Self::Contract => Self::Contract,
+            Self::Modular if modular => Self::Modular,
             Self::Exact | Self::Modular => Self::Exact,
         }
     }
@@ -282,11 +288,12 @@ impl<'a> CicFn<'a> {
                 }
             }
             CicExpr::Select { then_val, else_val, .. } => {
-                let t1 = self.infer_expr_ty_rec(then_val, depth + 1);
                 if matches!(self.expr(then_val), Some(CicExpr::Trap | CicExpr::Ub)) {
                     self.infer_expr_ty_rec(else_val, depth + 1)
+                } else if matches!(self.expr(else_val), Some(CicExpr::Trap | CicExpr::Ub)) {
+                    self.infer_expr_ty_rec(then_val, depth + 1)
                 } else {
-                    t1
+                    self.infer_numeric_pair_ty(then_val, else_val, depth + 1)
                 }
             }
             CicExpr::Trap | CicExpr::Ub => self.ret_ty,
@@ -296,13 +303,22 @@ impl<'a> CicFn<'a> {
     fn infer_numeric_pair_ty(&self, lhs: CicExprId, rhs: CicExprId, depth: u32) -> CicTy {
         let lhs_is_lit = matches!(self.expr(lhs), Some(CicExpr::IntLit(_) | CicExpr::UintLit(_)));
         let rhs_is_lit = matches!(self.expr(rhs), Some(CicExpr::IntLit(_) | CicExpr::UintLit(_)));
-        if lhs_is_lit && !rhs_is_lit {
+        if (lhs_is_lit && !rhs_is_lit)
+            || matches!(self.expr(rhs), Some(CicExpr::Param(_) | CicExpr::Result))
+        {
             return self.infer_expr_ty_rec(rhs, depth);
         }
-        if rhs_is_lit && !lhs_is_lit {
-            return self.infer_expr_ty_rec(lhs, depth);
-        }
         self.infer_expr_ty_rec(lhs, depth)
+    }
+
+    // Literals have no width of their own. Carry the enclosing result type
+    // through arithmetic and select arms, stopping at comparisons.
+    fn operand_ty(&self, op: CicBinOp, lhs: CicExprId, rhs: CicExprId, expected: CicTy) -> CicTy {
+        if op.returns_bool() {
+            self.infer_numeric_pair_ty(lhs, rhs, 0)
+        } else {
+            expected
+        }
     }
 
     fn positive_divisor(&self, rhs: CicExprId, ty: CicTy) -> bool {
@@ -322,10 +338,41 @@ impl<'a> CicFn<'a> {
         n > 0 && n <= upper
     }
 
+    // An unsigned upper bound before modular reduction. Only contract
+    // conclusions can use premises, never the premises themselves.
+    fn unsigned_bound(&self, id: CicExprId, w: u8, mode: RefinementMode) -> u64 {
+        if let Some(CicExpr::UintLit(n)) = self.expr(id) {
+            return n;
+        }
+        let mut bound = mask_u64(w);
+        if let Some(CicExpr::BinOp { op: CicBinOp::Div, rhs, .. }) = self.expr(id) {
+            if let Some(CicExpr::UintLit(divisor)) = self.expr(rhs) {
+                if divisor != 0 {
+                    return bound / divisor;
+                }
+            }
+        }
+        if mode == RefinementMode::Contract && matches!(self.expr(id), Some(CicExpr::Param(_))) {
+            for &req in self.requires.as_slice() {
+                if let Some(CicExpr::BinOp { op: CicBinOp::Lt, lhs, rhs }) = self.expr(req) {
+                    if lhs == id {
+                        // The exact premise check requires both operands to be
+                        // Uint(w), so a nonliteral RHS is at most 2^w - 1.
+                        let upper = if let Some(CicExpr::UintLit(n)) = self.expr(rhs) {
+                            n
+                        } else {
+                            mask_u64(w)
+                        };
+                        bound = bound.min(upper.saturating_sub(1));
+                    }
+                }
+            }
+        }
+        bound
+    }
+
     pub(crate) fn refinement_well_formed(&self) -> bool {
-        let valid = |ty: CicTy| !ty.bit_width().is_some_and(|w| w == 0 || w > 64);
-        valid(self.ret_ty) && self.params.as_slice().iter().all(|p| valid(p.ty))
-            && self.check_refinement(RefinementMode::WellFormed, true)
+        self.check_refinement(RefinementMode::WellFormed, true)
     }
 
     pub(crate) fn refinement_supported(&self, source_ub: bool) -> bool {
@@ -334,7 +381,15 @@ impl<'a> CicFn<'a> {
         self.check_refinement(RefinementMode::Modular, !source_ub)
     }
 
+    pub(crate) fn exact_preconditions(&self) -> bool {
+        self.check_refinement(RefinementMode::Exact, false)
+    }
+
     fn check_refinement(&self, mode: RefinementMode, check_body: bool) -> bool {
+        let valid = |ty: CicTy| !ty.bit_width().is_some_and(|w| w == 0 || w > 64);
+        if !valid(self.ret_ty) || !self.params.as_slice().iter().all(|p| valid(p.ty)) {
+            return false;
+        }
         let mut memo = guard(Vec::<Option<CheckedExpr>>::new(), self.exprs.1);
         with alloc = self.exprs.1 {
             memo.0.resize(self.exprs.len(), None);
@@ -344,11 +399,18 @@ impl<'a> CicFn<'a> {
         let mut steps = 4096usize;
         let cache = memo.0.as_mut_slice();
         let outcome = matches!(self.expr(self.body), Some(CicExpr::Trap | CicExpr::Ub));
-        (!check_body || outcome || self.refinement_expr_supported(
+        let premise_mode = if mode == RefinementMode::Contract {
+            RefinementMode::Exact
+        } else {
+            mode.child(false)
+        };
+        self.requires.as_slice().iter().all(|&req| {
+            self.refinement_expr_supported(req, CicTy::Bool, premise_mode, 0, &mut steps, cache)
+        }) && (!check_body || outcome || self.refinement_expr_supported(
             self.body, self.ret_ty, mode, 0, &mut steps, cache,
-        )) && self.requires.as_slice().iter().all(|&req| {
-            self.refinement_expr_supported(req, CicTy::Bool, mode.child(false), 0, &mut steps, cache)
-        })
+        )) && (mode != RefinementMode::Contract || self.ensures.as_slice().iter().all(|&ens| {
+            self.refinement_expr_supported(ens, CicTy::Bool, mode, 0, &mut steps, cache)
+        }))
     }
 
     fn refinement_expr_supported(
@@ -405,7 +467,7 @@ impl<'a> CicFn<'a> {
                 valid && child(arg, expected, false)
             }
             CicExpr::BinOp { op, lhs, rhs } => {
-                let ty = self.infer_numeric_pair_ty(lhs, rhs, 0);
+                let ty = self.operand_ty(op, lhs, rhs, expected);
                 let result_ty = if op.returns_bool() { CicTy::Bool } else { ty };
                 if expected != result_ty {
                     return false;
@@ -414,9 +476,25 @@ impl<'a> CicFn<'a> {
                 // Comparisons, division and branch conditions need exact operands.
                 let numeric = ty.is_word() || ty == CicTy::Nat;
                 let supported = match op {
-                    CicBinOp::Add | CicBinOp::Mul => numeric && (well_formed_only
-                        || (mode == RefinementMode::Modular && matches!(ty, CicTy::Uint(_)))),
-                    CicBinOp::Sub | CicBinOp::Shl | CicBinOp::Shr => numeric && well_formed_only,
+                    CicBinOp::Add | CicBinOp::Mul => match ty {
+                        CicTy::Uint(w) if !well_formed_only && mode != RefinementMode::Modular => {
+                            let a = self.unsigned_bound(lhs, w, mode);
+                            let b = self.unsigned_bound(rhs, w, mode);
+                            let value = if op == CicBinOp::Add {
+                                a.checked_add(b)
+                            } else {
+                                a.checked_mul(b)
+                            };
+                            value.is_some_and(|n| n <= mask_u64(w))
+                        }
+                        CicTy::Uint(_) => true,
+                        CicTy::Nat => well_formed_only || mode == RefinementMode::Contract,
+                        CicTy::Int(_) => well_formed_only,
+                        CicTy::Bool | CicTy::Unit => false,
+                    },
+                    CicBinOp::Sub => (ty == CicTy::Nat && mode == RefinementMode::Contract)
+                        || (numeric && well_formed_only),
+                    CicBinOp::Shl | CicBinOp::Shr => numeric && well_formed_only,
                     CicBinOp::Div | CicBinOp::Rem => numeric && (well_formed_only
                         || (ty.is_unsigned() && self.positive_divisor(rhs, ty))),
                     CicBinOp::And | CicBinOp::Or | CicBinOp::Implies => ty.is_bool(),
@@ -428,7 +506,8 @@ impl<'a> CicFn<'a> {
                 let modulo = matches!(op, CicBinOp::Add | CicBinOp::Mul);
                 supported && child(lhs, ty, modulo) && child(rhs, ty, modulo)
             }
-            CicExpr::Result | CicExpr::Trap | CicExpr::Ub => false,
+            CicExpr::Result => mode == RefinementMode::Contract && expected == self.ret_ty,
+            CicExpr::Trap | CicExpr::Ub => false,
         };
         if ok {
             memo[idx(id.0)] = Some(CheckedExpr { expected, mode, depth, cost: start - *steps });
@@ -541,7 +620,25 @@ pub fn eval_expr(
     args: &[EvalVal],
     ret_val: Option<EvalVal>,
 ) -> EvalVal {
-    eval_expr_rec(func, id, args, ret_val, 0)
+    let mut nat_overflow = false;
+    let expected = if id == func.body { func.ret_ty } else { func.infer_expr_ty(id) };
+    eval_expr_rec(func, id, args, ret_val, expected, 0, &mut nat_overflow)
+}
+
+fn eval_expr_checked(
+    func: &CicFn<'_>,
+    id: CicExprId,
+    args: &[EvalVal],
+    ret_val: Option<EvalVal>,
+) -> Option<EvalVal> {
+    let mut nat_overflow = false;
+    let expected = if id == func.body { func.ret_ty } else { func.infer_expr_ty(id) };
+    let val = eval_expr_rec(func, id, args, ret_val, expected, 0, &mut nat_overflow);
+    if nat_overflow { None } else { Some(val) }
+}
+
+fn eval_fn_checked(func: &CicFn<'_>, args: &[EvalVal]) -> Option<EvalVal> {
+    eval_expr_checked(func, func.body, args, None)
 }
 
 fn eval_expr_rec(
@@ -549,7 +646,9 @@ fn eval_expr_rec(
     id: CicExprId,
     args: &[EvalVal],
     ret_val: Option<EvalVal>,
+    expected: CicTy,
     depth: u32,
+    nat_overflow: &mut bool,
 ) -> EvalVal {
     if depth > MAX_EVAL_DEPTH {
         return EvalVal::Trap;
@@ -557,6 +656,7 @@ fn eval_expr_rec(
     let Some(expr) = func.expr(id) else {
         return EvalVal::Trap;
     };
+    let child = |arg, ty, ovf: &mut bool| eval_expr_rec(func, arg, args, ret_val, ty, depth + 1, ovf);
     match expr {
         CicExpr::Param(p) => args.get(idx(p)).copied().unwrap_or(EvalVal::Trap),
         CicExpr::Result => ret_val.unwrap_or(EvalVal::Trap),
@@ -566,41 +666,39 @@ fn eval_expr_rec(
         CicExpr::Trap => EvalVal::Trap,
         CicExpr::Ub => EvalVal::Ub,
         CicExpr::Select { cond, then_val, else_val } => {
-            match eval_expr_rec(func, cond, args, ret_val, depth + 1) {
-                EvalVal::Bool(true) => eval_expr_rec(func, then_val, args, ret_val, depth + 1),
-                EvalVal::Bool(false) => eval_expr_rec(func, else_val, args, ret_val, depth + 1),
+            match child(cond, CicTy::Bool, nat_overflow) {
+                EvalVal::Bool(true) => child(then_val, expected, nat_overflow),
+                EvalVal::Bool(false) => child(else_val, expected, nat_overflow),
                 EvalVal::Ub => EvalVal::Ub,
                 EvalVal::Int(_) | EvalVal::Uint(_) | EvalVal::Unit | EvalVal::Trap => EvalVal::Trap,
             }
         }
         CicExpr::UnOp { op, arg } => {
-            let v = eval_expr_rec(func, arg, args, ret_val, depth + 1);
-            let ty = func.infer_expr_ty(arg);
-            eval_unop(op, v, ty)
+            eval_unop(op, child(arg, expected, nat_overflow), expected)
         }
         CicExpr::BinOp { op, lhs, rhs } => {
             // Short-circuiting boolean connectives.
             match op {
                 CicBinOp::And => {
-                    return match eval_expr_rec(func, lhs, args, ret_val, depth + 1) {
+                    return match child(lhs, CicTy::Bool, nat_overflow) {
                         EvalVal::Bool(false) => EvalVal::Bool(false),
-                        EvalVal::Bool(true) => eval_expr_rec(func, rhs, args, ret_val, depth + 1),
+                        EvalVal::Bool(true) => child(rhs, CicTy::Bool, nat_overflow),
                         EvalVal::Ub => EvalVal::Ub,
                         EvalVal::Int(_) | EvalVal::Uint(_) | EvalVal::Unit | EvalVal::Trap => EvalVal::Trap,
                     };
                 }
                 CicBinOp::Or => {
-                    return match eval_expr_rec(func, lhs, args, ret_val, depth + 1) {
+                    return match child(lhs, CicTy::Bool, nat_overflow) {
                         EvalVal::Bool(true) => EvalVal::Bool(true),
-                        EvalVal::Bool(false) => eval_expr_rec(func, rhs, args, ret_val, depth + 1),
+                        EvalVal::Bool(false) => child(rhs, CicTy::Bool, nat_overflow),
                         EvalVal::Ub => EvalVal::Ub,
                         EvalVal::Int(_) | EvalVal::Uint(_) | EvalVal::Unit | EvalVal::Trap => EvalVal::Trap,
                     };
                 }
                 CicBinOp::Implies => {
-                    return match eval_expr_rec(func, lhs, args, ret_val, depth + 1) {
+                    return match child(lhs, CicTy::Bool, nat_overflow) {
                         EvalVal::Bool(false) => EvalVal::Bool(true),
-                        EvalVal::Bool(true) => eval_expr_rec(func, rhs, args, ret_val, depth + 1),
+                        EvalVal::Bool(true) => child(rhs, CicTy::Bool, nat_overflow),
                         EvalVal::Ub => EvalVal::Ub,
                         EvalVal::Int(_) | EvalVal::Uint(_) | EvalVal::Unit | EvalVal::Trap => EvalVal::Trap,
                     };
@@ -610,16 +708,16 @@ fn eval_expr_rec(
                 | CicBinOp::Eq | CicBinOp::Ne | CicBinOp::Lt | CicBinOp::Le | CicBinOp::Gt | CicBinOp::Ge => {}
             }
 
-            let lv = eval_expr_rec(func, lhs, args, ret_val, depth + 1);
+            let op_ty = func.operand_ty(op, lhs, rhs, expected);
+            let lv = child(lhs, op_ty, nat_overflow);
             if matches!(lv, EvalVal::Ub | EvalVal::Trap) {
                 return lv;
             }
-            let rv = eval_expr_rec(func, rhs, args, ret_val, depth + 1);
+            let rv = child(rhs, op_ty, nat_overflow);
             if matches!(rv, EvalVal::Ub | EvalVal::Trap) {
                 return rv;
             }
-            let op_ty = func.infer_numeric_pair_ty(lhs, rhs, 0);
-            eval_binop(op, lv, rv, op_ty)
+            eval_binop_checked(op, lv, rv, op_ty, nat_overflow)
         }
     }
 }
@@ -685,7 +783,19 @@ fn coerce_to_int(v: EvalVal, width: u8) -> Option<i128> {
     }
 }
 
+#[cfg(test)]
 fn eval_binop(op: CicBinOp, lv: EvalVal, rv: EvalVal, op_ty: CicTy) -> EvalVal {
+    let mut nat_overflow = false;
+    eval_binop_checked(op, lv, rv, op_ty, &mut nat_overflow)
+}
+
+fn eval_binop_checked(
+    op: CicBinOp,
+    lv: EvalVal,
+    rv: EvalVal,
+    op_ty: CicTy,
+    nat_overflow: &mut bool,
+) -> EvalVal {
     // Boolean equality/inequality/comparisons.
     if let (EvalVal::Bool(a), EvalVal::Bool(b)) = (lv, rv) {
         return match op {
@@ -715,14 +825,28 @@ fn eval_binop(op: CicBinOp, lv: EvalVal, rv: EvalVal, op_ty: CicTy) -> EvalVal {
     }
 
     match op_ty {
+        CicTy::Uint(w) if w == 0 || w > 64 => EvalVal::Trap,
+        CicTy::Int(w) if w == 0 || w > 128 => EvalVal::Trap,
         CicTy::Nat => {
             let (Some(a), Some(b)) = (coerce_to_nat(lv), coerce_to_nat(rv)) else {
                 return EvalVal::Trap;
             };
             match op {
-                CicBinOp::Add => EvalVal::Uint(a.saturating_add(b)),
+                CicBinOp::Add => match a.checked_add(b) {
+                    Some(v) => EvalVal::Uint(v),
+                    None => {
+                        *nat_overflow = true;
+                        EvalVal::Uint(u64::MAX)
+                    }
+                },
                 CicBinOp::Sub => EvalVal::Uint(a.saturating_sub(b)),
-                CicBinOp::Mul => EvalVal::Uint(a.saturating_mul(b)),
+                CicBinOp::Mul => match a.checked_mul(b) {
+                    Some(v) => EvalVal::Uint(v),
+                    None => {
+                        *nat_overflow = true;
+                        EvalVal::Uint(u64::MAX)
+                    }
+                },
                 CicBinOp::Div => {
                     if b == 0 {
                         EvalVal::Trap
@@ -742,8 +866,14 @@ fn eval_binop(op: CicBinOp, lv: EvalVal, rv: EvalVal, op_ty: CicTy) -> EvalVal {
                 CicBinOp::BitXor => EvalVal::Uint(a ^ b),
                 CicBinOp::Shl => {
                     if b >= 64 {
+                        if a != 0 {
+                            *nat_overflow = true;
+                        }
                         EvalVal::Uint(0)
                     } else {
+                        if a != 0 && u64::from(a.leading_zeros()) < b {
+                            *nat_overflow = true;
+                        }
                         EvalVal::Uint(a << b)
                     }
                 }
@@ -828,32 +958,27 @@ fn eval_binop(op: CicBinOp, lv: EvalVal, rv: EvalVal, op_ty: CicTy) -> EvalVal {
                     }
                 }
                 CicBinOp::Rem => {
-                    if b == 0 || (a == min_signed(w) && b == -1) {
+                    if b == 0 {
                         EvalVal::Trap
                     } else {
-                        EvalVal::Int(wrap_signed(a % b, w))
+                        // Only division traps on MIN / -1. Its remainder is zero.
+                        EvalVal::Int(a.wrapping_rem(b))
                     }
                 }
                 CicBinOp::BitAnd => EvalVal::Int(wrap_signed(a & b, w)),
                 CicBinOp::BitOr => EvalVal::Int(wrap_signed(a | b, w)),
                 CicBinOp::BitXor => EvalVal::Int(wrap_signed(a ^ b, w)),
+                CicBinOp::Shl if b < 0 || b >= i128::from(w) => EvalVal::Int(0),
                 CicBinOp::Shl => {
-                    if b < 0 || b >= i128::from(w) {
-                        EvalVal::Int(0)
-                    } else {
-                        let sh = u32::try_from(b).unwrap_or(0);
-                        EvalVal::Int(wrap_signed(a.wrapping_shl(sh), w))
-                    }
+                    let sh = u32::try_from(b).unwrap_or(0);
+                    EvalVal::Int(wrap_signed(a.wrapping_shl(sh), w))
+                }
+                CicBinOp::Shr if b < 0 || b >= i128::from(w) => {
+                    EvalVal::Int(if a < 0 { -1 } else { 0 })
                 }
                 CicBinOp::Shr => {
-                    if b < 0 {
-                        EvalVal::Int(0)
-                    } else if b >= i128::from(w) {
-                        EvalVal::Int(if a < 0 { -1 } else { 0 })
-                    } else {
-                        let sh = u32::try_from(b).unwrap_or(0);
-                        EvalVal::Int(wrap_signed(a.wrapping_shr(sh), w))
-                    }
+                    let sh = u32::try_from(b).unwrap_or(0);
+                    EvalVal::Int(a.wrapping_shr(sh))
                 }
                 CicBinOp::Eq => EvalVal::Bool(a == b),
                 CicBinOp::Ne => EvalVal::Bool(a != b),
@@ -1004,6 +1129,9 @@ fn corner_values_for_ty<'a>(
                 0i128,
                 1,
                 2,
+                // Keep MIN and -1 inside the 16-by-16 binary corner grid.
+                min,
+                -1,
                 3,
                 4,
                 5,
@@ -1013,14 +1141,12 @@ fn corner_values_for_ty<'a>(
                 10,
                 15,
                 16,
-                -1,
                 -2,
                 -3,
                 -4,
                 -7,
                 -8,
                 -10,
-                min,
                 min.saturating_add(1),
                 max,
                 max.saturating_sub(1),
@@ -1210,7 +1336,7 @@ fn visit_test_inputs<T>(
 
 fn requires_hold(func: &CicFn<'_>, args: &[EvalVal]) -> bool {
     for &req in func.requires.as_slice() {
-        if eval_expr(func, req, args, None) != EvalVal::Bool(true) {
+        if eval_expr_checked(func, req, args, None) != Some(EvalVal::Bool(true)) {
             return false;
         }
     }
@@ -1245,7 +1371,9 @@ pub fn falsify_fn<'a>(
         if !requires_hold(func, args) {
             return None;
         }
-        let out = eval_fn(func, args);
+        let Some(out) = eval_fn_checked(func, args) else {
+            return None;
+        };
         if func.is_theorem {
             if out != EvalVal::Bool(true) {
                 return Some(with alloc = alloc {
@@ -1267,7 +1395,9 @@ pub fn falsify_fn<'a>(
                 });
             }
             for (i, &ens) in func.ensures.as_slice().iter().enumerate() {
-                let ok = eval_expr(func, ens, args, Some(out));
+                let Some(ok) = eval_expr_checked(func, ens, args, Some(out)) else {
+                    return None;
+                };
                 if ok != EvalVal::Bool(true) {
                     return Some(with alloc = alloc {
                         Counterexample::new(args, out, format_args!(
@@ -1312,12 +1442,16 @@ pub fn falsify_refinement<'a>(
         if !requires_hold(before, args) {
             return None;
         }
-        let b_val = eval_fn(before, args);
+        let Some(b_val) = eval_fn_checked(before, args) else {
+            return None;
+        };
         if b_val == EvalVal::Ub {
             // Any outcome refines UB.
             return None;
         }
-        let a_val = eval_fn(after, args);
+        let Some(a_val) = eval_fn_checked(after, args) else {
+            return None;
+        };
         if a_val != b_val {
             return Some(with alloc = alloc {
                 Counterexample::new(args, a_val, format_args!(
@@ -1777,19 +1911,16 @@ pub fn lower_expr_to_cic<'a>(
     param_fvars: &[ExprId],
     ret_expr: Option<ExprId>,
 ) -> Result<ExprId, KernelError> {
-    if expr_id == func.body && matches!(func.expr(expr_id), Some(CicExpr::UintLit(_))) {
-        return lower_expr_with_expected_ty(
-            env, prelude, func, expr_id, func.ret_ty, param_fvars, ret_expr, 0,
-        );
-    }
-    lower_expr_rec(env, prelude, func, expr_id, param_fvars, ret_expr, 0)
+    let expected = if expr_id == func.body { func.ret_ty } else { func.infer_expr_ty(expr_id) };
+    lower_expr_with_expected_ty(env, prelude, func, expr_id, expected, param_fvars, ret_expr, 0)
 }
 
-fn lower_expr_rec<'a>(
+fn lower_expr_with_expected_ty<'a>(
     env: &mut KernelEnv<'a>,
     prelude: &Prelude,
     func: &CicFn<'_>,
     expr_id: CicExprId,
+    expected: CicTy,
     param_fvars: &[ExprId],
     ret_expr: Option<ExprId>,
     depth: u32,
@@ -1800,6 +1931,13 @@ fn lower_expr_rec<'a>(
     let Some(expr) = func.expr(expr_id) else {
         return Err(KernelError::LooseBVar(expr_id.0));
     };
+    let actual = func.infer_expr_ty(expr_id);
+    if expected.is_bool() != actual.is_bool() || actual == CicTy::Unit {
+        return Err(KernelError::TypeMismatch {
+            expected: lower_ty_to_cic(env, prelude, expected),
+            got: lower_ty_to_cic(env, prelude, actual),
+        });
+    }
     match expr {
         CicExpr::Param(i) => param_fvars
             .get(idx(i))
@@ -1807,22 +1945,19 @@ fn lower_expr_rec<'a>(
             .ok_or(KernelError::LooseBVar(i)),
         CicExpr::Result => ret_expr.ok_or(KernelError::LooseBVar(u32::MAX)),
         CicExpr::BoolLit(b) => Ok(prelude.mk_bool(env, b)),
-        CicExpr::UintLit(n) => {
-            if func.ret_ty == CicTy::Nat
-                && func.params.as_slice().iter().all(|p| p.ty == CicTy::Nat)
-            {
-                Ok(cic_nat(env, prelude, n))
-            } else {
-                Ok(cic_word_lit(env, prelude, n))
-            }
+        CicExpr::IntLit(n) if expected == CicTy::Nat => {
+            let u = if n <= 0 { 0 } else { u64::try_from(n).unwrap_or(u64::MAX) };
+            Ok(cic_nat(env, prelude, u))
         }
+        CicExpr::UintLit(n) if expected == CicTy::Nat => Ok(cic_nat(env, prelude, n)),
+        CicExpr::UintLit(n) => Ok(cic_word_lit(env, prelude, n)),
         CicExpr::IntLit(n) => Ok(cic_word_lit(env, prelude, low_u64_of_i128(n))),
         CicExpr::Trap | CicExpr::Ub => Err(KernelError::TypeMismatch {
             expected: lower_ty_to_cic(env, prelude, func.ret_ty),
             got: env.mk_const(prelude.ty_outcome, &[]),
         }),
         CicExpr::UnOp { op, arg } => {
-            let arg_ty = func.infer_expr_ty(arg);
+            let arg_ty = expected;
             if op == CicUnOp::Neg || !arg_ty.is_bool() {
                 return Err(KernelError::TypeMismatch {
                     expected: env.mk_const(prelude.ty_bool, &[]),
@@ -1843,7 +1978,17 @@ fn lower_expr_rec<'a>(
             Ok(env.mk_app(c, a))
         }
         CicExpr::BinOp { op, lhs, rhs } => {
-            let pair_ty = func.infer_numeric_pair_ty(lhs, rhs, 0);
+            let pair_ty = func.operand_ty(op, lhs, rhs, expected);
+            // Word is an unbounded natural. It has neither signed order
+            // nor fixed-width truncation, underflow or sign-filling shifts.
+            if (pair_ty.is_signed() && op.is_comparison())
+                || (pair_ty.is_word() && matches!(op, CicBinOp::Shl | CicBinOp::Shr | CicBinOp::Sub))
+            {
+                return Err(KernelError::TypeMismatch {
+                    expected: lower_ty_to_cic(env, prelude, pair_ty),
+                    got: env.mk_const(prelude.ty_nat, &[]),
+                });
+            }
             // The prelude only models unsigned division, totalized at zero.
             // Require a divisor that stays positive at the operand width.
             if matches!(op, CicBinOp::Div | CicBinOp::Rem)
@@ -1893,7 +2038,7 @@ fn lower_expr_rec<'a>(
                 ret_expr,
                 depth + 1,
             )?;
-            let branch_ty = func.infer_expr_ty(expr_id);
+            let branch_ty = expected;
             let t = lower_expr_with_expected_ty(
                 env,
                 prelude,
@@ -1928,40 +2073,6 @@ fn lower_expr_rec<'a>(
                 }
             }
         }
-    }
-}
-
-fn lower_expr_with_expected_ty<'a>(
-    env: &mut KernelEnv<'a>,
-    prelude: &Prelude,
-    func: &CicFn<'_>,
-    expr_id: CicExprId,
-    expected: CicTy,
-    param_fvars: &[ExprId],
-    ret_expr: Option<ExprId>,
-    depth: u32,
-) -> Result<ExprId, KernelError> {
-    if depth > MAX_EVAL_DEPTH {
-        return Err(KernelError::DepthExceeded);
-    }
-    let actual = func.infer_expr_ty(expr_id);
-    if expected.is_bool() != actual.is_bool() || actual == CicTy::Unit {
-        return Err(KernelError::TypeMismatch {
-            expected: lower_ty_to_cic(env, prelude, expected),
-            got: lower_ty_to_cic(env, prelude, actual),
-        });
-    }
-    match func.expr(expr_id) {
-        Some(CicExpr::IntLit(n)) if expected == CicTy::Nat => {
-            let u = if n <= 0 { 0 } else { u64::try_from(n).unwrap_or(u64::MAX) };
-            Ok(cic_nat(env, prelude, u))
-        }
-        Some(CicExpr::UintLit(n)) if expected == CicTy::Nat => Ok(cic_nat(env, prelude, n)),
-        Some(CicExpr::IntLit(n)) => Ok(cic_word_lit(env, prelude, low_u64_of_i128(n))),
-        Some(CicExpr::UintLit(n)) => Ok(cic_word_lit(env, prelude, n)),
-        Some(CicExpr::Param(_) | CicExpr::Result | CicExpr::BoolLit(_) | CicExpr::UnOp { .. }
-            | CicExpr::BinOp { .. } | CicExpr::Select { .. } | CicExpr::Trap | CicExpr::Ub)
-        | None => lower_expr_rec(env, prelude, func, expr_id, param_fvars, ret_expr, depth),
     }
 }
 
@@ -2132,6 +2243,12 @@ pub fn lower_fn_to_prop_cic<'a>(
     prelude: &Prelude,
     func: &CicFn<'_>,
 ) -> Result<ExprId, KernelError> {
+    if !func.check_refinement(RefinementMode::Contract, true) {
+        return Err(KernelError::TypeMismatch {
+            expected: lower_ty_to_cic(env, prelude, func.ret_ty),
+            got: env.mk_const(prelude.ty_outcome, &[]),
+        });
+    }
     let params = lower_params(env, prelude, func);
 
     let body_cic = lower_expr_to_cic(env, prelude, func, func.body, params.exprs(), None)?;
@@ -2236,6 +2353,116 @@ mod tests {
 
         let satisfiable = with alloc = a { check_vacuity(&f, 256, 0) };
         assert!(!satisfiable, "x > 10 && x < 5 must be flagged vacuous");
+    }
+
+    #[test]
+    fn typed_bodies_and_select_supply_literal_widths() {
+        let a = alloc();
+        for w in [1u8, 8, 32, 64] {
+            let mut f = CicFn::new_in("signed", CicTy::Int(w), a);
+            let lhs = f.push_expr(CicExpr::IntLit(min_signed(w)));
+            let rhs = f.push_expr(CicExpr::IntLit(-1));
+            for (op, expected) in [(CicBinOp::Div, EvalVal::Trap), (CicBinOp::Rem, EvalVal::Int(0))] {
+                let body = f.push_expr(CicExpr::BinOp { op, lhs, rhs });
+                f.set_body(body);
+                assert!(f.refinement_well_formed());
+                assert_eq!(eval_fn(&f, &[]), expected);
+            }
+        }
+
+        let mut f = CicFn::new_in("narrow", CicTy::Uint(8), a);
+        f.add_param("x", CicTy::Uint(8));
+        let x = f.push_expr(CicExpr::Param(0));
+        let cond = f.push_expr(CicExpr::BoolLit(true));
+        let zero = f.push_expr(CicExpr::UintLit(0));
+        let ones = f.push_expr(CicExpr::UnOp { op: CicUnOp::BitNot, arg: zero });
+        let select = f.push_expr(CicExpr::Select { cond, then_val: ones, else_val: x });
+        f.set_body(select);
+        assert_eq!(f.infer_expr_ty(select), CicTy::Uint(8));
+        assert_eq!(eval_fn(&f, &[EvalVal::Uint(0)]), EvalVal::Uint(255));
+        let one = f.push_expr(CicExpr::UintLit(1));
+        let sum = f.push_expr(CicExpr::BinOp { op: CicBinOp::Add, lhs: select, rhs: one });
+        f.set_body(sum);
+        assert_eq!(eval_fn(&f, &[EvalVal::Uint(0)]), EvalVal::Uint(0));
+    }
+
+    #[test]
+    fn signed_min_remainder_and_division_have_distinct_traps() {
+        for w in [1u8, 8, 32, 64] {
+            let ty = CicTy::Int(w);
+            let min = EvalVal::Int(min_signed(w));
+            let neg_one = EvalVal::Int(-1);
+            assert_eq!(eval_binop(CicBinOp::Div, min, neg_one, ty), EvalVal::Trap);
+            assert_eq!(eval_binop(CicBinOp::Rem, min, neg_one, ty), EvalVal::Int(0));
+            for op in [CicBinOp::Div, CicBinOp::Rem] {
+                assert_eq!(eval_binop(op, min, EvalVal::Int(0), ty), EvalVal::Trap);
+                assert_eq!(eval_binop(op, EvalVal::Uint(1), EvalVal::Uint(0), CicTy::Uint(w)),
+                    EvalVal::Trap);
+            }
+        }
+    }
+
+    #[test]
+    fn binary_corner_grid_includes_signed_division_overflow() {
+        let a = alloc();
+        with alloc = a {
+            for w in [8u8, 32, 64] {
+                let corners = corner_values_for_ty(CicTy::Int(w), &[]);
+                let grid = &corners.0.as_slice()[..16];
+                assert!(grid.contains(&EvalVal::Int(min_signed(w))));
+                assert!(grid.contains(&EvalVal::Int(-1)));
+            }
+        }
+    }
+
+    #[test]
+    fn nat_overflow_samples_do_not_spuriously_refute_unbounded_nat_theorems() {
+        let a = alloc();
+        // `x + u64::MAX - u64::MAX == x` overflows `u64` at `x = 1` (in Nat corners).
+        let mut f_add = CicFn::new_in("nat_add_sub_max", CicTy::Bool, a);
+        let x = f_add.add_param("x", CicTy::Nat);
+        let px = f_add.push_expr(CicExpr::Param(x));
+        let max_lit = f_add.push_expr(CicExpr::UintLit(u64::MAX));
+        let plus = f_add.push_expr(CicExpr::BinOp { op: CicBinOp::Add, lhs: px, rhs: max_lit });
+        let diff = f_add.push_expr(CicExpr::BinOp { op: CicBinOp::Sub, lhs: plus, rhs: max_lit });
+        let eq = f_add.push_expr(CicExpr::BinOp { op: CicBinOp::Eq, lhs: diff, rhs: px });
+        f_add.set_body(eq);
+        f_add.set_theorem(true);
+        assert_eq!(eval_fn_checked(&f_add, &[EvalVal::Uint(1)]), None);
+        assert!(with alloc = a { falsify_fn(&f_add, 128, 0) }.is_none());
+
+        // `(x << 64) >> 64 == x` overflows `u64` at `x = 1` (in Nat corners).
+        let mut f_shl = CicFn::new_in("nat_shl_shr_64", CicTy::Bool, a);
+        let x2 = f_shl.add_param("x", CicTy::Nat);
+        let px2 = f_shl.push_expr(CicExpr::Param(x2));
+        let s64 = f_shl.push_expr(CicExpr::UintLit(64));
+        let shl = f_shl.push_expr(CicExpr::BinOp { op: CicBinOp::Shl, lhs: px2, rhs: s64 });
+        let shr = f_shl.push_expr(CicExpr::BinOp { op: CicBinOp::Shr, lhs: shl, rhs: s64 });
+        let eq2 = f_shl.push_expr(CicExpr::BinOp { op: CicBinOp::Eq, lhs: shr, rhs: px2 });
+        f_shl.set_body(eq2);
+        f_shl.set_theorem(true);
+        assert_eq!(eval_fn_checked(&f_shl, &[EvalVal::Uint(1)]), None);
+        assert!(with alloc = a { falsify_fn(&f_shl, 128, 0) }.is_none());
+    }
+
+    #[test]
+    fn raw_word_shifts_use_unsigned_counts_and_sign_fill() {
+        for w in [1u8, 8, 32, 64] {
+            let min = EvalVal::Int(min_signed(w));
+            let one = EvalVal::Uint(1);
+            let sign = EvalVal::Uint(1u64 << (w - 1));
+            let last = EvalVal::Uint(u64::from(w - 1));
+            assert_eq!(eval_binop(CicBinOp::Shl, one, last, CicTy::Uint(w)), sign);
+            assert_eq!(eval_binop(CicBinOp::Shr, sign, last, CicTy::Uint(w)), one);
+            assert_eq!(eval_binop(CicBinOp::Shr, min, last, CicTy::Int(w)), EvalVal::Int(-1));
+            for count in [u64::from(w), (u64::from(w) + 1).min(mask_u64(w)), mask_u64(w)] {
+                let rhs = EvalVal::Uint(count);
+                assert_eq!(eval_binop(CicBinOp::Shl, one, rhs, CicTy::Uint(w)), EvalVal::Uint(0));
+                assert_eq!(eval_binop(CicBinOp::Shr, sign, rhs, CicTy::Uint(w)), EvalVal::Uint(0));
+                assert_eq!(eval_binop(CicBinOp::Shl, min, rhs, CicTy::Int(w)), EvalVal::Int(0));
+                assert_eq!(eval_binop(CicBinOp::Shr, min, rhs, CicTy::Int(w)), EvalVal::Int(-1));
+            }
+        }
     }
 
     #[test]

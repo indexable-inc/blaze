@@ -2,7 +2,7 @@
   "crate": "blaze-cert",
   "status": "clean",
   "wave": 2,
-  "last_pr": 3936,
+  "last_pr": 3976,
   "fixed": [
     {
       "pr": 3870,
@@ -43,18 +43,36 @@
         "crates/blaze-cert/src/emit_tests.rs",
         "crates/blaze-cert/src/tests.rs"
       ]
+    },
+    {
+      "pr": 3976,
+      "lane": "H106",
+      "severity": "P0",
+      "summary": "Close tv.rs / cic_ir.rs signed MIN % -1 divergence against blaze-lir/src/arith.rs (#3934) and harden cross-crate crypto/trust seam",
+      "mechanism": "Aligned AirOp::SRem in tv.rs (concrete eval_binop and SMT-LIB2 emit_func_smt using divisor-zero-only trap guard, matching SMT-LIB2 bvsrem(INT_MIN, -1) == 0 across widths 1..=64) and signed CicBinOp::Rem in cic_ir.rs with blaze-lir/src/arith.rs (SDiv traps on b == 0 || (INT_MIN, -1); SRem traps only on b == 0 and evaluates MIN % -1 to 0). Fixed masked constant/dynamic shift width-reduction and 1-bit/multi-param edge sweeps in tv.rs, signed overshift sign-fill, narrow literal typing, signed MIN/-1 binary corner coverage, exact contract/parameter-fact word guards, and unbounded Nat u64-overflow falsifier tracking in cic_ir.rs and cic_solver.rs. Deduplicated type_borrow_cert::digests_equal_ct onto pcc::digests_equal_ct (black_box CT), added Sha512::finalize_and_clear with private clear() wired into Ed25519SigningKey plus black_box CT masks in blaze-security/src/signing.rs, and audited bv_lrat, blaze-blake3, blaze-sha256, blaze-sha1, blaze-rng, and remaining blaze-security modules clean.",
+      "files": [
+        "crates/blaze-cert/src/tv.rs",
+        "crates/blaze-cert/src/cic_ir.rs",
+        "crates/blaze-cert/src/cic_solver.rs",
+        "crates/blaze-cert/src/type_borrow_cert.rs",
+        "crates/blaze-ed25519/src/lib.rs",
+        "crates/blaze-ed25519/src/sha512.rs",
+        "crates/blaze-security/src/signing.rs",
+        "crates/blaze-sha1/src/tests.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Self-contained #![no_std] #![forbid(unsafe_code)] proof-carrying certificate checker/emitter, Lean kernel, and formal gate; clean after H7A (#3870), H46 (#3912), and H78 (#3936)."
+    "notes": "Self-contained #![no_std] #![forbid(unsafe_code)] proof-carrying certificate checker/emitter, Lean kernel, and formal gate; clean after H7A (#3870), H46 (#3912), H78 (#3936), and H106 (#3976)."
   },
   "conclusions": [
     "k-induction certificate verification checks every base step 0..k (#3870).",
     "Lean kernel, CIC/SMT lowering, BV-LRAT caps, constant-time PCC digests, and O(N) opt_gate DAG checks are hardened by construction (#3912).",
     "Auto-trait certificate emission and checking match blaze-solve #3887 with zero split-brain divergence across &T: Send <-> T: Sync, raw-pointer Send/Sync exclusions, unconditional pointer/ref Unpin, PhantomData, immovable ADTs, scoped impls, higher-ranked impl where-clauses, opaque bounds/hidden reads, and closure capture sentinels (#3936).",
-    "Zero open P0/P1 issues remain after Wave-2 hardening and cross-crate sync (#3912, #3936)."
+    "Arithmetic translation validation (tv.rs, cic_ir.rs, cic_solver.rs, bv_lrat.rs) matches blaze-lir/src/arith.rs on signed MIN / -1 -> Trap vs MIN % -1 -> Ok(0), boundary/dynamic shifts, signed overshift sign-fill, exact word contract lowering, and unbounded Nat overflow falsification; cross-crate crypto/trust seam across blaze-cert, blaze-security, blaze-ed25519, blaze-blake3, blaze-sha1, blaze-sha256, and blaze-rng is hardened by construction (#3976).",
+    "Zero open P0/P1 issues remain after Wave-2 hardening and cross-crate sync (#3912, #3936, #3976)."
   ]
 }

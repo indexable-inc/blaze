@@ -9,9 +9,10 @@
 //! public values (the key, the message, the signature), so it needs no secret-independent
 //! timing, no zeroing of memory and no defence against a side channel: variable-time code
 //! (signed-digit windows, early exits, branches on the data) is sound, and that is what makes it
-//! small enough to own. Signing handles a secret and needs all of those; the writer of the cache
-//! is CI, which signs with its own tooling, so blaze never signs. Nor is there batch
-//! verification: a reader checks one head per namespace per command.
+//! small enough to own. Signing handles a secret and needs all of those protections.
+//! `blaze-security` implements signing separately in `signing::Ed25519SigningKey`.
+//! CI signs cache heads with its own tooling. This crate omits batch verification because
+//! a reader checks one head per namespace per command.
 //!
 //! # What is checked, in order
 //!

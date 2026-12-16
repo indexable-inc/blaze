@@ -332,7 +332,7 @@ impl ExtPoint {
             acc = acc.add(&acc);
             let added = acc.add(&base);
             let b = u64::from((scalar[bit / 8] >> (bit % 8)) & 1);
-            let mask = 0u64.wrapping_sub(b);
+            let mask = core::hint::black_box(0u64.wrapping_sub(b));
             acc = ExtPoint::ct_select(mask, &acc, &added);
         }
         acc
@@ -378,7 +378,7 @@ fn reduce_512_mod_l(bytes: &[u8; 64]) -> [u64; 4] {
             (rem[3] << 1) | (rem[2] >> 63),
         ];
         let (subbed, borrow) = sub_4(&rem, &SCALAR_L);
-        let mask = 0u64.wrapping_sub(u64::from(!borrow));
+        let mask = core::hint::black_box(0u64.wrapping_sub(u64::from(!borrow)));
         rem = [
             (rem[0] & !mask) | (subbed[0] & mask),
             (rem[1] & !mask) | (subbed[1] & mask),
@@ -473,7 +473,7 @@ impl Ed25519SigningKey {
         let mut h = Sha512::new();
         h.update(&seed);
         scrub_bytes(&mut seed);
-        let mut digest = h.finalize();
+        let mut digest = h.finalize_and_clear();
         let mut clamped = [0u8; 32];
         clamped.copy_from_slice(&digest[0..32]);
         clamped[0] &= 248;
@@ -508,7 +508,7 @@ impl Ed25519SigningKey {
         for part in parts {
             h1.update(part);
         }
-        let mut r_digest = h1.finalize();
+        let mut r_digest = h1.finalize_and_clear();
         let mut r_limbs = reduce_512_mod_l(&r_digest);
         scrub_bytes(&mut r_digest);
         let mut r_bytes_scalar = scalar_to_32(&r_limbs);

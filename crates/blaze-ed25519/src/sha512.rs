@@ -211,6 +211,29 @@ impl Sha512 {
     /// The digest: padding (section 5.1.2: a one bit, zeros, the length in bits as 128 bits
     /// big-endian), then the state big-endian.
     pub fn finalize(mut self) -> [u8; DIGEST_LEN] {
+        self.finish_inner()
+    }
+
+    /// Computes the digest and best-effort scrubs the internal chaining state and block buffer
+    /// (for callers hashing secret key material such as Ed25519 seeds or nonce prefixes).
+    pub fn finalize_and_clear(mut self) -> [u8; DIGEST_LEN] {
+        let out = self.finish_inner();
+        self.clear();
+        out
+    }
+
+    /// Best-effort zeroes the internal chaining state, buffered block, and counters.
+    /// Private so callers cannot reuse a zero-IV hasher after scrubbing; use [`Self::finalize_and_clear`].
+    fn clear(&mut self) {
+        self.state.fill(0);
+        self.buffer.fill(0);
+        self.buffered = 0;
+        self.fed = 0;
+        core::hint::black_box(&*self);
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn finish_inner(&mut self) -> [u8; DIGEST_LEN] {
         let bits = self.fed * 8;
         self.buffer[self.buffered] = 0x80;
         self.buffer[self.buffered + 1..].fill(0);
@@ -287,4 +310,22 @@ pub fn hash_384(input: &[u8]) -> [u8; SHA384_DIGEST_LEN] {
     let mut hasher = Sha384::new();
     hasher.update(input);
     hasher.finalize()
+}
+
+#[cfg(test)]
+mod clear_tests {
+    use super::*;
+
+    #[test]
+    fn clear_zeroes_state_and_buffered_secret_bytes() {
+        let mut hasher = Sha512::new();
+        hasher.update(&[0xa5u8; 32]);
+        let expected = hasher.clone().finalize();
+        assert_eq!(hasher.clone().finalize_and_clear(), expected);
+        hasher.clear();
+        assert_eq!(hasher.state, [0u64; 8]);
+        assert_eq!(hasher.buffer, [0u8; BLOCK_LEN]);
+        assert_eq!(hasher.buffered, 0);
+        assert_eq!(hasher.fed, 0);
+    }
 }

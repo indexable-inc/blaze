@@ -724,16 +724,6 @@ fn hash_step(h: &mut blaze_blake3::Hasher, step: CertStep) {
     }
 }
 
-fn digests_equal_ct(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    let mut i = 0usize;
-    while i < 32 {
-        diff |= a[i] ^ b[i];
-        i += 1;
-    }
-    diff == 0
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LocalState {
     Uninitialized,
@@ -835,7 +825,7 @@ pub fn verify_type_borrow_cert(cert: &TypeBorrowCert) -> Result<CertProofToken, 
     }
 
     let expected_digest = compute_type_borrow_cert_digest(cert);
-    if !digests_equal_ct(&expected_digest, &cert.blake3_digest) {
+    if !crate::pcc::digests_equal_ct(&expected_digest, &cert.blake3_digest) {
         return Err(CertViolation::DigestMismatch);
     }
 
