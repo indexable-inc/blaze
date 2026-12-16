@@ -1,8 +1,7 @@
 //! The layout questions the evaluator asks (consteval.md, "Layout"), answered by the one home
 //! of layout, blaze-build's (`blaze_build::layout`, the build-support lane's), so compile time
 //! and run time lay a value out the same way. [`Layout`] is the seam the machine reads through:
-//! blaze-build's [`Layouts`] implements it here; nothing in this crate computes a size or an
-//! offset itself.
+//! blaze-build's [`Layouts`] implements it here, including the prefixes of dynamic tails.
 //!
 //! One [`Layouts`] lives as long as its unit and target, beside the ground table its ids are
 //! of: the driver passes the same pair to every evaluation of the unit. An enum's explicit
@@ -49,6 +48,14 @@ pub trait Layout {
     }
     /// Size and alignment (log 2) of a sized ground type.
     fn size_align(&mut self, ty: PTy, cx: &mut LayoutCx<'_, '_>) -> Result<(u64, u8), Stop>;
+    /// Full extent including any prefix and trailing padding. None means overflow.
+    fn slice_size(&mut self, ty: PTy, len: u64, cx: &mut LayoutCx<'_, '_>) -> Result<Option<u64>, Stop>;
+    /// Full extent of a trait object or struct ending in one, given its concrete layout.
+    fn dyn_size(&mut self, ty: PTy, concrete: (u64, u8), cx: &mut LayoutCx<'_, '_>) -> Result<Option<u64>, Stop>;
+    /// Static alignment requirement of a dereferenced place, including DST prefixes.
+    fn place_align(&mut self, ty: PTy, cx: &mut LayoutCx<'_, '_>) -> Result<u8, Stop> {
+        Ok(self.size_align(ty, cx)?.1)
+    }
     /// The offset of field `field` (declaration order) of variant `variant` (0 for a struct,
     /// a union or a tuple).
     fn field_offset(&mut self, ty: PTy, variant: u32, field: u32, cx: &mut LayoutCx<'_, '_>) -> Result<u64, Stop>;
@@ -113,6 +120,35 @@ impl<A: Allocator + Clone> Layout for Layouts<A> {
             return Err(Stop::Refused(Refusal::Unsupported { what: "a value of an unsized type" }));
         }
         Ok((l.size, l.align))
+    }
+
+    fn slice_size(&mut self, ty: PTy, len: u64, cx: &mut LayoutCx<'_, '_>) -> Result<Option<u64>, Stop> {
+        let id = self.of(ty, cx).map_err(|e| stop(&e))?;
+        if !matches!(self.get(id).tail, blaze_build::layout::Tail::Slice { .. }) {
+            return Err(Refusal::Malformed { what: "length metadata without a slice or str tail" }.into());
+        }
+        Ok(self.size_of_val(id, len))
+    }
+
+    fn dyn_size(&mut self, ty: PTy, concrete: (u64, u8), cx: &mut LayoutCx<'_, '_>) -> Result<Option<u64>, Stop> {
+        let id = self.of(ty, cx).map_err(|e| stop(&e))?;
+        let chain = self.dyn_chain(id).ok_or(Refusal::Malformed { what: "vtable metadata without a dyn tail" })?;
+        // Evaluate blaze-build's dyn_tail::size_and_align from the innermost tail out.
+        let round = |n: u64, align: u8| {
+            let mask = 1u64.checked_shl(u32::from(align))? - 1;
+            Some(n.checked_add(mask)? & !mask)
+        };
+        let extent = chain.levels().iter().rev().try_fold(concrete, |(size, align), level| {
+            let end = round(level.tail_at, align)?.checked_add(size)?;
+            let align = align.max(level.align);
+            Some((round(end, align)?, align))
+        });
+        Ok(extent.map(|(size, _)| size).filter(|&size| size <= blaze_build::layout::MAX_SIZE))
+    }
+
+    fn place_align(&mut self, ty: PTy, cx: &mut LayoutCx<'_, '_>) -> Result<u8, Stop> {
+        let id = self.of(ty, cx).map_err(|e| stop(&e))?;
+        Ok(self.get(id).align)
     }
 
     fn field_offset(&mut self, ty: PTy, variant: u32, field: u32, cx: &mut LayoutCx<'_, '_>) -> Result<u64, Stop> {

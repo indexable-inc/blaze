@@ -220,6 +220,15 @@ pub fn len_of<'a, A: core::alloc::Allocator>(record: &ConstRecord<A>) -> Result<
         return Err(Refusal::PointerAsInt);
     }
     let b: [u8; 8] = root.bytes.as_slice().try_into().map_err(|_| Refusal::Malformed { what: "a length that is not 8 bytes" })?;
+    if record.init_masks.len() != record.data.allocs.len() {
+        return Err(Refusal::Malformed { what: "a length record with mismatched initialization masks" });
+    }
+    let &[mask] = record.init_masks[0].as_slice() else {
+        return Err(Refusal::Malformed { what: "a length without exactly one initialization word" });
+    };
+    if mask & 0xff != 0xff {
+        return Err(Refusal::Uninit { offset: u64::from(mask.trailing_ones()) });
+    }
     Ok(u64::from_le_bytes(b))
 }
 
@@ -585,6 +594,11 @@ struct Place {
 
 impl Place {
     #[inline(always)]
+    fn offset_align(self) -> u8 {
+        if self.offset == 0 { u8::MAX } else { u8::try_from(self.offset.trailing_zeros()).unwrap_or(u8::MAX) }
+    }
+
+    #[inline(always)]
     fn of(ptr: Pointer) -> Place {
         Place { alloc: ptr.alloc.0, meta_alloc: NO_ALLOC, offset: ptr.offset, meta: 0 }
     }
@@ -655,6 +669,9 @@ enum Out {
     Pair(Pair),
     Mem(Pointer),
     Place(Place),
+    /// Keep the original pointee alignment and offset alignment across field/index projections.
+    /// Forming a raw address requires no load, even through an unaligned pointer.
+    Indirect(Place, u8, u8),
 }
 
 const _: () = assert!(core::mem::size_of::<Val>() <= 32);
@@ -682,7 +699,7 @@ impl Out {
             Out::Ptr(p) => Val::Ptr(p),
             Out::Pair(p) => Val::Pair(p),
             Out::Mem(p) => Val::Mem(p),
-            Out::Place(_) => return None,
+            Out::Place(_) | Out::Indirect(..) => return None,
         })
     }
 }
@@ -747,6 +764,14 @@ enum Flow {
 
 const _: () = assert!(core::mem::size_of::<Flow>() <= 8);
 
+/// A relocation only names the item. A direct path also supplies its declared type.
+#[derive(Clone, Copy)]
+enum StaticLayout {
+    Relocation,
+    Declared(PTy),
+    Known(u64, u8),
+}
+
 /// The machine's working storage, kept in [`Codes`] between evaluations of its unit and
 /// borrowed in place (`&mut Work`): each evaluation empties them and keeps their room, so
 /// after the first few nothing grows and nothing moves by value.
@@ -759,7 +784,7 @@ pub(crate) struct Work<K: Allocator + Copy> {
     decoded: HashMap<RecordKey, AllocId, K>,
     /// Queue of reachable allocations and their indices in the result record.
     order: IndexSet<AllocId, K>,
-    statics: HashMap<ItemKey, AllocId, K>,
+    statics: HashMap<ItemKey, (AllocId, StaticLayout), K>,
     fns: HashMap<InstanceKey, (Instance, AllocId), K>,
     vtables: HashMap<VtableKey, (VtableRef, AllocId), K>,
     /// Cached immutable string/byte-string literal allocations by `(code_idx << 32) | pc`.
@@ -924,15 +949,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             false => Held::Copied,
         };
         let checked = self.validate_value(v, ret)?;
-        let data = self.intern(checked, held)?;
-        data.check().map_err(|_| malformed("a record that breaks blaze-build's data form"))?;
-        let mut reads = Vec::with_capacity_in(self.work.reads.len(), self.alloc);
-        reads.extend(self.work.reads.iter().copied());
-        reads.sort_unstable();
-        let fns = self.fns_named(&data)?;
-        let vtables = self.vtables_named(&data)?;
-        let type_ids = self.type_ids_named(&data);
-        Ok(ConstRecord { key, data, reads, fns, vtables, type_ids })
+        self.intern(key, checked, held)
     }
 
     /// The `TypeId`s `data`'s bytes hold ([`ConstTypeId`]), sorted by bits, each once: every
@@ -1090,11 +1107,35 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     }
 
     #[inline(always)]
-    fn place(&self, base: u32, r: Reg) -> R<'a, Place> {
+    fn projected_place(&self, base: u32, r: Reg) -> R<'a, Place> {
         match self.work.regs[(base + r) as usize] {
-            Out::Place(p) => Ok(p),
+            Out::Place(p) | Out::Indirect(p, ..) => Ok(p),
             Out::Zst | Out::Int(_) | Out::Int128(_) | Out::Ptr(_) | Out::Pair(_) | Out::Mem(_) => Err(malformed("a value where a place was asked")),
         }
+    }
+
+    fn project(&mut self, base: u32, dst: Reg, src: Reg, next: Place) {
+        let out = if let Out::Indirect(_, required, offset_align) = self.work.regs[(base + src) as usize] {
+            Out::Indirect(next, required, offset_align)
+        } else {
+            Out::Place(next)
+        };
+        self.set(base, dst, out);
+    }
+
+    /// A load/store through a pointer requires the alignment of the dereferenced
+    /// type, even for a byte field. Packed fields impose no additional alignment.
+    fn place(&mut self, base: u32, r: Reg) -> R<'a, Place> {
+        let pl = self.projected_place(base, r)?;
+        if let Out::Indirect(_, required, offset_align) = self.work.regs[(base + r) as usize] {
+            if pl.alloc == NO_ALLOC {
+                // The load/store separately checks the projected place's extent.
+                self.typed_access(pl, 0, required)?;
+            } else {
+                self.allocated_access(pl.ptr()?, 0, required, offset_align)?;
+            }
+        }
+        Ok(pl)
     }
 
     #[inline(always)]
@@ -1104,7 +1145,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             Out::Int(1) => Ok(true),
             Out::Int(v) => Err(Stop::Refused(Refusal::InvalidBool { value: u128::from(v) })),
             Out::Int128([lo, hi]) => Err(Stop::Refused(Refusal::InvalidBool { value: u128::from(lo) | (u128::from(hi) << 64) })),
-            Out::Zst | Out::Ptr(_) | Out::Pair(_) | Out::Mem(_) | Out::Place(_) => Err(malformed("a condition that is not a `bool`")),
+            Out::Zst | Out::Ptr(_) | Out::Pair(_) | Out::Mem(_) | Out::Place(_) | Out::Indirect(..) => Err(malformed("a condition that is not a `bool`")),
         }
     }
 
@@ -1215,21 +1256,23 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 self.set(b, dst, Out::Place(pl));
             }
             Op::Static { dst, k } => {
-                let (item, mutable) = code.statics[k as usize];
-                let id = try_step!(self.static_alloc(item, mutable));
+                let (item, mutable, ty) = code.statics[k as usize];
+                let id = try_step!(self.static_alloc(item, mutable, StaticLayout::Declared(ty)));
                 self.set(b, dst, Out::Place(Place::of(Pointer { alloc: id, offset: 0 })));
             }
             Op::Load { dst, src, ty } => {
                 let out = match self.work.regs[(b + src) as usize] {
-                    Out::Place(pl) => {
-                        if self.work.frames.len() == 1
+                    Out::Place(_) | Out::Indirect(..) => {
+                        let pl = try_step!(self.place(b, src));
+                        let info = code.tys[ty as usize];
+                        let value = try_step!(self.load_i(pl, info));
+                        if info.repr != Repr::Zst && self.work.frames.len() == 1
                             && matches!(usize::try_from(f.pc).ok().and_then(|pc| code.ops.get(pc + 1)), Some(&Op::Ret { src: r }) if r == dst)
                         {
                             let ptr = try_step!(pl.ptr());
-                            try_step!(self.ensure_loaded(ptr.alloc));
                             self.result_align = try_step!(self.place_align_log2(ptr));
                         }
-                        Out::val(try_step!(self.load_i(pl, code.tys[ty as usize])))
+                        Out::val(value)
                     }
                     other => other,
                 };
@@ -1237,6 +1280,10 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             }
             Op::Spill { dst, src, ty } => {
                 let pl = match self.work.regs[(b + src) as usize] {
+                    out @ Out::Indirect(..) => {
+                        self.set(b, dst, out);
+                        return Flow::Next;
+                    }
                     Out::Place(pl) => pl,
                     Out::Mem(p) => Place::of(p),
                     other => {
@@ -1249,28 +1296,30 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 };
                 self.set(b, dst, Out::Place(pl));
             }
-            Op::Deref { dst, src } => {
+            Op::Deref { dst, src, align } => {
                 let v = try_step!(self.val(b, src));
                 let pl = try_step!(self.deref(v));
-                self.set(b, dst, Out::Place(pl));
+                let (_, concrete) = try_step!(self.dynamic_layout(pl));
+                self.set(b, dst, Out::Indirect(pl, align.max(concrete), pl.offset_align()));
             }
-            Op::Borrow { dst, src, meta } => {
-                let mut pl = try_step!(self.place(b, src));
-                let raw = match meta {
-                    Meta::Keep => false,
-                    Meta::Drop => {
-                        pl.drop_meta();
-                        false
-                    }
+            Op::Borrow { dst, src, meta, pointee, align } => {
+                let mut pl = try_step!(self.projected_place(b, src));
+                match meta {
+                    Meta::Keep => {}
+                    Meta::Drop => pl.drop_meta(),
                     Meta::Need => {
                         if !pl.has_meta() {
                             return self.fail(malformed("an unsized place with no metadata"));
                         }
-                        false
                     }
-                    Meta::Raw => true,
-                };
-                let v = try_step!(self.borrow(pl, raw));
+                }
+                try_step!(self.reference_access(pl, pointee, align));
+                let v = try_step!(self.borrow(pl));
+                self.set(b, dst, Out::val(v));
+            }
+            Op::RawBorrow { dst, src } => {
+                let pl = try_step!(self.projected_place(b, src));
+                let v = try_step!(self.borrow(pl));
                 self.set(b, dst, Out::val(v));
             }
             Op::Unsize { dst, src, n } => match try_step!(self.val(b, src)).as_scalar() {
@@ -1351,7 +1400,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             Op::Discr { dst, src, k } => {
                 let d = code.discr_ops[k as usize];
                 let pl = match self.work.regs[(b + src) as usize] {
-                    Out::Place(pl) => pl,
+                    Out::Place(_) | Out::Indirect(..) => try_step!(self.place(b, src)),
                     Out::Mem(p) => Place::of(p),
                     other => {
                         let v = try_step!(other.to_val().ok_or(malformed("a place where a value was asked")));
@@ -1367,22 +1416,22 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 self.set(b, dst, Out::val(Val::int(mask(discr as u128, d.bits))));
             }
             Op::Field { dst, src, off, tail } => {
-                let pl = try_step!(self.place(b, src));
+                let pl = try_step!(self.projected_place(b, src));
                 let meta = if tail { pl.meta() } else { None };
                 let next = try_step!(self.place_offset(pl, u64::from(off), meta));
-                self.set(b, dst, Out::Place(next));
+                self.project(b, dst, src, next);
             }
             Op::FieldWide { dst, src, k, tail } => {
-                let pl = try_step!(self.place(b, src));
+                let pl = try_step!(self.projected_place(b, src));
                 let off = code.u64s[k as usize];
                 let meta = if tail { pl.meta() } else { None };
                 let next = try_step!(self.place_offset(pl, off, meta));
-                self.set(b, dst, Out::Place(next));
+                self.project(b, dst, src, next);
             }
             Op::Index { dst, k } => {
                 let idx = code.indexes[k as usize];
                 let i = try_step!(self.val(b, idx.index));
-                let pl = try_step!(self.place(b, idx.base));
+                let pl = try_step!(self.projected_place(b, idx.base));
                 let len = match idx.len {
                     Some(n) => n,
                     None => try_step!(pl.len_meta().ok_or(malformed("a slice place with no length"))),
@@ -1395,23 +1444,23 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     return self.fail(Stop::Refused(Refusal::OutOfBounds { offset: u64::MAX, size: 0, len }));
                 };
                 let next = try_step!(self.place_offset(pl, off, None));
-                self.set(b, dst, Out::Place(next));
+                self.project(b, dst, idx.base, next);
             }
             Op::FromEnd { dst, src, k } => {
                 let s = code.slice_ops[k as usize];
-                let pl = try_step!(self.place(b, src));
+                let pl = try_step!(self.projected_place(b, src));
                 let len = try_step!(pl.len_meta().ok_or(malformed("a slice place with no length")));
                 let i = try_step!(len.checked_sub(s.back).ok_or(malformed("a slice pattern's element past a slice its length test let through")));
                 let next = try_step!(self.place_offset(pl, s.size * i, None));
-                self.set(b, dst, Out::Place(next));
+                self.project(b, dst, src, next);
             }
             Op::Subslice { dst, src, k } => {
                 let s = code.slice_ops[k as usize];
-                let pl = try_step!(self.place(b, src));
+                let pl = try_step!(self.projected_place(b, src));
                 let len = try_step!(pl.len_meta().ok_or(malformed("a slice place with no length")));
                 let left = try_step!(len.checked_sub(s.from + s.back).ok_or(malformed("a slice pattern's `..` past a slice its length test let through")));
                 let next = try_step!(self.place_offset(pl, s.size * s.from, Some(Scalar::Int(u128::from(left)))));
-                self.set(b, dst, Out::Place(next));
+                self.project(b, dst, src, next);
             }
             Op::Build { dst, k } => {
                 let build = code.builds[k as usize];
@@ -1582,7 +1631,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             }
             Op::IfLen { place, k, fail } => {
                 let (len, at_least) = code.if_lens[k as usize];
-                let pl = try_step!(self.place(b, place));
+                let pl = try_step!(self.projected_place(b, place));
                 let have = try_step!(pl.len_meta().ok_or(malformed("a slice place with no length")));
                 if if at_least { have < len } else { have != len } {
                     return Flow::Goto(fail);
@@ -1590,17 +1639,20 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             }
             Op::Copy { dst, src, size } => {
                 let (d, s) = (try_step!(self.place(b, dst)), try_step!(self.place(b, src)));
-                let (dp, sp) = (try_step!(d.ptr()), try_step!(s.ptr()));
-                try_step!(self.ensure_loaded(sp.alloc));
-                try_step!(self.ensure_loaded(dp.alloc));
-                try_step!(self.work.mem.copy(sp, dp, u64::from(size)));
+                if size == 0 {
+                    try_step!(self.typed_access(s, 0, 0));
+                    try_step!(self.typed_access(d, 0, 0));
+                } else {
+                    let sp = try_step!(self.loaded_ptr(s));
+                    let dp = try_step!(self.loaded_ptr(d));
+                    try_step!(self.work.mem.copy(sp, dp, u64::from(size)));
+                }
             }
             Op::CopyWide { dst, src, k } => {
                 let size = code.u64s[k as usize];
                 let (d, s) = (try_step!(self.place(b, dst)), try_step!(self.place(b, src)));
-                let (dp, sp) = (try_step!(d.ptr()), try_step!(s.ptr()));
-                try_step!(self.ensure_loaded(sp.alloc));
-                try_step!(self.ensure_loaded(dp.alloc));
+                let sp = try_step!(self.loaded_ptr(s));
+                let dp = try_step!(self.loaded_ptr(d));
                 try_step!(self.work.mem.copy(sp, dp, size));
             }
             Op::Late { k } => {
@@ -1713,10 +1765,9 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     fn tyinfo(&mut self, t: PTy) -> R<'a, TyInfo> {
         let repr = self.repr(t)?;
         let (size, align) = match repr {
-            Repr::Zst => (0, 0),
-            Repr::Scalar(n) => (n, n.trailing_zeros() as u8),
-            Repr::Pair => (2 * PTR, 3),
-            Repr::Mem(_) => self.size_align(t)?,
+            Repr::Zst | Repr::Mem(_) => self.size_align(t)?,
+            Repr::Scalar(n) => (n, self.size_align(t)?.1),
+            Repr::Pair => (2 * PTR, self.size_align(t)?.1),
         };
         let valid = match self.node(t)? {
             PNode::Bool => Valid::Bool,
@@ -1798,6 +1849,50 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         Ok(Pointer { alloc: id, offset: 0 })
     }
 
+    /// Layout-only operations need no storage for a static's bytes. Keep the
+    /// declaration separate from the heap region installed later by decode.
+    fn ensure_static_layout(&mut self, id: AllocId) -> R<'a, (u64, u8)> {
+        let a = self.work.mem.get(id)?;
+        if !a.live {
+            return Err(Stop::Refused(Refusal::Dangling));
+        }
+        if a.loaded {
+            return Ok((a.len(), a.align_log2));
+        }
+        let Origin::Static(item) = a.origin else { return Err(malformed("an unloaded non-static allocation")) };
+        let world = self.world;
+        let &(_, state) = self.work.statics.get(&item).ok_or(malformed("an unregistered static"))?;
+        let declared = match state {
+            StaticLayout::Known(size, align) => return Ok((size, align)),
+            StaticLayout::Declared(ty) => Some(ty),
+            StaticLayout::Relocation => match world.body(item) {
+                Err(blaze_typeck::Missing) => return Err(Stop::Need(Need { kind: NeedKind::Body, item, args: List::EMPTY })),
+                Ok(None) => None,
+                Ok(Some(body)) => {
+                    let root = body.body.root;
+                    let ty = match body.adjust_rows(root).next_back() {
+                        Some(row) => body.adjusts.2.get(row),
+                        None => body.expr_ty.get(root.ix()),
+                    }.ok_or(malformed("a static initializer without a root type"))?;
+                    self.read_add(body.hash);
+                    Some(blaze_build::ground(body.types, *ty, &[], self.ground, self.alloc, world)
+                        .map_err(|_| unsupported("a static's declared type has no ground form"))?)
+                }
+            },
+        };
+        if let Some(ty) = declared {
+            if !matches!(self.node(ty)?, PNode::Foreign(..)) && !layout::is_unsized(world, self.ground, ty, self.alloc)? {
+                let (size, align) = self.size_align(ty)?;
+                self.work.statics.insert(item, (id, StaticLayout::Known(size, align)));
+                return Ok((size, align));
+            }
+        }
+        // Without a declared layout, only an immutable record may supply it.
+        self.ensure_loaded(id)?;
+        let a = self.work.mem.get(id)?;
+        Ok((a.len(), a.align_log2))
+    }
+
     /// A static's or decoded record's allocation, its bytes loaded.
     fn ensure_loaded(&mut self, id: AllocId) -> R<'a, ()> {
         let a = self.work.mem.get(id)?;
@@ -1826,24 +1921,99 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     /// alignment when `ptr.offset == 0`, otherwise capped by the lowest set bit of `ptr.offset`.
     fn place_align_log2(&self, ptr: Pointer) -> R<'a, u8> {
         let src = self.work.mem.get(ptr.alloc)?.align_log2;
-        Ok(if ptr.offset == 0 { src } else { src.min(u8::try_from(ptr.offset.trailing_zeros()).unwrap_or(u8::MAX)) })
+        Ok(src.min(Place::of(ptr).offset_align()))
+    }
+
+    /// Only a trait object adds a concrete layout to the static prefix.
+    fn dynamic_layout(&mut self, pl: Place) -> R<'a, (u64, u8)> {
+        let Some(Scalar::Ptr(meta)) = pl.meta() else { return Ok((0, 0)) };
+        let Origin::Vtable(key) = self.work.mem.get(meta.alloc)?.origin else {
+            return Err(malformed("non-vtable pointer metadata"));
+        };
+        let &(vt, id) = self.work.vtables.get(&key).ok_or(malformed("an unregistered vtable"))?;
+        if meta.offset != 0 || id != meta.alloc {
+            return Err(malformed("a pointer outside its vtable"));
+        }
+        self.size_align(vt.concrete)
+    }
+
+    /// Forming a reference checks the address without reading the referent.
+    /// Integer addresses additionally require proof of a zero-sized referent.
+    fn reference_access(&mut self, pl: Place, ty: PTy, align: u8) -> R<'a, ()> {
+        let (size, required) = match pl.meta() {
+            None => (Some(self.size_align(ty)?.0), align),
+            Some(Scalar::Int(_)) => {
+                let (mut cx, layout) = self.cx();
+                (layout.slice_size(ty, pl.meta, &mut cx)?, align)
+            }
+            Some(Scalar::Ptr(_)) => {
+                let concrete = self.dynamic_layout(pl)?;
+                let (mut cx, layout) = self.cx();
+                (layout.dyn_size(ty, concrete, &mut cx)?, align.max(concrete.1))
+            }
+        };
+        let Some(size) = size else {
+            let len = if pl.alloc == NO_ALLOC { 0 } else { self.ensure_static_layout(pl.ptr()?.alloc)?.0 };
+            return Err(Stop::Refused(Refusal::OutOfBounds { offset: pl.offset, size: u64::MAX, len }));
+        };
+        self.layout_access(pl, size, required)
+    }
+
+    /// Only byte operations need the contents of an unloaded static.
+    fn typed_access(&mut self, pl: Place, size: u64, align: u8) -> R<'a, ()> {
+        if size != 0 {
+            self.ensure_loaded(pl.ptr()?.alloc)?;
+        }
+        self.layout_access(pl, size, align)
+    }
+
+    /// Counting trailing zeros avoids shifting by an untrusted alignment exponent.
+    fn layout_access(&mut self, pl: Place, size: u64, align: u8) -> R<'a, ()> {
+        if pl.alloc == NO_ALLOC {
+            if size == 0 && pl.offset != 0 && pl.offset.trailing_zeros() >= u32::from(align) {
+                return Ok(());
+            }
+            return Err(Stop::Refused(Refusal::IntAsPointer));
+        }
+        self.allocated_access(pl.ptr()?, size, align, pl.offset_align())
+    }
+
+    fn allocated_access(&mut self, ptr: Pointer, size: u64, align: u8, offset_align: u8) -> R<'a, ()> {
+        let (len, base_align) = self.ensure_static_layout(ptr.alloc)?;
+        if ptr.offset.checked_add(size).is_none_or(|end| end > len) {
+            return Err(Stop::Refused(Refusal::OutOfBounds { offset: ptr.offset, size, len }));
+        }
+        let actual = base_align.min(offset_align);
+        if actual < align {
+            return Err(Stop::Refused(Refusal::Misaligned { required_log2: align, actual_log2: actual }));
+        }
+        Ok(())
+    }
+
+    fn loaded_ptr(&mut self, pl: Place) -> R<'a, Pointer> {
+        let ptr = pl.ptr()?;
+        self.ensure_loaded(ptr.alloc)?;
+        Ok(ptr)
     }
 
     fn load_i(&mut self, pl: Place, t: TyInfo) -> R<'a, Val> {
-        let ptr = pl.ptr()?;
-        self.ensure_loaded(ptr.alloc)?;
         Ok(match t.repr {
             Repr::Zst => {
-                self.work.mem.check_access(ptr, 0)?;
+                self.typed_access(pl, 0, 0)?;
                 Val::Zst
             }
             Repr::Scalar(n) => {
+                let ptr = self.loaded_ptr(pl)?;
                 let s = self.work.mem.read(ptr, n)?;
                 valid(s, t.valid)?;
                 Val::scalar(s)
             }
-            Repr::Pair => Val::pair(self.work.mem.read(ptr, PTR)?, self.work.mem.read(ptr.at(PTR), PTR)?),
+            Repr::Pair => {
+                let ptr = self.loaded_ptr(pl)?;
+                Val::pair(self.work.mem.read(ptr, PTR)?, self.work.mem.read(ptr.at(PTR), PTR)?)
+            }
             Repr::Mem(n) => {
+                let ptr = self.loaded_ptr(pl)?;
                 let align = t.align.max(self.place_align_log2(ptr)?);
                 let id = self.work.mem.allocate(t.size, align, true, Origin::Data)?;
                 self.work.temps.push(id);
@@ -1860,19 +2030,20 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     }
 
     fn store_i(&mut self, pl: Place, t: TyInfo, v: Val) -> R<'a, ()> {
-        let ptr = pl.ptr()?;
-        self.ensure_loaded(ptr.alloc)?;
         match (t.repr, v) {
-            (Repr::Zst, _) => Ok(()),
+            (Repr::Zst, _) => self.typed_access(pl, 0, 0),
             (Repr::Scalar(n), v) => {
+                let ptr = self.loaded_ptr(pl)?;
                 let Some(s) = v.as_scalar() else { return Err(malformed("a value of another shape than its type")) };
                 Ok(self.work.mem.write(ptr, n, s)?)
             }
             (Repr::Pair, Val::Pair(pair)) => {
+                let ptr = self.loaded_ptr(pl)?;
                 self.work.mem.write(ptr, PTR, pair.first())?;
                 Ok(self.work.mem.write(ptr.at(PTR), PTR, pair.second())?)
             }
             (Repr::Mem(n), Val::Mem(src)) => {
+                let ptr = self.loaded_ptr(pl)?;
                 self.ensure_loaded(src.alloc)?;
                 Ok(self.work.mem.copy(src, ptr, n)?)
             }
@@ -1944,17 +2115,14 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         Ok(Place::with_meta(Pointer { alloc: ptr.alloc, offset: new_off }, meta))
     }
 
-    /// A reference (`!raw`) or raw pointer (`raw`) to `pl`. A constant's value used as a place
+    /// Encode a checked reference or a raw pointer to `pl`. A constant's value used as a place
     /// is a fresh temporary at each use (the Reference, "Constant items": "constants are
     /// essentially inlined wherever they are used"; "Temporaries"): borrowing it copies its
     /// decoded record into a temporary of its own, so two borrows of one constant are two
     /// allocations, as two uses may be in the program, and a write through `&mut` or `*mut`
     /// reaches only its own copy. Reads take the record in place.
-    fn borrow(&mut self, mut pl: Place, raw: bool) -> R<'a, Val> {
+    fn borrow(&mut self, mut pl: Place) -> R<'a, Val> {
         if pl.alloc == NO_ALLOC {
-            if !raw {
-                return Err(Stop::Refused(Refusal::IntAsPointer));
-            }
             return Ok(match pl.meta() {
                 Some(m) => Val::pair(Scalar::Int(u128::from(pl.offset)), m),
                 None => Val::Int(pl.offset),
@@ -1962,9 +2130,6 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         }
         let id = AllocId(pl.alloc);
         let allocation = self.work.mem.get(id)?;
-        if !raw && !allocation.live {
-            return Err(Stop::Refused(Refusal::Dangling));
-        }
         if allocation.decoded_root {
             let (size, align) = (allocation.len(), allocation.align_log2);
             let copy = self.work.mem.allocate(size, align, true, Origin::Data)?;
@@ -2007,8 +2172,11 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         Ok(Pointer { alloc: id, offset: 0 })
     }
 
-    fn static_alloc(&mut self, item: ItemKey, mutable: bool) -> R<'a, AllocId> {
-        if let Some(&id) = self.work.statics.get(&item) {
+    fn static_alloc(&mut self, item: ItemKey, mutable: bool, layout: StaticLayout) -> R<'a, AllocId> {
+        if let Some(&(id, known)) = self.work.statics.get(&item) {
+            if matches!(known, StaticLayout::Relocation) && matches!(layout, StaticLayout::Declared(_)) {
+                self.work.statics.insert(item, (id, layout));
+            }
             if mutable {
                 self.work.mem.get_mut(id)?.mut_static = true;
             }
@@ -2018,7 +2186,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         let a = self.work.mem.get_mut(id)?;
         a.loaded = false;
         a.mut_static = mutable;
-        self.work.statics.insert(item, id);
+        self.work.statics.insert(item, (id, layout));
         Ok(id)
     }
 
@@ -2029,6 +2197,12 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     /// `Consts::unit`, run.rs `eval_consts`).
     fn decode<A: core::alloc::Allocator>(&mut self, record: &ConstRecord<A>, root: Option<AllocId>) -> R<'a, AllocId> {
         let rec = &record.data;
+        if rec.allocs.is_empty() || record.init_masks.len() != rec.allocs.len() {
+            return Err(malformed("a record missing its root or initialization masks"));
+        }
+        if !record.mut_statics.windows(2).all(|w| w[0] < w[1]) {
+            return Err(malformed("a record with unsorted or duplicate mutable static targets"));
+        }
         // The `TypeId`s its bytes hold, learned: a reflection intrinsic asked of one resolves it
         // here as if this evaluation had made it (the bits are the type's, in every evaluation).
         for t in record.type_ids.iter() {
@@ -2052,7 +2226,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             for r in a.relocs.iter() {
                 let target = match r.target {
                     DataTarget::Local(j) => *ids.get(j as usize).ok_or(malformed("a relocation past its record"))?,
-                    DataTarget::Static(k) => self.static_alloc(k, false)?,
+                    DataTarget::Static(k) => self.static_alloc(k, record.is_mut_static(k), StaticLayout::Relocation)?,
                     DataTarget::Fn(key) => {
                         let named = record.fn_named(key).ok_or(malformed("a record's fn word whose instance the record does not name"))?;
                         self.fn_ptr(named)?.alloc
@@ -2064,7 +2238,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 };
                 relocs.push((u64::from(r.offset), target));
             }
-            self.work.mem.fill(ids[i], &a.bytes, &relocs)?;
+            self.work.mem.fill_masked(ids[i], &a.bytes, &relocs, &record.init_masks[i])?;
         }
         Ok(ids[0])
     }
@@ -2101,8 +2275,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 if self.work.mem.get(p.alloc)?.mut_static {
                     if i == 0 && p.offset == 0 { 0 } else { 2 }
                 } else {
-                    self.ensure_loaded(p.alloc)?;
-                    let len = self.work.mem.get(p.alloc)?.len();
+                    let (len, _) = self.ensure_static_layout(p.alloc)?;
                     if i == 0 && p.offset <= len { 0 } else { 2 }
                 }
             }
@@ -2118,15 +2291,15 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 if self.work.mem.get(p.alloc)?.mut_static || self.work.mem.get(q.alloc)?.mut_static {
                     return Ok(2);
                 }
-                self.ensure_loaded(p.alloc)?;
-                self.ensure_loaded(q.alloc)?;
+                let (plen, _) = self.ensure_static_layout(p.alloc)?;
+                let (qlen, _) = self.ensure_static_layout(q.alloc)?;
                 let (pa, qa) = (self.work.mem.get(p.alloc)?, self.work.mem.get(q.alloc)?);
                 let own = |a: &crate::mem::Allocation| match a.origin {
                     Origin::Local => a.live,
                     Origin::Static(_) => true,
                     Origin::Data | Origin::Fn(_) | Origin::Vtable(_) => false,
                 };
-                let inside = p.offset < pa.len() && q.offset < qa.len();
+                let inside = p.offset < plen && q.offset < qlen;
                 if inside && (own(pa) || own(qa)) { 0 } else { 2 }
             }
         })
@@ -2150,13 +2323,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             Some((off, size)) => match self.read(ptr.at(off), size)? {
                 Scalar::Int(bits) => bits,
                 Scalar::Ptr(p) => {
-                    let in_bounds = if self.work.mem.get(p.alloc)?.mut_static {
-                        p.offset == 0
-                    } else {
-                        self.ensure_loaded(p.alloc)?;
-                        p.offset <= self.work.mem.get(p.alloc)?.len()
-                    };
-                    if in_bounds {
+                    if p.offset <= self.ensure_static_layout(p.alloc)?.0 {
                         if let Some(v) = ptr_variant {
                             return Ok(v);
                         }
@@ -2165,8 +2332,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 }
             },
             None => {
-                self.ensure_loaded(ptr.alloc)?;
-                self.work.mem.check_access(ptr, 0)?;
+                self.typed_access(Place::of(ptr), 0, 0)?;
                 0
             }
         };
@@ -2471,11 +2637,10 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 } else {
                     i128::try_from(count).map_err(|_| Stop::Refused(Refusal::OutOfBounds { offset: u64::MAX, size: 0, len: 0 }))?
                 };
-                if count_signed == 0 && self.work.mem.get(p.alloc)?.mut_static {
-                    return Ok(Val::Ptr(p));
+                let (len, _) = self.ensure_static_layout(p.alloc)?;
+                if p.offset > len {
+                    return Err(Stop::Refused(Refusal::OutOfBounds { offset: p.offset, size: 0, len }));
                 }
-                self.ensure_loaded(p.alloc)?;
-                let len = self.work.mem.get(p.alloc)?.len();
                 let Some(delta) = count_signed.checked_mul(i128::from(size)) else {
                     return Err(Stop::Refused(Refusal::OutOfBounds { offset: u64::MAX, size: 0, len }));
                 };
@@ -2975,14 +3140,18 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             // slice comparison with zero heap allocations.
             Intrinsic::RawEq | Intrinsic::CompareBytes => {
                 let (a, b) = (vals.first().ok_or(malformed("a byte comparison's arguments"))?.0, vals.get(1).ok_or(malformed("a byte comparison's arguments"))?.0);
-                let n = if i == Intrinsic::RawEq {
-                    self.size_align(t0.ok_or(malformed("`raw_eq` with no type"))?)?.0
+                let (n, align) = if i == Intrinsic::RawEq {
+                    self.size_align(t0.ok_or(malformed("`raw_eq` with no type"))?)?
                 } else {
-                    u64::try_from(int(2)?).map_err(|_| malformed("a `usize` past 64 bits"))?
+                    (u64::try_from(int(2)?).map_err(|_| malformed("a `usize` past 64 bits"))?, 0)
                 };
-                let (pa, pb) = (self.deref(a)?.ptr()?, self.deref(b)?.ptr()?);
-                self.ensure_loaded(pa.alloc)?;
-                self.ensure_loaded(pb.alloc)?;
+                let (left, right) = (self.deref(a)?, self.deref(b)?);
+                self.typed_access(left, n, align)?;
+                self.typed_access(right, n, align)?;
+                if n == 0 {
+                    return s(u128::from(i == Intrinsic::RawEq));
+                }
+                let (pa, pb) = (left.ptr()?, right.ptr()?);
                 let left = self.work.mem.read_bytes(pa, n)?;
                 let right = self.work.mem.read_bytes(pb, n)?;
                 let order = blaze_build::intrinsics::byte_order(left, right);
@@ -2999,14 +3168,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let (v, _) = *vals.first().ok_or(malformed("`read_via_copy` with no pointer"))?;
                 let pl = self.deref(v)?;
                 let info = self.tyinfo(t)?;
-                if info.repr == Repr::Zst && pl.alloc == NO_ALLOC {
-                    let (_, align_log2) = self.size_align(t)?;
-                    let align = 1u64 << align_log2;
-                    if pl.offset == 0 || !pl.offset.is_multiple_of(align) {
-                        return Err(Stop::Refused(Refusal::IntAsPointer));
-                    }
-                    return Ok(Val::Zst);
-                }
+                self.typed_access(pl, info.size, info.align)?;
                 self.load_i(pl, info)
             }
             // The pinned core (library/core/src/intrinsics/mod.rs): `write_via_move::<T>(ptr, val)`
@@ -3017,14 +3179,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let (val, _) = *vals.get(1).ok_or(malformed("`write_via_move` with no value"))?;
                 let pl = self.deref(dst)?;
                 let info = self.tyinfo(t)?;
-                if info.repr == Repr::Zst && pl.alloc == NO_ALLOC {
-                    let (_, align_log2) = self.size_align(t)?;
-                    let align = 1u64 << align_log2;
-                    if pl.offset == 0 || !pl.offset.is_multiple_of(align) {
-                        return Err(Stop::Refused(Refusal::IntAsPointer));
-                    }
-                    return Ok(Val::Zst);
-                }
+                self.typed_access(pl, info.size, info.align)?;
                 self.store_i(pl, info, val)?;
                 Ok(Val::Zst)
             }
@@ -3040,17 +3195,11 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     len: 0,
                 }))?;
                 let pl = self.deref(dst)?;
+                self.typed_access(pl, total, align_log2)?;
                 if total == 0 {
-                    if pl.alloc == NO_ALLOC {
-                        let align = 1u64 << align_log2;
-                        if pl.offset == 0 || !pl.offset.is_multiple_of(align) {
-                            return Err(Stop::Refused(Refusal::IntAsPointer));
-                        }
-                    }
                     return Ok(Val::Zst);
                 }
                 let p = pl.ptr()?;
-                self.ensure_loaded(p.alloc)?;
                 self.work.mem.memset(p, total, byte)?;
                 Ok(Val::Zst)
             }
@@ -3067,19 +3216,13 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 }))?;
                 let ps_pl = self.deref(src)?;
                 let pd_pl = self.deref(dst)?;
+                self.typed_access(ps_pl, total, align_log2)?;
+                self.typed_access(pd_pl, total, align_log2)?;
                 if total == 0 {
-                    let align = 1u64 << align_log2;
-                    for pl in [ps_pl, pd_pl] {
-                        if pl.alloc == NO_ALLOC && (pl.offset == 0 || !pl.offset.is_multiple_of(align)) {
-                            return Err(Stop::Refused(Refusal::IntAsPointer));
-                        }
-                    }
                     return Ok(Val::Zst);
                 }
                 let ps = ps_pl.ptr()?;
                 let pd = pd_pl.ptr()?;
-                self.ensure_loaded(ps.alloc)?;
-                self.ensure_loaded(pd.alloc)?;
                 if i == Intrinsic::CopyNonoverlapping
                     && ps.alloc == pd.alloc
                     && ps.offset < pd.offset.saturating_add(total)
@@ -3860,7 +4003,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     /// (rule 25: no address, no map order).
     /// `held`: a static's record marks the allocations written in place
     /// ([`Machine::written_in_place`]); a copied value's marks none.
-    fn intern(&mut self, checked: validity::CheckedValue, held: Held) -> R<'a, DataRecord<Alloc<'a>>> {
+    fn intern(&mut self, key: RecordKey, checked: validity::CheckedValue, held: Held) -> R<'a, ConstRecord<Alloc<'a>>> {
         let (Val::Mem(p), t) = checked.into_parts() else {
             return Err(malformed("a constant without a materialized root"));
         };
@@ -3869,6 +4012,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         self.work.order.insert(root);
         // blaze-build's data form holds core's `Vec` in the caller's allocator.
         let mut allocs = alloc::vec::Vec::new_in(self.alloc);
+        let mut init_masks = Vec::new_in(self.alloc);
+        let mut mut_statics = Vec::new_in(self.alloc);
         let mut next = 0;
         while let Some(&id) = self.work.order.get_index(next) {
             next += 1;
@@ -3876,6 +4021,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             let mut bytes = alloc::vec::Vec::new_in(self.alloc);
             bytes.extend_from_slice(self.work.mem.bytes(id)?);
             // Bytes never written (padding) are zero in the record.
+            init_masks.push(self.work.mem.init_mask(id, self.alloc));
             self.work.mem.zero_unwritten(id, &mut bytes);
             let a = self.work.mem.get(id)?;
             let mut relocs = alloc::vec::Vec::new_in(self.alloc);
@@ -3883,7 +4029,12 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             for &(off, target) in self.work.mem.relocs(id)? {
                 let t = self.work.mem.get(target)?;
                 let target = match t.origin {
-                    Origin::Static(k) => DataTarget::Static(k),
+                    Origin::Static(k) => {
+                        if t.mut_static {
+                            mut_statics.push(k);
+                        }
+                        DataTarget::Static(k)
+                    }
                     Origin::Fn(key) => DataTarget::Fn(key),
                     Origin::Vtable(key) => DataTarget::Vtable(key),
                     Origin::Data | Origin::Local => {
@@ -3904,7 +4055,17 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 a.mutable = *w;
             }
         }
-        Ok(DataRecord { allocs })
+        mut_statics.sort_unstable();
+        mut_statics.dedup();
+        let data = DataRecord { allocs };
+        data.check().map_err(|_| malformed("a record that breaks blaze-build's data form"))?;
+        let mut reads = Vec::with_capacity_in(self.work.reads.len(), self.alloc);
+        reads.extend(self.work.reads.iter().copied());
+        reads.sort_unstable();
+        let fns = self.fns_named(&data)?;
+        let vtables = self.vtables_named(&data)?;
+        let type_ids = self.type_ids_named(&data);
+        Ok(ConstRecord { key, data, init_masks, mut_statics, reads, fns, vtables, type_ids })
     }
 
     /// Which allocations of a static's record, of type `t`, are written in place: the
@@ -4441,9 +4602,22 @@ mod validity {
                             }
                         }
                         if let PNode::Ref(_, target) | PNode::Ptr(_, target) = node {
-                            if layout::is_unsized(self.world, self.ground, target, self.alloc)? {
+                            let meta = if layout::is_unsized(self.world, self.ground, target, self.alloc)? {
                                 let meta = self.work.mem.read(ptr.at(PTR), PTR)?;
                                 self.validate_metadata(target, meta)?;
+                                Some(meta)
+                            } else {
+                                None
+                            };
+                            if matches!(node, PNode::Ref(..)) {
+                                let pl = match data {
+                                    Scalar::Ptr(p) => Place::with_meta(p, meta),
+                                    Scalar::Int(addr) => Place::from_int(
+                                        u64::try_from(addr).map_err(|_| Stop::Refused(Refusal::IntAsPointer))?, meta,
+                                    ),
+                                };
+                                let align = self.pointee_align(target)?;
+                                self.reference_access(pl, target, align)?;
                             }
                         }
                         continue;
@@ -4582,4 +4756,33 @@ pub(crate) fn discriminant_with_plant<'a, W: ConstWorld>(world: &W, adt: ItemKey
         Err(Stop::Need(n)) => Ok(Answer::Need(n)),
         Err(Stop::Refused(refusal)) => Err(ConstError { constant: adt, at: None, refusal }),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn record_readers_reject_invalid_masks_and_mutable_static_order() {
+    let mut world = crate::fixture::World::new();
+    let item = world.konst("LEN", "usize", "42");
+    world.build();
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut ground = PortableTys::new_in(alloc);
+    let mut layout = crate::Layouts::new_in(alloc);
+    let mut codes = Codes::new_in(alloc);
+    let result = eval_len(&world, &mut layout, &mut codes, item, &mut ground, Limits::DEFAULT, alloc).unwrap();
+    let Answer::Done((42, mut record)) = result else { panic!("expected a length of 42") };
+
+    let mut machine = Machine::new(&world, &mut layout, &mut ground, Limits::DEFAULT, alloc, &mut codes.work);
+    for second in [ItemKey(1), ItemKey(2)] {
+        record.mut_statics.clear();
+        record.mut_statics.push(ItemKey(2));
+        record.mut_statics.push(second);
+        assert!(matches!(machine.decode(&record, None), Err(Stop::Refused(Refusal::Malformed { .. }))));
+    }
+    record.mut_statics.clear();
+    record.init_masks[0][0] = 0x7f;
+    assert_eq!(len_of(&record), Err(Refusal::Uninit { offset: 7 }));
+    record.init_masks[0].clear();
+    assert!(matches!(len_of(&record), Err(Refusal::Malformed { .. })));
+    record.init_masks.clear();
+    assert!(matches!(len_of(&record), Err(Refusal::Malformed { .. })));
 }
