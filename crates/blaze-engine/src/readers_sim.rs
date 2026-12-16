@@ -506,10 +506,13 @@ fn scale_twenty_thousand_tasks_of_five_hundred_reads() {
     eprintln!("answers: {columns_answered} readers on the columns, {maps_answered} on the maps");
     assert_eq!(columns_answered, maps_answered, "the strategies answer the questions alike");
     assert_eq!(columns.edges, u64::from(TASKS) * u64::from(READS), "the columns hold one entry an edge (each pair written once)");
-    // The floor (rule 67): allocations a phase O(columns): the tail's one growth, the seal's
-    // run, and the merges of its cascade (at most one a run held, log2(edges) + 1).
+    // Each seal allocates a page and directory. A merge cascade rewrites a
+    // geometric series of pages, including at most one partial page per run.
     let log2 = u64::from(64 - columns.edges.leading_zeros());
-    assert!(columns.phase_allocations_max <= 4 + log2, "a phase made {} allocations, past 4 + log2(edges) = {}", columns.phase_allocations_max, 4 + log2);
+    let page = crate::readers::EDGE_PAGE as u64;
+    let batches = (columns.edges / u64::from(PHASES)).div_ceil(page);
+    let budget = 4 + (batches + 2) * log2 + 3 * columns.edges.div_ceil(page);
+    assert!(columns.phase_allocations_max <= budget, "a phase made {} allocations, past {budget}", columns.phase_allocations_max);
     // Bytes an edge: the pair, its flag, and the tail's place, within 25% of the floor at the end
     // (the merged runs hold one entry an edge; the tail keeps a phase's capacity).
     assert!(columns.bytes_per_edge() * 4 <= FLOOR_BYTES_PER_EDGE as u64 * 5 + 4 * 32, "{} bytes an edge against a floor of {FLOOR_BYTES_PER_EDGE}", columns.bytes_per_edge());

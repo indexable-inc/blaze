@@ -2040,7 +2040,7 @@ pub(crate) enum CheckScope<'f> {
     Test { packages: &'f [&'f str], bin: Option<&'f str>, bin_roots: &'f [&'f str] },
     /// Only the selected binary target and its transitive dependency closure (`blaze run` / `blaze export`).
     Bin { package: &'f str, root: &'f str },
-    /// Standalone export checks heads and checks bodies in the export command.
+    /// Standalone export's target closure. Lazy exports defer bodies to the export walk.
     Export { package: &'f str, root: &'f str },
 }
 
@@ -2073,7 +2073,8 @@ pub(crate) const DEFAULT_ENTRY_ITEMS: &[&str] = &["main"];
 ///
 /// - `blaze check`, `blaze ci`, and `blaze test` use [`CheckDemand::AllWorkspaceBodies`] so every
 ///   body in the selected workspace/test crates is checked thoroughly.
-/// - `blaze build` and `blaze run` (executable targets) use [`CheckDemand::ReachableFromEntry`],
+/// - Exhaustive builds check all bodies in the selected program's closure.
+/// - Lazy executable starts use [`CheckDemand::ReachableFromEntry`],
 ///   checking only bodies transitively reachable from the entry root(s) plus soundness roots
 ///   (`#[start]`, `#[no_mangle]`, `#[export_name]`, `#[used]`, `#[link_section]`,
 ///   `#[global_allocator]`, `#[panic_handler]`, `#[alloc_error_handler]`, `#[lang]`, anonymous
@@ -2118,7 +2119,8 @@ impl<'f> CheckDemand<'f> {
                     entry_items: DEFAULT_ENTRY_ITEMS,
                 }
             }
-            _ => CheckDemand::AllWorkspaceBodies,
+            (CheckLints::Run, CheckScope::Bin { .. } | CheckScope::Export { .. })
+            | (CheckLints::Run | CheckLints::Skip, CheckScope::Whole | CheckScope::Test { .. }) => CheckDemand::AllWorkspaceBodies,
         }
     }
 
@@ -3300,6 +3302,19 @@ enum OpenMode<'a> {
     Ci { apply_fixes: bool },
 }
 
+/// The target selects units. Exhaustive modes require full body and lint coverage
+/// within those units, recorded under the complete scoped answer root.
+fn program_check<'f>(
+    picked: crate::run_package::Program<'f>,
+    export: bool,
+    flags: &crate::Flags<'_>,
+) -> (CheckScope<'f>, CheckLints) {
+    let crate::run_package::Program { package, root, .. } = picked;
+    let scope = if export { CheckScope::Export { package, root } } else { CheckScope::Bin { package, root } };
+    let exhaustive = flags.compile_all || flags.bundle.is_some() || flags.aot_experimental;
+    (scope, CheckLints::from_skip(!exhaustive))
+}
+
 /// The engine's check of the checkout, its answer printed to `out` (stderr for `run`, whose
 /// stdout is its program's), then `start` over what it stored ([`Standing`]); the store's one
 /// commit after the start returns. `flags` are the command's, parsed by its caller (main.rs:
@@ -3436,10 +3451,11 @@ pub(crate) fn seed_pinned_dep_probes<D: blaze_core::Driver, S: crate::store::Sha
     frame: &Frame,
 ) -> Result<Option<crate::native_module_compile::Hex64>, CliError> {
     let scoped_root = partial_root(checkout, scope, true, frame);
+    let complete_scoped_root = crate::engine_answer::scoped_root_name(checkout, scope, frame);
     let whole_root = crate::engine_answer::root_name(checkout, frame);
-    let roots: [&str; 2] = [scoped_root.as_str(), whole_root.as_str()];
+    let roots: [&str; 3] = [scoped_root.as_str(), complete_scoped_root.as_str(), whole_root.as_str()];
     for (idx, root_name) in roots.iter().enumerate() {
-        if idx == 1 && *root_name == scoped_root.as_str() {
+        if roots.get(..idx).is_some_and(|seen| seen.contains(root_name)) {
             continue;
         }
         if let Some(Ok(ptr)) = crate::engine_answer::load_pointer(cx, store, root_name)?
@@ -4799,7 +4815,7 @@ fn check_and_open<R>(
         let keep_store = shared_store.is_some();
         let mut local_store = None;
         let reused_store = shared_store.unwrap_or(&mut local_store);
-        let (require_graph, check_scope, picked, mut selected_packages, defer_all_packages) = match mode {
+        let (require_graph, check_scope, lints, picked, mut selected_packages, defer_all_packages) = match mode {
             OpenMode::Start { quiet_when_clean, scope: StartScope::Bin(sel) | StartScope::Export(sel) } => {
                 shown.quiet_when_clean = quiet_when_clean;
                 let raw_select = crate::run_package::Select { member, ..sel };
@@ -4817,16 +4833,9 @@ fn check_and_open<R>(
                     None => crate::run_package::pick(cx, root, select, frame)?,
                 };
                 phases.mark_cx(cx, "package selected", frame);
-                // The selected program still owns startup. Exhaustive builds use the
-                // whole answer namespace, including its lint and coverage proofs.
-                let scope = if flags.compile_all || flags.bundle.is_some() || flags.aot_experimental {
-                    CheckScope::Whole
-                } else if matches!(mode, OpenMode::Start { scope: StartScope::Export(_), .. }) {
-                    CheckScope::Export { package: picked.package, root: picked.root }
-                } else {
-                    CheckScope::Bin { package: picked.package, root: picked.root }
-                };
-                (true, scope, Some(picked), None, false)
+                let export = matches!(mode, OpenMode::Start { scope: StartScope::Export(_), .. });
+                let (scope, lints) = program_check(picked, export, flags);
+                (true, scope, lints, Some(picked), None, false)
             }
             OpenMode::Start { quiet_when_clean, scope: StartScope::Test(sel) } => {
                 shown.quiet_when_clean = quiet_when_clean;
@@ -4905,7 +4914,7 @@ fn check_and_open<R>(
                     }
                 };
                 phases.mark_cx(cx, "test selection", frame);
-                (true, check_scope, None, packages, defer_all)
+                (true, check_scope, CheckLints::Skip, None, packages, defer_all)
             }
             OpenMode::Ci { apply_fixes } => {
                 if apply_fixes {
@@ -4923,12 +4932,12 @@ fn check_and_open<R>(
                 shown.view = blaze_report::frame::plain::View::Agent;
                 shown.quiet = true;
                 shown.output_only = false;
-                (false, CheckScope::Whole, None, None, false)
+                (false, CheckScope::Whole, CheckLints::Run, None, None, false)
             }
         };
         let starting = matches!(mode, OpenMode::Start { .. });
         let program = matches!(mode, OpenMode::Start { scope: StartScope::Bin(_) | StartScope::Export(_), .. });
-        let skip_lints = starting && !(program && check_scope.is_whole());
+        let skip_lints = lints == CheckLints::Skip;
         let command_probes = crate::scripts::SharedCommandProbes::new();
         #[cfg(test)]
         let allow_stale_fallback = crate::engine_answer::base_plant() != crate::engine_answer::BasePlant::NoStaleFallback;
@@ -4950,7 +4959,7 @@ fn check_and_open<R>(
                 && !flags.aot_experimental && matches!(mode, OpenMode::Start { scope: StartScope::Bin(_), .. }))
                 .map(|target| JitTarget {
                     target,
-                    stream: cx.workers() > 1 && check_scope.is_whole()
+                    stream: cx.workers() > 1 && !skip_lints
                         && !matches!(flags.bundle, Some(crate::build::BundleScope::Hot)),
                 });
             let mut checked = check_live_from(
@@ -5122,6 +5131,7 @@ fn check_and_open<R>(
                 (Some(pointer), Some(rows_ref), Some(stored_ref), Some(impl_shelf_ref), Some(graph)) if refused.get().is_none() => {
                     let records: &dyn crate::engine_run_answer::Records = stored_ref;
                     let impl_shelf_dyn: &dyn blaze_ladder::front2::buckets::ShelfSource = impl_shelf_ref;
+                    let defer_export = matches!(check_scope, CheckScope::Export { .. }) && skip_lints && !checked.used_whole_root;
                     Some(Standing {
                         early_jit: checked.early_jit.take(),
                         ready_bodies: checked.ready_bodies.take(),
@@ -5170,10 +5180,10 @@ fn check_and_open<R>(
                         impl_shelf: impl_shelf_dyn,
                         target: place.target,
                         is_remote,
-                        lazy_dep_bodies: matches!(check_scope, CheckScope::Export { .. }) && skip_lints && !checked.used_whole_root,
-                        defer_target_bodies: matches!(check_scope, CheckScope::Export { .. }) && !checked.used_whole_root,
+                        lazy_dep_bodies: defer_export,
+                        defer_target_bodies: defer_export,
                         eager_target_bodies_skipped: checked.eager_target_bodies_skipped,
-                        demand: if checked.used_whole_root { CheckDemand::AllWorkspaceBodies } else { CheckDemand::from_scope(check_scope, CheckLints::from_skip(skip_lints)) },
+                        demand: if checked.used_whole_root { CheckDemand::AllWorkspaceBodies } else { CheckDemand::from_scope(check_scope, lints) },
                         bodies_checked: checked.bodies_checked,
                         bodies_skipped_unreachable: checked.bodies_skipped_unreachable,
                     })
@@ -7346,7 +7356,7 @@ fn checking<'f, 's: 'f>(
     );
     let mut bodies = made_boxed(heap, || crate::engine_bodies::BodiesStage::new(scope_reads));
     // Both the exhaustive walk and the bounded JIT warmup can consume checked columns.
-    bodies.ready = (program && (check_scope.is_whole() || jit.is_some()))
+    bodies.ready = (program && (!partial || jit.is_some()))
         .then(|| BodyReadyStream::new(heap.shared()));
     if let Some(JitTarget { target, stream: true }) = jit && workers.get() > 1 {
         bodies.early_jit = Some(blaze_own::Box::new_in(EarlyJit {
@@ -19620,6 +19630,56 @@ mod r4_tests {
         assert!(body.bodies_checked > 0);
         assert_eq!(body.stages[blaze_engine::Stage::Heads.index()].entered, 0);
         check("fn main() { let _ = dep::value() + 2; }\n", true);
+    }
+
+    #[test]
+    fn compile_all_checks_cold_target_and_dependency_bodies_only_in_the_selected_closure() {
+        use super::{CheckDemand, CheckLints, DemandPolicy, is_lazy_dep_bodies, program_check};
+
+        let picked = crate::run_package::Program {
+            package: "app", bin: "app", manifest: "app/Cargo.toml", root: "app/src/main.rs", edition: "2024",
+        };
+        let flags = crate::Flags { compile_all: true, ..crate::Flags::empty() };
+        let (scope, lints) = program_check(picked, false, &flags);
+        assert!(matches!(scope, CheckScope::Bin { package: "app", root: "app/src/main.rs" }));
+        assert_eq!(DemandPolicy::select(scope, true), DemandPolicy::RunnableProgram);
+        assert_eq!(CheckDemand::from_scope(scope, lints), CheckDemand::AllWorkspaceBodies);
+        let skip_lints = lints == CheckLints::Skip;
+        assert!(!is_lazy_dep_bodies(scope, skip_lints));
+
+        let io = Io::simulated(SimWorld::new(248, Limits::USUAL));
+        let toolchain = install_test_shelf(&io);
+        seed_binary_dependency(&io, "ws", "pub fn value() {}\npub fn unused_dep() {}\n");
+        write_file(&io, "Cargo.toml", "[workspace]\nmembers = [\"dep\", \"app\", \"other\"]\nresolver = \"2\"\n");
+        write_file(&io, "Cargo.lock", "version = 4\n\
+            [[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"dep\"]\n\
+            [[package]]\nname = \"dep\"\nversion = \"0.1.0\"\n\
+            [[package]]\nname = \"other\"\nversion = \"0.1.0\"\n");
+        write_file(&io, "other/Cargo.toml", "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+        write_file(&io, "other/src/lib.rs", "pub fn unrelated() {}\n");
+        write_file(&io, "app/src/main.rs", "fn main() { dep::value(); }\nfn unused_app() {}\n");
+        write_file(&io, "app/src/bin/other.rs", "fn main() {}\n");
+        let (errors, checked) = run_check_mode(&io, "ws", toolchain, scope, skip_lints, None, core::num::NonZeroU32::MIN, true);
+        assert_eq!((errors, checked.failures, checked.bodies_checked), (0, 0, 4));
+        assert_eq!((checked.eager_dep_bodies_skipped, checked.eager_target_bodies_skipped, checked.bodies_skipped_unreachable), (0, 0, 0));
+        assert!(checked.ready_bodies.is_some());
+    }
+
+    #[test]
+    fn exhaustive_exports_and_bundles_keep_the_target_and_full_demand() {
+        use super::{CheckLints, program_check};
+
+        let picked = crate::run_package::Program {
+            package: "app", bin: "app", manifest: "Cargo.toml", root: "src/main.rs", edition: "2024",
+        };
+        let mut flags = crate::Flags::empty();
+        assert_eq!(program_check(picked, false, &flags).1, CheckLints::Skip);
+        assert_eq!(program_check(picked, true, &flags).1, CheckLints::Skip);
+        flags.bundle = Some(crate::build::BundleScope::All);
+        assert!(matches!(program_check(picked, false, &flags), (CheckScope::Bin { .. }, CheckLints::Run)));
+        flags.bundle = None;
+        flags.aot_experimental = true;
+        assert!(matches!(program_check(picked, true, &flags), (CheckScope::Export { .. }, CheckLints::Run)));
     }
 
     #[test]
