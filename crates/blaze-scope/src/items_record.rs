@@ -117,7 +117,8 @@ const MAGIC: [u8; 4] = *b"BZIT";
 /// 22: `#[blaze::drop_with]` traits are indexed in `langs` as `"blaze_drop_with"`.
 /// 23: `#[blaze::provide]` traits are indexed in `langs` as `"blaze_provide"`.
 /// 24: complete code identity inventory between the header and the files.
-pub const VERSION: u32 = 24;
+/// 25: regenerate v24 records that omitted the inventory for held bodies.
+pub const VERSION: u32 = 25;
 const KEY_TAIL: usize = 24;
 const ALIGN: usize = 16;
 const HEADER: usize = 256;
@@ -464,8 +465,12 @@ impl<'a> CrateNames<'a> {
         use crate::resolve::{ExpandNote, MadeNote, NamesNote};
         use blaze_surface::{ExternTarget, PathKind, Rename, UseForm};
 
+        // Held bodies are slices of the file or expansion already covered here.
+        // Their local extern crates can only name self or these same graph edges.
+        // Scan local macro aliases in the current body text at digest time, since
+        // a body-only edit can reuse this record.
         let edges = self.code_externs.as_ref()?;
-        if !self.tree.notes.is_empty() || !self.bodies.is_empty() || self.tree.modules.first()?.key != self.root {
+        if !self.tree.notes.is_empty() || self.tree.modules.first()?.key != self.root {
             return None;
         }
         for module in self.tree.modules.iter() {
@@ -478,10 +483,14 @@ impl<'a> CrateNames<'a> {
         }
         for note in self.notes.iter() {
             match note {
-                NamesNote::Made { note: MadeNote::CfgOff, .. }
-                | NamesNote::ExternDropped { why: crate::graph::ExternGone::BuiltInto { .. }, .. }
+                // code_externs already rejects a missing implicit extern unless
+                // an explicit dependency supplies that same prelude name.
+                NamesNote::ExternDropped {
+                    why: crate::graph::ExternGone::BuiltInto { .. } | crate::graph::ExternGone::NotInGraph, ..
+                }
+                | NamesNote::Made { note: MadeNote::CfgOff, .. }
                 | NamesNote::Expand { note: ExpandNote::Diagnostic { .. }, .. } => {}
-                NamesNote::Made { .. } | NamesNote::ExternDropped { .. } | NamesNote::Expand { .. }
+                NamesNote::Made { .. } | NamesNote::Expand { .. }
                 | NamesNote::DeclsRecord { .. } | NamesNote::Root(_) | NamesNote::Lower(_)
                 | NamesNote::PreludeImportOutsideRoot { .. } => return None,
             }
@@ -4589,9 +4598,9 @@ extern "system" { pub fn host_call(); }
         let foreign = [0x00u8; 16];
         assert_eq!(record.find_item_prefix(&foreign), super::ItemPrefix::Absent);
 
-        // The last version without an inventory must be regenerated.
+        // v24 can have a zero-byte inventory despite a complete solve.
         let mut old = bytes.to_vec();
-        old[4..8].copy_from_slice(&23u32.to_le_bytes());
+        old[4..8].copy_from_slice(&24u32.to_le_bytes());
         assert!(matches!(super::ItemsRecord::open(aligned(&old, bump), g), Err(super::ItemsRecordError::NotThisRecord)));
     }
 

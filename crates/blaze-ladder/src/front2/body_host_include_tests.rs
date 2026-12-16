@@ -8,7 +8,8 @@ use blaze_scope::crate_env::{CrateEnv, EnvFacts};
 use blaze_scope::graph::Sysroot;
 use blaze_scope::package_path::PackagePath;
 use blaze_scope::resolve::{CrateInput, SourceTexts, aligned, resolve_crates};
-use blaze_scope::task::Serial;
+use blaze_scope::surface::BlockScopes;
+use blaze_scope::task::{Par, Serial};
 use blaze_scope::{items_record, names_record};
 use blaze_surface::Edition;
 use blaze_unit_graph::{Implicit, Prelude, StdIs};
@@ -32,12 +33,41 @@ make!();
 mod last;
 "#;
 const APP: &str = "#![no_core]\nextern crate pkg as _; use pkg::f as alias; pub fn root() { alias(); }";
+const HELD_LIB: &str = r#"#![no_core]
+pub fn f() {
+    macro_rules! require_capability { ($name:ident, $method:ident, $ty:ident) => {}; }
+    require_capability!(env, need_env, Env);
+    struct Local;
+    impl Local {
+        fn read() { let _ = include_bytes!("blob"); }
+    }
+    Local::read();
+}
+#[macro_export]
+macro_rules! invoke { () => { $crate::f() }; }
+macro_rules! sources { ($path:literal) => { fn generated() { let _ = include_str!($path); } }; }
+sources!("../assets/text");
+#[cfg(test)]
+fn disabled() { let _ = include_str!("not-in-the-pack"); }
+mod last;
+"#;
+const HELD_APP: &str = r#"#![no_core]
+pub fn root() {
+    extern crate pkg as local_pkg;
+    use local_pkg::invoke as run;
+    macro_rules! wrapper { () => { run!() }; }
+    struct Local;
+    impl Local { fn call() { wrapper!(); } }
+    Local::call();
+}
+"#;
 const TEXT: &[u8] = "café\n".as_bytes();
 const BLOB: &[u8] = &[0xff, 0, 0xfe];
 
 #[derive(Clone, Copy)]
 struct Original {
     lib: &'static str,
+    app: &'static str,
     last: Option<&'static str>,
 }
 
@@ -48,7 +78,7 @@ impl<'a> SourceTexts<'a> for Original {
         } else if krate == 0 && path == "/old/pkg/src/last.rs" {
             self.last
         } else {
-            (krate == 1 && path == "/old/app/lib.rs").then_some(APP)
+            (krate == 1 && path == "/old/app/lib.rs").then_some(self.app)
         }
     }
 }
@@ -84,7 +114,7 @@ struct Kept<'a> {
     names: &'a [&'a [u8]],
     items: &'a [&'a [u8]],
     original: Original,
-    /// The `make!()` call's expansion as its record keeps it: the call, its text, its origins
+    /// The generated function's expansion as its record keeps it: the call, its text, its origins
     /// in their joined form (empty: the solve kept none).
     made: (ItemKey, &'a str, &'a [u8]),
 }
@@ -104,7 +134,7 @@ impl<'a> Load<'a> for Kept<'a> {
         } else if krate == 0 && path.as_str() == "src/last.rs" {
             self.original.last
         } else {
-            (krate == 1 && path.as_str() == "lib.rs").then_some(APP)
+            (krate == 1 && path.as_str() == "lib.rs").then_some(self.original.app)
         }
     }
 
@@ -150,7 +180,7 @@ fn encode<'a>(
     let blaze_scope::resolve::At::Expansion(call) = *at else {
         panic!("the macro-made function is placed in an expansion")
     };
-    let made = pkg.expansions.get(&call).and_then(|e| e.made).expect("the make! expansion");
+    let made = pkg.expansions.get(&call).and_then(|e| e.made).expect("generated function expansion");
     Kept {
         names: frame.alloc_slice_from_iter(solved.crates().iter().map(|krate| {
             aligned(&names_record::encode(blaze_own::Arena::of(bump), krate).expect("names record"), bump)
@@ -165,6 +195,25 @@ fn encode<'a>(
 
 #[test]
 fn linked_code_identity_matches_records_across_dependency_and_host_edits() {
+    check_linked_identity(&Serial, CODE_LIB, APP);
+}
+
+#[test]
+fn linked_code_identity_matches_records_across_held_bodies_and_host_edits() {
+    struct Bodies;
+    impl Par for Bodies {
+        fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_scope::GuardedVec<'_, T>) {
+            Serial.map(n, f, out);
+        }
+
+        fn block_scopes(&self) -> BlockScopes {
+            BlockScopes::Bodies
+        }
+    }
+    check_linked_identity(&Bodies, HELD_LIB, HELD_APP);
+}
+
+fn check_linked_identity(par: &impl Par, lib: &'static str, app_text: &'static str) {
     use super::code_id::linked_code_id;
     use super::keys::{Keys, checker_of};
 
@@ -180,9 +229,13 @@ fn linked_code_identity_matches_records_across_dependency_and_host_edits() {
             name: "app", key: CrateItemKey(ContentId::of("record-backed body include test", b"app")),
             root: "/old/app/lib.rs", shown_from: "/old/app/", deps: &[("pkg", 0)], ..pkg
         };
-        let original = Original { lib: CODE_LIB, last: Some(last) };
-        let solved = resolve_crates(&[pkg, app], Sysroot::default(), &original, &Serial, bump).expect("resolve");
+        let original = Original { lib, app: app_text, last: Some(last) };
+        let solved = resolve_crates(&[pkg, app], Sysroot::default(), &original, par, bump).expect("resolve");
         let root = solved.krate(1).tables.texts.values().find(|(row, _)| row.name == Some("root")).expect("app root").0;
+        if par.block_scopes() == BlockScopes::Bodies {
+            assert!(solved.krate(1).bodies.iter().any(|body| body.src.key == root.key));
+            assert!(solved.krate(0).bodies.iter().any(|body| body.src.text.contains("require_capability!")));
+        }
         let kept = encode(&frame, bump, &solved, original);
         let log = &*frame.alloc(Log::new(&["pkg", "app"], alloc));
         let crates = [pkg.key, app.key];
@@ -216,6 +269,20 @@ fn linked_code_identity_matches_records_across_dependency_and_host_edits() {
         assert!(reads.contains(&super::tables::recorder::TableRead::File { krate: pkg.key.prefix(), file: 1 }));
         assert!(records.errors().is_empty(), "{:?}", records.errors());
 
+        // A missing host is distinct from a missing record. The diagnostic
+        // must identify the item requesting the include, even in a dependency.
+        if par.block_scopes() == BlockScopes::Modules {
+            let f = solved.krate(0).tables.texts.values().find(|(row, _)| row.name == Some("f")).unwrap().0;
+            assert!(linked_code_id(
+                records, None, &keys, item, root.key, root.text, &[],
+                &mut blaze_hash::HashMap::new_in(heap), alloc,
+            ).is_none());
+            assert!(records.errors().iter().any(|error| matches!(error,
+                super::source::SourceError::Gap { question: "code_id_of host refused include", key: Some(key) }
+                    if *key == f.key
+            )));
+        }
+
         // Losing the trailing source must refuse the whole closure, even
         // though every item row still has its text.
         let missing = Kept { original: Original { last: None, ..original }, ..kept };
@@ -230,7 +297,9 @@ fn linked_code_identity_matches_records_across_dependency_and_host_edits() {
     };
     let before = identity("// empty", "1.0.0");
     assert_ne!(before, identity("// changed", "1.0.0"), "trailing module with no item rows");
-    assert_ne!(before, identity("// empty", "1.0.1"), "env! in the dependency");
+    // The held case forwards bare `env` without a direct env! call. Only
+    // the complete environment inventory can account for that read.
+    assert_ne!(before, identity("// empty", "1.0.1"), "dependency environment");
 }
 
 /// Before (tempo c0255wave87, 8 `#[tokio::test]` bodies of crates/node/tests/it): over records
@@ -250,7 +319,7 @@ fn a_record_backed_body_reads_data_relative_to_its_calling_file() {
     let alloc = bump.alloc();
     let files = package_files("1.0.0", alloc);
     let input = package();
-    let original = Original { lib: LIB, last: None };
+    let original = Original { lib: LIB, app: APP, last: None };
     let solved = resolve_crates(&[input], Sysroot::default(), &original, &Serial, bump).expect("resolve the fixture");
     let (item, module, _) = solved.items(0)
         .find(|(key, _, _)| solved.item_text(*key).and_then(|row| row.name) == Some("f"))
