@@ -1,4 +1,5 @@
 //! Portable types and full-Rust checked AIR bodies.
+#![forbid(unsafe_code)]
 #![blaze::sans_io]
 
 use core::mem::offset_of;
@@ -137,7 +138,7 @@ impl Range {
     }
 
     pub const fn is_empty(self) -> bool {
-        self.start == self.end
+        self.start >= self.end
     }
 
     const fn fits(self, len: usize) -> bool {
@@ -323,7 +324,8 @@ pub fn encode_ty(ty: PortableTy) -> TyWords {
 }
 
 fn numeric_index(types: &[PortableTy], ty: PortableTy) -> u32 {
-    types.iter().position(|&candidate| candidate == ty).expect("numeric type") as u32
+    let index = types.iter().position(|&candidate| candidate == ty).expect("numeric type");
+    u32::try_from(index).expect("numeric type table exceeds u32")
 }
 
 pub fn decode_ty(words: TyWords) -> Option<PortableTy> {
@@ -346,7 +348,8 @@ fn decode_ty_form(words: TyWords) -> Option<PortableTy> {
         INT => *SIGNED.get(a as usize)?,
         UINT => *UNSIGNED.get(a as usize)?,
         BIT_INT if a <= 1 && (1..=127).contains(&b) && !matches!(b, 8 | 16 | 32 | 64) => {
-            BitInt { signed: a == 1, bits: b as u8 }
+            let Ok(bits) = u8::try_from(b) else { return None };
+            BitInt { signed: a == 1, bits }
         }
         FLOAT => *FLOATS.get(a as usize)?,
         REF if a == 0 => SharedRef(AirTy(b)),
@@ -362,7 +365,10 @@ fn decode_ty_form(words: TyWords) -> Option<PortableTy> {
         PAT => Pattern { base: AirTy(a), members: range(b, c) },
         ADT => Adt { item, args: range(b, c) },
         FN_DEF => FnDef { item, args: range(b, c) },
-        FN_PTR => FnPtr { sig: range(a, b), header: u8::try_from(c).ok()? },
+        FN_PTR => {
+            let Ok(header) = u8::try_from(c) else { return None };
+            FnPtr { sig: range(a, b), header }
+        }
         CLOSURE => Closure { item, ordinal: b, args: range(c, d) },
         COROUTINE => Coroutine { item, ordinal: b, args: range(c, d) },
         FUTURE => Future { ordinal: a, env: AirTy(b), output: AirTy(c) },
@@ -1217,11 +1223,13 @@ impl<'a> VerifiedAirBody<'a> {
 
 /// The flag marks continuations where the terminator defines its result, killing
 /// the previous value for liveness. Cleanup and cancellation keep the old value.
+/// A malformed switch range emits no edges. Verify before using for dataflow.
 pub fn air_stmt_succs(switch_cases: &[SwitchCase], stmt: StmtKind, mut f: impl FnMut(u32, bool)) {
     match stmt {
         StmtKind::Goto(next) => f(next.0, false),
         StmtKind::SwitchInt { cases, otherwise, .. } => {
-            for case in switch_cases.get(cases.range()).unwrap_or(&[]) {
+            let Some(rows) = switch_cases.get(cases.range()) else { return };
+            for case in rows {
                 f(case.target.0, false);
             }
             f(otherwise.0, false);
@@ -1295,22 +1303,26 @@ impl<'a> LoweringView<'a> {
         self.statements.len()
     }
 
+    /// Requires a logical index in a verified view.
     pub fn statement_at(&self, index: usize) -> &'a Statement {
-        &self.statements[physical_index(self.stmt_order, index)]
+        physical_index(self.stmt_order, index)
+            .and_then(|physical| self.statements.get(physical))
+            .expect("invalid AIR statement index or permutation")
     }
 
+    /// Requires an operand belonging to this verified view.
     pub fn operand_ty(&self, op: &Operand) -> AirTy {
         match *op {
-            Operand::Copy(place) | Operand::Move(place) => self.places[place.index()].ty,
-            Operand::Const(id) => self.consts[id.index()].ty,
+            Operand::Copy(place) | Operand::Move(place) => self.places.get(place.index()).expect("invalid AIR place").ty,
+            Operand::Const(id) => self.consts.get(id.index()).expect("invalid AIR constant").ty,
         }
     }
 }
 
-fn physical_index(order: Option<&[u32]>, index: usize) -> usize {
+fn physical_index(order: Option<&[u32]>, index: usize) -> Option<usize> {
     match order {
-        Some(order) => order[index] as usize,
-        None => index,
+        Some(order) => Some(*order.get(index)? as usize),
+        None => Some(index),
     }
 }
 
@@ -1423,7 +1435,7 @@ impl core::fmt::Display for BodyError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::StageFlags(flags) => write!(f, "invalid Stage A flags {flags:#x}"),
-            Self::Metadata => f.write_str("invalid Stage A item metadata"),
+            Self::Metadata => f.write_str("invalid Stage A metadata or record layout"),
             Self::MissingEntry => f.write_str("Stage A body requires a return local and entry block"),
             Self::BadRow { column, index } => write!(f, "invalid Stage A {column:?} row {index}"),
         }
@@ -1433,7 +1445,7 @@ impl core::fmt::Display for BodyError {
 impl core::error::Error for BodyError {}
 
 fn bad_row(column: BodyColumn, index: usize) -> BodyError {
-    BodyError::BadRow { column, index: index as u32 }
+    BodyError::BadRow { column, index: u32::try_from(index).unwrap_or(u32::MAX) }
 }
 
 fn verify_rows<T: Wire, const N: usize>(
@@ -1488,7 +1500,7 @@ fn verify_order(order: &[u32], len: usize, scratch: Option<Alloc<'_>>) -> Result
         return Err(bad_row(BodyColumn::Statements, order.len().min(len)));
     }
     const WORDS: usize = 128;
-    let words = len.div_ceil(64);
+    let words = len / 64 + usize::from(len % 64 != 0);
     let valid = if let Some(alloc) = scratch.filter(|_| words > WORDS) {
         let mut seen = with alloc = alloc { Vec::from_elem(0u64, words) };
         let prefix = valid_order_prefix(order, len, 0, &mut seen);
@@ -1534,10 +1546,16 @@ impl Columns<'_> {
         if logical >= self.statements.len() {
             return None;
         }
-        self.statements.get(physical_index(self.stmt_order, logical))
+        self.statements.get(physical_index(self.stmt_order, logical)?)
     }
 
     fn verify(self, scratch: Option<Alloc<'_>>) -> Result<(), BodyError> {
+        self.encoded_layout().ok_or(BodyError::Metadata)?;
+        self.verify_rows_and_edges(scratch)?;
+        verify_local_items(self.data, self.local_items)
+    }
+
+    fn verify_rows_and_edges(self, scratch: Option<Alloc<'_>>) -> Result<(), BodyError> {
         if let Some(order) = self.stmt_order {
             verify_order(order, self.statements.len(), scratch)?;
         }
@@ -1553,6 +1571,9 @@ impl Columns<'_> {
         }
         if self.locals.len() == 0 || self.blocks.len() == 0 {
             return Err(BodyError::MissingEntry);
+        }
+        if !valid_lir(self.lir) || !self.valid_asm_references() {
+            return Err(BodyError::Metadata);
         }
         let item = |id: ItemId| id.index() < self.refs.len();
         let ty = |id: AirTy| id.index() < self.tys.len();
@@ -1579,7 +1600,7 @@ impl Columns<'_> {
             if !item(ItemId(entry.item))
                 || entry.body_start < last_body_end
                 || entry.body_start >= entry.body_end
-                || !(entry.body_start as usize).is_multiple_of(blaze_format::ALIGN)
+                || entry.body_start as usize % blaze_format::ALIGN != 0
                 || entry.body_end as usize > self.data.len()
                 || index > 0 && self.local_items[index - 1].item >= entry.item
             {
@@ -1602,14 +1623,18 @@ impl Columns<'_> {
                     return Err(bad_row(BodyColumn::Types, index));
                 }
             }
+            if let PortableTy::ArrayGeneric(_, length) = node {
+                if !matches!(self.tys.get(length), Some(PortableTy::ConstParam(_) | PortableTy::ConstValue { .. })) {
+                    return Err(bad_row(BodyColumn::Types, index));
+                }
+            }
             if !node.children_valid(before, |r| self.tys.list(r).is_some_and(|mut list| list.all(before)), item) {
                 return Err(bad_row(BodyColumn::Types, index));
             }
         }
-        let mut param_count = 0;
         let mut params_finished = false;
         verify_rows(self.locals, BodyColumn::Locals, |index, row| {
-            if !ty(row.ty) || !row.drop_context.is_none_or(|cx| local(cx.binding)) {
+            if !ty(row.ty) || !row.drop_context.map_or(true, |cx| local(cx.binding)) {
                 return false;
             }
             if index == 0 {
@@ -1618,9 +1643,7 @@ impl Columns<'_> {
             match row.kind {
                 LocalKind::Return => false,
                 LocalKind::Param(param) => {
-                    let valid = !params_finished && param == param_count;
-                    param_count += 1;
-                    valid
+                    !params_finished && param as usize == index - 1
                 }
                 LocalKind::Var(_) | LocalKind::Temp(_) => {
                     params_finished = true;
@@ -1640,20 +1663,9 @@ impl Columns<'_> {
             match (row.parent, row.projection) {
                 (None, None) => row.ty == root_local.ty,
                 (Some(parent), Some(projection)) => {
-                    parent.index() < index
-                        && self.places.get(parent.index()).is_some_and(|p| p.local == row.local)
-                        && match projection {
-                            Proj::Index(id) => local(id),
-                            Proj::ConstIndex { offset, min_length, from_end } => {
-                                if from_end { offset != 0 && offset <= min_length } else { offset < min_length }
-                            }
-                            Proj::Subslice { from, to, from_end } => from_end || from <= to,
-                            Proj::Field(_)
-                            | Proj::Fields(_)
-                            | Proj::Deref
-                            | Proj::DerefBox
-                            | Proj::Downcast(_) => true,
-                        }
+                    if parent.index() >= index { return false; }
+                    let Some(base) = self.places.get(parent.index()) else { return false };
+                    base.local == row.local && self.projection(base.ty, projection, row.ty)
                 }
                 (None, Some(_)) | (Some(_), None) => false,
             }
@@ -1683,7 +1695,7 @@ impl Columns<'_> {
             }
         })?;
         verify_rows(self.operands, BodyColumn::Operands, |_, op| self.operand(op))?;
-        verify_rows(self.asm_outputs, BodyColumn::AsmOutputs, |_, output| output.is_none_or(place))?;
+        verify_rows(self.asm_outputs, BodyColumn::AsmOutputs, |_, output| output.map_or(true, place))?;
         verify_rows(self.cases, BodyColumn::Cases, |_, case| self.block(case.target))?;
         verify_rows(self.loans, BodyColumn::Loans, |index, loan| {
             place(loan.place)
@@ -1722,13 +1734,75 @@ impl Columns<'_> {
                     .ok_or_else(|| bad_row(BodyColumn::Statements, statement))?;
                 if row.span.lo > row.span.hi
                     || row.kind.is_terminator() != (statement + 1 == block.stmts.end as usize)
-                    || !self.statement(statement, row.kind)
+                    || !self.statement(block.stmts, statement, row.kind)
                 {
                     return Err(bad_row(BodyColumn::Statements, statement));
                 }
             }
         }
         Ok(())
+    }
+
+    // Check facts carried by portable types here. ADT field layouts and
+    // unresolved generic lengths are supplied later by the layout callback.
+    fn projection(&self, base: AirTy, projection: Proj, result: AirTy) -> bool {
+        let Some(parent) = self.tys.get(base) else { return false };
+        let element_matches = || {
+            if let PortableTy::Array(elem, _) | PortableTy::ArrayGeneric(elem, _) | PortableTy::Slice(elem) = parent {
+                return elem == result;
+            }
+            true
+        };
+        match projection {
+            Proj::Index(id) => id.index() < self.locals.len() && element_matches(),
+            Proj::ConstIndex { offset, min_length, from_end } => {
+                let valid = if from_end { offset != 0 && offset <= min_length } else { offset < min_length };
+                valid && element_matches()
+                    && !matches!(parent, PortableTy::Array(_, len) if len < u64::from(min_length))
+            }
+            Proj::Subslice { from, to, from_end } => {
+                if let PortableTy::Array(elem, _) | PortableTy::ArrayGeneric(elem, _) = parent {
+                    // Stage B resolves generic lengths through storage_layout.
+                    // Array lengths are u64 even though each trim is u32.
+                    let count = if let PortableTy::Array(_, len) = parent {
+                        let end = if from_end { len.checked_sub(u64::from(to)) } else { Some(u64::from(to)) };
+                        let Some(n) = end.filter(|&n| n <= len).and_then(|n| n.checked_sub(u64::from(from)))
+                        else { return false };
+                        Some(n)
+                    } else if from_end {
+                        None
+                    } else {
+                        let Some(n) = to.checked_sub(from) else { return false };
+                        Some(u64::from(n))
+                    };
+                    let Some(output) = self.tys.get(result) else { return false };
+                    if let PortableTy::Array(t, n) = output {
+                        return t == elem && (count.is_none() || count == Some(n));
+                    }
+                    return matches!(output, PortableTy::ArrayGeneric(t, _) if t == elem);
+                }
+                if matches!(parent, PortableTy::Slice(_) | PortableTy::Str) && self.tys.get(result) != Some(parent) {
+                    return false;
+                }
+                if from_end { from.checked_add(to).is_some() } else { from <= to }
+            }
+            Proj::Field(field) => {
+                if let PortableTy::Tuple(fields) | PortableTy::Record { fields, .. } = parent {
+                    return field < fields.len();
+                }
+                true
+            }
+            Proj::Downcast(variant) => !matches!(parent, PortableTy::Union(members) if variant >= members.len()),
+            Proj::Deref => {
+                if let PortableTy::SharedRef(t) | PortableTy::MutRef(t) | PortableTy::OutRef(t)
+                    | PortableTy::RawConst(t) | PortableTy::RawMut(t) = parent
+                {
+                    return t == result;
+                }
+                true
+            }
+            Proj::Fields(_) | Proj::DerefBox => true,
+        }
     }
 
     fn operand(self, operand: Operand) -> bool {
@@ -1769,20 +1843,47 @@ impl Columns<'_> {
                     entry.kind == ref_kind::STATIC && entry.flags & ref_flags::IS_THREAD_LOCAL != 0
                 })
             }),
-            Value::OffsetOf { ty: id, fields } => ty(id) && fields.fits(self.data.len()),
+            Value::OffsetOf { ty: id, fields } => ty(id) && fields.fits(self.data.len())
+                && !fields.is_empty() && fields.len() % 4 == 0,
             Value::FormatArgs { args, .. } => args.fits(self.operands.len()),
         }
     }
 
-    fn statement(self, index: usize, stmt: StmtKind) -> bool {
+    fn valid_asm_references(&self) -> bool {
+        for piece in self.lir.asm_pieces {
+            if piece.kind == ASM_CONST_PIECE && !self.consts.get(piece.a as usize).is_some_and(|row| {
+                matches!(row.kind, ConstKind::Scalar { .. } | ConstKind::Item { .. }
+                    | ConstKind::Anon(_) | ConstKind::Param(_))
+            }) {
+                return false;
+            }
+        }
+        self.lir.asm_operands.iter().all(|reg| {
+            let Some(kind) = AsmOperandKind::from_byte(reg.kind) else { return false };
+            if kind != AsmOperandKind::Sym {
+                return kind != AsmOperandKind::Label && reg.aux == 0;
+            }
+            let Some(reference) = self.lir.refs.get(reg.aux as usize) else { return false };
+            match RefKind::from_word(reference.kind) {
+                Some(RefKind::Func) => matches!(self.callees.get(reference.place as usize),
+                    Some(Callee::FnItem { .. } | Callee::Method { .. })),
+                Some(RefKind::Static) => self.refs.get(reference.place as usize)
+                    .is_some_and(|item| item.kind == ref_kind::STATIC
+                        && item.flags & ref_flags::IS_THREAD_LOCAL == 0),
+                Some(RefKind::Tls | RefKind::Data | RefKind::Vtable) | None => false,
+            }
+        })
+    }
+
+    fn statement(self, stmts: Range, index: usize, stmt: StmtKind) -> bool {
         let place = |id: PlaceId| id.index() < self.places.len();
         let local = |id: Local| id.index() < self.locals.len();
         let callee = |id: CalleeId| id.index() < self.callees.len();
         let operands = |args: Range| args.fits(self.operands.len());
         let block = |id| self.block(id);
         let call = |id, args, dest: Option<PlaceId>, next: Option<Block>, unwind| {
-            callee(id) && operands(args) && dest.is_none_or(place)
-                && next.is_none_or(block) && (dest.is_none() || next.is_some())
+            callee(id) && operands(args) && dest.map_or(true, place)
+                && next.map_or(true, block) && (dest.is_none() || next.is_some())
                 && self.unwind(unwind)
         };
         match stmt {
@@ -1792,8 +1893,10 @@ impl Columns<'_> {
                     row.place == src && row.kind == kind && row.statement as usize == index
                 })
             }
+            // Across blocks, logical order need not be dominance order.
             StmtKind::TwoPhaseActivate(loan) => self.loans.get(loan as usize)
-                .is_some_and(|row| row.kind == BorrowKind::TwoPhase),
+                .is_some_and(|row| row.kind == BorrowKind::TwoPhase
+                    && ((row.statement as usize) < index || row.statement >= stmts.end)),
             StmtKind::LoadPlace { dest, place: src } | StmtKind::MovePlace { dest, place: src } => {
                 place(dest) && place(src)
             }
@@ -1828,28 +1931,11 @@ impl Columns<'_> {
             StmtKind::Goto(id) | StmtKind::Defer(id) => block(id),
             StmtKind::InlineAsm { asm, operands: ops, outputs, next, unwind, .. } => {
                 let Some(row) = self.lir.asms.get(asm as usize) else { return false };
-                let Some(registers) = asm_rows(self.lir.asm_operands, row.operands_first, row.operands_len)
+                let Some(registers) = table_rows(self.lir.asm_operands, row.operands_first, row.operands_len)
                 else { return false };
-                let Some(pieces) = asm_rows(self.lir.asm_pieces, row.pieces_first, row.pieces_len)
-                else { return false };
-                let text = |first, len| asm_rows(self.lir.asm_text, first, len)
-                    .is_some_and(|bytes| core::str::from_utf8(bytes).is_ok());
-                if !text(row.clobbers_first, row.clobbers_len)
-                    || row.options & !AsmRec::NAMED.iter().fold(0, |all, option| all | option.0) != 0
-                    || next.is_none() != (row.options & AsmRec::NORETURN != 0)
+                if next.is_none() != (row.options & AsmRec::NORETURN != 0)
                     || (row.options & AsmRec::NORETURN != 0 && !outputs.is_empty())
                     || (row.options & AsmRec::MAY_UNWIND == 0 && unwind != Unwind::Unreachable)
-                    || !pieces.iter().all(|piece| match piece.kind {
-                        AsmPieceRec::TEXT => text(piece.a, piece.b),
-                        AsmPieceRec::OPERAND => piece.a < row.operands_len
-                            && (piece.b == 0 || char::from_u32(piece.b).is_some_and(|m| m.is_ascii_alphanumeric())),
-                        ASM_CONST_PIECE => self.consts.get(piece.a as usize).is_some_and(|row| {
-                            matches!(row.kind,
-                                ConstKind::Scalar { .. } | ConstKind::Item { .. }
-                                    | ConstKind::Anon(_) | ConstKind::Param(_))
-                        }) && matches!(piece.b & 0xff, 8 | 16 | 32 | 64 | 128) && piece.b >> 8 <= 1,
-                        3.. => false,
-                    })
                 {
                     return false;
                 }
@@ -1857,31 +1943,12 @@ impl Columns<'_> {
                 let mut output_count = 0;
                 for reg in registers {
                     let Some(kind) = AsmOperandKind::from_byte(reg.kind) else { return false };
-                    if kind == AsmOperandKind::Label || reg.class > 1 || reg.pad != [0; 2]
-                        || !text(reg.reg_first, reg.reg_len)
-                    {
-                        return false;
-                    }
                     inputs += u32::from(kind.takes());
                     output_count += u32::from(kind.gives());
-                    if kind == AsmOperandKind::Sym
-                        && !self.lir.refs.get(reg.aux as usize).is_some_and(|reference| {
-                            match RefKind::from_word(reference.kind) {
-                                Some(RefKind::Func) => matches!(self.callees.get(reference.place as usize),
-                                    Some(Callee::FnItem { .. } | Callee::Method { .. })),
-                                Some(RefKind::Static) => self.refs.get(reference.place as usize)
-                                    .is_some_and(|item| item.kind == ref_kind::STATIC
-                                        && item.flags & ref_flags::IS_THREAD_LOCAL == 0),
-                                Some(RefKind::Tls | RefKind::Data | RefKind::Vtable) | None => false,
-                            }
-                        })
-                    {
-                        return false;
-                    }
                 }
                 operands(ops) && ops.len() == inputs
                     && outputs.fits(self.asm_outputs.len()) && outputs.len() == output_count
-                    && next.is_none_or(block) && self.unwind(unwind)
+                    && next.map_or(true, block) && self.unwind(unwind)
             }
             StmtKind::Assert { cond, msg, next, unwind, .. } => {
                 self.operand(cond) && operands(msg) && block(next) && self.unwind(unwind)
@@ -1899,7 +1966,131 @@ impl Columns<'_> {
     }
 }
 
-fn asm_rows<T>(rows: &[T], first: u32, len: u32) -> Option<&[T]> {
+// AIR can carry an empty head and assembly-only tables before a target
+// signature exists. LIR's full function verifier requires instruction
+// columns, and its template tags do not include AIR constants.
+fn valid_lir(lir: LirTablesView<'_>) -> bool {
+    use blaze_lir::func::{Conv, Ext, FnAttrs, NONE, ParamKind, PositionField, SCOPE_IN, SlotKind};
+    use blaze_lir::Ty;
+
+    let head = lir.head;
+    if !matches!(head.ptr_bits, 0 | 32 | 64) || head.attrs & !FnAttrs::ALL != 0
+        || (head.sig as usize >= lir.sigs.len() && !(head.sig == 0 && lir.sigs.is_empty()))
+        || core::str::from_utf8(lir.features).is_err()
+    {
+        return false;
+    }
+    // Require disjoint variable-length rows before visiting their contents.
+    fn tiles(mut rows: impl Iterator<Item = (u32, u32)>, total: usize) -> bool {
+        let mut end = 0;
+        rows.all(|(first, len)| {
+            if first != end { return false; }
+            let Some(next) = first.checked_add(len) else { return false };
+            end = next;
+            true
+        }) && end as usize == total
+    }
+    if !tiles(lir.compounds.iter().map(|r| (r.first, r.len)), lir.compound_tys.len())
+        || !tiles(lir.sigs.iter().map(|r| (r.first, u32::from(r.params) + u32::from(r.rets))), lir.sig_params.len())
+        || !tiles(lir.datas.iter().map(|r| (r.bytes_first, r.bytes_len)), lir.data_bytes.len())
+        || !tiles(lir.datas.iter().map(|r| (r.relocs_first, r.relocs_len)), lir.data_relocs.len())
+        || !tiles(lir.datas.iter().map(|r| (r.positions_first, r.positions_len)), lir.data_positions.len())
+        || !tiles(lir.intrinsics.iter().map(|r| (r.name_first, r.name_len)), lir.names.len())
+        || !tiles(lir.asms.iter().map(|r| (r.pieces_first, r.pieces_len)), lir.asm_pieces.len())
+        || !tiles(lir.asms.iter().map(|r| (r.operands_first, r.operands_len)), lir.asm_operands.len())
+    {
+        return false;
+    }
+    let mem_bits = MemAttrsRec::NAMED.iter().fold(0, |bits, flag| bits | flag.0);
+    if lir.compounds.iter().any(|r| r.len == 0)
+        || lir.compound_tys.iter().any(|&word| {
+            let ty = Ty(word);
+            !ty.is_valid() || ty.is_none() || ty.compound_row().is_some()
+        })
+        || lir.sigs.iter().any(|r| Conv::from_byte(r.conv).is_none()
+            || r.bits & !SigRec::VARIADIC != 0 || r.pad != [0; 2])
+        || lir.sig_params.iter().any(|r| {
+            let ty = Ty(r.ty);
+            !ty.is_valid() || ty.is_none()
+                || ty.compound_row().is_some_and(|id| id as usize >= lir.compounds.len())
+                || Ext::from_byte(r.ext).is_none() || ParamKind::from_byte(r.kind).is_none()
+                || r.facts as usize > lir.param_facts.len()
+        })
+        || lir.param_facts.iter().any(|r| r.range as usize > lir.ranges.len()
+            || r.align >= 64 || r.pad != [0; 6])
+        || lir.mem_attrs.iter().any(|r| r.range as usize > lir.ranges.len()
+            || r.bits & !mem_bits != 0 || r.align >= 64 || r.src_align >= 64 || r.pointee_align >= 64)
+        || lir.refs.iter().any(|r| match RefKind::from_word(r.kind) {
+            None => true,
+            Some(RefKind::Data) => r.place as usize >= lir.datas.len(),
+            Some(RefKind::Func | RefKind::Static | RefKind::Tls | RefKind::Vtable) => false,
+        })
+    {
+        return false;
+    }
+    for data in lir.datas {
+        let Some(relocs) = table_rows(lir.data_relocs, data.relocs_first, data.relocs_len) else { return false };
+        let Some(positions) = table_rows(lir.data_positions, data.positions_first, data.positions_len) else { return false };
+        let width = head.ptr_bits / 8;
+        if data.align >= 32 || (width == 0 && !relocs.is_empty()) {
+            return false;
+        }
+        let mut end = 0;
+        for pos in positions {
+            if pos.offset < end || PositionField::from_word(pos.field).is_none() {
+                return false;
+            }
+            let Some(next) = pos.offset.checked_add(4) else { return false };
+            if next > data.bytes_len { return false; }
+            end = next;
+        }
+        for reloc in relocs {
+            let Some(end) = reloc.offset.checked_add(width) else { return false };
+            let i = positions.partition_point(|p| u64::from(p.offset) + 4 <= u64::from(reloc.offset));
+            if reloc.target as usize >= lir.refs.len() || end > data.bytes_len
+                || positions.get(i).is_some_and(|p| p.offset < end)
+            {
+                return false;
+            }
+        }
+    }
+    let text = |bytes: &[u8], first, len| table_rows(bytes, first, len)
+        .is_some_and(|s| core::str::from_utf8(s).is_ok());
+    let options = AsmRec::NAMED.iter().fold(0, |all, option| all | option.0);
+    for row in lir.asms {
+        let Some(pieces) = table_rows(lir.asm_pieces, row.pieces_first, row.pieces_len) else { return false };
+        if row.options & !options != 0 || !text(lir.asm_text, row.clobbers_first, row.clobbers_len)
+            || !pieces.iter().all(|p| match p.kind {
+                AsmPieceRec::TEXT => text(lir.asm_text, p.a, p.b),
+                AsmPieceRec::OPERAND => p.a < row.operands_len
+                    && (p.b == 0 || char::from_u32(p.b).is_some_and(|m| m.is_ascii_alphanumeric())),
+                ASM_CONST_PIECE => matches!(p.b & 0xff, 8 | 16 | 32 | 64 | 128) && p.b >> 8 <= 1,
+                3.. => false,
+            })
+        {
+            return false;
+        }
+    }
+    let parent = |id: u32, len: usize| id == NONE || (id as usize) < len;
+    lir.asm_operands.iter().all(|r| {
+        let Some(kind) = AsmOperandKind::from_byte(r.kind) else { return false };
+        r.class <= 1 && r.pad == [0; 2] && text(lir.asm_text, r.reg_first, r.reg_len)
+            && (kind != AsmOperandKind::Sym || (r.aux as usize) < lir.refs.len())
+    })
+        && lir.intrinsics.iter().all(|r| (r.sig as usize) < lir.sigs.len()
+            && text(lir.names, r.name_first, r.name_len))
+        && lir.slots.iter().all(|r| SlotKind::from_byte(r.kind).is_some() && r.pad == [0; 2] && r.align < 32)
+        && (lir.span_scopes.is_empty() || lir.span_scopes.len() == lir.spans.len())
+        && (lir.span_inlined.is_empty() || lir.span_inlined.len() == lir.spans.len())
+        && lir.span_scopes.iter().all(|&s| s < SCOPE_IN || ((s - SCOPE_IN) as usize) < lir.scope_parents.len())
+        && lir.span_inlined.iter().all(|&i| parent(i, lir.inlined.len()))
+        && lir.scope_parents.iter().enumerate().all(|(i, &p)| parent(p, i))
+        && lir.inlined.iter().enumerate().all(|(i, r)| parent(r.parent, i))
+        && lir.variables.iter().all(|r| (r.slot as usize) < lir.slots.len()
+            && parent(r.scope, lir.scope_parents.len()) && r.param <= 1)
+}
+
+fn table_rows<T>(rows: &[T], first: u32, len: u32) -> Option<&[T]> {
     let end = first.checked_add(len)?;
     rows.get(first as usize..end as usize)
 }
@@ -1965,6 +2156,41 @@ macro_rules! air_body_record {
             out.finish(root)
         }
 
+        impl Columns<'_> {
+            // The infallible writer uses i32-relative offsets and u32 counts.
+            fn encoded_layout(&self) -> Option<()> {
+                let mut layout = record::Layout::new(None);
+                layout.column::<TyWords>(self.tys.len(), offset_of!(AirBodyRecord, nodes))?;
+                layout.column::<u32>(self.tys.lists.len(), offset_of!(AirBodyRecord, lists))?;
+                layout.column::<[u32; 4]>(self.tys.const_bits.len(), offset_of!(AirBodyRecord, const_bits))?;
+                layout.column::<RefEntry>(self.refs.len(), offset_of!(AirBodyRecord, refs))?;
+                layout.column::<LocalItemEntry>(self.local_items.len(), offset_of!(AirBodyRecord, local_items))?;
+                layout.pad_data()?;
+                layout.column::<u8>(self.data.len(), offset_of!(AirBodyRecord, data))?;
+                $(layout.column::<[u32; $width]>(self.$column.len(), offset_of!(AirBodyRecord, $column))?;)*
+                layout.lir(self.lir, offset_of!(AirBodyRecord, lir))?;
+                layout.finish::<AirBodyRecord>()
+            }
+        }
+
+        fn stage_a_layout(
+            bytes: &[u8],
+            root: &blaze_format::Verified<AirBodyRecord>,
+            lir: &blaze_format::Verified<LirMetaRecord>,
+        ) -> Option<()> {
+            let mut layout = record::Layout::new(Some(bytes));
+            layout.slice(field!(root, AirBodyRecord, nodes))?;
+            layout.slice(field!(root, AirBodyRecord, lists))?;
+            layout.slice(field!(root, AirBodyRecord, const_bits))?;
+            layout.slice(field!(root, AirBodyRecord, refs))?;
+            layout.slice(field!(root, AirBodyRecord, local_items))?;
+            layout.pad_data()?;
+            layout.slice(field!(root, AirBodyRecord, data))?;
+            $(layout.slice(field!(root, AirBodyRecord, $column))?;)*
+            layout.lir_record(lir)?;
+            layout.root(root)
+        }
+
         fn open_stage_a_record(bytes: &[u8]) -> Result<OpenAirBody<'_>, AirBodyRecordError> {
             let root = blaze_format::open::<AirBodyRecord>(bytes).map_err(AirBodyRecordError::Format)?;
             if root.magic != BZAIR_MAGIC || root.version != BZAIR_VERSION {
@@ -1973,6 +2199,7 @@ macro_rules! air_body_record {
             let Some(lir) = field!(root, AirBodyRecord, lir).target() else {
                 return Err(AirBodyRecordError::Header);
             };
+            stage_a_layout(bytes, root, lir).ok_or(AirBodyRecordError::Header)?;
             let columns = Columns {
                 stmt_order: None,
                 tys: PortableTysView {
@@ -1990,20 +2217,41 @@ macro_rules! air_body_record {
                 data: field!(root, AirBodyRecord, data).items().as_slice(),
                 $($column: Rows::Wire(field!(root, AirBodyRecord, $column).items().as_slice()),)*
             };
-            columns.verify(None).map_err(AirBodyRecordError::StageA)?;
-            for entry in columns.local_items {
-                let bytes = &columns.data[entry.body_start as usize..entry.body_end as usize];
-                let header = blaze_format::header(bytes).map_err(AirBodyRecordError::Format)?;
-                if header.schema != AirBodyRecord::SCHEMA {
-                    return Err(AirBodyRecordError::Header);
-                }
-            }
+            columns.verify_rows_and_edges(None).map_err(AirBodyRecordError::StageA)?;
             Ok(OpenAirBody(columns))
         }
     };
 }
 
 body_columns!(air_body_record);
+
+// Ranges are disjoint and checked before descent. Only one child can
+// exceed half the parent data. Visit it last, iteratively, so recursive
+// calls halve the byte budget even for adversarially nested records.
+fn verify_local_items<'a>(
+    mut data: &'a [u8],
+    mut entries: &'a [LocalItemEntry],
+) -> Result<(), BodyError> {
+    let mut outer = None;
+    loop {
+        let mut large = None;
+        for (index, entry) in entries.iter().enumerate() {
+            let invalid = || bad_row(BodyColumn::LocalItems, outer.unwrap_or(index));
+            let bytes = data.get(entry.body_start as usize..entry.body_end as usize)
+                .ok_or_else(invalid)?;
+            let child = open_stage_a_record(bytes).map_err(|_| invalid())?;
+            if bytes.len() > data.len() / 2 {
+                large = Some((index, child.data(), child.local_items()));
+            } else {
+                verify_local_items(child.data(), child.local_items()).map_err(|_| invalid())?;
+            }
+        }
+        let Some((index, next_data, next_entries)) = large else { return Ok(()) };
+        outer = Some(outer.unwrap_or(index));
+        data = next_data;
+        entries = next_entries;
+    }
+}
 
 /// A checked Stage A body or a Stage B record validated for wire shape only.
 pub enum AirRecordView<'a> {
@@ -2035,7 +2283,9 @@ impl core::error::Error for AirBodyRecordError {}
 pub fn open_air_record(bytes: &[u8]) -> Result<AirRecordView<'_>, AirBodyRecordError> {
     let header = blaze_format::header(bytes).map_err(AirBodyRecordError::Format)?;
     if header.schema == AirBodyRecord::SCHEMA {
-        open_stage_a_record(bytes).map(AirRecordView::StageA)
+        let body = open_stage_a_record(bytes)?;
+        verify_local_items(body.data(), body.local_items()).map_err(AirBodyRecordError::StageA)?;
+        Ok(AirRecordView::StageA(body))
     } else if header.schema == STAGE_B_SCHEMA {
         open_stage_b_record(bytes).map(AirRecordView::StageB).map_err(AirBodyRecordError::StageB)
     } else {
@@ -2057,7 +2307,7 @@ mod tests {
         with alloc = alloc {
             let len = 8194;
             let mut order = LinearGuard::new(Vec::with_capacity(len), |v: Vec<u32>| v.drop_with(alloc));
-            order.extend_from_iter((0..len as u32).rev());
+            order.extend_from_iter((0..u32::try_from(len).unwrap()).rev());
             for scratch in [None, Some(alloc)] {
                 assert_eq!(verify_order(&order, len, scratch), Ok(()));
             }
@@ -2141,6 +2391,57 @@ mod tests {
                     Some(bad_row(column, index)),
                 );
             }
+        }
+    }
+
+    #[test]
+    fn lowering_rejects_invalid_projections_and_partial_field_words() {
+        let alloc = heap().alloc();
+        with alloc = alloc {
+            let mut types = PortableTys::new();
+            let byte = types.push(PortableTy::U8);
+            let array = types.push(PortableTy::Array(byte, 2));
+            let length = types.push(PortableTy::ConstParam(0));
+            let generic = types.push(PortableTy::ArrayGeneric(byte, length));
+            let mut builder = AirBodyBuilder::new(types);
+            builder.locals.push(LocalDecl {
+                ty: array, kind: LocalKind::Return, mutable: false, drop_context: None, region_alloc: false,
+            });
+            let root = Place { local: Local(0), parent: None, projection: None, ty: array };
+            let element = Place {
+                local: Local(0), parent: Some(PlaceId(0)), ty: byte,
+                projection: Some(Proj::ConstIndex { offset: 1, min_length: 2, from_end: false }),
+            };
+            builder.places.push(root);
+            builder.places.push(element);
+            let span = Span::default();
+            let ret = Statement { kind: StmtKind::Return, span };
+            builder.statements.push(ret);
+            builder.blocks.push(BlockDecl { stmts: Range { start: 0, end: 1 }, kind: BlockKind::Normal });
+            let body = LinearGuard::new(builder.finish(), |body: AirBody| body.drop_with(alloc));
+            let view = body.verify().unwrap().as_lowering().view();
+            let trim = Proj::Subslice { from: 1, to: 0, from_end: true };
+            assert!(view.columns().projection(array, trim, generic));
+            assert!(!view.columns().projection(array, trim, array));
+            let wide = Proj::Subslice { from: u32::MAX, to: 1, from_end: true };
+            assert!(view.columns().projection(generic, wide, array));
+            for projection in [
+                Proj::ConstIndex { offset: 2, min_length: 3, from_end: false },
+                Proj::Subslice { from: u32::MAX, to: 1, from_end: true },
+                Proj::Index(Local(u32::MAX)),
+            ] {
+                let places = [root, Place { projection: Some(projection), ..element }];
+                assert_eq!(verify_lowering(LoweringView { places: &places, ..view }).err(),
+                    Some(bad_row(BodyColumn::Places, 1)));
+            }
+            let statements = [Statement {
+                kind: StmtKind::Assign {
+                    dest: PlaceId(1), value: Value::OffsetOf { ty: array, fields: Range { start: 0, end: 3 } },
+                }, span,
+            }, ret];
+            let blocks = [BlockDecl { stmts: Range { start: 0, end: 2 }, kind: BlockKind::Normal }];
+            let invalid = LoweringView { statements: &statements, blocks: &blocks, data: &[0; 3], ..view };
+            assert_eq!(verify_lowering(invalid).err(), Some(bad_row(BodyColumn::Statements, 0)));
         }
     }
 
@@ -2239,7 +2540,7 @@ mod tests {
             builder.blocks.push(BlockDecl { stmts: Range { start: 0, end: 1 }, kind: BlockKind::Normal });
             let body = LinearGuard::new(builder.finish(), |body: AirBody| body.drop_with(alloc));
             let proof = body.verify().unwrap();
-            let bytes = encode_air_record(&proof, blaze_format::Own(alloc));
+            let mut bytes = encode_air_record(&proof, blaze_format::Own(alloc));
             let AirRecordView::StageA(opened) = open_air_record(&bytes).unwrap() else {
                 panic!("expected Stage A");
             };
@@ -2258,7 +2559,20 @@ mod tests {
             });
             let start = bytes.as_ptr() as usize;
             let type_address = opened.tys().words().as_ptr() as usize;
-            assert!((start..start + bytes.len()).contains(&type_address));
+            assert!(type_address.checked_sub(start).is_some_and(|at| at < bytes.len()));
+
+            let nested = [LocalItemEntry {
+                item: 0, body_start: 0, body_end: u32::try_from(bytes.len()).unwrap(),
+            }];
+            assert_eq!(verify_local_items(&bytes, &nested), Ok(()));
+            let root = usize::try_from(blaze_format::header(&bytes).unwrap().root).unwrap();
+            bytes[root] ^= 1;
+            assert_eq!(verify_local_items(&bytes, &nested), Err(bad_row(BodyColumn::LocalItems, 0)));
+            bytes[root] ^= 1;
+            // Empty columns must have zero displacement even though the
+            // generic format reader never follows an empty slice.
+            bytes[root + offset_of!(AirBodyRecord, lists)] = 1;
+            assert!(matches!(open_air_record(&bytes), Err(AirBodyRecordError::Header)));
         }
     }
 }
