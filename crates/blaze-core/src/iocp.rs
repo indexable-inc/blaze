@@ -6,8 +6,10 @@
 //! do a watch's `ReadDirectoryChangesW`, a process's pipes and every socket call (`AcceptEx`,
 //! `ConnectEx`, `WSARecv`, `WSASend`), which always post. The calls Windows has no overlapped
 //! form of (an open, so a whole-file read, whose open is most of its cost; a whole-file write, a
-//! rename, a clone, a stat, a listing, a sync's `FlushFileBuffers`, a mapping) run on the
-//! driver's threads, which post one wake to the port for all they hand back between two drains. A process's end is posted by a wait of the thread pool's, its job's
+//! rename, a clone, a stat, a listing, a sync's `FlushFileBuffers`, a mapping, DNS and trust
+//! roots) run on the driver's threads, which post one wake for all they hand back between
+//! two drains. A separate packet wakes the caller's own loop ([`Driver::waker`]).
+//! A process's end is posted by a wait of the thread pool's, its job's
 //! messages by the job; timers are the port's wait, ended at the next one due.
 //!
 //! A journal's reads of the volume's USN journal are on the port too ([`usn`]); what each read
@@ -64,7 +66,7 @@ use std::{
     mem::ManuallyDrop,
     os::windows::io::{OwnedHandle, OwnedSocket},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock, Weak, atomic::{AtomicBool, Ordering}},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -89,7 +91,7 @@ use blaze_sys::windows::{
 use self::{
     rundirs::RunDirs,
     sys::{
-        BUFFER, Buffer, Buffers, Head, KEY_EXIT, KEY_IO, KEY_JOB, KEY_WAKE, KEY_WARM, Port,
+        BUFFER, Buffer, Buffers, Head, KEY_EXIT, KEY_EXTERNAL, KEY_IO, KEY_JOB, KEY_WAKE, KEY_WARM, Port,
         handle_of,
     },
 };
@@ -547,15 +549,43 @@ struct Connection {
     hung_up: bool,
 }
 
+struct Handback {
+    /// One packet for all results between drains of the workers' return queue.
+    woken: Wake,
+    /// Avoid starting further blocking lookups after shutdown begins.
+    closing: AtomicBool,
+}
+
+/// A wake belongs to the caller's queue. The port packet only interrupts a
+/// wait. A poll can already have acknowledged the request when that packet
+/// arrives, e.g. when a timer fired before the driver entered the kernel.
+struct ExternalWake {
+    port: Weak<Port>,
+    asked: AtomicBool,
+    queued: Wake,
+}
+
+impl crate::Wake for ExternalWake {
+    fn wake(&self) {
+        // A retained waker neither keeps the port open nor posts to a recycled handle.
+        let Some(port) = self.port.upgrade() else { return };
+        self.asked.swap(true, Ordering::AcqRel);
+        if self.queued.wake() && let Err(error) = port.post(KEY_EXTERNAL, 0, 0) {
+            self.queued.drain();
+            panic!("posting an external wake to the completion port: {error}");
+        }
+    }
+}
+
 pub struct Iocp {
     start: Instant,
     root: Arc<Path>,
     paths: sys::Paths,
     port: Arc<Port>,
     back: Receiver<Back>,
-    /// Whether a thread has posted a wake that the driver has not yet drained `back` after:
-    /// so a batch of what the threads send costs one packet, not one each.
-    woken: Arc<Wake>,
+    handback: Arc<Handback>,
+    /// A poll with no effects may park once the first waker has been given out.
+    external: OnceLock<Arc<ExternalWake>>,
     work: Option<Sender<Work>>,
     /// Work asked for beyond the [`WORK`] at the threads, in the order asked.
     backlog: VecDeque<Work>,
@@ -632,7 +662,7 @@ impl Iocp {
         let (sender, back) = crate::chan::bounded(WORK);
         let (work, queue) = crate::chan::bounded::<Work>(WORK);
         // alloc: setup, the flag the threads share.
-        let woken = Arc::new(Wake::new());
+        let handback = Arc::new(Handback { woken: Wake::new(), closing: AtomicBool::new(false) });
         #[cfg(test)]
         let thread_allocations = Arc::new(core::sync::atomic::AtomicU64::new(0));
         // alloc: setup, the descriptors the threads keep for reads into memory.
@@ -641,7 +671,7 @@ impl Iocp {
             .map(|n| {
                 let (root, queue, port, sender) =
                     (root.clone(), queue.clone(), port.clone(), sender.clone()); // clone: setup.
-                let woken = woken.clone(); // clone: setup, what each thread is given.
+                let handback = handback.clone(); // clone: setup, what each thread is given.
                 let kept = descriptors.clone(); // clone: as above.
                 #[cfg(test)]
                 let counted = thread_allocations.clone();
@@ -650,9 +680,9 @@ impl Iocp {
                     .name(format!("blaze-iocp-{n}"))
                     .spawn(move || {
                         #[cfg(test)]
-                        work_on(&root, &kept, &queue, &port, &sender, &woken, &counted);
+                        work_on(&root, &kept, &queue, &port, &sender, &handback, &counted);
                         #[cfg(not(test))]
-                        work_on(&root, &kept, &queue, &port, &sender, &woken);
+                        work_on(&root, &kept, &queue, &port, &sender, &handback);
                     })
             })
             .collect::<io::Result<Vec<_>>>()?;
@@ -666,7 +696,8 @@ impl Iocp {
             root,
             port,
             back,
-            woken,
+            handback,
+            external: OnceLock::new(),
             work: Some(work),
             // alloc: setup.
             backlog: VecDeque::with_capacity(WORK),
@@ -988,9 +1019,12 @@ impl Iocp {
                 self.ready.push(Completion { tag, done: crate::host::random(len) });
                 Ok(())
             }
-            // Refused by name: `crate::trust` reads no store of Windows.
+            Effect::Resolve { name, port, tag } => {
+                self.to_threads(Work::Resolve { tag, name, port });
+                Ok(())
+            }
             Effect::Roots { cert_file, cert_dir, tag } => {
-                self.ready.push(Completion { tag, done: crate::host::roots(cert_file, cert_dir) });
+                self.to_threads(Work::Roots { tag, cert_file, cert_dir });
                 Ok(())
             }
             // Not yet: a datagram socket or a standard stream waited on here needs its overlapped
@@ -1000,7 +1034,6 @@ impl Iocp {
             | Effect::SendTo { .. }
             | Effect::RecvFrom { .. }
             | Effect::Unbind { .. }
-            | Effect::Resolve { .. }
             | Effect::ReadStdin { .. }
             | Effect::WriteOut { .. }) => {
                 let tag = effect.tag();
@@ -2161,6 +2194,13 @@ impl Iocp {
                     }
                 }
                 KEY_WAKE => {}
+                KEY_EXTERNAL => {
+                    // Clear before poll reads asked. A racing waker either
+                    // published its request before this drain or posts anew.
+                    if let Some(external) = self.external.get() {
+                        external.queued.drain();
+                    }
+                }
                 KEY_EXIT => {
                     let id = SpawnId::from_bits(crate::wide_len(entry.lpOverlapped.addr()));
                     let Some(spawned) = self.spawns.get_mut(id) else { continue };
@@ -2201,7 +2241,7 @@ impl Iocp {
         });
         // Cleared before the drain: a thread that finds it set after this sent before it, so
         // the drain sees what it sent (`Wake`, model-checked in `handoff`).
-        self.woken.drain();
+        self.handback.woken.drain();
         while let Ok(back) = self.back.try_recv() {
             self.at_threads -= 1;
             match back {
@@ -2386,6 +2426,7 @@ impl Iocp {
 
 impl Drop for Iocp {
     fn drop(&mut self) {
+        self.handback.closing.store(true, Ordering::Release);
         // The warm launcher's input ends first: it ends its runs' jobs, takes their grants back
         // and exits. A frame being written is cancelled, and the pipe closes as it comes back.
         if let Some(warm) = self.warm_now.and_then(|id| self.warms.get_mut(id)) {
@@ -2528,9 +2569,21 @@ impl Driver for Iocp {
     fn poll(&mut self, out: &mut Vec<Completion>, until: Deadline) -> usize {
         let before = out.len();
         let clock = Monotonic::since(self.start);
+        let mut waited = false;
         loop {
             self.gather(out);
-            if out.len() > before || self.in_flight == 0 {
+            // Read even when a completion is ready: a wake and a completion
+            // together end one poll. A late packet by itself ends no poll.
+            let external = self.external.get();
+            let asked = external.is_some_and(|wake| wake.asked.swap(false, Ordering::AcqRel));
+            // A busy external queue must not starve already posted I/O.
+            if asked && !waited && self.in_flight != 0 && out.len() == before {
+                self.wait(Some(Deadline::PASSED));
+                self.gather(out);
+            }
+            if out.len() > before || asked || (self.in_flight == 0 && external.is_none())
+                || (waited && until.passed(clock.now()))
+            {
                 break;
             }
             // The caller's deadline or the next timer's, whichever is sooner.
@@ -2581,6 +2634,17 @@ impl Driver for Iocp {
         crate::boot::system()
     }
 
+    fn waker(&self) -> Option<crate::Waker> {
+        // alloc: once per driver, shared by every caller of waker.
+        let wake = self.external.get_or_init(|| Arc::new(ExternalWake {
+            port: Arc::downgrade(&self.port),
+            asked: AtomicBool::new(false),
+            queued: Wake::new(),
+        }));
+        // clone: a handle to the driver's single external wake.
+        Some(crate::Waker::new(Arc::clone(wake) as Arc<dyn crate::Wake>))
+    }
+
     fn direct_mmap_root(&self) -> Option<String> {
         self.root.to_str().map(str::to_owned)
     }
@@ -2623,7 +2687,7 @@ fn work_on(
     queue: &Receiver<Work>,
     port: &Port,
     back: &Sender<Back>,
-    woken: &Wake,
+    handback: &Handback,
     #[cfg(test)] counted: &core::sync::atomic::AtomicU64,
 ) {
     let mut kept = Kept {
@@ -2684,7 +2748,7 @@ fn work_on(
         if sent.is_err() {
             return;
         }
-        if woken.wake() && port.post(KEY_WAKE, 0, 0).is_err() {
+        if handback.woken.wake() && port.post(KEY_WAKE, 0, 0).is_err() {
             return;
         }
     }
@@ -2805,6 +2869,89 @@ mod tests {
     /// long as a driver works in it.
     fn dir(what: &str) -> crate::temp::TempDir {
         crate::temp::TempDir::for_test(&format!("blaze-iocp-{what}-"))
+    }
+
+    #[test]
+    fn external_wakes_coalesce_and_cannot_outlive_the_port() {
+        let root = dir("external-wake");
+        let mut driver = Iocp::new(&root, 1).unwrap();
+        let mut out = Vec::new();
+        let far = |d: &Iocp| Deadline::after(d.now(), Duration::from_secs(10));
+        // Until the first waker is requested an idle poll returns immediately.
+        let start = driver.now();
+        assert_eq!(driver.poll(&mut out, far(&driver)), 0);
+        assert!(driver.now() - start < Duration::from_secs(5));
+        let first = driver.waker().unwrap();
+        let second = driver.waker().unwrap();
+        for _ in 0..128 {
+            first.wake();
+            second.wake();
+        }
+        let start = driver.now();
+        assert_eq!(driver.poll(&mut out, far(&driver)), 0);
+        assert!(driver.now() - start < Duration::from_secs(5));
+        // An older packet, even one shared with a new request that meets a
+        // ready completion, must not give an empty return on the next poll.
+        first.wake();
+        driver.submit(&mut vec![Effect::Timer { after: Duration::ZERO, tag: Tag(7) }]);
+        assert_eq!(driver.poll(&mut out, far(&driver)), 1);
+        assert_eq!((out[0].tag, &out[0].done), (Tag(7), &Done::Fired));
+        assert_eq!(driver.in_flight(), 0);
+        driver.port.post(KEY_WAKE, 0, 0).unwrap();
+        let until = Deadline::after(driver.now(), Duration::from_millis(40));
+        assert_eq!(driver.poll(&mut out, until), 0);
+        assert!(until.passed(driver.now()), "a stale packet ended the next poll");
+        let port = Arc::downgrade(&driver.port);
+        drop(driver);
+        assert!(port.upgrade().is_none());
+        second.wake();
+    }
+
+    #[test]
+    fn a_wake_ends_a_wait_parked_in_the_kernel() {
+        const BOUND: Duration = Duration::from_secs(10);
+        let root = dir("wake-parked");
+        let mut driver = Iocp::new(&root, 1).unwrap();
+        let wake = driver.waker().unwrap();
+        let mut out = Vec::new();
+        for timer in [false, true] {
+            if timer {
+                driver.submit(&mut vec![Effect::Timer { after: BOUND * 2, tag: Tag(1) }]);
+            }
+            let polling = Arc::new(AtomicBool::new(false));
+            let (seen, other) = (Arc::clone(&polling), wake.clone());
+            let waking = std::thread::spawn(move || {
+                blaze_spin::SpinWait::within("IOCP poll to begin", BOUND, || seen.load(Ordering::Acquire));
+                std::thread::sleep(Duration::from_millis(60));
+                other.wake();
+            });
+            let start = driver.now();
+            polling.store(true, Ordering::Release);
+            assert_eq!(driver.poll(&mut out, Deadline::after(start, BOUND)), 0);
+            let waited = driver.now() - start;
+            waking.join().unwrap();
+            assert!(waited >= Duration::from_millis(40) && waited < BOUND / 2, "{waited:?}");
+            assert_eq!(driver.in_flight(), usize::from(timer));
+            assert!(out.is_empty());
+        }
+    }
+
+    #[test]
+    fn resolve_uses_workers_and_preserves_name_port_and_tag() {
+        let root = dir("resolve");
+        let mut driver = Iocp::new(&root, 1).unwrap();
+        let bad = "bad\0host";
+        driver.submit(&mut vec![
+            Effect::Resolve { tag: Tag(1), name: "localhost".into(), port: 443 },
+            Effect::Resolve { tag: Tag(2), name: bad.into(), port: 123 },
+        ]);
+        assert_eq!(driver.at_threads, 2);
+        let seen = run(&mut driver, Vec::new());
+        assert!(matches!(&seen[&1], Done::Resolved(addrs)
+            if addrs.iter().any(|a| a.ip().is_loopback() && a.port() == 443)), "{seen:?}");
+        assert!(matches!(&seen[&2], Done::Unresolved(e)
+            if e.name == bad && e.port == 123 && !e.why.is_empty()), "{seen:?}");
+        assert_eq!(driver.at_threads, 0);
     }
 
     fn system() -> PathBuf {

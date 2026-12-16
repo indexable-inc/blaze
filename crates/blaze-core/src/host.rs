@@ -1,15 +1,13 @@
-//! The host's own effects, the same on every native driver: UDP sockets ([`Effect::Bind`],
-//! [`Effect::SendTo`], [`Effect::RecvFrom`], [`Effect::Unbind`]), names resolved
-//! ([`Effect::Resolve`]), the standard streams ([`Effect::ReadStdin`], [`Effect::WriteOut`]),
-//! the wall clock ([`Effect::Now`]) and the system's random bytes ([`Effect::Random`]). Making
-//! and removing an empty directory are file effects, in `threads::run` with the rest.
+//! Host support for [`crate::Effect`] requests involving UDP sockets, name resolution,
+//! standard streams, the wall clock, random bytes and TLS trust anchors. Making and
+//! removing an empty directory are file effects, in `threads::run` with the rest.
 //!
-//! On Unix a [`Host`] runs them for the threads, kqueue and io_uring drivers. What waits on a
+//! On Unix a `Host` runs them for the threads, kqueue and io_uring drivers. What waits on a
 //! peer (a receive, a read of the input, a write the output's reader is slow to take) waits on
-//! a thread of the host's through [`crate::wait::readable`], with no deadline (it waits as long
+//! a thread of the host's through `crate::wait::readable`, with no deadline (it waits as long
 //! as nothing comes) and with the host's stop and, for a socket, the socket's own among its
 //! descriptors, so an unbind or the driver's end wakes it. Every answer goes through the
-//! driver's [`Sink`], which wakes the driver's wait.
+//! driver's `Sink`, which wakes the driver's wait.
 //!
 //! A batch of datagrams moves in one system call per [`crate::dgram::BATCH_MOST`] messages
 //! (`net::udp`: `sendmmsg` and `recvmmsg` on Linux, `sendmsg_x` and `recvmsg_x` on macOS). A
@@ -25,8 +23,8 @@
 //! receives wait on a thread of its own, and a datagram's arrival costs that thread's wake and
 //! a wake of the driver.
 //!
-//! Windows' (the IOCP driver's) and WASI's are [`wall`] and [`random`] alone: their drivers
-//! refuse the sockets and the streams, naming why.
+//! Windows IOCP also resolves names on its workers and reads the system trust store.
+//! It refuses datagrams and standard stream effects. WASI provides only [`wall`] and [`random`].
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -70,7 +68,7 @@ pub(crate) fn random(len: usize) -> Done {
 /// [`Effect::Roots`](crate::Effect::Roots): the machine's trust anchors, read now; asked once,
 /// on a process's first connection. Where [`crate::trust`] reads no store, refused by name.
 pub(crate) fn roots(cert_file: Option<String>, cert_dir: Option<String>) -> Done {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         let places = crate::trust::Places {
             cert_file: cert_file.as_deref().map(std::ffi::OsStr::new),
@@ -83,18 +81,18 @@ pub(crate) fn roots(cert_file: Option<String>, cert_dir: Option<String>) -> Done
             Err(error) => Done::Untrusted(Box::new(error)),
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = (cert_file, cert_dir);
         // alloc: an error path.
         Done::Failed(IoError(String::from(
-            "Effect::Roots is refused on this target: crate::trust reads the stores of macOS and Linux only",
+            "Effect::Roots is refused on this target: crate::trust reads the stores of macOS, Linux and Windows only",
         )))
     }
 }
 
-/// `effect`, a socket's or a standard stream's, refused where the driver has none: the IOCP
-/// driver's and WASI's. Its buffer comes back as [`Effect::Send`]'s and [`Effect::Recv`]'s do.
+/// Refuse unsupported datagram, resolver or standard stream requests on non-Unix drivers.
+/// Buffers come back as [`Effect::Send`]'s and [`Effect::Recv`]'s do.
 ///
 /// [`Effect::Send`]: crate::Effect::Send
 /// [`Effect::Recv`]: crate::Effect::Recv
@@ -146,13 +144,114 @@ pub(crate) fn refused(effect: crate::Effect) -> Done {
     }
 }
 
+#[cfg(any(unix, windows))]
+fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    // alloc: a thread's name, once per thread.
+    std::thread::Builder::new().name(name.to_owned()).spawn(f).map(drop)
+}
+
+#[cfg(any(unix, windows))]
+fn resolve_name(name: String, port: u16) -> Result<String, crate::dgram::Unresolved> {
+    use crate::dgram;
+
+    if name.len() > dgram::NAME_MOST || name.contains('\0') || name.is_empty() {
+        let why = format!(
+            "a name of {} bytes: one is 1 to NAME_MOST ({}) bytes with no NUL",
+            name.len(),
+            dgram::NAME_MOST
+        );
+        return Err(dgram::Unresolved { name, port, why });
+    }
+    Ok(name)
+}
+
+/// Called on a blocking worker, never on the IOCP polling thread.
+#[cfg(windows)]
+pub(crate) fn resolve(name: String, port: u16) -> Done {
+    match resolve_name(name, port) {
+        Ok(name) => resolve_by(name, port),
+        Err(error) => Done::Unresolved(error),
+    }
+}
+
+/// `name`'s addresses by `getaddrinfo`, on a thread of their own, waited for until
+/// [`crate::dgram::RESOLVE_WAIT`].
+#[cfg(any(unix, windows))]
+fn resolve_by(name: String, port: u16) -> Done {
+    use std::{alloc::Global, io, net::{SocketAddr, ToSocketAddrs as _}, sync::Arc};
+    use crate::{dgram, lock::Lock, wait::{self, Deadline, Monotonic, Parker, Waited}};
+
+    struct Answer {
+        got: Lock<Option<io::Result<Vec<SocketAddr>>>>,
+        parker: Parker,
+    }
+    let answer = Arc::new_in(
+        Answer { got: Lock::new("core.host.resolve_answer", None), parker: Parker::new() },
+        Global,
+    );
+    // clone: a count, for the thread that calls getaddrinfo.
+    let theirs = Arc::clone(&answer);
+    // clone: the name, for that thread; this one names it in the answer.
+    let asked = name.clone();
+    let started = spawn("blaze-host-getaddrinfo", move || {
+        let got = (asked.as_str(), port).to_socket_addrs().map(|found| {
+            let mut addresses = Vec::new_in(Global);
+            addresses.extend(found);
+            addresses
+        });
+        *theirs.got.lock() = Some(got);
+        theirs.parker.unpark();
+    });
+    if let Err(error) = started {
+        let why = format!("starting its thread: {error}");
+        return Done::Unresolved(dgram::Unresolved { name, port, why });
+    }
+    let clock = Monotonic::new();
+    let deadline = Deadline::after(wait::Clock::now(&clock), dgram::RESOLVE_WAIT);
+    // Each park ends with the answer, a spurious wake (parked again) or the deadline, so
+    // this ends by the deadline.
+    loop {
+        if let Some(got) = answer.got.lock().take() {
+            return match got {
+                Ok(addresses) if addresses.is_empty() => Done::Unresolved(dgram::Unresolved {
+                    name,
+                    port,
+                    why: "the system resolver gave no address".to_owned(),
+                }),
+                Ok(addresses) => Done::Resolved(addresses),
+                Err(error) => Done::Unresolved(dgram::Unresolved {
+                    name,
+                    port,
+                    why: error.to_string(),
+                }),
+            };
+        }
+        let what = "getaddrinfo's answer for an Effect::Resolve";
+        match answer.parker.park(what, Some(deadline), &clock) {
+            Ok(Waited::Ready(())) => {}
+            Ok(Waited::Deadline) => {
+                let why = format!(
+                    "the system resolver gave no answer in RESOLVE_WAIT, {:?}",
+                    dgram::RESOLVE_WAIT
+                );
+                return Done::Unresolved(dgram::Unresolved { name, port, why });
+            }
+            Err(error) => {
+                let why = error.to_string();
+                return Done::Unresolved(dgram::Unresolved { name, port, why });
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 mod unix {
+    use super::{resolve_by, resolve_name, spawn};
     use blaze_sys::posix::io::PollEvents;
     use std::{
         alloc::Global,
         io,
-        net::{SocketAddr, ToSocketAddrs as _, UdpSocket},
+        net::{SocketAddr, UdpSocket},
         os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd},
         sync::{
             Arc,
@@ -167,9 +266,8 @@ mod unix {
     use crate::{
         Completion, Dgram, Done, Effect, IoError, RECV_MOST, Stream, Tag,
         dgram::{self, Batch, Ecn, Options, Slots},
-        lock::Lock,
         net::udp::{self, At},
-        wait::{self, Deadline, Monotonic, Parker, Waited},
+        wait::{self, Monotonic, Parker, Waited},
     };
 
     /// Where the host tells a completion: the driver's mailbox, waking its wait. Called from
@@ -507,14 +605,10 @@ mod unix {
         /// one past its wait fails the resolve, naming the name, and its answer, when it
         /// comes, has no one to go to.
         fn resolve(&mut self, name: String, port: u16, tag: Tag) {
-            if name.len() > dgram::NAME_MOST || name.contains('\0') || name.is_empty() {
-                let why = format!(
-                    "a name of {} bytes: one is 1 to NAME_MOST ({}) bytes with no NUL",
-                    name.len(),
-                    dgram::NAME_MOST
-                );
-                return self.tell(tag, Done::Unresolved(dgram::Unresolved { name, port, why }));
-            }
+            let name = match resolve_name(name, port) {
+                Ok(name) => name,
+                Err(error) => return self.tell(tag, Done::Unresolved(error)),
+            };
             // clone: the name, for the error of a thread not started, which takes the other.
             let named = name.clone();
             let started = self.shared().and_then(|shared| {
@@ -625,11 +719,6 @@ mod unix {
                 bound.parker.unpark();
             }
         }
-    }
-
-    fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> io::Result<()> {
-        // alloc: a thread's name, once per thread.
-        std::thread::Builder::new().name(name.to_owned()).spawn(f).map(drop)
     }
 
     fn bind(
@@ -853,72 +942,6 @@ mod unix {
                 }
                 Woke::Failed(error) => {
                     return bound.failed(into, true, None, Some(&error), error.to_string());
-                }
-            }
-        }
-    }
-
-    /// `name`'s addresses by `getaddrinfo`, on a thread of their own, waited for until
-    /// [`dgram::RESOLVE_WAIT`].
-    fn resolve_by(name: String, port: u16) -> Done {
-        struct Answer {
-            got: Lock<Option<io::Result<Vec<SocketAddr>>>>,
-            parker: Parker,
-        }
-        let answer = Arc::new_in(
-            Answer { got: Lock::new("core.host.resolve_answer", None), parker: Parker::new() },
-            Global,
-        );
-        // clone: a count, for the thread that calls getaddrinfo.
-        let theirs = Arc::clone(&answer);
-        // clone: the name, for that thread; this one names it in the answer.
-        let asked = name.clone();
-        let started = spawn("blaze-host-getaddrinfo", move || {
-            let got = (asked.as_str(), port).to_socket_addrs().map(|found| {
-                let mut addresses = Vec::new_in(Global);
-                addresses.extend(found);
-                addresses
-            });
-            *theirs.got.lock() = Some(got);
-            theirs.parker.unpark();
-        });
-        if let Err(error) = started {
-            let why = format!("starting its thread: {error}");
-            return Done::Unresolved(dgram::Unresolved { name, port, why });
-        }
-        let clock = Monotonic::new();
-        let deadline = Deadline::after(wait::Clock::now(&clock), dgram::RESOLVE_WAIT);
-        // Each park ends with the answer, a spurious wake (parked again) or the deadline, so
-        // this ends by the deadline.
-        loop {
-            if let Some(got) = answer.got.lock().take() {
-                return match got {
-                    Ok(addresses) if addresses.is_empty() => Done::Unresolved(dgram::Unresolved {
-                        name,
-                        port,
-                        why: "the system resolver gave no address".to_owned(),
-                    }),
-                    Ok(addresses) => Done::Resolved(addresses),
-                    Err(error) => Done::Unresolved(dgram::Unresolved {
-                        name,
-                        port,
-                        why: error.to_string(),
-                    }),
-                };
-            }
-            let what = "getaddrinfo's answer for an Effect::Resolve";
-            match answer.parker.park(what, Some(deadline), &clock) {
-                Ok(Waited::Ready(())) => {}
-                Ok(Waited::Deadline) => {
-                    let why = format!(
-                        "the system resolver gave no answer in RESOLVE_WAIT, {:?}",
-                        dgram::RESOLVE_WAIT
-                    );
-                    return Done::Unresolved(dgram::Unresolved { name, port, why });
-                }
-                Err(error) => {
-                    let why = error.to_string();
-                    return Done::Unresolved(dgram::Unresolved { name, port, why });
                 }
             }
         }
