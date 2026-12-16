@@ -778,6 +778,7 @@ impl Refusal<'_> {
             Refusal::InvalidBool { value } => Refusal::InvalidBool { value },
             Refusal::InvalidChar { value } => Refusal::InvalidChar { value },
             Refusal::InvalidTag { bits } => Refusal::InvalidTag { bits },
+            Refusal::InvalidRange { value, start, end } => Refusal::InvalidRange { value, start, end },
             Refusal::TransmuteSize { from, to } => Refusal::TransmuteSize { from, to },
             Refusal::Unreachable => Refusal::Unreachable,
             Refusal::NonzeroOnZero { name } => Refusal::NonzeroOnZero { name },
@@ -815,8 +816,30 @@ impl Refusal<'_> {
             Refusal::Unreachable => Refusal::Unreachable,
             Refusal::DiscriminantOverflow { variant } => Refusal::DiscriminantOverflow { variant: *variant },
             Refusal::InvalidTag { bits } => Refusal::InvalidTag { bits: *bits },
+            Refusal::InvalidRange { value, start, end } => Refusal::InvalidRange { value: *value, start: *start, end: *end },
             Refusal::Overflow { op } => Refusal::Overflow { op: *op },
-            _ => Refusal::Malformed { what: "a kept refusal of a kind compiling does not make" },
+            Refusal::DivByZero
+            | Refusal::RemByZero
+            | Refusal::ShiftTooFar { .. }
+            | Refusal::IndexOutOfBounds { .. }
+            | Refusal::Uninit { .. }
+            | Refusal::OutOfBounds { .. }
+            | Refusal::Dangling
+            | Refusal::PointerAsInt
+            | Refusal::IntAsPointer
+            | Refusal::PartialPointer { .. }
+            | Refusal::PointerCompare
+            | Refusal::WriteToImmutable
+            | Refusal::FnFact { .. }
+            | Refusal::InvalidBool { .. }
+            | Refusal::InvalidChar { .. }
+            | Refusal::TransmuteSize { .. }
+            | Refusal::NonzeroOnZero { .. }
+            | Refusal::Panic { .. }
+            | Refusal::StepLimit { .. }
+            | Refusal::MemoryLimit { .. }
+            | Refusal::CallDepth { .. }
+            | Refusal::Cycle { .. } => Refusal::Malformed { what: "a kept refusal of a kind compiling does not make" },
         }
     }
 }

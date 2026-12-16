@@ -98,6 +98,7 @@ impl Wait {
             | Refusal::InvalidBool { .. }
             | Refusal::InvalidChar { .. }
             | Refusal::InvalidTag { .. }
+            | Refusal::InvalidRange { .. }
             | Refusal::TransmuteSize { .. }
             | Refusal::Unreachable
             | Refusal::NonzeroOnZero { .. }
