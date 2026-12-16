@@ -74,9 +74,11 @@ impl Lane {
 pub fn lane_of(effect: &Effect) -> Option<Lane> {
     match effect {
         // `F_FULLFSYNC`, `F_BARRIERFSYNC`, `fsync` of a file or a directory.
-        Effect::Sync { .. } | Effect::SyncDir { .. } | Effect::Barrier { .. } | Effect::WriteBack { .. } => {
-            Some(Lane::Device)
-        }
+        Effect::Sync { .. }
+        | Effect::SyncExisting { .. }
+        | Effect::SyncDir { .. }
+        | Effect::Barrier { .. }
+        | Effect::WriteBack { .. } => Some(Lane::Device),
         // A durable write is a temporary file synced, then a rename and its directory synced;
         // a durable rename syncs the directories it touched.
         Effect::Write { .. } | Effect::Rename { .. } => Some(Lane::Device),
@@ -90,6 +92,7 @@ pub fn lane_of(effect: &Effect) -> Option<Lane> {
         | Effect::ReadLink { .. }
         | Effect::Append { .. }
         | Effect::Truncate { .. }
+        | Effect::TruncateExisting { .. }
         | Effect::WriteUnsynced { .. }
         | Effect::WriteAt { .. }
         | Effect::RenameUnsynced { .. }

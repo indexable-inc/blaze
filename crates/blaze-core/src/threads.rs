@@ -1195,10 +1195,12 @@ macro_rules! write_effects {
         Effect::WriteFrom { .. }
         | Effect::Append { .. }
         | Effect::Sync { .. }
+        | Effect::SyncExisting { .. }
         | Effect::SyncDir { .. }
         | Effect::Barrier { .. }
         | Effect::WriteBack { .. }
         | Effect::Truncate { .. }
+        | Effect::TruncateExisting { .. }
         | Effect::Allocate { .. }
         | Effect::Discard { .. }
         | Effect::Write { .. }
@@ -1251,6 +1253,8 @@ pub(crate) fn changes(effect: &Effect) -> [Option<crate::FileName>; 2] {
         Effect::Write { file, .. }
         | Effect::WriteUnsynced { file, .. }
         | Effect::Truncate { file, .. }
+        | Effect::TruncateExisting { file, .. }
+        | Effect::SyncExisting { file, .. }
         | Effect::Allocate { file, .. }
         | Effect::Remove { file, .. }
         | Effect::Prewarm { file, .. } => [Some(file.share()), None],
@@ -1297,18 +1301,33 @@ pub(crate) fn changes(effect: &Effect) -> [Option<crate::FileName>; 2] {
 /// `IOV_MAX` (1024 on Linux and macOS). A longer run is more calls of this many.
 pub(crate) const RUN_MOST: usize = 64;
 
+fn require_valid_span(valid: bool) -> io::Result<()> {
+    if valid {
+        Ok(())
+    } else {
+        Err(io::Error::new(io::ErrorKind::InvalidInput, "file span exceeds i64::MAX"))
+    }
+}
+
 /// The parts of an [`Effect::ReadMany`] read through `kept`'s descriptors, each part's `got`
 /// set: a run of parts of one file, each at where the last ended, is one `preadv` on Unix. A
 /// part fails alone: its span refused, its file missing, or the call of its run failed.
 fn read_many(root: &Path, kept: &Descriptors, parts: &mut [crate::ReadPart], cache: crate::Cache) {
     let mut first = 0;
     while first < parts.len() {
+        let part = &mut parts[first];
+        if let Err(error) = require_valid_span(crate::valid_positional_span(part.at, part.into.len as usize)) {
+            part.got = crate::Got::Failed(part_error(part, &error));
+            first += 1;
+            continue;
+        }
         let mut end = first + 1;
-        let mut next = parts[first].at + u64::from(parts[first].into.len);
+        let mut next = part.at + u64::from(part.into.len);
         while end < parts.len()
             && end - first < RUN_MOST
             && parts[end].file == parts[first].file
             && parts[end].at == next
+            && crate::valid_positional_span(next, parts[end].into.len as usize)
         {
             next += u64::from(parts[end].into.len);
             end += 1;
@@ -1445,6 +1464,7 @@ fn run_kept_read(root: &Path, kept: &Descriptors, effect: Effect) -> io::Result<
         },
         Effect::ReadLink { file, .. } => read_link(root, &file),
         Effect::Read { file, at: from, len, .. } => {
+            require_valid_span(crate::valid_positional_span(from, len))?;
             Ok(Done::Read(at(root, &file, |path| fs::read(path, from, len))?))
         }
         Effect::ReadInto { file, at: from, into, cache, priority, .. } => {
@@ -1497,6 +1517,10 @@ fn run_kept_write(root: &Path, effect: Effect) -> io::Result<Done> {
             fs::sync(path)?;
             Ok(Done::Synced)
         }),
+        Effect::SyncExisting { file, .. } => at(root, &file, |path| {
+            fs::sync_existing(path)?;
+            Ok(Done::Synced)
+        }),
         Effect::SyncDir { dir, .. } => at_dir(root, &dir, |path| {
             fs::sync_dir(path)?;
             Ok(Done::Synced)
@@ -1512,6 +1536,10 @@ fn run_kept_write(root: &Path, effect: Effect) -> io::Result<Done> {
         }),
         Effect::Truncate { file, len, .. } => at(root, &file, |path| {
             fs::truncate(path, len)?;
+            Ok(Done::Truncated)
+        }),
+        Effect::TruncateExisting { file, len, .. } => at(root, &file, |path| {
+            fs::truncate_existing(path, len)?;
             Ok(Done::Truncated)
         }),
         Effect::Allocate { file, len, .. } => at(root, &file, |path| {
@@ -1535,10 +1563,12 @@ fn run_kept_write(root: &Path, effect: Effect) -> io::Result<Done> {
             Ok(Done::Written)
         }),
         Effect::WriteAt { file, at: offset, bytes, .. } => at(root, &file, |path| {
+            require_valid_span(crate::valid_positional_span(offset, bytes.len()))?;
             fs::write_at(path, offset, &bytes)?;
             Ok(Done::Written)
         }),
         Effect::WriteMany { file, at: offset, chunks, .. } => at(root, &file, |path| {
+            require_valid_span(crate::valid_write_many(offset, &chunks))?;
             let bytes = fs::write_many(path, offset, &chunks)?;
             Ok(Done::WrittenMany { bytes })
         })

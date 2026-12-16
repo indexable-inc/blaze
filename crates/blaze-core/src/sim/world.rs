@@ -77,7 +77,7 @@ fn change(op: &Op) -> Change {
         Op::Append(bytes) => Change::Append(bytes.clone()),
         Op::At(at, bytes) => Change::At(*at as usize, bytes.clone()),
         Op::Sectors(at, bytes) => Change::Sectors(*at as usize, bytes.clone()),
-        Op::Cut(len) => Change::Cut(*len as usize),
+        Op::Cut(len) => Change::Cut(usize::try_from(*len).expect("a representable cut")),
     }
 }
 
@@ -240,6 +240,13 @@ struct Flying {
 /// The world told one completion of the simulation's.
 fn tell(sim: &Sim, world: &mut Disk, flying: Flying, done: &Done) -> Result<(), Broke> {
     let Flying { effect, covers } = flying;
+    // The asks model shares successful cuts and syncs with creating opens.
+    // Independently require existence at completion for non-creating operations.
+    if let Effect::TruncateExisting { file, .. } | Effect::SyncExisting { file, .. } = &effect {
+        if world.find(number(file)).is_none() && !matches!(done, Done::Failed(_)) {
+            return Err(oracle(format!("an existing-only operation created {file}")));
+        }
+    }
     if let Done::Failed(_) = done {
         // A failed append wrote a part of its bytes; a failed write from memory landed any of
         // its sectors, which is `Disk::land`'s to say; a failed anything else changed nothing.
@@ -271,11 +278,12 @@ fn tell(sim: &Sim, world: &mut Disk, flying: Flying, done: &Done) -> Result<(), 
         Effect::WriteFrom { file, at, from, .. } => {
             world.write_from(number(&file), at as usize, pattern(from.offset as usize, from.len as usize))
         }
-        Effect::Truncate { file, len, .. } => {
-            world.truncate(number(&file), len as usize);
+        Effect::Truncate { file, len, .. } | Effect::TruncateExisting { file, len, .. } => {
+            let len = usize::try_from(len).map_err(|_| oracle(format!("oversized cut of {file} succeeded")))?;
+            world.truncate(number(&file), len);
             true
         }
-        Effect::Sync { file, .. } => {
+        Effect::Sync { file, .. } | Effect::SyncExisting { file, .. } => {
             world.sync(number(&file), covers);
             true
         }
@@ -318,7 +326,7 @@ fn ask_of(effect: &Effect) -> Option<Ask> {
     // clone: the test's copy of an effect's bytes, which the world keeps while it is in flight
     Some(match effect {
         Effect::Append { file, bytes, .. } => Ask::Append { file: number(file), bytes: bytes.clone() },
-        Effect::Sync { file, .. } => Ask::Sync { file: number(file) },
+        Effect::Sync { file, .. } | Effect::SyncExisting { file, .. } => Ask::Sync { file: number(file) },
         Effect::Barrier { file, .. } => Ask::Barrier { file: number(file) },
         Effect::WriteAt { file, at, bytes, .. } => {
             Ask::WriteAt { file: number(file), at: *at as usize, bytes: bytes.clone() }
@@ -328,7 +336,9 @@ fn ask_of(effect: &Effect) -> Option<Ask> {
             at: *at as usize,
             bytes: pattern(from.offset as usize, from.len as usize),
         },
-        Effect::Truncate { file, len, .. } => Ask::Truncate { file: number(file), len: *len as usize },
+        Effect::Truncate { file, len, .. } | Effect::TruncateExisting { file, len, .. } => {
+            Ask::Truncate { file: number(file), len: usize::try_from(*len).expect("drawn within two sectors") }
+        }
         Effect::SyncDir { .. } => Ask::SyncDir,
         Effect::Write { file, bytes, .. } => Ask::Write { file: number(file), bytes: bytes.clone() },
         Effect::WriteUnsynced { file, bytes, .. } => {
@@ -381,7 +391,7 @@ fn answer(sim: &Sim, world: &Disk, flying: &Flying, done: &Done, alone: bool) ->
             }
         }
         (_, Done::Failed(_)) => Told::Failed,
-        (Effect::Sync { file, .. }, _) => {
+        (Effect::Sync { file, .. } | Effect::SyncExisting { file, .. }, _) => {
             let before = unsynced(world, number(file));
             let covered = match alone {
                 // Read off the simulation's state: how many of the file's changes are durable
@@ -504,7 +514,7 @@ fn draw(tape: &Tape, memory: &Memory, tag: u64) -> Effect {
         false => tape.below(8, "the offset"),
     };
     let tag = Tag(tag);
-    match tape.below(13, "the effect") {
+    match tape.below(15, "the effect") {
         0 => Effect::Append { file: file(), bytes: bytes(), tag },
         1 => Effect::Sync { file: file(), tag },
         2 => Effect::Barrier { file: file(), tag },
@@ -517,6 +527,8 @@ fn draw(tape: &Tape, memory: &Memory, tag: u64) -> Effect {
         9 => Effect::Remove { file: file(), tag },
         10 => Effect::SyncDir { dir: FileName::new("w").expect("a name").into(), tag },
         11 => Effect::WriteBack { file: file(), tag },
+        13 => Effect::TruncateExisting { file: file(), len: at(), tag },
+        14 => Effect::SyncExisting { file: file(), tag },
         _ => {
             // Whole sectors of the test's memory, at a sector's offset in the file.
             let sectors = 1 + tape.below(3, "the sectors written") as usize;
@@ -531,13 +543,6 @@ fn draw(tape: &Tape, memory: &Memory, tag: u64) -> Effect {
                 tag,
             }
         }
-    }
-}
-
-fn file_of(effect: &Effect) -> Option<&FileName> {
-    match effect {
-        Effect::Sync { file, .. } | Effect::Barrier { file, .. } => Some(file),
-        _ => None,
     }
 }
 
@@ -581,7 +586,7 @@ fn told_to(
             .collect()
     };
     match (effect, told) {
-        (Effect::Sync { file, .. }, Told::Covered(_)) => {
+        (Effect::Sync { file, .. } | Effect::SyncExisting { file, .. }, Told::Covered(_)) => {
             if overtaken.remove(&tag) {
                 tape.reached("a sync told after a sync of its file asked after it");
             }
@@ -637,18 +642,26 @@ fn holds(tape: &Tape, plant: Option<Plant>) -> Result<(), Broke> {
             effects.push(draw(tape, &memory, tag));
         }
         for effect in &effects {
-            // What a sync covers is what had been written when it was asked: counted here as
-            // the simulation counts it, at the submit.
-            let covers = file_of(effect)
-                .and_then(|file| world.find(number(file)))
-                .map_or(0, |at| world.files[at].changes.len());
-            // clone: the test's copy of the effect, to tell the world its completion
-            flying.insert(effect.tag(), Flying { effect: copy(effect), covers });
-            if let Some(ask) = ask_of(effect)
-                && !asks.ask(effect.tag().0, ask)
+            // Keep the submitted target with its count. Both the ask and the eventual
+            // completion must refer to the file whose changes were counted.
+            let mut submitted = copy(effect);
+            let covers = if let Effect::Sync { file, .. }
+                | Effect::SyncExisting { file, .. }
+                | Effect::Barrier { file, .. } = &mut submitted
             {
-                return Err(harness(format!("{:?} asked twice", effect.tag())));
+                if let Some(target) = sim.followed(file).map_err(|why| harness(why.0))? {
+                    *file = target;
+                }
+                unsynced(&world, number(file))
+            } else {
+                0
+            };
+            if let Some(ask) = ask_of(&submitted) {
+                if !asks.ask(effect.tag().0, ask) {
+                    return Err(harness(format!("{:?} asked twice", effect.tag())));
+                }
             }
+            flying.insert(effect.tag(), Flying { effect: submitted, covers });
         }
         sim.submit(&mut effects);
         // A crash in the middle of them: after this many polls, with the rest in flight.
@@ -748,6 +761,10 @@ fn copy(effect: &Effect) -> Effect {
     match effect {
         Effect::Append { file, bytes, tag } => Effect::Append { file: file.clone(), bytes: bytes.clone(), tag: *tag },
         Effect::Sync { file, tag } => Effect::Sync { file: file.clone(), tag: *tag },
+        Effect::SyncExisting { file, tag } => Effect::SyncExisting { file: file.clone(), tag: *tag },
+        Effect::TruncateExisting { file, len, tag } => {
+            Effect::TruncateExisting { file: file.clone(), len: *len, tag: *tag }
+        }
         Effect::Barrier { file, tag } => Effect::Barrier { file: file.clone(), tag: *tag },
         Effect::WriteAt { file, at, bytes, tag } => {
             Effect::WriteAt { file: file.clone(), at: *at, bytes: bytes.clone(), tag: *tag }

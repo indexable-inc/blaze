@@ -331,6 +331,7 @@ impl Uring {
         at: u64,
         bytes: Vec<u8>,
     ) -> io::Result<()> {
+        flight::positional(at, bytes.len())?;
         let hot = Hot::new(tag, Kind::WriteAt, 0);
         let cold = Cold { at, ..Cold::EMPTY };
         self.named(
@@ -1032,11 +1033,11 @@ impl Uring {
 
     fn wrote_at(&mut self, id: Id, hot: Hot, results: [i32; LINKS]) -> Step {
         if hot.phase == CLOSING {
-            // Closed (or the close failed, and the request's end empties the slot as any
-            // other's does): only now is the write told. Until here the slot held the file
-            // open for writing, and an exec of it met `ETXTBSY`.
-            if results[0] >= 0 {
-                self.ops.cold_mut(id).opened[0] = false;
+            // Release the slot exactly once. Retrying a failed close through path_end
+            // could close a different file after slot reuse.
+            self.ops.cold_mut(id).opened[0] = false;
+            if results[0] < 0 {
+                return self.failed_on(id, "closing", 0, results[0]);
             }
             return Step::Ends(Some(Done::Written));
         }

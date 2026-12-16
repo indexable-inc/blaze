@@ -161,6 +161,7 @@ impl Disk {
             // Cut, preallocated, hole-punched, or mapped write: metadata/block change with no
             // user payload bytes counted here.
             Effect::Truncate { file, .. }
+            | Effect::TruncateExisting { file, .. }
             | Effect::Allocate { file, .. }
             | Effect::Discard { file, .. }
             | Effect::MapWrite { file, .. } => self.wrote(file, 0),
@@ -175,7 +176,7 @@ impl Disk {
                 self.take_dirty(file);
                 self.wrote(file, bytes.len() as u64);
             }
-            Effect::Sync { file, tag } => {
+            Effect::Sync { file, tag } | Effect::SyncExisting { file, tag } => {
                 self.counts.flushes += 1;
                 let covered = self.dirty_of(file);
                 // clone: the ledger's name of the file, a refcount.

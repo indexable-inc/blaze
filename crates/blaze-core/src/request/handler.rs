@@ -341,13 +341,23 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
 
     fn map_io_err(path: FileName, err: crate::IoError) -> FsError {
         let msg = err.0;
-        if msg.contains("No space") || msg.contains("ENOSPC") || msg.contains("full") {
+        // Some Sim errors have no separator after the path. Match complete
+        // causes or OS error suffixes so words in a name cannot classify it.
+        let cause = msg.rsplit(": ").next().unwrap_or(&msg);
+        if matches!(cause, "No space left" | "No space left on device" | "ENOSPC" | "disk full")
+            || cause == "No space left on device (os error 28)"
+            || (cfg!(unix) && cause.ends_with("(os error 28)"))
+            || (cfg!(windows)
+                && (cause.ends_with("(os error 112)") || cause.ends_with("(os error 39)")))
+        {
             FsError::NoSpace { path }
-        } else if msg.contains("NotFound")
-            || msg.contains("not found")
-            || msg.contains("No such file")
-            || msg.contains("no such file")
-            || msg.contains("no such directory")
+        } else if matches!(
+            cause,
+            "NotFound" | "not found" | "file not found" | "entity not found"
+                | "No such file" | "No such file or directory"
+                | "no such file" | "no such file or directory" | "no such directory"
+        ) || cause.ends_with("(os error 2)")
+            || (cfg!(windows) && cause.ends_with("(os error 3)"))
         {
             FsError::NotFound { path }
         } else {
@@ -389,8 +399,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         };
         let full_path = resolve_path(&base, &path);
         self.files.check_capacity().map_err(DriverHandlerError::TableFull)?;
-        if !create {
-            // Truncate itself creates missing files. Reject an absent name first.
+        if !create && !truncate {
             match self.exec_stat(dir.stat(path))? {
                 Ok(Some(_)) => {}
                 Ok(None) => return Ok(Err(FsError::NotFound { path: full_path })),
@@ -399,7 +408,12 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         }
         if truncate {
             let tag = self.alloc_tag();
-            match self.run_effect(Effect::Truncate { file: full_path.share(), len: 0, tag })? {
+            let effect = if create {
+                Effect::Truncate { file: full_path.share(), len: 0, tag }
+            } else {
+                Effect::TruncateExisting { file: full_path.share(), len: 0, tag }
+            };
+            match self.run_effect(effect)? {
                 Done::Truncated => {}
                 Done::Failed(e) => return Ok(Err(Self::map_io_err(full_path, e))),
                 other => {
@@ -606,7 +620,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             Err(e) => return Ok(Err((file, FsError::StaleHandle(e)))),
         };
         let tag = self.alloc_tag();
-        let done = match self.run_effect(Effect::Sync { file: path.share(), tag }) {
+        let done = match self.run_effect(Effect::SyncExisting { file: path.share(), tag }) {
             Ok(done) => done,
             Err(e) => {
                 let _ = self.files.remove(file.into_id(), self.task);
@@ -625,7 +639,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
                 file,
                 FsError::Io {
                     path: Some(path),
-                    message: fmt_into(format_args!("unexpected Sync completion: {other:?}")),
+                    message: fmt_into(format_args!("unexpected SyncExisting completion: {other:?}")),
                 },
             ))),
         }
@@ -904,12 +918,12 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             Err(e) => return Ok(Err(FsError::StaleHandle(e))),
         };
         let tag = self.alloc_tag();
-        match self.run_effect(Effect::Truncate { file: path.share(), len: len.0, tag })? {
+        match self.run_effect(Effect::TruncateExisting { file: path.share(), len: len.0, tag })? {
             Done::Truncated => Ok(Ok(())),
             Done::Failed(e) => Ok(Err(Self::map_io_err(path, e))),
             other => Ok(Err(FsError::Io {
                 path: Some(path),
-                message: fmt_into(format_args!("unexpected Truncate completion: {other:?}")),
+                message: fmt_into(format_args!("unexpected TruncateExisting completion: {other:?}")),
             })),
         }
     }
@@ -1521,10 +1535,51 @@ impl_request_handlers! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::request::{ListenOpts, OpenOpts, ReadOpts, SleepOpts, WriteFromOpts};
+    use crate::request::{ListenOpts, OpenOpts, ReadOpts, SleepOpts, TruncateOpts, WriteFromOpts};
     use crate::sim::Faults;
     use blaze_own::{testing::heap, with_brand};
     use core::time::Duration;
+
+    #[test]
+    fn directory_name_cannot_classify_an_open_error() {
+        let h = heap();
+        let mut sim = Sim::new(42, Faults::default());
+        let path = FileName::new("not found").unwrap();
+        sim.mkdir(&path);
+        with_brand(|brand| {
+            let mut handler = SimHandler::new(&mut sim, TaskId(1), brand, h.alloc());
+            let req = handler.root().open_write(OpenOpts { path, create: true, truncate: true });
+            assert!(matches!(handler.exec_open_write(req), Ok(Err(FsError::Io { .. }))));
+            assert_eq!(handler.finish_task(ExitKind::Normal), Ok(0));
+        });
+    }
+
+    #[test]
+    fn removed_full_name_stays_missing_after_truncate_and_flush() {
+        let h = heap();
+        let mut sim = Sim::new(42, Faults::default());
+        with_brand(|brand| {
+            let mut handler = SimHandler::new(&mut sim, TaskId(1), brand, h.alloc());
+            let root = handler.root();
+            let path = FileName::new("full_name.txt").unwrap();
+            let req = root.open_write(OpenOpts { path: path.share(), create: true, truncate: true });
+            let file = handler.exec_open_write(req).unwrap().unwrap();
+            handler.exec_remove(root.remove(path.share())).unwrap().unwrap();
+            let truncate = file.truncate(TruncateOpts { len: ByteOffset(1) });
+            assert_eq!(
+                handler.exec_truncate(truncate).unwrap(),
+                Err(FsError::NotFound { path: path.share() }),
+            );
+            let (file, error) = match handler.exec_flush(file.flush()).unwrap() {
+                Err(failure) => failure,
+                Ok(_) => panic!("flush recreated a removed file"),
+            };
+            assert_eq!(error, FsError::NotFound { path: path.share() });
+            handler.exec_close(file.close()).unwrap().unwrap();
+            assert!(handler.exec_stat(root.stat(path)).unwrap().unwrap().is_none());
+            assert_eq!(handler.finish_task(ExitKind::Normal), Ok(0));
+        });
+    }
 
     #[test]
     fn positional_zero_overwrites_and_nontruncating_create_preserves_the_tail() {

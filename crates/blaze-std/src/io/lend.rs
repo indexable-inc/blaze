@@ -105,9 +105,11 @@ impl LentDriver {
             | Effect::MapWrite { file, .. }
             | Effect::Append { file, .. }
             | Effect::Sync { file, .. }
+            | Effect::SyncExisting { file, .. }
             | Effect::Barrier { file, .. }
             | Effect::WriteBack { file, .. }
             | Effect::Truncate { file, .. }
+            | Effect::TruncateExisting { file, .. }
             | Effect::Allocate { file, .. }
             | Effect::Discard { file, .. }
             | Effect::Write { file, .. }

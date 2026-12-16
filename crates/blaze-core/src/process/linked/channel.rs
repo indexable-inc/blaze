@@ -177,6 +177,12 @@ fn set_socket_buf(fd: c_int) -> Result<(), ChannelError> {
     Ok(())
 }
 
+enum ChannelPoll {
+    Ready(PollEvents),
+    Interrupt,
+    Deadline,
+}
+
 impl DeadlineFd {
     /// `fd` made non-blocking (and close-on-exec), read by deadline from here on; `what` names
     /// its waits.
@@ -209,30 +215,16 @@ impl DeadlineFd {
         }
     }
 
-    /// Waits for `events` by `deadline`, returning the `revents` set when ready or `None` on
-    /// deadline or when the process's active [`crate::interrupt::CommandInterrupt`] self-pipe
-    /// wakes.
-    fn poll_events(&self, events: PollEvents, deadline: Deadline, clock: &impl Clock) -> Result<Option<PollEvents>, ChannelError> {
-        let interrupt_fd = crate::interrupt::active_wake_fd();
+    fn poll_events(&self, events: PollEvents, interrupt_fd: Option<c_int>, deadline: Deadline, clock: &impl Clock) -> Result<ChannelPoll, ChannelError> {
         let mut poll = [
             PollFd::new(Fd::new(self.fd.as_raw_fd()), events),
             PollFd::new(Fd::new(interrupt_fd.unwrap_or(-1)), PollEvents::IN),
         ];
         let count = if interrupt_fd.is_some() { 2 } else { 1 };
-        // wakes: the kernel, when the peer writes, reads or closes, a stop signal rings the
-        // command interrupt self-pipe, or the deadline.
         match crate::wait::readable(self.what, &mut poll[..count], deadline.finite(), clock) {
-            Ok(Waited::Ready(_)) => {
-                let rev = poll[0].found();
-                if rev != PollEvents::NONE {
-                    Ok(Some(rev))
-                } else {
-                    // Woken by command interrupt self-pipe: return promptly so caller observes
-                    // cancellation immediately without sleeping to the full deadline.
-                    Ok(None)
-                }
-            }
-            Ok(Waited::Deadline) => Ok(None),
+            Ok(Waited::Ready(_)) if poll[0].found() != PollEvents::NONE => Ok(ChannelPoll::Ready(poll[0].found())),
+            Ok(Waited::Ready(_)) => Ok(ChannelPoll::Interrupt),
+            Ok(Waited::Deadline) => Ok(ChannelPoll::Deadline),
             Err(error) => Err(ChannelError::Os {
                 op: ChannelOp::Wait,
                 os: error.io_error().and_then(io::Error::raw_os_error).unwrap_or(0),
@@ -240,10 +232,50 @@ impl DeadlineFd {
         }
     }
 
-    /// Whether the descriptor became ready for `events` (or hung up, or failed: the next call
-    /// says which) by `deadline`.
     fn ready(&self, events: PollEvents, deadline: Deadline, clock: &impl Clock) -> Result<bool, ChannelError> {
-        Ok(self.poll_events(events, deadline, clock)?.is_some())
+        Ok(self.wait_events(events, deadline, clock)?.is_some())
+    }
+
+    fn wait_events(&self, events: PollEvents, deadline: Deadline, clock: &impl Clock) -> Result<Option<PollEvents>, ChannelError> {
+        let token = crate::interrupt::CancelToken::active();
+        wait_channel(deadline, clock, || token.is_cancelled(), |until| {
+            self.poll_events(events, token.wake_fd(), until, clock)
+        })
+    }
+}
+
+fn wait_channel(
+    deadline: Deadline,
+    clock: &impl Clock,
+    cancelled: impl Fn() -> bool,
+    mut poll: impl FnMut(Deadline) -> Result<ChannelPoll, ChannelError>,
+) -> Result<Option<PollEvents>, ChannelError> {
+    let mut confirming = false;
+    let mut polled = false;
+    loop {
+        if cancelled() {
+            return Err(sys(ChannelOp::Wait, Errno::Canceled));
+        }
+        if polled && deadline.passed(clock.now()) {
+            return Ok(None);
+        }
+        // Only the foreground owner can take SIGTERM or SIGWINCH. Peek without
+        // draining the pipe so a pending request returns control to that owner
+        // immediately. Resume the original wait only if the wake has gone away.
+        let until = if confirming { Deadline::PASSED } else { deadline };
+        polled = true;
+        match poll(until)? {
+            ChannelPoll::Ready(events) => return Ok(Some(events)),
+            ChannelPoll::Interrupt if confirming => {
+                if cancelled() {
+                    return Err(sys(ChannelOp::Wait, Errno::Canceled));
+                }
+                return Ok(None);
+            }
+            ChannelPoll::Interrupt => confirming = true,
+            ChannelPoll::Deadline if confirming => confirming = false,
+            ChannelPoll::Deadline => return Ok(None),
+        }
     }
 }
 
@@ -320,9 +352,8 @@ impl Channel {
             return Ok(Write::Bytes(0));
         }
         let mut sent = 0;
-        while let Some(rest) = bytes.get(sent..)
-            && !rest.is_empty()
-        {
+        while sent < bytes.len() {
+            let rest = &bytes[sent..];
             #[cfg(target_os = "linux")]
             let flags = MsgFlags::NO_SIGNAL;
             #[cfg(not(target_os = "linux"))]
@@ -353,7 +384,7 @@ impl Channel {
     }
 
     /// Waits up to `deadline` for the channel to become readable (`want_read`) and/or writable
-    /// (`want_write`) in a single `poll` call. Hangup or error marks both requested directions
+    /// (`want_write`). Hangup or error marks both requested directions
     /// ready so the caller observes the close on its next read/write.
     pub fn wait_ready(
         &self,
@@ -362,7 +393,16 @@ impl Channel {
         deadline: Deadline,
         clock: &impl Clock,
     ) -> Result<ChannelReady, ChannelError> {
-        self.wait_ready_or_wake(want_read, want_write, None, deadline, clock).map(|(ready, _)| ready)
+        let events = match (want_read, want_write) {
+            (true, true) => PollEvents::IN | PollEvents::OUT,
+            (true, false) => PollEvents::IN,
+            (false, true) => PollEvents::OUT,
+            (false, false) => return Ok(ChannelReady::default()),
+        };
+        let Some(rev) = self.end.wait_events(events, deadline, clock)? else {
+            return Ok(ChannelReady::default());
+        };
+        Ok(channel_ready(rev, want_read, want_write))
     }
 
     /// Waits up to `deadline` in a single `poll` call multiplexed over this channel (`want_read` /
@@ -449,14 +489,7 @@ impl Channel {
             Ok(Waited::Ready(_)) => {
                 let hup_mask = (PollEvents::HUP | PollEvents::ERR | PollEvents::NVAL).bits();
                 let channel = match ch_idx {
-                    Some(i) => {
-                        let rev = poll[i].found();
-                        let hup = rev.bits() & hup_mask != 0;
-                        ChannelReady {
-                            readable: want_read && (rev.contains(PollEvents::IN) || hup),
-                            writable: want_write && (rev.contains(PollEvents::OUT) || hup),
-                        }
-                    }
+                    Some(i) => channel_ready(poll[i].found(), want_read, want_write),
                     None => ChannelReady::default(),
                 };
                 let worker_woken = wake_idx.is_some_and(|i| poll[i].found().contains(PollEvents::IN));
@@ -482,9 +515,8 @@ impl Channel {
             return Err(ChannelError::NotWhole { at: whole, of: bytes.len() });
         }
         let mut sent = 0;
-        while let Some(rest) = bytes.get(sent..)
-            && !rest.is_empty()
-        {
+        while sent < bytes.len() {
+            let rest = &bytes[sent..];
             match self.send_some(rest, deadline, clock)? {
                 Write::Bytes(n) if n > 0 => sent += n,
                 Write::Bytes(_) | Write::Deadline => {
@@ -493,6 +525,14 @@ impl Channel {
             }
         }
         Ok(())
+    }
+}
+
+fn channel_ready(rev: PollEvents, want_read: bool, want_write: bool) -> ChannelReady {
+    let hup = rev.bits() & (PollEvents::HUP | PollEvents::ERR | PollEvents::NVAL).bits() != 0;
+    ChannelReady {
+        readable: want_read && (rev.contains(PollEvents::IN) || hup),
+        writable: want_write && (rev.contains(PollEvents::OUT) || hup),
     }
 }
 
@@ -518,6 +558,58 @@ mod tests {
 
     use super::*;
     use crate::wait::Monotonic;
+
+    #[test]
+    fn interrupt_only_wake_rechecks_cancellation_and_the_original_deadline() {
+        use core::cell::Cell;
+        struct Time(Cell<Duration>);
+        impl Clock for Time {
+            fn now(&self) -> Duration {
+                self.0.get()
+            }
+        }
+        let clock = Time(Cell::new(Duration::ZERO));
+        let end = Deadline::at(Duration::from_millis(3));
+        let mut calls = 0;
+        let ready = wait_channel(end, &clock, || false, |until| {
+            calls += 1;
+            if calls == 1 {
+                assert_eq!(until, end);
+                Ok(ChannelPoll::Interrupt)
+            } else if calls == 2 {
+                assert_eq!(until, Deadline::PASSED);
+                Ok(ChannelPoll::Deadline)
+            } else {
+                assert_eq!(until, end);
+                Ok(ChannelPoll::Ready(PollEvents::IN))
+            }
+        }).expect("resume after a consumed wake");
+        assert!(ready == Some(PollEvents::IN));
+        assert_eq!(calls, 3);
+
+        let mut calls = 0;
+        let signalled = wait_channel(end, &clock, || false, |until| {
+            calls += 1;
+            assert!(calls <= 2);
+            assert_eq!(until, if calls == 1 { end } else { Deadline::PASSED });
+            Ok(ChannelPoll::Interrupt)
+        });
+        assert!(signalled == Ok(None));
+        assert_eq!(calls, 2);
+
+        let cancelled = Cell::new(false);
+        let stopped = wait_channel(end, &clock, || cancelled.get(), |_| {
+            assert!(!cancelled.replace(true));
+            Ok(ChannelPoll::Interrupt)
+        });
+        assert!(stopped == Err(sys(ChannelOp::Wait, Errno::Canceled)));
+
+        let expired = wait_channel(end, &clock, || false, |_| {
+            assert_eq!(clock.0.replace(end.get()), Duration::ZERO);
+            Ok(ChannelPoll::Interrupt)
+        });
+        assert!(expired == Ok(None));
+    }
 
     fn raw_write(end: &ChildEnd, bytes: &[u8]) {
         // The child's end, a blocking socket.

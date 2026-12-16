@@ -1,13 +1,9 @@
-//! A value's derived [`core::hash::Hash`] fed to a BLAKE3 state as bytes the same on every
-//! target and in every run: every integer written little-endian at a fixed width, `usize` and
-//! `isize` as 64 bits.
+//! [`Blake3Hasher`] feeds a [`Blake3`] state using [`fixed_width_writes!`](crate::fixed_width_writes)
+//! for scalar integers. It writes them little-endian, with `usize` and `isize` encoded as 64 bits.
 //!
-//! [`fixed_width_writes!`](crate::fixed_width_writes) is the `write_u8`..`write_isize` half of a
-//! `std::hash::Hasher` that does this, for any hasher with its own `write`; [`Blake3Hasher`] is
-//! one over a [`Blake3`] state (`blaze_ids::Hasher`), so a type whose `Hash` covers what its
-//! `Eq` compares and writes no address (a foreign type such as `rustc_abi`'s layouts) is hashed
-//! as content. A `Hash` that writes an address (an `Interned` of `crates/intern`, a raw pointer)
-//! is not deterministic and must not be fed this way; feed such parts by content ID.
+//! Raw byte writes pass through unchanged. [`core::hash::Hash::hash_slice`] for primitive
+//! integers forwards native-endian bytes at native widths. For portable content IDs, hash
+//! numeric slices element by element and feed address-bearing fields by content ID.
 
 /// The integer methods of a `std::hash::Hasher`, each writing its argument's little-endian
 /// bytes through `self.write`, `usize` as `u64` and `isize` as `i64`. Goes inside the
@@ -87,7 +83,9 @@ pub trait Blake3 {
     fn first_word(&self) -> u64;
 }
 
-/// A `std::hash::Hasher` feeding a [`Blake3`] state, integers at a fixed width.
+/// Feeds a [`Blake3`] state with fixed-width little-endian scalar integers.
+/// Numeric slices hashed via `Hash::hash_slice` can pass native-endian bytes directly.
+/// Hash each element separately to use the scalar encoding.
 pub struct Blake3Hasher<'a, B: Blake3 + ?Sized>(pub &'a mut B);
 
 impl<B: Blake3 + ?Sized> core::hash::Hasher for Blake3Hasher<'_, B> {

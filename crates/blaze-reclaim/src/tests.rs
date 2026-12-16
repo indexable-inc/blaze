@@ -95,6 +95,37 @@ fn collect_tracks_out_of_order_graces_and_scans_once_when_nonempty() {
 }
 
 #[test]
+fn collect_restores_the_remaining_minimum_when_drop_panics() {
+    struct PanicOnce(Arc<AtomicUsize>);
+    impl Drop for PanicOnce {
+        fn drop(&mut self) {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("retired destructor failed");
+            }
+        }
+    }
+
+    let pin = enter();
+    let earlier = Grace::start();
+    let later = Grace::start();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut limbo = Limbo::new();
+    limbo.hold(later, ());
+    // Only epoch zero is guaranteed to pass even with other tests pinning.
+    limbo.hold(Grace(0), PanicOnce(Arc::clone(&calls)));
+    limbo.hold(earlier, ());
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| limbo.collect()));
+    assert!(result.is_err());
+    assert_eq!((limbo.len(), limbo.min_grace), (2, Some(earlier)));
+    assert_eq!(limbo.collect(), 0);
+    drop(pin);
+    collect_all(&mut limbo);
+    assert_eq!(limbo.min_grace, None);
+    drop(limbo);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn pinned_limbo_rejects_each_retirement_in_o1() {
     const N: usize = 20_000;
     let pin = enter();
@@ -187,6 +218,44 @@ fn only_the_outermost_guard_ends_a_task() {
     }
 }
 
+#[test]
+fn a_task_resumed_on_another_thread_keeps_its_original_epoch() {
+    let (word, slot, epoch) = thread::spawn(|| {
+        let guard = enter();
+        let slot = guard.slot;
+        let epoch = slot.since.load(Ordering::SeqCst);
+        // SAFETY: no protected borrows exist. Join transfers the sole guard's
+        // slot and park word together for a single resume.
+        let word = unsafe { park() }.expect("active task");
+        std::mem::forget(guard);
+        assert!(!in_task());
+        (word, slot, epoch)
+    })
+    .join()
+    .expect("park task");
+
+    let mut limbo = Limbo::new();
+    limbo.retire(());
+    let parked_epoch = slot.since.load(Ordering::SeqCst);
+    let collected_while_parked = limbo.collect();
+    // SAFETY: join synchronized the handoff. Restore the forgotten guard
+    // exactly once on the thread now hosting its task.
+    unsafe { unpark(word) };
+    let resumed = Guard { slot, _thread: PhantomData };
+    assert_ne!(epoch, OUT);
+    assert_eq!(parked_epoch, epoch);
+    assert_eq!(collected_while_parked, 0);
+    assert!(in_task());
+    assert_eq!(slot.since.load(Ordering::SeqCst), epoch);
+    drop(enter());
+    assert!(in_task());
+    assert_eq!(limbo.collect(), 0);
+    drop(resumed);
+    assert!(!in_task());
+    assert_eq!(slot.since.load(Ordering::SeqCst), OUT);
+    collect_all(&mut limbo);
+}
+
 /// A parked task put on a thread that is in a task of its own is refused, and the refusal
 /// ends it: its slot stops pinning the epoch it began at, so a grace started after it still
 /// passes. Before, the panic came first and the slot pinned that epoch for the process's life.
@@ -214,6 +283,56 @@ fn a_parked_task_a_busy_thread_refuses_is_ended_not_left_pinning() {
         assert!(Instant::now() < deadline, "the refused parked task still pins its epoch");
         thread::yield_now();
     }
+}
+
+#[test]
+fn simultaneous_claims_link_and_pin_an_overflow_block() {
+    // Hold actual claims with Local's normal teardown without spawning a
+    // thread per slot. Only the overflow slot needs to publish an epoch.
+    let mut locals: Vec<_> = (0..=SLOTS)
+        .map(|_| Local { slot: Cell::new(Some(claim())), depth: Cell::new(0) })
+        .collect();
+    let index = locals
+        .iter()
+        .position(|local| {
+            let slot = local.slot.get().expect("claimed slot");
+            blocks().skip(1).any(|block| block.slots.iter().any(|s| ptr::eq(s, slot)))
+        })
+        .expect("more live claims than inline slots");
+    let overflow = locals.swap_remove(index);
+    let slot = overflow.slot.get().expect("claimed overflow slot");
+    drop(locals);
+
+    // A concurrent test's older pin must not mask a scan that skips overflow.
+    // Release our pin before retrying since that test may be waiting on us.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let grace = loop {
+        begin(&overflow);
+        overflow.depth.set(1);
+        let grace = Grace::start();
+        let masked = blocks().flat_map(|block| &block.slots).any(|other| {
+            let since = other.since.load(Ordering::SeqCst);
+            !ptr::eq(other, slot) && since != OUT && since <= grace.0
+        });
+        if !masked {
+            break grace;
+        }
+        leave(&overflow);
+        assert!(Instant::now() < deadline, "could not isolate the overflow pin");
+        thread::yield_now();
+    };
+    let epoch = slot.since.load(Ordering::SeqCst);
+    let oldest_pinned = oldest();
+    let passed_while_pinned = grace.passed();
+    leave(&overflow);
+    assert_ne!(epoch, OUT);
+    assert_eq!(oldest_pinned, epoch);
+    assert!(!passed_while_pinned);
+    assert_eq!(slot.since.load(Ordering::SeqCst), OUT);
+    let mut limbo = Limbo::new();
+    limbo.hold(grace, ());
+    collect_all(&mut limbo);
+    assert!(grace.passed());
 }
 
 #[test]

@@ -71,10 +71,12 @@ pub fn changes(effect: &Effect) -> bool {
         Effect::WriteFrom { .. }
         | Effect::Append { .. }
         | Effect::Sync { .. }
+        | Effect::SyncExisting { .. }
         | Effect::Barrier { .. }
         | Effect::WriteBack { .. }
         | Effect::SyncDir { .. }
         | Effect::Truncate { .. }
+        | Effect::TruncateExisting { .. }
         | Effect::MapWrite { .. }
         | Effect::Write { .. }
         | Effect::WriteUnsynced { .. }

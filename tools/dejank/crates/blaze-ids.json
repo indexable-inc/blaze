@@ -1,7 +1,7 @@
 {
   "crate": "blaze-ids",
   "status": "clean",
-  "wave": 2,
+  "wave": 3,
   "last_pr": 3884,
   "fixed": [
     {
@@ -19,15 +19,26 @@
         "crates/blaze-ids/src/keyed.rs",
         "crates/blaze-ids/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H74",
+      "severity": "P2",
+      "summary": "Allow Sharded interner waiters to recover and retry after abandoned concurrent table growth",
+      "mechanism": "Updated Sharded growth waiters in lib.rs to detect when the growth owner unwinds and clears growing without advancing level, backing off and retrying vacancy/growth claim rather than stranding until Hang panic.",
+      "files": [
+        "crates/blaze-ids/src/lib.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Canonical identifier, bitmap, extent, and content-key crate; zero open P0/P1 findings after H20 (#3884)."
+    "notes": "Canonical identifier, bitmap, extent, and content-key crate; zero open P0/P1 findings after Wave-3 cross-crate tuple audit (H74)."
   },
   "conclusions": [
-    "All Wave-2 checked-arithmetic, digest-poisoning, bounded-probing, and exhaustive-match fixes landed in H20 (#3884); marked clean in H51 (#3899)."
+    "All Wave-2 checked-arithmetic, digest-poisoning, bounded-probing, and exhaustive-match fixes landed in H20 (#3884); marked clean in H51 (#3899).",
+    "Sharded interner waiters recover cleanly from abandoned growth unwinds instead of timing out into Hang panics (H74).",
+    "Cross-crate hashing seam verification (H74): domain memoization derives content from domain text, keyed BLAKE3 frames domains with LE64 variable-length prefixes and option tags, ContentId contributes 32 bytes, persisted index SipKeys derive deterministically via LE words, string/path/bytes key forms have distinct tags, tuples include arity, and producer row framing is explicit."
   ]
 }

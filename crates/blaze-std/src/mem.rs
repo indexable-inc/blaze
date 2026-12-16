@@ -7,9 +7,10 @@
 //! | [`Arena`] | `mem.arena("name", limit)` | until dropped |
 //!
 //! Both are blaze-mem's [`Frame`], the bump allocator of blaze's tasks, which already keeps a
-//! limit (`Frame::with_reserve`): an arena is a named frame whose reserve is its limit, so
-//! nothing here is a new allocator and nothing needs `unsafe`. Running out is an outcome:
-//! [`Bytes::try_extend`] returns [`Stopped::OutOfMemory`] naming the arena. A collection the
+//! limit (`Frame::with_reserve`). An arena is a named frame whose reserve is its limit.
+//! The `unsafe` code here forwards heap allocator contracts and copies slices and UTF-8
+//! strings into fresh frame storage. Each use documents its safety requirements.
+//! [`Bytes::try_extend`] reports [`Stopped::OutOfMemory`] naming the arena. A collection the
 //! caller makes in an arena itself (`Vec::new_in(arena.alloc())`) must grow through its
 //! `try_` forms (`try_reserve`): an infallible growth past the limit is `alloc`'s allocation
 //! failure, until bstd's own collections (S4) turn it into the task's failure.
@@ -243,8 +244,7 @@ impl<'a> Bytes<'a> {
         &mut self.bytes
     }
 
-    /// Backing `Vec` for zero-memset direct kernel reads in `blaze-core` (keeps `blaze-std`
-    /// 100% `#![deny(unsafe_code)]`).
+    /// Backing `Vec` for direct kernel reads in `blaze-core` without zeroing the buffer first.
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -427,10 +427,33 @@ impl Arena {
         self.frame.arena()
     }
 
+    /// Copies `text` into this arena, returning the frame's error if allocation fails.
+    #[expect(unsafe_code, reason = "an exact copy of str bytes preserves UTF-8")]
+    #[blaze::nonblocking(trusted = "Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O")]
+    pub fn try_alloc_str(&self, text: &str) -> Result<&mut str, MemError> {
+        let bytes = self.try_alloc_slice_copy(text.as_bytes())?;
+        // SAFETY: the fresh bytes are identical to the UTF-8 bytes of `text`.
+        Ok(unsafe { core::str::from_utf8_unchecked_mut(bytes) })
+    }
+
     /// Copies `text` into this arena, returning a `&mut str` reclaimed when the arena drops.
     #[blaze::nonblocking(trusted = "Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O")]
     pub fn alloc_str(&self, text: &str) -> &mut str {
         self.frame.alloc_str(text)
+    }
+
+    /// Copies `values` into this arena, returning the frame's error if allocation fails.
+    #[expect(unsafe_code, reason = "initialize a fresh frame allocation with disjoint Copy values")]
+    #[blaze::nonblocking(trusted = "Frame bump allocation only takes Region's short internal mutex (and one-time Mutex::init), never performs blocking I/O")]
+    pub fn try_alloc_slice_copy<T: Copy>(&self, values: &[T]) -> Result<&mut [T], MemError> {
+        let dst = self.frame.try_alloc_layout(Layout::for_value(values))?.cast::<T>();
+        // SAFETY: the frame supplies fresh, disjoint storage with the slice's exact layout,
+        // including a non-null aligned pointer for zero bytes. Copy initializes every element
+        // before we borrow the result. Resetting the frame requires exclusive access.
+        unsafe {
+            core::ptr::copy_nonoverlapping(values.as_ptr(), dst.as_ptr(), values.len());
+            Ok(core::slice::from_raw_parts_mut(dst.as_ptr(), values.len()))
+        }
     }
 
     /// Copies `values` into this arena, returning a `&mut [T]` reclaimed when the arena drops.
@@ -470,3 +493,19 @@ impl<'a> Provide<'a, FrameArena<'a>> for Arena {
 #[cfg(all(test, not(blaze_stage0_rustc)))]
 #[path = "mem_cap_tests.rs"]
 mod tests;
+
+#[cfg(all(test, not(blaze_stage0_rustc)))]
+#[test]
+fn arena_fallible_copies_share_the_frame_limit() {
+    let arena = Arena {
+        name: "copies",
+        limit: 4,
+        frame: Frame::with_reserve(4, Tag::Other).expect("small frame"),
+    };
+    let text = arena.try_alloc_str("é").expect("two UTF-8 bytes");
+    let bytes = arena.try_alloc_slice_copy(&[1u8, 2]).expect("remaining bytes");
+    assert!(matches!(arena.try_alloc_str("x"), Err(MemError::Exhausted { .. })));
+    assert!(matches!(arena.try_alloc_slice_copy(&[3u8]), Err(MemError::Exhausted { .. })));
+    assert_eq!(&*text, "é");
+    assert_eq!(&*bytes, &[1u8, 2]);
+}

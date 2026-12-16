@@ -282,6 +282,14 @@ pub(crate) fn truncate(path: &Path, len: u64) -> io::Result<()> {
         })
 }
 
+/// Resize the file opened by name, leaving a missing file or parent missing.
+pub(crate) fn truncate_existing(path: &Path, len: u64) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    return linux::truncate_existing(path, len);
+    #[cfg(not(target_os = "linux"))]
+    return OpenOptions::new().write(true).open(path)?.set_len(len);
+}
+
 /// `bytes` as the whole of `path`: written to a temporary file next to it, synced, renamed over
 /// it, and the directory synced, so the new name survives a crash. On macOS, orders the temp
 /// file with `F_BARRIERFSYNC` before `commit_rename` issues a single `F_FULLFSYNC` on the
@@ -610,6 +618,18 @@ pub(crate) fn sync(path: &Path) -> io::Result<()> {
     #[cfg(not(target_os = "linux"))]
     // durable: the effect is the sync its caller asked for.
     return to_sync(path)?.sync_all();
+}
+
+/// Sync the file currently named by `path`, propagating a missing name to the caller.
+pub(crate) fn sync_existing(path: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    return linux::sync_existing(path);
+    #[cfg(all(unix, not(target_os = "linux")))]
+    // durable: the caller requested a full sync.
+    return File::open(path)?.sync_all();
+    #[cfg(not(unix))]
+    // durable: Windows and WASI need write access for the requested full sync.
+    return OpenOptions::new().append(true).open(path)?.sync_all();
 }
 
 /// The file at `path` opened to be synced ([`sync`], [`barrier`]). On a Unix read-only where
@@ -1172,6 +1192,9 @@ pub(crate) fn read_into(
     at: u64,
     cache: crate::Cache,
 ) -> io::Result<usize> {
+    if !crate::valid_positional_span(at, into.len()) {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
     let (mut read, mut interrupted) = (0, 0);
     while read < into.len() {
         match read_at(file, &mut into[read..], at + read as u64) {
@@ -1193,6 +1216,9 @@ pub(crate) fn read_into(
 
 /// All of `from` written at `at` of `file` (opened by [`open_positional`] to write).
 pub(crate) fn write_from(file: &std::fs::File, from: &[u8], at: u64) -> io::Result<()> {
+    if !crate::valid_positional_span(at, from.len()) {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
     let (mut done, mut interrupted) = (0, 0);
     while done < from.len() {
         match write_at_once(file, &from[done..], at + done as u64) {
@@ -2148,6 +2174,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn existing_operations_never_create_a_missing_name_or_parent() {
+        let root = dir("existing-only");
+        for path in [root.join("file"), root.join("missing/file")] {
+            assert_eq!(truncate_existing(&path, 3).unwrap_err().kind(), io::ErrorKind::NotFound);
+            assert_eq!(sync_existing(&path).unwrap_err().kind(), io::ErrorKind::NotFound);
+        }
+        assert!(std::fs::read_dir(&root).unwrap().next().is_none());
+    }
+
     /// The invariant ([`assert_syncs_a_sealed_file`]'s, on the file calls every driver but the
     /// ring's makes): [`sync`] and [`barrier`] of a file sealed read-only succeed, and of a
     /// missing one make it. The control: the write-open they made before is refused.
@@ -2158,6 +2194,7 @@ mod tests {
         std::fs::write(&sealed, b"placed").unwrap();
         seal(&sealed, 0o444).unwrap();
         sync(&sealed).unwrap();
+        sync_existing(&sealed).unwrap();
         barrier(&sealed).unwrap();
         write_back(&sealed).unwrap();
         let before = OpenOptions::new().append(true).create(true).open(&sealed);

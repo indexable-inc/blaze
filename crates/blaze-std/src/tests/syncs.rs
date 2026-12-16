@@ -4,7 +4,7 @@
 //! is [`super::durable`]'s).
 //!
 //! 1. A call told `Unsynced::No` (`Durable::No`) hands the driver no effect that syncs or
-//!    writes back anything: no `Sync`, `Barrier`, `WriteBack`, `SyncDir`, whole-file `Write`
+//!    writes back anything: no `Sync`, `SyncExisting`, `Barrier`, `WriteBack`, `SyncDir`, whole-file `Write`
 //!    or `Rename` (a real driver's rename syncs both directories: `F_FULLFSYNC` on macOS). A
 //!    rename of its goes as `RenameUnsynced`.
 //! 2. A call told `Unsynced::Started` adds only what it begins and does not wait for: a
@@ -80,6 +80,7 @@ fn plan(tape: &Tape) -> Plan {
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Syncs {
     Sync(FileName),
+    SyncExisting(FileName),
     Barrier(FileName),
     WriteBack(FileName),
     SyncDir(DirName),
@@ -93,6 +94,7 @@ fn syncs(effect: &Effect) -> Option<Syncs> {
     // clone: the oracle's copy of a name, a refcount.
     Some(match effect {
         Effect::Sync { file, .. } => Syncs::Sync(file.clone()),
+        Effect::SyncExisting { file, .. } => Syncs::SyncExisting(file.clone()),
         Effect::Barrier { file, .. } => Syncs::Barrier(file.clone()),
         Effect::WriteBack { file, .. } => Syncs::WriteBack(file.clone()),
         Effect::SyncDir { dir, .. } => Syncs::SyncDir(dir.clone()),
@@ -185,12 +187,12 @@ fn keeps_contract(call: Call, durable: Durable, asked: &[Effect], from: Option<&
             let wanted = match (call, from) {
                 // The synced rename syncs its directories: no `SyncDir` after it.
                 (Call::Publish { .. }, Some(temp)) => vec![
-                    Syncs::Sync(temp.clone()),
+                    Syncs::SyncExisting(temp.clone()),
                     Syncs::Rename { from: temp.clone(), to: to.clone() },
                 ],
                 (Call::Rename { .. }, Some(from)) => vec![
                     Syncs::Rename { from: from.clone(), to: to.clone() },
-                    Syncs::Sync(to.clone()),
+                    Syncs::SyncExisting(to.clone()),
                 ],
                 (Call::Remove { .. }, None) => vec![Syncs::SyncDir(dir_of(to))],
                 _ => return fail("harness: no rename's source"),
@@ -203,12 +205,11 @@ fn keeps_contract(call: Call, durable: Durable, asked: &[Effect], from: Option<&
     Ok(())
 }
 
-/// The file a synced or barrier publish flushed/ordered before its rename: the one its `Sync`
-/// or `Barrier` names.
+/// Read the staged name from the rename so the oracle can detect a flush of the wrong file.
 fn temp_of(asked: &[Effect]) -> Option<FileName> {
     // clone: the oracle's name, a refcount.
     asked.iter().find_map(|it| match it {
-        Effect::Sync { file, .. } | Effect::Barrier { file, .. } => Some(file.clone()),
+        Effect::Rename { from, .. } | Effect::RenameUnsynced { from, .. } => Some(from.clone()),
         _ => None,
     })
 }
@@ -246,9 +247,7 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
             Call::Remove { .. } => dir.remove(&cx, &path(PATHS[at]), durable).map_err(harness)?,
         }
         let asked = io.asked();
-        if let Call::Publish { .. } = call
-            && matches!(durable, Durable::Yes | Durable::Barrier)
-        {
+        if matches!(call, Call::Publish { .. }) && matches!(durable, Durable::Yes | Durable::Barrier) {
             from = temp_of(&asked);
         }
         keeps_contract(call, durable, &asked, from.as_ref(), &to).map_err(|why| format!("call {step}: {why}"))?;

@@ -1245,10 +1245,6 @@ struct Offload {
     out: usize,
     /// The request reading `wake`, while there is one.
     reading: Option<Id>,
-    /// What each read of `wake` reads into, never read itself: one for the driver's life, so
-    /// a wait allocates nothing, written by the kernel through the cell's pointer alone. Not
-    /// freed while the kernel may still write into it (see `Drop`).
-    count: ManuallyDrop<Box<UnsafeCell<[u8; 8]>>>,
 }
 
 impl Offload {
@@ -1259,9 +1255,7 @@ impl Offload {
         // SAFETY: into_raw transfers sole ownership of the open eventfd.
         let fd = unsafe { OwnedFd::from_raw_fd(fd.into_raw()) };
         let wake = Arc::new(Wake { fd, parked: AtomicBool::new(false), asked: AtomicBool::new(false) }); // alloc: setup, once per driver.
-        // alloc: setup, once per driver.
-        let count = ManuallyDrop::new(Box::new(UnsafeCell::new([0; 8])));
-        Ok(Offload { sender, receiver, wake, out: 0, reading: None, count })
+        Ok(Offload { sender, receiver, wake, out: 0, reading: None })
     }
 }
 
@@ -1907,6 +1901,11 @@ pub struct Uring {
     /// Made for the first [`Effect::Stamp`].
     stampers: Option<Stampers>,
     offload: Offload,
+    /// What each read of `offload.wake` reads into, never read itself: one for the driver's life, so
+    /// a wait allocates nothing, written by the kernel through the cell's pointer alone. Not
+    /// freed while the kernel may still write into it (see `Drop`).
+    wake_count: ManuallyDrop<Box<UnsafeCell<[u8; 8]>>>,
+
     /// The datagrams, the standard streams, the clock and randomness ([`crate::host`]), told
     /// as work off the ring is ([`HostSink`]).
     host: crate::host::Host,
@@ -1955,10 +1954,20 @@ impl Uring {
         let ring = Ring::new(ENTRIES, COMPLETIONS)?;
         let offload = Offload::new()?;
         let table = Table::new(&ring.fd)?;
-        let provided = ManuallyDrop::new(Provided::new(ring.fd.as_raw_fd())?);
         fn slab<T>(max: u32) -> io::Result<Slab<T>> {
             Slab::new(max, MemTag::Io).map_err(io::Error::other)
         }
+        let kept = slab(KEPT)?;
+        let ops = ops::Ops::new(PENDING).map_err(io::Error::other)?;
+        let paths = ops::Paths::new().map_err(io::Error::other)?;
+        let watchings = slab(WATCHES)?;
+        let listeners = slab(LISTENS)?;
+        let connectings = slab(CONNS)?;
+        let spawns = slab(SPAWNS)?;
+        let conns = slab(CONNS)?;
+        let timers = Wheel::try_new(wheel::MAX_TIMERS).map_err(io::Error::other)?;
+        // Register buffers last. Until then, every partial allocation drops normally.
+        let provided = Provided::new(ring.fd.as_raw_fd())?;
         let root: Arc<Path> = Arc::from(root.into());
         let spawn_dirs = root.join(".blaze-spawn"); // alloc: setup, once per driver.
         Ok(Uring {
@@ -1967,15 +1976,15 @@ impl Uring {
             root,
             ring,
             table,
-            provided,
-            kept: slab(KEPT)?,
+            provided: ManuallyDrop::new(provided),
+            kept,
             names: Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None }),
             positional: Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None }),
             batches: Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None }),
             // alloc: setup, once per driver: an empty table, which nothing reads through.
             descriptors: Arc::new(crate::descriptors::Descriptors::new()),
-            ops: ManuallyDrop::new(ops::Ops::new(PENDING).map_err(io::Error::other)?),
-            paths: ManuallyDrop::new(ops::Paths::new().map_err(io::Error::other)?),
+            ops: ManuallyDrop::new(ops),
+            paths: ManuallyDrop::new(paths),
             // alloc: setup, once per driver: room for as many as the ring holds.
             waiting: VecDeque::with_capacity(ENTRIES as usize),
             // alloc: setup, once per driver: room for as many as the ring holds, grown only
@@ -1989,14 +1998,14 @@ impl Uring {
             zero_copy_sends: 0,
             ready: Vec::new(), // alloc: empty, nothing allocated; reused after.
             watches: Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None }),
-            watchings: ManuallyDrop::new(slab(WATCHES)?),
+            watchings: ManuallyDrop::new(watchings),
             listens: Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None }),
-            listeners: slab(LISTENS)?,
-            connectings: ManuallyDrop::new(slab(CONNS)?),
-            spawns: slab(SPAWNS)?,
+            listeners,
+            connectings: ManuallyDrop::new(connectings),
+            spawns,
             spawning: Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None }),
-            conns: slab(CONNS)?,
-            timers: Wheel::new(),
+            conns,
+            timers,
             confine: None,
             spawn_dirs,
             buffers: Vec::with_capacity(SPARES), // alloc: setup, once per driver.
@@ -2021,6 +2030,7 @@ impl Uring {
                 wake: Arc::clone(&offload.wake),
             })), // alloc: setup, once per driver.
             offload,
+            wake_count: ManuallyDrop::new(Box::new(UnsafeCell::new([0; 8]))), // alloc: setup.
             locks: crate::locks::Locks::new(),
             in_flight: 0,
             waker_given: Cell::new(false),
@@ -2053,18 +2063,19 @@ impl Uring {
 
     /// Forgets the descriptor kept for `name`: the name now is another file.
     fn forget(&mut self, name: &FileName) {
+        self.descriptors.forget(name);
         forget(&mut self.names, &mut self.kept, name);
         forget(&mut self.positional, &mut self.kept, name);
     }
 
     /// The file kept under `name` for what a request `wants`, its open through the ring
     /// started where none is: an append's makes it if missing, with its directories; a
-    /// sync's opens it read-only, and makes it only where its open finds it missing.
+    /// sync opens it read-only, and makes it only where its open finds it missing.
     /// Requests on it wait for the open ([`Uring::prepared`]); where the driver's half of the
     /// table is full, the files kept are let go (each request in flight holds its own until
     /// it ends) to make room.
     fn file(&mut self, name: &FileName, wants: Wants) -> io::Result<Handle<Kept>> {
-        let make = wants != Wants::Read;
+        let make = matches!(wants, Wants::Append | Wants::Flush);
         if let Some(&file) = self.names.get(name) {
             let kept = self.kept.get_mut(file).expect("named files are kept");
             // `Kept::read_only`'s invariant: a write never goes through a read-only file.
@@ -2076,7 +2087,7 @@ impl Uring {
         }
         let fixed = Fixed::unopened(&self.table);
         // Held by its open until it ends.
-        let file = self.kept.insert(Kept {
+        let file = self.kept.try_insert(Kept {
             fixed,
             users: 1,
             named: true,
@@ -2085,7 +2096,7 @@ impl Uring {
             positional: false,
             direct: false,
             read_only: wants != Wants::Append,
-        });
+        }).map_err(io::Error::other)?;
         // clone: the name once per file opened, as the key it is kept under.
         self.names.insert(name.clone(), file);
         if let Err(error) = self.open(file, name, make) {
@@ -2118,7 +2129,7 @@ impl Uring {
         }
         let fixed = Fixed::unopened(&self.table);
         // Held by its open until it ends.
-        let file = self.kept.insert(Kept {
+        let file = self.kept.try_insert(Kept {
             fixed,
             users: 1,
             named: true,
@@ -2127,7 +2138,7 @@ impl Uring {
             positional: true,
             direct,
             read_only: !writes,
-        });
+        }).map_err(io::Error::other)?;
         // clone: the name once per file opened, as the key it is kept under.
         self.positional.insert(name.clone(), file);
         if let Err(error) = self.open(file, name, false) {
@@ -2910,16 +2921,18 @@ impl Driver for Uring {
                     }),
                     false => self.load(tag, &file, 0, None).map(|()| None),
                 },
-                Effect::Read { file, at, len, .. } => match self.names.contains_key(&file) {
-                    true => self.file(&file, Wants::Read).map(|file| {
-                        let file = self.hold(file);
-                        let hot = Hot::new(tag, Kind::Read, file.to_bits());
-                        // alloc: the read's result, handed to its asker.
-                        self.start(hot, Vec::with_capacity(len), Cold { at, ..Cold::EMPTY });
-                        None
-                    }),
-                    false => self.load(tag, &file, at, Some(len)).map(|()| None),
-                },
+                Effect::Read { file, at, len, .. } => flight::positional(at, len).and_then(|()| {
+                    match self.names.contains_key(&file) {
+                        true => self.file(&file, Wants::Read).map(|file| {
+                            let file = self.hold(file);
+                            let hot = Hot::new(tag, Kind::Read, file.to_bits());
+                            // alloc: the read's result, handed to its asker.
+                            self.start(hot, Vec::with_capacity(len), Cold { at, ..Cold::EMPTY });
+                            None
+                        }),
+                        false => self.load(tag, &file, at, Some(len)).map(|()| None),
+                    }
+                }),
                 Effect::ReadInto { file, at, into, cache, priority, .. } => {
                     let idle = priority == crate::Priority::Idle;
                     self.on_memory(tag, Kind::ReadInto, &file, at, &into, cache, idle, None)
@@ -2938,6 +2951,13 @@ impl Driver for Uring {
                     self.start(Hot::new(tag, Kind::Append, file.to_bits()), bytes, Cold::EMPTY);
                     None
                 }),
+                // Resolve the current name without sharing an open that can create it
+                // or waiting for a fixed-file slot held by a connection.
+                Effect::SyncExisting { file, tag } => {
+                    self.forget(&file);
+                    let effect = Effect::SyncExisting { file, tag };
+                    crate::threads::run(&self.root, &self.descriptors, effect).map(Some)
+                }
                 Effect::Sync { file, .. } => self.file(&file, Wants::Flush).map(|file| {
                     let file = self.hold(file);
                     self.start(
@@ -2966,16 +2986,21 @@ impl Driver for Uring {
                     under(&self.root, &file, |path| crate::fs::truncate(path, len))
                         .map(|()| Some(Done::Truncated))
                 }
-                Effect::Timer { after, .. } => {
-                    self.timers.insert(now.saturating_add(wheel::ticks(after)), tag);
-                    Ok(None)
+                Effect::TruncateExisting { file, len, .. } => {
+                    self.forget(&file);
+                    under(&self.root, &file, |path| crate::fs::truncate_existing(path, len))
+                        .map(|()| Some(Done::Truncated))
                 }
+                Effect::Timer { after, .. } => self.timers
+                    .try_insert(now.saturating_add(wheel::ticks(after)), tag)
+                    .map(|_| None)
+                    .map_err(io::Error::other),
                 Effect::Map { file, extent, .. } => self.map(tag, &file, extent).map(|()| None),
                 Effect::Spawn { command, .. } => self.spawn(tag, command).map(|()| None),
                 Effect::Listen { at: address, options, .. } => crate::net::listen(&self.root, &address, &options)
                     .and_then(|listener| {
                         let unix = listener.is_unix();
-                        let listener = self.listeners.insert(listener);
+                        let listener = self.listeners.try_insert(listener).map_err(io::Error::other)?;
                         let mut hot = Hot::new(tag, Kind::Accept, listener.to_bits());
                         if unix {
                             hot.flags |= ops::UNIX_PEER;
@@ -2988,11 +3013,11 @@ impl Driver for Uring {
                     .and_then(|address| {
                         let socket = connect_socket(&self.table, address.domain, &options)?;
                         let tcp = address.domain != blaze_sys::posix::net::AF_UNIX;
-                        let connecting = self.connectings.insert(Connecting {
+                        let connecting = self.connectings.try_insert(Connecting {
                             socket: Some(socket),
                             at: address,
                             tcp,
-                        });
+                        }).map_err(io::Error::other)?;
                         self.start(
                             Hot::new(tag, Kind::Connect, connecting.to_bits()),
                             ops::NO_BYTES,

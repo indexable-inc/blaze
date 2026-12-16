@@ -318,7 +318,7 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
         S: KeyHash<Q>,
     {
         // Named, as `S` is `KeyHash` of both `K` and `Q` here.
-        let hash = <S as KeyHash<Q>>::hash_key(&self.hasher, key);
+        let hash = <S as KeyHash<Q>>::hash_for::<K>(&self.hasher, key);
         let entries = &self.entries;
         let slot = self.table.find(hash, |&at| key.equivalent(&entries[at as usize].key));
         (hash, slot.map(|slot| *self.table.get(slot) as usize))

@@ -1,7 +1,7 @@
 {
   "crate": "blaze-mem",
   "status": "clean",
-  "wave": 2,
+  "wave": 3,
   "last_pr": 3884,
   "fixed": [
     {
@@ -39,15 +39,29 @@
         "crates/blaze-mem/src/tag.rs",
         "crates/blaze-mem/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H74",
+      "severity": "P1",
+      "summary": "Return pool::Limbo::collect slots directly to the pool and eliminate Frame rollback-marker ABA without global allocation",
+      "mechanism": "Switched pool::Limbo::collect to return reclaimed slots directly to Pool (including on unwind) instead of stranding them in a private non-allocating Cache while keeping lazy RegionVec commitment and ManuallyDrop reader-soundness on hold; added backing-address + reset_epoch + 16-entry inline cut history + mark_seq tracking in Frame (including top-of-frame deallocate and shrink) with zero global heap allocation.",
+      "files": [
+        "crates/blaze-mem/src/frame.rs",
+        "crates/blaze-mem/src/pool.rs",
+        "crates/blaze-mem/src/tests.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Canonical memory/arena/frame/pool allocator crate; zero open P0/P1 findings after H20 (#3884)."
+    "notes": "Canonical memory/arena/frame/pool allocator crate; zero open P0/P1 findings after Wave-3 cross-crate tuple audit (H74)."
   },
   "conclusions": [
-    "All Wave-2 P0/P1 memory safety, ABA, provenance, unwind, and OS error-handling bugs are closed in H20 (#3884); marked clean in H51 (#3899)."
+    "All Wave-2 P0/P1 memory safety, ABA, provenance, unwind, and OS error-handling bugs are closed in H20 (#3884); marked clean in H51 (#3899).",
+    "pool::Limbo::collect immediately returns reclaimed slots to Pool (verified on capacity-1 pool while Limbo stays live), and hold disarms Pooled before potentially committing push to preserve reader soundness (H74).",
+    "Frame rollback markers track backing identity, reset epoch, marker sequence, and 16 inline cuts (including top-of-frame deallocate/shrink) with zero global heap allocation (H74).",
+    "Cross-crate allocator seam verification (H74): Frame/ArenaLocal/Kept/Root alignment and ZST contracts, RegionVec commit-before-publish, and Revisions epoch-protected publication/teardown were source-verified clean."
   ]
 }

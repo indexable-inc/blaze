@@ -647,6 +647,8 @@ impl Iocp {
             .collect::<io::Result<Vec<_>>>()?;
         let mem = io::Error::other;
         let dirs = RunDirs::new(&root)?;
+        let requests = Slab::new(REQUESTS, MemTag::Io).map_err(mem)?;
+        let buffers = Buffers::new(BUFFERS).map_err(mem)?;
         Ok(Iocp {
             start: Instant::now(),
             paths: sys::Paths::new(&root),
@@ -675,9 +677,7 @@ impl Iocp {
             readers: Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: Some(CACHED) }),
             // alloc: as above.
             appenders: Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: Some(CACHED) }),
-            requests: ManuallyDrop::new(Slab::new(REQUESTS, MemTag::Io).map_err(mem)?),
             stale: 0,
-            buffers: ManuallyDrop::new(Buffers::new(BUFFERS).map_err(mem)?),
             scratch: watch::Scratch::default(),
             // alloc: setup.
             ready: Vec::with_capacity(READY),
@@ -696,6 +696,10 @@ impl Iocp {
             thread_allocations,
             #[cfg(test)]
             packets: 0,
+            // Only a live driver can lend these to the kernel. Keep ordinary ownership
+            // through every fallible initializer above.
+            requests: ManuallyDrop::new(requests),
+            buffers: ManuallyDrop::new(buffers),
         })
     }
 
@@ -849,6 +853,13 @@ impl Iocp {
                 Ok(())
             }
             Effect::WriteAt { file, at, bytes, tag } => {
+                // Only Append may use the all-ones OVERLAPPED offset.
+                if !crate::valid_positional_span(at, bytes.len()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "write exceeds i64 offsets",
+                    ));
+                }
                 let handle = self.open(&file, files::Access::WriteAt)?;
                 if bytes.is_empty() {
                     self.ready.push(Completion { tag, done: Done::Written });
@@ -908,12 +919,14 @@ impl Iocp {
             | Effect::WriteMany { .. }
             | Effect::ReadLink { .. }
             | Effect::Sync { .. }
+            | Effect::SyncExisting { .. }
             | Effect::Barrier { .. }
             | Effect::WriteBack { .. }
             | Effect::Prewarm { .. }
             | Effect::ReadAdvise { .. }
             | Effect::SyncDir { .. }
             | Effect::Truncate { .. }
+            | Effect::TruncateExisting { .. }
             | Effect::Allocate { .. }
             | Effect::Discard { .. }
             | Effect::Stat { .. }
@@ -1095,6 +1108,9 @@ impl Iocp {
     /// overlapped form, and a handle kept by its name would read a file replaced by another
     /// process's rename as it was.
     fn read(&mut self, file: &FileName, at: u64, len: usize, tag: Tag) -> io::Result<()> {
+        if !crate::valid_positional_span(at, len) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "read exceeds i64 offsets"));
+        }
         let (id, raw) = self.cached(file, files::Access::Read)?;
         if len == 0 {
             release(&mut self.files, id);
@@ -3721,6 +3737,31 @@ mod tests {
             assert_eq!(completion.tag, Tag(n as u64));
             assert!(matches!(completion.done, Done::Broken { .. }));
         }
+    }
+
+    #[test]
+    fn positional_writes_cannot_select_overlapped_append() {
+        let root = dir("positional");
+        std::fs::write(root.join("file"), b"before").unwrap();
+        let mut driver = Iocp::new(&root, 1).unwrap();
+        let seen = run(
+            &mut driver,
+            vec![
+                Effect::WriteAt {
+                    file: name("file"),
+                    at: u64::MAX,
+                    bytes: vec![1],
+                    tag: Tag(1),
+                },
+                Effect::Read { file: name("file"), at: i64::MAX as u64, len: 1, tag: Tag(2) },
+            ],
+        );
+        assert!(matches!(&seen[&1], Done::Failed(_)));
+        assert!(matches!(&seen[&2], Done::Failed(_)));
+        assert!(!driver.readers.contains_key(&name("file")));
+        assert_eq!(std::fs::read(root.join("file")).unwrap().as_slice(), b"before");
+        drop(driver);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

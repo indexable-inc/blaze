@@ -113,10 +113,12 @@ macro_rules! queued_effects {
         | Effect::ReadMany { .. }
         | Effect::WriteFrom { .. }
         | Effect::Sync { .. }
+        | Effect::SyncExisting { .. }
         | Effect::SyncDir { .. }
         | Effect::Barrier { .. }
         | Effect::WriteBack { .. }
         | Effect::Truncate { .. }
+        | Effect::TruncateExisting { .. }
         | Effect::Allocate { .. }
         | Effect::Discard { .. }
         | Effect::Write { .. }
@@ -207,12 +209,14 @@ impl Inline {
         let done = crate::lock::io_wait(op, file.as_ref().map_or(NO_ONE_FILE, FileName::as_str), || {
             match effect {
                 Effect::Read { file, at, len, .. } => {
+                    super::require_valid_span(crate::valid_positional_span(at, len))?;
                     let opened = self.kept.file(&self.root, &file, crate::Cache::Kept)?;
                     crate::fs::read_file_at(&opened, at, len)
                         .map(Done::Read)
                         .map_err(|error| io::Error::new(error.kind(), format!("{file}: {error}")))
                 }
                 Effect::WriteAt { file, at, bytes, .. } => {
+                    super::require_valid_span(crate::valid_positional_span(at, bytes.len()))?;
                     let opened = self.kept.writable(&self.root, &file, crate::Cache::Kept)?;
                     crate::fs::write_from(&opened, &bytes, at)
                         .map_err(|error| io::Error::new(error.kind(), format!("{file}: {error}")))?;
@@ -245,6 +249,7 @@ impl Inline {
                 })
             }),
             Lent::At(offset) => crate::lock::io_wait("write at", file.as_str(), || {
+                super::require_valid_span(crate::valid_positional_span(offset, bytes.len()))?;
                 let opened = self.kept.writable(&self.root, file, crate::Cache::Kept)?;
                 crate::fs::write_from(&opened, bytes, offset)
                     .map_err(|error| io::Error::new(error.kind(), format!("{file}: {error}")))?;

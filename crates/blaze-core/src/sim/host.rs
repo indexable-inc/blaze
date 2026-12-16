@@ -886,11 +886,13 @@ impl Sim {
         let made = match effect {
             Effect::Append { file, .. }
             | Effect::Truncate { file, .. }
+            | Effect::TruncateExisting { file, .. }
             | Effect::Allocate { file, .. }
             | Effect::MapWrite { file, .. }
             | Effect::Write { file, .. }
             | Effect::WriteUnsynced { file, .. }
             | Effect::Sync { file, .. }
+            | Effect::SyncExisting { file, .. }
             | Effect::Barrier { file, .. }
             | Effect::Lock { file, .. } => file,
             Effect::Rename { to, .. }

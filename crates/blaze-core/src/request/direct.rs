@@ -652,6 +652,12 @@ impl<'a> DirectFsBackend for InMemoryDirectFs<'a> {
     }
 
     fn read_at(&mut self, path: &FileName, at: u64, dst: &mut [u8]) -> Result<usize, FsError> {
+        if !crate::valid_positional_span(at, dst.len()) {
+            return Err(FsError::Io {
+                path: Some(path.share()),
+                message: "read offset overflow".into(),
+            });
+        }
         let Some(entry) = self.live.as_slice().iter().find(|e| &e.path == path) else {
             return Err(FsError::NotFound { path: path.share() });
         };
@@ -669,9 +675,18 @@ impl<'a> DirectFsBackend for InMemoryDirectFs<'a> {
     }
 
     fn write_at(&mut self, path: &FileName, at: u64, src: &[u8]) -> Result<(), FsError> {
+        if !crate::valid_positional_span(at, src.len()) {
+            return Err(FsError::Io {
+                path: Some(path.share()),
+                message: "write offset overflow".into(),
+            });
+        }
         let Some(idx) = self.find_live(path) else {
             return Err(FsError::NotFound { path: path.share() });
         };
+        if src.is_empty() {
+            return Ok(());
+        }
         let start = usize::try_from(at).map_err(|_| FsError::Io {
             path: Some(path.share()),
             message: "write offset overflow".into(),
@@ -872,10 +887,7 @@ impl DirectFsBackend for NativeDirectFs {
             (true, true) => crate::fs::truncate(p, 0),
             // A competing creator's data must survive a non-truncating open.
             (true, false) => crate::fs::append(p, &[]),
-            (false, true) => {
-                let file = crate::fs::open_positional(p, true, crate::Cache::Kept)?;
-                file.set_len(0)
-            }
+            (false, true) => crate::fs::truncate_existing(p, 0),
             (false, false) => crate::fs::open_positional(p, true, crate::Cache::Kept).map(|_| ()),
         })
         .map_err(|e| Self::map_io_err(path, e))
@@ -913,13 +925,8 @@ impl DirectFsBackend for NativeDirectFs {
 
     #[inline(never)]
     fn flush(&mut self, path: &FileName) -> Result<(), FsError> {
-        crate::threads::at(&self.root, path, |p| {
-            if crate::fs::stat(p, true)?.is_none() {
-                return Err(OsError::from(OsErrorKind::NotFound));
-            }
-            crate::fs::sync(p)
-        })
-        .map_err(|e| Self::map_io_err(path, e))
+        crate::threads::at(&self.root, path, crate::fs::sync_existing)
+            .map_err(|e| Self::map_io_err(path, e))
     }
 
     #[inline(never)]

@@ -188,6 +188,14 @@ fn to_sync(path: &Path) -> io::Result<OwnedFd> {
 /// device. Opened read-only where it is there ([`to_sync`]).
 pub(crate) fn sync(path: &Path) -> io::Result<()> {
     let file = to_sync(path)?;
+    sync_file(file)
+}
+
+pub(crate) fn sync_existing(path: &Path) -> io::Result<()> {
+    sync_file(open(path, OpenFlags::READ, Plant::None)?)
+}
+
+fn sync_file(file: OwnedFd) -> io::Result<()> {
     // durable: the effect is the sync its caller asked for.
     uninterrupted(|| sys::fsync(file.fd())).map_err(|errno| os_error(errno, Plant::None))
 }
@@ -225,6 +233,14 @@ pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
 pub(crate) fn truncate(path: &Path, len: u64) -> io::Result<()> {
     let flags = OpenFlags::WRITE | OpenFlags::CREATE;
     let file = super::making_parent_unsynced(path, || open(path, flags, Plant::None))?;
+    resize(file, len)
+}
+
+pub(crate) fn truncate_existing(path: &Path, len: u64) -> io::Result<()> {
+    resize(open(path, OpenFlags::WRITE, Plant::None)?, len)
+}
+
+fn resize(file: OwnedFd, len: u64) -> io::Result<()> {
     uninterrupted(|| sys::ftruncate(file.fd(), len)).map_err(|errno| os_error(errno, Plant::None))
 }
 

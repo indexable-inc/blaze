@@ -1209,6 +1209,14 @@ impl FsError {
     }
 }
 
+fn positional_span(op: FsOp, name: &FileName, at: u64, len: usize) -> Result<(), FsError> {
+    if blaze_core::valid_positional_span(at, len) {
+        Ok(())
+    } else {
+        Err(driver_error(op, name, &format_args!("invalid positional span at {at} of length {len}")))
+    }
+}
+
 /// Builds an `FsError` carrying a formatted `Display` message as `FsKind::Driver`.
 fn driver_error(op: FsOp, path: &(impl Named + ?Sized), value: &dyn fmt::Display) -> FsError {
     FsError::new(op, path, FsKind::Driver(format!("{value}")))
@@ -1236,12 +1244,18 @@ fn call(
     io.call(cx, effect).map_err(|stopped| FsError::new(op, path, FsKind::Stopped(stopped)))
 }
 
+/// Only an initial truncate may materialize a missing file. A flush always requires one.
+enum Missing {
+    Create,
+    Refuse,
+}
+
 /// The one place bstd waits for a file's bytes to reach the device: everything written to
 /// `name` before this was asked has, once it returns.
 fn flush_wait(io: &Io, cx: &Cx, op: FsOp, name: &FileName) -> Result<(), FsError> {
     // clone: the effect's name, a refcount.
     let file = name.clone();
-    match call(io, cx, op, name, |tag| Effect::Sync { file, tag })? {
+    match call(io, cx, op, name, |tag| Effect::SyncExisting { file, tag })? {
         Done::Synced => {
             io.waited_for_device();
             Ok(())
@@ -1262,12 +1276,12 @@ fn barrier_wait(io: &Io, cx: &Cx, op: FsOp, name: &FileName) -> Result<(), FsErr
 }
 
 /// A flush of `name` handed to the driver and not waited for: its end, and its failure, are
-/// dropped as they arrive. Only [`Plant::FlushedBeforeFlush`] does this: a flush in flight
-/// makes its file where it is missing, so nothing sound leaves one behind.
+/// dropped as they arrive. Only [`Plant::FlushedBeforeFlush`] does this: it issues a proof
+/// before the driver has confirmed the flush.
 fn flush_start(io: &Io, name: &FileName) {
     // clone: the effect's name, a refcount.
     let file = name.clone();
-    let tag = io.submit(|tag| Effect::Sync { file, tag });
+    let tag = io.submit(|tag| Effect::SyncExisting { file, tag });
     io.forget(tag, Ends::Once);
 }
 
@@ -1343,11 +1357,14 @@ fn append(io: &Io, cx: &Cx, op: FsOp, name: &FileName, bytes: Vec<u8>) -> Result
     }
 }
 
-/// `name` cut or grown to `len`, made if missing; not flushed.
-fn truncate(io: &Io, cx: &Cx, op: FsOp, name: &FileName, len: u64) -> Result<(), FsError> {
+/// `name` cut or grown to `len`, without flushing.
+fn truncate(io: &Io, cx: &Cx, op: FsOp, name: &FileName, len: u64, missing: Missing) -> Result<(), FsError> {
     // clone: the effect's name, a refcount.
     let file = name.clone();
-    match call(io, cx, op, name, |tag| Effect::Truncate { file, len, tag })? {
+    match call(io, cx, op, name, |tag| match missing {
+        Missing::Create => Effect::Truncate { file, len, tag },
+        Missing::Refuse => Effect::TruncateExisting { file, len, tag },
+    })? {
         Done::Truncated => Ok(()),
         done => Err(unexpected(op, name, done)),
     }
@@ -1436,7 +1453,7 @@ fn copy_file(
     to: &FileName,
     chunk: NonZero<usize>,
 ) -> Result<u64, FsError> {
-    truncate(io, cx, FsOp::CopyTo, to, 0)?;
+    truncate(io, cx, FsOp::CopyTo, to, 0, Missing::Create)?;
     let mut at = 0;
     loop {
         // clone: the effect's name, a refcount.
@@ -2381,7 +2398,7 @@ impl Dir<ReadWrite> {
     #[track_caller]
     pub fn create(&self, cx: &Cx, path: &Path) -> Result<File<ReadWrite>, FsError> {
         let name = self.beneath(path);
-        truncate(&self.io, cx, FsOp::Create, &name, 0)?;
+        truncate(&self.io, cx, FsOp::Create, &name, 0, Missing::Create)?;
         // clone: the quota shared, a refcount.
         Ok(File { io: self.io.clone(), name, quota: self.quota.clone(), made: true, rights: ReadWrite::held() })
     }
@@ -2408,7 +2425,7 @@ impl Dir<ReadWrite> {
         let quota = self.quota.as_deref();
         let how = match content.kind {
             Kind::Bytes(bytes) => {
-                truncate(&self.io, cx, FsOp::Publish, &temp, 0)?;
+                truncate(&self.io, cx, FsOp::Publish, &temp, 0, Missing::Create)?;
                 if !bytes.is_empty() {
                     within(&self.io, quota, FsOp::Publish, &temp, bytes.len() as u64, || {
                         // alloc: the effect's bytes, which blaze-core's `Effect` owns.
@@ -2418,7 +2435,7 @@ impl Dir<ReadWrite> {
                 How::Written
             }
             Kind::Parts { parts, most } => {
-                truncate(&self.io, cx, FsOp::Publish, &temp, 0)?;
+                truncate(&self.io, cx, FsOp::Publish, &temp, 0, Missing::Create)?;
                 let mut left: usize = parts.iter().map(|part| part.len()).sum();
                 let mut rest = parts.iter();
                 let mut part: &[u8] = &[];
@@ -2448,7 +2465,7 @@ impl Dir<ReadWrite> {
                 How::Written
             }
             Kind::PartsOf { parts, then, chunk } => {
-                truncate(&self.io, cx, FsOp::Publish, &temp, 0)?;
+                truncate(&self.io, cx, FsOp::Publish, &temp, 0, Missing::Create)?;
                 let room = chunk.get();
                 let flush = |full: Vec<u8>| within(&self.io, quota, FsOp::Publish, &temp, full.len() as u64, || append(&self.io, cx, FsOp::Publish, &temp, full));
                 // alloc: the effect's bytes, which blaze-core's `Effect` owns; one chunk at a time.
@@ -3354,11 +3371,14 @@ impl<#[blaze::linear] P: Rights> File<P> {
     /// waited for, is how many bytes it read, fewer at the end of the file.
     #[track_caller]
     pub fn read_into<'buf>(&'buf self, into: &'buf mut [u8], at: u64) -> Pending<'buf, ReadInto<'buf>> {
+        if let Err(error) = positional_span(FsOp::Read, &self.name, at, into.len()) {
+            return pending::refused(&self.io, "bstd::fs read_into", ReadInto { name: Err(error) });
+        }
         // clone: the effect's name, a refcount.
         let file = self.name.clone();
         let len = into.len();
         let effect = |tag| Effect::Read { file, at, len, tag };
-        pending::start(&self.io, "bstd::fs read_into", into, effect, ReadInto { name: &self.name })
+        pending::start(&self.io, "bstd::fs read_into", into, effect, ReadInto { name: Ok(&self.name) })
     }
 
     /// Up to `len` bytes at `at` added to `into`, fewer at the end of the file; how many.
@@ -3367,6 +3387,7 @@ impl<#[blaze::linear] P: Rights> File<P> {
     /// the driver's threads; the simulation queues it, as `read_into` does, the same effect it
     /// can fail, delay and reorder.
     pub fn read_at(&self, cx: &Cx, at: u64, len: usize, into: &mut Bytes<'_>) -> Result<usize, FsError> {
+        positional_span(FsOp::Read, &self.name, at, len)?;
         // clone: the effect's name, a refcount.
         let file = self.name.clone();
         match call(&self.io, cx, FsOp::Read, &self.name, |tag| Effect::Read { file, at, len, tag })? {
@@ -3433,20 +3454,21 @@ impl<#[blaze::linear] P: Rights> File<P> {
 
 /// Completion state for [`File::read_into`], stored inline inside [`Pending`] (zero heap alloc).
 pub struct ReadInto<'buf> {
-    name: &'buf FileName,
+    name: Result<&'buf FileName, FsError>,
 }
 
 impl<'buf> pending::Complete<'buf> for ReadInto<'buf> {
     type Output = Result<usize, FsError>;
 
     fn complete(self, into: &'buf mut [u8], done: Result<Done, Stopped>) -> Self::Output {
+        let name = self.name?;
         match done {
             Ok(Done::Read(bytes)) if bytes.len() <= into.len() => {
                 into[..bytes.len()].copy_from_slice(&bytes);
                 Ok(bytes.len())
             }
-            Ok(done) => Err(unexpected(FsOp::Read, self.name, done)),
-            Err(stopped) => Err(FsError::new(FsOp::Read, self.name, FsKind::Stopped(stopped))),
+            Ok(done) => Err(unexpected(FsOp::Read, name, done)),
+            Err(stopped) => Err(FsError::new(FsOp::Read, name, FsKind::Stopped(stopped))),
         }
     }
 }
@@ -3558,6 +3580,9 @@ impl File<ReadWrite> {
     #[track_caller]
     pub fn write_from<'buf>(&'buf self, from: &'buf [u8], at: u64) -> Pending<'buf, WriteFrom<'buf>> {
         let name = &self.name;
+        if let Err(error) = positional_span(FsOp::WriteAt, name, at, from.len()) {
+            return pending::refused(&self.io, "bstd::fs write_from", WriteFrom::Refused(error));
+        }
         let asked = from.len() as u64;
         // The planted bug of the budget tests: the quota is looked at once the bytes are written.
         let after = self.io.plant() == Plant::BudgetCheckedAfter;
@@ -3599,6 +3624,7 @@ impl File<ReadWrite> {
     pub fn write_at_unsynced(&self, cx: &Cx, at: u64, bytes: &[u8], unsynced: Unsynced) -> Result<(), FsError> {
         cx.stopped_by(self.io.now())
             .map_err(|stopped| FsError::new(FsOp::WriteAt, &self.name, FsKind::Stopped(stopped)))?;
+        positional_span(FsOp::WriteAt, &self.name, at, bytes.len())?;
         within(&self.io, self.quota.as_deref(), FsOp::WriteAt, &self.name, bytes.len() as u64, || {
             match self.io.write_lent(cx, &self.name, crate::io::Lent::At(at), bytes) {
                 Ok(Done::Written) => Ok(()),
@@ -3626,15 +3652,19 @@ impl File<ReadWrite> {
             if !p.is_empty() {
                 non_empty += 1;
                 single = p;
-                total = total.saturating_add(p.len());
+                total = total.checked_add(p.len())
+                    .ok_or_else(|| driver_error(FsOp::WriteAt, &self.name, &"vectored write length overflow"))?;
             }
         }
         if non_empty == 0 {
-            return cx.check().map_err(|s| FsError::new(FsOp::WriteAt, &self.name, FsKind::Stopped(s)));
+            cx.stopped_by(self.io.now())
+                .map_err(|stopped| FsError::new(FsOp::WriteAt, &self.name, FsKind::Stopped(stopped)))?;
+            return positional_span(FsOp::WriteAt, &self.name, at, 0);
         }
         if non_empty == 1 {
             return self.write_at_unsynced(cx, at, single, unsynced);
         }
+        positional_span(FsOp::WriteAt, &self.name, at, total)?;
         let reserve = total.saturating_add(4096);
         cx.scratch(reserve, |scx| {
             let mut buf = Bytes::with_capacity_in(scx.frame(), "bstd::fs::write_vectored", total)
@@ -3678,7 +3708,12 @@ impl File<ReadWrite> {
     ) -> Result<u64, FsError> {
         cx.stopped_by(self.io.now())
             .map_err(|stopped| FsError::new(FsOp::WriteAt, &self.name, FsKind::Stopped(stopped)))?;
-        let total: u64 = chunks.iter().map(|c| c.len() as u64).sum();
+        let total = chunks
+            .iter()
+            .try_fold(0usize, |sum, chunk| sum.checked_add(chunk.len()))
+            .ok_or_else(|| driver_error(FsOp::WriteAt, &self.name, &"gather write length overflow"))?;
+        positional_span(FsOp::WriteAt, &self.name, at, total)?;
+        let total = total as u64;
         let mut written = 0u64;
         within(&self.io, self.quota.as_deref(), FsOp::WriteAt, &self.name, total, || {
             // clone: the effect's name, a refcount.
@@ -3725,7 +3760,7 @@ impl File<ReadWrite> {
     /// The file cut or grown to `len`, not flushed: it never waits for the device.
     pub fn set_len_unsynced(&self, cx: &Cx, len: u64, unsynced: Unsynced) -> Result<(), FsError> {
         within(&self.io, self.quota.as_deref(), FsOp::SetLen, &self.name, len, || {
-            truncate(&self.io, cx, FsOp::SetLen, &self.name, len)
+            truncate(&self.io, cx, FsOp::SetLen, &self.name, len, Missing::Refuse)
         })?;
         started(&self.io, &self.name, unsynced);
         Ok(())

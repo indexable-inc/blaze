@@ -107,7 +107,7 @@ impl<'dir> Txn<'dir> {
         self.steps.is_empty()
     }
 
-    /// Commits all staged operations durably: flushes every staged temp (`Effect::Sync`) before
+    /// Commits all staged operations durably: flushes every staged temp (`Effect::SyncExisting`) before
     /// renaming any target, executes all renames and removals, then syncs each unique affected
     /// parent directory ONCE (`Effect::SyncDir`).
     #[blaze::consumes]

@@ -18,6 +18,16 @@ use super::{
     *,
 };
 
+/// Validate the entire transfer before opening a file or queuing its first SQE.
+/// Only append may use the current-position sentinel.
+pub(super) fn positional(at: u64, len: usize) -> io::Result<()> {
+    if crate::valid_positional_span(at, len) {
+        Ok(())
+    } else {
+        Err(io::Error::new(io::ErrorKind::InvalidInput, "positional I/O exceeds i64::MAX"))
+    }
+}
+
 /// Why a request failed, as its completion says it: called only for one that did.
 pub(super) fn error(res: i32) -> String {
     // alloc: an error path.
@@ -433,7 +443,7 @@ impl Uring {
                 opcode: OP_READ,
                 fd: self.offload.wake.fd.as_raw_fd(),
                 off: u64::MAX,
-                addr: self.offload.count.get() as u64,
+                addr: self.wake_count.get() as u64,
                 len: 8,
                 user_data,
                 ..Sqe::default()
@@ -1649,7 +1659,7 @@ impl Drop for Uring {
         // SAFETY: as above: no connect the kernel holds reads an address.
         unsafe { ManuallyDrop::drop(&mut self.connectings) };
         // SAFETY: as above: no read of the wake the kernel holds writes into the count.
-        unsafe { ManuallyDrop::drop(&mut self.offload.count) };
+        unsafe { ManuallyDrop::drop(&mut self.wake_count) };
     }
 }
 
