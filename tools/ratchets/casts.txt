@@ -164,9 +164,6 @@ harness/harness-video	31
 harness/harness-vt	3
 harness/vendor/hyperion-abi	1
 harness/vendor/hyperion-api-layouts	5
-harness/vendor/hyperion-ecs	29
-harness/vendor/hyperion-ecs-core	5
-harness/vendor/hyperion-ecs-sys	24
 harness/vendor/hyperion-layout	10
 harness/vendor/hyperion-manifest-types	2
 harness/vendor/hyperion-wyhash	13

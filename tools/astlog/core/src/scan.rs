@@ -311,5 +311,6 @@ fn parse_directive(comment: &str) -> Option<Directive> {
             (!name.is_empty()).then_some(name)
         })
         .collect();
-    if rules.is_empty() { Some(Directive::All) } else { Some(Directive::Rules(rules)) }
+    // A malformed named directive must never silently suppress every rule.
+    if rules.is_empty() { None } else { Some(Directive::Rules(rules)) }
 }

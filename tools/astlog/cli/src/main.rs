@@ -2,10 +2,13 @@
 //! derived relations, emit lint findings, or apply rewrites.
 #![expect(clippy::print_stdout, clippy::print_stderr, reason = "astlog CLI output")]
 
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::{fs, io};
 
-use astlog_core::{Analysis, Finding, Severity, SuppressedFinding, Value, one_line};
+use astlog_core::{Analysis, Finding, Severity, SourceFile, SuppressedFinding, Value, one_line};
 use blaze_data::value;
 use blaze_json::{BytesAs, KeyOrder, Style, WriteError, WriteOptions};
 use blaze_own::Alloc;
@@ -305,11 +308,7 @@ fn run(command: &Command, alloc: Alloc<'static>) -> Result<(), Error> {
         Command::Fix { rules, paths, write } => {
             let analysis = load(rules, paths)?;
             if *write {
-                for fixed in analysis.rewritten() {
-                    if let Err(source) = std::fs::write(&fixed.path, fixed.content) {
-                        return Err(Error::WriteFixed { path: fixed.path, source });
-                    }
-                }
+                write_rewrites(&analysis)?;
                 eprintln!("astlog: applied {} edit(s)", analysis.edits.len());
             } else {
                 print!("{}", analysis.diff());
@@ -317,6 +316,140 @@ fn run(command: &Command, alloc: Alloc<'static>) -> Result<(), Error> {
             Ok(())
         }
     }
+}
+
+/// Different spellings of a path may name the same file. Resolve the entire batch
+/// before publishing anything so conflicting rewrites cannot partially apply.
+fn write_rewrites(analysis: &Analysis) -> Result<(), Error> {
+    let files = &analysis.corpus.files;
+    let rewrites = analysis.rewritten();
+    let mut seen = std::collections::BTreeMap::new();
+    let mut pending = Vec::new();
+    for fixed in &rewrites {
+        let fail = |source| Error::WriteFixed { path: fixed.path.clone(), source };
+        let index = files
+            .binary_search_by(|file| file.path.cmp(&fixed.path))
+            .map_err(|_| fail(io::Error::other("rewrite has no original in the corpus")))?;
+        let original = &files[index];
+        let meta = fs::symlink_metadata(&fixed.path).map_err(fail)?;
+        check_snapshot(&original.metadata, &meta).map_err(fail)?;
+        #[cfg(unix)]
+        let key = (meta.dev(), meta.ino());
+        #[cfg(not(unix))]
+        let key = fs::canonicalize(&fixed.path).map_err(fail)?;
+        let change = (original.text.as_str(), fixed.content.as_str());
+        if let Some(previous) = seen.insert(key, change) {
+            if previous != change {
+                return Err(fail(io::Error::other("conflicting rewrites for the same file")));
+            }
+        } else if change.0 != change.1 {
+            pending.push((original, change.1));
+        }
+    }
+    for (original, content) in pending {
+        write_fixed(original, content)
+            .map_err(|source| Error::WriteFixed { path: original.path.clone(), source })?;
+    }
+    Ok(())
+}
+
+fn check_snapshot(expected: &fs::Metadata, actual: &fs::Metadata) -> io::Result<()> {
+    if !actual.is_file() || actual.permissions().readonly() {
+        return Err(io::Error::other("expected a writable regular file"));
+    }
+    #[cfg(unix)]
+    {
+        if actual.nlink() != 1 || actual.mode() & 0o7000 != 0 {
+            return Err(io::Error::other("refusing a hard-linked, set-ID or sticky file"));
+        }
+        if expected.dev() != actual.dev()
+            || expected.ino() != actual.ino()
+            || expected.uid() != actual.uid()
+            || expected.gid() != actual.gid()
+            || expected.mode() != actual.mode()
+            || expected.ctime() != actual.ctime()
+            || expected.ctime_nsec() != actual.ctime_nsec()
+        {
+            return Err(io::Error::other("file identity or metadata changed"));
+        }
+    }
+    #[cfg(windows)]
+    if expected.created()? != actual.created()? {
+        return Err(io::Error::other("file creation time changed"));
+    }
+    if expected.len() != actual.len() || expected.modified()? != actual.modified()? {
+        return Err(io::Error::other("file changed after analysis"));
+    }
+    Ok(())
+}
+
+fn create_temp(path: &Path) -> io::Result<(PathBuf, fs::File)> {
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    for nonce in 0..128 {
+        let temp = path.with_file_name(format!(".astlog-{}-{nonce}.tmp", std::process::id()));
+        match options.open(&temp) {
+            Ok(file) => return Ok((temp, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "all rewrite temporary names taken"))
+}
+
+/// Waiters on a replaced inode must check the name again after acquiring the lock.
+fn write_fixed(original: &SourceFile, content: &str) -> io::Result<()> {
+    use std::io::{Error, Read, Write};
+
+    let path = &original.path;
+    let meta = &original.metadata;
+    let mut locked = original.open_for_rewrite()?;
+    locked.lock()?;
+    check_snapshot(meta, &locked.metadata()?)?;
+    check_snapshot(meta, &fs::symlink_metadata(path)?)?;
+    let (temp, mut file) = create_temp(path)?;
+    let mut publish = || {
+        #[cfg(unix)]
+        {
+            let created = file.metadata()?;
+            if created.uid() != meta.uid() || created.gid() != meta.gid() {
+                return Err(Error::other("rewrite would change file ownership"));
+            }
+        }
+        file.write_all(content.as_bytes())?;
+        file.set_permissions(meta.permissions())?;
+        file.sync_all()?;
+        let replacement = file.metadata()?;
+        if replacement.permissions() != meta.permissions() {
+            return Err(Error::other("rewrite would change file permissions"));
+        }
+        let mut buffer = [0_u8; 8192];
+        for chunk in original.text.as_bytes().chunks(buffer.len()) {
+            let bytes = &mut buffer[..chunk.len()];
+            locked.read_exact(bytes)?;
+            if &*bytes != chunk {
+                return Err(Error::other("source changed after analysis"));
+            }
+        }
+        if locked.read(&mut buffer[..1])? != 0 {
+            return Err(Error::other("source changed after analysis"));
+        }
+        check_snapshot(&replacement, &fs::symlink_metadata(&temp)?)?;
+        check_snapshot(meta, &locked.metadata()?)?;
+        check_snapshot(meta, &fs::symlink_metadata(path)?)?;
+        fs::rename(&temp, path)
+    };
+    if let Err(source) = publish() {
+        if let Err(cleanup) = fs::remove_file(&temp) {
+            return Err(Error::other(format!(
+                "{source}, also failed to remove {}: {cleanup}", temp.display()
+            )));
+        }
+        return Err(source);
+    }
+    Ok(())
 }
 
 fn load(rules: &Path, paths: &[PathBuf]) -> Result<Analysis, Error> {

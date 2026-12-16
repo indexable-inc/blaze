@@ -381,6 +381,41 @@ fn lock_repo_env<'a>(
     Ok(plan.next_lock)
 }
 
+fn check_running_pin(pin: LockedPkg<'_>) -> Result<(), CliError> {
+    if pin.exact_version != BLAZE_VERSION.trim() {
+        return Err(CliError::Usage("global Blaze pin does not match the running toolchain"));
+    }
+    Ok(())
+}
+
+fn check_global_artifacts(
+    cx: &Cx, dir: &Dir<ReadWrite>, pins: &VerifiedEnvLock<'_>, platform: HostPlatform,
+    checked_repo: Option<&VerifiedEnvLock<'_>>, packages: &[PkgSpec<'_>],
+) -> Result<(), CliError> {
+    let global = pins.lock();
+    let toolchain = global.blaze_pin;
+    if !checked_repo.is_some_and(|lock| lock.lock().blaze_pin == toolchain) {
+        check_artifact(cx, dir, toolchain, toolchain, "")?;
+    }
+    for &pin in global.packages.as_slice() {
+        if pin.target != platform {
+            return Err(CliError::Usage("cannot put a foreign package on PATH"));
+        }
+        // check_bound_lock pairs each canonical spec with the row at the same index.
+        // A different store path still needs verification at that spec's binary leaf.
+        let key = (pin.name, pin.target, pin.exact_version);
+        let at = packages.partition_point(|p| (p.name, p.target, p.version_req) < key);
+        let spec = packages.get(at).filter(|p| (p.name, p.target, p.version_req) == key);
+        let checked = spec.is_some() && checked_repo.is_some_and(|lock| {
+            lock.lock().packages.as_slice().get(at) == Some(&pin)
+        });
+        if !checked {
+            check_artifact(cx, dir, pin, pin, spec.map_or("", |p| p.bin))?;
+        }
+    }
+    Ok(())
+}
+
 /// Top-level `blaze update [--check] [--offline]`.
 fn run_update(
     cx: &Cx,
@@ -426,11 +461,26 @@ fn run_update(
     }
     if check_only {
         if let Some(src) = source {
-            let manifest = eval_env_source(src, Target::from_platform(host_platform()?),
+            let platform = host_platform()?;
+            let manifest = eval_env_source(src, Target::from_platform(platform),
                 PureEvalBudget::SHIPPED, arena).map_err(core_err)?;
             let lock = repo_lock.as_ref().ok_or(CliError::Usage("missing blaze.lock"))?;
             check_repo_lock(lock)?;
             validate_repo_env(detect_repo_kind(cx, &root)?, Some(&manifest), Some(lock)).map_err(core_err)?;
+            // A current lock seal alone cannot establish that the offline store is usable.
+            if parsed.flag("offline") {
+                let dir = home_dir.as_ref().ok_or(CliError::Usage("missing private Blaze home"))?;
+                let pins = global_lock.as_ref().ok_or(CliError::Usage("missing private env.lock"))?;
+                let toolchain = PkgSpec::attested("blaze", lock.lock().blaze_pin.exact_version, platform);
+                check_bound_lock(cx, dir, pins, lock, toolchain,
+                    manifest.packages.as_slice(), manifest.vars.as_slice())?;
+                check_global_artifacts(cx, dir, pins, platform, Some(lock), manifest.packages.as_slice())?;
+            }
+        } else if parsed.flag("offline") {
+            let dir = home_dir.as_ref().ok_or(CliError::Usage("missing private Blaze home"))?;
+            let pins = global_lock.as_ref().ok_or(CliError::Usage("no local env.lock to verify"))?;
+            check_running_pin(pins.lock().blaze_pin)?;
+            check_global_artifacts(cx, dir, pins, host_platform()?, None, &[])?;
         }
         let mut line = EnvText::new(arena);
         if render_freshness_banner(&status, err.is_terminal(), &mut line) {
@@ -456,7 +506,6 @@ fn run_update(
         }
         out.line(cx, msg.as_str())?;
     } else if let Some(hdir) = home_dir {
-        let blaze_ver = BLAZE_VERSION.trim();
         if status != blaze_env::FreshnessStatus::Current {
             return Err(CliError::Usage("a newer release is required but no verified local update is available"));
         }
@@ -464,9 +513,7 @@ fn run_update(
         // This command verifies the existing pin, including its legacy store
         // location. Only publishing a new lock requires the full digest path.
         let pin = pins.lock().blaze_pin;
-        if pin.exact_version != blaze_ver {
-            return Err(CliError::Usage("global Blaze pin does not match the running toolchain"));
-        }
+        check_running_pin(pin)?;
         check_artifact(cx, &hdir, pin, pin, "")?;
         out.line(cx, "verified locally pinned Blaze binary; no newer local pin available")?;
     } else {
@@ -666,30 +713,14 @@ fn run_env(
                 check_shell_lock(pins, LayerKind::Home)?;
                 let dir = home_dir.as_ref().ok_or(CliError::Usage("missing private Blaze home"))?;
                 let platform = host_platform()?;
-                let global = pins.lock();
                 check_global_toolchain(pins, platform)?;
+                let packages = manifest_opt.as_ref().map(|m| m.packages.as_slice()).unwrap_or(&[]);
                 if let (Some(lock), Some(manifest)) = (active_repo_lock, manifest_opt.as_ref()) {
                     check_repo_lock(lock)?;
                     let toolchain = PkgSpec::attested("blaze", lock.lock().blaze_pin.exact_version, platform);
-                    check_bound_lock(cx, dir, pins, lock, toolchain,
-                        manifest.packages.as_slice(), manifest.vars.as_slice())?;
+                    check_bound_lock(cx, dir, pins, lock, toolchain, packages, manifest.vars.as_slice())?;
                 }
-                for &pin in core::iter::once(&global.blaze_pin).chain(global.packages.as_slice()) {
-                    if pin.target != platform {
-                        return Err(CliError::Usage("cannot put a foreign package on PATH"));
-                    }
-                    // An identical repo row was checked at its manifest's
-                    // explicit binary leaf. A lock row alone has no bin field.
-                    let checked = active_repo_lock.is_some_and(|lock| {
-                        let repo = lock.lock();
-                        let rows = repo.packages.as_slice();
-                        let at = rows.partition_point(|p| (p.name, p.target) < (pin.name, pin.target));
-                        pin == repo.blaze_pin || rows.get(at) == Some(&pin)
-                    });
-                    if !checked {
-                        check_artifact(cx, dir, pin, pin, "")?;
-                    }
-                }
+                check_global_artifacts(cx, dir, pins, platform, active_repo_lock, packages)?;
             } else if active_repo_lock.is_some() {
                 return Err(CliError::Usage("missing private env.lock to verify repository artifacts"));
             }

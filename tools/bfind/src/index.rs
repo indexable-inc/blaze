@@ -209,7 +209,7 @@ pub fn inspect_merkle_prefix(bytes: &[u8]) -> Result<MerklePrefixInfo<'_>, Index
     let chunk_table_len = footer_chunk_count
         .checked_mul(CHECKSUM_LEN)
         .ok_or(IndexError::ChecksumMismatch)?;
-    if footer_chunk_count == 0 || bytes.len() < HEADER_LEN + chunk_table_len + FOOTER_LEN {
+    if footer_chunk_count == 0 || chunk_table_len > footer_start - HEADER_LEN {
         return Err(IndexError::ChecksumMismatch);
     }
 
@@ -695,7 +695,10 @@ impl<'buf> IndexView<'buf> {
         fully_verified: bool,
     ) -> Result<Self, IndexError> {
         let payload_end = info.payload_end;
-        let raw_payload = &bytes[..payload_end];
+        let raw_payload = bytes.get(..payload_end).ok_or(IndexError::Truncated)?;
+        if raw_payload.len() < HEADER_LEN {
+            return Err(IndexError::Truncated);
+        }
 
         // Verify any metadata chunks not already verified in parallel by the caller BEFORE reading
         // bucket/dir/file/trigram sections (chunk 0 is already verified by `inspect_merkle_prefix`).
@@ -939,7 +942,7 @@ impl<'buf> IndexView<'buf> {
     #[inline]
     pub fn bucket(&self, bucket_id: u32) -> &'buf str {
         let base = (bucket_id as usize).saturating_mul(BUCKET_ENTRY_LEN);
-        let Some(rec) = self.bucket_entries.get(base..base + BUCKET_ENTRY_LEN) else {
+        let Some(rec) = self.bucket_entries.get(base..base.saturating_add(BUCKET_ENTRY_LEN)) else {
             return "";
         };
         let off = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]) as usize;
@@ -951,7 +954,7 @@ impl<'buf> IndexView<'buf> {
     #[inline]
     pub fn dir(&self, idx: usize) -> Option<DirRecord<'buf>> {
         let base = idx.checked_mul(DIR_ENTRY_LEN)?;
-        let rec = self.dir_entries.get(base..base + DIR_ENTRY_LEN)?;
+        let rec = self.dir_entries.get(base..base.checked_add(DIR_ENTRY_LEN)?)?;
         let path_off = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]) as usize;
         let path_len = u16::from_le_bytes([rec[4], rec[5]]) as usize;
         let depth = u16::from_le_bytes([rec[6], rec[7]]);
@@ -974,7 +977,7 @@ impl<'buf> IndexView<'buf> {
     #[inline]
     pub fn file_rel_path_and_depth(&self, file_id: u32) -> Option<(&'buf str, u16)> {
         let base = (file_id as usize).checked_mul(FILE_ENTRY_LEN)?;
-        let rec = self.file_entries.get(base..base + 8)?;
+        let rec = self.file_entries.get(base..base.checked_add(8)?)?;
         let path_off = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]) as usize;
         let path_len = u16::from_le_bytes([rec[4], rec[5]]) as usize;
         let depth = u16::from_le_bytes([rec[6], rec[7]]);
@@ -986,7 +989,7 @@ impl<'buf> IndexView<'buf> {
     #[inline]
     pub fn file_depth_and_class(&self, file_id: u32) -> (u16, FileClass) {
         let base = (file_id as usize).saturating_mul(FILE_ENTRY_LEN);
-        match self.file_entries.get(base..base + 13) {
+        match self.file_entries.get(base..base.saturating_add(13)) {
             Some(rec) => (
                 u16::from_le_bytes([rec[6], rec[7]]),
                 FileClass::from_u8(rec[12]).unwrap_or(FileClass::OtherText),
@@ -999,7 +1002,7 @@ impl<'buf> IndexView<'buf> {
     #[inline]
     pub fn file(&self, file_id: u32) -> Option<FileRecord<'buf>> {
         let base = (file_id as usize).checked_mul(FILE_ENTRY_LEN)?;
-        let rec = self.file_entries.get(base..base + FILE_ENTRY_LEN)?;
+        let rec = self.file_entries.get(base..base.checked_add(FILE_ENTRY_LEN)?)?;
         let path_off = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]) as usize;
         let path_len = u16::from_le_bytes([rec[4], rec[5]]) as usize;
         let depth = u16::from_le_bytes([rec[6], rec[7]]);
@@ -1066,7 +1069,7 @@ impl<'buf> IndexView<'buf> {
     #[inline]
     pub fn trigram_entry(&self, idx: usize) -> Option<(u32, u32, &'buf [u8])> {
         let base = idx.checked_mul(TRIGRAM_ENTRY_LEN)?;
-        let rec = self.trigram_table.get(base..base + TRIGRAM_ENTRY_LEN)?;
+        let rec = self.trigram_table.get(base..base.checked_add(TRIGRAM_ENTRY_LEN)?)?;
         let trigram = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
         let df = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
         let off = u64::from_le_bytes([

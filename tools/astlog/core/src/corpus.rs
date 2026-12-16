@@ -45,6 +45,8 @@ pub struct LineCol {
 #[derive(Debug)]
 pub struct SourceFile {
     pub path: PathBuf,
+    /// Identity and permissions of the descriptor used to read `text`.
+    pub metadata: std::fs::Metadata,
     pub lang: Lang,
     pub text: String,
     pub nodes: Vec<NodeInfo>,
@@ -54,6 +56,17 @@ pub struct SourceFile {
 }
 
 impl SourceFile {
+    /// Open without truncation. The writer must lock and revalidate the
+    /// descriptor against `metadata` and `text` before publishing its changes.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the path cannot be opened as a writable regular file.
+    pub fn open_for_rewrite(&self) -> std::io::Result<std::fs::File> {
+        let (file, _) = crate::walk::open_regular(&self.path, true)?;
+        Ok(file)
+    }
+
     pub(crate) fn root(&self) -> tree_sitter::Node<'_> {
         self.tree.root_node()
     }
@@ -151,19 +164,25 @@ fn load_file(
     path: PathBuf,
     lang: Lang,
 ) -> Result<SourceFile, Error> {
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(source) => return Err(SourceError::ReadFile { path, source }.into()),
-    };
+    let (bytes, metadata) = crate::walk::read_regular(&path)
+        .map_err(|source| SourceError::ReadFile { path: path.clone(), source })?;
+    let text = String::from_utf8(bytes).map_err(|source| SourceError::ReadFile {
+        path: path.clone(),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidData, source.utf8_error()),
+    })?;
     if let Err(source) = parser.set_language(&lang.to_tree_sitter()) {
         return Err(SourceError::Language { path, source }.into());
     }
     let Some(tree) = parser.parse(&text, None) else {
         return Err(SourceError::ParseFile { path }.into());
     };
-    let table = build_node_table(&tree);
+    let Some(table) = build_node_table(&tree, &text) else {
+        return Err(SourceError::ParseFile { path }.into());
+    };
     let line_starts = build_line_starts(&text);
-    Ok(SourceFile { path, lang, text, nodes: table.nodes, line_starts, by_id: table.by_id, tree })
+    Ok(SourceFile {
+        path, metadata, lang, text, nodes: table.nodes, line_starts, by_id: table.by_id, tree,
+    })
 }
 
 /// Preorder node table with parent indices, plus tree-sitter node id lookup.
@@ -172,19 +191,23 @@ struct NodeTable {
     by_id: HashMap<usize, usize, Global>,
 }
 
-fn build_node_table(tree: &tree_sitter::Tree) -> NodeTable {
+fn build_node_table(tree: &tree_sitter::Tree, text: &str) -> Option<NodeTable> {
     let mut nodes = Vec::new();
     let mut by_id = HashMap::new_in(Global);
     let mut parents: Vec<usize> = Vec::new();
     let mut cursor = tree.walk();
     loop {
         let node = cursor.node();
+        // Validate once before scan, eval and rewrite use the span as a UTF-8 slice.
+        let start = node.start_byte();
+        let end = node.end_byte();
+        text.get(start..end)?;
         let index = nodes.len();
         by_id.insert(node.id(), index);
         nodes.push(NodeInfo {
             kind: node.kind(),
-            start: node.start_byte(),
-            end: node.end_byte(),
+            start,
+            end,
             parent: parents.last().copied(),
             named: node.is_named(),
         });
@@ -197,7 +220,7 @@ fn build_node_table(tree: &tree_sitter::Tree) -> NodeTable {
                 break;
             }
             if !cursor.goto_parent() {
-                return NodeTable { nodes, by_id };
+                return Some(NodeTable { nodes, by_id });
             }
             parents.pop();
         }

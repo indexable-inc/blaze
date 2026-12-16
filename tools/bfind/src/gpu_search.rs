@@ -60,7 +60,8 @@ fn decode_png_visual_descriptor(bytes: &[u8], alloc: SharedAlloc<'_>) -> Option<
         let ctype = &bytes[pos + 4..pos + 8];
         let data_start = pos + 8;
         let data_end = data_start.checked_add(len)?;
-        if data_end + 4 > bytes.len() {
+        let chunk_end = data_end.checked_add(4)?;
+        if chunk_end > bytes.len() {
             break;
         }
         let data = &bytes[data_start..data_end];
@@ -80,7 +81,7 @@ fn decode_png_visual_descriptor(bytes: &[u8], alloc: SharedAlloc<'_>) -> Option<
         } else if ctype == b"IEND" {
             break;
         }
-        pos = data_end + 4;
+        pos = chunk_end;
     }
 
     if width == 0 || height == 0 || bit_depth != 8 || interlace != 0 || idat.is_empty() {

@@ -222,10 +222,6 @@ harness/harness-vt	0	0	0	3	0
 harness/vendor/cef-dll-sys	0	0	295	11	0
 harness/vendor/hyperion-abi	0	0	2	3	0
 harness/vendor/hyperion-api-layouts	0	0	3	0	0
-harness/vendor/hyperion-ecs	1	0	8	27	4
-harness/vendor/hyperion-ecs-core	0	0	0	2	0
-harness/vendor/hyperion-ecs-sys	0	0	1	0	0
-harness/vendor/hyperion-flecs-c	0	0	0	3	0
 harness/vendor/hyperion-layout	0	0	7	0	0
 harness/vendor/hyperion-manifest-types	0	0	0	5	0
 harness/vendor/hyperion-panic	0	0	0	3	5

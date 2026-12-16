@@ -158,18 +158,13 @@ fn push(ops: &mut Vec<Op>, tag: Tag, old: Range<usize>, new: Range<usize>) {
     if old.is_empty() && new.is_empty() {
         return;
     }
-    if tag == Tag::Delete
-        && let Some(last) = ops.last()
-        && last.tag == Tag::Insert
-    {
+    if tag == Tag::Delete && ops.last().is_some_and(|last| last.tag == Tag::Insert) {
         let Some(insert) = ops.pop() else { return };
         push(ops, Tag::Delete, old.clone(), insert.new.start..insert.new.start);
         push(ops, Tag::Insert, old.end..old.end, insert.new);
         return;
     }
-    if let Some(last) = ops.last_mut()
-        && last.tag == tag
-    {
+    if let Some(last) = ops.last_mut().filter(|op| op.tag == tag) {
         last.old.end = old.end;
         last.new.end = new.end;
         return;
@@ -231,16 +226,12 @@ fn hunks(ops: &[Op], context: usize) -> Vec<Vec<Op>> {
     // alloc: a copy of the script to trim, for one rendered diff.
     let mut ops = ops.to_vec();
     // Context before the first change and after the last: at most `context`.
-    if let Some(first) = ops.first_mut()
-        && first.tag == Tag::Equal
-    {
+    if let Some(first) = ops.first_mut().filter(|op| op.tag == Tag::Equal) {
         let cut = first.old.len().saturating_sub(context);
         first.old.start += cut;
         first.new.start += cut;
     }
-    if let Some(last) = ops.last_mut()
-        && last.tag == Tag::Equal
-    {
+    if let Some(last) = ops.last_mut().filter(|op| op.tag == Tag::Equal) {
         let cut = last.old.len().saturating_sub(context);
         last.old.end -= cut;
         last.new.end -= cut;

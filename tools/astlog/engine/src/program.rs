@@ -714,14 +714,14 @@ pub(crate) fn check_modes<A, S: core::error::Error + 'static>(
             BodyAtom::App(app) => {
                 if let Some((_, needs)) = builtin(&app.name) {
                     for &need in needs {
-                        if let Term::Var(var) = &app.args[need]
-                            && !bound.contains(var.as_str())
-                        {
-                            return Err(Error::UnboundBuiltinArg {
-                                line: app.line,
-                                name: app.name.clone(),
-                                arg: var.clone(),
-                            });
+                        if let Term::Var(var) = &app.args[need] {
+                            if !bound.contains(var.as_str()) {
+                                return Err(Error::UnboundBuiltinArg {
+                                    line: app.line,
+                                    name: app.name.clone(),
+                                    arg: var.clone(),
+                                });
+                            }
                         }
                     }
                 }
@@ -1027,16 +1027,16 @@ fn parse_body_atom<L: Language>(form: &Sexpr) -> Result<BodyAtom<L::Atom>, LErro
         )?;
         return Ok(BodyAtom::Count(CountAtom { result, inner: app, line: form.line() }));
     }
-    if builtin(name).is_none()
-        && let Some(parsed) = L::parse_atom(name, args, form.line())?
-    {
-        return Ok(BodyAtom::Source(SourceAtom {
-            name: name.to_owned(),
-            value: parsed.value,
-            args: parsed.args,
-            needs: parsed.needs,
-            line: form.line(),
-        }));
+    if builtin(name).is_none() {
+        if let Some(parsed) = L::parse_atom(name, args, form.line())? {
+            return Ok(BodyAtom::Source(SourceAtom {
+                name: name.to_owned(),
+                value: parsed.value,
+                args: parsed.args,
+                needs: parsed.needs,
+                line: form.line(),
+            }));
+        }
     }
     let args = terms(args)?;
     let regex = match args.get(1) {
@@ -1167,9 +1167,7 @@ fn parse_dollar<S: core::error::Error + 'static>(
                 return Err(Error::Dsl { line, message: "unclosed `${` in template".to_owned() });
             };
             (&braced[..end], &braced[end + 1..])
-        } else if let Some(run) = rest.strip_prefix("$$")
-            && ident(run) > 0
-        {
+        } else if let Some(run) = rest.strip_prefix("$$").filter(|run| ident(run) > 0) {
             (&run[..ident(run)], &run[ident(run)..])
         } else if let Some(after) = rest.strip_prefix('$') {
             lit.push('$');
