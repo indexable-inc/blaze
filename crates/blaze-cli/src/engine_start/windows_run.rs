@@ -301,14 +301,30 @@ pub(crate) fn compiler_drive_path(exe: &str) -> bool {
     rest.split(['/', '\\']).all(|part| !matches!(part, "" | "." | "..") && !part.contains([':', '\0']))
 }
 
-/// Keep all records in this command. The only consumer is a fresh launcher
-/// beside this compiler, served serially until the process exits. No start
+/// Only an unrestricted local run can choose its own launcher. Confined
+/// tests resolve the compiler's sibling directly in test_drive.
+fn jit_launcher<'f>(
+    requested: Option<&str>,
+    frame: &'f bstd::mem::Frame,
+    sibling: impl FnOnce() -> Result<bstd::mem::String<&'f bstd::mem::Frame>, CliError>,
+) -> Result<bstd::mem::String<&'f bstd::mem::Frame>, CliError> {
+    let Some(path) = requested else { return sibling() };
+    if !compiler_drive_path(path) {
+        return Err(CliError::Usage("Windows ARM64 --jit requires a fully qualified local BLAZE_LAUNCHER path"));
+    }
+    Ok(bstd::mem::format_in!(frame, "{path}"))
+}
+
+/// Keep all records in this command. The only consumer is a fresh launcher,
+/// served serially until the process exits. No start
 /// list, hot updates, tier-up or reuse across guest lifetimes.
+#[expect(clippy::too_many_arguments, reason = "the explicit launcher and guest argv[0] may differ")]
 pub(super) fn run_jit(
     local: Local<'_>,
     cx: &Cx,
     launch: &program::Launch<'_>,
     bin: &str,
+    requested: Option<&str>,
     front: impl Front,
     builder: Builder,
     heap: &'static blaze_own::Heap,
@@ -324,11 +340,13 @@ pub(super) fn run_jit(
         .map_err(|why| own(OwnError::Parent(why)))?;
     let mode = guest_form(head, builder.settings.panic)?;
     let frame = cx.frame();
-    let exe = launch.host.exe().map_err(CliError::Missing)?;
-    if !compiler_drive_path(&exe) {
-        return Err(CliError::Usage("Windows ARM64 --jit requires a fully qualified local compiler path"));
-    }
-    let path = own_process::launcher_beside(&exe, frame).map_err(own)?;
+    let path = jit_launcher(requested, frame, || {
+        let exe = launch.host.exe().map_err(CliError::Missing)?;
+        if !compiler_drive_path(&exe) {
+            return Err(CliError::Usage("Windows ARM64 --jit requires a fully qualified local compiler path"));
+        }
+        own_process::launcher_beside(&exe, frame).map_err(own)
+    })?;
     let entry = bstd::mem::format_in!(frame, "v1:{mode}:{}", blaze_hex::Hex(&head.line.symbol.0));
     let mut env = blaze_own::Vec::new_in(frame);
     env.extend(guest_environment(local.0));
@@ -399,6 +417,19 @@ mod tests {
         let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other).expect("frame");
         let launcher = expect_ok(own_process::launcher_beside(r"\\?\d:\bin\blaze.exe", &frame));
         assert_eq!(launcher.as_str().strip_prefix(r"\\?\d:\bin\"), Some(own_process::LAUNCHER));
+    }
+
+    #[test]
+    fn jit_uses_the_sibling_only_when_no_launcher_was_requested() {
+        let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other).expect("frame");
+        let sibling = r"C:\bin\blaze-launcher.exe";
+        let requested = r"D:\Other Build\blaze-launcher.exe";
+        let fallback = || Ok(bstd::mem::format_in!(&frame, "{sibling}"));
+        assert_eq!(expect_ok(jit_launcher(None, &frame, fallback)).as_str(), sibling);
+        assert_eq!(expect_ok(jit_launcher(Some(requested), &frame, || unreachable!())).as_str(), requested);
+        for invalid in [r".\launcher.exe", r"\\host\share\launcher.exe", r"D:\..\launcher.exe"] {
+            assert_err(jit_launcher(Some(invalid), &frame, || unreachable!()));
+        }
     }
 
     #[test]

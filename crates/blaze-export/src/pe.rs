@@ -5104,7 +5104,7 @@ mod tests {
             emitted.unwind_frame = Some(Frame::PLAIN);
             let sealed = ok(seal(emitted), "seal frame");
             let bytes = encoded(&sealed, alloc);
-            let record = ok(read(&bytes), "read frame");
+            let record = ok(read(bytes.as_slice()), "read frame");
             let mut out = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
             for (body, table) in [(0x1000, 0x2000), (0x7000_0000, 0x3000)] {
                 assert_eq!(arm64_jit_unwind(symbol, record, &code, body, table, &mut out), Ok(1));
@@ -5148,7 +5148,7 @@ mod tests {
             }
             let sealed = ok(seal(emitted), "seal record with landing pad");
             let bytes = encoded(&sealed, alloc);
-            let record = ok(read(&bytes), "read landing pad");
+            let record = ok(read(bytes.as_slice()), "read landing pad");
             let member = Member { record, symbol, tier: Some(crate::input::Tier::Fast) };
             assert_eq!(Arm64Unwind::frame(&member, false), Err(PeEmitError::UnsupportedArm64LandingPad { symbol }));
             with alloc = alloc {
@@ -5178,7 +5178,7 @@ mod tests {
             let body = encoded(&routine, alloc);
             let functions = [
                 RecordFunction { symbol, record, tier: Tier::Fast },
-                RecordFunction { symbol: personality, record: ok(read(&body), "read personality"), tier: Tier::Fast },
+                RecordFunction { symbol: personality, record: ok(read(body.as_slice()), "read personality"), tier: Tier::Fast },
             ];
             let program = RecordsProgramIn {
                 name: "win_unwind", functions: &functions, data: &[], entry: Entry::RustMain { main: symbol },
@@ -5234,7 +5234,7 @@ mod tests {
             emitted.code.extend_from_slice(&code);
             let sealed = ok(seal(emitted), "seal variadic frame without a portable frame word");
             let bytes = encoded(&sealed, alloc);
-            let record = ok(read(&bytes), "read variadic frame");
+            let record = ok(read(bytes.as_slice()), "read variadic frame");
             let member = Member { record, symbol: Symbol::of_name("va_start"), tier: Some(crate::input::Tier::Fast) };
             assert_eq!(Arm64Unwind::frame(&member, false), Ok(Some(Arm64Saves::Variadic)));
             // A startup thunk must always carry the expected plain frame.
@@ -5246,7 +5246,7 @@ mod tests {
             emitted.unwind_frame = Some(blaze_code::unwind::Frame::PLAIN);
             let sealed = ok(seal(emitted), "seal conflicting frame word");
             let bytes = encoded(&sealed, alloc);
-            let record = ok(read(&bytes), "read conflicting frame word");
+            let record = ok(read(bytes.as_slice()), "read conflicting frame word");
             let malformed = Member { record, ..member };
             assert_eq!(Arm64Unwind::frame(&malformed, false), Err(PeEmitError::InvalidArm64Frame { symbol: member.symbol }));
         }
@@ -5503,7 +5503,7 @@ mod tests {
             with alloc = alloc { main.code.extend_from_slice(&word.to_le_bytes()); }
         }
         let bytes = encoded(&ok(seal(main), "seal argv main"), alloc);
-        let functions = [crate::RecordFunction { record: ok(read(&bytes), "read argv main"), ..prog.functions[0] }];
+        let functions = [crate::RecordFunction { record: ok(read(bytes.as_slice()), "read argv main"), ..prog.functions[0] }];
         let input = crate::RecordsProgramIn { functions: &functions, ..*prog };
         let mut image = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
         with alloc = alloc {
