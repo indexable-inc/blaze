@@ -269,7 +269,7 @@ struct WalkDir<'a> {
     index_end: usize,
     /// When `Some(group_id)`, this directory is being probed only to discover if an untracked
     /// collapsed directory contains at least one non-ignored file.
-    collapse_group: Option<u32>,
+    collapse_group: Option<usize>,
 }
 
 /// One packed object read currently in flight (may require resolving a delta chain).
@@ -556,7 +556,11 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         continue;
                     };
                     let view = idx.view();
-                    self.counts.conflicted = view.conflicts.len() as u32;
+                    self.counts.conflicted = u32::try_from(view.conflicts.len()).map_err(|_| GitError {
+                        file: GitFile::Index,
+                        at: 8,
+                        kind: ErrorKind::BudgetExceeded,
+                    })?;
                     let n = view.entries.len();
                     self.verified_entries = Scratch::with_capacity(n);
                     // Raw index names may not be safe to hand to the host driver.
@@ -1239,7 +1243,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
 
         for slot in 0..buffered.len() {
             let (wd, listing) = &buffered[slot];
-            if wd.collapse_group.is_some_and(|id| self.collapse_found[id as usize]) {
+            if wd.collapse_group.is_some_and(|id| self.collapse_found[id]) {
                 continue;
             }
 
@@ -1393,7 +1397,7 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         let group = match wd.collapse_group {
                             Some(g) => g,
                             None => {
-                                let g = self.collapse_found.len() as u32;
+                                let g = self.collapse_found.len();
                                 self.collapse_found.push(false);
                                 if self.opts.detail == Detail::Full {
                                     let mut root = guard(
@@ -1441,11 +1445,11 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                         continue;
                     }
                     if let Some(group_id) = wd.collapse_group {
-                        if !self.collapse_found[group_id as usize] {
-                            self.collapse_found[group_id as usize] = true;
+                        if !self.collapse_found[group_id] {
+                            self.collapse_found[group_id] = true;
                             self.counts.untracked = self.counts.untracked.saturating_add(1);
                             self.record_child_scratch(ChangeKind::Untracked);
-                            if let Some(root) = self.collapse_roots.get(group_id as usize)
+                            if let Some(root) = self.collapse_roots.get(group_id)
                                 .filter(|_| self.opts.detail == Detail::Full)
                             {
                                 self.entries.push(StatusEntry {
@@ -1925,8 +1929,9 @@ impl<'a, P: Planted<GitStatusPlant>> StatusMachine<'a, P> {
                     return Err(GitError {
                         file: GitFile::PackData(pack_oid),
                         at: pending.offset,
-                        kind: ErrorKind::DepthExceeded {
-                            most: self.opts.limits.most_delta_depth as u16,
+                        kind: match u16::try_from(self.opts.limits.most_delta_depth) {
+                            Ok(most) => ErrorKind::DepthExceeded { most },
+                            Err(_) => ErrorKind::BudgetExceeded,
                         },
                     });
                 }

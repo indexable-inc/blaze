@@ -75,10 +75,12 @@ impl WeakAlgo {
 
     /// `name` (any case) as a weak algorithm, if it is one.
     fn named(name: &str) -> Option<WeakAlgo> {
-        match () {
-            _ if name.eq_ignore_ascii_case("md5") => Some(WeakAlgo::Md5),
-            _ if name.eq_ignore_ascii_case("sha1") || name.eq_ignore_ascii_case("sha-1") => Some(WeakAlgo::Sha1),
-            _ => None,
+        if name.eq_ignore_ascii_case("md5") {
+            Some(WeakAlgo::Md5)
+        } else if name.eq_ignore_ascii_case("sha1") || name.eq_ignore_ascii_case("sha-1") {
+            Some(WeakAlgo::Sha1)
+        } else {
+            None
         }
     }
 }

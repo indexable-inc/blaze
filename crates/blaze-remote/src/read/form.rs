@@ -389,12 +389,14 @@ impl Row {
 }
 
 /// A manifest's bytes: `rows` sorted by segment, each once.
+/// Panics if the row count exceeds the wire field.
 pub fn encode_manifest(namespace: Namespace, generation: u64, rows: &[Row], out: &mut Vec<u8, Alloc<'_>>) {
+    let count = u32::try_from(rows.len()).expect("manifest row count exceeds u32");
     out.clear();
     out.extend_from_slice(&MANIFEST_MAGIC);
     out.extend_from_slice(&FORMAT.to_le_bytes());
     out.extend_from_slice(&namespace.0.to_le_bytes());
-    out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&generation.to_le_bytes());
     for row in rows {
@@ -458,21 +460,25 @@ pub fn filter_word(key: &ContentId) -> u64 {
 
 /// A summary's bytes for the segment `segment` of `entries` (each its key), cut in pages of
 /// `page_entries`, whose page digests are `pages`. The filter is built in `out`'s allocator.
+/// Panics if a count or the encoded filter length exceeds its wire field.
 pub fn encode_summary(segment: ContentId, keys: &[ContentId], page_entries: u32, pages: &[ContentId], out: &mut Vec<u8, Alloc<'_>>) {
-    out.clear();
+    let records = u32::try_from(keys.len()).expect("summary record count exceeds u32");
+    let page_count = u32::try_from(pages.len()).expect("summary page count exceeds u32");
     let alloc = *out.allocator();
     let filter = (!keys.is_empty()).then(|| {
         let words = Vec::from_iter_in(keys.iter().map(filter_word), alloc);
         Fuse8::of_in(&words, alloc)
     });
-    let filter_len = filter.as_ref().map_or(0, |filter| filter.encoded_len());
+    let filter_len = u32::try_from(filter.as_ref().map_or(0, |filter| filter.encoded_len()))
+        .expect("summary filter length exceeds u32");
+    out.clear();
     out.extend_from_slice(&SUMMARY_MAGIC);
     out.extend_from_slice(&FORMAT.to_le_bytes());
     out.extend_from_slice(&segment.0);
-    out.extend_from_slice(&(keys.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(pages.len() as u32).to_le_bytes());
+    out.extend_from_slice(&records.to_le_bytes());
+    out.extend_from_slice(&page_count.to_le_bytes());
     out.extend_from_slice(&page_entries.to_le_bytes());
-    out.extend_from_slice(&(filter_len as u32).to_le_bytes());
+    out.extend_from_slice(&filter_len.to_le_bytes());
     out.extend_from_slice(&0u64.to_le_bytes());
     if let Some(filter) = &filter {
         filter.encode_into(out);

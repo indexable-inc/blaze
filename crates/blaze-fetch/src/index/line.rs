@@ -297,6 +297,13 @@ impl<'a> Line<'_, '_, 'a> {
         refused(self.no, field, bad)
     }
 
+    fn run(&self, field: Field, first: usize, end: usize) -> Result<Run, IndexRefused> {
+        let too_large = |_| self.refused(field, Bad::TooLarge { len: end as u64, most: u64::from(u32::MAX) });
+        let first = u32::try_from(first).map_err(too_large)?;
+        let end = u32::try_from(end).map_err(too_large)?;
+        Ok(Run { first, count: end - first })
+    }
+
     fn next<'j>(&self, reader: &mut Reader<'j, Alloc<'a>>) -> Result<Event<'j>, IndexRefused> {
         match reader.next() {
             Ok(Some(item)) => Ok(item.event),
@@ -432,8 +439,8 @@ impl<'a> Line<'_, '_, 'a> {
                 self.table.values.truncate(values);
             }
             None => {
-                row.deps = Run { first: deps as u32, count: (self.table.deps.len() - deps) as u32 };
-                row.features = Run { first: features as u32, count: (self.table.features.len() - features) as u32 };
+                row.deps = self.run(Field::Deps, deps, self.table.deps.len())?;
+                row.features = self.run(Field::Features, features, self.table.features.len())?;
             }
         }
         row.status = match invalid {
@@ -568,8 +575,7 @@ impl<'a> Line<'_, '_, 'a> {
                 }
             }
         }
-        let count = self.table.values.len() - first;
-        Ok((Run { first: first as u32, count: count as u32 }, valid))
+        Ok((self.run(field, first, self.table.values.len())?, valid))
     }
 
     /// `features` or `features2`, after its `{`.

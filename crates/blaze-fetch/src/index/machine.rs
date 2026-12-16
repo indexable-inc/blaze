@@ -630,7 +630,7 @@ impl<'a> Index<'a> {
 
     /// How many files the batch reads.
     pub fn files(&self) -> u32 {
-        self.files.len() as u32
+        u32::try_from(self.files.len()).expect("each file occupies a slot in a checked spelling run")
     }
 
     /// Ask `ask`'s files, in its spellings' order.

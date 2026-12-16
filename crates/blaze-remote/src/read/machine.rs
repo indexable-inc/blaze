@@ -362,8 +362,11 @@ impl<'a> Reader<'a> {
         self.batch_asks = 0;
         self.began_ns = now;
         self.phase = Phase::Begun;
-        self.report.batches += 1;
-        self.report.keys += keys.len() as u32;
+        self.report.batches = self.report.batches.saturating_add(1);
+        self.report.keys = self
+            .report
+            .keys
+            .saturating_add(u32::try_from(keys.len()).unwrap_or(u32::MAX));
         Ok(())
     }
 
@@ -437,7 +440,7 @@ impl<'a> Reader<'a> {
             self.queued = 0;
             self.advance();
             if !self.queue.is_empty() {
-                self.report.waves += 1;
+                self.report.waves = self.report.waves.saturating_add(1);
             }
         }
         while self.slots.len() < self.limits.in_flight_most as usize && self.queued < self.queue.len() {
@@ -452,14 +455,22 @@ impl<'a> Reader<'a> {
             let mut buf = Vec::with_capacity_in(len as usize, self.alloc);
             buf.resize(len as usize, 0);
             self.slots.push(Slot { ask, want, asked_ns: now, buf });
-            self.report.asks += 1;
+            self.report.asks = self.report.asks.saturating_add(1);
             match want {
-                Want::Head => self.report.head_asks += 1,
-                Want::Prefix => self.report.prefix_asks += 1,
-                Want::Manifest => self.report.manifest_asks += 1,
-                Want::Summary(_) => self.report.summary_asks += 1,
-                Want::Page { .. } => self.report.page_asks += 1,
-                Want::Payload(_) => self.report.payload_asks += 1,
+                Want::Head => self.report.head_asks = self.report.head_asks.saturating_add(1),
+                Want::Prefix => self.report.prefix_asks = self.report.prefix_asks.saturating_add(1),
+                Want::Manifest => {
+                    self.report.manifest_asks = self.report.manifest_asks.saturating_add(1);
+                }
+                Want::Summary(_) => {
+                    self.report.summary_asks = self.report.summary_asks.saturating_add(1);
+                }
+                Want::Page { .. } => {
+                    self.report.page_asks = self.report.page_asks.saturating_add(1);
+                }
+                Want::Payload(_) => {
+                    self.report.payload_asks = self.report.payload_asks.saturating_add(1);
+                }
             }
             out.push(ask);
         }
@@ -471,13 +482,13 @@ impl<'a> Reader<'a> {
     /// (Self::buffer). A reply to an ask no longer in flight, or at or after its deadline, is not used.
     pub fn replied(&mut self, id: u32, result: Result<usize, OriginError>, now: u64) {
         let Some(at) = self.slots.iter().position(|slot| slot.ask.id == id) else {
-            self.report.late += 1;
+            self.report.late = self.report.late.saturating_add(1);
             return;
         };
         let mut slot = self.slots.remove_swap(at);
         let object = slot.ask.object;
         let outcome = if now >= slot.ask.deadline_ns {
-            self.report.late += 1;
+            self.report.late = self.report.late.saturating_add(1);
             Err(Unfetched::Late { object, waited_ns: now - slot.asked_ns })
         } else {
             match result {
@@ -650,11 +661,13 @@ impl<'a> Reader<'a> {
         for answer in self.answers.iter() {
             match answer {
                 Answer::Found { len, .. } => {
-                    self.report.found += 1;
+                    self.report.found = self.report.found.saturating_add(1);
                     self.report.bytes_used += u64::from(*len);
                 }
-                Answer::Absent => self.report.absent += 1,
-                Answer::Unfetched(_) => self.report.unfetched += 1,
+                Answer::Absent => self.report.absent = self.report.absent.saturating_add(1),
+                Answer::Unfetched(_) => {
+                    self.report.unfetched = self.report.unfetched.saturating_add(1);
+                }
                 Answer::Pending => {}
             }
         }

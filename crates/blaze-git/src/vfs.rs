@@ -434,7 +434,12 @@ impl<'a> LazyVfs<'a> {
         let node = &self.nodes[idx];
         let (kind, mode, nlink, size) = match &node.body {
             NodeBody::Dir(d) => {
-                let n = if d.loaded { (d.children.len() as u32).saturating_add(2) } else { 2 };
+                let n = if d.loaded {
+                    u32::try_from(d.children.len()).map_err(|_| VfsError::NoSpc)?
+                        .checked_add(2).ok_or(VfsError::NoSpc)?
+                } else {
+                    2
+                };
                 (VfsKind::Dir, 0o040755, n, 4096)
             }
             NodeBody::File(f) => {
@@ -1527,6 +1532,8 @@ pub struct OverlayStatusManifest<'a> {
 }
 
 /// Encode a `BGOV` v1 overlay status manifest protected by a trailing CRC-32 checksum.
+///
+/// Panics if the branch length, entry count or any path length exceeds the v1 u32 field.
 pub fn encode_overlay_status(
     generation: u64,
     branch: Option<&str>,
@@ -1535,6 +1542,15 @@ pub fn encode_overlay_status(
     entries: &[StatusEntry<'_>],
     out: &mut CapVec<u8>,
 ) using alloc: Alloc<'_> {
+    let branch = branch.map(|b| {
+        let len = u32::try_from(b.len()).expect("BGOV branch length exceeds u32");
+        (b, len)
+    });
+    let count = u32::try_from(entries.len()).expect("BGOV entry count exceeds u32");
+    for e in entries {
+        u32::try_from(e.path.len()).expect("BGOV path length exceeds u32");
+    }
+
     out.clear();
     out.extend_from_slice(BGOV_MAGIC);
     out.extend_from_slice(&BGOV_VERSION.to_le_bytes());
@@ -1552,9 +1568,9 @@ pub fn encode_overlay_status(
     }
 
     match branch {
-        Some(b) => {
+        Some((b, len)) => {
             out.push(1);
-            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
             out.extend_from_slice(b.as_bytes());
         }
         None => {
@@ -1567,13 +1583,14 @@ pub fn encode_overlay_status(
     out.extend_from_slice(&counts.deleted.to_le_bytes());
     out.extend_from_slice(&counts.typechanged.to_le_bytes());
     out.extend_from_slice(&counts.untracked.to_le_bytes());
-    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
 
     for e in entries {
         out.push(encode_file_status(e.index));
         out.push(encode_file_status(e.worktree));
         out.push(u8::from(e.unmerged));
-        out.extend_from_slice(&(e.path.len() as u32).to_le_bytes());
+        let len = u32::try_from(e.path.len()).expect("BGOV path length exceeds u32");
+        out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(e.path.as_bytes());
     }
 
