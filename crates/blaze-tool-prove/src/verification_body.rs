@@ -214,24 +214,37 @@ impl<'src, 'id> Session<'_, '_, 'src, 'id, '_> {
         let mut report = ObligationReport {
             name: body.name, outcome: VerificationOutcome::Verified, failing_vc: None, key: key(&[]),
         };
+        let lookup = if blocked.is_some() { Ok(None) } else { self.lookup(&contract, &key) };
+        let conflict_fuel = u64::from(self.ir.limits().max_branches);
+        let exhausted = |used: u32, limit: u32| VerificationOutcome::Unknown(ProofHint::fuel_exhausted(
+            u64::from(used), u64::from(limit), 0, conflict_fuel, body.name,
+        ));
         if let Some(name) = blocked {
             report.outcome = VerificationOutcome::Unknown(ProofHint::missing_callee_contract(
                 name, "Prove the called lemma before using its postcondition.",
             ));
-        } else if let Some(hit) = self.lookup(&contract, &key)? {
+        } else if let Err(VerificationError::Ir(VerifyError::StepBudgetExhausted { used, limit })) = lookup {
+            report.outcome = exhausted(used, limit);
+        } else if let Some(hit) = lookup? {
             report.outcome = VerificationOutcome::Cached;
             report.key = hit;
             // A cached integer certificate carries no evidence about overflow.
             if let Some(width) = width {
-                self.check_bitvectors(&contract, width, &mut report)?;
+                // With no specs, lookup skips VC generation. Replay can be
+                // the first walk of the body under this request's step cap.
+                match self.check_bitvectors(&contract, width, &mut report) {
+                    Ok(()) => {}
+                    Err(VerificationError::Ir(VerifyError::StepBudgetExhausted { used, limit })) => {
+                        report.outcome = exhausted(used, limit);
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         } else {
             let result = match verify_contract_with_specs(self.ir, &contract, env, self.budget, a) {
                 Ok(result) => result,
                 Err(VerifyError::StepBudgetExhausted { used, limit }) => {
-                    report.outcome = VerificationOutcome::Unknown(ProofHint::fuel_exhausted(
-                        u64::from(used), u64::from(limit), 0, self.budget.conflict_fuel, body.name,
-                    ));
+                    report.outcome = exhausted(used, limit);
                     *self.visits.get_mut(index).ok_or(invalid)? = Visit::Done(report);
                     return Ok(report);
                 }
@@ -389,7 +402,9 @@ pub fn prove_verification_module<'src, 'id>(
     budget: ProveBudget,
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<CompactVec<ObligationReport<'src>>, VerificationError> {
-    let mut ir = LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |ir: VerifyIr<'id>| ir.free(alloc));
+    // Cache probes, recursion checks and BV regeneration all read the arena's caps.
+    let limits = VerifyLimits::SHIPPED.with_budget(budget);
+    let mut ir = LinearGuard::new(VerifyIr::new(limits), |ir: VerifyIr<'id>| ir.free(alloc));
     let mut env = LinearGuard::new(SpecEnv::new(), |env: SpecEnv<'id>| env.free(alloc));
     let mut symbols = guard(lower::Symbols::new(), *alloc.alloc());
     lower::declare(module, &mut ir, &mut env, &mut symbols.0, alloc)?;

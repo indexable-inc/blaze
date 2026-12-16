@@ -88,6 +88,33 @@ fn double_unfolds_at_the_callers_argument() {
 }
 
 #[test]
+fn cached_spec_dependency_walk_respects_the_requested_step_limit() {
+    let body = VerificationBody {
+        body: Stmt::Seq(&[Stmt::Nop; 128]),
+        body_digest: BodyDigest([14; 32]),
+        ..CHECK_DOUBLE
+    };
+    let module = VerificationModule { specs: &[DOUBLE], bodies: &[body] };
+    BrandedAlloc::scope(blaze_own::testing::heap().alloc(), |a| {
+        let mut db = LinearGuard::new(ProofDb::new(ProofDbLimits::SHIPPED), |db: ProofDb<'_>| {
+            db.free(a);
+        });
+        let tight = ProveBudget::new(64, 17, 0);
+        let exhausted = Outcome::Unknown(blaze_verify::ProofHint::fuel_exhausted(64, 64, 0, 17, body.name));
+        for (budget, expected) in [
+            (tight, exhausted),
+            (ProveBudget::DEFAULT, Outcome::Verified),
+            (tight, exhausted),
+            (ProveBudget::DEFAULT, Outcome::Cached),
+        ] {
+            let reports = prove_verification_module(&module, &mut db, budget, a).expect("valid module");
+            assert_eq!(reports.as_slice()[0].outcome, expected);
+            reports.drop_with(*a.alloc());
+        }
+    });
+}
+
+#[test]
 fn word_loop_havoc_preserves_the_source_width() {
     let countdown = VerificationBody {
         name: "countdown",
@@ -368,7 +395,7 @@ fn an_integer_cache_hit_does_not_prove_wrapping_arithmetic() {
             requires: Pred::True,
             ensures: Pred::Cmp { op: CmpOp::Gt, lhs: Expr::Add(&N, &Expr::Const(1)), rhs: N },
             decreases: None,
-            body: Stmt::Nop,
+            body: Stmt::Seq(&[Stmt::Nop; 128]),
             body_digest: BodyDigest([9; 32]),
         };
         let word = VerificationBody {
@@ -378,6 +405,12 @@ fn an_integer_cache_hit_does_not_prove_wrapping_arithmetic() {
         let first = prove_verification_body(&integer, &mut db, ProveBudget::DEFAULT, a)
             .expect("integer certificate");
         assert_eq!(first.outcome, Outcome::Verified);
+        let tight = ProveBudget::new(64, 17, 0);
+        let replay = prove_verification_body(&word, &mut db, tight, a)
+            .expect("bounded wrapping replay");
+        assert_eq!(replay.outcome, Outcome::Unknown(
+            blaze_verify::ProofHint::fuel_exhausted(64, 64, 0, 17, word.name),
+        ));
         let second = prove_verification_body(&word, &mut db, ProveBudget::DEFAULT, a)
             .expect("check wrapping arithmetic");
         assert_eq!(second.outcome, Outcome::Counterexample);

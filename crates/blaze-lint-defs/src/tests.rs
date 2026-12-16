@@ -68,7 +68,7 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
     let lint = lint("blaze::const_impure").expect("blaze's lint");
     assert_eq!(lint.default_level, Level::Warn);
     // Pin the registered tool lint count independently of the generated index.
-    assert_eq!(blaze_lints().len(), 327);
+    assert_eq!(blaze_lints().len(), 344);
     assert_eq!(crate::lint("blaze::redundant_auto_derive").expect("blaze::redundant_auto_derive").default_level, Level::Warn);
     assert_eq!(crate::lint("blaze::duplicate_container").expect("blaze::duplicate_container").default_level, Level::Allow);
     assert_eq!(crate::lint("blaze::chained_str_match").expect("blaze::chained_str_match").default_level, Level::Warn);
@@ -162,6 +162,12 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
         "blaze::bool_state_across_try",
         "blaze::lossy_io_in_digest",
         "blaze::nested_linear_scan",
+        "blaze::verified_by_construction",
+        "blaze::manual_wire_codec",
+        "blaze::manual_state_machine",
+        "blaze::manual_cap_threading",
+        "blaze::non_linear_transfer",
+        "blaze::incomplete_key_hash_destructure",
         // A dependency doing what the workspace did not grant it.
         "blaze::dependency_capability",
         "blaze::dependency_unsafe",

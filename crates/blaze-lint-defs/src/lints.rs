@@ -724,4 +724,38 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::nested_linear_scan", Deny, "detects linear scans through qualified calls or helpers in loops without a small constant bound")
         .externally_loaded(),
+    l("blaze::double_indirection_arc", Allow, "detects `Arc<Vec<_>>` and `Arc<String>` with two heap allocations")
+        .externally_loaded(),
+    l("blaze::raw_sandbox_exec", Allow, "detects direct sandbox-exec launches outside the hermetic process driver")
+        .externally_loaded(),
+    l("blaze::io_ref", Allow, "detects a reference to the whole IO bundle where a narrower capability suffices")
+        .externally_loaded(),
+    l("blaze::unused_import", Allow, "detects unused private imports and redundant import braces")
+        .externally_loaded(),
+    l("blaze::unused_mut", Allow, "detects bindings and parameters marked mutable but never mutated")
+        .externally_loaded(),
+    l("blaze::heap_leak", Allow, "detects leaked allocations outside process-root initialization")
+        .externally_loaded(),
+    l("blaze::constant_time", Allow, "detects timing hazards in scopes marked `#[blaze::constant_time]`")
+        .externally_loaded(),
+    l("blaze::verified_by_construction", Deny, "detects verified values constructed outside their verifier")
+        .externally_loaded(),
+    l("blaze::manual_wire_codec", Deny, "detects hand-written wire header parsers outside blaze-format-core")
+        .externally_loaded(),
+    l("blaze::manual_state_machine", Deny, "detects hand-written protocol state machines in sans-IO cores")
+        .externally_loaded(),
+    l("blaze::manual_cap_threading", Deny, "detects manually threaded capability parameters in sans-IO cores")
+        .externally_loaded(),
+    l("blaze::non_linear_transfer", Deny, "detects transfer handles missing `#[blaze::linear]`")
+        .externally_loaded(),
+    l("blaze::silent_store_error_drop", Warn, "detects store errors discarded or treated as cache misses")
+        .externally_loaded(),
+    l("blaze::incomplete_key_hash_destructure", Deny, "detects rest patterns that omit fields from cache key digests")
+        .externally_loaded(),
+    l("blaze::lossy_map_err", Warn, "detects discarded error bindings in `map_err` closures")
+        .externally_loaded(),
+    l("blaze::eager_ok_or_construct", Warn, "detects eager error construction in `Option::ok_or`")
+        .externally_loaded(),
+    l("blaze::large_result_err", Warn, "detects large or nested inline error payloads in results")
+        .externally_loaded(),
 ];

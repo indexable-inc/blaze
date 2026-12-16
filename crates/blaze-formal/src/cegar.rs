@@ -15,7 +15,7 @@
 use core::alloc::Allocator;
 
 use blaze_blake3::Hasher;
-use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, cap::{BTreeSet, CompactVec}, with_brand};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, cap::{BTreeSet, CompactVec}};
 use blaze_text::{Put, Show, Writes};
 
 use crate::error::{FormalError, ProofDigest};
@@ -193,7 +193,7 @@ pub fn verify_cegar(
     system: &CegarSystem<'_>,
 ) -> Result<CegarOutcome, CegarError> using alloc: Alloc<'_> {
     // Octagon's matrix operations require an invariant allocator brand.
-    with_brand(|brand| verify_branded(system, &BrandedAlloc::new(alloc, brand)))
+    BrandedAlloc::scope(alloc, |branded| verify_branded(system, branded))
 }
 
 fn verify_branded<'id>(

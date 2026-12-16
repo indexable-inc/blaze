@@ -268,6 +268,20 @@ fn a_blocked_main_can_hand_off_to_either_child_without_preemption() {
 }
 
 #[test]
+fn replay_cannot_raise_the_branch_budget() {
+    use crate::path::Path;
+
+    assert!(Path::replay("{30}!", 1).is_ok());
+    assert!(Path::replay("{30}a!", 1).is_err());
+    let mut builder = builder();
+    builder.max_branches = 0;
+    assert!(matches!(
+        builder.replay_line("blaze-check schedule v1 .", || ()),
+        Err(Refused::BadSchedule { .. })
+    ));
+}
+
+#[test]
 fn replay_requires_a_recorded_branch_limit() {
     use crate::path::{Path, Stuck};
 

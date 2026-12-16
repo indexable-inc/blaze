@@ -19,8 +19,9 @@ use blaze_own::cap::CompactVec;
 use blaze_own::{Alloc, BrandedAlloc, DropWith};
 
 use crate::ProofHint;
+use crate::hint::synthesize_proof_hint;
 use crate::ir::{
-    ExprId, Model, PredId, StmtId, VarId, VerifyError, VerifyIr, format_u32_decimal,
+    ExprId, Model, PredId, ProveBudget, StmtId, VarId, VerifyError, VerifyIr, format_u32_decimal,
 };
 use crate::proof_db::{
     BodyDigest, CertDigest, ItemId, KernelReject, ObligationDigest, ObligationKind, ProofCert,
@@ -199,7 +200,20 @@ impl UnsafeObligation {
         proof_key: ProofKey,
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<UnsafeDischargeOutcome<'id>, UnsafeProveError> {
-        let ob_digest = self.obligation_digest(ir).map_err(UnsafeProveError::IrError)?;
+        // Hashing walks the predicate under the same arena cap as the solver.
+        // Exhaustion here is an open goal, before the kernel sees any witness.
+        let ob_digest = match self.obligation_digest(ir) {
+            Ok(digest) => digest,
+            Err(error @ VerifyError::StepBudgetExhausted { used, .. }) => {
+                let reason = UnknownReason::IrError(error);
+                let hint = synthesize_proof_hint(
+                    ir, self.precondition, reason, ProveBudget::from_limits(ir.limits(), 0),
+                    u64::from(used), 0, alloc,
+                );
+                return Ok(UnsafeDischargeOutcome::Unknown { reason, hint, steps_used: used });
+            }
+            Err(error) => return Err(UnsafeProveError::IrError(error)),
+        };
         let verdict = prove_pred(ir, self.precondition, alloc);
         match verdict {
             Verdict::Proved(backing_proof) => {

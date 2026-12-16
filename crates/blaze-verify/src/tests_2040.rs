@@ -1421,6 +1421,40 @@ fn valid_entry_args_discharges_safe_refs_and_refuses_raw_ptr_and_unsafe_cell_ali
 }
 
 #[test]
+fn unsafe_digest_fuel_exhaustion_keeps_the_goal_open() {
+    use crate::{
+        ProofHint, ProveBudget, UnknownReason, UnsafeCachedDischarge,
+        prove_or_reuse_unsafe_obligation,
+    };
+
+    run_leak_checked(|alloc| {
+        let limits = VerifyLimits::SHIPPED.with_budget(ProveBudget::from_fuel(1, 37));
+        let mut ir = LinearGuard::new(VerifyIr::new(limits), |v: VerifyIr<'_>| v.free(alloc));
+        let mut db = LinearGuard::new(ProofDb::new(ProofDbLimits::SHIPPED), |d: ProofDb<'_>| {
+            d.free(alloc);
+        });
+        let x = ir.add_var("x", IntSort::Nat, alloc).unwrap();
+        let x = ir.var(x, alloc).unwrap();
+        let goal = ir.eq(x, x, alloc).unwrap();
+        let key = ProofKey::derive(
+            BodyDigest::from_bytes(b"identity"), SpecDigest::from_bytes(b"x == x"), &[], &[],
+        );
+        let mut ob = UnsafeObligation::new(ItemId(1), 3, UnsafeObligationKind::CustomInvariant, goal);
+        let Ok(UnsafeCachedDischarge::Unknown {
+            reason: UnknownReason::IrError(VerifyError::StepBudgetExhausted { used: 1, limit: 1 }),
+            hint: ProofHint::FuelExhausted {
+                used_steps: 1, limit_steps: 1, used_conflicts: 0, limit_conflicts: 1, ..
+            },
+            steps_used: 1,
+        }) = prove_or_reuse_unsafe_obligation(&mut ob, &ir, key, &mut db, alloc) else {
+            panic!("digest exhaustion must preserve the fuel hint");
+        };
+        assert!(ob.status.is_unproven());
+        assert!(db.is_empty());
+    });
+}
+
+#[test]
 fn unsafe_discharge_preserves_unknown_hint_without_caching_a_proof() {
     use crate::ProofHint;
     use crate::unsafe_prove::{UnsafeCachedDischarge, prove_or_reuse_unsafe_obligation};

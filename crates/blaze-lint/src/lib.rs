@@ -858,7 +858,28 @@ impl Rule {
 
     /// The rule the tool lint `name` is ([`Rule::lint`]'s spelling, without `blaze::`), if any.
     pub fn from_lint(name: &str) -> Option<Rule> {
-        Rule::ALL.into_iter().find(|rule| rule.lint() == Some(name))
+        // Resolve module metadata once, including for lookups of every member of a group.
+        const NAMES: [Option<&str>; Rule::COUNT] = {
+            let mut names = [None; Rule::COUNT];
+            let mut at = 0;
+            while at < Rule::COUNT {
+                names[at] = Rule::ALL[at].lint();
+                at += 1;
+            }
+            names
+        };
+        NAMES.iter().position(|&lint| lint == Some(name)).map(|at| Rule::ALL[at])
+    }
+
+    /// Project a qualified Blaze lint, alias or group onto this pass's rule ids.
+    fn lint_bits(name: &str) -> u128 {
+        let mut bits = 0;
+        for lint in blaze_lint_defs::Store::default().lints_named(Some(blaze_lint_defs::BLAZE_TOOL), name) {
+            if let Some(rule) = lint.name.strip_prefix("blaze::").and_then(Rule::from_lint) {
+                bits |= rule.bit();
+            }
+        }
+        bits
     }
 
     /// Whether the rule is typed: decided by the body check from types (its findings are the
@@ -2063,7 +2084,7 @@ impl RuleSet {
     /// the wrong width (rule 21).
     pub fn id(&self) -> [u8; 32] {
         // Shared token and suppression semantics affect partial rule sets too.
-        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 3");
+        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 4");
         hasher.update(&(Rule::COUNT as u32).to_le_bytes());
         for rule in Rule::ALL {
             if self.runs(rule) {

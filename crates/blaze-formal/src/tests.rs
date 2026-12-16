@@ -13,7 +13,7 @@ use core::mem;
 
 use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::testing::{Counting, TestHeap};
-use blaze_own::{BrandedAlloc, DropWith, Erased, LinearGuard, replace_linear, with_brand};
+use blaze_own::{BrandedAlloc, DropWith, Erased, LinearGuard, replace_linear};
 use blaze_sim::{Broken, Config, Tape, check, controls};
 use blaze_text::{Put, Show, Shown, Writes};
 
@@ -101,19 +101,18 @@ blaze_sim::plants! {
 #[test]
 fn octagon_extreme_bounds_transfers_and_witnesses() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
-        match Octagon::top(u16::MAX, &alloc) {
+    BrandedAlloc::scope(&counting, |alloc| {
+        match Octagon::top(u16::MAX, alloc) {
             Ok(oct) => {
-                oct.drop_with(&alloc);
+                oct.drop_with(alloc);
                 panic!("oversized dense DBM accepted");
             }
             Err(err) => assert_eq!(err, crate::FormalError::LimitExceeded { limit: 1 << 20 }),
         }
-        Octagon::bottom(u16::MAX, &alloc).expect("sparse bottom").drop_with(&alloc);
+        Octagon::bottom(u16::MAX, alloc).expect("sparse bottom").drop_with(alloc);
         let x = VarId(0);
         let y = VarId(1);
-        let mut oct = LinearGuard::new(Octagon::top(2, &alloc).expect("top"), |o| o.drop_with(&alloc));
+        let mut oct = LinearGuard::new(Octagon::top(2, alloc).expect("top"), |o| o.drop_with(alloc));
         assert_eq!(oct.entry(usize::MAX, 1), crate::Bound::PosInf);
         assert!(!oct.entails(OctConstraint::Upper { var: x, bound: i64::MAX - 1 }).expect("upper"));
         assert!(!oct.entails(OctConstraint::Lower { var: x, bound: i64::MIN + 1 }).expect("lower"));
@@ -124,7 +123,7 @@ fn octagon_extreme_bounds_transfers_and_witnesses() {
         oct.close();
         assert!(oct.entails(offset).expect("reverse edge"));
         assert!(!oct.contains_point(&[i64::MIN, 1]));
-        let point = oct.sample_point(&alloc).expect("sample").expect("representable");
+        let point = oct.sample_point(alloc).expect("sample").expect("representable");
         assert!(offset.holds_on(point.as_slice()));
         point.drop_with(Erased::new(alloc.alloc()).handle());
 
@@ -149,22 +148,21 @@ fn octagon_extreme_bounds_transfers_and_witnesses() {
 #[test]
 fn octagon_negative_odd_closure_join_and_narrowing() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    BrandedAlloc::scope(&counting, |alloc| {
         let x = VarId(0);
-        let mut left = LinearGuard::new(Octagon::top(1, &alloc).expect("top"), |o| o.drop_with(&alloc));
+        let mut left = LinearGuard::new(Octagon::top(1, alloc).expect("top"), |o| o.drop_with(alloc));
         left.add_constraint(OctConstraint::SumUpper { lhs: x, rhs: x, bound: -3 }).expect("odd");
         assert!(!left.is_tightly_strengthened());
         left.close();
         assert_eq!(left.interval(x).expect("floor"), (None, Some(-2)));
-        let mut right = LinearGuard::new(left.clone_in(&alloc).expect("clone"), |o| o.drop_with(&alloc));
+        let mut right = LinearGuard::new(left.clone_in(alloc).expect("clone"), |o| o.drop_with(alloc));
         right.add_constraint(OctConstraint::Upper { var: x, bound: -4 }).expect("tighter");
         right.close();
-        let narrowed = LinearGuard::new(left.narrow(&right, &alloc).expect("narrow"), |o| o.drop_with(&alloc));
+        let narrowed = LinearGuard::new(left.narrow(&right, alloc).expect("narrow"), |o| o.drop_with(alloc));
         assert!(narrowed.contains_point(&[-2]));
 
         left.add_constraint(OctConstraint::SumLower { lhs: x, rhs: x, bound: 3 }).expect("odd");
-        let joined = LinearGuard::new(left.join(&right, &alloc).expect("join"), |o| o.drop_with(&alloc));
+        let joined = LinearGuard::new(left.join(&right, alloc).expect("join"), |o| o.drop_with(alloc));
         assert!(joined.leq(&right).expect("joining latent bottom"));
         left.close();
         assert!(left.is_bottom());
@@ -181,14 +179,13 @@ fn octagon_relational_bounds_check_elision_and_strengthening() {
     }
 
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    BrandedAlloc::scope(&counting, |alloc| {
         let idx = VarId(0);
         let len = VarId(1);
 
         // Relational invariant `0 <= i` and `i + 4 <= n` (`n` completely unbounded — impossible
         // for interval analysis to prove!).
-        let mut oct = LinearGuard::new(Octagon::top(2, &alloc).expect("top"), |o| o.drop_with(&alloc));
+        let mut oct = LinearGuard::new(Octagon::top(2, alloc).expect("top"), |o| o.drop_with(alloc));
         oct.add_constraint(OctConstraint::Lower { var: idx, bound: 0 }).expect("idx >= 0");
         oct.add_constraint(OctConstraint::Diff { lhs: idx, rhs: len, bound: -4 })
             .expect("idx - len <= -4");
@@ -211,7 +208,7 @@ fn octagon_relational_bounds_check_elision_and_strengthening() {
         // Strengthening test: `0 <= idx <= 3` and `len >= 4` has no direct relational edge,
         // so ONLY tight strengthening deduces `idx - len <= -1` (proving `idx + 1 <= len`)!
         let mut strengthened =
-            LinearGuard::new(Octagon::top(2, &alloc).expect("top"), |o| o.drop_with(&alloc));
+            LinearGuard::new(Octagon::top(2, alloc).expect("top"), |o| o.drop_with(alloc));
         strengthened
             .add_constraint(OctConstraint::Lower { var: idx, bound: 0 })
             .expect("lower");
@@ -230,7 +227,7 @@ fn octagon_relational_bounds_check_elision_and_strengthening() {
 
         // Integer parity tightening: `v0 + v1 <= 1`, `v0 - v1 <= 0` => `2*v0 <= 1` => `v0 <= 0`!
         let mut parity =
-            LinearGuard::new(Octagon::top(2, &alloc).expect("top"), |o| o.drop_with(&alloc));
+            LinearGuard::new(Octagon::top(2, alloc).expect("top"), |o| o.drop_with(alloc));
         parity
             .add_constraint(OctConstraint::SumUpper { lhs: idx, rhs: len, bound: 1 })
             .expect("sum");
@@ -246,15 +243,14 @@ fn octagon_relational_bounds_check_elision_and_strengthening() {
 #[test]
 fn octagon_transfers_widening_thresholds_and_narrowing_loop() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    BrandedAlloc::scope(&counting, |alloc| {
         let i = VarId(0);
         let n = VarId(1);
 
         // Loop: `i = 0; assume(n >= 0); while i < n { i = i + 1; }`
         // Using threshold widening `nabla_T` with threshold 0 preserves `i - n <= 0` (`i <= n`)
         // in finitely many iterations, and narrowing recovers `0 <= i <= n`!
-        let mut inv = LinearGuard::new(Octagon::top(2, &alloc).expect("top"), |o| o.drop_with(&alloc));
+        let mut inv = LinearGuard::new(Octagon::top(2, alloc).expect("top"), |o| o.drop_with(alloc));
         inv.add_constraint(OctConstraint::EqConst { var: i, value: 0 }).expect("i == 0");
         inv.add_constraint(OctConstraint::Lower { var: n, bound: 0 }).expect("n >= 0");
         inv.close();
@@ -262,8 +258,8 @@ fn octagon_transfers_widening_thresholds_and_narrowing_loop() {
         let thresholds = [0i64, 1i64];
         let mut iter = 0u32;
         while iter < 16 {
-            let mut body = LinearGuard::new(inv.clone_in(&alloc).expect("clone"), |o| {
-                o.drop_with(&alloc);
+            let mut body = LinearGuard::new(inv.clone_in(alloc).expect("clone"), |o| {
+                o.drop_with(alloc);
             });
             // Guard: `i < n`, i.e., `i - n <= -1`.
             body.add_constraint(OctConstraint::Diff { lhs: i, rhs: n, bound: -1 })
@@ -276,13 +272,13 @@ fn octagon_transfers_widening_thresholds_and_narrowing_loop() {
             body.assign(OctAssign::AddConst { dst: i, src: i, delta: 1 }).expect("inc");
 
             let joined =
-                LinearGuard::new(inv.join(&body, &alloc).expect("join"), |o| o.drop_with(&alloc));
+                LinearGuard::new(inv.join(&body, alloc).expect("join"), |o| o.drop_with(alloc));
             if joined.leq(&inv).expect("leq") {
                 break;
             }
-            let widened = inv.widen_thresholds(&joined, &thresholds, &alloc).expect("widen");
+            let widened = inv.widen_thresholds(&joined, &thresholds, alloc).expect("widen");
             let old = replace_linear(&mut *inv, widened);
-            old.drop_with(&alloc);
+            old.drop_with(alloc);
             iter += 1;
         }
         assert!(iter < 16, "widening must converge in finitely many steps");
@@ -290,7 +286,7 @@ fn octagon_transfers_widening_thresholds_and_narrowing_loop() {
 
         // One narrowing step to recover any tightened constraints.
         let mut body_after =
-            LinearGuard::new(inv.clone_in(&alloc).expect("clone"), |o| o.drop_with(&alloc));
+            LinearGuard::new(inv.clone_in(alloc).expect("clone"), |o| o.drop_with(alloc));
         body_after
             .add_constraint(OctConstraint::Diff { lhs: i, rhs: n, bound: -1 })
             .expect("guard");
@@ -299,15 +295,15 @@ fn octagon_transfers_widening_thresholds_and_narrowing_loop() {
             .assign(OctAssign::AddConst { dst: i, src: i, delta: 1 })
             .expect("inc");
         let mut init_copy =
-            LinearGuard::new(Octagon::top(2, &alloc).expect("top"), |o| o.drop_with(&alloc));
+            LinearGuard::new(Octagon::top(2, alloc).expect("top"), |o| o.drop_with(alloc));
         init_copy.add_constraint(OctConstraint::EqConst { var: i, value: 0 }).expect("i=0");
         init_copy.add_constraint(OctConstraint::Lower { var: n, bound: 0 }).expect("n>=0");
         init_copy.close();
-        let next_f = LinearGuard::new(init_copy.join(&body_after, &alloc).expect("join"), |o| {
-            o.drop_with(&alloc);
+        let next_f = LinearGuard::new(init_copy.join(&body_after, alloc).expect("join"), |o| {
+            o.drop_with(alloc);
         });
-        let narrowed = LinearGuard::new(inv.narrow(&next_f, &alloc).expect("narrow"), |o| {
-            o.drop_with(&alloc);
+        let narrowed = LinearGuard::new(inv.narrow(&next_f, alloc).expect("narrow"), |o| {
+            o.drop_with(alloc);
         });
 
         // Final loop invariant entails `0 <= i` and `i <= n`!
@@ -320,7 +316,7 @@ fn octagon_transfers_widening_thresholds_and_narrowing_loop() {
 
         // Negation transfer `v0 = -v0 + 10`: from `v0 == 3` yields `v0 == 7`.
         let mut neg_oct =
-            LinearGuard::new(Octagon::top(1, &alloc).expect("top"), |o| o.drop_with(&alloc));
+            LinearGuard::new(Octagon::top(1, alloc).expect("top"), |o| o.drop_with(alloc));
         neg_oct.assign(OctAssign::Const { dst: VarId(0), value: 3 }).expect("const");
         neg_oct
             .assign(OctAssign::NegAddConst { dst: VarId(0), src: VarId(0), delta: 10 })
@@ -935,8 +931,7 @@ fn cegar_binds_transitions_and_validates_unreachable_operands() {
 #[test]
 fn rely_guarantee_preserves_extreme_bounds_and_validates_disabled_steps() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    BrandedAlloc::scope(&counting, |alloc| {
         let x = VarId(0);
         let havoc = [RgStep { guard: &[], updates: &[OctAssign::Unknown { dst: x }] }];
         for obligation in [
@@ -949,7 +944,7 @@ fn rely_guarantee_preserves_extreme_bounds_and_validates_disabled_steps() {
             }];
             let program = ConcurrentProgram { var_count: 1, init: &[], threads: &threads };
             assert_eq!(
-                verify_rely_guarantee(&program, &alloc),
+                verify_rely_guarantee(&program, alloc),
                 Err(RgError::StepViolatesGuarantee { thread: 0, step: 0 })
             );
         }
@@ -963,7 +958,7 @@ fn rely_guarantee_preserves_extreme_bounds_and_validates_disabled_steps() {
         }];
         let program = ConcurrentProgram { var_count: 1, init: &[], threads: &threads };
         assert_eq!(
-            verify_rely_guarantee(&program, &alloc),
+            verify_rely_guarantee(&program, alloc),
             Err(RgError::Domain(crate::FormalError::VarOutOfRange { var: 1, count: 1 }))
         );
     });
@@ -973,8 +968,7 @@ fn rely_guarantee_preserves_extreme_bounds_and_validates_disabled_steps() {
 #[test]
 fn rely_guarantee_seal_binds_initial_state_and_updates() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    BrandedAlloc::scope(&counting, |alloc| {
         let seal = |initial: i64, value: i64| {
             let x = VarId(0);
             let init = [OctConstraint::EqConst { var: x, value: initial }];
@@ -983,7 +977,7 @@ fn rely_guarantee_seal_binds_initial_state_and_updates() {
                 pre: &[], post: &[], rely: &[], guarantee: &[], steps: &steps,
             }];
             let program = ConcurrentProgram { var_count: 1, init: &init, threads: &threads };
-            verify_rely_guarantee(&program, &alloc).expect("unconstrained thread").digest()
+            verify_rely_guarantee(&program, alloc).expect("unconstrained thread").digest()
         };
         assert_ne!(seal(0, 1), seal(1, 1));
         assert_ne!(seal(0, 1), seal(0, 2));
@@ -994,8 +988,7 @@ fn rely_guarantee_seal_binds_initial_state_and_updates() {
 #[test]
 fn rely_guarantee_requires_stabilization_before_minting() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    BrandedAlloc::scope(&counting, |alloc| {
         // Each interference step erases one more upper bound, starting with x0.
         let guard: [OctConstraint; 33] = core::array::from_fn(|i| {
             OctConstraint::Upper { var: VarId(u16::try_from(i).expect("small index")), bound: 0 }
@@ -1012,7 +1005,7 @@ fn rely_guarantee_requires_stabilization_before_minting() {
         }];
         let program = ConcurrentProgram { var_count: 33, init: &[], threads: &threads };
         assert_eq!(
-            verify_rely_guarantee(&program, &alloc),
+            verify_rely_guarantee(&program, alloc),
             Err(RgError::Domain(crate::FormalError::LimitExceeded { limit: 32 }))
         );
     });
@@ -1022,8 +1015,7 @@ fn rely_guarantee_requires_stabilization_before_minting() {
 #[test]
 fn rely_guarantee_proves_disjoint_monotonic_threads_and_rejects_interference() {
     let counting = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    BrandedAlloc::scope(&counting, |alloc| {
         let c0 = VarId(0);
         let c1 = VarId(1);
 
@@ -1085,7 +1077,7 @@ fn rely_guarantee_proves_disjoint_monotonic_threads_and_rejects_interference() {
             },
         ];
         let ok_prog = ConcurrentProgram { var_count: 2, init: &init, threads: &ok_threads };
-        let proof = verify_rely_guarantee(&ok_prog, &alloc).expect("valid compositional RG proof");
+        let proof = verify_rely_guarantee(&ok_prog, alloc).expect("valid compositional RG proof");
         assert_eq!(proof.thread_count(), 2);
         assert_eq!(proof.steps_verified(), 2);
         assert_ne!(proof.digest(), crate::ProofDigest::ZERO);
@@ -1116,7 +1108,7 @@ fn rely_guarantee_proves_disjoint_monotonic_threads_and_rejects_interference() {
         ];
         let bad_prog = ConcurrentProgram { var_count: 2, init: &init, threads: &bad_threads };
         assert_eq!(
-            verify_rely_guarantee(&bad_prog, &alloc),
+            verify_rely_guarantee(&bad_prog, alloc),
             Err(RgError::GuaranteeNotInRely { from_thread: 1, to_thread: 0 })
         );
 
@@ -1140,7 +1132,7 @@ fn rely_guarantee_proves_disjoint_monotonic_threads_and_rejects_interference() {
         ];
         let viol_prog = ConcurrentProgram { var_count: 2, init: &init, threads: &viol_threads };
         assert_eq!(
-            verify_rely_guarantee(&viol_prog, &alloc),
+            verify_rely_guarantee(&viol_prog, alloc),
             Err(RgError::StepViolatesGuarantee { thread: 0, step: 0 })
         );
     });
@@ -1337,8 +1329,7 @@ fn run_octagon_soundness_oracle(
     plant: impl Planted<FormalPlant>,
 ) -> Result<(), Broken<Shown<FormalBroken>>> {
     let counting = Counting::new(TestHeap);
-    let verdict = with_brand(|brand| -> Result<(), Broken<Shown<FormalBroken>>> {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    let verdict = BrandedAlloc::scope(&counting, |alloc| -> Result<(), Broken<Shown<FormalBroken>>> {
         let v0 = VarId(0);
         let v1 = VarId(1);
         let v2 = VarId(2);
@@ -1357,15 +1348,15 @@ fn run_octagon_soundness_oracle(
         let mut concrete = p0;
 
         let mut oct = LinearGuard::new(
-            Octagon::abstract_points(3, &[&p0[..], &p1[..]], &alloc)
+            Octagon::abstract_points(3, &[&p0[..], &p1[..]], alloc)
                 .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?,
-            |o| o.drop_with(&alloc),
+            |o| o.drop_with(alloc),
         );
         // Also test unary-bound strengthening directly (so `SkipOctagonStrengthening` always trips!).
         let mut unary = LinearGuard::new(
-            Octagon::top(2, &alloc)
+            Octagon::top(2, alloc)
                 .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?,
-            |o| o.drop_with(&alloc),
+            |o| o.drop_with(alloc),
         );
         let a_hi = tape.int_in(0i64..=10, "a_hi");
         let b_lo = a_hi + tape.int_in(1i64..=10, "b_gap");
@@ -1426,9 +1417,9 @@ fn run_octagon_soundness_oracle(
         // Widened fixpoint soundness over a concrete bounded loop `v0 = 0; while v0 < lim { v0 += 1 }`.
         let lim = tape.int_in(1i64..=12, "loop_lim");
         let mut loop_oct = LinearGuard::new(
-            Octagon::top(2, &alloc)
+            Octagon::top(2, alloc)
                 .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?,
-            |o| o.drop_with(&alloc),
+            |o| o.drop_with(alloc),
         );
         loop_oct
             .add_constraint(OctConstraint::EqConst { var: v0, value: 0 })
@@ -1442,9 +1433,9 @@ fn run_octagon_soundness_oracle(
         while w_iter < 12 {
             let mut body = LinearGuard::new(
                 loop_oct
-                    .clone_in(&alloc)
+                    .clone_in(alloc)
                     .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?,
-                |o| o.drop_with(&alloc),
+                |o| o.drop_with(alloc),
             );
             body.add_constraint(OctConstraint::Diff { lhs: v0, rhs: v1, bound: -1 })
                 .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?;
@@ -1453,18 +1444,18 @@ fn run_octagon_soundness_oracle(
                 .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?;
             let joined = LinearGuard::new(
                 loop_oct
-                    .join(&body, &alloc)
+                    .join(&body, alloc)
                     .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?,
-                |o| o.drop_with(&alloc),
+                |o| o.drop_with(alloc),
             );
             if joined.leq(&loop_oct).map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))? {
                 break;
             }
             let widened = loop_oct
-                .widen_thresholds(&joined, &[0, 1], &alloc)
+                .widen_thresholds(&joined, &[0, 1], alloc)
                 .map_err(|_| Broken::Oracle(Shown(FormalBroken::InternalError)))?;
             let old = replace_linear(&mut *loop_oct, widened);
-            old.drop_with(&alloc);
+            old.drop_with(alloc);
             w_iter += 1;
         }
         loop_oct.close_planted(plant);
@@ -1637,8 +1628,7 @@ fn run_all_controls_oracle(
     run_sct_soundness_oracle(tape, plant)?;
 
     let counting = Counting::new(TestHeap);
-    let rest = with_brand(|brand| -> Result<(), Broken<Shown<FormalBroken>>> {
-        let alloc = BrandedAlloc::new(&counting, brand);
+    let rest = BrandedAlloc::scope(&counting, |alloc| -> Result<(), Broken<Shown<FormalBroken>>> {
 
         // 3. Translation Validation UB-refinement control:
         //    `Add(a, b)` -> `AddNsw(a, b)` is UNSOUND on `(i64::MAX, k)` (`k >= 1`)!
@@ -1673,7 +1663,7 @@ fn run_all_controls_oracle(
             ThreadSpec { pre: &p0, post: &p0, rely: &r1, guarantee: &g1, steps: &[] },
         ];
         let prog = ConcurrentProgram { var_count: 1, init: &init, threads: &threads };
-        if verify_rely_guarantee_planted(&prog, &alloc, plant).is_ok() {
+        if verify_rely_guarantee_planted(&prog, alloc, plant).is_ok() {
             return Err(Broken::Oracle(Shown(FormalBroken::RgAcceptedBrokenInterference)));
         }
 
