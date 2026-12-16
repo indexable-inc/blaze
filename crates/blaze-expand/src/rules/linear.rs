@@ -37,7 +37,7 @@ use super::{
     Arm, Bound as Refused, ConcatElem, DEPTH_BOUND, Def, Engine, Frag, Loc, NONE, Op, Program,
     REP_LIMIT, RepKind,
     input::{Level, View, same_puncts},
-    matcher::{Fragment, Origin, Toks, expect_separator, expect_tt, match_meta_var},
+    matcher::{Fragment, Origin, Toks, expect_separator, expect_tt, match_meta_var, same_literal},
 };
 use crate::tokens::{Delim, Raw, Spacing, TokenKind};
 
@@ -480,16 +480,7 @@ fn fit(view: &View<'_, '_>, def: Def<'_>, loc: Loc, under: Under, glued: &mut Op
         },
         Loc::Open(_) => taken(token.is_some_and(|at| matches!(view.kind(at), TokenKind::Open(_)))),
         Loc::Close(_) => taken(under.closed),
-        Loc::Literal(lhs) => taken(match token.map(|at| view.kind(at)) {
-            Some(TokenKind::Literal { kind, .. }) => {
-                matches!(
-                    def.kind(lhs),
-                    TokenKind::Literal { kind: k, .. }
-                        if k.without_doc_provenance() == kind.without_doc_provenance()
-                ) && view.bytes(src.at) == def.bytes(lhs)
-            }
-            _ => false,
-        }),
+        Loc::Literal(lhs) => taken(token.is_some_and(|at| same_literal(view, at, def, lhs))),
         Loc::Ident(lhs) => taken(match (token.map(|at| view.kind(at)), def.kind(lhs)) {
             (Some(TokenKind::Ident { raw, .. }), TokenKind::Ident { raw: want, .. }) => {
                 raw == want && view.bytes(src.at) == def.bytes(lhs)

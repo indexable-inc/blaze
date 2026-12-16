@@ -15,7 +15,7 @@ use blaze_surface::{CrateRootBuilder, ItemKind, ModuleInfo, Namespace, ScopeBuil
 
 use super::BodyScope;
 use crate::items_record::buckets::{HeadNames, OwnNames};
-use crate::names::{self, PathError, Resolved, VariantHit, World, Written, variant_in};
+use crate::names::{self, PathError, Resolved, TraitEntry, VariantHit, World, Written, variant_in};
 use crate::resolve::{At, CrateNames};
 
 /// The crate `krate`'s finished names with one body's blocks (`body`) on top.
@@ -169,7 +169,7 @@ impl<'w, 'a: 'w, 's> crate::names::ScopeRead<'w, &'s str> for RecordBodyScopeRea
         }
     }
 
-    fn each_trait(self, each: &mut dyn FnMut(ItemKey)) {
+    fn each_trait(self, each: &mut dyn FnMut(TraitEntry)) {
         match self {
             RecordBodyScopeRead::Built(s) => <&ScopeBuilder<&'a str> as crate::names::ScopeRead<'w, &'a str>>::each_trait(s, each),
             RecordBodyScopeRead::View(v) => <blaze_surface::ScopeView<'a> as crate::names::ScopeRead<'a, &'s str>>::each_trait(v, each),

@@ -17,6 +17,7 @@
 #![blaze::sans_io]
 #![forbid(unsafe_code)]
 
+use core::cmp::Ordering;
 use core::fmt;
 
 use blaze_zir::{file_items::Outline, syntax_kind};
@@ -375,19 +376,18 @@ impl<'s, 'a> Cfg<'s, 'a> {
                 _ => {}
             }
         }
-        self.has(prefix, name, None)
+        self.has_by(prefix, name, |candidate| candidate.cmp(&None))
     }
 
     /// Whether the key `prefix` `key` is set to `value`.
     fn has_pair(&self, prefix: &str, key: &str, value: &str) -> bool {
-        self.has(prefix, key, Some(value))
+        self.has_by(prefix, key, |candidate| candidate.cmp(&Some(value)))
     }
 
-    /// Whether the atom (`prefix` `name`, `value`) is set: the atoms' own order, the name's
-    /// bytes then the value (`None` first).
-    fn has(&self, prefix: &str, name: &str, value: Option<&str>) -> bool {
+    /// Search in atom order, comparing the value only when the prefixed name matches.
+    fn has_by(&self, prefix: &str, name: &str, cmp_value: impl Fn(Option<&str>) -> Ordering) -> bool {
         self.atoms
-            .binary_search_by(|(n, v)| n.bytes().cmp(prefix.bytes().chain(name.bytes())).then_with(|| v.cmp(&value)))
+            .binary_search_by(|(n, v)| n.bytes().cmp(prefix.bytes().chain(name.bytes())).then_with(|| cmp_value(*v)))
             .is_ok()
     }
 
@@ -474,8 +474,19 @@ impl<'s, 'a> Cfg<'s, 'a> {
                 }
                 Some(CTok::Eq) => {
                     lex.next();
-                    let Some(CTok::Str { body: value, .. }) = lex.next() else { return CfgEval::Unread };
-                    self.has_pair(prefix, name, value)
+                    let Some(CTok::Str { body: value, token }) = lex.next() else { return CfgEval::Unread };
+                    if token.contains(['\\', '\r']) {
+                        // Validate even if the search never reaches a matching key.
+                        if !blaze_expand::decode_str_literal(token, |_| {}) {
+                            return CfgEval::Unread;
+                        }
+                        self.has_by(prefix, name, |candidate| match candidate {
+                            None => Ordering::Less,
+                            Some(candidate) => cmp_str_to_decoded(candidate, token),
+                        })
+                    } else {
+                        self.has_pair(prefix, name, value)
+                    }
                 }
                 _ => self.has_name(prefix, name),
             };
@@ -786,6 +797,19 @@ fn tool_segment(path: &str) -> Option<&str> {
     path.split_once("::").map(|(first, _)| first.trim())
 }
 
+/// Compare in UTF-8 lexical order against a validated literal without storing its decoded bytes.
+fn cmp_str_to_decoded(candidate: &str, token: &str) -> Ordering {
+    let mut chars = candidate.chars();
+    let mut order = Ordering::Equal;
+    let valid = blaze_expand::decode_str_literal(token, |ch| {
+        if order == Ordering::Equal {
+            order = chars.next().cmp(&Some(ch));
+        }
+    });
+    debug_assert!(valid);
+    order.then_with(|| chars.next().cmp(&None))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CfgEval {
     Val(bool),
@@ -846,27 +870,11 @@ impl<'a> CLex<'a> {
                     }
                 }
                 b'/' if bytes.get(self.at + 1) == Some(&b'*') => {
-                    let mut open = 0u32;
-                    loop {
-                        if self.at + 1 >= bytes.len() {
-                            self.bad = true;
-                            return None;
-                        }
-                        match (bytes[self.at], bytes[self.at + 1]) {
-                            (b'/', b'*') => {
-                                open += 1;
-                                self.at += 2;
-                            }
-                            (b'*', b'/') => {
-                                open -= 1;
-                                self.at += 2;
-                                if open == 0 {
-                                    break;
-                                }
-                            }
-                            _ => self.at += 1,
-                        }
-                    }
+                    let Some(end) = skip_block_comment(bytes, self.at) else {
+                        self.bad = true;
+                        return None;
+                    };
+                    self.at = end;
                 }
                 b'(' | b')' | b',' | b'=' => {
                     self.at += 1;
@@ -971,6 +979,25 @@ fn raw_str_close(bytes: &[u8], body_start: usize, hashes: usize) -> Option<(usiz
     None
 }
 
+/// Given a block comment opener at `at`, return the offset after its matching close.
+fn skip_block_comment(bytes: &[u8], at: usize) -> Option<usize> {
+    let mut depth: usize = 1;
+    let mut i = at + 2;
+    while depth > 0 {
+        let pair = (*bytes.get(i)?, *bytes.get(i + 1)?);
+        if pair == (b'/', b'*') {
+            depth += 1;
+            i += 2;
+        } else if pair == (b'*', b'/') {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    Some(i)
+}
+
 /// One home for skipping Rust comments (`//..`, nested `/*..*/`), raw string literals
 /// (`r".."`, `r#".."#`, `br#".."#`, `cr#".."#`), quoted string literals (`".."`, `b".."`, `c".."`),
 /// and char/byte literals (`','`, `'"'`, `'\''`, `'\u{..}'`, without confusing lifetimes like `'a`
@@ -987,25 +1014,7 @@ pub fn skip_attr_token_or_comment(bytes: &[u8], at: usize) -> Option<usize> {
                 }
                 return Some(i);
             }
-            Some(&b'*') => {
-                let mut open = 1u32;
-                let mut i = at + 2;
-                while open > 0 {
-                    match (bytes.get(i), bytes.get(i + 1)) {
-                        (Some(&b'/'), Some(&b'*')) => {
-                            open += 1;
-                            i += 2;
-                        }
-                        (Some(&b'*'), Some(&b'/')) => {
-                            open -= 1;
-                            i += 2;
-                        }
-                        (Some(_), Some(_)) => i += 1,
-                        _ => return Some(bytes.len()),
-                    }
-                }
-                return Some(i);
-            }
+            Some(&b'*') => return Some(skip_block_comment(bytes, at).unwrap_or(bytes.len())),
             _ => return None,
         }
     }
@@ -1325,25 +1334,7 @@ fn skip_attr_trivia(text: &str) -> &str {
                 }
             }
             b'/' if b.get(i + 1) == Some(&b'*') => {
-                let mut open = 1u32;
-                i += 2;
-                while open > 0 {
-                    match (b.get(i), b.get(i + 1)) {
-                        (Some(&b'/'), Some(&b'*')) => {
-                            open += 1;
-                            i += 2;
-                        }
-                        (Some(&b'*'), Some(&b'/')) => {
-                            open -= 1;
-                            i += 2;
-                        }
-                        (Some(_), Some(_)) => i += 1,
-                        _ => break,
-                    }
-                }
-                if open > 0 {
-                    return "";
-                }
+                i = skip_block_comment(b, i).unwrap_or(b.len());
             }
             _ => break,
         }
@@ -1659,11 +1650,11 @@ impl<'t> Iterator for PLex<'t> {
                     }
                 }
                 b'/' if bytes.get(at + 1) == Some(&b'*') => {
-                    let Some(end) = text[at + 2..].find("*/") else {
+                    let Some(end) = skip_block_comment(bytes, at) else {
                         self.at = bytes.len();
                         return Some(Err(()));
                     };
-                    self.at += end + 4;
+                    self.at = end;
                 }
                 b':' if bytes.get(at + 1) == Some(&b':') => {
                     self.at += 2;
@@ -4214,4 +4205,33 @@ pub fn crate_tools<'t, 'a>(root: &Attrs<'t, '_>, alloc: Alloc<'a>) -> GuardedVec
     tools.sort_unstable();
     tools.dedup();
     tools
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cfg, skip_attr_token_or_comment, use_leaves};
+
+    #[test]
+    fn use_path_skips_only_closed_nested_comments() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let leaves = use_leaves("a::/* outer /* inner */ still */X", alloc).expect("valid use path");
+        assert_eq!(leaves.len(), 1);
+        assert_eq!(leaves[0].segments.as_slice(), &["a", "X"]);
+
+        let unclosed = "a::/* outer /* inner */X";
+        assert!(use_leaves(unclosed, alloc).is_none());
+        assert_eq!(skip_attr_token_or_comment(unclosed.as_bytes(), 3), Some(unclosed.len()));
+    }
+
+    #[test]
+    fn cfg_compares_decoded_string_values() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let atoms = [("feature", None), ("feature", Some("fo")), ("feature", Some("foo")), ("feature", Some("food"))];
+        let cfg = Cfg::from_atoms(&atoms, alloc);
+        assert_eq!(cfg.eval(r#"feature = "\x66oo""#), Some(true));
+        assert_eq!(cfg.eval(r#"feature = r"foo""#), Some(true));
+        assert_eq!(cfg.eval(r#"feature = "\x66ooo""#), Some(false));
+        assert_eq!(cfg.eval(r#"feature = "\q""#), None);
+        assert_eq!(cfg.eval(r#"missing = "\q""#), None);
+    }
 }

@@ -36,10 +36,11 @@ use blaze_manifest::lock::{Lock, LockId};
 use blaze_own::cap::Vec;
 use blaze_own::Alloc;
 use blaze_toolchain::{Role, ToolchainView, UnitKind as ToolchainKind, UnitRow};
-use blaze_unit_graph::{StdIs, UnitGraph, UnitId, UnitKind, implicit};
+use blaze_unit_graph::{StdIs, UnitGraph, UnitId, UnitKind};
 
 use crate::guarded::{Guarded, GuardedString, GuardedVec, guard};
 
+use super::macro_crate::MacroCrates;
 use super::{Origin, PROFILE, UnitCrate, UnitsError, edition_of, joined_root, kind_name, numbered, toolchain_edition, toolchain_kind_name, toolchain_unit_hasher, unit_key};
 
 /// The target a proc macro is built for (rule 10).
@@ -91,6 +92,7 @@ pub struct RefusedCrate<'a> {
 #[expect(clippy::too_many_arguments, reason = "the parent's inputs, passed through from `unit_crates`")]
 pub(super) fn add_macro_side<'a>(
     graph: &'a UnitGraph<'_>,
+    macro_crates: &MacroCrates<'_>,
     lock: &'a Lock<'_>,
     members: &Map<LockId, SeenRoot<'a>>,
     view: ToolchainView<'a>,
@@ -103,7 +105,7 @@ pub(super) fn add_macro_side<'a>(
     let units = graph.units.as_slice();
     let mut macros = guard(Vec::new(), alloc);
     for (at, u) in units.iter().enumerate() {
-        if at_of[at] != usize::MAX && super::macro_crate::is_macro_crate(units, at) && members.contains_key(&u.package) {
+        if at_of[at] != usize::MAX && macro_crates.is_macro_crate(u) && members.contains_key(&u.package) {
             macros.0.push(at);
         }
     }
@@ -155,7 +157,7 @@ pub(super) fn add_macro_side<'a>(
         let name = u.crate_name.as_str();
         let base = numbered("/package/", u.package.0, alloc);
         let root = joined_root(&base, u.root.as_str()).ok_or(UnitsError::RootLeavesPackage { krate: name, root: u.root.as_str() })?;
-        let implicit = implicit(u.edition, &u.kind);
+        let implicit = macro_crates.unit_implicit(u);
         let mut deps = GuardedVec::new_in(alloc);
         // A dependency's proc macro stays depless: its records come from the module store.
         if u.kind != UnitKind::ProcMacro {
@@ -241,7 +243,7 @@ pub(super) fn add_macro_side<'a>(
             }
             deps.push((d.name.as_str(), to));
         }
-        add_side_externs(&mut deps, side, super::macro_crate::unit_implicit(units, at).std);
+        add_side_externs(&mut deps, side, macro_crates.unit_implicit(u).std);
         crates[at_of[at]].deps = deps;
     }
     Ok(())

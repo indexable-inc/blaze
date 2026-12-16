@@ -16,31 +16,48 @@
 
 #![blaze::sans_io]
 
+use blaze_hash::cap::Set;
+use blaze_manifest::lock::LockId;
+use blaze_own::Alloc;
 use blaze_unit_graph::{Implicit, Unit, UnitKind, implicit};
 
-/// Whether `units[at]` compiles a proc-macro library's code: the proc macro itself, or its
-/// library's test harness (a `Test { bin: None }` unit of a package whose library is a proc
-/// macro: the graph makes that package's library unit `UnitKind::ProcMacro`). A binary's test
-/// harness is a binary's code, never a proc macro's.
-pub(super) fn is_macro_crate(units: &[Unit<'_>], at: usize) -> bool {
-    let u = &units[at];
-    match &u.kind {
-        UnitKind::ProcMacro => true,
-        UnitKind::Test { bin: None } => units.iter().any(|v| v.package == u.package && v.kind == UnitKind::ProcMacro),
-        UnitKind::Lib
-        | UnitKind::Bin(_)
-        | UnitKind::BuildScript
-        | UnitKind::Test { bin: Some(_) }
-        | UnitKind::IntegrationTest(_)
-        | UnitKind::Example(_)
-        | UnitKind::Bench(_) => false,
-    }
+use crate::guarded::{Guarded, guard};
+
+/// Index the packages whose library is a proc macro once for both sides of the graph.
+pub(super) struct MacroCrates<'a> {
+    packages: Guarded<'a, Set<LockId>>,
 }
 
-/// What `units[at]` is given without naming it (blaze-unit-graph's `implicit`), a proc macro's
-/// library test harness given what the proc macro is: `proc_macro` in its extern prelude, and
-/// the macro side's Rust `std` (a proc macro is never a blaze-edition crate's bstd user).
-pub(super) fn unit_implicit(units: &[Unit<'_>], at: usize) -> Implicit {
-    let u = &units[at];
-    if is_macro_crate(units, at) { implicit(u.edition, &UnitKind::ProcMacro) } else { implicit(u.edition, &u.kind) }
+impl<'a> MacroCrates<'a> {
+    pub(super) fn new(units: &[Unit<'_>], alloc: Alloc<'a>) -> Self {
+        let mut packages = guard(Set::new(), alloc);
+        with alloc = alloc {
+            for u in units {
+                if u.kind == UnitKind::ProcMacro {
+                    packages.0.insert(u.package);
+                }
+            }
+        }
+        Self { packages }
+    }
+
+    /// A proc macro's library harness compiles its code too. A binary harness never does.
+    pub(super) fn is_macro_crate(&self, u: &Unit<'_>) -> bool {
+        match &u.kind {
+            UnitKind::ProcMacro => true,
+            UnitKind::Test { bin: None } => self.packages.0.contains(&u.package),
+            UnitKind::Lib
+            | UnitKind::Bin(_)
+            | UnitKind::BuildScript
+            | UnitKind::Test { bin: Some(_) }
+            | UnitKind::IntegrationTest(_)
+            | UnitKind::Example(_)
+            | UnitKind::Bench(_) => false,
+        }
+    }
+
+    /// Give the harness the same extern prelude and Rust std as the proc macro.
+    pub(super) fn unit_implicit(&self, u: &Unit<'_>) -> Implicit {
+        if self.is_macro_crate(u) { implicit(u.edition, &UnitKind::ProcMacro) } else { implicit(u.edition, &u.kind) }
+    }
 }

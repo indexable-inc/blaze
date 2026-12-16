@@ -7,10 +7,10 @@ use blaze_manifest::lock::{Lock, LockId};
 use blaze_own::Alloc;
 use blaze_toolchain::record::{CrateIn, TargetIn, UnitIn};
 use blaze_toolchain::{Role, ToolchainView, UnitKind as ToolchainKind};
-use blaze_unit_graph::{CfgAtom, Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
+use blaze_unit_graph::{CfgAtom, ExtraUnit, Resolver, Scratch, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind, scratch};
 use edition::PackageEdition;
 
-use super::{Member, Origin, RefusedCrate, UnitsError, unit_crates};
+use super::{Member, Origin, RefusedCrate, UnitsError, unit_crates, unit_key};
 
 /// The workspace member of lock package `id`, at `m<id>` under the workspace.
 fn member(id: u32) -> Member<'static> {
@@ -91,11 +91,11 @@ checksum = "0000000000000000000000000000000000000000000000000000000000000000"
 "#;
 
 fn unit(package: u32, name: &str, kind: UnitKind<'static>, for_host: bool, deps: &[(&str, u32)]) -> Unit<'static> {
-    let mut d = blaze_own::Vec::new_in(a());
+    let mut d = scratch(a());
     for (n, u) in deps {
         d.push(UnitDep { name: t(n), unit: UnitId(*u) });
     }
-    let mut cfg = blaze_own::Vec::new_in(a());
+    let mut cfg = scratch(a());
     cfg.push(CfgAtom::flag("unix", a()));
     Unit {
         package: LockId(package),
@@ -107,7 +107,7 @@ fn unit(package: u32, name: &str, kind: UnitKind<'static>, for_host: bool, deps:
         edition: PackageEdition::of_manifest("2021").expect("an edition"),
         crate_name: t(name),
         root: t("src/lib.rs"),
-        features: blaze_own::Vec::new_in(a()),
+        features: scratch(a()),
         cfg,
         deps: d,
         build_script: None,
@@ -116,9 +116,63 @@ fn unit(package: u32, name: &str, kind: UnitKind<'static>, for_host: bool, deps:
 }
 
 fn graph(units: Vec<Unit<'static>>) -> UnitGraph<'static> {
-    let mut all = blaze_own::Vec::new_in(a());
-    all.extend(units);
-    UnitGraph { units: all, resolver: Resolver::V3, meta: blaze_own::Vec::new_in(a()), left_out: blaze_own::Vec::new_in(a()) }
+    let units = with alloc = a() { Scratch::from_iter(units) };
+    UnitGraph { units, resolver: Resolver::V3, meta: scratch(a()), left_out: scratch(a()) }
+}
+
+#[test]
+fn binary_and_integration_tests_with_the_same_name_have_distinct_keys() {
+    let binary = unit(0, "app", UnitKind::Test { bin: Some(t("demo")) }, false, &[]);
+    let extra = ExtraUnit { name: t("demo"), harness: true, test: true, required_features: scratch(a()) };
+    let integration = unit(0, "app", UnitKind::IntegrationTest(extra), false, &[]);
+    // Keep even the root identical so only the kind distinguishes the two tests.
+    with alloc = a() {
+        assert_ne!(unit_key(&binary, ""), unit_key(&integration, ""));
+    }
+}
+
+#[test]
+fn workspace_unit_keys_cover_syntax_and_blaze_editions() {
+    let key = |edition: &str| {
+        let mut u = unit(0, "app", UnitKind::Lib, false, &[]);
+        u.edition = PackageEdition::of_manifest(edition).expect("an edition");
+        with alloc = a() { unit_key(&u, "") }
+    };
+    let rust_2021 = key("2021");
+    let rust_2024 = key("2024");
+    let blaze = key("blaze-2026.11");
+    assert_ne!(rust_2021, rust_2024);
+    assert_ne!(rust_2021, blaze);
+    assert_ne!(rust_2024, blaze);
+}
+
+#[test]
+fn workspace_unit_keys_cover_the_package_relative_root_crate_name_and_harness() {
+    let mut u = unit(0, "app", UnitKind::Lib, false, &[]);
+    with alloc = a() {
+        let original = unit_key(&u, "");
+        u.root = t("src/other.rs");
+        assert_ne!(original, unit_key(&u, ""));
+        u.root = t("src/lib.rs");
+        u.crate_name = t("app_renamed");
+        assert_ne!(original, unit_key(&u, ""));
+
+        let with_harness = unit(
+            0,
+            "app",
+            UnitKind::IntegrationTest(ExtraUnit { name: t("demo"), harness: true, test: true, required_features: scratch(a()) }),
+            false,
+            &[],
+        );
+        let without_harness = unit(
+            0,
+            "app",
+            UnitKind::IntegrationTest(ExtraUnit { name: t("demo"), harness: false, test: true, required_features: scratch(a()) }),
+            false,
+            &[],
+        );
+        assert_ne!(unit_key(&with_harness, ""), unit_key(&without_harness, ""));
+    }
 }
 
 #[test]

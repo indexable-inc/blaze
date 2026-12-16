@@ -56,7 +56,7 @@ use crate::expansion_records::{Directory, ExpansionRecordsError};
 use crate::facts::Name;
 use crate::guarded::{GuardedVec, guard};
 use crate::items_record::{ExpansionRow, ItemRow, ItemsRecord, ItemsRecordError, Members, ModuleRow, TextOf, TextSpan};
-use crate::names::{RootRead, ScopeRead, VariantHit, World};
+use crate::names::{RootRead, ScopeRead, TraitEntry, VariantHit, World};
 use crate::names_record::{NamesRecord, NamesRecordError, Verified};
 use crate::resolve::{CrateNames, aligned_ref};
 
@@ -745,7 +745,8 @@ fn module_digest(record: &NamesRecord<'_>, module: ItemKey, scope: Option<ScopeV
             // Scope rows are namespace-sorted, with types first.
             for entry in view.bindings().take_while(|entry| entry.ns == Namespace::Types) {
                 if entry.binding.def.kind == DefKind::Trait {
-                    h.id(&entry.binding.def.key.0);
+                    // A glob reader observes visibility even when the trait key stays fixed.
+                    h.id(&entry.binding.def.key.0).std(&entry.binding.vis);
                 }
             }
         }
@@ -1143,7 +1144,7 @@ impl<'w, N: Name, S: ScopeRead<'w, N>> ScopeRead<'w, N> for LoggedScope<'w, S> {
         self.scope.marked(child)
     }
 
-    fn each_trait(self, each: &mut dyn FnMut(ItemKey)) {
+    fn each_trait(self, each: &mut dyn FnMut(TraitEntry)) {
         self.log.put(NameCell::Module { module: self.module });
         self.scope.each_trait(each)
     }

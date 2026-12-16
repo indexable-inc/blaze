@@ -22,10 +22,10 @@
 //! package shares it), a toolchain unit's under `/toolchain/<unit>/` followed by its path in
 //! its crate's pack. [`Origin`] says which, for the caller's `SourceTexts`.
 //!
-//! Keys. A crate's [`CrateItemKey`] is from content alone (rules 21 and 25), never a path: a
-//! workspace unit's package name, version and source as the lock writes them, its kind (and
-//! binary name), its side and its features. A toolchain unit's key covers its pack digest,
-//! unit kind, full manifest edition and features. Macro-side keys use a separate domain.
+//! Keys. A crate's [`CrateItemKey`] is independent of the checkout location (rules 21 and 25). A
+//! workspace unit's key covers the locked package name, version and source, target kind and
+//! name, package-relative root, edition, side and features. A toolchain unit's key covers its
+//! pack digest, unit kind, full manifest edition and features. Macro-side keys use a separate domain.
 //!
 //! cfg. A workspace unit's cfg is [`Unit::cfg`] (the target's atoms, the profile's and the
 //! unit's features) and, for a unit with a build script, its script's `rustc-cfg` atoms once
@@ -356,13 +356,13 @@ fn unit_crates_in<'a>(
     // host by the unit graph: units/macro_crate.rs) is a crate of this list whose dependencies
     // are not: a member's are the macro side's (`macro_side`), a dependency's come from the
     // module store.
-    let macro_code = |at: usize| macro_crate::is_macro_crate(units, at);
+    let macro_crates = macro_crate::MacroCrates::new(units, alloc);
     let target_kind = |u: &Unit<'_>| matches!(u.kind, UnitKind::Lib | UnitKind::Bin(_) | UnitKind::Test { .. } | UnitKind::IntegrationTest(_) | UnitKind::Example(_) | UnitKind::Bench(_));
     for (at, u) in units.iter().enumerate() {
         // A member's test unit is a root too (the graph makes one only when tests are asked:
         // `Ask::tests`): left out, `--tests` solved no unit with `test` in its cfg. A member
         // proc macro's harness is one though it is a host unit.
-        if members.contains_key(&u.package) && ((!u.for_host && target_kind(u)) || (u.kind != UnitKind::ProcMacro && macro_code(at))) {
+        if members.contains_key(&u.package) && ((!u.for_host && target_kind(u)) || (u.kind != UnitKind::ProcMacro && macro_crates.is_macro_crate(u))) {
             todo.0.push(at);
         }
     }
@@ -371,27 +371,28 @@ fn unit_crates_in<'a>(
             continue;
         }
         reached.0[at] = true;
-        if !macro_code(at) {
-            todo.0.extend_from_iter(units[at].deps.iter().map(|d| d.unit.index()));
+        let u = &units[at];
+        if !macro_crates.is_macro_crate(u) {
+            todo.0.extend_from_iter(u.deps.iter().map(|d| d.unit.index()));
         }
     }
     let reached = reached.0.as_slice();
     let kept = |at: usize| {
         let u = &units[at];
-        u.kind == UnitKind::ProcMacro || macro_code(at) || (!u.for_host && target_kind(u))
+        macro_crates.is_macro_crate(u) || (!u.for_host && target_kind(u))
     };
-    let blaze = units.iter().enumerate().any(|(at, _)| reached[at] && kept(at) && matches!(macro_crate::unit_implicit(units, at).std, StdIs::Bstd(_)));
+    let blaze = units.iter().enumerate().any(|(at, u)| reached[at] && kept(at) && matches!(macro_crates.unit_implicit(u).std, StdIs::Bstd(_)));
     // The program's own need of Rust's std is its own edge; a toolchain crate's is its row's
     // (blaze_toolchain::implied): std is listed iff a crate of the closure names it.
     let rust_std = units
         .iter()
         .enumerate()
-        .any(|(at, _)| reached[at] && kept(at) && matches!(macro_crate::unit_implicit(units, at).std, StdIs::Rust));
+        .any(|(at, u)| reached[at] && kept(at) && matches!(macro_crates.unit_implicit(u).std, StdIs::Rust));
     let rust_test = units.iter().enumerate().any(|(at, u)| {
         reached[at]
             && kept(at)
-            && !macro_code(at)
-            && matches!(macro_crate::unit_implicit(units, at).std, StdIs::Rust)
+            && !macro_crates.is_macro_crate(u)
+            && matches!(macro_crates.unit_implicit(u).std, StdIs::Rust)
             && matches!(u.kind, UnitKind::Bench(_) | UnitKind::Test { .. } | UnitKind::IntegrationTest(_))
     });
 
@@ -419,7 +420,7 @@ fn unit_crates_in<'a>(
         let mut deps = GuardedVec::new_in(alloc);
         // A proc macro's code's dependencies are the host's, not in this list (a member's are
         // pointed at the macro side's copies by `macro_side`).
-        if !macro_code(at) {
+        if !macro_crates.is_macro_crate(u) {
             for d in u.deps.iter() {
                 let to = at_of[d.unit.index()];
                 if to == usize::MAX {
@@ -435,7 +436,7 @@ fn unit_crates_in<'a>(
                 deps.push((d.name.as_str(), to));
             }
             if let Some(tc_test) = test_crate {
-                if matches!(macro_crate::unit_implicit(units, at).std, StdIs::Rust)
+                if matches!(macro_crates.unit_implicit(u).std, StdIs::Rust)
                     && matches!(u.kind, UnitKind::Bench(_) | UnitKind::Test { .. } | UnitKind::IntegrationTest(_))
                     && !deps.iter().any(|(n, _)| *n == "test")
                 {
@@ -455,7 +456,7 @@ fn unit_crates_in<'a>(
             edition: edition_of(u.edition.syntax),
             // A proc macro's library test harness is given what the proc macro is (`proc_macro`
             // in its extern prelude): units/macro_crate.rs, the one rule.
-            implicit: macro_crate::unit_implicit(units, at),
+            implicit: macro_crates.unit_implicit(u),
             root,
             shown_from: base,
             seen: members.get(&u.package).copied().unwrap_or(SeenRoot::Package),
@@ -471,7 +472,7 @@ fn unit_crates_in<'a>(
     let mut refused = GuardedVec::new_in(alloc);
     let macro_from = crates.len();
     let mut built_for_macro = GuardedVec::new_in(alloc);
-    macro_side::add_macro_side(graph, lock, members, toolchain, at_of, &mut crates, &mut build_scripts, &mut refused, &mut built_for_macro)?;
+    macro_side::add_macro_side(graph, &macro_crates, lock, members, toolchain, at_of, &mut crates, &mut build_scripts, &mut refused, &mut built_for_macro)?;
     built_for_macro.sort_unstable();
     built_for_macro.dedup();
     Ok(UnitCrates { crates, sysroot, toolchain: first, build_scripts, refused, macro_from, built_for_macro, alloc })
@@ -612,26 +613,56 @@ fn toolchain_crates<'a>(
     Ok((sysroot, test_crate))
 }
 
-/// A workspace unit's key: its package as the lock writes it, its kind, side and features.
+/// Diagnostic names group multiple kinds under "test". Keys must distinguish them.
+fn unit_kind_tag(kind: &UnitKind<'_>) -> u8 {
+    match kind {
+        UnitKind::Lib => 1,
+        UnitKind::ProcMacro => 2,
+        UnitKind::Bin(_) => 3,
+        UnitKind::BuildScript => 4,
+        UnitKind::Test { bin: None } => 5,
+        UnitKind::Test { bin: Some(_) } => 6,
+        UnitKind::IntegrationTest(_) => 7,
+        UnitKind::Example(_) => 8,
+        UnitKind::Bench(_) => 9,
+    }
+}
+
+fn syntax_edition_tag(e: edition::Edition) -> u8 {
+    match e {
+        edition::Edition::Edition2015 => 0,
+        edition::Edition::Edition2018 => 1,
+        edition::Edition::Edition2021 => 2,
+        edition::Edition::Edition2024 => 3,
+    }
+}
+
+/// The package, target, full edition, side and features of one workspace unit.
 fn unit_key(u: &Unit<'_>, source: &str) -> CrateItemKey using alloc: Alloc<'_> {
     let mut bytes = guard(Vec::new(), alloc);
-    let bin = match &u.kind {
+    let (bin, harness) = match &u.kind {
         // A binary's test unit is keyed by its binary too: two of one package are two crates.
-        UnitKind::Bin(name) | UnitKind::Test { bin: Some(name) } => name.as_str(),
-        // Two integration tests (or examples, benches) of one package are two crates.
-        UnitKind::IntegrationTest(x) | UnitKind::Example(x) | UnitKind::Bench(x) => x.name.as_str(),
-        UnitKind::Lib | UnitKind::ProcMacro | UnitKind::BuildScript | UnitKind::Test { bin: None } => "",
+        UnitKind::Bin(name) | UnitKind::Test { bin: Some(name) } => (name.as_str(), 0u8),
+        // Two integration tests (or examples, benches) of one package are two crates, and
+        // toggling `harness` changes whether `cfg(test)` and the test runner are injected.
+        UnitKind::IntegrationTest(x) | UnitKind::Example(x) | UnitKind::Bench(x) => (x.name.as_str(), u8::from(x.harness)),
+        UnitKind::Lib | UnitKind::ProcMacro | UnitKind::BuildScript | UnitKind::Test { bin: None } => ("", 0u8),
     };
-    for part in [u.name.as_str(), u.version.as_str(), source, kind_name(&u.kind), bin] {
+    bytes.0.push(unit_kind_tag(&u.kind));
+    bytes.0.push(harness);
+    for part in [u.name.as_str(), u.crate_name.as_str(), u.version.as_str(), source, bin, u.root.as_str()] {
         bytes.0.extend_from_slice(part.as_bytes());
         bytes.0.push(0);
     }
+    bytes.0.push(syntax_edition_tag(u.edition.syntax));
+    bytes.0.extend_from_slice(u.edition.blaze.map_or("", edition::BlazeEdition::manifest).as_bytes());
+    bytes.0.push(0);
     bytes.0.push(u8::from(u.for_host));
     for f in u.features.iter() {
         bytes.0.extend_from_slice(f.as_bytes());
         bytes.0.push(0);
     }
-    CrateItemKey(ContentId::of("blaze workspace unit 1", bytes.0.as_slice()))
+    CrateItemKey(ContentId::of("blaze workspace unit 2", bytes.0.as_slice()))
 }
 
 /// `prefix` followed by `n` and a `/`.
