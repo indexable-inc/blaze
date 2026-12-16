@@ -1,0 +1,48 @@
+{
+  "crate": "blaze-text",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3926,
+  "fixed": [
+    {
+      "pr": 3926,
+      "lane": "H48",
+      "severity": "P0",
+      "summary": "Eliminate unaligned reflected field references, UnsafeCell/ManuallyDrop UB, and type-name-based enum payload selection in debug.rs",
+      "mechanism": "Prevented forming unaligned references to packed/reflected fields and unsafe inspection of UnsafeCell/ManuallyDrop contents; replaced type-name-based enum payload selection with typed Option/Result matches; aligned packed-field counting/writing behavior and propagated reflected Debug formatting failures.",
+      "files": [
+        "crates/blaze-text/src/debug.rs"
+      ]
+    },
+    {
+      "pr": 3926,
+      "lane": "H48",
+      "severity": "P1",
+      "summary": "Harden reflection depth, output counting, float/separator parsing, edit-distance banding, radix/padding formatting, and big-int overflow",
+      "mechanism": "Bounded recursive reflection to 64 frames and checked output counts in debug.rs/put.rs; widened long-decimal exponent arithmetic in parse.rs/float/parse.rs; eliminated quadratic float-prefix rescanning and non-advancing sep_by loops in parse.rs; banded edit distance to reachable diagonals in edit.rs; guarded invalid radix shifts and streamed long padding in write.rs; prevented silent high-limb truncation in big.rs; tightened ASCII invariants and exhaustive matching.",
+      "files": [
+        "crates/blaze-text/src/ascii.rs",
+        "crates/blaze-text/src/big.rs",
+        "crates/blaze-text/src/debug.rs",
+        "crates/blaze-text/src/edit.rs",
+        "crates/blaze-text/src/float/parse.rs",
+        "crates/blaze-text/src/lib.rs",
+        "crates/blaze-text/src/parse.rs",
+        "crates/blaze-text/src/parse/quoted.rs",
+        "crates/blaze-text/src/put.rs",
+        "crates/blaze-text/src/tests.rs",
+        "crates/blaze-text/src/write.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Core #![no_std] text formatting/parsing/reflection crate; Wave-3 audit and adversarial review complete."
+  },
+  "conclusions": [
+    "Reflected Debug formatting in debug.rs is alignment-safe, avoids UnsafeCell/ManuallyDrop UB, bounds recursion to 64 frames, and propagates errors (#3926).",
+    "Float/separator parsing, bounded edit distance, radix/padding formatting, and big-int arithmetic are overflow-safe and free of quadratic rescans (#3926)."
+  ]
+}

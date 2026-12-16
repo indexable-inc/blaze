@@ -1,8 +1,8 @@
 {
   "crate": "syntax-tree",
-  "status": "dirty",
-  "wave": 2,
-  "last_pr": 3881,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3926,
   "fixed": [
     {
       "pr": 3881,
@@ -14,15 +14,47 @@
         "crates/syntax-tree/src/cursor.rs",
         "crates/syntax-tree/src/view.rs"
       ]
+    },
+    {
+      "pr": 3926,
+      "lane": "H48",
+      "severity": "P0",
+      "summary": "Reject nested lazy expanders in flat/image.rs to prevent stack exhaustion on malformed images",
+      "mechanism": "Rejected nested lazy expanders before recursive decoding in FlatTree image loading.",
+      "files": [
+        "crates/syntax-tree/src/flat/image.rs"
+      ]
+    },
+    {
+      "pr": 3926,
+      "lane": "H48",
+      "severity": "P1",
+      "summary": "Harden flat/image.rs layout/topology/UTF-8 validation, block allocation, flat splices, empty-branch token traversal, pointer search, and SyntaxText slicing",
+      "mechanism": "Validated canonical column layout/alignment/overlap/overflow, complete preorder parent/cycle/subtree topology, ranks/tags/side-tables/UTF-8/error-records in flat/image.rs; enforced aligned checked layouts in flat/block.rs; hardened UTF-8 sourced tokens, release-mode splices, and lazy expander compatibility in flat.rs; fixed empty-branch token traversal in cursor.rs/view.rs, bounded empty-range pointer search in ast.rs, and checked SyntaxText slicing in syntax_text.rs; removed finite-enum wildcards and #[allow] attributes.",
+      "files": [
+        "crates/syntax-tree/src/ast.rs",
+        "crates/syntax-tree/src/cursor.rs",
+        "crates/syntax-tree/src/flat.rs",
+        "crates/syntax-tree/src/flat/block.rs",
+        "crates/syntax-tree/src/flat/budget.rs",
+        "crates/syntax-tree/src/flat/image.rs",
+        "crates/syntax-tree/src/lib.rs",
+        "crates/syntax-tree/src/syntax_text.rs",
+        "crates/syntax-tree/src/utility_types.rs",
+        "crates/syntax-tree/src/view.rs",
+        "crates/syntax-tree/src/view/tests.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Clean low-level green/red tree crate; pending clean sign-off."
+    "notes": "Clean low-level packed/cursor/view syntax tree crate; Wave-3 audit and adversarial review complete."
   },
   "conclusions": [
-    "Cursor and view traversals in syntax-tree are iterative and stack-safe (#3881)."
+    "Cursor and view traversals in syntax-tree are iterative and stack-safe (#3881, #3926).",
+    "flat/image.rs validates nested lazy expanders, canonical column alignment/overlap/overflow, full preorder topology, ranks/tags, UTF-8 boundaries, and error records before exposing FlatTree (#3926).",
+    "SyntaxText slicing, flat block allocations, sourced tokens, splices, and empty-range pointer lookup are bounds- and UTF-8-checked (#3926)."
   ]
 }

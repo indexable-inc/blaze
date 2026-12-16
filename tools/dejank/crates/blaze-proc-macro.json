@@ -1,8 +1,8 @@
 {
   "crate": "blaze-proc-macro",
-  "status": "dirty",
-  "wave": 2,
-  "last_pr": 3881,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3926,
   "fixed": [
     {
       "pr": 3866,
@@ -29,17 +29,90 @@
       "files": [
         "crates/blaze-proc-macro/src/script.rs"
       ]
+    },
+    {
+      "pr": 3926,
+      "lane": "H48",
+      "severity": "P0",
+      "summary": "Fix run-directory deletion validation, concurrent in-process callback context races, and unsafe derive default-field bypasses",
+      "mechanism": "Validated run-directory keys before recursive deletion in native_facts.rs; serialized in-process comptime script loading through callback cleanup with hardened library admission in comptime_script.rs; rejected unsupported default expressions that could hide subsequent fields from unsafe derive checks in comptime_patch.rs.",
+      "files": [
+        "crates/blaze-proc-macro/src/comptime_patch.rs",
+        "crates/blaze-proc-macro/src/comptime_script.rs",
+        "crates/blaze-proc-macro/src/native_facts.rs"
+      ]
+    },
+    {
+      "pr": 3926,
+      "lane": "H48",
+      "severity": "P1",
+      "summary": "Harden server/worker/host/hook/module/jobserver/record/table/sandbox/VFS/dep_mount/spawn_route and script/native-C/clang/comptime/patches invariants, cache keys, and quadratic cliffs",
+      "mechanism": "Fixed server literal/span/handle/delimiter handling, confined_worker EOF/coalesced-frame/partial-write handling, host/module/record/native_c_tasks/native_setting/native_unit/probe_clang/script_probes cache and Darwin SDK/sysroot keys, jobserver shutdown/lease races, record publication/repair races (HOST_VERSION=9) and spawn_records miss serialization, table/hook/sandbox/script_sandbox/spawn_route/patches quadratic cliffs, VFS 64-bit offsets/cookies, dep_mount digest verification, sandbox special-file rejection and directory-transition invalidation, clang_shelf extraction/symlink/tmp safety, and inproc_eval/patches soundness; removed finite-enum wildcards.",
+      "files": [
+        "crates/blaze-proc-macro/src/clang_shelf.rs",
+        "crates/blaze-proc-macro/src/comptime_patch.rs",
+        "crates/blaze-proc-macro/src/comptime_script.rs",
+        "crates/blaze-proc-macro/src/comptime_script_tests.rs",
+        "crates/blaze-proc-macro/src/confined_worker.rs",
+        "crates/blaze-proc-macro/src/hook.rs",
+        "crates/blaze-proc-macro/src/host.rs",
+        "crates/blaze-proc-macro/src/jobserver.rs",
+        "crates/blaze-proc-macro/src/jobserver_tests.rs",
+        "crates/blaze-proc-macro/src/machine.rs",
+        "crates/blaze-proc-macro/src/module.rs",
+        "crates/blaze-proc-macro/src/native_c.rs",
+        "crates/blaze-proc-macro/src/native_c_tasks.rs",
+        "crates/blaze-proc-macro/src/native_facts.rs",
+        "crates/blaze-proc-macro/src/native_script.rs",
+        "crates/blaze-proc-macro/src/native_setting.rs",
+        "crates/blaze-proc-macro/src/native_setting_tests.rs",
+        "crates/blaze-proc-macro/src/native_unit.rs",
+        "crates/blaze-proc-macro/src/patches/async_trait.rs",
+        "crates/blaze-proc-macro/src/patches/build_scripts.rs",
+        "crates/blaze-proc-macro/src/patches/clap_derive.rs",
+        "crates/blaze-proc-macro/src/patches/derive_more.rs",
+        "crates/blaze-proc-macro/src/patches/inproc_eval.rs",
+        "crates/blaze-proc-macro/src/patches/inproc_eval/lex.rs",
+        "crates/blaze-proc-macro/src/patches/inproc_eval/parse.rs",
+        "crates/blaze-proc-macro/src/patches/mod.rs",
+        "crates/blaze-proc-macro/src/patches/num_enum_derive.rs",
+        "crates/blaze-proc-macro/src/patches/pin_project.rs",
+        "crates/blaze-proc-macro/src/patches/strum_macros.rs",
+        "crates/blaze-proc-macro/src/patches/tests.rs",
+        "crates/blaze-proc-macro/src/patches/tokio_macros.rs",
+        "crates/blaze-proc-macro/src/patches/tracing_attrs.rs",
+        "crates/blaze-proc-macro/src/patches/zerocopy_derive.rs",
+        "crates/blaze-proc-macro/src/probe_clang.rs",
+        "crates/blaze-proc-macro/src/record.rs",
+        "crates/blaze-proc-macro/src/record_tests.rs",
+        "crates/blaze-proc-macro/src/sandbox.rs",
+        "crates/blaze-proc-macro/src/sandbox/seen_env.rs",
+        "crates/blaze-proc-macro/src/script.rs",
+        "crates/blaze-proc-macro/src/script_probes.rs",
+        "crates/blaze-proc-macro/src/script_sandbox.rs",
+        "crates/blaze-proc-macro/src/script_sandbox/dep_mount.rs",
+        "crates/blaze-proc-macro/src/script_sandbox/dep_mount/native.rs",
+        "crates/blaze-proc-macro/src/script_tests.rs",
+        "crates/blaze-proc-macro/src/script_unit.rs",
+        "crates/blaze-proc-macro/src/server.rs",
+        "crates/blaze-proc-macro/src/spawn_records.rs",
+        "crates/blaze-proc-macro/src/spawn_route.rs",
+        "crates/blaze-proc-macro/src/spawn_route_tests.rs",
+        "crates/blaze-proc-macro/src/table.rs",
+        "crates/blaze-proc-macro/src/vfs.rs",
+        "crates/blaze-proc-macro/src/wire.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Two waves landed (#3866, #3881); awaiting final clean sign-off check."
+    "notes": "Three waves landed (#3866, #3881, #3926); core protocol/sandbox/worker and script/native/clang/comptime/patches audited and adversarially reviewed across all 52 touched files."
   },
   "conclusions": [
-    "comptime_script reads are TOCTOU-free and edition/provenance keys are complete (#3866).",
-    "Server::import runs in O(N) without quadratic rescanning (#3866).",
-    "script.rs --target --print=cfg host/target split-brain was unified in H18 (#3881)."
+    "comptime_script reads are TOCTOU-free, edition/provenance keys are complete, and in-process callback contexts are serialized through cleanup (#3866, #3926).",
+    "Server::import runs in O(N) and server/confined_worker/record/table/sandbox/VFS/dep_mount/spawn_route enforce strict framing, digest verification, and non-quadratic tracking (#3866, #3926).",
+    "script.rs, native_*, clang_shelf, probe_clang, comptime_patch, and patches/* enforce complete cache/SDK/sysroot keys, validated paths/deletions, and sound derive/patch guards (#3881, #3926)."
   ]
 }
