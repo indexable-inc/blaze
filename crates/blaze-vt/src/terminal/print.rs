@@ -24,7 +24,7 @@ fn width_effect(prev: u32, cp: u32) -> WidthEffect {
     }
     match char::from_u32(cp).and_then(blaze_unicode::char_width) {
         Some(0) => WidthEffect::NoChange,
-        _ => WidthEffect::Wide,
+        Some(_) | None => WidthEffect::Wide,
     }
 }
 
@@ -64,12 +64,19 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
         let cols = self.cols;
         let region = self.region;
         let wrap = self.modes.get(Mode::Wraparound);
-        let x = self.scr().cursor.x;
-        let right_limit = if x > region.right { cols } else { region.right + 1 };
+        let s = self.scr();
+        let mut right_limit = if s.cursor.x > region.right { cols } else { region.right + 1 };
+        // A resize can move the pending cell away from the right edge.
+        // Resolve the deferred advance before locating a grapheme's base.
+        if s.cursor.pending_wrap && s.cursor.x < right_limit - 1 {
+            s.cursor.x += 1;
+            s.cursor.pending_wrap = false;
+        }
+        let has_base = s.cursor.x > 0 || s.cursor.pending_wrap;
 
         if c > 255
             && self.modes.get(Mode::GraphemeCluster)
-            && x > 0
+            && has_base
             && self.print_grapheme(c, right_limit)
         {
             return;
@@ -81,13 +88,16 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
                 return;
             }
             let s = self.scr();
-            let left = if wrap && s.cursor.pending_wrap { 0 } else { 1 };
+            let left = if s.cursor.pending_wrap { 0 } else { 1 };
             if s.cursor.x == 0 && left == 1 {
                 return;
             }
             let r = s.cursor_r();
             let mut px = s.cursor.x - left;
             if s.pages.cell(r, px).wide() == Wide::SpacerTail {
+                if px == 0 {
+                    return;
+                }
                 px -= 1;
             }
             let prev = s.pages.cell(r, px);
@@ -106,42 +116,34 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
         self.previous_char = Some(c);
         if self.scr().cursor.pending_wrap && wrap {
             self.print_wrap();
+            right_limit = region.right + 1;
         }
-        if self.modes.get(Mode::Insert) && self.scr().cursor.x + width < cols {
+        let wide = width == 2 && right_limit - region.left > 1;
+        if wide && self.scr().cursor.x == right_limit - 1 {
+            if !wrap {
+                return;
+            }
+            let spacer = if right_limit == cols { Wide::SpacerHead } else { Wide::Narrow };
+            self.scr().mark_cursor_dirty();
+            self.scr().print_cell(0, spacer);
+            self.print_wrap();
+            right_limit = region.right + 1;
+        }
+        // Insert on the destination row, after any wide-character wrap.
+        if self.modes.get(Mode::Insert) && self.scr().cursor.x + width < right_limit {
             self.insert_blanks(width);
         }
-        if width == 1 {
-            let s = self.scr();
-            s.mark_cursor_dirty();
-            s.print_cell(c, Wide::Narrow);
-        } else if right_limit - region.left > 1 {
-            if self.scr().cursor.x == right_limit - 1 {
-                if !wrap {
-                    return;
-                }
-                if right_limit == cols {
-                    let s = self.scr();
-                    s.cursor_row_mut().wrap = true;
-                    s.print_cell(0, Wide::SpacerHead);
-                } else {
-                    self.scr().print_cell(0, Wide::Narrow);
-                }
-                self.print_wrap();
-            }
-            let s = self.scr();
-            s.mark_cursor_dirty();
+        let s = self.scr();
+        s.mark_cursor_dirty();
+        if wide {
             s.print_cell(c, Wide::Wide);
             s.cursor.x += 1;
             s.print_cell(0, Wide::SpacerTail);
         } else {
-            let s = self.scr();
-            s.mark_cursor_dirty();
-            s.print_cell(0, Wide::Narrow);
+            s.print_cell(if width == 1 { c } else { 0 }, Wide::Narrow);
         }
-        let s = self.scr();
-        if s.cursor.x == right_limit - 1 {
-            s.cursor.pending_wrap = true;
-        } else {
+        s.cursor.pending_wrap = s.cursor.x == right_limit - 1;
+        if !s.cursor.pending_wrap {
             s.cursor.x += 1;
         }
     }
@@ -151,6 +153,7 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
     fn print_grapheme(&mut self, c: u32, right_limit: usize) -> bool {
         let wrap = self.modes.get(Mode::Wraparound);
         let cols = self.cols;
+        let margin = self.region.right;
         let s = self.scr();
         let x = s.cursor.x;
         let left = if wrap {
@@ -161,11 +164,13 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
             usize::from(s.cursor_cell().codepoint() == 0)
         };
         let r = s.cursor_r();
-        let mut pl = left;
-        if s.pages.cell(r, x - left).wide() == Wide::SpacerTail {
-            pl = left + 1;
+        let Some(mut px) = x.checked_sub(left) else { return false };
+        if s.pages.cell(r, px).wide() == Wide::SpacerTail {
+            if px == 0 {
+                return false;
+            }
+            px -= 1;
         }
-        let mut px = x - pl;
         let mut pr = r;
         let prev = s.pages.cell(r, px);
         if prev.codepoint() == 0 {
@@ -185,36 +190,40 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
         match width_effect(cps[n - 1], c) {
             WidthEffect::Ignore => return true,
             WidthEffect::Wide if prev.wide() != Wide::Wide => {
-                s.cursor.x -= pl;
+                if cols == 1 || (px == right_limit - 1 && !wrap) {
+                    return true;
+                }
+                // The pen and charset may have changed since the base was
+                // printed. Hold its attributes across a possible scroll.
+                let pen = s.cursor;
+                let charset = core::mem::take(&mut s.charset);
+                let style = prev.style_id();
+                let link = s.cell_link(prev);
+                s.styles.add(style, 1);
+                s.links.add(link);
+                s.cursor.style = *s.style(style);
+                s.cursor.style_id = style;
+                s.cursor.hyperlink = link;
+                s.cursor.protected = prev.protected();
+                s.cursor.semantic = prev.semantic();
+                s.cursor.x = px;
                 if s.cursor.x == right_limit - 1 {
-                    if !wrap {
-                        return true;
-                    }
                     let row_wrap = right_limit == cols;
                     if row_wrap {
                         s.cursor_row_mut().wrap = true;
                     }
-                    let prev_cp = prev.codepoint();
-                    if prev.has_grapheme() {
-                        let mut head = prev;
-                        head.set_wide(if row_wrap { Wide::SpacerHead } else { Wide::Narrow });
-                        head.set_codepoint(0);
-                        s.pages.set_cell(r, px, head);
-                        self.print_wrap();
-                        let s = self.scr();
-                        s.print_cell(prev_cp, Wide::Wide);
-                        let nr = s.cursor_r();
-                        if nr > 0 {
-                            s.move_graphemes(nr - 1, right_limit - 1, nr, s.cursor.x);
-                        }
-                    } else {
-                        s.print_cell(0, if row_wrap { Wide::SpacerHead } else { Wide::Narrow });
-                        self.print_wrap();
-                        self.scr().print_cell(prev_cp, Wide::Wide);
-                    }
+                    // The source may be pruned by the wrap, or the cursor may
+                    // stay on the same row. Replay the cluster we already copied.
+                    s.mark_cursor_dirty();
+                    s.print_cell(0, if row_wrap { Wide::SpacerHead } else { Wide::Narrow });
+                    self.print_wrap();
                     let s = self.scr();
+                    s.print_cell(cps[0], Wide::Wide);
                     pr = s.cursor_r();
                     px = s.cursor.x;
+                    for &cp in &cps[1..n] {
+                        s.append_grapheme(pr, px, cp);
+                    }
                 } else {
                     let mut w = prev;
                     w.set_wide(Wide::Wide);
@@ -223,9 +232,12 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
                 let s = self.scr();
                 s.cursor.x += 1;
                 s.print_cell(0, Wide::SpacerTail);
-                if s.cursor.x == right_limit - 1 {
-                    s.cursor.pending_wrap = true;
-                } else {
+                s.styles.release(style, 1);
+                s.links.release(link);
+                s.charset = charset;
+                s.cursor = crate::screen::Cursor { x: s.cursor.x, y: s.cursor.y, ..pen };
+                s.cursor.pending_wrap = s.cursor.x == margin || s.cursor.x == cols - 1;
+                if !s.cursor.pending_wrap {
                     s.cursor.x += 1;
                 }
             }
@@ -233,17 +245,18 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
                 let mut nw = prev;
                 nw.set_wide(Wide::Narrow);
                 s.pages.set_cell(r, px, nw);
-                let tx = x - (pl - 1);
-                let mut tail = s.pages.cell(r, tx);
-                tail.set_wide(Wide::Narrow);
-                s.pages.set_cell(r, tx, tail);
-                if s.cursor.x == right_limit - 1 {
-                    s.cursor.pending_wrap = false;
-                } else {
-                    s.cursor.x -= 1;
+                let tx = px + 1;
+                if tx < cols {
+                    let mut tail = s.pages.cell(r, tx);
+                    if tail.wide() == Wide::SpacerTail {
+                        tail.set_wide(Wide::Narrow);
+                        s.pages.set_cell(r, tx, tail);
+                    }
                 }
+                s.cursor.x = tx.min(right_limit - 1);
+                s.cursor.pending_wrap = px == right_limit - 1;
             }
-            _ => {}
+            WidthEffect::Wide | WidthEffect::Narrow | WidthEffect::NoChange => {}
         }
         let s = self.scr();
         s.mark_cursor_dirty();

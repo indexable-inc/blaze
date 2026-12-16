@@ -161,7 +161,7 @@ pub(crate) fn zig_parse_int(buf: &[u8], min: i64, max: i64) -> Option<i64> {
     let (neg, digits) = match buf.first() {
         Some(b'+') => (false, &buf[1..]),
         Some(b'-') => (true, &buf[1..]),
-        _ => (false, buf),
+        Some(_) | None => (false, buf),
     };
     let bound = if neg { min.unsigned_abs() } else { max.unsigned_abs() };
     let mag = zig_parse_unsigned(digits, 10, bound)?;

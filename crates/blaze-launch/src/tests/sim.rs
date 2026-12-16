@@ -98,6 +98,45 @@ const DEEPEST: usize = 6;
 const CONFIG: Config =
     Config { slots: SLOTS, area: 1 << 20, page: 256, gate_head: 16, gate_entry: 16, gate_align: 16 };
 
+#[test]
+fn gate_overflow_refuses_the_entire_edit() {
+    let binds = [super::bind(0, 16), super::bind(1, 16)];
+    for gate_entry in [u64::MAX, u64::MAX / 2] {
+        let mut launch = Launch::new(Config { gate_entry, ..CONFIG }, alloc()).expect("valid config");
+        let mut out = Vec::new_in(alloc());
+        launch.declare(CONFIG.slots, &mut out).expect("declared");
+        out.clear();
+        let before = super::seen(&launch);
+        assert_eq!(
+            launch.stage(&super::edit(1, &binds, true), &mut out),
+            Err(Error::Full { need: u64::MAX, room: CONFIG.area })
+        );
+        assert!(out.is_empty());
+        assert_eq!(super::seen(&launch), before);
+    }
+}
+
+#[test]
+fn page_counts_and_alignment_must_fit() {
+    for (limit, page) in [(u64::MAX, 1), (1u64 << 32, 1u64 << 32)] {
+        assert!(matches!(crate::area::Area::new(limit, page, alloc()), Err(Error::Config { .. })));
+    }
+    let config = Config { gate_align: CONFIG.page * 2, ..CONFIG };
+    assert!(matches!(Launch::new(config, alloc()), Err(Error::Config { .. })));
+    let (mut launch, mut out) = super::core();
+    let binds = [Bind { align: CONFIG.page * 2, ..super::bind(0, 16) }];
+    assert!(matches!(launch.stage(&super::edit(1, &binds, false), &mut out), Err(Error::Code { .. })));
+    assert!(out.is_empty());
+
+    let room = launch.room();
+    let binds = [super::bind(0, 1), super::bind(1, room - 1)];
+    assert_eq!(
+        launch.stage(&super::edit(2, &binds, false), &mut out),
+        Err(Error::Full { need: room + 15, room })
+    );
+    assert!(out.is_empty());
+}
+
 /// One step of the schedule. A step that does not apply where the machine is does nothing,
 /// so any list is a run.
 #[derive(Clone, Copy, Debug)]
@@ -509,7 +548,13 @@ impl Sim {
                     .iter()
                     .filter_map(|it| match it {
                         Write::Place { range, .. } => Some(*range),
-                        _ => None,
+                        Write::Gate { .. }
+                        | Write::GateEntry { .. }
+                        | Write::Slot { .. }
+                        | Write::Commit { .. }
+                        | Write::Epoch { .. }
+                        | Write::Forget { .. }
+                        | Write::Decommit { .. } => None,
                     })
                     .collect();
                 self.staged =
@@ -596,10 +641,10 @@ impl Sim {
             if let Some(body) = actor.stack.iter().find(|it| self.freed.contains(it)) {
                 return Err(found(Kind::Freed, format!("thread {thread} has a frame in {body:?}, which was freed")));
             }
-            if let At::Gate { gate, .. } = actor.at
-                && self.freed.contains(&gate)
-            {
-                return Err(found(Kind::Freed, format!("thread {thread} is in the gate {gate:?}, freed")));
+            if let At::Gate { gate, .. } = actor.at {
+                if self.freed.contains(&gate) {
+                    return Err(found(Kind::Freed, format!("thread {thread} is in the gate {gate:?}, freed")));
+                }
             }
         }
         Ok(())

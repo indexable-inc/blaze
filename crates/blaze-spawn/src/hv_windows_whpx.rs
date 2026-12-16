@@ -8,7 +8,7 @@
 //!
 //! Safety invariants enforced by construction:
 //! - Zero `unsafe` code in this module (`#![forbid(unsafe_code)]`).
-//! - Every guest RAM mapping is validated by [`HypervisorMemoryPolicy::windows_whpx_v1`] and
+//! - Every guest RAM mapping is validated by the 4 KiB WHPX [`HypervisorMemoryPolicy`] and
 //!   backed exclusively by `AnonymousPrivateGuestRam` (`VirtualAlloc(..., PAGE_READWRITE)`).
 //! - [`WhpxGuestMemoryVm`] drops `WhvPartition` strictly before `VirtualFree`.
 
@@ -18,6 +18,7 @@ use blaze_sys::hv_pure::{
     HV_PAGE_SIZE_4K, HvAarch64Regs, HvExit, HvMemoryAccess, HvStepControl,
 };
 use blaze_sys::hv_windows_whpx::{WHV_ARM64_REG_VBAR_EL1, WhpxError, WhpxGuestMemoryVm};
+use blaze_sys::windows::whpx::WhvError;
 
 use crate::el1_stub::{
     EL1_STUB_GPA, EL1_STUB_PAGE_SIZE, El1BootRegisters, build_el1_stub_page,
@@ -29,6 +30,7 @@ const EL1_VECTOR_STRIDE_U64: u64 = 128;
 const EL1_VECTOR_TABLE_LEN_U64: u64 = 16 * EL1_VECTOR_STRIDE_U64;
 use crate::linux_sentry::{LinuxSentry, SentryEffect, TrapInput};
 use crate::linux_vm::{Aarch64Regs, NetOp, NetReply};
+use crate::request::{MACHINE_V1, Machine};
 use crate::sentry::{
     GuestRegionRequest, GuestStage2Access, HostBackingSource, HostPageProt,
     HypervisorMemoryPolicy, MemoryPolicyError,
@@ -37,13 +39,13 @@ use crate::sentry::{
 /// Typed failure returned by [`WhpxLinuxDriver`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WhpxDriverError {
-    /// Requested guest RAM size is smaller than the 4 KiB EL1 stub page or unaligned.
+    /// Invalid RAM extent, mapping range, or reserved EL1 page.
     InvalidRamSize,
-    /// [`HypervisorMemoryPolicy::windows_whpx_v1`] refused the requested GPA mapping.
+    /// [`HypervisorMemoryPolicy`] refused the requested GPA mapping.
     Policy(MemoryPolicyError),
     /// Windows Hypervisor Platform (`WHPX`) is unavailable on this host.
     HypervisorUnavailable,
-    /// Underlying `WinHvPlatform.dll` or `VirtualAlloc` error code.
+    /// Platform failure or unsupported virtual processor exit.
     WhpxFailed,
     /// Run loop exhausted `max_exits` without guest exit or fault.
     ExitLimitExceeded,
@@ -55,7 +57,10 @@ impl From<WhpxError> for WhpxDriverError {
     fn from(err: WhpxError) -> WhpxDriverError {
         match err {
             WhpxError::HypervisorUnavailable => WhpxDriverError::HypervisorUnavailable,
-            WhpxError::Whv(_) => WhpxDriverError::WhpxFailed,
+            WhpxError::Whv(WhvError::Range(_)) => WhpxDriverError::InvalidRamSize,
+            WhpxError::Whv(WhvError::HResult(_) | WhvError::InvalidArgs | WhvError::Os(_)) => {
+                WhpxDriverError::WhpxFailed
+            }
             WhpxError::ExitLimitExceeded => WhpxDriverError::ExitLimitExceeded,
         }
     }
@@ -82,15 +87,26 @@ pub struct WhpxLinuxDriver {
 }
 
 impl WhpxLinuxDriver {
-    /// Allocates `ram_bytes` (must be >= 4 KiB and 4 KiB aligned) of private anonymous
+    /// Allocates `ram_bytes` (4 KiB aligned, from 4 KiB to the machine memory limit) of private anonymous
     /// non-executable host RAM, creates a WHPX partition, installs the 4 KiB kernel-less EL1
     /// vector + boot trampoline page at [`EL1_STUB_GPA`], and maps it `R+X` in guest GPA space.
     pub fn new(ram_bytes: usize) -> Result<WhpxLinuxDriver, WhpxDriverError> {
         let mask = usize::try_from(HV_PAGE_SIZE_4K - 1).map_err(|_| WhpxDriverError::InvalidRamSize)?;
-        if ram_bytes < EL1_STUB_PAGE_SIZE || (ram_bytes & mask) != 0 {
+        // Stage-2 mappings use WHPX's 4 KiB granule, including the single-page
+        // EL1 stub. The guest-visible machine still advertises its own page size.
+        let page = u32::try_from(HV_PAGE_SIZE_4K).map_err(|_| WhpxDriverError::InvalidRamSize)?;
+        let policy = HypervisorMemoryPolicy::new(
+            HypervisorMemoryPolicy::windows_whpx_v1().backend(),
+            Machine { page, ..MACHINE_V1 },
+        );
+        let ram_len = u64::try_from(ram_bytes).map_err(|_| WhpxDriverError::InvalidRamSize)?;
+        if ram_bytes < EL1_STUB_PAGE_SIZE
+            || (ram_bytes & mask) != 0
+            || isize::try_from(ram_bytes).is_err()
+            || ram_len > policy.machine().memory
+        {
             return Err(WhpxDriverError::InvalidRamSize);
         }
-        let policy = HypervisorMemoryPolicy::windows_whpx_v1();
         let stub_len = u64::try_from(EL1_STUB_PAGE_SIZE).map_err(|_| WhpxDriverError::InvalidRamSize)?;
         let _proof = policy
             .verify_region(GuestRegionRequest {
@@ -138,6 +154,18 @@ impl WhpxLinuxDriver {
             })
             .map_err(WhpxDriverError::Policy)?;
 
+        // The allocation may be smaller than the policy's memory limit. Reserve
+        // both sides of the stub mapping so a second GPA cannot alias it.
+        let len = usize::try_from(size_bytes).map_err(|_| WhpxDriverError::InvalidRamSize)?;
+        let host_end = host_offset.checked_add(len).ok_or(WhpxDriverError::InvalidRamSize)?;
+        let end = guest_gpa.checked_add(size_bytes).ok_or(WhpxDriverError::InvalidRamSize)?;
+        if host_offset < EL1_STUB_PAGE_SIZE
+            || host_end > self.vm.ram().len()
+            || (guest_gpa < EL1_STUB_GPA + HV_PAGE_SIZE_4K && end > EL1_STUB_GPA)
+        {
+            return Err(WhpxDriverError::InvalidRamSize);
+        }
+
         let access = match stage2_access {
             GuestStage2Access::ReadOnly => HvMemoryAccess::READ,
             GuestStage2Access::ReadWrite => HvMemoryAccess::READ.with(HvMemoryAccess::WRITE),
@@ -151,7 +179,7 @@ impl WhpxLinuxDriver {
     }
 
     /// Borrows the host view of guest RAM mutably for populating ELF segments / initial stack
-    /// before calling [`Self::run`].
+    /// before calling [`Self::run`]. The first page is reserved for the EL1 stub.
     pub fn ram_mut(&mut self) -> &mut [u8] {
         self.vm.ram_mut()
     }
@@ -173,6 +201,13 @@ impl WhpxLinuxDriver {
         N: FnMut(u32, NetOp<'a>) -> NetReply<'a>,
     {
         let initial_el0 = sentry.active_regs().ok_or(WhpxDriverError::NoActiveThread)?;
+        if max_exits == 0 {
+            return Err(WhpxDriverError::ExitLimitExceeded);
+        }
+        // ram_mut exposes the full backing, including the boot instructions.
+        if self.vm.ram().get(..EL1_STUB_PAGE_SIZE) != Some(&build_el1_stub_page()[..]) {
+            return Err(WhpxDriverError::InvalidRamSize);
+        }
         let boot = El1BootRegisters::for_el0_entry(self.stub_gpa, 0, initial_el0.pc, initial_el0.sp);
 
         let mut vcpu = self.vm.create_vcpu(0)?;
@@ -234,7 +269,10 @@ impl WhpxLinuxDriver {
                     }
                 }
             }
-            HvExit::Interrupted | HvExit::VTimer | HvExit::Mmio { .. } => HvStepControl::Continue,
+            HvExit::Interrupted => HvStepControl::Continue,
+            // No device emulation or timer acknowledgement is installed. Retrying
+            // unchanged registers would consume the exit budget without progress.
+            HvExit::VTimer | HvExit::Mmio { .. } => HvStepControl::Stop(-1),
             HvExit::Shutdown => {
                 outcome = Some(WhpxRunOutcome::Shutdown);
                 HvStepControl::Stop(0)
@@ -245,7 +283,7 @@ impl WhpxLinuxDriver {
             }
         })?;
 
-        Ok(outcome.unwrap_or(WhpxRunOutcome::Shutdown))
+        outcome.ok_or(WhpxDriverError::WhpxFailed)
     }
 }
 
@@ -270,10 +308,11 @@ pub const fn apply_el0_to_hv_regs(el0: &Aarch64Regs, hv: &mut HvAarch64Regs, stu
     hv.spsr_el1 = el0.pstate;
     hv.tpidr_el0 = el0.tpidr_el0;
 
-    if hv.pc >= stub_gpa && hv.pc < stub_gpa.wrapping_add(EL1_VECTOR_TABLE_LEN_U64) {
-        let rel = hv.pc.wrapping_sub(stub_gpa);
-        if (rel & (EL1_VECTOR_STRIDE_U64 - 1)) == 0 {
-            hv.pc = hv.pc.wrapping_add(4);
+    if let Some(rel) = hv.pc.checked_sub(stub_gpa) {
+        if rel < EL1_VECTOR_TABLE_LEN_U64 && (rel & (EL1_VECTOR_STRIDE_U64 - 1)) == 0 {
+            if let Some(eret) = hv.pc.checked_add(4) {
+                hv.pc = eret;
+            }
         }
     }
 }

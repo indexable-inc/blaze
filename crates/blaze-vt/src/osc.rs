@@ -162,7 +162,22 @@ pub fn parse(payload: &[u8], terminator: Terminator) -> Option<Command<'_>> {
             Kind::Color(op) => {
                 Some(Command::ColorOperation(ColorOperation { op, data: b"", terminator }))
             }
-            _ => None,
+            Kind::Title
+            | Kind::Icon
+            | Kind::Pwd
+            | Kind::Hyperlink
+            | Kind::Osc9
+            | Kind::KittyColor
+            | Kind::Mouse
+            | Kind::Clipboard
+            | Kind::Context
+            | Kind::TextSizing
+            | Kind::Dnd
+            | Kind::Prompt
+            | Kind::Rxvt
+            | Kind::Iterm2
+            | Kind::KittyClipboard
+            | Kind::BlazeTermApi => None,
         };
     };
     let data = &payload[semi + 1..];
@@ -527,7 +542,11 @@ impl<'a> ColorOperation<'a> {
     pub fn requests(&self) -> Requests<'a> {
         let start = match self.op {
             Operation::Dynamic(d) => Some(d),
-            _ => None,
+            Operation::Palette
+            | Operation::Special
+            | Operation::ResetPalette
+            | Operation::ResetSpecial
+            | Operation::ResetDynamic(_) => None,
         };
         Requests {
             op: self.op,
@@ -574,7 +593,8 @@ impl<'a> Requests<'a> {
             Operation::Special | Operation::ResetSpecial => {
                 Special::from_index(n).map(Target::Special)
             }
-            _ => osc4_target(n),
+            Operation::Palette | Operation::ResetPalette => osc4_target(n),
+            Operation::Dynamic(_) | Operation::ResetDynamic(_) => None,
         }
     }
 
@@ -589,8 +609,10 @@ impl<'a> Requests<'a> {
                 }
                 color::parse(spec).ok().map(|color| Request::Set { target, color })
             }
-            Operation::ResetPalette | Operation::ResetSpecial => loop {
-                let Some(t) = self.token() else {
+            Operation::ResetPalette | Operation::ResetSpecial => {
+                // Only an omitted list resets all. An invalid index still
+                // counts as an argument, even if every index is invalid.
+                let Some(mut t) = self.token() else {
                     if self.emitted {
                         return None;
                     }
@@ -600,11 +622,13 @@ impl<'a> Requests<'a> {
                         Request::ResetSpecial
                     });
                 };
-                // Invalid entries are skipped.
-                if let Some(target) = self.target(t) {
-                    return Some(Request::Reset(target));
+                loop {
+                    if let Some(target) = self.target(t) {
+                        return Some(Request::Reset(target));
+                    }
+                    t = self.token()?;
                 }
-            },
+            }
             Operation::Dynamic(_) => {
                 let d = self.dynamic?;
                 let spec = self.token()?;
@@ -955,7 +979,30 @@ pub fn run_colors(
                 reply(k.terminator.bytes());
             }
         }
-        _ => {}
+        Command::ChangeWindowTitle(_)
+        | Command::ChangeWindowIcon(_)
+        | Command::SemanticPrompt(_)
+        | Command::ClipboardContents { .. }
+        | Command::ReportPwd(_)
+        | Command::MouseShape(_)
+        | Command::ShowDesktopNotification { .. }
+        | Command::HyperlinkStart { .. }
+        | Command::HyperlinkEnd
+        | Command::ConemuSleep { .. }
+        | Command::ConemuShowMessageBox(_)
+        | Command::ConemuChangeTabTitle(_)
+        | Command::ConemuProgressReport(_)
+        | Command::ConemuWaitInput
+        | Command::ConemuGuimacro(_)
+        | Command::ConemuRunProcess(_)
+        | Command::ConemuOutputEnvironmentVariable(_)
+        | Command::ConemuXtermEmulation { .. }
+        | Command::ConemuComment(_)
+        | Command::KittyTextSizing(_)
+        | Command::KittyClipboardProtocol(_)
+        | Command::KittyDndProtocol(_)
+        | Command::ContextSignal(_)
+        | Command::BlazeTermApi(_) => {}
     }
     fx
 }
@@ -965,7 +1012,13 @@ fn dynamic_mut(colors: &mut Colors, d: Dynamic) -> Option<&mut color::DynamicRgb
         Dynamic::Foreground => Some(&mut colors.foreground),
         Dynamic::Background => Some(&mut colors.background),
         Dynamic::Cursor => Some(&mut colors.cursor),
-        _ => None,
+        Dynamic::PointerForeground
+        | Dynamic::PointerBackground
+        | Dynamic::TektronixForeground
+        | Dynamic::TektronixBackground
+        | Dynamic::HighlightBackground
+        | Dynamic::TektronixCursor
+        | Dynamic::HighlightForeground => None,
     }
 }
 
@@ -974,7 +1027,11 @@ fn kitty_mut(colors: &mut Colors, s: KittySpecial) -> Option<&mut color::Dynamic
         KittySpecial::Foreground => Some(&mut colors.foreground),
         KittySpecial::Background => Some(&mut colors.background),
         KittySpecial::Cursor => Some(&mut colors.cursor),
-        _ => None,
+        KittySpecial::SelectionForeground
+        | KittySpecial::SelectionBackground
+        | KittySpecial::CursorText
+        | KittySpecial::VisualBell
+        | KittySpecial::SecondTransparentBackground => None,
     }
 }
 

@@ -52,7 +52,7 @@ use crate::linux_abi::{
     LinuxTermios, LinuxTimespec, LinuxUtsname, LinuxWinsize, MADV_DONTDUMP, MADV_DONTFORK,
     MADV_DONTNEED, MADV_FREE, MADV_HUGEPAGE, MADV_NOHUGEPAGE, MADV_NORMAL, MADV_RANDOM,
     MADV_SEQUENTIAL, MADV_WILLNEED, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY,
-    O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_TRUNC, O_WRONLY, POLLERR, POLLHUP, POLLIN,
+    O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, POLLERR, POLLHUP, POLLIN,
     POLLNVAL, POLLOUT, PR_GET_DUMPABLE, PR_GET_NAME, PR_GET_NO_NEW_PRIVS, PR_GET_PDEATHSIG,
     PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_PDEATHSIG, PR_SET_VMA, PROT_EXEC,
     PROT_READ, PROT_WRITE, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFREG, S_IFSOCK, SEEK_CUR,
@@ -231,7 +231,6 @@ struct ProcessRec<'a> {
     sig_actions: [LinuxSigAction; MAX_SIGNALS],
     exit_status: Option<i32>,
     exit_signal: Option<u32>,
-    reaped: bool,
     vfork_parent_tid: Option<u32>,
 }
 
@@ -426,10 +425,13 @@ impl<'a> LinuxSentry<'a> {
                     .vfs
                     .resolve_path("/", path.as_str(), true)
                     .map_err(LinuxSentryError::VfsError)?;
-                let entry = self
-                    .vfs
-                    .lookup_raw(resolved_interp.as_str())
-                    .ok_or(LinuxSentryError::MissingInterpreter)?;
+                let Some(entry) = self.vfs.lookup_raw(resolved_interp.as_str()) else {
+                    self.read_log.record_miss(resolved_interp.as_str())
+                        .map_err(|e| LinuxSentryError::VfsError(e.to_u16()))?;
+                    return Err(LinuxSentryError::MissingInterpreter);
+                };
+                self.read_log.record_read(resolved_interp.as_str(), file_digest(entry.bytes.as_slice()))
+                    .map_err(|e| LinuxSentryError::VfsError(e.to_u16()))?;
                 Some(entry.bytes.clone())
             }
             None => None,
@@ -504,7 +506,6 @@ impl<'a> LinuxSentry<'a> {
             sig_actions: [LinuxSigAction::default(); MAX_SIGNALS],
             exit_status: None,
             exit_signal: None,
-            reaped: false,
             vfork_parent_tid: None,
         };
         self.processes.insert(pid, proc_rec);
@@ -921,7 +922,7 @@ impl<'a> LinuxSentry<'a> {
                 self.resume_with_x0(tid, r)
             }
             Aarch64Syscall::CloseRange => {
-                let r = self.sys_close_range(pid, low_u32(a0), low_u32(a1));
+                let r = self.sys_close_range(pid, low_u32(a0), low_u32(a1), low_u32(a2));
                 self.resume_with_x0(tid, r)
             }
             Aarch64Syscall::Read => {
@@ -1142,9 +1143,9 @@ impl<'a> LinuxSentry<'a> {
             Aarch64Syscall::Execve => self.sys_execve(tid, pid, crate::linux_abi::AT_FDCWD, a0, a1, a2),
             Aarch64Syscall::Execveat => self.sys_execve(tid, pid, low_i32(a0), a1, a2, a3),
             Aarch64Syscall::Wait4 => self.sys_wait4(tid, pid, low_i32(a0), a1, low_u32(a2)),
-            Aarch64Syscall::Waitid => self.sys_wait4(tid, pid, -1, 0, WNOHANG),
-            Aarch64Syscall::Exit => self.sys_exit(tid, pid, low_i32(a0), false),
-            Aarch64Syscall::ExitGroup => self.sys_exit(tid, pid, low_i32(a0), true),
+            Aarch64Syscall::Waitid => self.resume_with_x0(tid, neg_errno(ENOSYS)),
+            Aarch64Syscall::Exit => self.sys_exit(tid, pid, low_i32(a0), false, None),
+            Aarch64Syscall::ExitGroup => self.sys_exit(tid, pid, low_i32(a0), true, None),
             Aarch64Syscall::Futex => self.sys_futex(tid, pid, a0, low_u32(a1), low_u32(a2), a3, a4, low_u32(a5)),
             Aarch64Syscall::SetTidAddress => {
                 if let Some(t) = self.threads.get_mut(&tid) {
@@ -1175,7 +1176,10 @@ impl<'a> LinuxSentry<'a> {
             }
             Aarch64Syscall::SchedYield => self.schedule_next_after(tid, 0),
             Aarch64Syscall::SchedGetaffinity => {
-                let mask: u64 = (1u64 << u64::from(self.machine.cpus.min(64))).wrapping_sub(1).max(1);
+                if a1 < 8 || a1 % 8 != 0 {
+                    return self.resume_with_x0(tid, neg_errno(EINVAL));
+                }
+                let mask = u64::MAX >> (64 - u64::from(self.machine.cpus.clamp(1, 64)));
                 let res = self.write_guest_u64(pid, a2, mask);
                 self.resume_with_x0(tid, match res { Ok(()) => 8, Err(e) => neg_errno(e) })
             }
@@ -1432,6 +1436,10 @@ impl<'a> LinuxSentry<'a> {
     // -----------------------------------------------------------------------
 
     fn sys_openat(&mut self, pid: u32, dirfd: i32, path_va: u64, flags: u32, mode: u32) -> u64 using alloc: Alloc<'a> {
+        // Do not create or truncate a file if no descriptor can be returned.
+        if self.processes.get(&pid).is_some_and(|p| p.fds.len() >= MAX_FDS_PER_PROC) {
+            return neg_errno(EMFILE);
+        }
         let raw_path = match self.read_guest_cstr(pid, path_va) {
             Ok(s) => s,
             Err(e) => return neg_errno(e),
@@ -1462,7 +1470,7 @@ impl<'a> LinuxSentry<'a> {
         }
 
         let acc = flags & O_ACCMODE;
-        let wants_write = acc == O_WRONLY || acc == 2;
+        let wants_write = acc == O_WRONLY || acc == O_RDWR;
         let existing = self.vfs.lookup_raw(path_str).cloned();
 
         match existing {
@@ -1480,7 +1488,9 @@ impl<'a> LinuxSentry<'a> {
                     if wants_write {
                         return neg_errno(EISDIR);
                     }
-                    ignore_err(self.read_log.record_read(path_str, dir_digest()));
+                    if let Err(e) = self.read_log.record_read(path_str, dir_digest()) {
+                        return neg_errno(e.to_u16());
+                    }
                     let desc_id = self.alloc_open_file(
                         OpenFileKind::Directory { path: resolved, dir_index: 0 },
                         flags,
@@ -1499,15 +1509,12 @@ impl<'a> LinuxSentry<'a> {
                         return neg_errno(e);
                     }
                 } else {
-                    ignore_err(self.read_log.record_read(path_str, file_digest(entry.bytes.as_slice())));
+                    if let Err(e) = self.read_log.record_read(path_str, file_digest(entry.bytes.as_slice())) {
+                        return neg_errno(e.to_u16());
+                    }
                 }
-                let start_off = if (flags & O_APPEND) != 0 {
-                    u64::try_from(entry.bytes.len()).unwrap_or(0)
-                } else {
-                    0
-                };
                 let desc_id = self.alloc_open_file(
-                    OpenFileKind::RegularFile { path: resolved, offset: start_off },
+                    OpenFileKind::RegularFile { path: resolved, offset: 0 },
                     flags,
                 );
                 match self.install_fd(pid, desc_id, cloexec) {
@@ -1517,7 +1524,9 @@ impl<'a> LinuxSentry<'a> {
             }
             None => {
                 if (flags & O_CREAT) == 0 {
-                    ignore_err(self.read_log.record_miss(path_str));
+                    if let Err(e) = self.read_log.record_miss(path_str) {
+                        return neg_errno(e.to_u16());
+                    }
                     return neg_errno(ENOENT);
                 }
                 let umask = self.processes.get(&pid).map_or(0o022, |p| p.umask);
@@ -1588,16 +1597,21 @@ impl<'a> LinuxSentry<'a> {
         0
     }
 
-    fn sys_close_range(&mut self, pid: u32, first: u32, last: u32) -> u64 using alloc: Alloc<'_> {
-        if first > last {
+    fn sys_close_range(&mut self, pid: u32, first: u32, last: u32, flags: u32) -> u64 using alloc: Alloc<'_> {
+        const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
+        if first > last || flags & !CLOSE_RANGE_CLOEXEC != 0 {
             return neg_errno(EINVAL);
         }
         let mut to_close = GuardedVec::new();
-        if let Some(p) = self.processes.get(&pid) {
-            for &fd in p.fds.keys() {
+        if let Some(p) = self.processes.get_mut(&pid) {
+            for (&fd, slot) in p.fds.iter_mut() {
                 if let Ok(fd_u32) = u32::try_from(fd) {
                     if fd_u32 >= first && fd_u32 <= last {
-                        to_close.push(fd);
+                        if flags == CLOSE_RANGE_CLOEXEC {
+                            slot.cloexec = true;
+                        } else {
+                            to_close.push(fd);
+                        }
                     }
                 }
             }
@@ -1625,6 +1639,11 @@ impl<'a> LinuxSentry<'a> {
         let Some(desc_clone) = self.open_files.get(&desc_id).cloned() else {
             return neg_errno(EBADF);
         };
+        if matches!(&desc_clone.kind, OpenFileKind::RegularFile { .. })
+            && !matches!(desc_clone.flags & O_ACCMODE, O_RDONLY | O_RDWR)
+        {
+            return neg_errno(EBADF);
+        }
         if want == 0 {
             return 0;
         }
@@ -1641,17 +1660,7 @@ impl<'a> LinuxSentry<'a> {
             }
             OpenFileKind::DevUrandom => self.sys_getrandom(pid, buf_va, u64::try_from(capped).unwrap_or(0)),
             OpenFileKind::Stdio { kind: StdioKind::Stdin, .. } | OpenFileKind::DevTty { .. } => {
-                let mut out = GuardedVec::with_capacity(capped.min(self.stdin_buf.len()));
-                while out.len() < capped {
-                    let Some(b) = self.stdin_buf.pop_front() else {
-                        break;
-                    };
-                    out.push(b);
-                }
-                match self.write_guest_bytes(pid, buf_va, out.as_slice()) {
-                    Ok(()) => u64::try_from(out.len()).unwrap_or(0),
-                    Err(e) => neg_errno(e),
-                }
+                Self::read_queue(self.processes.get_mut(&pid), &mut self.stdin_buf, buf_va, capped)
             }
             OpenFileKind::Stdio { .. } => neg_errno(EBADF),
             OpenFileKind::RegularFile { path, offset } => {
@@ -1740,17 +1749,7 @@ impl<'a> LinuxSentry<'a> {
                 if pipe.buf.is_empty() {
                     return if pipe.writers == 0 { 0 } else { neg_errno(EAGAIN) };
                 }
-                let mut out = GuardedVec::with_capacity(capped.min(pipe.buf.len()));
-                while out.len() < capped {
-                    let Some(b) = pipe.buf.pop_front() else {
-                        break;
-                    };
-                    out.push(b);
-                }
-                match self.write_guest_bytes(pid, buf_va, out.as_slice()) {
-                    Ok(()) => u64::try_from(out.len()).unwrap_or(0),
-                    Err(e) => neg_errno(e),
-                }
+                Self::read_queue(self.processes.get_mut(&pid), &mut pipe.buf, buf_va, capped)
             }
             OpenFileKind::EventFd { counter, semaphore } => {
                 if capped < 8 {
@@ -1791,25 +1790,41 @@ impl<'a> LinuxSentry<'a> {
                 if sock.rx_buf.is_empty() {
                     return if sock.shutdown_rd { 0 } else { neg_errno(EAGAIN) };
                 }
-                let mut out = GuardedVec::with_capacity(capped.min(sock.rx_buf.len()));
-                if let Some(d) = self.open_files.get_mut(&desc_id) {
-                    if let OpenFileKind::Socket(s) = &mut d.kind {
-                        while out.len() < capped {
-                            let Some(b) = s.rx_buf.pop_front() else {
-                                break;
-                            };
-                            out.push(b);
-                        }
-                    }
-                }
-                match self.write_guest_bytes(pid, buf_va, out.as_slice()) {
-                    Ok(()) => u64::try_from(out.len()).unwrap_or(0),
-                    Err(e) => neg_errno(e),
-                }
+                let Some(d) = self.open_files.get_mut(&desc_id) else {
+                    return neg_errno(EBADF);
+                };
+                let OpenFileKind::Socket(s) = &mut d.kind else {
+                    return neg_errno(EBADF);
+                };
+                Self::read_queue(self.processes.get_mut(&pid), &mut s.rx_buf, buf_va, capped)
             }
             OpenFileKind::Directory { .. } | OpenFileKind::ProcFdDir { .. } => neg_errno(EISDIR),
             OpenFileKind::Epoll { .. } => neg_errno(EINVAL),
         }
+    }
+
+    // Commit consumption only after the guest has received the bytes.
+    fn read_queue(
+        process: Option<&mut ProcessRec<'a>>,
+        queue: &mut ADeque<'a, u8>,
+        buf_va: u64,
+        capped: usize,
+    ) -> u64 using alloc: Alloc<'_> {
+        let Some(p) = process else {
+            return neg_errno(EFAULT);
+        };
+        let take = capped.min(queue.len());
+        let mut out = GuardedVec::with_capacity(take);
+        for &byte in queue.iter().take(take) {
+            out.push(byte);
+        }
+        if let Err(e) = ARc::make_mut(&mut p.addr_space).write_bytes(buf_va, out.as_slice(), true) {
+            return neg_errno(e);
+        }
+        for _ in 0..take {
+            let _ = queue.pop_front();
+        }
+        u64::try_from(take).expect("read limited to one MiB")
     }
 
     fn sys_write(
@@ -1829,6 +1844,11 @@ impl<'a> LinuxSentry<'a> {
         let Some(desc_clone) = self.open_files.get(&desc_id).cloned() else {
             return neg_errno(EBADF);
         };
+        if matches!(&desc_clone.kind, OpenFileKind::RegularFile { .. })
+            && !matches!(desc_clone.flags & O_ACCMODE, O_WRONLY | O_RDWR)
+        {
+            return neg_errno(EBADF);
+        }
         let capped = want.min(1024 * 1024);
         let mut data = GuardedVec::from_elem(0u8, capped);
         if capped > 0 {
@@ -2153,14 +2173,14 @@ impl<'a> LinuxSentry<'a> {
             return Ok(pseudo);
         }
         let Some(entry) = self.vfs.lookup_raw(path_str) else {
-            ignore_err(self.read_log.record_miss(path_str));
+            self.read_log.record_miss(path_str).map_err(|e| e.to_u16())?;
             return Err(ENOENT);
         };
         let digest = match entry.kind {
             VfsEntryKind::File => file_digest(entry.bytes.as_slice()),
             VfsEntryKind::Dir | VfsEntryKind::Symlink => dir_digest(),
         };
-        ignore_err(self.read_log.record_read(path_str, digest));
+        self.read_log.record_read(path_str, digest).map_err(|e| e.to_u16())?;
         Ok(self.stat_from_vfs_entry(entry))
     }
 
@@ -2597,9 +2617,18 @@ impl<'a> LinuxSentry<'a> {
             return 0;
         }
         let Some(entry) = self.vfs.lookup_raw(resolved.as_str()) else {
-            ignore_err(self.read_log.record_miss(resolved.as_str()));
+            if let Err(e) = self.read_log.record_miss(resolved.as_str()) {
+                return neg_errno(e.to_u16());
+            }
             return neg_errno(ENOENT);
         };
+        let digest = match entry.kind {
+            VfsEntryKind::File => file_digest(entry.bytes.as_slice()),
+            VfsEntryKind::Dir | VfsEntryKind::Symlink => dir_digest(),
+        };
+        if let Err(e) = self.read_log.record_read(resolved.as_str(), digest) {
+            return neg_errno(e.to_u16());
+        }
         if (mode & 2) != 0 && entry.readonly {
             return neg_errno(EACCES);
         }
@@ -2620,7 +2649,10 @@ impl<'a> LinuxSentry<'a> {
                 }
                 0
             }
-            F_GETFL => self.open_files.get(&slot.desc_id).map_or(0, |d| u64::from(d.flags)),
+            F_GETFL => match self.open_files.get(&slot.desc_id) {
+                Some(d) => u64::from(d.flags & !(O_CLOEXEC | O_CREAT | O_EXCL | O_TRUNC)),
+                None => neg_errno(EBADF),
+            },
             F_SETFL => {
                 if let Some(d) = self.open_files.get_mut(&slot.desc_id) {
                     let settable = O_APPEND | O_NONBLOCK;
@@ -2635,7 +2667,7 @@ impl<'a> LinuxSentry<'a> {
     }
 
     fn sys_dup(&mut self, pid: u32, old_fd: i32, min_fd: i32, cloexec: bool) -> u64 {
-        if min_fd < 0 {
+        if usize::try_from(min_fd).map_or(true, |fd| fd >= MAX_FDS_PER_PROC) {
             return neg_errno(EINVAL);
         }
         let Some(slot) = self.processes.get(&pid).and_then(|p| p.fds.get(&old_fd).copied()) else {
@@ -2653,8 +2685,11 @@ impl<'a> LinuxSentry<'a> {
     }
 
     fn sys_dup3(&mut self, pid: u32, old_fd: i32, new_fd: i32, flags: u32) -> u64 {
-        if old_fd == new_fd || new_fd < 0 {
+        if old_fd == new_fd || flags & !O_CLOEXEC != 0 {
             return neg_errno(EINVAL);
+        }
+        if new_fd < 0 || usize::try_from(new_fd).map_or(true, |fd| fd >= MAX_FDS_PER_PROC) {
+            return neg_errno(EBADF);
         }
         let Some(slot) = self.processes.get(&pid).and_then(|p| p.fds.get(&old_fd).copied()) else {
             return neg_errno(EBADF);
@@ -2671,17 +2706,23 @@ impl<'a> LinuxSentry<'a> {
     }
 
     fn sys_pipe2(&mut self, pid: u32, pipefd_va: u64, flags: u32) -> u64 {
+        if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
+            return neg_errno(EINVAL);
+        }
         let pipe_id = PipeId(self.next_pipe_id);
         self.next_pipe_id = self.next_pipe_id.saturating_add(1);
         self.pipes.insert(pipe_id, PipeState { buf: ADeque::new_in(self.alloc), readers: 1, writers: 1 });
         let cloexec = (flags & O_CLOEXEC) != 0;
         let open_flags = flags & O_NONBLOCK;
         let r_desc = self.alloc_open_file(OpenFileKind::Pipe { pipe_id, is_write_end: false }, open_flags);
-        let w_desc = self.alloc_open_file(OpenFileKind::Pipe { pipe_id, is_write_end: true }, open_flags);
         let r_fd = match self.install_fd(pid, r_desc, cloexec) {
             Ok(f) => f,
-            Err(e) => return neg_errno(e),
+            Err(e) => {
+                let _ = self.pipes.remove(&pipe_id);
+                return neg_errno(e);
+            }
         };
+        let w_desc = self.alloc_open_file(OpenFileKind::Pipe { pipe_id, is_write_end: true }, open_flags | O_WRONLY);
         let w_fd = match self.install_fd(pid, w_desc, cloexec) {
             Ok(f) => f,
             Err(e) => {
@@ -2839,18 +2880,19 @@ impl<'a> LinuxSentry<'a> {
         let Some(desc_id) = self.lookup_desc_id(pid, fd) else {
             return neg_errno(EBADF);
         };
-        let kind = self.open_files.get(&desc_id).map(|d| d.kind.clone());
-        if let Some(OpenFileKind::RegularFile { path, .. }) = kind {
+        let Some(desc) = self.open_files.get_mut(&desc_id) else {
+            return neg_errno(EBADF);
+        };
+        if let OpenFileKind::RegularFile { path, .. } = &desc.kind {
+            if !matches!(desc.flags & O_ACCMODE, O_WRONLY | O_RDWR) {
+                return neg_errno(EINVAL);
+            }
             match self.vfs.truncate_file(path.as_str(), new_len, self.virtual_ns) {
                 Ok(()) => 0,
                 Err(e) => neg_errno(e),
             }
-        } else if matches!(kind, Some(OpenFileKind::MemFd { .. })) {
-            if let Some(d) = self.open_files.get_mut(&desc_id) {
-                if let OpenFileKind::MemFd { data, .. } = &mut d.kind {
-                    data.resize(new_len, 0);
-                }
-            }
+        } else if let OpenFileKind::MemFd { data, .. } = &mut desc.kind {
+            data.resize(new_len, 0);
             0
         } else {
             neg_errno(EINVAL)
@@ -3156,7 +3198,9 @@ impl<'a> LinuxSentry<'a> {
         tls: u64,
         child_tid_va: u64,
     ) -> SentryEffect<'a> {
-        if self.threads.len() >= MAX_THREADS || self.processes.len() >= MAX_PROCESSES {
+        if self.threads.len() >= MAX_THREADS
+            || ((flags & CLONE_THREAD) == 0 && self.processes.len() >= MAX_PROCESSES)
+        {
             return self.resume_with_x0(parent_tid, neg_errno(ENOMEM));
         }
         let Some(parent_thread) = self.threads.get(&parent_tid).cloned() else {
@@ -3198,7 +3242,6 @@ impl<'a> LinuxSentry<'a> {
                 sig_actions: parent_proc.sig_actions,
                 exit_status: None,
                 exit_signal: None,
-                reaped: false,
                 vfork_parent_tid: if (flags & CLONE_VFORK) != 0 { Some(parent_tid) } else { None },
             };
             self.processes.insert(new_tid, child_proc);
@@ -3293,7 +3336,9 @@ impl<'a> LinuxSentry<'a> {
         };
 
         let Some(entry) = self.vfs.lookup_raw(resolved.as_str()).cloned() else {
-            ignore_err(self.read_log.record_miss(resolved.as_str()));
+            if let Err(e) = self.read_log.record_miss(resolved.as_str()) {
+                return self.resume_with_x0(tid, neg_errno(e.to_u16()));
+            }
             return self.resume_with_x0(tid, neg_errno(ENOENT));
         };
         if entry.kind != VfsEntryKind::File {
@@ -3302,6 +3347,9 @@ impl<'a> LinuxSentry<'a> {
 
         // Handle `#!` shebang scripts (e.g. `#!/bin/sh`) transparently!
         let (final_path, final_elf, final_argv) = if entry.bytes.as_slice().starts_with(b"#!") {
+            if let Err(e) = self.read_log.record_read(resolved.as_str(), file_digest(entry.bytes.as_slice())) {
+                return self.resume_with_x0(tid, neg_errno(e.to_u16()));
+            }
             let line_end = entry
                 .bytes
                 .as_slice()
@@ -3313,11 +3361,19 @@ impl<'a> LinuxSentry<'a> {
             };
             let trimmed = shebang.trim();
             let mut parts = trimmed.splitn(2, char::is_whitespace);
-            let Some(interp) = parts.next() else {
+            let Some(interp) = parts.next().filter(|s| !s.is_empty()) else {
                 return self.resume_with_x0(tid, neg_errno(ENOEXEC));
             };
             let opt_arg = parts.next().map(str::trim).filter(|s| !s.is_empty());
-            let Some(interp_entry) = self.vfs.lookup_raw(interp).cloned() else {
+            let cwd = self.processes.get(&pid).map_or("/", |p| p.cwd.as_str());
+            let interp_path = match self.vfs.resolve_path(cwd, interp, true) {
+                Ok(path) => path,
+                Err(e) => return self.resume_with_x0(tid, neg_errno(e)),
+            };
+            let Some(interp_entry) = self.vfs.lookup_raw(interp_path.as_str()).cloned() else {
+                if let Err(e) = self.read_log.record_miss(interp_path.as_str()) {
+                    return self.resume_with_x0(tid, neg_errno(e.to_u16()));
+                }
                 return self.resume_with_x0(tid, neg_errno(ENOENT));
             };
             let mut new_argv = GuardedVec::new();
@@ -3329,12 +3385,14 @@ impl<'a> LinuxSentry<'a> {
             for arg in argv_owned.iter().skip(1) {
                 new_argv.push(arg.clone());
             }
-            (GuardedString::from_str(interp), interp_entry.bytes, new_argv)
+            (interp_path, interp_entry.bytes, new_argv)
         } else {
             (resolved, entry.bytes, argv_owned)
         };
 
-        ignore_err(self.read_log.record_read(final_path.as_str(), file_digest(final_elf.as_slice())));
+        if let Err(e) = self.read_log.record_read(final_path.as_str(), file_digest(final_elf.as_slice())) {
+            return self.resume_with_x0(tid, neg_errno(e.to_u16()));
+        }
 
         let probe = match crate::elf64::load_elf64(
             final_elf.as_slice(),
@@ -3351,8 +3409,19 @@ impl<'a> LinuxSentry<'a> {
                     Err(e) => return self.resume_with_x0(tid, neg_errno(e)),
                 };
                 match self.vfs.lookup_raw(resolved_interp.as_str()) {
-                    Some(e) => Some(e.bytes.clone()),
-                    None => return self.resume_with_x0(tid, neg_errno(ENOENT)),
+                    Some(e) => {
+                        let digest = file_digest(e.bytes.as_slice());
+                        if let Err(error) = self.read_log.record_read(resolved_interp.as_str(), digest) {
+                            return self.resume_with_x0(tid, neg_errno(error.to_u16()));
+                        }
+                        Some(e.bytes.clone())
+                    }
+                    None => {
+                        if let Err(e) = self.read_log.record_miss(resolved_interp.as_str()) {
+                            return self.resume_with_x0(tid, neg_errno(e.to_u16()));
+                        }
+                        return self.resume_with_x0(tid, neg_errno(ENOENT));
+                    }
                 }
             }
             None => None,
@@ -3389,6 +3458,11 @@ impl<'a> LinuxSentry<'a> {
             return self.resume_with_x0(tid, neg_errno(e));
         }
 
+        // A successful exec replaces the thread group. A worker takes the leader's TID.
+        let Some(mut survivor) = self.threads.remove(&tid) else {
+            return SentryEffect::Fault { tid, signal: SIGSEGV, addr: 0, reason: "exec without thread" };
+        };
+        self.threads.retain(|_, t| t.pid != pid);
         // Close CLOEXEC descriptors, reset signal dispositions, wake any vfork parent.
         let mut cloexec_fds = GuardedVec::new();
         let mut vfork_parent = None;
@@ -3424,15 +3498,23 @@ impl<'a> LinuxSentry<'a> {
             pstate: 0,
             tpidr_el0: 0,
         };
-        if let Some(t) = self.threads.get_mut(&tid) {
-            t.regs = new_regs;
-            t.clear_child_tid = 0;
-            t.alt_stack_sp = 0;
-            t.alt_stack_size = 0;
-            t.alt_stack_flags = 2; // SS_DISABLE
-            t.saved_sig_frame = None;
+        survivor.tid = pid;
+        survivor.regs = new_regs;
+        survivor.clear_child_tid = 0;
+        survivor.robust_list_head = 0;
+        survivor.robust_list_len = 0;
+        survivor.alt_stack_sp = 0;
+        survivor.alt_stack_size = 0;
+        survivor.alt_stack_flags = 2; // SS_DISABLE
+        survivor.saved_sig_frame = None;
+        self.threads.insert(pid, survivor);
+        self.active_tid = pid;
+        let regs = ABox::new_in(new_regs, self.alloc);
+        if tid == pid {
+            SentryEffect::Resume { tid, regs }
+        } else {
+            SentryEffect::SwitchThread { from_tid: tid, to_tid: pid, regs }
         }
-        SentryEffect::Resume { tid, regs: ABox::new_in(new_regs, self.alloc) }
     }
 
     fn sys_wait4(
@@ -3443,55 +3525,55 @@ impl<'a> LinuxSentry<'a> {
         status_ptr: u64,
         options: u32,
     ) -> SentryEffect<'a> {
-        if let Some((child_pid, wait_status)) = self.peek_reapable_child(pid, target_pid) {
-            if status_ptr != 0 {
-                if let Err(e) = self.write_guest_u32(pid, status_ptr, wait_status) {
-                    return self.resume_with_x0(tid, neg_errno(e));
-                }
-            }
-            if let Some(p) = self.processes.get_mut(&child_pid) {
-                p.reaped = true;
-            }
-            return self.resume_with_x0(tid, u64::from(child_pid));
+        if let Some(result) = self.try_wait_child(pid, target_pid, status_ptr) {
+            return self.resume_with_x0(tid, result);
         }
-
-        let has_live_child = self.processes.values().any(|p| {
-            p.ppid == pid
-                && !p.reaped
-                && (target_pid <= 0 || i32::try_from(p.pid).ok() == Some(target_pid))
-        });
-        if !has_live_child {
-            return self.resume_with_x0(tid, neg_errno(ECHILD));
-        }
-        if (options & WNOHANG) != 0 {
+        if options & WNOHANG != 0 {
             return self.resume_with_x0(tid, 0);
         }
-
-        // Park caller and switch to another runnable thread (e.g. the child!).
         if let Some(t) = self.threads.get_mut(&tid) {
             t.state = ThreadState::WaitChild { target_pid, status_ptr, options };
         }
         self.schedule_next_thread(tid)
     }
 
-    fn peek_reapable_child(&self, parent_pid: u32, target_pid: i32) -> Option<(u32, u32)> {
-        for (child_pid, proc_rec) in self.processes.iter() {
-            if proc_rec.ppid != parent_pid || proc_rec.reaped {
-                continue;
-            }
-            if target_pid > 0 && i32::try_from(*child_pid).ok() != Some(target_pid) {
-                continue;
-            }
-            if let Some(code) = proc_rec.exit_status {
-                let code_u32 = u32::from_le_bytes(code.to_le_bytes()) & 0xFF;
-                let wstatus = match proc_rec.exit_signal {
-                    Some(sig) => sig & 0x7F,
-                    None => code_u32 << 8,
-                };
-                return Some((*child_pid, wstatus));
+    // None means a matching child is still running. Both immediate and parked waits
+    // consume the zombie only after the parent receives its status.
+    fn try_wait_child(&mut self, pid: u32, target: i32, status_ptr: u64) -> Option<u64> {
+        let Some(parent_group) = self.processes.get(&pid).map(|p| p.pgid) else {
+            return Some(neg_errno(ESRCH));
+        };
+        let mut pending = false;
+        let mut ready = None;
+        for child in self.processes.values() {
+            let matches_target = match target {
+                -1 => true,
+                0 => child.pgid == parent_group,
+                group if group < -1 => child.pgid == group.unsigned_abs(),
+                id => child.pid == id.unsigned_abs(),
+            };
+            if child.ppid == pid && matches_target {
+                pending = true;
+                if let Some(code) = child.exit_status {
+                    let status = match child.exit_signal {
+                        Some(sig) => sig & 0x7f,
+                        None => (u32::from_le_bytes(code.to_le_bytes()) & 0xff) << 8,
+                    };
+                    ready = Some((child.pid, status));
+                    break;
+                }
             }
         }
-        None
+        let Some((child_pid, status)) = ready else {
+            return if pending { None } else { Some(neg_errno(ECHILD)) };
+        };
+        if status_ptr != 0 {
+            if let Err(e) = self.write_guest_u32(pid, status_ptr, status) {
+                return Some(neg_errno(e));
+            }
+        }
+        let _ = self.processes.remove(&child_pid);
+        Some(u64::from(child_pid))
     }
 
     fn sys_exit(
@@ -3500,7 +3582,9 @@ impl<'a> LinuxSentry<'a> {
         pid: u32,
         exit_code: i32,
         whole_group: bool,
+        signal: Option<u32>,
     ) -> SentryEffect<'a> {
+        let from_tid = self.active_tid;
         let clear_addr = self.threads.get(&tid).map_or(0, |t| t.clear_child_tid);
         if clear_addr != 0 {
             ignore_err(self.write_guest_u32(pid, clear_addr, 0));
@@ -3508,26 +3592,38 @@ impl<'a> LinuxSentry<'a> {
         }
 
         if whole_group {
-            for t in self.threads.values_mut() {
-                if t.pid == pid {
-                    t.state = ThreadState::Exited { code: exit_code };
-                }
+            self.threads.retain(|_, t| t.pid != pid);
+        } else if tid == pid {
+            // Keep a group leader addressable until the last worker exits.
+            if let Some(t) = self.threads.get_mut(&tid) {
+                t.state = ThreadState::Exited { code: exit_code };
             }
-        } else if let Some(t) = self.threads.get_mut(&tid) {
-            t.state = ThreadState::Exited { code: exit_code };
+        } else {
+            let _ = self.threads.remove(&tid);
         }
-
-        let any_alive_in_proc = self
-            .threads
-            .values()
-            .any(|t| t.pid == pid && !matches!(t.state, ThreadState::Exited { .. }));
-        if !any_alive_in_proc {
-            let mut vfork_parent = None;
-            let mut ppid = 1u32;
-            if let Some(p) = self.processes.get_mut(&pid) {
-                p.exit_status = Some(exit_code);
-                ppid = p.ppid;
-                vfork_parent = p.vfork_parent_tid.take();
+        let alive = self.threads.values().any(|t| {
+            t.pid == pid && !matches!(t.state, ThreadState::Exited { .. })
+        });
+        if !alive {
+            // Ordinary thread exits preserve the leader's status. Group exit
+            // already removed the leader and supplies its own status.
+            let exit_code = if let Some(ThreadState::Exited { code }) =
+                self.threads.remove(&pid).map(|leader| leader.state)
+            {
+                code
+            } else {
+                exit_code
+            };
+            let Some(p) = self.processes.get_mut(&pid) else {
+                return SentryEffect::Fault { tid, signal: SIGSEGV, addr: 0, reason: "exit without process" };
+            };
+            p.exit_status = Some(exit_code);
+            p.exit_signal = signal;
+            let ppid = p.ppid;
+            let vfork_parent = p.vfork_parent_tid.take();
+            let fds = core::mem::replace(&mut p.fds, ABTreeMap::new_in(self.alloc));
+            for slot in fds.values() {
+                self.dec_open_file_ref(slot.desc_id);
             }
             if let Some(pt) = vfork_parent {
                 if let Some(parent_t) = self.threads.get_mut(&pt) {
@@ -3535,39 +3631,50 @@ impl<'a> LinuxSentry<'a> {
                 }
             }
             if pid == self.root_pid {
-                return SentryEffect::Exited { pid, exit_code, signal: None };
+                return SentryEffect::Exited { pid, exit_code, signal };
             }
-            // Wake parent blocked in wait4.
-            self.wake_waiters_for_child(ppid, pid, exit_code);
+            // Orphans belong to the virtual init process, which reaps immediately.
+            self.processes.retain(|_, child| {
+                if child.ppid == pid {
+                    child.ppid = 1;
+                    child.exit_status.is_none()
+                } else {
+                    true
+                }
+            });
+            if ppid == 1 {
+                let _ = self.processes.remove(&pid);
+            } else {
+                self.wake_waiters_for_child(ppid);
+            }
         }
-
-        self.schedule_next_thread(tid)
+        self.schedule_next_thread(from_tid)
     }
 
-    fn wake_waiters_for_child(&mut self, parent_pid: u32, child_pid: u32, exit_code: i32) {
-        let waiter_tid = self.threads.iter().find_map(|(&t_id, t)| {
-            if t.pid != parent_pid {
-                return None;
-            }
-            if let ThreadState::WaitChild { target_pid, status_ptr, .. } = t.state {
-                if target_pid <= 0 || i32::try_from(child_pid).ok() == Some(target_pid) {
-                    return Some((t_id, status_ptr));
+    fn wake_waiters_for_child(&mut self, parent_pid: u32) {
+        // Re-evaluate every waiter in TID order. Only one can consume a given child.
+        let mut after: Option<u32> = None;
+        loop {
+            let waiter = self.threads.iter().find_map(|(&id, t)| {
+                if t.pid == parent_pid && after.is_none_or(|last| id > last) {
+                    if let ThreadState::WaitChild { target_pid, status_ptr, .. } = t.state {
+                        if self.processes.values().any(|p| p.vfork_parent_tid == Some(id)) {
+                            return None;
+                        }
+                        return Some((id, target_pid, status_ptr));
+                    }
                 }
-            }
-            None
-        });
-        if let Some((wtid, status_ptr)) = waiter_tid {
-            let code_u32 = u32::from_le_bytes(exit_code.to_le_bytes()) & 0xFF;
-            let wstatus = code_u32 << 8;
-            if status_ptr != 0 {
-                ignore_err(self.write_guest_u32(parent_pid, status_ptr, wstatus));
-            }
-            if let Some(p) = self.processes.get_mut(&child_pid) {
-                p.reaped = true;
-            }
-            if let Some(wt) = self.threads.get_mut(&wtid) {
-                wt.state = ThreadState::Runnable;
-                wt.regs.x[0] = u64::from(child_pid);
+                None
+            });
+            let Some((tid, target, status_ptr)) = waiter else {
+                break;
+            };
+            after = Some(tid);
+            if let Some(result) = self.try_wait_child(parent_pid, target, status_ptr) {
+                if let Some(t) = self.threads.get_mut(&tid) {
+                    t.state = ThreadState::Runnable;
+                    t.regs.x[0] = result;
+                }
             }
         }
     }
@@ -3599,13 +3706,21 @@ impl<'a> LinuxSentry<'a> {
                 }
                 let deadline_ns = if val2_or_timeout != 0 {
                     let mut raw = [0u8; 16];
-                    if self.read_guest_bytes(pid, val2_or_timeout, &mut raw).is_ok() {
-                        LinuxTimespec::from_le_bytes(&raw)
-                            .to_total_ns()
-                            .map(|ns| self.virtual_ns.saturating_add(ns))
-                    } else {
-                        None
+                    if let Err(e) = self.read_guest_bytes(pid, val2_or_timeout, &mut raw) {
+                        return self.resume_with_x0(tid, neg_errno(e));
                     }
+                    let Some(ns) = LinuxTimespec::from_le_bytes(&raw).to_total_ns() else {
+                        return self.resume_with_x0(tid, neg_errno(EINVAL));
+                    };
+                    let deadline = if cmd == FUTEX_WAIT_BITSET {
+                        ns
+                    } else {
+                        self.virtual_ns.saturating_add(ns)
+                    };
+                    if deadline <= self.virtual_ns {
+                        return self.resume_with_x0(tid, neg_errno(ETIMEDOUT));
+                    }
+                    Some(deadline)
                 } else {
                     None
                 };
@@ -4221,15 +4336,28 @@ impl<'a> LinuxSentry<'a> {
 
     fn advance_timers(&mut self) {
         let now = self.virtual_ns;
+        for t in self.threads.values_mut() {
+            if let ThreadState::FutexWait { deadline_ns: Some(deadline), .. } = t.state {
+                if deadline <= now {
+                    t.state = ThreadState::Runnable;
+                    t.regs.x[0] = neg_errno(ETIMEDOUT);
+                }
+            }
+        }
         for desc in self.open_files.values_mut() {
             if let OpenFileKind::TimerFd { next_expiry_ns, interval_ns, expirations, .. } =
                 &mut desc.kind
             {
                 if *next_expiry_ns != 0 && now >= *next_expiry_ns {
-                    *expirations = expirations.saturating_add(1);
                     if *interval_ns > 0 {
-                        *next_expiry_ns = now.saturating_add(*interval_ns);
+                        let elapsed = now - *next_expiry_ns;
+                        let count = 1 + elapsed / *interval_ns;
+                        *expirations = expirations.saturating_add(count);
+                        let remaining = *interval_ns - elapsed % *interval_ns;
+                        // No representable future tick means the timer is exhausted.
+                        *next_expiry_ns = now.checked_add(remaining).unwrap_or(0);
                     } else {
+                        *expirations = expirations.saturating_add(1);
                         *next_expiry_ns = 0;
                     }
                 }
@@ -4375,14 +4503,10 @@ impl<'a> LinuxSentry<'a> {
                 // (never terminates the process).
                 return self.resume_with_x0(caller_tid, 0);
             }
-            if target_pid == self.root_pid {
-                return SentryEffect::Exited {
-                    pid: target_pid,
-                    exit_code: 128 + i32::try_from(sig).unwrap_or(1),
-                    signal: Some(sig),
-                };
+            if let Some(caller) = self.threads.get_mut(&caller_tid) {
+                caller.regs.x[0] = 0;
             }
-            return self.sys_exit(target_u32, target_pid, 128 + i32::try_from(sig).unwrap_or(1), true);
+            return self.sys_exit(target_u32, target_pid, 128 + i32::try_from(sig).unwrap_or(1), true, Some(sig));
         }
 
         // Custom signal handler registered: save frame & jump directly to `sa_handler` if targeting self.
@@ -4670,7 +4794,10 @@ impl<'a> LinuxSentry<'a> {
             }
         }
         let dest_addr = if hdr.msg_name != 0 && hdr.msg_namelen > 0 {
-            self.read_sockaddr(pid, hdr.msg_name, hdr.msg_namelen).ok()
+            match self.read_sockaddr(pid, hdr.msg_name, hdr.msg_namelen) {
+                Ok(addr) => Some(addr),
+                Err(e) => return self.resume_with_x0(tid, neg_errno(e)),
+            }
         } else {
             None
         };
@@ -4859,6 +4986,20 @@ impl<'a> LinuxSentry<'a> {
     }
 
     fn schedule_next_thread(&mut self, from_tid: u32) -> SentryEffect<'a> {
+        // Only fast-forward when no runnable thread can make progress.
+        if !self.threads.values().any(|t| t.state == ThreadState::Runnable) {
+            let earliest = self.threads.values().filter_map(|t| {
+                if let ThreadState::FutexWait { deadline_ns, .. } = t.state {
+                    deadline_ns
+                } else {
+                    None
+                }
+            }).min();
+            if let Some(deadline) = earliest {
+                self.virtual_ns = self.virtual_ns.max(deadline);
+            }
+        }
+        self.advance_timers();
         // Deterministic round-robin scan over sorted TIDs strictly greater than `from_tid`, then wrap.
         let mut next: Option<(u32, Aarch64Regs)> = None;
         for (&tid, t) in self.threads.iter() {
@@ -4885,36 +5026,12 @@ impl<'a> LinuxSentry<'a> {
                     SentryEffect::SwitchThread { from_tid, to_tid, regs: boxed }
                 }
             }
-            None => {
-                // If any thread is blocked on a timed futex wait, advance virtual clock to the
-                // earliest deadline and wake it with -ETIMEDOUT rather than falsely exiting.
-                let earliest_timed = self.threads.iter().filter_map(|(&tid, t)| {
-                    if let ThreadState::FutexWait { deadline_ns: Some(dl), .. } = t.state {
-                        Some((dl, tid))
-                    } else {
-                        None
-                    }
-                }).min();
-                if let Some((dl, wake_tid)) = earliest_timed {
-                    if dl > self.virtual_ns {
-                        self.virtual_ns = dl;
-                        self.advance_timers();
-                    }
-                    if let Some(t) = self.threads.get_mut(&wake_tid) {
-                        t.state = ThreadState::Runnable;
-                        t.regs.x[0] = neg_errno(ETIMEDOUT);
-                        let regs = t.regs;
-                        self.active_tid = wake_tid;
-                        return SentryEffect::SwitchThread {
-                            from_tid,
-                            to_tid: wake_tid,
-                            regs: ABox::new_in(regs, self.alloc),
-                        };
-                    }
-                }
-                let code = self.processes.get(&self.root_pid).and_then(|p| p.exit_status).unwrap_or(0);
-                SentryEffect::Exited { pid: self.root_pid, exit_code: code, signal: None }
-            }
+            None => SentryEffect::Fault {
+                tid: from_tid,
+                signal: SIGKILL,
+                addr: 0,
+                reason: "no runnable guest thread or timed futex wakeup",
+            },
         }
     }
 
@@ -5002,11 +5119,19 @@ impl<'a> LinuxSentry<'a> {
     }
 
     fn install_fd(&mut self, pid: u32, desc_id: FileDescId, cloexec: bool) -> Result<i32, u16> {
-        let fd = self.find_free_fd(pid, 0)?;
+        // The fresh description's initial reference belongs to this installation.
+        let fd = match self.find_free_fd(pid, 0) {
+            Ok(fd) => fd,
+            Err(e) => {
+                self.dec_open_file_ref(desc_id);
+                return Err(e);
+            }
+        };
         if let Some(p) = self.processes.get_mut(&pid) {
             p.fds.insert(fd, FdSlot { desc_id, cloexec });
             Ok(fd)
         } else {
+            self.dec_open_file_ref(desc_id);
             Err(EBADF)
         }
     }

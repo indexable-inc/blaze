@@ -499,6 +499,197 @@ fn snapshot_restore_refuses_dimension_mismatch() {
 }
 
 #[test]
+fn snapshot_rejects_incomplete_and_destructive_replay_before_reset() {
+    let mut t = term(8, 2);
+    let mut snap = t.snapshot_vt(heap()).unwrap();
+    t.feed(b"keep");
+    let malformed: &[&[u8]] = &[
+        b"\x1b[?40h\x1b[?3h", b"\x1b[?47h", b"\x1b]2;partial", b"\x1b[",
+        b"\x1b]2;\xff\x1b\\", b"\x1b[?+7h", b"\x1b[65536C", b"\x1b[1;2;3H",
+        b"\x1b[38;2;256;1;2m", b"\x1b[1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1m",
+        b"\x1b[=32;1u", b"\x1b[>32u", b"\x1b[1;2 q", b"\x1b7\x1b7",
+    ];
+    for &bytes in malformed {
+        snap.primary_vt.clear();
+        snap.primary_vt.extend_from_slice(bytes);
+        assert!(matches!(restore(&mut t, &snap), Err(RestoreError::InvalidSnapshot(_))));
+        assert_eq!(text(&t), "keep");
+        assert_eq!(t.cols(), 8);
+    }
+    snap.primary_vt.clear();
+    snap.primary_soft_wraps.clear();
+    assert!(matches!(restore(&mut t, &snap), Err(RestoreError::InvalidSnapshot(_))));
+    assert_eq!(text(&t), "keep");
+}
+
+#[test]
+fn snapshot_failed_replay_preserves_live_terminal_and_partial_input() {
+    let mut live = term(8, 2);
+    live.feed(b"keep\x07\x1b]2;unfinished");
+    let mut source = term(8, 2);
+    source.feed(b"replace");
+    let mut snap = source.snapshot_vt(heap()).unwrap();
+    snap.primary_soft_wraps.push(0);
+    assert!(matches!(restore(&mut live, &snap), Err(RestoreError::InvalidSnapshot(_))));
+    assert_eq!(text(&live), "keep");
+    assert!(!live.take_effects().is_empty());
+    live.feed(b" title\x1b\\");
+    assert_eq!(live.title(), b"unfinished title");
+
+    let mut missing_saved = source.snapshot_vt(heap()).unwrap();
+    missing_saved.non_replay_modes |= 1 << 5;
+    assert!(matches!(restore(&mut live, &missing_saved), Err(RestoreError::InvalidSnapshot(_))));
+    assert_eq!(text(&live), "keep");
+}
+
+#[test]
+fn snapshot_keeps_resized_host_defaults_and_prior_refusals() {
+    let mut live = term(4, 3);
+    live.resize(8, 2);
+    let pin = live.screen_mut().track_pin(1, 3).unwrap();
+    let configured = Rgb { r: 4, g: 5, b: 6 };
+    live.colors_mut().foreground.default = Some(configured);
+    live.feed(b"\x1b]10;rgb:aa/bb/cc\x1b\\\x1b[?65535h");
+    let before = live.stats();
+    assert_ne!(before.0.unsupported, 0);
+    let mut source = term(8, 2);
+    source.feed(b"new");
+    let snap = source.snapshot_vt(heap()).unwrap();
+    restore(&mut live, &snap).unwrap();
+    assert_eq!(live.stats(), before);
+    assert_eq!(live.screen().pin(pin), Some((0, 0)));
+    assert_ne!(live.screen_mut().track_pin(1, 2).unwrap(), pin);
+    assert_eq!(live.colors().foreground.get(), Some(configured));
+    assert_eq!((live.cols(), live.rows()), (8, 2));
+    assert_eq!(text(&live), "new");
+}
+
+#[test]
+fn snapshot_keeps_prompt_redraw_policy_and_rejects_stray_bits() {
+    for policy in ["0", "1", "last"] {
+        let mut source = term(8, 3);
+        source.feed(alloc::format!("\x1b]133;A;redraw={policy}\x1b\\$ ").as_bytes());
+        let _ = round_trip(&source);
+    }
+    let mut live = term(8, 3);
+    for (byte, bit) in [(0, 0x08), (0, 0x80), (1, 0x08)] {
+        let mut snap = live.snapshot_vt(heap()).unwrap();
+        snap.primary_soft_wraps[byte] |= bit;
+        assert!(matches!(restore(&mut live, &snap), Err(RestoreError::InvalidSnapshot(_))));
+    }
+}
+
+#[test]
+fn snapshot_pwd_expansion_respects_osc_limits() {
+    let mut source = term(8, 2);
+    let path = alloc::format!("/{}", "漢 ".repeat(300));
+    source.feed(alloc::format!("\x1b]7;file://localhost{path}\x1b\\").as_bytes());
+    assert_eq!(source.pwd(), path.as_bytes());
+    let _ = round_trip(&source);
+
+    let url = b"kitty-shell-cwd://localhost/%%%#??%%";
+    let mut options = opts(8, 2);
+    options.caps.pwd = url.len();
+    let mut source = Terminal::new_in(options, heap()).unwrap();
+    source.feed(b"\x1b]7;");
+    source.feed(url);
+    source.feed(b"\x1b\\");
+    assert_eq!(source.pwd(), b"/%%%#??%%");
+    let snap = source.snapshot_vt(heap()).unwrap();
+    let mut dest = Terminal::new_in(options, heap()).unwrap();
+    restore(&mut dest, &snap).unwrap();
+    assert_eq!(dest.pwd(), source.pwd());
+}
+
+#[test]
+fn snapshot_refuses_osc_truncation_before_reset() {
+    let mut original = term(8, 2);
+    original.feed(b"\x1b]2;abcd\x1b\\\x1b]7;file://localhost/foo\x1b\\");
+    let snap = original.snapshot_vt(heap()).unwrap();
+    let url_len = b"file://localhost/foo".len();
+    for (osc, title, pwd) in [(5, 4, url_len), (64, 3, url_len), (64, 4, url_len - 1)] {
+        let mut options = opts(8, 2);
+        options.caps.osc = osc;
+        options.caps.title = title;
+        options.caps.pwd = pwd;
+        let mut dest = Terminal::new_in(options, heap()).unwrap();
+        dest.feed(b"keep");
+        assert!(matches!(restore(&mut dest, &snap), Err(RestoreError::InvalidSnapshot(_))));
+        assert_eq!(text(&dest), "keep");
+    }
+}
+
+#[test]
+fn snapshot_rejects_history_pruning_and_spacers_over_text() {
+    let mut source = term(4, 2);
+    source.feed(b"one\r\ntwo\r\ntri\r\nfour");
+    let mut snap = source.snapshot_vt(heap()).unwrap();
+    // Four rows and three rows both occupy two bytes of metadata. With
+    // one-row pages and the minimum cap, the fourth row evicts the first.
+    let mut options = opts(4, 2);
+    options.page_rows = 1;
+    options.scrollback_bytes = 0;
+    let mut dest = Terminal::new_in(options, heap()).unwrap();
+    dest.feed(b"keep");
+    assert!(matches!(restore(&mut dest, &snap), Err(RestoreError::InvalidSnapshot(_))));
+    assert_eq!(text(&dest), "keep");
+
+    snap.primary_soft_wraps[1] |= 0x40;
+    let mut full = term(4, 2);
+    assert!(matches!(restore(&mut full, &snap), Err(RestoreError::InvalidSnapshot(_))));
+}
+
+#[test]
+fn snapshot_saved_single_shift_is_independent_of_live_shift() {
+    for consumed in [false, true] {
+        let mut source = term(8, 2);
+        source.feed(b"\x1b*0\x1bN\x1b7");
+        if consumed {
+            source.feed(b"q");
+        }
+        let (_, mut restored) = round_trip(&source);
+        for bytes in [b"q".as_slice(), b"\x1b8q".as_slice()] {
+            source.feed(bytes);
+            restored.feed(bytes);
+            assert_eq!(text(&restored), text(&source));
+        }
+    }
+}
+
+#[test]
+fn snapshot_keyboard_pop_recovers_older_flags_through_disabled_frames() {
+    let mut source = term(8, 2);
+    source.feed(b"\x1b[=5;1u\x1b[>0u\x1b[>2u");
+    let (_, mut restored) = round_trip(&source);
+    for expected in [2, 0, 5, 0] {
+        assert_eq!(restored.screen().kitty.current().bits(), expected);
+        restored.feed(b"\x1b[<1u");
+    }
+}
+
+#[test]
+fn snapshot_restores_saved_wrap_and_mouse_resets() {
+    let mut t = term(4, 3);
+    t.feed(b"abcd\x1b7\r\x1b[?1000h\x1b[?1002l\x1b[?1006h\x1b[?1015l");
+    let (_, mut restored) = round_trip(&t);
+    restored.feed(b"\x1b8x");
+    assert_eq!(text(&restored), "abcd\nx");
+}
+
+#[test]
+fn snapshot_replay_is_independent_of_host_grapheme_default() {
+    let mut t = term(8, 2);
+    t.feed(b"hello");
+    let snap = t.snapshot_vt(heap()).unwrap();
+    let mut options = opts(8, 2);
+    options.grapheme_cluster = true;
+    let mut restored = Terminal::new_in(options, heap()).unwrap();
+    restored.feed(b"\x1b]2;unfinished");
+    restore(&mut restored, &snap).unwrap();
+    compare_terminals(&t, &restored).unwrap();
+}
+
+#[test]
 fn snapshot_is_deterministic_and_idempotent() {
     let mut t = term(16, 4);
     t.feed(

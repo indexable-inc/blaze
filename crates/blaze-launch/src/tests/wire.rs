@@ -94,7 +94,21 @@ impl Owned {
                     })
                     .collect(),
             },
-            _ => Lists::default(),
+            Owned::Hello { .. }
+            | Owned::Need { .. }
+            | Owned::Applied { .. }
+            | Owned::Failed { .. }
+            | Owned::Frames { .. }
+            | Owned::Ended { .. }
+            | Owned::Restarting { .. }
+            | Owned::Welcome { .. }
+            | Owned::Start { .. }
+            | Owned::Record { .. }
+            | Owned::Refused { .. }
+            | Owned::Probe { .. }
+            | Owned::Restart { .. }
+            | Owned::Unheld { .. }
+            | Owned::Image { .. } => Lists::default(),
         }
     }
 
@@ -349,6 +363,46 @@ fn what_is_not_a_message_of_this_schema_is_refused_by_name() {
     assert_eq!(split(&[0, 0]), Ok(None));
 }
 
+#[test]
+fn impossible_container_counts_fail_at_the_head() {
+    let mut map = crate::wire::cbor::Reader::new(&[0xa1, 0]);
+    assert_eq!(map.map(1, "one pair"), Err(WireError::Short { at: 0 }));
+    for head in [0x9b, 0xbb] {
+        let item = need_with(10, &[head, 255, 255, 255, 255, 255, 255, 255, 255]);
+        assert_eq!(Ask::decode(&item), Err(WireError::Short { at: 10 }));
+    }
+}
+
+#[test]
+fn a_direct_decode_enforces_the_frame_limit() {
+    let item = std::vec![0; LONGEST_FRAME as usize + 1];
+    let error = WireError::Long { len: u64::from(LONGEST_FRAME) + 1 };
+    assert_eq!(Ask::decode(&item), Err(error));
+    assert_eq!(Tell::decode(&item), Err(error));
+    let mut out = NEED.to_vec();
+    let image = Tell::Image { bytes: &item };
+    assert!(matches!(image.encode(2, &mut out), Err(WireError::Long { .. })));
+    assert_eq!(out, NEED);
+}
+
+#[test]
+fn invalid_reader_ranges_neither_read_nor_finish() {
+    let bytes = [0xf6, 1];
+    for (from, to) in [(0, 3), (1, 0), (usize::MAX, usize::MAX)] {
+        let mut reader = crate::wire::cbor::Reader::within(&bytes, from, to);
+        let error = WireError::Range { at: from, what: "invalid reader range" };
+        assert!(!reader.null());
+        assert_eq!(reader.uint(), Err(error));
+        assert_eq!(reader.skip(1), Err(error));
+        assert_eq!(reader.end(), Err(error));
+    }
+    assert_eq!(crate::wire::cbor::Reader::within(&bytes, 2, 2).end(), Ok(()));
+    let mut reader = crate::wire::cbor::Reader::within(&bytes, 1, 2);
+    assert_eq!(reader.uint(), Ok(1));
+    assert!(reader.since(0).is_empty());
+    assert_eq!(reader.since(1), &[1]);
+}
+
 /// The control of the invariant above: bytes that differ from a message only in what the
 /// deterministic encoding forbids (a number in a longer head than it needs, two keys in the
 /// other order) are refused by blaze-cbor's check, the oracle, and by this crate's reader.
@@ -490,10 +544,12 @@ fn the_writer_heads_are_these_bytes() {
         crate::wire::cbor::Writer::new(&mut out).uint(n);
         assert_eq!(out, want, "{n}");
         assert_eq!(deterministic(&out), Ok(()), "{n}");
-        let mut out = Vec::new();
-        crate::wire::cbor::Writer::new(&mut out).array(n as usize);
-        assert_eq!(out[0], want[0] | 0x80, "an array of {n}: its head's first byte");
-        assert_eq!(out[1..], want[1..], "an array of {n}");
+        if let Ok(count) = usize::try_from(n) {
+            let mut out = Vec::new();
+            crate::wire::cbor::Writer::new(&mut out).array(count);
+            assert_eq!(out[0], want[0] | 0x80, "an array of {n}: its head's first byte");
+            assert_eq!(out[1..], want[1..], "an array of {n}");
+        }
     }
     let mut long = Vec::new();
     crate::wire::cbor::Writer::new(&mut long).uint(23);

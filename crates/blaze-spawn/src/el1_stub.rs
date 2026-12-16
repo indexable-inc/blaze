@@ -6,10 +6,10 @@
 //!   every EL0 synchronous/IRQ/FIQ/SError entry executes `HVC #vector_slot; ERET`, routing
 //!   EL0 `SVC #0` (`ESR_EL1.EC == 0x15`), Data/Instruction Aborts (`EC == 0x24`/`0x20`), and
 //!   trapped counter reads straight to the host `LinuxSentry` without corrupting any EL0 GPR!
-//! - **Compact EL1 Boot Trampoline** at offset `0x800` (only 72 bytes / 18 AArch64 instructions):
+//! - **Compact EL1 Boot Trampoline** at offset `0x800` (96 bytes / 24 AArch64 instructions):
 //!   sets `VBAR_EL1`, `MAIR_EL1`, `TCR_EL1`, `TTBR0_EL1`, `CPACR_EL1` (enabling FP/SIMD/NEON for
 //!   V8!), `CNTKCTL_EL1` (denying ambient EL0 `CNTVCT_EL0`/`CNTFRQ_EL0` reads for determinism),
-//!   `SCTLR_EL1`, `SP_EL0`, `ELR_EL1`, `SPSR_EL1` (EL0t), clears `x0..x7` so no boot state leaks,
+//!   `SCTLR_EL1`, `SP_EL0`, `ELR_EL1`, `SPSR_EL1` (EL0t), clears `x0..x9` so no boot state leaks,
 //!   and executes `ERET` straight into EL0 `_start`.
 //!
 //! Also provides pure AArch64 `ESR_EL1` syndrome decoding and Stage-1 4 KiB page-table descriptor
@@ -27,6 +27,8 @@
 pub const EL1_STUB_GPA: u64 = 0x0000_0000_0010_0000;
 /// Size of the EL1 stub page in bytes (4 KiB).
 pub const EL1_STUB_PAGE_SIZE: usize = 4096;
+/// Address bits of a 4 KiB page base with the stub's 48-bit IPA configuration.
+const PAGE_GPA_MASK: u64 = 0x0000_FFFF_FFFF_F000;
 /// Byte offset of the 2 KiB-aligned EL1 vector table (`VBAR_EL1 = EL1_STUB_GPA + 0x000`).
 pub const EL1_VECTOR_TABLE_OFFSET: usize = 0x000;
 /// Byte offset of the compact EL1 boot trampoline (`PC_init = EL1_STUB_GPA + 0x800`).
@@ -179,12 +181,15 @@ pub struct El1BootRegisters {
 
 impl El1BootRegisters {
     /// Builds the boot register bundle that drops directly from EL1 trampoline to EL0 `_start`.
+    ///
+    /// The driver must provide a page-aligned 48-bit stub GPA.
     pub const fn for_el0_entry(
         stub_gpa: u64,
         ttbr0_el1: u64,
         el0_pc: u64,
         el0_sp: u64,
     ) -> El1BootRegisters {
+        assert!(stub_gpa & !PAGE_GPA_MASK == 0, "EL1 stub must fit one aligned 48-bit page");
         let sctlr_el1 = if ttbr0_el1 != 0 {
             SCTLR_EL1_MMU_ON
         } else {
@@ -211,10 +216,9 @@ pub fn build_el1_stub_page() -> [u8; EL1_STUB_PAGE_SIZE] {
     let mut page = [0u8; EL1_STUB_PAGE_SIZE];
 
     // 1. Populate all 16 vector entries (each 128 bytes): `HVC #slot; ERET; NOP...`
-    for slot in 0..EL1_VECTOR_COUNT {
-        let base = EL1_VECTOR_TABLE_OFFSET + slot * EL1_VECTOR_STRIDE;
-        let slot_u16 = u16::try_from(slot).unwrap_or(0);
-        let hvc = insn_hvc(slot_u16).to_le_bytes();
+    for slot in VEC_EL1T_SYNC..=VEC_EL0_32_SERROR {
+        let base = EL1_VECTOR_TABLE_OFFSET + usize::from(slot) * EL1_VECTOR_STRIDE;
+        let hvc = insn_hvc(slot).to_le_bytes();
         let eret = INSN_ERET.to_le_bytes();
         page[base..base + 4].copy_from_slice(&hvc);
         page[base + 4..base + 8].copy_from_slice(&eret);
@@ -302,13 +306,21 @@ pub const fn decode_esr_el1(esr_el1: u64, far_el1: u64) -> GuestTrapCause {
 // ---------------------------------------------------------------------------
 
 /// Table descriptor (`bits [1:0] = 0b11`) pointing to a 4 KiB-aligned next-level table.
+/// An unaligned or out-of-range GPA produces an invalid descriptor instead of aliasing a page.
 pub const fn stage1_table_desc(next_table_gpa: u64) -> u64 {
-    (next_table_gpa & 0x0000_FFFF_FFFF_F000) | 0b11
+    if next_table_gpa & !PAGE_GPA_MASK != 0 {
+        return 0;
+    }
+    next_table_gpa | 0b11
 }
 
 /// Level-3 4 KiB page descriptor for EL0 user memory (`AF=1`, `SH=InnerShareable`, `AttrIdx=0`).
+/// An unaligned or out-of-range GPA produces an invalid descriptor.
 pub const fn stage1_el0_page_desc(page_gpa: u64, write: bool, exec: bool) -> u64 {
-    let mut desc = (page_gpa & 0x0000_FFFF_FFFF_F000)
+    if page_gpa & !PAGE_GPA_MASK != 0 {
+        return 0;
+    }
+    let mut desc = page_gpa
         | 0b11          // Valid + Page descriptor at L3
         | (1 << 10)     // AF (Access Flag)
         | (0b11 << 8)   // SH = Inner Shareable

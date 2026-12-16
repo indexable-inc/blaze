@@ -121,18 +121,22 @@ impl<P: Planted<VtPlant>> Sink for Terminal<'_, P> {
     }
 
     fn dcs_hook(&mut self, dcs: &Dcs<'_>) {
-        if let Some(DcsCommand::Tmux(n)) = self.dcs.hook(dcs)
-            && !self.effects.tmux(n, &self.opts.caps)
-        {
-            self.stats.effects_dropped += 1;
+        if let Some(DcsCommand::Tmux(n)) = self.dcs.hook(dcs) {
+            if !self.effects.tmux(n, &self.opts.caps) {
+                self.stats.effects_dropped += 1;
+            }
         }
     }
 
     fn dcs_put(&mut self, b: u8) {
-        if let Some(DcsCommand::Tmux(n)) = self.dcs.put(b)
-            && !self.effects.tmux(n, &self.opts.caps)
-        {
-            self.stats.effects_dropped += 1;
+        let before = self.dcs.stats();
+        if let Some(DcsCommand::Tmux(n)) = self.dcs.put(b) {
+            if !self.effects.tmux(n, &self.opts.caps) {
+                self.stats.effects_dropped += 1;
+            }
+        }
+        if self.dcs.stats() != before {
+            self.stats.strings_truncated += 1;
         }
     }
 
@@ -145,12 +149,20 @@ impl<P: Planted<VtPlant>> Sink for Terminal<'_, P> {
                 }
             }
             Some(DcsCommand::XtGetTcap(req)) => {
-                super::reply_into(
-                    &mut self.replies,
-                    self.opts.caps.replies,
-                    &mut self.stats,
-                    |o| reply::xtgettcap(o, &req),
-                );
+                // A single request can repeat a capability many thousands of times.
+                // Bound expansion to one entry past the cap and roll back the entire reply.
+                let start = self.replies.len();
+                for key in req.keys() {
+                    if let Some((name, cap)) = crate::terminfo::lookup_hex(key) {
+                        if reply::xtgettcap_cap(&mut self.replies, name, cap).is_err()
+                            || self.replies.len() > self.opts.caps.replies
+                        {
+                            self.replies.truncate(start);
+                            self.stats.replies_dropped += 1;
+                            break;
+                        }
+                    }
+                }
             }
             Some(DcsCommand::Decrqss(req)) => self.decrqss(req),
         }
@@ -587,16 +599,19 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
             self.stats.titles_evicted += 1;
             return;
         }
-        if self.title_stack.len() >= self.opts.caps.title_stack {
-            self.title_stack.remove_shift(0);
-            self.stats.titles_evicted += 1;
-        }
         let mut t = blaze_own::Vec::new_in(self.alloc);
-        if t.try_reserve(self.title.len()).is_err() || self.title_stack.try_reserve(1).is_err() {
+        let full = self.title_stack.len() >= self.opts.caps.title_stack;
+        if t.try_reserve(self.title.len()).is_err()
+            || (!full && self.title_stack.try_reserve(1).is_err())
+        {
             self.stats.titles_evicted += 1;
             return;
         }
         t.extend_from_slice(&self.title);
+        if full {
+            self.title_stack.remove_shift(0);
+            self.stats.titles_evicted += 1;
+        }
         self.title_stack.push(t);
     }
 

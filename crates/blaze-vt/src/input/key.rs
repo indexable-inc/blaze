@@ -293,7 +293,25 @@ impl Key {
             NumpadSubtract => '-',
             NumpadAdd => '+',
             NumpadEqual => '=',
-            _ => return None,
+            Unidentified | IntlBackslash | IntlRo | IntlYen | AltLeft | AltRight
+            | Backspace | CapsLock | ContextMenu | ControlLeft | ControlRight | Enter
+            | MetaLeft | MetaRight | ShiftLeft | ShiftRight | Convert | KanaMode
+            | NonConvert | Delete | End | Help | Home | Insert | PageDown | PageUp
+            | ArrowDown | ArrowLeft | ArrowRight | ArrowUp | NumLock | NumpadBackspace
+            | NumpadClear | NumpadClearEntry | NumpadComma | NumpadEnter
+            | NumpadMemoryAdd | NumpadMemoryClear | NumpadMemoryRecall
+            | NumpadMemoryStore | NumpadMemorySubtract | NumpadParenLeft
+            | NumpadParenRight | NumpadSeparator | NumpadUp | NumpadDown | NumpadRight
+            | NumpadLeft | NumpadBegin | NumpadHome | NumpadEnd | NumpadInsert
+            | NumpadDelete | NumpadPageUp | NumpadPageDown | Escape | F1 | F2 | F3
+            | F4 | F5 | F6 | F7 | F8 | F9 | F10 | F11 | F12 | F13 | F14 | F15 | F16
+            | F17 | F18 | F19 | F20 | F21 | F22 | F23 | F24 | F25 | FnLock
+            | PrintScreen | ScrollLock | Pause | BrowserBack | BrowserFavorites
+            | BrowserForward | BrowserHome | BrowserRefresh | BrowserSearch
+            | BrowserStop | Eject | LaunchApp1 | LaunchApp2 | LaunchMail
+            | MediaPlayPause | MediaSelect | MediaStop | MediaTrackNext
+            | MediaTrackPrevious | Power | Sleep | AudioVolumeDown | AudioVolumeMute
+            | AudioVolumeUp | WakeUp | Copy | Cut | Paste => return None,
         })
     }
 
@@ -586,7 +604,7 @@ impl EncodeOpts {
 /// The most bytes [`encode`] writes for `event`: the longest fixed sequence plus four bytes per
 /// byte of text (a kitty associated-text code point is at most four bytes per UTF-8 byte).
 pub const fn max_len(event: &KeyEvent<'_>) -> usize {
-    MAX_FIXED_LEN + 4 * event.utf8.len()
+    MAX_FIXED_LEN.saturating_add(event.utf8.len().saturating_mul(4))
 }
 
 /// `ESC [` code `:` shifted `:` base `;` mods `:` event `;;` final, every number at its widest.
@@ -600,8 +618,15 @@ pub fn encode<'o>(
     out: &'o mut [u8],
 ) -> Result<&'o [u8], BufferFull> {
     let mut w = Out::new(out);
+    // Preedit text is never committed, even as a modifier's kitty alternate or associated text.
+    let committed: &[u8] = if event.composing { b"" } else { event.utf8 };
+    let text = match core::str::from_utf8(committed) {
+        Ok(valid) => valid,
+        Err(_) => "",
+    };
+    let event = &KeyEvent { utf8: text.as_bytes(), ..*event };
     if opts.kitty_flags.is_empty() {
-        legacy(&mut w, event, opts)?;
+        legacy(&mut w, event, opts, text)?;
     } else {
         kitty(&mut w, event, opts)?;
     }
@@ -611,9 +636,6 @@ pub fn encode<'o>(
 /// ghostty `key_encode.zig:99`.
 fn kitty(w: &mut Out<'_>, event: &KeyEvent<'_>, opts: &EncodeOpts) -> Result<(), BufferFull> {
     let flags = opts.kitty_flags;
-    if flags.is_empty() {
-        return legacy(w, event, opts);
-    }
 
     // Only presses, unless events are reported.
     if event.action == Action::Release {
@@ -651,7 +673,8 @@ fn kitty(w: &mut Out<'_>, event: &KeyEvent<'_>, opts: &EncodeOpts) -> Result<(),
 
         // IME confirmation still sends an enter key: enter (or backspace) with text that is not
         // a single control byte is that text (backspace: nothing).
-        if !event.utf8.is_empty()
+        if event.action != Action::Release
+            && !event.utf8.is_empty()
             && matches!(event.key, Key::Enter | Key::Backspace)
             && !is_control_utf8(event.utf8)
         {
@@ -665,21 +688,21 @@ fn kitty(w: &mut Out<'_>, event: &KeyEvent<'_>, opts: &EncodeOpts) -> Result<(),
             // Enter, tab and backspace stay legacy so a shell is usable after a program that set
             // the mode crashes.
             if binding_mods.is_empty() {
-                match event.key {
-                    Key::Enter => return w.byte(b'\r'),
-                    Key::Tab => return w.byte(b'\t'),
-                    Key::Backspace => return w.byte(0x7F),
-                    _ => {}
+                if event.key == Key::Enter {
+                    return w.byte(b'\r');
+                }
+                if event.key == Key::Tab {
+                    return w.byte(b'\t');
+                }
+                if event.key == Key::Backspace {
+                    return w.byte(0x7F);
                 }
             }
 
             // Unmodified printable text goes as text (not releases: those are encoded).
             if !event.utf8.is_empty() && binding_mods.is_empty() && event.action != Action::Release
             {
-                // Invalid UTF-8 is encoded as if the key had no text.
-                if let Ok(text) = core::str::from_utf8(event.utf8)
-                    && !text.chars().any(|c| is_control(u32::from(c)))
-                {
+                if !event.utf8.iter().any(|&b| is_control(u32::from(b))) {
                     return w.bytes(event.utf8);
                 }
             }
@@ -688,7 +711,7 @@ fn kitty(w: &mut Out<'_>, event: &KeyEvent<'_>, opts: &EncodeOpts) -> Result<(),
 
     let Some(entry) = entry else {
         // No key to name: pure text (composed or IME) goes as is.
-        if !event.utf8.is_empty() {
+        if event.action != Action::Release && !event.utf8.is_empty() {
             return w.bytes(event.utf8);
         }
         return Ok(());
@@ -717,30 +740,27 @@ fn kitty(w: &mut Out<'_>, event: &KeyEvent<'_>, opts: &EncodeOpts) -> Result<(),
     }
 
     if flags.contains(KittyFlags::REPORT_ALTERNATES) && !is_control(seq.key) {
-        // Invalid UTF-8 counts as no alternates at all.
         if let Ok(text) = core::str::from_utf8(event.utf8) {
             let mut chars = text.chars();
             let base = event.key.codepoint().map(u32::from);
             if let Some(cp1) = chars.next() {
                 let cp1 = u32::from(cp1);
                 // The shifted key.
-                if cp1 != seq.key && seq.mods.shift() {
+                if cp1 != seq.key && !is_control(cp1) && seq.mods.shift() {
                     seq.alternates[0] = Some(cp1);
                 }
                 // The base-layout key, when it differs from the key and the text is that one
                 // code point not equal to it.
                 let has_cp2 = chars.next().is_some();
-                if let Some(base) = base
-                    && base != seq.key
-                    && cp1 != base
-                    && !has_cp2
-                {
+                if let Some(base) = base {
+                    if base != seq.key && cp1 != base && !has_cp2 {
+                        seq.alternates[1] = Some(base);
+                    }
+                }
+            } else if let Some(base) = base {
+                if base != seq.key {
                     seq.alternates[1] = Some(base);
                 }
-            } else if let Some(base) = base
-                && base != seq.key
-            {
-                seq.alternates[1] = Some(base);
             }
         }
     }
@@ -765,7 +785,12 @@ fn kitty(w: &mut Out<'_>, event: &KeyEvent<'_>, opts: &EncodeOpts) -> Result<(),
 }
 
 /// ghostty `key_encode.zig:328`.
-fn legacy(w: &mut Out<'_>, event: &KeyEvent<'_>, opts: &EncodeOpts) -> Result<(), BufferFull> {
+fn legacy(
+    w: &mut Out<'_>,
+    event: &KeyEvent<'_>,
+    opts: &EncodeOpts,
+    text: &str,
+) -> Result<(), BufferFull> {
     let all_mods = event.mods;
     let binding_mods = event.effective_mods().binding();
 
@@ -802,17 +827,15 @@ fn legacy(w: &mut Out<'_>, event: &KeyEvent<'_>, opts: &EncodeOpts) -> Result<()
     // No text: only alt-prefixing the unshifted code point remains.
     let utf8 = event.utf8;
     if utf8.is_empty() {
-        if let Some(b) = legacy_alt_prefix(event, binding_mods, all_mods, opts) {
+        if let Some(c) = legacy_alt_prefix(event, binding_mods, all_mods, opts) {
             w.byte(0x1B)?;
-            w.byte(b)?;
+            w.char(c)?;
         }
         return Ok(());
     }
 
     // modifyOtherKeys 2: `CSI 27 ; mods ; cp ~` for a modified single code point.
-    if opts.modify_other_keys_state_2
-        && let Ok(text) = core::str::from_utf8(utf8)
-    {
+    if opts.modify_other_keys_state_2 {
         let mut chars = text.chars();
         if let (Some(cp), None) = (chars.next(), chars.next()) {
             let cp = u32::from(cp);
@@ -833,7 +856,7 @@ fn legacy(w: &mut Out<'_>, event: &KeyEvent<'_>, opts: &EncodeOpts) -> Result<()
             let should_modify = (0x40..=0x7F).contains(&cp)
                 || !mods.without(Mods::SHIFT).is_empty()
                 || cp == u32::from(' ');
-            if should_modify && let Some(param) = mods.legacy_param() {
+            if let (true, Some(param)) = (should_modify, mods.legacy_param()) {
                 w.bytes(b"\x1B[27;")?;
                 w.dec(u32::from(param))?;
                 w.byte(b';')?;
@@ -845,9 +868,7 @@ fn legacy(w: &mut Out<'_>, event: &KeyEvent<'_>, opts: &EncodeOpts) -> Result<()
 
     // fixterms `CSI cp ; mods u` for ctrl with a single code point, with all the mods (kitty's
     // choice, not the effective ones).
-    if event.mods.ctrl()
-        && let Ok(text) = core::str::from_utf8(event.utf8)
-    {
+    if event.mods.ctrl() {
         let mut chars = text.chars();
         if let (Some(c), None) = (chars.next(), chars.next()) {
             let mut mods = CsiUMods::from_input(event.mods);
@@ -868,9 +889,9 @@ fn legacy(w: &mut Out<'_>, event: &KeyEvent<'_>, opts: &EncodeOpts) -> Result<()
         }
     }
 
-    if let Some(b) = legacy_alt_prefix(event, binding_mods, all_mods, opts) {
+    if let Some(c) = legacy_alt_prefix(event, binding_mods, all_mods, opts) {
         w.byte(0x1B)?;
-        return w.byte(b);
+        return w.char(c);
     }
 
     // macOS: Cmd+key sends no text (TextEdit, Terminal.app and iTerm2 agree). Elsewhere super+b
@@ -882,14 +903,14 @@ fn legacy(w: &mut Out<'_>, event: &KeyEvent<'_>, opts: &EncodeOpts) -> Result<()
     w.bytes(utf8)
 }
 
-/// The byte alt prefixes with ESC, if alt is pressed, 1036 is set and (on macOS) option is
+/// The character alt prefixes with ESC, if alt is pressed, 1036 is set and (on macOS) option is
 /// alt on that side. ghostty `key_encode.zig:551`.
 fn legacy_alt_prefix(
     event: &KeyEvent<'_>,
     binding_mods: Mods,
     mods: Mods,
     opts: &EncodeOpts,
-) -> Option<u8> {
+) -> Option<char> {
     if !binding_mods.alt() || !opts.alt_esc_prefix {
         return None;
     }
@@ -898,14 +919,14 @@ fn legacy_alt_prefix(
             OptionAsAlt::False => return None,
             OptionAsAlt::Left if mods.alt_side() == Side::Right => return None,
             OptionAsAlt::Right if mods.alt_side() == Side::Left => return None,
-            _ => {}
+            OptionAsAlt::True | OptionAsAlt::Left | OptionAsAlt::Right => {}
         }
     }
     // The one byte of text, else an unshifted code point below 256.
     if let [b] = event.utf8 {
-        return Some(*b);
+        return Some(char::from(*b));
     }
-    event.unshifted_codepoint.and_then(|c| u8::try_from(u32::from(c)).ok())
+    event.unshifted_codepoint.filter(|&c| u32::from(c) < 256)
 }
 
 /// The legacy table sequence for `key` under these modes, if any. ghostty
@@ -927,7 +948,7 @@ fn pc_style_function_key(
             CursorMode::Any => {}
             CursorMode::Normal if cursor_application => continue,
             CursorMode::Application if !cursor_application => continue,
-            _ => {}
+            CursorMode::Normal | CursorMode::Application => {}
         }
         if entry.keypad == KeypadMode::Application && !keypad_application {
             continue;
@@ -936,7 +957,7 @@ fn pc_style_function_key(
             ModifyKeys::Any => {}
             ModifyKeys::Set if mok2 => continue,
             ModifyKeys::SetOther if !mok2 => continue,
-            _ => {}
+            ModifyKeys::Set | ModifyKeys::SetOther => {}
         }
         let param = match entry.mods {
             ModsMatch::Any => None,
@@ -952,7 +973,7 @@ fn pc_style_function_key(
         };
         let bytes = match (opts.backarrow_key_mode, entry.decbkm) {
             (true, Some(decbkm)) => decbkm,
-            _ => entry.sequence,
+            (false, Some(_)) | (false, None) | (true, None) => entry.sequence,
         };
         return Some(function_keys::Sequence { bytes, param });
     }
@@ -994,11 +1015,12 @@ fn ctrl_seq(
 
     // Uppercase from caps lock: the unshifted code point gives the letter. (ctrl+shift+m is not
     // a ctrl-seq; it falls through to CSI u so programs can tell it from ctrl+m.)
-    if c.is_ascii_uppercase()
-        && let Some(u) = unshifted_codepoint
-        && let Ok(b) = u8::try_from(u32::from(u))
-    {
-        c = b;
+    if c.is_ascii_uppercase() {
+        if let Some(u) = unshifted_codepoint {
+            if let Ok(b) = u8::try_from(u32::from(u)) {
+                c = b;
+            }
+        }
     }
 
     if unset != Mods::CTRL {

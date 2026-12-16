@@ -377,18 +377,16 @@ fn sentry_256_seed_host_variation_determinism_dst() {
         // - Verify ReadDirRaw returned lexicographically sorted entries with synthetic inodes
         //   `1..=4` and `mtime_ns == 0`.
         let raw_reply = &tx_a.trap_replies[tx_a.raw_readdir_idx];
-        match raw_reply {
-            TrapReply::DirEntries(entries) => {
-                assert_eq!(entries.len(), 4);
-                let expected_names = ["alpha.rs", "beta.rs", "mod_dir", "zeta.rs"];
-                for (idx, (entry, expected)) in entries.iter().zip(expected_names.iter()).enumerate() {
-                    assert_eq!(entry.name.as_str(), *expected);
-                    let expected_ino = u64::try_from(idx).unwrap() + 1;
-                    assert_eq!(entry.inode, VirtualInode(expected_ino));
-                    assert_eq!(entry.mtime_ns, GUEST_FIXED_MTIME_NS);
-                }
-            }
-            other => panic!("expected DirEntries for ReadDirRaw, got {other:?}"),
+        let TrapReply::DirEntries(entries) = raw_reply else {
+            panic!("expected DirEntries for ReadDirRaw, got {raw_reply:?}");
+        };
+        assert_eq!(entries.len(), 4);
+        let expected_names = ["alpha.rs", "beta.rs", "mod_dir", "zeta.rs"];
+        for (idx, (entry, expected)) in entries.iter().zip(expected_names.iter()).enumerate() {
+            assert_eq!(entry.name.as_str(), *expected);
+            let expected_ino = u64::try_from(idx).unwrap() + 1;
+            assert_eq!(entry.inode, VirtualInode(expected_ino));
+            assert_eq!(entry.mtime_ns, GUEST_FIXED_MTIME_NS);
         }
     });
 }
@@ -663,6 +661,16 @@ fn hypervisor_memory_policy_enforces_sptm_and_kvm_invariants() {
     );
     assert_eq!(
         macos.verify_region(GuestRegionRequest {
+            backing_offset: u64::MAX - 16383,
+            ..ok_req
+        }),
+        Err(MemoryPolicyError::AddressOverflow {
+            addr: u64::MAX - 16383,
+            size: ok_req.size_bytes,
+        })
+    );
+    assert_eq!(
+        macos.verify_region(GuestRegionRequest {
             guest_phys_addr: MACHINE_V1.memory,
             size_bytes: 16384,
             ..ok_req
@@ -885,4 +893,72 @@ fn sentry_from_spawn_request_integrates_with_spawn_answer() {
     assert_eq!(answer.seen.len(), 1);
     assert_eq!(answer.seen[0].path(), "/package/main.c");
     answer.drop_with(alloc);
+}
+
+#[test]
+fn descriptor_writes_advance_without_truncating_the_tail() {
+    let mut sentry = DeterministicSentry::new(SentryOpts {
+        step_key: cid(71),
+        personality: Personality::Linux,
+        machine: MACHINE_V1,
+        cwd: "/package",
+        env: &[],
+        host_mounts: &[],
+        alloc: heap(),
+    }).expect("sentry");
+    let path = "/out/result";
+    assert!(matches!(
+        sentry.handle_trap(TrapEvent::WriteFile { path, data: b"abcdef" }),
+        TrapReply::WrittenBytes { bytes_written: 6, .. }
+    ));
+    assert_eq!(
+        sentry.handle_trap(TrapEvent::WriteFile { path: "/out/result/sub/file", data: b"x" }),
+        TrapReply::Errno(SentryErrno::ENOTDIR)
+    );
+    assert_eq!(
+        sentry.handle_trap(TrapEvent::Stat { path: "/out/result/sub" }),
+        TrapReply::Errno(SentryErrno::ENOENT)
+    );
+    let TrapReply::Opened { fd, size: 6, .. } = sentry.handle_trap(TrapEvent::OpenAt {
+        path,
+        mode: OpenMode::WriteCreate,
+    }) else {
+        panic!("open writer");
+    };
+    for data in [b"12", b"34"] {
+        assert!(matches!(
+            sentry.handle_trap(TrapEvent::WriteFd { fd, data }),
+            TrapReply::WrittenBytes { bytes_written: 2, .. }
+        ));
+    }
+    let TrapReply::Opened { content: Some(bytes), .. } = sentry.handle_trap(TrapEvent::OpenAt {
+        path,
+        mode: OpenMode::ReadOnly,
+    }) else {
+        panic!("read result");
+    };
+    assert_eq!(bytes.as_slice(), b"1234ef");
+    assert!(matches!(
+        sentry.handle_trap(TrapEvent::OpenAt { path, mode: OpenMode::WriteTruncate }),
+        TrapReply::Opened { size: 0, .. }
+    ));
+    assert!(matches!(
+        sentry.handle_trap(TrapEvent::WriteFd { fd, data: b"" }),
+        TrapReply::WrittenBytes { bytes_written: 0, .. }
+    ));
+    assert!(matches!(
+        sentry.handle_trap(TrapEvent::Stat { path }),
+        TrapReply::Stat(crate::sentry::VirtualStat { size: 0, .. })
+    ));
+    assert!(matches!(
+        sentry.handle_trap(TrapEvent::WriteFd { fd, data: b"5" }),
+        TrapReply::WrittenBytes { bytes_written: 1, .. }
+    ));
+    let TrapReply::Opened { content: Some(bytes), .. } = sentry.handle_trap(TrapEvent::OpenAt {
+        path,
+        mode: OpenMode::ReadOnly,
+    }) else {
+        panic!("read sparse result");
+    };
+    assert_eq!(bytes.as_slice(), &[0, 0, 0, 0, b'5']);
 }

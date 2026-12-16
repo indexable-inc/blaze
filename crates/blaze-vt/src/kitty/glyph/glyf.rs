@@ -71,8 +71,11 @@ impl core::fmt::Debug for Outline<'_> {
 }
 
 impl Outline<'_> {
-    /// The points of contour `index`.
+    /// The points of contour `index`, empty for an absent contour.
     pub fn contour(&self, index: usize) -> &[Point] {
+        if index >= self.contours.len() {
+            return &[];
+        }
         let start = match index {
             0 => 0,
             i => usize::from(self.contours[i - 1]) + 1,
@@ -214,6 +217,9 @@ impl<'d> Entry<'d> {
 
     /// The outline (`decode`).
     pub fn decode<'a>(&self, alloc: Alloc<'a>) -> Result<Outline<'a>, GlyfError> {
+        // Validate the complete flag and coordinate streams before reserving
+        // storage from attacker-controlled contour and point counts.
+        self.size()?;
         with alloc = alloc { self.decode_outline() }
     }
 
@@ -394,6 +400,8 @@ mod tests {
         assert_eq!(outline.points.len(), 4);
         assert_eq!(outline.contour(0), &outline.points[0..2]);
         assert_eq!(outline.contour(1), &outline.points[2..4]);
+        assert!(outline.contour(2).is_empty());
+        assert!(outline.contour(usize::MAX).is_empty());
     }
 
     // ghostty glyf.zig:776 "glyf: decode repeat and short vector flags"

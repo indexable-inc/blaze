@@ -218,7 +218,7 @@ impl<'a, T: Listed<'a>> List<'a, T> {
         for _ in 0..count {
             T::read(from)?;
         }
-        Ok(List { repr: Repr::Wire { items: from.since(start), count } })
+        Ok(List { repr: Repr::Wire { items: from.checked_since(start)?, count } })
     }
 }
 
@@ -508,11 +508,13 @@ impl<'a> Ask<'a> {
         let ask = match from.text()? {
             "Hello" => {
                 // A map of 7, or of 5 from a launcher that says neither `holds` nor `running`.
-                let fields = match from.clone().map(7, "Hello, a map of 7") {
-                    Ok(()) => 7,
-                    Err(_) => 5,
+                let at = from.at();
+                let want = "Hello, a map of 5 or 7";
+                let extended = match from.map_len(want)? {
+                    5 => false,
+                    7 => true,
+                    _ => return Err(WireError::Type { at, want }),
                 };
-                from.map(fields, "Hello, a map of 5 or 7")?;
                 from.key("os")?;
                 let at = from.at();
                 let os = match from.text()? {
@@ -531,24 +533,24 @@ impl<'a> Ask<'a> {
                 };
                 from.key("page")?;
                 let page = from.uint32("a page size past 32 bits")?;
-                let holds = match fields {
-                    7 => {
+                let holds = match extended {
+                    true => {
                         from.key("holds")?;
                         match from.null() {
                             true => None,
                             false => Some(id32(&mut from, "a start image's check word is 32 bytes")?),
                         }
                     }
-                    _ => None,
+                    false => None,
                 };
                 from.key("program")?;
                 let program = ProgramId(id32(&mut from, "a program id is 32 bytes")?);
-                let running = match fields {
-                    7 => {
+                let running = match extended {
+                    true => {
                         from.key("running")?;
                         from.bool()?
                     }
-                    _ => false,
+                    false => false,
                 };
                 Ask::Hello { program, pid, arch, os, page, holds, running }
             }
@@ -780,7 +782,8 @@ pub fn split(bytes: &[u8]) -> Result<Option<(&[u8], usize)>, WireError> {
     if len > LONGEST_FRAME {
         return Err(WireError::Long { len: u64::from(len) });
     }
-    Ok(rest.get(..len as usize).map(|item| (item, 4 + len as usize)))
+    let len = usize::try_from(len).map_err(|_| WireError::Long { len: u64::from(len) })?;
+    Ok(rest.split_at_checked(len).map(|(item, tail)| (item, bytes.len() - tail.len())))
 }
 
 /// One frame onto the end of `out`: the length, then `{id, body, schema}` with `body` writing
@@ -800,13 +803,26 @@ fn frame<O: Bytes>(
     body(&mut to);
     to.text("schema");
     to.uint(u64::from(SCHEMA));
-    let bytes = out.as_mut_slice();
-    let len = (bytes.len() - start - 4) as u64;
-    if len > u64::from(LONGEST_FRAME) {
+    finish_frame(out, start, LONGEST_FRAME)
+}
+
+/// Patch only the newly appended frame. Roll it back on a missing prefix or oversized item.
+fn finish_frame<O: Bytes>(out: &mut O, start: usize, limit: u32) -> Result<(), WireError> {
+    let Some((prefix, item)) = out.as_mut_slice().get_mut(start..)
+        .and_then(|frame| frame.split_first_chunk_mut::<4>())
+    else {
         out.truncate(start);
-        return Err(WireError::Long { len });
-    }
-    bytes[start..start + 4].copy_from_slice(&(len as u32).to_be_bytes());
+        return Err(WireError::Short { at: start });
+    };
+    let len = match u32::try_from(item.len()) {
+        Ok(len) if len <= limit => len,
+        Ok(_) | Err(_) => {
+            let len = item.len() as u64;
+            out.truncate(start);
+            return Err(WireError::Long { len });
+        }
+    };
+    *prefix = len.to_be_bytes();
     Ok(())
 }
 
@@ -821,7 +837,7 @@ fn variant<O: Bytes>(to: &mut Writer<'_, O>, name: &str, fields: usize) {
 /// map's last entry and is checked before a byte of the body is taken for a field, so a
 /// message of another schema is refused as that and not as a malformed body.
 fn envelope(item: &[u8]) -> Result<(u64, Reader<'_>), WireError> {
-    let mut from = Reader::new(item);
+    let mut from = Reader::frame(item)?;
     from.map(3, "a message, a map of 3")?;
     from.key("id")?;
     let id = from.uint()?;

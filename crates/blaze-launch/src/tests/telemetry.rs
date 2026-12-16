@@ -192,20 +192,17 @@ fn simulate(ops: &[Op], plant: ShadowPlant) -> Result<(), String> {
                 // Simulate a panic caught at an ancestor frame with a strictly larger sp:
                 // drop `drop_frames` plus any tail-call siblings sharing the last dropped sp so
                 // the catch site's sp is strictly above the unwound frames.
-                let keep = model.len().saturating_sub(drop_frames);
+                let mut keep = model.len().saturating_sub(drop_frames);
+                while keep > 0 && keep < model.len() && model[keep - 1].caller_sp == model[keep].caller_sp {
+                    keep -= 1;
+                }
                 let catch_sp = if keep == 0 { 0x0001_0000_0000 } else { model[keep - 1].caller_sp };
                 let mut expected_unwound = Vec::new();
-                while let Some(&top) = model.last() {
-                    if top.caller_sp < catch_sp {
-                        model.pop();
-                        if top.hooked {
-                            expected_unwound.push(top);
-                        }
-                    } else {
-                        break;
+                for top in model.drain(keep..).rev() {
+                    if top.hooked {
+                        expected_unwound.push(top);
                     }
                 }
-                sp = catch_sp;
                 // Next call or return at `catch_sp` heals the unwound frames.
                 let mut got_unwound = Vec::new();
                 if let Some(top) = model.pop() {
@@ -216,13 +213,12 @@ fn simulate(ops: &[Op], plant: ShadowPlant) -> Result<(), String> {
                         if left.real_lr != top.real_lr || left.span != top.span {
                             return Err(format!("step {step}: post-unwind leave {left:?} != {top:?}"));
                         }
-                    } else {
-                        let mut dummy = Vec::new();
-                        let _ = stack.enter(Slot(0), 0x9999, sp, ts, |u| got_unwound.push(u));
-                        let _ = stack.leave(sp, ts, |u| dummy.push(u));
                     }
+                    // An overflow frame kept its real return address. Returning from it
+                    // must leave the last hooked frame intact.
                     sp = model.last().map_or(0x0001_0000_0000, |f| f.caller_sp);
                 } else {
+                    sp = catch_sp;
                     // Nothing left on model; unwind_all drains whatever was unwound.
                     stack.unwind_all(ts, |u| got_unwound.push(u));
                 }
@@ -286,6 +282,14 @@ fn shadow_stack_deep_recursion_overflows_cleanly_without_corrupting_lr() {
         simulate(&ops, ShadowPlant::OverwriteOnFull).is_err(),
         "the oracle must catch OverwriteOnFull"
     );
+}
+
+#[test]
+fn unwinding_to_an_overflow_frame_preserves_the_last_hooked_return() {
+    let mut ops = vec![Op::Call { slot: 1, delta: 16, dt: 1 }; SHADOW_DEPTH + 2];
+    ops.push(Op::Unwind { drop_frames: 1, dt: 1 });
+    ops.push(Op::Return { dt: 1 });
+    assert_eq!(simulate(&ops, ShadowPlant::None), Ok(()));
 }
 
 #[test]

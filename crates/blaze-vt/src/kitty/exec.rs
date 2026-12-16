@@ -72,7 +72,7 @@ pub struct GraphicsStats {
     /// Error replies not sent because they carry no image id or number (ghostty's
     /// `if (resp.empty()) null`): e.g. `a=p` with neither `i` nor `I`.
     pub idless_errors: u64,
-    /// Loads waiting on host IO dropped by a later command or a reset.
+    /// Loads waiting on host IO dropped by a later command, a reset, or a policy change.
     pub superseded: u64,
 }
 
@@ -210,17 +210,25 @@ impl<'a> KittyGraphics<'a> {
         alternate: &mut impl GraphicsScreen,
     ) -> Result<(), super::storage::OutOfMemory> {
         self.primary.set_limit(limit, primary, &mut self.generations)?;
-        self.alternate.set_limit(limit, alternate, &mut self.generations)
+        self.alternate.set_limit(limit, alternate, &mut self.generations)?;
+        if limit.0 == 0 && self.pending.take().is_some() {
+            self.stats.superseded += 1;
+        }
+        Ok(())
     }
 
     /// Set every screen's media (`setKittyGraphicsLoadingLimits`).
     pub fn set_media(&mut self, media: Media) {
         self.primary.media = media;
         self.alternate.media = media;
+        if self.pending.as_ref().is_some_and(|p| !media.allows(p.loading.medium())) {
+            self.pending = None;
+            self.stats.superseded += 1;
+        }
     }
 
-    /// A screen's reset (`Screen.reset`): its storage goes back to the defaults, limit and media
-    /// included (ghostty assigns `.{ .dirty = true }`), and a load waiting for it is dropped.
+    /// Reset the screen to direct media and drop any pending load. Keep the host's byte cap,
+    /// including zero when graphics are disabled.
     pub fn reset_screen(&mut self, which: ScreenKey, screen: &mut impl GraphicsScreen) {
         self.drop_pending_for(which);
         let s = self.storage_mut(which);
@@ -295,7 +303,7 @@ impl<'a> KittyGraphics<'a> {
                 if let Some(loading) = self.storage_mut(which).loading.as_mut() {
                     match cmd.quiet {
                         Quiet::No => quiet = loading.quiet,
-                        q => loading.quiet = q,
+                        Quiet::Ok | Quiet::Failures => loading.quiet = cmd.quiet,
                     }
                 }
                 self.transmit(cmd, quiet, which, screen, &mut out)
@@ -320,7 +328,9 @@ impl<'a> KittyGraphics<'a> {
         let mut p = self.pending.take().ok_or(UnaskedAnswer)?;
         let stage = core::mem::replace(&mut p.stage, Stage::Resolve);
         let step = match (stage, answer) {
-            (_, Answer::Failed(IoFailed)) => Err(ImageError::InvalidData),
+            (Stage::Resolve | Stage::Read { .. } | Stage::SharedMemory, Answer::Failed(IoFailed)) => {
+                Err(ImageError::InvalidData)
+            }
             (Stage::Resolve, Answer::Resolved(at)) => match p.loading.resolved(at) {
                 Err(e) => Err(e),
                 Ok(read) => {
@@ -337,7 +347,9 @@ impl<'a> KittyGraphics<'a> {
             (Stage::SharedMemory, Answer::SharedMemory(segment)) => {
                 p.loading.shared_memory(segment)
             }
-            (stage, _) => {
+            (stage @ Stage::Resolve, Answer::Read(_) | Answer::SharedMemory(_))
+            | (stage @ Stage::Read { .. }, Answer::Resolved(_) | Answer::SharedMemory(_))
+            | (stage @ Stage::SharedMemory, Answer::Resolved(_) | Answer::Read(_)) => {
                 p.stage = stage;
                 self.pending = Some(p);
                 return Err(UnaskedAnswer);
@@ -347,7 +359,7 @@ impl<'a> KittyGraphics<'a> {
         let mut out = Outcome::default();
         let mut result = p.result;
         let resp = match (step, p.purpose) {
-            (Err(e), _) => {
+            (Err(e), Purpose::Query | Purpose::Transmit { .. }) => {
                 result.message = e.message();
                 Some(result)
             }
@@ -367,7 +379,7 @@ impl<'a> KittyGraphics<'a> {
     fn finish(&mut self, resp: Response, quiet: Quiet, mut out: Outcome) -> Outcome {
         let send = match quiet {
             Quiet::No => !resp.empty(),
-            Quiet::Ok => !resp.ok(),
+            Quiet::Ok => !resp.empty() && !resp.ok(),
             Quiet::Failures => false,
         };
         if send {
@@ -431,7 +443,7 @@ impl<'a> KittyGraphics<'a> {
         out: &mut Outcome,
     ) -> Option<Response> {
         let Some(t) = cmd.transmission() else { unreachable!("a transmit has a transmission") };
-        let result = Response {
+        let mut result = Response {
             id: t.image_id,
             image_number: t.image_number,
             placement_id: t.placement_id,
@@ -439,6 +451,14 @@ impl<'a> KittyGraphics<'a> {
         };
         if t.image_id > 0 && t.image_number > 0 {
             return Some(Response::message(Message::IdAndNumberExclusive));
+        }
+        // Continuations normally carry only m and data. Keep the initial identifiers
+        // even when completion fails before transmit_tail can supply the stored id.
+        if let Some(loading) = self.storage(which).loading.as_ref() {
+            let image = &loading.image;
+            result.id = if image.implicit_id || image.number != 0 { 0 } else { image.id };
+            result.image_number = image.number;
+            result.placement_id = loading.placement_id;
         }
         match self.load_and_add(&cmd, which, screen) {
             Load::Done(loaded) => self.transmit_tail(loaded, result, which, screen, out),
@@ -532,8 +552,17 @@ impl<'a> KittyGraphics<'a> {
             ScreenKey::Alternate => &mut self.alternate,
         };
         if loading.image.id == 0 {
-            loading.image.id = storage.next_image_id;
-            storage.next_image_id = storage.next_image_id.wrapping_add(1);
+            // Clients can use any nonzero id, including the next automatically assigned one.
+            let first = storage.next_image_id.max(1);
+            let mut id = first;
+            while storage.image_by_id(id).is_some() {
+                id = id.wrapping_add(1).max(1);
+                if id == first {
+                    return Err(ImageError::OutOfMemory);
+                }
+            }
+            loading.image.id = id;
+            storage.next_image_id = id.wrapping_add(1).max(1);
             if loading.image.number == 0 {
                 loading.image.implicit_id = true;
             }
@@ -543,7 +572,7 @@ impl<'a> KittyGraphics<'a> {
             return Ok(Loaded::More);
         }
         let display = loading.display;
-        let img = loading.complete(png)?;
+        let img = loading.complete_with_limit(png, storage.total_limit().0)?;
         let (id, implicit_id) = (img.id, img.implicit_id);
         storage.add_image(img, screen, gens).map_err(|_| ImageError::OutOfMemory)?;
         Ok(Loaded::Stored { id, implicit_id, display })
@@ -581,6 +610,12 @@ impl<'a> KittyGraphics<'a> {
         };
         let image_id = img.id;
         result.id = image_id;
+        if d.x >= img.width || d.y >= img.height
+            || d.width > img.width - d.x || d.height > img.height - d.y
+        {
+            result.message = Message::InvalidData;
+            return Some(result);
+        }
         let location = if d.virtual_placement {
             if d.parent_id > 0 {
                 result.message = Message::VirtualWithParent;
@@ -608,6 +643,31 @@ impl<'a> KittyGraphics<'a> {
             rows: d.rows,
             z: d.z,
         };
+        let cursor = if let (Location::Pin(pin), CursorMovement::After) =
+            (location, d.cursor_movement)
+        {
+            // The terminal runs one index (possibly a scroll) per row. Bound the computed
+            // count too, since scaling or a pixel offset alone can produce billions of rows.
+            let size = p.grid_size(img, screen.grid());
+            if size.rows > super::image::MAX_DIMENSION {
+                screen.untrack(pin);
+                result.message = Message::DimensionsTooLarge;
+                return Some(result);
+            }
+            let col = u32::from(screen.locate(pin).col);
+            Some(CursorAfter {
+                index: size.rows,
+                col_1based: col.saturating_add(size.cols).saturating_add(1),
+            })
+        } else {
+            None
+        };
+        let previous = if result.placement_id == 0 {
+            None
+        } else {
+            let key = super::storage::PlacementKey::external(image_id, result.placement_id);
+            storage.placement(key).map(|old| old.location)
+        };
         if storage.add_placement(image_id, result.placement_id, p, gens).is_err() {
             if let Location::Pin(pin) = location {
                 screen.untrack(pin);
@@ -615,15 +675,10 @@ impl<'a> KittyGraphics<'a> {
             result.message = Message::OutOfMemory;
             return Some(result);
         }
-        if let (Location::Pin(pin), CursorMovement::After) = (location, d.cursor_movement) {
-            let img = storage.image_by_id(image_id).expect("placed above");
-            let size = p.grid_size(img, screen.grid());
-            let col = u32::from(screen.locate(pin).col);
-            out.cursor = Some(CursorAfter {
-                index: size.rows,
-                col_1based: col.saturating_add(size.cols).saturating_add(1),
-            });
+        if let Some(Location::Pin(pin)) = previous {
+            screen.untrack(pin);
         }
+        out.cursor = cursor;
         Some(result)
     }
 }
@@ -774,6 +829,8 @@ mod tests {
         // Both an id and a number: refused, and with no id the refusal is not sent.
         assert_eq!(t.reply("a=t,f=24,i=8,I=9,s=1,v=1;AAAA"), None);
         assert_eq!(t.k.stats().idless_errors, 1);
+        assert_eq!(t.reply("a=p,q=1"), None);
+        assert_eq!(t.k.stats().idless_errors, 2);
         // q=2 sends nothing; q=1 sends errors only.
         assert_eq!(t.reply("a=t,f=24,i=8,s=2,v=1,q=2;AAAA"), None);
         assert!(t.reply("a=t,f=24,i=8,s=2,v=1,q=1;AAAA").is_some());
@@ -862,8 +919,57 @@ mod tests {
     fn disabled_storage_drops_commands() {
         let mut t =
             T::with(GraphicsOpts { storage_limit: StorageLimit(0), ..GraphicsOpts::DEFAULT });
+        t.k.reset_screen(ScreenKey::Primary, &mut t.s);
         assert_eq!(t.reply("a=t,f=24,i=1,s=1,v=1;AAAA"), None);
         assert_eq!(t.k.stats().disabled, 1);
+    }
+
+    #[test]
+    fn pending_loads_stop_when_access_is_revoked() {
+        let mut t = T::with(GraphicsOpts { media: Media::ALL, ..GraphicsOpts::DEFAULT });
+        let input = "a=t,f=24,t=f,i=8,s=1,v=1;L3NobQ==";
+        assert!(t.run(input).waits_on_host);
+        t.k.set_media(Media::DIRECT);
+        assert!(t.k.pending().is_none());
+        t.k.set_media(Media::ALL);
+        assert!(t.run(input).waits_on_host);
+        let mut alternate = FakeScreen::new(5, 5);
+        t.k.set_limit(StorageLimit(0), &mut t.s, &mut alternate).unwrap();
+        assert!(t.k.pending().is_none());
+        assert_eq!(t.k.stats().superseded, 2);
+    }
+
+    #[test]
+    fn automatic_ids_skip_existing_images_and_zero() {
+        let mut t = T::new();
+        assert!(t.reply("a=t,f=24,i=2147483647,s=1,v=1;AAAA").unwrap().ok());
+        assert_eq!(t.reply("a=t,f=24,I=1,s=1,v=1;AAAA").unwrap().id, 2_147_483_648);
+        t.k.storage_mut(ScreenKey::Primary).next_image_id = u32::MAX;
+        assert_eq!(t.reply("a=t,f=24,I=2,s=1,v=1;AAAA").unwrap().id, u32::MAX);
+        assert_eq!(t.reply("a=t,f=24,I=3,s=1,v=1;AAAA").unwrap().id, 1);
+        assert_eq!(t.storage().image_count(), 4);
+    }
+
+    #[test]
+    fn replacement_releases_only_the_displaced_pin() {
+        let mut t = T::new();
+        t.s = FakeScreen::new(5, 5).px(5, 5);
+        assert!(t.reply("a=T,f=24,i=1,p=2,s=1,v=1;AAAA").unwrap().ok());
+        assert!(t.reply("a=p,i=1,p=2").unwrap().ok());
+        assert_eq!(t.s.tracked(), 1);
+        for input in ["a=p,i=1,p=2,x=4294967295", "a=p,i=1,p=2,h=4294967295"] {
+            assert_eq!(t.reply(input).unwrap().message, Message::InvalidData);
+            assert_eq!(t.s.tracked(), 1);
+        }
+        for input in ["a=p,i=1,p=2,c=1,r=4294967295", "a=p,i=1,p=2,Y=4294967295"] {
+            let out = t.run(input);
+            assert_eq!(out.reply.unwrap().message, Message::DimensionsTooLarge);
+            assert_eq!(out.cursor, None);
+            assert_eq!(t.s.tracked(), 1);
+        }
+        assert!(t.reply("a=p,i=1,p=2,U=1").unwrap().ok());
+        assert_eq!(t.s.tracked(), 0);
+        assert_eq!(t.storage().placement_count(), 1);
     }
 
     /// Inventory §9: chunked transmission keeps the first chunk's display and id; a failed
@@ -882,6 +988,12 @@ mod tests {
         assert_eq!(t.reply("a=t,f=24,i=5,s=1,v=1,m=1;AA"), None);
         assert!(t.reply("a=t,t=f,m=0;AAA").unwrap().ok());
         assert!(t.storage().image_by_id(5).is_some());
+        assert_eq!(t.reply("a=t,f=24,I=7,p=4,s=1,v=2,m=1;AAAA"), None);
+        let r = t.reply("m=0;AAAA").unwrap();
+        assert_eq!((r.image_number, r.placement_id, r.ok()), (7, 4, true));
+        assert_eq!(t.reply("a=t,f=24,i=9,p=5,s=1,v=3,m=1,q=1;AAAA"), None);
+        let r = t.reply("m=0;AAAA").unwrap();
+        assert_eq!((r.id, r.placement_id, r.message), (9, 5, Message::InvalidData));
     }
 
     fn png_never<'a>(
@@ -956,7 +1068,7 @@ mod tests {
         assert_eq!(r.message, Message::InvalidData);
     }
 
-    /// Inventory §9: a screen reset restores the defaults; erase display removes placements.
+    /// Inventory §9: reset restores direct media; erase display removes placements.
     #[test]
     fn reset_and_erase() {
         let mut t = T::with(GraphicsOpts { media: Media::ALL, ..GraphicsOpts::DEFAULT });

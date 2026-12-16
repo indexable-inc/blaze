@@ -201,9 +201,12 @@ fn launcher_path() -> std::io::Result<PathBuf> {
     #[cfg(target_os = "linux")]
     {
         let mut buf = [0u8; 4096];
-        let exe = blaze_sys::posix::io::readlink(blaze_sys::Path::new(c"/proc/self/exe"), &mut buf)
-            .map_err(|why| std::io::Error::from_raw_os_error(i32::from(why.raw())))?;
-        Ok(PathBuf::from(OsStr::from_bytes(exe)))
+        let len = retry_intr(|| {
+            blaze_sys::posix::io::readlink(blaze_sys::Path::new(c"/proc/self/exe"), &mut buf)
+                .map(|exe| exe.len())
+        })
+        .map_err(|why| std::io::Error::from_raw_os_error(i32::from(why.raw())))?;
+        Ok(PathBuf::from(OsStr::from_bytes(&buf[..len])))
     }
     #[cfg(target_os = "macos")]
     {
@@ -221,19 +224,21 @@ fn sidecar_path_for(exe: &Path) -> PathBuf {
 /// ability to open a caller-selected path outside the guest filesystem policy.
 fn open_launch_file(path: &Path) -> std::io::Result<std::fs::File> {
     use blaze_sys::posix::io::{OpenFlags, open};
+    use blaze_sys::posix::proc;
     use std::os::fd::FromRawFd as _;
 
     let path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| std::io::ErrorKind::InvalidInput)?;
     let flags = OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NO_FOLLOW | OpenFlags::NONBLOCK;
-    let fd = open(blaze_sys::Path::new(&path), flags, 0)
+    let fd = retry_intr(|| open(blaze_sys::Path::new(&path), flags, 0))
         .map_err(|why| std::io::Error::from_raw_os_error(i32::from(why.raw())))?;
-    // SAFETY: into_raw transfers the newly opened descriptor to its sole owner.
-    let file = unsafe { std::fs::File::from_raw_fd(fd.into_raw()) };
-    if !file.metadata()?.is_file() {
+    let status = retry_intr(|| proc::stat_fd(fd.fd()))
+        .map_err(|why| std::io::Error::from_raw_os_error(i32::from(why.raw())))?;
+    if status.st_mode & proc::S_IFMT != proc::S_IFREG {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
-    Ok(file)
+    // SAFETY: into_raw transfers the newly opened descriptor to its sole owner.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd.into_raw()) })
 }
 
 fn open_boot_image(path: &Path) -> std::fs::File {
@@ -305,10 +310,9 @@ fn sidecar(exe: &Path) -> Result<Sidecar, String> {
         let Ok(len) = usize::try_from(u32::from_le_bytes([b0, b1, b2, b3])) else {
             return Err(format!("{} has an out-of-range embedded stub length", exe.display()));
         };
-        let end = match STUB_SLOT_HEADER.checked_add(len) {
-            Some(end) if end <= STUB_SLOT_SIZE => end,
-            _ => return Err(format!("{} has an invalid configuration length ({len})", exe.display())),
-        };
+        let end = STUB_SLOT_HEADER.checked_add(len)
+            .filter(|end| *end <= STUB_SLOT_SIZE)
+            .ok_or_else(|| format!("{} has an invalid configuration length ({len})", exe.display()))?;
         let Some(payload) = slot.get(STUB_SLOT_HEADER..end) else {
             return Err(format!("{} has an unreadable embedded stub payload", exe.display()));
         };
@@ -387,9 +391,8 @@ fn sidecar(exe: &Path) -> Result<Sidecar, String> {
             })?,
             None => 0,
         };
-        if from_embedded
-            && let Some((row_label, row_text)) = read_optional_row_sidecar(exe)?
-        {
+        let row = if from_embedded { read_optional_row_sidecar(exe)? } else { None };
+        if let Some((row_label, row_text)) = row {
             let row_line = |name: &str| row_text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix('='));
             if let Some(raw) = row_line("owner") {
                 owner = parse_owner_field(&row_label, raw)?;
@@ -536,8 +539,8 @@ fn run_mode(
     // spawn a viewer. The control thread needs it throughout the run, descendants do not.
     let control = Fd::new(3);
     if fd.as_encoded_bytes() != b"3"
-        || getsockopt_int(control, SOL_SOCKET, SO_TYPE) != Ok(SOCK_STREAM)
-        || set_close_on_exec(control, true).is_err()
+        || retry_intr(|| getsockopt_int(control, SOL_SOCKET, SO_TYPE)) != Ok(SOCK_STREAM)
+        || retry_intr(|| set_close_on_exec(control, true)).is_err()
     {
         stop(CANNOT_RUN, "invalid connection to Blaze. Start the program with `blaze run`.");
     }
@@ -566,9 +569,9 @@ fn run_mode(
     // when the program links C, and then the parent's first frame is its `Native`. A
     // compile-time program has none.
     let native = match (take("BLAZE_LAUNCH_NATIVE"), start.form) {
-        (None, _) => None,
+        (None, EntryForm::Unit | EntryForm::CMain | EntryForm::Hosted | EntryForm::Comptime) => None,
         (Some(_), EntryForm::Comptime) => stop(CANNOT_RUN, "BLAZE_LAUNCH_NATIVE is set for a compile-time program, which links no native library"),
-        (Some(raw), _) => match run_mode::parse_native_start(raw.as_encoded_bytes()) {
+        (Some(raw), EntryForm::Unit | EntryForm::CMain | EntryForm::Hosted) => match run_mode::parse_native_start(raw.as_encoded_bytes()) {
             Ok(start) => Some(start),
             Err(why) => stop(CANNOT_RUN, &format!("BLAZE_LAUNCH_NATIVE (the program's native library record): {why}")),
         },
@@ -599,12 +602,12 @@ fn run_mode(
     // Optional per-run shared-memory telemetry ring file (`BLAZE_LAUNCH_TELEMETRY`): read once
     // and removed before any program thread starts.
     let telemetry_path = match (take(telemetry::VAR), start.form) {
-        (None, _) => None,
+        (None, EntryForm::Unit | EntryForm::CMain | EntryForm::Hosted | EntryForm::Comptime) => None,
         (Some(_), EntryForm::Comptime) => stop(
             CANNOT_RUN,
             &format!("{} is set for a compile-time program, which runs walled under Table", telemetry::VAR),
         ),
-        (Some(path), _) => Some(path),
+        (Some(path), EntryForm::Unit | EntryForm::CMain | EntryForm::Hosted) => Some(path),
     };
     // Optional unwind marker path (`BLAZE_LAUNCH_UNWOUND_FILE`, set only by `blaze test` for
     // harnessed tests): runs the entry with `End::Return` so an uncaught Rust panic unwinding
@@ -615,7 +618,7 @@ fn run_mode(
         Fd(OwnedFd),
     }
     let unwound_sink = match (take("BLAZE_LAUNCH_UNWOUND_FILE"), start.form) {
-        (None, _) => None,
+        (None, EntryForm::Unit | EntryForm::CMain | EntryForm::Hosted | EntryForm::Comptime) => None,
         (Some(_), EntryForm::Comptime | EntryForm::Hosted) => stop(
             CANNOT_RUN,
             "BLAZE_LAUNCH_UNWOUND_FILE is set for a non-test entry",
@@ -624,14 +627,14 @@ fn run_mode(
             if let Some(fd_str) = raw.to_str().and_then(|s| s.strip_prefix("fd:")) {
                 let fd: i32 = match fd_str.parse() {
                     Ok(n) if n > 3 => n,
-                    _ => stop(CANNOT_RUN, "BLAZE_LAUNCH_UNWOUND_FILE fd target is invalid"),
+                    Ok(_) | Err(_) => stop(CANNOT_RUN, "BLAZE_LAUNCH_UNWOUND_FILE fd target is invalid"),
                 };
                 // `fd` must be open, and is marked close-on-exec at once, so no subprocess
                 // spawned by the test inherits the launcher-owned unwind channel.
-                if close_on_exec(Fd::new(fd)).is_err() {
+                if retry_intr(|| close_on_exec(Fd::new(fd))).is_err() {
                     stop(CANNOT_RUN, "BLAZE_LAUNCH_UNWOUND_FILE fd is not open");
                 }
-                if let Err(why) = set_close_on_exec(Fd::new(fd), true) {
+                if let Err(why) = retry_intr(|| set_close_on_exec(Fd::new(fd), true)) {
                     stop(CANNOT_RUN, &format!("BLAZE_LAUNCH_UNWOUND_FILE fd {fd} could not be marked close-on-exec: {why}"));
                 }
                 // SAFETY: `fd` was inherited from `blaze test` exclusively for this launcher.
@@ -652,7 +655,7 @@ fn run_mode(
     }
     #[cfg(target_os = "linux")]
     let sandbox_temp = match (take("BLAZE_LAUNCH_SANDBOX_TEMP"), start.form) {
-        (None, _) => None,
+        (None, EntryForm::Unit | EntryForm::CMain | EntryForm::Hosted | EntryForm::Comptime) => None,
         (Some(_), EntryForm::Comptime | EntryForm::Hosted) => stop(
             CANNOT_RUN,
             "BLAZE_LAUNCH_SANDBOX_TEMP is set for a non-test entry",
@@ -661,7 +664,7 @@ fn run_mode(
     };
     #[cfg(target_os = "linux")]
     let bins_dir = match (take("BLAZE_LAUNCH_BINS_DIR"), start.form) {
-        (None, _) => None,
+        (None, EntryForm::Unit | EntryForm::CMain | EntryForm::Hosted | EntryForm::Comptime) => None,
         (Some(_), EntryForm::Comptime | EntryForm::Hosted) => stop(
             CANNOT_RUN,
             "BLAZE_LAUNCH_BINS_DIR is set for a non-test entry",
@@ -670,7 +673,7 @@ fn run_mode(
     };
     #[cfg(target_os = "linux")]
     let bins_sock_dir = match (take("BLAZE_LAUNCH_BINS_SOCK_DIR"), start.form) {
-        (None, _) => None,
+        (None, EntryForm::Unit | EntryForm::CMain | EntryForm::Hosted | EntryForm::Comptime) => None,
         (Some(_), EntryForm::Comptime | EntryForm::Hosted) => stop(
             CANNOT_RUN,
             "BLAZE_LAUNCH_BINS_SOCK_DIR is set for a non-test entry",
@@ -679,7 +682,7 @@ fn run_mode(
     };
     #[cfg(target_os = "linux")]
     let bins_extent_dir = match (take("BLAZE_LAUNCH_BINS_EXTENT_DIR"), start.form) {
-        (None, _) => None,
+        (None, EntryForm::Unit | EntryForm::CMain | EntryForm::Hosted | EntryForm::Comptime) => None,
         (Some(_), EntryForm::Comptime | EntryForm::Hosted) => stop(
             CANNOT_RUN,
             "BLAZE_LAUNCH_BINS_EXTENT_DIR is set for a non-test entry",
@@ -687,7 +690,7 @@ fn run_mode(
         (Some(raw), EntryForm::Unit | EntryForm::CMain) => Some(raw),
     };
     let bin_map = match (take("BLAZE_LAUNCH_BIN_MAP"), start.form) {
-        (None, _) => None,
+        (None, EntryForm::Unit | EntryForm::CMain | EntryForm::Hosted | EntryForm::Comptime) => None,
         (Some(_), EntryForm::Comptime | EntryForm::Hosted) => stop(
             CANNOT_RUN,
             "BLAZE_LAUNCH_BIN_MAP is set for a non-test entry",
@@ -697,7 +700,7 @@ fn run_mode(
     // The checkout `/workspace` names for a workspace member's test (D96 (3)): its compiled-in
     // `env!("CARGO_MANIFEST_DIR")` is `/workspace/<member dir>`.
     let workspace = match (take("BLAZE_LAUNCH_WORKSPACE"), start.form) {
-        (None, _) => None,
+        (None, EntryForm::Unit | EntryForm::CMain | EntryForm::Hosted | EntryForm::Comptime) => None,
         (Some(_), EntryForm::Comptime | EntryForm::Hosted) => stop(
             CANNOT_RUN,
             "BLAZE_LAUNCH_WORKSPACE is set for a non-test entry",
@@ -762,7 +765,10 @@ fn run_mode(
         let keep_ro: &[&core::ffi::CStr] = match (bins_c.as_deref(), sock_c.as_deref(), extent_c.as_deref()) {
             (None, None, None) => &[store_c.as_c_str(), cwd_c.as_c_str()],
             (Some(bins), Some(sock), Some(extents)) => &[store_c.as_c_str(), cwd_c.as_c_str(), bins, sock, extents],
-            _ => stop(CANNOT_RUN, "Linux test helpers require stub, socket and extent directories together"),
+            (Some(_), None, None | Some(_)) | (Some(_), Some(_), None)
+            | (None, Some(_), None | Some(_)) | (None, None, Some(_)) => {
+                stop(CANNOT_RUN, "Linux test helpers require stub, socket and extent directories together")
+            }
         };
         let temp_mount = match blaze_sys::linux::confine::enter_test_sandbox(
             temp_c.as_c_str(),
@@ -773,12 +779,9 @@ fn run_mode(
             Ok(mount) => mount,
             Err(why) => stop(CANNOT_RUN, &format!("Linux test sandbox refused: {why:?}")),
         };
-        if let Ok(mount_str) = temp_mount.to_str() {
-            // SAFETY: still single-threaded before any launcher/guest thread starts; point
-            // `$TMPDIR` at the exact non-colliding short mount chosen for this test's temp folder.
-            unsafe {
-                std::env::set_var("TMPDIR", mount_str);
-            }
+        // SAFETY: still single-threaded before any launcher/guest thread starts.
+        unsafe {
+            std::env::set_var("TMPDIR", OsStr::from_bytes(temp_mount.to_bytes()));
         }
     }
     let telemetry_on = match telemetry_path {
@@ -903,17 +906,19 @@ fn run_mode(
                             // One 5-byte length-prefixed sentinel frame on the open launcher-owned
                             // unwind socket, before exiting 101.
                             let frame: [u8; 5] = [0, 0, 0, 1, b'1'];
-                            match write(Fd::new(fd.as_raw_fd()), &frame) {
-                                Ok(wrote) if wrote == frame.len() => {}
-                                Ok(wrote) => stop_now(STOPPED, &format!(
-                                    "the program's entry unwound, and the unwind marker frame on descriptor {} was not written whole ({wrote} of {} bytes)",
-                                    fd.as_raw_fd(),
-                                    frame.len(),
-                                )),
-                                Err(why) => stop_now(STOPPED, &format!(
-                                    "the program's entry unwound, and the unwind marker frame on descriptor {} was not written: {why}",
-                                    fd.as_raw_fd(),
-                                )),
+                            let mut rest = frame.as_slice();
+                            while !rest.is_empty() {
+                                match retry_intr(|| write(Fd::new(fd.as_raw_fd()), rest)) {
+                                    Ok(0) => stop_now(STOPPED, &format!(
+                                        "unwind marker write on descriptor {} made no progress ({} bytes left)",
+                                        fd.as_raw_fd(), rest.len(),
+                                    )),
+                                    Ok(n) => rest = &rest[n..],
+                                    Err(why) => stop_now(STOPPED, &format!(
+                                        "unwind marker write on descriptor {} failed: {why}",
+                                        fd.as_raw_fd(),
+                                    )),
+                                }
                             }
                         }
                     }
@@ -1129,7 +1134,18 @@ fn retain_libm() {
 #[used]
 static BUNDLE_CAPABILITY: [u8; 32] = blaze_export::bundle::BUNDLE_LAUNCHER_MARKER;
 
+pub(crate) fn retry_intr<T>(mut operation: impl FnMut() -> Result<T, Errno>) -> Result<T, Errno> {
+    loop {
+        match operation() {
+            Err(Errno::Intr) => {}
+            Ok(value) => return Ok(value),
+            Err(why) => return Err(why),
+        }
+    }
+}
+
 enum BundleReadError {
+    #[cfg(target_os = "macos")]
     Path(Errno),
     Open(Errno),
     Stat(Errno),
@@ -1157,6 +1173,7 @@ fn write_errno<P: Put + ?Sized>(out: &mut P, operation: &str, errno: Errno) {
 impl Show for BundleReadError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match *self {
+            #[cfg(target_os = "macos")]
             Self::Path(errno) => write_errno(out, "prepare executable path", errno),
             Self::Open(errno) => write_errno(out, "open executable", errno),
             Self::Stat(errno) => write_errno(out, "read executable metadata", errno),
@@ -1189,7 +1206,7 @@ fn read_bundle_at(fd: Fd, mut at: u64, mut out: &mut [core::mem::MaybeUninit<u8>
         match blaze_sys::posix::io::pread_uninit(fd, out, at) {
             Ok(0) => return Err(BundleReadError::ReadRange),
             Ok(n) => {
-                at += n as u64;
+                at = at.checked_add(n as u64).ok_or(BundleReadError::ExecutableSize)?;
                 out = &mut out[n..];
             }
             Err(Errno::Intr) => continue,
@@ -1200,13 +1217,12 @@ fn read_bundle_at(fd: Fd, mut at: u64, mut out: &mut [core::mem::MaybeUninit<u8>
 }
 
 fn bundle_marker_cache_dir(buf: &mut [u8; 4096]) -> Option<usize> {
-    let mut at = 0usize;
     if let Some(home) = std::env::var_os("HOME") {
         let h = home.as_os_str().as_bytes();
         let suffix = b"/.blaze/bundle-verified";
         if !h.is_empty() && h.len() + suffix.len() < buf.len() {
             buf[..h.len()].copy_from_slice(h);
-            at = h.len();
+            let mut at = h.len();
             buf[at..at + suffix.len()].copy_from_slice(suffix);
             at += suffix.len();
             return Some(at);
@@ -1217,7 +1233,7 @@ fn bundle_marker_cache_dir(buf: &mut [u8; 4096]) -> Option<usize> {
     let uid_hex = blaze_hex::encode_array::<4, 8>(&uid.to_be_bytes());
     if tmp.len() + uid_hex.len() < buf.len() {
         buf[..tmp.len()].copy_from_slice(tmp);
-        at = tmp.len();
+        let mut at = tmp.len();
         buf[at..at + uid_hex.len()].copy_from_slice(&uid_hex);
         at += uid_hex.len();
         return Some(at);
@@ -1235,7 +1251,7 @@ fn force_verify_bundle_requested() -> bool {
 }
 
 fn read_bundle(
-    exe: &Path,
+    _exe: &Path,
 ) -> Result<Option<(blaze_launch_rt::run_mode::MmapBundleSlice, blaze_launch_rt::run_mode::VerifiedBundleProof)>, BundleReadError> {
     use blaze_launch_rt::run_mode::{BundleStamp, MmapBundleSlice, VerifiedBundleProof};
     use blaze_sys::posix::{io, proc};
@@ -1247,12 +1263,18 @@ fn read_bundle(
         return Ok(None);
     }
 
+    // A package upgrade may already have replaced or unlinked the pathname.
+    // Linux keeps the running executable available through procfs.
+    #[cfg(target_os = "linux")]
+    let path = blaze_sys::Path::new(c"/proc/self/exe");
+    #[cfg(target_os = "macos")]
     let mut path = [0u8; 4096];
-    let path = blaze_sys::Path::in_buffer(exe.as_os_str().as_bytes(), &mut path)
+    #[cfg(target_os = "macos")]
+    let path = blaze_sys::Path::in_buffer(_exe.as_os_str().as_bytes(), &mut path)
         .map_err(BundleReadError::Path)?;
     let flags = io::OpenFlags::READ.with(io::OpenFlags::CLOSE_ON_EXEC).with(io::OpenFlags::NONBLOCK);
-    let file = io::open(path, flags, 0).map_err(BundleReadError::Open)?;
-    let status = proc::stat_fd(file.fd()).map_err(BundleReadError::Stat)?;
+    let file = retry_intr(|| io::open(path, flags, 0)).map_err(BundleReadError::Open)?;
+    let status = retry_intr(|| proc::stat_fd(file.fd())).map_err(BundleReadError::Stat)?;
     if status.st_mode & proc::S_IFMT != proc::S_IFREG {
         return Err(BundleReadError::NotRegular);
     }
@@ -1412,13 +1434,12 @@ pub(crate) fn main() {
         let boot_image = match (image.as_deref(), digest.as_deref()) {
             (Some(path), Some(hash)) => Some((Path::new(path), hash.as_bytes())),
             (None, None) => None,
-            _ => stop(CANNOT_RUN, "incomplete cached program. Rebuild with `blaze build`."),
+            (None, Some(_)) | (Some(_), None) => stop(CANNOT_RUN, "incomplete cached program. Rebuild with `blaze build`."),
         };
         run_mode(fd, boot_image, os, shared);
     }
-    if !has_patched_stub_slot()
-        && let Some(first) = std::env::args_os().nth(1)
-    {
+    let helper = if has_patched_stub_slot() { None } else { std::env::args_os().nth(1) };
+    if let Some(first) = helper {
         if first == "--viewer" {
             run_viewer_daemon(shared);
         } else if first == "--open-explore" {

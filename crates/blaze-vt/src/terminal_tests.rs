@@ -1131,6 +1131,29 @@ fn kitty_keyboard_stack() {
 }
 
 #[test]
+fn title_rejects_embedded_terminators_and_invalid_utf8() {
+    let mut t = term(8, 2);
+    t.set_title(b"keep");
+    t.set_title(b"bad\x1b\\\x1b[2J");
+    t.set_title(b"bad\x07");
+    t.set_title(b"bad\xff");
+    assert_eq!(t.title(), b"keep");
+    assert_eq!(t.stats().0.unsupported, 3);
+    assert_eq!(t.take_effects().as_slice(), &[Effect::TitleChanged]);
+}
+
+#[test]
+fn title_cap_preserves_utf8_boundaries() {
+    let mut opts = crate::test_support::opts(8, 2);
+    opts.caps.title = 3;
+    let mut t = crate::terminal::Terminal::new_in(opts, crate::test_support::heap()).unwrap();
+    t.set_title("abé".as_bytes());
+    assert_eq!(t.title(), b"ab");
+    t.set_title("aéz".as_bytes());
+    assert_eq!(t.title(), "aé".as_bytes());
+}
+
+#[test]
 fn title_stack() {
     let mut t = term(80, 24);
     t.set_title(b"one");
@@ -1237,6 +1260,149 @@ fn grapheme_mode_2027() {
     let t = fed(3, 2, "\x1b[?2027hxx#\u{FE0F}".as_bytes());
     assert_eq!(text(&t), "xx\n#\u{FE0F}");
     assert_eq!(cursor(&t), (2, 1));
+}
+
+#[test]
+fn restoring_without_an_alternate_does_not_recycle_live_pin_ids() {
+    let mut t = term(5, 2);
+    let snap = t.snapshot_vt(crate::test_support::heap()).unwrap();
+    t.feed(b"\x1b[?47hABC");
+    let old = t.screen_mut().track_pin(1, 2).unwrap();
+    t.restore_vt_snapshot(&snap).unwrap();
+    t.feed(b"\x1b[?47h");
+    assert_eq!(text(&t), "");
+    let new = t.screen_mut().track_pin(1, 3).unwrap();
+    assert_ne!(old, new);
+    assert_eq!(t.screen().pin(old), Some((0, 0)));
+}
+
+#[test]
+fn widening_across_a_wrap_keeps_the_base_pen() {
+    let t = fed(3, 2, "\x1b[?2027hxx\x1bV\x1b[1m#\x1bW\x1b[0m\u{FE0F}X".as_bytes());
+    for x in 0..2 {
+        let c = cell(&t, x, 1);
+        assert!(c.protected());
+        assert!(t.screen().style(c.style_id()).flags.bold);
+    }
+    assert!(!cell(&t, 2, 1).protected());
+    assert_eq!(cell(&t, 2, 1).style_id(), 0);
+}
+
+#[test]
+fn insert_mode_wraps_before_shifting_the_destination_row() {
+    let t = fed(5, 2, "\x1b[2;1Habc\x1b[1;5H\x1b[4h橋".as_bytes());
+    assert_eq!(text(&t), "\n橋abc");
+    assert_eq!(wide_at(&t, 4, 0), Wide::SpacerHead);
+}
+
+#[test]
+fn combining_marks_attach_at_the_pending_edge() {
+    let t = fed(1, 2, "\x1b[?2027he\u{301}".as_bytes());
+    assert_eq!(text(&t), "e\u{301}");
+    let t = fed(1, 2, "\x1b[?2027h#\u{FE0F}".as_bytes());
+    assert_eq!(wide_at(&t, 0, 0), Wide::Narrow);
+    let t = fed(2, 2, "\x1b[?7lae\u{301}".as_bytes());
+    assert_eq!(text(&t), "ae\u{301}");
+}
+
+#[test]
+fn erase_at_a_protected_tail_preserves_the_whole_pair() {
+    let t = fed(5, 2, "\x1bV橋\x1bWxy\x1b[1;2H\x1b[2X".as_bytes());
+    assert_eq!(text(&t), "橋 y");
+    assert_eq!(wide_at(&t, 1, 0), Wide::SpacerTail);
+}
+
+#[test]
+fn clipboard_padding_does_not_consume_effect_bytes() {
+    let mut opts = crate::test_support::opts(8, 2);
+    opts.caps.effect_bytes = 1;
+    let mut t = crate::terminal::Terminal::new_in(opts, crate::test_support::heap()).unwrap();
+    t.feed(b"\x1b]52;c;YQ==\x07\x1b]52;c;Yg==\x07");
+    let fx = t.take_effects();
+    let [Effect::ClipboardWrite { contents, .. }] = fx.as_slice() else { panic!("expected write") };
+    assert_eq!(fx.bytes(*contents), b"a");
+    assert_eq!(t.stats().0.effects_dropped, 1);
+}
+
+#[test]
+fn full_line_shifts_clear_prompt_and_wrap_metadata() {
+    for op in [b"\x1b[2L", b"\x1b[2M"] {
+        let mut t = fed(4, 2, b"\x1b]133;A\x07abcde\x1b[H");
+        assert!(t.screen().pages.row(0).wrap);
+        assert_ne!(t.screen().pages.row(0).prompt, crate::page::RowPrompt::None);
+        t.feed(op);
+        for r in 0..2 {
+            let row = t.screen().pages.row(r);
+            assert!(!row.wrap && !row.wrap_continuation);
+            assert_eq!(row.prompt, crate::page::RowPrompt::None);
+        }
+    }
+}
+
+#[test]
+fn partial_line_shifts_move_only_pins_inside_the_margins() {
+    let mut t = fed(5, 4, b"\x1b[?69h\x1b[2;4s\x1b[2;2H");
+    let inside = t.screen_mut().track_pin(1, 1).expect("test heap");
+    let outside = t.screen_mut().track_pin(1, 0).expect("test heap");
+    let bottom = t.screen_mut().track_pin(3, 2).expect("test heap");
+    t.feed(b"\x1b[2L");
+    assert_eq!(t.screen().pin(inside), Some((3, 1)));
+    assert_eq!(t.screen().pin(outside), Some((1, 0)));
+    assert_eq!(t.screen().pin(bottom), Some((0, 0)));
+    t.feed(b"\x1b[M");
+    assert_eq!(t.screen().pin(inside), Some((2, 1)));
+    assert_eq!(t.screen().pin(outside), Some((1, 0)));
+    assert_eq!(t.screen().pin(bottom), Some((0, 0)));
+}
+
+#[test]
+fn back_tab_leaves_pending_wrap_behind() {
+    let t = fed(4, 2, b"1234\x1b[ZX");
+    assert_eq!(text(&t), "X234");
+    assert_eq!(cursor(&t), (1, 0));
+}
+
+#[test]
+fn growing_the_grid_resolves_pending_wrap_on_the_same_row() {
+    let mut t = fed(3, 2, b"abc");
+    assert!(t.screen().cursor.pending_wrap);
+    t.resize(6, 2);
+    t.feed(b"d");
+    assert_eq!(text(&t), "abcd");
+    assert_eq!(cursor(&t), (4, 0));
+    assert!(!t.screen().cursor.pending_wrap);
+
+    let mut t = fed(1, 2, b"\x1b[?2027h#");
+    t.resize(4, 2);
+    t.feed("\u{FE0F}X".as_bytes());
+    assert_eq!(text(&t), "#\u{FE0F}X");
+    assert_eq!(cursor(&t), (3, 0));
+}
+
+#[test]
+fn narrowing_a_grapheme_uses_the_lead_to_locate_its_tail() {
+    // The cursor reached the last column without pending wrap.
+    let t = fed(3, 2, "\x1b[?2027h\u{2614}\u{FE0E}X".as_bytes());
+    assert_eq!(text(&t), "\u{2614}\u{FE0E}X");
+
+    // The new right margin bisects a wide pair. With wrapping off, VS15
+    // attaches to the lead under the cursor, zero columns to its left.
+    let t = fed(
+        4,
+        2,
+        "\x1b[?2027hA\u{2614}\x1b[?69h\x1b[1;2s\x1b[?7l\x1b[1;2H\u{FE0E}".as_bytes(),
+    );
+    assert_eq!(wide_at(&t, 1, 0), Wide::Narrow);
+    assert_eq!(wide_at(&t, 2, 0), Wide::Narrow);
+    assert_eq!(cursor(&t), (1, 0));
+}
+
+#[test]
+fn wide_wrap_from_outside_the_margins_uses_the_new_right_edge() {
+    let t = fed(6, 3, "\x1b[?69h\x1b[2;3s\x1b[1;6H\u{1F600}X".as_bytes());
+    assert_eq!(wide_at(&t, 1, 1), Wide::Wide);
+    assert_eq!(wide_at(&t, 2, 1), Wide::SpacerTail);
+    assert_eq!(cursor(&t), (2, 2));
 }
 
 #[test]

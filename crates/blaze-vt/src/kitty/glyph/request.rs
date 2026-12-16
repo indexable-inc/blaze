@@ -40,7 +40,7 @@ impl<'a> Parser<'a> {
 
     /// Many bytes (`feedSlice`): refused whole if they would pass `max_bytes`.
     pub fn feed_slice(&mut self, bytes: &[u8]) -> Result<(), RequestError> {
-        if self.data.len() + bytes.len() > self.max_bytes {
+        if bytes.len() > self.max_bytes - self.data.len() {
             return Err(RequestError::OutOfMemory);
         }
         self.data.try_extend_from_slice(bytes).map_err(|_| RequestError::OutOfMemory)
@@ -104,14 +104,22 @@ pub struct Clear<'a> {
 }
 
 impl Clear<'_> {
-    /// `cp`, hexadecimal; `None` when absent or not a code point.
-    pub fn cp(&self) -> Option<u32> {
-        option_value(&self.raw[2..], b"cp").and_then(read_cp)
+    // As with other options the last occurrence wins. Preserve a bare key
+    // as an empty value so it cannot delete an earlier target or clear all.
+    fn cp_value(&self) -> Option<&[u8]> {
+        self.raw[2..].rsplit(|&b| b == b';').find_map(|s| {
+            if s == b"cp" { Some(&s[2..]) } else { s.strip_prefix(b"cp=") }
+        })
     }
 
-    /// Whether `cp=` is present at all, valid or not (`has(.cp)`).
+    /// `cp`, hexadecimal; `None` when absent or not a code point.
+    pub fn cp(&self) -> Option<u32> {
+        self.cp_value().and_then(read_cp)
+    }
+
+    /// A bare `cp` is malformed too. Never turn it into a clear-all.
     pub fn has_cp(&self) -> bool {
-        option_value(&self.raw[2..], b"cp").is_some()
+        self.cp_value().is_some()
     }
 }
 
@@ -258,7 +266,7 @@ impl<'a> Register<'a> {
         match self.value(b"reply") {
             Some(b"0") => Reply::None,
             Some(b"2") => Reply::Failures,
-            _ => Reply::All,
+            None | Some(_) => Reply::All,
         }
     }
 
@@ -419,17 +427,13 @@ mod tests {
     }
 
     fn register(data: &[u8]) -> Register<'static> {
-        match parse(data).unwrap() {
-            Request::Register(r) => r,
-            other => panic!("not a register: {other:?}"),
-        }
+        let Request::Register(r) = parse(data).unwrap() else { panic!("not a register") };
+        r
     }
 
     fn clear(data: &[u8]) -> Clear<'static> {
-        match parse(data).unwrap() {
-            Request::Clear(c) => c,
-            other => panic!("not a clear: {other:?}"),
-        }
+        let Request::Clear(c) = parse(data).unwrap() else { panic!("not a clear") };
+        c
     }
 
     // ghostty request.zig:601 "support command"

@@ -41,6 +41,14 @@ impl<A: Allocator> Area<A> {
                 value: limit,
             });
         }
+        // Ranges are nonempty and disjoint, so at most one per byte can overlap a page.
+        if page > u64::from(u32::MAX) {
+            return Err(Error::Config { what: "the page's live count can exceed 32 bits", value: page });
+        }
+        let pages = limit / page;
+        if pages > (isize::MAX as usize / core::mem::size_of::<u32>()) as u64 {
+            return Err(Error::Config { what: "the page counts exceed address space", value: pages });
+        }
         Ok(Area { limit, page, end: 0, live: Vec::new_in(alloc) })
     }
 
@@ -58,9 +66,29 @@ impl<A: Allocator> Area<A> {
     /// would end: `None` when the area has no room for it. Changes nothing, so a caller that
     /// must place several ranges or none asks for each in turn first.
     pub fn plan(&self, end: u64, len: u64, align: u64) -> Option<(u64, u64)> {
+        if len == 0 || !align.is_power_of_two() || align > self.page {
+            return None;
+        }
         let at = end.checked_add(align - 1)? & !(align - 1);
         let after = at.checked_add(len)?;
         (after <= self.limit).then_some((at, after))
+    }
+
+    /// Reserve counts up to a planned end before any range of an edit is handed out.
+    pub(crate) fn reserve_counts(&mut self, end: u64) -> Result<usize, Error> {
+        if end < self.end || end > self.limit {
+            return Err(Error::Config { what: "page counts requested outside the remaining area", value: end });
+        }
+        let pages = end.div_ceil(self.page);
+        let additional = pages as usize - self.live.len();
+        self.live.try_reserve(additional).map_err(|cause| Error::Config {
+            what: match cause {
+                blaze_own::AllocFailure::CapacityOverflow { .. } => "page count capacity overflow",
+                blaze_own::AllocFailure::Refused { .. } => "allocator refused the page counts",
+            },
+            value: pages,
+        })?;
+        Ok(pages as usize)
     }
 
     /// Hands out the next `len` bytes aligned to `align` (a power of two; `len` is not zero:
@@ -69,12 +97,12 @@ impl<A: Allocator> Area<A> {
         let Some((at, after)) = self.plan(self.end, len, align) else {
             return Err(Error::Full { need: len, room: self.room() });
         };
-        let last = (after - 1) / self.page;
-        while (self.live.len() as u64) <= last {
+        let pages = self.reserve_counts(after)?;
+        while self.live.len() < pages {
             self.live.push(0);
         }
-        for page in at / self.page..=last {
-            self.live[page as usize] += 1;
+        for count in &mut self.live[(at / self.page) as usize..pages] {
+            *count += 1;
         }
         self.end = after;
         Ok(Range { at, len })
@@ -100,7 +128,7 @@ impl<A: Allocator> Area<A> {
                     gone(Range { at: from * self.page, len: (page - from) * self.page });
                     run = None;
                 }
-                _ => {}
+                (true, Some(_)) | (false, None) => {}
             }
         }
         if let Some(from) = run {

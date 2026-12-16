@@ -446,6 +446,106 @@ fn cow_fork_execve_wait4_futex_and_epoll_pipe_eventfd_timerfd() {
 }
 
 #[test]
+fn worker_execve_assumes_the_leader_tid() {
+    let alloc = heap();
+    let elf = with alloc = alloc { build_test_elf64(ET_EXEC, 0x40_1000, 0x40_1000, None) };
+    let mut sentry = LinuxSentry::hermetic(cid(95), "/tmp", alloc);
+    sentry.vfs_mut().seed_base_file("/bin/app", elf.as_slice(), 0o755, true);
+    let mut guest = SimGuest::new(sentry);
+    let _ = guest.load_root("/bin/app", elf.as_slice(), &["/bin/app"], &[], "/tmp").expect("load");
+    let _ = guest.syscall(SYS_BRK, [0; 6]);
+    let buf = guest.regs.x[0];
+    let _ = guest.syscall(SYS_BRK, [buf + 4096, 0, 0, 0, 0, 0]);
+    write_str(&mut guest, buf, "/bin/app");
+    guest.sentry.active_address_space_mut().expect("space").write_u32(buf + 64, 1).expect("word");
+    let _ = guest.syscall(SYS_CLONE, [CLONE_VM | CLONE_THREAD, buf + 4096, 0, 0, 0, 0]);
+    let wait = guest.syscall(SYS_FUTEX, [buf + 64, u64::from(FUTEX_WAIT), 1, 0, 0, 0]);
+    assert!(matches!(wait, SentryEffect::SwitchThread { to_tid: 1001, .. }));
+    let _ = guest.syscall(SYS_EXECVE, [buf, 0, 0, 0, 0, 0]);
+    assert_eq!(guest.sentry.active_tid(), 1000);
+    let _ = guest.syscall(SYS_GETTID, [0; 6]);
+    assert_eq!(guest.ret_i64(), 1000);
+    let _ = guest.syscall(SYS_GETPID, [0; 6]);
+    assert_eq!(guest.ret_i64(), 1000);
+}
+
+#[test]
+fn last_worker_exit_preserves_leader_status() {
+    let alloc = heap();
+    let elf = with alloc = alloc { build_test_elf64(ET_EXEC, 0x40_1000, 0x40_1000, None) };
+    let mut guest = SimGuest::new(LinuxSentry::hermetic(cid(96), "/tmp", alloc));
+    let _ = guest.load_root("/bin/app", elf.as_slice(), &["/bin/app"], &[], "/tmp").expect("load");
+    let _ = guest.syscall(SYS_CLONE, [CLONE_VM | CLONE_THREAD, 0, 0, 0, 0, 0]);
+    let leader = guest.syscall(SYS_EXIT, [23, 0, 0, 0, 0, 0]);
+    assert!(matches!(leader, SentryEffect::SwitchThread { to_tid: 1001, .. }));
+    let worker = guest.syscall(SYS_EXIT, [0; 6]);
+    assert_eq!(worker, SentryEffect::Exited { pid: 1000, exit_code: 23, signal: None });
+}
+
+#[test]
+fn failed_pipe_read_preserves_bytes_and_close_range_can_defer_close() {
+    let alloc = heap();
+    let elf = with alloc = alloc { build_test_elf64(ET_EXEC, 0x40_1000, 0x40_1000, None) };
+    let mut guest = SimGuest::new(LinuxSentry::hermetic(cid(97), "/tmp", alloc));
+    let _ = guest.load_root("/bin/app", elf.as_slice(), &["/bin/app"], &[], "/tmp").expect("load");
+    let _ = guest.syscall(SYS_BRK, [0; 6]);
+    let buf = guest.regs.x[0];
+    let _ = guest.syscall(SYS_BRK, [buf + 4096, 0, 0, 0, 0, 0]);
+    let _ = guest.syscall(SYS_PIPE2, [buf, 0, 0, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), 0);
+    let space = guest.sentry.active_address_space().expect("space");
+    let reader = u64::from(space.read_u32(buf).expect("reader"));
+    let writer = u64::from(space.read_u32(buf + 4).expect("writer"));
+    let _ = guest.syscall(crate::linux_abi::SYS_CLOSE_RANGE, [reader, writer, 4, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), 0);
+    let _ = guest.syscall(crate::linux_abi::SYS_FCNTL, [reader, u64::from(crate::linux_abi::F_GETFD), 0, 0, 0, 0]);
+    assert_eq!(guest.regs.x[0], u64::from(crate::linux_abi::FD_CLOEXEC));
+    let _ = guest.syscall(SYS_WRITE, [writer, buf, 4, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), 4);
+    let _ = guest.syscall(SYS_READ, [reader, 0, 4, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), -i64::from(crate::linux_abi::EFAULT));
+    let _ = guest.syscall(SYS_READ, [reader, buf + 8, 4, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), 4);
+    assert_eq!(u64::from(guest.sentry.active_address_space().expect("space").read_u32(buf + 8).expect("data")), reader);
+}
+
+#[test]
+fn child_exit_closes_pipe_before_wait_status_retry() {
+    let alloc = heap();
+    let elf = with alloc = alloc { build_test_elf64(ET_EXEC, 0x40_1000, 0x40_1000, None) };
+    let mut guest = SimGuest::new(LinuxSentry::hermetic(cid(98), "/tmp", alloc));
+    let _ = guest.load_root("/bin/app", elf.as_slice(), &["/bin/app"], &[], "/tmp").expect("load");
+    let _ = guest.syscall(SYS_BRK, [0; 6]);
+    let buf = guest.regs.x[0];
+    let _ = guest.syscall(SYS_BRK, [buf + 4096, 0, 0, 0, 0, 0]);
+    let _ = guest.syscall(SYS_PIPE2, [buf, 0, 0, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), 0);
+    let space = guest.sentry.active_address_space().expect("parent");
+    let reader = u64::from(space.read_u32(buf).expect("reader"));
+    let writer = u64::from(space.read_u32(buf + 4).expect("writer"));
+    let _ = guest.syscall(SYS_CLONE, [17, 0, 0, 0, 0, 0]);
+    let child = u64::try_from(guest.ret_i64()).expect("child pid");
+    let _ = guest.syscall(SYS_CLOSE, [writer, 0, 0, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), 0);
+
+    // Page zero is unmapped. The failed status copy must leave the child waitable.
+    let wait = guest.syscall(SYS_WAIT4, [child, 4, 0, 0, 0, 0]);
+    assert!(matches!(wait, SentryEffect::SwitchThread { to_tid: 1001, .. }));
+    let exit = guest.syscall(SYS_EXIT_GROUP, [23, 0, 0, 0, 0, 0]);
+    assert!(matches!(exit, SentryEffect::SwitchThread { to_tid: 1000, .. }));
+    assert_eq!(guest.ret_i64(), -i64::from(crate::linux_abi::EFAULT));
+
+    // The last writer closed at exit even though the parent has not reaped yet.
+    let _ = guest.syscall(SYS_READ, [reader, buf, 1, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), 0);
+    let _ = guest.syscall(SYS_WAIT4, [child, buf, 0, 0, 0, 0]);
+    assert_eq!(guest.regs.x[0], child);
+    assert_eq!(guest.sentry.active_address_space().expect("parent").read_u32(buf).expect("status"), 23 << 8);
+    let _ = guest.syscall(SYS_WAIT4, [child, 0, 0, 0, 0, 0]);
+    assert_eq!(guest.ret_i64(), -i64::from(crate::linux_abi::ECHILD));
+}
+
+#[test]
 fn zero_trust_virtual_sockets_emit_typed_net_effects_and_hermetic_refuses() {
     let alloc = heap();
     let elf = with alloc = alloc { build_test_elf64(ET_EXEC, 0x40_1000, 0x40_1000, None) };

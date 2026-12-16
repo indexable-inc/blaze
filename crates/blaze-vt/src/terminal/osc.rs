@@ -17,13 +17,7 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
         let Some(cmd) = osc::parse(data, end) else { return self.unsupported() };
         match cmd {
             Command::SemanticPrompt(sp) => self.semantic_prompt(&sp),
-            Command::ChangeWindowTitle(title) => {
-                // stream.zig: a title that is not UTF-8 is ignored.
-                if core::str::from_utf8(title).is_err() {
-                    return self.unsupported();
-                }
-                self.set_title(title);
-            }
+            Command::ChangeWindowTitle(title) => self.set_title(title),
             Command::ClipboardContents { kind, data } => self.clipboard(kind, data),
             Command::ReportPwd(url) => self.report_pwd(url),
             Command::MouseShape(name) => match MouseShape::from_name(name) {
@@ -75,7 +69,9 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
             if !fits {
                 return;
             }
-            if replies.len() + bytes.len() > cap || replies.try_reserve(bytes.len()).is_err() {
+            if bytes.len() > cap.saturating_sub(replies.len())
+                || replies.try_reserve(bytes.len()).is_err()
+            {
                 fits = false;
                 return;
             }
@@ -101,8 +97,12 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
         let caps = self.opts.caps;
         let bytes = &mut self.effects.bytes;
         let mark = bytes.len();
-        let most = engine.decoded_len_most(data.len());
-        if mark + most > caps.effect_bytes || bytes.try_reserve(most).is_err() {
+        // Padding occupies wire bytes but consumes no effect storage.
+        let symbols = data.strip_suffix(b"==").or_else(|| data.strip_suffix(b"=")).unwrap_or(data);
+        let most = engine.decoded_len_most(symbols.len());
+        if most > caps.effect_bytes.min(u32::MAX as usize).saturating_sub(mark)
+            || bytes.try_reserve(most).is_err()
+        {
             self.stats.effects_dropped += 1;
             return;
         }
@@ -133,42 +133,26 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
         let Some((path, raw)) = local_path(url, self.opts.hostname) else {
             return self.unsupported();
         };
-        self.pwd.clear();
-        let mut fits = self.pwd.try_reserve(path.len()).is_ok();
-        if fits {
-            if raw {
-                self.pwd.extend_from_slice(path);
-            } else {
-                let pwd = &mut self.pwd;
-                let decoded = osc::url_percent_decode(path, &mut |b| {
-                    if pwd.try_push(b).is_err() {
-                        fits = false;
-                    }
-                });
-                if decoded.is_err() {
-                    self.pwd.clear();
-                    return self.unsupported();
-                }
-            }
+        // Stage after the current path so a malformed escape cannot clear a valid cwd.
+        let start = self.pwd.len();
+        if let Err(f) = self.pwd.try_reserve(path.len()) {
+            self.primary.note(crate::screen::Refused::Alloc(f));
+            return;
         }
-        if !fits {
-            self.pwd.clear();
-            self.stats.unsupported += 1;
+        if raw {
+            self.pwd.extend_from_slice(path);
+        } else if osc::url_percent_decode(path, &mut |b| self.pwd.push(b)).is_err() {
+            self.pwd.truncate(start);
+            return self.unsupported();
         }
+        let len = self.pwd.len() - start;
+        self.pwd.copy_within(start.., 0);
+        self.pwd.truncate(len);
         self.effect(Effect::PwdChanged);
     }
 
     /// OSC 133 (termio `semanticPrompt`, then Terminal.zig:1736 `semanticPrompt`).
     fn semantic_prompt(&mut self, sp: &osc::SemanticPrompt<'_>) {
-        match sp.action {
-            PromptAction::EndInputStartOutput => self.effect(Effect::CommandStarted),
-            PromptAction::EndCommand => {
-                let raw = sp.exit_code().unwrap_or(0);
-                let exit_code = u8::try_from(raw).unwrap_or(1);
-                self.effect(Effect::CommandFinished { exit_code });
-            }
-            _ => {}
-        }
         match sp.action {
             PromptAction::FreshLine => self.prompt_fresh_line(),
             PromptAction::FreshLineNewPrompt | PromptAction::NewCommand => {
@@ -203,6 +187,7 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
                 self.scr().set_semantic_content(SemanticSet::Input { clear_eol: true });
             }
             PromptAction::EndInputStartOutput => {
+                self.effect(Effect::CommandStarted);
                 let s = self.scr();
                 s.set_semantic_content(SemanticSet::Output);
                 // fish: output starting at column 0 of a prompt row overwrites the prompt.
@@ -210,7 +195,12 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
                     s.cursor_row_mut().prompt = crate::page::RowPrompt::None;
                 }
             }
-            PromptAction::EndCommand => self.scr().set_semantic_content(SemanticSet::Output),
+            PromptAction::EndCommand => {
+                let raw = sp.exit_code().unwrap_or(0);
+                let exit_code = u8::try_from(raw).unwrap_or(1);
+                self.effect(Effect::CommandFinished { exit_code });
+                self.scr().set_semantic_content(SemanticSet::Output);
+            }
         }
     }
 

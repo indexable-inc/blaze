@@ -95,10 +95,12 @@ pub fn encode_borrowed(data: &[u8], opts: PasteOpts) -> Result<Pasted<'_>, Mutab
     Ok(Pasted { prefix, data, suffix })
 }
 
-/// Whether `data` looks safe to paste without asking: no `\n` (it can run a command) and no
+/// Whether `data` looks safe to paste without asking: no CR or LF (either can run a command) and no
 /// `CSI 201 ~` (it can end a bracketed paste early), in any mode (ghostty `paste.zig:140`).
 pub fn is_safe(data: &[u8]) -> bool {
-    !data.contains(&b'\n') && !data.windows(BRACKET_END.len()).any(|w| w == BRACKET_END)
+    !data.contains(&b'\r')
+        && !data.contains(&b'\n')
+        && !data.windows(BRACKET_END.len()).any(|w| w == BRACKET_END)
 }
 
 #[cfg(test)]
@@ -114,6 +116,7 @@ mod tests {
     fn is_safe_cases() {
         assert!(is_safe(b"hello"));
         assert!(!is_safe(b"hello\n"));
+        assert!(!is_safe(b"hello\r"));
         assert!(!is_safe(b"hello\nworld"));
         assert!(!is_safe(b"he\x1b[201~llo"));
     }

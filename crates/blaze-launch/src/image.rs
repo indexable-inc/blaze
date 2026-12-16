@@ -105,6 +105,17 @@ pub enum Base {
     Tls(u32),
 }
 
+impl Base {
+    fn check_index(self, outside: usize, tls: usize) -> Result<(), ImageError<'static>> {
+        let listed = match self {
+            Base::Outside(at) => (at as usize) < outside,
+            Base::Tls(at) => (at as usize) < tls,
+            Base::Code | Base::Data | Base::TlsThunk => true,
+        };
+        if listed { Ok(()) } else { Err(ImageError::FixUnlisted { base: self }) }
+    }
+}
+
 /// One absolute word: 8 bytes at `at` of the area's bytes, or of the data's.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Fix {
@@ -133,6 +144,29 @@ impl Bases<'static> {
     pub const NONE: Bases<'static> = Bases { code: 0, data: DATA, outside: &[], tls_thunk: 0, tls: &[] };
 }
 
+impl Bases<'_> {
+    fn counts(&self, image: &Image) -> Result<(), ImageError<'static>> {
+        if self.outside.len() != image.outside.len() || self.tls.len() != image.tls.len() {
+            return Err(ImageError::BasesDiffer {
+                outside: image.outside.len(),
+                tls: image.tls.len(),
+                given_outside: self.outside.len(),
+                given_tls: self.tls.len(),
+            });
+        }
+        Ok(())
+    }
+
+    fn mappings(&self, page: u64, code: u64, data: u64) -> Result<(), ImageError<'static>> {
+        for (base, len) in [(self.code, code), (self.data, data)] {
+            if !page.is_power_of_two() || base % page != 0 || base.checked_add(len).is_none() {
+                return Err(ImageError::Mapping { base, page, len });
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A static of the program, by its number.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StaticAt {
@@ -150,6 +184,16 @@ pub struct TlsVar {
     /// The offset in the data of its initial bytes; `init_len` is 0 for one all zeroes.
     pub init: u64,
     pub init_len: u64,
+}
+
+impl TlsVar {
+    // The launcher allocates at least one byte per thread, even for a zero-sized static.
+    fn fits_layout(&self) -> bool {
+        let (Ok(size), Ok(align)) = (usize::try_from(self.size), usize::try_from(self.align)) else {
+            return false;
+        };
+        core::alloc::Layout::from_size_align(size.max(1), align).is_ok()
+    }
 }
 
 /// One body of the area.
@@ -266,6 +310,18 @@ pub struct ImageLimits {
 impl ImageLimits {
     /// What a launcher ships with.
     pub const SHIPPED: ImageLimits = ImageLimits { longest: LONGEST };
+
+    /// Check both sections before growing either buffer.
+    fn end<'r>(self, end: u64, other: usize, of: &'r str) -> Result<usize, ImageError<'r>> {
+        if end > isize::MAX as u64 {
+            return Err(ImageError::EndsPastAddressSpace { of });
+        }
+        let bytes = (end as usize).checked_add(other).ok_or(ImageError::EndsPastAddressSpace { of })?;
+        if bytes > self.longest {
+            return Err(ImageError::Long { bytes, most: self.longest });
+        }
+        Ok(end as usize)
+    }
 }
 
 /// Why there is no image, or why bytes are not one: one variant a refusal, each naming what it
@@ -303,7 +359,7 @@ pub enum ImageError<'a> {
     Pool { of: &'a str, why: PlaceError },
     /// A function's placed length differs from its bind's, or the bind's is 0.
     BindLength { of: &'a str, placed: u64, said: u64 },
-    /// A bind's alignment is no power of two.
+    /// A bind's alignment is invalid or insufficient for its record.
     BindAlign { of: &'a str, align: u64 },
     /// A body ends past the address space.
     EndsPastAddressSpace { of: &'a str },
@@ -321,6 +377,8 @@ pub enum ImageError<'a> {
     NotGiven { id: RecordId },
     /// A page size that is no power of two.
     Page { page: u64 },
+    /// The launcher's mapping cannot be placed at the given base.
+    Mapping { base: u64, page: u64, len: u64 },
     /// More slots than a launcher's table holds.
     TooManySlots { slots: u32, most: u64 },
     /// A record of another instruction set than the launcher's.
@@ -349,12 +407,17 @@ pub enum ImageError<'a> {
     ArchCode { code: u8 },
     /// A system this layout has not.
     OsCode { code: u8 },
+    /// The mapping does not match the declared architecture and page size.
+    Geometry,
+    /// A zero-sized or misaligned body.
+    BodyShape { name: &'a str },
     /// A range past the bytes of the code or the data.
     OutOfRange { what: &'static str, at: u64, len: u64, space: u64, data: bool },
     /// A fix of a kind this layout has not.
     FixKind { kind: u8 },
-    /// A thread-local whose initial bytes are longer than it, or whose alignment is no power
-    /// of two.
+    /// A flag other than 0 or 1, or a nonzero unused field.
+    InvalidField { what: &'static str, value: u64 },
+    /// A thread-local with an invalid initializer or allocation layout.
     TlsShape,
     /// A static of a kind and value this image has not.
     StaticKind { kind: u8, value: u64 },
@@ -394,8 +457,11 @@ impl ImageError<'_> {
             | ImageError::Version { .. }
             | ImageError::ArchCode { .. }
             | ImageError::OsCode { .. }
+            | ImageError::Geometry
+            | ImageError::BodyShape { .. }
             | ImageError::OutOfRange { .. }
             | ImageError::FixKind { .. }
+            | ImageError::InvalidField { .. }
             | ImageError::TlsShape
             | ImageError::StaticKind { .. }
             | ImageError::TierCode { .. }
@@ -404,7 +470,33 @@ impl ImageError<'_> {
             | ImageError::ImageEntry { .. }
             | ImageError::FixUnlisted { .. }
             | ImageError::ImageInitNoAddress { .. } => Why::Layout,
-            _ => Why::Input,
+            ImageError::PastAddressSpace { .. }
+            | ImageError::Numbers { .. }
+            | ImageError::SlotPastDeclared { .. }
+            | ImageError::StaticUndefined { .. }
+            | ImageError::AddressOfNone { .. }
+            | ImageError::Datum { .. }
+            | ImageError::StaticByFunction { .. }
+            | ImageError::StaticTwice { .. }
+            | ImageError::Static { .. }
+            | ImageError::StaticNoPlace { .. }
+            | ImageError::Pool { .. }
+            | ImageError::BindLength { .. }
+            | ImageError::BindAlign { .. }
+            | ImageError::EndsPastAddressSpace { .. }
+            | ImageError::TlsAccessNone { .. }
+            | ImageError::TlsAccessOwn { .. }
+            | ImageError::Place { .. }
+            | ImageError::Unwind { .. }
+            | ImageError::NotGiven { .. }
+            | ImageError::Page { .. }
+            | ImageError::Mapping { .. }
+            | ImageError::TooManySlots { .. }
+            | ImageError::OtherArch { .. }
+            | ImageError::EntryPastDeclared { .. }
+            | ImageError::InitNoAddress { .. }
+            | ImageError::BasesDiffer { .. }
+            | ImageError::FixPastBytes { .. } => Why::Input,
         }
     }
 
@@ -432,8 +524,36 @@ impl ImageError<'_> {
             | ImageError::Place { of, .. }
             | ImageError::Unwind { of, .. }
             | ImageError::OtherArch { of, .. } => Some(of),
-            ImageError::BodySlot { name, .. } => Some(name),
-            _ => None,
+            ImageError::BodySlot { name, .. } | ImageError::BodyShape { name } => Some(name),
+            ImageError::StaticNoPlace { .. }
+            | ImageError::NotGiven { .. }
+            | ImageError::Page { .. }
+            | ImageError::Mapping { .. }
+            | ImageError::TooManySlots { .. }
+            | ImageError::EntryPastDeclared { .. }
+            | ImageError::InitNoAddress { .. }
+            | ImageError::Long { .. }
+            | ImageError::Ends { .. }
+            | ImageError::LengthPastAddressSpace { .. }
+            | ImageError::Count { .. }
+            | ImageError::NotText { .. }
+            | ImageError::Magic
+            | ImageError::Version { .. }
+            | ImageError::ArchCode { .. }
+            | ImageError::OsCode { .. }
+            | ImageError::Geometry
+            | ImageError::OutOfRange { .. }
+            | ImageError::FixKind { .. }
+            | ImageError::InvalidField { .. }
+            | ImageError::TlsShape
+            | ImageError::StaticKind { .. }
+            | ImageError::TierCode { .. }
+            | ImageError::Trailing { .. }
+            | ImageError::ImageEntry { .. }
+            | ImageError::FixUnlisted { .. }
+            | ImageError::ImageInitNoAddress { .. }
+            | ImageError::BasesDiffer { .. }
+            | ImageError::FixPastBytes { .. } => None,
         }
     }
 }
@@ -478,7 +598,7 @@ impl fmt::Display for ImageError<'_> {
                 write!(f, "`{of}` is {placed} bytes placed, and its bind says {said}")
             }
             ImageError::BindAlign { of, align } => {
-                write!(f, "`{of}` is aligned to {align} bytes, which is no power of two")
+                write!(f, "`{of}` has an invalid or insufficient bind alignment of {align} bytes")
             }
             ImageError::EndsPastAddressSpace { of } => write!(f, "`{of}` ends past the address space"),
             ImageError::TlsAccessNone { of, place } => {
@@ -490,6 +610,11 @@ impl fmt::Display for ImageError<'_> {
                 write!(f, "record {} is named and was not given", blaze_hex::Hex(&id.0[..4]))
             }
             ImageError::Page { page } => write!(f, "a page of {page} bytes is no power of two"),
+            ImageError::Mapping { base, page, len } => {
+                write!(f, "cannot map {len} bytes at {base:#x} in pages of {page} bytes")
+            }
+            ImageError::Geometry => f.write_str("image geometry differs from the declared layout"),
+            ImageError::BodyShape { name } => write!(f, "body of `{name}` is empty or misaligned"),
             ImageError::TooManySlots { slots, most } => {
                 write!(f, "{slots} slots, past the {most} a launcher's table holds")
             }
@@ -527,9 +652,8 @@ impl fmt::Display for ImageError<'_> {
                 if data { "data" } else { "code" }
             ),
             ImageError::FixKind { kind } => write!(f, "a fix of kind {kind}, which this layout has not"),
-            ImageError::TlsShape => f.write_str(
-                "a thread-local whose initial bytes are longer than it, or whose alignment is no power of two",
-            ),
+            ImageError::InvalidField { what, value } => write!(f, "invalid value {value} for {what}"),
+            ImageError::TlsShape => f.write_str("a thread-local with an invalid initializer or allocation layout"),
             ImageError::StaticKind { kind, value } => {
                 write!(f, "a static of kind {kind} and value {value}, which this image has not")
             }
@@ -570,6 +694,7 @@ enum Class {
 type Places<A> = (blaze_own::Vec<Bound, A>, blaze_own::Vec<Class, A>);
 
 struct Layer<'a, 'b, A: Allocator + Copy> {
+    limits: ImageLimits,
     input: Input<'a>,
     bases: Bases<'b>,
     image: Image,
@@ -583,16 +708,21 @@ struct Layer<'a, 'b, A: Allocator + Copy> {
 impl<A: Allocator + Copy> Layer<'_, '_, A> {
     /// Hands out `size` bytes of the data aligned to `align`, zeroed: their offset.
     fn reserve<'r>(&mut self, size: u64, align: u64, of: &'r str) -> Result<u64, ImageError<'r>> {
-        let align = align.max(1);
         if !align.is_power_of_two() || align > self.input.page {
             // The data's first byte is aligned to a page and no more: an offset aligned
             // past it is not an aligned address in every process.
             return Err(ImageError::AlignedPastPage { of, align, page: self.input.page });
         }
-        let at = (self.image.data.len() as u64).next_multiple_of(align);
-        let Ok(end) = usize::try_from(at + size.max(1)) else {
+        let at = (self.image.data.len() as u64)
+            .checked_next_multiple_of(align)
+            .ok_or(ImageError::PastAddressSpace { of, size })?;
+        let Some(end) = at.checked_add(size.max(1)) else {
             return Err(ImageError::PastAddressSpace { of, size });
         };
+        let end = self.limits.end(end, self.image.area.len(), of)?;
+        if self.bases.data.checked_add(end as u64).is_none() {
+            return Err(ImageError::PastAddressSpace { of, size });
+        }
         self.image.data.resize(end, 0);
         Ok(at)
     }
@@ -610,18 +740,19 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
     /// What each place of `record` is, the numbers of its function and static places taken
     /// from `refs` in order.
     fn bounds<'r>(&mut self, record: &Record<'r>, refs: List<'_, u32>) -> Result<Places<A>, ImageError<'r>> {
-        if refs.len() != record.numbered() {
-            return Err(ImageError::Numbers { of: record.name, names: record.numbered(), gives: refs.len() });
+        let names = record.numbered();
+        let gives = refs.len();
+        let mismatch = ImageError::Numbers { of: record.name, names, gives };
+        if gives != names {
+            return Err(mismatch);
         }
-        let mut refs = refs.iter();
+        let mut numbers = refs.iter();
         let mut bounds = blaze_own::Vec::with_capacity_in(record.places.len(), self.alloc);
         let mut classes = blaze_own::Vec::with_capacity_in(record.places.len(), self.alloc);
         for named in record.places.iter() {
-            // The count was checked above: each numbered place has its number.
-            let mut number = || refs.next().unwrap_or(u32::MAX);
             let (bound, class) = match named {
                 Named::Function => {
-                    let slot = number();
+                    let slot = numbers.next().ok_or(mismatch)?;
                     if slot >= self.input.slots {
                         return Err(ImageError::SlotPastDeclared {
                             of: record.name,
@@ -635,7 +766,7 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
                     (Bound::Function { word, thunk }, Class::Function)
                 }
                 Named::Static => {
-                    let number = number();
+                    let number = numbers.next().ok_or(mismatch)?;
                     match self.image.statics.get(number as usize).copied().flatten() {
                         Some(StaticAt::Data(at)) => (Bound::At(self.bases.data + at), Class::Data),
                         Some(StaticAt::Tls(var)) => {
@@ -700,17 +831,10 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
                 addresses.push(self.bases.data + at);
                 continue;
             }
-            let mut scratch = core::mem::replace(&mut self.scratch, blaze_own::Vec::new_in(self.alloc));
-            let placed = place::place_datum(&datum, bounds, &addresses, &mut scratch);
-            let at = match placed {
-                Ok(()) => self.reserve(scratch.len() as u64, u64::from(datum.align), record.name),
-                Err(why) => Err(ImageError::Datum { of: record.name, why }),
-            };
-            if let Ok(at) = at {
-                self.image.data[at as usize..at as usize + scratch.len()].copy_from_slice(&scratch);
-            }
-            self.scratch = scratch;
-            let at = at?;
+            let at = self.reserve(datum.bytes.len() as u64, u64::from(datum.align), record.name)?;
+            place::place_datum(&datum, bounds, &addresses, &mut self.scratch)
+                .map_err(|why| ImageError::Datum { of: record.name, why })?;
+            self.image.data[at as usize..at as usize + self.scratch.len()].copy_from_slice(&self.scratch);
             self.absolute(datum.fixups.iter(), at, classes, record.name)?;
             self.image.datums.push((datum.id, at));
             addresses.push(self.bases.data + at);
@@ -720,13 +844,19 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
 
     fn statics<'r>(&mut self, records: &Records<'r>) -> Result<(), ImageError<'r>> {
         let defs = self.input.statics;
+        let mut statics = blaze_own::Vec::with_capacity_in(defs.len(), self.alloc);
         // Every static's memory first, so that their values may name one another.
         for def in defs {
-            let record = held(records, &def.record)?;
+            let record = held(records, &def.record, self.input.arch)?;
             let What::Static { thread_local, .. } = record.what else {
                 return Err(ImageError::StaticByFunction { number: def.number, of: record.name });
             };
+            place::validate_static(&record).map_err(|why| ImageError::Static { of: record.name, why })?;
             let number = def.number as usize;
+            // Even holes take a tag and an eight-byte value in the wire table.
+            if number >= crate::wire::LONGEST_FRAME as usize / 9 {
+                return Err(ImageError::Count { what: "statics", count: u64::from(def.number) + 1 });
+            }
             if self.image.statics.get(number).is_some_and(Option::is_some) {
                 return Err(ImageError::StaticTwice { number: def.number, of: record.name });
             }
@@ -736,69 +866,91 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
             self.image.statics[number] = Some(match thread_local {
                 false => StaticAt::Data(self.reserve(record.size, u64::from(record.align), record.name)?),
                 true => {
+                    if !record.align.is_power_of_two() || u64::from(record.align) > self.input.page {
+                        return Err(ImageError::AlignedPastPage {
+                            of: record.name, align: u64::from(record.align), page: self.input.page,
+                        });
+                    }
                     if self.input.arch != Arch::Aarch64 {
                         return Err(ImageError::ThreadLocalOn { of: record.name, arch: self.input.arch });
                     }
-                    self.image.tls.push(TlsVar {
+                    let var = TlsVar {
                         size: record.size,
                         align: u64::from(record.align),
                         init: 0,
                         init_len: 0,
-                    });
+                    };
+                    if !var.fits_layout() {
+                        return Err(ImageError::PastAddressSpace { of: record.name, size: record.size });
+                    }
+                    self.image.tls.push(var);
                     StaticAt::Tls(self.image.tls.len() as u32 - 1)
                 }
             });
+            statics.push(record);
         }
-        for def in defs {
-            let record = held(records, &def.record)?;
+        // Place precisely the records whose lengths were reserved above.
+        for (def, record) in defs.iter().zip(statics.iter().copied()) {
             let (bounds, classes) = self.bounds(&record, def.refs)?;
             let addresses = self.data_of(&record, &bounds, &classes)?;
             if record.bytes.is_empty() {
                 // Zeroes are what the data holds already.
                 continue;
             }
-            let mut scratch = core::mem::replace(&mut self.scratch, blaze_own::Vec::new_in(self.alloc));
-            let placed = place::place_static(&record, &bounds, &addresses, &mut scratch)
-                .map_err(|why| ImageError::Static { of: record.name, why });
-            let at = placed.and_then(|()| match self.image.statics[def.number as usize] {
-                Some(StaticAt::Data(at)) => Ok(at),
+            let at = match self.image.statics[def.number as usize] {
+                Some(StaticAt::Data(at)) => at,
                 // A thread-local's initial bytes, which each thread's copy is made of.
                 Some(StaticAt::Tls(var)) => {
-                    let at = self.reserve(scratch.len() as u64, u64::from(record.align), record.name)?;
+                    let at = self.reserve(record.size, u64::from(record.align), record.name)?;
                     let var = &mut self.image.tls[var as usize];
-                    (var.init, var.init_len) = (at, scratch.len() as u64);
-                    Ok(at)
+                    (var.init, var.init_len) = (at, record.size);
+                    at
                 }
-                None => Err(ImageError::StaticNoPlace { number: def.number }),
-            });
-            if let Ok(at) = at {
-                self.image.data[at as usize..at as usize + scratch.len()].copy_from_slice(&scratch);
-            }
-            self.scratch = scratch;
-            self.absolute(record.fixups.iter(), at?, &classes, record.name)?;
+                None => return Err(ImageError::StaticNoPlace { number: def.number }),
+            };
+            place::place_static(&record, &bounds, &addresses, &mut self.scratch)
+                .map_err(|why| ImageError::Static { of: record.name, why })?;
+            self.image.data[at as usize..at as usize + self.scratch.len()].copy_from_slice(&self.scratch);
+            self.absolute(record.fixups.iter(), at, &classes, record.name)?;
         }
         Ok(())
     }
 
     fn bodies<'r>(&mut self, records: &Records<'r>) -> Result<(), ImageError<'r>> {
         let binds = self.input.binds;
+        // The mapping through the start of the area was checked by lay_in.
+        let area = self.bases.code + self.image.geometry.area;
         for bind in binds {
-            let record = held(records, &bind.record)?;
+            let record = held(records, &bind.record, self.input.arch)?;
+            if bind.slot.0 >= self.input.slots {
+                return Err(ImageError::SlotPastDeclared {
+                    of: record.name, slot: bind.slot.0, declared: self.input.slots,
+                });
+            }
             let pool = place::pool(&record, self.alloc).map_err(|why| ImageError::Pool { of: record.name, why })?;
             if pool.len != bind.len || bind.len == 0 {
                 return Err(ImageError::BindLength { of: record.name, placed: pool.len, said: bind.len });
             }
             let align = u64::from(bind.align);
-            if !align.is_power_of_two() {
+            if !align.is_power_of_two() || !record.align.is_power_of_two() || bind.align < record.align {
                 return Err(ImageError::BindAlign { of: record.name, align });
             }
+            if align > self.input.page {
+                return Err(ImageError::AlignedPastPage { of: record.name, align, page: self.input.page });
+            }
             // As the core's area hands ranges out: each after the last, aligned.
-            let at = (self.image.area.len() as u64).next_multiple_of(align);
-            let Ok(end) = usize::try_from(at + bind.len) else {
+            let at = (self.image.area.len() as u64)
+                .checked_next_multiple_of(align)
+                .ok_or(ImageError::EndsPastAddressSpace { of: record.name })?;
+            let Some(end) = at.checked_add(bind.len) else {
                 return Err(ImageError::EndsPastAddressSpace { of: record.name });
             };
+            let end = self.limits.end(end, self.image.data.len(), record.name)?;
+            if area.checked_add(end as u64).is_none() {
+                return Err(ImageError::EndsPastAddressSpace { of: record.name });
+            }
             self.image.area.resize(end, 0);
-            let address = self.bases.code + self.image.geometry.area + at;
+            let address = area + at;
             let (bounds, classes) = self.bounds(&record, bind.refs)?;
             let addresses = self.data_of(&record, &bounds, &classes)?;
             // Which of its words are addresses, before it is placed: code that cannot be moved
@@ -812,9 +964,11 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
                     Abs::TlsThunk => Ok(Base::TlsThunk),
                     Abs::TlsArg(To::Place(place)) => match classes.get(place as usize) {
                         Some(Class::Tls(var)) => Ok(Base::Tls(*var)),
-                        _ => Err(ImageError::TlsAccessNone { of: record.name, place }),
+                        Some(Class::Data | Class::Function | Class::Outside(_)) | None => {
+                            Err(ImageError::TlsAccessNone { of: record.name, place })
+                        }
                     },
-                    Abs::TlsArg(_) => Err(ImageError::TlsAccessOwn { of: record.name }),
+                    Abs::TlsArg(To::Own | To::Data(_)) => Err(ImageError::TlsAccessOwn { of: record.name }),
                 };
                 match base {
                     Ok(base) => fixes.push(Fix { data: false, at: at + offset, base }),
@@ -825,23 +979,35 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
             if let Some(why) = refused {
                 return Err(why);
             }
-            let mut scratch = core::mem::replace(&mut self.scratch, blaze_own::Vec::new_in(self.alloc));
-            let placed = place::place(&record, &pool, address, &bounds, &addresses, &mut scratch)
-                .map_err(|why| ImageError::Place { of: record.name, why });
-            if placed.is_ok() {
-                self.image.area[at as usize..end].copy_from_slice(&scratch);
-            }
-            self.scratch = scratch;
-            placed?;
+            place::place(&record, &pool, address, &bounds, &addresses, &mut self.scratch)
+                .map_err(|why| ImageError::Place { of: record.name, why })?;
+            self.image.area[at as usize..end].copy_from_slice(&self.scratch);
             self.image.fixes.extend_from_slice(&fixes);
             let frame = match &record.unwind {
                 None => None,
                 Some(unwind) => {
-                    let personality = unwind.personality.and_then(|it| match bounds.get(it as usize) {
-                        Some(Bound::Function { thunk, .. }) => Some(*thunk),
-                        _ => None,
-                    });
-                    let lsda = unwind.lsda.and_then(|it| addresses.get(it as usize).copied());
+                    let invalid = |what, index: u32| ImageError::Place {
+                        of: record.name,
+                        why: PlaceError { at: None, what, value: u64::from(index) },
+                    };
+                    let personality = match unwind.personality {
+                        None => None,
+                        Some(index) => {
+                            let Some(Bound::Function { thunk, .. }) = bounds.get(index as usize) else {
+                                return Err(invalid("unwind personality does not name a function", index));
+                            };
+                            Some(*thunk)
+                        }
+                    };
+                    let lsda = match unwind.lsda {
+                        None => None,
+                        Some(index) => {
+                            let Some(address) = addresses.get(index as usize) else {
+                                return Err(invalid("unwind data area does not name a datum", index));
+                            };
+                            Some(*address)
+                        }
+                    };
                     let mut scratch = core::mem::replace(&mut self.scratch, blaze_own::Vec::new_in(self.alloc));
                     let made = frame::write_entry(unwind, address, record.size, personality, lsda, &mut scratch)
                         .map_err(|why| ImageError::Unwind { of: record.name, why });
@@ -879,8 +1045,12 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
 }
 
 /// The record `id`, for the image's instruction set.
-fn held<'r>(records: &Records<'r>, id: &RecordId) -> Result<Record<'r>, ImageError<'r>> {
-    records(id).ok_or(ImageError::NotGiven { id: *id })
+fn held<'r>(records: &Records<'r>, id: &RecordId, arch: Arch) -> Result<Record<'r>, ImageError<'r>> {
+    let record = records(id).ok_or(ImageError::NotGiven { id: *id })?;
+    if record.arch != arch {
+        return Err(ImageError::OtherArch { of: record.name, record: record.arch, launcher: arch });
+    }
+    Ok(record)
 }
 
 /// What a launcher that starts with nothing has in its memory once it carried out `input`
@@ -906,14 +1076,17 @@ pub fn lay_in<'r, A: Allocator + Copy>(
     if u64::from(input.slots) > Geometry::SLOTS {
         return Err(ImageError::TooManySlots { slots: input.slots, most: Geometry::SLOTS });
     }
+    let geometry = Geometry::of(input.arch, input.page);
+    bases.mappings(input.page, geometry.area, 0)?;
     let mut layer = Layer {
+        limits,
         input: *input,
         bases: *bases,
         image: Image {
             arch: input.arch,
             os: input.os,
             page: input.page,
-            geometry: Geometry::of(input.arch, input.page),
+            geometry,
             slots: input.slots,
             entry: input.entry,
             inits: input.inits.to_vec(),
@@ -929,14 +1102,12 @@ pub fn lay_in<'r, A: Allocator + Copy>(
         alloc,
         scratch: blaze_own::Vec::new_in(alloc),
     };
-    for record in input.statics.iter().map(|it| &it.record).chain(input.binds.iter().map(|it| &it.record)) {
-        let record = held(records, record)?;
-        if record.arch != input.arch {
-            return Err(ImageError::OtherArch { of: record.name, record: record.arch, launcher: input.arch });
-        }
-    }
     layer.statics(records)?;
     layer.bodies(records)?;
+    // Only an unbased image may keep zero placeholders for addresses supplied later.
+    if bases != &Bases::NONE {
+        bases.counts(&layer.image)?;
+    }
     if input.entry.0 >= input.slots {
         return Err(ImageError::EntryPastDeclared { entry: input.entry.0, declared: input.slots });
     }
@@ -944,10 +1115,6 @@ pub fn lay_in<'r, A: Allocator + Copy>(
         if !matches!(layer.image.statics.get(*number as usize), Some(Some(StaticAt::Data(_)))) {
             return Err(ImageError::InitNoAddress { number: *number });
         }
-    }
-    let bytes = layer.image.area.len() + layer.image.data.len();
-    if bytes > limits.longest {
-        return Err(ImageError::Long { bytes, most: limits.longest });
     }
     Ok(layer.image)
 }
@@ -1002,6 +1169,14 @@ impl<'a> In<'a> {
         Ok(self.take(1, what)?[0])
     }
 
+    fn flag(&mut self, what: &'static str) -> Result<bool, ImageError<'a>> {
+        match self.u8(what)? {
+            0 => Ok(false),
+            1 => Ok(true),
+            value => Err(ImageError::InvalidField { what, value: u64::from(value) }),
+        }
+    }
+
     fn u32(&mut self, what: &'static str) -> Result<u32, ImageError<'a>> {
         let mut word = [0; 4];
         word.copy_from_slice(self.take(4, what)?);
@@ -1034,7 +1209,7 @@ impl<'a> In<'a> {
         let left = (self.bytes.len() - self.at) / least.max(1);
         match usize::try_from(count) {
             Ok(count) if count <= left => Ok(count),
-            _ => Err(ImageError::Count { what, count }),
+            Ok(_) | Err(_) => Err(ImageError::Count { what, count }),
         }
     }
 
@@ -1176,6 +1351,9 @@ impl Image {
             area: from.u64("its geometry")?,
         };
         let slots = from.u32("its slots")?;
+        if !page.is_power_of_two() || geometry != Geometry::of(arch, page) || u64::from(slots) > Geometry::SLOTS {
+            return Err(ImageError::Geometry);
+        }
         let entry = Slot(from.u32("its entry")?);
         let count = from.count(4, "initializers")?;
         let mut inits = Vec::with_capacity(count);
@@ -1188,17 +1366,20 @@ impl Image {
             let space = if data_space { data.len() } else { area.len() } as u64;
             match at.checked_add(len) {
                 Some(end) if end <= space => Ok(()),
-                _ => Err(ImageError::OutOfRange { what, at, len, space, data: data_space }),
+                Some(_) | None => Err(ImageError::OutOfRange { what, at, len, space, data: data_space }),
             }
         };
         let count = from.count(14, "fixes")?;
         let mut fixes = Vec::with_capacity(count);
         for _ in 0..count {
-            let in_data = from.u8("a fix")? != 0;
+            let in_data = from.flag("a fix's data flag")?;
             let kind = from.u8("a fix")?;
             let index = from.u32("a fix")?;
             let at = from.u64("a fix")?;
             let base = match kind {
+                0 | 1 | 3 if index != 0 => {
+                    return Err(ImageError::InvalidField { what: "an unused fix index", value: u64::from(index) });
+                }
                 0 => Base::Code,
                 1 => Base::Data,
                 2 => Base::Outside(index),
@@ -1212,7 +1393,7 @@ impl Image {
         let count = from.count(9, "outside symbols")?;
         let mut outside = Vec::with_capacity(count);
         for _ in 0..count {
-            let weak = from.u8("an outside symbol")? != 0;
+            let weak = from.flag("an outside symbol's weak flag")?;
             outside.push((String::from(from.text("an outside symbol's name")?), weak));
         }
         let count = from.count(32, "thread-locals")?;
@@ -1225,7 +1406,10 @@ impl Image {
                 init_len: from.u64("a thread-local")?,
             };
             within(true, var.init, var.init_len, "a thread-local's initial bytes")?;
-            if var.init_len > var.size || !var.align.max(1).is_power_of_two() {
+            if var.init_len == 0 && var.init != 0 {
+                return Err(ImageError::InvalidField { what: "an unused thread-local initializer", value: var.init });
+            }
+            if var.init_len > var.size || !var.fits_layout() || var.align > page {
                 return Err(ImageError::TlsShape);
             }
             tls.push(var);
@@ -1236,12 +1420,12 @@ impl Image {
             let kind = from.u8("a static")?;
             let value = from.u64("a static")?;
             statics.push(match kind {
-                0 => None,
+                0 if value == 0 => None,
                 1 => {
                     within(true, value, 1, "a static")?;
                     Some(StaticAt::Data(value))
                 }
-                2 if (value as usize) < tls.len() => Some(StaticAt::Tls(value as u32)),
+                2 if value < tls.len() as u64 => Some(StaticAt::Tls(value as u32)),
                 _ => return Err(ImageError::StaticKind { kind, value }),
             });
         }
@@ -1250,7 +1434,7 @@ impl Image {
         for _ in 0..count {
             let id = from.id("a datum")?;
             let at = from.u64("a datum")?;
-            within(true, at, 0, "a datum")?;
+            within(true, at, 1, "a datum")?;
             datums.push((id, at));
         }
         let count = from.count(78, "bodies")?;
@@ -1266,17 +1450,26 @@ impl Image {
                 code => return Err(ImageError::TierCode { code }),
             };
             let code = CodeId(from.id("a body")?);
-            let has = from.u8("a body")?;
+            let has = from.flag("a body's unwind flag")?;
             let entry = from.u64("a body")?;
             let fde = from.u32("a body")?;
             let name = from.text("a body's name")?;
             within(false, at, len, "a body")?;
+            if len == 0 || !align.is_power_of_two() || u64::from(align) > page || at % u64::from(align) != 0 {
+                return Err(ImageError::BodyShape { name });
+            }
             if slot.0 >= slots {
                 return Err(ImageError::BodySlot { name, slot: slot.0, slots });
             }
             let frame = match has {
-                0 => None,
-                _ => {
+                false if entry != 0 => {
+                    return Err(ImageError::InvalidField { what: "an unused unwind entry", value: entry });
+                }
+                false if fde != 0 => {
+                    return Err(ImageError::InvalidField { what: "an unused FDE", value: u64::from(fde) });
+                }
+                false => None,
+                true => {
                     within(true, entry, u64::from(fde) + 8, "an unwind entry")?;
                     Some((entry, fde))
                 }
@@ -1290,14 +1483,7 @@ impl Image {
             return Err(ImageError::ImageEntry { entry: entry.0, slots });
         }
         for fix in &fixes {
-            let known = match fix.base {
-                Base::Outside(at) => (at as usize) < outside.len(),
-                Base::Tls(at) => (at as usize) < tls.len(),
-                Base::Code | Base::Data | Base::TlsThunk => true,
-            };
-            if !known {
-                return Err(ImageError::FixUnlisted { base: fix.base });
-            }
+            fix.base.check_index(outside.len(), tls.len())?;
         }
         for number in &inits {
             if !matches!(statics.get(*number as usize), Some(Some(StaticAt::Data(_)))) {
@@ -1311,13 +1497,16 @@ impl Image {
     /// `bases`: adds to each absolute word where what it is an address of is. For an image
     /// made against [`Bases::NONE`] ([`lay`]'s), once.
     pub fn rebase(&mut self, bases: &Bases<'_>) -> Result<(), ImageError<'static>> {
-        if bases.outside.len() != self.outside.len() || bases.tls.len() != self.tls.len() {
-            return Err(ImageError::BasesDiffer {
-                outside: self.outside.len(),
-                tls: self.tls.len(),
-                given_outside: bases.outside.len(),
-                given_tls: bases.tls.len(),
-            });
+        let code = self.geometry.area.checked_add(self.area.len() as u64).ok_or(ImageError::Geometry)?;
+        bases.mappings(self.page, code, self.data.len() as u64)?;
+        bases.counts(self)?;
+        // The tables are public. Check every index and destination before changing any word.
+        for fix in &self.fixes {
+            fix.base.check_index(bases.outside.len(), bases.tls.len())?;
+            let len = if fix.data { self.data.len() } else { self.area.len() };
+            if fix.at.checked_add(8).is_none_or(|end| end > len as u64) {
+                return Err(ImageError::FixPastBytes { at: fix.at });
+            }
         }
         for fix in &self.fixes {
             let add = match fix.base {
@@ -1328,10 +1517,8 @@ impl Image {
                 Base::Tls(at) => bases.tls[at as usize],
             };
             let bytes = if fix.data { &mut self.data } else { &mut self.area };
-            // In range: `decode` checked every fix, and `lay` made each inside what it wrote.
-            let Some(field) = bytes.get_mut(fix.at as usize..fix.at as usize + 8) else {
-                return Err(ImageError::FixPastBytes { at: fix.at });
-            };
+            let at = fix.at as usize;
+            let field = &mut bytes[at..at + 8];
             let mut word = [0; 8];
             word.copy_from_slice(field);
             field.copy_from_slice(&u64::from_le_bytes(word).wrapping_add(add).to_le_bytes());

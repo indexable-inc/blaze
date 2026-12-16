@@ -262,10 +262,17 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
                 value: config.gate_align,
             });
         }
+        let area = Area::new(config.area, config.page, alloc)?;
+        if config.gate_align > config.page {
+            return Err(Error::Config {
+                what: "the gate alignment exceeds the page size",
+                value: config.gate_align,
+            });
+        }
         Ok(Launch {
             config,
             alloc,
-            area: Area::new(config.area, config.page, alloc)?,
+            area,
             slots: Vec::new_in(alloc),
             bodies: Vec::new_in(alloc),
             batches: Vec::new_in(alloc),
@@ -344,11 +351,10 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
     /// edit declared stays a stub nothing calls.
     pub fn declare<O: Items<Write>>(&mut self, count: u32, out: &mut O) -> Result<Slot, Error> {
         let declared = self.declared();
-        match declared.checked_add(count) {
-            Some(all) if all <= self.config.slots => {}
-            _ => return Err(Error::Slots { asked: count, declared, most: self.config.slots }),
-        }
-        for slot in declared..declared + count {
+        let end = declared.checked_add(count)
+            .filter(|&all| all <= self.config.slots)
+            .ok_or(Error::Slots { asked: count, declared, most: self.config.slots })?;
+        for slot in declared..end {
             self.slots.push(None);
             out.push(Write::Slot { slot: Slot(slot), to: Target::Stub });
         }
@@ -379,7 +385,12 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
         // Check all of it before any of it is done.
         self.scratch.clear();
         let mut end = self.area.end();
-        let mut need = 0u64;
+        let start = end;
+        let full = |end: u64, len: u64, align: u64| {
+            // The page-aligned limit is also aligned to every accepted alignment.
+            let padded = end.next_multiple_of(align) - start;
+            Error::Full { need: padded.saturating_add(len), room: self.area.room() }
+        };
         for bind in edit.binds {
             let slot = bind.slot;
             if slot.0 >= self.declared() {
@@ -396,26 +407,43 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
                     value: bind.align,
                 });
             }
+            if bind.align > self.config.page {
+                return Err(Error::Code {
+                    txn,
+                    slot,
+                    what: "the code alignment exceeds the page size",
+                    value: bind.align,
+                });
+            }
             self.scratch.push(slot.0);
-            need = need.saturating_add(bind.len);
             match self.area.plan(end, bind.len, bind.align) {
                 Some((_, after)) => end = after,
-                None => return Err(Error::Full { need, room: self.area.room() }),
+                None => return Err(full(end, bind.len, bind.align)),
             }
         }
         self.scratch.sort_unstable();
         if let Some(pair) = self.scratch.windows(2).find(|pair| pair[0] == pair[1]) {
             return Err(Error::Twice { txn, slot: Slot(pair[0]) });
         }
-        let gate_len = (edit.together && count > 1)
-            .then(|| self.config.gate_head + u64::from(count) * self.config.gate_entry);
-        if let Some(len) = gate_len {
-            need = need.saturating_add(len);
-            if self.area.plan(end, len, self.config.gate_align).is_none() {
-                return Err(Error::Full { need, room: self.area.room() });
-            }
-        }
+        let gate_len = if edit.together && count > 1 {
+            let len = u64::from(count)
+                .checked_mul(self.config.gate_entry)
+                .and_then(|entries| self.config.gate_head.checked_add(entries))
+                .ok_or(Error::Full { need: u64::MAX, room: self.area.room() })?;
+            let Some((_, after)) = self.area.plan(end, len, self.config.gate_align) else {
+                return Err(full(end, len, self.config.gate_align));
+            };
+            end = after;
+            Some(len)
+        } else {
+            None
+        };
 
+        let total = (self.bodies.len() as u64).saturating_add(u64::from(count));
+        if total > u64::from(u32::MAX) {
+            return Err(Error::Config { what: "the body count exceeds 32 bits", value: total });
+        }
+        self.area.reserve_counts(end)?;
         // Nothing below refuses: every range was planned above from the same end.
         let first = self.bodies.len() as u32;
         for (index, bind) in edit.binds.iter().enumerate() {
@@ -476,9 +504,7 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
         if epoch_first {
             out.push(Write::Epoch { epoch });
         }
-        if let Some(gate) = staged.gate
-            && !self.plant.has(LaunchPlant::NoGate)
-        {
+        if let Some(gate) = staged.gate.filter(|_| !self.plant.has(LaunchPlant::NoGate)) {
             for (entry, body) in self.bodies[first..last].iter().enumerate() {
                 let to = Target::Gate { gate, entry: entry as u32 };
                 out.push(Write::Slot { slot: body.slot, to });

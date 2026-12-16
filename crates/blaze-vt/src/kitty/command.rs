@@ -3,7 +3,8 @@
 //!
 //! Keys are one byte; a value is a one-byte non-digit (kept as its byte, so `t=f` is `'f'`) or a
 //! decimal (`z`, `H` and `V` as `i32`, the rest as `u32`). A key longer than one byte, or a key or
-//! value longer than 11 bytes, is skipped up to the next `,`. The last of two equal keys wins. The
+//! value longer than 11 bytes, is skipped up to the next `,` (except overlong action and delete
+//! selectors, which could broaden a delete if skipped). The last of two equal keys wins. The
 //! payload is base64, decoded on [`Parser::complete`] as simdutf's loose decoder does.
 
 use blaze_own::Alloc;
@@ -46,6 +47,7 @@ pub struct MaxBytes(pub usize);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
+    Initial,
     ControlKey,
     ControlKeyIgnore,
     ControlValue,
@@ -95,14 +97,18 @@ impl<'a> Parser<'a> {
             current: 0,
             data: Payload::new(alloc),
             max_bytes,
-            state: State::ControlKey,
+            state: State::Initial,
         }
     }
 
     /// One byte (`Parser.feed`).
     pub fn feed(&mut self, c: u8) -> Result<(), CommandError> {
         match self.state {
-            State::ControlKey => match c {
+            // Only a leading semicolon may omit the entire control section.
+            // After a comma an empty key could silently broaden a delete.
+            State::Initial if c == b';' => self.state = State::Data,
+            State::Initial | State::ControlKey => match c {
+                b'=' if self.temp_len == 0 => return Err(CommandError::InvalidFormat),
                 b'=' => {
                     if self.temp_len != 1 {
                         self.state = State::ControlValueIgnore;
@@ -113,21 +119,30 @@ impl<'a> Parser<'a> {
                         self.state = State::ControlValue;
                     }
                 }
-                b';' => self.state = State::Data,
-                _ => self.accumulate(c, State::ControlKeyIgnore),
-            },
-            State::ControlKeyIgnore => {
-                if c == b'=' {
-                    self.state = State::ControlValueIgnore;
+                b',' | b';' => return Err(CommandError::InvalidFormat),
+                _ => {
+                    self.state = State::ControlKey;
+                    self.accumulate(c, State::ControlKeyIgnore);
                 }
-            }
+            },
+            State::ControlKeyIgnore => match c {
+                b'=' => self.state = State::ControlValueIgnore,
+                b',' | b';' => return Err(CommandError::InvalidFormat),
+                _ => {}
+            },
             State::ControlValue => match c {
                 b',' => self.finish_value(State::ControlKey)?,
                 b';' => self.finish_value(State::Data)?,
+                // Never turn a malformed targeted delete into the default (all placements).
+                _ if self.temp_len == KV_TEMP
+                    && matches!(self.current, b'a' | b'd' | b'i' | b'I' | b'p' | b'x' | b'y' | b'z') =>
+                {
+                    return Err(CommandError::Overflow);
+                }
                 _ => self.accumulate(c, State::ControlValueIgnore),
             },
             State::ControlValueIgnore => match c {
-                b',' => self.state = State::ControlKeyIgnore,
+                b',' => self.state = State::ControlKey,
                 b';' => self.state = State::Data,
                 _ => {}
             },
@@ -146,7 +161,7 @@ impl<'a> Parser<'a> {
         let mut rem = bytes;
         while let Some((&first, rest)) = rem.split_first() {
             if self.state == State::Data {
-                if self.data.len() + rem.len() > self.max_bytes.0 {
+                if rem.len() > self.max_bytes.0.saturating_sub(self.data.len()) {
                     return Err(CommandError::OutOfMemory);
                 }
                 return self.data.try_extend_from_slice(rem).map_err(|_| CommandError::OutOfMemory);
@@ -171,11 +186,11 @@ impl<'a> Parser<'a> {
         self.state = next;
         let text = &self.temp[..self.temp_len];
         self.temp_len = 0;
-        if let [c] = *text
-            && !c.is_ascii_digit()
-        {
-            self.kv.put(self.current, u32::from(c));
-            return Ok(());
+        if let [c] = *text {
+            if !c.is_ascii_digit() {
+                self.kv.put(self.current, u32::from(c));
+                return Ok(());
+            }
         }
         let value = match self.current {
             b'z' | b'H' | b'V' => parse_i32(text)? as u32,
@@ -188,7 +203,9 @@ impl<'a> Parser<'a> {
     /// The command (`Parser.complete`): the keys checked, the payload base64-decoded.
     pub fn complete(mut self) -> Result<Command<'a>, CommandError> {
         match self.state {
-            State::ControlKey | State::ControlKeyIgnore => return Err(CommandError::InvalidFormat),
+            State::Initial | State::ControlKey | State::ControlKeyIgnore => {
+                return Err(CommandError::InvalidFormat);
+            }
             State::ControlValue => self.finish_value(State::Data)?,
             State::ControlValueIgnore | State::Data => {}
         }
@@ -236,7 +253,11 @@ impl Command<'_> {
     pub fn transmission(&self) -> Option<Transmission> {
         match self.control {
             Control::Query(t) | Control::Transmit(t) | Control::TransmitAndDisplay(t, _) => Some(t),
-            _ => None,
+            Control::Display(_)
+            | Control::Delete(_)
+            | Control::TransmitAnimationFrame(_)
+            | Control::ControlAnimation(_)
+            | Control::ComposeAnimation(_) => None,
         }
     }
 
@@ -244,7 +265,12 @@ impl Command<'_> {
     pub fn display(&self) -> Option<Display> {
         match self.control {
             Control::Display(d) | Control::TransmitAndDisplay(_, d) => Some(d),
-            _ => None,
+            Control::Query(_)
+            | Control::Transmit(_)
+            | Control::Delete(_)
+            | Control::TransmitAnimationFrame(_)
+            | Control::ControlAnimation(_)
+            | Control::ComposeAnimation(_) => None,
         }
     }
 }
@@ -416,10 +442,8 @@ impl Transmission {
             };
         }
         // `m` is only for the direct medium (kitty ignores it otherwise).
-        if r.medium == Medium::Direct
-            && let Some(v) = kv.get(b'm')
-        {
-            r.more_chunks = v > 0;
+        if r.medium == Medium::Direct {
+            r.more_chunks = kv.get(b'm').unwrap_or(0) > 0;
         }
         Ok(r)
     }
@@ -736,7 +760,13 @@ impl Delete {
             b'a' | b'A' => Delete::All(free),
             b'i' | b'I' => Delete::Id { free, image_id: get(b'i'), placement_id: get(b'p') },
             b'n' | b'N' => {
-                Delete::Newest { free, image_number: get(b'I'), placement_id: get(b'p') }
+                // Zero denotes an unnumbered image. It must never select the
+                // newest of all the unrelated images that omitted I.
+                let image_number = get(b'I');
+                if image_number == 0 {
+                    return Err(CommandError::InvalidFormat);
+                }
+                Delete::Newest { free, image_number, placement_id: get(b'p') }
             }
             b'c' | b'C' => Delete::IntersectCursor(free),
             b'f' | b'F' => Delete::AnimationFrames(free),
@@ -885,24 +915,21 @@ mod tests {
     }
 
     fn transmit(input: &[u8]) -> Transmission {
-        match parse(input).unwrap().control {
-            Control::Transmit(t) => t,
-            other => panic!("not a transmit: {other:?}"),
-        }
+        let control = parse(input).unwrap().control;
+        let Control::Transmit(t) = control else { panic!("not a transmit: {control:?}") };
+        t
     }
 
     fn display(input: &[u8]) -> Display {
-        match parse(input).unwrap().control {
-            Control::Display(d) => d,
-            other => panic!("not a display: {other:?}"),
-        }
+        let control = parse(input).unwrap().control;
+        let Control::Display(d) = control else { panic!("not a display: {control:?}") };
+        d
     }
 
     fn delete(input: &[u8]) -> Result<Delete, CommandError> {
-        match parse(input)?.control {
-            Control::Delete(d) => Ok(d),
-            other => panic!("not a delete: {other:?}"),
-        }
+        let control = parse(input)?.control;
+        let Control::Delete(d) = control else { panic!("not a delete: {control:?}") };
+        Ok(d)
     }
 
     // ghostty graphics_command.zig:992 "transmission command"
@@ -1009,6 +1036,22 @@ mod tests {
     fn ignore_unknown_keys_long() {
         let v = transmit(b"f=24,s=10,v=20,hello=world");
         assert_eq!((v.format, v.width, v.height), (Format::Rgb, 10, 20));
+    }
+
+    #[test]
+    fn ignored_fields_cannot_swallow_delete_selectors() {
+        let target = Delete::Id { free: FreeImages::Yes, image_id: 3, placement_id: 4 };
+        assert_eq!(delete(b"a=d,hello=world,d=I,i=3,p=4"), Ok(target));
+        assert_eq!(delete(b"a=d,verylongunknown=1,d=I,i=3,p=4"), Ok(target));
+        assert_eq!(delete(b"a=d,v=123456789012,d=I,i=3,p=4"), Ok(target));
+        assert_eq!(delete(b"a=d,d=123456789012"), Err(CommandError::Overflow));
+        assert_eq!(delete(b"a=d,d=I,i=3,p=123456789012"), Err(CommandError::Overflow));
+        assert_eq!(delete(b"a=d,d;"), Err(CommandError::InvalidFormat));
+        assert_eq!(delete(b"a=d,=I,i=3"), Err(CommandError::InvalidFormat));
+        assert_eq!(delete(b"a=d,;"), Err(CommandError::InvalidFormat));
+        assert_eq!(delete(b"a=d,d,i=3"), Err(CommandError::InvalidFormat));
+        assert_eq!(delete(b"a=d,d=N"), Err(CommandError::InvalidFormat));
+        assert_eq!(delete(b"a=d,d=N,I=0"), Err(CommandError::InvalidFormat));
     }
 
     // ghostty graphics_command.zig:1186 "ignore very long values"

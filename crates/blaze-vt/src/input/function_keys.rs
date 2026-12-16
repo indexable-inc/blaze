@@ -342,7 +342,35 @@ pub(crate) fn entries(key: Key) -> &'static [Entry] {
         Key::Tab => &TAB,
         Key::Enter => &ENTER,
         Key::Escape => &ESCAPE,
-        _ => &[],
+        Key::Unidentified | Key::Backquote | Key::Backslash | Key::BracketLeft
+        | Key::BracketRight | Key::Comma | Key::Digit0 | Key::Digit1 | Key::Digit2
+        | Key::Digit3 | Key::Digit4 | Key::Digit5 | Key::Digit6 | Key::Digit7
+        | Key::Digit8 | Key::Digit9 | Key::Equal | Key::IntlBackslash
+        | Key::IntlRo | Key::IntlYen | Key::KeyA | Key::KeyB | Key::KeyC
+        | Key::KeyD | Key::KeyE | Key::KeyF | Key::KeyG | Key::KeyH | Key::KeyI
+        | Key::KeyJ | Key::KeyK | Key::KeyL | Key::KeyM | Key::KeyN | Key::KeyO
+        | Key::KeyP | Key::KeyQ | Key::KeyR | Key::KeyS | Key::KeyT | Key::KeyU
+        | Key::KeyV | Key::KeyW | Key::KeyX | Key::KeyY | Key::KeyZ | Key::Minus
+        | Key::Period | Key::Quote | Key::Semicolon | Key::Slash | Key::AltLeft
+        | Key::AltRight | Key::CapsLock | Key::ContextMenu | Key::ControlLeft
+        | Key::ControlRight | Key::MetaLeft | Key::MetaRight | Key::ShiftLeft
+        | Key::ShiftRight | Key::Space | Key::Convert | Key::KanaMode
+        | Key::NonConvert | Key::Help | Key::NumLock | Key::NumpadBackspace
+        | Key::NumpadClear | Key::NumpadClearEntry | Key::NumpadComma
+        | Key::NumpadEqual | Key::NumpadMemoryAdd | Key::NumpadMemoryClear
+        | Key::NumpadMemoryRecall | Key::NumpadMemoryStore
+        | Key::NumpadMemorySubtract | Key::NumpadParenLeft | Key::NumpadParenRight
+        | Key::NumpadSeparator | Key::F13 | Key::F14 | Key::F15 | Key::F16
+        | Key::F17 | Key::F18 | Key::F19 | Key::F20 | Key::F21 | Key::F22
+        | Key::F23 | Key::F24 | Key::F25 | Key::FnLock | Key::PrintScreen
+        | Key::ScrollLock | Key::Pause | Key::BrowserBack | Key::BrowserFavorites
+        | Key::BrowserForward | Key::BrowserHome | Key::BrowserRefresh
+        | Key::BrowserSearch | Key::BrowserStop | Key::Eject | Key::LaunchApp1
+        | Key::LaunchApp2 | Key::LaunchMail | Key::MediaPlayPause
+        | Key::MediaSelect | Key::MediaStop | Key::MediaTrackNext
+        | Key::MediaTrackPrevious | Key::Power | Key::Sleep | Key::AudioVolumeDown
+        | Key::AudioVolumeMute | Key::AudioVolumeUp | Key::WakeUp | Key::Copy
+        | Key::Cut | Key::Paste => &[],
     }
 }
 

@@ -475,13 +475,17 @@ impl<'a, S: ReplayableState, const MAX_CHECKPOINTS: usize> ReplayEngine<'a, S, M
             return Ok(self.last_outcome);
         }
 
-        if target_applied < self.applied_count {
-            let slot_idx = self.checkpoints.index_at_or_before(target_applied).unwrap_or(0);
-            self.restore_checkpoint_slot(slot_idx)?;
-        } else if let Some(slot_idx) = self.checkpoints.index_at_or_before(target_applied)
-            && let Some(cp) = self.checkpoints.get(slot_idx)
-            && cp.applied_count > self.applied_count
-        {
+        // The ring permanently retains the initial checkpoint.
+        let slot_idx = self.checkpoints.index_at_or_before(target_applied)
+            .ok_or(ReplayError::InvalidCheckpointOffset {
+                offset: HEADER_LEN,
+                log_len: self.log.as_bytes().len(),
+            })?;
+        let cp = self.checkpoints.get(slot_idx).ok_or(ReplayError::InvalidCheckpointOffset {
+            offset: slot_idx,
+            log_len: self.log.as_bytes().len(),
+        })?;
+        if target_applied < self.applied_count || cp.applied_count > self.applied_count {
             self.restore_checkpoint_slot(slot_idx)?;
         }
 
@@ -510,18 +514,10 @@ impl<'a, S: ReplayableState, const MAX_CHECKPOINTS: usize> ReplayEngine<'a, S, M
         Ok(moved)
     }
 
-    /// Reverse-searches from the current position for a predicate transition or prior match:
-    ///
-    /// - If `predicate(&self.state)` is currently **`true`** (the canonical monotonic/latched
-    ///   invariant-broken or fault-flag case): uses O(log C) binary search across checkpoints
-    ///   followed by a single checkpoint-interval scan to pinpoint the **exact `false -> true`
-    ///   transition [`EventSeq`]** (for monotonic predicates, this is the unique earliest
-    ///   violation), positioning the engine at that exact event. Returns `Ok(None)` (restoring
-    ///   original position) if `predicate` was already `true` at initial state `0`.
-    /// - If `predicate(&self.state)` is currently **`false`** (transient condition): scans
-    ///   checkpoint intervals backwards from the current position and positions the engine at the
-    ///   **latest prior [`EventSeq`]** where `predicate` evaluated to `true` (or restores original
-    ///   position and returns `Ok(None)` if it never held).
+    /// If currently true, find the latest false-to-true transition. Otherwise find the
+    /// latest event after which the predicate held. Restore the original position on a miss.
+    /// A true endpoint does not imply monotonicity: an entire false interval may lie
+    /// between adjacent checkpoints, so scan backwards just as for a watchpoint.
     pub fn reverse_until<P>(&mut self, mut predicate: P) -> Result<Option<EventSeq>, ReplayError>
     where
         P: FnMut(&S) -> bool,
@@ -530,81 +526,24 @@ impl<'a, S: ReplayableState, const MAX_CHECKPOINTS: usize> ReplayEngine<'a, S, M
         if start_applied == 0 {
             return Ok(None);
         }
-
-        if predicate(&self.state) {
-            // Currently true: locate exact false -> true transition via O(log C) checkpoint bisection.
-            self.restore_checkpoint_slot(0)?;
-            if predicate(&self.state) {
-                let _ = self.goto_applied(start_applied)?;
-                return Ok(None);
-            }
-
-            let cp_max = self.checkpoints.index_at_or_before(start_applied).unwrap_or(0);
-            let (bracket_lo_slot, bracket_hi_applied) = if cp_max == 0 {
-                (0usize, start_applied)
-            } else {
-                self.restore_checkpoint_slot(cp_max)?;
-                if !predicate(&self.state) {
-                    // Transition happened strictly after the latest checkpoint <= start_applied.
-                    (cp_max, start_applied)
-                } else {
-                    // Binary search checkpoints in [0, cp_max] where pred(0)==false, pred(cp_max)==true.
-                    let mut lo = 0usize;
-                    let mut hi = cp_max;
-                    while lo + 1 < hi {
-                        let mid = lo + (hi - lo) / 2;
-                        self.restore_checkpoint_slot(mid)?;
-                        if predicate(&self.state) {
-                            hi = mid;
-                        } else {
-                            lo = mid;
-                        }
-                    }
-                    let hi_applied = self
-                        .checkpoints
-                        .get(hi)
-                        .map(|cp| cp.applied_count)
-                        .unwrap_or(start_applied);
-                    (lo, hi_applied)
-                }
-            };
-
-            self.restore_checkpoint_slot(bracket_lo_slot)?;
-            while self.applied_count < bracket_hi_applied {
-                let seq = self.step_one_internal()?;
-                if predicate(&self.state) {
-                    return Ok(Some(seq));
-                }
-            }
-
-            // Non-monotonic fallback (predicate was true at start_applied, false across bracket):
-            let _ = self.goto_applied(start_applied)?;
-            return Ok(self.current_seq());
+        let current = predicate(&self.state);
+        let Some(change) = self.reverse_change(current, predicate)? else {
+            return Ok(None);
+        };
+        if current {
+            return Ok(Some(change));
         }
-
-        // Currently false: scan backwards chunk-by-chunk across checkpoint intervals.
-        let mut seg_end = start_applied;
-
-        loop {
-            let cp_idx = self.checkpoints.index_at_or_before(seg_end.saturating_sub(1)).unwrap_or(0);
-            let cp_applied = self.checkpoints.get(cp_idx).map(|cp| cp.applied_count).unwrap_or(0);
-            self.restore_checkpoint_slot(cp_idx)?;
-            let mut last_match: Option<EventSeq> = None;
-            while self.applied_count < seg_end {
-                let seq = self.step_one_internal()?;
-                if predicate(&self.state) {
-                    last_match = Some(seq);
-                }
+        // The state just before this true-to-false transition was the latest match.
+        // The initial state has no event number.
+        match change.prev() {
+            Some(seq) => {
+                self.goto_seq(seq)?;
+                Ok(Some(seq))
             }
-            if let Some(found) = last_match {
-                let _ = self.goto_seq(found)?;
-                return Ok(Some(found));
+            None => {
+                self.goto_applied(start_applied)?;
+                Ok(None)
             }
-            if cp_applied == 0 {
-                let _ = self.goto_applied(start_applied)?;
-                return Ok(None);
-            }
-            seg_end = cp_applied;
         }
     }
 
@@ -623,21 +562,31 @@ impl<'a, S: ReplayableState, const MAX_CHECKPOINTS: usize> ReplayEngine<'a, S, M
             return Ok(None);
         }
         let target_val = extract(&self.state);
+        self.reverse_change(target_val, extract)
+    }
+
+    fn reverse_change<V, F>(&mut self, target_val: V, mut extract: F) -> Result<Option<EventSeq>, ReplayError>
+    where
+        V: PartialEq,
+        F: FnMut(&S) -> V,
+    {
+        let start_applied = self.applied_count;
         let mut seg_end = start_applied;
 
-        loop {
-            let cp_idx = self.checkpoints.index_at_or_before(seg_end.saturating_sub(1)).unwrap_or(0);
-            let cp_applied = self.checkpoints.get(cp_idx).map(|cp| cp.applied_count).unwrap_or(0);
+        while let Some(last) = seg_end.checked_sub(1) {
+            let cp_idx = self.checkpoints.index_at_or_before(last)
+                .ok_or(ReplayError::InvalidCheckpointOffset {
+                    offset: HEADER_LEN,
+                    log_len: self.log.as_bytes().len(),
+                })?;
             self.restore_checkpoint_slot(cp_idx)?;
+            let cp_applied = self.applied_count;
             let mut last_diff_applied: Option<u64> = None;
-            if extract(&self.state) != target_val {
-                last_diff_applied = Some(self.applied_count);
-            }
             while self.applied_count < seg_end {
-                let _ = self.step_one_internal()?;
-                if self.applied_count < start_applied && extract(&self.state) != target_val {
+                if extract(&self.state) != target_val {
                     last_diff_applied = Some(self.applied_count);
                 }
+                self.step_one_internal()?;
             }
             if let Some(diff_applied) = last_diff_applied {
                 // `diff_applied` was the latest state with value != target_val, so applying
@@ -646,17 +595,18 @@ impl<'a, S: ReplayableState, const MAX_CHECKPOINTS: usize> ReplayEngine<'a, S, M
                 let _ = self.goto_seq(change_seq)?;
                 return Ok(Some(change_seq));
             }
-            if cp_applied == 0 {
-                let _ = self.goto_applied(start_applied)?;
-                return Ok(None);
-            }
             seg_end = cp_applied;
         }
+        self.goto_applied(start_applied)?;
+        Ok(None)
     }
 
     /// Binary-searches `O(log N)` points against `expected_digests` (where `expected_digests[i]`
     /// is the expected 32-byte `state_digest()` immediately after applying `EventSeq(i)`) to
     /// pinpoint the exact first event where two executions diverged.
+    ///
+    /// As with [`Self::bisect_divergence_with`], divergence must persist through the
+    /// last supplied digest. Equal endpoints cannot exclude a transient mismatch.
     pub fn bisect_divergence(
         &mut self,
         expected_digests: &[[u8; 32]],
@@ -671,7 +621,8 @@ impl<'a, S: ReplayableState, const MAX_CHECKPOINTS: usize> ReplayEngine<'a, S, M
         }
         let end_seq = EventSeq(count_u64 - 1);
         self.bisect_divergence_with(end_seq, |seq| {
-            let idx = usize::try_from(seq.0).unwrap_or(0);
+            // Every probe is bounded by end_seq, derived from this slice's length.
+            let idx = usize::try_from(seq.0).expect("digest probe must fit the source slice");
             expected_digests[idx]
         })
     }
@@ -702,6 +653,14 @@ impl<'a, S: ReplayableState, const MAX_CHECKPOINTS: usize> ReplayEngine<'a, S, M
         let mut expected_at_hi = expected_at(end_seq);
         if actual_at_hi == expected_at_hi {
             return Ok(None);
+        }
+        if end_seq == EventSeq::ZERO {
+            return Ok(Some(DivergenceReport {
+                seq: end_seq,
+                expected_digest: expected_at_hi,
+                actual_digest: actual_at_hi,
+                probes,
+            }));
         }
 
         // Probe event #0: if already divergent, event #0 is the first divergence.
@@ -870,7 +829,7 @@ impl<'a, S: ReplayableState, const MAX_CHECKPOINTS: usize> ReplayEngine<'a, S, M
         let byte_offset = cp.byte_offset;
         let chain_hash = cp.chain_hash;
         let last_outcome = cp.last_outcome;
-        let new_reader = self.log.reader_at(byte_offset, applied_count, chain_hash)?;
+        let new_reader = self.log.reader_at_checkpoint(byte_offset, applied_count, chain_hash)?;
         self.state.restore(&cp.snapshot);
         self.reader = new_reader;
         self.applied_count = applied_count;

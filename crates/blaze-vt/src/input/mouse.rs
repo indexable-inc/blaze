@@ -187,7 +187,12 @@ fn write(
     opts: &MouseOpts,
     last_cell: Option<&mut Option<Cell>>,
 ) -> Result<(), BufferFull> {
-    if !should_report(event, opts) {
+    let has_cells = opts.size.cell.width != 0 && opts.size.cell.height != 0;
+    if !should_report(event, opts)
+        || !event.pos.x.is_finite()
+        || !event.pos.y.is_finite()
+        || (opts.format != MouseFormat::SgrPixels && !has_cells)
+    {
         return Ok(());
     }
 
@@ -200,17 +205,17 @@ fn write(
         return Ok(());
     }
 
-    let cell = pos_to_cell(event.pos, opts.size);
+    // Pixel reports can precede cell metrics. In that case there is no cell to cache.
+    let cell = if has_cells { pos_to_cell(event.pos, opts.size) } else { Cell::default() };
 
     // Motion only when the cell changed, unless the format reports pixels.
-    if let Some(last) = last_cell {
+    if let Some(last) = last_cell.as_deref() {
         if event.action == MouseAction::Motion
             && opts.format != MouseFormat::SgrPixels
             && *last == Some(cell)
         {
             return Ok(());
         }
-        *last = Some(cell);
     }
 
     let Some(code) = button_code(event, opts) else {
@@ -229,14 +234,18 @@ fn write(
             w.byte(33 + cell.y as u8)
         }
         MouseFormat::Utf8 => {
+            // A surrogate cannot encode a coordinate. Drop the whole report before
+            // writing its prefix, just as for an unrepresentable X10 coordinate.
+            let (Some(x), Some(y)) = (
+                char::from_u32(u32::from(cell.x) + 33),
+                char::from_u32(u32::from(cell.y) + 33),
+            ) else {
+                return Ok(());
+            };
             w.bytes(b"\x1B[M")?;
-            w.byte(32 + code)?;
-            // At most 65535 + 33: never a surrogate, always a char.
-            for v in [cell.x, cell.y] {
-                let cp = u32::from(v) + 33;
-                w.char(char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER))?;
-            }
-            Ok(())
+            w.char(char::from(32 + code))?;
+            w.char(x)?;
+            w.char(y)
         }
         MouseFormat::Sgr => {
             w.bytes(b"\x1B[<")?;
@@ -266,7 +275,11 @@ fn write(
             w.dec_signed(y)?;
             w.byte(final_byte)
         }
+    }?;
+    if let Some(last) = last_cell {
+        *last = has_cells.then_some(cell);
     }
+    Ok(())
 }
 
 /// Whether the tracking mode reports this event at all (ghostty `mouse_encode.zig:174`).
@@ -291,14 +304,8 @@ fn should_report(event: &MouseEvent, opts: &MouseOpts) -> bool {
 fn button_code(event: &MouseEvent, opts: &MouseOpts) -> Option<u8> {
     let mut acc = match event.button {
         // Motion with no button.
-        None => 3,
-        // Legacy formats cannot say which button was released.
-        Some(_)
-            if event.action == MouseAction::Release
-                && !matches!(opts.format, MouseFormat::Sgr | MouseFormat::SgrPixels) =>
-        {
-            3
-        }
+        None if event.action == MouseAction::Motion => 3,
+        None => return None,
         Some(b) => match b {
             MouseButton::Left => 0,
             MouseButton::Middle => 1,
@@ -312,6 +319,12 @@ fn button_code(event: &MouseEvent, opts: &MouseOpts) -> Option<u8> {
             MouseButton::Unknown | MouseButton::Ten | MouseButton::Eleven => return None,
         },
     };
+    // Only a supported button can generate a generic legacy release.
+    if event.action == MouseAction::Release
+        && !matches!(opts.format, MouseFormat::Sgr | MouseFormat::SgrPixels)
+    {
+        acc = 3;
+    }
     // X10 mode carries no modifiers.
     if opts.event != MouseEvents::X10 {
         if event.mods.shift() {
@@ -549,6 +562,12 @@ mod tests {
         let cps: Vec<u32> =
             core::str::from_utf8(&out[4..]).unwrap().chars().map(u32::from).collect();
         assert_eq!(cps, [333, 433]);
+        // Button eight is 128 + 32, also a two-byte UTF-8 scalar.
+        let e = ev(Some(MouseButton::Eight), MouseAction::Press, 0.0, 0.0);
+        assert_eq!(
+            enc(&e, &opts(MouseEvents::Any, MouseFormat::Utf8), &mut last),
+            b"\x1B[M\xC2\xA0!!"
+        );
     }
 
     // ghostty mouse_encode.zig:547 "x10 coordinate limit"
@@ -601,6 +620,9 @@ mod tests {
         let mut last = None;
         let e = ev(Some(MouseButton::Ten), MouseAction::Press, 1.0, 1.0);
         assert!(enc(&e, &opts(MouseEvents::Any, MouseFormat::Sgr), &mut last).is_empty());
+        let release = ev(Some(MouseButton::Ten), MouseAction::Release, 1.0, 1.0);
+        assert!(enc(&release, &opts(MouseEvents::Any, MouseFormat::X10), &mut last).is_empty());
+        assert_eq!(last, None);
     }
 
     // ghostty mouse_encode.zig:633 "sgr pixels uses terminal-space cursor coordinates"
@@ -656,6 +678,25 @@ mod tests {
             enc(&ev(LEFT, MouseAction::Motion, -1.0, -1.0), &o, &mut last),
             b"\x1B[<32;1;1M"
         );
+    }
+
+    #[test]
+    fn only_complete_reports_advance_last_cell() {
+        let mut last = None;
+        let mut o = opts(MouseEvents::Any, MouseFormat::Utf8);
+        o.size.screen.width = 60_000;
+        let invalid = ev(None, MouseAction::Motion, 55_263.0, 0.0);
+        assert!(enc(&invalid, &o, &mut last).is_empty());
+        assert_eq!(last, None);
+        let e = ev(None, MouseAction::Motion, 1.0, 2.0);
+        assert!(encode(&e, &o, Some(&mut last), &mut [0; 4]).is_err());
+        assert_eq!(last, None);
+        assert!(!enc(&e, &o, &mut last).is_empty());
+        assert_eq!(last, Some(Cell { x: 1, y: 2 }));
+        o.size.cell.width = 0;
+        o.format = MouseFormat::SgrPixels;
+        assert_eq!(enc(&e, &o, &mut last), b"\x1B[<35;1;2M");
+        assert_eq!(last, None);
     }
 
     // ghostty mouse_encode.zig:731 "motion is deduped by last cell except sgr pixels"

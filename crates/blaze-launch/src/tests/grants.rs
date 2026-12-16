@@ -13,9 +13,20 @@ fn part(tape: &Tape, label: &'static str) -> String {
     (0..len).map(|_| ALPHABET[tape.int_in(0..=ALPHABET.len() - 1, "byte")] as char).collect()
 }
 
-/// Invariant: any list of distinct pairs of the form, up to [`MOST_GRANTS`] of parts up to
-/// [`MOST_PART`] bytes, is written within [`MOST_BYTES`] and read back as the same pairs in the
-/// same order. Prints nothing; passes as `grants_round_trip ... ok`.
+#[test]
+fn the_longest_grant_list_preserves_the_last_span() {
+    let kind = "k".repeat(MOST_PART);
+    let names: Vec<String> = (0..MOST_GRANTS)
+        .map(|index| format!("{index:0width$}", width = MOST_PART))
+        .collect();
+    let pairs: Vec<_> = names.iter().map(|name| (kind.as_str(), name.as_str())).collect();
+    let mut out = [0u8; MOST_BYTES];
+    let text = format(&pairs, &mut out).expect("all parts fit");
+    assert_eq!(text.len(), MOST_BYTES - 1);
+    assert!(parse(text.as_bytes()).expect("valid spans").iter().eq(pairs));
+}
+
+/// Any list of distinct pairs fits within [`MOST_BYTES`] and preserves its order.
 #[test]
 fn grants_round_trip() {
     blaze_sim::check(Config::cases(400), |tape| {

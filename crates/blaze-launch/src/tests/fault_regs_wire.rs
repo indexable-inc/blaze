@@ -52,6 +52,29 @@ fn frame_of(fault: Fault) -> Vec<u8> {
     frame
 }
 
+#[test]
+fn fault_ranges_are_checked_before_writing_and_on_read() {
+    let mut callers = crate::wire::fault::Callers::none(crate::wire::fault::WalkEnd::Top);
+    callers.len = 33;
+    let mut invalid = fault(None, None);
+    invalid.callers = Some(callers);
+    let overflow = Around { start: u64::MAX, ..around(1) };
+    for bad in [invalid, fault(Some(around(33)), None), fault(Some(overflow), None)] {
+        let mut out = vec![7u8];
+        let msg = Up::Fault { fault: bad };
+        assert!(matches!(msg.encode(0, &mut out), Err(WireError::Range { .. })));
+        assert_eq!(out, [7]);
+    }
+
+    let code = Around { start: u64::MAX - 1, ..around(1) };
+    let mut frame = frame_of(fault(Some(code), None));
+    let item = &mut frame[4..];
+    let at = item.windows(6).position(|w| w == b"estart").expect("start key") + 6;
+    assert_eq!(item[at], 0x1b);
+    item[at + 8] = 0xff;
+    assert!(matches!(Up::decode(item), Err(WireError::Range { at: found, .. }) if found == at));
+}
+
 /// Both architectures' registers, the code around the pc whole, clipped and empty, each with
 /// and without the other: deterministic CBOR that reads back as itself; each cut refused; the
 /// general register `n` and `sp` read back by `Regs::general` and `Regs::sp`. Prints "run

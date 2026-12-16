@@ -150,11 +150,7 @@ impl<'r, 'log, C, S> ReplayClock<'r, 'log, C, S> {
 impl<C: ClockProvider, S: LogSink> ClockProvider for ReplayClock<'_, '_, C, S> {
     fn now_mono_ns(&mut self) -> Result<u64, ReplayError> {
         match self {
-            ReplayClock::Record { live, recorder } => {
-                let mono_ns = live.now_mono_ns()?;
-                let _ = recorder.record(&BoundaryEvent::ClockTick { mono_ns })?;
-                Ok(mono_ns)
-            }
+            ReplayClock::Record { live, recorder } => record_clock_tick(live, recorder),
             ReplayClock::Replay { reader } => replay_clock_tick(reader),
         }
     }
@@ -198,11 +194,7 @@ impl<'r, 'log, R, S> ReplayRng<'r, 'log, R, S> {
 impl<R: RngProvider, S: LogSink> RngProvider for ReplayRng<'_, '_, R, S> {
     fn fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), ReplayError> {
         match self {
-            ReplayRng::Record { live, recorder } => {
-                live.fill_bytes(dst)?;
-                let _ = recorder.record(&BoundaryEvent::RngDraw { bytes: dst })?;
-                Ok(())
-            }
+            ReplayRng::Record { live, recorder } => record_rng_draw(live, recorder, dst),
             ReplayRng::Replay { reader } => replay_rng_draw(reader, dst),
         }
     }
@@ -248,11 +240,7 @@ impl<'r, 'log, C, R, S> ReplayEnv<'r, 'log, C, R, S> {
 impl<C: ClockProvider, R, S: LogSink> ClockProvider for ReplayEnv<'_, '_, C, R, S> {
     fn now_mono_ns(&mut self) -> Result<u64, ReplayError> {
         match self {
-            ReplayEnv::Record { clock, recorder, .. } => {
-                let mono_ns = clock.now_mono_ns()?;
-                let _ = recorder.record(&BoundaryEvent::ClockTick { mono_ns })?;
-                Ok(mono_ns)
-            }
+            ReplayEnv::Record { clock, recorder, .. } => record_clock_tick(clock, recorder),
             ReplayEnv::Replay { reader } => replay_clock_tick(reader),
         }
     }
@@ -261,11 +249,7 @@ impl<C: ClockProvider, R, S: LogSink> ClockProvider for ReplayEnv<'_, '_, C, R, 
 impl<C, R: RngProvider, S: LogSink> RngProvider for ReplayEnv<'_, '_, C, R, S> {
     fn fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), ReplayError> {
         match self {
-            ReplayEnv::Record { rng, recorder, .. } => {
-                rng.fill_bytes(dst)?;
-                let _ = recorder.record(&BoundaryEvent::RngDraw { bytes: dst })?;
-                Ok(())
-            }
+            ReplayEnv::Record { rng, recorder, .. } => record_rng_draw(rng, recorder, dst),
             ReplayEnv::Replay { reader } => replay_rng_draw(reader, dst),
         }
     }
@@ -280,6 +264,7 @@ impl<C, R, S: LogSink> ReplayEnv<'_, '_, C, R, S> {
     {
         match self {
             ReplayEnv::Record { recorder, .. } => {
+                recorder.require_open()?;
                 let (conn_id, n) = live_recv(out)?;
                 let slice = out.get(..n).ok_or(ReplayError::PayloadLengthMismatch {
                     seq: crate::log::EventSeq(recorder.event_count()),
@@ -309,12 +294,18 @@ impl<C, R, S: LogSink> ReplayEnv<'_, '_, C, R, S> {
                         out[..payload.len()].copy_from_slice(payload);
                         Ok((conn_id, payload.len()))
                     }
-                    other => {
+                    BoundaryEvent::ActorIngress { .. }
+                    | BoundaryEvent::ClockTick { .. }
+                    | BoundaryEvent::RngDraw { .. }
+                    | BoundaryEvent::SyscallReturn { .. }
+                    | BoundaryEvent::FsRead { .. }
+                    | BoundaryEvent::UserInput { .. }
+                    | BoundaryEvent::PanicMarker { .. } => {
                         **reader = saved;
                         Err(ReplayError::UnexpectedEventKind {
                             seq: rec.seq,
                             expected: "NetRecv",
-                            found: other.kind_name(),
+                            found: rec.event.kind_name(),
                         })
                     }
                 }
@@ -330,6 +321,7 @@ impl<C, R, S: LogSink> ReplayEnv<'_, '_, C, R, S> {
     {
         match self {
             ReplayEnv::Record { recorder, .. } => {
+                recorder.require_open()?;
                 let (dst, n) = live_ingress(out)?;
                 let slice = out.get(..n).ok_or(ReplayError::PayloadLengthMismatch {
                     seq: crate::log::EventSeq(recorder.event_count()),
@@ -359,18 +351,35 @@ impl<C, R, S: LogSink> ReplayEnv<'_, '_, C, R, S> {
                         out[..payload.len()].copy_from_slice(payload);
                         Ok((dst, payload.len()))
                     }
-                    other => {
+                    BoundaryEvent::NetRecv { .. }
+                    | BoundaryEvent::ClockTick { .. }
+                    | BoundaryEvent::RngDraw { .. }
+                    | BoundaryEvent::SyscallReturn { .. }
+                    | BoundaryEvent::FsRead { .. }
+                    | BoundaryEvent::UserInput { .. }
+                    | BoundaryEvent::PanicMarker { .. } => {
                         **reader = saved;
                         Err(ReplayError::UnexpectedEventKind {
                             seq: rec.seq,
                             expected: "ActorIngress",
-                            found: other.kind_name(),
+                            found: rec.event.kind_name(),
                         })
                     }
                 }
             }
         }
     }
+}
+
+fn record_clock_tick<C: ClockProvider, S: LogSink>(
+    live: &mut C,
+    recorder: &mut ReplayRecorder<S>,
+) -> Result<u64, ReplayError> {
+    // The timestamp has fixed width. Check for offset overflow before reading the clock.
+    recorder.checked_body_len(&BoundaryEvent::ClockTick { mono_ns: 0 })?;
+    let mono_ns = live.now_mono_ns()?;
+    let _ = recorder.record(&BoundaryEvent::ClockTick { mono_ns })?;
+    Ok(mono_ns)
 }
 
 fn replay_clock_tick(reader: &mut ReplayReader<'_>) -> Result<u64, ReplayError> {
@@ -382,15 +391,33 @@ fn replay_clock_tick(reader: &mut ReplayReader<'_>) -> Result<u64, ReplayError> 
     };
     match rec.event {
         BoundaryEvent::ClockTick { mono_ns } => Ok(mono_ns),
-        other => {
+        BoundaryEvent::NetRecv { .. }
+        | BoundaryEvent::ActorIngress { .. }
+        | BoundaryEvent::RngDraw { .. }
+        | BoundaryEvent::SyscallReturn { .. }
+        | BoundaryEvent::FsRead { .. }
+        | BoundaryEvent::UserInput { .. }
+        | BoundaryEvent::PanicMarker { .. } => {
             *reader = saved;
             Err(ReplayError::UnexpectedEventKind {
                 seq: rec.seq,
                 expected: "ClockTick",
-                found: other.kind_name(),
+                found: rec.event.kind_name(),
             })
         }
     }
+}
+
+fn record_rng_draw<R: RngProvider, S: LogSink>(
+    live: &mut R,
+    recorder: &mut ReplayRecorder<S>,
+    dst: &mut [u8],
+) -> Result<(), ReplayError> {
+    // The draw size is known before advancing the live RNG or modifying the caller's buffer.
+    recorder.checked_body_len(&BoundaryEvent::RngDraw { bytes: dst })?;
+    live.fill_bytes(dst)?;
+    let _ = recorder.record(&BoundaryEvent::RngDraw { bytes: dst })?;
+    Ok(())
 }
 
 fn replay_rng_draw(reader: &mut ReplayReader<'_>, dst: &mut [u8]) -> Result<(), ReplayError> {
@@ -413,12 +440,18 @@ fn replay_rng_draw(reader: &mut ReplayReader<'_>, dst: &mut [u8]) -> Result<(), 
             dst.copy_from_slice(bytes);
             Ok(())
         }
-        other => {
+        BoundaryEvent::NetRecv { .. }
+        | BoundaryEvent::ActorIngress { .. }
+        | BoundaryEvent::ClockTick { .. }
+        | BoundaryEvent::SyscallReturn { .. }
+        | BoundaryEvent::FsRead { .. }
+        | BoundaryEvent::UserInput { .. }
+        | BoundaryEvent::PanicMarker { .. } => {
             *reader = saved;
             Err(ReplayError::UnexpectedEventKind {
                 seq: rec.seq,
                 expected: "RngDraw",
-                found: other.kind_name(),
+                found: rec.event.kind_name(),
             })
         }
     }

@@ -64,10 +64,10 @@ struct W<'v, 'a> {
 
 impl W<'_, '_> {
     fn bytes(&mut self, b: &[u8]) {
-        if self.failed.is_none()
-            && let Err(why) = self.out.try_extend_from_slice(b)
-        {
-            self.failed = Some(why);
+        if self.failed.is_none() {
+            if let Err(why) = self.out.try_extend_from_slice(b) {
+                self.failed = Some(why);
+            }
         }
     }
 

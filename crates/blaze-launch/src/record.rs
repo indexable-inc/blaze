@@ -84,17 +84,29 @@ impl Kind {
     ];
 
     fn of(tag: u64, at: usize) -> Result<Kind, WireError> {
-        usize::try_from(tag)
-            .ok()
-            .and_then(|tag| Kind::ALL.get(tag).copied())
-            .ok_or(WireError::Range { at, what: "a fixup's kind this layout has not" })
+        let unknown = WireError::Range { at, what: "a fixup's kind this layout has not" };
+        let index = usize::try_from(tag).map_err(|_| unknown)?;
+        Kind::ALL.get(index).copied().ok_or(unknown)
     }
 
     /// The bytes of the field the kind writes: an address, or an instruction or 32 bits.
     pub const fn width(self) -> u64 {
         match self {
             Kind::Abs64 => 8,
-            _ => 4,
+            Kind::PcRel32
+            | Kind::GotPcRel32
+            | Kind::Call26
+            | Kind::AdrpPage21
+            | Kind::PageOffset12
+            | Kind::GotPage21
+            | Kind::GotPageOffset12
+            | Kind::TlvRel32
+            | Kind::TlvPage21
+            | Kind::TlvPageOffset12
+            | Kind::TlsDescPage21
+            | Kind::TlsDescLd64Lo12
+            | Kind::TlsDescAddLo12
+            | Kind::TlsDescCall => 4,
         }
     }
 
@@ -303,21 +315,30 @@ impl<'a> Listed<'a> for Place<'a> {
         let at = from.at();
         // A number, a text, or an array of one text: told apart by trying each on a copy.
         let mut number = from.clone(); // clone: two words, to try a shape without taking it
-        if let Ok(tag) = number.uint() {
-            *from = number;
-            return match tag {
-                0 => Ok(Place::Function),
-                1 => Ok(Place::Static),
-                _ => Err(WireError::Range { at, what: "a place's kind this layout has not" }),
-            };
+        match number.uint() {
+            Ok(tag) => {
+                *from = number;
+                return match tag {
+                    0 => Ok(Place::Function),
+                    1 => Ok(Place::Static),
+                    _ => Err(WireError::Range { at, what: "a place's kind this layout has not" }),
+                };
+            }
+            Err(WireError::Type { .. }) => {}
+            Err(error) => return Err(error),
         }
         let mut text = from.clone(); // clone: as above
-        if let Ok(name) = text.text() {
-            *from = text;
-            return Ok(Place::Extern(name));
+        match text.text() {
+            Ok(name) => {
+                *from = text;
+                Ok(Place::Extern(name))
+            }
+            Err(WireError::Type { .. }) => {
+                fields(from, 1, "a place: 0, 1, a name, or an array of one name")?;
+                Ok(Place::Weak(from.text()?))
+            }
+            Err(error) => Err(error),
         }
-        fields(from, 1, "a place: 0, 1, a name, or an array of one name")?;
-        Ok(Place::Weak(from.text()?))
     }
 }
 

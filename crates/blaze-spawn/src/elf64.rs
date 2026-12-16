@@ -10,8 +10,7 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
-use blaze_own::cap::Vec;
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::Alloc;
 
 use crate::guarded::{GuardedString, GuardedVec};
 use crate::linux_abi::{
@@ -60,6 +59,8 @@ pub const DEFAULT_USER_STACK_TOP: u64 = 0x0000_7FFF_FFFF_0000;
 pub const DEFAULT_USER_STACK_SIZE: u64 = 8 * 1024 * 1024;
 /// Standard Linux AArch64 user page size exposed in `AT_PAGESZ`.
 pub const LINUX_PAGE_SIZE: u64 = 4096;
+/// Exclusive upper bound for the guest's 48-bit EL0 translation regime.
+pub(crate) const LINUX_USER_END: u64 = 1 << 48;
 
 /// Maximum number of ELF program headers accepted from a single image (Rule 18 bound).
 pub const MAX_ELF_PHDRS: usize = 64;
@@ -165,6 +166,7 @@ pub struct LoadedElfImage<'a> {
     pub header: Elf64Header,
     pub load_bias: u64,
     pub entry_va: u64,
+    /// Zero if the table needs a separate mapping when building the process.
     pub phdr_va: u64,
     pub phent: u64,
     pub phnum: u64,
@@ -176,7 +178,7 @@ pub struct LoadedElfImage<'a> {
     pub tls: Option<TlsTemplate>,
     /// Whether `PT_GNU_STACK` requested executable stack (default `false`, W^X safe).
     pub stack_exec: bool,
-    /// All `PT_LOAD` segments in file order.
+    /// All `PT_LOAD` segments in file order, then any separate process header page.
     pub segments: GuardedVec<'a, LoadSegment<'a>>,
 }
 
@@ -223,15 +225,15 @@ fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
 }
 
 pub const fn page_align_down(addr: u64, page_size: u64) -> u64 {
-    addr & !(page_size - 1)
+    if page_size == 0 { 0 } else { addr - addr % page_size }
 }
 
 pub const fn page_align_up(addr: u64, page_size: u64) -> Option<u64> {
-    let mask = page_size - 1;
-    match addr.checked_add(mask) {
-        Some(v) => Some(v & !mask),
-        None => None,
+    if page_size == 0 {
+        return None;
     }
+    let rem = addr % page_size;
+    if rem == 0 { Some(addr) } else { addr.checked_add(page_size - rem) }
 }
 
 /// Parses and validates an AArch64 ELF64 header without allocating.
@@ -248,7 +250,7 @@ pub fn parse_elf64_header(bytes: &[u8]) -> Result<Elf64Header, ElfError> {
     if bytes[5] != ELFDATA2LSB {
         return Err(ElfError::NotLittleEndian);
     }
-    if bytes[6] != EV_CURRENT {
+    if bytes[6] != EV_CURRENT || read_u32_le(bytes, 20) != Some(u32::from(EV_CURRENT)) {
         return Err(ElfError::BadMagic);
     }
     let elf_type = read_u16_le(bytes, 16).ok_or(ElfError::TooShort)?;
@@ -263,11 +265,19 @@ pub fn parse_elf64_header(bytes: &[u8]) -> Result<Elf64Header, ElfError> {
     let phoff = read_u64_le(bytes, 32).ok_or(ElfError::TooShort)?;
     let phentsize = read_u16_le(bytes, 54).ok_or(ElfError::TooShort)?;
     let phnum = read_u16_le(bytes, 56).ok_or(ElfError::TooShort)?;
-    if usize::from(phentsize) != ELF64_PHDR_SIZE || phnum == 0 {
+    let ehsize = read_u16_le(bytes, 52).ok_or(ElfError::TooShort)?;
+    if usize::from(ehsize) != ELF64_EHDR_SIZE || phoff < u64::from(ehsize) || phoff % 8 != 0
+        || usize::from(phentsize) != ELF64_PHDR_SIZE || phnum == 0
+    {
         return Err(ElfError::BadPhdrTable);
     }
     if usize::from(phnum) > MAX_ELF_PHDRS {
         return Err(ElfError::TooManyPhdrs { count: phnum });
+    }
+    let end = phoff.checked_add(u64::from(phentsize) * u64::from(phnum))
+        .ok_or(ElfError::BadPhdrTable)?;
+    if usize::try_from(end).map_err(|_| ElfError::BadPhdrTable)? > bytes.len() {
+        return Err(ElfError::BadPhdrTable);
     }
     Ok(Elf64Header { elf_type, machine, entry, phoff, phentsize, phnum })
 }
@@ -285,18 +295,19 @@ pub fn load_elf64<'a>(
     let load_bias = if header.elf_type == ET_DYN { pie_base } else { 0 };
     let phoff = usize::try_from(header.phoff).map_err(|_| ElfError::BadPhdrTable)?;
     let phnum = usize::from(header.phnum);
-    let table_len = phnum.checked_mul(ELF64_PHDR_SIZE).ok_or(ElfError::BadPhdrTable)?;
-    let table_end = phoff.checked_add(table_len).ok_or(ElfError::BadPhdrTable)?;
-    if table_end > bytes.len() {
+    // The complete table was bounded by parse_elf64_header.
+    let table_len = phnum * ELF64_PHDR_SIZE;
+    let table_end = phoff + table_len;
+    if !page_size.is_power_of_two() || load_bias % page_size != 0 {
         return Err(ElfError::BadPhdrTable);
     }
 
-    let mut segments = GuardedVec::new();
+    let mut segments: GuardedVec<'a, LoadSegment<'a>> = GuardedVec::new();
     let mut interp_path: Option<GuardedString<'a>> = None;
     let mut tls: Option<TlsTemplate> = None;
-    let mut stack_exec = false;
+    let mut stack_exec = None;
     let mut phdr_va: Option<u64> = None;
-    let mut first_load_va: Option<u64> = None;
+    let mut mapped_phdr_va: Option<u64> = None;
     let mut max_end: u64 = 0;
 
     for idx in 0..phnum {
@@ -312,10 +323,27 @@ pub fn load_elf64<'a>(
             p_align: read_u64_le(bytes, base + 48).ok_or(ElfError::BadPhdrTable)?,
         };
 
+        if phdr.p_type == PT_LOAD || phdr.p_type == PT_TLS {
+            if phdr.p_filesz > phdr.p_memsz {
+                return Err(ElfError::SegmentFileExceedsMem);
+            }
+            let align = phdr.p_align.max(1);
+            if !align.is_power_of_two() || load_bias % align != 0 {
+                return Err(ElfError::BadPhdrTable);
+            }
+            // Both alignments are powers of two, so the larger implies both.
+            // Only a fully aligned PT_LOAD destination can accept an independent
+            // byte copy from an unaligned file offset into fresh anonymous pages.
+            let required = if phdr.p_type == PT_LOAD { align.max(page_size) } else { align };
+            let offset = phdr.p_vaddr % required;
+            if offset != phdr.p_offset % required && !(phdr.p_type == PT_LOAD && offset == 0) {
+                return Err(ElfError::BadPhdrTable);
+            }
+        }
         match phdr.p_type {
             PT_LOAD => {
-                if phdr.p_filesz > phdr.p_memsz {
-                    return Err(ElfError::SegmentFileExceedsMem);
+                if phdr.p_memsz == 0 {
+                    continue;
                 }
                 let file_off =
                     usize::try_from(phdr.p_offset).map_err(|_| ElfError::SegmentOutOfBounds)?;
@@ -333,9 +361,19 @@ pub fn load_elf64<'a>(
                 let vaddr_start = page_align_down(data_vaddr, page_size);
                 let map_end =
                     page_align_up(vaddr_end, page_size).ok_or(ElfError::AddressOverflow)?;
-                let map_len = map_end.saturating_sub(vaddr_start);
-                if first_load_va.is_none() && phdr.p_offset == 0 {
-                    first_load_va = Some(data_vaddr);
+                // The VM maps whole pages. A second mapping of even one shared
+                // page would discard the first segment's bytes or permissions.
+                if map_end > LINUX_USER_END || segments.iter().any(|seg| {
+                    seg.vaddr_start < map_end && vaddr_start < seg.vaddr_start + seg.map_len
+                }) {
+                    return Err(ElfError::SegmentOutOfBounds);
+                }
+                let map_len = map_end - vaddr_start;
+                if file_off <= phoff && table_end <= file_end && phdr.p_flags & PF_R != 0 {
+                    let va = data_vaddr + (header.phoff - phdr.p_offset);
+                    if va % 8 == 0 && (mapped_phdr_va.is_none() || phdr_va == Some(va)) {
+                        mapped_phdr_va = Some(va);
+                    }
                 }
                 if map_end > max_end {
                     max_end = map_end;
@@ -350,6 +388,12 @@ pub fn load_elf64<'a>(
                 });
             }
             PT_PHDR => {
+                if phdr_va.is_some() || !segments.is_empty() || phdr.p_offset != header.phoff
+                    || phdr.p_filesz != u64::from(header.phentsize) * u64::from(header.phnum)
+                    || phdr.p_memsz != phdr.p_filesz
+                {
+                    return Err(ElfError::BadPhdrTable);
+                }
                 phdr_va =
                     Some(phdr.p_vaddr.checked_add(load_bias).ok_or(ElfError::AddressOverflow)?);
             }
@@ -363,10 +407,12 @@ pub fn load_elf64<'a>(
                 }
                 let end = off.checked_add(sz).ok_or(ElfError::SegmentOutOfBounds)?;
                 let raw = bytes.get(off..end).ok_or(ElfError::SegmentOutOfBounds)?;
-                let trimmed = match raw.iter().position(|&b| b == 0) {
-                    Some(nul) => &raw[..nul],
-                    None => raw,
-                };
+                if interp_path.is_some() || sz < 2 || raw[0] != b'/'
+                    || raw[sz - 1] != 0 || raw[..sz - 1].contains(&0)
+                {
+                    return Err(ElfError::BadPhdrTable);
+                }
+                let trimmed = &raw[..sz - 1];
                 let text =
                     core::str::from_utf8(trimmed).map_err(|_| ElfError::InterpInvalidUtf8)?;
                 interp_path = Some(GuardedString::from_str(text));
@@ -374,6 +420,14 @@ pub fn load_elf64<'a>(
             PT_TLS => {
                 let vaddr =
                     phdr.p_vaddr.checked_add(load_bias).ok_or(ElfError::AddressOverflow)?;
+                let end = vaddr.checked_add(phdr.p_memsz).ok_or(ElfError::AddressOverflow)?;
+                let file_end = phdr.p_offset.checked_add(phdr.p_filesz)
+                    .ok_or(ElfError::SegmentOutOfBounds)?;
+                if tls.is_some() || end > LINUX_USER_END
+                    || usize::try_from(file_end).map_err(|_| ElfError::SegmentOutOfBounds)? > bytes.len()
+                {
+                    return Err(ElfError::SegmentOutOfBounds);
+                }
                 tls = Some(TlsTemplate {
                     vaddr,
                     filesz: phdr.p_filesz,
@@ -382,7 +436,10 @@ pub fn load_elf64<'a>(
                 });
             }
             PT_GNU_STACK => {
-                stack_exec = (phdr.p_flags & PF_X) != 0;
+                if stack_exec.is_some() {
+                    return Err(ElfError::BadPhdrTable);
+                }
+                stack_exec = Some((phdr.p_flags & PF_X) != 0);
             }
             _ => {}
         }
@@ -393,25 +450,29 @@ pub fn load_elf64<'a>(
     }
 
     let entry_va = header.entry.checked_add(load_bias).ok_or(ElfError::AddressOverflow)?;
-    let computed_phdr_va = match phdr_va {
-        Some(va) => va,
-        None => first_load_va
-            .unwrap_or(segments[0].vaddr_start)
-            .checked_add(header.phoff)
-            .ok_or(ElfError::AddressOverflow)?,
-    };
+    let entry_end = entry_va.checked_add(4).ok_or(ElfError::AddressOverflow)?;
+    if entry_va % 4 != 0 || !segments.iter().any(|seg| {
+        seg.prot & PROT_EXEC != 0 && entry_va >= seg.data_vaddr
+            && usize::try_from(entry_end - seg.data_vaddr)
+                .is_ok_and(|end| end <= seg.file_bytes.len())
+    }) {
+        return Err(ElfError::SegmentOutOfBounds);
+    }
+    if phdr_va.is_some() && phdr_va != mapped_phdr_va {
+        return Err(ElfError::BadPhdrTable);
+    }
 
     Ok(LoadedElfImage {
         header,
         load_bias,
         entry_va,
-        phdr_va: computed_phdr_va,
+        phdr_va: mapped_phdr_va.unwrap_or(0),
         phent: u64::from(header.phentsize),
         phnum: u64::from(header.phnum),
         brk_base: max_end,
         interp_path,
         tls,
-        stack_exec,
+        stack_exec: stack_exec.unwrap_or(false),
         segments,
     })
 }
@@ -440,64 +501,62 @@ pub struct InitialStackParams<'p> {
 pub fn build_initial_stack<'a>(
     params: &InitialStackParams<'_>,
 ) -> Result<(u64, GuardedVec<'a, u8>), ElfError> using alloc: Alloc<'a> {
-    if (params.stack_top & 0xF) != 0 {
+    if (params.stack_top & 0xF) != 0 || params.stack_top > LINUX_USER_END
+        || !params.page_size.is_power_of_two()
+    {
         return Err(ElfError::StackOverflow);
     }
 
-    // 1. Lay out the top-of-stack data area: AT_RANDOM (16B), AT_PLATFORM ("aarch64\0"),
-    //    AT_EXECFN, envp strings, argv strings.
-    let mut data = LinearGuard::new(Vec::new(), move |v: Vec<u8>| v.drop_with(alloc));
-    let mut argv_offsets = LinearGuard::new(
-        Vec::with_capacity(params.argv.len()),
-        move |v: Vec<usize>| v.drop_with(alloc),
-    );
-    let mut envp_offsets = LinearGuard::new(
-        Vec::with_capacity(params.envp.len()),
-        move |v: Vec<usize>| v.drop_with(alloc),
-    );
-
-    for &arg in params.argv {
-        argv_offsets.push(data.len());
-        data.extend_from_slice(arg.as_bytes());
-        data.push(0);
+    // Preflight the entire layout before allocating, including the pointer tables,
+    // both terminators and all alignment padding. Each string must fit as one C string.
+    const AUX_COUNT: usize = 19;
+    const PLATFORM: &[u8] = b"aarch64\0";
+    let header_words = (3 + AUX_COUNT * 2)
+        .checked_add(params.argv.len())
+        .and_then(|n| n.checked_add(params.envp.len()))
+        .ok_or(ElfError::StackOverflow)?;
+    let pad_word = header_words & 1;
+    let header_bytes = header_words.checked_add(pad_word)
+        .and_then(|n| n.checked_mul(8))
+        .ok_or(ElfError::StackOverflow)?;
+    if header_bytes > MAX_INITIAL_STACK_BYTES {
+        return Err(ElfError::StackOverflow);
     }
-    for &env in params.envp {
-        envp_offsets.push(data.len());
-        data.extend_from_slice(env.as_bytes());
-        data.push(0);
+    let mut strings_len = 0usize;
+    let strings = params.argv.iter().chain(params.envp.iter()).chain(core::iter::once(&params.exec_path));
+    for &s in strings.clone() {
+        strings_len = strings_len.checked_add(s.len())
+            .and_then(|n| n.checked_add(1))
+            .ok_or(ElfError::StackOverflow)?;
+        if strings_len > MAX_INITIAL_STACK_BYTES - header_bytes || s.as_bytes().contains(&0) {
+            return Err(ElfError::StackOverflow);
+        }
     }
-    let execfn_offset = data.len();
-    data.extend_from_slice(params.exec_path.as_bytes());
-    data.push(0);
-
-    let platform_offset = data.len();
-    data.extend_from_slice(b"aarch64\0");
-
-    // 16-byte align AT_RANDOM inside the data area.
-    while (data.len() & 0xF) != 0 {
-        data.push(0);
+    // All operands are now bounded by MAX_INITIAL_STACK_BYTES.
+    let random_offset = (strings_len + PLATFORM.len() + 15) & !15usize;
+    let data_len = random_offset + params.random_bytes.len();
+    let total_bytes = header_bytes + data_len;
+    if total_bytes > MAX_INITIAL_STACK_BYTES {
+        return Err(ElfError::StackOverflow);
     }
-    let random_offset = data.len();
-    data.extend_from_slice(&params.random_bytes);
-
-    // Pad data region to 16-byte multiple so data_base is 16-byte aligned.
-    while (data.len() & 0xF) != 0 {
-        data.push(0);
+    let total_u64 = u64::try_from(total_bytes).map_err(|_| ElfError::StackOverflow)?;
+    let start_sp = params.stack_top.checked_sub(total_u64).ok_or(ElfError::StackOverflow)?;
+    let mut stack = GuardedVec::with_capacity(total_bytes);
+    let argc = u64::try_from(params.argv.len()).map_err(|_| ElfError::StackOverflow)?;
+    stack.extend_from_slice(&argc.to_le_bytes());
+    let mut cursor = start_sp + u64::try_from(header_bytes).map_err(|_| ElfError::StackOverflow)?;
+    for strings in [params.argv, params.envp] {
+        for &s in strings {
+            stack.extend_from_slice(&cursor.to_le_bytes());
+            cursor += u64::try_from(s.len() + 1).map_err(|_| ElfError::StackOverflow)?;
+        }
+        stack.extend_from_slice(&0u64.to_le_bytes());
     }
-
-    let data_len_u64 = u64::try_from(data.len()).map_err(|_| ElfError::StackOverflow)?;
-    let data_base = params.stack_top.checked_sub(data_len_u64).ok_or(ElfError::StackOverflow)?;
-
-    let ptr_at = |off: usize| -> Result<u64, ElfError> {
-        let off_u64 = u64::try_from(off).map_err(|_| ElfError::StackOverflow)?;
-        data_base.checked_add(off_u64).ok_or(ElfError::AddressOverflow)
-    };
-
-    let random_va = ptr_at(random_offset)?;
-    let platform_va = ptr_at(platform_offset)?;
-    let execfn_va = ptr_at(execfn_offset)?;
-
-    let auxv: [(u64, u64); 19] = [
+    let execfn_va = cursor;
+    let platform_va = cursor + u64::try_from(params.exec_path.len() + 1)
+        .map_err(|_| ElfError::StackOverflow)?;
+    let random_va = params.stack_top - 16;
+    let auxv: [(u64, u64); AUX_COUNT] = [
         (AT_PHDR, params.phdr_va),
         (AT_PHENT, params.phent),
         (AT_PHNUM, params.phnum),
@@ -519,43 +578,6 @@ pub fn build_initial_stack<'a>(
         (AT_NULL, 0),
     ];
 
-    // 2. Count total u64 words in the structured stack header:
-    //    argc (1) + argv (N + 1) + envp (M + 1) + auxv (19 * 2).
-    let header_words = 1usize
-        .checked_add(params.argv.len())
-        .and_then(|v| v.checked_add(1))
-        .and_then(|v| v.checked_add(params.envp.len()))
-        .and_then(|v| v.checked_add(1))
-        .and_then(|v| v.checked_add(auxv.len() * 2))
-        .ok_or(ElfError::StackOverflow)?;
-
-    // Ensure final SP is strictly 16-byte aligned (even number of u64 words below data_base).
-    let pad_word = if (header_words & 1) == 1 { 1usize } else { 0usize };
-    let header_bytes = (header_words + pad_word)
-        .checked_mul(8)
-        .ok_or(ElfError::StackOverflow)?;
-    let total_bytes = header_bytes.checked_add(data.len()).ok_or(ElfError::StackOverflow)?;
-    if total_bytes > MAX_INITIAL_STACK_BYTES {
-        return Err(ElfError::StackOverflow);
-    }
-
-    let total_u64 = u64::try_from(total_bytes).map_err(|_| ElfError::StackOverflow)?;
-    let start_sp = params.stack_top.checked_sub(total_u64).ok_or(ElfError::StackOverflow)?;
-
-    let mut stack = GuardedVec::with_capacity(total_bytes);
-    let argc_u64 = u64::try_from(params.argv.len()).map_err(|_| ElfError::StackOverflow)?;
-    stack.extend_from_slice(&argc_u64.to_le_bytes());
-
-    for &off in argv_offsets.iter() {
-        stack.extend_from_slice(&ptr_at(off)?.to_le_bytes());
-    }
-    stack.extend_from_slice(&0u64.to_le_bytes());
-
-    for &off in envp_offsets.iter() {
-        stack.extend_from_slice(&ptr_at(off)?.to_le_bytes());
-    }
-    stack.extend_from_slice(&0u64.to_le_bytes());
-
     for (tag, val) in auxv {
         stack.extend_from_slice(&tag.to_le_bytes());
         stack.extend_from_slice(&val.to_le_bytes());
@@ -563,7 +585,13 @@ pub fn build_initial_stack<'a>(
     if pad_word == 1 {
         stack.extend_from_slice(&0u64.to_le_bytes());
     }
-    stack.extend_from_slice(data.as_slice());
+    for &s in strings {
+        stack.extend_from_slice(s.as_bytes());
+        stack.push(0);
+    }
+    stack.extend_from_slice(PLATFORM);
+    stack.resize(header_bytes + random_offset, 0);
+    stack.extend_from_slice(&params.random_bytes);
 
     Ok((start_sp, stack))
 }
@@ -580,18 +608,62 @@ pub fn build_process_image<'a>(
     uid: u64,
     gid: u64,
 ) -> Result<ProcessImage<'a>, ElfError> using alloc: Alloc<'a> {
-    let main = load_elf64(main_elf, DEFAULT_PIE_BASE, LINUX_PAGE_SIZE)?;
+    let mut main = load_elf64(main_elf, DEFAULT_PIE_BASE, LINUX_PAGE_SIZE)?;
+    if main.interp_path.is_some() != interp_elf.is_some() {
+        return Err(ElfError::BadPhdrTable);
+    }
     let interp = match interp_elf {
         Some(bytes) => Some(load_elf64(bytes, DEFAULT_INTERP_BASE, LINUX_PAGE_SIZE)?),
         None => None,
     };
     let (start_pc, interp_base) = match &interp {
-        Some(ld) => (ld.entry_va, ld.load_bias),
+        Some(ld) => {
+            if ld.interp_path.is_some() {
+                return Err(ElfError::BadPhdrTable);
+            }
+            (ld.entry_va, ld.load_bias)
+        }
         None => (main.entry_va, 0),
     };
     let stack_top = DEFAULT_USER_STACK_TOP;
     let stack_size = DEFAULT_USER_STACK_SIZE;
     let stack_base = stack_top - stack_size;
+    // Compact byte-copy images may omit the headers from their loadable data.
+    // Reserve a read-only page for the actual table instead of guessing AT_PHDR.
+    let reserved_base = if main.phdr_va == 0 { stack_base - LINUX_PAGE_SIZE } else { stack_base };
+    let overlaps_reserved = |seg: &LoadSegment<'_>| {
+        seg.vaddr_start < stack_top && reserved_base < seg.vaddr_start + seg.map_len
+    };
+    if main.segments.iter().any(overlaps_reserved) {
+        return Err(ElfError::SegmentOutOfBounds);
+    }
+    if let Some(ld) = &interp {
+        for seg in &ld.segments {
+            if overlaps_reserved(seg) || main.segments.iter().any(|other| {
+                other.vaddr_start < seg.vaddr_start + seg.map_len
+                    && seg.vaddr_start < other.vaddr_start + other.map_len
+            }) {
+                return Err(ElfError::SegmentOutOfBounds);
+            }
+        }
+    }
+    if main.phdr_va == 0 {
+        let off = usize::try_from(main.header.phoff).map_err(|_| ElfError::BadPhdrTable)?;
+        let len = usize::from(main.header.phnum) * ELF64_PHDR_SIZE;
+        let memsz = u64::try_from(len).map_err(|_| ElfError::BadPhdrTable)?;
+        if memsz > LINUX_PAGE_SIZE {
+            return Err(ElfError::BadPhdrTable);
+        }
+        main.phdr_va = reserved_base;
+        main.segments.push(LoadSegment {
+            vaddr_start: reserved_base,
+            map_len: LINUX_PAGE_SIZE,
+            data_vaddr: reserved_base,
+            prot: PROT_READ,
+            file_bytes: GuardedVec::from_slice(&main_elf[off..off + len]),
+            memsz,
+        });
+    }
     let (start_sp, stack_bytes) = build_initial_stack(&InitialStackParams {
         stack_top,
         page_size: LINUX_PAGE_SIZE,

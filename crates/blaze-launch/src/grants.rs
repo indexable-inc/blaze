@@ -27,6 +27,8 @@ pub const MOST_GRANTS: usize = 64;
 pub const MOST_PART: usize = 64;
 /// The most bytes of the whole value: every grant at its longest, with its `=` and `,`.
 pub const MOST_BYTES: usize = MOST_GRANTS * (2 * MOST_PART + 2);
+// Spans store every boundary, including the end of the final name, in a u16.
+const _: () = assert!(MOST_BYTES <= u16::MAX as usize);
 
 /// Which part of a grant a refusal names.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -191,7 +193,6 @@ pub fn parse(value: &[u8]) -> Result<Grants<'_>, GrantsError> {
 /// `BLAZE_LAUNCH_GRANTS`, into `out`: the text written, which [`parse`] reads back as the same
 /// pairs. A pair not of the module's form is refused before anything is handed to the child.
 pub fn format<'o>(grants: &[(&str, &str)], out: &'o mut [u8; MOST_BYTES]) -> Result<&'o str, GrantsError> {
-    const { assert!(MOST_GRANTS <= 64); }
     if grants.len() > MOST_GRANTS {
         return Err(GrantsError::TooMany { most: MOST_GRANTS });
     }

@@ -204,12 +204,24 @@ impl Sim {
         }
     }
 
-    /// A thread whose slot word was a stub loads the body word.
-    fn load_body(&mut self, thread: usize) {
-        if let Thread::InCall { slot, word: Slotword::Stub { .. }, body } = &mut self.threads[thread]
+    fn stub_target(&self, thread: usize, slot: Slot) -> Result<u64, Found> {
+        self.bodyword[slot.0 as usize].ok_or_else(|| {
+            found(
+                Broke::Unset,
+                format!("thread {thread} followed a stub of slot {} to an unset body word", slot.0),
+            )
+        })
+    }
+
+    /// A thread whose slot word was a stub loads the body word once.
+    fn load_body(&mut self, thread: usize) -> Result<(), Found> {
+        if let Thread::InCall { slot, word: word @ Slotword::Stub { .. }, body: None } =
+            self.threads[thread]
         {
-            *body = Some(self.bodyword[slot.0 as usize].unwrap_or(0));
+            let body = Some(self.stub_target(thread, slot)?);
+            self.threads[thread] = Thread::InCall { slot, word, body };
         }
+        Ok(())
     }
 
     /// A thread finishes its call and reaches a body. The oracle checks where.
@@ -224,18 +236,10 @@ impl Sim {
             Slotword::Lazy => return Ok(()),
             Slotword::Body(addr) => addr,
             Slotword::Stub { .. } => match body {
-                // Loaded the stub but not the body word: reaches wherever the body word points
-                // when it jumps; take the memory now (a later load is no weaker a check).
-                None => self.bodyword[slot.0 as usize].unwrap_or(0),
                 Some(addr) => addr,
+                None => self.stub_target(thread, slot)?,
             },
         };
-        if reached == 0 {
-            return Err(found(
-                Broke::Unset,
-                format!("thread {thread} followed a stub of slot {} to an unset body word", slot.0),
-            ));
-        }
         if !published.contains(&reached) {
             return Err(found(
                 Broke::Wrong,
@@ -380,10 +384,7 @@ fn run(ops: &[Op], plant: Plant) -> Result<(), Found> {
                 sim.load_word(thread, Slot(slot));
                 Ok(())
             }
-            Op::LoadBody(thread) => {
-                sim.load_body(thread);
-                Ok(())
-            }
+            Op::LoadBody(thread) => sim.load_body(thread),
             Op::Finish(thread) => sim.finish(thread),
             Op::Settle => sim.settle(),
         };
@@ -394,6 +395,32 @@ fn run(ops: &[Op], plant: Plant) -> Result<(), Found> {
         sim.finish(thread).map_err(at(format!(" (settling thread {thread})")))?;
     }
     sim.settle().map_err(at(String::from(" (settling)")))
+}
+
+#[test]
+fn callers_retreat_before_the_callee_stub_is_visible() {
+    let mut sim = Sim::new(Plant::None);
+    sim.publish(Slot(0));
+    sim.publish(Slot(1));
+    sim.publish_optimized(Slot(0), 0b10);
+    sim.settle().expect("caller promoted");
+    sim.observe(Slot(1), Kind::Span);
+    while !sim.pending.is_empty() {
+        sim.apply_one();
+        if matches!(sim.word[1], Slotword::Stub { .. }) {
+            assert_eq!(sim.bodyword[0], sim.fast[0]);
+            assert_eq!(sim.word[0], Slotword::Body(sim.fast[0].expect("published")));
+        }
+    }
+    sim.settle().expect("callee observed");
+}
+
+#[test]
+fn an_unset_stub_target_is_reported_at_load() {
+    let mut sim = Sim::new(Plant::None);
+    sim.word[0] = Slotword::Stub { kind: Kind::Count, at: stub_at(Slot(0)) };
+    sim.load_word(0, Slot(0));
+    assert_eq!(sim.load_body(0).unwrap_err().broke, Broke::Unset);
 }
 
 /// The invariant: under every interleaving of the control thread and program threads, observe stubs keep observed slots on their stubs, publish body words before stubs, and never execute stale or inlined observed callees.

@@ -118,13 +118,15 @@ impl<'a> Effects<'a> {
     /// The bytes a span of one of these effects names.
     pub fn bytes(&self, span: Span) -> &[u8] {
         let start = span.start as usize;
-        self.bytes.get(start..start + span.len as usize).unwrap_or_default()
+        self.bytes.get(start..).and_then(|tail| tail.get(..span.len as usize)).unwrap_or_default()
     }
 
     /// Copies `bytes` into the buffer, if they fit under `cap`.
     fn stash(&mut self, bytes: &[u8], cap: usize) -> Option<Span> {
         let start = self.bytes.len();
-        if start + bytes.len() > cap || self.bytes.try_reserve(bytes.len()).is_err() {
+        if start.checked_add(bytes.len())? > cap.min(u32::MAX as usize)
+            || self.bytes.try_reserve(bytes.len()).is_err()
+        {
             return None;
         }
         self.bytes.extend_from_slice(bytes);
@@ -352,7 +354,9 @@ impl<'a> StringBuf<'a> {
         if self.overflow {
             return;
         }
-        if self.bytes.len() + data.len() > self.cap || self.bytes.try_reserve(data.len()).is_err() {
+        if data.len() > self.cap.saturating_sub(self.bytes.len())
+            || self.bytes.try_reserve(data.len()).is_err()
+        {
             self.overflow = true;
             return;
         }
@@ -494,7 +498,8 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
     pub fn screen(&self) -> &Screen<'a, P> {
         match (self.active, &self.alternate) {
             (Which::Alternate, Some(alt)) => alt,
-            _ => &self.primary,
+            (Which::Primary, _) => &self.primary,
+            (Which::Alternate, None) => unreachable!("active alternate screen must exist"),
         }
     }
 
@@ -502,7 +507,8 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
     pub fn screen_mut(&mut self) -> &mut Screen<'a, P> {
         match (self.active, &mut self.alternate) {
             (Which::Alternate, Some(alt)) => alt,
-            _ => &mut self.primary,
+            (Which::Primary, _) => &mut self.primary,
+            (Which::Alternate, None) => unreachable!("active alternate screen must exist"),
         }
     }
 
@@ -552,16 +558,57 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
         Ok(())
     }
 
-    /// Resets terminal state (including palette/dynamic colour overrides) prior to restoring
-    /// a snapshot.
-    pub(crate) fn reset_for_restore(&mut self) {
-        self.full_reset();
-        self.colors.palette.reset_modified();
-        self.colors.foreground.override_ = None;
-        self.colors.background.override_ = None;
-        self.colors.cursor.override_ = None;
-        self.title_stack.clear();
-        self.mouse_shape = MouseShape::Text;
+    pub(crate) fn snapshot_caps(&self) -> &Caps {
+        &self.opts.caps
+    }
+
+    /// Replay starts with fresh parser, screens and counters, but keeps the live host's
+    /// configuration. The constructor dimensions can be stale after a resize.
+    pub(crate) fn draft_for_restore(&self) -> Result<Self, AllocFailure> {
+        let opts = Opts { cols: self.cols as u16, rows: self.rows as u16, ..self.opts };
+        let mut draft = Self::new_planted(opts, self.alloc, self.plant)?;
+        draft.focused = self.focused;
+        draft.color_scheme = self.color_scheme;
+        draft.colors = self.colors.clone();
+        draft.colors.palette.reset_modified();
+        draft.colors.foreground.override_ = None;
+        draft.colors.background.override_ = None;
+        draft.colors.cursor.override_ = None;
+        Ok(draft)
+    }
+
+    /// Replay-generated reports and effects do not belong to the host's history.
+    pub(crate) fn commit_restore(&mut self, mut draft: Self, redraw: crate::screen::PromptRedraw) {
+        draft.flags.shell_redraws_prompt = redraw;
+        let _ = draft.take_replies();
+        let _ = draft.take_effects();
+        let (stats, screen_stats) = self.stats();
+        draft.stats = stats;
+        draft.primary.stats = screen_stats;
+        // Release placement pins before transferring the host's tracked pins. Only
+        // do this after all fallible work, so a failed replay keeps live graphics.
+        self.kitty_reset_screen(ScreenKey::Alternate);
+        self.kitty_reset_screen(ScreenKey::Primary);
+        // Retain live storage limits, generation counters and renderer invalidations.
+        // Snapshot streams cannot contain APC commands.
+        self.apc.full_reset();
+        core::mem::swap(&mut draft.apc, &mut self.apc);
+        draft.primary.inherit_lost_pins(&mut self.primary);
+        if let Some(alt) = draft.alternate.as_mut() {
+            if let Some(old) = self.alternate.as_mut() {
+                alt.inherit_lost_pins(old);
+            }
+        } else if let Some(mut old) = self.alternate.take() {
+            if old.pins_tracked() != 0 {
+                // An empty alternate is omitted from the snapshot. Reuse its
+                // pages so live handles become lost instead of aliasing new pins.
+                old.reset();
+                old.cursor.shape = crate::screen::CursorShape::Block;
+                old.stats = ScreenStats::default();
+                draft.alternate = Some(old);
+            }
+        }
+        *self = draft;
     }
 
     /// Captures a canonical, portable VT snapshot of the terminal into `alloc`.
@@ -639,22 +686,36 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
         self.title_stack.len()
     }
 
-    /// Sets the title (what OSC 0/2 do), cut at the cap; empty clears.
+    /// Sets the UTF-8 title (OSC 0/2), cut at a character boundary. Empty clears.
+    /// Reject C0 controls because title reports and snapshots embed the bytes in an OSC.
     pub fn set_title(&mut self, title: &[u8]) {
-        let n = title.len().min(self.opts.caps.title);
-        self.title.clear();
-        if self.title.try_reserve(n).is_ok() {
-            self.title.extend_from_slice(&title[..n]);
+        let Ok(text) = core::str::from_utf8(title) else { return self.unsupported() };
+        if title.iter().any(|&b| b < 0x20) {
+            return self.unsupported();
         }
+        let mut n = title.len().min(self.opts.caps.title);
+        while !text.is_char_boundary(n) {
+            n -= 1;
+        }
+        let additional = n.saturating_sub(self.title.len());
+        if let Err(f) = self.title.try_reserve(additional) {
+            self.primary.note(crate::screen::Refused::Alloc(f));
+            return;
+        }
+        self.title.clear();
+        self.title.extend_from_slice(&title[..n]);
         self.effect(Effect::TitleChanged);
     }
 
     /// Sets the working directory (OSC 7 sets it from a local URL's path).
     pub fn set_pwd(&mut self, pwd: &[u8]) {
-        self.pwd.clear();
-        if self.pwd.try_reserve(pwd.len()).is_ok() {
-            self.pwd.extend_from_slice(pwd);
+        let additional = pwd.len().saturating_sub(self.pwd.len());
+        if let Err(f) = self.pwd.try_reserve(additional) {
+            self.primary.note(crate::screen::Refused::Alloc(f));
+            return;
         }
+        self.pwd.clear();
+        self.pwd.extend_from_slice(pwd);
     }
 
     /// The host's color scheme, for CSI ? 996 n; `None`: no reply.
@@ -747,6 +808,12 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
             self.stats.replies_dropped += 1;
             return;
         };
+        // OSC 52 adds ESC ] 52 ; kind ; and ST around the encoded bytes.
+        let remaining = self.opts.caps.replies.saturating_sub(self.replies.len());
+        if remaining < 9 || n > remaining - 9 {
+            self.stats.replies_dropped += 1;
+            return;
+        }
         let mut enc: Vec<u8, Alloc<'a>> = Vec::new_in(self.alloc);
         if enc.try_reserve(n).is_err() {
             self.stats.replies_dropped += 1;
@@ -868,17 +935,24 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
         &mut self,
         encode: impl FnOnce(crate::reply::Out<'_, 'a>) -> Result<(), AllocFailure>,
     ) {
-        reply_into(&mut self.replies, self.opts.caps.replies, &mut self.stats, encode);
+        let start = self.replies.len();
+        if encode(&mut self.replies).is_err() || self.replies.len() > self.opts.caps.replies {
+            self.replies.truncate(start);
+            self.stats.replies_dropped += 1;
+        }
     }
 
-    /// Raw reply bytes (a focus report, a colour report written by [`crate::osc::run_colors`]).
+    /// Raw reply bytes (a focus report or a kitty reply).
     fn reply_bytes(&mut self, parts: &[&[u8]]) {
-        let n: usize = parts.iter().map(|p| p.len()).sum();
-        if self.replies.len() + n > self.opts.caps.replies || self.replies.try_reserve(n).is_err() {
-            self.stats.replies_dropped += 1;
-            return;
-        }
+        let start = self.replies.len();
         for p in parts {
+            if p.len() > self.opts.caps.replies.saturating_sub(self.replies.len())
+                || self.replies.try_reserve(p.len()).is_err()
+            {
+                self.replies.truncate(start);
+                self.stats.replies_dropped += 1;
+                return;
+            }
             self.replies.extend_from_slice(p);
         }
     }
@@ -898,7 +972,8 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
         let key = self.screen_key();
         let screen = match (self.active, &mut self.alternate) {
             (Which::Alternate, Some(alt)) => alt,
-            _ => &mut self.primary,
+            (Which::Primary, _) => &mut self.primary,
+            (Which::Alternate, None) => unreachable!("active alternate screen must exist"),
         };
         (&mut self.apc, KittyScreen { screen, cell_px: self.opts.cell_px }, key)
     }
@@ -948,19 +1023,5 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
         if waits_on_host {
             self.effect(Effect::KittyIo);
         }
-    }
-}
-
-/// [`Terminal::reply`] on the reply buffer alone, for a caller that borrows another field.
-fn reply_into<'a>(
-    replies: &mut Vec<u8, Alloc<'a>>,
-    cap: usize,
-    stats: &mut Stats,
-    encode: impl FnOnce(crate::reply::Out<'_, 'a>) -> Result<(), AllocFailure>,
-) {
-    let start = replies.len();
-    if encode(replies).is_err() || replies.len() > cap {
-        replies.truncate(start);
-        stats.replies_dropped += 1;
     }
 }

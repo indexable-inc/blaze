@@ -23,11 +23,17 @@ pub enum FrameError {
     ReturnAddress { register: u16 },
     /// A language-specific data area with no personality routine to read it.
     DataAreaWithoutRoutine,
+    /// A length or a CIE offset exceeds the 32-bit entry format.
+    EntryTooLong,
+    /// The function extends beyond the address space.
+    RangeOverflow,
 }
 
 impl fmt::Display for FrameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            FrameError::EntryTooLong => f.write_str("unwind entry exceeds its 32-bit format"),
+            FrameError::RangeOverflow => f.write_str("unwind range exceeds the address space"),
             FrameError::ReturnAddress { register } => {
                 write!(f, "return address register {register} is past the 255 a version 1 CIE holds")
             }
@@ -63,15 +69,14 @@ fn sleb<O: Bytes>(out: &mut O, value: i64) {
     out.extend_from_slice(&bytes[..len]);
 }
 
-/// Ends the record that began at `start` of `out`: pads it with `DW_CFA_nop` to a multiple
-/// of 8 bytes and writes its length.
-fn finish<O: Bytes>(out: &mut O, start: usize) {
-    while (out.as_mut_slice().len() - start) % 8 != 0 {
-        out.push(0);
-    }
-    let bytes = out.as_mut_slice();
-    let len = (bytes.len() - start - 4) as u32;
-    bytes[start..start + 4].copy_from_slice(&len.to_le_bytes());
+/// The encoded length excludes its own four bytes, but includes the DW_CFA_nop padding.
+fn record_size(header: usize, instructions: usize) -> Result<(usize, u32), FrameError> {
+    let size = header.checked_add(instructions)
+        .and_then(|n| n.checked_next_multiple_of(8))
+        .ok_or(FrameError::EntryTooLong)?;
+    let payload = size.checked_sub(4).ok_or(FrameError::EntryTooLong)?;
+    let length = u32::try_from(payload).map_err(|_| FrameError::EntryTooLong)?;
+    Ok((size, length))
 }
 
 /// `DW_EH_PE_absptr`: an address as it is, 8 bytes.
@@ -111,8 +116,9 @@ pub fn write_entry<O: Bytes>(
     if lsda.is_some() && personality.is_none() {
         return Err(FrameError::DataAreaWithoutRoutine);
     }
+    start.checked_add(len).ok_or(FrameError::RangeOverflow)?;
     out.clear();
-    // The CIE: its length (filled by `finish`), id 0, version 1.
+    // The CIE: its length (filled below), id 0, version 1.
     out.extend_from_slice(&[0; 8]);
     out.push(1);
     out.extend_from_slice(if personality.is_some() { b"zPLR\0" } else { b"zR\0" });
@@ -134,12 +140,23 @@ pub fn write_entry<O: Bytes>(
             out.push(ABSPTR);
         }
     }
+    // Check both records and the terminator before copying either instruction stream.
+    // FDE header: two u32s, two addresses, a one-byte augmentation length and optional LSDA.
+    let (fde, cie_len) = record_size(out.as_mut_slice().len(), unwind.cie.len())?;
+    let fde_header = 4 + 4 + 8 + 8 + 1 + if personality.is_some() { 8 } else { 0 };
+    let (fde_size, fde_len) = record_size(fde_header, unwind.fde.len())?;
+    let back = fde.checked_add(4).ok_or(FrameError::EntryTooLong)?;
+    let back = u32::try_from(back).map_err(|_| FrameError::EntryTooLong)?;
+    let end = fde.checked_add(fde_size).ok_or(FrameError::EntryTooLong)?;
+    let total = end.checked_add(4).ok_or(FrameError::EntryTooLong)?;
+    isize::try_from(total).map_err(|_| FrameError::EntryTooLong)?;
+    let length = out.as_mut_slice().get_mut(..4).ok_or(FrameError::EntryTooLong)?;
+    length.copy_from_slice(&cie_len.to_le_bytes());
     out.extend_from_slice(unwind.cie);
-    finish(out, 0);
+    out.resize(fde, 0);
     // The FDE: its length, then how far back its CIE begins, counted from this field.
-    let fde = out.as_mut_slice().len();
-    out.extend_from_slice(&[0; 4]);
-    out.extend_from_slice(&((fde + 4) as u32).to_le_bytes());
+    out.extend_from_slice(&fde_len.to_le_bytes());
+    out.extend_from_slice(&back.to_le_bytes());
     let start_at = out.as_mut_slice().len();
     out.extend_from_slice(&start.to_le_bytes());
     out.extend_from_slice(&len.to_le_bytes());
@@ -156,7 +173,7 @@ pub fn write_entry<O: Bytes>(
         None => uleb(out, 0),
     }
     out.extend_from_slice(unwind.fde);
-    finish(out, fde);
-    out.extend_from_slice(&[0; 4]);
+    // Pad the FDE and append the four-byte terminator.
+    out.resize(total, 0);
     Ok(Entry { fde, start: start_at, personality: personality_at, lsda: lsda_at })
 }

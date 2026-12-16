@@ -33,7 +33,7 @@ impl Media {
     /// Direct only, ghostty's default.
     pub const DIRECT: Media = Media { file: false, temporary_file: false, shared_memory: false };
 
-    fn allows(self, medium: Medium) -> bool {
+    pub(super) fn allows(self, medium: Medium) -> bool {
         match medium {
             Medium::Direct => true,
             Medium::File => self.file,
@@ -156,9 +156,8 @@ pub enum Unlink {
     Yes,
 }
 
-/// The read the host does for a file medium: from `offset`, at most `most` bytes. ghostty's
-/// reader refuses a read that reaches `most` (Zig 0.15 `appendRemaining` returns StreamTooLong
-/// when its limit is used up), so a file of exactly `most` bytes after the offset is refused too.
+/// Read from `offset`. With an explicit S, `most` is the requested byte count.
+/// Without S it is the exclusive safety limit for a read through EOF.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FileRead {
     pub offset: u64,
@@ -190,6 +189,8 @@ pub struct LoadingImage<'a> {
     pub display: Option<Display>,
     /// The quiet of the first chunk, used by later chunks that set none.
     pub quiet: Quiet,
+    /// The first chunk's placement id for the transmission reply.
+    pub(super) placement_id: u32,
     medium: Medium,
     offset: u32,
     size: u32,
@@ -221,14 +222,19 @@ impl<'a> LoadingImage<'a> {
             },
             display: cmd.display(),
             quiet: cmd.quiet,
+            placement_id: t.placement_id,
             medium: t.medium,
             offset: t.offset,
             size: t.size,
         };
-        if t.medium == Medium::Direct {
-            loading.add_data(&cmd.data)?;
-            return Ok(Init::Ready(loading));
-        }
+        let io = match t.medium {
+            Medium::Direct => {
+                loading.add_data(&cmd.data)?;
+                return Ok(Init::Ready(loading));
+            }
+            Medium::SharedMemory => NeedsIo::SharedMemory,
+            Medium::File | Medium::TemporaryFile => NeedsIo::Resolve,
+        };
         // A PNG with no decoder would be read only to be refused.
         if t.format == Format::Png && png.is_none() {
             return Err(ImageError::UnsupportedMedium);
@@ -240,10 +246,6 @@ impl<'a> LoadingImage<'a> {
         if cmd.data.contains(&0) {
             return Err(ImageError::InvalidData);
         }
-        let io = match t.medium {
-            Medium::SharedMemory => NeedsIo::SharedMemory,
-            _ => NeedsIo::Resolve,
-        };
         Ok(Init::Waits(loading, io))
     }
 
@@ -266,23 +268,29 @@ impl<'a> LoadingImage<'a> {
                 if !in_temp_dir(at) {
                     return Err(ImageError::TemporaryFileNotInTempDir);
                 }
-                if !contains(path, b"tty-graphics-protocol") {
+                let name = path.rsplit(|&b| b == b'/').next().ok_or(ImageError::InvalidData)?;
+                if !contains(name, b"tty-graphics-protocol") {
                     return Err(ImageError::TemporaryFileNotNamedCorrectly);
                 }
                 Unlink::Yes
             }
-            _ => Unlink::No,
+            Medium::File => Unlink::No,
+            Medium::Direct | Medium::SharedMemory => return Err(ImageError::InvalidData),
         };
         let most = match self.size {
             0 => MAX_SIZE,
-            s => (s as usize).min(MAX_SIZE),
+            s if s as usize <= MAX_SIZE => s as usize,
+            _ => return Err(ImageError::InvalidData),
         };
         Ok(FileRead { offset: u64::from(self.offset), most, unlink })
     }
 
-    /// The bytes the host read for [`FileRead`]; a read that reached `most` is refused.
+    /// A sized read must be complete. An unsized read must stop before the safety limit.
     pub fn file_read(&mut self, read: FileRead, bytes: &[u8]) -> Result<(), ImageError> {
-        if bytes.len() >= read.most {
+        if bytes.len() > read.most.min(MAX_SIZE)
+            || (self.size == 0 && bytes.len() == read.most.min(MAX_SIZE))
+            || (self.size != 0 && bytes.len() != self.size as usize)
+        {
             return Err(ImageError::InvalidData);
         }
         self.image.data.storage.bytes.clear();
@@ -291,30 +299,29 @@ impl<'a> LoadingImage<'a> {
 
     /// The whole shared-memory segment the host mapped (its `fstat` size, page padding included).
     pub fn shared_memory(&mut self, segment: &[u8]) -> Result<(), ImageError> {
-        let stat_size = segment.len();
-        if stat_size == 0 {
-            return Err(ImageError::InvalidData);
-        }
-        let expected = match self.image.format.bpp() {
-            None => stat_size,
-            Some(bpp) => {
-                (u64::from(self.image.width) * u64::from(self.image.height) * u64::from(bpp))
-                    .try_into()
-                    .unwrap_or(usize::MAX)
+        // O is a byte offset, S a length relative to it. Only raw pixels have
+        // a known wire length independent of the mapping's page padding.
+        let tail = segment.get(self.offset as usize..).ok_or(ImageError::InvalidData)?;
+        let available = match self.size {
+            0 => tail,
+            s => tail.get(..s as usize).ok_or(ImageError::InvalidData)?,
+        };
+        let bytes = match (self.image.format.bpp(), self.image.compression) {
+            (Some(bpp), Compression::None) => {
+                let len = pixel_bytes(self.image.width, self.image.height, bpp)?;
+                // Only an unsized mapping can include page padding inside this range.
+                if self.size != 0 && available.len() != len {
+                    return Err(ImageError::InvalidData);
+                }
+                available.get(..len).ok_or(ImageError::InvalidData)?
             }
+            (None, Compression::None)
+            | (Some(_), Compression::ZlibDeflate)
+            | (None, Compression::ZlibDeflate) => available,
         };
-        if stat_size < expected {
+        if bytes.is_empty() || bytes.len() > MAX_SIZE {
             return Err(ImageError::InvalidData);
         }
-        let start = self.offset as usize;
-        let end = match self.size {
-            0 => expected,
-            s => start.saturating_add(s as usize).min(expected),
-        };
-        // ghostty slices `map[start..end]` unchecked; an offset past the end is refused here.
-        let Some(bytes) = segment.get(start..end) else {
-            return Err(ImageError::InvalidData);
-        };
         self.image.data.storage.bytes.clear();
         self.image.data.try_extend_from_slice(bytes).map_err(|_| ImageError::OutOfMemory)
     }
@@ -324,7 +331,7 @@ impl<'a> LoadingImage<'a> {
         if data.is_empty() {
             return Ok(());
         }
-        if self.image.data.len() + data.len() > MAX_SIZE {
+        if data.len() > MAX_SIZE.saturating_sub(self.image.data.len()) {
             return Err(ImageError::InvalidData);
         }
         self.image.data.try_extend_from_slice(data).map_err(|_| ImageError::OutOfMemory)
@@ -332,55 +339,93 @@ impl<'a> LoadingImage<'a> {
 
     /// The finished image (`complete`): inflated, decoded, and its size checked.
     pub fn complete(self, png: Option<DecodePng>) -> Result<Image<'a>, ImageError> {
+        self.complete_with_limit(png, MAX_SIZE)
+    }
+
+    pub(super) fn complete_with_limit(
+        self,
+        png: Option<DecodePng>,
+        limit: usize,
+    ) -> Result<Image<'a>, ImageError> {
         let mut img = self.image;
+        let expected = match img.format.bpp() {
+            Some(bpp) => {
+                let len = pixel_bytes(img.width, img.height, bpp)?;
+                if len > limit {
+                    return Err(ImageError::OutOfMemory);
+                }
+                len
+            }
+            None if png.is_none() => return Err(ImageError::UnsupportedFormat),
+            None => MAX_SIZE - 1,
+        };
         if img.compression == Compression::ZlibDeflate {
-            img.data = with alloc = img.data.storage.alloc { inflate_payload(&img.data)? };
+            img.data = with alloc = img.data.storage.alloc { inflate_payload(&img.data, expected)? };
             img.compression = Compression::None;
         }
         if img.format == Format::Png {
             let decode = png.ok_or(ImageError::UnsupportedFormat)?;
+            // Bound the host's RGBA allocation before it sees an untrusted IHDR.
+            if !img.data.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
+                return Err(ImageError::InvalidData);
+            }
+            let Some(&[a, b, c, d, e, f, g, h]) = img.data.get(16..24) else {
+                return Err(ImageError::InvalidData);
+            };
+            let width = u32::from_be_bytes([a, b, c, d]);
+            let height = u32::from_be_bytes([e, f, g, h]);
+            let rgba_len = pixel_bytes(width, height, 4)?;
+            if rgba_len > limit {
+                return Err(ImageError::OutOfMemory);
+            }
             let alloc = img.data.storage.alloc;
             let decoded = decode(&img.data, alloc).map_err(|e| match e {
                 PngError::InvalidData => ImageError::InvalidData,
                 PngError::OutOfMemory => ImageError::OutOfMemory,
             })?;
-            if decoded.rgba.len() > MAX_SIZE {
+            if decoded.width != width || decoded.height != height || decoded.rgba.len() != rgba_len {
                 return Err(ImageError::InvalidData);
             }
             img.data = decoded.rgba;
             img.width = decoded.width;
             img.height = decoded.height;
             img.format = Format::Rgba;
-        }
-        if img.width == 0 || img.height == 0 {
-            return Err(ImageError::DimensionsRequired);
-        }
-        if img.width > MAX_DIMENSION || img.height > MAX_DIMENSION {
-            return Err(ImageError::DimensionsTooLarge);
-        }
-        let bpp = img.format.bpp().ok_or(ImageError::UnsupportedFormat)?;
-        let expected = u64::from(img.width) * u64::from(img.height) * u64::from(bpp);
-        if img.data.len() as u64 != expected {
+        } else if img.data.len() != expected {
             return Err(ImageError::InvalidData);
         }
         Ok(img)
     }
 }
 
+fn pixel_bytes(width: u32, height: u32, bpp: u32) -> Result<usize, ImageError> {
+    if width == 0 || height == 0 {
+        return Err(ImageError::DimensionsRequired);
+    }
+    if width > MAX_DIMENSION || height > MAX_DIMENSION {
+        return Err(ImageError::DimensionsTooLarge);
+    }
+    let len = u64::from(width) * u64::from(height) * u64::from(bpp);
+    if len > MAX_SIZE as u64 {
+        return Err(ImageError::DimensionsTooLarge);
+    }
+    Ok(len as usize)
+}
+
 /// Kitty accepts a zlib prefix, including when a PNG's inflated size is unknown.
 /// Grow the output geometrically on a short slice, never from unchecked dimensions.
-fn inflate_payload<'a>(input: &[u8]) -> Result<Payload<'a>, ImageError> using alloc: Alloc<'a> {
-    // Zig's reader refuses output that reaches its limit.
-    const MAX_OUT: usize = MAX_SIZE - 1;
-    let limits = InflateLimits { most_out: MAX_OUT as u64, most_ratio: MAX_RATIO, most_header: 0 };
+fn inflate_payload<'a>(
+    input: &[u8],
+    max_out: usize,
+) -> Result<Payload<'a>, ImageError> using alloc: Alloc<'a> {
+    let limits = InflateLimits { most_out: max_out as u64, most_ratio: MAX_RATIO, most_header: 0 };
     let mut out = Payload::new(alloc);
-    let mut size = input.len().clamp(8, 64 * 1024);
+    let mut size = input.len().clamp(8, 64 * 1024).min(max_out);
     loop {
         out.storage.bytes.try_resize(size, 0).map_err(|_| ImageError::OutOfMemory)?;
         let mut decoder = ZlibInto::new(limits);
         if let Err(error) = decoder.feed(input, out.storage.bytes.as_mut_slice()) {
-            if matches!(error.why, Why::OutputOver { .. }) && size < MAX_OUT {
-                size = (size * 2).min(MAX_OUT);
+            if matches!(error.why, Why::OutputOver { .. }) && size < max_out {
+                size = (size * 2).min(max_out);
                 continue;
             }
             return Err(ImageError::DecompressionFailed);
@@ -394,10 +439,12 @@ fn inflate_payload<'a>(input: &[u8]) -> Result<Payload<'a>, ImageError> using al
 /// `isPathInTempDir`: under `/tmp`, `/dev/shm`, the temporary directory or its resolved form.
 fn in_temp_dir(at: Resolved<'_>) -> bool {
     let path = at.real;
-    path.starts_with(b"/tmp")
-        || path.starts_with(b"/dev/shm")
-        || at.temp_dir.is_some_and(|d| path.starts_with(d))
-        || at.temp_dir_real.is_some_and(|d| path.starts_with(d))
+    let under = |dir: &[u8]| {
+        let dir = dir.strip_suffix(b"/").unwrap_or(dir);
+        !dir.is_empty() && path.strip_prefix(dir).is_some_and(|rest| rest.starts_with(b"/"))
+    };
+    under(b"/tmp") || under(b"/dev/shm") || at.temp_dir.is_some_and(under)
+        || at.temp_dir_real.is_some_and(under)
 }
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
@@ -492,9 +539,10 @@ mod tests {
         let mut bytes = RGB_ZLIB.to_vec();
         bytes.extend_from_slice(b"trailing");
         with alloc = alloc() {
-            assert_eq!(inflate_payload(&bytes).unwrap().len(), 128 * 96 * 3);
+            assert_eq!(inflate_payload(&bytes, MAX_SIZE - 1).unwrap().len(), 128 * 96 * 3);
+            assert_eq!(inflate_payload(&bytes, 3).unwrap_err(), ImageError::DecompressionFailed);
             assert_eq!(
-                inflate_payload(&RGB_ZLIB[..RGB_ZLIB.len() - 1]).unwrap_err(),
+                inflate_payload(&RGB_ZLIB[..RGB_ZLIB.len() - 1], MAX_SIZE - 1).unwrap_err(),
                 ImageError::DecompressionFailed,
             );
         }
@@ -692,6 +740,57 @@ mod tests {
             LoadingImage::init(&cmd, Media::ALL, None, alloc()).unwrap_err(),
             ImageError::InvalidData
         );
+    }
+
+    #[test]
+    fn temporary_unlink_requires_directory_boundary_and_marked_basename() {
+        let cmd = temp_path_cmd(b't', b"x");
+        let (loading, _) = waits(LoadingImage::init(&cmd, Media::ALL, None, alloc()));
+        let at = Resolved {
+            real: b"/tmp-other/tty-graphics-protocol-x",
+            temp_dir: Some(b""),
+            temp_dir_real: None,
+        };
+        assert_eq!(loading.resolved(at), Err(ImageError::TemporaryFileNotInTempDir));
+        let at = Resolved { real: b"/tmp/tty-graphics-protocol-x/other", ..at };
+        assert_eq!(loading.resolved(at), Err(ImageError::TemporaryFileNotNamedCorrectly));
+    }
+
+    #[test]
+    fn png_dimensions_checked_before_decode() {
+        let mut bytes = PNG_RAW.to_vec();
+        bytes[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
+        let cmd = with_payload(b"a=t,f=100,i=31", &bytes);
+        let loading = ready(LoadingImage::init(&cmd, Media::DIRECT, Some(fake_png), alloc()));
+        assert_eq!(loading.complete(Some(fake_png)).unwrap_err(), ImageError::DimensionsTooLarge);
+    }
+
+    #[test]
+    fn sized_file_read_accepts_exact_length() {
+        let cmd = with_payload(b"a=t,f=24,t=f,s=1,v=1,O=2,S=3", b"/tmp/image");
+        let (mut loading, _) = waits(LoadingImage::init(&cmd, Media::ALL, None, alloc()));
+        let at = Resolved { real: b"/tmp/image", temp_dir: None, temp_dir_real: None };
+        let read = loading.resolved(at).unwrap();
+        assert_eq!((read.offset, read.most), (2, 3));
+        assert_eq!(loading.file_read(read, b"rg"), Err(ImageError::InvalidData));
+        loading.file_read(read, b"rgb").unwrap();
+        assert_eq!(loading.complete(None).unwrap().data.as_slice(), b"rgb");
+    }
+
+    #[test]
+    fn shared_memory_offset_precedes_pixel_range() {
+        let cmd = with_payload(b"a=t,f=24,t=s,s=1,v=1,O=2,S=3", b"/shm-name");
+        let (mut loading, _) = waits(LoadingImage::init(&cmd, Media::ALL, None, alloc()));
+        loading.shared_memory(b"__rgb_").unwrap();
+        assert_eq!(loading.complete(None).unwrap().data.as_slice(), b"rgb");
+
+        let cmd = with_payload(b"a=t,f=24,t=s,s=1,v=1,O=2,S=4", b"/shm-name");
+        let (mut loading, _) = waits(LoadingImage::init(&cmd, Media::ALL, None, alloc()));
+        assert_eq!(loading.shared_memory(b"__rgb_"), Err(ImageError::InvalidData));
+
+        let cmd = with_payload(b"a=t,f=32,t=s,s=4294967295,v=4294967295", b"/shm-name");
+        let (mut loading, _) = waits(LoadingImage::init(&cmd, Media::ALL, None, alloc()));
+        assert_eq!(loading.shared_memory(b"x"), Err(ImageError::DimensionsTooLarge));
     }
 
     #[test]

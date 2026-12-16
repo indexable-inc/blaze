@@ -981,13 +981,13 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
             return Err(BootstrapError::EmptyBundle);
         }
         let computed_sha256 = self.sha256.finish();
-        if let Some(expected_sha256) = self.expected.expected_sha256()
-            && computed_sha256 != expected_sha256
-        {
-            return Err(BootstrapError::Sha256Mismatch {
-                expected: expected_sha256,
-                computed: computed_sha256,
-            });
+        if let Some(expected_sha256) = self.expected.expected_sha256() {
+            if computed_sha256 != expected_sha256 {
+                return Err(BootstrapError::Sha256Mismatch {
+                    expected: expected_sha256,
+                    computed: computed_sha256,
+                });
+            }
         }
         let accounted = self.segments_written.saturating_add(self.segments_reused);
         if accounted != header.segment_count {

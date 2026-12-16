@@ -3,8 +3,9 @@
 //! Records ONLY non-deterministic boundary inputs (clocks, RNG draws, network packets, actor
 //! ingress, syscall returns, filesystem reads, user input, and panic markers) rather than
 //! per-instruction traces. Every record is length-prefixed, canonically little-endian, strictly
-//! monotonic in [`EventSeq`], and chained with domain-separated BLAKE3 so any single-bit flip,
-//! reordering, or truncation is caught immediately.
+//! monotonic in [`EventSeq`], and chained with domain-separated BLAKE3 so corrupt records and partial frames
+//! are rejected. Without a required seal, truncation at a record boundary is indistinguishable
+//! from a shorter valid stream.
 //!
 //! # Wire layout (`BZRL01`, little-endian)
 //!
@@ -18,7 +19,7 @@
 //! | `16..24` | 8 | `initial_seed: u64` |
 //! | `24..56` | 32 | `program_digest: [u8; 32]` |
 //!
-//! Initial chain hash: `chain_0 = BLAKE3_derive_key("blaze-replay BZRL01 header", header[0..56])`.
+//! Initial chain hash: `chain_0 = BLAKE3_derive_key("blaze-replay BZRL01 header v1", header[0..56])`.
 //!
 //! ## Event record
 //! | Offset | Size | Field |
@@ -26,7 +27,7 @@
 //! | `0..4` | 4 | `body_len: u32` (`1..=MAX_EVENT_BODY_LEN`) |
 //! | `4..12` | 8 | `seq: u64` (strictly `0, 1, 2, ...`) |
 //! | `12..12+L` | `L` | `body` (`[tag: u8 | variant fields...]`) |
-//! | `12+L..44+L` | 32 | `chain_hash = BLAKE3_derive_key("blaze-replay BZRL01 chain", prev_chain \|\| seq_le \|\| body_len_le \|\| body)` |
+//! | `12+L..44+L` | 32 | `chain_hash = BLAKE3_derive_key("blaze-replay BZRL01 event-chain v1", prev_chain \|\| seq_le \|\| body_len_le \|\| body)` |
 //!
 //! ## Optional sealed trailer (`BZRSIG01`)
 //! Starts with sentinel `TRAILER_SENTINEL: u32 = u32::MAX` (impossible as `body_len`), followed by:
@@ -35,7 +36,7 @@
 //! - `final_chain_hash: [u8; 32]`
 //! - `has_sig: u8` (`0` = BLAKE3 digest seal only, `1` = Ed25519 signature present)
 //! - when `has_sig == 1`: `public_key: [u8; 32]` + `signature: [u8; 64]`
-//! - `trailer_digest: [u8; 32]` (BLAKE3 over header digest + all preceding trailer bytes)
+//! - `trailer_digest: [u8; 32]` (BLAKE3 over header digest + preceding trailer bytes excluding sentinel)
 
 #![blaze::sans_io]
 
@@ -306,13 +307,12 @@ impl LogHeader {
         Self::with_flags(0, initial_seed, program_digest)
     }
 
-    /// Constructs a canonical `BZRL01` header with explicit flags.
+    /// Preserves explicit flags so [`ReplayRecorder::with_header`] can reject unknown bits.
     #[must_use]
     pub fn with_flags(flags: u16, initial_seed: u64, program_digest: [u8; 32]) -> Self {
-        let masked = flags & KNOWN_HEADER_FLAGS;
-        let raw = encode_header_bytes(LOG_VERSION, masked, initial_seed, &program_digest);
+        let raw = encode_header_bytes(LOG_VERSION, flags, initial_seed, &program_digest);
         let header_digest = compute_header_digest(&raw);
-        Self { version: LOG_VERSION, flags: masked, initial_seed, program_digest, header_digest }
+        Self { version: LOG_VERSION, flags, initial_seed, program_digest, header_digest }
     }
 
     /// Serializes this header into its canonical 56-byte wire representation.
@@ -735,9 +735,19 @@ impl LogSink for CountingSink {
                 self.bytes_written = total;
                 Ok(())
             }
-            None => Err(ReplayError::SinkFull { needed: bytes.len(), remaining: 0 }),
+            None => Err(ReplayError::SinkFull {
+                needed: bytes.len(),
+                remaining: usize::MAX - self.bytes_written,
+            }),
         }
     }
+}
+
+#[derive(Debug)]
+enum RecorderState {
+    Open,
+    Poisoned,
+    Sealed,
 }
 
 /// Streaming `BZRL01` boundary-event recorder with incremental BLAKE3 hash chaining and optional
@@ -750,11 +760,25 @@ pub struct ReplayRecorder<S> {
     chain_hash: [u8; 32],
     bytes_written: usize,
     counts: EventKindCounts,
-    sealed: bool,
-    poisoned: bool,
+    state: RecorderState,
 }
 
 impl<S: LogSink> ReplayRecorder<S> {
+    pub(crate) fn require_open(&self) -> Result<(), ReplayError> {
+        match self.state {
+            RecorderState::Open => Ok(()),
+            RecorderState::Poisoned => Err(ReplayError::RecorderPoisoned),
+            RecorderState::Sealed => Err(ReplayError::RecorderSealed),
+        }
+    }
+
+    fn end_after(&self, needed: usize) -> Result<usize, ReplayError> {
+        self.bytes_written.checked_add(needed).ok_or(ReplayError::SinkFull {
+            needed,
+            remaining: usize::MAX - self.bytes_written,
+        })
+    }
+
     /// Initializes a new `BZRL01` stream by writing the 56-byte header to `sink`.
     pub fn new(sink: S, initial_seed: u64, program_digest: [u8; 32]) -> Result<Self, ReplayError> {
         Self::with_header(sink, LogHeader::new(initial_seed, program_digest))
@@ -779,24 +803,25 @@ impl<S: LogSink> ReplayRecorder<S> {
             chain_hash: header_digest,
             bytes_written: HEADER_LEN,
             counts: EventKindCounts::default(),
-            sealed: false,
-            poisoned: false,
+            state: RecorderState::Open,
         })
+    }
+
+    /// Returns the encoded body length and the end offset of the complete frame.
+    pub(crate) fn checked_body_len(&self, event: &BoundaryEvent<'_>) -> Result<(usize, usize), ReplayError> {
+        self.require_open()?;
+        let body_len = event.encoded_body_len().ok_or(ReplayError::PayloadTooLarge { body_len: usize::MAX })?;
+        if body_len == 0 || body_len > MAX_EVENT_BODY_LEN {
+            return Err(ReplayError::PayloadTooLarge { body_len });
+        }
+        let end = self.end_after(RECORD_OVERHEAD + body_len)?;
+        Ok((body_len, end))
     }
 
     /// Appends one [`BoundaryEvent`] to the stream, advancing the BLAKE3 chain hash and returning
     /// its assigned monotonic [`EventSeq`].
     pub fn record(&mut self, event: &BoundaryEvent<'_>) -> Result<EventSeq, ReplayError> {
-        if self.poisoned {
-            return Err(ReplayError::RecorderPoisoned);
-        }
-        if self.sealed {
-            return Err(ReplayError::RecorderSealed);
-        }
-        let body_len = event.encoded_body_len().ok_or(ReplayError::PayloadTooLarge { body_len: usize::MAX })?;
-        if body_len == 0 || body_len > MAX_EVENT_BODY_LEN {
-            return Err(ReplayError::PayloadTooLarge { body_len });
-        }
+        let (body_len, end) = self.checked_body_len(event)?;
         let body_len_u32 = u32::try_from(body_len).map_err(|_| ReplayError::PayloadTooLarge { body_len })?;
         let seq = EventSeq(self.next_seq);
         let next_seq = self.next_seq.checked_add(1).ok_or(ReplayError::SequenceOverflow)?;
@@ -806,26 +831,19 @@ impl<S: LogSink> ReplayRecorder<S> {
         hasher.update(&seq.0.to_le_bytes());
         hasher.update(&body_len_u32.to_le_bytes());
 
-        let write_result = (|| -> Result<[u8; 32], ReplayError> {
-            self.sink.write_all(&body_len_u32.to_le_bytes())?;
-            self.sink.write_all(&seq.0.to_le_bytes())?;
-            write_and_hash_body(&mut self.sink, &mut hasher, event)?;
-            let new_chain_hash = hasher.finalize();
-            self.sink.write_all(&new_chain_hash)?;
-            Ok(new_chain_hash)
-        })();
-        let new_chain_hash = match write_result {
-            Ok(hash) => hash,
-            Err(err) => {
-                self.poisoned = true;
-                return Err(err);
-            }
-        };
+        // A failed or unwinding sink may have already emitted a frame prefix.
+        self.state = RecorderState::Poisoned;
+        self.sink.write_all(&body_len_u32.to_le_bytes())?;
+        self.sink.write_all(&seq.0.to_le_bytes())?;
+        write_and_hash_body(&mut self.sink, &mut hasher, event)?;
+        let new_chain_hash = hasher.finalize();
+        self.sink.write_all(&new_chain_hash)?;
 
         self.chain_hash = new_chain_hash;
         self.next_seq = next_seq;
-        self.bytes_written = self.bytes_written.saturating_add(RECORD_OVERHEAD.saturating_add(body_len));
+        self.bytes_written = end;
         self.counts.record(event);
+        self.state = RecorderState::Open;
         Ok(seq)
     }
 
@@ -833,6 +851,7 @@ impl<S: LogSink> ReplayRecorder<S> {
     ///
     /// Refuses with [`ReplayError::UnexpectedSigner`] if the header declared [`FLAG_SIGNED`].
     pub fn seal(&mut self) -> Result<BundleTrailer, ReplayError> {
+        self.require_open()?;
         if (self.header.flags & FLAG_SIGNED) != 0 {
             return Err(ReplayError::UnexpectedSigner);
         }
@@ -842,12 +861,7 @@ impl<S: LogSink> ReplayRecorder<S> {
     /// Appends an Ed25519-signed `BZRSIG01` trailer using `signer`, self-verifying the signature
     /// via `blaze-ed25519` before sealing so corrupted or malformed signatures never leave the recorder.
     pub fn seal_signed<K: BundleSigner>(&mut self, signer: &K) -> Result<BundleTrailer, ReplayError> {
-        if self.poisoned {
-            return Err(ReplayError::RecorderPoisoned);
-        }
-        if self.sealed {
-            return Err(ReplayError::RecorderSealed);
-        }
+        self.require_open()?;
         let msg = bundle_signing_message(&self.header.header_digest, &self.chain_hash, self.next_seq);
         let sig = BundleSignature { public_key: signer.public_key(), signature: signer.sign(&msg) };
         verify_bundle_signature(&self.header.header_digest, &self.chain_hash, self.next_seq, &sig)?;
@@ -855,44 +869,30 @@ impl<S: LogSink> ReplayRecorder<S> {
     }
 
     fn write_trailer(&mut self, signature: Option<BundleSignature>) -> Result<BundleTrailer, ReplayError> {
-        if self.poisoned {
-            return Err(ReplayError::RecorderPoisoned);
-        }
-        if self.sealed {
-            return Err(ReplayError::RecorderSealed);
-        }
         let trailer_digest =
             compute_trailer_digest(&self.header.header_digest, self.next_seq, &self.chain_hash, signature.as_ref());
 
-        let write_result = (|| -> Result<usize, ReplayError> {
-            self.sink.write_all(&TRAILER_SENTINEL.to_le_bytes())?;
-            self.sink.write_all(&TRAILER_MAGIC)?;
-            self.sink.write_all(&self.next_seq.to_le_bytes())?;
-            self.sink.write_all(&self.chain_hash)?;
-            match signature {
-                None => {
-                    self.sink.write_all(&[0u8])?;
-                    self.sink.write_all(&trailer_digest)?;
-                    Ok(TRAILER_UNSIGNED_LEN)
-                }
-                Some(sig) => {
-                    self.sink.write_all(&[1u8])?;
-                    self.sink.write_all(&sig.public_key)?;
-                    self.sink.write_all(&sig.signature)?;
-                    self.sink.write_all(&trailer_digest)?;
-                    Ok(TRAILER_SIGNED_LEN)
-                }
-            }
-        })();
-        let written = match write_result {
-            Ok(n) => n,
-            Err(err) => {
-                self.poisoned = true;
-                return Err(err);
-            }
+        let len = match signature {
+            None => TRAILER_UNSIGNED_LEN,
+            Some(_) => TRAILER_SIGNED_LEN,
         };
-        self.bytes_written = self.bytes_written.saturating_add(written);
-        self.sealed = true;
+        let end = self.end_after(len)?;
+        self.state = RecorderState::Poisoned;
+        self.sink.write_all(&TRAILER_SENTINEL.to_le_bytes())?;
+        self.sink.write_all(&TRAILER_MAGIC)?;
+        self.sink.write_all(&self.next_seq.to_le_bytes())?;
+        self.sink.write_all(&self.chain_hash)?;
+        match signature {
+            None => self.sink.write_all(&[0u8])?,
+            Some(sig) => {
+                self.sink.write_all(&[1u8])?;
+                self.sink.write_all(&sig.public_key)?;
+                self.sink.write_all(&sig.signature)?;
+            }
+        }
+        self.sink.write_all(&trailer_digest)?;
+        self.bytes_written = end;
+        self.state = RecorderState::Sealed;
         Ok(BundleTrailer {
             event_count: self.next_seq,
             final_chain_hash: self.chain_hash,
@@ -922,7 +922,8 @@ impl<S: LogSink> ReplayRecorder<S> {
         self.chain_hash
     }
 
-    /// Total encoded bytes written to the sink so far.
+    /// Encoded bytes committed through the last successful write of a header, event or trailer.
+    /// A poisoned sink may also contain a partial frame beyond this prefix.
     #[inline]
     #[must_use]
     pub const fn bytes_written(&self) -> usize {
@@ -936,11 +937,14 @@ impl<S: LogSink> ReplayRecorder<S> {
         self.counts
     }
 
-    /// True if [`seal`](Self::seal) or [`seal_signed`](Self::seal_signed) has been called.
+    /// True if [`seal`](Self::seal) or [`seal_signed`](Self::seal_signed) succeeded.
     #[inline]
     #[must_use]
     pub const fn is_sealed(&self) -> bool {
-        self.sealed
+        match self.state {
+            RecorderState::Open | RecorderState::Poisoned => false,
+            RecorderState::Sealed => true,
+        }
     }
 
     /// Shared reference to the underlying sink.
@@ -1053,9 +1057,36 @@ impl<'a> VerifiedLog<'a> {
         }
     }
 
-    /// Opens a zero-copy [`ReplayReader`] directly at a previously captured checkpoint offset
-    /// (`O(1)` seek with O(1) boundary & preceding-chain-hash validation).
+    /// Validates an external checkpoint by walking verified frame lengths up to its offset.
+    /// Neither payload bytes nor their hashes are rescanned. Both endpoints take constant time.
     pub fn reader_at(
+        &self,
+        offset: usize,
+        expected_seq: u64,
+        chain_hash: [u8; 32],
+    ) -> Result<ReplayReader<'a>, ReplayError> {
+        let reader = self.reader_at_checkpoint(offset, expected_seq, chain_hash)?;
+        if offset != self.events_end_offset {
+            // Arbitrary payload bytes can imitate both a preceding hash and a record header.
+            // Only a walk from a known boundary establishes that this is a real frame.
+            let invalid = ReplayError::InvalidCheckpointOffset { offset, log_len: self.bytes.len() };
+            let mut cursor = HEADER_LEN;
+            while cursor < offset {
+                let len = usize::try_from(read_u32_le(self.bytes, cursor)?).map_err(|_| invalid)?;
+                cursor = cursor.checked_add(RECORD_OVERHEAD)
+                    .and_then(|start| start.checked_add(len))
+                    .ok_or(invalid)?;
+            }
+            if cursor != offset {
+                return Err(invalid);
+            }
+        }
+        Ok(reader)
+    }
+
+    /// Constant-time restore for checkpoints captured by the engine from this verified log.
+    /// External callers must establish frame alignment through [`Self::reader_at`].
+    pub(crate) fn reader_at_checkpoint(
         &self,
         offset: usize,
         expected_seq: u64,
@@ -1065,15 +1096,7 @@ impl<'a> VerifiedLog<'a> {
             if expected_seq != 0 || chain_hash != self.header.header_digest {
                 return Err(ReplayError::InvalidCheckpointOffset { offset, log_len: self.bytes.len() });
             }
-            return Ok(ReplayReader {
-                bytes: self.bytes,
-                header: self.header,
-                offset,
-                expected_seq,
-                chain_hash,
-                trailer: None,
-                finished: offset == self.events_end_offset,
-            });
+            return Ok(self.reader());
         }
         if offset == self.events_end_offset {
             if expected_seq != self.event_count || chain_hash != self.final_chain_hash {
@@ -1086,7 +1109,7 @@ impl<'a> VerifiedLog<'a> {
                 expected_seq,
                 chain_hash,
                 trailer: None,
-                finished: true,
+                finished: false,
             });
         }
         // Interior checkpoint: verify O(1) against the preceding record's trailing chain hash

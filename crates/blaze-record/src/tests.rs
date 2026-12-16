@@ -380,6 +380,42 @@ fn list_of(base: &ContentId, read: u8) -> OwnVec<u8, Alloc<'static>> {
     list
 }
 
+#[test]
+fn filing_rejects_invalid_lists_before_any_write() {
+    let base = base_key(0);
+    let store = Memory::default();
+    let other = list_of(&base_key(1), 0);
+    let list = list_of(&base, 0);
+    let mut filing = Filing::new_in(base, ROOMY, heap());
+    let at = Slot { generation: 0, n: 0 };
+    assert_eq!(filing.place(&store, &other), Err(Error::List { at, why: ListError::OtherBase }));
+    assert_eq!(
+        filing.place(&store, &list[..list.len() - 1]),
+        Err(Error::List { at, why: ListError::Short })
+    );
+    assert!(store.log.borrow().is_empty());
+    assert_eq!(filing.place(&store, &list), Ok(Placed::Written(at)));
+}
+
+#[test]
+fn generation_probes_cannot_skip_a_corrupt_slot() {
+    let base = base_key(0);
+    let store = Memory::default();
+    let bounds = Bounds::new(1, 4);
+    let at = Slot { generation: 1, n: 0 };
+    for generation in [0, 2] {
+        let key = list_key(&base, Slot { generation, n: 0 });
+        store.put(Kind::List, key, &list_of(&base, 0)).unwrap();
+    }
+    store.put(Kind::List, list_key(&base, at), b"bad").unwrap();
+    let error: Error<&'static str> = Error::List { at, why: ListError::Short };
+    assert_eq!(lookup(&store, bounds, &base, |_| None), Err(error));
+    assert_eq!(store.tally.take(), Counts { lookups: 1, hits: 0, lists: 2, reads: 1 });
+    let list = list_of(&base, 1);
+    assert_eq!(Filing::new_in(base, bounds, heap()).place(&store, &list), Err(error));
+    assert_eq!(store.tally.take(), Counts::default());
+}
+
 /// The defect this form had with four slots: a fifth list of a base was never stored. Here it
 /// goes to the next generation and is found; the bound is `width * generations` lists.
 #[test]
@@ -454,6 +490,8 @@ fn a_walk_shows_the_lists_a_lookup_searches_and_ends_where_its_visitor_says() {
         Ok::<Option<()>, Stopped>(None)
     });
     assert_eq!(passed, Ok(Walked::Passed { lists: 5, full: false }));
+    // The occupied last slot of generation 1 was opened once to probe and once to visit.
+    assert_eq!(store.tally.take(), Counts { lookups: 1, hits: 0, lists: 6, reads: 0 });
     let want: Vec<(Slot, Vec<u8>)> =
         searched.iter().map(|&(at, list)| (at, lists[list].as_slice().to_vec())).collect();
     assert_eq!(seen, want);
