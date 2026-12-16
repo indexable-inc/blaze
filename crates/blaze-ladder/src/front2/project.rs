@@ -2991,14 +2991,9 @@ fn run_effect_check<'n, 'a, S: NamesSource<'n>>(
     diagnostics: &mut Vec<BodyDiagnostic<'a>>,
     alloc: Alloc<'a>,
 ) {
-    // Isolate stretch-reused `FactCache` across the entire effect check so transitive callee
-    // `check_body` calls (often in `core`/`alloc`/deps) never read or pollute the root stretch's
-    // crate-scoped `FactCache`.
-    let saved_facts = r.store.stretch_facts.take();
-    let saved_facts_crate = r.store.stretch_facts_crate.take();
-    with alloc = alloc { run_effect_check_inner(r, prepared, body, done, diagnostics); }
-    r.store.stretch_facts = saved_facts;
-    r.store.stretch_facts_crate = saved_facts_crate;
+    r.with_callee_facts(|r| {
+        with alloc = alloc { run_effect_check_inner(r, prepared, body, done, diagnostics); }
+    });
 }
 
 fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(

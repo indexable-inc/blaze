@@ -628,6 +628,10 @@ fn adversarial_linear_drops_overwrites_generic_sink_forget_and_fn_closure_reject
 
     let tok_k = fx.strukt("LinTok", 0, &[]);
     let tok_t = fx.adt(tok_k, &[]);
+    let holder = fx.strukt("BorrowedHolder", 0, &[("a", bool_t), ("b", tok_t)]);
+    let holder_ty = fx.adt(holder, &[]);
+    let borrowed = fx.r(Mutbl::Mut, holder_ty);
+    let f_borrowed = fx.func("lin_borrowed", 0, &[borrowed, tok_t], unit, vec::Vec::new());
     let p0 = fx.param(0);
 
     let f_make = fx.func("make_tok", 0, &[], tok_t, vec::Vec::new());
@@ -644,6 +648,10 @@ fn adversarial_linear_drops_overwrites_generic_sink_forget_and_fn_closure_reject
 
     let mut decls = Decls::new();
     decls.adt(tok_k, 0);
+    decls.adt(holder, 0);
+    decls.field(holder, 0, 0, bool_t, &[]);
+    decls.field(holder, 0, 1, tok_t, &[]);
+    decls.func(f_borrowed, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[borrowed, tok_t], output: unit, slots: &[P0] });
     decls.func(f_make, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output: tok_t, slots: &[] });
     decls.func(f_consume, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[tok_t], output: unit, slots: &[] });
     decls.func(f_forget, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[tok_t], output: unit, slots: &[] });
@@ -654,18 +662,19 @@ fn adversarial_linear_drops_overwrites_generic_sink_forget_and_fn_closure_reject
     decls.func(f_call_forget, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[tok_t], output: unit, slots: &[] });
     decls.func(f_fn_closure, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[tok_t], output: unit, slots: &[] });
 
-    let facts = AdvFacts::default();
+    let facts = AdvFacts { s_adt: Some(holder), ..Default::default() };
 
     struct LinF {
         tok_k: ItemKey,
         f_forget: ItemKey,
         f_sink: ItemKey,
+        mark: Mark,
     }
     impl LinearFacts for LinF {
         fn adt(&self, adt: ItemKey) -> Option<LinearAdt> {
             if adt == self.tok_k {
                 Some(LinearAdt {
-                    mark: Mark::Linear,
+                    mark: self.mark,
                     drop_boundary: false,
                     holds: Holds::default(),
                     is_enum: false,
@@ -696,19 +705,98 @@ fn adversarial_linear_drops_overwrites_generic_sink_forget_and_fn_closure_reject
             false
         }
     }
-    let lin = LinF { tok_k, f_forget, f_sink };
-
-    let run_lin = |owner: ItemKey, b: &Bb, root: ExprId| -> vec::Vec<LinearKind> {
+    let run_marked = |owner: ItemKey, b: &Bb, root: ExprId, mark: Mark| -> vec::Vec<LinearKind> {
+        let lin = LinF { tok_k, f_forget, f_sink, mark };
         let alloc = blaze_own::testing::heap().alloc();
         let view = b.view(owner, root);
         let mut ck = checked(&fx, &view);
         let regions = decls.lay(fx.t.view(), &mut ck.types);
         let with = WithRegions { base: &facts, regions: &regions };
         match check_linear(&view, &ck, &with, &lin, None, alloc).expect("check_linear") {
-            LinearOutcome::Checked(fs) => fs.iter().map(|f| f.kind).collect(),
+            LinearOutcome::Checked(fs) => {
+                assert!(fs.iter().all(|f| f.must_handle == (mark == Mark::MustHandle)));
+                fs.iter().map(|f| f.kind).collect()
+            }
             LinearOutcome::NoLinear => panic!("expected linear check to run"),
         }
     };
+    let run_lin = |owner, b: &Bb, root| run_marked(owner, b, root, Mark::Linear);
+
+    // LinF deliberately lacks the summary of BorrowedHolder. Reading
+    // through its reference needs none, but overwriting its token must
+    // still check that field's obligation.
+    for overwrite in [false, true] {
+        let mut b = Bb::new();
+        let receiver = b.param("receiver");
+        let tok = b.param("tok");
+        let base = b.local(receiver);
+        let flag = b.field_expr(base, "a");
+        let read = b.semi(flag);
+        let value = b.local(tok);
+        let end = if overwrite {
+            let base = b.local(receiver);
+            let field = b.field_expr(base, "b");
+            b.assign_expr(field, value)
+        } else {
+            let sink = b.path(&["consume_tok"]);
+            b.call(sink, &[value])
+        };
+        let root = b.block(&[read], Some(end));
+        let findings = run_lin(f_borrowed, &b, root);
+        if overwrite {
+            assert!(findings.contains(&LinearKind::BehindRef), "{findings:?}");
+        } else {
+            assert!(findings.is_empty(), "{findings:?}");
+        }
+    }
+
+    // Like run_own, many scalar locals and branches surround a few
+    // obligations. At least 2049 locals x 4098 blocks x 2 bytes used to
+    // exceed the 16 MiB bound before the first transfer. The token crosses
+    // all the joins inside an aggregate and leaves through a projection.
+    for (mark, consume, count) in [
+        (Mark::Linear, true, 2049),
+        (Mark::Linear, false, 2049),
+        (Mark::MustHandle, true, 2),
+        (Mark::MustHandle, false, 2),
+    ] {
+        let mut b = Bb::new();
+        let cond = b.param("cond");
+        let pair = b.bind("pair");
+        let make = b.path(&["make_tok"]);
+        let token = b.call(make, &[]);
+        let flag = b.bool();
+        let tuple = b.tuple(&[token, flag]);
+        let mut stmts = vec::Vec::new();
+        stmts.push(b.let_(pair, None, tuple));
+        for _ in 0..count {
+            let scratch = b.bind("scratch");
+            let value = b.local(cond);
+            stmts.push(b.let_(scratch, None, value));
+            let test = b.local(scratch);
+            let then = b.block(&[], None);
+            let branch = b.if_(test, then, None);
+            stmts.push(b.semi(branch));
+        }
+        let base = b.local(pair);
+        let first = b.field_expr(base, "0");
+        let sink = b.path(&["consume_tok"]);
+        let call = b.call(sink, &[first]);
+        let end = if consume {
+            call
+        } else {
+            let test = b.local(cond);
+            let then = b.block(&[], Some(call));
+            b.if_(test, then, None)
+        };
+        let root = b.block(&stmts, Some(end));
+        let findings = run_marked(f_break, &b, root, mark);
+        if consume {
+            assert!(findings.is_empty(), "consumed projection: {findings:?}");
+        } else {
+            assert!(findings.contains(&LinearKind::Dropped), "projection lost on one edge: {findings:?}");
+        }
+    }
 
     // 1. Dropping `#[blaze::linear]` on `break` out of a loop -> LinearKind::Dropped!
     {

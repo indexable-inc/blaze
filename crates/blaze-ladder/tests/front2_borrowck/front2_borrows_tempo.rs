@@ -1993,20 +1993,63 @@ fn repro_manually_drop_private_value_autoderef<T, F: FnMut(&mut T)>(guard: Repro
     }
 }
 "#;
+    check_one_rule(SRC, &[]);
+}
+
+#[test]
+fn iterator_blankets_on_alias_and_opaque() {
+    check_one_rule(r#"
+fn main() {}
+trait Last {
+    type Reads<'a>: Iterator<Item = &'a u8> where Self: 'a;
+    fn reads(&self) -> Option<Self::Reads<'_>>;
+}
+fn alias<L: Last>(l: &L) -> Option<&u8> {
+    l.reads().into_iter().flatten().map(|r| r).next()
+}
+fn control_alias<L: Last>(l: &L) -> Option<&'static u8> {
+    l.reads().into_iter().flatten().map(|r| r).next()
+}
+fn entries(xs: &[u8]) -> Option<impl Iterator<Item = &u8> + '_> {
+    Some(xs.iter())
+}
+fn opaque(xs: &[u8]) -> Option<&u8> {
+    entries(xs).into_iter().flatten().map(|r| r).next()
+}
+fn control_opaque(xs: &[u8]) -> Option<&'static u8> {
+    entries(xs).into_iter().flatten().map(|r| r).next()
+}
+fn prefix(xs: &[u8]) -> impl ExactSizeIterator<Item = &u8> + '_ {
+    xs.iter()
+}
+fn first<T, I: IntoIterator<Item = T>>(xs: I) -> Option<T> where I::IntoIter: ExactSizeIterator {
+    xs.into_iter().next()
+}
+fn exact(xs: &[u8]) -> Option<&u8> {
+    first(prefix(xs))
+}
+fn control_exact(xs: &[u8]) -> Option<&'static u8> {
+    first(prefix(xs))
+}
+"#, &["alias", "control_alias", "opaque", "control_opaque", "exact", "control_exact"]);
+}
+
+fn check_one_rule(src: &str, expected: &[&str]) {
     let heap = blaze_own::testing::heap();
     let tc = open_toolchain();
-    let files = [("/or/src/main.rs".to_string(), SRC.to_string())];
+    let files = [("/or/src/main.rs".to_string(), src.to_string())];
     let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
     let user = UserCrate { name: "or", dir: "/or/", root: "/or/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
-    let sources = [SourceFile { path: "src/main.rs", text: SRC }];
+    let sources = [SourceFile { path: "src/main.rs", text: src }];
     let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
     let mut world = ProjectWorld::new(&names, &frame, &sources, heap.alloc()).unwrap_or_else(|e| panic!("front2: {e}"));
     let bodies = world.bodies(heap.alloc());
     use core::fmt::Write as _;
     let mut report = blaze_ladder::Covariant::new(blaze_own::cap::String::new(), heap.alloc());
+    let mut missing = expected.to_vec();
     for (b, _) in bodies.iter() {
         let name = match b {
             BodyRef::Free(k) => names.item_text(*k).and_then(|t| t.name).unwrap_or("?").to_string(),
@@ -2015,6 +2058,7 @@ fn repro_manually_drop_private_value_autoderef<T, F: FnMut(&mut T)>(guard: Repro
         if name == "main" {
             continue;
         }
+        missing.retain(|s| *s != name.as_str());
         let mut flows = "".to_owned();
         let (types, v) = world.check_borrows_shown(*b, &mut flows, heap.alloc());
         if name.starts_with("control_") {
@@ -2025,5 +2069,6 @@ fn repro_manually_drop_private_value_autoderef<T, F: FnMut(&mut T)>(guard: Repro
             writeln!(report, "{name}: types_clean={} findings={:?} refused={:?}", types.is_clean(), v.findings, v.refused).expect("borrow report");
         }
     }
+    assert!(missing.is_empty(), "unchecked bodies: {missing:?}");
     assert!(report.is_empty(), "Bucket repros:\n{report}");
 }

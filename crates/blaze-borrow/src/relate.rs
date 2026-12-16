@@ -1477,30 +1477,36 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
     /// Steps through alias normalizations of `s`, probing `try_prove_trait_non_impl` at every
     /// intermediate alias before advancing so a cyclic alias pair (`BlockSize` <-> `_BlockSize`
     /// under `SmallBlockSizeUser` + blanket impl) or an intermediate bounded associated type
-    /// proves the trait immediately. Returns `Ok(None)` when proven, or `Ok(Some((final_s,
-    /// normalized)))` when impl selection is still needed.
+    /// proves the trait immediately. Returns the resolved subject only when impl selection
+    /// is still needed.
     fn try_prove_or_normalize_subject(
         &mut self,
         mut s: Side<'c>,
         trait_ref: Side<'c>,
         has_subject: bool,
         trait_: ItemKey,
-    ) -> Result<Option<(Side<'c>, bool)>, Refused> {
-        let mut normalized = false;
+    ) -> Result<Option<Side<'c>>, Refused> {
         let mut seen: [Option<Side<'c>>; 8] = [None; 8];
         let mut seen_len = 0usize;
-        for step in 0..8u32 {
-            let Resolved::Side(cur) = self.resolve(s)? else { break };
-            s = cur;
-            let n @ PNode::Alias { .. } = self.node(s)? else { break };
-            if let Some(slot) = seen.get_mut(seen_len) {
-                *slot = Some(s);
-                seen_len += 1;
+        loop {
+            // A blanket impl may write `type IntoIter = I`. Probe the bounds on the
+            // instantiated I (e.g. a GAT or an opaque iterator), including its slots,
+            // both on entry and after every projection, even the last one.
+            s = match self.resolve(s)? {
+                Resolved::Side(instantiated) => instantiated,
+                Resolved::Unbound { param, .. } => return Err(self.malformed(s.ty, Bad::Unconstrained { index: param })),
+            };
+            if self.try_prove_trait_non_impl(s, trait_ref, has_subject, trait_)? {
+                return Ok(None);
             }
+            let n @ PNode::Alias { .. } = self.node(s)? else { break };
+            let Some(slot) = seen.get_mut(seen_len) else { break };
+            *slot = Some(s);
+            seen_len += 1;
             let saved = (self.bound, self.bound_len, self.hr, self.hr_len, self.binder_v);
             let env_mark = self.envs.len();
             let seen_mark = self.impl_seen.len();
-            match self.normalize(s, n, step + 1) {
+            match self.normalize(s, n, seen_len as u32) {
                 Ok(next) => {
                     (self.bound, self.bound_len, self.hr, self.hr_len, self.binder_v) = saved;
                     if seen.iter().take(seen_len).flatten().any(|&prev| self.erased_sides_raw(prev, next)) {
@@ -1509,10 +1515,6 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                         break;
                     }
                     s = next;
-                    normalized = true;
-                    if self.try_prove_trait_non_impl(s, trait_ref, has_subject, trait_)? {
-                        return Ok(None);
-                    }
                 }
                 Err(err) => {
                     (self.bound, self.bound_len, self.hr, self.hr_len, self.binder_v) = saved;
@@ -1525,7 +1527,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 }
             }
         }
-        Ok(Some((s, normalized)))
+        Ok(Some(s))
     }
 
     /// Coherent reflexive blanket `impl<T> core::convert::From<T> for T`: when no caller
@@ -2957,14 +2959,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         let PNode::ExTrait(trait_, _) = self.node(trait_ref)? else { return Err(self.malformed(trait_ref.ty, Bad::NotOfKind)) };
         self.bound_len = 0;
         self.hr_len = 0;
-        let raw_subject = match self.resolve(subject)? {
-            Resolved::Side(s) => s,
-            Resolved::Unbound { param, .. } => return Err(self.malformed(subject.ty, Bad::Unconstrained { index: param })),
-        };
-        if self.try_prove_trait_non_impl(raw_subject, trait_ref, false, trait_)? {
-            return Ok(());
-        }
-        let Some((subject, _normalized)) = self.try_prove_or_normalize_subject(raw_subject, trait_ref, false, trait_)? else {
+        let Some(subject) = self.try_prove_or_normalize_subject(subject, trait_ref, false, trait_)? else {
             return Ok(());
         };
         let param_miss = matches!(self.node(subject)?, PNode::Param(_));
@@ -3878,14 +3873,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         let kids = self.kids_of(trait_ref)?;
         let (_, args_rest) = trait_ref.slots.split(own).ok_or(self.malformed(trait_ref.ty, Bad::StepBound))?;
         let (subject, rest) = self.kid(trait_ref, &kids, args_rest, 0)?;
-        let raw_subject = match self.resolve(subject)? {
-            Resolved::Side(s) => s,
-            Resolved::Unbound { param, .. } => return Err(self.malformed(subject.ty, Bad::Unconstrained { index: param })),
-        };
-        if self.try_prove_trait_non_impl(raw_subject, trait_ref, true, trait_)? {
-            return Ok(());
-        }
-        let Some((subject, _normalized)) = self.try_prove_or_normalize_subject(raw_subject, trait_ref, true, trait_)? else {
+        let Some(subject) = self.try_prove_or_normalize_subject(subject, trait_ref, true, trait_)? else {
             return Ok(());
         };
         // Normalize any alias trait arguments (`k in 1..kids.len()`) so both the all-inert check
@@ -4198,6 +4186,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                             &fn_existentials[..fn_ex_len],
                             &e_arg[..e_arg_len],
                             &a_goal[..a_goal_len],
+                            &[],
                         );
                     }
                     Ok(Some(fn_out))
@@ -4277,6 +4266,13 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
             self.outlives_log_len = 0;
             self.outlives_log_overflow = false;
             self.wf(args_tuple, 1)?;
+            // Only a closure equates its entire argument tuple with the goal.
+            // Keep its input assumptions separate from the Output equation.
+            let closure_inputs = if input_variance == Variance::In && !self.outlives_log_overflow {
+                self.outlives_log_len
+            } else {
+                0
+            };
             if let Some(term) = want_output {
                 self.wf(term, 1)?;
             }
@@ -4312,6 +4308,7 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                     &fn_existentials[..fn_ex_len],
                     &e_arg[..e_arg_len],
                     &a_goal[..a_goal_len],
+                    &a_goal[..closure_inputs],
                 );
             }
             Ok(Some(fn_out))
@@ -4337,11 +4334,33 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
         fn_existentials: &[Origin],
         e_arg: &[(At, At)],
         a_goal: &[(At, At)],
+        closure_inputs: &[(At, At)],
     ) {
         for &(long, short) in required {
-            if !Self::is_implied_by_goal(long, short, fn_existentials, e_arg, a_goal) {
-                self.emit_at_outlives(long, short);
+            if Self::is_implied_by_goal(long, short, fn_existentials, e_arg, a_goal) {
+                continue;
             }
+            // In `for<'o> FnOnce(&'o mut T) -> &'o mut T` the trait goal alone
+            // sees the input T, while the closure also has a separate free
+            // slot for the output T. Prove output: 'o through input: 'o,
+            // retaining output: input for the caller. Only use a unique
+            // upper bound of the very same call lifetime (equal both ways).
+            let mut target = short;
+            if matches!(short, At::O(o) if fn_existentials.contains(&o))
+                && !matches!(long, At::O(o) if fn_existentials.contains(&o))
+            {
+                for &(upper, call) in closure_inputs {
+                    if !e_arg.contains(&(call, short)) || !e_arg.contains(&(short, call)) {
+                        continue;
+                    }
+                    if target != short && target != upper {
+                        target = short;
+                        break;
+                    }
+                    target = upper;
+                }
+            }
+            self.emit_at_outlives(long, target);
         }
     }
 

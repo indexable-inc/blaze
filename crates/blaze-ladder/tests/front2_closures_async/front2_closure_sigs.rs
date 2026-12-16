@@ -80,6 +80,29 @@ fn get<'a>(x: <Wrap<'a> as Tr>::A) -> &'a u8 {
 fn get_static<'a>(x: <Wrap<'a> as Tr>::A) -> &'static u8 {
     x.0
 }
+
+fn field(_: &dyn std::fmt::Debug) {}
+
+fn mapped_rows(args: &[String]) {
+    struct Rows<I>(I);
+    impl<I: Iterator + Clone> std::fmt::Debug for Rows<I>
+    where I::Item: std::fmt::Debug {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_list().entries(self.0.clone()).finish()
+        }
+    }
+    field(&Rows(args.iter().map(|arg| arg.as_str())));
+}
+
+fn mapped_rows_escape(args: &[String]) {
+    struct Rows<I>(I);
+    impl<I: Iterator<Item = &'static str>> std::fmt::Debug for Rows<I> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(\"rows\")
+        }
+    }
+    field(&Rows(args.iter().map(|arg| arg.as_str())));
+}
 ";
 
 fn shown(item: &str, v: &BorrowVerdict<'_>) -> String {
@@ -121,7 +144,7 @@ fn closure_and_projection_signatures_are_laid_and_checked() {
 
     // Print every verdict first, so one run shows them all, whichever assertion fails.
     let mut verdicts = Vec::new();
-    for n in ["user", "user_keeps", "peek", "get", "get_static"] {
+    for n in ["user", "user_keeps", "peek", "get", "get_static", "mapped_rows", "mapped_rows_escape"] {
         let b = find(n);
         let (types, v) = world.check_borrows(b, heap.alloc());
         let line = shown(text_of(b), &v);
@@ -130,13 +153,13 @@ fn closure_and_projection_signatures_are_laid_and_checked() {
     }
     let of = |n: &str| verdicts.iter().find(|row| row.0 == n).expect("checked above");
 
-    for n in ["user", "peek"] {
+    for n in ["user", "peek", "mapped_rows"] {
         let (_, types, checked, found, line) = of(n);
         assert!(*types, "`{n}`: its types are not clean: {line}");
         assert!(*checked, "`{n}` not borrow-checked (refused): {line}");
         assert_eq!(*found, 0, "ORACLE `{n}`: rustc accepts it: {line}");
     }
-    for n in ["user_keeps", "get_static"] {
+    for n in ["user_keeps", "get_static", "mapped_rows_escape"] {
         let (_, types, checked, found, line) = of(n);
         assert!(*types, "CONTROL `{n}`: its types are not clean: {line}");
         assert!(*checked, "CONTROL `{n}` not borrow-checked (refused): {line}");
