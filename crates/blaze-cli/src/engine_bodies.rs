@@ -66,6 +66,7 @@ use blaze_own::{SharedAlloc, Vec};
 use blaze_own::cap::Vec as CapVec;
 use crate::guarded::Scratch;
 use blaze_scope::crate_env::EnvLent;
+use blaze_scope::expansion_records::StretchBump;
 use blaze_scope::items_record::ItemsRecord;
 use blaze_world::crate_list::CrateGraph;
 use bstd::clock::Clock;
@@ -81,6 +82,7 @@ use crate::body_types::Kept;
 use crate::engine_body_plan::{BodyClaim, BodyIs, Decision, FileClaim, FileIs, NO_CLAIM, NO_UNIT, Reach, TaskRow};
 use blaze_drive::view::{Production, ViewKey, ViewPlan, at_view};
 use crate::engine_check::EngineCheckError;
+use crate::engine_head_consts::PreparedStretch;
 use crate::engine_head_notes::{Cause, RootKind, Step, leak, root_cause};
 use crate::engine_memory::InStretch;
 use crate::engine_members_record::{EveryMember, SetupInputs, StandingMembers};
@@ -89,6 +91,7 @@ use crate::engine_records::EngineRecords;
 use crate::engine_scope_reads::ReadGrains;
 use crate::engine_tasks::{Outlined, WHOLE};
 use crate::fetch::FetchEnv;
+use crate::front_load::with_scratch_bump;
 use crate::run_names::Crate;
 use crate::store::StoreSnapshot;
 use crate::work;
@@ -2458,7 +2461,8 @@ fn execute_member_job<'f, 'r, 'snap>(
     }
 
     let group = job.group_at.and_then(|at| usize::try_from(at).ok()).and_then(|at| ctx.groups.get(at));
-    let env = match env_in(group.and_then(|group| group.env), member_frame) {
+    let stretch_bump = StretchBump::from_stretch(blaze_own::Bump::of(member_frame));
+    let env = match env_in(group.and_then(|group| group.env), stretch_bump) {
         Ok(env) => env,
         Err(why) => {
             out.status = MemberJobStatus::EnvironmentFailed(why);
@@ -2486,6 +2490,7 @@ fn execute_member_job<'f, 'r, 'snap>(
             None,
             ctx.clock,
             member_frame,
+            stretch_bump,
             worker_g,
         )
     });
@@ -4945,30 +4950,32 @@ impl core::fmt::Display for LabelLost {
 fn file_labels<'f>(cx: &Cx, root: &Dir<ReadWrite>, outlined: &[crate::engine_tasks::Outlined<'_>], file: u32, frame: &'f Frame) -> Result<blaze_own::BTreeMap<Name, &'f str, &'f Frame>, LabelLost> {
     let one = outlined.get(file as usize).ok_or(LabelLost::NoOutline { file })?;
     let path = core::str::from_utf8(&one.path).map_err(|_| LabelLost::NotText)?;
-    let mut bytes = bstd::mem::Bytes::new_in(frame, "a source file whose refused bodies are named");
-    crate::sweep::read_checkout_file(cx, root, path, &mut bytes).map_err(|err| match err {
-        crate::work::Unread::Path(error) => LabelLost::Path(error),
-        crate::work::Unread::Fs(error) => LabelLost::Read(error),
-        crate::work::Unread::Text(_) | crate::work::Unread::Changed => LabelLost::NotText,
-    })?;
-    let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| LabelLost::NotText)?;
-    let edition = work::FileEdition::from_byte(one.edition).ok_or(LabelLost::NoEdition { byte: one.edition })?;
-    let erased = blaze_own::Erased::new(frame);
-    let outline = crate::multi_target::outline(text, edition, erased.handle());
-    let mut found = blaze_own::BTreeMap::new_in(frame);
-    for item in outline.items().iter() {
-        if work::checked_body(&outline, item).is_none() && !work::expansion_entry(&outline, item, text) {
-            continue;
+    blaze_mem::frame::task(blaze_mem::Tag::Parse, |scratch| {
+        let mut bytes = bstd::mem::Bytes::new_in(scratch, "a source file whose refused bodies are named");
+        crate::sweep::read_checkout_file(cx, root, path, &mut bytes).map_err(|err| match err {
+            crate::work::Unread::Path(error) => LabelLost::Path(error),
+            crate::work::Unread::Fs(error) => LabelLost::Read(error),
+            crate::work::Unread::Text(_) | crate::work::Unread::Changed => LabelLost::NotText,
+        })?;
+        let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| LabelLost::NotText)?;
+        let edition = work::FileEdition::from_byte(one.edition).ok_or(LabelLost::NoEdition { byte: one.edition })?;
+        let erased = blaze_own::Erased::new(scratch);
+        let outline = crate::multi_target::outline(text, edition, erased.handle());
+        let mut found = blaze_own::BTreeMap::new_in(frame);
+        for item in outline.items().iter() {
+            if work::checked_body(&outline, item).is_none() && !work::expansion_entry(&outline, item, text) {
+                continue;
+            }
+            let shown = crate::item_name::shown_name(item, text);
+            let label = match shown.is_empty() {
+                false => bstd::mem::format_in!(frame, "{shown}"),
+                true => bstd::mem::format_in!(frame, "{{a macro call}}"),
+            };
+            let label: &'f str = label.into_bump_str();
+            found.entry(work::body_name(one.name, &outline, item, text)).or_insert(label);
         }
-        let shown = crate::item_name::shown_name(item, text);
-        let label = match shown.is_empty() {
-            false => bstd::mem::format_in!(frame, "{shown}"),
-            true => bstd::mem::format_in!(frame, "{{a macro call}}"),
-        };
-        let label: &'f str = label.into_bump_str();
-        found.entry(work::body_name(one.name, &outline, item, text)).or_insert(label);
-    }
-    Ok(found)
+        Ok(found)
+    })
 }
 
 /// Only used within the immutable outline slice of one setup phase.
@@ -5657,7 +5664,7 @@ enum CachedDepData {
 struct CachedDepFile {
     world_at: usize,
     index: u32,
-    edition: u8,
+    edition: u16,
     text_len: usize,
     text_digest: ContentId,
     surface: ContentId,
@@ -5814,12 +5821,12 @@ impl DependencyFiles {
         false
     }
 
-    fn slot_hash(world_at: usize, index: u32, edition: u8) -> usize {
+    fn slot_hash(world_at: usize, index: u32, edition: u16) -> usize {
         let idx = usize::try_from(index).unwrap_or(0);
         world_at.wrapping_mul(0x9E37_79B9) ^ idx.wrapping_mul(0x85EB_CA6B) ^ usize::from(edition)
     }
 
-    fn matches(cached: &CachedDepFile, world_at: usize, index: u32, ed: u8, text_len: usize, digest: Option<ContentId>) -> bool {
+    fn matches(cached: &CachedDepFile, world_at: usize, index: u32, ed: u16, text_len: usize, digest: Option<ContentId>) -> bool {
         cached.world_at == world_at
             && cached.index == index
             && cached.edition == ed
@@ -5833,7 +5840,7 @@ impl DependencyFiles {
         hash: usize,
         world_at: usize,
         index: u32,
-        ed: u8,
+        ed: u16,
         text_len: usize,
         digest: Option<ContentId>,
     ) -> Option<&'n CachedDepFile> {
@@ -5901,7 +5908,7 @@ impl DependencyFiles {
         shared_lookup: Option<(Option<&Clock>, Option<&Cx>, blaze_own::Bump<'n>)>,
     ) -> Result<Option<blaze_scope::items_record::CurrentFile<'n>>, blaze_scope::items_record::ItemsRecordError> {
         let edition = edition.into();
-        let ed = edition.byte();
+        let ed = crate::front_load::pack_edition(edition);
         let hash = Self::slot_hash(world_at, index, ed);
         let check_surface = self.check_slot_surface();
         // 1. In-phase lock-free cache: skips even re-hashing immutable pack file text on repeat asks,
@@ -5990,25 +5997,18 @@ impl DependencyFiles {
         bump: blaze_own::Bump<'n>,
     ) -> Result<ColdDepOutline<'n>, blaze_scope::items_record::ItemsRecordError> {
         let edition = edition.into();
-        let ed = edition.byte();
+        let ed = crate::front_load::pack_edition(edition);
         let digest = digest.unwrap_or_else(|| ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes()));
         let cas_key = crate::front_load::pack_file_items_key(edition, digest);
         let allow_mismatched = self.allow_mismatched_publish();
-        blaze_mem::frame::task(bstd::mem::Tag::Parse, |scratch| -> Result<ColdDepOutline<'n>, blaze_scope::items_record::ItemsRecordError> {
-            let erased = blaze_own::Erased::new(scratch);
-            let alloc = erased.handle();
-            let outline = blaze_zir::file_items::outline_with_extensions(
-                text, edition.syntax, blaze_zir::Bodies::Skipped, edition.extensions(text), alloc,
-            );
-            let raw = outline.to_file_items(text, digest, alloc)
-                .map_err(|why| blaze_scope::items_record::ItemsRecordError::FileItemsBuild { file: index, why })?;
-            let surface = outline.surface();
+        with_scratch_bump(blaze_mem::Tag::Parse, |scratch| {
+            let (surface, raw) = crate::front_load::encode_file_items(index, text, edition, digest, scratch)?;
             if surface != expected_surface && !allow_mismatched {
                 let view = blaze_surface::FileItemsView::read(blaze_scope::resolve::aligned(&raw, bump))
                     .map_err(|why| blaze_scope::items_record::ItemsRecordError::FileItemsRead { file: index, why })?;
                 return Ok(ColdDepOutline::Uncached(blaze_scope::items_record::CurrentFile { view, text, surface }));
             }
-            let head = crate::front_load::pack_file_items_head(cas_key, digest, surface, raw.len(), alloc);
+            let head = crate::front_load::pack_file_items_head(cas_key, digest, surface, raw.len(), scratch.alloc());
             let record = crate::front_load::OwnedPackRecord::from_record(&head, &raw, self.heap.shared());
             record.file_items(index)?;
             Ok(ColdDepOutline::Publish(CachedDepFile {
@@ -6169,7 +6169,6 @@ struct BodiesLoad<'n> {
     dep_files: &'n DependencyFiles,
     snapshot: &'n StoreSnapshot,
     clock: &'n Clock,
-    alloc: blaze_own::Alloc<'n>,
 }
 
 impl<'n> blaze_ladder::front2::source::Load<'n> for BodiesLoad<'n> {
@@ -6222,75 +6221,83 @@ impl<'n> blaze_ladder::front2::source::Load<'n> for BodiesLoad<'n> {
         bump: blaze_own::Bump<'n>,
     ) -> Result<Option<blaze_scope::items_record::CurrentFile<'n>>, blaze_scope::items_record::ItemsRecordError> {
         let Some(package) = self.packages.get(krate) else { return Ok(None) };
-        let Some(full) = path.in_package(package, self.alloc) else { return Ok(None) };
-        if let Some(real) = full.strip_prefix("/0/")
-            && (!self.has_unread_outlines || crate::job_texts::checkout_outline(self.outlines, real, None, self.alloc).is_some())
-        {
-            return self.inner.file_items(krate, index, path, surface, syntax, blaze, bump);
-        }
-        let Some(text) = blaze_scope::resolve::SourceTexts::read(self.texts, krate, &full) else {
-            return Ok(None);
-        };
-        // Packed dependency sources (`!full.starts_with("/0/")`) come from immutable packs, so
-        // `DependencyFiles` only hashes `text` on first outline miss. Unread checkout files
-        // (`/0/...`) still hash and check `unread_digests` against the request's initial sweep.
-        let digest = if let Some(real) = full.strip_prefix("/0/") {
-            let digest = self.texts.checkout_digest(real).unwrap_or_else(|| ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes()));
-            if let Some(digests) = self.unread_digests {
-                let find = |path: &str| digests.binary_search_by(|(p, _)| p.as_str().cmp(path)).ok().and_then(|i| digests.get(i)).map(|row| row.1);
-                let expected = find(real).or_else(|| {
-                    let stem = crate::sweep::module_slot_stem(real)?;
-                    let alloc = self.alloc;
-                    with alloc = alloc {
-                        let mut slot = crate::guarded::guard(blaze_own::cap::String::from_str(stem), alloc);
-                        slot.0.push_str(".rs");
-                        find(slot.0.as_str())
-                    }
-                });
-                if let Some(saw) = expected
-                    && saw != digest
-                    && let Some(key) = self.crates.key(krate)
-                {
-                    return Err(blaze_scope::items_record::ItemsRecordError::Stale {
-                        krate: key,
-                        file: Some(index),
-                        call: None,
-                        saw,
-                        found: digest,
-                    });
-                }
+        with_scratch_bump(blaze_mem::Tag::Parse, |scratch| {
+            let alloc = scratch.alloc();
+            let Some(full) = path.in_package(package, alloc) else { return Ok(None) };
+            let edition = work::FileEdition { syntax, blaze };
+            if let Some(real) = full.strip_prefix("/0/")
+                && (!self.has_unread_outlines || crate::job_texts::checkout_outline(self.outlines, real, None, alloc).is_some())
+            {
+                return self.inner.file_items_in(krate, index, &full, surface, edition, bump, scratch);
             }
-            Some(digest)
-        } else {
-            // Packed dependency sources carry a verified BLAKE3 digest in the pack footer: thread
-            // it straight into `DependencyFiles` so cold misses skip re-hashing ~430 MB of text.
-            crate::front_load::pack_entry_digest(self.texts, &full)
-        };
-        let Some(&world_at) = self.world_ats.get(krate) else {
-            return blaze_scope::items_record::CurrentFile::from_text_with_edition(index, text, syntax, blaze, bump).map(Some);
-        };
-        let pin = if full.starts_with("/0/") {
-            DepFilePin::LocalOnly
-        } else if CrateGraph::toolchain(self.list, world_at) {
-            DepFilePin::Toolchain
-        } else {
-            DepFilePin::MemberRow
-        };
-        self.dep_files
-            .get_or_outline_with_cx(
-                self.snapshot,
-                world_at,
-                index,
-                text,
-                digest,
-                surface,
-                work::FileEdition { syntax, blaze },
-                pin,
-                Some(self.clock),
-                Some(self.texts.cx),
-                bump,
-            )
-            .map(Some)
+            // The planner stores the package edition. Cold parses additionally enable .bl syntax.
+            let edition = edition.for_path(&full);
+            let Some(text) = blaze_scope::resolve::SourceTexts::read(self.texts, krate, &full) else {
+                return Ok(None);
+            };
+            // Packed dependency sources (`!full.starts_with("/0/")`) come from immutable packs, so
+            // `DependencyFiles` only hashes `text` on first outline miss. Unread checkout files
+            // (`/0/...`) still hash and check `unread_digests` against the request's initial sweep.
+            let checkout_digest = if let Some(real) = full.strip_prefix("/0/") {
+                let digest = self.texts.checkout_digest(real).unwrap_or_else(|| ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes()));
+                if let Some(digests) = self.unread_digests {
+                    let find = |path: &str| digests.binary_search_by(|(p, _)| p.as_str().cmp(path)).ok().and_then(|i| digests.get(i)).map(|row| row.1);
+                    let expected = find(real).or_else(|| {
+                        let stem = crate::sweep::module_slot_stem(real)?;
+                        with alloc = alloc {
+                            let mut slot = crate::guarded::guard(blaze_own::cap::String::from_str(stem), alloc);
+                            slot.0.push_str(".rs");
+                            find(slot.0.as_str())
+                        }
+                    });
+                    if let Some(saw) = expected
+                        && saw != digest
+                        && let Some(key) = self.crates.key(krate)
+                    {
+                        return Err(blaze_scope::items_record::ItemsRecordError::Stale {
+                            krate: key,
+                            file: Some(index),
+                            call: None,
+                            saw,
+                            found: digest,
+                        });
+                    }
+                }
+                Some(digest)
+            } else {
+                None
+            };
+            let Some(&world_at) = self.world_ats.get(krate) else {
+                // A standalone CurrentFile uses FILE_DOMAIN, while pack footers contain plain BLAKE3.
+                let digest = checkout_digest.unwrap_or_else(|| ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes()));
+                return crate::front_load::outline_current_file(
+                    index, text, edition, digest, scratch, StretchBump::from_stretch(bump),
+                ).map(Some);
+            };
+            let digest = checkout_digest.or_else(|| crate::front_load::pack_entry_digest(self.texts, &full));
+            let pin = if full.starts_with("/0/") {
+                DepFilePin::LocalOnly
+            } else if CrateGraph::toolchain(self.list, world_at) {
+                DepFilePin::Toolchain
+            } else {
+                DepFilePin::MemberRow
+            };
+            self.dep_files
+                .get_or_outline_with_cx(
+                    self.snapshot,
+                    world_at,
+                    index,
+                    text,
+                    digest,
+                    surface,
+                    edition,
+                    pin,
+                    Some(self.clock),
+                    Some(self.texts.cx),
+                    bump,
+                )
+                .map(Some)
+        })
     }
 
     fn expansion(&self, krate: usize, call: ItemKey) -> Option<blaze_ladder::front2::source::LoadedExpansion<'n>> {
@@ -6387,6 +6394,7 @@ fn open_stretch_records<'n>(
     expansion_cache: Option<&'n crate::front_load::SharedExpansionCache>,
     clock: &'n Clock,
     frame: &'n Frame,
+    stretch: StretchBump<'n>,
     g: blaze_own::Alloc<'static>,
 ) -> crate::run_names::Opened<'n> {
     use core::cell::RefCell;
@@ -6427,9 +6435,9 @@ fn open_stretch_records<'n>(
         },
         frame,
     ));
-    let storage = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(blaze_own::Erased::new(frame), frame));
-    let alloc = storage.handle();
-    let mut load_val = crate::front_load::StoreLoad::from_crates(from, packages, texts, Some(snapshot), Some(expansion_keys), Some(outlines), storage.bump(), alloc);
+    let mut load_val = crate::front_load::StoreLoad::from_crates_in_stretch(
+        from, packages, texts, Some(snapshot), Some(expansion_keys), Some(outlines), stretch, stretch.alloc(),
+    );
     if let Some(cache) = expansion_cache {
         load_val = load_val.with_expansion_cache(cache);
     }
@@ -6438,7 +6446,7 @@ fn open_stretch_records<'n>(
         frame,
     ));
     let bodies_load: &'n BodiesLoad<'n> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(
-        BodiesLoad { scope_ids: &columns.ids, names_keys, inner: load, crates: from, texts, world_ats, packages, list, outlines, has_unread_outlines, unread_digests, dep_files, snapshot, clock, alloc },
+        BodiesLoad { scope_ids: &columns.ids, names_keys, inner: load, crates: from, texts, world_ats, packages, list, outlines, has_unread_outlines, unread_digests, dep_files, snapshot, clock },
         frame,
     ));
     let log: &'n blaze_ladder::front2::source::Log<'n> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(
@@ -11310,7 +11318,7 @@ struct LazyBodySeed<'k, 'ht, 'hs: 'n, 'r, 'm, 'n, 't> {
     evaluated: &'n Recorder<'n>,
     lang_crates: &'t [usize],
     frame: &'n Frame,
-    prepared: &'n blaze_scope::prepares::Prepares<'n>,
+    prepared: PreparedStretch<'n>,
     g: blaze_own::Alloc<'static>,
     freeze_alloc: blaze_own::Alloc<'static>,
     freeze_reset: &'r blaze_ladder::front2::tables::head::FreezeReset<'r, 'm>,
@@ -11523,10 +11531,10 @@ where
     // impl table's notes, the evaluator's sink and the constants' lists were placed in the frame
     // but grew on the process heap (`g`), never freed until the request ended: the Bodies
     // stage's growth on a 700-crate workspace (engine_bodies.rs memory table, lane BD1).
-    let fb = frame.alloc(blaze_own::Erased::new(frame)).bump();
-    let fa = fb.alloc();
+    let stretch_bump = StretchBump::from_stretch(blaze_own::Bump::of(frame));
+    let fa = stretch_bump.alloc();
     let scope = Some((shared, group));
-    let env = match env_in(group.env, frame) {
+    let env = match env_in(group.env, stretch_bump) {
         Ok(env) => env,
         Err(error) => return driver.refuse_current(leak(g, format_args!("its member's environment did not copy into the run: {error:?} (blaze-scope crate_env.rs `EnvLent::copy_in`)")), scope, local_mem, clock, alloc),
     };
@@ -11552,6 +11560,7 @@ where
         Some(shared.expansion_cache),
         clock,
         frame,
+        stretch_bump,
         g,
     );
     let opened = open_records();
@@ -11562,9 +11571,9 @@ where
     let shared_any: Option<&'n blaze_ladder::front2::buckets::SharedAnyFilter> = if group.bodies >= 2 {
         match group
             .shared_any
-            .get_or_make(cx, |_| {
+            .get_or_make(cx, |_| with_scratch_bump(blaze_mem::Tag::Nameres, |scratch| {
                 let n = opened.records.crate_count();
-                let mut linked = blaze_own::Vec::with_capacity_in(n, fa);
+                let mut linked = blaze_own::Vec::with_capacity_in(n, scratch.alloc());
                 for krate in 0..n {
                     if !blaze_ladder::front2::linked::links_unit(
                         krate == 0,
@@ -11589,7 +11598,7 @@ where
                     }
                 };
                 Ok::<_, Infallible>(filter)
-            }) {
+            })) {
             Ok(filter) => filter.as_ref(),
             // The maker is infallible, so the wait was stopped. Leave the work owed.
             Err(why) => return driver.refuse_current::<R>(
@@ -11672,7 +11681,10 @@ where
                 }
             }
         }
-        match blaze_ladder::front2::tables::task::StretchFront::new(tables, fa, shared.heap.shared()) {
+        let built = with_scratch_bump(blaze_mem::Tag::Nameres, |scratch| {
+            blaze_ladder::front2::tables::task::StretchFront::new(tables, scratch.alloc(), shared.heap.shared())
+        });
+        match built {
             Ok(front) => {
                 if let Some(key) = front_key
                     && stretch_front_reads_in_lang_crates(group, &front)
@@ -11748,7 +11760,7 @@ where
     let freeze_exhausted: core::cell::Cell<Option<(usize, usize)>> = core::cell::Cell::new(None);
     // The same preparation table serves bodies and their dependency constants. ScopedBy
     // calls Tables::macro_at (including the definition text read) before probing this table.
-    let prepared = blaze_scope::prepares::Prepares::new_in(fb);
+    let prepared = PreparedStretch::new(stretch_bump);
     let seed_owner: Option<LazyBodySeed<'_, '_, '_, '_, '_, '_, '_>> = stretch_heads.as_ref().map(|table| LazyBodySeed {
         names: opened.records,
         heads: table,
@@ -11794,9 +11806,9 @@ where
                 load: opened.load,
                 sources: &opened.sources.0,
                 script: env.and_then(blaze_scope::crate_env::CrateEnv::script),
-                prepares: prepared,
+                prepares: prepared.as_prepares(),
                 g,
-                fb,
+                stretch: stretch_bump,
                 inner: core::cell::OnceCell::new(),
             });
             lazy as &'n (dyn blaze_ladder::front2::locals::BodyScopes + 'n)
@@ -11818,7 +11830,7 @@ where
     } else {
         None
     };
-    let body_frame = BodyFrame { frame, alloc: g, plant_drop: None, cost: Some(cost), needs: NeedsMet::First, heads: seed.map(|s| s as &dyn HeadSeed<'_>), sources: Some(opened.sources), goals: goals_ref, prepared: Some(prepared), front: front_ref, body_scopes: body_scopes_ref };
+    let body_frame = BodyFrame { frame, alloc: g, plant_drop: None, cost: Some(cost), needs: NeedsMet::First, heads: seed.map(|s| s as &dyn HeadSeed<'_>), sources: Some(opened.sources), goals: goals_ref, prepared: Some(prepared.as_prepares()), front: front_ref, body_scopes: body_scopes_ref };
     // Each crate's listing from the request's table (engine_heads.rs `Listings`): made once a
     // request, not once a stretch that places a read in it.
     let set_lang = clock.now();
@@ -13172,13 +13184,13 @@ fn absent_entry_with<'n>(
     }
 }
 
-/// A member's lent environment copied into `frame` (no allocator of the lending thread is
+/// A member's lent environment copied into the stretch (no allocator of the lending thread is
 /// called here, crate_env.rs `EnvLent`), as body_types.rs does for its workers.
-fn env_in<'l: 'n, 'n>(lent: Option<EnvLent<'_, 'l>>, frame: &'n Frame) -> Result<Option<&'n blaze_scope::crate_env::CrateEnv<'n>>, blaze_build_script::outputs::RecordError> {
+fn env_in<'l: 'n, 'n>(lent: Option<EnvLent<'_, 'l>>, stretch: StretchBump<'n>) -> Result<Option<&'n blaze_scope::crate_env::CrateEnv<'n>>, blaze_build_script::outputs::RecordError> {
     let Some(lent) = lent else { return Ok(None) };
-    let erased: &'n blaze_own::Erased<&'n Frame> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(blaze_own::Erased::new(frame), frame));
-    let env = lent.copy_in(erased.bump())?;
-    Ok(Some(&*blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(env, frame))))
+    let bump = stretch.retained_bump();
+    let env = lent.copy_in(bump)?;
+    Ok(Some(&*bump.alloc_val(env)))
 }
 
 /// The stretch's evaluator appends distinct keys. Place just the new suffix, retaining at most
@@ -13525,7 +13537,7 @@ fn collect_mod_blooms<'n, 's, S: NamesSource<'n>>(
 /// D189 `HeldBodiesRecord` (`BZHB` v2) and `TreeRecord` (`BZMT` v6) sidecars (via
 /// [`crate::engine_body_plan::OpenedHeldBodies::solve_body_scope`] ->
 /// `blaze_scope::body_scope::body_scope_from_records`), memoizing decoded `BodyScopeView`s in
-/// `bump` without retaining in-memory `CrateNames`.
+/// the stretch without retaining in-memory `CrateNames`.
 pub(crate) struct RecordBodyScopes<'a, S> {
     held: crate::engine_body_plan::OpenedHeldBodies<'a>,
     host: &'a blaze_scope::resolve::RecordHost<'a>,
@@ -13534,8 +13546,7 @@ pub(crate) struct RecordBodyScopes<'a, S> {
     source: usize,
     sources: &'a S,
     prepares: &'a blaze_scope::prepares::Prepares<'a>,
-    hook: blaze_scope::task::ScratchHook<'a>,
-    bump: blaze_own::Bump<'a>,
+    stretch: StretchBump<'a>,
     memo: core::cell::RefCell<
         blaze_hash::HashMap<
             ItemKey,
@@ -13556,10 +13567,9 @@ impl<'a, S: blaze_scope::resolve::SourceTexts<'a>> RecordBodyScopes<'a, S> {
         source: usize,
         sources: &'a S,
         prepares: &'a blaze_scope::prepares::Prepares<'a>,
-        hook: blaze_scope::task::ScratchHook<'a>,
-        bump: blaze_own::Bump<'a>,
+        stretch: StretchBump<'a>,
     ) -> Self {
-        let alloc = bump.alloc();
+        let alloc = stretch.alloc();
         Self {
             held,
             host,
@@ -13568,8 +13578,7 @@ impl<'a, S: blaze_scope::resolve::SourceTexts<'a>> RecordBodyScopes<'a, S> {
             source,
             sources,
             prepares,
-            hook,
-            bump,
+            stretch,
             memo: core::cell::RefCell::new(blaze_hash::HashMap::new_in(alloc)),
             refusals: core::cell::RefCell::new(with alloc = alloc { Scratch::new() }),
         }
@@ -13585,7 +13594,8 @@ impl<'a, S: blaze_scope::resolve::SourceTexts<'a>> RecordBodyScopes<'a, S> {
         body: ItemKey,
     ) -> Result<&'a blaze_scope::body_scope::BodyScopeView<'a>, blaze_ladder::front2::locals::NoBodyScope> {
         use blaze_ladder::front2::locals::NoBodyScope;
-        let alloc = self.bump.alloc();
+        let alloc = self.stretch.alloc();
+        let bump = self.stretch.retained_bump();
         let scope = match self.held.solve_body_scope(
             self.host,
             body,
@@ -13594,8 +13604,12 @@ impl<'a, S: blaze_scope::resolve::SourceTexts<'a>> RecordBodyScopes<'a, S> {
             self.source,
             self.sources,
             self.prepares,
-            self.hook,
-            self.bump,
+            &|work| {
+                blaze_mem::frame::task(blaze_mem::Tag::Nameres, |frame| work(blaze_own::Arena::of_frame(frame)));
+                blaze_scope::task::Scratch::Reset
+            },
+            // The solver ties the host, prepared macros and retained refusals to this arena.
+            bump,
         ) {
             Ok(Some(scope)) => scope,
             Ok(None) => return Err(NoBodyScope::NotHeld),
@@ -13604,11 +13618,14 @@ impl<'a, S: blaze_scope::resolve::SourceTexts<'a>> RecordBodyScopes<'a, S> {
                 return Err(NoBodyScope::Refused);
             }
         };
-        let bytes = scope.write(alloc).map_err(|_| NoBodyScope::Unwritable)?;
-        let aligned_bytes = blaze_scope::resolve::aligned(&bytes, self.bump);
+        // The memo borrows the aligned record. Discard the writer's growable buffer.
+        let aligned_bytes = with_scratch_bump(blaze_mem::Tag::Nameres, |scratch| {
+            let bytes = scope.write(scratch.alloc()).map_err(|_| NoBodyScope::Unwritable)?;
+            Ok::<_, NoBodyScope>(blaze_scope::resolve::aligned(&bytes, bump))
+        })?;
         let view = blaze_scope::body_scope::BodyScopeView::read(aligned_bytes, alloc)
             .map_err(|_| NoBodyScope::Unreadable)?;
-        Ok(self.bump.alloc_val(view))
+        Ok(bump.alloc_val(view))
     }
 }
 
@@ -13637,7 +13654,6 @@ trait MemberSnapshot: Send + Sync {
     fn inputs<'n>(
         &'n self,
         records: &'n blaze_ladder::front2::source::Records<'n>,
-        scratch: blaze_own::Bump<'n>,
     ) -> Result<ScopeInputs<'n>, &'static str>;
 }
 
@@ -13688,23 +13704,26 @@ impl MemberSnapshot for CrateSnapshot<'_, '_, '_> {
     fn inputs<'n>(
         &'n self,
         records: &'n blaze_ladder::front2::source::Records<'n>,
-        scratch: blaze_own::Bump<'n>,
     ) -> Result<ScopeInputs<'n>, &'static str> {
         let arena = self.arena()?;
         let own = self.group.crates.own().ok_or("held scope missing its own crate")?;
         let items = records.items_record(0).ok_or("held scope missing its items record")?;
         let shown_from = self.group.list.shown_from(own.world_at);
-        let files = self.scopes.files(arena, items.files(), own.records.edition, shown_from, |idx| {
-            let row = items.file_surface(idx)
-                .map_err(|why| leak(self.heap.alloc(), format_args!("held scope file row {idx} failed: {why:?}")))?
-                .ok_or("held scope file index missing from its items record")?;
-            let text = records.try_file_now(0, idx)
-                .map_err(|why| leak(self.heap.alloc(), format_args!("held scope file {idx} failed: {why:?}")))?;
-            let path = match row.path.in_package(shown_from, scratch.alloc()) {
-                Some(joined) => scratch.alloc_str(joined.as_str()),
-                None => row.path.as_str(),
-            };
-            Ok((path, text))
+        // CrateBodyScopes copies paths and text into its shared arena before returning.
+        let files = blaze_mem::frame::task(blaze_mem::Tag::Nameres, |frame| {
+            let scratch = blaze_own::Bump::of(frame);
+            self.scopes.files(arena, items.files(), own.records.edition, shown_from, |idx| {
+                let row = items.file_surface(idx)
+                    .map_err(|why| leak(self.heap.alloc(), format_args!("held scope file row {idx} failed: {why:?}")))?
+                    .ok_or("held scope file index missing from its items record")?;
+                let text = records.try_file_now(0, idx)
+                    .map_err(|why| leak(self.heap.alloc(), format_args!("held scope file {idx} failed: {why:?}")))?;
+                let path = match row.path.in_package(shown_from, scratch.alloc()) {
+                    Some(joined) => &*scratch.alloc_str(joined.as_str()),
+                    None => row.path.as_str(),
+                };
+                Ok((path, text))
+            })
         })?;
         let deps = self.scopes.dependencies(arena, self.group.crates.len(), |idx| {
             match &self.group.crates {
@@ -13730,7 +13749,7 @@ struct LazyRecordBodyScopes<'n, 'f, 'r> {
     script: Option<blaze_build_script::outputs::OutputsRef<'n>>,
     prepares: &'n blaze_scope::prepares::Prepares<'n>,
     g: blaze_own::Alloc<'static>,
-    fb: blaze_own::Bump<'n>,
+    stretch: StretchBump<'n>,
     inner: core::cell::OnceCell<Result<RecordBodyScopes<'n, crate::job_texts::JobTexts<'n>>, &'static str>>,
 }
 
@@ -13745,8 +13764,8 @@ where
         let items = self.records.items_record(0).ok_or("held scope missing its items record")?;
         let world_at = own.world_at;
         let shown_from = self.group.list.shown_from(world_at);
-        let alloc = self.fb.alloc();
-        let ScopeInputs { files, deps } = self.snapshot.inputs(self.records, self.fb)?;
+        let alloc = self.stretch.alloc();
+        let ScopeInputs { files, deps } = self.snapshot.inputs(self.records)?;
 
         // Share checked file snapshots. Expansion reads have a private memo because the front-end
         // loader populates its origin parts on its own first read of each expansion.
@@ -13757,15 +13776,16 @@ where
             alloc,
             move |index, _, _, _, _| items.current_file(index).map(Some),
         );
-        let expansions = self.fb.alloc_val(crate::front_load::OwnExpansionSlices(self.load));
-        let host = self.fb.alloc_val(
+        let bump = self.stretch.retained_bump();
+        let expansions = bump.alloc_val(crate::front_load::OwnExpansionSlices(self.load));
+        let host = bump.alloc_val(
             blaze_scope::resolve::RecordHost::new(
                 names,
                 host_items,
                 self.held.tree_bytes(),
                 expansions,
                 files,
-                self.fb,
+                bump,
             )
             .map_err(|why| leak(self.g, format_args!("held scope tree could not be read: {why:?}")))?,
         );
@@ -13785,8 +13805,7 @@ where
             0,
             self.sources,
             self.prepares,
-            &blaze_scope::task::Scratch::kept,
-            self.fb,
+            self.stretch,
         ))
     }
 }
@@ -13950,6 +13969,21 @@ mod worker_frame_caps_tests {
             .expect("repeat warm get_or_outline");
         assert_eq!(repeat_file.surface, cold_file.surface);
         assert_eq!(repeat_file.view.len(), cold_file.view.len());
+
+        // A .bl file enables the same extensions under distinct Rust syntax editions.
+        let mixed = DependencyFiles::new(heap);
+        for syntax in [ed, blaze_surface::Edition::E2024] {
+            let edition = work::FileEdition::from(syntax).for_path("mixed.bl");
+            let surface = blaze_zir::file_items::outline_with_extensions(
+                text, syntax, blaze_zir::Bodies::Skipped, edition.extensions(text), alloc,
+            ).surface();
+            let file = mixed.get_or_outline_with_cx(
+                &warm_snap, 1, 0, text, None, surface, edition, DepFilePin::Toolchain, None, None, bump,
+            ).expect("mixed syntax dependency");
+            assert_eq!(file.surface, surface);
+        }
+        let slots = mixed.small.get().expect("mixed syntax entries");
+        assert_eq!(slots.iter().filter_map(|slot| slot.get()).count(), 2);
 
         // Non-toolchain pack file pins into `member_rows` on persist.
         let dep_text = "pub const DEP_VAL: u32 = 42;\n";
@@ -15101,7 +15135,6 @@ mod worker_frame_caps_tests {
         use blaze_scope::graph::Sysroot;
         use blaze_scope::held_bodies_record::write as write_held_bodies;
         use blaze_scope::names_record::{NamesRecord, Verified as VerifiedNames, encode as encode_names};
-        use blaze_scope::prepares::Prepares;
         use blaze_scope::resolve::{BodyDeps, CrateInput, RecordHost, SourceTexts, aligned, resolve_crates};
         use blaze_surface::Namespace;
         use crate::engine_names::BodiesPar;
@@ -15178,7 +15211,8 @@ mod worker_frame_caps_tests {
         );
         let deps = bump.alloc_val(BodyDeps::of_names(&names, 0, alloc));
         let texts_ref = bump.alloc_val(texts);
-        let prepares = Prepares::new_in(bump);
+        let stretch = StretchBump::from_stretch(bump);
+        let prepares = PreparedStretch::new(stretch).as_prepares();
 
         let scopes = RecordBodyScopes::new(
             opened,
@@ -15188,8 +15222,7 @@ mod worker_frame_caps_tests {
             0,
             texts_ref,
             prepares,
-            &blaze_scope::task::Scratch::kept,
-            bump,
+            stretch,
         );
 
         let held_key = c.bodies[0].src.key;
@@ -15199,8 +15232,10 @@ mod worker_frame_caps_tests {
         ));
         let view1 = scopes.of(held_key).expect("BodyScopes::of held body");
         assert!(view1.binding_at(0, Namespace::Types, "Local").flatten().is_some(), "block 0 must bind Local");
+        let retained = frame.used();
         let view2 = scopes.of(held_key).expect("memoized BodyScopes::of");
         assert!(core::ptr::eq(view1, view2), "second call must return memoized BodyScopeView");
+        assert_eq!(frame.used(), retained, "memo hits retain no additional scope data");
         assert_eq!(scopes.refusals(), 0);
 
         let absent = ItemKey(ContentId([0xDD; 32]));

@@ -24,9 +24,9 @@
 //!   expansion_origins.rs, everything before the column). The items the expansion declared are
 //!   the items record's rows already; the directory adds none.
 //!
-//! Form of a record ([`RECORD_FORM`] 1), little-endian: the form u32, the text's length u32, the
-//! column's length u32, a zero u32, the text, zeros to a multiple of 4, the column. Positions in
-//! the column are relative to the text (rule 71).
+//! Form of a record ([`RECORD_FORM`]), little-endian: the form u32, the text's length u32, the
+//! column's length u32, flags u32, then the payload. The raw payload holds the text, zeros to a
+//! multiple of 4, then the column. Positions in the column are relative to the text (rule 71).
 //!
 //! Form of the directory ([`DIRECTORY_FORM`] 4, after the texts section's 3: blaze-cli
 //! names/expansion_texts.rs), little-endian, 16-aligned as a section: the count u32, the form
@@ -160,19 +160,24 @@ fn try_encode_col_delta(column: &[u8], out: &mut Vec<u8>) -> bool using alloc: A
     true
 }
 
-/// Exact inverse of [`try_encode_col_delta`]: reconstructs canonical `OriginColumn` bytes into `dst`.
-fn decode_col_delta(src: &[u8], want_col_len: usize, dst: &mut [u8]) -> Result<(), ExpansionRecordsError> {
+/// Exact inverse of [`try_encode_col_delta`]: reconstructs canonical `OriginColumn` bytes.
+fn decode_col_delta<'s>(src: &[u8], want_col_len: usize, scratch: ScratchBump<'s>) -> Result<&'s [u8], ExpansionRecordsError> {
     let short = || ExpansionRecordsError::Short { what: "an expansion record", len: src.len(), want: want_col_len };
-    if src.len() < COL_HEAD || dst.len() != want_col_len {
+    if src.len() < COL_HEAD {
         return Err(short());
     }
     let row_count = usize::try_from(u32_at(src, 0)).unwrap_or(usize::MAX);
     let mark_count = usize::try_from(u32_at(src, 4)).unwrap_or(usize::MAX);
     let marks_end = mark_count.checked_mul(COL_MARK).and_then(|n| n.checked_add(COL_HEAD)).ok_or_else(short)?;
     let expected = row_count.checked_mul(COL_ROW).and_then(|n| n.checked_add(marks_end)).ok_or_else(short)?;
-    if expected != want_col_len || src.len() < marks_end {
+    // Each row needs at least four varints and one tag. Check before allocating from the header.
+    if expected != want_col_len || src.len() < marks_end || row_count > (src.len() - marks_end) / 5 {
         return Err(short());
     }
+    let mut rebuilt = blaze_own::Vec::try_with_capacity_in(want_col_len, scratch.0)
+        .map_err(|err| ExpansionRecordsError::Zstd(blaze_zstd::ZstdError::Alloc(err)))?;
+    rebuilt.resize(want_col_len, 0u8);
+    let dst = rebuilt.as_mut_slice();
     if let (Some(head_src), Some(head_dst)) = (src.get(..marks_end), dst.get_mut(..marks_end)) {
         head_dst.copy_from_slice(head_src);
     } else {
@@ -235,7 +240,7 @@ fn decode_col_delta(src: &[u8], want_col_len: usize, dst: &mut [u8]) -> Result<(
     if at != src.len() {
         return Err(short());
     }
-    Ok(())
+    Ok(rebuilt.into_bump_slice())
 }
 
 /// The directory's form: 5 deduplicates `record_keys` into a table right after the header and
@@ -303,7 +308,7 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
 }
 
 fn pad4(n: usize) -> usize {
-    (n + 3) & !3
+    n.checked_add(3).map_or(usize::MAX, |end| end & !3)
 }
 
 fn fits(n: usize, what: &'static str) -> Result<u32, ExpansionRecordsError> {
@@ -334,6 +339,84 @@ pub fn key_of(text: &str, column: &[u8]) -> Result<ContentId, ExpansionRecordsEr
 /// The key of the record `bytes`: the digest of its exact stored bytes.
 pub fn record_key(bytes: &[u8]) -> ContentId {
     ContentId::of_domain(&RECORDS, bytes)
+}
+
+/// A scoped frame for decoder work, reclaimed when the read finishes.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct ScratchBump<'s>(blaze_own::Bump<'s>);
+
+impl<'s> ScratchBump<'s> {
+    pub fn from_scoped(bump: blaze_own::Bump<'s>) -> Self {
+        Self(bump)
+    }
+
+    pub fn alloc(&self) -> Alloc<'s> {
+        self.0.alloc()
+    }
+
+    /// Called only after `open_raw` has validated the compressed record header.
+    fn decode(self, bytes: &[u8]) -> Result<ExpansionRecord<'s>, ExpansionRecordsError> {
+        let text_len = usize::try_from(u32_at(bytes, 4)).unwrap_or(usize::MAX);
+        let column_len = usize::try_from(u32_at(bytes, 8)).unwrap_or(usize::MAX);
+        let delta = u32_at(bytes, 12) == FLAG_ZSTD_COL;
+        let want = pad4(text_len).saturating_add(column_len);
+        // Delta-varints take at most ~1.25x the raw column even on pathological inputs.
+        let limits = blaze_zstd::ZstdLimits {
+            most_output_bytes: if delta { want.saturating_add(column_len / 2).saturating_add(64) } else { want },
+            most_window_bytes: 8 << 20,
+            most_frames: 4,
+        };
+        let decoded = blaze_zstd::decompress_in(&bytes[RECORD_HEAD..], limits, self.0).map_err(ExpansionRecordsError::Zstd)?;
+        if !delta && decoded.len() != want {
+            return Err(ExpansionRecordsError::Short { what: "an expansion record", len: decoded.len(), want });
+        }
+        let mut record = ExpansionRecord::from_payload(decoded.into_bump_slice(), text_len)?;
+        if delta {
+            // Borrow the text directly from the decoded stream. Only the column needs rebuilding.
+            record.column = decode_col_delta(record.column, column_len, self)?;
+        }
+        Ok(record)
+    }
+}
+
+/// Storage for data shared across all reads in a heads or bodies stretch.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct StretchBump<'n>(blaze_own::Bump<'n>);
+
+impl<'n> StretchBump<'n> {
+    pub fn from_stretch(bump: blaze_own::Bump<'n>) -> Self {
+        Self(bump)
+    }
+
+    pub fn alloc(&self) -> Alloc<'n> {
+        self.0.alloc()
+    }
+
+    pub fn copy_str(&self, s: &str) -> &'n str {
+        self.0.alloc_str(s)
+    }
+
+    pub fn copy_bytes(&self, bytes: &[u8]) -> &'n [u8] {
+        self.0.alloc_slice_copy(bytes)
+    }
+
+    pub fn retain_expansion(&self, rec: ExpansionRecord<'_>) -> ExpansionRecord<'n> {
+        ExpansionRecord { text: self.copy_str(rec.text), column: self.copy_bytes(rec.column) }
+    }
+
+    /// Only for retained AST, item and table allocations. Never use for decoder scratch.
+    pub fn retained_bump(self) -> blaze_own::Bump<'n> {
+        self.0
+    }
+}
+
+/// Result of opening a record without a decoder or allocator.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OpenedExpansion<'s> {
+    Raw(ExpansionRecord<'s>),
+    NeedsDecode,
 }
 
 /// One expansion record, read where it lies (raw) or decompressed into the reader's frame.
@@ -411,9 +494,8 @@ impl<'s> ExpansionRecord<'s> {
         Self::write_with_encoder(text, column, &mut encoder, &mut raw_buf.0, &mut comp_buf, out)
     }
 
-    /// Opens an expansion record from `bytes`: zero-copy when stored raw (`FLAG_RAW`), or
-    /// decompressed into `bump` when zstd-compressed (`FLAG_ZSTD`).
-    pub fn open_in(bytes: &'s [u8], bump: blaze_own::Bump<'s>) -> Result<ExpansionRecord<'s>, ExpansionRecordsError> {
+    /// Open a raw payload in place. Compressed records need a scoped decoder.
+    pub fn open_raw(bytes: &'s [u8]) -> Result<OpenedExpansion<'s>, ExpansionRecordsError> {
         if bytes.len() < RECORD_HEAD {
             return Err(ExpansionRecordsError::Short { what: "an expansion record", len: bytes.len(), want: RECORD_HEAD });
         }
@@ -421,65 +503,53 @@ impl<'s> ExpansionRecord<'s> {
         if found != RECORD_FORM {
             return Err(ExpansionRecordsError::OldForm { what: "an expansion record", found });
         }
-        let text_len = usize::try_from(u32_at(bytes, 4)).unwrap_or(usize::MAX);
-        let column_len = usize::try_from(u32_at(bytes, 8)).unwrap_or(usize::MAX);
-        let flags = u32_at(bytes, 12);
-        let payload_col_at = pad4(text_len);
-        let want_payload = payload_col_at.saturating_add(column_len);
-        let payload: &'s [u8] = match flags {
+        match u32_at(bytes, 12) {
             FLAG_RAW => {
-                let want = RECORD_HEAD.saturating_add(want_payload);
+                let text_len = usize::try_from(u32_at(bytes, 4)).unwrap_or(usize::MAX);
+                let column_len = usize::try_from(u32_at(bytes, 8)).unwrap_or(usize::MAX);
+                let want = RECORD_HEAD.saturating_add(pad4(text_len)).saturating_add(column_len);
                 if bytes.len() != want {
                     return Err(ExpansionRecordsError::Short { what: "an expansion record", len: bytes.len(), want });
                 }
-                bytes.get(RECORD_HEAD..).unwrap_or(&[])
+                Self::from_payload(&bytes[RECORD_HEAD..], text_len).map(OpenedExpansion::Raw)
             }
-            FLAG_ZSTD => {
-                let compressed = bytes.get(RECORD_HEAD..).unwrap_or(&[]);
-                let limits = blaze_zstd::ZstdLimits {
-                    most_output_bytes: want_payload,
-                    most_window_bytes: 8 << 20,
-                    most_frames: 4,
-                };
-                let decoded = blaze_zstd::decompress_in(compressed, limits, bump).map_err(ExpansionRecordsError::Zstd)?;
-                if decoded.len() != want_payload {
-                    return Err(ExpansionRecordsError::Short { what: "an expansion record", len: decoded.len(), want: want_payload });
-                }
-                decoded.into_bump_slice()
-            }
-            FLAG_ZSTD_COL => {
-                let compressed = bytes.get(RECORD_HEAD..).unwrap_or(&[]);
-                // Delta-varint stream is at most ~1.25x raw column bytes even on pathological inputs.
-                let limits = blaze_zstd::ZstdLimits {
-                    most_output_bytes: want_payload.saturating_add(column_len / 2).saturating_add(64),
-                    most_window_bytes: 8 << 20,
-                    most_frames: 4,
-                };
-                let decoded = blaze_zstd::decompress_in(compressed, limits, bump).map_err(ExpansionRecordsError::Zstd)?;
-                let mut rebuilt = blaze_own::Vec::with_capacity_in(want_payload, bump);
-                let text_part = decoded.get(..payload_col_at).ok_or(ExpansionRecordsError::Short {
-                    what: "an expansion record",
-                    len: decoded.len(),
-                    want: payload_col_at,
-                })?;
-                rebuilt.extend_from_slice(text_part);
-                rebuilt.resize(want_payload, 0);
-                let rebuilt_len = rebuilt.len();
-                let col_src = decoded.get(payload_col_at..).unwrap_or(&[]);
-                let col_dst = rebuilt.get_mut(payload_col_at..).ok_or(ExpansionRecordsError::Short {
-                    what: "an expansion record",
-                    len: rebuilt_len,
-                    want: want_payload,
-                })?;
-                decode_col_delta(col_src, column_len, col_dst)?;
-                rebuilt.into_bump_slice()
-            }
-            other => return Err(ExpansionRecordsError::BadFlags { found: other }),
-        };
-        let text_bytes = payload.get(..text_len).ok_or(ExpansionRecordsError::Short { what: "an expansion record", len: payload.len(), want: text_len })?;
-        let text = core::str::from_utf8(text_bytes).map_err(|_| ExpansionRecordsError::Utf8)?;
-        let column = payload.get(payload_col_at..).unwrap_or(&[]);
+            FLAG_ZSTD | FLAG_ZSTD_COL => Ok(OpenedExpansion::NeedsDecode),
+            found => Err(ExpansionRecordsError::BadFlags { found }),
+        }
+    }
+
+    fn from_payload(payload: &'s [u8], text_len: usize) -> Result<Self, ExpansionRecordsError> {
+        let want = pad4(text_len);
+        let column = payload.get(want..).ok_or(ExpansionRecordsError::Short { what: "an expansion record", len: payload.len(), want })?;
+        let text = core::str::from_utf8(&payload[..text_len]).map_err(|_| ExpansionRecordsError::Utf8)?;
         Ok(ExpansionRecord { text, column })
+    }
+
+    /// Borrow raw bytes or decode into the caller's scoped frame.
+    pub fn open_in_scratch(bytes: &'s [u8], scratch: ScratchBump<'s>) -> Result<Self, ExpansionRecordsError> {
+        match Self::open_raw(bytes)? {
+            OpenedExpansion::Raw(record) => Ok(record),
+            OpenedExpansion::NeedsDecode => scratch.decode(bytes),
+        }
+    }
+
+    /// Borrow raw bytes or retain only the final text and column after a scoped decode.
+    pub fn open_into_stretch<'n>(
+        bytes: &'n [u8],
+        scratch: ScratchBump<'_>,
+        stretch: StretchBump<'n>,
+    ) -> Result<ExpansionRecord<'n>, ExpansionRecordsError> {
+        match ExpansionRecord::open_raw(bytes)? {
+            OpenedExpansion::Raw(record) => Ok(record),
+            OpenedExpansion::NeedsDecode => Ok(stretch.retain_expansion(scratch.decode(bytes)?)),
+        }
+    }
+
+    /// Compatibility entrypoint for callers with a scoped bump. Prefer [`Self::open_raw`],
+    /// [`Self::open_in_scratch`] or [`Self::open_into_stretch`] to keep decoder allocations
+    /// out of the stretch by construction.
+    pub fn open_in(bytes: &'s [u8], bump: blaze_own::Bump<'s>) -> Result<ExpansionRecord<'s>, ExpansionRecordsError> {
+        Self::open_in_scratch(bytes, ScratchBump::from_scoped(bump))
     }
 }
 
@@ -906,6 +976,84 @@ mod tests {
     use blaze_sim::{Config, Tape};
 
     use super::*;
+
+    #[test]
+    fn stretch_keeps_only_decoded_text_and_column() {
+        use core::mem::size_of;
+        use blaze_own::{Bump, Erased};
+        use blaze_mem::{Frame, Tag};
+
+        assert_eq!(size_of::<ScratchBump<'_>>(), size_of::<Bump<'_>>());
+        assert_eq!(size_of::<StretchBump<'_>>(), size_of::<Bump<'_>>());
+        let alloc = blaze_own::testing::heap().alloc();
+        let frame = Frame::new(Tag::Infer).expect("stretch");
+        let storage = Erased::new(&frame);
+        let stretch = StretchBump::from_stretch(storage.bump());
+        // Leave a byte of text padding on the wire. It must never reach the stretch.
+        let letters = [b'x'; 515];
+        let text = core::str::from_utf8(&letters).expect("ASCII");
+        let mut rows = [0u8; COL_HEAD + COL_ROW];
+        rows[..4].copy_from_slice(&1u32.to_le_bytes());
+        rows[COL_HEAD + 4..COL_HEAD + 8].copy_from_slice(&1u32.to_le_bytes());
+        rows[COL_HEAD + 16..].copy_from_slice(&blaze_expand::origin_column::NO_MARK.to_le_bytes());
+        for flag in [FLAG_RAW, FLAG_ZSTD, FLAG_ZSTD_COL] {
+            let column: &[u8] = if flag == FLAG_ZSTD { b"opaque" } else { &rows };
+            let expected = ExpansionRecord { text, column };
+            let mut encoded = guard(Vec::new(), alloc);
+            with alloc = alloc {
+                if flag == FLAG_RAW {
+                    ExpansionRecord::write_raw(text, column, &mut encoded.0)
+                } else {
+                    ExpansionRecord::write(text, column, &mut encoded.0)
+                }
+            }.expect("encode");
+            let bytes = encoded.0.as_slice();
+            assert_eq!(u32_at(bytes, 12), flag);
+            let opened = ExpansionRecord::open_raw(bytes).expect("header");
+            let retained = if flag == FLAG_RAW {
+                assert_eq!(opened, OpenedExpansion::Raw(expected));
+                0
+            } else {
+                assert_eq!(opened, OpenedExpansion::NeedsDecode);
+                text.len() + column.len()
+            };
+            let before = frame.used();
+            let record = blaze_mem::frame::task(Tag::Expand, |tmp| {
+                let erased = Erased::new(tmp);
+                let scratch = ScratchBump::from_scoped(erased.bump());
+                let start = tmp.used();
+                assert_eq!(ExpansionRecord::open_in_scratch(bytes, scratch).expect("scratch"), expected);
+                assert_eq!(frame.used(), before);
+                let record = ExpansionRecord::open_into_stretch(bytes, scratch, stretch).expect("retain");
+                if flag == FLAG_RAW {
+                    assert_eq!(tmp.used(), start);
+                    assert_eq!(record.text.as_ptr(), bytes[RECORD_HEAD..].as_ptr());
+                    assert_eq!(record.column.as_ptr(), bytes[RECORD_HEAD + pad4(text.len())..].as_ptr());
+                }
+                record
+            });
+            assert_eq!(frame.used() - before, retained);
+            assert_eq!(record, expected);
+        }
+    }
+
+    #[test]
+    fn open_raw_rejects_invalid_headers_before_decode() {
+        let mut head = head_with_flags("", &[], 3).expect("header");
+        assert_eq!(ExpansionRecord::open_raw(&head), Err(ExpansionRecordsError::BadFlags { found: 3 }));
+        head[..4].copy_from_slice(&0u32.to_le_bytes());
+        assert!(matches!(ExpansionRecord::open_raw(&head), Err(ExpansionRecordsError::OldForm { .. })));
+        assert!(matches!(ExpansionRecord::open_raw(&[]), Err(ExpansionRecordsError::Short { .. })));
+        let missing = head_with_flags("x", &[], FLAG_RAW).expect("header");
+        assert!(matches!(ExpansionRecord::open_raw(&missing), Err(ExpansionRecordsError::Short { .. })));
+        let mut huge = missing;
+        huge[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(ExpansionRecord::open_raw(&huge), Err(ExpansionRecordsError::Short { .. })));
+        let mut truncated = [0u8; COL_HEAD];
+        truncated[..4].copy_from_slice(&1u32.to_le_bytes());
+        let scratch = ScratchBump::from_scoped(blaze_own::testing::bump());
+        assert!(matches!(decode_col_delta(&truncated, COL_HEAD + COL_ROW, scratch), Err(ExpansionRecordsError::Short { .. })));
+    }
 
     /// A length near where a record stops being short, or any up to past a chunk.
     fn length(tape: &Tape, label: &'static str) -> usize {

@@ -111,6 +111,7 @@ use blaze_ladder::front2::tables::view::Tables;
 use blaze_ladder::front2::receiver::Pointers;
 use blaze_own::pod::bytes_of_slice;
 use blaze_own::{Alloc, SharedAlloc, Vec};
+use blaze_scope::expansion_records::StretchBump;
 #[cfg(test)]
 use bstd::cx::Cx;
 use bstd::mem::Frame;
@@ -120,7 +121,7 @@ use crate::CliError;
 use crate::engine_check::global::Globals;
 use crate::store::record_codec::Decoded;
 use crate::engine_seeds::{DependencyFinder, HeadRecords, KEY_BYTES, Keyed};
-use crate::engine_head_consts::{HeadConsts, UnplacedIn, source_read, text_cell};
+use crate::engine_head_consts::{HeadConsts, PreparedStretch, UnplacedIn, source_read, text_cell};
 use crate::engine_head_notes::{Cause, head_result, leak, published};
 use crate::engine_heads::{HeadAt, MOST_HEAD_READS, Owners, Subjects, names_read};
 use crate::engine_tasks::WHOLE;
@@ -1895,7 +1896,8 @@ pub(crate) struct OnceConsts<'r, 'n> {
     records: Option<&'n Records<'n>>,
     shelf: Option<&'r ImplShelf>,
     index: &'r Index<'n>,
-    bump: blaze_own::Bump<'n>,
+    stretch: StretchBump<'n>,
+    prepared: Option<PreparedStretch<'n>>,
     once: &'r HeadsOnce,
     unit: [u8; 8],
     owner_scope: Option<&'r OpenConstScope<'r, 'n>>,
@@ -1929,7 +1931,8 @@ impl<'r, 'n> OnceConsts<'r, 'n> {
             records: None,
             shelf: None,
             index,
-            bump,
+            stretch: StretchBump::from_stretch(bump),
+            prepared: None,
             once,
             unit,
             owner_scope: None,
@@ -1945,6 +1948,11 @@ impl<'r, 'n> OnceConsts<'r, 'n> {
             tables_checked: false,
             tables_ready: false,
         }
+    }
+
+    /// All misses share one preparation table. A job with only hits needs none.
+    fn prepared(&mut self) -> PreparedStretch<'n> {
+        *self.prepared.get_or_insert_with(|| PreparedStretch::new(self.stretch))
     }
 
     pub(crate) fn with_owner_scope(mut self, open: &'r OpenConstScope<'r, 'n>, refusal: &'r dyn Fn() -> Option<&'static str>) -> Self {
@@ -2058,6 +2066,7 @@ impl<'n> ConstValues<'n> for OnceConsts<'_, 'n> {
                 });
             }
         }
+        let prepared = self.prepared();
         // An inherent lookup such as array.len() can probe every crate in
         // scope. Never let a downstream target participate in that lookup.
         let refuse = |why: &'static str| {
@@ -2143,7 +2152,7 @@ impl<'n> ConstValues<'n> for OnceConsts<'_, 'n> {
             let local = Recorder::new(RecorderOpts { alloc: self.once.heap.alloc() });
             let res = {
                 let tee = TeeSink { primary: self.eval_sink, local: &local };
-                HeadConsts::new(eval_base.reading_into(&tee), index, self.bump)
+                HeadConsts::over_prepared(eval_base.reading_into(&tee), index, prepared)
                     .with_sources(sources)
                     .eval_with_scratch(eval_store, eval_keys, c, bucket_scratch)
             };
@@ -2159,7 +2168,7 @@ impl<'n> ConstValues<'n> for OnceConsts<'_, 'n> {
             };
             (res.map(|_| ()), recorded)
         } else {
-            let res = HeadConsts::new(eval_base.reading_into(self.eval_sink), index, self.bump)
+            let res = HeadConsts::over_prepared(eval_base.reading_into(self.eval_sink), index, prepared)
                 .with_sources(sources)
                 .eval_with_scratch(store, keys, c, bucket_scratch);
             (res, None)
@@ -3118,7 +3127,8 @@ fn alone<'n, 's: 'n>(job: &JobCx<'_, '_, 'n, '_, '_>, owners: &mut Owners<'s>, w
     // The evaluator reads through a recorder of its own (engine_head_consts.rs).
     let evaluated = Recorder::new(RecorderOpts { alloc: g });
     let bump = job.frame.alloc(blaze_own::Erased::new(job.frame)).bump();
-    let mut consts = HeadConsts::new(job.base.reading_into(&evaluated), job.index, bump).with_sources(job.sources);
+    let prepared = PreparedStretch::new(StretchBump::from_stretch(bump));
+    let mut consts = HeadConsts::over_prepared(job.base.reading_into(&evaluated), job.index, prepared).with_sources(job.sources);
     let data_mark = job.texts.data.borrow().len();
     job.once.shared.alone.fetch_add(1, Ordering::Relaxed);
     let mut source = SeededHeads::new(SeededHeadsOpts { names, sized: job.sized, pointers: job.pointers, frame: job.frame, scratch: g, alloc: g, consts: Some(&mut consts as &mut dyn ConstValues<'_>), known: None, owners: None });
@@ -3241,6 +3251,49 @@ mod slab_tests {
     use core::convert::Infallible;
     use core::num::NonZeroU32;
     use bstd::task::Class;
+
+    #[test]
+    fn once_consts_prepares_once_per_stretch() {
+        use blaze_ladder::front2::source::{Load, LoadedExpansion, Log};
+        use blaze_ladder::front2::tables::view::TablesOpts;
+        use blaze_own::Erased;
+
+        struct Empty;
+        impl<'n> Load<'n> for Empty {
+            fn names(&self, _: usize) -> Option<&'n [u8]> { None }
+            fn items(&self, _: usize) -> Option<&'n [u8]> { None }
+            fn file(&self, _: usize, _: blaze_scope::package_path::PackagePath<'_>) -> Option<&'n str> { None }
+            fn expansion(&self, _: usize, _: LibKey) -> Option<LoadedExpansion<'n>> { None }
+        }
+
+        let heap = blaze_own::testing::heap();
+        let once = HeadsOnce::new(heap, OncePlant::Rule, Sources::Job);
+        let frame = Frame::new(blaze_mem::Tag::Infer).expect("stretch");
+        let erased = Erased::new(&frame);
+        let fixture = Frame::new(blaze_mem::Tag::Infer).expect("records");
+        let alloc = fixture.alloc(Erased::new(&fixture)).handle();
+        let log = fixture.alloc(Log::new(&[], alloc));
+        let records = fixture.alloc(Records::new(&[], &Empty, log, &fixture, alloc));
+        let reads = Recorder::new(RecorderOpts { alloc: heap.alloc() });
+        let base = Tables::new(TablesOpts { records, impls: None, lang_crates: &[], reads: &reads });
+        let index = crate::engine_head_consts::lang_index(base, &reads, &[]).expect("lang index");
+
+        // Measure one table from the same initial alignment as the evaluator's stretch.
+        let control = Frame::new(blaze_mem::Tag::Infer).expect("control");
+        let control_alloc = Erased::new(&control);
+        let _one = PreparedStretch::new(StretchBump::from_stretch(control_alloc.bump()));
+        let before = frame.used();
+        let mut consts = OnceConsts::new(base, &reads, &index, erased.bump(), &frame, &once, [0; 8]);
+        assert_eq!(frame.used(), before);
+        let first = consts.prepared().as_prepares();
+        let after = frame.used();
+        assert!(after > before);
+        assert_eq!(after, control.used());
+        for _ in 0..256 {
+            assert!(core::ptr::eq(first, consts.prepared().as_prepares()));
+        }
+        assert_eq!(frame.used(), after);
+    }
 
     #[test]
     fn sharded_slice_slab_round_trips_across_concurrent_workers() {
