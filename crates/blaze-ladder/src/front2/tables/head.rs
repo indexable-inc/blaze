@@ -3524,9 +3524,10 @@ mod freeze_scratch {
         }
 
         unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Block {
-            // SAFETY: grow_zeroed has grow's preconditions. The returned block
-            // covers the entire new layout, including the newly added bytes.
+            // SAFETY: grow_zeroed has grow's preconditions for the same live block and layouts.
             let block = unsafe { self.grow(ptr, old, new) }?;
+            // SAFETY: grow grants exclusive access to the new layout, and
+            // old.size() <= new.size() puts the entire tail within that grant.
             unsafe { block.cast::<u8>().as_ptr().add(old.size()).write_bytes(0, new.size() - old.size()) };
             Ok(block)
         }

@@ -77,11 +77,13 @@ impl<'a, 't> Expanded<'a, 't> {
 }
 
 /// The type written as `text` (a signature's type, read from its view) in module `module`, with
-/// every macro call in it expanded by the names of that module and its crate's cfg and edition;
-/// `r` is the written type's place in the item, for a refusal; the expansion is made in `alloc`.
+/// every macro call expanded at the textual position of the library item or member `owner`
+/// using its crate's cfg and edition.
+/// `r` is the written type's place in the item, for a refusal. The expansion is made in `alloc`.
 pub(super) fn expand_type_text<'n, 'a, 't, S: NamesSource<'n>>(
     names: S,
     module: LibKey,
+    owner: LibKey,
     text: &'t str,
     marks: Option<blaze_scope::crate_roots::TextMarks<'t>>,
     r: Range,
@@ -90,7 +92,7 @@ pub(super) fn expand_type_text<'n, 'a, 't, S: NamesSource<'n>>(
     let krate = names.crate_of(module).ok_or_else(|| Why::TypeMacro(format!("`{text}`: the crate of module {module:x} is not read").into_boxed_str(), r))?;
     let atoms = names.cfg_atoms(krate).ok_or_else(|| Why::TypeMacro(format!("`{text}`: the cfg of the crate of module {module:x} is not read").into_boxed_str(), r))?;
     let edition = names.edition_of(krate).ok_or_else(|| Why::TypeMacro(format!("`{text}`: the edition of the crate of module {module:x} is not read").into_boxed_str(), r))?;
-    let scoped = ScopedBy { names, module, prepared: None, blocks: None };
+    let scoped = ScopedBy { names, module, prepared: None, blocks: None }.with_owner(owner);
     let mut expand = ByName::with_names(&scoped, NoHost, alloc);
     // Each word of the type keeps the mark the item's text gives it (drive.md, "A token keeps
     // its mark"; blaze-zir `lower_type_text_expanding_marked`): a macro call's path is read
@@ -127,4 +129,41 @@ pub(super) fn expand_type_text<'n, 'a, 't, S: NamesSource<'n>>(
             .map(|bytes| Covariant::new(bytes, alloc))
     };
     Ok(Expanded { lowered, root, marks_bytes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::front2::tables::head_tests::{a, world_of};
+    use crate::resolve::{Ns, Paths};
+
+    #[test]
+    fn signatures_and_members_expand_before_later_shadowing() {
+        let (names, _, _) = world_of(r#"
+            #![no_std]
+            macro_rules! ty { () => { u8 } }
+            pub fn early() -> ty!() { 0 }
+            macro_rules! ty { () => { u16 } }
+            pub trait T { fn member(&self) -> ty!(); }
+            macro_rules! ty { () => { u32 } }
+            pub fn late() -> ty!() { 0 }
+        "#);
+        let module = names.root_module(0).expect("app module");
+        let paths = Paths { names };
+        let early = paths.path(module, false, &["early"], Ns::Value).expect("early").key;
+        let late = paths.path(module, false, &["late"], Ns::Value).expect("late").key;
+        let trait_key = paths.path(module, false, &["T"], Ns::Type).expect("trait").key;
+        let mut member = None;
+        assert!(names.each_member(trait_key, &mut |m| {
+            if m.name == Some("member") {
+                member = Some(m.key);
+            }
+        }));
+        for (owner, expected) in [(early, "u8"), (member.expect("member"), "u16"), (late, "u32")] {
+            let x = expand_type_text(names, module, owner, "ty!()", None, Range::new(0, 5), a()).expect("type expansion");
+            let v = x.view();
+            let range = v.type_range(x.root).expect("root type range");
+            assert_eq!(v.text_at(range).expect("expanded type").trim(), expected);
+        }
+    }
 }

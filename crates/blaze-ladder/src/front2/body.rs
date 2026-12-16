@@ -35,7 +35,7 @@ use super::check::{BodyScope, MOST_PROGRESS_ROUNDS, MOST_ROUNDS};
 use super::const_words::identifiers;
 use super::heads::{CrateCfg, FnHead, HeadError, Maps, Store, Want};
 use super::keys::{Keys, MemberKind, Origin, checker_of};
-use super::locals::Enclosing;
+use super::locals::{AnonMacroContext, Enclosing};
 use super::scoped::ScopedBy;
 use super::source::NamesSource;
 use super::spell::Spelling;
@@ -1680,13 +1680,17 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
         identifiers(edition, text).any(|ident| self.locals.find(self.owner, Some(scope), ident, LocalNs::Value).is_some() || self.locals.find(self.owner, Some(scope), ident, LocalNs::Type).is_some())
     }
 
-    /// File a constant with its enclosing scope when it refers to a block item or carries
+    /// File a constant with its enclosing scope for block items, macro calls and
     /// expansion marks. The marks start relative to `source`, including its whitespace.
     fn body_anon(&self, source: &str, marks: &[(u32, blaze_zir::body::mark_site::TextMark)], scope: Option<lf::ScopeId>, ty: blaze_typeck::PNode, range: Range, tys: &mut PortableTys<'_>) -> Option<Result<PTy, Why>> {
         let edition = super::const_words::module_edition(self.builder.resolver.names, self.env.module);
         let text = source.trim();
         let inner = text.strip_prefix('{').and_then(|t| t.strip_suffix('}')).map_or(text, str::trim);
-        let local = scope.is_some_and(|scope| self.names_body_item(edition, inner, scope.0));
+        // Macro names occupy neither the value nor the type namespace. Even a
+        // module macro needs this body's textual cut when the call is replayed.
+        let local = scope.is_some_and(|scope| {
+            blaze_zir::nested::has_macro_call(inner) || self.names_body_item(edition, inner, scope.0)
+        });
         if !local && marks.is_empty() {
             return None;
         }
@@ -2289,13 +2293,28 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
             _ => false,
         }
     });
-    let scoped = ScopedBy { names, module, prepared: Some(prepared), blocks: blocks.as_ref().map(super::scoped::BodyBlocks::modules) };
     // The crate's host, the one item-level expansion answers from (census 13, brief 13): env,
     // includes, proc macros; `NoHost` refused them all.
     // Placed by the body it is (a local item's: its enclosing item's), so `line!()` in a local
     // static's initializer counts where the static is (tempo rt-loop a2000: tracing's callsite
     // statics, checked as bodies of their own, were placed at their local key: refused).
     let at = body_at(names, keys, store, enclosing, direct);
+    // A block's lexical walk applies the enclosing body's cut on the way out.
+    // Using the block itself as owner keeps ScopedBy from jumping to its parent.
+    let (macro_module, macro_owner) = match store.locals.anon_macro_context(owner) {
+        Some(AnonMacroContext::Block(block)) => (block, block),
+        Some(AnonMacroContext::Head(lib)) => (module, lib),
+        Some(AnonMacroContext::Body(outer)) => {
+            let lib = store.fns.get(&outer)
+                .and_then(|head| store.locals.library_body(names, keys, head.lib, outer, head.text))
+                .or_else(|| keys.library_in(names, outer))
+                .unwrap_or(item);
+            (module, lib)
+        }
+        None => (module, scope_body.or_else(|| at.map(|place| place.lib)).unwrap_or(item)),
+    };
+    let scoped = ScopedBy { names, module: macro_module, prepared: Some(prepared), blocks: blocks.as_ref().map(super::scoped::BodyBlocks::modules) }
+        .with_owner(macro_owner);
     let host = super::body_host::BodyHost::of_body(names, store.sources, krate, item, at, module, alloc);
     let body_sources = store.sources;
     let mut expand = ByName::with_names(&scoped, host, alloc);
@@ -2515,7 +2534,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
             // Every word's mark is in the lowered record (`ZirBodyView::mark_of_path`): an expansion's
             // lowered into the body, and the item's own when a macro wrote it
             // (`lower_body_expanding_marked`), so the builder needs no second copy of them.
-            builder: Builder { resolver: Paths { names }, heads: &store.maps, marks: None, owner: None, owner_key: Some(owner), expanded: None, expanded_marks: None },
+            builder: Builder { resolver: Paths { names }, heads: &store.maps, marks: None, owner: None, owner_key: Some(owner), macro_owner, expanded: None, expanded_marks: None },
             // A written type's first segment is asked of the blocks' named imports first
             // (super::block_type_uses): a block holding only `use`s is no module to read at.
             env: Env {
@@ -2938,6 +2957,99 @@ mod legacy_const_read_tests {
     use crate::front2::tables::head_tests::{a, world_of};
     use crate::front2::tables::recorder::{Recorder, RecorderOpts, TableRead};
     use crate::front2::tables::view::{Tables, TablesOpts};
+
+    #[test]
+    fn anonymous_constants_read_macros_at_the_enclosing_declaration() {
+        use crate::front2::anon::{Ask, HeadOwner, file_asked};
+        use crate::guarded::Covariant;
+        use blaze_typeck::{PNode, UintTy};
+
+        let (names, sized, frame) = world_of(
+            "#![no_std]\nfn early(_: [u8; n!()]) { let _ = [0; n!()]; }\n\
+             macro_rules! n { () => { 3usize } }\n\
+             fn late(_: [u8; n!()]) { let _ = [0; n!()]; }",
+        );
+        let module = names.root_module(0).expect("app module");
+        let edition = crate::front2::const_words::module_edition(names, module);
+        let prepared = Prepares::new_in(frame.alloc(blaze_own::Erased::new(frame)).bump());
+        let mut keys = Keys::new_in(a());
+        let mut store = Store::new(sized, frame, a());
+        for name in ["late", "early"] {
+            let mut found = None;
+            names.each_item(0, &mut |key, _| {
+                if names.name_of(key) == Some(name) {
+                    found = Some(key);
+                }
+            });
+            let item = found.expect("fixture function");
+            let text = names.text_of(item).expect("function text").text;
+            let offset = u32::try_from(text.find("n!()").expect("length")).expect("short text");
+            let owner = HeadOwner { item, offset, len: 4, expansion: None };
+            let ty = PNode::Uint(UintTy::Usize);
+            let head = Ask::of(module, ty, edition, "n!()").expect("length")
+                .in_head_item(owner, None, None, Covariant::new(super::CapVec::new(), a()), a());
+            let body = Ask::in_body(module, ty, edition, "n!()", keys.item(item).expect("fn"), 0, None).expect("length");
+            for ask in [head, body] {
+                let key = checker_of(ask.need);
+                store.maps.anon_asked.borrow_mut().push(ask);
+                file_asked(&mut store, &mut keys).expect("file constant");
+                let result = super::lower_member(names, &prepared, &mut keys, &mut store, key);
+                if name == "late" {
+                    result.expect("macro in scope");
+                } else {
+                    assert!(matches!(result, Err(super::BodyError::Lowered { findings, .. })
+                        if findings.iter().any(|f| matches!(f, super::BodyFinding::Macro { path, cause, .. }
+                            if path.as_ref() == "n" && cause.starts_with("NoMacro(Names(NotFound")))));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn anonymous_constants_read_the_block_macro_then_the_enclosing_cut() {
+        use crate::front2::anon::file_asked;
+
+        // The last definition would hide the first if lookup lost the function's cut.
+        let (names, sized, frame) = world_of(
+            "#![no_std]\n\
+             fn take<const N: usize>() {}\n\
+             macro_rules! n { () => { 3usize } }\n\
+             fn f() {\n\
+                 { struct Marker; macro_rules! n { () => { 7usize } } take::<{ n!() }>(); }\n\
+                 take::<{ n!() }>();\n\
+             }\n\
+             macro_rules! n { () => { 9usize } }",
+        );
+        let mut found = None;
+        names.each_item(0, &mut |key, _| {
+            if names.name_of(key) == Some("f") {
+                found = Some(key);
+            }
+        });
+        let item = found.expect("fixture function");
+        let prepared = Prepares::new_in(frame.alloc(blaze_own::Erased::new(frame)).bump());
+        let mut keys = Keys::new_in(a());
+        let mut store = Store::new(sized, frame, a());
+        let mut seen = [false; 2];
+        for _ in 0..2 {
+            let Err(error) = lower_fn(names, &prepared, &mut keys, &mut store, item) else {
+                panic!("expected a pending const argument");
+            };
+            let need = error.need_const().unwrap_or_else(|| panic!("expected a const argument: {error}"));
+            let (owner, scope) = store.maps.anon_asked.borrow().iter()
+                .find(|ask| ask.need == need).and_then(|ask| ask.body).expect("body constant");
+            let locals = store.locals.body(owner).expect("function scopes");
+            let inner = locals.rows.iter().any(|row| row.scope == scope && row.name == "Marker");
+            seen[usize::from(inner)] = true;
+            file_asked(&mut store, &mut keys).expect("file constant");
+            let body = super::lower_member(names, &prepared, &mut keys, &mut store, checker_of(need)).expect("expand n");
+            let expanded = body.lowered.view().expanded_text().expect("expansion text");
+            assert!(expanded.contains(if inner { "7usize" } else { "3usize" }), "{expanded}");
+            // Resume lowering to reach the sibling argument.
+            store.maps.file_bits(need, if inner { 7 } else { 3 });
+        }
+        assert_eq!(seen, [true, true]);
+    }
 
     #[test]
     fn prefix_scan_skips_body_and_finds_outer_attributes() {

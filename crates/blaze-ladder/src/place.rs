@@ -13,6 +13,7 @@
 #![blaze::host_glue]
 
 use core::alloc::{Allocator, Layout};
+use core::mem::{align_of, size_of};
 
 use std::alloc::Global;
 use std::ffi::CString;
@@ -26,7 +27,9 @@ use blaze_typeck::ItemKey;
 use blaze_launch::wire::{self, List, RecordId};
 use blaze_launch::{CodeId, Slot, Tier, Txn};
 use blaze_launch_rt::{Config, Driver, Place, Records, Shared};
+use blaze_lir::VtableSlotOffset;
 use blaze_own::Alloc;
+use blaze_own::blaze_int::idx;
 use blaze_own::cap::Vec as CapVec;
 
 use crate::guarded::{Covariant, guard};
@@ -132,6 +135,35 @@ pub enum VtableWord {
     Table(u32),
 }
 
+impl VtableWord {
+    /// In-process placement writes AArch64 addresses. A supertrait pointer
+    /// can occupy a post-header word, but never the drop-glue word.
+    fn checked_offset(self, offset: u32, len: usize) -> Option<usize> {
+        let slot = VtableSlotOffset::from_u64_ptr_bits(64, u64::from(offset))?;
+        if let Self::Table(_) = self {
+            slot.as_method()?;
+        }
+        let start = idx(offset);
+        (start.checked_add(size_of::<u64>())? <= len).then_some(start)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn placed_vtable_words_respect_header_and_image_bounds() {
+    let slot = VtableWord::Slot(1);
+    let table = VtableWord::Table(1);
+    assert_eq!(slot.checked_offset(0, 8), Some(0));
+    assert_eq!(table.checked_offset(0, 32), None);
+    for word in [slot, table] {
+        for offset in [8, 16, 25, u32::MAX - 7] {
+            assert_eq!(word.checked_offset(offset, 40), None);
+        }
+        assert_eq!(word.checked_offset(24, 31), None);
+        assert_eq!(word.checked_offset(24, 32), Some(24));
+    }
+}
+
 /// One vtable of the program: its bytes as the code builder laid them out
 /// (`blaze_build::vtable::Vtable::build`: drop glue, size, align, then the methods in the object
 /// trait's order) and, by byte offset, what each address word is filled with.
@@ -156,8 +188,8 @@ impl Vtables<'_> {
             Covariant::new(CapVec::with_capacity(images.len()), alloc)
         };
         for image in images {
-            let bytes = image.bytes.len().max(8);
-            let layout = Layout::from_size_align(bytes, 8).map_err(|_| PlaceError::NoMemory { bytes })?;
+            let bytes = image.bytes.len().max(size_of::<u64>());
+            let layout = Layout::from_size_align(bytes, align_of::<u64>()).map_err(|_| PlaceError::NoMemory { bytes })?;
             let memory = Global.allocate_zeroed(layout).map_err(|_| PlaceError::NoMemory { bytes })?;
             let base = memory.as_ptr().cast::<u8>();
             // SAFETY: `memory` is a fresh allocation of at least `image.bytes.len()` bytes, owned
@@ -167,42 +199,43 @@ impl Vtables<'_> {
                 at.push(base as u64);
             }
         }
+        let mut tables = Vtables { images, at, slots_filled: false };
         for (n, image) in images.iter().enumerate() {
             for &(offset, word) in image.words.iter() {
                 if let VtableWord::Table(t) = word {
-                    let Some(&target) = at.as_slice().get(t as usize) else {
+                    let Some(&target) = tables.at.as_slice().get(idx(t)) else {
                         return Err(PlaceError::NoVtable { table: t });
                     };
-                    Self::store(&at, images, n, offset, target)?;
+                    tables.store(n, offset, word, target)?;
                 }
             }
         }
-        Ok(Vtables { images, at, slots_filled: false })
+        Ok(tables)
     }
 
     /// Writes `value` into table `n`'s word at byte `offset`.
-    fn store(at: &[u64], images: &[VtableImage], n: usize, offset: u32, value: u64) -> Result<(), PlaceError> {
-        let len = images[n].bytes.len();
-        if offset as usize % 8 != 0 || offset as usize + 8 > len {
-            return Err(PlaceError::VtableWord { table: n as u32, offset });
-        }
-        // SAFETY: table `n` was allocated by `write` with `len` bytes, 8-aligned, and is never
-        // freed; `offset` is an 8-aligned word inside it (checked above). The tables are written
-        // only here, before any placed code runs.
-        unsafe { ((at[n] + u64::from(offset)) as *mut u64).write(value) };
+    fn store(&mut self, n: usize, offset: u32, word: VtableWord, value: u64) -> Result<(), PlaceError> {
+        let start = word.checked_offset(offset, self.images[n].bytes.len())
+            .ok_or(PlaceError::VtableWord { table: n as u32, offset })?;
+        let base = self.at[n] as *mut u8;
+        // SAFETY: `write` owns one live u64-aligned allocation per image.
+        // checked_offset bounds a whole aligned u64 inside this image, and
+        // both placement passes finish before any placed code runs.
+        unsafe { base.add(start).cast::<u64>().write(value) };
         Ok(())
     }
 
     /// Table `t`'s address, its slot words filled first (all tables at once, the first time).
     fn address(&mut self, t: u32, place: Place) -> Result<u64, String> {
         if !self.slots_filled {
-            for (n, image) in self.images.iter().enumerate() {
+            let images = self.images;
+            for (n, image) in images.iter().enumerate() {
                 for &(offset, word) in image.words.iter() {
                     if let VtableWord::Slot(s) = word {
                         let Some(thunk) = place.thunk(Slot(s)) else {
                             return Err(format!("vtable {n}: the word at {offset} names slot {s}, which is not declared"));
                         };
-                        Self::store(&self.at, self.images, n, offset, thunk).map_err(|e| e.to_string())?;
+                        self.store(n, offset, word, thunk).map_err(|e| e.to_string())?;
                     }
                 }
             }
@@ -253,7 +286,7 @@ pub enum PlaceError {
     NoDescriptor,
     /// A vtable's word names a table the program does not have.
     NoVtable { table: u32 },
-    /// A vtable's address word is not an aligned word inside it.
+    /// A vtable relocation is outside its image, misaligned, or in a reserved header word.
     VtableWord { table: u32, offset: u32 },
     /// The placed code is AArch64 and this process is not: its entry is never called.
     NotThisMachine,
@@ -298,7 +331,7 @@ impl core::fmt::Display for PlaceError {
             }
             PlaceError::NoDescriptor => write!(f, "the program has thread-locals and its static image holds no descriptor"),
             PlaceError::NoVtable { table } => write!(f, "a vtable's word names table {table}, which the program does not have"),
-            PlaceError::VtableWord { table, offset } => write!(f, "vtable {table}: the address word at byte {offset} is not an aligned word inside it"),
+            PlaceError::VtableWord { table, offset } => write!(f, "vtable {table}: byte {offset} is not a valid address word inside the table"),
             PlaceError::NotThisMachine => write!(f, "the program's code is AArch64 and this machine is not: the skeleton runs a program only where it was emitted for"),
             PlaceError::ShimInProcess => write!(f, "the C entry shim `main(argc, argv)` reads two registers and the in-process call sets one: a Rust-edition program runs only in its own process (run.md piece 6)"),
             PlaceError::Trap(error) => write!(f, "the trap watch: {error}"),

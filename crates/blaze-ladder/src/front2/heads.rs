@@ -6559,7 +6559,7 @@ impl<'n> Store<'n> {
         let mut cs = blaze_own::Vec::new_in(alloc);
         let marks = self.marks(names, key, v.item())?;
         let owner = Self::head_owner_item(names, key);
-        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(key)), expanded: None, expanded_marks: None };
+        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, macro_owner: key, owner_key: Some(checker_of(key)), expanded: None, expanded_marks: None };
         let own = own_generics(&b, &mut self.tys, module, v, 1, &mut ps, &mut cs)?;
         let me = intern(&mut self.tys, PNode::Param(0))?;
         let env = Env { module, params: &ps, bounds: Bounds::Building(&[]), self_: SelfTy::Ty(me, None), self_assoc: &[], anon: &[], consts: &cs, body: None };
@@ -6596,7 +6596,7 @@ impl<'n> Store<'n> {
         let mut cs = blaze_own::Vec::new_in(a);
         let marks = self.marks(names, key, v.item())?;
         let owner = Self::head_owner_item(names, key);
-        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(key)), expanded: None, expanded_marks: None };
+        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, macro_owner: key, owner_key: Some(checker_of(key)), expanded: None, expanded_marks: None };
         let generics = own_generics(&b, &mut self.tys, module, v, 0, &mut ps, &mut cs)?;
         // A free `type T;` with no type is an extern type (the Reference, "Type aliases": a
         // free alias without a type is an error, so the only accepted form is a foreign item:
@@ -6668,7 +6668,7 @@ impl<'n> Store<'n> {
         let mut cs = blaze_own::Vec::new_in(alloc);
         let marks = self.marks(names, key, v.item())?;
         let owner = Self::head_owner_item(names, key);
-        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(key)), expanded: None, expanded_marks: None };
+        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, macro_owner: key, owner_key: Some(checker_of(key)), expanded: None, expanded_marks: None };
         let g = own_generics(&b, &mut self.tys, module, v, 0, &mut ps, &mut cs)?;
         let env = Env { module, params: &ps, bounds: Bounds::Building(&[]), self_: SelfTy::None, self_assoc: &[], anon: &[], consts: &cs, body: None };
         let mut defaults = blaze_own::Vec::new_in(alloc);
@@ -6797,7 +6797,7 @@ impl<'n> Store<'n> {
         let mut cs = blaze_own::Vec::new_in(alloc);
         let marks = self.marks(names, key, v.item())?;
         let owner = Self::head_owner_item(names, key);
-        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(key)), expanded: None, expanded_marks: None };
+        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, macro_owner: key, owner_key: Some(checker_of(key)), expanded: None, expanded_marks: None };
         let own = own_generics(&b, &mut self.tys, module, v, 1, &mut ps, &mut cs)?;
         // The trait's bounds are lowered after its head (they may name the trait): a default
         // written with `T::X` is refused as not yet readable, never as not found.
@@ -6859,7 +6859,7 @@ impl<'n> Store<'n> {
                 // `NSCopying`); read unmarked, `crate::__macro_helpers` was that crate's, named
                 // nothing, and the trait's head was refused (check-11, 2026-11-28).
                 let m_marks = super::item_site::member_marks(names, key, m.written_by, m.text).map_err(MarksLost::why)?;
-                let shape = super::dyn_ty::member(&b.resolver, module, self.sized, &self.pointers, m_marks, self.work_alloc(), kind, mv)?;
+                let shape = super::dyn_ty::member(&b.resolver, module, m.lib, self.sized, &self.pointers, m_marks, self.work_alloc(), kind, mv)?;
                 members.push(tc::dyn_compat::MemberFacts { name, shape });
                 Ok(())
             })
@@ -6952,7 +6952,7 @@ impl<'n> Store<'n> {
         for _ in 0..16u32 {
             bounds.clear();
             let env = Env { module, params: &ps, bounds: Bounds::Building(&[]), self_: SelfTy::Trait(key), self_assoc: &[], anon: &[], consts: &cs, body: None };
-            let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner: trait_owner, owner_key: Some(checker_of(key)), expanded: None, expanded_marks: None };
+            let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner: trait_owner, macro_owner: key, owner_key: Some(checker_of(key)), expanded: None, expanded_marks: None };
             match b.param_bounds_in(&mut self.tys, &env, &v, 1, &mut bounds) {
                 Ok(()) => {
                     bound = true;
@@ -7025,7 +7025,7 @@ impl<'n> Store<'n> {
                     let mut idx = base;
                     let cenv = Env { module, params: &[], bounds: Bounds::Done(&[]), self_: SelfTy::None, self_assoc: &[], anon: &[], consts: &[], body: None };
                     let m_owner = Self::head_owner_member(m.lib, m.detail, m.text);
-                    let b = Builder { resolver: Paths { names }, heads: &self.maps, marks: m_marks, owner: m_owner, owner_key: Some(checker_of(m.lib)), expanded: None, expanded_marks: None };
+                    let b = Builder { resolver: Paths { names }, heads: &self.maps, marks: m_marks, owner: m_owner, macro_owner: m.lib, owner_key: Some(checker_of(m.lib)), expanded: None, expanded_marks: None };
                     for &n in mv.rows(mv.list(head::GENERICS)).map_err(built)? {
                         match lf::GenericParam::decode(n).map_err(built)? {
                             lf::GenericParam::Lifetime { .. } => {}
@@ -7088,7 +7088,7 @@ impl<'n> Store<'n> {
         let env = Env { module, params: &ps, bounds: Bounds::Building(&[]), self_: SelfTy::Trait(key), self_assoc: &[], anon: &[], consts: &cs, body: None };
         let marks = self.marks(names, key, v.item())?;
         let owner = Self::head_owner_item(names, key);
-        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(key)), expanded: None, expanded_marks: None };
+        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, macro_owner: key, owner_key: Some(checker_of(key)), expanded: None, expanded_marks: None };
         let mut bounds = blaze_own::Vec::new_in(alloc);
         b.param_bounds_in(&mut self.tys, &env, v, 1, &mut bounds)?;
         let env = Env { bounds: Bounds::Done(&bounds), ..env };
@@ -7288,7 +7288,7 @@ impl<'n> Store<'n> {
                         let item = keys.member(ck, MemberKind::Type, m.name).map_err(&why_key)?;
                         let marks = super::item_site::member_marks(names, key, m.written_by, m.text).map_err(MarksLost::why)?;
                         let owner = Self::head_owner_member(m.lib, m.detail, m.text);
-                        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(m.lib)), expanded: None, expanded_marks: None };
+                        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, macro_owner: m.lib, owner_key: Some(checker_of(m.lib)), expanded: None, expanded_marks: None };
                         let default = match mv.head_opt(head::TY) {
                             Some(t) => Some(b.ty(&mut self.tys, &env, mv, lf::TypeId(t))?),
                             None => None,
@@ -7343,7 +7343,7 @@ impl<'n> Store<'n> {
                         consts.push((Name::of(m.name), mk));
                         let marks = super::item_site::member_marks(names, key, m.written_by, m.text).map_err(MarksLost::why)?;
                         let owner = Self::head_owner_member(m.lib, m.detail, m.text);
-                        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(m.lib)), expanded: None, expanded_marks: None };
+                        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, macro_owner: m.lib, owner_key: Some(checker_of(m.lib)), expanded: None, expanded_marks: None };
                         let mut cp = Preds::new_in(scope.clone_in(alloc));
                         cp.inherit(&inherited);
                         let ra = self.tys.alloc();
@@ -7531,7 +7531,7 @@ impl<'n> Store<'n> {
         let env = Env { module, params: &ps, bounds: Bounds::Building(&[]), self_: SelfTy::Ty(self_ty, None), self_assoc: &[], anon: &[], consts: &cs, body: None };
         let marks = self.marks(names, key, v.item())?;
         let owner = Self::head_owner_item(names, key);
-        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(key)), expanded: None, expanded_marks: None };
+        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, macro_owner: key, owner_key: Some(checker_of(key)), expanded: None, expanded_marks: None };
         let mut bounds = blaze_own::Vec::new_in(alloc);
         b.param_bounds_in(&mut self.tys, &env, v, 0, &mut bounds)?;
         let env = Env { bounds: Bounds::Done(&bounds), ..env };
@@ -7965,7 +7965,7 @@ impl<'n> Store<'n> {
         let mut cs = blaze_own::Vec::new_in(alloc);
         let marks = self.marks(names, key, v.item())?;
         let owner = Self::head_owner_item(names, key);
-        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(key)), expanded: None, expanded_marks: None };
+        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, macro_owner: key, owner_key: Some(checker_of(key)), expanded: None, expanded_marks: None };
         let generics = own_generics(&b, &mut self.tys, module, v, 0, &mut ps, &mut cs)?;
         let env = Env { module, params: &ps, bounds: Bounds::Building(&[]), self_: SelfTy::None, self_assoc: &[], anon: &[], consts: &cs, body: None };
         // The self type FIRST, then the bounds with `Self` known: the Reference, "Paths",
@@ -8132,7 +8132,7 @@ impl<'n> Store<'n> {
                         let t = mv.head_opt(head::TY).ok_or(Why::Unsupported("an associated type with no type", whole))?;
                         let marks = super::item_site::member_marks(names, key, m.written_by, m.text).map_err(MarksLost::why)?;
                         let owner = Self::head_owner_member(m.lib, m.detail, m.text);
-                        let mb = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(m.lib)), expanded: None, expanded_marks: None };
+                        let mb = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, macro_owner: m.lib, owner_key: Some(checker_of(m.lib)), expanded: None, expanded_marks: None };
                         let written_t = lf::TypeId(t);
                         let mut own_ps = blaze_own::Vec::new_in(alloc);
                         let mut own_cs = blaze_own::Vec::new_in(alloc);
@@ -8239,7 +8239,7 @@ impl<'n> Store<'n> {
         }
         let env = Env { self_assoc: &assoc, ..env };
         let mut preds = Preds::new_in(scope.clone_in(alloc));
-        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(ck), expanded: None, expanded_marks: None };
+        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, macro_owner: key, owner_key: Some(ck), expanded: None, expanded_marks: None };
         b.predicates(&mut self.tys, &env, v, 0, None, self.sized, &mut preds)?;
         for &(cond_key, head_owner, prefix) in Self::file_where_consts(names, &mut self.tys, &self.locals, &mut self.anon_marks, &self.fns, &self.preds, ck, key, owner, b.marks, module, v, &env, &bounds, generics, keys, &mut preds)?.0.iter() {
             self.locals.file_head_anon(cond_key, head_owner, None, &[], prefix);
@@ -8292,7 +8292,7 @@ impl<'n> Store<'n> {
                             let t = mv.head_opt(head::TY).ok_or(Why::Unsupported("an associated type with no type", whole))?;
                             let marks = super::item_site::member_marks(names, key, m_written_by, m_text).map_err(MarksLost::why)?;
                             let owner = Self::head_owner_member(m_lib, ItemDetail::TypeAlias, m_text);
-                            let mb = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(m_lib)), expanded: None, expanded_marks: None };
+                            let mb = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, macro_owner: m_lib, owner_key: Some(checker_of(m_lib)), expanded: None, expanded_marks: None };
                             let written_t = lf::TypeId(t);
                             let mut own_lifetimes = false;
                             for &row in mv.rows(mv.list(head::GENERICS))? {
@@ -8445,7 +8445,7 @@ impl<'n> Store<'n> {
         let t = cv.head_opt(head::TY).ok_or(Why::Unsupported("an associated constant with no type", at))?;
         let marks = super::item_site::member_marks(names, key, written_by, text).map_err(MarksLost::why)?;
         let owner = Self::head_owner_member(member_lib, member_detail, text);
-        let cb = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(checker_of(member_lib)), expanded: None, expanded_marks: None };
+        let cb = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, macro_owner: member_lib, owner_key: Some(checker_of(member_lib)), expanded: None, expanded_marks: None };
         // An associated constant has no generics of its own: the impl's lifetimes.
         let mut cp = Preds::new_in(scope.clone_in(scope.alloc()));
         cp.inherit(clauses);
@@ -8612,7 +8612,7 @@ impl<'n> Store<'n> {
             if !has_default && !has_spread {
                 continue;
             }
-            let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(tag_owner), expanded: None, expanded_marks: None };
+            let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, macro_owner: lib, owner_key: Some(tag_owner), expanded: None, expanded_marks: None };
             let mut merged = with alloc = alloc {
                 guard(CapVec::with_capacity(rows.len()), alloc)
             };
@@ -8769,7 +8769,8 @@ impl<'n> Store<'n> {
         } else {
             Self::head_owner_member(owner_lib, detail, text)
         };
-        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, owner_key: Some(key), expanded: None, expanded_marks: None };
+        let macro_owner = owner.map_or(owner_lib, |(item, _)| item);
+        let b = Builder { resolver: Paths { names }, heads: &self.maps, marks, owner, macro_owner, owner_key: Some(key), expanded: None, expanded_marks: None };
         let declared = own_generics(&b, &mut self.tys, outer.module, v, parent, &mut ps, &mut cs)?;
         let mut linear_type_params = outer.linear;
         let mut effect_type_params = outer.effects;
@@ -8810,7 +8811,7 @@ impl<'n> Store<'n> {
             let range = v.type_range(t)?;
             let r = v.site(range)?;
             let ret_text = v.text_at(range)?;
-            let x = super::type_expand::expand_type_text(names, outer.module, ret_text, marks, r, alloc)?;
+            let x = super::type_expand::expand_type_text(names, outer.module, macro_owner, ret_text, marks, r, alloc)?;
             x.impls(ret_text, r, &mut rets)?;
             Some((ret_text, x))
         } else {
@@ -10732,7 +10733,7 @@ pub struct B;
             let row = v.rows(v.list(head::PARAMS)).expect("params")[0];
             let p = lf::Param::decode(row).expect("param");
             let ty_id = p.ty.expect("param type");
-            let b = Builder { resolver: Paths { names }, heads: &store.maps, marks: None, owner: None, owner_key: None, expanded: None, expanded_marks: None };
+            let b = Builder { resolver: Paths { names }, heads: &store.maps, marks: None, owner: None, macro_owner: root, owner_key: None, expanded: None, expanded_marks: None };
             b.ty(&mut store.tys, &env, &v, ty_id).unwrap_or_else(|e| panic!("Builder::ty `{sig_text}`: {e:?}"))
         };
 

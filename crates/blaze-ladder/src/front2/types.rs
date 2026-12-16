@@ -1034,6 +1034,8 @@ pub struct Builder<'b, H: Heads, S> {
     /// modules for: carried onto head-level anonymous constants (`anon::HeadOwner`) so blocks
     /// declared inside them resolve to their `blaze-scope` block modules.
     pub owner: Option<(LibKey, &'b str)>,
+    /// The library key at which textual macro lookup stops, even when no block text is kept.
+    pub(super) macro_owner: LibKey,
     /// The checker key of the item/member/body whose written types this builder lowers, used to
     /// scope structural-record field default tags independently of whether the item holds const
     /// blocks (`owner`).
@@ -2690,6 +2692,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 heads: self.heads,
                 marks,
                 owner: Some((alias, alias_text.text)),
+                macro_owner: alias,
                 owner_key: Some(super::keys::checker_of(alias)),
                 expanded: None,
                 expanded_marks: None,
@@ -4977,6 +4980,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 heads: self.heads,
                 marks,
                 owner: Some((item_key, def_owner_text)),
+                macro_owner: item_key,
                 owner_key: Some(super::keys::checker_of(item_key)),
                 expanded: None,
                 expanded_marks: None,
@@ -6375,6 +6379,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 heads: self.heads,
                 marks,
                 owner: Some((alias_key, alias_text.text)),
+                macro_owner: alias_key,
                 owner_key: Some(super::keys::checker_of(alias_key)),
                 expanded: None,
                 expanded_marks: None,
@@ -7958,7 +7963,7 @@ mod const_tests {
             heads.file_bits_with_ty(key, 3, actual);
             let builder = Builder {
                 resolver, heads: &heads, marks: None, owner: None,
-                owner_key: None, expanded: None, expanded_marks: None,
+                macro_owner: key, owner_key: None, expanded: None, expanded_marks: None,
             };
             let value = builder.const_term(&mut tys, &env, name, r, &|_| Ok(expected));
             if actual == Some(usize_node) {

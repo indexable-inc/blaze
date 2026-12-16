@@ -596,14 +596,13 @@ struct Regs {
     sp: usize,
 }
 
-/// The action SIGTRAP had before this module's: written once, before the handler is installed,
-/// and read only by the handler after.
+/// The previous SIGTRAP action, saved before installing the handler.
 #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
 struct Previous(UnsafeCell<core::mem::MaybeUninit<blaze_sys::posix::signal::sigaction>>);
 
-// SAFETY: written by the one thread that wins `INSTALLED` before the handler that reads it can
-// run (the handler is installed after the write); never written again.
 #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+// SAFETY: `INSTALLED` serializes writers. Only failed installs can retry,
+// so once the handler can read the saved action it is never overwritten.
 unsafe impl Sync for Previous {}
 
 #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
@@ -637,10 +636,9 @@ fn install() -> Result<(), TrapError> {
 
 #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
 fn install_now() -> Result<(), TrapError> {
-    // SAFETY: `sigaction` with a null new action only reads the current one into `previous`,
-    // a valid out-parameter; all-zero `sigaction` and `sigset_t` are valid C values, every
-    // field used is set below; `PREVIOUS` is written here only, by the thread that won
-    // `INSTALLED`, before the handler that reads it is installed.
+    // SAFETY: this thread owns the installation slot and saves PREVIOUS before
+    // the handler can read it. on_trap has the three-argument SA_SIGINFO ABI
+    // and remains callable for the life of the process.
     unsafe {
         let previous = match blaze_sys::posix::signal::get_action(blaze_sys::posix::signal::SIGTRAP) {
             Ok(previous) => previous,
@@ -692,6 +690,8 @@ unsafe fn regs(context: *mut c_void) -> Regs {
     Regs { pc: ss.__pc as usize, fp: ss.__fp as usize, sp: ss.__sp as usize }
 }
 
+/// # Safety
+/// `context` must be the live ucontext passed to the current SA_SIGINFO handler.
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 unsafe fn regs(context: *mut c_void) -> Regs {
     // SAFETY: the caller's contract; Linux's `ucontext_t` holds the saved registers inline.
@@ -713,6 +713,9 @@ unsafe fn resume_at(context: *mut c_void, pc: usize, x0: usize, x1: usize) {
     ss.__pc = pc as u64;
 }
 
+/// # Safety
+/// The handler must have exclusive access to the context described by [`regs`].
+/// `pc` must accept `x0` and `x1` with all other registers unchanged.
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 unsafe fn resume_at(context: *mut c_void, pc: usize, x0: usize, x1: usize) {
     // SAFETY: the caller's contract; rt_sigreturn loads the registers from this context.

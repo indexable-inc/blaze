@@ -353,15 +353,14 @@ impl<'d, 'n: 'd, S: NamesSource<'n>> ScopedBy<'d, 'n, S> {
         let direct = at_call && module == self.module && written.kind == PathKind::Plain && written.segments.len() == 1;
         let body = self.blocks.and_then(|blocks| blocks.body_key()).or(owner);
         let found = match body {
-            Some(key) if direct => {
+            Some(key) if direct && key != module => {
                 // A local item's library twin is declared in the block module.
                 // Members use their container's module, supplied by the caller.
                 let home = self.names.home_of(key).unwrap_or(module);
                 self.names.body_macro_at(home, self.names.body_cut(home, key), written)
             }
-            // Neither mapped blocks nor the shared preparation cache identifies
-            // a synthetic constant's owner. Keep ordinary module lookup for
-            // these calls and signatures until the caller supplies that key.
+            // A constant filed only under its module has no item mark.
+            // Looking up that module's home would move the call to its parent.
             Some(_) | None => self.names.macro_at(module, written),
         }
         .map_err(|e| NoMacro::Names(macro_lookup_error(MacroDefError::Path(e))))?;

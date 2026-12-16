@@ -21,13 +21,14 @@ use super::source::NamesSource;
 use crate::resolve::{Ns, Paths};
 
 /// One written member's dyn-compatibility facts (`v` its lowered text), `module` where its
-/// names resolve, `sized` the `#[lang = "sized"]` trait, `pointers` the library's `Box`, `Rc`,
+/// names resolve, `owner` the member's library key, `sized` the `#[lang = "sized"]` trait, `pointers` the library's `Box`, `Rc`,
 /// `Arc` and `Pin` a typed receiver (`self: Pin<&mut Self>`) is read against
 /// ([`super::receiver::classify`]). The checker decides from them
 /// (`blaze_typeck::dyn_compat`, the rule's one home), through `TraitDef.members`.
 pub fn member<'n, S: NamesSource<'n>>(
     resolver: &Paths<S>,
     module: LibKey,
+    owner: LibKey,
     sized: Option<LibKey>,
     pointers: &super::receiver::Pointers,
     marks: Option<blaze_scope::crate_roots::TextMarks<'_>>,
@@ -131,7 +132,7 @@ pub fn member<'n, S: NamesSource<'n>>(
         if let lf::TypeRef::Macro(_) = v.ty(t)? {
             let r = v.site(v.type_range(t)?)?;
             let text = v.text_at(v.type_range(t)?)?;
-            let Ok(x) = super::type_expand::expand_type_text(resolver.names, module, text, marks, r, alloc) else {
+            let Ok(x) = super::type_expand::expand_type_text(resolver.names, module, owner, text, marks, r, alloc) else {
                 return Ok(MemberShape::Unread(Unread::SignatureType));
             };
             let xv = x.view();
