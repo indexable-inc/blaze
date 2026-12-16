@@ -990,7 +990,7 @@ fn snippet_returns_result(body: &str) -> bool {
     let last_non_empty = body
         .lines()
         .rev()
-        .map(str::trim)
+        .map(|line| line.trim())
         .find(|l| !l.is_empty() && !l.starts_with("//"));
     matches!(
         last_non_empty,

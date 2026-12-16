@@ -6361,8 +6361,9 @@ where
                                 // `lazy` to re-queue/block the waiter, or fail explicitly.
                                 let lookup = lazy.begin_pooled_demand(&WireSymbol(symbol.0), shared)
                                     .map_err(LoopError::Parent)?;
-                                let target = DemandTarget::stage(symbol.0, lookup, pending_compile_jobs, wave.as_mut())
-                                    .ok_or(LoopError::Parent(ParentError::NotReady { symbol: symbol.0 }))?;
+                                let Some(target) = DemandTarget::stage(symbol.0, lookup, pending_compile_jobs, wave.as_mut()) else {
+                                    return Err(LoopError::Parent(ParentError::NotReady { symbol: symbol.0 }));
+                                };
                                 if target.dep != symbol.0 {
                                     settle_blocked.insert(symbol.0, target.dep);
                                 }
@@ -10380,7 +10381,11 @@ mod tests {
                 };
                 if n == 16 {
                     assert!(!defer_image_republish(BootImageOutcome::Reused, overlay.len));
-                    assert!(meta.encode().is_err());
+                    match meta.encode() {
+                        Err(OwnError::WarmPlan("full boot overlay requires publication")) => {}
+                        Err(other) => panic!("unexpected overlay error: {other:?}"),
+                        Ok(_) => panic!("full boot overlay must require publication"),
+                    }
                     break;
                 }
                 assert!(defer_image_republish(BootImageOutcome::Reused, overlay.len));

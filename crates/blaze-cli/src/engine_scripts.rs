@@ -2645,8 +2645,9 @@ impl<'f> ScriptsStage<'f> {
                 .filter(|_| name.kind == Kind::Script && made.is_ok())
                 .map(|scripts| scripts.verify_linux_sysroot_unchanged(crate::graph::TRIPLE, handles.env.heap.alloc()));
             if let Some(Err(why)) = sysroot {
-                let text = blaze_text::text_in(frame, |out| out.put_display(&why));
-                let words = work::held_str(text.as_str(), frame);
+                let mut text = blaze_own::String::new_in(frame);
+                text.put_display(&why);
+                let words: &str = text.into_bump_str();
                 made = Err(Failure {
                     failure: TaskFailure {
                         name,

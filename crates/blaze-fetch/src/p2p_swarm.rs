@@ -895,7 +895,7 @@ impl<'id> SwarmPeerScheduler<'id> {
     pub fn plan_next_fetches<A: Allocator>(
         &mut self,
         now_us: u64,
-        out_actions: &mut impl ActionSink<'id, A>,
+        #[blaze::consumes] out_actions: &mut impl ActionSink<'id, A>,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<usize, StreamExecError> {
         if self.machine.is_halted() || self.machine.is_complete() {

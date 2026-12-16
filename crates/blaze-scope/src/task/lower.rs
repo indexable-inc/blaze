@@ -657,11 +657,11 @@ impl<'s, 'a> Cfg<'s, 'a> {
                     // core/src/default.rs): the name, then the helpers as a proc derive writes
                     // them (`ProcAttr::read`'s split).
                     let mut parts = SplitTop::new(args(content));
-                    let arg = parts.next().map_or("", str::trim);
+                    let arg = parts.next().unwrap_or("").trim();
                     if !arg.is_empty() {
                         attrs.builtin_name = Some(arg);
                     }
-                    attrs.builtin_helpers = parts.map(str::trim).find(|part| head(part) == "attributes").map_or("", args);
+                    attrs.builtin_helpers = derive_helpers(parts);
                 }
                 "proc_macro" | "proc_macro_attribute" | "proc_macro_derive" => {
                     if let Some(it) = ProcAttr::read(content) {
@@ -1174,6 +1174,16 @@ pub enum ProcDecls<'c> {
     Module { here: &'c [ProcExport<'c>] },
 }
 
+fn derive_helpers<'t>(parts: SplitTop<'t>) -> &'t str {
+    for part in parts {
+        let part = part.trim();
+        if head(part) == "attributes" {
+            return args(part);
+        }
+    }
+    ""
+}
+
 impl<'t> ProcAttr<'t> {
     /// Reads `proc_macro`, `proc_macro_attribute` or `proc_macro_derive(..)` (an attribute's
     /// content); `None` for any other attribute or a derive without a name.
@@ -1192,7 +1202,7 @@ impl<'t> ProcAttr<'t> {
         if name.is_empty() {
             return None;
         }
-        let helpers = parts.map(str::trim).find(|part| head(part) == "attributes").map_or("", args);
+        let helpers = derive_helpers(parts);
         Some(ProcAttr { kind, derive: Some(name), helpers })
     }
 

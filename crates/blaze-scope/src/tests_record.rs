@@ -375,7 +375,7 @@ fn test_of(names: &CrateNames<'_>, key: ItemKey, strings: &mut RecordBytes<'_>) 
                             Some(false) => {}
                             Some(true) => {
                                 let start = stack.len();
-                                stack.extend_from_iter(parts.map(str::trim).filter(|p| !p.is_empty()));
+                                stack.extend_from_iter(parts.map(|part| part.trim()).filter(|p| !p.is_empty()));
                                 stack[start..].reverse();
                             }
                         }

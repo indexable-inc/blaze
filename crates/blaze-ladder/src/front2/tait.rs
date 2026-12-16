@@ -247,7 +247,7 @@ fn named_type<'n, S: NamesSource<'n>>(names: S, module: LibKey, path: &str) -> O
     let absolute = path.starts_with("::");
     let mut held: [&str; MOST_SEGMENTS] = [""; MOST_SEGMENTS];
     let mut len = 0usize;
-    for s in path.split("::").map(str::trim).filter(|s| !s.is_empty()) {
+    for s in path.split("::").map(|s| s.trim()).filter(|s| !s.is_empty()) {
         if len == MOST_SEGMENTS || s.contains(['<', '>', '$', ' ']) || (len > 0 && matches!(s, "crate" | "self")) {
             return None;
         }

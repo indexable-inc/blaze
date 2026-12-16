@@ -1545,7 +1545,7 @@ fn expand_use_tree<'src, 'mem>(
                 base
             };
             with alloc = scratch {
-                base.0.extend_from_iter(head.split("::").map(str::trim).filter(|p| !p.is_empty()));
+                base.0.extend_from_iter(head.split("::").map(|seg| seg.trim()).filter(|p| !p.is_empty()));
             }
             let inner = &s[open + 1..close];
             let inner_base_off = entry.rest_start
@@ -1588,7 +1588,7 @@ fn expand_use_tree<'src, 'mem>(
             None => (s, None),
         };
         let mut full = entry.prefix;
-        for seg in path_part.split("::").map(str::trim).filter(|p| !p.is_empty()) {
+        for seg in path_part.split("::").map(|seg| seg.trim()).filter(|p| !p.is_empty()) {
             if seg != "self" {
                 with alloc = scratch { full.push(seg) };
             }

@@ -1147,7 +1147,10 @@ impl<'n> Log<'n> {
 
     /// The errors kept, in the order met.
     pub fn errors(&self) -> Ref<'_, Vec<SourceError<'n>>> {
-        Ref::map(self.errors.borrow(), |errors| &**errors)
+        fn entries<'r, 'src>(errors: &'r Covariant<'src, Vec<SourceError<'src>>>) -> &'r Vec<SourceError<'src>> {
+            errors
+        }
+        Ref::map(self.errors.borrow(), entries)
     }
 
     /// How many errors past [`MOST_ERRORS`] were met and not kept.

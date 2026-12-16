@@ -296,7 +296,8 @@ pub struct ErrorText(Guarded<'static, CapString>);
 
 impl ErrorText {
     pub(super) fn show(what: impl Show, frame: &Frame, alloc: Alloc<'static>) -> Self {
-        let text = blaze_text::text_in(frame, |out| out.show(&what));
+        let mut text = String::new_in(frame);
+        what.show(&mut text);
         owned_str(text.as_str(), alloc)
     }
 

@@ -32,7 +32,8 @@ use super::walk_cache::RowOutcome;
 pub(super) const TLS_SPECIALS: [Special<'static>; 2] = [Special::Getter, Special::Ender];
 
 fn refused(why: impl blaze_text::Show, frame: &Frame, heap: &'static Heap) -> CliError {
-    let text = blaze_text::text_in(frame, |out| out.str("JIT bundle: ").show(&why));
+    let mut text = blaze_own::String::new_in(frame);
+    text.str("JIT bundle: ").show(&why);
     box_err(ExportCliError::JitLauncher { shown: super::error::owned_str(text.as_str(), heap.alloc()) }, heap)
 }
 
@@ -54,7 +55,9 @@ fn native_archive_name<'f>(hex: &str, platform: Platform, frame: &'f Frame) -> b
         Platform::MacosArm64 => ".dylib",
         Platform::LinuxArm64 | Platform::LinuxX86_64 => ".so",
     };
-    blaze_text::text_in(frame, |out| out.str("lib").str(hex).str(ext))
+    let mut name = blaze_own::String::new_in(frame);
+    name.str("lib").str(hex).str(ext);
+    name
 }
 
 /// Only skipped function instances may supply lazy slots. The entry and
@@ -258,13 +261,19 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
     let mut datums = Vec::new_in(alloc);
     let mut has_tls = false;
     for chunk in decoded {
-        let (code, data, tls) = chunk.map_err(|(symbol, why)| {
-            let failure = refused(
-                blaze_text::show_with(|out| _ = out.str("decoding ").hex_bytes(&symbol.0).str(": ").put_display(&why)), frame, heap,
-            );
-            bstd::error::ignored(why, crate::Ignore::ReturnedAsText);
-            failure
-        })?;
+        let (code, data, tls) = match chunk {
+            Ok(decoded) => decoded,
+            Err((symbol, why)) => {
+                if let Some(later) = walk_error {
+                    bstd::error::ignored(later, super::error::Ignore::AfterFailure);
+                }
+                let failure = refused(
+                    blaze_text::show_with(|out| _ = out.str("decoding ").hex_bytes(&symbol.0).str(": ").put_display(&why)), frame, heap,
+                );
+                bstd::error::ignored(why, crate::Ignore::ReturnedAsText);
+                return Err(failure);
+            }
+        };
         records.extend_from_slice(code.as_slice());
         datums.extend_from_slice(data.as_slice());
         has_tls |= tls;

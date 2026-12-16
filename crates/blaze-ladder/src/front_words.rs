@@ -190,7 +190,7 @@ pub(crate) fn repr_parts(args: &str, out: &mut ReprAttrs) -> Result<(), &'static
             .ok_or("a `repr(wire(..))` version that is not `vN` (1..=65535)")?;
         Ok(v)
     };
-    for part in inner.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+    for part in inner.split(',').map(|part| part.trim()).filter(|p| !p.is_empty()) {
         let int = |i| Some(IntRepr::Signed(i));
         let uint = |u| Some(IntRepr::Unsigned(u));
         match part {

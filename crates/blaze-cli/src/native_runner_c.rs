@@ -326,24 +326,21 @@ fn kept<'s>(scratch: &'s Frame, words: fmt::Arguments<'_>) -> &'s str {
 }
 
 fn kept_display<'s>(scratch: &'s Frame, prefix: Option<&str>, value: &impl Display) -> &'s str {
-    let text = blaze_text::text_in(scratch, |out| {
-        if let Some(p) = prefix {
-            out.push_str(p);
-            out.push_str(": ");
-        }
-        blaze_text::PutDisplay::put_display(out, value)
-    });
-    crate::work::held_str(text.as_str(), scratch)
+    let mut text = blaze_own::String::new_in(scratch);
+    if let Some(p) = prefix {
+        text.push_str(p);
+        text.push_str(": ");
+    }
+    text.put_display(value);
+    text.into_bump_str()
 }
 
 fn kept_parts<'s>(scratch: &'s Frame, parts: &[&str]) -> &'s str {
-    let text = blaze_text::text_in(scratch, |out| {
-        for part in parts {
-            out.push_str(part);
-        }
-        out
-    });
-    crate::work::held_str(text.as_str(), scratch)
+    let mut text = blaze_own::String::new_in(scratch);
+    for part in parts {
+        text.push_str(part);
+    }
+    text.into_bump_str()
 }
 
 #[expect(clippy::too_many_arguments, reason = "one-time C task toolchain and capability setup")]

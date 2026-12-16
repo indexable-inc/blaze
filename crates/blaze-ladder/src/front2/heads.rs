@@ -984,7 +984,7 @@ pub(crate) fn parse_no_auto_args(args: &str) -> Result<u8, &'static str> {
         return Ok(AutoPubFlags::NO_ALL);
     }
     let mut mask = 0u8;
-    for part in inner.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+    for part in inner.split(',').map(|part| part.trim()).filter(|p| !p.is_empty()) {
         let last = part.rsplit("::").next().unwrap_or(part).trim();
         mask |= match last {
             "Debug" => AutoPubFlags::NO_DEBUG,
@@ -1619,7 +1619,7 @@ fn exact_in<T: Copy>(src: &[T], alloc: Alloc<'static>) -> blaze_own::Vec<T, Allo
 /// checker binds them to the own const parameters in that order). Any other form is refused.
 fn legacy_positions<A: core::alloc::Allocator>(args: &str, r: Range, out: &mut blaze_own::Vec<u32, A>) -> Result<(), Why> {
     let inner = args.trim().strip_prefix('(').and_then(|a| a.strip_suffix(')')).ok_or(Why::Unsupported("a `rustc_legacy_const_generics` attribute without a parenthesized list", r))?;
-    for part in inner.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+    for part in inner.split(',').map(|part| part.trim()).filter(|p| !p.is_empty()) {
         if !part.bytes().all(|b| b.is_ascii_digit()) {
             return Err(Why::Unsupported("a `rustc_legacy_const_generics` position that is not an unsuffixed decimal integer", r));
         }

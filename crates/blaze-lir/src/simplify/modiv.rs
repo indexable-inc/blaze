@@ -6,6 +6,7 @@
 
 use core::alloc::Allocator;
 
+use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::{BrandedAlloc, LinearGuard, Vec, with_brand};
 
 use super::{
@@ -239,7 +240,7 @@ impl<A: Allocator + Copy> Analysis<'_, '_, A> {
         let params = view.params(Block(header));
         let pos = to_idx(iv) - params.start;
         let rem = plan.insert(params.end, len, Insert::Param);
-        let mut steps: Vec<(u32, u32), A> = Vec::new_in(alloc);
+        let mut steps = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
         let mut entry = false;
         let mut back = false;
         for &source in self.preds.get(to_idx(header))? {
@@ -291,13 +292,9 @@ impl<A: Allocator + Copy> Analysis<'_, '_, A> {
                         return;
                     }
                     // The defining Add dominates every edge sharing this step.
-                    if let Some(&(_, result)) = steps.iter().find(|pair| pair.0 == arg) {
-                        result
-                    } else {
-                        let result = plan.insert(to_idx(arg) + 1, len, Insert::Step { rem });
-                        steps.push((arg, result));
-                        result
-                    }
+                    *steps.entry(arg).or_insert_with(|| {
+                        plan.insert(to_idx(arg) + 1, len, Insert::Step { rem })
+                    })
                 };
                 plan.args.push(Argument { term, ordinal: edge.ordinal, param: rem, value });
             });

@@ -41,7 +41,7 @@ use core::{fmt, time::Duration};
 use blaze_h1::{ContentRange, Follow, HeaderFault, Range, Redirects};
 use blaze_mem::Frame;
 use blaze_own::SharedAlloc;
-use blaze_text::{Writes as _, text_in};
+use blaze_text::Writes as _;
 
 /// Explicit sans-IO HTTP/1.1 exchange state machine over [`blaze_machine::Machine`] and
 /// [`blaze_h1`].
@@ -497,6 +497,13 @@ fn waited(cx: &Cx, wait: &Cx, wire: Wire, error: NetError) -> HttpKind {
     }
 }
 
+fn host_with_port<'f>(frame: &'f Frame, origin: &Origin) -> blaze_own::String<&'f Frame> {
+    let at = origin.at();
+    let mut out = blaze_own::String::new_in(frame);
+    out.str(at.host()).byte(b':').int(at.port());
+    out
+}
+
 /// `request` sent to `url` on a new connection from `line`: the connection its answer comes on.
 fn send(cx: &Cx, line: &Line, request: &Request<'_>, url: &Url) -> Result<Conn, HttpKind> {
     let Some(origin) = url.origin() else { return Err(HttpKind::NoOrigin) };
@@ -518,7 +525,7 @@ fn send(cx: &Cx, line: &Line, request: &Request<'_>, url: &Url) -> Result<Conn, 
             true => at.host(),
             false => {
                 // alloc: once per request on a port not the scheme's, its `Host`, in the frame.
-                with_port = text_in(frame, |out| out.str(at.host()).byte(b':').int(at.port()));
+                with_port = host_with_port(frame, origin);
                 with_port.as_str()
             }
         };
@@ -666,8 +673,7 @@ fn hop(frame: &Frame, url: &Url, follow: &mut Follow, method: Method, status: u1
     }
     let Some(origin) = url.origin() else { return Err(HttpKind::NoOrigin) };
     // alloc: once per hop, in the task's frame, its origin's `host:port` as the core compares it.
-    let at = origin.at();
-    let authority = text_in(frame, |out| out.str(at.host()).byte(b':').int(at.port()));
+    let authority = host_with_port(frame, origin);
     let from = blaze_h1::Origin { scheme: origin.scheme().as_str(), authority: authority.as_str() };
     let next = match follow.next(from, status, location) {
         Ok(Some(next)) => next,
