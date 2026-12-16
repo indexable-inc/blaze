@@ -201,23 +201,25 @@ mod tests {
         assert_eq!(current("f", b"BC", b"BCL2"), Ok(&b"BC"[..]), "too short to name a form: the reader refuses it");
     }
 
-    /// Rule 21 across builds: two builds of blaze (two linker ids) move every kind's key with
-    /// zero `build.rs` scripts, while one build id gives one deterministic table.
+    /// Only build-bound producers change keys across otherwise identical images.
     #[test]
-    fn another_build_moves_every_kinds_key() {
+    fn kind_and_engine_keys_follow_their_stage_across_builds() {
         let rules = crate::lints::Lints::NONE.rules;
-        let one = tools(&crate::producers::table(b"one build"), rules);
-        let other = tools(&crate::producers::table(b"another build"), rules);
-        for kind in Kind::ALL {
-            assert_ne!(row_of(kind), Row::Whole, "{kind:?} must map to a dedicated stage Row, never Row::Whole");
-            assert_ne!(one[kind.index()], other[kind.index()], "{kind:?} must move across binary build_id changes (Rule 21)");
-        }
-        let (new_one, new_other) = (crate::engine_store::tools(&one), crate::engine_store::tools(&other));
-        for kind in Kind::ALL {
-            assert_ne!(new_one.0[kind.index()], new_other.0[kind.index()], "{kind:?} engine tool must move across binary build_id changes (Rule 21)");
-        }
-        assert_eq!(tools(&crate::producers::table(b"one build"), rules), one, "the control: one build, one table");
-        std::println!("home: every kind moves across binary build_id changes with zero build.rs");
+        let check = |table: fn(&[u8]) -> Producers, stable: bool| {
+            let one = tools(&table(b"one build"), rules);
+            let other = tools(&table(b"another build"), rules);
+            assert_eq!(one, tools(&table(b"one build"), rules));
+            let first = crate::engine_store::tools(&one);
+            let second = crate::engine_store::tools(&other);
+            for kind in Kind::ALL {
+                let i = kind.index();
+                assert_ne!(row_of(kind), Row::Whole, "{kind:?}");
+                assert_eq!(one[i] == other[i], stable, "{kind:?}");
+                assert_eq!(first.0[i] == second.0[i], stable, "engine {kind:?}");
+            }
+        };
+        check(Producers::of_build, false);
+        check(crate::producers::table, option_env!("BLAZE_STAGE_SCHEMA").is_some());
     }
 
     /// Rule 21 / Rule 54 proof: bumping any record format `VERSION` (`items_record::VERSION`,
