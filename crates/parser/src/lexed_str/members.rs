@@ -174,7 +174,10 @@ impl Members {
                 IDENT
                     if matches!(
                         SyntaxKind::from_contextual_keyword(word, self.edition),
-                        Some(DEFAULT_KW | AUTO_KW | SAFE_KW | PURE_KW | COMPTIME_KW)
+                        Some(
+                            DEFAULT_KW | AUTO_KW | SAFE_KW | PURE_KW | COMPTIME_KW | SPEC_KW
+                            | PROOF_KW
+                        )
                     ) =>
                 {
                     State::Start

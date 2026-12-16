@@ -198,8 +198,9 @@ pub(super) fn opt_item<S: Sink>(
         has_mods = true;
     }
 
-    // Blaze 2040 contextual `fn` modifiers (`pure fn`, `comptime fn`, `pure comptime fn`).
-    eat_fn_contextual_mods(p, &mut has_mods);
+    // Both sides of the Rust modifiers share one verification qualifier.
+    let mut has_qualifier = false;
+    eat_fn_contextual_mods(p, &mut has_mods, &mut has_qualifier);
 
     // modifiers
     if p.at(T![const]) && p.nth(1) != T!['{'] && !at_comptime_block(p) {
@@ -290,10 +291,7 @@ pub(super) fn opt_item<S: Sink>(
 
                 has_mods = true;
             }
-            IDENT
-                if (p.nth_at_contextual_kw(1, T![pure])
-                    || p.nth_at_contextual_kw(1, T![comptime]))
-                    && p.is_fn_after_modifiers(2) =>
+            IDENT if p.contextual_fn_modifier(1).is_some() && p.is_fn_after_modifiers(2) =>
             {
                 p.bump_remap(T![default]);
                 has_mods = true;
@@ -303,7 +301,7 @@ pub(super) fn opt_item<S: Sink>(
     }
 
     // Allow `const pure fn`, `unsafe pure fn`, `default pure fn`, `default comptime fn`, etc.
-    eat_fn_contextual_mods(p, &mut has_mods);
+    eat_fn_contextual_mods(p, &mut has_mods, &mut has_qualifier);
 
     // items
     match p.current() {
@@ -386,8 +384,7 @@ fn opt_item_without_modifiers<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> Resu
 
         T![const]
             if (la == IDENT || la == T![_] || la == T![mut])
-                && !((p.nth_at_contextual_kw(1, T![pure]) || p.nth_at_contextual_kw(1, T![comptime]))
-                    && p.is_fn_after_modifiers(2)) =>
+                && !(p.contextual_fn_modifier(1).is_some() && p.is_fn_after_modifiers(2)) =>
         {
             consts::konst(p, m)
         }
@@ -678,17 +675,22 @@ fn fn_<S: Sink>(p: &mut Parser<'_, S>, m: Marker, is_in_trait: bool) {
     m.complete(p, FN);
 }
 
-/// Consumes contextual `pure` and/or `comptime` modifiers when followed by a `fn` item.
-fn eat_fn_contextual_mods<S: Sink>(p: &mut Parser<'_, S>, has_mods: &mut bool) {
-    for _ in 0..2 {
-        if p.at_contextual_kw(T![pure]) && p.is_fn_after_modifiers(1) {
-            p.bump_remap(T![pure]);
-            *has_mods = true;
-        } else if p.at_contextual_kw(T![comptime]) && p.is_fn_after_modifiers(1) {
-            p.bump_remap(T![comptime]);
-            *has_mods = true;
+fn eat_fn_contextual_mods<S: Sink>(
+    p: &mut Parser<'_, S>,
+    has_mods: &mut bool,
+    has_qualifier: &mut bool,
+) {
+    if p.contextual_fn_modifier(0).is_none() || !p.is_fn_after_modifiers(1) {
+        return;
+    }
+    *has_mods = true;
+    while let Some(kind) = p.contextual_fn_modifier(0) {
+        let qualifier = matches!(kind, T![spec] | T![proof]);
+        if qualifier && *has_qualifier {
+            p.err_and_bump("expected at most one verification qualifier (`spec` or `proof`)");
         } else {
-            break;
+            *has_qualifier |= qualifier;
+            p.bump_remap(kind);
         }
     }
 }

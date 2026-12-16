@@ -18,7 +18,7 @@
 
 use core::cell::Cell;
 
-use parser::{Edition, Extensions, LexedStr, OutlineStep, Reparser, Step};
+use parser::{Edition, Extensions, LexedStr, OutlineStep, Reparser, Step, VerificationEnabled};
 use syntax_tree::{FlatTree, Language, Splice, Text};
 
 use crate::{
@@ -49,6 +49,7 @@ pub(crate) fn incremental_reparse(
     errors: impl IntoIterator<Item = SyntaxError>,
     edition: Edition,
     extensions: Extensions,
+    verification: VerificationEnabled,
     outline: Option<Edition>,
 ) -> Option<(FlatTree, Vec<SyntaxError>, TextRange)> {
     // An outline's lazy nodes are parsed in its edition: another one is a new parse.
@@ -61,7 +62,9 @@ pub(crate) fn incremental_reparse(
         insert,
         &source[usize::from(delete.end())..],
     ]);
-    reparse_onto(tree, delete, insert, &new_source, errors, edition, extensions, outline)
+    reparse_onto(
+        tree, delete, insert, &new_source, errors, edition, extensions, verification, outline,
+    )
 }
 
 /// [`incremental_reparse`] of the edit that makes `tree`'s text `new_source`, whose tree shares
@@ -73,6 +76,7 @@ pub(crate) fn incremental_reparse_onto(
     errors: impl IntoIterator<Item = SyntaxError>,
     edition: Edition,
     extensions: Extensions,
+    verification: VerificationEnabled,
     outline: Option<Edition>,
 ) -> Option<(FlatTree, Vec<SyntaxError>, TextRange)> {
     if outline.is_some_and(|it| it != edition) {
@@ -83,7 +87,9 @@ pub(crate) fn incremental_reparse_onto(
         .checked_sub(tree.source().len())
         .expect("the edit deletes no more than the old text has");
     let insert = &new_source[start..start + insert_len];
-    reparse_onto(tree, delete, insert, new_source, errors, edition, extensions, outline)
+    reparse_onto(
+        tree, delete, insert, new_source, errors, edition, extensions, verification, outline,
+    )
 }
 
 fn reparse_onto(
@@ -94,10 +100,12 @@ fn reparse_onto(
     errors: impl IntoIterator<Item = SyntaxError>,
     edition: Edition,
     extensions: Extensions,
+    verification: VerificationEnabled,
     outline: Option<Edition>,
 ) -> Option<(FlatTree, Vec<SyntaxError>, TextRange)> {
-    let edit =
-        Edit::new(tree, delete, insert, new_source, 0, edition, extensions, outline.is_some());
+    let edit = Edit::new(
+        tree, delete, insert, new_source, 0, edition, extensions, verification, outline.is_some(),
+    );
     let mut unit = edit.unit()?;
     let merged = merge_errors(errors, core::slice::from_mut(&mut unit))?;
     let tree = tree.splice_all(&[unit.splice(new_source)], new_source.clone());
@@ -118,6 +126,7 @@ pub(crate) fn reparse_all(
     errors: impl IntoIterator<Item = SyntaxError>,
     edition: Edition,
     extensions: Extensions,
+    verification: VerificationEnabled,
     outline: Option<Edition>,
 ) -> Option<(FlatTree, Vec<SyntaxError>)> {
     if outline.is_some_and(|it| it != edition) {
@@ -136,8 +145,9 @@ pub(crate) fn reparse_all(
             let after = groups.last().map_or(TextSize::new(0), |it: &Group| it.delete.end());
             let before = edits.get(next).map_or(TextSize::of(&**tree.source()), |it| it.0.start());
             let bounds = TextRange::new(after, before);
-            let attempt =
-                group.edit(tree, new_source, bounds, edition, extensions, outline.is_some());
+            let attempt = group.edit(
+                tree, new_source, bounds, edition, extensions, verification, outline.is_some(),
+            );
             let unit = attempt.unit();
             let reach = attempt.reach.get();
             if units.last().is_some_and(|it: &Unit| it.reach.end() >= reach.start()) {
@@ -188,6 +198,7 @@ impl Group {
         bounds: TextRange,
         edition: Edition,
         extensions: Extensions,
+        verification: VerificationEnabled,
         outline: bool,
     ) -> Edit<'a> {
         let start = u32::from(self.delete.start()) as i64 + self.shift;
@@ -201,6 +212,7 @@ impl Group {
             self.shift,
             edition,
             extensions,
+            verification,
             outline,
         );
         Edit { bounds, ..edit }
@@ -291,6 +303,7 @@ struct Edit<'a> {
     edition: Edition,
     /// The syntax extensions the tree was parsed under, which each part parsed again is too.
     extensions: Extensions,
+    verification: VerificationEnabled,
     outline: bool,
     /// The old text the checks have read so far.
     reach: Cell<TextRange>,
@@ -305,6 +318,7 @@ impl<'a> Edit<'a> {
         shift: i64,
         edition: Edition,
         extensions: Extensions,
+        verification: VerificationEnabled,
         outline: bool,
     ) -> Edit<'a> {
         let reach = Cell::new(delete);
@@ -318,6 +332,7 @@ impl<'a> Edit<'a> {
             bounds,
             edition,
             extensions,
+            verification,
             outline,
             reach,
         }
@@ -492,7 +507,8 @@ impl Edit<'_> {
         // clone: a count of the new text, which the node's tree shares
         let mut builder = SyntaxTreeBuilder::sourced_range(self.new_source.clone(), range);
         builder.lazy(BLOCK_EXPR, TextSize::of(text));
-        let (with, _no_errors) = builder.finish_raw(self.edition, self.extensions);
+        let (with, _no_errors) =
+            builder.finish_raw(self.edition, self.extensions, self.verification);
         self.parsed(at, Some(with), lexer_errors(&lexed, TextSize::new(0)).collect())
     }
 
@@ -511,7 +527,8 @@ impl Edit<'_> {
             return None;
         }
         let input = lexed.to_input(self.edition);
-        let tokens = input.tokens().with_extensions(self.extensions);
+        let tokens =
+            input.tokens().with_extensions(self.extensions).with_verification(self.verification);
         // clone: a count of the new text, which the node's tree shares
         let source = self.new_source.clone();
         let (with, errors) = reparse_node(
@@ -565,7 +582,8 @@ impl Edit<'_> {
         // `lexes_alone` showed the lexer ends a token where the item ends.
         let ahead = LexedStr::new(self.edition, &tree.source()[usize::from(range.end())..ahead]);
         let input = lexed.to_input_followed_by(&ahead, self.edition);
-        let tokens = input.tokens().with_extensions(self.extensions);
+        let tokens =
+            input.tokens().with_extensions(self.extensions).with_verification(self.verification);
         let output = match in_full {
             true => Reparser::top_level_item().parse(tokens),
             false => Reparser::top_level_item().parse_outline(tokens),
@@ -588,8 +606,9 @@ impl Edit<'_> {
         }
         // clone: a count of the new text, which the node's tree shares
         let source = self.new_source.clone();
-        let (with, errors) =
-            build_node(source, new, &lexed, &output, self.edition, self.extensions, kind)?;
+        let (with, errors) = build_node(
+            source, new, &lexed, &output, self.edition, self.extensions, self.verification, kind,
+        )?;
         self.parsed(at, Some(with), errors)
     }
 
@@ -824,6 +843,7 @@ mod tests {
                 before.errors.as_deref().unwrap_or_default().iter().cloned(),
                 Edition::CURRENT,
                 Extensions::NONE,
+                VerificationEnabled::Disabled,
                 None,
             )
             .unwrap();
@@ -1139,6 +1159,7 @@ enum Foo {
             [],
             Edition::CURRENT,
             Extensions::NONE,
+            VerificationEnabled::Disabled,
             Some(Edition::CURRENT),
         )
         .unwrap();
@@ -1148,6 +1169,7 @@ enum Foo {
             errors,
             Some(Edition::CURRENT),
             Extensions::NONE,
+            VerificationEnabled::Disabled,
         );
         let parsed = SourceFile::parse_outline(Text::from(after), Edition::CURRENT);
         assert_eq!(parsed.tree.as_ref().unwrap().flat().lazies().count(), 2);

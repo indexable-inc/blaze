@@ -34,6 +34,40 @@ pub(super) fn at_clause_kw<S: Sink>(p: &Parser<'_, S>, n: usize) -> bool {
         || p.nth_at_contextual_kw(n, T![invariant])
 }
 
+/// After a predicate, a trailing comma may introduce another predicate whose
+/// type happens to be named `requires`, e.g. `where T: Copy, requires<T>: Clone`.
+pub(super) fn clause_after_predicate<S: Sink>(p: &Parser<'_, S>, comma: bool) -> bool {
+    if !at_clause_kw(p, 0) {
+        return false;
+    }
+    if !comma {
+        return true;
+    }
+    if matches!(p.nth(1), T![:] | T![<]) {
+        return false;
+    }
+    // Only the colon after the group distinguishes a type macro
+    // (`requires!(T): Clone`) from a negation (`requires !(x > 0)`).
+    if p.nth(1) != T![!] || !matches!(p.nth(2), T!['('] | T!['['] | T!['{']) {
+        return true;
+    }
+    let mut depth = 1usize;
+    let mut offset = 3usize;
+    while depth != 0 {
+        let kind = p.peek_kind(offset);
+        if kind == EOF {
+            return true;
+        }
+        if matches!(kind, T!['('] | T!['['] | T!['{']) {
+            depth += 1;
+        } else if matches!(kind, T![')'] | T![']'] | T!['}']) {
+            depth -= 1;
+        }
+        offset += 1;
+    }
+    p.peek_kind(offset) != T![:]
+}
+
 /// The comma-separated expressions of a clause, up to the next clause or the body.
 fn expr_list<S: Sink>(p: &mut Parser<'_, S>) {
     while !at_clause_boundary(p) {

@@ -589,7 +589,11 @@ fn direct_flat_tree_sink_matches_output_builder_bit_for_bit() {
             }
             OutlineStrStep::Lazy { kind, text } => builder.lazy(kind, TextSize::of(text)),
         });
-        let (tree, mut errors) = builder.finish_raw(edition, parser::Extensions::NONE);
+        let (tree, mut errors) = builder.finish_raw(
+            edition,
+            parser::Extensions::NONE,
+            crate::VerificationEnabled::Disabled,
+        );
         errors.extend(crate::parsing::lexer_errors(&lexed, TextSize::new(0)));
         (tree, errors)
     };
@@ -633,8 +637,13 @@ default impl T for S {
         for edition in [Edition::Edition2015, Edition::CURRENT] {
             for outline in [false, true] {
                 let (want_tree, want_errors) = reference(&text, edition, outline);
-                let (got_tree, got_errors) =
-                    crate::parsing::parse_text(&text, edition, parser::Extensions::NONE, outline);
+                let (got_tree, got_errors) = crate::parsing::parse_text(
+                    &text,
+                    edition,
+                    parser::Extensions::NONE,
+                    crate::VerificationEnabled::Disabled,
+                    outline,
+                );
                 assert_eq!(
                     &**got_tree.flat(),
                     &want_tree,
@@ -647,5 +656,163 @@ default impl T for S {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn verification_tokens_match_in_handles_views_and_lazy_bodies() {
+    use crate::{
+        Extensions, VerificationEnabled,
+        view::{self, AstNode as _},
+    };
+
+    let text = "spec fn s() { 1 } proof fn p() { ghost let x = 1; ghost { x } proof { } }";
+    let edition = Edition::CURRENT;
+    let enabled = VerificationEnabled::Enabled;
+    for parse in [
+        SourceFile::parse_with_verification(text, edition, Extensions::NONE, enabled),
+        SourceFile::parse_outline_with_verification(text, edition, Extensions::NONE, enabled),
+    ] {
+        assert_eq!(parse.verification(), enabled);
+        assert_eq!(parse.clone().verification(), enabled);
+        assert_eq!(parse.downgrade().upgrade().unwrap().verification(), enabled);
+        if parse.is_outline() {
+            let tree = parse.tree.as_ref().unwrap().flat();
+            assert_eq!(tree.lazies().count(), 2);
+            assert!(tree.lazies().all(|at| !tree.is_parsed(at)));
+        }
+        let root = parse.syntax_node();
+        let handles: Vec<(bool, bool)> = root
+            .descendants()
+            .filter_map(ast::Fn::cast)
+            .map(|f| (f.spec_token().is_some(), f.proof_token().is_some()))
+            .collect();
+        let views: Vec<(bool, bool)> = parse
+            .root()
+            .descendants()
+            .filter_map(view::Fn::cast)
+            .map(|f| (f.spec_token().is_some(), f.proof_token().is_some()))
+            .collect();
+        assert_eq!(handles, [(true, false), (false, true)]);
+        assert_eq!(views, handles);
+
+        let blocks: Vec<(bool, bool)> = root
+            .descendants()
+            .filter_map(ast::BlockExpr::cast)
+            .map(|b| (b.ghost_token().is_some(), b.proof_token().is_some()))
+            .collect();
+        let borrowed: Vec<(bool, bool)> = parse
+            .root()
+            .descendants()
+            .filter_map(view::BlockExpr::cast)
+            .map(|b| (b.ghost_token().is_some(), b.proof_token().is_some()))
+            .collect();
+        assert_eq!(blocks, [(false, false), (false, false), (true, false), (false, true)]);
+        assert_eq!(borrowed, blocks);
+
+        let binding = root.descendants().find_map(ast::LetStmt::cast).unwrap();
+        let view = parse.root().descendants().find_map(view::LetStmt::cast).unwrap();
+        assert_eq!(
+            binding.ghost_token().unwrap().text_range(),
+            view.ghost_token().unwrap().text_range()
+        );
+        assert!(parse.errors_with_bodies().is_empty());
+    }
+}
+
+#[test]
+fn only_the_first_verification_qualifier_is_a_function_token() {
+    for (prefix, spec) in [("spec const proof", true), ("proof spec", false)] {
+        let text = format!("{prefix} fn f() {{}}");
+        let parse = SourceFile::parse(&text, Edition::CURRENT);
+        assert!(parse.has_parser_errors());
+        let function = parse.syntax_node().descendants().find_map(ast::Fn::cast).unwrap();
+        assert_eq!(function.spec_token().is_some(), spec);
+        assert_eq!(function.proof_token().is_some(), !spec);
+    }
+}
+
+#[test]
+fn verification_is_a_parse_choice_even_when_the_tree_is_identical() {
+    use crate::{Extensions, SyntaxKind, VerificationEnabled};
+
+    let edition = Edition::CURRENT;
+    let enabled = VerificationEnabled::Enabled;
+    let disabled = VerificationEnabled::Disabled;
+    let text = "fn f() {}";
+    let plain = SourceFile::parse(text, edition);
+    assert_eq!(plain.verification(), disabled);
+    assert_ne!(
+        plain,
+        SourceFile::parse_with_verification(text, edition, Extensions::NONE, enabled)
+    );
+
+    let file = SourceFile::parse_with_verification(
+        "fn f() { let x = ghost { a: 1 }; }",
+        edition,
+        Extensions::NONE,
+        disabled,
+    );
+    assert!(file.errors().is_empty());
+    assert!(file.syntax_node().descendants().any(|node| node.kind() == SyntaxKind::RECORD_EXPR));
+    for word in ["ghost", "proof"] {
+        let expr = format!("{word} {{}}");
+        let off = ast::Expr::parse(&expr, edition);
+        let on = ast::Expr::parse_with_verification(&expr, edition, Extensions::NONE, enabled);
+        assert!(off.errors().is_empty() && on.errors().is_empty());
+        assert_eq!(off.syntax_node().kind(), SyntaxKind::RECORD_EXPR);
+        assert_eq!(on.syntax_node().kind(), SyntaxKind::BLOCK_EXPR);
+        assert_eq!(on.verification(), enabled);
+    }
+}
+
+#[test]
+fn verification_survives_incremental_body_edits() {
+    use crate::{Extensions, VerificationEnabled};
+
+    let before = "proof fn f() { let x = 1; ghost { x } }";
+    let at = TextSize::of("proof fn f() { let x = 1; ");
+    let insert = "proof { ghost let y = x; } ";
+    let after = "proof fn f() { let x = 1; proof { ghost let y = x; } ghost { x } }";
+    let edition = Edition::CURRENT;
+    let enabled = VerificationEnabled::Enabled;
+    for outline in [false, true] {
+        let parse = |text: &str| match outline {
+            false => {
+                SourceFile::parse_with_verification(text, edition, Extensions::ALL_BLAZE, enabled)
+            }
+            true => SourceFile::parse_outline_with_verification(
+                text,
+                edition,
+                Extensions::ALL_BLAZE,
+                enabled,
+            ),
+        };
+        let old = parse(before);
+        let edited = old
+            .incremental_reparse(TextRange::empty(at), insert, edition)
+            .expect("the enclosing function body can be reparsed alone");
+        assert_eq!(edited.verification(), enabled);
+        assert_eq!(edited, parse(after));
+        assert!(edited.errors_with_bodies().is_empty());
+        let inner = TextSize::of("proof fn f() { let x = 1; proof { ghost let y = x; ");
+        let nested = edited
+            .incremental_reparse(TextRange::empty(inner), "ghost { y } ", edition)
+            .expect("editing inside a proof block can reparse the enclosing body");
+        let expected = "proof fn f() { let x = 1; proof { ghost let y = x; ghost { y } } ghost { x } }";
+        assert_eq!(nested, parse(expected));
+        assert!(nested.errors_with_bodies().is_empty());
+        assert_eq!(
+            nested.syntax_node().descendants().filter_map(ast::BlockExpr::cast)
+                .filter(|block| block.ghost_token().is_some()).count(),
+            2
+        );
+        assert!(
+            edited
+                .syntax_node()
+                .descendants()
+                .filter_map(ast::BlockExpr::cast)
+                .any(|block| block.proof_token().is_some())
+        );
     }
 }

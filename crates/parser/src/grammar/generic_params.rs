@@ -282,6 +282,9 @@ pub(super) fn opt_where_clause<S: Sink>(p: &mut Parser<'_, S>) {
         where_predicate(p);
 
         let comma = p.eat(T![,]);
+        if verify::clause_after_predicate(p, comma) {
+            break;
+        }
 
         match p.current() {
             T!['{'] | T![;] | T![=] => break,

@@ -203,13 +203,7 @@ impl<T> Parse<T> {
     /// The same parse with its kind forgotten.
     #[inline]
     pub fn into_untyped(mut self) -> Parse<Untyped> {
-        Parse {
-            tree: self.tree.take(),
-            errors: self.errors.take(),
-            outline: self.outline,
-            extensions: self.extensions,
-            _ty: PhantomData,
-        }
+        self.take()
     }
 }
 
@@ -219,13 +213,7 @@ impl Parse<Untyped> {
         if !<T::Of<'_> as AstNode<'_>>::can_cast(self.root().kind()) {
             return None;
         }
-        Some(Parse {
-            tree: self.tree.take(),
-            errors: self.errors.take(),
-            outline: self.outline,
-            extensions: self.extensions,
-            _ty: PhantomData,
-        })
+        Some(self.take())
     }
 }
 

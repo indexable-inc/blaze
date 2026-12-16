@@ -69,7 +69,9 @@ pub(super) fn stmt<S: Sink>(p: &mut Parser<'_, S>, semicolon: Semicolon) {
     // }
     attributes::outer_attrs(p);
 
-    if p.at(T![let]) || (p.at(T![super]) && p.nth_at(1, T![let])) {
+    if p.at(T![let])
+        || ((p.at(T![super]) || p.at_contextual_kw(T![ghost])) && p.nth_at(1, T![let]))
+    {
         p.with_depth_or(
             m,
             |p, m| {
@@ -167,6 +169,7 @@ pub(super) fn stmt<S: Sink>(p: &mut Parser<'_, S>, semicolon: Semicolon) {
 // test let_stmt
 // fn f() { let x: i32 = 92; super let y; super::foo; }
 pub(super) fn let_stmt<S: Sink>(p: &mut Parser<'_, S>, with_semi: Semicolon) {
+    let is_ghost = p.eat_contextual_kw(T![ghost]);
     p.eat(T![super]);
     p.bump(T![let]);
     patterns::pattern(p);
@@ -181,15 +184,14 @@ pub(super) fn let_stmt<S: Sink>(p: &mut Parser<'_, S>, with_semi: Semicolon) {
         // test let_stmt_init
         // fn f() { let x = 92; }
         expr_after_eq = expressions::expr(p);
+    } else if is_ghost {
+        p.error("`ghost let` statement requires an initializer (`= <expr>`)");
     }
 
     if p.at(T![else]) {
         // test_err let_else_right_curly_brace
         // fn func() { let Some(_) = {Some(1)} else { panic!("h") };}
-        if let Some(expr) = expr_after_eq
-            && let Some(token) = expr.last_token(p)
-            && token == T!['}']
-        {
+        if expr_after_eq.and_then(|expr: CompletedMarker| expr.last_token(p)) == Some(T!['}']) {
             p.error("right curly brace `}` before `else` in a `let...else` statement not allowed")
         }
 

@@ -126,3 +126,204 @@ fn generic_fn_where_clause_remains_unambiguous() {
     assert!(!tree.iter().any(|it| it == "SPEC_CLAUSE"), "{tree:#?}");
     assert!(!tree.iter().any(|it| it == "PATTERN_TYPE"), "{tree:#?}");
 }
+
+#[test]
+fn verification_qualifiers_compose_with_function_modifiers() {
+    for qualifier in ["spec", "proof"] {
+        for prefix in ["", "pub ", "const ", "default ", "pure ", "pure comptime "] {
+            let text = format!("{prefix}{qualifier} fn f() {{}}");
+            let (tree, errors) = parse_lines(&text, Edition::CURRENT);
+            assert!(errors.is_empty(), "{text}: {errors:?}");
+            assert!(tree.iter().any(|line| line == "FN"), "{tree:?}");
+            let token = format!("{}_KW \"{qualifier}\"", qualifier.to_ascii_uppercase());
+            assert_eq!(tree.iter().filter(|line| **line == token).count(), 1, "{tree:?}");
+        }
+        let text = format!("{qualifier} const pure fn f() {{}}");
+        let (_, errors) = parse_lines(&text, Edition::CURRENT);
+        assert!(errors.is_empty(), "{text}: {errors:?}");
+        for signature in [
+            "(x: u32)",
+            "(x: u32) -> u32",
+            "(x: u32) -> (r: u32)",
+            "<T>(x: T) where T: Copy",
+            "<T>(x: T) -> (r: T) where T: Copy,",
+        ] {
+            let text = format!(
+                "{qualifier} fn f{signature} requires true recommends true ensures true decreases x {{ x }}"
+            );
+            let (tree, errors) = parse_lines(&text, Edition::CURRENT);
+            assert!(errors.is_empty(), "{text}: {errors:?}");
+            assert_eq!(tree.iter().filter(|line| line.as_str() == "SPEC_CLAUSE").count(), 4);
+        }
+    }
+    let (_, errors) = parse_lines(
+        "fn f<T>() where T: Copy, requires<T>: Clone, ensures: Copy {}",
+        Edition::CURRENT,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn where_predicates_and_negated_clauses_after_a_comma() {
+    for (tail, clauses) in [
+        ("requires: Clone", 0usize),
+        ("requires<T>: Clone", 0),
+        ("requires::Foo: Clone", 0),
+        ("requires!(T): Clone", 0),
+        ("requires!([T; 2]): Clone", 0),
+        ("requires x > 0", 1),
+        ("requires !x", 1),
+        ("requires !(ready(x) && x > 0)", 1),
+    ] {
+        let text = format!("fn f<T>() where T: Copy, {tail} {{}}");
+        let (tree, errors) = parse_lines(&text, Edition::CURRENT);
+        assert!(errors.is_empty(), "{text}: {errors:?}");
+        assert_eq!(tree.iter().filter(|line| line.as_str() == "SPEC_CLAUSE").count(), clauses);
+    }
+}
+
+#[test]
+fn long_qualifier_runs_recover_inside_one_function() {
+    let text = "spec proof spec proof spec proof spec proof spec proof fn f() {}";
+    let (tree, errors) = parse_lines(text, Edition::CURRENT);
+    assert_eq!(errors.len(), 9, "{errors:?}");
+    assert!(errors.iter().all(|msg| msg.contains("verification qualifier")));
+    assert_eq!(tree.iter().filter(|line| line.as_str() == "FN").count(), 1);
+    assert_eq!(tree.iter().filter(|line| line.as_str() == "ERROR").count(), 9);
+    assert!(has_run(&tree, &["FN", "SPEC_KW \"spec\""]));
+}
+
+#[test]
+fn extra_qualifiers_are_errors_inside_the_recovered_function() {
+    for prefix in ["spec proof", "proof spec", "spec spec", "proof proof", "spec const proof"] {
+        let text = format!("{prefix} fn f() {{}} fn next() {{}}");
+        let (tree, errors) = parse_lines(&text, Edition::CURRENT);
+        assert_eq!(errors.len(), 1, "{text}: {errors:?}");
+        assert!(errors[0].contains("verification qualifier"));
+        assert_eq!(tree.iter().filter(|line| line.as_str() == "FN").count(), 2);
+        assert_eq!(
+            tree.iter()
+                .filter(|line| line.starts_with("SPEC_KW") || line.starts_with("PROOF_KW"))
+                .count(),
+            1
+        );
+        assert!(
+            has_run(&tree, &["ERROR", "IDENT \"proof\""])
+                || has_run(&tree, &["ERROR", "IDENT \"spec\""]),
+            "{tree:?}"
+        );
+    }
+}
+
+#[test]
+fn trait_proofs_and_qualified_methods_share_an_outline() {
+    use crate::{Extensions, LexedStr, OutlineStep, Step, SyntaxKind, TopEntryPoint};
+    let text = "trait Tr { spec fn s(); proof fn p(); }
+        impl Tr for T {
+            proof first = 1 + 2;
+            spec fn s() { 1 }
+            proof second = lean:Foo.bar;
+            proof fn p() { ghost let x = 1; }
+        }";
+    for outline in [false, true] {
+        let lexed = match outline {
+            false => LexedStr::new(Edition::CURRENT, text),
+            true => LexedStr::new_outline(Edition::CURRENT, text),
+        };
+        assert!(lexed.errors().next().is_none());
+        let bodies = (0..lexed.len()).filter(|&i| lexed.kind(i) == SyntaxKind::LAZY_BODY).count();
+        assert_eq!(bodies, if outline { 2 } else { 0 });
+        let input = lexed.to_input(Edition::CURRENT);
+        let tokens = input.tokens().with_extensions(Extensions::ALL_BLAZE);
+        let out = match outline {
+            false => TopEntryPoint::SourceFile.parse(tokens),
+            true => TopEntryPoint::SourceFile.parse_outline(tokens),
+        };
+        let (mut methods, mut clauses, mut lazy) = (0usize, 0usize, 0usize);
+        for step in out.steps() {
+            match step {
+                OutlineStep::Lazy { kind, .. } => {
+                    assert_eq!(kind, SyntaxKind::BLOCK_EXPR);
+                    lazy += 1;
+                }
+                OutlineStep::Step(Step::Enter { kind }) => {
+                    methods += usize::from(kind == SyntaxKind::FN);
+                    clauses += usize::from(kind == SyntaxKind::SPEC_CLAUSE);
+                }
+                OutlineStep::Step(Step::Error { msg }) => panic!("{msg}"),
+                OutlineStep::Step(Step::Exit | Step::FloatSplit { .. } | Step::Token { .. }) => {}
+            }
+        }
+        assert_eq!((methods, clauses, lazy), (4, 2, bodies));
+    }
+}
+
+#[test]
+fn ghost_bindings_require_initializers() {
+    let text = "fn f() { ghost let x = 1; ghost let mut y: i32 = 2; ghost let (a, b) = pair; }";
+    let (tree, errors) = parse_lines(text, Edition::CURRENT);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(tree.iter().filter(|line| line.as_str() == "LET_STMT").count(), 3);
+    assert_eq!(tree.iter().filter(|line| line.starts_with("GHOST_KW")).count(), 3);
+    let (_, errors) = parse_lines("fn f() { ghost let x: i32; let y: i32; }", Edition::CURRENT);
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains("`ghost let` statement requires an initializer (`= <expr>`)"));
+}
+
+#[test]
+fn verification_names_remain_identifiers_and_record_paths() {
+    let text = "struct spec; struct proof; struct ghost;
+        const spec: u32 = 1; const proof: u32 = 1;
+        fn f() { let ghost = 1; ghost(); ghost = 2; ghost::x();
+                 let a = ghost { a: 1 }; let b = proof { a: 1 }; }";
+    let (tree, errors) = parse_lines(text, Edition::CURRENT);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(tree.iter().filter(|line| line.as_str() == "CONST").count(), 2);
+    assert_eq!(tree.iter().filter(|line| line.as_str() == "RECORD_EXPR").count(), 2);
+    for kw in ["GHOST_KW", "PROOF_KW", "SPEC_KW"] {
+        assert!(!tree.iter().any(|line| line.starts_with(kw)), "{tree:?}");
+    }
+}
+
+#[test]
+fn verification_blocks_are_block_like_except_in_conditions() {
+    use crate::{Extensions, LexedStr, Step, SyntaxKind, TopEntryPoint, VerificationEnabled};
+    let text = "proof fn f() {
+        ghost { proof { } }
+        proof { ghost let x = 1; }
+        let x = ghost { 1 };
+        let y = proof { 2 };
+        if ghost { }
+        match proof { true => (), false => () }
+    }";
+    let input = LexedStr::new(Edition::CURRENT, text).to_input(Edition::CURRENT);
+    assert_eq!(input.tokens().verification(), VerificationEnabled::Disabled);
+    let tokens = input
+        .tokens()
+        .with_verification(VerificationEnabled::Enabled)
+        .with_extensions(Extensions::NONE)
+        .without_first_fragment()
+        .ignoring_fragments();
+    assert!(tokens.verification().is_enabled());
+    let output = TopEntryPoint::SourceFile.parse(tokens);
+    let mut kinds = Vec::<SyntaxKind>::new();
+    for step in output.iter() {
+        match step {
+            Step::Enter { kind } | Step::Token { kind, .. } => kinds.push(kind),
+            Step::Error { msg } => panic!("{msg}"),
+            Step::Exit | Step::FloatSplit { .. } => {}
+        }
+    }
+    for (kind, expected) in [(SyntaxKind::GHOST_KW, 2), (SyntaxKind::PROOF_KW, 3)] {
+        assert_eq!(
+            kinds
+                .windows(2)
+                .filter(|pair| pair[0] == SyntaxKind::BLOCK_EXPR && pair[1] == kind)
+                .count(),
+            expected
+        );
+    }
+    for kw in [SyntaxKind::IF_KW, SyntaxKind::MATCH_KW] {
+        assert!(kinds.windows(2).any(|pair| pair == [kw, SyntaxKind::PATH_EXPR]));
+    }
+}

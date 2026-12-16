@@ -239,7 +239,7 @@ UseTreeList =
 Fn =
  AnyAttr* Visibility?
  'default'? 'const'? 'async'? 'gen'? 'unsafe'? 'safe'? Abi?
- 'fn' Name GenericParamList? ParamList RetType? WhereClause?
+ ('spec' | 'proof')? 'fn' Name GenericParamList? ParamList RetType? WhereClause?
  SpecClause*
  (body:BlockExpr | ';')
 
@@ -411,7 +411,7 @@ Stmt =
 | LetStmt
 
 LetStmt =
-  AnyAttr* 'super'? 'let' Pat (':' Type)?
+  AnyAttr* ('super' | 'ghost')? 'let' Pat (':' Type)?
   '=' initializer:Expr
   LetElse?
   ';'
@@ -549,7 +549,7 @@ TryBlockModifier =
   'try' ('bikeshed' Type)?
 
 BlockExpr =
-  AnyAttr* Label? (TryBlockModifier | 'unsafe' | ('async' 'move'?) | ('gen' 'move'?) | 'const') StmtList
+  AnyAttr* Label? (TryBlockModifier | 'unsafe' | ('async' 'move'?) | ('gen' 'move'?) | 'const' | 'ghost' | 'proof') StmtList
 
 PrefixExpr =
   AnyAttr* op:('-' | '!' | '*') Expr

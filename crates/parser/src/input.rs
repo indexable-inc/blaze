@@ -1,6 +1,6 @@
 //! See [`Input`].
 
-use edition::{Edition, Extensions};
+use edition::{Edition, Extensions, VerificationEnabled};
 
 use crate::SyntaxKind;
 
@@ -20,7 +20,7 @@ use crate::SyntaxKind;
 /// [`Input::extend_from_words`] with its kinds checked, and only the flag bits [`JOINT`] and
 /// [`FRAGMENT`], above both kinds, are set after.
 ///
-/// A word also holds the syntax extensions its token is parsed under, in the four bits above
+/// A word also holds the syntax extensions its token is parsed under, in the seven bits above
 /// [`FRAGMENT`] ([`Input::mark_extensions`]): the extensions of the crate whose source wrote
 /// the token, which a token tree's tokens carry one by one, as they carry their editions. A
 /// whole file's tokens hold none there: its parse names the file's crate's once
@@ -278,7 +278,8 @@ impl Input {
     pub fn tokens(&self) -> Tokens<'_> {
         let (fragments, first_fragment) = (true, true);
         let (extensions, marked) = (Extensions::NONE, self.marked);
-        Tokens { words: &self.words, fragments, first_fragment, extensions, marked }
+        let verification = VerificationEnabled::Disabled;
+        Tokens { words: &self.words, fragments, first_fragment, extensions, marked, verification }
     }
     #[inline]
     pub(crate) fn kind(&self, idx: usize) -> SyntaxKind {
@@ -325,6 +326,7 @@ pub struct Tokens<'t> {
     first_fragment: bool,
     /// The syntax extensions every token is parsed under ([`edition::Extensions`]).
     extensions: Extensions,
+    verification: VerificationEnabled,
     /// Every extension some word is marked with: none for most inputs, whose tokens then
     /// read no mark.
     marked: Extensions,
@@ -350,7 +352,17 @@ impl<'t> Tokens<'t> {
         let (valid, all) = validate_and_or(&words[..tokens]);
         assert!(valid, "a parser word holds a kind that is no SyntaxKind");
         let (extensions, marked) = (Extensions::NONE, extensions_of(all));
-        Tokens { words, fragments, first_fragment: true, extensions, marked }
+        let verification = VerificationEnabled::Disabled;
+        Tokens { words, fragments, first_fragment: true, extensions, marked, verification }
+    }
+
+    /// Selects verification block syntax for this parse without changing any token word.
+    pub fn with_verification(self, verification: VerificationEnabled) -> Tokens<'t> {
+        Tokens { verification, ..self }
+    }
+
+    pub const fn verification(self) -> VerificationEnabled {
+        self.verification
     }
 
     /// The same tokens, every one parsed under `extensions` too: a file of a crate that turned
@@ -361,7 +373,7 @@ impl<'t> Tokens<'t> {
         Tokens { extensions, ..self }
     }
 
-    /// Every extension some token is parsed under: none means Rust's grammar throughout.
+    /// Every per-token or file extension in this input.
     #[inline]
     pub(crate) fn any_extensions(self) -> Extensions {
         self.extensions.with(self.marked)
@@ -516,6 +528,7 @@ mod tests {
         }
         let words: Vec<u32> = input.tokens().words.to_vec();
         let borrowed = Tokens::new(&words, true);
+        assert_eq!(borrowed.verification(), VerificationEnabled::Disabled);
         let without_fragments = Tokens::new(&words, false);
         assert_eq!(borrowed.len(), input.len());
         for (i, &(kind, contextual, edition, joint, _)) in expected.iter().enumerate() {

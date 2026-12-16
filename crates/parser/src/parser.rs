@@ -24,6 +24,8 @@ pub(crate) struct Parser<'t, S: Sink = EventSink> {
     /// The tokens, an [`crate::Input`]'s or a token tree's words where they lie.
     inp: Tokens<'t>,
     pos: usize,
+    /// First non-modifier after the last scan. Recovery can revisit every suffix.
+    modifier_end: usize,
     /// Where every step of the parse goes.
     sink: S,
     /// Nodes started and errors made since the last token was consumed. A loop that consumes
@@ -149,6 +151,7 @@ impl<'t, S: Sink> Parser<'t, S> {
         Parser {
             inp,
             pos: 0,
+            modifier_end: 0,
             sink,
             steps: 0,
             depth: 0,
@@ -232,6 +235,10 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// enabled on plain Rust `edition = "2015"`..`"2024"` with [`Extensions::NONE`]).
     pub(crate) fn blaze_comptime_enabled(&self) -> bool {
         !self.inp.extensions_at(self.pos).is_none()
+    }
+
+    pub(crate) fn verification_enabled(&self) -> bool {
+        self.inp.verification().is_enabled()
     }
 
     /// Whether the current token is a raw-by-default regex literal (`re"..."` / `re#"..."#`).
@@ -463,36 +470,38 @@ impl<'t, S: Sink> Parser<'t, S> {
         false
     }
 
-    /// Bounded lookahead for Blaze 2040 contextual `fn` modifiers (`pure`, `comptime`): whether
-    /// tokens starting at `self.pos + start_offset` form a valid `fn` modifier prefix ending at `fn`.
-    pub(crate) fn is_fn_after_modifiers(&self, start_offset: usize) -> bool {
+    pub(crate) fn contextual_fn_modifier(&self, n: usize) -> Option<SyntaxKind> {
+        if self.inp.kind(self.pos + n) != SyntaxKind::IDENT {
+            return None;
+        }
+        let kind = self.inp.contextual_kind(self.pos + n);
+        matches!(kind, T![pure] | T![comptime] | T![spec] | T![proof]).then_some(kind)
+    }
+
+    /// Called immediately after a contextual modifier. The cursor only moves
+    /// forward, so any overlapping scan starts in the same run (never at an ABI string).
+    pub(crate) fn is_fn_after_modifiers(&mut self, start_offset: usize) -> bool {
         let limit = self.inp.len();
-        let mut pos = self.pos + start_offset;
-        for _ in 0..8 {
-            if pos >= limit {
-                return false;
-            }
-            match self.inp.kind(pos) {
-                T![fn] => return true,
-                T![const] | T![async] | T![gen] | T![unsafe] | T![final] => pos += 1,
-                T![extern] => {
-                    pos += 1;
-                    if pos < limit && self.inp.kind(pos) == SyntaxKind::STRING {
-                        pos += 1;
-                    }
-                }
-                SyntaxKind::IDENT
-                    if matches!(
-                        self.inp.contextual_kind(pos),
-                        T![pure] | T![comptime] | T![safe] | T![default]
-                    ) =>
-                {
+        let mut pos = (self.pos + start_offset).max(self.modifier_end);
+        while pos < limit {
+            let kind = self.inp.kind(pos);
+            if kind == T![extern] {
+                pos += 1;
+                if pos < limit && self.inp.kind(pos) == SyntaxKind::STRING {
                     pos += 1;
                 }
-                _ => return false,
+            } else if matches!(kind, T![const] | T![async] | T![gen] | T![unsafe] | T![final])
+                || (kind == SyntaxKind::IDENT
+                    && (self.contextual_fn_modifier(pos - self.pos).is_some()
+                        || matches!(self.inp.contextual_kind(pos), T![safe] | T![default])))
+            {
+                pos += 1;
+            } else {
+                break;
             }
         }
-        false
+        self.modifier_end = pos;
+        pos < limit && self.inp.kind(pos) == T![fn]
     }
 
     /// Scans a bounded prefix field-view brace list `{a, mut b}` / `{.. - b}` / `{}` starting at

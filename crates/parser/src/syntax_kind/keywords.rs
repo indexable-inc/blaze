@@ -111,12 +111,15 @@ const CONTEXTUAL: &[(&str, SyntaxKind, Option<Edition>)] = &[
     ("unwrap_binder", UNWRAP_BINDER_KW, None),
     ("wrap_binder", WRAP_BINDER_KW, None),
     ("yeet", YEET_KW, None),
-    // blaze_verify's specification clauses (docs/plan/design/contracts.md).
+    // blaze_verify's specification clauses and qualifiers (docs/plan/design/contracts.md).
     ("decreases", DECREASES_KW, None),
     ("ensures", ENSURES_KW, None),
     ("invariant", INVARIANT_KW, None),
     ("recommends", RECOMMENDS_KW, None),
     ("requires", REQUIRES_KW, None),
+    ("spec", SPEC_KW, None),
+    ("proof", PROOF_KW, None),
+    ("ghost", GHOST_KW, None),
     // `#![blaze::uniq]`'s unique reference (docs/plan/design/edition.md, change 10): a
     // keyword only where the grammar's gated rules say (`grammar/uniq.rs`).
     ("uniq", UNIQ_KW, None),
@@ -642,6 +645,9 @@ mod tests {
             "invariant" => INVARIANT_KW,
             "recommends" => RECOMMENDS_KW,
             "requires" => REQUIRES_KW,
+            "spec" => SPEC_KW,
+            "proof" => PROOF_KW,
+            "ghost" => GHOST_KW,
             "uniq" => UNIQ_KW,
             "inline" => INLINE_KW,
             "defer" => DEFER_KW,

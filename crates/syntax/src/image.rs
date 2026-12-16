@@ -4,7 +4,7 @@
 //!
 //! A parse's record, little-endian, from a multiple of 8, every offset from its start: a head
 //! of [`HEAD`] `u32`s (magic, the record's length, [`TREE_VERSION`], the outline's edition
-//! plus one or 0 for a full parse with the parse's syntax extensions in the byte above, how
+//! plus one or 0 for a full parse with extensions in the byte above and verification in bit 16, how
 //! many errors, where their rows are, where their messages
 //! are and how long, where the tree's record is and how long, two 0s), the lexer's and
 //! parser's errors as rows `[start, end, message offset, message length]`, their messages,
@@ -18,7 +18,7 @@ pub use syntax_tree::ImageError;
 
 use crate::{
     Edition, Extensions, FlatTree, Parse, RustLanguage, SourceFile, SyntaxError, SyntaxKind, Text,
-    TextRange, TextSize, Tree, parsing,
+    TextRange, TextSize, Tree, VerificationEnabled, parsing,
 };
 
 /// What a stored tree depends on besides its text, its edition, its syntax extensions and the
@@ -33,7 +33,8 @@ use crate::{
 /// stored and read back under them.
 /// 4: under `#![blaze::error_unions]`, a generic argument that starts with a name goes on to
 /// an error union (`Result<(), A | B>`), which was a syntax error.
-pub const TREE_VERSION: u32 = 4;
+/// 5: verification qualifiers and ghost bindings, with optional verification blocks.
+pub const TREE_VERSION: u32 = 5;
 
 const MAGIC: u32 = u32::from_le_bytes(*b"bzp1");
 const HEAD: usize = 12;
@@ -75,7 +76,7 @@ pub fn write(parse: &Parse<SourceFile>, out: &mut Vec<u8>) -> Range<usize> {
     head[1] = offset(out, start);
     head[2] = TREE_VERSION;
     // The syntax extensions above the edition (`Extensions::bits`, shifted 8).
-    head[3] = kind_word(parse.outline, parse.extensions);
+    head[3] = kind_word(parse.outline, parse.extensions, parse.verification);
     head[4] = to_u32(errors.len());
     head[8] = to_u32(tree.start - start);
     head[9] = to_u32(tree.len());
@@ -87,9 +88,15 @@ pub fn write(parse: &Parse<SourceFile>, out: &mut Vec<u8>) -> Range<usize> {
 
 /// A record's word for what parse it is of: the outline's edition plus one, or 0 for a full
 /// parse, and above it the syntax extensions it was made under (`Extensions::bits`, shifted
-/// 8).
-fn kind_word(outline: Option<Edition>, extensions: Extensions) -> u32 {
-    outline.map_or(0, |edition| edition as u32 + 1) | u32::from(extensions.bits()) << 8
+/// 8) and verification mode (bit 16).
+fn kind_word(
+    outline: Option<Edition>,
+    extensions: Extensions,
+    verification: VerificationEnabled,
+) -> u32 {
+    outline.map_or(0, |edition| edition as u32 + 1)
+        | u32::from(extensions.bits()) << 8
+        | u32::from(verification.is_enabled()) << 16
 }
 
 /// The parse of `text` in `edition` under `extensions` (an outline when `outline`) stored at
@@ -105,6 +112,21 @@ pub fn read(
     outline: bool,
     extensions: Extensions,
 ) -> Result<Parse<SourceFile>, ImageError> {
+    read_with_verification(
+        bytes, at, text, edition, outline, extensions, VerificationEnabled::Disabled,
+    )
+}
+
+/// Like [`read`], requiring the stored tree to use the requested verification mode.
+pub fn read_with_verification(
+    bytes: &Bytes,
+    at: usize,
+    text: &Text,
+    edition: Edition,
+    outline: bool,
+    extensions: Extensions,
+    verification: VerificationEnabled,
+) -> Result<Parse<SourceFile>, ImageError> {
     let wrong = |what| ImageError { at, what };
     let mut head = [0u32; HEAD];
     for (n, word) in head.iter_mut().enumerate() {
@@ -116,7 +138,7 @@ pub fn read(
     if head[2] != TREE_VERSION {
         return Err(wrong("a tree of another parser version"));
     }
-    if head[3] != kind_word(outline.then_some(edition), extensions) {
+    if head[3] != kind_word(outline.then_some(edition), extensions, verification) {
         return Err(wrong("a tree of another edition, syntax extensions or kind of parse"));
     }
     let len = head[1] as usize;
@@ -163,7 +185,7 @@ pub fn read(
     }
     // alloc: the parse's shared tree, once per file read
     let tree = Tree::new(Arc::new(tree));
-    Ok(Parse::with_outline(tree, errors, outline.then_some(edition), extensions))
+    Ok(Parse::with_outline(tree, errors, outline.then_some(edition), extensions, verification))
 }
 
 fn pad(out: &mut Vec<u8>) {
@@ -270,6 +292,24 @@ mod tests {
                 assert_eq!(gated.err().map(|it| it.what), Some(OTHER), "{name}: under uniq");
             }
         });
+    }
+
+    #[test]
+    fn verification_mode_round_trips_with_lazy_bodies() {
+        let edition = Edition::CURRENT;
+        let text = Text::from("proof fn f() { ghost { let x = 1; } }");
+        let enabled = crate::VerificationEnabled::Enabled;
+        let parse = SourceFile::parse_outline_with_verification(
+            text.clone(), edition, Extensions::NONE, enabled,
+        );
+        let (bytes, at) = stored(&parse);
+        assert!(read(&bytes, at, &text, edition, true, Extensions::NONE).is_err());
+        let restored = super::read_with_verification(
+            &bytes, at, &text, edition, true, Extensions::NONE, enabled,
+        )
+        .unwrap();
+        assert_eq!(restored, parse);
+        assert!(restored.errors_with_bodies().is_empty());
     }
 
     /// What [`read`] says of a record of another edition, syntax extensions or kind of parse.
