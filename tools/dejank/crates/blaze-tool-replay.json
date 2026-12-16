@@ -1,0 +1,38 @@
+{
+  "crate": "blaze-tool-replay",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3948,
+  "fixed": [
+    {
+      "pr": 3924,
+      "lane": "H41",
+      "severity": "P1",
+      "summary": "Fix address-space overflow, oversized invalid trace allocation, partial header reads, premature EOF handling, and reversed inspection ranges",
+      "mechanism": "Added checked address-space bounds before allocation, read full headers, detected truncated/premature-EOF streams, and rejected reversed inspection ranges in replay_command.rs.",
+      "files": [
+        "crates/blaze-tool-replay/src/replay_command.rs"
+      ]
+    },
+    {
+      "pr": 3948,
+      "lane": "H91",
+      "severity": "P1",
+      "summary": "Fix CLI version handling and inspection-only argument validation",
+      "mechanism": "Aligned version flag handling with sibling tool conventions and rejected incompatible arguments in inspection-only replay modes in replay_command.rs.",
+      "files": [
+        "crates/blaze-tool-replay/src/replay_command.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean replay CLI driver over blaze-replay; Wave-3 H91 seam audit complete (#3924, #3948)."
+  },
+  "conclusions": [
+    "Trace allocation bounds, header/EOF framing, and range checks hardened in H41 (#3924).",
+    "Version handling and inspection-only flag validation closed in H91 (#3948); zero open P0/P1 findings."
+  ]
+}

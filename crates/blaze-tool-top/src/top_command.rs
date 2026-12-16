@@ -145,7 +145,9 @@ impl FleetSampler {
             if !blaze_sys::process_identity_matches(slot.pid, slot.start_time_ns) {
                 continue; // Exited or reused during the sample.
             }
-            let curr = sample.map_err(|_| CliError::Text { what: "blaze top: cannot sample live process" })?;
+            let curr = sample.map_err(|err| CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(
+                &format_args!("blaze top: cannot sample PID {pid}: {err}"),
+            )))?;
             slot.footprint_bytes = curr.phys_footprint_bytes;
             slot.rss_bytes = curr.rss_bytes;
             slot.read_bytes = curr.disk_read_bytes;
@@ -156,7 +158,10 @@ impl FleetSampler {
             let mut io_read_bps = 0;
             let mut io_write_bps = 0;
             if let Some(prev) = previous.peek().filter(|p| {
-                elapsed_ms > 0 && p.pid == slot.pid && p.start_time_ns == slot.start_time_ns
+                // A zero timestamp means the publisher could not establish
+                // identity. Two such samples can belong to different processes.
+                elapsed_ms > 0 && slot.start_time_ns != 0
+                    && p.pid == slot.pid && p.start_time_ns == slot.start_time_ns
             }) {
                 slot.cpu_pct_x10 = blaze_sys::compute_proc_cpu_x10(prev.telemetry, curr, elapsed_ms);
                 let rates = blaze_sys::compute_proc_rates(prev.telemetry, curr, elapsed_ms);
@@ -473,7 +478,12 @@ fn run_interactive_tui(
                     };
                     let mut slice = input.get(..read_n)
                         .ok_or(CliError::Text { what: "blaze top: invalid terminal read length" })?;
-                    while let Some((_, rest)) = slice.split_first() {
+                    while let Some((&byte, rest)) = slice.split_first() {
+                        // PassThrough disables ISIG. Preserve the sibling runner's
+                        // SIGINT exit status before the view folds Ctrl-C into Quit.
+                        if byte == 0x03 {
+                            return Err(CliError::Interrupted(bstd::procs::By::Interrupt));
+                        }
                         if let Some((key, consumed)) = parse_key_bytes(slice) {
                             if matches!(view.handle_key(key), TopAction::Quit) {
                                 return Ok(Status::OK);

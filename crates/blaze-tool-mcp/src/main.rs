@@ -18,14 +18,12 @@ use blaze_mcp::{
     MAX_MESSAGE_BYTES, McpCore, Step, encode_tool_result_in, format_eval_summary_in,
     format_rpc_summary_in,
 };
-use blaze_own::{
-    Alloc, BrandedAlloc, Heap, LinearGuard, String as OwnString, Vec as OwnVec, with_brand,
-};
+use blaze_own::{Alloc, BrandedAlloc, Heap, LinearGuard, String as OwnString, Vec as OwnVec};
 use blaze_tool_repl::host::{CliError, Phases, locate_sibling_blaze, parse_error_to_cli};
 use blaze_tool_repl::repl_driver::ReplDriver;
 use blaze_tool_rt::guarded;
 use blaze_tool_rt::sibling::normalize_tool_argv;
-use bstd::args::{ArgList, Args};
+use bstd::args::Args;
 use bstd::clock::Clock;
 use bstd::entry::{Error, Exit, Os, Status};
 use bstd::env::Env;
@@ -243,53 +241,6 @@ fn decode_sibling_reply<'a>(
     }
 }
 
-// The shared core treats notifications/initialized as silent even when it
-// carries an id. Only revisit the silent path to avoid double-parsing tools.
-fn dispatch<'a>(core: &mut McpCore, frame: &[u8]) -> Step<'a> using alloc: Alloc<'a> {
-    use blaze_data::Value;
-    use blaze_mcp::RequestId;
-
-    let initialized = core.is_initialized();
-    let step = core.step(frame);
-    if !matches!(&step, Step::NoReply) {
-        return step;
-    }
-    step.free();
-    let limits = bstd::json::Limits { most_bytes: MAX_MESSAGE_BYTES + 2, ..bstd::json::Limits::SHIPPED };
-    let parsed = bstd::json::read_in(frame, limits, alloc);
-    let Ok(Value::Map(map)) = &parsed else {
-        return Step::Reply(blaze_mcp::encode_null_error_in(
-            blaze_mcp::ERR_INTERNAL, "cannot recover notification envelope",
-        ));
-    };
-    if !initialized && core.is_initialized() {
-        // Only a well-formed initialized notification can change state
-        // silently. In particular, initialize itself requires an id.
-        let valid = map.get("id").is_none()
-            && map.get("method").and_then(Value::as_str) == Some("notifications/initialized")
-            && matches!(map.get("params"), None | Some(Value::Map(_)));
-        if !valid {
-            *core = McpCore::new();
-        }
-    }
-    let id = match map.get("id") {
-        None => return Step::NoReply,
-        Some(Value::Int(n)) => RequestId::Int(*n),
-        Some(Value::Text(s)) => RequestId::Text(blaze_own::cap::CompactString::from_str(s.as_str())),
-        Some(Value::Null) => RequestId::Null,
-        Some(Value::Bool(_) | Value::Float(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_)) => {
-            return Step::Reply(blaze_mcp::encode_null_error_in(
-                blaze_mcp::ERR_INVALID_REQUEST, "invalid request id",
-            ));
-        }
-    };
-    let reply = blaze_mcp::encode_error_in(
-        &id, blaze_mcp::ERR_METHOD_NOT_FOUND, "notification method cannot be called as a request",
-    );
-    id.free();
-    Step::Reply(reply)
-}
-
 #[expect(clippy::too_many_arguments, reason = "testable mcp stdio loop over any BufRead")]
 fn run_over_reader<R: std::io::BufRead>(
     cx: &Cx,
@@ -311,13 +262,12 @@ fn run_over_reader<R: std::io::BufRead>(
         guarded::format_scratch(raw_alloc, format_args!(".blaze/mcp-sessions/s-{session_id}"));
 
     let mut attempted_eval = false;
-    let outcome = with_brand(|brand| with alloc = raw_alloc {
-        let brand_alloc = BrandedAlloc::new(raw_alloc, brand);
+    let outcome: Result<Status, CliError> = BrandedAlloc::scope(raw_alloc, |brand_alloc| with alloc = raw_alloc {
         let mut core = McpCore::new();
         let session = blaze_own::cap::String::from_str(session_rel.0.as_str());
         let mut repl = LinearGuard::new(
             ReplDriver::new(guarded::guard(session, raw_alloc), raw_alloc),
-            |r| r.free(&brand_alloc),
+            |r: ReplDriver<'_, '_>| r.free(brand_alloc),
         );
         let mut line_buf = guarded::Scratch::with_capacity(4096);
 
@@ -363,7 +313,7 @@ fn run_over_reader<R: std::io::BufRead>(
                 }
             }
 
-            match dispatch(&mut core, line_buf.as_slice()) {
+            match core.step(line_buf.as_slice()) {
                 no @ Step::NoReply => no.free(),
                 Step::Reply(reply) => {
                     let res = out.line(cx, reply.as_str());
@@ -385,7 +335,7 @@ fn run_over_reader<R: std::io::BufRead>(
                         rng,
                         phases,
                         heap,
-                        &brand_alloc,
+                        brand_alloc,
                     );
                     let is_error = !eval_resp.ok;
                     let summary = format_eval_summary_in(&eval_resp);
@@ -394,7 +344,7 @@ fn run_over_reader<R: std::io::BufRead>(
                     let res = out.line(cx, reply.as_str());
                     reply.free();
                     summary.free();
-                    eval_resp.free(&brand_alloc);
+                    eval_resp.free(brand_alloc);
                     code.free();
                     id.free();
                     res?;
@@ -471,19 +421,22 @@ fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
     raw.extend(args.each());
     let erased = blaze_own::Erased::new(frame);
     let norm = normalize_tool_argv("mcp", &["mcp"], raw.as_slice(), erased.handle());
-    let arg_list = ArgList::from_slices_in(norm.as_slice(), heap.shared());
-    let norm_args = Args::from_list(arg_list);
-
     let raw_alloc = heap.alloc();
-    let mut argv = OwnVec::with_capacity_in(norm_args.len(), cx.frame());
-    argv.extend(norm_args.each());
     match bstd::cli::parse_in(
         &blaze_cli_spec::blaze_app::BLAZE_APP,
-        argv.as_slice().get(1..).unwrap_or(&[]),
+        &norm.as_slice()[1..],
         raw_alloc,
     ) {
         Ok(bstd::cli::ParseOutcome::Matched(_)) => {}
-        Ok(bstd::cli::ParseOutcome::Help { .. } | bstd::cli::ParseOutcome::Version { .. }) => {
+        Ok(bstd::cli::ParseOutcome::Help { command, path }) => {
+            let help = bstd::cli::format_help_with_path_in(
+                command, path.as_slice(), out.is_terminal(), raw_alloc,
+            )?;
+            out.write_all(cx, help.as_bytes())?;
+            return Ok(Status::OK);
+        }
+        Ok(bstd::cli::ParseOutcome::Version { name, version }) => {
+            out.line(cx, format_args!("{name} {version}"))?;
             return Ok(Status::OK);
         }
         Err(error) => {
@@ -568,12 +521,12 @@ mod tests {
         with alloc = alloc {
             let mut core = McpCore::new();
             let notification = br#"{"jsonrpc":"2.0","method":"initialize"}"#;
-            let silent = dispatch(&mut core, notification);
+            let silent = core.step(notification);
             assert!(matches!(&silent, Step::NoReply));
             silent.free();
             assert!(!core.is_initialized());
             let frame = br#"{"jsonrpc":"2.0","id":"a\"b","method":"notifications/initialized"}"#;
-            let step = dispatch(&mut core, frame);
+            let step = core.step(frame);
             assert!(!core.is_initialized());
             assert!(matches!(&step, Step::Reply(s) if s.as_str().contains(r#""id":"a\"b""#)));
             step.free();
@@ -602,7 +555,7 @@ mod tests {
             let mut replies = guarded::Scratch::new();
             let mut core = McpCore::new();
             while read_bounded_line(&mut cursor, &mut line).expect("read") == Frame::Complete {
-                match dispatch(&mut core, line.as_slice()) {
+                match core.step(line.as_slice()) {
                     no @ Step::NoReply => no.free(),
                     Step::Reply(r) => replies.push(guarded::guard(r, alloc)),
                     Step::CallEval { id, code, .. } => {

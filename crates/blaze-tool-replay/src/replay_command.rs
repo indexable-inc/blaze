@@ -12,6 +12,7 @@ use blaze_replay::{
 };
 use bstd::Cx;
 use bstd::args::Args;
+use bstd::cli::ParseOutcome;
 use bstd::entry::Status;
 use bstd::fs::{Dir, Fs, ReadWrite};
 use bstd::mem::{Bytes, Frame, Tag};
@@ -113,14 +114,22 @@ fn parse_usize_opt(raw: &str, flag_name: &'static str) -> Result<usize, CliError
 
 pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, out: &Out, heap: &Heap) -> Result<Status, CliError> {
     let alloc = heap.alloc();
-    let bstd::cli::ParseOutcome::Matched(parsed) = crate::entry::parse(args, alloc)? else {
-        return crate::entry::print_help(cx, Some("replay"), out);
+    let parsed = match crate::entry::parse(args, alloc)? {
+        ParseOutcome::Matched(parsed) => parsed,
+        ParseOutcome::Help { .. } => return crate::entry::print_help(cx, Some("replay"), out),
+        ParseOutcome::Version { name, version } => {
+            out.line(cx, format_args!("{name} {version}"))?;
+            return Ok(Status::OK);
+        }
     };
     let &[trace_arg] = parsed.positionals() else {
         return Err(CliError::Usage("blaze replay requires exactly one trace path"));
     };
 
     let inspect = parsed.flag("inspect");
+    if !inspect && ["from", "to", "limit"].iter().any(|name| parsed.opt(name).is_some()) {
+        return Err(CliError::Usage("blaze replay: --from, --to and --limit require --inspect"));
+    }
     let from_seq = match parsed.opt("from") {
         Some(raw) => EventSeq(parse_u64_opt(raw, "blaze replay: `--from` expects an unsigned EventSeq integer")?),
         None => EventSeq::ZERO,
@@ -129,7 +138,7 @@ pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, out: &Out, heap: &Heap) -> Resu
         Some(raw) => Some(EventSeq(parse_u64_opt(raw, "blaze replay: `--to` expects an unsigned EventSeq integer")?)),
         None => None,
     };
-    if inspect && to_seq.is_some_and(|end| end < from_seq) {
+    if to_seq.is_some_and(|end| end < from_seq) {
         return Err(CliError::Usage("blaze replay: `--to` must be at least `--from`"));
     }
     let limit = match parsed.opt("limit") {
@@ -252,6 +261,12 @@ mod tests {
         let buf = rec.into_sink();
         let bytes = buf.as_slice();
         fs.root().publish(&cx, &path, Content::bytes(bytes), Durable::No).expect("trace");
+        for option in ["--from", "--to", "--limit"] {
+            assert!(matches!(
+                invoke(&["blaze", "replay", "trace", option, "1"]),
+                Err(CliError::Usage(_))
+            ));
+        }
         assert!(matches!(
             invoke(&["blaze", "replay", "trace", "--inspect", "--from", "2", "--to", "1"]),
             Err(CliError::Usage(_))

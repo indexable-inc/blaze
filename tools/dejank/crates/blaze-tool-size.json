@@ -1,0 +1,30 @@
+{
+  "crate": "blaze-tool-size",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3948,
+  "fixed": [
+    {
+      "pr": 3924,
+      "lane": "H41",
+      "severity": "P1",
+      "summary": "Harden ELF/Mach-O/PE extent validation, eliminate repeated string-table scans, bound demangler backreferences, check arithmetic, and fix baseline attribution",
+      "mechanism": "Validated binary format extents and buffer bounds in formats.rs, removed repeated string-table scans, hardened demangler backreference limits in demangle.rs, checked size conversions/arithmetic, and fixed invalid baseline attribution in size_command.rs.",
+      "files": [
+        "crates/blaze-tool-size/src/size_command.rs",
+        "crates/blaze-tool-size/src/size_command/demangle.rs",
+        "crates/blaze-tool-size/src/size_command/formats.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean binary-size inspection CLI crate; audited clean with zero additional seam mismatches in Wave-3 H91 (#3924, #3948)."
+  },
+  "conclusions": [
+    "ELF/Mach-O/PE bounds, demangler safety, arithmetic checks, and baseline attribution hardened in H41 (#3924).",
+    "Wave-3 H91 cross-crate seam audit confirmed zero remaining P0/P1 or protocol/exit-code mismatches (#3948)."
+  ]
+}

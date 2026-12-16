@@ -1,0 +1,40 @@
+{
+  "crate": "blaze-tool-top",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3948,
+  "fixed": [
+    {
+      "pr": 3924,
+      "lane": "H41",
+      "severity": "P1",
+      "summary": "Harden slot validation, stale-record checks, linear PID lookup, clock arithmetic, terminal zero-size bounds, initial live-dir scans, telemetry errors, and remove std::string::String",
+      "mechanism": "Rejected corrupt/truncated slot records, fixed stale-record comparisons, replaced quadratic PID lookup, checked clock arithmetic, guarded zero-size terminals, handled missing live directories on initial scans, propagated telemetry errors, and removed explicit std::string::String dependency in live_slot.rs and top_command.rs.",
+      "files": [
+        "crates/blaze-tool-top/src/live_slot.rs",
+        "crates/blaze-tool-top/src/top_command.rs"
+      ]
+    },
+    {
+      "pr": 3948,
+      "lane": "H91",
+      "severity": "P1",
+      "summary": "Serialize stale-slot cleanup under the shared live-slot lock, exclude lock file from scan limits, verify process identity, and return exit code 130 on Ctrl-C",
+      "mechanism": "Coordinated stale-slot cleanup with blaze-tool-rt::monitor::with_live_slot_lock, excluded the permanent lock file from slot scan limits, verified process identity before cleanup, and returned POSIX exit code 130 on Ctrl-C in live_slot.rs and top_command.rs.",
+      "files": [
+        "crates/blaze-tool-top/src/live_slot.rs",
+        "crates/blaze-tool-top/src/top_command.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean live-telemetry TUI CLI crate paired with blaze-tool-rt::monitor; Wave-3 H91 seam audit complete (#3924, #3948)."
+  },
+  "conclusions": [
+    "Corrupt slot handling, linear PID lookup, clock/terminal bounds, and telemetry error propagation landed in H41 (#3924).",
+    "Serialized stale-slot cleanup, lock-file scan exclusion, process identity checks, and Ctrl-C exit 130 closed in H91 (#3948); zero open P0/P1 findings."
+  ]
+}

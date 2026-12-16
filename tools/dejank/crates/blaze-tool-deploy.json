@@ -1,0 +1,39 @@
+{
+  "crate": "blaze-tool-deploy",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3948,
+  "fixed": [
+    {
+      "pr": 3924,
+      "lane": "H41",
+      "severity": "P0",
+      "summary": "Harden upload integrity, binary hash verification, HTTP/JSON parsing, path safety, bearer-token redaction, checked arithmetic, and linear upload planning",
+      "mechanism": "Detected partial uploads, verified full/abbreviated/uppercase binary hashes, rejected malformed HTTP and nullable JSON payloads, confined paths, redacted bearer tokens from diagnostics, checked size arithmetic, and eliminated quadratic upload planning in deploy.rs.",
+      "files": [
+        "crates/blaze-tool-deploy/src/deploy.rs"
+      ]
+    },
+    {
+      "pr": 3948,
+      "lane": "H91",
+      "severity": "P1",
+      "summary": "Unify CLI exit handling, cancellation propagation, and incompatible-argument rejection",
+      "mechanism": "Routed exit status handling through shared blaze-tool-rt entry helpers, propagated cancellation status cleanly, and rejected mutually incompatible deploy flags upfront in main.rs and deploy.rs.",
+      "files": [
+        "crates/blaze-tool-deploy/src/deploy.rs",
+        "crates/blaze-tool-deploy/src/main.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean deploy CLI crate using blaze-tool-rt shared entry and auth primitives; Wave-3 H91 audit complete (#3924, #3948)."
+  },
+  "conclusions": [
+    "Upload integrity, hash verification, bearer-token redaction, and linear planning hardened in H41 (#3924).",
+    "Shared exit handling, cancellation propagation, and flag validation closed in H91 (#3948); zero open P0/P1 findings."
+  ]
+}

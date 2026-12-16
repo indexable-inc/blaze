@@ -19,18 +19,19 @@ use blaze_env::{
     LockedPkg, PkgSpec, SysctlChange, Target, VerifiedEnvLock, VerifiedSwitch,
     check_blaze_freshness, compute_shell_delta, decode_ledger, diff_home_specs, diff_system_specs,
     encode_ledger, encode_lock, eval_env_source, eval_home_source, eval_system_source,
-    parse_latest_stable_json, plan_env_update, render_freshness_banner, render_shell_delta,
+    parse_latest_stable_json, plan_env_update, render_freshness_banner, render_shell_delta, render_shell_hook,
     validate_repo_env, verify_and_decode_lock, verify_artifact,
 };
 use blaze_own::{Alloc, Erased, Heap};
 use blaze_own::cap::String as CapString;
+use blaze_own::fixed::TextHead;
 use blaze_text::{Put, Shown, Writes};
 use blaze_tool_rt::BLAZE_VERSION;
 use blaze_tool_rt::cli_util::{env_var, format_usage_text};
 use blaze_tool_rt::home::HomeRoot;
 use blaze_tool_rt::entry;
 use blaze_tool_rt::env_files::{
-    GLOBAL_LOCK_FILE, LATEST_STABLE_FILE, REPO_LOCK_FILE,
+    GLOBAL_LOCK_FILE, LATEST_STABLE_FILE, REPO_LOCK_FILE, read_opt_file,
 };
 use blaze_tool_rt::guarded::{Guarded, Scratch, guard};
 use blaze_tool_rt::sibling::SiblingTool;
@@ -41,7 +42,7 @@ use bstd::cli::{Matches, ParseOutcome};
 use bstd::clock::Clock;
 use bstd::entry::Status;
 use bstd::env::Env;
-use bstd::fs::{Content, Dir, Durable, Fs, FsKind, ReadWrite};
+use bstd::fs::{Content, Dir, Durable, Fs, ReadWrite};
 use bstd::mem::{Bytes, Frame, Tag};
 use bstd::out::Out;
 use bstd::path::Path;
@@ -117,14 +118,15 @@ fn core_err(error: EnvError) -> CliError {
     CliError::Tool(Shown(error))
 }
 
-fn host_platform() -> HostPlatform {
-    #[cfg(target_os = "macos")]
-    {
-        HostPlatform::DarwinAarch64
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        HostPlatform::LinuxAarch64
+fn host_platform() -> Result<HostPlatform, CliError> {
+    if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+        Ok(HostPlatform::DarwinAarch64)
+    } else if cfg!(all(target_arch = "aarch64", target_os = "linux", target_env = "gnu")) {
+        Ok(HostPlatform::LinuxAarch64)
+    } else if cfg!(all(target_arch = "aarch64", target_os = "none")) {
+        Ok(HostPlatform::BlazeOsBareMetalAarch64)
+    } else {
+        Err(CliError::Usage("unsupported environment host platform"))
     }
 }
 
@@ -146,22 +148,6 @@ fn open_blaze_home_dir(
         .map(|root| root.open_private(cx, fs)
             .map_err(|err| CliError::UsageText(format_usage_text(&err))))
         .transpose()
-}
-
-// Unlike advisory startup probes, commands must reject symlinks and propagate read errors.
-fn read_opt_file<'a>(
-    cx: &Cx, dir: &Dir<ReadWrite>, name: &str, arena: blaze_own::Arena<'a>,
-) -> Result<Option<&'a str>, CliError> {
-    let mut bytes = Bytes::new_in(cx.frame(), "environment state");
-    match dir.read_all_confined(cx, &Path::new(name)?, &mut bytes) {
-        Ok(_) => {
-            let text = core::str::from_utf8(bytes.as_slice())
-                .map_err(|_| CliError::UsageText(format_usage_text(&format_args!("invalid UTF-8 in {name}"))))?;
-            Ok(Some(arena.try_put_str(text).map_err(|_| core_err(EnvError::AllocFailed))?))
-        }
-        Err(err) if err.kind == FsKind::NotFound => Ok(None),
-        Err(err) => Err(CliError::Fs(err)),
-    }
 }
 
 fn initialize(cx: &Cx, dir: &Dir<ReadWrite>, name: &str, data: &[u8]) -> Result<(), CliError> {
@@ -218,67 +204,121 @@ fn valid_leaf(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+'))
 }
 
-fn valid_store_path(pkg: &LockedPkg<'_>) -> bool {
-    let mut hex = [0; 64];
-    let digest = pkg.blake3_digest.0.encode_hex_into(&mut hex);
-    let Some(key) = pkg.store_rel_path.strip_prefix("store/env/").and_then(|s| s.strip_suffix("/bin")) else {
-        return false;
+// A lock seal authenticates its encoding only. Resolve every requested row
+// against the private pin set before reading the binary from the local store.
+fn trusted_pin<'a>(
+    pins: &VerifiedEnvLock<'a>, spec: PkgSpec<'_>,
+) -> Result<LockedPkg<'a>, CliError> {
+    let lock = pins.lock();
+    let matches = |pkg: &LockedPkg<'_>| {
+        pkg.name == spec.name && pkg.exact_version == spec.version_req
+            && pkg.target == spec.target && match spec.cap_profile {
+                CapProfile::Custom => [
+                    CapProfile::ReadOnly, CapProfile::Workspace, CapProfile::Net, CapProfile::Full,
+                ].iter().all(|p| pkg.cap_manifest_digest != p.default_manifest_digest()),
+                CapProfile::ReadOnly | CapProfile::Workspace | CapProfile::Net | CapProfile::Full => {
+                    pkg.cap_manifest_digest == spec.cap_profile.default_manifest_digest()
+                }
+            }
     };
-    key.len() == 16 && digest.starts_with(key)
-        && pkg.name.split('/').all(valid_leaf)
+    if matches(&lock.blaze_pin) {
+        return Ok(lock.blaze_pin);
+    }
+    let packages = lock.packages.as_slice();
+    let index = packages.partition_point(|p| (p.name, p.target) < (spec.name, spec.target));
+    match packages.get(index) {
+        Some(pkg) if matches(pkg) => Ok(*pkg),
+        Some(_) | None => Err(CliError::UsageText(format_usage_text(&format_args!(
+            "no matching trusted local pin for {}@{}", spec.name, spec.version_req
+        )))),
+    }
 }
 
-// A seal authenticates the lock's encoding, not the downloaded binary. Use independent
-// pins from the private home and check the actual store bytes before minting a proof.
-fn local_artifact<'a>(
-    cx: &Cx, home: &Dir<ReadWrite>, pins: &VerifiedEnvLock<'a>,
-    spec: PkgSpec<'_>,
-    arena: blaze_own::Arena<'a>,
-) -> Result<blaze_env::VerifiedArtifact<'a>, CliError> {
-    let PkgSpec { name, version_req: version, target, cap_profile: cap, bin, .. } = spec;
-    let lock = pins.lock();
-    let packages = lock.packages.as_slice();
-    let pkg = if name == "blaze" && lock.blaze_pin.target == target
-        && lock.blaze_pin.exact_version == version
-        && lock.blaze_pin.cap_manifest_digest == cap.default_manifest_digest()
-    {
-        &lock.blaze_pin
-    } else {
-        let index = packages.partition_point(|p| (p.name, p.target) < (name, target));
-        packages.get(index).ok_or(CliError::Usage("missing private package pin"))?
-    };
-    if pkg.name != name || pkg.exact_version != version || pkg.target != target
-        || pkg.cap_manifest_digest != cap.default_manifest_digest() || !valid_store_path(pkg)
-    {
-        return Err(CliError::UsageText(format_usage_text(&format_args!("no matching trusted local pin for {name}@{version}"))));
-    }
+fn artifact_bytes<'a>(
+    cx: &Cx, home: &Dir<ReadWrite>, path: &str, name: &str, bin: &str, scratch: &'a Frame,
+) -> Result<Bytes<'a>, CliError> {
     let leaf = if bin.is_empty() { name.rsplit('/').next().unwrap_or(name) } else { bin };
     if !valid_leaf(leaf) {
         return Err(CliError::Usage("package binary must be a single file name"));
     }
-    let mut file = EnvText::new(arena);
-    file.str(pkg.store_rel_path).byte(b'/').str(leaf);
-    let scratch = Frame::with_reserve((512 << 20) + 1, Tag::Other)
-        .map_err(|err| CliError::UsageText(format_usage_text(&err)))?;
-    let mut bytes = Bytes::new_in(&scratch, "local artifact");
-    let count = home.read_all_confined(cx, &Path::new(file.as_str())?, &mut bytes)?;
-    if count != bytes.len() || count > (512 << 20) {
+    let mut file = EnvText::new(scratch.arena());
+    file.str(path).byte(b'/').str(leaf);
+    let mut bytes = Bytes::new_in(scratch, "local artifact");
+    const LIMIT: usize = 512 << 20;
+    let count = home.read_range_confined(cx, &Path::new(file.as_str())?, 0, LIMIT + 1, &mut bytes)?;
+    if count != bytes.len() || count > LIMIT {
         return Err(CliError::Usage("inconsistent artifact length or artifact larger than 512 MiB"));
     }
     if bytes.is_empty() {
         return Err(CliError::Usage("empty local artifact"));
     }
+    Ok(bytes)
+}
+
+fn verify_bytes<'a>(
+    pkg: LockedPkg<'a>, raw_bytes: &'a [u8], arena: blaze_own::Arena<'a>,
+) -> Result<blaze_env::VerifiedArtifact<'a>, CliError> {
     let candidate = CandidateArtifact {
         name: pkg.name,
         exact_version: pkg.exact_version,
-        target,
+        target: pkg.target,
         expected_blake3: pkg.blake3_digest,
         expected_sha256: pkg.sha256_digest,
         slsa_attestation_digest: pkg.slsa_attestation_digest,
         cap_manifest_digest: pkg.cap_manifest_digest,
     };
-    let raw_bytes = arena.try_put_slice(bytes.as_slice()).map_err(|_| core_err(EnvError::AllocFailed))?;
     verify_artifact(&ArtifactVerifyInput { candidate, raw_bytes }, arena).map_err(core_err)
+}
+
+fn local_artifact<'a>(
+    cx: &Cx, home: &Dir<ReadWrite>, pins: &VerifiedEnvLock<'a>,
+    spec: PkgSpec<'_>, arena: blaze_own::Arena<'a>,
+) -> Result<blaze_env::VerifiedArtifact<'a>, CliError> {
+    let pkg = trusted_pin(pins, spec)?;
+    // New locks always point at the full digest. Even a legacy private pin
+    // must have its bytes there before we can publish a new lock.
+    let mut hex = [0; 64];
+    let mut path = EnvText::new(arena);
+    path.str("store/env/").str(pkg.blake3_digest.0.encode_hex_into(&mut hex)).str("/bin");
+    let scratch = Frame::with_reserve(513 << 20, Tag::Other)
+        .map_err(|err| CliError::UsageText(format_usage_text(&err)))?;
+    let bytes = artifact_bytes(cx, home, path.as_str(), pkg.name, spec.bin, &scratch)?;
+    let raw = arena.try_put_slice(bytes.as_slice()).map_err(|_| core_err(EnvError::AllocFailed))?;
+    let verified = verify_bytes(pkg, raw, arena)?;
+    if verified.as_locked().store_rel_path != path.as_str() {
+        return Err(CliError::Usage("verified artifact path differs from the path read"));
+    }
+    Ok(verified)
+}
+
+// The codec validates short legacy and full digest paths. Verify the actual
+// selected path while comparing every other field to the independent pin.
+fn check_artifact<'a>(
+    cx: &Cx, home: &Dir<ReadWrite>, pkg: LockedPkg<'a>, pin: LockedPkg<'a>, bin: &str,
+) -> Result<(), CliError> {
+    if pkg != (LockedPkg { store_rel_path: pkg.store_rel_path, ..pin }) {
+        return Err(CliError::Usage("artifact differs from trusted local pin"));
+    }
+    let scratch = Frame::with_reserve(513 << 20, Tag::Other)
+        .map_err(|err| CliError::UsageText(format_usage_text(&err)))?;
+    let bytes = artifact_bytes(cx, home, pkg.store_rel_path, pkg.name, bin, &scratch)?;
+    verify_bytes(pin, bytes.as_slice(), scratch.arena())?;
+    Ok(())
+}
+
+fn check_bound_lock(
+    cx: &Cx, home: &Dir<ReadWrite>, pins: &VerifiedEnvLock<'_>, lock: &VerifiedEnvLock<'_>,
+    toolchain: PkgSpec<'_>, packages: &[PkgSpec<'_>], vars: &[blaze_env::EnvVar<'_>],
+) -> Result<(), CliError> {
+    let data = lock.lock();
+    if data.packages.len() != packages.len() || data.vars.as_slice() != vars {
+        return Err(CliError::Usage("lock package count or variables differ from configuration"));
+    }
+    check_artifact(cx, home, data.blaze_pin, trusted_pin(pins, toolchain)?, "")?;
+    for (&pkg, &spec) in data.packages.as_slice().iter().zip(packages) {
+        check_artifact(cx, home, pkg, trusted_pin(pins, spec)?, spec.bin)?;
+    }
+    Ok(())
 }
 
 fn lock_repo_env<'a>(
@@ -295,7 +335,7 @@ fn lock_repo_env<'a>(
         None => read_opt_file(cx, root, REPO_CONFIG_FILE, arena)?
             .ok_or(CliError::Usage("missing blaze.rs; run blaze env init"))?,
     };
-    let host = Target::from_platform(host_platform());
+    let host = Target::from_platform(host_platform()?);
     let manifest = eval_env_source(source, host, PureEvalBudget::SHIPPED, arena)
         .map_err(core_err)?;
     let blaze_ver = if manifest.blaze_version.is_empty() {
@@ -327,7 +367,7 @@ fn lock_repo_env<'a>(
     )
     .map_err(core_err)?;
 
-    check_shell_lock(&plan.next_lock, LayerKind::Repo)?;
+    check_repo_lock(&plan.next_lock)?;
     let encoded = encode_lock(&plan.next_lock, arena).map_err(core_err)?;
     if let Some(text) = starter {
         if current_lock.is_some() {
@@ -382,13 +422,14 @@ fn run_update(
 
     if let Some(lock) = global_lock.as_ref() {
         check_shell_lock(lock, LayerKind::Home)?;
+        check_global_toolchain(lock, host_platform()?)?;
     }
     if check_only {
         if let Some(src) = source {
-            let manifest = eval_env_source(src, Target::from_platform(host_platform()),
+            let manifest = eval_env_source(src, Target::from_platform(host_platform()?),
                 PureEvalBudget::SHIPPED, arena).map_err(core_err)?;
             let lock = repo_lock.as_ref().ok_or(CliError::Usage("missing blaze.lock"))?;
-            check_repo_lock(lock, &manifest)?;
+            check_repo_lock(lock)?;
             validate_repo_env(detect_repo_kind(cx, &root)?, Some(&manifest), Some(lock)).map_err(core_err)?;
         }
         let mut line = EnvText::new(arena);
@@ -416,12 +457,17 @@ fn run_update(
         out.line(cx, msg.as_str())?;
     } else if let Some(hdir) = home_dir {
         let blaze_ver = BLAZE_VERSION.trim();
-        let host = Target::from_platform(host_platform());
         if status != blaze_env::FreshnessStatus::Current {
             return Err(CliError::Usage("a newer release is required but no verified local update is available"));
         }
         let pins = global_lock.as_ref().ok_or(CliError::Usage("no local env.lock to verify"))?;
-        local_artifact(cx, &hdir, pins, PkgSpec::attested("blaze", blaze_ver, host.platform), arena)?;
+        // This command verifies the existing pin, including its legacy store
+        // location. Only publishing a new lock requires the full digest path.
+        let pin = pins.lock().blaze_pin;
+        if pin.exact_version != blaze_ver {
+            return Err(CliError::Usage("global Blaze pin does not match the running toolchain"));
+        }
+        check_artifact(cx, &hdir, pin, pin, "")?;
         out.line(cx, "verified locally pinned Blaze binary; no newer local pin available")?;
     } else {
         return Err(CliError::Usage("no `blaze.rs` or Blaze home found to update"));
@@ -442,6 +488,12 @@ fn run_env(
     let arg2 = parsed.positional(1);
     let root = fs.root();
 
+    if arg2.is_some() && !matches!(action, "hook" | "apply") {
+        return Err(CliError::Usage("a shell is only valid for hook or apply"));
+    }
+    if parsed.flag("json") && action != "status" {
+        return Err(CliError::Usage("--json requires status"));
+    }
     if parsed.flag("home") {
         return run_home_action(cx, action, arg2, false, parsed.flag("json"), fs, env, out);
     }
@@ -489,7 +541,7 @@ fn run_env(
                 Some(src) => Some(
                     eval_env_source(
                         src,
-                        Target::from_platform(host_platform()),
+                        Target::from_platform(host_platform()?),
                         PureEvalBudget::SHIPPED,
                         arena,
                     )
@@ -502,8 +554,8 @@ fn run_env(
                 Some(raw) => Some(verify_and_decode_lock(raw, arena).map_err(core_err)?),
                 None => None,
             };
-            if let (Some(lock), Some(manifest)) = (lock_opt.as_ref(), manifest_opt.as_ref()) {
-                check_repo_lock(lock, manifest)?;
+            if let Some(lock) = lock_opt.as_ref() {
+                check_repo_lock(lock)?;
             }
             let validated = validate_repo_env(repo_kind, manifest_opt.as_ref(), lock_opt.as_ref())
                 .map_err(core_err)?;
@@ -551,7 +603,9 @@ fn run_env(
             let shell = arg2
                 .and_then(ShellKind::parse)
                 .ok_or(CliError::Usage("`blaze env hook` requires a shell: `bash`, `zsh`, or `fish`"))?;
-            out.write(cx, shell_hook(shell))?;
+            let mut hook = EnvText::new(arena);
+            render_shell_hook(shell, &mut hook);
+            out.write(cx, hook.as_str())?;
             Ok(Status::OK)
         }
         "apply" => {
@@ -563,7 +617,7 @@ fn run_env(
                 Some(src) => Some(
                     eval_env_source(
                         src,
-                        Target::from_platform(host_platform()),
+                        Target::from_platform(host_platform()?),
                         PureEvalBudget::SHIPPED,
                         arena,
                     )
@@ -606,13 +660,40 @@ fn run_env(
             if blaze_home.as_str().contains([':', '\0', '\n', '\r']) {
                 return Err(CliError::Usage("Blaze home cannot be represented as a PATH component"));
             }
-            if let (Some(lock), Some(manifest)) = (active_repo_lock, manifest_opt.as_ref()) {
-                check_repo_lock(lock, manifest)?;
+            // A cache hit skips rendering only. The referenced files may
+            // have changed independently of the lock digests.
+            if let Some(pins) = global_lock.as_ref() {
+                check_shell_lock(pins, LayerKind::Home)?;
+                let dir = home_dir.as_ref().ok_or(CliError::Usage("missing private Blaze home"))?;
+                let platform = host_platform()?;
+                let global = pins.lock();
+                check_global_toolchain(pins, platform)?;
+                if let (Some(lock), Some(manifest)) = (active_repo_lock, manifest_opt.as_ref()) {
+                    check_repo_lock(lock)?;
+                    let toolchain = PkgSpec::attested("blaze", lock.lock().blaze_pin.exact_version, platform);
+                    check_bound_lock(cx, dir, pins, lock, toolchain,
+                        manifest.packages.as_slice(), manifest.vars.as_slice())?;
+                }
+                for &pin in core::iter::once(&global.blaze_pin).chain(global.packages.as_slice()) {
+                    if pin.target != platform {
+                        return Err(CliError::Usage("cannot put a foreign package on PATH"));
+                    }
+                    // An identical repo row was checked at its manifest's
+                    // explicit binary leaf. A lock row alone has no bin field.
+                    let checked = active_repo_lock.is_some_and(|lock| {
+                        let repo = lock.lock();
+                        let rows = repo.packages.as_slice();
+                        let at = rows.partition_point(|p| (p.name, p.target) < (pin.name, pin.target));
+                        pin == repo.blaze_pin || rows.get(at) == Some(&pin)
+                    });
+                    if !checked {
+                        check_artifact(cx, dir, pin, pin, "")?;
+                    }
+                }
+            } else if active_repo_lock.is_some() {
+                return Err(CliError::Usage("missing private env.lock to verify repository artifacts"));
             }
-            if let Some(lock) = global_lock.as_ref() {
-                check_shell_lock(lock, LayerKind::Home)?;
-            }
-            let mut delta = compute_shell_delta(
+            let delta = compute_shell_delta(
                 &EnvDeltaOpts {
                     blaze_home: arena.try_put_str(blaze_home.as_str()).map_err(|_| core_err(EnvError::AllocFailed))?,
                     global_lock: global_lock.as_ref(),
@@ -624,51 +705,11 @@ fn run_env(
             .map_err(core_err)?;
 
             let mut script = EnvText::new(arena);
-            if !delta.no_op {
-                render_transition(&mut delta, shell, env, &mut script, arena)?;
-            }
+            render_shell_delta(&delta, shell, &mut script);
             out.write(cx, script.as_str())?;
             Ok(Status::OK)
         }
         _action => Err(CliError::Usage("unknown `blaze env` action")),
-    }
-}
-
-// Capture the whole script before evaluating it. A failed writer may have emitted
-// a syntactically valid prefix; no hook may source that prefix.
-fn shell_hook(shell: ShellKind) -> &'static str {
-    match shell {
-        ShellKind::Bash => r#"_blaze_env_hook() {
-  local _BLAZE_EXIT=$? _BLAZE_SCRIPT
-  _BLAZE_SCRIPT=$(command blaze env apply bash) || return $?
-  eval "$_BLAZE_SCRIPT" || return $?
-  return "$_BLAZE_EXIT"
-}
-case ";${PROMPT_COMMAND:-};" in
-  *";_blaze_env_hook;"*) ;;
-  *) PROMPT_COMMAND="_blaze_env_hook${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
-esac
-"#,
-        ShellKind::Zsh => r#"_blaze_env_hook() {
-  local _BLAZE_SCRIPT
-  _BLAZE_SCRIPT=$(command blaze env apply zsh) || return $?
-  eval "$_BLAZE_SCRIPT"
-}
-typeset -ag chpwd_functions
-if (( ${chpwd_functions[(I)_blaze_env_hook]} == 0 )); then
-  chpwd_functions=(_blaze_env_hook $chpwd_functions)
-fi
-_blaze_env_hook
-"#,
-        ShellKind::Fish => r#"function _blaze_env_hook --on-variable PWD
-  set -l _BLAZE_SCRIPT (command blaze env apply fish)
-  or return $status
-  if set -q _BLAZE_SCRIPT[1]
-    string join \n -- $_BLAZE_SCRIPT | source
-  end
-end
-_blaze_env_hook
-"#,
     }
 }
 
@@ -687,145 +728,53 @@ fn shell_key(key: &str) -> bool {
             | "ZDOTDIR" | "SHELLOPTS" | "BASHOPTS" | "path" | "fpath" | "FPATH" | "fish_user_paths")
 }
 
-// The lock seal covers its own bytes. Its manifest field alone cannot establish
-// that the exported values and package rows actually describe that manifest.
-fn check_repo_lock(lock: &VerifiedEnvLock<'_>, manifest: &blaze_env::RepoEnv<'_>) -> Result<(), CliError> {
+fn check_global_toolchain(lock: &VerifiedEnvLock<'_>, platform: HostPlatform) -> Result<(), CliError> {
+    let pin = &lock.lock().blaze_pin;
+    if pin.target != platform || pin.cap_manifest_digest != CapProfile::Workspace.default_manifest_digest() {
+        return Err(CliError::Usage("global Blaze pin does not match the host or workspace profile"));
+    }
+    Ok(())
+}
+
+// validate_repo_env owns layer, manifest, version and capability matching.
+fn check_repo_lock(lock: &VerifiedEnvLock<'_>) -> Result<(), CliError> {
     check_shell_lock(lock, LayerKind::Repo)?;
-    let data = lock.lock();
-    if data.blaze_pin.target != host_platform()
-        || (!manifest.blaze_version.is_empty() && data.blaze_pin.exact_version != manifest.blaze_version)
-        || data.vars.as_slice() != manifest.vars.as_slice()
-        || data.packages.len() != manifest.packages.len()
-        || data.packages.as_slice().iter().zip(manifest.packages.as_slice()).any(|(pin, spec)| {
-            pin.name != spec.name || pin.target != spec.target || pin.exact_version != spec.version_req
-                || pin.cap_manifest_digest != spec.cap_profile.default_manifest_digest()
-        })
+    let host = host_platform()?;
+    if lock.lock().blaze_pin.target != host
+        || lock.lock().packages.as_slice().iter().any(|pkg| pkg.target != host)
     {
-        return Err(CliError::Usage("blaze.lock does not match blaze.rs or the current platform"));
+        return Err(CliError::Usage("blaze.lock does not match the current platform"));
     }
     Ok(())
 }
 
 fn check_shell_lock(lock: &VerifiedEnvLock<'_>, layer: LayerKind) -> Result<(), CliError> {
     let data = lock.lock();
-    if data.layer != layer || !valid_store_path(&data.blaze_pin)
-        || data.blaze_pin.name != "blaze"
-        || !data.packages.as_slice().iter().all(valid_store_path)
-        || data.packages.as_slice().windows(2).any(|w| matches!(w, [a, b] if (a.name, a.target) == (b.name, b.target)))
-        || data.vars.as_slice().windows(2).any(|w| matches!(w, [a, b] if a.key == b.key))
-        || data.vars.as_slice().iter().any(|v| !shell_key(v.key) || v.value.contains('\0'))
+    if data.layer != layer
+        || data.packages.as_slice().iter().any(|pkg| !pkg.name.split('/').all(valid_leaf))
+        || data.vars.as_slice().iter().any(|v| !shell_key(v.key))
     {
-        return Err(CliError::Usage("invalid shell variable, layer or content-addressed store path"));
+        return Err(CliError::Usage("invalid shell variable, layer or package name"));
     }
-    Ok(())
-}
-
-fn shell_export(shell: ShellKind, key: &str, value: &str, out: &mut EnvText<'_>) {
-    match shell {
-        ShellKind::Bash | ShellKind::Zsh => { out.str("export ").str(key).byte(b'='); }
-        ShellKind::Fish => { out.str("set -gx ").str(key).byte(b' '); }
-    }
-    blaze_env::write_shell_escaped(shell, value, out);
-    out.byte(b'\n');
-}
-
-// The previous cache digest alone cannot identify stale exports. Carry only names and
-// store paths, never executable shell fragments. Construct PATH outside pattern expansion.
-fn render_transition(
-    delta: &mut blaze_env::ShellDelta<'_>, shell: ShellKind, env: Option<&Env>,
-    out: &mut EnvText<'_>, arena: blaze_own::Arena<'_>,
-) -> Result<(), CliError> {
-    let previous = env_var(env, "_BLAZE_KEYS")?.unwrap_or("");
-    let exports = delta.exports.as_slice();
-    for key in previous.split(':').filter(|k| !k.is_empty()) {
-        if !shell_key(key) {
-            return Err(CliError::Usage("invalid _BLAZE_KEYS"));
-        }
-        if exports.binary_search_by(|v| v.key.cmp(key)).is_err() {
-            match shell {
-                ShellKind::Bash | ShellKind::Zsh => { out.str("unset ").str(key).byte(b'\n'); }
-                ShellKind::Fish => { out.str("set -eg ").str(key).byte(b'\n'); }
-            }
-        }
-    }
-    let mut names = EnvText::new(arena);
-    for var in exports {
-        names.str(var.key).byte(b':');
-    }
-    shell_export(shell, "_BLAZE_KEYS", names.as_str(), out);
-
-    let prepend = core::mem::take(&mut delta.path_prepend);
-    let mut prefix = EnvText::new(arena);
-    for path in prepend.as_slice() {
-        if !prefix.as_str().is_empty() {
-            prefix.byte(b':');
-        }
-        prefix.str(path);
-    }
-    let old = env_var(env, "_BLAZE_BINS")?.unwrap_or("");
-    if !old.is_empty() || !prepend.is_empty() {
-        let mut remove = with alloc = arena.alloc() { Scratch::new() };
-        for path in old.split(':').filter(|p| !p.is_empty()).chain(prepend.as_slice().iter().copied()) {
-            with alloc = arena.alloc() {
-                remove.try_push(path).map_err(|_| core_err(EnvError::AllocFailed))?;
-            }
-        }
-        remove.as_mut_slice().sort_unstable();
-        let mut next = EnvText::new(arena);
-        next.put_str(prefix.as_str());
-        let mut has_entry = !prepend.is_empty();
-        if let Some(current) = env_var(env, "PATH")? {
-            for part in current.split(':') {
-                if remove.as_slice().binary_search(&part).is_err() {
-                    if has_entry {
-                        next.byte(b':');
-                    }
-                    next.put_str(part);
-                    has_entry = true;
-                }
-            }
-        }
-        if has_entry {
-            shell_export(shell, "PATH", next.as_str(), out);
-        } else {
-            out.put_str(match shell {
-                ShellKind::Bash | ShellKind::Zsh => "unset PATH\n",
-                ShellKind::Fish => "set -eg PATH\n",
-            });
-        }
-    }
-    shell_export(shell, "_BLAZE_BINS", prefix.as_str(), out);
-    render_shell_delta(delta, shell, out);
     Ok(())
 }
 
 fn load_ledger<'a>(
-    cx: &Cx, dir: &Dir<ReadWrite>, name: &str, layer: LayerKind, arena: blaze_own::Arena<'a>,
+    cx: &Cx, dir: &Dir<ReadWrite>, name: &'static str, layer: LayerKind, arena: blaze_own::Arena<'a>,
 ) -> Result<GenerationLedger<'a>, CliError> {
     let Some(raw) = read_opt_file(cx, dir, name, arena)? else {
         return Ok(GenerationLedger::new());
     };
     let ledger = decode_ledger(raw, arena).map_err(core_err)?;
-    if ledger.current_id().is_none() != ledger.records().is_empty()
-        || raw.lines().filter(|line| line.starts_with("current=")).count() != 1
-    {
-        return Err(CliError::Usage("invalid active generation pointer"));
-    }
-    // commit_switch allocates len + 1, so records must form an unbroken sequence.
-    for (index, rec) in ledger.records().iter().enumerate() {
-        if rec.layer != layer || usize::try_from(rec.gen_id.0) != Ok(index + 1)
-            || rec.system_blake3.is_zero() || rec.lock_digest.is_zero()
-            || rec.parent_gen.is_none() != (index == 0)
-            || rec.parent_gen.is_some_and(|parent| parent.0 == 0 || parent.0 >= rec.gen_id.0)
-        {
-            return Err(CliError::Usage("invalid generation history or layer"));
-        }
+    // decode_ledger owns the seal, sequence, parent and active-pointer invariants.
+    if ledger.records().iter().any(|rec| rec.layer != layer) {
+        return Err(CliError::Usage("invalid generation layer"));
     }
     Ok(ledger)
 }
 
 fn change_generation<'a>(
-    cx: &Cx, dir: &Dir<ReadWrite>, name: &str, layer: LayerKind, dry_run: bool,
+    cx: &Cx, dir: &Dir<ReadWrite>, name: &'static str, layer: LayerKind, dry_run: bool,
     arena: blaze_own::Arena<'a>,
     change: impl FnOnce(&mut GenerationLedger<'a>) -> Result<blaze_env::GenerationRecord, EnvError>,
 ) -> Result<blaze_env::GenerationRecord, CliError> {
@@ -839,15 +788,20 @@ fn change_generation<'a>(
         let mut ledger = load_ledger(cx, dir, name, layer, arena)?;
         let rec = change(&mut ledger).map_err(core_err)?;
         let encoded = encode_ledger(&ledger, arena).map_err(core_err)?;
-        if !dry_run {
-            write_file_synced(cx, dir, name, encoded.as_str().as_bytes())?;
+        if let Some(guard) = lock.as_ref() {
+            guard.publish_synced(cx, &Path::new(name)?, encoded.as_str().as_bytes())?;
         }
         Ok(rec)
     })();
-    if let Some(lock) = lock {
-        lock.unlock(cx)?;
+    let Some(lock) = lock else { return result };
+    match (result, lock.unlock(cx)) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(unlock)) => Err(CliError::Fs(unlock)),
+        // Reserve space for both causes in the CLI's 160-byte diagnostic.
+        (Err(change), Err(unlock)) => Err(CliError::UsageText(format_usage_text(&format_args!(
+            "generation: {} / unlock: {}", TextHead::<65>::shown(&change), TextHead::<65>::shown(&unlock)
+        )))),
     }
-    result
 }
 
 fn run_home_action(
@@ -860,11 +814,14 @@ fn run_home_action(
     env: Option<&Env>,
     out: &Out,
 ) -> Result<Status, CliError> {
+    if gen_arg.is_some() && action != "rollback" {
+        return Err(CliError::Usage("generation id requires rollback"));
+    }
     let frame = lock_frame(matches!(action, "lock" | "update"))?;
     let arena = frame.as_ref().unwrap_or(cx.frame()).arena();
     let home_dir = open_blaze_home_dir(cx, fs, env)?
         .ok_or(CliError::Usage("cannot open `$HOME/.blaze`; set `$HOME` or `$BLAZE_HOME`"))?;
-    let plat = host_platform();
+    let plat = host_platform()?;
     let host = Target::from_platform(plat);
 
     match action {
@@ -944,7 +901,7 @@ fn run_home_action(
             let mut summary = EnvText::new(arena);
             render_switch_summary(&plan, &mut summary);
             out.write(cx, summary.as_str())?;
-            if action == "diff" || dry_run {
+            if action == "diff" {
                 return Ok(Status::OK);
             }
 
@@ -953,18 +910,18 @@ fn run_home_action(
             })?;
             let lock = verify_and_decode_lock(lock_raw, arena).map_err(core_err)?;
             check_shell_lock(&lock, LayerKind::Home)?;
-            if lock.lock().blaze_pin.target != plat {
-                return Err(CliError::Usage("lock platform differs from switch target"));
-            }
             let verified = VerifiedSwitch::verify(plan, &lock).map_err(core_err)?;
-
-            let rec = change_generation(cx, &home_dir, HOME_LEDGER_FILE, LayerKind::Home, false,
+            let pins = private_pins(cx, &home_dir, arena)?;
+            let version = if spec.blaze_version.is_empty() { BLAZE_VERSION.trim() } else { spec.blaze_version };
+            check_bound_lock(cx, &home_dir, &pins, &lock, PkgSpec::attested("blaze", version, plat),
+                spec.packages.as_slice(), spec.vars.as_slice())?;
+            let rec = change_generation(cx, &home_dir, HOME_LEDGER_FILE, LayerKind::Home, dry_run,
                 arena, |ledger| ledger.commit_switch(arena, &verified))?;
 
             let mut line = EnvText::new(arena);
             {
                 let s = &mut line;
-                s.str("switched generation ledger only: `blaze home` -> generation ")
+                s.str(if dry_run { "would switch" } else { "switched" }).str(" generation ledger only: `blaze home` -> generation ")
                     .show(&rec.gen_id)
                     .str(" (closure ")
                     .show(&rec.system_blake3)
@@ -1037,11 +994,14 @@ fn run_os(
     let frame = lock_frame(action == "init")?;
     let arena = frame.as_ref().unwrap_or(cx.frame()).arena();
     let gen_arg = parsed.positional(1);
+    if gen_arg.is_some() && action != "rollback" {
+        return Err(CliError::Usage("generation id requires rollback"));
+    }
     let dry_run = parsed.flag("dry-run");
     let plat = match parsed.opt("platform") {
         Some(raw) => HostPlatform::parse(raw)
             .ok_or(CliError::Usage("unknown `--platform` (expected darwin, linux, or bare-metal)"))?,
-        None => host_platform(),
+        None => host_platform()?,
     };
     let host = Target::from_platform(plat);
     let root = fs.root();
@@ -1104,7 +1064,7 @@ fn run_os(
             let mut summary = EnvText::new(arena);
             render_switch_summary(&plan, &mut summary);
             out.write(cx, summary.as_str())?;
-            if action == "diff" || dry_run {
+            if action == "diff" {
                 return Ok(Status::OK);
             }
 
@@ -1113,19 +1073,33 @@ fn run_os(
             })?;
             let lock = verify_and_decode_lock(lock_raw, arena).map_err(core_err)?;
             check_shell_lock(&lock, LayerKind::System)?;
-            if lock.lock().blaze_pin.target != plat {
-                return Err(CliError::Usage("lock platform differs from switch target"));
-            }
             let verified = VerifiedSwitch::verify(plan, &lock).map_err(core_err)?;
-
             let state_dir = state_dir()?;
-            let rec = change_generation(cx, &state_dir, SYSTEM_LEDGER_FILE, LayerKind::System, false,
+            let pins = private_pins(cx, &state_dir, arena)?;
+            let version = if spec.blaze_version.is_empty() { BLAZE_VERSION.trim() } else { spec.blaze_version };
+            let toolchain = PkgSpec::attested("blaze", version, plat).with_cap(CapProfile::Full);
+            let embedded = spec.embedded_home.as_ref();
+            if embedded.is_some_and(|h| !h.blaze_version.is_empty() && h.blaze_version != version) {
+                return Err(CliError::Usage("embedded home requires a different Blaze version"));
+            }
+            let vars = embedded.map_or(&[][..], |h| h.vars.as_slice());
+            let home_packages = embedded.map_or(&[][..], |h| h.packages.as_slice());
+            let packages = with alloc = arena.alloc() {
+                let mut rows = Scratch::new();
+                for &pkg in spec.packages.as_slice().iter().chain(home_packages) {
+                    rows.try_push(pkg).map_err(|_| core_err(EnvError::AllocFailed))?;
+                }
+                rows.as_mut_slice().sort_unstable_by_key(|pkg| (pkg.name, pkg.target));
+                rows
+            };
+            check_bound_lock(cx, &state_dir, &pins, &lock, toolchain, packages.as_slice(), vars)?;
+            let rec = change_generation(cx, &state_dir, SYSTEM_LEDGER_FILE, LayerKind::System, dry_run,
                 arena, |ledger| ledger.commit_switch(arena, &verified))?;
 
             let mut line = EnvText::new(arena);
             {
                 let s = &mut line;
-                s.str("switched generation ledger only: `blazeOS` (")
+                s.str(if dry_run { "would switch" } else { "switched" }).str(" generation ledger only: `blazeOS` (")
                     .show(&rec.platform)
                     .str(") -> generation ")
                     .show(&rec.gen_id)
@@ -1293,7 +1267,7 @@ fn render_switch_summary<P: blaze_text::Put + ?Sized>(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_u64_id, shell_hook, shell_key, valid_store_path, HostPlatform, LockedPkg, ShellKind};
+    use super::{parse_u64_id, shell_key, valid_leaf, HostPlatform, LockedPkg};
     use blaze_env::{ArtifactBlake3, ArtifactSha256, CapManifestDigest, SlsaAttestationDigest};
 
     #[test]
@@ -1301,16 +1275,6 @@ mod tests {
         assert_eq!(parse_u64_id("18446744073709551615"), Some(u64::MAX));
         assert_eq!(parse_u64_id("18446744073709551616"), None);
         assert_eq!(parse_u64_id("1é"), None);
-    }
-
-    #[test]
-    fn hooks_check_apply_status_before_evaluation() {
-        for shell in [ShellKind::Bash, ShellKind::Zsh] {
-            assert!(shell_hook(shell).contains(") || return $?\n  eval \"$_BLAZE_SCRIPT\""));
-        }
-        let fish = shell_hook(ShellKind::Fish);
-        assert!(fish.contains("apply fish)\n  or return $status"));
-        assert!(!fish.contains("apply fish | source"));
     }
 
     #[test]
@@ -1334,16 +1298,15 @@ mod tests {
             slsa_attestation_digest: SlsaAttestationDigest::from_bytes([3; 32]),
             store_rel_path: "store/env/abababababababab/bin",
         };
-        assert!(valid_store_path(&pkg));
-        pkg.name = "indexable-inc/blaze";
-        assert!(valid_store_path(&pkg));
-        assert!(!super::valid_leaf(pkg.name));
-        pkg.name = "../blaze";
-        assert!(!valid_store_path(&pkg));
-        pkg.name = "blaze";
+        assert!(pkg.validate().is_ok());
+        pkg.store_rel_path = "store/env/abababababababababababababababababababababababababababababababab/bin";
+        assert!(pkg.validate().is_ok());
+        assert!(!valid_leaf("indexable-inc/blaze"));
+        assert!(!valid_leaf(".."));
+        assert!(valid_leaf("blaze"));
         for path in ["store/env/aaaaaaaaaaaaaaaa/bin", "store/env/abababababababab/bin:/tmp", "../bin"] {
             pkg.store_rel_path = path;
-            assert!(!valid_store_path(&pkg));
+            assert!(pkg.validate().is_err());
         }
     }
 }

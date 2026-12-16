@@ -25,7 +25,7 @@ use bstd::args::Args;
 use bstd::cli::{ParseOutcome, parse_in};
 use bstd::digest::blake3;
 use bstd::entry::Status;
-use bstd::fs::{Content, Dir, EntryKind, Fs, ReadWrite, WalkError, WalkLimits};
+use bstd::fs::{Content, Dir, EntryKind, Fs, FsError, FsKind, HomeWhy, ReadWrite, WalkError, WalkLimits};
 use bstd::mem::{Bytes, Frame};
 use bstd::out::Out;
 use bstd::path::Path;
@@ -279,49 +279,55 @@ fn resolve_target_scope<'a>(
     if target_arg == Some("") {
         return Err(CliError::Usage("`blaze codemod`: empty target; use `.` for the workspace"));
     }
-    let (dir, rel, display_prefix) = if let Some(raw) = target_arg.filter(|s| s.starts_with('/')) {
+    if let Some(raw) = target_arg.filter(|s| s.starts_with('/')) {
         let trimmed = raw.trim_end_matches('/');
         let Some((parent, leaf)) = trimmed.rsplit_once('/') else {
             return Err(CliError::Usage(
                 "`blaze codemod`: `--in /` is too broad; pass a workspace or subdirectory",
             ));
         };
-        // Anchor the driver at the explicitly named folder's parent. On macOS
-        // /tmp can itself be a link, but reads below the root remain confined.
-        let (folder, file) = if leaf.ends_with(".rs") {
-            (parent, Some(Path::new(leaf)?))
-        } else {
-            (trimmed, None)
+        // A single explicit file may have any name, just like a relative
+        // target. Only the filesystem can distinguish it from a directory.
+        Path::new(&trimmed[1..])?;
+        let open = |base: &str, folder: &Path| {
+            fs.home(cx, if base.is_empty() { "/" } else { base }, folder)
         };
-        let Some((base, name)) = folder.rsplit_once('/') else {
+        let cannot_open = |err: bstd::fs::HomeError| {
+            CliError::UsageText(crate::format_usage_text(&format_args!(
+                "`blaze codemod`: cannot open `{trimmed}`: {err}"
+            )))
+        };
+        let rel = Path::new(leaf)?;
+        match open(parent, &rel) {
+            Ok(dir) => {
+                return Ok(TargetScope::Walk { dir, start: None, display_prefix: Some(trimmed) });
+            }
+            Err(bstd::fs::HomeError {
+                why: HomeWhy::Fs(FsError { kind: FsKind::NotADirectory, .. }), ..
+            }) if !raw.ends_with('/') => {}
+            Err(err) => return Err(cannot_open(err)),
+        }
+        let Some((base, name)) = parent.rsplit_once('/') else {
             return Err(CliError::Usage(
                 "`blaze codemod`: target file directly in `/` is not supported",
             ));
         };
-        // Validate all components before passing the parent as a raw home path.
-        // The input starts with an ASCII slash, so byte one is a UTF-8 boundary.
-        Path::new(&folder[1..])?;
-        let home = if base.is_empty() { "/" } else { base };
-        let dir = fs.home(cx, home, &Path::new(name)?).map_err(|err| {
-            CliError::UsageText(crate::format_usage_text(&format_args!(
-                "`blaze codemod`: cannot open `{folder}`: {err}"
-            )))
-        })?;
-        let Some(rel) = file else {
-            return Ok(TargetScope::Walk { dir, start: None, display_prefix: Some(folder) });
-        };
-        (dir, rel, Some(folder))
-    } else {
-        match crate::checkout::checkout(target_arg, frame)? {
-            crate::checkout::Checkout::Here => {
-                return Ok(TargetScope::Walk { dir: fs.root(), start: None, display_prefix: None });
-            }
-            crate::checkout::Checkout::Under(rel) => (fs.root(), rel, None),
+        let dir = open(base, &Path::new(name)?).map_err(cannot_open)?;
+        return Ok(TargetScope::SingleFile { dir, rel, display_prefix: Some(parent) });
+    }
+    let dir = fs.root();
+    let rel = match crate::checkout::checkout(target_arg, frame)? {
+        crate::checkout::Checkout::Here => {
+            return Ok(TargetScope::Walk { dir, start: None, display_prefix: None });
         }
+        crate::checkout::Checkout::Under(rel) => rel,
     };
     match dir.stat(cx, &rel)? {
-        Some(meta) if meta.dir => Ok(TargetScope::Walk { dir, start: Some(rel), display_prefix }),
-        Some(_) => Ok(TargetScope::SingleFile { dir, rel, display_prefix }),
+        Some(meta) if meta.dir => Ok(TargetScope::Walk { dir, start: Some(rel), display_prefix: None }),
+        Some(_) if target_arg.is_some_and(|raw| raw.ends_with('/') || raw.ends_with("/.")) => {
+            Err(CliError::Usage("`blaze codemod`: expected a directory, found a file"))
+        }
+        Some(_) => Ok(TargetScope::SingleFile { dir, rel, display_prefix: None }),
         None => Err(CliError::UsageText(crate::format_usage_text(&format_args!(
             "`blaze codemod`: no such target `{}`", target_arg.unwrap_or(".")
         )))),
@@ -463,6 +469,28 @@ mod tests {
             Err(CliError::UsageText(message)) => assert!(message.as_str().contains("no such target")),
             Err(err) => panic!("unexpected error: {err}"),
             Ok(status) => panic!("missing target returned {status:?}"),
+        }
+    }
+
+    #[test]
+    fn absolute_file_selection_does_not_depend_on_an_extension() {
+        let io = Io::simulated(SimWorld::new(2, Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
+        let fs = io.need_fs().expect("files");
+        let file = bstd::path::Path::new("repo/script").expect("path");
+        fs.root().publish_synced(&cx, &file, bstd::fs::Content::bytes(b"old()")).expect("script");
+        for raw in ["/repo/script/", "repo/script/", "repo/script/."] {
+            assert!(super::resolve_target_scope(&cx, &fs, Some(raw), cx.frame()).is_err());
+        }
+        let scope = super::resolve_target_scope(&cx, &fs, Some("/repo/script"), cx.frame())
+            .expect("absolute target");
+        match scope {
+            super::TargetScope::SingleFile { dir, rel, display_prefix } => {
+                assert_eq!(display_prefix, Some("/repo"));
+                assert_eq!(rel.as_str(), "script");
+                assert!(dir.stat(&cx, &rel).expect("stat").is_some());
+            }
+            super::TargetScope::Walk { .. } => panic!("file treated as a directory"),
         }
     }
 

@@ -3,12 +3,13 @@
 use blaze_own::Vec;
 use blaze_screen::{LiveSlot, MAX_TOP_PROCS, SLOT_BYTES};
 use blaze_tool_rt::entry::CliError;
+use blaze_tool_rt::monitor::{LIVE_SLOT_LOCK, valid_slot_name, with_live_slot_lock};
 use bstd::Cx;
 use bstd::fs::{Dir, FsKind, ReadWrite, Unsynced};
 use bstd::mem::{Bytes, Frame};
 use bstd::path::Path;
 
-/// Maximum directory entries scanned in `<blaze_home>/v2/live` per poll (Rule 18 bound).
+/// Maximum entries besides the permanent lock in `<blaze_home>/v2/live` per poll.
 const MAX_SCAN_ENTRIES: usize = 256;
 
 /// Scans `<blaze_home>/v2/live/*.slot`, decodes each 512-byte record, verifies OS process liveness
@@ -23,7 +24,8 @@ pub(crate) fn scan_and_reap_live_slots<'f>(
     let Some(entries) = dir.own_entries_if_there(cx)? else {
         return Ok((Vec::new_in(frame), 0));
     };
-    if entries.len() > MAX_SCAN_ENTRIES {
+    let limit = MAX_SCAN_ENTRIES + usize::from(entries.find(LIVE_SLOT_LOCK).is_some());
+    if entries.len() > limit {
         return Err(CliError::Text { what: "blaze top: live directory exceeds scan limit" });
     }
     let mut live = Vec::with_capacity_in(entries.len().min(MAX_TOP_PROCS), frame);
@@ -32,9 +34,9 @@ pub(crate) fn scan_and_reap_live_slots<'f>(
 
     for i in 0..entries.len() {
         let name = entries.name(i);
-        let Some(stem) = name.strip_suffix(".slot") else {
+        if !name.ends_with(".slot") {
             continue;
-        };
+        }
         let rel = Path::new(name)?;
         // Publishers atomically replace the record. Read a single generation,
         // plus one byte so an oversized file cannot pass as a valid prefix.
@@ -50,9 +52,7 @@ pub(crate) fn scan_and_reap_live_slots<'f>(
         }
         let slot = LiveSlot::decode(raw.as_slice())
             .ok_or(CliError::Text { what: "blaze top: invalid live slot record" })?;
-        if stem.starts_with('0') || stem.starts_with('+') || stem.parse::<u32>() != Ok(slot.pid)
-            || i32::try_from(slot.pid).is_err()
-        {
+        if !valid_slot_name(name, slot.pid) {
             return Err(CliError::Text { what: "blaze top: invalid live slot PID or filename" });
         }
         if [slot.phase_str(), slot.target_str(), slot.workspace_str()]
@@ -70,25 +70,33 @@ pub(crate) fn scan_and_reap_live_slots<'f>(
             // published a new record while we queried the old identity.
             let mut original = [0u8; SLOT_BYTES];
             original.copy_from_slice(raw.as_slice());
-            raw.clear();
-            if let Err(err) = dir.read_range_confined(cx, &rel, 0, SLOT_BYTES + 1, &mut raw) {
-                if err.kind == FsKind::NotFound {
-                    continue;
-                }
-                return Err(err.into());
-            }
-            if raw.as_slice() != original.as_slice() {
-                return Err(CliError::Text { what: "blaze top: stale slot changed during scan" });
-            }
-            match dir.remove_unsynced(cx, &rel, Unsynced::No) {
-                Ok(()) => reaped += 1,
-                Err(err) if err.kind == FsKind::NotFound => {}
-                Err(err) => return Err(err.into()),
+            if reap_if_unchanged(cx, dir, &rel, &original, &mut raw)? {
+                reaped += 1;
             }
         }
     }
     live.sort_unstable_by_key(|slot| slot.pid);
     Ok((live, reaped))
+}
+
+fn reap_if_unchanged(
+    cx: &Cx,
+    dir: &Dir<ReadWrite>,
+    rel: &Path,
+    original: &[u8; SLOT_BYTES],
+    raw: &mut Bytes<'_>,
+) -> Result<bool, CliError> {
+    with_live_slot_lock(cx, dir, |_| {
+        raw.clear();
+        match dir.read_range_confined(cx, rel, 0, SLOT_BYTES + 1, raw) {
+            Ok(_) if raw.as_slice() != original.as_slice() => return Ok(false),
+            Ok(_) => {}
+            Err(err) if err.kind == FsKind::NotFound => return Ok(false),
+            Err(err) => return Err(err.into()),
+        }
+        dir.remove_unsynced(cx, rel, Unsynced::No)?;
+        Ok(true)
+    })
 }
 
 #[cfg(test)]
@@ -129,7 +137,28 @@ mod tests {
         live_slot.set_phase("emit");
         let mut self_name = blaze_screen::LineBuf::<32>::new();
         write!(self_name, "{self_pid}.slot").expect("PID fits");
+        for (invalid, pid) in [
+            ("nested/1.slot", 1), ("0.slot", 0), ("+1.slot", 1), ("01.slot", 1),
+            ("2147483648.slot", 2_147_483_648), ("1.slot", 2),
+        ] {
+            let invalid_slot = LiveSlot { pid, ..live_slot };
+            assert!(write_slot_file(&cx, &dir, invalid, &invalid_slot).is_err());
+        }
         write_slot_file(&cx, &dir, self_name.as_str(), &live_slot).expect("write self slot");
+
+        // A new publisher won the race after the scan read the old bytes.
+        // The reaper must leave the replacement available for the next scan.
+        let mut old = live_slot;
+        old.started_ms = 999;
+        let mut original = [0u8; SLOT_BYTES];
+        old.encode(&mut original);
+        let rel = Path::new(self_name.as_str()).expect("slot path");
+        let mut raw = Bytes::new_in(&frame, "slot recheck");
+        assert!(!reap_if_unchanged(&cx, &dir, &rel, &original, &mut raw).expect("changed slot"));
+        with_live_slot_lock(&cx, &dir, |_| {
+            assert!(write_slot_file(&cx, &dir, self_name.as_str(), &old).is_err());
+            Ok(())
+        }).expect("reaper excludes publisher");
 
         // 2. Dead / impossible PID slot -> must be reaped.
         let dead_slot = LiveSlot {

@@ -1,0 +1,38 @@
+{
+  "crate": "blaze-tool-mcp",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3948,
+  "fixed": [
+    {
+      "pr": 3924,
+      "lane": "H41",
+      "severity": "P0",
+      "summary": "Harden stdio MCP framing, notification handling, reply flushing, child output bounds, UTF-8 checks, and RPC exit codes",
+      "mechanism": "Bounded stdio line framing against oversized/truncated frames and Content-Length headers, recovered from blank/malformed frames, flushed replies to prevent deadlocks, bounded child output, validated UTF-8, and fixed false-success RPC exit codes in main.rs.",
+      "files": [
+        "crates/blaze-tool-mcp/src/main.rs"
+      ]
+    },
+    {
+      "pr": 3948,
+      "lane": "H91",
+      "severity": "P0",
+      "summary": "Migrate BrandedAlloc::new to generative BrandedAlloc::scope, remove redundant notification double-parsing, and restore help/version output",
+      "mechanism": "Replaced with_brand + BrandedAlloc::new with sound generative BrandedAlloc::scope keeping evaluation and LinearGuard teardown inside scope, delegated notification handling cleanly to McpCore::step without double-parsing, and restored CLI help/version handling in main.rs.",
+      "files": [
+        "crates/blaze-tool-mcp/src/main.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Thin stdio MCP driver over sans-IO blaze-mcp and blaze-tool-repl; Batch-2 BrandedAlloc::scope migration and Wave-3 H91 seam audit complete (#3924, #3948)."
+  },
+  "conclusions": [
+    "Zero BrandedAlloc::new or with_brand callers remain in blaze-tool-mcp (#3948).",
+    "Stdio framing, McpCore::step dispatch, help/version output, and RPC exit codes verified clean (#3924, #3948)."
+  ]
+}
