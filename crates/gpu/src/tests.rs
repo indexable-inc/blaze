@@ -1,6 +1,3 @@
-// The fixtures here are read only through their descriptors.
-#![allow(dead_code)]
-
 use blaze_sim::Config;
 
 use crate::prelude::*;
@@ -1411,12 +1408,12 @@ fn scale_ir_cs(t: Thread, src: &[f32], out: &RawOut<f32>) {
 }
 
 #[crate::kernel(ir, threads = (8, 8))]
-fn barrier_ir_cs(t: Thread, out: &RawOut<u32>) {
+fn barrier_ir_cs(t: Thread, group_out: &RawOut<u32>) {
     let idx: u32 = t.global().x + t.local().y;
     crate::workgroup_barrier();
-    if idx < out.len() as u32 {
+    if idx < group_out.len() as u32 {
         unsafe {
-            out.write(idx as usize, t.group().x);
+            group_out.write(idx as usize, t.group().x);
         }
     }
 }
@@ -1466,7 +1463,7 @@ fn kernel_ir_attribute_emits_compute_ir_body_for_msl_and_wgsl() {
     assert!(msl_s.contains("kernel void barrier_ir_cs("));
     assert!(msl_s.contains("threadgroup_barrier(mem_flags::mem_threadgroup);"));
     assert!(msl_s.contains("t_local.y"));
-    assert!(msl_s.contains("out[idx] = t_group.x;"));
+    assert!(msl_s.contains("group_out[idx] = t_group.x;"));
 
     let mut wgsl = StackWriter::<4096>::new();
     emit_wgsl(&module, &mut wgsl).expect("WGSL fits");
@@ -1478,6 +1475,7 @@ fn kernel_ir_attribute_emits_compute_ir_body_for_msl_and_wgsl() {
     assert!(wgsl_s.contains("out[idx] = v;"));
     assert!(wgsl_s.contains("@compute @workgroup_size(8, 8, 1)"));
     assert!(wgsl_s.contains("workgroupBarrier();"));
+    assert!(wgsl_s.contains("group_out[idx] = t_group.x;"));
     assert!(!wgsl_s.contains("_gpu_sizes"), "unused _gpu_sizes omitted in WGSL");
 }
 
@@ -2987,4 +2985,102 @@ fn emit_lir_bound_kernel_verified_gpu_air_e2e() {
     };
 
     assert_eq!(cert1, cert2, "AirGpuSafetyCert must be deterministic across runs and backends");
+}
+
+#[test]
+fn wgsl_discovers_resources_after_many_sibling_branches_and_operands() {
+    use crate::emit::{IrEntry, IrExpr, IrStmt, IrTy, ShaderModule, StackWriter, emit_wgsl};
+
+    let mut args = [IrExpr::LitU32(0); 65];
+    args[64] = IrExpr::Index(&IrExpr::Var("_gpu_sizes"), &IrExpr::LitU32(0));
+    let nested = [
+        IrStmt::SharedArray { name: "tile", elem_ty: IrTy::U32, len: 32 },
+        IrStmt::Let {
+            name: "values",
+            ty: None,
+            mutable: false,
+            init: IrExpr::Construct(IrTy::Array(&IrTy::U32, 65), &args),
+        },
+    ];
+    let mut body = [IrStmt::If { cond: IrExpr::LitBool(true), then_body: &[], else_body: &[] }; 17];
+    body[16] = IrStmt::If { cond: IrExpr::LitBool(true), then_body: &nested, else_body: &[] };
+    let entry = IrEntry { desc: &flat_cs::ENTRY, param_types: &[IrTy::Void, IrTy::U32], body: &body };
+    let module = ShaderModule { structs: &[], helpers: &[], entries: &[entry] };
+    let mut out = StackWriter::<4096>::new();
+    emit_wgsl(&module, &mut out).expect("WGSL fits");
+    assert!(out.as_str().contains("@binding(1) var<storage, read> _gpu_sizes: array<u32>;"));
+    assert!(out.as_str().contains("var<workgroup> tile: array<u32, 32>;"));
+}
+
+#[test]
+fn wgsl_rejects_incompatible_declarations_with_the_same_name() {
+    use crate::emit::{IrEntry, IrStmt, IrTy, ShaderModule, StackWriter, emit_wgsl_pipeline};
+
+    let first = IrEntry {
+        desc: &flat_cs::ENTRY,
+        param_types: &[IrTy::Void, IrTy::U32],
+        body: &[IrStmt::SharedArray { name: "tile", elem_ty: IrTy::U32, len: 16 }],
+    };
+    let second = crate::entry::EntryDesc { name: "other", ..flat_cs::ENTRY };
+    for other in [
+        IrEntry { desc: &second, param_types: &[IrTy::Void, IrTy::F32], body: &[] },
+        IrEntry {
+            desc: &second,
+            param_types: first.param_types,
+            body: &[IrStmt::SharedArray { name: "tile", elem_ty: IrTy::U32, len: 32 }],
+        },
+    ] {
+        let module = ShaderModule { structs: &[], helpers: &[], entries: &[first, other] };
+        assert!(emit_wgsl_pipeline(&module, &mut StackWriter::<4096>::new()).is_err());
+    }
+}
+
+#[test]
+fn wgsl_cannot_emit_untracked_workgroup_declarations() {
+    use crate::emit::{IrEntry, IrStmt, IrTy, ShaderModule, StackWriter, emit_wgsl};
+    use core::fmt::Write;
+
+    let names: [_; 65] = core::array::from_fn(|i| {
+        let mut name = StackWriter::<8>::new();
+        write!(name, "tile{i}").expect("name fits");
+        name
+    });
+    let body: [_; 65] = core::array::from_fn(|i| IrStmt::SharedArray {
+        name: names[i].as_str(),
+        elem_ty: IrTy::U32,
+        len: 1,
+    });
+    let entry = IrEntry { desc: &flat_cs::ENTRY, param_types: &[IrTy::Void, IrTy::U32], body: &body };
+    let module = ShaderModule { structs: &[], helpers: &[], entries: &[entry] };
+    let mut out = StackWriter::<8192>::new();
+    assert!(emit_wgsl(&module, &mut out).is_err());
+    assert_eq!(out.as_str().matches("var<workgroup>").count(), 64);
+}
+
+#[crate::helper]
+fn compound_signed_splat(seed: u32) -> IVec3 {
+    let mut x: u32 = seed;
+    x %= 7u32;
+    x <<= 2u32;
+    x >>= 1u32;
+    crate::vec::IVec3::splat(x as i32)
+}
+
+#[test]
+fn compound_operators_and_qualified_signed_splat_reach_both_shaders() {
+    use crate::emit::{ShaderModule, StackWriter, emit_msl, emit_wgsl};
+
+    assert_eq!(compound_signed_splat(12), ivec3(10, 10, 10));
+    let module = ShaderModule { structs: &[], helpers: &[compound_signed_splat::IR], entries: &[] };
+    let mut msl = StackWriter::<1024>::new();
+    let mut wgsl = StackWriter::<1024>::new();
+    emit_msl(&module, &mut msl).expect("MSL fits");
+    emit_wgsl(&module, &mut wgsl).expect("WGSL fits");
+    for src in [msl.as_str(), wgsl.as_str()] {
+        assert!(src.contains("x = (x % 7u);"), "{src}");
+        assert!(src.contains("x = (x << 2u);"), "{src}");
+        assert!(src.contains("x = (x >> 1u);"), "{src}");
+    }
+    assert!(msl.as_str().contains("return int3(int(x), int(x), int(x));"));
+    assert!(wgsl.as_str().contains("return vec3<i32>(i32(x), i32(x), i32(x));"));
 }

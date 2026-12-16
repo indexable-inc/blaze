@@ -164,6 +164,7 @@ const STORAGE_STORAGE_BUFFER: u32 = 12;
 const DEC_BLOCK: u32 = 2;
 const DEC_ARRAY_STRIDE: u32 = 6;
 const DEC_BUILT_IN: u32 = 11;
+const DEC_NON_WRITABLE: u32 = 24;
 const DEC_BINDING: u32 = 33;
 const DEC_DESCRIPTOR_SET: u32 = 34;
 const DEC_OFFSET: u32 = 35;
@@ -178,7 +179,8 @@ const SCOPE_DEVICE: u32 = 1;
 const SCOPE_WORKGROUP: u32 = 2;
 const SCOPE_SUBGROUP: u32 = 3;
 const SEMANTICS_NONE: u32 = 0;
-const SEMANTICS_WORKGROUP_ACQ_REL: u32 = 0x108;
+// AIR threads both storage buffers (UniformMemory) and shared memory through a barrier.
+const SEMANTICS_BARRIER: u32 = 0x8 | 0x40 | 0x100;
 
 fn check_spirv_type(ty: AirGpuTy) -> Result<(), LowerGpuError> {
     let check_scalar = |elem| match elem {
@@ -453,15 +455,6 @@ struct BufInfo {
     wrapped_in_struct: bool,
 }
 
-impl BufInfo {
-    const EMPTY: Self = Self {
-        var_id: 0,
-        elem: ScalarTy::U32,
-        storage: STORAGE_STORAGE_BUFFER,
-        wrapped_in_struct: false,
-    };
-}
-
 const MAX_SWITCH_ARMS: usize = 32;
 
 #[derive(Clone, Copy)]
@@ -536,7 +529,7 @@ struct SpvCtx<'a> {
     type_cache: &'a mut BTreeMap<SpvTyKey, u32>,
     const_cache: &'a mut BTreeMap<SpvConstKey, u32>,
     val_vars: &'a mut [u32],
-    buf_infos: &'a mut [BufInfo],
+    buf_infos: &'a mut [Option<BufInfo>],
     builtin_vars: [u32; 4],
     fuel_var: u32,
 }
@@ -729,7 +722,11 @@ impl<'a> SpvCtx<'a> {
         srcs: &[ValId],
     ) -> Result<(), LowerGpuError> using alloc: Alloc<'_> {
         for (&d, &s) in dsts.iter().zip(srcs.iter()) {
-            if self.module.val_ty(d).and_then(AirGpuTy::scalar).is_some() {
+            if matches!(self.module.val_ty(d), Some(AirGpuTy::Ptr { .. })) {
+                // Region inputs alias their source binding. Dynamic pointer results are
+                // rejected by the capability scan before any code is emitted.
+                self.buf_infos[d.index()] = self.buf_infos[s.index()];
+            } else if self.module.val_ty(d).and_then(AirGpuTy::scalar).is_some() {
                 let val = self.load_val(s)?;
                 self.store_val(d, val);
             }
@@ -763,7 +760,9 @@ impl<'a> SpvCtx<'a> {
         buf: ValId,
         idx_ssa: u32,
     ) -> Result<(u32, u32), LowerGpuError> using alloc: Alloc<'_> {
-        let info = self.buf_infos.get(buf.index()).copied().unwrap_or(BufInfo::EMPTY);
+        let info = self.buf_infos[buf.index()].ok_or(LowerGpuError::UnsupportedOperation {
+            what: "SPIR-V: buffer access has no statically bound pointer",
+        })?;
         let elem_ty = self.ty_scalar(info.elem)?;
         let elem_ptr_ty = self.ty_ptr(info.storage, elem_ty);
         let gep = self.fresh_id();
@@ -823,9 +822,8 @@ impl<'a> SpvCtx<'a> {
                         BarrierScope::Subgroup => SCOPE_SUBGROUP,
                     }),
                 );
-                let mem_scope = self.intern_const(SpvConstKey::U32(SCOPE_WORKGROUP));
-                let sem = self.intern_const(SpvConstKey::U32(SEMANTICS_WORKGROUP_ACQ_REL));
-                emit_inst(self.sec_body, OP_CONTROL_BARRIER, &[exec_scope, mem_scope, sem]);
+                let sem = self.intern_const(SpvConstKey::U32(SEMANTICS_BARRIER));
+                emit_inst(self.sec_body, OP_CONTROL_BARRIER, &[exec_scope, exec_scope, sem]);
             }
             NodeKind::MatMulTile { .. } | NodeKind::AttentionTile { .. } => {
                 return Err(LowerGpuError::UnsupportedOperation {
@@ -1116,6 +1114,19 @@ impl<'a> SpvCtx<'a> {
             (false, false) => {
                 if src_s.byte_width() == dst_s.byte_width() {
                     emit_inst(self.sec_body, OP_BITCAST, &[dst_ty, res, a]);
+                } else if src_s.byte_width() < dst_s.byte_width()
+                    && src_s.is_signed_int() != dst_s.is_signed_int()
+                {
+                    // Extend according to the source before reinterpreting the widened bits.
+                    let (op, wide) = if src_s.is_signed_int() {
+                        (OP_S_CONVERT, ScalarTy::I64)
+                    } else {
+                        (OP_U_CONVERT, ScalarTy::U64)
+                    };
+                    let wide_ty = self.ty_scalar(wide)?;
+                    let tmp = self.fresh_id();
+                    emit_inst(self.sec_body, op, &[wide_ty, tmp, a]);
+                    emit_inst(self.sec_body, OP_BITCAST, &[dst_ty, res, tmp]);
                 } else {
                     let op = if dst_s.is_signed_int() { OP_S_CONVERT } else { OP_U_CONVERT };
                     emit_inst(self.sec_body, op, &[dst_ty, res, a]);
@@ -1140,7 +1151,10 @@ impl<'a> SpvCtx<'a> {
                 BinaryOp::Ne | BinaryOp::Xor => OP_LOGICAL_NOT_EQUAL,
                 BinaryOp::Or => OP_LOGICAL_OR,
                 BinaryOp::And => OP_LOGICAL_AND,
-                _ => {
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
+                | BinaryOp::Rem | BinaryOp::Min | BinaryOp::Max | BinaryOp::Pow
+                | BinaryOp::Atan2 | BinaryOp::Shl | BinaryOp::Shr | BinaryOp::Lt
+                | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
                     return Err(LowerGpuError::UnsupportedOperation {
                         what: "SPIR-V: invalid boolean binary operation",
                     });
@@ -1509,6 +1523,7 @@ pub fn emit_spirv(
     let mut uses_i64 = false;
     let mut uses_i64_atomics = false;
     let mut uses_f64 = false;
+    let mut locals = LinearGuard::new(CompactVec::<ValId>::new(), |v| v.drop_with(alloc));
     {
         let mut scan_stack =
             LinearGuard::new(CompactVec::<RegionId>::new(), |v| v.drop_with(alloc));
@@ -1520,11 +1535,20 @@ pub fn emit_spirv(
                 }
             }
             for &p in module.region_params(rid) {
+                if rid != root {
+                    locals.push(p);
+                }
                 note_scalar_caps(module.val_ty(p), &mut uses_i64, &mut uses_f64);
             }
             for &nid in module.region_nodes(rid) {
                 for &ov in module.node_outputs(nid) {
+                    locals.push(ov);
                     if let Some(ty) = module.val_ty(ov) {
+                        if matches!(ty, AirGpuTy::Ptr { .. }) {
+                            return Err(LowerGpuError::UnsupportedOperation {
+                                what: "SPIR-V: dynamically selected pointer results are unsupported",
+                            });
+                        }
                         check_spirv_type(ty)?;
                     }
                     note_scalar_caps(module.val_ty(ov), &mut uses_i64, &mut uses_f64);
@@ -1623,16 +1647,9 @@ pub fn emit_spirv(
         LinearGuard::new(BTreeMap::<SpvConstKey, u32>::new(), |v| v.drop_with(alloc));
     let mut val_vars = LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(alloc));
     val_vars.resize(module.val_count(), 0);
-    let mut buf_infos = LinearGuard::new(CompactVec::<BufInfo>::new(), |v| v.drop_with(alloc));
-    buf_infos.resize(
-        module.val_count(),
-        BufInfo {
-            var_id: 0,
-            elem: ScalarTy::F32,
-            storage: STORAGE_STORAGE_BUFFER,
-            wrapped_in_struct: true,
-        },
-    );
+    let mut buf_infos =
+        LinearGuard::new(CompactVec::<Option<BufInfo>>::new(), |v| v.drop_with(alloc));
+    buf_infos.resize(module.val_count(), None);
     let mut iface_vars = LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(alloc));
 
     emit_inst(&mut sec_caps, OP_CAPABILITY, &[CAP_SHADER]);
@@ -1669,11 +1686,24 @@ pub fn emit_spirv(
     let mut binding = 0u32;
     for &p in module.region_params(root) {
         match module.val_ty(p) {
+            Some(AirGpuTy::Scalar(ScalarTy::Bool))
+            | Some(AirGpuTy::Ptr { elem: ScalarTy::Bool, space: AddrSpace::Global | AddrSpace::Constant }) => {
+                return Err(LowerGpuError::UnsupportedOperation {
+                    what: "SPIR-V: externally visible booleans require a physical integer layout",
+                });
+            }
+            Some(AirGpuTy::Ptr { space: AddrSpace::Uniform, .. }) => {
+                return Err(LowerGpuError::UnsupportedOperation {
+                    what: "SPIR-V: uniform blocks require a statically sized array",
+                });
+            }
             Some(AirGpuTy::Ptr { elem, space }) => {
                 let elem_ty = ctx.ty_scalar(elem)?;
                 let (storage, wrapped, var_id) = if space == AddrSpace::Shared {
-                    let len =
-                        module.shared_tile(p).map_or(256, |t| t.shared_bytes / elem.byte_width());
+                    let tile = module.shared_tile(p).ok_or(LowerGpuError::UnsupportedOperation {
+                        what: "SPIR-V: shared pointer requires a tile storage annotation",
+                    })?;
+                    let len = tile.shared_bytes / elem.byte_width();
                     let len_const = ctx.intern_const(SpvConstKey::U32(len));
                     let arr_ty =
                         ctx.intern_type(SpvTyKey::Array { elem: elem_ty, len_const });
@@ -1682,11 +1712,7 @@ pub fn emit_spirv(
                     emit_inst(ctx.sec_types, OP_VARIABLE, &[ptr_ty, vid, STORAGE_WORKGROUP]);
                     (STORAGE_WORKGROUP, false, vid)
                 } else {
-                    let sc = if matches!(space, AddrSpace::Uniform | AddrSpace::Constant) {
-                        STORAGE_UNIFORM
-                    } else {
-                        STORAGE_STORAGE_BUFFER
-                    };
+                    let sc = STORAGE_STORAGE_BUFFER;
                     let rarr_ty = ctx.intern_type(
                         SpvTyKey::RuntimeArray { elem: elem_ty, stride: elem.byte_width() },
                     );
@@ -1694,15 +1720,18 @@ pub fn emit_spirv(
                     let ptr_ty = ctx.ty_ptr(sc, st_ty);
                     let vid = ctx.fresh_id();
                     emit_inst(ctx.sec_types, OP_VARIABLE, &[ptr_ty, vid, sc]);
+                    if space == AddrSpace::Constant {
+                        emit_inst(ctx.sec_decor, OP_DECORATE, &[vid, DEC_NON_WRITABLE]);
+                    }
                     emit_inst(ctx.sec_decor, OP_DECORATE, &[vid, DEC_DESCRIPTOR_SET, 0]);
                     emit_inst(ctx.sec_decor, OP_DECORATE, &[vid, DEC_BINDING, binding]);
                     binding += 1;
                     (sc, true, vid)
                 };
                 iface_vars.push(var_id);
-                if let Some(slot) = ctx.buf_infos.get_mut(p.index()) {
-                    *slot = BufInfo { var_id, elem, storage, wrapped_in_struct: wrapped };
-                }
+                ctx.buf_infos[p.index()] = Some(BufInfo {
+                    var_id, elem, storage, wrapped_in_struct: wrapped,
+                });
             }
             Some(AirGpuTy::Scalar(s)) => {
                 // Wrap scalar uniform in a Block struct at DescriptorSet 0, Binding `binding`,
@@ -1766,12 +1795,13 @@ pub fn emit_spirv(
         }
     }
 
-    // 3. Allocate `Function`-storage variables for all non-root scalar values in the module.
-    for v_idx in 0..module.val_count() {
+    // 3. Only declare locals covered by this entry point's capability scan.
+    for &value in locals.as_slice() {
+        let v_idx = value.index();
         if ctx.val_vars.get(v_idx).copied().unwrap_or(0) != 0 {
             continue;
         }
-        if let Some(AirGpuTy::Scalar(s)) = module.val_ty(ValId(usize_to_u32_sat(v_idx))) {
+        if let Some(AirGpuTy::Scalar(s)) = module.val_ty(value) {
             let s_ty = ctx.ty_scalar(s)?;
             let fv = ctx.alloc_fn_var(s_ty);
             if let Some(slot) = ctx.val_vars.get_mut(v_idx) {
@@ -1867,19 +1897,11 @@ pub fn emit_spirv(
                     if arm_slice.len() > MAX_SWITCH_ARMS {
                         return Err(LowerGpuError::NestingTooDeep { limit: MAX_SWITCH_ARMS });
                     }
-                    let sc_raw = ctx.load_val(scrutinee)?;
+                    let sc_ssa = ctx.load_val(scrutinee)?;
                     let sc_ty = module
                         .val_ty(scrutinee)
                         .and_then(AirGpuTy::scalar)
                         .unwrap_or(ScalarTy::U32);
-                    let sc_ssa = if sc_ty.byte_width() > 4 {
-                        let u32_ty = ctx.ty_u32();
-                        let conv = ctx.fresh_id();
-                        emit_inst(ctx.sec_body, OP_U_CONVERT, &[u32_ty, conv, sc_raw]);
-                        conv
-                    } else {
-                        sc_raw
-                    };
 
                     let mut arm_lbls = [0u32; MAX_SWITCH_ARMS];
                     for slot in arm_lbls.iter_mut().take(arm_slice.len()) {
@@ -1894,6 +1916,9 @@ pub fn emit_spirv(
                     sw_ops.push(default_lbl);
                     for (arm, &lbl) in arm_slice.iter().zip(arm_lbls.iter()) {
                         sw_ops.push(u64_low_u32(arm.value));
+                        if sc_ty.byte_width() == 8 {
+                            sw_ops.push(u64_high_u32(arm.value));
+                        }
                         sw_ops.push(lbl);
                     }
                     emit_inst(ctx.sec_body, OP_SELECTION_MERGE, &[merge_lbl, 0]);
@@ -2527,11 +2552,14 @@ pub fn validate_spirv(
     def_order.resize(bound_len, 0);
     let mut label_to_block = LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(alloc));
     label_to_block.resize(bound_len, DEF_NONE);
+    // OpSwitch case literals have the selector's width. Propagate it from type to value IDs.
+    let mut wide_int = LinearGuard::new(CompactVec::<bool>::new(), |v| v.drop_with(alloc));
+    wide_int.resize(bound_len, false);
 
     // Branch operands arrive in block order. Record each block's start so the CFG
     // builder can visit its successors directly on each pass, including empty rows.
     let mut edge_offsets = LinearGuard::new(CompactVec::<usize>::new(), |v| v.drop_with(alloc));
-    let mut fn_edges = LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(alloc));
+    let mut fn_edges = LinearGuard::new(CompactVec::<(usize, u32)>::new(), |v| v.drop_with(alloc));
     let mut fn_merges = LinearGuard::new(CompactVec::<(usize, u32)>::new(), |v| v.drop_with(alloc));
     let mut fn_uses = LinearGuard::new(
         CompactVec::<(usize, u16, u32, u32, u32)>::new(),
@@ -2547,6 +2575,7 @@ pub fn validate_spirv(
     let mut seen_non_var_in_entry = false;
 
     let mut inst_ord = 0u32;
+    let mut function_start = 0u32;
     let mut function_count = 0usize;
     let mut total_blocks = 0usize;
     let mut selection_merges = 0usize;
@@ -2634,6 +2663,12 @@ pub fn validate_spirv(
                     });
                 }
             }
+            if opcode == OP_TYPE_INT {
+                wide_int.as_mut_slice()[rid_idx] = inst.get(2) == Some(&64);
+            } else if slot == 2 {
+                let wide = wide_int.as_slice()[u32_to_usize(inst[1])];
+                wide_int.as_mut_slice()[rid_idx] = wide;
+            }
             if opcode == OP_LABEL {
                 if !in_function {
                     return Err(SpirvValidationError::UnexpectedOpOutsideFunction {
@@ -2652,6 +2687,7 @@ pub fn validate_spirv(
                 if let Some(s) = label_to_block.as_mut_slice().get_mut(rid_idx) {
                     *s = cur_block;
                 }
+                def_order.as_mut_slice()[rid_idx] = inst_ord;
                 if let Some(s) = def_block.as_mut_slice().get_mut(rid_idx) {
                     *s = DEF_GLOBAL;
                 }
@@ -2701,6 +2737,7 @@ pub fn validate_spirv(
                     return Err(SpirvValidationError::UnclosedFunction);
                 }
                 in_function = true;
+                function_start = inst_ord;
                 in_block = false;
                 edge_offsets.clear();
                 seen_non_var_in_entry = false;
@@ -2723,6 +2760,7 @@ pub fn validate_spirv(
                 for &(off, tid) in fn_merges.as_slice() {
                     if tid == 0
                         || tid >= bound
+                        || def_order.as_slice()[u32_to_usize(tid)] < function_start
                         || label_to_block
                             .as_slice()
                             .get(u32_to_usize(tid))
@@ -2742,17 +2780,26 @@ pub fn validate_spirv(
                     let offsets = edge_offsets.as_slice();
                     let edges = fn_edges.as_slice();
                     let l2b = label_to_block.as_slice();
+                    // Resolve every forward edge before building the CFG. A missing target
+                    // must not silently drop an edge or bind to a previous function's label.
+                    for &(off, target) in edges {
+                        let idx = u32_to_usize(target);
+                        if target >= bound || l2b[idx] == DEF_NONE
+                            || def_order.as_slice()[idx] < function_start
+                        {
+                            return Err(SpirvValidationError::MissingBlockLabel {
+                                word_offset: off,
+                                opcode: u32_low_u16(words[off]),
+                            });
+                        }
+                    }
                     let cfg = blaze_lir::cfg::CfgAnalysis::build_from_edges(
                         block_count,
                         0,
                         |b, emit| {
                             let i = u32_to_usize(b);
-                            for &dst_lbl in &edges[offsets[i]..offsets[i + 1]] {
-                                if let Some(&dst) = l2b.get(u32_to_usize(dst_lbl))
-                                    && dst != DEF_NONE
-                                {
-                                    emit(dst);
-                                }
+                            for &(_, dst_lbl) in &edges[offsets[i]..offsets[i + 1]] {
+                                emit(l2b[u32_to_usize(dst_lbl)]);
                             }
                         },
                         alloc,
@@ -2828,7 +2875,7 @@ pub fn validate_spirv(
                         word_count: wc_u32,
                     });
                 }
-                fn_edges.push(inst[1]);
+                fn_edges.push((at, inst[1]));
                 in_block = false;
                 pending_merge = PendingMerge::None;
             }
@@ -2846,8 +2893,8 @@ pub fn validate_spirv(
                     });
                 }
                 fn_uses.push((at, opcode, inst[1], cur_block, inst_ord));
-                fn_edges.push(inst[2]);
-                fn_edges.push(inst[3]);
+                fn_edges.push((at, inst[2]));
+                fn_edges.push((at, inst[3]));
                 in_block = false;
                 pending_merge = PendingMerge::None;
             }
@@ -2865,9 +2912,17 @@ pub fn validate_spirv(
                     });
                 }
                 fn_uses.push((at, opcode, inst[1], cur_block, inst_ord));
-                fn_edges.push(inst[2]);
-                for pair in inst.get(3..).unwrap_or(&[]).chunks_exact(2) {
-                    fn_edges.push(pair[1]);
+                fn_edges.push((at, inst[2]));
+                let wide = wide_int.as_slice().get(u32_to_usize(inst[1])) == Some(&true);
+                let case_words = if wide { 3 } else { 2 };
+                if (wc - 3) % case_words != 0 {
+                    return Err(SpirvValidationError::TruncatedInstruction {
+                        word_offset: at,
+                        word_count: wc_u32,
+                    });
+                }
+                for case in inst[3..].chunks_exact(case_words) {
+                    fn_edges.push((at, case[case_words - 1]));
                 }
                 in_block = false;
                 pending_merge = PendingMerge::None;
@@ -3010,4 +3065,178 @@ pub fn validate_spirv(
         selection_merges,
         loop_merges,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::{EffectMask, NumericPolicy, RegionKind, SwitchArm, Uniformity};
+    use crate::verify_module;
+    use blaze_own::{Erased, testing::{Counting, TestHeap}};
+
+    #[test]
+    fn wide_switch_preserves_selector_and_case_bits() {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            for (src, dst, extension) in [
+                (AirGpuTy::I32, ScalarTy::U64, OP_S_CONVERT),
+                (AirGpuTy::U32, ScalarTy::I64, OP_U_CONVERT),
+            ] {
+                let mut m = AirGpuModule::new();
+                let uniform = Uniformity::Uniform;
+                let pure = EffectMask::PURE;
+                let ptr = AirGpuTy::Ptr { space: AddrSpace::Constant, elem: ScalarTy::U32 };
+                let ports = [(ptr, uniform, pure), (AirGpuTy::State, uniform, pure)];
+                let root = m.create_region(
+                    RegionKind::FuncRoot, &[(src, uniform, pure), ports[0], ports[1]],
+                );
+                let arg = m.region_params(root)[0];
+                let cast = m.push_node(
+                    NodeKind::Unary { op: UnaryOp::Cast(dst), arg },
+                    pure, uniform, NumericPolicy::STRICT,
+                    &[(AirGpuTy::Scalar(dst), uniform, pure)],
+                );
+                let scrutinee = m.node_outputs(cast)[0];
+                let region = m.create_region(RegionKind::SwitchArm, &ports);
+                let default_region = m.create_region(RegionKind::SwitchArm, &ports);
+                let buf = m.region_params(region)[0];
+                let state = m.region_params(region)[1];
+                let read = EffectMask::READ_MEM;
+                let load = m.push_node(
+                    NodeKind::Load { buf, idx: arg, state },
+                    read, uniform, NumericPolicy::STRICT,
+                    &[(AirGpuTy::U32, uniform, pure), (AirGpuTy::State, uniform, read)],
+                );
+                m.seal_region(region, &[load], &[m.node_outputs(load)[1]]);
+                m.seal_region(default_region, &[], &[m.region_params(default_region)[1]]);
+                let arms = m.push_switch_arms(&[SwitchArm { value: 0xffff_ffff_8000_0001, region }]);
+                let inputs = m.push_val_list(&[m.region_params(root)[1], m.region_params(root)[2]]);
+                let switch = m.push_node(
+                    NodeKind::Switch { scrutinee, inputs, arms, default_region },
+                    read, uniform, NumericPolicy::STRICT, &[(AirGpuTy::State, uniform, read)],
+                );
+                m.seal_region(root, &[cast, switch], &[m.node_outputs(switch)[0]]);
+                m.push_func("wide", root, true, [1, 1, 1]);
+                let verified = verify_module(&m).unwrap_or_else(|e| panic!("{}", e.describe()));
+                let mut spv = emit_spirv(&m, &verified, 0, GpuEmitOpts::new())
+                    .unwrap_or_else(|e| panic!("{}", e.describe()));
+                let words = spv.as_words();
+                validate_spirv(words).unwrap_or_else(|e| panic!("{}", e.describe()));
+                let mut at = 5;
+                let mut extended = 0;
+                let mut saw_bitcast = false;
+                let mut switch_at = None;
+                let mut read_only = 0;
+                let mut saw_access = false;
+                while at < words.len() {
+                    let len = u32_to_usize(words[at] >> 16);
+                    let inst = &words[at..at + len];
+                    match u32_low_u16(inst[0]) {
+                        OP_DECORATE if inst[2] == 24 => read_only = inst[1],
+                        OP_ACCESS_CHAIN if switch_at.is_some() => {
+                            assert!(read_only != 0);
+                            assert_eq!(inst[3], read_only);
+                            saw_access = true;
+                        }
+                        OP_S_CONVERT | OP_U_CONVERT => {
+                            assert_eq!(u32_low_u16(inst[0]), extension);
+                            extended = inst[2];
+                        }
+                        OP_BITCAST => {
+                            assert_ne!(extended, 0);
+                            assert_eq!(inst[3], extended);
+                            saw_bitcast = true;
+                        }
+                        OP_SWITCH => {
+                            assert_eq!(len, 6);
+                            assert_eq!(&inst[3..5], &[0x8000_0001, u32::MAX]);
+                            switch_at = Some(at);
+                        }
+                        _ => {}
+                    }
+                    at += len;
+                }
+                assert!(saw_bitcast && saw_access);
+                let switch = switch_at.expect("missing OpSwitch");
+                spv.words.as_mut_slice()[switch + 5] = 0;
+                assert!(matches!(
+                    validate_spirv(spv.as_words()),
+                    Err(SpirvValidationError::MissingBlockLabel { word_offset, opcode: OP_SWITCH })
+                        if word_offset == switch
+                ));
+                spv.free();
+                m.free();
+            }
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn barrier_fences_both_memory_classes_and_ignores_unrelated_interfaces() {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            let mut m = AirGpuModule::new();
+            let uniform = Uniformity::Uniform;
+            let root = m.create_region(
+                RegionKind::FuncRoot, &[(AirGpuTy::State, uniform, EffectMask::PURE)],
+            );
+            let state = m.region_params(root)[0];
+            let barrier = m.push_node(
+                NodeKind::Barrier { state, scope: BarrierScope::Subgroup },
+                EffectMask::BARRIER, uniform, NumericPolicy::STRICT,
+                &[(AirGpuTy::State, uniform, EffectMask::BARRIER)],
+            );
+            m.seal_region(root, &[barrier], &[m.node_outputs(barrier)[0]]);
+            m.push_func("sync", root, true, [32, 1, 1]);
+            for ty in [
+                AirGpuTy::Scalar(ScalarTy::F64),
+                AirGpuTy::BOOL,
+                AirGpuTy::Ptr { space: AddrSpace::Uniform, elem: ScalarTy::U32 },
+                AirGpuTy::Ptr { space: AddrSpace::Shared, elem: ScalarTy::U32 },
+            ] {
+                let other = m.create_region(RegionKind::FuncRoot, &[(ty, uniform, EffectMask::PURE)]);
+                m.seal_region(other, &[], &[]);
+                m.push_func("other", other, true, [1, 1, 1]);
+            }
+            let verified = verify_module(&m).unwrap_or_else(|e| panic!("{}", e.describe()));
+            let spv = emit_spirv(&m, &verified, 0, GpuEmitOpts::new())
+                .unwrap_or_else(|e| panic!("{}", e.describe()));
+            let words = spv.as_words();
+            let mut at = 5;
+            let mut semantics = 0;
+            let mut subgroup = 0;
+            let mut saw_barrier = false;
+            while at < words.len() {
+                let len = u32_to_usize(words[at] >> 16);
+                let inst = &words[at..at + len];
+                match u32_low_u16(inst[0]) {
+                    OP_TYPE_FLOAT => panic!("unrelated float type leaked into entry point"),
+                    OP_CONSTANT if inst[3] == 0x148 => semantics = inst[2],
+                    OP_CONSTANT if inst[3] == 3 => subgroup = inst[2],
+                    OP_CONTROL_BARRIER => {
+                        assert!(subgroup != 0 && semantics != 0);
+                        assert_eq!(&inst[1..], &[subgroup, subgroup, semantics]);
+                        saw_barrier = true;
+                    }
+                    _ => {}
+                }
+                at += len;
+            }
+            assert!(saw_barrier);
+            spv.free();
+            for index in [2, 3, 4] {
+                match emit_spirv(&m, &verified, index, GpuEmitOpts::new()) {
+                    Err(e) => assert!(matches!(e, LowerGpuError::UnsupportedOperation { .. })),
+                    Ok(unexpected) => {
+                        unexpected.free();
+                        panic!("accepted unsupported interface");
+                    }
+                }
+            }
+            m.free();
+        }
+        counting.assert_empty();
+    }
 }

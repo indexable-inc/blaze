@@ -328,8 +328,7 @@ const WARPS_PER_WARPGROUP: u32 = 4;
 /// 3. Hardware support for `async_copy` and warp specialization (`producer_warpgroups > 0`).
 /// 4. Non-zero consumer warpgroups, vector width, and warp alignment of tile/thread geometry.
 /// 5. Total thread count `<= target.max_threads_per_group`.
-/// 6. Multi-stage SRAM footprint `(tile_m * tile_k + tile_k * tile_n) * elem_bytes * pipeline_stages
-///    <= target.shared_mem_bytes`.
+/// 6. Both independently padded tile spans across all stages fit in shared memory.
 /// 7. Bank-conflict-free shared-memory access (both row and column) whenever the target has SRAM
 ///    banks and shared memory is used or a swizzle is configured.
 pub const fn verify_schedule(s: Schedule, target: &TargetModel) -> Result<VerifiedSchedule, ScheduleError> {
@@ -371,7 +370,14 @@ pub const fn verify_schedule(s: Schedule, target: &TargetModel) -> Result<Verifi
         return Err(ScheduleError::UnalignedToWarp);
     }
 
-    let stage_elems = mk.saturating_add(kn);
+    let tile_a = CuteLayout::row_major(s.tile_m, s.tile_k).with_swizzle(s.swizzle);
+    let tile_b = CuteLayout::row_major(s.tile_n, s.tile_k).with_swizzle(s.swizzle);
+    // Preserve exact u64 diagnostics for dense tiles larger than the u32 layout domain.
+    let stage_elems = if s.swizzle.is_none() {
+        mk.saturating_add(kn)
+    } else {
+        (tile_a.span_elems() as u64).saturating_add(tile_b.span_elems() as u64)
+    };
     let required = stage_elems
         .saturating_mul(s.elem_bytes as u64)
         .saturating_mul(s.pipeline_stages as u64);
@@ -379,13 +385,11 @@ pub const fn verify_schedule(s: Schedule, target: &TargetModel) -> Result<Verifi
         return Err(ScheduleError::SharedMemExceeded { required, available: target.shared_mem_bytes });
     }
 
-    if target.banks > 0 && (!s.swizzle.is_none() || required > 0) {
+    if target.banks > 0 {
         let bank_cfg = target.bank_config();
-        let tile_a = CuteLayout::row_major(s.tile_m, s.tile_k).with_swizzle(s.swizzle);
         if let Err(conflict) = tile_a.check_bank_conflicts(s.elem_bytes, bank_cfg) {
             return Err(ScheduleError::BankConflict(conflict));
         }
-        let tile_b = CuteLayout::row_major(s.tile_n, s.tile_k).with_swizzle(s.swizzle);
         if let Err(conflict) = tile_b.check_bank_conflicts(s.elem_bytes, bank_cfg) {
             return Err(ScheduleError::BankConflict(conflict));
         }
@@ -397,6 +401,45 @@ pub const fn verify_schedule(s: Schedule, target: &TargetModel) -> Result<Verifi
         shared_bytes_used: required as u32,
         total_threads,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn schedule_reserves_each_swizzled_operand_in_every_stage() {
+    // Two 32-element tiles each occupy a separate 64-element swizzle block.
+    let schedule = Schedule {
+        tile_m: 16,
+        tile_n: 16,
+        tile_k: 2,
+        elem_bytes: 4,
+        pipeline_stages: 2,
+        async_copy: false,
+        producer_warpgroups: 0,
+        consumer_warpgroups: 1,
+        vector_width: 1,
+        swizzle: Swizzle::xor(6, 0, 6),
+        goal: OptGoal::MinLatency,
+    };
+    let mut target = TargetModel::APPLE_M4;
+    target.shared_mem_bytes = 1024;
+    let verified = verify_schedule(schedule, &target).expect("exact fit");
+    assert_eq!(verified.shared_bytes_used(), 1024);
+    target.shared_mem_bytes -= 1;
+    assert_eq!(
+        verify_schedule(schedule, &target),
+        Err(ScheduleError::SharedMemExceeded { required: 1024, available: 1023 })
+    );
+    let huge = Schedule {
+        tile_m: 65536,
+        tile_n: 65536,
+        tile_k: 65536,
+        swizzle: Swizzle::NONE,
+        ..schedule
+    };
+    assert_eq!(
+        verify_schedule(huge, &target),
+        Err(ScheduleError::SharedMemExceeded { required: 1u64 << 36, available: 1023 })
+    );
 }
 
 // ===========================================================================
@@ -574,9 +617,7 @@ impl LoopNest {
     /// Finds the first loop matching `name`.
     pub fn cursor_by_name(&self, name: &str) -> Option<LoopCursor> {
         for i in 0..(self.num_loops as usize) {
-            if let Some(axis) = self.loops[i]
-                && axis.name == name
-            {
+            if self.loops[i].is_some_and(|axis| axis.name == name) {
                 return Some(LoopCursor(i as u8));
             }
         }
@@ -587,9 +628,7 @@ impl LoopNest {
     pub fn total_shared_bytes(&self) -> u64 {
         let mut total = 0u64;
         for i in 0..(self.num_buffers as usize) {
-            if let Some(buf) = self.buffers[i]
-                && buf.space == SpaceKind::Shared
-            {
+            if let Some(buf) = self.buffers[i].filter(|buf| buf.space == SpaceKind::Shared) {
                 total = total.saturating_add(buf.footprint_bytes());
             }
         }
@@ -667,9 +706,7 @@ impl LoopNest {
             return Err(RewriteError::LoopCarriedDependency { outer: lo, inner: hi });
         }
         for i in (lo.0 as usize)..=(hi.0 as usize) {
-            if let Some(mid) = self.loops[i]
-                && mid.carries_dep
-            {
+            if self.loops[i].is_some_and(|mid| mid.carries_dep) {
                 return Err(RewriteError::LoopCarriedDependency { outer: lo, inner: hi });
             }
         }
@@ -803,10 +840,7 @@ impl LoopNest {
                 return Err(RewriteError::LoopCarriedDependency { outer: cursor, inner: cursor });
             }
             for i in 0..(self.num_loops as usize) {
-                if i != cursor.0 as usize
-                    && let Some(other) = self.loops[i]
-                    && other.binding == binding
-                {
+                if i != cursor.0 as usize && self.loops[i].is_some_and(|other| other.binding == binding) {
                     return Err(RewriteError::DuplicateAxisBinding(binding));
                 }
             }
@@ -1186,11 +1220,9 @@ pub fn bind_config(
     if target.banks > 0 {
         let bank_cfg = target.bank_config();
         for i in 0..(nest.num_buffers as usize) {
-            if let Some(buf) = nest.buffers[i]
-                && buf.space == SpaceKind::Shared
-                && let Err(conflict) = buf.layout.check_bank_conflicts(buf.elem_bytes, bank_cfg)
-            {
-                return Err(ScheduleError::BankConflict(conflict));
+            if let Some(buf) = nest.buffers[i].filter(|buf| buf.space == SpaceKind::Shared) {
+                buf.layout.check_bank_conflicts(buf.elem_bytes, bank_cfg)
+                    .map_err(ScheduleError::BankConflict)?;
             }
         }
     }

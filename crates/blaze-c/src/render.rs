@@ -172,15 +172,12 @@ fn ident(out: &mut String, name: &str) -> Result<(), Fail> using alloc: Alloc<'_
     Ok(())
 }
 
-fn round_up(n: u64, align: u64) -> u64 {
-    match align {
-        0 | 1 => n,
-        a => n.div_ceil(a) * a,
-    }
-}
-
 /// The unsigned primitive of a storage unit's size.
-fn unsigned_of(size: u32) -> Option<(&'static str, &'static str, u32)> {
+fn unsigned_of(size: u32, offset: u32, pack: u32) -> Option<(&'static str, &'static str, u32)> {
+    let align = if pack == 0 { size } else { size.min(pack) };
+    if align == 0 || offset % align != 0 {
+        return None;
+    }
     match size {
         1 => Some(("u8", "i8", 8)),
         2 => Some(("u16", "i16", 16)),
@@ -234,8 +231,8 @@ enum Form {
     Bytes,
 }
 
-/// What is known of a type's layout: size and alignment in bytes.
-type Layout = Option<(u64, u64)>;
+/// What is known of a type's layout: size and alignment in bytes, and exactness for calls.
+type Layout = Option<(u64, u64, bool)>;
 
 struct R<'v, 'r> {
     v: DeclsView<'v>,
@@ -244,6 +241,7 @@ struct R<'v, 'r> {
     form: Vec<Form>,
     /// A record's rendered name: its own, the typedef's that names it, else `__anon_N`.
     rec_name: Vec<u32>,
+    first_anon: usize,
     enums: Vec<Status>,
     /// An enum's rendered name (its own or its typedef's); [`NONE`]: rendered as its integer.
     enum_name: Vec<u32>,
@@ -315,18 +313,18 @@ impl<'v, 'r> R<'v, 'r> {
         let row = self.ty(k);
         let abi = self.v.abi;
         match row.kind {
-            tag::BOOL | tag::INT | tag::FLOAT => Some((u64::from(row.a), u64::from(row.b))),
-            tag::POINTER | tag::REFERENCE => Some((u64::from(abi.pointer_size), u64::from(abi.pointer_align))),
+            tag::BOOL | tag::INT | tag::FLOAT => Some((u64::from(row.a), u64::from(row.b), true)),
+            tag::POINTER | tag::REFERENCE => Some((u64::from(abi.pointer_size), u64::from(abi.pointer_align), true)),
             tag::ARRAY => {
-                let (size, align) = self.layout(row.a, depth + 1)?;
+                let (size, align, exact) = self.layout(row.a, depth + 1)?;
                 match row.flags & tag::INCOMPLETE {
-                    0 => Some((size.checked_mul(join(row.b, row.c))?, align)),
-                    _ => Some((0, align)),
+                    0 => Some((size.checked_mul(join(row.b, row.c))?, align, exact)),
+                    _ => Some((0, align, exact)),
                 }
             }
             tag::RECORD => {
                 let r = self.v.records[at(row.a)];
-                (r.complete == 1).then_some((r.size, u64::from(r.align)))
+                (r.complete == 1).then_some((r.size, u64::from(r.align), self.form[at(row.a)] == Form::Fields { exact: true }))
             }
             tag::ENUM => match self.v.enums[at(row.a)].underlying {
                 NONE => None,
@@ -334,7 +332,7 @@ impl<'v, 'r> R<'v, 'r> {
             },
             tag::TYPEDEF => self.layout(self.v.typedefs[at(row.a)].ty, depth + 1),
             tag::VA_LIST => self.layout(row.a, depth + 1),
-            tag::UNEXPRESSIBLE => (row.a > 0 && row.b > 0).then_some((u64::from(row.a), u64::from(row.b))),
+            tag::UNEXPRESSIBLE => (row.a > 0 && row.b > 0).then_some((u64::from(row.a), u64::from(row.b), false)),
             _ => None,
         }
     }
@@ -342,8 +340,7 @@ impl<'v, 'r> R<'v, 'r> {
     fn rec_ident(&self, out: &mut String, k: u32) -> Result<(), Fail> using alloc: Alloc<'_> {
         match self.rec_name[at(k)] {
             NONE => {
-                let first_anon = self.v.records.iter().take_while(|r| r.name != NONE).count();
-                append(out, core::format_args!("__anon_{}", at(k) - first_anon));
+                append(out, core::format_args!("__anon_{}", at(k) - self.first_anon));
                 Ok(())
             }
             name => ident(out, self.v.name(name)),
@@ -359,13 +356,19 @@ impl<'v, 'r> R<'v, 'r> {
                 && self.rec[k] == Status::Keep
                 && (!by_value || self.form[k] == Form::Fields { exact: true })
         });
-        let enumeration = (0..self.v.enums.len()).any(|k| named(self.enum_name[k]) && self.enums[k] == Status::Keep);
+        let enumeration = (0..self.v.enums.len()).any(|k| {
+            named(self.enum_name[k]) && self.enums[k] == Status::Keep
+                && (!by_value || self.v.enums[k].underlying != NONE)
+        });
         let typedef = self
             .v
             .typedefs
             .iter()
             .enumerate()
-            .any(|(k, t)| named(t.name) && self.typedefs[k] == Status::Keep && !self.alias[k]);
+            .any(|(k, t)| {
+                named(t.name) && self.typedefs[k] == Status::Keep && !self.alias[k]
+                    && (!by_value || self.layout(t.ty, 0).is_some_and(|(_, _, exact)| exact))
+            });
         record || enumeration || typedef
     }
 
@@ -401,7 +404,7 @@ impl<'v, 'r> R<'v, 'r> {
                     (FloatKind::Double | FloatKind::LongDouble, 8) => "::core::primitive::f64",
                     (FloatKind::Float16, _) => return Err(fail(Unexpressed::Float16)),
                     (FloatKind::Float128, _) => return Err(fail(Unexpressed::Float128)),
-                    _ => return Err(fail(Unexpressed::LongDouble)),
+                    (FloatKind::Float | FloatKind::Double | FloatKind::LongDouble, _) => return Err(fail(Unexpressed::LongDouble)),
                 };
                 out.push_str(name);
                 Ok(())
@@ -420,7 +423,7 @@ impl<'v, 'r> R<'v, 'r> {
             tag::REFERENCE => Err(fail(Unexpressed::CppReference)),
             tag::ARRAY => {
                 out.push_str("[");
-                self.type_text(out, row.a, true, false, depth + 1)?;
+                self.type_text(out, row.a, true, call, depth + 1)?;
                 match row.flags & tag::INCOMPLETE {
                     0 => append(out, core::format_args!("; {}]", join(row.b, row.c))),
                     _ => out.push_str("; 0]"),
@@ -437,7 +440,10 @@ impl<'v, 'r> R<'v, 'r> {
                     (Form::Bytes | Form::Fields { exact: false }, true, true) => {
                         return Err(fail(Unexpressed::ByValueNotExact));
                     }
-                    _ => {}
+                    (Form::Opaque, false, _)
+                    | (Form::Fields { exact: true }, _, _)
+                    | (Form::Bytes | Form::Fields { exact: false }, false, _)
+                    | (Form::Bytes | Form::Fields { exact: false }, true, false) => {}
                 }
                 self.rec_ident(out, row.a)
             }
@@ -448,6 +454,7 @@ impl<'v, 'r> R<'v, 'r> {
                 let e = self.v.enums[at(row.a)];
                 match (self.enum_name[at(row.a)], e.underlying) {
                     (NONE, NONE) => Err(fail(Unexpressed::IncompleteByValue)),
+                    (_, NONE) if by_value => Err(fail(Unexpressed::IncompleteByValue)),
                     (NONE, u) => self.type_text(out, u, by_value, call, depth + 1),
                     (name, _) => ident(out, self.v.name(name)),
                 }
@@ -531,6 +538,13 @@ impl<'v, 'r> R<'v, 'r> {
         if r.complete == 0 {
             return Ok(Form::Opaque);
         }
+        let align = u64::from(r.align);
+        // Rust limits both repr(align) and repr(packed) to 2^29.
+        if !align.is_power_of_two() || align > (1 << 29) || r.size % align != 0
+            || (r.pack != 0 && (!r.pack.is_power_of_two() || r.pack > (1 << 29)))
+        {
+            return Err(fail(Unexpressed::LayoutNotReproduced));
+        }
         let union = r.kind == RecordKind::Union.byte();
         let little = self.v.abi.little_endian == 1;
         let pack = u64::from(r.pack);
@@ -549,6 +563,8 @@ impl<'v, 'r> R<'v, 'r> {
         for (j, field) in fields.iter().enumerate() {
             let part = narrow(j).unwrap_or(NONE);
             let (want, size, align, text) = match field.bitfield {
+                // The following field's recorded offset already includes the barrier.
+                1 if field.width == 0 => continue,
                 1 => {
                     let u = at(field.unit - r.units_start);
                     if unit_done[u] {
@@ -557,12 +573,12 @@ impl<'v, 'r> R<'v, 'r> {
                     unit_done[u] = true;
                     let unit = units[u];
                     let mut text = crate::scoped(String::new());
-                    let align = match unsigned_of(unit.size) {
-                        Some((prim, _, _)) if unit.offset % unit.size == 0 => {
+                    let align = match unsigned_of(unit.size, unit.offset, r.pack) {
+                        Some((prim, _, _)) => {
                             append(&mut text, core::format_args!("::core::primitive::{prim}"));
                             u64::from(unit.size)
                         }
-                        _ => {
+                        None => {
                             append(&mut text, core::format_args!("[::core::primitive::u8; {}]", unit.size));
                             exact = false;
                             1
@@ -587,8 +603,11 @@ impl<'v, 'r> R<'v, 'r> {
                     let layout = self.layout(field.ty, 0);
                     let mut text = crate::scoped(String::new());
                     let (size, align) = match (self.type_text(&mut text, field.ty, true, false, 0), layout) {
-                        (Ok(()), Some((size, align))) => (size, align),
-                        (Err(f), Some((size, _))) => {
+                        (Ok(()), Some((size, align, field_exact))) => {
+                            exact &= field_exact;
+                            (size, align)
+                        }
+                        (Err(f), Some((size, _, _))) => {
                             text.clear();
                             append(&mut text, core::format_args!("[::core::primitive::u8; {size}]"));
                             parts.push(Fail { cause: f.cause, part });
@@ -610,6 +629,10 @@ impl<'v, 'r> R<'v, 'r> {
                 }
             };
             let eff = if pack > 0 { align.min(pack) } else { align };
+            if !eff.is_power_of_two() || want > r.size || size > r.size - want {
+                ok = false;
+                break;
+            }
             max_align = max_align.max(eff);
             if union {
                 if want != 0 {
@@ -618,12 +641,13 @@ impl<'v, 'r> R<'v, 'r> {
                 }
                 cur = cur.max(size);
             } else {
-                let natural = round_up(cur, eff);
-                if natural > want || want % eff != 0 {
+                if cur > want || want % eff != 0 {
                     ok = false;
                     break;
                 }
-                if natural < want {
+                // The first aligned offset at or after cur is less than eff
+                // bytes away. Comparing gaps avoids overflowing a round-up.
+                if want - cur >= eff {
                     append(out, core::format_args!("    __pad_{pad}: [::core::primitive::u8; {}],\n", want - cur));
                     pad += 1;
                     exact = false;
@@ -641,26 +665,21 @@ impl<'v, 'r> R<'v, 'r> {
                 ));
             }
         }
-        let align = u64::from(r.align);
         if ok {
             let natural_align = if pack > 0 { max_align.min(pack) } else { max_align };
             // More alignment than the fields give is `align(N)`, which `packed` cannot carry.
             if (align > natural_align && pack > 0) || align < natural_align {
                 ok = false;
             }
-            let natural_size = round_up(cur, align);
-            if ok && natural_size != r.size {
-                if r.size > cur && r.size % align.max(1) == 0 {
-                    // A union's padding is one more member, the whole size.
-                    let len = if union { r.size } else { r.size - cur };
-                    append(out, core::format_args!("    __pad_{pad}: [::core::primitive::u8; {len}],\n"));
-                    exact = false;
-                } else {
-                    ok = false;
-                }
+            if ok && r.size - cur >= align {
+                // A union's padding is one more member, the whole size.
+                let len = if union { r.size } else { r.size - cur };
+                append(out, core::format_args!("    __pad_{pad}: [::core::primitive::u8; {len}],\n"));
+                exact = false;
             }
         }
-        if !ok {
+        // Rust unions need a member, even when C only supplied alignment barriers.
+        if !ok || (union && out.as_str().is_empty()) {
             out.clear();
             asserts.clear();
             accessors.clear();
@@ -674,15 +693,21 @@ impl<'v, 'r> R<'v, 'r> {
                 continue;
             }
             let part = narrow(j).unwrap_or(NONE);
+            // Both the getter and the read-modify-write setter read the storage
+            // unit. Another union member may have left part of it uninitialized.
+            if union {
+                parts.push(Fail { cause: Unexpressed::Bitfield, part });
+                continue;
+            }
             let u = at(field.unit - r.units_start);
             let unit = units[u];
-            let Some((prim, signed_prim, bits)) = unsigned_of(unit.size).filter(|_| unit.offset % unit.size == 0) else {
+            let Some((prim, signed_prim, bits)) = unsigned_of(unit.size, unit.offset, r.pack) else {
                 parts.push(Fail { cause: Unexpressed::BitfieldWindow, part });
                 continue;
             };
             let width = u64::from(field.width);
             let start = u64::from(unit.offset) * 8;
-            let Some(within) = field.offset_bits.checked_sub(start).filter(|w| w + width <= u64::from(bits)) else {
+            let Some(within) = field.offset_bits.checked_sub(start).filter(|w| *w <= u64::from(bits) && width <= u64::from(bits) - *w) else {
                 parts.push(Fail { cause: Unexpressed::BitfieldWindow, part });
                 continue;
             };
@@ -702,8 +727,11 @@ impl<'v, 'r> R<'v, 'r> {
                 tag::ENUM => {
                     let e = self.v.enums[at(target.a)];
                     let under = self.ty(self.resolve(e.underlying));
-                    let named = self.enum_name[at(target.a)] != NONE;
-                    (under.flags & tag::SIGNED != 0, if named { Conv2::Newtype } else { Conv2::Int })
+                    let conv = match self.enum_name[at(target.a)] {
+                        NONE => Conv2::Int,
+                        name => Conv2::Newtype(name),
+                    };
+                    (under.flags & tag::SIGNED != 0, conv)
                 }
                 _ => {
                     parts.push(Fail { cause: Unexpressed::Bitfield, part });
@@ -739,16 +767,18 @@ impl<'v, 'r> R<'v, 'r> {
                     raw(accessors);
                     append(accessors, core::format_args!(" as {}\n", ty.as_str()));
                 }
-                Conv2::Newtype => {
-                    append(accessors, core::format_args!("{}(", ty.as_str()));
+                Conv2::Newtype(name) => {
+                    // A typedef can name the return type but cannot construct it.
+                    ident(accessors, self.v.name(name))?;
+                    accessors.push_str("(");
                     raw(accessors);
                     accessors.push_str(" as _)\n");
                 }
             }
             accessors.push_str("    }\n");
             let input = match conv {
-                Conv2::Newtype => "value.0",
-                _ => "value",
+                Conv2::Newtype(_) => "value.0",
+                Conv2::Bool | Conv2::Int => "value",
             };
             append(accessors, core::format_args!(
                 "    pub fn set_{bare}(&mut self, value: {}) {{\n        let v = ({input} as ::core::primitive::{prim}) & {mask_text:#x};\n        self.__bitfield_{u} = (self.__bitfield_{u} & !({mask_text:#x} << {shift})) | (v << {shift});\n    }}\n",
@@ -763,7 +793,7 @@ impl<'v, 'r> R<'v, 'r> {
         let r = self.v.records[at(k)];
         match form {
             Form::Fields { .. } => (u64::from(r.pack), u64::from(r.align)),
-            _ => (0, u64::from(r.align)),
+            Form::Opaque | Form::Bytes => (0, u64::from(r.align)),
         }
     }
 
@@ -833,11 +863,12 @@ impl<'v, 'r> R<'v, 'r> {
         let mut most = 1u64;
         for field in self.v.fields_of(&r) {
             let align = match field.bitfield {
+                1 if field.width == 0 => continue,
                 1 => {
                     let unit = self.v.units[at(field.unit)];
-                    match unsigned_of(unit.size) {
-                        Some(_) if unit.offset % unit.size == 0 => u64::from(unit.size),
-                        _ => 1,
+                    match unsigned_of(unit.size, unit.offset, r.pack) {
+                        Some(_) => u64::from(unit.size),
+                        None => 1,
                     }
                 }
                 _ => {
@@ -919,6 +950,9 @@ impl<'v, 'r> R<'v, 'r> {
         match self.ty(target).kind {
             tag::FUNCTION => return Err(fail(Unexpressed::FunctionTypedef)),
             tag::VOID => text.push_str("::core::ffi::c_void"),
+            // An alias does not instantiate its target. Pointers to incomplete
+            // tags remain valid, and type_text checks each actual value use.
+            tag::RECORD | tag::ENUM => self.type_text(&mut text, t.ty, false, false, 0)?,
             _ => self.type_text(&mut text, t.ty, true, false, 0)?,
         }
         out.push_str("pub type ");
@@ -1229,7 +1263,7 @@ impl<'v, 'r> R<'v, 'r> {
 enum Conv2 {
     Bool,
     Int,
-    Newtype,
+    Newtype(u32),
 }
 
 /// The integer `bits` of type `ty` as a Rust literal: sign-extended for a signed type, masked
@@ -1326,11 +1360,11 @@ impl<'v> Reach<'v> {
     }
 
     fn record(&mut self, k: u32) using alloc: Alloc<'_> {
-        if let Some(seen) = self.records.get_mut(at(k))
-            && !*seen
-        {
-            *seen = true;
-            self.work.push(k);
+        if let Some(seen) = self.records.get_mut(at(k)) {
+            if !*seen {
+                *seen = true;
+                self.work.push(k);
+            }
         }
     }
 
@@ -1423,6 +1457,7 @@ pub fn render<'a>(
         rec: Vec::new(),
         form: Vec::new(),
         rec_name: Vec::new(),
+        first_anon: v.records.iter().take_while(|row| row.name != NONE).count(),
         enums: Vec::new(),
         enum_name: Vec::new(),
         typedefs: Vec::new(),
@@ -1434,7 +1469,11 @@ pub fn render<'a>(
         unit,
     });
     r.rec.resize(v.records.len(), Status::Keep);
-    r.form.resize(v.records.len(), Form::Opaque);
+    // A forward reference to a complete record must not permanently drop a call
+    // before its fields have been visited. Propagate inexact layouts to a fixed point.
+    for row in v.records.iter() {
+        r.form.push(if row.complete == 0 { Form::Opaque } else { Form::Fields { exact: true } });
+    }
     r.enums.resize(v.enums.len(), Status::Keep);
     r.typedefs.resize(v.typedefs.len(), Status::Keep);
     r.fns.resize(v.fns.len(), Status::Keep);

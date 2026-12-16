@@ -27,9 +27,10 @@ use blaze_ids::ContentId;
 use blaze_own::cap::{CompactString, CompactVec};
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Refused};
 
+use crate::ast::BinaryOp;
 use crate::lex::{
-    Keyword, Lang, Lexer, RawToken, TokenFlags, TokenKind, is_ident_continue, parse_char_literal,
-    parse_int_literal,
+    Keyword, Lang, Lexer, RawToken, TokenFlags, TokenKind, is_ident_continue, parse_int_literal,
+    parse_target_char_literal,
 };
 use crate::source::{SourceError, SourceMap, Span};
 
@@ -286,11 +287,15 @@ impl HideSetPool {
         &mut self,
         id: HideSetId,
         sym: Sym,
-    ) -> Result<HideSetId, AllocFailure> using alloc: Alloc<'_> {
+        span: Span,
+    ) -> Result<HideSetId, PpError> using alloc: Alloc<'_> {
         if self.contains(id, sym) {
             return Ok(id);
         }
         let existing_len = self.slice(id).len();
+        if existing_len >= MAX_EXPANSION_DEPTH {
+            return Err(PpError::ExpansionLimitExceeded { span });
+        }
         let start = self.elems.len() as u32;
         self.elems.try_reserve(existing_len + 1)?;
         // Copy sorted elements, inserting `sym` in order.
@@ -315,7 +320,8 @@ impl HideSetPool {
         &mut self,
         a: HideSetId,
         b: HideSetId,
-    ) -> Result<HideSetId, AllocFailure> using alloc: Alloc<'_> {
+        span: Span,
+    ) -> Result<HideSetId, PpError> using alloc: Alloc<'_> {
         if a.0 == 0 {
             return Ok(b);
         }
@@ -357,6 +363,9 @@ impl HideSetPool {
                 }
                 (false, false) => break,
             };
+            if pushed as usize >= MAX_EXPANSION_DEPTH {
+                return Err(PpError::ExpansionLimitExceeded { span });
+            }
             self.elems.try_push(next).map_err(|r| r.why)?;
             pushed += 1;
         }
@@ -490,7 +499,7 @@ impl MacroTable {
                 let e = s.saturating_add(params_len as usize);
                 self.params.as_slice().get(s..e).unwrap_or(&[])
             }
-            _ => &[],
+            MacroKind::Object | MacroKind::Builtin(_) => &[],
         }
     }
 
@@ -551,9 +560,10 @@ impl MacroTable {
     }
 
     pub fn undef(&mut self, name: Sym) {
-        if !name.is_none()
-            && let Some(slot) = self.by_sym.get_mut(name.0 as usize)
-        {
+        if name.is_none() {
+            return;
+        }
+        if let Some(slot) = self.by_sym.get_mut(name.0 as usize) {
             *slot = NONE;
         }
     }
@@ -852,9 +862,7 @@ impl PendingInclude {
             } else if let Some(prefix) = self.dirs_text.as_str().get(d.start as usize..d.end as usize)
             {
                 let rest = place.path.as_str().strip_prefix(prefix);
-                if let Some(after) = rest
-                    && after.strip_prefix('/') == Some(req_name)
-                {
+                if rest.and_then(|after| after.strip_prefix('/')) == Some(req_name) {
                     return Some(idx);
                 }
             }
@@ -891,9 +899,9 @@ enum GuardDetect {
     /// Before any non-directive token or directive: looking for `#ifndef G` or `#if !defined(G)`.
     Initial,
     /// Saw opening `#ifndef G` at `cond_depth == 0`; expecting `#define G` before other content.
-    SawIfndef { guard: Sym, cond_depth: u32 },
+    SawIfndef { guard: Sym },
     /// Saw `#define G`; valid so far until matching `#endif`.
-    Active { guard: Sym, cond_depth: u32 },
+    Active { guard: Sym },
     /// Matched `#endif`; valid if EOF arrives with no trailing tokens.
     Closed { guard: Sym },
     /// File does not follow the classic include-guard pattern.
@@ -916,6 +924,8 @@ struct IncludeFrame {
     at_line_start: bool,
     /// Line offset from `#line` directives (`effective_line = physical_line + line_delta`).
     line_delta: i32,
+    /// Presumed filename as an already quoted string literal, local to this inclusion.
+    line_file: Option<Sym>,
     /// Conditional stack base index inside `Preprocessor::cond_stack`.
     cond_base: u32,
     /// Classic include-guard detector state.
@@ -1021,6 +1031,8 @@ pub struct Preprocessor {
     state: FrontState,
     dialect: CDialect,
     lang: Lang,
+    pub(crate) char_signed: bool,
+    pub(crate) long_is_64: bool,
     counter: u32,
     next_root_header: u32,
     current_pack: Option<u32>,
@@ -1040,7 +1052,6 @@ pub struct Preprocessor {
     sym_push: Sym,
     sym_pop: Sym,
     sym_true: Sym,
-    sym_false: Sym,
 
     sources: SourceMap,
     interner: Interner,
@@ -1072,6 +1083,8 @@ impl Preprocessor {
             state: FrontState::Begin,
             dialect: CDialect::Gnu11,
             lang: Lang::C,
+            char_signed: true,
+            long_is_64: true,
             counter: 0,
             next_root_header: 0,
             current_pack: None,
@@ -1089,7 +1102,6 @@ impl Preprocessor {
             sym_push: Sym::NONE,
             sym_pop: Sym::NONE,
             sym_true: Sym::NONE,
-            sym_false: Sym::NONE,
             sources: SourceMap::new(),
             interner: Interner::new(),
             macros: MacroTable::new(),
@@ -1191,10 +1203,10 @@ impl Preprocessor {
     ) -> Option<Result<FrontEffect<'a>, PlaceError>> {
         let pending = self.pending_read()?;
         for k in 0..pending.len() {
-            if let Some(dir) = pending.dir(k)
-                && let Err(e) = search_buf.push(dir)
-            {
-                return Some(Err(e));
+            if let Some(dir) = pending.dir(k) {
+                if let Err(e) = search_buf.push(dir) {
+                    return Some(Err(e));
+                }
             }
         }
         Some(Ok(FrontEffect::Read { name: pending.name(), search: search_buf.as_search() }))
@@ -1342,6 +1354,8 @@ impl Preprocessor {
         dialect: CDialect,
         lang: Lang,
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
+        self.char_signed = target.abi.char_signed;
+        self.long_is_64 = target.abi.long.size == 8;
         self.dialect = dialect;
         self.lang = lang;
         self.sym_va_args = self.interner.intern(b"__VA_ARGS__")?;
@@ -1358,7 +1372,6 @@ impl Preprocessor {
         self.sym_push = self.interner.intern(b"push")?;
         self.sym_pop = self.interner.intern(b"pop")?;
         self.sym_true = self.interner.intern(b"true")?;
-        self.sym_false = self.interner.intern(b"false")?;
 
         self.install_predefined_macros(target, dialect, lang)
     }
@@ -1603,6 +1616,7 @@ impl Preprocessor {
             pos: 0,
             at_line_start: true,
             line_delta: 0,
+            line_file: None,
             cond_base,
             guard: GuardDetect::Initial,
         };
@@ -1821,7 +1835,9 @@ impl Preprocessor {
 
         let dir_tok = self.materialize_raw_token(header, dir_rt)?;
         if dir_tok.kind != TokenKind::Ident {
-            // In inactive branches, ignore unknown non-ident directives (e.g. `# 1 "foo.c"` linemarkers).
+            if self.is_active_branch() {
+                return Err(PpError::MalformedDirective { span: dir_tok.span });
+            }
             let mut rest = LinearGuard::new(
                 CompactVec::new(),
                 move |v: CompactVec<PpToken>| v.drop_with(alloc),
@@ -1854,6 +1870,25 @@ impl Preprocessor {
             }
         };
 
+        // A guard must enclose the entire file. Even an inactive trailing #if
+        // can produce tokens on the next inclusion, and pragmas can change ABI.
+        let cond_depth = self.current_file_cond_depth();
+        if let Some(f) = self.current_frame_mut() {
+            let invalid = match f.guard {
+                GuardDetect::Initial => !matches!(dir_kind, DirKind::If | DirKind::Ifndef),
+                GuardDetect::SawIfndef { .. } => dir_kind != DirKind::Define,
+                GuardDetect::Active { .. } => cond_depth == 1 && matches!(
+                    dir_kind,
+                    DirKind::Elif | DirKind::Elifdef | DirKind::Elifndef | DirKind::Else
+                ),
+                GuardDetect::Closed { .. } => true,
+                GuardDetect::Invalid => false,
+            };
+            if invalid {
+                f.guard = GuardDetect::Invalid;
+            }
+        }
+
         // Conditional directives are processed even inside inactive branches.
         match dir_kind {
             DirKind::If | DirKind::Ifdef | DirKind::Ifndef => {
@@ -1863,7 +1898,6 @@ impl Preprocessor {
                 );
                 self.read_directive_line(header, &mut rest)?;
                 let parent_active = self.is_active_branch();
-                let cond_depth = self.current_file_cond_depth();
                 if cond_depth as usize >= MAX_COND_DEPTH {
                     return Err(PpError::CondDepthExceeded { span: hash_span });
                 }
@@ -1873,16 +1907,16 @@ impl Preprocessor {
                     && cond_depth == 0
                     && self.frames.last().is_some_and(|f| matches!(f.guard, GuardDetect::Initial))
                 {
-                    let detected_guard = match dir_kind {
-                        DirKind::Ifndef if rest.len() == 1 && rest[0].kind == TokenKind::Ident => {
-                            Some(rest[0].sym)
-                        }
-                        DirKind::If => self.detect_if_not_defined_guard(rest.as_slice()),
-                        _ => None,
+                    let detected_guard = if dir_kind == DirKind::If {
+                        self.detect_if_not_defined_guard(rest.as_slice())
+                    } else if rest.len() == 1 && rest[0].kind == TokenKind::Ident {
+                        Some(rest[0].sym)
+                    } else {
+                        None
                     };
                     if let Some(f) = self.current_frame_mut() {
                         if let Some(guard) = detected_guard {
-                            f.guard = GuardDetect::SawIfndef { guard, cond_depth: 0 };
+                            f.guard = GuardDetect::SawIfndef { guard };
                         } else {
                             f.guard = GuardDetect::Invalid;
                         }
@@ -1891,36 +1925,20 @@ impl Preprocessor {
 
                 let cond_true = if !parent_active {
                     false
-                } else {
-                    match dir_kind {
-                        DirKind::Ifdef => {
-                            let Some(tok) = rest.first() else {
-                                return Err(PpError::MalformedDirective { span: hash_span });
-                            };
-                            if tok.kind != TokenKind::Ident {
-                                return Err(PpError::MalformedDirective { span: tok.span });
-                            }
-                            self.macros.is_defined(tok.sym)
-                        }
-                        DirKind::Ifndef => {
-                            let Some(tok) = rest.first() else {
-                                return Err(PpError::MalformedDirective { span: hash_span });
-                            };
-                            if tok.kind != TokenKind::Ident {
-                                return Err(PpError::MalformedDirective { span: tok.span });
-                            }
-                            !self.macros.is_defined(tok.sym)
-                        }
-                        DirKind::If => {
-                            match self.eval_if_tokens(header, hash_span, rest.as_slice(), line_start_offset)? {
-                                IfEvalOutcome::Value(v) => v.is_truthy(),
-                                IfEvalOutcome::NeedRead => return Ok(FrameStep::YieldRead),
-                            }
-                        }
-                        _ => unreachable!(),
+                } else if dir_kind == DirKind::If {
+                    match self.eval_if_tokens(header, hash_span, rest.as_slice(), line_start_offset)? {
+                        IfEvalOutcome::Value(v) => v.is_truthy(),
+                        IfEvalOutcome::NeedRead => return Ok(FrameStep::YieldRead),
                     }
+                } else {
+                    let [tok] = rest.as_slice() else {
+                        return Err(PpError::MalformedDirective { span: hash_span });
+                    };
+                    if tok.kind != TokenKind::Ident {
+                        return Err(PpError::MalformedDirective { span: tok.span });
+                    }
+                    self.macros.is_defined(tok.sym) == (dir_kind == DirKind::Ifdef)
                 };
-
                 self.cond_stack.try_push(
                     CondFrame {
                         parent_active,
@@ -1946,46 +1964,22 @@ impl Preprocessor {
                 if top.seen_else {
                     return Err(PpError::UnexpectedDirective { span: hash_span });
                 }
-                // `#elif` at depth 0 invalidates classic single-guard detection.
-                let depth_after_pop = self.current_file_cond_depth().saturating_sub(1);
-                if depth_after_pop == 0
-                    && let Some(f) = self.current_frame_mut()
-                    && !matches!(f.guard, GuardDetect::Invalid)
-                {
-                    f.guard = GuardDetect::Invalid;
-                }
-
                 let should_eval = top.parent_active && !top.any_taken;
                 let cond_true = if !should_eval {
                     false
-                } else {
-                    match dir_kind {
-                        DirKind::Elifdef => {
-                            let Some(tok) = rest.first() else {
-                                return Err(PpError::MalformedDirective { span: hash_span });
-                            };
-                            if tok.kind != TokenKind::Ident {
-                                return Err(PpError::MalformedDirective { span: tok.span });
-                            }
-                            self.macros.is_defined(tok.sym)
-                        }
-                        DirKind::Elifndef => {
-                            let Some(tok) = rest.first() else {
-                                return Err(PpError::MalformedDirective { span: hash_span });
-                            };
-                            if tok.kind != TokenKind::Ident {
-                                return Err(PpError::MalformedDirective { span: tok.span });
-                            }
-                            !self.macros.is_defined(tok.sym)
-                        }
-                        DirKind::Elif => {
-                            match self.eval_if_tokens(header, hash_span, rest.as_slice(), line_start_offset)? {
-                                IfEvalOutcome::Value(v) => v.is_truthy(),
-                                IfEvalOutcome::NeedRead => return Ok(FrameStep::YieldRead),
-                            }
-                        }
-                        _ => unreachable!(),
+                } else if dir_kind == DirKind::Elif {
+                    match self.eval_if_tokens(header, hash_span, rest.as_slice(), line_start_offset)? {
+                        IfEvalOutcome::Value(v) => v.is_truthy(),
+                        IfEvalOutcome::NeedRead => return Ok(FrameStep::YieldRead),
                     }
+                } else {
+                    let [tok] = rest.as_slice() else {
+                        return Err(PpError::MalformedDirective { span: hash_span });
+                    };
+                    if tok.kind != TokenKind::Ident {
+                        return Err(PpError::MalformedDirective { span: tok.span });
+                    }
+                    self.macros.is_defined(tok.sym) == (dir_kind == DirKind::Elifdef)
                 };
                 if let Some(c) = self.cond_stack.last_mut() {
                     c.active = should_eval && cond_true;
@@ -2003,14 +1997,10 @@ impl Preprocessor {
                 if self.cond_stack.len() <= base {
                     return Err(PpError::UnexpectedDirective { span: hash_span });
                 }
-                let depth_after_pop = self.current_file_cond_depth().saturating_sub(1);
-                if depth_after_pop == 0
-                    && let Some(f) = self.current_frame_mut()
-                    && !matches!(f.guard, GuardDetect::Invalid)
-                {
-                    f.guard = GuardDetect::Invalid;
-                }
                 let c = self.cond_stack.last_mut().expect("checked");
+                if c.parent_active && !rest.is_empty() {
+                    return Err(PpError::MalformedDirective { span: rest[0].span });
+                }
                 if c.seen_else {
                     return Err(PpError::UnexpectedDirective { span: hash_span });
                 }
@@ -2029,22 +2019,22 @@ impl Preprocessor {
                 if self.cond_stack.len() <= base {
                     return Err(PpError::UnexpectedDirective { span: hash_span });
                 }
+                if self.cond_stack.last().expect("checked").parent_active && !rest.is_empty() {
+                    return Err(PpError::MalformedDirective { span: rest[0].span });
+                }
                 self.cond_stack.pop();
-                let new_depth = self.current_file_cond_depth();
-                if let Some(f) = self.current_frame_mut() {
-                    match f.guard {
-                        GuardDetect::Active { guard, cond_depth } if new_depth == cond_depth => {
+                if cond_depth == 1 {
+                    if let Some(f) = self.current_frame_mut() {
+                        if let GuardDetect::Active { guard } = f.guard {
                             f.guard = GuardDetect::Closed { guard };
                         }
-                        GuardDetect::SawIfndef { cond_depth, .. } if new_depth == cond_depth => {
-                            f.guard = GuardDetect::Invalid;
-                        }
-                        _ => {}
                     }
                 }
                 return Ok(FrameStep::Continue);
             }
-            _ => {}
+            DirKind::Define | DirKind::Undef | DirKind::Include | DirKind::IncludeNext
+            | DirKind::Pragma | DirKind::Error | DirKind::Warning | DirKind::Line
+            | DirKind::Unknown => {}
         }
 
         // Skip all non-conditional directives inside inactive branches.
@@ -2069,18 +2059,16 @@ impl Preprocessor {
                     move |v: CompactVec<PpToken>| v.drop_with(alloc),
                 );
                 self.read_directive_line(header, &mut rest)?;
-                let Some(name_tok) = rest.first() else {
+                let [name_tok] = rest.as_slice() else {
                     return Err(PpError::MalformedDirective { span: hash_span });
                 };
                 if name_tok.kind != TokenKind::Ident {
                     return Err(PpError::MalformedDirective { span: name_tok.span });
                 }
                 self.macros.undef(name_tok.sym);
-                self.invalidate_pending_guard_before_define();
                 Ok(FrameStep::Continue)
             }
             DirKind::Include | DirKind::IncludeNext => {
-                self.invalidate_pending_guard_before_define();
                 let is_next = matches!(dir_kind, DirKind::IncludeNext);
                 self.handle_include(header, hash_span, is_next)
             }
@@ -2118,26 +2106,43 @@ impl Preprocessor {
                     move |v: CompactVec<PpToken>| v.drop_with(alloc),
                 );
                 self.read_directive_line(header, &mut rest)?;
-                if let Some(first) = rest.first()
-                    && first.kind == TokenKind::Number
-                    && let Some((line_no, _)) = parse_int_literal(self.interner.get_bytes(first.sym))
-                {
-                    let phys = self.sources.line_col(hash_span).0 as i64;
-                    let delta = (line_no as i64) - (phys + 1);
-                    if let Some(f) = self.current_frame_mut() {
-                        f.line_delta = delta.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                let mut expanded = LinearGuard::new(
+                    CompactVec::new(),
+                    move |v: CompactVec<ExpToken>| v.drop_with(alloc),
+                );
+                for &tok in rest.as_slice() {
+                    expanded.try_push(ExpToken { tok, hide: HideSetId::EMPTY })?;
+                }
+                self.expand_token_list(header, &mut expanded)?;
+                let malformed = || PpError::MalformedDirective { span: hash_span };
+                let first = expanded.first().ok_or_else(malformed)?.tok;
+                if expanded.len() > 2 || (expanded.len() == 2 && expanded[1].tok.kind != TokenKind::StrLit) {
+                    return Err(malformed());
+                }
+                // #line takes decimal digits even with a leading zero, and no integer suffix.
+                let bytes = self.interner.get_bytes(first.sym);
+                if first.kind != TokenKind::Number || !bytes.iter().all(u8::is_ascii_digit) {
+                    return Err(malformed());
+                }
+                let line_no = bytes.iter().try_fold(0i32, |n, &d| {
+                    n.checked_mul(10)?.checked_add(i32::from(d - b'0'))
+                }).ok_or_else(malformed)?;
+                if line_no == 0 {
+                    return Err(malformed());
+                }
+                // A spliced directive can end several physical lines after its '#'.
+                let end = self.frames.last().expect("frame exists").pos.saturating_sub(1);
+                let phys = i64::from(self.sources.get(header).expect("header exists").logical_line(end));
+                let delta = i32::try_from(i64::from(line_no) - (phys + 1)).map_err(|_| malformed())?;
+                if let Some(f) = self.current_frame_mut() {
+                    f.line_delta = delta;
+                    if expanded.len() == 2 {
+                        f.line_file = Some(expanded[1].tok.sym);
                     }
                 }
                 Ok(FrameStep::Continue)
             }
-            DirKind::Unknown => {
-                let mut rest = LinearGuard::new(
-                    CompactVec::new(),
-                    move |v: CompactVec<PpToken>| v.drop_with(alloc),
-                );
-                self.read_directive_line(header, &mut rest)?;
-                Ok(FrameStep::Continue)
-            }
+            DirKind::Unknown => Err(PpError::MalformedDirective { span: dir_tok.span }),
             DirKind::If
             | DirKind::Ifdef
             | DirKind::Ifndef
@@ -2146,14 +2151,6 @@ impl Preprocessor {
             | DirKind::Elifndef
             | DirKind::Else
             | DirKind::Endif => unreachable!(),
-        }
-    }
-
-    fn invalidate_pending_guard_before_define(&mut self) {
-        if let Some(f) = self.current_frame_mut()
-            && matches!(f.guard, GuardDetect::Initial | GuardDetect::SawIfndef { .. } | GuardDetect::Closed { .. })
-        {
-            f.guard = GuardDetect::Invalid;
         }
     }
 
@@ -2200,8 +2197,8 @@ impl Preprocessor {
         // Update include-guard detector if this `#define` defines the guard macro.
         if let Some(f) = self.current_frame_mut() {
             match f.guard {
-                GuardDetect::SawIfndef { guard, cond_depth } if guard == name_tok.sym => {
-                    f.guard = GuardDetect::Active { guard, cond_depth };
+                GuardDetect::SawIfndef { guard } if guard == name_tok.sym => {
+                    f.guard = GuardDetect::Active { guard };
                 }
                 GuardDetect::Initial | GuardDetect::SawIfndef { .. } | GuardDetect::Closed { .. } => {
                     f.guard = GuardDetect::Invalid;
@@ -2241,6 +2238,9 @@ impl Preprocessor {
                         }
                         break;
                     } else if t.kind == TokenKind::Ident {
+                        if params.as_slice().contains(&t.sym) {
+                            return Err(PpError::MalformedDirective { span: t.span });
+                        }
                         idx += 1;
                         // GNU named variadic: `args...`
                         if idx < line.len() && line[idx].kind == TokenKind::Ellipsis {
@@ -2278,6 +2278,16 @@ impl Preprocessor {
             move |v: CompactVec<PpToken>| v.drop_with(alloc),
         );
         for (k, &tok) in line.as_slice()[idx..].iter().enumerate() {
+            if tok.kind == TokenKind::HashHash
+                && (k == 0 || idx + k + 1 == line.len() || line[idx + k - 1].kind == TokenKind::HashHash)
+            {
+                return Err(PpError::MalformedDirective { span: tok.span });
+            }
+            if variadic.is_some() && tok.kind == TokenKind::Ident && tok.sym == self.sym_va_opt
+                && line.as_slice().get(idx + k + 1).map(|t| t.kind) != Some(TokenKind::LParen)
+            {
+                return Err(PpError::MalformedDirective { span: tok.span });
+            }
             let mut t = tok;
             t.flags = t.flags.without(TokenFlags::START_OF_LINE);
             if k == 0 {
@@ -2336,6 +2346,9 @@ impl Preprocessor {
         let angled: bool;
         if first_tok.kind == TokenKind::HeaderNameAngle || first_tok.kind == TokenKind::HeaderNameQuote
         {
+            if !rest.is_empty() {
+                return Err(PpError::MalformedDirective { span: rest[0].span });
+            }
             angled = first_tok.kind == TokenKind::HeaderNameAngle;
             let raw = self.interner.get_str(first_tok.sym).unwrap_or("");
             let inner = raw.get(1..raw.len().saturating_sub(1)).unwrap_or("");
@@ -2366,10 +2379,10 @@ impl Preprocessor {
 
         // If we already resolved this exact lookup key and the target is `#pragma once` or its
         // include-guard macro is still defined, skip without re-reading!
-        if let Some(resolved_digest) = self.lookup_resolved_include(lookup_key)
-            && self.is_skipped_by_once_or_guard(resolved_digest)
-        {
-            return Ok(FrameStep::Continue);
+        if let Some(resolved_digest) = self.lookup_resolved_include(lookup_key) {
+            if self.is_skipped_by_once_or_guard(resolved_digest) {
+                return Ok(FrameStep::Continue);
+            }
         }
 
         // Populate pending search request.
@@ -2491,8 +2504,12 @@ impl Preprocessor {
                 h.part(f.dir.as_str().as_bytes());
             }
             if is_next {
-                let slot = f.search_slot.unwrap_or(NONE);
-                h.update(&slot.to_le_bytes());
+                // None starts at the first include directory. Some(u32::MAX)
+                // is already on the shelf, with no directories left to search.
+                h.update(&[u8::from(f.search_slot.is_some())]);
+                if let Some(slot) = f.search_slot {
+                    h.update(&slot.to_le_bytes());
+                }
             }
         }
         h.part(name.as_bytes());
@@ -2733,9 +2750,9 @@ impl Preprocessor {
     fn set_pack(&mut self, pack: Option<u32>) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         self.current_pack = pack;
         let token_index = self.output.len() as u32;
-        if let Some(last) = self.pack_events.last_mut()
-            && last.token_index == token_index
-        {
+        if let Some(last) = self.pack_events.last_mut().filter(|last| {
+            last.token_index == token_index
+        }) {
             last.pack = pack;
             return Ok(());
         }
@@ -2755,7 +2772,8 @@ impl Preprocessor {
         header: HeaderId,
         stream: &mut CompactVec<ExpToken>,
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
-        self.expand_loop(header, stream, true)
+        let mut steps = 0;
+        self.expand_loop(header, stream, true, 0, &mut steps)
     }
 
     /// Expands a self-contained token list (e.g., `#if` expression or computed `#include`).
@@ -2764,7 +2782,8 @@ impl Preprocessor {
         header: HeaderId,
         stream: &mut CompactVec<ExpToken>,
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
-        self.expand_loop(header, stream, false)
+        let mut steps = 0;
+        self.expand_loop(header, stream, false, 0, &mut steps)
     }
 
     fn expand_loop(
@@ -2772,7 +2791,14 @@ impl Preprocessor {
         header: HeaderId,
         stream: &mut CompactVec<ExpToken>,
         can_pull_from_file: bool,
+        depth: usize,
+        steps: &mut usize,
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
+        // Only the tokens of the current rescan and its argument scans carry hide IDs.
+        if depth == 0 {
+            self.hides.elems.clear();
+            self.hides.ranges.clear();
+        }
         let mut out = LinearGuard::new(
             CompactVec::new(),
             move |v: CompactVec<ExpToken>| v.drop_with(alloc),
@@ -2786,10 +2812,9 @@ impl Preprocessor {
             pending.try_push(t)?;
         }
 
-        let mut steps: usize = 0;
         while let Some(mut cur) = pending.pop() {
-            steps += 1;
-            if steps > MAX_EXPANDED_TOKENS {
+            *steps += 1;
+            if *steps > MAX_EXPANDED_TOKENS {
                 return Err(PpError::ExpansionLimitExceeded { span: cur.tok.span });
             }
 
@@ -2816,7 +2841,10 @@ impl Preprocessor {
                     out.try_push(ExpToken { tok: expanded, hide: cur.hide })?;
                 }
                 MacroKind::Object => {
-                    let next_hide = self.hides.insert(cur.hide, def.name)?;
+                    if def.body_len as usize > (MAX_EXPANDED_TOKENS - *steps).saturating_sub(pending.len()) {
+                        return Err(PpError::ExpansionLimitExceeded { span: cur.tok.span });
+                    }
+                    let next_hide = self.hides.insert(cur.hide, def.name, cur.tok.span)?;
                     let mut rep = LinearGuard::new(
                         CompactVec::new(),
                         move |v: CompactVec<ExpToken>| v.drop_with(alloc),
@@ -2833,6 +2861,10 @@ impl Preprocessor {
                     if !has_lparen {
                         out.try_push(cur)?;
                         continue;
+                    }
+                    // Argument prescan recurses. All scans share the original token budget.
+                    if depth >= MAX_EXPANSION_DEPTH {
+                        return Err(PpError::ExpansionLimitExceeded { span: cur.tok.span });
                     }
                     // Consume `(`
                     let _lparen = pending.pop();
@@ -2892,7 +2924,7 @@ impl Preprocessor {
                     // Prosser's hide set for function-like expansion:
                     // `hide = (cur.hide ∩ rparen_hide) ∪ {def.name}`!
                     let inter = self.hides.intersect(cur.hide, rparen_hide)?;
-                    let next_hide = self.hides.insert(inter, def.name)?;
+                    let next_hide = self.hides.insert(inter, def.name, cur.tok.span)?;
 
                     let mut rep = LinearGuard::new(
                         CompactVec::new(),
@@ -2909,6 +2941,9 @@ impl Preprocessor {
                         next_hide,
                         arg_tokens.as_slice(),
                         arg_ranges.as_slice(),
+                        depth + 1,
+                        steps,
+                        pending.len(),
                         &mut rep,
                     )?;
 
@@ -2944,6 +2979,9 @@ impl Preprocessor {
                 Ok(PpToken::new(TokenKind::Number, span, sym, flags))
             }
             BuiltinMacro::File => {
+                if let Some(sym) = self.frames.last().and_then(|f| f.line_file) {
+                    return Ok(PpToken::new(TokenKind::StrLit, span, sym, flags));
+                }
                 let mut quoted = LinearGuard::new(
                     CompactString::new(),
                     move |s: CompactString| s.drop_with(alloc),
@@ -3041,6 +3079,7 @@ impl Preprocessor {
         if !can_pull_from_file {
             return Ok(None);
         }
+        let mut newline = false;
         loop {
             let Some((pos, at_ls)) = self.frames.last().map(|f| (f.pos, f.at_line_start)) else {
                 return Ok(None);
@@ -3059,9 +3098,13 @@ impl Preprocessor {
                 return Ok(None);
             }
             if rt.kind == TokenKind::Newline {
+                newline = true;
                 continue;
             }
-            let tok = self.materialize_raw_token(header, rt)?;
+            let mut tok = self.materialize_raw_token(header, rt)?;
+            if newline {
+                tok.flags = tok.flags.with(TokenFlags::LEADING_SPACE);
+            }
             return Ok(Some(ExpToken { tok, hide: HideSetId::EMPTY }));
         }
     }
@@ -3082,31 +3125,26 @@ impl Preprocessor {
             else {
                 return Err(PpError::UnterminatedMacroInvocation { span: call_span });
             };
-            match et.tok.kind {
-                TokenKind::LParen => {
-                    paren_depth += 1;
-                    et.tok.flags = et.tok.flags.without(TokenFlags::START_OF_LINE);
-                    arg_tokens.try_push(et)?;
+            let separator = et.tok.kind == TokenKind::Comma && paren_depth == 0;
+            if et.tok.kind == TokenKind::LParen {
+                paren_depth += 1;
+            } else if et.tok.kind == TokenKind::RParen {
+                if paren_depth == 0 {
+                    arg_ranges.try_push((cur_start, arg_tokens.len() as u32 - cur_start))?;
+                    return Ok(et.hide);
                 }
-                TokenKind::RParen => {
-                    if paren_depth == 0 {
-                        let cur_len = (arg_tokens.len() as u32) - cur_start;
-                        arg_ranges.try_push((cur_start, cur_len))?;
-                        return Ok(et.hide);
-                    }
-                    paren_depth -= 1;
-                    et.tok.flags = et.tok.flags.without(TokenFlags::START_OF_LINE);
-                    arg_tokens.try_push(et)?;
-                }
-                TokenKind::Comma if paren_depth == 0 => {
-                    let cur_len = (arg_tokens.len() as u32) - cur_start;
-                    arg_ranges.try_push((cur_start, cur_len))?;
-                    cur_start = arg_tokens.len() as u32;
-                }
-                _ => {
-                    et.tok.flags = et.tok.flags.without(TokenFlags::START_OF_LINE);
-                    arg_tokens.try_push(et)?;
-                }
+                paren_depth -= 1;
+            } else if separator {
+                arg_ranges.try_push((cur_start, arg_tokens.len() as u32 - cur_start))?;
+            }
+            // Keep commas for variadic stringification, outside the positional ranges.
+            if arg_tokens.len() >= MAX_EXPANDED_TOKENS {
+                return Err(PpError::ExpansionLimitExceeded { span: call_span });
+            }
+            et.tok.flags = et.tok.flags.without(TokenFlags::START_OF_LINE);
+            arg_tokens.try_push(et)?;
+            if separator {
+                cur_start = arg_tokens.len() as u32;
             }
         }
     }
@@ -3126,30 +3164,30 @@ impl Preprocessor {
             let raw_t = self.macros.body.as_slice()[body_start + i];
             // Check for `##` token pasting in object-like macro body.
             if raw_t.kind == TokenKind::HashHash {
-                if let Some(lhs) = out.pop()
-                    && i + 1 < body_len
-                {
-                    let rhs_raw = self.macros.body.as_slice()[body_start + i + 1];
-                    let rhs = ExpToken {
-                        tok: PpToken::new(
-                            rhs_raw.kind,
-                            call_span,
-                            rhs_raw.sym,
-                            rhs_raw.flags.with(TokenFlags::EXPANDED),
-                        ),
-                        hide,
-                    };
-                    let pasted = self.paste_tokens(lhs, rhs, call_span)?;
-                    out.try_push(pasted)?;
-                    i += 2;
-                    continue;
+                let lhs = out.pop().ok_or(PpError::MalformedDirective { span: call_span })?;
+                if i + 1 >= body_len {
+                    return Err(PpError::MalformedDirective { span: call_span });
                 }
-                i += 1;
+                let rhs_raw = self.macros.body.as_slice()[body_start + i + 1];
+                let rhs = ExpToken {
+                    tok: PpToken::new(
+                        rhs_raw.kind,
+                        call_span,
+                        rhs_raw.sym,
+                        rhs_raw.flags.with(TokenFlags::EXPANDED),
+                    ),
+                    hide,
+                };
+                out.try_push(self.paste_tokens(lhs, rhs, call_span)?)?;
+                i += 2;
                 continue;
             }
             let mut flags = raw_t.flags.with(TokenFlags::EXPANDED);
-            if out.is_empty() && call_flags.contains(TokenFlags::LEADING_SPACE) {
-                flags = flags.with(TokenFlags::LEADING_SPACE);
+            if out.is_empty() {
+                flags = flags.without(TokenFlags::LEADING_SPACE);
+                if call_flags.contains(TokenFlags::LEADING_SPACE) {
+                    flags = flags.with(TokenFlags::LEADING_SPACE);
+                }
             }
             out.try_push(
                 ExpToken { tok: PpToken::new(raw_t.kind, call_span, raw_t.sym, flags), hide },
@@ -3172,39 +3210,44 @@ impl Preprocessor {
         hide: HideSetId,
         arg_tokens: &[ExpToken],
         arg_ranges: &[(u32, u32)],
+        prescan_depth: usize,
+        steps: &mut usize,
+        pending_len: usize,
         out: &mut CompactVec<ExpToken>,
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
-        // Build the combined variadic raw slice (joining trailing arguments with `,`).
-        let mut va_raw = LinearGuard::new(
+        // Bound intermediate storage before copying arguments, not just at rescan.
+        let budget = MAX_EXPANDED_TOKENS.saturating_sub(pending_len);
+        let require_room = |used: usize, count: usize, scanned: usize| {
+            if count > budget.saturating_sub(scanned).saturating_sub(used) {
+                Err(PpError::ExpansionLimitExceeded { span: call_span })
+            } else {
+                Ok(())
+            }
+        };
+        require_room(0, def.body_len as usize, *steps)?;
+        let formal_count = params_len as usize;
+        let va_raw = match arg_ranges.get(formal_count) {
+            Some(&(start, _)) => &arg_tokens[start as usize..],
+            None => &arg_tokens[arg_tokens.len()..],
+        };
+        // Cache each argument's prescan once, including empty expansions. Raw-only
+        // uses (#, ##) and discarded arguments must never advance __COUNTER__.
+        let mut ranges = LinearGuard::new(
+            CompactVec::new(),
+            move |v: CompactVec<Option<(usize, usize)>>| v.drop_with(alloc),
+        );
+        for _ in 0..formal_count {
+            ranges.try_push(None)?;
+        }
+        let mut cache = LinearGuard::new(
             CompactVec::new(),
             move |v: CompactVec<ExpToken>| v.drop_with(alloc),
         );
-        let formal_count = params_len as usize;
-        if variadic.is_some() && arg_ranges.len() > formal_count {
-            for (k, &(s, l)) in arg_ranges[formal_count..].iter().enumerate() {
-                if k > 0 {
-                    va_raw.try_push(
-                        ExpToken {
-                            tok: PpToken::new(TokenKind::Comma, call_span, Sym::NONE, TokenFlags::NONE),
-                            hide: HideSetId::EMPTY,
-                        },
-                    )?;
-                }
-                let slice = &arg_tokens[s as usize..(s + l) as usize];
-                va_raw.try_extend_from_slice(slice)?;
-            }
-        }
-
-        // Pre-check whether expanded variadic arguments are non-empty (for C23 `__VA_OPT__`).
         let mut va_expanded = LinearGuard::new(
             CompactVec::new(),
             move |v: CompactVec<ExpToken>| v.drop_with(alloc),
         );
-        if variadic.is_some() && !va_raw.is_empty() {
-            va_expanded.try_extend_from_slice(va_raw.as_slice())?;
-            self.expand_token_list(header, &mut va_expanded)?;
-        }
-        let va_has_tokens = !va_expanded.is_empty();
+        let mut va_ready = false;
 
         // Flatten body (expanding `__VA_OPT__(...)` before substitution/pasting).
         let mut body_flat = LinearGuard::new(
@@ -3226,17 +3269,27 @@ impl Preprocessor {
                 let content_start = bi + 2;
                 let mut j = content_start;
                 while j < body_len && depth > 0 {
-                    match self.macros.body.as_slice()[body_start + j].kind {
-                        TokenKind::LParen => depth += 1,
-                        TokenKind::RParen => depth -= 1,
-                        _ => {}
+                    let kind = self.macros.body.as_slice()[body_start + j].kind;
+                    if kind == TokenKind::LParen {
+                        depth += 1;
+                    } else if kind == TokenKind::RParen {
+                        depth -= 1;
                     }
                     j += 1;
                 }
                 if depth != 0 {
                     return Err(PpError::MalformedDirective { span: call_span });
                 }
-                if va_has_tokens {
+                if !va_ready {
+                    va_expanded.try_extend_from_slice(va_raw)?;
+                    self.expand_loop(header, &mut va_expanded, false, prescan_depth, steps)?;
+                    va_ready = true;
+                }
+                if va_expanded.is_empty() || content_start == j - 1 {
+                    // Retain an empty operand through the paste pass. Removing it
+                    // here could paste two unrelated neighbors or leave a dangling ##.
+                    body_flat.try_push(bt)?;
+                } else {
                     let content_end = j - 1;
                     for k in content_start..content_end {
                         body_flat.try_push(self.macros.body.as_slice()[body_start + k])?;
@@ -3251,9 +3304,7 @@ impl Preprocessor {
 
         // Helper closure to look up a parameter index by symbol.
         let param_of = |sym: Sym, params_slice: &[Sym]| -> Option<ParamRef> {
-            if let Some(va_sym) = variadic
-                && sym == va_sym
-            {
+            if variadic == Some(sym) {
                 return Some(ParamRef::Variadic);
             }
             for (idx, &p) in params_slice.iter().enumerate() {
@@ -3273,7 +3324,13 @@ impl Preprocessor {
         let flat_len = body_flat.len();
         let mut i = 0usize;
         while i < flat_len {
+            require_room(items.len(), 1, *steps)?;
             let t = body_flat[i];
+            if variadic.is_some() && t.kind == TokenKind::Ident && t.sym == self.sym_va_opt {
+                items.try_push(SubItem::Placemaker)?;
+                i += 1;
+                continue;
+            }
 
             // GNU comma elision: `, ## __VA_ARGS__` (or named variadic) drops the comma when
             // variadic args are empty!
@@ -3284,7 +3341,7 @@ impl Preprocessor {
                 && body_flat[i + 2].kind == TokenKind::Ident
                 && Some(body_flat[i + 2].sym) == variadic
             {
-                if va_raw.is_empty() {
+                if arg_ranges.len() == formal_count || (formal_count == 0 && va_raw.is_empty()) {
                     i += 3;
                     continue;
                 } else {
@@ -3294,9 +3351,15 @@ impl Preprocessor {
                             hide,
                         }),
                     )?;
-                    for &vt in va_raw.as_slice() {
+                    if !va_ready {
+                        va_expanded.try_extend_from_slice(va_raw)?;
+                        self.expand_loop(header, &mut va_expanded, false, prescan_depth, steps)?;
+                        va_ready = true;
+                    }
+                    require_room(items.len(), va_expanded.len(), *steps)?;
+                    for &vt in va_expanded.as_slice() {
                         let mut v = vt;
-                        v.hide = self.hides.union(v.hide, hide)?;
+                        v.hide = self.hides.union(v.hide, hide, call_span)?;
                         items.try_push(SubItem::Tok(v))?;
                     }
                     i += 3;
@@ -3315,7 +3378,7 @@ impl Preprocessor {
                 };
                 if let Some(pref) = pref {
                     let raw_slice: &[ExpToken] = match pref {
-                        ParamRef::Variadic => va_raw.as_slice(),
+                        ParamRef::Variadic => va_raw,
                         ParamRef::Positional(idx) => {
                             let (s, l) = arg_ranges[idx];
                             &arg_tokens[s as usize..(s + l) as usize]
@@ -3357,7 +3420,7 @@ impl Preprocessor {
                 if adj_paste {
                     // Raw (unexpanded) argument substitution when adjacent to `##`!
                     let raw_slice: &[ExpToken] = match pref {
-                        ParamRef::Variadic => va_raw.as_slice(),
+                        ParamRef::Variadic => va_raw,
                         ParamRef::Positional(idx) => {
                             let (s, l) = arg_ranges[idx];
                             &arg_tokens[s as usize..(s + l) as usize]
@@ -3366,6 +3429,7 @@ impl Preprocessor {
                     if raw_slice.is_empty() {
                         items.try_push(SubItem::Placemaker)?;
                     } else {
+                        require_room(items.len(), raw_slice.len(), *steps)?;
                         for (k, &rt) in raw_slice.iter().enumerate() {
                             let mut et = rt;
                             if k == 0 {
@@ -3375,29 +3439,45 @@ impl Preprocessor {
                                     et.tok.flags = et.tok.flags.without(TokenFlags::LEADING_SPACE);
                                 }
                             }
-                            et.hide = self.hides.union(et.hide, hide)?;
+                            et.hide = self.hides.union(et.hide, hide, call_span)?;
                             items.try_push(SubItem::Tok(et))?;
                         }
                     }
                 } else {
-                    // Normal argument substitution: expand argument BEFORE substituting!
-                    let mut expanded_arg = LinearGuard::new(
-                        CompactVec::new(),
-                        move |v: CompactVec<ExpToken>| v.drop_with(alloc),
-                    );
-                    match pref {
+                    let expanded = match pref {
                         ParamRef::Variadic => {
-                            expanded_arg.try_extend_from_slice(va_expanded.as_slice())?;
+                            if !va_ready {
+                                va_expanded.try_extend_from_slice(va_raw)?;
+                                self.expand_loop(header, &mut va_expanded, false, prescan_depth, steps)?;
+                                va_ready = true;
+                            }
+                            va_expanded.as_slice()
                         }
                         ParamRef::Positional(idx) => {
-                            let (s, l) = arg_ranges[idx];
-                            expanded_arg.try_extend_from_slice(
-                                &arg_tokens[s as usize..(s + l) as usize],
-                            )?;
-                            self.expand_token_list(header, &mut expanded_arg)?;
+                            let (start, end) = match ranges[idx] {
+                                Some(range) => range,
+                                None => {
+                                    let mut expanded_arg = LinearGuard::new(
+                                        CompactVec::new(),
+                                        move |v: CompactVec<ExpToken>| v.drop_with(alloc),
+                                    );
+                                    let (s, l) = arg_ranges[idx];
+                                    expanded_arg.try_extend_from_slice(
+                                        &arg_tokens[s as usize..(s + l) as usize],
+                                    )?;
+                                    self.expand_loop(header, &mut expanded_arg, false, prescan_depth, steps)?;
+                                    let start = cache.len();
+                                    cache.try_extend_from_slice(expanded_arg.as_slice())?;
+                                    let range = (start, cache.len());
+                                    ranges.as_mut_slice()[idx] = Some(range);
+                                    range
+                                }
+                            };
+                            &cache.as_slice()[start..end]
                         }
-                    }
-                    for (k, &et_orig) in expanded_arg.as_slice().iter().enumerate() {
+                    };
+                    require_room(items.len(), expanded.len(), *steps)?;
+                    for (k, &et_orig) in expanded.iter().enumerate() {
                         let mut et = et_orig;
                         if k == 0 {
                             if t.flags.contains(TokenFlags::LEADING_SPACE) {
@@ -3406,7 +3486,7 @@ impl Preprocessor {
                                 et.tok.flags = et.tok.flags.without(TokenFlags::LEADING_SPACE);
                             }
                         }
-                        et.hide = self.hides.union(et.hide, hide)?;
+                        et.hide = self.hides.union(et.hide, hide, call_span)?;
                         items.try_push(SubItem::Tok(et))?;
                     }
                 }
@@ -3424,40 +3504,34 @@ impl Preprocessor {
             i += 1;
         }
 
-        // Pass 2: execute all `##` pastes (handling placemakers cleanly).
+        // Reduce each paste chain before emitting it. A placemaker is an empty
+        // operand, never permission to consume the preceding unrelated token.
         let mut p = 0usize;
-        let items_len = items.len();
-        while p < items_len {
-            match items[p] {
-                SubItem::PasteOp => {
-                    if p + 1 < items_len {
-                        let rhs_item = items[p + 1];
-                        match (out.pop(), rhs_item) {
-                            (Some(lhs), SubItem::Tok(rhs)) => {
-                                let pasted = self.paste_tokens(lhs, rhs, call_span)?;
-                                out.try_push(pasted)?;
-                            }
-                            (Some(lhs), SubItem::Placemaker) => {
-                                out.try_push(lhs)?;
-                            }
-                            (None, SubItem::Tok(rhs)) => {
-                                out.try_push(rhs)?;
-                            }
-                            _ => {}
-                        }
-                        p += 2;
-                    } else {
-                        p += 1;
+        while p < items.len() {
+            let mut lhs = match items[p] {
+                SubItem::Tok(et) => Some(et),
+                SubItem::Placemaker => None,
+                SubItem::PasteOp => return Err(PpError::MalformedDirective { span: call_span }),
+            };
+            p += 1;
+            while p < items.len() && items[p] == SubItem::PasteOp {
+                p += 1;
+                match items.as_slice().get(p).copied() {
+                    Some(SubItem::Tok(rhs)) => {
+                        lhs = Some(match lhs {
+                            Some(left) => self.paste_tokens(left, rhs, call_span)?,
+                            None => rhs,
+                        });
+                    }
+                    Some(SubItem::Placemaker) => {}
+                    Some(SubItem::PasteOp) | None => {
+                        return Err(PpError::MalformedDirective { span: call_span });
                     }
                 }
-                SubItem::Placemaker => {
-                    // Only meaningful as operand of `##`; dropped otherwise.
-                    p += 1;
-                }
-                SubItem::Tok(et) => {
-                    out.try_push(et)?;
-                    p += 1;
-                }
+                p += 1;
+            }
+            if let Some(token) = lhs {
+                out.try_push(token)?;
             }
         }
 
@@ -3487,6 +3561,11 @@ impl Preprocessor {
         let bytes = joined.as_str().as_bytes();
         let mut lex = Lexer::new(bytes, self.dialect, self.lang);
         let rt = lex.next_token();
+        if matches!(rt.kind, TokenKind::Invalid | TokenKind::Eof | TokenKind::Newline)
+            || rt.start != 0 || rt.len as usize != bytes.len()
+        {
+            return Err(PpError::MalformedDirective { span });
+        }
         let sym = self.intern_raw_token(bytes, rt)?;
         let hide = self.hides.intersect(lhs.hide, rhs.hide)?;
         let flags = lhs
@@ -3561,6 +3640,9 @@ impl Preprocessor {
             && toks.len() >= 3
         {
             for (k, et) in toks[1..toks.len() - 1].iter().enumerate() {
+                if et.tok.kind == TokenKind::Gt {
+                    return Ok(None);
+                }
                 if k > 0 && et.tok.flags.contains(TokenFlags::LEADING_SPACE) {
                     out.try_push(' ')?;
                 }
@@ -3582,6 +3664,7 @@ impl Preprocessor {
         raw_tokens: &[PpToken],
         line_start_offset: u32,
     ) -> Result<IfEvalOutcome, PpError> using alloc: Alloc<'_> {
+        let counter_before_line = self.counter;
         // Step 1: resolve `defined`, `__has_include`, `__has_include_next`, `__has_builtin`,
         // `__has_attribute`, `__has_feature`, `__has_extension` BEFORE general macro expansion
         // of their operands!
@@ -3632,10 +3715,10 @@ impl Preprocessor {
                 let mut depth = 1u32;
                 let mut j = i + 2;
                 while j < raw_tokens.len() && depth > 0 {
-                    match raw_tokens[j].kind {
-                        TokenKind::LParen => depth += 1,
-                        TokenKind::RParen => depth -= 1,
-                        _ => {}
+                    if raw_tokens[j].kind == TokenKind::LParen {
+                        depth += 1;
+                    } else if raw_tokens[j].kind == TokenKind::RParen {
+                        depth -= 1;
                     }
                     j += 1;
                 }
@@ -3685,6 +3768,8 @@ impl Preprocessor {
                     is_next,
                     PendingKind::HasInclude { key, resume_offset: line_start_offset },
                 )?;
+                // Replaying this directive must expand the same computed header name.
+                self.counter = counter_before_line;
                 return Ok(IfEvalOutcome::NeedRead);
             }
 
@@ -3923,6 +4008,11 @@ impl<'a> ExprEval<'a> {
     fn eval_comma(&mut self, dead: bool) -> Result<PpValue, PpError> {
         let mut val = self.eval_ternary(dead)?;
         while self.peek().map(|t| t.kind) == Some(TokenKind::Comma) {
+            // C permits the comma operator in a constant expression only in
+            // an unevaluated subexpression (C11 6.6p3).
+            if !dead && matches!(self.pp.lang, Lang::C) {
+                return Err(PpError::InvalidExpr { span: self.cur_span() });
+            }
             self.pos += 1;
             val = self.eval_ternary(dead)?;
         }
@@ -3930,7 +4020,7 @@ impl<'a> ExprEval<'a> {
     }
 
     fn eval_ternary(&mut self, dead: bool) -> Result<PpValue, PpError> {
-        let cond = self.eval_binary(0, dead)?;
+        let cond = self.eval_binary(crate::parser::CONDITIONAL, dead)?;
         if self.peek().map(|t| t.kind) == Some(TokenKind::Question) {
             self.pos += 1;
             self.depth += 1;
@@ -3959,7 +4049,7 @@ impl<'a> ExprEval<'a> {
     fn eval_binary(&mut self, min_prec: u8, dead: bool) -> Result<PpValue, PpError> {
         let mut lhs = self.eval_unary(dead)?;
         while let Some(op_tok) = self.peek() {
-            let Some(prec) = binop_prec(op_tok.kind) else {
+            let Some((op, prec)) = crate::parser::infix(op_tok.kind) else {
                 break;
             };
             if prec < min_prec {
@@ -3975,40 +4065,33 @@ impl<'a> ExprEval<'a> {
             }
             let rhs = self.eval_binary(prec + 1, rhs_dead)?;
             self.depth -= 1;
-            lhs = apply_binop(op_tok.kind, op_tok.span, lhs, rhs, dead)?;
+            lhs = apply_binop(op, op_tok.span, lhs, rhs, dead)?;
         }
         Ok(lhs)
     }
 
     fn eval_unary(&mut self, dead: bool) -> Result<PpValue, PpError> {
         // Collect consecutive unary ops iteratively so long chains `!!!!x` never recurse.
-        let mut ops = [TokenKind::Eof; MAX_EXPR_DEPTH];
-        let mut count = 0usize;
+        let start = self.pos;
         while let Some(t) = self.peek() {
-            if matches!(
-                t.kind,
-                TokenKind::Plus | TokenKind::Minus | TokenKind::Tilde | TokenKind::Bang
-            ) {
-                if count >= MAX_EXPR_DEPTH {
-                    return Err(PpError::ExprDepthExceeded { span: t.span });
-                }
-                ops[count] = t.kind;
-                count += 1;
-                self.pos += 1;
-            } else {
+            if !matches!(t.kind, TokenKind::Plus | TokenKind::Minus | TokenKind::Tilde | TokenKind::Bang) {
                 break;
             }
+            if self.pos - start >= MAX_EXPR_DEPTH {
+                return Err(PpError::ExprDepthExceeded { span: t.span });
+            }
+            self.pos += 1;
         }
+        let end = self.pos;
         let mut val = self.eval_primary(dead)?;
-        while count > 0 {
-            count -= 1;
-            val = match ops[count] {
-                TokenKind::Plus => val,
-                TokenKind::Minus => PpValue { bits: 0u64.wrapping_sub(val.bits), unsigned: val.unsigned },
-                TokenKind::Tilde => PpValue { bits: !val.bits, unsigned: val.unsigned },
-                TokenKind::Bang => PpValue::signed(i64::from(val.bits == 0)),
-                _ => unreachable!(),
-            };
+        for t in self.toks[start..end].iter().rev() {
+            if t.kind == TokenKind::Minus {
+                val = apply_binop(BinaryOp::Sub, t.span, PpValue::signed(0), val, dead)?;
+            } else if t.kind == TokenKind::Tilde {
+                val.bits = !val.bits;
+            } else if t.kind == TokenKind::Bang {
+                val = PpValue::signed(i64::from(!val.is_truthy()));
+            }
         }
         Ok(val)
     }
@@ -4038,9 +4121,10 @@ impl<'a> ExprEval<'a> {
                 };
                 Ok(PpValue { bits, unsigned })
             }
-            k if k.is_char_lit() => {
+            TokenKind::CharLit | TokenKind::U8CharLit | TokenKind::U16CharLit
+            | TokenKind::U32CharLit | TokenKind::WideCharLit => {
                 let bytes = self.pp.interner.get_bytes(t.sym);
-                let Some(v) = parse_char_literal(bytes) else {
+                let Some(v) = parse_target_char_literal(bytes, self.pp.char_signed) else {
                     return Err(PpError::InvalidExpr { span: t.span });
                 };
                 Ok(PpValue::signed(v))
@@ -4051,116 +4135,100 @@ impl<'a> ExprEval<'a> {
                     && t.sym == self.pp.sym_true
                 {
                     Ok(PpValue::signed(1))
-                } else if t.sym == self.pp.sym_false {
-                    Ok(PpValue::signed(0))
                 } else {
                     Ok(PpValue::signed(0))
                 }
             }
-            _ => Err(PpError::InvalidExpr { span: t.span }),
+            TokenKind::Eof | TokenKind::Newline | TokenKind::StrLit | TokenKind::U8StrLit
+            | TokenKind::U16StrLit | TokenKind::U32StrLit | TokenKind::WideStrLit
+            | TokenKind::HeaderNameAngle | TokenKind::HeaderNameQuote | TokenKind::RParen
+            | TokenKind::LBracket | TokenKind::RBracket | TokenKind::LBrace | TokenKind::RBrace
+            | TokenKind::Dot | TokenKind::Ellipsis | TokenKind::Arrow | TokenKind::Comma
+            | TokenKind::Semi | TokenKind::Colon | TokenKind::Question | TokenKind::Tilde
+            | TokenKind::Bang | TokenKind::BangEq | TokenKind::Plus | TokenKind::PlusPlus
+            | TokenKind::PlusEq | TokenKind::Minus | TokenKind::MinusMinus | TokenKind::MinusEq
+            | TokenKind::Star | TokenKind::StarEq | TokenKind::Slash | TokenKind::SlashEq
+            | TokenKind::Percent | TokenKind::PercentEq | TokenKind::Amp | TokenKind::AmpAmp
+            | TokenKind::AmpEq | TokenKind::Pipe | TokenKind::PipePipe | TokenKind::PipeEq
+            | TokenKind::Caret | TokenKind::CaretEq | TokenKind::Eq | TokenKind::EqEq
+            | TokenKind::Lt | TokenKind::LtEq | TokenKind::LtLt | TokenKind::LtLtEq
+            | TokenKind::Gt | TokenKind::GtEq | TokenKind::GtGt | TokenKind::GtGtEq
+            | TokenKind::Hash | TokenKind::HashHash | TokenKind::ColonColon | TokenKind::ArrowStar
+            | TokenKind::DotStar | TokenKind::Spaceship | TokenKind::Invalid => {
+                Err(PpError::InvalidExpr { span: t.span })
+            }
         }
     }
 }
 
-fn binop_prec(kind: TokenKind) -> Option<u8> {
-    match kind {
-        TokenKind::PipePipe => Some(1),
-        TokenKind::AmpAmp => Some(2),
-        TokenKind::Pipe => Some(3),
-        TokenKind::Caret => Some(4),
-        TokenKind::Amp => Some(5),
-        TokenKind::EqEq | TokenKind::BangEq => Some(6),
-        TokenKind::Lt | TokenKind::LtEq | TokenKind::Gt | TokenKind::GtEq => Some(7),
-        TokenKind::LtLt | TokenKind::GtGt => Some(8),
-        TokenKind::Plus | TokenKind::Minus => Some(9),
-        TokenKind::Star | TokenKind::Slash | TokenKind::Percent => Some(10),
-        _ => None,
-    }
-}
-
 fn apply_binop(
-    op: TokenKind,
+    op: BinaryOp,
     span: Span,
     a: PpValue,
     b: PpValue,
     dead: bool,
 ) -> Result<PpValue, PpError> {
-    let u = a.unsigned || b.unsigned;
-    match op {
-        TokenKind::PipePipe => Ok(PpValue::signed(i64::from(a.is_truthy() || b.is_truthy()))),
-        TokenKind::AmpAmp => Ok(PpValue::signed(i64::from(a.is_truthy() && b.is_truthy()))),
-        TokenKind::Pipe => Ok(PpValue { bits: a.bits | b.bits, unsigned: u }),
-        TokenKind::Caret => Ok(PpValue { bits: a.bits ^ b.bits, unsigned: u }),
-        TokenKind::Amp => Ok(PpValue { bits: a.bits & b.bits, unsigned: u }),
-        TokenKind::EqEq => Ok(PpValue::signed(i64::from(a.bits == b.bits))),
-        TokenKind::BangEq => Ok(PpValue::signed(i64::from(a.bits != b.bits))),
-        TokenKind::Lt => {
-            let r = if u { a.bits < b.bits } else { (a.bits as i64) < (b.bits as i64) };
-            Ok(PpValue::signed(i64::from(r)))
+    use BinaryOp as B;
+    let unsigned = a.unsigned || b.unsigned;
+    let (x, y) = (a.bits, b.bits);
+    let (sx, sy) = (x as i64, y as i64);
+    let invalid = || PpError::InvalidExpr { span };
+    let boolean = |v: bool| PpValue::signed(i64::from(v));
+    // Unevaluated operands still contribute their type to the conditional operator.
+    let signed = |value: Option<i64>| {
+        if dead {
+            Ok(PpValue::signed(0))
+        } else {
+            value.map(PpValue::signed).ok_or_else(invalid)
         }
-        TokenKind::LtEq => {
-            let r = if u { a.bits <= b.bits } else { (a.bits as i64) <= (b.bits as i64) };
-            Ok(PpValue::signed(i64::from(r)))
-        }
-        TokenKind::Gt => {
-            let r = if u { a.bits > b.bits } else { (a.bits as i64) > (b.bits as i64) };
-            Ok(PpValue::signed(i64::from(r)))
-        }
-        TokenKind::GtEq => {
-            let r = if u { a.bits >= b.bits } else { (a.bits as i64) >= (b.bits as i64) };
-            Ok(PpValue::signed(i64::from(r)))
-        }
-        TokenKind::LtLt => {
-            let bits = if b.bits >= 64 { 0 } else { a.bits.wrapping_shl(b.bits as u32) };
-            Ok(PpValue { bits, unsigned: a.unsigned })
-        }
-        TokenKind::GtGt => {
-            let bits = if a.unsigned {
-                if b.bits >= 64 { 0 } else { a.bits.wrapping_shr(b.bits as u32) }
-            } else {
-                let sa = a.bits as i64;
-                let shifted = if b.bits >= 64 {
-                    if sa < 0 { -1i64 } else { 0i64 }
-                } else {
-                    sa.wrapping_shr(b.bits as u32)
-                };
-                shifted as u64
-            };
-            Ok(PpValue { bits, unsigned: a.unsigned })
-        }
-        TokenKind::Plus => Ok(PpValue { bits: a.bits.wrapping_add(b.bits), unsigned: u }),
-        TokenKind::Minus => Ok(PpValue { bits: a.bits.wrapping_sub(b.bits), unsigned: u }),
-        TokenKind::Star => Ok(PpValue { bits: a.bits.wrapping_mul(b.bits), unsigned: u }),
-        TokenKind::Slash => {
-            if b.bits == 0 {
-                if dead {
-                    return Ok(PpValue { bits: 0, unsigned: u });
-                }
-                return Err(PpError::DivideByZero { span });
+    };
+    let bits = match op {
+        B::LogOr => return Ok(boolean(a.is_truthy() || b.is_truthy())),
+        B::LogAnd => return Ok(boolean(a.is_truthy() && b.is_truthy())),
+        B::BitOr => x | y,
+        B::BitXor => x ^ y,
+        B::BitAnd => x & y,
+        B::Eq => return Ok(boolean(x == y)),
+        B::Ne => return Ok(boolean(x != y)),
+        B::Lt => return Ok(boolean(if unsigned { x < y } else { sx < sy })),
+        B::Le => return Ok(boolean(if unsigned { x <= y } else { sx <= sy })),
+        B::Gt => return Ok(boolean(if unsigned { x > y } else { sx > sy })),
+        B::Ge => return Ok(boolean(if unsigned { x >= y } else { sx >= sy })),
+        B::Shl | B::Shr => {
+            // Shift operands are promoted independently. Negative counts also fail as u64.
+            if dead {
+                return Ok(PpValue { bits: 0, unsigned: a.unsigned });
             }
-            let bits = if u {
-                a.bits / b.bits
-            } else {
-                (a.bits as i64).wrapping_div(b.bits as i64) as u64
-            };
-            Ok(PpValue { bits, unsigned: u })
-        }
-        TokenKind::Percent => {
-            if b.bits == 0 {
-                if dead {
-                    return Ok(PpValue { bits: 0, unsigned: u });
-                }
-                return Err(PpError::DivideByZero { span });
+            if y >= 64 {
+                return Err(invalid());
             }
-            let bits = if u {
-                a.bits % b.bits
+            let bits = if op == B::Shr {
+                if a.unsigned { x >> y } else { (sx >> y) as u64 }
             } else {
-                (a.bits as i64).wrapping_rem(b.bits as i64) as u64
+                if !a.unsigned && x > (i64::MAX as u64 >> y) {
+                    return Err(invalid());
+                }
+                x << y
             };
-            Ok(PpValue { bits, unsigned: u })
+            return Ok(PpValue { bits, unsigned: a.unsigned });
         }
-        _ => Err(PpError::InvalidExpr { span }),
-    }
+        B::Add if unsigned => x.wrapping_add(y),
+        B::Sub if unsigned => x.wrapping_sub(y),
+        B::Mul if unsigned => x.wrapping_mul(y),
+        B::Add => return signed(sx.checked_add(sy)),
+        B::Sub => return signed(sx.checked_sub(sy)),
+        B::Mul => return signed(sx.checked_mul(sy)),
+        B::Div | B::Rem if dead => 0,
+        B::Div | B::Rem if y == 0 => return Err(PpError::DivideByZero { span }),
+        B::Div if unsigned => x / y,
+        B::Rem if unsigned => x % y,
+        B::Div => return signed(sx.checked_div(sy)),
+        B::Rem => return signed(sx.checked_rem(sy)),
+        B::Assign | B::MulAssign | B::DivAssign | B::RemAssign | B::AddAssign
+        | B::SubAssign | B::ShlAssign | B::ShrAssign | B::AndAssign | B::XorAssign
+        | B::OrAssign | B::Comma => return Err(invalid()),
+    };
+    Ok(PpValue { bits, unsigned })
 }
 
 /// Resumes a [`Lexer`] at `pos` inside `src` (zero-copy slice advance).

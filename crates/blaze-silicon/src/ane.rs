@@ -77,6 +77,25 @@ impl PathBuf1024 {
         Self { buf: [0u8; 1024], len: 0 }
     }
 
+    fn staging_dir(tmp: &CStr, hex_id: &str) -> Result<Self, SiliconError> {
+        if !tmp.to_bytes().starts_with(b"/")
+            || matches!(hex_id, "" | "." | "..")
+            || hex_id.contains('/')
+            || hex_id.as_bytes().contains(&0)
+        {
+            return Err(SiliconError::AneIoFailed(ErrorMsg::from_str_trunc(
+                "invalid ANE temporary directory or model identifier",
+            )));
+        }
+        let mut dir = Self::new();
+        dir.push_bytes(tmp.to_bytes())?;
+        if !dir.ends_with_slash() {
+            dir.push_bytes(b"/")?;
+        }
+        dir.push_bytes(hex_id.as_bytes())?;
+        Ok(dir)
+    }
+
     fn push_bytes(&mut self, bytes: &[u8]) -> Result<(), SiliconError> {
         if self.len.saturating_add(bytes.len()) >= self.buf.len() {
             return Err(SiliconError::AneIoFailed(ErrorMsg::from_str_trunc(
@@ -96,6 +115,19 @@ impl PathBuf1024 {
     fn as_c_ptr(&self) -> *const c_char {
         self.buf.as_ptr().cast::<c_char>()
     }
+}
+
+// Foundation collection helpers skip nil. Reject partial requests before insertion.
+#[cfg(target_os = "macos")]
+fn require_objects(
+    objects: &[Id],
+    error: fn(ErrorMsg) -> SiliconError,
+    label: &str,
+) -> Result<(), SiliconError> {
+    if objects.iter().any(|obj| obj.is_null()) {
+        return Err(error(ErrorMsg::from_str_trunc(label)));
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -227,6 +259,11 @@ impl IoSurfaceBuf {
         let v_bytes = ns_number_usize(alloc_bytes);
         let v_one = ns_number_i32(1);
         let v_zero = ns_number_i32(0);
+        require_objects(
+            &[k_width, k_height, k_bpe, k_bpr, k_alloc, k_fmt, v_bytes, v_one, v_zero],
+            SiliconError::IoSurfaceFailed,
+            "failed to allocate IOSurface property keys or values",
+        )?;
 
         // SAFETY: `props` is a valid `NSMutableDictionary` and keys/values are valid Foundation objects.
         unsafe { dict_set_object(props, k_width, v_bytes) };
@@ -497,21 +534,28 @@ fn stage_mil_files(
 ) -> Result<(), SiliconError> {
     // SAFETY: `NSTemporaryDirectory` returns an autoreleased `NSString*` in the active pool.
     let tmp_ns: Id = unsafe { objc::NSTemporaryDirectory() };
-    let mut tmp_dir = ErrorMsg::new();
-    // SAFETY: `tmp_ns` is null or a valid `NSString*`.
-    unsafe { copy_ns_string(tmp_ns, &mut tmp_dir) };
-    if tmp_dir.is_empty() {
+    // Never route a path passed to O_TRUNC through a truncating diagnostic buffer.
+    require_objects(&[tmp_ns], SiliconError::AneIoFailed, "NSTemporaryDirectory returned nil")?;
+    // SAFETY: NSString returns a pool-scoped C string.
+    let tmp: *const c_char = unsafe { msg0(tmp_ns, sel(c"fileSystemRepresentation")) };
+    if tmp.is_null() {
         return Err(SiliconError::AneIoFailed(ErrorMsg::from_str_trunc(
-            "NSTemporaryDirectory returned empty path",
+            "NSTemporaryDirectory has no filesystem representation",
         )));
     }
-
-    let mut base_dir = PathBuf1024::new();
-    base_dir.push_bytes(tmp_dir.as_str().as_bytes())?;
-    if !base_dir.ends_with_slash() {
-        base_dir.push_bytes(b"/")?;
+    // SAFETY: the non-null C string is live through the copy in staging_dir.
+    let base_dir = PathBuf1024::staging_dir(unsafe { CStr::from_ptr(tmp) }, hex_id)?;
+    // Check the longest path before creating directories or truncating model.mil.
+    let suffix_len = if weight_blob.is_some() {
+        b"/weights/weight.bin".len()
+    } else {
+        b"/model.mil".len()
+    };
+    if base_dir.len + suffix_len >= base_dir.buf.len() {
+        return Err(SiliconError::AneIoFailed(ErrorMsg::from_str_trunc(
+            "ANE temporary MIL path exceeds 1023 bytes",
+        )));
     }
-    base_dir.push_bytes(hex_id.as_bytes())?;
 
     // SAFETY: `base_dir.as_c_ptr()` is a valid NUL-terminated directory path.
     let mk_rc = unsafe { objc::mkdir(base_dir.as_c_ptr(), 0o755) };
@@ -565,9 +609,11 @@ impl AneProgram {
         mil_source: &str,
         weight_blob: &[u8],
     ) -> Result<Self, SiliconError> {
-        if weight_blob.len() <= ANE_WEIGHT_BLOB_HEADER_BYTES {
+        let payload = weight_blob.len().saturating_sub(ANE_WEIGHT_BLOB_HEADER_BYTES);
+        let expected = build_fp16_weight_blob_header(payload)?;
+        if !weight_blob.starts_with(&expected) {
             return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
-                "AneProgram::compile_mil_with_weights requires weight_blob larger than 128-byte header",
+                "ANE FP16 weight blob header does not match its payload",
             )));
         }
         Self::compile_mil_inner(mil_source, Some(weight_blob))
@@ -614,6 +660,11 @@ impl AneProgram {
             let k_data = ns_string_from_str("data");
             let k_path = ns_string_from_str("@model_path/weights/weight.bin");
             let v_zero = ns_number_i32(0);
+            require_objects(
+                &[k_offset, k_data, k_path, v_zero],
+                SiliconError::AneCompileFailed,
+                "failed to allocate ANE weight descriptor keys or values",
+            )?;
             // SAFETY: `entry` and `outer` are valid `NSMutableDictionary` objects with Foundation keys/values.
             unsafe { dict_set_object(entry, k_offset, v_zero) };
             // SAFETY: `entry` is a valid `NSMutableDictionary`.
@@ -659,17 +710,21 @@ impl AneProgram {
         let mut hex_id = ErrorMsg::new();
         // SAFETY: `model` responds to `-hexStringIdentifier` returning an `NSString*`.
         let hex_ns: Id = unsafe { msg0(model, sel(c"hexStringIdentifier")) };
+        require_objects(&[hex_ns], SiliconError::AneCompileFailed, "nil ANE model identifier")?;
         // SAFETY: `hex_ns` is null or a valid `NSString*`.
         unsafe { copy_ns_string(hex_ns, &mut hex_id) };
-        if hex_id.is_empty() {
+        // SAFETY: NSString length counts UTF-16 units, one per ASCII hex digit.
+        let hex_len: usize = unsafe { msg0(hex_ns, sel(c"length")) };
+        if hex_id.is_empty() || !hex_id.as_str().is_ascii() || hex_id.len() != hex_len {
             return Err(SiliconError::AneCompileFailed(ErrorMsg::from_str_trunc(
-                "_ANEInMemoryModel::hexStringIdentifier returned empty string",
+                "_ANEInMemoryModel::hexStringIdentifier invalid or truncated",
             )));
         }
 
         stage_mil_files(hex_id.as_str(), mil_source, weight_blob)?;
 
         let empty_opts = ns_empty_dict();
+        require_objects(&[empty_opts], SiliconError::AneCompileFailed, "nil ANE compile options")?;
         let mut err_obj: Id = core::ptr::null_mut();
         // SAFETY: `model` responds to `-compileWithQoS:options:error:` returning `BOOL` (`u8`).
         let compile_ok: u8 = unsafe {
@@ -784,7 +839,8 @@ impl AneProgram {
             }
             // SAFETY: `in_arr` is a valid `NSMutableArray` and `obj` is non-null.
             unsafe { array_add_object(in_arr, obj) };
-            let idx_num = ns_number_i32(i as i32);
+            let idx_num = ns_number_usize(i);
+            require_objects(&[idx_num], SiliconError::AneEvalFailed, "nil ANE input index")?;
             // SAFETY: `in_idx` is a valid `NSMutableArray` and `idx_num` is an `NSNumber*`.
             unsafe { array_add_object(in_idx, idx_num) };
         }
@@ -799,12 +855,14 @@ impl AneProgram {
             }
             // SAFETY: `out_arr` is a valid `NSMutableArray` and `obj` is non-null.
             unsafe { array_add_object(out_arr, obj) };
-            let idx_num = ns_number_i32(i as i32);
+            let idx_num = ns_number_usize(i);
+            require_objects(&[idx_num], SiliconError::AneEvalFailed, "nil ANE output index")?;
             // SAFETY: `out_idx` is a valid `NSMutableArray` and `idx_num` is an `NSNumber*`.
             unsafe { array_add_object(out_idx, idx_num) };
         }
 
         let proc_idx = ns_number_i32(0);
+        require_objects(&[proc_idx], SiliconError::AneEvalFailed, "nil ANE procedure index")?;
         // SAFETY: `_ANERequest` responds to the 7-argument factory selector with exact arm64 ABI.
         let req: Id = unsafe {
             msg7(
@@ -826,6 +884,7 @@ impl AneProgram {
         }
 
         let empty_opts = ns_empty_dict();
+        require_objects(&[empty_opts], SiliconError::AneEvalFailed, "nil ANE evaluate options")?;
         let mut err_obj: Id = core::ptr::null_mut();
         let start_ns = objc::monotonic_ns();
         // SAFETY: `self.model` is loaded; `-evaluateWithQoS:options:request:error:` executes on ANE.
@@ -873,5 +932,56 @@ impl Drop for AneProgram {
         unsafe { release(self.model) };
         // SAFETY: `self.descriptor` was retained (+1) in `compile_mil`.
         unsafe { release(self.descriptor) };
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staging_path_preserves_long_directory_and_rejects_overflow() {
+        let mut bytes = [b'a'; 1024];
+        bytes[0] = b'/';
+        bytes[600] = 0;
+        let tmp = CStr::from_bytes_with_nul(&bytes[..601]).expect("temporary directory");
+        let dir = PathBuf1024::staging_dir(tmp, "fe").expect("long path");
+        assert_eq!(&dir.buf[..600], &bytes[..600]);
+        assert_eq!(&dir.buf[600..=dir.len], b"/fe\0");
+        assert!(PathBuf1024::staging_dir(tmp, "../other").is_err());
+        bytes[600] = b'a';
+        bytes[1023] = 0;
+        let full = CStr::from_bytes_with_nul(&bytes).expect("full path");
+        assert!(PathBuf1024::staging_dir(full, "fe").is_err());
+    }
+
+    #[test]
+    fn nil_collection_member_fails_the_request() {
+        let _pool = AutoreleasePool::new();
+        let index = ns_number_usize(0);
+        assert!(require_objects(&[index], SiliconError::AneEvalFailed, "index").is_ok());
+        assert!(matches!(
+            require_objects(&[index, core::ptr::null_mut()], SiliconError::AneEvalFailed, "index"),
+            Err(SiliconError::AneEvalFailed(msg)) if msg.as_str() == "index"
+        ));
+    }
+
+    #[test]
+    fn malformed_fp16_blob_rejected_before_device_query() {
+        let mut blob = [0u8; ANE_WEIGHT_BLOB_HEADER_BYTES + 4];
+        blob[..ANE_WEIGHT_BLOB_HEADER_BYTES].copy_from_slice(
+            &build_fp16_weight_blob_header(4).expect("valid header"),
+        );
+        for len in [0, 128, 129, 130] {
+            assert!(matches!(
+                AneProgram::compile_mil_with_weights("model", &blob[..len]),
+                Err(SiliconError::InvalidArgument(_))
+            ));
+        }
+        blob[80] = 0;
+        assert!(matches!(
+            AneProgram::compile_mil_with_weights("model", &blob),
+            Err(SiliconError::InvalidArgument(_))
+        ));
     }
 }

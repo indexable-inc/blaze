@@ -452,10 +452,10 @@ pub fn verify_module(
                 let mark = frame.scope_mark;
                 stack.pop();
                 while scope_stack.len() > mark {
-                    if let Some(v) = scope_stack.pop()
-                        && let Some(slot) = in_scope.as_mut_slice().get_mut(v.index())
-                    {
-                        *slot = slot.saturating_sub(1);
+                    if let Some(v) = scope_stack.pop() {
+                        if let Some(slot) = in_scope.as_mut_slice().get_mut(v.index()) {
+                            *slot = slot.saturating_sub(1);
+                        }
                     }
                 }
             }
@@ -999,25 +999,18 @@ fn verify_node(
         NodeKind::Load { buf, idx, state } | NodeKind::SoaField { base: buf, idx, state, .. } => {
             let base_ty = require_val(module, region, in_scope, buf)?;
             let idx_ty = require_val(module, region, in_scope, idx)?;
-            let elem = match (kind, base_ty) {
-                (_, AirGpuTy::Ptr { elem, .. })
-                    if idx_ty.scalar().is_some_and(ScalarTy::is_int) =>
-                {
-                    elem
-                }
-                (NodeKind::Load { .. }, AirGpuTy::Tensor { elem, .. })
-                    if idx_ty == AirGpuTy::U32 =>
-                {
-                    elem
-                }
-                _ => {
-                    return Err(GpuAirVerifyError::TypeMismatch {
-                        region,
-                        node: Some(node),
-                        what: "Load requires an integer-indexed pointer or a u32-indexed tensor",
-                    });
-                }
+            let elem = if let AirGpuTy::Ptr { elem, .. } = base_ty {
+                idx_ty.scalar().is_some_and(ScalarTy::is_int).then_some(elem)
+            } else if let AirGpuTy::Tensor { elem, .. } = base_ty {
+                (matches!(kind, NodeKind::Load { .. }) && idx_ty == AirGpuTy::U32).then_some(elem)
+            } else {
+                None
             };
+            let elem = elem.ok_or(GpuAirVerifyError::TypeMismatch {
+                region,
+                node: Some(node),
+                what: "Load requires an integer-indexed pointer or a u32-indexed tensor",
+            })?;
             consume_state(module, region, node, in_scope, state_consumed, state)?;
             expect_out(0, AirGpuTy::Scalar(elem), "Load/SoaField elem output mismatch")?;
             expect_out(1, AirGpuTy::State, "Load/SoaField state output must be State")?;
@@ -1200,13 +1193,13 @@ fn verify_node(
 
         NodeKind::Switch { scrutinee, inputs, arms, default_region } => {
             let sc_ty = require_val(module, region, in_scope, scrutinee)?;
-            if !sc_ty.scalar().is_some_and(ScalarTy::is_int) {
+            let Some(selector) = sc_ty.scalar().filter(|ty| ty.is_int()) else {
                 return Err(GpuAirVerifyError::TypeMismatch {
                     region,
                     node: Some(node),
                     what: "Switch scrutinee must be integer",
                 });
-            }
+            };
             let sc_u = module.val_uniformity(scrutinee).unwrap_or(Uniformity::Divergent);
             let arm_u = ctrl_unif.join(sc_u);
 
@@ -1217,7 +1210,17 @@ fn verify_node(
                     consume_state(module, region, node, in_scope, state_consumed, iv)?;
                 }
             }
-            for &arm in module.switch_arm_slice(arms) {
+            // The child cap bounds this prefix scan. Case values are raw selector bits.
+            let mask = u64::MAX >> (64 - selector.byte_width() * 8);
+            let cases = module.switch_arm_slice(arms);
+            for (i, &arm) in cases.iter().enumerate() {
+                if cases[..i].iter().any(|prev| (prev.value ^ arm.value) & mask == 0) {
+                    return Err(GpuAirVerifyError::TypeMismatch {
+                        region,
+                        node: Some(node),
+                        what: "Duplicate Switch case at scrutinee width",
+                    });
+                }
                 verify_region_ports(module, region, node, arm.region, in_vals, outputs)?;
                 push_child(children, child_count, arm.region, arm_u, false)?;
             }
@@ -2246,14 +2249,13 @@ fn verify_events(
         module.for_each_node_val(kind, |val| {
             if let Some(&ValDef::NodeOutput { node: u, .. }) = val_defs.get(val.index()) {
                 let u_idx = u.index();
-                if u_idx != v
-                    && node_region.get(u_idx).copied() == Some(v_reg)
-                    && let Some(cur_slot) = cursor.as_mut_slice().get_mut(u_idx)
-                {
-                    let pos = u32_to_usize(*cur_slot);
-                    *cur_slot = cur_slot.saturating_add(1);
-                    if let Some(a) = adj.as_mut_slice().get_mut(pos) {
-                        *a = usize_to_u32_sat(v);
+                if u_idx != v && node_region.get(u_idx).copied() == Some(v_reg) {
+                    if let Some(cur_slot) = cursor.as_mut_slice().get_mut(u_idx) {
+                        let pos = u32_to_usize(*cur_slot);
+                        *cur_slot = cur_slot.saturating_add(1);
+                        if let Some(a) = adj.as_mut_slice().get_mut(pos) {
+                            *a = usize_to_u32_sat(v);
+                        }
                     }
                 }
             }
@@ -2766,8 +2768,8 @@ pub fn verify_safe_gpu_air(
                 }
 
                 NodeKind::For { start, end, step, body_region, .. } => {
-                    if let Some(iters) = static_for_trip_count(module, start, end, step)
-                        && iters <= policy.max_static_iters
+                    if static_for_trip_count(module, start, end, step)
+                        .is_some_and(|iters| iters <= policy.max_static_iters)
                     {
                         statically_bounded_loops = statically_bounded_loops.saturating_add(1);
                     } else {
@@ -2934,11 +2936,11 @@ pub fn verify_safe_gpu_air(
 
     // Account for any root `AddrSpace::Shared` buffer params not already sized by `Source`/`FusedPipeline`.
     for &p in module.region_params(func.root_region) {
-        if let Some(AirGpuTy::Ptr { elem, space: AddrSpace::Shared }) = module.val_ty(p)
-            && wg_ptr_accounted.as_slice()[p.index()].is_none()
-        {
-            let bytes = module.shared_tile(p).map_or(256 * elem.byte_width(), |t| t.shared_bytes);
-            add_shared_bytes(&mut shared_memory_bytes, u64::from(bytes), policy.max_shared_bytes)?;
+        if let Some(AirGpuTy::Ptr { elem, space: AddrSpace::Shared }) = module.val_ty(p) {
+            if wg_ptr_accounted.as_slice()[p.index()].is_none() {
+                let bytes = module.shared_tile(p).map_or(256 * elem.byte_width(), |t| t.shared_bytes);
+                add_shared_bytes(&mut shared_memory_bytes, u64::from(bytes), policy.max_shared_bytes)?;
+            }
         }
         if let Some(AirGpuTy::Tensor { tile: Some(tile), .. }) = module.val_ty(p) {
             add_shared_bytes(
@@ -3199,4 +3201,51 @@ fn static_for_trip_count(
         return None;
     };
     Some(count)
+}
+
+#[cfg(test)]
+#[test]
+fn switch_cases_are_unique_at_selector_width() {
+    use crate::gpu::{EffectMask, NumericPolicy, SwitchArm};
+    use blaze_own::{Erased, testing::{Counting, TestHeap}};
+
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        for ty in [AirGpuTy::I32, AirGpuTy::I64] {
+            let mut m = AirGpuModule::new();
+            let uniform = Uniformity::Uniform;
+            let pure = EffectMask::PURE;
+            let root = m.create_region(RegionKind::FuncRoot, &[(ty, uniform, pure)]);
+            let first = m.create_region(RegionKind::SwitchArm, &[]);
+            let second = m.create_region(RegionKind::SwitchArm, &[]);
+            let default_region = m.create_region(RegionKind::SwitchArm, &[]);
+            for region in [first, second, default_region] {
+                m.seal_region(region, &[], &[]);
+            }
+            let arms = m.push_switch_arms(&[
+                SwitchArm { value: u64::MAX, region: first },
+                SwitchArm { value: u64::from(u32::MAX), region: second },
+            ]);
+            let scrutinee = m.region_params(root)[0];
+            let switch = m.push_node(
+                NodeKind::Switch { scrutinee, inputs: RangeU32::EMPTY, arms, default_region },
+                pure, uniform, NumericPolicy::STRICT, &[],
+            );
+            m.seal_region(root, &[switch], &[]);
+            m.push_func("cases", root, true, [1, 1, 1]);
+            if ty == AirGpuTy::I32 {
+                assert!(matches!(
+                    verify_module(&m),
+                    Err(GpuAirVerifyError::TypeMismatch {
+                        what: "Duplicate Switch case at scrutinee width", ..
+                    })
+                ));
+            } else {
+                verify_module(&m).unwrap_or_else(|e| panic!("{}", e.describe()));
+            }
+            m.free();
+        }
+    }
+    counting.assert_empty();
 }

@@ -14,7 +14,7 @@ use crate::numeric::{u32_to_f32, u32_to_usize};
 
 use crate::gpu::{
     BoundaryMode, ComputeGraph, ComputeNode, ComputeNodeId, ComputeOp, ElemOp, IndexSpace,
-    LoopletId, LoopletKind, LoopletProgram, MonoidOp, NumericPolicy, ScalarTy,
+    LoopletId, LoopletKind, LoopletProgram, MonoidOp, NumericPolicy, ScalarTy, Shape,
 };
 use blaze_hw_probe::SynthesizedSchedule;
 
@@ -47,13 +47,13 @@ impl fmt::Display for PascalIdent<'_> {
     }
 }
 
-/// Formats an `f32` as a valid MSL float literal.
+/// Formats an `f32` as an MSL expression.
 struct MslF32(f32);
 
 impl fmt::Display for MslF32 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.0.is_nan() {
-            f.write_str("0.0f")
+            write!(f, "as_type<float>(0x{:08x}u)", self.0.to_bits())
         } else if self.0 == f32::INFINITY {
             f.write_str("INFINITY")
         } else if self.0 == f32::NEG_INFINITY {
@@ -64,17 +64,18 @@ impl fmt::Display for MslF32 {
     }
 }
 
-/// Formats an `f32` as a valid WGSL `f32` literal.
+/// Formats an `f32` as a WGSL expression.
 struct WgslF32(f32);
 
 impl fmt::Display for WgslF32 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.0.is_nan() {
-            f.write_str("0.0")
-        } else if self.0 == f32::INFINITY {
-            f.write_str("3.40282347e+38")
-        } else if self.0 == f32::NEG_INFINITY {
-            f.write_str("-3.40282347e+38")
+        if !self.0.is_finite() {
+            // WGSL rejects non-finite constant expressions. Keep the bitcast at
+            // runtime with a zero derived from the always-present output binding.
+            write!(f, "bitcast<f32>(0x{:08x}u | (arrayLength(&out0) & 0u))", self.0.to_bits())
+        } else if self.0 == f32::MAX || self.0 == f32::MIN {
+            // The rounded decimal 3.40282347e38 exceeds the exact f32 bound.
+            write!(f, "bitcast<f32>(0x{:08x}u)", self.0.to_bits())
         } else {
             write!(f, "{:.8e}", self.0)
         }
@@ -92,6 +93,18 @@ struct GpuTileConfig {
 }
 
 impl GpuTileConfig {
+    // One invocation produces one element. The tile constants also determine
+    // group origins and cooperative load strides, so cap them before emission.
+    fn wgsl_tile(mut self, op: ComputeOp) -> Self {
+        if matches!(op, ComputeOp::MatMul { .. }) {
+            self.tile_m = self.tile_m.min(16);
+            self.tile_n = self.tile_n.min(16);
+            // Two 16 x 128 f32 tiles fit the 16 KiB workgroup storage limit.
+            self.tile_k = self.tile_k.min(128);
+        }
+        self
+    }
+
     fn from_graph_and_schedule(op: ComputeOp, schedule: Option<&SynthesizedSchedule>) -> Self {
         if let Some(s) = schedule {
             return Self {
@@ -131,6 +144,21 @@ impl GpuTileConfig {
     }
 }
 
+/// Distance between consecutive elements on the reduction axis, in shader index units.
+pub(crate) fn reduction_stride(shape: Shape, axis: u8) -> Result<u32, fmt::Error> {
+    let tail = shape.dims.get(usize::from(axis) + 1..usize::from(shape.rank)).ok_or(fmt::Error)?;
+    // No input indices are evaluated for empty tensors. A nonzero placeholder
+    // avoids both overflowing an unused suffix product and dividing by zero.
+    if shape.elem_count() == 0 {
+        return Ok(1);
+    }
+    let mut stride = 1u32;
+    for &dim in tail {
+        stride = stride.checked_mul(dim).ok_or(fmt::Error)?;
+    }
+    Ok(stride)
+}
+
 /// Number of input pointer slots, including holes in the slot numbering.
 pub(crate) fn count_live_inputs(graph: &ComputeGraph) -> usize {
     let mut max_slot_plus_one = 0usize;
@@ -162,6 +190,9 @@ pub(crate) fn primary_output_node<'a>(graph: &'a ComputeGraph) -> Option<&'a Com
     graph.node(out_id)
 }
 
+// A 16 KiB workgroup buffer holds this many complex f32 samples.
+const FFT_SINGLE_PASS_SAMPLES: u32 = 2048;
+
 /// Direct emitters launch one kernel over a single output with runtime input operands.
 /// A graph with intermediate operands needs the structured lowering path.
 pub(crate) fn verify_direct_output<'g>(
@@ -169,8 +200,31 @@ pub(crate) fn verify_direct_output<'g>(
 ) -> Result<&'g ComputeNode, fmt::Error> {
     graph.verify().map_err(|_| fmt::Error)?;
     let output = primary_output_node(graph).ok_or(fmt::Error)?;
-    let mut supported = true;
-    output.op.for_each_input(|id| supported &= input_slot_of(graph, id).is_ok());
+    if let ComputeOp::Fft2d { width, height, .. } = output.op {
+        // Split passes need both components in the intermediate buffer.
+        // A real output binding would discard the row transform’s imaginary part.
+        if width.saturating_mul(height) > FFT_SINGLE_PASS_SAMPLES && output.shape.rank == 2 {
+            return Err(fmt::Error);
+        }
+    }
+    // Direct kernels index elements in u32 even where byte addresses are wider.
+    let mut supported = output.shape.elem_count() <= u64::from(u32::MAX);
+    output.op.for_each_input(|id| {
+        supported &= graph.node(id).is_some_and(|node| {
+            matches!(node.op, ComputeOp::Input { .. })
+                && node.shape.elem_count() <= u64::from(u32::MAX)
+        });
+    });
+    // The f32 data path represents float casts by identity. Integer and bool casts
+    // require conversion and clamping, including when fused into another operation.
+    if matches!(
+        output.op,
+        ComputeOp::Map { kind: ElemOp::Cast, .. }
+            | ComputeOp::FusedMapReduce { map_op: ElemOp::Cast, .. }
+            | ComputeOp::FusedMapStencil { map_op: ElemOp::Cast, .. }
+    ) && !output.ty.is_float() {
+        return Err(fmt::Error);
+    }
     if !supported {
         return Err(fmt::Error);
     }
@@ -481,9 +535,8 @@ pub fn msl_dispatch_grid_for_target(
                 ([u32_to_usize(seq_len).div_ceil(tg), 1, 1], [tg, 1, 1])
             }
         }
-        ComputeOp::FusedMapReduce { input, axis, .. } | ComputeOp::Reduce { input, axis, .. } => {
-            let in_shape = graph.node(input).map_or(out_node.shape, |n| n.shape);
-            let rows = if axis == 1 && in_shape.rank >= 2 { u32_to_usize(in_shape.dims[0]) } else { 1 };
+        ComputeOp::FusedMapReduce { .. } | ComputeOp::Reduce { .. } => {
+            let rows = usize::try_from(out_node.shape.elem_count()).unwrap_or(usize::MAX);
             ([rows.div_ceil(64), 1, 1], [64, 1, 1])
         }
         ComputeOp::Softmax { axis, rows, cols, .. } => {
@@ -496,7 +549,7 @@ pub fn msl_dispatch_grid_for_target(
         }
         ComputeOp::Fft2d { width, height, .. } => {
             let tg_threads = u32_to_usize(width.max(height).clamp(1, 256));
-            if width.saturating_mul(height) <= 2048 {
+            if width.saturating_mul(height) <= FFT_SINGLE_PASS_SAMPLES {
                 ([1, 1, 1], [tg_threads, 1, 1])
             } else {
                 ([u32_to_usize(height.max(width)), 1, 1], [tg_threads, 1, 1])
@@ -545,6 +598,12 @@ pub fn emit_compute_msl_for_target<W: Write>(
     out: &mut W,
 ) -> fmt::Result {
     let out_node = verify_direct_output(graph)?;
+    // Even one K/V pair must fit in the 32 KiB threadgroup allocation.
+    if let ComputeOp::FusedFlashAttention { head_dim, .. } = out_node.op {
+        if head_dim == 0 || head_dim > 4096 {
+            return Err(fmt::Error);
+        }
+    }
     if target == MslTarget::Msl41NeuralAccelerator {
         let resolved =
             ResolvedMsl41Mode::resolve(mode, out_node.ty, out_node.policy).ok_or(fmt::Error)?;
@@ -1637,14 +1696,13 @@ fn emit_compute_msl24<W: Write>(
             }
         }
         ComputeOp::FusedMapReduce { input, map_op, reduce_op, axis } => {
-            let in_shape = graph.node(input).map_or(out_node.shape, |n| n.shape);
-            let rows = if axis == 1 && in_shape.rank >= 2 { in_shape.dims[0] } else { 1 };
-            let cols = in_shape.dim(axis).unwrap_or(1);
+            let in_shape = graph.node(input).ok_or(fmt::Error)?.shape;
             emit_msl_fused_map_reduce(
                 out,
                 input_slot_of(graph, input)?,
-                rows,
-                cols,
+                out_node.shape.elem_count(),
+                in_shape,
+                axis,
                 map_op,
                 reduce_op,
             )?;
@@ -1703,14 +1761,13 @@ fn emit_compute_msl24<W: Write>(
             emit_msl_softmax(out, input_slot_of(graph, input)?, rows, cols, columnwise)?;
         }
         ComputeOp::Reduce { input, op, axis } => {
-            let in_shape = graph.node(input).map_or(out_node.shape, |n| n.shape);
-            let rows = if axis == 1 && in_shape.rank >= 2 { in_shape.dims[0] } else { 1 };
-            let cols = in_shape.dim(axis).unwrap_or(1);
+            let in_shape = graph.node(input).ok_or(fmt::Error)?.shape;
             emit_msl_fused_map_reduce(
                 out,
                 input_slot_of(graph, input)?,
-                rows,
-                cols,
+                out_node.shape.elem_count(),
+                in_shape,
+                axis,
                 ElemOp::Cast,
                 op,
             )?;
@@ -1789,7 +1846,7 @@ fn emit_msl_fft2d<W: Write>(
     writeln!(out, "    const float TWO_PI = 6.2831853071795864f;")?;
     writeln!(out, "    uint tg_threads = max(tpg_size.x, 1u);")?;
 
-    if total <= 2048 {
+    if total <= FFT_SINGLE_PASS_SAMPLES {
         let inv_total = 1.0_f32 / u32_to_f32(total.max(1));
         writeln!(out, "    threadgroup float2 s_buf[{total}];")?;
         writeln!(out, "    for (uint i = tid.x; i < {total}u; i += tg_threads) {{")?;
@@ -1919,18 +1976,11 @@ fn emit_msl_fft2d<W: Write>(
         } else {
             writeln!(out, "            uint rev = x;")?;
         }
-        if is_complex {
-            writeln!(out, "            uint g = (row_off + x) * 2u;")?;
-            writeln!(
-                out,
-                "            s_buf[rev] = float2(root->in{in_slot}[g], root->in{in_slot}[g + 1u]);"
-            )?;
-        } else {
-            writeln!(
-                out,
-                "            s_buf[rev] = float2(root->in{in_slot}[row_off + x], 0.0f);"
-            )?;
-        }
+        writeln!(out, "            uint g = (row_off + x) * 2u;")?;
+        writeln!(
+            out,
+            "            s_buf[rev] = float2(root->in{in_slot}[g], root->in{in_slot}[g + 1u]);"
+        )?;
         writeln!(out, "        }}")?;
         writeln!(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);")?;
         if width > 1 {
@@ -1967,13 +2017,9 @@ fn emit_msl_fft2d<W: Write>(
         } else {
             writeln!(out, "            float2 res = s_buf[x];")?;
         }
-        if is_complex {
-            writeln!(out, "            uint g = (row_off + x) * 2u;")?;
-            writeln!(out, "            root->out0[g] = res.x;")?;
-            writeln!(out, "            root->out0[g + 1u] = res.y;")?;
-        } else {
-            writeln!(out, "            root->out0[row_off + x] = res.x;")?;
-        }
+        writeln!(out, "            uint g = (row_off + x) * 2u;")?;
+        writeln!(out, "            root->out0[g] = res.x;")?;
+        writeln!(out, "            root->out0[g + 1u] = res.y;")?;
         writeln!(out, "        }}")?;
         writeln!(out, "    }} else {{")?;
         writeln!(out, "        uint col = tg_id.x;")?;
@@ -1985,18 +2031,11 @@ fn emit_msl_fft2d<W: Write>(
         } else {
             writeln!(out, "            uint rev = y;")?;
         }
-        if is_complex {
-            writeln!(out, "            uint g = (y * W + col) * 2u;")?;
-            writeln!(
-                out,
-                "            s_buf[rev] = float2(root->in{in_slot}[g], root->in{in_slot}[g + 1u]);"
-            )?;
-        } else {
-            writeln!(
-                out,
-                "            s_buf[rev] = float2(root->in{in_slot}[y * W + col], 0.0f);"
-            )?;
-        }
+        writeln!(out, "            uint g = (y * W + col) * 2u;")?;
+        writeln!(
+            out,
+            "            s_buf[rev] = float2(root->in{in_slot}[g], root->in{in_slot}[g + 1u]);"
+        )?;
         writeln!(out, "        }}")?;
         writeln!(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);")?;
         if height > 1 {
@@ -2033,13 +2072,9 @@ fn emit_msl_fft2d<W: Write>(
         } else {
             writeln!(out, "            float2 res = s_buf[y];")?;
         }
-        if is_complex {
-            writeln!(out, "            uint g = (y * W + col) * 2u;")?;
-            writeln!(out, "            root->out0[g] = res.x;")?;
-            writeln!(out, "            root->out0[g + 1u] = res.y;")?;
-        } else {
-            writeln!(out, "            root->out0[y * W + col] = res.x;")?;
-        }
+        writeln!(out, "            uint g = (y * W + col) * 2u;")?;
+        writeln!(out, "            root->out0[g] = res.x;")?;
+        writeln!(out, "            root->out0[g + 1u] = res.y;")?;
         writeln!(out, "        }}")?;
         writeln!(out, "    }}")?;
         writeln!(out, "    (void)gid; (void)sg_id; (void)lane_id;")
@@ -2288,7 +2323,7 @@ fn emit_msl_flash_attention<W: Write>(
         )?;
         writeln!(out, "    }}")?;
     }
-    writeln!(out, "    for (uint kb = 0u; kb < SEQ_LEN; kb += KV_TILE) {{")?;
+    writeln!(out, "    for (uint kb = 0u; kb < SEQ_LEN; ) {{")?;
     writeln!(out, "        uint tile_len = min(KV_TILE, SEQ_LEN - kb);")?;
     writeln!(out, "        for (uint tj = tid.x; tj < tile_len; tj += tg_threads) {{")?;
     writeln!(out, "            uint k_row = kb + tj;")?;
@@ -2348,6 +2383,7 @@ fn emit_msl_flash_attention<W: Write>(
     writeln!(out, "            }}")?;
     writeln!(out, "        }}")?;
     writeln!(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);")?;
+    writeln!(out, "        kb += tile_len;")?;
     writeln!(out, "    }}")?;
     writeln!(out, "    if (row < SEQ_LEN) {{")?;
     writeln!(out, "        float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;")?;
@@ -2368,11 +2404,15 @@ fn emit_msl_flash_attention<W: Write>(
 fn emit_msl_fused_map_reduce<W: Write>(
     out: &mut W,
     in_slot: usize,
-    rows: u32,
-    cols: u32,
+    rows: u64,
+    shape: Shape,
+    axis: u8,
     map_op: ElemOp,
     reduce_op: MonoidOp,
 ) -> fmt::Result {
+    let cols = shape.dim(axis).ok_or(fmt::Error)?;
+    let stride = reduction_stride(shape, axis)?;
+    let width = shape.dims[1].max(1);
     writeln!(
         out,
         "    // Fused Map-Reduce (rows={rows}, cols={cols}, zero intermediate global buffer)"
@@ -2381,11 +2421,16 @@ fn emit_msl_fused_map_reduce<W: Write>(
     writeln!(out, "    if (row >= {rows}u) {{ return; }}")?;
     writeln!(out, "    float acc = {};", MslF32(reduce_op.identity_f32()))?;
     writeln!(out, "    for (uint col = 0u; col < {cols}u; ++col) {{")?;
-    writeln!(out, "        float x = root->in{in_slot}[row * {cols}u + col];")?;
+    writeln!(out, "        uint idx = (row / {stride}u * {cols}u + col) * {stride}u + row % {stride}u;")?;
+    if map_op == ElemOp::NegInfMask {
+        writeln!(out, "        uint mask_row = idx / {width}u;")?;
+        writeln!(out, "        uint mask_col = idx % {width}u;")?;
+    }
+    writeln!(out, "        float x = root->in{in_slot}[idx];")?;
     write!(out, "        float mapped = ")?;
-    emit_msl_elem_expr(out, map_op, "x", "x", "row", "col")?;
+    emit_msl_elem_expr(out, map_op, "x", "x", "mask_row", "mask_col")?;
     writeln!(out, ";")?;
-    emit_msl_monoid_update(out, reduce_op, "acc", "mapped")?;
+    emit_monoid_update(out, reduce_op, "as_type<uint>", MslF32(f32::NAN))?;
     writeln!(out, "    }}")?;
     writeln!(out, "    root->out0[row] = acc;")?;
     writeln!(out, "    (void)tg_id; (void)tid; (void)tpg_size; (void)sg_id; (void)lane_id;")
@@ -2526,34 +2571,34 @@ fn emit_msl_matmul<W: Write>(
     writeln!(out, "    uint tpg_x = max(tpg_size.x, 1u);")?;
     writeln!(out, "    uint tpg_y = max(tpg_size.y, 1u);")?;
     writeln!(out, "    float acc = 0.0f;")?;
-    writeln!(out, "    for (uint kb = 0u; kb < {k}u; kb += MM_TILE_K) {{")?;
+    writeln!(out, "    for (uint kb = 0u; kb < {k}u; ) {{")?;
+    writeln!(out, "        uint k_len = min(MM_TILE_K, {k}u - kb);")?;
     writeln!(out, "        if (tid.y < MM_TILE_M) {{")?;
-    writeln!(out, "            for (uint tk = tid.x; tk < MM_TILE_K; tk += tpg_x) {{")?;
+    writeln!(out, "            for (uint tk = tid.x; tk < k_len; tk += tpg_x) {{")?;
     writeln!(out, "                uint a_idx = swizzle_sram_idx(tid.y, tk, MM_TILE_K);")?;
     writeln!(
         out,
-        "                smem_a[a_idx] = (row < {m}u && (kb + tk) < {k}u) ? root->in{lhs_slot}[row * {k}u + kb + tk] : 0.0f;"
+        "                smem_a[a_idx] = (row < {m}u) ? root->in{lhs_slot}[row * {k}u + kb + tk] : 0.0f;"
     )?;
     writeln!(out, "            }}")?;
     writeln!(out, "        }}")?;
     writeln!(out, "        if (tid.x < MM_TILE_N) {{")?;
-    writeln!(out, "            for (uint tk = tid.y; tk < MM_TILE_K; tk += tpg_y) {{")?;
+    writeln!(out, "            for (uint tk = tid.y; tk < k_len; tk += tpg_y) {{")?;
     writeln!(out, "                uint b_idx = swizzle_sram_idx(tk, tid.x, MM_TILE_N);")?;
     if transpose_rhs {
         writeln!(
             out,
-            "                smem_b[b_idx] = (col < {n}u && (kb + tk) < {k}u) ? root->in{rhs_slot}[col * {k}u + kb + tk] : 0.0f;"
+            "                smem_b[b_idx] = (col < {n}u) ? root->in{rhs_slot}[col * {k}u + kb + tk] : 0.0f;"
         )?;
     } else {
         writeln!(
             out,
-            "                smem_b[b_idx] = ((kb + tk) < {k}u && col < {n}u) ? root->in{rhs_slot}[(kb + tk) * {n}u + col] : 0.0f;"
+            "                smem_b[b_idx] = (col < {n}u) ? root->in{rhs_slot}[(kb + tk) * {n}u + col] : 0.0f;"
         )?;
     }
     writeln!(out, "            }}")?;
     writeln!(out, "        }}")?;
     writeln!(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);")?;
-    writeln!(out, "        uint k_len = min(MM_TILE_K, {k}u - kb);")?;
     writeln!(out, "        if (tid.y < MM_TILE_M && tid.x < MM_TILE_N) {{")?;
     writeln!(out, "            for (uint tk = 0u; tk < k_len; ++tk) {{")?;
     writeln!(out, "                float av = smem_a[swizzle_sram_idx(tid.y, tk, MM_TILE_K)];")?;
@@ -2566,6 +2611,7 @@ fn emit_msl_matmul<W: Write>(
     writeln!(out, "            }}")?;
     writeln!(out, "        }}")?;
     writeln!(out, "        threadgroup_barrier(mem_flags::mem_threadgroup);")?;
+    writeln!(out, "        kb += k_len;")?;
     writeln!(out, "    }}")?;
     writeln!(out, "    if (row < {m}u && col < {n}u) {{")?;
     writeln!(out, "        root->out0[row * {n}u + col] = acc;")?;
@@ -2653,18 +2699,26 @@ fn emit_msl_elem_expr<W: Write>(
     }
 }
 
-fn emit_msl_monoid_update<W: Write>(
+// Match MonoidOp::combine_f32. Native min/max may ignore a NaN or choose
+// either signed zero on a tie. Only a strict win keeps the left operand.
+fn emit_monoid_update<W: Write>(
     out: &mut W,
     op: MonoidOp,
-    acc: &str,
-    val: &str,
+    bits: &str,
+    nan: impl fmt::Display,
 ) -> fmt::Result {
-    match op {
-        MonoidOp::Add => writeln!(out, "        {acc} = {acc} + {val};"),
-        MonoidOp::Mul => writeln!(out, "        {acc} = {acc} * {val};"),
-        MonoidOp::Min => writeln!(out, "        {acc} = fmin({acc}, {val});"),
-        MonoidOp::Max => writeln!(out, "        {acc} = fmax({acc}, {val});"),
-    }
+    let cmp = match op {
+        MonoidOp::Add => return writeln!(out, "        acc = acc + mapped;"),
+        MonoidOp::Mul => return writeln!(out, "        acc = acc * mapped;"),
+        MonoidOp::Min => "<",
+        MonoidOp::Max => ">",
+    };
+    writeln!(out, "        if (({bits}(acc) & 0x7fffffffu) > 0x7f800000u ||")?;
+    writeln!(out, "            ({bits}(mapped) & 0x7fffffffu) > 0x7f800000u) {{")?;
+    writeln!(out, "            acc = {nan};")?;
+    writeln!(out, "        }} else if (!(acc {cmp} mapped)) {{")?;
+    writeln!(out, "            acc = mapped;")?;
+    writeln!(out, "        }}")
 }
 
 // ============================================================================
@@ -2683,7 +2737,14 @@ pub fn emit_compute_wgsl<W: Write>(
     out: &mut W,
 ) -> fmt::Result {
     let out_node = verify_direct_output(graph)?;
-    let tile = GpuTileConfig::from_graph_and_schedule(out_node.op, schedule);
+    // Workgroup storage holds two arrays of f32, one for K and one for V.
+    const KV_CAPACITY: u32 = 16_384 / (2 * 4);
+    if let ComputeOp::FusedFlashAttention { head_dim, .. } = out_node.op {
+        if head_dim == 0 || head_dim > KV_CAPACITY {
+            return Err(fmt::Error);
+        }
+    }
+    let tile = GpuTileConfig::from_graph_and_schedule(out_node.op, schedule).wgsl_tile(out_node.op);
     let num_inputs = count_live_inputs(graph);
     let params_ty = PascalIdent(name);
 
@@ -2750,7 +2811,7 @@ pub fn emit_compute_wgsl<W: Write>(
             tile_k: op_tile_k,
             scale_bits,
         } => {
-            let max_tk_for_sram = (24_576u32 / head_dim.max(1).saturating_mul(8)).max(1);
+            let max_tk_for_sram = KV_CAPACITY / head_dim;
             let raw_tk = if tile.has_schedule { tile.tile_k } else { op_tile_k };
             let eff_tk = raw_tk.clamp(1, seq_len.max(1)).min(max_tk_for_sram);
             let smem_elems = eff_tk.saturating_mul(head_dim).max(1);
@@ -2779,16 +2840,15 @@ pub fn emit_compute_wgsl<W: Write>(
             writeln!(out, "}}")
         }
         ComputeOp::FusedMapReduce { input, map_op, reduce_op, axis } => {
-            let in_shape = graph.node(input).map_or(out_node.shape, |n| n.shape);
-            let rows = if axis == 1 && in_shape.rank >= 2 { in_shape.dims[0] } else { 1 };
-            let cols = in_shape.dim(axis).unwrap_or(1);
+            let in_shape = graph.node(input).ok_or(fmt::Error)?.shape;
             writeln!(out, "@compute @workgroup_size(64, 1, 1)")?;
             writeln!(out, "fn {name}(@builtin(global_invocation_id) gid: vec3<u32>) {{")?;
             emit_wgsl_fused_map_reduce(
                 out,
                 input_slot_of(graph, input)?,
-                rows,
-                cols,
+                out_node.shape.elem_count(),
+                in_shape,
+                axis,
                 map_op,
                 reduce_op,
             )?;
@@ -2797,8 +2857,8 @@ pub fn emit_compute_wgsl<W: Write>(
         ComputeOp::MatMul { lhs, rhs, m, n, k, transpose_rhs } => {
             let smem_a = tile.tile_m.saturating_mul(tile.tile_k).max(1);
             let smem_b = tile.tile_k.saturating_mul(tile.tile_n).max(1);
-            let wg_x = tile.tile_n.clamp(1, 16);
-            let wg_y = tile.tile_m.clamp(1, 16);
+            let wg_x = tile.tile_n;
+            let wg_y = tile.tile_m;
             writeln!(out, "var<workgroup> smem_a: array<f32, {smem_a}>;")?;
             writeln!(out, "var<workgroup> smem_b: array<f32, {smem_b}>;")?;
             writeln!(out)?;
@@ -2868,7 +2928,7 @@ pub fn emit_compute_wgsl<W: Write>(
             } else {
                 writeln!(out, "    let base: u32 = s * {cols}u;")?;
             }
-            writeln!(out, "    var row_max: f32 = -3.40282347e+38;")?;
+            writeln!(out, "    var row_max: f32 = {};", WgslF32(f32::MIN))?;
             writeln!(
                 out,
                 "    for (var c: u32 = 0u; c < {slice_len}u; c = c + 1u) {{ row_max = max(row_max, in{in_slot}[base + c * {stride}u]); }}"
@@ -2887,16 +2947,15 @@ pub fn emit_compute_wgsl<W: Write>(
             writeln!(out, "}}")
         }
         ComputeOp::Reduce { input, op, axis } => {
-            let in_shape = graph.node(input).map_or(out_node.shape, |n| n.shape);
-            let rows = if axis == 1 && in_shape.rank >= 2 { in_shape.dims[0] } else { 1 };
-            let cols = in_shape.dim(axis).unwrap_or(1);
+            let in_shape = graph.node(input).ok_or(fmt::Error)?.shape;
             writeln!(out, "@compute @workgroup_size(64, 1, 1)")?;
             writeln!(out, "fn {name}(@builtin(global_invocation_id) gid: vec3<u32>) {{")?;
             emit_wgsl_fused_map_reduce(
                 out,
                 input_slot_of(graph, input)?,
-                rows,
-                cols,
+                out_node.shape.elem_count(),
+                in_shape,
+                axis,
                 ElemOp::Cast,
                 op,
             )?;
@@ -2970,7 +3029,7 @@ fn emit_wgsl_fft2d<W: Write>(
     let sign_lit = if inverse { "1.0" } else { "-1.0" };
     let log2_w = width.trailing_zeros();
     let log2_h = height.trailing_zeros();
-    let buf_elems = if total <= 2048 { total } else { width.max(height) };
+    let buf_elems = if total <= FFT_SINGLE_PASS_SAMPLES { total } else { width.max(height) };
 
     writeln!(out, "var<workgroup> s_buf: array<vec2<f32>, {buf_elems}>;")?;
     writeln!(out)?;
@@ -2985,7 +3044,7 @@ fn emit_wgsl_fft2d<W: Write>(
     writeln!(out, "    const SIGN: f32 = {sign_lit};")?;
     writeln!(out, "    const TWO_PI: f32 = 6.2831853071795864;")?;
 
-    if total <= 2048 {
+    if total <= FFT_SINGLE_PASS_SAMPLES {
         let inv_total = 1.0_f32 / u32_to_f32(total.max(1));
         writeln!(out, "    let _wg: u32 = wg_id.x;")?;
         writeln!(out, "    for (var i: u32 = lid.x; i < {total}u; i = i + WG_X) {{")?;
@@ -3116,15 +3175,11 @@ fn emit_wgsl_fft2d<W: Write>(
         } else {
             writeln!(out, "            let rev: u32 = x;")?;
         }
-        if is_complex {
-            writeln!(out, "            let g: u32 = (row_off + x) * 2u;")?;
-            writeln!(
-                out,
-                "            s_buf[rev] = vec2<f32>(in{in_slot}[g], in{in_slot}[g + 1u]);"
-            )?;
-        } else {
-            writeln!(out, "            s_buf[rev] = vec2<f32>(in{in_slot}[row_off + x], 0.0);")?;
-        }
+        writeln!(out, "            let g: u32 = (row_off + x) * 2u;")?;
+        writeln!(
+            out,
+            "            s_buf[rev] = vec2<f32>(in{in_slot}[g], in{in_slot}[g + 1u]);"
+        )?;
         writeln!(out, "        }}")?;
         writeln!(out, "        workgroupBarrier();")?;
         if width > 1 {
@@ -3164,13 +3219,9 @@ fn emit_wgsl_fft2d<W: Write>(
         } else {
             writeln!(out, "            let res: vec2<f32> = s_buf[x];")?;
         }
-        if is_complex {
-            writeln!(out, "            let g: u32 = (row_off + x) * 2u;")?;
-            writeln!(out, "            out0[g] = res.x;")?;
-            writeln!(out, "            out0[g + 1u] = res.y;")?;
-        } else {
-            writeln!(out, "            out0[row_off + x] = res.x;")?;
-        }
+        writeln!(out, "            let g: u32 = (row_off + x) * 2u;")?;
+        writeln!(out, "            out0[g] = res.x;")?;
+        writeln!(out, "            out0[g + 1u] = res.y;")?;
         writeln!(out, "        }}")?;
         writeln!(out, "    }} else {{")?;
         writeln!(out, "        let col: u32 = wg_id.x;")?;
@@ -3182,15 +3233,11 @@ fn emit_wgsl_fft2d<W: Write>(
         } else {
             writeln!(out, "            let rev: u32 = y;")?;
         }
-        if is_complex {
-            writeln!(out, "            let g: u32 = (y * W + col) * 2u;")?;
-            writeln!(
-                out,
-                "            s_buf[rev] = vec2<f32>(in{in_slot}[g], in{in_slot}[g + 1u]);"
-            )?;
-        } else {
-            writeln!(out, "            s_buf[rev] = vec2<f32>(in{in_slot}[y * W + col], 0.0);")?;
-        }
+        writeln!(out, "            let g: u32 = (y * W + col) * 2u;")?;
+        writeln!(
+            out,
+            "            s_buf[rev] = vec2<f32>(in{in_slot}[g], in{in_slot}[g + 1u]);"
+        )?;
         writeln!(out, "        }}")?;
         writeln!(out, "        workgroupBarrier();")?;
         if height > 1 {
@@ -3230,13 +3277,9 @@ fn emit_wgsl_fft2d<W: Write>(
         } else {
             writeln!(out, "            let res: vec2<f32> = s_buf[y];")?;
         }
-        if is_complex {
-            writeln!(out, "            let g: u32 = (y * W + col) * 2u;")?;
-            writeln!(out, "            out0[g] = res.x;")?;
-            writeln!(out, "            out0[g + 1u] = res.y;")?;
-        } else {
-            writeln!(out, "            out0[y * W + col] = res.x;")?;
-        }
+        writeln!(out, "            let g: u32 = (y * W + col) * 2u;")?;
+        writeln!(out, "            out0[g] = res.x;")?;
+        writeln!(out, "            out0[g + 1u] = res.y;")?;
         writeln!(out, "        }}")?;
         writeln!(out, "    }}")?;
     }
@@ -3360,25 +3403,23 @@ fn emit_wgsl_flash_attention<W: Write>(
     writeln!(out, "    const SEQ_LEN: u32 = {seq_len}u;")?;
     writeln!(out, "    const HEAD_DIM: u32 = {head_dim}u;")?;
     writeln!(out, "    const KV_TILE: u32 = {tile_k}u;")?;
-    writeln!(out, "    const SCALE: f32 = {};", WgslF32(scale))?;
-    writeln!(out, "    var m_i: f32 = -3.40282347e+38;")?;
+    writeln!(out, "    let SCALE: f32 = {};", WgslF32(scale))?;
+    writeln!(out, "    var m_i: f32 = {};", WgslF32(f32::MIN))?;
     writeln!(out, "    var l_i: f32 = 0.0;")?;
     writeln!(out, "    var acc: array<f32, {head_dim}>;")?;
     writeln!(out, "    for (var d: u32 = 0u; d < HEAD_DIM; d = d + 1u) {{ acc[d] = 0.0; }}")?;
-    writeln!(out, "    for (var kb: u32 = 0u; kb < SEQ_LEN; kb = kb + KV_TILE) {{")?;
-    writeln!(out, "        for (var tj: u32 = lid.x; tj < KV_TILE; tj = tj + {wg_x}u) {{")?;
+    writeln!(out, "    for (var kb: u32 = 0u; kb < SEQ_LEN; ) {{")?;
+    writeln!(out, "        let tile_len: u32 = min(KV_TILE, SEQ_LEN - kb);")?;
+    writeln!(out, "        for (var tj: u32 = lid.x; tj < tile_len; tj = tj + {wg_x}u) {{")?;
     writeln!(out, "            let k_row: u32 = kb + tj;")?;
-    writeln!(out, "            if (k_row < SEQ_LEN) {{")?;
-    writeln!(out, "                for (var d: u32 = 0u; d < HEAD_DIM; d = d + 1u) {{")?;
-    writeln!(out, "                    let sidx: u32 = swizzle_sram_idx(tj, d, HEAD_DIM);")?;
-    writeln!(out, "                    smem_k[sidx] = in{k_slot}[k_row * HEAD_DIM + d];")?;
-    writeln!(out, "                    smem_v[sidx] = in{v_slot}[k_row * HEAD_DIM + d];")?;
-    writeln!(out, "                }}")?;
+    writeln!(out, "            for (var d: u32 = 0u; d < HEAD_DIM; d = d + 1u) {{")?;
+    writeln!(out, "                let sidx: u32 = swizzle_sram_idx(tj, d, HEAD_DIM);")?;
+    writeln!(out, "                smem_k[sidx] = in{k_slot}[k_row * HEAD_DIM + d];")?;
+    writeln!(out, "                smem_v[sidx] = in{v_slot}[k_row * HEAD_DIM + d];")?;
     writeln!(out, "            }}")?;
     writeln!(out, "        }}")?;
     writeln!(out, "        workgroupBarrier();")?;
     writeln!(out, "        if (row < SEQ_LEN) {{")?;
-    writeln!(out, "            let tile_len: u32 = min(KV_TILE, SEQ_LEN - kb);")?;
     writeln!(out, "            for (var tj: u32 = 0u; tj < tile_len; tj = tj + 1u) {{")?;
     if causal {
         writeln!(out, "                let col: u32 = kb + tj;")?;
@@ -3412,6 +3453,7 @@ fn emit_wgsl_flash_attention<W: Write>(
     writeln!(out, "            }}")?;
     writeln!(out, "        }}")?;
     writeln!(out, "        workgroupBarrier();")?;
+    writeln!(out, "        kb = kb + tile_len;")?;
     writeln!(out, "    }}")?;
     writeln!(out, "    if (row < SEQ_LEN) {{")?;
     writeln!(out, "        let inv_l: f32 = select(0.0, 1.0 / l_i, l_i > 0.0);")?;
@@ -3424,25 +3466,29 @@ fn emit_wgsl_flash_attention<W: Write>(
 fn emit_wgsl_fused_map_reduce<W: Write>(
     out: &mut W,
     in_slot: usize,
-    rows: u32,
-    cols: u32,
+    rows: u64,
+    shape: Shape,
+    axis: u8,
     map_op: ElemOp,
     reduce_op: MonoidOp,
 ) -> fmt::Result {
+    let cols = shape.dim(axis).ok_or(fmt::Error)?;
+    let stride = reduction_stride(shape, axis)?;
+    let width = shape.dims[1].max(1);
     writeln!(out, "    let row: u32 = gid.x;")?;
     writeln!(out, "    if (row >= {rows}u) {{ return; }}")?;
     writeln!(out, "    var acc: f32 = {};", WgslF32(reduce_op.identity_f32()))?;
     writeln!(out, "    for (var col: u32 = 0u; col < {cols}u; col = col + 1u) {{")?;
-    writeln!(out, "        let x: f32 = in{in_slot}[row * {cols}u + col];")?;
-    write!(out, "        let mapped: f32 = ")?;
-    emit_wgsl_elem_expr(out, map_op, "x", "x", "row", "col")?;
-    writeln!(out, ";")?;
-    match reduce_op {
-        MonoidOp::Add => writeln!(out, "        acc = acc + mapped;")?,
-        MonoidOp::Mul => writeln!(out, "        acc = acc * mapped;")?,
-        MonoidOp::Min => writeln!(out, "        acc = min(acc, mapped);")?,
-        MonoidOp::Max => writeln!(out, "        acc = max(acc, mapped);")?,
+    writeln!(out, "        let idx: u32 = (row / {stride}u * {cols}u + col) * {stride}u + row % {stride}u;")?;
+    if map_op == ElemOp::NegInfMask {
+        writeln!(out, "        let mask_row: u32 = idx / {width}u;")?;
+        writeln!(out, "        let mask_col: u32 = idx % {width}u;")?;
     }
+    writeln!(out, "        let x: f32 = in{in_slot}[idx];")?;
+    write!(out, "        let mapped: f32 = ")?;
+    emit_wgsl_elem_expr(out, map_op, "x", "x", "mask_row", "mask_col")?;
+    writeln!(out, ";")?;
+    emit_monoid_update(out, reduce_op, "bitcast<u32>", WgslF32(f32::NAN))?;
     writeln!(out, "    }}")?;
     writeln!(out, "    out0[row] = acc;")
 }
@@ -3460,30 +3506,31 @@ fn emit_wgsl_matmul<W: Write>(
     writeln!(out, "    let row: u32 = wg_id.y * TILE_M + lid.y;")?;
     writeln!(out, "    let col: u32 = wg_id.x * TILE_N + lid.x;")?;
     writeln!(out, "    var acc: f32 = 0.0;")?;
-    writeln!(out, "    for (var kb: u32 = 0u; kb < {k}u; kb = kb + TILE_K) {{")?;
-    writeln!(out, "        for (var tk: u32 = lid.x; tk < TILE_K; tk = tk + TILE_N) {{")?;
+    writeln!(out, "    for (var kb: u32 = 0u; kb < {k}u; ) {{")?;
+    writeln!(out, "        let k_len: u32 = min(TILE_K, {k}u - kb);")?;
+    writeln!(out, "        for (var tk: u32 = lid.x; tk < k_len; tk = tk + TILE_N) {{")?;
     writeln!(out, "            let a_idx: u32 = swizzle_sram_idx(lid.y, tk, TILE_K);")?;
     writeln!(
         out,
-        "            smem_a[a_idx] = select(0.0, in{lhs_slot}[row * {k}u + kb + tk], row < {m}u && (kb + tk) < {k}u);"
+        "            if (row < {m}u) {{ smem_a[a_idx] = in{lhs_slot}[row * {k}u + kb + tk]; }}"
     )?;
     writeln!(out, "        }}")?;
-    writeln!(out, "        for (var tk: u32 = lid.y; tk < TILE_K; tk = tk + TILE_M) {{")?;
+    writeln!(out, "        for (var tk: u32 = lid.y; tk < k_len; tk = tk + TILE_M) {{")?;
     writeln!(out, "            let b_idx: u32 = swizzle_sram_idx(tk, lid.x, TILE_N);")?;
     if transpose_rhs {
         writeln!(
             out,
-            "            smem_b[b_idx] = select(0.0, in{rhs_slot}[col * {k}u + kb + tk], col < {n}u && (kb + tk) < {k}u);"
+            "            if (col < {n}u) {{ smem_b[b_idx] = in{rhs_slot}[col * {k}u + kb + tk]; }}"
         )?;
     } else {
         writeln!(
             out,
-            "            smem_b[b_idx] = select(0.0, in{rhs_slot}[(kb + tk) * {n}u + col], (kb + tk) < {k}u && col < {n}u);"
+            "            if (col < {n}u) {{ smem_b[b_idx] = in{rhs_slot}[(kb + tk) * {n}u + col]; }}"
         )?;
     }
     writeln!(out, "        }}")?;
     writeln!(out, "        workgroupBarrier();")?;
-    writeln!(out, "        for (var tk: u32 = 0u; tk < TILE_K; tk = tk + 1u) {{")?;
+    writeln!(out, "        for (var tk: u32 = 0u; tk < k_len; tk = tk + 1u) {{")?;
     writeln!(out, "            let av: f32 = smem_a[swizzle_sram_idx(lid.y, tk, TILE_K)];")?;
     writeln!(out, "            let bv: f32 = smem_b[swizzle_sram_idx(tk, lid.x, TILE_N)];")?;
     if contract_fma {
@@ -3493,6 +3540,7 @@ fn emit_wgsl_matmul<W: Write>(
     }
     writeln!(out, "        }}")?;
     writeln!(out, "        workgroupBarrier();")?;
+    writeln!(out, "        kb = kb + k_len;")?;
     writeln!(out, "    }}")?;
     writeln!(out, "    if (row < {m}u && col < {n}u) {{ out0[row * {n}u + col] = acc; }}")
 }
@@ -3511,7 +3559,9 @@ fn emit_wgsl_elem_expr<W: Write>(
         ElemOp::Mul => write!(out, "({a} * {b})"),
         ElemOp::Scale(bits) => write!(out, "({a} * {})", WgslF32(f32::from_bits(bits))),
         ElemOp::Exp => write!(out, "exp({a})"),
-        ElemOp::NegInfMask => write!(out, "select({a}, -3.40282347e+38, {col} > {row})"),
+        ElemOp::NegInfMask => {
+            write!(out, "select({a}, {}, {col} > {row})", WgslF32(f32::NEG_INFINITY))
+        }
         ElemOp::Cast => write!(out, "{a}"),
     }
 }
@@ -3887,8 +3937,8 @@ fn emit_msl_looplet_iter<W: Write>(
                         if let (Some(ln), Some(rn)) =
                             (program.node(lhs), rhs.and_then(|r| program.node(r)))
                         {
-                            if expr_op == ElemOp::Mul
-                                && let (
+                            if let (
+                                    ElemOp::Mul,
                                     LoopletKind::Stepper {
                                         idx_slot: a_idx,
                                         val_slot: a_val,
@@ -3917,7 +3967,7 @@ fn emit_msl_looplet_iter<W: Write>(
                                         nnz: b_nnz,
                                         stride_hint: b_stride,
                                     },
-                                ) = (ln.kind, rn.kind)
+                                ) = (expr_op, ln.kind, rn.kind)
                             {
                                 let gallop = b_stride.max(1);
                                 out.write_str(
@@ -4261,8 +4311,8 @@ fn emit_wgsl_looplet_iter<W: Write>(
                         if let (Some(ln), Some(rn)) =
                             (program.node(lhs), rhs.and_then(|r| program.node(r)))
                         {
-                            if expr_op == ElemOp::Mul
-                                && let (
+                            if let (
+                                    ElemOp::Mul,
                                     LoopletKind::Stepper {
                                         idx_slot: a_idx,
                                         val_slot: a_val,
@@ -4291,7 +4341,7 @@ fn emit_wgsl_looplet_iter<W: Write>(
                                         nnz: b_nnz,
                                         stride_hint: b_stride,
                                     },
-                                ) = (ln.kind, rn.kind)
+                                ) = (expr_op, ln.kind, rn.kind)
                             {
                                 let gallop = b_stride.max(1);
                                 out.write_str(
@@ -4396,5 +4446,221 @@ fn emit_wgsl_looplet_scalar_expr<W: Write>(
         LoopletKind::Spike { .. } | LoopletKind::Switch { .. }
         | LoopletKind::Thunk { .. } | LoopletKind::Sequence { .. }
         | LoopletKind::Stepper { .. } | LoopletKind::Jumper { .. } => out.write_str("out0[idx]"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::Sink;
+    use blaze_own::{Erased, cap::String, testing::{Counting, TestHeap}};
+
+    #[test]
+    fn strided_reductions_dispatch_every_slice_and_mask_input_coordinates() {
+        assert_eq!(reduction_stride(Shape::d4(0, 1, 65536, 65536), 1).unwrap(), 1);
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            let mut graph = ComputeGraph::new();
+            let policy = NumericPolicy::STRICT;
+            let input = graph.input(0, Shape::d2(3, 65), ScalarTy::F32, policy);
+            let masked = graph.push_node(ComputeNode {
+                op: ComputeOp::FusedMapReduce {
+                    input, map_op: ElemOp::NegInfMask, reduce_op: MonoidOp::Min, axis: 0,
+                },
+                shape: Shape::d1(65),
+                ty: ScalarTy::F32,
+                policy,
+            });
+            graph.set_output(masked);
+            assert_eq!(msl_dispatch_grid(&graph, None), ([2, 1, 1], [64, 1, 1]));
+            let mut src = String::new();
+            for metal in [true, false] {
+                if metal {
+                    emit_compute_msl(&graph, None, "masked", &mut Sink(&mut src, alloc)).unwrap();
+                } else {
+                    emit_compute_wgsl(&graph, None, "masked", &mut Sink(&mut src, alloc)).unwrap();
+                    assert!(src.as_str().contains("bitcast<f32>(0x7f800000u | (arrayLength(&out0) & 0u))"));
+                    assert!(src.as_str().contains("bitcast<f32>(0xff800000u | (arrayLength(&out0) & 0u))"));
+                }
+                let bits = if metal { "as_type<uint>(acc)" } else { "bitcast<u32>(acc)" };
+                assert!(src.as_str().contains(bits));
+                assert!(src.as_str().contains("(mapped) & 0x7fffffffu) > 0x7f800000u"));
+                assert!(src.as_str().contains("0x7fc00000u"));
+                assert!(src.as_str().contains("else if (!(acc < mapped))"));
+                assert!(src.as_str().contains("acc = mapped;"));
+                assert!(src.as_str().contains("row >= 65u"));
+                assert!(src.as_str().contains("(row / 65u * 3u + col) * 65u + row % 65u"));
+                assert!(src.as_str().contains("mask_col > mask_row"));
+                src.clear();
+            }
+            let tensor = graph.input(1, Shape::d3(2, 3, 4), ScalarTy::F32, policy);
+            let reduced = graph.reduce(tensor, MonoidOp::Max, 1, policy);
+            graph.set_output(reduced);
+            emit_compute_wgsl(&graph, None, "maximum", &mut Sink(&mut src, alloc)).unwrap();
+            assert!(src.as_str().contains("else if (!(acc > mapped))"));
+            assert!(src.as_str().contains("row >= 8u"));
+            assert!(src.as_str().contains("(row / 4u * 3u + col) * 4u + row % 4u"));
+            src.free();
+            graph.free();
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn map_preserves_nan_bits_and_refuses_unsupported_casts_and_indices() {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            let mut graph = ComputeGraph::new();
+            let policy = NumericPolicy::STRICT;
+            let input = graph.input(0, Shape::d1(3), ScalarTy::F32, policy);
+            let scaled = graph.map_unary(input, ElemOp::Scale(0x7fc01234), policy);
+            graph.set_output(scaled);
+            let mut src = String::new();
+            emit_compute_msl(&graph, None, "scaled", &mut Sink(&mut src, alloc)).unwrap();
+            assert!(src.as_str().contains("as_type<float>(0x7fc01234u)"));
+            src.clear();
+            emit_compute_wgsl(&graph, None, "blaze_f32_bits", &mut Sink(&mut src, alloc)).unwrap();
+            assert!(src.as_str().contains("bitcast<f32>(0x7fc01234u | (arrayLength(&out0) & 0u))"));
+            assert_eq!(src.as_str().matches("fn blaze_f32_bits(").count(), 1);
+            src.clear();
+            let limit = graph.scale(input, f32::MAX, policy);
+            graph.set_output(limit);
+            emit_compute_wgsl(&graph, None, "limit", &mut Sink(&mut src, alloc)).unwrap();
+            assert!(src.as_str().contains("bitcast<f32>(0x7f7fffffu)"));
+            src.clear();
+            let cast = graph.cast(input, ScalarTy::I32, policy);
+            let large = graph.input(1, Shape::d2(65536, 65536), ScalarTy::F32, policy);
+            let sum = graph.reduce(large, MonoidOp::Add, 0, policy);
+            for output in [cast, large, sum] {
+                graph.set_output(output);
+                assert!(emit_compute_msl(&graph, None, "bad", &mut Sink(&mut src, alloc)).is_err());
+                assert!(emit_compute_wgsl(&graph, None, "bad", &mut Sink(&mut src, alloc)).is_err());
+                assert!(src.as_str().is_empty());
+            }
+            src.free();
+            graph.free();
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn split_fft_requires_complex_intermediate_storage() {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            for (shape, supported) in [
+                (Shape::d2(32, 64), true),
+                (Shape::d2(64, 64), false),
+                (Shape::d3(64, 64, 2), true),
+            ] {
+                let mut graph = ComputeGraph::new();
+                let policy = NumericPolicy::STRICT;
+                let input = graph.input(0, shape, ScalarTy::F32, policy);
+                let fft = graph.fft2d(input, false, policy);
+                graph.set_output(fft);
+                let mut src = String::new();
+                let msl = emit_compute_msl(&graph, None, "fft", &mut Sink(&mut src, alloc));
+                assert_eq!(msl.is_ok(), supported);
+                assert_eq!(src.as_str().is_empty(), !supported);
+                src.clear();
+                let wgsl = emit_compute_wgsl(&graph, None, "fft", &mut Sink(&mut src, alloc));
+                assert_eq!(wgsl.is_ok(), supported);
+                assert_eq!(src.as_str().is_empty(), !supported);
+                src.free();
+                graph.free();
+            }
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn attention_bounds_workgroup_storage_and_advances_by_remaining_rows() {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            let policy = NumericPolicy::FLASH_F32;
+            for head_dim in [1, 128, 4097] {
+                let mut graph = ComputeGraph::new();
+                let seq_len = if head_dim == 1 { u32::MAX } else { 65 };
+                let shape = Shape::d2(seq_len, head_dim);
+                let input = graph.input(0, shape, ScalarTy::F32, policy);
+                let output = graph.push_node(ComputeNode {
+                    op: ComputeOp::FusedFlashAttention {
+                        q: input, k: input, v: input, seq_len, head_dim, causal: false,
+                        tile_k: 64, scale_bits: 1.0_f32.to_bits(),
+                    },
+                    shape, ty: ScalarTy::F32, policy,
+                });
+                graph.set_output(output);
+                let mut src = String::new();
+                let wgsl = emit_compute_wgsl(&graph, None, "attention", &mut Sink(&mut src, alloc));
+                if head_dim == 4097 {
+                    assert!(wgsl.is_err() && src.as_str().is_empty());
+                } else {
+                    wgsl.unwrap();
+                    assert!(src.as_str().contains("kb = kb + tile_len;"));
+                    if head_dim == 128 {
+                        assert!(src.as_str().contains("const KV_TILE: u32 = 16u;"));
+                    }
+                }
+                src.clear();
+                let msl = emit_compute_msl(&graph, None, "attention", &mut Sink(&mut src, alloc));
+                if head_dim == 4097 {
+                    assert!(msl.is_err() && src.as_str().is_empty());
+                } else {
+                    msl.unwrap();
+                    if head_dim == 1 {
+                        assert!(src.as_str().contains("kb += tile_len;"));
+                    }
+                }
+                src.free();
+                graph.free();
+            }
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn wgsl_matmul_tile_matches_workgroup_coverage() {
+        let op = ComputeOp::MatMul {
+            lhs: ComputeNodeId(0), rhs: ComputeNodeId(1), m: 64, n: 32, k: 16, transpose_rhs: false,
+        };
+        let tile = GpuTileConfig {
+            tile_m: 64, tile_n: 32, tile_k: 256,
+            swizzle_bits: 0, swizzle_shift: 0, has_schedule: true,
+        }.wgsl_tile(op);
+        assert_eq!((tile.tile_m, tile.tile_n, tile.tile_k), (16, 16, 128));
+
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            let mut graph = ComputeGraph::new();
+            let policy = NumericPolicy::STRICT;
+            let a = graph.input(0, Shape::d2(17, 19), ScalarTy::F32, policy);
+            let b = graph.input(1, Shape::d2(19, 23), ScalarTy::F32, policy);
+            let product = graph.matmul(a, b, false, policy);
+            graph.set_output(product);
+            let mut src = String::new();
+            emit_compute_wgsl(&graph, None, "mm", &mut Sink(&mut src, alloc)).unwrap();
+            assert!(src.as_str().contains("min(TILE_K, 19u - kb)"));
+            assert!(src.as_str().contains("kb = kb + k_len;"));
+            assert!(src.as_str().contains("if (row < 17u) { smem_a[a_idx] = in0["));
+            assert!(src.as_str().contains("if (col < 23u) { smem_b[b_idx] = in1["));
+            assert!(!src.as_str().contains("select(0.0, in"));
+            src.clear();
+            emit_compute_msl(&graph, None, "mm", &mut Sink(&mut src, alloc)).unwrap();
+            assert!(src.as_str().contains("tk = tid.x; tk < k_len;"));
+            assert!(src.as_str().contains("kb += k_len;"));
+            src.free();
+            graph.free();
+        }
+        counting.assert_empty();
     }
 }

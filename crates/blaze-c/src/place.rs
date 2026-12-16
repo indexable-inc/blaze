@@ -35,7 +35,7 @@ impl Root {
 }
 
 /// A relative path that stays under its root: not empty, `/`-separated, no empty, `.` or `..`
-/// component, no leading `/`, no `\` and no NUL. Made only by [`RelPath::new`] (rule 76), so a
+/// component, no leading `/` or drive prefix, no `\` and no NUL. Made only by [`RelPath::new`] (rule 76), so a
 /// value of the type is a path that cannot escape its directory.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct RelPath<'t>(&'t str);
@@ -44,7 +44,7 @@ pub struct RelPath<'t>(&'t str);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PlaceError {
     Empty,
-    /// Starts with `/`: a path of the machine.
+    /// Starts with `/` or a Windows drive prefix, including drive-relative paths.
     Absolute,
     /// A `..` component at `at`: it would leave its root.
     Parent { at: u32 },
@@ -68,7 +68,10 @@ impl<'t> RelPath<'t> {
         if text.len() > RelPath::MOST {
             return Err(PlaceError::TooLong);
         }
-        if text.starts_with('/') {
+        // Joining a drive-relative path (even C:foo) can replace the selected root.
+        if text.starts_with('/')
+            || (text.as_bytes()[0].is_ascii_alphabetic() && text.as_bytes().get(1) == Some(&b':'))
+        {
             return Err(PlaceError::Absolute);
         }
         let position = |at: usize| u32::try_from(at).expect("under RelPath::MOST");
@@ -113,7 +116,7 @@ pub struct Dir<'t> {
 
 impl<'t> Dir<'t> {
     /// The path of `name` (an `#include`'s text, itself a [`RelPath`]) in this folder, written
-    /// into `out`. The result is a [`RelPath`] when both are: a join of two adds no `..`.
+    /// into `out`. The caller must check the joined length against [`RelPath::MOST`].
     pub fn join(self, name: RelPath<'_>, out: &mut String) using alloc: Alloc<'_> {
         out.clear();
         if let Some(dir) = self.path {

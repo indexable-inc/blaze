@@ -91,10 +91,10 @@ impl core::fmt::Debug for ImportError<'_> {
 
 impl Drop for ImportError<'_> {
     fn drop(&mut self) {
-        if let Self::Front { place, alloc, .. } = self
-            && let Some((_, path)) = take_option(place)
-        {
-            path.drop_with(*alloc);
+        if let Self::Front { place, alloc, .. } = self {
+            if let Some((_, path)) = take_option(place) {
+                path.drop_with(*alloc);
+            }
         }
     }
 }
@@ -188,7 +188,7 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
                 let path = RelPath::new(self.probe.as_str()).expect("a join of two RelPaths");
                 Some(ImportEffect::Read { place: Place { root: self.probe_root, path } })
             }
-            _ => None,
+            ImportState::Waiting | ImportState::Done | ImportState::Failed => None,
         }
     }
 
@@ -216,7 +216,7 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
                 let place = Place { root: self.probe_root, path };
                 self.reads.as_mut().expect("kept until done").push(place, None).map_err(ImportError::Reads)?;
                 self.dir += 1;
-                if self.probe_next() {
+                if self.probe_next()? {
                     return Ok(());
                 }
                 let stepped = self.front_mut().step(now, FrontInput::Missing);
@@ -266,18 +266,21 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
 
     /// Starts the probe of folder `self.dir` of the front end's ask; `false` when the search has
     /// no such folder.
-    fn probe_next(&mut self) -> bool {
+    fn probe_next(&mut self) -> Result<bool, ImportError<'a>> {
         let front = self.front.as_ref().expect("kept until done");
         let Some(FrontEffect::Read { name, search }) = front.next_effect() else {
-            return false;
+            return Ok(false);
         };
         let Some(dir) = search.get(self.dir) else {
-            return false;
+            return Ok(false);
         };
         with alloc = self.alloc { dir.join(name, &mut self.probe); }
+        if let Err(error) = RelPath::new(self.probe.as_str()) {
+            return Err(self.front_error(FrontError { file: None, at: 0, fault: FrontFault::Path(error) }));
+        }
         self.probe_root = dir.root;
         self.state = ImportState::Probing;
-        true
+        Ok(true)
     }
 
     /// After the front end was stepped: probe its new ask, wait for it, or finish.
@@ -286,7 +289,7 @@ impl<'a, #[blaze::linear] F: CFrontEnd<'a>> Import<'a, F> {
         match state {
             FrontState::Reading => {
                 self.dir = 0;
-                if self.probe_next() {
+                if self.probe_next()? {
                     return Ok(());
                 }
                 // An ask with no folder to search: answered at once, and it is no read.

@@ -1,11 +1,12 @@
 //! Low-level Objective-C runtime, CoreFoundation, IOSurface, Metal, and POSIX FFI wrappers
-//! for arm64 macOS.
+//! for macOS.
 //!
 //! # ARM64 ABI contract
 //! On Apple Silicon (arm64 macOS), `objc_msgSend` MUST be invoked by transmuting its symbol
 //! address to the exact non-variadic `unsafe extern "C" fn(Id, Sel, ...)` signature for each
 //! call so floating-point (`f64`), struct (`MtlSize`), `u8`/`bool`, `u32`, and pointer
-//! arguments land in the exact AAPCS64 registers (and struct returns use `x8`).
+//! arguments land in the exact AAPCS64 registers. Indirect results use `x8`,
+//! while homogeneous floating-point aggregates such as CGRect return in FP registers.
 
 use core::ffi::{CStr, c_char, c_int, c_uint, c_void};
 
@@ -67,6 +68,8 @@ unsafe extern "C" {
     pub(crate) fn objc_getClass(name: *const c_char) -> Id;
     pub(crate) fn sel_registerName(name: *const c_char) -> Sel;
     pub(crate) fn objc_msgSend();
+    #[cfg(target_arch = "x86_64")]
+    fn objc_msgSend_stret();
     pub(crate) fn objc_autoreleasePoolPush() -> *mut c_void;
     pub(crate) fn objc_autoreleasePoolPop(pool: *mut c_void);
     pub(crate) fn objc_retain(obj: Id) -> Id;
@@ -215,16 +218,28 @@ pub(crate) unsafe fn release(obj: Id) {
     unsafe { objc_release(obj) };
 }
 
-/// Sends a 0-argument Objective-C message with exact arm64 AAPCS64 signature.
+// All return types here are scalars, pointers, or naturally aligned C records.
+// On x86_64 the large records (MTLSize and MTLAccelerationStructureSizes) put
+// the hidden result pointer before self. On arm64 objc_msgSend handles both
+// indirect results in x8 and direct returns such as CGRect in d0..d3.
+#[inline]
+fn message_entry<R>() -> *const () {
+    #[cfg(target_arch = "x86_64")]
+    if core::mem::size_of::<R>() > 16 {
+        return objc_msgSend_stret as *const ();
+    }
+    objc_msgSend as *const ()
+}
+
+/// Sends a 0-argument Objective-C message with the platform's Objective-C ABI.
 ///
 /// # Safety
 /// `obj` and `selector` must be valid for an Objective-C method with ABI signature `(Id, Sel) -> R`.
 #[inline]
 pub(crate) unsafe fn msg0<R>(obj: Id, selector: Sel) -> R {
-    // SAFETY: Transmuting `objc_msgSend` to the exact non-variadic `extern "C" fn` signature
-    // matches the arm64 macOS Objective-C dispatch ABI.
+    // SAFETY: The entry point and exact non-variadic signature match the result ABI.
     let f: unsafe extern "C" fn(Id, Sel) -> R =
-        unsafe { core::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { core::mem::transmute(message_entry::<R>()) };
     // SAFETY: Caller guarantees `obj` and `selector` match the `(Id, Sel) -> R` method signature.
     unsafe { f(obj, selector) }
 }
@@ -235,9 +250,9 @@ pub(crate) unsafe fn msg0<R>(obj: Id, selector: Sel) -> R {
 /// `obj`, `selector`, and `a1` must match an Objective-C method with ABI `(Id, Sel, A1) -> R`.
 #[inline]
 pub(crate) unsafe fn msg1<A1, R>(obj: Id, selector: Sel, a1: A1) -> R {
-    // SAFETY: Exact non-variadic `objc_msgSend` signature for arm64 AAPCS64.
+    // SAFETY: The entry point and exact non-variadic signature match the result ABI.
     let f: unsafe extern "C" fn(Id, Sel, A1) -> R =
-        unsafe { core::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { core::mem::transmute(message_entry::<R>()) };
     // SAFETY: Caller guarantees `obj`, `selector`, and `a1` match the target method signature.
     unsafe { f(obj, selector, a1) }
 }
@@ -248,9 +263,9 @@ pub(crate) unsafe fn msg1<A1, R>(obj: Id, selector: Sel, a1: A1) -> R {
 /// `obj`, `selector`, and `(a1, a2)` must match an Objective-C method with ABI `(Id, Sel, A1, A2) -> R`.
 #[inline]
 pub(crate) unsafe fn msg2<A1, A2, R>(obj: Id, selector: Sel, a1: A1, a2: A2) -> R {
-    // SAFETY: Exact non-variadic `objc_msgSend` signature for arm64 AAPCS64.
+    // SAFETY: The entry point and exact non-variadic signature match the result ABI.
     let f: unsafe extern "C" fn(Id, Sel, A1, A2) -> R =
-        unsafe { core::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { core::mem::transmute(message_entry::<R>()) };
     // SAFETY: Caller guarantees `obj`, `selector`, and arguments match the target method signature.
     unsafe { f(obj, selector, a1, a2) }
 }
@@ -261,9 +276,9 @@ pub(crate) unsafe fn msg2<A1, A2, R>(obj: Id, selector: Sel, a1: A1, a2: A2) -> 
 /// `obj`, `selector`, and `(a1, a2, a3)` must match an Objective-C method with ABI `(Id, Sel, A1, A2, A3) -> R`.
 #[inline]
 pub(crate) unsafe fn msg3<A1, A2, A3, R>(obj: Id, selector: Sel, a1: A1, a2: A2, a3: A3) -> R {
-    // SAFETY: Exact non-variadic `objc_msgSend` signature for arm64 AAPCS64.
+    // SAFETY: The entry point and exact non-variadic signature match the result ABI.
     let f: unsafe extern "C" fn(Id, Sel, A1, A2, A3) -> R =
-        unsafe { core::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { core::mem::transmute(message_entry::<R>()) };
     // SAFETY: Caller guarantees `obj`, `selector`, and arguments match the target method signature.
     unsafe { f(obj, selector, a1, a2, a3) }
 }
@@ -281,9 +296,9 @@ pub(crate) unsafe fn msg4<A1, A2, A3, A4, R>(
     a3: A3,
     a4: A4,
 ) -> R {
-    // SAFETY: Exact non-variadic `objc_msgSend` signature for arm64 AAPCS64.
+    // SAFETY: The entry point and exact non-variadic signature match the result ABI.
     let f: unsafe extern "C" fn(Id, Sel, A1, A2, A3, A4) -> R =
-        unsafe { core::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { core::mem::transmute(message_entry::<R>()) };
     // SAFETY: Caller guarantees `obj`, `selector`, and arguments match the target method signature.
     unsafe { f(obj, selector, a1, a2, a3, a4) }
 }
@@ -305,9 +320,9 @@ pub(crate) unsafe fn msg7<A1, A2, A3, A4, A5, A6, A7, R>(
     a6: A6,
     a7: A7,
 ) -> R {
-    // SAFETY: Exact non-variadic `objc_msgSend` signature for arm64 AAPCS64.
+    // SAFETY: The entry point and exact non-variadic signature match the result ABI.
     let f: unsafe extern "C" fn(Id, Sel, A1, A2, A3, A4, A5, A6, A7) -> R =
-        unsafe { core::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { core::mem::transmute(message_entry::<R>()) };
     // SAFETY: Caller guarantees `obj`, `selector`, and arguments match the target method signature.
     unsafe { f(obj, selector, a1, a2, a3, a4, a5, a6, a7) }
 }

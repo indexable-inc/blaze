@@ -201,6 +201,25 @@ impl SharedSwizzleOperands {
     }
 }
 
+// OpEntryPoint encodes a NUL-terminated literal immediately before the interface IDs.
+// An interior NUL can turn the remaining name words into interface IDs.
+fn validate_entry_name(name: &str) -> Result<(), LowerGpuError> {
+    if name.is_empty() || name.as_bytes().contains(&0) {
+        return Err(LowerGpuError::Emit(blaze_gpu_emit::LowerGpuError::UnsupportedOperation {
+            what: "GPU entry name must be nonempty and contain no NUL bytes",
+        }));
+    }
+    Ok(())
+}
+
+#[test]
+fn entry_name_cannot_terminate_before_the_interface() {
+    assert!(validate_entry_name("kernel_0").is_ok());
+    assert!(validate_entry_name("").is_err());
+    assert!(validate_entry_name("dot\0more").is_err());
+    assert!(validate_entry_name("dot\0").is_err());
+}
+
 /// Lowers a verified [`BoundKernel`] directly into a structured RVSDG [`AirGpuModule`] encoding:
 /// - Global device buffer parameters `(A, B, C)` + constant uniform parameter (`dims/scale`) +
 ///   workgroup-shared SRAM tiles `(sh_a, sh_b)`.
@@ -212,6 +231,7 @@ pub fn lower_bound_kernel_to_gpu_air(
     kernel: &BoundKernel,
     entry_name: &'static str,
 ) -> Result<AirGpuModule, LowerGpuError> using alloc: Alloc<'_> {
+    validate_entry_name(entry_name)?;
     let cfg = kernel.config();
     let target = kernel.target();
     if cfg.tile_m == 0

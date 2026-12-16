@@ -38,13 +38,22 @@ const MTL_COMMAND_BUFFER_STATUS_COMPLETED: usize = 4;
 pub const MTL_INSTANCE_OPTION_OPAQUE: u32 = 1 << 2;
 
 /// `MTLAccelerationStructureSizes` returned by `-[MTLDevice accelerationStructureSizesWithDescriptor:]`.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct MtlAccelSizes {
     acceleration_structure_size: usize,
     build_scratch_buffer_size: usize,
     refit_scratch_buffer_size: usize,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl MtlAccelSizes {
+    fn fits_build(self, destination: usize, scratch: usize) -> bool {
+        self.acceleration_structure_size != 0
+            && self.acceleration_structure_size <= destination
+            && self.build_scratch_buffer_size <= scratch
+    }
 }
 
 /// Exact 64-byte ABI match for `MTLAccelerationStructureInstanceDescriptor` on macOS arm64.
@@ -66,6 +75,43 @@ pub struct MtlInstanceDescriptor {
 const _: () = {
     assert!(core::mem::size_of::<MtlInstanceDescriptor>() == 64);
 };
+
+// The final word of each index or instance record selects a vertex or BLAS.
+// Inspect only the submitted prefix, even if the allocation has trailing padding.
+#[cfg(any(target_os = "macos", test))]
+fn valid_indices(bytes: &[u8], count: usize, stride: usize, limit: usize) -> bool {
+    if stride < 4 || count == 0 || count > bytes.len() / stride {
+        return false;
+    }
+    bytes[..count * stride].chunks_exact(stride).all(|record| {
+        let i = stride - 4;
+        let index = u32::from_ne_bytes([record[i], record[i + 1], record[i + 2], record[i + 3]]);
+        (index as usize) < limit
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn validate_triangles(
+    vertex_bytes: usize,
+    vertex_stride: usize,
+    indices: &[u8],
+    triangle_count: usize,
+) -> Result<(), SiliconError> {
+    if vertex_bytes < 12 || vertex_stride < 12 || vertex_stride % 4 != 0 {
+        return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+            "BLAS requires float3 vertices and a multiple-of-four stride of at least 12 bytes",
+        )));
+    }
+    let vertex_count = 1 + (vertex_bytes - 12) / vertex_stride;
+    if triangle_count > indices.len() / 12
+        || !valid_indices(indices, triangle_count * 3, 4, vertex_count)
+    {
+        return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+            "BLAS requires nonempty, complete triangles with in-bounds vertex indices",
+        )));
+    }
+    Ok(())
+}
 
 impl MtlInstanceDescriptor {
     /// Constructs an opaque instance descriptor with an identity 4×3 transform.
@@ -206,11 +252,9 @@ impl MetalDevice {
                 "Metal GPU reports supportsRaytracing == false",
             )));
         }
-        if triangle_count == 0 || vertex_stride < 12 {
-            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
-                "build_triangle_blas requires triangle_count > 0 and vertex_stride >= 12",
-            )));
-        }
+        validate_triangles(
+            vertex_buf.len_bytes(), vertex_stride, index_buf.as_slice::<u8>(), triangle_count,
+        )?;
 
         let _pool = AutoreleasePool::new();
         let desc = Self::make_triangle_blas_descriptor(
@@ -253,11 +297,9 @@ impl MetalDevice {
                 "Metal GPU reports supportsRaytracing == false",
             )));
         }
-        if triangle_count == 0 || vertex_stride < 12 {
-            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
-                "build_compacted_triangle_blas requires triangle_count > 0 and vertex_stride >= 12",
-            )));
-        }
+        validate_triangles(
+            vertex_buf.len_bytes(), vertex_stride, index_buf.as_slice::<u8>(), triangle_count,
+        )?;
 
         let _pool = AutoreleasePool::new();
         let desc = Self::make_triangle_blas_descriptor(
@@ -510,12 +552,6 @@ impl MetalDevice {
                 "Metal GPU reports supportsRaytracing == false",
             )));
         }
-        if blases.is_empty() || instance_count == 0 {
-            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
-                "build_instance_tlas requires non-empty blases and instance_count > 0",
-            )));
-        }
-
         let _pool = AutoreleasePool::new();
         let desc = self.make_tlas_descriptor(blases, instance_buf, instance_count)?;
 
@@ -544,12 +580,12 @@ impl MetalDevice {
         }
 
         let scratch_len = sizes.build_scratch_buffer_size.max(64);
-        let scratch = self.new_buffer_shared(scratch_len)?;
         let tlas = MetalAccelStruct {
             raw,
             size_bytes: sizes.acceleration_structure_size,
             scratch_bytes: scratch_len,
         };
+        let scratch = self.new_buffer_shared(scratch_len)?;
         self.encode_and_wait_accel_build(tlas.raw, desc, &scratch)?;
         Ok((tlas, scratch))
     }
@@ -579,7 +615,22 @@ impl MetalDevice {
         instance_count: usize,
         scratch: &MetalBuffer,
     ) -> Result<(), SiliconError> {
+        if core::ptr::eq(instance_buf, scratch) || blases.iter().any(|blas| core::ptr::eq(*blas, tlas)) {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "TLAS rebuild cannot use its destination or scratch storage as input",
+            )));
+        }
         let desc = self.make_tlas_descriptor(blases, instance_buf, instance_count)?;
+        // The rebuild may describe more instances than the original allocation.
+        // SAFETY: `desc` is the live Metal instance descriptor for this build.
+        let sizes: MtlAccelSizes = unsafe {
+            msg1(self.raw_device(), sel(c"accelerationStructureSizesWithDescriptor:"), desc)
+        };
+        if !sizes.fits_build(tlas.size_bytes(), scratch.len_bytes()) {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "TLAS rebuild requires sufficient destination and scratch storage",
+            )));
+        }
         // SAFETY: `cmd_buf` is a live `id<MTLCommandBuffer>`.
         let enc: Id = unsafe { msg0(cmd_buf, sel(c"accelerationStructureCommandEncoder")) };
         if enc.is_null() {
@@ -610,6 +661,16 @@ impl MetalDevice {
         instance_buf: &MetalBuffer,
         instance_count: usize,
     ) -> Result<Id, SiliconError> {
+        if !valid_indices(
+            instance_buf.as_slice::<u8>(),
+            instance_count,
+            core::mem::size_of::<MtlInstanceDescriptor>(),
+            blases.len(),
+        ) {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "TLAS requires nonempty, complete instances with in-bounds BLAS indices",
+            )));
+        }
         let inst_cls = cls(c"MTLInstanceAccelerationStructureDescriptor");
         if inst_cls.is_null() {
             return Err(SiliconError::MetalUnavailable(ErrorMsg::from_str_trunc(
@@ -734,4 +795,35 @@ impl MetalDevice {
         }
         Ok(())
     }
+}
+
+#[test]
+fn blas_checks_complete_triangles_and_last_strided_vertex() {
+    let mut indices = [0u8; 13];
+    indices[8..12].copy_from_slice(&2u32.to_ne_bytes());
+    assert!(validate_triangles(44, 16, &indices, 1).is_ok());
+    assert!(validate_triangles(43, 16, &indices, 1).is_err());
+    assert!(validate_triangles(44, 13, &indices, 1).is_err());
+    assert!(validate_triangles(44, 16, &indices[..11], 1).is_err());
+    assert!(validate_triangles(44, 16, &indices, usize::MAX).is_err());
+    assert!(validate_triangles(44, 16, &indices, 0).is_err());
+}
+
+#[test]
+fn tlas_checks_every_instance_and_rebuild_capacity() {
+    let mut instances = [0u8; 128];
+    instances[124..].copy_from_slice(&1u32.to_ne_bytes());
+    assert!(valid_indices(&instances, 1, 64, 1));
+    assert!(!valid_indices(&instances, 2, 64, 1));
+    assert!(valid_indices(&instances, 2, 64, 2));
+    assert!(!valid_indices(&instances[..127], 2, 64, 2));
+    assert!(!valid_indices(&instances, usize::MAX, 64, 2));
+    let sizes = MtlAccelSizes {
+        acceleration_structure_size: 256,
+        build_scratch_buffer_size: 128,
+        refit_scratch_buffer_size: 0,
+    };
+    assert!(sizes.fits_build(256, 128));
+    assert!(!sizes.fits_build(255, 128));
+    assert!(!sizes.fits_build(256, 127));
 }

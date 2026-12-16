@@ -546,9 +546,35 @@ fn graph_format_markers_and_readback_ring_slot_math() {
             assert_ne!(r_slot, w, "read slot must never alias in-flight write slot");
         }
     }
-    // Refuses in_flight_depth >= N which would alias the active write slot.
+    // Zero and a full revolution both select the active write slot.
+    assert_eq!(ReadbackRing::<Vec4Pod, 4>::read_slot_index(10, 0), None);
+    assert_eq!(ReadbackRing::<Vec4Pod, 0>::read_slot_index(10, 0), None);
     assert_eq!(ReadbackRing::<Vec4Pod, 4>::read_slot_index(10, 4), None);
     assert_eq!(ReadbackRing::<Vec4Pod, 4>::read_slot_index(10, 5), None);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn typed_initialization_accepts_nonzero_values() {
+    use core::num::NonZeroU32;
+
+    #[derive(Clone, Copy)]
+    struct Marker(NonZeroU32);
+    impl Default for Marker {
+        fn default() -> Self {
+            Self(NonZeroU32::MIN)
+        }
+    }
+
+    let Ok(metal) = MetalDevice::system_default() else {
+        // The sandbox can block device discovery.
+        return;
+    };
+    let values = [NonZeroU32::MIN, NonZeroU32::MAX];
+    let buffer = metal.new_typed_buffer_from_slice(&values).expect("typed copy");
+    assert_eq!(buffer.as_slice(), &values);
+    let ring = ReadbackRing::<Marker, 4>::new(&metal, 2).expect("typed defaults");
+    assert_eq!(ring.read_latest_sync(0)[1].0, NonZeroU32::MIN);
 }
 
 #[cfg(target_os = "macos")]

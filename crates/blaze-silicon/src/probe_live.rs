@@ -17,7 +17,7 @@ use blaze_hw_probe::{
     calibrate_profile,
 };
 
-use crate::error::SiliconError;
+use crate::error::{ErrorMsg, SiliconError};
 use crate::metal::{MetalDevice, MetalDeviceInfo, MetalDispatchTiming, MetalLanguageVersion};
 
 const KIB: usize = 1024;
@@ -52,9 +52,11 @@ const SRAM_CHASE_STEPS: u64 = 65_536;
 const L2_WORKING_SET: usize = 256 * KIB;
 const L2_CHASE_STEPS: u64 = 16_384;
 const DRAM_WORKING_SET: usize = 16 * MIB;
-const DRAM_CHASE_STEPS: u64 = 8_192;
 /// 128-byte Apple Silicon cache-line stride in `u32` elements (`128 / 4 = 32`).
 const CACHE_LINE_U32_STRIDE: usize = 32;
+// Every dispatch restarts at zero. Traverse the entire cycle so warmup and
+// timed runs don't repeatedly hit the same cache-resident prefix.
+const DRAM_CHASE_STEPS: u64 = (DRAM_WORKING_SET / (CACHE_LINE_U32_STRIDE * 4)) as u64;
 
 /// Metal 4.0 Neural Accelerator (`mpp::tensor_ops::matmul2d`) roofline probe parameters:
 /// `4096×4096×4096` GEMM = `2 * 4096^3 = 137,438,953,472` ops.
@@ -513,8 +515,13 @@ pub struct LiveMetalProbeReport {
 }
 
 #[inline]
-fn effective_elapsed_ns(timing: MetalDispatchTiming) -> u64 {
-    if timing.gpu_elapsed_ns > 0 { timing.gpu_elapsed_ns } else { timing.host_elapsed_ns.max(1) }
+fn gpu_elapsed_ns(timing: MetalDispatchTiming) -> Result<u64, SiliconError> {
+    if timing.gpu_elapsed_ns == 0 {
+        return Err(SiliconError::ProbeCalibrationFailed(ErrorMsg::from_str_trunc(
+            "Metal probe completed without a measurable GPU duration",
+        )));
+    }
+    Ok(timing.gpu_elapsed_ns)
 }
 
 #[inline]
@@ -564,9 +571,8 @@ pub fn probe_metal4_neural_accel(device: &MetalDevice) -> Result<(f64, f64), Sil
     for _ in 0..NA_TIMED_RUNS {
         let t =
             device.dispatch_root(&fp16_kernel, &fp16_root, &fp16_resident, fp16_tgs, fp16_tpg)?;
-        fp16_best_ns = fp16_best_ns.min(effective_elapsed_ns(t));
+        fp16_best_ns = fp16_best_ns.min(gpu_elapsed_ns(t)?);
     }
-    let fp16_best_ns = fp16_best_ns.max(1);
     let peak_na_fp16_tflops = (NA_TOTAL_OPS as f64) / ((fp16_best_ns as f64) * 1_000.0);
 
     // Release FP16 buffers before allocating INT8/INT32 buffers to bound peak footprint.
@@ -606,9 +612,8 @@ pub fn probe_metal4_neural_accel(device: &MetalDevice) -> Result<(f64, f64), Sil
     for _ in 0..NA_TIMED_RUNS {
         let t =
             device.dispatch_root(&int8_kernel, &int8_root, &int8_resident, int8_tgs, int8_tpg)?;
-        int8_best_ns = int8_best_ns.min(effective_elapsed_ns(t));
+        int8_best_ns = int8_best_ns.min(gpu_elapsed_ns(t)?);
     }
-    let int8_best_ns = int8_best_ns.max(1);
     let peak_na_int8_tops = (NA_TOTAL_OPS as f64) / ((int8_best_ns as f64) * 1_000.0);
 
     Ok((peak_na_fp16_tflops, peak_na_int8_tops))
@@ -655,9 +660,8 @@ pub fn probe_metal4_fp32_relaxed(device: &MetalDevice) -> Result<f64, SiliconErr
     for _ in 0..NA_FP32_RLX_TIMED_RUNS {
         let t =
             device.dispatch_root(&fp32_kernel, &fp32_root, &fp32_resident, fp32_tgs, fp32_tpg)?;
-        fp32_best_ns = fp32_best_ns.min(effective_elapsed_ns(t));
+        fp32_best_ns = fp32_best_ns.min(gpu_elapsed_ns(t)?);
     }
-    let fp32_best_ns = fp32_best_ns.max(1);
     let peak_na_fp32_relaxed_tflops = (NA_TOTAL_OPS as f64) / ((fp32_best_ns as f64) * 1_000.0);
 
     // Release 3 × 64 MiB FP32 buffers immediately to keep peak footprint bounded.
@@ -706,10 +710,10 @@ pub fn probe_metal_gpu(device: &MetalDevice) -> Result<LiveMetalProbeReport, Sil
     let mut dispatch_samples = [0u64; DISPATCH_ITERS];
     for slot in &mut dispatch_samples {
         let t = device.dispatch_buffers(&noop_kernel, &noop_bufs, [1, 1, 1], [1, 1, 1])?;
-        *slot = effective_elapsed_ns(t);
+        *slot = gpu_elapsed_ns(t)?;
     }
     dispatch_samples.sort_unstable();
-    let dispatch_overhead_ns = dispatch_samples[DISPATCH_ITERS / 2].max(1);
+    let dispatch_overhead_ns = dispatch_samples[DISPATCH_ITERS / 2];
     measurements[meas_len] = ProbeMeasurement {
         kind: ProbeKind::LaunchOverhead,
         elapsed_ns: dispatch_overhead_ns,
@@ -751,9 +755,8 @@ pub fn probe_metal_gpu(device: &MetalDevice) -> Result<LiveMetalProbeReport, Sil
         for _ in 0..3 {
             let t =
                 device.dispatch_buffers(&triad_kernel, &bufs, [groups, 1, 1], [triad_tg, 1, 1])?;
-            best_ns = best_ns.min(effective_elapsed_ns(t));
+            best_ns = best_ns.min(gpu_elapsed_ns(t)?);
         }
-        let best_ns = best_ns.max(1);
         let bytes_moved = (ws as u64).saturating_mul(3);
         let gbps = (bytes_moved as f64) / (best_ns as f64);
         if gbps > peak_bandwidth_gbps {
@@ -801,9 +804,8 @@ pub fn probe_metal_gpu(device: &MetalDevice) -> Result<LiveMetalProbeReport, Sil
     for _ in 0..FP32_RUNS {
         let t =
             device.dispatch_buffers(&fp32_kernel, &fp32_bufs, [fp32_groups, 1, 1], [fp32_tg, 1, 1])?;
-        fp32_best_ns = fp32_best_ns.min(effective_elapsed_ns(t));
+        fp32_best_ns = fp32_best_ns.min(gpu_elapsed_ns(t)?);
     }
-    let fp32_best_ns = fp32_best_ns.max(1);
     let fp32_total_flops = fp32_actual_threads.saturating_mul(FP32_FLOPS_PER_THREAD);
     let peak_fp32_tflops = (fp32_total_flops as f64) / ((fp32_best_ns as f64) * 1_000.0);
 
@@ -832,9 +834,8 @@ pub fn probe_metal_gpu(device: &MetalDevice) -> Result<LiveMetalProbeReport, Sil
     let mut sram_best_ns = u64::MAX;
     for _ in 0..3 {
         let t = device.dispatch_buffers(&sram_kernel, &sram_bufs, [1, 1, 1], [1, 1, 1])?;
-        sram_best_ns = sram_best_ns.min(effective_elapsed_ns(t));
+        sram_best_ns = sram_best_ns.min(gpu_elapsed_ns(t)?);
     }
-    let sram_best_ns = sram_best_ns.max(1);
     let sram_latency_ns = (sram_best_ns as f64) / (SRAM_CHASE_STEPS as f64);
     measurements[meas_len] = ProbeMeasurement {
         kind: ProbeKind::LatencyLadder { working_set_bytes: (SRAM_PERM_LEN * 4) as u64 },
@@ -856,9 +857,8 @@ pub fn probe_metal_gpu(device: &MetalDevice) -> Result<LiveMetalProbeReport, Sil
     let mut l2_best_ns = u64::MAX;
     for _ in 0..3 {
         let t = device.dispatch_buffers(&dram_kernel, &l2_bufs, [1, 1, 1], [1, 1, 1])?;
-        l2_best_ns = l2_best_ns.min(effective_elapsed_ns(t));
+        l2_best_ns = l2_best_ns.min(gpu_elapsed_ns(t)?);
     }
-    let l2_best_ns = l2_best_ns.max(1);
     measurements[meas_len] = ProbeMeasurement {
         kind: ProbeKind::LatencyLadder { working_set_bytes: L2_WORKING_SET as u64 },
         elapsed_ns: l2_best_ns,
@@ -869,7 +869,7 @@ pub fn probe_metal_gpu(device: &MetalDevice) -> Result<LiveMetalProbeReport, Sil
     drop(l2_chain);
 
     let mut dram_chain = device.new_buffer_shared(DRAM_WORKING_SET)?;
-    let dram_slots = DRAM_WORKING_SET / (CACHE_LINE_U32_STRIDE * 4);
+    let dram_slots = DRAM_CHASE_STEPS as usize;
     fill_full_period_cycle(dram_chain.as_mut_slice::<u32>(), dram_slots, CACHE_LINE_U32_STRIDE);
     chase_params.as_mut_slice::<u32>()[0] = DRAM_CHASE_STEPS as u32;
     let dram_bufs = [&dram_chain, &chase_out, &chase_params];
@@ -877,9 +877,8 @@ pub fn probe_metal_gpu(device: &MetalDevice) -> Result<LiveMetalProbeReport, Sil
     let mut dram_best_ns = u64::MAX;
     for _ in 0..3 {
         let t = device.dispatch_buffers(&dram_kernel, &dram_bufs, [1, 1, 1], [1, 1, 1])?;
-        dram_best_ns = dram_best_ns.min(effective_elapsed_ns(t));
+        dram_best_ns = dram_best_ns.min(gpu_elapsed_ns(t)?);
     }
-    let dram_best_ns = dram_best_ns.max(1);
     let dram_latency_ns = (dram_best_ns as f64) / (DRAM_CHASE_STEPS as f64);
     measurements[meas_len] = ProbeMeasurement {
         kind: ProbeKind::LatencyLadder { working_set_bytes: DRAM_WORKING_SET as u64 },
@@ -922,9 +921,8 @@ pub fn probe_metal_gpu(device: &MetalDevice) -> Result<LiveMetalProbeReport, Sil
     for _ in 0..MATRIX_RUNS {
         let t =
             device.dispatch_buffers(&mat_kernel, &mat_bufs, [mat_groups, 1, 1], [mat_tg, 1, 1])?;
-        mat_best_ns = mat_best_ns.min(effective_elapsed_ns(t));
+        mat_best_ns = mat_best_ns.min(gpu_elapsed_ns(t)?);
     }
-    let mat_best_ns = mat_best_ns.max(1);
     let mat_total_flops = mat_actual_simdgroups.saturating_mul(MATRIX_FLOPS_PER_SIMDGROUP);
     let peak_matrix_tflops = (mat_total_flops as f64) / ((mat_best_ns as f64) * 1_000.0);
     drop(mat_in);
@@ -961,9 +959,8 @@ pub fn probe_metal_gpu(device: &MetalDevice) -> Result<LiveMetalProbeReport, Sil
     for _ in 0..SFU_RUNS {
         let t =
             device.dispatch_buffers(&sfu_kernel, &sfu_bufs, [sfu_groups, 1, 1], [sfu_tg, 1, 1])?;
-        sfu_best_ns = sfu_best_ns.min(effective_elapsed_ns(t));
+        sfu_best_ns = sfu_best_ns.min(gpu_elapsed_ns(t)?);
     }
-    let sfu_best_ns = sfu_best_ns.max(1);
     let sfu_total_ops = sfu_actual_threads.saturating_mul(SFU_OPS_PER_THREAD);
     let peak_sfu_gexp2_per_sec = (sfu_total_ops as f64) / (sfu_best_ns as f64);
     drop(sfu_in);
@@ -1016,4 +1013,25 @@ pub fn probe_metal_gpu(device: &MetalDevice) -> Result<LiveMetalProbeReport, Sil
         dram_latency_ns,
         sram_latency_ns,
     })
+}
+
+#[test]
+fn probe_rejects_missing_gpu_time_even_with_a_host_duration() {
+    let mut timing = MetalDispatchTiming { gpu_elapsed_ns: 0, host_elapsed_ns: 500 };
+    assert!(matches!(gpu_elapsed_ns(timing), Err(SiliconError::ProbeCalibrationFailed(_))));
+    timing.gpu_elapsed_ns = 100;
+    assert_eq!(gpu_elapsed_ns(timing).unwrap(), 100);
+}
+
+#[test]
+fn dram_chase_covers_the_reported_working_set() {
+    assert_eq!(DRAM_CHASE_STEPS as usize * CACHE_LINE_U32_STRIDE * 4, DRAM_WORKING_SET);
+    let mut chain = [0u32; 16 * CACHE_LINE_U32_STRIDE];
+    fill_full_period_cycle(&mut chain, 16, CACHE_LINE_U32_STRIDE);
+    let mut index = 0;
+    for step in 1..=16 {
+        index = chain[index] as usize;
+        assert_eq!(index % CACHE_LINE_U32_STRIDE, 0);
+        assert_eq!(index == 0, step == 16);
+    }
 }

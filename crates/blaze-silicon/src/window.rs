@@ -11,10 +11,12 @@ use core::ffi::{CStr, c_char, c_void};
 
 use crate::error::{ErrorMsg, SiliconError};
 use crate::metal::{MetalBuffer, MetalDevice, MetalKernel, MetalTexture2d};
+#[cfg(target_os = "macos")]
+use crate::metal::{METAL_COMPUTE_BUFFER_SLOTS, MetalInFlightCmd, commit_command, validate_dispatch};
 use crate::rt::MetalAccelStruct;
 #[cfg(target_os = "macos")]
 use crate::objc::{
-    self, AutoreleasePool, Id, MtlSize, RTLD_NOW_GLOBAL, Sel, cls, msg0, msg1, msg2, msg3, msg4,
+    self, AutoreleasePool, Id, MtlSize, RTLD_NOW_GLOBAL, cls, msg0, msg1, msg2, msg3, msg4,
     ns_string_from_str, release, retain, sel,
 };
 
@@ -33,6 +35,7 @@ const COREGRAPHICS_PATH: &CStr =
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
+    fn pthread_main_np() -> core::ffi::c_int;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 }
 
@@ -73,6 +76,53 @@ pub struct RtComputePass<'a> {
     pub tlas: Option<(usize, &'a MetalAccelStruct)>,
     pub threadgroups: [usize; 3],
     pub threads_per_tg: [usize; 3],
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn validate_slots<const N: usize>(
+    slots: impl Iterator<Item = usize>,
+    kind: &str,
+) -> Result<(), SiliconError> {
+    let mut occupied = [false; N];
+    for slot in slots {
+        if slot >= N || occupied[slot] {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
+                "Metal {kind} slot {slot} is duplicated or outside 0..{N}"
+            ))));
+        }
+        occupied[slot] = true;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+impl RtComputePass<'_> {
+    fn validate(&self) -> Result<(), SiliconError> {
+        validate_dispatch(
+            self.threadgroups,
+            self.threads_per_tg,
+            self.kernel.max_total_threads_per_threadgroup(),
+        )?;
+        // A TLAS shares the buffer table. Read, write and drawable textures
+        // share a single argument table, regardless of shader access mode.
+        validate_slots::<METAL_COMPUTE_BUFFER_SLOTS>(
+            self.buffers.iter().map(|b| b.0).chain(self.tlas.map(|t| t.0)),
+            "buffer",
+        )?;
+        validate_slots::<128>(
+            self.read_textures.iter().chain(self.write_textures).map(|t| t.0)
+                .chain(self.bind_drawable_slot),
+            "texture",
+        )
+    }
+}
+
+#[test]
+fn rt_bindings_reject_overwritten_and_out_of_range_slots() {
+    assert!(validate_slots::<31>([0, 30].into_iter(), "buffer").is_ok());
+    assert!(validate_slots::<31>([31].into_iter(), "buffer").is_err());
+    assert!(validate_slots::<128>([0, 127, 0].into_iter(), "texture").is_err());
+    assert!(validate_slots::<128>([usize::MAX].into_iter(), "texture").is_err());
 }
 
 /// Single-pass ray-tracing presentation descriptor passed to [`LiveMetalWindow::present_rt_frame`].
@@ -221,47 +271,63 @@ const fn held_key_bit(kc: u16) -> u32 {
     }
 }
 
-/// AAPCS64 scalar-flattened `objc_msgSend` for `initWithContentRect:styleMask:backing:defer:`.
-///
-/// On Apple Silicon arm64, passing a 4-`f64` `CGRect` HFA uses `d0..d3` and the remaining integer
-/// arguments use `x2..x4` — identical at the register level to passing `(f64, f64, f64, f64, usize, usize, u8)`.
-///
-/// # Safety
-/// `obj` must be a valid freshly allocated `NSWindow` receiver and `s` must be the
-/// `initWithContentRect:styleMask:backing:defer:` selector matching arm64 AAPCS64 register layout.
+// CGRect is passed in floating-point registers on arm64 and on the stack
+// on x86_64. Let the platform ABI classify the complete aggregate.
 #[cfg(target_os = "macos")]
-#[inline]
-unsafe fn msg_init_window_rect(
-    obj: Id,
-    s: Sel,
+#[repr(C)]
+struct CGPoint {
     x: f64,
     y: f64,
-    w: f64,
-    h: f64,
-    style: usize,
-    backing: usize,
-    defer: u8,
-) -> Id {
-    let f: unsafe extern "C" fn(Id, Sel, f64, f64, f64, f64, usize, usize, u8) -> Id =
-        // SAFETY: `objc_msgSend` is the Objective-C runtime message dispatcher; arm64 AAPCS64
-        // maps `CGRect` HFA into `d0..d3` identically to 4 scalar `f64` parameters.
-        unsafe { core::mem::transmute(objc::objc_msgSend as *const ()) };
-    // SAFETY: Caller guarantees `obj` and `s` are valid for `initWithContentRect:styleMask:backing:defer:`.
-    unsafe { f(obj, s, x, y, w, h, style, backing, defer) }
 }
 
-/// AAPCS64 scalar-flattened `objc_msgSend` for `setDrawableSize:` (`CGSize` = 2 `f64`s in `d0..d1`).
-///
-/// # Safety
-/// `obj` must be a valid Objective-C receiver responding to `s` with a `CGSize` parameter.
 #[cfg(target_os = "macos")]
-#[inline]
-unsafe fn msg_set_cgsize(obj: Id, s: Sel, w: f64, h: f64) {
-    let f: unsafe extern "C" fn(Id, Sel, f64, f64) =
-        // SAFETY: arm64 AAPCS64 maps `CGSize` HFA into `d0..d1` identically to 2 scalar `f64` parameters.
-        unsafe { core::mem::transmute(objc::objc_msgSend as *const ()) };
-    // SAFETY: Caller guarantees `obj` and `s` are valid for a `CGSize` setter.
-    unsafe { f(obj, s, w, h) }
+#[repr(C)]
+struct CGSize {
+    width: f64,
+    height: f64,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct CGRect {
+    origin: CGPoint,
+    size: CGSize,
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn foundation_rect_round_trip_uses_native_aggregate_abi() {
+    let _pool = AutoreleasePool::new();
+    let class = cls(c"NSValue");
+    assert!(!class.is_null());
+    let rect = CGRect {
+        origin: CGPoint { x: 1.5, y: -2.5 },
+        size: CGSize { width: 640.0, height: 480.0 },
+    };
+    // SAFETY: NSValue boxes an NSRect (CGRect on 64-bit macOS) by value.
+    let value: Id = unsafe { msg1(class, sel(c"valueWithRect:"), rect) };
+    assert!(!value.is_null());
+    // SAFETY: The boxed rect is live in this pool and returns an NSRect by value.
+    let result: CGRect = unsafe { msg0(value, sel(c"rectValue")) };
+    assert_eq!((result.origin.x, result.origin.y), (1.5, -2.5));
+    assert_eq!((result.size.width, result.size.height), (640.0, 480.0));
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn off_main_window_open_is_rejected_before_appkit() {
+    // SAFETY: libSystem exposes this thread query without preconditions.
+    if unsafe { pthread_main_np() } == 1 {
+        return;
+    }
+    let Ok(metal) = MetalDevice::system_default() else {
+        // Metal discovery can be blocked by the test sandbox.
+        return;
+    };
+    assert!(matches!(
+        LiveMetalWindow::open(&metal, "off-main", 64, 64),
+        Err(SiliconError::InvalidArgument(_))
+    ));
 }
 
 /// Non-blocking input snapshot returned by [`LiveMetalWindow::poll_events`].
@@ -346,7 +412,7 @@ pub struct LiveMetalWindow {
     #[cfg(target_os = "macos")]
     layer: Id,
     #[cfg(target_os = "macos")]
-    in_flight: [Id; FRAME_RING_LEN],
+    in_flight: [Option<MetalInFlightCmd>; FRAME_RING_LEN],
     ring_cursor: usize,
     #[cfg(target_os = "macos")]
     left_down: bool,
@@ -361,6 +427,30 @@ pub struct LiveMetalWindow {
     color_mode: WindowColorMode,
     width_px: u32,
     height_px: u32,
+}
+
+// Return the slot only after its previous submission stops reading shared
+// memory. Keep the command in the ring until presentation collects its result.
+#[cfg(any(test, target_os = "macos"))]
+fn acquire_slot<T>(
+    ring: &[Option<T>; FRAME_RING_LEN],
+    cursor: usize,
+    wait: impl FnOnce(&T),
+) -> usize {
+    if let Some(command) = &ring[cursor] {
+        wait(command);
+    }
+    cursor
+}
+
+#[test]
+fn frame_slot_waits_only_for_its_previous_submission() {
+    let ring = [Some(42), None, Some(99)];
+    let mut waited = None;
+    assert_eq!(acquire_slot(&ring, 1, |_| panic!("warmup slot")), 1);
+    assert_eq!(acquire_slot(&ring, 2, |&id| waited = Some(id)), 2);
+    assert_eq!(waited, Some(99));
+    assert_eq!(ring[2], Some(99));
 }
 
 /// Loads `CoreGraphics.framework` via `dlopen`/`dlsym`, creates an extended-linear Display P3
@@ -463,6 +553,12 @@ impl LiveMetalWindow {
         height_pts: u32,
         mode: WindowColorMode,
     ) -> Result<Self, SiliconError> {
+        // SAFETY: libSystem exposes this thread query without preconditions.
+        if unsafe { pthread_main_np() } != 1 {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "AppKit windows must be created on the main thread",
+            )));
+        }
         // SAFETY: `dlopen` on system AppKit & QuartzCore frameworks is idempotent.
         let appkit = unsafe { objc::dlopen(APPKIT_PATH.as_ptr(), RTLD_NOW_GLOBAL) };
         let quartz = unsafe { objc::dlopen(QUARTZCORE_PATH.as_ptr(), RTLD_NOW_GLOBAL) };
@@ -496,16 +592,22 @@ impl LiveMetalWindow {
             msg0::<()>(app, sel(c"finishLaunching"));
         }
 
+        let title = ns_string_from_str(title);
+        if title.is_null() {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "failed to create NSString for the window title",
+            )));
+        }
         // SAFETY: `alloc` + `initWithContentRect:styleMask:backing:defer:` returns an owned (+1) `NSWindow*`.
         let win_alloc: Id = unsafe { msg0(win_cls, sel(c"alloc")) };
         let window: Id = unsafe {
-            msg_init_window_rect(
+            msg4(
                 win_alloc,
                 sel(c"initWithContentRect:styleMask:backing:defer:"),
-                120.0,
-                120.0,
-                f64::from(width_pts),
-                f64::from(height_pts),
+                CGRect {
+                    origin: CGPoint { x: 120.0, y: 120.0 },
+                    size: CGSize { width: f64::from(width_pts), height: f64::from(height_pts) },
+                },
                 NS_WINDOW_STYLE_MASK_DEFAULT,
                 NS_BACKING_STORE_BUFFERED,
                 0u8,
@@ -517,11 +619,20 @@ impl LiveMetalWindow {
             )));
         }
 
+        // SAFETY: The initialized window owns its content view.
+        let content_view: Id = unsafe { msg0(window, sel(c"contentView")) };
+        if content_view.is_null() {
+            // SAFETY: Balance the +1 window before it has been shown.
+            unsafe { release(window) };
+            return Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+                "NSWindow contentView returned nil",
+            )));
+        }
         // SAFETY: Configure window title, release behavior, mouse-moved delivery, centering, and Retina backing view.
         let scale: f64 = unsafe {
             msg1::<u8, ()>(window, sel(c"setReleasedWhenClosed:"), 0);
             msg1::<u8, ()>(window, sel(c"setAcceptsMouseMovedEvents:"), 1);
-            msg1::<Id, ()>(window, sel(c"setTitle:"), ns_string_from_str(title));
+            msg1::<Id, ()>(window, sel(c"setTitle:"), title);
             msg0::<()>(window, sel(c"center"));
             msg0::<f64>(window, sel(c"backingScaleFactor"))
         };
@@ -565,16 +676,14 @@ impl LiveMetalWindow {
 
         // SAFETY: Attach `CAMetalLayer` to `contentView`, set scale/size, and present window.
         unsafe {
-            let content_view: Id = msg0(window, sel(c"contentView"));
             msg1::<u8, ()>(content_view, sel(c"setWantsLayer:"), 1);
             msg1::<Id, ()>(content_view, sel(c"setLayer:"), layer);
             // Set `contentsScale` and `drawableSize` after attaching `layer` so AppKit does not reset them.
             msg1::<f64, ()>(layer, sel(c"setContentsScale:"), effective_scale);
-            msg_set_cgsize(
+            msg1::<CGSize, ()>(
                 layer,
                 sel(c"setDrawableSize:"),
-                f64::from(width_px),
-                f64::from(height_px),
+                CGSize { width: f64::from(width_px), height: f64::from(height_px) },
             );
 
             msg1::<Id, ()>(window, sel(c"makeKeyAndOrderFront:"), core::ptr::null_mut());
@@ -585,7 +694,7 @@ impl LiveMetalWindow {
             app,
             window,
             layer,
-            in_flight: [core::ptr::null_mut(); FRAME_RING_LEN],
+            in_flight: core::array::from_fn(|_| None),
             ring_cursor: 0,
             left_down: false,
             held_keys: 0,
@@ -634,7 +743,14 @@ impl LiveMetalWindow {
     /// per-frame `[MetalBuffer; FRAME_RING_LEN]` uniform/instance rings without CPU/GPU hazards.
     #[inline]
     pub fn ring_slot(&self) -> usize {
-        self.ring_cursor
+        #[cfg(target_os = "macos")]
+        {
+            acquire_slot(&self.in_flight, self.ring_cursor, MetalInFlightCmd::wait_until_completed)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.ring_cursor
+        }
     }
 
     /// Reads `-[NSScreen maximumExtendedDynamicRangeColorComponentValue]` (`f32`, e.g. `16.0` on
@@ -671,8 +787,11 @@ impl LiveMetalWindow {
     #[cfg(target_os = "macos")]
     pub fn set_title(&self, title: &str) {
         let _pool = AutoreleasePool::new();
-        // SAFETY: `self.window` is a live `NSWindow*`.
-        unsafe { msg1::<Id, ()>(self.window, sel(c"setTitle:"), ns_string_from_str(title)) };
+        let title = ns_string_from_str(title);
+        if !title.is_null() {
+            // SAFETY: The window and title are live through the call.
+            unsafe { msg1::<Id, ()>(self.window, sel(c"setTitle:"), title) };
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -959,27 +1078,16 @@ impl LiveMetalWindow {
             )));
         }
 
+        for pass in passes {
+            pass.validate()?;
+        }
         let _pool = AutoreleasePool::new();
         let slot = self.ring_cursor;
 
-        // Collect hardware GPU timing from frame `N - FRAME_RING_LEN` (already completed 2 frames ago).
-        let mut last_gpu_elapsed_ns = 0u64;
-        if !self.in_flight[slot].is_null() {
-            let old_cmd = self.in_flight[slot];
-            // SAFETY: Wait only on frame `N - 3` before reusing `slot` so CPU and GPU stay fully
-            // pipelined across all 3 swapchain drawables with zero pipeline bubble.
-            unsafe { msg0::<()>(old_cmd, sel(c"waitUntilCompleted")) };
-            // SAFETY: `-GPUStartTime` returns `CFTimeInterval` (`f64` in `d0`).
-            let start_s: f64 = unsafe { msg0(old_cmd, sel(c"GPUStartTime")) };
-            // SAFETY: `-GPUEndTime` returns `CFTimeInterval` (`f64` in `d0`).
-            let end_s: f64 = unsafe { msg0(old_cmd, sel(c"GPUEndTime")) };
-            if end_s > start_s && start_s > 0.0 {
-                last_gpu_elapsed_ns = ((end_s - start_s) * 1e9) as u64;
-            }
-            // SAFETY: Releasing our retained (+1) command buffer reference for `slot`.
-            unsafe { release(old_cmd) };
-            self.in_flight[slot] = core::ptr::null_mut();
-        }
+        let last_gpu_elapsed_ns = match self.in_flight[slot].take() {
+            Some(command) => command.wait_and_finish_optional_timing()?.gpu_elapsed_ns,
+            None => 0,
+        };
 
         // SAFETY: `-nextDrawable` acquires the next swapchain `id<CAMetalDrawable>` (paces to 120 Hz).
         let drawable: Id = unsafe { msg0(self.layer, sel(c"nextDrawable")) };
@@ -989,7 +1097,9 @@ impl LiveMetalWindow {
         // SAFETY: `-texture` returns the backing `id<MTLTexture>` of the drawable; sync live dimensions.
         let texture: Id = unsafe { msg0(drawable, sel(c"texture")) };
         if texture.is_null() {
-            return Ok(FramePresentTiming { last_gpu_elapsed_ns, presented: false });
+            return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
+                "CAMetalDrawable texture returned nil",
+            )));
         }
         // SAFETY: `-width` and `-height` return `NSUInteger` (`usize`) on live `id<MTLTexture>`.
         let tex_w: usize = unsafe { msg0(texture, sel(c"width")) };
@@ -1030,14 +1140,14 @@ impl LiveMetalWindow {
                 )));
             }
             let tg_size = MtlSize {
-                width: pass.threadgroups[0].max(1),
-                height: pass.threadgroups[1].max(1),
-                depth: pass.threadgroups[2].max(1),
+                width: pass.threadgroups[0],
+                height: pass.threadgroups[1],
+                depth: pass.threadgroups[2],
             };
             let tpg_size = MtlSize {
-                width: pass.threads_per_tg[0].max(1),
-                height: pass.threads_per_tg[1].max(1),
-                depth: pass.threads_per_tg[2].max(1),
+                width: pass.threads_per_tg[0],
+                height: pass.threads_per_tg[1],
+                depth: pass.threads_per_tg[2],
             };
             // SAFETY: Binding compiled pipeline state, buffers, read/write private textures,
             // optional swapchain drawable texture, optional TLAS + BLAS residency, and dispatching.
@@ -1103,12 +1213,10 @@ impl LiveMetalWindow {
             }
         }
 
-        // SAFETY: Present swapchain drawable, commit `cmd_buf`, and retain it in ring `slot`.
-        unsafe {
-            msg1::<Id, ()>(cmd_buf, sel(c"presentDrawable:"), drawable);
-            msg0::<()>(cmd_buf, sel(c"commit"));
-            self.in_flight[slot] = retain(cmd_buf);
-        }
+        // SAFETY: The drawable is live and all command encoders have ended.
+        unsafe { msg1::<Id, ()>(cmd_buf, sel(c"presentDrawable:"), drawable) };
+        // SAFETY: Transfer the uncommitted command to the ring for completion and release.
+        self.in_flight[slot] = Some(unsafe { commit_command(cmd_buf, objc::monotonic_ns()) });
         self.ring_cursor = (slot + 1) % FRAME_RING_LEN;
 
         Ok(FramePresentTiming { last_gpu_elapsed_ns, presented: true })
@@ -1162,15 +1270,9 @@ impl Drop for LiveMetalWindow {
         if self.cursor_locked {
             self.set_cursor_locked(false);
         }
-        // SAFETY: Drain all in-flight ring command buffers and release owned AppKit/QuartzCore handles.
+        // MetalInFlightCmd waits before releasing the retained command.
         for cmd in &mut self.in_flight {
-            if !cmd.is_null() {
-                // SAFETY: `*cmd` is a retained (+1) `id<MTLCommandBuffer>`.
-                unsafe { msg0::<()>(*cmd, sel(c"waitUntilCompleted")) };
-                // SAFETY: Releasing retained (+1) command buffer reference.
-                unsafe { release(*cmd) };
-                *cmd = core::ptr::null_mut();
-            }
+            drop(cmd.take());
         }
         // SAFETY: Close owned `NSWindow*` and release `CAMetalLayer*` and `NSWindow*`.
         unsafe {
@@ -1201,6 +1303,7 @@ impl MetalDevice {
             )));
         }
         for pass in passes {
+            pass.validate()?;
             if pass.bind_drawable_slot.is_some() {
                 return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
                     "dispatch_rt_passes_headless does not support bind_drawable_slot",
@@ -1237,14 +1340,14 @@ impl MetalDevice {
                 )));
             }
             let tg_size = MtlSize {
-                width: pass.threadgroups[0].max(1),
-                height: pass.threadgroups[1].max(1),
-                depth: pass.threadgroups[2].max(1),
+                width: pass.threadgroups[0],
+                height: pass.threadgroups[1],
+                depth: pass.threadgroups[2],
             };
             let tpg_size = MtlSize {
-                width: pass.threads_per_tg[0].max(1),
-                height: pass.threads_per_tg[1].max(1),
-                depth: pass.threads_per_tg[2].max(1),
+                width: pass.threads_per_tg[0],
+                height: pass.threads_per_tg[1],
+                depth: pass.threads_per_tg[2],
             };
             // SAFETY: Binding compiled pipeline state, buffers, read/write textures, optional TLAS
             // + BLAS residency, and dispatching compute threadgroups on `enc`.
@@ -1307,19 +1410,9 @@ impl MetalDevice {
             }
         }
 
-        // SAFETY: Commit and wait synchronously on `cmd_buf`, then query hardware GPU timestamps.
-        let gpu_ns = unsafe {
-            msg0::<()>(cmd_buf, sel(c"commit"));
-            msg0::<()>(cmd_buf, sel(c"waitUntilCompleted"));
-            let start_s: f64 = msg0(cmd_buf, sel(c"GPUStartTime"));
-            let end_s: f64 = msg0(cmd_buf, sel(c"GPUEndTime"));
-            if end_s > start_s && start_s > 0.0 {
-                ((end_s - start_s) * 1e9) as u64
-            } else {
-                0
-            }
-        };
-        Ok(gpu_ns)
+        // SAFETY: All command encoders have ended and this command is uncommitted.
+        let command = unsafe { commit_command(cmd_buf, objc::monotonic_ns()) };
+        Ok(command.wait_and_finish_optional_timing()?.gpu_elapsed_ns)
     }
 
     /// Refuses cleanly on non-macOS hosts.

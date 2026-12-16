@@ -12,6 +12,7 @@ use crate::vec::{IVec2, IVec3, IVec4, UVec2, UVec3, UVec4, Vec2, Vec3, Vec4};
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::ops::Deref;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Which stage an entry point is.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -376,7 +377,7 @@ pub const fn check(e: &EntryDesc) {
     if let Stage::Compute { x, y, z } = e.stage {
         assert!(x > 0 && y > 0 && z > 0, "a kernel's workgroup has at least one thread on each axis");
         assert!(
-            (x as u64) * (y as u64) * (z as u64) <= MAX_THREADS as u64,
+            x <= MAX_THREADS / y / z,
             "a kernel's workgroup holds at most 1024 threads (Metal's limit on every GPU family)"
         );
     }
@@ -397,7 +398,11 @@ pub const fn check(e: &EntryDesc) {
             (Stage::Vertex | Stage::Fragment, Kind::Texture2dWrite) => {
                 panic!("only a kernel (#[gpu::kernel]) writes a Texture2dWrite: a graphics stage's writes are its outputs")
             }
-            _ => {}
+            (Stage::Vertex, Kind::VertexIndex | Kind::InstanceIndex)
+            | (Stage::Fragment, Kind::Varyings(_))
+            | (Stage::Compute { .. }, Kind::Thread | Kind::RawOut { .. } | Kind::Texture2dWrite)
+            | (Stage::Vertex | Stage::Fragment | Stage::Compute { .. },
+               Kind::Uniform { .. } | Kind::Storage { .. } | Kind::Texture2d | Kind::Sampler | Kind::Tlas) => {}
         }
         i += 1;
     }
@@ -492,10 +497,12 @@ pub const fn sizes_slot(params: &[ParamDesc]) -> Option<Slot> {
         if let Kind::Storage { .. } | Kind::RawOut { .. } = params[i].kind {
             storage = true;
         }
-        if let Table::Buffer = params[i].slot.table
-            && params[i].slot.index + 1 > next
-        {
-            next = params[i].slot.index + 1;
+        if let Table::Buffer = params[i].slot.table {
+            let index = params[i].slot.index;
+            assert!(index < MAX_BUFFERS, "buffer slot exceeds Metal's table");
+            if index >= next {
+                next = index + 1;
+            }
         }
         i += 1;
     }
@@ -653,19 +660,22 @@ pub struct Thread {
     global: UVec3,
     local: UVec3,
     group: UVec3,
+    subgroup: u32,
 }
 
 impl Thread {
     #[inline]
-    pub(crate) const fn new(global: UVec3, local: UVec3, group: UVec3) -> Thread {
-        Thread { global, local, group }
+    pub(crate) const fn new(global: UVec3, local: UVec3, group: UVec3, threads: UVec3) -> Thread {
+        let subgroup = Self::linear_index(local, threads) / 32;
+        Thread { global, local, group, subgroup }
     }
 
     /// A Thread for this crate's tests; nothing else makes one outside the kernel ABI and CPU
     /// dispatcher.
     #[cfg(test)]
     pub(crate) fn new_for_tests(global: UVec3, local: UVec3, group: UVec3) -> Thread {
-        Self::new(global, local, group)
+        // Synthetic coordinates have no workgroup shape. Model a single row.
+        Thread { global, local, group, subgroup: local.x / 32 }
     }
 
     /// The thread's position in the whole grid (`SV_DispatchThreadID`): `group * threads + local`.
@@ -687,9 +697,17 @@ impl Thread {
     }
 
     /// Linear index of this thread within a workgroup of size `threads`.
+    /// Panics if the supplied dimensions overflow the GPU's 32-bit index.
     #[inline]
     pub const fn local_index(&self, threads: UVec3) -> usize {
-        ((self.local.z * threads.y + self.local.y) * threads.x + self.local.x) as usize
+        Self::linear_index(self.local, threads) as usize
+    }
+
+    const fn linear_index(local: UVec3, threads: UVec3) -> u32 {
+        let row = local.z.checked_mul(threads.y).expect("workgroup row overflow")
+            .checked_add(local.y).expect("workgroup row overflow");
+        row.checked_mul(threads.x).expect("workgroup index overflow")
+            .checked_add(local.x).expect("workgroup index overflow")
     }
 
     /// The workgroup's position in the grid (`SV_GroupID`), statically typed as
@@ -703,10 +721,10 @@ impl Thread {
     /// [`crate::spmd::SubgroupUniform`].
     ///
     /// Lowers to the hardware subgroup-ID built-in on device; on the CPU oracle, derives the
-    /// 32-lane subgroup index `self.local.x / 32`.
+    /// 32-lane subgroup index from the linear workgroup-local index.
     #[inline]
     pub const fn subgroup_id_uniform(&self) -> crate::spmd::SubgroupUniform<u32> {
-        crate::spmd::SubgroupUniform::from_raw(self.local.x / 32)
+        crate::spmd::SubgroupUniform::from_raw(self.subgroup)
     }
 
     /// The thread's global grid position (`SV_DispatchThreadID`), statically typed as per-lane
@@ -1027,7 +1045,8 @@ pub const fn mip_chain_texels(width: u32, height: u32, mip_levels: u32) -> usize
     let mut h = height;
     let mut i = 0u32;
     while i < mip_levels {
-        total += (w as usize) * (h as usize);
+        let level = (w as usize).checked_mul(h as usize).expect("texture mip size overflow");
+        total = total.checked_add(level).expect("texture mip chain size overflow");
         w = if (w >> 1) > 0 { w >> 1 } else { 1 };
         h = if (h >> 1) > 0 { h >> 1 } else { 1 };
         i += 1;
@@ -1048,7 +1067,7 @@ pub struct Texture2dWrite {
     width: u32,
     height: u32,
     ptr: *mut Vec4,
-    len: usize,
+    writing: AtomicBool,
 }
 
 /// Lifetime-bound host handle owning a mutable slice-backed [`Texture2dWrite`].
@@ -1059,7 +1078,7 @@ pub struct HostTexture2dWrite<'a> {
 
 // SAFETY: `HostTexture2dWrite` uniquely borrows `&'a mut [Vec4]` for host CPU execution.
 unsafe impl Send for HostTexture2dWrite<'_> {}
-// SAFETY: Compute threads write disjoint pixel coordinates; `Texture2dWrite::store` bounds-checks.
+// SAFETY: The only access to the borrowed pixels is through synchronized stores.
 unsafe impl Sync for HostTexture2dWrite<'_> {}
 
 impl Deref for HostTexture2dWrite<'_> {
@@ -1085,7 +1104,7 @@ impl Texture2dWrite {
                 width,
                 height,
                 ptr: pixels.as_mut_ptr(),
-                len: needed,
+                writing: AtomicBool::new(false),
             },
             _borrow: PhantomData,
         }
@@ -1097,17 +1116,80 @@ impl Texture2dWrite {
     pub fn store(&self, coord: UVec2, color: Vec4) {
         if coord.x < self.width && coord.y < self.height {
             let idx = (coord.y as usize) * (self.width as usize) + (coord.x as usize);
-            if idx < self.len {
-                // SAFETY: `idx < self.len` and `self.ptr` points to a live mutable slice of `self.len` `Vec4`s;
-                // compute invocations write disjoint pixel coordinates.
-                unsafe { self.ptr.add(idx).write(color) };
+            // Safe host callers may share a handle and target the very same pixel.
+            while self.writing.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+                core::hint::spin_loop();
             }
+            // SAFETY: Construction validates width * height against the borrowed slice.
+            // The bounds above put idx in that slice and the lock excludes other stores.
+            unsafe { self.ptr.add(idx).write(color) };
+            self.writing.store(false, Ordering::Release);
         }
     }
 }
 
 impl Param for &Texture2dWrite {
     const KIND: Kind = Kind::Texture2dWrite;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "workgroup index overflow")]
+    fn local_index_cannot_wrap_to_another_lane() {
+        use crate::vec::uvec3;
+        let zero = uvec3(0, 0, 0);
+        let thread = Thread::new_for_tests(zero, uvec3(1, 1, 0), zero);
+        let _ = thread.local_index(uvec3(u32::MAX, 2, 1));
+    }
+
+    #[test]
+    #[should_panic(expected = "at most 1024 threads")]
+    fn workgroup_volume_cannot_wrap_to_zero() {
+        check(&EntryDesc {
+            name: "oversized",
+            stage: Stage::Compute { x: 1 << 31, y: 1 << 31, z: 4 },
+            params: &[],
+            out: Out::Nothing,
+            sizes: None,
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "buffer slot exceeds")]
+    fn sizes_slot_cannot_wrap_into_a_resource_slot() {
+        let _ = sizes_slot(&[ParamDesc {
+            name: "src",
+            kind: Kind::Storage { stride: 4 },
+            slot: Slot { table: Table::Buffer, index: u32::MAX },
+        }]);
+    }
+
+    #[test]
+    #[should_panic(expected = "texture mip")]
+    fn mip_chain_rejects_unrepresentable_offsets() {
+        mip_chain_texels(u32::MAX, u32::MAX, 2);
+    }
+
+    #[test]
+    fn shared_host_stores_publish_whole_texels() {
+        let mut pixels = [Vec4::splat(0.0); 2];
+        let texture = Texture2dWrite::from_rgba32f_mut(2, 1, &mut pixels);
+        std::thread::scope(|scope| {
+            let shared = &texture;
+            for value in [1.0, 2.0] {
+                scope.spawn(move || {
+                    for _ in 0..1024 {
+                        shared.store(crate::vec::uvec2(1, 0), Vec4::splat(value));
+                    }
+                });
+            }
+        });
+        assert_eq!(pixels[0], Vec4::splat(0.0));
+        assert!(pixels[1] == Vec4::splat(1.0) || pixels[1] == Vec4::splat(2.0));
+    }
 }
 
 impl Param for &Sampler {

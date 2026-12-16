@@ -1435,7 +1435,8 @@ pub type RegionColumns = (RegionKind, RangeU32, RangeU32, RangeU32);
 pub struct AirGpuModule {
     /// Function descriptors.
     pub funcs: CompactVec<AirGpuFunc>,
-    /// CuTe storage contracts for shared-memory root bindings, keyed by parameter value.
+    /// CuTe storage contracts for shared-memory root bindings, strictly increasing by
+    /// parameter ID as required by the module verifier.
     pub shared_tiles: CompactVec<(ValId, CuteTileAnnotation)>,
     /// UTF-8 name pool for function identifiers.
     pub names: CompactString,
@@ -1487,7 +1488,11 @@ impl AirGpuModule {
 
     /// Returns the declared tile storage for a shared-memory parameter.
     pub fn shared_tile(&self, param: ValId) -> Option<CuteTileAnnotation> {
-        self.shared_tiles.as_slice().iter().find_map(|&(id, tile)| (id == param).then_some(tile))
+        let tiles = self.shared_tiles.as_slice();
+        match tiles.binary_search_by_key(&param.0, |(id, _)| id.0) {
+            Ok(index) => Some(tiles[index].1),
+            Err(_) => None,
+        }
     }
 
     /// Number of RVSDG nodes across all regions.
@@ -1950,4 +1955,31 @@ impl<'a> DropWith<Alloc<'a>> for AirGpuModule {
     fn drop_with(self, cx: Alloc<'a>) {
         with alloc = cx { self.free() }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn shared_tile_lookup_distinguishes_sparse_bindings() {
+    use blaze_own::{Erased, testing::{Counting, TestHeap}};
+
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        let mut module = AirGpuModule::new();
+        let tile = CuteTileAnnotation {
+            layout: CuteLayoutAnnotation::new_2d(1, 1, 1, 1),
+            swizzle: None,
+            shared_bytes: 4,
+        };
+        let padded = CuteTileAnnotation { shared_bytes: 16, ..tile };
+        module.shared_tiles.push((ValId(1), tile));
+        module.shared_tiles.push((ValId(7), padded));
+        assert_eq!(module.shared_tile(ValId(1)), Some(tile));
+        assert_eq!(module.shared_tile(ValId(7)), Some(padded));
+        for id in [0, 4, 8] {
+            assert_eq!(module.shared_tile(ValId(id)), None);
+        }
+        module.free();
+    }
+    counting.assert_empty();
 }
