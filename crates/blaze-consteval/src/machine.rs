@@ -3082,7 +3082,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 if sig.parent_count.checked_add(sig.own_count) != Some(args.len) {
                     return Err(malformed("function code hash argument count differs from signature"));
                 }
-                (sig.types, sig.inputs, sig.output, &[][..])
+                let captures: &[PTy] = &[];
+                (sig.types, sig.inputs, sig.output, captures)
             }
             Some(index) => {
                 let closure = world.closure(owner, index).ok_or(Stop::Refused(Refusal::Missing {
