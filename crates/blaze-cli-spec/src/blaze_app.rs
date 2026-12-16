@@ -761,7 +761,7 @@ const RUN_FLAGS: &[FlagSpec<'static>] = &[
     NO_PATCHES,
     FlagSpec {
         long: "jit",
-        help: "Run trusted local code in a single-use Windows ARM64 JIT process (requires --allow-all)",
+        help: "Use a single-use Windows ARM64 JIT process, confined unless --allow-all is set",
         ..
     },
     FlagSpec {
@@ -981,7 +981,7 @@ const RUN_OPTS: &[OptSpec<'static>] = &[
 
 const RUN_CMD: CommandSpec<'static> = CommandSpec {
     name: "run",
-    about: "Compile and run a program (Windows ARM64 can interpret pure programs or run trusted local code with --allow-all)",
+    about: "Compile and run a program (Windows ARM64 uses the interpreter or a confined local process by default, with no stdin or workspace access)",
     usage_args: "[dir] [options] [-- <program args>...]",
     flags: RUN_FLAGS,
     opts: RUN_OPTS,

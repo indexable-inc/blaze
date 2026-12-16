@@ -65,13 +65,45 @@ expect_abort --abort-ffi nounwind
 # the fetched toolchain. Inherited restrictions must survive --allow-all.
 test -s "$root/target/blaze-launcher.exe"
 cd "$root/crates/blaze-bootstrap/tests/windows-jit"
-jit=("$cli" run --jit --offline --allow-all --workers 1 -- "guest argument")
-status=0
-output=$(Blaze_Launch_Grants=restricted "${jit[@]}" 2>&1) || status=$?
-if [[ "$status" == 0 || "$status" == 42 || "$output" != *"cannot enforce inherited capability or grant restrictions"* ]]; then
-  echo "::error::unexpected inherited grant result ($status) '$output'" >&2
+reject_grants() {
+  local output status=0
+  output=$(Blaze_Launch_Grants=restricted "$@" 2>&1) || status=$?
+  if [[ "$status" == 0 || "$status" == 42 || "$output" != *"cannot enforce inherited capability or grant restrictions"* ]]; then
+    echo "::error::unexpected inherited grant result ($status) '${output:0:1024}'" >&2
+    exit 1
+  fi
+}
+
+# Plain run with no guest arguments must select the confined sibling too.
+confined_run() {
+  BLAZE_LAUNCHER='C:\..\invalid.exe' BLAZE_TEST_PARENT_ONLY=private "$cli" run --offline --workers 1 "$@"
+}
+output=$(confined_run)
+if [[ "${output//$'\r'/}" != "hello windows" ]]; then
+  echo "::error::unexpected default Windows run output '$output'" >&2
   exit 1
 fi
+
+cleanup=$'windows jit cleanup 1\nwindows jit cleanup 2'
+check_confined() {
+  local status=0 output fill bytes
+  local args=("$@" -- "guest argument" confined)
+  reject_grants "$cli" run --offline --workers 1 "${args[@]}"
+  output=$(confined_run "${args[@]}" 2>"$home/guest.stderr") || status=$?
+  # Capture both 96 KiB streams. Live CLI diagnostics can share stderr.
+  printf -v fill '%*s' $((96 * 1024)) ''
+  bytes=$(tr -cd '@' < "$home/guest.stderr" | wc -c)
+  if [[ "$status" != 42 || "${output//$'\r'/}" != "${fill// /o}$cleanup" || "$bytes" -lt "${#fill}" ]]; then
+    tr -d '@' < "$home/guest.stderr" >&2
+    echo "::error::confined Windows run $* exited $status, stdout ${#output} bytes, stderr $bytes guest bytes" >&2
+    exit 1
+  fi
+}
+check_confined
+check_confined --jit
+
+jit=("$cli" run --jit --offline --allow-all --workers 1 -- "guest argument")
+reject_grants "${jit[@]}"
 
 # An explicit launcher cannot silently fall back to the sibling. An absolute
 # path with a parent traversal fails Windows' local drive path validation.
@@ -84,7 +116,7 @@ fi
 
 status=0
 output=$("${jit[@]}") || status=$?
-if [[ "$status" != 42 || "${output//$'\r'/}" != $'windows jit cleanup 1\nwindows jit cleanup 2' ]]; then
+if [[ "$status" != 42 || "${output//$'\r'/}" != "$cleanup" ]]; then
   echo "::error::unexpected Windows JIT result ($status) '$output'" >&2
   exit 1
 fi

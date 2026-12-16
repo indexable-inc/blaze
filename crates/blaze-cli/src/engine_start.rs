@@ -402,10 +402,12 @@ pub(crate) fn command(
     if flags.aot_experimental || flags.release {
         return Err(CliError::Usage("--aot-experimental and --release are `blaze build`'s"));
     }
-    if flags.jit {
-        if command != Command::Run || !windows_run::on_host() {
-            return Err(CliError::Usage("explicit --jit on run requires a Windows ARM64 host"));
-        }
+    if flags.jit && (command != Command::Run || !windows_run::on_host()) {
+        return Err(CliError::Usage("explicit --jit on run requires a Windows ARM64 host"));
+    }
+    if command == Command::Run && windows_run::on_host()
+        && (flags.jit || (!flags.cap_allow_all && requested_run_mode(env)? != crate::fast_run::FastRunMode::ForceInproc))
+    {
         windows_run::check_jit_request(cx, &flags, env)?;
     }
     if flags.bundle.is_some() || flags.fast_dev {
@@ -759,18 +761,15 @@ pub(crate) fn command(
                     };
                     picked.and_then(|picked| {
                         if windows_run::on_host() {
-                            let local = windows_run::authorize_local_run(cx, &standing, &launch, flags.multi_target_count())?;
-                            if flags.jit {
-                                let Some(proof) = local else {
-                                    return Err(CliError::Usage("Windows ARM64 --jit requires --allow-all"));
-                                };
-                                return run_program_with(
+                            match windows_run::authorize_local_run(cx, &standing, &launch, flags.multi_target_count(), flags.jit)? {
+                                windows_run::Run::Interpreter => {}
+                                windows_run::Run::Jit(proof) => return run_program_with(
                                     cx, standing, &picked, &launch, crate::own_process::OwnOverrides::default(),
                                     phases, watch, Some(status_out), Some(proof),
-                                );
-                            }
-                            if let Some(local) = local {
-                                return windows_run::run_standalone(local, cx, standing, &picked, &launch, phases, watch, bg, status_out);
+                                ),
+                                windows_run::Run::Standalone(local) => return windows_run::run_standalone(
+                                    local, cx, standing, &picked, &launch, phases, watch, bg, status_out,
+                                ),
                             }
                         }
                         run_program(cx, standing, &picked, &launch, phases, watch, status_out)
@@ -2756,11 +2755,12 @@ fn run_program_with(
     phases: &mut Phases,
     watch: &dyn blaze_screen::Watch,
     status_out: Option<&crate::run_line::RunStatusOut<'_, '_>>,
-    windows_jit: Option<windows_run::Local<'_>>,
+    windows_jit: Option<windows_run::Jit<'_>>,
 ) -> Result<Status, CliError> {
     let mut overrides = crate::own_process::OwnOverrides {
         // jit-exec must re-enter its own embedded executable.
         launcher: match overrides_in.launcher {
+            _ if windows_jit.as_ref().is_some_and(windows_run::Jit::confined) => None,
             Some(exe) => Some(exe),
             None => requested_launcher(launch.env)?,
         },
@@ -3024,7 +3024,9 @@ fn run_program_with(
         status_out.set_launch(picked.package, picked.bin, launch.args);
     }
     // The command rejects forced in-process execution with --open before resolving targets.
-    let fast_mode = if launch.open == blaze_run::viewer::OpenExplore::Open {
+    let fast_mode = if launch.open == blaze_run::viewer::OpenExplore::Open
+        || windows_jit.as_ref().is_some_and(windows_run::Jit::explicit)
+    {
         crate::fast_run::FastRunMode::NativeOnly
     } else if overrides.launcher.is_some() {
         if requested_run_mode(launch.env)? == crate::fast_run::FastRunMode::ForceInproc {
@@ -3037,19 +3039,6 @@ fn run_program_with(
     let ran = (|| -> Result<u8, CliError> {
         use crate::run_parent::{Front, Gate};
         use blaze_ladder::front2::source::NamesSource;
-        if let Some(local) = windows_jit {
-            if !no_native_image || native_send.is_some() || warm_image || overrides.is_remote {
-                return Err(CliError::Usage("Windows ARM64 --jit requires a fresh local guest without native modules"));
-            }
-            let Some(hosted) = builder.for_windows_hosted() else {
-                return Err(CliError::Usage("Windows ARM64 --jit requires baseline code generation"));
-            };
-            let front = crate::run_parent::CommandFront::new(
-                root, &mut names, &mut ids, typed, hosted, heap, alloc, watch, &[],
-                crate::run_parent::command_make_watch(), None, backing_heads.clone(), None, impl_shelf,
-            );
-            return windows_run::run_jit(local, cx, launch, picked.bin, overrides.launcher, front, hosted, heap);
-        }
         let caps = launch.cap_flags;
         let mut policy = crate::fast_run::FastRunPolicy::with_mode(fast_mode);
         let mut fast_facts = crate::fast_run::FastRunProgramFacts {
@@ -3135,6 +3124,20 @@ fn run_program_with(
                 return Ok(u8::try_from(trap_code).unwrap_or(1).max(1));
             }
             crate::fast_run::FastRunExecution::HandoffToNative { reason, had_side_effects } => {
+                if let Some(jit) = windows_jit {
+                    if had_side_effects || !no_native_image || native_send.is_some() || warm_image || overrides.is_remote {
+                        return Err(CliError::Usage("Windows ARM64 JIT requires a fresh local guest without native modules or prior effects"));
+                    }
+                    let Some(hosted) = builder.for_windows_hosted() else {
+                        return Err(CliError::Usage("Windows ARM64 JIT requires baseline code generation"));
+                    };
+                    drop(air);
+                    let front = crate::run_parent::CommandFront::new(
+                        root, &mut names, &mut ids, typed, hosted, heap, alloc, watch, &[],
+                        crate::run_parent::command_make_watch(), None, backing_heads.clone(), None, impl_shelf,
+                    );
+                    return windows_run::run_jit(jit, cx, launch, picked.bin, overrides.launcher, front, hosted, heap);
+                }
                 let Some(today) = today else {
                     return Err(CliError::Usage(windows_run::REQUIRES_NATIVE));
                 };
