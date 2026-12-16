@@ -37,7 +37,7 @@
 //! `#[thread_local]` access thunk (`tlv_get_addr`, a few instructions after its first call on a
 //! thread). No snapshot is taken per allocation or per effect: snapshots are taken where time
 //! is already taken (a phase's mark, a pool task's two clock reads, a body's two), and one
-//! costs a copy of [`Cells`] (about 1.1 KB) and of the thread's [`Locks`] (about 1.7 KB:
+//! costs a copy of [`Cells`] (about 1.1 KB) and of the thread's [`Locks`] (about 2 KB:
 //! [`LOCK_ROWS`] rows, D171's lock waits) and one system call on macOS, two on Linux
 //! (`getrusage` and the perf group's `read`). Nothing of the meter enters a key or a record
 //! (rule 25): it has no serialized form.
@@ -278,6 +278,12 @@ pub struct Field {
     pub index: usize,
 }
 
+impl Field {
+    fn is_lock_count(self) -> bool {
+        self.group == Group::Counts && (self.index == Count::LockWaits as usize || self.index == Count::LockWaitNs as usize)
+    }
+}
+
 /// Whose counters a [`Meter`] read: the pair [`Meter::since`] subtracts must be one owner's.
 ///
 /// - `thread`: the thread's serial, given at its first snapshot from a process-wide counter
@@ -368,16 +374,25 @@ pub struct Waited {
     pub rows: [Option<WaitRow>; WAIT_ROWS],
     pub other_count: u64,
     pub other_ns: u64,
+    /// Live rows never move. Only an eviction changes a slot's generation.
+    #[doc(hidden)]
+    pub generations: [u64; WAIT_ROWS],
 }
 
 impl Waited {
-    pub const ZERO: Waited = Waited { rows: [None; WAIT_ROWS], other_count: 0, other_ns: 0 };
+    pub const ZERO: Waited = Waited { rows: [None; WAIT_ROWS], other_count: 0, other_ns: 0, generations: [0; WAIT_ROWS] };
 
     /// `count` waits of `ns` in all on `on` (`id`).
     pub fn charge(&mut self, on: &'static str, id: Option<u64>, count: u64, ns: u64) {
+        self.accumulate(WaitRow { on, id, count, ns }, u64::wrapping_add);
+    }
+
+    // Live counters use modular deltas. Sums of finished stretches must saturate.
+    fn accumulate(&mut self, incoming: WaitRow, add: fn(u64, u64) -> u64) {
+        let WaitRow { on, id, count, ns } = incoming;
         if let Some(row) = self.rows.iter_mut().flatten().find(|row| row.on == on && row.id == id) {
-            row.count = row.count.wrapping_add(count);
-            row.ns = row.ns.wrapping_add(ns);
+            row.count = add(row.count, count);
+            row.ns = add(row.ns, ns);
             return;
         }
         if let Some(free) = self.rows.iter_mut().find(|row| row.is_none()) {
@@ -394,40 +409,45 @@ impl Waited {
         match self.rows[least] {
             Some(row) if ns > row.ns => {
                 let at = least;
-                self.other_count = self.other_count.wrapping_add(row.count);
-                self.other_ns = self.other_ns.wrapping_add(row.ns);
+                self.other_count = add(self.other_count, row.count);
+                self.other_ns = add(self.other_ns, row.ns);
+                self.generations[at] = self.generations[at].wrapping_add(1);
                 self.rows[at] = Some(WaitRow { on, id, count, ns });
             }
             Some(_) | None => {
-                self.other_count = self.other_count.wrapping_add(count);
-                self.other_ns = self.other_ns.wrapping_add(ns);
+                self.other_count = add(self.other_count, count);
+                self.other_ns = add(self.other_ns, ns);
             }
         }
     }
 
-    /// Every wait's count and nanoseconds, the named rows and `other` together: exact.
+    /// Every wait's count and nanoseconds, saturating each total at u64::MAX.
     pub fn total(&self) -> (u64, u64) {
+        self.totals(u64::saturating_add)
+    }
+
+    fn totals(&self, add: fn(u64, u64) -> u64) -> (u64, u64) {
         let mut count = self.other_count;
         let mut ns = self.other_ns;
         for row in self.rows.iter().flatten() {
-            count = count.wrapping_add(row.count);
-            ns = ns.wrapping_add(row.ns);
+            count = add(count, row.count);
+            ns = add(ns, row.ns);
         }
         (count, ns)
     }
 
-    /// What was waited from `before` to `self` (of one tally). A row in both is the
-    /// difference; a row only here is new (or came back after an eviction: then its old time
-    /// went to `other`). `other` is what the total grew by less the rows' growth, so the
-    /// total is exact whatever was evicted.
+    /// Subtract only continuously retained rows, even if their counters wrapped.
+    /// A key that returned after eviction contributes its entire new row.
+    /// The rest of the total increase belongs to `other`.
     pub fn since(&self, before: &Waited) -> Waited {
         let mut out = Waited::ZERO;
         let (mut rows_count, mut rows_ns) = (0u64, 0u64);
         for (at, row) in self.rows.iter().enumerate() {
             let Some(row) = row else { continue };
-            let then = before.rows.iter().flatten().find(|it| it.on == row.on && it.id == row.id);
-            let (count, ns) = match then {
-                Some(then) if then.ns <= row.ns && then.count <= row.count => (row.count - then.count, row.ns - then.ns),
+            let (count, ns) = match before.rows[at] {
+                Some(then) if self.generations[at] == before.generations[at] && then.on == row.on && then.id == row.id => {
+                    (row.count.wrapping_sub(then.count), row.ns.wrapping_sub(then.ns))
+                }
                 Some(_) | None => (row.count, row.ns),
             };
             if count > 0 || ns > 0 {
@@ -436,10 +456,10 @@ impl Waited {
             rows_count = rows_count.wrapping_add(count);
             rows_ns = rows_ns.wrapping_add(ns);
         }
-        let (now_count, now_ns) = self.total();
-        let (then_count, then_ns) = before.total();
-        out.other_count = now_count.wrapping_sub(then_count).saturating_sub(rows_count);
-        out.other_ns = now_ns.wrapping_sub(then_ns).saturating_sub(rows_ns);
+        let (now_count, now_ns) = self.totals(u64::wrapping_add);
+        let (then_count, then_ns) = before.totals(u64::wrapping_add);
+        out.other_count = now_count.wrapping_sub(then_count).wrapping_sub(rows_count);
+        out.other_ns = now_ns.wrapping_sub(then_ns).wrapping_sub(rows_ns);
         out
     }
 
@@ -451,14 +471,14 @@ impl Waited {
     /// gives the same table). [`Waited::plus`] is the order-dependent form, for a live tally.
     pub fn gathered(rows: &mut [WaitRow], other_count: u64, other_ns: u64) -> Waited {
         rows.sort_unstable_by(|a, b| a.on.cmp(b.on).then(a.id.cmp(&b.id)));
-        let mut out = Waited { rows: [None; WAIT_ROWS], other_count, other_ns };
+        let mut out = Waited { other_count, other_ns, ..Waited::ZERO };
         let mut at = 0;
         while at < rows.len() {
             let mut row = rows[at];
             at += 1;
             while at < rows.len() && rows[at].on == row.on && rows[at].id == row.id {
-                row.count = row.count.wrapping_add(rows[at].count);
-                row.ns = row.ns.wrapping_add(rows[at].ns);
+                row.count = row.count.saturating_add(rows[at].count);
+                row.ns = row.ns.saturating_add(rows[at].ns);
                 at += 1;
             }
             out.keep(row);
@@ -480,8 +500,8 @@ impl Waited {
                 moving = core::mem::replace(kept, moving);
             }
         }
-        self.other_count = self.other_count.wrapping_add(moving.count);
-        self.other_ns = self.other_ns.wrapping_add(moving.ns);
+        self.other_count = self.other_count.saturating_add(moving.count);
+        self.other_ns = self.other_ns.saturating_add(moving.ns);
     }
 
     /// The two together, row by row. Which rows are kept past [`WAIT_ROWS`] keys depends on
@@ -489,10 +509,10 @@ impl Waited {
     pub fn plus(&self, other: &Waited) -> Waited {
         let mut out = *self;
         for row in other.rows.iter().flatten() {
-            out.charge(row.on, row.id, row.count, row.ns);
+            out.accumulate(*row, u64::saturating_add);
         }
-        out.other_count = out.other_count.wrapping_add(other.other_count);
-        out.other_ns = out.other_ns.wrapping_add(other.other_ns);
+        out.other_count = out.other_count.saturating_add(other.other_count);
+        out.other_ns = out.other_ns.saturating_add(other.other_ns);
         out
     }
 
@@ -528,7 +548,7 @@ impl fmt::Display for Waited {
 }
 
 /// How many named locks a [`Locks`] keeps, the rest in its `other` row: sixteen, so the
-/// report's ten longest are the true ten longest even after a few evictions, at about 1.5 KB.
+/// report's ten longest are the true ten longest even after a few evictions, at about 2 KB.
 pub const LOCK_ROWS: usize = 16;
 
 /// What a lock's waiter waited behind (blaze-core `lock.rs` sorts it; this crate is below it).
@@ -601,10 +621,24 @@ pub struct Locks {
     pub rows: [Option<LockRow>; LOCK_ROWS],
     pub other_count: u64,
     pub other_ns: u64,
+    /// Slot eviction and top-holder replacement are independent events.
+    #[doc(hidden)]
+    pub generations: [u64; LOCK_ROWS],
+    #[doc(hidden)]
+    pub holder_generations: [u64; LOCK_ROWS],
+    /// A lock counter saturated, possibly after a different cell overflowed first.
+    pub overflowed: bool,
 }
 
 impl Locks {
-    pub const ZERO: Locks = Locks { rows: [None; LOCK_ROWS], other_count: 0, other_ns: 0 };
+    pub const ZERO: Locks = Locks {
+        rows: [None; LOCK_ROWS],
+        other_count: 0,
+        other_ns: 0,
+        generations: [0; LOCK_ROWS],
+        holder_generations: [0; LOCK_ROWS],
+        overflowed: false,
+    };
 
     /// One contended acquire of `lock` that waited `ns` behind `holder`.
     pub fn charge(&mut self, lock: &'static str, behind: Behind, ns: u64, holder: Option<LockHolder>) {
@@ -624,14 +658,22 @@ impl Locks {
 
     /// `row` added to the table: to its lock's row, a free row, or by eviction.
     pub fn merge(&mut self, row: LockRow) {
-        if let Some(have) = self.rows.iter_mut().flatten().find(|it| it.lock == row.lock) {
-            have.contended = have.contended.wrapping_add(row.contended);
-            have.ns = have.ns.wrapping_add(row.ns);
+        self.accumulate(row, u64::wrapping_add);
+    }
+
+    fn accumulate(&mut self, row: LockRow, add: fn(u64, u64) -> u64) {
+        for (at, slot) in self.rows.iter_mut().enumerate() {
+            let Some(have) = slot else { continue };
+            if have.lock != row.lock {
+                continue;
+            }
+            have.contended = add(have.contended, row.contended);
+            have.ns = add(have.ns, row.ns);
             have.longest_ns = have.longest_ns.max(row.longest_ns);
-            have.reads_behind_write = have.reads_behind_write.wrapping_add(row.reads_behind_write);
-            have.writes_behind_read = have.writes_behind_read.wrapping_add(row.writes_behind_read);
-            have.unseen_holder = have.unseen_holder.wrapping_add(row.unseen_holder);
-            have.top = top_of(have.top, row.top);
+            have.reads_behind_write = add(have.reads_behind_write, row.reads_behind_write);
+            have.writes_behind_read = add(have.writes_behind_read, row.writes_behind_read);
+            have.unseen_holder = add(have.unseen_holder, row.unseen_holder);
+            have.top = top_of(have.top, row.top, add, &mut self.holder_generations[at]);
             return;
         }
         if let Some(free) = self.rows.iter_mut().find(|it| it.is_none()) {
@@ -646,24 +688,29 @@ impl Locks {
         }
         match self.rows[least] {
             Some(old) if row.ns > old.ns => {
-                self.other_count = self.other_count.wrapping_add(old.contended);
-                self.other_ns = self.other_ns.wrapping_add(old.ns);
+                self.other_count = add(self.other_count, old.contended);
+                self.other_ns = add(self.other_ns, old.ns);
+                self.generations[least] = self.generations[least].wrapping_add(1);
                 self.rows[least] = Some(row);
             }
             Some(_) | None => {
-                self.other_count = self.other_count.wrapping_add(row.contended);
-                self.other_ns = self.other_ns.wrapping_add(row.ns);
+                self.other_count = add(self.other_count, row.contended);
+                self.other_ns = add(self.other_ns, row.ns);
             }
         }
     }
 
-    /// Every contended acquire and its nanoseconds, the rows and `other` together: exact.
+    /// Every contended acquire and its nanoseconds, saturating each total at u64::MAX.
     pub fn total(&self) -> (u64, u64) {
+        self.totals(u64::saturating_add)
+    }
+
+    fn totals(&self, add: fn(u64, u64) -> u64) -> (u64, u64) {
         let mut count = self.other_count;
         let mut ns = self.other_ns;
         for row in self.rows.iter().flatten() {
-            count = count.wrapping_add(row.contended);
-            ns = ns.wrapping_add(row.ns);
+            count = add(count, row.contended);
+            ns = add(ns, row.ns);
         }
         (count, ns)
     }
@@ -677,57 +724,44 @@ impl Locks {
         let (mut rows_count, mut rows_ns) = (0u64, 0u64);
         for (at, row) in self.rows.iter().enumerate() {
             let Some(row) = row else { continue };
-            let then = before.rows.iter().flatten().find(|it| it.lock == row.lock);
-            // A lock can be evicted and re-enter under the same name. A new
-            // longest wait must fit in the interval, and the subcounts must
-            // describe a possible subset of the new acquires.
-            let delta = then.and_then(|then| {
-                let mut got = *row;
-                got.contended = row.contended.checked_sub(then.contended)?;
-                got.ns = row.ns.checked_sub(then.ns)?;
-                got.reads_behind_write = row.reads_behind_write.checked_sub(then.reads_behind_write)?;
-                got.writes_behind_read = row.writes_behind_read.checked_sub(then.writes_behind_read)?;
-                got.unseen_holder = row.unseen_holder.checked_sub(then.unseen_holder)?;
-                if (got.contended == 0 && got.ns != 0)
-                    || row.longest_ns < then.longest_ns
-                    || (row.longest_ns > then.longest_ns && row.longest_ns > got.ns)
-                    || got.reads_behind_write.checked_add(got.writes_behind_read)? > got.contended
-                    || got.unseen_holder > got.contended
-                {
-                    return None;
-                }
+            let mut got = *row;
+            if let Some(then) = before.rows[at].filter(|it| it.lock == row.lock && self.generations[at] == before.generations[at]) {
+                got.contended = row.contended.wrapping_sub(then.contended);
+                got.ns = row.ns.wrapping_sub(then.ns);
+                got.reads_behind_write = row.reads_behind_write.wrapping_sub(then.reads_behind_write);
+                got.writes_behind_read = row.writes_behind_read.wrapping_sub(then.writes_behind_read);
+                got.unseen_holder = row.unseen_holder.wrapping_sub(then.unseen_holder);
                 got.longest_ns = row.longest_ns.min(got.ns);
-                got.top = match (row.top, then.top) {
-                    (Some(now), Some(old)) if now.doing == old.doing => {
-                        let caused = now.caused_ns.saturating_sub(old.caused_ns);
-                        (caused > 0).then_some(HolderRow { caused_ns: caused, ..now })
+                // Even a continuously retained lock can switch A -> B -> A.
+                if let (Some(now), Some(old)) = (row.top, then.top) {
+                    if self.holder_generations[at] == before.holder_generations[at] && now.doing == old.doing {
+                        let caused_ns = now.caused_ns.wrapping_sub(old.caused_ns);
+                        got.top = (caused_ns > 0).then_some(HolderRow { caused_ns, ..now });
                     }
-                    (now, _) => now,
-                };
-                Some(got)
-            });
-            let got = delta.unwrap_or(*row);
+                }
+            }
             if got.contended > 0 {
                 out.rows[at] = Some(got);
             }
             rows_count = rows_count.wrapping_add(got.contended);
             rows_ns = rows_ns.wrapping_add(got.ns);
         }
-        let (now_count, now_ns) = self.total();
-        let (then_count, then_ns) = before.total();
-        out.other_count = now_count.wrapping_sub(then_count).saturating_sub(rows_count);
-        out.other_ns = now_ns.wrapping_sub(then_ns).saturating_sub(rows_ns);
+        let (now_count, now_ns) = self.totals(u64::wrapping_add);
+        let (then_count, then_ns) = before.totals(u64::wrapping_add);
+        out.other_count = now_count.wrapping_sub(then_count).wrapping_sub(rows_count);
+        out.other_ns = now_ns.wrapping_sub(then_ns).wrapping_sub(rows_ns);
         out
     }
 
     /// The two together, lock by lock.
     pub fn plus(&self, other: &Locks) -> Locks {
         let mut out = *self;
+        out.overflowed |= other.overflowed;
         for row in other.rows.iter().flatten() {
-            out.merge(*row);
+            out.accumulate(*row, u64::saturating_add);
         }
-        out.other_count = out.other_count.wrapping_add(other.other_count);
-        out.other_ns = out.other_ns.wrapping_add(other.other_ns);
+        out.other_count = out.other_count.saturating_add(other.other_count);
+        out.other_ns = out.other_ns.saturating_add(other.other_ns);
         out
     }
 
@@ -745,16 +779,20 @@ impl Locks {
 }
 
 /// The holder that caused more, or the two's sum when they are one.
-fn top_of(have: Option<HolderRow>, new: Option<HolderRow>) -> Option<HolderRow> {
+fn top_of(have: Option<HolderRow>, new: Option<HolderRow>, add: fn(u64, u64) -> u64, generation: &mut u64) -> Option<HolderRow> {
     match (have, new) {
         (Some(have), Some(new)) if have.doing == new.doing => {
             let (longest_hold_ns, whole) = match new.longest_hold_ns > have.longest_hold_ns {
                 true => (new.longest_hold_ns, new.whole),
                 false => (have.longest_hold_ns, have.whole),
             };
-            Some(HolderRow { doing: have.doing, caused_ns: have.caused_ns.wrapping_add(new.caused_ns), longest_hold_ns, whole })
+            Some(HolderRow { doing: have.doing, caused_ns: add(have.caused_ns, new.caused_ns), longest_hold_ns, whole })
         }
-        (Some(have), Some(new)) => Some(if new.caused_ns > have.caused_ns { new } else { have }),
+        (Some(have), Some(new)) if new.caused_ns > have.caused_ns => {
+            *generation = generation.wrapping_add(1);
+            Some(new)
+        }
+        (Some(have), Some(_)) => Some(have),
         (have, None) => have,
         (None, new) => new,
     }
@@ -1242,6 +1280,10 @@ pub struct Used {
 }
 
 impl Used {
+    fn lock_overflowed(&self) -> bool {
+        self.locks.overflowed || self.overflowed.is_some_and(Field::is_lock_count)
+    }
+
     /// Whether the lock table's total is the meter's lock-wait count and time (the
     /// UNACCOUNTED rule): both are added from one number by [`lock_waited`], so a difference is
     /// a lock wait that bypassed it.
@@ -1338,18 +1380,22 @@ impl Used {
     ) -> Used {
         let mut cells = self.cells;
         let mut overflowed = self.overflowed.or(other.overflowed);
+        let mut locks = locks(self, other);
+        locks.overflowed |= self.lock_overflowed() || other.lock_overflowed();
         for ((group, into), (_, from)) in cells.groups_mut().into_iter().zip(other.cells.groups()) {
             for (index, (into, from)) in into.iter_mut().zip(from).enumerate() {
                 *into = match f(*into, *from) {
                     Some(value) => value,
                     None => {
-                        overflowed = overflowed.or(Some(Field { group, index }));
+                        let field = Field { group, index };
+                        overflowed = overflowed.or(Some(field));
+                        locks.overflowed |= field.is_lock_count();
                         u64::MAX
                     }
                 };
             }
         }
-        Used { cells, system: system(self.system, other.system), waited: waited(self, other), locks: locks(self, other), overflowed }
+        Used { cells, system: system(self.system, other.system), waited: waited(self, other), locks, overflowed }
     }
 
     /// The two stretches' use together: checked, a cell past `u64` saturated and named in

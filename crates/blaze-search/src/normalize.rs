@@ -567,17 +567,19 @@ pub fn fold_text_in<A: Allocator>(input: &str, alloc: A) -> String<A> {
 struct StackToken {
     buf: [u8; MAX_TOKEN_BYTES],
     len: usize,
+    truncated: bool,
 }
 
 impl StackToken {
     #[inline]
     const fn new() -> Self {
-        Self { buf: [0; MAX_TOKEN_BYTES], len: 0 }
+        Self { buf: [0; MAX_TOKEN_BYTES], len: 0, truncated: false }
     }
 
     #[inline]
     fn clear(&mut self) {
         self.len = 0;
+        self.truncated = false;
     }
 
     #[inline]
@@ -587,14 +589,18 @@ impl StackToken {
 
     #[inline]
     fn push_char(&mut self, ch: char) {
+        // Once a scalar doesn't fit, a shorter tail must not fill the gap.
+        if self.truncated {
+            return;
+        }
         let mut enc = [0u8; 4];
         let s = ch.encode_utf8(&mut enc);
         let bytes = s.as_bytes();
-        if self.len + bytes.len() <= MAX_TOKEN_BYTES {
-            if let Some(dst) = self.buf.get_mut(self.len..self.len + bytes.len()) {
-                dst.copy_from_slice(bytes);
-                self.len += bytes.len();
-            }
+        if let Some(dst) = self.buf.get_mut(self.len..self.len + bytes.len()) {
+            dst.copy_from_slice(bytes);
+            self.len += bytes.len();
+        } else {
+            self.truncated = true;
         }
     }
 
@@ -633,6 +639,10 @@ fn classify_raw_run(ch: char) -> Option<RawRunKind> {
     if norm.is_ascii_alphanumeric() {
         return Some(RawRunKind::Word);
     }
+    // Script blocks also contain punctuation such as the Arabic comma.
+    if !norm.is_ascii() && blaze_unicode::is_other_punctuation(norm) {
+        return None;
+    }
     match ScriptKind::classify_char(norm) {
         ScriptKind::Han => Some(RawRunKind::Han),
         ScriptKind::Kana => {
@@ -664,7 +674,7 @@ fn classify_raw_run(ch: char) -> Option<RawRunKind> {
 
 #[inline]
 fn is_compound_sep(ch: char) -> bool {
-    matches!(ch, '_' | '-' | '/')
+    matches!(fold_nfkc_compat(ch), '_' | '-' | '/')
 }
 
 /// Emits folded sub-tokens for a single alphanumeric word segment, splitting `CamelCase`
@@ -683,7 +693,11 @@ where
     let mut tok = StackToken::new();
     let mut sub_start = byte_base;
 
-    let mut chars_iter = seg.char_indices().peekable();
+    // Filter before peeking so acronym lookahead sees the next base letter.
+    // char_indices still measures boundaries in the original UTF-8 segment.
+    let mut chars_iter = seg.char_indices()
+        .filter(|&(_, ch)| !is_ignored_word_mark(ch))
+        .peekable();
     let mut prev_is_lower_or_digit = false;
     let mut prev_is_upper = false;
 
@@ -708,7 +722,7 @@ where
         }
 
         fold_char_into(ch, |c| tok.push_char(c));
-        prev_is_lower_or_digit = is_lower || ch.is_ascii_digit();
+        prev_is_lower_or_digit = is_lower || fold_nfkc_compat(ch).is_ascii_digit();
         prev_is_upper = is_upper;
     }
 
@@ -732,7 +746,7 @@ where
 
 /// Emits folded tokens for a contiguous compound identifier (`snake_case`, `kebab-case`,
 /// `path/to/item`, `CamelCase`) as sub-tokens PLUS the full folded compound token when split.
-fn emit_compound_word<F>(compound: &str, byte_base: usize, emit: &mut F)
+fn emit_compound_word<F>(compound: &str, byte_base: usize, full_words: bool, emit: &mut F)
 where
     F: FnMut(&str, usize, usize, ScriptKind),
 {
@@ -744,7 +758,7 @@ where
         if is_compound_sep(ch) {
             if let Some(start) = seg_start.take() {
                 if let Some(seg) = compound.get(start..off) {
-                    let (_, sc) = emit_word_segment(seg, byte_base + start, true, emit);
+                    let (_, sc) = emit_word_segment(seg, byte_base + start, full_words, emit);
                     if dominant == ScriptKind::Other && sc != ScriptKind::Other {
                         dominant = sc;
                     }
@@ -758,7 +772,7 @@ where
 
     if let Some(start) = seg_start {
         if let Some(seg) = compound.get(start..) {
-            let (_, sc) = emit_word_segment(seg, byte_base + start, true, emit);
+            let (_, sc) = emit_word_segment(seg, byte_base + start, full_words, emit);
             if dominant == ScriptKind::Other && sc != ScriptKind::Other {
                 dominant = sc;
             }
@@ -766,11 +780,11 @@ where
         }
     }
 
-    if seg_count >= 2 {
+    if full_words && seg_count >= 2 {
         let mut full = StackToken::new();
         for ch in compound.chars() {
             if is_compound_sep(ch) {
-                full.push_char(ch);
+                full.push_char(fold_nfkc_compat(ch));
             } else {
                 fold_char_into(ch, |c| full.push_char(c));
             }
@@ -842,7 +856,28 @@ fn emit_cjk_run<F>(
 /// Zero-allocation streaming cross-script tokenizer.
 ///
 /// Calls `emit(folded_token, byte_start, byte_end, script)` for each normalized token in `text`.
-pub fn for_each_token<F>(text: &str, mut emit: F)
+pub fn for_each_token<F>(text: &str, emit: F)
+where
+    F: FnMut(&str, usize, usize, ScriptKind),
+{
+    tokenize(text, true, emit);
+}
+
+/// Emit identifier parts without also counting their enclosing compound.
+/// CJK runs retain the same overlapping bigrams and short phrases as search.
+pub fn for_each_token_part<F>(text: &str, emit: F)
+where
+    F: FnMut(&str, usize, usize, ScriptKind),
+{
+    tokenize(text, false, emit);
+}
+
+#[inline]
+fn is_ignored_word_mark(ch: char) -> bool {
+    !ch.is_ascii() && is_combining_mark(ch) && ScriptKind::classify_char(ch) == ScriptKind::Other
+}
+
+fn tokenize<F>(text: &str, full_words: bool, mut emit: F)
 where
     F: FnMut(&str, usize, usize, ScriptKind),
 {
@@ -859,7 +894,7 @@ where
                       emit: &mut F| {
         if let Some(start) = word_start.take() {
             if let Some(slice) = text.get(start..word_end) {
-                emit_compound_word(slice, start, emit);
+                emit_compound_word(slice, start, full_words, emit);
             }
         }
     };
@@ -879,6 +914,13 @@ where
     let mut iter = text.char_indices().peekable();
     while let Some((off, ch)) = iter.next() {
         let ch_end = off + ch.len_utf8();
+
+        // A decomposed accent belongs to the preceding word. Splitting here
+        // would make "nai\u{308}ve" index differently from "naïve".
+        if word_start.is_some() && is_ignored_word_mark(ch) {
+            word_end = ch_end;
+            continue;
+        }
 
         // Allow `_`, `-`, `/` inside compound word tokens when immediately followed by a Word char.
         if word_start.is_some()

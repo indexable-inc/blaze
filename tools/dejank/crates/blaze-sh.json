@@ -1,8 +1,8 @@
 {
   "crate": "blaze-sh",
   "status": "clean",
-  "wave": 1,
-  "last_pr": 3898,
+  "wave": 3,
+  "last_pr": 3989,
   "fixed": [
     {
       "pr": 3898,
@@ -68,6 +68,19 @@
         "crates/blaze-sh/src/persist.rs",
         "crates/blaze-sh/src/persist_tests.rs"
       ]
+    },
+    {
+      "pr": 3989,
+      "lane": "H108",
+      "severity": "P1",
+      "summary": "Align blaze-sh <-> blaze-shell host request state, piped Nothing EOF, transactional fork intent, and schema limits",
+      "mechanism": "Preserved request-time cwd/env and numeric LAST_EXIT across host suspensions, tracked explicit upstream pipeline presence so piped Nothing yields EOF instead of interactive PTY, made deferred fork intent transactional on rollback, and exposed shared schema depth/row/category bounds.",
+      "files": [
+        "crates/blaze-sh/src/machine.rs",
+        "crates/blaze-sh/src/schema.rs",
+        "crates/blaze-sh/src/state.rs",
+        "crates/blaze-sh/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -78,6 +91,7 @@
   },
   "conclusions": [
     "H40 static review confirmed that folded expressions count toward depth without summing sibling depths and that replay accounting preserves per-pass fuel (#3898).",
-    "Regression cases cover split UTF-8 output, recursive defaults, sparse table padding, and final-branch map lookups (#3898)."
+    "Regression cases cover split UTF-8 output, recursive defaults, sparse table padding, and final-branch map lookups (#3898).",
+    "H108 cross-crate seam audit aligned blaze-sh <-> blaze-shell execution, piping, rollback, schema-view bounds, and lexer whitespace boundaries (#3989)."
   ]
 }

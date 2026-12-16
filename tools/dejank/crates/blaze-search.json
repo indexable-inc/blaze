@@ -1,8 +1,8 @@
 {
   "crate": "blaze-search",
   "status": "clean",
-  "wave": 1,
-  "last_pr": 3894,
+  "wave": 3,
+  "last_pr": 3989,
   "fixed": [
     {
       "pr": 3894,
@@ -26,14 +26,26 @@
         "crates/blaze-search/src/normalize.rs",
         "crates/blaze-search/src/signals.rs"
       ]
+    },
+    {
+      "pr": 3989,
+      "lane": "H108",
+      "severity": "P1",
+      "summary": "Fix Unicode combining-mark boundaries, order-independent BSG1 v2 signatures, and duplicate/subnormal RRF fusion inputs",
+      "mechanism": "Aligned combining-mark handling and acronym lookahead in normalize.rs, replaced prefix-dependent >64-token query signatures with 128-bit BLAKE3 symmetric accumulation in BSG1 v2 (with validated v1 frecency migration), and deduplicated external doc scores while rejecting subnormals in engine.rs.",
+      "files": [
+        "crates/blaze-search/src/engine.rs",
+        "crates/blaze-search/src/normalize.rs",
+        "crates/blaze-search/src/signals.rs",
+        "crates/blaze-search/src/tests.rs"
+      ]
     }
   ],
   "open": [
     {
       "severity": "P2",
-      "summary": "Query signatures lose order independence beyond 64 distinct tokens and BSG1 encoding caps event counts at u32::MAX",
+      "summary": "BSG1 encoding caps event counts at u32::MAX",
       "files": [
-        "crates/blaze-search/src/engine.rs",
         "crates/blaze-search/src/signals.rs"
       ],
       "blocked_by": null
@@ -46,6 +58,7 @@
   },
   "conclusions": [
     "Guarded empty-corpus arithmetic, bounded PageRank iteration, deterministic tie-breakers, and checksum/length validation before BSG1 decoding verified (#3894).",
-    "Preserves #![no_std], #![forbid(unsafe_code)], public signatures, and Stage-0 compatibility (#3894)."
+    "Preserves #![no_std], #![forbid(unsafe_code)], public signatures, and Stage-0 compatibility (#3894).",
+    "H108 cross-crate seam audit closed >64-token query signature order-dependence via BSG1 v2 (preserving validated v1 frecency migration) and unified Unicode/CJK normalization with blaze-ctx (#3989). Out-of-scope follow-up in tools/bfind: bump INDEX_VERSION from 3 to 4 so pre-existing decomposed-Unicode indexes rebuild with newly emitted trigrams."
   ]
 }

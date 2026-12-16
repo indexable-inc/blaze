@@ -18,7 +18,8 @@ use crate::format::DataFields;
 use crate::graph::{EdgeKind, GraphEdge, build_edges};
 
 /// On-disk cache schema version. Incompatible versions are refused and rebuilt cleanly (Rule 26).
-pub const SCHEMA_VERSION: u32 = 2;
+// V2 could pair an edited node with its pre-edit embedding, with no way to tell on load.
+pub const SCHEMA_VERSION: u32 = 3;
 
 // As in blaze-cbor, cap reservations until elements are validated. A list of nulls
 // costs one encoded byte per item but would reserve a full node for each.
@@ -471,6 +472,60 @@ pub struct CtxIndex<'a> {
     alloc: Alloc<'a>,
 }
 
+// A file hash covers a whole JSONL file, but each note has its own vector.
+// Compare the fields used by search, independently of line moves and anchor refreshes.
+enum EmbeddingInput<'n, 's> {
+    File(&'n str, &'n [u8; 32]),
+    Note(&'n AgentNoteNode<'s>),
+    Ambiguous,
+}
+
+impl EmbeddingInput<'_, '_> {
+    fn unchanged(&self, old: &EmbeddingInput<'_, '_>) -> bool {
+        if let (Self::File(path, hash), EmbeddingInput::File(prev_path, prev_hash)) = (self, old) {
+            return path == prev_path && hash == prev_hash;
+        }
+        let (Self::Note(n), EmbeddingInput::Note(prev)) = (self, old) else {
+            return false;
+        };
+        let same_list = |a: &[Text<'_>], b: &[Text<'_>]| {
+            a.iter().map(Text::as_str).eq(b.iter().map(Text::as_str))
+        };
+        n.kind == prev.kind
+            && n.note_id.as_str() == prev.note_id.as_str()
+            && n.area.as_str() == prev.area.as_str()
+            && n.summary.as_str() == prev.summary.as_str()
+            && n.detail.as_str() == prev.detail.as_str()
+            && same_list(n.tags.as_slice(), prev.tags.as_slice())
+            && same_list(n.paths.as_slice(), prev.paths.as_slice())
+            && same_list(n.symbols.as_slice(), prev.symbols.as_slice())
+    }
+}
+
+fn embedding_inputs<'n, 's, 'a>(
+    crates: &'n [CrateNode<'s>],
+    docs: &'n [DocNode<'s>],
+    notes: &'n [AgentNoteNode<'s>],
+    alloc: Alloc<'a>,
+) -> ABTreeMap<'a, &'n str, EmbeddingInput<'n, 's>> {
+    let mut inputs = ABTreeMap::new_in(alloc);
+    let mut record = |id: &'n str, input: EmbeddingInput<'n, 's>| {
+        if inputs.insert(id, input).is_some() {
+            inputs.insert(id, EmbeddingInput::Ambiguous);
+        }
+    };
+    for c in crates {
+        record(c.id.as_str(), EmbeddingInput::File(c.path.as_str(), &c.hash));
+    }
+    for d in docs {
+        record(d.id.as_str(), EmbeddingInput::File(d.path.as_str(), &d.hash));
+    }
+    for n in notes {
+        record(n.id.as_str(), EmbeddingInput::Note(n));
+    }
+    inputs
+}
+
 impl<'a> CtxIndex<'a> {
     /// Creates an empty index in `alloc`.
     pub fn empty_in(alloc: Alloc<'a>) -> Self {
@@ -631,6 +686,21 @@ impl<'a> CtxIndex<'a> {
             })
             .expect("sorting indexed notes");
 
+            // Wait for the entire snapshot: a later duplicate invalidates an earlier match.
+            let dim = existing.map_or(0, |old| old.embeddings.dim());
+            let mut embeddings = EmbeddingStore::with_dim_in(dim, alloc);
+            if let Some(old) = existing.filter(|old| !old.embeddings.is_empty()) {
+                let previous = embedding_inputs(old.crates.as_slice(), old.docs.as_slice(), old.notes.as_slice(), alloc);
+                let current = embedding_inputs(crates.as_slice(), docs.as_slice(), notes.as_slice(), alloc);
+                for (&id, input) in current.iter() {
+                    if let Some(vector) = old.embeddings.get(id) {
+                        if previous.get(id).is_some_and(|prev| input.unchanged(prev)) {
+                            embeddings.insert(id, vector).expect("validated vector from same-dimension store");
+                        }
+                    }
+                }
+            }
+
             // Count removed paths/notes from previous index.
             let mut removed = 0u32;
             if let Some(old) = existing {
@@ -671,12 +741,6 @@ impl<'a> CtxIndex<'a> {
                 notes.as_slice(),
                 edges.as_slice(),
             );
-
-            // 6. Preserve surviving embeddings if an existing index had any.
-            let embeddings = match existing {
-                Some(old) if !old.embeddings.is_empty() => old.embeddings.clone_in(alloc),
-                Some(_) | None => EmbeddingStore::new_in(alloc),
-            };
 
             let stats = IndexStats {
                 total_domains: domains.len() as u32,
@@ -760,6 +824,11 @@ impl<'a> CtxIndex<'a> {
             for item in notes_raw {
                 notes.push(note_from_value(item)?);
             }
+            let ids = embedding_inputs(crates.as_slice(), docs.as_slice(), notes.as_slice(), alloc);
+            if ids.len() != crates.len() + docs.len() + notes.len() {
+                return Err(CacheError::Malformed(Text::from_str("duplicate canonical node ID")));
+            }
+            drop(ids);
 
             let edges_raw = req_list(root, "edges")?;
             let mut edges = Scratch::with_capacity(edges_raw.len().min(MAX_CACHE_RESERVE));
@@ -1026,10 +1095,14 @@ fn hash_crate_snapshot(snap: &CrateSnapshot<'_>, is_excluded: bool) -> [u8; 32] 
         Some(b) => blaze_blake3::hash(b),
         None => [0u8; 32],
     };
-    let mut combined = [0u8; 65];
+    // Moving identical source from lib.rs to main.rs changes every export pointer.
+    let mut combined = [0u8; 97];
     combined[..32].copy_from_slice(&manifest_hash);
     combined[32..64].copy_from_slice(&entry_hash);
     combined[64] = u8::from(is_excluded);
+    if let Some(path) = snap.entry_path {
+        combined[65..].copy_from_slice(&blaze_blake3::hash(path.as_bytes()));
+    }
     blaze_blake3::hash(&combined)
 }
 
@@ -1515,6 +1588,12 @@ fn hash_kb_snapshot(
     anchors: &ABTreeMap<'_, Text<'_>, [u8; 32]>,
 ) -> [u8; 32] {
     let mut hasher = blaze_blake3::Hasher::new();
+    // The source selects the note kind, freshness rules, and searchable fields.
+    hasher.update(&[match source {
+        KbSource::Facts => 0,
+        KbSource::DeadEnds => 1,
+        KbSource::Baselines => 2,
+    }]);
     hasher.update(snap.path.as_bytes());
     hasher.update(&[0u8]);
     hasher.update(snap.bytes);
@@ -2385,9 +2464,14 @@ fn crate_from_value<'a>(v: &Value<Alloc<'a>>) -> Result<CrateNode<'a>, CacheErro
             line: req_u32(em, "line")?,
         });
     }
+    let id = req_text(m, "id")?;
+    let name = req_text(m, "name")?;
+    if id.as_str().strip_prefix("crate:") != Some(name.as_str()) {
+        return Err(CacheError::Malformed(Text::from_str("crate ID does not match name")));
+    }
     Ok(CrateNode {
-        id: req_text(m, "id")?,
-        name: req_text(m, "name")?,
+        id,
+        name,
         path: req_text(m, "path")?,
         entry_file: req_text(m, "entry_file")?,
         entry_lines: req_u32(m, "entry_lines")?,
@@ -2408,25 +2492,38 @@ fn doc_from_value<'a>(v: &Value<Alloc<'a>>) -> Result<DocNode<'a>, CacheError<'a
     let status_s = req_text(m, "status")?;
     let status = DocStatus::from_label(status_s.as_str())
         .ok_or_else(|| CacheError::Malformed(Text::formatted(format_args!("bad doc status '{}'", status_s.as_str()))))?;
+    let id = req_text(m, "id")?;
+    let path = req_text(m, "path")?;
+    if id.as_str().strip_prefix("doc:") != Some(path.as_str()) {
+        return Err(CacheError::Malformed(Text::from_str("document ID does not match path")));
+    }
+    let line_count = req_u32(m, "line_count")?;
+    if line_count == 0 {
+        return Err(CacheError::Malformed(Text::from_str("zero document line count")));
+    }
     let hs_raw = req_list(m, "headings")?;
     let mut headings = Scratch::with_capacity(hs_raw.len().min(MAX_CACHE_RESERVE));
     for item in hs_raw {
         let Value::Map(hm) = item else {
             return Err(CacheError::Malformed(Text::from_str("heading entry is not a map")));
         };
-        let level_u32 = req_u32(hm, "level")?;
-        let level = u8::try_from(level_u32).unwrap_or(6);
+        let level = req_u32(hm, "level")?;
+        let start_line = req_u32(hm, "start_line")?;
+        let end_line = req_u32(hm, "end_line")?;
+        if !(1..=6).contains(&level) || start_line == 0 || start_line > end_line || end_line > line_count {
+            return Err(CacheError::Malformed(Text::from_str("invalid heading level or line span")));
+        }
         headings.push(HeadingSlice {
-            level,
+            level: level as u8,
             title: req_text(hm, "title")?,
-            start_line: req_u32(hm, "start_line")?,
-            end_line: req_u32(hm, "end_line")?,
+            start_line,
+            end_line,
             excerpt: req_text(hm, "excerpt")?,
         });
     }
     Ok(DocNode {
-        id: req_text(m, "id")?,
-        path: req_text(m, "path")?,
+        id,
+        path,
         status,
         phase: opt_text(m, "phase"),
         unbuilt_count: req_u32(m, "unbuilt_count")?,
@@ -2435,7 +2532,7 @@ fn doc_from_value<'a>(v: &Value<Alloc<'a>>) -> Result<DocNode<'a>, CacheError<'a
         domain: req_text(m, "domain")?,
         title: req_text(m, "title")?,
         summary: req_text(m, "summary")?,
-        line_count: req_u32(m, "line_count")?,
+        line_count,
         headings,
         mentioned_crates: req_str_list(m, "mentioned_crates")?,
         linked_docs: req_str_list(m, "linked_docs")?,
@@ -2451,11 +2548,18 @@ fn note_from_value<'a>(v: &Value<Alloc<'a>>) -> Result<AgentNoteNode<'a>, CacheE
     let kind_s = req_text(m, "kind")?;
     let kind = NoteKind::from_label(kind_s.as_str())
         .ok_or_else(|| CacheError::Malformed(Text::formatted(format_args!("bad note kind '{}'", kind_s.as_str()))))?;
+    let id = req_text(m, "id")?;
+    let note_id = req_text(m, "note_id")?;
+    if id.as_str().strip_prefix("note:").and_then(|rest| rest.split_once(':'))
+        != Some((kind.as_str(), note_id.as_str()))
+    {
+        return Err(CacheError::Malformed(Text::from_str("note ID does not match kind and key")));
+    }
     Ok(AgentNoteNode {
-        id: req_text(m, "id")?,
+        id,
         path: req_text(m, "path")?,
         kind,
-        note_id: req_text(m, "note_id")?,
+        note_id,
         date: opt_text(m, "date"),
         state: opt_text(m, "state"),
         area: req_text(m, "area")?,
@@ -2469,4 +2573,144 @@ fn note_from_value<'a>(v: &Value<Alloc<'a>>) -> Result<AgentNoteNode<'a>, CacheE
         line: req_u32(m, "line")?,
         hash: req_hash(m, "hash")?,
     })
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::{CacheError, CrateSnapshot, CtxIndex, FileSnapshot, NoteKind, RepoSnapshot};
+    use crate::{QueryOpts, SearchError, search};
+
+    #[test]
+    fn incremental_dense_search_only_reuses_unchanged_nodes() {
+        let a = blaze_own::testing::heap().alloc();
+        let legacy = blaze_data::value!(in a; {"schema_version": 2u64});
+        assert!(matches!(CtxIndex::from_value(&legacy, a), Err(CacheError::SchemaVersionMismatch { found: 2, .. })));
+
+        let before = [
+            FileSnapshot { path: "keep.md", bytes: b"# Keep" },
+            FileSnapshot { path: "edit.md", bytes: b"# Original" },
+            FileSnapshot { path: "gone.md", bytes: b"# Gone" },
+        ];
+        let after = [
+            FileSnapshot { path: "keep.md", bytes: b"# Keep" },
+            FileSnapshot { path: "edit.md", bytes: b"# Replacement" },
+        ];
+        let mut snapshot = RepoSnapshot {
+            excluded_paths: &[],
+            crates: &[],
+            docs: &before,
+            kb_facts: None,
+            kb_dead_ends: None,
+            kb_baselines: None,
+            anchor_sha256: &[],
+        };
+        let (mut old, _) = CtxIndex::build_incremental(None, &snapshot, a);
+        for id in ["doc:keep.md", "doc:edit.md", "doc:gone.md"] {
+            old.embeddings.insert(id, &[1.0, 0.0]).unwrap();
+        }
+        snapshot.docs = &after;
+        let (next, _) = CtxIndex::build_incremental(Some(&old), &snapshot, a);
+        let restored = CtxIndex::from_cbor(next.to_cbor().as_slice(), a).unwrap();
+        assert_eq!(restored.embeddings.len(), 1);
+        assert_eq!(restored.embeddings.get("doc:keep.md"), Some(&[1.0f32, 0.0][..]));
+
+        snapshot.docs = &after[1..];
+        let (last, stats) = CtxIndex::build_incremental(Some(&restored), &snapshot, a);
+        assert_eq!((stats.reindexed, stats.removed), (0, 1));
+        let mut opts = QueryOpts::new("replacement", 2000);
+        opts.dense = Some(&[1.0, 0.0]);
+        assert_eq!(search(&last, &opts, a).err(), Some(SearchError::NoEmbeddingsLoaded));
+    }
+
+    #[test]
+    fn duplicate_ids_block_cache_loading_and_reuse_in_both_directions() {
+        let a = blaze_own::testing::heap().alloc();
+        let docs = [
+            FileSnapshot { path: "same.md", bytes: b"# First" },
+            FileSnapshot { path: "same.md", bytes: b"# Second" },
+        ];
+        let mut snapshot = RepoSnapshot {
+            excluded_paths: &[],
+            crates: &[],
+            docs: &docs[1..],
+            kb_facts: None,
+            kb_dead_ends: None,
+            kb_baselines: None,
+            anchor_sha256: &[],
+        };
+        let (mut unique, _) = CtxIndex::build_incremental(None, &snapshot, a);
+        unique.embeddings.insert("doc:same.md", &[1.0]).unwrap();
+        snapshot.docs = &docs;
+        let (mut duplicate, _) = CtxIndex::build_incremental(Some(&unique), &snapshot, a);
+        assert!(duplicate.embeddings.is_empty());
+        assert!(matches!(CtxIndex::from_value(&duplicate.to_value(a), a), Err(CacheError::Malformed(_))));
+
+        duplicate.embeddings.insert("doc:same.md", &[2.0]).unwrap();
+        snapshot.docs = &docs[1..];
+        let (unique_again, _) = CtxIndex::build_incremental(Some(&duplicate), &snapshot, a);
+        assert!(unique_again.embeddings.is_empty());
+    }
+
+    #[test]
+    fn reparsing_kb_preserves_only_unchanged_note_inputs_after_reordering() {
+        let a = blaze_own::testing::heap().alloc();
+        let mut snapshot = RepoSnapshot {
+            excluded_paths: &[],
+            crates: &[],
+            docs: &[],
+            kb_facts: Some(FileSnapshot {
+                path: "facts.jsonl",
+                bytes: br#"{"id":"keep","summary":"Keep"}
+{"id":"edit","summary":"Same","detail":"Old"}"#,
+            }),
+            kb_dead_ends: None,
+            kb_baselines: None,
+            anchor_sha256: &[],
+        };
+        let (mut old, _) = CtxIndex::build_incremental(None, &snapshot, a);
+        old.embeddings.insert("note:invariant:keep", &[1.0]).unwrap();
+        old.embeddings.insert("note:invariant:edit", &[2.0]).unwrap();
+        snapshot.kb_facts = Some(FileSnapshot {
+            path: "facts.jsonl",
+            bytes: br#"{"id":"edit","summary":"Same","detail":"New"}
+{"id":"keep","summary":"Keep"}"#,
+        });
+        let (next, stats) = CtxIndex::build_incremental(Some(&old), &snapshot, a);
+        assert_eq!(stats.reindexed, 2);
+        assert_eq!(next.notes[1].line, 2);
+        assert_eq!(next.embeddings.get("note:invariant:keep"), Some(&[1.0f32][..]));
+        assert_eq!(next.embeddings.get("note:invariant:edit"), None);
+    }
+
+    #[test]
+    fn identical_bytes_with_changed_entry_path_or_kb_role_are_reindexed() {
+        let a = blaze_own::testing::heap().alloc();
+        let entry = |path: &'static str| CrateSnapshot {
+            dir: "crates/demo",
+            cargo_toml: b"[package]\nname = \"demo\"\n",
+            entry_path: Some(path),
+            entry_bytes: Some(b"pub fn demo() {}"),
+        };
+        let before = [entry("crates/demo/src/lib.rs")];
+        let after = [entry("crates/demo/src/main.rs")];
+        let mut snapshot = RepoSnapshot {
+            excluded_paths: &[],
+            crates: &before,
+            docs: &[],
+            kb_facts: Some(FileSnapshot { path: "notes.jsonl", bytes: br#"{"id":"sample","summary":"Demo"}"# }),
+            kb_dead_ends: None,
+            kb_baselines: None,
+            anchor_sha256: &[],
+        };
+        let (old, _) = CtxIndex::build_incremental(None, &snapshot, a);
+        assert_eq!(old.notes[0].kind, NoteKind::Invariant);
+        snapshot.kb_dead_ends = snapshot.kb_facts.take();
+        snapshot.crates = &after;
+        let (new, stats) = CtxIndex::build_incremental(Some(&old), &snapshot, a);
+        assert_eq!(stats.reindexed, 2);
+        assert_eq!(new.crates[0].entry_file.as_str(), "crates/demo/src/main.rs");
+        assert_eq!(new.notes[0].kind, NoteKind::DeadEnd);
+        let (fresh, _) = CtxIndex::build_incremental(None, &snapshot, a);
+        assert_eq!(new.to_cbor().as_slice(), fresh.to_cbor().as_slice());
+    }
 }

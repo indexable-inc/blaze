@@ -32,6 +32,18 @@ pub struct CoreTicks {
     pub nice: u64,
 }
 
+// Shell widens Mach's u32 scheduler ticks to u64. On a decrease, only accept
+// a wrap if forward progress is less than half the source counter's range.
+// A small backwards step is a reset and contributes no ticks.
+#[blaze::pure]
+fn tick_delta(current: u64, previous: u64, range: u128) -> u128 {
+    if current >= previous {
+        return u128::from(current - previous);
+    }
+    let delta = range - u128::from(previous) + u128::from(current);
+    if delta < range / 2 { delta } else { 0 }
+}
+
 /// Raw GPU utilization and memory counters for one sample.
 #[derive(PartialEq)]
 pub struct RawGpuSample {
@@ -1128,20 +1140,24 @@ impl<'a> MonitorState<'a> {
             let mut sum_active: u128 = 0;
             let mut sum_total: u128 = 0;
             for (cur, prev) in snap.cores.iter().zip(self.prev_cores.iter()) {
-                let d_user = cur.user.saturating_sub(prev.user);
-                let d_sys = cur.system.saturating_sub(prev.system);
-                let d_nice = cur.nice.saturating_sub(prev.nice);
-                let d_idle = cur.idle.saturating_sub(prev.idle);
-                let d_active = d_user.saturating_add(d_sys).saturating_add(d_nice);
-                let d_total = d_active.saturating_add(d_idle);
+                // A high bit in either sample establishes the width for the entire core.
+                let bits = cur.user | cur.system | cur.nice | cur.idle
+                    | prev.user | prev.system | prev.nice | prev.idle;
+                let range = if bits <= u64::from(u32::MAX) { 1u128 << 32 } else { 1u128 << 64 };
+                let d_user = tick_delta(cur.user, prev.user, range);
+                let d_sys = tick_delta(cur.system, prev.system, range);
+                let d_nice = tick_delta(cur.nice, prev.nice, range);
+                let d_idle = tick_delta(cur.idle, prev.idle, range);
+                let d_active = d_user + d_sys + d_nice;
+                let d_total = d_active + d_idle;
                 let pct = if d_total == 0 {
                     0.0
                 } else {
                     ((d_active as f64 / d_total as f64) * 100.0).clamp(0.0, 100.0) as f32
                 };
                 self.core_utils.push(pct);
-                sum_active += u128::from(d_active);
-                sum_total += u128::from(d_total);
+                sum_active += d_active;
+                sum_total += d_total;
             }
             self.total_cpu_pct = if sum_total == 0 {
                 0.0
@@ -1235,7 +1251,9 @@ impl<'a> MonitorState<'a> {
         self.thread_count = total_threads;
         self.mem = snap.mem;
         replace_linear(&mut self.gpu, snap.gpu).drop_with(alloc);
-        self.load_avg = snap.load_avg;
+        self.load_avg = snap.load_avg.map(|load| {
+            if load.is_finite() && load > 0.0 { load } else { 0.0 }
+        });
         self.uptime_secs = snap.uptime_secs;
         self.sample_count = self.sample_count.saturating_add(1);
 
@@ -1244,6 +1262,11 @@ impl<'a> MonitorState<'a> {
         self.gpu_history.push(self.gpu.device_util_pct);
         self.gpu_renderer_history.push(self.gpu.renderer_util_pct);
         self.gpu_tiler_history.push(self.gpu.tiler_util_pct);
+        // Shell renders the current readings alongside the plots. Publish the
+        // same sanitized values even when the driver supplied NaN or infinity.
+        self.gpu.device_util_pct = self.gpu_history.latest();
+        self.gpu.renderer_util_pct = self.gpu_renderer_history.latest();
+        self.gpu.tiler_util_pct = self.gpu_tiler_history.latest();
         self.mem_history.push(self.mem.used_pct());
 
         // 4. Rebuild display rows.
@@ -1912,6 +1935,70 @@ mod tests {
         assert!((engine.gpu_renderer_history().latest() - 35.0).abs() < 1e-4);
         assert!((engine.gpu_tiler_history().latest() - 18.0).abs() < 1e-4);
         assert!((engine.mem_history().latest() - 70.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn scheduler_ticks_preserve_wrap_and_wide_totals() {
+        let arena = Inline::<131_072>::new();
+        let erased = Erased::new(&arena);
+        let alloc = erased.handle();
+        let mut engine = SysMonEngine::new_in(alloc);
+        let snapshot = |timestamp_ns, user, idle| with alloc = alloc {
+            RawSnapshot {
+                timestamp_ns,
+                wall_time_secs: 0,
+                cores: Vec::from_slice(&[CoreTicks { user, system: 0, idle, nice: 0 }]),
+                mem: RawMemSample::default(),
+                gpu: RawGpuSample::empty(),
+                processes: Vec::new(),
+                load_avg: [0.0; 3],
+                uptime_secs: 0,
+            }
+        };
+        engine.ingest(snapshot(1, u64::from(u32::MAX) - 1, 0));
+        engine.ingest(snapshot(2, 2, 12)); // Four active ticks across the Mach wrap.
+        assert_eq!(engine.core_utils(), &[25.0]);
+        assert_eq!(engine.total_cpu_pct(), 25.0);
+        engine.ingest(snapshot(3, 1, 13)); // Small regression.
+        assert_eq!(engine.total_cpu_pct(), 0.0);
+        engine.ingest(snapshot(4, u64::MAX, u64::MAX));
+        assert_eq!(engine.total_cpu_pct(), 50.0);
+        engine.ingest(snapshot(5, 2, 0));
+        assert_eq!(engine.total_cpu_pct(), 75.0);
+
+        // Wide idle ticks rule out a Mach wrap when the user counter resets.
+        engine.ingest(snapshot(6, 3_000_000_000, 5_000_000_000));
+        engine.ingest(snapshot(7, 0, 5_000_000_001));
+        assert_eq!(engine.core_utils(), &[0.0]);
+        assert_eq!(engine.total_cpu_pct(), 0.0);
+    }
+
+    #[test]
+    fn shell_readings_are_finite_and_match_history() {
+        let arena = Inline::<131_072>::new();
+        let erased = Erased::new(&arena);
+        let alloc = erased.handle();
+        let mut engine = SysMonEngine::new_in(alloc);
+        with alloc = alloc {
+            engine.ingest(RawSnapshot {
+                timestamp_ns: 1,
+                wall_time_secs: 0,
+                cores: Vec::new(),
+                mem: RawMemSample::default(),
+                gpu: make_gpu("GPU", f32::NAN, f32::INFINITY, -1.0),
+                processes: Vec::new(),
+                load_avg: [f32::NAN, f32::INFINITY, 123.0],
+                uptime_secs: 0,
+            });
+        }
+        assert_eq!(engine.load_avg(), [0.0, 0.0, 123.0]);
+        let gpu = engine.gpu();
+        assert_eq!(gpu.device_util_pct, 0.0);
+        assert_eq!(gpu.renderer_util_pct, 100.0);
+        assert_eq!(gpu.tiler_util_pct, 0.0);
+        assert_eq!(gpu.device_util_pct, engine.gpu_history().latest());
+        assert_eq!(gpu.renderer_util_pct, engine.gpu_renderer_history().latest());
+        assert_eq!(gpu.tiler_util_pct, engine.gpu_tiler_history().latest());
     }
 
     #[test]

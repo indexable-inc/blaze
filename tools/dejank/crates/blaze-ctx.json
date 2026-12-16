@@ -1,8 +1,8 @@
 {
   "crate": "blaze-ctx",
   "status": "clean",
-  "wave": 1,
-  "last_pr": 3894,
+  "wave": 3,
+  "last_pr": 3989,
   "fixed": [
     {
       "pr": 3894,
@@ -29,12 +29,24 @@
         "crates/blaze-ctx/src/tests.rs",
         "crates/blaze-ctx/src/tree.rs"
       ]
+    },
+    {
+      "pr": 3989,
+      "lane": "H108",
+      "severity": "P1",
+      "summary": "Unify ctx/search Unicode tokenization, preserve full-precision ranking before rounding, and harden cache v3",
+      "mechanism": "Shared blaze-search Unicode/CJK tokenization in blaze-ctx, deferred score rounding until after ranking/budget packing, bumped cache schema to v3 with entry paths, KB source roles, canonical ID uniqueness validation, and per-note KB embedding retention on incremental rebuilds.",
+      "files": [
+        "crates/blaze-ctx/src/search.rs",
+        "crates/blaze-ctx/src/tests.rs",
+        "crates/blaze-ctx/src/tree.rs"
+      ]
     }
   ],
   "open": [
     {
       "severity": "P2",
-      "summary": "Generic CBOR materialization precedes typed schema validation and path-only entry changes can retain stale cached pointers",
+      "summary": "Generic CBOR materialization precedes typed schema validation",
       "files": [
         "crates/blaze-ctx/src/tree.rs"
       ],
@@ -51,6 +63,7 @@
   },
   "conclusions": [
     "Zero-norm cosine handling, guarded BM25 denominators, bounded 1-hop graph expansion, and deterministic ordered collections verified (#3894).",
-    "Preserves #![no_std], #![forbid(unsafe_code)], #![blaze::sans_io], explicit allocators, and Stage-0 compatibility (#3894)."
+    "Preserves #![no_std], #![forbid(unsafe_code)], #![blaze::sans_io], explicit allocators, and Stage-0 compatibility (#3894).",
+    "H108 cross-crate seam audit unified blaze-ctx <-> blaze-search Unicode/CJK tokenization, closed path-only cache staleness and duplicate canonical IDs in cache v3, and verified full-precision ranking before display rounding (#3989)."
   ]
 }

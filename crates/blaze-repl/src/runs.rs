@@ -1,7 +1,7 @@
 //! Pure `#![no_std]` sans-IO telemetry & causal analytics core powering `runs.*` in `blaze-repl`:
 //! - `.blaze/profile.txt` & `.blaze/start.txt` phase/span parsing (`runs.last()`, `runs.spans()`)
 //! - Ranked Amdahl + metal-floor hill-climbing bottleneck analysis (`.bottlenecks()`)
-//! - Layered `tools/orc/kpis.tab` + `~/.blaze/orc/kpis.tab` KPI ledger (`runs.kpis(...)`)
+//! - Layered `tools/orc/kpis.tab` + local `orc/kpis.tab` KPI ledger (`runs.kpis(...)`)
 //! - Adams–MacKay (2007) NIG Student-t BOCPD changepoint detection + Pearl back-door confounder
 //!   stratification (`.changepoints(...)`)
 //! - Interleaved randomized A/B causal inference with Normal-Normal unit-information Bayes Factor
@@ -74,7 +74,7 @@ impl<'a> DropWith<Alloc<'a>> for RunTelemetry {
 }
 
 /// Layered KPI ledger text read by [`crate::PipelineHost::load_kpi_ledger`]:
-/// committed `tools/orc/kpis.tab` underneath local `~/.blaze/orc/kpis.tab`.
+/// committed `tools/orc/kpis.tab` underneath local `orc/kpis.tab`.
 #[blaze::linear]
 pub struct KpiLedger {
     pub repo_tab: Option<CompactString>,
@@ -509,10 +509,11 @@ fn parse_all_spans(
     include_subphases: bool,
 ) -> CompactVec<ParsedSpan> using alloc: Alloc<'_> {
     let mut spans: CompactVec<ParsedSpan> = CompactVec::new();
-    let mut lto_cold_fast_leak = false;
-    let mut jit_cold_fast_leak = false;
-
-    if let Some(prof) = telemetry.profile_txt.as_ref() {
+    // The CLI writes Phases to both files. Meter readings and JIT/LTO
+    // counters describe only the command that wrote that file.
+    for prof in [telemetry.profile_txt.as_ref(), telemetry.start_txt.as_ref()].into_iter().flatten() {
+        let mut lto_cold_fast_leak = false;
+        let mut jit_cold_fast_leak = false;
         // First pass: detect cold_fast / JIT opt leaks and collect metered CPU times.
         let mut phase_cpu = BTreeMap::new();
         let mut beside_cpu_total = 0.0_f64;
@@ -637,6 +638,10 @@ fn parse_all_spans(
                 continue;
             }
             let Some((k, v)) = line.split_once('=') else { continue };
+            // Older start files also had standalone key=duration records.
+            if k.trim().is_empty() || k.trim().contains(char::is_whitespace) {
+                continue;
+            }
             if let Some(ms) = parse_duration_ms(v.trim()).filter(|ms| *ms > 0.0) {
                 let mut name = CompactString::from_str("start.");
                 name.push_str(k.trim());
@@ -646,7 +651,8 @@ fn parse_all_spans(
         }
     }
 
-    // Pop equal phases together in input order, retaining the first group and peak timings.
+    // Keep the longest observation intact, breaking ties by input order.
+    // The first occurrence still determines the phase's position in runs.last().
     sort_linear_by(spans.as_mut_slice(), |a, b| {
         b.phase.as_str().cmp(a.phase.as_str()).then_with(|| b.order.cmp(&a.order))
     });
@@ -655,9 +661,12 @@ fn parse_all_spans(
         if let Some(prev) = unique.as_mut_slice().last_mut()
             .filter(|prev| prev.phase.as_str() == span.phase.as_str())
         {
-            prev.wall_ms = prev.wall_ms.max(span.wall_ms);
-            prev.cpu_ms = prev.cpu_ms.max(span.cpu_ms);
-            prev.cold_fast_leak |= span.cold_fast_leak;
+            if span.wall_ms > prev.wall_ms {
+                prev.group = span.group;
+                prev.wall_ms = span.wall_ms;
+                prev.cpu_ms = span.cpu_ms;
+                prev.cold_fast_leak = span.cold_fast_leak;
+            }
             span.free();
         } else {
             unique.push(span);
@@ -733,6 +742,23 @@ fn lookup_cpu_or_default(
 }
 
 fn parse_meter_cpu_ms(metrics: &str) -> f64 {
+    // blaze_meter::Used writes comma-separated "<value> <unit> user/sys"
+    // counters. Other durations on the same line are e.g. filesystem calls.
+    if let Some(used) = metrics.trim_start().strip_prefix("used:") {
+        let mut total = 0.0;
+        for field in used.split(',') {
+            let mut words = field.split_whitespace();
+            if let (Some(value), Some(unit), Some("user" | "sys"), None) =
+                (words.next(), words.next(), words.next(), words.next())
+            {
+                if let Some(ms) = duration_parts_ms(value, unit) {
+                    total += ms;
+                }
+            }
+        }
+        return total;
+    }
+    // Older profiles put the label first and joined the value and unit.
     let mut total = 0.0_f64;
     let mut prev: Option<&str> = None;
     for tok in metrics.split_whitespace() {
@@ -748,16 +774,18 @@ fn parse_meter_cpu_ms(metrics: &str) -> f64 {
 }
 
 fn parse_duration_ms(tok: &str) -> Option<f64> {
-    if let Some(s) = tok.strip_suffix("ns") {
-        parse_f64_plain(s).map(|v| v / 1_000_000.0)
-    } else if let Some(s) = tok.strip_suffix("us").or_else(|| tok.strip_suffix("µs")) {
-        parse_f64_plain(s).map(|v| v / 1_000.0)
-    } else if let Some(s) = tok.strip_suffix("ms") {
-        parse_f64_plain(s)
-    } else if let Some(s) = tok.strip_suffix('s') {
-        parse_f64_plain(s).map(|v| v * 1_000.0)
-    } else {
-        None
+    let (value, unit) = tok.split_at(tok.find(char::is_alphabetic)?);
+    duration_parts_ms(value, unit)
+}
+
+fn duration_parts_ms(value: &str, unit: &str) -> Option<f64> {
+    let n = parse_f64_plain(value)?;
+    match unit {
+        "ns" => Some(n / 1_000_000.0),
+        "us" | "µs" => Some(n / 1_000.0),
+        "ms" => Some(n),
+        "s" => Some(n * 1_000.0),
+        _ => None,
     }
 }
 
@@ -789,7 +817,7 @@ fn find_kv_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 // KPI Ledger (`runs.kpis(...)`) & BOCPD Changepoints + Pearl Stratification
 // ---------------------------------------------------------------------------
 
-/// Parse layered `tools/orc/kpis.tab` + `~/.blaze/orc/kpis.tab` into a typed [`TableValue`],
+/// Parse layered `tools/orc/kpis.tab` + local `orc/kpis.tab` into a typed [`TableValue`],
 /// optionally filtering by `crate_filter` (`-`/`_` normalized so `"blaze-cli"` matches `blaze_cli`).
 pub fn parse_kpis_table(
     ledger: &KpiLedger,
@@ -820,18 +848,27 @@ pub fn parse_kpis_table(
     }
     let mut rows: CompactVec<CompactVec<CellValue>> = CompactVec::new();
 
-    for source in [ledger.repo_tab.as_ref(), ledger.local_tab.as_ref()].into_iter().flatten() {
-        let trimmed = source.as_str().trim();
-        if trimmed.is_empty() {
+    for (path, source) in [
+        ("tools/orc/kpis.tab", ledger.repo_tab.as_ref()),
+        ("local orc/kpis.tab", ledger.local_tab.as_ref()),
+    ] {
+        let Some(source) = source else { continue };
+        if source.as_str().trim().is_empty() {
             continue;
         }
-        let parsed = match blaze_tab::read(trimmed.as_bytes(), blaze_tab::Limits::SHIPPED, alloc) {
+        // The table reader budgets repeated column keys against most_bytes.
+        // Use the actual bounded input and retain whitespace for error offsets.
+        let limits = blaze_tab::Limits {
+            most_bytes: source.len().min(blaze_tab::Limits::SHIPPED.most_bytes),
+            most_depth: 2,
+            ..blaze_tab::Limits::SHIPPED
+        };
+        let parsed = match blaze_tab::read(source.as_bytes(), limits, alloc) {
             Ok(v) => v,
-            Err(_) => {
+            Err(err) => {
                 TableValue::new(columns, rows).free();
-                return Err(CompactString::from_str(
-                    "failed to parse KPI ledger `kpis.tab` as valid blaze-tab",
-                ));
+                let detail = blaze_own::format_in!(alloc, "failed to parse KPI ledger `{path}`: {err}");
+                return Err(CompactString::from_str(detail.as_str()));
             }
         };
         let Value::List(entries) = &parsed else {
@@ -925,6 +962,134 @@ pub fn parse_kpis_table(
     let mut tbl = TableValue::new(columns, rows);
     tbl.push_plan_step("Scan(runs.kpis, cols=17)");
     Ok(tbl)
+}
+
+#[cfg(test)]
+#[test]
+fn cli_start_profile_reports_metered_cpu_and_jit_spans() {
+    use blaze_own::testing::{Counting, TestHeap};
+    use blaze_own::Erased;
+
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let telemetry = RunTelemetry {
+            logical_cores: 4,
+            profile_txt: Some(CompactString::from_str(
+                "phases       check 12000000 · in main 12000000 (ns)\n\
+                 phase used   check: used: 310 us user, 90 us sys, 0 waits\n",
+            )),
+            start_txt: Some(CompactString::from_str(
+                "phases       program_run 2000000000 · in main 2000000000 (ns)\n\
+                 phase used   program_run: used: 1.2 G instr, 1.1 s user, 20 ms sys, 17 stat 4 ms, 0 waits\n\
+                 run jit      need_rpcs=2 placed=1 found=0 made=1 make_ms=7 verify_ms=0 serve_ms=0 opt_hits=0 opt_promoted=0\n\
+                 run phases   pre_front_ms=0 jit_loop_ms=10 post_boot_image_ms=0\n",
+            )),
+        };
+        for granular in [false, true] {
+            let table = if granular {
+                parse_run_spans_table(&telemetry)
+            } else {
+                parse_run_last_table(&telemetry)
+            };
+            let cpu = table.col_index("cpu_ms").expect("cpu_ms");
+            let leak = table.col_index("cold_fast_leak").expect("cold_fast_leak");
+            for (phase, expected) in [("check", 0.4), ("program_run", 1120.0), ("run.jit_loop", 10.0)] {
+                let row = table.rows.iter()
+                    .find(|row| cell_text(row.as_slice().first()) == Some(phase))
+                    .expect("CLI phase");
+                assert_eq!(cell_as_f64(row.as_slice().get(cpu)), Some(expected));
+                assert!(matches!(&row[leak], CellValue::Bool(v) if *v == (phase == "run.jit_loop")));
+            }
+            let has_make = table.rows.iter()
+                .any(|row| cell_text(row.as_slice().first()) == Some("jit.make"));
+            assert_eq!(has_make, granular);
+            table.free();
+        }
+        telemetry.free();
+    }
+    counting.assert_empty();
+}
+
+#[cfg(test)]
+#[test]
+fn duplicate_phases_keep_cpu_and_leak_from_the_longest_span() {
+    use blaze_own::testing::{Counting, TestHeap};
+    use blaze_own::Erased;
+
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let telemetry = RunTelemetry {
+            logical_cores: 4,
+            profile_txt: Some(CompactString::from_str(
+                "phases lto 10000000 · emit 20000000 (ns)\n\
+                 phase used lto: used: 30 ms user, 0 ms sys\n\
+                 lto phases hot_opt=0 cold_fast=1\n",
+            )),
+            start_txt: Some(CompactString::from_str(
+                "phases lto 20000000 · emit 10000000 (ns)\n\
+                 phase used lto: used: 5 ms user, 0 ms sys\n",
+            )),
+        };
+        let spans = parse_all_spans(&telemetry, false);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].phase.as_str(), "lto");
+        assert_eq!((spans[0].wall_ms, spans[0].cpu_ms), (20.0, 5.0));
+        assert!(!spans[0].cold_fast_leak);
+        assert_eq!(spans[1].phase.as_str(), "emit");
+        assert_eq!(spans[1].wall_ms, 20.0);
+        assert!(spans[1].cold_fast_leak);
+        spans.drop_with_alloc_elems(alloc);
+        telemetry.free();
+    }
+    counting.assert_empty();
+}
+
+#[cfg(test)]
+#[test]
+fn kpi_ledger_preserves_tab_errors_and_bounds_expanded_keys() {
+    use blaze_own::testing::{Counting, TestHeap};
+    use blaze_own::Erased;
+
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let mut repeated = CompactString::from_str("[[");
+        for _ in 0..1024 {
+            repeated.push('x');
+        }
+        repeated.push_str("];");
+        for _ in 0..70 {
+            repeated.push_str(" [1]");
+        }
+        repeated.push(']');
+        for (text, cause) in [
+            ("\n[[crate crate]; [a b]]", "duplicate column name"),
+            (repeated.as_str(), "expanded keys"),
+        ] {
+            let ledger = KpiLedger {
+                repo_tab: Some(CompactString::from_str("[[crate]; [app]]")),
+                local_tab: Some(CompactString::from_str(text)),
+            };
+            let error = parse_kpis_table(&ledger, None)
+                .map(|table| table.free())
+                .expect_err("invalid local KPI ledger");
+            assert!(error.as_str().contains("local orc/kpis.tab"));
+            assert!(error.as_str().contains(cause));
+            assert!(error.as_str().contains("at byte"));
+            if text.starts_with('\n') {
+                assert!(error.as_str().contains("(2:"));
+            }
+            error.free();
+            ledger.free();
+        }
+        repeated.free();
+    }
+    counting.assert_empty();
 }
 
 #[derive(Clone, Copy)]

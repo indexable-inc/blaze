@@ -48,6 +48,9 @@ const MAX_STDERR_BYTES: usize = 4 << 20;
 const LIVE_LINE_MAX_BYTES: usize = 512;
 /// Maximum number of `Machine::step` iterations per command line (guard against runaway loops).
 const MAX_MACHINE_STEPS: usize = 250_000;
+/// Search path shared by `which`, capture, and PTYs when a session has no PATH.
+/// An explicitly empty PATH still means the pane's current directory.
+pub(crate) const DEFAULT_EXEC_PATH: &str = "/usr/bin:/bin";
 
 /// Pending interactive external process to be attached to a PTY + `blaze-vt` terminal block.
 #[derive(Clone, Debug)]
@@ -99,32 +102,75 @@ pub struct RunOpts<'w> {
     pub capture_deadline: Duration,
 }
 
+impl RunOpts<'_> {
+    fn cancelled(&self) -> bool {
+        self.watch.is_some_and(|watch| watch.lock().cancel_requested)
+    }
+}
+
+/// A cancel ends the entire line, even inside a shell `try`. Keep the capture and
+/// diagnostic history, but discard all changes and pending effects from replay.
+fn cancelled_line(
+    mut state: EngineState<'static>,
+    mut streamed_lines: Vec<String>,
+    current_line: String,
+    external_ends: Vec<ExternalEnd>,
+    capture: Option<ExternalResult<'static>>,
+) -> ExecResult {
+    let alloc = Alloc::global();
+    let exit_code = ExternalOutcome::Cancelled { signal: SIGINT }.exit_code();
+    state.last_exit = exit_code;
+    if !current_line.is_empty() {
+        streamed_lines.push(current_line);
+    }
+    let value = match capture {
+        Some(output) => output.into_output(alloc),
+        None => blaze_sh::Value::error(
+            ShellError::new(ErrorKind::User, Span::ZERO, "command cancelled", alloc),
+            alloc,
+        ),
+    };
+    ExecResult {
+        outcome: EvalOutcome { exit_code, value, state, terminal_passthrough: false },
+        streamed_lines,
+        rust_meta: None,
+        interactive_spawn: None,
+        forked_label: None,
+        external_ends,
+    }
+}
+
 /// Drive `blaze_sh::machine::Machine` to completion for `src` starting from `state`.
 pub fn run_command_line(src: &str, state: EngineState<'static>, opts: RunOpts<'_>) -> ExecResult {
+    if opts.cancelled() {
+        return cancelled_line(state, Vec::new(), String::new(), Vec::new(), None);
+    }
     let alloc = Alloc::global();
-    let initial_cwd = state.cwd.as_ref().to_owned();
-    let home = state.get_env("HOME").unwrap_or("").to_owned();
-    let oldpwd = state.get_env("OLDPWD").unwrap_or(&initial_cwd).to_owned();
-    let path_env = state.get_env("PATH").map(str::to_owned);
-
-    let mut cur_cwd = initial_cwd;
-    let mut machine = Machine::new(src, state);
+    let mut machine = Machine::new(src, state.fork());
     let mut streamed_lines: Vec<String> = Vec::new();
     let mut current_line = String::new();
     let mut found = LineFindings::default();
 
     for _ in 0..MAX_MACHINE_STEPS {
-        match machine.step() {
+        let step = machine.step();
+        if opts.cancelled() {
+            return cancelled_line(state, streamed_lines, current_line, found.external_ends, None);
+        }
+        match step {
             Step::Done(outcome) => {
                 if !current_line.is_empty() {
                     streamed_lines.push(current_line);
+                }
+                // The evaluator rolls back deferred effects when a later stage errors.
+                if !outcome.terminal_passthrough {
+                    found.interactive_spawn = None;
                 }
                 return ExecResult {
                     outcome,
                     streamed_lines,
                     rust_meta: found.rust_meta,
                     interactive_spawn: found.interactive_spawn,
-                    forked_label: found.forked_label,
+                    forked_label: machine.take_forked_label().map(|label| label.as_ref().to_owned()),
                     external_ends: found.external_ends,
                 };
             }
@@ -142,18 +188,29 @@ pub fn run_command_line(src: &str, state: EngineState<'static>, opts: RunOpts<'_
                 }
             },
             Step::Need(req) => {
-                let ans = with alloc = alloc {
-                    handle_request(
-                        req,
-                        &mut cur_cwd,
-                        &home,
-                        &oldpwd,
-                        path_env.as_deref(),
-                        opts,
-                        &mut found,
-                    )
+                let answer = with alloc = alloc {
+                    handle_request(req, machine.request_state(), opts, &mut found)
                 };
-                machine.answer(ans);
+                if opts.cancelled() || found.external_ends.last().is_some_and(
+                    |end| matches!(end.outcome, ExternalOutcome::Cancelled { .. }),
+                ) {
+                    let capture = if let Ok(Answer::External(output)) = answer {
+                        Some(output)
+                    } else {
+                        None
+                    };
+                    return cancelled_line(
+                        state,
+                        streamed_lines,
+                        current_line,
+                        found.external_ends,
+                        capture,
+                    );
+                }
+                match answer {
+                    Ok(ans) => machine.answer(ans),
+                    Err((error, code)) => machine.answer_error(error, code),
+                }
             }
         }
     }
@@ -165,7 +222,8 @@ pub fn run_command_line(src: &str, state: EngineState<'static>, opts: RunOpts<'_
         "command exceeded host step budget",
         alloc,
     );
-    let fallback_state = EngineState::new(&cur_cwd, &[], alloc);
+    let mut fallback_state = state;
+    fallback_state.last_exit = 1;
     ExecResult {
         outcome: EvalOutcome {
             value: blaze_sh::Value::error(err, alloc),
@@ -175,8 +233,8 @@ pub fn run_command_line(src: &str, state: EngineState<'static>, opts: RunOpts<'_
         },
         streamed_lines,
         rust_meta: found.rust_meta,
-        interactive_spawn: found.interactive_spawn,
-        forked_label: found.forked_label,
+        interactive_spawn: None,
+        forked_label: None,
         external_ends: found.external_ends,
     }
 }
@@ -187,20 +245,19 @@ pub fn run_command_line(src: &str, state: EngineState<'static>, opts: RunOpts<'_
 struct LineFindings {
     rust_meta: Option<RustCellMeta>,
     interactive_spawn: Option<InteractiveSpawn>,
-    forked_label: Option<String>,
     external_ends: Vec<ExternalEnd>,
 }
 
 fn handle_request(
     req: Request<'static>,
-    cur_cwd: &mut String,
-    home: &str,
-    oldpwd: &str,
-    path_env: Option<&str>,
+    state: &EngineState<'static>,
     opts: RunOpts<'_>,
     found: &mut LineFindings,
-) -> Answer<'static> using alloc: Alloc<'static> {
-    match req {
+) -> Result<Answer<'static>, (ShellError<'static>, i32)> using alloc: Alloc<'static> {
+    let cur_cwd = state.cwd.as_ref();
+    let home = state.get_env("HOME").unwrap_or("");
+    let path_env = state.get_env("PATH");
+    Ok(match req {
         Request::ReadDir { path, show_hidden } => {
             let resolved = resolve_path(path.as_str(), cur_cwd, home);
             match read_dir_entries(&resolved, show_hidden) {
@@ -234,18 +291,11 @@ fn handle_request(
             Err(msg) => Answer::Err(ShellError::new(ErrorKind::Io, Span::ZERO, &msg, alloc)),
         },
         Request::ChangeDir { path } => {
-            let raw = path.as_str();
-            let target = if raw.is_empty() || raw == "~" {
-                if home.is_empty() { PathBuf::from(cur_cwd.as_str()) } else { PathBuf::from(home) }
-            } else if raw == "-" {
-                PathBuf::from(oldpwd)
-            } else {
-                resolve_path(raw, cur_cwd, home)
-            };
+            // blaze-sh resolves `cd -` and HOME against the current replay state.
+            let target = resolve_path(path.as_str(), cur_cwd, home);
             match fs::canonicalize(&target) {
                 Ok(canon) if canon.is_dir() => {
                     let s = canon.to_string_lossy().into_owned();
-                    *cur_cwd = s.clone();
                     Answer::ChangedDir(Scoped::new(CapString::from_str(&s), alloc))
                 }
                 Ok(canon) => {
@@ -259,7 +309,8 @@ fn handle_request(
             }
         }
         Request::Which { name } => {
-            let found = which_lookup(name.as_str(), path_env).map(|p| {
+            let path = path_env.unwrap_or(DEFAULT_EXEC_PATH);
+            let found = which_lookup_at(name.as_str(), path, Path::new(cur_cwd)).map(|p| {
                 Scoped::new(CapString::from_str(&p.to_string_lossy()), alloc)
             });
             Answer::FoundPath(found)
@@ -270,7 +321,7 @@ fn handle_request(
             let max_ns = 3_600_000_000_000u64; // 1hr hard upper bound per sleep call
             let capped = total_ns.min(max_ns);
             let deadline = Instant::now() + Duration::from_nanos(capped);
-            while Instant::now() < deadline {
+            while Instant::now() < deadline && !opts.cancelled() {
                 let rem = deadline.saturating_duration_since(Instant::now());
                 thread::sleep(rem.min(Duration::from_millis(25)));
             }
@@ -294,7 +345,7 @@ fn handle_request(
                     cwd.as_str(),
                     mode == ExternalMode::Interactive,
                 ) {
-                    return Answer::External(res);
+                    return Ok(Answer::External(res));
                 }
             }
             if mode == ExternalMode::Interactive && opts.allow_interactive_pty {
@@ -307,7 +358,7 @@ fn handle_request(
                         second: program.as_str().to_owned(),
                     };
                     let msg = error.to_string();
-                    return Answer::Err(ShellError::new(ErrorKind::External, Span::ZERO, &msg, alloc));
+                    return Ok(Answer::Err(ShellError::new(ErrorKind::External, Span::ZERO, &msg, alloc)));
                 }
                 let spawn = InteractiveSpawn {
                     program: program.as_str().to_owned(),
@@ -354,7 +405,11 @@ fn handle_request(
                     }
                     Err(error) => {
                         let msg = error.to_string();
-                        Answer::Err(ShellError::new(ErrorKind::External, Span::ZERO, &msg, alloc))
+                        let err = ShellError::new(ErrorKind::External, Span::ZERO, &msg, alloc);
+                        if let Some(outcome @ ExternalOutcome::SpawnFailed { .. }) = error.outcome() {
+                            return Err((err, outcome.exit_code()));
+                        }
+                        Answer::Err(err)
                     }
                 }
             }
@@ -382,10 +437,9 @@ fn handle_request(
                 .map(|s| s.as_str().to_owned())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "fork".to_owned());
-            found.forked_label = Some(name.clone());
             Answer::Forked(Scoped::new(CapString::from_str(&name), alloc))
         }
-    }
+    })
 }
 
 /// Resolve a potentially `~`-prefixed or relative path against `cwd`.
@@ -663,16 +717,24 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 pub(crate) fn which_lookup(name: &str, path_env: Option<&str>) -> Option<PathBuf> {
+    let ambient;
+    let path = match path_env {
+        Some(path) => path,
+        None => {
+            ambient = std::env::var_os("PATH")?;
+            ambient.to_str()?
+        }
+    };
+    which_lookup_at(name, path, Path::new(""))
+}
+
+pub(crate) fn which_lookup_at(name: &str, path: &str, cwd: &Path) -> Option<PathBuf> {
     if name.contains('/') {
-        let p = PathBuf::from(name);
+        let p = cwd.join(name);
         return if is_exec(&p) { Some(p) } else { None };
     }
-    let path_str = path_env
-        .map(str::to_owned)
-        .or_else(|| std::env::var("PATH").ok())
-        .unwrap_or_default();
-    for dir in std::env::split_paths(&path_str) {
-        let candidate = dir.join(name);
+    for dir in std::env::split_paths(path) {
+        let candidate = cwd.join(dir).join(name);
         if is_exec(&candidate) {
             return Some(candidate);
         }
@@ -874,25 +936,23 @@ fn run_external_captured(
     let mut has_columns = false;
     let mut has_git_pager = false;
     let mut has_git_cfg = false;
-    if !env.is_empty() {
-        cmd.env_clear();
-        for (k, v) in env.iter() {
-            match k.as_ref() {
-                "NO_COLOR" if !v.as_ref().is_empty() => has_no_color = true,
-                "TERM" => has_term = true,
-                "COLORTERM" => has_colorterm = true,
-                "CLICOLOR" => has_clicolor = true,
-                "CLICOLOR_FORCE" => has_clicolor_force = true,
-                "FORCE_COLOR" => has_force_color = true,
-                "CARGO_TERM_COLOR" => has_cargo_color = true,
-                "GH_FORCE_TTY" => has_gh_tty = true,
-                "COLUMNS" => has_columns = true,
-                "GIT_PAGER" => has_git_pager = true,
-                "GIT_CONFIG_COUNT" => has_git_cfg = true,
-                _ => {}
-            }
-            cmd.env(k.as_ref(), v.as_ref());
+    cmd.env_clear().env("PATH", DEFAULT_EXEC_PATH);
+    for (k, v) in env.iter() {
+        match k.as_ref() {
+            "NO_COLOR" if !v.as_ref().is_empty() => has_no_color = true,
+            "TERM" => has_term = true,
+            "COLORTERM" => has_colorterm = true,
+            "CLICOLOR" => has_clicolor = true,
+            "CLICOLOR_FORCE" => has_clicolor_force = true,
+            "FORCE_COLOR" => has_force_color = true,
+            "CARGO_TERM_COLOR" => has_cargo_color = true,
+            "GH_FORCE_TTY" => has_gh_tty = true,
+            "COLUMNS" => has_columns = true,
+            "GIT_PAGER" => has_git_pager = true,
+            "GIT_CONFIG_COUNT" => has_git_cfg = true,
+            _ => {}
         }
+        cmd.env(k.as_ref(), v.as_ref());
     }
     if !has_term {
         cmd.env("TERM", "xterm-256color");
@@ -1546,8 +1606,8 @@ impl RunWatch {
     }
 
     /// Stop this line's run: the program running now gets `SIGINT` to its process group, then
-    /// `SIGTERM` and `SIGKILL` [`STOP_GRACE`] apart; a program the line starts later gets
-    /// `SIGINT` as it starts. What it printed is kept and the block says it was cancelled.
+    /// `SIGTERM` and `SIGKILL` [`STOP_GRACE`] apart. Pending host requests stop before
+    /// starting new work. What the program printed is kept.
     pub fn cancel(&self) {
         let mut state = self.lock();
         state.cancel_requested = true;
@@ -1713,7 +1773,16 @@ impl LiveTail {
         if line.is_empty() {
             return None;
         }
-        Some((stream, String::from_utf8_lossy(line).into_owned()))
+        // A read or the line cap can split a scalar. Keep the bytes for the next
+        // read without rendering a replacement character for a partial suffix.
+        let text = match core::str::from_utf8(line) {
+            Ok(text) => text.to_owned(),
+            Err(err) if err.error_len().is_none() => {
+                String::from_utf8_lossy(&line[..err.valid_up_to()]).into_owned()
+            }
+            Err(_) => String::from_utf8_lossy(line).into_owned(),
+        };
+        Some((stream, text))
     }
 }
 
@@ -2121,6 +2190,128 @@ mod tests {
         assert_eq!(text_of(&run, OutputStream::Stdout), "before\n");
         assert!(run.end.elapsed < Duration::from_secs(20), "the stop took {:?}", run.end.elapsed);
         assert!(is_gone(pid), "pid {pid} was reaped");
+    }
+
+    #[test]
+    fn cancelled_pipeline_keeps_the_first_capture_and_rolls_back_the_line() {
+        let watch = std::sync::Arc::new(RunWatch::new(Instant::now()));
+        let canceller = {
+            let watch = std::sync::Arc::clone(&watch);
+            thread::spawn(move || {
+                await_live_line(&watch, "before");
+                watch.cancel();
+            })
+        };
+        let alloc = Alloc::global();
+        let result = run_command_line(
+            "$env.X = 'changed'; ^sh -c 'echo before; sleep 30' | ^cat",
+            EngineState::new("/", &[("PATH", DEFAULT_EXEC_PATH)], alloc),
+            RunOpts { allow_interactive_pty: true, watch: Some(&watch), capture_deadline: Duration::from_secs(60) },
+        );
+        canceller.join().expect("cancel thread");
+        let [end] = result.external_ends.as_slice() else { panic!("only sh should start") };
+        assert!(matches!(end.outcome, ExternalOutcome::Cancelled { .. }));
+        assert!(end.needs_statement());
+        assert_eq!(result.outcome.exit_code, 130);
+        assert_eq!(result.outcome.state.last_exit, 130);
+        assert_eq!(result.outcome.state.get_env("X"), None);
+        assert!(result.interactive_spawn.is_none());
+        let blaze_sh::Value::Output(output) = result.outcome.value else { panic!("lost capture") };
+        assert_eq!(output.stdout_bytes(alloc).as_slice(), b"before\n");
+    }
+
+    #[test]
+    fn which_observes_same_line_path_and_pane_directory() {
+        let state = EngineState::new("/", &[("PATH", "/dev/null")], Alloc::global());
+        let opts = RunOpts { allow_interactive_pty: false, watch: None, capture_deadline: Duration::from_secs(2) };
+        let result = run_command_line("$env.PATH = 'bin'; which sh", state, opts);
+        let blaze_sh::Value::Table(table) = result.outcome.value else { panic!("expected which table") };
+        assert_eq!(table.nrows(), 1);
+        assert_eq!(table.get_by_name(0, "path").and_then(blaze_sh::Value::as_str), Some("/bin/sh"));
+    }
+
+    #[test]
+    fn rolled_back_line_does_not_publish_a_pending_fork() {
+        let state = EngineState::new("/", &[], Alloc::global());
+        let opts = RunOpts { allow_interactive_pty: false, watch: None, capture_deadline: Duration::from_secs(2) };
+        let result = run_command_line("fork branch; 1 / 0", state, opts);
+        assert_eq!(result.outcome.exit_code, 1);
+        assert!(result.forked_label.is_none());
+    }
+
+    #[test]
+    fn catch_restores_only_the_pre_try_fork_intent() {
+        let state = EngineState::new("/", &[], Alloc::global());
+        let opts = RunOpts { allow_interactive_pty: false, watch: None, capture_deadline: Duration::from_secs(2) };
+        let result = run_command_line("try { fork branch; 1 / 0 } catch { 42 }", state.fork(), opts);
+        assert_eq!(result.outcome.exit_code, 0);
+        assert!(result.forked_label.is_none());
+        let result = run_command_line("fork kept; try { fork lost; 1 / 0 } catch { 42 }", state, opts);
+        assert_eq!(result.outcome.exit_code, 0);
+        assert_eq!(result.forked_label.as_deref(), Some("kept"));
+    }
+
+    #[test]
+    fn failed_spawn_rolls_back_and_reports_127() {
+        let state = EngineState::new("/", &[("PATH", "/dev/null")], Alloc::global());
+        let opts = RunOpts { allow_interactive_pty: false, watch: None, capture_deadline: Duration::from_secs(2) };
+        let result = run_command_line("$env.X = 'changed'; ^missing", state.fork(), opts);
+        assert!(matches!(result.outcome.value, blaze_sh::Value::Error(_)));
+        assert_eq!(result.outcome.exit_code, 127);
+        assert_eq!(result.outcome.state.last_exit, 127);
+        assert_eq!(result.outcome.state.get_env("X"), None);
+
+        let caught = run_command_line("try { ^missing } catch { 42 }", state, opts);
+        assert_eq!(caught.outcome.exit_code, 0);
+    }
+
+    #[test]
+    fn catch_cannot_commit_a_cancelled_sleep() {
+        let watch = std::sync::Arc::new(RunWatch::new(Instant::now()));
+        let canceller = {
+            let watch = std::sync::Arc::clone(&watch);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                watch.cancel();
+            })
+        };
+        let result = run_command_line(
+            "$env.X = 'changed'; try { sleep 30sec } catch { 42 }",
+            EngineState::new("/", &[], Alloc::global()),
+            RunOpts { allow_interactive_pty: false, watch: Some(&watch), capture_deadline: Duration::from_secs(2) },
+        );
+        canceller.join().expect("cancel thread");
+        assert_eq!(result.outcome.exit_code, 130);
+        assert_eq!(result.outcome.state.last_exit, 130);
+        assert_eq!(result.outcome.state.get_env("X"), None);
+        assert!(result.forked_label.is_none());
+    }
+
+    #[test]
+    fn cancelled_line_never_starts_a_sleep_or_deferred_pty() {
+        let watch = RunWatch::new(Instant::now());
+        watch.cancel();
+        let opts = RunOpts { allow_interactive_pty: true, watch: Some(&watch), capture_deadline: Duration::from_secs(2) };
+        for line in ["sleep 1sec", "^sh"] {
+            let result = run_command_line(line, EngineState::new("/", &[], Alloc::global()), opts);
+            assert_eq!(result.outcome.exit_code, 130);
+            assert_eq!(result.outcome.state.last_exit, 130);
+            assert!(result.interactive_spawn.is_none());
+        }
+    }
+
+    #[test]
+    fn live_line_does_not_split_utf8_at_read_or_capacity() {
+        let mut tail = LiveTail::default();
+        let stream = OutputStream::Stdout;
+        tail.feed(stream, b"x\xc3");
+        assert_eq!(tail.last_line(), Some((stream, "x".to_owned())));
+        tail.feed(stream, b"\xa9\n");
+        assert_eq!(tail.last_line(), Some((stream, "xé".to_owned())));
+        let prefix = "x".repeat(LIVE_LINE_MAX_BYTES - 1);
+        tail.feed(stream, prefix.as_bytes());
+        tail.feed(stream, "é".as_bytes());
+        assert_eq!(tail.last_line(), Some((stream, prefix)));
     }
 
     #[test]

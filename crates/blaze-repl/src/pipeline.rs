@@ -42,7 +42,8 @@ use blaze_own::{Alloc, DropWith, String as DataString, Vec as DataVec, replace_l
 use crate::ReplEdition;
 use crate::pipeline_data::{
     CellValue, CrateSet, OutputFormat, TableValue, WorkspaceCatalog, cmp_i64_f64, edges_table,
-    fixpoint_crates, glob_match, push_f64, push_i64, reachable_from_edge, tarjan_sccs_table,
+    fixpoint_crates, glob_match, push_f64, push_i64, push_tab_text, reachable_from_edge,
+    tarjan_sccs_table,
 };
 use crate::runs::{
     AbPairObs, AbRequest, DEFAULT_AB_SEED, KpiLedger, MAX_AB_PAIRS, RunTelemetry,
@@ -1046,6 +1047,7 @@ struct ActionLogRow {
     mode: CompactString,
     wall_ms: i64,
     summary: CompactString,
+    exit_code: Option<i32>,
 }
 
 impl ActionLogRow {
@@ -1069,23 +1071,70 @@ impl<'a> DropWith<Alloc<'a>> for ActionLogRow {
 fn build_action_report_table(
     log: &[ActionLogRow],
 ) -> TableValue using alloc: Alloc<'_> {
-    let cols = ["action", "status", "crates", "mode", "wall_ms", "summary"];
+    let cols = ["action", "status", "crates", "mode", "wall_ms", "summary", "exit_code"];
     let mut columns = CompactVec::with_capacity(cols.len());
     for c in cols {
         columns.push(CompactString::from_str(c));
     }
     let mut rows = CompactVec::with_capacity(log.len());
     for entry in log {
-        let mut row = CompactVec::with_capacity(6);
+        let mut row = CompactVec::with_capacity(cols.len());
         row.push(CellValue::Text(CompactString::from_str(entry.action.as_str())));
         row.push(CellValue::Text(CompactString::from_str(entry.status.as_str())));
         row.push(CellValue::Int(entry.crates_count));
         row.push(CellValue::Text(CompactString::from_str(entry.mode.as_str())));
         row.push(CellValue::Int(entry.wall_ms));
         row.push(CellValue::Text(CompactString::from_str(entry.summary.as_str())));
+        row.push(match entry.exit_code {
+            Some(code) => CellValue::Int(i64::from(code)),
+            None => CellValue::Null,
+        });
         rows.push(row);
     }
     TableValue::new(columns, rows)
+}
+
+// Text at the document root may itself be an explicitly rendered .to_json(),
+// .to_tab() or .explain() result. Inside a container it must be a single Tab token.
+fn render_tab_member(
+    value: &PipelineValue,
+    catalog: &WorkspaceCatalog,
+) -> CompactString using alloc: Alloc<'_> {
+    if let PipelineValue::Text(s) = value {
+        let mut text = CompactString::new();
+        push_tab_text(&mut text, s.as_str());
+        return text;
+    }
+    // A type prefix is display syntax. A nested record occupies one Tab map.
+    if let PipelineValue::Record { fields, .. } = value {
+        return render_record(None, fields.as_slice(), catalog);
+    }
+    render_pipeline_value(value, catalog, OutputFormat::Tab)
+}
+
+fn render_record(
+    type_tag: Option<&CompactString>,
+    fields: &[RecordField],
+    catalog: &WorkspaceCatalog,
+) -> CompactString using alloc: Alloc<'_> {
+    let mut out = CompactString::new();
+    if let Some(tag) = type_tag {
+        out.push_str(tag.as_str());
+        out.push(' ');
+    }
+    out.push('{');
+    for (i, f) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        push_tab_text(&mut out, f.key.as_str());
+        out.push_str(": ");
+        let vs = render_tab_member(&f.value, catalog);
+        out.push_str(vs.as_str());
+        vs.free();
+    }
+    out.push('}');
+    out
 }
 
 /// Render any [`PipelineValue`] into compact `blaze-tab` (non-TTY/MCP) or aligned TTY table.
@@ -1102,6 +1151,11 @@ pub fn render_pipeline_value(
             let mut s = CompactString::new();
             push_i64(&mut s, *n);
             s
+        }
+        PipelineValue::Float(n) if format == OutputFormat::Tab => {
+            let float: Value<Alloc<'_>> = Value::Float(*n);
+            let encoded = blaze_tab::write(&float, alloc).expect("scalar float has no nesting");
+            CompactString::from_str(encoded.as_str())
         }
         PipelineValue::Float(n) => {
             let mut s = CompactString::new();
@@ -1122,7 +1176,7 @@ pub fn render_pipeline_value(
                 if i > 0 {
                     out.push(' ');
                 }
-                let s = render_pipeline_value(item, catalog, OutputFormat::Tab);
+                let s = render_tab_member(item, catalog);
                 out.push_str(s.as_str());
                 s.free();
             }
@@ -1130,24 +1184,7 @@ pub fn render_pipeline_value(
             out
         }
         PipelineValue::Record { type_tag, fields } => {
-            let mut out = CompactString::new();
-            if let Some(tag) = type_tag {
-                out.push_str(tag.as_str());
-                out.push(' ');
-            }
-            out.push('{');
-            for (i, f) in fields.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                out.push_str(f.key.as_str());
-                out.push_str(": ");
-                let vs = render_pipeline_value(&f.value, catalog, OutputFormat::Tab);
-                out.push_str(vs.as_str());
-                vs.free();
-            }
-            out.push('}');
-            out
+            render_record(type_tag.as_ref(), fields.as_slice(), catalog)
         }
         PipelineValue::Closure(cl) => {
             let mut out = CompactString::from_str("|");
@@ -1170,6 +1207,54 @@ pub fn render_pipeline_value(
             out
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn typed_records_are_single_tab_maps_inside_records_and_lists() {
+    use blaze_own::testing::{Counting, TestHeap};
+    use blaze_own::Erased;
+
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let catalog = WorkspaceCatalog::empty();
+        let mut fields = CompactVec::new();
+        fields.push(RecordField {
+            key: CompactString::from_str("profile"),
+            value: PipelineValue::Text(CompactString::from_str("Release")),
+        });
+        let spec = PipelineValue::Record {
+            type_tag: Some(CompactString::from_str("BuildSpec")),
+            fields,
+        };
+        let root = render_pipeline_value(&spec, &catalog, OutputFormat::Tab);
+        assert_eq!(root.as_str(), "BuildSpec {profile: Release}");
+        root.free();
+
+        let mut items = CompactVec::new();
+        items.push(spec.clone_in());
+        let mut fields = CompactVec::new();
+        fields.push(RecordField { key: CompactString::from_str("spec"), value: spec });
+        fields.push(RecordField {
+            key: CompactString::from_str("specs"),
+            value: PipelineValue::List(items),
+        });
+        let record = PipelineValue::Record { type_tag: None, fields };
+        let text = render_pipeline_value(&record, &catalog, OutputFormat::Tab);
+        let parsed = blaze_tab::read(text.as_str().as_bytes(), blaze_tab::Limits::SHIPPED, alloc)
+            .expect("nested records must form valid Tab");
+        let specs = parsed.get("specs").unwrap().as_list().unwrap();
+        assert_eq!(specs.len(), 1);
+        for value in [parsed.get("spec").unwrap(), &specs[0]] {
+            assert_eq!(value.get("profile").unwrap().as_str(), Some("Release"));
+        }
+        text.free();
+        record.free();
+        catalog.free();
+    }
+    counting.assert_empty();
 }
 
 #[blaze::linear]
@@ -3353,6 +3438,7 @@ fn dispatch_check_batch<H: PipelineHost>(
                 mode: CompactString::from_str("empty"),
                 wall_ms: 0,
                 summary: CompactString::from_str("empty CrateSet (0 crates matched)"),
+                exit_code: None,
             },
         );
         return Ok(());
@@ -3371,6 +3457,7 @@ fn dispatch_check_batch<H: PipelineHost>(
             mode: CompactString::from_str("check"),
             wall_ms: exec.wall_ms as i64,
             summary: exec.summary,
+            exit_code: Some(exec.exit_code),
         },
     );
     Ok(())
@@ -3399,6 +3486,7 @@ fn dispatch_build_batch<H: PipelineHost>(
                 mode: CompactString::from_str("empty"),
                 wall_ms: 0,
                 summary: CompactString::from_str("empty CrateSet (0 crates matched)"),
+                exit_code: None,
             },
         );
         return Ok(());
@@ -3418,6 +3506,7 @@ fn dispatch_build_batch<H: PipelineHost>(
             mode: mode_label,
             wall_ms: exec.wall_ms as i64,
             summary: exec.summary,
+            exit_code: Some(exec.exit_code),
         },
     );
     Ok(())
@@ -3446,6 +3535,7 @@ fn dispatch_test_batch<H: PipelineHost>(
                 mode: CompactString::from_str("empty"),
                 wall_ms: 0,
                 summary: CompactString::from_str("empty CrateSet (0 crates matched)"),
+                exit_code: None,
             },
         );
         return Ok(());
@@ -3468,6 +3558,7 @@ fn dispatch_test_batch<H: PipelineHost>(
             mode: mode_label,
             wall_ms: exec.wall_ms as i64,
             summary: exec.summary,
+            exit_code: Some(exec.exit_code),
         },
     );
     Ok(())
@@ -3707,6 +3798,8 @@ fn build_test_spec_from_value<'a>(
         match f.key.as_str() {
             "filter" => {
                 spec.filter = if let PipelineValue::Text(s) = &f.value {
+                    blaze_api::validate_test_filter(s.as_str())
+                        .map_err(|msg| PipelineError::new_in(msg))?;
                     Some(DataString::from_str_in(s.as_str(), alloc))
                 } else if matches!(&f.value, PipelineValue::Null) {
                     None
@@ -3793,6 +3886,8 @@ fn build_check_spec_from_value<'a>(
                     let PipelineValue::Text(s) = it else {
                         return Err(PipelineError::new_in("`targets` entries must be strings"));
                     };
+                    blaze_api::validate_target_entry(s.as_str())
+                        .map_err(|msg| PipelineError::new_in(msg))?;
                     spec.targets.push(DataString::from_str_in(s.as_str(), alloc));
                 }
             }
@@ -3954,8 +4049,9 @@ pub fn decode_session_snapshot_json(
     if json.len() > crate::MAX_SESSION_FRAME_BYTES {
         return Err(PipelineError::new_in("session snapshot exceeds 4 MiB"));
     }
-    let val = read_in(json.as_bytes(), JsonLimits::SHIPPED, alloc).map_err(|_| {
-        PipelineError::new_in("corrupt `.blzrepl` snapshot: invalid JSON syntax")
+    let val = read_in(json.as_bytes(), JsonLimits::SHIPPED, alloc).map_err(|err| {
+        let message = blaze_own::format_in!(alloc, "corrupt `.blzrepl` snapshot: {err}");
+        PipelineError::new_in(message.as_str())
     })?;
     let cursor = Cursor::root(&val, alloc);
 

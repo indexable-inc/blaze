@@ -9,6 +9,8 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use blaze_cli_spec::blaze_app::{BLAZE_APP, CompleteTarget, resolve_blaze_target};
+use blaze_cli_spec::remote::visit_command_words;
 use blaze_own::{Alloc, Share};
 use blaze_sh::builtins::{BUILTIN_SPECS, find_spec};
 use blaze_sh::lex::{HighlightSpan, highlight, is_incomplete};
@@ -189,11 +191,10 @@ fn cached_cwd_data_files(cwd: &str) -> Vec<CwdDataFileEntry> {
     }
     let mtime = fs::metadata(cwd).ok().and_then(|m| m.modified().ok());
     CACHE.with(|cell| {
-        if let Some(hit) = cell.borrow().as_ref()
-            && hit.cwd == cwd
-            && hit.mtime == mtime
-        {
-            return hit.entries.clone();
+        if let Some(hit) = cell.borrow().as_ref() {
+            if hit.cwd == cwd && hit.mtime == mtime {
+                return hit.entries.clone();
+            }
         }
         let mut entries = Vec::new();
         if let Ok(rd) = fs::read_dir(cwd) {
@@ -251,11 +252,11 @@ pub fn is_known_command_prefix(
     if KEYWORDS.iter().any(|(k, _)| k.starts_with(&clean_lower)) {
         return true;
     }
-    if let Some(dir) = cwd
-        && cached_cwd_data_files(dir)
+    if cwd.is_some_and(|dir| {
+        cached_cwd_data_files(dir)
             .iter()
             .any(|f| f.name.to_ascii_lowercase().starts_with(&clean_lower))
-    {
+    }) {
         return true;
     }
     if let Ok(path_var) = std::env::var("PATH") {
@@ -287,9 +288,7 @@ pub fn is_known_command_prefix(
             out
         });
         let idx = bins.partition_point(|b| b.as_str() < clean_lower.as_str());
-        if let Some(cand) = bins.get(idx)
-            && cand.starts_with(&clean_lower)
-        {
+        if bins.get(idx).is_some_and(|cand| cand.starts_with(&clean_lower)) {
             return true;
         }
     }
@@ -648,6 +647,8 @@ pub struct Editor {
     pub completion_selected: usize,
     pub completion_scroll: usize,
     pub completion_replace_start: usize,
+    /// The exact replacement text. Its byte length also pins the original cursor.
+    completion_prefix: String,
     /// When the user explicitly presses `Esc` to dismiss auto-opened completions on a token,
     /// remember that token's start offset so we don't immediately re-open until they move on.
     completions_suppressed_token_start: Option<usize>,
@@ -793,6 +794,7 @@ impl Editor {
             completion_selected: 0,
             completion_scroll: 0,
             completion_replace_start: 0,
+            completion_prefix: String::new(),
             completions_suppressed_token_start: None,
             auto_popup: false,
             auto_dot_pos: None,
@@ -877,21 +879,23 @@ impl Editor {
     /// over external `eza` wrappers unless explicitly overridden in `~/.config/blaze-shell/`.
     pub fn load_user_abbreviations(&mut self, home: &str) {
         let home_p = PathBuf::from(home);
-        let nu_paths = [
-            home_p.join("Library/Application Support/nushell/abbreviations.nuon"),
-            home_p.join(".config/nushell/abbreviations.nuon"),
-        ];
-        for path in &nu_paths {
-            if let Ok(raw) = fs::read_to_string(path) {
-                for (k, v) in parse_nuon_abbreviations(&raw) {
-                    self.abbreviations.entry(k).or_insert(v);
+        // These entries can expand on Enter. Never read them relative to the launch directory.
+        if home_p.is_absolute() {
+            for path in [
+                home_p.join("Library/Application Support/nushell/abbreviations.nuon"),
+                home_p.join(".config/nushell/abbreviations.nuon"),
+            ] {
+                if let Ok(raw) = fs::read_to_string(path) {
+                    for (k, v) in parse_nuon_abbreviations(&raw) {
+                        self.abbreviations.entry(k).or_insert(v);
+                    }
                 }
             }
-        }
-        let blaze_path = home_p.join(".config/blaze-shell/abbreviations.nuon");
-        if let Ok(raw) = fs::read_to_string(&blaze_path) {
-            for (k, v) in parse_nuon_abbreviations(&raw) {
-                self.abbreviations.insert(k, v);
+            let blaze_path = home_p.join(".config/blaze-shell/abbreviations.nuon");
+            if let Ok(raw) = fs::read_to_string(&blaze_path) {
+                for (k, v) in parse_nuon_abbreviations(&raw) {
+                    self.abbreviations.insert(k, v);
+                }
             }
         }
         // User `[abbreviations]` in `~/.config/blaze-shell/config.toml` take top priority.
@@ -1108,9 +1112,7 @@ impl Editor {
         };
 
         // 1. Wrap active selection when typing an opening bracket or quote.
-        if let Some((a, b)) = self.selection_range()
-            && let Some(close) = pair_close(ch)
-        {
+        if let (Some((a, b)), Some(close)) = (self.selection_range(), pair_close(ch)) {
             self.push_undo(EditOp::Other);
             let mut open_buf = [0u8; 4];
             let mut close_buf = [0u8; 4];
@@ -1188,9 +1190,8 @@ impl Editor {
             return false;
         }
         self.clamp_cursor();
-        if let Some(ch) = self.text[self.cursor..].chars().next()
-            && matches!(ch, '}' | ')' | ']' | '"' | '\'')
-        {
+        let next = self.text[self.cursor..].chars().next();
+        if let Some(ch) = next.filter(|&ch| matches!(ch, '}' | ')' | ']' | '"' | '\'')) {
             self.cursor += ch.len_utf8();
             self.last_edit_op = EditOp::Other;
             return true;
@@ -1623,8 +1624,7 @@ impl Editor {
         }
         // Replace placeholder entry pushed by `take_submitted` if it matches.
         if let Some(last) = self.history_entries.last_mut()
-            && last.command == trimmed
-            && last.timestamp_ns == 0
+            .filter(|last| last.command == trimmed && last.timestamp_ns == 0)
         {
             *last = entry.clone();
         } else {
@@ -1862,9 +1862,7 @@ impl Editor {
     }
 
     fn move_reverse_search(&mut self, older: bool) {
-        if let Some(rs) = &mut self.reverse_search
-            && !rs.results.is_empty()
-        {
+        if let Some(rs) = self.reverse_search.as_mut().filter(|rs| !rs.results.is_empty()) {
             rs.selected = if older {
                 if rs.selected + 1 < rs.results.len() { rs.selected + 1 } else { 0 }
             } else {
@@ -1914,7 +1912,15 @@ impl Editor {
     // IntelliJ-style live autocomplete + Fish ghost autosuggestion
     // -------------------------------------------------------------------------
 
+    fn set_completions(&mut self, start: usize, items: Vec<CompletionItem>) {
+        self.completion_replace_start = start;
+        self.completion_prefix.clear();
+        self.completion_prefix.push_str(&self.text[start..self.cursor]);
+        self.completions = items;
+    }
+
     pub fn dismiss_completions(&mut self) {
+        self.completion_prefix.clear();
         self.completions.clear();
         self.completion_selected = 0;
         self.completion_scroll = 0;
@@ -2010,29 +2016,12 @@ impl Editor {
             return false;
         }
 
-        let stage_start = before.rfind(['|', ';', '\n']).map_or(0, |p| p + 1);
-        let stage_raw = &before[stage_start..];
-        let stage_trimmed = stage_raw.trim_start();
-        if stage_trimmed.is_empty() {
-            return false;
-        }
-        let trailing_space = stage_raw.ends_with(char::is_whitespace);
-        let words: Vec<&str> = stage_trimmed.split_whitespace().collect();
+        let words = completed_words(&before[..token_start]);
         if words.is_empty() {
-            return false;
-        }
-
-        // First token (command / bare data file / variable): auto-open by default as soon as >= 1 char is typed!
-        if words.len() == 1 && !trailing_space {
             return !prefix.is_empty();
         }
-
         let cmd_base = words[0].trim_start_matches('^').rsplit('/').next().unwrap_or(words[0]);
-        let done_words = if trailing_space {
-            &words[1..]
-        } else {
-            &words[1..words.len() - 1]
-        };
+        let done_words = &words[1..];
         let has_done_sub = done_words.iter().any(|w| !w.starts_with('-'));
 
         // Keep exact unique leaf subcommands (`git add`, `bgit wt add `) quiet so the 1-line
@@ -2042,12 +2031,9 @@ impl Editor {
             if active.subcommands.is_empty() {
                 return !prefix.is_empty();
             }
-            if !prefix.is_empty()
-                && let Some(exact) = active
-                    .subcommands
-                    .iter()
-                    .find(|s| !s.hidden && (s.name == prefix || s.aliases.contains(&prefix)))
-            {
+            if let Some(exact) = active.subcommands.iter().find(|s| {
+                !prefix.is_empty() && !s.hidden && (s.name == prefix || s.aliases.contains(&prefix))
+            }) {
                 let matching_count = active
                     .subcommands
                     .iter()
@@ -2078,28 +2064,28 @@ impl Editor {
         }
 
         if cmd_base == "blaze" {
-            if has_done_sub {
-                return !prefix.is_empty();
-            }
-            let app = &blaze_cli_spec::blaze_app::BLAZE_APP;
-            if !prefix.is_empty()
-                && blaze_cli_spec::blaze_app::find_subcommand(prefix).is_some()
-                && app
-                    .subcommands
-                    .iter()
-                    .filter(|c| !c.hidden && c.name.starts_with(prefix))
-                    .count()
-                    <= 1
-            {
+            let Some(target) = blaze_target(words, prefix) else {
                 return false;
-            }
-            return true;
+            };
+            return match target {
+                CompleteTarget::SubcommandOrFlag { command, .. } => {
+                    !command.subcommands.iter().any(|sub| {
+                        !sub.hidden && (sub.name == prefix || sub.aliases.contains(&prefix))
+                            && sub.spec.subcommands.is_empty()
+                    })
+                }
+                CompleteTarget::OptValue { opt, .. } => !prefix.is_empty() || !opt.possible_values.is_empty(),
+                CompleteTarget::FlagName { .. } => true,
+                CompleteTarget::Positional { .. } => !prefix.is_empty(),
+            };
         }
 
-        if !has_done_sub
-            && let Some(cli) = blaze_cli_spec::manual::manual_spec_in(cmd_base, None, Alloc::global())
-            && !cli.subcommands.is_empty()
-        {
+        let manual = if has_done_sub {
+            None
+        } else {
+            blaze_cli_spec::manual::manual_spec_in(cmd_base, None, Alloc::global())
+        };
+        if let Some(cli) = manual.filter(|cli| !cli.subcommands.is_empty()) {
             if !prefix.is_empty()
                 && cli.subcommands.iter().any(|s| s.name.as_str() == prefix)
                 && cli
@@ -2275,8 +2261,7 @@ impl Editor {
                 .as_deref()
                 .and_then(|lbl| items.iter().position(|it| it.label == lbl))
                 .unwrap_or(0);
-            self.completion_replace_start = token_start;
-            self.completions = items;
+            self.set_completions(token_start, items);
             self.completion_selected = new_sel;
             self.sync_completion_scroll();
             self.sync_ghost_to_selected_completion();
@@ -2314,8 +2299,7 @@ impl Editor {
             self.dismiss_completions();
             return;
         }
-        self.completion_replace_start = token_start;
-        self.completions = items;
+        self.set_completions(token_start, items);
         self.completion_selected = 0;
         self.completion_scroll = 0;
 
@@ -2384,8 +2368,7 @@ impl Editor {
                 if narrowed.is_empty() {
                     self.dismiss_completions();
                 } else {
-                    self.completion_replace_start = new_tok_start;
-                    self.completions = narrowed;
+                    self.set_completions(new_tok_start, narrowed);
                     self.completion_selected = 0;
                     self.completion_scroll = 0;
                     self.sync_ghost_to_selected_completion();
@@ -2486,11 +2469,38 @@ impl Editor {
     ) -> Vec<CompletionItem> {
         let before = &self.text[..self.cursor];
         let prev_non_ws = before[..token_start].trim_end();
-        let at_cmd_pos = prev_non_ws.is_empty()
-            || prev_non_ws.ends_with('|')
-            || prev_non_ws.ends_with(';')
-            || prev_non_ws.ends_with('\n');
-
+        let stage_words = completed_words(&before[..token_start]);
+        let at_cmd_pos = stage_words.is_empty();
+        let cmd0 = stage_words.first().copied().unwrap_or("");
+        let cmd_base = cmd0.trim_start_matches('^').rsplit('/').next().unwrap_or(cmd0);
+        let target = if cmd_base == "blaze" {
+            let Some(target) = blaze_target(stage_words.clone(), prefix) else {
+                return Vec::new();
+            };
+            Some(target)
+        } else {
+            if prefix.starts_with('-') && stage_words.contains(&"--") {
+                return Vec::new();
+            }
+            None
+        };
+        if let Some(CompleteTarget::OptValue { opt, prefix: query, inline_flag, .. }) = target {
+            if !opt.possible_values.is_empty() {
+                return opt.possible_values.iter()
+                    .filter(|value| !value.hidden && value.name.starts_with(query))
+                    .map(|value| {
+                        let label = format!("{}{}", inline_flag.unwrap_or(""), value.name);
+                        CompletionKind::Keyword.matched(
+                            label, opt.value_name.to_owned(), value.help.to_owned(),
+                            (0..prefix.chars().count()).collect(),
+                        )
+                    })
+                    .collect();
+            }
+            if inline_flag.is_some() || prefix.starts_with('-') {
+                return Vec::new();
+            }
+        }
         let at_expr_start = at_cmd_pos || prev_non_ws.ends_with('(');
         let mut scored: Vec<(i32, CompletionItem)> = Vec::new();
 
@@ -2513,8 +2523,8 @@ impl Editor {
             } else if let Some(slot) = state.get_var("_") {
                 collect_value_path_completions(&slot.value, "", &prefix[1..], false, &mut scored);
             }
-        } else if at_expr_start
-            && let Some((file_part, rest_after_dot)) = split_data_file_dot_prefix(prefix)
+        } else if let Some((file_part, rest_after_dot)) = at_expr_start
+            .then(|| split_data_file_dot_prefix(prefix)).flatten()
         {
             let abs = resolve_preview_path(state.cwd.as_ref(), file_part, state.get_env("HOME"));
             if let Some(parsed) = load_cached_open_preview(&abs) {
@@ -2556,13 +2566,13 @@ impl Editor {
                 if !var_prefix.is_empty() && var_matches == 1 {
                     if var_prefix == "env" {
                         exact_container = Some(clone_value_global(&Value::Record(state.env_record())));
-                    } else if let Some(slot) = state.get_var(var_prefix)
-                        && matches!(
+                    } else if let Some(slot) = state.get_var(var_prefix) {
+                        if matches!(
                             slot.value,
                             Value::Record(_) | Value::Table(_) | Value::List(_) | Value::Output(_)
-                        )
-                    {
-                        exact_container = Some(clone_value_global(&slot.value));
+                        ) {
+                            exact_container = Some(clone_value_global(&slot.value));
+                        }
                     }
                 }
                 if let Some(val) = exact_container {
@@ -2615,11 +2625,6 @@ impl Editor {
                 }
             }
         } else if prefix.starts_with('-') {
-            let stage_start = before.rfind(['|', ';', '\n']).map_or(0, |p| p + 1);
-            let stage_prefix = before[stage_start..token_start].trim();
-            let stage_words: Vec<&str> = stage_prefix.split_whitespace().collect();
-            let cmd0 = stage_words.first().copied().unwrap_or("");
-            let cmd_base = cmd0.trim_start_matches('^').rsplit('/').next().unwrap_or(cmd0);
             let subcmd = stage_words
                 .get(1)
                 .copied()
@@ -2627,13 +2632,12 @@ impl Editor {
             let mut seen_flags: HashSet<String> = HashSet::new();
 
             // 1. Native `blaze-sh` builtin flags, curated `git`/`blaze` flags, and `bgit` `bstd::cli` flags/opts.
-            if cmd_base == "git"
-                && let Some(sub) = subcmd
-                && let Some(meta) = GIT_SUBCOMMAND_SIGNATURES.iter().find(|m| m.name == sub)
+            if let Some(meta) = subcmd.filter(|_| cmd_base == "git")
+                .and_then(|sub| GIT_SUBCOMMAND_SIGNATURES.iter().find(|m| m.name == sub))
             {
                 for (idx, &(tok, _short, desc)) in meta.flags.iter().enumerate() {
                     if let Some((score, idxs)) = fuzzy_match_score(tok, prefix)
-                        && seen_flags.insert(tok.to_owned())
+                        .filter(|_| seen_flags.insert(tok.to_owned()))
                     {
                         let rank = (meta.flags.len().saturating_sub(idx)).min(16) as i32;
                         scored.push((
@@ -2643,24 +2647,40 @@ impl Editor {
                     }
                 }
             }
-            if cmd_base == "blaze" {
-                let app = &blaze_cli_spec::blaze_app::BLAZE_APP;
-                if let Some(sub) = subcmd
-                    && let Some(entry) = blaze_cli_spec::blaze_app::find_subcommand(sub)
-                {
-                    let cmd = entry.spec;
-                    let flags = cmd.flags.iter().chain(app.flags.iter())
-                        .filter(|f| !f.hidden).map(|f| (f.long, f.short, f.help));
-                    let opts = cmd.opts.iter().chain(app.opts.iter())
-                        .filter(|o| !o.hidden).map(|o| (o.long, o.short, o.help));
-                    for (long, short, help) in flags.chain(opts) {
-                        let tok = format!("--{long}");
+            if let Some(CompleteTarget::FlagName { command, .. }) = target {
+                let flags = command.flags.iter().filter(|f| !f.hidden).map(|f| (f.long, f.short, f.help));
+                let opts = command.opts.iter().filter(|o| !o.hidden).map(|o| (o.long, o.short, o.help));
+                let mut offer = |long: Option<&str>, short: Option<char>, help: &str| {
+                    let mut add = |tok: String, detail: String| {
                         if let Some((score, idxs)) = fuzzy_match_score(&tok, prefix)
-                            && seen_flags.insert(tok.clone())
+                            .filter(|_| seen_flags.insert(tok.clone()))
                         {
-                            let detail = short.map(|c| format!("-{c}")).unwrap_or_default();
                             scored.push((score + 65, CompletionKind::Flag.matched(tok, detail, help.to_owned(), idxs)));
                         }
+                    };
+                    if let Some(c) = short {
+                        if !prefix.starts_with("--") {
+                            add(format!("-{c}"), long.map(|name| format!("--{name}")).unwrap_or_default());
+                        }
+                    }
+                    if let Some(name) = long {
+                        add(format!("--{name}"), short.map(|c| format!("-{c}")).unwrap_or_default());
+                    }
+                };
+                for (long, short, help) in flags.chain(opts) {
+                    offer(Some(long), short, help);
+                }
+                // The parser checks each spelling independently, including hidden declarations.
+                for (name, ch, help, enabled) in [
+                    ("help", 'h', "Print help", true),
+                    ("version", 'V', "Print version", command.version.is_some()),
+                ] {
+                    if enabled {
+                        let has_long = command.flags.iter().any(|f| f.long == name)
+                            || command.opts.iter().any(|o| o.long == name);
+                        let has_short = command.flags.iter().any(|f| f.short == Some(ch))
+                            || command.opts.iter().any(|o| o.short == Some(ch));
+                        offer((!has_long).then_some(name), (!has_short).then_some(ch), help);
                     }
                 }
             }
@@ -2672,7 +2692,7 @@ impl Editor {
                     }
                     let long_tok = format!("--{}", f.long);
                     if let Some((score, idxs)) = fuzzy_match_score(&long_tok, prefix)
-                        && seen_flags.insert(long_tok.clone())
+                        .filter(|_| seen_flags.insert(long_tok.clone()))
                     {
                         scored.push((
                             score + 60,
@@ -2686,7 +2706,7 @@ impl Editor {
                     }
                     let long_tok = format!("--{}", o.long);
                     if let Some((score, idxs)) = fuzzy_match_score(&long_tok, prefix)
-                        && seen_flags.insert(long_tok.clone())
+                        .filter(|_| seen_flags.insert(long_tok.clone()))
                     {
                         scored.push((
                             score + 60,
@@ -2732,7 +2752,7 @@ impl Editor {
             if let Some(spec) = find_spec(cmd_base) {
                 for &flag in spec.flags {
                     if let Some((score, idxs)) = fuzzy_match_score(flag, prefix)
-                        && seen_flags.insert(flag.to_owned())
+                        .filter(|_| seen_flags.insert(flag.to_owned()))
                     {
                         scored.push((
                             score + 40,
@@ -2754,7 +2774,7 @@ impl Editor {
                 for entry in ov.flags.iter() {
                     let flag = entry.name.as_str();
                     if let Some((score, idxs)) = fuzzy_match_score(flag, prefix)
-                        && seen_flags.insert(flag.to_owned())
+                        .filter(|_| seen_flags.insert(flag.to_owned()))
                     {
                         scored.push((
                             score + 60,
@@ -2781,16 +2801,17 @@ impl Editor {
                 .unwrap_or_default();
             let home_opt = (!home.is_empty()).then_some(home);
             let mut spec_sources = Vec::new();
-            if let Some(sub) = subcmd
-                && let Some(sub_spec) =
-                    crate::cli_spec_driver::lookup_nonblocking(cmd_base, Some(sub), &path_env, home_opt)
-            {
-                spec_sources.push((55i32, sub_spec));
-            }
-            if let Some(top_spec) =
-                crate::cli_spec_driver::lookup_nonblocking(cmd_base, None, &path_env, home_opt)
-            {
-                spec_sources.push((35i32, top_spec));
+            // The built-in schema is authoritative at every depth. Probing
+            // the root or a parent would reintroduce flags rejected here.
+            if target.is_none() {
+                if let Some(sub) = subcmd {
+                    if let Some(spec) = crate::cli_spec_driver::lookup_nonblocking(cmd_base, Some(sub), &path_env, home_opt) {
+                        spec_sources.push((55i32, spec));
+                    }
+                }
+                if let Some(spec) = crate::cli_spec_driver::lookup_nonblocking(cmd_base, None, &path_env, home_opt) {
+                    spec_sources.push((35i32, spec));
+                }
             }
 
             for (boost, spec) in spec_sources {
@@ -2800,9 +2821,11 @@ impl Editor {
                     let short_s = f.short.as_ref().map(|s| s.as_str());
                     let long_s = f.long.as_ref().map(|s| s.as_str());
 
-                    if let Some(long) = long_s
-                        && let Some((score, idxs)) = fuzzy_match_score(long, prefix)
-                        && seen_flags.insert(long.to_owned())
+                    if let Some((long, (score, idxs))) = long_s.and_then(|long| {
+                        fuzzy_match_score(long, prefix)
+                            .filter(|_| seen_flags.insert(long.to_owned()))
+                            .map(|hit| (long, hit))
+                    })
                     {
                         let detail = match (short_s, hint) {
                             (Some(s), Some(h)) => format!("{s}  {h}"),
@@ -2822,10 +2845,13 @@ impl Editor {
                     }
 
                     // Also match short flags when user typed `-` (not `--`).
-                    if !prefix.starts_with("--")
-                        && let Some(short) = short_s
-                        && let Some((score, idxs)) = fuzzy_match_score(short, prefix)
-                        && seen_flags.insert(short.to_owned())
+                    if let Some((short, (score, idxs))) = short_s
+                        .filter(|_| !prefix.starts_with("--"))
+                        .and_then(|short| {
+                            fuzzy_match_score(short, prefix)
+                                .filter(|_| seen_flags.insert(short.to_owned()))
+                                .map(|hit| (short, hit))
+                        })
                     {
                         let detail = match (long_s, hint) {
                             (Some(l), _) => l.to_owned(),
@@ -2993,11 +3019,6 @@ impl Editor {
             }
         } else {
             // Smart command-aware argument completions (`ssh`, `git`, `blaze`, `cd`, table columns).
-            let stage_start = before.rfind(['|', ';', '\n']).map_or(0, |p| p + 1);
-            let stage_prefix = before[stage_start..token_start].trim();
-            let stage_words: Vec<&str> = stage_prefix.split_whitespace().collect();
-            let cmd0 = stage_words.first().copied().unwrap_or("");
-            let cmd_base = cmd0.trim_start_matches('^').rsplit('/').next().unwrap_or(cmd0);
             let subcmd = stage_words.get(1).copied();
 
             let mut handled_specialized = false;
@@ -3098,29 +3119,17 @@ impl Editor {
                 } else if matches!(active_spec.name, "merge" | "merge-base" | "log" | "add") {
                     collect_branch_completions(state.cwd.as_ref(), prefix, &mut scored);
                 }
-            } else if cmd_base == "blaze" && subcmd.is_none() {
-                let total_cmds = blaze_cli_spec::blaze_app::BLAZE_APP.subcommands.len();
-                for (idx, cmd) in blaze_cli_spec::blaze_app::BLAZE_APP.subcommands.iter().enumerate() {
-                    if cmd.hidden {
-                        continue;
-                    }
-                    if let Some((score, idxs)) = fuzzy_match_score(cmd.name, prefix) {
-                        let rank = (total_cmds.saturating_sub(idx)).min(16) as i32;
-                        scored.push((
-                            score + 65 + rank,
-                            CompletionItem {
-                                label: cmd.name.to_owned(),
-                                insert: cmd.name.to_owned(),
-                                detail: "blaze".to_owned(),
-                                doc: cmd.about.to_owned(),
-                                kind: CompletionKind::Subcommand,
-                                icon: Some("rust_dark"),
-                                avatar_path: None,
-                                fs_meta: None,
-                                match_indices: idxs,
-                                preview: None,
-                            },
-                        ));
+            } else if let Some(CompleteTarget::SubcommandOrFlag { command, .. }) = target {
+                for (idx, cmd) in command.subcommands.iter().enumerate().filter(|(_, c)| !c.hidden) {
+                    for name in core::iter::once(cmd.name).chain(cmd.aliases.iter().copied()) {
+                        if let Some((score, idxs)) = fuzzy_match_score(name, prefix) {
+                            let rank = (command.subcommands.len() - idx).min(16) as i32;
+                            let mut item = CompletionKind::Subcommand.matched(
+                                name.to_owned(), "blaze".to_owned(), cmd.about.to_owned(), idxs,
+                            );
+                            item.icon = Some("rust_dark");
+                            scored.push((score + 65 + rank, item));
+                        }
                     }
                 }
                 handled_specialized = true;
@@ -3143,7 +3152,7 @@ impl Editor {
                     for entry in ov.subcommands.iter() {
                         let sub = entry.name.as_str();
                         if let Some((score, idxs)) = fuzzy_match_score(sub, prefix)
-                            && seen_subs.insert(sub.to_owned())
+                            .filter(|_| seen_subs.insert(sub.to_owned()))
                         {
                             scored.push((
                                 score + 70,
@@ -3166,7 +3175,7 @@ impl Editor {
                     for s in spec.subcommands.iter() {
                         let sub = s.name.as_str();
                         if let Some((score, idxs)) = fuzzy_match_score(sub, prefix)
-                            && seen_subs.insert(sub.to_owned())
+                            .filter(|_| seen_subs.insert(sub.to_owned()))
                         {
                             scored.push((
                                 score + 62,
@@ -3206,12 +3215,12 @@ impl Editor {
             }
             // Remote sans-IO repository & package search (`git clone`, `gh repo clone`, `cargo add`,
             // `bun add`, `npm install`, `brew install`) with live Retina GitHub org/owner avatars!
-            if !handled_specialized
-                && let Some(rctx) = blaze_cli_spec::remote::detect_remote_context(
-                    before,
-                    blaze_own::Alloc::global(),
-                )
-            {
+            let remote = if handled_specialized {
+                None
+            } else {
+                blaze_cli_spec::remote::detect_remote_context(before, blaze_own::Alloc::global())
+            };
+            if let Some(rctx) = remote {
                 handled_specialized = true;
                 let provider_tag = match rctx.provider {
                     blaze_cli_spec::remote::RemoteProvider::GitHubRepo { .. } => "GitHub",
@@ -3267,6 +3276,9 @@ impl Editor {
                             ));
                         } else {
                             for (rank, sug) in suggestions.into_iter().enumerate() {
+                                let Some(insert) = remote_insert(before, token_start, &rctx, sug.insert) else {
+                                    return Vec::new();
+                                };
                                 let (kind, icon) = match sug.provider {
                                     blaze_cli_spec::remote::RemoteProvider::GitHubRepo { .. } => {
                                         (CompletionKind::RemoteRepo, None)
@@ -3288,7 +3300,7 @@ impl Editor {
                                     2000 - rank as i32,
                                     CompletionItem {
                                         label: sug.label,
-                                        insert: sug.insert,
+                                        insert,
                                         detail: sug.detail,
                                         doc: sug.doc,
                                         kind,
@@ -3334,13 +3346,13 @@ impl Editor {
                         None
                     };
                     for zm in self.zoxide.query(prefix, &self.local_host, now_ns, 20) {
-                        if let Some(anchor) = anchored_prefix.as_deref()
-                            && (!zm.is_local
+                        if anchored_prefix.as_deref().is_some_and(|anchor| {
+                            !zm.is_local
                                 || !zm
                                     .path
                                     .get(..anchor.len())
-                                    .is_some_and(|p| p.eq_ignore_ascii_case(anchor)))
-                        {
+                                    .is_some_and(|p| p.eq_ignore_ascii_case(anchor))
+                        }) {
                             continue;
                         }
                         let short = crate::prompt::abbreviate_home(&zm.path, home);
@@ -3350,12 +3362,12 @@ impl Editor {
                             } else {
                                 format!("{}/", zm.path.trim_end_matches('/'))
                             };
-                            let (disp_label, mq) = if let Some(dp) = resolved_dir_prefix.as_deref()
-                                && dir_insert.len() > dp.len()
+                            let (disp_label, mq) = if let Some(dp) = resolved_dir_prefix.as_deref().filter(|dp| {
+                                dir_insert.len() > dp.len()
                                 && dir_insert
                                     .get(..dp.len())
                                     .is_some_and(|p| p.eq_ignore_ascii_case(dp))
-                            {
+                            }) {
                                 (dir_insert[dp.len()..].to_owned(), prefix_leaf)
                             } else {
                                 (
@@ -3437,9 +3449,8 @@ impl Editor {
             let total_hist = self.history.len();
             let start_idx = total_hist.saturating_sub(256);
             for (offset, cmd) in self.history[start_idx..].iter().enumerate() {
-                if let Some(rest) = cmd.strip_prefix(before_tok)
-                    && let Some(tok) = rest.split_whitespace().next()
-                    && !tok.is_empty()
+                if let Some(tok) = cmd.strip_prefix(before_tok)
+                    .and_then(|rest| rest.split_whitespace().next())
                 {
                     let recency = 1 + (offset as i32 * 4) / (total_hist - start_idx).max(1) as i32;
                     let entry = hist_boosts.entry(tok.to_owned()).or_insert(0);
@@ -3451,9 +3462,8 @@ impl Editor {
             if let Some(&hb) = hist_boosts.get(&item.insert) {
                 *score += hb;
             }
-            if let Some(gt) = ghost_predicted_tok.as_deref()
-                && item.kind != CompletionKind::Hint
-                && item.insert == gt
+            if item.kind != CompletionKind::Hint
+                && ghost_predicted_tok.as_deref() == Some(item.insert.as_str())
             {
                 *score += 120;
             }
@@ -3492,9 +3502,15 @@ impl Editor {
         if item.kind == CompletionKind::Hint {
             return false;
         }
+        // A rendered row may outlive the token it was computed for.
+        let start = self.completion_replace_start;
+        if self.text.get(start..self.cursor) != Some(self.completion_prefix.as_str())
+            || self.text.get(..self.cursor).map(token_start_offset) != Some(start)
+        {
+            self.dismiss_completions();
+            return false;
+        }
         self.push_undo(EditOp::Other);
-        self.clamp_cursor();
-        let start = clamp_char_boundary(&self.text, self.completion_replace_start).min(self.cursor);
         let mut insert = item.insert;
         let is_cell_path_insert = insert.starts_with('.')
             || insert.ends_with('.')
@@ -3701,11 +3717,38 @@ pub fn shell_quote_if_needed(s: &str) -> String {
     format!("\"{escaped}\"")
 }
 
+/// The popup replaces the whole token, while the provider replaces only
+/// the query suffix (for example, after `github:`).
+fn remote_insert(
+    before: &str,
+    token_start: usize,
+    context: &blaze_cli_spec::remote::RemoteContext<'_>,
+    mut insert: String,
+) -> Option<String> {
+    insert.insert_str(0, before.get(token_start..context.replace_start)?);
+    Some(insert)
+}
+
+/// Share quote, escape and pipeline boundaries with remote CLI completion.
+/// Keep an explicitly empty argument, which may satisfy a pending option.
+fn completed_words(before: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    visit_command_words(before, |_, raw| {
+        words.push(blaze_cli_spec::explain::strip_outer_quotes(raw));
+    });
+    words
+}
+
+fn blaze_target<'a>(mut words: Vec<&'a str>, prefix: &'a str) -> Option<CompleteTarget<'a>> {
+    words.push(prefix);
+    resolve_blaze_target(&mut words)
+}
+
 fn token_start_offset(before: &str) -> usize {
     before
         .char_indices()
         .rev()
-        .find(|&(_, c)| c.is_whitespace() || matches!(c, '|' | ';' | '(' | '[' | '{'))
+        .find(|&(_, c)| matches!(c, ' ' | '\t' | '\r' | '\n' | '|' | ';' | '(' | '[' | '{'))
         .map_or(0, |(p, c)| p + c.len_utf8())
 }
 
@@ -4307,34 +4350,17 @@ impl Editor {
         {
             return None;
         }
-        let cursor = self.cursor.min(self.text.len());
+        let cursor = clamp_char_boundary(&self.text, self.cursor);
         let before = &self.text[..cursor];
-        let stage_start = before.rfind(['|', ';', '\n']).map_or(0, |p| p + 1);
-        let stage_raw = &before[stage_start..];
-        let stage_trimmed = stage_raw.trim_start();
-        if stage_trimmed.is_empty() {
+        if is_inside_comment_or_quotes(before) {
             return None;
         }
-
-        let trailing_space = stage_raw.ends_with(char::is_whitespace);
-        let words: Vec<&str> = stage_trimmed.split_whitespace().collect();
-        if words.is_empty() {
-            return None;
-        }
-
-        // Only show live hints once a command word is followed by whitespace (at least 1 arg slot).
-        if words.len() == 1 && !trailing_space {
-            return None;
-        }
-
-        let cmd_base = words[0].trim_start_matches('^').rsplit('/').next().unwrap_or(words[0]);
-        let (done_words, cur_prefix, replace_start) = if trailing_space {
-            (&words[1..], "", cursor)
-        } else {
-            let last = *words.last().unwrap_or(&"");
-            let rstart = cursor.saturating_sub(last.len());
-            (&words[1..words.len() - 1], last, rstart)
-        };
+        let replace_start = token_start_offset(before);
+        let words = completed_words(&before[..replace_start]);
+        let first = *words.first()?;
+        let cmd_base = first.trim_start_matches('^').rsplit('/').next().unwrap_or(first);
+        let done_words = &words[1..];
+        let cur_prefix = &before[replace_start..];
         let typing_flag = cur_prefix.starts_with('-');
 
         // 1. `bgit` — driven directly from `bgit::cli_spec()` (supports nested `worktree add/list/sync/...`!).
@@ -4344,12 +4370,10 @@ impl Editor {
             }
             let active = resolve_bgit_spec(done_words);
             if !active.subcommands.is_empty() {
-                if !cur_prefix.is_empty()
-                    && let Some(exact) = active
-                        .subcommands
-                        .iter()
-                        .find(|s| !s.hidden && (s.name == cur_prefix || s.aliases.contains(&cur_prefix)))
-                {
+                if let Some(exact) = active.subcommands.iter().find(|s| {
+                    !cur_prefix.is_empty() && !s.hidden
+                        && (s.name == cur_prefix || s.aliases.contains(&cur_prefix))
+                }) {
                     let matching_count = active
                         .subcommands
                         .iter()
@@ -4386,8 +4410,8 @@ impl Editor {
                 }
                 return None;
             }
-            if !cur_prefix.is_empty()
-                && let Some(meta) = GIT_SUBCOMMAND_SIGNATURES.iter().find(|m| m.name == cur_prefix)
+            if let Some(meta) = GIT_SUBCOMMAND_SIGNATURES.iter()
+                .find(|m| !cur_prefix.is_empty() && m.name == cur_prefix)
             {
                 let matching_count = GIT_SUBCOMMANDS
                     .iter()
@@ -4415,7 +4439,6 @@ impl Editor {
             if typing_flag {
                 return None;
             }
-            let app = &blaze_cli_spec::blaze_app::BLAZE_APP;
             let preview_flags = |spec: &blaze_cli_spec::blaze_app::CommandSpec<'_>| -> Vec<(String, String)> {
                 spec.flags
                     .iter()
@@ -4430,47 +4453,36 @@ impl Editor {
                     .take(4)
                     .collect()
             };
-            let sub = done_words.iter().copied().find(|w| !w.starts_with('-'));
-            if let Some(sub_name) = sub
-                && let Some(entry) = blaze_cli_spec::blaze_app::find_subcommand(sub_name)
-            {
-                let cmd = entry.spec;
-                let sig = if cmd.usage_args.is_empty() {
-                    format!("blaze {}", entry.name)
-                } else {
-                    format!("blaze {} {}", entry.name, cmd.usage_args)
-                };
-                return Some(LiveHint::Signature {
-                    anchor_byte: replace_start,
-                    signature: sig,
-                    about: entry.about.to_owned(),
-                    flags: preview_flags(cmd),
-                });
-            }
-            if !cur_prefix.is_empty()
-                && let Some(entry) = blaze_cli_spec::blaze_app::find_subcommand(cur_prefix)
-            {
-                let n_match = app
-                    .subcommands
-                    .iter()
-                    .filter(|c| !c.hidden && c.name.starts_with(cur_prefix))
-                    .count();
-                if n_match <= 1 {
-                    let cmd = entry.spec;
-                    let sig = if cmd.usage_args.is_empty() {
-                        format!("blaze {}", entry.name)
-                    } else {
-                        format!("blaze {} {}", entry.name, cmd.usage_args)
-                    };
-                    return Some(LiveHint::Signature {
-                        anchor_byte: replace_start,
-                        signature: sig,
-                        about: entry.about.to_owned(),
-                        flags: preview_flags(cmd),
-                    });
+            let cmd = match blaze_target(words, cur_prefix)? {
+                CompleteTarget::SubcommandOrFlag { command, .. } => {
+                    command.subcommands.iter()
+                        .find(|s| !s.hidden && (s.name == cur_prefix || s.aliases.contains(&cur_prefix)))?
+                        .spec
                 }
+                CompleteTarget::Positional { command, .. } => command,
+                CompleteTarget::FlagName { .. } | CompleteTarget::OptValue { .. } => return None,
+            };
+            if cmd.name == BLAZE_APP.name {
+                return None;
             }
-            return None;
+            let mut signature = String::from("blaze ");
+            if let Some(parent) = BLAZE_APP.subcommands.iter().find(|parent| {
+                parent.spec.subcommands.iter().any(|child| child.spec == cmd)
+            }) {
+                signature.push_str(parent.name);
+                signature.push(' ');
+            }
+            signature.push_str(cmd.name);
+            if !cmd.usage_args.is_empty() {
+                signature.push(' ');
+                signature.push_str(cmd.usage_args);
+            }
+            return Some(LiveHint::Signature {
+                anchor_byte: replace_start,
+                signature,
+                about: cmd.about.to_owned(),
+                flags: preview_flags(cmd),
+            });
         }
 
         // 4. Native `blaze-sh` builtins (`ls`, `where`, `sort-by`, `select`, `ps`, `rg`, …).
@@ -4518,9 +4530,8 @@ impl Editor {
                 }
                 return None;
             }
-            if !cli.subcommands.is_empty()
-                && !cur_prefix.is_empty()
-                && let Some(sc) = cli.subcommands.iter().find(|s| s.name.as_str() == cur_prefix)
+            if let Some(sc) = cli.subcommands.iter()
+                .find(|s| !cur_prefix.is_empty() && s.name.as_str() == cur_prefix)
             {
                 let n_match = cli
                     .subcommands
@@ -4790,10 +4801,12 @@ fn collect_path_completions(
     // Lower-priority recursive git-tracked subfolder completion when inside a git repo:
     // surfaces nested files like `src/main.rs` (e.g. `vim .r` or `vim main`) cleanly beneath
     // direct `cwd` matches without scanning ignored build artifacts (`target/`, `node_modules/`).
-    if !file_prefix.is_empty()
-        && !dir_part.starts_with('/')
-        && let Some(subpaths) = crate::prompt::git_tracked_subpaths(&search_dir, dirs_only, 8192)
-    {
+    let tracked = if !file_prefix.is_empty() && !dir_part.starts_with('/') {
+        crate::prompt::git_tracked_subpaths(&search_dir, dirs_only, 8192)
+    } else {
+        None
+    };
+    if let Some(subpaths) = tracked {
         let mut sub_hits: Vec<(i32, CompletionItem)> = Vec::new();
         for rel in subpaths {
             let trimmed = rel.trim_end_matches('/');
@@ -5010,8 +5023,7 @@ fn resolve_stage0_value(stage: &str, state: &EngineState<'_>) -> Option<Value<'s
         return state.get_var("_").map(|s| clone_value_global(&s.value));
     }
     if let Some(rest) = stage.strip_prefix('.')
-        && !stage.starts_with("./")
-        && !stage.starts_with("..")
+        .filter(|rest| !rest.starts_with('/') && !rest.starts_with('.'))
     {
         let root = state.get_var("_")?;
         let owned = clone_value_global(&root.value);
@@ -5179,9 +5191,7 @@ fn is_bare_data_file(tok: &str) -> bool {
 }
 
 fn resolve_preview_path(cwd: &str, raw: &str, home: Option<&str>) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(h) = home
-    {
+    if let (Some(rest), Some(h)) = (raw.strip_prefix("~/"), home) {
         return PathBuf::from(h).join(rest);
     }
     let p = Path::new(raw);
@@ -5903,10 +5913,135 @@ mod tests {
     use super::*;
 
     #[test]
-    fn completion_token_follows_the_whole_unicode_separator() {
-        for before in ["echo\u{a0}雪", "echo\u{3000}雪", "echo 雪"] {
+    fn completion_token_matches_shell_whitespace() {
+        for before in ["echo\u{a0}雪", "echo\u{3000}雪"] {
+            assert_eq!(token_start_offset(before), 0);
+            assert_eq!(completed_words(before), vec![before]);
+        }
+        for before in ["echo 雪", "echo\t雪", "echo\n雪", "echo\r雪"] {
             assert_eq!(&before[token_start_offset(before)..], "雪");
         }
+    }
+
+    #[test]
+    fn blaze_double_dash_as_an_option_value_keeps_flags_and_hints() {
+        let state = EngineState::new("/tmp", &[], blaze_own::testing::heap().alloc());
+        let mut ed = Editor::new();
+        for (line, enabled) in [("blaze run --bin -- ", true), ("blaze run '--' ", false)] {
+            ed.set_text_initial(format!("{line}github:rip"));
+            assert_eq!(ed.live_inline_hint().is_some(), enabled);
+            ed.set_text_initial(format!("{line}--sta"));
+            let items = ed.compute_completions(&state, &[], line.len(), "--sta");
+            assert_eq!(items.iter().any(|item| item.insert == "--stack-protector"), enabled);
+        }
+    }
+
+    #[test]
+    fn newline_starts_a_command_and_stale_popup_cannot_replace_it() {
+        let state = EngineState::new("/tmp", &[], blaze_own::testing::heap().alloc());
+        let mut ed = Editor::new();
+        ed.set_text_initial("echo 雪\n  ech".to_owned());
+        ed.path_bins = Some(Vec::new());
+        let start = token_start_offset(&ed.text);
+        let items = ed.compute_completions(&state, &[], start, "ech");
+        let index = items.iter().position(|item| item.insert == "echo").unwrap();
+        ed.set_completions(start, items);
+        ed.cursor = "echo ".len() + 1;
+        assert!(!ed.apply_completion(index));
+        assert_eq!(ed.text, "echo 雪\n  ech");
+        assert!(ed.completions.is_empty());
+    }
+
+    #[test]
+    fn stale_completion_rejects_cursor_motion_and_same_length_edits() {
+        let state = EngineState::new("/tmp", &[], blaze_own::testing::heap().alloc());
+        let mut ed = Editor::new();
+        ed.set_text_initial("git st".to_owned());
+        ed.refresh_assist(&state, &[], true);
+        assert_eq!(ed.completions[0].insert, "status");
+        ed.cursor -= 1;
+        assert!(!ed.apply_selected_completion());
+        assert_eq!(ed.text, "git st");
+        assert!(ed.completions.is_empty());
+
+        ed.cursor = ed.text.len();
+        ed.refresh_assist(&state, &[], true);
+        assert_eq!(ed.completions[0].insert, "status");
+        ed.text.replace_range(4..6, "co");
+        assert!(!ed.apply_selected_completion());
+        assert_eq!(ed.text, "git co");
+        assert!(ed.completions.is_empty());
+    }
+
+    #[test]
+    fn blaze_completion_keeps_the_remote_trigger_and_unicode_prefix() {
+        let mut ed = Editor::new();
+        ed.set_text_initial("echo 雪 | blaze run github:org/to".to_owned());
+        let ctx = blaze_cli_spec::remote::detect_remote_context(&ed.text, Alloc::global()).unwrap();
+        let start = token_start_offset(&ed.text);
+        let insert = remote_insert(&ed.text, start, &ctx, "org/tool".to_owned()).unwrap();
+        let item = CompletionKind::RemoteRepo.matched(
+            insert, String::new(), String::new(), Vec::new(),
+        );
+        ed.set_completions(start, vec![item]);
+        assert!(ed.apply_selected_completion());
+        assert_eq!(ed.text, "echo 雪 | blaze run github:org/tool");
+    }
+
+    #[test]
+    fn blaze_targets_follow_options_aliases_nested_commands_and_passthrough() {
+        let state = EngineState::new("/tmp", &[], blaze_own::testing::heap().alloc());
+        let mut ed = Editor::new();
+        ed.auto_popup = true;
+        for (line, expected) in [
+            ("blaze -p '雪 | 空' engine-ch", "engine-check"),
+            ("blaze -p '' profile ", "gc"),
+            ("blaze profile gc --keep", "--keep-ancestors"),
+            ("blaze build --stack-protector ", "none"),
+            ("blaze build --stack-protector=n", "--stack-protector=none"),
+        ] {
+            ed.set_text_initial(line.to_owned());
+            ed.refresh_assist(&state, &[], false);
+            assert!(ed.completions.iter().any(|item| item.insert == expected), "{line}");
+            if line.contains("--stack-protector") {
+                assert_eq!(ed.completions.len(), 1, "{line}");
+            }
+        }
+        assert!(ed.apply_selected_completion());
+        assert_eq!(ed.text, "blaze build --stack-protector=none ");
+        for line in ["blaze build --stack-protector=st", "blaze build --stack-protector=a"] {
+            ed.set_text_initial(line.to_owned());
+            ed.refresh_assist(&state, &[], false);
+            assert!(ed.completions.is_empty(), "{line}");
+        }
+        ed.set_text_initial("blaze run -- --sta".to_owned());
+        ed.refresh_assist(&state, &[], false);
+        assert!(ed.completions.is_empty());
+    }
+
+    #[test]
+    fn blaze_implicit_flags_follow_the_active_command() {
+        let state = EngineState::new("/tmp", &[], blaze_own::testing::heap().alloc());
+        let mut ed = Editor::new();
+        for command in ["blaze", "blaze profile gc"] {
+            for flag in ["--help", "-h", "--version", "-V"] {
+                ed.set_text_initial(format!("{command} {flag}"));
+                let items = ed.compute_completions(&state, &[], command.len() + 1, flag);
+                let expected = command == "blaze" || matches!(flag, "--help" | "-h");
+                assert_eq!(items.iter().any(|item| item.insert == flag), expected, "{command} {flag}");
+            }
+        }
+    }
+
+    #[test]
+    fn inline_hint_clamps_utf8_and_uses_the_active_command() {
+        let mut ed = Editor::new();
+        ed.set_text_initial("blaze -p '雪 | 空' profile gc 字".to_owned());
+        ed.cursor -= 1;
+        let LiveHint::Signature { signature, anchor_byte, flags, .. } = ed.live_inline_hint().unwrap();
+        assert_eq!(anchor_byte, "blaze -p '雪 | 空' profile gc ".len());
+        assert!(signature.starts_with("blaze profile gc "));
+        assert!(flags.iter().any(|(flag, _)| flag == "--dry-run"));
     }
 
     #[test]
@@ -5981,6 +6116,20 @@ mod tests {
         assert!(ed.undo());
         assert_eq!(ed.text, "line1\nline2");
         assert_eq!(ed.cursor, 6);
+    }
+
+    #[test]
+    fn tab_out_only_crosses_a_closing_delimiter_without_selection() {
+        let mut ed = Editor::new();
+        ed.set_text_initial("(x)y".to_owned());
+        ed.cursor = 2;
+        ed.selection_anchor = Some(1);
+        assert!(!ed.tab_out());
+        assert_eq!(ed.cursor, 2);
+        ed.selection_anchor = None;
+        assert!(ed.tab_out());
+        assert!(!ed.tab_out());
+        assert_eq!(ed.cursor, 3);
     }
 
     #[test]

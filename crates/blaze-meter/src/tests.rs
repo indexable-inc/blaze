@@ -170,6 +170,150 @@ fn waits_keep_the_longest_and_lose_nothing() {
     assert_eq!(stretch.rows.iter().flatten().find(|row| row.on == "l").map(|row| row.ns), Some(7));
 }
 
+#[test]
+fn phase_wait_reentry_keeps_the_whole_new_wait() {
+    let mut tally = Tally::ZERO;
+    tally.waited("returning", None, 1);
+    for id in 1..WAIT_ROWS {
+        tally.waited("other", Some(id as u64), 10);
+    }
+    let before = *tally.waits();
+    tally.waited("replacement", None, 20);
+    tally.waited("returning", None, 30);
+    let interval = tally.waits().since(&before);
+    assert_eq!(interval.total(), (2, 50));
+    assert_eq!((interval.other_count, interval.other_ns), (0, 0));
+    assert_eq!(interval.longest(), Some(WaitRow { on: "returning", id: None, count: 1, ns: 30 }));
+}
+
+#[test]
+fn multi_wait_reentry_starts_a_new_row_in_the_same_slot() {
+    let mut waits = Waited::ZERO;
+    let mut locks = Locks::ZERO;
+    waits.charge("returning", None, 1, 1);
+    locks.charge("returning", Behind::ReadBehindWrite, 1, None);
+    for id in 1..WAIT_ROWS {
+        waits.charge("kept", Some(id as u64), 1, 10);
+    }
+    for name in OTHER_LOCKS {
+        locks.charge(name, Behind::Holder, 10, None);
+    }
+    let before = (waits, locks);
+    for (key, ns) in [("replacement", 2), ("returning", 3), ("returning", 4)] {
+        waits.charge(key, None, 1, ns);
+        locks.charge(key, Behind::ReadBehindWrite, ns, None);
+    }
+    let waited = waits.since(&before.0);
+    assert_eq!(waited.longest(), Some(WaitRow { on: "returning", id: None, count: 2, ns: 7 }));
+    assert_eq!((waited.other_count, waited.other_ns), (1, 2));
+    let interval = locks.since(&before.1);
+    let row = interval.by_wait()[0].expect("returning");
+    assert_eq!((row.lock, row.contended, row.ns, row.reads_behind_write, row.unseen_holder), ("returning", 2, 7, 2, 2));
+    assert_eq!((interval.other_count, interval.other_ns), (1, 2));
+}
+
+const OTHER_LOCKS: [&str; LOCK_ROWS - 1] = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o"];
+
+#[test]
+fn rejected_key_does_not_hide_retained_counter_wrap() {
+    let mut waits = Waited::ZERO;
+    let mut locks = Locks::ZERO;
+    waits.charge("retained", None, u64::MAX, u64::MAX);
+    locks.charge("retained", Behind::Holder, u64::MAX, None);
+    for id in 1..WAIT_ROWS {
+        waits.charge("kept", Some(id as u64), 1, 10);
+    }
+    for name in OTHER_LOCKS {
+        locks.charge(name, Behind::Holder, 10, None);
+    }
+    let before = (waits, locks);
+    for (key, ns) in [("rejected", 1), ("retained", 10)] {
+        waits.charge(key, None, 1, ns);
+        locks.charge(key, Behind::Holder, ns, None);
+    }
+    let waited = waits.since(&before.0);
+    assert_eq!(waited.longest(), Some(WaitRow { on: "retained", id: None, count: 1, ns: 10 }));
+    assert_eq!(waited.total(), (2, 11));
+    let interval = locks.since(&before.1);
+    let row = interval.by_wait()[0].expect("retained");
+    assert_eq!((row.lock, row.contended, row.ns, row.longest_ns), ("retained", 1, 10, 10));
+    assert_eq!(interval.total(), (2, 11));
+
+    // Even the interval sum can wrap while each individual delta fits.
+    let before = (waits, locks);
+    waits.charge("rejected", None, 1, 1);
+    locks.charge("rejected", Behind::Holder, 1, None);
+    waits.charge("retained", None, u64::MAX, u64::MAX);
+    locks.charge("retained", Behind::Holder, u64::MAX, None);
+    let waited = waits.since(&before.0);
+    assert_eq!((waited.other_count, waited.other_ns), (1, 1));
+    let interval = locks.since(&before.1);
+    assert_eq!((interval.other_count, interval.other_ns), (1, 1));
+}
+
+#[test]
+fn returning_top_holder_keeps_all_new_time() {
+    let mut locks = Locks::ZERO;
+    let holder = |doing| Some(LockHolder { doing, hold_ns: 10, whole: true });
+    locks.charge("lock", Behind::Holder, 2, holder("A"));
+    let before = locks;
+    locks.charge("lock", Behind::Holder, 3, holder("B"));
+    locks.charge("lock", Behind::Holder, 4, holder("A"));
+    let row = locks.since(&before).by_wait()[0].expect("retained lock");
+    assert_eq!((row.contended, row.ns), (2, 7));
+    assert_eq!(row.top.map(|top| (top.doing, top.caused_ns)), Some(("A", 4)));
+}
+
+#[test]
+fn earlier_heap_overflow_cannot_mask_lock_overflow() {
+    let mut used = Used::ZERO;
+    used.cells.counts[Count::HeapBytes as usize] = u64::MAX;
+    used.cells.counts[Count::LockWaits as usize] = 1;
+    used.cells.counts[Count::LockWaitNs as usize] = u64::MAX;
+    used.locks.charge("lock", Behind::Holder, u64::MAX, None);
+    let sum = used.plus(&used);
+    assert_eq!(sum.overflowed, Some(Field { group: Group::Counts, index: Count::HeapBytes as usize }));
+    for combined in [sum, Used::ZERO.plus(&sum), used.most(&sum), sum.divided(2)] {
+        assert!(format!("{}", LocksReport { used: &combined, worker_ns: None }).contains("OVERFLOWED"));
+    }
+    assert!(!format!("{}", LocksReport { used: &used, worker_ns: None }).contains("OVERFLOWED"));
+    used.overflowed = Some(Field { group: Group::Counts, index: Count::LockWaits as usize });
+    assert!(format!("{}", LocksReport { used: &used, worker_ns: None }).contains("OVERFLOWED"));
+}
+
+#[test]
+fn wait_reports_saturate_but_live_deltas_cross_the_total_limit() {
+    let mut first = Waited::ZERO;
+    first.charge("first", None, u64::MAX, u64::MAX);
+    let mut next = first;
+    next.charge("second", None, 1, 10);
+    assert_eq!(next.total(), (u64::MAX, u64::MAX));
+    assert_eq!(next.since(&first).total(), (1, 10));
+    let mut wrapped = first;
+    wrapped.charge("first", None, 1, 10);
+    assert_eq!(wrapped.since(&first).longest(), Some(WaitRow { on: "first", id: None, count: 1, ns: 10 }));
+    let row = first.longest().expect("one row");
+    let mut rows = [row, row];
+    assert_eq!(Waited::gathered(&mut rows, 0, 0), first);
+    assert_eq!(first.plus(&first), first);
+
+    let mut used = Used::ZERO;
+    let holder = LockHolder { doing: "merge", hold_ns: u64::MAX, whole: true };
+    used.locks.charge("head", Behind::Holder, u64::MAX, Some(holder));
+    let mut live = used.locks;
+    live.charge("head", Behind::Holder, 10, Some(holder));
+    let interval = live.since(&used.locks);
+    assert_eq!(interval.total(), (1, 10));
+    assert_eq!(interval.by_wait()[0].and_then(|row| row.top).map(|top| top.caused_ns), Some(10));
+    used.cells.counts[Count::LockWaits as usize] = 1;
+    used.cells.counts[Count::LockWaitNs as usize] = u64::MAX;
+    let sum = used.plus(&used);
+    assert!(sum.locks_reconcile());
+    assert_eq!(sum.locks.total(), (2, u64::MAX));
+    assert_eq!(sum.locks.by_wait()[0].and_then(|row| row.top).map(|top| top.caused_ns), Some(u64::MAX));
+    assert!(format!("{}", LocksReport { used: &sum, worker_ns: Some(1) }).contains("OVERFLOWED"));
+}
+
 /// The lock table loses nothing to eviction, keeps the holder that caused most, reconciles with
 /// the meter's lock-wait counts in a stretch, and the `locks:` report says UNACCOUNTED when a
 /// lock wait bypassed the table.

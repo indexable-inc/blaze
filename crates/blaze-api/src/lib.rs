@@ -50,7 +50,7 @@ pub use build_spec::{
     decode_check_spec_json, decode_check_spec_tab, decode_emit_mode_json, decode_run_spec_json,
     decode_test_spec_json, decode_test_spec_tab, encode_build_spec_json, encode_build_spec_tab,
     encode_check_spec_json, encode_check_spec_tab, encode_emit_mode_json, encode_run_spec_json,
-    encode_test_spec_json, encode_test_spec_tab,
+    encode_test_spec_json, encode_test_spec_tab, validate_target_entry,
 };
 
 /// Default row/root limit for [`WhyQuery::Summary`], [`WhyQuery::Top`], and [`WhyQuery::Wasted`]
@@ -910,6 +910,28 @@ impl<A: Allocator> From<FromTabError<A>> for ApiTabDecodeError<A> {
 // Strict FromValue / ToValue implementations
 // ---------------------------------------------------------------------------
 
+/// The test harness parses the words after `--` again. A leading dash there selects
+/// a harness option (for example, `--list` skips execution) instead of a name filter.
+#[blaze::pure]
+pub fn validate_test_filter(filter: &str) -> Result<(), &'static str> {
+    if filter.starts_with('-') {
+        return Err("test filter must not start with '-' (reserved for test harness options)");
+    }
+    Ok(())
+}
+
+fn take_test_filter<A: Allocator + Clone>(
+    f: &Fields<'_, '_, '_, A>,
+) -> Result<Option<String<A>>, ShapeError<A>> {
+    let filter: Option<String<A>> = f.take_opt("filter")?;
+    if let Some(text) = &filter {
+        if let Err(msg) = validate_test_filter(text.as_str()) {
+            return Err(f.cursor("filter")?.invalid("test filter", &msg));
+        }
+    }
+    Ok(filter)
+}
+
 // An empty selection is valid for a build spec. Only the packages target requires names.
 fn validate_package_names<A: Allocator>(names: &Vec<String<A>, A>) -> Result<(), &'static str> {
     if names.iter().any(|name| name.as_str().is_empty()) {
@@ -954,7 +976,7 @@ impl<A: Allocator + Clone> FromValue<A> for Target<A> {
             }),
             4 => Ok(Target::Test {
                 package: f.take_opt("package")?,
-                filter: f.take_opt("filter")?,
+                filter: take_test_filter(f)?,
             }),
             _ => unreachable!("`one_of` returns an index into the 5-element slice"),
         })
@@ -1414,7 +1436,20 @@ pub fn decode_request_tab<'a>(
     tab: &str,
     alloc: Alloc<'a>,
 ) -> Result<Request<Alloc<'a>>, ApiTabDecodeError<Alloc<'a>>> {
-    read_typed::<Request<Alloc<'a>>>(tab.as_bytes(), TabLimits::SHIPPED, alloc).map_err(Into::into)
+    decode_tab(tab, alloc)
+}
+
+fn decode_tab<'a, T: FromValue<Alloc<'a>>>(
+    tab: &str,
+    alloc: Alloc<'a>,
+) -> Result<T, ApiTabDecodeError<Alloc<'a>>> {
+    // TAB expands repeated column names before schema validation can reject a table.
+    // Base that budget on the message while retaining the absolute input limit.
+    let limits = TabLimits {
+        most_bytes: tab.len().min(TabLimits::SHIPPED.most_bytes),
+        ..TabLimits::SHIPPED
+    };
+    read_typed(tab.as_bytes(), limits, alloc).map_err(Into::into)
 }
 
 // The TAB writer owns its allocator-bound scratch string. Copy only the finished text.

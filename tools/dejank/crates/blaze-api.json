@@ -1,8 +1,8 @@
 {
   "crate": "blaze-api",
   "status": "clean",
-  "wave": 1,
-  "last_pr": 3898,
+  "wave": 3,
+  "last_pr": 3989,
   "fixed": [
     {
       "pr": 3898,
@@ -10,6 +10,18 @@
       "severity": "P1",
       "summary": "Reject empty and duplicate package names without quadratic pairwise comparisons",
       "mechanism": "Shared validation across BuildSpec and Target::Packages, sorted borrowed names to detect adjacent duplicates without reordering requests, and attached each option error to the field that failed first.",
+      "files": [
+        "crates/blaze-api/src/build_spec.rs",
+        "crates/blaze-api/src/lib.rs",
+        "crates/blaze-api/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3989,
+      "lane": "H108",
+      "severity": "P1",
+      "summary": "Harden API/REPL/MCP wire validation for test filters, targets, TAB expansion, and debug.plain propagation",
+      "mechanism": "Rejected dash-prefixed test filters, comma-packed or '--' targets, and disproportionate TAB repeated-key expansion; propagated debug.plain across all four spec-to-argv converters.",
       "files": [
         "crates/blaze-api/src/build_spec.rs",
         "crates/blaze-api/src/lib.rs",
@@ -24,6 +36,7 @@
     "notes": "Request and BuildSpec package validation belongs with the shared wire types."
   },
   "conclusions": [
-    "An empty build selection remains valid. Target::Packages still requires at least one name (#3898)."
+    "An empty build selection remains valid. Target::Packages still requires at least one name (#3898).",
+    "H108 cross-crate seam audit verified API/MCP/REPL wire parity and added filter/target/TAB-expansion guards (#3989). Out-of-scope follow-up in blaze-cli: preserve expanded inline run/test argv through write_program_error so debug.plain applies to pre-launch diagnostics."
   ]
 }

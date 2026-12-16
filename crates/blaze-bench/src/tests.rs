@@ -119,6 +119,43 @@ fn noisy_vm_paired_abab_detects_5pct_speedup_while_naive_unpaired_fails() {
 }
 
 #[test]
+fn unpaired_reversing_nearly_equal_timings_preserves_the_null() {
+    let low = 1u64 << 50;
+    let mut samples = [low; 128];
+    samples[64..].fill(low + 8);
+    let mut reversed = samples;
+    reversed.reverse();
+    let stats = analyze_unpaired(&samples, &reversed).expect("positive samples");
+    assert_eq!((stats.welch_t, stats.two_sided_p), (0.0, 1.0));
+}
+
+#[test]
+fn unpaired_distinguishes_adjacent_constant_times_above_f64_precision() {
+    let low = [u64::MAX - 1; 2];
+    let high = [u64::MAX; 2];
+    let slower = analyze_unpaired(&low, &high).expect("positive samples");
+    let faster = analyze_unpaired(&high, &low).expect("positive samples");
+    assert_eq!((slower.welch_t, slower.two_sided_p), (f64::MAX, 0.0));
+    assert_eq!((faster.welch_t, faster.two_sided_p), (-f64::MAX, 0.0));
+}
+
+#[test]
+fn unpaired_quantized_times_keep_finite_statistics() {
+    let singleton = analyze_unpaired(&[100], &[200, 201]).expect("positive samples");
+    assert_eq!((singleton.welch_t, singleton.two_sided_p), (0.0, 1.0));
+    assert_eq!(singleton.candidate_median_ns, 200.5);
+
+    let same = analyze_unpaired(&[100; 2], &[100; 128]).expect("positive samples");
+    assert_eq!((same.welch_t, same.two_sided_p), (0.0, 1.0));
+
+    let slower = analyze_unpaired(&[1; 2], &[u64::MAX; 2]).expect("positive samples");
+    let faster = analyze_unpaired(&[u64::MAX; 2], &[1; 2]).expect("positive samples");
+    assert_eq!((slower.welch_t, slower.two_sided_p), (f64::MAX, 0.0));
+    assert_eq!((faster.welch_t, faster.two_sided_p), (-f64::MAX, 0.0));
+    assert!(slower.speedup_pct.is_finite() && faster.speedup_pct.is_finite());
+}
+
+#[test]
 fn zero_diff_workload_returns_equivalent_with_zero_false_positives() {
     let seeds = [0x1111_2222_3333_4444u64, 0xDEAD_BEEF_CAFE_0002, 0x9988_7766_5544_3322];
     for seed in seeds {

@@ -547,12 +547,15 @@ impl<'a> TileManager<'a> {
         if self.tabs[tab_idx].root.leaf_count() <= 1 {
             return None;
         }
-        self.tabs[tab_idx].zoomed = false;
-        let layout = self.layout(area, gap);
+        // The shell only redraws and resizes terminals on Some. Search the
+        // full tree without changing the visible layout on a failed move.
+        let layout = self.compute_layout(area, gap, self.alloc, false);
         let cur = layout.panes.iter().find(|p| p.focused)?;
         let mut best: Option<(PaneId, f64)> = None;
         for cand in &layout.panes {
-            if cand.pane == cur.pane {
+            // Deep splits can round both edges to the same screen coordinate.
+            // Such a pane has no visible target and could match both directions.
+            if cand.pane == cur.pane || cand.rect.width() == 0.0 || cand.rect.height() == 0.0 {
                 continue;
             }
             // Sibling edges never cross. A gap-sized tolerance can admit a
@@ -579,6 +582,7 @@ impl<'a> TileManager<'a> {
             }
         }
         let (target, _) = best?;
+        self.tabs[tab_idx].zoomed = false;
         self.tabs[tab_idx].focused = target;
         Some(target)
     }
@@ -656,7 +660,17 @@ impl<'a> TileManager<'a> {
     /// Compute exact non-overlapping pane rects and draggable split handles for the active tab
     /// into caller-provided `alloc` (e.g. a per-frame bump arena).
     pub fn layout_in<'b>(&self, area: TileRect, gap: f32, alloc: Alloc<'b>) -> TileLayout<'b> {
-        let tab = &self.tabs[self.active_tab];
+        self.compute_layout(area, gap, alloc, self.active_tab().zoomed)
+    }
+
+    fn compute_layout<'b>(
+        &self,
+        area: TileRect,
+        gap: f32,
+        alloc: Alloc<'b>,
+        zoomed: bool,
+    ) -> TileLayout<'b> {
+        let tab = self.active_tab();
         let pane_count = tab.root.leaf_count();
         // Preserve the logical 40px minimum. A non-finite origin has no
         // screen position and anchors at zero; an invalid end uses the minimum.
@@ -671,7 +685,7 @@ impl<'a> TileManager<'a> {
         let mut layout = TileLayout::empty(alloc);
         let geometry = &mut layout.storage.0;
         geometry.pane_count_in_tab = pane_count;
-        geometry.is_zoomed = tab.zoomed && pane_count > 1;
+        geometry.is_zoomed = zoomed && pane_count > 1;
         with alloc = alloc {
             if geometry.is_zoomed {
                 geometry.panes.0.push(PaneLayout {
@@ -995,6 +1009,73 @@ mod tests {
         assert_eq!(ids.len(), 4095);
         assert_eq!(ids[0], PaneId(2));
         assert_eq!(ids[4094], wm.focused_pane());
+    }
+
+    #[test]
+    fn sidebar_targets_cannot_redirect_after_their_tab_closes() {
+        let (mut wm, first_tab, first) = TileManager::new(blaze_own::testing::heap().alloc());
+        let second = wm.split_focused(SplitAxis::Vertical);
+        assert!(wm.toggle_zoom());
+        let (other_tab, other) = wm.new_tab();
+        assert!(wm.focus_pane_anywhere(first));
+        assert!(!wm.active_tab().zoomed);
+        assert_eq!(wm.active_tab().id, first_tab);
+        assert!(matches!(wm.close_tab(first_tab), CloseOutcome::TabClosed { .. }));
+        assert_eq!(wm.select_tab_by_id(first_tab), None);
+        assert!(!wm.focus_pane(first));
+        assert!(!wm.focus_pane_anywhere(second));
+        assert_eq!(wm.focused_pane(), other);
+        assert_eq!(wm.active_tab().id, other_tab);
+    }
+
+    #[test]
+    fn retired_ids_cannot_target_a_promoted_split_or_a_reopened_pane() {
+        let (mut wm, _, first) = TileManager::new(blaze_own::testing::heap().alloc());
+        let second = wm.split_focused(SplitAxis::Vertical);
+        let area = TileRect::new(0.0, 0.0, 800.0, 600.0);
+        let retired = wm.layout(area, 2.0).handles[0].split;
+        let third = wm.split_focused(SplitAxis::Horizontal);
+        assert_eq!(
+            wm.close_pane(first),
+            CloseOutcome::PaneClosed { closed: first, next_focus: third }
+        );
+        let fourth = wm.split_focused(SplitAxis::Vertical);
+        let before = wm.layout(area, 2.0);
+        assert!(!wm.set_split_ratio(retired, 0.25));
+        assert!(!wm.focus_pane_anywhere(first));
+        assert_eq!(wm.close_pane(first), CloseOutcome::NotFound);
+        assert_eq!(wm.active_tab_panes().as_slice(), &[second, third, fourth]);
+        assert_eq!(wm.focused_pane(), fourth);
+        assert_eq!(wm.layout(area, 2.0), before);
+    }
+
+    #[test]
+    fn failed_direction_preserves_zoom_and_success_reveals_neighbor() {
+        let (mut wm, _, left) = TileManager::new(blaze_own::testing::heap().alloc());
+        let right = wm.split_focused(SplitAxis::Vertical);
+        let area = TileRect::new(0.0, 0.0, 800.0, 600.0);
+        assert!(wm.toggle_zoom());
+        let before = wm.layout(area, 2.0);
+        assert_eq!(wm.focus_direction(FocusDir::Right, area, 2.0), None);
+        assert_eq!(wm.focused_pane(), right);
+        assert_eq!(wm.layout(area, 2.0), before);
+        assert_eq!(wm.focus_direction(FocusDir::Left, area, 2.0), Some(left));
+        assert!(!wm.active_tab().zoomed);
+        assert_eq!(wm.layout(area, 2.0).panes.len(), 2);
+    }
+
+    #[test]
+    fn direction_skips_leaves_collapsed_by_rounding() {
+        let (mut wm, _, _) = TileManager::new(blaze_own::testing::heap().alloc());
+        for _ in 0..48 {
+            wm.split_focused(SplitAxis::Vertical);
+        }
+        let area = TileRect::new(0.0, 0.0, 64.0, 64.0);
+        let layout = wm.layout(area, 0.0);
+        assert_eq!(layout.panes.last().unwrap().rect.width(), 0.0);
+        assert_eq!(wm.focus_direction(FocusDir::Right, area, 0.0), None);
+        let visible = layout.panes.iter().rev().find(|p| p.rect.width() > 0.0).unwrap();
+        assert_eq!(wm.focus_direction(FocusDir::Left, area, 0.0), Some(visible.pane));
     }
 
     #[test]

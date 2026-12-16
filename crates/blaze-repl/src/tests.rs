@@ -756,6 +756,95 @@ fn split_snippet_units_and_session_main_helpers() {
     counting.assert_empty();
 }
 
+#[test]
+fn user_prelude_names_do_not_shadow_generated_cell_results() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let mut session = ReplSession::new(ReplEdition::Rust2024);
+        for src in ["struct Option;", "struct String;", "struct Some;", "struct None;"] {
+            let item = stage_ok(&session, src);
+            let rendered = item.rendered.as_ref().unwrap();
+            assert!(rendered.cell_rs.as_str().contains("    ::core::option::Option::None\n"));
+            session.commit(item).drop_with(alloc);
+        }
+        let expr = stage_ok(&session, "42");
+        let rendered = expr.rendered.as_ref().unwrap();
+        assert!(rendered.defs_rs.as_str().contains("struct Option;"));
+        assert!(rendered.defs_rs.as_str().contains("struct String;"));
+        let cell = rendered.cell_rs.as_str();
+        assert!(cell.contains("-> ::core::option::Option<::std::string::String>"));
+        assert!(cell.contains("::core::option::Option::Some(::std::format!("));
+        let main = render_session_main_rs(&[], &[5], "TURN", "VALUE");
+        assert!(main.as_str().contains("::core::option::Option<::std::string::String> = ::core::option::Option::None"));
+        main.free();
+        session.rollback(expr);
+        session.free();
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn staged_definitions_reserve_cell_module_names_for_both_harnesses() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let mut session = ReplSession::new(ReplEdition::Rust2024);
+        let first = stage_ok(&session, "struct __blaze_cells;");
+        session.commit(first).drop_with(alloc);
+        let second = stage_ok(&session, "struct __blaze_cells_1;");
+        let rendered = second.rendered.as_ref().unwrap();
+        let defs = rendered.defs_rs.as_str();
+        assert!(defs.contains("pub mod __blaze_cells_2 {"));
+        assert!(defs.contains("use defs::__blaze_cells_2::*;"));
+        let main = render_session_main_rs(&[1], &[2], "TURN", "VALUE");
+        for source in [rendered.main_rs.as_str(), main.as_str()] {
+            assert!(source.contains("::core::include!(\"defs.rs\");"));
+            assert!(!source.contains("__blaze_cells"));
+        }
+        main.free();
+        session.rollback(second);
+        session.free();
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn private_definitions_are_ancestors_of_isolated_replayed_and_active_cells() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let mut session = ReplSession::new(ReplEdition::Rust2024);
+        let definition = stage_ok(&session, "struct Point { x: u32 }");
+        session.commit(definition).drop_with(alloc);
+        let binding = stage_ok(&session, "let p: Point = Point { x: 1 };");
+        let rendered = binding.rendered.as_ref().unwrap();
+        assert!(rendered.defs_rs.as_str().contains("struct Point { x: u32 }"));
+        assert!(rendered.cell_rs.as_str().contains("use crate::defs::*;"));
+        let defs = rendered.defs_rs.as_str();
+        assert!(defs.contains("#[path = \"\"]\nmod defs {"));
+        assert!(defs.contains(
+            "    #[path = \"\"]\n    pub mod __blaze_cells {\n        crate::__blaze_declare_cells!();\n    }\n}\nuse defs::__blaze_cells::*;"
+        ));
+        let mount = "    };\n}\npub(crate) use __blaze_declare_cells;\n::core::include!(\"defs.rs\");";
+        assert!(rendered.main_rs.as_str().contains(mount));
+        assert!(rendered.main_rs.as_str().contains("pub mod cell;"));
+        session.commit(binding).drop_with(alloc);
+        let read = stage_ok(&session, "p.x");
+        assert!(read.rendered.as_ref().unwrap().cell_rs.as_str().contains("p.x"));
+        let main = render_session_main_rs(&[2], &[3], "TURN", "VALUE");
+        assert!(main.as_str().contains(mount));
+        assert!(main.as_str().contains("pub mod cell_2;\n        pub mod cell_3;"));
+        main.free();
+        session.rollback(read);
+        session.free();
+    }
+    counting.assert_empty();
+}
+
 // ---------------------------------------------------------------------------
 // Relational pipeline, Datalog fixpoint/SCCs, batched BuildSpec, and .blzrepl persistence tests
 // ---------------------------------------------------------------------------
@@ -861,7 +950,7 @@ impl crate::PipelineHost for RecordingHost {
         self.last_build_emit = Some(spec.emit);
         self.last_build_profile = Some(spec.profile);
         if self.fail_build {
-            crate::ActionExecution::err_in(1, "build failed", 12)
+            crate::ActionExecution::err_in(73, "build failed", 12)
         } else {
             crate::ActionExecution::ok_in("built batch ok", 18)
         }
@@ -1054,6 +1143,11 @@ fn pipeline_rdeps_where_build_test_dispatches_single_parallel_batch() {
         assert!(!rendered.contains('\x1b'), "non-TTY blaze-tab output must contain zero ANSI codes");
         assert!(rendered.contains("precompiled"), "{rendered}");
         assert!(rendered.contains("dst"), "{rendered}");
+        let report = blaze_tab::read(rendered.as_bytes(), blaze_tab::Limits::SHIPPED, alloc)
+            .expect("batch report must be Tab");
+        for row in report.as_list().expect("report rows") {
+            assert_eq!(row.get("exit_code").and_then(|v| v.as_i64()), Some(0));
+        }
 
         outcome.free();
 
@@ -1070,6 +1164,10 @@ fn pipeline_rdeps_where_build_test_dispatches_single_parallel_batch() {
         assert_eq!(host.build_calls, 1, "empty CrateSet must NOT trigger a build");
         assert_eq!(empty_out.actions_dispatched, 0);
         assert!(empty_out.rendered.as_str().contains("skipped"), "{}", empty_out.rendered.as_str());
+        let skipped = blaze_tab::read(
+            empty_out.rendered.as_str().as_bytes(), blaze_tab::Limits::SHIPPED, alloc,
+        ).expect("skipped report must be Tab");
+        assert!(skipped.at(0).unwrap().get("exit_code").unwrap().is_null());
         empty_out.free();
 
         // Fail-fast chaining: if build fails, chained .test(...) must not run.
@@ -1083,6 +1181,10 @@ fn pipeline_rdeps_where_build_test_dispatches_single_parallel_batch() {
         )
         .unwrap_or_else(|err| unexpected(err.message, "fail-fast pipeline"));
         assert!(!fail_out.ok);
+        let failed = blaze_tab::read(
+            fail_out.rendered.as_str().as_bytes(), blaze_tab::Limits::SHIPPED, alloc,
+        ).expect("failure report must be Tab");
+        assert_eq!(failed.at(0).unwrap().get("exit_code").unwrap().as_i64(), Some(73));
         assert_eq!(host.build_calls, 2);
         assert_eq!(host.test_calls, 1, "test must be skipped when chained build failed");
         assert_eq!(
@@ -1947,6 +2049,86 @@ fn pipeline_runs_kpis_bocpd_changepoints_and_ab_bayes_factor() {
 }
 
 #[test]
+fn pipeline_rejects_reinterpreted_cli_arguments_before_dispatch() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let catalog = sample_workspace();
+        let mut host = RecordingHost::new();
+        let mut env = crate::PipelineEnv::new();
+        for (source, reason) in [
+            (r#"crates.test(.{ filter: "--list" })"#, "test filter"),
+            (r#"crates.check(.{ targets: ["x,y"] })"#, "target triple"),
+            (r#"crates.build(.{ targets: [""] })"#, "target triple"),
+        ] {
+            let err = crate::eval_pipeline(
+                source, &catalog, &mut env, &mut host, crate::OutputFormat::Tab,
+            )
+            .map(|out| out.free())
+            .expect_err("invalid arguments reached the host");
+            assert!(err.message.as_str().contains(reason), "{err}");
+            err.free();
+        }
+        assert_eq!((host.check_calls, host.build_calls, host.test_calls), (0, 0, 0));
+        env.free();
+        host.free();
+        catalog.free();
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn pipeline_tab_preserves_scalar_types_and_empty_table_keys() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let catalog = sample_workspace();
+        let mut items = CompactVec::new();
+        for text in ["null", "two words", "a] [b", "λ\n\x1b"] {
+            items.push(crate::PipelineValue::Text(CompactString::from_str(text)));
+        }
+        items.push(crate::PipelineValue::Float(1.0));
+        let mut fields = CompactVec::new();
+        fields.push(crate::RecordField {
+            key: CompactString::from_str("true"),
+            value: crate::PipelineValue::List(items),
+        });
+        let record = crate::PipelineValue::Record { type_tag: None, fields };
+        let text = crate::render_pipeline_value(&record, &catalog, crate::OutputFormat::Tab);
+        let parsed = blaze_tab::read(text.as_str().as_bytes(), blaze_tab::Limits::SHIPPED, alloc)
+            .expect("record must be valid Tab");
+        let list = parsed.get("true").unwrap().as_list().unwrap();
+        assert_eq!(list.len(), 5);
+        assert_eq!(list[0].as_str(), Some("null"));
+        assert_eq!(list[1].as_str(), Some("two words"));
+        assert_eq!(list[2].as_str(), Some("a] [b"));
+        assert_eq!(list[3].as_str(), Some("λ\n\x1b"));
+        assert!(matches!(&list[4], blaze_data::Value::Float(f) if *f == 1.0));
+        text.free();
+        record.free();
+        catalog.free();
+
+        for keys in [&[][..], &["true", "_", "9id", "-x", "a:b", "λ\0\x1b"][..]] {
+            let mut columns = CompactVec::new();
+            for &key in keys {
+                columns.push(CompactString::from_str(key));
+            }
+            let table = crate::TableValue::new(columns, CompactVec::new());
+            let text = table.render_tab_in();
+            let rows = blaze_tab::read(text.as_str().as_bytes(), blaze_tab::Limits::SHIPPED, alloc)
+                .expect("empty table must be valid Tab");
+            assert!(rows.as_list().unwrap().is_empty());
+            assert_eq!(text.as_str().starts_with("[["), !keys.is_empty());
+            text.free();
+            table.free();
+        }
+    }
+    counting.assert_empty();
+}
+
+#[test]
 fn failed_action_keeps_previous_pipeline_binding() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
@@ -1998,6 +2180,26 @@ fn snapshot_never_substitutes_zero_for_nonfinite_values() {
         assert_eq!(stats.skipped_ephemeral, 2);
         json.free();
         env.free();
+        catalog.free();
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn snapshot_reports_duplicate_json_key_at_its_byte_offset() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let catalog = crate::WorkspaceCatalog::empty();
+        let err = crate::decode_session_snapshot_json(r#"{"λ":1,"λ":2}"#, &catalog)
+            .map(|snapshot| snapshot.free())
+            .expect_err("duplicate key");
+        assert_eq!(
+            err.message.as_str(),
+            "corrupt `.blzrepl` snapshot: a key the object already has at byte 8",
+        );
+        err.free();
         catalog.free();
     }
     counting.assert_empty();
@@ -2248,8 +2450,8 @@ fn rejected_stage_preserves_bindings_and_reset_drops_newest_first() {
         for src in ["let a = 1;", "let b = 2;", "let a = 3;"] {
             let staged = stage_ok(&session, src);
             let runtime = staged.rendered.as_ref().unwrap().state_rt_rs.as_str();
-            assert_eq!(runtime.matches("assert_eq!(*ty, core::any::TypeId::of::<T>())").count(), 2);
-            assert!(runtime.contains("assert_eq!(self.slots[pos].2, core::any::TypeId::of::<T>())"));
+            assert_eq!(runtime.matches("::core::assert_eq!(*ty, ::core::any::TypeId::of::<T>())").count(), 2);
+            assert!(runtime.contains("::core::assert_eq!(self.slots[pos].2, ::core::any::TypeId::of::<T>())"));
             session.commit(staged).free();
         }
         let mut oversized = CompactString::new();

@@ -1,8 +1,8 @@
 {
   "crate": "blaze-bench",
   "status": "clean",
-  "wave": 1,
-  "last_pr": 3894,
+  "wave": 3,
+  "last_pr": 3989,
   "fixed": [
     {
       "pr": 3894,
@@ -25,12 +25,29 @@
         "crates/blaze-bench/src/harness.rs",
         "crates/blaze-bench/src/math.rs"
       ]
+    },
+    {
+      "pr": 3989,
+      "lane": "H108",
+      "severity": "P1",
+      "summary": "Harden bench/meter/sysmon numeric stability, wide decimal formatting, counter generations, and wrap-aware CPU ticks",
+      "mechanism": "Added conservative singleton handling, centered sorted-log moments, exact constant-group u64 saturation, and carry-safe wide decimal formatting in blaze-bench; added slot/holder generations and independent lock-overflow reporting in blaze-meter; added per-core unified 32/64-bit counter-width wrap deltas and consistent NaN/Inf sanitization in blaze-sysmon.",
+      "files": [
+        "crates/blaze-bench/src/report.rs",
+        "crates/blaze-bench/src/stats.rs",
+        "crates/blaze-bench/src/tests.rs",
+        "crates/blaze-meter/src/lib.rs",
+        "crates/blaze-meter/src/os.rs",
+        "crates/blaze-meter/src/print.rs",
+        "crates/blaze-meter/src/tests.rs",
+        "crates/blaze-sysmon/src/lib.rs"
+      ]
     }
   ],
   "open": [
     {
       "severity": "P2",
-      "summary": "Standalone Wilcoxon truncates above 2,048 samples and diagnostic unpaired Welch can return infinity for distinct constant samples",
+      "summary": "Standalone Wilcoxon truncates above 2,048 samples",
       "files": [
         "crates/blaze-bench/src/stats.rs"
       ],
@@ -44,6 +61,7 @@
   },
   "conclusions": [
     "Walsh selection remains O(n log U) via <=64 linear passes per rank with zero quadratic storage (#3894).",
-    "Empty-input guards, zero-duration rejection, total-order sorting, #![no_std], #![forbid(unsafe_code)], and Stage-0 compatibility verified (#3894)."
+    "Empty-input guards, zero-duration rejection, total-order sorting, #![no_std], #![forbid(unsafe_code)], and Stage-0 compatibility verified (#3894).",
+    "H108 cross-crate seam audit verified blaze-bench <-> blaze-meter <-> blaze-sysmon unit, overflow, and finiteness contracts (#3989). Out-of-scope follow-up in blaze-std/src/telemetry/report.rs: use saturating_add when combining worker wait counters before Waited::gathered."
   ]
 }

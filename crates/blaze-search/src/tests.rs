@@ -396,6 +396,7 @@ fn frecency_exponential_decay_and_bsg1_roundtrip_and_checksum_rejection() {
     // BSG1 binary round-trip
     let encoded = ledger.encode_bsg1();
     assert_eq!(encoded.as_slice().get(..4), Some(BSG1_MAGIC.as_slice()));
+    assert_eq!(&encoded.as_slice()[4..6], &2u16.to_le_bytes());
     let decoded = SignalLedger::decode_bsg1(encoded.as_slice(), a).expect("valid BSG1 decode");
     assert_eq!(decoded.events(), ledger.events());
 
@@ -555,4 +556,219 @@ fn heterogeneous_entities_filters_upsert_external_rrf_and_llm_formatters() {
     assert!(explain.as_str().contains("matched=4 returned=4 elapsed_us=42"));
     assert!(explain.as_str().contains("nav="));
     assert!(explain.as_str().contains("auth="));
+}
+
+#[test]
+fn unicode_word_boundaries_preserve_source_offsets_and_cjk_pairs() {
+    let input = "nai\u{308}ve،Ｆｏｏ＿Ｂａｒ";
+    let mut count = 0;
+    for_each_token(input, |term, start, end, _| {
+        let expected = [
+            ("naive", "nai\u{308}ve"), ("foo", "Ｆｏｏ"), ("bar", "Ｂａｒ"),
+            ("foo_bar", "Ｆｏｏ＿Ｂａｒ"),
+        ];
+        assert_eq!((term, &input[start..end]), expected[count]);
+        count += 1;
+    });
+    assert_eq!(count, 4);
+    assert_eq!(query_signature(input), query_signature("naïve Foo_Bar"));
+
+    let mut run = String::from_str_in("", heap());
+    for _ in 0..128 {
+        run.push('山');
+    }
+    run.push_str("𠀀川");
+    let mut pairs = 0;
+    for_each_token(run.as_str(), |term, start, end, script| {
+        assert_eq!(script, ScriptKind::Han);
+        assert_eq!(term, &run.as_str()[start..end]);
+        assert_eq!(term.chars().count(), 2);
+        if pairs == 127 {
+            assert_eq!(term, "山𠀀");
+        }
+        pairs += 1;
+    });
+    assert_eq!(pairs, 129);
+
+    let mut long = String::from_str_in("", heap());
+    for _ in 0..255 {
+        long.push('a');
+    }
+    long.push_str("βz");
+    let clipped = collect_tokens(long.as_str());
+    assert_eq!(clipped.len(), 1);
+    assert_eq!(clipped[0].as_str(), &long.as_str()[..255]);
+}
+
+#[test]
+fn acronym_lookahead_ignores_accents_without_shifting_source_offsets() {
+    for text in ["HTTPÉcole", "HTTPE\u{301}cole", "HTTPE\u{301}\u{308}cole"] {
+        let expected = [("http", 0, 4), ("ecole", 4, text.len()), ("httpecole", 0, text.len())];
+        let mut count = 0;
+        for_each_token(text, |term, start, end, _| {
+            assert_eq!((term, start, end), expected[count]);
+            count += 1;
+        });
+        assert_eq!(count, expected.len());
+    }
+}
+
+#[test]
+fn folded_tokens_supply_cross_accent_trigrams_for_unicode_indexes() {
+    for text in ["naive", "naïve", "nai\u{308}ve"] {
+        let tokens = collect_tokens(text);
+        assert_eq!(tokens.len(), 1);
+        let mut trigrams = tokens[0].as_str().as_bytes().windows(3);
+        assert_eq!(trigrams.next(), Some(b"nai".as_slice()));
+        assert_eq!(trigrams.next(), Some(b"aiv".as_slice()));
+        assert_eq!(trigrams.next(), Some(b"ive".as_slice()));
+        assert_eq!(trigrams.next(), None);
+    }
+}
+
+#[test]
+fn legacy_bsg1_validates_votes_but_keeps_only_frecency_events() {
+    let a = heap();
+    let mut ledger = SignalLedger::new_in(a);
+    ledger.record_vote(1, ActorKind::Human, "search", DocId(7), true);
+    let edit = SignalEvent {
+        ts_ms: 2,
+        actor: ActorKind::Human,
+        kind: EventKind::Edit,
+        doc_id: DocId(7),
+        query_sig: None,
+    };
+    ledger.record_event(edit);
+    ledger.record_vote(3, ActorKind::Llm, "search", DocId(7), false);
+    let open = SignalEvent { ts_ms: 4, kind: EventKind::Open, ..edit };
+    ledger.record_event(open);
+    let mut bytes = ledger.encode_bsg1();
+    let body_len = bytes.len() - blaze_blake3::OUT_LEN;
+    let (body, checksum) = bytes.as_mut_slice().split_at_mut(body_len);
+    body[4..6].copy_from_slice(&1u16.to_le_bytes());
+    checksum.copy_from_slice(&blaze_blake3::hash(body));
+    let decoded = SignalLedger::decode_bsg1(bytes.as_slice(), a).expect("valid v1 ledger");
+    assert_eq!(decoded.events(), &[edit, open]);
+    let upgraded = decoded.encode_bsg1();
+    assert_eq!(&upgraded.as_slice()[4..6], &2u16.to_le_bytes());
+
+    // The first vote's event tag follows the 12-byte header, timestamp, doc ID and actor.
+    bytes.as_mut_slice()[12 + 13] = 99;
+    assert_eq!(
+        SignalLedger::decode_bsg1(bytes.as_slice(), a).err(),
+        Some(LedgerError::ChecksumMismatch)
+    );
+    let (body, checksum) = bytes.as_mut_slice().split_at_mut(body_len);
+    checksum.copy_from_slice(&blaze_blake3::hash(body));
+    assert_eq!(
+        SignalLedger::decode_bsg1(bytes.as_slice(), a).err(),
+        Some(LedgerError::UnknownEventTag(99))
+    );
+}
+
+#[test]
+fn bsg1_rejects_unknown_versions() {
+    let a = heap();
+    let mut bytes = SignalLedger::new_in(a).encode_bsg1();
+    let body_len = bytes.len() - blaze_blake3::OUT_LEN;
+    for version in [0u16, 3, 99] {
+        let (body, checksum) = bytes.as_mut_slice().split_at_mut(body_len);
+        body[4..6].copy_from_slice(&version.to_le_bytes());
+        checksum.copy_from_slice(&blaze_blake3::hash(body));
+        assert_eq!(
+            SignalLedger::decode_bsg1(bytes.as_slice(), a).err(),
+            Some(LedgerError::UnsupportedVersion(version))
+        );
+    }
+}
+
+#[test]
+fn overflow_distinguishes_short_tokens_with_equal_fnv_moments() {
+    let signature = |suffix: &str| {
+        let mut query = String::from_str_in("", heap());
+        // Fill the exact set with 64 distinct tokens before the suffix.
+        for n in 0u8..64 {
+            query.push(char::from(b'0' + n / 10));
+            query.push(char::from(b'0' + n % 10));
+            query.push(' ');
+        }
+        query.push_str(suffix);
+        query_signature(query.as_str())
+    };
+    assert_ne!(signature("m n h k"), signature("l o i j"));
+    assert_eq!(signature("m n h k"), signature("k h n m"));
+}
+
+#[test]
+fn reordered_long_query_finds_persisted_vote() {
+    let a = heap();
+    let mut tokens = String::from_str_in("", a);
+    for ch in '一'..='乿' {
+        tokens.push(ch);
+        tokens.push(' ');
+    }
+    let mut first = String::from_str_in("search ", a);
+    first.push_str(tokens.as_str());
+    tokens.push_str("search");
+    let mut ledger = SignalLedger::new_in(a);
+    ledger.record_vote(1, ActorKind::Human, first.as_str(), DocId(7), true);
+    let bytes = ledger.encode_bsg1();
+    let loaded = SignalLedger::decode_bsg1(bytes.as_slice(), a).unwrap();
+    assert!(loaded.navboost_score(query_signature(tokens.as_str()), DocId(7), 1, 100) > 0.0);
+}
+
+#[test]
+fn external_ranking_counts_one_valid_rank_per_document() {
+    let mut engine = SearchEngine::new_in(heap());
+    for uri in ["a", "b", "c"] {
+        engine.upsert_doc(DocInput {
+            uri, namespace: "test", kind: DocKind::Note, updated_ms: 1, fields: &[],
+        });
+    }
+    let a = DocId(0);
+    let b = DocId(1);
+    let c = DocId(2);
+    let clean = [(a, 0.9), (b, 0.7)];
+    let noisy = [
+        (b, 0.7), (a, 0.8), (a, 0.9), (a, 0.9), (c, f32::NAN),
+        (c, f32::INFINITY), (c, -1.0), (c, f32::from_bits(1)), (DocId(99), 1.0),
+    ];
+    let expected = engine.search(&SearchQuery::simple("", 1).with_external_scores(&clean));
+    let actual = engine.search(&SearchQuery::simple("", 1).with_external_scores(&noisy));
+    assert_eq!(actual.total_matched, 2);
+    assert_eq!(actual.hits.len(), 2);
+    for (hit, reference) in actual.hits.iter().zip(expected.hits.iter()) {
+        assert_eq!(hit.doc_id, reference.doc_id);
+        assert_eq!(hit.breakdown, reference.breakdown);
+        assert!(hit.score.is_finite());
+    }
+}
+
+#[test]
+fn extreme_fusion_keeps_finite_scores_and_stable_id_ties_after_upsert() {
+    let mut engine = SearchEngine::new_in(heap());
+    for uri in ["first", "second", "first"] {
+        engine.upsert_doc(DocInput {
+            uri, namespace: "test", kind: DocKind::Note, updated_ms: 1,
+            fields: &[FieldSlice::new(FieldKind::Body, "HTTPServer")],
+        });
+    }
+    let branches = [
+        QueryBranch::new("http", None, f32::MAX),
+        QueryBranch::new("server", None, f32::MAX),
+        QueryBranch::new("http", None, f32::NAN),
+    ];
+    let weights = crate::SignalWeights {
+        lexical: f32::MAX, recency: f32::INFINITY, ..crate::SignalWeights::DEFAULT
+    };
+    let response = engine.search(&SearchQuery::multi_branch(&branches, 1)
+        .with_weights(weights).with_rrf_k(f32::MAX));
+    assert_eq!(response.hits.len(), 2);
+    for (i, hit) in response.hits.iter().enumerate() {
+        assert_eq!(hit.doc_id.index(), i);
+        assert_eq!(hit.score, f32::MAX);
+        assert_eq!(hit.breakdown.rrf, f32::MAX);
+        assert_eq!(hit.breakdown.recency, 0.0);
+        assert_eq!(hit.matched_terms.len(), 2);
+    }
 }

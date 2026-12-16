@@ -464,6 +464,49 @@ fn completed_machine_releases_replay_buffers_and_ignores_late_answers() {
 }
 
 #[test]
+fn host_requests_see_line_local_cwd_and_path_until_catch_rolls_back() {
+    let mut machine = Machine::new(
+        "try { cd src; $env.PATH = '/custom'; ^missing } catch {|e| which example }",
+        base_state(),
+    );
+    let Step::Need(Request::ChangeDir { path }) = machine.step() else {
+        panic!("expected cd");
+    };
+    assert_eq!(path.as_str(), "/work/src");
+    machine.answer(Answer::ChangedDir(path));
+    assert!(matches!(machine.step(), Step::Need(Request::SpawnExternal { .. })));
+    assert_eq!(machine.request_state().get_env("PATH"), Some("/custom"));
+    assert_eq!(machine.request_state().get_env("PWD"), Some("/work/src"));
+    machine.answer_error(ShellError::new(ErrorKind::External, Span::ZERO, "missing", alloc()), 127);
+    assert!(matches!(machine.step(), Step::Need(Request::Which { .. })));
+    assert_eq!(machine.request_state().get_env("PATH"), Some("/usr/bin"));
+    assert_eq!(machine.request_state().get_env("PWD"), Some("/work"));
+    machine.answer(Answer::FoundPath(None));
+    let Step::Done(out) = machine.step() else { panic!("expected catch to finish") };
+    assert_eq!((out.exit_code, out.state.last_exit), (0, 0));
+}
+
+#[test]
+fn host_error_status_survives_rollback_and_is_visible_in_the_next_line() {
+    let state = EngineState::new("/work", &[("PWD", "/stale"), ("LAST_EXIT", "stale")], alloc());
+    let mut machine = Machine::new("$env.X = 3; ^missing", state.fork());
+    assert!(matches!(machine.step(), Step::Need(Request::SpawnExternal { .. })));
+    let status = crate::ExternalOutcome::SpawnFailed { errno: 2 }.exit_code();
+    machine.answer_error(ShellError::new(ErrorKind::External, Span::ZERO, "missing", alloc()), status);
+    let Step::Done(out) = machine.step() else { panic!("expected error") };
+    assert!(matches!(&out.value, Value::Error(e) if e.kind == ErrorKind::External));
+    assert_eq!((out.exit_code, out.state.last_exit), (127, 127));
+    assert_eq!(out.state.get_env("X"), None);
+    assert_eq!(out.state.get_env("PWD"), Some("/work"));
+    assert_eq!(state.last_exit, 0);
+    let mut host = FakeHost::new();
+    assert_eq!(host.run("$env.LAST_EXIT", out.state).value, Value::Int(127));
+    for src in ["$env.PWD = '/stale'", "$env.LAST_EXIT = 9"] {
+        assert!(matches!(host.run(src, state.fork()).value, Value::Error(e) if e.kind == ErrorKind::Immutable));
+    }
+}
+
+#[test]
 fn caught_failure_restores_exit_tracking_with_the_state() {
     let mut host = FakeHost::new();
     let mut state = base_state();
@@ -890,6 +933,44 @@ fn external_command_returns_structured_timed_output() {
     }
     let piped = host.run("\"hi\" | upper | str downcase", st.fork());
     assert_eq!(piped.value, Value::string("hi", alloc()));
+}
+
+#[test]
+fn external_argv_preserves_attached_flag_values_and_separate_words() {
+    let mut machine = Machine::new(
+        "^tool --format='one 二' -f='' --output 'a b' -- --literal=ok",
+        base_state(),
+    );
+    let Step::Need(Request::SpawnExternal { args, .. }) = machine.step() else {
+        panic!("expected external command");
+    };
+    let argv: StdVec<&str> = args.iter().map(|arg| arg.as_str()).collect();
+    assert_eq!(argv, ["--format=one 二", "-f=", "--output", "a b", "--", "--literal=ok"]);
+}
+
+#[test]
+fn piped_nothing_delivers_eof_even_to_a_foreground_external() {
+    let mut machine = Machine::new("sleep 1sec | ^cat", base_state());
+    assert!(matches!(machine.step(), Step::Need(Request::Sleep { .. })));
+    machine.answer(Answer::Ok);
+    let Step::Need(Request::SpawnExternal { stdin: Some(bytes), mode, .. }) = machine.step() else {
+        panic!("expected an explicit pipe after sleep");
+    };
+    assert!(bytes.is_empty());
+    assert_eq!(mode, ExternalMode::Capture);
+}
+
+#[test]
+fn foreground_pipeline_keeps_stdin_instead_of_attaching_a_pty() {
+    let mut host = FakeHost::new();
+    for (src, expected) in [("'hi' | upper", "HI"), ("'' | upper", "")] {
+        let out = host.run(src, base_state());
+        assert!(!out.terminal_passthrough);
+        let Value::Output(output) = out.value else { panic!("expected captured pipeline output") };
+        assert_eq!(output.stdout_bytes(alloc()).as_slice(), expected.as_bytes());
+    }
+    assert_eq!(host.spawns.len(), 2);
+    assert!(host.spawns.iter().all(|(_, mode)| *mode == ExternalMode::Capture));
 }
 
 #[test]

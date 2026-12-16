@@ -1,8 +1,8 @@
 {
   "crate": "blaze-repl",
   "status": "clean",
-  "wave": 1,
-  "last_pr": 3898,
+  "wave": 3,
+  "last_pr": 3989,
   "fixed": [
     {
       "pr": 3898,
@@ -54,6 +54,20 @@
         "crates/blaze-repl/src/runs.rs",
         "crates/blaze-repl/src/tests.rs"
       ]
+    },
+    {
+      "pr": 3989,
+      "lane": "H108",
+      "severity": "P1",
+      "summary": "Harden REPL/API/telemetry seams across generated cells, TAB encoding, action reports, snapshots, and run profiling",
+      "mechanism": "Nested generated cells beneath defs with collision-free module names and fully qualified std/core types/macros; validated filters/targets pre-dispatch; added trailing exit_code to action reports; fixed canonical TAB encoding for nested text, floats, empty tables, and typed records; preserved snapshot decoder errors; aligned phase/CPU parsing across profile.txt and start.txt using single complete phase observations.",
+      "files": [
+        "crates/blaze-repl/src/pipeline.rs",
+        "crates/blaze-repl/src/pipeline_data.rs",
+        "crates/blaze-repl/src/runs.rs",
+        "crates/blaze-repl/src/session.rs",
+        "crates/blaze-repl/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -64,6 +78,7 @@
   },
   "conclusions": [
     "H40 static review confirmed that bare evaluation responses and wrapped session replies share bounded frame decoding (#3898).",
-    "Regression cases cover rejected staging, failed rebinding, mixed slot access, stale crate sets and join amplification (#3898)."
+    "Regression cases cover rejected staging, failed rebinding, mixed slot access, stale crate sets and join amplification (#3898).",
+    "H108 cross-crate seam audit verified REPL <-> API <-> MCP session-wire, UTF-8, TAB, and telemetry contracts, and confirmed blaze-query is clean with no direct REPL filter dependency (#3989)."
   ]
 }

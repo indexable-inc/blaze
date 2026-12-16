@@ -29,8 +29,10 @@ pub const SCHEMA_MARKER_KEY: &str = "__blaze_schema";
 /// (or `schema $lock`) binds `$_` to the underlying data rather than the schema meta-card.
 pub const SCHEMA_SUBJECT_KEY: &str = "__blaze_schema_subject";
 
-const MAX_DEPTH: usize = 4;
-const MAX_FIELDS: usize = 128;
+/// Exclusive depth bound for a schema card, including the root at depth zero.
+pub const MAX_DEPTH: usize = 4;
+/// Maximum number of field rows in a schema card.
+pub const MAX_FIELDS: usize = 128;
 const MAX_SAMPLE_ROWS: usize = 4096;
 const MAX_DISTINCT_TRACK: usize = 256;
 
@@ -148,7 +150,8 @@ fn infer_schema<'a>(value: &Value<'a>) -> Value<'a> using alloc: Alloc<'a> {
         cols.push(Rc::from_str_in(name, alloc));
     }
     let mut table = Table::new(cols, alloc);
-    for r in rows.iter() {
+    // A nested output can append several fields in the last available slot.
+    for r in rows.iter().take(MAX_FIELDS) {
         let vals = [
             Value::string(r.path.as_str(), alloc),
             Value::string(r.name.as_str(), alloc),

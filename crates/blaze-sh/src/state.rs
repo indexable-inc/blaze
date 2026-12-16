@@ -68,12 +68,15 @@ impl<'a> EngineState<'a> {
         for &(k, v) in env_pairs {
             env.insert(Rc::from_str_in(k, alloc), Rc::from_str_in(v, alloc));
         }
+        // A pane can start somewhere other than the parent process's directory.
+        let cwd = Rc::from_str_in(cwd, alloc);
+        env.insert(Rc::from_str_in("PWD", alloc), cwd.share());
         EngineState {
             vars: PMap::new(alloc),
             defs: PMap::new(alloc),
             aliases: PMap::new(alloc),
             env,
-            cwd: Rc::from_str_in(cwd, alloc),
+            cwd,
             rust_cells: PVec::new(alloc),
             last_exit: 0,
             generation: 0,
@@ -131,15 +134,27 @@ impl<'a> EngineState<'a> {
         id
     }
 
-    /// Materialize `$env` as a sorted `Record` (deterministic key order, rule 25).
+    /// Materialize `$env` as a sorted `Record`. The shell's numeric status shadows
+    /// any inherited LAST_EXIT string without exporting a synthetic child variable.
     pub fn env_record(&self) -> Record<'a> {
-        let mut pairs = LinearGuard::new(Vec::new(), |v| v.drop_with(self.alloc));
-        with alloc = self.alloc { self.env.collect_entries(&mut pairs); }
+        let alloc = self.alloc;
+        let mut pairs = LinearGuard::new(
+            with alloc = alloc { Vec::with_capacity(self.env.len() + 1) },
+            |v| v.drop_with(alloc),
+        );
+        self.env.for_each(&mut |k, v| {
+            if k.as_ref() != "LAST_EXIT" {
+                with alloc = alloc { pairs.push((k.share(), Value::String(v.share()))); }
+            }
+        });
+        with alloc = alloc {
+            pairs.push((Rc::from_str_in("LAST_EXIT", alloc), Value::Int(i64::from(self.last_exit))));
+        }
         // Pop in ascending order without shifting the remaining entries.
         pairs.sort_unstable_by(|a, b| b.0.as_ref().cmp(a.0.as_ref()));
         let mut rec = Record::new(self.alloc);
         while let Some((k, v)) = pairs.pop() {
-            rec.insert(k, Value::String(v));
+            rec.insert(k, v);
         }
         rec
     }

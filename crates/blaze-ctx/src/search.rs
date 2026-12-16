@@ -238,58 +238,45 @@ pub struct AreaReport<'a> {
 /// Splits `text` into lowercase identifier-aware tokens.
 ///
 /// Handles `snake_case`, `CamelCase`, `HTTPServer` (`http`, `server`), `kebab-case`,
-/// Rust `::` paths, and POSIX `/` paths.
+/// Rust `::` paths, POSIX `/` paths, Unicode folding and CJK bigrams.
 pub fn tokenize<'a>(text: &str, alloc: Alloc<'a>) -> Scratch<'a, Text<'a>> {
-    fn flush<'b>(cur: &mut Text<'b>, out: &mut Scratch<'b, Text<'b>>) using alloc: Alloc<'b> {
-        if cur.len() >= 2 {
-            out.push(core::mem::replace(cur, Text::new()));
-        } else {
-            cur.clear();
+    let mut out: Scratch<'a, Text<'a>> = with alloc = alloc { Scratch::new() };
+    bstd::search::engine::normalize::for_each_token_part(text, |token, start, end, _| {
+        if token.len() < 2 {
+            return;
         }
-    }
-
-    with alloc = alloc {
-        let bytes = text.as_bytes();
-        let mut out: Scratch<'a, Text<'a>> = Scratch::new();
-        let mut cur = Text::new();
-
-        let mut i = 0usize;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if b.is_ascii_alphanumeric() {
-                // Split CamelCase boundaries:
-                // 1. lower/digit -> UPPER (`fooBar` -> `foo`, `Bar`)
-                // 2. acronym -> Word (`HTTPServer` -> `HTTP`, `Server`)
-                if !cur.is_empty() && b.is_ascii_uppercase() {
-                    let prev = bytes[i - 1];
-                    let next_is_lower = bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase);
-                    if prev.is_ascii_lowercase() || prev.is_ascii_digit() || (prev.is_ascii_uppercase() && next_is_lower) {
-                        flush(&mut cur, &mut out);
-                    }
+        with alloc = alloc {
+            // Search bounds its stack tokens. Keep Ctx's unbounded ASCII identifiers.
+            let source = &text[start..end];
+            if source.len() > token.len() && source.is_ascii() {
+                let mut full = Text::new();
+                for byte in source.bytes() {
+                    full.push(byte.to_ascii_lowercase() as char);
                 }
-                cur.push(b.to_ascii_lowercase() as char);
+                out.push(full);
             } else {
-                flush(&mut cur, &mut out);
+                out.push(Text::from_str(token));
             }
-            i += 1;
         }
-        flush(&mut cur, &mut out);
-        out
-    }
+    });
+    out
 }
 
 /// Extracts unique lowercase ASCII character 3-grams from `tokens`.
 pub fn extract_trigrams<'a>(tokens: &[Text<'_>], alloc: Alloc<'a>) -> ABTreeSet<'a, [u8; 3]> {
     let mut tris: ABTreeSet<'a, [u8; 3]> = ABTreeSet::new_in(alloc);
+    add_trigrams(tokens, &mut tris);
+    tris
+}
+
+fn add_trigrams(tokens: &[Text<'_>], tris: &mut ABTreeSet<'_, [u8; 3]>) {
     for tok in tokens {
-        let b = tok.as_bytes();
-        if b.len() >= 3 {
-            for win in b.windows(3) {
+        for win in tok.as_bytes().windows(3) {
+            if win.is_ascii() {
                 tris.insert([win[0], win[1], win[2]]);
             }
         }
     }
-    tris
 }
 
 /// Computes query-focused character 3-gram overlap in `[0.0, 1.0]`.
@@ -437,14 +424,7 @@ fn add_weighted_tokens<'a>(
 ) {
     let toks = tokenize(text, alloc);
     if let Some(tris) = tris_target {
-        for tok in toks.as_slice() {
-            let b = tok.as_bytes();
-            if b.len() >= 3 {
-                for win in b.windows(3) {
-                    tris.insert([win[0], win[1], win[2]]);
-                }
-            }
-        }
+        add_trigrams(toks.as_slice(), tris);
     }
     for tok in toks {
         *len_acc += weight;
@@ -713,7 +693,7 @@ pub fn search<'a>(
                             doc_status: d.effective_status(alloc),
                             heading: Text::from_str(h.title.as_str()),
                             ptr,
-                            score: round3(hs * combined),
+                            score: hs * combined,
                         });
                     }
                 }
@@ -885,6 +865,9 @@ pub fn search<'a>(
         if section_hits.len() > 12 {
             section_hits.truncate(12);
         }
+        for section in section_hits.as_mut_slice() {
+            section.score = round3(section.score);
+        }
 
         // 5. Build SearchHit lists and pack strictly inside `opts.budget_tokens`.
         let mut primary_hits: Scratch<'a, SearchHit<'a>> = Scratch::with_capacity(primary_cands.len());
@@ -896,7 +879,7 @@ pub fn search<'a>(
                 id: Text::from_str(node.id()),
                 status: node.status_in(),
                 domain: Text::from_str(node.domain()),
-                score: round3(cand.score),
+                score: cand.score,
                 match_source: Text::from_str(cand.match_source),
                 ptr: cand.best_ptr,
                 summary: Text::from_str(node.summary()),
@@ -913,7 +896,7 @@ pub fn search<'a>(
                 id: Text::from_str(node.id()),
                 status: node.status_in(),
                 domain: Text::from_str(node.domain()),
-                score: round3(cand.score),
+                score: cand.score,
                 match_source: Text::from_str(cand.match_source),
                 ptr: cand.best_ptr,
                 summary: Text::from_str(node.summary()),
@@ -1034,7 +1017,8 @@ fn pack_to_budget<'a>(
 
     // Enforce the 20% KB budget reservation cap (allowing 1 KB hit if no primary hits matched).
     while !kept_kb.is_empty() && !(kept_primary.is_empty() && kept_kb.len() == 1) {
-        let kb_val = kept_kb.as_slice().to_value(alloc);
+        let ranked_kb = merge_ranked_hits(&[], kept_kb.as_slice());
+        let kb_val = ranked_kb.as_slice().to_value(alloc);
         let rendered_kb = render_value(&kb_val, OutputFormat::Tab, alloc)
             .expect("rendering the search budget as blaze-tab");
         let raw_tokens = estimate_tokens(rendered_kb.as_str());
@@ -1133,6 +1117,8 @@ fn merge_ranked_hits<'a>(
     });
     for (i, h) in out.as_mut_slice().iter_mut().enumerate() {
         h.rank = (i + 1) as u32;
+        // Display precision must not turn a close result into an ID tie.
+        h.score = round3(h.score);
     }
     out
 }

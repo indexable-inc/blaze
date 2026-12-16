@@ -162,6 +162,17 @@ pub struct BlockStore {
     next_branch_id: u64,
 }
 
+impl Drop for BlockStore {
+    fn drop(&mut self) {
+        // A closing pane owns all its jobs, including those on inactive branches.
+        for block in &self.blocks {
+            if let BlockBody::Running { run, .. } = &block.body {
+                run.cancel();
+            }
+        }
+    }
+}
+
 impl BlockStore {
     pub fn new(initial_state: EngineState<'static>) -> Self {
         let main_id = BranchId(1);
@@ -211,6 +222,30 @@ impl BlockStore {
         self.active_branch_mut().state = state;
     }
 
+    /// Apply only the completed job's changes to its historical snapshot and
+    /// its owner's current tip. Neither is a snapshot of the selected branch.
+    /// Returns whether the visible prompt belongs to the owner.
+    pub fn finish_run(
+        &mut self,
+        id: BlockId,
+        code: i32,
+        duration_ns: u64,
+        apply: impl Fn(&mut EngineState<'static>),
+    ) -> bool {
+        let block = self.block_mut(id).expect("live blocks are pinned until completion");
+        block.exit_code = code;
+        block.duration_ns = duration_ns;
+        block.duration_ms = duration_ns / 1_000_000;
+        apply(&mut block.state_after);
+        block.state_after.last_exit = code;
+        let owner = block.branch_id;
+        let branch = self.branches.iter_mut().find(|b| b.id == owner)
+            .expect("a live block retains its submitting branch");
+        apply(&mut branch.state);
+        branch.state.last_exit = code;
+        self.active_branch == owner
+    }
+
     /// Allocate the next [`BlockId`] and append `block` to the active branch.
     pub fn push_block(&mut self, mut block: Block) -> BlockId {
         let id = BlockId(self.next_block_id);
@@ -223,7 +258,6 @@ impl BlockStore {
     }
 
     /// Helper to allocate a fresh `Block` with default fold state and push it.
-    #[allow(clippy::too_many_arguments)]
     pub fn record_block(
         &mut self,
         source: String,
@@ -515,9 +549,7 @@ impl BlockStore {
     pub fn active_running_terminal(&self) -> Option<BlockId> {
         let ids = &self.active_branch().blocks;
         for &id in ids.iter().rev() {
-            if let Some(b) = self.block(id)
-                && matches!(b.body, BlockBody::Terminal { running: true, .. })
-            {
+            if self.block(id).is_some_and(|b| matches!(b.body, BlockBody::Terminal { running: true, .. })) {
                 return Some(id);
             }
         }
@@ -588,6 +620,36 @@ impl BlockStore {
 mod tests {
     use super::*;
     use blaze_vt::terminal::{Opts as VtOpts, Terminal};
+
+    #[test]
+    fn late_result_preserves_history_branch_and_newer_edits() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let state = EngineState::new("/start", &[], alloc);
+        let mut store = BlockStore::new(state.fork());
+        let owner = store.active_branch_id();
+        let run = Arc::new(RunWatch::new(std::time::Instant::now()));
+        let id = store.record_block(
+            "job".to_owned(), PromptInfo::from_cwd("/start", "/", 0, 0),
+            state.fork(), state, 0, 0, 0,
+            BlockBody::Running { label: "job".to_owned(), run: Arc::clone(&run) },
+        );
+        store.active_branch_mut().state.set_env("NEW", "kept");
+        store.fork_active_branch(None);
+        assert!(!store.finish_run(id, 17, 2_345_678, |s| s.set_env("RESULT", "done")));
+        assert_eq!(store.active_state().last_exit, 0);
+        assert_eq!(store.active_state().get_env("RESULT"), None);
+        assert!(store.switch_branch(owner));
+        assert_eq!(store.active_state().last_exit, 17);
+        assert_eq!(store.active_state().get_env("NEW"), Some("kept"));
+        assert_eq!(store.active_state().get_env("RESULT"), Some("done"));
+        let block = store.block(id).unwrap();
+        assert_eq!(block.state_after.get_env("NEW"), None);
+        assert_eq!(block.state_after.last_exit, 17);
+        assert_eq!(block.duration_ms, 2);
+        assert_eq!(block.duration_ns, 2_345_678);
+        drop(store);
+        assert!(run.view(std::time::Instant::now()).cancelling);
+    }
 
     #[test]
     fn clear_active_branch_preserves_pinned_live_blocks() {

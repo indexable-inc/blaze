@@ -785,3 +785,55 @@ fn domain_classifier_and_pure_core_math_accuracy() {
         );
     }
 }
+
+#[test]
+fn unicode_queries_and_close_dense_scores_survive_cache_round_trip() {
+    let a = heap();
+    let docs = [
+        FileSnapshot { path: "a.md", bytes: b"# Alpha" },
+        FileSnapshot { path: "z.md", bytes: "# 數據庫\n\nnai\u{308}ve".as_bytes() },
+    ];
+    let snapshot = RepoSnapshot {
+        crates: &[], docs: &docs, excluded_paths: &[], kb_facts: None,
+        kb_dead_ends: None, kb_baselines: None, anchor_sha256: &[],
+    };
+    let (mut index, _) = CtxIndex::build_incremental(None, &snapshot, a);
+    index.embeddings.insert("doc:a.md", &[1.0, 0.02]).unwrap();
+    index.embeddings.insert("doc:z.md", &[1.0, 0.0]).unwrap();
+    let restored = CtxIndex::from_cbor(index.to_cbor().as_slice(), a).unwrap();
+    for term in ["数据", "naïve"] {
+        let result = search(&restored, &QueryOpts::new(term, 2000), a).unwrap();
+        assert_eq!(result.hits[0].id.as_str(), "doc:z.md");
+        assert_eq!(result.sections[0].heading.as_str(), "數據庫");
+    }
+    let parts = tokenize("數據庫", a);
+    assert_eq!(parts[0].as_str(), "数据");
+    assert!(extract_trigrams(parts.as_slice(), a).is_empty());
+
+    let mut opts = QueryOpts::new("", 2000);
+    opts.dense = Some(&[1.0, 0.0]);
+    opts.expand_hops = false;
+    let result = search(&restored, &opts, a).unwrap();
+    assert_eq!(result.hits[0].score, result.hits[1].score);
+    assert_eq!(result.hits[0].id.as_str(), "doc:z.md");
+    opts.max_hits = 1;
+    assert_eq!(search(&restored, &opts, a).unwrap().hits[0].id.as_str(), "doc:z.md");
+}
+
+#[test]
+fn cache_refuses_misdirected_ids_and_invalid_heading_pointers() {
+    let a = heap();
+    for fault in 0..5 {
+        let mut index = fixture_index(a);
+        with alloc = a {
+            match fault {
+                0 => index.crates.as_mut_slice()[0].id = Text::from_str("crate:wrong"),
+                1 => index.docs.as_mut_slice()[0].id = Text::from_str("doc:wrong.md"),
+                2 => index.notes.as_mut_slice()[0].id = Text::from_str("note:howto:wrong"),
+                3 => index.docs.as_mut_slice()[0].headings.as_mut_slice()[0].level = 7,
+                _ => index.docs.as_mut_slice()[0].headings.as_mut_slice()[0].end_line = u32::MAX,
+            }
+        }
+        assert!(matches!(CtxIndex::from_cbor(index.to_cbor().as_slice(), a), Err(CacheError::Malformed(_))));
+    }
+}

@@ -43,6 +43,7 @@ unsafe extern "C" {
         winp: *const Winsize,
     ) -> c_int;
     fn execvp(file: *const c_char, argv: *const *const c_char) -> c_int;
+    fn execve(file: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int;
     fn chdir(path: *const c_char) -> c_int;
     fn _exit(code: c_int) -> !;
     fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize;
@@ -65,6 +66,10 @@ const O_NONBLOCK: c_int = 4;
 const TIOCSWINSZ: u64 = 0x8008_7467;
 const EAGAIN: c_int = 35;
 const EINTR: c_int = 4;
+const ENOENT: c_int = 2;
+const ENOEXEC: c_int = 8;
+const EACCES: c_int = 13;
+const ENOTDIR: c_int = 20;
 const WNOHANG: c_int = 1;
 const SIGHUP: c_int = 1;
 
@@ -185,6 +190,53 @@ impl Pty {
         rows: u16,
         px: (u16, u16),
     ) -> Result<Pty, PtyError> {
+        Self::spawn_inner(argv, dir, None, Winsize::new(cols, rows, px))
+    }
+
+    /// Run with the pane's environment. Build all C strings before forking.
+    /// Relative PATH entries resolve after the child's chdir, including empty entries.
+    pub fn spawn_with_env(
+        argv: &[&str],
+        dir: &str,
+        env: &[(String, String)],
+        cols: u16,
+        rows: u16,
+        px: (u16, u16),
+    ) -> Result<Pty, String> {
+        let Some(&program) = argv.first() else { return Err(PtyError::EmptyArgv.to_string()) };
+        let mut entries = Vec::with_capacity(env.len() + 1);
+        let mut path = None;
+        for (index, (key, value)) in env.iter().enumerate() {
+            if key.is_empty() || key.contains('=') {
+                return Err(format!("invalid PTY environment entry {index}"));
+            }
+            if key == "PATH" {
+                path = Some(value.as_str());
+            }
+            if key != "PWD" {
+                entries.push(CString::new(format!("{key}={value}")).map_err(|_| {
+                    format!("invalid PTY environment entry {index}")
+                })?);
+            }
+        }
+        entries.push(CString::new(format!("PWD={dir}")).map_err(|_| PtyError::NulInDir.to_string())?);
+        let path = path.unwrap_or_else(|| {
+            let default = crate::host::DEFAULT_EXEC_PATH;
+            entries.push(CString::new(format!("PATH={default}")).expect("default PATH has no NUL"));
+            default
+        });
+        // A slash bypasses PATH. One empty prefix executes the exact name.
+        let search = if program.contains('/') { "" } else { path };
+        Self::spawn_inner(argv, dir, Some((search, &entries)), Winsize::new(cols, rows, px))
+            .map_err(|error| error.to_string())
+    }
+
+    fn spawn_inner(
+        argv: &[&str],
+        dir: &str,
+        explicit: Option<(&str, &[CString])>,
+        ws: Winsize,
+    ) -> Result<Pty, PtyError> {
         if argv.is_empty() {
             return Err(PtyError::EmptyArgv);
         }
@@ -196,22 +248,66 @@ impl Pty {
         let mut ptrs: Vec<*const c_char> = args.iter().map(|a| a.as_ptr()).collect();
         ptrs.push(core::ptr::null());
         let dir = CString::new(dir).map_err(|_| PtyError::NulInDir)?;
-        let ws = Winsize::new(cols, rows, px);
+        let mut envp: Vec<*const c_char> = Vec::new();
+        let mut shell_argv: Vec<*const c_char> = Vec::new();
+        let mut file = Vec::new();
+        let program = args[0].as_bytes_with_nul();
+        if let Some((search, entries)) = explicit {
+            // Reuse one path buffer. Even an enormous PATH of empty components
+            // must never multiply the storage for a long program name.
+            file.resize(search.len() + 1 + program.len(), 0u8);
+            let start = file.len() - program.len();
+            file[start..].copy_from_slice(program);
+            envp.extend(entries.iter().map(|entry| entry.as_ptr()));
+            envp.push(core::ptr::null());
+            // execvp's text-file fallback. Reserve the candidate slot and copy
+            // the trailing arguments including their terminator before fork.
+            shell_argv.push(b"/bin/sh\0".as_ptr().cast());
+            shell_argv.push(b"--\0".as_ptr().cast());
+            shell_argv.push(core::ptr::null());
+            shell_argv.extend_from_slice(&ptrs[1..]);
+        }
         let mut fd: c_int = -1;
         // SAFETY: `fd` and `ws` outlive `forkpty`; in the child branch only async-signal-safe
-        // calls (`chdir`, `execvp`, `_exit`) touch buffers prepared before the fork.
+        // calls touch buffers prepared before the fork.
         let pid = unsafe { forkpty(&mut fd, core::ptr::null_mut(), core::ptr::null(), &ws) };
         if pid < 0 {
             // SAFETY: `__error` returns this thread's `errno`, set by the failed `forkpty`.
             return Err(PtyError::Forkpty { errno: unsafe { *__error() } });
         }
         if pid == 0 {
-            // SAFETY: child process; `dir` and `ptrs` are NUL-terminated arrays prepared above.
+            // SAFETY: the parent prepared every C string and all null-terminated
+            // pointer arrays. No allocation, locking or environment mutation after fork.
             unsafe {
                 if chdir(dir.as_ptr()) != 0 {
                     _exit(126);
                 }
-                execvp(ptrs[0], ptrs.as_ptr());
+                if let Some((search, _)) = explicit {
+                    let start = file.len() - program.len();
+                    for prefix in search.as_bytes().split(|&byte| byte == b':') {
+                        let offset = if prefix.is_empty() {
+                            start
+                        } else {
+                            let offset = start - 1 - prefix.len();
+                            file[offset..start - 1].copy_from_slice(prefix);
+                            file[start - 1] = b'/';
+                            offset
+                        };
+                        let candidate = file[offset..].as_ptr().cast();
+                        execve(candidate, ptrs.as_ptr(), envp.as_ptr());
+                        match *__error() {
+                            ENOEXEC => {
+                                shell_argv[2] = candidate;
+                                execve(shell_argv[0], shell_argv.as_ptr(), envp.as_ptr());
+                                _exit(126);
+                            }
+                            ENOENT | ENOTDIR | EACCES => {}
+                            _ => _exit(127),
+                        }
+                    }
+                } else {
+                    execvp(ptrs[0], ptrs.as_ptr());
+                }
                 _exit(127);
             }
         }
@@ -329,6 +425,68 @@ fn configure_master(mut control: impl FnMut(c_int, c_int) -> Result<c_int, PtyEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pane_environment_and_relative_path_reach_the_pty_child() {
+        let env = [
+            ("PATH".to_owned(), "bin".to_owned()),
+            ("PWD".to_owned(), "/stale".to_owned()),
+            ("PANE_VALUE".to_owned(), "two words=é".to_owned()),
+        ];
+        let script = r#"[ "$PANE_VALUE" = 'two words=é' ] && [ "$PWD" = / ] && [ "$PATH" = bin ]"#;
+        let pty = Pty::spawn_with_env(&["sh", "-c", script], "/", &env, 80, 24, (0, 0))
+            .expect("spawn with pane environment");
+        assert_success(&pty);
+    }
+
+    #[test]
+    fn executable_text_without_shebang_keeps_candidate_arguments_and_environment() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::path::Path::new("/tmp")
+            .join(format!("blaze-pty-script-{}-{nanos}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("bin")).unwrap();
+        let script = root.join("bin/plain");
+        fs::write(&script, r#"[ "$0" = bin/plain ] && [ "$#" = 2 ] &&
+            [ "$1" = 'two words' ] && [ "$2" = '-x' ] &&
+            [ "$PANE_VALUE" = 'from pane' ] && [ "$PATH" = missing:bin ]
+"#).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let env = [
+            ("PATH".to_owned(), "missing:bin".to_owned()),
+            ("PANE_VALUE".to_owned(), "from pane".to_owned()),
+        ];
+        let pty = Pty::spawn_with_env(
+            &["plain", "two words", "-x"], root.to_str().unwrap(), &env, 80, 24, (0, 0),
+        ).expect("spawn executable text file");
+        assert_success(&pty);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn assert_success(pty: &Pty) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if let Some(status) = pty.try_wait() {
+                assert_eq!(status, 0);
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "PTY child did not exit");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn malformed_environment_is_rejected_before_fork() {
+        for (name, value) in [("", "value"), ("K=Y", "value"), ("K", "bad\0value")] {
+            let env = [(name.to_owned(), value.to_owned())];
+            let result = Pty::spawn_with_env(&["sh"], "/", &env, 80, 24, (0, 0));
+            assert!(matches!(result, Err(message) if message.contains("environment entry 0")));
+        }
+    }
 
     #[test]
     fn failed_chdir_reaps_once_and_retains_failure() {

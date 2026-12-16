@@ -13,8 +13,9 @@ use crate::normalize::for_each_token;
 /// Magic header for serialized signal ledgers (`BSG1`).
 pub const BSG1_MAGIC: [u8; 4] = *b"BSG1";
 
-/// Current `BSG1` binary format version.
-pub const BSG1_VERSION: u16 = 1;
+/// Version 2 changes query folding and overflow signatures. The ledger stores
+/// only the signature, so version 1 votes cannot be re-keyed on decode.
+pub const BSG1_VERSION: u16 = 2;
 
 /// Default half-life for behavioral frecency decay (14 days in milliseconds).
 pub const DEFAULT_FRECENCY_HALF_LIFE_MS: u64 = 14 * 24 * 60 * 60 * 1000;
@@ -70,20 +71,21 @@ impl core::error::Error for LedgerError {}
 pub fn query_signature(query_text: &str) -> u64 {
     let mut hashes = [0u64; MAX_SIG_TOKENS];
     let mut count = 0usize;
-    let mut overflow_xor = 0u64;
-    let mut overflow_sum = 0u64;
+    let mut overflow = false;
 
     for_each_token(query_text, |tok, _, _, _| {
+        if overflow {
+            return;
+        }
         let h = blaze_hash::fnv1a_64(tok.as_bytes());
-        if hashes.get(..count).is_some_and(|slice| slice.contains(&h)) {
+        if hashes[..count].contains(&h) {
             return;
         }
         if let Some(slot) = hashes.get_mut(count) {
             *slot = h;
             count += 1;
         } else {
-            overflow_xor ^= h;
-            overflow_sum = overflow_sum.wrapping_add(h);
+            overflow = true;
         }
     });
 
@@ -91,34 +93,34 @@ pub fn query_signature(query_text: &str) -> u64 {
         return 0;
     }
 
-    let used = hashes.get_mut(..count).unwrap_or(&mut []);
-    used.sort_unstable();
-
-    // Serialize sorted unique hashes + symmetric overflow accumulators into a fixed stack buffer
-    // and hash with BLAKE3 for uniform 64-bit distribution.
-    let mut buf = [0u8; MAX_SIG_TOKENS * 8 + 16];
-    let mut pos = 0usize;
-    for &h in used.iter() {
-        let le = h.to_le_bytes();
-        if let Some(dst) = buf.get_mut(pos..pos + 8) {
-            dst.copy_from_slice(&le);
-            pos += 8;
+    let mut buf = [0u8; MAX_SIG_TOKENS * 8];
+    let len = if overflow {
+        // Replay only long queries so duplicates before and after overflow
+        // contribute equally. Mix each token before the commutative sum to
+        // break the linear relations between short FNV hashes.
+        let mut sum = 0u128;
+        for_each_token(query_text, |tok, _, _, _| {
+            let digest = blaze_blake3::hash(tok.as_bytes());
+            let mut bytes = [0u8; 16];
+            bytes.copy_from_slice(&digest[..16]);
+            sum = sum.wrapping_add(u128::from_le_bytes(bytes));
+        });
+        // The marker makes this length disjoint from every sorted set encoding.
+        buf[0] = 1;
+        buf[1..17].copy_from_slice(&sum.to_le_bytes());
+        17
+    } else {
+        // Preserve existing signatures through 64 distinct tokens.
+        let used = &mut hashes[..count];
+        used.sort_unstable();
+        for (dst, h) in buf.chunks_exact_mut(8).zip(used.iter()) {
+            dst.copy_from_slice(&h.to_le_bytes());
         }
-    }
-    if overflow_xor != 0 || overflow_sum != 0 {
-        if let Some(dst) = buf.get_mut(pos..pos + 8) {
-            dst.copy_from_slice(&overflow_xor.to_le_bytes());
-            pos += 8;
-        }
-        if let Some(dst) = buf.get_mut(pos..pos + 8) {
-            dst.copy_from_slice(&overflow_sum.to_le_bytes());
-            pos += 8;
-        }
-    }
-
-    let digest = blaze_blake3::hash(buf.get(..pos).unwrap_or(&[]));
+        count * 8
+    };
+    let digest = blaze_blake3::hash(&buf[..len]);
     let mut out = [0u8; 8];
-    out.copy_from_slice(digest.get(..8).unwrap_or(&[0; 8]));
+    out.copy_from_slice(&digest[..8]);
     u64::from_le_bytes(out)
 }
 
@@ -345,7 +347,8 @@ impl<A: Allocator + Clone> SignalLedger<A> {
     }
 
     /// Decodes a `BSG1` byte slice after verifying its magic, version, exact length,
-    /// and trailing 32-byte BLAKE3 checksum.
+    /// and trailing 32-byte BLAKE3 checksum. Version 1 retains frecency events
+    /// but discards votes whose query signatures cannot be re-keyed for version 2.
     pub fn decode_bsg1(bytes: &[u8], alloc: A) -> Result<Self, LedgerError> {
         let min_len = BSG1_HEADER_LEN + blaze_blake3::OUT_LEN;
         if bytes.len() < min_len {
@@ -355,7 +358,7 @@ impl<A: Allocator + Clone> SignalLedger<A> {
             return Err(LedgerError::InvalidMagic);
         }
         let version = read_u16_le(bytes, 4).ok_or(LedgerError::Truncated)?;
-        if version != BSG1_VERSION {
+        if version != 1 && version != BSG1_VERSION {
             return Err(LedgerError::UnsupportedVersion(version));
         }
         let count = read_u32_le(bytes, 8).ok_or(LedgerError::Truncated)? as usize;
@@ -409,8 +412,14 @@ impl<A: Allocator + Clone> SignalLedger<A> {
                 7 => EventKind::Skip,
                 other => return Err(LedgerError::UnknownEventTag(other)),
             };
-            let query_sig = if has_sig != 0 { Some(sig_val) } else { None };
-            ledger.record_event(SignalEvent { ts_ms, actor, kind, doc_id, query_sig });
+            let query_sig = match has_sig {
+                0 => None,
+                1 => Some(sig_val),
+                other => return Err(LedgerError::UnknownEventTag(other)),
+            };
+            if version == BSG1_VERSION || query_sig.is_none() {
+                ledger.record_event(SignalEvent { ts_ms, actor, kind, doc_id, query_sig });
+            }
         }
 
         Ok(ledger)

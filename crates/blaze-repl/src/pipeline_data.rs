@@ -1627,32 +1627,13 @@ impl TableValue {
     pub fn render_tab_in(
         &self,
     ) -> CompactString using alloc: Alloc<'_> {
-        if self.rows.is_empty() {
+        if self.rows.is_empty() && !self.columns.is_empty() {
             let mut out = CompactString::from_str("[[");
             for (i, c) in self.columns.iter().enumerate() {
                 if i > 0 {
                     out.push(' ');
                 }
-                let s = c.as_str();
-                let bare = !s.is_empty()
-                    && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-                if bare {
-                    out.push_str(s);
-                } else {
-                    out.push('"');
-                    for ch in s.chars() {
-                        match ch {
-                            '"' => out.push_str("\\\""),
-                            '\\' => out.push_str("\\\\"),
-                            '\n' => out.push_str("\\n"),
-                            '\r' => out.push_str("\\r"),
-                            '\t' => out.push_str("\\t"),
-                            other => out.push(other),
-                        }
-                    }
-                    out.push('"');
-                }
+                push_tab_text(&mut out, c.as_str());
             }
             out.push_str("];]");
             return out;
@@ -1662,10 +1643,9 @@ impl TableValue {
             keys: blaze_tab::KeyOrder::Insertion,
             ..blaze_tab::WriteOptions::COMPACT
         };
-        match blaze_tab::write_with(&val, opts, alloc) {
-            Ok(rendered) => CompactString::from_str(rendered.as_str()),
-            Err(_) => self.render_tty_table_in(),
-        }
+        let rendered = blaze_tab::write_with(&val, opts, alloc)
+            .expect("table depth is bounded by rows, maps and scalar lists");
+        CompactString::from_str(rendered.as_str())
     }
 
     /// Render a clean aligned human table over the exact same typed rows (for interactive TTY).
@@ -2077,6 +2057,22 @@ fn extract_inline_package_rename(val: &str) -> Option<&str> {
     let rest = &after_eq[1..];
     let end = rest.find(char::from(quote))?;
     Some(&rest[..end])
+}
+
+/// Emit one text token safe in both column/key and value position.
+pub(crate) fn push_tab_text(out: &mut CompactString, key: &str) using alloc: Alloc<'_> {
+    if blaze_tab::is_bare_key(key) {
+        out.push_str(key);
+    } else if blaze_tab::is_bare_value(key) {
+        // A colon is valid in bare values but separates keys from values.
+        out.push('"');
+        out.push_str(key);
+        out.push('"');
+    } else {
+        let text = Value::Text(DataString::from_str_in(key, alloc));
+        let encoded = blaze_tab::write(&text, alloc).expect("scalar text has no nesting");
+        out.push_str(encoded.as_str());
+    }
 }
 
 pub(crate) fn push_i64(

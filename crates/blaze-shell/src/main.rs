@@ -29,9 +29,37 @@ fn poll_pty_frame(mut read_chunk: impl FnMut() -> bool, wait: impl FnOnce() -> O
     wait()
 }
 
+/// EngineState accepts text only. Never panic on an unrelated binary variable,
+/// merge two lossy names or include environment contents in a diagnostic.
+fn text_environment(
+    entries: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(String, String)> {
+    entries.filter_map(|(key, value)| {
+        match (key.into_string(), value.into_string()) {
+            (Ok(k), Ok(v)) => Some((k, v)),
+            (Err(_), _) | (Ok(_), Err(_)) => {
+                eprintln!("blaze-shell: skipped a non-UTF-8 environment entry");
+                None
+            }
+        }
+    }).collect()
+}
+
 #[cfg(test)]
 mod event_loop_tests {
     use super::event_poll_timeout_secs;
+
+    #[cfg(unix)]
+    #[test]
+    fn binary_environment_entry_does_not_lose_valid_siblings() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let entries = vec![
+            ("BAD".into(), OsString::from_vec(vec![255])),
+            ("OK".into(), "二".into()),
+        ];
+        assert_eq!(super::text_environment(entries.into_iter()), vec![("OK".to_owned(), "二".to_owned())]);
+    }
 
     #[test]
     fn busy_pty_yields_and_eof_waits_for_status() {
@@ -89,7 +117,7 @@ fn headless_repl() {
     let cwd = std::env::current_dir()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "/".to_owned());
-    let env_owned: Vec<(String, String)> = std::env::vars().collect();
+    let env_owned = text_environment(std::env::vars_os());
     let env_refs: Vec<(&str, &str)> = env_owned
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -188,7 +216,7 @@ mod macos_app {
     use blaze_shell::svg_icons::IconAtlas;
     use blaze_shell::theme;
     use blaze_shell::tiling::{
-        CloseOutcome, FocusDir, PaneId, SplitAxis, SplitHandle, TileLayout, TileManager,
+        CloseOutcome, FocusDir, PaneId, SplitAxis, SplitHandle, TabId, TileLayout, TileManager,
     };
     use blaze_shell::view::{
         ActiveDrag, ActivePopover, CursorTrail, DragPayload, HitAction, HitRect, HoverKind,
@@ -351,7 +379,6 @@ mod macos_app {
             return;
         }
         *cur = Some(next);
-        #[allow(deprecated)]
         let cursor = match next {
             CursorKind::Arrow => NSCursor::arrowCursor(),
             CursorKind::Pointer => NSCursor::pointingHandCursor(),
@@ -363,7 +390,6 @@ mod macos_app {
         cursor.set();
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn cursor_for_point(
         scene: &Scene,
         handles: &[SplitHandle],
@@ -466,7 +492,7 @@ mod macos_app {
         assert!(ActivePty::require_vacant(&destination).is_ok());
     }
 
-    /// Lossless `Send` mirror of `blaze_sh::Value` so background command threads can return
+    /// Owned `Send` mirror of `blaze_sh::Value` so background command threads can return
     /// typed tables, records, paths, sizes, dates, and spanned errors to the UI thread safely.
     enum SendValue {
         Nothing,
@@ -504,6 +530,21 @@ mod macos_app {
     }
 
     impl SendValue {
+        fn can_restore(value: &Value<'_>) -> bool {
+            match value {
+                Value::Closure(_) | Value::CellPath(_) => false,
+                Value::List(items) => items.iter().all(Self::can_restore),
+                Value::Record(record) => record.iter().all(|(_, v)| Self::can_restore(v)),
+                Value::Table(table) => (0..table.nrows()).all(|row| {
+                    (0..table.ncols()).all(|col| table.cell(row, col).is_some_and(Self::can_restore))
+                }),
+                Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                | Value::Size(_) | Value::Duration(_) | Value::Date(_) | Value::Range(_)
+                | Value::String(_) | Value::Path { .. } | Value::Binary(_) | Value::Output(_)
+                | Value::Error(_) => true,
+            }
+        }
+
         fn from_value(v: &Value<'_>) -> Self {
             match v {
                 Value::Nothing => Self::Nothing,
@@ -638,6 +679,14 @@ mod macos_app {
         }
     }
 
+    fn session_env(state: &EngineState<'_>) -> Vec<(String, String)> {
+        let mut env = Vec::with_capacity(state.env.len());
+        state.env.for_each(&mut |k, v| {
+            env.push((k.as_ref().to_owned(), v.as_ref().to_owned()));
+        });
+        env
+    }
+
     struct AsyncJobDone {
         block_id: BlockId,
         source: String,
@@ -654,7 +703,7 @@ mod macos_app {
         /// `ExecResult::external_ends`).
         external_ends: Vec<ExternalEnd>,
         value: SendValue,
-        new_rust_cell: Option<String>,
+        new_rust_cells: Vec<String>,
     }
 
     /// True for full-screen TUI or interactive REPL programs that genuinely need a foreground
@@ -681,46 +730,332 @@ mod macos_app {
         }
     }
 
-    /// True for commands that may take noticeable time (`rust { ... }`, `:rs`, external CLI
-    /// binaries like `git`, `blaze`, `cargo`, `sleep`, etc.) so they run asynchronously while
-    /// the next prompt line appears immediately!
-    fn should_run_async(trimmed: &str) -> bool {
-        if is_interactive_tty_cmd(trimmed) {
-            return false;
+    /// EngineState's Rc storage stays on the UI thread. Copy only bindings the
+    /// parsed job reads from the submission fork, without sharing those Rc handles.
+    #[derive(Default)]
+    struct JobBindings(std::collections::BTreeMap<String, (SendValue, bool)>);
+
+    impl JobBindings {
+        fn capture(&mut self, state: &EngineState<'_>, name: &str) -> bool {
+            if matches!(name, "env" | "in") || self.0.contains_key(name) {
+                return true;
+            }
+            let Some(slot) = state.get_var(name) else {
+                // Preserve an undefined variable as undefined on the worker.
+                return true;
+            };
+            // A closure or cell path has only a display representation in SendValue.
+            if !SendValue::can_restore(&slot.value) {
+                return false;
+            }
+            self.0.insert(name.to_owned(), (SendValue::from_value(&slot.value), slot.mutable));
+            true
         }
-        if trimmed.starts_with("rust") || trimmed.starts_with(":rs") {
-            return true;
+
+        fn capture_expr(&mut self, state: &EngineState<'_>, expr: &blaze_sh::ast::Expr<'_>) -> bool {
+            use blaze_sh::ast::{ExprKind, InterpPart};
+            match &expr.kind {
+                ExprKind::Nothing | ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Float(_)
+                | ExprKind::String(_) | ExprKind::Size(_) | ExprKind::Duration(_) => true,
+                ExprKind::Var(name) => self.capture(state, name.as_ref()),
+                ExprKind::DotSubject => self.capture(state, "_"),
+                ExprKind::CellPath { base, .. } | ExprKind::Flatten { base }
+                | ExprKind::Unary { expr: base, .. } => self.capture_expr(state, base),
+                ExprKind::Binary { left, right, .. } | ExprKind::IndexSlice { base: left, index: right } =>
+                    self.capture_expr(state, left) && self.capture_expr(state, right),
+                ExprKind::Interpolated(parts) => parts.iter().all(|part| match part {
+                    InterpPart::Literal(_) => true,
+                    InterpPart::Expr(expr) => self.capture_expr(state, expr),
+                }),
+                ExprKind::List(items) => items.iter().all(|item| self.capture_expr(state, item)),
+                ExprKind::Record(fields) => fields.iter().all(|(_, v)| self.capture_expr(state, v)),
+                ExprKind::Table { .. } | ExprKind::Closure { .. } | ExprKind::Filter { .. }
+                | ExprKind::Project { .. } | ExprKind::BarePath(_) | ExprKind::Range { .. }
+                | ExprKind::Pipeline(_) | ExprKind::Call(_) | ExprKind::If { .. }
+                | ExprKind::Match { .. } | ExprKind::Try { .. } | ExprKind::Block(_)
+                | ExprKind::RustCell { .. } => false,
+            }
         }
-        let first = trimmed
-            .split(['|', ';', '\n'])
-            .next()
-            .unwrap_or("")
-            .split_whitespace()
-            .next()
-            .unwrap_or("");
-        if first.is_empty()
-            || first == "sleep"
-            || first.starts_with('^')
-            || first.starts_with("./")
-            || first.starts_with('/')
+
+        fn restore(self, state: &mut EngineState<'static>) {
+            for (name, (value, mutable)) in self.0 {
+                state.set_var(&name, value.into_value(state.alloc()), mutable);
+            }
+        }
+    }
+
+    fn async_bindings(trimmed: &str, state: &EngineState<'_>) -> Option<JobBindings> {
+        use blaze_sh::ast::{CallArg, ExprKind, Stmt};
+
+        let Ok(block) = blaze_sh::parse(trimmed, state.alloc()) else {
+            return None;
+        };
+        let multiple = block.stmts.len() > 1;
+        if !multiple && is_interactive_tty_cmd(trimmed) {
+            return None;
+        }
+        // A statement starts a fresh pipeline. Only the last statement can take
+        // the foreground PTY, which the worker hands back to the UI.
+        let pipelines = block.stmts.as_slice().iter().map(|stmt| {
+            let Stmt::Expr(expr) = stmt else {
+                return None;
+            };
+            if let ExprKind::Pipeline(stages) = &expr.kind {
+                Some(stages.as_slice())
+            } else {
+                Some(core::slice::from_ref(expr))
+            }
+        });
+        let mut slow = false;
+        let mut needs_previous = false;
+        for stages in pipelines.clone() {
+            let mut has_input = false;
+            for stage in stages? {
+                let ExprKind::Call(call) = &stage.kind else {
+                    slow |= matches!(&stage.kind, ExprKind::RustCell { .. });
+                    has_input = false;
+                    continue;
+                };
+                let head = call.head.as_ref();
+                if !call.forced_external {
+                    if state.aliases.contains_key(head) || state.defs.contains_key(head)
+                        || matches!(head, "cd" | "z" | "use" | "fork" | "which" | "help")
+                        || (multiple && matches!(head, "save" | "cp" | "mv" | "rm" | "mkdir" | "touch"))
+                    {
+                        return None;
+                    }
+                    if blaze_sh::is_builtin(head) {
+                        // These commands can implicitly read `$_` on Nothing input.
+                        needs_previous |= !has_input && matches!(
+                            head, "length" | "count" | "top" | "freq" | "find" | "schema" | "describe"
+                        );
+                        slow |= head == "sleep"
+                            || (multiple && matches!(head, "ls" | "tree" | "open" | "ps" | "sys"));
+                        has_input = matches!(head, "lines" | "length" | "count");
+                        continue;
+                    }
+                }
+                slow = true;
+                has_input = true; // Captured externals always return Value::Output.
+            }
+        }
+        // Avoid copying any large inputs for commands staying on the UI thread.
+        let mut bindings = JobBindings::default();
+        if !slow || (needs_previous && !bindings.capture(state, "_")) {
+            return None;
+        }
+        for stages in pipelines {
+            for stage in stages? {
+                if matches!(&stage.kind, ExprKind::RustCell { .. }) {
+                    continue;
+                }
+                let ExprKind::Call(call) = &stage.kind else {
+                    if !bindings.capture_expr(state, stage) {
+                        return None;
+                    }
+                    continue;
+                };
+                for arg in call.args.iter() {
+                    let value = match arg {
+                        CallArg::Positional(value) | CallArg::Flag { value: Some(value), .. } => value,
+                        CallArg::Flag { value: None, .. } => continue,
+                    };
+                    if !bindings.capture_expr(state, value) {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(bindings)
+    }
+
+    #[test]
+    fn worker_rejects_session_writes_and_shadowed_commands_but_captures_reads() {
+        let state = EngineState::new("/", &[], Alloc::global());
+        let mut machine = blaze_sh::Machine::new("def localcmd [] { 1 }\nalias shortcut = echo", state);
+        let blaze_sh::Step::Done(out) = machine.step() else {
+            panic!("definitions need no host effects");
+        };
+        assert_eq!(out.exit_code, 0);
+        let state = &out.state;
+        for line in [
+            "localcmd", "shortcut", "^tool | localcmd", "^tool | shortcut",
+            "^tool; cd /", "^tool | cd /", "sleep $duration | fork branch",
+            "^tool | which shortcut", "try { fork branch } catch { 0 } | ^cat", "vim",
+        ] {
+            assert!(async_bindings(line, state).is_none(), "{line}");
+        }
+        for line in [
+            "^shortcut", "tool --name=abc", "^tool 'a;b' | lines | length",
+            "echo abc | ^tool", "sleep 1sec", "rust { 1 }", ":rs 1",
+            "^tool $x", "^tool --name=$x", "^tool | echo $_", "sleep 1sec | length",
+            "sleep $env.DURATION", "| ^tool",
+        ] {
+            assert!(async_bindings(line, state).is_some(), "{line}");
+        }
+    }
+
+    #[test]
+    fn worker_requires_every_statement_to_be_read_only_and_one_to_block() {
+        let state = EngineState::new("/", &[], Alloc::global());
+        for line in [
+            "sleep 3600; pwd", "pwd; sleep 1sec", "^tool; pwd", "pwd; rust { 1 }",
+            "rust { 1 }; rust { 2 }", "ls; pwd",
+        ] {
+            assert!(async_bindings(line, &state).is_some(), "{line}");
+        }
+        for line in [
+            "pwd; pwd", "sleep 1sec; $env.X = 1", "sleep 1sec; cd /tmp",
+            "sleep 1sec; z /tmp", "sleep 1sec; use foo", "let x = 1; sleep 1sec",
+            "sleep 1sec; fork branch", "sleep 1sec; touch foo",
+        ] {
+            assert!(async_bindings(line, &state).is_none(), "{line}");
+        }
+    }
+
+    #[test]
+    fn worker_captures_reads_across_statements_and_resets_pipeline_input() {
+        let alloc = Alloc::global();
+        let mut state = EngineState::new("/", &[], alloc);
+        state.set_var("before", Value::Int(1), false);
+        state.set_var("after", Value::Int(2), true);
+        state.set_var("_", Value::Int(3), false);
+        let bindings = async_bindings("echo $before; ^tool; length; echo $after", &state).unwrap();
+        let mut worker = EngineState::new("/", &[], alloc);
+        bindings.restore(&mut worker);
+        for (name, expected) in [("before", 1), ("after", 2), ("_", 3)] {
+            assert!(matches!(&worker.get_var(name).unwrap().value, Value::Int(n) if *n == expected));
+        }
+    }
+
+    #[test]
+    fn worker_captures_expression_pipeline_inputs_from_the_submission() {
+        let alloc = Alloc::global();
+        let mut state = EngineState::new("/", &[], alloc);
+        state.set_var("x", Value::string("named", alloc), false);
+        state.set_var("_", Value::string("previous", alloc), false);
+        for (line, expected) in [("$x | ^cat", "named"), ("| ^cat", "previous"), ("'' | ^cat", "")] {
+            let bindings = async_bindings(line, &state).unwrap();
+            let mut worker = EngineState::new("/", &[], alloc);
+            bindings.restore(&mut worker);
+            let mut machine = blaze_sh::Machine::new(line, worker);
+            let blaze_sh::Step::Need(blaze_sh::Request::SpawnExternal { stdin: Some(bytes), .. })
+                = machine.step() else {
+                panic!("expected piped stdin for {line}");
+            };
+            assert_eq!(bytes.as_slice(), expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn worker_sleep_uses_the_submitted_duration_and_watch() {
+        let mut state = EngineState::new("/", &[], Alloc::global());
+        state.set_var("duration", Value::Duration(Nanos(1_000_000_000)), true);
+        let mut nested = blaze_sh::PVec::new(state.alloc());
+        nested.push(Value::CellPath(blaze_own::Rc::from_slice_in(&[], state.alloc())));
+        state.set_var("_", Value::List(nested), false);
+        assert!(async_bindings("sleep $duration | length", &state).is_none());
+        assert!(async_bindings("^tool | length", &state).is_some());
+        let line = "sleep $duration";
+        let bindings = async_bindings(line, &state.fork()).unwrap();
+        state.set_var("duration", Value::Int(0), true);
+        let mut worker = EngineState::new("/", &[], Alloc::global());
+        bindings.restore(&mut worker);
+        let mut machine = blaze_sh::Machine::new(line, worker.fork());
+        assert!(matches!(machine.step(), blaze_sh::Step::Need(blaze_sh::Request::Sleep {
+            duration: Nanos(1_000_000_000),
+        })));
+        let watch = RunWatch::new(Instant::now());
+        watch.cancel();
+        let run = run_command_line(line, worker, RunOpts {
+            allow_interactive_pty: true,
+            watch: Some(&watch),
+            capture_deadline: core::time::Duration::from_secs(2),
+        });
+        assert_eq!(run.outcome.exit_code, 130);
+    }
+
+    fn enter_command(editor: &mut Editor, popup_engaged: bool) -> Option<String> {
+        if popup_engaged {
+            if !editor.apply_selected_completion() {
+                editor.dismiss_completions();
+                return None;
+            }
+        } else {
+            editor.try_expand_abbreviation();
+        }
+        Some(editor.take_submitted())
+    }
+
+    #[test]
+    fn enter_with_an_expired_selection_keeps_the_command() {
+        let mut editor = Editor::new();
+        editor.set_text("git st".to_owned());
+        assert_eq!(enter_command(&mut editor, true), None);
+        assert_eq!(editor.text, "git st");
+    }
+
+    fn record_native(
+        store: &mut BlockStore, command: &str, prompt: PromptInfo, started_ms: u64,
+        duration_ns: u64, code: i32, body: BlockBody,
+    ) -> BlockId {
+        let state = store.active_state().fork();
+        let id = store.record_block(
+            command.to_owned(), prompt, state.fork(), state, started_ms,
+            duration_ns / 1_000_000, code, body,
+        );
+        store.finish_run(id, code, duration_ns, |_| {});
+        id
+    }
+
+    #[test]
+    fn native_commands_refresh_historical_and_live_exit_status() {
+        let mut state = EngineState::new("/", &[], Alloc::global());
+        state.last_exit = 12;
+        let mut store = BlockStore::new(state);
+        for (name, code) in [("term", 1), ("sysmon", 0)] {
+            let before = store.active_state().last_exit;
+            let id = record_native(
+                &mut store, name, PromptInfo::from_cwd("/", "/", before, 0),
+                0, 0, code, BlockBody::Value(Value::Nothing),
+            );
+            let block = store.block(id).unwrap();
+            assert_eq!(block.state_before.last_exit, before);
+            assert_eq!(block.state_after.last_exit, code);
+            assert_eq!(store.active_state().last_exit, code);
+        }
+    }
+
+    fn wheel_terminal(store: &BlockStore, id: BlockId) -> Option<&Terminal<'static>> {
+        let BlockBody::Terminal { term, running: true, .. } = &store.block(id)?.body else {
+            return None;
+        };
+        if term.flags().mouse_event != blaze_vt::terminal::MouseEvents::None
+            || store.is_terminal_on_alternate_screen(id)
         {
-            return true;
+            return Some(term);
         }
-        // Fast state-mutating or instant in-process builtins stay synchronous (<1ms) so
-        // `cd`, `let`, `def`, `alias`, `ls`, `pwd`, `sys`, `$_` pipelines update immediately.
-        let instant_or_stateful = matches!(
-            first,
-            "let" | "mut" | "def" | "alias" | "cd" | "pwd" | "ls" | "sys" | "env" | "echo"
-                | "print" | "clear" | "help" | "fork" | "open" | "which" | "if" | "for"
-                | "while" | "match" | "try" | "ps"
-        ) || first.starts_with('$')
-            || first.starts_with('[')
-            || first.starts_with('{')
-            || first.starts_with('(')
-            || first.starts_with('"')
-            || first.starts_with('\'')
-            || first.chars().next().is_some_and(|c| c.is_ascii_digit());
-        !instant_or_stateful && !blaze_sh::is_builtin(first)
+        None
+    }
+
+    #[test]
+    fn wheel_targets_only_a_terminal_requesting_mouse_or_alternate_scroll() {
+        let alloc = Alloc::global();
+        let state = EngineState::new("/", &[], alloc);
+        let mut store = BlockStore::new(state.fork());
+        let id = store.record_block(
+            "app".to_owned(), PromptInfo::from_cwd("/", "/", 0, 0), state.fork(), state,
+            0, 0, 0, BlockBody::Terminal {
+                term: Terminal::new_in(VtOpts::new(80, 24, 1 << 16), alloc).unwrap(),
+                running: true, exit_code: None, pid: None,
+            },
+        );
+        assert!(wheel_terminal(&store, id).is_none());
+        let BlockBody::Terminal { term, .. } = &mut store.block_mut(id).unwrap().body else {
+            panic!("expected terminal");
+        };
+        term.feed(b"\x1b[?1000h");
+        assert!(wheel_terminal(&store, id).is_some());
     }
 
     fn copy_to_pasteboard(text: &str) {
@@ -771,9 +1106,8 @@ mod macos_app {
                     });
                 }
                 for blk in pane.store.active_blocks() {
-                    if let BlockBody::Running { run, .. } = &blk.body
-                        && let Some(p) = run.pid()
-                    {
+                    if let BlockBody::Running { run, .. } = &blk.body {
+                        let Some(p) = run.pid() else { continue };
                         out.push(blaze_sysmon::ShellPanePid {
                             pid: p,
                             pane_id: u64::from(pid.0),
@@ -955,7 +1289,7 @@ mod macos_app {
                 });
             let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_owned());
             let _ = blaze_shell::config::ensure_default_config(&home);
-            let env_owned: Vec<(String, String)> = std::env::vars().collect();
+            let env_owned = super::text_environment(std::env::vars_os());
             let env_refs: Vec<(&str, &str)> = env_owned
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -1006,13 +1340,16 @@ mod macos_app {
         }
 
         fn pty_accepts_input(&self) -> bool {
-            self.active_pty.is_some() && (self.pty_fullscreen || self.pty_focused)
+            (self.pty_fullscreen || self.pty_focused)
+                && self.active_pty.as_ref().is_some_and(|ap| {
+                    self.store.active_branch().blocks.binary_search(&ap.block_id).is_ok()
+                })
         }
 
         fn send_pty_focus_event(&mut self, focused: bool) {
-            if let Some(ap) = &self.active_pty
-                && let Some(blk) = self.store.block_mut(ap.block_id)
-                && let BlockBody::Terminal { term, running: true, .. } = &mut blk.body
+            let Some(ap) = &self.active_pty else { return };
+            if let Some(BlockBody::Terminal { term, running: true, .. }) =
+                self.store.block_mut(ap.block_id).map(|blk| &mut blk.body)
             {
                 term.set_focused(focused);
                 let seq = blaze_vt::input::focus::encode(
@@ -1057,11 +1394,11 @@ mod macos_app {
         /// For `__blaze_schema` meta-cards (e.g. `open Cargo.lock | schema` or `schema $lock`),
         /// binds `$_` and `$last` to the inspected subject value (`__blaze_schema_subject`) so
         /// immediately clicking or typing `.package.source` queries the inspected data!
-        fn bind_output_refs(&mut self, state: &mut EngineState<'static>, val: &Value<'static>) {
+        fn bind_output_refs(seq: &mut u64, state: &mut EngineState<'static>, val: &Value<'static>) {
             if matches!(val, Value::Nothing | Value::Error(_)) {
                 return;
             }
-            self.output_seq += 1;
+            *seq += 1;
             let effective_subject = match val {
                 Value::Record(r) if blaze_shell::schema_view::is_schema_record(r) => {
                     r.get(blaze_sh::schema::SCHEMA_SUBJECT_KEY).cloned()
@@ -1072,7 +1409,7 @@ mod macos_app {
                 state.set_var("_", subj.clone(), false);
                 state.set_var("last", subj, false);
             }
-            let numbered = format!("_{}", self.output_seq);
+            let numbered = format!("_{}", *seq);
             state.set_var(&numbered, val.clone(), false);
         }
 
@@ -1194,9 +1531,7 @@ mod macos_app {
                 && !trimmed.contains("&&")
             {
                 let t0 = Instant::now();
-                let state_before = self.store.active_state().fork();
-                let state_after = state_before.fork();
-                let prompt_snap = self.prompt.clone();
+                let started_ms = now_ms();
                 let tokens = blaze_shell::term_server::split_shell_tokens(trimmed);
                 let srv = blaze_shell::term_server::start_global(&self.home);
                 let res = blaze_shell::term_server::exec_term_command(
@@ -1204,7 +1539,6 @@ mod macos_app {
                     &self.prompt.cwd,
                     tokens.get(1..).unwrap_or(&[]),
                 );
-                let dur_ms = t0.elapsed().as_millis() as u64;
                 let dur_ns = t0.elapsed().as_nanos() as u64;
                 let (exit_code, body) = match res {
                     Ok(val) => (0, BlockBody::Value(val)),
@@ -1220,20 +1554,10 @@ mod macos_app {
                         },
                     ),
                 };
-                let id = self.store.record_block(
-                    trimmed.to_owned(),
-                    prompt_snap,
-                    state_before,
-                    state_after,
-                    0,
-                    dur_ms,
-                    exit_code,
-                    body,
+                record_native(
+                    &mut self.store, trimmed, self.prompt.clone(), started_ms, dur_ns, exit_code, body,
                 );
-                if let Some(blk) = self.store.block_mut(id) {
-                    blk.duration_ns = dur_ns;
-                }
-                self.refresh_prompt(exit_code, dur_ms);
+                self.refresh_prompt(exit_code, dur_ns / 1_000_000);
                 self.auto_scroll_bottom = true;
                 self.scroll_to_block = None;
                 return;
@@ -1262,24 +1586,17 @@ mod macos_app {
                 sm.engine.ingest(snap);
                 sm.refresh_selected_cmdline();
                 // If an earlier sysmon block was still live in this pane, freeze it cleanly.
-                if let Some(prev_id) = self.active_sysmon.take()
-                    && let Some(prev_blk) = self.store.block_mut(prev_id)
-                    && let BlockBody::SysMon(prev_sm) = &mut prev_blk.body
+                if let Some(BlockBody::SysMon(prev_sm)) = self.active_sysmon.take()
+                    .and_then(|id| self.store.block_mut(id)).map(|blk| &mut blk.body)
                 {
                     prev_sm.running = false;
                 }
-                let state_before = self.store.active_state().fork();
                 let prompt_snap = self.prompt.clone();
-                let bid = self.store.record_block(
-                    trimmed.to_owned(),
-                    prompt_snap.clone(),
-                    state_before.fork(),
-                    state_before,
-                    now_ms(),
-                    0,
-                    0,
+                let bid = record_native(
+                    &mut self.store, trimmed, prompt_snap.clone(), now_ms(), 0, 0,
                     BlockBody::SysMon(Box::new(sm)),
                 );
+                self.refresh_prompt(0, 0);
                 self.active_sysmon = Some(bid);
                 self.sysmon_fullscreen = false;
                 // Schedule first delta tick quickly (~220ms) so live CPU % & GPU % appear right away!
@@ -1304,10 +1621,9 @@ mod macos_app {
                 let arg = raw_arg.trim().trim_matches(|c| c == '"' || c == '\'');
                 if !arg.is_empty() && arg != "-" && arg != "~" && !arg.starts_with("~/") {
                     // Explicit cross-host jump `host:/path` -> open interactive SSH right into that dir!
-                    if let Some((host, rpath)) = arg.split_once(':')
-                        && !host.is_empty()
-                        && !host.contains('/')
-                        && !rpath.is_empty()
+                    if let Some((host, rpath)) = arg.split_once(':').filter(|(host, path)| {
+                        !host.is_empty() && !host.contains('/') && !path.is_empty()
+                    })
                     {
                         let state_before = self.store.active_state().fork();
                         let prompt_snap = self.prompt.clone();
@@ -1316,7 +1632,7 @@ mod macos_app {
                             program: "ssh".to_owned(),
                             args: vec!["-t".to_owned(), host.to_owned(), remote_cmd],
                             cwd: self.prompt.cwd.clone(),
-                            env: Vec::new(),
+                            env: session_env(&state_before),
                         };
                         self.spawn_pty_block(
                             None,
@@ -1361,7 +1677,7 @@ mod macos_app {
                                     program: "ssh".to_owned(),
                                     args: vec!["-t".to_owned(), best.host.clone(), remote_cmd],
                                     cwd: self.prompt.cwd.clone(),
-                                    env: Vec::new(),
+                                    env: session_env(&state_before),
                                 };
                                 self.spawn_pty_block(
                                     None,
@@ -1424,7 +1740,8 @@ mod macos_app {
                 let duration_ms = elapsed.as_millis() as u64;
                 let duration_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
                 let mut state_after = state_before.fork();
-                self.bind_output_refs(&mut state_after, &git_val);
+                state_after.last_exit = 0;
+                Self::bind_output_refs(&mut self.output_seq, &mut state_after, &git_val);
                 let body = BlockBody::Value(git_val);
                 let bid = self.store.record_block(
                     trimmed.to_owned(),
@@ -1457,7 +1774,7 @@ mod macos_app {
 
             // Non-blocking background execution for `rust { ... }` cells and external commands:
             // immediately record a live `Running` block and return control to the next prompt line!
-            if allow_async && should_run_async(trimmed) {
+            if let Some(bindings) = allow_async.then(|| async_bindings(trimmed, &state_before)).flatten() {
                 let label = if trimmed.starts_with("rust") || trimmed.starts_with(":rs") {
                     "blaze run…".to_owned()
                 } else {
@@ -1480,22 +1797,16 @@ mod macos_app {
                 let tx = self.job_tx.clone();
                 let src_owned = trimmed.to_owned();
                 let host = prompt_snap.host.clone();
-                let cwd = prompt_snap.cwd.clone();
+                let cwd = state_before.cwd.as_ref().to_owned();
                 let branch = prompt_snap.git_branch.clone();
-                // Snapshot lightweight cwd/env/vars/rust_cells to run on worker thread.
-                let env_owned: Vec<(String, String)> = {
-                    let mut out = Vec::new();
-                    state_before.env.for_each(&mut |k, v| {
-                        out.push((k.as_ref().to_owned(), v.as_ref().to_owned()));
-                    });
-                    out
-                };
+                let env_owned = session_env(&state_before);
+                let last_exit = state_before.last_exit;
                 let prior_rust_cells: Vec<String> = state_before
                     .rust_cells
                     .iter()
                     .map(|c| c.code.as_ref().to_owned())
                     .collect();
-                let _ = std::thread::Builder::new()
+                let worker = std::thread::Builder::new()
                     .name("blaze-shell-job".to_owned())
                     .spawn(move || {
                         let t0 = Instant::now();
@@ -1505,6 +1816,8 @@ mod macos_app {
                             .map(|(k, v)| (k.as_str(), v.as_str()))
                             .collect();
                         let mut st = EngineState::new(&cwd, &env_refs, alloc);
+                        bindings.restore(&mut st);
+                        st.last_exit = last_exit;
                         for cell_src in prior_rust_cells {
                             st.push_rust_cell(&cell_src);
                         }
@@ -1525,11 +1838,10 @@ mod macos_app {
                         let elapsed = t0.elapsed();
                         let duration_ms = elapsed.as_millis() as u64;
                         let duration_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
-                        let new_rust_cell = if res.outcome.state.rust_cells.len() > prior_count {
-                            res.outcome.state.rust_cells.last().map(|c| c.code.as_ref().to_owned())
-                        } else {
-                            None
-                        };
+                        let new_rust_cells = res.outcome.state.rust_cells.iter()
+                            .skip(prior_count)
+                            .map(|cell| cell.code.as_ref().to_owned())
+                            .collect();
                         let value = SendValue::from_value(&res.outcome.value);
                         let _ = tx.send(AsyncJobDone {
                             block_id,
@@ -1545,9 +1857,13 @@ mod macos_app {
                             interactive_spawn: res.interactive_spawn,
                             external_ends: res.external_ends,
                             value,
-                            new_rust_cell,
+                            new_rust_cells,
                         });
                     });
+                if let Err(error) = worker {
+                    self.running_jobs -= 1;
+                    self.fail_job(block_id, 1, &format!("failed to start shell worker: {error}"));
+                }
                 return;
             }
 
@@ -1604,7 +1920,7 @@ mod macos_app {
             } else {
                 res.outcome.value
             };
-            self.bind_output_refs(&mut state_after, &final_val);
+            Self::bind_output_refs(&mut self.output_seq, &mut state_after, &final_val);
             let body = body_from_result(res.rust_meta, res.streamed_lines, final_val);
 
             let block_id = self.store.record_block(
@@ -1663,20 +1979,36 @@ mod macos_app {
             true
         }
 
+        fn fail_job(&mut self, id: BlockId, code: i32, message: &str) {
+            let visible = self.store.finish_run(id, code, 0, |_| {});
+            let err = blaze_sh::ShellError::new(ErrorKind::External, Span::ZERO, message, Alloc::global());
+            self.store.block_mut(id).expect("pinned job").body = BlockBody::Error { err };
+            if visible {
+                self.refresh_prompt(code, 0);
+            }
+        }
+
         fn poll_async_jobs(&mut self, cols: u16, rows: u16, cell_px: (u32, u32)) -> bool {
             let mut updated = false;
             while let Ok(done) = self.job_rx.try_recv() {
                 self.running_jobs = self.running_jobs.saturating_sub(1);
                 updated = true;
 
+                let new_rust_cells = done.new_rust_cells;
+                let append_cells = |state: &mut EngineState<'static>| {
+                    for cell_code in &new_rust_cells {
+                        state.push_rust_cell(cell_code);
+                    }
+                };
                 if let Some(spawn) = done.interactive_spawn {
                     // Upgrade the existing `Running` block in-place to a live PTY (never duplicate!).
-                    let state_before = self
-                        .store
-                        .block(done.block_id)
-                        .map(|b| b.state_before.fork())
-                        .unwrap_or_else(|| self.store.active_state().fork());
-                    let prompt_snap = self.prompt.clone();
+                    let block = self.store.block(done.block_id).expect("pinned job");
+                    if matches!(&block.body, BlockBody::Running { run, .. } if run.view(Instant::now()).cancelling) {
+                        self.fail_job(done.block_id, 130, "cancelled before terminal launch");
+                        continue;
+                    }
+                    let state_before = block.state_before.fork();
+                    let prompt_snap = block.prompt_snapshot.clone();
                     self.spawn_pty_block(
                         None,
                         Some(done.block_id),
@@ -1690,6 +2022,12 @@ mod macos_app {
                         rows,
                         cell_px,
                     );
+                    // Commit preceding cells to both snapshots only after a successful handoff.
+                    if !new_rust_cells.is_empty()
+                        && self.active_pty.as_ref().is_some_and(|pty| pty.block_id == done.block_id)
+                    {
+                        self.store.finish_run(done.block_id, done.exit_code, done.duration_ns, append_cells);
+                    }
                     continue;
                 }
 
@@ -1698,17 +2036,17 @@ mod macos_app {
                 let val = done.value.into_value(alloc);
                 let val_for_ref = val.clone();
                 let body = body_from_result(done.rust_meta, done.streamed_lines, val);
-                let mut active = self.store.active_state().fork();
-                self.bind_output_refs(&mut active, &val_for_ref);
-                if let Some(cell_code) = done.new_rust_cell {
-                    active.push_rust_cell(&cell_code);
+                // Allocate the same numbered reference in both snapshots.
+                let seq = self.output_seq;
+                let visible = self.store.finish_run(done.block_id, exit_code, done.duration_ns, |state| {
+                    let mut next = seq;
+                    Self::bind_output_refs(&mut next, state, &val_for_ref);
+                    append_cells(state);
+                });
+                if !matches!(val_for_ref, Value::Nothing | Value::Error(_)) {
+                    self.output_seq += 1;
                 }
-                self.store.set_active_state(active.fork());
                 if let Some(blk) = self.store.block_mut(done.block_id) {
-                    blk.duration_ms = done.duration_ms;
-                    blk.duration_ns = done.duration_ns;
-                    blk.exit_code = exit_code;
-                    blk.state_after = active;
                     blk.body = body;
                     blk.external_end =
                         done.external_ends.into_iter().rev().find(ExternalEnd::needs_statement);
@@ -1723,7 +2061,9 @@ mod macos_app {
                     timestamp_ns: now_ns(),
                     in_session: true,
                 });
-                self.refresh_prompt(exit_code, done.duration_ms);
+                if visible {
+                    self.refresh_prompt(exit_code, done.duration_ms);
+                }
             }
             updated
         }
@@ -1771,8 +2111,7 @@ mod macos_app {
                 });
                 let term = Terminal::new_in(opts, alloc)
                     .map_err(|e| format!("terminal allocation failed: {e}"))?;
-                let pty = Pty::spawn(&argv_refs, &spawn.cwd, cols, rows, px)
-                    .map_err(|e| e.to_string())?;
+                let pty = Pty::spawn_with_env(&argv_refs, &spawn.cwd, &spawn.env, cols, rows, px)?;
                 Ok((pty, term))
             });
             match prepared {
@@ -1815,7 +2154,9 @@ mod macos_app {
                             body,
                         )
                     };
-                    self.store.set_active_state(state_after);
+                    if existing_block.is_none() {
+                        self.store.set_active_state(state_after);
+                    }
                     self.active_pty = Some(ActivePty {
                         block_id,
                         pty,
@@ -1827,15 +2168,16 @@ mod macos_app {
                     self.auto_scroll_bottom = true;
                 }
                 Err(msg) => {
+                    let code = blaze_sh::ExternalOutcome::SpawnFailed { errno: 0 }.exit_code();
                     let err = blaze_sh::ShellError::new(
                         blaze_sh::ErrorKind::External,
                         blaze_sh::Span::ZERO,
                         &format!("failed to spawn `{}` on PTY: {msg}", spawn.program),
                         alloc,
                     );
-                    if let Some(blk) = existing_block.and_then(|id| self.store.block_mut(id)) {
-                        blk.exit_code = 1;
-                        blk.body = BlockBody::Error { err };
+                    let id = if let Some(id) = existing_block {
+                        self.store.block_mut(id).expect("pinned job").body = BlockBody::Error { err };
+                        id
                     } else {
                         self.store.record_block(
                             source,
@@ -1844,11 +2186,13 @@ mod macos_app {
                             state_after,
                             started_ms,
                             0,
-                            1,
+                            code,
                             BlockBody::Error { err },
-                        );
+                        )
+                    };
+                    if self.store.finish_run(id, code, 0, |_| {}) {
+                        self.refresh_prompt(code, 0);
                     }
-                    self.refresh_prompt(1, 0);
                     self.auto_scroll_bottom = true;
                 }
             }
@@ -1976,7 +2320,7 @@ mod macos_app {
                 program,
                 args,
                 cwd: spawn_cwd,
-                env: Vec::new(),
+                env: session_env(&state_before),
             };
             self.spawn_pty_block(
                 Some(agent),
@@ -2097,9 +2441,8 @@ mod macos_app {
     ) {
         for pl in &tile_layout.panes {
             let content_rect: HitRect = pl.rect.into();
-            if let Some(pane) = panes.get_mut(&pl.pane)
-                && let Some(ap) = &pane.active_pty
-            {
+            if let Some(pane) = panes.get_mut(&pl.pane) {
+                let Some(ap) = &pane.active_pty else { continue };
                 let m = fonts.metrics(pane.font_points);
                 let (raw_cols, raw_rows) = grid_for_rect(content_rect, m, scale);
                 let (cols, rows) = if pane.pty_fullscreen {
@@ -2117,8 +2460,8 @@ mod macos_app {
                     rows.saturating_mul(m.cell_h as u16),
                 );
                 ap.pty.resize(cols, rows, px);
-                if let Some(blk) = pane.store.block_mut(ap.block_id)
-                    && let BlockBody::Terminal { term, .. } = &mut blk.body
+                if let Some(BlockBody::Terminal { term, .. }) =
+                    pane.store.block_mut(ap.block_id).map(|blk| &mut blk.body)
                 {
                     term.resize(cols, rows);
                 }
@@ -2128,7 +2471,6 @@ mod macos_app {
 
     /// Draw the find bar and its match highlights over the focused pane, measured and set in that
     /// pane's text size (`font_points`) so highlights sit on the text they match.
-    #[allow(clippy::too_many_arguments)]
     fn apply_find_overlay_at(
         scene: &mut Scene,
         fb: &mut blaze_shell::find::FindBar,
@@ -2156,7 +2498,6 @@ mod macos_app {
         active_hit
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn build_window_scene(
         wm: &TileManager<'static>,
         panes: &mut std::collections::HashMap<PaneId, ShellApp>,
@@ -2257,10 +2598,9 @@ mod macos_app {
                 layout_yazi_pane(yazi, &pane.store, &pane.prompt, pw, sub_vh, metrics, zoom_pct)
             } else if let Some(hub) = &mut pane.agent_hub {
                 layout_agent_hub_pane(hub, &pane.store, &pane.prompt, pw, sub_vh, metrics, zoom_pct)
-            } else if pane.sysmon_fullscreen
-                && let Some(sid) = pane.active_sysmon
-                && let Some(blk) = pane.store.block(sid)
-                && let BlockBody::SysMon(state) = &blk.body
+            } else if let Some((sid, BlockBody::SysMon(state))) = pane.active_sysmon
+                .filter(|_| pane.sysmon_fullscreen)
+                .and_then(|sid| pane.store.block(sid).map(|blk| (sid, &blk.body)))
             {
                 let mut sc = Scene::new();
                 let avail_h = (sub_vh - TOP_BAR_H - 12.0).max(200.0);
@@ -2277,11 +2617,12 @@ mod macos_app {
                     true,
                 );
                 sc
-            } else if pane.pty_fullscreen
-                && pane.store.is_alternate_screen()
-                && let Some(tid) = pane.store.active_running_terminal()
-                && let Some(blk) = pane.store.block(tid)
-                && let BlockBody::Terminal { term, .. } = &blk.body
+            } else if let Some(BlockBody::Terminal { term, .. }) =
+                (pane.pty_fullscreen && pane.store.is_alternate_screen())
+                    .then(|| pane.store.active_running_terminal())
+                    .flatten()
+                    .and_then(|tid| pane.store.block(tid))
+                    .map(|blk| &blk.body)
             {
                 layout_fullscreen_terminal_pane(
                     term,
@@ -2431,9 +2772,9 @@ mod macos_app {
         }
 
         // 5. Safari/Chrome-style subtle bottom-left URL preview pill when hovering a clickable link.
-        if command_palette.is_none()
-            && let Some([mx, my]) = mouse_pos
-            && let Some(HitAction::OpenLink { href, .. }) = master.hit_test(mx, my)
+        if let Some(HitAction::OpenLink { href, .. }) = mouse_pos
+            .filter(|_| command_palette.is_none())
+            .and_then(|[mx, my]| master.hit_test(mx, my))
         {
             let max_chars = (((vw * 0.55) / metrics.measure("n", TextFace::UiSmall).max(5.0))
                 .floor() as usize)
@@ -2605,10 +2946,10 @@ mod macos_app {
         for (pid, origin) in finished {
             match wm.close_pane(pid) {
                 CloseOutcome::PaneClosed { closed, .. } => {
-                    if let Some(mut p) = panes.remove(&closed)
-                        && let Some(ap) = p.active_pty.take()
-                    {
-                        ap.pty.hangup();
+                    if let Some(mut p) = panes.remove(&closed) {
+                        if let Some(ap) = p.active_pty.take() {
+                            ap.pty.hangup();
+                        }
                     }
                     if panes.contains_key(&origin) {
                         wm.focus_pane(origin);
@@ -2617,10 +2958,10 @@ mod macos_app {
                 }
                 CloseOutcome::TabClosed { closed_panes, .. } => {
                     for cp in closed_panes {
-                        if let Some(mut p) = panes.remove(&cp)
-                            && let Some(ap) = p.active_pty.take()
-                        {
-                            ap.pty.hangup();
+                        if let Some(mut p) = panes.remove(&cp) {
+                            if let Some(ap) = p.active_pty.take() {
+                                ap.pty.hangup();
+                            }
                         }
                     }
                     if panes.contains_key(&origin) {
@@ -2648,7 +2989,6 @@ mod macos_app {
         changed
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_palette_action(
         action: PaletteAction,
         wm: &mut TileManager<'static>,
@@ -2701,19 +3041,19 @@ mod macos_app {
             }
             PaletteAction::ClosePane => match wm.close_focused() {
                 CloseOutcome::PaneClosed { closed, .. } => {
-                    if let Some(mut p) = panes.remove(&closed)
-                        && let Some(ap) = p.active_pty.take()
-                    {
-                        ap.pty.hangup();
+                    if let Some(mut p) = panes.remove(&closed) {
+                        if let Some(ap) = p.active_pty.take() {
+                            ap.pty.hangup();
+                        }
                     }
                     *pty_sizes_dirty = true;
                 }
                 CloseOutcome::TabClosed { closed_panes, .. } => {
                     for pid in closed_panes {
-                        if let Some(mut p) = panes.remove(&pid)
-                            && let Some(ap) = p.active_pty.take()
-                        {
-                            ap.pty.hangup();
+                        if let Some(mut p) = panes.remove(&pid) {
+                            if let Some(ap) = p.active_pty.take() {
+                                ap.pty.hangup();
+                            }
                         }
                     }
                     *pty_sizes_dirty = true;
@@ -3011,12 +3351,24 @@ mod macos_app {
         scene.overlay_text.clear();
     }
 
-    /// Synchronized Metal live-resize & external-resize handler (exact `den-native` protocol):
-    /// updates `CAMetalLayer`'s drawable size with implicit animations disabled, reflows the full
-    /// scene in place using pre-shaped text runs and path-keyed GPU images, and presents inside
-    /// the active CoreAnimation transaction (`presentsWithTransaction`) so window borders and text
-    /// move atomically with zero stretching, black gaps, or lag.
-    #[allow(clippy::too_many_arguments)]
+    fn remember_sidebar_owners(owners: &mut Vec<(TabId, PaneId)>, wm: &TileManager<'_>) {
+        owners.clear();
+        owners.extend(wm.tabs().iter().map(|tab| (tab.id, tab.focused)));
+    }
+
+    #[test]
+    fn sidebar_branch_hit_stays_with_its_rendered_pane() {
+        let (mut wm, tab, first) = TileManager::new(Alloc::global());
+        let mut owners = Vec::new();
+        remember_sidebar_owners(&mut owners, &wm);
+        let second = wm.split_focused(SplitAxis::Horizontal);
+        assert!(!owners.contains(&(tab, second)));
+        assert!(owners.contains(&(tab, first)));
+        remember_sidebar_owners(&mut owners, &wm);
+        assert_eq!(owners, vec![(tab, second)]);
+    }
+
+    /// Reflow and present the resized scene inside the active CoreAnimation transaction.
     fn handle_resize_event(
         ev: ResizeEvent,
         window: &NSWindow,
@@ -3033,6 +3385,7 @@ mod macos_app {
         has_animated_images: &mut bool,
         tile_layout: &mut TileLayout<'static>,
         composite_scene: &mut Scene,
+        sidebar_owners: &mut Vec<(TabId, PaneId)>,
         pty_sizes_dirty: &mut bool,
         dirty: &mut bool,
         last_pty_sync: &mut Instant,
@@ -3110,6 +3463,7 @@ mod macos_app {
                 }
                 clear_draw_data(&mut scene);
                 *composite_scene = scene;
+                remember_sidebar_owners(sidebar_owners, wm);
                 *dirty = false;
             }
         }
@@ -3255,7 +3609,6 @@ mod macos_app {
         if cli.screenshot.is_none() {
             window.center();
             window.makeKeyAndOrderFront(None);
-            #[allow(deprecated)]
             app.activateIgnoringOtherApps(true);
         }
 
@@ -3385,6 +3738,7 @@ mod macos_app {
         let mut was_key_window = window.isKeyWindow();
         let mut pty_sizes_dirty = false;
         let mut composite_scene = Scene::new();
+        let mut sidebar_owners = Vec::new();
         let mut tile_layout = TileLayout::empty(heap.alloc());
         let mut dragging_split: Option<SplitHandle> = None;
         let mut dragging_agent_sidebar = false;
@@ -3472,6 +3826,7 @@ mod macos_app {
                             rev, &window, &layer, &renderer, &wm, &mut panes, &mut fonts,
                             &mut icon_atlas, &mut image_atlas, &mut size, &mut scale, anim_epoch,
                             &mut has_animated_images, &mut tile_layout, &mut composite_scene,
+                            &mut sidebar_owners,
                             &mut pty_sizes_dirty, &mut dirty, &mut last_pty_sync, chrome,
                         )
                     };
@@ -3817,7 +4172,8 @@ mod macos_app {
                                     Key::Digit9 => Some(9),
                                     _ => None,
                                 };
-                                if let Some(slot) = tab_slot && !ctrl && !alt && !shift {
+                                let unmodified_slot = tab_slot.filter(|_| !ctrl && !alt && !shift);
+                                if let Some(slot) = unmodified_slot {
                                     if wm.select_tab_slot(slot).is_some() {
                                         workspace_changed!();
                                     }
@@ -3843,19 +4199,19 @@ mod macos_app {
                                 if key == Key::KeyW && !ctrl && !alt {
                                     match wm.close_focused() {
                                         CloseOutcome::PaneClosed { closed, .. } => {
-                                            if let Some(mut p) = panes.remove(&closed)
-                                                && let Some(ap) = p.active_pty.take()
-                                            {
-                                                ap.pty.hangup();
+                                            if let Some(mut p) = panes.remove(&closed) {
+                                                if let Some(ap) = p.active_pty.take() {
+                                                    ap.pty.hangup();
+                                                }
                                             }
                                             workspace_changed!();
                                         }
                                         CloseOutcome::TabClosed { closed_panes, .. } => {
                                             for pid in closed_panes {
-                                                if let Some(mut p) = panes.remove(&pid)
-                                                    && let Some(ap) = p.active_pty.take()
-                                                {
-                                                    ap.pty.hangup();
+                                                if let Some(mut p) = panes.remove(&pid) {
+                                                    if let Some(ap) = p.active_pty.take() {
+                                                        ap.pty.hangup();
+                                                    }
                                                 }
                                             }
                                             workspace_changed!();
@@ -3891,17 +4247,9 @@ mod macos_app {
                                         _ => None,
                                     };
                                     if let Some(d) = dir {
-                                        let area = HitRect::new(
-                                            0.0,
-                                            TOP_BAR_H,
-                                            size.width as f32,
-                                            size.height as f32,
-                                        );
+                                        let area = chrome.content(size.width as f32, size.height as f32);
                                         if wm.focus_direction(d, area.into(), TILE_GAP).is_some() {
-                                            active_popover = None;
-                                            output_selection = None;
-                                            output_nav = None;
-                                            dirty = true;
+                                            workspace_changed!();
                                         }
                                         continue;
                                     }
@@ -4172,11 +4520,9 @@ mod macos_app {
                                         let t = unsafe { NSPasteboardTypeString };
                                         if let Some(s) = pb.stringForType(t) {
                                             let pasted = s.to_string();
-                                            if shell.pty_accepts_input()
-                                                && let Some(ap) = &shell.active_pty
-                                            {
-                                                if let Some(blk) = shell.store.block(ap.block_id)
-                                                    && let BlockBody::Terminal { term, .. } = &blk.body
+                                            if let Some(ap) = shell.active_pty.as_ref().filter(|_| shell.pty_accepts_input()) {
+                                                if let Some(BlockBody::Terminal { term, .. }) =
+                                                    shell.store.block(ap.block_id).map(|blk| &blk.body)
                                                 {
                                                     let mut data = pasted.into_bytes();
                                                     let p = blaze_vt::input::paste::encode(
@@ -4221,9 +4567,9 @@ mod macos_app {
                                     blaze_shell::sysmon_view::INLINE_VISIBLE_ROWS
                                 };
                                 let mut close_sysmon = false;
-                                if let Some(blk) = shell.store.block_mut(sid)
-                                    && let BlockBody::SysMon(sm) = &mut blk.body
-                                    && sm.running
+                                if let Some(BlockBody::SysMon(sm)) = shell.store.block_mut(sid)
+                                    .filter(|blk| blk.is_pinned_live())
+                                    .map(|blk| &mut blk.body)
                                 {
                                     let handled = if sm.confirm_kill.is_some() {
                                         match key {
@@ -4632,11 +4978,9 @@ mod macos_app {
                             }
 
                             // Forward directly to live PTY when an interactive external command is focused.
-                            if shell.pty_accepts_input()
-                                && let Some(ap) = &shell.active_pty
-                            {
-                                if let Some(blk) = shell.store.block(ap.block_id)
-                                    && let BlockBody::Terminal { term, .. } = &blk.body
+                            if let Some(ap) = shell.active_pty.as_ref().filter(|_| shell.pty_accepts_input()) {
+                                if let Some(BlockBody::Terminal { term, .. }) =
+                                    shell.store.block(ap.block_id).map(|blk| &blk.body)
                                 {
                                     let text = keys::text_of(&ev);
                                     let kev = keys::event(&ev, &text);
@@ -4721,9 +5065,7 @@ mod macos_app {
                                         .reverse_search
                                         .as_ref()
                                         .map(|rs| rs.selected + offset);
-                                    if let Some(idx) = target
-                                        && let Some(cmd) = shell.editor.take_reverse_search_index(idx)
-                                    {
+                                    if let Some(cmd) = target.and_then(|idx| shell.editor.take_reverse_search_index(idx)) {
                                         shell.editor.set_text(cmd);
                                         shell.editor.enter_vim_insert();
                                         popup_engaged = false;
@@ -4905,15 +5247,13 @@ mod macos_app {
                                         } else {
                                             // IntelliJ-style: when a completion item is highlighted in
                                             // the popup, Enter accepts it AND immediately executes!
-                                            if popup_engaged && !shell.editor.completions.is_empty() {
-                                                shell.editor.apply_selected_completion();
-                                            } else {
-                                                // Expand trailing command-position abbreviation (`l`, `gs`, `..`).
-                                                shell.editor.try_expand_abbreviation();
-                                            }
-                                            let cmd = shell.editor.take_submitted();
+                                            let cmd = enter_command(&mut shell.editor, popup_engaged);
                                             popup_engaged = false;
                                             active_popover = None;
+                                            let Some(cmd) = cmd else {
+                                                dirty = true;
+                                                continue;
+                                            };
                                             let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
                                             let cpx = (
                                                 fonts.metrics(shell.font_points).cell_w as u32,
@@ -5113,8 +5453,8 @@ mod macos_app {
                                 if yazi.scroll_at(mx - pane_x0, rows_delta) {
                                     dirty = true;
                                 }
-                            } else if let Some(sid) = shell.active_sysmon
-                                && (shell.sysmon_fullscreen
+                            } else if let Some(BlockBody::SysMon(sm)) = shell.active_sysmon.filter(|_| {
+                                shell.sysmon_fullscreen
                                     || matches!(
                                         composite_scene.hit_test(mx, my),
                                         Some(
@@ -5126,9 +5466,8 @@ mod macos_app {
                                                 | HitAction::SysMonRequestKill(_)
                                                 | HitAction::SysMonTogglePause(_)
                                         )
-                                    ))
-                                && let Some(blk) = shell.store.block_mut(sid)
-                                && let BlockBody::SysMon(sm) = &mut blk.body
+                                    )
+                            }).and_then(|sid| shell.store.block_mut(sid)).map(|blk| &mut blk.body)
                             {
                                 let vis_rows = if shell.sysmon_fullscreen {
                                     blaze_shell::sysmon_view::visible_rows_for_height(
@@ -5147,16 +5486,14 @@ mod macos_app {
                                 {
                                     dirty = true;
                                 }
-                            } else if let Some(ap) = &shell.active_pty
-                                && (shell.pty_fullscreen
-                                    || (shell.pty_focused
-                                        && composite_scene
-                                            .inline_pty_rect
-                                            .is_some_and(|r| r.contains(mx, my))))
-                                && let Some(blk) = shell.store.block(ap.block_id)
-                                && let BlockBody::Terminal { term, .. } = &blk.body
-                                && (term.flags().mouse_event != blaze_vt::terminal::MouseEvents::None
-                                    || shell.store.is_alternate_screen())
+                            } else if let Some((ap, term)) = shell.active_pty.as_ref()
+                                .filter(|_| {
+                                    shell.pty_accepts_input()
+                                        && (shell.pty_fullscreen
+                                            || (shell.pty_focused && composite_scene.inline_pty_rect
+                                                .is_some_and(|r| r.contains(mx, my))))
+                                })
+                                .and_then(|ap| wheel_terminal(&shell.store, ap.block_id).map(|term| (ap, term)))
                             {
                                 // One wheel step per text row of travel. A trackpad sends a few
                                 // pixels many times a second, so its travel is summed and the part
@@ -5233,13 +5570,14 @@ mod macos_app {
                                     let mut buf = [0u8; blaze_vt::input::mouse::MAX_LEN];
                                     if let Ok(encoded) =
                                         blaze_vt::input::mouse::encode(&mev, &mopts, None, &mut buf)
-                                        && !encoded.is_empty()
                                     {
-                                        for _ in 0..steps.unsigned_abs() {
-                                            ap.pty.write_all(encoded);
+                                        if !encoded.is_empty() {
+                                            for _ in 0..steps.unsigned_abs() {
+                                                ap.pty.write_all(encoded);
+                                            }
                                         }
                                     }
-                                } else if shell.store.is_alternate_screen()
+                                } else if shell.store.is_terminal_on_alternate_screen(ap.block_id)
                                     && term.mode(blaze_vt::terminal::Mode::MouseAlternateScroll)
                                 {
                                     let seq: &[u8] = if term.mode(blaze_vt::terminal::Mode::CursorKeys)
@@ -5265,15 +5603,15 @@ mod macos_app {
                                 } else {
                                     ev.scrollingDeltaX() as f32 * 24.0
                                 };
-                                if let Some(reg) = composite_scene.scroll_region_at(mx, my)
-                                    && shell.store.scroll_table(
+                                if composite_scene.scroll_region_at(mx, my).is_some_and(|reg| {
+                                    shell.store.scroll_table(
                                         reg.block,
                                         step_y,
                                         step_x,
                                         reg.max_scroll_y,
                                         reg.max_scroll_x,
                                     )
-                                {
+                                }) {
                                     active_popover = None;
                                     dirty = true;
                                 } else {
@@ -5312,30 +5650,29 @@ mod macos_app {
                             // clicked pane, tab, button, or text cursor in a single click (never
                             // requiring two clicks!).
                             if !yield_to_appkit && !window.isKeyWindow() {
-                                #[allow(deprecated)]
                                 app.activateIgnoringOtherApps(true);
                                 window.makeKeyAndOrderFront(None);
                                 dirty = true;
                             }
                             // 0. If the Command Palette is open, handle row clicks or backdrop dismiss!
-                            if !yield_to_appkit && let Some(pal) = &command_palette {
-                                if let Some(HitAction::SelectPalette(idx)) = composite_scene.hit_test(x, y)
-                                    && let Some(act) = pal.action_at(idx)
-                                {
-                                    command_palette = None;
-                                    run_palette_action(
-                                        act,
-                                        &mut wm,
-                                        &tile_layout,
-                                        &mut panes,
-                                        &mut zoom_changed,
-                                        &mut pty_sizes_dirty,
-                                        &mut sidebar,
-                                        now_s,
-                                        &mut quit,
-                                    );
-                                    dirty = true;
-                                    continue;
+                            if let Some(pal) = command_palette.as_ref().filter(|_| !yield_to_appkit) {
+                                if let Some(HitAction::SelectPalette(idx)) = composite_scene.hit_test(x, y) {
+                                    if let Some(act) = pal.action_at(idx) {
+                                        command_palette = None;
+                                        run_palette_action(
+                                            act,
+                                            &mut wm,
+                                            &tile_layout,
+                                            &mut panes,
+                                            &mut zoom_changed,
+                                            &mut pty_sizes_dirty,
+                                            &mut sidebar,
+                                            now_s,
+                                            &mut quit,
+                                        );
+                                        dirty = true;
+                                        continue;
+                                    }
                                 }
                                 command_palette = None;
                                 dirty = true;
@@ -5346,22 +5683,19 @@ mod macos_app {
                                 let in_sidebar = chrome.sidebar_contains(x, y, size.height as f32);
                                 let in_header = chrome.header_contains(x, y, size.height as f32);
                                 // 1. Grabbing a tiled split divider starts live drag resize!
-                                if !in_sidebar
-                                    && let Some(&sh) = tile_layout
-                                        .handles
-                                        .iter()
-                                        .find(|h| h.hit_rect.contains(x, y))
-                                {
-                                    dragging_split = Some(sh);
-                                    active_popover = None;
-                                    apply_cursor(
-                                        &mut cur_cursor,
-                                        match sh.axis {
-                                            SplitAxis::Vertical => CursorKind::ResizeEW,
-                                            SplitAxis::Horizontal => CursorKind::ResizeNS,
-                                        },
-                                    );
-                                    continue;
+                                if !in_sidebar {
+                                    if let Some(&sh) = tile_layout.handles.iter().find(|h| h.hit_rect.contains(x, y)) {
+                                        dragging_split = Some(sh);
+                                        active_popover = None;
+                                        apply_cursor(
+                                            &mut cur_cursor,
+                                            match sh.axis {
+                                                SplitAxis::Vertical => CursorKind::ResizeEW,
+                                                SplitAxis::Horizontal => CursorKind::ResizeNS,
+                                            },
+                                        );
+                                        continue;
+                                    }
                                 }
 
                                 // 2. Sidebar header clicks (toggle, `+`); its empty parts drag the
@@ -5398,10 +5732,10 @@ mod macos_app {
                                                     wm.close_tab(tid)
                                                 {
                                                     for pid in closed_panes {
-                                                        if let Some(mut p) = panes.remove(&pid)
-                                                            && let Some(ap) = p.active_pty.take()
-                                                        {
-                                                            ap.pty.hangup();
+                                                        if let Some(mut p) = panes.remove(&pid) {
+                                                            if let Some(ap) = p.active_pty.take() {
+                                                                ap.pty.hangup();
+                                                            }
                                                         }
                                                     }
                                                     pty_sizes_dirty = true;
@@ -5425,22 +5759,21 @@ mod macos_app {
                                                     .unwrap_or_else(|| "/".to_owned());
                                                 spawn_new_window(&cwd);
                                             }
-                                            HitAction::ToggleZoomPane(_) => {
-                                                if wm.toggle_zoom() {
-                                                    pty_sizes_dirty = true;
-                                                    dirty = true;
+                                            HitAction::ToggleZoomPane(pid) => {
+                                                if pid == wm.focused_pane() && wm.toggle_zoom() {
+                                                    workspace_changed!();
                                                 }
                                             }
                                             HitAction::SwitchBranch(bid) => {
-                                                if let Some(shell) = panes.get_mut(&wm.focused_pane())
-                                                    && shell.store.switch_branch(bid)
-                                                {
-                                                    shell.yazi = None;
-                                                    shell.agent_hub = None;
-                                                    shell.scroll_y = 0.0;
-                                                    shell.auto_scroll_bottom = true;
-                                                    shell.refresh_prompt(0, 0);
-                                                    dirty = true;
+                                                if let Some(shell) = panes.get_mut(&wm.focused_pane()) {
+                                                    if shell.store.switch_branch(bid) {
+                                                        shell.yazi = None;
+                                                        shell.agent_hub = None;
+                                                        shell.scroll_y = 0.0;
+                                                        shell.auto_scroll_bottom = true;
+                                                        shell.refresh_prompt(shell.store.active_state().last_exit, 0);
+                                                        dirty = true;
+                                                    }
                                                 }
                                             }
                                             HitAction::ForkActiveBranch => {
@@ -5490,15 +5823,23 @@ mod macos_app {
                                                 continue;
                                             }
                                             HitAction::SwitchTabBranch { tab, branch } => {
-                                                let _ = wm.select_tab_by_id(tab);
-                                                if let Some(shell) = panes.get_mut(&wm.focused_pane())
-                                                    && shell.store.switch_branch(branch)
-                                                {
-                                                    shell.yazi = None;
-                                                    shell.agent_hub = None;
-                                                    shell.scroll_y = 0.0;
-                                                    shell.auto_scroll_bottom = true;
-                                                    shell.refresh_prompt(0, 0);
+                                                // A hit can outlive its tab. Branch IDs are local to a pane.
+                                                if !wm.tabs().iter().any(|t| {
+                                                    t.id == tab && sidebar_owners.contains(&(tab, t.focused))
+                                                }) {
+                                                    continue;
+                                                }
+                                                let Some(pid) = wm.select_tab_by_id(tab) else {
+                                                    continue;
+                                                };
+                                                if let Some(shell) = panes.get_mut(&pid) {
+                                                    if shell.store.switch_branch(branch) {
+                                                        shell.yazi = None;
+                                                        shell.agent_hub = None;
+                                                        shell.scroll_y = 0.0;
+                                                        shell.auto_scroll_bottom = true;
+                                                        shell.refresh_prompt(shell.store.active_state().last_exit, 0);
+                                                    }
                                                 }
                                                 workspace_changed!();
                                                 continue;
@@ -5518,10 +5859,10 @@ mod macos_app {
                                                     wm.close_tab(tid)
                                                 {
                                                     for pid in closed_panes {
-                                                        if let Some(mut p) = panes.remove(&pid)
-                                                            && let Some(ap) = p.active_pty.take()
-                                                        {
-                                                            ap.pty.hangup();
+                                                        if let Some(mut p) = panes.remove(&pid) {
+                                                            if let Some(ap) = p.active_pty.take() {
+                                                                ap.pty.hangup();
+                                                            }
                                                         }
                                                     }
                                                     active_popover = None;
@@ -5545,10 +5886,10 @@ mod macos_app {
                                             HitAction::ClosePane(pid) => {
                                                 match wm.close_pane(pid) {
                                                     CloseOutcome::PaneClosed { closed, .. } => {
-                                                        if let Some(mut p) = panes.remove(&closed)
-                                                            && let Some(ap) = p.active_pty.take()
-                                                        {
-                                                            ap.pty.hangup();
+                                                        if let Some(mut p) = panes.remove(&closed) {
+                                                            if let Some(ap) = p.active_pty.take() {
+                                                                ap.pty.hangup();
+                                                            }
                                                         }
                                                         active_popover = None;
                                                         output_selection = None;
@@ -5557,10 +5898,10 @@ mod macos_app {
                                                     }
                                                     CloseOutcome::TabClosed { closed_panes, .. } => {
                                                         for cid in closed_panes {
-                                                            if let Some(mut p) = panes.remove(&cid)
-                                                                && let Some(ap) = p.active_pty.take()
-                                                            {
-                                                                ap.pty.hangup();
+                                                            if let Some(mut p) = panes.remove(&cid) {
+                                                                if let Some(ap) = p.active_pty.take() {
+                                                                    ap.pty.hangup();
+                                                                }
                                                             }
                                                         }
                                                         active_popover = None;
@@ -5573,32 +5914,18 @@ mod macos_app {
                                                 continue;
                                             }
                                             HitAction::ToggleZoomPane(pid) => {
-                                                let prev_pid = wm.focused_pane();
-                                                wm.focus_pane(pid);
-                                                if prev_pid != pid
-                                                    && let Some(prev) = panes.get_mut(&prev_pid)
-                                                {
-                                                    prev.set_pty_focus(false);
-                                                }
-                                                if wm.toggle_zoom() {
-                                                    active_popover = None;
-                                                    pty_sizes_dirty = true;
-                                                    dirty = true;
+                                                if pid == wm.focused_pane() && wm.toggle_zoom() {
+                                                    workspace_changed!();
                                                 }
                                                 continue;
                                             }
                                             HitAction::FocusPane(pid) => {
                                                 let prev_pid = wm.focused_pane();
                                                 if wm.focus_pane(pid) {
-                                                    if prev_pid != pid
-                                                        && let Some(prev) = panes.get_mut(&prev_pid)
-                                                    {
+                                                    if let Some(prev) = panes.get_mut(&prev_pid) {
                                                         prev.set_pty_focus(false);
                                                     }
-                                                    active_popover = None;
-                                                    output_selection = None;
-                                                    output_nav = None;
-                                                    dirty = true;
+                                                    workspace_changed!();
                                                 }
                                                 continue;
                                             }
@@ -5614,16 +5941,15 @@ mod macos_app {
                                         tile_layout.panes.iter().find(|p| p.rect.contains(x, y))
                                     {
                                         let prev_pid = wm.focused_pane();
-                                        if wm.focus_pane(pl.pane) {
-                                            if prev_pid != pl.pane
-                                                && let Some(prev) = panes.get_mut(&prev_pid)
-                                            {
+                                        if prev_pid != pl.pane {
+                                            // Never dispatch a stale pane's hit to the current shell.
+                                            if !wm.focus_pane(pl.pane) {
+                                                continue;
+                                            }
+                                            if let Some(prev) = panes.get_mut(&prev_pid) {
                                                 prev.set_pty_focus(false);
                                             }
-                                            active_popover = None;
-                                            output_selection = None;
-                                            output_nav = None;
-                                            dirty = true;
+                                            workspace_changed!();
                                         }
                                     }
                                 }
@@ -5641,10 +5967,10 @@ mod macos_app {
                                             apply_cursor(&mut cur_cursor, CursorKind::ResizeEW);
                                         }
                                         HitAction::SelectAgent(idx) => {
-                                            if let Some(hub) = &mut shell.agent_hub
-                                                && hub.select_index(idx)
-                                            {
-                                                dirty = true;
+                                            if let Some(hub) = &mut shell.agent_hub {
+                                                if hub.select_index(idx) {
+                                                    dirty = true;
+                                                }
                                             }
                                         }
                                         HitAction::AgentToggleOffline => {
@@ -5735,7 +6061,7 @@ mod macos_app {
                                             if shell.store.switch_branch(bid) {
                                                 shell.scroll_y = 0.0;
                                                 shell.auto_scroll_bottom = true;
-                                                shell.refresh_prompt(0, 0);
+                                                shell.refresh_prompt(shell.store.active_state().last_exit, 0);
                                                 dirty = true;
                                             }
                                         }
@@ -5750,7 +6076,7 @@ mod macos_app {
                                         HitAction::ForkBlock(block_id) => {
                                             if shell.store.fork_from_block(block_id, None).is_some() {
                                                 shell.auto_scroll_bottom = true;
-                                                shell.refresh_prompt(0, 0);
+                                                shell.refresh_prompt(shell.store.active_state().last_exit, 0);
                                                 dirty = true;
                                             }
                                         }
@@ -5788,8 +6114,8 @@ mod macos_app {
                                             dirty = true;
                                         }
                                         HitAction::SysMonToggleTree(bid) => {
-                                            if let Some(blk) = shell.store.block_mut(bid)
-                                                && let BlockBody::SysMon(sm) = &mut blk.body
+                                            if let Some(BlockBody::SysMon(sm)) =
+                                                shell.store.block_mut(bid).map(|blk| &mut blk.body)
                                             {
                                                 sm.engine.toggle_tree_mode();
                                                 sm.clamp_selection(blaze_shell::sysmon_view::INLINE_VISIBLE_ROWS);
@@ -5797,32 +6123,32 @@ mod macos_app {
                                             }
                                         }
                                         HitAction::SysMonToggleCumulative(bid) => {
-                                            if let Some(blk) = shell.store.block_mut(bid)
-                                                && let BlockBody::SysMon(sm) = &mut blk.body
+                                            if let Some(BlockBody::SysMon(sm)) =
+                                                shell.store.block_mut(bid).map(|blk| &mut blk.body)
                                             {
                                                 sm.cumulative = !sm.cumulative;
                                                 dirty = true;
                                             }
                                         }
                                         HitAction::SysMonRequestKill(bid) => {
-                                            if let Some(blk) = shell.store.block_mut(bid)
-                                                && let BlockBody::SysMon(sm) = &mut blk.body
+                                            if let Some(BlockBody::SysMon(sm)) =
+                                                shell.store.block_mut(bid).map(|blk| &mut blk.body)
                                             {
                                                 sm.begin_kill_selected();
                                                 dirty = true;
                                             }
                                         }
                                         HitAction::SysMonTogglePause(bid) => {
-                                            if let Some(blk) = shell.store.block_mut(bid)
-                                                && let BlockBody::SysMon(sm) = &mut blk.body
+                                            if let Some(BlockBody::SysMon(sm)) =
+                                                shell.store.block_mut(bid).map(|blk| &mut blk.body)
                                             {
                                                 sm.engine.toggle_pause();
                                                 dirty = true;
                                             }
                                         }
                                         HitAction::SysMonSort { block: bid, col } => {
-                                            if let Some(blk) = shell.store.block_mut(bid)
-                                                && let BlockBody::SysMon(sm) = &mut blk.body
+                                            if let Some(BlockBody::SysMon(sm)) =
+                                                shell.store.block_mut(bid).map(|blk| &mut blk.body)
                                             {
                                                 sm.engine.set_sort(blaze_sysmon::SortColumn::from_u8(col));
                                                 sm.clamp_selection(blaze_shell::sysmon_view::INLINE_VISIBLE_ROWS);
@@ -5830,8 +6156,8 @@ mod macos_app {
                                             }
                                         }
                                         HitAction::SysMonSelectRow { block: bid, row } => {
-                                            if let Some(blk) = shell.store.block_mut(bid)
-                                                && let BlockBody::SysMon(sm) = &mut blk.body
+                                            if let Some(BlockBody::SysMon(sm)) =
+                                                shell.store.block_mut(bid).map(|blk| &mut blk.body)
                                             {
                                                 let vis = if shell.sysmon_fullscreen {
                                                     blaze_shell::sysmon_view::visible_rows_for_height(
@@ -5847,8 +6173,8 @@ mod macos_app {
                                             }
                                         }
                                         HitAction::SysMonToggleCollapse { block: bid, pid } => {
-                                            if let Some(blk) = shell.store.block_mut(bid)
-                                                && let BlockBody::SysMon(sm) = &mut blk.body
+                                            if let Some(BlockBody::SysMon(sm)) =
+                                                shell.store.block_mut(bid).map(|blk| &mut blk.body)
                                             {
                                                 sm.engine.toggle_collapse(pid);
                                                 sm.clamp_selection(blaze_shell::sysmon_view::INLINE_VISIBLE_ROWS);
@@ -5856,8 +6182,8 @@ mod macos_app {
                                             }
                                         }
                                         HitAction::SysMonClose(bid) => {
-                                            if let Some(blk) = shell.store.block_mut(bid)
-                                                && let BlockBody::SysMon(sm) = &mut blk.body
+                                            if let Some(BlockBody::SysMon(sm)) =
+                                                shell.store.block_mut(bid).map(|blk| &mut blk.body)
                                             {
                                                 sm.running = false;
                                             }
@@ -5868,13 +6194,13 @@ mod macos_app {
                                             dirty = true;
                                         }
                                         HitAction::FocusPaneBlock { pane: target_pane, block: target_block } => {
-                                            active_popover = None;
-                                            wm.focus_pane_anywhere(target_pane);
-                                            if let Some(tp) = panes.get_mut(&target_pane) {
-                                                tp.scroll_to_block = Some(target_block);
-                                                tp.auto_scroll_bottom = false;
+                                            if wm.focus_pane_anywhere(target_pane) {
+                                                if let Some(tp) = panes.get_mut(&target_pane) {
+                                                    tp.scroll_to_block = Some(target_block);
+                                                    tp.auto_scroll_bottom = false;
+                                                }
+                                                workspace_changed!();
                                             }
-                                            dirty = true;
                                         }
                                         HitAction::InspectProcessPid(target_pid) => {
                                             active_popover = None;
@@ -5882,9 +6208,9 @@ mod macos_app {
                                             let snap = blaze_shell::sysmon_driver::sample_snapshot(heap.alloc());
                                             sm.engine.ingest(snap);
                                             sm.set_filter(target_pid.to_string());
-                                            if let Some(prev_id) = shell.active_sysmon.take()
-                                                && let Some(prev_blk) = shell.store.block_mut(prev_id)
-                                                && let BlockBody::SysMon(prev_sm) = &mut prev_blk.body
+                                            if let Some(BlockBody::SysMon(prev_sm)) = shell.active_sysmon.take()
+                                                .and_then(|id| shell.store.block_mut(id))
+                                                .map(|blk| &mut blk.body)
                                             {
                                                 prev_sm.running = false;
                                             }
@@ -5936,8 +6262,8 @@ mod macos_app {
                                                     .unwrap_or_default();
                                             };
                                             strip_pid(&mut shell.prompt.folder_procs);
-                                            if let Some(pop) = active_popover.as_mut()
-                                                && let HoverKind::FolderProcs { summary } = &mut pop.kind
+                                            if let Some(HoverKind::FolderProcs { summary }) =
+                                                active_popover.as_mut().map(|pop| &mut pop.kind)
                                             {
                                                 strip_pid(summary);
                                                 if summary.items.is_empty() {
@@ -6090,11 +6416,11 @@ mod macos_app {
                                             apply_cursor(&mut cur_cursor, CursorKind::ResizeEW);
                                         }
                                         HitAction::SelectAgent(idx) => {
-                                            if let Some(hub) = &mut shell.agent_hub
-                                                && idx < hub.agents.len()
-                                            {
-                                                hub.selected = idx;
-                                                dirty = true;
+                                            if let Some(hub) = &mut shell.agent_hub {
+                                                if idx < hub.agents.len() {
+                                                    hub.selected = idx;
+                                                    dirty = true;
+                                                }
                                             }
                                         }
                                         HitAction::OpenLink { href, base_dir } => {
@@ -6342,9 +6668,7 @@ mod macos_app {
                                     }
                                     false
                                 });
-                                if in_open_popover {
-                                    dirty = true;
-                                } else if !(shell.pty_fullscreen && shell.store.is_alternate_screen())
+                                let can_hover = !(shell.pty_fullscreen && shell.store.is_alternate_screen())
                                     && shell.yazi.is_none()
                                     && shell.agent_hub.is_none()
                                     && shell.editor.reverse_search.is_none()
@@ -6352,8 +6676,10 @@ mod macos_app {
                                     && !selecting_composer
                                     && !selecting_output
                                     && pending_drag.is_none()
-                                    && dragging_split.is_none()
-                                    && let Some(reg) = composite_scene.hover_at(x, y)
+                                    && dragging_split.is_none();
+                                if in_open_popover {
+                                    dirty = true;
+                                } else if let Some(reg) = can_hover.then(|| composite_scene.hover_at(x, y)).flatten()
                                 {
                                     if active_popover.as_ref().is_none_or(|cur| cur.anchor != reg.rect) {
                                         let hydrated_kind = match &reg.kind {
@@ -6482,8 +6808,8 @@ mod macos_app {
                             }
                             if let Some((block_id, col, col_x0)) = dragging_table_col {
                                 let new_w = x - col_x0 + 11.0;
-                                if let Some(shell) = panes.get_mut(&wm.focused_pane())
-                                    && shell.store.set_table_col_width(block_id, col, new_w)
+                                if panes.get_mut(&wm.focused_pane())
+                                    .is_some_and(|shell| shell.store.set_table_col_width(block_id, col, new_w))
                                 {
                                     dirty = true;
                                 }
@@ -6501,9 +6827,9 @@ mod macos_app {
                                     });
                                 let pw = (pane_rect.x1 - pane_rect.x0).max(240.0);
                                 let ratio = (x - pane_rect.x0) / pw;
-                                if let Some(shell) = panes.get_mut(&wm.focused_pane())
-                                    && let Some(hub) = &mut shell.agent_hub
-                                    && hub.set_sidebar_ratio(ratio)
+                                if panes.get_mut(&wm.focused_pane())
+                                    .and_then(|shell| shell.agent_hub.as_mut())
+                                    .is_some_and(|hub| hub.set_sidebar_ratio(ratio))
                                 {
                                     dirty = true;
                                 }
@@ -6664,9 +6990,9 @@ mod macos_app {
                             }
                             if selecting_output {
                                 selecting_output = false;
-                                if let Some(sel) = output_selection
-                                    && (sel.head[0] - sel.anchor[0]).hypot(sel.head[1] - sel.anchor[1]) < 3.0
-                                {
+                                if output_selection.as_ref().is_some_and(|sel| {
+                                    (sel.head[0] - sel.anchor[0]).hypot(sel.head[1] - sel.anchor[1]) < 3.0
+                                }) {
                                     output_selection = None;
                                     dirty = true;
                                 }
@@ -6737,19 +7063,20 @@ mod macos_app {
                     }
                     // If the user is currently hovering a command token whose `man` / `--help`
                     // probe just completed, re-hydrate the explanation card live!
-                    if let Some(pop) = &mut active_popover
-                        && let HoverKind::CommandExplain { source, token_start, token_end, .. } =
-                            &pop.kind
-                    {
-                        let path_env = shell.store.active_state().get_env("PATH").unwrap_or("");
-                        if let Some(updated) = hydrate_command_explain(
-                            source,
-                            *token_start,
-                            *token_end,
-                            path_env,
-                            Some(&shell.home),
-                        ) {
-                            pop.kind = updated;
+                    if let Some(pop) = &mut active_popover {
+                        if let HoverKind::CommandExplain { source, token_start, token_end, .. } =
+                                &pop.kind
+                        {
+                            let path_env = shell.store.active_state().get_env("PATH").unwrap_or("");
+                            if let Some(updated) = hydrate_command_explain(
+                                source,
+                                *token_start,
+                                *token_end,
+                                path_env,
+                                Some(&shell.home),
+                            ) {
+                                pop.kind = updated;
+                            }
                         }
                     }
                     dirty = true;
@@ -6768,12 +7095,12 @@ mod macos_app {
             let cur_remote_rev = blaze_shell::remote_driver::remote_complete_revision();
             if cur_remote_rev != last_remote_rev {
                 last_remote_rev = cur_remote_rev;
-                if let Some(shell) = panes.get_mut(&wm.focused_pane())
-                    && !shell.editor.text.is_empty()
-                {
-                    let was_open = !shell.editor.completions.is_empty() || popup_engaged;
-                    shell.refresh_editor_assist(was_open);
-                    dirty = true;
+                if let Some(shell) = panes.get_mut(&wm.focused_pane()) {
+                    if !shell.editor.text.is_empty() {
+                        let was_open = !shell.editor.completions.is_empty() || popup_engaged;
+                        shell.refresh_editor_assist(was_open);
+                        dirty = true;
+                    }
                 }
             }
             let cur_term_rev = term_server.revision();
@@ -6793,10 +7120,10 @@ mod macos_app {
             if cur_agent_probe_rev != last_agent_probe_rev {
                 last_agent_probe_rev = cur_agent_probe_rev;
                 for pane in panes.values_mut() {
-                    if let Some(hub) = &mut pane.agent_hub
-                        && hub.sync_reachability()
-                    {
-                        dirty = true;
+                    if let Some(hub) = &mut pane.agent_hub {
+                        if hub.sync_reachability() {
+                            dirty = true;
+                        }
                     }
                 }
             }
@@ -6818,27 +7145,24 @@ mod macos_app {
                         dirty = true;
                     }
                 }
-                if let Some(pop) = &mut active_popover
-                    && let HoverKind::FolderProcs { summary } = &mut pop.kind
-                    && let Some(focused) = panes.get(&wm.focused_pane())
-                    && focused.prompt.cwd == summary.folder
-                    && *summary != focused.prompt.folder_procs
-                {
-                    *summary = focused.prompt.folder_procs.clone();
-                    dirty = true;
+                if let (Some(HoverKind::FolderProcs { summary }), Some(focused)) = (
+                    active_popover.as_mut().map(|pop| &mut pop.kind),
+                    panes.get(&wm.focused_pane()),
+                ) {
+                    if focused.prompt.cwd == summary.folder && *summary != focused.prompt.folder_procs {
+                        *summary = focused.prompt.folder_procs.clone();
+                        dirty = true;
+                    }
                 }
             }
             // Live ~900ms native telemetry sampling for any running Activity & GPU Monitor (`top`/`btop`).
             for pane in panes.values_mut() {
-                if let Some(sid) = pane.active_sysmon
-                    && pane.last_sysmon_tick.elapsed() >= core::time::Duration::from_millis(900)
-                {
+                if let Some(sid) = pane.active_sysmon.filter(|_| {
+                    pane.last_sysmon_tick.elapsed() >= core::time::Duration::from_millis(900)
+                }) {
                     pane.last_sysmon_tick = Instant::now();
-                    if let Some(blk) = pane.store.block_mut(sid)
-                        && let BlockBody::SysMon(sm) = &mut blk.body
-                        && sm.running
-                    {
-                        if !sm.engine.paused() {
+                    if let Some(BlockBody::SysMon(sm)) = pane.store.block_mut(sid).map(|blk| &mut blk.body) {
+                        if sm.running && !sm.engine.paused() {
                             let snap = blaze_shell::sysmon_driver::sample_snapshot(heap.alloc());
                             sm.engine.ingest(snap);
                             let vis = if pane.sysmon_fullscreen {
@@ -6860,8 +7184,8 @@ mod macos_app {
             let mut any_running_jobs = false;
             let mut alt_screen_entered: Vec<PaneId> = Vec::new();
             for (&pid, pane) in panes.iter_mut() {
-                if let Some((cwd, summary)) = pane.git_worker.poll()
-                    && cwd == pane.prompt.cwd
+                if let Some((_, summary)) = pane.git_worker.poll()
+                    .filter(|(cwd, _)| *cwd == pane.prompt.cwd)
                 {
                     if let Some(st) = summary {
                         pane.prompt.git_branch = Some(st.branch.clone());
@@ -6929,7 +7253,8 @@ mod macos_app {
                         || ap.pty.try_wait(),
                     );
                     if let Some(code) = status {
-                        pty_finished = Some((ap.block_id, code, ap.started.elapsed().as_millis() as u64));
+                        let ns = ap.started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                        pty_finished = Some((ap.block_id, code, ns));
                         let drain_deadline = Instant::now() + core::time::Duration::from_millis(15);
                         while Instant::now() < drain_deadline {
                             match read_chunk() {
@@ -6942,14 +7267,13 @@ mod macos_app {
                         }
                     }
                 }
-                if let Some((block_id, code, dur_ms)) = pty_finished {
+                if let Some((block_id, code, dur_ns)) = pty_finished {
                     pane.pty_fullscreen = false;
                     pane.pty_focused = false;
                     pane.pty_inline_rows_override = None;
                     pane.active_pty = None;
+                    let visible = pane.store.finish_run(block_id, code, dur_ns, |_| {});
                     if let Some(blk) = pane.store.block_mut(block_id) {
-                        blk.exit_code = code;
-                        blk.duration_ms = dur_ms;
                         if let BlockBody::Terminal { running, exit_code, .. } = &mut blk.body {
                             *running = false;
                             *exit_code = Some(code);
@@ -6958,7 +7282,9 @@ mod macos_app {
                     if pid == focused_pid {
                         window.setTitle(&NSString::from_str("blaze-shell"));
                     }
-                    pane.refresh_prompt(code, dur_ms);
+                    if visible {
+                        pane.refresh_prompt(code, dur_ns / 1_000_000);
+                    }
                     pane.auto_scroll_bottom = true;
                     pane.alt_screen_settled = None;
                     dirty = true;
@@ -7081,10 +7407,10 @@ mod macos_app {
                     cur_cursor = None;
                     last_mouse = None;
                 }
-                if let Some(pane) = panes.get_mut(&wm.focused_pane())
-                    && pane.pty_accepts_input()
-                {
-                    pane.send_pty_focus_event(now_key_window);
+                if let Some(pane) = panes.get_mut(&wm.focused_pane()) {
+                    if pane.pty_accepts_input() {
+                        pane.send_pty_focus_event(now_key_window);
+                    }
                 }
                 dirty = true;
             }
@@ -7144,43 +7470,43 @@ mod macos_app {
                                 TOP_BAR_H,
                                 size.height as f32,
                             );
-                            if delta.abs() > 1.0
-                                && let Some(pane) = panes.get_mut(&wm.focused_pane())
-                            {
-                                let max_scroll = (scene.total_content_height
-                                    - scene.scroll_viewport_height)
-                                    .max(0.0);
-                                pane.auto_scroll_bottom = false;
-                                pane.scroll_y = (pane.scroll_y + delta).clamp(0.0, max_scroll);
-                                let (mut rescene, next_tl2) = build_window_scene(
-                                    &wm,
-                                    &mut panes,
-                                    size.width as f32,
-                                    size.height as f32,
-                                    &mut fonts,
-                                    cursor_vis,
-                                    frame_now,
-                                    active_drag.as_ref(),
-                                    active_trail,
-                                    output_selection,
-                                    active_popover.as_ref(),
-                                    mouse_pt,
-                                    output_nav,
-                                    dragging_split,
-                                    command_palette.as_ref(),
-                                    chrome,
-                                );
-                                apply_find_overlay_at(
-                                    &mut rescene,
-                                    fb,
-                                    size,
-                                    &mut fonts,
-                                    find_points,
-                                    cursor_vis,
-                                    mouse_pt,
-                                );
-                                scene = rescene;
-                                tile_layout = next_tl2;
+                            if delta.abs() > 1.0 {
+                                if let Some(pane) = panes.get_mut(&wm.focused_pane()) {
+                                    let max_scroll = (scene.total_content_height
+                                        - scene.scroll_viewport_height)
+                                        .max(0.0);
+                                    pane.auto_scroll_bottom = false;
+                                    pane.scroll_y = (pane.scroll_y + delta).clamp(0.0, max_scroll);
+                                    let (mut rescene, next_tl2) = build_window_scene(
+                                        &wm,
+                                        &mut panes,
+                                        size.width as f32,
+                                        size.height as f32,
+                                        &mut fonts,
+                                        cursor_vis,
+                                        frame_now,
+                                        active_drag.as_ref(),
+                                        active_trail,
+                                        output_selection,
+                                        active_popover.as_ref(),
+                                        mouse_pt,
+                                        output_nav,
+                                        dragging_split,
+                                        command_palette.as_ref(),
+                                        chrome,
+                                    );
+                                    apply_find_overlay_at(
+                                        &mut rescene,
+                                        fb,
+                                        size,
+                                        &mut fonts,
+                                        find_points,
+                                        cursor_vis,
+                                        mouse_pt,
+                                    );
+                                    scene = rescene;
+                                    tile_layout = next_tl2;
+                                }
                             }
                         }
                     }
@@ -7207,32 +7533,34 @@ mod macos_app {
                 }
                 clear_draw_data(&mut scene);
                 composite_scene = scene;
-                if let Some((mx, my)) = last_mouse
-                    && cur_cursor.is_some()
-                    && window.isKeyWindow()
-                    && mx >= 0.0
-                    && my >= 0.0
-                    && mx <= size.width as f32
-                    && my <= size.height as f32
-                    && !chrome.in_traffic_lights(mx, my)
-                    && !on_resize_edge(mx, my, size.width as f32, size.height as f32)
-                {
-                    let alt_scr = panes
-                        .get(&wm.focused_pane())
-                        .is_some_and(|p| p.pty_fullscreen);
-                    let next = cursor_for_point(
-                        &composite_scene,
-                        &tile_layout.handles,
-                        dragging_split,
-                        alt_scr,
-                        pending_drag.as_ref().is_some_and(|d| d.active),
-                        selecting_composer || selecting_output,
-                        mx,
-                        my,
-                        size.width as f32,
-                        size.height as f32,
-                    );
-                    apply_cursor(&mut cur_cursor, next);
+                remember_sidebar_owners(&mut sidebar_owners, &wm);
+                if let Some((mx, my)) = last_mouse {
+                    if cur_cursor.is_some()
+                        && window.isKeyWindow()
+                        && mx >= 0.0
+                        && my >= 0.0
+                        && mx <= size.width as f32
+                        && my <= size.height as f32
+                        && !chrome.in_traffic_lights(mx, my)
+                        && !on_resize_edge(mx, my, size.width as f32, size.height as f32)
+                    {
+                        let alt_scr = panes
+                            .get(&wm.focused_pane())
+                            .is_some_and(|p| p.pty_fullscreen);
+                        let next = cursor_for_point(
+                            &composite_scene,
+                            &tile_layout.handles,
+                            dragging_split,
+                            alt_scr,
+                            pending_drag.as_ref().is_some_and(|d| d.active),
+                            selecting_composer || selecting_output,
+                            mx,
+                            my,
+                            size.width as f32,
+                            size.height as f32,
+                        );
+                        apply_cursor(&mut cur_cursor, next);
+                    }
                 }
                 dirty = trail_start.is_some();
             }

@@ -791,6 +791,11 @@ ignored = false
         assert!(cfg.external_capture_deadline_rejected.is_none());
 
         for src in [
+            "[external]\ncapture_deadline_secs = nan\n",
+            "[external]\ncapture_deadline_secs = inf\n",
+            "[external]\ncapture_deadline_secs = -inf\n",
+            "[external]\ncapture_deadline_secs = 1.5\n",
+            "[external]\ncapture_deadline_secs = -1\n",
             "[external]\ncapture_deadline_secs = 4294967296\n",
             "[external]\ncapture_deadline_secs = 9223372036854775807\n",
         ] {

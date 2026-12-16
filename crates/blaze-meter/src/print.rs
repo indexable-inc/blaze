@@ -280,8 +280,10 @@ pub struct LocksReport<'a> {
 impl fmt::Display for LocksReport<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let locks = &self.used.locks;
-        // The live table adds modulo u64. Refuse a wrapped report before
-        // computing percentages or subtracting the displayed rows.
+        // A sum may have saturated inside a single lock row before this fold.
+        if self.used.lock_overflowed() {
+            return f.write_str("locks: OVERFLOWED lock wait count or nanoseconds");
+        }
         let total = locks.rows.iter().flatten().try_fold((locks.other_count, locks.other_ns), |(count, ns), row| {
             Some((count.checked_add(row.contended)?, ns.checked_add(row.ns)?))
         });

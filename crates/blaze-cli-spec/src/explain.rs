@@ -442,7 +442,8 @@ fn extract_cmd_base(raw: &str) -> &str {
     base.strip_prefix('^').unwrap_or(base)
 }
 
-fn strip_outer_quotes(s: &str) -> &str {
+/// Remove one pair of matched shell quotes, preserving an empty argument.
+pub fn strip_outer_quotes(s: &str) -> &str {
     let bytes = s.as_bytes();
     if bytes.len() >= 2
         && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')

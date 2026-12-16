@@ -339,6 +339,28 @@ impl McpCore {
             return Step::NoReply;
         };
 
+        // MCP metadata belongs to the request, never to the tool's argument schema.
+        if matches!(method, "initialize" | "ping" | "tools/list" | "tools/call") {
+            if let Some(meta) = params.and_then(Value::as_map).and_then(|p| p.get("_meta")) {
+                let valid = match meta.as_map() {
+                    Some(fields) => matches!(
+                        fields.get("progressToken"),
+                        None | Some(Value::Int(_) | Value::Float(_) | Value::Text(_))
+                    ),
+                    None => false,
+                };
+                if !valid {
+                    let reply = encode_error_in(
+                        &req_id,
+                        ERR_INVALID_PARAMS,
+                        "invalid params: `_meta` must be an object with an optional string or number progressToken",
+                    );
+                    req_id.free();
+                    return Step::Reply(reply);
+                }
+            }
+        }
+
         match method {
             "initialize" => {
                 if let Some(p) = params {
@@ -379,7 +401,7 @@ impl McpCore {
                 if let Some(p) = params {
                     if let Value::Map(pm) = p {
                         for (k, value) in pm.iter() {
-                            if k != "cursor" {
+                            if !matches!(k, "cursor" | "_meta") {
                                 let msg = format_in!(
                                     alloc,
                                     "invalid params: unexpected field `{k}` in tools/list"
@@ -389,7 +411,7 @@ impl McpCore {
                                 req_id.free();
                                 return Step::Reply(reply);
                             }
-                            if value.as_str().is_none() {
+                            if k == "cursor" && value.as_str().is_none() {
                                 let reply = encode_error_in(
                                     &req_id,
                                     ERR_INVALID_PARAMS,
@@ -440,7 +462,7 @@ impl McpCore {
         };
 
         for (k, _) in pm.iter() {
-            if !matches!(k, "name" | "arguments") {
+            if !matches!(k, "name" | "arguments" | "_meta") {
                 let msg = format_in!(
                     alloc,
                     "invalid params: unexpected field `{k}` in tools/call"
@@ -835,21 +857,29 @@ fn parse_single_diag_line(line: &str) -> Option<EvalDiagnostic> using alloc: All
     if let Some(diag) = parse_blaze_native_diag_line(line) {
         return Some(diag);
     }
-    // Form 1: `<file>:<line>:<col>: <severity>[<code>]: <message>`
-    if let Some((loc, rest)) = split_file_line_col_prefix(line) {
-        if let Some((severity, code, msg)) = parse_severity_prefix(rest) {
-            return Some(EvalDiagnostic {
-                severity,
-                code: code.map(|c| CompactString::from_str(c)),
-                message: CompactString::from_str(msg),
-                file: Some(CompactString::from_str(loc.0)),
-                line: Some(loc.1),
-                column: Some(loc.2),
-            });
+    // A bare diagnostic may quote a location after a space. With no space,
+    // the severity word itself may be part of a filename.
+    let bare = parse_severity_prefix(line);
+    let spaced = bare.is_some()
+        && line.split_once(':').is_some_and(|(_, rest)| rest.starts_with(char::is_whitespace));
+    if !spaced {
+        for (end, _) in line.match_indices(':').skip(2) {
+            if let Some((file, row, column)) = parse_file_line_col_token(&line[..end]) {
+                let rest = line[end + 1..].trim_start();
+                if let Some((severity, code, msg)) = parse_severity_prefix(rest) {
+                    return Some(EvalDiagnostic {
+                        severity,
+                        code: code.map(|c| CompactString::from_str(c)),
+                        message: CompactString::from_str(msg),
+                        file: Some(CompactString::from_str(file)),
+                        line: Some(row),
+                        column: Some(column),
+                    });
+                }
+            }
         }
     }
-    // Form 2: `<severity>[<code>]: <message>`
-    if let Some((severity, code, msg)) = parse_severity_prefix(line) {
+    if let Some((severity, code, msg)) = bare {
         return Some(EvalDiagnostic {
             severity,
             code: code.map(|c| CompactString::from_str(c)),
@@ -872,8 +902,17 @@ fn parse_blaze_native_diag_line(line: &str) -> Option<EvalDiagnostic> using allo
     let (sev_tok, after_sev) = after_id.split_once("  ")?;
     let (severity, code) = parse_severity_token(sev_tok)?;
     let rest = after_sev.trim_start();
-    if let Some((loc_tok, msg)) = rest.split_once("  ") {
-        if let Some((file, line_no, col_no)) = parse_file_line_col_token(loc_tok) {
+    // Coordinates cannot contain spaces. Check each field once, keeping the
+    // full path prefix even when earlier double spaces were part of the name.
+    let mut start = 0;
+    for (end, _) in rest.match_indices("  ") {
+        let field = &rest[start..end];
+        start = end + 2;
+        if field.matches(':').count() < 2 {
+            continue;
+        }
+        if let Some((file, line_no, col_no)) = parse_file_line_col_token(&rest[..end]) {
+            let msg = &rest[start..];
             return Some(EvalDiagnostic {
                 severity,
                 code: code.map(|c| CompactString::from_str(c)),
@@ -917,30 +956,17 @@ fn parse_severity_token(tok: &str) -> Option<(DiagnosticSeverity, Option<&str>)>
 }
 
 fn parse_file_line_col_token(tok: &str) -> Option<(&str, u32, u32)> {
-    let mut parts = tok.splitn(3, ':');
-    let file = parts.next()?;
-    let line_str = parts.next()?;
+    // Split from the coordinates so a Windows drive or a space stays in the path.
+    let mut parts = tok.rsplitn(3, ':');
     let col_str = parts.next()?;
-    if file.is_empty() || file.contains(' ') {
+    let line_str = parts.next()?;
+    let file = parts.next()?;
+    if file.is_empty() {
         return None;
     }
-    let line_no = line_str.parse::<u32>().ok()?;
-    let col_no = col_str.parse::<u32>().ok()?;
-    Some((file, line_no, col_no))
-}
-
-fn split_file_line_col_prefix(line: &str) -> Option<((&str, u32, u32), &str)> {
-    let mut parts = line.splitn(4, ':');
-    let file = parts.next()?;
-    let line_str = parts.next()?;
-    let col_str = parts.next()?;
-    let rest = parts.next()?.trim_start();
-    if file.is_empty() || file.contains(' ') {
-        return None;
-    }
-    let line_no = line_str.parse::<u32>().ok()?;
-    let col_no = col_str.parse::<u32>().ok()?;
-    Some(((file, line_no, col_no), rest))
+    let Ok(row) = line_str.parse::<u32>() else { return None };
+    let Ok(col) = col_str.parse::<u32>() else { return None };
+    Some((file, row, col))
 }
 
 fn parse_severity_prefix(s: &str) -> Option<(DiagnosticSeverity, Option<&str>, &str)> {
@@ -968,6 +994,25 @@ fn parse_severity_prefix(s: &str) -> Option<(DiagnosticSeverity, Option<&str>, &
     None
 }
 
+fn append_diagnostic(
+    out: &mut String,
+    severity: DiagnosticSeverity,
+    code: Option<&str>,
+    message: &str,
+) using alloc: Alloc<'_> {
+    if !out.is_empty() && !out.as_str().ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(severity.as_str());
+    if let Some(code) = code {
+        out.push('[');
+        out.push_str(code);
+        out.push(']');
+    }
+    out.push_str(": ");
+    out.push_str(message);
+}
+
 /// Format concise human-readable MCP `content[0].text` for an [`EvalResponse`].
 pub fn format_eval_summary_in(resp: &EvalResponse) -> String using alloc: Alloc<'_> {
     let mut out = String::new();
@@ -981,18 +1026,10 @@ pub fn format_eval_summary_in(resp: &EvalResponse) -> String using alloc: Alloc<
         out.push_str(val.as_str());
     } else if !resp.ok {
         if !resp.diagnostics.is_empty() {
-            for (idx, d) in resp.diagnostics.iter().enumerate() {
-                if idx > 0 {
-                    out.push('\n');
-                }
-                out.push_str(d.severity.as_str());
-                if let Some(code) = &d.code {
-                    out.push('[');
-                    out.push_str(code.as_str());
-                    out.push(']');
-                }
-                out.push_str(": ");
-                out.push_str(d.message.as_str());
+            for d in resp.diagnostics.iter() {
+                append_diagnostic(
+                    &mut out, d.severity, d.code.as_ref().map(|s| s.as_str()), d.message.as_str(),
+                );
             }
         } else if !resp.stderr.is_empty() {
             out.push_str(resp.stderr.as_str().trim());
@@ -1008,44 +1045,55 @@ pub fn format_eval_summary_in(resp: &EvalResponse) -> String using alloc: Alloc<
 /// Format concise human-readable MCP `content[0].text` for a [`blaze_api::Response`].
 pub fn format_rpc_summary_in<A: Allocator>(resp: &Response<A>) -> String using alloc: Alloc<'_> {
     let mut out = String::new();
-    match resp {
+    let diagnostics = match resp {
         Response::Ok { exit_code, diagnostics, artifact, stdout, stderr, tab, .. } => {
-            if let Some(t) = tab {
+            // A completed RPC can still be a failed tool invocation. Match the
+            // driver's isError decision even when the child also printed stdout.
+            if *exit_code != 0 {
+                let mut status = FixedString::<32>::new();
+                fmt::write(&mut status, format_args!("failed (exit_code={exit_code})"))
+                    .expect("an i32 and the status prefix fit in 32 bytes");
+                out.push_str(status.as_str());
+                if !diagnostics.iter().any(|d| d.severity == DiagnosticSeverity::Error) {
+                    for field in [stderr, tab, stdout] {
+                        if let Some(text) = field {
+                            if !text.is_empty() {
+                                out.push('\n');
+                                out.push_str(text.as_str());
+                            }
+                        }
+                    }
+                }
+            } else if let Some(t) = tab {
                 out.push_str(t.as_str());
             } else if let Some(s) = stdout {
                 out.push_str(s.as_str());
             } else if let Some(art) = artifact {
                 out.push_str("built artifact: ");
                 out.push_str(art.as_str());
-            } else if !diagnostics.is_empty() {
-                for (idx, d) in diagnostics.iter().enumerate() {
-                    if idx > 0 {
-                        out.push('\n');
-                    }
-                    out.push_str(d.severity.as_str());
-                    out.push_str(": ");
-                    out.push_str(d.message.as_str());
+            } else if diagnostics.is_empty() {
+                if let Some(e) = stderr {
+                    out.push_str(e.as_str().trim());
+                } else {
+                    out.push_str("ok (exit_code=0)");
                 }
-            } else if let Some(e) = stderr {
-                out.push_str(e.as_str().trim());
-            } else {
-                let mut status = FixedString::<32>::new();
-                fmt::write(&mut status, format_args!("ok (exit_code={exit_code})"))
-                    .expect("an i32 and the status prefix fit in 32 bytes");
-                out.push_str(status.as_str());
             }
+            if *exit_code == 0 && !out.is_empty() {
+                return out;
+            }
+            diagnostics
         }
         Response::Err { error, diagnostics } => {
             out.push_str(error.code.as_str());
             out.push_str(": ");
             out.push_str(error.message.as_str());
-            for d in diagnostics.iter() {
-                out.push('\n');
-                out.push_str(d.severity.as_str());
-                out.push_str(": ");
-                out.push_str(d.message.as_str());
-            }
+            diagnostics
         }
+    };
+    for d in diagnostics.iter() {
+        append_diagnostic(
+            &mut out, d.severity, d.code.as_ref().map(|s| s.as_str()), d.message.as_str(),
+        );
     }
     out
 }
