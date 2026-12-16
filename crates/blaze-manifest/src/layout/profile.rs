@@ -18,7 +18,7 @@
 
 use core::num::NonZeroU32;
 
-use blaze_own::{Alloc, BTreeMap, String, Vec};
+use blaze_own::{Alloc, BTreeMap, String};
 use blaze_toml::{Document, Item, Kind, Limits};
 
 use super::{LayoutError, ManifestId, Span, Text};
@@ -360,7 +360,9 @@ impl<'a> Profiles<'a> {
 
             let parsed = Profiles { tables };
             // Verify-once: check that every `inherits` target exists and forms no cycle.
-            let max_steps = parsed.tables.len().saturating_add(4);
+            // Each profile has one parent. A revisit during this walk is a cycle,
+            // while a previous walk already exhausted the shared suffix.
+            let mut visited = BTreeMap::new_in(alloc);
             for (name, table) in parsed.tables.iter() {
                 let at = inherits_spans.get(name.as_str()).copied().unwrap_or(table.span);
                 if let Some(target) = table.inherits.as_ref().filter(|target| !parsed.is_known(target.as_str())) {
@@ -371,23 +373,25 @@ impl<'a> Profiles<'a> {
                         at,
                     });
                 }
-                let mut visited: Vec<&str, Alloc<'a>> = Vec::with_capacity_in(max_steps, alloc);
                 let mut cur = name.as_str();
-                for _ in 0..=max_steps {
-                    if visited.iter().any(|&seen| seen == cur) {
+                loop {
+                    if let Some(previous) = visited.insert(cur, name.as_str()) {
+                        if previous != name.as_str() {
+                            break;
+                        }
                         return Err(ProfileError::InheritsCycle {
                             manifest: String::from_str_in(path, alloc),
                             profile: name.clone_in(alloc),
                             at,
                         });
                     }
-                    visited.push(cur);
                     match parsed.parent_of(cur) {
                         Some(next) => cur = next,
                         None => break,
                     }
                 }
             }
+            drop(visited);
             Ok(parsed)
         })
         .map_err(|error| ProfileError::Layout(LayoutError::Toml { manifest: String::from_str_in(path, alloc), error }))?

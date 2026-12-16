@@ -323,8 +323,16 @@ impl P {
 fn lock_text(world: &[P]) -> Buffer {
     let mut out = buffer();
     with alloc = a() { out.push_str("version = 4\n"); }
-    let mut by_name: Vs<_> = world.iter().enumerate().collect();
-    by_name.as_mut_slice().sort_unstable_by(|(i, x), (j, y)| x.name.cmp(&y.name).then(i.cmp(j)));
+    // Fixtures use literal version prefixes and the first matching world element.
+    let mut prefixes = blaze_own::BTreeMap::new_in(a());
+    let mut counts = blaze_own::BTreeMap::new_in(a());
+    for q in world {
+        *counts.entry(q.name.as_str()).or_insert(0usize) += 1;
+        for (end, _) in q.version.char_indices() {
+            prefixes.entry((q.name.as_str(), &q.version[..end])).or_insert(q);
+        }
+        prefixes.entry((q.name.as_str(), q.version.as_str())).or_insert(q);
+    }
     for p in world {
         with alloc = a() { out.push_str(&blaze_own::format_in!(a(), "\n[[package]]\nname = \"{}\"\nversion = \"{}\"\n", p.name, p.version)); }
         if !p.member {
@@ -336,11 +344,9 @@ fn lock_text(world: &[P]) -> Buffer {
             if d.kind == DepKind::Dev && !p.member {
                 continue;
             }
-            let first = by_name.as_slice().partition_point(|(_, q)| q.name < d.package);
-            let end = by_name.as_slice().partition_point(|(_, q)| q.name <= d.package);
-            let same = &by_name[first..end];
-            let Some((_, q)) = same.iter().find(|(_, q)| d.req.as_ref().is_none_or(|r| q.version.starts_with(r.as_str()))) else { continue };
-            let entry = if same.len() == 1 {
+            let key = (d.package.as_str(), d.req.as_deref().unwrap_or(""));
+            let Some(&q) = prefixes.get(&key) else { continue };
+            let entry = if counts.get(q.name.as_str()) == Some(&1) {
                 q.name.clone()
             } else {
                 blaze_own::format_in!(a(), "{} {}", q.name, q.version)
@@ -399,12 +405,11 @@ fn settle_by(world: &[P], o: &Opts, pick: &mut dyn FnMut(usize) -> usize) -> Res
         Ok(lock) => lock,
         Err(e) => panic!("fixture lock: {e}\n{}", text.as_str()),
     };
-    let id_of = |p: &P| -> LockId {
-        lock.named(&p.name).find(|id| lock.package(*id).version.own() == p.version).expect("every fixture package is locked")
-    };
+    // lock_text emits one table per world element in order, which Lock::read preserves.
+    let members = || world.iter().enumerate().filter(|(_, p)| p.member).map(|(i, p)| (LockId(crate::low_u32(i)), p));
     let mut roots = scratch(a());
-    for p in world.iter().filter(|p| p.member) {
-        roots.push(id_of(p));
+    for (id, _) in members() {
+        roots.push(id);
     }
     let mut features = scratch(a());
     for f in o.features.iter() {
@@ -414,15 +419,14 @@ fn settle_by(world: &[P], o: &Opts, pick: &mut dyn FnMut(usize) -> usize) -> Res
     let host = mac();
     let mut res = Resolution::new(&lock, &o.target, &host, &ask, o.resolver, a());
     res.plant(o.plant);
-    for p in world.iter().filter(|p| p.member) {
-        res.member(id_of(p), p.facts())?;
+    for (id, p) in members() {
+        res.member(id, p.facts())?;
     }
     for _ in 0..64 {
         match res.run(pick)? {
             Pass::Need(needs) => {
                 for id in needs.iter() {
-                    let locked = lock.package(*id);
-                    let p = world.iter().find(|p| p.name == locked.name.as_str() && p.version == locked.version.own()).expect("locked from the world");
+                    let p = &world[id.index()];
                     res.package(*id, (!p.missing).then(|| p.facts()))?;
                 }
             }
@@ -1027,6 +1031,166 @@ fn renamed_and_two_versions() {
     );
 }
 
+/// Every version occurs twice. Registry aliases select by requirement, git aliases by
+/// URL, and the lock entries themselves need both version and source.
+#[test]
+fn large_parent_row_selects_registry_versions_and_git_urls() {
+    let mut text = buffer();
+    let mut tables = buffer();
+    let mut app = pkg("app").member().facts();
+    let mut expected = scratch(a());
+    with alloc = a() { text.push_str("version = 4\n[[package]]\nname = 'app'\nversion = '1.0.0'\ndependencies = [\n"); }
+    for minor in (0u32..256).rev() {
+        let url = blaze_own::format_in!(a(), "https://example.com/repo-{minor}");
+        let git = blaze_own::format_in!(a(), "git+{url}.git");
+        for source in ["registry+https://example.com/index", git.as_str()] {
+            with alloc = a() {
+                text.push_str(&blaze_own::format_in!(a(), "'foo 1.{minor}.0 ({source})',\n"));
+                tables.push_str(&blaze_own::format_in!(a(), "[[package]]\nname = 'foo'\nversion = '1.{minor}.0'\nsource = '{source}"));
+                if source == git.as_str() {
+                    tables.push_str("#0123456789abcdef0123456789abcdef01234567");
+                }
+                tables.push_str("'\n");
+            }
+        }
+        // Request only one of each pair so a wrong source shows up in Pass::Need.
+        let first = 1 + 2 * (255 - minor);
+        let source = if minor % 2 == 0 {
+            expected.push(LockId(first));
+            DepSource::Registry { req: Some(blaze_own::format_in!(a(), "=1.{minor}.0")) }
+        } else {
+            expected.push(LockId(first + 1));
+            DepSource::Git { url }
+        };
+        app.deps.push(Dep {
+            key: blaze_own::format_in!(a(), "alias_{minor}"),
+            package: t("foo"),
+            kind: DepKind::Normal,
+            platform: None,
+            optional: false,
+            default_features: true,
+            features: scratch(a()),
+            source,
+            artifact: None,
+        });
+    }
+    with alloc = a() {
+        text.push_str("]\n");
+        text.push_str(tables.as_str());
+    }
+    let lock = Lock::read(text.as_bytes(), a()).expect("fully qualified parent row");
+    let target = mac();
+    let ask = Ask { roots: vec_t![LockId(0)], features: scratch(a()), all_features: false, no_default_features: false, tests: false };
+    let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, a());
+    res.member(LockId(0), app).expect("app");
+    let Pass::Need(ids) = res.pass().expect("resolve aliases") else { panic!("expected unanswered children") };
+    assert_eq!(ids, expected);
+}
+
+#[test]
+fn normalized_git_ties_do_not_fall_back_to_a_path_or_an_unrelated_parent() {
+    let text = r#"
+[[package]]
+name = "app"
+version = "1.0.0"
+dependencies = ["foo 1.0.0 (git+https://host/foo#a)", "foo 1.0.0 (git+https://host/foo.git#b)", "foo 2.0.0"]
+[[package]]
+name = "foo"
+version = "1.0.0"
+source = "git+https://host/foo.git#b"
+[[package]]
+name = "foo"
+version = "2.0.0"
+[[package]]
+name = "foo"
+version = "1.0.0"
+source = "git+https://host/foo#a"
+[[package]]
+name = "foo"
+version = "1.0.0"
+source = "git+https://host/other#c"
+"#;
+    let lock = Lock::read(text.as_bytes(), a()).expect("lock");
+    let target = mac();
+    let ask = Ask { roots: vec_t![LockId(0)], features: scratch(a()), all_features: false, no_default_features: false, tests: false };
+    let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, a());
+    let app = |url: &str| {
+        let mut p = pkg("app").member().dep(dep("foo")).facts();
+        p.deps[0].source = DepSource::Git { url: t(url) };
+        p
+    };
+    res.member(LockId(0), app("https://host/foo")).expect("app");
+    assert!(matches!(res.pass(), Err(UnitError::AmbiguousLock { .. })));
+    res.member(LockId(0), app("https://host/other")).expect("replacement answer");
+    assert!(matches!(res.pass(), Ok(Pass::Need(ids)) if ids.as_slice() == &[LockId(2)]));
+}
+
+#[test]
+fn registry_ties_are_ambiguous_in_either_order_and_singletons_still_check_requirements() {
+    for versions in [["1.0.0", "1.1.0"], ["1.1.0", "1.0.0"]] {
+        let text = blaze_own::format_in!(a(),
+            "[[package]]\nname='app'\nversion='1.0.0'\ndependencies=['foo 1.0.0','foo 1.1.0','bar']\n\
+             [[package]]\nname='foo'\nversion='{}'\nsource='registry+https://example.com'\n\
+             [[package]]\nname='foo'\nversion='{}'\nsource='registry+https://example.com'\n\
+             [[package]]\nname='bar'\nversion='1.0.0'\n",
+            versions[0], versions[1]
+        );
+        let lock = Lock::read(text.as_bytes(), a()).expect("lock");
+        let target = mac();
+        let ask = Ask { roots: vec_t![LockId(0)], features: scratch(a()), all_features: false, no_default_features: false, tests: false };
+        let resolve = |name: &str, req: &str| {
+            let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, a());
+            res.member(LockId(0), pkg("app").member().dep(dep(name).req(req)).facts()).expect("app");
+            res.pass()
+        };
+        assert!(matches!(resolve("foo", "^1"), Err(UnitError::AmbiguousLock { .. })));
+        assert!(matches!(resolve("foo", "invalid"), Err(UnitError::Requirement { .. })));
+        let expected = if versions[0] == "1.1.0" { LockId(1) } else { LockId(2) };
+        assert!(matches!(resolve("foo", ">=1.1, <2"), Ok(Pass::Need(ids)) if ids.as_slice() == &[expected]));
+        assert!(matches!(resolve("bar", "=2.0.0"), Err(UnitError::NotLocked { .. })));
+        assert!(matches!(resolve("bar", "invalid"), Err(UnitError::Requirement { .. })));
+    }
+}
+
+/// Compare the indexed selection against the semver predicate over the entire parent row.
+#[test]
+fn registry_selection_agrees_with_semver_on_prereleases_and_builds() {
+    let versions = [
+        "1.2.4-alpha", "1.2.3-beta.10", "0.2.1", "1.2.3-beta.2", "1.2.3+linux",
+        "0.0.4", "1.3.0-alpha", "0.2.0-alpha", "1.2.3+mac", "2.0.0", "0.0.3", "1.3.1",
+    ];
+    let mut text = buffer();
+    with alloc = a() {
+        text.push_str("[[package]]\nname='app'\nversion='1.0.0'\ndependencies=[\n");
+        for version in versions {
+            text.push_str(&blaze_own::format_in!(a(), "'foo {version}',\n"));
+        }
+        text.push_str("]\n");
+        for version in versions {
+            text.push_str(&blaze_own::format_in!(a(), "[[package]]\nname='foo'\nversion='{version}'\nsource='registry+https://example.com'\n"));
+        }
+    }
+    let lock = Lock::read(text.as_bytes(), a()).expect("lock");
+    let target = mac();
+    let ask = Ask { roots: vec_t![LockId(0)], features: scratch(a()), all_features: false, no_default_features: false, tests: false };
+    for req in [
+        "*", "0.*", "1.3.*", "=1.2.3+mac", "=1.2.3-beta.2", ">=1.2.3-beta.3, <1.2.3",
+        ">=1.2.4-alpha, <1.3.1", ">1.2, <=1.3", "=1.3", ">=2, <1", "^0.0.3", "^0.2",
+        "^0.2.0-alpha", "~1.2.4", "~1.3", ">=0.2.0-alpha, <=0.2.0-alpha",
+    ] {
+        let parsed = blaze_semver::VersionReq::parse_in(req, blaze_semver::Limits::CARGO, a()).expect("requirement");
+        let hits: Vs<_> = lock.package(LockId(0)).deps.iter().copied().filter(|id| parsed.matches(&lock.package(*id).version)).collect();
+        let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, a());
+        res.member(LockId(0), pkg("app").member().dep(dep("foo").req(req)).facts()).expect("app");
+        let result = res.pass();
+        match hits.len() {
+            0 => assert!(matches!(result, Err(UnitError::NotLocked { .. })), "{req}"),
+            1 => assert!(matches!(result, Ok(Pass::Need(ids)) if ids == hits), "{req}"),
+            2.. => assert!(matches!(result, Err(UnitError::AmbiguousLock { .. })), "{req}"),
+        }
+    }
+}
+
 /// Binaries depend on their package's library.
 #[test]
 fn bins_depend_on_their_library() {
@@ -1467,8 +1631,8 @@ version = \"0.1.0\"
 ";
     let lock = Lock::read(lock_text.as_bytes(), a()).expect("lock");
     let app_id = lock.named("app").next().expect("app");
-    let foo1_id = lock.named("foo").find(|id| blaze_own::format_in!(a(), "{}", lock.package(*id).version) == "1.0.0").expect("foo 1.0.0");
-    let foo2_id = lock.named("foo").find(|id| blaze_own::format_in!(a(), "{}", lock.package(*id).version) == "2.0.0").expect("foo 2.0.0");
+    let foo1_id = lock.entry("foo 1.0.0").expect("foo 1.0.0");
+    let foo2_id = lock.entry("foo 2.0.0").expect("foo 2.0.0");
     let helper_id = lock.named("helper").next().expect("helper");
 
     let empty_pkg = |name: &str, deps: Vs<Dep<'static>>| -> Package<'static> {
@@ -1830,8 +1994,8 @@ version = "2.0.0"
 "#;
     let lock = Lock::read(LOCK.as_bytes(), a()).expect("lock");
     let app_id = lock.named("app").next().expect("app");
-    let foo1_id = lock.named("foo").find(|id| lock.package(*id).version.major == 1).expect("foo 1.0.0");
-    let foo2_id = lock.named("foo").find(|id| lock.package(*id).version.major == 2).expect("foo 2.0.0");
+    let foo1_id = lock.entry("foo 1.0.0").expect("foo 1.0.0");
+    let foo2_id = lock.entry("foo 2.0.0").expect("foo 2.0.0");
 
     let make_dep = |key: &str, url: &str| Dep {
         key: t(key),
@@ -1871,7 +2035,8 @@ version = "2.0.0"
         ],
         None,
     );
-    let foo1_pkg = make_pkg("foo", scratch(a()), Some("https://example.com/a/foo"));
+    let mut foo1_pkg = make_pkg("foo", scratch(a()), Some("https://example.com/a/foo"));
+    foo1_pkg.patched_from.push(t("https://example.com/a/foo.git"));
     let foo2_pkg = make_pkg("foo", scratch(a()), Some("https://example.com/b/foo.git"));
 
     let target = mac();
@@ -1880,6 +2045,7 @@ version = "2.0.0"
     let ask = Ask { roots, features: scratch(a()), all_features: false, no_default_features: false, tests: false };
     let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, a());
     res.member(app_id, app_pkg).expect("member app");
+    assert!(matches!(res.pass(), Err(UnitError::AmbiguousLock { .. })));
     res.package(foo1_id, Some(foo1_pkg)).expect("foo1");
     res.package(foo2_id, Some(foo2_pkg)).expect("foo2");
     let graph = match res.pass().expect("resolve patched same-name git deps") {
@@ -1891,6 +2057,8 @@ version = "2.0.0"
     let dep_b = app_unit.deps.iter().find(|d| d.name.as_str() == "foo_b").expect("foo_b dep");
     assert_eq!(graph.units[dep_a.unit.index()].version.as_str(), "1.0.0");
     assert_eq!(graph.units[dep_b.unit.index()].version.as_str(), "2.0.0");
+    res.package(foo1_id, None).expect("withdraw first patch");
+    assert!(matches!(res.pass(), Err(UnitError::AmbiguousLock { .. })));
 }
 
 /// Zero-alloc `record::encode` cfg verification accepts valid units (lib, test, proc_macro,

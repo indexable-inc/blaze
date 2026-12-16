@@ -306,7 +306,18 @@ pub(super) struct Raw<'a> {
 /// Reads `text`, the manifest `id`, whose path is `path` (for the error).
 pub(super) fn read<'a>(text: &str, id: ManifestId, path: &str, alloc: Alloc<'a>) -> Result<Raw<'a>, LayoutError<'a>> {
     Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
-        let r = Reader { text, id, alloc };
+        // A single inline table may contain every dependency. Bound the backward
+        // scan for each span without allocating an offset for every blank line.
+        let mut starts = Vec::new_in(alloc);
+        let mut start = 0;
+        for block in text.as_bytes().chunks(LINE_BLOCK) {
+            starts.push(start);
+            if let Some(last) = block.iter().rposition(|&b| b == b'\n') {
+                start = (starts.len() - 1) * LINE_BLOCK + last + 1;
+            }
+        }
+        starts.push(start);
+        let r = Reader { text, starts, id, alloc };
         let root = doc.root();
         let workspace = match root.get("workspace") {
             Some(ws) => Some(r.workspace(ws, path.rsplit_once('/').map_or("", |(dir, _)| dir))?),
@@ -338,8 +349,11 @@ pub(super) fn read<'a>(text: &str, id: ManifestId, path: &str, alloc: Alloc<'a>)
     .map_err(|error| LayoutError::Toml { manifest: String::from_str_in(path, alloc), error })?
 }
 
+const LINE_BLOCK: usize = 256;
+
 struct Reader<'s, 'a> {
     text: &'s str,
+    starts: Vec<usize, Alloc<'a>>,
     id: ManifestId,
     alloc: Alloc<'a>,
 }
@@ -353,7 +367,9 @@ impl<'s, 'a> Reader<'s, 'a> {
             true => item.span().start,
             false => item.key_span().start.min(item.span().start),
         };
-        let start = self.text.as_bytes()[..from].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let block = from / LINE_BLOCK;
+        let base = block * LINE_BLOCK;
+        let start = self.text.as_bytes()[base..from].iter().rposition(|&b| b == b'\n').map_or(self.starts[block], |i| base + i + 1);
         let mut end = item.span().end;
         if item.kind() == Kind::Table && item.origin() == Origin::Dotted {
             for child in item.children() {
@@ -848,6 +864,7 @@ impl<'s, 'a> Reader<'s, 'a> {
             ));
         }
         let mut kinds: Vec<ArtifactKind<'a>, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut seen = BTreeMap::new_in(self.alloc);
         let mut has_all_bins = false;
         let mut has_named_bin = false;
         for entry in item.children() {
@@ -859,7 +876,7 @@ impl<'s, 'a> Reader<'s, 'a> {
                 ));
             };
             let kind = self.parse_artifact_kind(entry, text)?;
-            if kinds.iter().any(|existing| existing == &kind) {
+            if seen.insert(text, ()).is_some() {
                 return Err(self.expected(entry, "artifact", "unique artifact kinds without duplicates"));
             }
             match &kind {

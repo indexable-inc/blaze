@@ -28,7 +28,7 @@ use bstd::storage::BlockDriver;
 use crate::btree::{self, KeyBound};
 use crate::catalog::{Catalog, CatalogTable};
 use crate::error::DbError;
-use crate::pager::Pager;
+use crate::pager::{PageRef, Pager};
 use crate::plan::{
     self, BoundExpr, ExecStats, JoinStrategy, PhysicalAccess, QueryPlan,
 };
@@ -961,7 +961,7 @@ fn exec_insert<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
         }
     }
 
-    // Persist updated catalog root PBAs in the active transaction.
+    // Persist the updated table and index root references in the active transaction.
     let old_cat_root = pager.catalog_root_pba();
     let _ = catalog.save(pager, old_cat_root)?;
 
@@ -1324,7 +1324,7 @@ pub fn backfill_index<D: BlockDriver, A: Allocator + Copy>(
     };
     let (_, table) = catalog.find_table(table_name.as_str()).ok_or(DbError::TableNotFound)?;
     let rows = btree::scan_all(pager, table.root_pba)?;
-    let mut ix_root = 0u64;
+    let mut ix_root = PageRef::EMPTY;
     for (pk_bytes, raw_row) in rows {
         let pk_val = record::decode_sort_key(pk_bytes.as_slice(), alloc)?;
         let vals = decode_table_row(table, pk_bytes.as_slice(), raw_row, alloc)?;

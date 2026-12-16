@@ -16,7 +16,7 @@ use bstd::storage::{
 
 use crate::btree::{self, KeyBound};
 use crate::error::DbError;
-use crate::pager::{DriverRef, Pager, PagerCommitPhase, PagerPlant, TimeTravelVolume};
+use crate::pager::{DriverRef, PageRef, Pager, PagerCommitPhase, PagerPlant, TimeTravelVolume};
 use crate::plan::{AccessKind, JoinStrategy};
 use crate::record::{
     Value, cmp_value_ref_total, decode_sort_key, encode_composite_index_key, encode_sort_key,
@@ -233,7 +233,7 @@ fn btree_cow_insert_split_delete_coalesce_and_scan() {
     let mut pager = Pager::format(DriverRef(&mut *sim), alloc).expect("format pager");
     pager.begin_tx().expect("begin");
 
-    let mut root = 0u64;
+    let mut root = PageRef::EMPTY;
     // Insert 120 rows with ~64-byte values to trigger multi-level leaf + internal splits.
     for i in 0i64..120 {
         let key = encode_sort_key(ValueRef::Integer(i), alloc).expect("key");
@@ -285,11 +285,53 @@ fn btree_cow_insert_split_delete_coalesce_and_scan() {
 }
 
 #[test]
+fn internal_splits_and_root_collapse_preserve_the_untouched_leaf_across_reopen() {
+    let mut sim = boxed_sim::<64, 32>(TestHeap);
+    let mut pager = Pager::format(DriverRef(&mut *sim), TestHeap).expect("format");
+    pager.begin_tx().expect("begin");
+    // One row per leaf and at most three separators per internal node.
+    let mut root = PageRef::EMPTY;
+    for i in 0u8..10 {
+        root = btree::insert(&mut pager, root, &[i; 1024], &[i; 2500]).expect("insert").root_pba;
+    }
+    pager.commit_tx().expect("publish splits");
+    drop(pager);
+
+    let mut pager = Pager::open(DriverRef(&mut *sim), false, TestHeap).expect("open split tree");
+    assert_eq!(btree::count(&mut pager, root).expect("walk all children"), 10);
+    let mut survivor = root;
+    for _ in 0..2 {
+        let node = pager.read_ref(survivor).expect("internal node");
+        assert_eq!(node.as_bytes()[4], 2);
+        survivor = PageRef::decode(&node.as_bytes()[32..]).expect("leftmost child");
+    }
+    assert_eq!(pager.read_ref(survivor).expect("leaf").as_bytes()[4], 1);
+
+    pager.begin_tx().expect("begin deletes");
+    for i in (1u8..10).rev() {
+        let result = btree::delete(&mut pager, root, &[i; 1024]).expect("delete");
+        assert!(result.deleted);
+        root = result.root_pba;
+        assert_eq!(btree::count(&mut pager, root).expect("remaining"), u64::from(i));
+    }
+    assert_eq!(root, survivor);
+    let published = pager.commit_tx().expect("publish collapse");
+    assert!(root.txg < published);
+    drop(pager);
+
+    let mut pager = Pager::open(DriverRef(&mut *sim), false, TestHeap).expect("open collapsed tree");
+    let pages = btree::collect_pages(&mut pager, root).expect("one leaf");
+    assert_eq!(pages.as_slice(), &[survivor.pba]);
+    let row = btree::get(&mut pager, root, &[0; 1024]).expect("lookup").expect("survivor");
+    assert_eq!(row.as_slice(), &[0; 2500]);
+}
+
+#[test]
 fn interior_leaf_split_and_failed_path_copy_require_atomic_publication() {
     let mut sim = boxed_sim::<8, 16>(TestHeap);
     let mut pager = Pager::format_with_cache(DriverRef(&mut *sim), 1, TestHeap).expect("format");
     pager.begin_tx().expect("begin");
-    let left = btree::insert(&mut pager, 0, b"a", &[1; 1800]).expect("left");
+    let left = btree::insert(&mut pager, PageRef::EMPTY, b"a", &[1; 1800]).expect("left");
     let pair = btree::insert(&mut pager, left.root_pba, b"c", &[3; 1800]).expect("right");
     // Neither neighbor fits on a page with b. The new tree needs three leaves and a root.
     let root = btree::insert(&mut pager, pair.root_pba, b"b", &[2; 3000]).expect("split").root_pba;
@@ -1054,6 +1096,249 @@ fn seeded_db<D: BlockDriver>(
     db
 }
 
+// Replace just one durable page, keeping its original checksum and the entire
+// current parent path intact. Always reopen afterwards to bypass warm caches.
+fn replay_page(
+    sim: &mut SimBlockVol<12, 16>,
+    old: PageRef,
+    saved: &Block4K,
+    live: PageRef,
+) -> DbError {
+    assert_eq!(old.pba, live.pba);
+    assert!(old.txg < live.txg);
+    sim.write_unsynced(Lba(live.pba), saved).map_err(DbError::from).expect("replay");
+    sim.sync_platter().map_err(DbError::from).expect("persist replay");
+    DbError::CorruptGeneration { page: live.pba, expected: live.txg, actual: old.txg }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ReplayTarget {
+    Table,
+    Index,
+    Catalog,
+    Continuation,
+    Bitmap,
+}
+
+impl ReplayTarget {
+    fn reference<D: BlockDriver>(self, db: &mut Database<D, TestHeap>) -> PageRef {
+        let sb = db.pager.committed_superblock();
+        match self {
+            Self::Table => db.catalog().find_table("users").expect("users").1.root_pba,
+            Self::Index => db.catalog().indexes[0].root_pba,
+            Self::Catalog => sb.catalog_root_pba,
+            Self::Continuation => {
+                let head = db.pager.read_ref(sb.catalog_root_pba).expect("catalog head");
+                let next = PageRef::decode(&head.as_bytes()[32..]).expect("chain link");
+                assert_ne!(next, PageRef::EMPTY);
+                next
+            }
+            Self::Bitmap => sb.free_bitmap_pba,
+        }
+    }
+}
+
+#[test]
+fn v2_superblock_preserves_full_width_references_and_rejects_v1() {
+    let txg = u64::from(u32::MAX) + 5;
+    let mut sb = crate::Superblock {
+        version: crate::SUPERBLOCK_VERSION,
+        txg,
+        catalog_root_pba: PageRef { pba: 3, txg: txg - 1, tag: u64::MAX },
+        free_bitmap_pba: PageRef { pba: 2, txg, tag: 1234 },
+        next_page: 4,
+        schema_hash: [7; 32],
+        page_count: 12,
+    };
+    assert_eq!(sb.version, 2);
+    assert_eq!(crate::Superblock::verify_and_decode(txg & 1, &sb.encode()), Ok(sb));
+    sb.version = 1;
+    assert!(matches!(
+        crate::Superblock::verify_and_decode(txg & 1, &sb.encode()),
+        Err(DbError::CorruptSuperblock { reason: "unsupported superblock version", .. }),
+    ));
+}
+
+#[test]
+fn same_lba_replay_of_catalog_chain_bitmap_table_and_secondary_index_roots() {
+    with_shop_schema(|schema| {
+        for target in [
+            ReplayTarget::Table,
+            ReplayTarget::Index,
+            ReplayTarget::Catalog,
+            ReplayTarget::Continuation,
+            ReplayTarget::Bitmap,
+        ] {
+            // Two superblocks and two sets of five pages. A long index name
+            // puts the index root in the second catalog page. Each UPDATE
+            // rewrites all five pages, forcing reuse after two commits.
+            let mut sim = boxed_sim::<12, 16>(TestHeap);
+            let mut db = seeded_db(DriverRef(&mut *sim), schema);
+            let name = [b'i'; 4020];
+            db.create_index(core::str::from_utf8(&name).unwrap(), "users", "score", false)
+                .expect("index");
+            let update = "update users set score = $score where id = 1";
+            let set_score = |score| ParamBind::scalar("score", ValueRef::Integer(score));
+            db.query_sql(schema, update, &[set_score(11)]).expect("first full rewrite");
+            let old = target.reference(&mut db);
+            let saved = db.pager.read_ref(old).expect("save committed image");
+            db.query_sql(schema, update, &[set_score(12)]).expect("retire old pages");
+            db.query_sql(schema, update, &[set_score(13)]).expect("reuse old pages");
+            let live = target.reference(&mut db);
+            let lookup = "select id from users where score = 13";
+            let result = db.query_sql(schema, lookup, &[]).expect("clean lookup");
+            assert_eq!(result.plan.access, AccessKind::IndexPointGet);
+            assert_eq!(result.rows.len(), 1);
+            drop(db);
+
+            let expected = replay_page(&mut *sim, old, &saved, live);
+            let reopened = Database::open(DriverRef(&mut *sim), TestHeap);
+            let actual = match target {
+                ReplayTarget::Catalog | ReplayTarget::Continuation | ReplayTarget::Bitmap => {
+                    reopened.err()
+                }
+                ReplayTarget::Table | ReplayTarget::Index => {
+                    let mut db = reopened.expect("intact metadata");
+                    db.query_sql(schema, lookup, &[]).err()
+                }
+            };
+            assert_eq!(actual, Some(expected), "{target:?}");
+        }
+    });
+}
+
+#[test]
+fn same_lba_child_replay_rejected_on_lookup_scan_and_path_copy() {
+    let mut sim = boxed_sim::<12, 16>(TestHeap);
+    let mut pager = Pager::format(DriverRef(&mut *sim), TestHeap).expect("format");
+    pager.begin_tx().expect("begin");
+    let leaf = btree::insert(&mut pager, PageRef::EMPTY, b"a", &[0; 2500]).expect("left");
+    let mut root = btree::insert(&mut pager, leaf.root_pba, b"b", &[1; 2500])
+        .expect("split")
+        .root_pba;
+    pager.commit_tx().expect("publish split");
+
+    // Only the left path changes. The right child must remain readable
+    // with its original, older generation throughout.
+    let mut replace_left = |value: u8| {
+        pager.begin_tx().expect("begin update");
+        root = btree::insert(&mut pager, root, b"a", &[value; 2500]).expect("update").root_pba;
+        pager.commit_tx().expect("publish path");
+        let parent = pager.read_ref(root).expect("internal node");
+        let child = PageRef::decode(&parent.as_bytes()[32..]).expect("left child");
+        let image = pager.read_ref(child).expect("child image");
+        (child, image)
+    };
+    let (old, saved) = replace_left(2);
+    replace_left(3);
+    let (live, _) = replace_left(4);
+    assert_eq!(btree::count(&mut pager, root).unwrap(), 2);
+    drop(pager);
+
+    let expected = replay_page(&mut *sim, old, &saved, live);
+    let mut pager = Pager::open(DriverRef(&mut *sim), false, TestHeap).expect("reopen");
+    assert_eq!(btree::get(&mut pager, root, b"b").unwrap().unwrap().as_slice(), &[1; 2500]);
+    assert_eq!(btree::get(&mut pager, root, b"a").err(), Some(expected));
+    assert_eq!(btree::scan_all(&mut pager, root).err(), Some(expected));
+    assert_eq!(btree::count(&mut pager, root).err(), Some(expected));
+    pager.begin_tx().expect("begin path copy");
+    assert_eq!(btree::insert(&mut pager, root, b"a", b"new").err(), Some(expected));
+    assert_eq!(pager.commit_tx(), Err(expected));
+    pager.rollback_tx().expect("discard failed path");
+    pager.begin_tx().expect("begin delete");
+    assert_eq!(btree::delete(&mut pager, root, b"a").err(), Some(expected));
+    pager.rollback_tx().expect("discard failed delete");
+}
+
+#[test]
+fn dirty_leaf_swap_removal_reuse_and_rollback_preserve_page_identity() {
+    let mut sim = boxed_sim::<8, 16>(TestHeap);
+    let mut pager = Pager::format(DriverRef(&mut *sim), TestHeap).expect("format");
+    pager.begin_tx().expect("begin");
+    let first = btree::insert(&mut pager, PageRef::EMPTY, b"k", b"first").unwrap().root_pba;
+    let middle = btree::insert(&mut pager, PageRef::EMPTY, b"k", b"middle").unwrap().root_pba;
+    let tail = btree::insert(&mut pager, PageRef::EMPTY, b"k", b"tail").unwrap().root_pba;
+
+    // Retiring the middle singleton moves the tail into its dirty slot.
+    let deleted = btree::delete(&mut pager, middle, b"k").expect("delete singleton");
+    assert!(deleted.deleted);
+    assert_eq!(deleted.root_pba, PageRef::EMPTY);
+    assert_eq!(btree::get(&mut pager, tail, b"k").unwrap().unwrap().as_slice(), b"tail");
+    let reused = btree::insert(&mut pager, PageRef::EMPTY, b"k", b"new").unwrap().root_pba;
+    assert_eq!((reused.pba, reused.txg), (middle.pba, middle.txg));
+    assert_ne!(reused.tag, middle.tag);
+    assert_eq!(
+        btree::get(&mut pager, middle, b"k").err(),
+        Some(DbError::CorruptPage { page: middle.pba, reason: "parent BLAKE3 tag mismatch" }),
+    );
+    assert_eq!(btree::get(&mut pager, first, b"k").unwrap().unwrap().as_slice(), b"first");
+    assert_eq!(btree::get(&mut pager, tail, b"k").unwrap().unwrap().as_slice(), b"tail");
+    assert_eq!(btree::get(&mut pager, reused, b"k").unwrap().unwrap().as_slice(), b"new");
+    pager.rollback_tx().expect("discard all dirty slots");
+
+    pager.begin_tx().expect("restart");
+    let page = pager.alloc_page().expect("reserve without writing");
+    assert_eq!(page, first.pba);
+    for stale in [first, tail, reused] {
+        assert!(matches!(pager.read_ref(stale), Err(DbError::CorruptPage { .. })));
+    }
+    assert_eq!(
+        pager.prepare_commit().err(),
+        Some(DbError::CorruptPage { page, reason: "unwritten allocation" }),
+    );
+    pager.rollback_tx().expect("discard reservation");
+    pager.begin_tx().expect("retry");
+    let live = btree::insert(&mut pager, PageRef::EMPTY, b"k", b"live").unwrap().root_pba;
+    assert_eq!(live.pba, page);
+    pager.commit_tx().expect("publish");
+    drop(pager);
+    let mut pager = Pager::open(DriverRef(&mut *sim), false, TestHeap).expect("reopen");
+    assert_eq!(btree::get(&mut pager, live, b"k").unwrap().unwrap().as_slice(), b"live");
+
+    // The committed image is cached and pinned for rollback, but the active
+    // tree must reject its retired reference even before the next publication.
+    pager.begin_tx().expect("begin replacement");
+    let replacement = btree::insert(&mut pager, live, b"k", b"replacement").unwrap().root_pba;
+    assert_eq!(
+        btree::get(&mut pager, live, b"k").err(),
+        Some(DbError::CorruptPage { page: live.pba, reason: "retired page" })
+    );
+    assert_eq!(
+        btree::get(&mut pager, replacement, b"k").unwrap().unwrap().as_slice(),
+        b"replacement"
+    );
+    pager.rollback_tx().expect("restore original root");
+    assert_eq!(btree::get(&mut pager, live, b"k").unwrap().unwrap().as_slice(), b"live");
+}
+
+#[test]
+fn synced_but_unpublished_page_cannot_replace_same_generation_retry() {
+    let mut sim = boxed_sim::<12, 16>(TestHeap);
+    let mut pager = Pager::format(DriverRef(&mut *sim), TestHeap).expect("format");
+    pager.begin_tx().expect("begin");
+    let abandoned = btree::insert(&mut pager, PageRef::EMPTY, b"a", b"old").unwrap().root_pba;
+    pager.prepare_commit().expect("freeze");
+    assert_eq!(pager.step_commit_phase(NoPlant), Ok(PagerCommitPhase::SyncDataBarrier));
+    assert_eq!(pager.step_commit_phase(NoPlant), Ok(PagerCommitPhase::WriteSuperblock));
+    drop(pager); // Lost power after data sync, before publishing the superblock.
+    let mut saved = Block4K::ZERO;
+    sim.read_block(Lba(abandoned.pba), &mut saved).map_err(DbError::from).expect("save");
+    let mut pager = Pager::open(DriverRef(&mut *sim), false, TestHeap).expect("recover");
+    pager.begin_tx().expect("retry");
+    let live = btree::insert(&mut pager, PageRef::EMPTY, b"a", b"new").unwrap().root_pba;
+    pager.commit_tx().expect("publish retry");
+    assert_eq!((abandoned.pba, abandoned.txg), (live.pba, live.txg));
+    assert_ne!(abandoned.tag, live.tag);
+    drop(pager);
+    sim.write_unsynced(Lba(live.pba), &saved).map_err(DbError::from).expect("replay");
+    sim.sync_platter().map_err(DbError::from).expect("persist");
+    let mut pager = Pager::open(DriverRef(&mut *sim), false, TestHeap).expect("reopen");
+    assert_eq!(
+        btree::get(&mut pager, live, b"a").err(),
+        Some(DbError::CorruptPage { page: live.pba, reason: "parent BLAKE3 tag mismatch" }),
+    );
+}
+
 #[test]
 fn failed_mutations_cannot_publish_partial_rows_or_indexes() {
     with_shop_schema(|schema| {
@@ -1164,7 +1449,8 @@ fn trim_failure_keeps_published_pages_and_catalog_through_next_commit_and_crash(
             // This fixture has one leaf, one catalog page and one bitmap. All stay pinned.
             let plan = db.prepare_commit().expect("prepare next");
             for &(pba, _) in plan.pages_to_write() {
-                assert!(![root, sb.catalog_root_pba, sb.free_bitmap_pba].contains(&pba));
+                let pinned = [root.pba, sb.catalog_root_pba.pba, sb.free_bitmap_pba.pba];
+                assert!(!pinned.contains(&pba));
             }
             for phase in [
                 PagerCommitPhase::SyncDataBarrier,
@@ -1179,7 +1465,7 @@ fn trim_failure_keeps_published_pages_and_catalog_through_next_commit_and_crash(
             assert_eq!(db.txg(), txg + 1);
             assert_eq!(db.rollback_raw(), Err(DbError::CommitInProgress));
             let next_root = db.catalog().find_table("users").expect("users").1.root_pba;
-            assert_ne!(next_root, root);
+            assert_ne!(next_root.pba, root.pba);
             assert_eq!(
                 db.committed_catalog.find_table("users").expect("users").1.root_pba,
                 next_root
@@ -1223,11 +1509,11 @@ fn ambiguous_superblock_failure_requires_reopen() {
             assert_eq!(db.verify_schema(schema), Err(refused));
             assert_eq!(read_all_scores(&mut db, schema).err(), Some(refused));
             assert_eq!(db.query_sql(schema, INSERT_SECOND, &[]).err(), Some(refused));
-            assert_eq!(db.pager.set_catalog_root(2, [0; 32]), Err(refused));
+            assert_eq!(db.pager.set_catalog_root(PageRef::EMPTY, [0; 32]), Err(refused));
             assert_eq!(db.pager.alloc_page(), Err(refused));
             assert_eq!(db.pager.retire_page(2), Err(refused));
-            assert_eq!(db.pager.write_page(2, Block4K::ZERO), Err(refused));
-            assert_eq!(db.pager.read_page(2).err(), Some(refused));
+            assert_eq!(db.pager.write_page(PageRef::EMPTY, Block4K::ZERO), Err(refused));
+            assert_eq!(db.pager.read_ref(PageRef::EMPTY).err(), Some(refused));
             assert_eq!(db.prepare_commit().err(), Some(refused));
             assert_eq!(db.step_commit_phase(NoPlant), Err(refused));
             assert_eq!(db.commit_planted(NoPlant), Err(refused));

@@ -33,7 +33,7 @@ use core::ops::Range;
 
 use blaze_c::CDialect;
 use blaze_data::{Cursor, FromValue, ShapeError, Value};
-use blaze_own::{Alloc, String, Vec};
+use blaze_own::{Alloc, BTreeMap, String, Vec};
 use blaze_toml::{Document, Item};
 
 pub use blaze_c::CSafetyMode;
@@ -144,14 +144,15 @@ impl<'a> NativeInputs<'a> {
         };
         let cursor = Cursor::root(&value, alloc);
         let map = cursor.map().map_err(|error| refuse(&table, error))?;
+        let mut variables = BTreeMap::new_in(alloc);
         for (name, _) in map.iter() {
             let item = table.get(name).unwrap_or(table);
             let input = cursor.field(name).map_err(|error| refuse(&item, error))?;
             let read = read_input(name, &input).map_err(|error| refuse(&item, error))?;
             // One variable is set by one input: two would make the script's view depend on
             // which was laid last.
-            if let Some(first) = inputs.iter().find(|other: &&NativeInput<'_>| other.env.as_str() == read.env.as_str()) {
-                let why = Twice { var: read.env.as_str(), first: first.name.as_str() };
+            if let Some(first) = variables.insert(read.env.clone_in(alloc), name) {
+                let why = Twice { var: read.env.as_str(), first };
                 return Err(refuse(&item, input.invalid("variable set by one native input", &why)));
             }
             inputs.push(read);
@@ -162,7 +163,8 @@ impl<'a> NativeInputs<'a> {
 
     /// The input called `name`.
     pub fn get(&self, name: &str) -> Option<&NativeInput<'a>> {
-        self.inputs.iter().find(|input| input.name.as_str() == name)
+        let at = self.inputs.partition_point(|input| input.name.as_str() < name);
+        self.inputs.get(at).filter(|input| input.name.as_str() == name)
     }
 
     /// Each input `package`'s script is given, `on` saying which of its features are on.

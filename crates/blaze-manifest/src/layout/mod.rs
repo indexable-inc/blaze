@@ -623,6 +623,55 @@ struct Found<'l, 'a> {
     package: &'l RawPackage<'a>,
 }
 
+/// Discovery order decides both target order and the first diagnostic. Keep the
+/// first occurrence of each name indexed separately from the ordered rows.
+struct TargetIndex<'a> {
+    inferred: Vec<(Text<'a>, Text<'a>), Alloc<'a>>,
+    ambiguous: Vec<(Text<'a>, Text<'a>, Text<'a>), Alloc<'a>>,
+    by_name: BTreeMap<Text<'a>, usize, Alloc<'a>>,
+    by_conflict: BTreeMap<Text<'a>, usize, Alloc<'a>>,
+}
+
+impl<'a> TargetIndex<'a> {
+    fn new(alloc: Alloc<'a>) -> Self {
+        Self {
+            inferred: Vec::new_in(alloc),
+            ambiguous: Vec::new_in(alloc),
+            by_name: BTreeMap::new_in(alloc),
+            by_conflict: BTreeMap::new_in(alloc),
+        }
+    }
+
+    fn first(&self, name: &str) -> Option<&Text<'a>> {
+        self.by_name.get(name).map(|&at| &self.inferred[at].1)
+    }
+
+    fn conflict(&self, name: &str) -> Option<&(Text<'a>, Text<'a>, Text<'a>)> {
+        self.by_conflict.get(name).map(|&at| &self.ambiguous[at])
+    }
+
+    fn collision(&mut self, name: Text<'a>, first: Text<'a>, second: Text<'a>) {
+        if !self.by_conflict.contains_key(name.as_str()) {
+            self.by_conflict.insert(name.clone(), self.ambiguous.len());
+            self.ambiguous.push((name, first, second));
+        }
+    }
+
+    fn record(&mut self, name: Text<'a>, root: Text<'a>) {
+        if let Some(existing) = self.first(name.as_str()) {
+            if edition::is_bl_file(existing.as_str()) || edition::is_bl_file(root.as_str()) {
+                let first = existing.clone();
+                self.collision(name, first, root);
+                return;
+            }
+        } else {
+            self.by_name.insert(name.clone(), self.inferred.len());
+        }
+        // Two .rs roots can share a name. A written target may claim just one root.
+        self.inferred.push((name, root));
+    }
+}
+
 impl<'l, 'a> Passing<'l, 'a> {
     fn alloc(&self) -> Alloc<'a> {
         self.layout.alloc
@@ -821,7 +870,9 @@ impl<'l, 'a> Passing<'l, 'a> {
                     if let Some(path) = &patch.path {
                         if let Some(joined) = join(&root_dir, path, alloc) {
                             let entry = patch_sources.entry(joined.clone_in(alloc)).or_insert_with(|| Vec::new_in(alloc));
-                            if !entry.iter().any(|existing| existing.as_str() == source_key.as_str()) {
+                            // raw::read emits each unique [patch.<source>] table as one run.
+                            // Filtering by joined path keeps that source's aliases adjacent.
+                            if entry.last().is_none_or(|existing| existing.as_str() != source_key.as_str()) {
                                 entry.push(source_key.clone_in(alloc));
                             }
                             visit.push((joined, false));
@@ -1368,31 +1419,16 @@ impl<'l, 'a> Passing<'l, 'a> {
         // The binaries found by their files: `src/main.{bl,rs}`, `src/bin/<name>.{bl,rs}`,
         // `src/bin/<name>/main.{bl,rs}`, each (name, root). Dual `.bl` + `.rs` candidates for
         // the same target are recorded in `ambiguous` and reported as an explicit error.
-        let mut inferred: Vec<(Text<'a>, Text<'a>), Alloc<'a>> = Vec::new_in(alloc);
-        let mut ambiguous: Vec<(Text<'a>, Text<'a>, Text<'a>), Alloc<'a>> = Vec::new_in(alloc);
-        let record_inferred = |inferred: &mut Vec<(Text<'a>, Text<'a>), Alloc<'a>>,
-                               ambiguous: &mut Vec<(Text<'a>, Text<'a>, Text<'a>), Alloc<'a>>,
-                               name: Text<'a>,
-                               root: Text<'a>| {
-            if let Some((_, existing)) = inferred.iter().find(|(n, _)| *n == name) {
-                if edition::is_bl_file(existing.as_str()) || edition::is_bl_file(root.as_str()) {
-                    if !ambiguous.iter().any(|(n, _, _)| *n == name) {
-                        ambiguous.push((name, existing.clone_in(alloc), root));
-                    }
-                    return;
-                }
-            }
-            inferred.push((name, root));
-        };
+        let mut index = TargetIndex::new(alloc);
         match (has(src_entries, "main.bl", false), has(src_entries, "main.rs", false)) {
             (true, true) => {
-                ambiguous.push((package.name.clone_in(alloc), file(&src, "main.bl", alloc), file(&src, "main.rs", alloc)));
+                index.collision(package.name.clone_in(alloc), file(&src, "main.bl", alloc), file(&src, "main.rs", alloc));
             }
             (true, false) => {
-                inferred.push((package.name.clone_in(alloc), file(&src, "main.bl", alloc)));
+                index.record(package.name.clone_in(alloc), file(&src, "main.bl", alloc));
             }
             (false, true) => {
-                inferred.push((package.name.clone_in(alloc), file(&src, "main.rs", alloc)));
+                index.record(package.name.clone_in(alloc), file(&src, "main.rs", alloc));
             }
             (false, false) => {}
         }
@@ -1409,7 +1445,7 @@ impl<'l, 'a> Passing<'l, 'a> {
                         }
                         if !is_dir {
                             if let Some((stem, _)) = edition::strip_source_ext(name) {
-                                record_inferred(&mut inferred, &mut ambiguous, String::from_str_in(stem, alloc), file(&bin, name, alloc));
+                                index.record(String::from_str_in(stem, alloc), file(&bin, name, alloc));
                             }
                             continue;
                         }
@@ -1419,15 +1455,13 @@ impl<'l, 'a> Passing<'l, 'a> {
                             Some(sub_entries) => {
                                 match (has(sub_entries, "main.bl", false), has(sub_entries, "main.rs", false)) {
                                     (true, true) => {
-                                        if !ambiguous.iter().any(|(n, _, _)| n == name) {
-                                            ambiguous.push((name.clone_in(alloc), file(&sub, "main.bl", alloc), file(&sub, "main.rs", alloc)));
-                                        }
+                                        index.collision(name.clone_in(alloc), file(&sub, "main.bl", alloc), file(&sub, "main.rs", alloc));
                                     }
                                     (true, false) => {
-                                        record_inferred(&mut inferred, &mut ambiguous, name.clone_in(alloc), file(&sub, "main.bl", alloc));
+                                        index.record(name.clone_in(alloc), file(&sub, "main.bl", alloc));
                                     }
                                     (false, true) => {
-                                        record_inferred(&mut inferred, &mut ambiguous, name.clone_in(alloc), file(&sub, "main.rs", alloc));
+                                        index.record(name.clone_in(alloc), file(&sub, "main.rs", alloc));
                                     }
                                     (false, false) => {}
                                 }
@@ -1498,11 +1532,17 @@ impl<'l, 'a> Passing<'l, 'a> {
         };
         let mut bins: Vec<Target<'a>, Alloc<'a>> = Vec::new_in(alloc);
         for bin in package.bins.iter() {
-            bins.push(self.bin(bin, dir, &inferred, &ambiguous)?);
+            bins.push(self.bin(bin, dir, &index)?);
         }
         if autobins {
-            for (name, first, second) in ambiguous.iter() {
-                if !bins.iter().any(|bin| bin.name == *name) {
+            let mut names = BTreeMap::new_in(alloc);
+            let mut roots = BTreeMap::new_in(alloc);
+            for bin in bins.iter() {
+                names.insert(bin.name.clone_in(alloc), ());
+                roots.insert(bin.root.clone_in(alloc), ());
+            }
+            for (name, first, second) in index.ambiguous.iter() {
+                if !names.contains_key(name.as_str()) {
                     return Err(LayoutError::AmbiguousTarget {
                         at: package.span,
                         first: first.clone_in(alloc),
@@ -1510,12 +1550,14 @@ impl<'l, 'a> Passing<'l, 'a> {
                     });
                 }
             }
-            for (name, root) in inferred.iter() {
-                if ambiguous.iter().any(|(a, _, _)| a == name) {
+            for (name, root) in index.inferred.iter() {
+                if index.conflict(name.as_str()).is_some() {
                     continue;
                 }
-                let taken = bins.iter().any(|bin| bin.name == *name || bin.root == *root);
+                let taken = names.contains_key(name.as_str()) || roots.contains_key(root.as_str());
                 if !taken {
+                    names.insert(name.clone_in(alloc), ());
+                    roots.insert(root.clone_in(alloc), ());
                     // A binary found by its file has no table, so no `required-features`.
                     bins.push(Target {
                         name: name.clone_in(alloc),
@@ -1536,23 +1578,22 @@ impl<'l, 'a> Passing<'l, 'a> {
         &self,
         bin: &RawTarget<'a>,
         dir: &str,
-        inferred: &[(Text<'a>, Text<'a>)],
-        ambiguous: &[(Text<'a>, Text<'a>, Text<'a>)],
+        index: &TargetIndex<'a>,
     ) -> Result<Target<'a>, LayoutError<'a>> {
         let alloc = self.alloc();
         let Some(name) = &bin.name else { return Err(LayoutError::NoTargetFile { at: bin.span }) };
         let root = match &bin.path {
             Some(path) => self.rooted(dir, path, bin.span)?,
             None => {
-                if let Some((_, first, second)) = ambiguous.iter().find(|(n, _, _)| n == name) {
+                if let Some((_, first, second)) = index.conflict(name.as_str()) {
                     return Err(LayoutError::AmbiguousTarget {
                         at: bin.span,
                         first: first.clone_in(alloc),
                         second: second.clone_in(alloc),
                     });
                 }
-                match inferred.iter().find(|(n, _)| n == name) {
-                    Some((_, root)) => root.clone_in(alloc),
+                match index.first(name.as_str()) {
+                    Some(root) => root.clone_in(alloc),
                     None => return Err(LayoutError::NoTargetFile { at: bin.span }),
                 }
             }

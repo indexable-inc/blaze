@@ -117,6 +117,23 @@ pub struct Lock<'a> {
     pub packages: Vec<LockPackage<'a>, Alloc<'a>>,
     /// Every package's id sorted by name, for [`Lock::named`].
     by_name: Vec<LockId, Alloc<'a>>,
+    /// Sorted by name, exact version spelling, source without git commit, then full source.
+    /// Each legal selector is a prefix of this key, including git selectors without a commit.
+    by_entry: Vec<EntryKey<'a>, Alloc<'a>>,
+}
+
+struct EntryKey<'a> {
+    id: LockId,
+    spelling: Text<'a>,
+    /// Find the git fragment once. Short selectors must never rescan a long locked URL.
+    source_base_len: usize,
+}
+
+impl EntryKey<'_> {
+    fn source<'s>(&self, packages: &'s [LockPackage<'_>]) -> (&'s str, &'s str) {
+        let full = packages[self.id.index()].source_text.as_str();
+        (&full[..self.source_base_len], full)
+    }
 }
 
 enum EntryMatch {
@@ -204,6 +221,7 @@ impl<'a> Lock<'a> {
                 Ok(Checksum::Sha256(text_in(sum)))
             };
             let mut packages: Vec<LockPackage<'a>, Alloc<'a>> = Vec::with_capacity_in(count, alloc);
+            let mut by_entry = Vec::with_capacity_in(count, alloc);
             // Each package's dependency entries, as written, read once the packages are all known.
             let mut wanted: Vec<Vec<&str, Alloc<'a>>, Alloc<'a>> = Vec::with_capacity_in(count, alloc);
             // Count forward through packages and then metadata. A line_col per table was quadratic.
@@ -220,10 +238,10 @@ impl<'a> Lock<'a> {
                     }
                     let field = |key: &str| table.get(key).and_then(|it| it.as_str());
                     let Some(name) = field("name") else { return Err(bad(line, "", "has no `name`", "", alloc)) };
-                    let Some(version) = field("version") else { return Err(bad(line, name, "has no `version`", "", alloc)) };
-                    let version = match Version::parse_in(version, blaze_semver::Limits::CARGO, alloc) {
+                    let Some(spelling) = field("version") else { return Err(bad(line, name, "has no `version`", "", alloc)) };
+                    let version = match Version::parse_in(spelling, blaze_semver::Limits::CARGO, alloc) {
                         Ok(version) => version,
-                        Err(_) => return Err(bad(line, name, "has a version that is not semver", version, alloc)),
+                        Err(_) => return Err(bad(line, name, "has a version that is not semver", spelling, alloc)),
                     };
                     let source_text = match table.get("source") {
                         None => "",
@@ -250,6 +268,12 @@ impl<'a> Lock<'a> {
                             }
                         }
                     }
+                    // Strict parsing guarantees the spelling equals Version's display, including build metadata.
+                    by_entry.push(EntryKey {
+                        id: LockId(narrow(packages.len())),
+                        spelling: text_in(spelling),
+                        source_base_len: source_key(source_text).0.len(),
+                    });
                     packages.push(LockPackage {
                         name: text_in(name),
                         version,
@@ -280,7 +304,14 @@ impl<'a> Lock<'a> {
                 }
             }
             by_name.sort_unstable_by(|a, b| packages[a.index()].name.as_str().cmp(packages[b.index()].name.as_str()).then(a.cmp(b)));
-            let mut lock = Lock { format, packages, by_name };
+            by_entry.sort_unstable_by(|a, b| {
+                let left = &packages[a.id.index()];
+                let right = &packages[b.id.index()];
+                left.name.as_str().cmp(right.name.as_str())
+                    .then_with(|| a.spelling.as_str().cmp(b.spelling.as_str()))
+                    .then_with(|| a.source(packages.as_slice()).cmp(&b.source(packages.as_slice())))
+            });
+            let mut lock = Lock { format, packages, by_name, by_entry };
             // Legacy checksums may fill a missing value only for a unique package.
             if let Some(metadata) = root.get("metadata") {
                 for entry in metadata.children() {
@@ -353,14 +384,31 @@ impl<'a> Lock<'a> {
 
     fn select_entry(&self, entry: &str) -> EntryMatch {
         let Some((name, version, source)) = split_entry(entry) else { return EntryMatch::None };
-        let mut hits = self.named(name).filter(|id| {
-            let package = &self.packages[id.index()];
-            version.is_none_or(|v| version_is(&package.version, v)) && source.is_none_or(|s| source_is(&package.source_text, s))
-        });
-        let Some(first) = hits.next() else { return EntryMatch::None };
-        match hits.next() {
-            Some(_) => EntryMatch::Ambiguous,
-            None => EntryMatch::One(first),
+        let wanted = source.map(source_key);
+        let compare = |row: &EntryKey<'a>| {
+            let package = self.package(row.id);
+            let order = package.name.as_str().cmp(name);
+            let Some(version) = version else { return order };
+            let order = order.then_with(|| row.spelling.as_str().cmp(version));
+            let Some((base, full)) = wanted else { return order };
+            order.then_with(|| {
+                let (candidate, written) = row.source(self.packages.as_slice());
+                let order = candidate.cmp(base);
+                if base == full { order } else { order.then_with(|| written.cmp(full)) }
+            })
+        };
+        // Equal prefixes are adjacent. Two hits suffice to establish ambiguity.
+        let start = self.by_entry.partition_point(|row| compare(row).is_lt());
+        let hits = &self.by_entry[start..];
+        match hits.first() {
+            Some(first) if compare(first).is_eq() => {
+                if hits.get(1).is_some_and(|next| compare(next).is_eq()) {
+                    EntryMatch::Ambiguous
+                } else {
+                    EntryMatch::One(first.id)
+                }
+            }
+            Some(_) | None => EntryMatch::None,
         }
     }
 }
@@ -411,32 +459,14 @@ fn split_entry(entry: &str) -> Option<(&str, Option<&str>, Option<&str>)> {
     Some((name, version, source))
 }
 
-/// Whether `version` is the one written as `text`, compared as text so no allocation is made.
-fn version_is(version: &Version<Alloc<'_>>, text: &str) -> bool {
-    use core::fmt::Write;
-    // A version's display is its text; compared piece by piece against `text`.
-    struct Eq<'t> {
-        rest: &'t str,
-        same: bool,
-    }
-    impl Write for Eq<'_> {
-        fn write_str(&mut self, s: &str) -> fmt::Result {
-            match self.rest.strip_prefix(s) {
-                Some(rest) => self.rest = rest,
-                None => self.same = false,
-            }
-            Ok(())
+/// Only git selectors may omit the fragment. Registry fragments remain part of the exact key.
+fn source_key(source: &str) -> (&str, &str) {
+    if source.starts_with("git+") {
+        if let Some((base, _)) = source.split_once('#') {
+            return (base, source);
         }
     }
-    let mut eq = Eq { rest: text, same: true };
-    let _ = write!(eq, "{version}");
-    eq.same && eq.rest.is_empty()
-}
-
-/// Whether a package whose source is written `written` is the one an entry's `(SOURCE)` names:
-/// the same text, or for git the same but for the `#COMMIT` the entry may leave out.
-fn source_is(written: &str, entry: &str) -> bool {
-    written == entry || (written.starts_with("git+") && written.split_once('#').is_some_and(|(before, _)| before == entry))
+    (source, source)
 }
 
 /// `source` as written read, `Path` for none; `None` when it is no source cargo writes.
@@ -543,6 +573,50 @@ source = "git+https://github.com/o/tool?rev=abc123#abc123def456"
         }
         assert_eq!(lock.named("rand").count(), 2);
         assert_eq!(lock.entry("rand"), None, "two packages named rand: an entry by name alone is ambiguous");
+    }
+
+    #[test]
+    fn indexed_selectors_preserve_file_order_and_exact_identity() {
+        use core::fmt::Write;
+
+        const N: usize = 1024;
+        let mut text = std::string::String::from("version = 4\n[[package]]\nname = 'app'\nversion = '1.0.0'\ndependencies = [\n");
+        for i in 0..N {
+            writeln!(text, "'lib 1.0.{i}', 'lib 2.0.0 (git+https://git/{i})',").unwrap();
+        }
+        text.push_str("]\n");
+        for i in (0..N).rev() {
+            writeln!(text, "[[package]]\nname = 'lib'\nversion = '1.0.{i}'").unwrap();
+            writeln!(text, "[[package]]\nname = 'lib'\nversion = '2.0.0'\nsource = 'git+https://git/{i}#fe'").unwrap();
+        }
+        let lock = Lock::read(text.as_bytes(), blaze_own::testing::heap().alloc()).unwrap();
+        assert!(lock.named("lib").map(|id| id.index()).eq(1..=2 * N));
+        assert!(lock.packages[0].deps.iter().map(|id| id.index()).eq(1..=2 * N));
+        assert_eq!(lock.entry("lib"), None);
+        assert_eq!(lock.entry("lib 2.0.0"), None);
+        assert_eq!(lock.entry("lib 1.0.01"), None);
+        assert_eq!(lock.entry("lib 2.0.0 (git+https://git/0#ff)"), None);
+        for i in 0..N {
+            let at = 2 * (N - i);
+            assert_eq!(lock.entry(&std::format!("lib 1.0.{i}")).map(|id| id.index()), Some(at - 1));
+            assert_eq!(lock.entry(&std::format!("lib 2.0.0 (git+https://git/{i}#fe)")).map(|id| id.index()), Some(at));
+        }
+    }
+
+    #[test]
+    fn only_git_commits_can_be_omitted_and_ambiguous_commits_never_win() {
+        use core::fmt::Write;
+
+        let mut text = std::string::String::new();
+        for source in ["git+https://host/repo#b", "registry+https://host/index#c", "git+https://host/repo#a"] {
+            writeln!(text, "[[package]]\nname = 'lib'\nversion = '1.0.0-rc+01'\nsource = '{source}'").unwrap();
+        }
+        let lock = Lock::read(text.as_bytes(), blaze_own::testing::heap().alloc()).unwrap();
+        assert!(matches!(lock.select_entry("lib 1.0.0-rc+01 (git+https://host/repo)"), super::EntryMatch::Ambiguous));
+        assert_eq!(lock.entry("lib 1.0.0-rc+01 (git+https://host/repo#a)"), Some(super::LockId(2)));
+        assert_eq!(lock.entry("lib 1.0.0-rc+01 (registry+https://host/index#c)"), Some(super::LockId(1)));
+        assert_eq!(lock.entry("lib 1.0.0-rc+01 (registry+https://host/index)"), None);
+        assert_eq!(lock.entry("lib 1.0.0-rc (git+https://host/repo#a)"), None);
     }
 
     const LEGACY: [&str; 3] = ["", "version = 1", "version = 2"];

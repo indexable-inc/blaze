@@ -20,6 +20,8 @@ pub enum DbError {
     CorruptSuperblock { lba: u64, reason: &'static str },
     /// A B+Tree, bitmap, or catalog page failed magic, trailer, LBA, or BLAKE3 verification.
     CorruptPage { page: u64, reason: &'static str },
+    /// The physical page belongs to a different generation than the referencing parent.
+    CorruptGeneration { page: u64, expected: u64, actual: u64 },
     /// A packed row (`BZRW01`) or sortable key failed structural decoding.
     CorruptRecord { reason: &'static str },
     /// The persistent catalog failed structural decoding.
@@ -169,6 +171,9 @@ impl fmt::Display for DbError {
             }
             DbError::CorruptPage { page, reason } => {
                 write!(f, "corrupt page at LBA {page}: {reason}")
+            }
+            DbError::CorruptGeneration { page, expected, actual } => {
+                write!(f, "corrupt page at LBA {page}: expected generation {expected}, actual {actual}")
             }
             DbError::CorruptRecord { reason } => write!(f, "corrupt record: {reason}"),
             DbError::CorruptCatalog { reason } => write!(f, "corrupt catalog: {reason}"),

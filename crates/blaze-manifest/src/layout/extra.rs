@@ -8,11 +8,11 @@
 
 use core::fmt;
 
-use blaze_own::{Alloc, String, Vec};
+use blaze_own::{Alloc, BTreeMap, String, Vec};
 use edition::PackageEdition;
 
 use super::raw::{RawExtra, RawPackage};
-use super::{Found, LayoutError, Passing, Span, Text, file, join, within};
+use super::{Found, LayoutError, Passing, Span, TargetIndex, Text, file, join, within};
 
 /// Which of the three kinds a target is; the order is the order targets are listed in.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -225,16 +225,32 @@ impl<'l, 'a> Passing<'l, 'a> {
                 pending = true;
                 continue;
             };
-            let start = out.len();
+            let mut names: BTreeMap<Text<'a>, Span, Alloc<'a>> = BTreeMap::new_in(alloc);
+            let mut roots = BTreeMap::new_in(alloc);
+            let mut duplicates = Vec::new_in(alloc);
             for raw in package.extras.iter().filter(|raw| raw.kind == kind) {
-                match self.written(found, raw, &found_extras.inferred, &found_extras.ambiguous) {
-                    Ok(target) => out.push(target),
+                match self.written(found, raw, &found_extras) {
+                    Ok(target) => {
+                        // Even a later duplicate reserves its root during discovery.
+                        roots.insert(target.root.clone_in(alloc), ());
+                        if let Some(&first) = names.get(target.name.as_str()) {
+                            duplicates.push(RefusedTarget {
+                                kind,
+                                target: target.name,
+                                at: target.span,
+                                why: TargetRefused::Duplicate { first },
+                            });
+                        } else {
+                            names.insert(target.name.clone_in(alloc), target.span);
+                            out.push(target);
+                        }
+                    }
                     Err(refusal) => refused.push(refusal),
                 }
             }
             if auto {
                 for (name, first, second) in found_extras.ambiguous.iter() {
-                    if !out[start..].iter().any(|target| target.name == *name) {
+                    if !names.contains_key(name.as_str()) {
                         refused.push(RefusedTarget {
                             kind,
                             target: name.clone_in(alloc),
@@ -244,11 +260,12 @@ impl<'l, 'a> Passing<'l, 'a> {
                     }
                 }
                 for (name, root) in found_extras.inferred.iter() {
-                    if found_extras.ambiguous.iter().any(|(a, _, _)| a == name) {
+                    if found_extras.conflict(name.as_str()).is_some() {
                         continue;
                     }
-                    let taken = out[start..].iter().any(|target| target.name == *name || target.root == *root);
-                    if !taken {
+                    if !names.contains_key(name.as_str()) && !roots.contains_key(root.as_str()) {
+                        names.insert(name.clone_in(alloc), package.span);
+                        roots.insert(root.clone_in(alloc), ());
                         out.push(ExtraTarget {
                             kind,
                             name: name.clone_in(alloc),
@@ -262,18 +279,8 @@ impl<'l, 'a> Passing<'l, 'a> {
                     }
                 }
             }
-            // One name per kind: two written tables, or `x.rs` beside `x/main.rs`. The first
-            // stays; each later one of its name is refused and left out.
-            let mut at = start + 1;
-            while at < out.len() {
-                match out[start..at].iter().find(|other| other.name == out[at].name).map(|first| first.span) {
-                    Some(first) => {
-                        let second = out.remove_shift(at);
-                        refused.push(RefusedTarget { kind, target: second.name, at: second.span, why: TargetRefused::Duplicate { first } });
-                    }
-                    None => at += 1,
-                }
-            }
+            // Keep duplicate diagnostics after written and auto-discovery refusals.
+            refused.append(&mut duplicates);
         }
         if pending {
             return None;
@@ -286,28 +293,13 @@ impl<'l, 'a> Passing<'l, 'a> {
     /// The targets of `kind` found by their files under the package directory `dir`, each
     /// (name, anchor-relative root) in name-byte order, plus any `.bl`/`.rs` collisions;
     /// `None` while a listing is still to come.
-    fn inferred(&mut self, dir: &str, kind: ExtraKind) -> Option<InferredExtras<'a>> {
+    fn inferred(&mut self, dir: &str, kind: ExtraKind) -> Option<TargetIndex<'a>> {
         let alloc = self.alloc();
         let base = file(dir, kind.dir(), alloc);
-        let mut inferred: Vec<(Text<'a>, Text<'a>), Alloc<'a>> = Vec::new_in(alloc);
-        let mut ambiguous: Vec<(Text<'a>, Text<'a>, Text<'a>), Alloc<'a>> = Vec::new_in(alloc);
+        let mut index = TargetIndex::new(alloc);
         let entries = match self.list(&base)? {
-            None => return Some(InferredExtras { inferred, ambiguous }),
+            None => return Some(index),
             Some(entries) => entries,
-        };
-        let record = |inferred: &mut Vec<(Text<'a>, Text<'a>), Alloc<'a>>,
-                      ambiguous: &mut Vec<(Text<'a>, Text<'a>, Text<'a>), Alloc<'a>>,
-                      name: Text<'a>,
-                      root: Text<'a>| {
-            if let Some((_, existing)) = inferred.iter().find(|(n, _)| *n == name) {
-                if edition::is_bl_file(existing.as_str()) || edition::is_bl_file(root.as_str()) {
-                    if !ambiguous.iter().any(|(n, _, _)| *n == name) {
-                        ambiguous.push((name, existing.clone_in(alloc), root));
-                    }
-                    return;
-                }
-            }
-            inferred.push((name, root));
         };
         let mut pending = false;
         for (name, is_dir) in entries {
@@ -316,7 +308,7 @@ impl<'l, 'a> Passing<'l, 'a> {
             }
             if !*is_dir {
                 if let Some((stem, _)) = edition::strip_source_ext(name) {
-                    record(&mut inferred, &mut ambiguous, String::from_str_in(stem, alloc), file(&base, name, alloc));
+                    index.record(String::from_str_in(stem, alloc), file(&base, name, alloc));
                 }
                 continue;
             }
@@ -328,12 +320,10 @@ impl<'l, 'a> Passing<'l, 'a> {
                     let has_rs = sub_entries.is_some_and(|e| e.iter().any(|(n, d)| n.as_str() == "main.rs" && !*d));
                     match (has_bl, has_rs) {
                         (true, true) => {
-                            if !ambiguous.iter().any(|(n, _, _)| n == name) {
-                                ambiguous.push((name.clone_in(alloc), file(&sub, "main.bl", alloc), file(&sub, "main.rs", alloc)));
-                            }
+                            index.collision(name.clone_in(alloc), file(&sub, "main.bl", alloc), file(&sub, "main.rs", alloc));
                         }
-                        (true, false) => record(&mut inferred, &mut ambiguous, name.clone_in(alloc), file(&sub, "main.bl", alloc)),
-                        (false, true) => record(&mut inferred, &mut ambiguous, name.clone_in(alloc), file(&sub, "main.rs", alloc)),
+                        (true, false) => index.record(name.clone_in(alloc), file(&sub, "main.bl", alloc)),
+                        (false, true) => index.record(name.clone_in(alloc), file(&sub, "main.rs", alloc)),
                         (false, false) => {}
                     }
                 }
@@ -341,7 +331,7 @@ impl<'l, 'a> Passing<'l, 'a> {
         }
         match pending {
             true => None,
-            false => Some(InferredExtras { inferred, ambiguous }),
+            false => Some(index),
         }
     }
 
@@ -354,8 +344,7 @@ impl<'l, 'a> Passing<'l, 'a> {
         &self,
         found: &Found<'l, 'a>,
         raw: &RawExtra<'a>,
-        inferred: &[(Text<'a>, Text<'a>)],
-        ambiguous: &[(Text<'a>, Text<'a>, Text<'a>)],
+        index: &TargetIndex<'a>,
     ) -> Result<ExtraTarget<'a>, RefusedTarget<'a>> {
         let alloc = self.alloc();
         let dir = found.dir.as_str();
@@ -368,14 +357,14 @@ impl<'l, 'a> Passing<'l, 'a> {
         // examples and benches are never built, so its tables are read for shape only.
         let root = match &raw.path {
             None => {
-                if let Some((_, first, second)) = ambiguous.iter().find(|(n, _, _)| n == name) {
+                if let Some((_, first, second)) = index.conflict(name.as_str()) {
                     return refuse(
                         name,
                         TargetRefused::Ambiguous { first: first.clone_in(alloc), second: second.clone_in(alloc) },
                     );
                 }
-                match inferred.iter().find(|(n, _)| n == name) {
-                    Some((_, root)) => root.clone_in(alloc),
+                match index.first(name.as_str()) {
+                    Some(root) => root.clone_in(alloc),
                     None => {
                         let mut path = file(&file(dir, raw.kind.dir(), alloc), name, alloc);
                         path.push_str(".rs");
@@ -408,9 +397,4 @@ impl<'l, 'a> Passing<'l, 'a> {
             required_features: raw.required_features.clone_in(alloc),
         })
     }
-}
-
-struct InferredExtras<'a> {
-    inferred: Vec<(Text<'a>, Text<'a>), Alloc<'a>>,
-    ambiguous: Vec<(Text<'a>, Text<'a>, Text<'a>), Alloc<'a>>,
 }
