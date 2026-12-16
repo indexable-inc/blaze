@@ -145,7 +145,7 @@ pub fn bits_kept(bytes: u64, old: Option<u8>) -> u8 {
     let need = bits_for(bytes);
     match old {
         Some(old) if old >= need && old <= need.saturating_add(2) => old,
-        _ => need,
+        Some(_) | None => need,
     }
 }
 
@@ -225,7 +225,8 @@ pub fn page_for_ask(name: Name, ask: crate::Ask, bits: u8) -> u32 {
     match ask {
         crate::Ask::Readers => readers_slot_page_of(name, bits),
         crate::Ask::Witness => page_of(name, bits),
-        _ => content_page_of(name, bits),
+        crate::Ask::Row | crate::Ask::Cell(_) | crate::Ask::Header | crate::Ask::File
+        | crate::Ask::PlannedKey | crate::Ask::Unsaid => content_page_of(name, bits),
     }
 }
 
@@ -255,7 +256,7 @@ pub fn bits_kept_compact(content_bytes: u64, readers_bytes: u64, old: Option<u8>
     }
     let half = match old.map(|b| b.saturating_sub(1)) {
         Some(prev) if prev >= need && prev <= need.saturating_add(2) => prev.min(max_half),
-        _ => need,
+        Some(_) | None => need,
     };
     half + 1
 }
@@ -474,11 +475,11 @@ pub enum PagesError {
     Unsorted { page: u32, section: &'static str, at: u32 },
     /// An entry on a page its name's bits do not choose.
     Misplaced { page: u32, section: &'static str, name: Name },
-    /// A root whose page count is not `1 << bits`, or whose bits pass the most.
+    /// A count, dictionary index or table reference outside its permitted range.
     Count { page: u32, count: u32 },
     /// A row's observations exceed the engine's supported limit.
     Reads { page: u32, at: u32, count: u32 },
-    /// Applying a page edit would overflow or underflow the claimed directory total.
+    /// An inconsistent or unrepresentable field in a page or answer directory.
     Total { page: u32, field: &'static str },
     /// A page's start table does not delimit its entries: entry `entry`'s start is not where
     /// the one before it ends (or the table does not begin after itself or end at the page's
@@ -536,7 +537,7 @@ impl fmt::Display for PagesError {
             }
             PagesError::Count { page: p, count } => {
                 page(f, *p)?;
-                write!(f, " names {count} pages, not 1 << its bits (pages.rs `decode`)")
+                write!(f, " has an invalid count or index {count}")
             }
             PagesError::Reads { page: p, at, count } => {
                 page(f, *p)?;
@@ -544,7 +545,7 @@ impl fmt::Display for PagesError {
             }
             PagesError::Total { page: p, field } => {
                 page(f, *p)?;
-                write!(f, " contradicts the answer directory's {field}")
+                write!(f, " has invalid or inconsistent {field}")
             }
             PagesError::Starts { page: p, entry } => {
                 page(f, *p)?;
@@ -799,9 +800,9 @@ impl<'p, 'm, 'a> PageBuf<'p, 'm, 'a> {
         index: u32,
         alloc: SharedAlloc<'out>,
         scratch: A,
-    ) -> Option<(SVec<'out, u8>, SVec<'out, (Name, Key)>)> {
+    ) -> Result<Option<(SVec<'out, u8>, SVec<'out, (Name, Key)>)>, PagesError> {
         if self.entries_count() == 0 {
-            return None;
+            return Ok(None);
         }
         let mut combined_readers: Vec<bep7::EntrySource<'_, '_>, A> = Vec::new_in(scratch);
         let base_readers = self.entries.get(READERS).map(|v| v.as_slice()).unwrap_or(&[]);
@@ -811,11 +812,14 @@ impl<'p, 'm, 'a> PageBuf<'p, 'm, 'a> {
             combined_readers.reserve(base_readers.len() + self.merged_readers.len());
             let mut old_iter = base_readers.iter().copied().peekable();
             let mut new_iter = self.merged_readers.iter().copied().peekable();
-            let old_key = |src: bep7::EntrySource<'_, '_>| -> CellId {
+            let old_key = |src: bep7::EntrySource<'_, '_>| -> Result<CellId, PagesError> {
                 match src {
-                    bep7::EntrySource::Existing { dicts, bytes, .. } => dicts.cell_id(view::word(bytes)),
-                    bep7::EntrySource::ReadersNames { id, .. } | bep7::EntrySource::ReadersIds { id, .. } => id,
-                    _ => CellId { of: Name::new(Kind::Units, ContentId([0; 32])), cell: Cell([0; CELL]) },
+                    bep7::EntrySource::Existing { dicts, bytes, .. } => Ok(dicts.cell_id(view::word(bytes))),
+                    bep7::EntrySource::ReadersNames { id, .. } | bep7::EntrySource::ReadersIds { id, .. } => Ok(id),
+                    bep7::EntrySource::RowRef { .. } | bep7::EntrySource::CellVal { .. }
+                    | bep7::EntrySource::OwedCellVal { .. } | bep7::EntrySource::OwedTaskVal { .. }
+                    | bep7::EntrySource::FileFlat(_) | bep7::EntrySource::CauseVal { .. }
+                    | bep7::EntrySource::RecordVal { .. } => Err(PagesError::Total { page: index, field: "reader section" }),
                 }
             };
             loop {
@@ -830,7 +834,7 @@ impl<'p, 'm, 'a> PageBuf<'p, 'm, 'a> {
                         combined_readers.push(bep7::EntrySource::ReadersNames { id, names, blooms });
                     }
                     (Some(old), Some((id, names, blooms))) => {
-                        if old_key(old) < id {
+                        if old_key(old)? < id {
                             old_iter.next();
                             combined_readers.push(old);
                         } else {
@@ -846,8 +850,8 @@ impl<'p, 'm, 'a> PageBuf<'p, 'm, 'a> {
         if let Some(slot) = slices.get_mut(READERS) {
             *slot = readers_slice;
         }
-        let (page, records) = bep7::encode_page_from_sources(bits, index, 0, None, slices, alloc, scratch);
-        if page.is_empty() { None } else { Some((page, records)) }
+        let (page, records) = bep7::encode_page_from_sources(bits, index, 0, None, slices, alloc, scratch)?;
+        Ok(Some((page, records)))
     }
 }
 
@@ -909,7 +913,7 @@ pub struct WholePageBuilt<'a> {
 }
 
 enum WholeBuiltKind<'a> {
-    Page(PageBuiltOut<'a>),
+    Page(Result<PageBuiltOut<'a>, PagesError>),
     TaskChunk {
         chunk_idx: usize,
         key: Key,
@@ -979,7 +983,7 @@ impl PageEncodeJob<'_, '_, '_> {
         alloc: SharedAlloc<'a>,
         scratch: A,
         crc_fn: Option<C>,
-    ) -> PageBuiltOut<'a> {
+    ) -> Result<PageBuiltOut<'a>, PagesError> {
         let is_compact = (self.page_flags & bep7::PAGE_FLAG_TASK_TABLE) != 0;
         let row_blooms = if self.row_blooms_by_reader.is_empty() {
             bep7::RowBlooms::None
@@ -988,16 +992,28 @@ impl PageEncodeJob<'_, '_, '_> {
         };
 
         // 1. Stage `FILES` flat slices into one contiguous scratch arena and compute per-file plan digests.
+        let too_large = PagesError::Total { page: self.index, field: "file members" };
+        let mut total_file_members = 0usize;
+        for &(_, names) in self.files {
+            total_file_members = total_file_members.checked_add(names.len()).ok_or(too_large)?;
+        }
+        // Reject unrepresentable pages before expanding each member into its flat staging form.
+        let wire_members = total_file_members.checked_mul(bep7::FILE_MEMBER_V7).ok_or(too_large)?;
+        let wire_len = self.files.len().checked_mul(bep7::IDX + 4)
+            .and_then(|head| head.checked_add(wire_members)).ok_or(too_large)?;
+        u32::try_from(wire_len).map_err(|_| too_large)?;
+        let staging_len = self.files.len().checked_mul(NAME + 4)
+            .and_then(|head| head.checked_add(total_file_members.checked_mul(FILE_MEMBER)?))
+            .filter(|&n| isize::try_from(n).is_ok()).ok_or(too_large)?;
         let mut file_digests: SVec<'a, (Name, Option<ContentId>)> = Vec::with_capacity_in(self.files.len(), alloc);
-        let total_file_members: usize = self.files.iter().map(|&(_, names)| names.len()).sum();
-        let mut files_arena: Vec<u8, A> =
-            Vec::with_capacity_in(self.files.len() * (NAME + 4) + total_file_members * FILE_MEMBER, scratch);
+        let mut files_arena: Vec<u8, A> = Vec::with_capacity_in(staging_len, scratch);
         let mut file_ranges: Vec<(Name, usize, usize), A> = Vec::with_capacity_in(self.files.len(), scratch);
         for &(&file, names) in self.files {
             let start = files_arena.len();
             files_arena.push(file.kind.wire_byte());
             files_arena.extend_from_slice(&file.subject.0);
-            files_arena.extend_from_slice(&u32::try_from(names.len()).unwrap_or(u32::MAX).to_le_bytes());
+            let count = u32::try_from(names.len()).map_err(|_| too_large)?;
+            files_arena.extend_from_slice(&count.to_le_bytes());
             let mut standing = true;
             for &name in names.iter() {
                 let claim = self
@@ -1231,7 +1247,7 @@ impl PageEncodeJob<'_, '_, '_> {
 
         let slices: [&[bep7::EntrySource<'_, '_>]; SECTIONS] = sections.each_ref().map(|v| v.as_slice());
         let (page, built_records) =
-            bep7::encode_page_from_sources(self.bits, self.index, self.page_flags, self.tasks, slices, alloc, scratch);
+            bep7::encode_page_from_sources(self.bits, self.index, self.page_flags, self.tasks, slices, alloc, scratch)?;
 
         let key = content_key(&page);
         let byte_len = u64::try_from(page.len()).unwrap_or(u64::MAX);
@@ -1242,7 +1258,7 @@ impl PageEncodeJob<'_, '_, '_> {
         } else {
             (Vec::new_in(alloc), Vec::new_in(alloc))
         };
-        PageBuiltOut { index: self.index, byte_len, key, bytes, crc, records, files: file_digests, changed }
+        Ok(PageBuiltOut { index: self.index, byte_len, key, bytes, crc, records, files: file_digests, changed })
     }
 }
 
@@ -1826,7 +1842,8 @@ fn verify_page_jobs(
     }
     for result in built.iter() {
         let pending = match &result.kind {
-            WholeBuiltKind::Page(p) => pages.get_mut(usize::try_from(p.index).map_err(|_| incomplete)?),
+            WholeBuiltKind::Page(Err(error)) => return Err(*error),
+            WholeBuiltKind::Page(Ok(p)) => pages.get_mut(usize::try_from(p.index).map_err(|_| incomplete)?),
             WholeBuiltKind::TaskChunk { chunk_idx, .. } => chunks.get_mut(*chunk_idx),
         };
         if !pending.is_some_and(core::mem::take) {
@@ -1916,7 +1933,7 @@ fn intern_from_collected<'k, 'a>(
         |&cid| {
             let of = match last_of {
                 Some((pn, ptid)) if pn == cid.of => ptid,
-                _ => {
+                Some(_) | None => {
                     let Some(tid) = tasks.id_of(cid.of) else { return };
                     last_of = Some((cid.of, tid));
                     tid
@@ -2336,7 +2353,7 @@ pub fn encode<'a>(kept: &Kept<'_>, last: Option<&Root<'_>>, alloc: SharedAlloc<'
 /// non-empty page in parallel while producing output byte-for-byte identical to serial [`encode`]
 /// (Rule 25).
 ///
-/// Panics on a delta or stored-backed answer, or if an executor returns the wrong jobs.
+/// Panics on a delta, a stored-backed answer, invalid page data or incorrect executor results.
 /// Use [`try_encode_par`] to handle these errors.
 pub fn encode_par<'k, 'm, 'a, 'g, G, FP, F>(
     kept: &'k Kept<'m>,
@@ -2355,7 +2372,7 @@ where
 }
 
 const WHOLE_ANSWER_REQUIRED: &str =
-    "whole-answer encoder called on a delta or stored-backed Answer. Use encode_changes_compact or encode_changes_radix";
+    "whole-answer encoding failed. Use try_encode_par for details or encode_changes_compact or encode_changes_radix for deltas";
 
 /// Like [`encode_par`], returning [`PagesError::Base`] for a delta or stored-backed answer
 /// before any partition, page or radix callback runs. Returns [`PagesError::Total`]
@@ -2639,7 +2656,7 @@ where
     let mut built_chunks: SVec<'a, (usize, Key, SVec<'a, u8>, bool)> = Vec::with_capacity_in(chunk_jobs_count, alloc);
     for one in built_all {
         match one.kind {
-            WholeBuiltKind::Page(p) => built.push(p),
+            WholeBuiltKind::Page(p) => built.push(p?),
             WholeBuiltKind::TaskChunk { chunk_idx, key, bytes, changed } => {
                 built_chunks.push((chunk_idx, key, bytes, changed));
             }
@@ -2664,7 +2681,7 @@ where
         }
     }
 
-    let mut directory = changes::directory(kept, alloc);
+    let mut directory = changes::directory(kept, alloc)?;
     let mut pages: SVec<'a, Key> = Vec::from_elem_in(Key::default(), count, alloc);
     let mut puts: SVec<'a, (Key, SVec<'a, u8>)> = Vec::new_in(alloc);
     let mut page_crcs: SVec<'a, Option<u32>> = Vec::new_in(alloc);
@@ -2835,7 +2852,7 @@ impl<'b> Rd<'b> {
     }
 
     fn tag(&self, byte: u8) -> PagesError {
-        PagesError::Tag { page: self.page, at: self.at.saturating_sub(1) as u32, byte }
+        PagesError::Tag { page: self.page, at: bep7::sat_u32(self.at.saturating_sub(1)), byte }
     }
 
     fn name(&mut self) -> Result<Name, PagesError> {
@@ -2865,7 +2882,7 @@ impl<'b> Rd<'b> {
         let n = self.u32()? as usize;
         match n.checked_mul(width) {
             Some(need) if need <= self.bytes.len() - self.at => Ok(n),
-            _ => Err(PagesError::Short { page: self.page, at: self.bytes.len() as u32 }),
+            Some(_) | None => Err(PagesError::Short { page: self.page, at: bep7::sat_u32(self.bytes.len()) }),
         }
     }
 }
@@ -2875,6 +2892,9 @@ pub fn decode_radix_shard<'a>(sealed: Sealed<'_>, shard: u32, bits: u8, alloc: S
     let bytes = sealed.bytes();
     let mut r = Rd { bytes, at: 0, page: ROOT_PAGE };
     if r.take(4)? != RADIX_SHARD_MAGIC || r.u8()? != bits || r.u32()? != shard {
+        return Err(PagesError::Magic { page: ROOT_PAGE });
+    }
+    if bits <= RADIX_FLAT_MAX_BITS || bits > MOST_BITS || shard >= (1u32 << (bits - RADIX_LEAF_BITS)) {
         return Err(PagesError::Magic { page: ROOT_PAGE });
     }
     if bytes.len() != RADIX_SHARD_BYTES {
@@ -2982,7 +3002,7 @@ pub fn decode_root_with<'a, 'g>(root: Sealed<'_>, get: impl FnMut(Key) -> Got<'g
             page_shards.push(key);
         }
         let radix_cap = nonempty_shards.saturating_mul(u32::try_from(RADIX_LEAF_PAGES).unwrap_or(u32::MAX));
-        if live_pages > radix_cap {
+        if live_pages < nonempty_shards || live_pages > radix_cap {
             return Err(PagesError::Count { page: ROOT_PAGE, count: live_pages });
         }
         changes::read_radix_directory(r, serial, bits, total, live_pages, outlines, compact, task_chunks, page_shards, get, alloc)
@@ -3191,6 +3211,21 @@ pub(crate) fn decode_page_for_test(bytes: &[u8], page: u32, bits: u8) -> Result<
 #[cfg(test)]
 mod codex_regression_tests {
     use super::*;
+
+    #[test]
+    fn radix_leaf_must_belong_to_the_declared_directory() {
+        let alloc = blaze_own::testing::heap().shared();
+        let bits = RADIX_FLAT_MAX_BITS + 1;
+        let count = 1u32 << (bits - RADIX_LEAF_BITS);
+        for (depth, shard, valid) in [(bits, count - 1, true), (bits, count, false), (0, 0, false), (255, 0, false)] {
+            let mut bytes = [0u8; RADIX_SHARD_BYTES];
+            bytes[..4].copy_from_slice(RADIX_SHARD_MAGIC);
+            bytes[4] = depth;
+            bytes[5..9].copy_from_slice(&shard.to_le_bytes());
+            let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("sealed leaf");
+            assert_eq!(decode_radix_shard(sealed, shard, depth, alloc).is_ok(), valid);
+        }
+    }
 
     /// Pages are sized by bytes: tempo's table of 2026-11-17 (65,536 rows, 2.6 GB of pages),
     /// paged by bytes, has pages of at most `PAGE_BYTES` on average (65,536 pages of ~40 KB);
@@ -4581,7 +4616,8 @@ mod codex_regression_tests {
                     crate::Ask::Readers => {
                         self.readers_asks.fetch_add(1, Ordering::Relaxed);
                     }
-                    _ => {}
+                    crate::Ask::Cell(_) | crate::Ask::Header | crate::Ask::File | crate::Ask::PlannedKey
+                    | crate::Ask::Witness | crate::Ask::Unsaid => {}
                 }
                 self.page_at(usize::try_from(page_for_ask(name, ask, self.root.bits)).unwrap_or(usize::MAX))
             }

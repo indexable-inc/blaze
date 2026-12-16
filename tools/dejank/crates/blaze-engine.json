@@ -1,8 +1,8 @@
 {
   "crate": "blaze-engine",
   "status": "dirty",
-  "wave": 2,
-  "last_pr": 3890,
+  "wave": 3,
+  "last_pr": 3929,
   "fixed": [
     {
       "pr": 3890,
@@ -30,24 +30,62 @@
         "crates/blaze-engine/src/ready.rs",
         "crates/blaze-engine/src/task_table.rs"
       ]
+    },
+    {
+      "pr": 3929,
+      "lane": "H71",
+      "severity": "P1",
+      "summary": "Unify Kind wire_byte across blaze-engine and add fallible pages::try_encode_par",
+      "mechanism": "Replaced duplicate 21-tag Kind tables in readers.rs, task_table.rs, pages/bep7.rs and delta_answer.rs with canonical blaze_drive::key::Kind::wire_byte/from_wire_byte; added fallible pages::try_encode_par returning Result<EncodedPar, PagesError> with partition/page job verification while retaining encode_par as a delegating wrapper for existing CLI callers.",
+      "files": [
+        "crates/blaze-engine/src/delta_answer.rs",
+        "crates/blaze-engine/src/pages.rs",
+        "crates/blaze-engine/src/pages/bep7.rs",
+        "crates/blaze-engine/src/pages/headers.rs",
+        "crates/blaze-engine/src/pages/view.rs",
+        "crates/blaze-engine/src/project.rs",
+        "crates/blaze-engine/src/readers.rs",
+        "crates/blaze-engine/src/task_table.rs"
+      ]
+    },
+    {
+      "pr": "H94",
+      "lane": "H94",
+      "severity": "P1",
+      "summary": "Add fallible reader-index APIs (ReaderIndexOverflow + try_*), propagate overflow through Engine/Overlay, and harden (blaze-drive, blaze-engine) wire/page/delta seams",
+      "mechanism": "Added exported ReaderIndexOverflow error and fallible try_write/try_write_reader_batch/try_finish/try_finish_in/try_merge_newer/try_merge_newer_in APIs across ReaderIndex, Paired, Mapped and ReaderEdits while retaining delegating compatibility wrappers; propagated ReaderIndexOverflow via EngineError::ReaderIndex in engine.rs and overlay.rs; hardened BEP9/bep7/changes/headers/view/delta_answer/task_table/project against missing dictionary refs, noncanonical LEB128, sparse bloom loss on rewrite, count/index truncation or saturation, malformed header extents, and inconsistent radix shards.",
+      "files": [
+        "crates/blaze-engine/src/delta_answer.rs",
+        "crates/blaze-engine/src/engine.rs",
+        "crates/blaze-engine/src/lib.rs",
+        "crates/blaze-engine/src/overlay.rs",
+        "crates/blaze-engine/src/pages.rs",
+        "crates/blaze-engine/src/pages/bep7.rs",
+        "crates/blaze-engine/src/pages/changes.rs",
+        "crates/blaze-engine/src/pages/headers.rs",
+        "crates/blaze-engine/src/pages/view.rs",
+        "crates/blaze-engine/src/project.rs",
+        "crates/blaze-engine/src/readers.rs",
+        "crates/blaze-engine/src/task_table.rs"
+      ]
     }
   ],
   "open": [
     {
       "severity": "P1",
-      "summary": "Make pages::encode_par (and encode/encode_inner) return Result<_, PagesError> like encode_compact_par instead of panicking on encoding errors",
+      "summary": "Switch crates/blaze-cli/src/engine_answer.rs (and remaining callers) from pages::encode_par to fallible pages::try_encode_par (added in #3929) and retire the panicking wrapper",
       "files": [
         "crates/blaze-engine/src/pages.rs"
       ],
-      "blocked_by": "Cross-crate caller API update required in crates/blaze-cli/src/engine_answer.rs (and engine tests)."
+      "blocked_by": "Cross-crate caller migration required in crates/blaze-cli/src/engine_answer.rs."
     },
     {
       "severity": "P1",
-      "summary": "Convert 31-bit reader-ID and u32 cell-index overflow assertions in readers.rs (Paired/ReaderIndex/merge_compact_edits) into fallible Result errors",
+      "summary": "Migrate remaining external callers off the infallible ReaderIndex/ReaderEdits compatibility wrappers onto the fallible try_* / ReaderIndexOverflow APIs (added in H94) and retire panicking wrappers",
       "files": [
         "crates/blaze-engine/src/readers.rs"
       ],
-      "blocked_by": "Cross-crate ReaderIndex trait and caller API update required across blaze-engine and blaze-cli callers."
+      "blocked_by": "Cross-crate caller migration required across blaze-cli and test/sim helpers."
     },
     {
       "severity": "P2",
@@ -61,10 +99,10 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Core sans-IO incremental execution engine over blaze-own and blaze-id; intra-crate P0/P1 invariants hardened in #3890 (H17), leaving 2 cross-crate caller-API P1s (encode_par, readers.rs) and the v1 sim-kept.tapes refresh note from #3885."
+    "notes": "Core sans-IO incremental execution engine over blaze-own and blaze-id; intra-crate P0/P1 invariants hardened in #3890 (H17), canonical Kind::wire_byte + fallible try_encode_par landed in #3929 (H71), and fallible ReaderIndexOverflow/try_* reader-index APIs + (blaze-drive, blaze-engine) seam hardening landed in H94. Remaining open items are downstream caller migrations off the compatibility wrappers and the v1 sim-kept.tapes refresh from #3885."
   },
   "conclusions": [
-    "Bounded reader-index pages prevent seal OOM (#3837), and Wave-2 intra-crate engine/scheduler/code-pool/delta/overlay/page invariants are hardened (#3890).",
-    "Two cross-crate caller-API P1s remain open (fallible pages::encode_par and fallible readers.rs overflow errors across blaze-cli/engine callers), plus refreshing crates/blaze-engine/sim-kept.tapes from v1 to blaze-sim v4 (#3885)."
+    "Bounded reader-index pages prevent seal OOM (#3837), Wave-2 intra-crate invariants are hardened (#3890), Kind::wire_byte + try_encode_par landed (#3929), and fallible ReaderIndexOverflow try_* APIs + (blaze-drive, blaze-engine) seam hardening landed (H94).",
+    "Remaining open work: migrate blaze-cli callers to try_encode_par and try_* reader-index APIs so compatibility wrappers can be retired, plus refresh crates/blaze-engine/sim-kept.tapes from v1 to blaze-sim v4 (#3885)."
   ]
 }

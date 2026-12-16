@@ -307,6 +307,13 @@ pub struct DeltaRow {
     pub by_cell: CapVec<u32>,
 }
 
+// Check both columns before copying the inputs or reserving the encoded buffer.
+fn row_counts(defines: usize, reads: usize) -> Result<(u32, u32), DeltaCodecError> {
+    let defines = u32::try_from(defines).map_err(|_| DeltaCodecError::CountOverflow { what: "row defines" })?;
+    let reads = u32::try_from(reads).map_err(|_| DeltaCodecError::CountOverflow { what: "row reads" })?;
+    Ok((defines, reads))
+}
+
 impl DeltaRow {
     /// Builds a [`DeltaRow`] from its metadata, defines, and reads, sorting `defines` and
     /// building `by_cell` for O(log reads) binary search.
@@ -324,6 +331,7 @@ impl DeltaRow {
         reads_in: &[(CellId, ContentId)],
         alloc: Alloc<'_>,
     ) -> Result<Self, DeltaCodecError> {
+        row_counts(defines_in.len(), reads_in.len())?;
         let mut defines = LinearGuard::new(
             with alloc = alloc { CapVec::with_capacity(defines_in.len()) },
             |v: CapVec<(Cell, ContentId)>| v.drop_with(alloc),
@@ -388,8 +396,13 @@ impl DeltaRow {
     }
 
     /// Projects this delta row onto the [`LastRow`] header expected by [`LastAnswer::row`].
-    pub fn to_last_row(&self) -> LastRow {
-        LastRow {
+    /// Returns a capacity error if either column exceeds the header's 32-bit count.
+    pub fn to_last_row(&self) -> Result<LastRow, LastError> {
+        let (defines, reads) = row_counts(self.defines.len(), self.reads.len())
+            .map_err(|_| LastError::Answer(blaze_answer::AnswerError::Cap {
+                what: "BED8 row defines or reads", cap: u64::from(u32::MAX),
+            }))?;
+        Ok(LastRow {
             key: self.key,
             out: self.out,
             serial: self.serial,
@@ -398,9 +411,9 @@ impl DeltaRow {
             source: self.source,
             flags: self.flags,
             findings: self.findings,
-            reads: u32::try_from(self.reads.len()).unwrap_or(u32::MAX),
-            defines: u32::try_from(self.defines.len()).unwrap_or(u32::MAX),
-        }
+            reads,
+            defines,
+        })
     }
 
     /// Binary-searches `self.by_cell` for `cell` in `O(log reads)`.
@@ -438,17 +451,14 @@ impl<'a> DropWith<Alloc<'a>> for DeltaRow {
 }
 
 fn build_read_index(reads: &[(CellId, ContentId)], alloc: Alloc<'_>) -> Result<CapVec<u32>, DeltaCodecError> {
-    if u32::try_from(reads.len()).is_err() {
-        return Err(DeltaCodecError::CountOverflow { what: "row reads" });
-    }
+    let count = u32::try_from(reads.len()).map_err(|_| DeltaCodecError::CountOverflow { what: "row reads" })?;
     let mut order = LinearGuard::new(
         with alloc = alloc { CapVec::with_capacity(reads.len()) },
         |v: CapVec<u32>| v.drop_with(alloc),
     );
     with alloc = alloc {
-        for idx in 0..reads.len() {
-            let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
-            order.push(idx_u32);
+        for idx in 0..count {
+            order.push(idx);
         }
     }
     order.as_mut_slice().sort_unstable_by(|&a, &b| {
@@ -1490,7 +1500,7 @@ impl<L: LastAnswer<Task = Name, Cell = CellId>> LastAnswer for DeltaAnswerView<'
         match self.index.row(task) {
             Some(RowOverride::Retired) => Ok(None),
             Some(RowOverride::Updated { delta_idx, row_idx }) => {
-                Ok(Some(self.delta_row(delta_idx, row_idx).to_last_row()))
+                self.delta_row(delta_idx, row_idx).to_last_row().map(Some)
             }
             None => self.base.row(task),
         }
@@ -1993,6 +2003,7 @@ fn validate_delta_sections(
         }
     }
     for row in updated {
+        row_counts(row.defines.len(), row.reads.len())?;
         if row.defines.as_slice().windows(2).any(|w| w[0].0 >= w[1].0) {
             return Err(DeltaCodecError::UnsortedOrDuplicate { what: "row defines" });
         }
@@ -2061,31 +2072,6 @@ fn estimate_encoded_bytes(record: &DeltaRecord) -> usize {
     bytes
 }
 
-fn stage_to_u8(stage: Stage) -> u8 {
-    match stage {
-        Stage::Units => 0,
-        Stage::Scripts => 1,
-        Stage::Outlines => 2,
-        Stage::Names => 3,
-        Stage::Heads => 4,
-        Stage::Bodies => 5,
-        Stage::Lints => 6,
-    }
-}
-
-fn stage_from_u8(byte: u8) -> Result<Stage, DeltaCodecError> {
-    match byte {
-        0 => Ok(Stage::Units),
-        1 => Ok(Stage::Scripts),
-        2 => Ok(Stage::Outlines),
-        3 => Ok(Stage::Names),
-        4 => Ok(Stage::Heads),
-        5 => Ok(Stage::Bodies),
-        6 => Ok(Stage::Lints),
-        found => Err(DeltaCodecError::InvalidStage { byte: found }),
-    }
-}
-
 fn put_name(out: &mut CapVec<u8>, name: Name) using alloc: Alloc<'_> {
     out.push(name.kind.wire_byte());
     out.extend_from_slice(&name.subject.0);
@@ -2097,16 +2083,14 @@ fn put_cell_id(out: &mut CapVec<u8>, cell: &CellId) using alloc: Alloc<'_> {
 }
 
 fn put_delta_row(out: &mut CapVec<u8>, row: &DeltaRow) -> Result<(), DeltaCodecError> using alloc: Alloc<'_> {
-    let defines_len = u32::try_from(row.defines.len())
-        .map_err(|_| DeltaCodecError::CountOverflow { what: "row defines" })?;
-    let reads_len = u32::try_from(row.reads.len())
-        .map_err(|_| DeltaCodecError::CountOverflow { what: "row reads" })?;
+    let (defines_len, reads_len) = row_counts(row.defines.len(), row.reads.len())?;
 
     put_name(out, row.name);
     out.extend_from_slice(&row.key.0.0);
     out.extend_from_slice(&row.out.0);
     out.extend_from_slice(&row.serial.0.to_le_bytes());
-    out.push(stage_to_u8(row.phase.stage));
+    // Same stage discriminant and Stage::ALL order as the base answer.
+    out.push(u8::try_from(row.phase.stage.index()).expect("Stage::ALL fits the one-byte stage field"));
     out.extend_from_slice(&row.phase.wave.to_le_bytes());
     put_name(out, row.file);
     out.extend_from_slice(&row.source.0);
@@ -2235,7 +2219,8 @@ fn take_delta_row(bytes: &[u8], cursor: &mut usize, alloc: Alloc<'_>) -> Result<
     let key = Key(ContentId(take_array32(bytes, cursor)?));
     let out = ContentId(take_array32(bytes, cursor)?);
     let serial = Serial(take_u64_le(bytes, cursor)?);
-    let stage = stage_from_u8(take_u8(bytes, cursor)?)?;
+    let byte = take_u8(bytes, cursor)?;
+    let stage = Stage::ALL.get(usize::from(byte)).copied().ok_or(DeltaCodecError::InvalidStage { byte })?;
     let wave = take_u16_le(bytes, cursor)?;
     let phase = Phase::new(stage, wave);
     let file = take_name(bytes, cursor)?;
@@ -2312,6 +2297,38 @@ mod tests {
         let mut raw = [0u8; 16];
         raw.copy_from_slice(&h[..16]);
         Cell(raw)
+    }
+
+    #[test]
+    fn bed8_cell_ids_use_drive_kind_tags_and_reject_unassigned_bytes() {
+        let h = heap();
+        let alloc = h.alloc();
+        for kind in Kind::ALL {
+            let mut bytes = guarded_column::<u8>(CELL_ID_BYTES, alloc);
+            let of = Name::new(kind, ContentId([0x5a; 32]));
+            let id = CellId { of, cell: test_cell(17) };
+            with alloc = alloc { put_cell_id(&mut bytes, &id); }
+            assert_eq!(bytes.as_slice()[0], kind.wire_byte());
+            assert_eq!(&bytes.as_slice()[1..NAME_BYTES], &of.subject.0);
+            assert_eq!(&bytes.as_slice()[NAME_BYTES..], &id.cell.0);
+            let mut cursor = 0;
+            assert_eq!(take_cell_id(bytes.as_slice(), &mut cursor), Ok(id));
+            assert_eq!(cursor, CELL_ID_BYTES);
+            for byte in [0, u8::MAX] {
+                bytes.as_mut_slice()[0] = byte;
+                let mut cursor = 0;
+                assert_eq!(take_cell_id(bytes.as_slice(), &mut cursor), Err(DeltaCodecError::InvalidKind { byte }));
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn bed8_row_counts_reject_overflow_before_allocation() {
+        let max = usize::try_from(u32::MAX).expect("64-bit usize");
+        assert_eq!(row_counts(max, max), Ok((u32::MAX, u32::MAX)));
+        assert_eq!(row_counts(max + 1, 0), Err(DeltaCodecError::CountOverflow { what: "row defines" }));
+        assert_eq!(row_counts(0, max + 1), Err(DeltaCodecError::CountOverflow { what: "row reads" }));
     }
 
     fn build_base_answer<'a>(
@@ -2474,6 +2491,12 @@ mod tests {
         assert_eq!(decoded.delta_depth, 1);
         assert_eq!(decoded.updated_rows.len(), 3);
         assert_eq!(decoded.retired_row_ids.len(), 2);
+        let result = with alloc = alloc { decoded.encode() };
+        let reencoded = match result {
+            Ok(bytes) => guard_column(bytes, alloc),
+            Err(err) => panic!("re-encode canonical BED8 failed: {err}"),
+        };
+        assert_eq!(reencoded.as_slice(), encoded_bytes);
 
         let mut corrupted = LinearGuard::new(
             with alloc = alloc { CapVec::from_slice(encoded_bytes) },

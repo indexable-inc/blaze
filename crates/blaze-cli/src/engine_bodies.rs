@@ -9620,43 +9620,17 @@ struct BodyGauge<'c> {
     clock: &'c Clock,
 }
 
-const fn kind_to_u8(kind: Kind) -> u8 {
-    match kind {
-        Kind::Units => 1,
-        Kind::UnitGraph => 2,
-        Kind::Fetch => 3,
-        Kind::FileItems => 4,
-        Kind::ModuleScope => 5,
-        Kind::Group => 6,
-        Kind::Expansion => 7,
-        Kind::Signature => 8,
-        Kind::ImplBucket => 9,
-        Kind::BodyCheck => 10,
-        Kind::Code => 11,
-        Kind::Test => 12,
-        Kind::CrateScope => 13,
-        Kind::MacroModule => 14,
-        Kind::Surface => 15,
-        Kind::Owners => 16,
-        Kind::Script => 17,
-        Kind::Links => 18,
-        Kind::Native => 19,
-        Kind::Given => 20,
-        Kind::Lint => 21,
-    }
-}
-
 #[inline]
 fn placed_cell_of(id: CellId) -> PlacedCell {
-    PlacedCell { kind: kind_to_u8(id.of.kind), subject: id.of.subject.0, cell: id.cell.0 }
+    PlacedCell { kind: id.of.kind.wire_byte(), subject: id.of.subject.0, cell: id.cell.0 }
 }
 
 /// Only the body keyer produces these tags. The bulk widening probe is metadata and
 /// must never reach the recorder as a dependency.
 #[inline]
-fn retained_cell_id(placed: PlacedCell) -> CellId {
-    let kind = Kind::from_u8(placed.kind).expect("invalid retained body read kind");
-    CellId { of: Name::new(kind, ContentId(placed.subject)), cell: Cell(placed.cell) }
+fn retained_cell_id(placed: PlacedCell) -> Result<CellId, EvalReadError> {
+    let kind = Kind::from_wire_byte(placed.kind).ok_or(EvalReadError::InvalidKind(placed.kind))?;
+    Ok(CellId { of: Name::new(kind, ContentId(placed.subject)), cell: Cell(placed.cell) })
 }
 
 /// A graph cell can certify both names and impls. A scope record can only certify
@@ -10164,7 +10138,7 @@ impl ReadKeyer for BodyReadKeyer<'_, '_, '_, '_, '_, '_, '_> {
         {
             // The cached policy belongs to the stretch, even before any entry has a widener.
             return Ok((!self.fine_buckets).then(|| ImplShelf::encode_widen_limits(
-                kind_to_u8(Kind::ImplBucket),
+                Kind::ImplBucket.wire_byte(),
                 FOREIGN_IMPL_WIDEN_THRESHOLD,
                 OWN_IMPL_WIDEN_THRESHOLD,
             )));
@@ -10186,12 +10160,13 @@ impl ReadKeyer for BodyReadKeyer<'_, '_, '_, '_, '_, '_, '_> {
             cell
         };
         if !self.fine_buckets
-            && placed.kind == kind_to_u8(Kind::ImplBucket)
+            && placed.kind == Kind::ImplBucket.wire_byte()
             && placed.subject != ABSENT.0
-            && let Some(widener) = self.impl_widener
         {
-            let of = Name::new(Kind::ImplBucket, ContentId(placed.subject));
-            placed.cell = widener.borrow_mut().observe(of, placed.cell).0;
+            if let Some(widener) = self.impl_widener {
+                let of = Name::new(Kind::ImplBucket, ContentId(placed.subject));
+                placed.cell = widener.borrow_mut().observe(of, placed.cell).0;
+            }
         }
         Ok(Some(placed))
     }
@@ -12059,7 +12034,7 @@ where
                 // A deduplicated read's raw representative can vary with offer order.
                 // Only unplaced reads still need source or table lookup.
                 let mut resolve = |key, placement: Option<PlacedCell>| match placement {
-                    Some(cell) => Ok(Some(retained_cell_id(cell))),
+                    Some(cell) => retained_cell_id(cell).map(Some),
                     None => EvalReadError::place(key, &mut ids, opened.records, shared.heads, frozen_scope, shared.plants.fine_buckets, interface_own),
                 };
                 match result {
@@ -12127,7 +12102,9 @@ where
                                     scope_required = true;
                                     said = Some(match error {
                                         EvalReadError::Id(error) => Said::Task(error),
-                                        other => Said::Refused(other.words(&group.crates.opened(shared.by_need, g), g)),
+                                        other @ (EvalReadError::Full(_) | EvalReadError::InvalidKind(_) | EvalReadError::Text(_)) => {
+                                            Said::Refused(other.words(&group.crates.opened(shared.by_need, g), g))
+                                        }
                                     });
                                     break;
                                 }
@@ -12285,7 +12262,10 @@ where
                                                 with alloc = w { reads.push(id); }
                                             }
                                             Ok(None) => {}
-                                            Err(_) => { scope_required = true; break; }
+                                            Err(EvalReadError::Full(_) | EvalReadError::Id(_) | EvalReadError::InvalidKind(_) | EvalReadError::Text(_)) => {
+                                                scope_required = true;
+                                                break;
+                                            }
                                         }
                                     }
                                 }
@@ -13204,6 +13184,7 @@ struct EvalReads<'a> {
 enum EvalReadError {
     Full(blaze_ladder::front2::tables::recorder::ReadsFull),
     Id(TaskError),
+    InvalidKind(u8),
     Text(crate::engine_head_consts::Unplaced),
 }
 
@@ -13235,6 +13216,7 @@ impl EvalReadError {
         match self {
             Self::Full(full) => leak(g, format_args!("its constants' evaluation at the seed read too much: {full}")),
             Self::Id(error) => leak(g, format_args!("a names read of its constants' evaluation at the seed: {error}")),
+            Self::InvalidKind(tag) => leak(g, format_args!("a retained body read has an invalid task kind byte {tag}")),
             Self::Text(unplaced) => {
                 let shown = crate::engine_head_consts::UnplacedIn { unplaced, crates };
                 leak(g, format_args!("its constants' evaluation at the seed read a text no crate of its scope holds: {shown}"))
@@ -14974,7 +14956,11 @@ mod worker_frame_caps_tests {
     fn retained_body_cells_preserve_kind_subject_and_cell() {
         for kind in Kind::ALL {
             let id = CellId { of: Name::new(kind, ContentId([0x84; 32])), cell: Cell([0x13; 16]) };
-            assert_eq!(retained_cell_id(placed_cell_of(id)), id);
+            assert!(matches!(retained_cell_id(placed_cell_of(id)), Ok(decoded) if decoded == id));
+        }
+        for kind in [0, 22, u8::MAX] {
+            let placed = PlacedCell { kind, subject: [0; 32], cell: [0; 16] };
+            assert!(matches!(retained_cell_id(placed), Err(EvalReadError::InvalidKind(tag)) if tag == kind));
         }
     }
 
@@ -15449,7 +15435,7 @@ mod worker_frame_caps_tests {
             // 20 distinct Impls buckets in workspace member `app`.
             for seq in 0..20u32 {
                 let placed = record_with_keyer(&keyer, tables, &recorder, TableRead::Impls { krate: member_k16, bucket: bucket16(seq) });
-                assert!(matches!(placed, Ok(Some(cell)) if cell.kind == kind_to_u8(Kind::ImplBucket)));
+                assert!(matches!(placed, Ok(Some(cell)) if cell.kind == Kind::ImplBucket.wire_byte()));
             }
             // 15 distinct Head reads in workspace member `app`: must return `Ok(None)` so raw item
             // keys stay intact for `Owners::place`.
@@ -15467,16 +15453,16 @@ mod worker_frame_caps_tests {
                     &recorder,
                     TableRead::Names(NameCell::Binding { module: item_in_crate(member_key, 1), name: CellKey(name_bytes) }),
                 );
-                assert!(matches!(placed, Ok(Some(cell)) if cell.kind == kind_to_u8(Kind::CrateScope)));
+                assert!(matches!(placed, Ok(Some(cell)) if cell.kind == Kind::CrateScope.wire_byte()));
             }
             // 10 distinct Item reads in workspace member `app`.
             for seq in 0..10u32 {
                 let placed = record_with_keyer(&keyer, tables, &recorder, TableRead::Names(NameCell::Item { key: item_in_crate(member_key, seq) }));
-                assert!(matches!(placed, Ok(Some(cell)) if cell.kind == kind_to_u8(Kind::CrateScope)));
+                assert!(matches!(placed, Ok(Some(cell)) if cell.kind == Kind::CrateScope.wire_byte()));
             }
             // 1 Root read in workspace member `app`.
             let placed = record_with_keyer(&keyer, tables, &recorder, TableRead::Names(NameCell::Root { krate: member_key.prefix() }));
-            assert!(matches!(placed, Ok(Some(cell)) if cell.kind == kind_to_u8(Kind::CrateScope)));
+            assert!(matches!(placed, Ok(Some(cell)) if cell.kind == Kind::CrateScope.wire_byte()));
 
             assert_eq!(frozen_seen.count_ones(), 0, "member reads must never touch frozen_seen");
             assert_eq!(keyer.frozen_collapsed(), 0, "member reads must never collapse");
@@ -15695,7 +15681,7 @@ mod worker_frame_caps_tests {
             let probe = keyer.bulk_key(tables, TableRead::Impls { krate: [0; 16], bucket: ImplShelf::WIDEN_PROBE });
             assert_eq!(
                 probe.ok().flatten().and_then(ImplShelf::decode_widen_limits),
-                Some((kind_to_u8(Kind::ImplBucket), FOREIGN_IMPL_WIDEN_THRESHOLD, OWN_IMPL_WIDEN_THRESHOLD)),
+                Some((Kind::ImplBucket.wire_byte(), FOREIGN_IMPL_WIDEN_THRESHOLD, OWN_IMPL_WIDEN_THRESHOLD)),
             );
 
             // 200 distinct impl buckets x 50 non-frozen workspace crates = 10,000 offers.
@@ -15703,7 +15689,7 @@ mod worker_frame_caps_tests {
                 let b = bucket16(seq);
                 for key in keys.iter() {
                     let placed = record_with_keyer(&keyer, tables, &recorder, TableRead::Impls { krate: krate16(*key), bucket: b });
-                    assert!(matches!(placed, Ok(Some(cell)) if cell.kind == kind_to_u8(Kind::ImplBucket)));
+                    assert!(matches!(placed, Ok(Some(cell)) if cell.kind == Kind::ImplBucket.wire_byte()));
                 }
             }
         }
@@ -16312,7 +16298,7 @@ mod worker_frame_caps_tests {
         let widener = core::cell::RefCell::new(ImplBucketWidener::new(None, alloc));
         let keyer = BodyReadKeyer::new(&grains, &scope, &seen, false, &mut ids);
         let probe = TableRead::Impls { krate: [0; 16], bucket: ImplShelf::WIDEN_PROBE };
-        let policy = ImplShelf::encode_widen_limits(kind_to_u8(Kind::ImplBucket), FOREIGN_IMPL_WIDEN_THRESHOLD, OWN_IMPL_WIDEN_THRESHOLD);
+        let policy = ImplShelf::encode_widen_limits(Kind::ImplBucket.wire_byte(), FOREIGN_IMPL_WIDEN_THRESHOLD, OWN_IMPL_WIDEN_THRESHOLD);
         assert_eq!(keyer.bulk_key(tables, probe).ok(), Some(Some(policy)));
         let keyer = keyer.with_impl_widener(&widener);
         assert_eq!(keyer.bulk_key(tables, probe).ok(), Some(Some(policy)));

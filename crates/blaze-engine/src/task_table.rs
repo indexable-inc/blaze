@@ -34,13 +34,14 @@
 
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{KINDS, Key, Kind, Name, content_key};
-use blaze_hash::{DigestKey, DigestState, Map, MapOpts, digest_word, fold_part};
+use blaze_hash::{DigestKey, DigestState, Map, MapOpts, fold_part};
 use blaze_hash::hash_map::Entry;
 use blaze_id::ContentId;
 use blaze_own::{SharedAlloc, Vec};
 
 use crate::engine::{CellId, SVec};
 use crate::pages::{Got, PagesError, ROOT_PAGE, Sealed};
+use crate::readers::NameKey;
 
 /// Magic bytes identifying a `TaskTable` + `CellTable` chunk record (`BEXT` is rejected cleanly).
 pub const TASK_CHUNK_MAGIC: &[u8; 4] = b"BEX2";
@@ -121,16 +122,6 @@ pub enum TaskTablePlant {
     /// Reuses a tombstoned `TaskId` slot for a newly interned `Name` instead of appending a fresh
     /// id, allowing stale references to the retired `TaskId` to silently alias the new task.
     StaleTaskIdReuse,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct NameKey(Name);
-
-impl DigestKey for NameKey {
-    #[inline(always)]
-    fn digest_word(&self) -> u64 {
-        fold_part(digest_word(&self.0.subject.0), u64::from(self.0.kind.wire_byte()))
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -325,12 +316,12 @@ impl<'a> TaskChunk<'a> {
             bytes.get(12).copied().unwrap_or(0),
             bytes.get(13).copied().unwrap_or(0),
         ]);
-        let pad_u16 = u16::from_le_bytes([
-            bytes.get(14).copied().unwrap_or(0),
-            bytes.get(15).copied().unwrap_or(0),
-        ]);
-        if pad_u16 != 0 {
-            return Err(PagesError::Tag { page: ROOT_PAGE, at: 14, byte: bytes.get(14).copied().unwrap_or(0) });
+        for offset in [14u8, 15] {
+            let at = u32::from(offset);
+            let byte = *bytes.get(usize::from(offset)).ok_or(PagesError::Short { page: ROOT_PAGE, at })?;
+            if byte != 0 {
+                return Err(PagesError::Tag { page: ROOT_PAGE, at, byte });
+            }
         }
         let count = usize::from(count_u16);
         let cell_count = usize::from(cell_count_u16);
@@ -774,9 +765,7 @@ impl<'a> TaskTable<'a> {
         for (c_idx, chunk) in self.chunks.iter().take(self.task_chunks_len).enumerate() {
             let take = chunk.names.len().min(limit.saturating_sub(seen));
             for slot in 0..take {
-                if let Some(name) = chunk.get(slot)
-                    && let Some(id) = TaskId::from_parts(c_idx, slot)
-                {
+                if let (Some(name), Some(id)) = (chunk.get(slot), TaskId::from_parts(c_idx, slot)) {
                     let _prev = self.name_to_id.insert(NameKey(name), id);
                 }
             }
@@ -922,17 +911,14 @@ impl<'a> TaskTable<'a> {
         if names.is_empty() {
             return Ok(());
         }
-        if self.task_chunks_len == 0
-            && self.plant == TaskTablePlant::None
-            && let Some(count_u32) = crate::pages::bep7::opt_u32(names.len())
+        if let (0, TaskTablePlant::None, Some(count_u32)) =
+            (self.task_chunks_len, self.plant, crate::pages::bep7::opt_u32(names.len()))
         {
             let mut kind_counts = [0u32; KINDS];
             let mut strictly_ascending = true;
             let mut prev: Option<Name> = None;
             for &name in names.iter() {
-                if let Some(p) = prev
-                    && name <= p
-                {
+                if prev.is_some_and(|p| name <= p) {
                     strictly_ascending = false;
                     break;
                 }
@@ -1165,7 +1151,7 @@ impl<'a> TaskTable<'a> {
         for &cid in cell_ids.iter() {
             let of = match last_of {
                 Some((pn, ptid)) if pn == cid.of => ptid,
-                _ => {
+                Some(_) | None => {
                     let Some(tid) = self.id_of(cid.of) else { continue };
                     last_of = Some((cid.of, tid));
                     tid
@@ -1271,9 +1257,7 @@ impl<'a> TaskTable<'a> {
         if let Some(id) = self.lookup_sorted_task(name) {
             let c_idx = id.chunk_index();
             let slot = id.slot_index();
-            if let Some(chunk) = self.chunks.get_mut(c_idx)
-                && !chunk.is_tombstoned(slot)
-            {
+            if let Some(chunk) = self.chunks.get_mut(c_idx).filter(|chunk| !chunk.is_tombstoned(slot)) {
                 chunk.set_tombstone(slot);
                 chunk.live_count = chunk.live_count.saturating_sub(1);
                 chunk.dirty = true;
@@ -1285,9 +1269,7 @@ impl<'a> TaskTable<'a> {
         let id = self.name_to_id.remove(&key)?;
         let c_idx = id.chunk_index();
         let slot = id.slot_index();
-        if let Some(chunk) = self.chunks.get_mut(c_idx)
-            && !chunk.is_tombstoned(slot)
-        {
+        if let Some(chunk) = self.chunks.get_mut(c_idx).filter(|chunk| !chunk.is_tombstoned(slot)) {
             chunk.set_tombstone(slot);
             chunk.live_count = chunk.live_count.saturating_sub(1);
             chunk.dirty = true;
@@ -1714,6 +1696,46 @@ impl<'a> TaskTable<'a> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn task_chunk_reports_the_nonzero_reserved_byte() {
+        let alloc = blaze_own::testing::heap().shared();
+        for offset in [14u8, 15] {
+            let (_, mut bytes) = TaskChunk::new_in(0, alloc).encode(alloc);
+            bytes[usize::from(offset)] = 0x80;
+            let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("hashed");
+            assert_eq!(
+                TaskChunk::decode(sealed, 0, alloc).err(),
+                Some(PagesError::Tag { page: ROOT_PAGE, at: u32::from(offset), byte: 0x80 })
+            );
+        }
+    }
+
+    #[test]
+    fn task_chunk_round_trips_all_kinds_and_rejects_unknown_tags() {
+        let alloc = blaze_own::testing::heap().shared();
+        let mut chunk = TaskChunk::new_in(0, alloc);
+        for kind in Kind::ALL {
+            chunk.names.push(Name::new(kind, ContentId([7; 32])));
+            chunk.live_count += 1;
+        }
+        let (key, mut bytes) = chunk.encode(alloc);
+        let sealed = Sealed::hashed(key, &bytes).expect("hashed");
+        let decoded = TaskChunk::decode(sealed, 0, alloc).expect("decode all kinds");
+        let start = TASK_CHUNK_HEAD + TOMBSTONE_BYTES;
+        for (slot, kind) in Kind::ALL.iter().copied().enumerate() {
+            assert_eq!(bytes[start + slot * NAME_BYTES], kind.wire_byte());
+            assert_eq!(decoded.get(slot), chunk.get(slot));
+        }
+        for byte in [0, 0xff] {
+            bytes[start] = byte;
+            let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("hashed");
+            assert_eq!(
+                TaskChunk::decode(sealed, 0, alloc).err(),
+                Some(PagesError::Tag { page: ROOT_PAGE, at: u32::try_from(start).expect("name offset"), byte })
+            );
+        }
+    }
+
     /// Previous persisted `TaskTable` chunk magic (`BEXT`) is rejected cleanly (rule 26 / `layouts.txt`).
     #[test]
     fn previous_task_chunk_magic_bext_is_rejected() {
@@ -2052,7 +2074,7 @@ mod tests {
         for cid in cell_ids.iter() {
             let of = match last_of {
                 Some((pn, ptid)) if pn == cid.of => ptid,
-                _ => {
+                Some(_) | None => {
                     let tid = inc.id_of(cid.of).expect("id_of");
                     last_of = Some((cid.of, tid));
                     tid

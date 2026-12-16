@@ -15,13 +15,14 @@
 //! `Cause::ReadMoved { now: ABSENT }`.
 
 use blaze_drive::key::{ABSENT, Key, Name};
-use blaze_hash::{DigestKey, DigestState, Map, MapOpts, Set, SetOpts, digest_word, fold_part};
+use blaze_hash::{DigestState, Map, MapOpts, Set, SetOpts};
 use blaze_id::ContentId;
 use blaze_own::{BTreeMap, SharedAlloc, Vec};
 
 use crate::engine::{Answer, Cause, CellId, Gen, Planned, Readers, SMap, SVec};
 use crate::last_mem::{Ask, StoredPages, compact_digest, compact_tasks};
 use crate::pages::PagesError;
+use crate::readers::NameKey;
 
 /// Minimum number of retired files before switching from complement retirement to
 /// active-cone projection via [`project_kept_base`].
@@ -55,16 +56,6 @@ pub struct ProjectedBase<'a> {
     /// Prior causes of standing kept rows (for `Kept::after` / `blaze why`).
     pub causes: SMap<'a, Name, (Gen, Cause)>,
     pub stats: ProjectStats,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct NameKey(Name);
-
-impl DigestKey for NameKey {
-    #[inline(always)]
-    fn digest_word(&self) -> u64 {
-        fold_part(digest_word(&self.0.subject.0), u64::from(self.0.kind.wire_byte()))
-    }
 }
 
 fn stored_cell(stored: &dyn StoredPages, id: &CellId) -> Result<Option<(ContentId, Gen)>, PagesError> {

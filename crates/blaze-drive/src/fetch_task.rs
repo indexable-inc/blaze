@@ -46,10 +46,16 @@ pub fn source(unit: &Unit<'_, '_>) -> ContentId {
 pub type Index<'a> = Vec<(ContentId, u32), Alloc<'a>>;
 
 /// `units`' keys, sorted, each with its unit.
+///
+/// # Panics
+/// Panics before allocation if the last position cannot fit in the fetch machine's
+/// `u32` unit ID. The lock reader caps input at 64 MiB and the planner emits at
+/// most one unit per package, so a plan from a parsed lock always fits.
 pub fn index<'a>(units: &[Unit<'_, '_>], alloc: Alloc<'a>) -> Index<'a> {
+    assert!(u32::try_from(units.len().saturating_sub(1)).is_ok(), "fetch unit index exceeds u32::MAX");
     let mut index = Vec::with_capacity_in(units.len(), alloc);
-    for (at, unit) in units.iter().enumerate() {
-        index.push((unit.key(), at as u32));
+    for (at, unit) in (0..=u32::MAX).zip(units.iter()) {
+        index.push((unit.key(), at));
     }
     index.sort_unstable();
     index

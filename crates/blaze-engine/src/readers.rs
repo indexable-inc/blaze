@@ -37,6 +37,44 @@ pub const COMPACT_EDGE_BYTES: usize = size_of::<CompactEdge>();
 /// Maximum unique interned reader index that fits in 31 bits alongside the `reads` flag bit.
 const MAX_READER_ID: u32 = u32::MAX >> 1;
 
+/// A compact index cannot represent a write or its canonical rank.
+/// Definers may use the full name space. Only readers share a bit with membership.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReaderIndexOverflow {
+    ReaderIdOverflow(u32),
+    NameIndexOverflow(usize),
+    CellIndexOverflow(usize),
+    TailIndexOverflow(usize),
+    MissingRank(u32),
+}
+
+impl core::fmt::Display for ReaderIndexOverflow {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::ReaderIdOverflow(id) => write!(f, "reader id {id} exceeds 31 bits"),
+            Self::NameIndexOverflow(i) => write!(f, "reader name index {i} exceeds u32"),
+            Self::CellIndexOverflow(i) => write!(f, "reader cell index {i} exceeds u32"),
+            Self::TailIndexOverflow(i) => write!(f, "reader tail index {i} exceeds u32"),
+            Self::MissingRank(id) => write!(f, "missing reader index remap for {id}"),
+        }
+    }
+}
+
+impl core::error::Error for ReaderIndexOverflow {}
+
+fn name_index(i: usize) -> Result<u32, ReaderIndexOverflow> {
+    u32::try_from(i).map_err(|_| ReaderIndexOverflow::NameIndexOverflow(i))
+}
+
+fn cell_index(i: usize) -> Result<u32, ReaderIndexOverflow> {
+    u32::try_from(i).map_err(|_| ReaderIndexOverflow::CellIndexOverflow(i))
+}
+
+fn rank_of(map: &[u32], id: u32) -> Result<u32, ReaderIndexOverflow> {
+    let i = usize::try_from(id).map_err(|_| ReaderIndexOverflow::MissingRank(id))?;
+    map.get(i).copied().ok_or(ReaderIndexOverflow::MissingRank(id))
+}
+
 /// Tail buffer capacity retained after a seal (bytes): larger tails are released back to the
 /// allocator so a heavy phase does not pin idle scratch for the rest of the request.
 const TAIL_RETAIN_BYTES: usize = 64 * 1024;
@@ -253,9 +291,11 @@ impl EdgeSpan<'_> {
 }
 
 #[inline(always)]
-fn edge_pack(cell: u32, reader: u32, reads: bool) -> CompactEdge {
-    assert!(reader <= MAX_READER_ID, "compact reader rank exceeds 31 bits");
-    (u64::from(cell) << 32) | (u64::from(reader) << 1) | if reads { 1 } else { 0 }
+fn try_edge_pack(cell: u32, reader: u32, reads: bool) -> Result<CompactEdge, ReaderIndexOverflow> {
+    if reader > MAX_READER_ID {
+        return Err(ReaderIndexOverflow::ReaderIdOverflow(reader));
+    }
+    Ok((u64::from(cell) << 32) | (u64::from(reader) << 1) | if reads { 1 } else { 0 })
 }
 
 #[inline(always)]
@@ -293,12 +333,14 @@ const fn edge_pair_key(edge: CompactEdge) -> u64 {
 type TailEdge = (u32, u32, u32);
 
 #[inline(always)]
-const fn tail_pack(cell: u32, reader: u32, reads: bool, place: u32) -> TailEdge {
-    assert!(reader <= MAX_READER_ID, "reader id exceeds 31 bits");
+const fn try_tail_pack(cell: u32, reader: u32, reads: bool, place: u32) -> Result<TailEdge, ReaderIndexOverflow> {
+    if reader > MAX_READER_ID {
+        return Err(ReaderIndexOverflow::ReaderIdOverflow(reader));
+    }
     let w0 = cell;
     let w1 = (reader << 1) | (place >> 31);
     let w2 = (place << 1) | if reads { 1 } else { 0 };
-    (w0, w1, w2)
+    Ok((w0, w1, w2))
 }
 
 #[inline(always)]
@@ -448,9 +490,9 @@ impl<'a> ReaderEdits<'a> {
             EditsRepr::Compact { edges, cells, names } => {
                 for &edge in edges.pages.iter().flat_map(|page| page.iter()) {
                     if !edge_reads(edge)
-                        && let Some(cc) = cells.get(usize::try_from(edge_cell(edge)).unwrap_or(usize::MAX))
-                        && let Some(definer) = names.get(usize::try_from(cc.of).unwrap_or(usize::MAX))
-                        && definer.kind == kind
+                        && cells.get(usize::try_from(edge_cell(edge)).unwrap_or(usize::MAX))
+                            .and_then(|cc| names.get(usize::try_from(cc.of).unwrap_or(usize::MAX)))
+                            .is_some_and(|definer| definer.kind == kind)
                     {
                         return true;
                     }
@@ -529,17 +571,30 @@ impl<'a> ReaderEdits<'a> {
     /// Merges two sorted deltas keeping the newest write (`newer`) on equal `(cell, reader)` pairs.
     /// Preserves compact 8-byte-per-edge storage whenever either side is compact.
     pub fn merge_newer(older: ReaderEdits<'a>, newer: ReaderEdits<'a>, alloc: SharedAlloc<'a>) -> ReaderEdits<'a> {
-        ReaderEdits::merge_newer_in(older, newer, alloc, Alloc::from(alloc))
+        Self::try_merge_newer(older, newer, alloc).unwrap_or_else(|e| panic!("merging reader edits: {e}"))
+    }
+
+    pub fn try_merge_newer(older: Self, newer: Self, alloc: SharedAlloc<'a>) -> Result<Self, ReaderIndexOverflow> {
+        Self::try_merge_newer_in(older, newer, alloc, Alloc::from(alloc))
     }
 
     /// [`ReaderEdits::merge_newer`] using `scratch` for transient remap tables (`n1_map`, `n2_map`,
     /// `c1_map`, `c2_map`) so they do not inflate the long-lived output allocator `alloc`.
     pub fn merge_newer_in(older: ReaderEdits<'a>, newer: ReaderEdits<'a>, alloc: SharedAlloc<'a>, scratch: Alloc<'_>) -> ReaderEdits<'a> {
+        Self::try_merge_newer_in(older, newer, alloc, scratch).unwrap_or_else(|e| panic!("merging reader edits: {e}"))
+    }
+
+    pub fn try_merge_newer_in(
+        older: Self,
+        newer: Self,
+        alloc: SharedAlloc<'a>,
+        scratch: Alloc<'_>,
+    ) -> Result<Self, ReaderIndexOverflow> {
         if older.is_empty() {
-            return newer;
+            return Ok(newer);
         }
         if newer.is_empty() {
-            return older;
+            return Ok(older);
         }
         match (older.repr, newer.repr) {
             (EditsRepr::Flat(left), EditsRepr::Flat(right)) => {
@@ -568,30 +623,29 @@ impl<'a> ReaderEdits<'a> {
                 if let Some(rest) = right.get(j..) {
                     out.extend_from_slice(rest);
                 }
-                ReaderEdits { repr: EditsRepr::Flat(out) }
+                Ok(ReaderEdits { repr: EditsRepr::Flat(out) })
             }
             (left_repr, right_repr) => {
-                let (e1, c1, n1) = into_compact_parts(left_repr, alloc);
-                let (e2, c2, n2) = into_compact_parts(right_repr, alloc);
+                let (e1, c1, n1) = into_compact_parts(left_repr, alloc)?;
+                let (e2, c2, n2) = into_compact_parts(right_repr, alloc)?;
                 merge_compact_edits(e1, c1, n1, e2, c2, n2, alloc, scratch)
             }
         }
     }
 }
 
-fn into_compact_parts<'a>(repr: EditsRepr<'a>, alloc: SharedAlloc<'a>) -> (EdgeRun<'a>, SVec<'a, CompactCell>, SVec<'a, Name>) {
+type CompactParts<'a> = (EdgeRun<'a>, SVec<'a, CompactCell>, SVec<'a, Name>);
+
+fn into_compact_parts<'a>(repr: EditsRepr<'a>, alloc: SharedAlloc<'a>) -> Result<CompactParts<'a>, ReaderIndexOverflow> {
     match repr {
-        EditsRepr::Compact { edges, cells, names } => (edges, cells, names),
+        EditsRepr::Compact { edges, cells, names } => Ok((edges, cells, names)),
         EditsRepr::Flat(flat) => {
             let mut paired = Paired::new_in(alloc, Plant::None);
             paired.reserve(flat.len());
             for ((id, reader), reads) in flat {
-                paired.write(id, reader, reads);
+                paired.try_write(id, reader, reads)?;
             }
-            match paired.finish(alloc).repr {
-                EditsRepr::Compact { edges, cells, names } => (edges, cells, names),
-                EditsRepr::Flat(_) => (EdgeRun::new(0, alloc), Vec::new_in(alloc), Vec::new_in(alloc)),
-            }
+            paired.finish_parts(alloc, None)
         }
     }
 }
@@ -612,11 +666,11 @@ fn count_merged_names(n1: &[Name], n2: &[Name]) -> usize {
     count.saturating_add(n1.len().saturating_sub(i)).saturating_add(n2.len().saturating_sub(j))
 }
 
-fn count_merged_cells(c1: &[CompactCell], c2: &[CompactCell], n1_map: &[u32], n2_map: &[u32]) -> usize {
+fn count_merged_cells(c1: &[CompactCell], c2: &[CompactCell], n1_map: &[u32], n2_map: &[u32]) -> Result<usize, ReaderIndexOverflow> {
     let (mut i, mut j, mut count) = (0usize, 0usize, 0usize);
     while let (Some(&ca), Some(&cb)) = (c1.get(i), c2.get(j)) {
-        let oa = n1_map.get(usize::try_from(ca.of).unwrap_or(usize::MAX)).copied().unwrap_or(0);
-        let ob = n2_map.get(usize::try_from(cb.of).unwrap_or(usize::MAX)).copied().unwrap_or(0);
+        let oa = rank_of(n1_map, ca.of)?;
+        let ob = rank_of(n2_map, cb.of)?;
         match oa.cmp(&ob).then_with(|| ca.cell.cmp(&cb.cell)) {
             Ordering::Less => i += 1,
             Ordering::Greater => j += 1,
@@ -627,7 +681,7 @@ fn count_merged_cells(c1: &[CompactCell], c2: &[CompactCell], n1_map: &[u32], n2
         }
         count += 1;
     }
-    count.saturating_add(c1.len().saturating_sub(i)).saturating_add(c2.len().saturating_sub(j))
+    Ok(count.saturating_add(c1.len().saturating_sub(i)).saturating_add(c2.len().saturating_sub(j)))
 }
 
 #[expect(clippy::too_many_arguments, reason = "compact delta parts plus output and scratch allocators")]
@@ -640,16 +694,17 @@ fn merge_compact_edits<'a>(
     n2: SVec<'a, Name>,
     alloc: SharedAlloc<'a>,
     scratch: Alloc<'_>,
-) -> ReaderEdits<'a> {
+) -> Result<ReaderEdits<'a>, ReaderIndexOverflow> {
     // Pre-count exact union length so `names` allocates once on `alloc` (never doubling or
     // stranding old buffers behind `n1_map`/`n2_map`).
     let names_len = count_merged_names(&n1, &n2);
+    name_index(names_len.saturating_sub(1))?;
     let mut names: SVec<'a, Name> = Vec::with_capacity_in(names_len, alloc);
     let mut n1_map: Vec<u32, Alloc<'_>> = Vec::from_elem_in(0u32, n1.len(), scratch);
     let mut n2_map: Vec<u32, Alloc<'_>> = Vec::from_elem_in(0u32, n2.len(), scratch);
     let (mut i, mut j) = (0usize, 0usize);
     while let (Some(&a), Some(&b)) = (n1.get(i), n2.get(j)) {
-        let idx = u32::try_from(names.len()).expect("merged reader name index exceeds u32");
+        let idx = name_index(names.len())?;
         match a.cmp(&b) {
             Ordering::Less => {
                 names.push(a);
@@ -679,7 +734,7 @@ fn merge_compact_edits<'a>(
         }
     }
     while let Some(&a) = n1.get(i) {
-        let idx = u32::try_from(names.len()).expect("merged reader name index exceeds u32");
+        let idx = name_index(names.len())?;
         names.push(a);
         if let Some(slot) = n1_map.get_mut(i) {
             *slot = idx;
@@ -687,7 +742,7 @@ fn merge_compact_edits<'a>(
         i += 1;
     }
     while let Some(&b) = n2.get(j) {
-        let idx = u32::try_from(names.len()).expect("merged reader name index exceeds u32");
+        let idx = name_index(names.len())?;
         names.push(b);
         if let Some(slot) = n2_map.get_mut(j) {
             *slot = idx;
@@ -697,15 +752,16 @@ fn merge_compact_edits<'a>(
     drop(n1);
     drop(n2);
 
-    let cells_len = count_merged_cells(&c1, &c2, &n1_map, &n2_map);
+    let cells_len = count_merged_cells(&c1, &c2, &n1_map, &n2_map)?;
+    cell_index(cells_len.saturating_sub(1))?;
     let mut cells: SVec<'a, CompactCell> = Vec::with_capacity_in(cells_len, alloc);
     let mut c1_map: Vec<u32, Alloc<'_>> = Vec::from_elem_in(0u32, c1.len(), scratch);
     let mut c2_map: Vec<u32, Alloc<'_>> = Vec::from_elem_in(0u32, c2.len(), scratch);
     let (mut i, mut j) = (0usize, 0usize);
     while let (Some(&ca), Some(&cb)) = (c1.get(i), c2.get(j)) {
-        let oa = n1_map.get(usize::try_from(ca.of).unwrap_or(usize::MAX)).copied().unwrap_or(0);
-        let ob = n2_map.get(usize::try_from(cb.of).unwrap_or(usize::MAX)).copied().unwrap_or(0);
-        let idx = u32::try_from(cells.len()).expect("merged reader cell index exceeds u32");
+        let oa = rank_of(&n1_map, ca.of)?;
+        let ob = rank_of(&n2_map, cb.of)?;
+        let idx = cell_index(cells.len())?;
         match oa.cmp(&ob).then_with(|| ca.cell.cmp(&cb.cell)) {
             Ordering::Less => {
                 cells.push(CompactCell { of: oa, cell: ca.cell });
@@ -735,8 +791,8 @@ fn merge_compact_edits<'a>(
         }
     }
     while let Some(&ca) = c1.get(i) {
-        let oa = n1_map.get(usize::try_from(ca.of).unwrap_or(usize::MAX)).copied().unwrap_or(0);
-        let idx = u32::try_from(cells.len()).expect("merged reader cell index exceeds u32");
+        let oa = rank_of(&n1_map, ca.of)?;
+        let idx = cell_index(cells.len())?;
         cells.push(CompactCell { of: oa, cell: ca.cell });
         if let Some(slot) = c1_map.get_mut(i) {
             *slot = idx;
@@ -744,8 +800,8 @@ fn merge_compact_edits<'a>(
         i += 1;
     }
     while let Some(&cb) = c2.get(j) {
-        let ob = n2_map.get(usize::try_from(cb.of).unwrap_or(usize::MAX)).copied().unwrap_or(0);
-        let idx = u32::try_from(cells.len()).expect("merged reader cell index exceeds u32");
+        let ob = rank_of(&n2_map, cb.of)?;
+        let idx = cell_index(cells.len())?;
         cells.push(CompactCell { of: ob, cell: cb.cell });
         if let Some(slot) = c2_map.get_mut(j) {
             *slot = idx;
@@ -755,17 +811,17 @@ fn merge_compact_edits<'a>(
     drop(c1);
     drop(c2);
 
-    let remap = |edge: CompactEdge, cm: &[u32], nm: &[u32]| -> CompactEdge {
-        let c = cm.get(usize::try_from(edge_cell(edge)).unwrap_or(usize::MAX)).copied().unwrap_or(0);
-        let r = nm.get(usize::try_from(edge_reader(edge)).unwrap_or(usize::MAX)).copied().unwrap_or(0);
-        edge_pack(c, r, edge_reads(edge))
+    let remap = |edge: CompactEdge, cm: &[u32], nm: &[u32]| -> Result<CompactEdge, ReaderIndexOverflow> {
+        let c = rank_of(cm, edge_cell(edge))?;
+        let r = rank_of(nm, edge_reader(edge))?;
+        try_edge_pack(c, r, edge_reads(edge))
     };
-    let edges = merge_compact_runs(e1, e2, alloc, |edge| remap(edge, &c1_map, &n1_map), |edge| remap(edge, &c2_map, &n2_map));
+    let edges = merge_compact_runs(e1, e2, alloc, |edge| remap(edge, &c1_map, &n1_map), |edge| remap(edge, &c2_map, &n2_map))?;
     drop(c2_map);
     drop(c1_map);
     drop(n2_map);
     drop(n1_map);
-    ReaderEdits { repr: EditsRepr::Compact { edges, cells, names } }
+    Ok(ReaderEdits { repr: EditsRepr::Compact { edges, cells, names } })
 }
 
 enum ReaderEditsIterInner<'e> {
@@ -791,9 +847,7 @@ impl<'e> Iterator for ReaderEditsIter<'e> {
                 let first = *edges.get(0)?;
                 let cell_idx = edge_cell(first);
                 let mut end = 1usize;
-                while let Some(&next) = edges.get(end)
-                    && edge_cell(next) == cell_idx
-                {
+                while edges.get(end).is_some_and(|&next| edge_cell(next) == cell_idx) {
                     end += 1;
                 }
                 let group = EdgeSpan { len: end, ..*edges };
@@ -810,9 +864,7 @@ impl<'e> Iterator for ReaderEditsIter<'e> {
                 let first = edits.first()?;
                 let cell_id = first.0.0;
                 let mut end = 1usize;
-                while let Some(next) = edits.get(end)
-                    && next.0.0 == cell_id
-                {
+                while edits.get(end).is_some_and(|next| next.0.0 == cell_id) {
                     end += 1;
                 }
                 let (group, rest) = edits.split_at_checked(end)?;
@@ -928,13 +980,25 @@ pub trait ReaderIndex<'a> {
     /// a pair wins.
     fn write(&mut self, id: CellId, reader: Name, reads: bool);
 
+    /// Report compact index limits. Unbounded implementations can use this default.
+    fn try_write(&mut self, id: CellId, reader: Name, reads: bool) -> Result<(), ReaderIndexOverflow> {
+        self.write(id, reader, reads);
+        Ok(())
+    }
+
     /// Batch version of [`Self::write`] for one `reader` across `cells`, allowing implementations
     /// to intern `reader` once and reuse consecutive `id.of` lookups.
     fn write_reader_batch(&mut self, reader: Name, cells: &[CellId], reads: bool) {
+        self.try_write_reader_batch(reader, cells, reads).unwrap_or_else(|e| panic!("writing reader batch: {e}"));
+    }
+
+    /// A failed batch may have applied a prefix. Discard the index on error.
+    fn try_write_reader_batch(&mut self, reader: Name, cells: &[CellId], reads: bool) -> Result<(), ReaderIndexOverflow> {
         self.reserve(cells.len());
         for &id in cells {
-            self.write(id, reader, reads);
+            self.try_write(id, reader, reads)?;
         }
+        Ok(())
     }
 
     /// This request's writes of `id`'s readers into `out` (cleared first): each reader once,
@@ -946,6 +1010,14 @@ pub trait ReaderIndex<'a> {
     fn finish(self, alloc: SharedAlloc<'a>) -> ReaderEdits<'a>
     where
         Self: Sized;
+
+    /// A reader's rank can grow when names are sorted, even if every write fit.
+    fn try_finish(self, alloc: SharedAlloc<'a>) -> Result<ReaderEdits<'a>, ReaderIndexOverflow>
+    where
+        Self: Sized,
+    {
+        Ok(self.finish(alloc))
+    }
 
     /// What the index holds and has cost so far.
     fn cost(&self) -> IndexCost;
@@ -974,35 +1046,33 @@ pub struct Paired<'a> {
 }
 
 impl<'a> Paired<'a> {
-    fn intern_name(&mut self, name: Name) -> u32 {
+    fn intern_name(&mut self, name: Name) -> Result<u32, ReaderIndexOverflow> {
         let key = NameKey(name);
         if let Some(&id) = self.name_map.get(&key) {
-            return id;
+            return Ok(id);
         }
-        let id = u32::try_from(self.names.len()).expect("reader name index exceeds u32");
+        let id = name_index(self.names.len())?;
         let had_vec = self.names.capacity();
         self.names.push(name);
         self.allocations += u64::from(self.names.capacity() != had_vec);
         let had_map = self.name_map.capacity();
         self.name_map.insert(key, id);
         self.allocations += u64::from(self.name_map.capacity() != had_map);
-        id
+        Ok(id)
     }
 
-    fn intern_cell(&mut self, id: CellId) -> u32 {
-        let of = self.intern_name(id.of);
-        let key = CompactCell { of, cell: id.cell };
+    fn intern_cell(&mut self, key: CompactCell) -> Result<u32, ReaderIndexOverflow> {
         if let Some(&cid) = self.cell_map.get(&key) {
-            return cid;
+            return Ok(cid);
         }
-        let cid = u32::try_from(self.cells.len()).expect("reader cell index exceeds u32");
+        let cid = cell_index(self.cells.len())?;
         let had_vec = self.cells.capacity();
         self.cells.push(key);
         self.allocations += u64::from(self.cells.capacity() != had_vec);
         let had_map = self.cell_map.capacity();
         self.cell_map.insert(key, cid);
         self.allocations += u64::from(self.cell_map.capacity() != had_map);
-        cid
+        Ok(cid)
     }
 
     fn lookup_cell(&self, id: CellId) -> Option<u32> {
@@ -1020,16 +1090,17 @@ impl<'a> Paired<'a> {
         }
     }
 
-    fn append(&mut self, cell: u32, reader: u32, reads: bool) {
+    fn append(&mut self, cell: u32, reader: u32, reads: bool) -> Result<(), ReaderIndexOverflow> {
         if self.tail.len() == EDGE_PAGE {
             self.seal();
         }
         if self.tail.len() == self.tail.capacity() {
             self.reserve_tail(1);
         }
-        let place = self.tail.len() as u32;
-        self.tail.push(tail_pack(cell, reader, reads, place));
+        let place = u32::try_from(self.tail.len()).map_err(|_| ReaderIndexOverflow::TailIndexOverflow(self.tail.len()))?;
+        self.tail.push(try_tail_pack(cell, reader, reads, place)?);
         self.writes += 1;
+        Ok(())
     }
 
     fn seal(&mut self) {
@@ -1063,10 +1134,22 @@ impl<'a> Paired<'a> {
     /// `Frame`) for the temporary order/rank maps and LSD radix-sort buffers so none of them
     /// commit pages into the long-lived output allocator `alloc`.
     pub fn finish_in(self, alloc: SharedAlloc<'a>, scratch: Alloc<'_>) -> ReaderEdits<'a> {
+        self.try_finish_in(alloc, scratch).unwrap_or_else(|e| panic!("finishing reader index: {e}"))
+    }
+
+    pub fn try_finish_in(self, alloc: SharedAlloc<'a>, scratch: Alloc<'_>) -> Result<ReaderEdits<'a>, ReaderIndexOverflow> {
         self.finish_with(alloc, Some(scratch))
     }
 
-    fn finish_with(mut self, alloc: SharedAlloc<'a>, scratch: Option<Alloc<'_>>) -> ReaderEdits<'a> {
+    fn finish_with(self, alloc: SharedAlloc<'a>, scratch: Option<Alloc<'_>>) -> Result<ReaderEdits<'a>, ReaderIndexOverflow> {
+        let (edges, cells, names) = self.finish_parts(alloc, scratch)?;
+        if edges.len() == 0 {
+            return Ok(ReaderEdits::new_in(alloc));
+        }
+        Ok(ReaderEdits { repr: EditsRepr::Compact { edges, cells, names } })
+    }
+
+    fn finish_parts(mut self, alloc: SharedAlloc<'a>, scratch: Option<Alloc<'_>>) -> Result<CompactParts<'a>, ReaderIndexOverflow> {
         self.seal();
         let Paired { names, name_map, mut cells, cell_map, runs, tail, scratch: query_scratch, .. } = self;
         drop(name_map);
@@ -1074,7 +1157,7 @@ impl<'a> Paired<'a> {
         drop(tail);
         drop(query_scratch);
         if runs.is_empty() {
-            return ReaderEdits::new_in(alloc);
+            return Ok((EdgeRun::new(0, alloc), Vec::new_in(alloc), Vec::new_in(alloc)));
         }
 
         let tmp: Alloc<'_> = match scratch {
@@ -1089,7 +1172,7 @@ impl<'a> Paired<'a> {
         let mut name_rank: Vec<u32, Alloc<'_>> = Vec::from_elem_in(0u32, names.len(), tmp);
         let mut name_order: Vec<u32, Alloc<'_>> = Vec::with_capacity_in(names.len(), tmp);
         for i in 0..names.len() {
-            name_order.push(u32::try_from(i).unwrap_or(u32::MAX));
+            name_order.push(name_index(i)?);
         }
         name_order.sort_unstable_by(|&a, &b| {
             let na = names.get(usize::try_from(a).unwrap_or(usize::MAX));
@@ -1102,7 +1185,7 @@ impl<'a> Paired<'a> {
                 sorted_names.push(name);
             }
             if let Some(slot) = name_rank.get_mut(idx) {
-                *slot = u32::try_from(rank).unwrap_or(MAX_READER_ID);
+                *slot = name_index(rank)?;
             }
         }
         drop(name_order);
@@ -1112,13 +1195,13 @@ impl<'a> Paired<'a> {
         // `(of, cell)` using LSD radix partitioning only when a separate `scratch` allocator is
         // supplied (otherwise in-place comparison sort avoids committing sort scratch in `alloc`).
         for cc in cells.iter_mut() {
-            cc.of = name_rank.get(usize::try_from(cc.of).unwrap_or(usize::MAX)).copied().unwrap_or(0);
+            cc.of = rank_of(&name_rank, cc.of)?;
         }
         let mut sorted_cells: SVec<'a, CompactCell> = Vec::with_capacity_in(cells.len(), alloc);
         let mut cell_rank: Vec<u32, Alloc<'_>> = Vec::from_elem_in(0u32, cells.len(), tmp);
         let mut cell_order: Vec<u32, Alloc<'_>> = Vec::with_capacity_in(cells.len(), tmp);
         for i in 0..cells.len() {
-            cell_order.push(u32::try_from(i).unwrap_or(u32::MAX));
+            cell_order.push(cell_index(i)?);
         }
         if let Some(radix_scratch) = scratch {
             let sorted = blaze_sort::sort_by_key_in(radix_scratch, &mut cell_order, |&id| {
@@ -1129,14 +1212,12 @@ impl<'a> Paired<'a> {
             while let Some(&first_id) = cell_order.get(start) {
                 let group_of = cells.get(usize::try_from(first_id).unwrap_or(usize::MAX)).map_or(0, |cc| cc.of);
                 let mut end = start + 1;
-                while let Some(&next_id) = cell_order.get(end)
-                    && cells.get(usize::try_from(next_id).unwrap_or(usize::MAX)).map_or(0, |cc| cc.of) == group_of
-                {
+                while cell_order.get(end).is_some_and(|&next_id| {
+                    cells.get(usize::try_from(next_id).unwrap_or(usize::MAX)).map_or(0, |cc| cc.of) == group_of
+                }) {
                     end += 1;
                 }
-                if end - start > 1
-                    && let Some(group) = cell_order.get_mut(start..end)
-                {
+                if let Some(group) = cell_order.get_mut(start..end).filter(|g| g.len() > 1) {
                     group.sort_unstable_by_key(|&id| cells.get(usize::try_from(id).unwrap_or(usize::MAX)).map(|cc| cc.cell));
                 }
                 start = end;
@@ -1154,7 +1235,7 @@ impl<'a> Paired<'a> {
                 sorted_cells.push(cc);
             }
             if let Some(slot) = cell_rank.get_mut(idx) {
-                *slot = u32::try_from(rank).unwrap_or(u32::MAX);
+                *slot = cell_index(rank)?;
             }
         }
         drop(cell_order);
@@ -1166,9 +1247,9 @@ impl<'a> Paired<'a> {
         for run in runs {
             for mut page in run.pages {
                 for edge in page.iter_mut() {
-                    let cr = cell_rank.get(usize::try_from(edge_cell(*edge)).unwrap_or(usize::MAX)).copied().unwrap_or(0);
-                    let nr = name_rank.get(usize::try_from(edge_reader(*edge)).unwrap_or(usize::MAX)).copied().unwrap_or(0);
-                    *edge = edge_pack(cr, nr, edge_reads(*edge));
+                    let cr = rank_of(&cell_rank, edge_cell(*edge))?;
+                    let nr = rank_of(&name_rank, edge_reader(*edge))?;
+                    *edge = try_edge_pack(cr, nr, edge_reads(*edge))?;
                 }
                 if scratch.is_some() || page.len() == EDGE_PAGE {
                     blaze_sort::sort_in(tmp, &mut page).expect("sorting canonical reader page");
@@ -1185,16 +1266,10 @@ impl<'a> Paired<'a> {
         drop(name_rank);
         let mut merged = ordered.pop().expect("nonempty reader runs");
         while let Some(older) = ordered.pop() {
-            merged = merge_compact_runs(older, merged, alloc, core::convert::identity, core::convert::identity);
+            merged = merge_ranked_runs(older, merged, alloc);
         }
 
-        ReaderEdits {
-            repr: EditsRepr::Compact {
-                edges: merged,
-                cells: sorted_cells,
-                names: sorted_names,
-            },
-        }
+        Ok((merged, sorted_cells, sorted_names))
     }
 }
 
@@ -1204,7 +1279,7 @@ fn push_run<'a>(runs: &mut SVec<'a, EdgeRun<'a>>, mut run: EdgeRun<'a>, alloc: S
     let mut allocations = 0;
     while runs.last().is_some_and(|older| older.len() <= run.len().saturating_mul(2)) {
         let older = runs.pop().expect("older run");
-        run = merge_compact_runs(older, run, alloc, core::convert::identity, core::convert::identity);
+        run = merge_ranked_runs(older, run, alloc);
         allocations += 1 + run.pages.len() as u64;
     }
     let had = runs.capacity();
@@ -1212,40 +1287,53 @@ fn push_run<'a>(runs: &mut SVec<'a, EdgeRun<'a>>, mut run: EdgeRun<'a>, alloc: S
     allocations + u64::from(runs.capacity() != had)
 }
 
+/// Already ranked pages need no fallible remapping.
+fn merge_ranked_runs<'a>(older: EdgeRun<'a>, newer: EdgeRun<'a>, alloc: SharedAlloc<'a>) -> EdgeRun<'a> {
+    match merge_compact_runs(older, newer, alloc, Ok::<_, core::convert::Infallible>, Ok) {
+        Ok(run) => run,
+        Err(never) => match never {},
+    }
+}
+
 /// Consume both inputs page by page. Exhausting a page frees its block for
 /// the output, so the merge needs at most two partially read input pages
 /// and one partially filled output page beyond the live edge payload.
-fn merge_compact_runs<'a>(
+fn merge_compact_runs<'a, E>(
     older: EdgeRun<'a>,
     newer: EdgeRun<'a>,
     alloc: SharedAlloc<'a>,
-    old_key: impl Fn(CompactEdge) -> CompactEdge,
-    new_key: impl Fn(CompactEdge) -> CompactEdge,
-) -> EdgeRun<'a> {
+    old_key: impl Fn(CompactEdge) -> Result<CompactEdge, E>,
+    new_key: impl Fn(CompactEdge) -> Result<CompactEdge, E>,
+) -> Result<EdgeRun<'a>, E> {
     let mut out = EdgeRun::new(older.len() + newer.len(), alloc);
-    let mut left = older.pages.into_iter().flatten().map(old_key).peekable();
-    let mut right = newer.pages.into_iter().flatten().map(new_key).peekable();
-    while let (Some(&a), Some(&b)) = (left.peek(), right.peek()) {
-        match edge_pair_key(a).cmp(&edge_pair_key(b)) {
+    let mut left = older.pages.into_iter().flatten().map(old_key);
+    let mut right = newer.pages.into_iter().flatten().map(new_key);
+    let mut a = left.next().transpose()?;
+    let mut b = right.next().transpose()?;
+    while let (Some(old), Some(new)) = (a, b) {
+        match edge_pair_key(old).cmp(&edge_pair_key(new)) {
             Ordering::Less => {
-                out.push(a);
-                let _ = left.next();
+                out.push(old);
+                a = left.next().transpose()?;
             }
             Ordering::Greater => {
-                out.push(b);
-                let _ = right.next();
+                out.push(new);
+                b = right.next().transpose()?;
             }
             Ordering::Equal => {
-                out.push(b);
-                let _ = left.next();
-                let _ = right.next();
+                out.push(new);
+                a = left.next().transpose()?;
+                b = right.next().transpose()?;
             }
         }
     }
-    for edge in left.chain(right) {
-        out.push(edge);
+    if let Some(last) = a.or(b) {
+        out.push(last);
     }
-    out
+    for edge in left.chain(right) {
+        out.push(edge?);
+    }
+    Ok(out)
 }
 
 impl<'a> ReaderIndex<'a> for Paired<'a> {
@@ -1288,42 +1376,37 @@ impl<'a> ReaderIndex<'a> for Paired<'a> {
     }
 
     fn write(&mut self, id: CellId, reader: Name, reads: bool) {
-        let cell = self.intern_cell(id);
-        let reader_id = self.intern_name(reader);
-        self.append(cell, reader_id, reads);
+        self.try_write(id, reader, reads).unwrap_or_else(|e| panic!("writing reader edge: {e}"));
     }
 
-    fn write_reader_batch(&mut self, reader: Name, cells: &[CellId], reads: bool) {
+    fn try_write(&mut self, id: CellId, reader: Name, reads: bool) -> Result<(), ReaderIndexOverflow> {
+        let of = self.intern_name(id.of)?;
+        let cell = self.intern_cell(CompactCell { of, cell: id.cell })?;
+        let reader_id = self.intern_name(reader)?;
+        self.append(cell, reader_id, reads)
+    }
+
+    fn try_write_reader_batch(&mut self, reader: Name, cells: &[CellId], reads: bool) -> Result<(), ReaderIndexOverflow> {
         if cells.is_empty() {
-            return;
+            return Ok(());
         }
         self.reserve(cells.len());
-        let reader_id = self.intern_name(reader);
+        let reader_id = self.intern_name(reader)?;
         let mut last_of: Option<(Name, u32)> = None;
         for &id in cells {
             let of = match last_of {
                 Some((prev_name, prev_id)) if prev_name == id.of => prev_id,
                 Some(_) | None => {
-                    let interned = self.intern_name(id.of);
+                    let interned = self.intern_name(id.of)?;
                     last_of = Some((id.of, interned));
                     interned
                 }
             };
             let key = CompactCell { of, cell: id.cell };
-            let cell = if let Some(&cid) = self.cell_map.get(&key) {
-                cid
-            } else {
-                let cid = u32::try_from(self.cells.len()).expect("reader cell index exceeds u32");
-                let had_vec = self.cells.capacity();
-                self.cells.push(key);
-                self.allocations += u64::from(self.cells.capacity() != had_vec);
-                let had_map = self.cell_map.capacity();
-                self.cell_map.insert(key, cid);
-                self.allocations += u64::from(self.cell_map.capacity() != had_map);
-                cid
-            };
-            self.append(cell, reader_id, reads);
+            let cell = self.intern_cell(key)?;
+            self.append(cell, reader_id, reads)?;
         }
+        Ok(())
     }
 
     fn edits_of(&mut self, id: CellId, out: &mut SVec<'a, (Name, bool)>) {
@@ -1341,7 +1424,7 @@ impl<'a> ReaderIndex<'a> for Paired<'a> {
         for (age, run) in (0u64..).zip(runs.iter()) {
             let from = run.span().partition_point(|edge| edge_cell(edge) < cell_id);
             let mut at = from;
-            while let Some(&edge) = run.get(at) && edge_cell(edge) == cell_id {
+            while let Some(&edge) = run.get(at).filter(|&&edge| edge_cell(edge) == cell_id) {
                 at += 1;
                 scratch.push((edge_reader(edge), age, edge_reads(edge)));
             }
@@ -1350,23 +1433,27 @@ impl<'a> ReaderIndex<'a> for Paired<'a> {
         // Within a reader id, the newest write last.
         scratch.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
         for group in scratch.chunk_by(|a, b| a.0 == b.0) {
-            if let Some(&(reader_id, _, reads)) = group.last()
-                && let Some(&reader) = names.get(usize::try_from(reader_id).unwrap_or(usize::MAX))
-            {
-                out.push((reader, reads));
+            if let Some(&(reader_id, _, reads)) = group.last() {
+                if let Some(&reader) = names.get(usize::try_from(reader_id).unwrap_or(usize::MAX)) {
+                    out.push((reader, reads));
+                }
             }
         }
         // Preserve exact ascending `Name` order (Rule 25).
         out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        if *plant == Plant::LastReaderDropped
-            && let Some(at) = out.iter().rposition(|(_, reads)| *reads)
-        {
-            // The planted bug: the cell's last reader is lost.
-            let _lost = out.remove_shift(at);
+        if *plant == Plant::LastReaderDropped {
+            if let Some(at) = out.iter().rposition(|(_, reads)| *reads) {
+                // The planted bug: the cell's last reader is lost.
+                let _lost = out.remove_shift(at);
+            }
         }
     }
 
     fn finish(self, alloc: SharedAlloc<'a>) -> ReaderEdits<'a> {
+        self.try_finish(alloc).unwrap_or_else(|e| panic!("finishing reader index: {e}"))
+    }
+
+    fn try_finish(self, alloc: SharedAlloc<'a>) -> Result<ReaderEdits<'a>, ReaderIndexOverflow> {
         self.finish_with(alloc, None)
     }
 
@@ -1421,9 +1508,14 @@ impl<'a> ReaderIndex<'a> for Mapped<'a> {
     fn reserve(&mut self, _writes: usize) {}
 
     fn write(&mut self, id: CellId, reader: Name, reads: bool) {
+        self.try_write(id, reader, reads).unwrap_or_else(|e| panic!("writing mapped reader edge: {e}"));
+    }
+
+    fn try_write(&mut self, id: CellId, reader: Name, reads: bool) -> Result<(), ReaderIndexOverflow> {
         let alloc = self.alloc;
         self.readers.entry(id).or_insert_with(|| BTreeMap::new_in(alloc)).insert(reader, reads);
         self.writes += 1;
+        Ok(())
     }
 
     fn edits_of(&mut self, id: CellId, out: &mut SVec<'a, (Name, bool)>) {
@@ -1436,6 +1528,10 @@ impl<'a> ReaderIndex<'a> for Mapped<'a> {
     }
 
     fn finish(self, alloc: SharedAlloc<'a>) -> ReaderEdits<'a> {
+        self.try_finish(alloc).unwrap_or_else(|e| panic!("finishing mapped reader index: {e}"))
+    }
+
+    fn try_finish(self, alloc: SharedAlloc<'a>) -> Result<ReaderEdits<'a>, ReaderIndexOverflow> {
         let count: usize = self.readers.values().map(|delta| delta.len()).sum();
         let mut edits: SVec<'a, ((CellId, Name), bool)> = Vec::with_capacity_in(count, alloc);
         for (id, delta) in self.readers.iter() {
@@ -1443,7 +1539,7 @@ impl<'a> ReaderIndex<'a> for Mapped<'a> {
                 edits.push(((*id, *reader), *reads));
             }
         }
-        ReaderEdits::from_sorted_flat(edits)
+        Ok(ReaderEdits::from_sorted_flat(edits))
     }
 
     fn cost(&self) -> IndexCost {
@@ -1547,6 +1643,58 @@ mod compact_reader_edits_tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn compact_limits_reject_overflow_without_large_tables() {
+        let too_large = MAX_READER_ID + 1;
+        let error = ReaderIndexOverflow::ReaderIdOverflow(too_large);
+        assert_eq!(try_edge_pack(0, too_large, true), Err(error));
+        assert_eq!(try_tail_pack(0, too_large, false, 0), Err(error));
+        let tail = try_tail_pack(u32::MAX, MAX_READER_ID, true, u32::MAX).expect("largest tail");
+        assert_eq!(tail_unpack(tail), (u32::MAX, MAX_READER_ID, u32::MAX, true));
+        assert_eq!(try_edge_pack(u32::MAX, MAX_READER_ID, true), Ok(tail_into_compact(tail)));
+        if let Ok(max) = usize::try_from(u32::MAX) {
+            assert_eq!(name_index(max), Ok(u32::MAX));
+            assert_eq!(cell_index(max), Ok(u32::MAX));
+            if let Some(next) = max.checked_add(1) {
+                assert_eq!(name_index(next), Err(ReaderIndexOverflow::NameIndexOverflow(next)));
+                assert_eq!(cell_index(next), Err(ReaderIndexOverflow::CellIndexOverflow(next)));
+            }
+        }
+    }
+
+    #[test]
+    fn merge_reports_overflow_in_the_remaining_run() {
+        let alloc = blaze_own::testing::heap().shared();
+        let mut old = EdgeRun::new(1, alloc);
+        old.push(try_edge_pack(0, 0, true).expect("valid reader"));
+        let mut new = EdgeRun::new(3, alloc);
+        new.push(try_edge_pack(0, 0, false).expect("valid reader"));
+        new.push(try_edge_pack(0, 1, true).expect("valid reader"));
+        new.push(try_edge_pack(0, 2, true).expect("valid reader"));
+        let result = merge_compact_runs(old, new, alloc, Ok, |edge| {
+            let rank = rank_of(&[0, 1, MAX_READER_ID + 1], edge_reader(edge))?;
+            try_edge_pack(edge_cell(edge), rank, edge_reads(edge))
+        });
+        assert!(matches!(result, Err(ReaderIndexOverflow::ReaderIdOverflow(id)) if id == MAX_READER_ID + 1));
+    }
+
+    #[test]
+    fn fallible_mixed_merge_keeps_the_newest_write() {
+        let alloc = blaze_own::testing::heap().shared();
+        let reader = mk_name(Kind::BodyCheck, 3);
+        let cell = mk_cell(Kind::Signature, 2, 1);
+        let mut paired = Paired::new_in(alloc, Plant::None);
+        paired.try_write_reader_batch(reader, &[cell], true).expect("batch");
+        let older = paired.try_finish_in(alloc, Alloc::from(alloc)).expect("finish");
+        assert_eq!(older.get(0), Some(((cell, reader), true)));
+        let mut mapped = Mapped::new_in(alloc, Plant::None);
+        mapped.try_write(cell, reader, false).expect("write");
+        let newer = mapped.try_finish(alloc).expect("finish");
+        let merged = ReaderEdits::try_merge_newer(older, newer, alloc).expect("merge");
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged.get(0), Some(((cell, reader), false)));
     }
 
     #[test]
@@ -1786,7 +1934,7 @@ mod compact_reader_edits_tests {
             for &r in readers.iter().rev() {
                 for &p in places.iter().rev() {
                     for reads in [true, false] {
-                        let t = tail_pack(c, r, reads, p);
+                        let t = try_tail_pack(c, r, reads, p).expect("31-bit reader");
                         assert_eq!(tail_unpack(t), (c, r, p, reads));
                         let ce = tail_into_compact(t);
                         assert_eq!((edge_cell(ce), edge_reader(ce), edge_reads(ce)), (c, r, reads));
@@ -1797,7 +1945,7 @@ mod compact_reader_edits_tests {
                 }
                 for reads in [true, false] {
                     raw_compact.push((c, r, reads));
-                    packed_compact.push(edge_pack(c, r, reads));
+                    packed_compact.push(try_edge_pack(c, r, reads).expect("31-bit reader"));
                 }
             }
         }
@@ -1807,9 +1955,9 @@ mod compact_reader_edits_tests {
             let p = i.wrapping_mul(2_246_822_519);
             let reads = (i & 1) != 0;
             raw_tail.push((c, r, p, reads));
-            packed_tail.push(tail_pack(c, r, reads, p));
+            packed_tail.push(try_tail_pack(c, r, reads, p).expect("31-bit reader"));
             raw_compact.push((c, r, reads));
-            packed_compact.push(edge_pack(c, r, reads));
+            packed_compact.push(try_edge_pack(c, r, reads).expect("31-bit reader"));
         }
 
         raw_tail.sort_unstable();
@@ -1894,7 +2042,7 @@ mod compact_reader_edits_tests {
                 };
                 let reads = tape.coin("reads");
                 raw.push((c, r, p, reads));
-                let mut edge = tail_pack(c, r, reads, p);
+                let mut edge = try_tail_pack(c, r, reads, p).expect("31-bit reader");
                 if drop_place_msb {
                     // Planted bug: drop bit 31 of `place` from `w1`, breaking ordering across 2^31.
                     edge.1 &= !1;
