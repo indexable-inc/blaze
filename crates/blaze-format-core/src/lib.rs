@@ -134,6 +134,10 @@ pub unsafe trait Record: Copy + 'static {
     /// where it is, so [`Slice::get`] of them is O(1), as for a [`Record::PLAIN`] one. `PLAIN`
     /// implies it; a record with a `bool` or an enum in its own bytes has it false.
     const SHALLOW_PLAIN: bool = Self::PLAIN;
+    /// Whether this record and every by-value field or element inside it passes compile-time
+    /// structural verification (`true` for hand-implemented `unsafe impl Record`; the transitive
+    /// [`declared::Verdict::Sound`] result for [`declared::Declared`] records).
+    const SOUND: bool = true;
     /// What must hold before any `Self` is viewed or its bytes read, evaluated at compile time
     /// where this crate does either: for a [`declared::Declared`] record, that its declaration
     /// is its type's; nothing for a record implemented by hand, whose `unsafe impl` promises it.
@@ -307,6 +311,7 @@ unsafe impl<T: Record, const N: usize> Record for [T; N] {
     const PLAIN: bool = T::PLAIN;
     const SHALLOW_PLAIN: bool = T::SHALLOW_PLAIN;
     const COLUMNS: bool = T::COLUMNS;
+    const SOUND: bool = T::SOUND;
     const VERIFIED: () = T::VERIFIED;
     fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
         if T::PLAIN {

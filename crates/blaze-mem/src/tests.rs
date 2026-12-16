@@ -1994,6 +1994,80 @@ fn graces_revisions_publish_read_wait_for_readers_and_drop_once_and_limbo_waits(
     drop_each_value_once();
     limbo_keeps_a_retired_object_until_its_readers_end();
     limbo_matches_a_model_and_allocates_nothing_once_warm();
+    limbo_collect_panic_drops_each_object_once_and_returns_slots();
+}
+
+fn limbo_collect_panic_drops_each_object_once_and_returns_slots() {
+    struct PanicOnDrop {
+        slot_id: usize,
+        panic_on_drop: bool,
+        drops: Arc<[AtomicUsize; 3]>,
+    }
+
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            self.drops[self.slot_id].fetch_add(1, Ordering::Relaxed);
+            if self.panic_on_drop {
+                panic!("simulated panic in Limbo::collect drop");
+            }
+        }
+    }
+
+    let drops = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)]);
+    // Capacity 3: if even one retired slot were leaked during the panic unwind, re-allocating
+    // 3 slots afterward would fail with `MemError::Exhausted`.
+    let pool = Pool::<PanicOnDrop>::new(3, Tag::Infer).expect("reserve");
+    {
+        let mut cache = pool.cache();
+        let mut limbo = pool::Limbo::new(&pool).expect("reserve");
+        limbo.retire(cache.alloc(PanicOnDrop { slot_id: 0, panic_on_drop: false, drops: Arc::clone(&drops) }));
+        limbo.retire(cache.alloc(PanicOnDrop { slot_id: 1, panic_on_drop: true, drops: Arc::clone(&drops) }));
+        limbo.retire(cache.alloc(PanicOnDrop { slot_id: 2, panic_on_drop: false, drops: Arc::clone(&drops) }));
+
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = limbo.collect();
+        }));
+        assert!(caught.is_err(), "second retired object must panic during collect");
+        assert_eq!(drops[0].load(Ordering::Relaxed), 1, "first object dropped once before panic");
+        assert_eq!(drops[1].load(Ordering::Relaxed), 1, "panicking object dropped once");
+        assert_eq!(drops[2].load(Ordering::Relaxed), 0, "third object still pending in limbo");
+
+        // Dropping the limbo must drop ONLY the remaining third object and never re-drop [0] or [1].
+        drop(limbo);
+        assert_eq!(drops[0].load(Ordering::Relaxed), 1, "first object must not be double-dropped");
+        assert_eq!(drops[1].load(Ordering::Relaxed), 1, "second object must not be double-dropped");
+        assert_eq!(drops[2].load(Ordering::Relaxed), 1, "third object dropped once on limbo drop");
+    }
+    // All 3 slots must have been returned to the pool (zero leaks).
+    let mut reuse_cache = pool.cache();
+    let reused = [
+        reuse_cache.try_alloc(PanicOnDrop { slot_id: 0, panic_on_drop: false, drops: Arc::clone(&drops) }).expect("slot 0 reused"),
+        reuse_cache.try_alloc(PanicOnDrop { slot_id: 1, panic_on_drop: false, drops: Arc::clone(&drops) }).expect("slot 1 reused"),
+        reuse_cache.try_alloc(PanicOnDrop { slot_id: 2, panic_on_drop: false, drops: Arc::clone(&drops) }).expect("slot 2 reused"),
+    ];
+    drop(reused);
+}
+
+#[test]
+#[should_panic(expected = "a Pooled of another pool")]
+fn cache_free_rejects_foreign_pool() {
+    let pool_a = Pool::<u64>::new(128, Tag::Infer).expect("reserve a");
+    let pool_b = Pool::<u64>::new(128, Tag::Infer).expect("reserve b");
+    let mut cache_a = pool_a.cache();
+    let mut cache_b = pool_b.cache();
+    let from_a = cache_a.alloc(42);
+    let _ = cache_b.free(from_a);
+}
+
+#[test]
+fn pool_claim_range_saturates_without_wrapping() {
+    let max = crate::stack::NONE - 1;
+    // Start at `u32::MAX - 63` so `cur + 64` overflows `u32` (would wrap to 0 with `fetch_add`).
+    let cursor = crate::sync::atomic::AtomicU32::new(u32::MAX - 63);
+    assert_eq!(pool::claim_range(&cursor, 64, max), Ok((u32::MAX - 63, max)));
+    assert_eq!(cursor.load(Ordering::Relaxed), max);
+    assert_eq!(pool::claim_range(&cursor, 64, max), Err(max));
+    assert_eq!(cursor.load(Ordering::Relaxed), max);
 }
 
 fn limbo_keeps_a_retired_object_until_its_readers_end() {
