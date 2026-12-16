@@ -16154,7 +16154,7 @@
     {
       "rank": 1,
       "status": "done",
-      "ref": "#3929, H94",
+      "ref": "#3929, #3958",
       "kind": "duplicate",
       "source_paths": [
         "crates/blaze-cli/src/engine_bodies.rs:9623-9647",
@@ -16193,7 +16193,7 @@
         }
       ],
       "lexical_use_sites": 22,
-      "action": "Completed across #3929 (H71) and H94. H71 added Kind::wire_byte and Kind::from_wire_byte in crates/blaze-drive/src/key.rs and removed the duplicate 21-tag tables from crates/blaze-engine/src/readers.rs, crates/blaze-engine/src/task_table.rs and crates/blaze-engine/src/pages/bep7.rs. H94 deleted the final duplicate 21-tag kind_to_u8 table in crates/blaze-cli/src/engine_bodies.rs and routed all encode/decode sites through Kind::wire_byte and Kind::from_wire_byte with fallible EvalReadError::InvalidKind."
+      "action": "Completed across #3929 (H71) and #3958 (H94). H71 added Kind::wire_byte and Kind::from_wire_byte in crates/blaze-drive/src/key.rs and removed the duplicate 21-tag tables from crates/blaze-engine/src/readers.rs, crates/blaze-engine/src/task_table.rs and crates/blaze-engine/src/pages/bep7.rs. H94 (#3958) deleted the final duplicate 21-tag kind_to_u8 table in crates/blaze-cli/src/engine_bodies.rs and routed all encode/decode sites through Kind::wire_byte and Kind::from_wire_byte with fallible EvalReadError::InvalidKind."
     },
     {
       "rank": 2,

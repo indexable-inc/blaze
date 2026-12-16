@@ -2,7 +2,7 @@
   "crate": "blaze-engine",
   "status": "dirty",
   "wave": 3,
-  "last_pr": 3929,
+  "last_pr": 3958,
   "fixed": [
     {
       "pr": 3890,
@@ -49,7 +49,7 @@
       ]
     },
     {
-      "pr": "H94",
+      "pr": 3958,
       "lane": "H94",
       "severity": "P1",
       "summary": "Add fallible reader-index APIs (ReaderIndexOverflow + try_*), propagate overflow through Engine/Overlay, and harden (blaze-drive, blaze-engine) wire/page/delta seams",
@@ -81,7 +81,7 @@
     },
     {
       "severity": "P1",
-      "summary": "Migrate remaining external callers off the infallible ReaderIndex/ReaderEdits compatibility wrappers onto the fallible try_* / ReaderIndexOverflow APIs (added in H94) and retire panicking wrappers",
+      "summary": "Migrate remaining external callers off the infallible ReaderIndex/ReaderEdits compatibility wrappers onto the fallible try_* / ReaderIndexOverflow APIs (added in #3958) and retire panicking wrappers",
       "files": [
         "crates/blaze-engine/src/readers.rs"
       ],
@@ -99,10 +99,10 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Core sans-IO incremental execution engine over blaze-own and blaze-id; intra-crate P0/P1 invariants hardened in #3890 (H17), canonical Kind::wire_byte + fallible try_encode_par landed in #3929 (H71), and fallible ReaderIndexOverflow/try_* reader-index APIs + (blaze-drive, blaze-engine) seam hardening landed in H94. Remaining open items are downstream caller migrations off the compatibility wrappers and the v1 sim-kept.tapes refresh from #3885."
+    "notes": "Core sans-IO incremental execution engine over blaze-own and blaze-id; intra-crate P0/P1 invariants hardened in #3890 (H17), canonical Kind::wire_byte + fallible try_encode_par landed in #3929 (H71), and fallible ReaderIndexOverflow/try_* reader-index APIs + (blaze-drive, blaze-engine) seam hardening landed in #3958 (H94). Remaining open items are downstream caller migrations off the compatibility wrappers and the v1 sim-kept.tapes refresh from #3885."
   },
   "conclusions": [
-    "Bounded reader-index pages prevent seal OOM (#3837), Wave-2 intra-crate invariants are hardened (#3890), Kind::wire_byte + try_encode_par landed (#3929), and fallible ReaderIndexOverflow try_* APIs + (blaze-drive, blaze-engine) seam hardening landed (H94).",
+    "Bounded reader-index pages prevent seal OOM (#3837), Wave-2 intra-crate invariants are hardened (#3890), Kind::wire_byte + try_encode_par landed (#3929), and fallible ReaderIndexOverflow try_* APIs + (blaze-drive, blaze-engine) seam hardening landed (#3958).",
     "Remaining open work: migrate blaze-cli callers to try_encode_par and try_* reader-index APIs so compatibility wrappers can be retired, plus refresh crates/blaze-engine/sim-kept.tapes from v1 to blaze-sim v4 (#3885)."
   ]
 }
