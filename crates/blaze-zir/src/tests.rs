@@ -1047,6 +1047,45 @@ fn records_refuse_empty_lazy_body_token_ranges() {
 }
 
 #[test]
+fn macro_doc_comments_affect_bodies_and_exported_signatures() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        for (old, new, exported) in [
+            ("d!(/**old*/);", "d!(/**new*/);", true),
+            ("d!(/// old\n);", "d!(/// new\n);", true),
+            ("fn f() { d!(/**old*/); }", "fn f() { d!(/**new*/); }", false),
+            ("#[inline] fn f() { d!(/**old*/); }", "#[inline] fn f() { d!(/**new*/); }", true),
+            ("fn f<T>() { d![{()} /*!old*/]; }", "fn f<T>() { d![{()} /*!new*/]; }", true),
+            ("fn f() { macro_rules! d { () => { /**old*/ }; } }", "fn f() { macro_rules! d { () => { /**new*/ }; } }", false),
+        ] {
+            let a = guard(ZirFile::parse(old).expect("old macro input"), alloc);
+            let b = guard(ZirFile::parse(new).expect("new macro input"), alloc);
+            assert_ne!(a.item_body_hash[0], b.item_body_hash[0], "{old}");
+            assert_eq!(a.item_sig_hash[0] != b.item_sig_hash[0], exported, "{old}");
+        }
+        let a = guard(ZirFile::parse("#[d(/**old*/)] fn f() {}").expect("old attr doc"), alloc);
+        let b = guard(ZirFile::parse("#[d(/**new*/)] fn f() {}").expect("new attr doc"), alloc);
+        assert_ne!(a.item_sig_hash[0], b.item_sig_hash[0]);
+        let a = guard(ZirFile::parse("d!(/* old */);").expect("old comment"), alloc);
+        let b = guard(ZirFile::parse("d!(/* new */);").expect("new comment"), alloc);
+        assert_eq!(a.item_sig_hash[0], b.item_sig_hash[0]);
+        assert_eq!(a.item_body_hash[0], b.item_body_hash[0]);
+    }
+}
+
+#[test]
+fn fragment_hash_tracks_doc_comments_only_inside_macro_delimiters() {
+    let hash = |text: &str| fingerprint::normalized_token_hash(text, Edition::CURRENT, "test");
+    assert_ne!(hash("d!(/**old*/)"), hash("d!(/**new*/)"));
+    assert_ne!(hash("macro_rules! d { () => { /**old*/ }; }"), hash("macro_rules! d { () => { /**new*/ }; }"));
+    assert_ne!(hash("#[d(/**old*/)]"), hash("#[d(/**new*/)]"));
+    assert_ne!(hash("d!{[()] //! old\n}"), hash("d!{[()] //! new\n}"));
+    assert_eq!(hash("d!{[()]} /**old*/"), hash("d!{[()]} /**new*/"));
+    assert_eq!(hash("!(/**old*/)"), hash("!(/**new*/)"));
+    assert_eq!(hash("d!(/* old */)"), hash("d!(/* new */)"));
+}
+
+#[test]
 fn sibling_hashes_ignore_trivia_and_unrelated_items() {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {

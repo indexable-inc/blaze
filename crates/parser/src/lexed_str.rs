@@ -541,58 +541,23 @@ impl<'a> Converter<'a> {
                     }
                 }
             } else {
-                match b {
-                    b'"' => {
-                        // Nested string literal inside `{ ... }`: skip to its matching quote.
-                        scan += 1;
-                        while scan < bytes.len() {
-                            if bytes[scan] == b'\\' {
-                                scan += if scan + 1 < bytes.len() { 2 } else { 1 };
-                            } else if bytes[scan] == b'"' {
-                                scan += 1;
-                                break;
-                            } else {
-                                scan += 1;
-                            }
-                        }
-                    }
-                    b'\'' => {
-                        // Skip char literals like `'}'` or `'"'` or `'\''` without mistaking
-                        // lifetimes like `'a` for char literals.
-                        if bytes.get(scan + 1) == Some(&b'\\') {
-                            scan += 2;
-                            while scan < bytes.len() && bytes[scan] != b'\'' {
-                                if bytes[scan] == b'\\' && scan + 1 < bytes.len() {
-                                    scan += 2;
-                                } else {
-                                    scan += 1;
-                                }
-                            }
-                            if scan < bytes.len() {
-                                scan += 1;
-                            }
-                        } else if let Some(&ch) = bytes.get(scan + 1) {
-                            let ch_len = if ch < 0x80 { 1 } else { ch.leading_ones() as usize };
-                            if bytes.get(scan + 1 + ch_len) == Some(&b'\'') {
-                                scan += 2 + ch_len;
-                            } else {
-                                scan += 1;
-                            }
-                        } else {
-                            scan += 1;
-                        }
-                    }
-                    b'{' => {
-                        brace_depth += 1;
-                        scan += 1;
-                    }
-                    b'}' => {
-                        brace_depth -= 1;
-                        scan += 1;
-                    }
-                    _ => {
-                        scan += 1;
-                    }
+                // Between interpolation braces, move by whole Rust tokens. This keeps
+                // nested comments and raw strings opaque, even when they contain quotes.
+                if b == b'{' {
+                    brace_depth += 1;
+                    scan += 1;
+                } else if b == b'}' {
+                    brace_depth -= 1;
+                    scan += 1;
+                } else if b == b'#' {
+                    // Leave a following quote to start a string, as before Edition 2024.
+                    scan += 1;
+                } else {
+                    let mut cursor = rustc_lexer::Cursor::new(
+                        &self.res.text[scan..],
+                        rustc_lexer::FrontmatterAllowed::No,
+                    );
+                    scan += cursor.advance_token().len as usize;
                 }
             }
         }
@@ -977,6 +942,30 @@ fn err_to_msg(error: &EscapeError, mode: Mode) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interpolated_comments_and_raw_strings_end_before_the_next_item() {
+        for expr in [
+            "1 /* { */",
+            "1 /* /* { */ } */",
+            "1 /* /* nested */ { */",
+            "1 // {\n",
+            r##"r#"{"#"##,
+            r##"r#"inner " {"#"##,
+            r###"br##"inner "# {"##"###,
+            r##"cr#"inner " {"#"##,
+            r#"r"\""#,
+        ] {
+            let literal = format!("f\"{{{expr}}}\"");
+            let source = format!("{literal} fn next() {{}}");
+            let lexed = LexedStr::new(Edition::CURRENT, &source);
+            assert_eq!(lexed.kind(0), F_STRING, "{source}");
+            assert_eq!(lexed.text(0), literal.as_str(), "{source}");
+            assert_eq!(lexed.error(0), None, "{source}");
+            assert_eq!(lexed.kind(2), FN_KW, "{source}");
+            assert_eq!(lexed.text(4), "next", "{source}");
+        }
+    }
 
     /// Every start, range and text found by arithmetic is the one found by walking the tokens,
     /// across checkpoints and for tokens longer than a packed length holds.

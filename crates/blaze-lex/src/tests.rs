@@ -160,18 +160,22 @@ fn counted(text: &str) -> Result<usize, SkipError> {
     }
     let mut depth = 0usize;
     let mut at = 0usize;
-    for token in rustc_lexer::tokenize(text, rustc_lexer::FrontmatterAllowed::No) {
-        match token.kind {
-            rustc_lexer::TokenKind::OpenBrace => depth += 1,
-            rustc_lexer::TokenKind::CloseBrace => {
+    let mut tokens = rustc_lexer::tokenize(text, rustc_lexer::FrontmatterAllowed::No);
+    while let Some(token) = tokens.next() {
+        if token.kind == rustc_lexer::TokenKind::GuardedStrPrefix {
+            at += 1;
+            tokens = rustc_lexer::tokenize(&text[at..], rustc_lexer::FrontmatterAllowed::No);
+        } else {
+            if token.kind == rustc_lexer::TokenKind::OpenBrace {
+                depth += 1;
+            } else if token.kind == rustc_lexer::TokenKind::CloseBrace {
                 depth -= 1;
                 if depth == 0 {
                     return Ok(at);
                 }
             }
-            _ => {}
+            at += token.len.widen_to::<usize>();
         }
-        at += token.len.widen_to::<usize>();
     }
     Err(SkipError::Unclosed)
 }
@@ -724,6 +728,49 @@ fn brace_counts_preserve_order_and_yield_to_hazards() {
     assert_eq!(classify_hazard_and_braces_16(&chunk).braces, StackMonoid { close: 1, open: 1 });
     chunk.swap(0, 1);
     assert_eq!(classify_hazard_and_braces_16(&chunk).braces, StackMonoid::IDENTITY);
+}
+
+#[test]
+fn hashes_before_quotes_keep_string_braces_hidden() {
+    for body in [
+        r#"{ m!(#"} fn fake") }"#,
+        r#"{ m!(##"} fn fake") }"#,
+        r#"{ bar#"} fn fake" }"#,
+        r#"{ ér#"} fn fake" }"#,
+        r#"{ k#"} fn fake" }"#,
+        r##"{ r#"} fn fake"# }"##,
+        r##"{ br#"} fn fake"# }"##,
+        r##"{ cr#"} fn fake"# }"##,
+        r###"{ r##"} fn fake"## }"###,
+        r##"{ r#"inner " } fn fake"# }"##,
+    ] {
+        let expected = Ok(body.len() - 1);
+        assert_eq!(counted(body), expected, "{body}");
+        for cpu in cpus() {
+            assert_eq!(skip_body(cpu, body), expected, "{}: {body}", cpu.name());
+        }
+    }
+}
+
+#[test]
+fn interpolated_comments_and_raw_strings_end_before_the_next_item() {
+    for expr in [
+        "1 /* { */",
+        "1 /* /* { */ } */",
+        "1 /* /* nested */ { */",
+        "1 // {\n",
+        r##"r#"{"#"##,
+        r##"r#"inner " {"#"##,
+        r###"br##"inner "# {"##"###,
+        r##"cr#"inner " {"#"##,
+        r#"r"\""#,
+    ] {
+        let body = format!("{{ let _ = f\"{{{expr}}}\"; }}");
+        let source = format!("{body} fn next() {{}}");
+        for cpu in cpus() {
+            assert_eq!(skip_body(cpu, &source), Ok(body.len() - 1), "{}: {source}", cpu.name());
+        }
+    }
 }
 
 #[test]

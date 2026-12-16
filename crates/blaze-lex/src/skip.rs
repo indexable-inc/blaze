@@ -1,6 +1,6 @@
 //! The body skipper: given text that starts at `{`, the offset of the `}` that closes it, equal
 //! on every input to tokenizing the text (`FrontmatterAllowed::No`) and counting `OpenBrace`
-//! and `CloseBrace` tokens, but without making tokens.
+//! and `CloseBrace` tokens, with pre-2024 guarded-prefix splitting and Blaze f-strings.
 //!
 //! Clean 16-byte chunks advance the depth with an ordered brace summary. At a hazard or short
 //! tail, a structural scan uses a 64-byte mask of `{ } " ' / #` and jumps between set bits by
@@ -35,7 +35,7 @@
 
 use blaze_int::Int;
 
-use crate::Cpu;
+use crate::{Cpu, TokenKind};
 use crate::classify::{Structure, select_at};
 use crate::lexer::{Cursor, Plant, block_comment_end, find_byte, quoted_end, scan_ascii_ident_continue};
 use crate::monoid::advance_brace_chunks;
@@ -112,7 +112,7 @@ pub(crate) fn skip_body_in(cpu: Cpu, text: &str, plant: Plant) -> Result<usize, 
                     && bytes[q - 1] == b'f'
                     && token_start(bytes, pos, q) == Some(q - 1)
                 {
-                    f_string_end(bytes, q + 1).ok_or(SkipError::Unclosed)?
+                    f_string_end(cpu, text, q + 1, plant).ok_or(SkipError::Unclosed)?
                 } else if q == pos || bytes[q - 1] != b'r' {
                     ordinary_string_end(cpu, text, q + 1, plant)?
                 } else {
@@ -126,13 +126,17 @@ pub(crate) fn skip_body_in(cpu: Cpu, text: &str, plant: Plant) -> Result<usize, 
                 }
             }
             b'#' => {
-                if !matches!(bytes.get(q + 1), Some(b'"' | b'#'))
-                    && (q == pos || !matches!(bytes[q - 1], b'r' | b'k'))
-                {
+                // Keep k#ident whole so its tail (e.g. k#r) cannot become a raw prefix.
+                let forced = q > pos && bytes[q - 1] == b'k'
+                    && matches!(bytes.get(q + 1), Some(&b) if b.is_ascii_alphabetic() || b == b'_' || b >= 0x80);
+                if q == pos || (bytes[q - 1] != b'r' && !forced) {
                     q + 1
                 } else {
-                    let start = token_start(bytes, pos, q).unwrap_or_else(|| resync(bytes, pos, q));
-                    exact(cpu, text, start, q, plant)
+                    match token_start(bytes, pos, q) {
+                        Some(start) if !matches!(&bytes[start..q], b"r" | b"br" | b"cr" | b"k") => q + 1,
+                        Some(start) => exact(cpu, text, start, q, plant),
+                        None => exact(cpu, text, resync(bytes, pos, q), q, plant),
+                    }
                 }
             }
             b'\'' => match (bytes.get(q + 1).copied(), bytes.get(q + 2).copied()) {
@@ -274,7 +278,8 @@ pub(crate) fn resync(bytes: &[u8], boundary: usize, q: usize) -> usize {
 /// Byte offset right after the closing `"` of an `f"..."` interpolated string literal whose
 /// contents begin at `start`, tracking nested `{ ... }` expressions (including nested quotes,
 /// char literals, and `\u{...}` escapes) so inner `}` tokens never close an enclosing item body.
-fn f_string_end(bytes: &[u8], start: usize) -> Option<usize> {
+fn f_string_end(cpu: Cpu, text: &str, start: usize, plant: Plant) -> Option<usize> {
+    let bytes = text.as_bytes();
     let mut scan = start;
     let mut brace_depth = 0usize;
     while scan < bytes.len() {
@@ -304,49 +309,19 @@ fn f_string_end(bytes: &[u8], start: usize) -> Option<usize> {
                 _ => scan += 1,
             }
         } else {
-            match b {
-                b'"' => {
-                    scan += 1;
-                    while scan < bytes.len() {
-                        if bytes[scan] == b'\\' {
-                            scan += if scan + 1 < bytes.len() { 2 } else { 1 };
-                        } else if bytes[scan] == b'"' {
-                            scan += 1;
-                            break;
-                        } else {
-                            scan += 1;
-                        }
-                    }
-                }
-                b'\'' => {
-                    if bytes.get(scan + 1) == Some(&b'\\') {
-                        scan += 2;
-                        while scan < bytes.len() && bytes[scan] != b'\'' {
-                            scan += if bytes[scan] == b'\\' && scan + 1 < bytes.len() { 2 } else { 1 };
-                        }
-                        if scan < bytes.len() {
-                            scan += 1;
-                        }
-                    } else if let Some(&ch) = bytes.get(scan + 1) {
-                        let ch_len = if ch < 0x80 { 1 } else { ch.leading_ones() as usize };
-                        if bytes.get(scan + 1 + ch_len) == Some(&b'\'') {
-                            scan += 2 + ch_len;
-                        } else {
-                            scan += 1;
-                        }
-                    } else {
-                        scan += 1;
-                    }
-                }
-                b'{' => {
-                    brace_depth += 1;
-                    scan += 1;
-                }
-                b'}' => {
-                    brace_depth -= 1;
-                    scan += 1;
-                }
-                _ => scan += 1,
+            // Between interpolation braces, move by whole Rust tokens. This keeps
+            // nested comments and raw strings opaque, even when they contain quotes.
+            if b == b'{' {
+                brace_depth += 1;
+                scan += 1;
+            } else if b == b'}' {
+                brace_depth -= 1;
+                scan += 1;
+            } else if b == b'#' {
+                // Leave a following quote to start a string, as before Edition 2024.
+                scan += 1;
+            } else {
+                scan = Cursor::new(text, scan, false, cpu, plant).next_end();
             }
         }
     }
@@ -379,8 +354,13 @@ fn string_suffix(cpu: Cpu, text: &str, end: usize, plant: Plant) -> usize {
 fn exact(cpu: Cpu, text: &str, start: usize, q: usize, plant: Plant) -> usize {
     let mut cursor = Cursor::new(text, start, false, cpu, plant);
     loop {
-        let end = cursor.next_end();
+        let token = cursor.advance_token();
+        let end = cursor.pos();
         if end > q {
+            // As in pre-2024 LexedStr, leave the quote in `#"` for the next scan.
+            if token.kind == TokenKind::GuardedStrPrefix {
+                return q + 1;
+            }
             return end;
         }
     }

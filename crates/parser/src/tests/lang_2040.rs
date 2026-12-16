@@ -7,7 +7,7 @@
 //! - Rule 4 (`superset-of-rust`) backwards-compatibility for all contextual keywords.
 
 use super::{has_run, parse_lines};
-use crate::{Edition, LexedStr, OutlineStrStep, StrStep, TopEntryPoint};
+use crate::{Edition, Extensions, LexedStr, OutlineStrStep, StrStep, TopEntryPoint};
 
 macro_rules! clean {
     ($text:expr) => {{
@@ -16,6 +16,58 @@ macro_rules! clean {
         assert!(errors.is_empty(), "{text}: {errors:#?}\n{tree:#?}");
         tree
     }};
+}
+
+fn blaze_lines(text: &str) -> Vec<String> {
+    let lexed = LexedStr::new(Edition::CURRENT, text);
+    assert!(lexed.errors().next().is_none(), "{text}");
+    let input = lexed.to_input(Edition::CURRENT);
+    let output = TopEntryPoint::SourceFile.parse(input.tokens().with_extensions(Extensions::BLAZE_2027));
+    let mut lines = Vec::new();
+    lexed.intersperse_trivia(&output, &mut |step| match step {
+        StrStep::Enter { kind } => lines.push(format!("{kind:?}")),
+        StrStep::Token { kind, text } => lines.push(format!("{kind:?} {text:?}")),
+        StrStep::Error { msg, pos } => panic!("{text}: error at {pos}: {msg}"),
+        StrStep::Exit => {}
+    });
+    lines
+}
+
+#[test]
+fn rust_return_type_macros_keep_their_braces() {
+    for src in [
+        "fn g() -> m! {}",
+        "fn g() -> m! {} { 0 }",
+        "trait T { fn g() -> m! {}; }",
+        "type F = fn() -> m! {};",
+        "fn g() -> m! { u8 } { 0 }",
+    ] {
+        let (tree, errors) = parse_lines(src, Edition::CURRENT);
+        // The first signature has no function body after its macro type.
+        assert!(src == "fn g() -> m! {}" || errors.is_empty(), "{src}: {errors:?}");
+        assert_eq!(tree.iter().filter(|it| *it == "MACRO_TYPE").count(), 1, "{src}");
+        assert!(!tree.iter().any(|it| it == "EFFECT_ROW"), "{src}");
+    }
+}
+
+#[test]
+fn blaze_return_rows_require_spacing_and_a_complete_row() {
+    for src in [
+        "fn g() -> m!{} { 0 }",
+        "fn g() -> m! { , , | | } { 0 }",
+        "fn g() -> m! { a b c } { 0 }",
+        "fn g() -> m! { A ..E } { 0 }",
+        "fn g() -> m! { A | E, B } { 0 }",
+    ] {
+        let tree = blaze_lines(src);
+        assert!(tree.iter().any(|it| it == "MACRO_TYPE"), "{src}");
+        assert!(!tree.iter().any(|it| it == "EFFECT_ROW"), "{src}");
+    }
+    for row in ["Alloc, Fs", "Alloc,", "| E", "| E,", "..E", "..E,", "Alloc | E,", "Alloc, ..E", "Alloc, ..E,"] {
+        let tree = blaze_lines(&format!("fn g() -> u32 ! {{ {row} }} {{ 0 }}"));
+        assert!(tree.iter().any(|it| it == "PATH_TYPE"), "{row}");
+        assert!(tree.iter().any(|it| it == "EFFECT_ROW"), "{row}");
+    }
 }
 
 #[test]
@@ -34,16 +86,16 @@ fn f1_pure_fn_and_effect_rows() {
     assert_eq!(no_ret.iter().filter(|it| *it == "EFFECT_ROW").count(), 1, "{no_ret:#?}");
     assert!(!no_ret.iter().any(|it| it == "RET_TYPE"), "{no_ret:#?}");
 
-    let empty_eff = clean!("fn pure_by_row() -> u32 ! {} { 0 }");
+    let empty_eff = blaze_lines("fn pure_by_row() -> u32 ! {} { 0 }");
     assert_eq!(empty_eff.iter().filter(|it| *it == "EFFECT_ROW").count(), 1, "{empty_eff:#?}");
 
     let poly = clean!("fn map<E>(f: fn(u32) -> u32 ! E) -> u32 ! E { f(1) }");
     assert_eq!(poly.iter().filter(|it| *it == "EFFECT_ROW").count(), 2, "{poly:#?}");
 
-    let open = clean!("fn open<E>() -> u32 ! {Alloc | E} { 0 }");
+    let open = blaze_lines("fn open<E>() -> u32 ! {Alloc | E} { 0 }");
     assert_eq!(open.iter().filter(|it| *it == "EFFECT_ROW").count(), 1, "{open:#?}");
 
-    let fn_ptrs = clean!(
+    let fn_ptrs = blaze_lines(
         "type A = pure fn(u32) -> u32; \
          type B = fn(u32) -> u32 ! {Alloc, Panic}; \
          type C<E> = for<'a> pure fn(&'a u8) -> u8 ! E; \
@@ -63,7 +115,7 @@ fn f1_pure_fn_and_effect_rows() {
     ] {
         let outline = LexedStr::new_outline(Edition::CURRENT, src);
         let input = outline.to_input(Edition::CURRENT);
-        let out = TopEntryPoint::SourceFile.parse_outline(input.tokens());
+        let out = TopEntryPoint::SourceFile.parse_outline(input.tokens().with_extensions(Extensions::BLAZE_2027));
         let mut errs: Vec<String> = Vec::new();
         outline.intersperse_trivia_outline(&out, &mut |step| {
             if let OutlineStrStep::Step(StrStep::Error { msg, .. }) = step {

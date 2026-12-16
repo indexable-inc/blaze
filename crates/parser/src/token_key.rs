@@ -53,7 +53,8 @@ impl fmt::Display for TokenKeyError {
 /// is joined when it is punctuation
 /// other than a delimiter and the next token is written right against it and is punctuation
 /// other than a delimiter, or a lifetime (which starts with `'`): `proc_macro`'s
-/// `Spacing::Joint`, what tells `>>` from `> >` and `&'a` from `& 'a`.
+/// `Spacing::Joint`, what tells `>>` from `> >` and `&'a` from `& 'a`. The parser also
+/// distinguishes `!{` from `! {` in a Blaze return type.
 pub fn token_digest(text: &str, edition: Edition) -> Result<ContentId, TokenKeyError> {
     fits(text)?;
     let mut h = Hasher::of(&TOKENS);
@@ -493,7 +494,8 @@ fn joins_right(kind: SyntaxKind) -> bool {
 /// rule a token key's joined bit follows, for `key_tokens` and for a digest made from kinds
 /// (ZIR's FileItems digest).
 pub fn joined(kind: SyntaxKind, next: SyntaxKind) -> bool {
-    joins_left(kind) && joins_right(next)
+    (kind == SyntaxKind::BANG && next == SyntaxKind::L_CURLY)
+        || (joins_left(kind) && joins_right(next))
 }
 
 /// `text` fits the u32 offsets and counts of a token place.
