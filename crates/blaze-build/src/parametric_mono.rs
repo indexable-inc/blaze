@@ -180,6 +180,7 @@ impl HeadParametricOracle {
             TargetAbi::AppleArm64 => 0,
             TargetAbi::Aapcs64 => 1,
             TargetAbi::SysV64 => 2,
+            TargetAbi::WindowsArm64 => 3,
         }]);
         let count = u64::try_from(args.len()).map_err(|_| CollapseRefusalReason::ParamCountMismatch)?;
         h.update(&count.to_le_bytes());
@@ -320,6 +321,12 @@ mod tests {
         assert_eq!(swap.can_collapse_from_heads(&a, other, &b), Refused(CalleeMismatch));
         let sysv = HeadParametricOracle { target: TargetAbi::SysV64, ..swap };
         assert_eq!(swap.can_collapse_from_heads(&a, sysv, &b), Refused(TargetMismatch));
+        let windows = HeadParametricOracle { target: TargetAbi::WindowsArm64, ..swap };
+        for target in [TargetAbi::AppleArm64, TargetAbi::Aapcs64, TargetAbi::SysV64] {
+            let other = HeadParametricOracle { target, ..swap };
+            assert_ne!(windows.key(&a).unwrap().digest(), other.key(&a).unwrap().digest());
+            assert_eq!(windows.can_collapse_from_heads(&a, other, &b), Refused(TargetMismatch));
+        }
     }
 
     #[test]
