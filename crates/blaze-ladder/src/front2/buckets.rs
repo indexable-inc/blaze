@@ -1513,7 +1513,7 @@ fn discipline<'n, S: NamesSource<'n>>(names: S, key: LibKey) -> Result<TraitDisc
             };
         }
         Ok(mode)
-    })?.map_err(|why| HeadError::Item(key, why))
+    })?.map_err(|why| HeadError::item(key, why))
 }
 
 fn coherence_wants<'s, 'n, S: NamesSource<'n>>(
@@ -1530,7 +1530,7 @@ fn coherence_wants<'s, 'n, S: NamesSource<'n>>(
             TraitDiscipline::CanonicalTypeOwned => {
                 // A fundamental wrapper is owned by its own declaration here.
                 let Local::In(owner) = inherent_local(facts, keys, shape) else {
-                    return Err(HeadError::Item(lib, super::types::Why::Program(
+                    return Err(HeadError::item(lib, super::types::Why::Program(
                         Box::from("a canonical trait requires a self type with a defining crate"), blaze_surface::Range::new(0, 0),
                     )));
                 };
@@ -1578,7 +1578,7 @@ fn adt_marks<'s, 'n, S: NamesSource<'n>>(facts: BodyHeadFacts<'_, 's, S>, want: 
     use super::head_record::HeadAt;
     let lib = want.key();
     let at = if matches!(shape, Shape::Adt(_)) { HeadAt::Adt(lib) } else { HeadAt::Trait(lib) };
-    facts.marks(lib).ok_or(HeadError::Filed { want, at, what: "the coherence marks are missing" })
+    facts.marks(lib).ok_or_else(|| HeadError::filed(want, at, "the coherence marks are missing"))
 }
 
 /// Where an impl answering `trait_` at `shape` can be written. The Reference, "Trait
@@ -1608,9 +1608,7 @@ pub fn trait_home<'s, 'n, S: NamesSource<'n>>(names: S, keys: &Keys, store: &Sto
     let local = trait_local(facts, keys, shape, marks);
     let Some(want) = trait_want else { return Ok(Homes { local, ..Homes::ANY }) };
     let lib = want.key();
-    let parameters = facts.trait_parameters(lib).ok_or(HeadError::Filed {
-        want, at: super::head_record::HeadAt::Trait(lib), what: "the trait's generic parameters are missing",
-    })?;
+    let parameters = facts.trait_parameters(lib).ok_or_else(|| HeadError::filed(want, super::head_record::HeadAt::Trait(lib), "the trait's generic parameters are missing"))?;
     Ok(Homes { local, ..trait_crates(facts.crate_of(lib), shape, local, parameters) })
 }
 

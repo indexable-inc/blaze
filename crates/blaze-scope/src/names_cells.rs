@@ -61,7 +61,7 @@ use crate::names_record::{NamesRecord, NamesRecordError, Verified};
 use crate::resolve::{CrateNames, aligned_ref};
 
 pub use crate::cell_key::{KEY_DOMAIN, NameCell, Section};
-use crate::cell_key::KEYS;
+use crate::cell_key::{KEYS, tagged_digest};
 /// The default domain of a cell's digest. "1": a `Module` cell that held the module's textual macros
 /// and marks, now the `Textual` cell's. "4": 128-bit cell digests in `TABLE_ROW` (32 B rows).
 /// "5": `ModExports` covers `chain`, `refused`, and `macro_exports`; adds `ModImplRows` (tag 25).
@@ -1350,15 +1350,14 @@ pub enum InterfaceCell {
 impl InterfaceCell {
     /// The cell's 16-byte key in [`KEY_DOMAIN`], using tags `22..=25` (disjoint from [`NameCell`]).
     pub fn key(self) -> [u8; 16] {
-        let mut h = Hasher::of(&KEYS);
-        match self {
-            InterfaceCell::ModNames { module } => h.update(&[22]).id(&module.0),
-            InterfaceCell::ModExports { module } => h.update(&[23]).id(&module.0),
-            InterfaceCell::CrateMeta { krate } => h.update(&[24]).update(&krate),
-            InterfaceCell::ModImplRows { module } => h.update(&[25]).id(&module.0),
+        let digest = match self {
+            InterfaceCell::ModNames { module } => tagged_digest(&KEYS, 22, &[], &module.0.0),
+            InterfaceCell::ModExports { module } => tagged_digest(&KEYS, 23, &[], &module.0.0),
+            InterfaceCell::CrateMeta { krate } => tagged_digest(&KEYS, 24, &[], &krate),
+            InterfaceCell::ModImplRows { module } => tagged_digest(&KEYS, 25, &[], &module.0.0),
         };
         let mut key = [0u8; 16];
-        key.copy_from_slice(&h.finish().0[..16]);
+        key.copy_from_slice(&digest.0[..16]);
         key
     }
 

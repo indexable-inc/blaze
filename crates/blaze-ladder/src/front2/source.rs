@@ -1663,7 +1663,7 @@ impl SharedLocalStarts {
         match starts {
             Ok(map) => map.get(&wanted).copied().flatten().ok_or(PositionGap::NoItem),
             Err((gap, cause)) => {
-                if let Some(cause) = cause && records.log.is_empty() {
+                if let Some(cause) = cause.as_ref().filter(|_| records.log.is_empty()) {
                     records.log.put(match cause {
                         ScanCause::Items(index, error) => SourceError::Items {
                             krate: *index, name: records.log.name(*index), error: error.clone(),
@@ -1774,7 +1774,7 @@ impl<'n> Records<'n> {
                 h.update(&[u8::from(proc_macro)]);
                 // Same inventory as the member group's SharedAnyFilter.
                 // Host-only macro dependencies have no target impl table.
-                if let Some(tables) = tables && super::linked::links_unit(i == 0, proc_macro) {
+                if let Some(tables) = tables.filter(|_| super::linked::links_unit(i == 0, proc_macro)) {
                     let id = match tables.content_id(*key) {
                         Ok(id) => id,
                         Err(unavailable) => {
@@ -2086,11 +2086,11 @@ impl<'n> Records<'n> {
     }
 
     /// An items record's answer, its error filed.
-    fn read<T>(&self, krate: usize, answer: Result<T, ItemsRecordError>) -> Option<T> {
+    fn read<T>(&self, krate: usize, answer: Result<T, impl Into<ItemsRecordError>>) -> Option<T> {
         match answer {
             Ok(t) => Some(t),
             Err(error) => {
-                self.log.put(SourceError::Items { krate, name: self.log.name(krate), error });
+                self.log.put(SourceError::Items { krate, name: self.log.name(krate), error: error.into() });
                 None
             }
         }
@@ -2811,11 +2811,12 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
     }
 
     fn in_sans_io_scope(self, key: ItemKey, module: ItemKey) -> bool {
-        if let Some(krate) = self.items.crate_of(key)
-            && let Some(record) = self.items_of(krate)
-            && let Some(Some(row)) = self.read(krate, record.identity(key))
-        {
-            return row.sans_io;
+        if let Some(krate) = self.items.crate_of(key) {
+            if let Some(record) = self.items_of(krate) {
+                if let Some(Some(row)) = self.read(krate, record.identity(key)) {
+                    return row.sans_io;
+                }
+            }
         }
         let Some(krate) = self.items.crate_of(module) else { return false };
         let Some(record) = self.items_of(krate) else { return false };

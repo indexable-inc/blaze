@@ -330,7 +330,7 @@ fn take<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, t: Target<'_>) -> 
             },
         };
         let c = match &lowered {
-            Err(BodyError::Convert { why: Some(Why::NeedConst(c, _)), .. }) | Err(BodyError::Head { error: HeadError::Item(_, Why::NeedConst(c, _)), .. }) if lens < MOST_LENS => *c,
+            Err(error) if lens < MOST_LENS && error.need_const().is_some() => error.need_const().expect("matched a missing constant"),
             Ok(_) | Err(_) => break lowered,
         };
         lens += 1;
@@ -367,7 +367,8 @@ fn container_head(r: &mut Records<'_, '_>, lib: blaze_id::ItemKey, is_trait: boo
         loop {
             match r.store.ensure(r.names, r.keys, w) {
                 Ok(()) => break,
-                Err(HeadError::Item(_, Why::NeedConst(c, _))) if lens < MOST_LENS => {
+                Err(error) if lens < MOST_LENS && error.need_const().is_some() => {
+                    let c = error.need_const().expect("matched a missing constant");
                     lens += 1;
                     if let Err(e) = eval_len(r, c) {
                         return Err((format!("container head: const {}", cls(&format!("{e:?}"))), short(&format!("{e:?}"), 300)));

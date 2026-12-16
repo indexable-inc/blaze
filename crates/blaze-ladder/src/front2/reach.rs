@@ -449,7 +449,7 @@ fn check_failed(r: &Records<'_, '_>, e: &CheckFail) -> Reached {
             let class = match error {
                 HeadError::Item(lib, why) => {
                     let chain = class_chain(&format!("{why:?}"), 3);
-                    let path = match why {
+                    let path = match why.as_ref() {
                         Why::Resolve(_, at) => r.names.item_text(*lib).and_then(|t| t.text.get(at.start as usize..at.end as usize)),
                         _ => None,
                     };

@@ -2,7 +2,7 @@ use blaze_typeck::borrow_air::FieldRegion::{Arg, Bound, Lifetime, Static};
 use blaze_id::ContentId;
 
 use super::super::head_tests::{a, world_of};
-use super::{FreezeError, FrozenError, FrozenHead, file_frozen, freeze};
+use super::{FreezeFailure, FrozenError, FrozenHead, file_frozen, freeze};
 use crate::front2::heads::{CoherenceMarks, Store, Want};
 use crate::front2::keys::{Keys, checker_of};
 use crate::front2::receiver::Pointers;
@@ -36,7 +36,7 @@ fn wrapper(text: &'static str) -> (ContentId, CoherenceMarks) {
     let keys = Keys::new_in(a());
     let wrong = Want::Fn(lib);
     let error = file_frozen(names, wrong, frozen, &store, &keys, a()).expect_err("a body can only import the requested cell");
-    assert!(matches!(error, FreezeError::Read { want, error: FrozenError::WrongCell { found } } if want == wrong && found == Want::Adt(lib)));
+    assert!(matches!(error.failure(), Some(FreezeFailure::Read { want, error: FrozenError::WrongCell { found } }) if *want == wrong && *found == Want::Adt(lib)));
     file_frozen(names, Want::Adt(lib), frozen, &store, &keys, a()).expect("import the completed Wrapper record");
     let row = store.adts.get(&checker_of(lib)).expect("imported Wrapper");
     assert_eq!(row.lifetimes, 2);

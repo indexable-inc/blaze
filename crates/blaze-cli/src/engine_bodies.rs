@@ -56,7 +56,7 @@ use blaze_ladder::front2::project_records::{BodySource, index_outlined_by_chain,
 use blaze_ladder::front2::source::NamesSource;
 use blaze_ladder::front2::tables::cost::{Cost, Gauge};
 use blaze_ladder::front2::heads::Want;
-use blaze_ladder::front2::tables::head::{CellFailure, ConstValues, FreezeError, NotTheirs, SeededHeads, SeededHeadsOpts, cell_id as head_cell_id};
+use blaze_ladder::front2::tables::head::{CellFailure, ConstValues, FreezeError, FreezeFailure, NotTheirs, SeededHeads, SeededHeadsOpts, cell_id as head_cell_id};
 use blaze_ladder::front2::tables::recorder::{BodyReadScratch, CoarseRead, PlacedCell, Recorder, RecorderOpts, SharedBindingKeys, TableRead};
 use blaze_ladder::front2::tables::seeds::{HeadSeed, SeedError};
 use blaze_ladder::front2::tables::task::{BodyFrame, ReadIds, ReadKeyer, Said as Line, SaidWhat, StretchStore, StretchStoreOpts, TaskError, WorkBytes, check_body_item};
@@ -10233,24 +10233,25 @@ enum Unmade {
 /// The head a seed's freeze could not make, by the error's kind. Every variant is named (no
 /// `_` arm), so a new one is classed here when it is added (rule 76).
 fn unmade_cell(error: &FreezeError) -> Unmade {
-    match error {
-        FreezeError::Fill { want, .. }
-        | FreezeError::Head { want, .. }
-        | FreezeError::Const { want, .. }
-        | FreezeError::Record { want, .. }
-        | FreezeError::TooBig { want, .. }
-        | FreezeError::NoText { want }
-        | FreezeError::Steps { want, .. } => Unmade::Head(*want),
+    let Some(failure) = error.failure() else { return Unmade::Engine };
+    match failure {
+        FreezeFailure::Fill { want, .. }
+        | FreezeFailure::Head { want, .. }
+        | FreezeFailure::Const { want, .. }
+        | FreezeFailure::Record { want, .. }
+        | FreezeFailure::TooBig { want, .. }
+        | FreezeFailure::NoText { want }
+        | FreezeFailure::Steps { want, .. } => Unmade::Head(*want),
         // The body read this cell. Its retained direct need may lead to a different root.
-        FreezeError::Again { want, .. } => Unmade::Head(*want),
+        FreezeFailure::Again { want, .. } => Unmade::Head(*want),
         // A member's head not frozen for this body's unit (engine_seeds.rs `StretchHeads`):
         // seeded as `SeedError::NotInItsUnit`/`NoMemberCell`, here only as its kind.
-        FreezeError::NotTheirs { want, .. } => Unmade::Head(*want),
-        FreezeError::TooDeep { outermost, .. } => Unmade::Head(*outermost),
-        FreezeError::NoWant { .. } => Unmade::Unnamed,
+        FreezeFailure::NotTheirs { want, .. } => Unmade::Head(*want),
+        FreezeFailure::TooDeep { outermost, .. } => Unmade::Head(*outermost),
+        FreezeFailure::NoWant { .. } => Unmade::Unnamed,
         // A cell asked that is no cell, bytes that do not read, or the driver's own signal
         // escaping it: faults of the engine, never of the project's head.
-        FreezeError::OwnerScope { .. } | FreezeError::NotACell { .. } | FreezeError::Read { .. } | FreezeError::Unfrozen { .. } => Unmade::Engine,
+        FreezeFailure::OwnerScope { .. } | FreezeFailure::NotACell { .. } | FreezeFailure::Read { .. } => Unmade::Engine,
     }
 }
 
@@ -11406,26 +11407,23 @@ impl<'n> HeadSeed<'n> for LazyBodySeed<'_, '_, '_, '_, '_, 'n, '_> {
                 return Ok(blaze_ladder::front2::heads::Seeded::Filed);
             }
             crate::engine_seeds::KnownFrozen::Refused(why) => {
-                return Err(SeedError::of_freeze(FreezeError::NotTheirs { want: cell, why }));
+                return Err(SeedError::of_freeze(FreezeError::failed(FreezeFailure::NotTheirs { want: cell, why })));
             }
             crate::engine_seeds::KnownFrozen::Freeze => {}
         }
         let cell_key = blaze_ladder::front2::tables::head::want_bytes(cell);
         if let Some(prev) = self.failures.borrow().get(&cell_key) {
             let err = match prev {
-                blaze_ladder::front2::tables::head::OwnedCellFailure::Own(_) => FreezeError::Again { want: cell, failed: cell },
-                blaze_ladder::front2::tables::head::OwnedCellFailure::Needs(failed) => FreezeError::Again { want: cell, failed: *failed },
-                blaze_ladder::front2::tables::head::OwnedCellFailure::Refused { want, why } => FreezeError::NotTheirs { want: *want, why: *why },
+                blaze_ladder::front2::tables::head::OwnedCellFailure::Own(_) => FreezeError::failed(FreezeFailure::Again { want: cell, failed: cell }),
+                blaze_ladder::front2::tables::head::OwnedCellFailure::Needs(failed) => FreezeError::failed(FreezeFailure::Again { want: cell, failed: *failed }),
+                blaze_ladder::front2::tables::head::OwnedCellFailure::Refused { want, why } => FreezeError::failed(FreezeFailure::NotTheirs { want: *want, why: *why }),
             };
             return Err(SeedError::of_freeze(err));
         }
         let lazy = match self.inner.get_or_init(|| self.build_freezer()) {
             Ok(lazy) => *lazy,
             Err(refused) => {
-                return Err(SeedError::of_freeze(FreezeError::NotTheirs {
-                    want: cell,
-                    why: NotTheirs::Failed { said: refused.0 },
-                }));
+                return Err(SeedError::of_freeze(FreezeError::failed(FreezeFailure::NotTheirs { want: cell, why: NotTheirs::Failed { said: refused.0 } })));
             }
         };
         struct FreezeResetGuard<'a, 'k, 'm> {
@@ -11472,7 +11470,7 @@ impl<'n> HeadSeed<'n> for LazyBodySeed<'_, '_, '_, '_, '_, 'n, '_> {
                 for (failed, failure, _) in freezer.failures_from(0) {
                     match failure {
                         CellFailure::Own(error) => blaze_ladder::front2::tables::seeds::RequestHeads::refused(self.heads, failed, error),
-                        CellFailure::Needs(needed) => blaze_ladder::front2::tables::seeds::RequestHeads::refused(self.heads, failed, &FreezeError::Again { want: failed, failed: needed }),
+                        CellFailure::Needs(needed) => blaze_ladder::front2::tables::seeds::RequestHeads::refused(self.heads, failed, &FreezeError::failed(FreezeFailure::Again { want: failed, failed: needed })),
                         CellFailure::Refused { .. } => {}
                     }
                 }
@@ -11495,7 +11493,7 @@ impl<'n> HeadSeed<'n> for LazyBodySeed<'_, '_, '_, '_, '_, 'n, '_> {
                 Ok(blaze_ladder::front2::heads::Seeded::Filed)
             }
             crate::engine_seeds::KnownFrozen::Refused(why) => {
-                Err(SeedError::of_freeze(FreezeError::NotTheirs { want: cell, why }))
+                Err(SeedError::of_freeze(FreezeError::failed(FreezeFailure::NotTheirs { want: cell, why })))
             }
             crate::engine_seeds::KnownFrozen::Freeze => Err(SeedError::NotFrozen { need, cell }),
         }
@@ -12259,7 +12257,7 @@ where
                         if let TaskError::Cell { shown, .. } = &mut error {
                             shown.version = shown.krate.and_then(|i| group.crates.world_at(i)).map(|at| group.list.version(at));
                         }
-                        seed_refused = matches!(error, TaskError::Seed { .. } | TaskError::Cell { error: FreezeError::Record { .. }, .. });
+                        seed_refused = matches!(error, TaskError::Seed { .. }) || matches!(&error, TaskError::Cell { error, .. } if matches!(error.failure(), Some(FreezeFailure::Record { .. })));
                         // The checker converts its verdict's facts to reads after checking.
                         // If that conversion stopped, even the unvisited suffix can have
                         // affected the answer. Only a stop during setup has a complete prefix.
@@ -12455,7 +12453,7 @@ where
                                 let step = |cell| {
                                     // Only failed freezes need a retained entry. A refusal from cell_of,
                                     // for example, is the typed error of this ask itself.
-                                    if !matches!(error, FreezeError::Again { .. } | FreezeError::NotTheirs { why: NotTheirs::Failed { .. }, .. }) {
+                                    if !matches!(error.failure(), Some(FreezeFailure::Again { .. } | FreezeFailure::NotTheirs { why: NotTheirs::Failed { .. }, .. })) {
                                         return Some(Step::End(cell, Cause::own(&error, opened.records, g)));
                                     }
                                     if let Some(local) = seed.and_then(|s| s.with_failure(cell, |failure| seed_cause(cell, failure, shared.seeds, opened.records, &mut head_failed, g))) {
@@ -12473,8 +12471,12 @@ where
                             Unmade::Engine => Some(Said::Task(TaskError::Seed { body, error: SeedError::Freeze(error) })),
                         }
                     }
-                    Some(Said::Task(error @ TaskError::Cell { error: FreezeError::Record { want, .. }, .. })) => {
-                        head = Some(want);
+                    Some(Said::Task(error @ TaskError::Cell { .. })) => {
+                        if let TaskError::Cell { error: cell, .. } = &error {
+                            if let Some(FreezeFailure::Record { want, .. }) = cell.failure() {
+                                head = Some(*want);
+                            }
+                        }
                         Some(Said::Task(error))
                     }
                     Some(Said::Task(TaskError::Seed { body, error })) => {

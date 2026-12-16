@@ -28,7 +28,7 @@ use blaze_drive::cells::Cell;
 use blaze_ladder::front2::consts::ConstFail;
 use blaze_ladder::front2::heads::{HeadError, Want};
 use blaze_ladder::front2::source::{NamesSource, Records};
-use blaze_ladder::front2::tables::head::{CellFailure, ConstRefused, FreezeError, HeadDone, MOST_MAKING, NotTheirs, SeededHeads, want_bytes};
+use blaze_ladder::front2::tables::head::{CellFailure, ConstRefused, FreezeError, FreezeFailure, HeadDone, MOST_MAKING, NotTheirs, SeededHeads, want_bytes};
 use blaze_ladder::front2::types::Why;
 use blaze_ladder::resolve::ResolveError;
 use blaze_own::Alloc;
@@ -350,10 +350,11 @@ impl RootKind {
     }
 
     pub(crate) fn of(error: &FreezeError) -> Self {
-        match error {
-            FreezeError::Const { .. } => Self::Constant,
-            FreezeError::NotACell { .. } | FreezeError::Read { .. } | FreezeError::Unfrozen { .. } | FreezeError::OwnerScope { .. }
-            | FreezeError::NotTheirs { why: NotTheirs::NoCell { .. } | NotTheirs::OtherUnits { .. }, .. } => Self::Engine,
+        let Some(failure) = error.failure() else { return Self::Engine };
+        match failure {
+            FreezeFailure::Const { .. } => Self::Constant,
+            FreezeFailure::NotACell { .. } | FreezeFailure::Read { .. } | FreezeFailure::OwnerScope { .. }
+            | FreezeFailure::NotTheirs { why: NotTheirs::NoCell { .. } | NotTheirs::OtherUnits { .. }, .. } => Self::Engine,
             _ => Self::Head,
         }
     }
@@ -378,7 +379,7 @@ impl Cause {
 
     pub(crate) fn from_reason<'n>(error: &FreezeError, why: &'static str, records: &'n Records<'n>, g: Alloc<'static>) -> Self {
         let mut cause = Self::new(RootKind::of(error), why);
-        if let FreezeError::Const { c, .. } = error {
+        if let Some(FreezeFailure::Const { c, .. }) = error.failure() {
             let constant = cause_label(records, Want::Head(*c), g);
             cause.words = leak(g, format_args!("{} (constant `{constant}`)", cause.group));
         }
@@ -387,7 +388,8 @@ impl Cause {
         // in one module, so the closing lines rank the paths by how many heads each stops
         // (check-11, 2026-11-28: "heads: 1322 head(s) failed: a path did not resolve (Path)"
         // named no path). No key in either (module docs): the module by its path.
-        if let FreezeError::Head { error: HeadError::Item(item, Why::Resolve(ResolveError::Path(e), r)), .. } = error {
+        if let Some(FreezeFailure::Head { error: HeadError::Item(item, reason), .. }) = error.failure() {
+            let Why::Resolve(ResolveError::Path(e), r) = reason.as_ref() else { return cause };
             let module = blaze_ladder::front2::item_shown::ItemShown::of_lib(records, e.module);
             let module = module.path().unwrap_or("an unnamed module");
             let detail = match written_path(records, *item, r.start, r.end, e.at) {
@@ -463,7 +465,7 @@ impl Step {
             CellFailure::Needs(next) => Self::Needs(next),
             CellFailure::Own(error) => Self::End(cell, Cause::own(error, records, g)),
             CellFailure::Refused { want, why } => {
-                let kind = RootKind::of(&FreezeError::NotTheirs { want, why });
+                let kind = RootKind::of(&FreezeError::failed(FreezeFailure::NotTheirs { want, why }));
                 Self::End(want, Cause::new(kind, why.said()))
             }
         }
@@ -483,7 +485,7 @@ pub(crate) fn published<'n>(want: Want, failure: CellFailure<'_>, records: &'n R
     match failure {
         CellFailure::Own(error) => Some((Cause::own(error, records, g), None)),
         CellFailure::Needs(next) => {
-            let error = FreezeError::Again { want, failed: next };
+            let error = FreezeError::failed(FreezeFailure::Again { want, failed: next });
             Some((Cause::new(RootKind::Head, leak(g, format_args!("{}", Reason(&error)))), Some(next)))
         }
         CellFailure::Refused { .. } => None,
@@ -532,7 +534,7 @@ pub(crate) fn head_result<'n, N: NamesSource<'n>>(
     made: HeadDone<'static>,
 ) -> Result<HeadDone<'static>, Cause> {
     let Some(error) = &made.failed else { return Ok(made) };
-    if source.failure(asked).is_none() && !matches!(error, FreezeError::Again { .. } | FreezeError::NotTheirs { why: NotTheirs::Failed { .. }, .. }) {
+    if source.failure(asked).is_none() && !matches!(error.failure(), Some(FreezeFailure::Again { .. } | FreezeFailure::NotTheirs { why: NotTheirs::Failed { .. }, .. })) {
         return Err(Cause::own(error, job.records, job.g));
     }
     Err(root_cause(asked, |cell| {
@@ -553,13 +555,16 @@ pub(crate) struct Reason<'e>(pub(crate) &'e FreezeError);
 
 impl fmt::Display for Reason<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
-            FreezeError::OwnerScope { why, .. } => f.write_str(why),
-            FreezeError::NotACell { .. } => write!(f, "its want is no item's whole want (front2 tables/head.rs `NotACell`)"),
-            FreezeError::Fill { error, .. } => write!(f, "no want makes a head it needs ({})", Variant(error)),
-            FreezeError::NoWant { error, .. } => write!(f, "no want makes a head cell it reads ({})", Variant(error)),
-            FreezeError::Head { error, .. } => head_words(error, f),
-            FreezeError::Const { error, .. } => {
+        let Some(failure) = self.0.failure() else {
+            return write!(f, "a cell was asked inside another cell's freeze before it was frozen");
+        };
+        match failure {
+            FreezeFailure::OwnerScope { why, .. } => f.write_str(why),
+            FreezeFailure::NotACell { .. } => write!(f, "its want is no item's whole want (front2 tables/head.rs `NotACell`)"),
+            FreezeFailure::Fill { error, .. } => write!(f, "no want makes a head it needs ({})", Variant(error)),
+            FreezeFailure::NoWant { error, .. } => write!(f, "no want makes a head cell it reads ({})", Variant(error)),
+            FreezeFailure::Head { error, .. } => head_words(error, f),
+            FreezeFailure::Const { error, .. } => {
                 write!(f, "the value of a constant its type holds: ")?;
                 match error {
                     ConstRefused::NoEvaluator => write!(f, "the freeze has no constant evaluator"),
@@ -569,15 +574,14 @@ impl fmt::Display for Reason<'_> {
                     ConstRefused::TypeNeedsConst { .. } => write!(f, "its own type needs another constant's value first"),
                 }
             }
-            FreezeError::Record { error, .. } => write!(f, "its head record could not be written ({})", Variant(error)),
-            FreezeError::TooBig { what, .. } => write!(f, "{what} past what the form holds"),
-            FreezeError::Read { error, .. } => write!(f, "a frozen head did not read back ({})", Variant(error)),
-            FreezeError::NoText { .. } => write!(f, "the names library has no text of its item"),
-            FreezeError::Unfrozen { .. } => write!(f, "a cell was asked inside another cell's freeze before it was frozen"),
-            FreezeError::TooDeep { .. } => write!(f, "a chain of cells, each needing the next, deeper than a freeze follows"),
-            FreezeError::Steps { most, .. } => write!(f, "more than {most} freeze attempts"),
-            FreezeError::Again { .. } => write!(f, "a head it reads failed when first frozen"),
-            FreezeError::NotTheirs { why, .. } => write!(f, "{}", why.said()),
+            FreezeFailure::Record { error, .. } => write!(f, "its head record could not be written ({})", Variant(error)),
+            FreezeFailure::TooBig { what, .. } => write!(f, "{what} past what the form holds"),
+            FreezeFailure::Read { error, .. } => write!(f, "a frozen head did not read back ({})", Variant(error)),
+            FreezeFailure::NoText { .. } => write!(f, "the names library has no text of its item"),
+            FreezeFailure::TooDeep { .. } => write!(f, "a chain of cells, each needing the next, deeper than a freeze follows"),
+            FreezeFailure::Steps { most, .. } => write!(f, "more than {most} freeze attempts"),
+            FreezeFailure::Again { .. } => write!(f, "a head it reads failed when first frozen"),
+            FreezeFailure::NotTheirs { why, .. } => write!(f, "{}", why.said()),
         }
     }
 }

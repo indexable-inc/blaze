@@ -1810,14 +1810,17 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             }
             match node {
                 PNode::Alias { args: l, .. } => {
-                    if let Some(u) = under
-                        && let Ok(total_u32) = blaze_typeck::regions::slots(head_tys, t, &arity, self.alloc)
-                        && let Ok(total) = usize::try_from(total_u32)
-                        && let Some(alias_end) = node_start.checked_add(total)
-                        && let Some(alias_slots) = slots.get(node_start..alias_end)
-                        && let Ok(rc) = RegionCol::lay(head_tys, t, &arity, alias_slots, self.alloc)
-                    {
-                        raw.push((rc, u));
+                    if let Some(u) = under {
+                        let alias_slots = blaze_typeck::regions::slots(head_tys, t, &arity, self.alloc)
+                            .ok()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .and_then(|n| node_start.checked_add(n))
+                            .and_then(|end| slots.get(node_start..end));
+                        if let Some(slice) = alias_slots {
+                            if let Ok(rc) = RegionCol::lay(&head_tys, t, &arity, slice, self.alloc) {
+                                raw.push((rc, u));
+                            }
+                        }
                     }
                     let Ok(xs) = head_tys.list(l) else { break };
                     for &c in xs.iter().rev() {
@@ -1836,7 +1839,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                             }
                         }
                     }
-                    if let Some(af) = adt && has_alias {
+                    if let Some(af) = adt.filter(|_| has_alias) {
                         extracted.clear();
                         super::param_outlives::extract_adt_param_outlives(facts, head_tys, adt_key, af.is_enum, &mut extracted, self.alloc);
                         if !extracted.is_empty() {
@@ -1884,7 +1887,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                                         Region::Late { .. } => continue,
                                     };
                                     let Some(arg_slots) = slots.get(alo..ahi) else { continue };
-                                    let Ok(rc) = RegionCol::lay(head_tys, arg_ty, &arity, arg_slots, self.alloc) else {
+                                    let Ok(rc) = RegionCol::lay(&head_tys, arg_ty, &arity, arg_slots, self.alloc) else {
                                         continue;
                                     };
                                     has_adt_alias = true;
@@ -2070,7 +2073,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                             continue;
                         }
                         let Some(self_slots) = cv.col.child(0) else { continue };
-                        let Ok(rc) = RegionCol::lay(head_tys, self_ty, &arity, self_slots, self.alloc) else {
+                        let Ok(rc) = RegionCol::lay(&head_tys, self_ty, &arity, self_slots, self.alloc) else {
                             continue;
                         };
                         let col_idx = cols_out.len();
@@ -3178,10 +3181,10 @@ mod wave26c_select_keyed_tests {
 
         let arity = TestArity(TR);
         let mut head = HeadRegions::new_in(LifetimeParams::new_in(0, a), a);
-        let self_col = RegionCol::lay(tys.view(), bytes_ty, &arity, &[], a).expect("lay self_col");
-        let trait_col = RegionCol::lay(tys.view(), impl_tr_ty, &arity, &[], a).expect("lay trait_col");
+        let self_col = RegionCol::lay(&tys.view(), bytes_ty, &arity, &[], a).expect("lay self_col");
+        let trait_col = RegionCol::lay(&tys.view(), impl_tr_ty, &arity, &[], a).expect("lay trait_col");
         head.impl_header = Some((self_col, Some(trait_col)));
-        let assoc = RegionCol::lay(tys.view(), rej_ty, &arity, &[], a).expect("lay assoc");
+        let assoc = RegionCol::lay(&tys.view(), rej_ty, &arity, &[], a).expect("lay assoc");
         let regions = TestRegions { imp: IMP, rej: REJ, head: &head, assoc: &assoc };
         let facts = TestFacts(&regions);
 

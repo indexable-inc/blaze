@@ -366,7 +366,7 @@ impl Decls {
     }
 
     fn col(&self, into: &PortableTys<'_>, ty: PTy, slots: &[Region], item: ItemKey) -> RegionCol<Alloc<'static>> {
-        RegionCol::lay(into.view(), ty, self, slots, alloc()).unwrap_or_else(|e| panic!("{item:?}'s column {slots:?} does not fit its type: {e:?}"))
+        RegionCol::lay(&into.view(), ty, self, slots, alloc()).unwrap_or_else(|e| panic!("{item:?}'s column {slots:?} does not fit its type: {e:?}"))
     }
 }
 

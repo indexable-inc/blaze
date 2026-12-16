@@ -1458,7 +1458,7 @@ fn an_impls_empty_column_clause_is_tied_where_it_names_a_region() {
     let marker_clause = t.extrait(T_MARKER, &[p0]);
     let marker_header = t.extrait(T_MARKER, &[r]);
     let facts = Facts::default().trait_(T_OTHER, 0).trait_(T_MARKER, 0).adt(K_WRAP, 0, &[Variance::Co, Variance::Co]);
-    let marker_col = blaze_typeck::regions::RegionCol::lay(t.t.view(), marker_clause, &facts, NONE, alloc()).expect("`A: Marker`'s column is empty");
+    let marker_col = blaze_typeck::regions::RegionCol::lay(&t.t.view(), marker_clause, &facts, NONE, alloc()).expect("`A: Marker`'s column is empty");
     assert_eq!(marker_col.len(), 0, "`A: Marker` writes no region");
     let views = [blaze_typeck::region_facts::ClauseView { nth: 0, binders: 0, col: blaze_typeck::region_facts::ColView::of(&marker_col), outlives: None }];
     let where_marker = ImplWhere { params: &[], outlives: &[], views: &views };
@@ -1761,7 +1761,7 @@ fn assoc_item_bounds_prove_alias_trait_clauses() {
     let args = [arg(searcher_alias, 1, 1), arg(r, 2, 1)];
     let dest = arg(r, 3, 1);
 
-    let item_col = blaze_typeck::regions::RegionCol::lay(t.t.view(), item_bound_ty, &facts, P00, alloc()).expect("item bound laid");
+    let item_col = blaze_typeck::regions::RegionCol::lay(&t.t.view(), item_bound_ty, &facts, P00, alloc()).expect("item bound laid");
     let cv = ClauseView { nth: 0, binders: 0, col: ColView::of(&item_col), outlives: None };
     let sel_with = AssocSel { bound: Some((1, [cv])) };
     let (res, rec) = run(&cols, &sel_with, &Own::default(), 4, Callee::Fn(sig), generics, &args, dest);
@@ -1817,7 +1817,7 @@ fn higher_ranked_clause_instantiation_and_negative_control() {
     let types = [arg(p0, 0, 0)];
     let generics = GenericArgs { lifetimes: range(0, 1), types: &types };
     let args = [arg(p0, 0, 0), arg(r, 1, 1)];
-    let hrtb_col = blaze_typeck::regions::RegionCol::lay(t.t.view(), tr_r, &facts, L00, alloc()).expect("hrtb clause laid");
+    let hrtb_col = blaze_typeck::regions::RegionCol::lay(&t.t.view(), tr_r, &facts, L00, alloc()).expect("hrtb clause laid");
     let own_hrtb = OwnClauses { views: [ClauseView { nth: 0, binders: 1, col: ColView::of(&hrtb_col), outlives: None }] };
     let (res, rec) = run(&cols, &Sel::default(), &own_hrtb, 2, Callee::Fn(sig), generics, &args, arg(unit, 2, 0));
     assert_eq!(res, Ok(()), "for<'a> Tr<&'a u8> proves Tr<&'x u8>: {res:?}");
@@ -1831,7 +1831,7 @@ fn higher_ranked_clause_instantiation_and_negative_control() {
     let sig_hr = Sig { item: METHOD, params: ParamsView::of(&p0_none), inputs: &inputs_hr, output: ty(unit, NONE), clauses: &clauses_hr };
     let generics_hr = GenericArgs { lifetimes: SlotRange::EMPTY, types: &types };
     let args_hr = [arg(p0, 0, 0)];
-    let fixed_col = blaze_typeck::regions::RegionCol::lay(t.t.view(), tr_r, &facts, P0, alloc()).expect("fixed clause laid");
+    let fixed_col = blaze_typeck::regions::RegionCol::lay(&t.t.view(), tr_r, &facts, P0, alloc()).expect("fixed clause laid");
     let own_fixed = OwnClauses { views: [ClauseView { nth: 0, binders: 0, col: ColView::of(&fixed_col), outlives: None }] };
     let (res, rec) = run(&cols, &Sel::default(), &own_fixed, 1, Callee::Fn(sig_hr), generics_hr, &args_hr, arg(unit, 1, 0));
     assert_eq!(res, Ok(()), "clause Skolemization emits placeholder constraint: {res:?}");
@@ -2151,7 +2151,7 @@ fn assoc_type_item_outlives_bound_proves_alias_static() {
         absent!(trait_clauses, opaque_clauses, rpitit_target);
     }
 
-    let col_self = RegionCol::lay(t.t.view(), alias_err, &facts, NONE, alloc()).expect("empty column");
+    let col_self = RegionCol::lay(&t.t.view(), alias_err, &facts, NONE, alloc()).expect("empty column");
     let views = [ClauseView { nth: 0, binders: 0, col: ColView::of(&col_self), outlives: Some(Region::Static) }];
     let sel_with = WithAssocOutlives { views: &views };
 
@@ -2224,8 +2224,8 @@ fn opaque_ancestor_clause_elaborates_for_alias_subject() {
     }
 
     const P0_P0: &[Region] = &[Region::Param(0), Region::Param(0)];
-    let op_col = RegionCol::lay(t.t.view(), op_is_sub, &facts, P0_P0, alloc()).unwrap();
-    let sub_col = RegionCol::lay(t.t.view(), self_out_is_target, &facts, P0, alloc()).unwrap();
+    let op_col = RegionCol::lay(&t.t.view(), op_is_sub, &facts, P0_P0, alloc()).unwrap();
+    let sub_col = RegionCol::lay(&t.t.view(), self_out_is_target, &facts, P0, alloc()).unwrap();
     let op_views = [ClauseView { nth: 0, binders: 0, col: ColView::of(&op_col), outlives: None }];
     let sub_views = [ClauseView { nth: 0, binders: 0, col: ColView::of(&sub_col), outlives: None }];
     let sel = OpSel { op_views: &op_views, sub_views: &sub_views, op_unmade: false };
@@ -2368,9 +2368,9 @@ fn opaque_supertrait_static_outlives_does_not_constrain_captures() {
     }
 
     const P0_P1: &[Region] = &[Region::Param(0), Region::Param(1)];
-    let op_col = RegionCol::lay(t.t.view(), op_is_sub, &facts, P0_P1, alloc()).unwrap();
-    let sub_col = RegionCol::lay(t.t.view(), self_is_base, &facts, NONE, alloc()).unwrap();
-    let base_self_col = RegionCol::lay(t.t.view(), p0, &facts, NONE, alloc()).unwrap();
+    let op_col = RegionCol::lay(&t.t.view(), op_is_sub, &facts, P0_P1, alloc()).unwrap();
+    let sub_col = RegionCol::lay(&t.t.view(), self_is_base, &facts, NONE, alloc()).unwrap();
+    let base_self_col = RegionCol::lay(&t.t.view(), p0, &facts, NONE, alloc()).unwrap();
     let op_views = [ClauseView { nth: 0, binders: 0, col: ColView::of(&op_col), outlives: None }];
     let sub_views = [ClauseView { nth: 0, binders: 0, col: ColView::of(&sub_col), outlives: None }];
     let base_views = [ClauseView { nth: 0, binders: 0, col: ColView::of(&base_self_col), outlives: Some(Region::Static) }];
@@ -2430,8 +2430,8 @@ fn higher_ranked_gat_projection_supertrait_clause_normalizes_cleanly() {
     let cols = Columns::new(t.t.view(), &facts, &facts);
 
     const L00_L00: &[Region] = &[Region::Late { binder: 0, var: 0 }, Region::Late { binder: 0, var: 0 }];
-    let owner_col = RegionCol::lay(t.t.view(), self_is_conf, &facts, NONE, alloc()).unwrap();
-    let conf_proj_col = RegionCol::lay(t.t.view(), proj_clause, &facts, L00_L00, alloc()).unwrap();
+    let owner_col = RegionCol::lay(&t.t.view(), self_is_conf, &facts, NONE, alloc()).unwrap();
+    let conf_proj_col = RegionCol::lay(&t.t.view(), proj_clause, &facts, L00_L00, alloc()).unwrap();
     let owner_clauses = [ClauseView { nth: 0, binders: 0, col: ColView::of(&owner_col), outlives: None }];
     let conf_views = [ClauseView { nth: 0, binders: 1, col: ColView::of(&conf_proj_col), outlives: None }];
 
@@ -2593,8 +2593,8 @@ fn higher_ranked_impl_projection_propagates_bound_type_param() {
         .alias(T_FN_ONCE, OUTPUT, 0);
     let cols = Columns::new(t.t.view(), &facts, &facts);
 
-    let proj_col = RegionCol::lay(t.t.view(), impl_proj, &facts, L00, alloc()).unwrap();
-    let r_subj_col = RegionCol::lay(t.t.view(), p1, &facts, NONE, alloc()).unwrap();
+    let proj_col = RegionCol::lay(&t.t.view(), impl_proj, &facts, L00, alloc()).unwrap();
+    let r_subj_col = RegionCol::lay(&t.t.view(), p1, &facts, NONE, alloc()).unwrap();
     let impl_views = [
         ClauseView { nth: 0, binders: 1, col: ColView::of(&proj_col), outlives: None },
         ClauseView { nth: 1, binders: 0, col: ColView::of(&r_subj_col), outlives: None },
@@ -3041,7 +3041,7 @@ fn assoc_from_bound_does_not_shadow_reflexive_from_impl() {
         .alias(T_WRAP, ASSOC, 0);
     let cols = Columns::new(t.t.view(), &facts, &facts);
 
-    let assoc_col = blaze_typeck::regions::RegionCol::lay(t.t.view(), assoc_from_check, &facts, NONE, alloc()).expect("assoc bound laid");
+    let assoc_col = blaze_typeck::regions::RegionCol::lay(&t.t.view(), assoc_from_check, &facts, NONE, alloc()).expect("assoc bound laid");
     let assoc_cv = [ClauseView { nth: 0, binders: 0, col: ColView::of(&assoc_col), outlives: None }];
 
     struct Sel<'s> {
@@ -3118,9 +3118,9 @@ fn assoc_from_bound_does_not_shadow_reflexive_from_impl() {
     // Positive 3: two caller clauses `P0: From<OtherErr>` + `P0: From<CheckError>` against goal
     // `P0: From<<Provider as Wrap>::Assoc>` (where `Provider::Assoc = CheckError`) must select the
     // second clause via top-level alias normalization instead of committing to `OtherErr` and failing `Shape`.
-    let c_other = blaze_typeck::regions::RegionCol::lay(t.t.view(), owner_from_other, &facts, NONE, alloc()).expect("laid");
-    let c_check = blaze_typeck::regions::RegionCol::lay(t.t.view(), owner_from_check, &facts, NONE, alloc()).expect("laid");
-    let c_s_err = blaze_typeck::regions::RegionCol::lay(t.t.view(), owner_from_s_err, &facts, NONE, alloc()).expect("laid");
+    let c_other = blaze_typeck::regions::RegionCol::lay(&t.t.view(), owner_from_other, &facts, NONE, alloc()).expect("laid");
+    let c_check = blaze_typeck::regions::RegionCol::lay(&t.t.view(), owner_from_check, &facts, NONE, alloc()).expect("laid");
+    let c_s_err = blaze_typeck::regions::RegionCol::lay(&t.t.view(), owner_from_s_err, &facts, NONE, alloc()).expect("laid");
     struct ClauseOwn<'s> {
         clauses: &'s [ClauseView<'s>],
     }
@@ -3582,7 +3582,7 @@ fn issue_1609_fn_def_and_fn_ptr_hrtb_implied_bounds() {
 
     let helper_params = params(2, &[0, 1]); // 'a, 'b both late-bound
     let helper_sig_col = RegionCol::lay(
-        t.t.view(),
+        &t.t.view(),
         helper_sig_ty,
         &facts,
         &[Region::Param(0), Region::Param(1), Region::Param(1), Region::Param(0)],
@@ -3591,7 +3591,7 @@ fn issue_1609_fn_def_and_fn_ptr_hrtb_implied_bounds() {
     .expect("helper sig col");
     let row_params = params(2, &[0, 1]); // 'r (0) and 'a (1) instantiated from goal's `&'a Row<'r>`
     let row_sig_col = RegionCol::lay(
-        t.t.view(),
+        &t.t.view(),
         row_name_sig_ty,
         &facts,
         &[Region::Param(1), Region::Param(0), Region::Param(1)],
@@ -4256,9 +4256,9 @@ fn wave19b_slice_index_exproj_alias_wf_normalizes_without_spurious_param_outlive
         .alias(T_SLICE_IDX, OUT_NAME, 0);
     let cols = Columns::new(t.t.view(), &facts, &facts);
 
-    let c_proj_u8 = RegionCol::lay(t.t.view(), ex_proj_u8, &facts, NONE, alloc()).expect("lay exproj u8");
-    let c_proj_p1 = RegionCol::lay(t.t.view(), ex_proj_p1, &facts, NONE, alloc()).expect("lay exproj p1");
-    let c_trait_u8 = RegionCol::lay(t.t.view(), ex_trait_u8, &facts, NONE, alloc()).expect("lay extrait u8");
+    let c_proj_u8 = RegionCol::lay(&t.t.view(), ex_proj_u8, &facts, NONE, alloc()).expect("lay exproj u8");
+    let c_proj_p1 = RegionCol::lay(&t.t.view(), ex_proj_p1, &facts, NONE, alloc()).expect("lay exproj p1");
+    let c_trait_u8 = RegionCol::lay(&t.t.view(), ex_trait_u8, &facts, NONE, alloc()).expect("lay extrait u8");
 
     struct SliceOwn<'s> {
         clauses: &'s [ClauseView<'s>],
@@ -4453,16 +4453,16 @@ fn wave19b_nested_two_level_erased_norm_matches_map_opaque_fold_clause() {
         .alias(t_fn_mut, out_name, 0);
     let cols = Columns::new(t.t.view(), &facts, &facts);
 
-    let c_op_proj = regions::RegionCol::lay(t.t.view(), op_ex_proj, &facts, NONE, alloc()).expect("lay op_ex_proj");
+    let c_op_proj = regions::RegionCol::lay(&t.t.view(), op_ex_proj, &facts, NONE, alloc()).expect("lay op_ex_proj");
     let op_views = [blaze_typeck::region_facts::ClauseView {
         nth: 0,
         binders: 0,
         col: blaze_typeck::region_facts::ColView::of(&c_op_proj),
         outlives: None,
     }];
-    let c_i_item = regions::RegionCol::lay(t.t.view(), own_i_item_u8, &facts, NONE, alloc()).expect("lay own_i_item");
-    let c_g_u16 = regions::RegionCol::lay(t.t.view(), own_g_u16, &facts, NONE, alloc()).expect("lay own_g_u16");
-    let c_g_u8 = regions::RegionCol::lay(t.t.view(), own_g_u8, &facts, NONE, alloc()).expect("lay own_g_u8");
+    let c_i_item = regions::RegionCol::lay(&t.t.view(), own_i_item_u8, &facts, NONE, alloc()).expect("lay own_i_item");
+    let c_g_u16 = regions::RegionCol::lay(&t.t.view(), own_g_u16, &facts, NONE, alloc()).expect("lay own_g_u16");
+    let c_g_u8 = regions::RegionCol::lay(&t.t.view(), own_g_u8, &facts, NONE, alloc()).expect("lay own_g_u8");
 
     let sel = Wave19bMapSel {
         t_iter,
@@ -4560,7 +4560,7 @@ fn wave22c_alias_supertrait_outlives_assoc_and_owner_clauses() {
     let cols = Columns::new(t.t.view(), &facts, &facts);
 
     // `trait Ule: 'static` -> clause `[Param(0): 'static]`
-    let c_ule_static = regions::RegionCol::lay(t.t.view(), p0, &facts, NONE, alloc()).expect("lay ule_static");
+    let c_ule_static = regions::RegionCol::lay(&t.t.view(), p0, &facts, NONE, alloc()).expect("lay ule_static");
     let ule_views = [blaze_typeck::region_facts::ClauseView {
         nth: 0,
         binders: 0,
@@ -4568,7 +4568,7 @@ fn wave22c_alias_supertrait_outlives_assoc_and_owner_clauses() {
         outlives: Some(Region::Static),
     }];
     // `type ULE: Ule;` (NO direct `outlives.is_some()` clause!)
-    let c_assoc_ule = regions::RegionCol::lay(t.t.view(), ex_p0_ule_is_ule, &facts, NONE, alloc()).expect("lay assoc_ule");
+    let c_assoc_ule = regions::RegionCol::lay(&t.t.view(), ex_p0_ule_is_ule, &facts, NONE, alloc()).expect("lay assoc_ule");
     let assoc_ule_views = [blaze_typeck::region_facts::ClauseView {
         nth: 0,
         binders: 0,
@@ -4576,7 +4576,7 @@ fn wave22c_alias_supertrait_outlives_assoc_and_owner_clauses() {
         outlives: None,
     }];
     // `type ULE: NoStatic;`
-    let c_assoc_nost = regions::RegionCol::lay(t.t.view(), ex_p0_ule_no_st, &facts, NONE, alloc()).expect("lay assoc_nost");
+    let c_assoc_nost = regions::RegionCol::lay(&t.t.view(), ex_p0_ule_no_st, &facts, NONE, alloc()).expect("lay assoc_nost");
     let assoc_nost_views = [blaze_typeck::region_facts::ClauseView {
         nth: 0,
         binders: 0,
@@ -4681,7 +4681,7 @@ fn wave22c_alias_supertrait_outlives_assoc_and_owner_clauses() {
 
     // 3. NEGATIVE CONTROL (slot soundness): owner clause `<T as Lifed<'a>>::A: Ule` (slot `'a` = Param(0) = Origin(0))
     //    MUST NOT prove `<T as Lifed<'b>>::A: 'static` (slot `'b` = Origin(1)).
-    let c_lifed_a = regions::RegionCol::lay(t.t.view(), ex_lifed_a_is_ule, &facts, &[Region::Param(0)], alloc()).expect("lay lifed_a");
+    let c_lifed_a = regions::RegionCol::lay(&t.t.view(), ex_lifed_a_is_ule, &facts, &[Region::Param(0)], alloc()).expect("lay lifed_a");
     let lifed_views = [blaze_typeck::region_facts::ClauseView {
         nth: 0,
         binders: 0,
@@ -4946,8 +4946,8 @@ fn wave22c_group_supertrait_elaboration_distinguishes_trait_args() {
         .alias(T_GROUP, scalar_nm, 0);
     let cols = Columns::new(t.t.view(), &facts, &facts);
 
-    let c_g_smul = regions::RegionCol::lay(t.t.view(), g_smul_val, &facts, NONE, alloc()).expect("lay g_smul");
-    let c_g_owned = regions::RegionCol::lay(t.t.view(), g_smul_owned, &facts, NONE, alloc()).expect("lay g_owned");
+    let c_g_smul = regions::RegionCol::lay(&t.t.view(), g_smul_val, &facts, NONE, alloc()).expect("lay g_smul");
+    let c_g_owned = regions::RegionCol::lay(&t.t.view(), g_smul_owned, &facts, NONE, alloc()).expect("lay g_owned");
     let group_views_both = [
         blaze_typeck::region_facts::ClauseView { nth: 0, binders: 0, col: blaze_typeck::region_facts::ColView::of(&c_g_smul), outlives: None },
         blaze_typeck::region_facts::ClauseView { nth: 1, binders: 0, col: blaze_typeck::region_facts::ColView::of(&c_g_owned), outlives: None },
@@ -4955,11 +4955,11 @@ fn wave22c_group_supertrait_elaboration_distinguishes_trait_args() {
     let group_views_only_val = [
         blaze_typeck::region_facts::ClauseView { nth: 0, binders: 0, col: blaze_typeck::region_facts::ColView::of(&c_g_smul), outlives: None },
     ];
-    let c_owned_ref = regions::RegionCol::lay(t.t.view(), owned_to_ref, &facts, &[Region::Late { binder: 0, var: 0 }], alloc()).expect("lay owned_ref");
+    let c_owned_ref = regions::RegionCol::lay(&t.t.view(), owned_to_ref, &facts, &[Region::Late { binder: 0, var: 0 }], alloc()).expect("lay owned_ref");
     let owned_views = [
         blaze_typeck::region_facts::ClauseView { nth: 0, binders: 1, col: blaze_typeck::region_facts::ColView::of(&c_owned_ref), outlives: None },
     ];
-    let c_smul_mul = regions::RegionCol::lay(t.t.view(), smul_to_mul, &facts, NONE, alloc()).expect("lay smul_mul");
+    let c_smul_mul = regions::RegionCol::lay(&t.t.view(), smul_to_mul, &facts, NONE, alloc()).expect("lay smul_mul");
     let smul_views = [
         blaze_typeck::region_facts::ClauseView { nth: 0, binders: 0, col: blaze_typeck::region_facts::ColView::of(&c_smul_mul), outlives: None },
     ];
@@ -4985,7 +4985,7 @@ fn wave22c_group_supertrait_elaboration_distinguishes_trait_args() {
         absent!(assoc_clauses, opaque_clauses, rpitit_target);
     }
 
-    let c_owner = regions::RegionCol::lay(t.t.view(), self_group, &facts, NONE, alloc()).expect("lay self_group");
+    let c_owner = regions::RegionCol::lay(&t.t.view(), self_group, &facts, NONE, alloc()).expect("lay self_group");
     let owner_views = [blaze_typeck::region_facts::ClauseView {
         nth: 0,
         binders: 0,
@@ -5072,9 +5072,9 @@ fn wave22c_indicatif_unused_existential_proj_witness_soundness() {
         .alias(T_ITER, item_nm, 0);
     let cols = Columns::new(t.t.view(), &facts, &facts);
 
-    let c_w_iter = regions::RegionCol::lay(t.t.view(), w_t_iter, &facts, NONE, alloc()).expect("lay w_iter");
-    let c_w_proj = regions::RegionCol::lay(t.t.view(), w_t_item_s, &facts, NONE, alloc()).expect("lay w_proj");
-    let c_w_s_static = regions::RegionCol::lay(t.t.view(), p0, &facts, NONE, alloc()).expect("lay w_s_static");
+    let c_w_iter = regions::RegionCol::lay(&t.t.view(), w_t_iter, &facts, NONE, alloc()).expect("lay w_iter");
+    let c_w_proj = regions::RegionCol::lay(&t.t.view(), w_t_item_s, &facts, NONE, alloc()).expect("lay w_proj");
+    let c_w_s_static = regions::RegionCol::lay(&t.t.view(), p0, &facts, NONE, alloc()).expect("lay w_s_static");
     let views_unused_s = [
         blaze_typeck::region_facts::ClauseView { nth: 0, binders: 0, col: blaze_typeck::region_facts::ColView::of(&c_w_iter), outlives: None },
         blaze_typeck::region_facts::ClauseView { nth: 1, binders: 0, col: blaze_typeck::region_facts::ColView::of(&c_w_proj), outlives: None },
@@ -5112,7 +5112,7 @@ fn wave22c_indicatif_unused_existential_proj_witness_soundness() {
         absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
     }
 
-    let c_own_iter = regions::RegionCol::lay(t.t.view(), own_it_iter, &facts, NONE, alloc()).expect("lay own_iter");
+    let c_own_iter = regions::RegionCol::lay(&t.t.view(), own_it_iter, &facts, NONE, alloc()).expect("lay own_iter");
     let own_views = [blaze_typeck::region_facts::ClauseView {
         nth: 0,
         binders: 0,
@@ -5397,12 +5397,12 @@ fn wave26c_cyclic_alias_normalization_probes_each_step_and_terminates() {
         .alias(T_SBSU, UBS_NM, 0);
     let cols = Columns::new(t.t.view(), &facts, &facts);
 
-    let c_w_bsu = regions::RegionCol::lay(t.t.view(), w_p0_bsu, &facts, NONE, alloc()).expect("lay w_bsu");
-    let c_w_bsizes = regions::RegionCol::lay(t.t.view(), w_bs_bsizes, &facts, NONE, alloc()).expect("lay w_bsizes");
-    let c_tr_bsu = regions::RegionCol::lay(t.t.view(), tr_sbsu_bsu, &facts, NONE, alloc()).expect("lay tr_bsu");
-    let c_tr_proj = regions::RegionCol::lay(t.t.view(), tr_sbsu_proj, &facts, NONE, alloc()).expect("lay tr_proj");
-    let c_assoc_bsizes = regions::RegionCol::lay(t.t.view(), assoc_ubs_bsizes, &facts, NONE, alloc()).expect("lay assoc_bsizes");
-    let c_own_sbsu = regions::RegionCol::lay(t.t.view(), hdr_sbsu, &facts, NONE, alloc()).expect("lay own_sbsu");
+    let c_w_bsu = regions::RegionCol::lay(&t.t.view(), w_p0_bsu, &facts, NONE, alloc()).expect("lay w_bsu");
+    let c_w_bsizes = regions::RegionCol::lay(&t.t.view(), w_bs_bsizes, &facts, NONE, alloc()).expect("lay w_bsizes");
+    let c_tr_bsu = regions::RegionCol::lay(&t.t.view(), tr_sbsu_bsu, &facts, NONE, alloc()).expect("lay tr_bsu");
+    let c_tr_proj = regions::RegionCol::lay(&t.t.view(), tr_sbsu_proj, &facts, NONE, alloc()).expect("lay tr_proj");
+    let c_assoc_bsizes = regions::RegionCol::lay(&t.t.view(), assoc_ubs_bsizes, &facts, NONE, alloc()).expect("lay assoc_bsizes");
+    let c_own_sbsu = regions::RegionCol::lay(&t.t.view(), hdr_sbsu, &facts, NONE, alloc()).expect("lay own_sbsu");
 
     let impl_views = [
         blaze_typeck::region_facts::ClauseView { nth: 0, binders: 0, col: blaze_typeck::region_facts::ColView::of(&c_w_bsu), outlives: None },

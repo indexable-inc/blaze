@@ -212,13 +212,12 @@ fn field_row<'a, F: Arity + ?Sized>(tys: tc::PTys<'_>, root: tc::PTy, arity: &F,
     let mut late = Covariant::new(Vec::new(), alloc);
     stack.push(root);
     let (mut taken, mut steps) = (0usize, 0u32);
-    let table = |e| Unlaid::Count(RegionError::Table(e));
     while let Some(t) = stack.pop() {
         steps += 1;
         if steps > MOST_NODES {
             return Err(Unlaid::Unnamed);
         }
-        let node = tys.node(t).map_err(table)?;
+        let node = *tys.region_node(t).map_err(Unlaid::Count)?;
         // Nodes whose positions no `FieldRegion` names, before the counter is asked of them.
         // `PNode::Alias` IS laid in pre-order (matching `RegionSlots` for unnormalized aliases
         // such as `Hit::root: &'b K::Root` and `Lazy::started: Option<Started<'a, F::Start, ...>>`),
@@ -250,13 +249,13 @@ fn field_row<'a, F: Arity + ?Sized>(tys: tc::PTys<'_>, root: tc::PTy, arity: &F,
             | tc::PNode::Dynamic(l)
             | tc::PNode::FnDef(_, l)
             | tc::PNode::ExTrait(_, l) => {
-                for &a in tys.list(l).map_err(table)?.iter().rev() {
+                for &a in tys.region_list(l).map_err(Unlaid::Count)?.iter().rev() {
                     stack.push(a);
                 }
             }
             tc::PNode::ExProj { args, term, .. } => {
                 stack.push(term);
-                for &a in tys.list(args).map_err(table)?.iter().rev() {
+                for &a in tys.region_list(args).map_err(Unlaid::Count)?.iter().rev() {
                     stack.push(a);
                 }
             }

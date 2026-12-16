@@ -12,7 +12,6 @@ use blaze_id::{ContentId, ItemKey};
 
 use super::{ErrorTag, GlobEdge, GlobRow, ModuleScopeRoot, RefusedWhy, ScopeView, TextualDef, def_of, vis_of};
 use crate::column::text_of;
-use crate::path::Paths;
 
 /// A scope's glob edges as a lookup through globs walks them: the working form's slice
 /// ([`Globs::of`]) or a record's rows read in place ([`ScopeView::edges`]). Each edge is made
@@ -114,35 +113,18 @@ impl<'a> ScopeView<'a> {
         // SAFETY: `read` took the strings column with `Slice::as_str`, which refuses bytes that
         // are not UTF-8; the bytes are the same.
         let strings = unsafe { core::str::from_utf8_unchecked(text) };
-        let paths = Paths::trusted(
-            field!(root, ModuleScopeRoot, paths).items().as_slice(),
-            field!(root, ModuleScopeRoot, segments).items().as_slice(),
-            strings,
-        );
-        ScopeView {
-            module: ItemKey(root.module),
-            rows: field!(root, ModuleScopeRoot, bindings).items().as_slice(),
-            globs: field!(root, ModuleScopeRoot, globs).items().as_slice(),
-            errors: field!(root, ModuleScopeRoot, errors).items().as_slice(),
-            textual: field!(root, ModuleScopeRoot, textual).items().as_slice(),
-            marks: field!(root, ModuleScopeRoot, marks).items().as_slice(),
-            traits: field!(root, ModuleScopeRoot, traits).items().as_slice(),
-            macro_exports: field!(root, ModuleScopeRoot, macro_exports).items().as_slice(),
-            paths,
-            strings,
-            vis_keys: field!(root, ModuleScopeRoot, vis_keys).items().as_slice(),
-        }
+        ScopeView { root, strings }
     }
 
     /// The glob edges as a lookup walks them, read in place.
     pub fn edges(&self) -> Globs<'a> {
-        Globs(Of::Rows(self.globs, self.vis_keys))
+        Globs(Of::Rows(field!(self.root, ModuleScopeRoot, globs).items().as_slice(), field!(self.root, ModuleScopeRoot, vis_keys).items().as_slice()))
     }
 
     /// The first refused macro call of the scope (in the order the errors are written) and why:
     /// the rows' tags are read, nothing else of an error is decoded.
     pub fn refused(&self) -> Option<(ItemKey, RefusedWhy)> {
-        self.errors.iter().find_map(|row| match row.tag {
+        field!(self.root, ModuleScopeRoot, errors).items().as_slice().iter().find_map(|row| match row.tag {
             ErrorTag::RefusedScript => Some((ItemKey(row.site_key), RefusedWhy::BuildScriptOutputs)),
             ErrorTag::RefusedEnv => Some((ItemKey(row.site_key), RefusedWhy::UnknownEnv)),
             ErrorTag::RefusedExpansion => Some((ItemKey(row.site_key), RefusedWhy::Expansion)),
@@ -153,12 +135,13 @@ impl<'a> ScopeView<'a> {
     /// The latest `macro_rules!` named `name` visible at the end of the module's textual
     /// scope (`child: None`) or at the `mod` line of `child` (none: nothing of the module is).
     pub fn textual_before(&self, child: Option<ItemKey>, name: &str) -> Option<TextualDef<&'a str>> {
+        let textual = field!(self.root, ModuleScopeRoot, textual).items().as_slice();
         let end = match child {
-            None => self.textual.len(),
+            None => textual.len(),
             Some(c) => self.mark(c).map_or(0, |len| len as usize),
         };
         let strings = self.strings;
-        self.textual[..end.min(self.textual.len())].iter().rev().find(|row| text_of(strings, row.name) == name).map(|row| TextualDef {
+        textual[..end.min(textual.len())].iter().rev().find(|row| text_of(strings, row.name) == name).map(|row| TextualDef {
             name: text_of(strings, row.name),
             def: ItemKey(row.def),
             expansion: row.expansion,

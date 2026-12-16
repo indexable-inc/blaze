@@ -2137,7 +2137,7 @@ impl<'n> ConstValues<'n> for OnceConsts<'_, 'n> {
             eval_keys.item(c).map_err(|error| ConstFail::Body {
                 item: checker_of(c),
                 error: blaze_ladder::front2::body::BodyError::Head {
-                    item: c, error: blaze_ladder::front2::heads::HeadError::Key(error),
+                    item: c, error: blaze_ladder::front2::heads::HeadError::key(error),
                 },
             })?;
             let local = Recorder::new(RecorderOpts { alloc: self.once.heap.alloc() });

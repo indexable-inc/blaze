@@ -881,12 +881,12 @@ impl<'m> Verified<'m> {
     }
 
     /// The crate the record is of.
-    pub fn key(self) -> CrateItemKey {
+    pub fn key(&self) -> CrateItemKey {
         self.head.key
     }
 
     /// How many bytes the record is.
-    pub fn byte_len(self) -> usize {
+    pub fn byte_len(&self) -> usize {
         self.bytes.len()
     }
 }
@@ -899,6 +899,8 @@ pub struct NamesRecord<'m> {
     head: Head,
     mode: CheckMode<'m>,
 }
+
+const _: () = assert!(core::mem::size_of::<Option<&NamesRecord<'static>>>() <= 16);
 
 impl<'m> NamesRecord<'m> {
     /// The record the proof is of: O(1), no allocation, nothing read.
@@ -1186,14 +1188,14 @@ pub struct Decoded {
 }
 
 /// The full names of a set of crates, through their names records, each crate's record checked
-/// the first time something asks about it (its [`Verified`] kept: one pointer and a header a
+/// the first time something asks about it (its [`NamesRecord`] kept: one pointer and a header a
 /// crate, the only state); every answer after is read in place. The `World` the path walk
 /// ([`crate::names::path`]) takes, with the answers of the solved crates' own
 /// [`crate::resolve::Names`], for any name type.
 pub struct RecordNames<'a, L> {
     keys: Guarded<'a, Vec<CrateItemKey>>,
     by_prefix: Guarded<'a, Map<[u8; 8], usize>>,
-    proofs: Guarded<'a, Vec<OnceCell<Option<Verified<'a>>>>>,
+    records: Guarded<'a, Vec<OnceCell<Option<NamesRecord<'a>>>>>,
     load: L,
 }
 
@@ -1211,9 +1213,9 @@ impl<'a, L: LoadNames<'a>> RecordNames<'a, L> {
         for (i, k) in keys.iter().enumerate() {
             by_prefix.0.insert(k.prefix(), i);
         }
-        let mut proofs = guard(Vec::with_capacity(keys.len()), alloc);
-        proofs.0.extend_from_iter((0..keys.len()).map(|_| OnceCell::new()));
-        RecordNames { keys: guard(Vec::from_slice(keys), alloc), by_prefix, proofs, load }
+        let mut records = guard(Vec::with_capacity(keys.len()), alloc);
+        records.0.extend_from_iter((0..keys.len()).map(|_| OnceCell::new()));
+        RecordNames { keys: guard(Vec::from_slice(keys), alloc), by_prefix, records, load }
     }
 
     /// The crate whose key `key` (any item of it) begins with.
@@ -1227,28 +1229,31 @@ impl<'a, L: LoadNames<'a>> RecordNames<'a, L> {
     /// writer's bug (its bytes were verified when fetched): it fails this command, naming the
     /// crate.
     pub fn record(&self, krate: usize) -> Option<NamesRecord<'a>> {
-        let proof = self.proofs.0.get(krate)?.get_or_init(|| {
+        self.cached(krate).copied()
+    }
+
+    fn cached(&self, krate: usize) -> Option<&NamesRecord<'a>> {
+        self.records.0.get(krate)?.get_or_init(|| {
             if let Some(proof) = self.load.load_verified(krate) {
-                return Some(proof);
+                return Some(NamesRecord::open(proof));
             }
             let bytes = self.load.load(krate)?;
-            Some(Verified::check(bytes).unwrap_or_else(|e| panic!("the names record of crate {:?} does not check: {e:?}", self.keys.0[krate])))
-        });
-        proof.map(NamesRecord::open)
+            Some(NamesRecord::open(Verified::check(bytes).unwrap_or_else(|e| panic!("the names record of crate {:?} does not check: {e:?}", self.keys.0[krate]))))
+        }).as_ref()
     }
 
     /// What was opened so far, summed over the crates.
     pub fn decoded(&self) -> Decoded {
         let mut sum = Decoded::default();
-        for proof in self.proofs.0.iter().filter_map(|c| c.get()).flatten() {
+        for record in self.records.0.iter().filter_map(|c| c.get()).flatten() {
             sum.crates += 1;
-            sum.bytes += proof.byte_len();
+            sum.bytes += record.bytes.len();
         }
         sum
     }
 
-    fn of(&self, key: ItemKey) -> Option<NamesRecord<'a>> {
-        self.record(self.crate_of(key)?)
+    fn of(&self, key: ItemKey) -> Option<&NamesRecord<'a>> {
+        self.cached(self.crate_of(key)?)
     }
 }
 
@@ -1275,7 +1280,7 @@ impl<'a, N: Name, L: LoadNames<'a>> World<N> for RecordNames<'a, L> {
     }
 
     fn root(&self, krate: CrateItemKey) -> Option<CrateRootView<'_>> {
-        Some(self.record(*self.by_prefix.0.get(&krate.prefix())?)?.crate_root())
+        Some(self.cached(*self.by_prefix.0.get(&krate.prefix())?)?.crate_root())
     }
 
     fn variant(&self, owner: ItemKey, name: N) -> Option<Option<VariantHit>> {

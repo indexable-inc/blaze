@@ -1457,7 +1457,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             Some(Origin::Member { kind: MemberKind::Fn | MemberKind::Const, .. }) => self.want(item),
             // A ctor fn's row is made with its ADT's head.
             Some(Origin::Member { kind: MemberKind::Ctor, container, .. }) => self.want(*container),
-            Some(Origin::Member { .. }) => self.gap(Gap::Fill(FillError::NotAHead(tc::Question::Attrs(item)))),
+            Some(Origin::Member { .. }) => self.gap(Gap::Fill(FillError::NotAHead(Box::new(tc::Question::Attrs(item))))),
             Some(Origin::Item(_)) | None => match self.keys.library_in(self.names, item) {
                 None => self.gap(Gap::Fill(FillError::UnknownKey(item))),
                 Some(lib) => match self.resolver().detail(lib) {
@@ -1468,7 +1468,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
                         Some((e, _)) => self.store_want(Want::Adt(e)),
                         None => self.gap(Gap::Fill(FillError::UnknownKey(item))),
                     },
-                    Some(_) => self.gap(Gap::Fill(FillError::NotAHead(tc::Question::Attrs(item)))),
+                    Some(_) => self.gap(Gap::Fill(FillError::NotAHead(Box::new(tc::Question::Attrs(item))))),
                 },
             },
         }

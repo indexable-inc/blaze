@@ -1,4 +1,4 @@
-use super::head::{FreezeError, Frozen, FrozenHead, freeze, import};
+use super::head::{FreezeFailure, Frozen, FrozenHead, freeze, import};
 use super::head_tests::{a, world_of};
 use crate::front2::head_record::{self, Head, HeadAt, HeadRecordError};
 use crate::front2::heads::Want;
@@ -24,12 +24,14 @@ fn refuses_text(frozen: &FrozenHead<'_>, at: HeadAt, text: &str) {
     let tys = crate::front2::rows::stable_tys(a()).expect("fresh type table");
     let result = import(frozen, &mut |k| (k == at).then_some(text), &tys, a(), a());
     match result {
-        Err(FreezeError::Record { want, at: refused, error: HeadRecordError::Text { key, .. } }) => {
-            assert_eq!(want, frozen.want());
-            assert_eq!(refused, at);
-            assert_eq!(HeadAt::Fn(key), at);
+        Err(error) => {
+            let Some(FreezeFailure::Record { want, at: refused, error: HeadRecordError::Text { key, .. } }) = error.failure() else {
+                panic!("expected a refusal naming f's text, got {error}");
+            };
+            assert_eq!(*want, frozen.want());
+            assert_eq!(*refused, at);
+            assert_eq!(HeadAt::Fn(*key), at);
         }
-        Err(e) => panic!("expected a refusal naming f's text, got {e}"),
         Ok(_) => panic!("import accepted a change to f's recorded text"),
     }
 }

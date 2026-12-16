@@ -4073,8 +4073,8 @@ impl<'s> RegionSink<'s> {
     /// fn), the listed ones under `use<..>` or a pre-2024 RPIT's named-lifetimes rule.
     fn opaque(&mut self, tys: tc::PTys<'_>, made: PTy, r: Range) -> Laid {
         self.scratch.clear();
-        match tys.node(made) {
-            Ok(PNode::Opaque(k, _)) => {
+        match tys.region_node(made) {
+            Ok(&PNode::Opaque(k, _)) => {
                 let captures = Captures { counts: &self.opaques, regions: &self.captured };
                 let run = captures.of(k).ok_or(RegionRefusal::not_laid(NotLaidWhy::OpaqueCaptures, r))?;
                 for &c in run {
@@ -4083,7 +4083,7 @@ impl<'s> RegionSink<'s> {
                 Ok(0)
             }
             Ok(_) => Ok(0),
-            Err(e) => Err(RegionRefusal::Regions(RegionError::Table(e))),
+            Err(e) => Err(RegionRefusal::Regions(e)),
         }
     }
 }
@@ -4543,7 +4543,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 for slot in s.scratch.iter().take(want as usize) {
                     adt_lts.push(slot.kind);
                 }
-                let list_slice = soft!(tys.view().list(l).map_err(RegionError::Table));
+                let list_slice = soft!(tys.view().region_list(l));
                 let mut list: Vec<PTy, Alloc<'s>> = Vec::with_capacity_in(list_slice.len(), alloc);
                 list.extend_from_slice(list_slice);
                 let mut def_pool: Vec<Slot, Alloc<'s>> = Vec::new_in(alloc);
@@ -5203,7 +5203,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         // The alias's arguments: `Self` and the trait's (from the impl's trait column or
         // container's clause column when available; otherwise they must hold no lifetime), then
         // those written on `Name` (`index`, from the stack).
-        let list = soft!(tys.view().list(args).map_err(RegionError::Table));
+        let list = soft!(tys.view().region_list(args));
         let Some(lead) = list.len().checked_sub(index.len()) else {
             return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
         };
@@ -5317,10 +5317,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             return Ok(Err(RegionRefusal::LifetimeArgs { at: r, want: trait_count, got: trait_written.len() as u32 }));
         }
         slots.extend(own_written.iter().map(|&k| Slot::written(k)));
-        let all_args = match tys.view().list(args) {
-            Ok(list) => list,
-            Err(e) => return Ok(Err(RegionRefusal::Regions(RegionError::Table(e)))),
-        };
+        let all_args = soft!(tys.view().region_list(args));
         let mut binders = 0u32;
         if all_args.len() > index.len()
             && trait_args_end >= 1

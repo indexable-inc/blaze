@@ -738,11 +738,12 @@ fn ensure_for_remake<'n, S: NamesSource<'n>>(
     loop {
         match r.store.ensure(r.names, r.keys, want) {
             Ok(()) => return Ok(()),
-            Err(HeadError::Item(_, Why::NeedConst(c, range))) if *steps < MOST_REMAKE_STEPS => {
+            Err(HeadError::Item(_, why)) if *steps < MOST_REMAKE_STEPS => {
+                let Why::NeedConst(c, range) = *why else { return Err(*why) };
                 *steps += 1;
                 eval_const(r, c).map_err(|err| Why::ConstPath(std::format!("{err}").into_boxed_str(), range))?;
             }
-            Err(HeadError::Item(_, why)) => return Err(why),
+            Err(HeadError::Item(_, why)) => return Err(*why),
             Err(err) => return Err(Why::Program(std::format!("{err}").into_boxed_str(), blaze_surface::Range::new(0, 0))),
         }
     }

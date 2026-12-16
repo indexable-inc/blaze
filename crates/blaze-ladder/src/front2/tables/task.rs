@@ -56,7 +56,7 @@ use super::super::reads::{FactKind, ReadsError};
 use super::super::by_origin::{FactHolder, fact_holder, kind_of_key};
 use super::super::item_shown::{FactDefinition, ItemShown};
 use super::super::source::{NamesSource, Records};
-use super::head::{FreezeError, cell_id as head_cell_id, fact_cell};
+use super::head::{FreezeError, FreezeFailure, cell_id as head_cell_id, fact_cell};
 use super::super::texts::Texts;
 use super::super::heads::NeedsMet;
 use super::cost::{Cost, Part};
@@ -2048,8 +2048,8 @@ fn record_body_as<'n, 'w>(
         let pair = w.check_borrows(b, alloc);
         if let Some(error) = w.take_seed_error() {
             seed_error.get_or_insert_with(|| {
-                if let SeedError::Freeze(error @ FreezeError::Record { .. }) = error {
-                    if let FreezeError::Record { error: super::super::head_record::HeadRecordError::MissingOpaqueRow { key, origin }, .. } = &error {
+                if let SeedError::Freeze(error) = error {
+                    if let Some(FreezeFailure::Record { error: super::super::head_record::HeadRecordError::MissingOpaqueRow { key, origin }, .. }) = error.failure() {
                         let ask = CellAsk::during_seed(&pair.0, *key);
                         let shown = FactDefinition::of(view.records(), *key, Some((origin.owner, origin.index)), alloc);
                         return TaskError::Cell { key: *key, ask, holder: origin.owner, shown, error };
@@ -2519,7 +2519,7 @@ fn fact_read<'n>(names: &'n Records<'n>, keys: &Keys, kind: FactKind, key: u128,
     let key = blaze_typeck::ItemKey(key);
     let fact = owner.map_or(key, |(holder, _)| holder);
     let refused = |error: FreezeError| TaskError::Cell { key, ask: CellAsk::Fact(kind), holder: fact, shown: FactDefinition::of(names, key, owner, alloc), error };
-    let class = kind_of_key(names, keys, fact).map_err(|error| refused(FreezeError::NoWant { key: fact, error }))?;
+    let class = kind_of_key(names, keys, fact).map_err(|error| refused(FreezeError::failed(FreezeFailure::NoWant { key: fact, error })))?;
     match fact_holder(class) {
         // A block item's head comes from the enclosing body's text. No Signature task
         // publishes it; reads made while checking it go to this task's recorder.

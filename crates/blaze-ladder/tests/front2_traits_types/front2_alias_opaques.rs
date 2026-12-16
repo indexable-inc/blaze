@@ -13,7 +13,7 @@ use blaze_ladder::front2::keys::{checker_of, opaque_key};
 use blaze_ladder::front2::project::{BodyRef, ProjectWorld};
 use blaze_ladder::front2::project::head_digest::{opaque_origin, want_heads};
 use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, NamesSource, Records};
-use blaze_ladder::front2::tables::head::{self, FreezeError, FrozenHead, Plant};
+use blaze_ladder::front2::tables::head::{self, FreezeFailure, FrozenHead, Plant};
 use blaze_ladder::front2::tables::recorder::{Recorder, RecorderOpts, TableRead};
 use blaze_ladder::front2::tables::seeds::{FrozenTable, HeadSeed, SeedError};
 use blaze_ladder::front2::tables::task::{BodyFrame, BodyReads, CellAsk, TaskError, check_body_reads};
@@ -372,9 +372,9 @@ fn a_scalar_alias_cannot_fulfil_an_already_imported_opaque_reference() {
     let store = Store::new(reader.index.lang("sized"), fixture.frame, alloc());
     seed.seed(&store, &reader.keys, holder, alloc()).expect("register the holder's field reference");
     let refused = seed.seed(&store, &reader.keys, want, alloc()).expect_err("the alias owes the promised opaque row");
-    assert!(matches!(refused, SeedError::Freeze(FreezeError::Record {
+    assert!(matches!(&refused, SeedError::Freeze(error) if matches!(error.failure(), Some(FreezeFailure::Record {
         error: HeadRecordError::MissingOpaqueRow { key, origin }, ..
-    }) if key == opaque && origin.want == want), "{refused:?}");
+    }) if *key == opaque && origin.want == want)), "{refused:?}");
     println!("dep::Hidden: scalar alias refused for missing previously promised opaque #0");
 }
 
@@ -393,7 +393,7 @@ fn forged_opaque_owner_is_refused() {
     let front = Front2::from_records(fixture.records, fixture.frame, LANG, blaze_own::testing::heap().alloc()).expect("records front end");
     let store = Store::new(front.index.lang("sized"), fixture.frame, alloc());
     let refusal = table.view(fixture.records).seed(&store, &front.keys, want, alloc()).expect_err("forged owner must be refused");
-    assert!(matches!(refusal, SeedError::Freeze(FreezeError::Record { error: HeadRecordError::InvalidOpaqueOrigin { key, .. }, .. }) if key == opaque), "{refusal:?}");
+    assert!(matches!(&refusal, SeedError::Freeze(error) if matches!(error.failure(), Some(FreezeFailure::Record { error: HeadRecordError::InvalidOpaqueOrigin { key, .. }, .. }) if *key == opaque)), "{refusal:?}");
     assert!(store.opaques.get(&opaque).is_none());
     println!("dep::Holder: forged checker owner for opaque #0 refused");
 }

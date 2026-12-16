@@ -57,7 +57,7 @@ use blaze_typeck::{ExprId, ItemKey, Name, PNode, PTy, PTys, PathIdx};
 use super::body::BodyError;
 use super::check::{CheckFail, Records};
 use super::consts::ConstFail;
-use super::heads::{HeadError, Want};
+use super::heads::Want;
 use super::locals::{LocalKind, LocalNs, Locals, Row};
 use super::source::NamesSource;
 use super::types::{Env, Heads, SelfTy, Why};
@@ -79,7 +79,7 @@ pub(super) fn needed_first(e: &ConstFail) -> Option<LibKey> {
     match e {
         ConstFail::Check { error: CheckFail::Const { key, error, .. }, .. } if matches!(**error, ConstFail::Nested { .. }) => Some(*key),
         ConstFail::Body { error: BodyError::Convert { why: Some(Why::NeedConst(c, _)), .. }, .. } => Some(*c),
-        ConstFail::Body { error: BodyError::Head { error: HeadError::Item(_, Why::NeedConst(c, _)), .. }, .. } => Some(*c),
+        ConstFail::Body { error: BodyError::Head { error, .. }, .. } => error.need_const(),
         ConstFail::Body { error: BodyError::Const { item, error }, .. } if matches!(**error, ConstFail::Nested { .. }) => Some(*item),
         _ => None,
     }

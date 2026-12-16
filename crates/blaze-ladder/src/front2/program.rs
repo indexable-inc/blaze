@@ -645,7 +645,8 @@ pub(super) fn ensure_want<'n, S: super::source::NamesSource<'n>>(
     let mut lens = 0;
     loop {
         match r.store.ensure(r.names, r.keys, want) {
-            Err(super::heads::HeadError::Item(_, Why::NeedConst(c, _))) if lens < MOST_ADT_LENS => {
+            Err(error) if lens < MOST_ADT_LENS && error.need_const().is_some() => {
+                let c = error.need_const().expect("matched a missing constant");
                 lens += 1;
                 if let Err(error) = super::check::eval_len(r, c) {
                     return Err(WantError::Const { key: c, error });
