@@ -2,7 +2,7 @@
   "crate": "blaze-typeck",
   "status": "dirty",
   "wave": 3,
-  "last_pr": 3930,
+  "last_pr": 3974,
   "fixed": [
     {
       "pr": 3875,
@@ -154,6 +154,27 @@
         "crates/blaze-typeck/src/world.rs",
         "crates/blaze-typeck/src/zir.rs"
       ]
+    },
+    {
+      "pr": 3974,
+      "lane": "H97",
+      "severity": "P0",
+      "summary": "Close out_init slice-move panic, migrate BrandedAlloc::scope, finish #3930 cross-crate solver integration, and fix env_fields/portable P1s",
+      "mechanism": "Rejected invalid slice field accesses/moves at check time in rules/out_init.rs with field-count consistency and guarded unwind planning; migrated all 3 BrandedAlloc::new sites in rules/contracts.rs to generative BrandedAlloc::scope (zero remaining in crate); completed cross-crate const-bound slot, portable ReParam, explicit unused FnPtr binder count, and existential lifetime integration across infer/{mod,terms,facts}.rs, instance.rs, machine.rs, rules/{impl_sig,row_poly}.rs; hardened env_fields.rs projection bounds/OutRef derefs/whole-binding lookups and portable.rs record_schemas/record_names/record_defaults preservation and validation.",
+      "files": [
+        "crates/blaze-typeck/src/env_fields.rs",
+        "crates/blaze-typeck/src/infer/facts.rs",
+        "crates/blaze-typeck/src/infer/mod.rs",
+        "crates/blaze-typeck/src/infer/terms.rs",
+        "crates/blaze-typeck/src/instance.rs",
+        "crates/blaze-typeck/src/machine.rs",
+        "crates/blaze-typeck/src/portable.rs",
+        "crates/blaze-typeck/src/rules/contracts.rs",
+        "crates/blaze-typeck/src/rules/impl_sig.rs",
+        "crates/blaze-typeck/src/rules/out_init.rs",
+        "crates/blaze-typeck/src/rules/row_poly.rs",
+        "crates/blaze-typeck/src/suite/checked_record.rs"
+      ]
     }
   ],
   "open": [
@@ -178,9 +199,9 @@
   "conclusions": [
     "Specialization, try_impl regions, TraitRow digest, collect_type_regions, and soa_field_layout P0s were closed in H4 (#3875).",
     "Wave-2 struct privacy, foreign #[non_exhaustive], borrow-AIR, coercion, capture, smartcast, and portable soundness bugs across 45 files were closed in H25B (#3892).",
-    "Wave-3 type/const placeholder separation, HRTB/dyn lifetime preservation, and final in-crate de-jank sweep across 71 files were closed in H59 (#3930); ZERO in-crate P0/P1 findings remain outside the pending air.rs / regex_dfa.rs extractions.",
+    "Wave-3 type/const placeholder separation, HRTB/dyn lifetime preservation, and in-crate de-jank sweep across 71 files landed in H59 (#3930).",
+    "Wave-3 cross-crate tuple pass (#3974, H97, 12 blaze-typeck files paired with 13 blaze-solve files) closed the out_init.rs slice-move unwind panic, migrated all BrandedAlloc::new sites in contracts.rs to BrandedAlloc::scope, finished all 4 #3930 (blaze-solve, blaze-typeck) follow-ups, and fixed env_fields.rs and portable.rs record_schemas P1s; ZERO in-crate P0/P1 findings remain outside pending air.rs / regex_dfa.rs extractions.",
     "Downstream blaze-ladder note #1: crates/blaze-ladder/src/front2/heads.rs:7396 and crates/blaze-ladder/src/world_items.rs:1451 still omit variant-level #[non_exhaustive] attributes.",
-    "Downstream blaze-ladder note #2: crates/blaze-ladder/src/world_items.rs:943 still performs a linear field scan for visibility checks.",
-    "Cross-crate blaze-solve follow-up: full support for opening const-bound slots in blaze-solve/src/fold.rs, portable ReParam instantiation, explicit unused FnPtr binder counts in canonical forms, and existential lifetime arguments requires edits in blaze-solve."
+    "Downstream blaze-ladder note #2: crates/blaze-ladder/src/world_items.rs:943 still performs a linear field scan for visibility checks."
   ]
 }

@@ -1,8 +1,8 @@
 {
   "crate": "blaze-solve",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3887,
+  "wave": 3,
+  "last_pr": 3974,
   "fixed": [
     {
       "pr": 3875,
@@ -65,18 +65,40 @@
         "crates/blaze-solve/src/why_no.rs",
         "crates/blaze-solve/src/witness.rs"
       ]
+    },
+    {
+      "pr": 3974,
+      "lane": "H97",
+      "severity": "P0",
+      "summary": "Close all 4 cross-crate (blaze-solve, blaze-typeck) follow-ups from #3930: const-bound slots, portable ReParam, explicit unused FnPtr binder counts, and existential lifetimes",
+      "mechanism": "Added clean const-bound slot opening/shifting in fold.rs matching blaze-typeck's CONST_SLOT encoding while blocking bound-var escape through inference bindings and deferred aliases; made ReParam early/late scoped instantiation portable across fold/alias/assembly/builtin/coherence/eval; preserved explicit unused FnPtr binder counts in canonical forms (rejecting missing outputs, invalid sorts, and undersized binders); preserved existential trait-object lifetimes while rejecting excess lifetime args and inconsistent projection arities, with additive defaulted TypeCtx hooks.",
+      "files": [
+        "crates/blaze-solve/src/alias.rs",
+        "crates/blaze-solve/src/assembly.rs",
+        "crates/blaze-solve/src/builtin.rs",
+        "crates/blaze-solve/src/canon.rs",
+        "crates/blaze-solve/src/coherence.rs",
+        "crates/blaze-solve/src/eval.rs",
+        "crates/blaze-solve/src/fold.rs",
+        "crates/blaze-solve/src/structural.rs",
+        "crates/blaze-solve/src/term.rs",
+        "crates/blaze-solve/src/testing/tys.rs",
+        "crates/blaze-solve/src/testing/world.rs",
+        "crates/blaze-solve/src/tests/mod.rs",
+        "crates/blaze-solve/src/tys.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Wave-2 deep de-jank complete in H25A (#3887); zero remaining in-scope P0/P1 issues."
+    "notes": "Wave-3 cross-crate tuple de-jank complete in H97 (#3974); zero remaining in-scope P0/P1 issues."
   },
   "conclusions": [
     "ReBound lifetime shifting and ConstArgHasType/HostEffect/TyKind::Pat goal handling are fixed by construction (#3875).",
-    "Wave-2 de-jank (#3887, H25A, 38 files) cleared all remaining in-scope P0/P1 soundness bugs and O(N^3) cliffs; blaze-solve is clean.",
-    "Cross-crate follow-up (blaze-cert): align crates/blaze-cert/src/{check,emit}.rs auto-trait pointer decomposition and unconditional pointer Unpin handling with #3887.",
-    "Cross-crate follow-up (blaze-typeck): enforce type/const placeholder separation in crates/blaze-typeck/src/infer/terms.rs."
+    "Wave-2 de-jank (#3887, H25A, 38 files) cleared all remaining in-scope P0/P1 soundness bugs and O(N^3) cliffs; downstream blaze-cert auto-trait alignment landed in #3936.",
+    "Wave-3 cross-crate tuple pass (#3974, H97, 13 blaze-solve files paired with 12 blaze-typeck files) closed all 4 #3930 follow-ups (const-bound slot opening, portable ReParam instantiation, explicit unused FnPtr binder counts in canonical forms, and existential lifetime argument preservation); blaze-solve is clean.",
+    "Cross-crate follow-up (blaze-cert): align crates/blaze-cert/src/check.rs:1107 (FnPtr equality must check binder counts and declared effects) and crates/blaze-cert/src/check.rs:662 (object replay arity/projection handling) with #3974."
   ]
 }
