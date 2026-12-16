@@ -849,6 +849,55 @@ struct DropNode {
     drop_lts: u64,
 }
 
+/// Single classification of one ADT node during [`drop_facts_of`]'s fixed-point walk.
+/// Both `fixed` (`needs_drop`) and `init_drop_lts` (`drop_lts`) derive from this enum so an
+/// explicit `Drop` impl (or unmade / overflowed ADT) always takes precedence over the
+/// plain-union field exemption.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DropNodeClass {
+    /// Inert (`ManuallyDrop`, `PhantomData`) or unconditionally `Copy`: no drop glue, no drop lifetimes.
+    InertOrCopy,
+    /// Explicit `Drop` impl, unknown `Drop` impl, unmade head, or >64 type/const generics:
+    /// unconditionally needs drop and conservatively observes all declared lifetimes.
+    ConservativeDrop,
+    /// Plain `union` without an explicit `Drop` impl: fields are never dropped.
+    PlainUnion,
+    /// Struct or enum without an explicit `Drop` impl: drop glue and lifetimes derive from fields.
+    Structural,
+}
+
+fn classify_drop_node(
+    inert: bool,
+    uncond_copy: bool,
+    made: bool,
+    union: bool,
+    generics: u32,
+    drop_impl: Option<bool>,
+) -> DropNodeClass {
+    if inert || uncond_copy {
+        DropNodeClass::InertOrCopy
+    } else if !made || drop_impl != Some(false) {
+        DropNodeClass::ConservativeDrop
+    } else if union {
+        DropNodeClass::PlainUnion
+    } else if generics > 64 {
+        DropNodeClass::ConservativeDrop
+    } else {
+        DropNodeClass::Structural
+    }
+}
+
+fn drop_node_initial(class: DropNodeClass, lifetimes: u32) -> (Option<(bool, u64)>, u64) {
+    match class {
+        DropNodeClass::InertOrCopy | DropNodeClass::PlainUnion => (Some((false, 0)), 0),
+        DropNodeClass::ConservativeDrop => (Some((true, 0)), all_param_bits(lifetimes)),
+        DropNodeClass::Structural => {
+            let init_lts = if lifetimes > 64 { all_param_bits(lifetimes) } else { 0 };
+            (None, init_lts)
+        }
+    }
+}
+
 /// Structural drop summary for `adt`: `needs_drop`, `drop_args`, `drop_strict` (RFC 1327), and
 /// `drop_lifetimes` (which declared lifetime parameters of `adt` are actually observed by drop).
 /// Computes a bounded fixed point over ADTs reachable from `adt`'s fields in dropping positions
@@ -1024,22 +1073,8 @@ pub(super) fn drop_facts_of<'n, 'a, S: NamesSource<'n>>(
             with alloc = reads.get().1 { reads.push(drop_adt_read(key.0, made, union, inert, uncond_copy, drop_impl, generics, fhash.finish())) };
         }
 
-        let fixed = if inert || uncond_copy {
-            Some((false, 0))
-        } else if !made || generics > 64 || drop_impl != Some(false) {
-            Some((true, 0))
-        } else if union {
-            Some((false, 0))
-        } else {
-            None
-        };
-        let init_drop_lts = if inert || uncond_copy || union {
-            0
-        } else if !made || lifetimes > 64 || drop_impl != Some(false) {
-            all_param_bits(lifetimes)
-        } else {
-            0
-        };
+        let class = classify_drop_node(inert, uncond_copy, made, union, generics, drop_impl);
+        let (fixed, init_drop_lts) = drop_node_initial(class, lifetimes);
         if let Some(node) = nodes.as_mut_slice().get_mut(cursor) {
             node.generics = generics;
             node.lifetimes = lifetimes;
@@ -6476,5 +6511,29 @@ mod field_row_tests {
         let args = t.intern_list(&[p]).unwrap();
         let alias = t.intern(PNode::Alias { trait_: TR, name: tc::Name::of("Maker"), args }).unwrap();
         assert_eq!(row(&t, alias, &[Region::Param(0)], 1), Ok(std::vec![FieldRegion::Lifetime(0), FieldRegion::Arg(0)]));
+    }
+
+    #[test]
+    fn nested_union_with_explicit_drop_preserves_drop_lifetimes() {
+        // Explicit `Drop` on a nested union must classify as `ConservativeDrop` and observe all
+        // declared lifetimes, matching the root-level rule.
+        let with_drop = classify_drop_node(false, false, true, true, 0, Some(true));
+        assert_eq!(with_drop, DropNodeClass::ConservativeDrop);
+        assert_eq!(drop_node_initial(with_drop, 2), (Some((true, 0)), 0b11));
+
+        // Unknown `Drop` status on a nested union is also conservative.
+        let unknown_drop = classify_drop_node(false, false, true, true, 0, None);
+        assert_eq!(unknown_drop, DropNodeClass::ConservativeDrop);
+        assert_eq!(drop_node_initial(unknown_drop, 1), (Some((true, 0)), 0b1));
+
+        // Control: a plain union with no `Drop` impl skips fields and observes no lifetimes,
+        // even when it declares >64 type/const generic parameters.
+        let plain_union = classify_drop_node(false, false, true, true, 0, Some(false));
+        assert_eq!(plain_union, DropNodeClass::PlainUnion);
+        assert_eq!(drop_node_initial(plain_union, 2), (Some((false, 0)), 0));
+
+        let wide_plain_union = classify_drop_node(false, false, true, true, 65, Some(false));
+        assert_eq!(wide_plain_union, DropNodeClass::PlainUnion);
+        assert_eq!(drop_node_initial(wide_plain_union, 2), (Some((false, 0)), 0));
     }
 }
