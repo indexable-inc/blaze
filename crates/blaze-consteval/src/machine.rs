@@ -832,6 +832,9 @@ impl<A: Allocator + Copy> CodeTable<A> {
     }
 }
 
+/// Bound both typed walks of a constant, including pending work.
+const MOST_PARTS: usize = 1 << 20;
+
 struct Machine<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> {
     world: &'w W,
     layout: &'l mut L,
@@ -920,7 +923,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             true => Held::Static,
             false => Held::Copied,
         };
-        let data = self.intern(v, ret, held)?;
+        let checked = self.validate_value(v, ret)?;
+        let data = self.intern(checked, held)?;
         data.check().map_err(|_| malformed("a record that breaks blaze-build's data form"))?;
         let mut reads = Vec::with_capacity_in(self.work.reads.len(), self.alloc);
         reads.extend(self.work.reads.iter().copied());
@@ -2131,8 +2135,18 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     /// The variant of the enum value at `pl`, its tag read and decoded by `facts`: no layout
     /// lookup.
     fn variant_of(&mut self, pl: Place, facts: &EnumFacts, discrs: &[i128]) -> R<'a, u32> {
-        let ptr = pl.ptr()?;
-        let bits = match facts.tag_at() {
+        self.decode_tag(pl.ptr()?, facts.tag_at(), facts.ptr_variant(), |bits| facts.variant(bits, discrs))
+    }
+
+    /// Execution and validity must agree on when provenance proves a niche tag.
+    fn decode_tag(
+        &mut self,
+        ptr: Pointer,
+        at: Option<(u64, u64)>,
+        ptr_variant: Option<u32>,
+        variant: impl FnOnce(u128) -> Result<u32, Refusal<'static>>,
+    ) -> R<'a, u32> {
+        let bits = match at {
             Some((off, size)) => match self.read(ptr.at(off), size)? {
                 Scalar::Int(bits) => bits,
                 Scalar::Ptr(p) => {
@@ -2143,7 +2157,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         p.offset <= self.work.mem.get(p.alloc)?.len()
                     };
                     if in_bounds {
-                        if let Some(v) = facts.ptr_variant() {
+                        if let Some(v) = ptr_variant {
                             return Ok(v);
                         }
                     }
@@ -2156,7 +2170,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 0
             }
         };
-        Ok(facts.variant(bits, discrs)?)
+        Ok(variant(bits)?)
     }
 
     // ---- Operators ----
@@ -2356,7 +2370,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 }
                 let (v, _) = *vals.first().ok_or(malformed("`transmute` with no value"))?;
                 let pl = self.spill(v, from)?;
-                self.load(pl, to)
+                Ok(self.validate_place(pl, to)?.into_parts().0)
             }
             Intrinsic::WrappingAdd | Intrinsic::WrappingSub | Intrinsic::WrappingMul => {
                 let (bits, _) = info(self, rt)?;
@@ -3819,11 +3833,8 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
 
     // ---- The result ----
 
-    /// The value as a record: the root, then every allocation it reaches, in the order reached
-    /// (rule 25: no address, no map order).
-    /// `held`: a static's record marks the allocations written in place
-    /// ([`Machine::written_in_place`]); a copied value's marks none.
-    fn intern(&mut self, v: Val, t: PTy, held: Held) -> R<'a, DataRecord<Alloc<'a>>> {
+    /// Materialize the final bytes once, including any stronger alignment of the source.
+    fn result_root(&mut self, v: Val, t: PTy) -> R<'a, Pointer> {
         let (size, ty_align) = self.size_align(t)?;
         let align = ty_align.max(self.result_align);
         // A value already a whole temporary of its size and alignment is the root as it is.
@@ -3842,6 +3853,18 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 root
             }
         };
+        Ok(Pointer { alloc: root, offset: 0 })
+    }
+
+    /// The value as a record: the root, then every allocation it reaches, in the order reached
+    /// (rule 25: no address, no map order).
+    /// `held`: a static's record marks the allocations written in place
+    /// ([`Machine::written_in_place`]); a copied value's marks none.
+    fn intern(&mut self, checked: validity::CheckedValue, held: Held) -> R<'a, DataRecord<Alloc<'a>>> {
+        let (Val::Mem(p), t) = checked.into_parts() else {
+            return Err(malformed("a constant without a materialized root"));
+        };
+        let root = p.alloc;
         // First discovery assigns the record index, including back edges to the root.
         self.work.order.insert(root);
         // blaze-build's data form holds core's `Vec` in the caller's allocator.
@@ -3899,8 +3922,6 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
     /// unsized struct, a closure's environment) is written in place: read-only is decided
     /// only by a type that proves it.
     fn written_in_place(&mut self, allocs: &[DataAlloc<Alloc<'a>>], t: PTy) -> R<'a, Vec<bool, Alloc<'a>>> {
-        /// The most parts one walk visits (rule 18).
-        const MOST_PARTS: usize = 1 << 20;
         let n = allocs.len();
         let mut written: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(n, self.alloc);
         let mut typed: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(n, self.alloc);
@@ -4215,6 +4236,317 @@ fn valid<'a>(s: Scalar, v: Valid) -> R<'a, ()> {
         (Scalar::Int(x), Valid::Bool) if x > 1 => Err(Stop::Refused(Refusal::InvalidBool { value: x })),
         (Scalar::Int(x), Valid::Char) if u32::try_from(x).ok().and_then(char::from_u32).is_none() => Err(Stop::Refused(Refusal::InvalidChar { value: x })),
         (Scalar::Int(_), Valid::Bool | Valid::Char | Valid::Num | Valid::Any) | (Scalar::Ptr(_), Valid::Any) => Ok(()),
+    }
+}
+
+/// Keep the constructor private even to the interpreter. A proof travels with
+/// its type, so publication cannot reinterpret the checked bytes again.
+mod validity {
+    use super::*;
+    use blaze_build::layout::WrappingRange;
+
+    pub(super) struct CheckedValue(Val, PTy);
+
+    impl CheckedValue {
+        pub(super) fn into_parts(self) -> (Val, PTy) {
+            (self.0, self.1)
+        }
+    }
+
+    fn check_range<'a>(s: Scalar, size: u64, range: layout::ValidRange) -> R<'a, ()> {
+        let bits = (size * 8) as u32;
+        let max = umax(bits);
+        let start = range.start.unwrap_or(0) & max;
+        let end = range.end.unwrap_or(max) & max;
+        match s {
+            Scalar::Ptr(_) if range.start.unwrap_or(0) <= 1 && end == max => Ok(()),
+            Scalar::Ptr(_) => Err(Stop::Refused(Refusal::PointerAsInt)),
+            Scalar::Int(value) if (WrappingRange { start, end }).contains(value, bits) => Ok(()),
+            Scalar::Int(value) => Err(Stop::Refused(Refusal::InvalidRange { value, start, end })),
+        }
+    }
+
+    impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Machine<'w, 'l, 'g, 't, 'wk, 'a, W, L, K> {
+        pub(super) fn validate_value(&mut self, v: Val, ty: PTy) -> R<'a, CheckedValue> {
+            let root = self.result_root(v, ty)?;
+            self.validate_parts(root, ty)?;
+            Ok(CheckedValue(Val::Mem(root), ty))
+        }
+
+        pub(super) fn validate_place(&mut self, pl: Place, ty: PTy) -> R<'a, CheckedValue> {
+            self.validate_parts(pl.ptr()?, ty)?;
+            Ok(CheckedValue(self.load(pl, ty)?, ty))
+        }
+
+        /// Only a wide pointer reaches here. is_unsized has already proved the
+        /// chain terminates in a metadata-bearing leaf within its depth bound.
+        fn validate_metadata(&mut self, mut tail: PTy, meta: Scalar) -> R<'a, ()> {
+            while let PNode::Adt(..) = self.node(tail)? {
+                let last = self.variant_fields(tail, 0)?.checked_sub(1).ok_or(malformed("an empty unsized struct"))?;
+                tail = self.field_ty(tail, 0, last)?;
+            }
+            if matches!(self.node(tail)?, PNode::Slice(_) | PNode::Str) {
+                return valid(meta, Valid::Num);
+            }
+            let principal = self.principal_c(tail)?;
+            check_range(meta, PTR, layout::ValidRange { start: Some(1), end: None })?;
+            let Scalar::Ptr(p) = meta else { return Err(Stop::Refused(Refusal::IntAsPointer)) };
+            let Origin::Vtable(key) = self.work.mem.get(p.alloc)?.origin else {
+                return Err(malformed("trait-object metadata outside a vtable"));
+            };
+            let &(vt, id) = self.work.vtables.get(&key).ok_or(malformed("unregistered trait-object metadata"))?;
+            if p.offset != 0 || id != p.alloc || principal.is_some_and(|pair| pair != (vt.principal, vt.args)) {
+                return Err(malformed("trait-object metadata for a different vtable"));
+            }
+            Ok(())
+        }
+
+        /// Layout narrows the first scalar of a pair. Follow transparent
+        /// wrappers to distinguish a wide pointer from a 128-bit integer.
+        fn range_size(&mut self, mut ty: PTy) -> R<'a, u64> {
+            for _ in 0..MOST_PARTS {
+                let fields = match self.repr(ty)? {
+                    Repr::Scalar(n) => return Ok(n),
+                    Repr::Pair => return Ok(PTR),
+                    Repr::Zst => return Err(unsupported("a scalar range on a zero-sized type")),
+                    // Layout only admits a scalar or a wide pointer here. A
+                    // smaller wrapper cannot contain two pointer words.
+                    Repr::Mem(n) if n < 2 * PTR => return Ok(n),
+                    Repr::Mem(_) => {
+                        if let PNode::Pat(base, _) = self.node(ty)? {
+                            ty = base;
+                            continue;
+                        }
+                        if let PNode::Adt(key, _) = self.node(ty)? {
+                            let adt = self.world.adt(key).ok_or(Stop::Refused(Refusal::Missing { what: "ADT definition", item: key }))?;
+                            if adt.kind == AdtKind::Struct {
+                                self.variant_fields(ty, 0)?
+                            } else {
+                                return Err(unsupported("a scalar range over a union or enum"));
+                            }
+                        } else if let PNode::Tuple(l) | PNode::Record(_, l) = self.node(ty)? {
+                            l.len
+                        } else {
+                            return Err(unsupported("a scalar range over an aggregate"));
+                        }
+                    }
+                };
+                let mut first = None;
+                for f in 0..fields {
+                    let ft = self.field_ty(ty, 0, f)?;
+                    if self.field_offset(ty, 0, f)? == 0 && self.size_align(ft)?.0 != 0 {
+                        first = Some(ft);
+                        break;
+                    }
+                }
+                ty = first.ok_or(unsupported("a scalar range without a leading scalar"))?;
+            }
+            Err(unsupported("a scalar range nested past the validity bound"))
+        }
+
+        /// Walk by-value parts only. References require valid pointer words,
+        /// never a recursive walk of the allocation graph.
+        fn validate_parts(&mut self, root: Pointer, ty: PTy) -> R<'a, ()> {
+            self.ensure_loaded(root.alloc)?;
+            let mut todo = Vec::new_in(self.alloc);
+            let mut first = Some((root, ty));
+            let mut remaining = MOST_PARTS;
+            let mut charge = |n: u64| -> R<'a, ()> {
+                if n > remaining as u64 {
+                    return Err(unsupported("a value with more than 2^20 parts to validate"));
+                }
+                remaining -= n as usize;
+                Ok(())
+            };
+            // Reuse one discriminant table across adjacent elements of the same enum.
+            let mut discrs = Vec::new_in(self.alloc);
+            let mut reads = Vec::new_in(self.alloc);
+            let mut previous = None;
+            let mut active_variant = |m: &mut Self, ptr: Pointer, ty: PTy, key: Option<ItemKey>, count: u32| -> R<'a, (u32, bool)> {
+                if count == 0 {
+                    return Err(Stop::Refused(Refusal::Unreachable));
+                }
+                let (mut cx, lay) = m.cx();
+                let tag = lay.tag(ty, &mut cx)?;
+                // Layout consults written discriminants even when only one
+                // variant survives. Keep their record dependencies as well.
+                if previous != Some(ty) && (key.is_some() || tag.at.is_some()) {
+                    if count as usize > MOST_PARTS {
+                        return Err(unsupported("more than 2^20 discriminants to validate"));
+                    }
+                    discrs.clear();
+                    if let Some(key) = key {
+                        reads.clear();
+                        discriminants_planted(m.world, key, count, &mut discrs, &mut reads, m.alloc, m.plant)?;
+                        for &id in reads.iter() {
+                            m.read_add(id);
+                        }
+                    } else {
+                        // A structural union's direct discriminants are its variant indices.
+                        discrs.extend((0..count).map(i128::from));
+                    }
+                    previous = Some(ty);
+                }
+                let v = m.decode_tag(ptr, tag.at, tag.ptr_variant(), |bits| tag.variant(bits, &discrs))?;
+                Ok((v, tag.is_tbi()))
+            };
+            // Scalar roots need no stack allocation.
+            while let Some((ptr, ty)) = first.take().or_else(|| todo.pop()) {
+                let node = self.node(ty)?;
+                let (variant, fields) = match node {
+                    PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) => {
+                        let info = self.tyinfo(ty)?;
+                        let s = self.work.mem.read(ptr, info.size)?;
+                        valid(s, info.valid)?;
+                        match node {
+                            PNode::Int(IntTy::Bits(w)) => {
+                                let width = u32::from(w.get());
+                                let max = (1u128 << (width - 1)) - 1;
+                                let min = ((1i128 << (width - 1)).wrapping_neg() as u128) & umax((info.size * 8) as u32);
+                                check_range(s, info.size, layout::ValidRange { start: Some(min), end: Some(max) })?;
+                            }
+                            PNode::Uint(UintTy::Bits(w)) => {
+                                let max = umax(u32::from(w.get()));
+                                check_range(s, info.size, layout::ValidRange { start: Some(0), end: Some(max) })?;
+                            }
+                            PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) => {}
+                            PNode::Str | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..)
+                            | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..)
+                            | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..)
+                            | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..)
+                            | PNode::Coroutine { .. } | PNode::Param(..) | PNode::Alias { .. } | PNode::Opaque(..)
+                            | PNode::Infer | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(..)
+                            | PNode::Dynamic(..) | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..)
+                            | PNode::Foreign(..) => {}
+                        }
+                        continue;
+                    }
+                    PNode::Never => return Err(Stop::Refused(Refusal::Unreachable)),
+                    PNode::FnDef(..) => (0, 0),
+                    PNode::Ref(..) | PNode::Ptr(..) | PNode::FnPtr(..) => {
+                        let data = self.work.mem.read(ptr, PTR)?;
+                        if matches!(node, PNode::Ptr(..)) {
+                            valid(data, Valid::Any)?;
+                        } else {
+                            check_range(data, PTR, layout::ValidRange { start: Some(1), end: None })?;
+                            if matches!(node, PNode::FnPtr(..)) {
+                                if let Scalar::Ptr(p) = data {
+                                    let Origin::Fn(_) = self.work.mem.get(p.alloc)?.origin else {
+                                        return Err(malformed("a function pointer outside a function allocation"));
+                                    };
+                                    if p.offset != 0 {
+                                        return Err(malformed("a function pointer with a nonzero offset"));
+                                    }
+                                }
+                            }
+                        }
+                        if let PNode::Ref(_, target) | PNode::Ptr(_, target) = node {
+                            if layout::is_unsized(self.world, self.ground, target, self.alloc)? {
+                                let meta = self.work.mem.read(ptr.at(PTR), PTR)?;
+                                self.validate_metadata(target, meta)?;
+                            }
+                        }
+                        continue;
+                    }
+                    PNode::Array(elem, n) => {
+                        let len = self.len(n)?;
+                        if len == 0 {
+                            self.work.mem.check_access(ptr, 0)?;
+                            continue;
+                        }
+                        let stride = self.size_align(elem)?.0;
+                        let count = if stride == 0 { 1 } else { len };
+                        charge(count)?;
+                        for k in (0..count).rev() {
+                            todo.push((ptr.at(k * stride), elem));
+                        }
+                        continue;
+                    }
+                    PNode::Tuple(l) | PNode::Record(_, l) => (0, l.len),
+                    PNode::Union(l) => {
+                        let (v, is_tbi) = active_variant(self, ptr, ty, None, l.len)?;
+                        if is_tbi {
+                            let ft = self.field_ty(ty, v, 0)?;
+                            if self.size_align(ft)?.0 != 0 {
+                                return Err(unsupported("validity of a packed tagged-pointer union payload"));
+                            }
+                        }
+                        (v, 1)
+                    }
+                    PNode::Adt(key, _) => {
+                        let adt = self.world.adt(key).ok_or(Stop::Refused(Refusal::Missing { what: "ADT definition", item: key }))?;
+                        match adt.kind {
+                            AdtKind::Union => {
+                                let size = self.size_align(ty)?.0;
+                                self.work.mem.check_access(ptr, size)?;
+                                continue;
+                            }
+                            AdtKind::Struct => {
+                                let attrs = self.world.repr(key).map_err(|m| layout::Stop::Need(m.item))?;
+                                let fields = self.variant_fields(ty, 0)?;
+                                if !attrs.transparent && (attrs.packed == Some(0) || attrs.wire_version.is_some()) {
+                                    for f in 0..fields {
+                                        let ft = self.field_ty(ty, 0, f)?;
+                                        if matches!(self.node(ft)?, PNode::Int(IntTy::Bits(_)) | PNode::Uint(UintTy::Bits(_))) {
+                                            return Err(unsupported("validity of a bit-packed struct"));
+                                        }
+                                    }
+                                }
+                                let range = self.world.valid_range(key).map_err(|m| layout::Stop::Need(m.item))?;
+                                if range.start.is_some() || range.end.is_some() {
+                                    let size = self.range_size(ty)?;
+                                    check_range(self.work.mem.read(ptr, size)?, size, range)?;
+                                }
+                                (0, fields)
+                            }
+                            AdtKind::Enum => {
+                                let count = adt.variants.len() as u32;
+                                let (v, is_tbi) = active_variant(self, ptr, ty, Some(key), count)?;
+                                let fields = self.variant_fields(ty, v)?;
+                                if is_tbi && fields > 0 {
+                                    return Err(unsupported("validity of a packed tagged-pointer enum payload"));
+                                }
+                                (v, fields)
+                            }
+                        }
+                    }
+                    PNode::Pat(base, ranges) => {
+                        let view = self.ground.view();
+                        let values = view.list(ranges).map_err(|_| malformed("a pattern past the ground table"))?;
+                        let &[lo, hi] = values else { return Err(unsupported("validity of a pattern other than one range")) };
+                        let (PNode::ConstValue { bits: start, .. }, PNode::ConstValue { bits: end, .. }) = (self.node(lo)?, self.node(hi)?) else {
+                            return Err(unsupported("validity of a non-range pattern"));
+                        };
+                        let size = self.range_size(base)?;
+                        let end = if start == 1 && end == umax((size * 8) as u32) { None } else { Some(end) };
+                        check_range(self.work.mem.read(ptr, size)?, size, layout::ValidRange { start: Some(start), end })?;
+                        charge(1)?;
+                        todo.push((ptr, base));
+                        continue;
+                    }
+                    PNode::Closure { .. } => {
+                        if self.size_align(ty)?.0 == 0 {
+                            (0, 0)
+                        } else {
+                            return Err(unsupported("validity of a closure whose captures hold bytes"));
+                        }
+                    }
+                    PNode::Future(..) | PNode::Coroutine { .. } | PNode::OutRef(..)
+                    | PNode::Str | PNode::Slice(..) | PNode::Dynamic(..) | PNode::Param(..) | PNode::Alias { .. }
+                    | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(..)
+                    | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Foreign(..) => {
+                        return Err(unsupported("validity of an opaque, unsized or non-value type"));
+                    }
+                };
+                self.work.mem.check_access(ptr, 0)?;
+                charge(u64::from(fields))?;
+                for f in (0..fields).rev() {
+                    let off = self.field_offset(ty, variant, f)?;
+                    todo.push((ptr.at(off), self.field_ty(ty, variant, f)?));
+                }
+            }
+            Ok(())
+        }
     }
 }
 

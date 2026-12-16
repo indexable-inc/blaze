@@ -390,30 +390,36 @@ pub fn traits_exported<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, all
     with alloc = alloc { traits_from(world, module, false) }
 }
 
+fn require_scope<'w, N: Name, W: World<N>>(world: &'w W, origin: ItemKey, target: ItemKey, layer: Unheld) -> Result<W::Scope<'w>, PathError> {
+    world.scope(target).ok_or(PathError { module: origin, at: 0, why: Why::NotRead { module: target, layer } })
+}
+
 fn traits_from<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, include_prelude: bool) -> Result<GuardedVec<'a, ItemKey>, PathError> using alloc: Alloc<'a> {
     let mut out: GuardedVec<'a, ItemKey> = GuardedVec::new_in(alloc);
     let mut seen = guard(Set::<ItemKey>::new(), alloc);
-    let mut stack = guard(Vec::new(), alloc);
-    stack.0.push(module);
+    let mut stack = guard(Vec::<(ItemKey, Unheld)>::new(), alloc);
     if include_prelude && !world.no_implicit_prelude(module) {
-        if let Some(prelude) = world.root_of(module).and_then(|r| r.head().prelude) {
-            stack.0.push(prelude);
+        let root = world.root_of(module).ok_or(PathError { module, at: 0, why: Why::NotRead { module, layer: Unheld::Step } })?;
+        if let Some(prelude) = root.head().prelude {
+            stack.0.push((prelude, Unheld::Prelude { builtin: None }));
         }
     }
-    while let Some(m) = stack.0.pop() {
+    // Push `module` last so LIFO visits `module` and all local globs before the prelude:
+    // an unheld scope reached through both a local glob and the prelude reports `Glob`.
+    stack.0.push((module, Unheld::Step));
+    while let Some((m, layer)) = stack.0.pop() {
         if !seen.0.insert(m) {
             continue;
         }
-        let Some(scope) = world.scope(m) else {
-            if m == module {
-                return Err(PathError { module, at: 0, why: Why::NotRead { module, layer: Unheld::Step } });
-            }
-            continue;
-        };
+        let scope = require_scope::<N, W>(world, module, m, layer)?;
         scope.each_trait(&mut |key| out.push(key));
+        let next: Unheld = match layer {
+            Unheld::Prelude { .. } => Unheld::Prelude { builtin: None },
+            Unheld::Step | Unheld::Glob | Unheld::MacroUse => Unheld::Glob,
+        };
         for edge in scope.globs().iter() {
             if edge.source.kind == DefKind::Module {
-                stack.0.push(edge.source.key);
+                stack.0.push((edge.source.key, next));
             }
         }
     }

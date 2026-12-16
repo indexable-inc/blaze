@@ -81,6 +81,62 @@ impl<'a> LoadNames<'a> for Loaded {
     }
 }
 
+/// The same glob is ordinary inside the prelude module and part of the prelude
+/// when reached from the user crate. Withhold each dependency in turn.
+#[test]
+fn trait_queries_report_the_layer_of_an_unheld_scope() {
+    use crate::graph::CrateId;
+    use crate::names::{PathError, Unheld, Why, traits_exported, traits_in_scope};
+
+    static TEXTS: Texts = Texts(&[
+        &[("/k0/lib.rs", "#![no_core]\npub mod a { pub trait T {} }")],
+        &[("/core/lib.rs", "#![no_core]\npub mod prelude { pub mod rust_2021 { pub use k0::a::*; } }")],
+        &[("/user/lib.rs", "#![no_std]\npub mod both { pub use k0::a::*; }\npub fn f() {}")],
+    ]);
+    let inputs = [
+        input("k0", "/k0/lib.rs", &[]),
+        input("core", "/core/lib.rs", &[("k0", 0)]),
+        input("user", "/user/lib.rs", &[("k0", 0)]),
+    ];
+    let sys = Sysroot { core: Some(CrateId(1)), ..Sysroot::default() };
+    let bump = super::SyncFrame::leaked();
+    let g = bump.alloc();
+    let (solved, _) = resolve_by_records(&inputs, sys, &TEXTS, &Serial, &Ready::serial(WAIT), bump)
+        .unwrap_or_else(|e| panic!("solve: {e:?}"));
+    let keys: Vec<CrateItemKey> = solved.iter().map(|s| s.names.key).collect();
+    let bytes: Vec<&'static [u8]> = solved.iter().map(|s| {
+        assert!(s.names.notes.is_empty(), "{:?}", s.names.notes);
+        aligned(&encode(blaze_own::Arena::of(bump), s.names).unwrap_or_else(|e| panic!("encode: {e:?}")), bump)
+    }).collect();
+    let all = RecordNames::new(&keys, Loaded(bytes.clone()), g);
+    let k0 = all.record(0).expect("k0");
+    let a = k0.scope(k0.root_module()).expect("root").get(Namespace::Types, "a").expect("a").def.key;
+    let t = k0.scope(a).expect("a").get(Namespace::Types, "T").expect("T").def.key;
+    let user = all.record(2).expect("user");
+    let module = user.root_module();
+    let both = user.scope(module).expect("user root").get(Namespace::Types, "both").expect("both").def.key;
+    let prelude = user.crate_root().head().prelude.expect("core::prelude::rust_2021");
+    assert_eq!(&traits_in_scope::<&str, _>(&all, module, g).expect("prelude traits")[..], &[t]);
+    assert_eq!(&traits_exported::<&str, _>(&all, prelude, g).expect("glob traits")[..], &[t]);
+
+    let missing = |origin: ItemKey, target: ItemKey, layer: Unheld| {
+        Some(PathError { module: origin, at: 0, why: Why::NotRead { module: target, layer } })
+    };
+    let without_k0 = RecordNames::new(&keys[1..], Loaded(bytes[1..].to_vec()), g);
+    let glob = missing(prelude, a, Unheld::Glob);
+    assert_eq!(traits_in_scope::<&str, _>(&without_k0, prelude, g).err(), glob);
+    assert_eq!(traits_exported::<&str, _>(&without_k0, prelude, g).err(), glob);
+    // Reached via both a local glob and the prelude: local glob takes precedence.
+    assert_eq!(traits_in_scope::<&str, _>(&without_k0, both, g).err(), missing(both, a, Unheld::Glob));
+
+    let user_only = RecordNames::new(&keys[2..], Loaded(bytes[2..].to_vec()), g);
+    for (world, target) in [(&user_only, prelude), (&without_k0, a)] {
+        assert_eq!(traits_in_scope::<&str, _>(world, module, g).err(), missing(module, target, Unheld::Prelude { builtin: None }));
+        assert!(traits_exported::<&str, _>(world, module, g).expect("no re-export of the prelude").is_empty());
+    }
+    assert_eq!(traits_in_scope::<&str, _>(&user_only, prelude, g).err(), missing(prelude, prelude, Unheld::Step));
+}
+
 /// One side of the edit: each crate's names record, opened, and its cell table; and the
 /// table with the items record's cells and a `Whole(Items)` over its bytes.
 pub(super) struct Side {

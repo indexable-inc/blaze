@@ -192,6 +192,11 @@ impl Tag {
         }
     }
 
+    /// Whether the variant tag is packed into the top byte of a 64-bit pointer word.
+    pub fn is_tbi(&self) -> bool {
+        matches!(self.decode, Decode::TbiTopByte { .. })
+    }
+
     /// The variant when the tag slot holds a non-null pointer with provenance (only a single
     /// variant or a null-pointer niche `start == 0 && first == last` is certain without knowing
     /// the address).

@@ -87,6 +87,9 @@ pub enum Refusal<'a> {
     InvalidBool { value: u128 },
     InvalidChar { value: u128 },
     InvalidTag { bits: u128 },
+    /// A scalar outside its inclusive, possibly wrapping range, including a null
+    /// reference or function pointer.
+    InvalidRange { value: u128, start: u128, end: u128 },
     /// `transmute` between types of different sizes.
     TransmuteSize { from: u64, to: u64 },
     /// `unreachable_unchecked` or an uninhabited value reached.
@@ -217,6 +220,13 @@ impl fmt::Display for ConstError<'_> {
             Refusal::InvalidBool { value } => write!(f, "{value} is not a valid `bool`"),
             Refusal::InvalidChar { value } => write!(f, "{value:#x} is not a valid `char`"),
             Refusal::InvalidTag { bits } => write!(f, "{bits:#x} is the tag of no variant"),
+            Refusal::InvalidRange { value, start, end } => {
+                if start > end {
+                    write!(f, "expected a scalar >= {start:#x} or <= {end:#x}, found {value:#x}")
+                } else {
+                    write!(f, "expected a scalar in {start:#x}..={end:#x}, found {value:#x}")
+                }
+            }
             Refusal::TransmuteSize { from, to } => write!(f, "`transmute` from {from} bytes to {to} bytes"),
             Refusal::Unreachable => write!(f, "entered unreachable code"),
             Refusal::NonzeroOnZero { name } => write!(f, "`{name}` called on 0"),
