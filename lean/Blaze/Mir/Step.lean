@@ -94,6 +94,10 @@ def boolBinary (op : BinOp) (a b : Bool) : Outcome Value :=
   match op with
   | BinOp.eq => Outcome.ok (Value.bool (a == b))
   | BinOp.ne => Outcome.ok (Value.bool (a != b))
+  | BinOp.lt => Outcome.ok (Value.bool (!a && b))
+  | BinOp.le => Outcome.ok (Value.bool (!a || b))
+  | BinOp.gt => Outcome.ok (Value.bool (a && !b))
+  | BinOp.ge => Outcome.ok (Value.bool (a || !b))
   | BinOp.bitAnd => Outcome.ok (Value.bool (a && b))
   | BinOp.bitOr => Outcome.ok (Value.bool (a || b))
   | BinOp.bitXor => Outcome.ok (Value.bool (a != b))
@@ -181,7 +185,7 @@ def indexAt (p : Pointer) (n : Nat) : Value → Outcome Pointer
   | _ => illTyped
 
 def indexBy (p : Pointer) (arr : Value) : Value → Outcome Pointer
-  | Value.int _ i => indexAt p i.val.toNat arr
+  | Value.int ScalarTy.Usize i => indexAt p i.val.toNat arr
   | _ => illTyped
 
 /-- One projection from the place `p`. -/

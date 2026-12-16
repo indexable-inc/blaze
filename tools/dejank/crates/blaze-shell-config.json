@@ -1,0 +1,27 @@
+{
+  "crate": "blaze-shell-config",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3898,
+  "fixed": [
+    {
+      "pr": 3898,
+      "lane": "H40",
+      "severity": "P1",
+      "summary": "Prevent deadline overflow and avoid retaining ignored TOML data",
+      "mechanism": "Restricted capture_deadline_secs to 1..=u32::MAX and retained diagnostics for invalid values. Read typed TOML nodes directly, resolved symbol aliases before allocation and accepted only strings for command text.",
+      "files": [
+        "crates/blaze-shell-config/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Typed TOML extraction and option bounds belong in the configuration crate. The host reports rejected settings."
+  },
+  "conclusions": [
+    "H40 added regression coverage for retained buffers and the distinction between TOML dates and quoted command strings (#3898)."
+  ]
+}

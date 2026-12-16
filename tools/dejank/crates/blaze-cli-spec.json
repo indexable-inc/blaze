@@ -1,0 +1,40 @@
+{
+  "crate": "blaze-cli-spec",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3898,
+  "fixed": [
+    {
+      "pr": 3898,
+      "lane": "H40",
+      "severity": "P1",
+      "summary": "Reject incomplete completion caches and malformed Fish completion lines",
+      "mechanism": "Required a v2 end record, exact field counts and named rows. Tracked Fish quotes, escapes, comments and command targets, and rejected unfinished tokens. Made app and explanation matches explicit.",
+      "files": [
+        "crates/blaze-cli-spec/src/blaze_app.rs",
+        "crates/blaze-cli-spec/src/codec.rs",
+        "crates/blaze-cli-spec/src/explain.rs",
+        "crates/blaze-cli-spec/src/man_parser.rs"
+      ]
+    },
+    {
+      "pr": 3898,
+      "lane": "H40",
+      "severity": "P1",
+      "summary": "Reject trailing provider data and prevent misleading popularity counts",
+      "mechanism": "Validated skipped and retained strings through one scanner, required full response consumption and accepted counts only as complete in-range u64 tokens. Later non-integer values clear earlier counts.",
+      "files": [
+        "crates/blaze-cli-spec/src/remote.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Cache, completion and provider parsers share the CLI spec model and leave I/O to drivers."
+  },
+  "conclusions": [
+    "The v2 cache regression checks every truncated prefix, including cuts between complete rows (#3898)."
+  ]
+}

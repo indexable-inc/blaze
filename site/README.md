@@ -20,14 +20,15 @@ zero Bun/Node, zero hand-written `.css`/`.html`/`.flecs` files.
   - Freestanding zero-import WASM client runtime over `blaze-ecs` handling install OS tabs,
     scoreboard replay, sidebar/drawer state, tooltips, and ranked docs/RFC search.
 - **`site/static/blaze_shim.js`**:
-  - The single minimal plain ES2022 loader & DOM patch shim (~150 lines, zero bundler).
+  - The plain ES2022 loader and DOM patch shim runs without a bundler.
 
 ## Build
 
+Run both commands from the repository root.
+
 ```sh
-blaze build --release --target wasm32-unknown-unknown -p blaze-site-wasm
-cp target/wasm32-unknown-unknown/release/blaze_site_wasm.wasm site/static/blaze_site.wasm
-blaze run --release -p blaze-site-gen -- --out site/dist --gen site/.gen --wasm site/static/blaze_site.wasm
+blaze build --target wasm32-unknown-unknown -p blaze-site-wasm -o site/static/blaze_site.wasm
+blaze run -p blaze-site-gen -- --out site/dist --gen site/.gen --wasm site/static/blaze_site.wasm
 ```
 
 CI (`.github/workflows/site.yaml`) runs this build on every PR and deploys `site/dist` via

@@ -1,0 +1,17 @@
+{
+  "crate": "blaze-query",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3898,
+  "fixed": [],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Answer<T, Q> and Needed<Q> share one query result contract."
+  },
+  "conclusions": [
+    "H40 audited blaze-query in PR #3898 and found no P0/P1 issues. No files changed.",
+    "Answer distinguishes a known absence from a pending query. Terminal errors travel separately through Result."
+  ]
+}

@@ -114,6 +114,7 @@ inductive LocalState where
   | live
   | moved
   | dropped
+  | expiredRef (loan : BitVec 16)
   | outOfScope
   deriving DecidableEq, Repr
 
@@ -121,6 +122,7 @@ inductive LocalState where
 def isDead : LocalState → Bool
   | .moved => true
   | .dropped => true
+  | .expiredRef _ => true
   | .outOfScope => true
   | .uninit => false
   | .live => false
@@ -191,43 +193,51 @@ theorem drop_enters_dead_state (s s' : LocalState) (loans : Nat)
   subst h
   rfl
 
-/-- Move/drop-state monotonicity: once a local is in any dead state (`moved`, `dropped`, or
-    `outOfScope`), every subsequent use, move, and drop is unconditionally rejected. -/
+/-- Use, move and drop reject a dead local, including a reference whose loan ended. -/
 theorem dead_state_monotone (s : LocalState) (loans : Nat) (hDead : isDead s = true) :
     stepUse s = none ∧ stepMove s loans = none ∧ stepDrop s loans = none := by
   cases s <;> simp [isDead] at hDead <;> exact ⟨rfl, rfl, rfl⟩
 
 /-! ### 3. Lexical `region` / Stack-Frame Outlives & Non-Escape -/
 
-/-- Lexical region nesting depth (`0` = caller/return frame, `1` = function stack frame,
-    `2, 3, ...` = nested lexical `region` blocks). Smaller depth strictly outlives larger depth. -/
-abbrev RegionDepth := Nat
+/-- Root-to-region sequence of `RegionId(u16)` values in the validated region tree.
+    Include the root ID so paths in distinct trees remain distinct. -/
+abbrev RegionPath := List (BitVec 16)
 
-/-- `outer` outlives `inner` (`outer ≥ inner` in lifetime order) iff `outer ≤ inner` in depth. -/
-def RegionOutlives (outer inner : RegionDepth) : Prop :=
-  outer ≤ inner
+/-- The parent walk in `region_outlives` reaches `outer` exactly when its path
+    is a prefix of the path to `inner`. -/
+def RegionOutlives (outer inner : RegionPath) : Prop :=
+  ∃ tail : RegionPath, inner = outer ++ tail
 
-theorem regionOutlives_refl (d : RegionDepth) : RegionOutlives d d :=
-  Nat.le_refl d
+theorem regionOutlives_refl (d : RegionPath) : RegionOutlives d d :=
+  ⟨[], (List.append_nil d).symm⟩
 
-theorem regionOutlives_trans {a b c : RegionDepth}
+theorem regionOutlives_trans {a b c : RegionPath}
     (hab : RegionOutlives a b) (hbc : RegionOutlives b c) :
-    RegionOutlives a c :=
-  Nat.le_trans hab hbc
+    RegionOutlives a c := by
+  obtain ⟨s, hs⟩ := hab
+  obtain ⟨t, ht⟩ := hbc
+  exact ⟨s ++ t, by rw [ht, hs, List.append_assoc]⟩
 
-/-- No reference to a local stack frame (`ownerDepth ≥ 1`) can outlive the caller frame (`0`). -/
-theorem local_frame_cannot_escape_to_caller (ownerDepth : RegionDepth) (hLocal : ownerDepth ≥ 1) :
-    ¬ RegionOutlives ownerDepth 0 := by
-  intro h
-  dsimp [RegionOutlives, RegionDepth] at h hLocal
-  omega
+-- Siblings have equal depth, but the parent walk never visits the other sibling.
+example : ¬ RegionOutlives [0, 1] [0, 2] := by
+  rintro ⟨tail, h⟩
+  change [0, 2] = 0 :: 1 :: tail at h
+  have hne : (2 : BitVec 16) ≠ 1 := by decide
+  exact hne (List.cons.inj (List.cons.inj h).2).1
 
 /-- No reference to an inner lexical `region` can escape into a strictly outer `region`. -/
-theorem inner_region_cannot_escape_to_outer (inner outer : RegionDepth) (hStrict : outer < inner) :
+theorem inner_region_cannot_escape_to_outer (inner outer : RegionPath)
+    (hStrict : outer.length < inner.length) :
     ¬ RegionOutlives inner outer := by
-  intro h
-  dsimp [RegionOutlives, RegionDepth] at h hStrict
+  rintro ⟨tail, h⟩
+  rw [h, List.length_append] at hStrict
   omega
+
+/-- A local stack frame nested below its caller cannot outlive that caller. -/
+theorem local_frame_cannot_escape_to_caller (owner caller : RegionPath)
+    (hLocal : caller.length < owner.length) : ¬ RegionOutlives owner caller :=
+  inner_region_cannot_escape_to_outer owner caller hLocal
 
 /-! ### 4. Alive2-Style `AIR` Translation Validation Refinement (`AirRefines`) -/
 

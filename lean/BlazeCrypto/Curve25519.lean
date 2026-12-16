@@ -8,10 +8,11 @@ and `crates/blaze-pqc/src/x25519.rs`):
 - Prime modulus `P = 2^255 - 19`
 - 5-limb radix-`2^51` representation (`Limb5`) and integer interpretation `eval5`
 - Exact carry-propagation soundness (`carry_eval_mod`, `carry_bounds`, `carry_no_u64_overflow`)
-- Field addition, bias-protected subtraction (`16p` and `2p`), scalar `× 19` / `× A24`,
+- Field addition, Ed25519 bias-protected subtraction (`16p`), scalar `× 19` / `× A24`,
   and full 5×5 schoolbook multiplication with `19`-folding (`mul5_eval_mod`, `mul5_bounds`)
-- Branchless constant-time canonical reduction `mod P` (`reduce_tight`, `reduce_lt_p`,
-  `reduce_eq_mod`) matching `Fe::to_bytes`
+- Canonical reduction `mod P` (`reduce_tight`, `reduce_lt_p`, `reduce_eq_mod`) with
+  the two sequential carry passes used by X25519. Ed25519 uses a parallel carry
+  before conditional subtraction, which need not produce tight limbs.
 
 Zero `sorry`, zero Mathlib, standard Lean 4 kernel axioms only.
 -/
@@ -85,7 +86,7 @@ theorem fold_high_mod_p (lo hi : Nat) :
 
 /-! ### Carry Propagation (`carryPass`, `carryStep`, `carry`, `carriedParallel`) -/
 
-/-- One sequential carry pass (`crates/blaze-pqc/src/x25519.rs::to_bytes` loop body):
+/-- One sequential carry pass (`crates/blaze-pqc/src/x25519.rs::reduce_weak`):
 propagates `l0 → l1 → l2 → l3 → l4` and wraps `l4 / 2^51` times `19` back into `l0`. -/
 def carryPass (x : Limb5) : Limb5 :=
   let h1 := x.l1 + x.l0 / RADIX
@@ -192,15 +193,25 @@ theorem carry_bounds (x : Limb5) (hx : x.FitsU64) : (carry x).Tight := by
   dsimp only [carry, carryPass, Limb5.Tight, RADIX]
   omega
 
-/-- Zero 64-bit overflow across all intermediate limbs during `carry x` when inputs are
-below `2^63` (covers every field add/sub/carry chain with 9+ bits of safety margin). -/
+/-- Bounds before masking each sum in `carryPass`, including the high carry product.
+The final sum is limb zero of the pass output. -/
+def carryPassFits (x : Limb5) : Prop :=
+  let h1 := x.l1 + x.l0 / RADIX
+  let h2 := x.l2 + h1 / RADIX
+  let h3 := x.l3 + h2 / RADIX
+  let h4 := x.l4 + h3 / RADIX
+  h1 < 2 ^ 64 ∧ h2 < 2 ^ 64 ∧ h3 < 2 ^ 64 ∧ h4 < 2 ^ 64 ∧
+    (h4 / RADIX) * 19 < 2 ^ 64
+
+/-- Both passes fit in 64 bits at every intermediate sum and product when
+the input limbs are below `2^63`. -/
 theorem carry_no_u64_overflow (x : Limb5)
     (h0 : x.l0 < 2 ^ 63) (h1 : x.l1 < 2 ^ 63) (h2 : x.l2 < 2 ^ 63)
     (h3 : x.l3 < 2 ^ 63) (h4 : x.l4 < 2 ^ 63) :
     let p1 := carryPass x
     let p2 := carryPass p1
-    p1.FitsU64 ∧ p2.Tight ∧ p2.FitsU64 := by
-  dsimp only [carryPass, Limb5.FitsU64, Limb5.Tight, RADIX]
+    carryPassFits x ∧ p1.FitsU64 ∧ carryPassFits p1 ∧ p2.Tight ∧ p2.FitsU64 := by
+  dsimp only [carryPassFits, carryPass, Limb5.FitsU64, Limb5.Tight, RADIX]
   omega
 
 /-- `carryStep` reduces any `2^121`-bounded 128-bit accumulator vector to weakly reduced
@@ -448,7 +459,8 @@ def reduceTight (h : Limb5) : Limb5 :=
   let l4 := r4 % RADIX
   ⟨l0, l1, l2, l3, l4⟩
 
-/-- Full canonical reduction `mod p` for any 64-bit-bounded 5-limb field element. -/
+/-- X25519 reduction over naturals. The modular equality accepts 64-bit inputs,
+while `carry_no_u64_overflow` requires limbs below `2^63` for machine arithmetic. -/
 def reduce (x : Limb5) : Limb5 :=
   reduceTight (carry x)
 

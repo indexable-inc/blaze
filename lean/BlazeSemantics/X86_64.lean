@@ -190,6 +190,25 @@ def subFlags (a b : BitVec 64) : RFlags :=
 def logicFlags (res : BitVec 64) : RFlags :=
   ⟨res == 0#64, false, res.msb, false⟩
 
+/- Shift counts here are already masked to six bits. A zero count preserves
+   RFLAGS. For counts above one, OF is architecturally undefined. We choose
+   false, so a proof relying on that value does not transfer to hardware. -/
+def shlFlags (prior : RFlags) (a : BitVec 64) (amt : Nat) : RFlags :=
+  if amt = 0 then prior else
+    let res := a <<< amt
+    let carry := a.getLsbD (64 - amt)
+    ⟨res == 0#64, carry, res.msb, (amt == 1) && (res.msb != carry)⟩
+
+def shrFlags (prior : RFlags) (a : BitVec 64) (amt : Nat) : RFlags :=
+  if amt = 0 then prior else
+    let res := a >>> amt
+    ⟨res == 0#64, a.getLsbD (amt - 1), res.msb, (amt == 1) && a.msb⟩
+
+def sarFlags (prior : RFlags) (a : BitVec 64) (amt : Nat) : RFlags :=
+  if amt = 0 then prior else
+    let res := BitVec.sshiftRight a amt
+    ⟨res == 0#64, a.getLsbD (amt - 1), res.msb, false⟩
+
 /-! ### All 10 `BlazeLir.IntCond ↔ X86_64.Cond` Flag Equivalence Proofs -/
 
 private theorem sub_eq_zero_iff (a b : BitVec 64) : (a - b == 0#64) = (a == b) := by
@@ -1125,27 +1144,27 @@ def step (s : State) (inst : Inst) : Option State :=
   | .shlCl dst =>
     let amt := (readReg s RCX).toNat % 64
     let res := readReg s dst <<< amt
-    some { writeReg s dst res with rip := nextRip }
+    some { writeReg s dst res with rip := nextRip, flags := shlFlags s.flags (readReg s dst) amt }
   | .shrCl dst =>
     let amt := (readReg s RCX).toNat % 64
     let res := readReg s dst >>> amt
-    some { writeReg s dst res with rip := nextRip }
+    some { writeReg s dst res with rip := nextRip, flags := shrFlags s.flags (readReg s dst) amt }
   | .sarCl dst =>
     let amt := (readReg s RCX).toNat % 64
     let res := BitVec.sshiftRight (readReg s dst) amt
-    some { writeReg s dst res with rip := nextRip }
+    some { writeReg s dst res with rip := nextRip, flags := sarFlags s.flags (readReg s dst) amt }
   | .shlImm dst imm8 =>
     let amt := imm8.toNat % 64
     let res := readReg s dst <<< amt
-    some { writeReg s dst res with rip := nextRip }
+    some { writeReg s dst res with rip := nextRip, flags := shlFlags s.flags (readReg s dst) amt }
   | .shrImm dst imm8 =>
     let amt := imm8.toNat % 64
     let res := readReg s dst >>> amt
-    some { writeReg s dst res with rip := nextRip }
+    some { writeReg s dst res with rip := nextRip, flags := shrFlags s.flags (readReg s dst) amt }
   | .sarImm dst imm8 =>
     let amt := imm8.toNat % 64
     let res := BitVec.sshiftRight (readReg s dst) amt
-    some { writeReg s dst res with rip := nextRip }
+    some { writeReg s dst res with rip := nextRip, flags := sarFlags s.flags (readReg s dst) amt }
   | .cmpReg lhs rhs =>
     some { s with rip := nextRip, flags := subFlags (readReg s lhs) (readReg s rhs) }
   | .cmov cond dst src =>
@@ -1406,27 +1425,33 @@ theorem step_negReg (s : State) (dst : Reg) :
 
 theorem step_shlCl (s : State) (dst : Reg) :
     step s (.shlCl dst) =
-      some { writeReg s dst (readReg s dst <<< ((readReg s RCX).toNat % 64)) with rip := s.rip + 3#64 } := rfl
+      some { writeReg s dst (readReg s dst <<< ((readReg s RCX).toNat % 64)) with rip := s.rip + 3#64,
+             flags := shlFlags s.flags (readReg s dst) ((readReg s RCX).toNat % 64) } := rfl
 
 theorem step_shrCl (s : State) (dst : Reg) :
     step s (.shrCl dst) =
-      some { writeReg s dst (readReg s dst >>> ((readReg s RCX).toNat % 64)) with rip := s.rip + 3#64 } := rfl
+      some { writeReg s dst (readReg s dst >>> ((readReg s RCX).toNat % 64)) with rip := s.rip + 3#64,
+             flags := shrFlags s.flags (readReg s dst) ((readReg s RCX).toNat % 64) } := rfl
 
 theorem step_sarCl (s : State) (dst : Reg) :
     step s (.sarCl dst) =
-      some { writeReg s dst (BitVec.sshiftRight (readReg s dst) ((readReg s RCX).toNat % 64)) with rip := s.rip + 3#64 } := rfl
+      some { writeReg s dst (BitVec.sshiftRight (readReg s dst) ((readReg s RCX).toNat % 64)) with rip := s.rip + 3#64,
+             flags := sarFlags s.flags (readReg s dst) ((readReg s RCX).toNat % 64) } := rfl
 
 theorem step_shlImm (s : State) (dst : Reg) (imm8 : BitVec 8) :
     step s (.shlImm dst imm8) =
-      some { writeReg s dst (readReg s dst <<< (imm8.toNat % 64)) with rip := s.rip + 4#64 } := rfl
+      some { writeReg s dst (readReg s dst <<< (imm8.toNat % 64)) with rip := s.rip + 4#64,
+             flags := shlFlags s.flags (readReg s dst) (imm8.toNat % 64) } := rfl
 
 theorem step_shrImm (s : State) (dst : Reg) (imm8 : BitVec 8) :
     step s (.shrImm dst imm8) =
-      some { writeReg s dst (readReg s dst >>> (imm8.toNat % 64)) with rip := s.rip + 4#64 } := rfl
+      some { writeReg s dst (readReg s dst >>> (imm8.toNat % 64)) with rip := s.rip + 4#64,
+             flags := shrFlags s.flags (readReg s dst) (imm8.toNat % 64) } := rfl
 
 theorem step_sarImm (s : State) (dst : Reg) (imm8 : BitVec 8) :
     step s (.sarImm dst imm8) =
-      some { writeReg s dst (BitVec.sshiftRight (readReg s dst) (imm8.toNat % 64)) with rip := s.rip + 4#64 } := rfl
+      some { writeReg s dst (BitVec.sshiftRight (readReg s dst) (imm8.toNat % 64)) with rip := s.rip + 4#64,
+             flags := sarFlags s.flags (readReg s dst) (imm8.toNat % 64) } := rfl
 
 theorem step_cmpReg (s : State) (lhs rhs : Reg) :
     step s (.cmpReg lhs rhs) =

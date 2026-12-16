@@ -1362,7 +1362,7 @@ private theorem matchX86InstLowering_sound
                   have hrx : readReg x86St (rm dst) = airSt.env x := by rw [hdx]; exact hagree.2 x (mem_of_contains hx)
                   rw [hrx, hamt] at hstep
                   exact ⟨_, by rw [stepSeq_cons, hstep]; rfl,
-                    x86RegsAgree_writeReg_rip rm live dst (airSt.env x <<< (c.toNat % 64)) airSt x86St _ hagree hnc⟩
+                    x86RegsAgree_writeReg rm live dst (airSt.env x <<< (c.toNat % 64)) airSt x86St _ _ hagree hnc⟩
                 · cases hm
               | movReg rd1 rx =>
                 cases rest1 with
@@ -1383,14 +1383,15 @@ private theorem matchX86InstLowering_sound
                       subst hexec
                       have hseq : stepSeq x86St [.movReg (rm dst) (rm x), .shlImm (rm dst) imm8] =
                           some { writeReg x86St (rm dst) (airSt.env x <<< (c.toNat % 64)) with
-                                 rip := x86St.rip + 3#64 + 4#64, flags := x86St.flags } := by
+                                 rip := x86St.rip + 3#64 + 4#64,
+                                 flags := shlFlags x86St.flags (airSt.env x) (c.toNat % 64) } := by
                         simp only [stepSeq_cons, stepSeq_nil, step_movReg, step_shlImm, Option.bind_some]
                         rw [hagree.2 x (mem_of_contains hx)]
                         have h1 : readReg { writeReg x86St (rm dst) (airSt.env x) with rip := x86St.rip + 3#64 } (rm dst) = airSt.env x :=
                           readReg_writeReg_same x86St (rm dst) _
                         rw [h1, hamt]
                         congr 1
-                        exact writeReg_writeReg_same x86St (rm dst) _ _ _ _ x86St.flags x86St.flags
+                        exact writeReg_writeReg_same x86St (rm dst) _ _ _ _ x86St.flags _
                       exact ⟨_, hseq,
                         x86RegsAgree_writeReg rm live dst (airSt.env x <<< (c.toNat % 64)) airSt x86St _ _ hagree hnc⟩
                     · cases hm
@@ -1418,7 +1419,7 @@ private theorem matchX86InstLowering_sound
                   have hrcx : readReg x86St RCX = airSt.env y := by rw [← hyc]; exact hagree.2 y (mem_of_contains hy)
                   rw [hrx, hrcx] at hstep
                   exact ⟨_, by rw [stepSeq_cons, hstep]; rfl,
-                    x86RegsAgree_writeReg_rip rm live dst (airSt.env x <<< ((airSt.env y).toNat % 64)) airSt x86St _ hagree hnc⟩
+                    x86RegsAgree_writeReg rm live dst (airSt.env x <<< ((airSt.env y).toNat % 64)) airSt x86St _ _ hagree hnc⟩
                 · cases hm
               | movReg rd1 rx =>
                 cases rest1 with
@@ -1439,7 +1440,8 @@ private theorem matchX86InstLowering_sound
                       subst hexec
                       have hseq : stepSeq x86St [.movReg (rm dst) (rm x), .shlCl (rm dst)] =
                           some { writeReg x86St (rm dst) (airSt.env x <<< ((airSt.env y).toNat % 64)) with
-                                 rip := x86St.rip + 3#64 + 3#64, flags := x86St.flags } := by
+                                 rip := x86St.rip + 3#64 + 3#64,
+                                 flags := shlFlags x86St.flags (airSt.env x) ((airSt.env y).toNat % 64) } := by
                         simp only [stepSeq_cons, stepSeq_nil, step_movReg, step_shlCl, Option.bind_some]
                         rw [hagree.2 x (mem_of_contains hx)]
                         have h1 : readReg { writeReg x86St (rm dst) (airSt.env x) with rip := x86St.rip + 3#64 } (rm dst) = airSt.env x :=
@@ -1448,7 +1450,7 @@ private theorem matchX86InstLowering_sound
                           rw [readReg_writeReg_rip_other x86St (rm dst) RCX _ _ hdc.symm, ← hyc, hagree.2 y (mem_of_contains hy)]
                         rw [h1, h2]
                         congr 1
-                        exact writeReg_writeReg_same x86St (rm dst) _ _ _ _ x86St.flags x86St.flags
+                        exact writeReg_writeReg_same x86St (rm dst) _ _ _ _ x86St.flags _
                       exact ⟨_, hseq,
                         x86RegsAgree_writeReg rm live dst (airSt.env x <<< ((airSt.env y).toNat % 64)) airSt x86St _ _ hagree hnc⟩
                     · cases hm
@@ -1478,7 +1480,7 @@ private theorem matchX86InstLowering_sound
                   have hrx : readReg x86St (rm dst) = airSt.env x := by rw [hdx]; exact hagree.2 x (mem_of_contains hx)
                   rw [hrx, hamt] at hstep
                   exact ⟨_, by rw [stepSeq_cons, hstep]; rfl,
-                    x86RegsAgree_writeReg_rip rm live dst (airSt.env x >>> (c.toNat % 64)) airSt x86St _ hagree hnc⟩
+                    x86RegsAgree_writeReg rm live dst (airSt.env x >>> (c.toNat % 64)) airSt x86St _ _ hagree hnc⟩
                 · cases hm
               | movReg rd1 rx =>
                 cases rest1 with
@@ -1499,14 +1501,15 @@ private theorem matchX86InstLowering_sound
                       subst hexec
                       have hseq : stepSeq x86St [.movReg (rm dst) (rm x), .shrImm (rm dst) imm8] =
                           some { writeReg x86St (rm dst) (airSt.env x >>> (c.toNat % 64)) with
-                                 rip := x86St.rip + 3#64 + 4#64, flags := x86St.flags } := by
+                                 rip := x86St.rip + 3#64 + 4#64,
+                                 flags := shrFlags x86St.flags (airSt.env x) (c.toNat % 64) } := by
                         simp only [stepSeq_cons, stepSeq_nil, step_movReg, step_shrImm, Option.bind_some]
                         rw [hagree.2 x (mem_of_contains hx)]
                         have h1 : readReg { writeReg x86St (rm dst) (airSt.env x) with rip := x86St.rip + 3#64 } (rm dst) = airSt.env x :=
                           readReg_writeReg_same x86St (rm dst) _
                         rw [h1, hamt]
                         congr 1
-                        exact writeReg_writeReg_same x86St (rm dst) _ _ _ _ x86St.flags x86St.flags
+                        exact writeReg_writeReg_same x86St (rm dst) _ _ _ _ x86St.flags _
                       exact ⟨_, hseq,
                         x86RegsAgree_writeReg rm live dst (airSt.env x >>> (c.toNat % 64)) airSt x86St _ _ hagree hnc⟩
                     · cases hm
@@ -1534,7 +1537,7 @@ private theorem matchX86InstLowering_sound
                   have hrcx : readReg x86St RCX = airSt.env y := by rw [← hyc]; exact hagree.2 y (mem_of_contains hy)
                   rw [hrx, hrcx] at hstep
                   exact ⟨_, by rw [stepSeq_cons, hstep]; rfl,
-                    x86RegsAgree_writeReg_rip rm live dst (airSt.env x >>> ((airSt.env y).toNat % 64)) airSt x86St _ hagree hnc⟩
+                    x86RegsAgree_writeReg rm live dst (airSt.env x >>> ((airSt.env y).toNat % 64)) airSt x86St _ _ hagree hnc⟩
                 · cases hm
               | movReg rd1 rx =>
                 cases rest1 with
@@ -1555,7 +1558,8 @@ private theorem matchX86InstLowering_sound
                       subst hexec
                       have hseq : stepSeq x86St [.movReg (rm dst) (rm x), .shrCl (rm dst)] =
                           some { writeReg x86St (rm dst) (airSt.env x >>> ((airSt.env y).toNat % 64)) with
-                                 rip := x86St.rip + 3#64 + 3#64, flags := x86St.flags } := by
+                                 rip := x86St.rip + 3#64 + 3#64,
+                                 flags := shrFlags x86St.flags (airSt.env x) ((airSt.env y).toNat % 64) } := by
                         simp only [stepSeq_cons, stepSeq_nil, step_movReg, step_shrCl, Option.bind_some]
                         rw [hagree.2 x (mem_of_contains hx)]
                         have h1 : readReg { writeReg x86St (rm dst) (airSt.env x) with rip := x86St.rip + 3#64 } (rm dst) = airSt.env x :=
@@ -1564,7 +1568,7 @@ private theorem matchX86InstLowering_sound
                           rw [readReg_writeReg_rip_other x86St (rm dst) RCX _ _ hdc.symm, ← hyc, hagree.2 y (mem_of_contains hy)]
                         rw [h1, h2]
                         congr 1
-                        exact writeReg_writeReg_same x86St (rm dst) _ _ _ _ x86St.flags x86St.flags
+                        exact writeReg_writeReg_same x86St (rm dst) _ _ _ _ x86St.flags _
                       exact ⟨_, hseq,
                         x86RegsAgree_writeReg rm live dst (airSt.env x >>> ((airSt.env y).toNat % 64)) airSt x86St _ _ hagree hnc⟩
                     · cases hm
@@ -1594,7 +1598,7 @@ private theorem matchX86InstLowering_sound
                   have hrx : readReg x86St (rm dst) = airSt.env x := by rw [hdx]; exact hagree.2 x (mem_of_contains hx)
                   rw [hrx, hamt] at hstep
                   exact ⟨_, by rw [stepSeq_cons, hstep]; rfl,
-                    x86RegsAgree_writeReg_rip rm live dst (BitVec.sshiftRight (airSt.env x) (c.toNat % 64)) airSt x86St _ hagree hnc⟩
+                    x86RegsAgree_writeReg rm live dst (BitVec.sshiftRight (airSt.env x) (c.toNat % 64)) airSt x86St _ _ hagree hnc⟩
                 · cases hm
               | movReg rd1 rx =>
                 cases rest1 with
@@ -1615,14 +1619,15 @@ private theorem matchX86InstLowering_sound
                       subst hexec
                       have hseq : stepSeq x86St [.movReg (rm dst) (rm x), .sarImm (rm dst) imm8] =
                           some { writeReg x86St (rm dst) (BitVec.sshiftRight (airSt.env x) (c.toNat % 64)) with
-                                 rip := x86St.rip + 3#64 + 4#64, flags := x86St.flags } := by
+                                 rip := x86St.rip + 3#64 + 4#64,
+                                 flags := sarFlags x86St.flags (airSt.env x) (c.toNat % 64) } := by
                         simp only [stepSeq_cons, stepSeq_nil, step_movReg, step_sarImm, Option.bind_some]
                         rw [hagree.2 x (mem_of_contains hx)]
                         have h1 : readReg { writeReg x86St (rm dst) (airSt.env x) with rip := x86St.rip + 3#64 } (rm dst) = airSt.env x :=
                           readReg_writeReg_same x86St (rm dst) _
                         rw [h1, hamt]
                         congr 1
-                        exact writeReg_writeReg_same x86St (rm dst) _ _ _ _ x86St.flags x86St.flags
+                        exact writeReg_writeReg_same x86St (rm dst) _ _ _ _ x86St.flags _
                       exact ⟨_, hseq,
                         x86RegsAgree_writeReg rm live dst (BitVec.sshiftRight (airSt.env x) (c.toNat % 64)) airSt x86St _ _ hagree hnc⟩
                     · cases hm
@@ -1650,7 +1655,7 @@ private theorem matchX86InstLowering_sound
                   have hrcx : readReg x86St RCX = airSt.env y := by rw [← hyc]; exact hagree.2 y (mem_of_contains hy)
                   rw [hrx, hrcx] at hstep
                   exact ⟨_, by rw [stepSeq_cons, hstep]; rfl,
-                    x86RegsAgree_writeReg_rip rm live dst (BitVec.sshiftRight (airSt.env x) ((airSt.env y).toNat % 64)) airSt x86St _ hagree hnc⟩
+                    x86RegsAgree_writeReg rm live dst (BitVec.sshiftRight (airSt.env x) ((airSt.env y).toNat % 64)) airSt x86St _ _ hagree hnc⟩
                 · cases hm
               | movReg rd1 rx =>
                 cases rest1 with
@@ -1671,7 +1676,8 @@ private theorem matchX86InstLowering_sound
                       subst hexec
                       have hseq : stepSeq x86St [.movReg (rm dst) (rm x), .sarCl (rm dst)] =
                           some { writeReg x86St (rm dst) (BitVec.sshiftRight (airSt.env x) ((airSt.env y).toNat % 64)) with
-                                 rip := x86St.rip + 3#64 + 3#64, flags := x86St.flags } := by
+                                 rip := x86St.rip + 3#64 + 3#64,
+                                 flags := sarFlags x86St.flags (airSt.env x) ((airSt.env y).toNat % 64) } := by
                         simp only [stepSeq_cons, stepSeq_nil, step_movReg, step_sarCl, Option.bind_some]
                         rw [hagree.2 x (mem_of_contains hx)]
                         have h1 : readReg { writeReg x86St (rm dst) (airSt.env x) with rip := x86St.rip + 3#64 } (rm dst) = airSt.env x :=
@@ -1680,7 +1686,7 @@ private theorem matchX86InstLowering_sound
                           rw [readReg_writeReg_rip_other x86St (rm dst) RCX _ _ hdc.symm, ← hyc, hagree.2 y (mem_of_contains hy)]
                         rw [h1, h2]
                         congr 1
-                        exact writeReg_writeReg_same x86St (rm dst) _ _ _ _ x86St.flags x86St.flags
+                        exact writeReg_writeReg_same x86St (rm dst) _ _ _ _ x86St.flags _
                       exact ⟨_, hseq,
                         x86RegsAgree_writeReg rm live dst (BitVec.sshiftRight (airSt.env x) ((airSt.env y).toNat % 64)) airSt x86St _ _ hagree hnc⟩
                     · cases hm
