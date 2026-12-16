@@ -1,5 +1,6 @@
 //! Types, with rustc's `parse_ty_common` span: the type's first token to its last.
 
+use syntax::T;
 use syntax::view::{self as ra, AstNode};
 
 use super::Lower;
@@ -13,7 +14,7 @@ impl Lower<'_> {
                 let elem = self.opt_ty(t.ty(), span);
                 match t.const_arg().and_then(|c| c.expr()) {
                     Some(len) => ast::TyKind::Array(elem, self.anon_const(len)),
-                    None => ast::TyKind::Slice(elem),
+                    None => self.ty_kind_err(span),
                 }
             }
             ra::Type::SliceType(t) => ast::TyKind::Slice(self.opt_ty(t.ty(), span)),
@@ -43,12 +44,11 @@ impl Lower<'_> {
                     .and_then(|b| b.generic_param_list())
                     .map(|l| l.generic_params().map(|g| self.generic_param(g)).collect())
                     .unwrap_or_default();
-                match t.ty() {
-                    Some(ra::Type::FnPtrType(f)) => ast::TyKind::FnPtr(self.fn_ptr(f, params)),
-                    _ => {
-                        self.unsupported(span, "a `for<..>` type that is not a function pointer");
-                        ast::TyKind::Err(ast::ErrorGuaranteed::unchecked_error_guaranteed())
-                    }
+                if let Some(ra::Type::FnPtrType(f)) = t.ty() {
+                    ast::TyKind::FnPtr(self.fn_ptr(f, params))
+                } else {
+                    self.unsupported(span, "a `for<..>` type that is not a function pointer");
+                    ast::TyKind::Err(ast::ErrorGuaranteed::unchecked_error_guaranteed())
                 }
             }
             ra::Type::UnsafeBinderType(t) => {
@@ -80,6 +80,13 @@ impl Lower<'_> {
                 ast::TyKind::Ptr(self.opt_ty(t.ty(), span), mutbl)
             }
             ra::Type::RefType(t) => {
+                // A field view can have its own `mut` tokens directly on the reference.
+                if t.syntax().child_token(T!['{']).is_some() {
+                    self.unsupported(span, "a reference with a field view");
+                }
+                if t.syntax().child_token(T![out]).is_some() {
+                    self.unsupported(span, "an output reference");
+                }
                 let mutbl = super::mutability(t.mut_token());
                 let lt = t.lifetime().map(|l| self.lifetime(l));
                 ast::TyKind::Ref(lt, self.opt_ty(t.ty(), span), mutbl)
@@ -137,6 +144,9 @@ impl Lower<'_> {
         if let Some(c) = t.const_token().or(t.async_token()) {
             self.unsupported(self.tsp(c), "a `const` or `async` function pointer");
         }
+        if let Some(pure) = t.syntax().child_token(T![pure]) {
+            self.unsupported(self.tsp(pure), "a `pure` function pointer");
+        }
         Box::new(ast::FnPtrTy {
             safety,
             ext,
@@ -168,19 +178,17 @@ impl Lower<'_> {
     pub(crate) fn str_lit(&self, token: ra::Token<'_>) -> Option<ast::StrLit> {
         let span = self.tsp(token);
         let lit = self.token_lit(token);
-        match ast::LitKind::from_token_lit(lit) {
-            Ok(ast::LitKind::Str(symbol_unescaped, style)) => Some(ast::StrLit {
-                symbol: lit.symbol,
-                suffix: lit.suffix,
-                symbol_unescaped,
-                style,
-                span,
-            }),
-            _ => {
-                self.unsupported(span, "an ABI that is not a plain string");
-                None
-            }
-        }
+        let Ok(ast::LitKind::Str(symbol_unescaped, style)) = ast::LitKind::from_token_lit(lit) else {
+            self.unsupported(span, "an ABI that is not a plain string");
+            return None;
+        };
+        Some(ast::StrLit {
+            symbol: lit.symbol,
+            suffix: lit.suffix,
+            symbol_unescaped,
+            style,
+            span,
+        })
     }
 
     /// Generics of an item that has them, with rustc's empty spans when written without.

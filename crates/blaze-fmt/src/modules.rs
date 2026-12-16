@@ -1,7 +1,7 @@
 // Follows `src/tools/rustfmt/src/modules.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::ast;
@@ -15,7 +15,7 @@ use crate::items::is_mod_decl;
 use crate::parse::macros::cfg_if::parse_cfg_if;
 use crate::parse::macros::cfg_select::parse_items_from_cfg_select;
 use crate::parse::parser::{
-    Directory, DirectoryOwnership, ModError, ModulePathSuccess, Parser, ParserError,
+    Directory, DirectoryOwnership, ModError, ModulePathSuccess, Parser,
 };
 use crate::parse::session::ParseSess;
 use crate::utils::{contains_custom_attributes, contains_skip, mk_sp};
@@ -63,6 +63,9 @@ pub(crate) struct ModResolver<'ast, 'psess> {
     psess: &'psess ParseSess,
     directory: Directory,
     file_map: FileModMap<'ast>,
+    // Deduplicate by physical path, but keep the declared path for child lookup and output.
+    visited: HashSet<PathBuf>,
+    config_output: Option<&'psess Path>,
     recursive: bool,
     /// blaze: every `mod` whose file could not be resolved, in the order met. The walk goes on
     /// past each one, so one run names them all instead of stopping at the first.
@@ -71,7 +74,7 @@ pub(crate) struct ModResolver<'ast, 'psess> {
 
 /// Represents errors while trying to resolve modules.
 #[derive(Debug)]
-pub struct ModuleResolutionError {
+pub(crate) struct ModuleResolutionError {
     pub(crate) module: String,
     /// blaze: where the `mod` is declared (`file:line:col`), so the error names both the missing
     /// file and the declaration that points at it.
@@ -112,6 +115,7 @@ impl core::error::Error for ModuleResolutionErrors {}
 /// Defines variants similar to those of [crate::expand_module::ModError]
 #[derive(Debug)]
 pub(crate) enum ModuleResolutionErrorKind {
+    Resolve { file: PathBuf, error: std::io::Error },
     /// Find a file that cannot be parsed.
     ParseError { file: PathBuf },
     /// File cannot be found.
@@ -126,6 +130,9 @@ pub(crate) enum ModuleResolutionErrorKind {
 impl core::fmt::Display for ModuleResolutionErrorKind {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            ModuleResolutionErrorKind::Resolve { file, error } => {
+                write!(f, "cannot resolve {}: {error}", file.display())
+            }
             ModuleResolutionErrorKind::ParseError { file } => {
                 write!(f, "cannot parse {}", file.display())
             }
@@ -161,6 +168,7 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
         psess: &'psess ParseSess,
         directory_ownership: DirectoryOwnership,
         recursive: bool,
+        config_output: Option<&'psess Path>,
     ) -> Self {
         ModResolver {
             directory: Directory {
@@ -168,6 +176,8 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
                 ownership: directory_ownership,
             },
             file_map: BTreeMap::new(),
+            visited: HashSet::new(),
+            config_output,
             psess,
             recursive,
             errors: Vec::new(),
@@ -177,24 +187,46 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
     /// Creates a map that maps a file name to the module in AST.
     ///
     /// blaze: the map holds every module that resolved; the second value is every one that did
-    /// not (`None` when all did), so a caller formats what it can and reports the rest in one go.
+    /// not (`None` when all did). Check the config output against every visited path,
+    /// including skipped children, before returning the files to format.
     pub(crate) fn visit_crate(
         mut self,
         krate: &'ast ast::Crate,
-    ) -> (FileModMap<'ast>, Option<ModuleResolutionErrors>) {
+    ) -> std::io::Result<(FileModMap<'ast>, Option<ModuleResolutionErrors>)> {
         let root_filename = self.psess.span_to_filename(krate.spans.inner_span);
         self.directory.path = match root_filename {
             FileName::Real(ref p) => p.parent().unwrap_or(Path::new("")).to_path_buf(),
-            _ => PathBuf::new(),
+            FileName::Stdin => PathBuf::new(),
         };
 
         // Skip visiting sub modules when the input is from stdin.
         if self.recursive {
-            if let Err(error) = self.visit_mod_from_ast(&krate.items) {
-                self.errors.push(error);
+            if let FileName::Real(path) = &root_filename {
+                debug_assert!(self.psess.is_file_parsed(path));
+                match path.canonicalize() {
+                    Ok(root) => {
+                        self.visited.insert(root);
+                        if let Err(error) = self.visit_mod_from_ast(&krate.items) {
+                            self.errors.push(error);
+                        }
+                    }
+                    Err(error) => self.errors.push(ModuleResolutionError {
+                        module: "crate".to_owned(),
+                        declared_at: path.display().to_string(),
+                        kind: ModuleResolutionErrorKind::Resolve { file: path.clone(), error },
+                    }),
+                }
             }
         }
 
+        if let Some(path) = self.config_output {
+            if self.visited.contains(path) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing to overwrite module {} with minimal config", path.display()),
+                ));
+            }
+        }
         let snippet_provider = self.psess.snippet_provider(krate.spans.inner_span);
 
         self.file_map.insert(
@@ -207,7 +239,7 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
             ),
         );
         let errors = (!self.errors.is_empty()).then(|| ModuleResolutionErrors(self.errors));
-        (self.file_map, errors)
+        Ok((self.file_map, errors))
     }
 
     fn visit_cfg_items(
@@ -246,14 +278,14 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
         items: ThinVec<Box<ast::Item>>,
     ) -> Result<(), ModuleResolutionError> {
         for item in items {
-            match &item.kind {
-                ast::ItemKind::MacCall(mac) if is_cfg_if(mac) => {
+            if let ast::ItemKind::MacCall(mac) = &item.kind {
+                if is_cfg_if(mac) {
                     self.visit_cfg_items(parse_cfg_if(self.psess, mac))?;
-                }
-                ast::ItemKind::MacCall(mac) if is_cfg_select(mac) => {
+                } else if is_cfg_select(mac) {
                     self.visit_cfg_items(parse_items_from_cfg_select(self.psess, mac))?;
                 }
-                _ => self.visit_owned_mod(&item)?,
+            } else {
+                self.visit_owned_mod(&item)?;
             }
         }
         Ok(())
@@ -316,18 +348,19 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
 
     /// Inspect the given sub-module which we are about to visit and returns its kind.
     fn peek_sub_mod(
-        &self,
+        &mut self,
         item: &'c ast::Item,
         sub_mod: &Module<'ast>,
     ) -> Result<Option<SubModKind<'c, 'ast>>, ModuleResolutionError> {
-        if contains_skip(&item.attrs) {
+        let skipped = contains_skip(&item.attrs);
+        if skipped && (self.config_output.is_none() || !is_mod_decl(item)) {
             return Ok(None);
         }
 
         if is_mod_decl(item) {
             // mod foo;
             // Look for an extern file.
-            self.find_external_module(item.kind.ident().unwrap(), &item.attrs, sub_mod)
+            self.find_external_module(item.kind.ident().unwrap(), &item.attrs, sub_mod, skipped)
         } else {
             // An internal module (`mod foo { /* ... */ }`);
             Ok(Some(SubModKind::Internal(item)))
@@ -351,7 +384,7 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
                         .or_insert(sub_mod);
                 }
             }
-            _ => (),
+            SubModKind::Internal(_) => (),
         }
         Ok(())
     }
@@ -407,10 +440,11 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
 
     /// Find a file path in the filesystem which corresponds to the given module.
     fn find_external_module(
-        &self,
+        &mut self,
         mod_name: symbol::Ident,
         attrs: &[ast::Attribute],
         sub_mod: &Module<'ast>,
+        skipped: bool,
     ) -> Result<Option<SubModKind<'c, 'ast>>, ModuleResolutionError> {
         let error = |kind| ModuleResolutionError {
             module: mod_name.to_string(),
@@ -418,16 +452,16 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
             kind,
         };
         // A direct #[path] takes precedence over nested paths and the default location.
-        let (file_path, dir_ownership, mut outside) = if let Some(path) =
+        let (file_path, dir_ownership, outside) = if let Some(path) =
             Parser::submod_path_from_attr(attrs, &self.directory.path)
         {
             (
                 path,
                 DirectoryOwnership::Owned { relative: None },
-                Vec::new(),
+                None,
             )
         } else {
-            let outside = self.find_mods_outside_of_ast(attrs, sub_mod);
+            let outside = self.find_mods_outside_of_ast(attrs, sub_mod.span, mod_name, skipped);
             let relative = match self.directory.ownership {
                 DirectoryOwnership::Owned { relative } => relative,
                 DirectoryOwnership::UnownedViaBlock => None,
@@ -440,8 +474,11 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
                     file_path,
                     dir_ownership,
                 }) => (file_path, dir_ownership, outside),
-                Err(_) if !outside.is_empty() => {
-                    return Ok(Some(SubModKind::MultiExternal(outside)));
+                Err(ModError::Resolve { file, error: cause }) => {
+                    return Err(error(ModuleResolutionErrorKind::Resolve { file, error: cause }));
+                }
+                Err(ModError::FileNotFound(..)) if skipped || outside.is_some() => {
+                    return Ok(outside.map(SubModKind::MultiExternal));
                 }
                 Err(ModError::FileNotFound(file, _)) => {
                     // A custom macro may consume the module tokens before expansion.
@@ -460,48 +497,65 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
             }
         };
 
-        // Remember which paths were present before adding the freshly parsed module.
-        let add_declaration = !outside.iter().any(|(path, _, _)| path == &file_path);
-        if self.psess.is_file_parsed(&file_path) {
-            if outside.is_empty() {
-                return Ok(None);
-            }
+        // A declaration's span belongs to the parent. Never use it as the body of a
+        // skipped, failed or already visited external file.
+        let Some(module) = self.parse_external(&file_path, sub_mod.span, mod_name, skipped) else {
+            return Ok(outside.map(SubModKind::MultiExternal));
+        };
+        if let Some(mut modules) = outside {
+            modules.push((file_path, dir_ownership, module));
+            Ok(Some(SubModKind::MultiExternal(modules)))
         } else {
-            match self.parse_external(&file_path, sub_mod.span) {
-                Ok(None) => return Ok(None),
-                Ok(Some(module)) if outside.is_empty() => {
-                    return Ok(Some(SubModKind::External(file_path, dir_ownership, module)));
-                }
-                Ok(Some(module)) => outside.push((file_path.clone(), dir_ownership, module)),
-                Err(ParserError::ParseError) => {
-                    return Err(error(ModuleResolutionErrorKind::ParseError {
-                        file: file_path,
-                    }));
-                }
-                Err(_) if outside.is_empty() => {
-                    return Err(error(ModuleResolutionErrorKind::NotFound {
-                        file: file_path,
-                    }));
-                }
-                Err(_) => {} // Nested paths still supply the module.
-            }
+            Ok(Some(SubModKind::External(file_path, dir_ownership, module)))
         }
-        if add_declaration {
-            outside.push((file_path, dir_ownership, sub_mod.clone()));
-        }
-        Ok(Some(SubModKind::MultiExternal(outside)))
     }
 
-    fn parse_external(&self, path: &Path, span: Span) -> Result<Option<Module<'ast>>, ParserError> {
-        let (attrs, items, span) = Parser::parse_file_as_module(self.psess, path, span)?;
-        Ok((!contains_skip(&attrs)).then(|| {
+    fn parse_external(
+        &mut self,
+        path: &Path,
+        span: Span,
+        mod_name: symbol::Ident,
+        skipped: bool,
+    ) -> Option<Module<'ast>> {
+        let error = |kind| ModuleResolutionError {
+            module: mod_name.to_string(),
+            declared_at: self.psess.span_to_debug_info(span),
+            kind,
+        };
+        let canonical = match path.canonicalize() {
+            Ok(path) => path,
+            Err(cause) if skipped && cause.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(cause) => {
+                self.errors.push(error(ModuleResolutionErrorKind::Resolve {
+                    file: path.to_owned(),
+                    error: cause,
+                }));
+                return None;
+            }
+        };
+        // Protect skipped declarations from config writes without parsing them or
+        // preventing a later, unskipped declaration from loading the same file.
+        if skipped && self.config_output != Some(canonical.as_path()) {
+            return None;
+        }
+        if !self.visited.insert(canonical) || skipped {
+            return None;
+        }
+        let Ok((attrs, items, span)) = Parser::parse_file_as_module(self.psess, path, span) else {
+            self.errors.push(error(ModuleResolutionErrorKind::ParseError { file: path.to_owned() }));
+            // finish_parse checks session-wide errors. This failure is already
+            // recorded and must not cause valid siblings to fail as well.
+            self.psess.reset_errors();
+            return None;
+        };
+        (!contains_skip(&attrs)).then(|| {
             Module::new(
                 span,
                 Some(Cow::Owned(ast::ModKind::Unloaded)),
                 Cow::Owned(items),
                 &attrs,
             )
-        }))
+        })
     }
 
     fn push_inline_mod_directory(&mut self, id: symbol::Ident, attrs: &[ast::Attribute]) {
@@ -533,10 +587,12 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
     }
 
     fn find_mods_outside_of_ast(
-        &self,
+        &mut self,
         attrs: &[ast::Attribute],
-        sub_mod: &Module<'ast>,
-    ) -> Vec<(PathBuf, DirectoryOwnership, Module<'ast>)> {
+        span: Span,
+        mod_name: symbol::Ident,
+        skipped: bool,
+    ) -> Option<Vec<(PathBuf, DirectoryOwnership, Module<'ast>)>> {
         // Filter nested path, like `#[cfg_attr(feature = "foo", path = "bar.rs")]`.
         let mut path_visitor = visitor::PathVisitor::default();
         for attr in attrs.iter() {
@@ -544,25 +600,22 @@ impl<'ast, 'psess, 'c> ModResolver<'ast, 'psess> {
                 path_visitor.visit_meta_item(&meta)
             }
         }
-        let mut result = vec![];
+        // Some(empty) still supplies the module when all candidates were already visited.
+        let mut result = None;
         for path in path_visitor.paths() {
             let actual_path = self.directory.path.join(&path);
-            if !actual_path.exists() {
-                continue;
-            }
-            let module = if self.psess.is_file_parsed(&actual_path) {
-                sub_mod.clone()
-            } else {
-                match self.parse_external(&actual_path, sub_mod.span) {
-                    Ok(Some(module)) => module,
-                    Ok(None) | Err(_) => continue,
+            // Missing conditional variants are optional. Let canonicalize report all
+            // other failures, including looping symlinks.
+            if !matches!(actual_path.try_exists(), Ok(false)) {
+                let modules = result.get_or_insert_with(Vec::new);
+                if let Some(module) = self.parse_external(&actual_path, span, mod_name, skipped) {
+                    modules.push((
+                        actual_path,
+                        DirectoryOwnership::Owned { relative: None },
+                        module,
+                    ));
                 }
-            };
-            result.push((
-                actual_path,
-                DirectoryOwnership::Owned { relative: None },
-                module,
-            ));
+            }
         }
         result
     }

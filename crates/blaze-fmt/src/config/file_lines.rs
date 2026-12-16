@@ -14,7 +14,7 @@ use blaze_data::{Cursor, FromValue, ShapeError};
 use crate::span::SourceFile;
 
 /// A range of lines in a file, inclusive of both ends.
-pub struct LineRange {
+pub(crate) struct LineRange {
     pub(crate) file: Arc<SourceFile>,
     pub(crate) lo: usize,
     pub(crate) hi: usize,
@@ -40,7 +40,7 @@ impl From<crate::span::FileName> for FileName {
                 }
             }
             crate::span::FileName::Custom(ref f) if f == "stdin" => FileName::Stdin,
-            _ => unreachable!(),
+            crate::span::FileName::Custom(name) => unreachable!("unexpected input name: {name}"),
         }
     }
 }
@@ -119,7 +119,7 @@ impl Range {
         if self.is_empty() || other.is_empty() {
             false
         } else {
-            self.hi + 1 == other.lo || other.hi + 1 == self.lo
+            self.hi.checked_add(1) == Some(other.lo) || other.hi.checked_add(1) == Some(self.lo)
         }
     }
 
@@ -143,7 +143,7 @@ impl Range {
 /// non-overlapping ranges sorted by their start point. An inner `None` is interpreted to mean all
 /// lines in all files.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct FileLines(Option<HashMap<FileName, Vec<Range>>>);
+pub struct FileLines(Option<Arc<HashMap<FileName, Vec<Range>>>>);
 
 impl fmt::Display for FileLines {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -164,22 +164,16 @@ impl fmt::Display for FileLines {
 /// and ordered by their start point.
 fn normalize_ranges(ranges: &mut HashMap<FileName, Vec<Range>>) {
     for ranges in ranges.values_mut() {
-        ranges.sort();
-        let mut result = vec![];
-        let mut iter = ranges.iter_mut().peekable();
-        while let Some(next) = iter.next() {
-            let mut next = *next;
-            while let Some(&&mut peek) = iter.peek() {
-                if let Some(merged) = next.merge(peek) {
-                    iter.next().unwrap();
-                    next = merged;
-                } else {
-                    break;
-                }
+        ranges.retain(|range| !range.is_empty());
+        ranges.sort_unstable();
+        ranges.dedup_by(|next, previous| {
+            if let Some(merged) = previous.merge(*next) {
+                *previous = merged;
+                true
+            } else {
+                false
             }
-            result.push(next);
-        }
-        *ranges = result;
+        });
     }
 }
 
@@ -196,35 +190,29 @@ impl FileLines {
 
     pub fn from_ranges(mut ranges: HashMap<FileName, Vec<Range>>) -> FileLines {
         normalize_ranges(&mut ranges);
-        FileLines(Some(ranges))
+        // Config getters clone their values, including on every formatted line.
+        FileLines(Some(Arc::new(ranges)))
     }
 
     /// Returns an iterator over the files contained in `self`.
     pub fn files(&self) -> Files<'_> {
-        Files(self.0.as_ref().map(HashMap::keys))
+        Files(self.0.as_deref().map(HashMap::keys))
     }
 
-    /// Returns `true` if `self` includes all lines in all files. Otherwise runs `f` on all ranges
-    /// in the designated file (if any) and returns true if `f` ever does.
-    fn file_range_matches<F>(&self, file_name: &FileName, f: F) -> bool
-    where
-        F: FnMut(&Range) -> bool,
-    {
-        let map = match self.0 {
-            // `None` means "all lines in all files".
-            None => return true,
-            Some(ref map) => map,
-        };
-
-        match canonicalize_path_string(file_name).and_then(|file| map.get(&file)) {
-            Some(ranges) => ranges.iter().any(f),
-            None => false,
-        }
+    /// Disjoint ranges have increasing end points. Only the first range ending at
+    /// or after `lo` can contain the query or begin its first intersection.
+    fn candidate(&self, file_name: &FileName, lo: usize) -> Option<Range> {
+        let map = self.0.as_ref()?;
+        let ranges = map
+            .get(file_name)
+            .or_else(|| map.get(&canonicalize_path_string(file_name)?))?;
+        ranges.get(ranges.partition_point(|r| r.hi < lo)).copied()
     }
 
     /// Returns `true` if any lines in `range` are in `self`.
     pub(crate) fn intersects(&self, range: &LineRange) -> bool {
-        self.file_range_matches(&range.file_name(), |r| r.intersects(Range::from(range)))
+        self.is_all() || self.candidate(&range.file_name(), range.lo)
+            .is_some_and(|r| r.intersects(Range::from(range)))
     }
 
     /// Returns `true` if `line` from `file_name` is in `self`.
@@ -234,7 +222,9 @@ impl FileLines {
 
     /// Returns `true` if all the lines between `lo` and `hi` from `file_name` are in `self`.
     pub(crate) fn contains_range(&self, file_name: &FileName, lo: usize, hi: usize) -> bool {
-        self.file_range_matches(file_name, |r| r.contains(Range::new(lo, hi)))
+        let query = Range::new(lo, hi);
+        self.is_all() || self.candidate(file_name, if query.is_empty() { 0 } else { lo })
+            .is_some_and(|r| r.contains(query))
     }
 }
 
@@ -252,7 +242,7 @@ impl<'a> iter::Iterator for Files<'a> {
 fn canonicalize_path_string(file: &FileName) -> Option<FileName> {
     match *file {
         FileName::Real(ref path) => path.canonicalize().ok().map(FileName::Real),
-        _ => Some(file.clone()),
+        FileName::Stdin => Some(FileName::Stdin),
     }
 }
 
@@ -296,7 +286,7 @@ impl str::FromStr for FileLines {
 
 /// One span of `--file-lines`: `{"file": "src/lib.rs", "range": [7, 13]}`.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub struct JsonSpan {
+struct JsonSpan {
     file: FileName,
     range: (usize, usize),
 }
@@ -316,6 +306,9 @@ impl<A: Allocator + Clone> FromValue<A> for JsonSpan {
             }
             let lo = range.index(0)?.get()?;
             let hi = range.index(1)?.get()?;
+            if lo > hi {
+                return Err(range.invalid("line range", &"first line must not exceed the last"));
+            }
             Ok(JsonSpan { file, range: (lo, hi) })
         })
     }

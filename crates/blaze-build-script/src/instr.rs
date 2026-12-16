@@ -138,6 +138,8 @@ pub enum Malformed {
     Metadata,
     /// `rustc-flags` with a flag other than `-l` and `-L`, or one without its value.
     Flags,
+    /// A directive cannot carry a NUL or an embedded line break.
+    Control,
 }
 
 /// One line of output, read.
@@ -165,9 +167,16 @@ pub fn parse(line: &[u8]) -> Line<'_> {
     let Ok(rest) = core::str::from_utf8(rest) else {
         return Line::Malformed { key: "", why: Malformed::NotUtf8 };
     };
+    let rest = rest.strip_suffix('\r').unwrap_or(rest);
+    if !valid_field(rest) {
+        return Line::Malformed { key: "", why: Malformed::Control };
+    }
     let Some((key, value)) = rest.split_once('=') else {
         return Line::Malformed { key: rest.trim_end(), why: Malformed::NoValue };
     };
+    if key.is_empty() {
+        return Line::Malformed { key, why: Malformed::Metadata };
+    }
     let value = value.trim_end();
     let instr = match key {
         "rustc-cfg" => match cfg(value) {
@@ -177,7 +186,7 @@ pub fn parse(line: &[u8]) -> Line<'_> {
         "rustc-check-cfg" => Instr::CheckCfg(value),
         "rustc-env" => match value.split_once('=') {
             Some((name, value)) if !name.is_empty() => Instr::Env { name, value },
-            _ => return Line::Malformed { key, why: Malformed::Env },
+            Some(_) | None => return Line::Malformed { key, why: Malformed::Env },
         },
         "rustc-link-lib" => match value.is_empty() {
             true => return Line::Malformed { key, why: Malformed::LinkLib },
@@ -195,7 +204,7 @@ pub fn parse(line: &[u8]) -> Line<'_> {
         "rustc-link-arg-benches" => Instr::LinkArg { to: LinkTo::Benches, arg: value },
         "rustc-link-arg-bin" => match value.split_once('=') {
             Some((bin, arg)) if !bin.is_empty() => Instr::LinkArg { to: LinkTo::Bin(bin), arg },
-            _ => return Line::Malformed { key, why: Malformed::LinkArgBin },
+            Some(_) | None => return Line::Malformed { key, why: Malformed::LinkArgBin },
         },
         "rustc-flags" => return Line::Flags(syntax, value),
         "rerun-if-changed" => Instr::RerunIfChanged(value),
@@ -204,7 +213,7 @@ pub fn parse(line: &[u8]) -> Line<'_> {
         "error" => Instr::Error(value),
         "metadata" if syntax == Syntax::New => match value.split_once('=') {
             Some((key, value)) if !key.is_empty() => Instr::Metadata { key, value },
-            _ => return Line::Malformed { key, why: Malformed::Metadata },
+            Some(_) | None => return Line::Malformed { key, why: Malformed::Metadata },
         },
         _ => match syntax {
             Syntax::Old => Instr::Metadata { key, value },
@@ -212,6 +221,12 @@ pub fn parse(line: &[u8]) -> Line<'_> {
         },
     };
     Line::Instr(syntax, instr)
+}
+
+/// Shared by stdout parsing and the record reader. NUL separates argv fields,
+/// and CR/LF frame output lines. Tabs and spaces are ordinary field data.
+pub(crate) fn valid_field(text: &str) -> bool {
+    !text.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n'))
 }
 
 fn is_ident(text: &str) -> bool {
@@ -223,22 +238,26 @@ fn is_ident(text: &str) -> bool {
 fn cfg(text: &str) -> Option<(&str, Option<&str>)> {
     let (name, value) = match text.split_once('=') {
         None => (text, None),
-        Some((name, quoted)) => {
-            let inner = quoted.strip_prefix('"')?.strip_suffix('"')?;
-            // One string: no unescaped quote inside.
-            let mut escaped = false;
-            for byte in inner.bytes() {
-                match (escaped, byte) {
-                    (false, b'\\') => escaped = true,
-                    (false, b'"') => return None,
-                    _ => escaped = false,
-                }
-            }
-            (name, Some(inner))
-        }
+        Some((name, quoted)) => (name, Some(quoted.strip_prefix('"')?.strip_suffix('"')?)),
     };
-    let bare = name.strip_prefix("r#").unwrap_or(name);
-    is_ident(bare).then_some((name, value))
+    valid_cfg(name, value).then_some((name, value))
+}
+
+/// The record stores the inner text of a quoted cfg value, including its escapes.
+pub(crate) fn valid_cfg(name: &str, value: Option<&str>) -> bool {
+    if !is_ident(name.strip_prefix("r#").unwrap_or(name)) {
+        return false;
+    }
+    let Some(inner) = value else { return true };
+    let mut escaped = false;
+    for byte in inner.bytes() {
+        if !escaped && byte == b'"' {
+            return false;
+        }
+        escaped = !escaped && byte == b'\\';
+    }
+    // A trailing unpaired backslash would escape the closing quote.
+    !escaped
 }
 
 fn search(text: &str) -> Option<(SearchKind, &str)> {
@@ -250,7 +269,7 @@ fn search(text: &str) -> Option<(SearchKind, &str)> {
         Some(("all", path)) => (SearchKind::All, path),
         // A kind is a lowercase word; anything else before `=` is part of a path.
         Some((kind, _)) if !kind.is_empty() && kind.bytes().all(|b| b.is_ascii_lowercase()) => return None,
-        _ => (SearchKind::Unspecified, text),
+        Some(_) | None => (SearchKind::Unspecified, text),
     };
     (!path.is_empty()).then_some((kind, path))
 }
@@ -258,27 +277,31 @@ fn search(text: &str) -> Option<(SearchKind, &str)> {
 /// The instructions of a `rustc-flags` value: `-l NAME`, `-lNAME`, `-L PATH`, `-LPATH`, as
 /// Cargo reads it (whitespace-separated; any other flag refused).
 pub fn flags(value: &str) -> Flags<'_> {
-    Flags { words: value.split_ascii_whitespace() }
+    Flags { words: valid_field(value).then(|| value.split_ascii_whitespace()) }
 }
 
 /// What [`flags`] gives.
 pub struct Flags<'a> {
-    words: core::str::SplitAsciiWhitespace<'a>,
+    words: Option<core::str::SplitAsciiWhitespace<'a>>,
 }
 
 impl<'a> Iterator for Flags<'a> {
     type Item = Result<Instr<'a>, Malformed>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let word = self.words.next()?;
+        let Some(words) = self.words.as_mut() else {
+            self.words = Some("".split_ascii_whitespace());
+            return Some(Err(Malformed::Control));
+        };
+        let word = words.next()?;
         let (flag, inline) = match word.get(..2) {
             Some(flag @ ("-l" | "-L")) => (flag, &word[2..]),
-            _ => return Some(Err(Malformed::Flags)),
+            Some(_) | None => return Some(Err(Malformed::Flags)),
         };
         let value = match inline.is_empty() {
-            true => match self.words.next() {
-                Some(value) => value,
-                None => return Some(Err(Malformed::Flags)),
+            true => match words.next() {
+                Some(value) if !value.starts_with('-') => value,
+                Some(_) | None => return Some(Err(Malformed::Flags)),
             },
             false => inline,
         };
@@ -306,9 +329,13 @@ impl OutputLimits {
     pub const DEFAULT: OutputLimits = OutputLimits { line: 256 << 10, output: 16 << 20 };
 }
 
-/// Why an output is refused before any of it is read.
+/// Why no outputs record can be returned.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OutputError {
+    /// A directive on this line contains NUL or an embedded carriage return.
+    Control { line: usize },
+    /// A directive on this line is not UTF-8. Ordinary script output can be binary.
+    NotUtf8 { line: usize },
     /// Line `line` (from 1) is `len` bytes, over `limit`.
     LineTooLong { line: usize, len: usize, limit: usize },
     /// The output is `len` bytes, over `limit`.

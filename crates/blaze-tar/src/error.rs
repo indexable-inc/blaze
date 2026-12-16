@@ -42,7 +42,7 @@ pub enum Field {
 pub enum Why {
     /// The header's checksum is not the sum of its bytes.
     Checksum { stored: u64, computed: u64 },
-    /// A number field that is no octal or base-256 number, or overflows.
+    /// A malformed, overflowing or inapplicable numeric field.
     Number(Field),
     /// One zero block then a block that is not zero: no end, and no header.
     EndBlock,
@@ -50,7 +50,7 @@ pub enum Why {
     Truncated,
     /// A pax header or GNU long name bigger than the caller allows.
     MetaOver { size: u64, most: u32 },
-    /// A pax record that is no `<len> <key>=<value>\n`.
+    /// Malformed, conflicting or misplaced pax or GNU extensions.
     PaxRecord,
     /// An entry of a type tar has but this reader does not take (sparse, volume, multi-volume...).
     Kind(u8),
@@ -176,13 +176,13 @@ impl fmt::Display for Why {
             Why::Checksum { stored, computed } => {
                 write!(f, "the header's checksum is {stored}, its bytes sum to {computed}")
             }
-            Why::Number(field) => write!(f, "the {field:?} field is no number"),
+            Why::Number(field) => write!(f, "invalid or overflowing {field:?} field"),
             Why::EndBlock => f.write_str("a zero block followed by one that is not zero"),
             Why::Truncated => f.write_str("the input ended inside the archive"),
             Why::MetaOver { size, most } => {
                 write!(f, "a pax header or long name of {size} bytes, past the most allowed, {most}")
             }
-            Why::PaxRecord => f.write_str("a pax record that is no `<len> <key>=<value>\\n`"),
+            Why::PaxRecord => f.write_str("malformed, conflicting or misplaced pax or GNU extension"),
             Why::Kind(kind) => write!(f, "an entry of type {:?}, which is not read", char::from(kind)),
             Why::Device(kind) => write!(f, "a device or FIFO entry (type {:?})", char::from(kind)),
             Why::LinksRefused => f.write_str("a link, and this archive may hold none"),

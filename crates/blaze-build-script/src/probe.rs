@@ -191,22 +191,42 @@ pub const TARGET_FEATURES_HEADER: &str = "Features supported by rustc for this t
 /// Canonical sorted first-section feature list accepted by the pinned nightly `rustc` for
 /// `target` (`--print target-features`), or `None` for an unrecognized target architecture.
 pub fn target_features_list(target: &str) -> Option<&'static [&'static str]> {
-    let arch = target.split('-').next()?;
-    let features: &'static [&'static str] = if arch == "aarch64" || arch == "arm64ec" || arch.starts_with("aarch64") {
+    // These feature-only cross targets have no downloadable archive here.
+    // Keep them exact: an architecture prefix alone is not evidence of a target.
+    const FEATURE_ONLY: &[&str] = &[
+        "i686-unknown-linux-gnu", "armv7-unknown-linux-gnueabihf", "thumbv7em-none-eabihf",
+        "riscv64gc-unknown-linux-gnu", "riscv32imac-unknown-none-elf", "powerpc64le-unknown-linux-gnu",
+        "s390x-unknown-linux-gnu", "loongarch64-unknown-linux-gnu",
+    ];
+    let (arch, _) = target.split_once('-')?;
+    if !FEATURE_ONLY.contains(&target)
+        && !blaze_pins::ARCHIVES.iter().any(|row| row.host == target || row.target == target)
+        && ![crate::key::RUSTC_ANSWERS, crate::key::OWN_TARGET_ANSWERS].iter().any(|answers| {
+            crate::toolchain::object(answers, "targets", 0)
+                .and_then(|(rows, _)| crate::toolchain::object(rows, target, 0))
+                .is_some()
+        })
+    {
+        return None;
+    }
+    let features: &'static [&'static str] = if matches!(arch, "aarch64" | "aarch64_be" | "aarch64_32" | "arm64ec" | "arm64e") {
         TARGET_FEATURES_AARCH64
     } else if matches!(arch, "x86_64" | "x86_64h" | "i686" | "i586" | "i386" | "x86") {
         TARGET_FEATURES_X86
     } else if matches!(arch, "wasm32" | "wasm64") {
         TARGET_FEATURES_WASM
-    } else if arch.starts_with("riscv32") || arch.starts_with("riscv64") {
+    } else if arch.strip_prefix("riscv32").or_else(|| arch.strip_prefix("riscv64"))
+        .is_some_and(|suffix| suffix.bytes().all(|b| b"iemafdcg".contains(&b))) {
         TARGET_FEATURES_RISCV
-    } else if arch == "arm" || arch.starts_with("armv") || arch.starts_with("thumb") {
+    } else if matches!(arch, "arm" | "armeb")
+        || arch.strip_prefix("armv").or_else(|| arch.strip_prefix("thumbv")).or_else(|| arch.strip_prefix("armebv"))
+            .is_some_and(|v| v.as_bytes().first().is_some_and(u8::is_ascii_digit) && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')) {
         TARGET_FEATURES_ARM
-    } else if arch.starts_with("powerpc") {
+    } else if matches!(arch, "powerpc" | "powerpc64" | "powerpc64le" | "powerpc64le_elfv2") {
         TARGET_FEATURES_POWERPC
     } else if arch == "s390x" {
         TARGET_FEATURES_S390X
-    } else if arch.starts_with("loongarch") {
+    } else if matches!(arch, "loongarch32" | "loongarch64") {
         TARGET_FEATURES_LOONGARCH
     } else {
         return None;
@@ -298,9 +318,10 @@ impl Table<'_> {
 
 /// The identity of everything a spawn can be answered with.
 pub fn answers_id(table: &Table<'_>) -> ContentId {
-    let mut hasher = Hasher::new("blaze v2 build-script answers 3");
+    let mut hasher = Hasher::new("blaze v2 build-script answers 4");
     hasher.part(RUSTC_V.as_bytes()).part(COMMIT_HASH.as_bytes()).part(RUSTC_LLVM.as_bytes()).part(CARGO_V.as_bytes());
     hasher.part(crate::probe_ask::DECIDER.as_bytes());
+    hasher.part(COMMIT_DATE.as_bytes()).part(RELEASE.as_bytes());
     for row in table.rows {
         hasher.id(&row.key).update(&[u8::from(row.accepted)]);
     }

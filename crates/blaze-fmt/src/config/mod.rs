@@ -8,9 +8,7 @@ use std::path::{Path, PathBuf};
 use core::fmt;
 use std::{env, fs};
 
-use crate::config::config_type::ConfigType;
-#[allow(unreachable_pub)]
-pub use crate::config::config_type::{NoTomlForm, OptionRefusal, Refusal};
+use crate::config::config_type::{ConfigType, NoTomlForm, OptionRefusal, Refusal};
 #[allow(unreachable_pub)]
 pub use crate::config::file_lines::{FileLines, FileName, Range};
 #[allow(unreachable_pub)]
@@ -352,7 +350,10 @@ impl core::error::Error for ConfigError {
         match self {
             ConfigError::Io { error, .. } => Some(error),
             ConfigError::Toml { error, .. } => Some(error),
-            _ => None,
+            ConfigError::NotFound { .. }
+            | ConfigError::Refused { .. }
+            | ConfigError::Option { .. }
+            | ConfigError::NoParent { .. } => None,
         }
     }
 }
@@ -551,17 +552,34 @@ fn refused_options(
     table: blaze_toml::Item<'_, '_, '_>,
     text: &str,
 ) -> Vec<String> {
-    let mut refused = Vec::new(); // alloc: the refused options of one config file, for its error
+    // Report every refusal without rescanning the file prefix for each key.
+    let mut invalid = Vec::new();
     for item in table.children() {
         let key = item.key();
-        let (line, column) = blaze_toml::line_col(text, item.key_span().start);
-        if !Config::is_valid_name(key) {
+        if !Config::is_valid_name(key) || (key == "ignore" && !(item.is_array() && item.is_empty())) {
+            invalid.push((item.key_span().start, key));
+        }
+    }
+    invalid.sort_unstable_by_key(|&(at, _)| at);
+    let mut refused = Vec::with_capacity(invalid.len());
+    let mut chars = text.char_indices().peekable();
+    let (mut line, mut column) = (1usize, 1usize);
+    for (at, key) in invalid {
+        while let Some((_, c)) = chars.next_if(|&(pos, _)| pos < at) {
+            if c == '\n' {
+                line += 1;
+                column = 1;
+            } else {
+                column += 1;
+            }
+        }
+        if key != "ignore" {
             refused.push(format!(
                 "  `{key}` (line {line}, column {column}): not an option of rustfmt {} (the \
                  pinned nightly's)",
                 crate::RUSTFMT_VERSION
             ));
-        } else if key == "ignore" && !(item.is_array() && item.is_empty()) {
+        } else {
             refused.push(format!(
                 "  `ignore` (line {line}, column {column}): rustfmt's gitignore matching of it is \
                  not ported to blaze fmt",
@@ -590,7 +608,7 @@ fn resolve_project_file(dir: &Path) -> Result<Option<PathBuf>, ConfigError> {
         match get_toml_path(&current) {
             Ok(Some(path)) => return Ok(Some(path)),
             Err(e) => return Err(e),
-            _ => (),
+            Ok(None) => (),
         }
 
         // If the current directory has no parent, we're done searching.
@@ -683,26 +701,28 @@ fn get_toml_path(dir: &Path) -> Result<Option<PathBuf>, ConfigError> {
                     )(e));
                 }
             }
-            _ => {}
+            Ok(_) => {}
         }
     }
     Ok(None)
 }
 
-fn config_path(options: &impl CliOptions) -> Result<Option<PathBuf>, ConfigError> {
-    // Read the config_path and convert to parent dir if a file is provided.
-    // If a config file cannot be found from the given path, return error.
-    match options.config_path() {
-        Some(path) if !path.exists() => Err(ConfigError::NotFound {
-            path: path.to_owned(),
-        }),
-        Some(path) if path.is_dir() => resolve_project_file(path),
-        Some(path) => Ok(Some(
-            // Canonicalize only after checking above that the `path.exists()`.
-            path.canonicalize()
-                .map_err(ConfigError::io("canonicalizing", path))?,
-        )),
-        None => Ok(None),
+pub(crate) fn config_path(options: &impl CliOptions) -> Result<Option<PathBuf>, ConfigError> {
+    let Some(path) = options.config_path() else {
+        return Ok(None);
+    };
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Err(ConfigError::NotFound { path: path.to_owned() });
+        }
+        Err(error) => return Err(ConfigError::io("reading metadata for", path)(error)),
+    };
+    // An existing directory with no config in its ancestry falls back to per-input discovery.
+    if metadata.is_dir() {
+        resolve_project_file(path)
+    } else {
+        path.canonicalize().map(Some).map_err(ConfigError::io("canonicalizing", path))
     }
 }
 

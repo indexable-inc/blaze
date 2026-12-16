@@ -237,6 +237,33 @@ fn the_record_round_trips_byte_for_byte() {
 }
 
 #[test]
+fn records_reject_fields_that_cannot_come_from_directives() {
+    let alloc = Alloc::global();
+    let mut out = Outputs::read(b"cargo:rustc-cfg=k=\"v\"\ncargo:rustc-link-lib=z\ncargo:rustc-link-search=/o\ncargo:rustc-link-arg-bin=b=-x", OUT, OutputLimits::DEFAULT, alloc)
+        .expect("valid directives");
+    let refused = |out: &Outputs<'_>| {
+        let mut bytes = GuardedVec::new_in(alloc);
+        out.encode_into(&mut bytes);
+        assert!(matches!(OutputsRef::open(&bytes), Err(RecordError::Kind { .. })));
+    };
+    round_trip(&out);
+    out.cfgs[0].1 = Some(GuardedString::from_str_in("v\\", alloc));
+    refused(&out);
+    out.cfgs[0].1 = None;
+    out.cfgs[0].0 = GuardedString::from_str_in("1k", alloc);
+    refused(&out);
+    out.cfgs.clear();
+    out.link_libs[0].truncate(0);
+    refused(&out);
+    out.link_libs.clear();
+    out.link_search[0].1.truncate(0);
+    refused(&out);
+    out.link_search.clear();
+    out.link_args[0].bin.push('=');
+    refused(&out);
+}
+
+#[test]
 fn a_record_with_a_bad_kind_or_layout_is_refused() {
     let alloc = Alloc::global();
     let mut out = Outputs::new_in(OUT, alloc);

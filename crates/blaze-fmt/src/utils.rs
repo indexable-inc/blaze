@@ -39,18 +39,6 @@ pub(crate) fn extra_offset(text: &str, shape: Shape) -> usize {
     }
 }
 
-pub(crate) fn is_same_visibility(a: &Visibility, b: &Visibility) -> bool {
-    match (&a.kind, &b.kind) {
-        (
-            VisibilityKind::Restricted { path: p, .. },
-            VisibilityKind::Restricted { path: q, .. },
-        ) => pprust::path_to_string(p) == pprust::path_to_string(q),
-        (VisibilityKind::Public, VisibilityKind::Public)
-        | (VisibilityKind::Inherited, VisibilityKind::Inherited) => true,
-        _ => false,
-    }
-}
-
 // Uses Cow to avoid allocating in the common cases.
 pub(crate) fn format_visibility(
     context: &RewriteContext<'_>,
@@ -417,10 +405,6 @@ macro_rules! source {
 
 pub(crate) fn mk_sp(lo: BytePos, hi: BytePos) -> Span {
     Span::new(lo, hi, SyntaxContext::root(), None)
-}
-
-pub(crate) fn mk_sp_lo_plus_one(lo: BytePos) -> Span {
-    Span::new(lo, lo + BytePos(1), SyntaxContext::root(), None)
 }
 
 // Returns `true` if the given span does not intersect with file lines.

@@ -85,7 +85,9 @@ impl SeparatorPlace {
     ) -> SeparatorPlace {
         match tactic {
             DefinitiveListTactic::Vertical => default,
-            _ => {
+            DefinitiveListTactic::Horizontal
+            | DefinitiveListTactic::Mixed
+            | DefinitiveListTactic::SpecialMacro(_) => {
                 if sep == "," {
                     SeparatorPlace::Back
                 } else {

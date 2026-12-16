@@ -6,7 +6,7 @@
 
 use core::fmt::Debug;
 
-use crate::ast::token::{self, Delimiter, DocFragmentKind, InvisibleOrigin, Token};
+use crate::ast::token::{self, Delimiter, DocFragmentKind, Token};
 use crate::ast::tokenstream::{TokenStream, TokenStreamIter, TokenTree};
 use crate::ast::{
     AttrArgs, AttrItem, AttrKind, AttrStyle, Attribute, DelimArgs, ExprKind, LitKind, MetaItem,
@@ -118,11 +118,9 @@ impl AttributeExt for Attribute {
             AttrKind::DocComment(kind, data) => {
                 Some((*data, DocFragmentKind::Sugared(*kind), self.span))
             }
-            AttrKind::Normal(normal)
-                if normal.item.path == sym::doc
-                    && let Some(value) = normal.item.value_str()
-                    && let Some(value_span) = normal.item.value_span() =>
-            {
+            AttrKind::Normal(normal) if normal.item.path == sym::doc => {
+                let value = normal.item.value_str()?;
+                let value_span = normal.item.value_span()?;
                 Some((value, DocFragmentKind::Raw(value_span), self.span))
             }
             AttrKind::Normal(..) | AttrKind::Synthetic(..) => None,
@@ -153,16 +151,9 @@ impl AttributeExt for Attribute {
     }
 
     fn is_doc_keyword_or_attribute(&self) -> bool {
-        if self.has_name(sym::doc)
-            && let Some(items) = self.meta_item_list()
-        {
-            for item in items {
-                if item.has_name(sym::keyword) || item.has_name(sym::attribute) {
-                    return true;
-                }
-            }
-        }
-        false
+        self.has_name(sym::doc) && self.meta_item_list().is_some_and(|items| {
+            items.iter().any(|item| item.has_name(sym::keyword) || item.has_name(sym::attribute))
+        })
     }
 
     fn is_rustc_doc_primitive(&self) -> bool {
@@ -227,12 +218,11 @@ impl AttrItem {
     /// ```
     fn value_str(&self) -> Option<Symbol> {
         match &self.args {
-            AttrArgs::Eq { expr, .. } => match expr.kind {
-                ExprKind::Lit(token_lit) => LitKind::from_token_lit(token_lit)
-                    .ok()
-                    .and_then(|lit| lit.str()),
-                _ => None,
-            },
+            AttrArgs::Eq { expr, .. } => {
+                let ExprKind::Lit(token_lit) = expr.kind else { return None };
+                let Ok(lit) = LitKind::from_token_lit(token_lit) else { return None };
+                lit.str()
+            }
             AttrArgs::Delimited(_) | AttrArgs::Empty => None,
         }
     }
@@ -295,7 +285,7 @@ impl MetaItem {
     pub fn meta_item_list(&self) -> Option<&[MetaItemInner]> {
         match &self.kind {
             MetaItemKind::List(l) => Some(&**l),
-            _ => None,
+            MetaItemKind::Word | MetaItemKind::NameValue(_) => None,
         }
     }
 
@@ -307,7 +297,7 @@ impl MetaItem {
     pub fn name_value_literal(&self) -> Option<&MetaItemLit> {
         match &self.kind {
             MetaItemKind::NameValue(v) => Some(v),
-            _ => None,
+            MetaItemKind::Word | MetaItemKind::List(_) => None,
         }
     }
 
@@ -396,31 +386,14 @@ impl MetaItem {
                 let span = span.with_hi(segments.last().unwrap().ident.span.hi());
                 Path { span, segments }
             }
-            Some(TokenTree::Delimited(
-                _span,
-                _spacing,
-                Delimiter::Invisible(InvisibleOrigin::MetaVar(
-                    token::MetaVarKind::Meta { .. } | token::MetaVarKind::Path,
-                )),
-                _stream,
-            )) => {
-                // This path is currently unreachable in the test suite.
-                unreachable!()
-            }
-            Some(TokenTree::Token(Token { kind, .. }, _)) if kind.is_delim() => {
-                panic!(
-                    "Should be `AttrTokenTree::Delimited`, not delim tokens: {:?}",
-                    tt
-                );
-            }
-            _ => return None,
+            Some(TokenTree::Delimited(..) | TokenTree::Token(..)) | None => return None,
         };
         let list_closing_paren_pos = iter.peek().map(|tt| tt.span().hi());
         let kind = MetaItemKind::from_tokens(iter)?;
         let hi = match &kind {
             MetaItemKind::NameValue(lit) => lit.span.hi(),
             MetaItemKind::List(..) => list_closing_paren_pos.unwrap_or(path.span.hi()),
-            _ => path.span.hi(),
+            MetaItemKind::Word => path.span.hi(),
         };
         let span = path.span.with_hi(hi);
         // FIXME: This parses `unsafe()` not as unsafe attribute syntax in `MetaItem`,
@@ -451,7 +424,7 @@ impl MetaItemKind {
                     },
                     _,
                 )) => {}
-                _ => return None,
+                Some(TokenTree::Token(..) | TokenTree::Delimited(..)) => return None,
             }
         }
         Some(result)
@@ -465,7 +438,7 @@ impl MetaItemKind {
             Some(TokenTree::Token(token, _)) => {
                 MetaItemLit::from_token(token).map(MetaItemKind::NameValue)
             }
-            _ => None,
+            Some(TokenTree::Delimited(..)) | None => None,
         }
     }
 
@@ -485,7 +458,7 @@ impl MetaItemKind {
                 iter.next();
                 MetaItemKind::name_value_from_tokens(iter)
             }
-            _ => Some(MetaItemKind::Word),
+            Some(TokenTree::Token(..)) | None => Some(MetaItemKind::Word),
         }
     }
 
@@ -498,15 +471,14 @@ impl MetaItemKind {
                 tokens,
             }) => MetaItemKind::list_from_tokens(tokens).map(MetaItemKind::List),
             AttrArgs::Delimited(..) => None,
-            AttrArgs::Eq { expr, .. } => match expr.kind {
-                ExprKind::Lit(token_lit) => {
-                    // Turn failures to `None`, we'll get parse errors elsewhere.
-                    MetaItemLit::from_token_lit(token_lit, expr.span)
-                        .ok()
-                        .map(|lit| MetaItemKind::NameValue(lit))
-                }
-                _ => None,
-            },
+            AttrArgs::Eq { expr, .. } => {
+                let ExprKind::Lit(token_lit) = expr.kind else { return None };
+                // Malformed literals are diagnosed by the parser.
+                let Ok(lit) = MetaItemLit::from_token_lit(token_lit, expr.span) else {
+                    return None;
+                };
+                Some(MetaItemKind::NameValue(lit))
+            }
         }
     }
 }
@@ -570,19 +542,14 @@ impl MetaItemInner {
     pub fn lit(&self) -> Option<&MetaItemLit> {
         match self {
             MetaItemInner::Lit(lit) => Some(lit),
-            _ => None,
+            MetaItemInner::MetaItem(_) => None,
         }
     }
 
     /// Returns the bool if `self` is a boolean `MetaItemInner::Literal`.
     pub fn boolean_literal(&self) -> Option<bool> {
-        match self {
-            MetaItemInner::Lit(MetaItemLit {
-                kind: LitKind::Bool(b),
-                ..
-            }) => Some(*b),
-            _ => None,
-        }
+        let LitKind::Bool(b) = &self.lit()?.kind else { return None };
+        Some(*b)
     }
 
     /// Returns the `MetaItem` if `self` is a `MetaItemInner::MetaItem` or if it's
@@ -595,7 +562,7 @@ impl MetaItemInner {
     pub fn meta_item(&self) -> Option<&MetaItem> {
         match self {
             MetaItemInner::MetaItem(item) => Some(item),
-            _ => None,
+            MetaItemInner::Lit(_) => None,
         }
     }
 
@@ -606,15 +573,17 @@ impl MetaItemInner {
 
     fn from_tokens(iter: &mut TokenStreamIter<'_>) -> Option<MetaItemInner> {
         match iter.peek() {
-            Some(TokenTree::Token(token, _)) if let Some(lit) = MetaItemLit::from_token(token) => {
-                iter.next();
-                return Some(MetaItemInner::Lit(lit));
+            Some(TokenTree::Token(token, _)) => {
+                if let Some(lit) = MetaItemLit::from_token(token) {
+                    iter.next();
+                    return Some(MetaItemInner::Lit(lit));
+                }
             }
             Some(TokenTree::Delimited(.., Delimiter::Invisible(_), inner_tokens)) => {
                 iter.next();
                 return MetaItemInner::from_tokens(&mut inner_tokens.iter());
             }
-            _ => {}
+            Some(TokenTree::Delimited(..)) | None => {}
         }
         MetaItem::from_tokens(iter).map(MetaItemInner::MetaItem)
     }

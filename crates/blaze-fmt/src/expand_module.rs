@@ -23,6 +23,7 @@ pub(crate) struct ModulePathSuccess {
 /// Why `default_submod_path` found no file. rustc's `ModError` also has the errors only its
 /// expansion makes (circular inclusion, `mod` in a block, a module that failed to parse).
 pub(crate) enum ModError {
+    Resolve { file: PathBuf, error: std::io::Error },
     FileNotFound(PathBuf, PathBuf),
     MultipleCandidates(PathBuf, PathBuf),
 }
@@ -55,8 +56,12 @@ pub(crate) fn default_submod_path(
     );
     let default_path = dir_path.join(&default_path_str);
     let secondary_path = dir_path.join(&secondary_path_str);
-    let default_exists = default_path.exists();
-    let secondary_exists = secondary_path.exists();
+    // Only a confirmed absence permits retrying in the parent directory.
+    let exists = |file: &Path| {
+        file.try_exists().map_err(|error| ModError::Resolve { file: file.to_owned(), error })
+    };
+    let default_exists = exists(&default_path)?;
+    let secondary_exists = exists(&secondary_path)?;
 
     match (default_exists, secondary_exists) {
         (true, false) => Ok(ModulePathSuccess {

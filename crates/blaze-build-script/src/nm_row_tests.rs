@@ -14,6 +14,25 @@ use crate::toolchain::{SHELF_MEMBERS, clang_major, shelf_missing};
 use blaze_pins::CLANG_JSON as PIN;
 
 const MAC: &str = "aarch64-apple-darwin";
+
+#[test]
+fn machine_grants_require_absolute_paths_below_root_on_every_target() {
+    let alloc = blaze_own::testing::heap().alloc();
+    for (path, reads, runs, field) in [
+        ("/bin/../nm", "", "", "path"),
+        ("/bin/nm", "/", "", "reads"),
+        ("/bin/nm", "/lib relative", "", "reads"),
+        ("/bin/nm", "", "/bin/sh /bin/../bash", "runs"),
+    ] {
+        let table = std::format!(
+            r#"{{"host_tools":{{"other":{{"nm":{{"path":"{path}","reads":"{reads}","runs":"{runs}","needed_by":"pkg","runs_out_dir":"no"}},"names":"nm"}},"host":{{"names":""}}}}}}"#
+        );
+        let error = HostToolError::Malformed { target: "other", tool: "nm", field };
+        assert_eq!(host_tools(&table, "other", alloc).err(), Some(error));
+        assert_eq!(crate::host_tools::missing_for_target(&table, "host", "pkg", alloc), Err(error));
+    }
+}
+
 fn test_shelf() -> std::string::String {
     std::format!("/h/{}/clang/5d3179db", blaze_paths::home::TOOLCHAIN)
 }
@@ -109,6 +128,15 @@ fn a_shelf_row_is_refused_unless_whole() {
         text
     };
     let refused = |field: &'static str| Some(HostToolError::Malformed { target: "t", tool: "nm", field });
+    for (fields, field) in [
+        (r#""path": null, "shelf": "llvm-nm", "env": "NM""#, "path"),
+        (r#""path": "/bin/nm", "shelf": 1"#, "shelf"),
+        (r#""path": "/bin/nm", "env": "NM", "env": "NM""#, "env"),
+        (r#""nested": {"path": "/bin/nm"}"#, "path"),
+    ] {
+        let invalid = row(fields);
+        assert_eq!(host_tools(invalid.as_str(), "t", alloc).err(), refused(field));
+    }
     let no_row = row(r#""shelf": "nm", "env": "NM""#);
     assert_eq!(host_tools(no_row.as_str(), "t", alloc).err(), refused("shelf"));
     let no_env = row(r#""shelf": "llvm-nm""#);

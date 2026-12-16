@@ -50,6 +50,18 @@ const BASE: Shape = Shape {
     trees: true,
 };
 
+#[test]
+fn deferred_configure_shells_require_tree_context() {
+    let alloc = blaze_own::testing::heap().alloc();
+    for program in ["sh", "bash", "/bin/bash"] {
+        let script = "/out/build/configure";
+        assert!(crate::probe::is_deferred_tool(program, &[script]));
+        assert!(c_tasks::is_tree(program));
+        let text = [program, script].join("\0");
+        assert!(matches!(c_tasks::read(3, 0, &text, &roots(), alloc), Ok(c_tasks::Request::Tree { request: 3 })));
+    }
+}
+
 /// tikv-jemalloc-sys's record as `check` leaves it: three tree requests in `OUT_DIR/build`, one
 /// state holding the copied `configure`, and the script's own copy of it as an inline file.
 fn record(shape: Shape, alloc: Alloc<'_>) -> GuardedVec<'_, u8> {
@@ -448,6 +460,8 @@ fn evicted_tree_files_trigger_rerun() {
     let (mut runner, mut store) = (Fake { ran: 0, fails: None }, Store { held: std::vec::Vec::new(), puts: 0 });
     let first = ask(&bytes, SAME, &mut runner, &mut store).unwrap_or_else(|e| panic!("{e}"));
     assert!(first.2 && runner.ran == 1);
-    let evicted = ask_in_area(&bytes, SAME, &mut runner, &EmptyArea, &mut store).unwrap_or_else(|e| panic!("{e}"));
-    assert!(evicted.2 && runner.ran == 2, "evicted tree blob forces rerun");
+    let error = ask_in_area(&bytes, SAME, &mut runner, &EmptyArea, &mut store).expect_err("rerun did not restore the files");
+    assert_eq!(runner.ran, 2, "evicted tree blob forces rerun");
+    assert!(error.contains("build/lib/libjemalloc_pic.a"), "{error}");
+    assert_eq!(store.puts, 1, "never republish a tree with missing files");
 }

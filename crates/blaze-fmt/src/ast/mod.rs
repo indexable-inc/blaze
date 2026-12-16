@@ -108,13 +108,7 @@ pub struct Path {
 impl PartialEq<Symbol> for Path {
     #[inline]
     fn eq(&self, name: &Symbol) -> bool {
-        if let [segment] = self.segments.as_slice()
-            && segment == name
-        {
-            true
-        } else {
-            false
-        }
+        matches!(self.segments.as_slice(), [segment] if segment == name)
     }
 }
 
@@ -650,7 +644,8 @@ impl Pat {
             })?,
             // A slice/array pattern `[P]` can be reparsed as `[T]`, an unsized array,
             // when `P` can be reparsed as a type `T`.
-            PatKind::Slice(pats) if let [pat] = pats.as_slice() => {
+            PatKind::Slice(pats) => {
+                let [pat] = pats.as_slice() else { return None };
                 pat.to_ty().map(TyKind::Slice)?
             }
             // A tuple pattern `(P0, .., Pn)` can be reparsed as `(T0, .., Tn)`
@@ -662,7 +657,18 @@ impl Pat {
                     .collect::<Option<ThinVec<_>>>()?;
                 TyKind::Tup(tys)
             }
-            _ => return None,
+            PatKind::Ident(..)
+            | PatKind::Struct(..)
+            | PatKind::TupleStruct(..)
+            | PatKind::Or(..)
+            | PatKind::Deref(..)
+            | PatKind::Expr(..)
+            | PatKind::Range(..)
+            | PatKind::Rest
+            | PatKind::Never
+            | PatKind::Guard(..)
+            | PatKind::Paren(..)
+            | PatKind::Err(..) => return None,
         };
 
         Some(Box::new(Ty {
@@ -740,7 +746,22 @@ impl Pat {
                 could_be_never_pattern = s.iter().all(|p| p.could_be_never_pattern());
                 false
             }
-            _ => true,
+            PatKind::Missing
+            | PatKind::Wild
+            | PatKind::Ident(..)
+            | PatKind::Struct(..)
+            | PatKind::TupleStruct(..)
+            | PatKind::Path(..)
+            | PatKind::Tuple(..)
+            | PatKind::Deref(..)
+            | PatKind::Ref(..)
+            | PatKind::Expr(..)
+            | PatKind::Range(..)
+            | PatKind::Slice(..)
+            | PatKind::Rest
+            | PatKind::Guard(..)
+            | PatKind::Paren(..)
+            | PatKind::Err(..) => true,
         });
         could_be_never_pattern
     }
@@ -1182,7 +1203,7 @@ impl Stmt {
         match &self.kind {
             StmtKind::Semi(_) => true,
             StmtKind::MacCall(mac) => matches!(mac.style, MacStmtStyle::Semicolon),
-            _ => false,
+            StmtKind::Let(_) | StmtKind::Item(_) | StmtKind::Expr(_) | StmtKind::Empty => false,
         }
     }
 
@@ -1395,25 +1416,17 @@ impl Expr {
     /// This also does not consider macros, so it's only correct after macro-expansion.
     pub fn is_potential_trivial_const_arg(&self) -> bool {
         let this = self.maybe_unwrap_block();
-        if let ExprKind::Path(None, path) = &this.kind
-            && path.is_single_argless_ident()
-        {
-            true
-        } else {
-            false
-        }
+        matches!(&this.kind, ExprKind::Path(None, path) if path.is_single_argless_ident())
     }
 
     /// Returns an expression with (when possible) *one* outer brace removed
     pub fn maybe_unwrap_block(&self) -> &Expr {
-        if let ExprKind::Block(block, None) = &self.kind
-            && let [stmt] = block.stmts.as_slice()
-            && let StmtKind::Expr(expr) = &stmt.kind
-        {
-            expr
-        } else {
-            self
+        if let ExprKind::Block(block, None) = &self.kind {
+            if let [Stmt { kind: StmtKind::Expr(expr), .. }] = block.stmts.as_slice() {
+                return expr;
+            }
         }
+        self
     }
 
     /// Determines whether this expression is a macro call optionally wrapped in braces . If
@@ -1425,35 +1438,30 @@ impl Expr {
         &self,
         already_stripped_block: bool,
     ) -> Option<(bool, NodeId)> {
-        match &self.kind {
-            ExprKind::Block(block, None)
-                if let [stmt] = &*block.stmts
-                    && !already_stripped_block =>
-            {
-                match &stmt.kind {
-                    StmtKind::MacCall(_) => Some((true, stmt.id)),
-                    StmtKind::Expr(expr) if let ExprKind::MacCall(_) = &expr.kind => {
-                        Some((true, expr.id))
-                    }
-                    _ => None,
-                }
-            }
-            ExprKind::MacCall(_) => Some((already_stripped_block, self.id)),
-            _ => None,
+        if matches!(&self.kind, ExprKind::MacCall(_)) {
+            return Some((already_stripped_block, self.id));
         }
+        if already_stripped_block {
+            return None;
+        }
+        let ExprKind::Block(block, None) = &self.kind else { return None };
+        let [stmt] = block.stmts.as_slice() else { return None };
+        if matches!(&stmt.kind, StmtKind::MacCall(_)) {
+            return Some((true, stmt.id));
+        }
+        let StmtKind::Expr(expr) = &stmt.kind else { return None };
+        matches!(&expr.kind, ExprKind::MacCall(_)).then_some((true, expr.id))
     }
 
     pub fn to_bound(&self) -> Option<GenericBound> {
-        match &self.kind {
-            ExprKind::Path(None, path) => Some(GenericBound::Trait(PolyTraitRef::new(
-                ThinVec::new(),
-                path.clone(),
-                TraitBoundModifiers::NONE,
-                self.span,
-                Parens::No,
-            ))),
-            _ => None,
-        }
+        let ExprKind::Path(None, path) = &self.kind else { return None };
+        Some(GenericBound::Trait(PolyTraitRef::new(
+            ThinVec::new(),
+            path.clone(),
+            TraitBoundModifiers::NONE,
+            self.span,
+            Parens::No,
+        )))
     }
 
     pub fn peel_parens(&self) -> &Expr {
@@ -1490,7 +1498,8 @@ impl Expr {
                 expr.to_ty().map(|ty| TyKind::Array(ty, expr_len.clone()))?
             }
 
-            ExprKind::Array(exprs) if let [expr] = exprs.as_slice() => {
+            ExprKind::Array(exprs) => {
+                let [expr] = exprs.as_slice() else { return None };
                 expr.to_ty().map(TyKind::Slice)?
             }
 
@@ -1515,7 +1524,49 @@ impl Expr {
             ExprKind::Underscore => TyKind::Infer,
 
             // This expression doesn't look like a type syntactically.
-            _ => return None,
+            ExprKind::ConstBlock(..)
+            | ExprKind::Call(..)
+            | ExprKind::MethodCall(..)
+            | ExprKind::Binary(..)
+            | ExprKind::Unary(..)
+            | ExprKind::Move(..)
+            | ExprKind::Lit(..)
+            | ExprKind::Cast(..)
+            | ExprKind::Type(..)
+            | ExprKind::Let(..)
+            | ExprKind::If(..)
+            | ExprKind::While(..)
+            | ExprKind::ForLoop(..)
+            | ExprKind::Loop(..)
+            | ExprKind::Match(..)
+            | ExprKind::Closure(..)
+            | ExprKind::Block(..)
+            | ExprKind::Gen(..)
+            | ExprKind::Await(..)
+            | ExprKind::Use(..)
+            | ExprKind::TryBlock(..)
+            | ExprKind::Assign(..)
+            | ExprKind::AssignOp(..)
+            | ExprKind::Field(..)
+            | ExprKind::Index(..)
+            | ExprKind::Range(..)
+            | ExprKind::AddrOf(..)
+            | ExprKind::Break(..)
+            | ExprKind::Continue(..)
+            | ExprKind::Ret(..)
+            | ExprKind::InlineAsm(..)
+            | ExprKind::OffsetOf(..)
+            | ExprKind::Struct(..)
+            | ExprKind::Try(..)
+            | ExprKind::Yield(..)
+            | ExprKind::Yeet(..)
+            | ExprKind::Become(..)
+            | ExprKind::IncludedBytes(..)
+            | ExprKind::FormatArgs(..)
+            | ExprKind::UnsafeBinderCast(..)
+            | ExprKind::GcaMacro(..)
+            | ExprKind::Err(..)
+            | ExprKind::Dummy => return None,
         };
 
         Some(Box::new(Ty {
@@ -2076,7 +2127,8 @@ impl YieldKind {
         match (self, other) {
             (YieldKind::Prefix(_), YieldKind::Prefix(_)) => true,
             (YieldKind::Postfix(_), YieldKind::Postfix(_)) => true,
-            _ => false,
+            (YieldKind::Prefix(_), YieldKind::Postfix(_))
+            | (YieldKind::Postfix(_), YieldKind::Prefix(_)) => false,
         }
     }
 }
@@ -2175,10 +2227,8 @@ pub enum LitKind {
 
 impl LitKind {
     pub fn str(&self) -> Option<Symbol> {
-        match *self {
-            LitKind::Str(s, _) => Some(s),
-            _ => None,
-        }
+        let LitKind::Str(s, _) = *self else { return None };
+        Some(s)
     }
 
     /// Returns `true` if this literal is a string.
@@ -2361,11 +2411,11 @@ impl Ty {
     }
 
     pub fn is_maybe_parenthesised_infer(&self) -> bool {
-        match &self.kind {
-            TyKind::Infer => true,
-            TyKind::Paren(inner) => inner.is_maybe_parenthesised_infer(),
-            _ => false,
+        let mut ty = self;
+        while let TyKind::Paren(inner) = &ty.kind {
+            ty = inner;
         }
+        matches!(ty.kind, TyKind::Infer)
     }
 }
 
@@ -2484,14 +2534,8 @@ impl TyKind {
     }
 
     pub fn is_simple_path(&self) -> Option<Symbol> {
-        if let TyKind::Path(None, Path { segments, .. }) = &self
-            && let [segment] = &segments[..]
-            && segment.args.is_none()
-        {
-            Some(segment.ident.name)
-        } else {
-            None
-        }
+        let TyKind::Path(None, path) = self else { return None };
+        path.as_single_argless_ident().map(|ident| ident.name)
     }
 
     /// Returns `true` if this type is considered a scalar primitive (e.g.,
@@ -2771,24 +2815,29 @@ pub type ExplicitSelf = Spanned<SelfKind>;
 impl Param {
     /// Attempts to cast parameter to `ExplicitSelf`.
     pub fn to_self(&self) -> Option<ExplicitSelf> {
-        if let PatKind::Ident(BindingMode(ByRef::No, mutbl), ident, _) = self.pat.kind {
-            if ident.name == kw::SelfLower {
-                return match self.ty.kind {
-                    TyKind::ImplicitSelf => Some(respan(self.pat.span, SelfKind::Value(mutbl))),
-                    TyKind::Ref(lt, ref ty, mutbl) if ty.kind.is_implicit_self() => {
-                        Some(respan(self.pat.span, SelfKind::Region(lt, mutbl)))
-                    }
-                    TyKind::PinnedRef(lt, ref ty, mutbl) if ty.kind.is_implicit_self() => {
-                        Some(respan(self.pat.span, SelfKind::Pinned(lt, mutbl)))
-                    }
-                    _ => Some(respan(
-                        self.pat.span.to(self.ty.span),
-                        SelfKind::Explicit(self.ty.clone(), mutbl),
-                    )),
-                };
+        let PatKind::Ident(BindingMode(ByRef::No, mutbl), ident, _) = self.pat.kind else {
+            return None;
+        };
+        if ident.name != kw::SelfLower {
+            return None;
+        }
+        if matches!(self.ty.kind, TyKind::ImplicitSelf) {
+            return Some(respan(self.pat.span, SelfKind::Value(mutbl)));
+        }
+        if let TyKind::Ref(lt, ref ty, mode) = self.ty.kind {
+            if ty.kind.is_implicit_self() {
+                return Some(respan(self.pat.span, SelfKind::Region(lt, mode)));
             }
         }
-        None
+        if let TyKind::PinnedRef(lt, ref ty, mode) = self.ty.kind {
+            if ty.kind.is_implicit_self() {
+                return Some(respan(self.pat.span, SelfKind::Pinned(lt, mode)));
+            }
+        }
+        Some(respan(
+            self.pat.span.to(self.ty.span),
+            SelfKind::Explicit(self.ty.clone(), mutbl),
+        ))
     }
 
     /// Returns `true` if parameter is `self`.
@@ -2850,10 +2899,8 @@ impl Param {
             return None;
         }
 
-        match self.pat.kind {
-            PatKind::Ident(BindingMode::NONE, ident, None) => Some(ident),
-            _ => None,
-        }
+        let PatKind::Ident(BindingMode::NONE, ident, None) = self.pat.kind else { return None };
+        Some(ident)
     }
 
     /// Checks if this is an arg position const param.
@@ -3190,7 +3237,9 @@ impl UseTree {
                     .expect("empty prefix in a simple import")
                     .ident
             }
-            _ => panic!("`UseTree::ident` can only be used on a simple import"),
+            UseTreeKind::Nested { .. } | UseTreeKind::Glob(_) => {
+                panic!("`UseTree::ident` can only be used on a simple import")
+            }
         }
     }
 
@@ -3559,7 +3608,7 @@ impl VariantData {
     pub fn fields(&self) -> &[FieldDef] {
         match self {
             VariantData::Struct { fields, .. } | VariantData::Tuple(fields, _) => fields,
-            _ => &[],
+            VariantData::Unit(_) => &[],
         }
     }
 

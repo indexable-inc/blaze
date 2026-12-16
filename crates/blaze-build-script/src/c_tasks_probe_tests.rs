@@ -476,6 +476,9 @@ fn header_search_and_package_paths_are_not_deferred_or_cached_unkeyed() {
         b"#/**/include \"local.h\"\nint main(void) { return 0; }\n".as_slice(),
         b"#\\\ninclude \"local.h\"\nint main(void) { return 0; }\n".as_slice(),
         b"#inc\\\nlude \"local.h\"\nint main(void) { return 0; }\n".as_slice(),
+        b"#inc\\ \t\r\nlude \"local.h\"\n".as_slice(),
+        b"// comment\r#include \"local.h\"\r".as_slice(),
+        b"\xef\xbb\xbf#include \"local.h\"\n".as_slice(),
         b"%:include \"local.h\"\nint main(void) { return 0; }\n".as_slice(),
         b"??=include \"local.h\"\nint main(void) { return 0; }\n".as_slice(),
         b"#if __has_include(\"sibling.h\")\nint x;\n#endif\n".as_slice(),
@@ -536,6 +539,9 @@ fn header_search_and_package_paths_are_not_deferred_or_cached_unkeyed() {
 
     // Joined and delegated header/preprocessor/module-file flags are refused before caching.
     for bad_flag in [
+        "-MD",
+        "-MFdeps.d",
+        "--output=extra.o",
         "-include/target/debug/build/zstd-sys-1/out/foo.h",
         "-imacros/target/debug/build/zstd-sys-1/out/foo.h",
         "-Wp,-include,/target/debug/build/zstd-sys-1/out/foo.h",
@@ -607,6 +613,7 @@ fn header_search_and_package_paths_are_not_deferred_or_cached_unkeyed() {
     // Command-line token pasting, `_Pragma`, filename macros, assembler inputs/language, nested
     // response files, and timing-report flags are refused before caching.
     for bad_argv in [
+        ["-c", "-o", "/dev/null", "-o", "/target/debug/build/zstd-sys-1/out/flag_check", "/target/debug/build/zstd-sys-1/out/flag_check.c"].as_slice(),
         ["-c", "-DCAT(a,b)=a##b", "-o", "/target/debug/build/zstd-sys-1/out/flag_check", "/target/debug/build/zstd-sys-1/out/flag_check.c"].as_slice(),
         ["-c", "-D", "CAT(a,b)=a%:%:b", "-o", "/target/debug/build/zstd-sys-1/out/flag_check", "/target/debug/build/zstd-sys-1/out/flag_check.c"].as_slice(),
         ["-c", "-DREAD=_Pragma(\"GCC dependency \\\"sibling.h\\\"\")", "-o", "/target/debug/build/zstd-sys-1/out/flag_check", "/target/debug/build/zstd-sys-1/out/flag_check.c"].as_slice(),
@@ -615,6 +622,7 @@ fn header_search_and_package_paths_are_not_deferred_or_cached_unkeyed() {
         ["-c", "-x", "assembler", "-o", "/target/debug/build/zstd-sys-1/out/flag_check", "/target/debug/build/zstd-sys-1/out/flag_check.c"].as_slice(),
         ["-c", "-o", "/target/debug/build/zstd-sys-1/out/flag_check", "/target/debug/build/zstd-sys-1/out/flag_check.S"].as_slice(),
         ["-c", "-Xassembler", "@args.rsp", "-o", "/target/debug/build/zstd-sys-1/out/flag_check", "/target/debug/build/zstd-sys-1/out/flag_check.c"].as_slice(),
+        ["-c", "-D", "@args.rsp", "-o", "/target/debug/build/zstd-sys-1/out/flag_check", "/target/debug/build/zstd-sys-1/out/flag_check.c"].as_slice(),
     ] {
         let sp = Spawn { program: "cc", args: bad_argv, env: ENV, out_dir: OUT, sdk: SDK, mount: "/package", sdk_id: "macos-sdk 15.0", stdin: &[] };
         assert_eq!(

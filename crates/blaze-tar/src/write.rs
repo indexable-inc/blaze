@@ -1,7 +1,7 @@
 //! The deterministic tar writer: ustar headers whose every field is a function of the entry's
 //! path, kind and size. Times are 0, owners 0 with no names, modes 0o644 (0o755 for an
 //! executable or a directory), devices 0. A path that fits splits into ustar's prefix and name
-//! at its last `/` that fits; one that does not, or a link target past 100 bytes, gets a pax
+//! at its first `/` that fits; one that does not, or a link target past 100 bytes, gets a pax
 //! header of fixed name before it. So equal entries give equal bytes, on any machine.
 
 #![blaze::sans_io]
@@ -37,7 +37,7 @@ pub enum WriteWhy {
     Path(PathWhy),
     /// An empty or malformed link target.
     Target(PathWhy),
-    /// The entry's bytes were not the size its header gave.
+    /// The bytes differ from the declared size or exceed the reader's metadata capacity.
     Size { declared: u64, written: u64 },
     /// An entry begun before the last ended, bytes with no file open, or anything after the end.
     Order,
@@ -129,10 +129,9 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
         if full[..] != *path.as_bytes() {
             return Err(fail(WriteWhy::Path(PathWhy::NotNormal)));
         }
-        let size = match make {
-            Make::File { .. } => size,
-            Make::Dir | Make::Symlink { .. } => 0,
-        };
+        if size != 0 && !matches!(make, Make::File { .. }) {
+            return Err(fail(WriteWhy::Size { declared: 0, written: size }));
+        }
         let target = match make {
             Make::Symlink { target } => {
                 if target.is_empty() {
@@ -154,15 +153,15 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
         if split.is_none() || long_link || big {
             let mut records = Vec::new_in(out.allocator().clone());
             if split.is_none() {
-                pax_record(b"path", &full, &mut records).map_err(alloc)?;
+                pax_record(b"path", &full, &mut records).map_err(fail)?;
             }
             if long_link {
-                pax_record(b"linkpath", target, &mut records).map_err(alloc)?;
+                pax_record(b"linkpath", target, &mut records).map_err(fail)?;
             }
             if big {
                 let mut digits = [0u8; 20];
                 let text = decimal(size, &mut digits);
-                pax_record(b"size", text, &mut records).map_err(alloc)?;
+                pax_record(b"size", text, &mut records).map_err(fail)?;
             }
             let pax = header(b"", PAX_NAME, b'x', 0o644, records.len() as u64, b"");
             // Reserve through the entry header before publishing a pax override.
@@ -173,7 +172,10 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
         } else {
             out.try_reserve(BLOCK).map_err(alloc)?;
         }
-        let (prefix, name_part) = split.unwrap_or((&[], truncate(&full, 100)));
+        // PAX supplies the complete names. A byte prefix might cut a UTF-8 scalar
+        // or turn a component like `..file` into a parent step in the base header.
+        let (prefix, name_part) = split.unwrap_or((&[], b"PaxEntry"));
+        let link: &[u8] = if long_link { b"." } else { target };
         let (kind, mode) = match make {
             Make::File { exec: false } => (b'0', 0o644),
             Make::File { exec: true } => (b'0', 0o755),
@@ -184,7 +186,7 @@ impl<P: Planted<TarPlant>> PlantedWriter<P> {
             true => size - 1,
             false => size,
         };
-        let block = header(prefix, name_part, kind, mode, field_size.min(OCTAL_MOST), truncate(target, 100));
+        let block = header(prefix, name_part, kind, mode, field_size.min(OCTAL_MOST), link);
         out.extend_from_slice(&block);
         self.stage = Stage::Open { name, size, written: 0 };
         Ok(())
@@ -267,10 +269,6 @@ fn split(full: &[u8]) -> Option<(&[u8], &[u8])> {
     None
 }
 
-fn truncate(bytes: &[u8], most: usize) -> &[u8] {
-    &bytes[..bytes.len().min(most)]
-}
-
 /// One ustar header block.
 fn header(prefix: &[u8], name: &[u8], kind: u8, mode: u32, size: u64, link: &[u8]) -> [u8; BLOCK] {
     let mut h = [0u8; BLOCK];
@@ -316,14 +314,20 @@ fn decimal(mut value: u64, buf: &mut [u8; 20]) -> &[u8] {
 }
 
 /// A pax record `<len> <key>=<value>\n`, whose length counts its own digits.
-fn pax_record<B: Allocator>(key: &[u8], value: &[u8], out: &mut Vec<u8, B>) -> Result<(), AllocFailure> {
+fn pax_record<B: Allocator>(key: &[u8], value: &[u8], out: &mut Vec<u8, B>) -> Result<(), WriteWhy> {
     let rest = 1 + key.len() + 1 + value.len() + 1;
     let mut len = rest + 1;
     let mut digits = [0u8; 20];
     while decimal(len as u64, &mut digits).len() + rest != len {
         len += 1;
     }
-    out.try_reserve(len)?;
+    // Limits::most_meta is u32. Enforcing the combined limit also proves the
+    // 11-octal-digit size in the metadata header cannot truncate.
+    let written = out.len() as u64 + len as u64;
+    if written > u64::from(u32::MAX) {
+        return Err(WriteWhy::Size { declared: u64::from(u32::MAX), written });
+    }
+    out.try_reserve(len).map_err(WriteWhy::Alloc)?;
     out.extend_from_slice(decimal(len as u64, &mut digits));
     out.push(b' ');
     out.extend_from_slice(key);

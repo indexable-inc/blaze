@@ -14,6 +14,21 @@ const WASM: &str = "wasm32-wasip1";
 const HOST: &str = "aarch64-apple-darwin";
 const SYSROOT: &[&str] = &["alloc", "core", "proc_macro", "std"];
 
+#[test]
+fn nix_probes_consume_escaped_words_without_losing_later_flags() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut paths = crate::guarded::GuardedVec::new_in(alloc);
+    crate::toolchain::for_each_nix_lib_candidate(
+        r#"-DNAME=\"x\" -L/nix/lib -L /bad\ path /unrelated -B"/usable dir""#,
+        |path| paths.push(path),
+    );
+    assert_eq!(paths.as_slice(), ["/nix/lib", "/usable dir"]);
+    assert_eq!(
+        crate::toolchain::nix_dynamic_linker_in_flags(r#"--dynamic-linker /bad\ path /unrelated --dynamic-linker=/nix/ld"#),
+        Some("/nix/ld")
+    );
+}
+
 /// A side's table as scripts.rs makes it: the pinned rows for `target` and its sysroot's
 /// ships facts, sorted.
 fn table_for<'a>(target: &str, sysroot: &[&str]) -> Scratch<'a, Row> using alloc: Alloc<'a> {
@@ -167,6 +182,10 @@ fn probe_ask_an_unknown_flag_is_refused_by_name() {
     assert_eq!(refused(&["a.rs", "-"]), Some(Refused { at: 1, why: Why::TwoInputs }));
     assert_eq!(refused(&["--crate-type=lib"]), Some(Refused { at: 1, why: Why::NoInput }));
     assert_eq!(refused(&["--emit=wasm", "-"]), Some(Refused { at: 0, why: Why::Emit }));
+    assert_eq!(refused(&["--target", "@args", "-"]), Some(Refused { at: 1, why: Why::UnknownFlag }));
+    assert_eq!(refused(&["--print=cfg", "--print=sysroot"]), Some(Refused { at: 1, why: Why::Repeated }));
+    assert!(crate::probe::target_features_list("x86_64-not-a-target").is_none());
+    assert!(crate::probe::target_features_list("wasm64-blaze-wasip1").is_some());
     assert!(matches!(classify(&["--print", "cfg", "--target", WASM], alloc.clone()), Ok(Ask::Print { what: "cfg", target: Some(WASM) })));
     assert!(matches!(classify(&["-vV"], alloc), Ok(Ask::Version { verbose: true })));
     println!("probe_ask: refused by name");
@@ -191,6 +210,7 @@ fn probe_ask_the_same_question_is_one_key() {
     assert_ne!(base, key(&["--crate-type=lib", "--emit=metadata", "--target", WASM, "-"], ""), "whether code is generated is not keyed");
     assert_ne!(base, key(&["--crate-type=rlib", "--emit=llvm-ir", "--target", WASM, "-"], ""), "the crate type is not keyed");
     assert_ne!(base, key(NUM_TRAITS, " "), "the snippet is not keyed");
+    assert_ne!(base, key(&["--crate-type=lib", "--emit=link", "--target", WASM, "-"], ""));
     assert_ne!(key(&cfg_a, ""), key(&["--cfg", "a", "--crate-type=lib", "-"], ""), "a cfg is not keyed");
     println!("probe_ask: one question one key");
 }

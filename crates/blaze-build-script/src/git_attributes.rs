@@ -19,7 +19,10 @@
 //! `status` hashes with neither `HASH_WRITE_OBJECT` nor `HASH_RENORMALIZE`, so `core.safecrlf`
 //! never stops it and the index blob is always consulted.
 
-use crate::git::Refused;
+use blaze_own::Alloc;
+use crate::git::{GitFiles, Refused, join};
+use crate::git_objects::{Index, MOST_WORKTREE_DEPTH};
+use crate::guarded::Scratch;
 
 /// An attribute form that may change the bytes git hashes for a path and that blaze does not
 /// apply: a `.gitattributes` (or `info/attributes`) line naming it makes `status` refuse with
@@ -55,6 +58,11 @@ pub enum Attribute {
     MacroDefinition,
     /// A quoted pattern without its closing quote.
     BadQuoting,
+    /// NUL, invalid attribute name or oversized input. Git can discard the whole line,
+    /// including a preceding text=auto token.
+    Malformed,
+    /// A missing tracked attributes file requires Git's index fallback.
+    IndexFallback,
 }
 
 /// git's attribute-file whitespace (attr.c `blank`).
@@ -76,6 +84,47 @@ pub(crate) enum AttributesFile {
     Nested { top_sets_auto: bool },
 }
 
+/// Git consults worktree rules even when the rules themselves are untracked.
+/// Ask for absences too, so a later creation invalidates the answer.
+pub(crate) fn checkout_text_auto(index: &Index<'_>, work: &str, common: &str, files: &mut impl GitFiles) -> Result<bool, Refused> using alloc: Alloc<'_> {
+    let mut bytes = Scratch::new();
+    let mut auto = worktree_rules(index, work, ".gitattributes", AttributesFile::Top, files, &mut bytes)?;
+    bytes.clear();
+    if files.read(&join(common, "info/attributes").0, &mut bytes) {
+        auto |= sets_text_auto(&bytes, AttributesFile::Top)?;
+    }
+    let nested = AttributesFile::Nested { top_sets_auto: auto };
+    // Sorted index paths with a common directory prefix are contiguous.
+    // Only the first one in each directory needs to read its rules.
+    let mut previous = "";
+    for entry in index.entries.iter() {
+        let path = entry.path.as_str();
+        let shared = path.bytes().zip(previous.bytes()).take_while(|(a, b)| a == b).count();
+        for (depth, (slash, _)) in path.match_indices('/').enumerate() {
+            if depth >= MOST_WORKTREE_DEPTH {
+                return Err(Refused::WorktreeDepth);
+            }
+            if slash >= shared {
+                let relative = join(&path[..slash], ".gitattributes");
+                worktree_rules(index, work, &relative.0, nested, files, &mut bytes)?;
+            }
+        }
+        previous = path;
+    }
+    Ok(auto)
+}
+
+fn worktree_rules(index: &Index<'_>, work: &str, relative: &str, file: AttributesFile, files: &mut impl GitFiles, bytes: &mut Scratch<'_, u8>) -> Result<bool, Refused> using alloc: Alloc<'_> {
+    bytes.clear();
+    if files.read(&join(work, relative).0, bytes) {
+        return sets_text_auto(bytes, file);
+    }
+    if index.entries.binary_search_by(|entry| entry.path.as_str().cmp(relative)).is_ok() {
+        return Err(Refused::AttributeNotBuilt(Attribute::IndexFallback));
+    }
+    Ok(false)
+}
+
 /// Whether the attributes file `text` puts `text=auto` on every path it covers, after refusing
 /// by name every byte-changing form it holds that blaze does not apply. A `* text=auto` line is
 /// applied in a [`AttributesFile::Top`] file, and accepted in a nested one only under the top
@@ -90,7 +139,20 @@ pub(crate) fn sets_text_auto(text: &[u8], file: AttributesFile) -> Result<bool, 
     };
     let refuse = |which| Err(Refused::AttributeNotBuilt(which));
     let mut auto = false;
-    for line in text.split(|b| *b == b'\n') {
+    // Git's attr.c can skip an entire oversized file or line. Never
+    // authorize conversion from a rule Git could have skipped.
+    if text.len() >= 100 * 1024 * 1024 {
+        return refuse(Attribute::Malformed);
+    }
+    for (number, line) in text.split(|b| *b == b'\n').enumerate() {
+        if line.len() >= 2048 || line.contains(&0) {
+            return refuse(Attribute::Malformed);
+        }
+        let line = if number == 0 {
+            line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line)
+        } else {
+            line
+        };
         let start = line.iter().position(|b| !blank(*b)).unwrap_or(line.len());
         let line = &line[start..];
         if line.is_empty() || line[0] == b'#' {
@@ -124,6 +186,9 @@ pub(crate) fn sets_text_auto(text: &[u8], file: AttributesFile) -> Result<bool, 
                 Some(eq) => (&body[..eq], Some(&body[eq + 1..])),
                 None => (body, None),
             };
+            if name.is_empty() || name[0] == b'-' || !name.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')) {
+                return refuse(Attribute::Malformed);
+            }
             match name {
                 b"text" => {
                     if sign.is_some() || value != Some(&b"auto"[..]) {

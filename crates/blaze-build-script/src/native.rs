@@ -76,7 +76,7 @@ fn classify_closure(graph: &UnitGraph<'_>, script: UnitId) -> Closure using allo
     let least = |held: Option<UnitId>, at: UnitId| {
         Some(match held {
             Some(found) if found.0 < at.0 => found,
-            _ => at,
+            Some(_) | None => at,
         })
     };
     let mut because: Option<UnitId> = None;

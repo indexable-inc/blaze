@@ -5,7 +5,7 @@ use core::fmt;
 use std::io;
 use std::io::Write;
 
-use crate::config::{Color, Config, Verbosity};
+use crate::config::{Config, Verbosity};
 use crate::term;
 
 #[derive(Debug, PartialEq)]
@@ -116,15 +116,9 @@ impl core::str::FromStr for ModifiedLines {
         let mut lines = s.lines();
         while let Some(header) = lines.next() {
             let mut header = header.split_whitespace();
-            let (orig, rem, new_lines) = match (header.next(), header.next(), header.next()) {
-                (Some(orig), Some(removed), Some(added)) => (orig, removed, added),
-                _ => return Err(()),
-            };
-            let (orig, rem, new_lines): (u32, u32, usize) =
-                match (orig.parse(), rem.parse(), new_lines.parse()) {
-                    (Ok(a), Ok(b), Ok(c)) => (a, b, c),
-                    _ => return Err(()),
-                };
+            let orig: u32 = header.next().ok_or(())?.parse().map_err(|_| ())?;
+            let rem: u32 = header.next().ok_or(())?.parse().map_err(|_| ())?;
+            let new_lines: usize = header.next().ok_or(())?.parse().map_err(|_| ())?;
             let lines = lines.by_ref().take(new_lines);
             let lines: Vec<_> = lines.map(ToOwned::to_owned).collect();
             if lines.len() != new_lines {
@@ -139,43 +133,6 @@ impl core::str::FromStr for ModifiedLines {
         }
 
         Ok(ModifiedLines { chunks })
-    }
-}
-
-// This struct handles writing output to stdout and abstracts away the logic
-// of printing in color, if it's possible in the executing environment.
-pub(crate) struct OutputWriter {
-    terminal: Option<term::AnsiTerminal<io::Stdout>>,
-}
-
-impl OutputWriter {
-    // Create a new OutputWriter instance based on the caller's preference
-    // for colorized output and the capabilities of the terminal.
-    pub(crate) fn new(color: Color) -> Self {
-        if let Some(t) = term::stdout() {
-            if color.use_colored_tty() && t.supports_color() {
-                return OutputWriter { terminal: Some(t) };
-            }
-        }
-        OutputWriter { terminal: None }
-    }
-
-    // Write output in the optionally specified color. The output is written
-    // in the specified color if this OutputWriter instance contains a
-    // Terminal in its `terminal` field.
-    pub(crate) fn writeln(&mut self, msg: &str, color: Option<term::color::Color>) {
-        match &mut self.terminal {
-            Some(t) => {
-                if let Some(color) = color {
-                    t.fg(color).unwrap();
-                }
-                writeln!(t, "{msg}").unwrap();
-                if color.is_some() {
-                    t.reset().unwrap();
-                }
-            }
-            None => println!("{msg}"),
-        }
     }
 }
 
@@ -227,7 +184,9 @@ fn diff_lines<'a>(left: &'a str, right: &'a str) -> Vec<LineDiff<'a>> {
 /// Linear-space Myers O((N+M)D) edit script (Myers 1986, section 4b), canonical with deletes
 /// before inserts.
 mod myers {
+    use core::hash::Hash;
     use core::ops::{Index, IndexMut, Range};
+    use std::collections::HashSet;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(super) enum Tag {
@@ -243,7 +202,7 @@ mod myers {
         pub(super) new: Range<usize>,
     }
 
-    pub(super) fn diff<T: PartialEq>(old: &[T], new: &[T]) -> Vec<Op> {
+    pub(super) fn diff<T: Eq + Hash>(old: &[T], new: &[T]) -> Vec<Op> {
         let max_d = (old.len() + new.len()).div_ceil(2) + 1;
         let mut forward = V::new(max_d);
         let mut backward = V::new(max_d);
@@ -284,7 +243,7 @@ mod myers {
         old.iter().rev().zip(new.iter().rev()).take_while(|(a, b)| a == b).count()
     }
 
-    fn conquer<T: PartialEq>(
+    fn conquer<T: Eq + Hash>(
         old: &[T],
         mut o: Range<usize>,
         new: &[T],
@@ -304,27 +263,80 @@ mod myers {
             push(ops, Tag::Delete, o.clone(), n.start..n.start);
             push(ops, Tag::Insert, o.end..o.end, n.clone());
         } else {
-            let (x, y) = middle_snake(old, o.clone(), new, n.clone(), forward, backward);
-            conquer(old, o.start..x, new, n.start..y, forward, backward, ops);
-            conquer(old, x..o.end, new, y..n.end, forward, backward, ops);
+            match middle_snake(old, o.clone(), new, n.clone(), forward, backward) {
+                Middle::Split(x, y) => {
+                    conquer(old, o.start..x, new, n.start..y, forward, backward, ops);
+                    conquer(old, x..o.end, new, y..n.end, forward, backward, ops);
+                }
+                Middle::Aligned(matches) => {
+                    for (x, y) in matches {
+                        push(ops, Tag::Delete, o.start..x, n.start..n.start);
+                        push(ops, Tag::Insert, x..x, n.start..y);
+                        push(ops, Tag::Equal, x..x + 1, y..y + 1);
+                        o.start = x + 1;
+                        n.start = y + 1;
+                    }
+                    push(ops, Tag::Delete, o.clone(), n.start..n.start);
+                    push(ops, Tag::Insert, o.end..o.end, n.clone());
+                }
+            }
         }
         push(ops, Tag::Equal, o.end..o.end + tail, n.end..n.end + tail);
     }
 
-    fn middle_snake<T: PartialEq>(
+    enum Middle {
+        Split(usize, usize),
+        Aligned(Vec<(usize, usize)>),
+    }
+
+    // Lines absent from the other side must be edited. If every remaining
+    // occurrence matches in order, keeping them all attains that lower bound.
+    fn aligned_lines<T: Eq + Hash>(
+        old: &[T],
+        o: Range<usize>,
+        new: &[T],
+        n: Range<usize>,
+    ) -> Option<Vec<(usize, usize)>> {
+        let (short, long) = if o.len() <= n.len() {
+            (&old[o.clone()], &new[n.clone()])
+        } else {
+            (&new[n.clone()], &old[o.clone()])
+        };
+        let lines: HashSet<&T> = short.iter().collect();
+        let shared: HashSet<&T> = long.iter().filter(|&line| lines.contains(line)).collect();
+        let mut matches = Vec::new();
+        let mut right = n.filter(|&y| shared.contains(&new[y]));
+        for x in o.filter(|&x| shared.contains(&old[x])) {
+            let y = right.next()?;
+            if old[x] != new[y] {
+                return None;
+            }
+            matches.push((x, y));
+        }
+        right.next().is_none().then_some(matches)
+    }
+
+    fn middle_snake<T: Eq + Hash>(
         old: &[T],
         o: Range<usize>,
         new: &[T],
         n: Range<usize>,
         forward: &mut V,
         backward: &mut V,
-    ) -> (usize, usize) {
+    ) -> Middle {
         let (rows, cols) = (o.len(), n.len());
         let delta = rows as isize - cols as isize;
         let odd = delta & 1 == 1;
         forward[1] = 0;
         backward[1] = 0;
+        // Check once after roughly one linear pass of frontier work.
+        let check_at = (rows + cols).isqrt().max(32) as isize;
         for d in 0..=(rows + cols).div_ceil(2) as isize {
+            if d == check_at {
+                if let Some(matches) = aligned_lines(old, o.clone(), new, n.clone()) {
+                    return Middle::Aligned(matches);
+                }
+            }
             for k in (-d..=d).rev().step_by(2) {
                 let mut x = if k == -d || (k != d && forward[k - 1] < forward[k + 1]) {
                     forward[k + 1]
@@ -338,7 +350,7 @@ mod myers {
                 }
                 forward[k] = x;
                 if odd && (k - delta).abs() < d && forward[k] + backward[-(k - delta)] >= rows {
-                    return (o.start + start.0, n.start + start.1);
+                    return Middle::Split(o.start + start.0, n.start + start.1);
                 }
             }
             for k in (-d..=d).rev().step_by(2) {
@@ -355,7 +367,7 @@ mod myers {
                 }
                 backward[k] = x;
                 if !odd && (k - delta).abs() <= d && backward[k] + forward[-(k - delta)] >= rows {
-                    return (o.end - x, n.end - y);
+                    return Middle::Split(o.end - x, n.end - y);
                 }
             }
         }
@@ -366,18 +378,13 @@ mod myers {
         if old.is_empty() && new.is_empty() {
             return;
         }
-        if tag == Tag::Delete
-            && let Some(last) = ops.last()
-            && last.tag == Tag::Insert
-        {
+        if tag == Tag::Delete && ops.last().is_some_and(|last| last.tag == Tag::Insert) {
             let Some(insert) = ops.pop() else { return };
             push(ops, Tag::Delete, old.clone(), insert.new.start..insert.new.start);
             push(ops, Tag::Insert, old.end..old.end, insert.new);
             return;
         }
-        if let Some(last) = ops.last_mut()
-            && last.tag == tag
-        {
+        if let Some(last) = ops.last_mut().filter(|last| last.tag == tag) {
             last.old.end = old.end;
             last.new.end = new.end;
             return;
@@ -388,6 +395,9 @@ mod myers {
 
 // Produces a diff between the expected output and actual output of rustfmt.
 pub(crate) fn make_diff(expected: &str, actual: &str, context_size: usize) -> Vec<Mismatch> {
+    if expected == actual {
+        return Vec::new();
+    }
     let mut line_number = 1;
     let mut line_number_orig = 1;
     let mut context_queue: VecDeque<&str> = VecDeque::with_capacity(context_size);
@@ -455,43 +465,73 @@ pub(crate) fn make_diff(expected: &str, actual: &str, context_size: usize) -> Ve
     results
 }
 
-pub(crate) fn print_diff<F>(diff: Vec<Mismatch>, get_section_title: F, config: &Config)
+pub(crate) fn print_diff<F>(
+    output: &mut impl Write,
+    diff: Vec<Mismatch>,
+    get_section_title: F,
+    config: &Config,
+) -> io::Result<()>
 where
     F: Fn(u32) -> String,
 {
-    let color = config.color();
+    let color = config.color().use_colored_tty() && term::stdout_supports_color();
     let line_terminator = if config.verbose() == Verbosity::Verbose {
         "⏎"
     } else {
         ""
     };
 
-    let mut writer = OutputWriter::new(color);
+    let mut writer = term::terminal(output);
 
     for mismatch in diff {
         let title = get_section_title(mismatch.line_number_orig);
-        writer.writeln(&title, None);
+        writeln!(writer, "{title}")?;
 
         for line in mismatch.lines {
-            match line {
-                DiffLine::Context(ref str) => {
-                    writer.writeln(&format!(" {str}{line_terminator}"), None)
-                }
-                DiffLine::Expected(ref str) => writer.writeln(
-                    &format!("+{str}{line_terminator}"),
-                    Some(term::color::GREEN),
-                ),
-                DiffLine::Resulting(ref str) => {
-                    writer.writeln(&format!("-{str}{line_terminator}"), Some(term::color::RED))
-                }
+            let (prefix, text, fg) = match line {
+                DiffLine::Context(text) => (' ', text, None),
+                DiffLine::Expected(text) => ('+', text, Some(term::color::GREEN)),
+                DiffLine::Resulting(text) => ('-', text, Some(term::color::RED)),
+            };
+            let fg = fg.filter(|_| color);
+            if let Some(fg) = fg {
+                writer.fg(fg)?;
+            }
+            writeln!(writer, "{prefix}{text}{line_terminator}")?;
+            if fg.is_some() {
+                writer.reset()?;
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_whole_region_replaced() {
+        let left = "a\n".repeat(100);
+        let right = "b\n".repeat(120);
+        let diff = diff_lines(&left, &right);
+        assert_eq!(diff.len(), 220);
+        assert!(diff[..100].iter().all(|line| *line == LineDiff::Left("a")));
+        assert!(diff[100..].iter().all(|line| *line == LineDiff::Right("b")));
+    }
+
+    #[test]
+    fn diff_keeps_every_repeated_common_line() {
+        let left = "head\n".to_owned() + &"a\n}\n".repeat(100) + "tail\n";
+        let right = "head\n".to_owned() + &"  a\n}\n".repeat(100) + "tail\n";
+        let diff = diff_lines(&left, &right);
+        assert_eq!(diff.len(), 302);
+        assert_eq!(diff[0], LineDiff::Both("head"));
+        for chunk in diff[1..301].chunks(3) {
+            assert_eq!(chunk, &[LineDiff::Left("a"), LineDiff::Right("  a"), LineDiff::Both("}")]);
+        }
+        assert_eq!(diff[301], LineDiff::Both("tail"));
+    }
 
     #[test]
     fn diff_simple() {

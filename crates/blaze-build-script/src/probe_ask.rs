@@ -49,9 +49,9 @@ use crate::probe::{Row, Table};
 
 /// The identity of [`decide`]: held in the answers' identity (`probe::answers_id`), so a
 /// change to what blaze decides itself reruns every script that probed.
-pub const DECIDER: &str = "blaze v2 probe decider 2: inner attributes and #![feature] (language list at rustc 16d1ffac17, library listings)";
+pub const DECIDER: &str = "blaze v2 probe decider 3: inner attributes and #![feature] (language list at rustc 16d1ffac17, library listings)";
 
-const KEY_DOMAIN: &str = "blaze v2 build-script probe 3";
+const KEY_DOMAIN: &str = "blaze v2 build-script probe 4";
 const SHIPS_DOMAIN: &str = "blaze v2 build-script ships 1";
 const FEATURE_DOMAIN: &str = "blaze v2 build-script library feature 1";
 
@@ -173,7 +173,7 @@ impl Emits {
 /// Why the arguments are not an ask blaze reads.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Why {
-    /// An argument starting with `-` that rustc's driver may take and this reader does not.
+    /// An option, response file or argument encoding this reader does not model.
     UnknownFlag,
     /// A flag that takes a value, last on the line.
     NoValue,
@@ -222,7 +222,7 @@ impl core::fmt::Display for Why {
 pub enum Ask<'a, 's> {
     /// `--version`, `-V`, `-vV`, `--version --verbose`: `verbose` for the long form.
     Version { verbose: bool },
-    /// `--print <what>` (the first one asked), with the line's `--target` (rustc prints the
+    /// `--print <what>` (exactly one), with the line's `--target` (rustc prints the
     /// host's when none).
     Print { what: &'s str, target: Option<&'s str> },
     /// A try-compile.
@@ -336,7 +336,6 @@ fn classify_args<'a, 's>(args: &[&'s str]) -> Result<Ask<'a, 's>, Refused> using
     let (mut version, mut verbose) = (false, false);
     let mut input: Option<(usize, Snippet<'s>)> = None;
     let (mut target, mut edition, mut cap_lints) = (None, None, None);
-    let mut once: [bool; 3] = [false; 3];
     let mut crate_types = GuardedVec::new();
     let mut cfgs = GuardedVec::new();
     let mut check_cfgs = GuardedVec::new();
@@ -345,6 +344,10 @@ fn classify_args<'a, 's>(args: &[&'s str]) -> Result<Ask<'a, 's>, Refused> using
     let mut emits = Emits(0);
     let (mut crate_name, mut out, mut out_dir): (Option<&'s str>, Option<&'s str>, Option<&'s str>) = (None, None, None);
     let mut at = 0;
+    // rustc expands response files before parsing flags, including their values.
+    if let Some(at) = args.iter().position(|arg| arg.starts_with('@') || arg.contains('\0')) {
+        return Err(Refused { at, why: Why::UnknownFlag });
+    }
     while at < args.len() {
         let (arg, took) = read(args, at)?;
         let single = |slot: &mut Option<&'s str>, value: &'s str| -> Result<(), Refused> {
@@ -358,9 +361,7 @@ fn classify_args<'a, 's>(args: &[&'s str]) -> Result<Ask<'a, 's>, Refused> using
                 input = Some((at, snippet));
             }
             Arg::Flag(flag, value) => match flag {
-                Flag::Print => {
-                    print.get_or_insert(value);
-                }
+                Flag::Print => single(&mut print, value)?,
                 Flag::Version => version = true,
                 Flag::Verbose => verbose = true,
                 Flag::Quiet => {}
@@ -376,22 +377,9 @@ fn classify_args<'a, 's>(args: &[&'s str]) -> Result<Ask<'a, 's>, Refused> using
                         flags.push((b'g', ""));
                     }
                 }
-                Flag::CrateName | Flag::Out | Flag::OutDir => {
-                    let slot = match flag {
-                        Flag::CrateName => 0,
-                        Flag::Out => 1,
-                        _ => 2,
-                    };
-                    if core::mem::replace(&mut once[slot], true) {
-                        return Err(Refused { at, why: Why::Repeated });
-                    }
-                    match flag {
-                        Flag::CrateName => crate_name = Some(value),
-                        Flag::Out => out = Some(value),
-                        Flag::OutDir => out_dir = Some(value),
-                        _ => {}
-                    }
-                }
+                Flag::CrateName => single(&mut crate_name, value)?,
+                Flag::Out => single(&mut out, value)?,
+                Flag::OutDir => single(&mut out_dir, value)?,
                 Flag::Target => single(&mut target, value)?,
                 Flag::Edition => single(&mut edition, value)?,
                 // rustc takes `--cap-lints` again (thiserror 2.0.16's build/probe.rs passes
@@ -489,7 +477,7 @@ impl<'s> Compile<'_, 's> {
         }
         h.part(b"edition").part(self.edition.unwrap_or("2015").as_bytes());
         h.part(b"cap-lints").opt_part(self.cap_lints);
-        h.update(&[u8::from(self.codegen), u8::from(self.test)]);
+        h.update(&[u8::from(self.codegen), u8::from(self.test), self.emits.0]);
         list(&mut h, b"cfg", &self.cfgs);
         list(&mut h, b"check-cfg", &self.check_cfgs);
         h.part(b"flags").update(&(self.flags.len() as u64).to_le_bytes());
@@ -597,10 +585,18 @@ impl Rejection {
             Rejection::Table => out.push_str("error: the pinned nightly rejects this probe (blaze's table of answers)\n"),
             Rejection::RemovedFeature { .. } => out.push_str("error[E0557]: feature has been removed\n"),
             Rejection::UnknownFeature { at, len } => {
-                let name = snippet.get(at as usize..(at + len) as usize).and_then(|name| core::str::from_utf8(name).ok());
-                out.push_str("error[E0635]: unknown feature `");
-                out.push_str(name.expect("a feature's range is in the snippet decide read as UTF-8"));
-                out.push_str("`\n");
+                let Some(bytes) = snippet.get(at as usize..).and_then(|rest| rest.get(..len as usize)) else {
+                    out.push_str("error[E0635]: unknown feature (range outside probe source)\n");
+                    return out;
+                };
+                match core::str::from_utf8(bytes) {
+                    Ok(name) => {
+                        out.push_str("error[E0635]: unknown feature `");
+                        out.push_str(name);
+                        out.push_str("`\n");
+                    }
+                    Err(_) => out.push_str("error[E0635]: unknown feature (invalid UTF-8 range)\n"),
+                }
             }
         }
         out
@@ -739,6 +735,9 @@ impl<'t> Inner<'t> {
 /// item, an attribute not `no_std`, `feature` or in [`HARMLESS`], or anything else is
 /// [`Open`], at its byte.
 fn inner_attributes(text: &str) -> Result<Inner<'_>, Open> {
+    if u32::try_from(text.len()).is_err() {
+        return Err(Open::Text);
+    }
     let bytes = text.as_bytes();
     let mut at = if text.starts_with('\u{feff}') { 3 } else { 0 };
     let mut inner = Inner { no_std: false, features: [(0, ""); MOST_FEATURES], count: 0 };

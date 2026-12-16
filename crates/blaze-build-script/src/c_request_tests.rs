@@ -177,6 +177,10 @@ fn a_host_include_is_refused() {
     let at = context(tools.as_slice(), &[]);
     for (argv, bad) in [
         ("cc\0-I/Users/x\0-c\0/package/a.c", "-I/Users/x"),
+        ("cc\0-I../outside", "-I../outside"),
+        ("cc\0-Wp,-I/Users/x", "-Wp,-I/Users/x"),
+        ("cc\0-Wl,-rpath,/Users/x", "-Wl,-rpath,/Users/x"),
+        ("cc\0-iframework/Users/x", "-iframework/Users/x"),
         ("cc\0-c\0/package/../Users/x/a.c", "/package/../Users/x/a.c"),
         ("cc\0-ffile-prefix-map=/Users/x/out=/out\0-c\0/package/a.c", "-ffile-prefix-map=/Users/x/out=/out"),
         ("cc\0-c\0/packagex/a.c", "/packagex/a.c"),
@@ -188,4 +192,9 @@ fn a_host_include_is_refused() {
         }
     }
     drop(request("cc\0-I/package/inc\0-isysroot\0/sdk\0-c\0/package/a.c", &at));
+    drop(request("cc\0-DTEXT=hello,@world\0-Wp,-I/package/inc", &at));
+    for arg in ["@opts", "-Wa,@/package/opts", "-Wp,-DNAME,@more"] {
+        let argv = joined(&["cc", arg]);
+        assert!(matches!(refused(&argv, &at), CRequestError::ResponseFile { arg: at } if at.text(&argv) == Some(arg)));
+    }
 }

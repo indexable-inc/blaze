@@ -128,15 +128,25 @@ impl core::fmt::Display for ShimError {
 
 const PROBES_HEAD: &[u8] = b"blaze fact probes 1\n";
 
+fn probe_host(host: &str, count: usize) -> bool {
+    // native_facts::prepare uses ("", Table::EMPTY) for a run without probes.
+    (host.is_empty() && count == 0) || facts::valid_target(host)
+}
+
 /// Encodes `host` and `table` (the sorted keyed `rustc` probe table from `ScriptSetup`) for
 /// `blaze-fact-shim` to answer `autocfg` and try-compile probes without host `rustc` (Rule 1).
 pub fn encode_probes(host: &str, table: &Table<'_>, out: &mut GuardedVec<'_, u8>) {
     out.extend_from_slice(PROBES_HEAD);
+    // The infallible writer's invalid frame is the header alone. The decoder
+    // must reject it, never accept a truncated table or a second host line.
+    let Ok(count) = u32::try_from(table.rows.len()) else { return };
+    if !probe_host(host, table.rows.len()) {
+        return;
+    }
     out.extend_from_slice(host.as_bytes());
     out.push(b'\n');
-    let count = u32::try_from(table.rows.len()).unwrap_or(u32::MAX);
     out.extend_from_slice(&count.to_le_bytes());
-    for row in table.rows.iter().take(usize::try_from(count).unwrap_or(0)) {
+    for row in table.rows {
         out.extend_from_slice(&row.key.0);
         out.push(u8::from(row.accepted));
     }
@@ -153,18 +163,24 @@ pub fn decode_probes<'b, 'a>(bytes: &'b [u8]) -> Result<(&'b str, GuardedVec<'a,
     let count = usize::try_from(u32::from_le_bytes(count_bytes)).map_err(|_| ShimError::Probes)?;
     let body = after_host.get(4..).ok_or(ShimError::Probes)?;
     let expected = count.checked_mul(33).ok_or(ShimError::Probes)?;
-    if body.len() != expected {
+    if body.len() != expected || !probe_host(host, count) {
         return Err(ShimError::Probes);
     }
-    let mut rows = GuardedVec::with_capacity(count);
+    let mut rows: GuardedVec<'a, Row> = GuardedVec::with_capacity(count);
     for chunk in body.chunks_exact(33) {
         let key: [u8; 32] = chunk.get(..32).and_then(|s| s.try_into().ok()).ok_or(ShimError::Probes)?;
         let accepted = match chunk.get(32).copied() {
             Some(0) => false,
             Some(1) => true,
-            _ => return Err(ShimError::Probes),
+            Some(_) | None => return Err(ShimError::Probes),
         };
-        rows.push(Row { key: ContentId(key), accepted });
+        let key = ContentId(key);
+        // Table::answer binary-searches these rows. Identical repeated pins
+        // are harmless, but a conflicting answer must never depend on position.
+        if rows.last().is_some_and(|prev| prev.key > key || (prev.key == key && prev.accepted != accepted)) {
+            return Err(ShimError::Probes);
+        }
+        rows.push(Row { key, accepted });
     }
     Ok((host, rows))
 }
@@ -631,7 +647,18 @@ pub fn encode_probe_rpc_request(
     if args.len() > MAX_RPC_ARGS || env.len() > MAX_RPC_ENV {
         return Err(ShimError::RpcRequest);
     }
-    let start = out.len();
+    // Bound all fields before writing anything, including the two counts and
+    // each length prefix. The frame cap also bounds each field to u32.
+    let mut size = RPC_REQ_MAGIC.len() + RPC_TOKEN_LEN + 1 + 4 + 4;
+    for len in args.iter().map(|arg| arg.len())
+        .chain(env.iter().flat_map(|(k, v)| [k.len(), v.len()]))
+        .chain(core::iter::once(snippet.len()))
+    {
+        size = size.checked_add(4).and_then(|n| n.checked_add(len)).ok_or(ShimError::RpcRequest)?;
+        if size > MAX_RPC_REQ_BYTES {
+            return Err(ShimError::RpcRequest);
+        }
+    }
     out.extend_from_slice(RPC_REQ_MAGIC);
     out.extend_from_slice(token);
     out.push(u8::from(stdout_read));
@@ -646,12 +673,7 @@ pub fn encode_probe_rpc_request(
         push_bytes_u32(k.as_bytes(), out)?;
         push_bytes_u32(v.as_bytes(), out)?;
     }
-    push_bytes_u32(snippet, out)?;
-    if out.len().saturating_sub(start) > MAX_RPC_REQ_BYTES {
-        out.truncate(start);
-        return Err(ShimError::RpcRequest);
-    }
-    Ok(())
+    push_bytes_u32(snippet, out)
 }
 
 /// Decodes a probe RPC request written by [`encode_probe_rpc_request`].
@@ -671,7 +693,7 @@ pub fn decode_probe_rpc_request<'a, 'b>(
     let stdout_read = match cur.first().copied() {
         Some(0) => false,
         Some(1) => true,
-        _ => return Err(ShimError::RpcRequest),
+        Some(_) | None => return Err(ShimError::RpcRequest),
     };
     cur = cur.get(1..).ok_or(ShimError::RpcRequest)?;
     let argc = read_u32(&mut cur, ShimError::RpcRequest)?;
@@ -712,22 +734,23 @@ pub struct ProbeRpcResponse<'b> {
 
 /// Encodes a [`ProbeRpcResponse`] into `out`.
 pub fn encode_probe_rpc_response(resp: &ProbeRpcResponse<'_>, out: &mut GuardedVec<'_, u8>) -> Result<(), ShimError> {
-    let start = out.len();
+    let header = RPC_RES_MAGIC.len() + 1 + 4 + resp.probe_key.len() + resp.digest.len() + 4 + 4;
+    let size = header.checked_add(resp.stdout.len())
+        .and_then(|n| n.checked_add(resp.stderr.len())).ok_or(ShimError::RpcResponse)?;
+    if size > MAX_RPC_RES_BYTES {
+        return Err(ShimError::RpcResponse);
+    }
+    let out_len = u32::try_from(resp.stdout.len()).map_err(|_| ShimError::RpcResponse)?;
+    let err_len = u32::try_from(resp.stderr.len()).map_err(|_| ShimError::RpcResponse)?;
     out.extend_from_slice(RPC_RES_MAGIC);
     out.push(u8::from(resp.answered));
     out.extend_from_slice(&resp.code.to_le_bytes());
     out.extend_from_slice(&resp.probe_key);
     out.extend_from_slice(&resp.digest);
-    let out_len = u32::try_from(resp.stdout.len()).map_err(|_| ShimError::RpcResponse)?;
     out.extend_from_slice(&out_len.to_le_bytes());
     out.extend_from_slice(resp.stdout);
-    let err_len = u32::try_from(resp.stderr.len()).map_err(|_| ShimError::RpcResponse)?;
     out.extend_from_slice(&err_len.to_le_bytes());
     out.extend_from_slice(resp.stderr);
-    if out.len().saturating_sub(start) > MAX_RPC_RES_BYTES {
-        out.truncate(start);
-        return Err(ShimError::RpcResponse);
-    }
     Ok(())
 }
 
@@ -740,7 +763,7 @@ pub fn decode_probe_rpc_response(bytes: &[u8]) -> Result<ProbeRpcResponse<'_>, S
     let answered = match cur.first().copied() {
         Some(0) => false,
         Some(1) => true,
-        _ => return Err(ShimError::RpcResponse),
+        Some(_) | None => return Err(ShimError::RpcResponse),
     };
     cur = cur.get(1..).ok_or(ShimError::RpcResponse)?;
     let code_bytes: [u8; 4] = cur

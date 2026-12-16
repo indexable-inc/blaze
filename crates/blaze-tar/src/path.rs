@@ -68,7 +68,7 @@ pub(crate) fn syntax(raw: &[u8]) -> Result<(), PathWhy> {
 }
 
 /// A component trie. Each edge owns just one name, so a deep path never copies all
-/// its prefixes. Each component takes one ordered lookup, independent of link count
+/// its prefixes. Each component takes at most two ordered lookups, independent of link count
 /// except for the logarithmic tree height. Parent indices make `..` a single hop.
 pub(crate) struct Paths<A: Allocator> {
     edges: BTreeMap<(usize, Vec<u8, A>), usize, A>,
@@ -79,6 +79,18 @@ pub(crate) struct Paths<A: Allocator> {
 struct Node {
     parent: usize,
     role: Role,
+    /// The node for the ASCII-lowercase spelling of the whole path. Its
+    /// alias_role guards symlink traversals, never exact hard-link lookup.
+    alias: usize,
+    alias_role: AliasRole,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AliasRole {
+    Vacant,
+    Occupied,
+    TargetParent,
+    Symlink,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -102,9 +114,21 @@ impl<A: Allocator + Clone> Paths<A> {
     }
 
     fn child(&mut self, parent: usize, name: &[u8]) -> Result<usize, Why> {
+        let folded_parent = self.nodes[parent].alias;
+        let alias = self.intern(folded_parent, name, None)?;
+        if parent == folded_parent && !name.iter().any(u8::is_ascii_uppercase) {
+            return Ok(alias);
+        }
+        self.intern(parent, name, Some(alias))
+    }
+
+    fn intern(&mut self, parent: usize, name: &[u8], alias: Option<usize>) -> Result<usize, Why> {
         self.key.0 = parent;
         self.key.1.clear();
         self.key.1.try_extend_from_slice(name).map_err(Why::Alloc)?;
+        if alias.is_none() {
+            self.key.1.make_ascii_lowercase();
+        }
         if let Some(&id) = self.edges.get(&self.key) {
             return Ok(id);
         }
@@ -114,14 +138,27 @@ impl<A: Allocator + Clone> Paths<A> {
         let key = core::mem::replace(&mut self.key, (0, empty));
         let old = self.edges.try_insert(key, id).map_err(|e| Why::Alloc(e.why))?;
         debug_assert!(old.is_none());
-        self.nodes.push(Node { parent, role: Role::Vacant });
+        self.nodes.push(Node {
+            parent,
+            role: Role::Vacant,
+            alias: alias.unwrap_or(id),
+            alias_role: AliasRole::Vacant,
+        });
         Ok(id)
     }
 
     fn directory(&mut self, id: usize, needed: Role, plant: impl Planted<TarPlant>) -> Result<(), Why> {
+        let alias = self.nodes[id].alias;
+        let folded = &mut self.nodes[alias].alias_role;
+        match *folded {
+            AliasRole::Symlink if !plant.has(TarPlant::ThroughLinkUnchecked) => return Err(Why::ThroughLink),
+            AliasRole::Vacant | AliasRole::Occupied => {
+                *folded = if needed == Role::TargetParent { AliasRole::TargetParent } else { AliasRole::Occupied };
+            }
+            AliasRole::Symlink | AliasRole::TargetParent => {}
+        }
         let role = &mut self.nodes[id].role;
         match *role {
-            Role::Symlink if !plant.has(TarPlant::ThroughLinkUnchecked) => return Err(Why::ThroughLink),
             Role::File => return Err(Why::PathConflict),
             Role::Vacant | Role::Parent => *role = needed,
             Role::Symlink | Role::Directory | Role::TargetParent => {}
@@ -135,7 +172,8 @@ impl<A: Allocator + Clone> Paths<A> {
             self.directory(id, Role::Parent, plant)?;
             id = self.child(id, part)?;
         }
-        if self.nodes[id].role == Role::Symlink && !plant.has(TarPlant::ThroughLinkUnchecked) {
+        let alias = self.nodes[id].alias;
+        if self.nodes[alias].alias_role == AliasRole::Symlink && !plant.has(TarPlant::ThroughLinkUnchecked) {
             return Err(Why::ThroughLink);
         }
         Ok(id)
@@ -151,7 +189,8 @@ impl<A: Allocator + Clone> Paths<A> {
         plant: impl Planted<TarPlant>,
     ) -> Result<(), Why> {
         if self.nodes.is_empty() {
-            self.nodes.try_push(Node { parent: 0, role: Role::Directory }).map_err(|e| Why::Alloc(e.why))?;
+            self.nodes.try_push(Node { parent: 0, role: Role::Directory, alias: 0, alias_role: AliasRole::Occupied })
+                .map_err(|e| Why::Alloc(e.why))?;
         }
         let id = self.walk(path, plant)?;
         match self.nodes[id].role {
@@ -160,6 +199,19 @@ impl<A: Allocator + Clone> Paths<A> {
             Role::TargetParent if tag == Tag::Symlink => return Err(Why::UnderTarget),
             Role::Parent | Role::TargetParent => return Err(Why::PathConflict),
             Role::Directory | Role::File | Role::Symlink => return Err(Why::Duplicate),
+        }
+        let alias = self.nodes[id].alias;
+        let folded = &mut self.nodes[alias].alias_role;
+        if tag == Tag::Symlink {
+            match *folded {
+                AliasRole::Vacant => *folded = AliasRole::Symlink,
+                AliasRole::TargetParent => return Err(Why::UnderTarget),
+                AliasRole::Occupied | AliasRole::Symlink => return Err(Why::PathConflict),
+            }
+        } else if *folded == AliasRole::Vacant {
+            // Different spellings of ordinary files remain distinct. Only
+            // symlinks must be excluded from this entire alias class.
+            *folded = AliasRole::Occupied;
         }
         // Record the link before walking its own target, so even self-traversal is checked.
         self.nodes[id].role = match tag {
@@ -211,6 +263,7 @@ impl<A: Allocator + Clone> Paths<A> {
         }
         // Keep even directories later removed by `..`: a future symlink there would
         // change what `..` means. A trailing slash or dot also requires a directory.
+        let mut reached_root = false;
         let mut parts = target.split(|&b| b == b'/').peekable();
         while let Some(part) = parts.next() {
             match part {
@@ -220,6 +273,7 @@ impl<A: Allocator + Clone> Paths<A> {
                         return Err(Why::TargetEscapes);
                     }
                     id = self.nodes[id].parent;
+                    reached_root |= id == 0;
                     out.truncate(out.iter().rposition(|&b| b == b'/').unwrap_or(0));
                 }
                 _ => {
@@ -233,6 +287,20 @@ impl<A: Allocator + Clone> Paths<A> {
                     out.extend_from_slice(part);
                 }
             }
+        }
+        // A consumer may strip a shared first component after checking the
+        // resolved endpoint. `pkg/l -> ../pkg/x` would then escape despite
+        // resolving to `pkg/x` here. Cross-folder links have no shared root.
+        if reached_root {
+            if let Some(slash) = link.iter().position(|&b| b == b'/') {
+                let end = out.iter().position(|&b| b == b'/').unwrap_or(out.len());
+                if link[..slash].eq_ignore_ascii_case(&out[..end]) {
+                    return Err(Why::TargetEscapes);
+                }
+            }
+        }
+        if out.len() > most as usize {
+            return Err(Why::Target(PathWhy::TooLong { len: out.len().min(u32::MAX as usize) as u32, most }));
         }
         Ok(())
     }

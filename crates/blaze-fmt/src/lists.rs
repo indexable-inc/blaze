@@ -7,7 +7,7 @@ use core::iter::Peekable;
 
 use crate::span::{BytePos, Span};
 
-use crate::comment::{FindUncommented, find_comment_end, rewrite_comment};
+use crate::comment::{CharClasses, FindUncommented, FullCodeCharKind, find_comment_end, rewrite_comment};
 use crate::config::lists::*;
 use crate::config::{Config, IndentStyle};
 use crate::rewrite::{ExceedsMaxWidthError, RewriteContext, RewriteError, RewriteResult};
@@ -209,7 +209,10 @@ where
     } else {
         match tactic {
             ListTactic::Mixed => DefinitiveListTactic::Mixed,
-            _ => DefinitiveListTactic::Vertical,
+            ListTactic::Horizontal
+            | ListTactic::Vertical
+            | ListTactic::HorizontalVertical
+            | ListTactic::LimitedHorizontalVertical(_) => DefinitiveListTactic::Vertical,
         }
     }
 }
@@ -312,7 +315,7 @@ where
 
                 line_len += total_width;
             }
-            _ => {}
+            DefinitiveListTactic::Horizontal | DefinitiveListTactic::Vertical => {}
         }
 
         // Pre-comments
@@ -587,10 +590,10 @@ pub(crate) fn extract_post_comment(
         false
     };
 
-    let post_snippet_trimmed = if post_snippet.starts_with(|c| c == ',' || c == ':') {
-        post_snippet[1..].trim_matches(white_space)
-    } else if let Some(stripped) = post_snippet.strip_prefix(separator) {
+    let post_snippet_trimmed = if let Some(stripped) = post_snippet.strip_prefix(separator) {
         stripped.trim_matches(white_space)
+    } else if post_snippet.starts_with(|c| c == ',' || c == ':') {
+        post_snippet[1..].trim_matches(white_space)
     } else if last_inline_comment_ends_with_separator {
         // since we're on the last item it's fine to keep any trailing separators in comments
         post_snippet.trim_matches(white_space)
@@ -599,7 +602,7 @@ pub(crate) fn extract_post_comment(
     else if post_snippet.ends_with(separator)
         && (!post_snippet.trim().starts_with("//") || post_snippet.trim().contains('\n'))
     {
-        post_snippet[..(post_snippet.len() - 1)].trim_matches(white_space)
+        post_snippet[..(post_snippet.len() - separator.len())].trim_matches(white_space)
     } else {
         post_snippet
     };
@@ -622,6 +625,9 @@ pub(crate) fn get_comment_end(
     is_last: bool,
 ) -> usize {
     if is_last {
+        if terminator.is_empty() {
+            return post_snippet.len();
+        }
         return post_snippet
             .find_uncommented(terminator)
             .unwrap_or_else(|| post_snippet.len());
@@ -632,34 +638,38 @@ pub(crate) fn get_comment_end(
     if let Some(i) = block_open_index {
         match post_snippet.find('/') {
             Some(j) if j < i => block_open_index = None,
-            _ if post_snippet[..i].ends_with('/') => block_open_index = None,
-            _ => (),
+            Some(_) | None => (),
         }
     }
     let newline_index = post_snippet.find('\n');
+    // If the snippet ends in a comment, retain the entire remaining text.
+    let block_end = |start: usize| {
+        find_comment_end(&post_snippet[start..]).map_or(post_snippet.len(), |end| start + end)
+    };
     if let Some(separator_index) = post_snippet.find_uncommented(separator) {
+        let separator_end = separator_index + separator.len();
         match (block_open_index, newline_index) {
             // Separator before comment, with the next item on same line.
             // Comment belongs to next item.
-            (Some(i), None) if i > separator_index => separator_index + 1,
+            (Some(i), None) if i > separator_index => separator_end,
             // Block-style post-comment before the separator.
-            (Some(i), None) => cmp::max(
-                find_comment_end(&post_snippet[i..]).unwrap() + i,
-                separator_index + 1,
-            ),
+            (Some(i), None) => cmp::max(block_end(i), separator_end),
             // Block-style post-comment. Either before or after the separator.
-            (Some(i), Some(j)) if i < j => cmp::max(
-                find_comment_end(&post_snippet[i..]).unwrap() + i,
-                separator_index + 1,
-            ),
+            (Some(i), Some(j)) if i < j => cmp::max(block_end(i), separator_end),
             // Potential *single* line comment.
             (_, Some(j)) if j > separator_index => j + 1,
-            _ => post_snippet.len(),
+            (Some(_), Some(_)) | (None, _) => post_snippet.len(),
         }
     } else if let Some(newline_index) = newline_index {
-        // Match arms may not have trailing comma. In any case, for match arms,
-        // we will assume that the post comment belongs to the next arm if they
-        // do not end with trailing comma.
+        // A missing separator (notably between match arms) must not split a
+        // multiline block comment at its first newline.
+        if block_open_index.is_some_and(|i| i < newline_index) {
+            return CharClasses::new(post_snippet.char_indices())
+                .find(|(kind, (_, c))| {
+                    *c == '\n' && matches!(kind, FullCodeCharKind::Normal | FullCodeCharKind::EndComment)
+                })
+                .map_or(post_snippet.len(), |(_, (i, _))| i + 1);
+        }
         newline_index + 1
     } else {
         0
@@ -852,10 +862,12 @@ pub(crate) fn struct_lit_tactic(
     items: &[ListItem],
 ) -> DefinitiveListTactic {
     if let Some(h_shape) = h_shape {
-        let prelim_tactic = match (context.config.indent_style(), items.len()) {
-            (IndentStyle::Visual, 1) => ListTactic::HorizontalVertical,
-            _ if context.config.struct_lit_single_line() => ListTactic::HorizontalVertical,
-            _ => ListTactic::Vertical,
+        let prelim_tactic = if context.config.struct_lit_single_line()
+            || (context.config.indent_style() == IndentStyle::Visual && items.len() == 1)
+        {
+            ListTactic::HorizontalVertical
+        } else {
+            ListTactic::Vertical
         };
         definitive_tactic(items, prelim_tactic, Separator::Comma, h_shape.width)
     } else {
@@ -872,7 +884,9 @@ pub(crate) fn shape_for_tactic(
 ) -> Shape {
     match tactic {
         DefinitiveListTactic::Horizontal => h_shape.unwrap(),
-        _ => v_shape,
+        DefinitiveListTactic::Vertical
+        | DefinitiveListTactic::Mixed
+        | DefinitiveListTactic::SpecialMacro(_) => v_shape,
     }
 }
 

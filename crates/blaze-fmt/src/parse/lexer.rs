@@ -32,11 +32,18 @@ pub(crate) fn lex_token_trees(
     edition: Edition,
     strip_tokens: StripTokens,
 ) -> Result<TokenStream, LexError> {
-    if strip_tokens == StripTokens::ShebangAndFrontmatter
-        && let Some(shebang_len) = rustc_lexer::strip_shebang(src)
-    {
-        src = &src[shebang_len..];
-        start_pos += BytePos::from_usize(shebang_len);
+    // Both Cursor's token lengths and every absolute span endpoint must fit.
+    if src.len() > (u32::MAX - start_pos.0) as usize {
+        return Err(LexError {
+            span: Span::with_root_ctxt(start_pos, start_pos),
+            message: "source exceeds the byte position range".to_owned(),
+        });
+    }
+    if strip_tokens == StripTokens::ShebangAndFrontmatter {
+        if let Some(shebang_len) = rustc_lexer::strip_shebang(src) {
+            src = &src[shebang_len..];
+            start_pos += BytePos::from_usize(shebang_len);
+        }
     }
     let frontmatter_allowed = match strip_tokens {
         StripTokens::ShebangAndFrontmatter => FrontmatterAllowed::Yes,
@@ -48,11 +55,11 @@ pub(crate) fn lex_token_trees(
         src,
         cursor: Cursor::new(src, frontmatter_allowed),
         edition,
+        legacy_scan_budget: src.len().saturating_mul(8),
         token: Token::dummy(),
         error: None,
-        open_delimiters: Vec::new(),
     };
-    let res = lexer.lex_token_trees(false);
+    let res = lexer.lex_token_trees(0);
     if let Some(error) = lexer.error {
         return Err(error);
     }
@@ -65,11 +72,10 @@ struct Lexer<'src> {
     src: &'src str,
     cursor: Cursor<'src>,
     edition: Edition,
+    legacy_scan_budget: usize,
     token: Token,
-    /// The first error rustc would report; the rest of the file is still lexed so the caller
-    /// sees one clear reason.
+    /// The first error takes precedence over any later delimiter error.
     error: Option<LexError>,
-    open_delimiters: Vec<(Delimiter, Span)>,
 }
 
 impl<'src> Lexer<'src> {
@@ -212,11 +218,17 @@ impl<'src> Lexer<'src> {
                     kind: kind @ (LiteralKind::CStr { .. } | LiteralKind::RawCStr { .. }),
                     suffix_start: _,
                 } if !self.edition.at_least_rust_2021() => {
-                    // Before 2021 `c"x"` is the identifier `c` followed by a string.
-                    let prefix_len = match kind {
-                        LiteralKind::CStr { .. } => 1,
-                        _ => 2,
+                    // Both lexers rewind to the end of the identifier. Repeated `cr#"" `
+                    // can scan to EOF at every prefix. Charge the actual bytes scanned
+                    // before letting rust-analyzer repeat that work on the same file.
+                    let Some(remaining) = self.legacy_scan_budget.checked_sub(token.len as usize)
+                    else {
+                        let span = self.mk_sp(start, self.pos);
+                        self.err(span, "pre-2021 C string rescans exceed the formatter limit");
+                        return (Token::new(token::Eof, span), true);
                     };
+                    self.legacy_scan_budget = remaining;
+                    let prefix_len = if matches!(kind, LiteralKind::CStr { .. }) { 1 } else { 2 };
                     self.pos = start + BytePos(prefix_len);
                     self.cursor =
                         Cursor::new(&str_before[prefix_len as usize..], FrontmatterAllowed::No);
@@ -387,17 +399,24 @@ impl<'src> Lexer<'src> {
         self.err(span, e.message);
     }
 
-    fn lex_token_trees(&mut self, is_delimited: bool) -> Result<(Spacing, TokenStream), LexError> {
+    fn lex_token_trees(&mut self, depth: usize) -> Result<(Spacing, TokenStream), LexError> {
         let open_spacing = self.bump(false).1;
         let mut buf = Vec::new();
         loop {
             if let Some(delim) = self.token.kind.open_delim() {
-                buf.push(self.lex_token_tree_open_delim(delim)?);
-            } else if let Some(delim) = self.token.kind.close_delim() {
-                return if is_delimited {
+                // Match the parser's recursion budget. Indexing, flattening and dropping
+                // token trees also recurse, so bound the tree itself at construction.
+                if depth >= 256 {
+                    return Err(LexError {
+                        span: self.token.span,
+                        message: "delimiter nesting exceeds the formatter limit of 256".to_owned(),
+                    });
+                }
+                buf.push(self.lex_token_tree_open_delim(delim, depth + 1)?);
+            } else if self.token.kind.close_delim().is_some() {
+                return if depth != 0 {
                     Ok((open_spacing, TokenStream::new(buf)))
                 } else {
-                    let _ = delim;
                     Err(LexError {
                         span: self.token.span,
                         message: format!(
@@ -407,7 +426,7 @@ impl<'src> Lexer<'src> {
                     })
                 };
             } else if self.token.kind == token::Eof {
-                return if is_delimited {
+                return if depth != 0 {
                     Err(LexError {
                         span: self.token.span,
                         message: "this file contains an unclosed delimiter".to_owned(),
@@ -422,17 +441,19 @@ impl<'src> Lexer<'src> {
         }
     }
 
-    fn lex_token_tree_open_delim(&mut self, open_delim: Delimiter) -> Result<TokenTree, LexError> {
+    fn lex_token_tree_open_delim(
+        &mut self,
+        open_delim: Delimiter,
+        depth: usize,
+    ) -> Result<TokenTree, LexError> {
         let pre_span = self.token.span;
-        self.open_delimiters.push((open_delim, pre_span));
-        let (open_spacing, tts) = self.lex_token_trees(true)?;
+        let (open_spacing, tts) = self.lex_token_trees(depth)?;
         let delim_span = DelimSpan::from_pair(pre_span, self.token.span);
         let close_spacing = match self.token.kind.close_delim() {
             Some(close_delim) if close_delim == open_delim => {
-                self.open_delimiters.pop();
                 self.bump(false).1
             }
-            _ => {
+            Some(_) | None => {
                 return Err(LexError {
                     span: self.token.span,
                     message: format!(
@@ -450,12 +471,11 @@ impl<'src> Lexer<'src> {
     fn bump(&mut self, glue: bool) -> (Token, Spacing) {
         loop {
             let (next, spaced) = self.next_token_from_cursor();
-            if glue
-                && !spaced
-                && let Some(glued) = self.token.glue(&next)
-            {
-                self.token = glued;
-                continue;
+            if glue && !spaced {
+                if let Some(glued) = self.token.glue(&next) {
+                    self.token = glued;
+                    continue;
+                }
             }
             let spacing = if spaced {
                 Spacing::Alone

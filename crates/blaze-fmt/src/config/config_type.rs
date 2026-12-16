@@ -31,6 +31,11 @@ pub(crate) trait ConfigType: Sized {
     /// another shape is refused, naming where in the item.
     fn from_toml(item: Item<'_, '_, '_>) -> Result<Self, OptionRefusal>;
 
+    /// Option-specific constraints shared by TOML and inline overrides.
+    fn validate(&self, _key: &str) -> Result<(), Refusal> {
+        Ok(())
+    }
+
     /// The option's value as TOML in `alloc`, for `--print-config`.
     fn to_toml<'a>(&self, alloc: Alloc<'a>) -> Result<Value<Alloc<'a>>, NoTomlForm>;
 }
@@ -39,7 +44,7 @@ pub(crate) trait ConfigType: Sized {
 /// path from the option down to it (`.fn_call_width`, `[2]`; empty for the value itself), and
 /// what is wrong with it.
 #[derive(Debug)]
-pub struct OptionRefusal {
+pub(crate) struct OptionRefusal {
     pub(crate) at: usize,
     pub(crate) below: String,
     pub(crate) what: Refusal,
@@ -78,6 +83,8 @@ pub enum Refusal {
     Expected { expected: &'static str, found: Kind },
     /// A negative or too large integer where an unsigned one goes.
     NotUnsigned(i64),
+    ZeroTabWidth,
+    WhitespaceTooLarge(usize),
     /// An integer past the platform's `isize`.
     NotSigned(i64),
     /// A string that names none of the option's values.
@@ -100,6 +107,10 @@ impl fmt::Display for Refusal {
                 write!(f, "expected {expected}, found {}", found.name())
             }
             Refusal::NotUnsigned(n) => write!(f, "expected an unsigned integer, found {n}"),
+            Refusal::ZeroTabWidth => f.write_str("tab width must be positive"),
+            Refusal::WhitespaceTooLarge(n) => {
+                write!(f, "{n} leaves no room for a newline in a source file")
+            }
             Refusal::NotSigned(n) => write!(f, "{n} is past a signed integer of this platform"),
             Refusal::UnknownVariant { found, allowed } => {
                 write!(f, "unknown variant `{found}`, expected one of ")?;
@@ -197,6 +208,20 @@ impl ConfigType for usize {
             .as_integer()
             .ok_or_else(|| OptionRefusal::expected(item, "an unsigned integer"))?;
         usize::try_from(n).map_err(|_| OptionRefusal::new(item, Refusal::NotUnsigned(n)))
+    }
+
+    fn validate(&self, key: &str) -> Result<(), Refusal> {
+        // Indent divides by tab_spaces. Vertical spacing adds one terminating
+        // newline. Both must fit in a String and the formatter's u32 BytePos.
+        let limit = (u32::MAX as usize).min(isize::MAX as usize);
+        match key {
+            "tab_spaces" if *self == 0 => Err(Refusal::ZeroTabWidth),
+            "tab_spaces" | "blank_lines_lower_bound" if *self >= limit => {
+                Err(Refusal::WhitespaceTooLarge(*self))
+            }
+            "blank_lines_upper_bound" if *self == usize::MAX => Err(Refusal::WhitespaceTooLarge(*self)),
+            _ => Ok(()),
+        }
     }
 
     fn to_toml<'a>(&self, _alloc: Alloc<'a>) -> Result<Value<Alloc<'a>>, NoTomlForm> {
@@ -447,6 +472,13 @@ macro_rules! create_config {
                                     .map_err(|refusal| {
                                         ConfigError::option(file, text, stringify!($i), refusal)
                                     })?;
+                                value.validate(stringify!($i)).map_err(|what| {
+                                    ConfigError::option(file, text, stringify!($i), OptionRefusal {
+                                        at: item.span().start,
+                                        below: String::new(),
+                                        what,
+                                    })
+                                })?;
                                 parsed.$i = Some(value);
                             }
                         )+
@@ -644,11 +676,20 @@ macro_rules! create_config {
                 match key {
                     $(
                         stringify!($i) => {
-                            val.parse::<<$ty as StyleEditionDefault>::ConfigType>().is_ok()
+                            val.parse::<<$ty as StyleEditionDefault>::ConfigType>()
+                                .is_ok_and(|value| value.validate(key).is_ok())
                         }
                     )+
                         _ => false,
                 }
+            }
+
+            /// Keep options read before a reload in `--print-config minimal`
+            /// without replacing the new configuration's values.
+            pub(crate) fn inherit_usage(&self, previous: &Self) {
+                $(
+                    self.$i.0.set(self.$i.0.get() || previous.$i.0.get());
+                )+
             }
 
             #[allow(unreachable_pub)]
@@ -689,6 +730,10 @@ macro_rules! create_config {
                                     )
                                 );
 
+                            value.validate(key).unwrap_or_else(|why| {
+                                panic!("Invalid override for {key}: {why}")
+                            });
+
                             // Users are currently allowed to set unstable
                             // options/variants via the `--config` options override.
                             //
@@ -722,13 +767,13 @@ macro_rules! create_config {
             }
 
             #[allow(unreachable_pub)]
-            pub fn print_docs(out: &mut impl Write, include_unstable: bool) {
+            pub fn print_docs(out: &mut impl Write, include_unstable: bool) -> std::io::Result<()> {
                 let style_edition = StyleEdition::Edition2015;
                 use core::cmp;
                 let max = 0;
                 $( let max = cmp::max(max, stringify!($i).len()+1); )+
                 let space_str = " ".repeat(max);
-                writeln!(out, "Configuration Options:").unwrap();
+                writeln!(out, "Configuration Options:")?;
                 $(
                     if $stb || include_unstable {
                         let name_raw = stringify!($i);
@@ -752,14 +797,15 @@ macro_rules! create_config {
                                     name_out,
                                     <<$ty as StyleEditionDefault>::ConfigType>::doc_hint(),
                                     default_str,
-                                    if !$stb { " (unstable)" } else { "" }).unwrap();
+                                    if !$stb { " (unstable)" } else { "" })?;
                             $(
-                                writeln!(out, "{}{}", space_str, $dstring).unwrap();
+                                writeln!(out, "{}{}", space_str, $dstring)?;
                             )+
-                            writeln!(out).unwrap();
+                            writeln!(out)?;
                         }
                     }
                 )+
+                Ok(())
             }
 
             /// Reduces the maximum width of the configuration.

@@ -94,6 +94,10 @@ pub enum RequestRule {
 /// Why a C request is not made a spawn request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CRequestError {
+    /// Argument offsets must fit the record's u32 byte ranges.
+    TooLong,
+    /// Response-file contents are not part of the recorded argument list.
+    ResponseFile { arg: ArgAt },
     /// The request text holds no program.
     Empty,
     /// The program is not a C toolchain program (`probe::is_c_tool`).
@@ -123,6 +127,8 @@ impl core::fmt::Display for Shown<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let text = |at: &ArgAt| at.text(self.argv_nul).unwrap_or("<argument of another request>");
         match self.error {
+            CRequestError::TooLong => f.write_str("the deferred C request exceeds the u32 byte limit"),
+            CRequestError::ResponseFile { arg } => write!(f, "argument {} `{}` requires response-file expansion", arg.index, text(arg)),
             CRequestError::Empty => f.write_str("a deferred C request holds no program (W4)"),
             CRequestError::NotCTool { program } => {
                 write!(f, "`{}` is not a C toolchain program; only those are made C requests (W4)", text(program))
@@ -165,7 +171,8 @@ fn own_input(input: &Input) -> Input using alloc: Alloc<'_> {
 
 /// Flags that take a path joined to them (`-I/x`); the path is checked like a whole argument.
 const JOINED: &[&str] = &[
-    "-isystem", "-iquote", "-idirafter", "-iprefix", "-iwithprefix", "-include", "-imacros", "-isysroot", "-MF",
+    "-isystem", "-iquote", "-idirafter", "-iprefix", "-iwithprefixbefore", "-iwithprefix", "-include-pch", "-include", "-imacros", "-isysroot", "-MF",
+    "-iframework", "-ivfsoverlay", "-resource-dir",
     "-MT", "-MQ", "-I", "-L", "-F", "-B", "-o",
 ];
 
@@ -179,7 +186,13 @@ fn under(path: &str, root: &str) -> bool {
 /// path joined to a [`JOINED`] flag, and each `=`-separated part (`--sysroot=/x`,
 /// `-ffile-prefix-map=/a=/b`).
 fn in_view(arg: &str, mount: &str, sysroot: &str) -> bool {
-    let ok = |path: &str| !path.starts_with('/') || under(path, mount) || under(path, OUT) || under(path, sysroot);
+    let ok = |path: &str| {
+        if path.starts_with('/') {
+            under(path, mount) || under(path, OUT) || under(path, sysroot)
+        } else {
+            !path.split('/').any(|part| part == "..")
+        }
+    };
     if !ok(arg) {
         return false;
     }
@@ -211,6 +224,7 @@ fn rule(error: &RequestError) -> RequestRule {
 /// Makes one `Outputs::c_requests` entry (argv joined by NUL) a spawn request for the
 /// deterministic sandbox. Pure: the same text and context give the same request, so one key.
 pub fn to_spawn(argv_nul: &str, at: &CContext<'_>) -> Result<SpawnRequest, CRequestError> using alloc: Alloc<'_> {
+    u32::try_from(argv_nul.len()).map_err(|_| CRequestError::TooLong)?;
     let mut start = 0usize;
     let mut argument_count = 0;
     let mut program: Option<(ArgAt, &str)> = None;
@@ -226,8 +240,25 @@ pub fn to_spawn(argv_nul: &str, at: &CContext<'_>) -> Result<SpawnRequest, CRequ
             continue;
         }
         argument_count += 1;
-        if !in_view(text, at.seen.mount(), sysroot) {
-            return Err(CRequestError::HostPath { arg: place });
+        // Clang splits forwarded lists before invoking the downstream tool. An
+        // argument elsewhere (especially a macro definition) keeps literal commas.
+        let forwarded = ["-Wp,", "-Wa,", "-Wl,"].iter().find_map(|prefix| text.strip_prefix(*prefix));
+        let check = |word: &str| {
+            if word.starts_with('@') {
+                Err(CRequestError::ResponseFile { arg: place })
+            } else if !in_view(word, at.seen.mount(), sysroot) {
+                Err(CRequestError::HostPath { arg: place })
+            } else {
+                Ok(())
+            }
+        };
+        match forwarded {
+            Some(words) => {
+                for word in words.split(',') {
+                    check(word)?;
+                }
+            }
+            None => check(text)?,
         }
     }
     let Some((place, text)) = program else { return Err(CRequestError::Empty) };

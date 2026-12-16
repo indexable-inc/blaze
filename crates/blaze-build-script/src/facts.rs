@@ -164,27 +164,27 @@ fn rustc_version_args(args: &[&str]) -> Option<bool> {
 /// Derives the Rust host triple for `rustc -vV`'s `host:` line strictly from
 /// `pins.clang_version_text`'s `Target:` line (zero ambient `#[cfg]` fallback, rule 75).
 fn rustc_host_from_pins<'p>(pins: &'p Pins<'p>) -> Option<&'p str> {
-    for line in pins.clang_version_text.lines() {
-        if let Some(target) = line.strip_prefix("Target:") {
-            let trimmed = target.trim();
-            if trimmed.starts_with("arm64-apple-darwin") || trimmed.starts_with("aarch64-apple-darwin") {
-                return Some("aarch64-apple-darwin");
-            }
-            if trimmed.starts_with("x86_64-apple-darwin") {
-                return Some("x86_64-apple-darwin");
-            }
-            if trimmed.starts_with("aarch64-unknown-linux-gnu") {
-                return Some("aarch64-unknown-linux-gnu");
-            }
-            if trimmed.starts_with("x86_64-unknown-linux-gnu") {
-                return Some("x86_64-unknown-linux-gnu");
-            }
-            if !trimmed.is_empty() {
-                return Some(trimmed);
-            }
+    let mut targets = pins.clang_version_text.lines().filter_map(|line| line.strip_prefix("Target:"));
+    let target = targets.next()?.trim();
+    if targets.next().is_some() || !valid_target(target) {
+        return None;
+    }
+    // Only Darwin appends its kernel version. A Linux ABI suffix such as
+    // gnux32 is part of the target, not a version to discard.
+    for (stem, host) in [
+        ("arm64-apple-darwin", "aarch64-apple-darwin"),
+        ("aarch64-apple-darwin", "aarch64-apple-darwin"),
+        ("x86_64-apple-darwin", "x86_64-apple-darwin"),
+    ] {
+        if let Some(release) = target.strip_prefix(stem) {
+            return (release.is_empty() || crate::fact_pins::dotted(release)).then_some(host);
         }
     }
-    None
+    Some(target)
+}
+
+pub(crate) fn valid_target(target: &str) -> bool {
+    !target.is_empty() && !target.starts_with('-') && !target.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 /// Recognizes `rustc --print target-features [--target <triple>]` (either flag order, joined or
@@ -208,14 +208,14 @@ fn rustc_print_target_features_args<'s>(args: &[&'s str]) -> Option<Option<&'s s
             saw_print = true;
             i += 2;
         } else if let Some(val) = arg.strip_prefix("--target=") {
-            if target.is_some() || val.is_empty() || val.contains('\n') {
+            if target.is_some() || !valid_target(val) {
                 return None;
             }
             target = Some(val);
             i += 1;
         } else if arg == "--target" {
             let val = *args.get(i + 1)?;
-            if target.is_some() || val.is_empty() || val.contains('\n') {
+            if target.is_some() || !valid_target(val) {
                 return None;
             }
             target = Some(val);
@@ -303,7 +303,7 @@ fn pkg_config<'a>(args: &[&str]) -> Result<FactAnswer<'a>, FactRefused<'a>> usin
     let mut last_arg = "";
 
     for &arg in args {
-        if arg.contains(['\n', '\r']) {
+        if arg.chars().any(|c| c.is_control() && c != '\t') {
             return Err(FactRefused::PkgConfigArgs { arg: GuardedString::from_str(arg) });
         }
         if arg.starts_with('-') {

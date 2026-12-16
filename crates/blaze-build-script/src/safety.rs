@@ -31,7 +31,7 @@ use blaze_own::Alloc;
 use crate::guarded::guard;
 
 /// BLAKE3 domain tag for [`ScriptSafety::VerifiedSafe`]'s `closure_proof` (Rule 21).
-pub const CLOSURE_PROOF_DOMAIN: &str = "blaze v2 build-script safety proof 1";
+pub const CLOSURE_PROOF_DOMAIN: &str = "blaze v2 build-script safety proof 2";
 
 /// What kind of host-executed Rust module is being audited.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -347,6 +347,7 @@ pub fn verify_closure_safety(input: &ClosureSafetyInput<'_>) -> ScriptSafety {
     let mut hasher = Hasher::new(CLOSURE_PROOF_DOMAIN);
     let untrusted_len = input.untrusted_count.min(input.crates.len());
     hasher
+        .update(&[input.target_kind.tag()])
         .part(input.script_package.as_bytes())
         .part(input.script_version.as_bytes())
         .update(&u64::try_from(untrusted_len).unwrap_or(u64::MAX).to_le_bytes());
@@ -367,9 +368,9 @@ pub fn verify_closure_safety(input: &ClosureSafetyInput<'_>) -> ScriptSafety {
         for file in krate.files {
             hasher.part(file.path.as_bytes()).part(file.source.as_bytes());
             scan_source_for_unsafe_into(file.source, |hit| {
-                total_sites += 1;
+                total_sites = total_sites.saturating_add(1);
                 if hit.kind.is_native_ffi() {
-                    ffi_sites += 1;
+                    ffi_sites = ffi_sites.saturating_add(1);
                 }
             });
         }
@@ -579,7 +580,7 @@ impl<'s> Lexer<'s> {
                         self.bump_ascii(2);
                         self.skip_block_comment();
                     }
-                    _ => return,
+                    Some(_) | None => return,
                 },
                 Some(b) if !b.is_ascii() => {
                     if self.peek_char().is_some_and(char::is_whitespace) {
@@ -588,7 +589,7 @@ impl<'s> Lexer<'s> {
                         return;
                     }
                 }
-                _ => return,
+                Some(_) | None => return,
             }
         }
     }
@@ -774,7 +775,7 @@ impl<'s> Lexer<'s> {
                     TokenKind::Other
                 }
             }
-            _ => TokenKind::Other,
+            Some(_) | None => TokenKind::Other,
         }
     }
 
@@ -806,7 +807,7 @@ impl<'s> Lexer<'s> {
                 self.bump_ascii(1);
                 TokenKind::Ident(self.scan_ident_tail(start))
             }
-            _ => {
+            Some(_) | None => {
                 let start = self.pos;
                 self.bump_ascii(1);
                 TokenKind::Ident(self.scan_ident_tail(start))
@@ -831,7 +832,7 @@ impl<'s> Lexer<'s> {
                 self.bump_ascii(1);
                 TokenKind::Ident(self.scan_ident_tail(start))
             }
-            _ => {
+            Some(_) | None => {
                 let start = self.pos;
                 self.bump_ascii(1);
                 TokenKind::Ident(self.scan_ident_tail(start))
@@ -937,19 +938,12 @@ impl InAttr {
         let mut opens_cfg_attr = false;
         if let AttrHead::Name { construct, is_cfg_attr, span } = self.head {
             self.head = AttrHead::Done;
-            match tok.kind {
-                // Path-qualified attribute (`#[clippy::...]`, `#[rustfmt::...]`), not bare built-in.
-                TokenKind::Colon => {}
-                TokenKind::LParen if is_cfg_attr => opens_cfg_attr = true,
-                _ => {
-                    if let Some(kind) = construct {
-                        // Avoid duplicating `UnsafeAttr` when `naked` appears inside `#[unsafe(naked)]`.
-                        let already_reported_unsafe_attr =
-                            kind == UnsafeConstruct::UnsafeAttr && self.unsafe_wrapper_depth.is_some();
-                        if !already_reported_unsafe_attr {
-                            on_finding(span.finding(kind));
-                        }
-                    }
+            opens_cfg_attr = tok.kind == TokenKind::LParen && is_cfg_attr;
+            if let Some(kind) = construct {
+                // Skip qualified paths and avoid reporting `#[unsafe(naked)]` twice.
+                let already_reported = kind == UnsafeConstruct::UnsafeAttr && self.unsafe_wrapper_depth.is_some();
+                if tok.kind != TokenKind::Colon && !already_reported {
+                    on_finding(span.finding(kind));
                 }
             }
         }
@@ -998,10 +992,13 @@ impl InAttr {
                     span: tok.span(),
                 };
             }
-            _ if matches!(self.head, AttrHead::Expect | AttrHead::Unsafe) => {
-                self.head = AttrHead::Done;
+            TokenKind::Comma | TokenKind::Ident(_) | TokenKind::RawIdent(_)
+            | TokenKind::StringLit { .. } | TokenKind::Lifetime | TokenKind::Pound
+            | TokenKind::Bang | TokenKind::Colon | TokenKind::Other => {
+                if matches!(self.head, AttrHead::Expect | AttrHead::Unsafe) {
+                    self.head = AttrHead::Done;
+                }
             }
-            _ => {}
         }
     }
 }
@@ -1042,8 +1039,11 @@ impl TokenScan {
             }
             // Still detect `asm!`/`global_asm!`/`naked_asm!` inside attribute arguments, while
             // never firing `After::Unsafe` on `#[unsafe(..)]` or `#[blaze::trust(unsafe, ..)]`.
-            self.feed_asm_only(tok, on_finding);
-            return;
+            if !matches!(self.after, After::AsmName { .. } | After::AsmBang { .. }) {
+                self.start_asm(tok);
+                return;
+            }
+            // A pending asm invocation uses the same transitions as ordinary tokens.
         }
 
         let consumed = match (self.after, tok.kind) {
@@ -1214,35 +1214,19 @@ impl TokenScan {
             (After::Nothing, _) => false,
         };
 
-        if !consumed {
+        if !consumed && self.attr.is_some() {
+            self.start_asm(tok);
+        } else if !consumed {
             self.start_after(tok);
         }
     }
 
-    fn feed_asm_only(&mut self, tok: Token<'_>, on_finding: &mut impl FnMut(SourceFinding)) {
-        match (self.after, tok.kind) {
-            (After::AsmName { kind, span }, TokenKind::Bang) => {
-                self.after = After::AsmBang { kind, span: span.extended_to(tok.span()) };
+    fn start_asm(&mut self, tok: Token<'_>) {
+        self.after = After::Nothing;
+        if let TokenKind::Ident(name) | TokenKind::RawIdent(name) = tok.kind {
+            if let Some(kind) = classify_asm_name(name) {
+                self.after = After::AsmName { kind, span: tok.span() };
             }
-            (
-                After::AsmBang { kind, span },
-                TokenKind::LParen | TokenKind::LBrack | TokenKind::LCurly,
-            ) => {
-                on_finding(span.finding(kind));
-                self.after = After::Nothing;
-            }
-            _ => match tok.kind {
-                TokenKind::Ident(name) | TokenKind::RawIdent(name) => {
-                    if let Some(kind) = classify_asm_name(name) {
-                        self.after = After::AsmName { kind, span: tok.span() };
-                    } else {
-                        self.after = After::Nothing;
-                    }
-                }
-                _ => {
-                    self.after = After::Nothing;
-                }
-            },
         }
     }
 
@@ -1255,12 +1239,12 @@ impl TokenScan {
                 abi_is_rust: None,
             },
             TokenKind::Ident("static") => After::Static { span: tok.span() },
-            TokenKind::Ident(name) | TokenKind::RawIdent(name) => match classify_asm_name(name) {
-                Some(kind) => After::AsmName { kind, span: tok.span() },
-                None => After::Nothing,
-            },
+            TokenKind::Ident(_) | TokenKind::RawIdent(_) => return self.start_asm(tok),
             TokenKind::Pound => After::Pound,
-            _ => After::Nothing,
+            TokenKind::StringLit { .. } | TokenKind::Lifetime | TokenKind::Bang
+            | TokenKind::LParen | TokenKind::RParen | TokenKind::LBrack | TokenKind::RBrack
+            | TokenKind::LCurly | TokenKind::RCurly | TokenKind::Comma | TokenKind::Colon
+            | TokenKind::Other => After::Nothing,
         };
     }
 
@@ -1575,6 +1559,8 @@ mod tests {
         let proof2 = verify_closure_safety(&clean_input);
         assert!(proof1.is_verified_safe());
         assert_eq!(proof1.closure_proof(), proof2.closure_proof());
+        let macro_input = ClosureSafetyInput { target_kind: TargetKind::ProcMacro, ..clean_input };
+        assert_ne!(proof1.closure_proof(), verify_closure_safety(&macro_input).closure_proof());
         assert!(proof1.closure_proof().is_some());
         assert_eq!(proof1.unsafe_class(), None);
 

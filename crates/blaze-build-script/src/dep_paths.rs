@@ -155,6 +155,17 @@ fn plan_with_alloc<'s, 'a>(sight: Sight<'_>, producers: &[Producer<'s>], deps: &
             values.push(GuardedString::from_str(dep.value));
             continue;
         }
+        // A mount name must stay one component in both views. In particular,
+        // validating only the suffix below the mount misses a climbing links
+        // name, and an empty or root OUT_DIR would match every absolute path.
+        if !blaze_expand::is_root_relative(producer.links)
+            || producer.links.contains(['/', ':', '\0'])
+            || !producer.out_dir.trim_end_matches('/').strip_prefix('/').is_some_and(blaze_expand::is_root_relative)
+            || producer.out_dir.contains([':', '\0'])
+            || dep.value.contains(['\\', '\0'])
+        {
+            return Err(DepPathError::Outside { links: dep.links, key: dep.key, path: dep.value });
+        }
         let mut out = GuardedString::new();
         let joined = dep.value.split(':').all(|part| part.starts_with('/'));
         for (index, part) in dep.value.split(':').enumerate() {

@@ -1,5 +1,5 @@
 //! The workspace `blaze fmt` formats, read by `blaze_manifest::layout`'s sans-IO reader driven
-//! over the file system here, anchored at `/`: the members, their targets' root files and
+//! over the file system here, anchored at the volume root: the members, their targets' root files and
 //! editions, and their path dependencies, which cargo-fmt reads from `cargo metadata --no-deps`.
 //!
 //! Two differences from cargo's reading, both of what the layout reader does not read:
@@ -25,8 +25,8 @@ pub struct Package {
     pub edition: edition::Edition,
     /// Each target's root file and kind.
     pub targets: Vec<(PathBuf, &'static str)>,
-    /// Path dependencies (and dependencies on members): their names and directories.
-    pub path_dependencies: Vec<(String, PathBuf)>,
+    /// Directories of path dependencies outside this workspace.
+    pub path_dependencies: Vec<PathBuf>,
 }
 
 /// Why no workspace was read; each names the place.
@@ -77,8 +77,17 @@ const PASSES: usize = 64;
 
 /// The nearest `Cargo.toml` in `dir` or a directory above it, as cargo finds the manifest when
 /// none is named.
-pub fn nearest_manifest(dir: &Path) -> Option<PathBuf> {
-    dir.ancestors().map(|it| it.join("Cargo.toml")).find(|it| it.is_file())
+pub fn nearest_manifest(dir: &Path) -> Result<Option<PathBuf>, WorkspaceError> {
+    for parent in dir.ancestors() {
+        let path = parent.join("Cargo.toml");
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => return Ok(Some(path)),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(WorkspaceError::Io { path, error }),
+        }
+    }
+    Ok(None)
 }
 
 fn io_at(path: &Path) -> impl FnOnce(io::Error) -> WorkspaceError + '_ {
@@ -89,14 +98,21 @@ fn io_at(path: &Path) -> impl FnOnce(io::Error) -> WorkspaceError + '_ {
 /// `manifest`.
 pub fn read(manifest: &Path, alloc: Alloc<'_>) -> Result<(PathBuf, Vec<Package>), WorkspaceError> {
     let manifest = manifest.canonicalize().map_err(io_at(manifest))?;
-    let anchor = Path::new("/");
+    // Layout walks slash-separated paths. Keep the Windows drive or UNC prefix
+    // in the filesystem anchor so parent searches stay on the same volume.
+    let anchor = manifest.ancestors().last().expect("a path is its own ancestor");
     let dir = manifest.parent().unwrap_or(anchor);
-    let Some(start) = dir.to_str() else {
+    let relative = dir.strip_prefix(anchor).expect("volume root is an ancestor");
+    let Some(start) = relative.to_str() else {
         return Err(WorkspaceError::NotUtf8 { dir: dir.to_owned() });
     };
+    #[cfg(windows)]
+    let normalized = start.replace('\\', "/");
+    #[cfg(windows)]
+    let start = normalized.as_str();
     let refused =
         |e: LayoutError<'_>| WorkspaceError::Layout { manifest: manifest.clone(), message: e.to_string() };
-    let mut layout = Layout::new(start.trim_start_matches('/'), alloc).map_err(refused)?.with_test_targets();
+    let mut layout = Layout::new(start, alloc).map_err(refused)?.with_test_targets();
     for _ in 0..PASSES {
         let needs = match layout.pass().map_err(refused)? {
             Pass::Done(units) => return Ok(packages(anchor, &units)),
@@ -172,12 +188,11 @@ fn packages(anchor: &Path, units: &Units<'_>) -> (PathBuf, Vec<Package>) {
             .filter_map(|d| {
                 let dir = match &d.source {
                     Source::Path(dir) => anchor.join(dir.as_str()),
-                    Source::Member(i) => anchor.join(units.members[*i].dir.as_str()),
                     // Read under `/`, only an absolute path leaves the anchor.
                     Source::Outside(path) => PathBuf::from(path.as_str()),
-                    Source::Registry { .. } | Source::Git { .. } => return None,
+                    Source::Member(_) | Source::Registry { .. } | Source::Git { .. } => return None,
                 };
-                Some((d.name.as_str().to_owned(), dir))
+                Some(dir)
             })
             .collect(); // alloc: the member's path dependencies, kept for the run
         Package {

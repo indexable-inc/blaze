@@ -37,6 +37,13 @@ fn metadata_ask_reads_cbindgens_line_and_refuses_what_it_does_not_read() {
     assert_eq!(refused(&["metadata", "--manifest-path", "a", "--manifest-path=b"]), Refused { at: 3, why: Why::Repeated });
     assert_eq!(refused(&["metadata", "extra"]), Refused { at: 1, why: Why::Positional });
     assert_eq!(refused(&["metadata", "--manifest-path"]), Refused { at: 1, why: Why::NoValue });
+    assert_eq!(refused(&["metadata", "--color", "--no-deps"]), Refused { at: 1, why: Why::NoValue });
+    assert_eq!(refused(&["metadata", "--color="]), Refused { at: 1, why: Why::NoValue });
+    assert_eq!(refused(&["metadata", "--color=bogus"]), Refused { at: 1, why: Why::UnknownFlag });
+    assert!(classify("cargo", &["metadata", "--color", "never"], alloc).is_ok());
+    assert_eq!(refused(&["metadata", "--manifest-path="]), Refused { at: 1, why: Why::NoValue });
+    let compact = classify("cargo", &["metadata", "-F=left\tright"], alloc).expect("joined features");
+    assert_eq!(compact.features.listed.as_slice(), ["left", "right"]);
     assert!(format!("{}", refused(&["metadata", "--config", "x=1"])).contains("argument 1"), "a refusal names its argument");
 
     // No `--format-version`: read, and cargo's warning is the answer's to write.

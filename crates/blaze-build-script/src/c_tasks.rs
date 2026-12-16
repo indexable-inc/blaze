@@ -52,7 +52,7 @@ use crate::instr::SearchKind;
 use crate::outputs::OutputsRef;
 
 /// The domain of every key here; a change to what a key covers takes the next number.
-pub const FORM: &str = "blaze-build-script c tasks 2";
+pub const FORM: &str = "blaze-build-script c tasks 3";
 
 /// Maximum depth of one dependency walk. Sibling branches consume no depth.
 pub const PATH_SETS: u32 = 4096;
@@ -252,9 +252,16 @@ pub struct GuestRoots<'g> {
 }
 
 impl<'g> GuestRoots<'g> {
+    /// Writers and readers of the same output are joined by exact spelling.
+    /// A second spelling would let an overwrite evade the plan's writer check.
+    fn output_file(&self, path: &str) -> bool {
+        self.root_of(path) == Some(GuestRoot::Out)
+            && path.strip_prefix(self.out).and_then(|rest| rest.strip_prefix('/')).is_some_and(crate::outputs::valid_output_name)
+    }
+
     /// The root `path` is under, or `None` (a host path, a relative one, or one with `..`).
     pub fn root_of<'b>(&self, path: &'b str) -> Option<GuestRoot<'b>> {
-        if !path.starts_with('/') || path.split('/').any(|part| part == "..") {
+        if !path.starts_with('/') || path.contains('\0') || path.split('/').any(|part| part == "..") {
             return None;
         }
         if under(path, self.out) {
@@ -369,7 +376,7 @@ const ADMITTED: &[&str] = &[
 /// Flags refused even under an admitted prefix: each reads or writes outside the task's roots,
 /// loads code, or takes a second configuration.
 const REFUSED: &[&str] = &[
-    "-fcrash-diagnostics-dir", "-fsave-optimization-record", "-mllvm", "-Wa,", "-Wl,", "-fmodules", "-fimplicit-module",
+    "-mllvm", "-fmodules", "-fimplicit-module",
     "-march=native", "-mcpu=native", "-mtune=native", "-target=native", "--target=native",
 ];
 
@@ -405,7 +412,10 @@ pub fn read<'a, 'b>(request: u32, state: u32, text: &'b str, roots: &GuestRoots<
 /// grain is the whole tree it starts (c_tasks_tree.rs). The one home of the names: the script
 /// sandbox keeps a tree request's folder and environment by it (outputs.rs `CTree`).
 pub fn is_tree(program: &str) -> bool {
-    matches!(name_of(program), "sh" | "make" | "gmake" | "cmake" | "perl")
+    let name = name_of(program);
+    // Both configure shells are deferred by probe::is_deferred_tool. The
+    // runner still requires the named tool's own grant and digest.
+    matches!(name, "sh" | "bash" | "cmake") || crate::probe::NATIVE_TOOLS.contains(&name)
 }
 
 /// A deferred spawn's argv as its record holds it: joined by NUL, each RELATIVE path argument
@@ -493,6 +503,10 @@ pub fn rooted(argv: &[&str], cwd: &str, out: &mut dyn core::fmt::Write) -> core:
 fn compile<'a, 'b>(request: u32, state: u32, driver: Driver, argv: &[&'b str], roots: &GuestRoots<'_>, alloc: Alloc<'a>) -> Result<Request<'a, 'b>, RequestError> {
     let refuse = |arg: usize, why: RequestWhy| RequestError { request, arg: arg as u32, why };
     let path = |at: usize, text: &'b str| -> Result<GuestRoot<'b>, RequestError> { roots.root_of(text).ok_or(refuse(at, RequestWhy::HostPath)) };
+    // Response expansion happens before the driver sees even an early probe flag.
+    if let Some(at) = argv.iter().position(|arg| arg.starts_with('@')) {
+        return Err(refuse(at, RequestWhy::UnknownFlag));
+    }
     let (mut object, mut output, mut source, mut lang) = (false, None, None, None);
     let mut args = GuardedVec::new_in(alloc);
     let mut searched = GuardedVec::new_in(alloc);
@@ -536,7 +550,10 @@ fn compile<'a, 'b>(request: u32, state: u32, driver: Driver, argv: &[&'b str], r
             _ => {
                 // Replay places the source last. A language switch after it would change
                 // which input the switch applies to.
+                // Replay strips these dependency options and supplies its own depfile.
+                let depfile = matches!(arg, "-MD" | "-MMD" | "-MP") || ["-MF", "-MT", "-MQ"].iter().any(|flag| arg.starts_with(*flag));
                 if (source.is_some() && arg.starts_with("-x"))
+                    || (!depfile && crate::c_tasks_probe::is_extra_output_flag(arg))
                     || REFUSED.iter().any(|refused| arg.starts_with(refused))
                     || crate::c_tasks_probe::is_host_dependent_flag(arg, argv.get(at + 1).copied())
                     || (!matches!(arg, "--sysroot" | "--target") && !ADMITTED.iter().any(|prefix| arg.starts_with(prefix)))
@@ -556,11 +573,17 @@ fn compile<'a, 'b>(request: u32, state: u32, driver: Driver, argv: &[&'b str], r
                     if value.is_empty() {
                         return Err(refuse(at + 1, RequestWhy::EmptyValue));
                     }
-                    if value.starts_with('@') {
+                    // A non-path value cannot be allowed to masquerade as a
+                    // driver option when replay filters depfile arguments.
+                    if !names_path && value.starts_with('-') {
                         return Err(refuse(at + 1, RequestWhy::UnknownFlag));
                     }
                     if names_path {
                         path(at + 1, value)?;
+                    } else if !matches!(flag, "-MT" | "-MQ") && value.split('=').any(|part| part.starts_with('/')) {
+                        // The native runner rewrites absolute fields to host paths.
+                        // They must never be injected into a literal macro value.
+                        return Err(refuse(at + 1, RequestWhy::HostPath));
                     }
                     if SEARCHING.contains(&flag) {
                         searched.push(value);
@@ -592,6 +615,9 @@ fn compile<'a, 'b>(request: u32, state: u32, driver: Driver, argv: &[&'b str], r
                 // Each `=`-separated absolute part (`-ffile-prefix-map=/a=/b`) is a guest path.
                 for part in arg.split('=').skip(1) {
                     if part.starts_with('/') {
+                        if arg.starts_with("-D") {
+                            return Err(refuse(at, RequestWhy::HostPath));
+                        }
                         path(at, part)?;
                     }
                 }
@@ -607,7 +633,8 @@ fn compile<'a, 'b>(request: u32, state: u32, driver: Driver, argv: &[&'b str], r
     let Some((output_at, output)) = output else {
         return Err(refuse(source_at, RequestWhy::OutputOutside));
     };
-    if path(output_at, output)? != GuestRoot::Out || output == roots.out || output.ends_with('/') {
+    path(output_at, output)?;
+    if !roots.output_file(output) {
         return Err(refuse(output_at, RequestWhy::OutputOutside));
     }
     let lang = match lang {
@@ -646,7 +673,7 @@ fn append<'a, 'b>(request: u32, argv: &[&'b str], roots: &GuestRoots<'_>) -> Res
         return Err(refuse(1, RequestWhy::ArOperation));
     }
     let Some(archive) = argv.get(2).copied() else { return Err(refuse(1, RequestWhy::NoValue)) };
-    if roots.root_of(archive) != Some(GuestRoot::Out) || archive == roots.out || archive.ends_with('/') {
+    if !roots.output_file(archive) {
         return Err(refuse(2, RequestWhy::OutputOutside));
     }
     if !append && !replace {
@@ -657,7 +684,7 @@ fn append<'a, 'b>(request: u32, argv: &[&'b str], roots: &GuestRoots<'_>) -> Res
         return Ok(Request::Probe { request });
     }
     for (at, member) in argv.iter().enumerate().skip(3) {
-        if roots.root_of(member) != Some(GuestRoot::Out) {
+        if !roots.output_file(member) {
             return Err(refuse(at, RequestWhy::HostPath));
         }
     }
@@ -1033,15 +1060,22 @@ pub fn pre_key_planted(
     compile_key(unit, source, compiler_key(toolchain, plant))
 }
 
-fn compiler_key(toolchain: &Toolchain<'_>, plant: impl Planted<CcKeyPlant>) -> ContentId {
+/// Object, process-tree and whole-crate lookups must all bind the environment
+/// supplied to clang, even when the recorded argv is unchanged.
+pub(crate) fn compiler_key(toolchain: &Toolchain<'_>, plant: impl Planted<CcKeyPlant>) -> ContentId {
     let mut hasher = Hasher::new(FORM);
     hasher
-        .part(b"object pre")
+        .part(b"compiler")
         .update(&[toolchain.kind as u8]);
     if !plant.has(CcKeyPlant::SkipCompilerIdInKey) {
         hasher.part(&toolchain.compiler);
     }
     hasher.part(toolchain.sdk).part(toolchain.target.as_bytes());
+    let env = crate::toolchain::DETERMINISTIC_SCRIPT_ENV;
+    hasher.update(&(env.len() as u64).to_le_bytes());
+    for (name, value) in env {
+        hasher.part(name.as_bytes()).part(value.as_bytes());
+    }
     hasher.finish()
 }
 
@@ -1278,14 +1312,21 @@ pub const AR_MAGIC: &[u8; 8] = b"!<arch>\n";
 /// member's data starts at a multiple of 8 from the archive's start, as Apple's `libtool`
 /// lays it; date, uid and gid 0, mode `644`; no symbol index (blaze-native indexes the
 /// members' own symbol tables and skips one). Equal members give equal bytes.
-pub fn write_archive(members: &[(&str, &[u8])], out: &mut blaze_own::cap::Vec<u8>) using alloc: Alloc<'_> {
+pub fn write_archive(members: &[(&str, &[u8])], out: &mut blaze_own::cap::Vec<u8>) -> Result<(), StoreFailed> using alloc: Alloc<'_> {
     out.clear();
     out.extend_from_slice(AR_MAGIC);
     for (name, bytes) in members {
         // The data starts at `out.len() + 60 + padded`; members start at even offsets.
-        let header_end = out.len() + 60;
-        let padded = (header_end + name.len() + 1).next_multiple_of(8) - header_end;
-        let size = padded + bytes.len();
+        let header_end = out.len().checked_add(60).ok_or(StoreFailed)?;
+        let data = header_end.checked_add(name.len()).and_then(|n| n.checked_add(1))
+            .and_then(|n| n.checked_next_multiple_of(8)).ok_or(StoreFailed)?;
+        let padded = data - header_end;
+        let size = padded.checked_add(bytes.len()).ok_or(StoreFailed)?;
+        // The decimal size occupies ten bytes. The BSD name length is
+        // smaller than that size and has thirteen bytes after its prefix.
+        if size as u64 > 9_999_999_999 || header_end.checked_add(size).is_none_or(|end| end >= isize::MAX as usize) {
+            return Err(StoreFailed);
+        }
         let mut head = [b' '; 60];
         put_field(&mut head[0..16], b"#1/", padded as u64);
         put_field(&mut head[16..28], b"", 0);
@@ -1297,12 +1338,13 @@ pub fn write_archive(members: &[(&str, &[u8])], out: &mut blaze_own::cap::Vec<u8
         head[59] = b'\n';
         out.extend_from_slice(&head);
         out.extend_from_slice(name.as_bytes());
-        out.resize(out.len() + (padded - name.len()), 0);
+        out.resize(data, 0);
         out.extend_from_slice(bytes);
         if size % 2 == 1 {
             out.push(b'\n');
         }
     }
+    Ok(())
 }
 
 /// `prefix` then `value` in decimal, left-aligned, padded with spaces.
@@ -1626,8 +1668,14 @@ pub fn archive<'a, 'b>(
         }
         let mut bodies = Scratch::with_capacity(members.len());
         for (_, file) in members.iter() {
+            if file.len >= 9_999_999_999 || file.len > isize::MAX as u64 {
+                return Err(TaskError::Store { package, what: "an object too large for an archive member" });
+            }
             let mut body = Scratch::new();
             area.read(*file, &mut body).map_err(|_| TaskError::Store { package, what: "an object's bytes" })?;
+            if body.len() as u64 != file.len {
+                return Err(TaskError::Store { package, what: "an object with a mismatched length" });
+            }
             bodies.push(body);
         }
         let mut named = Scratch::with_capacity(members.len());
@@ -1635,7 +1683,7 @@ pub fn archive<'a, 'b>(
             named.push((name, bodies[at].as_slice()));
         }
         let mut bytes = Scratch::new();
-        write_archive(&named, &mut bytes);
+        write_archive(&named, &mut bytes).map_err(|_| TaskError::Store { package, what: "an archive exceeding its format limits" })?;
         let file = area.put(&bytes).map_err(|_| TaskError::Store { package, what: "an archive's bytes" })?;
         store.put(key, &encode_file_record(file)).map_err(|_| TaskError::Store { package, what: "an archive" })?;
         Ok((Made { name: plan.name, file }, true))

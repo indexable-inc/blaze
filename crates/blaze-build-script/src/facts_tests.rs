@@ -284,7 +284,8 @@ fn facts_pkg_config_malformed_constraints_refused_by_name() {
 /// newline-delimited encoding stays injective.
 #[test]
 fn facts_pkg_config_newlines_refused_by_name() {
-    let cases: [(&[&str], &str); 5] = [
+    let cases: [(&[&str], &str); 6] = [
+        (&["--libs", "foo\0bar"], "foo\0bar"),
         (&["--libs", "foo\nbar"], "foo\nbar"),
         (&["--libs", "foo >= 1.0\n"], "foo >= 1.0\n"),
         (&["--version", "foo\nbar"], "foo\nbar"),
@@ -294,6 +295,55 @@ fn facts_pkg_config_newlines_refused_by_name() {
     for (args, bad) in cases {
         assert_eq!(refuse(args), FactRefused::PkgConfigArgs { arg: GuardedString::from_str_in(bad, Alloc::global()) }, "{args:?}");
     }
+}
+
+#[test]
+fn facts_preserve_host_abi_and_reject_ambiguous_targets() {
+    let pins = Pins { clang_version_text: "Target: x86_64-unknown-linux-gnux32\n", ..PINS };
+    let fact = Fact::RustcVersion { verbose: true };
+    let got = answer(&fact, &pins, Alloc::global()).expect("host with an ABI suffix");
+    assert!(got.stdout.as_str().contains("host: x86_64-unknown-linux-gnux32\n"));
+    let ambiguous = Pins { clang_version_text: "Target: aarch64-apple-darwin\nTarget: x86_64-unknown-linux-gnu\n", ..PINS };
+    assert_eq!(answer(&fact, &ambiguous, Alloc::global()), Err(FactRefused::RustcNoHost));
+    for bad in ["aarch64-unknown-linux-gnu\0", "aarch64-unknown-linux-gnu\r", "--verbose"] {
+        assert!(question("rustc", &["--print=target-features", "--target", bad]).is_none());
+    }
+}
+
+#[test]
+fn fact_shim_requires_searchable_probe_rows() {
+    use crate::fact_shim::{ShimError, decode_probes, encode_probes};
+    use crate::guarded::GuardedVec;
+    use crate::probe::{Row, Table};
+    let alloc = Alloc::global();
+    let mut empty = GuardedVec::new_in(alloc);
+    encode_probes("", &Table::EMPTY, &mut empty);
+    let (host, rows) = (with alloc = alloc { decode_probes(empty.as_slice()) }).expect("no-probe run");
+    assert!(host.is_empty() && rows.is_empty());
+    let first = Row { key: blaze_ids::ContentId([1; 32]), accepted: true };
+    for second in [
+        Row { key: blaze_ids::ContentId([0; 32]), accepted: true },
+        Row { accepted: false, ..first },
+    ] {
+        let mut bytes = GuardedVec::new_in(alloc);
+        encode_probes("aarch64-apple-darwin", &Table { rows: &[first, second] }, &mut bytes);
+        assert_eq!((with alloc = alloc { decode_probes(bytes.as_slice()) }).err(), Some(ShimError::Probes));
+    }
+}
+
+#[test]
+fn fact_shim_over_limit_request_leaves_the_existing_frame_unchanged() {
+    use crate::fact_shim::{MAX_RPC_ARGS, MAX_RPC_REQ_BYTES, RPC_TOKEN_LEN, ShimError, encode_probe_rpc_request};
+    use crate::guarded::GuardedVec;
+    let mut out = GuardedVec::new_in(Alloc::global());
+    out.push(42u8);
+    // The payload alone fills the cap, before length words and the header.
+    let data = [b'x'; MAX_RPC_REQ_BYTES / MAX_RPC_ARGS];
+    let arg = core::str::from_utf8(&data).expect("ASCII");
+    let args = [arg; MAX_RPC_ARGS];
+    let result = encode_probe_rpc_request(&[0; RPC_TOKEN_LEN], false, &args, &[], b"", &mut out);
+    assert_eq!(result, Err(ShimError::RpcRequest));
+    assert_eq!(out.as_slice(), &[42]);
 }
 
 /// `sw_vers -productVersion` / `-buildVersion` print the pins, one line; two options are not a

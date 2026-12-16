@@ -19,9 +19,8 @@
 
 #![blaze::sans_io]
 
-use std::sync::OnceLock;
-
 use blaze_ids::{ContentId, Hasher};
+use blaze_own::{OnceCell, OnceCellError, OnceCellOpts, Yield};
 
 use crate::env::Env;
 
@@ -78,20 +77,19 @@ pub enum RunnerKey<'k> {
     /// are the record's read list ([`crate::toolchain::headers_digest`]), not its key.
     ///
     /// `host_tools`: the host tools it is granted (D71, [`crate::host_tools`]), sorted by name,
-    /// each by the SHA-256 of its binary and its row's `runs_out_dir` grant (D112, rule 21);
-    /// none adds nothing, so the keys of native records without one stand.
+    /// each by the SHA-256 of its binary, its row's `runs_out_dir` grant (D112, rule 21)
+    /// and the pin table that supplies the remaining grants.
     Native { compiler: [u8; 32], target: &'k str, sysroot: &'k str, host_tools: &'k [HostToolKey<'k>] },
 }
 
-/// A granted host tool as the key sees it: its name, its binary's SHA-256 (never its path,
-/// which is the machine's) and its row's grant to start what the script wrote under OUT_DIR.
+/// One granted program's identity. Its pin policy is shared by all programs and
+/// hashed separately, so the local installation root never enters this row.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct HostToolKey<'k> {
     pub name: &'k str,
     pub digest: [u8; 32],
     /// The row's `runs_out_dir` ([`crate::host_tools::HostTool::runs_out_dir`]): it widens the
-    /// script's sandbox, so a row changed only there gives another key (D112, rule 21). Made
-    /// by [`HostToolKey::of`] from the row itself, so no caller can leave it out.
+    /// script's sandbox, so a row changed only there gives another key (D112, rule 21).
     pub runs_out_dir: bool,
 }
 
@@ -103,16 +101,58 @@ impl<'k> HostToolKey<'k> {
     }
 }
 
+// No scheduler capability in the key builder. With zero yield rounds a racing
+// reader can use its own identical digest while another reader publishes.
+struct NoPark;
+
+impl Yield for NoPark {
+    fn yield_now(&self) {
+        core::hint::spin_loop();
+    }
+}
+
+fn table_id(cell: &OnceCell<ContentId, NoPark>, hash: impl FnOnce() -> ContentId) -> ContentId {
+    if let Some(id) = cell.get() {
+        return *id;
+    }
+    let id = hash();
+    match cell.get_or_try_init(|| Ok::<_, core::convert::Infallible>(id)) {
+        Ok(published) => *published,
+        Err(OnceCellError::Stuck(_)) => id,
+        Err(OnceCellError::Failed(never)) => match never {},
+    }
+}
+
+/// Native scripts and deferred trees use the same host-tool policy. A change to a
+/// read grant, PATH placement or exported variable can change the result while
+/// leaving every binary byte intact. Both runners select rows from CLANG_JSON.
+pub(crate) fn host_tool_policy() -> ContentId {
+    static POLICY: OnceCell<ContentId, NoPark> =
+        OnceCell::new(OnceCellOpts { name: "host tool pins", yielder: NoPark, rounds: 0 });
+    table_id(&POLICY, || ContentId::of("blaze host tool pins 1", blaze_pins::CLANG_JSON.as_bytes()))
+}
+
+pub(crate) fn hash_host_tools(hasher: &mut Hasher, tools: &[HostToolKey<'_>]) {
+    hasher.update(&(tools.len() as u64).to_le_bytes());
+    if !tools.is_empty() {
+        hasher.id(&host_tool_policy());
+    }
+    for tool in tools {
+        hasher.part(tool.name.as_bytes()).part(&tool.digest).update(&[u8::from(tool.runs_out_dir)]);
+    }
+}
+
 /// The same target tables used by the native and traced `--print=cfg` handlers.
 pub const RUSTC_ANSWERS: &str = include_str!("../../../pins/answers/rustc.json");
 /// Additional cfg answers for targets defined by Blaze.
 pub const OWN_TARGET_ANSWERS: &str = include_str!("../../../pins/answers/own_targets.json");
 
 /// A script can explicitly query a triple other than HOST or TARGET. Bind every
-/// answer it can observe, hashing these immutable tables only once per process.
-fn print_answers() -> &'static ContentId {
-    static ID: OnceLock<ContentId> = OnceLock::new();
-    ID.get_or_init(|| {
+/// answer it can observe, caching the immutable tables' digest per process.
+fn print_answers() -> ContentId {
+    static ID: OnceCell<ContentId, NoPark> =
+        OnceCell::new(OnceCellOpts { name: "rustc print answers", yielder: NoPark, rounds: 0 });
+    table_id(&ID, || {
         let mut hasher = Hasher::new("blaze build-script rustc print answers 1");
         hasher
             .part(RUSTC_ANSWERS.as_bytes())
@@ -136,7 +176,8 @@ fn print_answers() -> &'static ContentId {
 /// 5: compiler probes (`cc-probe`) are recorded per probe in the script's read list instead of
 /// hashing the whole `pins/answers/clang.json` table into every script's base key.
 /// 6: target-specific Rust print answers and corrected deferred C probe routing.
-pub const DOMAIN: &str = "blaze v2 build-script run 6";
+/// 7: host-tool policy, deterministic process environment and stricter output parsing.
+pub const DOMAIN: &str = "blaze v2 build-script run 7";
 
 /// The base key.
 pub fn base(inputs: &KeyInputs<'_>, scratch: &mut crate::guarded::GuardedVec<'_, u8>) -> ContentId {
@@ -149,7 +190,7 @@ pub fn base(inputs: &KeyInputs<'_>, scratch: &mut crate::guarded::GuardedVec<'_,
         .part(&inputs.module)
         .part(scratch)
         .id(&inputs.answers)
-        .id(print_answers())
+        .id(&print_answers())
         .update(&[inputs.c_mode as u8])
         .update(&l.fuel.to_le_bytes())
         .update(&l.memory.to_le_bytes())
@@ -159,11 +200,9 @@ pub fn base(inputs: &KeyInputs<'_>, scratch: &mut crate::guarded::GuardedVec<'_,
         .update(&l.line.to_le_bytes());
     let RunnerKey::Native { compiler, target, sysroot, host_tools } = inputs.runner;
     hasher.part(b"native").part(&compiler).part(target.as_bytes()).part(sysroot.as_bytes());
-    if !host_tools.is_empty() {
-        hasher.part(b"host-tools").update(&(host_tools.len() as u64).to_le_bytes());
-        for tool in host_tools {
-            hasher.part(tool.name.as_bytes()).part(&tool.digest).update(&[tool.runs_out_dir as u8]);
-        }
+    hash_host_tools(&mut hasher, host_tools);
+    for (name, value) in crate::toolchain::DETERMINISTIC_SCRIPT_ENV {
+        hasher.part(name.as_bytes()).part(value.as_bytes());
     }
     hasher.finish()
 }

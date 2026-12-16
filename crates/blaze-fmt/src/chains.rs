@@ -517,14 +517,14 @@ impl<'a> Chain<'a> {
     }
 
     fn convert_try(expr: Cow<'a, ast::Expr>, context: &RewriteContext<'_>) -> Cow<'a, ast::Expr> {
-        if let ast::ExprKind::MacCall(mac) = &expr.kind
-            && context.config.use_try_shorthand()
-            && let Some(converted) = convert_try_mac(mac, context)
-        {
-            Cow::Owned(converted)
-        } else {
-            expr
+        if let ast::ExprKind::MacCall(mac) = &expr.kind {
+            if context.config.use_try_shorthand() {
+                if let Some(converted) = convert_try_mac(mac, context) {
+                    return Cow::Owned(converted);
+                }
+            }
         }
+        expr
     }
 }
 

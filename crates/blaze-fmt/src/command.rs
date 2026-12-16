@@ -26,62 +26,17 @@ use crate::workspace;
 /// Runs `blaze fmt` with `args`, the words after `fmt`, and returns its exit code. Workspaces
 /// are read, and each run takes its allocator, in `alloc`: the caller's, from its entry.
 pub fn main(args: Vec<String>, alloc: Alloc<'_>) -> i32 {
-    if !names_files(&args) {
-        return crate::cargo_fmt::main(args, alloc);
+    if names_files(&args) || picks_edition(&args) {
+        crate::cli::grouped(args, crate::cli::Sources::Named, false, alloc)
+    } else {
+        crate::cargo_fmt::main(args, alloc)
     }
-    if picks_edition(&args) {
-        return crate::cli::main(args, alloc);
-    }
-    let groups = match by_edition(&args, alloc) {
-        Ok(groups) => groups,
-        Err(EditionError::Input { path, error }) => {
-            eprintln!("error: blaze fmt: resolving {}: {error}", path.display());
-            return 1;
-        }
-        Err(EditionError::Workspace(error)) => {
-            eprintln!("error: blaze fmt: {error:#}");
-            return 1;
-        }
-    };
-    // The options, then each edition's files: one rustfmt run per edition, as
-    // cargo-fmt runs one per edition of the targets. The first failing run's code is the exit
-    // code, and every run happens.
-    let (before, after) = split_args(&args);
-    let rest: Vec<&str> = before // alloc: the command line without its files
-        .iter()
-        .filter(|word| !is_file(word))
-        .map(String::as_str)
-        .collect();
-    let mut code = 0;
-    for (edition, files) in groups {
-        // alloc: one command line per edition
-        let mut words: Vec<String> = rest.iter().map(|&it| it.to_owned()).collect();
-        if let Some(edition) = edition {
-            words.extend(["--edition".to_owned(), edition.number().to_string()]);
-        }
-        // Keep leading dashes in positional filenames out of getopts' option parser.
-        if !after.is_empty() {
-            words.push("--".to_owned());
-        }
-        words.extend(files);
-        let status = crate::cli::main(words, alloc);
-        if code == 0 {
-            code = status;
-        }
-    }
-    code
 }
 
 /// Whether `args` name source files before `--`. cargo-fmt takes no positional argument, and
 /// none of its values (a package, a manifest, a message format) ends in `.rs`.
 fn names_files(args: &[String]) -> bool {
     split_args(args).0.iter().any(|word| is_file(word))
-}
-
-/// In file mode every word after `--` is also a positional file, grouped once.
-fn files_of(args: &[String]) -> impl Iterator<Item = &str> {
-    let (before, after) = split_args(args);
-    before.iter().filter(|word| is_file(word)).chain(after.iter().skip(1)).map(String::as_str)
 }
 
 /// Keep the separator at the start of the second slice when present.
@@ -109,16 +64,21 @@ enum EditionError {
     Workspace(FmtError),
 }
 
-/// The files `args` name, grouped by the edition of the package each belongs to
+/// The input files grouped by the edition of the package each belongs to
 /// (`None`: in no package), in a fixed order.
-fn by_edition(
-    args: &[String],
+pub(crate) fn by_edition<'a>(
+    files: impl Iterator<Item = &'a String>,
     alloc: Alloc<'_>,
-) -> Result<BTreeMap<Option<Edition>, Vec<String>>, EditionError> {
+) -> std::io::Result<BTreeMap<Option<Edition>, Vec<String>>> {
     let mut packages = Packages::default();
     let mut groups: BTreeMap<Option<Edition>, Vec<String>> = BTreeMap::new();
-    for file in files_of(args) {
-        let edition = packages.edition_of(Path::new(file), alloc)?;
+    for file in files {
+        let edition = packages.edition_of(Path::new(file), alloc).map_err(|error| match error {
+            EditionError::Input { path, error } => std::io::Error::new(
+                error.kind(), format!("blaze fmt: resolving {}: {error}", path.display()),
+            ),
+            EditionError::Workspace(error) => std::io::Error::other(error),
+        })?;
         groups.entry(edition).or_default().push(file.to_owned()); // alloc: the file's name
     }
     Ok(groups)
@@ -162,7 +122,12 @@ impl Packages {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(EditionError::Input { path: file.to_owned(), error }),
         };
-        let Some(manifest) = file.parent().and_then(workspace::nearest_manifest) else {
+        let Some(dir) = file.parent() else {
+            return Ok(None);
+        };
+        let Some(manifest) = workspace::nearest_manifest(dir).map_err(|error| {
+            EditionError::Workspace(FmtError::Workspace { manifest: dir.join("Cargo.toml"), error })
+        })? else {
             return Ok(None);
         };
         let members = self.members(&manifest, alloc).map_err(EditionError::Workspace)?;
@@ -233,8 +198,16 @@ mod tests {
         assert!(!names_files(&words("--manifest-path a/Cargo.toml")));
         assert!(!names_files(&[]));
         let line = words("--check a.rs --config x=1 b.rs -- c.rs -d.rs");
-        let named: Vec<&str> = files_of(&line).collect();
-        assert_eq!(named, ["a.rs", "b.rs", "c.rs", "-d.rs"]);
+        let schema = crate::cli::make_opts();
+        let parsed = schema.parse(line).unwrap();
+        assert_eq!(parsed.free, ["a.rs", "b.rs", "c.rs", "-d.rs"]);
+        let line = words("--config-path config.rs a.rs build -- --check");
+        let parsed = schema.parse(line).unwrap();
+        assert_eq!(parsed.opt_str("config-path").as_deref(), Some("config.rs"));
+        assert_eq!(parsed.free, ["a.rs", "build", "--check"]);
+        let parsed = schema.parse(words("-h config a.rs")).unwrap();
+        assert_eq!(parsed.opt_str("h").as_deref(), Some("config"));
+        assert_eq!(parsed.free, ["a.rs"]);
     }
 
     #[test]

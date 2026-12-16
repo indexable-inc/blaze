@@ -198,3 +198,30 @@ fn a_reader_without_read_link_is_refused_by_name() {
     let mut copy = with alloc = alloc { Served::new(TEMPO_LIKE, 100) };
     assert!(matches!(porcelain(&mut NoLinks(&mut copy), alloc), Err(Refused::LinkUnread(LinkUnread::ReaderCannot))));
 }
+
+#[test]
+fn a_sibling_before_the_slash_cannot_hide_a_changed_subtree() {
+    use crate::git_objects::{CoveredSince, Gen, Made, StatusPlant, status_after};
+    let alloc = blaze_own::testing::heap().alloc();
+    let nodes = [("a-b", Node::File(b"x")), ("a/c", Node::File(b"y")), ("z", Node::File(b"z"))];
+    with alloc = alloc {
+        let mut files = Served::new(nodes, 100);
+        let start = Gen { journal: [0; 24], at: 1 };
+        let old = status_after(None, None, false, false, ".git", ".git", "", |_, _| Ok(TREE), start, &mut files, StatusPlant::None).unwrap();
+        files.nodes[1].1 = Node::File(b"changed");
+        let covered = CoveredSince::replayed(start, &["a"]);
+        let now = Gen { at: 2, ..start };
+        let new = status_after(Some(&old.answer), Some(&covered), false, false, ".git", ".git", "", |_, _| Ok(TREE), now, &mut files, StatusPlant::None).unwrap();
+        assert_eq!(new.made, Made::Incremental { regions: 1 });
+        assert_eq!(new.answer.text.as_str(), " M a/c\n");
+    }
+}
+
+#[test]
+fn binary_search_requires_a_strictly_sorted_index() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut nodes = TEMPO_LIKE;
+    nodes.swap(1, 2);
+    let mut files = with alloc = alloc { Served::new(nodes, 100) };
+    assert!(matches!(porcelain(&mut files, alloc), Err(Refused::IndexMalformed { .. })));
+}

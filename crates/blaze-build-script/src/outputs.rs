@@ -91,10 +91,11 @@ use crate::instr::{self, Instr, Line, LinkTo, Malformed, OutputError, OutputLimi
 
 /// The record's layout word: `bzbsout` and the layout's number. `bzbsout5` added the stored
 /// files, `bzbsout6` the C inputs, `bzbsout7` the process trees' folder and environment
-/// ([`CTree`]); a `bzbsout6` record is another layout ([`RecordError::Layout`]) and the run key
+/// ([`CTree`]), `bzbsout8` the control-byte note and stricter directive parsing.
+/// Earlier records have another layout ([`RecordError::Layout`]) and the run key
 /// holds this word (`key.rs`), so an old home's records are never found and are made again
 /// (rule 26).
-pub const LAYOUT: u64 = u64::from_le_bytes(*b"bzbsout7");
+pub const LAYOUT: u64 = u64::from_le_bytes(*b"bzbsout8");
 
 /// The domain of [`snap_digest`].
 pub const SNAP_DOMAIN: &str = "blaze build-script c input 1";
@@ -306,7 +307,7 @@ impl NoteKind {
 
     fn from_code(code: u8) -> Option<NoteKind> {
         use Malformed::*;
-        const ALL: [Malformed; 9] = [NoValue, NotUtf8, Cfg, Env, LinkSearch, LinkLib, LinkArgBin, Metadata, Flags];
+        const ALL: [Malformed; 10] = [NoValue, NotUtf8, Cfg, Env, LinkSearch, LinkLib, LinkArgBin, Metadata, Flags, Control];
         match code {
             0 => Some(NoteKind::Unknown),
             n => ALL.get(usize::from(n) - 1).copied().map(NoteKind::Malformed),
@@ -435,6 +436,13 @@ impl<'a> Outputs<'a> {
     fn parse_output(output: &[u8], out_dir: &str, limits: OutputLimits) -> Result<Self, OutputError> using alloc: Alloc<'a> {
         let mut out = Self::empty(out_dir);
         for (at, line) in instr::lines(output, limits)? {
+            // Dropping a damaged directive as a note could suppress a cargo::error.
+            if matches!(line, Line::Malformed { why: Malformed::Control, .. }) {
+                return Err(OutputError::Control { line: at });
+            }
+            if matches!(line, Line::Malformed { why: Malformed::NotUtf8, .. }) {
+                return Err(OutputError::NotUtf8 { line: at });
+            }
             let at = u32::try_from(at).unwrap_or(u32::MAX);
             match line {
                 Line::Plain => {}
@@ -443,7 +451,13 @@ impl<'a> Outputs<'a> {
                     for flag in instr::flags(value) {
                         match flag {
                             Ok(instr) => out.take(instr),
-                            Err(why) => out.notes.push(Note { line: at, kind: NoteKind::Malformed(why), key: GuardedString::from_str("rustc-flags") }),
+                            Err(why) => {
+                                // Retain the parsed prefix for diagnostics, but never
+                                // report a successful run with only some of its flags.
+                                out.notes.push(Note { line: at, kind: NoteKind::Malformed(why), key: GuardedString::from_str("rustc-flags") });
+                                out.errors.push(GuardedString::from_str("invalid rustc-flags directive: expected -l NAME or -L PATH"));
+                                break;
+                            }
                         }
                     }
                 }
@@ -716,6 +730,16 @@ impl<'b> Cursor<'b> {
         core::str::from_utf8(self.take(len)?).map_err(|_| RecordError::NotUtf8 { at })
     }
 
+    /// A field printed in one instruction, never a NUL-separated request.
+    fn field(&mut self) -> Result<&'b str, RecordError> {
+        let at = self.at;
+        let text = self.text()?;
+        if !instr::valid_field(text) {
+            return Err(RecordError::Kind { at });
+        }
+        Ok(text)
+    }
+
     fn blob(&mut self) -> Result<&'b [u8], RecordError> {
         let at = self.at;
         let len = usize::try_from(self.u64()?).map_err(|_| RecordError::Short { at })?;
@@ -808,34 +832,59 @@ pub(crate) enum Entry<'b> {
 pub(crate) fn entry<'b>(section: usize, cur: &mut Cursor<'b>) -> Result<Entry<'b>, RecordError> {
     Ok(match section {
         0 => {
-            let name = cur.text()?;
+            let name = cur.field()?;
             let at = cur.at;
-            match cur.u8()? {
-                0 => Entry::Cfg(name, None),
-                1 => Entry::Cfg(name, Some(cur.text()?)),
+            let value = match cur.u8()? {
+                0 => None,
+                1 => Some(cur.field()?),
                 _ => return Err(RecordError::Kind { at }),
+            };
+            if !instr::valid_cfg(name, value) {
+                return Err(RecordError::Kind { at });
             }
+            Entry::Cfg(name, value)
         }
-        1 | 3 | 7 | 8 | 11 => Entry::Text(cur.text()?),
-        2 | 6 => Entry::Pair(cur.text()?, cur.text()?),
+        1 | 7 | 8 => Entry::Text(cur.field()?),
+        3 => {
+            let at = cur.at;
+            let library = cur.field()?;
+            if library.is_empty() {
+                return Err(RecordError::Kind { at });
+            }
+            Entry::Text(library)
+        }
+        11 => Entry::Text(cur.text()?),
+        2 | 6 => {
+            let at = cur.at;
+            let name = cur.field()?;
+            if name.is_empty() || name.contains('=') {
+                return Err(RecordError::Kind { at });
+            }
+            Entry::Pair(name, cur.field()?)
+        }
         4 => {
             let at = cur.at;
             let kind = SearchKind::from_u8(cur.u8()?).ok_or(RecordError::Kind { at })?;
-            Entry::Search(kind, cur.text()?)
+            let path = cur.field()?;
+            if path.is_empty() {
+                return Err(RecordError::Kind { at });
+            }
+            Entry::Search(kind, path)
         }
         5 => {
             let at = cur.at;
             let to = cur.u8()?;
-            if to > 6 {
+            let bin = cur.field()?;
+            if to > 6 || (to == 3) == bin.is_empty() || bin.contains('=') {
                 return Err(RecordError::Kind { at });
             }
-            Entry::Arg(to, cur.text()?, cur.text()?)
+            Entry::Arg(to, bin, cur.field()?)
         }
         9 => {
             let line = cur.u32()?;
             let at = cur.at;
             let kind = NoteKind::from_code(cur.u8()?).ok_or(RecordError::Kind { at })?;
-            Entry::Note(line, kind, cur.text()?)
+            Entry::Note(line, kind, cur.field()?)
         }
         _ => Entry::File(cur.text()?, cur.blob()?),
     })
@@ -850,7 +899,7 @@ impl<'b> OutputsRef<'b> {
         }
         let at = cur.at;
         let out_dir = cur.text()?;
-        if !out_dir.starts_with('/') || out_dir.contains('\0') {
+        if !out_dir.strip_prefix('/').is_some_and(valid_output_name) {
             return Err(RecordError::OutDir { at });
         }
         let mut starts = [(0, 0); SECTIONS];
@@ -911,13 +960,15 @@ impl<'b> OutputsRef<'b> {
         for _ in 0..n {
             let at = cur.at;
             let tree = c_tree_entry(bytes, &mut cur)?;
-            if tree.request >= starts[11].1 || last_request.is_some_and(|last| last >= tree.request) || !tree.cwd.starts_with('/') || tree.cwd.contains('\0') {
+            if tree.request >= starts[11].1 || last_request.is_some_and(|last| last >= tree.request)
+                || !(tree.cwd == "/" || tree.cwd.strip_prefix('/').is_some_and(valid_output_name))
+            {
                 return Err(RecordError::CInput { at });
             }
             last_request = Some(tree.request);
             let mut last_name: Option<&str> = None;
             for (name, value) in tree.env() {
-                if name.contains('\0') || value.contains('\0') || last_name.is_some_and(|last| last >= name) {
+                if name.is_empty() || name.contains('=') || name.contains('\0') || value.contains('\0') || last_name.is_some_and(|last| last >= name) {
                     return Err(RecordError::CInput { at });
                 }
                 last_name = Some(name);

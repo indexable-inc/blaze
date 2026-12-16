@@ -1,4 +1,4 @@
-//! `blaze-pack`: content-addressed source pack records (`BLZFPK04`), zero-copy [`PackView`],
+//! `blaze-pack`: content-addressed source pack records (`BLZFPK05`), zero-copy [`PackView`],
 //! [`pack::Builder`], canonical tree listing rules ([`tree`]), [`Blake3`], and lock-to-source
 //! [`plan`] (`SourceId`, `Plan`, `Unit`, `Skip`).
 //!

@@ -111,6 +111,11 @@ impl<'a> Env<'a> {
     /// A native input given (native-inputs.md): `var` set to `guest`, the input's mount
     /// (`/native/<name>`), in its sorted place, so it is in the key as every variable is.
     pub fn give_native<'v>(&mut self, var: &'v str, guest: &str, alloc: Alloc<'a>) -> Result<(), VarTaken<'v>> {
+        // These names belong to the jobserver even before for_run installs them.
+        // Accepting them would key one mount and pass another value to the script.
+        if matches!(var, "NUM_JOBS" | "CARGO_MAKEFLAGS") {
+            return Err(VarTaken { var });
+        }
         match self.vars.binary_search_by(|(n, _)| n.as_str().cmp(var)) {
             Ok(_) => Err(VarTaken { var }),
             Err(at) => {
@@ -219,20 +224,28 @@ fn shout(out: &mut CapString, name: &str) using alloc: Alloc<'_> {
     }
 }
 
-/// The 16 hex digits naming a configuration in `OUT_DIR`'s path: of the package's name and
-/// version, the features and the target and its cfgs.
-fn config(given: &Given<'_, '_>) -> [u8; 16] {
-    let mut hasher = Hasher::new("blaze v2 build-script out-dir 1");
-    hasher.part(given.package.name.as_bytes()).part(given.package.version.as_bytes()).part(given.target.as_bytes());
+/// The 16 hex digits naming a configuration in `OUT_DIR`'s path. Frame features
+/// and cfgs separately and use the guest root so host checkout paths stay private.
+fn config<'a>(given: &Given<'_, '_>, digits: &'a mut [u8; 16]) -> &'a str {
+    let mut hasher = Hasher::new("blaze v2 build-script out-dir 2");
+    hasher
+        .part(given.package.name.as_bytes())
+        .part(given.package.version.as_bytes())
+        .part(given.seen.mount().as_bytes())
+        .part(given.seen.folder().as_bytes())
+        .part(given.host.as_bytes())
+        .part(given.target.as_bytes())
+        .update(&(given.features.len() as u64).to_le_bytes());
     for feature in given.features {
         hasher.part(feature.as_bytes());
     }
+    hasher.update(&(given.target_cfg.len() as u64).to_le_bytes());
     for atom in given.target_cfg {
         hasher.part(atom.name.as_bytes()).opt_part(atom.value.as_ref().map(|v| v.as_bytes()));
     }
     let id = hasher.finish();
     let Some(first) = id.0.first_chunk::<8>() else { unreachable!("a content id is 32 bytes") };
-    blaze_hex::encode_array(first)
+    blaze_hex::encode_array_str(first, digits)
 }
 
 /// `major.minor.patch[-pre][+build]` split as Cargo's `CARGO_PKG_VERSION_*` give it.
@@ -282,13 +295,14 @@ fn build_env<'a>(given: &Given<'_, '_>) -> Env<'a> using alloc: Alloc<'a> {
     while at < cfg.len() {
         let cfg_name = cfg[at].name.as_str();
         let mut end = at;
+        let mut separator = "";
         text.0.clear();
         while end < cfg.len() && cfg[end].name.as_str() == cfg_name {
             if let Some(value) = &cfg[end].value {
-                if !text.0.is_empty() {
-                    text.0.push(',');
-                }
+                // An empty string is a value too, including in the first position.
+                text.0.push_str(separator);
                 text.0.push_str(value);
+                separator = ",";
             }
             end += 1;
         }
@@ -301,12 +315,11 @@ fn build_env<'a>(given: &Given<'_, '_>) -> Env<'a> using alloc: Alloc<'a> {
         at = end;
     }
 
-    let config = config(given);
     text.0.clear();
     text.0.push_str("/target/debug/build/");
     text.0.push_str(given.package.name);
     text.0.push('-');
-    text.0.push_str(core::str::from_utf8(&config).unwrap_or(""));
+    text.0.push_str(config(given, &mut [0; 16]));
     text.0.push_str("/out");
     set("OUT_DIR", text.0.as_str());
     set("TARGET", given.target);

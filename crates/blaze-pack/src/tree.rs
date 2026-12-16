@@ -9,7 +9,7 @@
 
 use core::fmt;
 
-use blaze_own::{Alloc, AllocFailure, String, Vec};
+use blaze_own::{Alloc, AllocFailure, FixedString, String, Vec};
 use blaze_text::{Put, Show, Writes as _};
 
 use crate::{Blake3, Cut};
@@ -207,14 +207,19 @@ impl Name<'_, '_> {
 
 /// Checks every canonical tree rule over `entries` (already sorted by path bytes).
 pub fn check_in<'a>(entries: &[TreeEntry<'_>], alloc: Alloc<'a>) -> Result<(), TreeProblem> {
+    let mut previous = None;
     for entry in entries {
         let why = bad_path(entry.path).or_else(|| {
             (entry.kind == Kind::Submodule && entry.len != 20)
                 .then_some("is a submodule whose length is not 20 bytes")
+        }).or_else(|| {
+            previous.is_some_and(|path: &str| path > entry.path)
+                .then_some("is out of byte order")
         });
         if let Some(why) = why {
             return Err(TreeProblem::Path { path: Cut::of(entry.path.as_bytes()), why });
         }
+        previous = Some(entry.path);
     }
     let mut names: Vec<Name<'_, 'a>, Alloc<'a>> =
         Vec::try_with_capacity_in(entries.len(), alloc).map_err(TreeProblem::Alloc)?;
@@ -255,32 +260,27 @@ pub fn listing_in<'a>(
     check_in(entries, alloc)?;
     let mut out = String::new_in(alloc);
     out.try_push_str(HEADER).map_err(TreeProblem::Alloc)?;
-    let mut len_buf = [0u8; 20];
     for entry in entries.iter() {
-        out.try_push_str(entry.kind.name()).map_err(TreeProblem::Alloc)?;
-        out.try_push(' ').map_err(TreeProblem::Alloc)?;
-        let hex = entry.blake3.hex();
-        out.try_push_str(hex.as_str()).map_err(TreeProblem::Alloc)?;
-        out.try_push(' ').map_err(TreeProblem::Alloc)?;
-        let len_str = format_u64(entry.len, &mut len_buf);
-        out.try_push_str(len_str).map_err(TreeProblem::Alloc)?;
-        out.try_push(' ').map_err(TreeProblem::Alloc)?;
-        out.try_push_str(entry.path).map_err(TreeProblem::Alloc)?;
-        out.try_push('\n').map_err(TreeProblem::Alloc)?;
+        with_entry_parts(entry, |parts| {
+            parts.into_iter().try_for_each(|part| out.try_push_str(part))
+        }).map_err(TreeProblem::Alloc)?;
     }
     Ok(out.into_bytes())
 }
 
-fn format_u64(mut n: u64, buf: &mut [u8; 20]) -> &str {
-    if n == 0 {
-        buf[19] = b'0';
-        return core::str::from_utf8(&buf[19..]).unwrap_or("0");
-    }
-    let mut i = 20;
-    while n > 0 {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-    }
-    core::str::from_utf8(&buf[i..]).unwrap_or("0")
+/// One encoding for both the listing and the zero-copy reader's tree digest.
+fn with_entry_parts<R>(entry: &TreeEntry<'_>, emit: impl FnOnce([&str; 8]) -> R) -> R {
+    let hex = entry.blake3.hex();
+    // u64::MAX is twenty decimal digits.
+    let mut len = FixedString::<20>::new();
+    len.int(entry.len);
+    emit([entry.kind.name(), " ", hex.as_str(), " ", len.as_str(), " ", entry.path, "\n"])
+}
+
+pub(crate) fn hash_entry(hasher: &mut blaze_ids::b3::Hasher, entry: &TreeEntry<'_>) {
+    with_entry_parts(entry, |parts| {
+        for part in parts {
+            hasher.update(part.as_bytes());
+        }
+    });
 }

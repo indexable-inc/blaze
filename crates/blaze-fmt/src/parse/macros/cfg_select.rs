@@ -55,6 +55,7 @@ fn parse_items_from_cfg_select_inner<'a>(
         }
 
         super::parse_cfg_block(&mut parser, &mut items, super::CfgMacro::Select)?;
+        parser.eat(exp!(Comma));
         if parser.eat(exp!(Eof)) {
             break;
         }
@@ -133,35 +134,26 @@ impl CfgSelectArm {
         // 2. It doesn't have a label
         // 3. It isn't an unsafe block
         // 4. It doesn't have any attributes
-        match &self.expr.kind {
-            ast::ExprKind::Block(b, label)
-                if b.stmts.len() == 1
-                    && label.is_none()
-                    && !is_unsafe_block(b)
-                    && self.expr.attrs.is_empty() =>
-            {
-                match &b.stmts[0].kind {
-                    // This is where we check that the inner block's statement is also a block
-                    ast::StmtKind::Expr(e) if matches!(e.kind, ast::ExprKind::Block(..)) => {
-                        let pre_span = b.span.shrink_to_lo().between(e.span());
-                        let pre_snippet = context.snippet(pre_span).trim();
-
-                        let post_span = e.span().shrink_to_hi().between(b.span.shrink_to_hi());
-                        let post_snippet = context.snippet(post_span).trim();
-
-                        if !contains_comment(pre_snippet) && !contains_comment(post_snippet) {
-                            // To prevent comment loss between the blocks we only want to return
-                            // the inner block if there aren't any pre / post comments.
-                            Some(e)
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
+        let ast::ExprKind::Block(b, None) = &self.expr.kind else {
+            return None;
+        };
+        if b.stmts.len() != 1 || is_unsafe_block(b) || !self.expr.attrs.is_empty() {
+            return None;
         }
+        let ast::StmtKind::Expr(e) = &b.stmts[0].kind else {
+            return None;
+        };
+        if !matches!(e.kind, ast::ExprKind::Block(..)) {
+            return None;
+        }
+        let pre = b.span.shrink_to_lo().between(e.span());
+        let post = e.span().shrink_to_hi().between(b.span.shrink_to_hi());
+        if contains_comment(context.snippet_provider.span_to_snippet(pre)?)
+            || contains_comment(context.snippet_provider.span_to_snippet(post)?)
+        {
+            return None;
+        }
+        Some(e)
     }
 }
 
@@ -210,8 +202,11 @@ fn parse_cfg_select_arms_inner(psess: &ParseSess, ts: &TokenStream) -> Option<Ve
             return None;
         };
 
+        let braced = parser.prev_token.kind == TokenKind::CloseBrace;
         let trailing_comma = if parser.eat(exp!(Comma)) {
             Some(parser.prev_token.span)
+        } else if !braced && parser.token.kind != TokenKind::Eof {
+            return None;
         } else {
             None
         };
@@ -223,6 +218,19 @@ fn parse_cfg_select_arms_inner(psess: &ParseSess, ts: &TokenStream) -> Option<Ve
             trailing_comma,
         };
 
+        // The double-block rewrite emits only the predicate and body, and
+        // reconstructs the arrow and comma. Keep comments in these gaps.
+        let file = psess.span_to_file_contents(arm.arrow.span);
+        let gap = arm.predicate.span().between(arm.expr.span());
+        if !matches!(file.snippet(gap), Ok(text) if !contains_comment(text)) {
+            return None;
+        }
+        if let Some(comma) = arm.trailing_comma {
+            let gap = arm.expr.span().between(comma);
+            if !matches!(file.snippet(gap), Ok(text) if !contains_comment(text)) {
+                return None;
+            }
+        }
         cfg_select_predicates.push(arm);
     }
     Some(cfg_select_predicates)
