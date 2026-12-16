@@ -1,0 +1,37 @@
+{
+  "crate": "blaze-effects",
+  "status": "dirty",
+  "wave": 1,
+  "last_pr": 3879,
+  "fixed": [
+    {
+      "pr": 3879,
+      "lane": "H13",
+      "severity": "P0",
+      "summary": "Fix IEEE float equality folding soundness in effect scan",
+      "mechanism": "Prevented unsound NaN/-0.0 float equality folding in scan.rs with regression tests.",
+      "files": [
+        "crates/blaze-effects/src/scan.rs",
+        "crates/blaze-effects/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P1",
+      "summary": "Eliminate O(N^2) push_sub cliff in blaze-effects (H45)",
+      "files": [
+        "crates/blaze-effects/src/"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": false,
+    "split_candidates": [],
+    "notes": "Severs dependency on blaze-typeck once blaze-air is extracted out of blaze-typeck."
+  },
+  "conclusions": [
+    "Float equality folding respects NaN/-0.0 semantics in scan.rs (#3879)."
+  ]
+}

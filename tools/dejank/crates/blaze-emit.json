@@ -1,0 +1,55 @@
+{
+  "crate": "blaze-emit",
+  "status": "dirty",
+  "wave": 1,
+  "last_pr": 3868,
+  "fixed": [
+    {
+      "pr": 3865,
+      "lane": "H7B",
+      "severity": "P0",
+      "summary": "Preserve AArch64 C-ABI pair spill across x7/[sp] and forbid volatile libc bulk lowering",
+      "mechanism": "Enforced split register/stack spill lowering in direct_isel and explicit non-volatile proof gate before libc bulk memop lowering in pass.",
+      "files": [
+        "crates/blaze-emit/src/opt/direct_isel.rs",
+        "crates/blaze-emit/src/pass.rs"
+      ]
+    },
+    {
+      "pr": 3868,
+      "lane": "H5",
+      "severity": "P0",
+      "summary": "Fix misel i128/vector bitcast and splat lowering, mra X0 ret pass-through liveness, 32 MiB frame cap, and quadratic abi/mra cliffs",
+      "mechanism": "Corrected i128 vector bitcast/splat selection in misel, preserved X0 return pass-through liveness in mra/mra_chordal/mra_fast, capped stack frame allocation at 32 MiB in frame, and linearized opt/abi passes.",
+      "files": [
+        "crates/blaze-emit/src/opt/abi.rs",
+        "crates/blaze-emit/src/opt/misel.rs",
+        "crates/blaze-emit/src/opt/mra.rs",
+        "crates/blaze-emit/src/opt/mra_chordal.rs",
+        "crates/blaze-emit/src/opt/mra_fast.rs",
+        "crates/blaze-emit/src/pass/frame.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P1",
+      "summary": "Wave-2 emit pass, encoder, and regalloc de-jank audit (H30)",
+      "files": [
+        "crates/blaze-emit/src/"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": false,
+    "split_candidates": [
+      "blaze-bpg2"
+    ],
+    "notes": "blaze-bpg2 extraction out of blaze-emit is in flight in lane H14."
+  },
+  "conclusions": [
+    "AArch64 C-ABI x7/[sp] pair spill and volatile bulk lowering prohibition are enforced by construction (#3865).",
+    "Stack frame sizing is hard-capped at 32 MiB in pass/frame.rs (#3868)."
+  ]
+}

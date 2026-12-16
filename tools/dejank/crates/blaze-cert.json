@@ -1,0 +1,28 @@
+{
+  "crate": "blaze-cert",
+  "status": "dirty",
+  "wave": 1,
+  "last_pr": 3870,
+  "fixed": [
+    {
+      "pr": 3870,
+      "lane": "H7A",
+      "severity": "P0",
+      "summary": "Seal all k-induction base LRAT certificates 0..k in coind_cegis and pcc",
+      "mechanism": "Emitted and checked base-case LRAT certificates across all steps 0..k in coind_cegis.rs and pcc.rs.",
+      "files": [
+        "crates/blaze-cert/src/coind_cegis.rs",
+        "crates/blaze-cert/src/pcc.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Pending Wave-2 formal/check audit (H35)."
+  },
+  "conclusions": [
+    "k-induction certificate verification checks every base step 0..k (#3870)."
+  ]
+}

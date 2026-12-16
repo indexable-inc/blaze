@@ -1,0 +1,28 @@
+{
+  "crate": "syntax-tree",
+  "status": "dirty",
+  "wave": 2,
+  "last_pr": 3881,
+  "fixed": [
+    {
+      "pr": 3881,
+      "lane": "H18",
+      "severity": "P1",
+      "summary": "Replace recursive cursor/view traversal with iterative traversal",
+      "mechanism": "Converted cursor and view traversals to explicit iterative loops to eliminate stack overflow risk on deeply nested syntax trees.",
+      "files": [
+        "crates/syntax-tree/src/cursor.rs",
+        "crates/syntax-tree/src/view.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean low-level green/red tree crate; pending clean sign-off."
+  },
+  "conclusions": [
+    "Cursor and view traversals in syntax-tree are iterative and stack-safe (#3881)."
+  ]
+}

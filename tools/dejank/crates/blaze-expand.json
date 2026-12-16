@@ -1,0 +1,39 @@
+{
+  "crate": "blaze-expand",
+  "status": "dirty",
+  "wave": 1,
+  "last_pr": 3876,
+  "fixed": [
+    {
+      "pr": 3876,
+      "lane": "H9",
+      "severity": "P0",
+      "summary": "Fix literal suffix_len matching and committed arm transcription fallthrough errors",
+      "mechanism": "Preserved exact literal suffix_len in rules matcher and stopped committed arms from falling through silently during transcription.",
+      "files": [
+        "crates/blaze-expand/src/rules/linear.rs",
+        "crates/blaze-expand/src/rules/matcher.rs",
+        "crates/blaze-expand/src/rules/mod.rs",
+        "crates/blaze-expand/src/rules/oracle_tests.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P0",
+      "summary": "Resolve 8 ranked Wave-2 P0/P1 bugs in blaze-expand (H26)",
+      "files": [
+        "crates/blaze-expand/src/"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "8 ranked P0/P1s active in H26."
+  },
+  "conclusions": [
+    "Macro literal suffix_len matching and committed-arm transcription fallthrough are fixed and oracle-tested (#3876)."
+  ]
+}

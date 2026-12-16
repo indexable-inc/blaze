@@ -1,0 +1,42 @@
+{
+  "crate": "blaze-cas",
+  "status": "dirty",
+  "wave": 1,
+  "last_pr": 3878,
+  "fixed": [
+    {
+      "pr": 3878,
+      "lane": "H6",
+      "severity": "P0",
+      "summary": "Fix snapshot grace/crash-tail, format bounds/magic/manifest checks, BLPSDIR2 checkpoint/delta predecessor binding, and O(N log N) stale unchecked pruning",
+      "mechanism": "Enforced broken/ready + dual monotonic/wall GRACE_NS unlink protection in snapshot.rs, hardened format.rs slot/segment/entry/manifest invariants, bound Checkpoint/Delta predecessor (generation, checksum) in BLPSDIR2, and pruned stale unchecked incarnations in O(N log N) in core/probe.rs.",
+      "files": [
+        "crates/blaze-cas/src/plain/core.rs",
+        "crates/blaze-cas/src/plain/core/probe.rs",
+        "crates/blaze-cas/src/plain/extent_directory.rs",
+        "crates/blaze-cas/src/plain/extent_frames.rs",
+        "crates/blaze-cas/src/plain/format.rs",
+        "crates/blaze-cas/src/plain/snapshot.rs",
+        "crates/blaze-cas/src/plain/snapshot_tests.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P1",
+      "summary": "Wave-2 blaze-cas de-jank audit (H29)",
+      "files": [
+        "crates/blaze-cas/src/"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Wave-2 audit active in H29."
+  },
+  "conclusions": [
+    "Plain store At::Held UAF (#3859) and snapshot grace/crash-tail, format.rs checks, BLPSDIR2 predecessor binding, and O(N log N) probe pruning (#3878) are fixed."
+  ]
+}

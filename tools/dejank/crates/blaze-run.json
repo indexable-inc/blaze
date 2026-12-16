@@ -1,0 +1,37 @@
+{
+  "crate": "blaze-run",
+  "status": "dirty",
+  "wave": 2,
+  "last_pr": 3880,
+  "fixed": [
+    {
+      "pr": 3867,
+      "lane": "H11",
+      "severity": "P0",
+      "summary": "Fix OSR queue leak in JIT scheduler",
+      "mechanism": "Released queued OSR entries deterministically across completion and cancellation paths in jit_sched.rs.",
+      "files": [
+        "crates/blaze-run/src/jit_sched.rs"
+      ]
+    },
+    {
+      "pr": 3880,
+      "lane": "H15",
+      "severity": "P1",
+      "summary": "Fix OSR leak edge cases and add TierUpStatus::Closing clean shutdown state",
+      "mechanism": "Introduced explicit TierUpStatus::Closing state in jit_sched.rs so scheduler teardown drains/rejects in-flight tier-up work without leaking OSR entries.",
+      "files": [
+        "crates/blaze-run/src/jit_sched.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Two waves landed (#3867, #3880); awaiting final clean sign-off."
+  },
+  "conclusions": [
+    "JIT scheduler OSR queue leak and shutdown teardown (TierUpStatus::Closing) are hardened (#3867, #3880)."
+  ]
+}

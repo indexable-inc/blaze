@@ -1,0 +1,41 @@
+{
+  "crate": "blaze-std",
+  "status": "dirty",
+  "wave": 1,
+  "last_pr": 3877,
+  "fixed": [
+    {
+      "pr": 3877,
+      "lane": "H12",
+      "severity": "P0",
+      "summary": "Fix PollWake Dekker lost wakeup, Secret unwind zeroize, io_uring DMA UAF + STATX_WRITE_ATOMIC gating, and git STAMP_MOST chunking",
+      "mechanism": "Added SeqCst Dekker re-check in PollWake, Drop guard volatile zeroization in Secret, CQE-completion loop + sq_tail rollback + STATX_WRITE_ATOMIC check in direct_io, and STAMP_MOST chunking with exhaustive FactsError matching in git.",
+      "files": [
+        "crates/blaze-std/src/block/direct_io.rs",
+        "crates/blaze-std/src/git.rs",
+        "crates/blaze-std/src/io.rs",
+        "crates/blaze-std/src/secret.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P1",
+      "summary": "Bound Queue::try_pop spin loop to eliminate unbounded spin hazard (H28)",
+      "files": [
+        "crates/blaze-std/src/"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Wave-2 Queue::try_pop fix active in H28."
+  },
+  "conclusions": [
+    "ct_eq_u64 and ct_mask_from_bool were audited and verified constant-time/sound (do not re-investigate).",
+    "cpu.rs movemask_* and dot_* SIMD helpers were audited and verified sound (do not re-investigate).",
+    "PollWake Dekker wakeup, Secret unwind zeroize, direct_io CQE/STATX_WRITE_ATOMIC, and git STAMP_MOST are fixed (#3877)."
+  ]
+}

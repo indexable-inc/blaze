@@ -1,0 +1,58 @@
+{
+  "crate": "blaze-scope",
+  "status": "dirty",
+  "wave": 1,
+  "last_pr": 3876,
+  "fixed": [
+    {
+      "pr": 3876,
+      "lane": "H9",
+      "severity": "P0",
+      "summary": "Fix 5 P0s across unit key collisions, trait glob visibility, record/scanner checks, and macro crate/side name resolution",
+      "mechanism": "Hardened unit keys, trait glob visibility rules, attribute/record validation, and macro-side name lowering in blaze-scope.",
+      "files": [
+        "crates/blaze-scope/src/attr_values.rs",
+        "crates/blaze-scope/src/body_scope/world.rs",
+        "crates/blaze-scope/src/items_record.rs",
+        "crates/blaze-scope/src/names.rs",
+        "crates/blaze-scope/src/names/seam.rs",
+        "crates/blaze-scope/src/names_cells.rs",
+        "crates/blaze-scope/src/names_record.rs",
+        "crates/blaze-scope/src/task/lower.rs",
+        "crates/blaze-scope/src/tests/macro_crate_prelude.rs",
+        "crates/blaze-scope/src/tests/macro_side_names.rs",
+        "crates/blaze-scope/src/tests/names_inplace.rs",
+        "crates/blaze-scope/src/tests/units.rs",
+        "crates/blaze-scope/src/units.rs",
+        "crates/blaze-scope/src/units/macro_crate.rs",
+        "crates/blaze-scope/src/units/macro_side.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P0",
+      "summary": "Fix HeldBody::cut, ModuleOrigin, and #[link] Wasm parse bugs (H27)",
+      "files": [
+        "crates/blaze-scope/src/"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P1",
+      "summary": "Switch traits_exported(target, caller) cross-crate caller signature once H23 lands",
+      "files": [
+        "crates/blaze-scope/src/"
+      ],
+      "blocked_by": "H23"
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "H27 active for HeldBody::cut/ModuleOrigin/#[link]; cross-crate traits_exported switch queued after H23."
+  },
+  "conclusions": [
+    "Unit key collisions, trait glob visibility, and record/scanner P0s were closed in H9 (#3876)."
+  ]
+}

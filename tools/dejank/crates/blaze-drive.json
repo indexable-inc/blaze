@@ -1,0 +1,27 @@
+{
+  "crate": "blaze-drive",
+  "status": "dirty",
+  "wave": 1,
+  "last_pr": 3879,
+  "fixed": [
+    {
+      "pr": 3879,
+      "lane": "H13",
+      "severity": "P0",
+      "summary": "Make Condition::and canonical and order-independent",
+      "mechanism": "Normalized conjunction construction in condition.rs so Condition::and does not depend on operand order.",
+      "files": [
+        "crates/blaze-drive/src/condition.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "H13 fix landed; pending Wave-2 clean sign-off."
+  },
+  "conclusions": [
+    "Condition::and is order-independent (#3879)."
+  ]
+}

@@ -1,0 +1,45 @@
+{
+  "crate": "blaze-proc-macro",
+  "status": "dirty",
+  "wave": 2,
+  "last_pr": 3881,
+  "fixed": [
+    {
+      "pr": 3866,
+      "lane": "H1",
+      "severity": "P0",
+      "summary": "Fix comptime_script TOCTOU reads, PatchProvenance, edition cache keys, OUT_DIR/.d depfiles, TokenStream::from_str, and O(N) Server::import",
+      "mechanism": "Eliminated TOCTOU file reads in comptime_script, propagated PatchProvenance and edition keys, hardened OUT_DIR/.d depfile handling in native_script, and linearized Server::import lexing.",
+      "files": [
+        "crates/blaze-proc-macro/src/comptime_script.rs",
+        "crates/blaze-proc-macro/src/hook.rs",
+        "crates/blaze-proc-macro/src/module.rs",
+        "crates/blaze-proc-macro/src/native_script.rs",
+        "crates/blaze-proc-macro/src/script_unit.rs",
+        "crates/blaze-proc-macro/src/server.rs",
+        "crates/blaze-proc-macro/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3881,
+      "lane": "H18",
+      "severity": "P1",
+      "summary": "Unify host vs explicit --target --print=cfg resolution across Rust and shell probes and harden script identity and shim staging",
+      "mechanism": "Unified --target --print=cfg handling in script.rs, rejected unsupported probes explicitly, and hardened script identity and shim staging.",
+      "files": [
+        "crates/blaze-proc-macro/src/script.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Two waves landed (#3866, #3881); awaiting final clean sign-off check."
+  },
+  "conclusions": [
+    "comptime_script reads are TOCTOU-free and edition/provenance keys are complete (#3866).",
+    "Server::import runs in O(N) without quadratic rescanning (#3866).",
+    "script.rs --target --print=cfg host/target split-brain was unified in H18 (#3881)."
+  ]
+}

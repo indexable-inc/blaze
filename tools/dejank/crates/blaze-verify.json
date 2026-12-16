@@ -1,0 +1,29 @@
+{
+  "crate": "blaze-verify",
+  "status": "dirty",
+  "wave": 1,
+  "last_pr": 3870,
+  "fixed": [
+    {
+      "pr": 3870,
+      "lane": "H7A",
+      "severity": "P0",
+      "summary": "Require DerefAccess UB bounds proof and seal all k-induction base LRAT certificates 0..k",
+      "mechanism": "Enforced DerefAccess proof obligations in unsafe_prove.rs and sealed every k-induction base certificate step 0..k rather than skipping intermediate base states.",
+      "files": [
+        "crates/blaze-verify/src/lib.rs",
+        "crates/blaze-verify/src/tests_2040.rs",
+        "crates/blaze-verify/src/unsafe_prove.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Pending Wave-2 formal/check audit (H35)."
+  },
+  "conclusions": [
+    "Unsafe deref proofs require DerefAccess bounds and k-induction seals all base LRAT certs 0..k (#3870)."
+  ]
+}

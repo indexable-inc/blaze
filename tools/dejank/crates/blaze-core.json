@@ -1,0 +1,40 @@
+{
+  "crate": "blaze-core",
+  "status": "dirty",
+  "wave": 1,
+  "last_pr": 3877,
+  "fixed": [
+    {
+      "pr": 3877,
+      "lane": "H12",
+      "severity": "P0",
+      "summary": "Fix Rendezvous ticket deadlock/panic, UDP CMSG OOB/WriteZero, and Linux fs EINTR retries",
+      "mechanism": "Paired Rendezvous slot value with monotonic ticket + checked_add deadlines, bounds-checked all CMSG payload reads (incl. IPV6_TCLASS) and returned WriteZero on 0-packet sendmmsg, and retried fsync/fdatasync/sync_file_range/ftruncate via uninterrupted<T>.",
+      "files": [
+        "crates/blaze-core/src/chan.rs",
+        "crates/blaze-core/src/chan/tests.rs",
+        "crates/blaze-core/src/fs/linux.rs",
+        "crates/blaze-core/src/net/udp.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P0",
+      "summary": "Fix uring ungrown drain and i32::MAX growth probe overflow (H28)",
+      "files": [
+        "crates/blaze-core/src/"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Wave-2 uring fixes active in H28."
+  },
+  "conclusions": [
+    "Rendezvous channel uses monotonic ticket pairing with checked timeout deadlines (#3877).",
+    "UDP CMSG parsing bounds-checks all control payloads and Linux fs sync/truncate calls retry EINTR (#3877)."
+  ]
+}

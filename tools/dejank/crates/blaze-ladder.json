@@ -1,0 +1,50 @@
+{
+  "crate": "blaze-ladder",
+  "status": "dirty",
+  "wave": 1,
+  "last_pr": 3874,
+  "fixed": [
+    {
+      "pr": 3874,
+      "lane": "H8",
+      "severity": "P0",
+      "summary": "Fix 5 P0s: body_ids/code_records KEY_DOMAIN v4 unification, DropNodeClass union lifetimes, StaticSubstEnv UnsafeCell classification, inline_for synth_spec_key v2 fail-closed, and effects_driver Result fail-closed",
+      "mechanism": "Unified record_key onto hash_builder_with_producer v4, replaced wildcard PNode matches with exhaustive enums/stack-linked StaticSubstEnv, and made inline_for/effects_driver fail closed on depth/missing-node errors.",
+      "files": [
+        "crates/blaze-ladder/src/body_ids.rs",
+        "crates/blaze-ladder/src/code_records.rs",
+        "crates/blaze-ladder/src/front2/borrow_fields.rs",
+        "crates/blaze-ladder/src/front2/effects_driver.rs",
+        "crates/blaze-ladder/src/front2/inline_for.rs",
+        "crates/blaze-ladder/src/front2/project.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P0",
+      "summary": "Wave-2 ranked P0/P1s in front2/** (subset of 17 ranked ladder issues; active in H23)",
+      "files": [
+        "crates/blaze-ladder/src/front2/"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P0",
+      "summary": "Wave-2 ranked P0/P1s in non-front2 blaze-ladder modules (subset of 17 ranked ladder issues; active in H24)",
+      "files": [
+        "crates/blaze-ladder/src/"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "17 ranked Wave-2 P0/P1s are split cleanly between H23 (front2/**) and H24 (non-front2)."
+  },
+  "conclusions": [
+    "body_ids::record_key and code_records::code_key share KEY_DOMAIN v4 hash_builder_with_producer (#3874).",
+    "Union DropNodeClass, StaticSubstEnv UnsafeCell detection, inline_for v2 key, and effects_driver fail-closed behavior are verified (#3874)."
+  ]
+}

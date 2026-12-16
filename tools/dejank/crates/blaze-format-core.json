@@ -1,0 +1,29 @@
+{
+  "crate": "blaze-format-core",
+  "status": "dirty",
+  "wave": 1,
+  "last_pr": 3878,
+  "fixed": [
+    {
+      "pr": 3878,
+      "lane": "H6",
+      "severity": "P1",
+      "summary": "Make [T; 0]/ZST slice checks O(1), add 64-slot #![no_std] DAG checker, and cache UTF-8 subslice intervals",
+      "mechanism": "Marked [T; 0] PLAIN/SHALLOW_PLAIN and ZST Slice columns O(1), added exclusive 64-slot #![no_std] memoized/budgeted Rel/Slice DAG checker with zero stale leakage, and cached exact UTF-8 boundary intervals to eliminate O(N^2) Slice<Text> rescanning.",
+      "files": [
+        "crates/blaze-format-core/src/lib.rs",
+        "crates/blaze-format-core/src/verified.rs",
+        "crates/blaze-format-core/src/verified_tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "H6 landed cleanly; pending Wave-2 clean sign-off."
+  },
+  "conclusions": [
+    "ZST slice validation is O(1), Rel/Slice DAG verification uses a 64-slot #![no_std] pool, and Slice<Text> UTF-8 validation uses interval caching (#3878)."
+  ]
+}

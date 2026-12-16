@@ -1,0 +1,50 @@
+{
+  "crate": "blaze-borrow",
+  "status": "dirty",
+  "wave": 1,
+  "last_pr": 3872,
+  "fixed": [
+    {
+      "pr": 3872,
+      "lane": "H3",
+      "severity": "P0",
+      "summary": "Close 6 P0 soundness holes in relate and lower by construction with 19 regression tests",
+      "mechanism": "Fixed generic_call, one_call, param_outlives, lower/mod, and relate soundness holes with 19 targeted tests in horde_h3_soundness_tests.rs and tests.rs.",
+      "files": [
+        "crates/blaze-borrow/src/lower/generic_call.rs",
+        "crates/blaze-borrow/src/lower/horde_h3_soundness_tests.rs",
+        "crates/blaze-borrow/src/lower/mod.rs",
+        "crates/blaze-borrow/src/lower/one_call.rs",
+        "crates/blaze-borrow/src/lower/param_outlives.rs",
+        "crates/blaze-borrow/src/relate.rs",
+        "crates/blaze-borrow/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P1",
+      "summary": "Fix linear.rs false positives (in flight in HC12)",
+      "files": [
+        "crates/blaze-borrow/src/lower/linear.rs"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P1",
+      "summary": "Eliminate Wave-2 quadratic cliffs in blaze-borrow (in flight in H20)",
+      "files": [
+        "crates/blaze-borrow/src/"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Core borrow checker crate; HC12 and H20 active."
+  },
+  "conclusions": [
+    "6 P0 soundness holes in relate and lower are closed and regression-tested (#3872)."
+  ]
+}

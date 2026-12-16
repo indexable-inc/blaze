@@ -1,0 +1,41 @@
+{
+  "crate": "blaze-solve",
+  "status": "dirty",
+  "wave": 1,
+  "last_pr": 3875,
+  "fixed": [
+    {
+      "pr": 3875,
+      "lane": "H4",
+      "severity": "P0",
+      "summary": "Fix ReBound lifetimes and ConstArgHasType/HostEffect/TyKind::Pat solver handling by construction",
+      "mechanism": "Corrected binder shifting for ReBound lifetimes and added exhaustive handling for ConstArgHasType, HostEffect, and TyKind::Pat across assembly, eval, fold, and structural.",
+      "files": [
+        "crates/blaze-solve/src/assembly.rs",
+        "crates/blaze-solve/src/eval.rs",
+        "crates/blaze-solve/src/fold.rs",
+        "crates/blaze-solve/src/structural.rs",
+        "crates/blaze-solve/src/testing/tys.rs",
+        "crates/blaze-solve/src/tests/mod.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P1",
+      "summary": "Wave-2 blaze-solve de-jank audit (H25A)",
+      "files": [
+        "crates/blaze-solve/src/"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Wave-2 audit active in H25A."
+  },
+  "conclusions": [
+    "ReBound lifetime shifting and ConstArgHasType/HostEffect/TyKind::Pat goal handling are fixed by construction (#3875)."
+  ]
+}

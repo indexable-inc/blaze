@@ -1,0 +1,34 @@
+{
+  "crate": "blaze-build-script",
+  "status": "dirty",
+  "wave": 2,
+  "last_pr": 3881,
+  "fixed": [
+    {
+      "pr": 3881,
+      "lane": "H18",
+      "severity": "P1",
+      "summary": "Replace hardcoded 32-slot C compile cache with content-keyed dependency branches and harden probe/output/archive handling",
+      "mechanism": "Keyed C compile/probe/tree/script caches by full content inputs, hardened archive planning, verified output snapshots, and canonicalized probes.",
+      "files": [
+        "crates/blaze-build-script/src/c_tasks.rs",
+        "crates/blaze-build-script/src/c_tasks_probe.rs",
+        "crates/blaze-build-script/src/c_tasks_probe_tests.rs",
+        "crates/blaze-build-script/src/c_tasks_tests.rs",
+        "crates/blaze-build-script/src/c_tasks_tree.rs",
+        "crates/blaze-build-script/src/c_tasks_tree_tests.rs",
+        "crates/blaze-build-script/src/key.rs",
+        "crates/blaze-build-script/src/outputs.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "H18 landed cleanly; pending final clean sign-off."
+  },
+  "conclusions": [
+    "Hardcoded 32-slot C compile cache was replaced with content-keyed dependency branches (#3881)."
+  ]
+}

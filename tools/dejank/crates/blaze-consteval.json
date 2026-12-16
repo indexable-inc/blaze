@@ -1,0 +1,39 @@
+{
+  "crate": "blaze-consteval",
+  "status": "dirty",
+  "wave": 1,
+  "last_pr": 3879,
+  "fixed": [
+    {
+      "pr": 3879,
+      "lane": "H13",
+      "severity": "P0",
+      "summary": "Harden int<->ptr casts and partial pointer overwrite provenance invalidation",
+      "mechanism": "Enforced provenance checks on int<->ptr casts in arith.rs/machine.rs and invalidated/tracked provenance on partial pointer byte overwrites in mem.rs.",
+      "files": [
+        "crates/blaze-consteval/src/arith.rs",
+        "crates/blaze-consteval/src/machine.rs",
+        "crates/blaze-consteval/src/mem.rs",
+        "crates/blaze-consteval/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P0",
+      "summary": "Resolve 4 Wave-2 P0 consteval soundness bugs (H44)",
+      "files": [
+        "crates/blaze-consteval/src/"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "4 Wave-2 P0s active in H44."
+  },
+  "conclusions": [
+    "int<->ptr cast provenance and partial pointer overwrite clobbering are hardened and tested (#3879)."
+  ]
+}
