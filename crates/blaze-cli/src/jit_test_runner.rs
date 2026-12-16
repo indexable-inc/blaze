@@ -104,8 +104,7 @@ pub(crate) enum IsolatedReason {
     NoCaptureRequested,
     /// User explicitly forced process mode via `BLAZE_TEST_PROCESSES`.
     ExplicitProcessMode,
-    /// Compiled `CodeRecord` has dynamic multi-slot relocations requiring `blaze-launcher`'s
-    /// slot-table `RunMode` runtime instead of a self-contained SFI entry.
+    /// The launcher must retrace a prior refusal or supply a missing runtime dependency.
     RequiresLauncherRuntime,
 }
 
@@ -131,7 +130,6 @@ pub(crate) struct TestIsolationInput<'a> {
     pub prior_not_kept: Option<NotKept>,
     pub nocapture: bool,
     pub explicit_process_mode: bool,
-    pub sfi_self_contained_ready: bool,
 }
 
 #[cfg(test)]
@@ -148,13 +146,15 @@ impl<'a> TestIsolationInput<'a> {
             prior_not_kept: None,
             nocapture: false,
             explicit_process_mode: false,
-            sfi_self_contained_ready: true,
         }
     }
 }
 
-/// Deterministically classifies a test row's isolation route before execution.
-pub(crate) fn classify_test_isolation(input: &TestIsolationInput<'_>) -> IsolationRoute {
+/// Probe the compiled record only after ruling out unconditional process isolation.
+pub(crate) fn classify_test_isolation(
+    input: &TestIsolationInput<'_>,
+    sfi_self_contained_ready: impl FnOnce() -> bool,
+) -> IsolationRoute {
     if input.explicit_isolated_attr || input.path.contains(ISOLATED_PROCESS_MARKER) {
         return IsolationRoute::IsolatedProcess(IsolatedReason::ExplicitIsolatedAttr);
     }
@@ -191,7 +191,7 @@ pub(crate) fn classify_test_isolation(input: &TestIsolationInput<'_>) -> Isolati
     if input.explicit_process_mode {
         return IsolationRoute::IsolatedProcess(IsolatedReason::ExplicitProcessMode);
     }
-    if !input.sfi_self_contained_ready {
+    if input.prior_not_kept.is_some() || !sfi_self_contained_ready() {
         return IsolationRoute::IsolatedProcess(IsolatedReason::RequiresLauncherRuntime);
     }
     IsolationRoute::InProcessJitSfi
@@ -589,6 +589,24 @@ struct LocalEnded<'a> {
     text: Covariant<'a, String>,
 }
 
+impl LocalEnded<'_> {
+    /// SFI verifies execution but supplies no entered-function trace for reuse.
+    fn child_end(&self) -> ChildEnd<'_> {
+        ChildEnd {
+            row: self.row,
+            test: self.test,
+            micros: self.micros,
+            how: self.how,
+            keep: Err(NotKept::Untraced),
+            not_kept_detail: None,
+            text: self.text.as_str(),
+            entered: &[],
+            reads: &[],
+            output: Captured::NONE,
+        }
+    }
+}
+
 /// Callback seam supplying an optional self-contained SFI `CodeRecord` slice for a test row.
 pub(crate) trait RowSfiProbe {
     /// Returns the isolation classification for flat row `row`.
@@ -724,18 +742,7 @@ impl<Z: Zygotes, P: RowSfiProbe> Zygotes for HybridJitZygotes<'_, '_, Z, P> {
             return self.inner.heard(at);
         }
         let local = self.local_batch.get(at - inner_len)?;
-        Some(Heard::Ended(ChildEnd {
-            row: local.row,
-            test: local.test,
-            micros: local.micros,
-            how: local.how,
-            keep: Ok(()),
-            not_kept_detail: None,
-            text: local.text.as_str(),
-            entered: &[],
-            reads: &[],
-            output: Captured::NONE,
-        }))
+        Some(Heard::Ended(local.child_end()))
     }
 
     fn clear(&mut self) {
@@ -780,50 +787,84 @@ mod tests {
     }
 
     #[test]
+    fn untraced_local_returns_cannot_be_filed_as_passes() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let local = LocalEnded {
+            row: 0,
+            test: test_id(0),
+            micros: 1,
+            how: How::Reported(Said::Returned),
+            text: Covariant::new(String::new(), alloc),
+        };
+        let end = local.child_end();
+        assert!(end.entered.is_empty());
+        assert_eq!(end.keep, Err(NotKept::Untraced));
+    }
+
+    #[test]
     fn isolation_classifier_routes_unsafe_and_isolated_tests_out_of_process() {
+        fn unexpected_probe() -> bool {
+            panic!("an isolated test must not probe compiled records")
+        }
+
         let pure = TestIsolationInput::pure_default("math::add_works");
-        assert_eq!(classify_test_isolation(&pure), IsolationRoute::InProcessJitSfi);
+        assert_eq!(classify_test_isolation(&pure, || true), IsolationRoute::InProcessJitSfi);
+        assert_eq!(
+            classify_test_isolation(&pure, || false),
+            IsolationRoute::IsolatedProcess(IsolatedReason::RequiresLauncherRuntime)
+        );
 
         let isolated_attr = TestIsolationInput { explicit_isolated_attr: true, ..pure };
         assert_eq!(
-            classify_test_isolation(&isolated_attr),
+            classify_test_isolation(&isolated_attr, unexpected_probe),
             IsolationRoute::IsolatedProcess(IsolatedReason::ExplicitIsolatedAttr)
         );
 
         let isolated_path = TestIsolationInput::pure_default("env::isolated_process::mutates_var");
         assert_eq!(
-            classify_test_isolation(&isolated_path),
+            classify_test_isolation(&isolated_path, unexpected_probe),
             IsolationRoute::IsolatedProcess(IsolatedReason::ExplicitIsolatedAttr)
         );
 
         let kind_proc = TestIsolationInput::pure_default("procs::seatbelt::kind_process");
         assert_eq!(
-            classify_test_isolation(&kind_proc),
+            classify_test_isolation(&kind_proc, unexpected_probe),
             IsolationRoute::IsolatedProcess(IsolatedReason::ProcessKindTest)
         );
 
         let env_mut = TestIsolationInput { mutates_env_or_cwd: true, ..pure };
         assert_eq!(
-            classify_test_isolation(&env_mut),
+            classify_test_isolation(&env_mut, unexpected_probe),
             IsolationRoute::IsolatedProcess(IsolatedReason::MutatesProcessState)
         );
 
         let subproc = TestIsolationInput { spawns_subprocess: true, ..pure };
         assert_eq!(
-            classify_test_isolation(&subproc),
+            classify_test_isolation(&subproc, unexpected_probe),
             IsolationRoute::IsolatedProcess(IsolatedReason::MutatesProcessState)
         );
 
         let prior_write = TestIsolationInput { prior_not_kept: Some(NotKept::WroteOutside), ..pure };
         assert_eq!(
-            classify_test_isolation(&prior_write),
+            classify_test_isolation(&prior_write, unexpected_probe),
             IsolationRoute::IsolatedProcess(IsolatedReason::MutatesProcessState)
         );
 
         let expose_bins = TestIsolationInput { expose_bins: true, ..pure };
         assert_eq!(
-            classify_test_isolation(&expose_bins),
+            classify_test_isolation(&expose_bins, unexpected_probe),
             IsolationRoute::IsolatedProcess(IsolatedReason::ExposesWorkspaceBins)
+        );
+
+        let untraced = TestIsolationInput { prior_not_kept: Some(NotKept::Untraced), ..pure };
+        assert_eq!(
+            classify_test_isolation(&untraced, unexpected_probe),
+            IsolationRoute::IsolatedProcess(IsolatedReason::RequiresLauncherRuntime)
+        );
+        let forced = TestIsolationInput { explicit_process_mode: true, ..pure };
+        assert_eq!(
+            classify_test_isolation(&forced, unexpected_probe),
+            IsolationRoute::IsolatedProcess(IsolatedReason::ExplicitProcessMode)
         );
     }
 

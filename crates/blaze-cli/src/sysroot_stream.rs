@@ -45,6 +45,7 @@ use blaze_remote::store_bundle::{
     verify_and_decode_range_segment,
 };
 use blaze_sha256::Sha256;
+use blaze_toolchain::shelf::{MOST_MANIFEST, MOST_PACK};
 use blaze_toolchain::{ToolchainId, ToolchainView};
 use bstd::args::Args;
 use bstd::cli::{ParseOutcome, format_help_with_path_into, parse_in};
@@ -398,25 +399,107 @@ fn decode_segment_membership(
     Some((cas_keys, pointers, shelf_ids))
 }
 
-fn shelf_file_verified_on_disk(dir: &Path, toolchain: ToolchainId, file_id: &[u8; 32]) -> Result<bool, SysrootError> {
-    let name = format!("{}", blaze_hex::Hex(file_id));
-    let path = dir.join(name);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(why) if why.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+fn verify_shelf_pack(digest: [u8; 32], bytes: &[u8]) -> Result<(), SysrootError> {
+    if u64::try_from(bytes.len()).expect("pack length fits u64") > MOST_PACK {
+        return Err(SysrootError::ShelfInvalid { digest, what: "pack exceeds the shelf size limit" });
+    }
+    if blaze_toolchain::shelf::pack_digest(bytes) != Some(digest) {
+        return Err(SysrootError::ShelfInvalid { digest, what: "shelf pack BLAKE3 footer mismatch" });
+    }
+    blaze_fetch::PackView::open_verified(bytes).map_err(|_| SysrootError::ShelfInvalid {
+        digest, what: "malformed shelf pack",
+    })?;
+    Ok(())
+}
+
+fn read_shelf_file(dir: &Path, digest: [u8; 32], limit: u64) -> Result<Option<Vec<u8>>, SysrootError> {
+    let path = dir.join(format!("{}", blaze_hex::Hex(&digest)));
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(why) => return Err(SysrootError::Io {
-            action: "reading cached shelf file", path: path.display().to_string(), why,
+            action: "opening shelf file", path: path.display().to_string(), why,
         }),
     };
-    if *file_id == toolchain.0 {
-        ToolchainView::open(&bytes, toolchain).map_err(SysrootError::ShelfManifest)?;
-    } else if blaze_toolchain::shelf::pack_digest(&bytes) != Some(*file_id) {
-        return Err(SysrootError::ShelfInvalid {
-            digest: *file_id,
-            what: "cached shelf pack BLAKE3 footer mismatch",
-        });
+    let read_error = |why| SysrootError::Io {
+        action: "reading shelf file", path: path.display().to_string(), why,
+    };
+    let oversized = || SysrootError::ShelfInvalid { digest, what: "file exceeds the shelf size limit" };
+    if file.metadata().map_err(read_error)?.len() > limit {
+        return Err(oversized());
     }
-    Ok(true)
+    // Bound the read itself even if the file grows after the metadata check.
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes).map_err(read_error)?;
+    if u64::try_from(bytes.len()).expect("shelf file length fits u64") > limit {
+        return Err(oversized());
+    }
+    Ok(Some(bytes))
+}
+
+type VerifiedPacks = std::collections::BTreeMap<[u8; 32], u64>;
+
+fn verified_pack_len(dir: &Path, digest: [u8; 32], verified: &mut VerifiedPacks) -> Result<Option<u64>, SysrootError> {
+    if let Some(&len) = verified.get(&digest) {
+        return Ok(Some(len));
+    }
+    let Some(bytes) = read_shelf_file(dir, digest, MOST_PACK)? else {
+        return Ok(None);
+    };
+    verify_shelf_pack(digest, &bytes)?;
+    let len = u64::try_from(bytes.len()).expect("pack length fits u64");
+    verified.insert(digest, len);
+    Ok(Some(len))
+}
+
+/// Absence is a cache miss during planning and a hard error at publication.
+fn missing_manifest_pack(
+    dir: &Path,
+    toolchain: ToolchainId,
+    view: ToolchainView<'_>,
+    verified: &mut VerifiedPacks,
+) -> Result<Option<[u8; 32]>, SysrootError> {
+    for row in view.crates() {
+        if row.pack == toolchain.0 {
+            return Err(SysrootError::ShelfInvalid { digest: row.pack, what: "manifest references itself" });
+        }
+        let Some(len) = verified_pack_len(dir, row.pack, verified)? else {
+            return Ok(Some(row.pack));
+        };
+        if len != row.pack_len {
+            return Err(SysrootError::ShelfInvalid { digest: row.pack, what: "pack length disagrees with manifest" });
+        }
+    }
+    Ok(None)
+}
+
+fn missing_shelf_file(
+    dir: &Path,
+    toolchain: ToolchainId,
+    ids: &[[u8; 32]],
+    verified: &mut VerifiedPacks,
+) -> Result<Option<[u8; 32]>, SysrootError> {
+    for &digest in ids {
+        if digest == toolchain.0 {
+            let Some(bytes) = read_shelf_file(dir, digest, MOST_MANIFEST)? else {
+                return Ok(Some(digest));
+            };
+            let view = ToolchainView::open(&bytes, toolchain).map_err(SysrootError::ShelfManifest)?;
+            if let Some(missing) = missing_manifest_pack(dir, toolchain, view, verified)? {
+                return Ok(Some(missing));
+            }
+        } else if verified_pack_len(dir, digest, verified)?.is_none() {
+            return Ok(Some(digest));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(unix)]
+fn sync_shelf(dir: &Path) -> Result<(), SysrootError> {
+    std::fs::File::open(dir).and_then(|file| file.sync_all()).map_err(|why| SysrootError::Io {
+        action: "syncing toolchain shelf", path: dir.display().to_string(), why,
+    })
 }
 
 /// Recover a segment's members only while its records, pointers and shelf files
@@ -427,6 +510,7 @@ fn local_segment_cached_members<D: Driver>(
     toolchain: ToolchainId,
     seg_digest: &ExtentId,
     shelf_dir: Option<&Path>,
+    verified: &mut VerifiedPacks,
 ) -> Result<Option<SegmentMembers>, SysrootError> {
     let root = RootName::toolchain(toolchain);
     let read_error = |why| SysrootError::WalkStore { root, why };
@@ -458,13 +542,11 @@ fn local_segment_cached_members<D: Driver>(
         }
     }
     if let Some(dir) = shelf_dir {
-        for file_id in &shelf_ids {
-            if !shelf_file_verified_on_disk(dir, toolchain, file_id)? {
-                return Ok(None);
-            }
+        if missing_shelf_file(dir, toolchain, &shelf_ids, verified)?.is_some() {
+            return Ok(None);
         }
     }
-    Ok(Some(SegmentMembers { records, pointers, receipt: Some(receipt_key) }))
+    Ok(Some(SegmentMembers { records, pointers, shelf_ids, receipt: Some(receipt_key) }))
 }
 
 #[cfg(any(feature = "fetch", test))]
@@ -1031,20 +1113,8 @@ pub(crate) fn pack_sysroot_from_lent<D: Driver>(
     // disk so brand-new installs work 100% offline with zero tar/xz and zero loose `.rs` files.
     let mut shelf_files = 0usize;
     if let Some(dir) = shelf_dir {
-        let pin_hex = toolchain.hex();
-        let manifest_path = dir.join(pin_hex.as_str());
-        if manifest_path.try_exists().map_err(|why| SysrootError::Io {
-            action: "checking pinned toolchain manifest", path: manifest_path.display().to_string(), why,
-        })? {
-            let manifest_bytes = std::fs::read(&manifest_path).map_err(|why| SysrootError::Io {
-                action: "reading pinned toolchain manifest",
-                path: manifest_path.display().to_string(),
-                why,
-            })?;
+        if let Some(manifest_bytes) = read_shelf_file(dir, toolchain.0, MOST_MANIFEST)? {
             let view = ToolchainView::open(&manifest_bytes, toolchain).map_err(SysrootError::ShelfManifest)?;
-            let mut pack_ids: std::vec::Vec<[u8; 32]> = view.crates().map(|c| c.pack).collect();
-            pack_ids.sort_unstable();
-            pack_ids.dedup();
 
             let mut manifest_env = std::vec::Vec::with_capacity(6 + 32 + manifest_bytes.len());
             manifest_env.extend_from_slice(&SHELF_RECORD_MAGIC);
@@ -1056,20 +1126,15 @@ pub(crate) fn pack_sysroot_from_lent<D: Driver>(
             ));
             shelf_files += 1;
 
-            for pack_id in pack_ids {
-                let pack_hex = format!("{}", blaze_hex::Hex(&pack_id));
-                let pack_path = dir.join(&pack_hex);
-                let pack_bytes = std::fs::read(&pack_path).map_err(|why| SysrootError::Io {
-                    action: "reading pinned toolchain shelf pack",
-                    path: pack_path.display().to_string(),
-                    why,
-                })?;
-                if blaze_toolchain::shelf::pack_digest(&pack_bytes) != Some(pack_id) {
-                    return Err(SysrootError::ShelfInvalid {
-                        digest: pack_id,
-                        what: "shelf pack BLAKE3 footer disagrees with manifest digest",
-                    });
+            let mut packed = VerifiedPacks::new();
+            for pack_id in view.crates().map(|c| c.pack) {
+                if packed.contains_key(&pack_id) {
+                    continue;
                 }
+                let pack_bytes = read_shelf_file(dir, pack_id, MOST_PACK)?
+                    .ok_or(SysrootError::ShelfInvalid { digest: pack_id, what: "required pack missing" })?;
+                verify_shelf_pack(pack_id, &pack_bytes)?;
+                packed.insert(pack_id, u64::try_from(pack_bytes.len()).expect("pack length fits u64"));
                 let mut pack_env = std::vec::Vec::with_capacity(6 + 32 + pack_bytes.len());
                 pack_env.extend_from_slice(&SHELF_RECORD_MAGIC);
                 pack_env.extend_from_slice(&pack_id);
@@ -1079,6 +1144,9 @@ pub(crate) fn pack_sysroot_from_lent<D: Driver>(
                     pack_env,
                 ));
                 shelf_files += 1;
+            }
+            if let Some(digest) = missing_manifest_pack(dir, toolchain, view, &mut packed)? {
+                return Err(SysrootError::ShelfInvalid { digest, what: "required pack missing" });
             }
         }
     }
@@ -1463,6 +1531,7 @@ fn verify_range_segments_parallel(
 struct SegmentMembers {
     records: std::vec::Vec<(CasKey, Tag)>,
     pointers: std::vec::Vec<(CasKey, CasKey)>,
+    shelf_ids: Vec<[u8; 32]>,
     receipt: Option<CasKey>,
 }
 
@@ -1638,16 +1707,25 @@ fn commit_verified_sysroot<D: Driver>(
     policy.check()?;
     let mut fresh_segments = std::vec::Vec::with_capacity(summary.batches.len());
     let mut fresh_puts: std::vec::Vec<(CasKey, Tag, &[u8])> = std::vec::Vec::new();
-    let mut shelf_blobs: std::vec::Vec<([u8; 32], &[u8])> = std::vec::Vec::new();
+    let mut shelf_manifest = None;
+    let mut shelf_packs: std::vec::Vec<([u8; 32], &[u8])> = std::vec::Vec::new();
     let mut segment_receipts: std::vec::Vec<(CasKey, std::vec::Vec<u8>)> =
         std::vec::Vec::with_capacity(summary.batches.len());
 
     // A range pull can fetch a shard while the segment with its directory is
     // already local, or vice versa. Only receipts for this bundle count.
     let mut shards = ShardRecords::default();
+    let mut installed = VerifiedPacks::new();
     let root = RootName::toolchain(toolchain);
     let read_error = |why| SysrootError::WalkStore { root, why };
     for seg in &summary.cached_segments {
+        // Planning may precede a network fetch. Recheck the shelf before
+        // publishing even when the entire bundle came from local receipts.
+        if let Some(dir) = shelf_dir {
+            if let Some(digest) = missing_shelf_file(dir, toolchain, &seg.shelf_ids, &mut installed)? {
+                return Err(SysrootError::ShelfInvalid { digest, what: "cached shelf file missing" });
+            }
+        }
         for &(key, tag) in &seg.records {
             let held = match lent.get(&key).map_err(read_error)? {
                 Some(held) => held,
@@ -1702,14 +1780,15 @@ fn commit_verified_sysroot<D: Driver>(
                 if rec.key == shelf_record_key(&file_id) {
                     let body = &rec.payload[38..];
                     if file_id == toolchain.0 {
-                        ToolchainView::open(body, toolchain).map_err(SysrootError::ShelfManifest)?;
-                    } else if blaze_toolchain::shelf::pack_digest(body) != Some(file_id) {
-                        return Err(SysrootError::ShelfInvalid {
-                            digest: file_id,
-                            what: "embedded shelf pack BLAKE3 footer mismatch",
-                        });
+                        if u64::try_from(body.len()).expect("manifest length fits u64") > MOST_MANIFEST {
+                            return Err(SysrootError::ShelfInvalid { digest: file_id, what: "manifest exceeds the shelf size limit" });
+                        }
+                        let view = ToolchainView::open(body, toolchain).map_err(SysrootError::ShelfManifest)?;
+                        shelf_manifest = Some((body, view));
+                    } else {
+                        verify_shelf_pack(file_id, body)?;
+                        shelf_packs.push((file_id, body));
                     }
-                    shelf_blobs.push((file_id, body));
                     seg_shelf_ids.push(file_id);
                     continue;
                 }
@@ -1743,12 +1822,13 @@ fn commit_verified_sysroot<D: Driver>(
         } else {
             None
         };
-        fresh_segments.push(SegmentMembers { records: seg_records, pointers: seg_pointers, receipt });
+        fresh_segments.push(SegmentMembers { records: seg_records, pointers: seg_pointers, shelf_ids: seg_shelf_ids, receipt });
     }
 
     let bundle_receipt = summary.verified_bundle_receipt.map(|_| bundle_sha256_key(&summary.header.digest));
     let closed = ClosedBundle::verify(&summary.cached_segments, &fresh_segments, bundle_receipt)?;
-    if closed.is_empty() && shelf_blobs.is_empty() {
+    let has_shelf = shelf_manifest.is_some() || !shelf_packs.is_empty();
+    if closed.is_empty() && !has_shelf {
         return Err(SysrootError::EmptyBundle);
     }
 
@@ -1787,15 +1867,33 @@ fn commit_verified_sysroot<D: Driver>(
     }
 
     let mut shelf_files_installed = 0usize;
-    if let Some(dir) = shelf_dir.filter(|_| !shelf_blobs.is_empty()) {
-        for (file_id, body) in shelf_blobs {
-            let name = format!("{}", blaze_hex::Hex(&file_id));
-            let dst = dir.join(name);
-            if !shelf_file_verified_on_disk(dir, toolchain, &file_id)? {
-                write_atomic_exclusive(&dst, body)?;
+    if let Some(dir) = shelf_dir.filter(|_| has_shelf) {
+        // The wire prioritizes the manifest. On disk it commits the shelf, so
+        // every pack rename must succeed and be durable before it can appear.
+        for (file_id, body) in shelf_packs {
+            if verified_pack_len(dir, file_id, &mut installed)?.is_none() {
+                write_atomic_exclusive(&dir.join(format!("{}", blaze_hex::Hex(&file_id))), body)?;
+                installed.insert(file_id, u64::try_from(body.len()).expect("pack length fits u64"));
             }
             shelf_files_installed += 1;
         }
+        if let Some((body, view)) = shelf_manifest {
+            if let Some(digest) = missing_manifest_pack(dir, toolchain, view, &mut installed)? {
+                return Err(SysrootError::ShelfInvalid { digest, what: "required pack missing" });
+            }
+            #[cfg(unix)]
+            if !installed.is_empty() {
+                sync_shelf(dir)?;
+            }
+            if let Some(bytes) = read_shelf_file(dir, toolchain.0, MOST_MANIFEST)? {
+                ToolchainView::open(&bytes, toolchain).map_err(SysrootError::ShelfManifest)?;
+            } else {
+                write_atomic_exclusive(&dir.join(toolchain.hex().as_str()), body)?;
+            }
+            shelf_files_installed += 1;
+        }
+        #[cfg(unix)]
+        sync_shelf(dir)?;
         #[cfg(not(unix))]
         let _unused_link = v2_toolchain_link;
         #[cfg(unix)]
@@ -1978,8 +2076,9 @@ fn plan_missing_against_store<D: Driver>(
     // Resolve fallible probes before the planner's infallible lookup. The
     // checked prefix assigns each entry its position in the directory.
     let mut cached = OwnVec::with_capacity_in(prefix.entries.len(), shared);
+    let mut verified = VerifiedPacks::new();
     for entry in prefix.entries.as_slice() {
-        let members = local_segment_cached_members(lent, toolchain, &entry.extent.id, shelf_dir)?;
+        let members = local_segment_cached_members(lent, toolchain, &entry.extent.id, shelf_dir, &mut verified)?;
         cached.push(members.is_some());
         if let Some(members) = members {
             cached_segments.push(members);
@@ -3296,9 +3395,25 @@ mod tests {
         let fs = io.need_fs().expect("fs");
         let target = TargetTriple::Aarch64AppleDarwin;
 
-        // Build a real pinned toolchain manifest on a temp shelf directory.
-        let manifest_bytes = blaze_toolchain::record::write(&[], &[], alloc).expect("toolchain manifest");
-        let tc = ToolchainView::id_of_bytes(&manifest_bytes);
+        // A manifest in the startup segment requires a pack in a later segment.
+        use blaze_fetch::pack::{Builder, Kind, Limits as PackLimits};
+        use blaze_toolchain::record::{CrateIn, Role};
+        let limits = PackLimits { most_files: 8, most_bytes: 1 << 16, most_path: 128 };
+        let mut builder = Builder::new(Kind::Tree, [7; 32], limits, 0, alloc).expect("pack builder");
+        builder.file("core/src/lib.rs", blaze_fetch::Mode::File, b"pub fn f() {}").expect("source");
+        let pack = builder.finish().expect("source pack");
+        let pack_id = blaze_toolchain::shelf::pack_digest(&pack).expect("pack digest");
+        let pack_name = format!("{}", blaze_hex::Hex(&pack_id));
+        let crates = [CrateIn {
+            name: "core", version: "0.0.0", edition: "2024", lib: "core", root: "src/lib.rs", dir: "core",
+            role: Role::Core, pack_kind: 3, pack_len: u64::try_from(pack.len()).expect("pack size"), pack: pack_id,
+        }];
+        let manifest = crate::guarded::guard(
+            blaze_toolchain::record::write(&crates, &[], alloc).expect("toolchain manifest"),
+            alloc,
+        );
+        let manifest_bytes = manifest.0.as_slice();
+        let tc = ToolchainView::id_of_bytes(manifest_bytes);
         let tmp_base = std::env::temp_dir().join(format!("blaze-sysroot-test-{}", std::process::id()));
         let src_shelf = tmp_base.join("src-shelf");
         let dst_shelf = tmp_base.join("dst-shelf");
@@ -3307,7 +3422,8 @@ mod tests {
             std::fs::remove_dir_all(&tmp_base).expect("clear previous test directory");
         }
         std::fs::create_dir_all(&src_shelf).expect("mkdir src_shelf");
-        std::fs::write(src_shelf.join(tc.hex().as_str()), &manifest_bytes).expect("write manifest");
+        std::fs::write(src_shelf.join(&pack_name), pack.as_slice()).expect("write source pack");
+        std::fs::write(src_shelf.join(tc.hex().as_str()), manifest_bytes).expect("write manifest");
 
         // 1. Populate source store with CAS records + a Code pointer pinned under `tool.<tc>`.
         let src_home = Home::of(&cx, &fs, Some(HomeRoot::UserHome("/sysroot-src"))).expect("src home");
@@ -3342,6 +3458,7 @@ mod tests {
                 (CasKey(generation), ReservedTag::Drive.tag()),
             ],
             pointers: std::vec![(k_code_ptr, k_code)],
+            shelf_ids: Vec::new(),
             receipt: None,
         };
         let closed = ClosedBundle::verify(&[], &[source], None).expect("closed source bundle");
@@ -3361,7 +3478,7 @@ mod tests {
             alloc,
         )
         .expect("pack_sysroot_from_lent");
-        assert_eq!(packed.shelf_files, 1);
+        assert_eq!(packed.shelf_files, 2);
         assert!(packed.record_count >= 5);
         assert!(packed.summary.segment_count >= 1);
         let bundle_sha256 = blaze_sha256::digest(&std::fs::read(&bundle_path).expect("read bundle"));
@@ -3382,7 +3499,8 @@ mod tests {
             heap,
         ).and_then(|stage| commit_verified_sysroot(&dst_lent, tc, Some(&dst_shelf), None, &stage, ShardPolicy::Bundled))
         .expect("stage_sysroot_file");
-        assert_eq!(fetched.shelf_files_installed, 1);
+        assert_eq!(fetched.shelf_files_installed, 2);
+        assert_eq!(std::fs::read(dst_shelf.join(&pack_name)).expect("installed pack"), pack.as_slice());
         assert_eq!(fetched.header.startup_segments, 1);
         assert!(fetched.header.segment_count > fetched.header.startup_segments);
         assert_eq!(fetched.header.digest, packed.summary.digest);
@@ -3393,7 +3511,7 @@ mod tests {
         assert_eq!(dst_lent.get(&k_code).expect("get code").expect("code present").bytes, code_payload.as_slice());
         assert_eq!(dst_lent.pointed(ReservedTag::Code.tag(), &k_code_ptr).expect("pointed"), Some(k_code));
         assert_eq!(dst_lent.get(&k_drive).expect("get drive").expect("drive present").bytes, drive_payload.as_slice());
-        assert_eq!(std::fs::read(dst_shelf.join(tc.hex().as_str())).expect("installed manifest"), manifest_bytes.as_slice());
+        assert_eq!(std::fs::read(dst_shelf.join(tc.hex().as_str())).expect("installed manifest"), manifest_bytes);
 
         // The range path can have no decoded batches at all. It must still
         // identify and check the directory in the cached segment receipts.
@@ -3403,15 +3521,29 @@ mod tests {
         let (plan, cached_segments) = plan_missing_against_store(&dst_lent, tc, Some(&dst_shelf), &prefix, heap.shared())
             .expect("cached plan");
         assert_eq!(plan.missing_segments, 0);
-        let cached = commit_verified_sysroot(
-            &dst_lent, tc, Some(&dst_shelf), None,
-            &CommitSummary {
-                header: prefix.header, wire_bytes: 0, bytes_saved_via_range: plan.bytes_saved_via_range,
-                segments_fetched: 0, segments_cached: plan.cached_segments,
-                verified_bundle_receipt: None, cached_segments, batches: Vec::new(),
-            },
-            ShardPolicy::Bundled,
-        ).expect("reuse cached directory");
+        let cached_summary = CommitSummary {
+            header: prefix.header, wire_bytes: 0, bytes_saved_via_range: plan.bytes_saved_via_range,
+            segments_fetched: 0, segments_cached: plan.cached_segments,
+            verified_bundle_receipt: None, cached_segments, batches: Vec::new(),
+        };
+        // A manifest alone cannot prove its pack still exists, even when the
+        // pack disappears after the planner has accepted all the receipts.
+        let cached_pack = dst_shelf.join(&pack_name);
+        std::fs::remove_file(&cached_pack).expect("remove cached pack");
+        let (incomplete, _) = plan_missing_against_store(&dst_lent, tc, Some(&dst_shelf), &prefix, heap.shared())
+            .expect("replan without pack");
+        assert!(incomplete.missing_segments >= 2, "both startup manifest and source pack must be fetched");
+        let reuse = || {
+            commit_verified_sysroot(&dst_lent, tc, Some(&dst_shelf), None, &cached_summary, ShardPolicy::Bundled)
+        };
+        assert!(matches!(reuse(), Err(SysrootError::ShelfInvalid { digest, .. }) if digest == pack_id));
+        std::fs::write(&cached_pack, b"corrupt").expect("corrupt cached pack");
+        assert!(matches!(reuse(), Err(SysrootError::ShelfInvalid { digest, .. }) if digest == pack_id));
+        std::fs::File::create(&cached_pack).expect("create oversized pack")
+            .set_len(super::MOST_PACK + 1).expect("extend sparse pack");
+        assert!(matches!(reuse(), Err(SysrootError::ShelfInvalid { digest, .. }) if digest == pack_id));
+        std::fs::write(&cached_pack, pack.as_slice()).expect("restore cached pack");
+        let cached = reuse().expect("reuse cached directory");
         assert_eq!(cached.imported_shards, fetched.imported_shards);
         global::assert_toolchain_hit(&dst_lent, heap);
 
@@ -3486,6 +3618,17 @@ mod tests {
         assert!(bad_lent.get(&k_span).expect("probe span").is_none());
         assert!(!bad_shelf.try_exists().expect("inspect rejected shelf"));
 
+        // A later pack failure must not expose the earlier startup manifest.
+        std::fs::create_dir_all(&bad_shelf).expect("mkdir bad shelf");
+        std::fs::write(bad_shelf.join(&pack_name), b"corrupt pack").expect("damage local pack");
+        let stage = stage_sysroot_file(
+            tc, target, "release", Some(packed.summary.digest), Some(bundle_sha256), &bundle_path, 2, heap,
+        ).expect("stage valid bundle");
+        let failure = commit_verified_sysroot(&bad_lent, tc, Some(&bad_shelf), None, &stage, ShardPolicy::Bundled)
+            .expect_err("corrupt pack must block publication");
+        assert!(matches!(failure, SysrootError::ShelfInvalid { digest, .. } if digest == pack_id));
+        assert!(!bad_shelf.join(tc.hex().as_str()).try_exists().expect("inspect manifest"));
+
         // Valid BLPS and BZEX01 digests cannot rescue a missing generation
         // or modified shard. Re-seal each invalid graph and pin its real digest.
         let pin = tc.hex();
@@ -3550,6 +3693,7 @@ mod tests {
         let segment = |target| SegmentMembers {
             records: std::vec![(code, ReservedTag::Code.tag()), (non_code, SpanTable::TAG)],
             pointers: std::vec![(name, target)],
+            shelf_ids: Vec::new(),
             receipt: Some(receipt),
         };
         let duplicate = [segment(code), segment(code)];
@@ -3586,6 +3730,7 @@ mod tests {
             let ptr_collision = SegmentMembers {
                 records: std::vec![(code, ReservedTag::Code.tag())],
                 pointers: std::vec![(colliding, code)],
+                shelf_ids: Vec::new(),
                 receipt: Some(receipt),
             };
             expect_global_shard(

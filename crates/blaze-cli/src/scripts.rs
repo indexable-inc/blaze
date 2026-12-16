@@ -2056,15 +2056,17 @@ impl<'j> Admission<'j> {
 #[cfg(test)]
 #[test]
 fn source_jobs_never_open_native_feature_records() {
+    let pin = crate::native_module_compile::Hex64::from_bytes([1; 32]);
     let wanted = crate::script_modules::Wanted {
         script_unit: UnitId(0), ran_as: RanAs::Native, package: "ripgrep", version: "16.0.0",
-        features: &[], files: None, deps: None, expected_probes: None,
+        features: &[], files: Some(pin.as_str()), deps: None, expected_probes: None,
     };
     let mut opens = 0;
     let mut open = || { opens += 1; opens };
     assert_eq!(Admission::Source(wanted).native_probes(&mut open), None);
     assert_eq!(Admission::NeedsNative(wanted).native_probes(&mut open), None);
     assert_eq!(Admission::NeedsNative(wanted).pending_module().map(|w| w.script_unit), Some(wanted.script_unit));
+    assert_eq!(Admission::Source(wanted).pending_module().and_then(|w| w.files), Some(pin.as_str()));
     let digest = ContentId::of("test script module", b"binary");
     assert!(Admission::Resumed(wanted, digest).pending_module().is_none());
     assert_eq!(Admission::Resumed(wanted, digest).native_probes(&mut open), Some(1));
@@ -2089,6 +2091,8 @@ pub(crate) struct ScriptJob<'j> {
     /// macro-side run's `CARGO_CFG_*` (wasm32-wasip1's atoms, the profile's, its features).
     cfg: &'j [(&'j str, Option<&'j str>)],
     files: Files<'j>,
+    /// Includes the unit's script root, so it cannot live in the package-wide files cache.
+    fetched_pin: Option<&'j str>,
     /// Each script of its `links` closure ([`links_closure`]), sorted by unit, each once.
     producers: &'j [Producer<'j>],
     /// What a member's run that read the checkout gives ([`CheckoutReads`]): a hole unless its
@@ -2410,6 +2414,17 @@ pub(crate) fn job<'f: 'j, 'j>(
         Ok(files) => files,
         Err(refused) => return Ok(refused),
     };
+    let fetched_pin = match files {
+        Files::Member { .. } | Files::External { .. } => None,
+        Files::Pack { .. } => match crate::native_module_compile::fetched_script_digest(lock, unit) {
+            Ok(pin) => Some(crate::work::held_str(pin.as_str(), jobs)),
+            Err(error) => {
+                let words = said(jobs, format_args!("pinning build script of {}: {error}", unit.name.as_str()));
+                bstd::error::ignored(error, Ignore::SaidInSetup);
+                return Ok(Prepared::Said { what: "cannot pin fetched build script", words, hole: false });
+            }
+        },
+    };
     // The first job made ready opens what the pool shares; a job that only asked for inputs
     // (above) opened none.
     let shared = match scripts.shared(&cx, env, probes, scripts_producer, frame) {
@@ -2459,7 +2474,7 @@ pub(crate) fn job<'f: 'j, 'j>(
         Ok(folded) => folded,
         Err(error) => return Ok(Prepared::Said { what: NOT_SET_UP, words: said(jobs, format_args!("{error}")), hole: true }),
     };
-    Ok(Prepared::Ready(ScriptJob { name: task.name, native_table: None, shared, probes, workers, script, side, cfg, files, producers: producers.into_bump_slice(), checkout: CheckoutReads::Hole, deps_digest, admission: Admission::Native }))
+    Ok(Prepared::Ready(ScriptJob { name: task.name, native_table: None, shared, probes, workers, script, side, cfg, files, fetched_pin, producers: producers.into_bump_slice(), checkout: CheckoutReads::Hole, deps_digest, admission: Admission::Native }))
 }
 
 /// Folds the dependency build-script probe identity digest into `deps_digest` when `script`'s
@@ -2611,11 +2626,15 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
         Err(ran) => return ran,
     };
     let placement = cx.span("script: digest inputs and place native module");
+    let checkout_digest;
     let files_digest = match (&job.files, shared.checkout) {
         (Files::Member { dir } | Files::External { dir }, crate::engine_script_reads::Served::Root(checkout)) => {
             let pkg_dir = if dir.is_empty() { checkout.path().to_path_buf() } else { checkout.path().join(dir) };
             match script_unit::script_files_digest(&pkg_dir, unit.root.as_str()) {
-                Ok(digest) => Some(digest),
+                Ok(digest) => {
+                    checkout_digest = digest;
+                    checkout_digest.as_str()
+                }
                 Err(error) => return failed(
                     "cannot digest build script inputs",
                     format_args!("the build script of {package} at {}: {error}", pkg_dir.display()),
@@ -2623,7 +2642,13 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
                 ),
             }
         }
-        _ => None,
+        (Files::Member { .. } | Files::External { .. }, crate::engine_script_reads::Served::Simulated) => {
+            return failed("no served checkout", format_args!("cannot digest the build script of {package}"), false);
+        }
+        (Files::Pack { .. }, _) => match job.fetched_pin {
+            Some(pin) => pin,
+            None => return failed("missing fetched build script pin", format_args!("the build script of {package}"), false),
+        },
     };
     // The one choice point (D112 / D175 zero-Wasm), opened lazily on the worker thread so
     // `AdmitPipeline` never blocks on clang shelf downloads, and skipping the 1.83 GiB clang
@@ -2631,7 +2656,7 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
     let runner = blaze_proc_macro::native_unit::placed_in_store(&shared.store, graph, job.script, MODE, crate::graph::TRIPLE, alloc);
     let ran_as = RanAs::of(&runner);
     let try_source = if let Admission::Source(wanted) | Admission::NeedsNative(wanted) | Admission::Resumed(wanted, _) = job.admission {
-        if wanted.files != files_digest.as_deref() || wanted.deps != job.deps_digest
+        if wanted.files != Some(files_digest) || wanted.deps != job.deps_digest
             || wanted.script_unit != job.script || wanted.ran_as != ran_as
             || unit.kind != blaze_unit_graph::UnitKind::BuildScript
             || wanted.package != unit.name.as_str() || wanted.version != unit.version.as_str()
@@ -2714,7 +2739,7 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
             job.script,
             crate::graph::TRIPLE,
             blaze_proc_macro::script_unit::NativeInputs {
-                files: files_digest.as_deref(), build_deps: job.deps_digest, producer: shared.producer_id,
+                files: Some(files_digest), build_deps: job.deps_digest, producer: shared.producer_id,
             },
             alloc,
         );
@@ -2745,7 +2770,7 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
             mode: MODE,
             native,
             spawn_setting: Arc::clone(&shared.spawn),
-            files_digest: files_digest.as_deref(),
+            files_digest: Some(files_digest),
             deps_digest: job.deps_digest,
             producer: Some(shared.producer_id),
         };

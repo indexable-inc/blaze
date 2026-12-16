@@ -55,7 +55,9 @@ use crate::test_drive::{DriveError, Filed};
 use crate::test_loop::SuiteId;
 use crate::test_run::{Answers, RunError};
 
-const SUITE_ID_DOMAIN: &str = "blaze test suite identity 2";
+// Older heads can contain untraced JIT passes or stale passes carried through fail-fast.
+// Neither can be identified reliably from the persisted row alone.
+const SUITE_ID_DOMAIN: &str = "blaze test suite identity 3";
 const CHECKOUT_HASH_DOMAIN: &str = "blaze test checkout hash 1";
 const SUITE_HEAD_PTR_DOMAIN: &str = "blaze test head pointer 1";
 const CHECKOUT_SUITE_ROOT_DOMAIN: &str = "blaze test checkout suite root 1";
@@ -64,7 +66,8 @@ const VERIFIED_PTR_DOMAIN: &str = "blaze test verified pointer 1";
 const VERIFIED_STATE_DOMAIN: &str = "blaze test verified state 1";
 const HEAD_KEY_DOMAIN: &str = "blaze test head record 1";
 const POSTINGS_KEY_DOMAIN: &str = "blaze test postings record 1";
-const RESULT_SLOT_DOMAIN: &str = "blaze test result slot 1";
+// Slots omit suite identity. Isolate untraced JIT passes from genuinely empty dependency sets.
+const RESULT_SLOT_DOMAIN: &str = "blaze test result slot 2";
 const TEST_ID_DOMAIN: &str = "blaze test: package target and test 4";
 const GRANTS_DIGEST_DOMAIN: &str = "blaze test grants digest 1";
 const ADDRESS_DOMAIN: &str = "blaze test address v2";
@@ -193,9 +196,7 @@ pub(crate) fn compute_unit_closure_digest(
     while let Some(at) = stack.pop() {
         with alloc = alloc { closure.push(at); }
         for dep in list.deps(at) {
-            if let Some(slot) = visited.get_mut(dep)
-                && !*slot
-            {
+            if let Some(slot) = visited.get_mut(dep).filter(|seen| !**seen) {
                 *slot = true;
                 with alloc = alloc { stack.push(dep); }
             }
@@ -1652,9 +1653,8 @@ pub(crate) fn check_record_purity_with_grant<'a>(
                 if !grant.permits(name)
                     && !(name == "sysconf" && is_pure_sysconf_record(&view, i))
                     && !(name == "mmap" && is_pure_anon_mmap_record(&view, i))
-                    && let Err(why) = classify_outside_symbol(name)
                 {
-                    return Err((why, PurityDetail::Symbol(name)));
+                    classify_outside_symbol(name).map_err(|why| (why, PurityDetail::Symbol(name)))?;
                 }
             }
             Space::Func | Space::Static | Space::Vtable | Space::Tls => {}
@@ -2205,8 +2205,8 @@ struct SuiteSlot<'a, 'm> {
     id: ContentId,
     suite_cert: [u8; 32],
     closed_crates_digest: [u8; 32],
-    head_bytes: Option<&'m [u8]>,
-    postings_bytes: Option<&'m [u8]>,
+    /// Validated once over the store loan. A cold suite has no rows.
+    head: Head<'m>,
     /// Persisted postings key from the previously committed `SuiteState`, reused on head-only
     /// incremental commits when postings did not change.
     loaded_postings_key: Option<CasKey>,
@@ -2327,8 +2327,7 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
                 id: sid,
                 suite_cert: digests.suite_cert,
                 closed_crates_digest: digests.closed_crates_digest,
-                head_bytes: None,
-                postings_bytes: None,
+                head: Head::EMPTY,
                 loaded_postings_key: None,
                 loaded_root_keys: with alloc = alloc { Scratch::new() },
                 fns: with alloc = alloc { Scratch::new() },
@@ -2345,15 +2344,11 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
                 verified_to_save: None,
                 extra_code_keys: with alloc = alloc { Scratch::new() },
             };
-            let mut head = Head::EMPTY;
             let mut postings = Postings::EMPTY;
 
-            if let Some(loaded) = load_suite_state(lent, opts.checkout, sid, alloc).map_err(store_err)?
-                && let Ok(opened_head) = Head::open(loaded.head_bytes)
-                && let Ok(opened_postings) = Postings::open(loaded.postings_bytes)
-            {
-                slot.head_bytes = Some(loaded.head_bytes);
-                slot.postings_bytes = Some(loaded.postings_bytes);
+            if let Some(loaded) = load_suite_state(lent, opts.checkout, sid, alloc).map_err(store_err)? {
+                slot.head = loaded.head;
+                postings = loaded.postings;
                 slot.loaded_postings_key = Some(loaded.postings_key);
                 with alloc = alloc {
                     slot.loaded_root_keys.push(loaded.ptr_key);
@@ -2366,12 +2361,12 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
 
                 // Load persisted `ReadCatalog` and evaluate `Head::moved_reads` (even on `same_cert`,
                 // so fixture file or env var edits without `.rs` changes still invalidate accurately;
-                // zero work for pure suites whose `opened_head.reads()` is empty).
+                // zero work for pure suites whose `head.reads()` is empty).
                 slot.reads = loaded.reads;
                 for (at, entry) in slot.reads.iter().enumerate() {
                     slot.read_index.insert(entry.name.0, at);
                 }
-                for (rname, then) in opened_head.reads() {
+                for (rname, then) in slot.head.reads() {
                     let evaluated = slot.read_index.get(&rname.0).copied().and_then(|at| {
                         let entry = slot.reads.get_mut(at)?;
                         let now = opts.reads.eval(entry.kind, entry.target.as_str());
@@ -2400,9 +2395,7 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
                 let ws_crates_ok = closed_ok
                     && workspace_crates_unchanged(loaded.workspace_crates.as_slice(), ids);
                 let mut csr_touched: Option<Scratch<'_, bool>> = None;
-                if ws_crates_ok
-                    && let Some(changed) = opts.changed_items.and_then(|items| items(loaded.cert))
-                {
+                if let Some(changed) = opts.changed_items.filter(|_| ws_crates_ok).and_then(|items| items(loaded.cert)) {
                     let mut touched: Scratch<'_, bool> = with alloc = alloc { Scratch::with_capacity(loaded.fns.len()) };
                     with alloc = alloc { touched.resize(loaded.fns.len(), false); }
                     #[cfg(test)]
@@ -2412,18 +2405,16 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
                     if !skip_csr {
                         for &item in changed {
                             for &fn_idx in loaded.item_to_fns.lookup(item) {
-                                if let Ok(idx) = usize::try_from(fn_idx)
-                                    && let Some(flag) = touched.get_mut(idx)
-                                {
-                                    *flag = true;
+                                if let Ok(idx) = usize::try_from(fn_idx) {
+                                    if let Some(flag) = touched.get_mut(idx) {
+                                        *flag = true;
+                                    }
                                 }
                             }
                         }
                     }
-                    for (idx, f) in loaded.fns.iter().enumerate() {
-                        if !f.closed && !f.indexed_in_csr
-                            && let Some(flag) = touched.get_mut(idx)
-                        {
+                    for (flag, f) in touched.iter_mut().zip(loaded.fns.iter()) {
+                        if !f.closed && !f.indexed_in_csr {
                             *flag = true;
                         }
                     }
@@ -2460,12 +2451,10 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
                     }
                     slot.fn_index.insert(f.symbol.0, at);
                 }
-                head = opened_head;
-                postings = opened_postings;
             }
             with alloc = alloc {
+                heads.push(slot.head);
                 suites.push(Some(slot));
-                heads.push(head);
                 postings_list.push(postings);
             }
         }
@@ -2515,11 +2504,10 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
     }
 
     fn resolve_suite(&self, suite: SuiteId, test: TestId) -> SuiteId {
-        if suite.0 == u32::MAX
-            && let Ok(at) = self.owners.binary_search_by_key(&test, |&(id, _)| id)
-            && let Some(&(_, owner)) = self.owners.get(at)
-        {
-            return owner;
+        if suite.0 == u32::MAX {
+            if let Ok(at) = self.owners.binary_search_by_key(&test, |&(id, _)| id) {
+                return self.owners[at].1;
+            }
         }
         suite
     }
@@ -2682,12 +2670,10 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
         let suite = self.resolve_suite(suite, test);
         let Ok(idx) = usize::try_from(suite.0) else { return Ok(None) };
         let Some(Some(slot)) = self.suites.get(idx) else { return Ok(None) };
-        let Some(head_bytes) = slot.head_bytes else { return Ok(None) };
-        let Ok(head) = Head::open(head_bytes) else { return Ok(None) };
-        let Some(row) = head.row(test) else { return Ok(None) };
+        let Some(row) = slot.head.row(test) else { return Ok(None) };
         let mut fn_pairs: Scratch<'_, (FnName, [u8; 32])> = with alloc = self.alloc { Scratch::new() };
         let mut read_pairs: Scratch<'_, (ReadName, ReadDigest)> = with alloc = self.alloc { Scratch::new() };
-        for ask in head.asks(row) {
+        for ask in slot.head.asks(row) {
             match ask {
                 Ask::Fn(name) => {
                     let Some(&at) = slot.fn_index.get(&name.0) else {
@@ -2763,7 +2749,7 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
             let mut verified_changed = false;
             let mut code_pins: Scratch<'_, CasKey> = with alloc = self.alloc { Scratch::new() };
             if let Some((mut closed_pairs, mut ws_pairs)) = slot.verified_to_save.take()
-                && (!closed_pairs.is_empty() || !ws_pairs.is_empty())
+                .filter(|(closed, ws)| !closed.is_empty() || !ws.is_empty())
             {
                 keep_held_pairs(self.lent, &mut closed_pairs).map_err(store_err)?;
                 keep_held_pairs(self.lent, &mut ws_pairs).map_err(store_err)?;
@@ -2978,12 +2964,12 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
             }
             for key in live_results.iter() {
                 let record = self.lent.get(key).map_err(store_err)?;
-                if let Some(record) = record
-                    && record.tag == TestRun::TAG
-                    && let Ok(Verdict::Pass(pass)) = result::open(record.bytes)
-                    && let Some(digest) = pass.output
-                {
-                    with alloc = self.alloc { pinned.push(CasKey(ContentId(digest))); }
+                if let Some(record) = record.filter(|r| r.tag == TestRun::TAG) {
+                    if let Ok(Verdict::Pass(pass)) = result::open(record.bytes) {
+                        if let Some(digest) = pass.output {
+                            with alloc = self.alloc { pinned.push(CasKey(ContentId(digest))); }
+                        }
+                    }
                 }
             }
             if let Some((vptr_key, vstate_key)) = verified_keys {
@@ -2993,9 +2979,7 @@ impl<'a, 'm, D: Driver> TestCache<'a, 'm, D> {
             append_code_pins(&mut pinned, code_pins.as_slice());
             roots::keep_test_suite(self.lent, &root_id, pinned.as_slice()).map_err(root_err)?;
         }
-        if !self.toolchain_code_keys.is_empty()
-            && let Some(toolchain) = self.toolchain
-        {
+        if let Some(toolchain) = self.toolchain.filter(|_| !self.toolchain_code_keys.is_empty()) {
             let mut kept = 0;
             for at in 0..self.toolchain_code_keys.len() {
                 let key = self.toolchain_code_keys[at];
@@ -3034,9 +3018,7 @@ impl<D: Driver> Answers for TestCache<'_, '_, D> {
         };
         let mut fn_pairs: Scratch<'_, (FnName, [u8; 32])> = with alloc = self.alloc { Scratch::with_capacity(entered.len()) };
         for &name in entered {
-            if let Some(&at) = slot.fn_index.get(&name.0)
-                && let Some(key) = slot.fns.get(at).and_then(|f| f.now_key)
-            {
+            if let Some(key) = slot.fn_index.get(&name.0).and_then(|&at| slot.fns.get(at)).and_then(|f| f.now_key) {
                 with alloc = self.alloc { fn_pairs.push((name, key)); }
             }
         }
@@ -3152,8 +3134,8 @@ struct LoadedState<'a, 'm> {
     tools_digest: [u8; 32],
     head_key: CasKey,
     postings_key: CasKey,
-    head_bytes: &'m [u8],
-    postings_bytes: &'m [u8],
+    head: Head<'m>,
+    postings: Postings<'m>,
     fns: Scratch<'a, FnEntry<'a>>,
     closed_crates: Scratch<'a, CrateFactRow>,
     workspace_crates: Scratch<'a, CrateFactRow>,
@@ -3227,9 +3209,8 @@ fn collect_workspace_crate_facts(
     crates_out: &mut Vec<CrateFactRow>,
 ) using alloc: Alloc<'_> {
     let mut record = |item: ItemKey| {
-        if matches!(ids.grain(item), Some(crate::run_ids::Grain::Workspace))
-            && let Some(read) = ids.crate_fact(item)
-        {
+        if matches!(ids.grain(item), Some(crate::run_ids::Grain::Workspace)) {
+            let Some(read) = ids.crate_fact(item) else { return };
             let b = item.0.to_be_bytes();
             let prefix = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
             with alloc = alloc { crates_out.push((prefix, read.fact, read.digest)); }
@@ -3863,6 +3844,8 @@ fn load_suite_state<'a, 'm, D: Driver>(
     if postings_lend.tag != TestPostings::TAG {
         return Ok(None);
     }
+    let Ok(head) = Head::open(head_lend.bytes) else { return Ok(None) };
+    let Ok(postings) = Postings::open(postings_lend.bytes) else { return Ok(None) };
     Ok(Some(LoadedState {
         ptr_key,
         state_key,
@@ -3871,8 +3854,8 @@ fn load_suite_state<'a, 'm, D: Driver>(
         tools_digest: decoded.tools_digest,
         head_key: decoded.head_key,
         postings_key: decoded.postings_key,
-        head_bytes: head_lend.bytes,
-        postings_bytes: postings_lend.bytes,
+        head,
+        postings,
         fns: decoded.fns,
         closed_crates: decoded.closed_crates,
         workspace_crates: decoded.workspace_crates,
@@ -4751,8 +4734,7 @@ mod tests {
                     id: suite_id,
                     suite_cert: [0x55; 32],
                     closed_crates_digest: [0x66; 32],
-                    head_bytes: None,
-                    postings_bytes: None,
+                    head: Head::EMPTY,
                     loaded_postings_key: None,
                     loaded_root_keys: with alloc = alloc { Scratch::new() },
                     fns: with alloc = alloc { Scratch::new() },
@@ -4980,8 +4962,7 @@ mod tests {
                 id: suite,
                 suite_cert: [0x11; 32],
                 closed_crates_digest: [0x22; 32],
-                head_bytes: None,
-                postings_bytes: None,
+                head: Head::EMPTY,
                 loaded_postings_key: None,
                 loaded_root_keys: with alloc = alloc { Scratch::new() },
                 fns: with alloc = alloc { Scratch::new() },
@@ -5040,10 +5021,8 @@ mod tests {
         let lent2 = open_store(lent.into_store().into_driver(), 2);
         let Ok(Some(loaded_a)) = load_suite_state(&lent2, wt_a, suite, alloc) else { panic!("wt_a head missing") };
         let Ok(Some(loaded_b)) = load_suite_state(&lent2, wt_b, suite, alloc) else { panic!("wt_b head missing") };
-        let Ok(ha) = Head::open(loaded_a.head_bytes) else { panic!("open ha") };
-        let Ok(hb) = Head::open(loaded_b.head_bytes) else { panic!("open hb") };
-        assert_eq!(ha.row(test_id).map(|r| r.kept.micros), Some(123));
-        assert_eq!(hb.row(test_id).map(|r| r.kept.micros), Some(999_999));
+        assert_eq!(loaded_a.head.row(test_id).map(|r| r.kept.micros), Some(123));
+        assert_eq!(loaded_b.head.row(test_id).map(|r| r.kept.micros), Some(999_999));
         let Ok(Some(pass_lend)) = lent2.get(&slot_key) else { panic!("shared pass missing") };
         assert_eq!(pass_lend.bytes.len(), 16);
         assert_eq!(result::open(pass_lend.bytes), Ok(Verdict::Pass(Passed::KEPT)));

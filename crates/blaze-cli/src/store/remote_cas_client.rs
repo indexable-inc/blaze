@@ -152,7 +152,7 @@ impl<'a> OidcEnvCredentials<'a> {
             (Some(u), Some(t)) if !u.is_empty() && !t.is_empty() => {
                 Ok(Some(OidcEnvCredentials { request_url: u, request_token: t }))
             }
-            _ => Ok(None),
+            (Some(_), Some(_)) | (Some(_), None) | (None, Some(_)) | (None, None) => Ok(None),
         }
     }
 }
@@ -238,7 +238,7 @@ pub(crate) fn acquire_github_oidc_jwt_over<'id, T: RemoteCasTransport, A: Alloca
 ) -> Result<FixedString<MAX_OIDC_JWT_BYTES>, RemoteCasClientError> {
     let effective_audience = match audience {
         Some(aud) if !aud.trim().is_empty() => aud.trim(),
-        _ => DEFAULT_OIDC_AUDIENCE,
+        Some(_) | None => DEFAULT_OIDC_AUDIENCE,
     };
     let req_url = format_oidc_request_url(creds.request_url, effective_audience)?;
     let mut bearer = FixedString::<MAX_AUTH_HEADER_BYTES>::new();
@@ -805,14 +805,65 @@ pub(crate) const fn ribbon_request_auth<'a>(
     }
 }
 
+/// Keep the HTTP driver alive until the response is collected. Only offline
+/// prefetches may be constructed without a running driver and a receiver.
+#[cfg(feature = "fetch")]
+struct BootGet {
+    rx: blaze_core::chan::Receiver<(u64, blaze_http::driver::Fetched<'static>)>,
+    _handle: blaze_http::driver::Handle,
+}
+
+#[cfg(feature = "fetch")]
+impl BootGet {
+    fn start(
+        url: &str,
+        auth_header: Option<&str>,
+        most: u64,
+        heap: &'static blaze_own::Heap,
+    ) -> Result<Self, RemoteCasClientError> {
+        let shared = heap.shared();
+        let places = blaze_http::roots::Places { cert_file: None, cert_dir: None };
+        let tls = blaze_http::roots::system(places, heap.alloc())
+            .map_err(|_| RemoteCasClientError::TransportFailed)?;
+        let mut config = blaze_http::Config::new(blaze_http::ConfigOpts {
+            tls,
+            user_agent: REMOTE_CAS_USER_AGENT,
+            timeout: REMOTE_CAS_TIMEOUT,
+            alloc: shared,
+        });
+        let mut headers = blaze_own::Vec::new_in(shared);
+        if let Some(auth) = auth_header {
+            config.redirects = 0;
+            headers.push((
+                blaze_own::String::from_str_in("Authorization", shared),
+                blaze_own::String::from_str_in(bearer_value_of(auth), shared),
+            ));
+        }
+        let handle = blaze_http::driver::Handle::spawn(blaze_http::Client::new(config), 2)
+            .map_err(|_| RemoteCasClientError::TransportFailed)?;
+        let request = blaze_http::Request {
+            method: blaze_http::Method::Get,
+            url: blaze_own::String::from_str_in(url, shared),
+            range: None,
+            headers,
+            body: blaze_own::Vec::new_in(shared),
+            gzip: false,
+            most,
+            https_only: auth_header.is_some() || url.starts_with("https://"),
+        };
+        let (tx, rx) = blaze_core::chan::unbounded::<(u64, blaze_http::driver::Fetched<'static>)>();
+        handle.fetch(request, REMOTE_CAS_TIMEOUT, 1, &tx);
+        drop(tx);
+        Ok(Self { rx, _handle: handle })
+    }
+}
+
 /// Non-blocking parallel boot handle that overlaps fetching the `BLZRIB01` Ribbon filter
 /// with local workspace scanning (`locate` / `Units`) (Rule 100: zero phase barrier!).
 pub(crate) struct BootRibbonPrefetch {
     pub(crate) endpoint: RemoteCasEndpoint,
     #[cfg(feature = "fetch")]
-    rx: Option<blaze_core::chan::Receiver<(u64, blaze_http::driver::Fetched<'static>)>>,
-    #[cfg(feature = "fetch")]
-    _handle: Option<blaze_http::driver::Handle>,
+    request: Option<BootGet>,
 }
 
 impl BootRibbonPrefetch {
@@ -833,78 +884,34 @@ impl BootRibbonPrefetch {
             return Ok(BootRibbonPrefetch {
                 endpoint,
                 #[cfg(feature = "fetch")]
-                rx: None,
-                #[cfg(feature = "fetch")]
-                _handle: None,
+                request: None,
             });
         }
         #[cfg(feature = "fetch")]
         {
-            use blaze_http::driver::Fetched;
-            use blaze_http::{Method, Request};
-
-            let shared = heap.shared();
-            let places = blaze_http::roots::Places { cert_file: None, cert_dir: None };
-            let Ok(tls) = blaze_http::roots::system(places, heap.alloc()) else {
-                return Ok(BootRibbonPrefetch { endpoint, rx: None, _handle: None });
-            };
-            let mut config = blaze_http::Config::new(blaze_http::ConfigOpts {
-                tls,
-                user_agent: REMOTE_CAS_USER_AGENT,
-                timeout: REMOTE_CAS_TIMEOUT,
-                alloc: shared,
-            });
-            if effective_auth.is_some() {
-                config.redirects = 0;
-            }
-            let Ok(handle) = blaze_http::driver::Handle::spawn(blaze_http::Client::new(config), 2)
-            else {
-                return Ok(BootRibbonPrefetch { endpoint, rx: None, _handle: None });
-            };
-            let mut req_headers = blaze_own::Vec::new_in(shared);
-            if let Some(auth) = effective_auth {
-                let val = bearer_value_of(auth);
-                req_headers.push((
-                    blaze_own::String::from_str_in("Authorization", shared),
-                    blaze_own::String::from_str_in(val, shared),
-                ));
-            }
-            let https_only = effective_auth.is_some() || ribbon_url.as_str().starts_with("https://");
-            let request = Request {
-                method: Method::Get,
-                url: blaze_own::String::from_str_in(ribbon_url.as_str(), shared),
-                range: None,
-                headers: req_headers,
-                body: blaze_own::Vec::new_in(shared),
-                gzip: false,
-                most: MAX_RIBBON_WIRE_BYTES,
-                https_only,
-            };
-            let (tx, rx) = blaze_core::chan::unbounded::<(u64, Fetched<'static>)>();
-            handle.fetch(request, REMOTE_CAS_TIMEOUT, 1, &tx);
-            drop(tx);
-            Ok(BootRibbonPrefetch { endpoint, rx: Some(rx), _handle: Some(handle) })
+            let request = BootGet::start(ribbon_url.as_str(), effective_auth, MAX_RIBBON_WIRE_BYTES, heap)?;
+            Ok(BootRibbonPrefetch { endpoint, request: Some(request) })
         }
         #[cfg(not(feature = "fetch"))]
         {
             let _ = (ribbon_url, effective_auth, heap);
-            Ok(BootRibbonPrefetch { endpoint })
+            Err(RemoteCasClientError::TransportUnavailable)
         }
     }
 
     /// Joins the in-flight boot Ribbon filter prefetch and copies the verified bytes into `out_buf`
     /// (`Ok(true)` if 200 OK, `Ok(false)` if 404 or offline).
-    pub(crate) fn collect_into(
-        self,
+    fn collect_into(
+        &self,
         out_buf: &mut Vec<u8>,
     ) -> Result<bool, RemoteCasClientError> using alloc: blaze_own::Alloc<'_> {
         #[cfg(feature = "fetch")]
         {
-            let Some(rx) = self.rx else {
+            let Some(request) = self.request.as_ref() else {
                 return Ok(false);
             };
             let wait = REMOTE_CAS_TIMEOUT.saturating_add(REMOTE_CAS_WAIT_SLACK);
-            match blaze_http::mailbox::answer("remote CAS boot BLZRIB01 prefetch", &rx, wait) {
+            match blaze_http::mailbox::answer("remote CAS boot BLZRIB01 prefetch", &request.rx, wait) {
                 Ok(Some((_, blaze_http::driver::Fetched::Answered { status: 200, body, .. }))) => {
                     out_buf
                         .try_extend_from_slice(body.as_slice())
@@ -997,9 +1004,7 @@ pub(crate) fn ingest_seed_pack<'id, S: LocalCasRecordSink, A: Allocator>(
 pub(crate) struct BootSeedPrefetch {
     pub(crate) endpoint: RemoteCasEndpoint,
     #[cfg(feature = "fetch")]
-    rx: Option<blaze_core::chan::Receiver<(u64, blaze_http::driver::Fetched<'static>)>>,
-    #[cfg(feature = "fetch")]
-    _handle: Option<blaze_http::driver::Handle>,
+    request: Option<BootGet>,
 }
 
 impl BootSeedPrefetch {
@@ -1019,62 +1024,18 @@ impl BootSeedPrefetch {
             return Ok(BootSeedPrefetch {
                 endpoint,
                 #[cfg(feature = "fetch")]
-                rx: None,
-                #[cfg(feature = "fetch")]
-                _handle: None,
+                request: None,
             });
         }
         #[cfg(feature = "fetch")]
         {
-            use blaze_http::driver::Fetched;
-            use blaze_http::{Method, Request};
-
-            let shared = heap.shared();
-            let places = blaze_http::roots::Places { cert_file: None, cert_dir: None };
-            let Ok(tls) = blaze_http::roots::system(places, heap.alloc()) else {
-                return Ok(BootSeedPrefetch { endpoint, rx: None, _handle: None });
-            };
-            let mut config = blaze_http::Config::new(blaze_http::ConfigOpts {
-                tls,
-                user_agent: REMOTE_CAS_USER_AGENT,
-                timeout: REMOTE_CAS_TIMEOUT,
-                alloc: shared,
-            });
-            if auth_header.is_some() {
-                config.redirects = 0;
-            }
-            let Ok(handle) = blaze_http::driver::Handle::spawn(blaze_http::Client::new(config), 2)
-            else {
-                return Ok(BootSeedPrefetch { endpoint, rx: None, _handle: None });
-            };
-            let mut req_headers = blaze_own::Vec::new_in(shared);
-            if let Some(auth) = auth_header {
-                let val = bearer_value_of(auth);
-                req_headers.push((
-                    blaze_own::String::from_str_in("Authorization", shared),
-                    blaze_own::String::from_str_in(val, shared),
-                ));
-            }
-            let https_only = auth_header.is_some() || seed_url.as_str().starts_with("https://");
-            let request = Request {
-                method: Method::Get,
-                url: blaze_own::String::from_str_in(seed_url.as_str(), shared),
-                range: None,
-                headers: req_headers,
-                body: blaze_own::Vec::new_in(shared),
-                gzip: false,
-                most: MAX_SEED_PACK_WIRE_BYTES,
-                https_only,
-            };
-            let (tx, rx) = blaze_core::chan::unbounded::<(u64, Fetched<'static>)>();
-            handle.fetch(request, REMOTE_CAS_TIMEOUT, 1, &tx);
-            drop(tx);
-            Ok(BootSeedPrefetch { endpoint, rx: Some(rx), _handle: Some(handle) })
+            let request = BootGet::start(seed_url.as_str(), auth_header, MAX_SEED_PACK_WIRE_BYTES, heap)?;
+            Ok(BootSeedPrefetch { endpoint, request: Some(request) })
         }
         #[cfg(not(feature = "fetch"))]
         {
             let _ = (seed_url, auth_header, heap);
-            Ok(BootSeedPrefetch { endpoint })
+            Err(RemoteCasClientError::TransportUnavailable)
         }
     }
 
@@ -1087,11 +1048,11 @@ impl BootSeedPrefetch {
     ) -> Result<Option<SeedIngestSummary>, RemoteCasClientError> {
         #[cfg(feature = "fetch")]
         {
-            let Some(rx) = self.rx else {
+            let Some(request) = self.request else {
                 return Ok(None);
             };
             let wait = REMOTE_CAS_TIMEOUT.saturating_add(REMOTE_CAS_WAIT_SLACK);
-            match blaze_http::mailbox::answer("remote CAS branch seed prefetch", &rx, wait) {
+            match blaze_http::mailbox::answer("remote CAS branch seed prefetch", &request.rx, wait) {
                 Ok(Some((_, blaze_http::driver::Fetched::Answered { status: 200, body, .. }))) => {
                     let summary = ingest_seed_pack(
                         body.as_slice(),
@@ -1660,11 +1621,11 @@ impl<'a> SeedRepoCoords<'a> {
         }
         let branch = match crate::env_var(env, BLAZE_REMOTE_CACHE_SEED_BRANCH_VAR)? {
             Some(b) if !b.trim().is_empty() => Some(b.trim()),
-            _ => match crate::env_var(env, GITHUB_BASE_REF_VAR)? {
+            Some(_) | None => match crate::env_var(env, GITHUB_BASE_REF_VAR)? {
                 Some(b) if !b.trim().is_empty() => Some(b.trim()),
-                _ => match crate::env_var(env, GITHUB_REF_NAME_VAR)? {
+                Some(_) | None => match crate::env_var(env, GITHUB_REF_NAME_VAR)? {
                     Some(b) if !b.trim().is_empty() => Some(b.trim()),
-                    _ => None,
+                    Some(_) | None => None,
                 },
             },
         };
@@ -1743,6 +1704,12 @@ fn read_seed_pack_file(
     Ok(!out.as_slice().is_empty())
 }
 
+/// The mailbox is consumed once. Every later caller observes the same join result.
+enum RibbonJoin {
+    Pending(BootRibbonPrefetch),
+    Complete(Result<(), RemoteCasClientError>),
+}
+
 /// Live linear Remote CAS session owning the parallel `BootRibbonPrefetch` / `BootSeedPrefetch`
 /// handles, verified GitHub OIDC credentials, `RemoteCasClient`, and tracked delta/seed keys
 /// (zero `stored_alloc_adts`, zero `core::fmt`, zero `as` casts, zero `unsafe`).
@@ -1754,9 +1721,8 @@ pub(crate) struct RemoteCasSession {
     seed_pack_path: Option<FixedString<512>>,
     peer_worktree_store: Option<FixedString<512>>,
     auth_header: Option<FixedString<MAX_AUTH_HEADER_BYTES>>,
-    boot_ribbon: Option<BootRibbonPrefetch>,
+    boot_ribbon: RibbonJoin,
     boot_seed: Option<BootSeedPrefetch>,
-    ribbon_joined: bool,
     seed_ingested: bool,
     transport: HttpRemoteCasTransport,
     client: RemoteCasClient,
@@ -1821,9 +1787,8 @@ impl RemoteCasSession {
             seed_pack_path,
             peer_worktree_store,
             auth_header,
-            boot_ribbon: Some(boot_ribbon),
+            boot_ribbon: RibbonJoin::Pending(boot_ribbon),
             boot_seed,
-            ribbon_joined: false,
             seed_ingested: false,
             transport,
             client,
@@ -1838,21 +1803,23 @@ impl RemoteCasSession {
         now_ms: u64,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), RemoteCasClientError> {
-        if self.ribbon_joined {
-            return Ok(());
-        }
-        self.ribbon_joined = true;
-        if let Some(boot_ribbon) = self.boot_ribbon.take() {
-            let erased = Erased::new(alloc.alloc());
-            let mut raw = with alloc = erased.handle() { Scratch::new() };
-            let found = with alloc = erased.handle() { boot_ribbon.collect_into(&mut raw)? };
-            self.client.on_boot_ribbon_bytes(
+        let pending = match &self.boot_ribbon {
+            RibbonJoin::Complete(result) => return *result,
+            RibbonJoin::Pending(pending) => pending,
+        };
+        let erased = Erased::new(alloc.alloc());
+        let mut raw = with alloc = erased.handle() { Scratch::new() };
+        let collected = with alloc = erased.handle() { pending.collect_into(&mut raw) };
+        let result = match collected {
+            Ok(found) => self.client.on_boot_ribbon_bytes(
                 found.then_some(raw.as_slice()),
                 now_ms,
                 alloc,
-            )?;
-        }
-        Ok(())
+            ),
+            Err(err) => Err(err),
+        };
+        self.boot_ribbon = RibbonJoin::Complete(result);
+        result
     }
 
     fn track_seed_key<'id, A: Allocator>(&mut self, key: [u8; 32], alloc: &BrandedAlloc<'id, A>) {
@@ -2362,7 +2329,7 @@ pub(crate) fn with_remote_cas_session<R>(
             }
             Ok(Some(p))
         }
-        _ => Ok(None),
+        Some(_) | None => Ok(None),
     };
     let seed_pack_path = read_seed_path(BLAZE_BRANCH_SEED_PACK_VAR)?;
     let peer_worktree_store = read_seed_path(BLAZE_PEER_WORKTREE_STORE_VAR)?;
@@ -2740,6 +2707,37 @@ pub(crate) mod tests {
         match res {
             Ok(_) => panic!("{msg}"),
             Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn remote_cas_offline_prefetch_needs_no_transport() {
+        let heap = blaze_own::testing::heap();
+        let endpoint = must_ok(RemoteCasEndpoint::parse("https://pkg.ix.dev/orgs/acme"), "endpoint");
+        let ribbon = must_ok(BootRibbonPrefetch::start(endpoint, None, true, heap), "offline ribbon");
+        let seed = must_ok(
+            BootSeedPrefetch::start(endpoint, "acme", "mono", "main", None, true, heap),
+            "offline seed",
+        );
+        with alloc = heap.alloc() {
+            let mut raw = Scratch::new();
+            assert!(!must_ok(ribbon.collect_into(&mut raw), "offline ribbon collection"));
+        }
+        with_brand(|brand| {
+            let alloc = BrandedAlloc::new(heap.alloc(), brand);
+            let mut sink = InMemoryCasSink::new();
+            assert!(must_ok(seed.collect_and_ingest(&mut sink, &alloc), "offline seed collection").is_none());
+        });
+        #[cfg(not(feature = "fetch"))]
+        {
+            assert!(matches!(
+                BootRibbonPrefetch::start(endpoint, None, false, heap),
+                Err(RemoteCasClientError::TransportUnavailable)
+            ));
+            assert!(matches!(
+                BootSeedPrefetch::start(endpoint, "acme", "mono", "main", None, false, heap),
+                Err(RemoteCasClientError::TransportUnavailable)
+            ));
         }
     }
 

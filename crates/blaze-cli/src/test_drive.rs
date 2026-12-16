@@ -918,12 +918,11 @@ impl<'w, 'a> TestTuiBridge<'w, 'a> {
         let Some(meta) = self.suite_meta.get(usize::from(suite_idx)) else {
             return path;
         };
-        if let Some(after_pkg) = path.strip_prefix(meta.package).and_then(|s| s.strip_prefix('/'))
-            && let Some(after_tgt) = after_pkg.strip_prefix(meta.target).and_then(|s| s.strip_prefix('/'))
-        {
-            return after_tgt;
-        }
-        path
+        path.strip_prefix(meta.package)
+            .and_then(|s| s.strip_prefix('/'))
+            .and_then(|s| s.strip_prefix(meta.target))
+            .and_then(|s| s.strip_prefix('/'))
+            .unwrap_or(path)
     }
 
     fn slot_elapsed_ms(&self, suite_idx: u8, name: &str, now_ms: u64) -> u64 {
@@ -1141,10 +1140,9 @@ fn look_test_pass<D: blaze_core::Driver>(
     alloc: Alloc<'_>,
 ) -> Result<bool, DriveError> {
     let pass = cache.look_pass(suite, test)?;
-    if let Some(digest) = pass.and_then(|pass| pass.output)
-        && let Some(format) = machine.pass_output_format()
-        && let Some(path) = machine.path_of_row(row)
-    {
+    if let Some(digest) = pass.and_then(|pass| pass.output) {
+        let Some(format) = machine.pass_output_format() else { return Ok(true) };
+        let Some(path) = machine.path_of_row(row) else { return Ok(true) };
         let mut text = Covariant::new(cap::String::new(), alloc);
         blaze_run::report::passed_output(&mut text, format, path, cache.pass_output(digest)?).map_err(|_| DriveError::Print)?;
         print(text.as_bytes())?;
@@ -1405,10 +1403,8 @@ impl Signals {
     }
 
     fn stopped_by(&self) -> Option<By> {
-        if self.stopped_by.get().is_none()
-            && let Some(by) = self.cancel.get().reason()
-        {
-            self.stopped_by.set(Some(by));
+        if self.stopped_by.get().is_none() {
+            self.stopped_by.set(self.cancel.get().reason());
         }
         self.stopped_by.get()
     }
@@ -1541,12 +1537,12 @@ impl<'b, R: RunOne, C: Fn() -> Nanos> OneEach<'b, R, C> {
             (None, Some(at)) => self.pending.get_mut(at),
             (None, None) => None,
         };
-        if let Some(item) = heard
-            && let Item::Ended { test, .. } = item
-        {
-            let test = *test;
-            *item = Item::NotServed { row, test, why };
-            return Ok(());
+        if let Some(item) = heard {
+            if let Item::Ended { test, .. } = item {
+                let test = *test;
+                *item = Item::NotServed { row, test, why };
+                return Ok(());
+            }
         }
         self.keep_stop(Some(row), OneError::BinServe(why));
         Err(RunError::Seam { call: "serving a workspace binary to a test whose outcome was already given", errno: 0, suite: Some(self.suite) })
@@ -1830,7 +1826,11 @@ impl<R: RunOne, C: Fn() -> Nanos> Zygotes for OneEach<'_, R, C> {
                 test: *test,
                 micros: *micros,
                 how: *how,
-                keep: *keep,
+                keep: match *keep {
+                    Ok(()) if entered.is_empty() => Err(NotKept::Untraced),
+                    Ok(()) => Ok(()),
+                    Err(why) => Err(why),
+                },
                 not_kept_detail: keep_detail.as_ref().map(|detail| detail.as_str()),
                 text: text.as_str(),
                 entered: entered.as_slice(),
@@ -2972,7 +2972,7 @@ struct ParkedGuard<'c, 'h> {
 
 impl Drop for ParkedGuard<'_, '_> {
     fn drop(&mut self) {
-        if let Some(park) = self.parked.take() && !park.peer {
+        if let Some(park) = self.parked.take().filter(|park| !park.peer) {
             self.cache.borrow_mut().release_in_flight(park.row, park.epoch, park.private_retry);
         }
     }
@@ -3477,11 +3477,14 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
         }).transpose()?;
         let mut boot_path = None;
         let mut boot_digest = None;
-        if let Some((key, geom)) = probe
-            && let Some(image) = crate::boot_image::load_warm_image(
+        let warm_image = if let Some((key, geom)) = probe {
+            crate::boot_image::load_warm_image(
                 cx, self.boot.records_dir(cx, frame)?, self.lent, key, head, geom,
             ).map_err(OneError::BootImage)?
-        {
+        } else {
+            None
+        };
+        if let Some(image) = warm_image {
             if !self.suite_cache.borrow_mut().seed_boot_frontier(image.frontier, alloc).map_err(OneError::Parent)? {
                 return Err(OneError::BootImage(crate::boot_image::BootImageError::BadSection {
                     what: "invalid BZBF01 test frontier",
@@ -3511,8 +3514,10 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
                 needs.arm_lazy_native(send.library, send.words);
             }
         }
-        if !boot_image_hit && let Err(cause) = needs.name_personality(head.personality, &mut ahead) {
-            return Err(test_parent_error_places(&mut *self.suite_cache.borrow_mut(), cause));
+        if !boot_image_hit {
+            if let Err(cause) = needs.name_personality(head.personality, &mut ahead) {
+                return Err(test_parent_error_places(&mut *self.suite_cache.borrow_mut(), cause));
+            }
         }
         let mut entered_fns: Scratch<'_, crate::test_cache::EnteredFn<'_>> = with alloc = self.cache_alloc { Scratch::new() };
         // If this test is already impure at launch (eager native C image or custom harness), batch
@@ -3563,9 +3568,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
         #[cfg(target_os = "macos")]
         let mut bin_boot_images: Vec<&str, &Frame> = Vec::new_in(frame);
         let mut _row_stubs = None;
-        if self.expose_bins
-            && let Some(bins_cell) = self.bins
-        {
+        if let Some(bins_cell) = self.bins.filter(|_| self.expose_bins) {
             let bins_ref = bins_cell.borrow();
             if let Some(prepared) = bins_ref
                 .prepare_row_stubs(cx, self.package, self.suite.0, row, frame, alloc)
@@ -4236,9 +4239,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
         } else if let Some(error) = torn {
             return Err(child_error(error));
         }
-        if self.expose_bins
-            && let Some(bins_cell) = self.bins
-        {
+        if let Some(bins_cell) = self.bins.filter(|_| self.expose_bins) {
             bins_cell
                 .borrow_mut()
                 .drain_owner_evidence(self.suite.0, row, &mut entered_fns, &mut keep, &mut keep_detail)
@@ -4249,7 +4250,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
             keep_detail = Some(with alloc = self.tables { Covariant::new(cap::String::from_str("no traced functions entered"), self.tables) });
         }
         codes_guard.finish()?;
-        if let Some((key, geom)) = probe && !boot_image_hit && !calls.is_empty() {
+        if let Some((key, geom)) = probe.filter(|_| !boot_image_hit && !calls.is_empty()) {
             let mut symbols = with alloc = alloc { Scratch::with_capacity(calls.len().min(suite_cache::WARM_CAP)) };
             with alloc = alloc {
                 symbols.extend_from_iter(calls.iter().take(suite_cache::WARM_CAP).map(|call| call.symbol));
@@ -4532,9 +4533,7 @@ fn extract_panic_message(stderr: &str) -> &str {
         let body = body.strip_suffix('\n').unwrap_or(body);
         return body.strip_suffix('\r').unwrap_or(body);
     }
-    if let Some(quoted) = after.strip_prefix('\'')
-        && let Some((payload, _loc)) = quoted.rsplit_once("', ")
-    {
+    if let Some((payload, _loc)) = after.strip_prefix('\'').and_then(|quoted| quoted.rsplit_once("', ")) {
         return payload;
     }
     ""
@@ -5172,11 +5171,10 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
                 continue;
             }
             let mut row = asked(unit, raw, &spec.builder, effective_grants, args, config.output);
-            if let Some(ref plan) = suite_cone_plan
-                && let Ok(row_u32) = u32::try_from(at)
-                && !plan.is_affected(suite_id.0, row_u32)
-            {
-                _suite_cone_unaffected = _suite_cone_unaffected.saturating_add(1);
+            if let (Some(plan), Ok(row_u32)) = (suite_cone_plan.as_ref(), u32::try_from(at)) {
+                if !plan.is_affected(suite_id.0, row_u32) {
+                    _suite_cone_unaffected = _suite_cone_unaffected.saturating_add(1);
+                }
             }
             if specs.len() > 1 {
                 let mut path: String<blaze_own::Bump<'a>> = String::new_in(bump);
@@ -5262,13 +5260,13 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
     let mut dirty_bump: Vec<bool, blaze_own::Bump<'a>> = Vec::with_capacity_in(specs.len(), bump);
     dirty_bump.resize(specs.len(), false);
     for effect in pending_runs.iter() {
-        if let Effect::Run { row, .. } = effect
-            && let Ok(row_idx) = usize::try_from(*row)
-            && let Some(loc) = locations.get(row_idx)
-            && let Ok(suite_idx) = usize::try_from(loc.suite.0)
-            && let Some(flag) = dirty_bump.get_mut(suite_idx)
-        {
-            *flag = true;
+        if let Effect::Run { row, .. } = effect {
+            let Ok(row_idx) = usize::try_from(*row) else { continue };
+            let Some(loc) = locations.get(row_idx) else { continue };
+            let Ok(suite_idx) = usize::try_from(loc.suite.0) else { continue };
+            if let Some(flag) = dirty_bump.get_mut(suite_idx) {
+                *flag = true;
+            }
         }
     }
     for &(test_id, owner, is_ignored, is_bench) in row_meta.iter() {
@@ -5295,7 +5293,7 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
                 },
             }
         };
-        if dirty && let Some(flag) = dirty_bump.get_mut(suite_idx) {
+        if let Some(flag) = dirty_bump.get_mut(suite_idx).filter(|_| dirty) {
             *flag = true;
         }
     }
@@ -5688,17 +5686,30 @@ fn lib_key_to_item_key(key: LibKey) -> ItemKey {
 /// Live SFI/isolation probe wired into [`crate::jit_test_runner::HybridJitZygotes`] during
 /// [`run_dirty`]: routes pure self-contained Lean-4 SFI verified `CodeRecord`s directly to the
 /// zero-fork in-process executor while sending tests requiring OS process isolation to `OneEach`.
-struct LiveRowSfiProbe<'r, 's, 'h> {
+struct LiveRowSfiProbe<'r, 's, 'h, 'a> {
     suites: &'r [Option<Suite<'s, 'h>>],
     suite_caches: &'r [Option<RefCell<suite_cache::SuiteCache<'h>>>],
+    roots_caches: &'r [Option<RefCell<RootsCache<'a>>>],
     locations: &'r [Location],
     prior_not_kept: &'r [bool],
     nocapture: bool,
     explicit_process_mode: bool,
-    alloc: Alloc<'r>,
+    alloc: Alloc<'a>,
 }
 
-impl crate::jit_test_runner::RowSfiProbe for LiveRowSfiProbe<'_, '_, '_> {
+impl LiveRowSfiProbe<'_, '_, '_, '_> {
+    /// Borrow the exact entry validated by EntryCheck, leaving it for the launcher
+    /// if this row requires a process. The publication borrow cannot escape the call.
+    fn with_pure_root<T>(&self, loc: Location, visit: impl FnOnce(&[u8]) -> T) -> Option<T> {
+        let suite = usize::try_from(loc.suite.0).ok()?;
+        let roots = self.roots_caches.get(suite)?.as_ref()?;
+        let head = roots.borrow().rows.get(&loc.row)?.head();
+        let cache = self.suite_caches.get(suite)?.as_ref()?.borrow();
+        Some(visit(cache.cached_pure_code_for_root(head)?))
+    }
+}
+
+impl crate::jit_test_runner::RowSfiProbe for LiveRowSfiProbe<'_, '_, '_, '_> {
     fn classify_row(&self, flat: u32) -> crate::jit_test_runner::IsolationRoute {
         use crate::jit_test_runner::{
             IsolatedReason, IsolationRoute, TestIsolationInput, classify_test_isolation,
@@ -5723,19 +5734,8 @@ impl crate::jit_test_runner::RowSfiProbe for LiveRowSfiProbe<'_, '_, '_> {
         let eager_native = suite.native.ok().flatten().is_some_and(|send| {
             send.load_mode == crate::engine_native::NativeLoadMode::Eager || !suite.unit.tests.harnessed()
         });
-        let item_key = lib_key_to_item_key(row.key);
         // A prior refusal of any kind requires the launcher to retrace or restore an image.
         let prior = self.prior_not_kept.get(index).copied().unwrap_or(true);
-        let sfi_self_contained_ready = !prior && self
-            .suite_caches
-            .get(suite_idx)
-            .and_then(|sc| sc.as_ref())
-            .is_some_and(|sc| {
-                let borrowed = sc.borrow();
-                borrowed
-                    .cached_pure_code_for_item(item_key)
-                    .is_some_and(|bytes| verify_sfi_test_record(bytes, self.alloc).is_ok())
-            });
         let input = TestIsolationInput {
             path: row.path,
             harnessed: suite.unit.tests.harnessed(),
@@ -5747,9 +5747,11 @@ impl crate::jit_test_runner::RowSfiProbe for LiveRowSfiProbe<'_, '_, '_> {
             prior_not_kept: prior.then_some(NotKept::Untraced),
             nocapture: self.nocapture,
             explicit_process_mode: self.explicit_process_mode,
-            sfi_self_contained_ready,
         };
-        classify_test_isolation(&input)
+        classify_test_isolation(&input, || {
+            self.with_pure_root(loc, |bytes| verify_sfi_test_record(bytes, self.alloc).is_ok())
+                .unwrap_or(false)
+        })
     }
 
     fn run_in_process_row<'a>(
@@ -5759,13 +5761,7 @@ impl crate::jit_test_runner::RowSfiProbe for LiveRowSfiProbe<'_, '_, '_> {
         alloc: Alloc<'a>,
     ) -> Option<crate::jit_test_runner::TestExecOutcome<'a>> {
         let loc = usize::try_from(flat).ok().and_then(|idx| self.locations.get(idx)).copied()?;
-        let suite_idx = usize::try_from(loc.suite.0).ok()?;
-        let suite = self.suites.get(suite_idx).and_then(|s| s.as_ref())?;
-        let row = suite.unit.tests.row(usize::try_from(loc.row).ok()?).ok()??;
-        let item_key = lib_key_to_item_key(row.key);
-        let sc = self.suite_caches.get(suite_idx).and_then(|cell| cell.as_ref())?.borrow();
-        let bytes = sc.cached_pure_code_for_item(item_key)?;
-        Some(crate::jit_test_runner::execute_sfi_code_record(bytes, budget, alloc))
+        self.with_pure_root(loc, |bytes| crate::jit_test_runner::execute_sfi_code_record(bytes, budget, alloc))
     }
 }
 
@@ -5976,6 +5972,7 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
     let sfi_probe = LiveRowSfiProbe {
         suites,
         suite_caches: suite_caches.as_slice(),
+        roots_caches: roots_caches.as_slice(),
         locations,
         prior_not_kept,
         nocapture,

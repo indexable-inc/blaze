@@ -546,11 +546,15 @@ impl<'h> SuiteCache<'h> {
         self.warm_order.len()
     }
 
-    /// Returns the pure compiled `CodeRecord` bytes for `item` when already cached in this suite.
-    pub(crate) fn cached_pure_code_for_item(&self, item: ItemKey) -> Option<&[u8]> {
+    /// The SFI executor calls only the validated unit entry. A report shim may share
+    /// its test's tabled item but requires the launcher's C main calling convention.
+    pub(crate) fn cached_pure_code_for_root(&self, head: StartHead) -> Option<&[u8]> {
+        if head.line.form != blaze_ladder::run::special::EntryForm::Unit {
+            return None;
+        }
         self.pubs
-            .values()
-            .find(|entry| entry.tabled == Some(item) && entry.purity.is_ok())
+            .get(&head.line.symbol.0)
+            .filter(|entry| entry.purity.is_ok())
             .map(|entry| entry.bytes.as_slice())
     }
 
@@ -1442,11 +1446,11 @@ impl<'h> SuiteCache<'h> {
             if datum.unkeyed {
                 *any_unkeyed = true;
             }
-            if datums_purity.is_ok()
-                && let Err(why) = datum.purity
-            {
-                *datums_purity = Err(why);
-                *datums_purity_detail = datum.purity_detail.as_ref().map(|detail| detail.as_str());
+            if datums_purity.is_ok() {
+                if let Err(why) = datum.purity {
+                    *datums_purity = Err(why);
+                    *datums_purity_detail = datum.purity_detail.as_ref().map(|detail| detail.as_str());
+                }
             }
             out_data.push(Datum { symbol: static_sym, record: datum.record });
             if child.sent_records.insert(datum.record.0) {
@@ -1627,15 +1631,16 @@ impl<'h> SuiteCache<'h> {
         {
             return StdPurityGrant::StdEnvEnviron;
         }
-        if let Some((owner, member)) = self.names.records.member_owner(lib)
-            && matches!(member, "write" | "write_vectored")
-            && self
-                .names
-                .records
-                .home_of(owner)
-                .is_some_and(|m| module_is(m, &["std", "sys", "fd", "unix"]))
-        {
-            return StdPurityGrant::StdFdWrite;
+        if let Some((owner, member)) = self.names.records.member_owner(lib) {
+            if matches!(member, "write" | "write_vectored")
+                && self
+                    .names
+                    .records
+                    .home_of(owner)
+                    .is_some_and(|m| module_is(m, &["std", "sys", "fd", "unix"]))
+            {
+                return StdPurityGrant::StdFdWrite;
+            }
         }
         if self.names.records.name_of(lib) == Some("register")
             && self

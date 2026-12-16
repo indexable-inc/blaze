@@ -222,9 +222,7 @@ fn collect_doc_blocks<'a>(source: &str, alloc: Alloc<'a>) -> Scratch<'a, DocBloc
     let mut cur: Option<(bool, DocBlock<'a>)> = None;
 
     let flush = |cur: &mut Option<(bool, DocBlock<'a>)>, blocks: &mut Vec<DocBlock<'a>>| {
-        if let Some((_, block)) = cur.take()
-            && !block.lines.is_empty()
-        {
+        if let Some((_, block)) = cur.take().filter(|(_, block)| !block.lines.is_empty()) {
             with alloc = alloc {
                 blocks.push(block);
             }
@@ -237,9 +235,7 @@ fn collect_doc_blocks<'a>(source: &str, alloc: Alloc<'a>) -> Scratch<'a, DocBloc
                     doc_line: u32,
                     source_at: usize,
                     text: &str| {
-        if let Some((cur_inner, _)) = cur.as_ref()
-            && *cur_inner != inner
-        {
+        if cur.as_ref().is_some_and(|(cur_inner, _)| *cur_inner != inner) {
             flush(cur, blocks);
         }
         let (_, block) = cur.get_or_insert_with(|| with alloc = alloc { (inner, DocBlock { lines: Scratch::new() }) });
@@ -313,9 +309,8 @@ fn collect_doc_blocks<'a>(source: &str, alloc: Alloc<'a>) -> Scratch<'a, DocBloc
         }
 
         // Doc attribute: `#[doc = "..."]` or `#![doc = "..."]`.
-        if b == b'#'
-            && let Some((inner, decoded, next_i, next_line)) = try_parse_doc_attr(source, i, line, alloc)
-        {
+        let attr = if b == b'#' { try_parse_doc_attr(source, i, line, alloc) } else { None };
+        if let Some((inner, decoded, next_i, next_line)) = attr {
             let mut attr_line = line;
             for piece in decoded.as_str().split('\n') {
                 let clean = piece.strip_suffix('\r').unwrap_or(piece);
@@ -393,12 +388,8 @@ fn push_block_comment_lines<'a>(
     text: &str,
     alloc: Alloc<'a>,
 ) {
-    if let Some((cur_inner, _)) = cur.as_ref()
-        && *cur_inner != inner
-    {
-        if let Some((_, block)) = cur.take()
-            && !block.lines.is_empty()
-        {
+    if cur.as_ref().is_some_and(|(cur_inner, _)| *cur_inner != inner) {
+        if let Some((_, block)) = cur.take().filter(|(_, block)| !block.lines.is_empty()) {
             with alloc = alloc {
                 blocks.push(block);
             }
@@ -560,33 +551,39 @@ fn parse_quoted_string_literal<'a>(
                 b'"' => out.push('"'),
                 b'\'' => out.push('\''),
                 b'0' => out.push('\0'),
-                b'\n' => {
-                    line = line.saturating_add(1);
-                    while i + 1 < len && matches!(bytes[i + 1], b' ' | b'\t') {
-                        i += 1;
-                    }
+                b'\n' | b'\r' if bytes[i] == b'\n' || bytes.get(i + 1) == Some(&b'\n') => {
+                    skip_ws_lines(bytes, &mut i, &mut line);
+                    continue;
                 }
                 b'x' if i + 2 < len => {
-                    if let Ok(hex) = core::str::from_utf8(&bytes[i + 1..i + 3])
-                        && let Ok(val) = u8::from_str_radix(hex, 16)
-                    {
-                        out.push(val as char);
-                        i += 2;
+                    let high = char::from(bytes[i + 1]).to_digit(16)?;
+                    let low = char::from(bytes[i + 2]).to_digit(16)?;
+                    if high > 7 {
+                        return None;
                     }
+                    out.push(char::from_u32(high * 16 + low)?);
+                    i += 2;
                 }
                 b'u' if i + 1 < len && bytes[i + 1] == b'{' => {
-                    if let Some(rel_end) = bytes[i + 2..].iter().position(|&c| c == b'}') {
-                        let digits = &bytes[i + 2..i + 2 + rel_end];
-                        if let Ok(s) = core::str::from_utf8(digits)
-                            && let Ok(code) = u32::from_str_radix(s, 16)
-                            && let Some(ch) = char::from_u32(code)
-                        {
-                            out.push(ch);
-                            i += 2 + rel_end;
+                    i += 2;
+                    let mut code = 0u32;
+                    let mut digits = 0;
+                    while i < len && bytes[i] != b'}' {
+                        if bytes[i] != b'_' || digits == 0 {
+                            digits += 1;
+                            if digits > 6 {
+                                return None;
+                            }
+                            code = code * 16 + char::from(bytes[i]).to_digit(16)?;
                         }
+                        i += 1;
                     }
+                    if digits == 0 || i == len {
+                        return None;
+                    }
+                    out.push(char::from_u32(code)?);
                 }
-                other => out.push(other as char),
+                _ => return None,
             }
             i += 1;
             continue;
@@ -789,9 +786,8 @@ fn extract_fenced_blocks<'a>(
         let stripped = line_text.trim_start_matches(' ');
         let leading = line_text.len() - stripped.len();
         // CommonMark fenced blocks allow up to 3 spaces of indentation.
-        if leading <= 3
-            && let Some((fence_char, fence_len, info)) = parse_opening_fence(stripped)
-        {
+        let opening = if leading <= 3 { parse_opening_fence(stripped) } else { None };
+        if let Some((fence_char, fence_len, info)) = opening {
             let fence_line = block.lines[idx].line;
             let source_at = block.lines[idx].source_at;
             idx += 1;
@@ -982,6 +978,11 @@ fn split_crate_attrs<'a>(code: &str) -> (Guarded<'a, String>, Guarded<'a, String
             body.0.push_str(line);
         }
     }
+    // Wrappers append the body verbatim. Even indentation after a newline
+    // can be part of a literal. Separate the following wrapper syntax once.
+    if !body.0.as_str().ends_with('\n') {
+        body.0.push('\n');
+    }
     (attrs, body)
 }
 
@@ -1006,9 +1007,6 @@ pub(crate) fn wrap_for_check<'a>(doctest: &Doctest<'_>) -> Guarded<'a, String> u
     out.0.push_str(attrs.0.as_str());
     if doctest.has_main {
         out.0.push_str(body.0.as_str());
-        if !out.0.as_str().ends_with('\n') {
-            out.0.push('\n');
-        }
         return out;
     }
     let no_std = contains_no_std_attr(attrs.0.as_str());
@@ -1018,11 +1016,7 @@ pub(crate) fn wrap_for_check<'a>(doctest: &Doctest<'_>) -> Guarded<'a, String> u
     } else {
         out.0.push_str("#[allow(unused)]\nfn main() {\n");
     }
-    for line in body.0.as_str().split('\n') {
-        out.0.push_str("    ");
-        out.0.push_str(line);
-        out.0.push('\n');
-    }
+    out.0.push_str(body.0.as_str());
     out.0.push_str("}\n");
     out
 }
@@ -1037,11 +1031,7 @@ pub(crate) fn wrap_for_test<'a>(doctest: &Doctest<'_>) -> Guarded<'a, String> us
     if doctest.has_main {
         out.0.push_str("mod __blaze_dt {\n");
         out.0.push_str("    #[allow(unused)]\n");
-        for line in body.0.as_str().split('\n') {
-            out.0.push_str("    ");
-            out.0.push_str(line);
-            out.0.push('\n');
-        }
+        out.0.push_str(body.0.as_str());
         out.0.push_str("    #[test]\n");
         if should_panic {
             out.0.push_str("    #[should_panic]\n");
@@ -1076,11 +1066,7 @@ pub(crate) fn wrap_for_test<'a>(doctest: &Doctest<'_>) -> Guarded<'a, String> us
     } else {
         out.0.push_str("    fn __body() {\n");
     }
-    for line in body.0.as_str().split('\n') {
-        out.0.push_str("        ");
-        out.0.push_str(line);
-        out.0.push('\n');
-    }
+    out.0.push_str(body.0.as_str());
     out.0.push_str("    }\n");
     if ret_result {
         out.0.push_str(
@@ -1095,86 +1081,150 @@ pub(crate) fn wrap_for_test<'a>(doctest: &Doctest<'_>) -> Guarded<'a, String> us
     out
 }
 
-/// Scans `source` for non-`#[cfg(test)]` external `mod <ident>;` declarations (with optional
-/// `#[path = "..."]`), returning `(ident, explicit_path)` pairs.
-fn scan_external_mods<'s, 'a>(source: &'s str) -> Scratch<'a, (&'s str, Option<&'s str>)> using alloc: Alloc<'a> {
+/// Consume a token tree after its opening delimiter. Literals are single tokens.
+fn skip_tree<'s>(words: &mut impl Iterator<Item = (&'s str, bool)>) {
+    let mut depth = 1usize;
+    for (word, _) in words {
+        if matches!(word, "(" | "[" | "{") {
+            depth += 1;
+        } else if matches!(word, ")" | "]" | "}") {
+            depth -= 1;
+            if depth == 0 {
+                break;
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ExternalMod<'s, 'f> {
+    name: &'s str,
+    dir: &'f str,
+    explicit: Option<&'f str>,
+    conditional: bool,
+}
+
+fn scan_external_mods<'s, 'f, 'a>(
+    source: &'s str,
+    parent_dir: &'f str,
+    child_dir: &'f str,
+    frame: &'f Frame,
+) -> Result<Scratch<'a, ExternalMod<'s, 'f>>, CliError> using alloc: Alloc<'a> {
+    use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
+
+    // Keep literals whole and discard trivia, so neither line breaks nor semicolons
+    // inside a comment, string or #[path] can split a declaration.
+    let mut end = 0usize;
+    let mut words = tokenize(source, FrontmatterAllowed::No, Cpu::BASELINE)
+        .filter_map(|token| {
+            let start = end;
+            end += token.len as usize;
+            if matches!(token.kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }) {
+                return None;
+            }
+            Some((&source[start..end], matches!(token.kind, TokenKind::Ident | TokenKind::RawIdent)))
+        })
+        .peekable();
     let mut out = Scratch::new();
+    let mut scopes = Scratch::new();
+    let mut dir = child_dir;
+    let mut path_base = parent_dir;
+    let mut conditional = false;
+    let mut cfg_pending = false;
     let mut cfg_test_pending = false;
     let mut path_pending = None;
-    let mut in_block_comment = 0u32;
-
-    for raw in source.lines() {
-        let mut s = raw.trim();
-        if in_block_comment > 0 {
-            for w in s.as_bytes().windows(2) {
-                if w == b"/*" {
-                    in_block_comment += 1;
-                } else if w == b"*/" {
-                    in_block_comment = in_block_comment.saturating_sub(1);
-                }
-            }
-            continue;
-        }
-        if s.starts_with("/*") {
-            for w in s.as_bytes().windows(2) {
-                if w == b"/*" {
-                    in_block_comment += 1;
-                } else if w == b"*/" {
-                    in_block_comment = in_block_comment.saturating_sub(1);
-                }
-            }
-            continue;
-        }
-        if s.is_empty() || s.starts_with("//") {
-            continue;
-        }
-        if s.starts_with("#[") {
-            if s.contains("cfg(test)") {
-                cfg_test_pending = true;
-            }
-            if let Some(after) = s.strip_prefix("#[path") {
-                let after = after.trim_start();
-                if let Some(after_eq) = after.strip_prefix('=') {
-                    let after_eq = after_eq.trim_start();
-                    if let Some(rest) = after_eq.strip_prefix('"')
-                        && let Some(end) = rest.find('"')
-                    {
-                        path_pending = Some(&rest[..end]);
+    while let Some((word, ident)) = words.next() {
+        if word == "#" && words.peek() == Some(&("[", false)) {
+            let _ = words.next();
+            // Only cfg and path = "..." affect this walk. Consume longer
+            // attributes in full, including any nested brackets.
+            let mut attr = [""; 4];
+            let mut len = 0;
+            let mut depth = 1usize;
+            for (part, _) in words.by_ref() {
+                if part == "[" {
+                    depth += 1;
+                } else if part == "]" {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
                     }
                 }
-            }
-            continue;
-        }
-        // Strip leading visibility (`pub`, `pub(crate)`, `pub(super)`, `pub(in ...)`).
-        if let Some(rest) = s.strip_prefix("pub") {
-            if rest.starts_with('(') {
-                if let Some(close) = rest.find(')') {
-                    s = rest[close + 1..].trim_start();
+                if len < attr.len() {
+                    attr[len] = part;
                 }
-            } else if rest.starts_with(char::is_whitespace) {
-                s = rest.trim_start();
+                len += 1;
             }
-        }
-        if let Some(rest) = s.strip_prefix("mod ") {
-            let rest = rest.trim_start();
-            let ident_len = rest
-                .bytes()
-                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                .count();
-            let ident = &rest[..ident_len];
-            let tail = rest[ident_len..].trim_start();
-            if !ident.is_empty() && tail.starts_with(';') && !cfg_test_pending {
-                out.push((ident, path_pending.take()));
-            } else {
-                path_pending = None;
+            if len == 4 && attr == ["cfg", "(", "test", ")"] {
+                cfg_test_pending = true;
+            } else if attr[0] == "cfg" && attr[1] == "(" {
+                cfg_pending = true;
+            } else if len == 3 && attr[0] == "path" && attr[1] == "=" {
+                path_pending = Some(attr[2]);
             }
-            cfg_test_pending = false;
             continue;
         }
+        if word == "pub" {
+            if words.peek() == Some(&("(", false)) {
+                let _ = words.next();
+                skip_tree(&mut words);
+            }
+            continue;
+        }
+        if ident && words.peek() == Some(&("!", false)) {
+            let _ = words.next();
+            if word == "macro_rules" && matches!(words.peek(), Some(&(_, true))) {
+                let _ = words.next();
+            }
+            if matches!(words.peek(), Some(&("(" | "[" | "{", false))) {
+                let _ = words.next();
+                skip_tree(&mut words);
+            }
+        } else if word == "mod" {
+            let Some((name, _)) = words.next() else { break };
+            let name = name.strip_prefix("r#").unwrap_or(name);
+            let Some((body, _)) = words.next() else { break };
+            if cfg_test_pending {
+                if body == "{" {
+                    skip_tree(&mut words);
+                }
+            } else {
+                let explicit = if let Some(literal) = path_pending {
+                    let parsed = if literal.starts_with('r') {
+                        parse_raw_string_literal(literal, 0, 1, alloc)
+                    } else {
+                        parse_quoted_string_literal(literal, 0, 1)
+                    };
+                    let (path, _, _) = parsed.filter(|(_, end, _)| *end == literal.len())
+                        .ok_or(CliError::Text { what: "invalid doctest module path literal" })?;
+                    Some(join_rel(path_base, path.as_str(), "", frame)?)
+                } else {
+                    None
+                };
+                if body == ";" {
+                    out.push(ExternalMod { name, dir, explicit, conditional: conditional || cfg_pending });
+                } else if body == "{" {
+                    scopes.push((dir, path_base, conditional));
+                    dir = match explicit {
+                        Some(path) => path,
+                        None => join_rel(dir, name, "", frame)?,
+                    };
+                    path_base = dir;
+                    conditional |= cfg_pending;
+                }
+            }
+        } else if word == "{" {
+            scopes.push((dir, path_base, conditional));
+        } else if word == "}" {
+            if let Some(scope) = scopes.pop() {
+                (dir, path_base, conditional) = scope;
+            }
+        }
+        cfg_pending = false;
         cfg_test_pending = false;
         path_pending = None;
     }
-    out
+    Ok(out)
 }
 
 /// Discovered library crate eligible for doctests.
@@ -1298,21 +1348,37 @@ pub(crate) fn collect_crate_sources<'a, 'f>(
     let mut results = with alloc = alloc { Scratch::new() };
     let mut queue = with alloc = alloc { Scratch::new() };
     with alloc = alloc {
-        queue.push((lib_root, true));
+        queue.push((join_rel("", lib_root, "", frame)?, true, false));
     }
 
-    while let Some((file_rel, is_crate_or_mod_root)) = queue.pop() {
-        if results.len() >= MAX_CRATE_FILES {
-            break;
+    // A missing candidate is normal (foo.rs or foo/mod.rs). Once queued,
+    // only cfg-gated declarations may refer to absent files.
+    let is_file = |candidate: &str| -> Result<bool, CliError> {
+        match root.stat(cx, &Path::new(candidate)?) {
+            Ok(meta) => Ok(meta.is_some_and(|m| !m.dir)),
+            Err(err) if err.kind == bstd::fs::FsKind::NotFound => Ok(false),
+            Err(err) => Err(err.into()),
         }
-        let first_visit = with alloc = alloc { visited.0.insert(file_rel) };
-        if !first_visit {
+    };
+    while let Some((file_rel, is_crate_or_mod_root, conditional)) = queue.pop() {
+        if visited.0.contains(&file_rel) {
             continue;
         }
-        let Ok(rel_path) = Path::new(file_rel) else { continue };
+        if results.len() >= MAX_CRATE_FILES {
+            return Err(CliError::Text { what: "doctest discovery exceeded 1024 source files in one library crate" });
+        }
+        let rel_path = Path::new(file_rel)?;
         let mut bytes = bstd::mem::Bytes::new_in(frame, "doctest source file");
-        let Ok(_) = root.read_all(cx, &rel_path, &mut bytes) else { continue };
-        let Ok(source) = core::str::from_utf8(bytes.as_slice()) else { continue };
+        match root.read_all(cx, &rel_path, &mut bytes) {
+            Ok(_) => {}
+            Err(err) if conditional && err.kind == bstd::fs::FsKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        }
+        with alloc = alloc {
+            let _ = visited.0.insert(file_rel);
+        }
+        let source = core::str::from_utf8(bytes.as_slice())
+            .map_err(|_| CliError::Text { what: "a doctest source file is not UTF-8" })?;
         let parent_dir = match file_rel.rsplit_once('/') {
             Some((dir, _)) => dir,
             None => "",
@@ -1326,34 +1392,30 @@ pub(crate) fn collect_crate_sources<'a, 'f>(
         let child_dir = if is_crate_or_mod_root || file_stem == "mod" || file_stem == "lib" {
             parent_dir
         } else {
-            join_rel(parent_dir, file_stem, "", frame)
+            join_rel(parent_dir, file_stem, "", frame)?
         };
 
-        let mods = with alloc = alloc { scan_external_mods(source) };
-        for &(ident, explicit) in mods.iter() {
-            if let Some(rel) = explicit {
-                let joined = join_rel(parent_dir, rel, "", frame);
+        let mods = with alloc = alloc { scan_external_mods(source, parent_dir, child_dir, frame)? };
+        for module in mods.iter() {
+            let child_conditional = conditional || module.conditional;
+            if let Some(joined) = module.explicit {
                 let is_mod_rs = joined.ends_with("/mod.rs") || joined == "mod.rs";
                 with alloc = alloc {
-                    queue.push((joined, is_mod_rs));
+                    queue.push((joined, is_mod_rs, child_conditional));
                 }
                 continue;
             }
-            let cand_file = join_rel(child_dir, ident, ".rs", frame);
-            if let Ok(p) = Path::new(cand_file)
-                && root.stat(cx, &p).ok().flatten().is_some_and(|m| !m.dir)
-            {
+            let cand_file = join_rel(module.dir, module.name, ".rs", frame)?;
+            if is_file(cand_file)? {
                 with alloc = alloc {
-                    queue.push((cand_file, false));
+                    queue.push((cand_file, false, child_conditional));
                 }
                 continue;
             }
-            let cand_mod = join_rel(child_dir, ident, "/mod.rs", frame);
-            if let Ok(p) = Path::new(cand_mod)
-                && root.stat(cx, &p).ok().flatten().is_some_and(|m| !m.dir)
-            {
+            let cand_mod = join_rel(module.dir, module.name, "/mod.rs", frame)?;
+            if is_file(cand_mod)? {
                 with alloc = alloc {
-                    queue.push((cand_mod, true));
+                    queue.push((cand_mod, true, child_conditional));
                 }
             }
         }
@@ -1365,9 +1427,32 @@ pub(crate) fn collect_crate_sources<'a, 'f>(
     Ok(results)
 }
 
-fn join_rel<'f>(dir: &str, child: &str, suffix: &str, frame: &'f Frame) -> &'f str {
-    let separator = if dir.is_empty() { "" } else { "/" };
-    bstd::mem::format_in!(frame, "{dir}{separator}{child}{suffix}").into_bump_str()
+/// The directory capability is rooted at the checkout, so sibling packages are reachable.
+fn join_rel<'f>(dir: &str, child: &str, suffix: &str, frame: &'f Frame) -> Result<&'f str, CliError> {
+    if child.starts_with('/') {
+        return Err(CliError::Text { what: "absolute doctest module path outside checkout" });
+    }
+    let mut path = bstd::mem::format_in!(frame, "{dir}");
+    for component in child.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                if path.is_empty() {
+                    return Err(CliError::Text { what: "doctest module path escapes checkout" });
+                }
+                let parent_len = path.rfind('/').unwrap_or(0);
+                path.truncate(parent_len);
+            }
+            name => {
+                if !path.is_empty() {
+                    path.push('/');
+                }
+                path.push_str(name);
+            }
+        }
+    }
+    path.push_str(suffix);
+    Ok(path.into_bump_str())
 }
 
 /// Computes the relative path from a nested scratch directory (of depth `depth` segments beneath the
@@ -1658,7 +1743,7 @@ pub(crate) fn run_doctests_for_checkout_with_toolchain(
                 summary.filtered = summary.filtered.saturating_add(1);
                 continue;
             }
-            _ => {}
+            (false, Ignored::Skip) | (true, Ignored::Only) | (false, Ignored::Include) | (true, Ignored::Include) => {}
         }
 
         if lock.is_none() {
@@ -1955,10 +2040,8 @@ fn join_captured(
     if let Ok(g) = out_buf.lock() {
         text.push_str(&std::string::String::from_utf8_lossy(&g));
     }
-    if let Ok(g) = err_buf.lock()
-        && !g.is_empty()
-    {
-        if !text.is_empty() && !text.ends_with('\n') {
+    if let Ok(g) = err_buf.lock() {
+        if !g.is_empty() && !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
         text.push_str(&std::string::String::from_utf8_lossy(&g));
@@ -2222,6 +2305,34 @@ pub fn wrap_cases() {}
     }
 
     #[test]
+    fn wrappers_preserve_multiline_literals() {
+        let src = r#"
+/// ```
+/// let s = "first
+/// second";
+/// ```
+///
+/// ```
+/// fn main() {
+///     let s = r"first
+/// second";
+/// }
+/// ```
+"#;
+        let alloc = heap();
+        let dts = extract_file("src/lib.rs", src, DoctestEdition::E2024, alloc);
+        assert_eq!(dts.len(), 2);
+        assert!(!dts[0].has_main);
+        assert!(dts[1].has_main);
+        for dt in dts.iter() {
+            let check = with alloc = alloc { wrap_for_check(dt) };
+            let run = with alloc = alloc { wrap_for_test(dt) };
+            assert!(check.0.as_str().contains(dt.code.0.as_str()));
+            assert!(run.0.as_str().contains(dt.code.0.as_str()));
+        }
+    }
+
+    #[test]
     fn respects_cargo_toml_lib_doctest_false_opt_out() {
         let enabled_default = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
         let enabled_explicit = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ndoctest = true\n";
@@ -2233,6 +2344,57 @@ pub fn wrap_cases() {}
     }
 
     #[test]
+    fn invalid_second_module_fails_source_discovery() {
+        use bstd::io::{Io, Limits, SimWorld};
+        use bstd::mem::TASK_FRAME;
+        use bstd::test::BUDGET;
+
+        let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
+        let root = io.need_fs().expect("files").open_dir(&cx, &Path::new("data").expect("path")).expect("open");
+        for (path, bytes) in [
+            ("lib.rs", b"pub mod a; #[cfg(unix)] pub mod b;".as_slice()),
+            ("a.rs", b"// valid".as_slice()),
+            ("b.rs", b"\xff".as_slice()),
+        ] {
+            root.publish(&cx, &Path::new(path).expect("path"), Content::bytes(bytes), Durable::No).expect("write");
+        }
+        let files = collect_crate_sources(&cx, &root, "lib.rs", cx.frame(), heap());
+        assert!(matches!(files, Err(CliError::Text { what }) if what.contains("UTF-8")));
+    }
+
+    #[test]
+    fn only_conditional_modules_may_have_missing_explicit_paths() {
+        use bstd::io::{Io, Limits, SimWorld};
+        use bstd::mem::TASK_FRAME;
+        use bstd::test::BUDGET;
+
+        let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
+        let root = io.need_fs().expect("files").open_dir(&cx, &Path::new("data").expect("path")).expect("open");
+        let source = r##"
+            #[cfg(any(unix, windows))] #[path = "missing.rs"] mod absent;
+            #[cfg(feature = "extras")] mod extras { #[path = "missing.rs"] mod absent; }
+            #[cfg(test)] mod tests { #[path = "missing.rs"] mod hidden; }
+            #[cfg(unix)] #[path = "./tmp/../\x61\u{00_62}.rs"] mod present;
+            #[path = r#"./raw.rs"#] mod raw;
+        "##;
+        for (path, text) in [
+            ("lib.rs", source),
+            ("ab.rs", "// valid"),
+            ("raw.rs", "// raw"),
+            ("required.rs", r#"#[path = "missing.rs"] mod required; #[cfg(unix)] #[path = "missing.rs"] mod optional;"#),
+        ] {
+            root.publish(&cx, &Path::new(path).expect("path"), Content::bytes(text.as_bytes()), Durable::No).expect("write");
+        }
+        let files = collect_crate_sources(&cx, &root, "lib.rs", cx.frame(), heap()).expect("discovery");
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0].0, "ab.rs");
+        assert_eq!(files[2].0, "raw.rs");
+        assert!(collect_crate_sources(&cx, &root, "required.rs", cx.frame(), heap()).is_err());
+    }
+
+    #[test]
     fn scans_external_mod_declarations_and_skips_cfg_test_mods() {
         with alloc = heap() {
             assert_external_mod_scan();
@@ -2241,20 +2403,35 @@ pub fn wrap_cases() {}
 
     fn assert_external_mod_scan() using alloc: Alloc<'_> {
         let src = r#"
-pub mod alpha;
+pub mod alpha; pub mod delta; /* mod nope; */ // mod neither;
+const TEXT: &str = "; mod fake;";
 #[path = "custom/beta_impl.rs"]
 mod beta;
+stringify!(#[path = "missing.rs"] mod fake;);
+other![{ mod fake; }];
+other! { nested!([mod fake;]); mod fake; }
+macro_rules! make { () => { mod fake; } }
 pub(crate) mod gamma {
-    // inline module: not external
+    fn f() { let _ = !{ true }; }
+    mod inner { mod child; }
+    #[path = "../sibling.rs"] mod sibling;
+    mod leaf;
 }
 #[cfg(test)]
-mod unit_tests;
+mod unit_tests; #[path = "a;b.rs"] pub(crate) mod last;
 "#;
-        let mods = scan_external_mods(src);
-        assert_eq!(mods.len(), 2, "expected alpha and beta only: {mods:?}");
-        assert_eq!(mods[0].0, "alpha");
-        assert!(mods[0].1.is_none());
-        assert_eq!(mods[1].0, "beta");
-        assert_eq!(mods[1].1, Some("custom/beta_impl.rs"));
+        let frame = Frame::new(bstd::mem::Tag::Other).expect("frame");
+        let mods = scan_external_mods(src, "pkg/src", "pkg/src/file", &frame).expect("scan");
+        assert_eq!(mods.len(), 7, "{mods:?}");
+        assert_eq!(mods[0].name, "alpha");
+        assert_eq!(mods[1].name, "delta");
+        assert_eq!(mods[2].explicit, Some("pkg/src/custom/beta_impl.rs"));
+        assert_eq!(mods[3].name, "child");
+        assert_eq!(mods[3].dir, "pkg/src/file/gamma/inner");
+        assert_eq!(mods[4].explicit, Some("pkg/src/file/sibling.rs"));
+        assert_eq!(mods[5].dir, "pkg/src/file/gamma");
+        assert_eq!(mods[6].explicit, Some("pkg/src/a;b.rs"));
+        assert_eq!(join_rel("pkg/src", "../../shared.rs", "", &frame).expect("sibling"), "shared.rs");
+        assert!(join_rel("pkg/src", "../../../escape.rs", "", &frame).is_err());
     }
 }

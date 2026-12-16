@@ -491,6 +491,8 @@ pub(super) fn demand_reserve(config: JitConfig) -> usize {
 /// Typed coordinator-side failure of [`TieredJitPool`].
 #[derive(Debug)]
 pub(crate) enum TieredJitError {
+    WorkerStartup(TaskError),
+    StartupStopped(bstd::Stopped),
     NoCompileWorkers { wanted: usize, scope_workers: u32 },
     InsufficientCompileWorkers { wanted: usize, spawned: usize, scope_workers: u32 },
     InvalidCompileWorker { worker: u32, spawned: usize },
@@ -503,6 +505,8 @@ pub(crate) enum TieredJitError {
 impl fmt::Display for TieredJitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            TieredJitError::WorkerStartup(err) => write!(f, "code_pool JIT worker startup failed: {err}"),
+            TieredJitError::StartupStopped(err) => write!(f, "code_pool JIT startup stopped: {err}"),
             TieredJitError::NoCompileWorkers { wanted, scope_workers } => write!(
                 f,
                 "code_pool tiered JIT pool spawned 0 Tier-0 workers (wanted {wanted}, scope workers {scope_workers})"
@@ -533,6 +537,23 @@ impl fmt::Display for TieredJitError {
 }
 
 impl core::error::Error for TieredJitError {}
+
+/// A failed scratch reservation cancels the scope but returns an Ok task.
+/// Join newest first to recover that task's error before sibling cancellations.
+fn check_jit_start(
+    scope: &Scope<'_>,
+    clock: PoolClock<'_>,
+    tasks: &mut Scratch<'_, Task<'_, ()>>,
+    close: impl FnOnce(),
+) -> Result<(), TieredJitError> {
+    if let Err(stopped) = scope.cx().check() {
+        close();
+        let ending = scope.cx().until(clock.deadline_after(WALK_END_WAIT));
+        join_workers(tasks, &ending).map_err(TieredJitError::WorkerStartup)?;
+        return Err(TieredJitError::StartupStopped(stopped));
+    }
+    Ok(())
+}
 
 /// Both pools share the run budget. Each outstanding compile and the sole
 /// optimizer hold one active slot through receipt, including queued replies.
@@ -997,6 +1018,7 @@ impl TieredJitDriver {
             }) {
                 Ok(task) => {
                     with alloc = heap.alloc() { tasks.push(task) };
+                    check_jit_start(scope, clock, &mut tasks, || channels.close())?;
                     compile_spawned += 1;
                 }
                 Err(_) => break,
@@ -1043,6 +1065,7 @@ impl TieredJitDriver {
             ) {
                 Ok(task) => {
                     with alloc = heap.alloc() { tasks.push(task) };
+                    check_jit_start(scope, clock, &mut tasks, || channels.close())?;
                     tier_up_spawned += 1;
                 }
                 Err(_) => break,
@@ -1258,6 +1281,7 @@ impl CachedLirTierDriver {
             ) {
                 Ok(task) => {
                     with alloc = heap.alloc() { tasks.push(task) };
+                    check_jit_start(scope, clock, &mut tasks, || channels.close())?;
                     spawned += 1;
                 }
                 Err(_) => break,
