@@ -2528,7 +2528,7 @@ fn meta_item_requires_eager_pull(item: &[(TokenKind, &str)]) -> bool {
     true
 }
 
-fn attr_requires_eager_pull(attr_text: &str, frame: &Frame) -> bool {
+pub(crate) fn attr_requires_eager_pull(attr_text: &str, frame: &Frame) -> bool {
     let tokens = tokenize_non_ws(attr_text, frame);
     let inner = attr_inner_tokens(tokens.as_slice());
     meta_list_requires_eager_pull(inner)

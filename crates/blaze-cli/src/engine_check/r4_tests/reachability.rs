@@ -353,6 +353,117 @@ fn main() {
 }
 
 #[test]
+fn reached_type_keeps_foreign_callbacks_without_local_calls() {
+    // Only the target's outline is available. No caller names any of these methods.
+    let text = "
+        use dep::ImportedTrait;
+        struct LocalStruct;
+        trait ShadowedTrait {}
+        impl foreign_crate::ForeignTrait for LocalStruct { fn called_only_by_dep(&self) {} }
+        impl dep::ShadowedTrait for LocalStruct { fn shadowed_callback(&self) {} }
+        impl ImportedTrait for LocalStruct { fn imported_callback(&self) {} }
+        impl PreludeTrait for LocalStruct { fn prelude_callback(&self) {} }
+        struct Cold;
+        impl foreign_crate::ForeignTrait for Cold { fn cold_callback(&self) {} }
+        fn main() { dep::consume(LocalStruct); }
+    ";
+    assert_outline_demand(
+        text,
+        &["main"],
+        &["called_only_by_dep", "shadowed_callback", "imported_callback", "prelude_callback"],
+        &["cold_callback"],
+    );
+}
+
+#[test]
+fn impl_demand_follows_header_aliases_and_associated_types() {
+    let text = "
+        mod m { pub struct Live; }
+        use m::{Live as Renamed};
+        type Alias = Renamed;
+        struct Product;
+        impl dep::Producer for &Alias {
+            type Output = Product;
+            fn produce(&self) {}
+        }
+        impl dep::Consumer for Product { fn consume(&self) {} }
+        trait Unused { fn unused(&self); }
+        impl Unused for Product { fn unused(&self) {} }
+        fn main() { dep::take(&m::Live); }
+    ";
+    assert_outline_demand(text, &["main"], &["produce", "consume"], &["unused"]);
+}
+
+#[test]
+fn blanket_impls_and_macro_roots_do_not_wait_for_a_concrete_type() {
+    // The outline pass runs before coherence checking. A bound is not Self.
+    let text = "
+        trait Bound {}
+        impl<T: Bound> dep::Callback for T { fn blanket(&self) {} }
+        trait Base { fn local_blanket(&self); }
+        trait Child: Base { fn foreign_self(&self); }
+        impl<T> Base for T { fn local_blanket(&self) {} }
+        impl Child for dep::Other { fn foreign_self(&self) {} }
+        #[blaze::register] fn registered() {}
+        fn main() { let _: Option<&dyn Child> = None; }
+    ";
+    assert_outline_demand(
+        text,
+        &["main", "blanket", "registered"],
+        &["local_blanket", "foreign_self"],
+        &[],
+    );
+}
+
+#[test]
+fn custom_derive_and_required_signatures_keep_their_dependencies() {
+    let text = "
+        const LENGTH: usize = 3;
+        const WIDTH: usize = 4;
+        #[derive(dep::Register)] struct Registered([u8; LENGTH]);
+        trait Service { fn send(&self, bytes: [u8; WIDTH]); }
+        fn main() { let _: Option<&dyn Service> = None; }
+    ";
+    assert_outline_demand(text, &["main", "Registered"], &["LENGTH", "WIDTH"], &[]);
+}
+
+fn assert_outline_demand(text: &str, roots: &[&str], transitive: &[&str], cold: &[&str]) {
+    use super::super::{Name, ReachableSourceFile, compute_reachable_body_names};
+    use blaze_surface::{Edition, FileItemsView, ItemIndex};
+
+    let frame = Frame::new(bstd::mem::Tag::Query).expect("frame");
+    let alloc = blaze_own::testing::heap().alloc();
+    let outline = blaze_zir::file_items::outline(text, Edition::E2024, alloc);
+    let bytes = outline.to_file_items(text, blaze_ids::ContentId::of("foreign callbacks", text.as_bytes()), alloc)
+        .expect("serialize outline");
+    let view = FileItemsView::read(&bytes).expect("open outline");
+    let path = "src/main.rs";
+    let name = Name::file(path.as_bytes());
+    let mut parts = blaze_own::Vec::new_in(&frame);
+    let mut bodies = blaze_own::Vec::new_in(&frame);
+    for (index, entry) in view.items().enumerate() {
+        if crate::work::checked_body_view(view, &entry.item).is_some()
+            || crate::work::expansion_entry_view(view, &entry.item, text)
+        {
+            let chain = crate::signature::stored_chain(view, ItemIndex(u32::try_from(index).expect("index")));
+            let part = crate::work::body_name_from_chain(name, chain);
+            parts.push(part);
+            bodies.push((entry.name, part));
+        }
+    }
+    parts.sort_unstable();
+    let file = ReachableSourceFile { name, path, view, text, body_parts: parts.as_slice() };
+    let plan = compute_reachable_body_names(&[file], path, &["main"], &frame).expect("demand plan");
+    assert_eq!(plan.mapped_bases.len(), roots.len() + transitive.len() + cold.len());
+    for &(item, part) in &bodies {
+        assert_eq!(plan.root_bases.contains(&part), roots.contains(&item), "{item}");
+        let reachable = roots.contains(&item) || transitive.contains(&item);
+        assert_ne!(reachable, cold.contains(&item), "unclassified or conflicting fixture item {item}");
+        assert_eq!(plan.reachable_bases.contains(&part), reachable, "{item}");
+    }
+}
+
+#[test]
 fn reachable_calls_keep_primitive_named_inherent_methods_and_imports() {
     let io = Io::simulated(SimWorld::new(140, Limits::USUAL));
     let toolchain = install_test_shelf(&io);
