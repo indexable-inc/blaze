@@ -511,7 +511,6 @@ dependencies = [
  "blaze-proc-macro",
  "blaze-profile",
  "blaze-remote",
- "blaze-replay",
  "blaze-report",
  "blaze-run",
  "blaze-scope",
@@ -2176,6 +2175,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-tool-env"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-env",
+ "blaze-mem",
+ "blaze-own",
+ "blaze-sha256",
+ "blaze-std",
+ "blaze-text",
+ "blaze-tool-rt",
+]
+
+[[package]]
+name = "blaze-tool-inspect"
+version = "0.0.0"
+dependencies = [
+ "blaze-hash",
+ "blaze-ladder",
+ "blaze-mem",
+ "blaze-own",
+ "blaze-std",
+ "blaze-tool-rt",
+ "edition",
+]
+
+[[package]]
 name = "blaze-tool-mcp"
 version = "0.0.0"
 dependencies = [
@@ -2187,6 +2213,18 @@ dependencies = [
  "blaze-own",
  "blaze-std",
  "blaze-tool-repl",
+ "blaze-tool-rt",
+]
+
+[[package]]
+name = "blaze-tool-prof"
+version = "0.0.0"
+dependencies = [
+ "blaze-launch-rt",
+ "blaze-mem",
+ "blaze-own",
+ "blaze-paths",
+ "blaze-std",
  "blaze-tool-rt",
 ]
 
@@ -2212,6 +2250,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-tool-query"
+version = "0.0.0"
+dependencies = [
+ "blaze-core",
+ "blaze-http",
+ "blaze-mem",
+ "blaze-own",
+ "blaze-report",
+ "blaze-std",
+ "blaze-tool-rt",
+]
+
+[[package]]
 name = "blaze-tool-repl"
 version = "0.0.0"
 dependencies = [
@@ -2228,13 +2279,73 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-tool-replay"
+version = "0.0.0"
+dependencies = [
+ "blaze-hex",
+ "blaze-mem",
+ "blaze-own",
+ "blaze-paths",
+ "blaze-replay",
+ "blaze-std",
+ "blaze-tool-rt",
+]
+
+[[package]]
 name = "blaze-tool-rt"
 version = "0.0.0"
 dependencies = [
+ "blaze-cli-spec",
+ "blaze-fetch",
+ "blaze-own",
+ "blaze-paths",
+ "blaze-report",
+ "blaze-screen",
+ "blaze-std",
+ "blaze-sys",
+ "blaze-text",
+]
+
+[[package]]
+name = "blaze-tool-shell"
+version = "0.0.0"
+dependencies = [
+ "blaze-build-script",
+ "blaze-cli-spec",
+ "blaze-core",
+ "blaze-fetch",
+ "blaze-http",
+ "blaze-mem",
+ "blaze-own",
+ "blaze-paths",
+ "blaze-std",
+ "blaze-tool-rt",
+ "edition",
+]
+
+[[package]]
+name = "blaze-tool-size"
+version = "0.0.0"
+dependencies = [
+ "blaze-mem",
  "blaze-own",
  "blaze-paths",
  "blaze-report",
  "blaze-std",
+ "blaze-tool-rt",
+]
+
+[[package]]
+name = "blaze-tool-top"
+version = "0.0.0"
+dependencies = [
+ "blaze-mem",
+ "blaze-own",
+ "blaze-report",
+ "blaze-screen",
+ "blaze-std",
+ "blaze-sys",
+ "blaze-tool-rt",
 ]
 
 [[package]]

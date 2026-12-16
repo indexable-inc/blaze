@@ -1,5 +1,5 @@
-//! Interactive TTY picker & non-TTY loud refusal for `blaze run ~<query>`, plus the shared
-//! `$HOME/.blaze/pkg-index.bzix` zero-copy `BZIX01` loader used by both `blaze __complete` and
+//! Interactive TTY picker & non-TTY loud refusal for `blaze run ~<query>`, using the shared
+//! `$HOME/.blaze/pkg-index.bzix` zero-copy `BZIX01` loader in `blaze_tool_rt` used by both `blaze __complete` and
 //! `blaze run ~<query>` (Rule 30: one home).
 //!
 //! - Paths starting with `~/` or `~\` (or bare `~`) are OS home-directory paths and are NEVER
@@ -13,22 +13,18 @@
 
 use core::fmt::Write as _;
 
-use blaze_fetch::pkg_index::{
-    MAX_INDEX_BYTES, PkgIndexView, PkgMatch, search_with_overlay, write_completion_description,
-    write_stars,
-};
+use blaze_fetch::pkg_index::{PkgMatch, search_with_overlay, write_completion_description, write_stars};
 use blaze_own::{Alloc, Erased, Heap, String as OwnString};
 use bstd::Cx;
 use bstd::env::Env;
-use bstd::fs::{Fs, FsKind};
-use bstd::mem::{Bytes, Frame};
+use bstd::fs::Fs;
+use bstd::mem::Frame;
 use bstd::out::Out;
-use bstd::path::Path;
 
 use crate::CliError;
 
-/// Filename of the optional live `BZIX01` package index stored under `$HOME/.blaze/`.
-pub(crate) const PKG_INDEX_NAME: &str = "pkg-index.bzix";
+pub(crate) use blaze_tool_rt::pkg_index::parse_tilde_query;
+use blaze_tool_rt::pkg_index::{load_home_pkg_index_bytes, open_home_pkg_index};
 
 /// Maximum ranked matches shown in the interactive picker and non-TTY refusal message.
 const MAX_PICKER_MATCHES: usize = 8;
@@ -36,105 +32,8 @@ const MAX_PICKER_MATCHES: usize = 8;
 /// Maximum bytes read from stdin for one interactive picker selection line (Rule 18).
 const MAX_PROMPT_INPUT_BYTES: usize = 128;
 
-#[derive(Clone, Copy)]
-enum Ignore {
-    PkgIndexEnv,
-    PkgIndexIo,
-    PkgIndexDecode,
-}
-
-impl bstd::error::Why for Ignore {
-    fn id(self) -> &'static str {
-        match self {
-            Ignore::PkgIndexEnv => {
-                "pkg-index-env: HOME environment variable unavailable while probing optional ~/.blaze/pkg-index.bzix; continuing with curated built-in package seed"
-            }
-            Ignore::PkgIndexIo => {
-                "pkg-index-io: optional ~/.blaze/pkg-index.bzix could not be opened or read; continuing with curated built-in package seed"
-            }
-            Ignore::PkgIndexDecode => {
-                "pkg-index-decode: optional ~/.blaze/pkg-index.bzix failed BZIX01 verification; ignoring corrupt overlay and continuing with curated built-in package seed"
-            }
-        }
-    }
-}
-
 fn picker_err(msg: core::fmt::Arguments<'_>, heap: &'static Heap) -> CliError {
-    let mut s = OwnString::new_in(heap.alloc());
-    let _ = core::fmt::write(&mut s, msg);
-    CliError::ShellAssets(s)
-}
-
-/// Extracts the package query from a `blaze run` target when it has the `~<query>` form.
-///
-/// Returns `None` for OS home-directory paths (`"~"`, `"~/foo"`, `"~\\foo"`) and for all
-/// non-tilde targets (`"./foo"`, `"github:owner/repo"`, etc.).
-#[must_use]
-pub(crate) fn parse_tilde_query(raw_dir: &str) -> Option<&str> {
-    let rest = raw_dir.strip_prefix('~')?;
-    if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') {
-        return None;
-    }
-    Some(rest)
-}
-
-/// Loads optional `$HOME/.blaze/pkg-index.bzix` into `frame` if present and within
-/// [`MAX_INDEX_BYTES`]. Returns `None` when absent or unreadable so callers transparently serve
-/// the curated built-in seed.
-pub(crate) fn load_home_pkg_index_bytes<'f>(
-    cx: &Cx,
-    fs: &Fs,
-    env: Option<&Env>,
-    frame: &'f Frame,
-) -> Option<Bytes<'f>> {
-    let home = match crate::user_home(env) {
-        Ok(Some(h)) if !h.is_empty() => h,
-        Ok(_) => return None,
-        Err(err) => {
-            bstd::error::ignored(err, Ignore::PkgIndexEnv);
-            return None;
-        }
-    };
-    let root_rel = Path::new(blaze_paths::home::ROOT).ok()?;
-    let blaze_dir = match fs.home(cx, home, &root_rel) {
-        Ok(d) => d,
-        Err(err) => {
-            bstd::error::ignored(err, Ignore::PkgIndexIo);
-            return None;
-        }
-    };
-    let leaf = Path::new(PKG_INDEX_NAME).ok()?;
-    match blaze_dir.stat(cx, &leaf) {
-        Ok(Some(meta)) if !meta.dir && (meta.len as usize) <= MAX_INDEX_BYTES => {}
-        Ok(_) => return None,
-        Err(err) if matches!(err.kind, FsKind::NotFound) => return None,
-        Err(err) => {
-            bstd::error::ignored(err, Ignore::PkgIndexIo);
-            return None;
-        }
-    }
-    let mut raw = Bytes::new_in(frame, "pkg-index.bzix read");
-    match blaze_dir.read_all(cx, &leaf, &mut raw) {
-        Ok(_) if raw.as_slice().len() <= MAX_INDEX_BYTES => Some(raw),
-        Ok(_) => None,
-        Err(err) if matches!(err.kind, FsKind::NotFound) => None,
-        Err(err) => {
-            bstd::error::ignored(err, Ignore::PkgIndexIo);
-            None
-        }
-    }
-}
-
-/// Verifies `bytes` as a `BZIX01` package index view once (Rule 74), logging and ignoring any
-/// corrupt local overlay so interactive completions and the picker never break on a stale file.
-pub(crate) fn open_home_pkg_index(bytes: &[u8]) -> Option<PkgIndexView<'_>> {
-    match PkgIndexView::open(bytes) {
-        Ok(view) => Some(view),
-        Err(err) => {
-            bstd::error::ignored(err, Ignore::PkgIndexDecode);
-            None
-        }
-    }
+    CliError::PackagePicker(blaze_own::text::format(heap.alloc(), msg))
 }
 
 /// Production entry point called by `engine_start::command` for `blaze run`.
@@ -222,7 +121,7 @@ where
             let _ = write_completion_description(m.entry, &mut msg);
             let _ = writeln!(msg);
         }
-        return Err(CliError::ShellAssets(msg));
+        return Err(CliError::PackagePicker(msg));
     }
 
     // Interactive TTY menu rendered to stderr (stdout remains reserved for the child program).
@@ -285,7 +184,7 @@ where
     } else {
         match trimmed.parse::<usize>() {
             Ok(n) if (1..=count).contains(&n) => n - 1,
-            _ => {
+            Ok(_) | Err(_) => {
                 return Err(picker_err(
                     format_args!(
                         "invalid selection `{trimmed}` for `~{query}` (expected 1-{count}, Enter for 1, or q)"
@@ -434,7 +333,7 @@ mod tests {
             heap,
             |_| panic!("non-TTY must never read stdin"),
         ) {
-            Err(CliError::ShellAssets(s)) => format!("{}", s.as_str()),
+            Err(CliError::PackagePicker(s)) => format!("{}", s.as_str()),
             Err(other) => panic!("expected picker refusal error, got {other}"),
             Ok(v) => panic!("non-TTY must refuse ~rg loudly, got Ok({v:?})"),
         };
@@ -520,7 +419,7 @@ mod tests {
             heap,
             |alloc| Ok(Some(OwnString::from_str_in("q", alloc))),
         ) {
-            Err(CliError::ShellAssets(s)) => format!("{}", s.as_str()),
+            Err(CliError::PackagePicker(s)) => format!("{}", s.as_str()),
             Err(other) => panic!("expected cancelled error, got {other}"),
             Ok(v) => panic!("q must cancel, got Ok({v:?})"),
         };
@@ -540,7 +439,7 @@ mod tests {
             heap.alloc(),
         )
         .expect("encode BZIX01");
-        let index_rel = format!("h/{}/{}", blaze_paths::home::ROOT, super::PKG_INDEX_NAME);
+        let index_rel = format!("h/{}/{}", blaze_paths::home::ROOT, blaze_tool_rt::pkg_index::PKG_INDEX_NAME);
         fs.root()
             .publish(
                 &cx,
@@ -599,7 +498,7 @@ mod tests {
             blaze_drive::Command::Run,
         );
         match result {
-            Err(CliError::ShellAssets(msg)) => {
+            Err(CliError::PackagePicker(msg)) => {
                 assert!(
                     msg.as_str().contains("blaze run github:BurntSushi/ripgrep"),
                     "E2E refusal must list copy-paste command: {}",

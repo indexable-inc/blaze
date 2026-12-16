@@ -159,33 +159,24 @@ pub struct SiblingBlazeOutput<'a> {
     pub stderr: Guarded<'a, String>,
 }
 
-/// Locates the sibling core `blaze` binary beside `current_exe()` or in `$BLAZE_HOME/bin`.
+/// Locates the sibling core `blaze` binary beside `current_exe()`, in `$BLAZE_HOME/bin`, or on PATH.
 pub fn locate_sibling_blaze<'a>(
     env: Option<&Env>,
 ) -> Result<Guarded<'a, String>, Guarded<'a, String>> using alloc: Alloc<'a> {
-    let exe_owned = std::env::current_exe().ok();
-    let exe_str = exe_owned.as_ref().and_then(|p| p.to_str());
-    let bh = blaze_home(env).ok().flatten();
-    let uh = user_home(env).ok().flatten();
-
-    let mut candidates = candidate_paths(exe_str, bh, uh, "blaze", EXE_SUFFIX, alloc);
-    let found = candidates.paths.as_slice().iter()
-        .position(|cand| std::path::Path::new(cand.as_str()).is_file());
-    if let Some(index) = found {
-        return Ok(candidates.paths.remove_swap(index));
-    }
-
-    let mut msg = String::from_str(
-        "cannot locate core `blaze` binary beside sibling tool (searched: ",
-    );
-    for (idx, cand) in candidates.paths.as_slice().iter().enumerate() {
-        if idx > 0 {
-            msg.push_str(", ");
-        }
-        msg.push_str(cand.as_str());
-    }
-    msg.push(')');
-    Err(guard(msg, alloc))
+    let exe = std::env::current_exe()
+        .map_err(|e| format_scratch(alloc, format_args!("locating sibling tool: {e}")))?;
+    let exe_str = exe.to_str().ok_or_else(|| format_scratch(alloc, format_args!("tool path is not UTF-8")))?;
+    let bh = blaze_home(env).map_err(|e| format_scratch(alloc, format_args!("reading BLAZE_HOME: {e}")))?;
+    let uh = if bh.is_none() {
+        user_home(env).map_err(|e| format_scratch(alloc, format_args!("reading home: {e}")))?
+    } else {
+        None
+    };
+    let path = blaze_tool_rt::cli_util::env_var(env, "PATH")
+        .map_err(|e| format_scratch(alloc, format_args!("reading PATH: {e}")))?;
+    let mut candidates = candidate_paths(Some(exe_str), bh, uh, path, "blaze", EXE_SUFFIX, alloc);
+    candidates.take_first(|path| std::path::Path::new(path).is_file())
+        .ok_or_else(|| format_scratch(alloc, format_args!("cannot locate core `blaze` binary{candidates}")))
 }
 
 /// Executes the sibling core `blaze` binary with `argv` and optional `stdin_bytes`, returning

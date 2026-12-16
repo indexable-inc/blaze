@@ -158,19 +158,7 @@ fn head_order<'h>(one: &Head<'h>) -> (Name, Cell, Name, [u8; WANT_BYTES], Cell, 
     (one.entry, one.cell, one.sig, want_bytes(one.want), one.item, one.file, one.body_holds_items, one.name, one.member, one.entry_name, one.by)
 }
 
-/// Keep the first row of each run of equal keys. Skip writes until the first duplicate.
-pub(crate) fn dedup_sorted_by_key<T, K: Eq>(rows: &mut CapVec<T>, key: impl Fn(&T) -> K) {
-    let mut kept = 0;
-    for read in 0..rows.len() {
-        if kept == 0 || key(&rows[kept - 1]) != key(&rows[read]) {
-            if read != kept {
-                rows.swap(kept, read);
-            }
-            kept += 1;
-        }
-    }
-    rows.truncate(kept);
-}
+pub(crate) use crate::guarded::dedup_sorted_by_key;
 
 /// `rows` joined: sorted, deduped, indexed by head name and digested (the one join, of a
 /// crate made now and checked again at a join's open).

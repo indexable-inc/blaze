@@ -3,7 +3,7 @@
 use blaze_own::Alloc;
 use blaze_own::cap::String;
 
-use crate::guarded::{Guarded, format_into, guard};
+use blaze_tool_rt::guarded::{Guarded, format_into, guard};
 
 const MAX_MANGLED_BYTES: usize = 4096;
 const MAX_PATH_DEPTH: usize = 64;
@@ -64,9 +64,7 @@ fn legacy(mut input: &str, out: &mut String) -> Option<()> using alloc: Alloc<'_
             return None;
         }
         if input.is_empty()
-            && let Some(hash) = part.strip_prefix('h')
-            && hash.len() == 16
-            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            && part.strip_prefix('h').is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
         {
             rust = true;
             break;
@@ -324,7 +322,7 @@ mod tests {
             "demo::<T>xx"
         );
         let escaped = "$SP$$BP$$RF$$C$$u20$$u7b$$u7d$$u27$foo..bar";
-        let symbol = crate::guarded::format_scratch(alloc, format_args!("_ZN{}{escaped}17h0123456789abcdefE", escaped.len()));
+        let symbol = blaze_tool_rt::guarded::format_scratch(alloc, format_args!("_ZN{}{escaped}17h0123456789abcdefE", escaped.len()));
         assert_eq!(demangle(&symbol.0, alloc).0.as_str(), "@*&, {}'foo::bar");
     }
 

@@ -930,168 +930,34 @@ impl From<PlaceError> for CliError {
     }
 }
 
-/// Where blaze's `.blaze` home root lives, resolved at the command's edge (rule 75, rule 30):
-/// - [`HomeRoot::BlazeHome`]: explicit non-empty `$BLAZE_HOME`, used directly as the `.blaze` root
-///   (matching `docs/plan/design/caches.md` and `site/install.sh`).
-/// - [`HomeRoot::UserHome`]: user `$HOME` (`%USERPROFILE%` / `%LOCALAPPDATA%` on Windows),
-///   opening `<home>/.blaze`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum HomeRoot<'a> {
-    BlazeHome(&'a str),
-    UserHome(&'a str),
+pub use blaze_tool_rt::home::HomeRoot;
+
+#[cfg(test)]
+mod auth_tests;
+
+impl From<blaze_tool_rt::auth::AuthError> for CliError {
+    fn from(error: blaze_tool_rt::auth::AuthError) -> Self {
+        use blaze_tool_rt::auth::AuthError;
+        use core::fmt::Write as _;
+        match error {
+            AuthError::Home(error) => Self::Store(StoreFailure::Home(error)),
+            AuthError::Env(error) => error.into(),
+            AuthError::Endpoint(error) => remote_cas_client::to_cli_error(&error),
+            error => {
+                let mut message = blaze_own::fixed::FixedString::new();
+                let _ = write!(&mut message, "{error}");
+                Self::RemoteCas(message)
+            }
+        }
+    }
 }
 
-impl<'a> HomeRoot<'a> {
-    /// Resolves the canonical `.blaze` root: non-empty `blaze_home` (`$BLAZE_HOME`) overrides
-    /// `user_home` (`$HOME`); otherwise falls back to `<user_home>/.blaze`.
-    pub fn resolve(blaze_home: Option<&'a str>, user_home: Option<&'a str>) -> Option<Self> {
-        if let Some(bh) = blaze_home.filter(|s| !s.is_empty()) {
-            return Some(Self::BlazeHome(bh));
-        }
-        user_home.filter(|s| !s.is_empty()).map(Self::UserHome)
-    }
-
-    /// Resolves the canonical `.blaze` root from the command's environment capability (rule 75):
-    /// `$BLAZE_HOME` first (when set and non-empty), else `user_home(env)` (`$HOME`).
-    pub fn from_env(env: Option<&'a bstd::env::Env>) -> Result<Option<Self>, CliError> {
-        if let Some(bh) = crate::blaze_home(env)? {
-            return Ok(Some(Self::BlazeHome(bh)));
-        }
-        Ok(crate::user_home(env)?.filter(|s| !s.is_empty()).map(Self::UserHome))
-    }
-
-    /// Splits this root into `(parent_abs, leaf_folder)` for `Fs::home` / `Fs::private_home`.
-    pub(crate) fn split_for_fs(self) -> Result<(&'a str, &'a str), bstd::fs::HomeError> {
-        match self {
-            HomeRoot::UserHome(home) => Ok((home, HOME_FOLDER)),
-            HomeRoot::BlazeHome(raw) => {
-                let refused = |why| bstd::fs::HomeError { home: raw.into(), why };
-                if blaze_paths::strip_absolute_prefix(raw).is_none() {
-                    return Err(refused(bstd::fs::HomeWhy::NotAbsolute));
-                }
-                let trimmed = raw.trim_end_matches(['/', '\\']);
-                let Some((parent, leaf)) = blaze_paths::split_parent(trimmed) else {
-                    return Err(refused(bstd::fs::HomeWhy::Dotted));
-                };
-                if leaf == "." || leaf == ".." {
-                    return Err(refused(bstd::fs::HomeWhy::Dotted));
-                }
-                let parent_root = if parent.is_empty() {
-                    "/"
-                } else if parent.len() == 2
-                    && parent.as_bytes()[0].is_ascii_alphabetic()
-                    && parent.as_bytes()[1] == b':'
-                {
-                    // Preserve Windows drive root separator (`C:\` or `C:/`) for `Fs::home`.
-                    &trimmed[..3]
-                } else {
-                    parent
-                };
-                Ok((parent_root, leaf))
-            }
-        }
-    }
-
-    /// Returns the host filesystem path of blaze's `.blaze` root directory:
-    /// - [`HomeRoot::BlazeHome`]: `<blaze_home>` directly.
-    /// - [`HomeRoot::UserHome`]: `<user_home>/.blaze`.
-    pub(crate) fn store_dir(self) -> std::path::PathBuf {
-        match self {
-            HomeRoot::BlazeHome(bh) => std::path::PathBuf::from(bh),
-            HomeRoot::UserHome(uh) => std::path::Path::new(uh).join(HOME_FOLDER),
-        }
-    }
-
-    /// Returns an absolute path anchor for opening the filesystem root capability (`open_fs_root`).
-    pub(crate) fn anchor_for_fs(self) -> &'a str {
-        match self {
-            HomeRoot::BlazeHome(bh) => bh,
-            HomeRoot::UserHome(uh) => uh,
-        }
-    }
-
-    /// Opens blaze's `.blaze` root directory through `Fs::home`, honoring `$BLAZE_HOME`.
-    pub(crate) fn open_dir(self, cx: &Cx, fs: &Fs) -> Result<Dir<ReadWrite>, bstd::fs::HomeError> {
-        let (parent, folder) = self.split_for_fs()?;
-        let path = Path::new(folder).map_err(|_| bstd::fs::HomeError {
-            home: self.anchor_for_fs().into(),
-            why: bstd::fs::HomeWhy::Dotted,
-        })?;
-        fs.home(cx, parent, &path)
-    }
-
-    /// Strips a leading `.blaze/` (or `.blaze`) prefix from a `blaze_paths::home::*` constant so
-    /// callers can pass canonical path constants directly without duplicating relative literals.
-    fn strip_root_prefix(rel: &str) -> &str {
-        let trimmed = rel.trim_start_matches(['/', '\\']);
-        if trimmed == HOME_FOLDER {
-            ""
-        } else if let Some(rest) = trimmed.strip_prefix(HOME_FOLDER)
-            && (rest.starts_with('/') || rest.starts_with('\\'))
-        {
-            rest.trim_start_matches(['/', '\\'])
-        } else {
-            trimmed
-        }
-    }
-
-    /// Opens a subdirectory `rel` beneath blaze's `.blaze` root through `Fs::home`, honoring
-    /// `$BLAZE_HOME`. Accepts either bare subpaths (`"run/records"`) or `blaze_paths::home::*`
-    /// constants (`".blaze/run/records"`).
-    pub(crate) fn open_subpath(
-        self,
-        cx: &Cx,
-        fs: &Fs,
-        rel: &str,
-        frame: &bstd::mem::Frame,
-    ) -> Result<Dir<ReadWrite>, bstd::fs::HomeError> {
-        let (parent, folder) = self.split_for_fs()?;
-        let rel = Self::strip_root_prefix(rel);
-        let joined = if rel.is_empty() {
-            bstd::mem::format_in!(frame, "{folder}")
-        } else {
-            bstd::mem::format_in!(frame, "{folder}/{rel}")
-        };
-        let path = Path::new(joined.as_str()).map_err(|_| bstd::fs::HomeError {
-            home: self.anchor_for_fs().into(),
-            why: bstd::fs::HomeWhy::Dotted,
-        })?;
-        fs.home(cx, parent, &path)
-    }
-
-    /// Formats `<blaze_home>/<rel>` or `<user_home>/.blaze/<rel>` into `frame`. Accepts either
-    /// bare subpaths (`"run/records"`) or `blaze_paths::home::*` constants (`".blaze/run/records"`).
-    pub(crate) fn format_subpath<'f>(
-        self,
-        rel: &str,
-        frame: &'f bstd::mem::Frame,
-    ) -> blaze_own::String<&'f bstd::mem::Frame> {
-        let rel = Self::strip_root_prefix(rel);
-        match self {
-            HomeRoot::BlazeHome(bh) => {
-                let base = bh.trim_end_matches(['/', '\\']);
-                if rel.is_empty() {
-                    bstd::mem::format_in!(frame, "{base}")
-                } else {
-                    bstd::mem::format_in!(frame, "{base}/{rel}")
-                }
-            }
-            HomeRoot::UserHome(uh) => {
-                let base = uh.trim_end_matches(['/', '\\']);
-                if rel.is_empty() {
-                    bstd::mem::format_in!(frame, "{base}/{HOME_FOLDER}")
-                } else {
-                    bstd::mem::format_in!(frame, "{base}/{HOME_FOLDER}/{rel}")
-                }
-            }
-        }
-    }
-
-    /// Returns the user `$HOME` path when rooted under `$HOME/.blaze`, or `None` for `$BLAZE_HOME`.
-    pub(crate) fn user_home_dir(self) -> Option<&'a str> {
-        match self {
-            HomeRoot::UserHome(uh) => Some(uh),
-            HomeRoot::BlazeHome(_) => None,
+impl From<blaze_tool_rt::cli_util::EnvReadError> for CliError {
+    fn from(error: blaze_tool_rt::cli_util::EnvReadError) -> Self {
+        use blaze_tool_rt::cli_util::EnvReadError;
+        match error {
+            EnvReadError::Name(error) => Self::EnvName(error),
+            EnvReadError::NotAllowed(error) => Self::EnvNotAllowed(error),
         }
     }
 }
@@ -1112,8 +978,7 @@ impl Home {
     /// No home is a typed refusal ([`StoreFailure::NoHome`]): the one store lives under it.
     pub fn of(cx: &Cx, fs: &Fs, root: Option<HomeRoot<'_>>) -> Result<Home, CliError> {
         let Some(root) = root else { return Err(CliError::Store(StoreFailure::NoHome)) };
-        let (parent, folder) = root.split_for_fs().map_err(|error| CliError::Store(StoreFailure::Home(error)))?;
-        match fs.private_home(cx, parent, &Path::new(folder)?) {
+        match root.open_private(cx, fs) {
             Ok(dir) => Ok(Home {
                 dir,
                 bg_gc: crate::gc::BgGc::None,
@@ -1851,11 +1716,11 @@ impl<'m, 'r, D: Driver, S: Sharing> CommandStore<'m, 'r, D, S> {
                     remote.kept_bytes += u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                     // The set's floor rises to the head just taken, once a command (the rollback
                     // rule: blaze-remote published/set.rs).
-                    if let (Some(set), Some(head), false) = (remote.named.check.set, remote.reader.head(), remote.floored)
-                        && head.generation > set.seen
-                    {
-                        published::keep_floor(&mut self.place, &set.id, head.generation, clock.wall().as_ns())?;
-                        remote.floored = true;
+                    if let (Some(set), Some(head), false) = (remote.named.check.set, remote.reader.head(), remote.floored) {
+                        if head.generation > set.seen {
+                            published::keep_floor(&mut self.place, &set.id, head.generation, clock.wall().as_ns())?;
+                            remote.floored = true;
+                        }
                     }
                     true
                 }
@@ -1874,10 +1739,10 @@ impl<'m, 'r, D: Driver, S: Sharing> CommandStore<'m, 'r, D, S> {
             let now_ms = self.place.lent().wall_ns() / 1_000_000;
             let mut sink = remote_cas_client::LentCasRecordSink::new(self.place.lent());
             if remote_cas.pull_miss(key.0.0, &mut sink, now_ms)? {
-                if let Some(buf) = into
-                    && let Some(copied) = self.place.with_bytes(key, |bytes| buf.try_extend(bytes))?
-                {
-                    copied.map_err(|stopped| CliError::Store(StoreFailure::Copy(stopped)))?;
+                if let Some(buf) = into {
+                    if let Some(copied) = self.place.with_bytes(key, |bytes| buf.try_extend(bytes))? {
+                        copied.map_err(|stopped| CliError::Store(StoreFailure::Copy(stopped)))?;
+                    }
                 }
                 return Ok(true);
             }
@@ -1940,12 +1805,13 @@ impl<'m, 'r, D: Driver, S: Sharing> CommandStore<'m, 'r, D, S> {
                         }
                     }
                 }
-                if any_found
-                    && let (Some(set), Some(head), false) = (remote.named.check.set, remote.reader.head(), remote.floored)
-                    && head.generation > set.seen
-                {
-                    published::keep_floor(&mut self.place, &set.id, head.generation, clock.wall().as_ns())?;
-                    remote.floored = true;
+                if any_found {
+                    if let (Some(set), Some(head), false) = (remote.named.check.set, remote.reader.head(), remote.floored) {
+                        if head.generation > set.seen {
+                            published::keep_floor(&mut self.place, &set.id, head.generation, clock.wall().as_ns())?;
+                            remote.floored = true;
+                        }
+                    }
                 }
                 remote.spent_ns += remote.now_ns().saturating_sub(began);
             }
@@ -2749,9 +2615,8 @@ impl HttpOrigin<'_> {
                 match blaze_http::mailbox::answer("the origin's HTTPS batch answers", &rx, wait) {
                     Ok(Some((key, fetched))) => {
                         let at_ns = clock();
-                        if let Ok(idx) = usize::try_from(key)
-                            && idx < chunk_len
-                            && !done.get(idx).copied().unwrap_or(true)
+                        if let Some(idx) = usize::try_from(key).ok()
+                            .filter(|&idx| idx < chunk_len && !done.get(idx).copied().unwrap_or(true))
                         {
                             let result = match req_chunk.get_mut(idx) {
                                 Some(req) => apply_ranged_fetched(req.at, req.into, fetched),

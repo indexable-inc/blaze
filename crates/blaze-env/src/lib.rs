@@ -27,23 +27,29 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
+#[cfg(any(feature = "commands", test))]
 pub mod direnv;
+#[cfg(any(feature = "commands", test))]
 pub mod dsl;
 pub mod freshness;
+#[cfg(any(feature = "commands", test))]
 pub mod generation;
 pub mod lock;
 pub mod types;
+#[cfg(any(feature = "commands", test))]
 pub mod update;
 
 #[cfg(test)]
 mod tests;
 
+#[cfg(any(feature = "commands", test))]
 pub use direnv::{
     AppliedEnvState, EnvDeltaOpts, ShellDelta, compute_env_cache_key, compute_shell_delta,
     is_valid_env_key, render_shell_delta, render_shell_hook, write_shell_escaped,
 };
+#[cfg(any(feature = "commands", test))]
 pub use dsl::{
-    BareMetalSpec, BuildRule, DarwinDefaultSpec, DotfileSpec, EnvVar, FirewallPortSpec, HomeSpec,
+    BareMetalSpec, BuildRule, DarwinDefaultSpec, DotfileSpec, FirewallPortSpec, HomeSpec,
     PkgSpec, PureBlazeEval, PureEvalBudget, ReadOnlyTree, RepoEnv, RuleAction, ServiceSpec,
     SysctlSpec, SystemSpec, compute_eval_cache_key, eval_env_source, eval_home_source,
     eval_system_source,
@@ -53,20 +59,24 @@ pub use freshness::{
     check_blaze_freshness, encode_latest_stable_json, parse_latest_stable_json,
     render_freshness_banner,
 };
+#[cfg(any(feature = "commands", test))]
 pub use generation::{
     DefaultChange, DotfileChange, FirewallChange, GENERATION_MAGIC, GenerationLedger,
     GenerationRecord, ServiceChange, SwitchPlan, SysctlChange, VerifiedSwitch, decode_ledger,
     diff_home_specs, diff_system_specs, encode_ledger,
 };
 pub use lock::{
-    EnvLock, LOCK_MAGIC, LOCK_VERSION, LockedPkg, RepoKind, RepoValidation, VerifiedEnvLock,
-    encode_lock, validate_repo_env, verify_and_decode_lock,
+    EnvLock, EnvVar, LOCK_MAGIC, LOCK_VERSION, LockedPkg, RepoKind, RepoValidation, VerifiedEnvLock,
+    encode_lock, verify_and_decode_lock,
 };
+#[cfg(any(feature = "commands", test))]
+pub use lock::validate_repo_env;
 pub use types::{
     ArtifactBlake3, ArtifactSha256, CapManifestDigest, CapProfile, Digest32, EnvCacheKey,
     EnvError, EvalCacheKey, FileMode, GenerationId, HostPlatform, LayerKind, LockDigest,
     ManifestDigest, PkgSource, ShellKind, SlsaAttestationDigest, SystemDigest, Target,
 };
+#[cfg(any(feature = "commands", test))]
 pub use update::{
     ArtifactVerifyInput, CandidateArtifact, UpdateAction, UpdatePlan, VerifiedArtifact,
     plan_env_update, verify_artifact,
@@ -100,6 +110,7 @@ impl<'a, T: Copy> ArenaGuard<'a, T> {
         Self { rows: Some(CompactVec::new()), lifetime: PhantomData }
     }
 
+    #[cfg(any(feature = "commands", test))]
     fn try_from_slice(items: &[T]) -> Result<Self, EnvError> using alloc: Alloc<'a> {
         let rows = CompactVec::try_from_slice(items).map_err(|_| EnvError::AllocFailed)?;
         Ok(Self { rows: Some(rows), lifetime: PhantomData })

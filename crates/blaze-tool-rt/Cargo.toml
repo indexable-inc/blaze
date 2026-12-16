@@ -1,6 +1,6 @@
 [package]
 name = "blaze-tool-rt"
-description = "Shared no_std runtime helpers for core `blaze` and `git`-style sibling tool binaries (`blaze-prove`, `blaze-repl`, `blaze-mcp`, `blaze-codemod`, `blaze-deploy`): guarded linear scratch containers, checkout path normalization, sibling binary resolution, and missing-tool FixBox rendering"
+description = "Shared no_std runtime for blaze and sibling commands, including argument normalization, capability handling and binary lookup"
 publish = false
 
 version.workspace = true
@@ -13,11 +13,22 @@ repository.workspace = true
 [lib]
 doctest = false
 
+[features]
+auth = ["dep:blaze-fetch", "dep:blaze-text"]
+host-path = ["blaze-std/std-bridge"]
+monitor = ["dep:blaze-screen", "dep:blaze-sys"]
+pkg-index = ["dep:blaze-fetch"]
+
 [dependencies]
+blaze-cli-spec.workspace = true
+blaze-fetch = { workspace = true, optional = true }
+blaze-screen = { workspace = true, optional = true }
+blaze-sys = { workspace = true, optional = true }
+blaze-text = { workspace = true, optional = true }
 blaze-own.workspace = true
 blaze-paths.workspace = true
 blaze-report.workspace = true
-blaze-std = { workspace = true, default-features = false }
+blaze-std = { path = "../blaze-std", default-features = false }
 
 [dev-dependencies]
 blaze-own = { workspace = true, features = ["std", "testing"] }

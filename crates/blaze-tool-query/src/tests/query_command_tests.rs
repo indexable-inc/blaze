@@ -16,7 +16,6 @@ use super::{
     resolve_opt_in_code_db_auth,
 };
 use crate::auth_command::run_login;
-use crate::store::remote_cas_client::with_remote_cas_session;
 
 const TOKEN: &str = "blz_tok_QUERY_TEST_SECRET";
 const ENDPOINT: &str = "https://pkg.ix.dev/orgs/acme";
@@ -58,7 +57,6 @@ impl CodeDbQueryTransport for RecordingTransport {
         assert_eq!(header.as_str(), std::format!("Authorization: Bearer {TOKEN}"));
         assert!(!std::format!("{request:?}").contains(TOKEN));
         assert!(!std::format!("{request}").contains(TOKEN));
-        #[cfg(feature = "fetch")]
         {
             let wire = request.to_http(test_heap().shared()).expect("HTTP request");
             assert_eq!(wire.method, blaze_http::Method::Post);
@@ -251,17 +249,9 @@ fn saved_login_and_environment_route_all_repl_queries_through_single_exec_endpoi
         if saved {
             let login = args(&["blaze", "login", "--org", "acme", "--url", ENDPOINT, "--token", TOKEN]);
             let mut rng = io.need_rng().expect("rng");
-            let result = run_login(&cx, &login, &fs, env.as_ref(), &mut rng, &out, test_heap());
+            let result = run_login(&cx, &login, &fs, env.as_ref(), &mut rng, &out);
             assert_eq!(result.expect("save auth.json"), Status::OK);
         }
-        with_remote_cas_session(
-            &cx, &fs, env.as_ref(), None, false, cx.frame(), test_heap(), |session| {
-                assert!(session.is_none(), "query credentials must not opt local builds into remote CAS");
-                Ok(())
-            },
-        )
-        .expect("local build cache mode");
-
         let mut transport = RecordingTransport::default();
         let mut stdin = RefusingStdin;
         for &(query, format, body) in queries {
@@ -638,7 +628,8 @@ fn http_error_statuses_401_403_422_and_unsafe_responses_map_actionably_without_l
 fn manifests_exclude_local_code_db_crates() {
     let manifests = [
         ("workspace", include_str!("../../../../Cargo.toml")),
-        ("blaze-cli", include_str!("../../Cargo.toml")),
+        ("blaze-cli", include_str!("../../../blaze-cli/Cargo.toml")),
+        ("blaze-tool-query", include_str!("../../Cargo.toml")),
         ("blaze-typeck", include_str!("../../../blaze-typeck/Cargo.toml")),
     ];
     for (name, manifest) in manifests {

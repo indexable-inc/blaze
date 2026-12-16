@@ -9,6 +9,8 @@ switches: [crates/blaze-cli/src/engine_check.rs -> crates/blaze-engine/src/kinds
 ---
 # The blaze-cli split: targets, seams, waves
 
+The [Git-style command audit](../../git-subcommand-graph.md) tracks the extracted binaries, their build commands and the current compiler dependency graph. The module counts below describe the original plan.
+
 Marks: **[V]** I read or counted it in the tree (branch dedup-1127, 2026-11-27); **[I]** inferred. Line counts are production lines from my own test-stripping heuristic (134.7k production, 29.9k inline tests, 40.5k test modules, 205k total; the audit says 127k).
 
 ## Today

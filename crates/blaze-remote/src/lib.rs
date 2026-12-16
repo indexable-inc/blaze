@@ -120,6 +120,7 @@ pub mod bundle;
 mod bundle_sketch;
 #[cfg(feature = "sign")]
 pub mod cmd;
+#[cfg(feature = "compute")]
 pub mod compute_driver;
 pub mod exec;
 pub mod expire;

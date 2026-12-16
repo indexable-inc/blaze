@@ -3546,7 +3546,7 @@ mod tests {
         // Legacy CliSpec bridge and usage helper stay in sync.
         let mut usage = FixedString::<4096>::new();
         render_usage(&mut usage).expect("usage");
-        assert!(usage.as_str().contains("commands: check, build, run, test"));
+        assert!(usage.as_str().contains("commands: check, build, patch, run, install, profile, test"));
         let root_cli = to_cli_spec_in(None, alloc);
         assert!(root_cli.subcommands.iter().any(|s| s.name.as_str() == "completions"));
         assert!(root_cli.subcommands.iter().any(|s| s.name.as_str() == "man"));
@@ -3833,10 +3833,11 @@ mod tests {
             "  │  Did you mean   blaze run -- seize       │\n",
             "  ╰──────────────────────────────────────────╯\n",
             "\n",
-            "  commands: check, build, run, test, ci, inspect, size, doctor, prove, why,\n",
-            "            explain, clean, gc, peer, toolchain, warm-toolchain, store,\n",
-            "            completions, man, prof, top, query, codemod, rpc, mcp, deploy, login,\n",
-            "            logout, update, env, home, os, self, version\n",
+            "  commands: check, build, patch, run, install, profile, test, repl, eval, ci,\n",
+            "            inspect, size, doctor, prove, why, explain, clean, gc, peer,\n",
+            "            toolchain, warm-toolchain, sysroot, store, completions, man, prof,\n",
+            "            replay, top, query, codemod, rpc, mcp, deploy, login, logout, update,\n",
+            "            env, home, os, self, version\n",
             "  run blaze --help for full usage\n",
         );
         assert_eq!(rp, expected_tty_plain);
@@ -3857,7 +3858,7 @@ mod tests {
         let expected_plain = concat!(
             "error: unknown command `tun`\n",
             "  fix: Did you mean `blaze run -- seize`\n",
-            "  commands: check, build, run, test, ci, inspect, size, doctor, prove, why, explain, clean, gc, peer, toolchain, warm-toolchain, store, completions, man, prof, top, query, codemod, rpc, mcp, deploy, login, logout, update, env, home, os, self, version\n",
+            "  commands: check, build, patch, run, install, profile, test, repl, eval, ci, inspect, size, doctor, prove, why, explain, clean, gc, peer, toolchain, warm-toolchain, sysroot, store, completions, man, prof, replay, top, query, codemod, rpc, mcp, deploy, login, logout, update, env, home, os, self, version\n",
             "  run `blaze --help` for full usage\n",
         );
         assert_eq!(p, expected_plain);

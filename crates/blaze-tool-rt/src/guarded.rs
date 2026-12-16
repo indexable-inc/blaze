@@ -77,6 +77,15 @@ impl Guarded<'_, String> {
     }
 }
 
+impl fmt::Write for Guarded<'_, String> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        with alloc = self.1 {
+            self.0.push_str(text);
+        }
+        Ok(())
+    }
+}
+
 impl AsRef<str> for Guarded<'_, String> {
     fn as_ref(&self) -> &str {
         self.as_str()
@@ -194,13 +203,19 @@ pub fn format_scratch<'a>(
 
 /// Keep the first of each equal run in an already sorted vector.
 pub fn dedup_sorted<T: Copy + PartialEq>(values: &mut Vec<T>) {
+    dedup_sorted_by_key(values, |value| *value);
+}
+
+/// Keep the first row of each run of equal keys. Skip writes until the first duplicate.
+pub fn dedup_sorted_by_key<T, K: PartialEq>(rows: &mut Vec<T>, key: impl Fn(&T) -> K) {
     let mut kept = 0;
-    for read in 0..values.len() {
-        let value = values[read];
-        if kept == 0 || values[kept - 1] != value {
-            values[kept] = value;
+    for read in 0..rows.len() {
+        if kept == 0 || key(&rows[kept - 1]) != key(&rows[read]) {
+            if read != kept {
+                rows.swap(kept, read);
+            }
             kept += 1;
         }
     }
-    values.truncate(kept);
+    rows.truncate(kept);
 }

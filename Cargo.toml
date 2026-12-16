@@ -126,9 +126,17 @@ std-allow-rust = [
     "blaze-surface",
     "blaze-tool-codemod",
     "blaze-tool-deploy",
+    "blaze-tool-env",
+    "blaze-tool-inspect",
     "blaze-tool-mcp",
+    "blaze-tool-prof",
     "blaze-tool-prove",
+    "blaze-tool-query",
     "blaze-tool-repl",
+    "blaze-tool-replay",
+    "blaze-tool-shell",
+    "blaze-tool-size",
+    "blaze-tool-top",
     "blaze-trace",
     "blaze-typeck",
     "blaze-url",
@@ -383,7 +391,7 @@ blaze-ed25519 = { path = "crates/blaze-ed25519" }
 blaze-effects = { path = "crates/blaze-effects", features = ["cap"] }
 blaze-emit = { path = "crates/blaze-emit", features = ["sfi"] }
 blaze-engine = { path = "crates/blaze-engine" }
-blaze-env = { path = "crates/blaze-env" }
+blaze-env = { path = "crates/blaze-env", default-features = false }
 blaze-expand = { path = "crates/blaze-expand", features = ["mem", "pins"] }
 blaze-export = { path = "crates/blaze-export", features = ["native"] }
 blaze-fact-shim = { path = "crates/blaze-fact-shim" }
@@ -453,7 +461,7 @@ blaze-radix = { path = "crates/blaze-radix" }
 blaze-reclaim = { path = "crates/blaze-reclaim" }
 blaze-record = { path = "crates/blaze-record" }
 blaze-regex = { path = "crates/blaze-regex" }
-blaze-remote = { path = "crates/blaze-remote" }
+blaze-remote = { path = "crates/blaze-remote", default-features = false }
 blaze-repl = { path = "crates/blaze-repl" }
 blaze-replay = { path = "crates/blaze-replay" }
 blaze-report = { path = "crates/blaze-report" }
