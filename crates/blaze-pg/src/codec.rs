@@ -187,6 +187,8 @@ pub enum ValueError {
     Boolean { byte: u8 },
     /// Text that is not UTF-8 past this byte.
     NotUtf8 { valid_up_to: usize },
+    /// A NUL byte in a Postgres text value.
+    TextHasNul { at: usize },
     /// A value length below -1.
     NegativeLength { len: i32 },
     /// An array of other than 0 or 1 dimensions.
@@ -232,6 +234,7 @@ impl fmt::Display for ValueError {
             ValueError::NotUtf8 { valid_up_to } => {
                 write!(f, "text that is not UTF-8 after byte {valid_up_to}")
             }
+            ValueError::TextHasNul { at } => write!(f, "text with a NUL at byte {at}"),
             ValueError::NegativeLength { len } => {
                 write!(f, "a value length of {len} (below -1, the null)")
             }
@@ -396,7 +399,12 @@ pub fn decode(storage: Storage, bytes: Option<&[u8]>) -> Result<ValueRef<'_>, Va
         Storage::Integer => ValueRef::Integer(i64::from_be_bytes(eight(bytes)?)),
         Storage::Real => ValueRef::Real(f64::from_bits(u64::from_be_bytes(eight(bytes)?))),
         Storage::Text => match core::str::from_utf8(bytes) {
-            Ok(text) => ValueRef::Text(text),
+            Ok(text) => {
+                if let Some(at) = text.bytes().position(|b| b == 0) {
+                    return Err(ValueError::TextHasNul { at });
+                }
+                ValueRef::Text(text)
+            }
             Err(error) => return Err(ValueError::NotUtf8 { valid_up_to: error.valid_up_to() }),
         },
         Storage::Blob => ValueRef::Blob(bytes),

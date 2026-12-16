@@ -1,0 +1,41 @@
+{
+  "crate": "blaze-sqlite",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3935,
+  "fixed": [
+    {
+      "pr": 3909,
+      "lane": "H49",
+      "severity": "P0",
+      "summary": "Prevent nested BEGIN from rolling back caller transactions, invalidate stale bindings on failed rebind, distinguish SQLITE_NOMEM from empty text/blob, and isolate FFI unsafe ops",
+      "mechanism": "Guarded transaction rollback ownership so failed nested BEGIN does not abort outer transactions, cleared stale parameter bindings on rebind errors, checked sqlite3_errcode for SQLITE_NOMEM on zero-length text/blob reads, and narrowed unsafe FFI blocks.",
+      "files": [
+        "crates/blaze-sqlite/src/lib.rs",
+        "crates/blaze-sqlite/src/tests/driver.rs",
+        "crates/blaze-sqlite/src/tests/refine.rs"
+      ]
+    },
+    {
+      "pr": 3935,
+      "lane": "H75",
+      "severity": "P1",
+      "summary": "Disable legacy SQLite double-quoted string fallback in DML and DDL so missing quoted identifiers fail cleanly",
+      "mechanism": "Configured SQLITE_DBCONFIG_DQS_DML and SQLITE_DBCONFIG_DQS_DDL to 0 via sqlite3_db_config on connection open so double-quoted identifiers match blaze-sql and PostgreSQL semantics rather than silently degrading to string literals.",
+      "files": [
+        "crates/blaze-sqlite/src/lib.rs",
+        "crates/blaze-sqlite/src/tests/driver.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained C SQLite driver aligned with blaze-sql dialect and binding contracts; single-crate and cross-crate tuple audits complete (#3909, #3935)."
+  },
+  "conclusions": [
+    "Numbered placeholders, list expansion, missing and out-of-range bindings, failed-rebind invalidation, reset clearing, nullable storage checks, and explicit-length binding verified across (blaze-sql, blaze-sqlite, blaze-pg) (#3909, #3935).",
+    "Double-quoted string literal fallback (DQS_DML/DQS_DDL) is disabled on open so quoted identifier resolution cannot silently fall back to string literals (#3935)."
+  ]
+}

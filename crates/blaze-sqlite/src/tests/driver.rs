@@ -420,6 +420,23 @@ fn create_does_not_roll_back_an_existing_transaction() {
 }
 
 #[test]
+fn missing_quoted_column_cannot_turn_a_predicate_into_a_constant() {
+    let connection = ok(Connection::open_memory());
+    ok(connection.execute_script("create table kinds (id integer not null) strict;"));
+    // The result shape still agrees. With double-quoted strings enabled SQLite
+    // would silently compare the text 'label' to itself on every row.
+    let select = checked(&SCHEMA, "select id from kinds where label = 'label'");
+    assert!(matches!(
+        connection.prepare(&select, &[]),
+        Err(Error::Sqlite { call: "sqlite3_prepare_v3", .. })
+    ));
+    assert!(matches!(
+        connection.execute_script(r#"create table bad (id integer check ("missing" = 'missing'));"#),
+        Err(Error::Sqlite { call: "sqlite3_exec", .. })
+    ));
+}
+
+#[test]
 fn failed_rebind_requires_a_fresh_value_before_step() {
     let connection = created(&SCHEMA);
     let select = checked(&SCHEMA, SELECT_KINDS);

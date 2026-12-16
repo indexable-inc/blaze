@@ -180,7 +180,7 @@ pub enum TypeErrorKind<'s> {
     AssignType { column: &'s str, expected: TyName<'s>, found: TyName<'s> },
     /// A nullable value where one must not be null (`limit`, `offset`).
     NullableNotAllowed { what: What<'s>, place: Place },
-    /// `cast(x as boolean)` of an `x` that is neither a Boolean nor a parameter.
+    /// `cast(x as boolean)` of a typed, non-Boolean expression.
     CastToBoolean { what: What<'s>, found: Storage },
     /// A construct only the query grammar has ([`crate::query`]: a subquery, `exists`, a
     /// window, `filter`, `::`): the typed subset does not take it.
@@ -642,7 +642,7 @@ impl fmt::Display for TypeErrorKind<'_> {
                 found: found @ (S::Boolean | S::Integer | S::Real | S::Text | S::Blob),
             } => write!(
                 f,
-                "{what} is {}, and `cast(.. as boolean)` takes only a boolean or a parameter (SQLite has no boolean to cast to); write `x <> 0` instead",
+                "{what} is {}, and `cast(.. as boolean)` takes only a boolean, null or a parameter (SQLite has no boolean to cast to); write `x <> 0` instead",
                 storage_with_article(*found)
             ),
             K::NotInSubset { what } => write!(
@@ -1470,22 +1470,13 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
                 let storage = *to;
                 match self.synth(operand)? {
                     // SQLite has no boolean to cast to (`cast(5 as integer)` is 5, not a 0 or 1)
-                    // and Postgres refuses `cast(bigint as boolean)`: only a Boolean or a
-                    // parameter is cast to one.
+                    // and Postgres refuses `cast(bigint as boolean)`. Bare NULL has no source
+                    // storage and takes the nullable target type on both engines.
                     Shape::Typed(ty)
                         if storage == Storage::Boolean && ty.storage != Storage::Boolean =>
                     {
                         return err(
                             TypeErrorKind::CastToBoolean { what: what(operand), found: ty.storage },
-                            e.span,
-                        );
-                    }
-                    Shape::Null if storage == Storage::Boolean => {
-                        return err(
-                            TypeErrorKind::CastToBoolean {
-                                what: What::Null,
-                                found: Storage::Integer,
-                            },
                             e.span,
                         );
                     }

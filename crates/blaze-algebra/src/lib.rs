@@ -127,11 +127,14 @@ impl core::error::Error for AlgebraError {}
 /// Preserve IEEE-754 bits, including both zeros, and map all NaNs to one quiet NaN.
 #[inline]
 pub const fn canonical_f64_bits(v: f64) -> u64 {
-    if v.is_nan() {
-        f64::NAN.to_bits()
-    } else {
-        v.to_bits()
-    }
+    canonical_f64(v).to_bits()
+}
+
+// A folded constant and a computed root must have identical observable bits.
+// No DAG operation inspects NaN payloads, so normalize only at the boundary.
+#[inline]
+const fn canonical_f64(v: f64) -> f64 {
+    if v.is_nan() { f64::NAN } else { v }
 }
 
 /// Lossless `u32 -> usize` index conversion (saturating to `usize::MAX` on 16-bit targets).
@@ -587,6 +590,7 @@ impl<A: Allocator + Copy> ExprGraph<A> {
     }
 
     /// Evaluate `root` deterministically using `blaze-math` with memoization over the DAG.
+    /// Results use the same NaN and signed-zero policy as [`canonical_f64_bits`].
     pub fn eval(&self, root: ExprId, env: &[f64]) -> Result<f64, AlgebraError> {
         let n = self.nodes.len();
         if u32_to_usize(root.0) >= n {
@@ -708,6 +712,7 @@ impl<A: Allocator + Copy> ExprGraph<A> {
             .get(u32_to_usize(root.0))
             .copied()
             .flatten()
+            .map(canonical_f64)
             .ok_or(AlgebraError::InvalidExpr { expr: root, node_count: n })
     }
 

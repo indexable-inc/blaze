@@ -1,0 +1,28 @@
+{
+  "crate": "blaze-bitflags",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3935,
+  "fixed": [
+    {
+      "pr": 3909,
+      "lane": "H49",
+      "severity": "P1",
+      "summary": "Fix generated &= operator moving non-Copy flags through &mut",
+      "mechanism": "Updated bitflags! BitAndAssign expansion in crates/blaze-bitflags/src/lib.rs to operate in place without moving self out of &mut Self for non-Copy flag structs.",
+      "files": [
+        "crates/blaze-bitflags/src/lib.rs",
+        "crates/blaze-bitflags/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Zero-dependency canonical bitflags! macro crate re-exported through blaze-std; H49 de-jank complete (#3909) and ledger synced in H75 (#3935)."
+  },
+  "conclusions": [
+    "Bitflags macro expansions including non-Copy BitAndAssign verified in H49 (#3909); zero P0/P1 defects remain (#3935)."
+  ]
+}

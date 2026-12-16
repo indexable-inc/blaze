@@ -1,0 +1,28 @@
+{
+  "crate": "blaze-paths",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3935,
+  "fixed": [
+    {
+      "pr": 3909,
+      "lane": "H49",
+      "severity": "P0",
+      "summary": "Reject drive prefixes, NUL bytes, and malformed UNC/verbatim prefixes while fixing POSIX backslash handling",
+      "mechanism": "Hardened ConstPath and host-path helpers in blaze-paths to reject drive prefixes, embedded NUL bytes, and malformed UNC/verbatim prefixes while preserving caller separator contracts and treating backslashes accurately on POSIX.",
+      "files": [
+        "crates/blaze-paths/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Canonical zero-dep #![no_std] home for validated relative ConstPath values and Blaze home-shelf/checkout path constants; single-crate and (blaze-paths, paths) tuple audits complete (#3909, #3935)."
+  },
+  "conclusions": [
+    "ConstPath rejects roots, empty segments, traversal, drive-prefixed segments, backslashes, and NUL bytes up to 96 bytes; strip_absolute_prefix intentionally handles POSIX and drive roots (#3909, #3935).",
+    "Cross-crate audit with crates/paths found zero P0/P1 defects in blaze-paths; crates/paths is scheduled for retirement via test-utils (#3935)."
+  ]
+}

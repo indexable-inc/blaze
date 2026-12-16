@@ -174,7 +174,10 @@ impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
         Cursor { value, at, alloc: self.alloc.clone(), policy: self.policy }
     }
 
-    pub(crate) fn strict(&self) -> Cursor<'v, 'p, A> {
+    /// Require struct readers at this cursor and its descendants to reject extra
+    /// fields, including readers using `fields_allowing_extra` or `fields_lossy`.
+    /// Custom readers traversing raw maps still validate their own keys.
+    pub fn strict(&self) -> Cursor<'v, 'p, A> {
         Cursor { value: self.value, at: self.at, alloc: self.alloc.clone(), policy: FieldPolicy::RejectExtra }
     }
 

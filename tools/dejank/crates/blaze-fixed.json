@@ -1,0 +1,16 @@
+{
+  "crate": "blaze-fixed",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3935,
+  "fixed": [],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Zero-dependency #![no_std] core primitives shared across blaze-machine and blaze-own; audited clean in H49 (#3909) and synced in H75 (#3935)."
+  },
+  "conclusions": [
+    "Deep H49 audit (#3909) found zero P0/P1 defects inside crates/blaze-fixed/src/**; out-of-scope note recorded that crates/blaze-own/src/arena_ptr.rs trusts copyable Brand (tracked in blaze-own). Ledger synced in H75 (#3935)."
+  ]
+}

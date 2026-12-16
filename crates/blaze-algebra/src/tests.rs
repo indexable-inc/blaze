@@ -21,6 +21,51 @@ fn close(a: f64, b: f64, tol: f64) -> bool {
 }
 
 #[test]
+fn computed_nan_roots_match_folded_bits_and_preserve_signed_zero() {
+    let mut g = ExprGraph::new_in(heap());
+    let (vx, x) = g.var("x");
+    let neg = g.neg(x);
+    let mut cg = ConstGraph::<8>::new();
+    let cx = cg.var(0);
+    let cneg = cg.neg(cx);
+    for bits in [0x7ff0_0000_0000_0001, 0xfff8_0000_0000_1234, 0, (-0.0_f64).to_bits()] {
+        let v = f64::from_bits(bits);
+        let folded = g.lit(-v);
+        let expected = if v.is_nan() { 0x7ff8_0000_0000_0000 } else { (-v).to_bits() };
+        assert_eq!(g.eval(folded, &[]).unwrap().to_bits(), expected);
+        assert_eq!(g.eval(neg, &[v]).unwrap().to_bits(), expected);
+        assert_eq!(eval_dual(&g, neg, &[v], vx).unwrap().val.to_bits(), expected);
+        assert_eq!(cg.eval_const(cneg, &[v]).to_bits(), expected);
+        assert_eq!(cg.eval(cneg, &[v]).to_bits(), expected);
+    }
+    let code = emit_rust_multi_fn(&g, "pair", &[x, neg]).unwrap();
+    assert_eq!(code.as_str().matches(".is_nan()").count(), 2);
+}
+
+#[test]
+fn power_and_reciprocal_pruning_preserve_both_zero_signs() {
+    let mut g = ExprGraph::new_in(heap());
+    let (_, x) = g.var("x");
+    let one = g.lit(1.0);
+    let bounds = [Interval::new(-2.0, 1.0).unwrap()];
+    for exponent in [3.0, 4.0] {
+        let k = g.lit(exponent);
+        let power = g.pow(x, k);
+        let reciprocal = g.div(one, power);
+        let branch = g.select(reciprocal, x, one);
+        let pruned = prune_branches(&mut g, branch, &bounds).unwrap();
+        let iv = eval_interval(&g, power, &bounds).unwrap();
+        assert_eq!(eval_interval(&g, reciprocal, &bounds).unwrap(), Interval::ENTIRE);
+        for v in [-2.0, -0.0, 0.0, 1.0] {
+            let expected = if exponent == 3.0 { v * v * v } else { v * v * v * v };
+            assert!(iv.contains(expected));
+            let result = if 1.0 / expected > 0.0 { v } else { 1.0 };
+            assert_eq!(g.eval(pruned, &[v]).unwrap().to_bits(), result.to_bits());
+        }
+    }
+}
+
+#[test]
 fn zero_numerators_preserve_ieee_division() {
     let mut g = ExprGraph::new_in(heap());
     let (_, x) = g.var("x");

@@ -580,6 +580,7 @@ impl fmt::Display for Error<'_> {
                     error @ (ValueError::Length { .. }
                     | ValueError::Boolean { .. }
                     | ValueError::NotUtf8 { .. }
+                    | ValueError::TextHasNul { .. }
                     | ValueError::NegativeLength { .. }
                     | ValueError::Dimensions { .. }
                     | ValueError::NullFlag { .. }

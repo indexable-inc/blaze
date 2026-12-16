@@ -1,0 +1,16 @@
+{
+  "crate": "blaze-hex",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3935,
+  "fixed": [],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Single canonical RFC 4648 section 8 hexadecimal codec shared across 61 workspace crates; audited clean in H49 (#3909) and synced in H75 (#3935)."
+  },
+  "conclusions": [
+    "Deep H49 audit (#3909) found zero P0/P1 encoding, decoding, odd-length, or invalid-digit defects in crates/blaze-hex/src/{lib.rs,tests.rs}; ledger synced in H75 (#3935)."
+  ]
+}

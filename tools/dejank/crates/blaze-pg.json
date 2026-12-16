@@ -1,0 +1,45 @@
+{
+  "crate": "blaze-pg",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3935,
+  "fixed": [
+    {
+      "pr": 3909,
+      "lane": "H49",
+      "severity": "P1",
+      "summary": "Preserve failed-query deadlines until ReadyForQuery and eliminate finite-enum wildcards",
+      "mechanism": "Kept active query deadlines in effect while draining server frames after query failure until ReadyForQuery arrives, and replaced wildcard arms on finite protocol/codec/SCRAM enums with exhaustive variant matches.",
+      "files": [
+        "crates/blaze-pg/src/codec.rs",
+        "crates/blaze-pg/src/conn.rs",
+        "crates/blaze-pg/src/scram.rs",
+        "crates/blaze-pg/src/tests.rs",
+        "crates/blaze-pg/src/tests/sim.rs"
+      ]
+    },
+    {
+      "pr": 3935,
+      "lane": "H75",
+      "severity": "P1",
+      "summary": "Reject embedded NUL bytes with exact byte offsets when decoding PostgreSQL binary text and text-array elements",
+      "mechanism": "Validated decoded UTF-8 binary text payloads (including array elements) for embedded NUL bytes and surfaced a typed error carrying the offending byte offset, aligning PostgreSQL wire text invariants with blaze-sql.",
+      "files": [
+        "crates/blaze-pg/src/codec.rs",
+        "crates/blaze-pg/src/conn.rs",
+        "crates/blaze-pg/src/error.rs",
+        "crates/blaze-pg/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Independent sans-IO PostgreSQL wire protocol core aligned with blaze-sql contracts; single-crate and cross-crate tuple audits complete (#3909, #3935)."
+  },
+  "conclusions": [
+    "Scalar and array OIDs, big-endian widths, -1 NULL framing, array flags, parameter count and type validation, failed-bind rollback, statement generations, and failed-query deadlines verified across (blaze-sql, blaze-sqlite, blaze-pg) (#3909, #3935).",
+    "Binary text decoding rejects embedded NUL bytes with their exact offset for both scalar text and array elements (#3935)."
+  ]
+}

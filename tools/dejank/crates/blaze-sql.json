@@ -1,0 +1,48 @@
+{
+  "crate": "blaze-sql",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3935,
+  "fixed": [
+    {
+      "pr": 3909,
+      "lane": "H49",
+      "severity": "P0",
+      "summary": "Fix PostgreSQL backslash escaping, SQLite boolean literal shadowing, identifier NUL/truncation handling, UTF-8 span boundaries, recursive join/set-op drop depth, and ambiguous schema/newtype parameter inference",
+      "mechanism": "Hardened lexer/parser/printer/renderer quoting and escape handling, rejected NUL bytes and unsafe identifier truncation, enforced UTF-8 char-boundary diagnostic spans, bounded recursive join/set-op tree teardown, and tightened schema and newtype parameter inference.",
+      "files": [
+        "crates/blaze-sql/src/ddl.rs",
+        "crates/blaze-sql/src/infer.rs",
+        "crates/blaze-sql/src/lex.rs",
+        "crates/blaze-sql/src/parse.rs",
+        "crates/blaze-sql/src/parse/script.rs",
+        "crates/blaze-sql/src/print.rs",
+        "crates/blaze-sql/src/render.rs",
+        "crates/blaze-sql/src/tests/infer.rs",
+        "crates/blaze-sql/src/tests/syntax.rs"
+      ]
+    },
+    {
+      "pr": 3935,
+      "lane": "H75",
+      "severity": "P1",
+      "summary": "Align SQLite and PostgreSQL NULL casts, division/remainder zero semantics, text/blob UTF-8 conversion, and real-to-integer/boolean numeric casts",
+      "mechanism": "Allowed bare NULL in Boolean casts to infer nullable Boolean, wrapped PostgreSQL division and remainder divisors with NULLIF to match SQLite nullable zero-divisor semantics while preserving parameter reuse, used explicit UTF-8 convert_to/convert_from for text/blob casts instead of bytea escape parsing, and truncated real-to-integer casts while emitting declared wire types for Boolean numeric conversions.",
+      "files": [
+        "crates/blaze-sql/src/infer.rs",
+        "crates/blaze-sql/src/render.rs",
+        "crates/blaze-sql/src/tests/infer.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Canonical typed SQL front-end, checker, and multi-dialect renderer shared across SQLite and PostgreSQL backends; single-crate and cross-crate tuple audits complete (#3909, #3935)."
+  },
+  "conclusions": [
+    "Identifier quoting, doubled quotes, PostgreSQL backslash escaping, NUL rejection, dollar-token grammar, repeated parameters, slot numbering, NULL-safe comparisons, and aggregate wire casts verified across (blaze-sql, blaze-sqlite, blaze-pg) (#3909, #3935).",
+    "PostgreSQL backend restrictions on invalid UTF-8, embedded text NULs, and out-of-range integer conversions remain explicit backend limitations rather than silent mismatches (#3935)."
+  ]
+}
