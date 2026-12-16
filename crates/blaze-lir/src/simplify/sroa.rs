@@ -300,6 +300,11 @@ fn ptr_int_ty(ptr_bits: u32) -> Option<Ty> {
     Ty::int(ptr_bits)
 }
 
+// Other workgroup invocations can observe stores and change the value between loads.
+fn is_shared_slot(slot: &crate::func::SlotRec) -> bool {
+    slot.kind == crate::func::SlotKind::WorkgroupShared as u8
+}
+
 const MAX_SLOT_PHI_ROUNDS: usize = 4;
 const MAX_SLOT_PHI_FIELDS: usize = 8;
 const MAX_PTR_CHAIN_STEPS: usize = 64;
@@ -880,6 +885,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                     Some((slot_j, base_off_j))
                         if base_off_j >= 0
                             && to_idx(slot_j) < nslots
+                            && !is_shared_slot(&view.slots[to_idx(slot_j)])
                             && !at_bool(&claimed_slots, to_idx(slot_j)) =>
                     {
                         with alloc = wave_alloc { incoming_slot_offs.push((slot_j, base_off_j)) };
@@ -1126,6 +1132,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                                         if su.op_k == 0 { (ss, doff, soff) } else { (ds, soff, doff) };
                                     let valid = ds != NONE
                                         && ss != NONE
+                                        && !is_shared_slot(&view.slots[to_idx(other_s)])
                                         && at_u32(&in_set_epoch, to_idx(other_s)) != in_epoch
                                         && !at_bool(&slot_escapes_any, to_idx(other_s))
                                         && at_u32(&slot_copy_count, to_idx(other_s)) == 1
@@ -1767,6 +1774,10 @@ fn scan<'v, A: Allocator + Copy>(view: View<'v>, cfg: &Cfg<A>, alloc: &A) -> Res
         access_of: filled(n, NONE, alloc),
         block_acc: filled(blocks, (0u32, 0u32), alloc),
     };
+    // Keep tracking addresses so copies propagate this constraint to both slots.
+    for (s, slot) in view.slots.iter().enumerate() {
+        w.kept[s] = is_shared_slot(slot);
+    }
     for &b in cfg.inner.rpo.iter() {
         w.block = b;
         let start = w.accesses.len() as u32;
@@ -2256,7 +2267,7 @@ impl<A: Allocator + Copy> Found<A> {
         let mut total_store_backs = 0usize;
         for (s, _) in candidates.iter().enumerate().filter(|&(_, &yes)| yes).take(MAX_REGIONS) {
             let slot = to_u32(s);
-            if view.slots[s].kind == crate::func::SlotKind::WorkgroupShared as u8 {
+            if is_shared_slot(&view.slots[s]) {
                 continue;
             }
             let mut escaped = filled(view.blocks(), false, alloc);
@@ -3062,7 +3073,7 @@ impl<A: Allocator + Copy> Out<A> {
         }
         let at = if ty.is_scalar() && ty.is_int() {
             self.raw(Op::Iconst, 0, ty.0, 0, 0, loc)
-        } else if ty == Ty::PTR {
+        } else if ty.is_scalar() && ty.is_ptr() {
             self.raw(Op::Null, 0, ty.0, 0, 0, loc)
         } else if ty.is_scalar() && ty.is_float() {
             let bits = ty.bits(self.func.head.ptr_bits);
@@ -3609,9 +3620,67 @@ mod copy_tests {
         eval::{Outcome, Val, run_in},
         func::{Conv, SlotKind},
         print,
+        ty::AddrSpace,
     };
 
     const FUEL: u64 = 100_000;
+
+    #[test]
+    fn shared_accesses_survive_full_promotion_of_a_private_slot() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I32);
+        let temp = b.slot(4, 2, SlotKind::Temp);
+        let shared = b.slot(4, 2, SlotKind::WorkgroupShared);
+        let p = b.slot_addr(temp);
+        let q = b.slot_addr_in(shared, AddrSpace::Shared);
+        b.store(Flags::NONE, x, p, 0, MemAttrs::aligned(2));
+        let value = b.load(Ty::I32, Flags::NONE, p, 0, MemAttrs::aligned(2));
+        b.store(Flags::NONE, value, q, 0, MemAttrs::aligned(2));
+        let result = b.load(Ty::I32, Flags::NONE, q, 0, MemAttrs::aligned(2));
+        b.ret(&[result]);
+        let func = b.finish_checked().expect("valid input");
+
+        let out = scalar_replace(func.view(), alloc).expect("sroa succeeds");
+        let view = out.view();
+        verify(view).expect("output verifies");
+        assert_eq!(view.slots.len(), 1);
+        assert_eq!(view.slots[0].kind, SlotKind::WorkgroupShared as u8);
+        assert!((0..view.len()).any(|at| view.op(at) == Op::Store));
+        let returned = view.operands(view.len() - 1).values().get(0);
+        assert_eq!(view.op(returned.index()), Op::Load);
+    }
+
+    #[test]
+    fn memset_zero_returns_null_in_the_loaded_pointer_address_space() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let ty = Ty::ptr_in(AddrSpace::Global);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(ty)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let slot = b.slot(8, 3, SlotKind::Temp);
+        let p = b.slot_addr(slot);
+        let byte = b.iconst(Ty::I8, 0);
+        let len = b.iconst(Ty::I64, 8);
+        b.bulk(Op::Memset, Flags::NONE, p, byte, len, MemAttrs::aligned(3));
+        let result = b.load(ty, Flags::NONE, p, 0, MemAttrs::aligned(3));
+        b.ret(&[result]);
+        let func = b.finish_checked().expect("valid input");
+
+        let out = scalar_replace(func.view(), alloc).expect("sroa succeeds");
+        let view = out.view();
+        verify(view).expect("output verifies");
+        assert!(view.slots.is_empty());
+        let returned = view.operands(view.len() - 1).values().get(0);
+        assert_eq!(view.ty(returned), ty);
+        assert_eq!(view.op(returned.index()), Op::Null);
+    }
 
     #[test]
     fn memcpy_between_range_slots_promotes_completely() {

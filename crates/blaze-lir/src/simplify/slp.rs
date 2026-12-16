@@ -8,8 +8,8 @@
 //!    single 128-bit SIMD store — no counted loop required!
 //! 2. **SIMD `memchr` Byte-Scan Idiom**: detects scalar byte-search loops
 //!    (`while i < n { if ptr[i] == needle { return/break i; } i += 1; }`) and prepends a
-//!    16-byte-per-iteration SIMD scan (`load v16xi8 -> cmeq -> select -> reduce_or != 0`) that
-//!    hands off to the exact scalar loop on the matching 16-byte chunk or short tail.
+//!    64-byte SIMD scan over proven readable bytes that hands off to the exact scalar loop
+//!    on the matching chunk or remaining suffix.
 //!
 //! Pure sans-IO, `#![forbid(unsafe_code)]`, deterministic (Rule 25), explicit allocator only.
 
@@ -29,6 +29,7 @@ use super::{
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Scalar, Ty, View,
+    func::{ParamFactsRec, RefKind, SigId},
     verify,
 };
 
@@ -65,8 +66,8 @@ fn decompose_ptr_off(view: &View<'_>, ptr: u32, extra_off: i32) -> (u32, i64) {
     if view.op(pi) == Op::PtrAdd {
         let idx = to_idx(at(view.data, pi));
         let (base, by) = (at(view.extra, idx), at(view.extra, idx + 1));
-        if let Some(c) = ZeroIndex.const_u64(view, to_idx(by)) {
-            return (base, c.cast_signed().wrapping_add(i64::from(extra_off)));
+        if let Some(c) = super::decode::const_i64(view, to_idx(by)) {
+            return (base, c.wrapping_add(i64::from(extra_off)));
         }
     }
     (ptr, i64::from(extra_off))
@@ -578,12 +579,56 @@ struct MemchrPlan {
     bound: u32,
     base_ptr: u32,
     needle: u32,
-    mem_attr: u32,
+    deref_bytes: u64,
+}
+
+/// A first-match exit can leave every later byte unread. Bound speculative loads
+/// independently of the loop limit, which only guards the next scalar access.
+fn memchr_extent(view: &View<'_>, ptr: u32, preheader: Block) -> Option<u64> {
+    let (root, offset) = decompose_ptr_off(view, ptr, 0);
+    let i = to_idx(root);
+    let bytes = if view.op(i) == Op::Param {
+        // Verified entry parameters occupy exactly 0..sig.params.len().
+        let sig = view.sig(SigId(view.head.sig));
+        let facts = view.facts(sig.params.get(i)?)?;
+        if facts.bits & ParamFactsRec::DEREF_OR_NULL != 0 {
+            return None;
+        }
+        // Dereferenceability alone permits uninitialized bytes past an early
+        // match. Require a constant fill immediately before the incoming jump.
+        let fill = view.block(preheader).rev().nth(1)?;
+        if view.op(fill) != Op::Memset {
+            return None;
+        }
+        let mut args = view.operands(fill);
+        if args.value().0 != root {
+            return None;
+        }
+        Fitting.const_u64(view, args.value().index())?;
+        let initialized = Fitting.const_u64(view, args.value().index())?;
+        facts.deref.min(initialized)
+    } else if view.op(i) == Op::DataAddr {
+        let r = view.refs.get(to_idx(at(view.data, i)))?;
+        if RefKind::from_word(r.kind) != Some(RefKind::Data) {
+            return None;
+        }
+        let data = view.datas.get(to_idx(r.place))?;
+        if data.relocs_len != 0 {
+            return None;
+        }
+        u64::from(data.bytes_len)
+    } else {
+        // A slot's size alone cannot prove the bytes after a match are initialized.
+        return None;
+    };
+    // PtrAdd interprets even an unsigned loop index as a signed offset.
+    let Ok(offset) = u64::try_from(offset) else { return None };
+    let remaining = bytes.checked_sub(offset)?;
+    Some(remaining.min(i64::MAX.cast_unsigned()))
 }
 
 /// Recognizes a scalar `memchr` byte-search loop (`while i < n { if ptr[i] == needle { found(i); } i += 1; }`)
-/// and prepends a 16-byte-per-iteration SIMD vector scan (`load v16xi8 -> cmeq -> select -> reduce_or != 0`),
-/// handing off directly to the exact scalar loop on the first matching 16-byte chunk or short tail!
+/// and prepends a SIMD scan of complete 64-byte chunks.
 pub fn vectorize_memchr_loops<A: Allocator + Copy>(
     view: View<'_>,
     alloc: A,
@@ -624,10 +669,7 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
         if view.block_kind(Block(header)) != BlockKind::Normal {
             continue;
         }
-        let (p0, p1) = match preds.get(h).map(Vec::as_slice) {
-            Some(&[p0, p1]) => (p0, p1),
-            _ => continue,
-        };
+        let Some(&[p0, p1]) = preds.get(h).map(Vec::as_slice) else { continue };
         let (preheader, latch) = if p0 < header && p1 > header {
             (p0, p1)
         } else if p1 < header && p0 > header {
@@ -652,7 +694,9 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
 
         // Header checks `i < n` and branches to `check` vs `not_found`.
         let h_term = view.terminator(Block(header));
-        if view.op(h_term) != Op::Br {
+        if view.op(h_term) != Op::Br
+            || !(h_params.end..h_term).all(|k| matches!(view.op(k), Op::Icmp | Op::Iconst | Op::IconstWide))
+        {
             continue;
         }
         let hat = to_idx(at(view.data, h_term));
@@ -752,6 +796,12 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
         if !pure_check || !pure_latch {
             continue;
         }
+        let Some(deref_bytes) = memchr_extent(&view, base_ptr, Block(preheader)) else {
+            continue;
+        };
+        if deref_bytes < 64 {
+            continue;
+        }
 
         found_plan = Some(MemchrPlan {
             preheader,
@@ -760,7 +810,7 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
             bound,
             base_ptr,
             needle,
-            mem_attr: at(view.attrs, load_i),
+            deref_bytes,
         });
         break;
     }
@@ -819,8 +869,10 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
                 return Ok(MemchrOutput { func: view.to_func_in(alloc), stats: MemchrStats::default() });
             }
 
-            let has_rem = push_icmp(&mut func, IntCond::Ult, iv_init, bound);
-            let rem = push_bin(&mut func, Op::Sub, Flags::NONE, Ty::I64, bound, iv_init);
+            let extent = push_iconst(&mut func, Ty::I64, plan.deref_bytes);
+            let scan_bound = push_bin(&mut func, Op::Umin, Flags::NONE, Ty::I64, bound, extent);
+            let has_rem = push_icmp(&mut func, IntCond::Ult, iv_init, scan_bound);
+            let rem = push_bin(&mut func, Op::Sub, Flags::NONE, Ty::I64, scan_bound, iv_init);
             let k64 = push_iconst(&mut func, Ty::I64, 64);
             let enough = push_icmp(&mut func, IntCond::Uge, rem, k64);
             let go_vec = push_bin(&mut func, Op::And, Flags::NONE, Ty::I1, has_rem, enough);
@@ -843,13 +895,14 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
             func.block_starts.push(to_u32(func.ops.len()));
             func.block_kinds.push(BlockKind::Normal.to_byte());
             let iv = push_inst(&mut func, Op::Param, Flags::NONE, Ty::I64, 0, 0);
-            let p = push_bin(&mut func, Op::PtrAdd, Flags::NONE, Ty::PTR, base_ptr, iv);
+            let ptr_ty = Ty(at(view.tys, to_idx(plan.base_ptr)));
+            let p = push_bin(&mut func, Op::PtrAdd, Flags::NONE, ptr_ty, base_ptr, iv);
             let mut hits = [0u32; 4];
             for u in 0..4usize {
                 let lat = to_u32(func.extra.len());
                 func.extra.push(p);
                 func.extra.push(to_u32(u * 16));
-                let chunk = push_inst(&mut func, Op::Load, Flags::NONE, vec_ty, lat, plan.mem_attr);
+                let chunk = push_inst(&mut func, Op::Load, Flags::NONE, vec_ty, lat, 0);
                 let vmask = push_icmp_at(&mut func, IntCond::Eq, mask_ty, chunk, vneedle, 0);
                 let sat = to_u32(func.extra.len());
                 func.extra.push(vmask);
@@ -910,7 +963,7 @@ mod tests {
     use super::*;
     use crate::{
         builder::{Builder, Full, MemAttrs, Param, Variadic},
-        func::Conv,
+        func::{Conv, MemAttrsRec},
     };
 
     fn pack_binary<const N: usize>(ty: Ty, op: Op, offsets: [i32; N]) -> SlpOutput<TestHeap> {
@@ -1046,29 +1099,67 @@ mod tests {
     }
 
     #[test]
-    fn memchr_idiom_vectorizes_scalar_byte_search_loop() {
+    fn decompose_ptr_off_sign_extends_i32() {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::PTR)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let ptr = b.param(Ty::PTR);
+        let minus_four = b.iconst(Ty::I32, 0xffff_fffc);
+        let before = b.ptr_add(Flags::NONE, ptr, minus_four);
+        b.ret(&[before]);
+        let func = b.finish_checked().unwrap();
+        assert_eq!(decompose_ptr_off(&func.view(), before.0, 1), (ptr.0, -3));
+    }
+
+    fn byte_search(
+        deref: u64,
+        bits: u8,
+        offset: u32,
+        initialized: u64,
+        volatile_header: bool,
+    ) -> MemchrOutput<TestHeap> {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let mut base = Param::of(Ty::PTR);
+        base.facts.deref = deref;
+        base.facts.bits = bits;
         let sig = b.sig(
             Conv::C,
             Variadic::No,
-            &[Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::I8)],
+            &[base, Param::of(Ty::I64), Param::of(Ty::I8)],
             &[Param::of(Ty::I64)],
         );
         b.set_signature(sig);
         let [entry, hdr, check, step, found, not_found] = [(); 6].map(|_| b.create_block(BlockKind::Normal));
         b.begin(entry);
-        let ptr = b.param(Ty::PTR);
+        let root = b.param(Ty::PTR);
         let n = b.param(Ty::I64);
         let needle = b.param(Ty::I8);
+        let ptr = if offset == 0 {
+            root
+        } else {
+            let by = b.iconst(Ty::I32, u128::from(offset));
+            b.ptr_add(Flags::NONE, root, by)
+        };
         let z = b.iconst(Ty::I64, 0);
+        if initialized != 0 {
+            let byte = b.iconst(Ty::I8, 0);
+            let len = b.iconst(Ty::I64, u128::from(initialized));
+            b.bulk(Op::Memset, Flags::NONE, root, byte, len, MemAttrs::default());
+        }
         b.jump((hdr, &[z]));
         b.begin(hdr);
         let i = b.param(Ty::I64);
+        if volatile_header {
+            b.load(Ty::I8, Flags::VOLATILE, ptr, 0, MemAttrs::default());
+        }
         let keep = b.icmp(IntCond::Ult, i, n);
         b.br(Flags::NONE, keep, (check, &[]), (not_found, &[]));
         b.begin(check);
         let p = b.ptr_add(Flags::NONE, ptr, i);
-        let ch = b.load(Ty::I8, Flags::NONE, p, 0, MemAttrs::aligned(1));
+        let attrs = MemAttrs { bits: MemAttrsRec::NOUNDEF, ..MemAttrs::default() };
+        let ch = b.load(Ty::I8, Flags::NONE, p, 0, attrs);
         let eq = b.icmp(IntCond::Eq, ch, needle);
         b.br(Flags::NONE, eq, (found, &[]), (step, &[]));
         b.begin(step);
@@ -1080,12 +1171,47 @@ mod tests {
         b.begin(not_found);
         b.ret(&[n]);
         let func = b.finish_checked().unwrap();
+        vectorize_memchr_loops(func.view(), TestHeap).unwrap()
+    }
 
-        let out = vectorize_memchr_loops(func.view(), TestHeap).unwrap();
+    #[test]
+    fn memchr_idiom_vectorizes_scalar_byte_search_loop() {
+        let out = byte_search(72, 0, 8, 80, false);
         assert_eq!(out.stats.loops_vectorized, 1);
-        assert!(
-            (0..out.func.view().len()).any(|k| out.func.view().op(k) == Op::ReduceUmax),
-            "expected 64B/iter SIMD v16xi8 ReduceUmax (`umaxv.16b`) scan!"
-        );
+        let v = out.func.view();
+        assert!((0..v.len()).any(|k| v.op(k) == Op::ReduceUmax));
+        let clamp = (0..v.len()).find(|&k| v.op(k) == Op::Umin).unwrap();
+        let rhs = v.extra[to_idx(v.data[clamp]) + 1];
+        assert_eq!(Fitting.const_u64(&v, to_idx(rhs)), Some(64));
+        let mut chunks = 0;
+        for k in (0..v.len()).filter(|&k| v.op(k) == Op::Load) {
+            if Ty(v.tys[k]).is_vector() {
+                assert_eq!(v.attrs[k], 0);
+                chunks += 1;
+            } else {
+                assert_eq!(v.mem_attrs(k).unwrap().bits, MemAttrsRec::NOUNDEF);
+            }
+        }
+        assert_eq!(chunks, 4);
+    }
+
+    #[test]
+    fn memchr_preserves_header_side_effects() {
+        assert_eq!(byte_search(64, 0, 0, 64, true).stats.loops_vectorized, 0);
+    }
+
+    #[test]
+    fn memchr_requires_a_readable_chunk_from_the_actual_base() {
+        for (bytes, bits, offset, initialized) in [
+            (0, 0, 0, 64),
+            (63, 0, 0, 64),
+            (64, ParamFactsRec::DEREF_OR_NULL, 0, 64),
+            (64, 0, 1, 65),
+            (64, 0, u32::MAX, 64),
+            (64, 0, 0, 0),
+            (72, 0, 8, 71),
+        ] {
+            assert_eq!(byte_search(bytes, bits, offset, initialized, false).stats.loops_vectorized, 0);
+        }
     }
 }

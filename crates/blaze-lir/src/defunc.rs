@@ -2,10 +2,10 @@
 //!
 //! Converts closed sets of indirect function/closure calls (`Op::CallIndirect` arising from
 //! closure captures, function-pointer tables, or closed-world `dyn Trait` dispatch) into:
-//! - **1-target devirtualization (`K == 1`):** straight direct `Op::Call` with zero branches and
+//! - **1-target devirtualization without an explicit tag:** direct `Op::Call` with zero branches and
 //!   zero block splits, preserving instruction and block layout.
-//! - **`K`-target dense `Op::Switch` defunctionalization (`K >= 2`):** a dense tagged `Op::Switch`
-//!   dispatching `enum ClosureTag (0..K)` to `K` direct `Op::Call` arms, eliminating indirect
+//! - **Dense `Op::Switch` defunctionalization:** a dense tagged `Op::Switch`
+//!   dispatching each closure tag to a direct `Op::Call` arm per distinct callee, eliminating indirect
 //!   branch mispredictions, removing indirect-call CFI overhead for Lean SFI, and unlocking
 //!   downstream inlining, SROA, and vectorization across closure boundaries.
 //!
@@ -48,7 +48,7 @@ pub const DEFUNC_INVALID_TAG_TRAP: u32 = 0xfe13;
 /// Default maximum closed candidate set size admitted by [`defunctionalize_auto`].
 pub const DEFAULT_MAX_AUTO_TARGETS: u32 = 32;
 
-/// Policy for the default arm of a `K`-target (`K >= 2`) defunctionalized `Op::Switch`.
+/// Policy for the default arm of a defunctionalized `Op::Switch`.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum ClosedDefault {
     /// Emit `Op::Trap(DEFUNC_INVALID_TAG_TRAP)` in a cold default block (strict Lean SFI:
@@ -76,7 +76,7 @@ pub struct DefuncSite<'a> {
     /// When `None`, derives a dense `i32` tag from the `CallIndirect` callee pointer via
     /// branchless `FuncAddr` + `Icmp(Eq)` + `Select`.
     pub tag: Option<Value>,
-    /// Policy for the `Switch` default arm when `candidates.len() >= 2`.
+    /// Policy for the `Switch` default arm, including singleton explicit tag sets.
     pub default_policy: ClosedDefault,
 }
 
@@ -179,8 +179,8 @@ fn is_valid_func_ref(view: &View<'_>, r: RefId) -> bool {
 /// Defunctionalizes every valid site in `sites` over `view`, returning the verified [`Func`]
 /// and [`DefuncStats`].
 ///
-/// Sites are processed in strictly descending `call_inst` order so block splits at higher
-/// instruction indices never disturb lower `call_inst` indices.
+/// Sites are processed in descending `call_inst` order. A dominating tag can still be
+/// laid out after a split, so carry both instruction indices through each rewrite.
 pub fn defunctionalize<A: Allocator + Copy>(
     view: View<'_>,
     sites: &[DefuncSite<'_>],
@@ -190,30 +190,30 @@ pub fn defunctionalize<A: Allocator + Copy>(
         return Ok((view.to_func_in(alloc), DefuncStats::default()));
     }
 
-    // Sort site indices descending by `call_inst`, deduplicating duplicate `call_inst` entries
-    // deterministically (first occurrence wins).
-    let mut order: Vec<usize, A> = Vec::with_capacity_in(sites.len(), alloc);
-    for i in 0..sites.len() {
-        order.push(i);
+    // First occurrence wins for duplicate sites. Pop the highest instruction first.
+    let mut pending = Vec::with_capacity_in(sites.len(), alloc);
+    for (i, &site) in sites.iter().enumerate() {
+        pending.push((i, site));
     }
-    order.sort_unstable_by(|&a, &b| {
-        sites[b].call_inst.cmp(&sites[a].call_inst).then_with(|| a.cmp(&b))
+    pending.sort_unstable_by(|(i, a), (j, b)| {
+        a.call_inst.cmp(&b.call_inst).then_with(|| i.cmp(j))
     });
+    pending.dedup_by_key(|(_, site)| site.call_inst);
 
     let mut cur = view.to_func_in(alloc);
     let mut stats = DefuncStats::default();
-    let mut last_inst = NONE;
-
-    for idx in order {
-        let site = sites[idx];
-        if site.call_inst == last_inst {
-            continue;
-        }
-        last_inst = site.call_inst;
+    while let Some((_, site)) = pending.pop() {
         stats.sites_analyzed = stats.sites_analyzed.saturating_add(1);
 
-        let (next, site_stats, changed) = defunc_one(cur.view(), site, alloc)?;
-        if changed {
+        if let Some(Rewrite { next, stats: site_stats, val_map }) =
+            defunc_one(cur.view(), site, alloc)?
+        {
+            if let Some(map) = val_map {
+                for (_, later) in pending.iter_mut() {
+                    later.call_inst = at(&map, to_idx(later.call_inst), NONE);
+                    later.tag = later.tag.map(|v| Value(at(&map, v.index(), NONE)));
+                }
+            }
             cur = next;
             stats.sites_devirt_direct =
                 stats.sites_devirt_direct.saturating_add(site_stats.sites_devirt_direct);
@@ -271,8 +271,7 @@ pub fn defunctionalize_auto<A: Allocator + Copy>(
             tag: None,
             default_policy,
         };
-        let (next, s, changed) = defunc_one(cur.view(), site, alloc)?;
-        if changed {
+        if let Some(Rewrite { next, stats: s, .. }) = defunc_one(cur.view(), site, alloc)? {
             cur = next;
             total.sites_devirt_direct =
                 total.sites_devirt_direct.saturating_add(s.sites_devirt_direct);
@@ -564,69 +563,93 @@ fn collect_incoming_param_args<A: Allocator>(
     true
 }
 
+struct Rewrite<A: Allocator> {
+    next: Func<A>,
+    stats: DefuncStats,
+    /// Present exactly when dispatch split a block and renumbered instructions.
+    val_map: Option<Vec<u32, A>>,
+}
+
 /// Defunctionalizes a single `Op::CallIndirect` site.
 fn defunc_one<A: Allocator + Copy>(
     view: View<'_>,
     site: DefuncSite<'_>,
     alloc: A,
-) -> Result<(Func<A>, DefuncStats, bool), SimplifyError> {
+) -> Result<Option<Rewrite<A>>, SimplifyError> {
     let ci = to_idx(site.call_inst);
     if ci >= view.len() || view.op(ci) != Op::CallIndirect {
-        return Ok((view.to_func_in(alloc), DefuncStats::default(), false));
+        return Ok(None);
     }
 
-    // Deduplicate valid `RefKind::Func` candidates in O(K) while preserving caller tag order (`0..K`)!
-    // Preserving order is essential when `site.tag = Some(tag_val)` indexes `candidates[tag]`.
+    // Explicit tags name positions in the original candidate list, including duplicates.
+    let explicit_tag_ty = if let Some(tag) = site.tag {
+        if tag.index() >= view.len() || u32::try_from(site.candidates.len()).is_err() {
+            return Ok(None);
+        }
+        let ty = view.ty(tag);
+        if !ty.is_scalar() || !ty.is_int() {
+            return Ok(None);
+        }
+        let bits = ty.bits(view.head.ptr_bits);
+        if bits < 32 && site.candidates.len() > (1usize << bits) {
+            return Ok(None);
+        }
+        Some((tag, ty))
+    } else {
+        None
+    };
+    // Deduplicate arm bodies only. Pointer-derived tags are already dense over unique refs.
     let mut cands: Vec<RefId, A> = Vec::with_capacity_in(site.candidates.len(), alloc);
+    let mut arm_by_ref = Vec::new_in(alloc);
     if let &[only] = site.candidates {
         if !is_valid_func_ref(&view, only) {
-            return Ok((view.to_func_in(alloc), DefuncStats::default(), false));
+            return Ok(None);
         }
         cands.push(only);
     } else if !site.candidates.is_empty() {
-        let mut seen_refs = filled(view.refs.len(), false, &alloc);
+        arm_by_ref = filled(view.refs.len(), NONE, &alloc);
         for &r in site.candidates {
             if !is_valid_func_ref(&view, r) {
-                return Ok((view.to_func_in(alloc), DefuncStats::default(), false));
+                return Ok(None);
             }
-            let ri = to_idx(r.0);
-            if !at(&seen_refs, ri, false) {
-                set_at(&mut seen_refs, ri, true);
+            let arm = &mut arm_by_ref[r.index()];
+            if *arm == NONE {
+                *arm = u32_of(cands.len());
                 cands.push(r);
             }
         }
     }
     if cands.is_empty() {
-        return Ok((view.to_func_in(alloc), DefuncStats::default(), false));
+        return Ok(None);
     }
 
     // Validate signature & argument slice of `CallIndirect`.
     let extra_at = to_idx(at(view.data, ci, 0));
     let Some(&fp_val) = view.extra.get(extra_at) else {
-        return Ok((view.to_func_in(alloc), DefuncStats::default(), false));
+        return Ok(None);
     };
     let Some(&sig_word) = view.extra.get(extra_at.saturating_add(1)) else {
-        return Ok((view.to_func_in(alloc), DefuncStats::default(), false));
+        return Ok(None);
     };
     if SigId(sig_word) != site.sig {
-        return Ok((view.to_func_in(alloc), DefuncStats::default(), false));
+        return Ok(None);
     }
     let Some(&argc_u32) = view.extra.get(extra_at.saturating_add(2)) else {
-        return Ok((view.to_func_in(alloc), DefuncStats::default(), false));
+        return Ok(None);
     };
     let argc = to_idx(argc_u32);
     let args_start = extra_at.saturating_add(3);
     let Some(args_end) = args_start.checked_add(argc) else {
-        return Ok((view.to_func_in(alloc), DefuncStats::default(), false));
+        return Ok(None);
     };
     if args_end > view.extra.len() {
-        return Ok((view.to_func_in(alloc), DefuncStats::default(), false));
+        return Ok(None);
     }
 
     // Fast path 1: `K == 1` -> zero-branch direct `Op::Call` devirtualization in place!
     // `Op::CallIndirect` and `Op::Call` share identical `extra` layout length
     // (`[fn_ptr|callee_ref, sig_id, argc, args...]`).
-    if cands.len() == 1 {
+    if cands.len() == 1 && site.tag.is_none() {
         let mut func = view.to_func_in(alloc);
         set_at(&mut func.extra, extra_at, cands[0].0);
         set_at(&mut func.ops, ci, Op::Call.to_byte());
@@ -639,23 +662,8 @@ fn defunc_one<A: Allocator + Copy>(
             direct_calls_emitted: 1,
             switch_arms_emitted: 0,
         };
-        return Ok((func, stats, true));
+        return Ok(Some(Rewrite { next: func, stats, val_map: None }));
     }
-
-    // Validate explicit tag type if supplied.
-    let explicit_tag_ty: Option<(Value, Ty)> = if let Some(tag_v) = site.tag {
-        let ti = to_idx(tag_v.0);
-        if ti >= view.len() {
-            return Ok((view.to_func_in(alloc), DefuncStats::default(), false));
-        }
-        let ty = Ty(at(view.tys, ti, 0));
-        if !ty.is_scalar() || !ty.is_int() {
-            return Ok((view.to_func_in(alloc), DefuncStats::default(), false));
-        }
-        Some((tag_v, ty))
-    } else {
-        None
-    };
 
     // Locate the block containing `ci`.
     let blocks = view.blocks();
@@ -668,12 +676,20 @@ fn defunc_one<A: Allocator + Copy>(
         }
     }
     let Some(split_b) = split_blk else {
-        return Ok((view.to_func_in(alloc), DefuncStats::default(), false));
+        return Ok(None);
     };
 
     let ret_ty = Ty(at(view.tys, ci, 0));
     let call_flags = Flags(at(view.flags, ci, 0));
     let k_count = cands.len();
+    let tag_count = if site.tag.is_some() { site.candidates.len() } else { k_count };
+    let arm_for = |tag: usize| {
+        if site.tag.is_some() && site.candidates.len() > 1 {
+            arm_by_ref[site.candidates[tag].index()]
+        } else {
+            u32_of(tag)
+        }
+    };
     let has_separate_default = !matches!(site.default_policy, ClosedDefault::LastCandidate);
     // New blocks inserted right after `split_b`:
     //   `split_b + 1 .. split_b + 1 + k_count`: direct `Op::Call` arms `0..K`
@@ -686,7 +702,7 @@ fn defunc_one<A: Allocator + Copy>(
     let default_blk = if has_separate_default {
         u32_of(split_b.saturating_add(1).saturating_add(k_count))
     } else {
-        u32_of(split_b.saturating_add(k_count)) // routes directly to `arm_{K-1}`!
+        first_arm_blk.saturating_add(arm_for(tag_count - 1))
     };
     let merge_blk = u32_of(split_b.saturating_add(extra_blks));
 
@@ -792,9 +808,9 @@ fn defunc_one<A: Allocator + Copy>(
 
         // Emit dense `Op::Switch(scrutinee, default_blk(), cases)` terminating `split_b`!
         let explicit_cases = if has_separate_default {
-            k_count
+            tag_count
         } else {
-            k_count.saturating_sub(1)
+            tag_count - 1
         };
         let case_words = to_idx(scrutinee_ty.const_words());
         let sw_extra = u32_of(func.extra.len());
@@ -810,7 +826,7 @@ fn defunc_one<A: Allocator + Copy>(
             for _ in 1..case_words {
                 func.extra.push(0);
             }
-            func.extra.push(first_arm_blk.saturating_add(u32_of(k)));
+            func.extra.push(first_arm_blk.saturating_add(arm_for(k)));
             func.extra.push(0);
         }
         push_inst(&mut func, Op::Switch, Flags::NONE, Ty::NONE, sw_extra, loc);
@@ -915,7 +931,7 @@ fn defunc_one<A: Allocator + Copy>(
         direct_calls_emitted: u32_of(k_count),
         switch_arms_emitted: u32_of(k_count),
     };
-    Ok((func, stats, true))
+    Ok(Some(Rewrite { next: func, stats, val_map: Some(val_map) }))
 }
 
 #[cfg(test)]
@@ -1251,6 +1267,96 @@ mod tests {
         )
         .unwrap();
         assert_eq!(trapped, Outcome::<TestHeap>::Trapped(Trap::Code(DEFUNC_INVALID_TAG_TRAP)));
+
+        // Two tags share one call arm without renumbering the third tag.
+        let dispatch = |candidates: &[RefId], policy| {
+            let site = DefuncSite::with_tag(call_v.0, callee_sig, candidates, tag)
+                .with_default_policy(policy);
+            defunctionalize(orig.view(), &[site], alloc).unwrap().0
+        };
+        let run = |func: &Func<TestHeap>, t| {
+            let args = [Val::Int(t), dummy_ptr, Val::Int(7)];
+            eval::run_calls_in(func.view(), CALLER_ID, &args, FUEL, &prog, alloc).unwrap()
+        };
+        let dup = dispatch(&[r0, r0, r1], ClosedDefault::Trap);
+        assert_eq!(count_op(dup.view(), Op::Call), 2);
+        for (t, expected) in [(0, 107), (1, 107), (2, 207)] {
+            assert_eq!(run(&dup, t), Outcome::Returned(vals![Val::Int(expected)]));
+        }
+        assert_eq!(run(&dup, 3), trapped);
+        let last = dispatch(&[r0, r1, r0], ClosedDefault::LastCandidate);
+        assert_eq!(run(&last, 2), Outcome::Returned(vals![Val::Int(107)]));
+        let single = dispatch(&[r0, r0], ClosedDefault::Trap);
+        assert_eq!(run(&single, 2), trapped);
+        let fallback = dispatch(&[r0], ClosedDefault::ColdIndirectFallback);
+        assert_eq!(count_op(fallback.view(), Op::Switch), 1);
+        assert_eq!(count_op(fallback.view(), Op::CallIndirect), 1);
+
+        // i8 can encode exactly 256 distinct tag indices, even with a single unique arm.
+        let full = dispatch(&[r0; 256], ClosedDefault::Trap);
+        assert_eq!(run(&full, 255), Outcome::Returned(vals![Val::Int(107)]));
+        let refused = dispatch(&[r0; 257], ClosedDefault::Trap);
+        assert_eq!(count_op(refused.view(), Op::CallIndirect), 1);
+        assert_eq!(count_op(refused.view(), Op::Switch), 0);
+    }
+
+    #[test]
+    fn defunc_remaps_explicit_tag_defined_after_another_split_in_layout_order() {
+        let alloc = TestHeap;
+        let mut b = Builder::<TestHeap, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let consumer = b.create_block(BlockKind::Normal);
+        let producer = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I64);
+        let r0 = b.reference(RefKind::Func, 0);
+        let r1 = b.reference(RefKind::Func, 1);
+        let f0 = b.func_addr(r0);
+        let f1 = b.func_addr(r1);
+        let zero = b.iconst(Ty::I32, 0);
+        b.jump((producer, &[]));
+        b.begin(consumer);
+        let result = b.call_indirect(Flags::NONE, f1, sig, &[x]);
+        b.ret(&[result]);
+        b.begin(producer);
+        let first = b.call_indirect(Flags::NONE, f0, sig, &[x]);
+        let one = b.iconst(Ty::I32, 1);
+        b.jump((consumer, &[]));
+        let orig = b.finish_checked().unwrap();
+        assert!(result.0 < first.0 && first.0 < one.0);
+        let cands = [r0, r1];
+        let sites = [
+            DefuncSite::with_tag(result.0, sig, &cands, one),
+            DefuncSite::with_tag(first.0, sig, &cands, zero),
+        ];
+        let (opt, stats) = defunctionalize(orig.view(), &sites, alloc).unwrap();
+        assert_eq!(stats.sites_defunctionalized, 2);
+        let prog = ClosureProg {
+            refs: [(r0, C0_ID), (r1, C1_ID), (RefId(98), C2_ID), (RefId(99), C3_ID)],
+            bodies: [
+                build_affine_callee(1, 100, alloc),
+                build_affine_callee(1, 200, alloc),
+                build_affine_callee(1, 300, alloc),
+                build_affine_callee(1, 400, alloc),
+            ],
+        };
+        // Tag 1 is outside the singleton set. Only the original indirect call reaches r1.
+        let singleton = [r0];
+        let fallback_sites = [
+            DefuncSite::with_tag(result.0, sig, &singleton, one)
+                .with_default_policy(ClosedDefault::ColdIndirectFallback),
+            sites[1],
+        ];
+        let (fallback, _) = defunctionalize(orig.view(), &fallback_sites, alloc).unwrap();
+        assert_eq!(count_op(fallback.view(), Op::Switch), 2);
+        assert_eq!(count_op(fallback.view(), Op::CallIndirect), 1);
+        for func in [&orig, &opt, &fallback] {
+            let out = eval::run_calls_in(func.view(), CALLER_ID, &[Val::Int(7)], FUEL, &prog, alloc)
+                .unwrap();
+            assert_eq!(out, Outcome::<TestHeap>::Returned(vals![Val::Int(207)]));
+        }
     }
 
     /// Void-return `CallIndirect` (`ret_ty == Ty::NONE`) + zero-leak `Counting` verification!

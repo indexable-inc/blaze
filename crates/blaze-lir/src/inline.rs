@@ -587,6 +587,16 @@ fn cleanup_blocks<A: Allocator + Copy>(
     Ok(is_cleanup)
 }
 
+/// Moving a handler onto a cleanup path changes which exceptions terminate.
+/// Check the source pads even if a planned splice could eliminate their invokes.
+fn has_inner_eh(view: View<'_>) -> bool {
+    (0..view.blocks()).any(|b| {
+        let block = Block(b as u32);
+        view.block_kind(block).is_landing()
+            || matches!(view.op(view.terminator(block)), Op::Invoke | Op::InvokeIndirect | Op::Resume)
+    })
+}
+
 /// Returns the block containing instruction `inst` in `view`.
 fn block_of_inst(view: View<'_>, inst: usize) -> Option<u32> {
     let pos = view.block_starts.partition_point(|&start| usize::try_from(start).ok().is_some_and(|s| s <= inst));
@@ -924,9 +934,9 @@ fn plan_trivial<'v, A: Allocator + Copy>(
         in_cleanup: false,
     });
     node_summaries.push(None);
-    // Keep each caller's use index while descending into its callees.
+    // Keep each caller's use index and cleanup paths while descending into its callees.
     let mut stack = OwnVec::new_in(*alloc);
-    stack.push((0u32, 0usize, None));
+    stack.push((0u32, 0usize, None, cleanup_blocks(view, alloc)?));
     let mut used = 0u64;
     while let Some(top) = stack.last_mut() {
         let (n, at) = (top.0, top.1);
@@ -953,6 +963,12 @@ fn plan_trivial<'v, A: Allocator + Copy>(
         if let Some((id, callee, summary)) =
             candidate_trivial(&nodes, n, at, bodies, bound, used, &mut top.2, summaries, alloc)?
         {
+            // With no intervening invoke, the entire splice inherits cleanup semantics.
+            let in_cleanup = nodes[n as usize].in_cleanup
+                || (!top.3.is_empty() && top.3[block_of_inst(body, at).expect("call block") as usize]);
+            if in_cleanup && has_inner_eh(callee) {
+                continue;
+            }
             let child = row(nodes.len(), "inlined bodies")?;
             used += trivial_growth(callee);
             let depth = nodes[n as usize].depth + 1;
@@ -966,11 +982,11 @@ fn plan_trivial<'v, A: Allocator + Copy>(
                 site_weight: 0,
                 is_invoke: false,
                 invoke_unwind_kind: None,
-                in_cleanup: false,
+                in_cleanup,
             });
             node_summaries.push(Some(summary));
             children.insert((n, at), child);
-            stack.push((child, 0, None));
+            stack.push((child, 0, None, cleanup_blocks(callee, alloc)?));
         }
     }
     Ok((nodes, children))
@@ -1249,7 +1265,7 @@ fn enqueue_sites<'v, A: Allocator + Copy>(
         };
         let block = Block(b_u32);
         let block_kind = view.block_kind(block);
-        let in_cleanup = cleanup.get(b).copied().unwrap_or(false);
+        let in_cleanup = (!caller.is_invoke && caller.in_cleanup) || cleanup.get(b).copied().unwrap_or(false);
         let BlockLoop { depth: loop_depth, run } = loops[b];
         for at in view.block(block) {
             let Some(cs) = call_site(view, at) else {
@@ -1278,6 +1294,9 @@ fn enqueue_sites<'v, A: Allocator + Copy>(
                 || summary.has_forbidden_ops
                 || !summary.has_return
             {
+                continue;
+            }
+            if in_cleanup && has_inner_eh(callee) {
                 continue;
             }
             let always = eliminate || summary.inline_attr == Inline::Always;
@@ -1572,7 +1591,7 @@ fn plan_guided<'v, A: Allocator + Copy>(
     // - for `Op::Invoke` targeting `BlockKind::Cleanup`, ALL unwinding callees are kept and
     //   inlined (rewriting inner `Call`/`CallIndirect` -> `Invoke`/`InvokeIndirect` and inner
     //   `Resume` -> `Jump` to the split cleanup body);
-    // - for plain `Op::Call` inside a cleanup path, prune if the callee retains `Op::Resume`.
+    // - a plain cleanup call cannot acquire a handler or resume through a spliced child.
     let needs_eh_prune = raw_nodes.iter().skip(1).any(|node| {
         matches!(node.invoke_unwind_kind, Some(BlockKind::Catch | BlockKind::Terminate))
             || (!node.is_invoke && node.in_cleanup)
@@ -1611,7 +1630,7 @@ fn plan_guided<'v, A: Allocator + Copy>(
                 {
                     keep = false;
                 }
-                if !node.is_invoke && node.in_cleanup && eh.has_resume {
+                if !node.is_invoke && node.in_cleanup && (eh.has_resume || eh.has_inner_eh) {
                     keep = false;
                 }
             }
@@ -3815,6 +3834,73 @@ mod tests {
         assert_eq!((0..out.len()).filter(|&i| out.op(i) == Op::Call).count(), 0);
         assert_eq!((0..out.len()).filter(|&i| out.op(i) == Op::Invoke).count(), 2);
         assert_eq!((0..out.len()).filter(|&i| out.op(i) == Op::Resume).count(), 1);
+    }
+
+    #[test]
+    fn always_inline_catch_stays_out_of_cleanup_calls() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        for kind in [BlockKind::Cleanup, BlockKind::Terminate] {
+            // An indirect invoke keeps the callee closed, so the trivial inliner
+            // cannot reject it merely for having an external function reference.
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+            b.set_signature(sig);
+            b.set_attrs(FnAttrs::default().with_inline(Inline::Always));
+            let entry = b.create_block(BlockKind::Normal);
+            let normal = b.create_block(BlockKind::Normal);
+            let catch = b.create_block(BlockKind::Catch);
+            b.begin(entry);
+            let f = b.param(Ty::PTR);
+            b.invoke_indirect(Flags::NONE, f, sig, &[f], normal, catch);
+            b.begin(normal);
+            b.ret(&[]);
+            b.begin(catch);
+            let _exc = b.param(Ty::PTR);
+            b.ret(&[]);
+            let callee = b.finish_checked().expect("closed catch callee");
+
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+            b.set_signature(sig);
+            let target = b.reference(RefKind::Func, 0);
+            let entry = b.create_block(BlockKind::Normal);
+            let normal = b.create_block(BlockKind::Normal);
+            let pad = b.create_block(kind);
+            b.begin(entry);
+            let f = b.param(Ty::PTR);
+            b.invoke_indirect(Flags::NONE, f, sig, &[f], normal, pad);
+            b.begin(normal);
+            b.call(Flags::NONE, target, sig, &[f]);
+            b.ret(&[]);
+            b.begin(pad);
+            let exc = b.param(Ty::PTR);
+            b.call(Flags::NONE, target, sig, &[f]);
+            if kind == BlockKind::Cleanup {
+                b.resume(exc);
+            } else {
+                b.trap(0);
+            }
+            let caller = b.finish_checked().expect("caller with normal and cleanup calls");
+
+            let mut bodies = OwnVec::new_in(alloc);
+            bodies.push((body_id(1), caller));
+            bodies.push((body_id(2), callee));
+            let mut links = OwnVec::new_in(alloc);
+            links.push((body_id(1), target, body_id(2)));
+            let bank = LocalBank { bodies, links };
+            let root = bank.bodies[0].1.view();
+            let trivial = inline_trivial(root, body_id(1), &bank, TRIVIAL, alloc).expect("trivial");
+            let guided = inline_guided(root, body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc)
+                .expect("guided");
+            for out in [trivial.func.view(), guided.func.view()] {
+                verify(out).expect("cleanup call preserved");
+                let mut calls = (0..out.len()).filter(|&i| out.op(i) == Op::Call);
+                let at = calls.next().expect("cleanup call remains");
+                assert_eq!(out.block_kind(Block(block_of_inst(out, at).expect("call block"))), kind);
+                assert_eq!(calls.next(), None, "the normal call should inline");
+            }
+        }
     }
 
     #[test]

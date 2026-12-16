@@ -31,7 +31,7 @@ use super::{
     SimplifyError,
     dce::{
         EmitVal, Item, NONE, ValFixup, apply_val_fixups, coalesce_cfg, copy_remapped_with_fixups,
-        dead, each, filled, for_each_use, push_emit_val,
+        dead, each, filled, for_each_operand_use, for_each_use, push_emit_val,
         push_inst_at,
     },
     propagate,
@@ -40,6 +40,7 @@ use super::{
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
     arith::{iconst_value, wide_value},
+    func::{ParamFactsRec, SigId},
     verify,
 };
 
@@ -178,8 +179,8 @@ fn match_bool_not(view: &View<'_>, val: u32) -> Option<u32> {
     }
 }
 
-/// Strictly pure, deterministic, non-trapping operations safe to speculate across a pure
-/// filter/map branch diamond once promise flags are dropped to `Flags::NONE`.
+/// Pure, deterministic operations safe to speculate with defined strict operands and
+/// promise flags dropped to `Flags::NONE`.
 #[inline]
 const fn is_stream_pure_op(op: Op) -> bool {
     matches!(
@@ -543,6 +544,105 @@ struct DiamondPlan {
     argc: usize,
 }
 
+/// These operations produce a defined result on every execution that reaches the
+/// next instruction. Some (such as division) cannot themselves be speculated.
+fn strict_op(op: Op) -> bool {
+    (is_stream_pure_op(op) && op != Op::Select)
+        || matches!(
+            op,
+            Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem | Op::Fdiv | Op::Frem
+                | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow
+                | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow
+                | Op::FptoUi | Op::FptoSi | Op::Fma | Op::Fmuladd | Op::Sqrt
+                | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround
+                | Op::PtrAdd | Op::PtrAddr | Op::PtrWithAddr | Op::FromExposed | Op::Expose
+                | Op::DynAlloca
+        )
+}
+
+fn strict_operands(view: &View<'_>, inst: usize, mut visit: impl FnMut(u32)) {
+    let op = view.op(inst);
+    if op == Op::Select {
+        visit(at(view.extra, to_idx(at(view.data, inst))));
+    } else if matches!(op, Op::Store | Op::AtomicStore) {
+        // Storing Uninit is legal. Only the address needs to be defined.
+        visit(at(view.extra, to_idx(at(view.data, inst)) + 1));
+    } else if strict_op(op) || matches!(op, Op::Assume | Op::Load | Op::AtomicLoad) {
+        for_each_operand_use(view, inst, visit);
+    }
+}
+
+/// Greatest fixed point for values that can forward unspecified bits. Start
+/// optimistic about selects and block parameters, then propagate every unknown
+/// input to its users. A loop-carried value stays defined iff no unknown reaches
+/// it, even through a backedge. Each forwarding edge is visited at most once.
+fn known_defined<A: Allocator + Copy>(
+    view: &View<'_>,
+    pred_count: &[u32],
+    alloc: A,
+) -> Vec<bool, A> {
+    let mut defined = filled(view.len(), true, &alloc);
+    let mut work = Vec::new_in(alloc);
+    let mut heads = filled(view.len(), None::<usize>, &alloc);
+    let mut links = Vec::new_in(alloc);
+    let mut forwards = |src: u32, dst: usize| {
+        let i = to_idx(src);
+        links.push((dst, at(&heads, i)));
+        set_at(&mut heads, i, Some(links.len() - 1));
+    };
+    let entry = view.sig(SigId(view.head.sig)).params;
+    for b in 0..view.blocks() {
+        let block = Block(to_u32(b));
+        // Only non-landing block arguments have explicit incoming values.
+        let normal_params = at(pred_count, b) != 0 && !view.block_kind(block).is_landing();
+        for inst in view.block(block) {
+            let op = view.op(inst);
+            // Entry parameters start at instruction zero and may carry Uninit from a caller.
+            let defined_param = op == Op::Param && if b == 0 {
+                view.facts(&at(entry, inst)).is_some_and(|f| f.bits & ParamFactsRec::NOUNDEF != 0)
+            } else {
+                normal_params
+            };
+            if op == Op::Select {
+                let start = to_idx(at(view.data, inst));
+                forwards(at(view.extra, start + 1), inst);
+                forwards(at(view.extra, start + 2), inst);
+            } else if !(strict_op(op)
+                || defined_param
+                || matches!(op, Op::Freeze | Op::Vconst | Op::SlotAddr | Op::FuncAddr
+                    | Op::DataAddr | Op::TlsAddr))
+            {
+                set_at(&mut defined, inst, false);
+                if !Ty(at(view.tys, inst)).is_none() {
+                    work.push(inst);
+                }
+            }
+        }
+        each(view, view.terminator(block), |item| {
+            if let Item::Edge(edge) = item {
+                if let Some((start, count)) = edge.args {
+                    let first = view.block(Block(edge.block)).start;
+                    for k in 0..count {
+                        forwards(at(view.extra, start + k), first + k);
+                    }
+                }
+            }
+        });
+    }
+    while let Some(src) = work.pop() {
+        let mut next = at(&heads, src);
+        while let Some(i) = next {
+            let (dst, tail) = at(&links, i);
+            if at(&defined, dst) {
+                set_at(&mut defined, dst, false);
+                work.push(dst);
+            }
+            next = tail;
+        }
+    }
+    defined
+}
+
 /// Checks that `arm_blk` is a pure, trap-free, parameterless single-predecessor block ending in
 /// `Op::Jump(target, args)` with zero values used outside `arm_blk`.
 fn check_pure_arm(
@@ -552,6 +652,8 @@ fn check_pure_arm(
     pred_count: &[u32],
     sole_pred: &[u32],
     used_outside_block: &[bool],
+    defined: &[bool],
+    observed: &mut [u32],
 ) -> Option<(u32, usize, usize, usize)> {
     let ai = to_idx(arm_blk);
     if ai == 0 || ai >= view.blocks() {
@@ -581,6 +683,20 @@ fn check_pure_arm(
     for inst in range.start..term {
         if !is_stream_pure_op(view.op(inst)) || at(used_outside_block, inst) {
             return None;
+        }
+        let known = |v: u32| at(defined, to_idx(v)) || at(observed, to_idx(v)) == expected_pred;
+        let mut safe = true;
+        strict_operands(view, inst, |v| safe &= known(v));
+        if !safe {
+            return None;
+        }
+        // Strict results are already marked globally. For a select, both arms
+        // must also be defined here before a later hoisted op can consume it.
+        if view.op(inst) == Op::Select {
+            let start = to_idx(at(view.data, inst));
+            if known(at(view.extra, start + 1)) && known(at(view.extra, start + 2)) {
+                set_at(observed, inst, expected_pred);
+            }
         }
     }
     let j_at = to_idx(at(view.data, term));
@@ -672,6 +788,11 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
         });
     }
 
+    // An earlier strict use proves a value defined only on paths through that
+    // block. Stamp facts with the branch block so they never leak to a sibling.
+    let defined = known_defined(&view, &pred_count, alloc);
+    let mut observed = filled(len, NONE, &alloc);
+
     // Find the first eligible pure filter/map diamond.
     let mut plan: Option<DiamondPlan> = None;
     for b in 0..blocks {
@@ -706,71 +827,67 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
             continue;
         }
 
-        // Candidate 1: `T` is a pure arm jumping straight to `F` (`Br(pred, T(), F(f_args))`).
-        let mut candidate: Option<DiamondPlan> = None;
-        if t_argc == 0
-            && let Some((j_blk, j_start, j_argc, _)) =
-                check_pure_arm(&view, t_blk, b32, &pred_count, &sole_pred, &used_outside_block)
-            && j_blk == f_blk
-            && j_argc == f_argc
+        for inst in view.block(Block(b32)).start..term {
+            strict_operands(&view, inst, |v| set_at(&mut observed, to_idx(v), b32));
+        }
+        set_at(&mut observed, to_idx(pred), b32);
+        let mut arm = |blk: u32, argc: usize| {
+            if argc != 0 {
+                return None;
+            }
+            check_pure_arm(
+                &view, blk, b32, &pred_count, &sole_pred, &used_outside_block,
+                &defined, &mut observed,
+            )
+        };
+        let then_arm = arm(t_blk, t_argc);
+        let else_arm = arm(f_blk, f_argc);
+        let cand = if let Some((_, start, argc, _)) =
+            then_arm.filter(|&(dst, _, count, _)| dst == f_blk && count == f_argc)
         {
-            candidate = Some(DiamondPlan {
+            DiamondPlan {
                 br_blk: b32,
                 pred,
                 hoist_then: t_blk,
                 hoist_else: NONE,
                 join_blk: f_blk,
-                t_args_start: j_start,
+                t_args_start: start,
                 f_args_start,
-                argc: j_argc,
-            });
-        }
-        // Candidate 2: `F` is a pure arm jumping straight to `T` (`Br(pred, T(t_args), F())`).
-        if candidate.is_none()
-            && f_argc == 0
-            && let Some((j_blk, j_start, j_argc, _)) =
-                check_pure_arm(&view, f_blk, b32, &pred_count, &sole_pred, &used_outside_block)
-            && j_blk == t_blk
-            && j_argc == t_argc
+                argc,
+            }
+        } else if let Some((_, start, argc, _)) =
+            else_arm.filter(|&(dst, _, count, _)| dst == t_blk && count == t_argc)
         {
-            candidate = Some(DiamondPlan {
+            DiamondPlan {
                 br_blk: b32,
                 pred,
                 hoist_then: NONE,
                 hoist_else: f_blk,
                 join_blk: t_blk,
                 t_args_start,
-                f_args_start: j_start,
-                argc: j_argc,
-            });
-        }
-        // Candidate 3: Two-sided pure diamond `T -> J` and `F -> J`.
-        if candidate.is_none()
-            && t_argc == 0
-            && f_argc == 0
-            && let Some((tj_blk, tj_start, tj_argc, t_cnt)) =
-                check_pure_arm(&view, t_blk, b32, &pred_count, &sole_pred, &used_outside_block)
-            && let Some((fj_blk, fj_start, fj_argc, f_cnt)) =
-                check_pure_arm(&view, f_blk, b32, &pred_count, &sole_pred, &used_outside_block)
-            && tj_blk == fj_blk
-            && tj_blk != b32
-            && tj_argc == fj_argc
-            && t_cnt.saturating_add(f_cnt) <= MAX_DIAMOND_INSTS
-        {
-            candidate = Some(DiamondPlan {
+                f_args_start: start,
+                argc,
+            }
+        } else {
+            let (Some((tj, ts, tc, tn)), Some((fj, fs, fc, fn_count))) = (then_arm, else_arm)
+            else {
+                continue;
+            };
+            if tj != fj || tj == b32 || tc != fc
+                || tn.saturating_add(fn_count) > MAX_DIAMOND_INSTS
+            {
+                continue;
+            }
+            DiamondPlan {
                 br_blk: b32,
                 pred,
                 hoist_then: t_blk,
                 hoist_else: f_blk,
-                join_blk: tj_blk,
-                t_args_start: tj_start,
-                f_args_start: fj_start,
-                argc: tj_argc,
-            });
-        }
-
-        let Some(cand) = candidate else {
-            continue;
+                join_blk: tj,
+                t_args_start: ts,
+                f_args_start: fs,
+                argc: tc,
+            }
         };
         if view.block_kind(Block(cand.join_blk)) != BlockKind::Normal {
             continue;
@@ -1000,4 +1117,140 @@ pub fn fuse_streams<A: Allocator + Copy>(
     }
 
     Ok(StreamFusionOutput { func: cur, stats })
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_own::testing::TestHeap;
+
+    use super::fuse_streams;
+    use crate::{
+        BlockKind, Flags, Op, Ty,
+        builder::{Builder, Full, Param, Variadic},
+        eval::{self, Outcome, Val},
+        func::{Conv, ParamFactsRec},
+    };
+
+    #[test]
+    fn never_speculate_not_of_a_possibly_uninitialized_select() {
+        for select_in_arm in [false, true] {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let mut input_param = Param::of(Ty::I32);
+            input_param.facts.bits = ParamFactsRec::NOUNDEF;
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I1), input_param],
+                &[Param::of(Ty::I32)],
+            );
+            b.set_signature(sig);
+            let [entry, take, join] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let c = b.param(Ty::I1);
+            let x = b.param(Ty::I32);
+            let unknown = b.uninit(Ty::I32);
+            let input = if select_in_arm {
+                x
+            } else {
+                b.select(Flags::NONE, c, x, unknown)
+            };
+            b.br(Flags::NONE, c, (take, &[]), (join, &[x]));
+
+            b.begin(take);
+            let value = if select_in_arm {
+                b.select(Flags::NONE, c, x, unknown)
+            } else {
+                input
+            };
+            let inverted = b.unary(Op::Not, Flags::NONE, value);
+            b.jump((join, &[inverted]));
+
+            b.begin(join);
+            let result = b.param(Ty::I32);
+            b.ret(&[result]);
+
+            let original = b.finish_checked().unwrap();
+            let fused = fuse_streams(original.view(), TestHeap).unwrap();
+            assert_eq!(fused.stats.filter_diamonds_folded, 0);
+            for (cond, want) in [(0, 7u32), (1, !7u32)] {
+                let args = [Val::Int(cond), Val::Int(7)];
+                for view in [original.view(), fused.func.view()] {
+                    let outcome = eval::run_in(view, &args, 64, TestHeap).unwrap();
+                    assert!(matches!(outcome, Outcome::Returned(vals)
+                        if vals.as_slice() == [Val::Int(u128::from(want))]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn entry_argument_may_forward_uninit_unless_noundef() {
+        for noundef in [false, true] {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let mut input = Param::of(Ty::I32);
+            if noundef {
+                input.facts.bits = ParamFactsRec::NOUNDEF;
+            }
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I1), input], &[Param::of(Ty::I32)]);
+            b.set_signature(sig);
+            let [entry, take, join] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let cond = b.param(Ty::I1);
+            let x = b.param(Ty::I32);
+            let zero = b.iconst(Ty::I32, 0);
+            b.br(Flags::NONE, cond, (take, &[]), (join, &[zero]));
+            b.begin(take);
+            let inverted = b.unary(Op::Not, Flags::NONE, x);
+            b.jump((join, &[inverted]));
+            b.begin(join);
+            let result = b.param(Ty::I32);
+            b.ret(&[result]);
+            let original = b.finish_checked().unwrap();
+            let fused = fuse_streams(original.view(), TestHeap).unwrap();
+            assert_eq!(fused.stats.filter_diamonds_folded, u32::from(noundef));
+            let arg = if noundef { Val::Int(7) } else { Val::Uninit };
+            let outcome = eval::run_in(fused.func.view(), &[Val::Int(0), arg], 64, TestHeap).unwrap();
+            assert!(matches!(outcome, Outcome::Returned(vals) if vals.as_slice() == [Val::Int(0)]));
+        }
+    }
+
+    #[test]
+    fn only_speculate_not_when_the_backedge_preserves_definedness() {
+        for pass_uninit in [false, true] {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I32)]);
+            b.set_signature(sig);
+            let [entry, header, take, join, exit] =
+                [(); 5].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let yes = b.iconst(Ty::I1, 1);
+            let no = b.iconst(Ty::I1, 0);
+            let x = b.iconst(Ty::I32, 7);
+            let unknown = b.uninit(Ty::I32);
+            b.jump((header, &[yes, x]));
+
+            b.begin(header);
+            let first = b.param(Ty::I1);
+            let carried = b.param(Ty::I32);
+            b.br(Flags::NONE, first, (take, &[]), (join, &[x]));
+
+            b.begin(take);
+            let inverted = b.unary(Op::Not, Flags::NONE, carried);
+            b.jump((join, &[inverted]));
+
+            b.begin(join);
+            let result = b.param(Ty::I32);
+            let next = if pass_uninit { unknown } else { carried };
+            b.br(Flags::NONE, first, (header, &[no, next]), (exit, &[result]));
+
+            b.begin(exit);
+            let value = b.param(Ty::I32);
+            b.ret(&[value]);
+            let original = b.finish_checked().unwrap();
+            let fused = fuse_streams(original.view(), TestHeap).unwrap();
+            assert_eq!(fused.stats.filter_diamonds_folded, u32::from(!pass_uninit));
+            let outcome = eval::run_in(fused.func.view(), &[], 64, TestHeap).unwrap();
+            assert!(matches!(outcome, Outcome::Returned(vals) if vals.as_slice() == [Val::Int(7)]));
+        }
+    }
 }
