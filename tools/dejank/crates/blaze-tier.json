@@ -1,8 +1,8 @@
 {
   "crate": "blaze-tier",
-  "status": "dirty",
-  "wave": 2,
-  "last_pr": 3880,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3921,
   "fixed": [
     {
       "pr": 3880,
@@ -13,15 +13,40 @@
       "files": [
         "crates/blaze-tier/src/record/form.rs"
       ]
+    },
+    {
+      "pr": 3921,
+      "lane": "H62",
+      "severity": "P1",
+      "summary": "Fix ARM64 LR ABI mask, sealed x86-64 arch identity, checked record/placement bounds, GOT tracking, stencil digest collisions, and quadratic validation/lookup scans across all 17 files",
+      "mechanism": "Corrected ARM64 callee-saved/clobber masks and register bounds in regs.rs; preserved x86-64 identity and enforced representable target counts, sorted live ranges, register/landing-pad/NUL/instruction validation in record/form.rs and record/declared.rs; added checked address/displacement arithmetic, extent overlap checks, opcode/alignment checks, and bounded per-register GOT state in record/place.rs; added wide-index stencil digest domain and target-space name scoping in record/stencil.rs; replaced quadratic outside-name lookup with allocator-backed indexed deduplication in record/mod.rs.",
+      "files": [
+        "crates/blaze-tier/src/record/declared.rs",
+        "crates/blaze-tier/src/record/form.rs",
+        "crates/blaze-tier/src/record/mod.rs",
+        "crates/blaze-tier/src/record/place.rs",
+        "crates/blaze-tier/src/record/stencil.rs",
+        "crates/blaze-tier/src/regs.rs"
+      ]
     }
   ],
-  "open": [],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Stencil extraction retains its public u16 capacity limit and explicitly rejects oversized tables",
+      "files": [
+        "crates/blaze-tier/src/record/stencil.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "H15 landed cleanly; awaiting final clean sign-off."
+    "notes": "All 17 files audited (#3880, #3921); record validation, placement, stencil normalization, and target ABI descriptions belong together in blaze-tier."
   },
   "conclusions": [
-    "record/form.rs validates every (Arch, RelocKind) pair exhaustively (#3880)."
+    "record/form.rs validates every (Arch, RelocKind) pair exhaustively (#3880).",
+    "Full 17/17 file audit complete: ARM64 ABI masks, x86-64 sealed record identity, checked placement/relocation arithmetic, bounded GOT tracking, wide stencil digests, and O(N) lookups/validation are enforced (#3921)."
   ]
 }

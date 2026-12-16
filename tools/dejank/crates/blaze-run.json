@@ -1,8 +1,8 @@
 {
   "crate": "blaze-run",
-  "status": "dirty",
-  "wave": 2,
-  "last_pr": 3880,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3921,
   "fixed": [
     {
       "pr": 3867,
@@ -23,15 +23,54 @@
       "files": [
         "crates/blaze-run/src/jit_sched.rs"
       ]
+    },
+    {
+      "pr": 3921,
+      "lane": "H62",
+      "severity": "P1",
+      "summary": "Eliminate Plan::done() quadratic cliff (#3891) and superlinear scans, state-machine leaks, and framing/validation bugs across all 50 files",
+      "mechanism": "Made Plan::done() O(1) via outstanding-lookup, running-count, and queue-emptiness tracking plus an active deadline index in plan.rs; indexed waiters, dependencies, retirements, promotions, suite declarations, pending zygote rows, and bounded top-k PGO warmup across parent.rs, first_call.rs, jit_sched.rs, slots.rs, promote.rs, tier.rs, suite.rs, pgo_warmup.rs, and zygote.rs; hardened rollback, exit/deadline/allocation handling, wire length validation, replay board validation, and duplicate ID/overflow checks across parent/declare.rs, serve_loop.rs, wire.rs, child.rs, oscall.rs, viewer.rs, property.rs, and report.rs.",
+      "files": [
+        "crates/blaze-run/src/child.rs",
+        "crates/blaze-run/src/first_call.rs",
+        "crates/blaze-run/src/jit_sched.rs",
+        "crates/blaze-run/src/oscall.rs",
+        "crates/blaze-run/src/parent.rs",
+        "crates/blaze-run/src/parent/declare.rs",
+        "crates/blaze-run/src/pgo_warmup.rs",
+        "crates/blaze-run/src/plan.rs",
+        "crates/blaze-run/src/promote.rs",
+        "crates/blaze-run/src/property.rs",
+        "crates/blaze-run/src/report.rs",
+        "crates/blaze-run/src/serve_loop.rs",
+        "crates/blaze-run/src/slots.rs",
+        "crates/blaze-run/src/suite.rs",
+        "crates/blaze-run/src/tier.rs",
+        "crates/blaze-run/src/viewer.rs",
+        "crates/blaze-run/src/wire.rs",
+        "crates/blaze-run/src/zygote.rs"
+      ]
     }
   ],
-  "open": [],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "JIT deadline polling scales with outstanding waiters, retirement storage scales with retired bodies x threads, and zygote child lookup scales with pool width",
+      "files": [
+        "crates/blaze-run/src/jit_sched.rs",
+        "crates/blaze-run/src/slots.rs",
+        "crates/blaze-run/src/zygote.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Two waves landed (#3867, #3880); awaiting final clean sign-off."
+    "notes": "All 50 files audited (#3867, #3880, #3921); sans-IO runtime scheduling, tiering, promotion, wire, and simulation state machines belong together in blaze-run."
   },
   "conclusions": [
-    "JIT scheduler OSR queue leak and shutdown teardown (TierUpStatus::Closing) are hardened (#3867, #3880)."
+    "JIT scheduler OSR queue leak and shutdown teardown (TierUpStatus::Closing) are hardened (#3867, #3880).",
+    "Full 50/50 file audit complete: Plan::done() is O(1) (#3891), quadratic cliffs eliminated, and framing/state-machine invariants enforced across all modules (#3921)."
   ]
 }
