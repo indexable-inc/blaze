@@ -158,11 +158,20 @@ impl<'id> SpecEnv<'id> {
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<(), VerifyError> {
         let mut steps = StepBudget::new(ir.limits().max_steps);
+        self.check_no_mutual_recursion_budgeted(ir, &mut steps, alloc)
+    }
+
+    pub(crate) fn check_no_mutual_recursion_budgeted(
+        &self,
+        ir: &VerifyIr<'id>,
+        steps: &mut StepBudget,
+        alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    ) -> Result<(), VerifyError> {
         let mut walk = Walk::new(*alloc.alloc());
         for &root in self.specs.as_slice() {
             if !walk.seen.contains(&(root.symbol, None)) {
                 walk.enter(root)?;
-                while let Some((caller, call)) = walk.next(ir, &mut steps)? {
+                while let Some((caller, call)) = walk.next(ir, steps)? {
                     if let Some(callee) = self.spec_def(call.func) {
                         if caller != call.func && !walk.seen.contains(&(call.func, None)) {
                             if walk.seen.contains(&(call.func, Some(Node::Expr(callee.body)))) {

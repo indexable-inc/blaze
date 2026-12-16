@@ -1,6 +1,8 @@
 //! Directory reads that silently omit entries can give distinct trees the same digest.
 //! Imports come from the enclosing scope. Other evidence belongs to just one function.
 
+use blaze_hash::cap::Map;
+use blaze_own::{Alloc, cap::Vec};
 use super::func_scan::{find_stmt_semi, skip_let_type_to_eq};
 use super::scope_track::is_locally_allowed;
 use super::{Kind, Module, Sink, View, find_fn_parts, find_loop_body_open, nested_item_end, path_end};
@@ -11,12 +13,12 @@ pub(crate) const RULE: Module = Module {
     template: Template::LossyIoInDigest,
     name: "lossy-io-in-digest",
     lint: "lossy_io_in_digest",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
             name: "read-dir-flatten",
-            message: "`flatten()` discards directory entry errors while computing a digest: propagate each entry error",
+            message: "this iterator discards directory entry errors while computing a digest: propagate each entry error",
         },
         Kind {
             name: "read-dir-discard",
@@ -39,12 +41,15 @@ fn mentions_digest(v: &View<'_, '_>, mut at: usize, body: usize, end: usize) -> 
         // for the rest of the function. Actual uses still count below.
         if at > body && (v.is_ident(at, "use") || (v.is_ident(at, "extern") && v.is_ident(at + 1, "crate"))) {
             let mut before = at;
-            while before > body + 1 && v.punct(before - 1, b']')
-                && let Some(open) = v.opening(before - 1)
-                && open > body && v.punct(open - 1, b'#')
-            {
-                if v.is_ident(open + 1, "cfg") && let Some(semi) = find_stmt_semi(v, at, end) {
-                    at = semi;
+            while before > body + 1 && v.punct(before - 1, b']') {
+                let Some(open) = v.opening(before - 1) else { break };
+                if open <= body || !v.punct(open - 1, b'#') {
+                    break;
+                }
+                if v.is_ident(open + 1, "cfg") {
+                    if let Some(semi) = find_stmt_semi(v, at, end) {
+                        at = semi;
+                    }
                     break;
                 }
                 before = open - 1;
@@ -71,6 +76,30 @@ pub(crate) fn check_fn(v: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
     if !v.scope.has_digest_context && !mentions_digest(v, i + 1, body, end) {
         return;
     }
+    with alloc = sink.alloc {
+        scan(v, sink, body, end);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Directory,
+    FileType,
+    Other,
+}
+
+type Locals<'u> = Map<&'u str, Source>;
+
+enum Update {
+    Bind(Source),
+    Assign(Source),
+}
+
+fn scan<'u>(v: &View<'u, '_>, sink: &mut Sink<'_, '_>, body: usize, end: usize) using alloc: Alloc<'_> {
+    let mut locals = Locals::new();
+    let mut pending: Vec<(usize, &'u str, Update)> = Vec::new();
+    let mut undo: Vec<(usize, &'u str, Option<Source>)> = Vec::new();
+    let mut blocks = Vec::new();
     let mut at = body + 1;
     while at < end {
         if let Some(close) = super::macro_input_end(v, at).or_else(|| nested_item_end(v, at)) {
@@ -78,33 +107,90 @@ pub(crate) fn check_fn(v: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
             continue;
         }
         if v.tok(at).is_some_and(|tok| !tok.in_attr()) {
-            if v.is_ident(at, "read_dir") && v.punct(at + 1, b'(')
-                && let Some(close) = v.closing(at + 1)
+            // A binding becomes visible only after its initializer. Roll back shadows
+            // on block exit, so every lookup costs one probe instead of a prefix walk.
+            if v.punct(at, b'{') {
+                blocks.push(at);
+            }
+            if pending.last().is_some_and(|&(start, _, _)| start == at) {
+                if let Some((_, name, update)) = pending.pop() {
+                    match update {
+                        Update::Bind(source) => {
+                            let previous = locals.insert(name, source);
+                            undo.push((blocks.last().copied().unwrap_or(body), name, previous));
+                        }
+                        Update::Assign(source) => {
+                            // Assignment changes the visible binding, even if it
+                            // belongs to an outer scope. Only declarations shadow.
+                            if let Some(current) = locals.get_mut(name) {
+                                *current = source;
+                            }
+                        }
+                    }
+                }
+            }
+            if v.punct(at, b'}') {
+                if let Some(block) = blocks.pop() {
+                    while undo.last().is_some_and(|&(scope, _, _)| scope == block) {
+                        let Some((_, name, previous)) = undo.pop() else { break };
+                        if let Some(source) = previous {
+                            locals.insert(name, source);
+                        } else {
+                            locals.remove(name);
+                        }
+                    }
+                }
+            }
+            if v.is_ident(at, "let") && !matches!(v.ident(at - 1), Some("while" | "if")) {
+                let id = at + 1 + usize::from(v.is_ident(at + 1, "mut"));
+                if let Some(name) = v.path_ident(id) {
+                    if let Some(eq) = skip_let_type_to_eq(v, id + 1) {
+                        if let Some(semi) = find_stmt_semi(v, eq + 1, end) {
+                            let source = receiver(v, &locals, eq + 1, semi, true);
+                            pending.push((semi, name, Update::Bind(source)));
+                        }
+                    }
+                }
+            } else if v.is_ident(at, "for") && v.is_ident(at + 2, "in") {
+                if let (Some(name), Some(open)) = (v.path_ident(at + 1), find_loop_body_open(v, at + 3)) {
+                    pending.push((open, name, Update::Bind(Source::Other)));
+                }
+            } else if v.punct(at + 1, b'=') && !v.pair(at + 1, b'=', b'=') && !v.pair(at + 1, b'=', b'>')
+                && matches!(v.str_at(at - 1), "{" | "}" | ";")
             {
-                if empty_method(v, close + 1, "ok") && !surfaces_failure(v, close + 5) {
-                    report(v, sink, close + 2, close + 2, 1);
+                // Only the leading name of a statement can start a scan.
+                // In particular, chains of assignments share one semicolon.
+                if let Some(name) = v.path_ident(at) {
+                    if locals.contains_key(name) {
+                        let close = blocks.last().and_then(|&open| v.closing(open)).unwrap_or(end);
+                        let stop = find_stmt_semi(v, at + 2, close).unwrap_or(close);
+                        let source = receiver(v, &locals, at + 2, stop, true);
+                        pending.push((stop, name, Update::Assign(source)));
+                    }
                 }
-                if (v.punct(close + 1, b'{') || v.pair(close + 1, b'&', b'&'))
-                    && let Some(start) = ok_pattern(v, at)
-                    && let Some(open) = find_loop_body_open(v, close + 1)
-                    && let Some(end_if) = v.closing(open)
-                    && !v.is_ident(end_if + 1, "else")
-                {
-                    report(v, sink, start, start + 2, 1);
+            }
+            if v.path_ident(at) == Some("read_dir") && v.punct(at + 1, b'(') {
+                if let Some(close) = v.closing(at + 1) {
+                    check_read(v, sink, at, close);
                 }
-            } else if empty_method(v, at, "flatten") && directory_iterator(v, body, at) {
+            } else if lossy_adapter(v, at) && receiver(v, &locals, body + 1, at, false) == Source::Directory {
                 report(v, sink, at + 1, at + 1, 0);
-            } else if v.is_ident(at, "match")
-                && let Some(open) = find_loop_body_open(v, at + 1)
-                && open < end
-                && let Some(wildcard) = wildcard_arm(v, open)
-                && matches_file_type(v, body, at + 1, open)
-            {
-                report(v, sink, wildcard, wildcard, 2);
+            } else if v.is_ident(at, "match") {
+                if let Some(open) = find_loop_body_open(v, at + 1) {
+                    if open < end && matches_file_type(v, &locals, at + 1, open) {
+                        if let Some(wildcard) = wildcard_arm(v, open) {
+                            report(v, sink, wildcard, wildcard, 2);
+                        }
+                    }
+                }
             }
         }
         at += 1;
     }
+    blocks.free();
+    undo.free();
+    pending.free();
+    locals.free();
 }
 
 fn report(v: &View<'_, '_>, sink: &mut Sink<'_, '_>, from: usize, to: usize, kind: u8) {
@@ -114,7 +200,7 @@ fn report(v: &View<'_, '_>, sink: &mut Sink<'_, '_>, from: usize, to: usize, kin
 }
 
 fn empty_method(v: &View<'_, '_>, dot: usize, name: &str) -> bool {
-    v.punct(dot, b'.') && v.is_ident(dot + 1, name) && v.punct(dot + 2, b'(') && v.punct(dot + 3, b')')
+    v.punct(dot, b'.') && v.path_ident(dot + 1) == Some(name) && v.punct(dot + 2, b'(') && v.punct(dot + 3, b')')
 }
 
 /// Converting to Option loses the original error, but a missing directory
@@ -131,11 +217,80 @@ fn surfaces_failure(v: &View<'_, '_>, next: usize) -> bool {
             && v.closing(next + 2).is_some_and(|close| v.punct(close + 1, b'?')))
 }
 
+fn check_read(v: &View<'_, '_>, sink: &mut Sink<'_, '_>, at: usize, close: usize) {
+    let next = close + 1;
+    if empty_method(v, next, "ok") && !surfaces_failure(v, next + 4) {
+        report(v, sink, next + 1, next + 1, 1);
+    }
+    let rhs = read_start(v, at);
+    if rhs > 0 && v.is_ident(rhs - 1, "match") && v.punct(next, b'{') {
+        if let Some(arm) = discarded_arm(v, next) {
+            report(v, sink, arm, arm, 1);
+        }
+        return;
+    }
+    let Some(start) = ok_pattern(v, rhs) else { return };
+    let conditional = !v.is_ident(start, "let");
+    let otherwise = if conditional {
+        if !v.punct(next, b'{') && !v.pair(next, b'&', b'&') {
+            return;
+        }
+        let Some(open) = find_loop_body_open(v, next) else { return };
+        let Some(end_if) = v.closing(open) else { return };
+        end_if + 1
+    } else {
+        next
+    };
+    if v.is_ident(otherwise, "else") {
+        if !silent_branch(v, otherwise + 1) {
+            return;
+        }
+    } else if !conditional {
+        return;
+    }
+    report(v, sink, start, start + 1 + usize::from(conditional), 1);
+}
+
+fn silent_branch(v: &View<'_, '_>, mut at: usize) -> bool {
+    while v.punct(at, b'{') {
+        at += 1;
+    }
+    if matches!(v.ident(at), Some("return" | "break")) {
+        at += 1;
+    }
+    if v.punct(at, b'(') && v.punct(at + 1, b')') {
+        let after = at + 2;
+        return v.punct(after, b',') || v.punct(after + usize::from(v.punct(after, b';')), b'}');
+    }
+    matches!(v.ident(at), Some("continue" | "Ok")) || matches!(v.str_at(at), "}" | ";" | ",")
+}
+
+fn discarded_arm(v: &View<'_, '_>, open: usize) -> Option<usize> {
+    let end = v.closing(open)?;
+    let mut at = open + 1;
+    while at < end {
+        if at == open + 1 || matches!(v.str_at(at - 1), "," | "}") {
+            let arrow = if v.is_ident(at, "Err") && v.punct(at + 1, b'(') {
+                v.closing(at + 1)? + 1
+            } else if v.is_ident(at, "_") {
+                at + 1
+            } else {
+                at
+            };
+            if arrow > at && v.pair(arrow, b'=', b'>') && silent_branch(v, arrow + 2) {
+                return Some(at);
+            }
+        }
+        at = v.closing(at).unwrap_or(at) + 1;
+    }
+    None
+}
+
 /// Require the directory call itself on the RHS, not a call buried inside a wrapper.
-fn ok_pattern(v: &View<'_, '_>, read: usize) -> Option<usize> {
+fn read_start(v: &View<'_, '_>, read: usize) -> usize {
     let mut start = read;
     while start >= 3 {
-        if v.colons(start - 2) && v.path_ident(start - 3).is_some() {
+        if v.colons(start - 2) && v.path_ident(start - 3).is_some() && !v.is_ident(start - 3, "match") {
             start -= 3;
         } else if v.punct(start - 1, b'.') && v.path_ident(start - 2).is_some() {
             start -= 2;
@@ -146,84 +301,100 @@ fn ok_pattern(v: &View<'_, '_>, read: usize) -> Option<usize> {
     if start >= 2 && v.colons(start - 2) {
         start -= 2;
     }
+    start
+}
+
+fn ok_pattern(v: &View<'_, '_>, start: usize) -> Option<usize> {
     if start < 2 || !v.punct(start - 1, b'=') || !v.punct(start - 2, b')') {
         return None;
     }
     let open = v.opening(start - 2)?;
-    let at = open.checked_sub(3)?;
-    (matches!(v.ident(at), Some("if" | "while")) && v.is_ident(at + 1, "let") && v.is_ident(at + 2, "Ok"))
-        .then_some(at)
+    let at = open.checked_sub(2)?;
+    if !v.is_ident(at, "let") || !v.is_ident(at + 1, "Ok") {
+        return None;
+    }
+    Some(at - usize::from(at > 0 && matches!(v.ident(at - 1), Some("if" | "while"))))
 }
 
-/// Follow the receiver spine only. Jump over every argument, including closures.
-fn directory_iterator(v: &View<'_, '_>, body: usize, mut dot: usize) -> bool {
-    while dot > body + 1 {
-        let mut recv = dot - 1;
-        if v.punct(recv, b'?') {
-            recv -= 1;
+/// Follow only adapters preserving directory entries. A map or arbitrary
+/// wrapper can turn the Result into an unrelated iterable.
+fn receiver(v: &View<'_, '_>, locals: &Locals<'_>, mut start: usize, mut end: usize, mut whole: bool) -> Source {
+    while end > start {
+        let last = end - 1;
+        if v.punct(last, b'?') {
+            end = last;
+            continue;
         }
-        if !v.punct(recv, b')') {
-            return bound_to(v, body, recv, "read_dir");
+        if !v.punct(last, b')') {
+            // A complete initializer or match operand must reduce to the
+            // binding itself. A comparison ending in that binding is a bool.
+            if last > start && (whole || v.punct(last - 1, b'.') || (last >= 2 && v.colons(last - 2))) {
+                return Source::Other;
+            }
+            return v.path_ident(last).and_then(|name| locals.get(name)).copied().unwrap_or(Source::Other);
         }
-        let Some(open) = v.opening(recv) else { return false };
-        if open <= body + 1 {
-            return false;
+        let Some(open) = v.opening(last) else { break };
+        if open < start {
+            break;
+        }
+        // A turbofish ends in `>` too, but its call can change the item type.
+        if open == start || matches!(v.str_at(open - 1), "(" | "[" | "{" | "," | ";" | "=" | "|")
+            || (open >= 2 && v.pair(open - 2, b'=', b'>'))
+            || matches!(v.ident(open - 1), Some("in" | "return" | "match" | "if" | "while"))
+        {
+            start = open + 1;
+            end = last;
+            whole = true;
+            continue;
         }
         let method = open - 1;
-        if v.is_ident(method, "read_dir") {
-            return true;
+        if v.path_ident(method) == Some("read_dir") {
+            return Source::Directory;
         }
-        // Transformations like map can replace the Result with an unrelated iterable.
-        if !v.punct(method - 1, b'.') || !matches!(v.ident(method),
+        if method == start || !v.punct(method - 1, b'.') {
+            break;
+        }
+        if v.path_ident(method) == Some("file_type") && last == open + 1 {
+            return Source::FileType;
+        }
+        if !matches!(v.path_ident(method),
             Some("unwrap" | "expect" | "into_iter" | "by_ref" | "fuse" | "peekable" | "rev" | "filter"
                 | "inspect" | "take" | "take_while" | "skip" | "skip_while" | "step_by" | "chain"))
         {
-            return false;
+            break;
         }
-        dot = method - 1;
+        end = method - 1;
     }
-    false
+    Source::Other
 }
 
-/// Resolve just the nearest simple local at a candidate use. Closed scopes cannot
-/// supply that local, and shadowing and reassignment invalidate the earlier source.
-fn bound_to(v: &View<'_, '_>, body: usize, use_at: usize, source: &str) -> bool {
-    let Some(name) = v.ident(use_at) else { return false };
-    if v.punct(use_at - 1, b'.') || v.colons(use_at - 2) {
+fn lossy_adapter(v: &View<'_, '_>, dot: usize) -> bool {
+    if !v.punct(dot, b'.') {
         return false;
     }
-    let mut at = use_at;
-    while at > body + 1 {
-        at -= 1;
-        if let Some(open) = v.opening(at) {
-            at = open;
-            continue;
-        }
-        if !v.is_ident(at, name) {
-            continue;
-        }
-        let prev = at - 1 - usize::from(v.is_ident(at - 1, "mut"));
-        if v.is_ident(prev, "let") {
-            let Some(eq) = skip_let_type_to_eq(v, at + 1) else { return false };
-            let Some(semi) = find_stmt_semi(v, eq + 1, use_at) else { return false };
-            let close = semi - 1 - usize::from(v.punct(semi - 1, b'?'));
-            if !v.punct(close, b')') {
-                return false;
-            }
-            let Some(open) = v.opening(close) else { return false };
-            return open > eq + 1 && v.is_ident(open - 1, source)
-                && (v.punct(open - 2, b'.') || path_end(v, eq + 1) == Some((open - 1, open)));
-        }
-        if v.is_ident(prev, "for") || (v.punct(at + 1, b'=') && !v.pair(at + 1, b'=', b'=')) {
-            return false;
-        }
+    if empty_method(v, dot, "flatten") {
+        return true;
     }
-    false
+    if !matches!(v.path_ident(dot + 1), Some("filter_map" | "map_while" | "flat_map")) || !v.punct(dot + 2, b'(') {
+        return false;
+    }
+    let Some(close) = v.closing(dot + 2) else { return false };
+    let end = close - usize::from(v.punct(close - 1, b','));
+    let arg = dot + 3;
+    if end >= arg + 4 && v.is_ident(end - 4, "Result") && v.colons(end - 3) && v.is_ident(end - 1, "ok") {
+        return path_end(v, arg) == Some((end - 1, end));
+    }
+    let pipe = arg + usize::from(v.is_ident(arg, "move"));
+    if !v.punct(pipe, b'|') || !v.punct(pipe + 2, b'|') {
+        return false;
+    }
+    let Some(param) = v.path_ident(pipe + 1) else { return false };
+    let block = v.punct(pipe + 3, b'{') && v.closing(pipe + 3) == Some(end - 1);
+    let expr = pipe + 3 + usize::from(block);
+    expr + 5 + usize::from(block) == end && v.path_ident(expr) == Some(param) && empty_method(v, expr + 1, "ok")
 }
 
-fn matches_file_type(v: &View<'_, '_>, body: usize, from: usize, end: usize) -> bool {
-    // Match a direct value or tuple component. A predicate or wrapper taking a
-    // file type as input can return something entirely unrelated.
+fn matches_file_type(v: &View<'_, '_>, locals: &Locals<'_>, from: usize, end: usize) -> bool {
     let tuple = v.punct(from, b'(') && v.closing(from) == Some(end - 1);
     let mut start = from + usize::from(tuple);
     let limit = end - usize::from(tuple);
@@ -232,10 +403,7 @@ fn matches_file_type(v: &View<'_, '_>, body: usize, from: usize, end: usize) -> 
         while next < limit && !v.punct(next, b',') {
             next = v.closing(next).unwrap_or(next) + 1;
         }
-        let stop = next - usize::from(next > start && v.punct(next - 1, b'?'));
-        if (stop == start + 1 && bound_to(v, body, start, "file_type"))
-            || (stop >= start + 5 && empty_method(v, stop - 4, "file_type"))
-        {
+        if receiver(v, locals, start, next, true) == Source::FileType {
             return true;
         }
         start = next + 1;
@@ -286,8 +454,58 @@ mod tests {
             "fn f() { let mut it = std::fs::read_dir(p)?; it.into_iter().flatten(); digest(); }",
             "fn f() -> ContentId { let it = read_dir(p)?; it.flatten() }",
             "fn f() { read_dir(p).unwrap().flatten(); blaze_blake3::Hasher::new(); }",
+            "fn digest() { (fs::read_dir(p)?).flatten(); }",
+            "fn digest() { let it = read_dir(p).unwrap(); let next = it; next.flatten(); }",
+            "fn digest() { let it = read_dir(p)?; { let it = xs; it.flatten(); } it.flatten(); }",
+            "fn digest() { let it = read_dir(p)?; for it in xs { it.flatten(); } it.flatten(); }",
+            "fn digest() { let it = read_dir(p)?; let it = it.flatten(); }",
         ] {
             assert_eq!(found(R, text, FILE), [("read-dir-flatten", "flatten")]);
+        }
+    }
+
+    #[test]
+    fn assignment_updates_the_visible_binding_after_the_rhs() {
+        for text in [
+            "fn digest() { let mut it = other(); it = read_dir(p)?; it.flatten(); }",
+            "fn digest() { let mut it = other(); { it = read_dir(p)?; } it.flatten(); }",
+            "fn digest() { let mut it = other(); { it = read_dir(p)? } it.flatten(); }",
+            "fn digest() { let mut it = read_dir(p)?; it = replace(it.flatten()); it.flatten(); }",
+        ] {
+            assert_eq!(found(R, text, FILE), [("read-dir-flatten", "flatten")]);
+        }
+        none(R, &[
+            "fn digest() { let mut it = read_dir(p)?; { it = other(); } it.flatten(); }",
+            "fn digest() { let it = other(); { let mut it = xs; it = read_dir(p)?; } it.flatten(); }",
+            "fn digest() { let it = other(); { let mut it = xs; it = read_dir(p)? } it.flatten(); }",
+        ]);
+    }
+
+    #[test]
+    fn drops_entry_errors_through_result_ok() {
+        for text in [
+            "fn digest() { read_dir(p)?.filter_map(Result::ok); }",
+            "fn digest() { read_dir(p)?.flat_map(std::result::Result::ok); }",
+            "fn digest() { let it = read_dir(p)?; it.by_ref().filter_map(|e| e.ok()); }",
+            "fn digest() { read_dir(p)?.map_while(move |x| { x.ok() }); }",
+        ] {
+            assert_eq!(kinds(R, text), ["read-dir-flatten"]);
+        }
+    }
+
+    #[test]
+    fn silent_else_does_not_recover_a_directory() {
+        for text in [
+            "fn digest() { loop { let Ok(d) = read_dir(p) else { continue }; } }",
+            "fn digest() { loop { if let Ok(d) = read_dir(p) {} else { break; } } }",
+            "fn digest() { if let Ok(d) = read_dir(p) {} else { return Ok(()); } }",
+            "fn digest() { if let Ok(d) = read_dir(p) {} else {} }",
+            "fn digest() { if let Ok(d) = read_dir(p) {} else { ( /* ignore */ ) } }",
+            "fn digest() { match read_dir(p) { Ok(d) => visit(d), Err(_) => (), } }",
+            "fn digest() { loop { match fs::read_dir(p) { Ok(d) => visit(d), Err(_) => continue } } }",
+            "fn digest() { match read_dir(p) { Ok(d) => visit(d), _ /* discard */ => {} } }",
+        ] {
+            assert_eq!(kinds(R, text), ["read-dir-discard"]);
         }
     }
 
@@ -322,6 +540,10 @@ mod tests {
             "fn digest() { read_dir(p).ok()?; }",
             "fn f() { quote!(Hasher::new()); read_dir(p).ok(); }",
             "fn digest() { quote! { read_dir(p).ok(); } }",
+            "fn digest() { quote!(read_dir(p)?).flatten(); }",
+            "fn digest() { wrap::<T>(read_dir(p)?).flatten(); }",
+            "fn digest() { match read_dir(p) { Ok(d) => visit(d), Err(e) => return Err(e) } }",
+            "fn digest() { match read_dir(p) { Ok(d) => visit(d), Err(e) => ().report(e) } }",
             "quote! { fn digest() { read_dir(p).ok(); } }",
             "fn a() { fn b() { digest(); } read_dir(p).ok(); }",
             "fn digest() { fn b() { read_dir(p).ok(); } }",
@@ -329,12 +551,19 @@ mod tests {
             "fn digest() { match e.file_type() { Ok(_) => {}, Err(e) => return Err(e) } }",
             "fn digest() { match m.file_type() { T { f: _ } => match x { _ /* other */ => {} } } }",
             "fn digest() { let it = read_dir(p)?; let it = items; it.flatten(); }",
+            "fn digest() { let mut it = read_dir(p)?; it = other; it.flatten(); }",
+            "fn digest() { let it = read_dir(p)?; obj.it.flatten(); }",
+            "fn digest() { let Ok(d) = read_dir(p) else { return Err(e) }; }",
+            "fn digest() { xs.filter_map(Result::ok); read_dir(p)?.filter_map(|e| other.ok()); }",
+            "fn digest() { read_dir(p)?.map(f).filter_map(Result::ok); }",
             "fn digest() { let ft = items; { let ft = e.file_type()?; } match ft { _ /* other */ => {} } }",
             "fn digest() { if let Ok(x) = wrap(read_dir(p)) {} wrap(read_dir(p)).flatten(); }",
             "fn digest() { if let Ok(x) = read_dir(p)?.next_entry() {} }",
             "fn digest() { if let Ok(d) = read_dir(p) {} else { return Err(error); } }",
             "fn digest() { read_dir(p)?.map(|e| [e.unwrap().path()]).flatten(); }",
             "fn digest() { match classify(e.file_type()?) { _ /* other */ => {} } }",
+            "fn digest() { let ft = e.file_type()?; match other == ft { true => {}, _ /* other */ => {} } }",
+            "fn digest() { let ft = e.file_type()?; let same = other == ft; match same { true => {}, _ /* other */ => {} } }",
             "fn digest() { match e.file_type()?.is_dir() { true => {}, _ /* other */ => {} } }",
             "fn digest() { match e.file_type()? { File => {}, _ /* other */ => return Err(error) } }",
             "fn digest() { match e.file_type()? { File => {}, _ /* other */ => { panic!() } } }",

@@ -2,6 +2,26 @@ use blaze_lint_defs::LintId;
 
 use super::check;
 
+#[test]
+fn overflow_uses_magnitude_and_unary_sign() {
+    for text in [
+        "fn f() { let x = 0x1_00_u8; }",
+        "fn f() { let x = 2_56u8; }",
+        "fn f() { let x = 0i8 - 128i8; }",
+        "fn f(xs: &[i8]) -> i8 { xs[0] - 128i8 }",
+        "fn f() { let x = 340282366920938463463374607431768211456_u128; }",
+    ] {
+        check("overflowing_literals", text, &[
+            "fn f() { let x = 0xff_u8; }",
+            "fn f() { let x = -1_28i8; }",
+            "fn f() -> i8 { return -128i8; }",
+            "fn f() -> i8 { #[cfg(all())] -128i8 }",
+            "fn f() -> i8 { #![cfg(all())] -128i8 }",
+            "fn f() { let x = 340282366920938463463374607431768211455_u128; }",
+        ]);
+    }
+}
+
 macro_rules! cases {
     ($($name:ident: $yes:expr, [$($no:expr),+ $(,)?];)+) => {
         pub(super) const COVERED: &[LintId] = &[$(LintId::named(stringify!($name))),+];

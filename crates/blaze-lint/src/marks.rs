@@ -214,6 +214,19 @@ impl RootMarks {
     /// are passed over; the first token that does not start an inner attribute ends the read.
     /// An attribute this does not know (`#![feature(..)]`, `#![cfg_attr(..)]`) marks nothing.
     pub fn read(text: &str) -> RootMarks {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        // A script's shebang is outside the token stream. Distinguish it from #![..]
+        // even when whitespace or a comment separates the bang from the bracket.
+        let text = if let Some(rest) = text.strip_prefix("#!") {
+            let mut tokens = Sig { text: rest, pos: 0, tokens: tokenize(rest, FrontmatterAllowed::No, Cpu::BASELINE) };
+            if matches!(tokens.next(), Some((TokenKind::OpenBracket, _))) {
+                text
+            } else {
+                text.split_once('\n').map_or("", |(_, tail)| tail)
+            }
+        } else {
+            text
+        };
         let mut marks = RootMarks::NONE;
         let mut sig = Sig { text, pos: 0, tokens: tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) }.peekable();
         // Bounded: each turn reads one inner attribute of the text, or ends the loop.
@@ -380,7 +393,7 @@ impl RootMarks {
                 Some("edition") if edition_mark(sig) => self.blaze_edition = true,
                 Some("edition") => {}
                 Some("trust") if peek_is(sig, TokenKind::OpenParen) => {
-                    if trust_unsafe(sig) {
+                    if trust_unsafe(sig) && peek_is(sig, TokenKind::CloseBracket) {
                         self.trust_unsafe = true;
                     }
                 }
@@ -452,31 +465,41 @@ impl OwnHeads {
     }
 }
 
-/// The rest of a `use` up to its `;`: the IO module names it imports as leaves (a name before
-/// `,`, `}`, `;` or `as`), when its root is not `std`.
+/// A grouped import may mix roots. Remember the depth where each root starts,
+/// so a sibling of `std::fs` cannot make it a crate import. Only the local name
+/// after `as` is bound.
 fn own_imports(sig: &mut Peekable<Sig<'_>>, bit: &impl Fn(&str) -> u8) -> u8 {
     let mut bits = 0u8;
-    let mut root: Option<bool> = None;
+    let mut root: Option<(usize, bool)> = None;
+    let mut depth = 0usize;
     let mut last: Option<&str> = None;
-    // Bounded: each turn takes one token of the text, to the `use`'s `;` at most.
-    while let Some((kind, word)) = sig.next() {
-        let leaf_end = matches!(kind, TokenKind::Comma | TokenKind::CloseBrace | TokenKind::Semi)
-            || (kind == TokenKind::Ident && word == "as");
-        if leaf_end && let Some(name) = last.take() {
-            bits |= bit(name);
-        }
-        match kind {
-            TokenKind::Semi => break,
-            TokenKind::Ident if word != "as" => {
-                if root.is_none() {
-                    root = Some(word == "std");
+    for (kind, word) in sig {
+        if matches!(kind, TokenKind::Comma | TokenKind::CloseBrace | TokenKind::Semi) {
+            if let Some((start, std)) = root {
+                if !std {
+                    if let Some(name) = last {
+                        bits |= bit(name);
+                    }
                 }
-                last = Some(word);
+                if start >= depth {
+                    root = None;
+                }
             }
-            _ => last = None,
+            if kind == TokenKind::Semi {
+                break;
+            }
         }
+        if kind == TokenKind::Ident && word != "as" {
+            if root.is_none() {
+                root = Some((depth, word == "std"));
+            }
+            last = Some(word);
+        } else {
+            last = None;
+        }
+        depth = depth_of(kind, depth);
     }
-    if root == Some(true) { 0 } else { bits }
+    bits
 }
 
 /// The significant tokens of a text: whitespace and comments passed over, each with its text.
@@ -494,12 +517,14 @@ impl<'t> Iterator for Sig<'t> {
         loop {
             let token = self.tokens.next()?;
             let start = self.pos;
-            self.pos = start + token.len as usize;
-            match token.kind {
-                TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. } => continue,
-                TokenKind::Eof => return None,
-                kind => return Some((kind, self.text.get(start..self.pos).unwrap_or(""))),
+            self.pos = start.checked_add(token.len as usize)?;
+            if matches!(token.kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }) {
+                continue;
             }
+            if token.kind == TokenKind::Eof {
+                return None;
+            }
+            return Some((token.kind, self.text.get(start..self.pos)?));
         }
     }
 }
@@ -514,10 +539,12 @@ fn peek_is(sig: &mut Peekable<Sig<'_>>, kind: TokenKind) -> bool {
 
 /// `depth` after `kind`: one deeper for an opening bracket, one shallower for a closing one.
 fn depth_of(kind: TokenKind, depth: usize) -> usize {
-    match kind {
-        TokenKind::OpenBracket | TokenKind::OpenParen | TokenKind::OpenBrace => depth + 1,
-        TokenKind::CloseBracket | TokenKind::CloseParen | TokenKind::CloseBrace => depth.saturating_sub(1),
-        _ => depth,
+    if matches!(kind, TokenKind::OpenBracket | TokenKind::OpenParen | TokenKind::OpenBrace) {
+        depth + 1
+    } else if matches!(kind, TokenKind::CloseBracket | TokenKind::CloseParen | TokenKind::CloseBrace) {
+        depth.saturating_sub(1)
+    } else {
+        depth
     }
 }
 
@@ -549,13 +576,13 @@ fn blaze_path<'t>(sig: &mut Peekable<Sig<'t>>) -> Option<&'t str> {
 /// `= "<why>" ]` after a file mark's name: a string literal that says something, then the
 /// attribute's `]` (left for the caller).
 fn mark_reason(sig: &mut Peekable<Sig<'_>>) -> bool {
-    if !next_is(sig, TokenKind::Eq) {
+    if !peek_is(sig, TokenKind::Eq) {
         return false;
     }
-    match sig.next() {
-        Some((TokenKind::Literal { .. }, value)) => crate::engine::says_something(value) && peek_is(sig, TokenKind::CloseBracket),
-        _ => false,
-    }
+    sig.next();
+    let Some(&(TokenKind::Literal { .. }, value)) = sig.peek() else { return false };
+    sig.next();
+    crate::engine::says_something(value) && peek_is(sig, TokenKind::CloseBracket)
 }
 
 /// The quoted version in a Blaze edition attribute. Leave the closing bracket to the caller.
@@ -577,24 +604,25 @@ fn edition_mark(sig: &mut Peekable<Sig<'_>>) -> bool {
 /// `deny`, `forbid`): the rules of the `blaze::` lints named, as bits; the list read up to and
 /// with its `)`.
 fn lint_list(sig: &mut Peekable<Sig<'_>>) -> u128 {
+    sig.next(); // The caller checked the opening parenthesis.
     let mut bits = 0;
-    let mut depth = 0usize;
-    // Bounded: each turn takes one token of the text.
+    let mut depth = 1usize;
+    let mut at_start = true;
     while let Some((kind, word)) = sig.next() {
         depth = depth_of(kind, depth);
         if depth == 0 {
-            return bits;
+            return if kind == TokenKind::CloseParen && peek_is(sig, TokenKind::CloseBracket) { bits } else { 0 };
         }
-        if depth == 1
-            && kind == TokenKind::Ident
-            && word == "blaze"
-            && let Some(name) = blaze_path(sig)
-            && let Some(rule) = Rule::from_lint(name)
-        {
-            bits |= rule.bit();
+        if at_start && kind == TokenKind::Ident && word == "blaze" {
+            if let Some(rule) = blaze_path(sig).and_then(Rule::from_lint) {
+                if matches!(sig.peek(), Some(&(TokenKind::Comma | TokenKind::CloseParen, _))) {
+                    bits |= rule.bit();
+                }
+            }
         }
+        at_start = depth == 1 && kind == TokenKind::Comma;
     }
-    bits
+    0
 }
 
 /// `(unsafe, reason = "..")` after `blaze::trust`: consumes from `(` through its matching `)`,
@@ -602,48 +630,71 @@ fn lint_list(sig: &mut Peekable<Sig<'_>>) -> u128 {
 /// and well-formed.
 fn trust_unsafe(sig: &mut Peekable<Sig<'_>>) -> bool {
     let Some((TokenKind::OpenParen, _)) = sig.next() else { return false };
-    let mut depth = 1usize;
     let mut has_unsafe = false;
     let mut has_reason = false;
-    let mut bad = false;
-    // Bounded: each turn consumes one token of the text until the matching `)`.
-    while depth > 0 {
-        let Some((kind, word)) = sig.next() else { return false };
-        if depth == 1 && kind == TokenKind::CloseParen {
-            return !bad && has_unsafe && has_reason;
+    // Parse exactly the same two arguments as the engine's item-level trust.
+    // On an error leave the iterator past the group so later marks still apply.
+    while let Some(&(kind, word)) = sig.peek() {
+        if kind == TokenKind::CloseParen {
+            sig.next();
+            return has_unsafe && has_reason;
         }
-        if depth == 1 && kind == TokenKind::Ident {
-            if word == "unsafe" {
-                if matches!(sig.peek(), Some(&(TokenKind::Comma | TokenKind::CloseParen, _))) {
-                    has_unsafe = true;
-                } else {
-                    bad = true;
-                }
-                continue;
+        if kind == TokenKind::Ident && word == "unsafe" && !has_unsafe {
+            sig.next();
+            has_unsafe = true;
+        } else if kind == TokenKind::Ident && word == "reason" && !has_reason {
+            sig.next();
+            if !peek_is(sig, TokenKind::Eq) {
+                break;
             }
-            if word == "reason" {
-                if peek_is(sig, TokenKind::Eq) {
-                    sig.next();
-                    if matches!(sig.peek(), Some(&(TokenKind::Literal { .. }, _))) {
-                        if let Some((_, val)) = sig.next() {
-                            if crate::engine::says_something(val)
-                                && matches!(sig.peek(), Some(&(TokenKind::Comma | TokenKind::CloseParen, _)))
-                            {
-                                has_reason = true;
-                            } else {
-                                bad = true;
-                            }
-                        }
-                    } else {
-                        bad = true;
-                    }
-                } else {
-                    bad = true;
-                }
-                continue;
+            sig.next();
+            let Some(&(TokenKind::Literal { .. }, val)) = sig.peek() else { break };
+            if !crate::engine::says_something(val) {
+                break;
             }
+            sig.next();
+            has_reason = true;
+        } else {
+            break;
         }
-        depth = depth_of(kind, depth);
+        if peek_is(sig, TokenKind::Comma) {
+            sig.next();
+        } else if !peek_is(sig, TokenKind::CloseParen) {
+            break;
+        }
     }
+    close(sig, 1);
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{OwnHeads, RootMarks, Rule};
+
+    #[test]
+    fn malformed_trust_never_grants_crate_wide_exemption() {
+        for attr in [
+            r#"#![blaze::trust(unsafe, unsafe, reason = "ffi")]"#,
+            r#"#![blaze::trust(extra, unsafe, reason = "ffi")]"#,
+            r#"#![blaze::trust(unsafe, reason = "ffi") junk]"#,
+            r#"#![blaze::trust(unsafe, reason = "ffi", reason = "again")]"#,
+        ] {
+            assert!(!RootMarks::read(attr).trust_unsafe);
+        }
+        assert!(RootMarks::read(r#"#![blaze::trust(reason = "ffi", unsafe,)]"#).trust_unsafe);
+    }
+
+    #[test]
+    fn leading_script_and_bad_mark_do_not_hide_later_denies() {
+        let src = "\u{feff}#!/usr/bin/env script\n#![blaze::spelling_table]\n#![deny(blaze::workspace_unsafe)]";
+        assert!(RootMarks::read(src).denies(Rule::WorkspaceUnsafe));
+        assert!(!RootMarks::read("#![deny(other::blaze::workspace_unsafe)]").denies(Rule::WorkspaceUnsafe));
+    }
+
+    #[test]
+    fn imports_only_bind_their_local_name_and_keep_distinct_roots() {
+        assert_eq!(OwnHeads::read("use crate::fs as local_fs;"), OwnHeads::NONE);
+        assert_eq!(OwnHeads::read("use {crate::x, std::{fs, io}, core::net};"), OwnHeads::read("use core::net;"));
+        assert_eq!(OwnHeads::read("use {std::fs, crate::local as io};"), OwnHeads::read("mod io;"));
+    }
 }

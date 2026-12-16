@@ -16,10 +16,6 @@
 //! for T` would overlap `impl AnyIn<A> for Vec<T, A>` at `A = Global`. The leaf types are
 //! listed; a type of a user's that draws with no allocator is made one with
 //! [`any_in_by_any!`](crate::any_in_by_any).
-//!
-//! Known gap: under `edge-first` a text drawn here is `Tape::char`s in `Tape::vec`'s list, not
-//! `edge_text`'s shapes (those write into a global `String`); a text drawn with `Any` there may
-//! take other choices than the same tape gives here.
 
 use core::alloc::Allocator;
 
@@ -105,12 +101,11 @@ impl<A: Allocator + Clone, T: AnyIn<A>> AnyIn<A> for blaze_own::Vec<T, A> {
     }
 }
 
-/// Up to [`LONGEST`] characters of `Tape::char`, each its own span: `Tape::text`'s choices
-/// without `edge-first` (the module's known gap).
+/// Up to [`LONGEST`] characters, with the same shapes and spans as `Tape::text`.
 impl<A: Allocator> AnyIn<A> for blaze_own::String<A> {
     fn any_in(tape: &Tape, label: &'static str, alloc: A) -> blaze_own::String<A> {
         let mut out = blaze_own::String::new_in(alloc);
-        let _shape: Vec<()> = tape.vec(0..=LONGEST, label, |tape| out.push(tape.char(label)));
+        tape.text_into(0..=LONGEST, label, &mut out);
         out
     }
 }

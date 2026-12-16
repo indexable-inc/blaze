@@ -472,6 +472,30 @@ fn nat_spec_equations_cannot_be_instantiated_outside_their_domain() {
 }
 
 #[test]
+fn spec_termination_charges_the_walk_even_without_obligations() {
+    check_specs(|ir, env, alloc| {
+        let f = ir.add_func("constant", FuncArity::ZERO, alloc)?;
+        let zero = ir.const_int(0, alloc)?;
+        let def = env.add_spec_def(ir, f, &[], IntSort::Int, zero, None, alloc)?;
+        // The cycle walk visits the constant and the exit marker. The body
+        // walk still needs a step even though it produces no obligations.
+        for fuel in [0u32, 2] {
+            let budget = ProveBudget::from_fuel(u64::from(fuel), 0);
+            assert_eq!(
+                verify_spec_def_termination(ir, def, env, budget, alloc).map(|v| v.free(alloc)),
+                Err(VerifyError::StepBudgetExhausted { used: fuel, limit: fuel }),
+            );
+        }
+        let result = LinearGuard::new(
+            verify_spec_def_termination(ir, def, env, ProveBudget::from_fuel(3, 0), alloc)?,
+            |v: SpecVerdict<'_>| v.free(alloc),
+        );
+        assert!(result.verdict.is_proved());
+        Ok(())
+    });
+}
+
+#[test]
 fn mutually_recursive_specs_are_rejected_before_unfolding() {
     check_specs(|ir, env, alloc| {
         let param = ir.add_var("n", IntSort::Nat, alloc)?;
@@ -596,6 +620,47 @@ fn unbounded_inductive_while_loop_proved() {
         // Base case + inductive step + index check + postcondition = 4 VCs.
         assert_eq!(proof.vc_count(), 4);
     });
+}
+
+#[test]
+fn loop_havoc_keeps_values_outside_the_entry_domain() {
+    let checked = run_leak_checked(|alloc| {
+        let mut ir = LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), |x: VerifyIr<'_>| {
+            x.free(alloc);
+        });
+        let i = ir.add_var("i", IntSort::Nat, alloc)?;
+        let index = ir.var(i, alloc)?;
+        let zero = ir.const_int(0, alloc)?;
+        let minus_one = ir.const_int(-1, alloc)?;
+        let pre = ir.eq(index, zero, alloc)?;
+        let invariant = ir.ge(index, minus_one, alloc)?;
+        let nonnegative = ir.ge(index, zero, alloc)?;
+        let step = ir.assign(i, minus_one, alloc)?;
+
+        // The first iteration sets i = -1. Check both the exit state and
+        // the next iteration when the loop continues.
+        let exit = ir.while_loop(invariant, nonnegative, step, alloc)?;
+        let check = ir.assert_stmt(nonnegative, 123, alloc)?;
+        let body = ir.seq(&[check, step], alloc)?;
+        let truth = ir.pred_true(alloc)?;
+        let repeat = ir.while_loop(invariant, truth, body, alloc)?;
+        for (stmt, post, kind) in [
+            (exit, nonnegative, VcKind::Postcondition),
+            (repeat, truth, VcKind::Assertion { label: 123 }),
+        ] {
+            let contract = ir.make_contract("loop_domain", pre, post, stmt, alloc)?;
+            let verdict = LinearGuard::new(
+                verify_contract(&mut ir, &contract, alloc)?,
+                |v: Verdict<'_>| v.free(alloc),
+            );
+            assert!(matches!(&*verdict,
+                Verdict::Counterexample { failing_vc: Some(vc), model, .. }
+                    if vc.kind == kind && ir.eval_pred(vc.pred, model) == Some(false)
+            ), "{:?}", &*verdict);
+        }
+        Ok::<_, VerifyError>(())
+    });
+    assert_eq!(checked, Ok(()));
 }
 
 #[test]

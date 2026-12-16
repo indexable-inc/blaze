@@ -37,10 +37,11 @@ use crate::text::{self, TextError};
 
 /// The version of the draws a tape is read by. A tape is a list of choices; what a choice means
 /// is the primitives' business, so a tape kept under one version can draw other values under
-/// another. 1 is the draws of today; 2 is the edge-first draws (pieces S1 and S2, behind the
-/// cargo feature `edge-first`). It is the `v<n>` a kept line is written with, its tape's format:
-/// a line of another version is not replayed but refused by name ([`KeptRefusal`]).
-pub const PRIMITIVES: u32 = if cfg!(feature = "edge-first") { 2 } else { 1 };
+/// another. Plain v4 and edge-first v3 correct signed `tiny_cap` scaling. In v1 and v2,
+/// doubling a positive signed minimum could draw the maximum instead. Edge-first v3 also
+/// makes `AnyIn` strings draw the same shape choice as `Tape::text`. Other versions are
+/// refused by name ([`KeptRefusal`]).
+pub const PRIMITIVES: u32 = if cfg!(feature = "edge-first") { 3 } else { 4 };
 
 /// The name of the file a crate keeps its lines in, beside its `Cargo.toml`.
 pub const FILE_NAME: &str = "sim-kept.tapes";
@@ -638,9 +639,11 @@ fn replay<O: Outcome>(
                     problem: LineProblem::Tape(error),
                 })
             })?;
-            // A kept tape runs alone, so a point it does not reach is no failure of it.
+            // A replay is one case. Search waives reach for it, and only the following
+            // full run can enforce variation across passing cases.
             let given = Given { seed: None, seeds: None, tape: Some(tape) };
-            let verdict = search(config.clone().must_reach(&[]).given(given), &mut *body);
+            let single = config.clone().observe(crate::ObserveMode::Observe).given(given);
+            let verdict = search(single, &mut *body);
             if !matches!(verdict, Verdict::Passed(_)) {
                 return Err(KeptFailed::Replay(ReplayFailed {
                     case,
@@ -654,6 +657,17 @@ fn replay<O: Outcome>(
         let refused = say_replayed(file, test, of, versions);
         Ok(Replayed { kept: of, refused })
     })
+}
+
+#[test]
+fn kept_replay_precedes_variation_enforcement() {
+    let at = Location::caller();
+    let path = with_test_name(|name| Test { name, at }.to_string());
+    let text = format!("{path} v{PRIMITIVES} 1").leak();
+    let config = Config::cases(10).observe(crate::ObserveMode::Enforce);
+    let mut body = |tape: &Tape| assert_eq!(tape.next_u64("value"), 1);
+    let result = replay(&config, File::new(text, "test"), at, Versions::This, &mut body);
+    assert!(matches!(result, Ok(Replayed { kept: 1, refused: 0 })));
 }
 
 /// Prints the line of a test's kept tapes that all passed.

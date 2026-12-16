@@ -6,7 +6,7 @@ use blaze_own::cap::CompactVec;
 use blaze_own::{Alloc, BrandedAlloc, LinearGuard, TextHead};
 use blaze_verify::{
     BodyDigest, CmpOp, ProofDb, ProofDbError, ProofHint, ProofKey, ProofKernel, ProveBudget,
-    SpecDigest, SpecEnv, VcKind, Verdict, VerifyError, VerifyIr, VerifyLimits,
+    SpecDigest, SpecEnv, UnfoldFuel, VcKind, Verdict, VerifyError, VerifyIr, VerifyLimits,
     verify_contract_with_specs, verify_spec_def_termination,
 };
 pub use blaze_verify::ir::FnMode;
@@ -183,7 +183,7 @@ impl<'src, 'id> Session<'_, '_, 'src, 'id, '_> {
         let a = self.alloc;
         let mut calls = guard(CompactVec::new(), *a.alloc());
         let stmt = lower::Lower {
-            ir: self.ir, env, module, symbols: self.symbols, owner, params: body.params,
+            ir: self.ir, env, module, symbols: self.symbols, owner, params: body.params, width,
             vars: params, calls: &mut calls.0, alloc: a,
         }.stmt(body.mode, &body.body, 0)?;
         let mut digests = guard(CompactVec::new(), *a.alloc());
@@ -193,11 +193,6 @@ impl<'src, 'id> Session<'_, '_, 'src, 'id, '_> {
             let contract = env.lemma_contract(callee).ok_or(invalid)?;
             lower::push(&mut digests.0, contract.contract_digest, *a.alloc())?;
             if target != index {
-                // An integer lemma such as x + 1 > x need not hold in a wrapping caller.
-                let dependency = module.bodies.get(target).ok_or(invalid)?;
-                if width.is_some() && dependency.bit_width()? != width {
-                    return Err(VerificationError::InvalidCall(TextHead::of(dependency.name)));
-                }
                 if matches!(self.visits.get(target), Some(Visit::Visiting)) {
                     return Err(VerifyError::MutualRecursionUnsupported {
                         func_a: owner, func_b: callee,
@@ -269,31 +264,16 @@ impl<'src, 'id> Session<'_, '_, 'src, 'id, '_> {
         &mut self, contract: &blaze_verify::FnContract, width: BvWidth,
         report: &mut ObligationReport<'_>,
     ) -> Result<(), VerificationError> {
-        use crate::prove_command::{ObligationKind, ProveStatus};
-        use blaze_verify::UnfoldFuel;
         let a = self.alloc;
         let vcs = blaze_verify::vc::generate_vcs_with_specs(self.ir, contract, self.env, a)?;
         let vcs = LinearGuard::new(vcs, |v: blaze_verify::VcSet<'id>| v.free(a));
         for vc in vcs.obligations() {
-            let answer = prove_verify_pred_bv_lrat(
-                report.name, ObligationKind::Contract, self.ir, vc.pred, self.env,
+            let failure = bitvector_failure(
+                report.name, self.ir, vc.pred, self.env,
                 // A successful integer proof unfolds each VC at least once.
                 // Keep BV dependencies within that same certificate key.
                 UnfoldFuel::One, width, self.budget, a,
             );
-            let failure = match answer.status {
-                ProveStatus::Proved if answer.round_trip_verified => None,
-                ProveStatus::Refuted =>
-                    Some(VerificationOutcome::Counterexample),
-                ProveStatus::Open | ProveStatus::Refused |
-                ProveStatus::Vacuous | ProveStatus::Proved => {
-                    Some(VerificationOutcome::Unknown(answer.hint.unwrap_or_else(||
-                        ProofHint::opaque_operation(
-                            "fixed-width verification", "Provide a homogeneous word-width obligation with a replayable proof.",
-                        )
-                    )))
-                }
-            };
             if let Some(outcome) = failure {
                 report.outcome = outcome;
                 report.failing_vc = Some(vc.kind);
@@ -314,7 +294,7 @@ impl<'src, 'id> Session<'_, '_, 'src, 'id, '_> {
     fn lookup(
         &mut self, contract: &blaze_verify::FnContract, key: impl Fn(&[SpecDigest]) -> ProofKey,
     ) -> Result<Option<ProofKey>, VerificationError> {
-        use blaze_verify::{StepBudget, UnfoldFuel, instantiate_spec_definitions};
+        use blaze_verify::{StepBudget, instantiate_spec_definitions};
         if self.db.is_empty() { return Ok(None); }
         let cached = |k| self.db.get(k)
             .filter(|c| c.witness_kind_tag() == blaze_verify::witness_tags::CONTRACT)
@@ -342,20 +322,62 @@ impl<'src, 'id> Session<'_, '_, 'src, 'id, '_> {
     }
 }
 
+fn bitvector_failure<'id>(
+    name: &str, ir: &mut VerifyIr<'id>, pred: blaze_verify::PredId, env: &SpecEnv<'id>,
+    fuel: UnfoldFuel, width: BvWidth, budget: ProveBudget, alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Option<VerificationOutcome> {
+    use crate::prove_command::{ObligationKind, ProveStatus};
+    let answer = prove_verify_pred_bv_lrat(
+        name, ObligationKind::Contract, ir, pred, env, fuel, width, budget, alloc,
+    );
+    match answer.status {
+        ProveStatus::Proved if answer.round_trip_verified => None,
+        ProveStatus::Refuted => Some(VerificationOutcome::Counterexample),
+        ProveStatus::Open | ProveStatus::Refused | ProveStatus::Vacuous | ProveStatus::Proved =>
+            Some(VerificationOutcome::Unknown(answer.hint.unwrap_or_else(||
+                ProofHint::opaque_operation(
+                    "fixed-width verification", "Provide a homogeneous word-width obligation with a replayable proof.",
+                )
+            ))),
+    }
+}
+
+impl BvWidth {
+    #[blaze::pure]
+    fn signature(
+        params: &[VerificationParam<'_>], result: Option<VerificationSort>,
+    ) -> Result<Option<Self>, VerificationError> {
+        let mut selected = None;
+        for sort in params.iter().map(|param| param.sort).chain(result) {
+            // Every arithmetic node is lowered in one domain. Boolean terms
+            // have the same 0/1 representation in either domain.
+            let domain = match sort {
+                VerificationSort::Bool => continue,
+                VerificationSort::Bv { width, signed } =>
+                    Some(Self::new(width, signed).ok_or(VerificationError::InvalidSort(sort))?),
+                VerificationSort::Int | VerificationSort::Nat | VerificationSort::I64 |
+                VerificationSort::U64 | VerificationSort::Range { .. } => None,
+            };
+            if selected.is_some_and(|prior| prior != domain) {
+                return Err(VerificationError::InvalidSort(sort));
+            }
+            selected = Some(domain);
+        }
+        Ok(selected.flatten())
+    }
+}
+
 impl VerificationBody<'_> {
     #[blaze::pure]
     fn bit_width(&self) -> Result<Option<BvWidth>, VerificationError> {
-        let mut selected = None;
-        for param in self.params {
-            if let VerificationSort::Bv { width, signed } = param.sort {
-                let bv = BvWidth::new(width, signed).ok_or(VerificationError::InvalidSort(param.sort))?;
-                if selected.is_some_and(|prior| prior != bv) {
-                    return Err(VerificationError::InvalidSort(param.sort));
-                }
-                selected = Some(bv);
-            }
-        }
-        Ok(selected)
+        BvWidth::signature(self.params, None)
+    }
+}
+
+impl VerificationSpecFn<'_> {
+    #[blaze::pure]
+    fn bit_width(&self) -> Result<Option<BvWidth>, VerificationError> {
+        BvWidth::signature(self.params, Some(self.result_sort))
     }
 }
 
@@ -379,6 +401,19 @@ pub fn prove_verification_module<'src, 'id>(
         result.free(alloc);
         if outcome != VerificationOutcome::Verified {
             return Err(VerificationError::Termination { name: TextHead::of(spec.name), outcome });
+        }
+        // Wrapping can change both the branch that recurses and the rank.
+        // Keep all definitions opaque until their termination is established.
+        if let Some(width) = spec.bit_width()? {
+            let vcs = blaze_verify::generate_spec_termination_vcs(&mut ir, def, &env, alloc)?;
+            let vcs = LinearGuard::new(vcs, |v: blaze_verify::VcSet<'id>| v.free(alloc));
+            for vc in vcs.obligations() {
+                if let Some(outcome) = bitvector_failure(
+                    spec.name, &mut ir, vc.pred, &env, UnfoldFuel::Zero, width, budget, alloc,
+                ) {
+                    return Err(VerificationError::Termination { name: TextHead::of(spec.name), outcome });
+                }
+            }
         }
     }
     let mut visits = guard(CompactVec::new(), *alloc.alloc());

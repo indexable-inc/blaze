@@ -1,7 +1,7 @@
 //! Resolve declarations before bodies so both spec and lemma references may point forward.
 
 use super::{
-    FnMode, VerificationError as Error, VerificationExpr as Expr, VerificationModule,
+    BvWidth, FnMode, VerificationError as Error, VerificationExpr as Expr, VerificationModule,
     VerificationParam, VerificationPred as Pred, VerificationSort as Sort, VerificationStmt as Stmt,
 };
 use blaze_own::{Alloc, BrandedAlloc, TextHead, cap::{BTreeMap, CompactVec}};
@@ -44,8 +44,8 @@ pub(super) fn symbol(index: usize) -> Result<FuncSymId, Error> {
 
 #[derive(Clone, Copy)]
 pub(super) enum Binding {
-    Function(FuncSymId),
-    Body(usize),
+    Function(FuncSymId, Option<BvWidth>),
+    Body(usize, Option<BvWidth>),
 }
 
 pub(super) type Symbols<'src> = BTreeMap<&'src str, Binding>;
@@ -55,21 +55,21 @@ pub(super) fn declare<'id, 'src>(
     symbols: &mut Symbols<'src>,
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<(), Error> {
-    let declarations = module.specs.iter().map(|s| (s.name, s.params))
-        .chain(module.bodies.iter().map(|b| (b.name, b.params)));
-    for (index, (name, params)) in declarations.clone().enumerate() {
+    let declarations = module.specs.iter().map(|s| (s.name, s.params, s.bit_width()))
+        .chain(module.bodies.iter().map(|b| (b.name, b.params, b.bit_width())));
+    for (index, (name, params, width)) in declarations.clone().enumerate() {
         let count = params.len();
         let arity = u8::try_from(count).map_err(|_| VerifyError::TooManyArguments { count })?;
         let func = ir.add_func(name, FuncArity::new(arity), alloc)?;
         let binding = match index.checked_sub(module.specs.len()) {
-            Some(i) => Binding::Body(i),
-            None => Binding::Function(func),
+            Some(i) => Binding::Body(i, width?),
+            None => Binding::Function(func, width?),
         };
         let prior = with alloc = *alloc.alloc() { symbols.try_insert(name, binding) }
             .map_err(|_| VerifyError::AllocFailure)?;
         if prior.is_some() { return Err(Error::DuplicateName(TextHead::of(name))); }
     }
-    for (index, (name, params)) in declarations.enumerate() {
+    for (index, (name, params, width)) in declarations.enumerate() {
         let owner = symbol(index)?;
         let mut vars = guard(CompactVec::new(), *alloc.alloc());
         for (i, param) in params.iter().enumerate() {
@@ -81,6 +81,7 @@ pub(super) fn declare<'id, 'src>(
         }
         let mut calls = guard(CompactVec::new(), *alloc.alloc());
         let mut cx = Lower {
+            width: width?,
             ir, env, module, symbols, owner, params, vars: vars.0.as_slice(), calls: &mut calls.0, alloc,
         };
         if let Some(spec) = module.specs.get(index) {
@@ -102,6 +103,7 @@ pub(super) fn declare<'id, 'src>(
 }
 
 pub(super) struct Lower<'s, 'items, 'src, 'id, 'a> {
+    pub width: Option<BvWidth>,
     pub ir: &'s mut VerifyIr<'id>,
     pub env: &'s SpecEnv<'id>,
     pub module: &'s VerificationModule<'items, 'src>,
@@ -159,14 +161,17 @@ impl<'src, 'id, 'a> Lower<'_, '_, 'src, 'id, 'a> {
                 // A symbol without a definition stays uninterpreted. The
                 // solver can use congruence but cannot invent an equation.
                 let sym = match self.symbols.get(callee).copied() {
-                    Some(Binding::Body(_)) => return Err(Error::InvalidCall(TextHead::of(callee))),
-                    Some(Binding::Function(f)) => f,
+                    Some(Binding::Body(..)) => return Err(Error::InvalidCall(TextHead::of(callee))),
+                    Some(Binding::Function(f, width)) => {
+                        if width != self.width { return Err(Error::InvalidCall(TextHead::of(callee))); }
+                        f
+                    }
                     None => {
                         let count = args.len();
                         let n = u8::try_from(count).map_err(|_| VerifyError::TooManyArguments { count })?;
                         let f = self.ir.add_func(callee, FuncArity::new(n), a)?;
                         let prior = with alloc = *a.alloc() {
-                            self.symbols.try_insert(callee, Binding::Function(f))
+                            self.symbols.try_insert(callee, Binding::Function(f, self.width))
                         }.map_err(|_| VerifyError::AllocFailure)?;
                         if prior.is_some() { return Err(Error::DuplicateName(TextHead::of(callee))); }
                         f
@@ -261,10 +266,11 @@ impl<'src, 'id, 'a> Lower<'_, '_, 'src, 'id, 'a> {
             }
             Stmt::ProofCall { callee, args, is_recursive, label } => {
                 let missing = || Error::InvalidCall(TextHead::of(callee));
-                let Some(Binding::Body(index)) = self.symbols.get(callee).copied() else {
+                let Some(Binding::Body(index, width)) = self.symbols.get(callee).copied() else {
                     return Err(missing());
                 };
-                if self.module.bodies.get(index).ok_or_else(missing)?.mode != FnMode::Proof {
+                // A mathematical lemma such as x + 1 > x need not hold in a wrapping caller.
+                if width != self.width || self.module.bodies.get(index).ok_or_else(missing)?.mode != FnMode::Proof {
                     return Err(missing());
                 }
                 let sym = symbol(self.module.specs.len() + index)?;

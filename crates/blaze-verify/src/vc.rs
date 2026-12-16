@@ -403,12 +403,23 @@ pub fn generate_spec_termination_vcs<'id>(
     env: &crate::spec::SpecEnv<'id>,
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<VcSet<'id>, VerifyError> {
+    let max_steps = ir.limits().max_steps;
+    generate_spec_termination_vcs_budgeted(ir, def, env, max_steps, alloc)
+}
+
+pub(crate) fn generate_spec_termination_vcs_budgeted<'id>(
+    ir: &mut VerifyIr<'id>,
+    def: crate::spec::SpecDef,
+    env: &SpecEnv<'id>,
+    max_steps: u32,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+) -> Result<VcSet<'id>, VerifyError> {
     if env.spec_def(def.symbol) != Some(def) {
         return Err(VerifyError::InvalidSpecDef { func: def.symbol });
     }
-    env.check_no_mutual_recursion(ir, alloc)?;
     let limits = ir.limits();
-    let mut budget = StepBudget::new(limits.max_steps);
+    let mut budget = StepBudget::new(max_steps.min(limits.max_steps));
+    env.check_no_mutual_recursion_budgeted(ir, &mut budget, alloc)?;
     let mut vc_gen = VcGen {
         env: None,
         caller: None,
@@ -449,20 +460,20 @@ pub fn generate_spec_termination_vcs<'id>(
                 (Node::Pred(cond), depth + 1, path),
             ]).map_err(|_| VerifyError::AllocFailure)?;
         } else {
-            if let (Node::Expr(id), Some(Expr::App { func, args_start, args_len })) = (node, expr)
-                && func == def.symbol
-            {
-                vc_gen.recursive_edge(
-                    RecursiveEdge {
-                        callee: func,
-                        args_start,
-                        args_len,
-                        label: id.0.saturating_add(1),
-                        path,
-                    },
-                    &mut obs,
-                    alloc,
-                )?;
+            if let (Node::Expr(id), Some(Expr::App { func, args_start, args_len })) = (node, expr) {
+                if func == def.symbol {
+                    vc_gen.recursive_edge(
+                        RecursiveEdge {
+                            callee: func,
+                            args_start,
+                            args_len,
+                            label: id.0.saturating_add(1),
+                            path,
+                        },
+                        &mut obs,
+                        alloc,
+                    )?;
+                }
             }
             node.children(vc_gen.ir, depth, |child, level| {
                 work.try_push((child, level, path)).map_err(|_| VerifyError::AllocFailure)
@@ -577,10 +588,10 @@ impl<'a, 'id> VcGen<'a, 'id> {
         let mut domain = self.ir.le(zero, call_mu, alloc)?;
         // In proof bodies CallRequires already checks argument domains. A spec
         // has no such statement, so require closure on the recursive edge here.
-        if self.caller.is_none()
-            && let Some(valid) = argument_domain(self.ir, self.params, args_start, args_len, alloc)?
-        {
-            domain = self.ir.and(domain, valid, alloc)?;
+        if self.caller.is_none() {
+            if let Some(valid) = argument_domain(self.ir, self.params, args_start, args_len, alloc)? {
+                domain = self.ir.and(domain, valid, alloc)?;
+            }
         }
         for (kind, goal) in [
             (VcKind::RecursiveDecrease { callee, label }, decreases),
@@ -805,7 +816,9 @@ impl<'a, 'id> VcGen<'a, 'id> {
                 self.collect_modified_vars(body, &mut modified, 0, scratch_alloc)?;
 
                 // 2. Synthesize fresh havoc variables for an arbitrary iteration (`v_iter`)
-                //    and for arbitrary loop exit (`v_exit`).
+                //    and for arbitrary loop exit (`v_exit`). Assignment substitutes
+                //    mathematical integers without enforcing the entry sort. Only
+                //    bounds established by the invariant survive a loop back edge.
                 let mut iter_map: OwnVec<(VarId, ExprId), Alloc<'alloc>> =
                     OwnVec::new_in(scratch_alloc);
                 let mut exit_map: OwnVec<(VarId, ExprId), Alloc<'alloc>> =
@@ -813,11 +826,11 @@ impl<'a, 'id> VcGen<'a, 'id> {
                 let mut m = 0;
                 while m < modified.len() {
                     let v = modified[m];
-                    let v_iter = self.ir.add_synthetic_var(v, "_iter", alloc)?;
+                    let v_iter = self.ir.add_synthetic_var(v, IntSort::Int, "_iter", alloc)?;
                     let v_iter_e = self.ir.var(v_iter, alloc)?;
                     iter_map.try_push((v, v_iter_e)).map_err(|_| VerifyError::AllocFailure)?;
 
-                    let v_exit = self.ir.add_synthetic_var(v, "_exit", alloc)?;
+                    let v_exit = self.ir.add_synthetic_var(v, IntSort::Int, "_exit", alloc)?;
                     let v_exit_e = self.ir.var(v_exit, alloc)?;
                     exit_map.try_push((v, v_exit_e)).map_err(|_| VerifyError::AllocFailure)?;
                     m += 1;
@@ -1426,8 +1439,9 @@ pub fn bind_mut_borrow_prophecy<'id>(
     owner: VarId,
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<ProphecyHandle, VerifyError> {
-    let current = ir.add_synthetic_var(owner, "_cur", alloc)?;
-    let prophecy = ir.add_synthetic_var(owner, "_proph", alloc)?;
+    let sort = ir.var_info(owner)?.sort;
+    let current = ir.add_synthetic_var(owner, sort, "_cur", alloc)?;
+    let prophecy = ir.add_synthetic_var(owner, sort, "_proph", alloc)?;
     Ok(ProphecyHandle { owner, current, prophecy })
 }
 

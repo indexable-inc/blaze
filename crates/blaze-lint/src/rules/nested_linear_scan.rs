@@ -16,7 +16,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::NestedLinearScan,
     name: "nested-linear-scan",
     lint: "nested_linear_scan",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
@@ -31,6 +31,9 @@ pub(crate) const RULE: Module = Module {
 };
 
 struct Body<'u> {
+    // Closures inherit the enclosing function's bindings. Nested fn items cannot capture them.
+    function: usize,
+    name: Option<&'u str>,
     previous: Option<usize>,
     visible: core::ops::Range<usize>,
     owner: Option<&'u str>,
@@ -43,7 +46,6 @@ struct Body<'u> {
 struct Iteration {
     open: usize,
     close: usize,
-    repeated: bool,
     search: bool,
 }
 
@@ -56,26 +58,51 @@ struct Call<'u> {
 }
 
 pub(crate) struct Stream<'u> {
-    names: Map<&'u str, usize>,
     bodies: Vec<Body<'u>>,
     active: Vec<usize>,
     blocks: Vec<(usize, usize)>,
     loops: Vec<Iteration>,
+    pending: Vec<Iteration>,
     calls: Vec<Call<'u>>,
-    fields: Vec<(usize, &'u str)>,
+    fields: Vec<(usize, Option<&'u str>, &'u str)>,
+    field_types: Map<(&'u str, &'u str), &'u str>,
+    struct_body: Option<(&'u str, usize)>,
     types: Map<(usize, &'u str), &'u str>,
+    shadowed: Vec<(usize, (usize, &'u str), Option<&'u str>)>,
     implementation: Option<(&'u str, usize)>,
 }
 
 impl<'u> Stream<'u> {
     pub(crate) const fn new() -> Self {
         Self {
-            names: Map::new(), bodies: Vec::new(), active: Vec::new(), blocks: Vec::new(),
-            loops: Vec::new(), calls: Vec::new(), fields: Vec::new(), types: Map::new(), implementation: None,
+            bodies: Vec::new(), active: Vec::new(), blocks: Vec::new(),
+            pending: Vec::new(), loops: Vec::new(), calls: Vec::new(), fields: Vec::new(),
+            field_types: Map::new(), struct_body: None, types: Map::new(), shadowed: Vec::new(), implementation: None,
+        }
+    }
+
+    fn record_type(&mut self, name: &'u str, ty: &'u str, right: usize) using alloc: Alloc<'_> {
+        if let Some(&id) = self.active.last() {
+            let end = self.bodies[id].end.min(right);
+            let key = (self.bodies[id].function, name);
+            let previous = self.types.insert(key, ty);
+            self.shadowed.push((end, key, previous));
+        } else if let Some((owner, open)) = self.struct_body {
+            if self.blocks.last().is_some_and(|&(left, _)| left == open) {
+                self.field_types.insert((owner, name), ty);
+            }
         }
     }
 
     pub(crate) fn token(&mut self, v: &View<'u, '_>, i: usize) using alloc: Alloc<'_> {
+        while self.shadowed.last().is_some_and(|&(end, _, _)| end < i) {
+            let (_, key, previous) = self.shadowed.pop().expect("active type binding");
+            if let Some(ty) = previous {
+                self.types.insert(key, ty);
+            } else {
+                self.types.remove(&key).expect("active type");
+            }
+        }
         while self.active.last().is_some_and(|&id| self.bodies[id].end < i) {
             self.active.pop();
         }
@@ -85,6 +112,12 @@ impl<'u> Stream<'u> {
         while self.loops.last().is_some_and(|entry| entry.close <= i) {
             self.loops.pop();
         }
+        while self.pending.last().is_some_and(|entry| entry.open <= i) {
+            let entry = self.pending.pop().expect("pending loop");
+            if entry.close > i {
+                self.loops.push(entry);
+            }
+        }
         if self.implementation.is_some_and(|(_, end)| end <= i) {
             self.implementation = None;
         }
@@ -92,27 +125,35 @@ impl<'u> Stream<'u> {
         if tok.in_attr() {
             return;
         }
-        if v.punct(i, b'{') && let Some(end) = v.closing(i) {
-            self.blocks.push((i, end));
+        if v.punct(i, b'{') {
+            if let Some(end) = v.closing(i) {
+                self.blocks.push((i, end));
+            }
         }
         let (left, right) = self.blocks.last().copied().unwrap_or((0, v.len()));
+        let function = self.active.last().map_or(0, |&id| self.bodies[id].function);
         // An uncalled closure is not work performed by the function that creates it.
         if v.punct(i, b'|') && !self.active.last().is_some_and(|&id| self.bodies[id].start == i)
-            && let Some(end) = closure_end(v, i, right)
         {
+            let Some(end) = closure_end(v, i, right) else { return };
             self.active.push(self.bodies.len());
             self.bodies.push(Body {
-                previous: None, visible: 0..0, owner: None, start: i, end, lookup: false, linear: false,
+                function, name: None, previous: None, visible: 0..0, owner: None, start: i, end, lookup: false, linear: false,
             });
             return;
         }
         let Some(name) = v.path_ident(i) else { return };
         if !tok.after_dot() && !tok.after_colons() {
+            if v.is_ident(i, "struct") && self.active.is_empty() {
+                self.struct_body = v.path_ident(i + 1).zip(super::thread_bound_cache::struct_body_open(v, i));
+                return;
+            }
             if v.is_ident(i, "impl") && self.active.is_empty() {
                 self.implementation = impl_owner(v, i);
                 return;
             }
-            if v.is_ident(i, "fn") && let Some((_, after, start, end)) = find_fn_parts(v, i) {
+            if v.is_ident(i, "fn") {
+                let Some((_, after, start, end)) = find_fn_parts(v, i) else { return };
                 // Associated functions without a self parameter also belong to the impl.
                 // A nested fn inside a method is a local item instead.
                 let owner = if self.active.is_empty() {
@@ -123,46 +164,40 @@ impl<'u> Stream<'u> {
                 let lookup = (after + 1..start).find(|&k| v.pair(k, b'-', b'>'))
                     .and_then(|arrow| path_end(v, arrow + 2))
                     .is_some_and(|(ty, _)| matches!(v.ident(ty), Some("Option" | "Result" | "bool")));
-                let previous = self.names.insert(v.str_at(i + 1), self.bodies.len());
                 self.active.push(self.bodies.len());
                 self.bodies.push(Body {
-                    previous, visible: if owner.is_some() { 0..v.len() } else { left..right },
+                    function: start, name: v.path_ident(i + 1), previous: None,
+                    visible: if owner.is_some() { 0..v.len() } else { left..right },
                     owner, start, end, lookup, linear: false,
                 });
                 return;
             }
             if v.is_ident(i, "let") {
                 let id = i + 1 + usize::from(v.is_ident(i + 1, "mut"));
-                if let Some(local) = v.path_ident(id)
-                    && let Some(eq) = func_scan::skip_let_type_to_eq(v, id + 1)
-                {
+                if let (Some(local), Some(eq)) = (v.path_ident(id), func_scan::skip_let_type_to_eq(v, id + 1)) {
                     let pipe = eq + 1 + usize::from(v.is_ident(eq + 1, "move"));
-                    if v.punct(pipe, b'|') && let Some(end) = closure_end(v, pipe, right) {
-                        let previous = self.names.insert(local, self.bodies.len());
+                    if let Some(end) = closure_end(v, pipe, right) {
                         self.active.push(self.bodies.len());
                         self.bodies.push(Body {
-                            previous, visible: end + 1..right, owner: None, start: pipe, end,
-                            lookup: false, linear: false,
+                            name: Some(local), previous: None, visible: end + 1..right, owner: None, start: pipe, end,
+                            function, lookup: false, linear: false,
                         });
                     } else if let Some((ty, after)) = path_end(v, eq + 1) {
                         if v.punct(after, b';') {
                             // A local alias can shadow a function declared later in the unit.
-                            let previous = self.names.insert(local, self.bodies.len());
                             self.bodies.push(Body {
-                                previous, visible: after + 1..right, owner: None, start: id, end: after,
-                                lookup: false, linear: false,
+                                name: Some(local), previous: None, visible: after + 1..right, owner: None, start: id, end: after,
+                                function, lookup: false, linear: false,
                             });
                         }
                         if let Some(kind) = (eq + 1..=ty).find(|&k| indexed(v.str_at(k))) {
-                            let scope = self.active.last().map_or(0, |&id| self.bodies[id].start);
-                            self.types.insert((scope, local), v.str_at(kind));
+                            self.record_type(local, v.str_at(kind), right);
                         }
                     }
                 }
                 return;
             }
             if v.punct(i + 1, b':') && !v.colons(i + 1) {
-                let scope = self.active.last().map_or(0, |&id| self.bodies[id].start);
                 let mut ty = i + 2;
                 if v.punct(ty, b'&') {
                     ty += 1;
@@ -170,18 +205,22 @@ impl<'u> Stream<'u> {
                     ty += usize::from(v.is_ident(ty, "mut"));
                 }
                 if let Some((part, _)) = path_end(v, ty) {
-                    self.types.insert((scope, name), v.str_at(part));
+                    self.record_type(name, v.str_at(part), right);
                 }
             }
-            if (func_scan::is_for_loop_start(v, i) || v.is_ident(i, "while") || v.is_ident(i, "loop"))
-                && let Some(open) = find_loop_body_open(v, i + 1)
-                && let Some(close) = v.closing(open)
-            {
+            if func_scan::is_for_loop_start(v, i) || v.is_ident(i, "while") || v.is_ident(i, "loop") {
+                let Some(open) = find_loop_body_open(v, i + 1) else { return };
+                let Some(close) = v.closing(open) else { return };
                 let small = v.is_ident(i, "for") && func_scan::find_for_in_kw(v, i, open)
                     .is_some_and(|at| small_iter(v, at + 1, open));
-                self.loops.push(Iteration {
-                    open, close, repeated: !small && !justified(v, i), search: !v.is_ident(i, "loop"),
-                });
+                // A constant-size inner loop does not bound its enclosing loop.
+                // The condition of a while loop is itself repeated.
+                if !small && !justified(v, i) {
+                    self.pending.push(Iteration {
+                        open: if v.is_ident(i, "while") { i } else { open },
+                        close, search: !v.is_ident(i, "loop"),
+                    });
+                }
                 return;
             }
         }
@@ -190,14 +229,17 @@ impl<'u> Stream<'u> {
         if current.is_some() && i <= scope {
             return;
         }
-        let iteration = self.loops.last().filter(|entry| entry.repeated && entry.open < i && entry.open >= scope);
-        if let Some(id) = current && self.bodies[id].lookup
+        // An inner for's iterator is evaluated under the enclosing loop.
+        let iteration = self.loops.last().filter(|entry| entry.open >= scope);
+        if current.is_some_and(|id| self.bodies[id].lookup)
             && iteration.is_some_and(|entry| entry.search)
             && v.is_ident(i, "return")
             && (v.is_ident(i + 1, "true")
                 || (matches!(v.ident(i + 1), Some("Some" | "Ok")) && v.punct(i + 2, b'(')))
         {
-            self.bodies[id].linear = true;
+            if let Some(id) = current {
+                self.bodies[id].linear = true;
+            }
         }
         if !v.punct(i + 1, b'(') || tok.is_decl_name() {
             return;
@@ -206,17 +248,25 @@ impl<'u> Stream<'u> {
         let ufcs = (name == "contains").then(|| ufcs_start(v, i)).flatten();
         if ufcs.is_some() {
             let arg = i + 2 + usize::from(v.punct(i + 2, b'&'));
-            if v.punct(arg, b'[') && let Some(end) = v.closing(arg)
-                && v.punct(end + 1, b',') && small_array(v.text, v.toks, v.match_pos, arg, end, 64)
+            if v.punct(arg, b'[') && v.closing(arg).is_some_and(|end| {
+                v.punct(end + 1, b',') && small_array(v.text, v.toks, v.match_pos, arg, end, 64)
+            })
             {
                 return;
             }
         }
-        if let Some(id) = current && !self.bodies[id].linear {
-            if ufcs.is_some() || (tok.after_dot() && self.dot_scan(v, i, name)) {
+        if let Some(id) = current.filter(|&id| !self.bodies[id].linear) {
+            if ufcs.is_some() || (tok.after_dot() && self.dot_scan(v, i, name, function)) {
                 if name == "contains" && tok.after_dot() && i >= 3 && v.punct(i - 3, b'.') {
                     // A struct declaration may come after its impl.
-                    self.fields.push((id, v.str_at(i - 2)));
+                    let owner = if i < 4 {
+                        None
+                    } else if v.is_ident(i - 4, "self") {
+                        self.implementation.map(|(ty, _)| ty)
+                    } else {
+                        self.types.get(&(function, v.str_at(i - 4))).copied()
+                    };
+                    self.fields.push((id, owner, v.str_at(i - 2)));
                 } else {
                     self.bodies[id].linear = true;
                 }
@@ -230,7 +280,7 @@ impl<'u> Stream<'u> {
             let ty = if recv == "self" {
                 self.implementation.map(|(ty, _)| ty)
             } else {
-                self.types.get(&(scope, recv)).copied()
+                self.types.get(&(function, recv)).copied()
             };
             let mut start = i - 2;
             while start >= 2 && v.punct(start - 1, b'.') && v.path_ident(start - 2).is_some() {
@@ -248,7 +298,7 @@ impl<'u> Stream<'u> {
             (scope_track::path_start(v, i), Some(ty))
         } else {
             // A typed parameter with this spelling wins over a sibling function.
-            if self.types.contains_key(&(scope, name)) {
+            if self.types.contains_key(&(function, name)) {
                 return;
             }
             (i, None)
@@ -256,15 +306,15 @@ impl<'u> Stream<'u> {
         self.calls.push(Call { span: v.span(ufcs.unwrap_or(start), close), at: i, name, owner, ufcs: ufcs.is_some() });
     }
 
-    fn dot_scan(&self, v: &View<'u, '_>, i: usize, name: &str) -> bool {
+    fn dot_scan(&self, v: &View<'u, '_>, i: usize, name: &str, function: usize) -> bool {
         // Cursor::position() is an accessor. Iterator::position needs a predicate.
         if i < 2 || v.punct(i + 2, b')')
             || !matches!(name, "position" | "rposition" | "scan_for" | "find" | "find_map" | "any" | "contains")
         {
             return false;
         }
-        if let Some(root) = preceding_iter_chain_dot(v.text, v.toks, v.match_pos, i - 1, false)
-            && receiver_is_small_array(v.text, v.toks, v.match_pos, root, 64)
+        let root = preceding_iter_chain_dot(v.text, v.toks, v.match_pos, i - 1, false);
+        if root.is_some_and(|dot| receiver_is_small_array(v.text, v.toks, v.match_pos, dot, 64))
         {
             return false;
         }
@@ -272,67 +322,90 @@ impl<'u> Stream<'u> {
             return true;
         }
         if name != "contains" {
-            return i >= 5 && v.punct(i - 2, b')') && v.punct(i - 3, b'(')
-                && v.punct(i - 5, b'.')
-                && ((v.is_ident(i - 4, "iter") && matches!(name, "find" | "find_map" | "any"))
-                    || (v.is_ident(i - 4, "into_iter") && name == "find"));
+            return root.is_some();
         }
         if v.kind(i + 2) == Some(K::Lit) || v.kind(i - 2) == Some(K::Lit) {
             return false;
         }
-        if receiver_is_small_array(v.text, v.toks, v.match_pos, i - 1, 64)
-            || (v.punct(i - 2, b')') && v.opening(i - 2)
-                .is_some_and(|open| (open + 1..i - 2).any(|k| v.pair(k, b'.', b'.'))))
-        {
+        if receiver_is_small_array(v.text, v.toks, v.match_pos, i - 1, 64) {
             return false;
+        }
+        if let Some(open) = v.opening(i - 2).filter(|_| v.punct(i - 2, b')')) {
+            // A range inside an argument or index does not make the receiver a range.
+            let mut at = open + 1;
+            while at < i - 2 {
+                if v.pair(at, b'.', b'.') {
+                    return false;
+                }
+                at = v.closing(at).unwrap_or(at) + 1;
+            }
         }
         let recv = v.str_at(i - 2);
         if i >= 3 && v.punct(i - 3, b'.') {
             return true;
         }
-        let ty = self.active.iter().rev().find_map(|&id| self.types.get(&(self.bodies[id].start, recv)));
+        let ty = self.types.get(&(function, recv));
         !excluded_receiver(recv, ty.copied())
     }
 
-    fn resolved_scan(&self, call: &Call<'u>) -> bool {
-        let mut next = self.names.get(call.name).copied();
-        let mut matched = None;
-        // Only declarations sharing this exact name can compete for the call.
-        while let Some(id) = next {
-            let body = &self.bodies[id];
-            next = body.previous;
-            if !body.visible.contains(&call.at) || body.owner != call.owner {
-                continue;
-            }
-            if matched.is_some() {
-                return false;
-            }
-            matched = Some(body.linear && !(body.start..=body.end).contains(&call.at));
-        }
-        matched == Some(true)
-    }
-
     pub(crate) fn finish(mut self, sink: &mut Sink<'_, '_>) using alloc: Alloc<'_> {
-        for &(id, field) in self.fields.iter() {
-            if !excluded_receiver(field, self.types.get(&(0, field)).copied()) {
+        for &(id, owner, field) in self.fields.iter() {
+            let ty = owner.and_then(|ty| self.field_types.get(&(ty, field))).copied();
+            if !excluded_receiver(field, ty) {
                 self.bodies[id].linear = true;
             }
         }
+        // Functions are visible from the start of their block, locals only
+        // after the initializer. Sweep calls in source order, pushing each
+        // binding once and unlinking expired bindings at most once.
+        let mut starts = Vec::new();
+        for (id, body) in self.bodies.iter().enumerate() {
+            if let Some(name) = body.name {
+                starts.push((body.visible.start, core::cmp::Reverse(body.visible.end), id, name));
+            }
+        }
+        starts.sort_unstable_by_key(|&(start, end, id, _)| (start, end, id));
+        let mut names = Map::new();
+        let mut next = 0;
         for call in self.calls.iter() {
             if call.ufcs {
                 sink.report(call.span, 0);
-            } else if self.resolved_scan(call) {
-                sink.report(call.span, 1);
+                continue;
+            }
+            while next < starts.len() && starts[next].0 <= call.at {
+                let (_, _, id, name) = starts[next];
+                let body = &mut self.bodies[id];
+                body.previous = names.insert((body.owner, name), id);
+                next += 1;
+            }
+            let key = (call.owner, call.name);
+            let Some(head) = names.get_mut(&key) else { continue };
+            loop {
+                let body = &self.bodies[*head];
+                if body.visible.end > call.at {
+                    // Equal scopes are ambiguous, deeper scopes shadow.
+                    let ambiguous = body.previous.is_some_and(|id| self.bodies[id].visible == body.visible);
+                    if !ambiguous && body.linear && !(body.start..=body.end).contains(&call.at) {
+                        sink.report(call.span, 1);
+                    }
+                    break;
+                }
+                let Some(previous) = body.previous else { break };
+                *head = previous;
             }
         }
-        self.names.free();
+        names.free();
+        starts.free();
         self.bodies.free();
         self.active.free();
         self.blocks.free();
         self.loops.free();
+        self.pending.free();
         self.calls.free();
         self.fields.free();
         self.types.free();
+        self.shadowed.free();
+        self.field_types.free();
     }
 }
 
@@ -375,7 +448,7 @@ fn ufcs_start(v: &View<'_, '_>, i: usize) -> Option<usize> {
 
 fn justified(v: &View<'_, '_>, i: usize) -> bool {
     let start = if i == 0 { 0 } else { v.toks[i - 1].end as usize };
-    let gap = &v.text[start..v.toks[i].start as usize];
+    let Some(gap) = v.text.get(start..v.toks[i].start as usize) else { return false };
     gap.lines().any(|line| line.trim_start().strip_prefix("//").is_some_and(|comment| {
         let text = comment.trim_start();
         text.starts_with("complexity-proof:") || text.starts_with("nested-linear-scan:")
@@ -392,10 +465,13 @@ fn small_iter(v: &View<'_, '_>, mut start: usize, mut end: usize) -> bool {
             && v.punct(end - 2, b'(') && v.punct(end - 1, b')')
         {
             end -= 4;
-        } else if v.punct(end - 1, b')') && let Some(open) = v.opening(end - 1)
-            && open >= start + 3 && v.punct(open - 2, b'.')
-            && matches!(v.ident(open - 1), Some("take" | "zip"))
-        {
+        } else if v.punct(end - 1, b')') {
+            let Some(open) = v.opening(end - 1) else { break };
+            if open < start + 3 || !v.punct(open - 2, b'.')
+                || !matches!(v.ident(open - 1), Some("take" | "zip"))
+            {
+                break;
+            }
             if v.is_ident(open - 1, "take") && open + 3 == end && v.kind(open + 1) == Some(K::Int)
                 && parse_uint_lit(v.str_at(open + 1)).is_some_and(|n| n <= 64)
             {
@@ -425,9 +501,10 @@ fn small_literal(v: &View<'_, '_>, mut start: usize, end: usize) -> bool {
         let inclusive = v.punct(start + 3, b'=');
         if start + 4 + usize::from(inclusive) == end
             && v.kind(start) == Some(K::Int) && v.kind(end - 1) == Some(K::Int)
-            && let (Some(lo), Some(hi)) = (parse_uint_lit(v.str_at(start)), parse_uint_lit(v.str_at(end - 1)))
         {
-            return hi.saturating_sub(lo).saturating_add(u64::from(inclusive)) <= 64;
+            if let (Some(lo), Some(hi)) = (parse_uint_lit(v.str_at(start)), parse_uint_lit(v.str_at(end - 1))) {
+                return hi.saturating_sub(lo).saturating_add(u64::from(inclusive)) <= 64;
+            }
         }
     }
     if v.punct(start, b'&') {
@@ -472,6 +549,64 @@ mod tests {
             ("helper-linear-scan", "lookup(k)"),
             ("helper-linear-scan", "has_item(xs, x)"),
         ]);
+    }
+
+    #[test]
+    fn repeated_conditions_and_bounded_inner_loops() {
+        let text = "fn f() {
+            while Vec::contains(xs, k) { for i in 0..2 { has(i); } }
+            for i in 0..2 { has(i); }
+        }
+        fn has(k: K) -> bool { xs.iter_mut().rev().any(pred) }";
+        assert_eq!(found(RULE.rule, text, FILE), [
+            ("ufcs-linear-scan", "Vec::contains(xs, k)"),
+            ("helper-linear-scan", "has(i)"),
+        ]);
+    }
+
+    #[test]
+    fn same_named_fields_use_their_own_struct_types() {
+        let text = "
+            struct A { xs: Vec<K> }
+            impl A {
+                fn has(&self) -> bool { self.xs.contains(k) }
+                fn run(&self) { loop { self.has(); } }
+            }
+            impl B {
+                fn indexed(&self) -> bool { self.xs.contains(k) }
+                fn run(&self) { loop { self.indexed(); } }
+            }
+            struct B { xs: HashSet<K> }";
+        assert_eq!(found(RULE.rule, text, FILE), [("helper-linear-scan", "self.has()")]);
+    }
+
+    #[test]
+    fn indexed_shadow_does_not_escape_its_block() {
+        let nested = "fn has() -> bool { xs.contains(k) }
+            fn outer(has: fn()) {
+                fn inner() { loop { has(); } }
+                loop { has(); }
+            }";
+        assert_eq!(found(RULE.rule, nested, FILE), [("helper-linear-scan", "has()")]);
+        let text = "fn has(xs: &Vec<K>) -> bool {
+            { let xs = HashSet::new(); xs.contains(k); }
+            xs.contains(k)
+        }
+        fn f() { loop { has(xs); } }";
+        assert_eq!(kinds(RULE.rule, text), ["helper-linear-scan"]);
+    }
+
+    #[test]
+    fn resolve_the_innermost_visible_helper_and_restore_the_outer_one() {
+        let text = "fn has() { xs.contains(k); }
+            fn f() {
+                loop { { fn has() {} has(); } has(); }
+                let has = || false;
+                loop { has(); }
+                let has = || xs.contains(k);
+                loop { has(); }
+            }";
+        assert_eq!(kinds(RULE.rule, text), ["helper-linear-scan"; 2]);
     }
 
     #[test]

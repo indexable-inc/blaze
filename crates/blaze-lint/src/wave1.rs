@@ -227,7 +227,7 @@ pub(crate) fn class(t: Tok) -> usize {
         K::Int => INT_CLASS,
         K::Lit => LIT_CLASS,
         K::Life => LIFE_CLASS,
-        _ => OTHER_CLASS,
+        K::P(_) | K::Hole | K::Other => OTHER_CLASS,
     }
 }
 
@@ -455,7 +455,13 @@ impl<'t> Tokens<'t> {
         if !self.is_kind(i, K::Int) {
             return None;
         }
-        let text = self.at(i);
+        let (value, overflow) = Self::integer_digits(self.at(i))?;
+        (!overflow).then_some(value)
+    }
+
+    /// Parse the entire unsuffixed magnitude. Even after overflow, validate the
+    /// remaining digits so an unknown literal suffix cannot look like an integer.
+    pub(crate) fn integer_digits(text: &str) -> Option<(u128, bool)> {
         let (radix, digits) = if let Some(rest) = text.strip_prefix("0x") {
             (16, rest)
         } else if let Some(rest) = text.strip_prefix("0b") {
@@ -466,12 +472,17 @@ impl<'t> Tokens<'t> {
             (10, text)
         };
         let mut value = 0u128;
+        let mut overflow = false;
         let mut seen = false;
         for c in digits.chars().filter(|&c| c != '_') {
-            value = value.checked_mul(radix)?.checked_add(u128::from(c.to_digit(radix as u32)?))?;
+            let digit = u128::from(c.to_digit(radix as u32)?);
+            let (product, high) = value.overflowing_mul(radix);
+            let (sum, carry) = product.overflowing_add(digit);
+            overflow |= high || carry;
+            value = sum;
             seen = true;
         }
-        seen.then_some(value)
+        seen.then_some((value, overflow))
     }
 }
 
@@ -531,13 +542,13 @@ impl Stream<'_, '_> {
                 }
                 let spelling = v.at(name).strip_prefix("r#").unwrap_or(v.at(name));
                 let start = spelling.trim_start_matches('_');
-                let bad = match check {
-                    SnakeCase => (!v.is(i, "let") || matches!(v.at(name + 1), "=" | ":" | ";"))
-                        && spelling.chars().any(char::is_uppercase),
-                    CamelCase => start.starts_with(char::is_lowercase)
-                        || start.trim_end_matches('_').contains('_'),
-                    UpperCase => v.is(name + 1, ":") && spelling.chars().any(char::is_lowercase),
-                    _ => false,
+                let bad = if matches!(check, SnakeCase) {
+                    (!v.is(i, "let") || matches!(v.at(name + 1), "=" | ":" | ";"))
+                        && spelling.chars().any(char::is_uppercase)
+                } else if matches!(check, CamelCase) {
+                    start.starts_with(char::is_lowercase) || start.trim_end_matches('_').contains('_')
+                } else {
+                    v.is(name + 1, ":") && spelling.chars().any(char::is_lowercase)
                 };
                 return bad.then(|| v.span(name, name));
             }
@@ -620,11 +631,8 @@ impl Stream<'_, '_> {
                 {
                     return None;
                 }
-                match check {
-                    RedundantField if v.is(next, v.at(prev)) => return Some(v.span(prev, next)),
-                    UnneededField if v.is(next, "_") => return Some(v.span(prev, next)),
-                    _ => return None,
-                }
+                let expected = if matches!(check, RedundantField) { v.at(prev) } else { "_" };
+                return v.is(next, expected).then(|| v.span(prev, next));
             }
             LetAndReturn if v.ident(next) && v.is(i + 2, "=") && v.atom(i + 3)
                 && v.is(i + 4, ";") && v.is(i + 5, v.at(next)) && v.is(i + 6, "}") => i + 5,
@@ -654,7 +662,10 @@ impl Stream<'_, '_> {
             CognitiveComplexity => return self.complexity(v, i),
             ExcessivePrecision if excessive_precision(v, i) => i,
             UseSelf => return self.use_self(v, i),
-            _ => return None,
+            WhileTrue | DoubleNegations | RedundantSemicolons | EmptyRanges | ApproxConstant
+            | ZeroDivided | AssignmentFormatting | ClosureCall | NeedlessElse | NeedlessReturn
+            | CollapseElseIf | LetAndReturn | VecPush | FormatString | DebugMut
+            | ExcessivePrecision => return None,
         };
         Some(v.span(i, end))
     }
@@ -759,30 +770,29 @@ fn check_if(check: Check, v: Tokens<'_>, i: usize) -> Option<Span> {
         return None;
     }
     let other = end + 2;
-    match check {
-        Check::SameCondition if v.is(other, "if") => {
-            let (other_open, _) = if_body(v, other)?;
-            (open == i + 2 && other_open == other + 2 && v.is(other + 1, v.at(i + 1)))
-                .then(|| v.span(other + 1, other + 1))
-        }
-        Check::NeedlessBool if v.is(other, "{") => {
-            let a = v.at(open + 1);
-            let b = v.at(other + 1);
-            (end == open + 2 && v.is(other + 2, "}")
-                && matches!((a, b), ("true", "false") | ("false", "true")))
-                .then(|| v.span(i, other + 2))
-        }
-        Check::SharedBranches if v.is(other, "{") => {
-            let call = open + 1;
-            let second_call = other + 1;
-            (v.ident(call) && v.is(second_call, v.at(call))
-                && v.is(call + 1, "(") && v.is(call + 2, ")") && v.is(call + 3, ";")
-                && v.is(second_call + 1, "(") && v.is(second_call + 2, ")")
-                && v.is(second_call + 3, ";"))
-                .then(|| v.span(call, call + 3))
-        }
-        _ => None,
+    if matches!(check, Check::SameCondition) && v.is(other, "if") {
+        let (other_open, _) = if_body(v, other)?;
+        return (open == i + 2 && other_open == other + 2 && v.is(other + 1, v.at(i + 1)))
+            .then(|| v.span(other + 1, other + 1));
     }
+    if !v.is(other, "{") {
+        return None;
+    }
+    if matches!(check, Check::NeedlessBool) {
+        let a = v.at(open + 1);
+        let b = v.at(other + 1);
+        return (end == open + 2 && v.is(other + 2, "}")
+            && matches!((a, b), ("true", "false") | ("false", "true")))
+            .then(|| v.span(i, other + 2));
+    }
+    let call = open + 1;
+    let second_call = other + 1;
+    (matches!(check, Check::SharedBranches)
+        && v.ident(call) && v.is(second_call, v.at(call))
+        && v.is(call + 1, "(") && v.is(call + 2, ")") && v.is(call + 3, ";")
+        && v.is(second_call + 1, "(") && v.is(second_call + 2, ")")
+        && v.is(second_call + 3, ";"))
+        .then(|| v.span(call, call + 3))
 }
 
 impl Parameters {
@@ -941,11 +951,19 @@ fn range_comparison(check: Check, v: Tokens<'_>, i: usize) -> Option<Span> {
     if !v.is(i, "&") {
         return None;
     }
-    let (lo, hi, inclusive) = match (a, b) {
-        (Ge, Lt | Le) if v.ident(left) && v.is(i + 2, v.at(left)) => (rhs, end, b == Le),
-        (Le, Lt | Le) if v.ident(rhs) && v.is(i + 2, v.at(rhs)) => (left, end, b == Le),
-        _ => return None,
+    if !matches!(b, Lt | Le) {
+        return None;
+    }
+    let (lo, variable) = match a {
+        Ge => (rhs, left),
+        Le => (left, rhs),
+        Lt | Gt | Eq | Ne => return None,
     };
+    if !v.ident(variable) || !v.is(i + 2, v.at(variable)) {
+        return None;
+    }
+    let hi = end;
+    let inclusive = b == Le;
     let ascii = inclusive && matches!((v.at(lo), v.at(hi)),
         ("'a'", "'z'") | ("'A'", "'Z'") | ("'0'", "'9'")
         | ("b'a'", "b'z'") | ("b'A'", "b'Z'") | ("b'0'", "b'9'"));

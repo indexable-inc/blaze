@@ -288,13 +288,14 @@ fn a_malformed_line_and_a_line_for_no_test_are_refused_naming_the_line() {
 /// refusal, and `all_known` prints the same refusal without failing. The planted bug, "replay
 /// anyway" (`Versions::All`), runs the tape on case 1 and fails: the test catches it.
 ///
-/// Prints (feature `edge-first` off; with it on, v1 and v2 swap):
-/// `blaze-sim: line 1 of `blaze-sim`'s sim-kept.tapes kept under v2, not replayed by this v1 build: the search re-finds it`
+/// Each build must refuse its previous primitives version.
+/// Prints with `edge-first` off:
+/// `blaze-sim: line 1 of `blaze-sim`'s sim-kept.tapes kept under v1, not replayed by this v4 build: the search re-finds it`
 /// (twice: from the replay and from `all_known`), then
 /// `other primitives: 1 refused, 0 replayed; replayed anyway: case 1`
 #[test]
 fn a_line_of_the_other_primitives_version_is_refused_not_replayed() {
-    let other = if PRIMITIVES == 1 { 2 } else { 1 };
+    let other = if cfg!(feature = "edge-first") { 2 } else { 1 };
     let test = this_test();
     let file = File::new(leaked(format!("{test} v{other} {KEY}  # the key, other draws\n")), KRATE);
 

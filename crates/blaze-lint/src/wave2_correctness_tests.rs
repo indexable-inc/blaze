@@ -167,6 +167,26 @@ fn uninit_assumed_init() {
 }
 
 #[test]
+fn uninit_read_in_match_arm() {
+    check("clippy::uninit_assumed_init",
+        "unsafe fn f() -> u8 { match () { () => ::core::mem::MaybeUninit::<::core::primitive::u8>::uninit().assume_init_read() } }",
+        &[
+            "unsafe fn f() -> u8 { ::core::mem::MaybeUninit::<::core::primitive::u8>::new(0).assume_init_read() }",
+            "unsafe fn f() -> () { ::core::mem::MaybeUninit::<()>::uninit().assume_init_read() }",
+        ]);
+}
+
+#[test]
+fn uninit_reference_is_invalid_regardless_of_pointee() {
+    check("clippy::uninit_assumed_init",
+        "unsafe fn f<T>() { let _ = ::core::mem::MaybeUninit::<&mut T,>::uninit().assume_init(); }",
+        &[
+            "unsafe fn f<T>(x: &T) { let _ = ::core::mem::MaybeUninit::<&T>::new(x).assume_init(); }",
+            "unsafe fn f<T>() { let _ = ::core::mem::MaybeUninit::<&T>::uninit().as_ptr(); }",
+        ]);
+}
+
+#[test]
 fn mem_replace_with_uninit() {
     check("clippy::mem_replace_with_uninit",
         "unsafe fn f(x: &mut u8) { ::core::mem::replace(x, ::core::mem::uninitialized()); }", &[

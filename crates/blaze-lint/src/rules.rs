@@ -268,7 +268,10 @@ pub(crate) const BOUND_ROOT: FileMarks = FileMarks(1 << 2);
 /// The bit of `#![blaze::wire_codec_impl]`.
 pub(crate) const WIRE_CODEC_IMPL: FileMarks = FileMarks(1 << 3);
 
-const _: () = assert!(FILE_MARKS.len() <= 16, "the file marks fit FileMarks");
+/// A local trust grant inherited by a split child, distinct from a proof.
+pub(crate) const INHERITED_LOCAL_TRUST: FileMarks = FileMarks(1 << 15);
+
+const _: () = assert!(FILE_MARKS.len() <= 15, "file marks must leave the inherited trust bit free");
 
 /// Which [`FILE_MARKS`] a file's own top carries, a bit each (never its crate root's: an
 /// escape hatch does not spread).
@@ -303,6 +306,8 @@ pub(crate) struct View<'u, 't> {
     pub(crate) toks: &'t [Tok],
     pub(crate) match_pos: &'t [u32],
     pub(crate) saw_allow_attr: bool,
+    /// Local suppression mask per token. Empty when no recognized lint is suppressed.
+    pub(crate) local_allows: &'t [u128],
     pub(crate) scope: Scope,
 }
 
@@ -334,10 +339,7 @@ impl<'u, 't> View<'u, 't> {
     /// The identifier at `i` (not a raw one, not a keyword told apart: `fn` is an identifier).
     #[inline]
     pub(crate) fn ident(&self, i: usize) -> Option<&'u str> {
-        match self.toks.get(i) {
-            Some(t) if t.k == K::Ident => Some(&self.text[t.start as usize..t.end as usize]),
-            _ => None,
-        }
+        (self.kind(i) == Some(K::Ident)).then(|| self.str_at(i))
     }
 
     /// An identifier as a path segment, including raw identifier spellings.
@@ -345,19 +347,29 @@ impl<'u, 't> View<'u, 't> {
         match self.kind(i) {
             Some(K::Ident) => Some(self.str_at(i)),
             Some(K::Raw) => self.str_at(i).strip_prefix("r#").or_else(|| self.str_at(i).strip_prefix("k#")),
-            _ => None,
+            Some(K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other) | None => None,
         }
     }
 
     /// True if the path segment at `i` follows a preceding segment's `::`.
-    fn has_path_prefix(&self, i: usize) -> bool {
+    pub(crate) fn has_path_prefix(&self, i: usize) -> bool {
         if i < 3 || !self.colons(i - 2) {
             return false;
         }
         let previous = i - 3;
+        if self.punct(previous, b'>') {
+            // A generic or qualified path ends in `>`. Both `->` and `=>` start a
+            // fresh type or expression, so a following `::` is absolute.
+            return previous == 0 || !self.touching(previous - 1)
+                || !matches!(self.kind(previous - 1), Some(K::P(b'-' | b'=')));
+        }
+        if let Some(tok) = self.toks.get(previous).filter(|t| matches!(t.k, K::P(b')' | b']'))) {
+            // An attribute can precede a statement starting with an absolute path.
+            return !tok.in_attr();
+        }
         self.path_ident(previous).is_some() && !matches!(
             self.ident(previous),
-            Some("as" | "break" | "dyn" | "for" | "if" | "impl" | "in" | "match" | "return"
+            Some("as" | "break" | "dyn" | "for" | "if" | "impl" | "in" | "let" | "match" | "mut" | "return"
                 | "use" | "while" | "yield")
         )
     }
@@ -376,10 +388,8 @@ impl<'u, 't> View<'u, 't> {
     /// Tokens `i` and `i + 1` touch (`==`, `::`, `=>` are two tokens each).
     #[inline]
     pub(crate) fn touching(&self, i: usize) -> bool {
-        match (self.toks.get(i), self.toks.get(i + 1)) {
-            (Some(a), Some(b)) => a.end == b.start,
-            _ => false,
-        }
+        let Some(a) = self.toks.get(i) else { return false };
+        self.toks.get(i + 1).is_some_and(|b| a.end == b.start)
     }
 
     /// The two-character operator `a b` at `i` (`==`: `b'=', b'='`), its tokens touching.
@@ -436,7 +446,7 @@ impl<'u, 't> View<'u, 't> {
     pub(crate) fn span(&self, from: usize, to: usize) -> Span {
         match (self.toks.get(from), self.toks.get(to)) {
             (Some(a), Some(b)) => Span::new(a.start, b.end),
-            _ => Span::new(0, 0),
+            (None, _) | (Some(_), None) => Span::new(0, 0),
         }
     }
 
@@ -532,7 +542,7 @@ pub(crate) fn edition_token(
         Some("struct") if tok.k == K::Ident && rules.runs(Rule::RedundantAutoDerive) => {
             crate::redundant_auto_derive::check_at(view, cands, fix_buf, i);
         }
-        _ => {}
+        Some(_) | None => {}
     }
 }
 
@@ -713,8 +723,10 @@ impl<'u> Stream<'u> {
         if tok.k == K::Ident && word == W_FN && rules.runs(Rule::AssertInsteadOfRefinement) {
             assert_instead_of_refinement::check_at(view, &mut self.findings.sink(Template::AssertInsteadOfRefinement, alloc), i);
         }
-        if i >= self.macro_skip_until && let Some(end) = macro_input_end(view, i) {
-            self.macro_skip_until = end + 1;
+        if i >= self.macro_skip_until {
+            if let Some(end) = macro_input_end(view, i).or_else(|| macro_definition_end(view, i)) {
+                self.macro_skip_until = end + 1;
+            }
         }
         if i >= self.macro_skip_until && tok.k == K::Ident && word == W_FN
             && !tok.in_attr() && !tok.after_dot() && !tok.after_colons()
@@ -808,13 +820,13 @@ pub(crate) fn fn_has_gpu_attr(view: &View<'_, '_>, fn_idx: usize, attr_names: &[
             p = prev - 1;
             continue;
         }
-        if view.punct(prev, b')')
-            && let Some(open) = view.opening(prev)
-            && open > 0
-            && view.is_ident(open - 1, "pub")
-        {
-            p = open - 1;
-            continue;
+        if view.punct(prev, b')') {
+            if let Some(open) = view.opening(prev) {
+                if open > 0 && view.is_ident(open - 1, "pub") {
+                    p = open - 1;
+                    continue;
+                }
+            }
         }
         break;
     }
@@ -846,8 +858,7 @@ fn attr_is_gpu(view: &View<'_, '_>, open: usize, close: usize, attr_names: &[&st
     if k + 3 < close
         && view.is_ident(k, "gpu")
         && view.colons(k + 1)
-        && let Some(name) = view.ident(k + 3)
-        && attr_names.contains(&name)
+        && view.ident(k + 3).is_some_and(|name| attr_names.contains(&name))
     {
         let after = k + 4;
         return after == close || view.punct(after, b'(');
@@ -871,31 +882,39 @@ pub(crate) fn find_fn_parts(view: &View<'_, '_>, fn_idx: usize) -> Option<(usize
     }
     let params_open = cur;
     let params_close = view.closing(params_open)?;
+    let body = item_terminator(view, params_close + 1, true)?;
+    Some((params_open, params_close, body, view.closing(body)?))
+}
 
-    let len = view.len();
-    let mut j = params_close + 1;
-    let mut group = 0u32;
-    // Bounded: advances `j` strictly forward up to `len`.
-    while j < len {
+/// First body brace or declaration semicolon. Discovery and nested-item
+/// skipping must agree even when a type or a capability list contains braces.
+fn item_terminator(view: &View<'_, '_>, mut j: usize, function: bool) -> Option<usize> {
+    let mut angles = 0usize;
+    while j < view.len() {
         if view.punct(j, b'(') || view.punct(j, b'[') {
-            group = group.saturating_add(1);
-        } else if view.punct(j, b')') || view.punct(j, b']') {
-            group = group.checked_sub(1)?;
-        } else if group == 0 {
-            if view.punct(j, b';') || view.punct(j, b'}') {
-                return None;
+            j = view.closing(j)?;
+        } else if view.punct(j, b'<') {
+            angles += 1;
+        } else if view.punct(j, b'>') && !(j > 0 && view.pair(j - 1, b'-', b'>')) {
+            angles = angles.saturating_sub(1);
+        } else if view.is_ident(j, "fn") && view.path_ident(j + 1).is_some() {
+            // A missing terminator must not borrow the next function's body.
+            return None;
+        } else if matches!(view.kind(j), Some(K::P(b')' | b']' | b'}') | K::Hole)) {
+            return None;
+        } else if view.punct(j, b';') {
+            return Some(j);
+        } else if view.punct(j, b'{') {
+            let capabilities = function && j >= 3 && view.is_ident(j - 1, "using")
+                && !view.colons(j - 3) && !view.pair(j - 3, b'-', b'>');
+            let type_macro = j >= 2 && view.punct(j - 1, b'!') && view.path_ident(j - 2).is_some();
+            // Inspect the immediate argument boundary. A bare `<` elsewhere
+            // may be a comparison in an unparenthesized `requires` clause.
+            let const_argument = angles > 0 && j > 0 && matches!(view.kind(j - 1), Some(K::P(b'<' | b',' | b'=')));
+            if !capabilities && !type_macro && !const_argument && !(j > 0 && view.is_ident(j - 1, "const")) {
+                return Some(j);
             }
-            if view.punct(j, b'{') {
-                // A capability list or const predicate can precede the body.
-                if view.is_ident(j - 1, "const")
-                    || (view.is_ident(j - 1, "using") && !view.colons(j - 3) && !view.pair(j - 3, b'-', b'>'))
-                {
-                    j = view.closing(j)? + 1;
-                    continue;
-                }
-                let body_close = view.closing(j)?;
-                return Some((params_open, params_close, j, body_close));
-            }
+            j = view.closing(j)?;
         }
         j += 1;
     }
@@ -905,26 +924,43 @@ pub(crate) fn find_fn_parts(view: &View<'_, '_>, fn_idx: usize) -> Option<(usize
 /// Scans forward from `start` to the `{` opening a `for`/`while` loop body, respecting nested
 /// `()` and `[]` groups.
 pub(crate) fn find_loop_body_open(view: &View<'_, '_>, start: usize) -> Option<usize> {
-    let len = view.len();
     let mut j = start;
-    let mut group = 0u32;
-    // Bounded: advances `j` strictly forward up to `len`.
-    while j < len {
+    while j < view.len() {
         if view.punct(j, b'(') || view.punct(j, b'[') {
-            group = group.saturating_add(1);
-        } else if view.punct(j, b')') || view.punct(j, b']') {
-            group = group.checked_sub(1)?;
-        } else if group == 0 {
-            if view.punct(j, b'{') {
+            j = view.closing(j)?;
+        } else if matches!(view.kind(j), Some(K::P(b';' | b')' | b']' | b'}') | K::Hole)) {
+            return None;
+        } else if view.colons(j) && view.punct(j + 2, b'<') {
+            j = scope_track::matching_angle_close(view, j + 2)?;
+        } else if let Some(end) = macro_input_end(view, j) {
+            j = end;
+        } else if view.punct(j, b'{') {
+            let close = view.closing(j)?;
+            // Struct patterns and block-valued conditions precede the actual body.
+            let pattern = view.is_ident(close + 1, "in")
+                || (view.punct(close + 1, b'=') && !view.pair(close + 1, b'=', b'=') && !view.pair(close + 1, b'=', b'>'));
+            let operand = j > 0 && matches!(view.ident(j - 1), Some("in" | "while" | "if" | "match" | "const" | "unsafe"));
+            if !pattern && !operand {
                 return Some(j);
             }
-            if view.punct(j, b';') || view.punct(j, b'}') {
-                return None;
-            }
+            j = close;
         }
         j += 1;
     }
     None
+}
+
+/// Declarative `macro name(pattern) { ... }` and `macro name { ... }`
+/// definitions quote tokens just as `macro_rules!` does, but have no bang.
+fn macro_definition_end(v: &View<'_, '_>, i: usize) -> Option<usize> {
+    if !v.is_ident(i, "macro") || v.path_ident(i + 1).is_none() {
+        return None;
+    }
+    let mut body = i + 2;
+    if v.punct(body, b'(') {
+        body = v.closing(body)? + 1;
+    }
+    if v.punct(body, b'{') { v.closing(body) } else { None }
 }
 
 /// Macro input may quote arbitrary tokens. Return its inclusive end at the bang,
@@ -966,7 +1002,10 @@ pub(crate) fn closure_end(v: &View<'_, '_>, i: usize, limit: usize) -> Option<us
     }
     j += 1;
     if v.pair(j, b'-', b'>') {
-        j = find_loop_body_open(v, j + 2)?;
+        j = item_terminator(v, j + 2, true)?;
+        if !v.punct(j, b'{') {
+            return None;
+        }
     }
     if v.punct(j, b'{') {
         return v.closing(j).filter(|&end| end < limit);
@@ -997,33 +1036,12 @@ pub(crate) fn nested_item_end(view: &View<'_, '_>, i: usize) -> Option<usize> {
                 return None;
             }
         }
+        "macro" => return macro_definition_end(view, i),
         "impl" | "trait" | "mod" => {}
         _ => return None,
     }
-    let len = view.len();
-    let mut j = i + 1;
-    let mut group = 0u32;
-    // Bounded: advances `j` strictly forward up to `len`.
-    while j < len {
-        if view.punct(j, b'(') || view.punct(j, b'[') {
-            group = group.saturating_add(1);
-        } else if view.punct(j, b')') || view.punct(j, b']') {
-            group = group.saturating_sub(1);
-        } else if group == 0 {
-            if view.punct(j, b';') {
-                return Some(j);
-            }
-            if view.punct(j, b'{') {
-                if j > 0 && view.is_ident(j - 1, "const") {
-                    j = view.closing(j)? + 1;
-                    continue;
-                }
-                return view.closing(j);
-            }
-        }
-        j += 1;
-    }
-    None
+    let end = item_terminator(view, i + 1, view.is_ident(i, "fn"))?;
+    if view.punct(end, b';') { Some(end) } else { view.closing(end) }
 }
 
 /// The message of a module rule's finding: its text, then its kind's words.
@@ -1031,7 +1049,7 @@ pub(crate) fn show<P: blaze_text::Put + ?Sized>(module: &Module, range: &str, ar
     use blaze_text::Writes;
     let kind = match args.first() {
         Some(Arg::Int(at)) => module.kinds.get(*at as usize),
-        _ => None,
+        Some(Arg::Span(_) | Arg::Text(_)) | None => None,
     };
     out.str("`").str(range).str("`: ").str(kind.map_or("?", |kind| kind.message));
 }
@@ -1044,7 +1062,7 @@ pub fn kind_of(template: Template, args: &[Arg]) -> Option<&'static str> {
     let module = by_template(template)?;
     match args.first() {
         Some(Arg::Int(at)) => module.kinds.get(*at as usize).map(|kind| kind.name),
-        _ => None,
+        Some(Arg::Span(_) | Arg::Text(_)) | None => None,
     }
 }
 
@@ -1059,6 +1077,42 @@ pub(crate) mod tests {
 
     /// A file's root scope, not test code.
     pub(crate) const FILE: Scope = Scope::file(TestBits::NONE, false, false);
+
+    #[test]
+    fn attribute_before_absolute_path_is_not_a_qualifier() {
+        let text = "fn f() { #[cfg(unix)] ::core::mem::forget(x); }";
+        assert_eq!(found(Rule::BlazeEditionForget, text, FILE.in_blaze_edition()).len(), 1);
+    }
+
+    #[test]
+    fn signature_groups_do_not_steal_function_bodies() {
+        let rule = Rule::BoolStateAcrossTry;
+        for text in [
+            "fn f(&mut self) -> Result<T<{1 + 2}>, E> { self.x = true; a()?; self.x = false; }",
+            "fn f(&mut self) -> Foo<T, {1}> where T: Copy, { self.x = true; a()?; self.x = false; }",
+            "fn f(&mut self) -> ty!{} requires i < n { self.x = true; a()?; self.x = false; }",
+        ] {
+            assert_eq!(found(rule, text, FILE), [("bool-across-try", "self.x = true")], "{text}");
+        }
+        none(rule, &[
+            "fn f(&mut self) { self.x = true; fn g() using {} { a()?; } self.x = false; }",
+            "fn f(&mut self) { self.x = true; fn g() -> T<{1}> { a()?; } self.x = false; }",
+            "pub macro make() { fn f(&mut self) { self.x = true; a()?; self.x = false; } }",
+            "fn f(&mut self) { self.x = true; macro make { () => { a()?; } } self.x = false; }",
+        ]);
+    }
+
+    #[test]
+    fn loop_headers_can_contain_braces() {
+        for text in [
+            "fn f() -> Result<()> { for T { x } in xs { if fuel == 0 { break; } } Ok(()) }",
+            "fn f() -> Result<()> { for x in iter!{} { if fuel == 0 { break; } } Ok(()) }",
+            "fn f() -> Result<()> { while ready::<{1}>() { if fuel == 0 { break; } } Ok(()) }",
+            "fn f() -> Result<()> { while { ready() } { if fuel == 0 { break; } } Ok(()) }",
+        ] {
+            assert_eq!(found(Rule::FailOpenBudgetBreak, text, FILE), [("fail-open-break", "break")], "{text}");
+        }
+    }
 
     /// Ordered findings from a small rule fixture. Overflow fails the test.
     #[derive(Debug)]

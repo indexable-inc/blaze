@@ -317,7 +317,8 @@ fn count(len: usize) -> u32 {
 }
 
 /// The stop rule of a list of `min..=max` elements: past `min` it ends once in this many turns,
-/// half its free room plus one, at most [`MOST_STOP_ONE_IN`]. `min <= max`.
+/// half its free room plus one, clamped to `2..=MOST_STOP_ONE_IN`. A denominator of one
+/// would make the last element unreachable when there is room for just one more.
 #[blaze::pure]
 #[blaze::noalloc]
 #[blaze::nonblocking]
@@ -326,7 +327,7 @@ fn count(len: usize) -> u32 {
     reason = "a count of elements, `usize` to `u64`, widens on every target blaze builds"
 )]
 pub(crate) fn list_stop_one_in(min: usize, max: usize) -> u64 {
-    (((max - min) / 2 + 1) as u64).min(MOST_STOP_ONE_IN)
+    (((max - min) / 2 + 1) as u64).clamp(2, MOST_STOP_ONE_IN)
 }
 
 /// The lock a tape's handles share. It is only ever tried: a second draw while one is under way
@@ -803,8 +804,6 @@ impl Tape {
     }
 
     /// Any `T`, small values and the ends more often than a uniform draw gives; calm is 0.
-    #[blaze::nopanic(trusted = "Int is sealed to primitive integers whose draw_int never panics")]
-    #[blaze::noalloc(trusted = "Int is sealed to primitive integers whose draw_int never allocates")]
     #[blaze::nonblocking(trusted = "Int is sealed to primitive integers whose draw_int never blocks")]
     pub fn int<T: Int>(&self, label: &'static str) -> T {
         T::draw_int(self, label)
@@ -858,7 +857,7 @@ impl Tape {
     /// does); calm is 0. Up to 2^64 values it is one `below`, or at exactly 2^64 one raw draw,
     /// as `int_in` always drew; past it, two raw draws, the high one first, taken modulo `values`
     /// (uneven by at most `values / 2^128`).
-    fn below_wide(&self, values: Option<u128>, label: &'static str) -> u128 {
+    pub(crate) fn below_wide(&self, values: Option<u128>, label: &'static str) -> u128 {
         const RAW: u128 = 1 << u64::BITS;
         match values {
             Some(values) if values < RAW => {
@@ -955,7 +954,7 @@ impl Tape {
             return min;
         }
         let kind = self.below(crate::limits::TINY_CAP_KINDS, label);
-        let value = match crate::limits::tiny_cap_of_kind(kind, low, high) {
+        let value = match crate::limits::tiny_cap_of_kind::<T>(kind, low, high) {
             crate::limits::TinyCapChoice::Fixed(value) => value,
             crate::limits::TinyCapChoice::Uniform => self.ordered_in(low, high, label),
             crate::limits::TinyCapChoice::LogScale => {
@@ -1053,7 +1052,6 @@ macro_rules! unsigned {
     ($($t:ty),*) => {$(
         impl sealed::Sealed for $t {}
 
-        #[allow(clippy::unnecessary_cast, reason = "one body for every width, u128 among them")]
         impl Int for $t {
             const BITS: u32 = <$t>::BITS;
             const SIGNED: bool = false;
@@ -1078,7 +1076,6 @@ macro_rules! signed {
     ($($t:ty => $u:ty),*) => {$(
         impl sealed::Sealed for $t {}
 
-        #[allow(clippy::unnecessary_cast, reason = "one body for every width, i128 among them")]
         impl Int for $t {
             const BITS: u32 = <$t>::BITS;
             const SIGNED: bool = true;

@@ -1186,6 +1186,40 @@ fn dogfood_blaze_subsystem_codedb_queries_proof_cache_and_unsafe_discharge() {
 }
 
 #[test]
+fn codedb_orders_callee_contracts_by_symbol_independently_of_registration() {
+    let checked = run_leak_checked(|alloc| {
+        let caller = AddItemOpts {
+            name: "caller",
+            body_digest: BodyDigest::from_bytes(b"body"),
+            spec_digest: SpecDigest::from_bytes(b"contract"),
+            is_pure: true,
+            self_cpu_ns: 0,
+            unsafe_obligations: &[],
+            proof_status: ItemProofStatus::Unverified,
+        };
+        let a = AddItemOpts { name: "a::f", spec_digest: SpecDigest([2; 32]), ..caller };
+        let b = AddItemOpts { name: "a::f", spec_digest: SpecDigest([3; 32]), ..caller };
+        let c = AddItemOpts { name: "z::f", spec_digest: SpecDigest([1; 32]), ..caller };
+        let expected = ProofKey::derive(
+            caller.body_digest, caller.spec_digest, &[a.spec_digest, b.spec_digest, c.spec_digest], &[],
+        );
+        for order in [[a, b, c], [c, b, a]] {
+            let mut db = LinearGuard::new(CodeDb::new(CodeDbLimits::SMALLEST), |d: CodeDb<'_>| {
+                d.free(alloc);
+            });
+            let root = db.add_item(caller, alloc)?;
+            for opts in order {
+                let callee = db.add_item(opts, alloc)?;
+                db.add_call_edge(root, callee, alloc)?;
+            }
+            assert_eq!(db.compute_item_proof_key(root, &[], alloc)?, expected);
+        }
+        Ok::<_, CodeDbError>(())
+    });
+    assert!(checked.is_ok());
+}
+
+#[test]
 fn codedb_enforces_explicit_capacity_bounds() {
     run_leak_checked(|alloc| {
         let mut db = LinearGuard::new(CodeDb::new(CodeDbLimits::SMALLEST), |d: CodeDb<'_>| {

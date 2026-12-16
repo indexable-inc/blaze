@@ -4,7 +4,8 @@
 //! Pure, deterministic, `#![no_std]`, zero `unsafe`, explicit-allocator only.
 
 use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
-use blaze_own::{Alloc, cap::Vec};
+use blaze_own::Alloc;
+use blaze_own::cap::{BTreeSet, Vec};
 
 use crate::{Findings, Level, Levels, Rule, Span};
 
@@ -133,8 +134,10 @@ impl PgoHints {
     /// Looks up the historical weight for `hash` in `O(log N)`.
     #[inline]
     pub fn lookup(&self, hash: u64) -> Option<HotSite> {
-        let idx = self.sites.binary_search_by_key(&hash, |s| s.symbol_hash).ok()?;
-        Some(self.sites[idx])
+        match self.sites.binary_search_by_key(&hash, |s| s.symbol_hash) {
+            Ok(idx) => Some(self.sites[idx]),
+            Err(_) => None,
+        }
     }
 
     /// Looks up the historical weight for a function symbol name.
@@ -254,19 +257,50 @@ pub struct RankedFinding {
     pub level: EffectiveLevel,
 }
 
-/// Finds the innermost enclosing function span containing `pos`.
-#[inline]
-fn enclosing_fn(fn_spans: &[FnSpan], pos: u32) -> Option<FnSpan> {
-    let mut best: Option<FnSpan> = None;
-    for &sp in fn_spans {
-        if sp.range.start <= pos && pos < sp.range.end {
-            match best {
-                Some(prev) if prev.range.len() <= sp.range.len() => {}
-                _ => best = Some(sp),
-            }
+/// Split arbitrary overlapping input spans into disjoint runs once. The shortest
+/// active function wins, with original input order breaking ties. No source-order
+/// assumption on the functions or findings. O(F log F) build, O(log F) per query.
+fn function_runs(spans: &[FnSpan]) -> Vec<FnSpan> using alloc: Alloc<'_> {
+    if spans.iter().all(|sp| sp.range.start < sp.range.end)
+        && spans.windows(2).all(|pair| pair[0].range.end <= pair[1].range.start)
+    {
+        return Vec::from_slice(spans);
+    }
+    let mut edges = Vec::new();
+    for (idx, sp) in spans.iter().enumerate() {
+        if sp.range.start < sp.range.end {
+            edges.push((sp.range.start, idx));
+            edges.push((sp.range.end, idx));
         }
     }
-    best
+    edges.sort_unstable();
+    let mut active = BTreeSet::<(u32, usize)>::new();
+    let mut runs = Vec::new();
+    let mut start = 0;
+    for &(pos, idx) in edges.iter() {
+        if start < pos {
+            if let Some(&(_, winner)) = active.first() {
+                runs.push(FnSpan { range: Span::new(start, pos), symbol_hash: spans[winner].symbol_hash });
+            }
+            start = pos;
+        }
+        let range = spans[idx].range;
+        let key = (range.len(), idx);
+        if pos == range.start {
+            active.insert(key);
+        } else {
+            active.remove(&key);
+        }
+    }
+    active.free();
+    edges.free();
+    runs
+}
+
+#[inline]
+fn enclosing_fn(runs: &[FnSpan], pos: u32) -> Option<FnSpan> {
+    let idx = runs.partition_point(|sp| sp.range.end <= pos);
+    runs.get(idx).copied().filter(|sp| sp.range.start <= pos)
 }
 
 /// Maps every finding in `findings` to its historical profile heat, applies `policy`, drops
@@ -280,13 +314,14 @@ pub fn rank_findings(
     policy: PgoPolicy,
 ) -> Vec<RankedFinding> using alloc: Alloc<'_> {
     let mut out = Vec::with_capacity(findings.list.len());
+    let runs = function_runs(fn_spans);
     for (idx, f) in findings.list.iter().enumerate() {
         let rule = f.rule();
         let base = base_levels.of(rule);
         if base == Level::Off {
             continue;
         }
-        let HeatInfo { heat, share_ppm } = match enclosing_fn(fn_spans, f.range.start) {
+        let HeatInfo { heat, share_ppm } = match enclosing_fn(&runs, f.range.start) {
             Some(sp) => hints.heat_of(sp.symbol_hash),
             None => HeatInfo { heat: Heat::Cold, share_ppm: 0 },
         };
@@ -314,6 +349,7 @@ pub fn rank_findings(
             level,
         });
     }
+    runs.free();
     out.sort_unstable_by(|a, b| {
         b.level
             .cmp(&a.level)
@@ -558,6 +594,9 @@ pub fn suggest_from_jit(
             .then_with(|| b.share_ppm.cmp(&a.share_ppm))
             .then_with(|| a.range.start.cmp(&b.range.start))
             .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.range.end.cmp(&b.range.end))
+            .then_with(|| b.waste_pct.cmp(&a.waste_pct))
+            .then_with(|| b.est_speedup_x10.cmp(&a.est_speedup_x10))
     });
     out
 }
@@ -599,6 +638,7 @@ pub fn suggest_from_pgo(
     min_heat: Heat,
 ) -> Vec<PgoAdvice> using alloc: Alloc<'_> {
     let mut out = Vec::new();
+    let runs = function_runs(fn_spans);
     let mut pos = 0u32;
     let mut brace_depth = 0u32;
     let mut loop_depths = Vec::<u32>::new();
@@ -610,6 +650,7 @@ pub fn suggest_from_pgo(
     // Small sliding window of previous non-trivia tokens (kind tag + byte range).
     let mut prev2_word: Option<&str> = None;
     let mut prev1_word: Option<&str> = None;
+    let mut word_start = 0;
     let mut prev1_punct: u8 = 0;
     let mut prev2_punct: u8 = 0;
     let mut prev_was_cache_padded = false;
@@ -619,7 +660,8 @@ pub fn suggest_from_pgo(
 
     for tok in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
         let start = pos;
-        let end = pos + tok.len;
+        // Span coordinates cannot describe tokens beyond the u32 address space.
+        let Some(end) = pos.checked_add(tok.len) else { break };
         pos = end;
 
         match tok.kind {
@@ -681,13 +723,13 @@ pub fn suggest_from_pgo(
             TokenKind::OpenParen => {
                 // Recognize both capability and explicit-allocator constructors, clear and search calls.
                 if let Some(w1) = prev1_word {
-                    if let Some(fn_sp) = enclosing_fn(fn_spans, start) {
+                    if let Some(fn_sp) = enclosing_fn(&runs, word_start) {
                         let HeatInfo { heat, share_ppm } = hints.heat_of(fn_sp.symbol_hash);
                         if heat >= min_heat {
                             if w1 == "clear" && prev1_punct == b'.' && !loop_depths.is_empty() {
                                 out.push(PgoAdvice {
                                     kind: AdviceKind::UseGenMapForHotClear,
-                                    range: Span::new(start.saturating_sub(w1.len() as u32), end),
+                                    range: Span::new(word_start, end),
                                     heat,
                                     share_ppm,
                                 });
@@ -698,7 +740,7 @@ pub fn suggest_from_pgo(
                             {
                                 out.push(PgoAdvice {
                                     kind: AdviceKind::UseSmallVecForHotLocal,
-                                    range: Span::new(start.saturating_sub(w1.len() as u32), end),
+                                    range: Span::new(word_start, end),
                                     heat,
                                     share_ppm,
                                 });
@@ -709,7 +751,7 @@ pub fn suggest_from_pgo(
                             {
                                 out.push(PgoAdvice {
                                     kind: AdviceKind::UseInterpSearch,
-                                    range: Span::new(start.saturating_sub(w1.len() as u32), end),
+                                    range: Span::new(word_start, end),
                                     heat,
                                     share_ppm,
                                 });
@@ -721,11 +763,13 @@ pub fn suggest_from_pgo(
                 prev1_punct = b'(';
                 prev_was_cache_padded = false;
             }
-            TokenKind::Ident => {
-                let word = &text[start as usize..end as usize];
-                if matches!(word, "for" | "while" | "loop") {
+            TokenKind::Ident | TokenKind::RawIdent => {
+                let spelling = &text[start as usize..end as usize];
+                let word = spelling.strip_prefix("r#").unwrap_or(spelling);
+                word_start = start;
+                if matches!(spelling, "for" | "while" | "loop") {
                     pending_loop = true;
-                } else if word == "struct" {
+                } else if spelling == "struct" {
                     saw_struct_kw = true;
                 } else if word == "CachePadded" {
                     prev_was_cache_padded = true;
@@ -751,7 +795,15 @@ pub fn suggest_from_pgo(
                     prev1_punct = 0;
                 }
             }
-            _ => {
+            TokenKind::Frontmatter { .. } | TokenKind::InvalidIdent | TokenKind::ForcedKeywordIdent
+            | TokenKind::UnknownPrefix | TokenKind::UnknownPrefixLifetime | TokenKind::RawLifetime
+            | TokenKind::GuardedStrPrefix | TokenKind::Literal { .. } | TokenKind::Lifetime { .. }
+            | TokenKind::Comma | TokenKind::CloseParen | TokenKind::OpenBracket | TokenKind::CloseBracket
+            | TokenKind::At | TokenKind::Pound | TokenKind::Tilde | TokenKind::Question | TokenKind::Dollar
+            | TokenKind::Eq | TokenKind::Bang | TokenKind::Gt | TokenKind::Minus | TokenKind::And
+            | TokenKind::Or | TokenKind::Plus | TokenKind::Star | TokenKind::Slash | TokenKind::Caret
+            | TokenKind::Percent | TokenKind::Unknown | TokenKind::Eof => {
+                prev1_word = None;
                 prev2_punct = prev1_punct;
                 prev1_punct = 0;
                 prev_was_cache_padded = false;
@@ -759,6 +811,7 @@ pub fn suggest_from_pgo(
         }
     }
 
+    runs.free();
     loop_depths.free();
     out.sort_unstable_by(|a, b| {
         b.heat
@@ -768,4 +821,47 @@ pub fn suggest_from_pgo(
             .then_with(|| a.kind.cmp(&b.kind))
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortest_enclosing_function_with_input_order_ties() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let runs = function_runs(&[
+                FnSpan { range: Span::new(5, 10), symbol_hash: 1 },
+                FnSpan { range: Span::new(2, 7), symbol_hash: 2 },
+                FnSpan { range: Span::new(1, 11), symbol_hash: 3 },
+                FnSpan { range: Span::new(6, 7), symbol_hash: 4 },
+                FnSpan { range: Span::new(3, 2), symbol_hash: 5 },
+                FnSpan { range: Span::new(12, 13), symbol_hash: 6 },
+            ]);
+            for (pos, expected) in [
+                (11, None), (1, Some(3)), (5, Some(1)), (3, Some(2)),
+                (6, Some(4)), (7, Some(1)), (10, Some(3)), (12, Some(6)),
+            ] {
+                assert_eq!(enclosing_fn(&runs, pos).map(|sp| sp.symbol_hash), expected);
+            }
+            runs.free();
+        }
+    }
+
+    #[test]
+    fn call_ranges_start_at_identifier_across_utf8_trivia() {
+        let src = "fn f() { xs.binary_search/*é1234567890*/(k); Vec::r#new (); }";
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let hints = PgoHints::from_sites(&[HotSite::for_symbol("f", 1, 100_000)]);
+            let spans = [FnSpan::for_symbol(Span::new(0, src.len() as u32), "f")];
+            let advice = suggest_from_pgo(src, &spans, &hints, Heat::Hot);
+            assert_eq!(advice.len(), 2);
+            assert_eq!(advice[0].range.of(src), "binary_search/*é1234567890*/(");
+            assert_eq!(advice[1].range.of(src), "r#new (");
+            advice.free();
+            hints.free();
+        }
+    }
 }

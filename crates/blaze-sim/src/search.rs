@@ -16,8 +16,8 @@ use crate::Root;
 use crate::shrink;
 use crate::limits::{Point, PointId};
 use crate::observe::{ObserveMode, Tally};
-use crate::shrink::Shrinker;
-use crate::tape::{Record, Tail, Tape};
+use crate::shrink::{Fails, Fate, Shrinker};
+use crate::tape::{Choice, Record, Tail, Tape};
 use crate::text::{self, TextError};
 
 /// The setting that gives one seed to run alone.
@@ -520,7 +520,7 @@ fn shrinker_plant(plant: Plant) -> shrink::Plant {
     }
 }
 
-/// The first failure, kept while it is shrunk.
+/// The first case's identity and the failure of the current best tape.
 struct Found {
     seed: Option<u64>,
     case: u32,
@@ -559,8 +559,8 @@ pub struct Search {
     tally: Tally,
     found: Option<Found>,
     shrinker: Option<Shrinker>,
-    /// The tape the final run replays: the shrinker's best.
-    least: blaze_own::Vec<u64, Root>,
+    /// The best's full trace, including calm choices omitted from the replay prefix.
+    expected: blaze_own::Vec<Choice, Root>,
     verdict: Option<Verdict>,
     #[cfg(test)]
     plant: Plant,
@@ -607,7 +607,7 @@ impl Search {
             tally: Tally::new(),
             found: None,
             shrinker: None,
-            least: blaze_own::Vec::new_in(Root::default()),
+            expected: blaze_own::Vec::new_in(Root::default()),
             verdict: None,
             #[cfg(test)]
             plant: Plant::None,
@@ -658,6 +658,7 @@ impl Search {
             return search;
         }
         search.shrinker = Some(Shrinker::new(record, search.config.shrink_runs));
+        search.expected.extend_from_slice(&record.choices);
         search.found = Some(found);
         search.stage = Stage::Shrink;
         search
@@ -774,7 +775,7 @@ impl Search {
             Stage::Final => Next::Run(Proposal {
                 #[cfg(test)]
                 phase: Phase::Final,
-                prefix: &self.least,
+                prefix: self.shrinker.as_ref().expect("a final run replays the best").best(),
                 tail: Tail::Calm,
             }),
             Stage::Done => {
@@ -791,13 +792,21 @@ impl Search {
             Stage::Given => self.ran_given(record, ended),
             Stage::Generate => self.ran_case(record, ended),
             Stage::Shrink => {
-                let found =
-                    self.found.as_ref().expect("a search that shrinks holds its first failure");
-                let same = matches!(&ended, Ended::Failed(failure) if failure.origin == found.failure.origin);
-                self.shrinker
-                    .as_mut()
-                    .expect("a search that shrinks holds its shrinker")
-                    .ran(record, same);
+                let found = self.found.as_mut().expect("a search that shrinks holds a failure");
+                let fails = match &ended {
+                    Ended::Failed(failure) if failure.origin == found.failure.origin => {
+                        Fails::TheSameWay
+                    }
+                    Ended::Failed(..) | Ended::Passed | Ended::Discarded => Fails::Otherwise,
+                };
+                let shrinker = self.shrinker.as_mut().expect("a search that shrinks holds its shrinker");
+                if shrinker.consider(record, fails) == Fate::Kept {
+                    self.expected.clear();
+                    self.expected.extend_from_slice(&record.choices);
+                    if let Ended::Failed(failure) = ended {
+                        found.failure = failure;
+                    }
+                }
             }
             Stage::Final => self.ran_final(record, ended),
             Stage::Done => {
@@ -817,8 +826,6 @@ impl Search {
         if shrinker.step() {
             return;
         }
-        self.least.clear();
-        self.least.extend_from_slice(shrinker.best());
         #[cfg(test)]
         let skips_final_run = self.plant == Plant::SkipsFinalRun;
         #[cfg(not(test))]
@@ -906,6 +913,7 @@ impl Search {
                 let shrinker = Shrinker::new(record, self.config.shrink_runs);
                 self.found = Some(found);
                 self.shrinker = Some(shrinker);
+                self.expected.extend_from_slice(&record.choices);
                 self.stage = Stage::Shrink;
                 return;
             }
@@ -917,14 +925,16 @@ impl Search {
 
     fn ran_final(&mut self, record: &Record, ended: Ended) {
         let found = self.found.take().expect("a search's final run follows its first failure");
-        let shrink_runs = self.shrinker.as_ref().map_or(0, Shrinker::runs);
+        let shrinker = self.shrinker.as_ref().expect("a final run replays the best");
+        let shrink_runs = shrinker.runs();
+        let exact = record.unused == 0 && record.clamped == 0 && record.choices == self.expected;
         let verdict = match ended {
-            Ended::Failed(failure) if failure.origin == found.failure.origin => {
+            Ended::Failed(failure) if exact && failure.origin == found.failure.origin => {
                 #[cfg(test)]
                 let least = {
                     let mut least = record.clone();
                     if self.plant == Plant::ReportsProposed {
-                        least.choices.truncate(self.least.len());
+                        least.choices.truncate(shrinker.best().len());
                     }
                     least
                 };
@@ -944,7 +954,7 @@ impl Search {
                 Verdict::NotAFunction {
                     seed: found.seed,
                     // `Verdict`'s public std `Vec` (the crate's `implicit_allocator` note).
-                    tape: self.least.to_vec(),
+                    tape: shrinker.best().to_vec(),
                     first: found.failure,
                     again,
                 }

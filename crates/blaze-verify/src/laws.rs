@@ -1010,6 +1010,8 @@ where
                 break 'sub;
             }
             if !is_subset_fn(a, b) {
+                // A rejected pair still consumed one probe, even without a sample scan.
+                tested += 1;
                 continue;
             }
             for &x in samples {
@@ -1040,7 +1042,12 @@ where
     //      some arm in `arms`.
     //    - if `missing_witness(universe, arms)` is `Some(w)`, `w` MUST match `universe` AND match
     //      NO arm in `arms`.
-    if plant != LawPlant::SkipExhaustiveWitnessCheck && !exhausted {
+    // Either outcome needs at least one vector (samples is nonempty).
+    let check_witness = plant != LawPlant::SkipExhaustiveWitnessCheck;
+    if check_witness && tested >= fuel.max_vectors {
+        exhausted = true;
+    }
+    if check_witness && !exhausted {
         match missing_witness_fn(universe, arms) {
             None => {
                 for &x in samples {
@@ -1388,6 +1395,33 @@ mod tests {
             assert!(emitted.contains("namespace BlazeLir.LawfulTraits"));
             assert!(emitted.contains("theorem int_interval_subset_sound"));
         });
+    }
+
+    #[test]
+    fn pattern_witness_requires_a_remaining_vector() {
+        for subset in [true, false] {
+            for max_vectors in [1, 2] {
+                let called = core::cell::Cell::new(false);
+                let result = falsify_pattern_domain_laws(
+                    &[0], &0, &[], &[0],
+                    |_, _| true,
+                    |_, _| subset,
+                    |_, _| {
+                        called.set(true);
+                        Some(0)
+                    },
+                    LawFuel { max_vectors, ..LawFuel::TIGHT },
+                );
+                assert_eq!(called.get(), max_vectors == 2);
+                if max_vectors == 1 {
+                    assert!(matches!(result, LawCheckResult::NeedsProof {
+                        reason: NeedsProofReason::FuelExhausted, ..
+                    }));
+                } else {
+                    assert!(matches!(result, LawCheckResult::DischargedAuto { steps_used: 2, .. }));
+                }
+            }
+        }
     }
 
     #[test]

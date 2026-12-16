@@ -162,7 +162,7 @@ enum Turn {
 
 /// How a candidate's run ended, against the failure being shrunk.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Fails {
+pub(crate) enum Fails {
     /// It failed the same way: its record may become the best.
     TheSameWay,
     /// It passed, or failed another way.
@@ -171,7 +171,7 @@ enum Fails {
 
 /// What became of the candidate at the cursor.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Fate {
+pub(crate) enum Fate {
     /// Its record became the best.
     Kept,
     /// It ran and was not kept, or was passed over unrun.
@@ -271,6 +271,14 @@ impl<A: Allocator> ShrinkerIn<A> {
         reason = "public API of the crate, kept as it is: `same` is the caller's comparison of failure origins, and it becomes `Fails` at once"
     )]
     pub fn ran<B: Allocator>(&mut self, record: &RecordIn<B>, same: bool) {
+        let fails = if same { Fails::TheSameWay } else { Fails::Otherwise };
+        self.consider(record, fails);
+    }
+
+    /// Let the search keep the full trace of exactly the candidate the shrinker accepted.
+    #[blaze::pure]
+    #[blaze::nonblocking]
+    pub(crate) fn consider<B: Allocator>(&mut self, record: &RecordIn<B>, fails: Fails) -> Fate {
         assert!(
             self.waiting,
             "blaze-sim: `ShrinkerIn::ran` with no candidate proposed: `next` proposes the case `ran` takes"
@@ -278,7 +286,6 @@ impl<A: Allocator> ShrinkerIn<A> {
         self.waiting = false;
         self.runs += 1;
         record.values_in(&mut self.values);
-        let fails = if same { Fails::TheSameWay } else { Fails::Otherwise };
         let fate = self.keeps(fails);
         if fate == Fate::Kept {
             core::mem::swap(&mut self.best, &mut self.values);
@@ -288,6 +295,7 @@ impl<A: Allocator> ShrinkerIn<A> {
             self.remember(best);
         }
         self.move_on(fate);
+        fate
     }
 
     /// The simplest failing tape so far, as recorded, trailing zeros cut.
@@ -598,7 +606,7 @@ impl<A: Allocator> ShrinkerIn<A> {
                     Some(&value) if has_room(0..value) => {
                         Some(Lowering::Between { lo: 0, hi: value })
                     }
-                    _ => None,
+                    Some(_) | None => None,
                 },
             },
             Lowering::Between { lo, hi } => {

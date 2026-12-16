@@ -37,17 +37,10 @@ pub(super) fn check(
     _in_use: bool,
     _function_end: Option<usize>,
 ) -> Option<Span> {
-    match check {
-        Check::FormatInFormatArgs
-        | Check::PrintlnEmptyString
-        | Check::WritelnEmptyString
-        | Check::PrintLiteral
-        | Check::WriteLiteral
-        | Check::PrintWithNewline
-        | Check::WriteWithNewline
-        | Check::UselessFormat
-        | Check::AssertionsOnConstants => check_macro(check, v, i),
-        _ => check_attribute(check, v, i),
+    if v.is(i, "!") {
+        check_macro(check, v, i)
+    } else {
+        check_attribute(check, v, i)
     }
 }
 
@@ -134,7 +127,9 @@ fn check_attribute(check: Check, v: Tokens<'_>, i: usize) -> Option<Span> {
         }
         Check::IgnoreWithoutReason => bare && v.is(name, "ignore"),
         Check::ShouldPanicWithoutExpect => bare && v.is(name, "should_panic"),
-        _ => false,
+        Check::FormatInFormatArgs | Check::PrintlnEmptyString | Check::WritelnEmptyString
+        | Check::PrintLiteral | Check::WriteLiteral | Check::PrintWithNewline
+        | Check::WriteWithNewline | Check::UselessFormat | Check::AssertionsOnConstants => false,
     };
     matched.then(|| v.span(i, end))
 }
@@ -236,10 +231,7 @@ fn check_macro(check: Check, v: Tokens<'_>, bang: usize) -> Option<Span> {
             name == "writeln" && format != arg && end == format + 1 && v.is(format, "\"\"")
         }
         Check::PrintLiteral | Check::WriteLiteral => {
-            let target = match check {
-                Check::PrintLiteral => printing,
-                _ => writing && format != arg,
-            };
+            let target = if matches!(check, Check::PrintLiteral) { printing } else { writing && format != arg };
             target && v.is(format, "\"{}\"") && v.is(format + 1, ",")
                 && v.is_kind(format + 2, K::Lit) && end == format + 3
                 && v.at(format + 2).starts_with('"')
@@ -260,7 +252,11 @@ fn check_macro(check: Check, v: Tokens<'_>, bang: usize) -> Option<Span> {
             end == arg + 1 && (name == "assert" && matches!(v.at(arg), "true" | "false")
                 || name == "debug_assert" && v.is(arg, "true"))
         }
-        _ => false,
+        Check::DeprecatedSemver | Check::InlineFnWithoutBody | Check::UselessAttribute
+        | Check::DeprecatedCfgAttr | Check::DeprecatedClippyCfgAttr | Check::UnnecessaryClippyCfg
+        | Check::BlanketRestriction | Check::DuplicatedAttributes | Check::EmptyLineAfterOuterAttr
+        | Check::ReprPackedWithoutAbi | Check::NonMinimalCfg | Check::IgnoreWithoutReason
+        | Check::ShouldPanicWithoutExpect => false,
     };
     matched.then(|| v.span(root, end))
 }

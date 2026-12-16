@@ -435,7 +435,7 @@ pub(crate) fn lookup_word_in(bytes: &[u8], start: usize, len: usize) -> u16 {
     // Long path (`9 <= len <= MAX_WORD_LEN`).
     let end = match start.checked_add(len) {
         Some(e) if e <= bytes.len() => e,
-        _ => return NO_WORD,
+        Some(_) | None => return NO_WORD,
     };
     let first8 = match bytes[start..].first_chunk::<8>() {
         Some(c) => *c,
@@ -456,9 +456,7 @@ pub(crate) fn lookup_word_in(bytes: &[u8], start: usize, len: usize) -> u16 {
         if len <= 16 {
             return entry.id;
         }
-        if let Some(mid8) = bytes[start + 8..].first_chunk::<8>()
-            && u64::from_le_bytes(*mid8) == entry.w2
-        {
+        if bytes[start + 8..].first_chunk::<8>().is_some_and(|mid| u64::from_le_bytes(*mid) == entry.w2) {
             return entry.id;
         }
     }
@@ -1145,7 +1143,7 @@ pub(crate) const SEQ_TOK_LEN: [u8; N_SEQS] = {
         while e < elems.len() {
             len += match elems[e] {
                 E::P(sym) if sym == SEP || sym == DOTDOT || sym == NE => 2,
-                _ => 1,
+                E::W(_) | E::P(_) => 1,
             };
             e += 1;
         }

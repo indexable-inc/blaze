@@ -9,9 +9,8 @@
 //! Strictly item-local (`whole == split`), `#![no_std]`, `#![forbid(unsafe_code)]`, zero `as` casts.
 
 use crate::engine::K;
-use crate::rules::scope_track::annotated_end;
+use crate::rules::scope_track::{is_locally_allowed, lint_attrs};
 use crate::rules::{Kind, Module, Sink, View};
-use crate::sequences::{W_ALLOW, W_CFG_ATTR, W_EXPECT};
 use crate::{Rule, Template, TestBits};
 
 pub(crate) const RULE: Module = Module {
@@ -19,7 +18,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::PreferExpectOverAllow,
     name: "prefer-expect-over-allow",
     lint: "prefer_expect_over_allow",
-    version: 1,
+    version: 2,
     exempt: TestBits::NONE,
     kinds: &[
         Kind {
@@ -44,95 +43,28 @@ pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, s
         return;
     }
     let open = if view.punct(i + 1, b'!') { i + 2 } else { i + 1 };
-    if view.punct(open, b'[')
-        && let Some(close) = view.closing(open)
-    {
-        *skip_until = close + 1;
-        if let Some(kind) = classify_attr(view, open + 1, close)
-            && !is_self_expected_with_reason(view, i)
-        {
+    if !view.punct(open, b'[') {
+        return;
+    }
+    let Some(close) = view.closing(open) else { return };
+    *skip_until = close + 1;
+    let mut worst = None;
+    lint_attrs(view, open + 1, close, |expect, from, to| {
+        if !expect {
+            worst = Some(USE_EXPECT);
+        } else if worst.is_none() && !has_non_empty_reason(view, from, to) {
+            worst = Some(EXPECT_WITHOUT_REASON);
+        }
+    });
+    if let Some(kind) = worst {
+        if !is_locally_allowed(view, i, RULE.lint) {
             sink.report(view.span(i, close), kind);
         }
     }
 }
 
-/// Classifies an attribute body (`open + 1 .. close`) as `USE_EXPECT` (`allow(...)`),
-/// `EXPECT_WITHOUT_REASON` (`expect(...)` missing non-empty `reason = "..."`), or `None` (clean).
-fn classify_attr(view: &View<'_, '_>, from: usize, to: usize) -> Option<u8> {
-    if from >= to {
-        return None;
-    }
-    let tok = view.tok(from)?;
-    match tok.word() {
-        W_ALLOW if from + 1 < to && view.punct(from + 1, b'(') => Some(USE_EXPECT),
-        W_EXPECT if from + 1 < to && view.punct(from + 1, b'(') => {
-            let close_paren = view.closing(from + 1)?;
-            if close_paren < to && !has_non_empty_reason(view, from + 2, close_paren) {
-                Some(EXPECT_WITHOUT_REASON)
-            } else {
-                None
-            }
-        }
-        W_CFG_ATTR if from + 1 < to && view.punct(from + 1, b'(') => {
-            let close_paren = view.closing(from + 1)?;
-            if close_paren < to {
-                classify_cfg_attr_items(view, from + 2, close_paren)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-/// Inspects the meta items after the first top-level comma inside `cfg_attr(pred, item1, ...)`.
-fn classify_cfg_attr_items(view: &View<'_, '_>, from: usize, to: usize) -> Option<u8> {
-    // 1. Skip the cfg predicate up to the first depth-0 comma.
-    let mut k = from;
-    let mut depth = 0u32;
-    let mut first_item = None;
-    // Bounded: advances `k` strictly forward up to `to`.
-    while k < to {
-        if view.punct(k, b'(') || view.punct(k, b'[') || view.punct(k, b'{') {
-            depth = depth.saturating_add(1);
-        } else if view.punct(k, b')') || view.punct(k, b']') || view.punct(k, b'}') {
-            depth = depth.saturating_sub(1);
-        } else if depth == 0 && view.punct(k, b',') {
-            first_item = Some(k + 1);
-            break;
-        }
-        k += 1;
-    }
-    let mut item_start = first_item?;
-    let mut worst: Option<u8> = None;
-    // 2. Check each top-level meta item after the predicate.
-    // Bounded: advances `item_start` strictly forward up to `to`.
-    while item_start < to {
-        let mut end = item_start;
-        let mut d = 0u32;
-        while end < to {
-            if view.punct(end, b'(') || view.punct(end, b'[') || view.punct(end, b'{') {
-                d = d.saturating_add(1);
-            } else if view.punct(end, b')') || view.punct(end, b']') || view.punct(end, b'}') {
-                d = d.saturating_sub(1);
-            } else if d == 0 && view.punct(end, b',') {
-                break;
-            }
-            end += 1;
-        }
-        if let Some(kind) = classify_attr(view, item_start, end) {
-            if kind == USE_EXPECT {
-                return Some(USE_EXPECT);
-            }
-            worst = Some(kind);
-        }
-        item_start = end + 1;
-    }
-    worst
-}
-
 /// True when `from..to` (inside `expect(...)`) contains a top-level `reason = "<non-empty>"`.
-fn has_non_empty_reason(view: &View<'_, '_>, from: usize, to: usize) -> bool {
+pub(super) fn has_non_empty_reason(view: &View<'_, '_>, from: usize, to: usize) -> bool {
     let mut k = from;
     // Bounded: advances `k` strictly forward up to `to`.
     while k < to {
@@ -142,7 +74,7 @@ fn has_non_empty_reason(view: &View<'_, '_>, from: usize, to: usize) -> bool {
                     k = close + 1;
                     continue;
                 }
-                _ => break,
+                Some(_) | None => break,
             }
         }
         if view.is_ident(k, "reason")
@@ -159,79 +91,23 @@ fn has_non_empty_reason(view: &View<'_, '_>, from: usize, to: usize) -> bool {
     false
 }
 
-/// True iff an enclosing/preceding `#[expect(blaze::prefer_expect_over_allow, reason = "...")]`
-/// (or `#![expect(...)]` with a non-empty reason) covers `target_idx`. Plain `#[allow(...)]`
-/// intentionally NEVER suppresses this lint.
-fn is_self_expected_with_reason(view: &View<'_, '_>, target_idx: usize) -> bool {
-    let limit = target_idx.min(view.len());
-    let mut i = 0usize;
-    // Bounded: advances `i` strictly forward up to `limit`.
-    while i < limit {
-        let Some(tok) = view.tok(i) else { break };
-        match tok.k {
-            K::P(b'#') => {
-                let inner = view.punct(i + 1, b'!');
-                let open_at = if inner { i + 2 } else { i + 1 };
-                if view.punct(open_at, b'[')
-                    && let Some(close) = view.closing(open_at)
-                {
-                    if attr_expects_self_with_reason(view, open_at + 1, close) {
-                        if inner {
-                            return true;
-                        }
-                        if target_idx <= annotated_end(view, close + 1) {
-                            return true;
-                        }
-                    }
-                    i = close + 1;
-                    continue;
-                }
-            }
-            K::P(b'{') => {
-                if let Some(close) = view.closing(i)
-                    && close < target_idx
-                {
-                    i = close + 1;
-                    continue;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    false
-}
-
-fn attr_expects_self_with_reason(view: &View<'_, '_>, from: usize, to: usize) -> bool {
-    if from + 1 >= to {
-        return false;
-    }
-    if view.tok(from).is_some_and(|t| t.word() == W_EXPECT)
-        && view.punct(from + 1, b'(')
-        && let Some(close_paren) = view.closing(from + 1)
-        && close_paren < to
-        && has_non_empty_reason(view, from + 2, close_paren)
-    {
-        let mut j = from + 2;
-        while j < close_paren {
-            if view.is_ident(j, "prefer_expect_over_allow") {
-                let preceded_by_colons = j >= 2 && view.colons(j - 2);
-                if !preceded_by_colons || (j >= 3 && view.is_ident(j - 3, "blaze")) {
-                    return true;
-                }
-            }
-            j += 1;
-        }
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use crate::rules::tests::{FILE, found, message, none};
     use crate::{Findings, Level, RootMarks, Rule, RuleSet, Step, Template, Unit, lint};
 
     const R: Rule = Rule::PreferExpectOverAllow;
+
+    #[test]
+    fn nested_cfg_attr_predicates_and_sibling_scopes() {
+        let src = "#[cfg_attr(any(a, b), cfg_attr(c, expect(foo)))] fn f() {}";
+        assert!(found(R, src, FILE) == [("expect-without-reason", "#[cfg_attr(any(a, b), cfg_attr(c, expect(foo)))]")]);
+        let nested = r#"fn f() {
+            { #![expect(blaze::prefer_expect_over_allow, reason = "generated")] #[expect(x)] let a = 0; }
+            #[expect(y)] let b = 0;
+        }"#;
+        assert!(found(R, nested, FILE) == [("expect-without-reason", "#[expect(y)]")]);
+    }
 
     #[test]
     fn registration_is_deny_by_default_and_skips_plain_rust_deps() {

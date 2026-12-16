@@ -11,6 +11,41 @@ use blaze_rng::SplitMix64;
 use crate::tape::{Choice, Int, Note, Plant, Record, Span, Tail, Tape};
 use crate::{Broke, Config, Root};
 
+#[test]
+fn seeded_lists_can_take_the_only_optional_element() {
+    let mut seen = [false; 2];
+    for seed in 0..32 {
+        let tape = Tape::seeded(seed);
+        let list = tape.vec(0..=1, "optional", |_| ());
+        seen[list.len()] = true;
+    }
+    assert_eq!(seen, [true, true]);
+}
+
+#[cfg(feature = "edge-first")]
+#[test]
+fn allocated_text_replays_the_same_shapes_and_following_draw() {
+    let tape = Tape::calm();
+    let mut first = Record::new();
+    let mut replay = Record::new();
+    let mut values = blaze_own::Vec::new_in(Root::default());
+    for seed in 0..64 {
+        tape.reset(&[], Tail::Seeded(SplitMix64::new(seed)));
+        let expected = tape.any::<String>("text");
+        let after = tape.next_u64("after");
+        tape.finish(&mut first);
+        first.values_in(&mut values);
+        tape.reset(&values, Tail::Calm);
+        let actual: blaze_own::String<Root> =
+            crate::AnyIn::any_in(&tape, "text", Root::default());
+        assert_eq!(actual.as_str(), expected.as_str(), "seed {seed}");
+        assert_eq!(tape.next_u64("after"), after, "seed {seed}");
+        tape.finish(&mut replay);
+        assert_eq!(&first.choices[..], &replay.choices[..]);
+        assert_eq!(&first.spans[..], &replay.spans[..]);
+    }
+}
+
 /// One call of a method `Tape` and `SplitMix64` share, with its arguments.
 #[derive(Clone, Copy, Debug)]
 enum Call {

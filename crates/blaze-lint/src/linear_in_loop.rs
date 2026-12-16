@@ -103,7 +103,7 @@ fn classify_type_at(text: &str, toks: &[Tok], match_pos: &[u32], mut at: usize) 
     match last_seg {
         Some(seg) if is_linear_seq_type_name(seg) => LocalKind::LinearSeq,
         Some(seg) if is_map_or_set_type_name(seg) => LocalKind::MapOrSet,
-        _ => LocalKind::Other,
+        Some(_) | None => LocalKind::Other,
     }
 }
 
@@ -146,7 +146,7 @@ fn classify_init_at(text: &str, toks: &[Tok], mut at: usize) -> LocalKind {
     match type_seg {
         Some(seg) if is_linear_seq_type_name(seg) => LocalKind::LinearSeq,
         Some(seg) if is_map_or_set_type_name(seg) => LocalKind::MapOrSet,
-        _ => LocalKind::Other,
+        Some(_) | None => LocalKind::Other,
     }
 }
 
@@ -182,7 +182,7 @@ impl<'u> LinearMethods<'u> {
         match (has(LocalKind::LinearSeq), has(LocalKind::MapOrSet)) {
             (true, false) => Some(LocalKind::LinearSeq),
             (false, true) => Some(LocalKind::MapOrSet),
-            _ => None,
+            (false, false) | (true, true) => None,
         }
     }
 }
@@ -230,6 +230,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     toks: self.toks,
                     match_pos: self.match_pos,
                     saw_allow_attr: self.saw_allow_attr,
+                    local_allows: &self.local_allows[..],
                     scope: self.scope,
                 };
                 if let Some((_, _, _, close)) = find_fn_parts(&view, i) {
@@ -248,7 +249,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     let _ = state.evidence.insert(key, ());
                 }
             }
-            _ => {}
+            K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
         }
     }
 
@@ -262,6 +263,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             toks: self.toks,
             match_pos: self.match_pos,
             saw_allow_attr: self.saw_allow_attr,
+            local_allows: &self.local_allows[..],
             scope: self.scope,
         };
         is_locally_allowed(&view, i, "linear_in_loop")
@@ -406,7 +408,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             match state.classify(name) {
                 Some(LocalKind::MapOrSet) => return true,
                 Some(LocalKind::LinearSeq) => return false,
-                _ => {}
+                Some(LocalKind::Other) | None => {}
             }
         }
         is_map_or_set_name(name)

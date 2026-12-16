@@ -1,5 +1,5 @@
-//! Both cause-loss rules share one token walk. The original deny owns bare
-//! parameters when enabled. Advice covers typed underscores and standalone use.
+//! Both cause-loss rules share one token walk. The deny owns untyped and
+//! named parameters. Advice covers typed underscores and standalone use.
 
 use blaze_hash::cap::Map;
 use blaze_own::{Alloc, cap::Vec};
@@ -13,7 +13,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::LossyMapErr,
     name: "lossy-map-err",
     lint: "lossy_map_err",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "map-err",
@@ -72,8 +72,10 @@ impl<'u> Bindings<'u> {
         if !v.punct(pipe, b'|') {
             return;
         }
-        let Some(name) = v.path_ident(pipe + 1) else { return };
-        let template = if rules.runs(Rule::SwallowedErrorCause) && v.punct(pipe + 2, b'|') {
+        let param = pipe + 1 + usize::from(v.is_ident(pipe + 1, "mut"));
+        let Some(name) = v.path_ident(param) else { return };
+        let typed = v.punct(param + 1, b':') && !v.colons(param + 1);
+        let template = if rules.runs(Rule::SwallowedErrorCause) && (!typed || !name.starts_with('_')) {
             Template::SwallowedErrorCause
         } else if rules.runs(Rule::LossyMapErr) && name.starts_with('_') {
             Template::LossyMapErr
@@ -81,12 +83,12 @@ impl<'u> Bindings<'u> {
             return;
         };
         let Some(close) = v.closing(i + 1) else { return };
-        let Some(body) = body_start(v, pipe + 2, close) else { return };
+        let Some(body) = body_start(v, param + 1, close) else { return };
         let end = close - usize::from(v.punct(close - 1, b','));
         if body >= end || not_an_error(v, i - 2) || intentional(v, body, end, template == Template::LossyMapErr) {
             return;
         }
-        self.track(name, v.span(pipe + 1, pipe + 1), template, 0, body, close);
+        self.track(name, v.span(param, param), template, 0, body, close);
     }
 
     pub(super) fn track(
@@ -107,8 +109,10 @@ impl<'u> Bindings<'u> {
     fn read(&mut self, name: &str, i: usize) {
         if let Some(&index) = self.names.get(name) {
             let binding = &self.stack[index];
-            if i >= binding.body && let Some(check) = binding.check {
-                self.checks[check].used = true;
+            if i >= binding.body {
+                if let Some(check) = binding.check {
+                    self.checks[check].used = true;
+                }
             }
         }
     }
@@ -161,10 +165,10 @@ impl<'u> Bindings<'u> {
                 && (matches!(v.kind(i - 2), Some(K::P(b'(' | b',' | b'=' | b'{' | b'|'))) || v.is_ident(i - 2, "move"))
             {
                 self.bind(name, i + 2, End::Expression(self.depth), None);
-            } else if !tok.is_decl_name() && !v.punct(i + 1, b':')
-                && let Some(check) = self.stack[index].check
-            {
-                self.checks[check].used = true;
+            } else if !tok.is_decl_name() && !v.punct(i + 1, b':') {
+                if let Some(check) = self.stack[index].check {
+                    self.checks[check].used = true;
+                }
             }
         } else if tok.k == K::Lit && i >= 3 && v.punct(i - 2, b'!')
             && matches!(v.ident(i - 3), Some("format" | "format_args" | "print" | "println" | "eprint" | "eprintln" | "panic"))
@@ -234,4 +238,27 @@ fn intentional(v: &View<'_, '_>, mut at: usize, mut end: usize, skip_unit: bool)
     }
     (skip_unit && at == end) || (matches!(v.ident(at), Some("panic" | "unreachable" | "todo" | "unimplemented"))
         && v.punct(at + 1, b'!'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{FILE, found, none};
+    use crate::Rule;
+
+    #[test]
+    fn typed_named_parameters_are_checked_for_cause_loss() {
+        let deny = Rule::SwallowedErrorCause;
+        for src in [
+            "fn f() { read().map_err(|cause: io::Error| E::Io) }",
+            "fn f() { read().map_err(move |mut cause: Error<A, B>| E::Io) }",
+            "fn f() { read().map_err(|cause,| E::Io) }",
+        ] {
+            assert_eq!(found(deny, src, FILE), [("map-err", "cause")]);
+            none(Rule::LossyMapErr, &[src]);
+        }
+        none(deny, &[
+            "fn f() { read().map_err(|cause: io::Error| E::Io(cause)) }",
+            "fn f() { xs.binary_search(k).map_err(|pos: usize| E::Missing) }",
+        ]);
+    }
 }

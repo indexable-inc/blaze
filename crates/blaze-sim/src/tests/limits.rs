@@ -296,6 +296,14 @@ fn search_refuses_enforce_by_name() {
     assert!(said.contains("`ObserveMode::Enforce` is judged by the driver"), "{said}");
 }
 
+#[test]
+fn tiny_cap_scales_signed_values_without_multiplying_the_sign_bias() {
+    assert_eq!(Tape::replay(&[8]).tiny_cap(64i32, 4096, "double"), 128);
+    assert_eq!(Tape::replay(&[10]).tiny_cap(64i128, 4096, "quadruple"), 256);
+    assert_eq!(Tape::replay(&[10]).tiny_cap(i128::MAX - 1, i128::MAX, "cap"), i128::MAX);
+    assert_eq!(Tape::replay(&[8]).tiny_cap(i128::MIN, 0, "negative"), i128::MIN + 2);
+}
+
 /// `tiny_cap` biases hard to tiny boundaries (`min`, `min + 1`, `2x`, `4x`, log-scale steps, `max`)
 /// with calm equal to `min`, so byte caps like `64..=4096` cross rollovers on every seed.
 #[test]

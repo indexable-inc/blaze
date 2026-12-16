@@ -685,15 +685,6 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
         )
     }
 
-    fn is_nonzero_literal(&self, id: CicExprId) -> Option<bool> {
-        match self.func.expr(id)? {
-            CicExpr::UintLit(n) => Some(n != 0),
-            CicExpr::IntLit(n) => Some(n != 0),
-            CicExpr::Param(_) | CicExpr::Result | CicExpr::BoolLit(_) | CicExpr::UnOp { .. }
-            | CicExpr::BinOp { .. } | CicExpr::Select { .. } | CicExpr::Trap | CicExpr::Ub => None,
-        }
-    }
-
     fn record_safety_goal(&mut self, path_cond: Option<PredId>, cond: PredId) {
         let obl = match path_cond {
             Some(pc) => self.b.pred_implies(pc, cond),
@@ -719,9 +710,6 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
             (CicBinOp::Add, false) => self.b.cmp(BvCmp::Uge, res, lhs),
             (CicBinOp::Sub, false) => self.b.cmp(BvCmp::Uge, lhs, rhs),
             (CicBinOp::Add | CicBinOp::Sub, true) => {
-                if width < 2 {
-                    return;
-                }
                 let zero = self.b.bv_const(0, width);
                 let l_neg = self.b.cmp(BvCmp::Slt, lhs, zero);
                 let r_neg = self.b.cmp(BvCmp::Slt, rhs, zero);
@@ -874,7 +862,7 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
                         self.lower_expr(arg, expected_ty, in_requires, path_cond, depth + 1)?;
                     match inner {
                         LoweredBv::Bv { id: bv, width, signed } => {
-                            if self.check_overflow && !in_requires && signed && width >= 2 && width <= 64 {
+                            if self.check_overflow && !in_requires && signed && (1..=64).contains(&width) {
                                 let min_bits = 1u64 << (width - 1);
                                 let min_c = self.b.bv_const(min_bits, width);
                                 let not_min = self.b.cmp(BvCmp::Ne, bv, min_c);
@@ -985,6 +973,12 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
         }
 
         let operand_hint = if op.is_comparison() { None } else { expected_ty };
+        // Reflexivity is strict. Lower the shared node once so any path-local
+        // safety obligations survive even when its result is unused.
+        if op == CicBinOp::Eq && lhs == rhs {
+            self.lower_expr(lhs, operand_hint, in_requires, path_cond, depth + 1)?;
+            return Some(LoweredBv::Bool(self.b.pred_const(true)));
+        }
         let lhs_is_lit = self.is_int_literal(lhs);
         let rhs_is_lit = self.is_int_literal(rhs);
 
@@ -1046,33 +1040,81 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
                     CicBinOp::BitAnd => BvBinOp::BitAnd,
                     CicBinOp::BitOr => BvBinOp::BitOr,
                     CicBinOp::BitXor => BvBinOp::BitXor,
-                    CicBinOp::Shl => BvBinOp::Shl,
-                    CicBinOp::Shr => if ls { BvBinOp::AShr } else { BvBinOp::LShr },
-                    CicBinOp::Div | CicBinOp::Rem => {
-                        if ls {
-                            // `bv_lrat` supports unsigned `UDiv`/`URem`; signed division falls
-                            // through to the CIC kernel.
-                            return None;
+                    CicBinOp::Shl | CicBinOp::Shr => {
+                        // Compare the original count as unsigned so negatives also fail.
+                        // A precondition must not assume its own definedness.
+                        if in_requires {
+                            match self.func.expr(rhs)? {
+                                CicExpr::UintLit(n) if n < u64::from(lw) => {}
+                                CicExpr::IntLit(n) if n >= 0 && n < i128::from(lw) => {}
+                                CicExpr::UintLit(_) | CicExpr::IntLit(_) | CicExpr::Param(_)
+                                | CicExpr::Result | CicExpr::BoolLit(_) | CicExpr::UnOp { .. }
+                                | CicExpr::BinOp { .. } | CicExpr::Select { .. }
+                                | CicExpr::Trap | CicExpr::Ub => return None,
+                            }
+                        } else {
+                            let width = self.b.bv_const(u64::from(lw), rw);
+                            let valid = self.b.cmp(BvCmp::Ult, ri, width);
+                            self.record_safety_goal(path_cond, valid);
+                            with alloc = self.alloc { self.branch_conds.push((path_cond, valid)) };
                         }
-                        match self.is_nonzero_literal(rhs) {
-                            Some(true) => {}
-                            Some(false) => return None,
-                            None => {
-                                if in_requires {
-                                    return None;
-                                }
-                                let zero = self.b.bv_const(0, rw);
-                                let nonzero = self.b.cmp(BvCmp::Ne, ri, zero);
-                                self.record_safety_goal(path_cond, nonzero);
-                                // Compare the panic decision across runs even when both may panic.
-                                with alloc = self.alloc { self.branch_conds.push((path_cond, nonzero)) };
+                        if op == CicBinOp::Shl {
+                            BvBinOp::Shl
+                        } else if ls {
+                            BvBinOp::AShr
+                        } else {
+                            BvBinOp::LShr
+                        }
+                    }
+                    CicBinOp::Div | CicBinOp::Rem => {
+                        let zero = self.b.bv_const(0, rw);
+                        if in_requires {
+                            // Only literal divisors known to be total can enter assumptions.
+                            if !self.is_int_literal(rhs) || matches!(
+                                self.func.expr(rhs)?,
+                                CicExpr::UintLit(0) | CicExpr::IntLit(0) | CicExpr::IntLit(-1)
+                            ) {
+                                return None;
+                            }
+                        } else {
+                            let nonzero = self.b.cmp(BvCmp::Ne, ri, zero);
+                            self.record_safety_goal(path_cond, nonzero);
+                            with alloc = self.alloc { self.branch_conds.push((path_cond, nonzero)) };
+                            if ls {
+                                let min = self.b.bv_const(1u64 << (lw - 1), lw);
+                                let minus_one = self.b.bv_const(bv_mask_u64(lw), lw);
+                                let not_min = self.b.cmp(BvCmp::Ne, li, min);
+                                let not_minus_one = self.b.cmp(BvCmp::Ne, ri, minus_one);
+                                let fits = self.b.pred_or(not_min, not_minus_one);
+                                self.record_safety_goal(path_cond, fits);
+                                with alloc = self.alloc { self.branch_conds.push((path_cond, fits)) };
                             }
                         }
-                        if op == CicBinOp::Div {
+                        let unsigned_op = if op == CicBinOp::Div {
                             BvBinOp::UDiv
                         } else {
                             BvBinOp::URem
+                        };
+                        if ls {
+                            // Unsigned magnitudes represent even abs(MIN). Division truncates
+                            // toward zero and the remainder takes the dividend's sign.
+                            let l_neg = self.b.cmp(BvCmp::Slt, li, zero);
+                            let r_neg = self.b.cmp(BvCmp::Slt, ri, zero);
+                            let neg_l = self.b.bv_un(BvUnOp::Neg, li);
+                            let neg_r = self.b.bv_un(BvUnOp::Neg, ri);
+                            let abs_l = self.b.bv_ite(l_neg, neg_l, li);
+                            let abs_r = self.b.bv_ite(r_neg, neg_r, ri);
+                            let magnitude = self.b.bv_bin(unsigned_op, abs_l, abs_r);
+                            let negative = if op == CicBinOp::Div {
+                                self.b.pred_xor(l_neg, r_neg)
+                            } else {
+                                l_neg
+                            };
+                            let negated = self.b.bv_un(BvUnOp::Neg, magnitude);
+                            let id = self.b.bv_ite(negative, negated, magnitude);
+                            return Some(LoweredBv::Bv { id, width: lw, signed: true });
                         }
+                        unsigned_op
                     }
                     CicBinOp::Eq => return compare(BvCmp::Eq),
                     CicBinOp::Ne => return compare(BvCmp::Ne),
@@ -1550,7 +1592,7 @@ fn prove_bv_safety<'a>(
     }
 }
 
-/// Verifies exact 2's-complement non-overflow of every `+`, `-`, `*`, and signed unary `-` in
+/// Verifies checked arithmetic, shift counts and division/remainder definedness in
 /// `cic_fn.body` under `cic_fn.requires` (`#![deny(blaze::implicit_overflow)]`).
 fn prove_cic_fn_overflow<'a>(
     qual: &str,
@@ -2426,12 +2468,22 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
         function_body: bool,
     ) -> Result<(CicExprId, CicTy), Guarded<'a, CapString>> {
         let mut tail = None;
+        let mut evaluated = None;
         for c in self.tree.children(stmt_list) {
             let Some(n) = self.tree.get(c) else { continue };
             let expr = match n.kind {
                 SyntaxKind::L_CURLY | SyntaxKind::R_CURLY | SyntaxKind::SEMICOLON => continue,
                 SyntaxKind::LET_STMT => {
-                    self.lower_let_stmt(c, allow_result, depth)?;
+                    let init = self.lower_let_stmt(c, allow_result, depth)?;
+                    // CIC has no sequencing node. For bool and integer values,
+                    // reflexive equality evaluates the initializer and then
+                    // yields true. Keep it at this block's entry path even for
+                    // discarded, shadowed or only conditionally used bindings.
+                    let strict = self.push_binary(CicBinOp::Eq, init, init);
+                    evaluated = Some(match evaluated {
+                        Some(prev) => self.push_binary(CicBinOp::BitAnd, prev, strict),
+                        None => strict,
+                    });
                     continue;
                 }
                 // Only a return statement may stand in for a tail expression.
@@ -2448,11 +2500,26 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
                 let value = self.tree.first_expr(expr).ok_or_else(|| {
                     copy_text("bare `return` without value is unsupported in theorem/contract", self.alloc)
                 })?;
-                return self.lower_expr(value, allow_result, prefer_signed, depth + 1);
+                tail = Some(self.lower_expr(value, allow_result, prefer_signed, depth + 1)?);
+                break;
             }
             tail = Some(self.lower_expr(expr, allow_result, prefer_signed, depth)?);
         }
-        tail.ok_or_else(|| copy_text("function/block body has no return expression", self.alloc))
+        let (value, ty) = tail.ok_or_else(|| {
+            copy_text("function/block body has no return expression", self.alloc)
+        })?;
+        let Some(cond) = evaluated else { return Ok((value, ty)) };
+        let otherwise = match ty {
+            CicTy::Bool => CicExpr::BoolLit(false),
+            CicTy::Uint(_) => CicExpr::UintLit(0),
+            CicTy::Int(_) => CicExpr::IntLit(0),
+            CicTy::Nat | CicTy::Unit => return Err(copy_text(
+                "unsupported block result type after let binding", self.alloc,
+            )),
+        };
+        let else_val = self.cic_fn.push_expr(otherwise);
+        let id = self.cic_fn.push_expr(CicExpr::Select { cond, then_val: value, else_val });
+        Ok((id, ty))
     }
 
     fn lower_let_stmt(
@@ -2460,7 +2527,7 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
         let_node: u32,
         allow_result: bool,
         depth: u32,
-    ) -> Result<(), Guarded<'a, CapString>> {
+    ) -> Result<CicExprId, Guarded<'a, CapString>> {
         if self
             .tree
             .first_child_of_kind(let_node, SyntaxKind::LET_ELSE)
@@ -2504,8 +2571,29 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
         })?;
         let prefer_signed = annotated_ty.filter(|ty| ty.is_word())
             .map_or(self.default_signed, CicTy::is_signed);
+        let first_expr = self.cic_fn.exprs.len();
         let (init_id, inferred_ty) =
             self.lower_expr(init, allow_result, prefer_signed, depth + 1)?;
+        // CIC literals carry signedness but no width. A let annotation or
+        // literal suffix is lost before the strict initializer check. Reject
+        // arithmetic without a typed operand instead of evaluating it at 64 bits.
+        for &expr in &self.cic_fn.exprs.as_slice()[first_expr..] {
+            let operands = match expr {
+                CicExpr::BinOp { op: CicBinOp::Shl | CicBinOp::Shr, lhs, .. }
+                | CicExpr::UnOp { op: CicUnOp::Neg | CicUnOp::BitNot, arg: lhs } => (lhs, lhs),
+                CicExpr::BinOp { op, lhs, rhs } if !op.returns_bool() => (lhs, rhs),
+                CicExpr::BinOp { .. } | CicExpr::UnOp { op: CicUnOp::Not, .. }
+                | CicExpr::Select { .. } | CicExpr::Param(_) | CicExpr::Result
+                | CicExpr::BoolLit(_) | CicExpr::IntLit(_) | CicExpr::UintLit(_)
+                | CicExpr::Trap | CicExpr::Ub => continue,
+            };
+            if self.untyped_integer(operands.0) && self.untyped_integer(operands.1) {
+                return Err(copy_text(
+                    "cannot preserve integer width in literal-only let initializer arithmetic",
+                    self.alloc,
+                ));
+            }
+        }
         let ty = annotated_ty.unwrap_or(inferred_ty);
         if name != "_" {
             with alloc = self.alloc {
@@ -2513,7 +2601,27 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
                 self.shadowed.push((name, previous));
             };
         }
-        Ok(())
+        Ok(init_id)
+    }
+
+    fn untyped_integer(&self, mut id: CicExprId) -> bool {
+        // Select infers width from the first nonliteral arm, like the BV lowerer.
+        for _ in 0..MAX_EXPR_DEPTH {
+            match self.cic_fn.expr(id) {
+                Some(CicExpr::IntLit(_) | CicExpr::UintLit(_)) => return true,
+                Some(CicExpr::Select { then_val, else_val, .. }) => {
+                    id = if matches!(self.cic_fn.expr(then_val), Some(CicExpr::IntLit(_) | CicExpr::UintLit(_))) {
+                        else_val
+                    } else {
+                        then_val
+                    };
+                }
+                Some(CicExpr::Param(_) | CicExpr::Result | CicExpr::BoolLit(_)
+                    | CicExpr::BinOp { .. } | CicExpr::UnOp { .. }) => return false,
+                Some(CicExpr::Trap | CicExpr::Ub) | None => return true,
+            }
+        }
+        true
     }
 
     /// Lowers a `PATTERN_TYPE` (`T is where <expr>` or `T is lo..` / `T is lo..=hi` / `T is k`)
@@ -3039,10 +3147,10 @@ fn lower_fn_node_with_options<'s, 'a>(
 }
 
 /// Returns `true` if `node` (inside a function body, excluding nested `FN` items) contains any
-/// `+`, `-`, or `*` binary arithmetic expression (or unary `-`).
+/// potentially overflowing arithmetic, including unary negation and shifts.
 fn body_has_arith_ops(tree: &CstTree<'_, '_>, node: u32, depth: u32) -> bool {
     if depth >= MAX_EXPR_DEPTH {
-        return false;
+        return true;
     }
     let Some(n) = tree.get(node) else {
         return false;
@@ -3050,11 +3158,14 @@ fn body_has_arith_ops(tree: &CstTree<'_, '_>, node: u32, depth: u32) -> bool {
     if n.kind == SyntaxKind::FN {
         return false;
     }
-    if n.kind == SyntaxKind::BIN_EXPR {
+    if matches!(n.kind, SyntaxKind::BIN_EXPR | SyntaxKind::PREFIX_EXPR) {
         for c in tree.children(node) {
-            if let Some(ch) = tree.get(c)
-                && matches!(ch.kind, SyntaxKind::PLUS | SyntaxKind::MINUS | SyntaxKind::STAR)
-            {
+            let Some(ch) = tree.get(c) else { return true };
+            if ch.kind == SyntaxKind::MINUS || (n.kind == SyntaxKind::BIN_EXPR && matches!(
+                ch.kind,
+                SyntaxKind::PLUS | SyntaxKind::STAR | SyntaxKind::SLASH | SyntaxKind::PERCENT
+                | SyntaxKind::SHL | SyntaxKind::SHR
+            )) {
                 return true;
             }
         }
@@ -9623,8 +9734,7 @@ fn refl(x: u32) -> bool {
 
     #[test]
     fn deterministic_bv_prover_refutes_buggy_signed_shift_and_proves_biased_shift() {
-        // The BV lowerer supports unsigned division only. Specify truncation toward
-        // zero independently of the sign-mask implementation with a conditional.
+        // Specify truncation independently of the sign-mask implementation.
         let src = r#"
 #![feature(blaze_verify)]
 fn half_buggy(x: i32) -> (r: i32)
@@ -10128,6 +10238,57 @@ pub extern "C" fn main() -> i32 {
         let wire = good.pcc_wire.as_ref().expect("safe_add must carry BLAZE-PCC-V1 wire");
         verify_pcc_wire(wire.0.as_str(), &EffectManifest::pure_total(), alloc)
             .expect("safe_add PCC wire must verify");
+    }
+
+    #[test]
+    fn checked_arithmetic_covers_negation_shift_and_signed_div_rem() {
+        let reports = prove_fixture("checked.rs", r#"
+#![deny(blaze::implicit_overflow)]
+fn negate(x: i8) -> i8 { -x }
+fn shift(x: i8, k: i8) -> i8 { x >> k }
+fn quotient(x: i8) -> i8 { x / -1 }
+fn remainder(x: i8) -> i8 { x % -1 }
+fn unused(x: u8) -> u8 { let _ = x + 1; return x; }
+fn eager(x: u8) -> u8 { let y = x + 1; if x < 255 { y } else { x } }
+fn safe_shift(x: i8, k: i8) -> i8 {
+    if k >= 0 && k < 8 { x << k } else { x }
+}
+fn safe_rem(x: i8, d: i8) -> i8 {
+    if d == 0 || d == -1 { 0 } else { x % d }
+}
+"#);
+        assert_eq!(reports.len(), 8);
+        for (index, report) in reports.as_slice().iter().enumerate() {
+            assert_eq!(report.kind, ObligationKind::OverflowSafety);
+            let expected = if index < 6 { ProveStatus::Refuted } else { ProveStatus::Proved };
+            assert_eq!(report.status, expected, "{}", report.item.0.as_str());
+        }
+    }
+
+    #[test]
+    fn let_arithmetic_requires_a_width_in_cic() {
+        let reports = prove_fixture("local_width.rs", r#"
+#![deny(blaze::implicit_overflow)]
+fn annotated() -> u8 { let _: u8 = 255 + 1; 0 }
+fn suffix() -> u8 { let _ = 255u8 + 1; 0 }
+fn typed(x: u8) -> u8 { let _: u8 = x + 1; 0 }
+"#);
+        assert_eq!(reports.len(), 3);
+        assert_eq!(reports[0].status, ProveStatus::Refused);
+        assert_eq!(reports[1].status, ProveStatus::Refused);
+        assert_eq!(reports[2].status, ProveStatus::Refuted);
+    }
+
+    #[test]
+    fn signed_div_rem_truncate_toward_zero() {
+        let reports = prove_fixture("signed.rs", r#"
+#[blaze::theorem]
+fn truncates(x: i8) -> bool {
+    x != -7 || (x / 3 == -2 && x % 3 == -1 && x / -3 == 2 && x % -3 == -1)
+}
+"#);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].status, ProveStatus::Proved);
     }
 
     #[test]

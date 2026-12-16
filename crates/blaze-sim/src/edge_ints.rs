@@ -28,6 +28,7 @@
 
 #![blaze::sans_io]
 
+#[cfg(any(test, feature = "edge-first"))]
 use crate::tape::Tape;
 #[cfg(feature = "edge-first")]
 use crate::tape::{Int, SIGN};
@@ -570,15 +571,11 @@ impl SizeRow {
 /// kind first, one choice whose calm part means `None`. `Tape::vec` (piece S2) calls it.
 ///
 /// With the feature off: `None`, and nothing is drawn.
-#[cfg(not(feature = "edge-first"))]
+#[cfg(all(test, not(feature = "edge-first")))]
 #[blaze::pure]
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
-#[allow(
-    dead_code,
-    reason = "piece S2's `Tape::vec` is its caller; until that call is written nothing else is"
-)]
 pub(crate) fn size(_tape: &Tape, _min: usize, _max: usize, _label: &'static str) -> Option<usize> {
     None
 }
@@ -587,10 +584,6 @@ pub(crate) fn size(_tape: &Tape, _min: usize, _max: usize, _label: &'static str)
 /// list in four, else `None`. One choice drawn.
 #[cfg(feature = "edge-first")]
 #[blaze::nonblocking]
-#[allow(
-    dead_code,
-    reason = "piece S2's `Tape::vec` is its caller; until that call is written only the tests call it"
-)]
 pub(crate) fn size(tape: &Tape, min: usize, max: usize, label: &'static str) -> Option<usize> {
     assert!(min <= max, "the list `{label}` has no size: {min}..={max} is empty");
     let slot = edge_slot(tape, SIZE_EDGE_SLOTS, label)?;

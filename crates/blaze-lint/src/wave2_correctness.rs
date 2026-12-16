@@ -379,7 +379,7 @@ impl<'a> State<'a> {
                         self.record(v, parent, name, TO_STRING, range, out);
                     }
                 }
-                _ => {}
+                ImplKind::Display | ImplKind::Debug | ImplKind::Inherent => {}
             }
         }
         if self.active & FORMAT_CHECKS != 0 && v.is(i, "!") {
@@ -446,7 +446,7 @@ fn unportable_discriminant(v: Tokens<'_>, i: usize, repr: Repr) -> Option<Span> 
         Repr::Isize if negative => magnitude <= 1u128 << 31,
         Repr::Isize => magnitude <= i32::MAX as u128,
         Repr::Usize if !negative => magnitude <= u32::MAX as u128,
-        _ => true,
+        Repr::Usize | Repr::Fixed => true,
     };
     (!portable).then(|| v.span(variant, value))
 }
@@ -476,7 +476,7 @@ fn format_macro(v: Tokens<'_>, i: usize, kind: ImplKind, active: u128, out: &mut
     let recursive = match kind {
         ImplKind::Display => ("\"{}\"", "\"{self}\""),
         ImplKind::Debug => ("\"{:?}\"", "\"{self:?}\""),
-        _ => return,
+        ImplKind::Inherent | ImplKind::Visitor => return,
     };
     if v.is(format, recursive.0) && v.is(format + 1, ",")
         && v.is(format + 2, "self") && end == format + 3
@@ -607,6 +607,7 @@ fn invisible_characters(v: Tokens<'_>, i: usize) -> Option<Span> {
 
 fn expr_boundary(v: Tokens<'_>, i: usize) -> bool {
     matches!(v.prev(i), "" | "=" | "(" | "[" | "{" | ";" | "," | "return" | "if")
+        || i.checked_sub(2).is_some_and(|arrow| v.pair(arrow, "=", ">"))
 }
 
 fn expr_end(v: Tokens<'_>, i: usize) -> bool {
@@ -678,16 +679,38 @@ fn primitive_integer(name: &str) -> bool {
 
 fn uninit_assumed_init(v: Tokens<'_>, i: usize) -> Option<Span> {
     let root = std_item(v, i, "mem")?;
-    let ty = i + 12;
-    if !v.pair(i + 1, ":", ":") || !v.is(i + 3, "<")
-        || std_item(v, ty, "primitive")? != i + 6
-        || !(primitive_integer(v.at(ty)) || matches!(v.at(ty), "bool" | "char" | "f32" | "f64"))
-        || !v.is(ty + 1, ">") || !v.pair(ty + 2, ":", ":")
-        || !v.is(ty + 4, "uninit") || !v.is(ty + 5, "(") || !v.is(ty + 6, ")")
+    if !v.pair(i + 1, ":", ":") || !v.is(i + 3, "<") {
+        return None;
+    }
+    // References require initialization regardless of the pointee. For a named
+    // primitive require a fully qualified path to exclude shadowing.
+    let ty = if v.is(i + 4, "&") {
+        let after_lifetime = i + 5 + usize::from(v.is_kind(i + 5, K::Life));
+        let pointee = after_lifetime + usize::from(v.is(after_lifetime, "mut"));
+        if !v.ident(pointee) {
+            return None;
+        }
+        pointee
+    } else {
+        let primitive = i + 12;
+        if std_item(v, primitive, "primitive")? != i + 6
+            || !(primitive_integer(v.at(primitive)) || matches!(v.at(primitive), "bool" | "char" | "f32" | "f64"))
+        {
+            return None;
+        }
+        primitive
+    };
+    let close = ty + 1 + usize::from(v.is(ty + 1, ","));
+    if !v.is(close, ">") || !v.pair(close + 1, ":", ":")
+        || !v.is(close + 3, "uninit") || !v.is(close + 4, "(") || !v.is(close + 5, ")")
     {
         return None;
     }
-    let end = method_end(v, ty + 7, "assume_init")?;
+    let method = v.at(close + 7);
+    if !matches!(method, "assume_init" | "assume_init_read" | "assume_init_ref" | "assume_init_mut") {
+        return None;
+    }
+    let end = method_end(v, close + 6, method)?;
     Some(v.span(root - 2, end))
 }
 

@@ -195,12 +195,18 @@ pub(crate) enum TinyCapChoice {
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
-pub(crate) fn tiny_cap_of_kind(kind: u64, min: u128, max: u128) -> TinyCapChoice {
+pub(crate) fn tiny_cap_of_kind<T: crate::tape::Int>(kind: u64, min: u128, max: u128) -> TinyCapChoice {
     match kind {
         0..=4 => TinyCapChoice::Fixed(min),
         5..=7 => TinyCapChoice::Fixed(min.saturating_add(1).min(max)),
-        8..=9 => TinyCapChoice::Fixed(min.saturating_mul(2).max(min.saturating_add(2)).min(max)),
-        10..=11 => TinyCapChoice::Fixed(min.saturating_mul(4).max(min.saturating_add(3)).min(max)),
+        8..=11 => {
+            // Only scale the distance above zero. Multiplying the ordered value
+            // itself also multiplies the signed type's bias and saturates to max.
+            let zero = if T::SIGNED { crate::tape::SIGN } else { 0 };
+            let positive = min.saturating_sub(zero);
+            let step = if kind < 10 { positive.max(2) } else { positive.saturating_mul(3).max(3) };
+            TinyCapChoice::Fixed(min.saturating_add(step).min(max))
+        }
         12..=13 => TinyCapChoice::LogScale,
         14 => TinyCapChoice::Uniform,
         _ => TinyCapChoice::Fixed(max),

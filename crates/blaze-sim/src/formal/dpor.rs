@@ -109,7 +109,9 @@ impl Event {
     }
 }
 
-/// Deterministic concurrent model driven by [`explore`].
+/// Deterministic concurrent model driven by [`explore`]. Independent transitions must commute
+/// and preserve each other's enabledness. Safety must be invariant under swapping independent
+/// transitions (include any shared observation in the modeled dependencies).
 pub trait ConcurrentModel {
     /// Snapshotable concurrent machine state (registers, shared memory, thread program counters).
     type State: Clone;
@@ -336,6 +338,9 @@ fn alloc_wut_node(
         return Ok(None);
     }
     let idx = u32::try_from(nodes.len()).map_err(|_| DporError::AllocFailure)?;
+    if idx == NO_NODE {
+        return Ok(None);
+    }
     nodes
         .try_push(WutNode { event, first_child: NO_NODE, next_sibling: NO_NODE })
         .map_err(|_| DporError::AllocFailure)?;
@@ -375,7 +380,7 @@ fn weakly_initial_step(ev: Event, v: &[Event], used: &[u8]) -> Option<Option<usi
         }
         let cur = v[i];
         if cur.thread == ev.thread {
-            return Some(Some(i));
+            return (cur.access == ev.access).then_some(Some(i));
         }
         if cur.access.conflicts_with(ev.access) {
             return None;
@@ -653,7 +658,6 @@ fn detect_races_and_schedule<M: ConcurrentModel>(
                     k += 1;
                 }
                 if !has_intermediate {
-                    stats.races_detected = stats.races_detected.saturating_add(1);
                     ws.race_v.clear();
                     let mut m = i + 1;
                     while m < j2 {
@@ -665,8 +669,33 @@ fn detect_races_and_schedule<M: ConcurrentModel>(
                         }
                         m += 1;
                     }
+                    // Remove i, replay the independent prefix, then ask whether j can
+                    // actually run. Testing at i alone would miss a thread enabled by
+                    // that prefix. Testing after i would reverse unlock -> acquire.
+                    let before = &ws.frames.as_slice()[i].state;
+                    let alternative = if ws.race_v.is_empty() {
+                        model.next_access(before, ej.thread)
+                    } else {
+                        let mut probe = before.clone();
+                        for (offset, event) in ws.race_v.as_slice().iter().enumerate() {
+                            if model.next_access(&probe, event.thread) != Some(event.access) {
+                                return Err(DporError::TransitionDisabled {
+                                    depth: i + offset,
+                                    thread: event.thread,
+                                });
+                            }
+                            model.step(&mut probe, event.thread);
+                            stats.transitions_executed = stats.transitions_executed.saturating_add(1);
+                        }
+                        model.next_access(&probe, ej.thread)
+                    };
+                    let Some(access) = alternative else {
+                        i += 1;
+                        continue;
+                    };
+                    stats.races_detected = stats.races_detected.saturating_add(1);
                     ws.race_v
-                        .try_push(ej)
+                        .try_push(Event::new(ej.thread, access))
                         .map_err(|_| DporError::AllocFailure)?;
 
                     if !insert_into_wut(model, thread_count, i, max_wut_nodes, ws)? {
@@ -694,14 +723,6 @@ pub fn explore<M: ConcurrentModel>(
 
     let mut stats = DporStats::default();
     let init_state = model.initial_state();
-    if let Err(violation) = model.check(&init_state, false) {
-        return Ok(DporOutcome::Violation {
-            violation,
-            trace: CompactVec::new(),
-            stats,
-        });
-    }
-
     let mut ws = LinearGuard::new(
         Workspace::<M::State>::new(),
         move |w: Workspace<M::State>| w.drop_with(alloc),
@@ -753,82 +774,78 @@ pub fn explore<M: ConcurrentModel>(
             let Ok(r_idx) = usize::try_from(root_id) else {
                 return Err(DporError::AllocFailure);
             };
-            if ws.wut_nodes.as_slice()[r_idx].first_child == NO_NODE {
-                let sleep = ws.frames.as_slice()[depth].sleep;
-                let mut any_enabled = false;
-                let mut chosen: Option<Event> = None;
-                let mut t = 0u16;
-                while t < thread_count {
-                    let tid = ThreadId(t);
-                    if let Some(acc) = model.next_access(&ws.frames.as_slice()[depth].state, tid) {
-                        any_enabled = true;
-                        if !sleep.contains(tid) {
-                            chosen = Some(Event::new(tid, acc));
-                            break;
-                        }
+            let pending = ws.wut_nodes.as_slice()[r_idx].first_child;
+            let frame = &ws.frames.as_slice()[depth];
+            let mut any_enabled = false;
+            let mut chosen = None;
+            for t in 0..thread_count {
+                let tid = ThreadId(t);
+                if let Some(acc) = model.next_access(&frame.state, tid) {
+                    any_enabled = true;
+                    if !frame.sleep.contains(tid) {
+                        chosen = Some(Event::new(tid, acc));
+                        break;
                     }
-                    t += 1;
                 }
+            }
 
-                match chosen {
-                    Some(ev) => {
-                        let Some(child_id) = alloc_wut_node(
-                            &mut ws.wut_nodes,
-                            ev,
-                            config.max_wut_nodes,
-                        )?
-                        else {
-                            return Ok(DporOutcome::BoundExceeded {
-                                bound: DporBound::MaxWutNodes,
-                                stats,
-                            });
-                        };
-                        append_child(ws.wut_nodes.as_mut_slice(), root_id, child_id);
+            // Classify the state before calling the invariant. A terminal state must never
+            // be checked as a running state (including the empty initial execution).
+            if !any_enabled {
+                if pending != NO_NODE {
+                    let idx = usize::try_from(pending).map_err(|_| DporError::AllocFailure)?;
+                    let thread = ws.wut_nodes.as_slice()[idx].event.thread;
+                    return Err(DporError::TransitionDisabled { depth, thread });
+                }
+                if stats.traces_explored >= config.max_traces {
+                    return Ok(DporOutcome::BoundExceeded { bound: DporBound::MaxTraces, stats });
+                }
+                stats.traces_explored += 1;
+            }
+            if let Err(violation) = model.check(&frame.state, !any_enabled) {
+                let trace = LinearGuard::new(
+                    blaze_own::replace_linear(&mut ws.trace, CompactVec::new()),
+                    move |v: CompactVec<Event>| v.drop_with(alloc),
+                );
+                drop(ws);
+                return Ok(DporOutcome::Violation {
+                    violation,
+                    trace: LinearGuard::dismiss(trace),
+                    stats,
+                });
+            }
+
+            if pending == NO_NODE {
+                if let Some(ev) = chosen {
+                    let Some(child_id) =
+                        alloc_wut_node(&mut ws.wut_nodes, ev, config.max_wut_nodes)?
+                    else {
+                        return Ok(DporOutcome::BoundExceeded {
+                            bound: DporBound::MaxWutNodes,
+                            stats,
+                        });
+                    };
+                    append_child(ws.wut_nodes.as_mut_slice(), root_id, child_id);
+                } else {
+                    if any_enabled {
+                        stats.sleep_blocked = stats.sleep_blocked.saturating_add(1);
                     }
-                    None => {
-                        if any_enabled {
-                            // Sleep-set blocked: all enabled transitions are already covered.
-                            stats.sleep_blocked = stats.sleep_blocked.saturating_add(1);
-                        } else {
-                            // Maximal terminated execution.
-                            if stats.traces_explored >= config.max_traces {
-                                return Ok(DporOutcome::BoundExceeded {
-                                    bound: DporBound::MaxTraces,
-                                    stats,
-                                });
-                            }
-                            stats.traces_explored = stats.traces_explored.saturating_add(1);
-                            if let Err(violation) =
-                                model.check(&ws.frames.as_slice()[depth].state, true)
-                            {
-                                let trace = LinearGuard::new(
-                                    blaze_own::replace_linear(&mut ws.trace, CompactVec::new()),
-                                    move |v: CompactVec<Event>| v.drop_with(alloc),
-                                );
-                                drop(ws);
-                                return Ok(DporOutcome::Violation {
-                                    violation,
-                                    trace: LinearGuard::dismiss(trace),
-                                    stats,
-                                });
-                            }
-                            if !detect_races_and_schedule(
-                                model,
-                                thread_count,
-                                config.max_wut_nodes,
-                                &mut ws,
-                                &mut stats,
-                            )? {
-                                return Ok(DporOutcome::BoundExceeded {
-                                    bound: DporBound::MaxWutNodes,
-                                    stats,
-                                });
-                            }
-                        }
-                        let _ = ws.frames.pop();
-                        let _ = ws.trace.pop();
-                        continue;
+                    // A sleep-blocked suffix can still contain a race in its executed prefix.
+                    if !detect_races_and_schedule(
+                        model,
+                        thread_count,
+                        config.max_wut_nodes,
+                        &mut ws,
+                        &mut stats,
+                    )? {
+                        return Ok(DporOutcome::BoundExceeded {
+                            bound: DporBound::MaxWutNodes,
+                            stats,
+                        });
                     }
+                    let _ = ws.frames.pop();
+                    let _ = ws.trace.pop();
+                    continue;
                 }
             }
         }
@@ -859,48 +876,62 @@ pub fn explore<M: ConcurrentModel>(
             return Err(DporError::TransitionDisabled { depth, thread: scheduled_thread });
         };
         let live_event = Event::new(scheduled_thread, live_access);
-        ws.wut_nodes.as_mut_slice()[c_idx].event = live_event;
-
-        // Compute child sleep set: threads in parent's sleep whose enabled access is independent
-        // of `live_event`.
-        let parent_sleep = ws.frames.as_slice()[depth].sleep;
-        let mut child_sleep = ThreadSet::EMPTY;
-        let mut q = 0u16;
-        while q < thread_count {
-            let qid = ThreadId(q);
-            if qid != scheduled_thread && parent_sleep.contains(qid) {
-                if let Some(q_acc) = model.next_access(&ws.frames.as_slice()[depth].state, qid) {
-                    if !q_acc.conflicts_with(live_access) {
-                        child_sleep.insert(qid);
-                    }
-                }
-            }
-            q += 1;
+        if ws.wut_nodes.as_slice()[c_idx].event != live_event {
+            return Err(DporError::TransitionDisabled { depth, thread: scheduled_thread });
         }
 
         let mut next_state = ws.frames.as_slice()[depth].state.clone();
         model.step(&mut next_state, scheduled_thread);
         stats.transitions_executed = stats.transitions_executed.saturating_add(1);
 
+        // A competing transition can disappear entirely (two claimants for one token).
+        // Such a race has no second event in the trace. Preserve the alternative here,
+        // before the disappearing event becomes invisible to happens-before analysis.
+        let parent_sleep = ws.frames.as_slice()[depth].sleep;
+        let mut child_sleep = ThreadSet::EMPTY;
+        for q in 0..thread_count {
+            let qid = ThreadId(q);
+            if qid == scheduled_thread {
+                continue;
+            }
+            let Some(access) = model.next_access(&ws.frames.as_slice()[depth].state, qid) else {
+                continue;
+            };
+            if model.next_access(&next_state, qid) == Some(access) {
+                if parent_sleep.contains(qid) && !access.conflicts_with(live_access) {
+                    child_sleep.insert(qid);
+                }
+            } else if !parent_sleep.contains(qid) {
+                let alternative = Event::new(qid, access);
+                let mut sibling = ws.wut_nodes.as_slice()[c_idx].next_sibling;
+                while sibling != NO_NODE {
+                    let idx = usize::try_from(sibling).map_err(|_| DporError::AllocFailure)?;
+                    let node = ws.wut_nodes.as_slice()[idx];
+                    if node.event == alternative {
+                        break;
+                    }
+                    sibling = node.next_sibling;
+                }
+                if sibling == NO_NODE {
+                    let Some(child) =
+                        alloc_wut_node(&mut ws.wut_nodes, alternative, config.max_wut_nodes)?
+                    else {
+                        return Ok(DporOutcome::BoundExceeded {
+                            bound: DporBound::MaxWutNodes,
+                            stats,
+                        });
+                    };
+                    stats.races_detected = stats.races_detected.saturating_add(1);
+                    append_child(ws.wut_nodes.as_mut_slice(), root_id, child);
+                }
+            }
+        }
+
         ws.trace
             .try_push(live_event)
             .map_err(|_| DporError::AllocFailure)?;
         if ws.trace.len() > stats.max_depth_reached {
             stats.max_depth_reached = ws.trace.len();
-        }
-
-        if let Err(violation) = model.check(&next_state, false) {
-            let trace = LinearGuard::new(
-                blaze_own::replace_linear(&mut ws.trace, CompactVec::new()),
-                move |v: CompactVec<Event>| v.drop_with(alloc),
-            );
-            drop(next_state);
-            drop(ws);
-            return Ok(DporOutcome::Violation {
-                violation,
-                trace: LinearGuard::dismiss(trace),
-                stats,
-            });
         }
 
         ws.frames.as_mut_slice()[depth].active_child = next_child;
@@ -918,4 +949,119 @@ pub fn explore<M: ConcurrentModel>(
     }
 
     Ok(DporOutcome::Safe { stats })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_own::{Erased, testing::TestHeap};
+
+    struct Claim {
+        initially_taken: bool,
+    }
+
+    impl ConcurrentModel for Claim {
+        type State = Option<ThreadId>;
+        type Violation = u8;
+
+        fn initial_state(&self) -> Self::State {
+            self.initially_taken.then_some(ThreadId(0))
+        }
+
+        fn thread_count(&self) -> u16 {
+            2
+        }
+
+        fn next_access(&self, state: &Self::State, _thread: ThreadId) -> Option<Access> {
+            state.is_none().then_some(Access::AtomicRmw(ObjId(0)))
+        }
+
+        fn step(&self, state: &mut Self::State, thread: ThreadId) {
+            *state = Some(thread);
+        }
+
+        fn check(&self, state: &Self::State, terminated: bool) -> Result<(), u8> {
+            assert_eq!(terminated, state.is_some());
+            if *state == Some(ThreadId(1)) {
+                return Err(1);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn terminal_flag_and_disabled_competitor_are_preserved() {
+        let erased = Erased::new(TestHeap);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            for initially_taken in [true, false] {
+                let out = match explore(&Claim { initially_taken }, DporConfig::new()) {
+                    Ok(out) => LinearGuard::new(out, move |v| v.drop_with(alloc)),
+                    Err(_) => panic!("one-shot claim exploration failed"),
+                };
+                if initially_taken {
+                    assert!(matches!(&*out, DporOutcome::Safe { .. }));
+                } else {
+                    assert!(matches!(&*out, DporOutcome::Violation { violation: 1, .. }));
+                    assert_eq!(out.stats().traces_explored, 2);
+                }
+            }
+        }
+    }
+
+    // A and B write distinct objects. C conflicts with A, but can run only after
+    // the specified enabler. The first trace is A B C in both cases.
+    struct GatedWrite {
+        enabler: u8,
+    }
+
+    impl ConcurrentModel for GatedWrite {
+        type State = u8;
+        type Violation = u8;
+
+        fn initial_state(&self) -> u8 {
+            0
+        }
+
+        fn thread_count(&self) -> u16 {
+            3
+        }
+
+        fn next_access(&self, state: &u8, thread: ThreadId) -> Option<Access> {
+            if *state & (1 << thread.0) != 0 || (thread.0 == 2 && *state & self.enabler == 0) {
+                return None;
+            }
+            Some(Access::Write(ObjId(u32::from(thread.0 == 1))))
+        }
+
+        fn step(&self, state: &mut u8, thread: ThreadId) {
+            *state |= 1 << thread.0;
+        }
+
+        fn check(&self, state: &u8, _terminated: bool) -> Result<(), u8> {
+            if *state & 5 == 4 {
+                return Err(1);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn reversal_requires_the_waiter_to_be_enabled_after_the_moved_prefix() {
+        let erased = Erased::new(TestHeap);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            for enabler in [1, 2] {
+                let out = match explore(&GatedWrite { enabler }, DporConfig::new()) {
+                    Ok(out) => LinearGuard::new(out, move |v| v.drop_with(alloc)),
+                    Err(_) => panic!("scheduled a disabled waiter"),
+                };
+                if enabler == 1 {
+                    assert!(matches!(&*out, DporOutcome::Safe { .. }));
+                } else {
+                    assert!(matches!(&*out, DporOutcome::Violation { violation: 1, .. }));
+                }
+            }
+        }
+    }
 }

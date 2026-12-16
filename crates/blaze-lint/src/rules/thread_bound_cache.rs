@@ -22,6 +22,7 @@
 //! (`#![deny(blaze::thread_bound_cache)]`): blaze-ladder, blaze-scope, blaze-typeck and
 //! blaze-cli's engine modules first.
 
+use crate::rules::scope_track::matching_angle_close;
 use crate::rules::{Kind, Module, Sink, View};
 use crate::{Rule, Template, TestBits};
 
@@ -30,7 +31,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::ThreadBoundCache,
     name: "thread-bound-cache",
     lint: "thread_bound_cache",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "cell-field",
@@ -49,36 +50,32 @@ const CELLS: [&str; 3] = ["RefCell", "Cell", "UnsafeCell"];
 /// Returns `Some(close + 1)` to skip past the checked struct body.
 #[inline]
 pub(crate) fn check_struct_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) -> Option<usize> {
-    if let Some((open, braced)) = body_open(view, i + 1)
-        && let Some(close) = view.closing(open)
-    {
-        fields(view, open, close, braced, sink);
-        return Some(close + 1);
-    }
-    None
+    let open = struct_body_open(view, i)?;
+    let close = view.closing(open)?;
+    fields(view, open, close, view.punct(open, b'{'), sink);
+    Some(close + 1)
 }
 
-/// The `{` or `(` that opens the body of the struct whose name is at or after `from`, and
-/// whether it is braced; none for a unit struct (`struct S;`). After a `where` only a `{` opens
-/// it (`where F: Fn(u32) { .. }`: the parentheses are the bound's).
-fn body_open(view: &View<'_, '_>, from: usize) -> Option<(usize, bool)> {
-    let mut k = from;
-    let mut after_where = false;
-    // Bounded: each turn moves `k` forward.
-    while k < view.len() {
-        if view.punct(k, b';') {
-            return None;
+/// Only parentheses immediately after the name and generics open a tuple
+/// struct. Skip entire groups in bounds, including const generic arguments.
+pub(super) fn struct_body_open(view: &View<'_, '_>, keyword: usize) -> Option<usize> {
+    view.path_ident(keyword + 1)?;
+    let mut k = keyword + 2;
+    if view.punct(k, b'<') {
+        k = matching_angle_close(view, k)? + 1;
+    }
+    if view.punct(k, b'(') {
+        return Some(k);
+    }
+    while k < view.len() && !view.punct(k, b';') && !view.punct(k, b'}') {
+        if view.punct(k, b'{') && !view.is_ident(k - 1, "const") {
+            return Some(k);
         }
-        if view.is_ident(k, "where") {
-            after_where = true;
+        if view.punct(k, b'<') {
+            k = matching_angle_close(view, k)? + 1;
+        } else {
+            k = view.closing(k).unwrap_or(k) + 1;
         }
-        if view.punct(k, b'{') {
-            return Some((k, true));
-        }
-        if view.punct(k, b'(') && !after_where {
-            return Some((k, false));
-        }
-        k += 1;
     }
     None
 }
@@ -93,7 +90,7 @@ fn fields(view: &View<'_, '_>, open: usize, close: usize, braced: bool, sink: &m
         let first = k;
         if braced {
             // `name :` (a single colon, not `::`).
-            if view.ident(k).is_some() && view.punct(k + 1, b':') && !view.colons(k + 1) {
+            if view.path_ident(k).is_some() && view.punct(k + 1, b':') && !view.colons(k + 1) {
                 k += 2;
             } else {
                 start = end + 1;
@@ -120,9 +117,7 @@ fn next_comma(view: &View<'_, '_>, from: usize, to: usize) -> usize {
             angles += 1;
         } else if view.punct(k, b'>') && !(k > 0 && view.punct(k - 1, b'-') && view.touching(k - 1)) {
             angles = angles.saturating_sub(1);
-        } else if (view.punct(k, b'(') || view.punct(k, b'[') || view.punct(k, b'{'))
-            && let Some(shut) = view.closing(k)
-        {
+        } else if let Some(shut) = view.closing(k) {
             k = shut;
         }
         k += 1;
@@ -142,10 +137,8 @@ fn skip_attributes_and_visibility(view: &View<'_, '_>, from: usize, to: usize) -
     }
     if view.is_ident(k, "pub") {
         k += 1;
-        if view.punct(k, b'(')
-            && let Some(shut) = view.closing(k)
-        {
-            k = shut + 1;
+        if view.punct(k, b'(') && matches!(view.ident(k + 1), Some("in" | "self" | "super" | "crate")) {
+            k = view.closing(k).map_or(to, |shut| shut + 1);
         }
     }
     k
@@ -153,9 +146,9 @@ fn skip_attributes_and_visibility(view: &View<'_, '_>, from: usize, to: usize) -
 
 /// Past `a::b::` path segments from `from`: the token of the last segment.
 fn last_segment(view: &View<'_, '_>, from: usize, to: usize) -> usize {
-    let mut k = from;
+    let mut k = if view.colons(from) { from + 2 } else { from };
     // Bounded: each turn moves `k` past one `ident ::`.
-    while k + 2 < to && view.ident(k).is_some() && view.colons(k + 1) {
+    while k + 2 < to && view.path_ident(k).is_some() && view.colons(k + 1) {
         k += 3;
     }
     k
@@ -165,12 +158,12 @@ fn last_segment(view: &View<'_, '_>, from: usize, to: usize) -> usize {
 /// first argument is a container, that argument's last segment's token.
 fn cell_around_container(view: &View<'_, '_>, from: usize, to: usize) -> Option<usize> {
     let cell = last_segment(view, from, to);
-    let word = view.ident(cell)?;
+    let word = view.path_ident(cell)?;
     if !CELLS.contains(&word) || !view.punct(cell + 1, b'<') {
         return None;
     }
     let inner = last_segment(view, cell + 2, to);
-    container(view.ident(inner)?).then_some(inner)
+    container(view.path_ident(inner)?).then_some(inner)
 }
 
 /// A map, a set, a vec or an option, by its type's name.
@@ -201,6 +194,8 @@ mod tests {
         assert_eq!(kinds(R, "struct S { a: HashMap<u8, u8>, b: Cell<Option<u8>> }"), ["cell-field"]);
         // A `where` clause's parentheses are not a tuple body.
         assert_eq!(kinds(R, "struct S<F> where F: Fn(u32) { f: F, c: RefCell<Vec<u32>> }"), ["cell-field"]);
+        assert_eq!(kinds(R, "struct S<F: Fn(u32)>(F, RefCell<Vec<u32>>);"), ["cell-field"]);
+        assert_eq!(kinds(R, "struct S { r#type: ::core::cell::Cell<::core::option::Option<u8>> }"), ["cell-field"]);
     }
 
     #[test]
