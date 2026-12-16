@@ -1360,6 +1360,7 @@ pub enum MatchSource {
     Normal,
     ForLoop,
     Try,
+    Elvis,
 }
 
 /// What a `loop` was written as: rustc's `hir::LoopSource`.
@@ -1622,6 +1623,7 @@ const fn match_code(s: MatchSource) -> u16 {
         MatchSource::Normal => 0,
         MatchSource::ForLoop => 1,
         MatchSource::Try => 2,
+        MatchSource::Elvis => 3,
     }
 }
 
@@ -1775,6 +1777,7 @@ impl Expr {
                     0 => MatchSource::Normal,
                     1 => MatchSource::ForLoop,
                     2 => MatchSource::Try,
+                    3 => MatchSource::Elvis,
                     _ => return Err(err),
                 },
             },

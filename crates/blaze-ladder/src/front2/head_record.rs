@@ -241,7 +241,8 @@ const MAGIC: [u8; 4] = *b"BZHD";
 /// 60: `ItemRow` widens to 5 bytes for 10-bit `EffectSet` (`fs`, `net`), and `ReprAttrs` carries
 /// `soa` (`#[repr(soa)]`) and `wire_version: Option<u16>` (`#[repr(wire(vN))]`).
 /// 61: each ADT variant carries its explicit `#[cold]` marker after the constructor kind.
-pub const VERSION: u32 = 61;
+/// 62: `AdtRow` carries the declaration's `#[non_exhaustive]` flag after `soa`.
+pub const VERSION: u32 = 62;
 /// The digest domains: the record's out digest, a fn text's check, the regions digest.
 const DIGEST_DOMAIN: &str = "blaze.head-record.v1";
 const TEXT_DOMAIN: &str = "blaze.head-record.text.v1";
@@ -1518,6 +1519,7 @@ fn encode_into_scratch<'b>(
             o.flag(row.immovable);
             o.flag(row.reflect);
             o.flag(row.soa);
+            o.flag(row.non_exhaustive);
             o.byte(row.linear.byte());
             o.coherence_marks(row.marks);
             o.flag(row.always_sized);
@@ -3972,6 +3974,7 @@ impl<'r> In<'r, '_, '_, '_> {
         let immovable = self.flag("an ADT's `#[blaze::immovable]` mark")?;
         let reflect = self.flag("an ADT's `#[blaze::reflect]` mark")?;
         let soa = self.flag("an ADT's `#[blaze::soa]` mark")?;
+        let non_exhaustive = self.flag("an ADT's `#[non_exhaustive]` mark")?;
         let linear_byte = self.u8("an ADT's linearity marks")?;
         let linear = super::heads::LinearMarks::from_byte(linear_byte).or_else(|| self.fail(E::Byte { what: "an ADT's linearity marks", byte: linear_byte }))?;
         let marks = self.coherence_marks()?;
@@ -4017,7 +4020,7 @@ impl<'r> In<'r, '_, '_, '_> {
         })?;
         let fieldless = self.opt("a fieldless enum's variant count", |r| r.u32("a fieldless enum's variant count"))?;
         let field_regions = super::borrows::FieldRegions::new(field_region_at, field_region_list, self.alloc);
-        let row = AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, pod, zeroable, immovable, reflect, soa, linear, marks, always_sized, lifetimes, field_regions };
+        let row = AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, pod, zeroable, immovable, reflect, soa, non_exhaustive, linear, marks, always_sized, lifetimes, field_regions };
         if row.field_vis.len() != row.fields.len() {
             return self.fail(E::Shape { what: "an ADT's field visibilities are not one per field" });
         }
@@ -4416,6 +4419,7 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
             need!(r1.immovable == r2.immovable, "an ADT's `#[blaze::immovable]` mark");
             need!(r1.reflect == r2.reflect, "an ADT's `#[blaze::reflect]` mark");
             need!(r1.soa == r2.soa, "an ADT's `#[blaze::soa]` mark");
+            need!(r1.non_exhaustive == r2.non_exhaustive, "an ADT's `#[non_exhaustive]` mark");
             need!(r1.linear == r2.linear, "an ADT's linearity marks");
             need!(r1.marks == r2.marks, "an ADT's coherence marks");
             need!(r1.lifetimes == r2.lifetimes, "an ADT's declared lifetime arity");
@@ -6776,23 +6780,18 @@ mod region_tests {
         assert!(control.is_ok(), "CONTROL: columns in name order were refused: {:?}", control.err().map(|e| std::format!("{e}")));
     }
 
-    /// A head record written with the previous layout version (`50`, as well as legacy `49`/`34`) is
-    /// rejected cleanly.
+    /// The previous layout lacks the ADT's `#[non_exhaustive]` flag.
     #[test]
-    fn previous_version_50_is_rejected() {
+    fn previous_version_61_is_rejected() {
         let t = tys();
         let sig = ctor(&t);
         let filed = every_part(&t, RRegion::Param(0));
         let mut old = record(&t, &sig, Some(&filed));
-        old[4..8].copy_from_slice(&50u32.to_le_bytes());
-        let err50 = decode(&old, None, &tys_empty(), a()).err().expect("version 50 must be rejected");
-        assert_eq!(form_of(&err50), Some(50));
-        old[4..8].copy_from_slice(&49u32.to_le_bytes());
-        let err = decode(&old, None, &tys_empty(), a()).err().expect("version 49 must be rejected");
-        assert_eq!(form_of(&err), Some(49));
-        old[4..8].copy_from_slice(&34u32.to_le_bytes());
-        let err34 = decode(&old, None, &tys_empty(), a()).err().expect("version 34 must be rejected");
-        assert_eq!(form_of(&err34), Some(34));
+        for version in [VERSION - 1, 50, 49, 34] {
+            old[4..8].copy_from_slice(&version.to_le_bytes());
+            let err = decode(&old, None, &tys_empty(), a()).err().expect("old version must be rejected");
+            assert_eq!(form_of(&err), Some(version));
+        }
     }
 
     #[test]

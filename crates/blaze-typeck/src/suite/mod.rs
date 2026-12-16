@@ -136,6 +136,7 @@ mod why_maybe;
 mod suggest;
 mod where_const;
 mod where_projection;
+mod wildcard_enum_match;
 mod env_shadow_projection;
 mod promote;
 mod reborrow_capture;

@@ -273,6 +273,7 @@ impl BodyBuf {
             call_arg_ints: &self.call_arg_ints.0,
             legacy_args: &[],
             unsafe_blocks: &self.unsafe_blocks.0,
+            synthetic_matches: &[],
             // A test body is one edition's text: no word of it was written by another's macro.
             expr_editions: &[],
             pat_editions: &[],

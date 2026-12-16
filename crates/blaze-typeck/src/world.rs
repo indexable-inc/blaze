@@ -184,6 +184,8 @@ pub enum Question {
     /// (`E0015`), or gated by an unenabled `#[rustc_const_unstable]` feature
     /// ([`World::const_call`]).
     ConstCall(ItemKey),
+    /// Whether the item belongs to the checked body's crate ([`World::same_crate`]).
+    SameCrate(ItemKey),
 }
 
 /// Whether a question's record is made from items alone or from another body's check.
@@ -227,7 +229,8 @@ impl Question {
             | Question::MemberVisible(..)
             | Question::MemberUnstable(..)
             | Question::AdtHeader(_)
-            | Question::ConstCall(_) => RecordKind::Item,
+            | Question::ConstCall(_)
+            | Question::SameCrate(_) => RecordKind::Item,
         }
     }
 }
@@ -1557,6 +1560,11 @@ pub trait World {
     fn const_call(&self, seal: Seal, caller: ItemKey, callee: ItemKey) -> Fetch<ConstCallStatus> {
         let (_, _, _) = (seal, caller, callee);
         Ok(ConstCallStatus::Allowed)
+    }
+    /// Whether `caller` and `item` are in the same crate. Single-crate worlds need no override.
+    fn same_crate(&self, seal: Seal, caller: ItemKey, item: ItemKey) -> Fetch<bool> {
+        let _ = (seal, caller, item);
+        Ok(true)
     }
     /// The questions the last check of this body asked, before the walk starts: fetch them in
     /// one batch. Answers nothing.
@@ -2930,6 +2938,13 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
         let asked_at = self.ask(Question::ConstCall(callee));
         let got = self.world.const_call(Self::seal(), caller, callee);
         self.record(Question::ConstCall(callee), got, asked_at)
+    }
+
+    /// Whether `item` is defined in the checked body's crate ([`World::same_crate`]).
+    pub fn same_crate(&mut self, caller: ItemKey, item: ItemKey) -> Result<bool, Stop> {
+        let asked_at = self.ask(Question::SameCrate(item));
+        let got = self.world.same_crate(Self::seal(), caller, item);
+        self.record(Question::SameCrate(item), got, asked_at)
     }
 
     /// The test build's one backdoor: an ADT read that is not recorded. Only the planted bug

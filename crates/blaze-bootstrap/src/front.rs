@@ -5049,7 +5049,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                                     | Question::AssocGenerics(..) | Question::TypeAlias(..)
                                     | Question::FieldDefaults(..) | Question::MemberVisible(..)
                                     | Question::MemberUnstable(..) | Question::AdtHeader(..)
-                                    | Question::ConstCall(..) => {}
+                                    | Question::ConstCall(..) | Question::SameCrate(..) => {}
                                 }
                             }
                             if !progressed {
@@ -5767,6 +5767,12 @@ impl World for BootstrapWorld<'_, '_> {
 
     fn attrs(&self, _seal: Seal, item: ItemKey) -> Fetch<TypeAttrs> {
         Ok(self.item_attrs.get(&item).copied().unwrap_or_default())
+    }
+
+    fn same_crate(&self, _seal: Seal, caller: ItemKey, item: ItemKey) -> Fetch<bool> {
+        let body = self.items.get(&caller).ok_or(Missing)?;
+        let declaration = self.items.get(&item).ok_or(Missing)?;
+        Ok(body.krate == declaration.krate)
     }
 
     fn trait_def(&self, _seal: Seal, trait_: ItemKey) -> Fetch<Option<TraitDef<'_>>> {

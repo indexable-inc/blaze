@@ -299,7 +299,7 @@ impl RootMarks {
         if self.constant_time { scope.in_constant_time() } else { scope }
     }
 
-    /// `base` and the rules the marks ask for: each rule whose lint is warned, denied or
+    /// `base` and the token rules the marks ask for: each untyped rule whose lint is warned, denied or
     /// forbidden, `sans-io-core` in a core, `mut-ref` when `uniq` is set, and `constant-time` in
     /// a constant-time crate/mod. An `allow` takes no rule out: it still runs and its findings
     /// print at [`Level::Off`] ([`RootMarks::levels`]), so the set is the same function of the
@@ -309,8 +309,9 @@ impl RootMarks {
         let mut at = 0;
         // Bounded: one turn per rule.
         while at < Rule::ALL.len() {
-            if matches!(self.levels.of(Rule::ALL[at]), Some(LevelSet::Warn | LevelSet::Deny | LevelSet::Forbid)) {
-                rules = rules.with(Rule::ALL[at]);
+            let rule = Rule::ALL[at];
+            if matches!(self.levels.of(rule), Some(LevelSet::Warn | LevelSet::Deny | LevelSet::Forbid)) && !rule.typed() {
+                rules = rules.with(rule);
             }
             at += 1;
         }

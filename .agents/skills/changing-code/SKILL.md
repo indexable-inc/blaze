@@ -105,7 +105,7 @@ and escaping helpers across modules, crates and tests. CLIs use `bstd::cli`, nev
 - Lower `#[track_caller]` (`using caller: Location`), `using alloc: Alloc<'_>` and trait witnesses
   through one `using` capability mechanism with no side channels.
 - Classify `Expr`, `Pat`, `Def`, `Op` and `PNode` via pattern-typed subsets or exhaustive enums.
-  Deny `wildcard-in-ir-match` on IR enums and remove duplicate `_ =>` classifiers.
+  Deny `wildcard-enum-match` on IR enums and remove duplicate `_ =>` classifiers.
 - Preserve causes via structural union errors (`ErrA | ErrB`) or attached causes. Never use
   lossy `map_err(|_| Generic)`.
 - Lower `Drop`, `DropWith` and `#[blaze::linear]` to one `LinearObligation` and async, actors

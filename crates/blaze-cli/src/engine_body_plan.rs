@@ -1531,7 +1531,7 @@ pub(crate) fn checked_references(checked: &blaze_typeck::Checked<'_>, mut emit: 
             | Question::Attrs(_) | Question::TraitDef(_) | Question::AssocParent(_)
             | Question::ConstParams(_) | Question::AssocGenerics(..) | Question::TypeAlias(_)
             | Question::FieldDefaults(_) | Question::MemberVisible(..) | Question::MemberUnstable(..)
-            | Question::AdtHeader(_) | Question::ConstCall(_) => {}
+            | Question::AdtHeader(_) | Question::ConstCall(_) | Question::SameCrate(_) => {}
         }
     }
     for &node in checked.types.view().nodes() {

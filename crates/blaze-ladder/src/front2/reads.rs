@@ -138,6 +138,9 @@ pub enum FactKind {
     /// `const fn` / constructor eligibility and `#[rustc_const_unstable]` stability against the
     /// body's crate features). `key`: the callee; `detail`: the body's module.
     ConstCall = 30,
+    /// Whether the item and body belong to the same crate. `key`: the item;
+    /// `detail`: the body's module.
+    SameCrate = 31,
 }
 
 /// One fact a body's check asked for (module docs). Ordered as its bytes are
@@ -391,6 +394,7 @@ pub fn fact_of(q: Question, module: tc::ItemKey, paths: &[BodyPath], segments: &
         Question::MemberUnstable(container, name) => about(FactKind::MemberUnstable, container, part(&(name, module))),
         Question::AdtHeader(item) => about(FactKind::AdtHeader, item, 0),
         Question::ConstCall(callee) => about(FactKind::ConstCall, callee, part(&module)),
+        Question::SameCrate(item) => about(FactKind::SameCrate, item, part(&module)),
     })
 }
 
@@ -479,7 +483,7 @@ pub fn facts_with_buckets<'a>(
             | Question::TraitDef(_) | Question::AssocParent(_) | Question::ConstHolds(..) | Question::ConstParams(_)
             | Question::Closure(..) | Question::Coroutine(..) | Question::AssocGenerics(..) | Question::TypeAlias(_)
             | Question::FieldDefaults(_) | Question::MemberVisible(..) | Question::MemberUnstable(..)
-            | Question::AdtHeader(_) | Question::ConstCall(_) => {}
+            | Question::AdtHeader(_) | Question::ConstCall(_) | Question::SameCrate(_) => {}
         }
     }
     rows.sort_unstable();
@@ -510,6 +514,14 @@ mod tests {
     const MODULE: ItemKey = ItemKey(7);
     const F: ItemKey = ItemKey(100);
     const G: ItemKey = ItemKey(200);
+
+    #[test]
+    fn same_crate_fact_depends_on_the_callers_module() {
+        let fact = |module| super::fact_of(Question::SameCrate(F), module, &[], &[]).expect("item fact");
+        assert_eq!(fact(MODULE).kind, FactKind::SameCrate);
+        assert_eq!(fact(MODULE).key, F.0);
+        assert_ne!(fact(MODULE).detail, fact(G).detail);
+    }
 
     fn path(scope: u32, start: u32, len: u32) -> BodyPath {
         BodyPath { scope: ScopeId(scope), segments: List { start, len }, lang: None, anchor: None, inferred_enum: false }

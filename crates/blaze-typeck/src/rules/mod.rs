@@ -94,6 +94,7 @@ pub mod uniformity;
 pub(crate) mod using_regions;
 pub mod verified_by;
 pub mod view_types;
+mod wildcard_enum_match;
 pub(crate) mod writeback;
 
 #[derive(Clone, Copy)]

@@ -104,6 +104,7 @@ pub const fn reads_a_head(kind: FactKind) -> bool {
             | FactKind::MemberUnstable
             | FactKind::AdtHeader
             | FactKind::ConstCall
+            | FactKind::SameCrate
     )
 }
 

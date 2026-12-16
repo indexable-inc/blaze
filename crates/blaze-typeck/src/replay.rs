@@ -163,6 +163,9 @@ fn ask<'w, 'a, W: World>(reads: &mut Reads<'w, 'a, W>, body: &BodyView<'_>, q: Q
         Question::ConstCall(callee) => {
             reads.const_call(body.owner, callee)?;
         }
+        Question::SameCrate(item) => {
+            reads.same_crate(body.owner, item)?;
+        }
     }
     Ok(Asked::Answered)
 }
@@ -247,6 +250,7 @@ mod tests {
             call_arg_ints: &[],
             legacy_args: &[],
             unsafe_blocks: &[],
+            synthetic_matches: &[],
             expr_editions: &[],
             pat_editions: &[],
             record_expr_schemas: &[],
@@ -279,6 +283,23 @@ mod tests {
             Ok(r) => r,
             Err(e) => panic!("the replay failed: {e}"),
         }
+    }
+
+    #[test]
+    fn replay_tracks_crate_ownership() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut fx = crate::fixture::Fx::new();
+        let body = body(&world());
+        let item = struct_key(0);
+        let question = Question::SameCrate(item);
+        let mut reads = crate::world::Reads::new_in(&fx, alloc);
+        assert_eq!(reads.same_crate(body.owner, item), Ok(true));
+        let (kept, _) = reads.finish(alloc);
+        assert_eq!(replay(&fx, &body, &kept, alloc), Ok(Replay::Holds));
+        fx.set_foreign(item);
+        assert_eq!(replay(&fx, &body, &kept, alloc), Ok(Replay::Moved(question)));
+        fx.withhold(question);
+        assert_eq!(replay(&fx, &body, &kept, alloc), Ok(Replay::Missing(question)));
     }
 
     /// A kept check stands exactly while every answer it read stands: over the world it was

@@ -647,6 +647,8 @@ pub struct TypeckBody {
     /// Every block written `unsafe` (`BlockKind::Unsafe`), ascending: expressions are converted
     /// in ascending order (`BodyView::unsafe_blocks`, blaze-typeck rules/unsafety.rs).
     pub unsafe_blocks: Vec<ExprId>,
+    /// Desugared and expanded matches in expression order (`BodyView::synthetic_matches`).
+    pub synthetic_matches: Vec<ExprId>,
     /// The edition of each expression's first word as canonical runs over ascending ids
     /// (`BodyView::expr_editions`): `to_typeck`'s one loop visits every id in ascending order
     /// and [`push_run`] adds a row only where the edition changes.
@@ -753,6 +755,7 @@ impl DropWith<Alloc<'_>> for TypeckBody {
         self.call_arg_ints.drop_with(alloc);
         self.legacy_args.drop_with(alloc);
         self.unsafe_blocks.drop_with(alloc);
+        self.synthetic_matches.drop_with(alloc);
         self.expr_editions.drop_with(alloc);
         self.pat_editions.drop_with(alloc);
         self.super_lets.drop_with(alloc);
@@ -810,6 +813,7 @@ impl TypeckBody {
             call_arg_ints: Vec::from_slice(&self.call_arg_ints),
             legacy_args: Vec::from_slice(&self.legacy_args),
             unsafe_blocks: Vec::from_slice(&self.unsafe_blocks),
+            synthetic_matches: Vec::from_slice(&self.synthetic_matches),
             expr_editions: Vec::from_slice(&self.expr_editions),
             pat_editions: Vec::from_slice(&self.pat_editions),
             coroutine: self.coroutine,
@@ -869,6 +873,7 @@ impl TypeckBody {
             call_arg_ints: &self.call_arg_ints,
             legacy_args: &self.legacy_args,
             unsafe_blocks: &self.unsafe_blocks,
+            synthetic_matches: &self.synthetic_matches,
             expr_editions: &self.expr_editions,
             pat_editions: &self.pat_editions,
             record_expr_schemas: &self.record_expr_schemas,
@@ -1773,7 +1778,7 @@ impl Conv<'_, '_, '_, '_, '_> {
         })
     }
 
-    fn expr(&mut self, e: ExprId) -> Result<tc::Expr, Refused> using alloc: Alloc<'_> {
+    fn expr(&mut self, e: ExprId, macro_written: bool) -> Result<tc::Expr, Refused> using alloc: Alloc<'_> {
         let r = self.v.expr_range(e)?;
         Ok(match self.v.expr(e)? {
             Expr::Missing => tc::Expr::Missing,
@@ -1794,7 +1799,12 @@ impl Conv<'_, '_, '_, '_, '_> {
             }
             Expr::If { cond, then, else_ } => tc::Expr::If { cond, then, else_ },
             Expr::Let { pat, init } => tc::Expr::Let { pat, init },
-            Expr::Match { scrutinee, arms, .. } => {
+            Expr::Match { scrutinee, arms, source } => {
+                // A whole item emitted by a macro has item-relative ranges. Its
+                // `match` token carries the expansion mark even inside those ranges.
+                if source != MatchSource::Normal || r.in_expansion() || macro_written {
+                    self.out.synthetic_matches.push(e);
+                }
                 let start = len(self.out.arms.len());
                 for &n in self.v.rows(arms)? {
                     let a = Arm::decode(n)?;
@@ -2584,6 +2594,7 @@ pub fn to_typeck<'a>(
         call_arg_ints: Vec::new(),
         legacy_args: Vec::new(),
         unsafe_blocks: Vec::new(),
+        synthetic_matches: Vec::new(),
         expr_editions: Vec::new(),
         pat_editions: Vec::new(),
         coroutine: None,
@@ -2665,9 +2676,10 @@ pub fn to_typeck<'a>(
     let body_edition = c.out.edition;
     for i in 0..view.exprs.len() {
         let id = ExprId(len(i));
-        let ed = view.mark_of_expr(id)?.map_or(body_edition, |m| edition(m.edition));
+        let mark = view.mark_of_expr(id)?;
+        let ed = mark.map_or(body_edition, |m| edition(m.edition));
         push_run(&mut c.out.expr_editions, id, ed, body_edition);
-        let e = c.expr(id)?;
+        let e = c.expr(id, mark.is_some())?;
         c.out.exprs.push(e);
     }
     for &(synth_id, elems, synth_range, synth_ed) in c.synth_spread_tuples.iter() {

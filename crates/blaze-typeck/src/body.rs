@@ -438,6 +438,8 @@ pub struct BodyView<'b> {
     /// written by a macro's expansion is here as any other: an operation inside the expanded
     /// block is inside it, whoever wrote either (the Reference, "Unsafe blocks").
     pub unsafe_blocks: &'b [ExprId],
+    /// Desugared or macro-expanded matches, sorted ascending by [`ExprId`].
+    pub synthetic_matches: &'b [ExprId],
     /// The edition of each expression's first word (rustc's `expr.span.edition()`), as runs over
     /// ascending ids: a row `(first, ed)` gives `ed` to `first` and every later id up to the
     /// next row; an id before the first row has the body's `edition`. A word a macro wrote has

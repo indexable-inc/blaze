@@ -307,7 +307,7 @@ impl Machine<'_, '_, '_, '_> {
             ],
             r,
         );
-        Expr::Match { scrutinee: lhs, arms, source: MatchSource::Normal }
+        Expr::Match { scrutinee: lhs, arms, source: MatchSource::Elvis }
     }
 
     /// Function pipe operator `LHS |> RHS`:

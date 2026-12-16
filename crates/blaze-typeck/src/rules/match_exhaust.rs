@@ -16,7 +16,7 @@ use blaze_own::{Alloc, Vec};
 use crate::body::{Arm, Expr, Lit, Pat};
 use crate::columns::UnionPat;
 use crate::diag::{About, At, DiagCode};
-use crate::error::Stop;
+use crate::error::{CheckError, Limit, Stop};
 use crate::ids::{ExprId, IntTy, ItemKey, Name, PatId, UintTy};
 use crate::machine::{Lower, Machine};
 #[cfg(feature = "regex")]
@@ -151,6 +151,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(());
         }
 
+        let mut pending = Vec::new_in(self.alloc);
         for (match_expr, scrutinee, arms_list) in matches {
             // Skip if an error was already reported on this match expression or its scrutinee
             // (avoids cascading E0004 on type-broken code).
@@ -174,7 +175,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let mut has_error_pat = false;
             for arm in arms {
                 if self.diags.iter().any(|d| d.at == At::Pat(arm.pat))
-                    || self.pat_contains_missing(arm.pat)
+                    || self.pat_contains_missing(arm.pat, &mut pending, |_| false)?
                 {
                     has_error_pat = true;
                     break;
@@ -203,11 +204,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(())
     }
 
-    // Only plain bindings without a union discriminant normalize to wildcards.
+    // Outside a union, a binding's type annotation is an equality check, not a
+    // discriminant (pat_rule). Union member bindings carry an explicit Variant.
     fn is_catch_all(&self, p: PatId, pat: Pat) -> bool {
         match pat {
             Pat::Wild => true,
-            Pat::Bind { sub: None, ty: None, .. } => {
+            Pat::Bind { sub: None, .. } => {
                 !matches!(self.union_pat_of(p), Some(UnionPat::Variant(_)))
             }
             _ => false,
@@ -464,11 +466,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(())
     }
 
-    /// Peels `&T` / `&mut T` layers off `ty` after shallow resolution (bounded by `MAX_DEPTH`).
-    fn peel_refs_resolved(&mut self, mut ty: Ty) -> Ty {
-        for _ in 0..MAX_DEPTH {
+    /// Peels `&T` / `&mut T` layers off `ty` after shallow resolution, to the pattern checker's limit.
+    pub(super) fn peel_refs_resolved(&mut self, mut ty: Ty) -> Ty {
+        for _ in 0..crate::machine::RECURSION_LIMIT {
             ty = self.ty.shallow_resolve(ty);
-            match self.view(ty) {
+            match self.ty.view(ty) {
                 TyView::Ref(_, inner) => ty = inner,
                 _ => break,
             }
@@ -476,44 +478,45 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         ty
     }
 
-    fn pat_contains_missing(&self, root: PatId) -> bool {
-        let mut stack = [PatId(0); 32];
-        let mut sp = 1usize;
-        stack[0] = root;
-        let mut steps = 0usize;
-        while sp > 0 && steps < 128 {
-            sp -= 1;
-            steps += 1;
-            let Ok(pat) = self.body.pat(stack[sp]) else { return true };
-            match pat {
-                Pat::Missing => return true,
-                Pat::Bind { sub: Some(s), .. } | Pat::Ref { inner: s, .. } => {
-                    if sp < stack.len() {
-                        stack[sp] = s;
-                        sp += 1;
-                    }
-                }
+    /// Inspect the whole pattern, including payloads. Reuse the stack across arms, so a
+    /// large or-pattern cannot hide missing syntax or an error behind a fixed stack limit.
+    pub(super) fn pat_contains_missing(
+        &self,
+        root: PatId,
+        pending: &mut Vec<PatId, Alloc<'a>>,
+        has_error: impl Fn(PatId) -> bool,
+    ) -> Result<bool, Stop> {
+        pending.clear();
+        pending.push(root);
+        let mut remaining = self.body.pats.len()
+            .saturating_add(self.body.pat_lists.len())
+            .saturating_add(self.body.field_pats.len());
+        while let Some(p) = pending.pop() {
+            if remaining == 0 {
+                return Err(CheckError::Limit(Limit::Table).into());
+            }
+            remaining -= 1;
+            if has_error(p) {
+                return Ok(true);
+            }
+            match self.body.pat(p)? {
+                Pat::Missing => return Ok(true),
+                Pat::Bind { sub: Some(s), .. } | Pat::Ref { inner: s, .. } => pending.push(s),
                 Pat::Tuple { elems, .. }
                 | Pat::TupleStruct { elems, .. }
                 | Pat::Slice { elems, .. }
-                | Pat::Or { alts: elems } => {
-                    if let Ok(list) = self.body.pat_list(elems) {
-                        for &s in list {
-                            if sp < stack.len() {
-                                stack[sp] = s;
-                                sp += 1;
-                            }
-                        }
+                | Pat::Or { alts: elems } => pending.extend_from_slice(self.body.pat_list(elems)?),
+                Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
+                    for fp in self.body.field_pat_list(fields)? {
+                        pending.push(fp.pat);
                     }
                 }
-                Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
-                    if let Ok(list) = self.body.field_pat_list(fields) {
-                        for fp in list {
-                            if sp < stack.len() {
-                                stack[sp] = fp.pat;
-                                sp += 1;
-                            }
-                        }
+                Pat::Range { lo, hi, .. } => {
+                    if let Some(p) = lo {
+                        pending.push(p);
+                    }
+                    if let Some(p) = hi {
+                        pending.push(p);
                     }
                 }
                 Pat::Wild
@@ -521,11 +524,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 | Pat::Lit(_)
                 | Pat::NegLit(_)
                 | Pat::Path(_)
-                | Pat::Range { .. }
                 | Pat::Regex { .. } => {}
             }
         }
-        false
+        Ok(false)
     }
 
     /// A decisive product/union bit can hide an earlier cold ADT, e.g. `(Cold, !)`.
@@ -797,7 +799,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     Cell::Wild => Cell::Wild,
                     Cell::Pat(pid) => match self.body.pat(pid)? {
                         pat if self.is_catch_all(pid, pat) => Cell::Wild,
-                        Pat::Bind { sub: Some(inner), ty: None, .. }
+                        Pat::Bind { sub: Some(inner), .. }
                             if self.union_pat_of(pid).is_none() =>
                         {
                             scratch.expand.push(Cell::Pat(inner));

@@ -23,7 +23,7 @@
 //! Layout, little-endian, nothing of the machine (rule 25):
 //!
 //! ```text
-//! magic "bzchkd06" | u32 column count (28) | u32 rows per column, in [`Col`] order
+//! CHECKED_RECORD_MAGIC | u32 column count | u32 rows per column, in [`Col`] order
 //! | each column's rows, fixed width ([`Col::width`]), unused bytes zero
 //! ```
 //!
@@ -73,9 +73,10 @@ use crate::world::{CtorKind, Def, Needs, Prim, Question, ReadList, Shape};
 /// zero-copy `mmap` slices via [`CheckedRecord::open`].
 /// 14: `UsingPassMode::CanonicalDefault { witness_adt, by_ref }` (tags 7..=8) and
 /// `UsingPassMode::Unsize { reborrow }` (tags 9..=10) in `Col::CallUsingArgs` (same 33B width).
-pub const CHECKED_RECORD_MAGIC: [u8; 8] = *b"bzchkd14";
+/// 15: `Question::SameCrate` (tag 27) for the scope of `#[non_exhaustive]`.
+pub const CHECKED_RECORD_MAGIC: [u8; 8] = *b"bzchkd15";
 
-/// Alignment of the header end and every column start in `bzchkd13` (zero-padded).
+/// Alignment of the header end and every column start since `bzchkd13` (zero-padded).
 pub const COL_ALIGN: usize = 8;
 
 /// Aligned header length: `magic(8) + cols(4) + counts(4 * COLS.len())` rounded up to `COL_ALIGN`.
@@ -1062,6 +1063,7 @@ fn put_question(p: &mut Put, q: Question) {
         Question::MemberUnstable(k, n) => key_name(p, 24, k, n),
         Question::AdtHeader(k) => key(p, 25, k),
         Question::ConstCall(k) => key(p, 26, k),
+        Question::SameCrate(k) => key(p, 27, k),
     }
 }
 
@@ -1095,6 +1097,7 @@ fn get_question(g: &mut Get<'_>) -> Result<Question, E> {
         24 => Question::MemberUnstable(g.key()?, Name(g.u64()?)),
         25 => Question::AdtHeader(g.key()?),
         26 => Question::ConstCall(g.key()?),
+        27 => Question::SameCrate(g.key()?),
         _ => return Err(g.bad(tag)),
     })
 }

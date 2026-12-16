@@ -76,6 +76,7 @@ pub struct Rect<T> {
     pub h: T,
 }
 pub struct Square(pub u32);
+#[non_exhaustive]
 pub enum Shape {
     Sq(Square),
     #[cold]
@@ -1006,6 +1007,9 @@ fn a_seeded_store_answers_every_ctor_lookup_as_lowering() {
     for (adt, row) in lowered.adts.iter() {
         let s = seeded.adts.get(adt).unwrap_or_else(|| panic!("ORACLE: ADT {adt:?} lowered but not filed from its frozen head"));
         assert_eq!(s.variants.len(), row.variants.len(), "ORACLE: ADT {adt:?}'s variants");
+        let shape = row.variants.iter().any(|v| v.name == blaze_typeck::Name::of("Pair"));
+        assert_eq!(row.non_exhaustive, shape, "only Shape is non-exhaustive");
+        assert_eq!(s.non_exhaustive, row.non_exhaustive, "frozen ADT {adt:?}'s non-exhaustive flag");
         adts += 1;
         for (v, sv) in row.variants.iter().zip(s.variants.iter()) {
             assert_eq!(v, sv, "ORACLE: ADT {adt:?}'s variant");

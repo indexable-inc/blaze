@@ -67,35 +67,8 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
     let store = Store::default();
     let lint = lint("blaze::const_impure").expect("blaze's lint");
     assert_eq!(lint.default_level, Level::Warn);
-    // 151 before the 17 suspicious-code lints (`blaze::skipped_pair` .. `blaze::doc_names_nothing`)
-    // and the 5 magic-literal lints (`blaze::magic_number` .. `blaze::string_near_miss_across_crates`),
-    // and the 10 lints of code that carries no weight (`blaze::swapped_arguments` ..
-    // `blaze::swappable_parameters`), and the 12 complexity lints (`blaze::function_weight` ..
-    // `blaze::module_cycle`), and the 10 correct-by-construction lints (`blaze::proof_forgotten`
-    // .. `blaze::validated_but_raw`), and the 6 claim lints (`blaze::claim_contradicts_facts` ..
-    // `blaze::comment_claims`), and the 11 duplicate-code lints (`blaze::same_fn` ..
-    // `blaze::duplicate_across_crates`), and the 7 test-strength lints
-    // (`blaze::result_part_unobserved` .. `blaze::property_over_examples`), and the 4 suggestion
-    // lints (`blaze::could_be_narrower` .. `blaze::could_have_invariant`), and the 10 structural
-    // lints (`blaze::hand_written_derivable` .. `blaze::registry_spread`), and
-    // `blaze::same_behaviour`, and the 5 trust lints (`blaze::dependency_capability` ..
-    // `blaze::workspace_unsafe`), `blaze::implied_bound_written` and `blaze::loop_match_candidate`,
-    // and `blaze::default_refuses`, `blaze::one_at_a_time` and `blaze::unwritten_allocator`,
-    // and `blaze::lock_without_reason` (D179), `blaze::raw_sync`, and `blaze::anon_tuple_return`.
-    // (The refinement gate, `blaze::refinement`, is the one more; plus `blaze::magic_slice_len`,
-    // `blaze::bool_as_int`, `blaze::manual_slice_idioms`, `blaze::test_ambient_leak`,
-    // `blaze::mut_for_uniq_borrow`, `blaze::parallel_vecs`, `blaze::cost_contract`,
-    // `blaze::capability_in_sans_io`, `blaze::local_borrow_across_do`,
-    // `blaze::suspend_in_sans_io`, `blaze::linear_in_loop`,
-    // `blaze::coarse_key_in_item_query`, `blaze::unsafe_disallowed`, and `blaze::unused_dependency`.)
-    // Then blaze-lint's 30 module rules (`blaze::discarded_error` .. `blaze::unproven_unsafe`),
-    // less the unimplemented `blaze::dropped_error` that `blaze::discarded_error` replaced, plus
-    // the 6 functional-style lints (`blaze::manual_any_all_find` ..
-    // `blaze::manual_option_result_combinator`), plus `blaze::prefer_expect_over_allow`,
-    // `blaze::wildcard_in_ir_match`, `blaze::swallowed_error_cause`, and the six Blaze
-    // edition source gates, plus `blaze::duplicate_container`, `blaze::chained_str_match`,
-    // and the three deny-by-default complexity/bump-arena lints, plus `blaze::redundant_auto_derive`.
-    assert_eq!(blaze_lints().len(), 324);
+    // Pin the registered tool lint count independently of the generated index.
+    assert_eq!(blaze_lints().len(), 323);
     assert_eq!(crate::lint("blaze::redundant_auto_derive").expect("blaze::redundant_auto_derive").default_level, Level::Warn);
     assert_eq!(crate::lint("blaze::duplicate_container").expect("blaze::duplicate_container").default_level, Level::Allow);
     assert_eq!(crate::lint("blaze::chained_str_match").expect("blaze::chained_str_match").default_level, Level::Warn);
@@ -180,7 +153,7 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
         "blaze::pod_invariant",
         "blaze::zeroable_invariant",
         "blaze::prefer_expect_over_allow",
-        "blaze::wildcard_in_ir_match",
+        "blaze::wildcard_enum_match",
         "blaze::swallowed_error_cause",
         "blaze::interleaved_bump_vec_push",
         "blaze::quadratic_loop_op",
@@ -860,7 +833,7 @@ fn every_name_is_found_as_by_a_scan() {
         assert_eq!(named(name), by_scan::named(name), "{name:?}");
         let renamed = match by_scan::renaming(name) {
             Some(by_scan::Name::Renamed(new)) => Some(new),
-            _ => None,
+            Some(by_scan::Name::Removed(_) | by_scan::Name::Ignored) | None => None,
         };
         assert_eq!(renamed_to(name), renamed, "{name:?}");
         assert_eq!(
@@ -1154,7 +1127,7 @@ fn high_perf_warn_by_default_lints_are_registered_in_general() {
 
     for short in [
         "prefer_expect_over_allow",
-        "wildcard_in_ir_match",
+        "wildcard_enum_match",
         "swallowed_error_cause",
         "interleaved_bump_vec_push",
         "quadratic_loop_op",
