@@ -1,5 +1,5 @@
 use blaze_cas::plain::Settings;
-use blaze_own::{BrandedAlloc, LinearGuard, Share as _, with_brand};
+use blaze_own::{BrandedAlloc, LinearGuard, Share as _};
 use blaze_profile::{GenerationId, ProfileStore, ResolutionSource, ResolvedCommand, record_payload_digest};
 use bstd::cx::Cx;
 use bstd::fs::{Content, Dir, Durable, ReadWrite};
@@ -63,14 +63,13 @@ fn profile_commands_switch_rollback_pin_and_collect_real_generations() {
     );
     let lent = plain_place::open(driver, cfg, heap).expect("open real Lent store");
 
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(heap, brand);
+    BrandedAlloc::scope(heap, |alloc| {
         let install = |payload: &[u8]| {
             install_local_binary(
                 &cx,
                 &home,
                 &lent,
-                &alloc,
+                alloc,
                 InstallOptions {
                     command: "tool",
                     target: "aarch64-apple-darwin",
@@ -82,7 +81,7 @@ fn profile_commands_switch_rollback_pin_and_collect_real_generations() {
             .expect("install binary")
         };
         let execute = |cwd, action| {
-            execute_profile_command(&cx, &home, &alloc, cwd, action).expect("profile command")
+            execute_profile_command(&cx, &home, alloc, cwd, action).expect("profile command")
         };
         let resolve = |cwd| {
             let ProfileOutput::Resolved(Some(resolved)) =
@@ -105,16 +104,16 @@ fn profile_commands_switch_rollback_pin_and_collect_real_generations() {
         let originals = snapshots.map(|path| read_profile_file(&cx, &home, path));
         for (wire, id) in originals.iter().zip([v1.generation, v2.generation, v3.generation]) {
             let decoded = LinearGuard::new(
-                ProfileStore::decode_wire(&alloc, wire).expect("verify generation snapshot"),
-                |decoded| decoded.free(&alloc),
+                ProfileStore::decode_wire(alloc, wire).expect("verify generation snapshot"),
+                |decoded| decoded.free(alloc),
             );
             assert_eq!(decoded.store.generations().active_generation_id(), Some(id));
         }
         let [record_v1, record_v2, record_v3] = {
             let wire = read_profile_file(&cx, &home, "profile.bzex01");
             let decoded = LinearGuard::new(
-                ProfileStore::decode_wire(&alloc, &wire).expect("verify initial profile"),
-                |decoded| decoded.free(&alloc),
+                ProfileStore::decode_wire(alloc, &wire).expect("verify initial profile"),
+                |decoded| decoded.free(alloc),
             );
             [v1.app_hash, v2.app_hash, v3.app_hash].map(|app| {
                 let manifest = decoded.store.registry().resolve_app(&app).expect("installed app");
@@ -122,32 +121,32 @@ fn profile_commands_switch_rollback_pin_and_collect_real_generations() {
                 manifest.code_records[0].record_hash
             })
         };
-        verify_current(&cx, &home, &alloc, v3.generation, |_| {});
+        verify_current(&cx, &home, alloc, v3.generation, |_| {});
 
         assert!(matches!(
             execute(WORKSPACE, ProfileAction::Switch(v1.generation)),
             ProfileOutput::Generation(active) if active == v1.generation
         ));
-        verify_current(&cx, &home, &alloc, v1.generation, |_| {});
+        verify_current(&cx, &home, alloc, v1.generation, |_| {});
         let old_current = read_profile_file(&cx, &home, "current");
         assert!(matches!(
             execute(WORKSPACE, ProfileAction::Switch(v3.generation)),
             ProfileOutput::Generation(active) if active == v3.generation
         ));
-        verify_current(&cx, &home, &alloc, v3.generation, |_| {});
+        verify_current(&cx, &home, alloc, v3.generation, |_| {});
 
         // Model interruption after publishing the profile image but before updating current.
         let current_path = Path::new("current").expect("current path");
         home.publish_synced(&cx, &current_path, Content::bytes(&old_current))
             .expect("restore pre-switch pointer");
         assert!(matches!(execute(WORKSPACE, ProfileAction::List), ProfileOutput::Generations(_)));
-        verify_current(&cx, &home, &alloc, v3.generation, |_| {});
+        verify_current(&cx, &home, alloc, v3.generation, |_| {});
 
         assert!(matches!(
             execute(WORKSPACE, ProfileAction::Rollback),
             ProfileOutput::Generation(active) if active == v2.generation
         ));
-        verify_current(&cx, &home, &alloc, v2.generation, |_| {});
+        verify_current(&cx, &home, alloc, v2.generation, |_| {});
 
         let ProfileOutput::Generations(generations) = execute(WORKSPACE, ProfileAction::List) else {
             panic!("expected generation list");
@@ -201,7 +200,7 @@ fn profile_commands_switch_rollback_pin_and_collect_real_generations() {
         assert_eq!(reclaimed.reclaimed_records, 1);
         assert!(reclaimed.reclaimed_bytes > 0);
 
-        verify_current(&cx, &home, &alloc, v2.generation, |store| {
+        verify_current(&cx, &home, alloc, v2.generation, |store| {
             let log = store.generations();
             assert!(log.get_generation(v1.generation).expect("pinned generation").pinned);
             assert!(log.get_generation(v3.generation).is_none());

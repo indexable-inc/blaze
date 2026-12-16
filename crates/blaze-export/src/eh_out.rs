@@ -762,7 +762,7 @@ struct FnEhMeta {
 
 /// Parallel version of [`tables`]: measures LSDA & FDE lengths in parallel, computes exact
 /// section offsets deterministically, writes all LSDAs and FDEs (including final pc-relative
-/// pointers) directly into disjoint slices via `runner.map_splits_mut`, and builds `__unwind_info`
+/// pointers) directly into disjoint slices via `runner.try_map_splits_mut`, and builds `__unwind_info`
 /// / `.eh_frame_hdr` rows in parallel. Byte-for-byte identical to [`tables`] (Rule 25).
 fn tables_par<R: ExportRunner>(
     covered: &[Covered<'_>],
@@ -779,7 +779,7 @@ fn tables_par<R: ExportRunner>(
     }
     let mut meta = LinearGuard::new(Vec::with_capacity(n), |v: Vec<FnEhMeta>| v.free());
     meta.resize(n, FnEhMeta::default());
-    runner.for_each_chunk_mut(meta.as_mut_slice(), 256, |start, chunk| {
+    runner.try_for_each_chunk_mut(meta.as_mut_slice(), 256, |start, chunk| {
         for (i, slot) in chunk.iter_mut().enumerate() {
             let Some(&c) = covered.get(start + i) else {
                 continue;
@@ -804,7 +804,7 @@ fn tables_par<R: ExportRunner>(
             };
             *slot = FnEhMeta { has_frame: true, lands, lsda_len, fde_len };
         }
-    });
+    }).map_err(|error| ExportError::Runner { what: "EH frame metadata", error })?;
 
     // Pass 1 (sequential prefix sum): check personality, compute `given[k].lsda` & `except_tab` splits.
     let mut given = LinearGuard::new(Vec::with_capacity(n), |v: Vec<Given>| v.free());
@@ -849,7 +849,7 @@ fn tables_par<R: ExportRunner>(
         let lsda_idx_slice = lsda_indices.as_slice();
         let lsda_splits_slice = lsda_splits.as_slice();
         let given_slice = given.as_slice();
-        runner.map_splits_mut(
+        runner.try_map_splits_mut(
             except.as_mut_slice(),
             lsda_splits_slice,
             lsda_done.as_mut_slice(),
@@ -864,7 +864,7 @@ fn tables_par<R: ExportRunner>(
                 let Some(dst) = slice.get_mut(pad_lead..) else { return false };
                 write_lsda_into_slice(&c.unwind, dst) == dst.len()
             },
-        );
+        ).map_err(|error| ExportError::Runner { what: "LSDA encoding", error })?;
         if lsda_done.iter().any(|&done| done != Some(true)) {
             return Err(ExportError::IncompleteWorker { what: "LSDA encoding" });
         }
@@ -970,7 +970,7 @@ fn tables_par<R: ExportRunner>(
         let fde_splits_slice = fde_splits.as_slice();
         let given_slice = given.as_slice();
         if let Some(fde_region) = f.get_mut(cie_len..cie_len + fdes_total) {
-            runner.map_splits_mut(
+            runner.try_map_splits_mut(
                 fde_region,
                 fde_splits_slice,
                 fde_results.as_mut_slice(),
@@ -1021,7 +1021,7 @@ fn tables_par<R: ExportRunner>(
                     }
                     Ok(())
                 },
-            );
+            ).map_err(|error| ExportError::Runner { what: "FDE encoding", error })?;
         }
         for res in fde_results.iter().copied() {
             res.ok_or(ExportError::IncompleteWorker { what: "FDE encoding" })??;
@@ -1095,7 +1095,7 @@ fn write_unwind_info_par<R: ExportRunner>(
         covered.len(),
         Err(ExportError::IncompleteWorker { what: "compact unwind row" }),
     );
-    runner.for_each_chunk_mut(rust_rows.as_mut_slice(), 512, |start, chunk| {
+    runner.try_for_each_chunk_mut(rust_rows.as_mut_slice(), 512, |start, chunk| {
         for (i, slot) in chunk.iter_mut().enumerate() {
             let k = start + i;
             let Some(c) = covered.get(k) else { continue };
@@ -1114,7 +1114,7 @@ fn write_unwind_info_par<R: ExportRunner>(
                 })
             });
         }
-    });
+    }).map_err(|error| ExportError::Runner { what: "compact unwind row", error })?;
     let mut rows = LinearGuard::new(Vec::with_capacity(covered.len() + native_rows), |v: Vec<Row>| v.free());
     for r in rust_rows.iter().copied() {
         rows.push(r?);
@@ -1514,7 +1514,7 @@ pub fn eh_room_with_par<R: ExportRunner>(
     let offsets_slice = row_offsets.as_slice();
     let mut raw_meta = LinearGuard::new(Vec::with_capacity(n), |v: Vec<Option<Result<RoomMemberMeta, ExportError>>>| v.free());
     raw_meta.resize(n, None);
-    runner.for_each_chunk_mut(raw_meta.as_mut_slice(), 256, |start, chunk| {
+    runner.try_for_each_chunk_mut(raw_meta.as_mut_slice(), 256, |start, chunk| {
         for (i, slot) in chunk.iter_mut().enumerate() {
             let idx = start + i;
             let Some(f) = functions.get(idx) else {
@@ -1543,7 +1543,7 @@ pub fn eh_room_with_par<R: ExportRunner>(
                 RoomMemberMeta { code_len: unwind.code_len(), frame, lands, lsda_len, fde_len }
             }));
         }
-    });
+    }).map_err(|error| ExportError::Runner { what: "EH member metadata", error })?;
 
     // Deterministic fold pass 1: unwrap `unwind::read` errors in exact member order and compute
     // each member's stand-in address `at`.
@@ -1670,7 +1670,7 @@ pub fn eh_room_with_par<R: ExportRunner>(
             let meta_slice = meta.as_slice();
             let member_at_slice = member_at.as_slice();
             let fde_offs_slice = fde_offs.as_slice();
-            runner.for_each_chunk_mut(rust_rows.as_mut_slice(), 512, |start, chunk| {
+            runner.try_for_each_chunk_mut(rust_rows.as_mut_slice(), 512, |start, chunk| {
                 for (i, slot) in chunk.iter_mut().enumerate() {
                     let k = start + i;
                     let Some(&m) = meta_slice.get(k) else { continue };
@@ -1701,7 +1701,7 @@ pub fn eh_room_with_par<R: ExportRunner>(
                         })
                     });
                 }
-            });
+            }).map_err(|error| ExportError::Runner { what: "compact unwind measurement", error })?;
             let mut rows = LinearGuard::new(Vec::with_capacity(n + native_rows), |v: Vec<Row>| v.free());
             for r in rust_rows.iter().copied() {
                 rows.push(r?);
@@ -1797,7 +1797,7 @@ pub fn eh_sections_with_par<R: ExportRunner>(
         let active_slice = active_placed.as_slice();
         let placed_slice = laid.placed.as_slice();
         let member_idx_slice = laid.placed_member.as_slice();
-        runner.for_each_chunk_mut(covered_slots.as_mut_slice(), 256, |start, chunk| {
+        runner.try_for_each_chunk_mut(covered_slots.as_mut_slice(), 256, |start, chunk| {
             for (i, slot) in chunk.iter_mut().enumerate() {
                 let Some(&p_idx) = active_slice.get(start + i) else { continue };
                 let Some(p) = placed_slice.get(p_idx) else { continue };
@@ -1815,7 +1815,7 @@ pub fn eh_sections_with_par<R: ExportRunner>(
                     Some(_) | None => Err(ExportError::EhNoRecord { symbol: p.symbol }),
                 });
             }
-        });
+        }).map_err(|error| ExportError::Runner { what: "covered function", error })?;
     } else {
         let mut by_symbol = LinearGuard::new(Vec::with_capacity(functions.len()), |v: Vec<u32>| v.free());
         for i in 0..functions.len() {
@@ -1830,7 +1830,7 @@ pub fn eh_sections_with_par<R: ExportRunner>(
         let active_slice = active_placed.as_slice();
         let placed_slice = laid.placed.as_slice();
         let by_sym_slice = by_symbol.as_slice();
-        runner.for_each_chunk_mut(covered_slots.as_mut_slice(), 256, |start, chunk| {
+        runner.try_for_each_chunk_mut(covered_slots.as_mut_slice(), 256, |start, chunk| {
             for (i, slot) in chunk.iter_mut().enumerate() {
                 let Some(&p_idx) = active_slice.get(start + i) else { continue };
                 let Some(p) = placed_slice.get(p_idx) else { continue };
@@ -1854,7 +1854,7 @@ pub fn eh_sections_with_par<R: ExportRunner>(
                 };
                 *slot = Some(res);
             }
-        });
+        }).map_err(|error| ExportError::Runner { what: "covered function", error })?;
     }
     let mut covered = LinearGuard::new(Vec::with_capacity(active_placed.len()), |v: Vec<Covered<'_>>| v.free());
     for slot in covered_slots.iter().copied() {

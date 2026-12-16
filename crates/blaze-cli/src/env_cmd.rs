@@ -71,16 +71,22 @@ pub(crate) fn maybe_warn_outdated_blaze(
             }
         }
     };
+    let decode = |raw| match verify_and_decode_lock(raw, arena) {
+        Ok(lock) => Some(lock),
+        Err(error) => {
+            bstd::error::ignored(error, Ignore::OptionalFreshnessProbe);
+            None
+        }
+    };
     let root = fs.root();
-    let repo_lock = read(&root, REPO_LOCK_FILE)
-        .and_then(|raw| verify_and_decode_lock(raw, arena).ok());
+    let repo_lock = read(&root, REPO_LOCK_FILE).and_then(decode);
     let repo_pinned = repo_lock.as_ref().map(|l| l.lock().blaze_pin.exact_version);
 
     let home_dir = open_blaze_home_dir(cx, fs, env);
     let global_lock = home_dir
         .as_ref()
         .and_then(|d| read(d, GLOBAL_LOCK_FILE))
-        .and_then(|raw| verify_and_decode_lock(raw, arena).ok());
+        .and_then(decode);
     let global_pinned = global_lock.as_ref().map(|l| l.lock().blaze_pin.exact_version);
 
     let cached_latest = home_dir

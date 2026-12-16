@@ -4408,20 +4408,19 @@ mod tests {
         let workers_4 = core::num::NonZeroU32::new(4).expect("4 workers");
 
         let shape = blaze_ids::ContentId::of("test prefetch pgo shape", b"s1");
-        let ext_blzpgo = blaze_own::with_brand(|brand| {
+        let ext_blzpgo = blaze_own::BrandedAlloc::scope(heap.alloc(), |ba| {
             use blaze_lir::portable_pgo::{
                 BodyObservation, PgoSourceBucket, PortablePgo, encode_blzpgo,
             };
-            let ba = blaze_own::BrandedAlloc::new(heap.alloc(), brand);
             let obs = [BodyObservation {
                 key: crate::pgo_store::portable_body_key([0x33; 32], [0x07; 32]),
                 source: PgoSourceBucket::CiShard(1),
                 count: 128,
             }];
-            let Ok(pgo_raw) = PortablePgo::from_observations(&obs, &[], &[], &[], &ba) else {
+            let Ok(pgo_raw) = PortablePgo::from_observations(&obs, &[], &[], &[], ba) else {
                 panic!("portable pgo");
             };
-            let pgo = blaze_own::LinearGuard::new(pgo_raw, |p: PortablePgo<'_>| p.free(&ba));
+            let pgo = blaze_own::LinearGuard::new(pgo_raw, |p: PortablePgo<'_>| p.free(ba));
             let alloc = heap.alloc();
             let Ok(bytes) = (with alloc = alloc { encode_blzpgo(&pgo) }) else {
                 panic!("encode BLZPGO");

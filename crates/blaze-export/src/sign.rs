@@ -11,6 +11,7 @@
 
 use blaze_own::{Alloc, cap::Vec};
 
+use crate::ExportError;
 use crate::layout::PatchSpan;
 use crate::par::{BulkSliceWriter, EmitError, ExportRunner, SequentialExportRunner, for_each_job, usize_to_u64};
 
@@ -62,35 +63,31 @@ pub fn len(identifier: &str, code_limit: u64) -> u64 {
 /// LC_CODE_SIGNATURE field is unrepresentable, or the signed size overflows.
 pub fn sign(file: &mut Vec<u8>, identifier: &str, text_len: u64, main: bool) -> bool using alloc: Alloc<'_> {
     sign_par(file, identifier, text_len, main, &SequentialExportRunner)
+        .expect("sequential signing has no worker joins")
 }
 
 /// Parallel [`sign`]: hashes every 4 KiB code page in `file[..limit]` across `runner` directly
 /// into the pre-allocated `CS_CodeDirectory` hash slots (bit-for-bit identical to [`sign`], Rule 25).
-pub fn sign_par<R: ExportRunner>(file: &mut Vec<u8>, identifier: &str, text_len: u64, main: bool, runner: &R) -> bool using alloc: Alloc<'_> {
+/// A failed worker leaves the input bytes intact and returns the runner error.
+pub fn sign_par<R: ExportRunner>(
+    file: &mut Vec<u8>, identifier: &str, text_len: u64, main: bool, runner: &R,
+) -> Result<bool, ExportError> using alloc: Alloc<'_> {
     let limit = file.len();
     let size = len(identifier, usize_to_u64(limit));
     if identifier.as_bytes().contains(&0) || u32::try_from(limit).is_err() || u32::try_from(size).is_err() {
-        return false;
+        return Ok(false);
     }
-    let Ok(size) = usize::try_from(size) else { return false };
-    let Some(end) = limit.checked_add(size) else { return false };
+    let Ok(size) = usize::try_from(size) else { return Ok(false) };
+    let Some(end) = limit.checked_add(size) else { return Ok(false) };
     if isize::try_from(end).is_err() {
-        return false;
+        return Ok(false);
     }
     file.resize(end, 0);
-    write_signature(file, limit, identifier, text_len, main, runner);
-    true
-}
-
-pub(crate) fn write_signature_into<R: ExportRunner>(
-    file: &mut [u8],
-    limit: usize,
-    identifier: &str,
-    text_len: u64,
-    main: bool,
-    runner: &R,
-) {
-    write_signature(file, limit, identifier, text_len, main, runner);
+    if let Err(error) = write_signature_into(file, limit, identifier, text_len, main, runner) {
+        file.truncate(limit);
+        return Err(error);
+    }
+    Ok(true)
 }
 
 /// Hash dirty pages in the supplied order, reading the unchanged bytes from the base image
@@ -102,12 +99,12 @@ pub(crate) fn hash_pages_with_overlay_par<R: ExportRunner>(
     pages: &[usize],
     digests: &mut [Option<[u8; HASH]>],
     runner: &R,
-) {
-    runner.for_each_chunk_mut(digests, 1, |first, chunk| {
+) -> Result<(), ExportError> {
+    runner.try_for_each_chunk_mut(digests, 1, |first, chunk| {
         for (&page, digest) in pages[first..].iter().zip(chunk) {
             *digest = hash_page_with_overlay(payload, spans, bytes, page);
         }
-    });
+    }).map_err(|error| ExportError::Runner { what: "hash patched code pages", error })
 }
 
 fn hash_page_with_overlay(
@@ -225,23 +222,25 @@ pub(crate) fn write_signature_via_writer<R: ExportRunner, W: BulkSliceWriter + ?
     })
 }
 
-fn write_signature<R: ExportRunner>(file: &mut [u8], limit: usize, identifier: &str, text_len: u64, main: bool, runner: &R) {
+pub(crate) fn write_signature_into<R: ExportRunner>(
+    file: &mut [u8], limit: usize, identifier: &str, text_len: u64, main: bool, runner: &R,
+) -> Result<(), ExportError> {
     let pages = limit.div_ceil(PAGE);
     let (payload, signature) = file.split_at_mut(limit);
     let (header, tail) = signature.split_at_mut(BLOB_HEADER + DIRECTORY_HEADER);
     header.copy_from_slice(&signature_header(limit, identifier.len(), text_len, main));
     tail[..identifier.len()].copy_from_slice(identifier.as_bytes());
     if pages == 0 {
-        return;
+        return Ok(());
     }
     let hash_offset = identifier.len() + 1;
     let hash_slots = tail[hash_offset..hash_offset + pages * HASH].as_chunks_mut::<HASH>().0;
-    runner.for_each_chunk_mut(hash_slots, 32, |first_page, chunk| {
+    runner.try_for_each_chunk_mut(hash_slots, 32, |first_page, chunk| {
         for (k, slot) in chunk.iter_mut().enumerate() {
             let page = first_page + k;
             let from = page * PAGE;
             let to = (from + PAGE).min(limit);
             *slot = page_digest(&payload[from..to]);
         }
-    });
+    }).map_err(|error| ExportError::Runner { what: "sign Mach-O code pages", error })
 }

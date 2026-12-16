@@ -557,22 +557,18 @@ where
 
         // Lock-free Kahn in-degree decrements: collect newly unlocked dependents.
         newly_ready.clear();
-        let start = dependents_offsets.get(u).copied().and_then(|x| usize::try_from(x).ok()).unwrap_or(0);
-        let end = dependents_offsets
-            .get(u + 1)
-            .copied()
-            .and_then(|x| usize::try_from(x).ok())
-            .unwrap_or(start);
-        if let Some(deps) = dependents.get(start..end) {
-            for &v_u32 in deps {
-                if let Ok(v) = usize::try_from(v_u32)
-                    && let Some(rem) = state.remaining_deps.get(v)
-                    && rem
-                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_sub(1))
-                        == Ok(1)
-                {
-                    newly_ready.push(v_u32);
-                }
+        // The table length was checked before spawning. Any bad edge must
+        // abort the whole DAG via AbortOnDrop, even if all tasks are ready.
+        let start = usize::try_from(dependents_offsets[u]).map_err(|_| "export LTO DAG offset overflow")?;
+        let end = usize::try_from(dependents_offsets[u + 1]).map_err(|_| "export LTO DAG offset overflow")?;
+        let deps = dependents.get(start..end).ok_or("export LTO DAG invalid edge range")?;
+        for &v_u32 in deps {
+            let v = usize::try_from(v_u32).map_err(|_| "export LTO DAG dependent id overflow")?;
+            let rem = state.remaining_deps.get(v).ok_or("export LTO DAG dependent out of range")?;
+            let before = rem.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_sub(1))
+                .map_err(|_| "export LTO DAG dependency count underflow")?;
+            if before == 1 {
+                newly_ready.push(v_u32);
             }
         }
 
@@ -738,11 +734,21 @@ impl blaze_ladder::run::make_one::export_lto::ExportLtoRunner for CliLtoRunner<'
         if deps_count.len() != node_count
             || priorities.len() != node_count
             || dependents_offsets.len() != node_count + 1
+            || dependents_offsets[0] != 0
+            || u32::try_from(dependents.len()) != Ok(dependents_offsets[node_count])
         {
             return Err(ExportLtoSimplifyError::Refused { inst: 0, what: "export LTO DAG table length mismatch" });
         }
         let active_workers = self.workers.get().min(self.cx.workers());
         if node_count < EXPORT_LTO_PAR_MIN || active_workers <= 1 {
+            // The sequential scheduler skips unusable edges. Ensure every
+            // edge is needed to finish, so a skipped edge cannot yield success.
+            let edges = deps_count.iter().try_fold(0u32, |sum, &degree| sum.checked_add(degree));
+            if edges != Some(dependents_offsets[node_count])
+                || dependents_offsets.windows(2).any(|pair| pair[0] > pair[1])
+            {
+                return Err(ExportLtoSimplifyError::Refused { inst: 0, what: "export LTO DAG inconsistent edges" });
+            }
             return export_lto_run_dag_sequential(
                 node_count,
                 deps_count,
@@ -1038,9 +1044,7 @@ impl LtoProgressSink for CliLtoProgress<'_> {
         let mut chosen = None;
         for probe in 0..cap {
             let idx = (start + probe) % cap;
-            if let Some(flag) = self.slot_busy.get(idx)
-                && !flag.swap(true, core::sync::atomic::Ordering::AcqRel)
-            {
+            if !self.slot_busy[idx].swap(true, core::sync::atomic::Ordering::AcqRel) {
                 chosen = Some(idx);
                 break;
             }
@@ -1053,11 +1057,9 @@ impl LtoProgressSink for CliLtoProgress<'_> {
     }
 
     fn end_row(&self, slot: Option<usize>, completed: bool) {
-        if let Some(slot) = slot
-            && slot < self.slot_busy.len()
-        {
-            self.slots.end(slot);
+        if let Some(slot) = slot {
             if let Some(flag) = self.slot_busy.get(slot) {
+                self.slots.end(slot);
                 flag.store(false, core::sync::atomic::Ordering::Release);
             }
         }
@@ -1254,14 +1256,16 @@ impl<'c, 'm, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_core::Driver>
 
 impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, '_, '_, '_, '_, '_, D> {
     fn lir_key(&self, row: usize, machine: ExportLtoMachine) -> Option<[u8; 32]> {
-        if machine == self.row_lir_machine
-            && let Some(Some(precomputed)) = self.row_lir_keys.get(row).copied()
-        {
-            return Some(precomputed);
+        if machine == self.row_lir_machine {
+            if let Some(Some(precomputed)) = self.row_lir_keys.get(row).copied() {
+                return Some(precomputed);
+            }
         }
         let content_key = match *self.outcomes.get(row)? {
             RowOutcome::Keyed(key) | RowOutcome::LirStubKeyed(key) => key,
-            _ => return None,
+            RowOutcome::Unkeyed(_) | RowOutcome::LirStub { .. } | RowOutcome::Lto { .. }
+            | RowOutcome::LtoCached(_) | RowOutcome::UnbuiltStub(_) | RowOutcome::DeadStripped
+            | RowOutcome::SkippedColdLazy | RowOutcome::Failed => return None,
         };
         let tabled = self.walk.tabled(row);
         let body = self.ids.body_check(tabled)?;
@@ -1275,7 +1279,10 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
     fn unkeyed_lir(&self, row: usize) -> Option<&[u8]> {
         match self.outcomes.get(row)? {
             RowOutcome::LirStub { lir: Some(bytes), .. } => Some(bytes.as_slice()),
-            _ => None,
+            RowOutcome::LirStub { lir: None, .. } | RowOutcome::Keyed(_) | RowOutcome::LirStubKeyed(_)
+            | RowOutcome::Unkeyed(_) | RowOutcome::Lto { .. } | RowOutcome::LtoCached(_)
+            | RowOutcome::UnbuiltStub(_) | RowOutcome::DeadStripped | RowOutcome::SkippedColdLazy
+            | RowOutcome::Failed => None,
         }
     }
 
@@ -1349,12 +1356,12 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
             return;
         }
         let par = crate::store::CxPar::with_workers(self.cx, self.workers);
-        if self.lent.uncommitted_bytes() > EXPORT_LTO_COMMIT_BYTES
-            && let Err(why) = self.lent.commit_par(&par)
-        {
-            let why = self.format_lent(why);
-            self.keep_fault(LtoCacheFault::Commit { why });
-            return;
+        if self.lent.uncommitted_bytes() > EXPORT_LTO_COMMIT_BYTES {
+            if let Err(why) = self.lent.commit_par(&par) {
+                let why = self.format_lent(why);
+                self.keep_fault(LtoCacheFault::Commit { why });
+                return;
+            }
         }
         let code_tag = blaze_keyed::kind::ReservedTag::Code.tag();
         let shared = self.heap.shared();
@@ -1391,29 +1398,16 @@ impl<D: blaze_core::Driver> ExportLtoCache for HomeLtoCache<'_, '_, '_, '_, '_, 
                 idx = idx.saturating_add(1);
             }
         }
-        if !local_items.is_empty()
-            && let Err((fail_idx, why)) = self.lent.put_batch_with_crc(
-                blaze_cas::plain::Namespace::LOCAL,
-                local_items.as_slice(),
-                &par,
-            )
-        {
-            let fail_key = local_items.get(fail_idx).map_or([0u8; 32], |it| it.0.0.0);
-            let why = self.format_lent(why);
-            self.keep_fault(LtoCacheFault::Write { key: fail_key, why });
-            return;
-        }
-        if !public_items.is_empty()
-            && let Err((fail_idx, why)) = self.lent.put_batch_with_crc(
-                blaze_cas::plain::Namespace::PUBLIC,
-                public_items.as_slice(),
-                &par,
-            )
-        {
-            let fail_key = public_items.get(fail_idx).map_or([0u8; 32], |it| it.0.0.0);
-            let why = self.format_lent(why);
-            self.keep_fault(LtoCacheFault::Write { key: fail_key, why });
-            return;
+        for (namespace, batch) in [
+            (blaze_cas::plain::Namespace::LOCAL, local_items.as_slice()),
+            (blaze_cas::plain::Namespace::PUBLIC, public_items.as_slice()),
+        ] {
+            if let Err((fail_idx, why)) = self.lent.put_batch_with_crc(namespace, batch, &par) {
+                let fail_key = batch.get(fail_idx).map_or([0u8; 32], |it| it.0.0.0);
+                let why = self.format_lent(why);
+                self.keep_fault(LtoCacheFault::Write { key: fail_key, why });
+                return;
+            }
         }
         for &(is_toolchain, key, _) in items {
             self.record_touched(is_toolchain, blaze_cas::Key(blaze_ids::ContentId(key)));
@@ -1900,10 +1894,10 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
                 Some(DirectCallSource::LirStub(view)) => {
                     out.clear();
                     view.each_direct_call(|sym| {
-                        if let Some(&node_idx) = node_by_sym.get(&sym)
-                            && let Ok(node_u32) = u32::try_from(node_idx)
-                        {
-                            with alloc = scratch { out.push(node_u32); }
+                        if let Some(&node_idx) = node_by_sym.get(&sym) {
+                            if let Ok(node_u32) = u32::try_from(node_idx) {
+                                with alloc = scratch { out.push(node_u32); }
+                            }
                         }
                     });
                 }
@@ -1924,12 +1918,10 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
                 return box_err(ExportCliError::Interrupted(by), heap);
             }
             let shown = if let blaze_ladder::run::make_one::export_lto::ExportLtoError::Record { symbol, .. } = &why {
-                if let Some(lib) = (0..walk.len())
-                    .find(|&r| walk.symbol(r).0 == *symbol)
+                let item = walk.row_of(&CodeSymbol(*symbol))
                     .and_then(|r| records.key_beginning(walk.tabled(r).0.to_be_bytes()))
-                    && let item = blaze_ladder::front2::item_shown::ItemShown::of_lib(records, lib)
-                    && let Some(path) = item.path()
-                {
+                    .map(|lib| blaze_ladder::front2::item_shown::ItemShown::of_lib(records, lib));
+                if let Some(path) = item.as_ref().and_then(|item| item.path()) {
                     owned_fmt(format_args!("{why} (item `{path}`)"), frame, heap.alloc())
                 } else {
                     owned_fmt(format_args!("{why}"), frame, heap.alloc())
@@ -1990,31 +1982,31 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
         Ok(())
     };
     for row_res in lto_out.rows {
+        let index = match &row_res {
+            LtoRowResult::Cached { row, .. } | LtoRowResult::DeadStripped { row, .. } => *row,
+            LtoRowResult::Inline(body) => body.row,
+        };
+        let slot = outcomes.get_mut(index).ok_or_else(|| {
+            let shown = owned_fmt(format_args!("LTO returned out-of-range walk row {index}"), frame, heap.alloc());
+            box_err(ExportCliError::Lto { shown }, heap)
+        })?;
         match row_res {
             LtoRowResult::Cached { row, cache_key, inlined_bodies, .. } => {
                 let cas_key = blaze_cas::Key(blaze_ids::ContentId(cache_key));
                 publish_toolchain(row, inlined_bodies, ToolchainOpt::Cached(cas_key))?;
-                if let Some(slot) = outcomes.get_mut(row) {
-                    *slot = RowOutcome::LtoCached(cas_key);
-                }
+                *slot = RowOutcome::LtoCached(cas_key);
             }
             LtoRowResult::Inline(body) => {
                 publish_toolchain(body.row, body.inlined_bodies, ToolchainOpt::Inline(body.record.as_slice()))?;
-                if let Some(slot) = outcomes.get_mut(body.row) {
-                    *slot = RowOutcome::Lto {
-                        record: body.record,
-                        vtable_data: body.vtable_data,
-                    };
-                }
+                *slot = RowOutcome::Lto {
+                    record: body.record,
+                    vtable_data: body.vtable_data,
+                };
                 for (tabled, name_bytes) in body.extra_declared {
                     extra_roots.push((None, tabled, name_bytes));
                 }
             }
-            LtoRowResult::DeadStripped { row, .. } => {
-                if let Some(slot) = outcomes.get_mut(row) {
-                    *slot = RowOutcome::DeadStripped;
-                }
-            }
+            LtoRowResult::DeadStripped { .. } => *slot = RowOutcome::DeadStripped,
         }
     }
     for (declarer_row, tabled, name_bytes) in lto_out.extra_walk_instances {
@@ -2689,6 +2681,15 @@ mod tests {
                 )
                 .expect("acyclic DAG completes");
             assert_eq!(out.as_slice(), &[10, 20, 11, 30, 22, 63]);
+
+            // All nodes start ready. Dropping an invalid dependent or a
+            // decrement below zero would otherwise appear to finish cleanly.
+            for edge in [1u32, 2] {
+                let result = runner.par_dag(
+                    2, &[0, 0], &[0, 1, 1], &[edge], &[1, 1], shared, |idx, _, _| idx,
+                );
+                assert!(result.is_err());
+            }
 
             // Partial cycle: 0 is ready, 1 <-> 2 cycle -> MUST detect cycle cleanly without hanging!
             let cyc_deps = [0u32, 1, 1];

@@ -71,7 +71,7 @@ pub use blaze_tier::record::{
     RelocKind as TierRelocKind, declare as declare_record, encoded as encode_record,
     read as read_record, seal as seal_record, seal_x86_64 as seal_x86_64_record,
 };
-pub use error::ExportError;
+pub use error::{ExportError, RunnerError, RunnerErrorKind};
 pub use flat_pic::{ENTRY_STUB_LEN, FLAT_PIC_PAGE, FlatPicArch, FlatPicError, FlatPicExported, export_flat_pic};
 pub use dwarf::{DebugFunctionLines, DebugLineFile, DebugLineInfo, DebugLineRow};
 pub use export::{

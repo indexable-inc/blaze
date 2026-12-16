@@ -582,7 +582,9 @@ pub fn checkout_state(cx: &Cx, root: &Dir<ReadWrite>) -> Result<Option<Found>, C
                     continue;
                 }
                 EntryKind::Link => return Err(CleanError::Link { place: Place::Checkout, path: v2_path }),
-                _ => return Err(CleanError::Unknown { path: v2_path }),
+                EntryKind::File | EntryKind::Gone | EntryKind::Other | EntryKind::Unknown => {
+                    return Err(CleanError::Unknown { path: v2_path });
+                }
             }
         }
         if !CHECKOUT_ENTRIES.contains(&name) {
@@ -639,7 +641,9 @@ fn folder(place: Place, kind: EntryKind, path: &str) -> Result<(), CleanError> {
     match kind {
         EntryKind::Dir => Ok(()),
         EntryKind::Link => Err(CleanError::Link { place, path: Path::new(path)? }),
-        _ => Err(CleanError::NotAFolder { place, path: Path::new(path)? }),
+        EntryKind::File | EntryKind::Gone | EntryKind::Other | EntryKind::Unknown => {
+            Err(CleanError::NotAFolder { place, path: Path::new(path)? })
+        }
     }
 }
 

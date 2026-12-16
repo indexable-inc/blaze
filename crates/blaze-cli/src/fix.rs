@@ -135,13 +135,16 @@ pub(crate) fn lengths(listed: &mut [Listed<'_>], frame: &Frame) {
             listed[at].id.shown = listed[at].id.shown.max(need);
         }
     }
-    // Duplicates take the longest of their run.
-    for pair in order.windows(2) {
-        if listed[pair[0]].id.same(&listed[pair[1]].id) {
-            let shown = listed[pair[0]].id.shown.max(listed[pair[1]].id.shown);
-            listed[pair[0]].id.shown = shown;
-            listed[pair[1]].id.shown = shown;
+    // Either neighbour can force a longer prefix, including the one after a run.
+    let mut rest = order.as_slice();
+    while let Some(&first) = rest.first() {
+        let id = listed[first].id;
+        let n = rest.iter().take_while(|&&i| id.same(&listed[i].id)).count();
+        let shown = rest[..n].iter().fold(id.shown, |len, &i| len.max(listed[i].id.shown));
+        for &at in &rest[..n] {
+            listed[at].id.shown = shown;
         }
+        rest = &rest[n..];
     }
 }
 
@@ -401,8 +404,20 @@ pub(crate) fn apply<'f, 's, W: Writer>(cx: &Cx, root: &Dir<ReadWrite>, writer: &
         let Some(path) = path else { return Ok(Err(Refusal::NoFix { id: listed[chosen[start]].id, code: listed[chosen[start]].code() })) };
         let mut now = Bytes::new_in(frame, "a file to fix");
         root.read_all(cx, &Path::new(path)?, &mut now)?;
-        if text_id(now.as_slice()) != listed[chosen[start]].read {
-            return Ok(Err(Refusal::Changed { id: listed[chosen[start]].id }));
+        let read = text_id(now.as_slice());
+        let source = core::str::from_utf8(now.as_slice());
+        for &at in &chosen[start..end] {
+            let finding = &listed[at];
+            if finding.read != read {
+                return Ok(Err(Refusal::Changed { id: finding.id }));
+            }
+            let Some(change) = finding.fix else {
+                return Ok(Err(Refusal::NoFix { id: finding.id, code: finding.code() }));
+            };
+            let text = source.map_err(|_| CliError::Text { what: "a file to fix is not UTF-8" })?;
+            if text.get(change.start as usize..change.end as usize).is_none() {
+                return Err(CliError::Text { what: "a fix's range is outside its file or splits a UTF-8 character" });
+            }
         }
         texts.push(frame.alloc_slice_copy(now.as_slice()));
         start = end;

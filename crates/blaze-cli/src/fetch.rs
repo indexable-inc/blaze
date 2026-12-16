@@ -419,22 +419,17 @@ pub(crate) fn run<'b>(
         match net.outcome(&cx, root, &mut lockfile.cargo, env, units, &lockfile.index, at)? {
             Ok(outcome) => {
                 let mut made = fetch_task::made(unit, &outcome, env.heap.alloc()).ok_or_else(|| CliError::Text { what: "the fetch machine stopped with a unit pending" })?;
-                if let fetch_task::Made::Failed { message, .. } = &mut made
-                    && let Some(info) = net.unauthorized(at)
-                {
-                    message.str("; ");
-                    blaze_text::Show::show(info, message);
-                }
-                if let fetch_task::Made::Failed { message, .. } = &mut made
-                    && let Some(tried) = net.tried(at)
-                {
-                    message.str("; before the network: ").str(tried);
-                }
-                // The LAN race, once off, is said beside every unit that fails after it.
-                if let fetch_task::Made::Failed { message, .. } = &mut made
-                    && let Some(off) = net.peer_off()
-                {
-                    _ = core::fmt::Write::write_fmt(message, format_args!("; {off}"));
+                if let fetch_task::Made::Failed { message, .. } = &mut made {
+                    if let Some(info) = net.unauthorized(at) {
+                        message.str("; ");
+                        blaze_text::Show::show(info, message);
+                    }
+                    if let Some(tried) = net.tried(at) {
+                        message.str("; before the network: ").str(tried);
+                    }
+                    if let Some(off) = net.peer_off() {
+                        _ = core::fmt::Write::write_fmt(message, format_args!("; {off}"));
+                    }
                 }
                 made
             }
@@ -1078,7 +1073,7 @@ impl local::GitObjectSource<Alloc<'static>> for CargoGitSource<'_> {
                 self.alloc_failed = Some("a cargo git pack range read stopped");
                 Err(local::GitStoreWhy::IdxShort)
             }
-            _ => {
+            Ok(_) | Err(_) => {
                 self.io_failed = true;
                 Err(local::GitStoreWhy::IdxShort)
             }
@@ -1390,43 +1385,40 @@ impl<D: blaze_core::Driver> blaze_fetch::auth::CredentialProcess for CoreCredent
                 if c.tag != tag {
                     continue;
                 }
-                match c.done {
-                    Done::Exited(exit) => {
-                        if exit.stdout.len() > max_output_bytes {
-                            return Err(ProcessFailure::OutputTooLarge { most_bytes: max_output_bytes });
-                        }
-                        let Some(code) = exit.code else {
-                            return Err(ProcessFailure::Signaled { signal: exit.signal });
-                        };
-                        let stderr_len = exit.stderr.len().min(MAX_STDERR_SNIPPET_BYTES);
-                        let stderr_slice = exit.stderr.get(..stderr_len).unwrap_or(&[]);
-                        let stderr_str = match core::str::from_utf8(stderr_slice) {
-                            Ok(s) => s,
-                            Err(e) => match stderr_slice.get(..e.valid_up_to()) {
-                                Some(valid) => match core::str::from_utf8(valid) {
-                                    Ok(s) => s,
-                                    Err(err) => {
-                                        bstd::error::ignored(err, AuthIgnore::StderrUtf8Truncate);
-                                        ""
-                                    }
-                                },
-                                None => "",
-                            },
-                        };
-                        let mut stderr = blaze_own::FixedString::<MAX_STDERR_SNIPPET_BYTES>::new();
-                        match stderr.try_push_str(stderr_str) {
-                            Ok(()) | Err(blaze_own::Full { value: _, cap: _ }) => {}
-                        }
-                        // ProcessOutput scrubs stdout on teardown.
-                        return Ok(ProcessOutput {
-                            exit_code: code,
-                            stdout: blaze_own::cap::Vec::from_slice(exit.stdout.as_slice()),
-                            stderr,
-                        });
-                    }
-                    Done::Failed(_) => return Err(ProcessFailure::SpawnFailed),
-                    _ => {}
+                let Done::Exited(exit) = c.done else {
+                    return Err(ProcessFailure::SpawnFailed);
+                };
+                if exit.stdout.len() > max_output_bytes {
+                    return Err(ProcessFailure::OutputTooLarge { most_bytes: max_output_bytes });
                 }
+                let Some(code) = exit.code else {
+                    return Err(ProcessFailure::Signaled { signal: exit.signal });
+                };
+                let stderr_len = exit.stderr.len().min(MAX_STDERR_SNIPPET_BYTES);
+                let stderr_slice = exit.stderr.get(..stderr_len).unwrap_or(&[]);
+                let stderr_str = match core::str::from_utf8(stderr_slice) {
+                    Ok(s) => s,
+                    Err(e) => match stderr_slice.get(..e.valid_up_to()) {
+                        Some(valid) => match core::str::from_utf8(valid) {
+                            Ok(s) => s,
+                            Err(err) => {
+                                bstd::error::ignored(err, AuthIgnore::StderrUtf8Truncate);
+                                ""
+                            }
+                        },
+                        None => "",
+                    },
+                };
+                let mut stderr = blaze_own::FixedString::<MAX_STDERR_SNIPPET_BYTES>::new();
+                match stderr.try_push_str(stderr_str) {
+                    Ok(()) | Err(blaze_own::Full { value: _, cap: _ }) => {}
+                }
+                // ProcessOutput scrubs stdout on teardown.
+                return Ok(ProcessOutput {
+                    exit_code: code,
+                    stdout: blaze_own::cap::Vec::from_slice(exit.stdout.as_slice()),
+                    stderr,
+                });
             }
         }
         let mut kill = core::iter::once(Effect::Kill { tag }).collect();
@@ -1522,6 +1514,9 @@ thread_local! {
     /// cannot break the client by its environment).
     pub(crate) static NETWORK: core::cell::Cell<bool> = const { core::cell::Cell::new(true) };
 }
+
+#[cfg(feature = "fetch")]
+pub(crate) use net::http_failure;
 
 #[cfg(feature = "fetch")]
 mod net {
@@ -1676,7 +1671,7 @@ mod net {
                     sources,
                     cert_file: env.cert_file.map(std::ffi::OsString::from),
                     cert_dir: env.cert_dir.map(std::ffi::OsString::from),
-                    tried: blaze_own::Vec::new_in(alloc),
+                    tried: HashMap::new(),
                     peer_off: None,
                 },
             }
@@ -1695,7 +1690,7 @@ mod net {
         /// The places on this machine tried for unit `at` before the network, and what each gave
         /// (`local::Tried`'s words), when its `lookup` found none that held it.
         pub(super) fn tried(&self, at: u32) -> Option<&str> {
-            self.io.tried.iter().find(|(unit, _)| *unit == at).map(|(_, words)| words.as_str())
+            self.io.tried.get(&at).map(|words| words.as_str())
         }
 
         /// Structured, secret-free 401 diagnostic for unit `at` when its request returned HTTP 401.
@@ -1828,7 +1823,7 @@ mod net {
         cert_dir: Option<std::ffi::OsString>,
         /// For each unit whose `lookup` found it on no place of this machine: the places tried
         /// and what each gave, in words, for its finding if the network does not give it either.
-        tried: blaze_own::Vec<(u32, blaze_own::String<Alloc<'static>>), Alloc<'static>>,
+        tried: HashMap<u32, blaze_own::String<Alloc<'static>>>,
         /// Why the LAN peer race is off, once it was turned off ([`PeerOff`]).
         peer_off: Option<PeerOff>,
     }
@@ -1935,8 +1930,7 @@ mod net {
                     let mut words = blaze_own::String::new_in(self.env.heap.alloc());
                     blaze_text::Writes::show(&mut words, &Tried { unit, tries: tries.as_slice() });
                     drop(tries);
-                    self.io.tried.retain(|(unit, _)| *unit != at);
-                    self.io.tried.push((at, words));
+                    self.io.tried.insert(at, words);
                     false
                 }
                 Err(error) => {
@@ -1959,7 +1953,10 @@ mod net {
             match write_record(self.cx, self.root, &path, record) {
                 Ok(_) => Ok(()),
                 Err(error) if matches!(error.kind, FsKind::OverQuota(_)) => Err(StoreFailure::Full),
-                Err(_) => Err(StoreFailure::Io),
+                Err(error) => {
+                    self.keep_first(error.into());
+                    Err(StoreFailure::Io)
+                }
             }
         }
 
@@ -2079,7 +2076,7 @@ mod net {
                             let (_, body) = self.io.last.insert((ask.unit, body));
                             Reply::Body { status, bytes: body.as_slice() }
                         }
-                        Fetched::Failed(error) => Reply::Failed(failure(&error.kind)),
+                        Fetched::Failed(error) => Reply::Failed(http_failure(&error.kind)),
                         Fetched::TimedOut => Reply::Failed(NetFailure::Timeout),
                     };
                     Woke::Answer { ask, reply }
@@ -2107,10 +2104,10 @@ mod net {
         }
 
         fn keep(&mut self, unit: u32) {
-            if let Some((of, body)) = self.io.last.take()
-                && of == unit
-            {
-                self.io.kept.insert(unit, body);
+            if let Some((of, body)) = self.io.last.take() {
+                if of == unit {
+                    self.io.kept.insert(unit, body);
+                }
             }
         }
 
@@ -2129,8 +2126,8 @@ mod net {
             };
             let made = match &mut self.io.disk {
                 Some(disk) => Ok(disk),
-                _ if self.io.sources.is_empty() => Err(()),
-                none => {
+                None if self.io.sources.is_empty() => Err(()),
+                none @ None => {
                     let folder = std::path::Path::new(self.io.sources.as_str());
                     match std::fs::create_dir_all(folder).and_then(|()| blaze_core::native(folder, 2)) {
                         Ok(disk) => Ok(none.insert(disk)),
@@ -2245,7 +2242,7 @@ mod net {
         let udp_bind = if lan.enabled {
             let bind_ip = match lan.unicast_target {
                 Some(SocketAddr::V4(v4)) if v4.ip().is_loopback() => Ipv4Addr::LOCALHOST,
-                _ => Ipv4Addr::UNSPECIFIED,
+                Some(SocketAddr::V4(_) | SocketAddr::V6(_)) | None => Ipv4Addr::UNSPECIFIED,
             };
             Some(SocketAddr::from((bind_ip, 0)))
         } else {
@@ -2268,14 +2265,16 @@ mod net {
 
     /// What a blaze-http error is to the machine: only no connection, a broken one and no
     /// answer in time are transient.
-    fn failure(kind: &Kind<'_>) -> NetFailure {
+    pub(crate) fn http_failure(kind: &Kind<'_>) -> NetFailure {
         match kind {
             Kind::Io { step: Step::Connect | Step::Proxy, .. } => NetFailure::Connect,
             Kind::Io { step: Step::Tls, .. } => NetFailure::Refused,
-            Kind::Io { .. } => NetFailure::Reset,
+            Kind::Io { step: Step::Send | Step::Head | Step::Body, .. } => NetFailure::Reset,
             Kind::NoAnswer { .. } | Kind::Stalled { .. } => NetFailure::Timeout,
             Kind::TooBig { said, .. } => NetFailure::TooBig { said: *said },
-            _ => NetFailure::Refused,
+            Kind::Url(_) | Kind::Header(_) | Kind::NotHttps | Kind::Downgraded { .. }
+            | Kind::Redirects { .. } | Kind::RedirectsNowhere { .. } | Kind::Gzip(_)
+            | Kind::InUse => NetFailure::Refused,
         }
     }
 

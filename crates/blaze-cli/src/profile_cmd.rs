@@ -10,7 +10,7 @@ use blaze_core::Driver;
 use blaze_ids::ContentId;
 use blaze_ids::extent::{ExtentId, MANIFEST_MAGIC};
 use blaze_keyed::kind::{ReservedTag, Tag};
-use blaze_own::{BrandedAlloc, Heap, LinearGuard, Vec, with_brand};
+use blaze_own::{BrandedAlloc, Heap, LinearGuard, Vec};
 use blaze_profile::{
     AUXILIARY_CHIP, SEGMENT_CHIP, AppHash, CodeRecordContext, CodeRecordIdentity, CodeRecordInput, DefHash, GenerationId,
     GcPolicy, MAX_CODE_RECORD_BYTES,
@@ -151,7 +151,7 @@ fn reconcile_profile(
     let current = Path::new(CURRENT_FILE)?;
     let mut previous = Bytes::new_in(cx.frame(), "profile current");
     if home.stat(cx, &current)?.is_some() {
-        home.read_all(cx, &current, &mut previous)?;
+        home.read_all_confined(cx, &current, &mut previous)?;
     }
     if previous.as_slice() != pointer.as_bytes() {
         home.publish_synced(cx, &current, Content::bytes(pointer.as_bytes()))?;
@@ -176,7 +176,7 @@ pub(crate) fn with_profile<'id, T>(
             let mut profile = LinearGuard::new(ProfileStore::new(), |profile| profile.free(alloc));
             return action(&mut profile);
         }
-        home.read_all(cx, &path, &mut wire)?;
+        home.read_all_confined(cx, &path, &mut wire)?;
         let mut decoded = LinearGuard::new(ProfileStore::decode_wire(alloc, wire.as_slice())?, |profile| profile.free(alloc));
         reconcile_profile(cx, home, &decoded.store, wire.as_slice())?;
         action(&mut decoded.store)
@@ -653,7 +653,9 @@ pub(crate) fn execute_profile_command<'id>(
                         let id = generation_id(target)?;
                         if unpin { profile.unpin_generation(id)?; } else { profile.pin_generation(id)?; }
                     }
-                    _ => return Err(ProfileCliError::Input("directory pins require both --dir and --command")),
+                    (None, Some(_)) | (Some(_), None) => {
+                        return Err(ProfileCliError::Input("directory pins require both --dir and --command"));
+                    }
                 }
                 ProfileOutput::Pin
             }
@@ -751,10 +753,9 @@ pub(crate) fn try_resolve_installed_command(
         return Ok(None);
     }
     let profile_dir = home.dir().subdir(&rel);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(heap.alloc(), brand);
-        with_profile(cx, &profile_dir, &alloc, |profile| {
-            let Some(found) = profile.resolve_command(&alloc, cwd, command)? else { return Ok(None) };
+    BrandedAlloc::scope(heap.alloc(), |alloc| {
+        with_profile(cx, &profile_dir, alloc, |profile| {
+            let Some(found) = profile.resolve_command(alloc, cwd, command)? else { return Ok(None) };
             let app = profile.registry().resolve_app(&found.app_hash)
                 .ok_or_else(|| ProfileCliError::Input("resolved profile app is missing"))?;
             if app.target_triple != crate::prebuilt_run::host_target_triple() {
@@ -888,9 +889,8 @@ pub(crate) fn run_profile(
         let cwd = profile_cwd(cx, env)?;
         let home = Home::of_env(cx, fs, env)?;
         let profile_dir = open_profile_dir(cx, &home).map_err(|error| cli_error(error, heap))?;
-        let output = with_brand(|brand| {
-            let alloc = BrandedAlloc::new(heap.alloc(), brand);
-            execute_profile_command(cx, &profile_dir, &alloc, cwd.as_str(), action)
+        let output = BrandedAlloc::scope(heap.alloc(), |alloc| {
+            execute_profile_command(cx, &profile_dir, alloc, cwd.as_str(), action)
         }).map_err(|error| cli_error(error, heap))?;
         print_profile(cx, out, output, matches.flag("json"))
     })
@@ -936,11 +936,10 @@ pub(crate) fn run_install(
         let boot = crate::store::boot_or_said(cx, host, err)?;
         let nonce = crate::store::nonce(rng);
         let lent = home.open_store(&blaze_cas::plain::Settings::default(), crate::store::Facts { boot, nonce }, heap.alloc())?;
-        let result = with_brand(|brand| {
-            let alloc = BrandedAlloc::new(heap.alloc(), brand);
+        let result = BrandedAlloc::scope(heap.alloc(), |alloc| {
             if remote {
                 let mut transport = HttpStreamTransport::new(clock, heap);
-                return install_bzex01_via_range_transport(cx, &profile_dir, &lent, &alloc, options, |range| {
+                return install_bzex01_via_range_transport(cx, &profile_dir, &lent, alloc, options, |range| {
                     read_http_range(&mut transport, source, range, heap.alloc())
                 });
             }
@@ -949,7 +948,7 @@ pub(crate) fn run_install(
             dir.read_range_confined(cx, &path, 0, MANIFEST_MAGIC.len(), &mut magic)?;
             // The prefix parser checks InlineStream and StoreBundle before issuing payload reads.
             if magic.as_slice() == MANIFEST_MAGIC {
-                return install_bzex01_via_range_transport(cx, &profile_dir, &lent, &alloc, options, |range| {
+                return install_bzex01_via_range_transport(cx, &profile_dir, &lent, alloc, options, |range| {
                     let len = usize::try_from(range.end - range.start)
                         .map_err(|_| ProfileCliError::Input("local bundle range is too large"))?;
                     let mut bytes = Bytes::new_in(cx.frame(), "profile bundle range");
@@ -959,7 +958,7 @@ pub(crate) fn run_install(
             }
             let mut bytes = Bytes::new_in(cx.frame(), "profile binary");
             dir.read_all_confined(cx, &path, &mut bytes)?;
-            install_local_binary(cx, &profile_dir, &lent, &alloc, options, bytes.as_slice())
+            install_local_binary(cx, &profile_dir, &lent, alloc, options, bytes.as_slice())
         }).map_err(|error| cli_error(error, heap));
         let cleanup = crate::store::after_answer_printed(cx, lent, &home, false, clock, err);
         let report = match result {

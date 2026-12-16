@@ -216,17 +216,25 @@ pub(super) fn flush_dep_body_ir_puts<'a, D: blaze_core::Driver>(
             lent.commit()
                 .map_err(|why| box_err(ExportCliError::KeepStore { class: "dep/toolchain BZAIR01 body", why }, heap))?;
         }
-        let exists = lent
+        let existing_tag = lent
             .tag_of(&put.key)
             .map_err(|why| box_err(ExportCliError::KeepStore { class: "dep/toolchain BZAIR01 body", why }, heap))?;
-        let wrote = if exists.is_some() {
+        let tag = blaze_keyed::kind::ReservedTag::Drive.tag();
+        let wrote = if let Some(found) = existing_tag {
+            if found != tag {
+                return Err(box_err(ExportCliError::Decode {
+                    symbol: put.key.0.0,
+                    what: "dep/toolchain BZAIR01 body",
+                    shown: owned_str("unexpected store tag on body IR record", heap.alloc()),
+                }, heap));
+            }
             false
         } else {
             let ns = crate::engine_body_record::namespace_for_class(put.class);
             lent.put(
                 &put.key,
                 ns,
-                blaze_keyed::kind::ReservedTag::Drive.tag(),
+                tag,
                 put.bytes.as_slice(),
             )
             .map_err(|why| box_err(ExportCliError::KeepStore { class: "dep/toolchain BZAIR01 body", why }, heap))?;
@@ -809,6 +817,13 @@ fn load_one_walk_edge_cache<'a, D: blaze_core::Driver>(
             },
             heap,
         ));
+    }
+    if walk_edge_cache_rec_key(held.bytes) != rec_key {
+        return Err(box_err(ExportCliError::Decode {
+            symbol: rec_key.0.0,
+            what: "BLZCEG01 walk edge cache",
+            shown: owned_str("walk edge cache bytes do not match the pointed record key", heap.alloc()),
+        }, heap));
     }
     let decoded = WalkEdgeCache::decode(held.bytes, alloc).map_err(|why| {
         box_err(

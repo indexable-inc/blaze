@@ -25,7 +25,7 @@ use blaze_code::record::{Space, Symbol as CodeSymbol, Target};
 use blaze_core::lock::Lock as BlazeLock;
 use blaze_export::{
     Data, DataPlace, DataWord, Entry, ExportRunner, MaterializeRecordError, MaterializedRecord,
-    Panic as ExportPanic, Platform, RecordFunction, RecordsProgramIn, SequentialExportRunner, Tier,
+    Panic as ExportPanic, Platform, RecordFunction, RecordsProgramIn, RunnerError, SequentialExportRunner, Tier,
     TlsRuntime, materialize_record_bytes,
 };
 use blaze_tier::record::{RecordView, read as read_record};
@@ -3019,7 +3019,7 @@ impl SelfCompileError {
         let detail = std::format!("{context} export failed: {error}");
         match error {
             ExportError::UnsupportedPlatform | ExportError::Hosted { .. } => Self::unsupported_host(module, detail),
-            ExportError::IncompleteWorker { .. } => Self::StoreError(detail),
+            ExportError::IncompleteWorker { .. } | ExportError::Runner { .. } => Self::StoreError(detail),
             ExportError::Integer { .. }
             | ExportError::Allocation { .. }
             | ExportError::Displacement { .. }
@@ -6171,20 +6171,20 @@ struct NativeExportRunner<'c> {
     cx: &'c bstd::cx::Cx,
     workers: core::num::NonZeroU32,
     shared: SharedAlloc<'static>,
-    // ExportRunner has no error return. A failed chunk invalidates the entire image.
-    join_failed: core::sync::atomic::AtomicBool,
-}
-
-impl NativeExportRunner<'_> {
-    fn note_join(&self, result: Result<(), bstd::task::TaskError>) {
-        if result.is_err() {
-            self.join_failed.store(true, core::sync::atomic::Ordering::Relaxed);
-        }
-    }
 }
 
 impl ExportRunner for NativeExportRunner<'_> {
+    // The legacy methods cannot report failed joins. Keep them entirely inline.
     fn for_each_chunk_mut<T: Send, F>(&self, out: &mut [T], min_chunk: usize, f: F)
+    where
+        F: Fn(usize, &mut [T]) + Sync,
+    {
+        SequentialExportRunner.for_each_chunk_mut(out, min_chunk, f);
+    }
+
+    fn try_for_each_chunk_mut<T: Send, F>(
+        &self, out: &mut [T], min_chunk: usize, f: F,
+    ) -> Result<(), RunnerError>
     where
         F: Fn(usize, &mut [T]) + Sync,
     {
@@ -6194,13 +6194,13 @@ impl ExportRunner for NativeExportRunner<'_> {
             if !out.is_empty() {
                 f(0, out);
             }
-            return;
+            return Ok(());
         }
         let max_chunks = (out.len() / min_chunk).max(1);
         let num_chunks = active.min(max_chunks);
         if num_chunks <= 1 {
             f(0, out);
-            return;
+            return Ok(());
         }
         let chunk_len = out.len().div_ceil(num_chunks);
         let f_ref = &f;
@@ -6224,10 +6224,8 @@ impl ExportRunner for NativeExportRunner<'_> {
             start = start.saturating_add(take);
             rest = tail;
         }
-        for handle in handles {
-            self.note_join(handle.join(self.cx));
-        }
-        self.note_join(scope.join(self.cx));
+        let joined = crate::build::join_export_workers(self.cx, handles);
+        joined.and(scope.join(self.cx)).map_err(crate::build::runner_error)
     }
 
     fn map_splits_mut<T: Send, R: Send, F>(
@@ -6239,11 +6237,24 @@ impl ExportRunner for NativeExportRunner<'_> {
     ) where
         F: Fn(usize, &mut [T]) -> R + Sync,
     {
+        SequentialExportRunner.map_splits_mut(buf, splits, results, f);
+    }
+
+    fn try_map_splits_mut<T: Send, R: Send, F>(
+        &self,
+        buf: &mut [T],
+        splits: &[usize],
+        results: &mut [Option<R>],
+        f: F,
+    ) -> Result<(), RunnerError>
+    where
+        F: Fn(usize, &mut [T]) -> R + Sync,
+    {
         let num_parts = splits.len().saturating_sub(1);
         let active = usize::try_from(self.workers.get().min(self.cx.workers())).unwrap_or(1);
         if active <= 1 || num_parts <= 1 {
             SequentialExportRunner.map_splits_mut(buf, splits, results, f);
-            return;
+            return Ok(());
         }
         let num_workers = active.min(num_parts);
         let parts_per_worker = num_parts.div_ceil(num_workers);
@@ -6287,10 +6298,8 @@ impl ExportRunner for NativeExportRunner<'_> {
             rest_res = res_tail;
             w_start = w_end;
         }
-        for handle in handles {
-            self.note_join(handle.join(self.cx));
-        }
-        self.note_join(scope.join(self.cx));
+        let joined = crate::build::join_export_workers(self.cx, handles);
+        joined.and(scope.join(self.cx)).map_err(crate::build::runner_error)
     }
 }
 
@@ -7603,7 +7612,6 @@ fn emit_native_from_records<'a, 'p>(
         cx,
         workers: export_workers,
         shared: shared_alloc,
-        join_failed: core::sync::atomic::AtomicBool::new(false),
     };
     let mut out_bytes = with alloc = heap_alloc { crate::guarded::Scratch::new() };
     let exported = match dylib_exports {
@@ -7635,15 +7643,15 @@ fn emit_native_from_records<'a, 'p>(
             .map_err(|e| SelfCompileError::export(module_name, "build-script native executable", e))
         }
     };
-    if cx.check().is_err() {
-        return Err(SelfCompileError::TimedOut(blaze_own::String::from_str_in(
-            "native export cancelled or timed out", shared_alloc,
-        )));
-    }
-    if export_runner.join_failed.load(core::sync::atomic::Ordering::Relaxed) {
-        return Err(SelfCompileError::StoreError(std::format!(
-            "native export worker join failed for {module_name}"
-        )));
+    if let Err(stopped) = cx.check() {
+        return Err(SelfCompileError::TimedOut(blaze_text::text_in(shared_alloc, |out| {
+            use blaze_text::{PutDisplay as _, Writes as _};
+            out.str("native export cancelled or timed out: ").put_display(&stopped);
+            if let Err(error) = &exported {
+                out.str("; ").put_display(error);
+            }
+            out
+        })));
     }
     exported?;
 

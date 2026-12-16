@@ -534,7 +534,7 @@ fn find_in_cargo_cache(
     let mut dirs: Vec<PathBuf> = Vec::new();
     for entry_res in entries {
         let entry = entry_res.map_err(|e| CutError::new(format!("{}: {e}", cache_root.display())))?;
-        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+        if entry.file_type().map_err(|e| CutError::new(format!("{}: {e}", entry.path().display())))?.is_dir() {
             dirs.push(entry.path());
         }
     }
@@ -816,7 +816,8 @@ fn walk_dir_iterative(top: &Path, start_dir: &str, out: &mut Vec<(String, Vec<u8
         listed.sort_by_key(|e| e.file_name());
         let mut subdirs = Vec::new();
         for entry in listed {
-            let name = entry.file_name().to_string_lossy().into_owned();
+            let name = entry.file_name().into_string()
+                .map_err(|name| CutError::new(format!("{}: non-UTF-8 source name {name:?}", at.display())))?;
             let path = if dir.is_empty() { name.clone() } else { format!("{dir}/{name}") };
             let kind = entry
                 .file_type()
@@ -829,8 +830,10 @@ fn walk_dir_iterative(top: &Path, start_dir: &str, out: &mut Vec<(String, Vec<u8
             } else if kind.is_symlink() {
                 let target = std::fs::read_link(entry.path())
                     .map_err(|e| CutError::new(format!("{}: {e}", entry.path().display())))?;
-                out.push((path, target.to_string_lossy().into_owned().into_bytes(), Mode::Link));
-            } else {
+                let target = target.into_os_string().into_string()
+                    .map_err(|value| CutError::new(format!("{path}: non-UTF-8 link target {value:?}")))?;
+                out.push((path, target.into_bytes(), Mode::Link));
+            } else if kind.is_file() {
                 let bytes = std::fs::read(entry.path())
                     .map_err(|e| CutError::new(format!("{}: {e}", entry.path().display())))?;
                 let meta = entry
@@ -838,6 +841,8 @@ fn walk_dir_iterative(top: &Path, start_dir: &str, out: &mut Vec<(String, Vec<u8
                     .map_err(|e| CutError::new(format!("{}: {e}", entry.path().display())))?;
                 let exec = is_executable(&meta);
                 out.push((path, bytes, if exec { Mode::Exec } else { Mode::File }));
+            } else {
+                return Err(CutError::new(format!("{path}: special file in toolchain source tree")));
             }
         }
         for sub in subdirs.into_iter().rev() {
@@ -1139,10 +1144,10 @@ fn pack_of<'f>(
     if let Some(&pack) = shared_packs.get(&key) {
         return Ok((pack, 1));
     }
-    if key.0 == Origin::Workspace
-        && let Some(&pack) = workspace_packs.get(&key.1)
-    {
-        return Ok((pack, 1));
+    if key.0 == Origin::Workspace {
+        if let Some(&pack) = workspace_packs.get(&key.1) {
+            return Ok((pack, 1));
+        }
     }
     tree_packs
         .get(&key)
@@ -1200,9 +1205,11 @@ pub(super) fn cut_workspace_toolchain(req: &CutWorkspaceRequest<'_>) -> Result<C
     for (key, row) in facts.iter_mut() {
         if key.0 == Origin::Library {
             let p = library.lock.package(key.1);
-            if matches!(p.source, LockSource::Registry { .. })
-                && let Checksum::Sha256(hex) = &p.checksum
-                && let Some(&pack) = ws_registry_by_pin.get(&(
+            if !matches!(p.source, LockSource::Registry { .. }) {
+                continue;
+            }
+            let Checksum::Sha256(hex) = &p.checksum else { continue };
+            if let Some(&pack) = ws_registry_by_pin.get(&(
                     p.name.as_str().to_owned(),
                     p.version.to_string(),
                     hex.as_str().to_owned(),

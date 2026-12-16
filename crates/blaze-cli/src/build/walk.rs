@@ -2957,12 +2957,12 @@ pub(super) fn publish_export_walk<D: blaze_core::Driver>(
 
 /// Only name targets already covered by the validated entry. Its outer instance list can
 /// include callees that the baseline emitter optimized away from the inner record.
-struct BaselineDeclares<'a, 'b> {
+struct BaselineDeclares<'a, 'b, 'scratch> {
     entry: &'a EntryView<'b>,
-    instances: &'a [Declared<'b>],
+    instances: &'a Map<CodeSymbol, Declared<'b>, FixedState, Alloc<'scratch>>,
 }
 
-impl Declares for BaselineDeclares<'_, '_> {
+impl Declares for BaselineDeclares<'_, '_, '_> {
     fn declared(&self, target: blaze_code::record::Target) -> Option<Declare<'_>> {
         if let Some(d) = self.entry.record.declared_of(target.symbol) {
             return Some(Declare { kind: d.kind, item: d.item, name: d.name });
@@ -2970,9 +2970,7 @@ impl Declares for BaselineDeclares<'_, '_> {
         if target.space != blaze_code::record::Space::Func {
             return None;
         }
-        let d = self.instances.iter().find(|d| {
-            !d.name.is_empty() && blaze_ladder::symbols::fn_symbol_of_name(d.name) == target.symbol
-        })?;
+        let d = self.instances.get(&target.symbol)?;
         Some(Declare { kind: DeclaredKind::Instance, item: d.tabled.0, name: d.name })
     }
 }
@@ -3082,12 +3080,16 @@ fn promote_pareto_rows<D: blaze_core::Driver>(
         )
         .map_err(|why| error(format_args!("emit: {}", routines.refusal(why))))?;
 
-        let mut instances = Vec::new_in(alloc);
+        // declare() calls us per target. Hash each outer instance name just once,
+        // retaining the first declaration as in entry order.
+        let mut instances = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
         let mut declared = blaze_own::BTreeSet::new_in(alloc);
         entry.each_declared(
             |d| {
                 declared.insert((d.tabled, d.name));
-                instances.push(d);
+                if !d.name.is_empty() {
+                    instances.entry(blaze_ladder::symbols::fn_symbol_of_name(d.name)).or_insert(d);
+                }
                 Ok(())
             },
             |why| error(format_args!("baseline declaration: {why}")),

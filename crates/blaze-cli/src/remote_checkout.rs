@@ -34,7 +34,7 @@ use blaze_own::cap::String as CapString;
 use crate::guarded::{Guarded, Scratch, format_scratch, guard};
 use blaze_text::adapt::Shown;
 use bstd::cx::Cx;
-use bstd::fs::{Content, Dir, Durable, EntryKind, Fs, FsError, FsKind, ReadWrite, Unsynced};
+use bstd::fs::{Content, Dir, Durable, Fs, FsError, FsKind, ReadWrite, RemoveAllOpts, Unsynced, WalkError, WalkLimits};
 use bstd::mem::Frame;
 use bstd::out::Out;
 use bstd::path::{Path, PathError};
@@ -58,9 +58,6 @@ pub(crate) const COMPLETE_SENTINEL: &str = ".blaze-remote-complete";
 #[cfg(feature = "fetch")]
 const USER_AGENT: &str = concat!("blaze/", env!("CARGO_PKG_VERSION"));
 
-
-/// Maximum directory depth walked when cleaning up a failed or raced staging directory (rule 18).
-const STAGE_REMOVE_DEPTH_MOST: u32 = 64;
 
 /// Slack added past the HTTP driver's per-request deadline when waiting on the reply channel so
 /// the driver's own timeout fires first while the asker's wait remains strictly bounded (rule 18).
@@ -93,6 +90,18 @@ pub enum RemoteCheckoutError {
     },
     /// A filesystem operation on the remote checkout cache or staging directory failed.
     Fs { path: Covariant<'static, CapString>, error: FsError },
+    /// Publication failed and the competing checkout could not be inspected.
+    Publish {
+        path: Covariant<'static, CapString>,
+        rename: FsError,
+        probe: Covariant<'static, CapString>,
+    },
+    /// A failed checkout or lost publication race left a staging directory behind.
+    Cleanup {
+        path: Covariant<'static, CapString>,
+        cause: Covariant<'static, CapString>,
+        error: WalkError<core::convert::Infallible>,
+    },
     /// A relative path inside the remote checkout cache or tarball was invalid.
     Path { raw: Covariant<'static, CapString>, error: PathError },
 }
@@ -120,6 +129,12 @@ impl fmt::Display for RemoteCheckoutError {
             }
             RemoteCheckoutError::Fs { path, error } => {
                 write!(f, "remote checkout: filesystem error at `{}`: {error} (remote_checkout.rs)", path.as_str())
+            }
+            RemoteCheckoutError::Publish { path, rename, probe } => {
+                write!(f, "cannot publish checkout `{}`: {rename}; checking competing checkout failed: {}", path.as_str(), probe.as_str())
+            }
+            RemoteCheckoutError::Cleanup { path, cause, error } => {
+                write!(f, "{}; failed to remove staging directory `{}`: {error}", cause.as_str(), path.as_str())
             }
             RemoteCheckoutError::Path { raw, error } => {
                 write!(f, "remote checkout: invalid path `{}`: {error} (remote_checkout.rs)", raw.as_str())
@@ -876,9 +891,11 @@ fn map_resolve_error(
                 alloc,
             ),
         },
-        other => RemoteCheckoutError::Resolve {
+        RemoteResolveError::GitProtocol(_) | RemoteResolveError::RefNotFound
+        | RemoteResolveError::EmptyTarball | RemoteResolveError::UnexpectedEvent
+        | RemoteResolveError::Alloc(_) => RemoteCheckoutError::Resolve {
             raw: owned_str(raw, alloc),
-            why: format_owned(format_args!("{other}"), alloc),
+            why: format_owned(format_args!("{err}"), alloc),
         },
     }
 }
@@ -944,11 +961,34 @@ fn materialize_tarball(
     let stage_leaf = stage_leaf_name(sha_hex, pid, seq, alloc);
     let stage_leaf_path = make_path(stage_leaf.0.as_str(), alloc)?;
     let stage_rel = stage_rel_dir(sha_hex, pid, seq, alloc);
+    let sentinel_path = make_path(COMPLETE_SENTINEL, alloc)?;
+    let final_leaf_path = make_path(sha_hex, alloc)?;
 
     checkouts_dir
         .make_dir(cx, &stage_leaf_path, Durable::No)
         .map_err(|error| RemoteCheckoutError::Fs { path: owned_str(stage_rel.0.as_str(), alloc), error })?;
 
+    let discard = |result: Result<(), RemoteCheckoutError>| {
+        // Each archive path byte can create at most one entry. Include the stage root
+        // and completion sentinel, and permit the full path depth accepted by unpack.
+        let entries = UnpackLimits::REAL.most_inflated + 2;
+        let limits = WalkLimits {
+            folders: u32::try_from(entries).unwrap_or(u32::MAX),
+            entries,
+            depth: u32::from(UnpackLimits::REAL.pack.most_path),
+        };
+        match checkouts_dir.remove_dir_all_unsynced(cx, &stage_leaf_path, RemoveAllOpts { limits, frame }, Unsynced::No) {
+            Ok(_) => result,
+            Err(error) => Err(RemoteCheckoutError::Cleanup {
+                path: owned_str(stage_rel.0.as_str(), alloc),
+                cause: match result {
+                    Ok(()) => owned_str("another checkout was published first", alloc),
+                    Err(cause) => format_owned(format_args!("{cause}"), alloc),
+                },
+                error,
+            }),
+        }
+    };
     let stage_dir = checkouts_dir.subdir(&stage_leaf_path);
     let abs_stage = bstd::mem::format_in!(frame, "{}/{}", home.trim_end_matches('/'), stage_rel.0.as_str());
 
@@ -963,12 +1003,10 @@ fn materialize_tarball(
         frame,
     );
     if let Err(err) = unpack_res {
-        let _ = remove_dir_tree(cx, checkouts_dir, &stage_leaf_path, 0);
-        return Err(err);
+        return discard(Err(err));
     }
 
     // Write the completion sentinel LAST inside the stage directory before atomic publication.
-    let sentinel_path = make_path(COMPLETE_SENTINEL, alloc)?;
     let sentinel_body = format_scratch(alloc, format_args!("{sha_hex}\n"));
     if let Err(error) = stage_dir.publish_unsynced(
         cx,
@@ -976,31 +1014,29 @@ fn materialize_tarball(
         Content::bytes(sentinel_body.0.as_bytes()),
         Unsynced::No,
     ) {
-        let _ = remove_dir_tree(cx, checkouts_dir, &stage_leaf_path, 0);
         let full = format_covariant(alloc, format_args!("{}/{COMPLETE_SENTINEL}", stage_rel.0.as_str()));
-        return Err(RemoteCheckoutError::Fs { path: full, error });
+        return discard(Err(RemoteCheckoutError::Fs { path: full, error }));
     }
 
     // Atomically publish `<stage_leaf>` -> `<sha_hex>` inside `<home>/.blaze/remote-checkouts`.
-    let final_leaf_path = make_path(sha_hex, alloc)?;
     match checkouts_dir.rename_replacing_unsynced(cx, &stage_leaf_path, &final_leaf_path, Unsynced::No) {
         Ok(()) => Ok(()),
         Err(rename_err) => {
             // If another concurrent `blaze` process won the race and published `<sha_hex>`
             // (producing EEXIST/ENOTEMPTY on directory rename), discard our stage dir and use the
             // published checkout.
-            let complete = has_complete_crate_checkout(cx, checkouts_dir, sha_hex, alloc);
-            remove_dir_tree(cx, checkouts_dir, &stage_leaf_path, 0).map_err(|error| {
-                RemoteCheckoutError::Fs { path: owned_str(stage_rel.0.as_str(), alloc), error }
-            })?;
-            if complete? {
-                Ok(())
-            } else {
-                Err(RemoteCheckoutError::Fs {
+            discard(match has_complete_crate_checkout(cx, checkouts_dir, sha_hex, alloc) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(RemoteCheckoutError::Fs {
                     path: format_owned(format_args!("{REMOTE_CHECKOUTS}/{sha_hex}"), alloc),
                     error: rename_err,
-                })
-            }
+                }),
+                Err(error) => Err(RemoteCheckoutError::Publish {
+                    path: format_owned(format_args!("{REMOTE_CHECKOUTS}/{sha_hex}"), alloc),
+                    rename: rename_err,
+                    probe: format_owned(format_args!("{error}"), alloc),
+                }),
+            })
         }
     }
 }
@@ -1049,36 +1085,6 @@ fn ensure_dir_chain(
             return Ok(());
         }
         start = end + 1;
-    }
-}
-
-/// Recursively removes `path` (a staging directory beneath `parent`), bounded to
-/// [`STAGE_REMOVE_DEPTH_MOST`] levels and never following symbolic links.
-fn remove_dir_tree(cx: &Cx, parent: &Dir<ReadWrite>, path: &Path, depth: u32) -> Result<(), FsError> {
-    if depth > STAGE_REMOVE_DEPTH_MOST {
-        return Ok(());
-    }
-    let Some(entries) = parent.entries(cx, path)? else {
-        return Ok(());
-    };
-    for i in 0..entries.len() {
-        let Ok(child) = entries.path(i) else {
-            continue;
-        };
-        match entries.kind(i) {
-            EntryKind::File | EntryKind::Link => {
-                parent.remove(cx, &child, Durable::No)?;
-            }
-            EntryKind::Dir => {
-                remove_dir_tree(cx, parent, &child, depth + 1)?;
-            }
-            EntryKind::Gone | EntryKind::Other | EntryKind::Unknown => {}
-        }
-    }
-    match parent.remove_dir(cx, path, Durable::No) {
-        Ok(()) => Ok(()),
-        Err(err) if matches!(err.kind, FsKind::NotFound) => Ok(()),
-        Err(err) => Err(err),
     }
 }
 
@@ -1416,7 +1422,7 @@ impl<'a> HttpClient<'a> {
         https_only: bool,
     ) -> Result<HttpReply, RemoteCheckoutError> {
         use blaze_http::driver::Fetched;
-        use blaze_http::{Kind, Request, Step, mailbox};
+        use blaze_http::{Request, mailbox};
 
         let within = Duration::from_nanos(FetchLimits::REAL.ask_ns);
         let key = self.next_key;
@@ -1453,14 +1459,7 @@ impl<'a> HttpClient<'a> {
             Ok(Some((got_key, fetched))) if got_key == key => match fetched {
                 Fetched::Answered { status, body, .. } => Ok(HttpReply::Response { status, body }),
                 Fetched::Failed(err) => {
-                    let net = match &err.kind {
-                        Kind::Io { step: Step::Connect | Step::Proxy, .. } => NetFailure::Connect,
-                        Kind::Io { step: Step::Tls, .. } => NetFailure::Refused,
-                        Kind::Io { .. } => NetFailure::Reset,
-                        Kind::NoAnswer { .. } | Kind::Stalled { .. } => NetFailure::Timeout,
-                        Kind::TooBig { said, .. } => NetFailure::TooBig { said: *said },
-                        _ => NetFailure::Refused,
-                    };
+                    let net = crate::fetch::http_failure(&err.kind);
                     Ok(HttpReply::TransportError {
                         net,
                         detail: format_owned(format_args!("{err}"), self.alloc),

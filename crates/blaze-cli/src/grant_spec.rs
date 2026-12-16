@@ -257,9 +257,7 @@ pub fn classify_grants_input(raw: &str) -> Result<GrantsInput<'_>, GrantSpecErro
     if trimmed == "@-" {
         return Ok(GrantsInput::Stdin);
     }
-    if let Some(path) = trimmed.strip_prefix('@')
-        && !path.is_empty()
-    {
+    if let Some(path) = trimmed.strip_prefix('@').filter(|path| !path.is_empty()) {
         return Ok(GrantsInput::FilePath(path));
     }
     Err(GrantSpecError::BadGrantsInput {
@@ -1170,7 +1168,7 @@ impl<'src, 'a> JsonParser<'src, 'a> {
                     self.pos += 1;
                     return Ok(spec);
                 }
-                _ => {
+                Some(_) | None => {
                     return Err(self.syntax("expected `,` or `}` in grants object"));
                 }
             }
@@ -1263,7 +1261,7 @@ impl<'src, 'a> JsonParser<'src, 'a> {
                     self.pos += 1;
                     return Ok(());
                 }
-                _ => return Err(self.syntax("expected `,` or `}` in `fs` object")),
+                Some(_) | None => return Err(self.syntax("expected `,` or `}` in `fs` object")),
             }
         }
     }
@@ -1361,7 +1359,7 @@ impl<'src, 'a> JsonParser<'src, 'a> {
                     self.pos += 1;
                     return Ok(());
                 }
-                _ => return Err(self.syntax("expected `,` or `]` in JSON array")),
+                Some(_) | None => return Err(self.syntax("expected `,` or `]` in JSON array")),
             }
         }
     }
@@ -1621,7 +1619,7 @@ impl<'src, 'a> JsonParser<'src, 'a> {
                     self.pos += 1;
                 }
             }
-            _ => return Err(self.syntax("expected digit in JSON number")),
+            Some(_) | None => return Err(self.syntax("expected digit in JSON number")),
         }
 
         let mut has_frac_or_exp = false;
@@ -1704,7 +1702,7 @@ impl<'src, 'a> JsonParser<'src, 'a> {
                             self.pos += 1;
                             return Ok("array");
                         }
-                        _ => return Err(self.syntax("expected `,` or `]` in JSON array")),
+                        Some(_) | None => return Err(self.syntax("expected `,` or `]` in JSON array")),
                     }
                 }
             }
@@ -1728,7 +1726,7 @@ impl<'src, 'a> JsonParser<'src, 'a> {
                             self.pos += 1;
                             return Ok("object");
                         }
-                        _ => return Err(self.syntax("expected `,` or `}` in JSON object")),
+                        Some(_) | None => return Err(self.syntax("expected `,` or `}` in JSON object")),
                     }
                 }
             }

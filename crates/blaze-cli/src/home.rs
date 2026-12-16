@@ -38,7 +38,7 @@ impl fmt::Display for Older {
 pub fn current<'b>(file: &'static str, bytes: &'b [u8], magic: &'static [u8; 4]) -> Result<&'b [u8], Older> {
     match bytes.first_chunk::<4>() {
         Some(found) if found != magic => Err(Older { file, found: *found, writes: magic }),
-        _ => Ok(bytes),
+        Some(_) | None => Ok(bytes),
     }
 }
 
@@ -98,7 +98,9 @@ impl RecordVersions {
                     .update(&self.body_scope.to_le_bytes())
                     .update(&self.held_bodies.to_le_bytes());
             }
-            _ => return base,
+            Kind::Units | Kind::UnitGraph | Kind::Fetch | Kind::Given | Kind::Test
+            | Kind::MacroModule | Kind::Script | Kind::Expansion | Kind::Code | Kind::Lint
+            | Kind::Links | Kind::Native => return base,
         }
         h.finish()
     }
@@ -130,7 +132,11 @@ pub(crate) fn tools_with_versions(
                 chained[32..].copy_from_slice(&rules);
                 ContentId::of("blaze-cli kind tool with lints 1", &chained)
             }
-            _ => ContentId::of("blaze-cli kind tool 1", &row),
+            Kind::Units | Kind::UnitGraph | Kind::Fetch | Kind::Given | Kind::Test
+            | Kind::MacroModule | Kind::Script | Kind::Expansion | Kind::Code
+            | Kind::Links | Kind::Native | Kind::Surface | Kind::Owners | Kind::CrateScope
+            | Kind::ModuleScope | Kind::Group | Kind::Signature | Kind::ImplBucket
+            | Kind::BodyCheck => ContentId::of("blaze-cli kind tool 1", &row),
         };
         with_forms(versions.mix(kind, base))
     })

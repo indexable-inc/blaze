@@ -13,7 +13,7 @@
 
 use core::fmt::Write as _;
 
-use blaze_ids::ContentId;
+use blaze_ids::Hasher;
 use blaze_own::{String as OwnString, Vec as OwnVec};
 use bstd::cx::Cx;
 use bstd::fs::{Content, Dir, Durable, Fs, FsKind, ReadWrite};
@@ -24,8 +24,8 @@ use crate::CliError;
 use crate::run_package::Located;
 use crate::store::Home;
 
-/// Hash domain for mapping a script's path identity to its materialized workspace folder.
-const SCRIPT_PATH_DOMAIN: &str = "blaze-cli single-file script path 1";
+/// Identity of a script workspace and both files materialized there.
+const SCRIPT_PATH_DOMAIN: &str = "blaze-cli single-file workspace 2";
 
 /// Returns `true` when `raw` names a single Blaze or Rust source file (`*.bl` or `*.rs`).
 pub(crate) fn is_script_arg(raw: &str) -> bool {
@@ -101,10 +101,7 @@ pub(crate) fn synthesize<'f>(stem: &str, is_bl: bool, raw_text: &str, frame: &'f
     let mut idx = 0usize;
 
     // 1. Optional `#!...` shebang on line 0 (blanked to preserve line numbers).
-    if let Some(first) = lines.first()
-        && first.starts_with("#!")
-        && !first.starts_with("#![")
-    {
+    if lines.first().is_some_and(|first| first.starts_with("#!") && !first.starts_with("#![")) {
         out_lines.push("");
         idx = 1;
     }
@@ -181,7 +178,7 @@ pub(crate) fn synthesize<'f>(stem: &str, is_bl: bool, raw_text: &str, frame: &'f
 fn write_if_changed(cx: &Cx, dir: &Dir<ReadWrite>, path: &str, bytes: &[u8], frame: &Frame) -> Result<(), CliError> {
     let p = Path::new(path)?;
     let mut existing = Bytes::new_in(frame, "single_file existing");
-    match dir.read_all(cx, &p, &mut existing) {
+    match dir.read_all_confined(cx, &p, &mut existing) {
         Ok(_) if existing.as_slice() == bytes => return Ok(()),
         Ok(_) => {}
         Err(err) if matches!(err.kind, FsKind::NotFound) => {}
@@ -200,9 +197,8 @@ fn read_absolute(cx: &Cx, fs: &Fs, raw: &str, out: &mut Bytes<'_>) -> Result<(),
         return Err(CliError::Text { what: "single-file script folder is not beneath a directory" });
     };
     let parent = if parent.is_empty() { "/" } else { parent };
-    let dir = fs.home(cx, parent, &Path::new(name)?).map_err(|_| CliError::Text {
-        what: "single-file script directory could not be opened",
-    })?;
+    let dir = fs.home(cx, parent, &Path::new(name)?)
+        .map_err(|error| CliError::Store(crate::store::StoreFailure::Home(error)))?;
     dir.read_all(cx, &Path::new(file)?, out)?;
     Ok(())
 }
@@ -241,8 +237,13 @@ pub(crate) fn prepare<'f>(
     let is_bl = edition::is_bl_file(raw);
     let synth = synthesize(stem, is_bl, raw_text, frame);
 
-    // Deterministic workspace directory under `<home>/.blaze/scripts/<pkg>-<hash16>`.
-    let id = ContentId::of(SCRIPT_PATH_DOMAIN, key_str.as_bytes());
+    // Concurrent invocations may use the same relative path from different checkouts.
+    // Only identical workspace contents can share the two independently published files.
+    let mut workspace = Hasher::new(SCRIPT_PATH_DOMAIN);
+    for field in [key_str.as_bytes(), synth.manifest.as_bytes(), synth.source.as_bytes()] {
+        workspace.update(&(field.len() as u64).to_le_bytes()).update(field);
+    }
+    let id = workspace.finish();
     let mut hex = OwnString::with_capacity_in(16, frame);
     blaze_hex::encode_append(&id.0[..8], &mut hex);
     let rel_ws = bstd::mem::format_in!(frame, "scripts/{}-{}", synth.package_name.as_str(), hex.as_str());

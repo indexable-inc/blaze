@@ -572,7 +572,6 @@ fn install_file_atomically(
     shelf_dir: &StdPath,
     name: &str,
     bytes: &[u8],
-    sync: bool,
     clock: &dyn ShelfClock,
 ) -> Result<bool, EnsureError> {
     let dst = shelf_dir.join(name);
@@ -625,9 +624,7 @@ fn install_file_atomically(
 
     let write_res = (|| -> std::io::Result<()> {
         file.write_all(bytes)?;
-        if sync {
-            file.sync_all()?;
-        }
+        file.sync_all()?;
         Ok(())
     })();
     drop(file);
@@ -697,9 +694,6 @@ fn verify_and_install_cut(
     // Verify every crate pack referenced by the manifest BEFORE mutating disk.
     let mut verified_packs: BTreeMap<[u8; 32], &[u8]> = BTreeMap::new();
     for krate in view.crates() {
-        if verified_packs.contains_key(&krate.pack) {
-            continue;
-        }
         let Some(pack_bytes) = cut_out.packs.get(&krate.pack) else {
             return Err(EnsureError::PackVerificationFailed {
                 expected_toolchain: expected_id,
@@ -721,6 +715,10 @@ fn verify_and_install_cut(
                 detail: format!("pack length {actual_len} != manifest expected {}", krate.pack_len),
             });
         }
+        // Every reference must agree on length. Hash each distinct pack only once.
+        if verified_packs.contains_key(&krate.pack) {
+            continue;
+        }
         if blaze_toolchain::shelf::pack_digest(pack_bytes) != Some(krate.pack) {
             return Err(EnsureError::PackVerificationFailed {
                 expected_toolchain: expected_id,
@@ -736,16 +734,32 @@ fn verify_and_install_cut(
     let mut files_written: usize = 0;
     for (digest, pack_bytes) in verified_packs {
         let hex = blaze_toolchain::Hex::of(&digest);
-        if install_file_atomically(shelf_dir, hex.as_str(), pack_bytes, false, clock)? {
+        if install_file_atomically(shelf_dir, hex.as_str(), pack_bytes, clock)? {
             files_written = files_written.saturating_add(1);
         }
     }
 
+    // Order the directory entries too. A durable manifest must never outlive
+    // the renames that made its packs reachable.
+    #[cfg(unix)]
+    let sync_shelf = || {
+        File::open(shelf_dir).and_then(|dir| dir.sync_all()).map_err(|e| EnsureError::Io {
+            what: "syncing toolchain shelf directory",
+            path: shelf_dir.to_path_buf(),
+            detail: format!("{e}"),
+        })
+    };
+    #[cfg(unix)]
+    sync_shelf()?;
+
     // Commit the manifest atomically LAST (fsynced before rename).
     let manifest_name = expected_id.hex();
-    if install_file_atomically(shelf_dir, manifest_name.as_str(), &cut_out.manifest, true, clock)? {
+    if install_file_atomically(shelf_dir, manifest_name.as_str(), &cut_out.manifest, clock)? {
         files_written = files_written.saturating_add(1);
     }
+
+    #[cfg(unix)]
+    sync_shelf()?;
 
     match inspect_shelf(shelf_dir, expected_id) {
         ShelfState::Complete { manifest_path } => Ok((manifest_path, files_written)),

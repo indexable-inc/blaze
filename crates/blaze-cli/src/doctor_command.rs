@@ -16,7 +16,7 @@ use bstd::clock::Clock;
 use bstd::data::{Int, Map, Value};
 use bstd::entry::Status;
 use bstd::env::Env;
-use bstd::fs::{Dir, EntryKind, Fs, FsKind, ReadOnly};
+use bstd::fs::{Dir, EntryKind, Fs, ReadOnly};
 use bstd::mem::{Bytes, Frame, Tag};
 use bstd::out::Out;
 use bstd::path::Path;
@@ -258,7 +258,7 @@ fn evaluate_doctor(snapshot: &DoctorSnapshot) -> DoctorReport {
             (Fail, Text("The store root or current format directory cannot be read as a directory"), Some(STORE_VERIFY)),
         (Looked::Missing, _) | (_, Looked::Missing) =>
             (Warn, Text("The current store format directory is missing"), Some(TOOLCHAIN_WARM)),
-        _ => {
+        (Looked::Present, Looked::Present) => {
             let unreadable = store.verification.is_some_and(|scan| scan.unreadable_segments != 0);
             let (status, remedy) = if store.corrupt() {
                 (Fail, Some(if store.custom_home { STORE_QUARANTINE } else { STORE_CLEAN }))
@@ -339,9 +339,11 @@ fn verify_segment(bytes: &[u8], id: u64, counts: &mut Verification) {
     let structurally_readable = bytes.get(..HEADER).zip(bytes.last_chunk::<FOOTER>())
         .and_then(|(head, foot)| plain::describe(head, foot, bytes.len() as u64));
     let corrupt_before = counts.corrupt_records;
-    if let Some(index_at) = structurally_readable.and_then(|desc| usize::try_from(desc.index_at).ok())
-        && let Some(index) = bytes.get(index_at..bytes.len() - FOOTER)
-    {
+    let index = structurally_readable.and_then(|desc| {
+        let at = usize::try_from(desc.index_at).ok()?;
+        Some((at, bytes.get(at..bytes.len().checked_sub(FOOTER)?)?))
+    });
+    if let Some((index_at, index)) = index {
         for raw in index.chunks_exact(ENTRY) {
             let verified = Entry::decode(raw).ok().is_some_and(|entry| {
                 let payload = || {
@@ -389,14 +391,30 @@ fn store_facts(cx: &Cx, home: &Dir<ReadOnly>, now_ns: u64, verify: bool) -> Stor
         }
     };
     facts.format = Looked::Present;
+    let mut counts = Verification::default();
     if let Some(index) = entries.find("head") {
         if let Some(head) = crate::store_usage::inspect_store_head(cx, home, &entries, index) {
             facts.head = Looked::Present;
             facts.recovered_head = head.recovered;
-            facts.committed = head.committed.map(|summary| Committed {
-                generation: summary.generation,
-                active: summary.active_segments().count(),
-                retired: summary.retired_segments().count(),
+            facts.committed = head.committed.map(|summary| {
+                // A scan of existing files alone cannot detect a missing local segment.
+                // An older directory listing may also have raced a commit. In either
+                // case verification is incomplete, not evidence for destructive repair.
+                let mut active = 0;
+                for id in summary.active_segments() {
+                    active += 1;
+                    if verify {
+                        let name = bstd::mem::format_in!(cx.frame(), "seg-{id:016x}");
+                        if entries.find(name.as_str()).is_none() {
+                            counts.unreadable_segments += 1;
+                        }
+                    }
+                }
+                Committed {
+                    generation: summary.generation,
+                    active,
+                    retired: summary.retired_segments().count(),
+                }
             });
         } else {
             facts.head = Looked::Invalid;
@@ -405,7 +423,6 @@ fn store_facts(cx: &Cx, home: &Dir<ReadOnly>, now_ns: u64, verify: bool) -> Stor
     if let Some(index) = entries.find("flip") {
         facts.flip = if entries.kind(index) == EntryKind::File { Looked::Present } else { Looked::Invalid };
     }
-    let mut counts = Verification::default();
     for (index, (name, kind)) in entries.iter().enumerate() {
         if name.starts_with("ribbon-tmp-") && plain::store_leaf(name)
             && now_ns.saturating_sub(entries.look(index).modified_ns) >= STALE_NS
@@ -447,7 +464,6 @@ fn store_facts(cx: &Cx, home: &Dir<ReadOnly>, now_ns: u64, verify: bool) -> Stor
         let mut bytes = Bytes::new_in(&frame, "doctor store segment");
         match home.read_range_confined(cx, &path, 0, len + 1, &mut bytes) {
             Ok(read) if read == len => verify_segment(bytes.as_slice(), id, &mut counts),
-            Err(error) if error.kind == FsKind::NotFound => {}
             Ok(_) | Err(_) => counts.unreadable_segments += 1,
         }
     }
@@ -559,7 +575,7 @@ fn toolchain_facts(cx: &Cx, fs: &Fs, user_home: Option<&str>) -> Looked {
         match home.size(hex.as_str()) {
             Ok(Some(len)) if len == krate.pack_len => {}
             Ok(None) => missing = true,
-            _ => return Looked::Invalid,
+            Ok(Some(_)) | Err(_) => return Looked::Invalid,
         }
     }
     if missing { Looked::Missing } else { Looked::Present }
@@ -632,9 +648,7 @@ fn collect_doctor_snapshot(
         ..DoctorSnapshot::default()
     };
     if let Some(home) = home {
-        let opened = home.split_for_fs().ok()
-            .and_then(|(base, leaf)| fs.home(cx, base, &Path::new(leaf).ok()?).ok());
-        if let Some(dir) = opened {
+        if let Ok(dir) = home.open_dir(cx, fs) {
             let dir = dir.read_only();
             snapshot.store = store_facts(cx, &dir, clock.wall().as_ns(), verify);
             snapshot.store.custom_home = matches!(home, HomeRoot::BlazeHome(_));
