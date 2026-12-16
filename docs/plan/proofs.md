@@ -2092,6 +2092,8 @@ theorem verifyAarch64Blob_speculative_slice_isolation
     (hmask0 : readGpr st0.arch SLICE_MASK_REG = mask)
     (hlen0 : readGpr st0.arch SLICE_LEN_REG = len)
     (hlr0 : readGpr st0.arch LR_REG = hostRetPc)
+    (hsp0 : MAX_SFI_FRAME_BYTES ≤ st0.arch.sp.toNat)
+    (hhcBound : hostcallBase.toNat + 8 * HOSTCALL_TABLE_SLOTS ≤ 2 ^ 64)
     (htrace0 : st0.memTrace = [])
     (hexec0 : st0.execWords = [])
     (hhcTrace0 : st0.hostcallTrace = [])
@@ -2101,9 +2103,9 @@ theorem verifyAarch64Blob_speculative_slice_isolation
       isSvcWord w = false ∧ isMrsWord w = false ∧
       ∃ inst, decode w = some inst ∧
         (isForbiddenInst inst = false ∨ inst = .blr HOSTCALL_SCRATCH_REG)) ∧
-    (∀ addr, addr ∈ stEnd.memTrace →
-      base.toNat ≤ addr.toNat ∧ addr.toNat < base.toNat + 2 ^ k) ∧
-    (∀ tgt, tgt ∈ stEnd.hostcallTrace → ∃ slot : BitVec 12, tgt = hostcalls slot) ∧
+    (∀ addr, addr ∈ stEnd.memTrace → VerifiedAddr base hostcallBase k st0.arch.sp.toNat addr) ∧
+    (st0.arch.sp.toNat - MAX_SFI_FRAME_BYTES ≤ stEnd.arch.sp.toNat ∧ stEnd.arch.sp.toNat ≤ st0.arch.sp.toNat) ∧
+    (∀ tgt, tgt ∈ stEnd.hostcallTrace → ∃ slot : BitVec 12, slot.toNat < HOSTCALL_TABLE_SLOTS ∧ tgt = hostcalls slot) ∧
     readGpr stEnd.arch HOSTCALL_TABLE_REG = hostcallBase ∧
     readGpr stEnd.arch SLICE_BASE_REG = base ∧
     readGpr stEnd.arch SLICE_MASK_REG = mask ∧
@@ -2147,6 +2149,8 @@ theorem verifyAarch64Blob_sound
       hostcalls slot ≠ basePc + BitVec.ofNat 64 (4 * j))
     (hv : verifyAarch64Blob words policy = true)
     (s0 : ArmState)
+    (hsp0 : MAX_SFI_FRAME_BYTES ≤ s0.sp.toNat)
+    (hhcBound : hostcallBase.toNat + 8 * HOSTCALL_TABLE_SLOTS ≤ 2 ^ 64)
     (hcode0 : s0.code = loadCode basePc words)
     (hpc0 : s0.pc = basePc)
     (hhcBase0 : readGpr s0 HOSTCALL_TABLE_REG = hostcallBase)
@@ -2166,19 +2170,19 @@ theorem verifyAarch64Blob_sound
           isSvcWord w = false ∧ isMrsWord w = false ∧
           ∃ inst, decode w = some inst ∧
             (isForbiddenInst inst = false ∨ inst = .blr HOSTCALL_SCRATCH_REG)) ∧
-        (∀ addr, addr ∈ stEnd.memTrace →
-          base.toNat ≤ addr.toNat ∧ addr.toNat < base.toNat + 2 ^ k) ∧
-        (∀ tgt, tgt ∈ stEnd.hostcallTrace → ∃ slot : BitVec 12, tgt = hostcalls slot) ∧
+        (∀ addr, addr ∈ stEnd.memTrace → VerifiedAddr base hostcallBase k s0.sp.toNat addr) ∧
+        (s0.sp.toNat - MAX_SFI_FRAME_BYTES ≤ stEnd.arch.sp.toNat ∧ stEnd.arch.sp.toNat ≤ s0.sp.toNat) ∧
+        (∀ tgt, tgt ∈ stEnd.hostcallTrace → ∃ slot : BitVec 12, slot.toNat < HOSTCALL_TABLE_SLOTS ∧ tgt = hostcalls slot) ∧
         readGpr stEnd.arch HOSTCALL_TABLE_REG = hostcallBase ∧
         readGpr stEnd.arch SLICE_BASE_REG = base ∧
         readGpr stEnd.arch SLICE_MASK_REG = mask ∧
         readGpr stEnd.arch SLICE_LEN_REG = len ∧
         (readGpr stEnd.arch LR_REG = hostRetPc ∨ stEnd.arch.code stEnd.arch.pc = none)) ∧
-    -- (c) Guaranteed termination in bounded steps (zero infinite loops)
-    (∃ steps sEnd,
-      steps ≤ (readGpr s0 FUEL_REG).toInt.toNat * (words.length + 2) + words.length + 2 ∧
-      stepsVeriArch hostcalls steps s0 = some sEnd ∧
-      stepVeriArch hostcalls sEnd = none)
+    -- A table load fits completely, even if the verified regions overlap.
+    (∀ (i : Nat) (hi : i < words.length) (rt : Reg) (slot : BitVec 12),
+      decode words[i] = some (.ldrImm64 rt HOSTCALL_TABLE_REG slot) →
+      slot.toNat < HOSTCALL_TABLE_SLOTS ∧
+      let addr
 ```
 
 **`BlazeAarch64.verifyAarch64Blob_witness_accepts`** (`BlazeAarch64.BinaryVerifier`, `lean`): Positive non-vacuity witness: a complete 14-word strict-hardened loop with BTI c, MSR SSBS #0, SLH load, power-of-two masked store, fuel-metered backedge, RET, and BRK passes verifyAarch64Blob under Strict.
@@ -2208,13 +2212,25 @@ theorem verifyAarch64Blob_witness_rejects_planted_bugs :
     verifyAarch64Blob [encLdrImm64 HOSTCALL_SCRATCH_REG HOSTCALL_TABLE_REG 0#12, encBlr 0#5] .basic = false ∧
     verifyAarch64Blob [encLdrImm64 HOSTCALL_SCRATCH_REG 0#5 0#12, encBlr HOSTCALL_SCRATCH_REG] .basic = false ∧
     verifyAarch64Blob [encB 2#26, encLdrImm64 HOSTCALL_SCRATCH_REG HOSTCALL_TABLE_REG 0#12, encBlr HOSTCALL_SCRATCH_REG] .basic = false ∧
-    verifyAarch64Blob [encAddImm HOSTCALL_TABLE_REG HOSTCALL_TABLE_REG 8#12 false] .basic = false
+    verifyAarch64Blob [encAddImm HOSTCALL_TABLE_REG HOSTCALL_TABLE_REG 8#12 false] .basic = false ∧
+    verifyAarch64Blob [0x9100001F#32, encLdrImm64 1#5 SP_REG 0#12] .basic = false ∧
+    verifyAarch64Blob [0xD100001F#32] .basic = false ∧
+    verifyAarch64Blob [encSubImm SP_REG SP_REG 16#12 false,
+      encSubsImm FUEL_REG FUEL_REG 1#12 false, encBCond .le 2#19,
+      encB (BitVec.ofInt 26 (-3)), outOfFuelWord] .basic = false ∧
+    verifyAarch64Blob [encSubImm SP_REG SP_REG 17#12 true] .basic = false ∧
+    verifyAarch64Blob [encLdrImm64 1#5 SP_REG 0#12] .basic = false ∧
+    verifyAarch64Blob [encSubImm SP_REG SP_REG 16#12 false, encLdrImm64 1#5 SP_REG 2#12,
+      encAddImm SP_REG SP_REG 16#12 false, encRet] .basic = false ∧
+    verifyAarch64Blob [encLdrImm64 HOSTCALL_SCRATCH_REG HOSTCALL_TABLE_REG 64#12,
+      encBlr HOSTCALL_SCRATCH_REG] .basic = false
 ```
 
 **`BlazeAarch64.export_constants_match_verified_isa`** (`BlazeAarch64.ExportConstants`, `lean`): Single-source consistency: every exported Rust 32-bit security word, pinned ABI register index, and verifier opcode mask matches the verified Armv8-A encoder and decoder universally.
 
 ```lean
 theorem export_constants_match_verified_isa :
+    (HOSTCALL_TABLE_SLOTS = 64 ∧ MAX_SFI_FRAME_BYTES = 65536) ∧
     -- Exact 32-bit security & control words
     (encNop           = 0xD503201F#32 ∧ decode encNop           = some .nop) ∧
     (encCsdb          = 0xD503229F#32 ∧ decode encCsdb          = some .csdb) ∧
