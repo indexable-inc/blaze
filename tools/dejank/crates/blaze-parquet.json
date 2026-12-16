@@ -49,6 +49,7 @@
   },
   "conclusions": [
     "Parquet <-> Zstd seam verified clean: output limits, error mapping, and prefix preservation align, and uncompressed page size mismatches are rejected during recoding (#3947, H92).",
-    "Parquet <-> LEB128 seam verified clean with exact integer widths and exhaustive error mapping; no direct blaze-deflate dependency exists; Parquet <-> Arrow IPC share blaze-columns without interface mismatch (#3947, H92)."
+    "Parquet <-> LEB128 seam verified clean with exact integer widths and exhaustive error mapping; no direct blaze-deflate dependency exists; Parquet <-> Arrow IPC share blaze-columns without interface mismatch (#3947, H92).",
+    "Miri-grade unsafe/soundness audit (H119): verified #![forbid(unsafe_code)] (0 unsafe blocks), rejected unknown page types and recomputed uncompressed chunk/group metadata during concat recoding, and validated INT32/INT64 DECIMAL precision and scale bounds in read.rs."
   ]
 }

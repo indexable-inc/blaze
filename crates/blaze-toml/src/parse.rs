@@ -774,12 +774,12 @@ impl<'t, 'id, P: Planted<TomlPlant>> Parser<'t, '_, 'id, P> {
             Some(b'\\') => '\\',
             Some(b'u') => return self.unicode(4),
             Some(b'U') => return self.unicode(8),
-            Some(b' ' | b'\t' | b'\n' | b'\r') if multi => {
+            Some(first @ (b' ' | b'\t' | b'\n' | b'\r')) if multi => {
                 // A line-ending backslash: blanks, a newline, then every blank and newline go.
                 self.at += 1;
                 self.spaces();
                 if !self.newline()? {
-                    return Err(self.err(at + 1, What::BadEscape { found: ' ' }));
+                    return Err(self.err(at + 1, What::BadEscape { found: char::from(first) }));
                 }
                 loop {
                     self.spaces();

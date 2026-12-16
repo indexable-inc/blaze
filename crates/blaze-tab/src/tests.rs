@@ -125,6 +125,8 @@ fn numeric_separators_hex_formatting_and_string_ergonomics() {
     // Unicode escapes (both Rust `\u{...}` and JSON `\uXXXX` surrogate pairs), line continuation, and triple quotes.
     assert_eq!(parse(r#""\u{1F600} \uD83D\uDE00 \0""#).as_str(), Some("😀 😀 \0"));
     assert_eq!(parse("\"hello \\\n    world\"").as_str(), Some("hello world"));
+    assert_eq!(parse("\"hello \\ \t\r\n    world\"").as_str(), Some("hello world"));
+    assert_eq!(refuse(b"\"a\\ b\"").what, What::BadEscape { found: ' ' });
     assert_eq!(parse("\"\"\"\nline 1\n\"quoted\" line 2\"\"\"").as_str(), Some("line 1\n\"quoted\" line 2"));
     assert_eq!(parse("\"\"\"ends with \"\"\"\"").as_str(), Some("ends with \""));
 }
@@ -456,6 +458,13 @@ fn adversarial_errors_report_offset_line_col_and_path() {
 #[test]
 fn depth_limits_enforced_iteratively_without_stack_overflow() {
     let a = heap();
+    let table = "{rows:[[x];[1]]}";
+    let err = read(table.as_bytes(), Limits { most_depth: 2, ..Limits::SHIPPED }, a).unwrap_err();
+    assert_eq!(err.path.as_str(), "rows[0]");
+    let options = WriteOptions { most_depth: 2, ..WriteOptions::COMPACT };
+    let err = write_with(&parse(table), options, a).unwrap_err();
+    assert_eq!(err.path.as_str(), "rows[0]");
+
     // 129 nested lists exceeds shipped MOST_DEPTH (128).
     let mut deep_129 = String::new_in(a);
     for _ in 0..129 {

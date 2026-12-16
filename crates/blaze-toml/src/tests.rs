@@ -78,6 +78,13 @@ fn inline_insert_cannot_use_a_removed_entry_as_its_separator_anchor() {
 
 #[test]
 fn edit_rejects_duplicate_definitions_and_split_scalars() {
+    with_doc("[a]\n[b]\nx = 1\n", |doc| {
+        let table = doc.root().get("b").unwrap();
+        let mut edit = Edit::new_in(doc, heap());
+        edit.remove(table).unwrap();
+        edit.set(table, "y", &value!(in heap(); 2)).unwrap();
+        assert!(matches!(edit.finish().unwrap_err().what, EditWhat::Overlap { .. }));
+    });
     with_doc("a = { x = 1 }\nb = [# note\n]", |doc| {
         for table in [doc.root(), doc.root().get("a").unwrap()] {
             let mut edit = Edit::new_in(doc, heap());
@@ -213,6 +220,7 @@ fn refusals_name_the_byte_and_the_first_place() {
         ("a = 0x8000000000000000", Error { at: 4, what: What::IntegerOutOfRange }),
         ("a = 1e400", Error { at: 4, what: What::FloatOutOfRange }),
         ("a = \"\\q\"", Error { at: 6, what: What::BadEscape { found: 'q' } }),
+        ("a = \"\"\"\\\tx\"\"\"", Error { at: 8, what: What::BadEscape { found: '\t' } }),
         ("a = \"\\uD800\"", Error { at: 5, what: What::NotAScalar { value: 0xD800 } }),
         ("a = \"x\ny\"", Error { at: 6, what: What::Control { ch: '\n' } }),
         ("a = 'x\u{7f}'", Error { at: 6, what: What::Control { ch: '\u{7f}' } }),
@@ -271,6 +279,7 @@ fn edits_keep_a_toml_1_1_inline_table() {
     let removed = |text: &str, key: &str| edited(text, |doc, e| e.remove(doc.root().get("a").unwrap().get(key).unwrap()).unwrap());
     let cases: &[(StdString, &str)] = &[
         (removed("a = {\n  x = 1, # one\n  y = 2,\n}\n", "x"), "a = {\n  # one\n  y = 2,\n}\n"),
+        (removed("a = { x = 1 # one\n  , y = 2 }\n", "x"), "a = {  # one\n  y = 2 }\n"),
         (removed("a = {\n  x = 1, # one\n  y = 2,\n}\n", "y"), "a = {\n  x = 1, # one\n  \n}\n"),
         (removed("a = { x = 1, # one\n  y = 2\n}\n", "y"), "a = { x = 1 # one\n\n}\n"),
         (removed("a = { x = 1, }\n", "x"), "a = { }\n"),

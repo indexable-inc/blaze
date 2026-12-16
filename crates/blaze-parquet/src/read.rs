@@ -83,11 +83,17 @@ fn scalar_of<A: Allocator>(element: &SchemaElement<A>) -> Result<(i32, Scalar, O
     let name = element.name.as_str();
     let ty = element.ty.ok_or_else(|| corrupt(name, "a leaf of no physical type"))?;
     let decimal = matches!(element.logical, Some(Logical::Decimal { .. })) || element.converted == Some(converted::DECIMAL);
-    let scale = if let Some(Logical::Decimal { scale, .. }) = element.logical {
-        scale
+    let (scale, precision) = if let Some(Logical::Decimal { scale, precision }) = element.logical {
+        (scale, precision)
     } else {
-        element.scale.unwrap_or(0)
+        (element.scale.unwrap_or(0), element.precision.unwrap_or(0))
     };
+    if decimal && matches!(ty, physical::INT32 | physical::INT64) {
+        let max_precision = if ty == physical::INT32 { 9 } else { 18 };
+        if !(1..=max_precision).contains(&precision) || !(0..=precision).contains(&scale) {
+            return Err(corrupt(name, "invalid DECIMAL precision or scale"));
+        }
+    }
     let unsigned = if let Some(Logical::Integer { signed, bits }) = element.logical {
         (!signed).then_some(bits)
     } else {
@@ -586,10 +592,10 @@ impl<A: Allocator + Copy> Sink<A> {
 /// Ten to `scale`, a DECIMAL's divisor (by multiplying: `no_std` has no `powi`).
 fn ten_to(scale: i32) -> f64 {
     let mut out = 1.0f64;
-    for _ in 0..scale.unsigned_abs().min(400) {
+    for _ in 0..scale {
         out *= 10.0;
     }
-    if scale < 0 { 1.0 / out } else { out }
+    out
 }
 
 #[expect(blaze::as_cast, reason = "a DECIMAL's unscaled integer to its nearest double, the one conversion `as` names")]

@@ -204,6 +204,10 @@ fn greedy_vs_lazy_and_counted_repetitions() {
     assert_eq!(nullable.find("aaab", steps, a).expect("find").expect("some").as_str("aaab"), "aaab");
     let empty_loop = Regex::compile(r"(?:)*", lim, a).expect("compile");
     assert_eq!(empty_loop.find("abc", steps, a).expect("find"), Some(Match { start: 0, end: 0 }));
+    let empty_first = Regex::compile(r"(|a)*", lim, a).expect("compile");
+    let caps = empty_first.captures("a", steps, a).expect("captures").expect("some");
+    assert_eq!(caps.group_str("a", 0), Some(""));
+    assert_eq!(caps.group_str("a", 1), Some(""));
 }
 
 #[test]
@@ -349,6 +353,8 @@ fn syntax_and_budget_errors() {
         Err(RegexError { kind: RegexErrorKind::RepeatTooLarge { count: 5, limit: 4 }, .. })
     ));
 
+    // A capture starts with a Save, but its body still consumes a character.
+    assert!(Regex::compile("(a)*", RegexLimits { most_states: 7, ..lim }, a).is_ok());
     let tiny_states = RegexLimits { most_states: 8, ..lim };
     assert!(matches!(
         Regex::compile("abcdefghijkl", tiny_states, a),

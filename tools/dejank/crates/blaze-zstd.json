@@ -29,6 +29,7 @@
   },
   "conclusions": [
     "Speculative preallocation is removed and RFC 8878 window/block/dictionary/Huffman/FSE invariants are enforced by construction (#3925, H43).",
-    "Cross-crate seam audit with blaze-parquet confirmed aligned output limits, error mapping, and prefix preservation (#3947, H92)."
+    "Cross-crate seam audit with blaze-parquet confirmed aligned output limits, error mapping, and prefix preservation (#3947, H92).",
+    "Miri-grade unsafe/SIMD audit (H119): upgraded crate root from #![deny(unsafe_code)] to #![forbid(unsafe_code)] (0 unsafe blocks), removed Stage-0-incompatible while-let chain in fse.rs, and restored per-frame dictionary history across skippable and concatenated frames in decode.rs."
   ]
 }

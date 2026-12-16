@@ -190,8 +190,10 @@ pub fn write_into<'a, A: Allocator>(
                         out.push_str("[]");
                     } else if let Some(cols) = detect_table(items, options, alloc, &mut tables) {
                         if depth.saturating_add(2) > options.most_depth {
+                            let mut path = format_write_path(&stack, options.keys, alloc);
+                            path.push_str("[0]");
                             return Err(WriteError {
-                                path: format_write_path(&stack, options.keys, alloc),
+                                path,
                                 what: WriteWhat::TooDeep { most: options.most_depth },
                             });
                         }

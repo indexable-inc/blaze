@@ -419,9 +419,7 @@ fn write_fse_header_inner<A: Allocator>(
 
         if prob == 0 && remaining > 1 {
             let mut zeros: usize = 0;
-            while let Some(&next_p) = norm.get(idx)
-                && next_p == 0
-            {
+            while norm.get(idx) == Some(&0) {
                 zeros += 1;
                 idx += 1;
             }

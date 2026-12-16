@@ -288,8 +288,9 @@ impl<A: Allocator + Copy> ZstdDecoder<A> {
     }
 
     /// Decompress `input` compressed with raw-content dictionary `dict`, appending decoded bytes
-    /// into `out` (never copying `dict` into `out`). Reuses `dict_work` across frames with the
-    /// same dictionary without re-copying `dict`.
+    /// into `out` (never copying `dict` into `out`). `dict_work` retains the first dictionary
+    /// prefix across calls with the same dictionary. Once a frame produces output, each
+    /// subsequent data frame in that call gets a temporary copy of the prefix.
     pub fn decompress_with_dict_into<O: Allocator>(
         &mut self,
         input: &[u8],
@@ -298,7 +299,7 @@ impl<A: Allocator + Copy> ZstdDecoder<A> {
         out: &mut Vec<u8, O>,
     ) -> Result<(), ZstdError> {
         if dict.is_empty() {
-            return decompress_into_core(&mut self.state, &mut self.lit_buf, input, limits, out, false, false);
+            return decompress_into_core(&mut self.state, &mut self.lit_buf, input, limits, out, false, &[]);
         }
         let dict_slice = if dict.len() > MAX_DICT_BYTES {
             dict.get(dict.len() - MAX_DICT_BYTES..).ok_or(ZstdError::CorruptSequences)?
@@ -319,7 +320,7 @@ impl<A: Allocator + Copy> ZstdDecoder<A> {
             limits,
             &mut self.dict_work,
             false,
-            true,
+            dict_slice,
         )?;
         let decoded = self.dict_work.as_slice().get(dict_len..).ok_or(ZstdError::CorruptSequences)?;
         out.try_extend_from_slice(decoded)?;
@@ -333,7 +334,7 @@ impl<A: Allocator + Copy> ZstdDecoder<A> {
         out: &mut Vec<u8, O>,
         skip_checksum: bool,
     ) -> Result<(), ZstdError> {
-        decompress_into_core(&mut self.state, &mut self.lit_buf, input, limits, out, skip_checksum, false)
+        decompress_into_core(&mut self.state, &mut self.lit_buf, input, limits, out, skip_checksum, &[])
     }
 }
 
@@ -344,7 +345,7 @@ fn decompress_into_core<A: Allocator, O: Allocator>(
     limits: ZstdLimits,
     out: &mut Vec<u8, O>,
     skip_checksum: bool,
-    has_dict_prefix: bool,
+    dict: &[u8],
 ) -> Result<(), ZstdError> {
     if input.is_empty() {
         return Err(ZstdError::Truncated);
@@ -374,8 +375,8 @@ fn decompress_into_core<A: Allocator, O: Allocator>(
 
         let hdr = parse_frame_header(&mut cur)?;
         let produced_so_far = out.len().saturating_sub(start_out_len);
+        let rem_cap = limits.most_output_bytes.saturating_sub(produced_so_far);
         if let Some(cs) = hdr.content_size {
-            let rem_cap = limits.most_output_bytes.saturating_sub(produced_so_far);
             if cs > rem_cap.widen_to::<u64>() {
                 return Err(ZstdError::OutputTooLarge { limit: limits.most_output_bytes });
             }
@@ -387,10 +388,16 @@ fn decompress_into_core<A: Allocator, O: Allocator>(
             });
         }
 
+        // Each data frame starts with the same dictionary, never the previous frame's bytes.
+        // The first prefix is already present, even after leading skippable frames.
+        let output_start = out.len();
+        if !dict.is_empty() && produced_so_far != 0 {
+            out.try_extend_from_slice(dict)?;
+        }
         let frame_start = out.len();
         let win_usize = hdr.window_bytes.saturate::<usize>();
-        let history_start = if has_dict_prefix && frames == 1 { 0 } else { frame_start };
-        let total_output_cap = start_out_len.saturating_add(limits.most_output_bytes);
+        let history_start = frame_start - dict.len();
+        let total_output_cap = frame_start.saturating_add(rem_cap);
         state.reset_frame();
 
         {
@@ -461,6 +468,10 @@ fn decompress_into_core<A: Allocator, O: Allocator>(
             if actual.widen_to::<u64>() != expected {
                 return Err(ZstdError::ContentSizeMismatch { expected, actual });
             }
+        }
+        if frame_start != output_start {
+            out.as_mut_slice().copy_within(frame_start.., output_start);
+            out.truncate(out.len() - dict.len());
         }
     }
 
