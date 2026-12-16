@@ -556,12 +556,12 @@ impl<A: Allocator + Clone> Column<A> {
 
     /// `rows` nulls of `ty`.
     pub fn nulls(ty: Type, rows: usize, alloc: A) -> Column<A> {
-        let valid = Vec::from_elem_in(false, rows, alloc.clone());
+        let valid = (rows != 0).then(|| Vec::from_elem_in(false, rows, alloc.clone()));
         let values = match ty {
             Type::List(scalar) => {
                 let offsets = Vec::from_elem_in(0u32, rows + 1, alloc.clone());
                 let values = empty(scalar, alloc);
-                return Column { values, valid: Some(valid), offsets: Some(offsets) };
+                return Column { values, valid, offsets: Some(offsets) };
             }
             Type::One(Scalar::Text) => {
                 let mut texts = Texts::with_capacity_in(rows, 0, alloc);
@@ -581,7 +581,7 @@ impl<A: Allocator + Clone> Column<A> {
             Type::One(Scalar::U64) => Values::U64(Vec::from_elem_in(0, rows, alloc)),
             Type::One(Scalar::F64) => Values::F64(Vec::from_elem_in(0.0, rows, alloc)),
         };
-        Column { values, valid: Some(valid), offsets: None }
+        Column { values, valid, offsets: None }
     }
 
     /// A text column of `texts`, none null, its bytes allocated once at their size.
@@ -958,14 +958,21 @@ impl<'a, A: Allocator> Strs<'a, A> {
         self.valid.is_some_and(|it| !it[row])
     }
 
-    /// Row `row`'s text; `None` where null.
+    /// Row `row`'s text; `None` where null or a raw dictionary key has no entry.
     #[inline(always)]
     pub fn get(&self, row: usize) -> Option<&'a str> {
         if self.is_null(row) {
             return None;
         }
         let index = match self.keys {
-            Some(keys) => keys[row].widen_to::<usize>(),
+            Some(keys) => {
+                // Values::strs can expose a null row's placeholder without its validity.
+                let key = keys[row].widen_to::<usize>();
+                if key >= self.texts.len() {
+                    return None;
+                }
+                key
+            }
             None => row,
         };
         Some(self.texts.get(index))

@@ -158,6 +158,33 @@ fn integer_columns_decode_to_their_values() {
 }
 
 #[test]
+fn integer_row_count_must_fit_the_header() {
+    let max = blaze_int::idx(u32::MAX);
+    assert_eq!(super::len32(max, "an integer column"), Ok(u32::MAX));
+    if let Some(len) = max.checked_add(1) {
+        assert_eq!(
+            super::len32(len, "an integer column"),
+            Err(super::EncError::TooLong { what: "an integer column", len })
+        );
+    }
+}
+
+#[test]
+fn a_composed_dictionary_without_values_has_no_readable_rows() {
+    let empty = encode(&[], IntPolicy::CONSTANT).unwrap_or_else(|e| panic!("{e:?}"));
+    let rows = encode(&[0, 0], IntPolicy::CONSTANT).unwrap_or_else(|e| panic!("{e:?}"));
+    let IntView::Blocks(values) = IntView::open(&empty).unwrap() else { panic!("expected blocks") };
+    let IntView::Blocks(codes) = IntView::open(&rows).unwrap() else { panic!("expected blocks") };
+    let view = IntView::Dict { values, codes };
+    assert!(view.is_empty());
+    assert_eq!(view.blocks(), 0);
+    let mut out = [42u64; BLOCK];
+    assert_eq!(view.decode_block(0, &mut out), 0);
+    assert_eq!(view.decode_block_scalar(0, &mut out), 0);
+    assert_eq!(out, [42u64; BLOCK]);
+}
+
+#[test]
 fn invalid_run_starts_cannot_change_codes_between_validation_and_lookup() {
     let policy = IntPolicy { max_get: GetCost::Log, dict: DictUse::Never, only: Some(Scheme::Rle) };
     let mut bytes = encode(&[0, 1, 2, 0], policy).unwrap_or_else(|e| panic!("{e:?}"));

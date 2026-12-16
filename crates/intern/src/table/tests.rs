@@ -36,6 +36,44 @@ fn compiled_in_values_are_their_ids() {
 }
 
 #[test]
+fn a_panicking_key_leaves_the_last_id_available() {
+    let table = Table::new_overlay_only(Shape {
+        statics: u32::MAX - 2,
+        key: |bytes| {
+            assert_ne!(bytes, b"reject");
+            order_key(bytes)
+        },
+        ..shape()
+    });
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| table.intern(b"reject")));
+    assert!(result.is_err());
+    assert_eq!(table.end(), u32::MAX - 1);
+    assert_eq!(table.find(b"reject"), None);
+    assert_eq!(table.intern(b"last"), u32::MAX - 1);
+}
+
+#[test]
+fn exhausted_ids_never_wrap_or_reuse_a_slot() {
+    let table = Table::new_overlay_only(Shape { statics: u32::MAX - 2, ..shape() });
+    let last = table.intern(b"last");
+    assert_eq!(last, u32::MAX - 1);
+    for _ in 0..2 {
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| table.intern(b"overflow")));
+        assert!(result.is_err());
+        assert_eq!(table.end(), u32::MAX);
+        assert_eq!(table.find(b"overflow"), None);
+        assert_eq!(table.intern(b"last"), last);
+        assert_eq!(table.bytes(last), b"last");
+    }
+}
+
+#[test]
+#[should_panic(expected = "too many compiled-in values")]
+fn compiled_in_ids_cannot_wrap_the_first_overlay_id() {
+    Table::new_overlay_only(Shape { statics: u32::MAX, ..shape() });
+}
+
+#[test]
 fn a_lost_id_panics() {
     let table = Table::new(shape());
     let never = table.intern(b"made") + 1;

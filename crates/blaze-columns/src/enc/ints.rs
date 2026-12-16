@@ -152,6 +152,7 @@ pub fn encode_ints(
     #[blaze::consumes] out: &mut Vec<u8>,
 ) -> Result<IntChoice, EncError>
 using alloc: Alloc<'_> {
+    let len = len32(values.len(), "an integer column")?;
     let start = out.len();
     let dict = match policy.dict {
         DictUse::Never => None,
@@ -166,7 +167,7 @@ using alloc: Alloc<'_> {
         None => (false, write_blocks(values, policy, out)?),
         Some((distinct, codes)) => {
             out.put(&[KIND_DICT])?;
-            out.put(&len32(values.len(), "an integer column")?.to_le_bytes())?;
+            out.put(&len.to_le_bytes())?;
             let size_at = out.len();
             out.put(&[0; 4])?;
             let values_at = out.len();
@@ -181,6 +182,7 @@ using alloc: Alloc<'_> {
 
 /// Bytes [`encode_ints`] would write, planned without writing them.
 pub fn ints_size(values: &[u64], policy: IntPolicy, alloc: Alloc<'_>) -> Result<usize, EncError> {
+    len32(values.len(), "an integer column")?;
     let plain = blocks_size(values, policy);
     match policy.dict {
         DictUse::Never => Ok(plain),
@@ -328,7 +330,9 @@ impl<'a> IntView<'a> {
     pub fn len(&self) -> usize {
         match self {
             IntView::Blocks(blocks) => blocks.len,
-            IntView::Dict { codes, .. } => codes.len,
+            // Public variants can pair independently opened blocks. Without
+            // any values, even a nonempty codes column has no readable rows.
+            IntView::Dict { values, codes } => if values.len == 0 { 0 } else { codes.len },
         }
     }
 
@@ -382,6 +386,9 @@ impl<'a> IntView<'a> {
         match self {
             IntView::Blocks(blocks) => blocks.decode_block(b, out, vector),
             IntView::Dict { values, codes } => {
+                if values.len == 0 {
+                    return 0;
+                }
                 let n = codes.decode_block(b, out, vector);
                 for v in &mut out[..n] {
                     *v = values.get(code_index(*v, values.len));

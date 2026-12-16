@@ -3,12 +3,12 @@
 //! reserved on first use, committed as it fills, never moved, reused or freed, its pages
 //! counted under [`Tag::Intern`] and backed by huge pages where the kernel offers them.
 //!
-//! Space is claimed with one `fetch_add` on a cursor and one [`Region::ensure`]: a shard's bump
+//! Space is claimed with a bounded cursor update and one [`Region::ensure`]: a shard's bump
 //! allocator claims a chunk at a time (2 MiB once warm), a probe table all its groups at once.
 //! The kernel hands out committed pages zeroed and no byte is claimed twice, so claimed space
 //! reads as zeroes: a probe table needs no initializing.
 //!
-//! Cost: a claim is one `fetch_add`, one acquire load of the committed length and, a quarter of
+//! Cost: an uncontended claim is one CAS, an acquire load of the committed length and, a quarter of
 //! growth at a time, a commit system call.
 //!
 //! One of `intern`'s two unsafe modules (the other is [`crate::typed`]), with a safe API:
@@ -47,9 +47,30 @@ const RESERVED: usize = 512 << 20;
 /// spatial prefetcher pair), so two shards' chunks or tables never false-share a cache line.
 pub(crate) const LINE: usize = 128;
 
-/// Cache-line-isolated bump cursor so writer `fetch_add`s never invalidate `Space::region`.
+/// Cache-line-isolated bump cursor so writers never invalidate `Space::region`.
 #[repr(align(128))]
 struct PaddedCursor(AtomicUsize);
+
+impl PaddedCursor {
+    /// Reserve a disjoint range. A failed claim must never wrap the cursor back into live data.
+    fn try_claim(&self, base: usize, layout: Layout) -> Option<(usize, usize)> {
+        let size = layout.size().max(1).checked_next_multiple_of(LINE)?;
+        let align = layout.align().max(LINE);
+        let mut start = self.0.load(Ordering::Relaxed);
+        loop {
+            let at = base.checked_add(start)?.checked_next_multiple_of(align)? - base;
+            let end = at.checked_add(size)?;
+            if end > RESERVED {
+                return None;
+            }
+            // Only uniqueness is needed here. The tables publish initialized values separately.
+            match self.0.compare_exchange_weak(start, end, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return Some((at, end)),
+                Err(actual) => start = actual,
+            }
+        }
+    }
+}
 
 struct Space {
     region: Region,
@@ -67,19 +88,14 @@ fn space() -> &'static Space {
 }
 
 /// `layout.size()` fresh bytes (at least one) aligned to `layout.align()`, all zero, never freed,
-/// as their offset from the region's base. Stops with the region's error when its reservation is
-/// used up or the kernel refuses to commit (no-fallback).
+/// as their offset from the region's base. Stops on exhaustion or a kernel commit error.
 #[track_caller]
 pub(crate) fn claim_offset(layout: Layout) -> usize {
     let space = space();
-    let size = layout.size().max(1).next_multiple_of(LINE);
-    let align = layout.align().max(LINE);
-    // The base is page-aligned and the cursor moves by whole lines, so `align - LINE` bytes of
-    // padding reach any alignment.
-    let start = space.cursor.0.fetch_add(size + (align - LINE), Ordering::Relaxed);
     let base = space.region.base().as_ptr().addr();
-    let at = (base + start).next_multiple_of(align) - base;
-    if let Err(error) = space.region.ensure(at + size) {
+    let (at, end) = space.cursor.try_claim(base, layout)
+        .unwrap_or_else(|| panic!("intern: {layout:?} exceeds remaining space in {RESERVED} bytes"));
+    if let Err(error) = space.region.ensure(end) {
         panic!("intern: {error}");
     }
     at
@@ -215,7 +231,7 @@ const SLOT: usize = size_of::<AtomicPtr<()>>();
 const SLOTS: usize = u32::MAX as usize;
 
 /// On a 32-bit target, where every `u32` index would be 16 GiB taken whole: 2^22 (16 MiB) a
-/// column, a budget; an index past it stops [`Slots::ensure`] with the region's error.
+/// column, a budget; an index past it stops [`Slots::ensure`] before byte offset arithmetic.
 #[cfg(all(not(blaze_check), not(target_pointer_width = "64")))]
 const SLOTS: usize = 1 << 22;
 
@@ -232,7 +248,7 @@ impl<T> Slots<T> {
     /// Slot `index`, `None` when it was never committed (so never set).
     #[inline]
     pub(crate) fn get(&self, index: usize) -> Option<&AtomicPtr<T>> {
-        if (index + 1) * SLOT > self.slots.committed() {
+        if index >= SLOTS || index >= self.slots.committed() / SLOT {
             return None;
         }
         Some(self.word(index))
@@ -240,6 +256,7 @@ impl<T> Slots<T> {
 
     /// Slot `index`, committed first. Stops with the region's error when the kernel refuses.
     pub(crate) fn ensure(&self, index: usize) -> &AtomicPtr<T> {
+        assert!(index < SLOTS, "intern: slot {index} exceeds column capacity {SLOTS}");
         if let Err(error) = self.slots.ensure((index + 1) * SLOT) {
             panic!("intern: {error}");
         }
@@ -294,6 +311,35 @@ impl<T> Slots<T> {
 #[cfg(all(test, not(blaze_check)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_claims_leave_the_last_line_available() {
+        let cursor = PaddedCursor(AtomicUsize::new(RESERVED - LINE));
+        let base = 4096;
+        for layout in [
+            Layout::from_size_align(0, 4096).unwrap(),
+            Layout::from_size_align(isize::MAX as usize, 1).unwrap(),
+        ] {
+            assert_eq!(cursor.try_claim(base, layout), None);
+        }
+        assert_eq!(cursor.try_claim(base, Layout::new::<()>()), Some((RESERVED - LINE, RESERVED)));
+        assert_eq!(cursor.try_claim(base, Layout::new::<u8>()), None);
+        assert_eq!(cursor.0.load(Ordering::Relaxed), RESERVED);
+    }
+
+    #[test]
+    fn large_indices_cannot_alias_committed_slots() {
+        let slots = Slots::<u64>::new();
+        slots.ensure(0);
+        let alias = usize::MAX / SLOT + 1;
+        for index in [SLOTS, alias, usize::MAX] {
+            assert!(slots.get(index).is_none());
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                slots.ensure(index);
+            }));
+            assert!(result.is_err());
+        }
+    }
 
     /// Claims from many threads at once never overlap, keep their alignment and read as zero.
     #[test]

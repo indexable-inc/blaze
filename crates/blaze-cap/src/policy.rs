@@ -247,7 +247,7 @@ impl FixedHost {
             raw
         };
         // Strip single trailing DNS root dot if present (and not empty).
-        let trimmed = if unwrapped.len() > 1 && unwrapped.ends_with('.') {
+        let trimmed = if !unwrapped.contains(':') && unwrapped.len() > 1 && unwrapped.ends_with('.') {
             unwrapped.get(..unwrapped.len() - 1).unwrap_or("")
         } else {
             unwrapped
@@ -270,10 +270,29 @@ impl FixedHost {
             let lower = b.to_ascii_lowercase();
             inner.try_push(char::from(lower)).map_err(|_| PathError::TooLong)?;
         }
-        // Reject leading/trailing dot or consecutive dots.
         let s = inner.as_str();
-        if s.starts_with('.') || s.ends_with('.') || s.contains("..") {
-            return Err(PathError::InvalidHost);
+        if s.contains(':') || raw.starts_with('[') {
+            if parse_ipv6(s).is_none() {
+                return Err(PathError::InvalidHost);
+            }
+        } else {
+            // Reject ambiguous legacy IPv4 spellings (octal, hexadecimal, shortened)
+            // that a resolver could interpret differently from our strict IPv4 parser.
+            let mut numeric = true;
+            for label in s.split('.') {
+                if label.is_empty() || label.len() > 63
+                    || label.starts_with('-') || label.ends_with('-')
+                {
+                    return Err(PathError::InvalidHost);
+                }
+                numeric &= match label.strip_prefix("0x") {
+                    Some(hex) => !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+                    None => label.bytes().all(|b| b.is_ascii_digit()),
+                };
+            }
+            if numeric && parse_ipv4(s).is_none() {
+                return Err(PathError::InvalidHost);
+            }
         }
         Ok(Self { inner })
     }
@@ -371,6 +390,10 @@ impl FixedName {
     /// Validates an executable allowlist entry (either a bare program name with no `/` or a
     /// canonical absolute path).
     pub fn from_executable(raw: &str) -> Result<Self, PathError> {
+        // Root is a valid filesystem prefix, but has no executable basename.
+        if raw == "/" {
+            return Err(PathError::Empty);
+        }
         let name = Self::from_name(raw)?;
         if raw.starts_with('/') {
             validate_canonical_path(raw)?;
@@ -540,6 +563,21 @@ pub fn path_matches_prefix_planted(
     canonical_prefix: &str,
     plant: CapPlant,
 ) -> bool {
+    // A denial diagnostic can also carry an unvalidated FixedPath. In particular
+    // the empty string would otherwise match every absolute path at byte zero.
+    if validate_canonical_path(canonical_path).is_err()
+        || validate_canonical_path(canonical_prefix).is_err()
+    {
+        return false;
+    }
+    matches_validated_path(canonical_path, canonical_prefix, plant)
+}
+
+fn matches_validated_path(canonical_path: &str, canonical_prefix: &str, plant: CapPlant) -> bool {
+    // Any nonempty segment prefix of a validated path is itself canonical.
+    if canonical_prefix.is_empty() {
+        return false;
+    }
     if plant == CapPlant::FsPrefixWithoutSegmentBoundary {
         return canonical_path.starts_with(canonical_prefix);
     }
@@ -711,6 +749,9 @@ impl CidrV4 {
     /// Returns whether this CIDR contains `ip`.
     #[inline]
     pub const fn contains(self, ip: [u8; 4]) -> bool {
+        if self.prefix_len > 32 {
+            return false;
+        }
         let mask = ipv4_prefix_mask(self.prefix_len);
         (u32::from_be_bytes(ip) & mask) == u32::from_be_bytes(self.addr)
     }
@@ -718,7 +759,7 @@ impl CidrV4 {
     /// Returns whether `self` is a superset of (or equal to) `other`.
     #[inline]
     pub const fn contains_cidr(self, other: Self) -> bool {
-        self.prefix_len <= other.prefix_len && self.contains(other.addr)
+        self.prefix_len <= other.prefix_len && other.contains(other.addr) && self.contains(other.addr)
     }
 
     /// Exact intersection of two IPv4 CIDR blocks (always a CIDR block or empty).
@@ -795,6 +836,23 @@ impl HostPattern {
             Self::SuffixDomain(suffix) => host_matches_suffix(host, suffix.as_str()),
             Self::LoopbackOnly => is_loopback_host(host),
             Self::CidrV4(cidr) => parse_ipv4(host).is_some_and(|ip| cidr.contains(ip)),
+        }
+    }
+
+    // A mapped socket reaches the same endpoint as native IPv4. Apply denials
+    // across both spellings without extending IPv4 grants to IPv6 sockets.
+    fn denies(&self, host: &str) -> bool {
+        if self.matches_canonical(host) {
+            return true;
+        }
+        let Some(ip) = ipv4_endpoint(host) else {
+            return false;
+        };
+        match self {
+            Self::ExactHost(h) => ipv4_endpoint(h.as_str()) == Some(ip),
+            Self::CidrV4(cidr) => cidr.contains(ip),
+            Self::LoopbackOnly => ip[0] == 127,
+            Self::SuffixDomain(_) => false,
         }
     }
 
@@ -901,6 +959,23 @@ impl NetRule {
         Self { kind, host, port }
     }
 
+    pub(crate) fn validate(&self) -> Result<(), PathError> {
+        PortRange::new(self.port.start, self.port.end)?;
+        match self.host {
+            HostPattern::ExactHost(host) => {
+                canonical_host(host.as_str(), false)?;
+            }
+            HostPattern::SuffixDomain(host) => {
+                canonical_host(host.as_str(), true)?;
+            }
+            HostPattern::LoopbackOnly => {}
+            HostPattern::CidrV4(cidr) => {
+                canonical_cidr(cidr.addr, cidr.prefix_len)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Exact set-theoretic intersection of two network rules.
     pub fn intersect(&self, other: &Self) -> Option<Self> {
         if self.kind != other.kind {
@@ -910,6 +985,26 @@ impl NetRule {
         let port = self.port.intersect(other.port)?;
         Some(Self { kind: self.kind, host, port })
     }
+}
+
+pub(crate) fn canonical_host(raw: &str, suffix: bool) -> Result<FixedHost, PathError> {
+    let host = if suffix {
+        FixedHost::from_suffix_domain(raw)?
+    } else {
+        FixedHost::from_host(raw)?
+    };
+    if host.as_str() != raw {
+        return Err(PathError::InvalidHost);
+    }
+    Ok(host)
+}
+
+pub(crate) fn canonical_cidr(addr: [u8; 4], prefix_len: u8) -> Result<CidrV4, PathError> {
+    let cidr = CidrV4::new(addr, prefix_len)?;
+    if cidr.addr != addr {
+        return Err(PathError::InvalidHost);
+    }
+    Ok(cidr)
 }
 
 /// Matches a canonical lowercase `host` against a suffix domain on a dot boundary.
@@ -962,82 +1057,18 @@ pub fn parse_ipv6(raw: &str) -> Option<[u16; 8]> {
     } else {
         raw
     };
-    if !s.contains(':') {
-        return None;
-    }
-    let mut out = [0u16; 8];
-    if let Some(split_pos) = s.find("::") {
-        let left = s.get(..split_pos)?;
-        let right = s.get(split_pos + 2..)?;
-        // Only one `::` is valid in IPv6.
-        if right.contains("::") {
-            return None;
-        }
-        let mut left_vals = [0u16; 8];
-        let mut left_len: usize = 0;
-        if !left.is_empty() {
-            for part in left.split(':') {
-                if left_len >= 8 {
-                    return None;
-                }
-                left_vals[left_len] = parse_hex_u16(part)?;
-                left_len += 1;
-            }
-        }
-        let mut right_vals = [0u16; 8];
-        let mut right_len: usize = 0;
-        if !right.is_empty() {
-            for part in right.split(':') {
-                if right_len >= 8 {
-                    return None;
-                }
-                right_vals[right_len] = parse_hex_u16(part)?;
-                right_len += 1;
-            }
-        }
-        if left_len + right_len >= 8 {
-            return None;
-        }
-        let mut i: usize = 0;
-        while i < left_len {
-            out[i] = left_vals[i];
-            i += 1;
-        }
-        let right_start = 8 - right_len;
-        let mut j: usize = 0;
-        while j < right_len {
-            out[right_start + j] = right_vals[j];
-            j += 1;
-        }
-        Some(out)
-    } else {
-        let mut idx: usize = 0;
-        for part in s.split(':') {
-            if idx >= 8 {
-                return None;
-            }
-            out[idx] = parse_hex_u16(part)?;
-            idx += 1;
-        }
-        if idx == 8 { Some(out) } else { None }
+    // The core parser also accepts standard IPv6 literals with a dotted IPv4 tail.
+    match s.parse::<core::net::Ipv6Addr>() {
+        Ok(ip) => Some(ip.segments()),
+        Err(_) => None,
     }
 }
 
-fn parse_hex_u16(part: &str) -> Option<u16> {
-    if part.is_empty() || part.len() > 4 {
-        return None;
+fn ipv4_endpoint(host: &str) -> Option<[u8; 4]> {
+    if let Some(v6) = parse_ipv6(host) {
+        return core::net::Ipv6Addr::from(v6).to_ipv4_mapped().map(|ip| ip.octets());
     }
-    let mut val: u16 = 0;
-    for b in part.bytes() {
-        let digit: u16 = match b {
-            b'0'..=b'9' => u16::from(b - b'0'),
-            b'a'..=b'f' => u16::from(b - b'a') + 10,
-            b'A'..=b'F' => u16::from(b - b'A') + 10,
-            _ => return None,
-        };
-        val = (val << 4) | digit;
-    }
-    Some(val)
+    parse_ipv4(host)
 }
 
 /// Returns whether `host` refers to a loopback address (`localhost`, `127.0.0.0/8`, or `::1`).
@@ -1063,20 +1094,10 @@ pub fn is_cloud_metadata_host(host: &str) -> bool {
     {
         return true;
     }
-    if let Some(ip) = parse_ipv4(trimmed) {
+    if let Some(ip) = ipv4_endpoint(trimmed) {
         return ip == [169, 254, 169, 254] || ip == [169, 254, 170, 2];
     }
-    if let Some(v6) = parse_ipv6(trimmed) {
-        // AWS EC2 IPv6 IMDS: `fd00:ec2::254`
-        if v6 == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
-            return true;
-        }
-        // IPv4-mapped IPv6 `::ffff:169.254.169.254` (`0xa9fe`, `0xa9fe`)
-        if v6 == [0, 0, 0, 0, 0, 0xffff, 0xa9fe, 0xa9fe] {
-            return true;
-        }
-    }
-    false
+    parse_ipv6(trimmed) == Some([0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254])
 }
 
 /// Environment variable capability rule.
@@ -1119,8 +1140,8 @@ pub fn is_secret_looking_env(name: &str) -> bool {
         || ends_with_ascii_ci(name, "_SECRET")
         || ends_with_ascii_ci(name, "_PASSWORD")
         || ends_with_ascii_ci(name, "_PASSWD")
-        || ends_with_ascii_ci(name, "_CREDENTIAL")
-        || ends_with_ascii_ci(name, "_CREDENTIALS")
+        || name.as_bytes().windows(b"_CREDENTIAL".len())
+            .any(|part| part.eq_ignore_ascii_case(b"_CREDENTIAL"))
         || ends_with_ascii_ci(name, "_AUTH")
 }
 
@@ -1387,6 +1408,7 @@ impl<'id> CapabilityPolicy<'id> {
         rule: FsRule,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), CapError> {
+        validate_canonical_path(rule.canonical_prefix.as_str())?;
         push_unique(&mut self.fs_allow, rule, alloc)
     }
 
@@ -1396,6 +1418,7 @@ impl<'id> CapabilityPolicy<'id> {
         rule: FsRule,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), CapError> {
+        validate_canonical_path(rule.canonical_prefix.as_str())?;
         push_unique(&mut self.fs_deny, rule, alloc)
     }
 
@@ -1405,6 +1428,7 @@ impl<'id> CapabilityPolicy<'id> {
         rule: NetRule,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), CapError> {
+        rule.validate()?;
         push_unique(&mut self.net_allow, rule, alloc)
     }
 
@@ -1414,6 +1438,7 @@ impl<'id> CapabilityPolicy<'id> {
         rule: NetRule,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), CapError> {
+        rule.validate()?;
         push_unique(&mut self.net_deny, rule, alloc)
     }
 
@@ -1423,6 +1448,7 @@ impl<'id> CapabilityPolicy<'id> {
         rule: EnvRule,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), CapError> {
+        FixedName::from_env_name(rule.var_name.as_str())?;
         push_unique(&mut self.env_allow, rule, alloc)
     }
 
@@ -1432,6 +1458,7 @@ impl<'id> CapabilityPolicy<'id> {
         rule: EnvRule,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), CapError> {
+        FixedName::from_env_name(rule.var_name.as_str())?;
         push_unique(&mut self.env_deny, rule, alloc)
     }
 
@@ -1441,6 +1468,7 @@ impl<'id> CapabilityPolicy<'id> {
         rule: ProcRule,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), CapError> {
+        FixedName::from_executable(rule.executable.as_str())?;
         push_unique(&mut self.proc_allow, rule, alloc)
     }
 
@@ -1450,6 +1478,7 @@ impl<'id> CapabilityPolicy<'id> {
         rule: ProcRule,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), CapError> {
+        FixedName::from_executable(rule.executable.as_str())?;
         push_unique(&mut self.proc_deny, rule, alloc)
     }
 
@@ -1500,7 +1529,7 @@ impl<'id> CapabilityPolicy<'id> {
         // Explicit deny ALWAYS beats allow.
         for rule in self.fs_deny.as_slice() {
             if rule.access.allows(bit)
-                && path_matches_prefix_planted(canonical_path, rule.canonical_prefix.as_str(), plant)
+                && matches_validated_path(canonical_path, rule.canonical_prefix.as_str(), plant)
             {
                 return Err(FsDenyCause::ExplicitDeny);
             }
@@ -1510,7 +1539,7 @@ impl<'id> CapabilityPolicy<'id> {
         }
         for rule in self.fs_allow.as_slice() {
             if rule.access.allows(bit)
-                && path_matches_prefix_planted(canonical_path, rule.canonical_prefix.as_str(), plant)
+                && matches_validated_path(canonical_path, rule.canonical_prefix.as_str(), plant)
             {
                 return Ok(());
             }
@@ -1536,7 +1565,7 @@ impl<'id> CapabilityPolicy<'id> {
         }
         // Explicit deny ALWAYS beats allow.
         for rule in self.net_deny.as_slice() {
-            if rule.kind == kind && rule.port.contains(port) && rule.host.matches_canonical(host) {
+            if rule.kind == kind && rule.port.contains(port) && rule.host.denies(host) {
                 return Err(NetDenyCause::ExplicitDeny);
             }
         }

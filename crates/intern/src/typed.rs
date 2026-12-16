@@ -365,9 +365,10 @@ impl Records {
         let at = match self.store.entry(hash, same) {
             Entry::Found(at) => at,
             Entry::Vacant(vacant) => {
-                let (id, key) = make();
                 let len = u32::try_from(bytes.len()).expect("an interned value of 4 GiB or more");
-                vacant.insert(record_layout(bytes.len()), |to| {
+                let layout = record_layout(bytes.len());
+                let (id, key) = make();
+                vacant.insert(layout, |to| {
                     self.write(to, Head { key, id, len }, bytes)
                 })
             }

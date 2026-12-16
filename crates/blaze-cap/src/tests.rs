@@ -31,7 +31,7 @@ use crate::policy::{
 /// Unwraps a `Result<T, E>` without requiring `E: core::fmt::Debug` (zero `core::fmt`) and
 /// preserving linear `T` values without dropping them through a non-linear generic.
 #[track_caller]
-fn ok<T, E: Show>(#[blaze::consumes] res: Result<T, E>) -> T {
+pub(crate) fn ok<T, E: Show>(#[blaze::consumes] res: Result<T, E>) -> T {
     match res {
         Ok(v) => v,
         Err(e) => {
@@ -69,7 +69,7 @@ fn must_err_manifest<'id, 'a>(
 
 /// Runs `f` with a leak-checked [`Counting`] allocator wrapped in [`Erased`] + [`BrandedAlloc`],
 /// asserting zero leaked blocks on exit.
-fn run_leak_checked<R>(f: impl for<'id, 'a> FnOnce(&BrandedAlloc<'id, Alloc<'a>>) -> R) -> R {
+pub(crate) fn run_leak_checked<R>(f: impl for<'id, 'a> FnOnce(&BrandedAlloc<'id, Alloc<'a>>) -> R) -> R {
     let erased = Erased::new(Counting::new(TestHeap));
     let out = with_brand(|brand| {
         let alloc = BrandedAlloc::new(Alloc::of(&erased), brand);
@@ -937,5 +937,76 @@ fn the_oracle_catches_corrupted_blzcap_blake3_trailer() {
             |m| m.free(alloc),
         );
         assert!(falsely_accepted.policy().fs_allow.len() == 1);
+    });
+}
+
+#[test]
+fn invalid_path_prefix_cannot_turn_into_a_root_grant() {
+    run_leak_checked(|alloc| {
+        assert!(path_matches_prefix("/child", "/"));
+        assert!(!path_matches_prefix("/child", ""));
+        assert!(!path_matches_prefix("/child/../private", "/child"));
+        let mut policy = LinearGuard::new(
+            CapabilityPolicy::remote_run_default(),
+            |p: CapabilityPolicy<'_>| p.free(alloc),
+        );
+        let rule = FsRule {
+            access: FsAccess::Read,
+            canonical_prefix: crate::FixedPath::for_denial_display(""),
+        };
+        assert!(policy.allow_fs(rule, alloc).is_err());
+        ok(policy.fs_allow.try_extend_from_slice(alloc, &[rule]));
+        assert!(policy.evaluate_fs(FsAccess::Read, "/child", CapPlant::None).is_err());
+    });
+}
+
+#[test]
+fn network_denies_cover_equivalent_ip_spellings() {
+    run_leak_checked(|alloc| {
+        let mut policy = LinearGuard::new(
+            CapabilityPolicy::allow_all(),
+            |p: CapabilityPolicy<'_>| p.free(alloc),
+        );
+        policy.enforce_builtin_denies = true;
+        for host in ["::ffff:169.254.169.254", "[::ffff:169.254.170.2]", "::ffff:a9fe:aa02"] {
+            assert!(must_err(policy.evaluate_net(NetKind::Connect, host, 80, CapPlant::None))
+                == crate::policy::NetDenyCause::CloudMetadataIp);
+        }
+        for host in ["[localhost]", "example.com:80", "127.1", "0xa9fea9fe", "010.1.1.1"] {
+            assert!(FixedHost::from_host(host).is_err());
+        }
+        let malformed = CidrV4 { addr: [10, 1, 2, 3], prefix_len: 33 };
+        assert!(!malformed.contains(malformed.addr));
+        let rule = NetRule::new(NetKind::Connect, HostPattern::CidrV4(malformed), PortRange::any());
+        assert!(policy.allow_net(rule, alloc).is_err());
+        assert!(policy.deny_net(rule, alloc).is_err());
+        let subnet = ok(CidrV4::new([10, 0, 0, 0], 8));
+        assert!(subnet.intersect(malformed).is_none());
+        ok(policy.deny_net(
+            NetRule::new(NetKind::Connect, HostPattern::CidrV4(subnet), PortRange::single(80)),
+            alloc,
+        ));
+        assert!(policy.evaluate_net(NetKind::Connect, "::ffff:10.1.2.3", 80, CapPlant::None).is_err());
+        assert!(policy.evaluate_net(NetKind::Connect, "::ffff:10.1.2.3", 81, CapPlant::None).is_ok());
+        assert!(policy.evaluate_env("APP_Credentials_File").is_err());
+        ok(policy.allow_env(ok(EnvRule::new("APP_Credentials_File")), alloc));
+        assert!(policy.evaluate_env("APP_Credentials_File").is_ok());
+    });
+}
+
+#[test]
+fn root_is_a_filesystem_prefix_but_never_an_executable() {
+    run_leak_checked(|alloc| {
+        assert!(FsRule::new(FsAccess::Read, "/").is_ok());
+        assert!(ProcRule::new("/").is_err());
+        let mut policy = LinearGuard::new(
+            CapabilityPolicy::allow_all(),
+            |p: CapabilityPolicy<'_>| p.free(alloc),
+        );
+        let rule = ProcRule { executable: ok(crate::FixedName::from_name("/")) };
+        assert!(policy.allow_proc(rule, alloc).is_err());
+        assert!(policy.evaluate_proc("/").is_err());
+        assert!(policy.evaluate_proc("/bin/tool").is_ok());
+        assert!(policy.evaluate_fs(FsAccess::Read, "/", CapPlant::None).is_ok());
     });
 }

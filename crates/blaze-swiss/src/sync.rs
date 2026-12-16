@@ -160,7 +160,7 @@ pub use own::{Once, Spin, SpinGuard};
 pub use model::{Spin, SpinGuard};
 
 #[cfg(not(blaze_check))]
-#[allow(
+#[expect(
     unsafe_code,
     reason = "a cell written by one thread and read by others: each `unsafe` says what the state word orders"
 )]
@@ -337,7 +337,7 @@ mod own {
         pub fn lock(&self) -> SpinGuard<'_, T> {
             // Acquire: the last holder's writes to the value, released by its unlock.
             if !self.held.swap(true, Ordering::Acquire) {
-                return SpinGuard { lock: self };
+                return SpinGuard { lock: self, access: core::marker::PhantomData };
             }
             self.lock_contended()
         }
@@ -351,7 +351,7 @@ mod own {
                 }
                 // Acquire: as in `lock`.
                 if !self.held.swap(true, Ordering::Acquire) {
-                    return SpinGuard { lock: self };
+                    return SpinGuard { lock: self, access: core::marker::PhantomData };
                 }
                 backoff.snooze();
             }
@@ -361,6 +361,8 @@ mod own {
     /// The holder's access to a [`Spin`]'s value; dropping it unlocks.
     pub struct SpinGuard<'a, T> {
         lock: &'a Spin<T>,
+        // Deref shares &T, so sharing the guard also requires T: Sync.
+        access: core::marker::PhantomData<&'a mut T>,
     }
 
     impl<T> Deref for SpinGuard<'_, T> {
@@ -467,6 +469,25 @@ mod tests {
         assert!(cell.get().is_none());
         assert_eq!(cell.get_or_init(|| std::vec![7]).as_slice(), [7]);
         drop(Once::<Vec<u8>>::new());
+    }
+
+    #[test]
+    fn a_guard_can_only_share_a_sync_value() {
+        use core::cell::Cell;
+
+        // The second impl makes the inferred marker ambiguous if the guard is Sync.
+        trait AmbiguousIfSync<Marker> {
+            fn witness() {}
+        }
+        impl<T> AmbiguousIfSync<()> for T {}
+        impl<T: Sync> AmbiguousIfSync<u8> for T {}
+        <SpinGuard<'static, Cell<u32>> as AmbiguousIfSync<_>>::witness();
+
+        fn assert_sync<T: Sync>() {}
+        fn assert_send<T: Send>() {}
+        assert_sync::<Spin<Cell<u32>>>();
+        assert_send::<SpinGuard<'static, Cell<u32>>>();
+        assert_sync::<SpinGuard<'static, u32>>();
     }
 
     /// `Spin`'s guard (`Deref`, `DerefMut`, its release) under contention, through the backoff:

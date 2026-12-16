@@ -154,6 +154,7 @@ impl<'s, G: Grain> KeyProof<'s, G> {
 pub struct Tracked<'s, 'a, G: Grain, S: ?Sized> {
     snap: Snapshot<'s>,
     source: &'a S,
+    subject: ContentId,
     hasher: Hasher,
     reads: u32,
     _grain: PhantomData<G>,
@@ -174,7 +175,7 @@ impl<'s, 'a, G: Grain, S: ?Sized> Tracked<'s, 'a, G, S> {
     pub fn new(snap: Snapshot<'s>, source: &'a S, subject: ContentId) -> Self {
         let mut hasher = Hasher::new(G::DOMAIN);
         hasher.update(&subject.0);
-        Self { snap, source, hasher, reads: 0, _grain: PhantomData }
+        Self { snap, source, subject, hasher, reads: 0, _grain: PhantomData }
     }
 
     /// The snapshot brand this session belongs to.
@@ -220,6 +221,7 @@ impl<'s, 'a, G: Grain, S: ?Sized> Tracked<'s, 'a, G, S> {
     /// Finishes `reads_digest` and hashes `(G::DOMAIN, subject, reads_digest, reads.to_le_bytes())`
     /// into the proof's `key`.
     pub fn seal(self, subject: ContentId) -> KeyProof<'s, G> {
+        assert_eq!(self.subject, subject, "tracked subject changed before sealing");
         let reads_digest = self.hasher.finish();
         let mut key_hasher = Hasher::new(G::DOMAIN);
         key_hasher
@@ -239,11 +241,12 @@ impl<'s, 'a, G: Grain, S: ?Sized> Tracked<'s, 'a, G, S> {
 
     #[inline]
     fn record_read(&mut self, fact_tag: u16, fact_key: ContentId, answer_digest: ContentId) {
+        let next = self.reads.checked_add(1).expect("tracked read count overflowed u32");
         self.hasher
             .update(&fact_tag.to_le_bytes())
             .update(&fact_key.0)
             .update(&answer_digest.0);
-        self.reads = self.reads.checked_add(1).expect("tracked read count overflowed u32");
+        self.reads = next;
     }
 }
 
@@ -373,6 +376,30 @@ mod tests {
             proof.discard();
             out
         })
+    }
+
+    #[test]
+    #[should_panic(expected = "tracked subject changed before sealing")]
+    fn a_session_cannot_seal_another_subject() {
+        scope(|snap| {
+            let tracked = Tracked::<BodyGrain, ()>::new(snap, &(), cid(b"first"));
+            tracked.seal(cid(b"second")).discard();
+        });
+    }
+
+    #[test]
+    fn overflow_leaves_the_read_digest_unchanged() {
+        scope(|snap| {
+            let mut tracked = Tracked::<BodyGrain, ()>::new(snap, &(), cid(b"subject"));
+            tracked.reads = u32::MAX;
+            let before = tracked.hasher.finish();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                tracked.record_read(1, cid(b"fact"), cid(b"answer"));
+            }));
+            assert!(result.is_err());
+            assert_eq!(tracked.hasher.finish(), before);
+            assert_eq!(tracked.read_count(), u32::MAX);
+        });
     }
 
     #[test]

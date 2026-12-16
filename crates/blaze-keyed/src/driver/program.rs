@@ -107,7 +107,7 @@ use alloc::vec::Vec;
 use core::alloc::Allocator;
 
 use blaze_format::Aligned;
-use blaze_ids::ContentId;
+use blaze_ids::{ContentId, Hasher};
 
 use super::{
     Bodies, BodyAt, Demand, Done, Driver, Effect, Failure, Input, MakerRows, NO_UNIT, Phase, SlotState, StoreFault, TableRef, Task, TaskFailed, Waiter, Work,
@@ -458,20 +458,83 @@ impl<A: Allocator> Progs<A> {
     }
 
     pub(super) fn kept_key(&self, p: u32) -> Option<Key<ProgramManifest>> {
-        self.list.get(p as usize).and_then(|prog| prog.key)
+        self.list.get(p as usize).filter(|prog| prog.state == PState::Done).and_then(|prog| prog.key)
     }
 
     /// Program `p`'s kept manifest as a certificate found names it: what the answer places.
     pub(super) fn certified(&mut self, p: u32, key: Option<Key<ProgramManifest>>) {
         if let Some(prog) = self.list.get_mut(p as usize) {
             prog.key = key;
+            prog.state = PState::Done;
         }
+    }
+}
+
+// The image is stored under this key too. Even identical rows and linker state
+// must not share an image across different code settings.
+fn manifest_key(plan: &ProgramPlan, header: &[u8]) -> Key<ProgramManifest> {
+    let mut identity = Hasher::new("blaze-keyed program with settings");
+    identity.id(&plan.program).id(&plan.settings);
+    ProgramManifest::key(&ProgramInputs { program: identity.finish(), header, chunks: &[] })
+}
+
+fn open_code(bytes: &[u8], key: &Key<CodeRecord>) -> Result<(), RecordError> {
+    let root = record::open::<CodeRecord>(bytes, key)?;
+    root.payload.follow(bytes).map_err(RecordError::Format)?;
+    Ok(())
+}
+
+fn fits_offset(start: usize, len: usize) -> bool {
+    start.checked_add(len).is_some_and(|end| end <= u32::MAX as usize)
+}
+
+fn validate_plan_reads(reads: &[Fact]) -> Result<(), RecordError> {
+    if let Some(at) = reads.iter().position(|read| !plan_fact(&read.id)) {
+        return Err(malformed(at, "a plan read outside the crate tables and MIR"));
+    }
+    Ok(())
+}
+
+fn plan_fact(id: &ContentId) -> bool {
+    record::kind_of(id) != Some(FactKind::SpanFile)
+        && matches!(record::route(id), Ok(Route::Surface(_) | Route::Made(_)))
+}
+
+impl<A: Allocator> Prog<A> {
+    fn validate_walk(&self, rows: &[Row], gone: &[Key<PlanRecord>]) -> Result<(), TaskFailed> {
+        for row in rows {
+            let found = self.index.binary_search_by_key(&row.instance.id(), |(id, _)| *id);
+            let Ok(at) = found else {
+                return Err(TaskFailed::Refused { what: "a walk returned a row it never asked for" });
+            };
+            let inst = &self.insts[self.index[at].1 as usize];
+            if !inst.walked || inst.code_state != CState::Done || inst.code != row.code {
+                return Err(TaskFailed::Refused { what: "a walk returned a row without matching settled code" });
+            }
+            if gone.binary_search_by_key(&row.instance.id(), |key| key.id()).is_ok() {
+                return Err(TaskFailed::Refused { what: "a walk both kept and removed an instance" });
+            }
+        }
+        if let Some(parts) = kept_parts(&self.kept) {
+            for inst in self.insts.iter().filter(|inst| inst.examined) {
+                let Some(r) = inst.kept else { return Err(TaskFailed::Refused { what: "an examined plan has no kept row" }) };
+                if inst.state == IState::Settled && parts.rows[r as usize].result == inst.result {
+                    continue;
+                }
+                if rows.binary_search_by_key(&inst.key.id(), |row| row.instance.id()).is_err()
+                    && gone.binary_search_by_key(&inst.key.id(), |key| key.id()).is_err()
+                {
+                    return Err(TaskFailed::Refused { what: "a walk left a moved plan's old code in place" });
+                }
+            }
+        }
+        Ok(())
     }
 }
 
 /// A kept program's parts, from the payload a [`Prog`] holds (checked when it was read).
 fn kept_parts(kept: &Option<Aligned>) -> Option<KeptParts<'_>> {
-    kept.as_deref().and_then(|bytes| record::read_kept(bytes).ok())
+    kept.as_deref().map(|bytes| record::kept_slices(bytes).expect("got_kept validated this immutable payload"))
 }
 
 fn kept_of(kept: &Option<Aligned>) -> Kept<'_> {
@@ -502,7 +565,10 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             Step::Run(..) => self.ran.plans += 1,
             Step::RunCode(..) => self.ran.codes += 1,
             Step::SpanRun(..) => self.ran.spans += 1,
-            _ => {}
+            Step::GetKept(_) | Step::Rows(_) | Step::Probe(..) | Step::Address(..) | Step::Node(..) | Step::PutNode(..)
+            | Step::PutPlan(..) | Step::GetCode(..) | Step::PutCode(..) | Step::BodyRoot(_) | Step::BodyChunk(..)
+            | Step::SpanNode(..) | Step::SpanGet(..) | Step::SpanPutNode(..) | Step::SpanPut(..)
+            | Step::Link(_) | Step::Image(_) | Step::PutKept(_) | Step::Place(_) => {}
         }
     }
 
@@ -529,7 +595,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
                     prog.state = PState::Kept;
                     self.ready.push_back(Work::Program(Step::GetKept(p)));
                 }
-                _ => self.walk_begin(p),
+                None | Some(_) => self.walk_begin(p),
             }
             if self.done() {
                 return;
@@ -549,7 +615,9 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             Step::SpanGet(p, s) => (NO_UNIT, SpanTable::TAG, progs.list[p as usize].spans[s as usize].address.id()),
             Step::BodyRoot(u) => (u, UnitManifest::TAG, self.units[u as usize].manifest?.id()),
             Step::BodyChunk(u, f) => (u, UnitChunk::TAG, self.chunk_key(u, f)?.id()),
-            _ => return None,
+            Step::Rows(_) | Step::Probe(..) | Step::Run(..) | Step::PutNode(..) | Step::PutPlan(..) | Step::RunCode(..)
+            | Step::PutCode(..) | Step::SpanRun(..) | Step::SpanPutNode(..) | Step::SpanPut(..)
+            | Step::Link(_) | Step::Image(_) | Step::PutKept(_) | Step::Place(_) => return None,
         })
     }
 
@@ -661,6 +729,9 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
     }
 
     pub(super) fn program_give(&mut self, step: Step, input: Input<'_>) {
+        if matches!(step, Step::Run(..) | Step::RunCode(..) | Step::SpanRun(..)) != matches!(input, Input::Ran { .. }) {
+            return self.fail(Failure::Misused("a program task answer does not match its ticket"));
+        }
         if let Input::Ran { .. } = input {
             self.running -= 1;
         }
@@ -762,7 +833,9 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
                     prog.out = None;
                 }
             },
-            _ => self.fail(Failure::Misused("an answer of another form than its program effect")),
+            (_, Input::Answers { .. } | Input::Ran { .. } | Input::Put { .. } | Input::Reads { .. }
+                | Input::Linked { .. } | Input::Imaged { .. } | Input::Placed { .. }) =>
+                self.fail(Failure::Misused("an answer of another form than its program effect")),
         }
         self.program_progress();
     }
@@ -782,8 +855,13 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
                 None => self.code_run(p, i),
                 Some(bytes) => {
                     let key = self.progs.list[p as usize].insts[i as usize].code;
-                    if let Err(why) = record::open::<CodeRecord>(bytes, &key) {
+                    if let Err(why) = open_code(bytes, &key) {
                         return self.fail(Failure::Record { tag: CodeRecord::TAG, key: key.id(), why });
+                    }
+                    if M::AUDIT {
+                        self.progs.list[p as usize].insts[i as usize].audit = Some(Aligned::copy_from(bytes));
+                        self.ran.checks.audits += 1;
+                        return self.code_run(p, i);
                     }
                     self.code_settled(p, i);
                 }
@@ -806,21 +884,19 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
                     }
                 }
                 let held = Holding::Held(Aligned::copy_from(bytes));
-                match step {
-                    Step::BodyChunk(_, f) => {
-                        if let Ok(at) = self.progs.chunks.binary_search_by_key(&(u, f), |(at, _)| *at) {
-                            self.progs.chunks[at].1 = held;
-                        }
+                if let Step::BodyChunk(_, f) = step {
+                    if let Ok(at) = self.progs.chunks.binary_search_by_key(&(u, f), |(at, _)| *at) {
+                        self.progs.chunks[at].1 = held;
                     }
-                    _ => {
-                        if let Ok(at) = self.progs.roots.binary_search_by_key(&u, |(unit, _)| *unit) {
-                            self.progs.roots[at].1 = held;
-                        }
-                    }
+                } else if let Ok(at) = self.progs.roots.binary_search_by_key(&u, |(unit, _)| *unit) {
+                    self.progs.roots[at].1 = held;
                 }
                 self.bodies_moved();
             }
-            _ => self.fail(Failure::Misused("a record given to a program step that reads none")),
+            Step::Rows(_) | Step::Probe(..) | Step::Run(..) | Step::PutNode(..) | Step::PutPlan(..) | Step::RunCode(..)
+            | Step::PutCode(..) | Step::SpanRun(..) | Step::SpanPutNode(..) | Step::SpanPut(..)
+            | Step::Link(_) | Step::Image(_) | Step::PutKept(_) | Step::Place(_) =>
+                self.fail(Failure::Misused("a record given to a program step that reads none")),
         }
     }
 
@@ -841,8 +917,24 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             Ok(payload) => Aligned::copy_from(payload),
             Err(why) => return self.fail(Failure::Record { tag: ProgramManifest::TAG, key: key.id(), why }),
         };
-        if let Err(why) = record::read_kept(&payload) {
+        let plan = &self.progs.list[p as usize].plan;
+        let parts = match record::read_kept(&payload) {
+            Ok(parts) => parts,
+            Err(why) => return self.fail(Failure::Record { tag: ProgramManifest::TAG, key: key.id(), why }),
+        };
+        let wanted = manifest_key(plan, &payload);
+        if parts.program != plan.program {
+            let why = RecordError::Key { found: key.id(), wanted: wanted.id() };
             return self.fail(Failure::Record { tag: ProgramManifest::TAG, key: key.id(), why });
+        }
+        if let Err(why) = validate_plan_reads(parts.dictionary) {
+            return self.fail(Failure::Record { tag: ProgramManifest::TAG, key: key.id(), why });
+        }
+        // The last certificate may predate a settings change. Its record
+        // opened under the requested key, but neither rows nor image can be
+        // reused unless the current settings reproduce that key.
+        if wanted != key {
+            return self.walk_begin(p);
         }
         let alloc = self.alloc;
         let prog = &mut self.progs.list[p as usize];
@@ -946,7 +1038,8 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         for &r in rows.iter() {
             let row = parts.rows[r as usize];
             let mut old = Vec::with_capacity_in(row.shape_len as usize, alloc);
-            let ords = &parts.shapes[row.shape_at as usize..(row.shape_at + row.shape_len) as usize];
+            let start = row.shape_at as usize;
+            let ords = &parts.shapes[start..start + row.shape_len as usize];
             old.extend(ords.iter().map(|&ord| parts.dictionary[ord as usize].id));
             fresh.push((r, row, old));
         }
@@ -1116,7 +1209,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             }
             (IState::Idle, None) => self.try_plan(p, i),
             // On its way: answered when it settles.
-            _ => {}
+            (IState::Body | IState::Asking | IState::Getting | IState::Walking | IState::Running | IState::Putting | IState::Failed, _) => {}
         }
     }
 
@@ -1182,7 +1275,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             let address = match inst {
                 Some(inst) if inst.state == IState::Settled => inst.address,
                 Some(inst) if inst.examined || inst.walked => return None,
-                _ => {
+                None | Some(_) => {
                     let parts = parts.as_ref()?;
                     let r = parts.rows.binary_search_by(|row| row.instance.cmp(&instance.id())).ok()?;
                     parts.rows[r].plan
@@ -1207,6 +1300,9 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             return self.fail(Failure::Misused("a walk ended with rows or gone instances out of order"));
         }
         let prog = &mut self.progs.list[p as usize];
+        if let Err(failed) = prog.validate_walk(&rows, &gone) {
+            return self.program_failed(p, Failure::Task { tag: ProgramManifest::TAG, unit: NO_UNIT, failed });
+        }
         let mut out = Vec::new_in(alloc);
         changes(kept_of(&prog.kept), &rows, &gone, &mut out);
         prog.rows = rows;
@@ -1228,7 +1324,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         for span in prog.spans.iter() {
             match span.kept {
                 Some(kept) if kept.digest == span.digest => span_moved |= kept.address != span.address.id(),
-                _ => link_spans.push(SpanRecordAt { anchor: span.anchor, address: span.address }),
+                None | Some(_) => link_spans.push(SpanRecordAt { anchor: span.anchor, address: span.address }),
             }
         }
         // A kept table no row names any more: the kept manifest must stop naming it.
@@ -1237,7 +1333,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         prog.link_spans = link_spans;
         let only_spans_skipped = planted(Plant::SpanOnlyLinkSkipped) && prog.changes.is_empty();
         let link = !prog.changes.is_empty() || (!prog.link_spans.is_empty() && !only_spans_skipped);
-        if !link && let Some(parts) = kept_parts(&prog.kept) {
+        if let (false, Some(parts)) = (link, kept_parts(&prog.kept)) {
             // No row the linker holds moved, and no table: no link step. The kept manifest
             // stands unless a row's plan address moved (a fact it read moved and its result
             // stood; the address is part of the row) or a table's did: then it is filed again
@@ -1310,7 +1406,8 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
                         kept.plan = inst.address;
                     }
                     None => {
-                        let ords = &parts.shapes[row.shape_at as usize..(row.shape_at + row.shape_len) as usize];
+                        let start = row.shape_at as usize;
+                        let ords = &parts.shapes[start..start + row.shape_len as usize];
                         reads.extend(ords.iter().map(|&ord| parts.dictionary[ord as usize]));
                     }
                 }
@@ -1352,11 +1449,17 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             dictionary.extend_from_slice(reads);
         }
         dictionary.sort_unstable_by_key(|fact: &Fact| fact.id);
+        if let Some(pair) = dictionary.windows(2).find(|pair| pair[0].id == pair[1].id && pair[0].digest != pair[1].digest) {
+            return self.fail(Failure::TwoDigests { unit: NO_UNIT, id: pair[0].id });
+        }
         dictionary.dedup_by_key(|fact| fact.id);
         let mut out_rows = Vec::with_capacity_in(rows.len(), alloc);
         let (mut targets, mut shapes, mut asks) = (Vec::new_in(alloc), Vec::new_in(alloc), Vec::new_in(alloc));
         let mut posted: Vec<(u32, u32), A> = Vec::new_in(alloc);
         for (r, (row, reads, row_targets, ask)) in rows.iter().enumerate() {
+            if !fits_offset(shapes.len(), reads.len()) || !fits_offset(targets.len(), row_targets.len()) || !fits_offset(asks.len(), ask.len()) {
+                return self.fail(Failure::Misused("a program's shapes, targets or asks exceed the kept manifest's offset range"));
+            }
             let mut row = *row;
             row.shape_at = shapes.len() as u32;
             for read in reads.iter() {
@@ -1400,6 +1503,9 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             ranges[s as usize] = match shared {
                 Some((_, first)) => ranges[first as usize],
                 None => {
+                    if !fits_offset(span_reads.len(), reads.len()) {
+                        return self.fail(Failure::Misused("span reads exceed the kept manifest's offset range"));
+                    }
                     let at = span_reads.len() as u32;
                     span_reads.extend_from_slice(reads);
                     last = Some((owner, s));
@@ -1437,7 +1543,10 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
                     };
                     anchors.extend(parts.spans_of_row(r).iter().map(|&ord| parts.spans[ord as usize].anchor));
                 }
-                _ => return self.fail(Failure::Misused("a walk's row of an instance it never asked the plan of")),
+                (true, None, _) | (false, _, None) => return self.fail(Failure::Misused("a walk's row of an instance it never asked the plan of")),
+            }
+            if !fits_offset(row_spans.len(), anchors.len()) {
+                return self.fail(Failure::Misused("row spans exceed the kept manifest's offset range"));
             }
             for anchor in anchors.iter() {
                 let Ok(ord) = spans.binary_search_by(|span: &KeptSpan| span.anchor.cmp(anchor)) else {
@@ -1471,7 +1580,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             row_span_at: &row_span_at,
             linker,
         }, self.alloc);
-        let key = ProgramManifest::key(&ProgramInputs { program, header: &payload, chunks: &[] });
+        let key = manifest_key(&prog.plan, &payload);
         let bytes = record::write_opaque(&key, &payload, self.alloc);
         let prog = &mut self.progs.list[p as usize];
         prog.key = Some(key);
@@ -1832,8 +1941,8 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         let mut now = Vec::with_capacity_in(probe.len(), alloc);
         let mut host = Vec::new_in(alloc);
         for id in probe.iter() {
-            if matches!(record::route(id), Ok(Route::Asker | Route::Outside) | Err(_)) {
-                let failed = TaskFailed::Refused { what: "a plan's shape reads what its asker sees, or a late read: plans read facts crates own" };
+            if !plan_fact(id) {
+                let failed = TaskFailed::Refused { what: "a plan's shape reads outside the crate tables and MIR" };
                 let unit = self.progs.list[p as usize].insts[i as usize].unit;
                 return self.plan_failed(p, i, Failure::Task { tag: PlanRecord::TAG, unit, failed });
             }
@@ -1983,10 +2092,26 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         items.extend_from_slice(&inst.also);
         let mut given = Vec::with_capacity_in(items.len(), alloc);
         for item in items.iter() {
-            match self.mir_now(p, i, &record::mir_id(item), false) {
-                MirNow::Known { address: Some(address), .. } => given.push(BodyAt { item: *item, address }),
-                // No record: the item has no body, and the task is given none of it.
-                MirNow::Known { address: None, .. } => {}
+            let id = record::mir_id(item);
+            // A plan may be offered bodies it never reads. Don't demand them
+            // for code, even if the plan task was given them on this request.
+            let inst = &self.progs.list[p as usize].insts[i as usize];
+            let expected = if inst.state == IState::Settled {
+                let Ok(at) = inst.reads.binary_search_by_key(&id, |read| read.id) else { continue };
+                Some(inst.reads[at].digest)
+            } else {
+                None
+            };
+            match self.mir_now(p, i, &id, false) {
+                MirNow::Known { address, result } => {
+                    if expected.is_some_and(|digest| digest != result) {
+                        self.fail(Failure::TwoDigests { unit: NO_UNIT, id });
+                        return None;
+                    }
+                    if let Some(address) = address {
+                        given.push(BodyAt { item: *item, address });
+                    }
+                }
                 MirNow::Stands | MirNow::Pending => return None,
             }
             if self.done() {
@@ -2072,6 +2197,12 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             Ok(reads) => reads,
             Err(error) => return self.fail(Failure::Record { tag: PlanRecord::TAG, key: address, why: RecordError::Format(error) }),
         };
+        if let Err(why) = validate_plan_reads(reads) {
+            return self.fail(Failure::Record { tag: PlanRecord::TAG, key: address, why });
+        }
+        if let Err(error) = root.payload.follow(record) {
+            return self.fail(Failure::Record { tag: PlanRecord::TAG, key: address, why: RecordError::Format(error) });
+        }
         let same = inst.probing == Probing::Node && inst.probe.len() == reads.len() && inst.probe.iter().zip(reads).all(|(id, read)| *id == read.id);
         inst.address = address;
         inst.bytes = Some(Aligned::copy_from(record));
@@ -2122,10 +2253,10 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         };
         let (reads, result) = match (root.reads.follow(bytes), root.payload.follow(bytes), record::result_digest(root, bytes)) {
             (Ok(reads), Ok(_), Ok(result)) => (reads, result),
-            _ => return self.fail(Failure::Record { tag: PlanRecord::TAG, key: address, why: malformed(0, "a plan record's root") }),
+            (Err(_), _, _) | (_, Err(_), _) | (_, _, Err(_)) =>
+                return self.fail(Failure::Record { tag: PlanRecord::TAG, key: address, why: malformed(0, "a plan record's root") }),
         };
-        if reads.iter().any(|read| matches!(record::route(&read.id), Ok(Route::Asker | Route::Outside) | Err(_))) {
-            let why = malformed(0, "a plan read of what its asker sees, or a late read: plans read facts crates own");
+        if let Err(why) = validate_plan_reads(reads) {
             return self.fail(Failure::Record { tag: PlanRecord::TAG, key: address, why });
         }
         let inst = &mut self.progs.list[p as usize].insts[i as usize];
@@ -2170,10 +2301,16 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
 
     fn code_ran(&mut self, p: u32, i: u32, record: &[u8]) {
         let code = self.progs.list[p as usize].insts[i as usize].code;
-        if let Err(why) = record::open::<CodeRecord>(record, &code) {
+        if let Err(why) = open_code(record, &code) {
             return self.fail(Failure::Record { tag: CodeRecord::TAG, key: code.id(), why });
         }
         let inst = &mut self.progs.list[p as usize].insts[i as usize];
+        if let Some(found) = inst.audit.take() {
+            if *found != *record {
+                return self.fail(Failure::Audit { tag: CodeRecord::TAG, address: code.id(), first: super::First::Payload });
+            }
+            return self.code_settled(p, i);
+        }
         inst.code_bytes = Some(Aligned::copy_from(record));
         inst.code_state = CState::Putting;
         self.ready.push_back(Work::Program(Step::PutCode(p, i)));
@@ -2206,8 +2343,9 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         // unit's last manifest, which a request killed before it filed this kept manifest may
         // have made (module doc, "Durability").
         let against = rows && self.answered_against(p, u);
-        // Settled by its mark, against a manifest the rows read: no body of it moved.
-        if against && marked {
+        // A surface-only manifest does not cover a demanded body's dependency
+        // reads. A newer mark can name that same manifest after those reads moved.
+        if bodies == Bodies::Asked && against && marked {
             return MirNow::Stands;
         }
         match bodies {
@@ -2227,10 +2365,12 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
                 let s = unit.index[at].1;
                 let slot = &unit.slots[s as usize];
                 let (state, file, result, address) = (slot.state, slot.file, slot.result, slot.address);
-                match state {
-                    SlotState::Settled => MirNow::Known { result, address: Some(Key::from_id(address)) },
-                    _ if against => MirNow::Stands,
-                    _ => self.kept_body(u, file, text),
+                if state == SlotState::Settled {
+                    MirNow::Known { result, address: Some(Key::from_id(address)) }
+                } else if against {
+                    MirNow::Stands
+                } else {
+                    self.kept_body(u, file, text)
                 }
             }
             Bodies::NotAsked => {
@@ -2341,8 +2481,7 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
             },
         );
         match entry {
-            // Filed silent while its surface now names it: its key and file did not move, so it
-            // was not examined (driver doc, "Silent items": a flip is not yet re-examined).
+            // A named body's entry cannot be silent after reachability is reconciled.
             Ok(Some((_, address))) if address == record::SILENT => {
                 self.fail(Failure::Misused("a plan reads a body its surface names that its unit filed silent (not examined since)"));
                 MirNow::Pending
@@ -2411,5 +2550,145 @@ impl<'s, 'm, M: Memo, X: Executor, A: Allocator + Copy, W: Walker> Driver<'s, 'm
         }
         self.progs.list[p as usize].state = PState::Failed;
         self.failed_at((NO_UNIT, p), why);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::alloc::Global;
+    use blaze_format::Aligned;
+
+    use super::{CState, Driver, Failure, Key, NO_UNIT, Phase, ProgramPlan, Progs, Row, Step, ZERO, manifest_key};
+    use crate::{
+        driver::{Outcome, Plan},
+        exec::Local,
+        kind::{CodeRecord, Kind, Namespace},
+        memo::Audit,
+        program::NoWalk,
+        proof, record,
+    };
+
+    fn program() -> ProgramPlan {
+        ProgramPlan { program: ZERO, settings: ZERO, namespace: Namespace::LOCAL, last: None }
+    }
+
+    #[test]
+    fn a_mark_for_a_surface_only_manifest_cannot_prove_demanded_mir() {
+        proof::scope(|snap| {
+            let mut memo = crate::memo::RecordsOnly;
+            let id = record::mir_id(&record::StableId(blaze_ids::ContentId([1; 32])));
+            let owner = record::Owner::of_id(&id);
+            let units = [crate::driver::UnitPlan {
+                deps: &[], last: None, namespace: Namespace::LOCAL, owner, bodies: super::Bodies::NotAsked,
+            }];
+            let plan = Plan { certificate: Key::from_id(ZERO), namespace: Namespace::LOCAL, units: &units };
+            let mut driver = Driver::build(snap, &mut memo, Local { workers: 1 }, plan, &[program()], NoWalk, None, Global).unwrap();
+            driver.units[0].state = super::super::UnitState::Complete;
+            driver.units[0].marked = true;
+            driver.units[0].manifest = Some(Key::from_id(ZERO));
+            driver.progs.owners.push((owner, 0));
+            let kept = record::write_kept(&record::KeptParts {
+                program: ZERO, manifests: &[ZERO], rows: &[], targets: &[], asks: &[], shapes: &[],
+                dictionary: &[], postings: &[], posting_at: &[0], spans: &[], span_reads: &[],
+                row_spans: &[], row_span_at: &[0], linker: &[],
+            }, Global);
+            driver.progs.list[0].kept = Some(Aligned::copy_from(&kept));
+            assert!(driver.answered_against(0, 0));
+            assert!(matches!(driver.mir_now(0, super::ROWS, &id, true), super::MirNow::Pending));
+        });
+    }
+
+    #[test]
+    fn a_program_key_is_public_only_after_filing_or_certification() {
+        let mut progs = Progs::new(&[program()], Global);
+        let key = Key::from_id(record::digest(b"pending"));
+        progs.list[0].key = Some(key);
+        progs.list[0].state = super::PState::Filing;
+        assert_eq!(progs.kept_key(0), None);
+        progs.list[0].state = super::PState::Failed;
+        assert_eq!(progs.kept_key(0), None);
+        progs.certified(0, Some(key));
+        assert_eq!(progs.kept_key(0), Some(key));
+    }
+
+    #[test]
+    fn kept_offsets_cannot_wrap_at_the_wire_limit() {
+        assert!(super::fits_offset(u32::MAX as usize - 1, 1));
+        assert!(!super::fits_offset(u32::MAX as usize, 1));
+    }
+
+    #[test]
+    fn plan_cannot_publish_an_asker_relative_read() {
+        let fact = record::Fact { id: record::seen_id(), digest: ZERO };
+        assert!(super::validate_plan_reads(&[fact]).is_err());
+        let file = record::span_file_id(record::Owner([1; 8]), &ZERO);
+        assert!(!super::plan_fact(&file));
+    }
+
+    #[test]
+    fn identical_headers_with_different_settings_name_different_images() {
+        let mut plan = program();
+        let first = manifest_key(&plan, b"same");
+        plan.settings = record::digest(b"other settings");
+        assert_ne!(first, manifest_key(&plan, b"same"));
+    }
+
+    #[test]
+    fn walk_cannot_link_a_row_it_never_asked_for() {
+        let progs = Progs::new(&[program()], Global);
+        let row = Row { instance: Key::from_id(ZERO), code: Key::from_id(ZERO) };
+        assert!(progs.list[0].validate_walk(&[row], &[]).is_err());
+    }
+
+    #[test]
+    fn a_task_answer_for_a_read_cannot_decrement_running() {
+        proof::scope(|snap| {
+            let mut memo = Audit;
+            let plan = Plan { certificate: Key::from_id(ZERO), namespace: Namespace::LOCAL, units: &[] };
+            let mut driver = Driver::build(snap, &mut memo, Local { workers: 1 }, plan, &[program()], NoWalk, None, Global).unwrap();
+            let failed = super::TaskFailed::Refused { what: "unexpected answer" };
+            driver.program_give(Step::GetKept(0), super::Input::Ran { ticket: super::Ticket(0), outcome: Err(failed) });
+            assert_eq!(driver.running, 0);
+            assert!(matches!(driver.phase, Phase::Done(Outcome::Failed { why: Failure::Misused(_), .. })));
+        });
+    }
+
+    #[test]
+    fn conflicting_plan_digests_cannot_be_collapsed_into_a_dictionary() {
+        proof::scope(|snap| {
+            let mut memo = Audit;
+            let plan = Plan { certificate: Key::from_id(ZERO), namespace: Namespace::LOCAL, units: &[] };
+            let mut driver = Driver::build(snap, &mut memo, Local { workers: 1 }, plan, &[program()], NoWalk, None, Global).unwrap();
+            let id = record::digest(b"shared");
+            for digest in [record::digest(b"first"), record::digest(b"second")] {
+                let instance = Key::from_id(digest);
+                let i = driver.new_inst(0, instance, NO_UNIT, None, &[], None);
+                let prog = &mut driver.progs.list[0];
+                prog.insts[i as usize].state = super::IState::Settled;
+                prog.insts[i as usize].reads.push(record::Fact { id, digest });
+                prog.rows.push(Row { instance, code: Key::from_id(digest) });
+            }
+            driver.linked(0, &[], true);
+            assert!(matches!(driver.phase, Phase::Done(Outcome::Failed { why: Failure::TwoDigests { id: found, .. }, .. }) if found == id));
+        });
+    }
+
+    #[test]
+    fn audit_rebuilds_code_and_rejects_different_bytes_at_the_same_key() {
+        proof::scope(|snap| {
+            let mut memo = Audit;
+            let plan = Plan { certificate: Key::from_id(ZERO), namespace: Namespace::LOCAL, units: &[] };
+            let mut driver = Driver::build(snap, &mut memo, Local { workers: 1 }, plan, &[program()], NoWalk, None, Global).unwrap();
+            let i = driver.new_inst(0, Key::from_id(ZERO), NO_UNIT, None, &[], None);
+            let code = Key::<CodeRecord>::from_id(record::digest(b"template"));
+            driver.progs.list[0].insts[i as usize].code = code;
+            let found = Aligned::copy_from(&record::write_opaque(&code, b"old", Global));
+            driver.program_got(Step::GetCode(0, i), Some(&found));
+            assert_eq!(driver.progs.list[0].insts[i as usize].code_state, CState::Running);
+            let made = Aligned::copy_from(&record::write_opaque(&code, b"new", Global));
+            driver.code_ran(0, i, &made);
+            assert!(matches!(driver.phase, Phase::Done(Outcome::Failed { why: Failure::Audit { tag, address, .. }, .. })
+                if tag == CodeRecord::TAG && address == code.id()));
+        });
     }
 }

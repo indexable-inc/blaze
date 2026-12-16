@@ -93,6 +93,16 @@ mod threads {
         hands_over_once(move |value| queue.push(value), move || theirs.pop());
     }
 
+    #[test]
+    fn impossible_ring_capacity_returns_overflow_before_rounding_the_lap() {
+        for cap in [usize::MAX / 2 + 1, usize::MAX] {
+            assert!(matches!(
+                ArrayQueue::<(), _>::try_new_in(cap, heap().shared()),
+                Err(blaze_own::AllocFailure::CapacityOverflow { additional, .. }) if additional == cap
+            ));
+        }
+    }
+
     /// A full ring hands the value back, its length counts what it holds, and a drop drops
     /// what is left.
     #[test]
@@ -111,6 +121,63 @@ mod threads {
         assert_eq!(queue.push(Arc::clone(&kept)), Ok(()));
         drop(queue);
         assert_eq!(Arc::strong_count(&kept), 1, "the drop dropped the value left in it");
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn closed_snapshots_reopen_after_unwind_and_normal_drop() {
+        use core::sync::atomic::Ordering;
+        use std::panic::catch_unwind;
+
+        let snapshots = crate::Snapshots::new();
+        let mut pin = snapshots.pin();
+        assert!(pin.try_close());
+        let result = catch_unwind(move || {
+            let _closed = pin;
+            panic!("unwind with admission closed");
+        });
+        assert!(result.is_err());
+        assert_eq!(snapshots.0.load(Ordering::Acquire), 0);
+
+        let mut next = snapshots.pin();
+        assert!(next.try_close());
+        drop(next);
+        assert_eq!(snapshots.0.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn a_panicking_drop_leaves_no_values_in_a_wrapped_ring_or_later_blocks() {
+        use core::cell::Cell;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        struct Item<'a>(&'a Cell<usize>, usize);
+        impl Drop for Item<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() * 10 + self.1);
+                if self.1 == 2 {
+                    panic!("second item");
+                }
+            }
+        }
+
+        let order = Cell::new(0);
+        let ring = ArrayQueue::new_in(3, heap().shared());
+        for i in 1..=3 {
+            assert!(ring.push(Item(&order, i)).is_ok());
+        }
+        drop(ring.pop().expect("first item"));
+        assert!(ring.push(Item(&order, 4)).is_ok());
+        assert!(catch_unwind(AssertUnwindSafe(|| drop(ring))).is_err());
+        assert_eq!(order.get(), 1234);
+
+        order.set(0);
+        let segments = SegQueue::<_, _, 2>::new_in(heap().shared());
+        for i in 1..=5 {
+            segments.push(Item(&order, i));
+        }
+        assert!(catch_unwind(AssertUnwindSafe(|| drop(segments))).is_err());
+        assert_eq!(order.get(), 12345);
     }
 
     /// Its length across blocks, and a drop drops what is left in every block.

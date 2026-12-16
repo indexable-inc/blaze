@@ -133,9 +133,10 @@ pub(crate) fn insertion<E: Copy, W: Word>(v: &mut [E], key: impl Fn(&E) -> W) {
         let k = key(&x);
         let mut j = i;
         while j > 0 && key(&v[j - 1]) > k {
-            v[j] = v[j - 1];
             j -= 1;
         }
+        // Finish every fallible image lookup before opening a gap.
+        v.copy_within(j..i, j + 1);
         v[j] = x;
     }
 }
@@ -150,6 +151,36 @@ fn starts(counts: &[usize; 256]) -> [usize; 256] {
         sum += count;
     }
     starts
+}
+
+/// Keep the last complete pass until the next pass finishes. If a key lookup
+/// panics while overwriting the input, scratch still holds a full permutation.
+struct Scatter<E: Copy> {
+    home: *mut E,
+    len: usize,
+    src: *mut E,
+    dst: *mut E,
+}
+
+impl<E: Copy> Scatter<E> {
+    /// # Safety
+    /// `scratch` is writable for `home.len()` elements, disjoint from `home`
+    /// and both buffers are exclusively available until the scatter is dropped.
+    unsafe fn new(input: &mut [E], scratch: *mut E) -> Self {
+        let len = input.len();
+        let home = input.as_mut_ptr();
+        Self { home, len, src: home, dst: scratch }
+    }
+}
+
+impl<E: Copy> Drop for Scatter<E> {
+    fn drop(&mut self) {
+        if self.src != self.home {
+            // SAFETY: the pointers trade places only after every destination
+            // slot is written. The source here is the disjoint scratch.
+            unsafe { ptr::copy_nonoverlapping(self.src, self.home, self.len) };
+        }
+    }
 }
 
 /// Stable least-significant-digit radix sort of `v` by `key`, one scatter pass per digit of
@@ -175,9 +206,10 @@ pub(crate) unsafe fn lsd<E: Copy, W: Word>(
     for e in v.iter() {
         counts[key(e).digit(usize::from(first))] += 1;
     }
-    let home = v.as_mut_ptr();
-    let (mut src, mut dst) = (home, scratch);
+    // SAFETY: the scratch contract above.
+    let mut pass_buf = unsafe { Scatter::new(v, scratch) };
     for (pass, &at) in digits.iter().enumerate() {
+        let (src, dst) = (pass_buf.src, pass_buf.dst);
         let at = usize::from(at);
         let mut next = starts(&counts);
         let mut following = [0usize; 256];
@@ -210,12 +242,7 @@ pub(crate) unsafe fn lsd<E: Copy, W: Word>(
             }
         }
         counts = following;
-        (src, dst) = (dst, src);
-    }
-    if src != home {
-        // SAFETY: `src` is `scratch`, holding the `n` sorted values; `home` is `v`'s `n`
-        // slots; they do not overlap (the contract).
-        unsafe { ptr::copy_nonoverlapping(src, home, n) };
+        (pass_buf.src, pass_buf.dst) = (dst, src);
     }
 }
 
@@ -232,10 +259,11 @@ pub(crate) unsafe fn lsd_bytes<E: Copy>(
     byte: impl Fn(&E, usize) -> u8,
 ) {
     let n = v.len();
-    let home = v.as_mut_ptr();
-    let (mut src, mut dst) = (home, scratch);
+    // SAFETY: the scratch contract above.
+    let mut pass_buf = unsafe { Scatter::new(v, scratch) };
     let mut skipped_one = false;
     for at in 0..bytes {
+        let (src, dst) = (pass_buf.src, pass_buf.dst);
         let mut counts = [0usize; 256];
         for i in 0..n {
             // SAFETY: `i < n`, and `src` holds `n` initialized values.
@@ -251,17 +279,14 @@ pub(crate) unsafe fn lsd_bytes<E: Copy>(
         let mut next = starts(&counts);
         for i in 0..n {
             // SAFETY: as in `lsd`.
-            let e = unsafe { src.add(i).read() };
-            let d = usize::from(byte(&e, at));
+            let e = unsafe { src.add(i) };
+            // SAFETY: the previous pass initialized every source slot.
+            let d = usize::from(byte(unsafe { &*e }, at));
             // SAFETY: as in `lsd`: `byte` is pure, so each run holds what it counted.
-            unsafe { dst.add(next[d]).write(e) };
+            unsafe { ptr::copy_nonoverlapping(e, dst.add(next[d]), 1) };
             next[d] += 1;
         }
-        (src, dst) = (dst, src);
-    }
-    if src != home {
-        // SAFETY: as in `lsd`.
-        unsafe { ptr::copy_nonoverlapping(src, home, n) };
+        (pass_buf.src, pass_buf.dst) = (dst, src);
     }
 }
 
@@ -314,20 +339,14 @@ fn partition<T: Copy, W: Word>(
         }
         for b in 0..256 {
             while heads[b] < ends[b] {
-                // SAFETY: `heads[b] < ends[b] <= n`.
-                let mut x = unsafe { *v.get_unchecked(heads[b]) };
-                let mut d = key(&x).digit(at);
+                // Keep the displaced element in the slice across key calls,
+                // including a panic partway through a cycle.
+                let mut d = key(&v[heads[b]]).digit(at);
                 while d != b {
-                    // SAFETY: bucket `d` still has an unplaced slot, so `heads[d] < ends[d]
-                    // <= n`: its count is the number of keys with digit `d`, of which fewer
-                    // than all are placed while `x` (one of them) is not, and `key` is pure.
-                    let slot = unsafe { v.get_unchecked_mut(heads[d]) };
+                    v.swap(heads[b], heads[d]);
                     heads[d] += 1;
-                    core::mem::swap(&mut x, slot);
-                    d = key(&x).digit(at);
+                    d = key(&v[heads[b]]).digit(at);
                 }
-                // SAFETY: `heads[b] < ends[b] <= n`, checked by the loop.
-                unsafe { *v.get_unchecked_mut(heads[b]) = x };
                 heads[b] += 1;
             }
         }

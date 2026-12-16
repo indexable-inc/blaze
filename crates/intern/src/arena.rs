@@ -130,31 +130,17 @@ impl Table {
     /// Lock-free lookup: the value with `hash` that `matches`, probing groups from the hash's home
     /// until one with an empty slot.
     #[inline]
-    fn find(&self, hash: u64, matches: impl FnMut(NonNull<u8>) -> bool) -> Option<NonNull<u8>> {
-        self.find_with(hash, Ordering::Acquire, matches)
-    }
-
-    /// Lookup while holding the shard's exclusive [`InsertLock`]: the lock acquisition already
-    /// synchronizes with every prior insert on this shard, so `Relaxed` control-word loads suffice.
-    #[inline]
-    fn find_locked(&self, hash: u64, matches: impl FnMut(NonNull<u8>) -> bool) -> Option<NonNull<u8>> {
-        self.find_with(hash, Ordering::Relaxed, matches)
-    }
-
-    #[inline]
-    fn find_with(
+    fn probe(
         &self,
         hash: u64,
-        order: Ordering,
         mut matches: impl FnMut(NonNull<u8>) -> bool,
-    ) -> Option<NonNull<u8>> {
+    ) -> Result<NonNull<u8>, swiss::At<GROUP>> {
         let ctrl = |at: usize| {
             crate::table::probes::count();
-            Ctrl::<GROUP>(self.groups[at].ctrl.load(order))
+            Ctrl::<GROUP>(self.groups[at].ctrl.load(Ordering::Acquire))
         };
-        swiss::find(hash, swiss::tag(hash), self.groups.len(), ctrl, |at| {
-            // Relaxed: either the tag's `Acquire` above or the caller's exclusive `InsertLock`
-            // ordered the slot's writes before us; only tags published in the loaded word match.
+        swiss::find_or_vacant(hash, swiss::tag(hash), self.groups.len(), ctrl, |at| {
+            // Acquire on the tag orders the slot's writes before this load.
             let value = NonNull::new(self.groups[at.group].values[at.slot].load(Ordering::Relaxed))
                 .expect("a published slot holds a value");
             matches(value).then_some(value)
@@ -218,7 +204,10 @@ impl Store {
         hash: u64,
         matches: impl FnMut(NonNull<u8>) -> bool,
     ) -> Option<NonNull<u8>> {
-        self.tables[self.shard(hash)].load(Ordering::Acquire)?.find(hash, matches)
+        match self.tables[self.shard(hash)].load(Ordering::Acquire)?.probe(hash, matches) {
+            Ok(value) => Some(value),
+            Err(_) => None,
+        }
     }
 
     /// The value with `hash` that `matches`, or the shard locked to insert it. `matches` is
@@ -230,20 +219,30 @@ impl Store {
     ) -> Entry<'_> {
         let shard = self.shard(hash);
         let slot = &self.tables[shard];
-        if let Some(table) = slot.load(Ordering::Acquire)
-            && let Some(found) = table.find(hash, &mut matches)
-        {
-            return Entry::Found(found);
+        loop {
+            // Eq can itself intern into this shard. Run it outside the writer lock.
+            let miss = match slot.load(Ordering::Acquire) {
+                Some(table) => match table.probe(hash, &mut matches) {
+                    Ok(found) => return Entry::Found(found),
+                    Err(at) => Some((table, at)),
+                },
+                None => None,
+            };
+            let state = self.writers[shard].lock();
+            // Earlier groups were full and never change. Only growth or a change to
+            // the first non-full group can invalidate this miss. Tables are never reused.
+            let unchanged = match (miss, slot.load(Ordering::Relaxed)) {
+                (None, None) => true,
+                (Some((old, at)), Some(current)) => {
+                    core::ptr::eq(old, current)
+                        && current.groups[at.group].ctrl.load(Ordering::Relaxed) == at.ctrl.0
+                }
+                (None, Some(_)) | (Some(_), None) => false,
+            };
+            if unchanged {
+                return Entry::Vacant(Vacant { table: slot, state, hash });
+            }
         }
-        let state = self.writers[shard].lock();
-        // Another thread may have inserted it between the look above and the lock. Under the
-        // shard's exclusive lock, only prior lock holders wrote `slot` and its control words.
-        if let Some(table) = slot.load(Ordering::Relaxed)
-            && let Some(found) = table.find_locked(hash, &mut matches)
-        {
-            return Entry::Found(found);
-        }
-        Entry::Vacant(Vacant { table: slot, state, hash })
     }
 
     /// How many values the store holds.
@@ -260,30 +259,27 @@ impl Store {
 
 impl Vacant<'_> {
     /// Allocates `layout` in the shard's arena, has `write` initialize it and publishes it.
-    pub(crate) fn insert(mut self, layout: Layout, write: impl FnOnce(NonNull<u8>)) -> NonNull<u8> {
-        let at = self.state.bump.alloc(layout);
+    pub(crate) fn insert(self, layout: Layout, write: impl FnOnce(NonNull<u8>)) -> NonNull<u8> {
+        // Locals drop before parameters. On allocation failure unlock before dropping
+        // the captured value in `write`, whose destructor may intern into this shard.
+        let mut vacant = self;
+        // Growth can fail. Finish it before moving a value or publishing its ID column slot.
+        let table = vacant.table_for_one_more();
+        let at = vacant.state.bump.alloc(layout);
         write(at);
-        self.publish(at);
+        table.put(vacant.hash, at.as_ptr(), Ordering::Release);
+        vacant.state.len += 1;
         at
-    }
-
-    /// Publishes `value`, initialized by `insert` and never moved or freed, as everything
-    /// [`Store::find`] hands out is.
-    fn publish(mut self, value: NonNull<u8>) {
-        let table = self.table_for_one_more();
-        table.put(self.hash, value.as_ptr(), Ordering::Release);
-        self.state.len += 1;
     }
 
     /// The table to insert one more value into, at most half full after it.
     fn table_for_one_more(&mut self) -> &'static Table {
         // Relaxed: `self.state` holds the shard's exclusive lock, the only writer to `self.table`.
         let current = self.table.load(Ordering::Relaxed);
-        let capacity = current.map_or(0, Table::capacity);
-        if let Some(table) = current
-            && (self.state.len + 1) * 2 <= capacity
-        {
-            return table;
+        if let Some(table) = current {
+            if self.state.len < table.capacity() / 2 {
+                return table;
+            }
         }
         let groups = current.map_or(FIRST_GROUPS, |table| table.groups.len() * 2);
         let grown = Table::new(groups);
@@ -322,7 +318,7 @@ mod lock {
     use crate::sync::{Lock, LockGuard};
 
     /// The lock a shard's writers take to look again for a value and insert it. It is held
-    /// only for that: the caller's `Eq` against the shard's values, one bump allocation, the
+    /// only for that: validation of a miss, table growth, one bump allocation, the
     /// value's write and the slot's publication. Nothing called under it reaches a query or
     /// another lock, so it can't be held across a query call; a reader never takes it.
     ///
@@ -339,8 +335,12 @@ mod lock {
         }
 
         pub(super) fn lock(&self) -> Locked<'_> {
-            // A panic under the lock (in a caller's `Eq`) leaves the shard as it was.
             Locked(self.0.lock())
+        }
+
+        #[cfg(all(test, not(blaze_check)))]
+        pub(super) fn is_unlocked(&self) -> bool {
+            self.0.try_lock().is_some()
         }
     }
 
@@ -592,6 +592,73 @@ mod tests {
                 // and written by no one else.
                 .insert(Layout::new::<u64>(), |to| unsafe { to.cast::<u64>().write(value) }),
         }
+    }
+
+    #[test]
+    fn reentrant_comparison_invalidates_a_miss() {
+        let store = Store::new();
+        intern(&store, 7, 1);
+        let mut nested = None;
+        let found = store.entry(7, |at| {
+            assert!(store.writers[store.shard(7)].is_unlocked());
+            if nested.is_none() {
+                nested = Some(intern(&store, 7, 2));
+            }
+            read(at) == 2
+        });
+        match found {
+            Entry::Found(at) => assert_eq!(Some(at), nested),
+            Entry::Vacant(_) => panic!("nested insert missed"),
+        }
+        assert_eq!(store.len(), 2);
+    }
+
+    #[test]
+    fn failed_allocation_unlocks_before_dropping_the_value() {
+        struct OnDrop<'a>(&'a InsertLock, &'a core::cell::Cell<bool>);
+        impl Drop for OnDrop<'_> {
+            fn drop(&mut self) {
+                self.1.set(self.0.is_unlocked());
+            }
+        }
+
+        let store = Store::new();
+        let unlocked = core::cell::Cell::new(false);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let value = OnDrop(&store.writers[store.shard(7)], &unlocked);
+            let Entry::Vacant(vacant) = store.entry(7, |_| false) else {
+                panic!("expected a miss");
+            };
+            let oversized = Layout::from_size_align(isize::MAX as usize, 1).unwrap();
+            vacant.insert(oversized, move |_| drop(value));
+        }));
+        assert!(result.is_err());
+        assert!(unlocked.get());
+        assert_eq!(store.len(), 0);
+    }
+
+    #[test]
+    fn growth_precedes_initialization_and_unwind_keeps_the_slot_empty() {
+        let store = Store::new();
+        for n in 0..7 {
+            intern(&store, 7, n);
+        }
+        let mut grown = false;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let Entry::Vacant(vacant) = store.entry(7, |_| false) else {
+                panic!("expected a miss");
+            };
+            vacant.insert(Layout::new::<u64>(), |_| {
+                let table = store.tables[store.shard(7)].load(Ordering::Acquire).unwrap();
+                grown = table.groups.len() == FIRST_GROUPS * 2;
+                panic!("initializer failed");
+            });
+        }));
+        assert!(result.is_err());
+        assert!(grown);
+        assert_eq!(store.len(), 7);
+        assert_eq!(read(intern(&store, 7, 7)), 7);
+        assert_eq!(store.len(), 8);
     }
 
     #[test]

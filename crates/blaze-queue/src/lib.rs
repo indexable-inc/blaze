@@ -1,4 +1,4 @@
-//! blaze's lock-free queues (AGENTS.md rule standard-structures), the one home of each:
+//! blaze's concurrent queues (AGENTS.md rule standard-structures), the one home of each:
 //!
 //! - [`ArrayQueue`]: bounded, many producers and many consumers, a ring of slots each with a
 //!   stamp (Vyukov's bounded queue, as `crossbeam-queue`'s). A push or a pop is one
@@ -15,8 +15,9 @@
 //! or state and taken by an `Acquire` load of it, and a block is linked and published with
 //! `Release` and found with `Acquire`.
 //!
-//! Neither blocks: a waiting receiver is a channel's (`blaze_core::chan` in blaze-core,
-//! which wraps these). A crate of its own, below blaze-core, so that every crate that hands a
+//! Both use bounded waits for publication and for outstanding cursor snapshots at
+//! counter rollover or before retiring a segment. A waiting receiver is a channel's
+//! (`blaze_core::chan` in blaze-core, which wraps these). A crate of its own, below blaze-core, so that every crate that hands a
 //! value between threads (the allocator's, the launcher's runtime) has the same two.
 //!
 //! Memory: each queue is generic over its allocator `A` with no default (D170 C1), named at
@@ -46,9 +47,9 @@
 // workspace (listed above) port to `new_in`.
 #![blaze::trust(
     unsafe,
-    reason = "lock-free queues: a slot's value is written by the one push its stamp or state gives the slot to and read by the one pop it then gives it to, and a block is freed by the one reader the slots' bits name last"
+    reason = "a slot's value is written by the one push its stamp or state gives the slot to and read by the one pop it then gives it to, and a block is freed by the one reader the slots' bits name last"
 )]
-#![allow(
+#![expect(
     unsafe_code,
     reason = "a slot's value is reached through its stamp or state: each `unsafe` says what orders it"
 )]
@@ -66,6 +67,95 @@ mod sync;
 mod tests;
 
 pub use self::{array::ArrayQueue, seg::SegQueue};
+
+use sync::atomic::{AtomicUsize, Ordering};
+use blaze_spin::SpinWait;
+
+/// A delayed CAS must never see its index recycled with a different slot stamp
+/// or block pointer. Count snapshots on each end separately. Before recycling
+/// an index (or retiring a block inspected before CAS), close admission and
+/// drain older snapshots. No allocation or user code runs under a snapshot.
+struct Snapshots(AtomicUsize);
+
+const CLOSED: usize = 1 << (usize::BITS - 1);
+
+struct Snapshot<'a> {
+    state: &'a AtomicUsize,
+    release: usize,
+}
+
+impl Snapshots {
+    const fn new() -> Self {
+        Self(AtomicUsize::new(0))
+    }
+
+    fn pin(&self) -> Snapshot<'_> {
+        loop {
+            let count = self.0.load(Ordering::Relaxed);
+            if count >= CLOSED - 1 {
+                SpinWait::until("queue snapshots to reopen", || {
+                    self.0.load(Ordering::Relaxed) < CLOSED - 1
+                });
+            } else if self.0.compare_exchange_weak(
+                count, count + 1, Ordering::Acquire, Ordering::Relaxed,
+            ).is_ok() {
+                return Snapshot { state: &self.0, release: 1 };
+            }
+        }
+    }
+}
+
+impl Snapshot<'_> {
+    /// A competing closer must release its own pin and retry from a fresh index.
+    fn try_close(&mut self) -> bool {
+        if self.state.fetch_or(CLOSED, Ordering::AcqRel) & CLOSED != 0 {
+            return false;
+        }
+        self.release = CLOSED + 1;
+        SpinWait::until("older queue snapshots", || {
+            self.state.load(Ordering::Acquire) == CLOSED + 1
+        });
+        true
+    }
+}
+
+impl Drop for Snapshot<'_> {
+    fn drop(&mut self) {
+        // Also reopens admission if the bounded wait unwinds.
+        #[cfg(not(blaze_check))]
+        self.state.fetch_sub(self.release, Ordering::Release);
+        #[cfg(blaze_check)]
+        {
+            let mut count = self.state.load(Ordering::Relaxed);
+            loop {
+                match self.state.compare_exchange_weak(
+                    count,
+                    count - self.release,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(now) => count = now,
+                }
+            }
+        }
+    }
+}
+
+/// Both queues advance their cleanup cursor before calling user code. If a destructor
+/// panics, resume once at the next value while the queue and its allocator are still live.
+fn drain_on_unwind(mut drain: impl FnMut()) {
+    struct Resume<'a, F: FnMut()>(&'a mut F);
+    impl<F: FnMut()> Drop for Resume<'_, F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+
+    let guard = Resume(&mut drain);
+    (guard.0)();
+    core::mem::forget(guard);
+}
 
 /// The owning iterators, as crossbeam's queues have them.
 pub mod iter {

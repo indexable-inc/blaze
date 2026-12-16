@@ -52,7 +52,7 @@ fn overlay_key() -> SipKey {
 /// The alignment of every value's bytes (a [`Records`] header's).
 pub(crate) const MAX_ALIGN: usize = 16;
 
-/// Cache-line-isolated ID counter so `fetch_add(1)` on new symbol inserts never invalidates
+/// Cache-line-isolated ID counter so reserving a new symbol ID never invalidates
 /// read-mostly fields (`overlay` SipKey, `first`, `shape`, `records`) across worker cores.
 #[repr(align(128))]
 struct PaddedAtomicU32(AtomicU32);
@@ -74,7 +74,7 @@ impl Table {
     /// the caller resolves compiled-in IDs `1..first` through a compile-time PHF (`symbols::COMPILED`)
     /// before touching the overlay, avoiding startup SipHash/insert churn and dead table entries.
     pub(crate) fn new_overlay_only(shape: Shape) -> Table {
-        let first = shape.statics + 1;
+        let first = shape.statics.checked_add(1).expect("too many compiled-in values");
         Table {
             first,
             records: Records::new(first),
@@ -102,7 +102,12 @@ impl Table {
     /// The ID of `bytes`, made if it has none.
     pub(crate) fn intern(&self, bytes: &[u8]) -> u32 {
         let hash = self.overlay.hash(bytes);
-        self.records.intern(hash, bytes, || (self.take_id(), (self.shape.key)(bytes))).id()
+        self.records
+            .intern(hash, bytes, || {
+                let key = (self.shape.key)(bytes);
+                (self.take_id(), key)
+            })
+            .id()
     }
 
     /// The ID of `bytes`, if it has one.
@@ -111,9 +116,16 @@ impl Table {
     }
 
     fn take_id(&self) -> u32 {
-        let id = self.next.0.fetch_add(1, Ordering::Relaxed);
-        assert!(id < u32::MAX, "more than 2^32 - 2 values interned in one table");
-        id
+        // This counter only reserves IDs. Records publishes their contents separately.
+        // Leave MAX in place even if a caller catches the exhaustion panic.
+        let mut id = self.next.0.load(Ordering::Relaxed);
+        loop {
+            let next = id.checked_add(1).expect("more than 2^32 - 2 values interned in one table");
+            match self.next.0.compare_exchange_weak(id, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return id,
+                Err(actual) => id = actual,
+            }
+        }
     }
 
     /// The bytes of `id`, `None` when it names no value: never made.

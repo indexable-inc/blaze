@@ -85,10 +85,18 @@ pub struct StrChoice {
     pub symbols: usize,
 }
 
+/// A flat column also needs an initial zero in its u32-counted offsets.
+fn offset_count(rows: usize) -> Result<usize, EncError> {
+    let what = "a string column's offset count";
+    let count = rows.checked_add(1).ok_or(EncError::TooLong { what, len: rows })?;
+    len32(count, what)?;
+    Ok(count)
+}
+
 /// Each string's end, from a 0 before the first.
 fn ends<'a>(strs: &[&[u8]]) -> Result<LinearGuard<Vec<u64>, impl FnOnce(Vec<u64>)>, EncError>
 using alloc: Alloc<'a> {
-    let mut ends = super::scratch(strs.len() + 1)?;
+    let mut ends = super::scratch(offset_count(strs.len())?)?;
     let mut at = 0u64;
     ends.push(0);
     for s in strs {
@@ -119,6 +127,12 @@ fn fsst_estimate(strs: &[&[u8]]) -> Result<(Table, usize), EncError> using alloc
         if raw >= fsst::SAMPLE {
             break;
         }
+        // Bound the encoded sample as well as the training pass. Empty
+        // strings consume no byte budget and need no scratch slots.
+        let s = &s[..s.len().min(fsst::SAMPLE - raw)];
+        if s.is_empty() {
+            continue;
+        }
         sample.try_reserve(1)?;
         sample.push(s);
         raw += s.len();
@@ -144,11 +158,11 @@ fn write_plain(
     strs: &[&[u8]],
     #[blaze::consumes] out: &mut Vec<u8>,
 ) -> Result<(), EncError> using alloc: Alloc<'_> {
+    let ends = ends(strs)?;
     out.put(&[KIND_PLAIN])?;
     out.put(&len32(strs.len(), "a string column")?.to_le_bytes())?;
     let size_at = out.len();
     out.put(&[0; 4])?;
-    let ends = ends(strs)?;
     let offsets = encode_ints(&ends, IntPolicy::CONSTANT, out)?;
     patch32(out, size_at, len32(offsets.bytes, "a string column's offsets")?);
     for s in strs {
@@ -162,8 +176,8 @@ fn write_fsst(
     table: &Table,
     #[blaze::consumes] out: &mut Vec<u8>,
 ) -> Result<(), EncError> using alloc: Alloc<'_> {
+    let mut ends = super::scratch(offset_count(strs.len())?)?;
     let mut codes = super::scratch(0)?;
-    let mut ends = super::scratch(strs.len() + 1)?;
     ends.push(0u64);
     for s in strs {
         table.encode(s, &mut codes)?;
@@ -188,6 +202,7 @@ pub fn encode_strs(
     #[blaze::consumes] out: &mut Vec<u8>,
 ) -> Result<StrChoice, EncError>
 using alloc: Alloc<'_> {
+    let count = len32(strs.len(), "a string column")?;
     let start = out.len();
     let codes_policy = IntPolicy { max_get: policy.max_get, dict: DictUse::Never, only: None };
     let wants_dict = !matches!(policy.only, Some(StrScheme::Plain | StrScheme::Fsst));
@@ -239,7 +254,7 @@ using alloc: Alloc<'_> {
         }
         StrScheme::DictPlain | StrScheme::DictFsst => {
             out.put(&[KIND_DICT])?;
-            out.put(&len32(strs.len(), "a string column")?.to_le_bytes())?;
+            out.put(&count.to_le_bytes())?;
             let size_at = out.len();
             out.put(&[0; 4])?;
             let inner_at = out.len();
@@ -378,7 +393,7 @@ impl<'a> StrView<'a> {
     pub fn len(&self) -> usize {
         match self {
             StrView::Flat(flat) => flat.len(),
-            StrView::Dict { codes, .. } => codes.len(),
+            StrView::Dict { strings, codes } => if strings.len() == 0 { 0 } else { codes.len() },
         }
     }
 
@@ -388,27 +403,71 @@ impl<'a> StrView<'a> {
 
     /// Which string of a flat column row `i` is.
     #[inline(always)]
-    fn row(&self, i: usize) -> (&Flat<'a>, usize) {
+    fn row(&self, i: usize) -> Option<(&Flat<'a>, usize)> {
+        // A public Dict can pair empty strings or empty codes with nonempty data.
+        if i >= self.len() {
+            return None;
+        }
         match self {
-            StrView::Flat(flat) => (flat, i),
+            StrView::Flat(flat) => Some((flat, i)),
             StrView::Dict { strings, codes } => {
                 let code = usize::try_from(codes.get(i)).unwrap_or(usize::MAX).min(strings.len().saturating_sub(1));
-                (strings, code)
+                Some((strings, code))
             }
         }
     }
 
     /// The buffer [`StrView::get`] of row `i` may need: 0 for plain bytes, which are borrowed.
     pub fn need(&self, i: usize) -> usize {
-        let (flat, row) = self.row(i);
-        flat.need(row)
+        self.row(i).map_or(0, |(flat, row)| flat.need(row))
     }
 
     /// String `i` (below `len`): borrowed from the column when it is plain, else decoded into
     /// `buf` (at least [`StrView::need`] long).
     #[inline(always)]
     pub fn get<'b>(&'b self, i: usize, buf: &'b mut [u8]) -> Result<&'b [u8], EncError> {
-        let (flat, row) = self.row(i);
+        let (flat, row) = self.row(i)
+            .ok_or(EncError::Corrupt { what: "a row without a string", at: 1 })?;
         flat.get(row, buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EncError, Flat, IntPolicy, IntView, StrView, encode_ints, fsst, fsst_estimate, write_fsst};
+    use crate::enc::tests::{buffer, global};
+
+    #[test]
+    fn the_initial_offset_must_fit_the_count() {
+        let limit = blaze_int::idx(u32::MAX);
+        assert_eq!(super::offset_count(limit - 1), Ok(limit));
+        assert!(matches!(super::offset_count(limit), Err(EncError::TooLong { .. })));
+    }
+
+    #[test]
+    fn a_single_large_string_cannot_extend_the_sample() {
+        let mut bytes = alloc::vec![b'a'; 2 * fsst::SAMPLE];
+        let estimate = |s: &[u8]| {
+            with alloc = global() { fsst_estimate(&[s]) }.expect("a bounded sample").1
+        };
+        let size = estimate(&bytes);
+        bytes[fsst::SAMPLE..].fill(b'z');
+        assert_eq!(estimate(&bytes), size);
+    }
+
+    #[test]
+    fn a_dictionary_with_no_strings_refuses_its_codes() {
+        let mut data = buffer();
+        let mut rows = buffer();
+        with alloc = global() {
+            write_fsst(&[], &fsst::Table::empty(), &mut *data).expect("empty strings");
+            encode_ints(&[0], IntPolicy::CONSTANT, &mut *rows).expect("one code");
+        };
+        let (strings, _) = Flat::open(&data, 0).expect("empty strings");
+        let codes = IntView::open(&rows).expect("one code");
+        let view = StrView::Dict { strings, codes };
+        assert!(view.is_empty());
+        assert_eq!(view.need(0), 0);
+        assert!(matches!(view.get(0, &mut []), Err(EncError::Corrupt { .. })));
     }
 }

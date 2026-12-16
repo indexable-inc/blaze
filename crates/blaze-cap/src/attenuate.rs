@@ -532,13 +532,23 @@ impl<'id> CrateCapabilityTable<'id> {
             Ok(n) => n,
             Err(e) => return Err((root_policy, CapError::InvalidInput(e))),
         };
-        Ok(Self {
+        Ok(Self::from_root(root_crate, name, root_policy))
+    }
+
+    fn from_root(
+        root_crate: CrateId,
+        root_name: FixedName,
+        root_policy: CapabilityPolicy<'id>,
+    ) -> Self {
+        let mut default_dep_policy = CapabilityPolicy::pure_dependency();
+        default_dep_policy.limits = default_dep_policy.limits.attenuate(root_policy.limits);
+        Self {
             root_crate,
-            root_name: name,
+            root_name,
             root_policy,
             entries: CompactVec::new(),
-            default_dep_policy: CapabilityPolicy::pure_dependency(),
-        })
+            default_dep_policy,
+        }
     }
 
     /// Registers a dependency crate name with zero capabilities (`pure_dependency()`) so denial
@@ -568,9 +578,28 @@ impl<'id> CrateCapabilityTable<'id> {
             |p: CapabilityPolicy<'id>| p.free(alloc),
         );
         if crate_id == self.root_crate {
-            let old = replace_linear(&mut self.root_policy, LinearGuard::dismiss(attenuated));
+            // Stage every intersection before publishing the narrower root. A failed
+            // allocation must leave the old root and its grants together.
+            let mut next = LinearGuard::new(
+                Self::from_root(crate_id, name, LinearGuard::dismiss(attenuated)),
+                |t: Self| t.free(alloc),
+            );
+            let erased = Erased::new(alloc.alloc());
+            with alloc = erased.handle() {
+                next.entries.try_reserve(self.entries.len())?;
+            }
+            for entry in self.entries.as_slice() {
+                let policy = next.root_policy.attenuate(&entry.policy, alloc)?;
+                with alloc = erased.handle() {
+                    next.entries.push(CratePolicyEntry {
+                        crate_id: entry.crate_id,
+                        crate_name: entry.crate_name,
+                        policy,
+                    });
+                }
+            }
+            let old = replace_linear(self, LinearGuard::dismiss(next));
             old.free(alloc);
-            self.root_name = name;
             return Ok(());
         }
         // Replace existing entry if already registered.
@@ -844,4 +873,42 @@ impl<'id, 'a, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for CapabilityBro
     fn drop_with(self, alloc: &'a BrandedAlloc<'id, A>) {
         self.free(alloc);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn narrowing_root_restricts_existing_and_default_grants() {
+    use crate::tests::{ok, run_leak_checked};
+
+    run_leak_checked(|alloc| {
+        let mut root = CapabilityPolicy::allow_all();
+        root.limits.max_fuel = 10;
+        let table = match CrateCapabilityTable::new(CrateId::ROOT, "main", root) {
+            Ok(t) => t,
+            Err((p, _)) => {
+                p.free(alloc);
+                panic!("failed to build table");
+            }
+        };
+        let mut table = LinearGuard::new(table, |t: CrateCapabilityTable<'_>| t.free(alloc));
+        let dep = CrateId(1);
+        assert!(table.lookup(dep).1.limits.max_fuel == 10);
+        let request = LinearGuard::new(
+            ok(CapabilityPolicy::workspace_dev_default("/work", alloc)),
+            |p: CapabilityPolicy<'_>| p.free(alloc),
+        );
+        ok(table.grant_crate_attenuated(dep, "dep", &request, alloc));
+        assert!(table.lookup(dep).1.evaluate_env("TERM").is_ok());
+        let mut narrow = LinearGuard::new(
+            CapabilityPolicy::remote_run_default(),
+            |p: CapabilityPolicy<'_>| p.free(alloc),
+        );
+        narrow.limits.max_fuel = 1;
+        narrow.allow_stdio = false;
+        ok(table.grant_crate_attenuated(CrateId::ROOT, "main", &narrow, alloc));
+        assert!(table.lookup(dep).1.evaluate_env("TERM").is_err());
+        assert!(!table.lookup(dep).1.allow_stdio);
+        assert!(table.lookup(dep).1.limits.max_fuel == 1);
+        assert!(table.lookup(CrateId(2)).1.limits.max_fuel == 1);
+    });
 }

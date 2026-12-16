@@ -61,10 +61,9 @@ fn sort_word<T: RadixKey, W: Word>(v: &mut [T]) {
     }
 }
 
-/// [`sort`] with scratch of `v.len()` keys from `alloc` (asked only from [`lsd_from`] of the
-/// varying digits, on input not in order): a least-significant-digit radix sort over the digits on which the
-/// keys differ, one read and one write of every key a digit. Keys wider than 16 bytes are read
-/// a byte at a time, a digit every key shares skipped.
+/// [`sort`] with scratch of `v.len()` keys from `alloc` for unordered input. The radix
+/// path starts at [`lsd_from`] of the varying digits for word keys, or [`LSD_FROM`] for
+/// keys wider than 16 bytes. Both skip digits every key shares.
 pub fn sort_in<T: RadixKey>(alloc: Alloc<'_>, v: &mut [T]) -> Result<(), AllocFailure> {
     if const { T::BYTES <= 4 } {
         sort_in_word::<T, u32>(alloc, v)
@@ -75,6 +74,13 @@ pub fn sort_in<T: RadixKey>(alloc: Alloc<'_>, v: &mut [T]) -> Result<(), AllocFa
     } else {
         if v.len() < LSD_FROM {
             v.sort_unstable_by(T::cmp_image);
+            return Ok(());
+        }
+        if v.is_sorted_by(|a, b| a.cmp_image(b).is_le()) {
+            return Ok(());
+        }
+        if v.is_sorted_by(|a, b| a.cmp_image(b).is_ge()) {
+            v.reverse();
             return Ok(());
         }
         let scratch = RawBuf::<T, Alloc<'_>>::try_with_capacity_in(v.len(), alloc)?;
@@ -190,22 +196,25 @@ impl Index for usize {
     }
 }
 
-/// Sorts `v` stably by `key`, for any `T`, in time linear in `v.len()` and with no comparison:
-/// `key` is called once a value, in order, and its image paired with the value's index; the
-/// pairs are sorted by a least-significant-digit radix sort (stable by construction, the
-/// indices starting in order), over the digits on which the keys differ; then `v` is permuted
-/// in place by cycles, each value moved once and nothing of `T` called.
+/// Sorts `v` stably by `key`, for any `T`. Calls `key` once per value in order and pairs
+/// each image with the original index. Small inputs use insertion sort or compare
+/// (image, index) pairs. Larger inputs use stable least-significant-digit radix sort.
+/// The values are gathered into scratch and copied back without calling anything of `T`.
 ///
 /// Scratch from `alloc`: two buffers of `v.len()` pairs, a pair being the key's image (4, 8
 /// or 16 bytes, or the key itself when wider) and a `u32` index (`usize` past `u32::MAX`
-/// values), as aligned: 16 bytes a value for a `u64` key, 8 for a `u32` one. A panic in `key`
-/// leaves `v` as it was.
+/// values), as aligned: 16 bytes a value for a `u64` key, 8 for a `u32` one. If a value
+/// does not fit a pair's size or alignment, the gather uses another buffer of `v.len()`
+/// values. A panic in `key` leaves `v` in its original order.
 pub fn sort_by_key_in<T, K: RadixKey>(
     alloc: Alloc<'_>,
     v: &mut [T],
     key: impl Fn(&T) -> K,
 ) -> Result<(), AllocFailure> {
     if v.len() < 2 {
+        if let Some(value) = v.first() {
+            let _ = key(value);
+        }
         return Ok(());
     }
     if u32::try_from(v.len()).is_ok() {

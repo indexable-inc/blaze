@@ -283,7 +283,7 @@ fn kernels<T: Case>(v: &[T]) -> Result<(), Broke> {
     let agree = |a: Option<T>, b: Option<T>| match (a, b) {
         (Some(a), Some(b)) => T::same(&a, &b),
         (None, None) => true,
-        _ => false,
+        (Some(_), None) | (None, Some(_)) => false,
     };
     ensure(agree(least, got_least) && agree(most, got_most), || {
         format!("min or max differs for {name} {v:?}: {got_least:?} {got_most:?}")
@@ -431,6 +431,64 @@ fn images_order_as_the_standard_form() {
     pairs::<(i8, u64)>(&make_all(&raws));
     pairs::<f64>(&F64_SPECIAL);
     pairs::<f32>(&F64_SPECIAL.map(|x| x as f32));
+}
+
+#[test]
+fn wrapped_wide_key_uses_the_high_bytes() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct Wide([u64; 3]);
+    // SAFETY: the only field determines identity and order.
+    crate::radix_key!(unsafe Wide => [u64; 3], |key| {
+        if key.0[0] == 1 {
+            return [1, key.0[1], key.0[2]];
+        }
+        key.0
+    });
+    let mut keys = [Wide([2, 0, 0]), Wide([1, 0, 0])];
+    crate::sort(&mut keys);
+    assert_eq!(keys[0], Wide([1, 0, 0]));
+    let mut keys: Vec<Wide> = (0..64u64).rev().map(|i| Wide([i, 0, 0])).collect();
+    keys.swap(0, 1); // Exercise the byte scatter past the descending-run shortcut.
+    crate::sort_in(blaze_own::testing::heap().alloc(), &mut keys).unwrap();
+    assert!(keys.is_sorted());
+    assert_eq!(keys[1].byte(16), 1);
+}
+
+#[test]
+fn panicking_images_preserve_the_permutation() {
+    use core::cell::Cell;
+    use crate::radix;
+
+    fn interrupt(mut v: [u32; 3], stop: usize, sort: impl FnOnce(&mut [u32], &dyn Fn(&u32) -> u32)) {
+        let mut expected = v;
+        expected.sort_unstable();
+        let calls = Cell::new(0usize);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            sort(&mut v, &|x| {
+                calls.set(calls.get() + 1);
+                assert_ne!(calls.get(), stop, "planned image panic");
+                *x
+            });
+        }));
+        assert!(result.is_err());
+        assert_eq!(calls.get(), stop);
+        v.sort_unstable();
+        assert_eq!(v, expected);
+    }
+
+    interrupt([2, 3, 1], 5, |v, key| radix::insertion(v, key));
+    interrupt([2, 0, 1], 5, |v, key| radix::msd::<u32, u32, 4>(v, &[0], key));
+    // Interrupt the second write back into the original slice.
+    interrupt([0x302, 0x101, 0x200], 8, |v, key| {
+        let mut scratch = [0u32; 3];
+        // SAFETY: separate scratch of the same length, deterministic images until panic.
+        unsafe { radix::lsd(v, scratch.as_mut_ptr(), &[0, 1], key) };
+    });
+    interrupt([0x302, 0x101, 0x200], 11, |v, key| {
+        let mut scratch = [0u32; 3];
+        // SAFETY: as above, with a separate count before each scatter.
+        unsafe { radix::lsd_bytes(v, scratch.as_mut_ptr(), 2, |x, at| key(x).to_le_bytes()[at]) };
+    });
 }
 
 /// A payload that is not `Copy` and needs drop: sort by key moves it by cycles.
@@ -662,7 +720,7 @@ fn the_oracle_catches_a_skipped_mismatch_vector() {
 fn the_scratch_comes_from_the_named_allocator_and_only_when_needed() {
     use blaze_own::{Erased, testing::Counting};
     let counting = Erased::new(Counting::new(std::alloc::System));
-    let n = if cfg!(miri) { 300 } else { 10_000 };
+    let n = if cfg!(miri) { crate::lsd_from(size_of::<u32>()) } else { 10_000 };
     let mut rng = Rng::new(9);
     let mut v: Vec<u32> = (0..n).map(|_| rng.next_u32()).collect();
     crate::sort_in(counting.handle(), &mut v).unwrap();
@@ -674,6 +732,17 @@ fn the_scratch_comes_from_the_named_allocator_and_only_when_needed() {
     crate::sort_in(counting.handle(), &mut v).unwrap();
     let mut same = vec![5u64; n];
     crate::sort_in(counting.handle(), &mut same).unwrap();
+    let mut wide: Vec<_> = (0..crate::LSD_FROM).map(|i| [i as u64, 0, 0]).collect();
+    crate::sort_in(counting.handle(), &mut wide).unwrap();
+    wide.reverse();
+    crate::sort_in(counting.handle(), &mut wide).unwrap();
+    assert!(wide.is_sorted());
+    let calls = core::cell::Cell::new(0);
+    crate::sort_by_key_in(counting.handle(), &mut [7u32], |value| {
+        calls.set(calls.get() + 1);
+        *value
+    }).unwrap();
+    assert_eq!(calls.get(), 1);
     assert_eq!(counting.inner().allocations(), 1, "input in order, reversed or constant asked for scratch");
     assert_eq!(counting.inner().live(), 0, "the scratch was not freed");
 }

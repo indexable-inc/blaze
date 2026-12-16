@@ -17,8 +17,9 @@ use blaze_text::{Put, Show, Writes};
 
 use crate::plant::CapPlant;
 use crate::policy::{
-    CapError, CapabilityPolicy, CidrV4, EnvRule, FixedHost, FixedName, FixedPath, FsAccess,
+    CapError, CapabilityPolicy, EnvRule, FixedName, FixedPath, FsAccess,
     FsRule, HostPattern, NetKind, NetRule, PathError, PortRange, ProcRule, ResourceLimits,
+    canonical_cidr, canonical_host,
 };
 
 /// 8-byte `.blzcap` magic header (`BLZCAP01`).
@@ -79,7 +80,7 @@ pub enum ManifestError {
     InvalidRule(PathError),
     /// Unexpected extra bytes remained between end of payload and BLAKE3 trailer.
     TrailingBytes,
-    /// BLAKE3 trailer did not match computed digest of the payload.
+    /// BLAKE3 trailer did not match the canonical payload.
     DigestMismatch,
 }
 
@@ -237,6 +238,7 @@ pub fn encode_blzcap<'id, A: Allocator>(
 
 fn encode_bytes(policy: &CapabilityPolicy<'_>) -> Result<Vec<u8>, ManifestError>
 using alloc: Alloc<'_> {
+    validate_export_rules(policy)?;
     let fs_allow = sort_dedup_copy(policy.fs_allow.as_slice())?;
     let fs_deny = sort_dedup_copy(policy.fs_deny.as_slice())?;
     let net_allow = sort_dedup_copy(policy.net_allow.as_slice())?;
@@ -409,7 +411,24 @@ pub fn decode_blzcap_planted<'id, A: Allocator>(
     if cur.remaining() != 0 {
         return Err(ManifestError::TrailingBytes);
     }
+    // Insertion deduplicates but preserves order. A trailer over an alternate
+    // ordering or repeated rows is not a digest of the canonical policy.
+    if !canonical_section(policy.fs_allow.as_slice(), fs_allow_n)
+        || !canonical_section(policy.fs_deny.as_slice(), fs_deny_n)
+        || !canonical_section(policy.net_allow.as_slice(), net_allow_n)
+        || !canonical_section(policy.net_deny.as_slice(), net_deny_n)
+        || !canonical_section(policy.env_allow.as_slice(), env_allow_n)
+        || !canonical_section(policy.env_deny.as_slice(), env_deny_n)
+        || !canonical_section(policy.proc_allow.as_slice(), proc_allow_n)
+        || !canonical_section(policy.proc_deny.as_slice(), proc_deny_n)
+    {
+        return Err(ManifestError::DigestMismatch);
+    }
     Ok(VerifiedCapManifest { policy: LinearGuard::dismiss(policy), digest: computed })
+}
+
+fn canonical_section<T: Ord>(rules: &[T], count: usize) -> bool {
+    rules.len() == count && rules.windows(2).all(|pair| pair[0] < pair[1])
 }
 
 fn sort_dedup_copy<'a, T: Copy + Ord>(
@@ -439,6 +458,24 @@ fn encode_len_str(
     let len = u16::try_from(s.len()).map_err(|_| ManifestError::TooLarge)?;
     emit(&len.to_le_bytes())?;
     emit(s.as_bytes())
+}
+
+// Public section extension can import diagnostic strings or raw CIDR fields.
+// Never serialize a rule that a decoder or an OS filter would reinterpret.
+pub(crate) fn validate_export_rules(policy: &CapabilityPolicy<'_>) -> Result<(), PathError> {
+    for rule in policy.fs_allow.iter().chain(policy.fs_deny.iter()) {
+        crate::policy::validate_canonical_path(rule.canonical_prefix.as_str())?;
+    }
+    for rule in policy.env_allow.iter().chain(policy.env_deny.iter()) {
+        FixedName::from_env_name(rule.var_name.as_str())?;
+    }
+    for rule in policy.proc_allow.iter().chain(policy.proc_deny.iter()) {
+        FixedName::from_executable(rule.executable.as_str())?;
+    }
+    for rule in policy.net_allow.iter().chain(policy.net_deny.iter()) {
+        rule.validate()?;
+    }
+    Ok(())
 }
 
 fn encode_net_rule(
@@ -550,17 +587,46 @@ fn decode_net_rule(cur: &mut Reader<'_>) -> Result<NetRule, ManifestError> {
     let port = PortRange::new(start, end)?;
     let host_tag = cur.read_u8()?;
     let host = match host_tag {
-        HOST_TAG_EXACT => HostPattern::ExactHost(FixedHost::from_host(cur.read_str()?)?),
+        HOST_TAG_EXACT => HostPattern::ExactHost(canonical_host(cur.read_str()?, false)?),
         HOST_TAG_SUFFIX => {
-            HostPattern::SuffixDomain(FixedHost::from_suffix_domain(cur.read_str()?)?)
+            HostPattern::SuffixDomain(canonical_host(cur.read_str()?, true)?)
         }
         HOST_TAG_LOOPBACK => HostPattern::LoopbackOnly,
         HOST_TAG_CIDR_V4 => {
             let addr = cur.read_exact::<4>()?;
             let prefix_len = cur.read_u8()?;
-            HostPattern::CidrV4(CidrV4::new(addr, prefix_len)?)
+            HostPattern::CidrV4(canonical_cidr(addr, prefix_len)?)
         }
         other => return Err(ManifestError::InvalidTag(other)),
     };
     Ok(NetRule { kind, host, port })
+}
+
+#[cfg(test)]
+#[test]
+fn reject_noncanonical_network_grants_and_section_order() {
+    use crate::policy::CidrV4;
+    use crate::tests::{ok, run_leak_checked};
+
+    let raw = [NET_KIND_CONNECT, 80, 0, 80, 0, HOST_TAG_CIDR_V4, 10, 1, 2, 3, 8];
+    assert!(decode_net_rule(&mut Reader::new(&raw)).is_err());
+    assert!(canonical_host("EXAMPLE.COM.", false).is_err());
+    assert!(canonical_host(".example.com", true).is_err());
+    assert!(!canonical_section(&[2, 1], 2));
+    assert!(!canonical_section(&[1], 2));
+    run_leak_checked(|alloc| {
+        let mut p = LinearGuard::new(CapabilityPolicy::pure_dependency(), |p: CapabilityPolicy<'_>| {
+            p.free(alloc)
+        });
+        let cidr = CidrV4 { addr: [10, 1, 2, 3], prefix_len: 8 };
+        let rule = NetRule::new(NetKind::Connect, HostPattern::CidrV4(cidr), PortRange::single(80));
+        ok(p.net_allow.try_extend_from_slice(alloc, &[rule]));
+        match encode_blzcap(&p, alloc) {
+            Err(e) => assert!(e == ManifestError::InvalidRule(PathError::InvalidHost)),
+            Ok(bytes) => {
+                bytes.free(alloc);
+                panic!("noncanonical CIDR would broaden on decode");
+            }
+        }
+    });
 }

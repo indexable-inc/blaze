@@ -293,13 +293,14 @@ pub enum Origin {
 /// - On a trusted writer (the owner's CI, later its remote workers): public only for a registry
 ///   archive known by its checksum or the toolchain's crates; everything else, private code
 ///   included, under `org`. So private code never lands in the public namespace, whatever it is
-///   called.
+///   called. A public namespace supplied as `org` cannot opt private code into sharing.
 pub fn namespace_of(origin: Origin, org: Namespace, trusted_writer: bool) -> Namespace {
     if !trusted_writer {
         return Namespace::LOCAL;
     }
     match origin {
         Origin::Registry { .. } | Origin::Toolchain => Namespace::PUBLIC,
+        Origin::Private if org == Namespace::PUBLIC => Namespace::LOCAL,
         Origin::Private => org,
     }
 }

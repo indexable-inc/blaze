@@ -420,7 +420,7 @@ impl World {
                 Some(d) => self.rows(d).iter().find(|row| row.id == *id).map_or_else(|| record::absent(id), |row| row.digest),
                 None => record::GONE,
             }),
-            _ => Err("a plan asked a fact no surface holds".into()),
+            Route::Asker | Route::Outside | Route::Made(_) => Err("a plan asked a fact no surface holds".into()),
         }
     }
 
@@ -518,10 +518,10 @@ fn body_task(world: &World, c: usize, i: usize, key: Key<Body>, plants: bool, ea
     // Each unit's const reads the const of its last dependency: unit 2's reads unit 1's, whose
     // reads unit 0's, so with units 0 and 1 not asked one demand demands another; unit 3's
     // reads unit 0's too, beside unit 1's.
-    if let Some(&below) = DEPS[c].last()
-        && i == 3
-    {
-        asked.ask(ask, made_fact(below as usize))?;
+    if i == 3 {
+        if let Some(&below) = DEPS[c].last() {
+            asked.ask(ask, made_fact(below as usize))?;
+        }
     }
     for &(reader, var) in LATE[c] {
         if reader == i {
@@ -1498,13 +1498,14 @@ impl Sim {
                 // it moved (its plan's address, result, code, targets or ask) or a span table
                 // did (its address or bytes): an edit no plan and no table reads, and a request
                 // repeated, write nothing of the program.
-                if built
-                    && let Some(was) = self.last_programs[p]
-                    && was != key
-                    && self.kept_rows(was)? == self.kept_rows(key)?
-                    && self.kept_spans(was)? == self.kept_spans(key)?
-                {
-                    return Err(Broke::Oracle(format!("program {p}'s kept manifest was filed again with no row moved")));
+                if let Some(was) = self.last_programs[p] {
+                    if built
+                        && was != key
+                        && self.kept_rows(was)? == self.kept_rows(key)?
+                        && self.kept_spans(was)? == self.kept_spans(key)?
+                    {
+                        return Err(Broke::Oracle(format!("program {p}'s kept manifest was filed again with no row moved")));
+                    }
                 }
                 // Every answer, a certified one too, leaves the path naming the image of the kept
                 // manifest it certified.
@@ -1565,9 +1566,7 @@ impl Sim {
                 Act::Exit(outcome) => {
                     self.failures = driver.failures().cloned().collect();
                     self.program_keys = (0..programs.len() as u32).map(|p| driver.program_manifest(p)).collect();
-                    if let Outcome::Certified { .. } = outcome
-                        && driver.certified().is_none()
-                    {
+                    if matches!(outcome, Outcome::Certified { .. }) && driver.certified().is_none() {
                         return Err(Broke::Oracle("a certified outcome with no certificate proof".into()));
                     }
                     return Ok(Some(outcome));
@@ -1737,15 +1736,14 @@ impl Sim {
             }
         }
         for fact in parts.dictionary {
-            let now = match record::kind_of(&fact.id) {
-                Some(FactKind::Mir) => {
-                    let found = (0..UNITS).flat_map(|c| (0..ITEMS).map(move |i| (c, i))).find(|&(c, i)| record::mir_id(&subject(c, i)) == fact.id);
-                    let Some((c, i)) = found else {
-                        return Err(Broke::Oracle(format!("program {p}'s dictionary holds a body of no item")));
-                    };
-                    self.world.body_result(c, i).map_err(Broke::Harness)?
-                }
-                _ => self.world.plan_value(&fact.id).map_err(Broke::Harness)?,
+            let now = if record::kind_of(&fact.id) == Some(FactKind::Mir) {
+                let found = (0..UNITS).flat_map(|c| (0..ITEMS).map(move |i| (c, i))).find(|&(c, i)| record::mir_id(&subject(c, i)) == fact.id);
+                let Some((c, i)) = found else {
+                    return Err(Broke::Oracle(format!("program {p}'s dictionary holds a body of no item")));
+                };
+                self.world.body_result(c, i).map_err(Broke::Harness)?
+            } else {
+                self.world.plan_value(&fact.id).map_err(Broke::Harness)?
             };
             if now != fact.digest {
                 return Err(Broke::Oracle(format!("program {p}'s dictionary holds a read that is not true now: not what a fresh build files")));
@@ -1917,8 +1915,7 @@ enum Op {
     /// demands another; unit 0's is read by units 1 and 3 at once.
     Bodies(usize, Bodies),
     /// Item `i` of unit `c` becomes text the def map does not reach (its surface names it no
-    /// more): set before a unit's first request, as a flip is not yet re-examined (driver doc,
-    /// "Silent items").
+    /// more). Pair a flip with an edit that moves the unit and surface keys.
     Unreach(usize, usize),
     /// `n` comment lines above item `k` of file `f` of unit `c`: its file's text moves, and the
     /// lines of the items below the comment, and nothing any item means.
@@ -2229,6 +2226,27 @@ fn an_item_the_surface_does_not_name_gets_no_body_task() {
     caught(&ops, Plant::AsksUnnamedBodies, &["a body of an item its surface does not name was asked"], plain);
 }
 
+/// A surface edit in the other file changes which definitions exist while the
+/// item's file, body key and previously recorded reads all stay the same.
+#[test]
+fn an_unchanged_item_can_become_silent_and_then_named_again() {
+    let ops = [REQUEST, Op::Unreach(1, 1), Op::Layout(1, 2, 1), REQUEST];
+    let (_, mut sim) = run(&ops, &Tape::seeded(7), Plant::None, false, || RecordsOnly).unwrap();
+    sim.world.unreached[1][1] = false;
+    sim.apply(Op::Layout(1, 2, 2));
+    sim.request(&mut RecordsOnly, &Tape::seeded(11), None).unwrap().unwrap();
+}
+
+/// Reusing an unchanged file after editing its neighbour must give the same
+/// manifest as writing every file from scratch under the same mark.
+#[test]
+fn incremental_and_cold_builds_file_the_same_manifest() {
+    let edit = Op::Body(0, 0, 1);
+    let (_, incremental) = run(&[REQUEST, edit, REQUEST], &Tape::seeded(7), Plant::None, false, || RecordsOnly).unwrap();
+    let (_, cold) = run(&[edit, REQUEST], &Tape::seeded(11), Plant::None, false, || RecordsOnly).unwrap();
+    assert_eq!(incremental.last, cold.last);
+}
+
 /// Demands across units not asked: unit 2's const reads unit 1's, which reads unit 0's, and
 /// both are not asked, then the maker below is edited, then asked again.
 fn demand_ops() -> [Op; 8] {
@@ -2366,6 +2384,12 @@ fn programs_build_what_a_fresh_build_builds() {
             false => programs(&ops, tape, Plant::None),
         }
     });
+}
+
+#[test]
+fn audit_reruns_code_on_an_unchanged_program() {
+    let (outcomes, _) = run_with(&[REQUEST, REQUEST], &Tape::replay(&[]), Plant::None, false, true, || Audit).unwrap();
+    assert!(matches!(outcomes.last(), Some(Outcome::Built { ran, filed: Filed::Audited }) if ran.codes > 0));
 }
 
 /// The case job link5 found at seed 26 (shrunk): a program request; an edit of item 1; a request
@@ -2524,9 +2548,11 @@ fn keep_going(_: &[Op], tape: &Tape, plant: Plant) -> Result<(), Broke> {
         let units: BTreeSet<u32> = sim
             .failures
             .iter()
-            .filter_map(|why| match *why {
-                Failure::Task { tag, unit, .. } if tag.0 == Body::TAG.0 => Some(unit),
-                _ => None,
+            .filter_map(|why| {
+                if let Failure::Task { tag, unit, .. } = *why {
+                    return (tag.0 == Body::TAG.0).then_some(unit);
+                }
+                None
             })
             .collect();
         if units != BTreeSet::from([1, 3]) || sim.failures.len() != 2 {
@@ -2911,12 +2937,13 @@ fn a_statement_round_trips() {
 
 /// The invariant: on a machine that is no trusted writer every package is filed in the
 /// machine's own namespace, whatever its origin: a fully local private build names no shared
-/// namespace. On a trusted writer, registry and toolchain packages are public and the rest the
-/// organisation's.
+/// namespace. On a trusted writer, registry and toolchain packages are public. Private
+/// packages stay local if the organisation's namespace is set to public.
 #[test]
 fn an_untrusted_machine_files_everything_locally() {
     use crate::kind::{Origin, namespace_of};
 
+    assert_eq!(namespace_of(Origin::Private, Namespace::PUBLIC, true), Namespace::LOCAL);
     blaze_sim::check(Config::cases(200), |tape| {
         let origin = match tape.int_in(0..=2u8, "origin") {
             0 => Origin::Registry { checksum: drawn_id(tape) },
@@ -2928,6 +2955,7 @@ fn an_untrusted_machine_files_everything_locally() {
         let trusted = namespace_of(origin, org, true);
         match origin {
             Origin::Registry { .. } | Origin::Toolchain => assert_eq!(trusted, Namespace::PUBLIC),
+            Origin::Private if org == Namespace::PUBLIC => assert_eq!(trusted, Namespace::LOCAL),
             Origin::Private => assert_eq!(trusted, org),
         }
     });
