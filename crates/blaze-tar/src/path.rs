@@ -61,6 +61,12 @@ pub(crate) fn syntax(raw: &[u8]) -> Result<(), PathWhy> {
     if raw.contains(&b'\\') {
         return Err(PathWhy::Backslash);
     }
+    if raw.contains(&b'\n') {
+        return Err(PathWhy::Newline);
+    }
+    if raw.split(|&b| b == b'/').any(|part| part.eq_ignore_ascii_case(b".git")) {
+        return Err(PathWhy::Repository);
+    }
     if core::str::from_utf8(raw).is_err() {
         return Err(PathWhy::NotUtf8);
     }
@@ -257,19 +263,23 @@ impl<A: Allocator + Clone> Paths<A> {
             return Err(Why::Target(PathWhy::TooLong { len: target.len().min(u32::MAX as usize) as u32, most }));
         }
         syntax(target).map_err(Why::Target)?;
-        out.try_reserve(link.len() + target.len()).map_err(Why::Alloc)?;
+        let space = link.len().checked_add(target.len()).ok_or(Why::Alloc(AllocFailure::CapacityOverflow {
+            what: "resolved tar link", len: link.len(), additional: target.len(),
+        }))?;
+        out.try_reserve(space).map_err(Why::Alloc)?;
         if let Some(slash) = link.iter().rposition(|&b| b == b'/') {
             out.extend_from_slice(&link[..slash]);
         }
-        // Keep even directories later removed by `..`: a future symlink there would
-        // change what `..` means. A trailing slash or dot also requires a directory.
+        // As in pack::check_link, only the link's own ancestors can be popped.
+        // A named step may alias a link under the destination's Unicode folding.
+        let mut named = false;
         let mut reached_root = false;
         let mut parts = target.split(|&b| b == b'/').peekable();
         while let Some(part) = parts.next() {
             match part {
                 b"" | b"." => {}
                 b".." => {
-                    if id == 0 {
+                    if named || id == 0 {
                         return Err(Why::TargetEscapes);
                     }
                     id = self.nodes[id].parent;
@@ -277,6 +287,7 @@ impl<A: Allocator + Clone> Paths<A> {
                     out.truncate(out.iter().rposition(|&b| b == b'/').unwrap_or(0));
                 }
                 _ => {
+                    named = true;
                     id = self.child(id, part)?;
                     if parts.peek().is_some() {
                         self.directory(id, Role::TargetParent, plant)?;

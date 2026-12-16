@@ -18,6 +18,10 @@ pub enum PathWhy {
     Nul,
     /// A `\`, which some readers take as a separator.
     Backslash,
+    /// A line separator in a source tree listing.
+    Newline,
+    /// A component reserved for repository metadata.
+    Repository,
     /// Not UTF-8: cargo's names are, and a path is handed out as text.
     NotUtf8,
     /// Longer than the caller allows.
@@ -151,6 +155,8 @@ impl fmt::Display for PathWhy {
             PathWhy::Parent => f.write_str("has a `..` component"),
             PathWhy::Nul => f.write_str("holds a NUL byte"),
             PathWhy::Backslash => f.write_str("holds a backslash"),
+            PathWhy::Newline => f.write_str("holds a newline"),
+            PathWhy::Repository => f.write_str("contains a reserved `.git` component"),
             PathWhy::NotUtf8 => f.write_str("is not UTF-8"),
             PathWhy::TooLong { len, most } => write!(f, "is {len} bytes long, past the most allowed, {most}"),
             PathWhy::NotNormal => f.write_str("is not in normal form (no empty or `.` components, no trailing `/`)"),

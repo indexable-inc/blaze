@@ -695,7 +695,10 @@ pub(crate) fn parse_index<'i>(bytes: &[u8]) -> Result<Index<'i>, Refused> using 
         if path.bytes().filter(|&b| b == b'/').count() > MOST_WORKTREE_DEPTH {
             return Err(Refused::WorktreeDepth);
         }
-        if !index_path_ok(path) {
+        // A directory already shared with the preceding entry was checked
+        // when its first child arrived. Compare bytes even across UTF-8 splits.
+        let shared = entries.last().map_or(0, |last| path.bytes().zip(last.path.bytes()).take_while(|(a, b)| a == b).count());
+        if !index_path_ok(path) || tracked_parent(&entries, path, shared).is_some() {
             return Err(Refused::IndexPath { at: start as u64 });
         }
         if usize::from(flags & 0xfff) != path.len().min(0xfff)
@@ -780,9 +783,17 @@ fn config_changes_status(config: &[u8]) -> bool {
 /// `verify_path`): relative, no empty, `.` or `..` component, and no `.git` component in any
 /// case. Anything else would make `status` stat a file outside the worktree or inside `.git`.
 fn index_path_ok(path: &str) -> bool {
-    !path.is_empty()
-        && !path.bytes().any(|b| matches!(b, 0 | b'\\' | b':'))
-        && path.split('/').all(|part| !part.is_empty() && part != "." && part != ".." && !part.eq_ignore_ascii_case(".git"))
+    crate::outputs::valid_output_name(path)
+        && !path.contains(':')
+        && !path.split('/').any(|part| part.eq_ignore_ascii_case(".git"))
+}
+
+/// Index entries are leaves, including links and gitlinks. An ancestor sorts
+/// before its child but need not be adjacent (`a`, `a-b`, `a/c`).
+fn tracked_parent(entries: &[Entry<'_>], path: &str, shared: usize) -> Option<usize> {
+    path.match_indices('/').map(|(end, _)| end).find(|&end| {
+        end >= shared && entries.binary_search_by(|entry| entry.path.as_bytes().cmp(&path.as_bytes()[..end])).is_ok()
+    })
 }
 
 /// A path as `status --porcelain` prints it, when git would print it unquoted (no control
@@ -886,6 +897,9 @@ fn tracked_line<'a>(entry: &Entry<'_>, work: &str, common: &str, prepared: &Prep
     match entry.mode & 0o170000 {
         0o160000 => {
             // A submodule: clean only when not checked out (an empty folder or none).
+            if stat.is_some_and(|s| s.kind != FileKind::Dir) {
+                return Err(Refused::TypeChanged);
+            }
             let mut names = Scratch::new();
             files.list(path, &mut names);
             if !names.is_empty() {
@@ -1198,8 +1212,7 @@ pub struct StatusAnswer<'a> {
     pub place: Gen,
 }
 
-/// Why a status was computed whole: each case the change-driven answer does not cover, decided
-/// before any fact is read and printed in the profile (rule 3: never a quiet fallback).
+/// Why a status was computed whole, printed in the profile (rule 3: never a quiet fallback).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WholeWhy {
     /// No previous answer: the first command, an older record's form, or its records missing
@@ -1210,6 +1223,8 @@ pub enum WholeWhy {
     /// The journal's replay does not start at the previous answer's place (no replay, a reset,
     /// a lost history, another journal, a replay from a later checkpoint).
     NotCovered,
+    /// The journal and index may spell the same filesystem path differently.
+    PathAlias,
     /// A path under a git folder changed: the index, HEAD, a ref, the config (a stage, a
     /// commit, a checkout).
     GitFolder,
@@ -1228,6 +1243,7 @@ impl core::fmt::Display for WholeWhy {
             WholeWhy::NoPrevious => "no previous answer of this form",
             WholeWhy::OtherQuestion => "the previous answer is of another question",
             WholeWhy::NotCovered => "the journal's replay does not start at the previous answer's place",
+            WholeWhy::PathAlias => "journal paths may alias tracked paths under case folding or normalization",
             WholeWhy::GitFolder => "a path under a git folder changed (the index, HEAD, a ref, the config)",
             WholeWhy::RulesChanged => "an ignore or attributes file changed",
             WholeWhy::WorkNamed => "the worktree's folder itself was named",
@@ -1340,9 +1356,10 @@ fn line_path(line: &str) -> &str {
 /// untracked unit: in the default mode the highest folder above it the index tracks nothing
 /// under, so the collapse is the whole's), then the lines are put in the whole's order (tracked
 /// by path, untracked by path). Where the change-driven answer is not covered the decision is
-/// made before any fact is read, typed ([`WholeWhy`]), and the status computed whole.
+/// made before walking the changed regions, typed ([`WholeWhy`]), and the status computed whole.
 ///
-/// Cost after a change: one index read and its stat; per region one index lookup, a stat per
+/// Incremental cost: one index read and its stat, lookups of path components in sorted journal
+/// prefixes for case aliases; per region one index lookup, a stat per
 /// tracked entry in it (a hash where the stat differs), and in an untracked unit the walk of
 /// that unit alone; ignore files only for an untracked path, once each. No walk of the tree,
 /// and no read of HEAD or the commit: `head_tree` (which may read a pack) is asked only for a
@@ -1368,14 +1385,15 @@ pub(crate) fn status_after<'a, F: GitFiles>(
         Some(previous) => decide(previous, covered, untracked, all, gitdir, common, work, now, plant).map(|regions| (previous, regions)),
         None => Err(WholeWhy::NoPrevious),
     };
-    let (previous, regions) = match decided {
+    let recompute = |why, files: &mut F| -> Result<After<'a>, Refused> {
+        let tree = head_tree(files, alloc)?;
+        let computed = whole(gitdir, common, work, untracked, all, tree, files)?;
+        let text = GuardedString::from_guarded(computed.text);
+        Ok(After { answer: StatusAnswer { text, untracked, all, text_auto: computed.text_auto, tree, place: now }, made: Made::Whole(why) })
+    };
+    let (previous, mut regions) = match decided {
         Ok(decided) => decided,
-        Err(why) => {
-            let tree = head_tree(files, alloc)?;
-            let computed = whole(gitdir, common, work, untracked, all, tree, files)?;
-            let text = GuardedString::from_guarded(computed.text);
-            return Ok(After { answer: StatusAnswer { text, untracked, all, text_auto: computed.text_auto, tree, place: now }, made: Made::Whole(why) });
-        }
+        Err(why) => return recompute(why, files),
     };
     let head_tree = previous.tree;
     // The index and its time: the racy rule's. Config and attributes are as the previous
@@ -1392,6 +1410,54 @@ pub(crate) fn status_after<'a, F: GitFiles>(
     }
     let prepared = Prepared { index, index_time, text_auto: previous.text_auto };
     let walk = Walk { work, common, index: &prepared.index, all };
+    // GitFiles gives no filesystem folding or normalization guarantees. Prove
+    // spelling agreement before any untracked walk could descend through an
+    // alias of a tracked link. Outside ASCII the host's rules are unknown.
+    if !regions.is_empty() {
+        let mut prefixes = Scratch::new();
+        for region in regions.iter() {
+            let path = region.0.as_str();
+            if !path.is_ascii() {
+                return recompute(WholeWhy::PathAlias, files);
+            }
+            for (end, _) in path.match_indices('/') {
+                prefixes.push(&path[..end]);
+            }
+            prefixes.push(path);
+        }
+        let folded_cmp = |a: &str, b: &str| {
+            a.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+        };
+        prefixes.sort_unstable_by(|a, b| folded_cmp(a, b));
+        if prefixes.windows(2).any(|pair| pair[0] != pair[1] && pair[0].eq_ignore_ascii_case(pair[1])) {
+            return recompute(WholeWhy::PathAlias, files);
+        }
+        for entry in prepared.index.entries.iter() {
+            let path = entry.path.as_str();
+            if !path.is_ascii() {
+                return recompute(WholeWhy::PathAlias, files);
+            }
+            for end in path.match_indices('/').map(|(at, _)| at).chain(core::iter::once(path.len())) {
+                let part = &path[..end];
+                let Ok(at) = prefixes.binary_search_by(|prefix| folded_cmp(prefix, part)) else { break };
+                if prefixes[at] != part {
+                    return recompute(WholeWhy::PathAlias, files);
+                }
+            }
+        }
+    }
+    // A journal may name only a child of a newly populated gitlink or a
+    // replaced file. Recheck the tracked leaf as the whole walk would.
+    let mut widened = false;
+    for region in regions.iter_mut() {
+        if let Some(end) = tracked_parent(&prepared.index.entries, &region.0, 0) {
+            region.0.truncate(end);
+            widened = true;
+        }
+    }
+    if widened {
+        regions = outermost(regions);
+    }
     // Each region's untracked unit: itself in `-uall`; else the highest folder on its way the
     // index tracks nothing under (the whole's collapse), or itself.
     let mut units = Scratch::new();

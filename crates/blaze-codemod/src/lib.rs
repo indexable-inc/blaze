@@ -541,8 +541,10 @@ pub struct SignificantToken {
     /// Index of the matching closing delimiter token (`)`, `]`, `}`) in the token slice, or
     /// `usize::MAX` when this token is not a balanced opening delimiter.
     pub matching_close: usize,
-    /// Whether this token appears inside an outer (`#[...]`) or inner (`#![...]`) attribute.
+    /// Whether this is a doc comment or part of an outer or inner attribute.
     pub in_attr: bool,
+    /// Whether this token continues the preceding punctuation operator.
+    pub joint_with_prev: bool,
 }
 
 impl SignificantToken {
@@ -876,11 +878,16 @@ fn is_trivia(kind: TokenKind) -> bool {
     matches!(
         kind,
         TokenKind::Whitespace
-            | TokenKind::LineComment { .. }
-            | TokenKind::BlockComment { .. }
+            | TokenKind::LineComment { doc_style: None }
+            | TokenKind::BlockComment { doc_style: None, .. }
             | TokenKind::Frontmatter { .. }
             | TokenKind::Eof
     )
+}
+
+fn is_doc_comment(kind: TokenKind) -> bool {
+    matches!(kind, TokenKind::LineComment { doc_style: Some(_) }
+        | TokenKind::BlockComment { doc_style: Some(_), .. })
 }
 
 fn close_for_open(kind: TokenKind) -> Option<TokenKind> {
@@ -937,7 +944,7 @@ fn tokenize_source<A: Allocator + Copy>(
     tokenize_at(src, source_body_offset(src), alloc)
 }
 
-/// Tokenizes a Rust fragment via [`blaze_lex::tokenize`], dropping trivia (whitespace, comments, EOF),
+/// Tokenizes a Rust fragment via [`blaze_lex::tokenize`], dropping whitespace, non-doc comments and EOF,
 /// pairing balanced `()`/`[]`/`{}` delimiters (`matching_close`), and flagging tokens inside
 /// `#[...]` / `#![...]` attributes (`in_attr`).
 pub fn tokenize_significant<A: Allocator + Copy>(
@@ -957,6 +964,7 @@ fn tokenize_at<A: Allocator + Copy>(
     }
     let mut out: Vec<LexTok, A> = Vec::new_in(alloc);
     let mut open_stack: Vec<(usize, TokenKind), A> = Vec::new_in(alloc);
+    let mut operator_start = offset;
 
     for tok in tokenize(&src[offset..], FrontmatterAllowed::No, Cpu::BASELINE) {
         let start = offset;
@@ -968,12 +976,25 @@ fn tokenize_at<A: Allocator + Copy>(
         }
 
         let idx = out.len();
+        // The lexer emits individual punctuation marks. Glue greedily from
+        // the left, so the second '<' in '<<-' cannot also start '<-'.
+        let joint_with_prev = end - start == 1
+            && out.as_slice().last().is_some_and(|prev| prev.end == start)
+            && match &src[operator_start..start] {
+                "<<" | ">>" => tok.kind == TokenKind::Eq,
+                ".." => matches!(tok.kind, TokenKind::Eq | TokenKind::Dot),
+                op => op.len() == 1 && is_joint_punct_pair(op, &src[start..end]),
+            };
+        if !joint_with_prev {
+            operator_start = start;
+        }
         out.try_push(LexTok {
             kind: tok.kind,
             start,
             end,
             matching_close: usize::MAX,
-            in_attr: false,
+            in_attr: is_doc_comment(tok.kind),
+            joint_with_prev,
         })
         .map_err(|r| r.why)?;
 
@@ -1075,35 +1096,18 @@ struct CompiledPattern<'a, A: Allocator> {
     template: Vec<TemplatePart<'a>, A>,
 }
 
-fn is_joint_punct_pair(prev: TokenKind, curr: TokenKind) -> bool {
-    matches!(
-        (prev, curr),
-        (TokenKind::Colon, TokenKind::Colon)
-            | (TokenKind::Minus, TokenKind::Gt)
-            | (TokenKind::Eq, TokenKind::Gt | TokenKind::Eq)
-            | (TokenKind::Bang, TokenKind::Eq)
-            | (TokenKind::Lt, TokenKind::Eq | TokenKind::Lt)
-            | (TokenKind::Gt, TokenKind::Eq | TokenKind::Gt)
-            | (TokenKind::And, TokenKind::And | TokenKind::Eq)
-            | (TokenKind::Or, TokenKind::Or | TokenKind::Eq)
-            | (
-                TokenKind::Plus
-                    | TokenKind::Minus
-                    | TokenKind::Star
-                    | TokenKind::Slash
-                    | TokenKind::Percent
-                    | TokenKind::Caret,
-                TokenKind::Eq
-            )
-            | (TokenKind::Dot, TokenKind::Dot | TokenKind::Eq)
-    )
-}
-
-fn joint_at(tokens: &[LexTok], index: usize) -> bool {
-    let Some((&prev, &curr)) = index.checked_sub(1).and_then(|i| tokens.get(i)).zip(tokens.get(index)) else {
+// The formatter glues adjacent punctuation. Use the same operator table
+// for matching and for separating the output at newly created boundaries.
+fn is_joint_punct_pair(left: &str, right: &str) -> bool {
+    let (Some(&a), Some(&b)) = (left.as_bytes().last(), right.as_bytes().first()) else {
         return false;
     };
-    curr.start == prev.end && is_joint_punct_pair(prev.kind, curr.kind)
+    matches!(
+        (a, b),
+        (b':', b':') | (b'-' | b'=', b'>') | (b'<', b'-' | b'<') | (b'>', b'>')
+            | (b'&', b'&') | (b'|', b'|') | (b'.', b'.')
+            | (b'=' | b'!' | b'<' | b'>' | b'&' | b'|' | b'+' | b'-' | b'*' | b'/' | b'%' | b'^', b'=')
+    ) || (b == b'=' && left.ends_with(".."))
 }
 
 // Both sides use lexer boundaries so Unicode names agree, and dollars in comments
@@ -1143,7 +1147,7 @@ fn placeholder<'a>(
     Ok(Some((name, kind)))
 }
 
-// The significant stream omits comments. Inspect them before splicing so an
+// The significant stream omits ordinary comments. Inspect them before splicing so an
 // open comment in the template cannot consume the untouched source suffix.
 fn rule_tokens<A: Allocator + Copy>(
     text: &str,
@@ -1205,7 +1209,7 @@ fn compile_pattern<'p, A: Allocator + Copy>(
     let mut names: Vec<(&str, usize), A> = Vec::new_in(alloc);
     let slice = ptoks.as_slice();
     let mut i = 0usize;
-    let mut prev_lit_tok: Option<LexTok> = None;
+    let mut prev_literal = false;
 
     while i < slice.len() {
         let cur = slice[i];
@@ -1222,22 +1226,20 @@ fn compile_pattern<'p, A: Allocator + Copy>(
                 }
                 names.try_push((name, elems.len())).map_err(|r| r.why)?;
                 elems.try_push(PatElem::Capture { slot: 0, kind }).map_err(|r| r.why)?;
-                prev_lit_tok = None;
+                prev_literal = false;
                 continue;
             }
         } else {
             i += 1;
         }
-        let joint_with_prev = prev_lit_tok.is_some_and(|prev| {
-            cur.start == prev.end && is_joint_punct_pair(prev.kind, cur.kind)
-        });
+        let joint_with_prev = prev_literal && cur.joint_with_prev;
         elems.try_push(PatElem::Literal {
             kind: cur.kind,
             text: tok_str(pattern, cur),
             joint_with_prev,
         })
         .map_err(|r| r.why)?;
-        prev_lit_tok = Some(cur);
+        prev_literal = true;
     }
     // Assign slots in first-occurrence order, resolving repeated names and all
     // template references once. Backtracking can then undo bindings by truncation.
@@ -1319,12 +1321,23 @@ fn needs_separator(left: &str, right: &str) -> bool {
     let (Some(a), Some(b)) = (left.chars().next_back(), right.chars().next()) else {
         return false;
     };
-    let word = |ch: char| ch == '_' || ch.is_alphanumeric() || (!ch.is_ascii() && !ch.is_whitespace());
+    let word = |ch: char| ch == '_' || ch.is_alphanumeric()
+        || (!ch.is_ascii() && !ch.is_whitespace() && ch != '\u{feff}');
+    // A number may end in underscores or hex digits. A trailing decimal
+    // point also depends on lookahead: '1.' ceases to be a float in '1.as'.
+    let ends_in_number = |s: &str| s.rsplit(|c: char| !word(c)).next()
+        .is_some_and(|tail| tail.as_bytes().first().is_some_and(u8::is_ascii_digit));
     // Identifiers, literal prefixes and suffixes also fuse across a splice.
-    (word(a) && (word(b) || matches!(b, '"' | '\'' | '#')))
+    is_joint_punct_pair(left, right)
+        || (word(a) && (word(b) || matches!(b, '"' | '\'' | '#')))
         || (matches!(a, '"' | '\'') && word(b))
         || (a == '/' && matches!(b, '/' | '*'))
-        || (a == '#' && (b == '"' || (left.ends_with("r#") && word(b))))
+        || (b == '.' && !right.starts_with("..")
+            && !right[1..].starts_with(|c: char| word(c) && !c.is_ascii_digit())
+            && ends_in_number(left))
+        || (a == '.' && word(b) && ends_in_number(&left[..left.len() - 1]))
+        || (a == '#' && (matches!(b, '"' | '#')
+            || (word(b) && (left.ends_with("r#") || left.ends_with("\"#") || left.ends_with("##")))))
 }
 
 // Check boundaries in the actual output order. Adjacent edits share a boundary
@@ -1413,6 +1426,7 @@ fn find_token_pattern_edits<A: Allocator + Copy>(
     // Also bound cumulative work across starts. In particular, a leading
     // variadic cannot rescan every suffix of a long nonmatching file.
     let mut fuel = src.len().saturating_mul(64).saturating_add(MAX_MATCH_STEPS);
+    let mut doc_cursor = 0usize;
     let mut i = 0usize;
     while i < tokens.len() {
         if matches!(pat.first(), Some(&PatElem::Literal { kind, text, .. })
@@ -1428,6 +1442,18 @@ fn find_token_pattern_edits<A: Allocator + Copy>(
             i += 1;
             continue;
         };
+        // A balanced capture can jump over nested doc attributes. Moving even
+        // a retained doc comment can change which item it documents.
+        // Rejected outer matches can contain independent matches. Scan
+        // monotonically so nested attempts never rescan a whole subtree.
+        doc_cursor = doc_cursor.max(i);
+        while doc_cursor < end_tok && !is_doc_comment(tokens[doc_cursor].kind) {
+            doc_cursor += 1;
+        }
+        if doc_cursor < end_tok {
+            i += 1;
+            continue;
+        }
         let byte_start = tokens[i].start;
         let byte_end = tokens[end_tok - 1].end;
         for part in compiled.template.as_slice() {
@@ -1489,8 +1515,8 @@ fn match_pattern_at(
                         let joint_with_next = matches!(pat.get(p + 1),
                             Some(PatElem::Literal { joint_with_prev: true, .. }));
                         if tok_str(src, *tok) == text
-                            && joint_with_prev == joint_at(tokens, t)
-                            && joint_with_next == joint_at(tokens, t + 1)
+                            && joint_with_prev == tok.joint_with_prev
+                            && joint_with_next == tokens.get(t + 1).is_some_and(|next| next.joint_with_prev)
                         {
                             p += 1;
                             t += 1;
@@ -2424,7 +2450,9 @@ fn find_use_insertion(src: &str) -> UseInsertion {
                 Some(tok) => tok,
                 None => next_raw(iter, off)?,
             };
-            if !is_trivia(t.0) {
+            // Look through outer documentation only to locate the item's
+            // terminator. Never insert between a doc attribute and its item.
+            if !is_trivia(t.0) && !is_doc_comment(t.0) {
                 return Some(t);
             }
         }
@@ -2589,19 +2617,26 @@ fn insert_use_line<A: Allocator + Copy>(
     let extra = use_path.len().saturating_add(10);
     let mut out = String::try_with_capacity_in(src.len().saturating_add(extra), alloc)?;
 
+    // Follow the formatter's Auto convention for generated lines only.
+    let newline = if src.split_once('\n').is_some_and(|(line, _)| line.ends_with('\r')) {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let (head, tail) = src.split_at_checked(plan.offset).ok_or(CodemodError::InvalidSpanEdit {
         byte_start: plan.offset,
         byte_end: plan.offset,
     })?;
     out.try_push_str(head)?;
     if plan.leading_newline {
-        out.try_push('\n')?;
+        out.try_push_str(newline)?;
     }
     out.try_push_str("use ")?;
     out.try_push_str(use_path)?;
-    out.try_push_str(";\n")?;
+    out.try_push(';')?;
+    out.try_push_str(newline)?;
     if plan.trailing_newline {
-        out.try_push('\n')?;
+        out.try_push_str(newline)?;
     }
     out.try_push_str(tail)?;
     Ok(out)
@@ -2855,8 +2890,14 @@ fn append_migration_comments<A: Allocator>(
     tokens: &[SignificantToken],
     out: &mut String<A>,
 ) -> Result<(), CodemodError> {
-    for pair in tokens.windows(2) {
-        let byte_start = pair[0].end;
+    for (index, pair) in tokens.windows(2).enumerate() {
+        // Interior docs are significant tokens, not trivia. Copy them with
+        // their following gap so a line doc keeps its terminating newline.
+        let byte_start = if index > 0 && is_doc_comment(pair[0].kind) {
+            pair[0].start
+        } else {
+            pair[0].end
+        };
         let byte_end = pair[1].start;
         let gap = src.get(byte_start..byte_end)
             .ok_or(CodemodError::InvalidSpanEdit { byte_start, byte_end })?;
@@ -3206,6 +3247,18 @@ mod tests {
             ("f(α)", "f($x)", "return$x", "return α"),
             ("f(β)as T", "f($x)", "$x", "β as T"),
             ("f(*x)", "f($...x)", "1/$...x", "1/ *x"),
+            ("f(-x)", "f($...x)", "n<$...x", "n< -x"),
+            ("a&f(&b)", "f($...x)", "$...x", "a& &b"),
+            ("f(1).0", "f($lit)", "$lit", "1 .0"),
+            ("f(1_).0", "f($lit)", "$lit", "1_ .0"),
+            ("f(0xff).0", "f($lit)", "$lit", "0xff .0"),
+            ("f(1.)as T", "f($lit)", "$lit", "1. as T"),
+            ("f(1_)", "f($lit)", "$lit.0", "1_ .0"),
+            ("f(r#\"x\"#)as T", "f($lit)", "$lit", "r#\"x\"# as T"),
+            ("a<-b; a-b", "-", "+", "a<-b; a+b"),
+            ("a<<-b; a<<=b", "<<", ">>", "a>>-b; a<<=b"),
+            ("a<<-b; a<-b", "-", "+", "a<<+b; a<-b"),
+            ("\u{feff}old", "old", "new", "\u{feff}new"),
             ("f(r#type, r#type); f(x, y)", "f($π, $π)", r#"g("$π", $π)"#,
              r#"g("$π", r#type); f(x, y)"#),
             ("f!([] ; []); f!(;)", "f!($...xs ; $...xs)", "g!($...xs)", "g!([]); g!()"),
@@ -3220,6 +3273,36 @@ mod tests {
             let rule = RuleKind::TokenPattern { pattern, replace };
             assert!(matches!(validate_rule(&rule, None, a), Err(CodemodError::InvalidMetavar { .. })));
         }
+    }
+
+    #[test]
+    fn doc_attributes_are_not_trivia_or_variadic_filler() {
+        let a = heap();
+        let src = "/// outer\r\n/*! inner */ /* ordinary */ r#type";
+        let tokens = tokenize_significant(src, a).expect("tokens");
+        assert_eq!(tokens.len(), 3);
+        assert!(tokens[0].in_attr && tokens[1].in_attr);
+        assert_eq!(tokens[2].text(src), "r#type");
+        let rule = RuleKind::TokenPattern { pattern: "m!($...x fn)", replace: "gone" };
+        let src = "m!(/// item\nfn); m!({/** item */} fn); m!(fn)";
+        let plan = apply_rule_to_file_in("doc.rs", src, &rule, None, a)
+            .expect("rewrite").expect("plain match");
+        assert_eq!(plan.rewritten.as_str(), "m!(/// item\nfn); m!({/** item */} fn); gone");
+
+        let rule = RuleKind::TokenPattern { pattern: "m!($...x)", replace: "g($...x)" };
+        let src = "m!(/// doc\nfn g(){m!(x);})";
+        let plan = apply_rule_to_file_in("doc.rs", src, &rule, None, a)
+            .expect("rewrite").expect("nested match");
+        assert_eq!(plan.rewritten.as_str(), "m!(/// doc\nfn g(){g(x);})");
+    }
+
+    #[test]
+    fn generated_import_keeps_bom_docs_and_crlf() {
+        let a = heap();
+        let src = "\u{feff}//! β\r\n\r\n/// item\r\nfn f() {}\r\n";
+        let (out, inserted) = add_use_idempotent(src, "a::B", a).expect("insert");
+        assert!(inserted);
+        assert_eq!(out.as_str(), "\u{feff}//! β\r\n\r\nuse a::B;\r\n\r\n/// item\r\nfn f() {}\r\n");
     }
 
     #[test]
@@ -3612,6 +3695,14 @@ fn paths() {
             splice_borrowed_edits(src, &[(1, 1, "x"), (0, 3, "a")], a),
             Err(CodemodError::InvalidSpanEdit { byte_start: 1, byte_end: 1 })
         );
+    }
+
+    #[test]
+    fn migration_preserves_docs_inside_dropped_allocator_arguments() {
+        let src = "type T = HashSet<K, /** block */ /// line\r\nAlloc>;";
+        let plan = apply_migrate_using_alloc_in("items.rs", src, heap())
+            .expect("rewrite").expect("removed allocator");
+        assert_eq!(plan.rewritten.as_str(), "type T = Set<K>/** block */ /// line\r\n;");
     }
 
     #[test]

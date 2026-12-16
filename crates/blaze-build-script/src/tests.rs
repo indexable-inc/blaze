@@ -129,8 +129,9 @@ fn files_out_of_out_dir_or_too_large_are_refused() {
     let alloc = Alloc::global();
     let mut out = Outputs::new_in(OUT, alloc);
     let limits = FileLimits { bytes: 10, files: 2 };
-    for bad in ["", "/etc/passwd", "../x.rs", "a/../../x", "a//b", "./x"] {
+    for bad in ["", "/etc/passwd", "../x.rs", "a/../../x", "a//b", "./x", "..\\x", "dir/C:x", "a\rb", "a\nb"] {
         assert_eq!(out.add_file(bad, b"", limits, alloc), Err(FileError::BadName), "{bad:?}");
+        assert_eq!(out.add_stored(bad, 0, FileMode::Plain, [0; 32], limits, alloc), Err(FileError::BadName), "{bad:?}");
     }
     assert_eq!(out.add_file("b.rs", b"12345", limits, alloc), Ok(()));
     assert_eq!(out.add_file("b.rs", b"1", limits, alloc), Err(FileError::Twice));
@@ -140,6 +141,11 @@ fn files_out_of_out_dir_or_too_large_are_refused() {
     let names: std::vec::Vec<&str> = out.files.iter().map(|f| f.name.as_str()).collect();
     assert_eq!(names, ["a/x.rs", "b.rs"]);
     assert_eq!(out.file("b.rs"), Some(&b"12345"[..]));
+    // A record arriving from storage must pass the same name check as a producer.
+    out.files[0].name = GuardedString::from_str_in("..\\x.rs", alloc);
+    let mut bytes = GuardedVec::new_in(alloc);
+    out.encode_into(&mut bytes);
+    assert!(matches!(OutputsRef::open(&bytes), Err(RecordError::OutDir { .. })));
 }
 
 /// What a real script of each class printed, read: serde's (a version probe's cfgs) and
