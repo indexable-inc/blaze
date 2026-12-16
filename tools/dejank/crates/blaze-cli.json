@@ -1,8 +1,8 @@
 {
   "crate": "blaze-cli",
   "status": "dirty",
-  "wave": 3,
-  "last_pr": 3962,
+  "wave": 4,
+  "last_pr": 3986,
   "fixed": [
     {
       "pr": 3871,
@@ -158,6 +158,21 @@
         "crates/blaze-cli/src/tests/sdk_tests.rs",
         "crates/blaze-cli/src/work.rs"
       ]
+    },
+    {
+      "pr": 3986,
+      "lane": "H129",
+      "severity": "P1",
+      "summary": "Classify #3942 x86-64 rdtsc/asm purity markers, verify #3958 ReaderIndex propagation, and complete Miri-grade unsafe audit of blaze-cli",
+      "mechanism": "Unified Space::WeakOutside checks in StdPurityGrant::check_weak so all 7 #3942 x86-64 effect markers reject caching unconditionally across all StdPurityGrant variants even when unreferenced by relocations/words (rdtsc/rdtscp -> NotKept::Clock; rdrand/rdseed/syscall/xgetbv/impure_asm -> NotKept::Foreign), removed host-arch gating on AArch64 svc/mrs record inspection, and added multi-target/datum/cross-ISA unit tests; confirmed zero direct ReaderIndex/ReaderEdits callers in blaze-cli and clean EngineError::ReaderIndex propagation; audited all non-HC12 unsafe sites in blaze-cli, bounding SCM_RIGHTS decoding and rejecting stdio collisions in daemon/protocol.rs, holding a strong QueueReader Rc<Reader> lease through NamesQueue worker joins in names.rs/engine_names.rs, eliminating uninitialized set_len and foreign-allocator Buffer reclamation while guarding getenv reentrancy and FFI alignment/bounds in native_module_compile.rs's generated shim, and tightening safety proofs in main.rs.",
+      "files": [
+        "crates/blaze-cli/src/daemon/protocol.rs",
+        "crates/blaze-cli/src/engine_names.rs",
+        "crates/blaze-cli/src/main.rs",
+        "crates/blaze-cli/src/names.rs",
+        "crates/blaze-cli/src/native_module_compile.rs",
+        "crates/blaze-cli/src/test_cache.rs"
+      ]
     }
   ],
   "open": [
@@ -180,14 +195,6 @@
     },
     {
       "severity": "P1",
-      "summary": "Preserve x86-64 rdtsc impurity classification in blaze-emit so test-cache purity checks cannot misclassify timing reads",
-      "files": [
-        "crates/blaze-cli/src/test_cache.rs"
-      ],
-      "blocked_by": "blaze-emit"
-    },
-    {
-      "severity": "P1",
       "summary": "Switch crates/blaze-cli/src/engine_answer.rs caller of blaze_engine::pages::encode_par to fallible pages::try_encode_par",
       "files": [
         "crates/blaze-cli/src/engine_answer.rs"
@@ -198,7 +205,7 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "blaze-lazy-demand has been extracted out of blaze-cli (#3871); Wave-2/3 in-crate findings and newly-landed #3927/#3926/#3929/#3921 upstream wirings outside HC12/H94 scope are resolved (#3891, #3904, #3931, #3962), leaving 3 cross-crate P1s blocked on companion crates plus the engine_answer.rs try_encode_par migration owned by HC12."
+    "notes": "blaze-lazy-demand has been extracted out of blaze-cli (#3871); Wave-2/3/4 in-crate findings, #3927/#3926/#3929/#3921/#3942 upstream wirings, and the Miri-grade unsafe audit outside HC12 scope are resolved (#3891, #3904, #3931, #3962, #3986), leaving 2 cross-crate P1s blocked on companion crates (blaze-proc-macro, blaze-launcher) plus the engine_answer.rs try_encode_par migration owned by HC12."
   },
   "conclusions": [
     "Today::out propagates failures explicitly and blaze live tracks PendingEdit/HotPatchAck (#3871).",
@@ -206,6 +213,7 @@
     "H19 (#3891) fixed 18 P0/P1 test-cache, build-lock, sysroot, GC, store, and demand bugs by construction.",
     "H58 (#3904) fixed all 8 remaining in-crate Wave-2 P1 findings (sysroot section digests, Darwin .tbd image_key digests, atomic signed stdlib envelopes, singleflight CommandLent refresh handoff, structured compile_fail,E#### checks, daemon cancellation and backpressured output, JIT launcher digest+exec checks, and O(1) child lifecycle + ModuleOrigin).",
     "H72 (#3931) closed the ExportRunner cross-crate Result propagation P1, migrated all 60 permitted BrandedAlloc::new sites to BrandedAlloc::scope, and hardened remaining CLI subcommands and build/store helpers.",
-    "H98 (#3962) wired #3927 bounded print.rs token lookups, #3926 command-cached Darwin SDK tree digests into outer native/C-task/script/probe keys, #3929 try_encode_par in all non-excluded fixtures (confirming engine_answer.rs is the sole remaining encode_par caller), #3921 Plan::done() completion/error contracts across test_loop/test_drive/test_cache (closing the blaze-run open item), and ELF PT_DYNAMIC/DT_NEEDED bounds in engine_native.rs."
+    "H98 (#3962) wired #3927 bounded print.rs token lookups, #3926 command-cached Darwin SDK tree digests into outer native/C-task/script/probe keys, #3929 try_encode_par in all non-excluded fixtures (confirming engine_answer.rs is the sole remaining encode_par caller), #3921 Plan::done() completion/error contracts across test_loop/test_drive/test_cache (closing the blaze-run open item), and ELF PT_DYNAMIC/DT_NEEDED bounds in engine_native.rs.",
+    "H129 (#3986) closed the blaze-emit/rdtsc purity open item across all 7 #3942 x86-64 Space::WeakOutside effect markers and cross-host AArch64 instruction inspection, confirmed zero direct ReaderIndex/ReaderEdits callers in blaze-cli (#3958) with clean EngineError::ReaderIndex propagation, and completed a Miri-grade unsafe audit across non-HC12 blaze-cli modules (daemon/protocol.rs, names.rs, engine_names.rs, native_module_compile.rs, main.rs, plus verified proofs in engine_check/global.rs, front_load.rs, store.rs, work.rs)."
   ]
 }

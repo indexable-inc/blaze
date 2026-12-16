@@ -1537,24 +1537,25 @@ impl StdPurityGrant {
         }
     }
 
-    fn permits_weak(self, symbol: &str) -> bool {
-        match self {
-            StdPurityGrant::StdLinuxTlsDtor => symbol == "__cxa_thread_atexit_impl",
-            StdPurityGrant::None | StdPurityGrant::StdEnvEnviron | StdPurityGrant::StdFdWrite => false,
-        }
+    // The x86 emitter records effects as weak targets without relocations or words.
+    // Classify them from the complete target table, independent of the host ISA.
+    fn check_weak<'a>(self, symbol: Option<&'a str>) -> Result<(), (NotKept, PurityDetail<'a>)> {
+        let Some(name) = symbol else {
+            return Err((NotKept::Untraced, PurityDetail::UnnamedOutside));
+        };
+        let why = match name {
+            "__blaze_x86_64_rdtsc" | "__blaze_x86_64_rdtscp" => NotKept::Clock,
+            "__blaze_x86_64_rdrand" | "__blaze_x86_64_rdseed" | "__blaze_x86_64_syscall"
+            | "__blaze_x86_64_xgetbv" | "__blaze_x86_64_impure_asm" => NotKept::Foreign,
+            "__cxa_thread_atexit_impl" if self == Self::StdLinuxTlsDtor => return Ok(()),
+            // The launcher and ELF/Mach-O linkers always synthesize a non-null
+            // image identity, including for std's weak TLS destructor reference.
+            "__dso_handle" => return Ok(()),
+            // Even allowlisted weak symbols expose host libc presence.
+            _ => NotKept::Untraced,
+        };
+        Err((why, PurityDetail::WeakOutside(name)))
     }
-}
-
-/// Whether `name` is the linker/launcher-synthesized DSO identity marker (`__dso_handle`), which
-/// Blaze's own launcher and ELF/Mach-O linkers unconditionally bind to a non-null immutable image
-/// identity address (`blaze-launch-rt/src/run_mode.rs`, `blaze-ladder/src/place.rs`,
-/// `blaze-native/src/synthetic.rs`). Unlike host-libc weak externs (e.g. `getrandom`,
-/// `__cxa_thread_atexit_impl`), its presence never depends on host libc version and it is never a
-/// source of nondeterminism (used by `std::sys::thread_local::destructors::linux_like::register`
-/// as `#[linkage = "extern_weak"] static __dso_handle`).
-#[inline]
-fn is_synthesized_dso_symbol(name: &str) -> bool {
-    name == "__dso_handle"
 }
 
 mod a64;
@@ -1653,17 +1654,7 @@ pub(crate) fn check_record_purity_with_grant<'a>(
     for i in 0..view.targets() {
         let target = view.target(i);
         match target.space {
-            // Weak extern symbol presence normally depends on the host libc/runtime version, so a
-            // test can branch on whether the weak address is null even for allowlisted names.
-            // Exceptions:
-            // - `__dso_handle` is unconditionally synthesized non-null by Blaze's own
-            //   launcher/linker (`is_synthesized_dso_symbol`), never host-libc-dependent.
-            // - Explicitly permitted under a narrow audited `StdPurityGrant` (`grant.permits_weak`).
-            Space::WeakOutside => match view.name(target.symbol) {
-                Some(name) if is_synthesized_dso_symbol(name) || grant.permits_weak(name) => {}
-                Some(name) => return Err((NotKept::Untraced, PurityDetail::WeakOutside(name))),
-                None => return Err((NotKept::Untraced, PurityDetail::UnnamedOutside)),
-            },
+            Space::WeakOutside => grant.check_weak(view.name(target.symbol))?,
             Space::Outside => {
                 let Some(name) = view.name(target.symbol) else {
                     return Err((NotKept::Foreign, PurityDetail::UnnamedOutside));
@@ -1681,7 +1672,7 @@ pub(crate) fn check_record_purity_with_grant<'a>(
     // Check 4-byte-aligned AArch64 instruction words for raw `svc` syscalls or impure `mrs`
     // system-register reads. Trailing read-only literal data at the end of `view.code()` need not
     // be 4-byte-length-aligned, so `chunks_exact(4)` covers every executable instruction word.
-    if cfg!(target_arch = "aarch64") && !view.is_x86_64() {
+    if !view.is_x86_64() {
         let (chunks, _) = view.code().as_chunks::<4>();
         for &chunk in chunks {
             let inst = u32::from_le_bytes(chunk);
@@ -1729,19 +1720,7 @@ pub(crate) fn check_datum_purity_detail<'a>(bytes: &'a [u8]) -> Result<(), (NotK
     for i in 0..view.targets() {
         let target = view.target(i);
         match target.space {
-            // Weak extern symbol presence normally depends on the host libc/runtime version, so a
-            // test can branch on whether the weak address is null even for allowlisted names.
-            // Exception: `__dso_handle` is unconditionally synthesized non-null by Blaze's own
-            // launcher/linker (`is_synthesized_dso_symbol`), never host-libc-dependent.
-            Space::WeakOutside => {
-                if let Some(name) = view.name(target.symbol) {
-                    if is_synthesized_dso_symbol(name) {
-                        continue;
-                    }
-                    return Err((NotKept::Untraced, PurityDetail::WeakOutside(name)));
-                }
-                return Err((NotKept::Untraced, PurityDetail::UnnamedOutside));
-            }
+            Space::WeakOutside => StdPurityGrant::None.check_weak(view.name(target.symbol))?,
             Space::Outside => {
                 let Some(name) = view.name(target.symbol) else {
                     return Err((NotKept::Foreign, PurityDetail::UnnamedOutside));
@@ -4212,22 +4191,74 @@ mod tests {
         assert_eq!(check_record_purity(&build_record(&pure_with_rodata, Some("clock_gettime"))), Err(NotKept::Clock));
         assert_eq!(check_record_purity(&build_record(&pure_with_rodata, Some("open"))), Err(NotKept::Foreign));
 
-        if cfg!(target_arch = "aarch64") {
-            // `mrs x11, tpidrro_el0` (macOS TLS) + `mrs x11, tpidr_el0` (Linux TLS) + `ret`
-            let mut tls_code = with alloc = alloc { Scratch::new() };
-            with alloc = alloc {
-                tls_code.extend_from_slice(&0xD53B_D06Bu32.to_le_bytes());
-                tls_code.extend_from_slice(&0xD53B_D04Bu32.to_le_bytes());
-                tls_code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
-            }
-            assert_eq!(check_record_purity(&build_record(tls_code.as_slice(), None)), Ok(()));
+        // `mrs x11, tpidrro_el0` (macOS TLS) + `mrs x11, tpidr_el0` (Linux TLS) + `ret`
+        let mut tls_code = with alloc = alloc { Scratch::new() };
+        with alloc = alloc {
+            tls_code.extend_from_slice(&0xD53B_D06Bu32.to_le_bytes());
+            tls_code.extend_from_slice(&0xD53B_D04Bu32.to_le_bytes());
+            tls_code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
+        }
+        assert_eq!(check_record_purity(&build_record(tls_code.as_slice(), None)), Ok(()));
 
-            // `mrs x0, cntvct_el0` -> Clock
-            assert_eq!(check_record_purity(&build_record(&0xD53B_E040u32.to_le_bytes(), None)), Err(NotKept::Clock));
-            // `mrs x0, rndr` -> Foreign
-            assert_eq!(check_record_purity(&build_record(&0xD53B_2400u32.to_le_bytes(), None)), Err(NotKept::Foreign));
-            // `svc #0x80` -> Foreign
-            assert_eq!(check_record_purity(&build_record(&0xD400_1001u32.to_le_bytes(), None)), Err(NotKept::Foreign));
+        // `mrs x0, cntvct_el0` -> Clock
+        assert_eq!(check_record_purity(&build_record(&0xD53B_E040u32.to_le_bytes(), None)), Err(NotKept::Clock));
+        // `mrs x0, rndr` -> Foreign
+        assert_eq!(check_record_purity(&build_record(&0xD53B_2400u32.to_le_bytes(), None)), Err(NotKept::Foreign));
+        // `svc #0x80` -> Foreign
+        assert_eq!(check_record_purity(&build_record(&0xD400_1001u32.to_le_bytes(), None)), Err(NotKept::Foreign));
+    }
+
+    #[test]
+    fn unreferenced_x86_effects_reject_every_std_grant() {
+        use blaze_code::datum::{Datum, Place};
+        use blaze_tier::record::{Emitted, encoded, seal_x86_64};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            // Pure x86-64 code containing an aligned 4-byte immediate equal to AArch64 `svc #0x80`
+            // (`0xd400_1001`) must never trigger AArch64 instruction scanning.
+            let mut pure_x86 = Emitted::new_in(alloc);
+            pure_x86.code.extend_from_slice(&[0x90, 0x90, 0x90, 0xb8, 0x01, 0x10, 0x00, 0xd4, 0xc3]);
+            let pure_bytes = encoded(&seal_x86_64(pure_x86).expect("seal pure x86 leaf"), alloc);
+            assert!(read_record(pure_bytes.as_slice()).expect("read pure x86 leaf").is_x86_64());
+            assert_eq!(check_record_purity_with_grant(pure_bytes.as_slice(), StdPurityGrant::None), Ok(()));
+
+            for (name, why) in [
+                ("__blaze_x86_64_rdtsc", NotKept::Clock),
+                ("__blaze_x86_64_rdtscp", NotKept::Clock),
+                ("__blaze_x86_64_rdrand", NotKept::Foreign),
+                ("__blaze_x86_64_rdseed", NotKept::Foreign),
+                ("__blaze_x86_64_syscall", NotKept::Foreign),
+                ("__blaze_x86_64_xgetbv", NotKept::Foreign),
+                ("__blaze_x86_64_impure_asm", NotKept::Foreign),
+            ] {
+                let mut rec = Emitted::new_in(alloc);
+                rec.code.push(0xc3); // ret
+                let _ = rec.outside("memcpy");
+                let _ = rec.weak_outside(name);
+                let bytes = encoded(&seal_x86_64(rec).expect("seal x86 leaf"), alloc);
+                let view = read_record(bytes.as_slice()).expect("read x86 leaf");
+                assert!(view.is_x86_64());
+                assert_eq!((view.targets(), view.relocs(), view.words()), (2, 0, 0));
+                let expected = (why, PurityDetail::WeakOutside(name));
+                for grant in [
+                    StdPurityGrant::None,
+                    StdPurityGrant::StdEnvEnviron,
+                    StdPurityGrant::StdFdWrite,
+                    StdPurityGrant::StdLinuxTlsDtor,
+                ] {
+                    let error = check_record_purity_with_grant(bytes.as_slice(), grant).expect_err("impure x86 leaf");
+                    assert_eq!(error, expected, "{name} under {grant:?}");
+                    assert_eq!(format_purity_detail(error.1, alloc).as_str(), std::format!("weak extern `{name}`").as_str());
+                }
+
+                let mut datum = Datum::new_in(Place::ReadOnly, 8, alloc);
+                datum.bytes.extend_from_slice(&[0; 8]);
+                let _ = datum.weak_outside(name);
+                let mut data = blaze_own::Vec::new_in(alloc);
+                datum.seal().expect("seal unreferenced weak target").encode(&mut data);
+                assert_eq!(check_datum_purity_detail(&data), Err(expected));
+            }
         }
     }
 

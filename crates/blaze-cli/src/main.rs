@@ -1550,16 +1550,22 @@ fn main() -> bstd::entry::Exit {
     cli_main(|| bstd::entry::run_with_heap_at(os, telemetry_level, |cx, io, heap| run(os, cx, io, heap)))
 }
 
-// Darwin's Rust entry discards argc/argv and re-reads the host's command line from libSystem.
-// Take the vector at the C boundary, before that distinction is lost.
+/// Take Darwin's entry arguments before libSystem substitutes the host's command line.
+///
+/// # Safety
+/// `argc` must be nonnegative. For this call, `argv` must point to a readable array of
+/// `argc` pointers to immutable NUL-terminated strings that remain valid until program exit.
 #[cfg(all(target_os = "macos", not(test)))]
 #[expect(unsafe_code, reason = "the sole C entry receives the loader's program-lifetime argument vector")]
+// SAFETY: the matching no_main configuration disables Rust's entry shim, leaving this
+// C ABI function as the binary's sole definition of the main symbol.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn main(argc: i32, argv: *const *const core::ffi::c_char) -> i32 {
     let os = bstd::entry::Os::process();
     let result = std::panic::catch_unwind(|| {
         cli_main(|| {
-            // SAFETY: both dyld and the JIT pass argc pointers to C strings kept until program exit.
+            // SAFETY: we forward the caller's count and vector unchanged within this call.
+            // The entry contract keeps the immutable C strings alive until exit.
             unsafe { bstd::entry::run_with_argv(os, argc, argv, telemetry_level, |cx, io, heap| run(os, cx, io, heap)) }
         })
     });
