@@ -79,7 +79,7 @@ impl<'f> Tree<'f> {
     }
 }
 
-const ROOT: &str = "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/skip\"]\n\n[workspace.dependencies]\nshared = { path = \"libs/shared\" }\nserde = { version = \"1\", default-features = false }\n";
+const ROOT: &str = "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/skip\"]\n\n[workspace.dependencies]\nshared = { package = \"shared-lib\", path = \"libs/shared\" }\nserde = { version = \"1\", default-features = false }\n";
 const APP: &str = "[package]\nname = \"app\"\nedition = \"blaze-2026.11\"\n\n[dependencies]\nshared.workspace = true\nserde = { workspace = true, features = [\"derive\"] }\nother = { path = \"../other\" }\n\n[dev-dependencies]\nrand = \"0.8\"\n\n[features]\nfast = [\"serde/std\"]\n";
 const OTHER: &str = "[package]\nname = \"other\"\nedition = \"2021\"\n\n[[bin]]\nname = \"run\"\npath = \"src/run.rs\"\n";
 const SHARED: &str = "[package]\nname = \"shared-lib\"\n";
@@ -295,6 +295,7 @@ fn a_workspace_from_a_member() {
     let deps = &app.dependencies;
     assert_eq!(deps.len(), 4);
     assert!(matches!(deps[0].source, Source::Member(1)));
+    assert_eq!(deps[0].package.as_str(), "shared-lib");
     assert_eq!(spanned(&units, &tree, deps[0].span), "shared.workspace = true");
     match &deps[1].source {
         Source::Registry { req: Some(req), registry: None } => assert_eq!(req.as_str(), "1"),
@@ -729,6 +730,20 @@ cfg-if = { path = "vendor/cfg-if" }
     assert_eq!(units.path_packages[0].patched_from[0].as_str(), "crates-io");
     assert!(units.outside_patches.is_empty());
 
+    // A second alias for the same source and directory must also match the package.
+    for (name, req, expected) in [("wrong", "1", "package"), ("cfg-if", "2", "version")] {
+        let root = format!("{ROOT_TOML}alias = {{ package = '{name}', version = '{req}', path = 'vendor/cfg-if' }}\n");
+        let bad = Tree {
+            files: &[
+                ("Cargo.toml", root.as_str()),
+                ("src/main.rs", "fn main() {}\n"),
+                ("vendor/cfg-if/Cargo.toml", CFG_IF_TOML),
+                ("vendor/cfg-if/src/lib.rs", ""),
+            ],
+        };
+        assert!(matches!(bad.read_opts("", true, true), Err(LayoutError::Expected { key, .. }) if key == expected));
+    }
+
     // A `[patch.*]` path leaving the anchor is recorded in `outside_patches`, never quietly dropped.
     const OUTSIDE_PATCH_ROOT: &str = r#"[package]
 name = "app"
@@ -834,8 +849,8 @@ members = ["app", "tool", "other"]
 resolver = "2"
 
 [workspace.dependencies]
-ws-tool = { path = "tool", artifact = "bin", target = "target" }
-plain-tool = { path = "tool" }
+ws-tool = { package = "tool", path = "tool", artifact = "bin", target = "target" }
+plain-tool = { package = "tool", path = "tool" }
 "#;
     const TOOL_TOML: &str = "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
     const OTHER_TOML: &str = "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
@@ -1298,6 +1313,66 @@ fn dual_bl_and_rs_targets_are_explicit_ambiguity_errors() {
         }
         other => panic!("expected TargetRefused::Ambiguous, got {other}"),
     }
+}
+
+#[test]
+fn inherited_path_must_identify_the_declared_package_and_version() {
+    for (name, req, error) in [
+        ("real-lib", "=1.2.3", None),
+        ("real_lib", "=1.2.3", Some("package")),
+        ("real-lib", "^2", Some("version")),
+    ] {
+        let root = format!(r#"[workspace]
+members = ["app"]
+[workspace.package]
+version = "1.2.3+local"
+[workspace.dependencies]
+alias = {{ package = "{name}", version = "{req}", path = "lib", features = ["base"], default-features = false }}
+"#);
+        let app = r#"[package]
+name = "app"
+[target.'cfg(unix)'.build-dependencies]
+alias = { workspace = true, optional = true, features = ["extra"] }
+"#;
+        let tree = Tree {
+            files: &[
+                ("Cargo.toml", root.as_str()),
+                ("app/Cargo.toml", app),
+                ("app/src/lib.rs", ""),
+                ("lib/Cargo.toml", "[package]\nname = \"real-lib\"\nversion.workspace = true\n[features]\nbase = []\nextra = []\n"),
+                ("lib/src/lib.rs", ""),
+            ],
+        };
+        let result = tree.read("");
+        if let Some(expected) = error {
+            assert!(matches!(result, Err(LayoutError::Expected { key, .. }) if key == expected));
+        } else {
+            let (units, _) = result.expect("the path names the requested package and release");
+            let app = &units.members[0];
+            let dep = &app.dependencies[0];
+            assert_eq!(dep.package.as_str(), "real-lib");
+            assert_eq!(dep.kind, DepKind::Build);
+            assert_eq!(dep.target.as_ref().unwrap().as_str(), "cfg(unix)");
+            assert!(dep.optional && !dep.default_features);
+            assert_eq!(dep.features.iter().map(|f| f.as_str()).collect::<std::vec::Vec<_>>(), ["base", "extra"]);
+            assert_eq!(app.features[0].enables[0].as_str(), "dep:alias");
+        }
+    }
+}
+
+#[test]
+fn excluded_path_is_validated_only_when_its_manifest_is_loaded() {
+    let tree = Tree {
+        files: &[
+            ("Cargo.toml", "[workspace]\nexclude = [\"vendor\"]\n[package]\nname = \"app\"\n[dependencies]\nx = { path = \"vendor\", version = \"1\" }\n"),
+            ("src/lib.rs", ""),
+            ("vendor/Cargo.toml", "[package]\nname = \"x\"\nversion = \"2.0.0\"\n"),
+            ("vendor/src/lib.rs", ""),
+        ],
+    };
+    let (units, _) = tree.read("").expect("a published sibling path can be absent from the layout");
+    assert!(matches!(units.members[0].dependencies[0].source, Source::Path(_)));
+    assert!(matches!(tree.read_opts("", false, true), Err(LayoutError::Expected { key: "version", .. })));
 }
 
 #[test]

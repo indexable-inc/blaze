@@ -472,6 +472,12 @@ pub struct Database {
     pub newest: Option<Date>,
 }
 
+// The sparse index compares package names ignoring ASCII case. Keep '-' and '_'
+// distinct, as the index does, and retain the spelling from the advisory for reports.
+fn package_order(a: &str, b: &str) -> core::cmp::Ordering {
+    a.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
 impl Database {
     /// The advisories of `files` (each a path within the database and its bytes). Files not
     /// under `crates/` (the `rust/` advisories of the toolchain, the README, the repository's
@@ -502,7 +508,7 @@ impl Database {
                 advisories.push(advisory);
             }
         }
-        advisories.sort_by(|a, b| (&a.package, &a.id).cmp(&(&b.package, &b.id)));
+        advisories.sort_by(|a, b| package_order(&a.package, &b.package).then_with(|| a.id.cmp(&b.id)));
         let mut ids: Vec<(&str, &str), Global> = Vec::with_capacity_in(advisories.len() + withdrawn_entries.len(), Global);
         ids.extend(advisories.iter().map(|it| (it.id.as_str(), it.package.as_str())));
         ids.extend(withdrawn_entries.iter().map(|(id, package)| (id.as_str(), package.as_str())));
@@ -520,8 +526,22 @@ impl Database {
 
     /// The advisories of `package`.
     pub fn of(&self, package: &str) -> &[Advisory] {
-        let start = self.advisories.partition_point(|it| it.package.as_str() < package);
-        let end = self.advisories.partition_point(|it| it.package.as_str() <= package);
+        let start = self.advisories.partition_point(|it| package_order(&it.package, package).is_lt());
+        let end = self.advisories.partition_point(|it| !package_order(&it.package, package).is_gt());
         &self.advisories[start..end]
     }
+}
+
+#[cfg(test)]
+#[test]
+fn advisory_index_uses_sparse_package_identity() {
+    let first = b"```toml\n[advisory]\nid='RUSTSEC-2024-0001'\npackage='Foo-Bar'\ndate='2024-01-01'\n[versions]\n```\n# First";
+    let second = b"```toml\n[advisory]\nid='RUSTSEC-2024-0002'\npackage='foo-bar'\ndate='2024-01-01'\n[versions]\n```\n# Second";
+    let db = Database::parse(&[
+        ("crates/foo-bar/RUSTSEC-2024-0002.md", second),
+        ("crates/Foo-Bar/RUSTSEC-2024-0001.md", first),
+    ]).unwrap();
+    assert_eq!(db.of("FOO-BAR").len(), 2);
+    assert_eq!(db.of("foo-bar")[0].package, "Foo-Bar");
+    assert!(db.of("foo_bar").is_empty());
 }

@@ -465,6 +465,60 @@ fn report_on(order: &[usize], settings: &Settings, today: &str) -> crate::report
 }
 
 #[test]
+fn advisory_scope_agrees_with_the_fetch_plan() {
+    let db = database();
+    for (source, advised) in [
+        ("registry+https://index.crates.io/", true),
+        ("sparse+https://index.crates.io", true),
+        ("registry+https://github.com/rust-lang/crates.io-index/", true),
+        ("sparse+https://index.crates.io.example/", false),
+    ] {
+        let lock = read_lock(&format!(
+            "[[package]]\nname='foo'\nversion='1.2.0+local'\nsource='{source}'\nchecksum='{SUM}'\n"
+        ));
+        let report = audit(Input {
+            lock: &lock,
+            members: &[],
+            outside: &[],
+            pins: &SourcePins::default(),
+            settings: &Settings::default(),
+            database: DatabaseInput::Read { path: "db".to_owned(), tree: tree_of("db"), database: &db },
+            trees: &mut fork_on_disk(Ok(None)),
+            index: None,
+            today: Date::parse("2026-11-13").unwrap(),
+        });
+        assert_eq!(report.findings.iter().any(|it| it.rule == VULNERABLE), advised, "{source}");
+    }
+}
+
+#[test]
+fn registry_checksum_conflicts_and_yanks_are_independent() {
+    struct IndexRows;
+    impl Index for IndexRows {
+        fn file(&mut self, _: &str, _: &str) -> Option<Vec<u8, Global>> {
+            Some(format!(
+                r#"{{"name":"foo","vers":"1.2.0+a","cksum":"{SUM}","yanked":true}}
+{{"name":"foo","vers":"1.2.0+b","cksum":"{}"}}
+{{"name":"foo","vers":"1.2.0+c","cksum":null,"yanked":true}}"#, "A".repeat(64)
+            ).into_bytes())
+        }
+    }
+    for (build, conflict) in [("a", true), ("b", false), ("c", true)] {
+        let lock = read_lock(&format!(
+            "[[package]]\nname='foo'\nversion='1.2.0+{build}'\nsource='sparse+https://index.crates.io/'\nchecksum='{}'\n",
+            "a".repeat(64)
+        ));
+        let report = audit(Input {
+            lock: &lock, members: &[], outside: &[], pins: &SourcePins::default(), settings: &Settings::default(),
+            database: DatabaseInput::Unset("fixture".to_owned()), trees: &mut fork_on_disk(Ok(None)),
+            index: Some(&mut IndexRows), today: Date::parse("2026-11-13").unwrap(),
+        });
+        assert_eq!(report.findings.iter().any(|it| it.rule == WEAK_SOURCE_PIN), conflict);
+        assert_eq!(report.findings.iter().any(|it| it.rule == YANKED), conflict);
+    }
+}
+
+#[test]
 fn an_invalid_index_version_invalidates_even_a_matching_line() {
     let valid = r#"{"name":"foo","vers":"1.2.3","yanked":false}"#;
     let bad = r#"{"name":"foo","vers":"broken","yanked":false}"#;
@@ -706,9 +760,15 @@ fn an_outside_path_is_refused_unless_allowed() {
 #[test]
 fn a_registry_package_without_a_checksum_is_refused() {
     let text = "version = 4\n\n[[package]]\nname = \"foo\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
-    let lock = read_lock(text);
+    let mut lock = read_lock(text);
     let (refused, _) = check(&lock, &[], &SourcePins::default(), &Settings::default(), &mut fork_on_disk(Ok(None)));
     assert!(matches!(&refused[..], [PinRefused::NoChecksum { package, .. }] if package == "foo"), "{refused:?}");
+    // Public package fields can also be populated directly. Apply the lock reader's rule there too.
+    lock.packages[0].checksum = blaze_manifest::lock::Checksum::Sha256(
+        blaze_own::String::from_str_in(&"A".repeat(64), blaze_own::testing::heap().alloc())
+    );
+    let (refused, _) = check(&lock, &[], &SourcePins::default(), &Settings::default(), &mut fork_on_disk(Ok(None)));
+    assert!(matches!(&refused[..], [PinRefused::NoChecksum { .. }]));
 }
 
 #[test]

@@ -32,7 +32,7 @@
 
 use core::fmt;
 
-use blaze_pack::{Cut, Mode, PackRefused, PackView, Skip, SourceId, plan};
+use blaze_pack::{Cut, Mode, PackRefused, PackView, SourceId, plan};
 use blaze_ids::git_oid::Oid;
 use blaze_manifest::layout::{Entry, Layout, LayoutError, Member, Need, Pass as LayoutPass, Units};
 use blaze_manifest::lock::{Lock, LockId, LockSource};
@@ -192,31 +192,21 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
             }
         }
         git.as_mut_slice().sort_unstable();
-        let mut skipped: Scratch<'a, (&'l str, u32)> = scratch_capacity(plan.skipped.len(), alloc);
-        for (at, skip) in plan.skipped.iter().enumerate() {
-            let name = match skip {
-                Skip::NoChecksum { name } | Skip::OtherRegistry { name, .. } | Skip::GitNotHttps { name, .. } => *name,
-            };
-            skipped.push((name, crate::low_u32(at)));
-        }
-        skipped.as_mut_slice().sort_unstable();
-        // Index each lock package once. The first skip of a name wins for entries
-        // that have no fetchable unit, even when several versions share a name.
+        // The plan emits skips in lock order, including distinct sources of the same name.
+        let mut skipped = 0;
         for (id, p) in lock.packages.iter().enumerate() {
-            if let LockSource::Git { commit, .. } = &p.source {
-                if let Some(oid) = Oid::parse_hex(commit.as_bytes()) {
-                    if let Ok(i) = git.as_slice().binary_search_by_key(&oid, |pair| pair.0) {
-                        place[id] = Where::Unit(git[i].1);
-                    }
+            if let LockSource::Git { url, commit, .. } = &p.source {
+                // Only planned repositories may share a commit's record. An HTTP
+                // skip can carry the very same OID as a planned HTTPS package.
+                if plan::repo_url(url.as_str()) {
+                    let oid = Oid::parse_hex(commit.as_bytes()).expect("plan validated git commit");
+                    let i = git.as_slice().binary_search_by_key(&oid, |pair| pair.0).expect("plan indexed git commit");
+                    place[id] = Where::Unit(git[i].1);
                 }
             }
             if !matches!(p.source, LockSource::Path) && matches!(place[id], Where::Path) {
-                let i = skipped.as_slice().partition_point(|pair| pair.0 < p.name.as_str());
-                if let Some(&(name, at)) = skipped.get(i) {
-                    if name == p.name.as_str() {
-                        place[id] = Where::Skipped(at);
-                    }
-                }
+                place[id] = Where::Skipped(crate::low_u32(skipped));
+                skipped += 1;
             }
         }
         let mut views: Scratch<'a, Option<PackView<'b>>> = scratch_capacity(plan.units.len(), alloc);
@@ -581,6 +571,30 @@ fn shown<'a, T: blaze_text::Show + Clone>(value: &T, alloc: Alloc<'a>) -> Text<'
     let mut v = String::new_in(alloc);
     let _ = core::fmt::Write::write_fmt(&mut v, format_args!("{}", blaze_text::Shown(value.clone())));
     v
+}
+
+#[test]
+fn skipped_git_source_cannot_borrow_a_planned_commit() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let lock = Lock::read(br#"
+version = 3
+[[package]]
+name = "shared"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+[[package]]
+name = "shared"
+version = "1.0.0"
+source = "git+http://host/repo#0123456789abcdef0123456789abcdef01234567"
+[[package]]
+name = "shared"
+version = "1.0.0"
+source = "git+https://host/repo#0123456789abcdef0123456789abcdef01234567"
+"#, alloc).expect("lock");
+    let mut sources = StoreSources::new(&lock, ExternalRecords, PackView::open_source, alloc).expect("plan");
+    assert!(matches!(sources.package(LockId(0)), Err(SourceError::NotFetchable { why, .. }) if why.contains("checksum")));
+    assert!(matches!(sources.files(LockId(1)), Err(SourceError::NotFetchable { why, .. }) if why.contains("http://host/repo")));
+    assert!(matches!(sources.package(LockId(2)), Err(SourceError::NotFetched { .. })));
 }
 
 #[test]

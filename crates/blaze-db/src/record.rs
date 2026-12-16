@@ -432,8 +432,13 @@ pub fn decode_row<A: Allocator + Copy>(
                 if !r.is_finite() {
                     return Err(DbError::CorruptRecord { reason: "non-finite f64 in row" });
                 }
+                // The writer normalizes zero. Do not hide a changed sign bit before
+                // the executor compares the row against its primary and index keys.
+                if bits == (-0.0f64).to_bits() {
+                    return Err(DbError::CorruptRecord { reason: "noncanonical real in row" });
+                }
                 values
-                    .try_push(Value::Real(normalize_f64(r)))
+                    .try_push(Value::Real(r))
                     .map_err(|_| DbError::AllocFailed)?;
             }
             TAG_TEXT => {
@@ -778,6 +783,11 @@ fn decode_escaped_bytes<A: Allocator + Copy>(
     let mut out = Vec::try_with_capacity_in(16, alloc)?;
     let mut i = 0usize;
     while i < src.len() {
+        // Count the tag and leave room for the two-byte terminator. The prefix
+        // API may legitimately have another key after this component.
+        if i > MAX_KEY_BYTES - 3 {
+            return Err(DbError::CorruptRecord { reason: "oversized text/blob sort key" });
+        }
         let Some(&b) = src.get(i) else {
             break;
         };
@@ -919,4 +929,32 @@ fn read_u64_be(buf: &[u8], off: usize) -> Result<u64, DbError> {
         .try_into()
         .map_err(|_| DbError::CorruptRecord { reason: "u64 slice mismatch" })?;
     Ok(u64::from_be_bytes(arr))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_own::testing::TestHeap;
+
+    #[test]
+    fn packed_real_rejects_negative_zero_on_disk() {
+        let mut row = encode_row(&[Value::<TestHeap>::Real(-0.0)], TestHeap).expect("row");
+        assert!(decode_row(row.as_slice(), TestHeap).is_ok());
+        *row.as_mut_slice().last_mut().expect("sign byte") = 0x80;
+        assert!(matches!(decode_row(row.as_slice(), TestHeap), Err(DbError::CorruptRecord { .. })));
+    }
+
+    #[test]
+    fn escaped_key_limit_includes_tag_and_terminator() {
+        for tag in [TAG_TEXT, TAG_BLOB] {
+            let mut bytes = [b'x'; MAX_KEY_BYTES + 1];
+            bytes[0] = tag;
+            bytes[MAX_KEY_BYTES - 1] = 0;
+            bytes[MAX_KEY_BYTES] = 0;
+            assert!(matches!(decode_sort_key(&bytes, TestHeap), Err(DbError::CorruptRecord { .. })));
+            bytes[MAX_KEY_BYTES - 2] = 0;
+            let (_, used) = decode_sort_key_prefix(&bytes, TestHeap).expect("full key plus null");
+            assert_eq!(used, MAX_KEY_BYTES);
+        }
+    }
 }

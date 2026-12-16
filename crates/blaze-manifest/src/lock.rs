@@ -13,7 +13,8 @@
 //! `checksum` (a registry package's sha256, hex; formats 1 and 2 accept them in `[metadata]` as
 //! `"checksum NAME VERSION (SOURCE)" = "HEX"`), and `dependencies`, each `NAME`, or
 //! `NAME VERSION` where the name alone is ambiguous, or `NAME VERSION (SOURCE)` where that is
-//! too. Format 4 escapes a git reference's query; the text is kept as written here.
+//! too. Format 4 escapes a git reference's query. Decode it for manifest matching but keep
+//! the original source text for exact lock selectors.
 //!
 //! `[patch]` and `[replace]` need no reading of their own: the lock already holds the package a
 //! patch chose, under the source it came from, and the dependency entries name it.
@@ -87,7 +88,10 @@ pub const CRATES_IO_SPARSE: &str = "https://index.crates.io/";
 impl LockSource<'_> {
     pub fn is_crates_io(&self) -> bool {
         match self {
-            LockSource::Registry { url, .. } => url.as_str() == CRATES_IO_GIT || url.as_str() == CRATES_IO_SPARSE,
+            LockSource::Registry { url, .. } => {
+                let index = url.as_str().trim_end_matches('/');
+                index == CRATES_IO_GIT || index == CRATES_IO_SPARSE.trim_end_matches('/')
+            }
             LockSource::Path | LockSource::Git { .. } => false,
         }
     }
@@ -248,7 +252,7 @@ impl<'a> Lock<'a> {
                         Some(item) => item.as_str().filter(|s| !s.is_empty())
                             .ok_or_else(|| bad(line, name, "expected a nonempty source string", "", alloc))?,
                     };
-                    let source = source_of(source_text, alloc).ok_or_else(|| bad(line, name, "has a source that is no registry, sparse or git source", source_text, alloc))?;
+                    let source = source_of(source_text, format, alloc).ok_or_else(|| bad(line, name, "has a source that is no registry, sparse or git source", source_text, alloc))?;
                     let checksum = match table.get("checksum") {
                         Some(item) => {
                             let sum = item.as_str().ok_or_else(|| bad(line, name, "expected a checksum string", "", alloc))?;
@@ -470,7 +474,7 @@ fn source_key(source: &str) -> (&str, &str) {
 }
 
 /// `source` as written read, `Path` for none; `None` when it is no source cargo writes.
-fn source_of<'a>(source: &str, alloc: Alloc<'a>) -> Option<LockSource<'a>> {
+fn source_of<'a>(source: &str, format: LockFormat, alloc: Alloc<'a>) -> Option<LockSource<'a>> {
     if source.is_empty() {
         return Some(LockSource::Path);
     }
@@ -498,7 +502,29 @@ fn source_of<'a>(source: &str, alloc: Alloc<'a>) -> Option<LockSource<'a>> {
         if value.is_empty() || !matches!(reference, GitReference::DefaultBranch) {
             return None;
         }
-        let value = String::from_str_in(value, alloc);
+        let value = if format.0 == Some(4) {
+            // Split query pairs before decoding so an escaped '&' stays in the reference.
+            let mut decoded = Vec::with_capacity_in(value.len(), alloc);
+            let mut bytes = value.bytes();
+            while let Some(byte) = bytes.next() {
+                decoded.push(match byte {
+                    b'+' => b' ',
+                    b'%' => {
+                        let high = char::from(bytes.next()?).to_digit(16)?;
+                        let low = char::from(bytes.next()?).to_digit(16)?;
+                        let Ok(octet) = u8::try_from(high * 16 + low) else { return None };
+                        octet
+                    }
+                    literal => literal,
+                });
+            }
+            match String::from_utf8(decoded) {
+                Ok(text) => text,
+                Err(_) => return None,
+            }
+        } else {
+            String::from_str_in(value, alloc)
+        };
         reference = match key {
             "branch" => GitReference::Branch(value),
             "tag" => GitReference::Tag(value),
@@ -513,6 +539,38 @@ fn source_of<'a>(source: &str, alloc: Alloc<'a>) -> Option<LockSource<'a>> {
 mod tests {
 
     use super::{Checksum, GitReference, Lock, LockFormat, LockRefused, LockSource, MOST_LOCK_BYTES};
+
+    #[test]
+    fn crates_io_index_identity_ignores_trailing_slashes_only() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for (source, expected) in [
+            ("registry+https://github.com/rust-lang/crates.io-index/", true),
+            ("sparse+https://index.crates.io", true),
+            ("registry+https://index.crates.io/", true),
+            ("sparse+https://index.crates.io/other/", false),
+            ("sparse+https://index.crates.io.example/", false),
+        ] {
+            assert_eq!(super::source_of(source, LockFormat(Some(4)), alloc).unwrap().is_crates_io(), expected);
+        }
+    }
+
+    #[test]
+    fn git_query_decoding_depends_on_format_and_preserves_selectors() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let raw = "topic%2Fone%2Btwo%26three+%C3%A9";
+        for (format, expected) in [(3, raw), (4, "topic/one+two&three é")] {
+            let base = std::format!("git+https://host/repo?branch={raw}");
+            let text = std::format!("version = {format}\n[[package]]\nname = 'lib'\nversion = '1.0.0'\nsource = '{base}#abc'");
+            let lock = Lock::read(text.as_bytes(), alloc).unwrap();
+            let id = lock.entry(&std::format!("lib 1.0.0 ({base})")).unwrap();
+            assert!(matches!(&lock.package(id).source, LockSource::Git { reference: GitReference::Branch(branch), .. }
+                if branch.as_str() == expected));
+        }
+        for invalid in ["%", "%fg", "%ff"] {
+            let source = std::format!("git+https://host/repo?tag={invalid}#abc");
+            assert!(super::source_of(&source, LockFormat(Some(4)), alloc).is_none());
+        }
+    }
 
     const LOCK: &str = r#"
 version = 4

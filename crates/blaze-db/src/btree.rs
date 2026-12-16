@@ -961,8 +961,16 @@ fn write_internal_node<D: BlockDriver, A: Allocator + Copy>(
     Ok(page)
 }
 
-/// Authenticate a nonempty tree root or child without allocating decoded entries.
+/// A catalog may only publish roots that pass the same local checks as traversal.
 pub(crate) fn read_verified_page<D: BlockDriver, A: Allocator + Copy>(
+    pager: &mut Pager<D, A>,
+    expected: PageRef,
+) -> Result<(), DbError> {
+    let mut path = Path::ROOT;
+    read_node(pager, expected, &mut path).map(|_| ())
+}
+
+fn read_authenticated_page<D: BlockDriver, A: Allocator + Copy>(
     pager: &mut Pager<D, A>,
     expected: PageRef,
 ) -> Result<Block4K, DbError> {
@@ -1012,7 +1020,7 @@ fn read_node<D: BlockDriver, A: Allocator + Copy>(
         return Err(DbError::CorruptPage { page: expected_pba, reason: "excessive B+Tree depth" });
     }
     let alloc = pager.allocator();
-    let block = read_verified_page(pager, expected)?;
+    let block = read_authenticated_page(pager, expected)?;
     let raw = block.as_bytes();
     path.depth += 1;
     let kind = raw[4];
@@ -1020,8 +1028,13 @@ fn read_node<D: BlockDriver, A: Allocator + Copy>(
     let mut cursor = NODE_HEADER_LEN;
     let body_end = NODE_HEADER_LEN + NODE_BODY_LEN;
 
-    match kind {
+    let node = match kind {
         KIND_LEAF => {
+            // Deleting the last entry retires the leaf. Only PageRef::EMPTY
+            // denotes an empty tree, never an allocated zero-entry leaf.
+            if entry_count == 0 {
+                return Err(DbError::CorruptPage { page: expected_pba, reason: "empty B+Tree leaf" });
+            }
             if entry_count > NODE_BODY_LEN / 4 {
                 return Err(DbError::CorruptPage { page: expected_pba, reason: "excess leaf entries" });
             }
@@ -1072,7 +1085,7 @@ fn read_node<D: BlockDriver, A: Allocator + Copy>(
                     .map_err(|_| DbError::AllocFailed)?;
                 cursor = v_end;
             }
-            Ok(DecodedNode::Leaf(LeafNode { entries }))
+            DecodedNode::Leaf(LeafNode { entries })
         }
         KIND_INTERNAL => {
             if entry_count > (NODE_BODY_LEN - PageRef::LEN) / SEPARATOR_HEADER_LEN {
@@ -1085,15 +1098,13 @@ fn read_node<D: BlockDriver, A: Allocator + Copy>(
             let mut previous: Option<&[u8]> = None;
             // CoW can retain older children. Check every edge here, including
             // subtrees that a point lookup or path copy will never descend.
-            let valid_addresses = 2..pager.capacity();
-            let valid_child = |child: PageRef| {
-                valid_addresses.contains(&child.pba)
-                    && child.pba != expected_pba
-                    && child.txg <= expected.txg
+            let require_child = |child: PageRef| {
+                if child == PageRef::EMPTY || child.pba == expected_pba || child.txg > expected.txg {
+                    return Err(DbError::CorruptPage { page: expected_pba, reason: "invalid internal child" });
+                }
+                pager.require_live(child)
             };
-            if !valid_child(leftmost) {
-                return Err(DbError::CorruptPage { page: expected_pba, reason: "invalid leftmost child" });
-            }
+            require_child(leftmost)?;
             cursor += PageRef::LEN;
             let mut keys = Vec::try_with_capacity_in(entry_count, alloc)?;
             let mut children = Vec::try_with_capacity_in(entry_count + 1, alloc)?;
@@ -1124,24 +1135,32 @@ fn read_node<D: BlockDriver, A: Allocator + Copy>(
                     page: expected_pba,
                     reason: "internal key slice out of bounds",
                 })?;
-                if !path.contains(k_slice) || previous.is_some_and(|k| k >= k_slice) {
+                // Even a stale separator left by deletion must leave room for
+                // a nonempty left child in the inherited key interval.
+                if k_slice <= path.lower.unwrap_or(&[])
+                    || path.upper.is_some_and(|hi| k_slice >= hi)
+                    || previous.is_some_and(|k| k >= k_slice)
+                {
                     return Err(DbError::CorruptPage { page: expected_pba, reason: "invalid separator order" });
                 }
                 previous = Some(k_slice);
-                if !valid_child(child_pba)
-                    || children.iter().any(|child| child.pba == child_pba.pba)
-                {
-                    return Err(DbError::CorruptPage { page: expected_pba, reason: "invalid internal child" });
+                require_child(child_pba)?;
+                if children.iter().any(|child| child.pba == child_pba.pba) {
+                    return Err(DbError::CorruptPage { page: expected_pba, reason: "duplicate internal child" });
                 }
                 keys.try_push(copy_bytes(k_slice, alloc)?)
                     .map_err(|_| DbError::AllocFailed)?;
                 children.try_push(child_pba).map_err(|_| DbError::AllocFailed)?;
                 cursor = k_end;
             }
-            Ok(DecodedNode::Internal(InternalNode { keys, children }))
+            DecodedNode::Internal(InternalNode { keys, children })
         }
-        _ => Err(DbError::CorruptPage { page: expected_pba, reason: "unknown B+Tree node kind" }),
+        _ => return Err(DbError::CorruptPage { page: expected_pba, reason: "unknown B+Tree node kind" }),
+    };
+    if raw[cursor..body_end].iter().any(|&byte| byte != 0) {
+        return Err(DbError::CorruptPage { page: expected_pba, reason: "nonzero B+Tree padding" });
     }
+    Ok(node)
 }
 
 fn copy_into(dst: &mut [u8], off: usize, src: &[u8]) {
@@ -1168,4 +1187,65 @@ fn read_u64_le(src: &[u8], off: usize) -> u64 {
         return 0;
     };
     u64::from_le_bytes(arr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_own::testing::TestHeap;
+    use bstd::storage::SimBlockVol;
+    use crate::pager::DriverRef;
+
+    #[test]
+    fn path_copy_rejects_a_retired_sibling_before_reusing_its_address() {
+        let mut sim = SimBlockVol::<12, 8>::new();
+        let mut pager = Pager::format(DriverRef(&mut sim), TestHeap).unwrap();
+        for (sibling, key) in [(1, b"b"), (2, b"a")] {
+            pager.begin_tx().unwrap();
+            let leaf = insert(&mut pager, PageRef::EMPTY, b"a", &[1; 2500]).unwrap().root_pba;
+            let root = insert(&mut pager, leaf, b"b", &[2; 2500]).unwrap().root_pba;
+            let pages = collect_pages(&mut pager, root).unwrap();
+            let page = pages.as_slice()[sibling];
+            pager.retire_page(page).unwrap();
+            let expected = DbError::CorruptPage { page, reason: "free or unstaged page" };
+            assert_eq!(get(&mut pager, root, key).err(), Some(expected));
+            assert_eq!(insert(&mut pager, root, key, b"new").err(), Some(expected));
+            pager.rollback_tx().unwrap();
+        }
+    }
+
+    #[test]
+    fn rechecksummed_noncanonical_nodes_cannot_hide_entries_or_be_published() {
+        let mut sim = SimBlockVol::<12, 8>::new();
+        let mut pager = Pager::format(DriverRef(&mut sim), TestHeap).unwrap();
+        pager.begin_tx().unwrap();
+        let left = insert(&mut pager, PageRef::EMPTY, b"a", b"x").unwrap().root_pba;
+        let right = insert(&mut pager, PageRef::EMPTY, b"b", b"y").unwrap().root_pba;
+
+        for (kind, count, padding, reason) in [
+            (KIND_LEAF, 0, 0, "empty B+Tree leaf"),
+            (KIND_LEAF, 1, 1, "nonzero B+Tree padding"),
+            (KIND_INTERNAL, 1, 1, "nonzero B+Tree padding"),
+            (KIND_INTERNAL, 1, 0, "invalid separator order"),
+        ] {
+            let pba = pager.alloc_page().unwrap();
+            let mut block = Block4K::ZERO;
+            let body = &mut block.as_bytes_mut()[NODE_HEADER_LEN..NODE_HEADER_LEN + NODE_BODY_LEN];
+            if kind == KIND_INTERNAL {
+                copy_into(body, 0, &left.to_le_bytes());
+                copy_into(body, PageRef::LEN + 2, &right.to_le_bytes());
+                // The other case leaves an empty separator, making "a" unreachable.
+                if padding != 0 {
+                    copy_into(body, PageRef::LEN, &1u16.to_le_bytes());
+                    copy_into(body, PageRef::LEN + SEPARATOR_HEADER_LEN, b"b");
+                }
+            }
+            body[NODE_BODY_LEN - 1] = padding;
+            let root = finalize_btree_page(&mut block, kind, count, pba, pager.active_txg());
+            pager.write_page(root, block).unwrap();
+            let expected = DbError::CorruptPage { page: pba, reason };
+            assert_eq!(get(&mut pager, root, b"a").err(), Some(expected));
+            assert_eq!(read_verified_page(&mut pager, root), Err(expected));
+        }
+    }
 }

@@ -1340,6 +1340,87 @@ fn synced_but_unpublished_page_cannot_replace_same_generation_retry() {
 }
 
 #[test]
+fn primary_conflict_probes_refuse_malformed_rows() {
+    with_shop_schema(|schema| {
+        let mut sim = boxed_sim::<64, 32>(TestHeap);
+        let mut db = seeded_db(DriverRef(&mut *sim), schema);
+        for sql in [
+            INSERT_SECOND,
+            "insert into users (name, score, active) values ('b', 20, true)",
+            "update users set id = 2 where id = 1",
+        ] {
+            db.begin_raw().expect("begin");
+            let (_, table) = db.catalog.find_table_mut("users").expect("users");
+            let key = encode_sort_key(ValueRef::Integer(2), TestHeap).expect("key");
+            table.root_pba = btree::insert(&mut db.pager, table.root_pba, key.as_slice(), b"x")
+                .expect("plant truncated row").root_pba;
+            assert!(matches!(
+                db.query_sql_in_raw_tx(schema, sql, &[]),
+                Err(DbError::CorruptRecord { .. }),
+            ));
+        }
+    });
+}
+
+#[test]
+fn unique_scan_refuses_repeated_non_null_prefixes() {
+    with_shop_schema(|schema| {
+        let mut sim = boxed_sim::<64, 32>(TestHeap);
+        let mut db = seeded_db(DriverRef(&mut *sim), schema);
+        db.query_sql(schema, INSERT_SECOND, &[]).expect("insert");
+        db.query_sql(schema, "update users set score = 10 where id = 2", &[]).expect("update");
+        db.create_index("scores", "users", "score", false).expect("index");
+        for sql in [
+            "select id from users where score = 10",
+            "delete from users where id = 1",
+        ] {
+            db.catalog.indexes[0].unique = true;
+            assert_eq!(
+                db.query_sql(schema, sql, &[]).err(),
+                Some(DbError::CorruptRecord { reason: "duplicate unique index prefix" }),
+            );
+        }
+    });
+}
+
+#[test]
+fn authenticated_index_cells_must_be_empty_and_reference_real_rows() {
+    with_shop_schema(|schema| {
+        let mut sim = boxed_sim::<64, 32>(TestHeap);
+        let mut db = seeded_db(DriverRef(&mut *sim), schema);
+        db.create_index("unique_score", "users", "score", true).expect("index");
+        db.begin_raw().expect("begin");
+        let ix = &mut db.catalog.indexes[0];
+        for (score, id, payload) in [(10, 1, &b"x"[..]), (20, 9, &b""[..])] {
+            let key = encode_composite_index_key(
+                ValueRef::Integer(score), ValueRef::Integer(id), TestHeap,
+            ).expect("key");
+            ix.root_pba = btree::insert(&mut db.pager, ix.root_pba, key.as_slice(), payload)
+                .expect("plant malformed entry").root_pba;
+        }
+        let old = db.pager.catalog_root_pba();
+        db.catalog.save(&mut db.pager, old).expect("save");
+        db.commit_planted(NoPlant).expect("publish");
+        drop(db);
+        let mut db = Database::open(DriverRef(&mut *sim), TestHeap).expect("open");
+        for sql in [
+            "select id from users where score = 10",
+            "select id from users where score between 9 and 11",
+            "delete from users where id = 1",
+        ] {
+            assert_eq!(
+                db.query_sql(schema, sql, &[]).err(),
+                Some(DbError::CorruptRecord { reason: "unexpected secondary index payload" }),
+            );
+        }
+        assert_eq!(
+            db.query_sql(schema, INSERT_SECOND, &[]).err(),
+            Some(DbError::CorruptRecord { reason: "secondary index references a missing primary key" }),
+        );
+    });
+}
+
+#[test]
 fn failed_mutations_cannot_publish_partial_rows_or_indexes() {
     with_shop_schema(|schema| {
         let mut sim = boxed_sim::<64, 32>(TestHeap);

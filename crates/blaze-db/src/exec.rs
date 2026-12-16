@@ -346,24 +346,54 @@ fn decode_table_row<A: Allocator + Copy>(
     Ok(values)
 }
 
-fn fetch_index_row<D: BlockDriver, A: Allocator + Copy>(
+fn primary_key_exists<D: BlockDriver, A: Allocator + Copy>(
     pager: &mut Pager<D, A>,
     table: &CatalogTable<A>,
-    column: u32,
     key: &[u8],
     alloc: A,
+) -> Result<bool, DbError> {
+    let Some(raw) = btree::get(pager, table.root_pba, key)? else {
+        return Ok(false);
+    };
+    decode_table_row(table, key, raw, alloc)?;
+    Ok(true)
+}
+
+fn validate_index_payload(payload: &[u8]) -> Result<(), DbError> {
+    if !payload.is_empty() {
+        return Err(DbError::CorruptRecord { reason: "unexpected secondary index payload" });
+    }
+    Ok(())
+}
+
+fn fetch_index_row<'k, D: BlockDriver, A: Allocator + Copy>(
+    pager: &mut Pager<D, A>,
+    table: &CatalogTable<A>,
+    ix: &crate::catalog::CatalogIndex<A>,
+    key: &'k [u8],
+    payload: &[u8],
+    previous_unique: &mut Option<&'k [u8]>,
+    alloc: A,
 ) -> Result<ScannedRow<A>, DbError> {
+    validate_index_payload(payload)?;
     let (prefix, suffix) = split_composite_index_key(key)?;
     let raw = btree::get(pager, table.root_pba, suffix)?.ok_or(DbError::CorruptRecord {
         reason: "secondary index references a missing primary key",
     })?;
     let values = decode_table_row(table, suffix, raw, alloc)?;
-    let indexed = values.get(usize::try_from(column).unwrap_or(usize::MAX))
+    let indexed = values.get(usize::try_from(ix.column_index).unwrap_or(usize::MAX))
         .ok_or(DbError::CorruptRecord { reason: "indexed column missing from row" })?;
     let mut pk_key = Vec::try_with_capacity_in(prefix.len().max(suffix.len()), alloc)?;
     record::append_sort_key(indexed.as_value_ref(), &mut pk_key)?;
     if pk_key.as_slice() != prefix {
         return Err(DbError::CorruptRecord { reason: "secondary index disagrees with row" });
+    }
+    // Equal prefix-free keys are adjacent. SQL permits repeated NULLs.
+    if ix.unique && !indexed.is_null() {
+        if *previous_unique == Some(prefix) {
+            return Err(DbError::CorruptRecord { reason: "duplicate unique index prefix" });
+        }
+        *previous_unique = Some(prefix);
     }
     pk_key.clear();
     pk_key.try_extend_from_slice(suffix)?;
@@ -439,9 +469,13 @@ fn scan_with_access<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
             };
             let idx_entries =
                 btree::scan_range(pager, ix.root_pba, KeyBound::Included(prefix.as_slice()), end)?;
-            for (idx_key, _) in idx_entries {
+            let mut previous_unique = None;
+            for (idx_key, payload) in idx_entries.as_slice() {
                 stats.index_entries_scanned = stats.index_entries_scanned.saturating_add(1);
-                let row = fetch_index_row(pager, table, ix.column_index, idx_key.as_slice(), alloc)?;
+                let row = fetch_index_row(
+                    pager, table, ix, idx_key.as_slice(), payload.as_slice(),
+                    &mut previous_unique, alloc,
+                )?;
                 stats.rows_scanned = stats.rows_scanned.saturating_add(1);
                 out.try_push(row).map_err(|_| DbError::AllocFailed)?;
             }
@@ -486,9 +520,13 @@ fn scan_with_access<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
                 (None, _, _) => KeyBound::Unbounded,
             };
             let idx_entries = btree::scan_range(pager, ix.root_pba, start, end)?;
-            for (idx_key, _) in idx_entries {
+            let mut previous_unique = None;
+            for (idx_key, payload) in idx_entries.as_slice() {
                 stats.index_entries_scanned = stats.index_entries_scanned.saturating_add(1);
-                let row = fetch_index_row(pager, table, ix.column_index, idx_key.as_slice(), alloc)?;
+                let row = fetch_index_row(
+                    pager, table, ix, idx_key.as_slice(), payload.as_slice(),
+                    &mut previous_unique, alloc,
+                )?;
                 stats.rows_scanned = stats.rows_scanned.saturating_add(1);
                 out.try_push(row).map_err(|_| DbError::AllocFailed)?;
             }
@@ -901,7 +939,7 @@ fn exec_insert<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
         let (pk, pk_key) = if let Some(idx) = supplied_key {
             let value = row_vals.get(idx).ok_or(DbError::ColumnNotFound)?.as_value_ref();
             let key = encode_sort_key(value, alloc)?;
-            if btree::get(pager, current_root, key.as_slice())?.is_some() {
+            if primary_key_exists(pager, table, key.as_slice(), alloc)? {
                 return Err(DbError::DuplicatePrimaryKey);
             }
             (value, key)
@@ -909,7 +947,7 @@ fn exec_insert<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
             // Older catalogs did not advance next_rowid for explicit integer keys.
             let key = loop {
                 let candidate = encode_sort_key(ValueRef::Integer(next), alloc)?;
-                if btree::get(pager, current_root, candidate.as_slice())?.is_none() {
+                if !primary_key_exists(pager, table, candidate.as_slice(), alloc)? {
                     break candidate;
                 }
                 next = next.checked_add(1).ok_or(DbError::IntegerOverflow)?;
@@ -1045,8 +1083,9 @@ fn exec_update<D: BlockDriver, A: Allocator + Copy, B: Allocator>(
         let new_pk_key = encode_sort_key(new_pk_val.as_value_ref(), alloc)?;
         let pk_changed = new_pk_key.as_slice() != old.pk_key.as_slice();
 
-        let current_root = catalog.tables.get(table_idx).ok_or(DbError::TableNotFound)?.root_pba;
-        if pk_changed && btree::get(pager, current_root, new_pk_key.as_slice())?.is_some() {
+        let table = catalog.tables.get(table_idx).ok_or(DbError::TableNotFound)?;
+        let current_root = table.root_pba;
+        if pk_changed && primary_key_exists(pager, table, new_pk_key.as_slice(), alloc)? {
             return Err(DbError::DuplicatePrimaryKey);
         }
 
@@ -1218,6 +1257,24 @@ fn validate_row_against_catalog<A: Allocator>(
     Ok(())
 }
 
+fn unique_entry<D: BlockDriver, A: Allocator + Copy>(
+    pager: &mut Pager<D, A>,
+    root: PageRef,
+    prefix: &[u8],
+    alloc: A,
+) -> Result<Option<(Vec<u8, A>, Vec<u8, A>)>, DbError> {
+    let upper = next_prefix_upper_bound(prefix, alloc)?;
+    let end = match &upper {
+        Some(u) => KeyBound::Excluded(u.as_slice()),
+        None => KeyBound::Unbounded,
+    };
+    let mut matches = btree::scan_range(pager, root, KeyBound::Included(prefix), end)?;
+    if matches.len() > 1 {
+        return Err(DbError::CorruptRecord { reason: "duplicate unique index prefix" });
+    }
+    Ok(matches.pop())
+}
+
 fn check_unique_indexes<D: BlockDriver, A: Allocator + Copy>(
     pager: &mut Pager<D, A>,
     catalog: &Catalog<A>,
@@ -1238,16 +1295,14 @@ fn check_unique_indexes<D: BlockDriver, A: Allocator + Copy>(
             continue;
         }
         let prefix = encode_sort_key(val.as_value_ref(), alloc)?;
-        let upper = next_prefix_upper_bound(prefix.as_slice(), alloc)?;
-        let end = match &upper {
-            Some(u) => KeyBound::Excluded(u.as_slice()),
-            None => KeyBound::Unbounded,
-        };
-        let matches =
-            btree::scan_range(pager, ix.root_pba, KeyBound::Included(prefix.as_slice()), end)?;
-        for (existing_key, _) in matches {
-            let (_, existing_pk) = split_composite_index_key(existing_key.as_slice())?;
-            if ignore_pk_key != Some(existing_pk) {
+        if let Some((existing_key, payload)) =
+            unique_entry(pager, ix.root_pba, prefix.as_slice(), alloc)?
+        {
+            let (_, table) = catalog.find_table(table_name).ok_or(DbError::TableNotFound)?;
+            let existing = fetch_index_row(
+                pager, table, ix, existing_key.as_slice(), payload.as_slice(), &mut None, alloc,
+            )?;
+            if ignore_pk_key != Some(existing.pk_key.as_slice()) {
                 return Err(DbError::DuplicateUniqueIndex);
             }
         }
@@ -1298,6 +1353,16 @@ fn delete_secondary_indexes<D: BlockDriver, A: Allocator + Copy>(
             return Err(DbError::ColumnNotFound);
         };
         let key = encode_composite_index_key(val.as_value_ref(), pk_val, alloc)?;
+        // A primary-key mutation can bypass the index scan entirely.
+        let payload = if ix.unique && !val.is_null() {
+            let (prefix, _) = split_composite_index_key(key.as_slice())?;
+            unique_entry(pager, ix.root_pba, prefix, alloc)?
+                .filter(|(stored, _)| stored.as_slice() == key.as_slice())
+                .map(|(_, payload)| payload)
+        } else {
+            btree::get(pager, ix.root_pba, key.as_slice())?
+        }.ok_or(DbError::CorruptRecord { reason: "missing secondary index entry" })?;
+        validate_index_payload(payload.as_slice())?;
         let del = btree::delete(pager, ix.root_pba, key.as_slice())?;
         if !del.deleted {
             return Err(DbError::CorruptRecord { reason: "missing secondary index entry" });

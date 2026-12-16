@@ -188,7 +188,7 @@ pub fn check(
             Source::Path => {}
             Source::Registry { .. } => {
                 let strong = match &package.checksum {
-                    Checksum::Sha256(it) => it.len() == 64 && it.bytes().all(|b| b.is_ascii_hexdigit()),
+                    Checksum::Sha256(it) => blaze_hex::decode_lower_array::<32>(it.as_bytes()).is_ok(),
                     Checksum::Absent => false,
                 };
                 if !strong {

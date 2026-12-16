@@ -3,7 +3,7 @@
 
 use core::cmp::Ordering;
 
-use blaze_manifest::layout::{ArtifactSpec, DepKind, Member, PackageMeta, Source};
+use blaze_manifest::layout::{ArtifactSpec, DepKind, GitRef, Member, PackageMeta, Source};
 use blaze_own::{Alloc, String};
 use edition::PackageEdition;
 
@@ -78,6 +78,7 @@ pub enum DepSource<'a> {
     OutsideAnchor { path: Text<'a> },
     /// From a registry, with its requirement (`None`: `*`).
     Registry { req: Option<Text<'a>> },
+    /// Repository and optional ?branch=, ?tag= or ?rev= with the manifest's literal value.
     Git { url: Text<'a> },
 }
 
@@ -224,7 +225,16 @@ impl<'a> Package<'a> {
                 Source::Member(_) | Source::Path(_) => DepSource::Path,
                 Source::Outside(path) => DepSource::OutsideAnchor { path: own(path) },
                 Source::Registry { req, .. } => DepSource::Registry { req: req.as_ref().map(|r| own(r)) },
-                Source::Git { url, .. } => DepSource::Git { url: own(url) },
+                Source::Git { url, reference } => {
+                    // Keep the reference in the source identity that resolution and its digest share.
+                    let url = match reference {
+                        GitRef::DefaultBranch => own(url),
+                        GitRef::Branch(value) => blaze_own::format_in!(alloc, "{url}?branch={value}"),
+                        GitRef::Tag(value) => blaze_own::format_in!(alloc, "{url}?tag={value}"),
+                        GitRef::Rev(value) => blaze_own::format_in!(alloc, "{url}?rev={value}"),
+                    };
+                    DepSource::Git { url }
+                }
             };
             deps.push(Dep {
                 key: own(&dep.name),
