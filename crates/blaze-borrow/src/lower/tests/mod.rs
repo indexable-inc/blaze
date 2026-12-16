@@ -1,4 +1,5 @@
 mod adversarial_soundness_tests;
+mod callable_index_tests;
 mod closure_requirements_tests;
 mod coroutine_tests;
 mod drop_facts_tests;

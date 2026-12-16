@@ -32,13 +32,13 @@ use crate::lower::{AdtFacts, CalleeFacts, Facts, Plant, Region, Variance};
 use super::region_fixture::{Decls, FnHead, P0, P1, WithRegions, checked, findings};
 
 #[derive(Default)]
-struct AdvFacts {
+pub(super) struct AdvFacts {
     copy_adts: vec::Vec<ItemKey>,
     drop_adts: [Option<ItemKey>; 2],
     cell_adt: Option<ItemKey>,
     covariant_adt: Option<ItemKey>,
-    s_adt: Option<ItemKey>,
-    pair_adt: Option<ItemKey>,
+    pub(super) s_adt: Option<ItemKey>,
+    pub(super) pair_adt: Option<ItemKey>,
     solve_result: Option<ItemKey>,
     error_slot: Option<ItemKey>,
     deref_mut_adt: Option<ItemKey>,

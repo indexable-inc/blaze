@@ -15,7 +15,7 @@
 
 #![forbid(unsafe_code)]
 
-use blaze_own::Vec;
+use blaze_own::{BTreeMap, Vec};
 use core::alloc::Allocator;
 
 use blaze_flow::flow::{Block, BorrowKind, Flow, FlowBuilder, Loan, Local, Operand, Origin, Place, Proj, Span, StmtKind};
@@ -1453,9 +1453,11 @@ struct Lower<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule = one_
     /// built once on demand in `O(exprs)` so closure expectation & write-order walks take
     /// `O(depth)` instead of `O(exprs * depth)`.
     expr_parents: core::cell::OnceCell<closure::ExprParents<A>>,
-    local_writes: core::cell::OnceCell<blaze_own::BTreeMap<PatId, LocalWrites, A>>,
+    local_writes: core::cell::OnceCell<BTreeMap<PatId, LocalWrites<A>, A>>,
     owner_params: core::cell::OnceCell<blaze_own::BTreeMap<PatId, usize, A>>,
-    closure_params: core::cell::OnceCell<blaze_own::BTreeMap<PatId, (usize, usize), A>>,
+    pat_fields: core::cell::OnceCell<Vec<FieldSource, A>>,
+    callable: core::cell::OnceCell<CallableIndex<A>>,
+    written: core::cell::OnceCell<BTreeMap<(ExprId, u32), Vec<&'b blaze_typeck::ClosureParamRegion, A>, A>>,
     /// Per pattern: the flow local of a binding (`Dense` for top-level, `Sparse` for nested).
     pat_local: PatLocals<A>,
     local_ty: Vec<TyD, A>,
@@ -1598,9 +1600,116 @@ struct Lower<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule = one_
     pub(crate) from_trait: Option<ItemKey>,
 }
 
+#[derive(Clone, Copy)]
+enum FieldSource { None, One((ItemKey, u32, u32)), Ambiguous }
+
+/// Ordered pattern searches stop at a second hit. An error in the same root
+/// as a hit is invisible (the old membership walk already found its target).
+/// Thus only the first two failing roots can ever affect a query.
+#[derive(Default)]
+struct Failures([Option<(usize, Refusal)>; 2]);
+
+impl Failures {
+    fn add(&mut self, at: usize, err: Refusal) {
+        if let Some(slot) = self.0.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some((at, err));
+        }
+    }
+
+    fn check(&self, from: usize, until: usize) -> Result<(), Refusal> {
+        for &(i, err) in self.0.iter().flatten() {
+            if from <= i && i < until { return Err(err) }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Default)]
-struct LocalWrites {
-    assigned: bool,
+struct Hits {
+    first: Option<usize>,
+    second: Option<usize>,
+}
+
+impl Hits {
+    fn add(&mut self, at: usize) {
+        if *self.first.get_or_insert(at) != at {
+            self.second.get_or_insert(at);
+        }
+    }
+
+    fn first(self, errors: &Failures) -> Result<Option<usize>, Refusal> {
+        errors.check(0, self.first.unwrap_or(usize::MAX))?;
+        Ok(self.first)
+    }
+
+    fn unique(self, first: usize, errors: &Failures) -> Result<bool, Refusal> {
+        errors.check(first + 1, self.second.unwrap_or(usize::MAX))?;
+        Ok(self.second.is_none())
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct PatSources {
+    direct: Hits,
+    binding: Hits,
+    matches: Hits,
+    closure: Option<usize>,
+    binding_slot: Option<u32>,
+    closure_slot: Option<u32>,
+    written: Option<(ExprId, usize)>,
+}
+
+struct BindingRoot {
+    tuple_error: Option<Refusal>,
+    init: ExprId,
+    annotated: bool,
+    param: Option<usize>,
+}
+
+impl BindingRoot {
+    fn slot(&self, slot: Option<u32>) -> Result<Option<u32>, Refusal> {
+        if slot.is_none() && let Some(err) = self.tuple_error { return Err(err) }
+        Ok(slot.filter(|&k| k != u32::MAX))
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ClosureSite {
+    call: Option<(ExprId, u32)>,
+    receiver: Option<ExprId>,
+}
+
+struct CallableIndex<A: Allocator> {
+    pats: Vec<PatSources, A>,
+    invalid: BTreeMap<PatId, PatSources, A>,
+    roots: Vec<BindingRoot, A>,
+    bindings: Failures,
+    matches: Failures,
+    closures: Failures,
+    sites: Vec<ClosureSite, A>,
+    call_error: Option<Refusal>,
+}
+
+impl<A: Allocator> CallableIndex<A> {
+    fn closure(&self, p: PatId) -> Result<Option<(&BindingRoot, &ClosureSite)>, Refusal> {
+        let at = self.row(p).closure;
+        self.closures.check(0, at.unwrap_or(usize::MAX))?;
+        let Some(root) = at.and_then(|i| self.roots.get(i)) else { return Ok(None) };
+        Ok(self.sites.get(root.init.ix()).map(|site| (root, site)))
+    }
+
+    fn row(&self, p: PatId) -> PatSources {
+        self.pats.get(p.ix()).or_else(|| self.invalid.get(&p)).copied().unwrap_or_default()
+    }
+
+    fn row_mut(&mut self, p: PatId) -> &mut PatSources {
+        // A target is compared before dereferencing it, even for invalid IDs.
+        self.pats.get_mut(p.ix()).unwrap_or_else(|| self.invalid.entry(p).or_insert(PatSources::default()))
+    }
+}
+
+struct LocalWrites<A: Allocator> {
+    assigns: Vec<ExprId, A>,
     compound: bool,
     borrows: usize,
     raw_or_out: bool,
@@ -1801,7 +1910,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             expr_parents: core::cell::OnceCell::new(),
             local_writes: core::cell::OnceCell::new(),
             owner_params: core::cell::OnceCell::new(),
-            closure_params: core::cell::OnceCell::new(),
+            pat_fields: core::cell::OnceCell::new(),
+            callable: core::cell::OnceCell::new(),
+            written: core::cell::OnceCell::new(),
             pat_local,
             local_ty: Vec::new_in(alloc),
             local_origs: Vec::new_in(alloc),
@@ -10120,12 +10231,14 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         }
     }
 
-    /// Whether pattern `root` contains binding `target` anywhere inside it.
-    fn pat_contains(&self, root: PatId, target: PatId) -> Result<bool, Refusal> {
-        if root == target {
-            return Ok(true);
-        }
-        let mut todo: Vec<PatId, A> = Vec::new_in(self.alloc);
+    // Eager indexing also visits unrelated malformed lists. List::range adds in u32.
+    fn indexed_slice<T>(rows: &[T], list: List) -> Option<&[T]> {
+        let end = list.start.checked_add(list.len)?;
+        rows.get(list.start as usize..end as usize)
+    }
+
+    fn walk_pat(&self, root: PatId, todo: &mut Vec<PatId, A>, mut stop: impl FnMut(PatId) -> bool) -> Result<bool, Refusal> {
+        todo.clear();
         todo.push(root);
         let mut steps = 0usize;
         while let Some(q) = todo.pop() {
@@ -10133,15 +10246,106 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             if steps > self.body.pats.len() + 1 {
                 return self.refuse_pat(Form::Bound, root);
             }
-            if q == target {
-                return Ok(true);
-            }
-            let Some(&pat) = self.body.pats.get(q.ix()) else {
-                return self.refuse_pat(Form::Malformed, q);
-            };
-            self.sub_pats(pat, &mut todo)?;
+            if stop(q) { return Ok(true) }
+            self.sub_pats(self.pattern(q)?, todo)?;
         }
         Ok(false)
+    }
+
+    fn pat_contains(&self, root: PatId, target: PatId) -> Result<bool, Refusal> {
+        self.walk_pat(root, &mut Vec::new_in(self.alloc), |q| q == target)
+    }
+
+    fn callable_index(&self) -> &CallableIndex<A> {
+        self.callable.get_or_init(|| {
+            let mut index = CallableIndex {
+                pats: Vec::new_in(self.alloc), invalid: BTreeMap::new_in(self.alloc), roots: Vec::new_in(self.alloc),
+                bindings: Failures::default(), matches: Failures::default(), closures: Failures::default(),
+                sites: Vec::new_in(self.alloc), call_error: None,
+            };
+            index.pats.resize(self.body.pats.len(), PatSources::default());
+            index.sites.resize(self.body.exprs.len(), ClosureSite::default());
+            let mut todo = Vec::new_in(self.alloc);
+            let mut add = |idx: &mut CallableIndex<A>, pat, init, annotated, param: Option<usize>, group: Option<usize>| {
+                let at = idx.roots.len();
+                if let Some(pi) = param {
+                    idx.row_mut(pat).written.get_or_insert((init, pi));
+                }
+                let result = self.walk_pat(pat, &mut todo, |q| {
+                    let row = idx.row_mut(q);
+                    if param.is_some() {
+                        row.closure.get_or_insert(at);
+                    } else {
+                        row.binding.add(at);
+                        if let Some(id) = group { row.matches.add(id) }
+                    }
+                    false
+                });
+                if let Err(err) = result {
+                    if param.is_some() { idx.closures.add(at, err) } else { idx.bindings.add(at, err) }
+                    if let Some(id) = group { idx.matches.add(id, err) }
+                }
+                let tuple_error = self.tuple_slots(pat, &mut todo, |p, k| {
+                    let row = idx.row_mut(p);
+                    if row.binding.first == Some(at) { row.binding_slot.get_or_insert(k); }
+                    if row.closure == Some(at) { row.closure_slot.get_or_insert(k); }
+                }).err();
+                idx.roots.push(BindingRoot { init, annotated, param, tuple_error });
+                result.is_ok()
+            };
+            for &stmt in self.body.stmts {
+                let TStmt::Let { pat, init: Some(i), ty, .. } = stmt else { continue };
+                let at = index.roots.len();
+                for q in self.direct_pats(pat) {
+                    index.row_mut(q).direct.add(at);
+                }
+                add(&mut index, pat, i, ty.is_some(), None, None);
+            }
+            for (i, &expr) in self.body.exprs.iter().enumerate() {
+                let Ok(id) = u32::try_from(i).map(ExprId) else { break };
+                if let Expr::Let { pat, init } = expr {
+                    add(&mut index, pat, init, false, None, None);
+                } else if let Expr::Match { scrutinee, arms } = expr {
+                    let mut group = Some(i);
+                    for arm in Self::indexed_slice(self.body.arms, arms).unwrap_or(&[]) {
+                        // A failed arm blocks further iterator hits in this match. Bindings
+                        // still search each arm independently, including duplicate patterns.
+                        if !add(&mut index, arm.pat, scrutinee, false, None, group) { group = None }
+                    }
+                } else if let Expr::Closure { params, .. } = expr {
+                    let Some(ps) = Self::indexed_slice(self.body.pat_lists, params) else { continue };
+                    for (pi, &pat) in ps.iter().enumerate() {
+                        add(&mut index, pat, id, false, Some(pi), None);
+                    }
+                } else if let Expr::Call { args, .. } | Expr::MethodCall { args, .. } = expr {
+                    let receiver = if let Expr::MethodCall { receiver, .. } = expr { Some(receiver) } else { None };
+                    for (j, &arg) in Self::indexed_slice(self.body.expr_lists, args).unwrap_or(&[]).iter().enumerate() {
+                        if let Some(recv) = receiver && let Some(site) = index.sites.get_mut(arg.ix()) {
+                            site.receiver.get_or_insert(recv);
+                        }
+                        if index.call_error.is_some() { continue }
+                        let mut cur = arg;
+                        for _ in 0..8 {
+                            let node = match self.expr(cur) {
+                                Ok(node) => node,
+                                Err(err) => { index.call_error = Some(err); break }
+                            };
+                            if let Expr::Paren(next) | Expr::Ref { operand: next, .. } = node {
+                                cur = next;
+                            } else {
+                                if let Some(site) = index.sites.get_mut(cur.ix())
+                                    && let Ok(slot) = u32::try_from(j + usize::from(receiver.is_some()))
+                                {
+                                    site.call.get_or_insert((id, slot));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            index
+        })
     }
 
     /// Index parameters by their first occurrence in the owner's signature.
@@ -10155,33 +10359,28 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         }).get(&p).copied()
     }
 
-    fn written_closure_param(&self, p: PatId) -> Option<(ExprId, u32)> {
-        let params = self.closure_params.get_or_init(|| {
-            let mut map = blaze_own::BTreeMap::new_in(self.alloc);
-            for (ix, expr) in self.body.exprs.iter().enumerate() {
-                let Expr::Closure { params, .. } = *expr else { continue };
-                let Some(end) = params.start.checked_add(params.len) else { continue };
-                let Some(ps) = self.body.pat_lists.get(params.start as usize..end as usize) else { continue };
-                for (pi, &pat) in ps.iter().enumerate() {
-                    map.entry(pat).or_insert((ix, pi));
-                }
+    fn written_regions(&self, key: (ExprId, u32)) -> &[&'b blaze_typeck::ClosureParamRegion] {
+        self.written.get_or_init(|| {
+            let mut map = BTreeMap::new_in(self.alloc);
+            for r in self.body.closure_param_regions {
+                map.entry((r.closure, r.param)).or_insert_with(|| Vec::new_in(self.alloc)).push(r);
             }
             map
-        });
-        // Check the annotation only after selecting the first occurrence, even for
-        // malformed input that shares a pattern between closures.
-        let &(ix, pi) = params.get(&p)?;
-        let ce = ExprId(u32::try_from(ix).ok()?);
+        }).get(&key).map_or(&[], |rows| rows.as_slice())
+    }
+
+    fn written_closure_param(&self, p: PatId) -> Option<(ExprId, u32)> {
+        // Select the first direct occurrence before checking its annotation.
+        let (ce, pi) = self.callable_index().row(p).written?;
         let slot = u32::try_from(pi).ok()?;
-        let Expr::Closure { param_tys, .. } = *self.body.exprs.get(ix)? else { return None };
-        let end = param_tys.start.checked_add(param_tys.len)?;
-        self.body.opt_types.get(param_tys.start as usize..end as usize)?.get(pi)?.as_ref()?;
+        let Expr::Closure { param_tys, .. } = *self.body.exprs.get(ce.ix())? else { return None };
+        Self::indexed_slice(self.body.opt_types, param_tys)?.get(pi)?.as_ref()?;
         Some((ce, slot))
     }
 
     /// Index direct writes once for callable tracing. Raw and out references
     /// affect the direct-assignment proof only. A for loop allows its own borrow.
-    fn local_writes(&self, p: PatId) -> LocalWrites {
+    fn local_writes(&self, p: PatId) -> Option<&LocalWrites<A>> {
         let writes = self.local_writes.get_or_init(|| {
             let mut map = blaze_own::BTreeMap::new_in(self.alloc);
             for &expr in self.body.exprs {
@@ -10190,9 +10389,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     | Expr::RawRef { mutbl: Mutbl::Mut, operand: lhs }
                     | Expr::OutRef { operand: lhs }) = expr else { continue };
                 let Some(&Expr::Local(q)) = self.body.exprs.get(lhs.ix()) else { continue };
-                let row = map.entry(q).or_insert(LocalWrites::default());
-                if matches!(expr, Expr::Assign { .. }) {
-                    row.assigned = true;
+                let row = map.entry(q).or_insert_with(|| LocalWrites {
+                    assigns: Vec::new_in(self.alloc), compound: false, borrows: 0, raw_or_out: false, captured: false,
+                });
+                if let Expr::Assign { rhs, .. } = expr {
+                    row.assigns.push(rhs);
                 } else if matches!(expr, Expr::AssignOp { .. }) {
                     row.compound = true;
                 } else if matches!(expr, Expr::Ref { .. }) {
@@ -10208,68 +10409,69 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             }
             map
         });
-        writes.get(&p).copied().unwrap_or_default()
+        writes.get(&p)
     }
 
     fn local_is_immutable(&self, p: PatId) -> bool {
-        let w = self.local_writes(p);
-        !w.assigned && !w.compound && w.borrows == 0
+        self.local_writes(p).is_none_or(|w| w.assigns.is_empty() && !w.compound && w.borrows == 0)
     }
 
-    /// If `p` is a `Pat::Bind` directly bound from a unique ADT/enum variant field in
-    /// `self.body.pats` (e.g. `Sorter::ByName(cmp)` or `S { cmp }`) and never reassigned or
-    /// mutably borrowed, returns `Some((adt, variant, field_idx))`. Scans `self.body.pats`
-    /// directly so nested closures capturing `p` see the same declared field signature as the
-    /// enclosing body.
+    /// The same eight candidate patterns are direct for written lets and ADT fields.
+    fn direct_pats(&self, root: PatId) -> impl Iterator<Item = PatId> + '_ {
+        core::iter::successors(Some(root), move |p| {
+            let Pat::Ref { inner, .. } = *self.body.pats.get(p.ix())? else { return None };
+            Some(inner)
+        }).take(8)
+    }
+
+    /// Nested closures see the same declared field signature as the enclosing body.
     fn pat_field_source(&self, p: PatId) -> Result<Option<(ItemKey, u32, u32)>, Refusal> {
-        if !matches!(self.body.pats.get(p.ix()), Some(Pat::Bind { .. })) || !self.local_is_immutable(p) {
+        if self.ck.pat_defs.column::<0>().is_empty()
+            || !matches!(self.body.pats.get(p.ix()), Some(Pat::Bind { .. }))
+            || !self.local_is_immutable(p)
+        {
             return Ok(None);
         }
-        let matches_target = |mut sp: PatId| -> bool {
-            for _ in 0..8 {
-                if sp == p {
-                    return true;
+        let fields = self.pat_fields.get_or_init(|| {
+            let mut rows = Vec::new_in(self.alloc);
+            rows.resize(self.body.pats.len(), FieldSource::None);
+            let mut record = |sp, src| {
+                if let Some(q) = self.direct_pats(sp).find(|q| matches!(self.body.pats.get(q.ix()), Some(Pat::Bind { .. })))
+                    && let Some(row) = rows.get_mut(q.ix())
+                {
+                    *row = match *row {
+                        FieldSource::None => FieldSource::One(src),
+                        FieldSource::One(old) if old == src => FieldSource::One(src),
+                        FieldSource::One(..) | FieldSource::Ambiguous => FieldSource::Ambiguous,
+                    };
                 }
-                let Some(&Pat::Ref { inner, .. }) = self.body.pats.get(sp.ix()) else { return false };
-                sp = inner;
-            }
-            false
-        };
-        let mut found: Option<(ItemKey, u32, u32)> = None;
-        for (i, pat) in self.body.pats.iter().enumerate() {
-            let Ok(idx) = u32::try_from(i) else { break };
-            let parent = PatId(idx);
-            if let Pat::TupleStruct { elems, rest, .. } = *pat {
-                let es = self.body.pat_lists.get(elems.range()).unwrap_or(&[]);
-                for (j, &sp) in es.iter().enumerate() {
-                    if !matches_target(sp) {
-                        continue;
-                    }
-                    let Ok((adt, variant)) = self.variant_of(parent) else { continue };
+            };
+            // pat_defs is sorted by id. Use the first row just as pat_def does.
+            let defs = &self.ck.pat_defs;
+            let mut prev = None;
+            for (&p, &def) in defs.column::<0>().iter().zip(defs.column::<1>().iter()) {
+                if prev.replace(p) == Some(p) { continue }
+                let Some(&pat) = self.body.pats.get(p.ix()) else { continue };
+                let Ok((adt, variant)) = self.pattern_variant(p, Some(def)) else { continue };
+                if let Pat::TupleStruct { elems, rest, .. } = pat {
                     let Some(n) = self.facts.field_count(adt, variant) else { continue };
-                    let fi = field_index(j, es.len(), n as usize, rest);
-                    let src = (adt, variant, fi);
-                    if found.is_some_and(|prev| prev != src) {
-                        return Ok(None);
+                    let es = Self::indexed_slice(self.body.pat_lists, elems).unwrap_or(&[]);
+                    for (j, &sp) in es.iter().enumerate() {
+                        // An unrelated malformed suffix can have more fields than the variant.
+                        if rest.is_some_and(|r| j >= r as usize) && es.len() - j > n as usize { continue }
+                        record(sp, (adt, variant, field_index(j, es.len(), n as usize, rest)));
                     }
-                    found = Some(src);
-                }
-            } else if let Pat::Struct { fields, .. } = *pat {
-                for f in self.body.field_pats.get(fields.range()).unwrap_or(&[]) {
-                    if !matches_target(f.pat) {
-                        continue;
+                } else if let Pat::Struct { fields, .. } = pat {
+                    for f in Self::indexed_slice(self.body.field_pats, fields).unwrap_or(&[]) {
+                        if let Some(fi) = self.facts.field(adt, variant, f.name) {
+                            record(f.pat, (adt, variant, fi));
+                        }
                     }
-                    let Ok((adt, variant)) = self.variant_of(parent) else { continue };
-                    let Some(fi) = self.facts.field(adt, variant, f.name) else { continue };
-                    let src = (adt, variant, fi);
-                    if found.is_some_and(|prev| prev != src) {
-                        return Ok(None);
-                    }
-                    found = Some(src);
                 }
             }
-        }
-        Ok(found)
+            rows
+        });
+        Ok(if let Some(&FieldSource::One(src)) = fields.get(p.ix()) { Some(src) } else { None })
     }
 
     /// Whether local binding `p` is never mutably borrowed or compound-assigned anywhere in the
@@ -10281,8 +10483,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         {
             return false;
         }
-        let w = self.local_writes(p);
-        !w.compound && !w.raw_or_out && w.borrows == 0 && !(w.assigned && w.captured)
+        self.local_writes(p).is_none_or(|w| !w.compound && !w.raw_or_out && w.borrows == 0 && (w.assigns.is_empty() || !w.captured))
     }
 
     /// Returns the unique initializer/scrutinee expression that introduces binding `p` (via
@@ -10298,37 +10499,14 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
 
     /// Leaf tracing validates every target independently, so annotations are allowed there.
     fn binding_tuple_init(&self, p: PatId, allow_annotation: bool) -> Result<Option<(ExprId, Option<u32>)>, Refusal> {
-        let mut found: Option<(ExprId, PatId)> = None;
-        for stmt in self.body.stmts.iter() {
-            if let blaze_typeck::Stmt::Let { pat, ty, init: Some(i), .. } = *stmt
-                && self.pat_contains(pat, p)?
-            {
-                if (!allow_annotation && ty.is_some()) || found.is_some() {
-                    return Ok(None);
-                }
-                found = Some((i, pat));
-            }
+        let index = self.callable_index();
+        let row = index.row(p);
+        let Some(at) = row.binding.first(&index.bindings)? else { return Ok(None) };
+        let Some(root) = index.roots.get(at) else { return Ok(None) };
+        if (!allow_annotation && root.annotated) || !row.binding.unique(at, &index.bindings)? {
+            return Ok(None);
         }
-        for expr in self.body.exprs.iter() {
-            if let Expr::Let { pat, init } = *expr
-                && self.pat_contains(pat, p)? {
-                if found.is_some() {
-                    return Ok(None);
-                }
-                found = Some((init, pat));
-            } else if let Expr::Match { scrutinee, arms } = *expr {
-                for arm in self.body.arms.get(arms.range()).unwrap_or(&[]) {
-                    if self.pat_contains(arm.pat, p)? {
-                        if found.is_some() {
-                            return Ok(None);
-                        }
-                        found = Some((scrutinee, arm.pat));
-                    }
-                }
-            }
-        }
-        let Some((init, root_pat)) = found else { return Ok(None) };
-        Ok(Some((init, self.pat_tuple_index(root_pat, p)?)))
+        Ok(Some((root.init, root.slot(row.binding_slot)?)))
     }
 
     fn expr_lang(&self, id: ExprId) -> Option<blaze_typeck::LangItem> {
@@ -10357,35 +10535,20 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         let Expr::Local(iter_pat) = self.expr(operand)? else {
             return Ok(None);
         };
-        let w = self.local_writes(iter_pat);
-        if w.assigned || w.compound || w.borrows != 1 {
+        let Some(w) = self.local_writes(iter_pat) else { return Ok(None) };
+        if !w.assigns.is_empty() || w.compound || w.borrows != 1 {
             return Ok(None);
         }
-        let mut head: Option<ExprId> = None;
-        for expr in self.body.exprs.iter() {
-            let Expr::Match { scrutinee, arms } = *expr else { continue };
-            let Some(arm_list) = self.body.arms.get(arms.range()) else { continue };
-            let mut matched = false;
-            for arm in arm_list.iter() {
-                if self.pat_contains(arm.pat, iter_pat)? {
-                    matched = true;
-                    break;
-                }
-            }
-            if !matched {
-                continue;
-            }
-            if head.is_some() {
-                return Ok(None);
-            }
-            let Expr::Call { callee, args } = self.expr(scrutinee)? else { return Ok(None) };
-            if self.expr_lang(callee) != Some(blaze_typeck::LangItem::IntoIterIntoIter) {
-                return Ok(None);
-            }
-            let Some(&[h]) = self.body.expr_lists.get(args.range()) else { return Ok(None) };
-            head = Some(h);
+        let index = self.callable_index();
+        let hits = index.row(iter_pat).matches;
+        let Some(at) = hits.first(&index.matches)? else { return Ok(None) };
+        let Some(&Expr::Match { scrutinee, .. }) = self.body.exprs.get(at) else { return Ok(None) };
+        let Expr::Call { callee, args } = self.expr(scrutinee)? else { return Ok(None) };
+        if self.expr_lang(callee) != Some(blaze_typeck::LangItem::IntoIterIntoIter) {
+            return Ok(None);
         }
-        Ok(head)
+        let Some(&[head]) = Self::indexed_slice(self.body.expr_lists, args) else { return Ok(None) };
+        Ok(hits.unique(at, &index.matches)?.then_some(head))
     }
 
     /// If `p` is bound in parameter `pi` of a closure expression `ce` passed as an argument to a
@@ -10399,86 +10562,20 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         heads: &crate::Columns<'_>,
         e: ExprId,
     ) -> Result<Option<(PTy, &'b [Region])>, Refusal> {
-        let mut closure_info: Option<(ExprId, usize, usize)> = None;
-        for (i, expr) in self.body.exprs.iter().enumerate() {
-            let Expr::Closure { params, .. } = *expr else { continue };
-            let Some(plist) = self.body.pat_lists.get(params.range()) else { continue };
-            for (pi, &param_pat) in plist.iter().enumerate() {
-                if self.pat_contains(param_pat, p)? {
-                    let Ok(idx) = u32::try_from(i) else { return Ok(None) };
-                    closure_info = Some((ExprId(idx), pi, plist.len()));
-                    break;
-                }
-            }
-            if closure_info.is_some() {
-                break;
-            }
-        }
-        let Some((ce, pi, arity)) = closure_info else { return Ok(None) };
-        let matches_ce = |mut arg: ExprId| -> Result<bool, Refusal> {
-            for _ in 0..8 {
-                if arg == ce {
-                    return Ok(true);
-                }
-                if let Expr::Paren(inner) | Expr::Ref { operand: inner, .. } = self.expr(arg)? {
-                    arg = inner
-                } else {
-                    return Ok(false)
-                }
-            }
-            Ok(false)
+        let index = self.callable_index();
+        let Some((root, site)) = index.closure(p)? else { return Ok(None) };
+        let Some(pi) = root.param else { return Ok(None) };
+        let Expr::Closure { params, .. } = self.expr(root.init)? else { return Ok(None) };
+        let arity = params.len as usize;
+        let Some((call_expr, sig_idx)) = site.call else {
+            if let Some(err) = index.call_error { return Err(err) }
+            return Ok(None);
         };
-        let mut call_site: Option<(ExprId, u32)> = None;
-        for (i, expr) in self.body.exprs.iter().enumerate() {
-            let Ok(idx) = u32::try_from(i) else { break };
-            let (args, offset) = if let Expr::Call { args, .. } = *expr {
-                (args, 0u32)
-            } else if let Expr::MethodCall { args, .. } = *expr {
-                (args, 1u32)
-            } else {
-                continue
-            };
-            let Some(alist) = self.body.expr_lists.get(args.range()) else { continue };
-            for (j, &arg) in alist.iter().enumerate() {
-                if matches_ce(arg)? {
-                    let Ok(j32) = u32::try_from(j) else { return Ok(None) };
-                    let Some(sig_idx) = j32.checked_add(offset) else { return Ok(None) };
-                    call_site = Some((ExprId(idx), sig_idx));
-                    break;
-                }
-            }
-            if call_site.is_some() {
-                break;
-            }
-        }
-        let Some((call_expr, sig_idx)) = call_site else { return Ok(None) };
         let Some((callee, _)) = self.callee_of(call_expr) else { return Ok(None) };
         let facts: &'b F = self.facts;
         let Ok(sig) = facts.sig(callee) else { return Ok(None) };
-        let (Some(mut slots), Ok(mut declared)) = (sig.input(sig_idx), self.sig_declared(sig, sig_idx, e)) else {
-            return Ok(None);
-        };
-        for _ in 0..16 {
-            let node = self.head_node(declared, e)?;
-            if let PNode::Ref(_, inner) = node {
-                let Some(rest) = slots.get(1..) else { return Ok(None) };
-                declared = inner;
-                slots = rest;
-            } else if let PNode::Adt(k, l) = node
-                && facts.adt(k).is_some_and(|a| a.lifetimes == 0) {
-                let list = self.head_list(l, e)?;
-                let Some(&inner) = list.first() else { return Ok(None) };
-                if list.len() > 2 {
-                    break;
-                }
-                let Ok(ic) = crate::RegionTypes::count(heads, inner) else { break };
-                let Some(inner_slots) = slots.get(..ic.len()) else { break };
-                declared = inner;
-                slots = inner_slots;
-            } else {
-                break
-            }
-        }
+        let (Some(slots), Ok(declared)) = (sig.input(sig_idx), self.sig_declared(sig, sig_idx, e)) else { return Ok(None) };
+        let Some((declared, slots, _)) = self.peel_callable_head(declared, slots, heads, true, e)? else { return Ok(None) };
         let extract_param = |kids: &[PTy], kids_slots: &'b [Region]| -> Result<Option<(PTy, &'b [Region])>, Refusal> {
             let mut rest = kids_slots;
             for (idx, &kid) in kids.iter().enumerate() {
@@ -10491,69 +10588,43 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             }
             Ok(None)
         };
+        let mut found = None;
         match self.head_node(declared, e)? {
             PNode::Param(tp) => {
                 let Ok(clauses) = facts.regions().clauses(callee) else { return Ok(None) };
-                let mut found: Option<(PTy, &'b [Region])> = None;
                 for cv in clauses.iter() {
                     let PNode::ExTrait(tr, list) = self.head_node(cv.col.ty(), e)? else { continue };
-                    if !facts.is_fn_trait(tr) {
-                        continue;
-                    }
+                    if !facts.is_fn_trait(tr) { continue }
                     let [me, tuple] = self.head_list(list, e)? else { continue };
-                    if !matches!(self.head_node(*me, e)?, PNode::Param(q) if q == tp) {
-                        continue;
-                    }
+                    if !matches!(self.head_node(*me, e)?, PNode::Param(q) if q == tp) { continue }
                     let PNode::Tuple(in_list) = self.head_node(*tuple, e)? else { continue };
-                    let in_kids = self.head_list(in_list, e)?;
-                    if in_kids.len() != arity {
-                        continue;
-                    }
+                    if self.head_list(in_list, e)?.len() != arity { continue }
                     let Some(in_slots) = cv.col.child(1) else { continue };
-                    if found.is_some() {
-                        return Ok(None);
-                    }
-                    found = Some((*tuple, in_slots));
+                    if found.replace((in_list, in_slots)).is_some() { return Ok(None) }
                 }
-                let Some((tuple_ty, in_slots)) = found else { return Ok(None) };
-                let PNode::Tuple(in_list) = self.head_node(tuple_ty, e)? else { return Ok(None) };
-                extract_param(self.head_list(in_list, e)?, in_slots)
             }
             PNode::Dynamic(preds) => {
                 let pred_list = self.head_list(preds, e)?;
                 let Some(mut rest) = slots.get(1..) else { return Ok(None) };
-                let mut found: Option<(PTy, &'b [Region])> = None;
                 for &pred in pred_list {
                     let Ok(pc) = crate::RegionTypes::count(heads, pred) else { return Ok(None) };
                     let Some((pslots, next)) = rest.split_at_checked(pc.len()) else { return Ok(None) };
                     rest = next;
                     let PNode::ExTrait(tr, al) = self.head_node(pred, e)? else { continue };
-                    if !facts.is_fn_trait(tr) {
-                        continue;
-                    }
+                    if !facts.is_fn_trait(tr) { continue }
                     let [tuple] = self.head_list(al, e)? else { continue };
                     let PNode::Tuple(in_list) = self.head_node(*tuple, e)? else { continue };
-                    if self.head_list(in_list, e)?.len() != arity {
-                        continue;
-                    }
+                    if self.head_list(in_list, e)?.len() != arity { continue }
                     let Ok(own) = crate::RegionTypes::own(heads, pred) else { return Ok(None) };
                     let Some((_, in_slots)) = pslots.split_at_checked(own.len()) else { return Ok(None) };
-                    if found.is_some() {
-                        return Ok(None);
-                    }
-                    found = Some((*tuple, in_slots));
+                    if found.replace((in_list, in_slots)).is_some() { return Ok(None) }
                 }
-                let Some((tuple_ty, in_slots)) = found else { return Ok(None) };
-                let PNode::Tuple(in_list) = self.head_node(tuple_ty, e)? else { return Ok(None) };
-                extract_param(self.head_list(in_list, e)?, in_slots)
             }
             PNode::FnPtr(fn_list, _) => {
                 let kids = self.head_list(fn_list, e)?;
-                let Some(in_kids) = kids.get(..arity) else { return Ok(None) };
-                if kids.len() != arity + 1 {
-                    return Ok(None);
-                }
-                extract_param(in_kids, slots)
+                let Some((_, in_kids)) = kids.split_last() else { return Ok(None) };
+                if in_kids.len() != arity { return Ok(None) }
+                return extract_param(in_kids, slots);
             }
             PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..) | PNode::Str
             | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..) | PNode::Ref(..)
@@ -10561,8 +10632,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             | PNode::Adt(..) | PNode::FnDef(..) | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. }
             | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::ConstValue { .. }
             | PNode::ConstParam(..) | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(..)
-            | PNode::Foreign(..) => Ok(None),
+            | PNode::Foreign(..) => return Ok(None),
         }
+        let Some((in_list, in_slots)) = found else { return Ok(None) };
+        extract_param(self.head_list(in_list, e)?, in_slots)
     }
 
     /// Follow the first type argument of a zero-lifetime wrapper, excluding
@@ -10980,9 +11053,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             return Ok(false);
         }
         let param_slot = blaze_typeck::ClosureParamRegion::WRITTEN_CALLABLE;
-        let has_record = |expr: ExprId| -> bool {
-            self.body.closure_param_regions.iter().any(|r| r.closure == expr && r.param == param_slot)
-        };
+        let has_record = |expr| !self.written_regions((expr, param_slot)).is_empty();
         let mut cur = c;
         let mut found_expr: Option<ExprId> = None;
         let mut visited_locals = blaze_own::BTreeSet::new_in(self.alloc);
@@ -11002,37 +11073,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     if !self.local_is_immutable(p) || !visited_locals.insert(p) {
                         break;
                     }
-                    let mut init: Option<ExprId> = None;
-                    let mut multi = false;
-                    let direct_pat = |mut pat: PatId| -> bool {
-                        for _ in 0..8 {
-                            if pat == p {
-                                return true;
-                            }
-                            let Some(&Pat::Ref { inner, .. }) = self.body.pats.get(pat.ix()) else { return false };
-                            pat = inner;
-                        }
-                        false
-                    };
-                    for stmt in self.body.stmts.iter() {
-                        if let blaze_typeck::Stmt::Let { pat, init: Some(i), .. } = *stmt
-                            && direct_pat(pat)
-                        {
-                            if init.is_some() {
-                                multi = true;
-                                break;
-                            }
-                            init = Some(i);
-                        }
-                    }
-                    if multi {
-                        break;
-                    }
-                    if let Some(i) = init {
-                        cur = i;
-                        continue;
-                    }
-                    break;
+                    let index = self.callable_index();
+                    let Hits { first: Some(at), second: None } = index.row(p).direct else { break };
+                    let Some(root) = index.roots.get(at) else { break };
+                    cur = root.init;
                 }
                 Expr::Missing | Expr::Lit(..) | Expr::Path(..) | Expr::Block { .. } | Expr::If { .. }
                 | Expr::Let { .. } | Expr::Match { .. } | Expr::Loop { .. } | Expr::Break { .. }
@@ -11109,18 +11153,16 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
 
         let (dest, dest_ty) = destination;
         let mut entries = blaze_own::BTreeMap::new_in(self.alloc);
-        let mut total_entries = 0usize;
-        for r in self.body.closure_param_regions.iter() {
-            if (r.closure, r.param) == record {
-                if !matches!(r.kind, WrittenRegion::Static | WrittenRegion::Late(_)) {
-                    return Ok(false);
-                }
-                total_entries += 1;
-                // Refuse duplicate entries when their slot is visited, after earlier type checks.
-                let key = (r.path, r.own);
-                if entries.insert(key, Some(r.kind)).is_some() {
-                    entries.insert(key, None);
-                }
+        let rows = self.written_regions(record);
+        let total_entries = rows.len();
+        for r in rows {
+            if !matches!(r.kind, WrittenRegion::Static | WrittenRegion::Late(_)) {
+                return Ok(false);
+            }
+            // Refuse duplicate entries when their slot is visited, after earlier type checks.
+            let key = (r.path, r.own);
+            if entries.insert(key, Some(r.kind)).is_some() {
+                entries.insert(key, None);
             }
         }
         let mut regions: Vec<Region, A> = Vec::new_in(self.alloc);
@@ -11202,19 +11244,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                             stack.push((child, next));
                         }
                     }
-                    PNode::Bool
-                    | PNode::Char
-                    | PNode::Int(_)
-                    | PNode::Uint(_)
-                    | PNode::Float(_)
-                    | PNode::Str
-                    | PNode::Never
-                    | PNode::Param(_)
-                    | PNode::ConstValue { .. }
-                    | PNode::ConstParam(_)
-                    | PNode::Infer
-                    | PNode::Error
-                    | PNode::FnDef(..) => {}
+                    PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str
+                    | PNode::Never | PNode::Param(_) | PNode::ConstValue { .. } | PNode::ConstParam(_)
+                    | PNode::Infer | PNode::Error | PNode::FnDef(..) => {}
                     PNode::Record(..) | PNode::Union(_) | PNode::OutRef(_) | PNode::FnPtr(..)
                     | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. }
                     | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Dynamic(_) | PNode::ExTrait(..)
@@ -11222,15 +11254,14 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 }
             }
             let emitted = regions.len() - start_len;
-            if is_output {
-                if usize::try_from(self.npos_d(dest_ty, e)?).ok() != Some(emitted) {
-                    return Ok(false);
-                }
+            let ty = if is_output {
+                dest_ty
             } else {
-                let Some(arg_val) = args.get(kid_idx) else { return Ok(false) };
-                if usize::try_from(self.npos_d(arg_val.ty, e)?).ok() != Some(emitted) {
-                    return Ok(false);
-                }
+                let Some(arg) = args.get(kid_idx) else { return Ok(false) };
+                arg.ty
+            };
+            if usize::try_from(self.npos_d(ty, e)?).ok() != Some(emitted) { return Ok(false) }
+            if !is_output {
                 let Ok(end_u32) = u32::try_from(regions.len()) else { return Ok(false) };
                 ends.push(end_u32);
             }
@@ -11396,13 +11427,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                             (a, b) => a.or(b),
                         };
                         stack.push((init, next_tidx));
-                        for expr in self.body.exprs.iter() {
-                            if let Expr::Assign { lhs, rhs } = *expr
-                                && matches!(self.body.exprs.get(lhs.ix()), Some(&Expr::Local(target)) if target == q)
-                            {
-                                if next_tidx.is_some() {
-                                    return Ok(false);
-                                }
+                        if let Some(w) = self.local_writes(q) && !w.assigns.is_empty() {
+                            if next_tidx.is_some() {
+                                return Ok(false);
+                            }
+                            for &rhs in w.assigns.iter() {
                                 stack.push((rhs, None));
                             }
                         }
@@ -11506,72 +11535,34 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         Ok(true)
     }
 
-    /// Like `closure_param_call_receiver`, also returning the tuple index of `p` inside the
-    /// closure's parameter pattern (e.g. `|&(label, case)|` -> `Some(1)`).
+    /// First method receiving the closure directly, with the tuple slot of `p` in its parameter.
     fn closure_param_call_receiver_for_leaves(&self, p: PatId) -> Result<Option<(ExprId, Option<u32>)>, Refusal> {
-        let mut found_pat: Option<(ExprId, PatId)> = None;
-        for (i, expr) in self.body.exprs.iter().enumerate() {
-            let Expr::Closure { params, .. } = *expr else { continue };
-            let Some(plist) = self.body.pat_lists.get(params.range()) else { continue };
-            for &param_pat in plist {
-                if self.pat_contains(param_pat, p)? {
-                    let Ok(idx) = u32::try_from(i) else { return Ok(None) };
-                    found_pat = Some((ExprId(idx), param_pat));
-                    break;
+        let index = self.callable_index();
+        let Some((root, site)) = index.closure(p)? else { return Ok(None) };
+        let Some(receiver) = site.receiver else { return Ok(None) };
+        Ok(Some((receiver, root.slot(index.row(p).closure_slot)?)))
+    }
+
+    /// Projection visits tuple children in source order, while membership visits
+    /// them in reverse stack order. Keep their first errors independent.
+    fn tuple_slots(&self, mut p: PatId, todo: &mut Vec<PatId, A>, mut put: impl FnMut(PatId, u32)) -> Result<(), Refusal> {
+        for _ in 0..16 {
+            put(p, u32::MAX);
+            if let Some(&Pat::Ref { inner, .. }) = self.body.pats.get(p.ix()) {
+                p = inner;
+            } else if let Some(&Pat::TupleStruct { elems, .. }) = self.body.pats.get(p.ix()) {
+                let Some(&[only]) = Self::indexed_slice(self.body.pat_lists, elems) else { break };
+                p = only;
+            } else {
+                if let Some(&Pat::Tuple { elems, .. }) = self.body.pats.get(p.ix()) {
+                    for (k, &elem) in Self::indexed_slice(self.body.pat_lists, elems).unwrap_or(&[]).iter().enumerate() {
+                        self.walk_pat(elem, todo, |q| { put(q, k as u32); false })?;
+                    }
                 }
-            }
-            if found_pat.is_some() {
                 break;
             }
         }
-        let Some((ce, param_pat)) = found_pat else { return Ok(None) };
-        for expr in self.body.exprs.iter() {
-            if let Expr::MethodCall { receiver, args, .. } = *expr
-                && let Some(alist) = self.body.expr_lists.get(args.range())
-                && alist.contains(&ce)
-            {
-                return Ok(Some((receiver, self.pat_tuple_index(param_pat, p)?)));
-            }
-        }
-        Ok(None)
-    }
-
-    /// If `target` sits at element `k` of a `Pat::Tuple` inside `root` (unwrapping `Pat::Ref`
-    /// and single-field `Pat::TupleStruct` wrappers such as `Some((a, b))`), returns `Some(k)`.
-    fn pat_tuple_index(&self, root: PatId, target: PatId) -> Result<Option<u32>, Refusal> {
-        let mut cur = root;
-        for _ in 0..16 {
-            if cur == target {
-                return Ok(None);
-            }
-            let Some(&pat) = self.body.pats.get(cur.ix()) else { return Ok(None) };
-            match pat {
-                Pat::Ref { inner, .. } => cur = inner,
-                Pat::TupleStruct { elems, .. } => {
-                    let es = self.body.pat_lists.get(elems.range()).unwrap_or(&[]);
-                    if let Some(&only) = es.first()
-                        && es.len() == 1
-                    {
-                        cur = only;
-                    } else {
-                        return Ok(None);
-                    }
-                }
-                Pat::Tuple { elems, .. } => {
-                    let es = self.body.pat_lists.get(elems.range()).unwrap_or(&[]);
-                    for (k, &ep) in es.iter().enumerate() {
-                        if self.pat_contains(ep, target)? {
-                            return Ok(u32::try_from(k).ok());
-                        }
-                    }
-                    return Ok(None);
-                }
-                Pat::Missing | Pat::Wild | Pat::Bind { .. } | Pat::Lit(..) | Pat::NegLit(..) | Pat::Path(..)
-                | Pat::Struct { .. } | Pat::Record { .. } | Pat::Or { .. } | Pat::Slice { .. } | Pat::Range { .. }
-                | Pat::Regex { .. } => return Ok(None),
-            }
-        }
-        Ok(None)
+        Ok(())
     }
 
     /// Calls a fn-pointer or `dyn Fn*` parameter of an enclosing closure (e.g.
@@ -11664,7 +11655,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             }
             false
         };
-        if self.body.closure_param_regions.iter().any(|r| r.closure == ce && r.param == pi && !is_dyn_wrapper_elided(r)) {
+        if self.written_regions((ce, pi)).iter().any(|r| !is_dyn_wrapper_elided(r)) {
             return Ok(false);
         }
         let (ends, at) = self.call_arg_ends(args, e)?;
@@ -12210,14 +12201,14 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
 
     fn sub_pats(&self, pat: Pat, out: &mut Vec<PatId, A>) -> Result<(), Refusal> {
         let b = self.body;
-        let list = |l: List| b.pat_lists.get(l.range()).unwrap_or(&[]);
+        let list = |l: List| Self::indexed_slice(b.pat_lists, l).unwrap_or(&[]);
         match pat {
             Pat::Bind { sub: Some(s), .. } => out.push(s),
             Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. } | Pat::Slice { elems, .. } => out.extend_from_slice(list(elems)),
             Pat::Or { alts } => out.extend_from_slice(list(alts)),
             Pat::Ref { inner, .. } => out.push(inner),
             Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
-                for f in b.field_pats.get(fields.range()).unwrap_or(&[]) {
+                for f in Self::indexed_slice(b.field_pats, fields).unwrap_or(&[]) {
                     out.push(f.pat);
                 }
             }
@@ -12535,7 +12526,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     }
 
     fn variant_of(&self, p: PatId) -> Result<(ItemKey, u32), Refusal> {
-        match self.pat_def(p) {
+        self.pattern_variant(p, self.pat_def(p))
+    }
+
+    fn pattern_variant(&self, p: PatId, def: Option<Def>) -> Result<(ItemKey, u32), Refusal> {
+        match def {
             Some(Def::Ctor { adt, variant, .. }) => Ok((adt, variant)),
             Some(Def::Adt(adt)) => Ok((adt, 0)),
             None | Some(Def::Fn(_) | Def::Const(_) | Def::Static(..) | Def::Trait(_) | Def::TyParam(_)
