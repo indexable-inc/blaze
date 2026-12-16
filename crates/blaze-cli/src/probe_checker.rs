@@ -1609,6 +1609,23 @@ impl BodySources for ProbeBodySources<'_> {
         Ok(None)
     }
 
+    fn code_environment(
+        &self,
+        krate: usize,
+        inputs: &mut blaze_ladder::front2::body_host::CrateInputs,
+    ) -> Option<blaze_ladder::front2::body_host::HashedEnvironment> {
+        if krate != 0 {
+            return None;
+        }
+        // Keep the first binding like env(). A missing value is unset, never refused.
+        let mut vars = self.env.to_vec();
+        vars.sort_by_key(|&(name, _)| name);
+        vars.dedup_by_key(|entry| entry.0);
+        self.env_reads.borrow_mut().extend(vars.iter().map(|&(name, _)| name.to_owned()));
+        let known = vars.into_iter().filter_map(|(name, value)| value.map(|v| (name, v)));
+        Some(inputs.environment_inventory(known, core::iter::empty()))
+    }
+
     fn folder(&self, krate: usize) -> Option<&str> {
         (krate == 0).then_some(PROBE_FOLDER)
     }

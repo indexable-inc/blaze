@@ -1226,14 +1226,26 @@ impl<'n, S: NamesSource<'n>> ConstWorld for ConstsWorld<'_, '_, 'n, S> {
     fn transitive_code_id(
         &self, item: ItemKey, dependencies: &[ItemKey],
     ) -> Result<ContentId, blaze_build::code_hash::FnCodeHashError> {
-        self.code_root(item)
-            .and_then(|(owner, text)| {
-                super::code_id::linked_code_id(
-                    self.names, self.store.sources, self.keys, item, owner, text, dependencies,
-                    &mut self.code_inputs.borrow_mut(), self.alloc,
-                )
-            })
-            .ok_or(blaze_build::code_hash::FnCodeHashError::MissingBody)
+        use blaze_build::code_hash::FnCodeHashError;
+        use blaze_scope::items_record::IncompleteReason;
+        use super::code_id::DigestError;
+
+        let (owner, text) = self.code_root(item).ok_or(FnCodeHashError::MissingBody)?;
+        super::code_id::linked_code_id(
+            self.names, self.store.sources, self.keys, item, owner, text, dependencies,
+            &mut self.code_inputs.borrow_mut(), self.alloc,
+        ).map_err(|error| match error {
+            DigestError::Allocation(..) => FnCodeHashError::Alloc,
+            DigestError::InvalidDependency(_) => FnCodeHashError::InvalidArguments,
+            DigestError::Incomplete(reason) => {
+                if reason == IncompleteReason::UnsupportedSource {
+                    FnCodeHashError::MissingWorld
+                } else {
+                    FnCodeHashError::MissingBody
+                }
+            }
+            DigestError::Unit(_) | DigestError::At(..) | DigestError::Roots(_) => FnCodeHashError::MissingBody,
+        })
     }
 
     /// From the heads' table of statics (heads.rs `statics`, the checker's `Def::Static`).

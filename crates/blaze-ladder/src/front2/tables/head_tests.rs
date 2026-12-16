@@ -267,6 +267,29 @@ fn paired_world(app: &'static str) -> (&'static Names<'static>, Src, &'static bl
     (solved, names, frame)
 }
 
+/// The fixture supplies core alone. Without `#![no_std]`, the producer
+/// remains readable but its implicit std dependency is absent.
+#[test]
+fn linked_code_id_rejects_an_incomplete_extern_prelude() {
+    use crate::front2::code_id::{DigestError, linked_code_id};
+    use blaze_scope::items_record::IncompleteReason;
+
+    let (solved, records, _) = paired_world("pub fn producer() {}");
+    let producer = solved.krate(APP_AT).tables.texts.values()
+        .find(|(item, _)| item.name == Some("producer")).expect("producer").0;
+    let key = producer.key;
+    let keys = Keys::new_in(a());
+    assert_eq!(linked_code_id(
+        solved, None, &keys, checker_of(key), key, producer.text, &[],
+        &mut blaze_hash::HashMap::new_in(a()), a(),
+    ), Err(DigestError::Incomplete(IncompleteReason::MissingExterns)));
+    let text = records.text_of(key).expect("ordinary item text remains available").text;
+    assert_eq!(linked_code_id(
+        records, None, &keys, checker_of(key), key, text, &[],
+        &mut blaze_hash::HashMap::new_in(a()), a(),
+    ), Err(DigestError::Incomplete(IncompleteReason::MissingInventory)));
+}
+
 /// Checking the caller must evaluate its producer constant on demand, even
 /// when the reflected function has never had its body checked.
 #[test]

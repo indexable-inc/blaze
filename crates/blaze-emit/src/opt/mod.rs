@@ -39,6 +39,8 @@ pub mod direct_isel;
 pub mod edge_csel;
 pub(crate) mod enc_x64;
 pub mod facile;
+mod frame;
+mod plans;
 mod layout;
 mod lir_helpers;
 pub mod mfmt;

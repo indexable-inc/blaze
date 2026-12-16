@@ -821,7 +821,7 @@ fn main() {}
 /// anonymous constant key so `file!().len()` produces distinct keys, bits, and frozen meanings.
 #[test]
 fn moving_module_across_path_files_invalidates_file_macro_head_const_key() {
-    use blaze_ladder::front2::body_host::BodySources;
+    use blaze_ladder::front2::body_host::{BodySources, CrateInputs, HashedEnvironment};
     use blaze_ladder::front2::consts::ConstFail;
     use blaze_ladder::front2::heads::Want;
     use blaze_ladder::front2::keys::Keys;
@@ -833,6 +833,9 @@ fn moving_module_across_path_files_invalidates_file_macro_head_const_key() {
         fn read(&self, _: usize, _: &str) -> Option<&str> { None }
         fn read_data(&self, _: usize, _: &str, _: &str) -> Option<&[u8]> { None }
         fn env(&self, _: usize, _: &str) -> Result<Option<&str>, blaze_expand::HostError> { Ok(None) }
+        fn code_environment(&self, _: usize, inputs: &mut CrateInputs) -> Option<HashedEnvironment> {
+            Some(inputs.environment_inventory(core::iter::empty(), core::iter::empty()))
+        }
         fn folder(&self, _: usize) -> Option<&str> { None }
         fn shown_file<'b>(&self, _: usize, path: &str, alloc: Alloc<'b>) -> Option<blaze_ladder::Covariant<'b, blaze_own::cap::String>> {
             Some(with alloc = alloc { blaze_ladder::Covariant::new(blaze_own::cap::String::from_str(path), alloc) })

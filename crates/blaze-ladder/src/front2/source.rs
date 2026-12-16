@@ -33,10 +33,12 @@ use blaze_hash::cap::Map;
 use blaze_id::{CrateItemKey, ItemKey};
 use blaze_own::cap::Vec;
 use blaze_own::{ARc, Alloc, Bump, Erased, LocalShare};
+use blaze_scope::GuardedVec;
 use blaze_scope::attr_values::RowValue;
 use blaze_scope::crate_roots::RootsLost;
 use blaze_scope::expansion_origins::OriginsView;
 use blaze_scope::items_record::{CurrentFile, ImplRow, ItemsDecoded, ItemsRecord, ItemsRecordError, LoadItems, RecordItems};
+use blaze_scope::items_record::{CodeBody, CodeFile, IncompleteReason, Inventory, scans_body};
 use blaze_scope::names::{self, PathError, Resolved, Unheld, VariantHit, Why, World, Written};
 use blaze_scope::names_record::{Decoded, NamesRecord, NamesRecordError, Verified};
 use blaze_scope::package_path::PackagePath;
@@ -192,9 +194,16 @@ pub trait NamesSource<'n>: Copy {
     /// records (the caller then notes [`NamesSource::gap`] naming itself and refuses).
     fn solved(self) -> Option<&'n Names<'n>>;
 
-    /// Complete item inventory for code reflection. A table reader also records
-    /// the section dependency. File contents are asked separately via file_text.
-    fn code_records(self, _krate: usize) -> Option<&'n Records<'n>> {
+    /// Complete code reflection inputs, including the current file snapshot.
+    fn code_unit<'a>(self, _krate: usize, _alloc: Alloc<'a>) -> Inventory<'a>
+    where
+        'n: 'a,
+    {
+        Inventory::Unavailable(IncompleteReason::UnsupportedSource)
+    }
+
+    /// Body host queries need storage lasting for the names session.
+    fn code_host_alloc(self) -> Option<Alloc<'n>> {
         None
     }
 
@@ -640,6 +649,17 @@ pub struct MacroAt<'n> {
 // Solved: each method is the expression front2 wrote, moved.
 
 impl<'n> NamesSource<'n> for &'n Names<'n> {
+    fn code_unit<'a>(self, krate: usize, alloc: Alloc<'a>) -> Inventory<'a>
+    where
+        'n: 'a,
+    {
+        self.krate(krate).code_unit(alloc)
+    }
+
+    fn code_host_alloc(self) -> Option<Alloc<'n>> {
+        Some(self.alloc())
+    }
+
     fn head_lowerings(self) -> Option<&'n super::heads::HeadLowerings> {
         None
     }
@@ -2099,68 +2119,15 @@ impl<'n> Records<'n> {
         self.items_of(krate)
     }
 
-    pub(super) fn code_alloc(&self) -> Alloc<'n> {
-        self.alloc
-    }
-
-    pub(super) fn code_file_id(&self, krate: usize, file: u32, text: &'n str) -> blaze_id::ContentId {
-        if let Some(&(cached_text, id)) = self.code_file_ids.borrow().get(&(krate, file))
-            && core::ptr::eq(cached_text, text)
-        {
-            return id;
+    fn code_file_id(&self, krate: usize, file: u32, text: &'n str) -> blaze_id::ContentId {
+        if let Some(&(cached_text, id)) = self.code_file_ids.borrow().get(&(krate, file)) {
+            if core::ptr::eq(cached_text, text) {
+                return id;
+            }
         }
         let id = blaze_scope::resolve::file_id(text);
         self.code_file_ids.borrow_mut().insert((krate, file), (text, id));
         id
-    }
-
-    pub(super) fn code_macros(
-        &'n self, krate: usize,
-        mut visit: impl FnMut(ItemKey, &MacroSrc<'n>) -> Result<(), super::code_id::DigestError>,
-    ) -> Result<(), super::code_id::DigestError> {
-        use super::code_id::DigestError::{At, Unit};
-        let record = self.items_of(krate).ok_or(Unit("code_id_of missing macro inventory"))?;
-        for i in 0..record.macros() {
-            let row = self.read(krate, record.macro_at(i)).flatten()
-                .ok_or(Unit("code_id_of unreadable macro row"))?;
-            let definition = self.read(krate, self.items.macro_src(row.key)).flatten()
-                .ok_or(At("code_id_of missing macro source", row.key))?;
-            visit(row.key, &definition)?;
-        }
-        Ok(())
-    }
-
-    /// Unlike each_member, a refused row must stop this walk immediately.
-    pub(super) fn code_bodies(
-        &'n self, krate: usize,
-        mut visit: impl FnMut(ItemKey, ItemKey, ItemKey, &'n str) -> Result<(), super::code_id::DigestError>,
-    ) -> Result<(), super::code_id::DigestError> {
-        use super::code_id::DigestError::{At, Unit};
-        let record = self.items_of(krate).ok_or(Unit("code_id_of missing body inventory"))?;
-        let mut owner = 0;
-        for i in 0..record.items() {
-            let row = self.read(krate, record.item_at(i)).flatten()
-                .ok_or(Unit("code_id_of unreadable item row"))?;
-            if !super::code_id::scans_body(row.kind) {
-                continue;
-            }
-            let span = row.text.ok_or(At("code_id_of item has no text span", row.key))?;
-            let text = self.span_now(krate, span).ok_or(At("code_id_of unavailable item text", row.key))?;
-            visit(row.key, row.module, row.key, text)?;
-            if let Some(members) = self.read(krate, record.members_for_item(&mut owner, row.key))
-                .ok_or(At("code_id_of unreadable member range", row.key))?
-            {
-                for member in members.iter() {
-                    let member = self.read(krate, member).ok_or(At("code_id_of unreadable member", row.key))?;
-                    if member.written_by.is_some() {
-                        let (_, text) = self.member_now(krate, row.key, &member)
-                            .ok_or(At("code_id_of unavailable generated member text", member.key))?;
-                        visit(row.key, row.module, member.key, text)?;
-                    }
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Crate `krate`'s verified `NamesRecord`, opened in O(1) from the loader's proof.
@@ -2390,8 +2357,73 @@ enum Beginning {
 }
 
 impl<'n> NamesSource<'n> for &'n Records<'n> {
-    fn code_records(self, _krate: usize) -> Option<&'n Records<'n>> {
-        Some(self)
+    fn code_unit<'a>(self, krate: usize, alloc: Alloc<'a>) -> Inventory<'a>
+    where
+        'n: 'a,
+    {
+        use IncompleteReason as Reason;
+        let assemble = || {
+            let record = self.items_of(krate).ok_or(Reason::MissingRecord)?;
+            if self.crate_key(krate) != Some(record.key()) {
+                return Err(Reason::WrongCrateKey);
+            }
+            let name = self.read(krate, record.name()).ok_or(Reason::UnreadableName)?;
+            let inventory = record.code_inventory_checked(alloc)?;
+
+            // Body-only edits can reuse the items section. FileItems' id is
+            // in a different domain, so memoize the current source slice's id.
+            let mut files = GuardedVec::new_in(alloc);
+            files.reserve(record.files());
+            for i in 0..record.files() {
+                let file = u32::try_from(i).map_err(|_| Reason::FileIndexOverflow)?;
+                let package = self.file_paths(krate, file).ok_or(Reason::MissingFilePath)?.package.as_str();
+                let text = self.file_text(krate, file).ok_or(Reason::MissingFileText)?;
+                files.push(CodeFile { package, id: self.code_file_id(krate, file, text) });
+            }
+            let mut macros = GuardedVec::new_in(alloc);
+            macros.reserve(record.macros());
+            for i in 0..record.macros() {
+                let row = self.read(krate, record.macro_at(i)).flatten().ok_or(Reason::UnreadableMacro)?;
+                let definition = self.read(krate, self.items.macro_src(row.key)).flatten()
+                    .ok_or(Reason::MissingMacroSource(row.key))?;
+                macros.push((row.key, definition));
+            }
+
+            // Walk the sorted member index once. Generated members have
+            // separate text but use their container's host call site.
+            let mut bodies = GuardedVec::new_in(alloc);
+            bodies.reserve(record.items());
+            let mut cursor = 0;
+            for i in 0..record.items() {
+                let row = self.read(krate, record.item_at(i)).flatten().ok_or(Reason::UnreadableItem)?;
+                if !scans_body(row.kind) {
+                    continue;
+                }
+                let span = row.text.ok_or(Reason::MissingItemSpan(row.key))?;
+                let text = self.span_now(krate, span).ok_or(Reason::MissingItemText(row.key))?;
+                bodies.push(CodeBody { owner: row.key, module: row.module, key: row.key, text });
+                let members = self.read(krate, record.members_for_item(&mut cursor, row.key))
+                    .ok_or(Reason::UnreadableMemberRange(row.key))?;
+                let Some(members) = members else { continue };
+                for member in members.iter() {
+                    let member = self.read(krate, member).ok_or(Reason::UnreadableMember(row.key))?;
+                    if member.written_by.is_some() {
+                        let (_, text) = self.member_now(krate, row.key, &member)
+                            .ok_or(Reason::MissingMemberText(member.key))?;
+                        bodies.push(CodeBody { owner: row.key, module: row.module, key: member.key, text });
+                    }
+                }
+            }
+            Ok(inventory.into_unit(name, record.proc_key(), files, macros, bodies))
+        };
+        match assemble() {
+            Ok(unit) => Inventory::Complete(unit),
+            Err(reason) => Inventory::Unavailable(reason),
+        }
+    }
+
+    fn code_host_alloc(self) -> Option<Alloc<'n>> {
+        Some(self.alloc)
     }
 
     fn obligation_records(self) -> Option<&'n Records<'n>> {

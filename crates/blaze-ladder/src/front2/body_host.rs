@@ -34,7 +34,7 @@
 
 use core::cell::LazyCell;
 
-use blaze_consteval::code_id::{CrateInputs, HashedEnvironment};
+pub use blaze_consteval::code_id::{CrateInputs, HashedEnvironment};
 use blaze_expand::seen::SeenRoot;
 use blaze_expand::{ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, MacroDefinition, Place, PlaceOf, ProcCall, Produced, TokenStream};
 use blaze_id::ItemKey as LibKey;
@@ -64,9 +64,7 @@ pub trait BodySources {
     fn env(&self, krate: usize, name: &str) -> Result<Option<&str>, HostError>;
     /// Cover even environment names supplied by a deferred macro expansion.
     /// A point lookup alone cannot certify the complete environment.
-    fn code_environment(&self, _krate: usize, _inputs: &mut CrateInputs) -> Option<HashedEnvironment> {
-        None
-    }
+    fn code_environment(&self, krate: usize, inputs: &mut CrateInputs) -> Option<HashedEnvironment>;
     /// The crate's package folder with its trailing `/` (`/package/N/`): an include's bound.
     fn folder(&self, krate: usize) -> Option<&str>;
     /// The root the crate sees (D96: `/package`, `/workspace/<dir>`): an absolute include path
@@ -332,9 +330,10 @@ impl<'h, F: FnOnce() -> Option<FilePaths<'h>>, G: FnOnce() -> Option<Placed<'h>>
         if value.is_none()
             && name == "STD_ENV_ARCH"
             && sources.env(self.krate, "CARGO_CRATE_NAME").ok().flatten() == Some("std")
-            && let Some(arch) = self.atoms.iter().find_map(|&(k, v)| (k == "target_arch").then_some(v).flatten())
         {
-            return Ok(Some(arch));
+            if let Some(arch) = self.atoms.iter().find_map(|&(k, v)| (k == "target_arch").then_some(v).flatten()) {
+                return Ok(Some(arch));
+            }
         }
         Ok(value)
     }
@@ -444,6 +443,12 @@ mod tests {
                 (0, "CARGO_PKG_AUTHORS") => Err(HostError { ask: HostAsk::Env, why: HostWhy::Refused }),
                 _ => Ok(None),
             }
+        }
+        fn code_environment(&self, krate: usize, inputs: &mut super::CrateInputs) -> Option<super::HashedEnvironment> {
+            (krate == 0).then(|| inputs.environment_inventory(
+                [("CARGO_PKG_NAME", "tempo-node")].into_iter(),
+                ["CARGO_PKG_AUTHORS"].into_iter(),
+            ))
         }
         fn folder(&self, krate: usize) -> Option<&str> {
             (krate == 0).then_some("/package/3/")
