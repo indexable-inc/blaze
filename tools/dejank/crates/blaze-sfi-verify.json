@@ -2,7 +2,7 @@
   "crate": "blaze-sfi-verify",
   "status": "clean",
   "wave": 2,
-  "last_pr": 3885,
+  "last_pr": 3968,
   "fixed": [
     {
       "pr": 3839,
@@ -10,6 +10,16 @@
       "severity": "P0",
       "summary": "Confine SP frames, bound hostcall slots, and totalize Lean memTrace",
       "mechanism": "Confined stack-pointer frames within SFI slice bounds, bounded hostcall slots, and totalized Lean BinaryVerifier memTrace semantics.",
+      "files": [
+        "crates/blaze-sfi-verify/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 3968,
+      "lane": "H100",
+      "severity": "P0",
+      "summary": "Align Basic/Slh/Strict bit-for-bit with BinaryVerifier.lean, forbid SP LDUR/STUR across all policies, and enforce checked arithmetic and Stage-0 compatibility",
+      "mechanism": "Rejected unmodeled LDUR/STUR on SP across all 5 policies and all extended/unscaled forms under Basic/Slh/Strict, preserved policy-scoped Uxtw4GiB and narrow AndMaskPht tenant-slice rules for blaze-emit compatibility, replaced saturating proof counters and metered charges with checked arithmetic, and removed Stage-0 mblaze let-chains.",
       "files": [
         "crates/blaze-sfi-verify/src/lib.rs"
       ]
