@@ -176,46 +176,34 @@ fn is_pair(view: View<'_>, ty: Ty) -> bool {
         })
 }
 
-/// If `ty` is a compound of 2..=4 scalar floats (an AAPCS64 HFA return in `v0..v3`), returns the
-/// total cell bytes needed to hold all members consecutively (8 bytes per `f16`/`f32`/`f64` lane,
-/// 16 bytes per `f128` lane).
-pub(crate) fn float_compound_bytes(view: View<'_>, ty: Ty) -> Option<u32> {
-    if ty.compound_row().is_none() {
-        return None;
-    }
+/// AAPCS64 HFA returns in `v0..v3` have a single element width. This also keeps
+/// every quad member at a multiple of 16 from the start of its cell.
+fn float_compound(view: View<'_>, ty: Ty) -> Option<(u32, FloatWidth)> {
+    ty.compound_row()?;
     let members = view.members(ty);
     if !(2..=4).contains(&members.len()) {
         return None;
     }
-    let mut bytes = 0u32;
-    for &it in members {
-        let w = FloatWidth::of(Ty(it))?;
-        bytes += 8 * w.words();
+    let width = FloatWidth::of(Ty(members[0]))?;
+    if members[1..].iter().any(|&it| FloatWidth::of(Ty(it)) != Some(width)) {
+        return None;
     }
-    Some(bytes)
+    Some((u32_of(members.len()), width))
 }
 
-/// If `ty` is a compound of 2..=4 scalar floats and `k` is a valid member index, returns
-/// `(byte_offset_in_cell, width)` for member `k`.
+/// Cell bytes for an HFA, with one word per lane except two per quad.
+pub(crate) fn float_compound_bytes(view: View<'_>, ty: Ty) -> Option<u32> {
+    let (count, width) = float_compound(view, ty)?;
+    Some(count * 8 * width.words())
+}
+
+/// The byte offset and width of member `k` in an HFA cell.
 pub(crate) fn float_compound_member(view: View<'_>, ty: Ty, k: u32) -> Option<(u32, FloatWidth)> {
-    if ty.compound_row().is_none() {
+    let (count, width) = float_compound(view, ty)?;
+    if k >= count {
         return None;
     }
-    let members = view.members(ty);
-    let k_idx = idx(k);
-    if !(2..=4).contains(&members.len()) || k_idx >= members.len() {
-        return None;
-    }
-    let mut off = 0u32;
-    let mut target = None;
-    for (i, &it) in members.iter().enumerate() {
-        let w = FloatWidth::of(Ty(it))?;
-        if i == k_idx {
-            target = Some((off, w));
-        }
-        off += 8 * w.words();
-    }
-    target
+    Some((k * 8 * width.words(), width))
 }
 
 /// Computes merged connected components of all layout back-edges `(from -> to)` with `to <= from`.
@@ -1376,6 +1364,34 @@ pub(crate) fn sole_switch_defaults<A: Allocator + Copy>(view: View<'_>, alloc: A
         }
     }
     switch_term
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn float_compound_requires_a_single_width() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = blaze_lir::Builder::<blaze_own::Alloc<'static>, blaze_lir::Full>::new_in(64, alloc);
+        let mixed = b.compound(&[super::Ty::F64, super::Ty::F128]);
+        let same_stride = b.compound(&[super::Ty::F32, super::Ty::F64]);
+        let doubles = b.compound(&[super::Ty::F64; 2]);
+        let quads = b.compound(&[super::Ty::F128; 2]);
+        let view = b.view();
+        for ty in [mixed, same_stride] {
+            assert_eq!(super::float_compound_bytes(view, ty), None);
+            assert_eq!(super::float_compound_member(view, ty, 0), None);
+            assert_eq!(super::float_compound_member(view, ty, 1), None);
+        }
+        for (ty, width, stride) in [
+            (doubles, super::FloatWidth::Double, 8u32),
+            (quads, super::FloatWidth::Quad, 16u32),
+        ] {
+            assert_eq!(super::float_compound_bytes(view, ty), Some(2 * stride));
+            assert_eq!(super::float_compound_member(view, ty, 0), Some((0, width)));
+            assert_eq!(super::float_compound_member(view, ty, 1), Some((stride, width)));
+            assert_eq!(super::float_compound_member(view, ty, 2), None);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -358,6 +358,16 @@ pub(crate) fn run<A: Allocator>(
     if !is_naked {
         check_sig(view, isa, sig_rec, sig.params, sig.rets)
             .map_err(|why| EmitError::Signature { why })?;
+        if let Err(why) = check_return_widths(sig.rets) {
+            // A non-returning body has no instruction to blame for its signature.
+            for inst in 0..view.len() {
+                let op = view.op(inst);
+                if matches!(op, Op::Return | Op::TailCall | Op::TailCallIndirect) {
+                    return Err(unsupported(inst, op, why));
+                }
+            }
+            return Err(EmitError::Signature { why });
+        }
     }
 
     let original = view;
@@ -574,6 +584,18 @@ pub(crate) fn run<A: Allocator>(
     pass.finish(Some(frame_at), most_align)
 }
 
+fn check_return_widths(rets: &[ParamRec]) -> Result<(), &'static str> {
+    if rets.len() > 1 {
+        let mut widths = rets.iter().filter_map(|ret| FloatWidth::of(Ty(ret.ty)));
+        if let Some(first) = widths.next() {
+            if widths.any(|width| width != first) {
+                return Err("a floating-point return with mixed widths");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Why a signature is outside the subset, if it is.
 fn check_sig(view: View<'_>, isa: Isa, rec: SigRec, params: &[ParamRec], rets: &[ParamRec]) -> Result<(), &'static str> {
     if rec.conv != Conv::C as u8 {
@@ -603,7 +625,9 @@ fn check_sig(view: View<'_>, isa: Isa, rec: SigRec, params: &[ParamRec], rets: &
             Some(Loc::X(r)) if r < 2 => {}
             Some(Loc::Pair(0)) => {}
             Some(Loc::V(v, _)) if v < 4 => {}
-            _ => return Err("returns past `x0:x1` and `v0..v3` (a composite past 16 bytes returns through `sret`)"),
+            Some(Loc::X(_) | Loc::Pair(_) | Loc::V(_, _)) | None => {
+                return Err("returns past `x0:x1` and `v0..v3` (a composite past 16 bytes returns through `sret`)");
+            }
         }
     }
     for param in params {
@@ -1796,7 +1820,9 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let args = o.values();
         let sig = view.sig(sig_id);
         let isa = self.isa;
-        check_sig(view, isa, view.sigs[sig_id.index()], sig.params, sig.rets).map_err(|why| unsupported(inst, op, why))?;
+        check_sig(view, isa, view.sigs[sig_id.index()], sig.params, sig.rets)
+            .and_then(|()| check_return_widths(sig.rets))
+            .map_err(|why| unsupported(inst, op, why))?;
         let variadic = view.sigs[sig_id.index()].bits & SigRec::VARIADIC != 0;
         if args.len() < sig.params.len() || (!variadic && args.len() != sig.params.len()) {
             return Err(unsupported(inst, op, "arguments other than the signature's parameters"));
@@ -1925,12 +1951,12 @@ impl<A: Allocator> Pass<'_, '_, A> {
                     if sig.rets.len() > 1
                         && frame::float_compound_bytes(view, view.ty(Value(u32::try_from(inst).unwrap_or(u32::MAX)))).is_none()
                     {
-                        return Err(unsupported(inst, op, "a float return mixed with a non-float return"));
+                        return Err(unsupported(inst, op, "a float return outside a homogeneous float aggregate"));
                     }
                     self.v_in_at(v, self.cell_of(inst) + off, w);
                     off += 8 * w.words();
                 }
-                _ => return Err(unsupported(inst, op, "an `i128` return beside another return")),
+                Loc::Pair(_) => return Err(unsupported(inst, op, "an `i128` return beside another return")),
             }
         }
         Ok(())
@@ -1953,7 +1979,9 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let Some(&sig_rec) = view.sigs.get(sig_id.index()) else {
             return Err(unsupported(inst, op, "a tail call whose signature index is out of range"));
         };
-        check_sig(view, isa, sig_rec, sig.params, sig.rets).map_err(|why| unsupported(inst, op, why))?;
+        check_sig(view, isa, sig_rec, sig.params, sig.rets)
+            .and_then(|()| check_return_widths(sig.rets))
+            .map_err(|why| unsupported(inst, op, why))?;
         let variadic = sig_rec.bits & SigRec::VARIADIC != 0;
         if variadic {
             return Err(unsupported(inst, op, "a variadic tail call"));
@@ -2237,5 +2265,48 @@ const fn mask(width: u32) -> u64 {
     match width {
         64.. => u64::MAX,
         width => (1 << width) - 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn mixed_float_definition_is_refused_at_return() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = blaze_lir::Builder::<blaze_own::Alloc<'static>, blaze_lir::Full>::new_in(64, alloc);
+        let params = [
+            blaze_lir::builder::Param::of(super::Ty::F32),
+            blaze_lir::builder::Param::of(super::Ty::F64),
+        ];
+        let sig = b.sig(super::Conv::C, blaze_lir::builder::Variadic::No, &params, &params);
+        b.set_signature(sig);
+        let entry = b.create_block(blaze_lir::func::BlockKind::Normal);
+        b.begin(entry);
+        let a = b.param(super::Ty::F32);
+        let b64 = b.param(super::Ty::F64);
+        b.ret(&[a, b64]);
+        let func = b.finish_checked().expect("mixed-width LIR returns");
+        assert!(matches!(
+            crate::tests::emitted(func.view(), &[]),
+            Err(super::EmitError::Unsupported { inst: 2, op: super::Op::Return, .. })
+        ));
+    }
+
+    #[test]
+    fn mixed_float_call_is_refused_before_quad_store() {
+        let func = crate::tests::one(&[], super::Ty::F128, |b, _| {
+            let rets = [
+                blaze_lir::builder::Param::of(super::Ty::F64),
+                blaze_lir::builder::Param::of(super::Ty::F128),
+            ];
+            let sig = b.sig(super::Conv::C, blaze_lir::builder::Variadic::No, &[], &rets);
+            let callee = b.reference(super::RefKind::Func, 0);
+            let pair = b.call(super::Flags::NONE, callee, sig, &[]);
+            b.project(pair, 1)
+        });
+        assert!(matches!(
+            crate::tests::emitted(func.view(), &[super::Via::Address]),
+            Err(super::EmitError::Unsupported { op: super::Op::Call, .. })
+        ));
     }
 }

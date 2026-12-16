@@ -153,6 +153,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// `ldr q<v>` (`load`) or `str q<v>` of the 16 bytes at `sp + off` (a cell: a multiple of
     /// 16); past the scaled immediate's reach through [`super::FAR`], as `ld_sp` does.
     fn q_cell(&mut self, load: bool, v: u32, off: u32) {
+        assert_eq!(off % 16, 0, "unaligned quad cell at sp + {off}");
         let (base, imm) = match off / 16 < 4096 {
             true => (SP, off / 16),
             false => {
@@ -265,5 +266,29 @@ impl<A: Allocator> Pass<'_, '_, A> {
             _ => return Err(unsupported(inst, op, w.refused())),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn q_cell_stores_quad_returns_in_distinct_aligned_slots() {
+        let func = crate::tests::one(&[], super::Ty::F128, |b, _| {
+            let rets = [blaze_lir::builder::Param::of(super::Ty::F128); 2];
+            let sig = b.sig(blaze_lir::func::Conv::C, blaze_lir::builder::Variadic::No, &[], &rets);
+            let callee = b.reference(blaze_lir::func::RefKind::Func, 0);
+            let pair = b.call(blaze_lir::Flags::NONE, callee, sig, &[]);
+            b.project(pair, 1)
+        });
+        let view = func.view();
+        assert_eq!(view.op(0), super::Op::Call);
+        let layout = crate::pass::frame::layout_cells(view, blaze_own::testing::heap().alloc()).expect("cells");
+        let off = layout.cell_at[0];
+        assert_eq!(off % 16, 0);
+        let code = crate::tests::emitted(view, &[crate::Via::Address]).expect("quad HFA");
+        for v in 0..2u32 {
+            let store = super::enc::str_q(v, super::SP, off / 16 + v).to_le_bytes();
+            assert!(code.bytes.chunks_exact(4).any(|word| word == &store[..]));
+        }
     }
 }
