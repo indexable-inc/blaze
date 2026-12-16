@@ -4,21 +4,27 @@
 // blaze-toml and blaze-data take the allocator by name: the entries (`cli::main`,
 // `cargo_fmt::main`, `command::main`) are handed one and pass it down.
 #![feature(allocator_api)]
+#![forbid(unsafe_code)]
 #![deny(rust_2018_idioms)]
 #![warn(unreachable_pub)]
 #![recursion_limit = "256"]
-#![allow(clippy::match_like_matches_macro)]
-// rustfmt writes its emitters' output and its messages straight to stdout and stderr.
-#![allow(clippy::print_stdout, clippy::print_stderr)]
-// rustfmt's code is kept as upstream writes it, so that each file reads side by side with its
-// upstream; these are the lints upstream does not follow. std's `HashMap` and `HashSet` stay:
-// rustfmt iterates some, and their order is part of what it prints.
-#![allow(
+#![expect(
     clippy::style,
     clippy::complexity,
-    clippy::disallowed_types,
+    reason = "upstream rustfmt code is kept close to rust-lang/rust"
+)]
+#![expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "the formatter CLI prints help and diagnostics directly"
+)]
+#![expect(
+    clippy::rc_buffer,
+    reason = "the source map and token streams share owned buffers without copying their contents"
+)]
+#![expect(
     clippy::str_to_string,
-    clippy::rc_buffer
+    reason = "keep string conversions consistent with upstream rustfmt"
 )]
 
 use core::cell::RefCell;

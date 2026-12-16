@@ -880,7 +880,21 @@ impl<D: Driver, A: Allocator + Copy, P: Planted<BottomPlant>> OverBlock<D, A, P>
             | Effect::Remove { file, .. }
             | Effect::Map { file, .. } => [Some(file), None],
             Effect::Rename { from, to, .. } | Effect::RenameUnsynced { from, to, .. } => [Some(from), Some(to)],
-            _ => [None, None],
+            Effect::ReadInto { .. } | Effect::ReadMany { .. } | Effect::WriteFrom { .. } | Effect::ReadLink { .. }
+            | Effect::WriteBack { .. } | Effect::SyncDir { .. } | Effect::List { .. } | Effect::Mode { .. }
+            | Effect::Seal { .. } | Effect::Private { .. } | Effect::Times { .. } | Effect::Clone { .. }
+            | Effect::CopyData { .. } | Effect::Prewarm { .. } | Effect::Link { .. } | Effect::Stat { .. }
+            | Effect::Lstat { .. } | Effect::Lock { .. } | Effect::Unlock { .. } | Effect::Watch { .. }
+            | Effect::Journal { .. } | Effect::Unwatch { .. } | Effect::Stamp { .. } | Effect::Entries { .. }
+            | Effect::Flush { .. } | Effect::Timer { .. } | Effect::MapWrite { .. } | Effect::Spawn { .. }
+            | Effect::Kill { .. } | Effect::Listen { .. } | Effect::Unlisten { .. } | Effect::Connect { .. }
+            | Effect::Recv { .. } | Effect::Send { .. } | Effect::Hangup { .. } | Effect::Pressure { .. }
+            | Effect::Bind { .. } | Effect::SendTo { .. } | Effect::RecvFrom { .. } | Effect::Unbind { .. }
+            | Effect::Resolve { .. } | Effect::ReadStdin { .. } | Effect::WriteOut { .. } | Effect::Now { .. }
+            | Effect::Random { .. } | Effect::Roots { .. } | Effect::MakeDir { .. } | Effect::RemoveDir { .. }
+            | Effect::Ancestors { .. } | Effect::Above { .. } | Effect::Allocate { .. } | Effect::Discard { .. }
+            | Effect::ReadAdvise { .. } | Effect::Swap { .. } | Effect::WriteMany { .. } | Effect::TruncateExisting { .. }
+            | Effect::SyncExisting { .. } => [None, None],
         }
     }
 

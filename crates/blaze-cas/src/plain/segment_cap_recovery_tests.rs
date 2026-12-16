@@ -369,7 +369,11 @@ impl StorageFaultTarget for GcFaultTarget<'_, '_> {
             (Self::Head { sim, file, prior }, StorageFault::StaleManifestRoot { lag_generations: 1 }) => {
                 sim.change(file, prior);
             }
-            _ => return Err(bad_history("fault has no such target in the GC history")),
+            (
+                Self::Segment { .. } | Self::PausedCommit { .. } | Self::GcFlip { .. } | Self::Head { .. },
+                StorageFault::MissingArtifact { .. } | StorageFault::TornTail { .. } | StorageFault::ReorderedSync { .. }
+                | StorageFault::CrashMidGc { .. } | StorageFault::StaleManifestRoot { .. },
+            ) => return Err(bad_history("fault has no such target in the GC history")),
         }
         Ok(())
     }
@@ -410,7 +414,8 @@ impl GcRecoveryOracle {
             ReservedTag::Root => "blaze plain store root 1",
             ReservedTag::Index => "blaze plain store index 1",
             ReservedTag::IndexedRoot => "blaze plain store indexed root 1",
-            _ => unreachable!("GC oracle models only roots and indexes"),
+            ReservedTag::Image | ReservedTag::Drive | ReservedTag::Code | ReservedTag::Pointer
+            | ReservedTag::StartList | ReservedTag::Floor | ReservedTag::Expansion => unreachable!("GC oracle models only roots and indexes"),
         };
         let key = Key(ContentId::of(domain, &bytes));
         self.records.push(GcRecoveryRecord { key, tag: tag.tag(), bytes, leaf_id: None });
@@ -977,7 +982,7 @@ fn run_cap_history(tape: &Tape, cap_plant: CapPlant) -> Result<(), Broken<CapBro
             Err(StoreError::Shape { why: RowRefused::TooLong { .. }, .. }) => {
                 tape.reached("single_record_refused");
             }
-            _ => return Err(Broken::Oracle(CapBroken::ExpectedRefusal { step: "single oversized record" })),
+            Ok(_) | Err(_) => return Err(Broken::Oracle(CapBroken::ExpectedRefusal { step: "single oversized record" })),
         }
     }
 
@@ -1426,7 +1431,7 @@ fn run_recovery_history(tape: &Tape, rec_plant: RecoveryPlant) -> Result<(), Bro
                 Err(StoreError::IndexGone { index, .. }) if index == idx_miss.0 => {
                     tape.reached("new_broken_root_refused");
                 }
-                _ => return Err(Broken::Oracle(RecoveryBroken::ExpectedIndexGone { step: "new broken root" })),
+                Ok(_) | Err(_) => return Err(Broken::Oracle(RecoveryBroken::ExpectedIndexGone { step: "new broken root" })),
             }
         }
     }

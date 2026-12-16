@@ -1603,7 +1603,20 @@ impl<D: Driver> ExclusiveLock<D> {
                     Done::Broken { error, .. } => {
                         return Err(StoreError::Io { doing: "acquiring exclusive gc lock", file: StoreFile::FlipLock, error: error.0 });
                     }
-                    _ => return Err(StoreError::Other { what: "unexpected completion while acquiring exclusive gc lock" }),
+                    Done::Read(..) | Done::ReadInto { .. } | Done::ReadMany(..) | Done::Appended | Done::Synced
+                    | Done::Ordered | Done::WrittenBack | Done::Truncated | Done::Written | Done::Listed(..)
+                    | Done::Renamed | Done::Moded | Done::Private(..) | Done::Timed | Done::Cloned | Done::Copied { .. }
+                    | Done::Prewarmed { .. } | Done::Linked | Done::Stat(..) | Done::Removed | Done::Unlocked
+                    | Done::Changed { .. } | Done::Journaled(..) | Done::Stamped(..) | Done::Entries(..) | Done::Unwatched
+                    | Done::Pressed { .. } | Done::Flushed | Done::Fired | Done::Mapped(..) | Done::MappedWrite(..)
+                    | Done::Exited(..) | Done::Accepted { .. } | Done::Connected { .. } | Done::Unlistened
+                    | Done::Sent(..) | Done::HungUp | Done::Bound { .. } | Done::Datagrams(..) | Done::SentDatagrams(..)
+                    | Done::DatagramsFailed { .. } | Done::Unbound | Done::Resolved(..) | Done::Unresolved(..)
+                    | Done::Wall(..) | Done::Random(..) | Done::Roots(..) | Done::Untrusted(..) | Done::MadeDir
+                    | Done::RemovedDir | Done::Ancestors(..) | Done::Allocated | Done::Discarded | Done::Advised
+                    | Done::Swapped | Done::WrittenMany { .. } => {
+                        return Err(StoreError::Other { what: "unexpected completion while acquiring exclusive gc lock" });
+                    }
                 }
             }
             if acquired.is_some() || deadline.passed(driver.now()) {
@@ -1680,11 +1693,8 @@ pub fn lower_this_thread() -> Result<(), StoreError> {
         if !current.above(blaze_core::threads::qos::Qos::Utility) {
             return Ok(());
         }
-        // SAFETY: one call about the calling thread, no memory passed.
-        let rc = unsafe { blaze_sys::posix::thread::pthread_set_qos_class_self_np(blaze_sys::posix::proc::QOS_CLASS_UTILITY, 0) };
-        if rc != 0 {
-            return Err(StoreError::Os { call: "pthread_set_qos_class_self_np(QOS_CLASS_UTILITY)", what: "the calling thread", errno: rc });
-        }
+        blaze_core::threads::qos::set_this_thread(blaze_core::threads::qos::Qos::Utility, 0)
+            .map_err(|e| StoreError::Os { call: "pthread_set_qos_class_self_np(QOS_CLASS_UTILITY)", what: "the calling thread", errno: e.errno })?;
     }
     #[cfg(target_os = "linux")]
     {
@@ -1719,7 +1729,7 @@ fn exclude_from_backup(dir: &Path) -> Result<(), StoreError> {
         // `<sys/errno.h>` on macOS: `ENOATTR` is 93 (distinct from `ENODATA` = 96).
         const ENOATTR: i32 = 93;
         let file = std::fs::File::open(dir).map_err(|e| os("open", "the plain store's directory", &e))?;
-        // SAFETY: `file` is a valid open directory descriptor, `NAME` is NUL-terminated, and
+        // SAFETY: `file` keeps its descriptor open for this call, `NAME` is a static C string, and
         // passing a null buffer with size 0 queries the attribute's presence/length without writing.
         let existing = unsafe {
             blaze_sys::posix::proc::fgetxattr(file.as_raw_fd(), NAME.as_ptr(), core::ptr::null_mut(), 0, 0, 0)
@@ -2034,7 +2044,26 @@ mod sota10_commit_floor_tests {
                         }
                         Effect::Truncate { file, .. } if file.as_str().contains("/seg-") => seg_truncate += 1,
                         Effect::WriteAt { file, .. } if file.as_str().contains("/seg-") => seg_write_at += 1,
-                        _ => {}
+                        Effect::ReadAll { .. } | Effect::Read { .. } | Effect::ReadInto { .. } | Effect::ReadMany { .. }
+                        | Effect::WriteFrom { .. } | Effect::ReadLink { .. } | Effect::Append { .. } | Effect::Sync { .. }
+                        | Effect::Barrier { .. } | Effect::WriteBack { .. } | Effect::SyncDir { .. }
+                        | Effect::Truncate { .. } | Effect::Write { .. } | Effect::WriteUnsynced { .. }
+                        | Effect::List { .. } | Effect::WriteAt { .. } | Effect::Rename { .. }
+                        | Effect::RenameUnsynced { .. } | Effect::Mode { .. } | Effect::Seal { .. }
+                        | Effect::Private { .. } | Effect::Times { .. } | Effect::Clone { .. } | Effect::CopyData { .. }
+                        | Effect::Prewarm { .. } | Effect::Link { .. } | Effect::Stat { .. } | Effect::Lstat { .. }
+                        | Effect::Remove { .. } | Effect::Lock { .. } | Effect::Unlock { .. } | Effect::Watch { .. }
+                        | Effect::Journal { .. } | Effect::Unwatch { .. } | Effect::Stamp { .. } | Effect::Entries { .. }
+                        | Effect::Flush { .. } | Effect::Timer { .. } | Effect::Map { .. } | Effect::MapWrite { .. }
+                        | Effect::Spawn { .. } | Effect::Kill { .. } | Effect::Listen { .. } | Effect::Unlisten { .. }
+                        | Effect::Connect { .. } | Effect::Recv { .. } | Effect::Send { .. } | Effect::Hangup { .. }
+                        | Effect::Pressure { .. } | Effect::Bind { .. } | Effect::SendTo { .. } | Effect::RecvFrom { .. }
+                        | Effect::Unbind { .. } | Effect::Resolve { .. } | Effect::ReadStdin { .. }
+                        | Effect::WriteOut { .. } | Effect::Now { .. } | Effect::Random { .. } | Effect::Roots { .. }
+                        | Effect::MakeDir { .. } | Effect::RemoveDir { .. } | Effect::Ancestors { .. }
+                        | Effect::Above { .. } | Effect::Allocate { .. } | Effect::Discard { .. }
+                        | Effect::ReadAdvise { .. } | Effect::Swap { .. } | Effect::WriteMany { .. }
+                        | Effect::TruncateExisting { .. } | Effect::SyncExisting { .. } => {}
                     }
                 }
                 sim.submit(&mut effects);
@@ -2688,9 +2717,11 @@ mod macos_backup_exclusion_tests {
 
         let fd = std::fs::File::open(&base).expect("open dir");
         let mut buf = [0u8; 128];
-        // SAFETY: `fd` is open, `NAME` is NUL-terminated, `buf` is writable for `buf.len()` bytes.
+        let capacity = buf.len();
+        // SAFETY: `fd` stays open and `NAME` is a static C string. The synchronous call has
+        // exclusive access to all `capacity` bytes of `buf` and retains no pointer.
         let got = unsafe {
-            blaze_sys::posix::proc::fgetxattr(fd.as_raw_fd(), NAME.as_ptr(), buf.as_mut_ptr().cast(), buf.len(), 0, 0)
+            blaze_sys::posix::proc::fgetxattr(fd.as_raw_fd(), NAME.as_ptr(), buf.as_mut_ptr().cast(), capacity, 0, 0)
         };
         assert_eq!(got, isize::try_from(VALUE.len()).expect("value len"), "Time Machine xattr length must match");
         assert_eq!(&buf[..VALUE.len()], VALUE, "Time Machine xattr value must match tmutil binary plist");

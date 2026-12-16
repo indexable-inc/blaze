@@ -259,7 +259,20 @@ fn kind_of(effect: &Effect) -> Kind {
         Effect::Remove { .. } => Kind::At(Place::Remove),
         Effect::Map { .. } => Kind::At(Place::Map),
         Effect::Sync { file, .. } if file.as_str().ends_with("/head") => Kind::At(Place::HeadSync),
-        _ => Kind::Other,
+        Effect::ReadAll { .. } | Effect::Read { .. } | Effect::ReadInto { .. } | Effect::ReadMany { .. } | Effect::WriteFrom { .. }
+        | Effect::ReadLink { .. } | Effect::Append { .. } | Effect::Sync { .. } | Effect::Barrier { .. } | Effect::WriteBack { .. }
+        | Effect::SyncDir { .. } | Effect::Truncate { .. } | Effect::Write { .. } | Effect::WriteUnsynced { .. } | Effect::List { .. }
+        | Effect::WriteAt { .. } | Effect::Rename { .. } | Effect::RenameUnsynced { .. } | Effect::Mode { .. } | Effect::Seal { .. }
+        | Effect::Private { .. } | Effect::Times { .. } | Effect::Clone { .. } | Effect::CopyData { .. } | Effect::Prewarm { .. }
+        | Effect::Link { .. } | Effect::Stat { .. } | Effect::Lstat { .. } | Effect::Lock { .. } | Effect::Unlock { .. } | Effect::Watch { .. }
+        | Effect::Journal { .. } | Effect::Unwatch { .. } | Effect::Stamp { .. } | Effect::Entries { .. } | Effect::Flush { .. }
+        | Effect::Timer { .. } | Effect::MapWrite { .. } | Effect::Spawn { .. } | Effect::Kill { .. } | Effect::Listen { .. }
+        | Effect::Unlisten { .. } | Effect::Connect { .. } | Effect::Recv { .. } | Effect::Send { .. } | Effect::Hangup { .. }
+        | Effect::Pressure { .. } | Effect::Bind { .. } | Effect::SendTo { .. } | Effect::RecvFrom { .. } | Effect::Unbind { .. }
+        | Effect::Resolve { .. } | Effect::ReadStdin { .. } | Effect::WriteOut { .. } | Effect::Now { .. } | Effect::Random { .. }
+        | Effect::Roots { .. } | Effect::MakeDir { .. } | Effect::RemoveDir { .. } | Effect::Ancestors { .. } | Effect::Above { .. }
+        | Effect::Allocate { .. } | Effect::Discard { .. } | Effect::ReadAdvise { .. } | Effect::Swap { .. } | Effect::WriteMany { .. }
+        | Effect::TruncateExisting { .. } | Effect::SyncExisting { .. } => Kind::Other,
     }
 }
 
@@ -560,7 +573,7 @@ impl Trace {
         let tag = completion.tag.0;
         let asked = match self.asked.get_mut(&tag) {
             Some(queue) if !queue.is_empty() => Some(queue.remove(0)),
-            _ => None,
+            Some(_) | None => None,
         };
         if self.asked.get(&tag).is_some_and(|it| it.is_empty()) {
             self.asked.remove(&tag);

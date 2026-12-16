@@ -3439,7 +3439,17 @@ fn failed(done: &Done) -> Option<String> {
     match done {
         Done::Failed(error) => Some(error.0.clone()),
         Done::Broken { error, .. } => Some(error.0.clone()),
-        _ => None,
+        Done::Read(..) | Done::ReadInto { .. } | Done::ReadMany(..) | Done::Appended | Done::Synced | Done::Ordered
+        | Done::WrittenBack | Done::Truncated | Done::Written | Done::Listed(..) | Done::Renamed | Done::Moded
+        | Done::Private(..) | Done::Timed | Done::Cloned | Done::Copied { .. } | Done::Prewarmed { .. } | Done::Linked
+        | Done::Stat(..) | Done::Removed | Done::Locked | Done::Contended | Done::Unlocked | Done::Changed { .. }
+        | Done::Journaled(..) | Done::Stamped(..) | Done::Entries(..) | Done::Unwatched | Done::Pressed { .. }
+        | Done::Flushed | Done::Fired | Done::Mapped(..) | Done::MappedWrite(..) | Done::Exited(..)
+        | Done::Accepted { .. } | Done::Connected { .. } | Done::Unlistened | Done::Sent(..) | Done::HungUp
+        | Done::Bound { .. } | Done::Datagrams(..) | Done::SentDatagrams(..) | Done::DatagramsFailed { .. }
+        | Done::Unbound | Done::Resolved(..) | Done::Unresolved(..) | Done::Wall(..) | Done::Random(..) | Done::Roots(..)
+        | Done::Untrusted(..) | Done::MadeDir | Done::RemovedDir | Done::Ancestors(..) | Done::Allocated
+        | Done::Discarded | Done::Advised | Done::Swapped | Done::WrittenMany { .. } => None,
     }
 }
 
@@ -3585,7 +3595,7 @@ fn parse_leaf(leaf: &str) -> Option<(u64, bool)> {
     let (hex, log) = match (leaf.strip_prefix("seg-"), leaf.strip_prefix("manifests-")) {
         (Some(hex), _) => (hex, false),
         (_, Some(hex)) => (hex, true),
-        _ => return None,
+        (None, None) => return None,
     };
     // Exactly 16 hex digits, read with `blaze_hex` (the one home): a sign or any other byte is
     // no store file, as `write_hex_u64` never writes one.
@@ -4300,7 +4310,8 @@ impl<A: Allocator + Clone> Plain<A> {
                     life if life < ROOT_LIFE_NS => Hot,
                     _ => Warm,
                 }),
-                _ => None,
+                RootEdit::Set { renew_only: true, .. } | RootEdit::EnsureFresh { .. } | RootEdit::Access { .. }
+                | RootEdit::Unset(_) | RootEdit::Lease { .. } | RootEdit::Release => None,
             })
             .reduce(|first, next| if first == next { first } else { Warm })
             .unwrap_or(Warm)
@@ -4542,7 +4553,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 Some(slice) => (slice.candidates.as_slice(), slice.seg, slice.evict.as_ref()),
                 None => (&[], None, None),
             },
-            _ => (&[], None, None),
+            Change::Stamp | Change::Adopt { .. } | Change::Publish { .. } | Change::Seal { .. } => (&[], None, None),
         };
 
         self.sidecar.drain_corrupt(|id| self.by_id.contains_key(&id));
@@ -4633,7 +4644,8 @@ impl<A: Allocator + Clone> Plain<A> {
             let mut removed_root_names: blaze_own::Vec<&str, &A> = blaze_own::Vec::with_capacity_in(
                 evict_plan.map_or(0, EvictPlan::len).saturating_add(match change {
                     Change::Commit { roots, .. } => roots.len(),
-                    _ => 0,
+                    Change::Compact { .. } | Change::Stamp | Change::Adopt { .. } | Change::Publish { .. }
+                    | Change::Seal { .. } => 0,
                 }),
                 &self.alloc,
             );
@@ -5799,7 +5811,8 @@ impl<A: Allocator + Clone> Plain<A> {
                     self.mark_touched_root(name);
                     return Renewed::Fresh(key);
                 }
-                _ => {}
+                RootEdit::Set { .. } | RootEdit::EnsureFresh { .. } | RootEdit::Access { .. } | RootEdit::Unset(_)
+                | RootEdit::Lease { .. } | RootEdit::Release => {}
             }
         }
         let Some(root) = self.manifest.roots.iter().find(|it| it.name == name && it.live_at(now_ns)) else {
@@ -6975,7 +6988,11 @@ impl<A: Allocator + Clone> Plain<A> {
                     *started_ns = (*started_ns).max(now_ns);
                 }
             }
-            _ => {}
+            Phase::New | Phase::ReadHead(..) | Phase::ReadManifest { .. } | Phase::CheckLog { .. }
+            | Phase::LoadingSidecar | Phase::MakeHead | Phase::Orphans { .. } | Phase::Listing | Phase::Mapping { .. }
+            | Phase::CheckMaps { .. } | Phase::Ready | Phase::Renaming(..) | Phase::Unwriting { .. }
+            | Phase::SyncingSegment(..) | Phase::MappingStaged(..) | Phase::OrderingStaged { .. } | Phase::Sealing { .. }
+            | Phase::Broken => {}
         }
     }
 
@@ -7164,7 +7181,7 @@ impl<A: Allocator + Clone> Plain<A> {
             }
             let refresh = |src| match src {
                 RecordFrom::Lent { index } => records[index].refresh,
-                _ => false,
+                RecordFrom::Sealed { .. } | RecordFrom::Batch { .. } => false,
             };
             all.sort_unstable_by(|a, b| a.0.key.cmp(&b.0.key).then(refresh(b.1).cmp(&refresh(a.1))).then(a.2.cmp(&b.2)));
             let mut unique = blaze_own::Vec::with_capacity_in(all.len(), &self.alloc);
@@ -7411,7 +7428,7 @@ impl<A: Allocator + Clone> Plain<A> {
                         asked = asked.saturating_add(1);
                     }
                 }
-                _ => break,
+                CommitLeg::Payloads | CommitLeg::Index | CommitLeg::Done => break,
             }
         }
         let Phase::Writing(writing, _) = &mut self.phase else { return };
@@ -9175,7 +9192,8 @@ impl<A: Allocator + Clone> Plain<A> {
     fn stage_commit_root_sidecars<P: Par>(&mut self, roots: &[RootEdit], batches: &[&Batch], records: &[LentRecord<'_>], par: &P) {
         let edits = roots.iter().filter_map(|edit| match edit {
             RootEdit::Set { key, renew_only: false, .. } => Some(*key),
-            _ => None,
+            RootEdit::Set { renew_only: true, .. } | RootEdit::EnsureFresh { .. } | RootEdit::Access { .. }
+            | RootEdit::Unset(_) | RootEdit::Lease { .. } | RootEdit::Release => None,
         });
         if edits.clone().next().is_none() {
             return;
@@ -9467,7 +9485,7 @@ impl<A: Allocator + Clone> Plain<A> {
                         TagReach::RootKeys => named.chunks_exact(32).all(held),
                         TagReach::Indexes => named.chunks_exact(32).all(|index| match self.find_in(&[Namespace::LOCAL], &Key(ContentId(index.try_into().expect("32 bytes")))) {
                             Some((at, entry)) if reach_of(entry.tag) == TagReach::IndexKeys => self.maps[at].payload(&entry).chunks_exact(32).all(held),
-                            _ => false,
+                            Some(_) | None => false,
                         }),
                         // A root names a root's or an indexed root's record (`root_for`,
                         // `root_through`): any other is its record alone, held.
@@ -9559,7 +9577,7 @@ impl<A: Allocator + Clone> Plain<A> {
                                     .maps
                                     .get(idx_at)
                                     .is_some_and(|idx_map| idx_map.payload(&idx_entry).chunks_exact(32).all(held)),
-                                _ => false,
+                                Some(_) | None => false,
                             }
                         }),
                         TagReach::Opaque | TagReach::IndexKeys | TagReach::Target => true,
@@ -10308,7 +10326,27 @@ impl<A: Allocator + Clone> Plain<A> {
                                 true
                             }
                         }
-                        _ => false,
+                        #[cfg(test)]
+                        Plant::ReachSkipsIndexLeaf(..) | Plant::RecheckAllowsMissingLeaf | Plant::PullIgnoresBroken => false,
+                        Plant::None | Plant::SkipDataSync | Plant::FlipBeforeSync | Plant::IndexOffByOne
+                        | Plant::Unpadded | Plant::StaleBase | Plant::TrustBoot | Plant::ForgetCheck
+                        | Plant::IgnoresNamespace | Plant::ClearMarkAtOnce | Plant::SealBeforeBarrier
+                        | Plant::ScrubMarkedEarly | Plant::SkipDirSync | Plant::AppendToLostLog | Plant::TrustsUnchecked
+                        | Plant::MapsAllAtOpen | Plant::PointerOldest | Plant::ReachSkipsRoot | Plant::UnlinkEarly
+                        | Plant::LeaseNeverExpires | Plant::SliceFlipsAlone | Plant::CarrySkipped
+                        | Plant::IndexNotFollowed | Plant::MergeFlipsBeforeSync | Plant::MergeWholeBatch
+                        | Plant::MergeWholeIndex | Plant::SweepBeforeMerge | Plant::CleanupOneSlice
+                        | Plant::KeepsHoledRoot | Plant::LruEvictsNewest | Plant::RootLru | Plant::LruEvictsTouched
+                        | Plant::LruEvictsToolchainFirst | Plant::FateSplit | Plant::TrustsCorruptSidecar
+                        | Plant::CommitWholeWindow | Plant::SweepCappedByPayload | Plant::MixRetiredWithCopy
+                        | Plant::ForegroundFoldsAtBgThreshold | Plant::CommitMapsAll | Plant::IgnoreDeadPid
+                        | Plant::ReapLivePid | Plant::ReapOtherBootPid | Plant::CommitTooSlowBlind
+                        | Plant::CommitSkipsUnlinkGuard | Plant::CompactSkipsRootsCheck | Plant::StalePriorRootsInReused
+                        | Plant::AlreadyNamedResurrects | Plant::DirectCanonicalWrite | Plant::UnsyncedRenameSkipsBarrier
+                        | Plant::RenewDropsEvictedRoot | Plant::GcIgnoresForeignRoot | Plant::HoledRootsSplitFate
+                        | Plant::RenewClobbersNewerRoot | Plant::SkipCarryProbe | Plant::CommitNoSplit
+                        | Plant::PoisonOnDanglingRoot | Plant::RecheckIgnoresCommitKeys
+                        | Plant::PhaseCommitDropsReliedReads => false,
                     };
                     return (it, prune, true);
                 }
@@ -11102,7 +11140,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     let lo = own_meta.partition_point(|&(k, _, _)| k < id);
                     match own_meta.get(lo) {
                         Some(&(k, seg_gen, touched)) if k == id => cur_local.binary_search(&(id, seg_gen, touched)).is_err(),
-                        _ => true,
+                        Some(_) | None => true,
                     }
                 });
             }
@@ -11246,14 +11284,16 @@ impl<A: Allocator + Clone> Plain<A> {
                         | RootEdit::EnsureFresh { name, key, must_match_key, .. } => {
                             relied_needs_restore(name.as_str(), *key, *must_match_key, m, now_ns)
                         }
-                        _ => false,
+                        RootEdit::Set { renew_only: false, .. } | RootEdit::Access { .. } | RootEdit::Unset(_)
+                        | RootEdit::Lease { .. } | RootEdit::Release => false,
                     });
                 let any_relied_present = missing_relied
                     && roots.iter().any(|edit| match edit {
                         RootEdit::Set { name, key, renew_only: true, .. } | RootEdit::EnsureFresh { name, key, .. } => {
                             m.roots.iter().any(|cur| cur.name == *name && cur.key == key.0 && cur.live_at(now_ns))
                         }
-                        _ => false,
+                        RootEdit::Set { renew_only: false, .. } | RootEdit::Access { .. } | RootEdit::Unset(_)
+                        | RootEdit::Lease { .. } | RootEdit::Release => false,
                     });
                 let should_restore_relied = missing_relied && (has_root_sets || !segs.is_empty() || any_relied_present);
                 let stale_reused_plant = self.plant() == Plant::StalePriorRootsInReused;
@@ -11915,7 +11955,7 @@ impl<A: Allocator + Clone> Plain<A> {
         let mut rotated_old_log = false;
         let (log, at) = match base.slot {
             Some(slot) if appendable && slot.log_end().saturating_add(estimate) <= self.log_limit() => (slot.log, slot.log_end()),
-            _ => {
+            Some(_) | None => {
                 let Some(seq) = self.seq.checked_add(1) else {
                     let why = StoreError::Manifest { generation, what: "log sequence exhausted", at: 0 };
                     return self.refuse_built(flip, folded, why, effects);
@@ -11993,7 +12033,7 @@ impl<A: Allocator + Clone> Plain<A> {
         let chain = patch.as_ref().map_or(Chain { checkpoint: slot, chain_len: 0 }, |d| d.chain);
         let pending = match patch {
             Some(d) if same_base => PendingManifest::Delta(d),
-            _ => PendingManifest::Full(m),
+            Some(_) | None => PendingManifest::Full(m),
         };
         // Serialize directory appends under the BLPD lock before the slot.
         // A torn or ahead-of-head tip is a cache miss.
@@ -13059,7 +13099,7 @@ impl<A: Allocator + Clone> Plain<A> {
         let at = match self.scrubbing {
             // The segment this process was in, still left and still that row.
             Some(at) if left.contains(&at.id) && self.manifest.segments.iter().any(|it| it.id == at.id && it.generation == at.generation) => at,
-            _ => {
+            Some(_) | None => {
                 let id = *left.first()?;
                 let generation = self.manifest.segments.iter().find(|it| it.id == id).map_or(0, |it| it.generation);
                 ScrubAt { id, generation, next: 0 }
@@ -13289,7 +13329,12 @@ impl<A: Allocator + Clone> Plain<A> {
             (SLOT_WRITE | HEAD_SYNC | RETIRE_FILE | UNLOCK, Phase::Flipping(_)) => {
                 self.complete_flip_slot(op, index, &done, effects)
             }
-            _ => Err(StoreError::Unasked { op, index, phase: self.what() }),
+            (_, Phase::New) | (_, Phase::ReadHead(..)) | (_, Phase::ReadManifest { .. }) | (_, Phase::CheckLog { .. })
+            | (_, Phase::LoadingSidecar) | (_, Phase::MakeHead) | (_, Phase::Orphans { .. }) | (_, Phase::Listing)
+            | (_, Phase::Mapping { .. }) | (_, Phase::CheckMaps { .. }) | (_, Phase::Ready) | (_, Phase::Writing(..))
+            | (_, Phase::Renaming(..)) | (_, Phase::Unwriting { .. }) | (_, Phase::SyncingSegment(..))
+            | (_, Phase::MappingStaged(..)) | (_, Phase::OrderingStaged { .. }) | (_, Phase::Flipping(..))
+            | (_, Phase::Sealing { .. }) | (_, Phase::Broken) => Err(StoreError::Unasked { op, index, phase: self.what() }),
         };
         if let Err(why) = outcome {
             self.fail_completion(why, effects);
@@ -13556,7 +13601,19 @@ impl<A: Allocator + Clone> Plain<A> {
                 let file = file.share();
                 let records = match done {
                     Done::Read(bytes) => format::footer_count(bytes),
-                    _ => None,
+                    Done::ReadInto { .. } | Done::ReadMany(..) | Done::Appended | Done::Synced | Done::Ordered
+                    | Done::WrittenBack | Done::Truncated | Done::Written | Done::Listed(..) | Done::Renamed
+                    | Done::Moded | Done::Private(..) | Done::Timed | Done::Cloned | Done::Copied { .. }
+                    | Done::Prewarmed { .. } | Done::Linked | Done::Stat(..) | Done::Removed | Done::Locked
+                    | Done::Contended | Done::Unlocked | Done::Changed { .. } | Done::Journaled(..) | Done::Stamped(..)
+                    | Done::Entries(..) | Done::Unwatched | Done::Pressed { .. } | Done::Flushed | Done::Fired
+                    | Done::Mapped(..) | Done::MappedWrite(..) | Done::Exited(..) | Done::Accepted { .. }
+                    | Done::Connected { .. } | Done::Unlistened | Done::Sent(..) | Done::HungUp | Done::Broken { .. }
+                    | Done::Bound { .. } | Done::Datagrams(..) | Done::SentDatagrams(..) | Done::DatagramsFailed { .. }
+                    | Done::Unbound | Done::Resolved(..) | Done::Unresolved(..) | Done::Wall(..) | Done::Random(..)
+                    | Done::Roots(..) | Done::Untrusted(..) | Done::MadeDir | Done::RemovedDir | Done::Ancestors(..)
+                    | Done::Allocated | Done::Discarded | Done::Advised | Done::Swapped | Done::WrittenMany { .. }
+                    | Done::Failed(..) => None,
                 };
                 self.lose_orphan(file, id, records);
                 if left == 0 {

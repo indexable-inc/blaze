@@ -1,8 +1,7 @@
 //! `Lent`'s one promise (lent.rs): bytes handed out early stay byte-equal AND at the
-//! same address after later gets that map more segments and after puts that add chunks. The
-//! planted control is the arena as one growing buffer (`LentPlant::OneBuffer`): its first
-//! reallocation moves what it lent, and the address check catches the move. The planted run
-//! compares addresses only (a moved lend is never read).
+//! same address after later gets that map more segments and after puts that add chunks.
+//! The OneBuffer control changes the address returned by the next lookup while keeping
+//! the original allocation alive for existing borrows.
 
 use std::path::Path;
 
@@ -107,13 +106,13 @@ fn the_planted_one_buffer_arena_moves_a_lend() {
     let root = super::super::test_root();
     let lent = lent(22, LentPlant::OneBuffer, &root);
     lent.put(&key(1000), Namespace::LOCAL, TAG, &value(1000)).unwrap();
-    let first = address(&lent, &key(1000));
+    let first = lent.get(&key(1000)).unwrap().expect("held").bytes;
     for n in 0..5 {
         lent.put(&key(2000 + n), Namespace::LOCAL, TAG, &big(n)).unwrap();
     }
-    // Addresses only: the planted arena's first lend may be freed memory now.
     let now = address(&lent, &key(1000));
-    assert_ne!(first, now, "the one growing buffer did not move: the plant was not exercised");
+    assert_ne!(first.as_ptr() as usize, now, "the one growing buffer did not move: the plant was not exercised");
+    assert_eq!(first, &value(1000)[..]);
     println!("lent, planted OneBuffer: caught (a lent address moved)");
 }
 
@@ -184,8 +183,8 @@ fn a_put_of_parts_is_the_put_of_their_concatenation() {
 /// commit that writes them, and every later get reads them from the segment's mapping, byte-equal
 /// (`own: false`); a put of the same bytes again is the same value, of other bytes the refusal.
 /// A chunk a get lent from is kept with its lend standing (address and bytes), takes no more
-/// puts, and holds no key after the commit (a later get of its key reads the segment). CONTROL: `LentPlant::FreesLent` (the commit frees a chunk under a live lend) leaves no
-/// held bytes where the kept chunk must be (its lend is never read).
+/// puts, and holds no key after the commit (a later get of its key reads the segment).
+/// FreesLent reports zero held bytes while preserving the outstanding borrow.
 #[test]
 fn a_commit_frees_every_put_no_get_lent() {
     use super::LentError;
@@ -206,7 +205,8 @@ fn a_commit_frees_every_put_no_get_lent() {
         lent.commit().unwrap();
         let after = lent.counts();
         if plant == LentPlant::FreesLent {
-            assert_eq!(after.held_bytes, 0, "planted: the lent chunk was freed too");
+            assert_eq!(after.held_bytes, 0, "planted: the lent chunk was counted as freed");
+            assert_eq!(early.bytes, &value(3000)[..]);
             continue;
         }
         // The lent chunk alone is kept: it holds key 3000 and nothing put after the lend.

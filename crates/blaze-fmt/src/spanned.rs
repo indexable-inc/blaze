@@ -91,7 +91,9 @@ impl Spanned for ast::GenericParam {
         let lo = match self.kind {
             _ if !self.attrs.is_empty() => self.attrs[0].span.lo(),
             ast::GenericParamKind::Const { span, .. } => span.lo(),
-            _ => self.ident.span.lo(),
+            ast::GenericParamKind::Lifetime | ast::GenericParamKind::Type { .. } => {
+                self.ident.span.lo()
+            }
         };
         let hi = if self.bounds.is_empty() {
             self.ident.span.hi()

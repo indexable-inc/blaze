@@ -18,7 +18,7 @@ use crate::comment::{
 use crate::config::lists::*;
 use crate::config::{BraceStyle, Config, IndentStyle, StyleEdition};
 use crate::expr::{
-    RhsAssignKind, RhsTactics, is_empty_block, is_simple_block_stmt, rewrite_assign_rhs,
+    RhsTactics, is_empty_block, is_simple_block_stmt, rewrite_assign_rhs,
     rewrite_assign_rhs_with, rewrite_assign_rhs_with_comments, rewrite_else_kw_with_comments,
     rewrite_let_else_block,
 };
@@ -130,7 +130,6 @@ impl Rewrite for ast::Local {
                 context,
                 result,
                 init,
-                &RhsAssignKind::Expr(&init.kind, init.span),
                 nested_shape,
             )?;
 
@@ -294,7 +293,7 @@ impl<'a> FnSig<'a> {
                 safety: sig.header.safety,
                 visibility: vis,
             },
-            _ => unreachable!(),
+            visit::FnKind::Closure(..) => unreachable!(),
         }
     }
 
@@ -466,7 +465,7 @@ impl<'a> FmtVisitor<'a> {
     pub(crate) fn visit_struct(&mut self, struct_parts: &StructParts<'_>) {
         let is_tuple = match struct_parts.def {
             ast::VariantData::Tuple(..) => true,
-            _ => false,
+            ast::VariantData::Unit(..) | ast::VariantData::Struct { .. } => false,
         };
         let rewrite = format_struct(&self.get_context(), struct_parts, self.block_indent, None)
             .map(|s| if is_tuple { s + ";" } else { s });
@@ -666,7 +665,6 @@ impl<'a> FmtVisitor<'a> {
                 lhs,
                 ex,
                 shape,
-                &RhsAssignKind::Expr(&ex.kind, ex.span),
                 RhsTactics::AllowOverflow,
             )
             .ok()?
@@ -693,7 +691,8 @@ impl<'a> FmtVisitor<'a> {
                     false
                 }
                 (Const(..), Const(..)) => false,
-                _ => true,
+                (Const(..), Type(..) | Fn(..) | MacCall(..) | Delegation(..) | DelegationMac(..))
+                | (Type(..) | Fn(..) | MacCall(..) | Delegation(..) | DelegationMac(..), _) => true,
             };
 
             // Create visitor for each items, then reorder them.
@@ -812,7 +811,7 @@ pub(crate) fn format_impl(
                 Ok(ref missing_comment) if !missing_comment.is_empty() => {
                     result.push_str(missing_comment);
                 }
-                _ => (),
+                Ok(_) | Err(_) => (),
             }
         }
     }
@@ -969,7 +968,7 @@ fn format_impl_ref_and_type(
         // brace into account.
         match context.config.brace_style() {
             BraceStyle::AlwaysNextLine => 0,
-            _ => 2,
+            BraceStyle::PreferSameLine | BraceStyle::SameLineWhere => 2,
         }
     } else {
         0
@@ -1066,7 +1065,25 @@ impl<'a> StructParts<'a> {
                 ("struct ", def, ident, generics)
             }
             ast::ItemKind::Union(ident, ref generics, ref def) => ("union ", def, ident, generics),
-            _ => unreachable!(),
+            ast::ItemKind::ExternCrate(..)
+            | ast::ItemKind::Use(..)
+            | ast::ItemKind::Static(..)
+            | ast::ItemKind::Const(..)
+            | ast::ItemKind::ConstBlock(..)
+            | ast::ItemKind::Fn(..)
+            | ast::ItemKind::Mod(..)
+            | ast::ItemKind::ForeignMod(..)
+            | ast::ItemKind::GlobalAsm(..)
+            | ast::ItemKind::TyAlias(..)
+            | ast::ItemKind::Enum(..)
+            | ast::ItemKind::Trait(..)
+            | ast::ItemKind::TraitAlias(..)
+            | ast::ItemKind::Impl(..)
+            | ast::ItemKind::MacCall(..)
+            | ast::ItemKind::MacroDef(..)
+            | ast::ItemKind::Delegation(..)
+            | ast::ItemKind::DelegationMac(..)
+            | ast::ItemKind::TestBinderConstraints(..) => unreachable!(),
         };
         StructParts {
             prefix,
@@ -1165,7 +1182,6 @@ pub(crate) fn format_trait(
             result + ":",
             bounds,
             shape,
-            &RhsAssignKind::Bounds,
             RhsTactics::ForceNextLineWithoutIndent,
         )?;
     }
@@ -1226,7 +1242,7 @@ pub(crate) fn format_trait(
                     Ok(ref missing_comment) if !missing_comment.is_empty() => {
                         result.push_str(missing_comment);
                     }
-                    _ => (),
+                    Ok(_) | Err(_) => (),
                 }
             }
         }
@@ -1355,7 +1371,6 @@ pub(crate) fn format_trait_alias(
         context,
         lhs,
         &trait_alias_bounds,
-        &RhsAssignKind::Bounds,
         shape.sub_width(1, ta.generics.span)?,
     )?;
     Ok(result + ";")
@@ -1489,7 +1504,7 @@ pub(crate) fn format_struct_struct(
 fn get_bytepos_after_visibility(vis: &ast::Visibility, default_span: Span) -> BytePos {
     match vis.kind {
         ast::VisibilityKind::Restricted { .. } => vis.span.hi(),
-        _ => default_span.lo(),
+        ast::VisibilityKind::Public | ast::VisibilityKind::Inherited => default_span.lo(),
     }
 }
 
@@ -1811,7 +1826,7 @@ fn rewrite_ty<R: Rewrite>(
                     true,
                 )?
             }
-            _ => format!("{result}="),
+            Some(_) | None => format!("{result}="),
         };
 
         // 1 = `;` unless there's a trailing where clause
@@ -1821,7 +1836,7 @@ fn rewrite_ty<R: Rewrite>(
         } else {
             shape
         };
-        rewrite_assign_rhs(context, lhs, &*ty, &RhsAssignKind::Ty, shape)?
+        rewrite_assign_rhs(context, lhs, &*ty, shape)?
     } else {
         result
     };
@@ -1938,7 +1953,7 @@ pub(crate) fn rewrite_struct_field(
 
     let is_prefix_empty = prefix.is_empty();
     // We must use multiline. We are going to put attributes and a field on different lines.
-    let field_str = rewrite_assign_rhs(context, prefix, &*field.ty, &RhsAssignKind::Ty, shape)?;
+    let field_str = rewrite_assign_rhs(context, prefix, &*field.ty, shape)?;
     // Remove a leading white-space from `rewrite_assign_rhs()` when rewriting a tuple struct.
     let field_str = if is_prefix_empty {
         field_str.trim_start()
@@ -1977,7 +1992,25 @@ impl<'a> StaticParts<'a> {
                 span: item.span,
             },
             ast::ItemKind::Const(c) => Self::from_const(item, c),
-            _ => unreachable!(),
+            ast::ItemKind::ExternCrate(..)
+            | ast::ItemKind::Use(..)
+            | ast::ItemKind::ConstBlock(..)
+            | ast::ItemKind::Fn(..)
+            | ast::ItemKind::Mod(..)
+            | ast::ItemKind::ForeignMod(..)
+            | ast::ItemKind::GlobalAsm(..)
+            | ast::ItemKind::TyAlias(..)
+            | ast::ItemKind::Enum(..)
+            | ast::ItemKind::Struct(..)
+            | ast::ItemKind::Union(..)
+            | ast::ItemKind::Trait(..)
+            | ast::ItemKind::TraitAlias(..)
+            | ast::ItemKind::Impl(..)
+            | ast::ItemKind::MacCall(..)
+            | ast::ItemKind::MacroDef(..)
+            | ast::ItemKind::Delegation(..)
+            | ast::ItemKind::DelegationMac(..)
+            | ast::ItemKind::TestBinderConstraints(..) => unreachable!(),
         }
     }
 
@@ -2071,7 +2104,6 @@ fn rewrite_static(
             &lhs,
             expr,
             Shape::legacy(remaining_width, offset.block_only()),
-            &RhsAssignKind::Expr(&expr.kind, expr.span),
             RhsTactics::Default,
             comments_span,
             true,
@@ -2134,10 +2166,7 @@ impl Rewrite for ast::FnRetTy {
 }
 
 fn is_empty_infer(ty: &ast::Ty, pat_span: Span) -> bool {
-    match ty.kind {
-        ast::TyKind::Infer => ty.span.hi() == pat_span.hi(),
-        _ => false,
-    }
+    matches!(ty.kind, ast::TyKind::Infer) && ty.span.hi() == pat_span.hi()
 }
 
 /// Recover any missing comments between the param and the type.
@@ -2344,10 +2373,13 @@ pub(crate) fn span_lo_for_param(param: &ast::Param) -> BytePos {
 }
 
 pub(crate) fn span_hi_for_param(context: &RewriteContext<'_>, param: &ast::Param) -> BytePos {
-    match param.ty.kind {
-        ast::TyKind::Infer if context.snippet(param.ty.span) == "_" => param.ty.span.hi(),
-        ast::TyKind::Infer if is_named_param(param) => param.pat.span.hi(),
-        _ => param.ty.span.hi(),
+    if matches!(param.ty.kind, ast::TyKind::Infer)
+        && context.snippet(param.ty.span) != "_"
+        && is_named_param(param)
+    {
+        param.pat.span.hi()
+    } else {
+        param.ty.span.hi()
     }
 }
 
@@ -2470,7 +2502,7 @@ fn rewrite_fn_base(
 
     let put_params_in_block = match context.config.indent_style() {
         IndentStyle::Block => param_str.contains('\n') || param_str.len() > one_line_budget,
-        _ => false,
+        IndentStyle::Visual => false,
     } && !fd.inputs.is_empty();
 
     let mut params_last_line_contains_comment = false;
@@ -2524,7 +2556,7 @@ fn rewrite_fn_base(
             IndentStyle::Block if put_params_in_block || fd.inputs.is_empty() => false,
             _ if params_last_line_contains_comment => false,
             _ if result.contains('\n') || multi_line_ret_str => true,
-            _ => {
+            IndentStyle::Block | IndentStyle::Visual => {
                 // If the return type would push over the max width, then put the return type on
                 // a new line. With the +1 for the signature length an additional space between
                 // the closing parenthesis of the param and the arrow '->' is considered.
@@ -2671,7 +2703,7 @@ fn rewrite_fn_base(
                     result.push_str(missing_comment);
                     force_new_line_for_brace = true;
                 }
-                _ => (),
+                Ok(_) | Err(_) => (),
             }
         }
     }
@@ -2793,7 +2825,9 @@ fn rewrite_params(
     );
     let budget = match tactic {
         DefinitiveListTactic::Horizontal => one_line_budget,
-        _ => multi_line_budget,
+        DefinitiveListTactic::Vertical
+        | DefinitiveListTactic::Mixed
+        | DefinitiveListTactic::SpecialMacro(..) => multi_line_budget,
     };
     let indent = match context.config.indent_style() {
         IndentStyle::Block => indent.block_indent(context.config),
@@ -2853,7 +2887,7 @@ fn compute_budgets_for_params(
                     let indent = indent + result.len() + 1;
                     let multi_line_overhead = match fn_brace_style {
                         FnBraceStyle::SameLine => 4,
-                        _ => 2,
+                        FnBraceStyle::NextLine | FnBraceStyle::None => 2,
                     } + indent.width();
                     (indent, context.budget(multi_line_overhead))
                 }
@@ -3015,7 +3049,9 @@ fn rewrite_where_keyword(
     let starting_newline = match where_clause_option.snuggle {
         WhereClauseSpace::Space if comment_before.is_empty() => Cow::from(" "),
         WhereClauseSpace::None => Cow::from(""),
-        _ => block_shape.indent.to_string_with_newline(context.config),
+        WhereClauseSpace::Space | WhereClauseSpace::Newline => {
+            block_shape.indent.to_string_with_newline(context.config)
+        }
     };
 
     let newline_before_where = comment_separator(&comment_before, shape);
@@ -3426,7 +3462,6 @@ impl Rewrite for ast::ForeignItem {
                     context,
                     prefix,
                     &static_foreign_item.ty,
-                    &RhsAssignKind::Ty,
                     shape.sub_width(1, static_foreign_item.ty.span)?,
                 )
                 .map(|s| s + ";")

@@ -360,9 +360,13 @@ impl Rewrite for ast::Attribute {
                             // For #![feature(unsafe_attributes)]
                             // See https://github.com/rust-lang/rust/issues/123757
                             ast::Safety::Unsafe(_) => format!("{}[unsafe({})]", prefix, rw),
-                            _ => format!("{}[{}]", prefix, rw),
+                            ast::Safety::Safe(_) | ast::Safety::Default => {
+                                format!("{}[{}]", prefix, rw)
+                            }
                         },
-                        _ => format!("{}[{}]", prefix, rw),
+                        ast::AttrKind::Synthetic(_) | ast::AttrKind::DocComment(..) => {
+                            format!("{}[{}]", prefix, rw)
+                        }
                     },
                 ))
             } else {

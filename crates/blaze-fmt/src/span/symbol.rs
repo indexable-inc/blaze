@@ -222,7 +222,7 @@ impl fmt::Display for Ident {
 }
 
 /// The keywords and special identifiers, as `rustc_span::symbol::kw` names them.
-#[allow(non_upper_case_globals)]
+#[expect(non_upper_case_globals, reason = "keyword constants follow rustc_span::symbol::kw")]
 pub mod kw {
     use super::Symbol;
 
@@ -305,7 +305,7 @@ pub mod kw {
 }
 
 /// The pre-interned symbols rustfmt names.
-#[allow(non_upper_case_globals)]
+#[expect(non_upper_case_globals, reason = "symbol names are also their interned spellings")]
 pub mod sym {
     use super::Symbol;
 

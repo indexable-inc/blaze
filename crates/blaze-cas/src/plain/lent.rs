@@ -417,8 +417,7 @@ impl fmt::Display for PutTally {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum LentPlant {
     None,
-    /// The arena as ONE growing buffer: a put past its capacity reallocates it, moving every
-    /// byte lent before (the address check of the test catches the move).
+    /// Move the active buffer after a lend, keeping the old allocation pinned.
     #[cfg(test)]
     OneBuffer,
     /// The commit flips the roots in a commit of their own BEFORE the records' (root_commit_tests:
@@ -430,8 +429,7 @@ pub(crate) enum LentPlant {
     /// holds).
     #[cfg(test)]
     PointerFirst,
-    /// The commit frees every chunk, a chunk a get lent from too (lent_tests: the held bytes
-    /// after a commit under a live lend show it; the freed lend is never read).
+    /// Account for lent chunks as freed while keeping their allocations alive for readers.
     #[cfg(test)]
     FreesLent,
     /// The commit leaves the keys of a chunk a get lent from in `puts`, as it did until
@@ -459,6 +457,12 @@ pub(super) use planted;
 #[derive(Clone, Copy)]
 #[repr(C, align(16))]
 struct Block([u8; 16]);
+
+struct KeptChunk<A: Allocator> {
+    blocks: Vec<Block, A>,
+    /// Still included in held_bytes. FreesLent counts the free at commit.
+    accounted: bool,
+}
 
 /// Where an own put's bytes lie.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -512,7 +516,7 @@ struct Inner<D: Driver, A: Allocator + Clone> {
     /// reclamation between requests or until this `Lent` drops.
     kept_arenas: Vec<Arc<Arena, Kept>, A>,
     /// Lent private chunks and copies from growable batches. Only the outer vector grows.
-    kept_held: Vec<Vec<Block, A>, A>,
+    kept_held: Vec<KeptChunk<A>, A>,
 }
 
 impl PutAt {
@@ -537,11 +541,11 @@ pub struct Lent<D: Driver, A: Allocator + Clone> {
     arena_caps: ArenaCaps,
 }
 
-/// `len` bytes at `ptr`, lent for `'l`.
+/// Extend a slice's borrow from the temporary RefCell guard to the owner.
 ///
 /// # Safety
 ///
-/// The one assumption the lend rests on. `ptr..ptr + len` lies in a segment mapping held by
+/// The slice must stay live and immutable for the owner borrow. It lies in a segment mapping held by
 /// the [`Driven`] inside a [`Lent`], or in one of that `Lent`'s arena chunks. The store never
 /// unmaps a segment while it is open; a retired file may be unlinked and its mapping stands.
 /// A chunk is never moved (made at its capacity, pushed only within it), and a chunk any lend
@@ -549,7 +553,7 @@ pub struct Lent<D: Driver, A: Allocator + Clone> {
 /// are lent beyond a call, marks the chunk (`Inner::lent`) before it lends, and a commit frees
 /// only an unmarked chunk (whose bytes no reference outlives: every other read of a chunk, a
 /// put's compare, a commit's layout, a pointer's decode, ends inside its call), and takes every
-/// key out of `Inner::puts`, so no later get reaches a freed chunk. Or `ptr..ptr + len` lies in
+/// key out of `Inner::puts`, so no later get reaches a freed chunk. Or the slice lies in
 /// that `Lent`'s current shared arena (arena.rs: `AppendVec`s, whose reservations never move
 /// and whose published slots are never written again): a get that lends from it marks it
 /// (`Inner::shared_lent`) and the commit that drops it moves it into `Inner::kept_arenas`
@@ -558,18 +562,19 @@ pub struct Lent<D: Driver, A: Allocator + Clone> {
 /// `'l`, preventing both drop and [`Lent::reclaim_between_requests`] (which needs
 /// `&mut self`) throughout the lend. Mappings are read-only and each block is written
 /// once, before its first lend.
-unsafe fn lend<'l>(ptr: *const u8, len: usize) -> &'l [u8] {
-    // SAFETY: the function's contract, above.
-    unsafe { core::slice::from_raw_parts(ptr, len) }
+unsafe fn lend<'l, D: Driver, A: Allocator + Clone>(_: &'l Lent<D, A>, bytes: &[u8]) -> &'l [u8] {
+    // SAFETY: preserve the slice's provenance and length. The caller guarantees
+    // its backing allocation remains readable and unchanged for the owner borrow.
+    unsafe { &*(bytes as *const [u8]) }
 }
 
 /// The first `len` bytes of `blocks`, as plain bytes.
 fn block_bytes(blocks: &[Block], len: usize) -> &[u8] {
-    let len = len.min(blocks.len() * 16);
-    // SAFETY: a `Block` is `repr(C)` over one `[u8; 16]` (size 16, no padding), so `blocks`
-    // covers `16 * blocks.len()` initialized bytes, at least `len`, borrowed for `blocks`' life
-    // (`lend`'s contract, its chunk case, for that borrow).
-    unsafe { lend(blocks.as_ptr().cast::<u8>(), len) }
+    let len = len.min(core::mem::size_of_val(blocks));
+    // SAFETY: repr(C, align(16)) Block contains exactly 16 initialized bytes
+    // without padding. The slice bounds the byte count within one allocation,
+    // and its non-null pointer is aligned for u8 even for an empty borrow.
+    unsafe { core::slice::from_raw_parts(blocks.as_ptr().cast::<u8>(), len) }
 }
 
 impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
@@ -648,7 +653,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         inner.counts.from_segments += 1;
         // SAFETY: Driven lends only from immutable segment mappings. The store
         // keeps them until this Lent drops, including after retirement and unlink.
-        let bytes = unsafe { lend(found.bytes.as_ptr(), found.bytes.len()) };
+        let bytes = unsafe { lend(self, found.bytes) };
         Ok(Some(found.reborrow(bytes)))
     }
 
@@ -675,11 +680,12 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         if inner.store.core().placed(found).is_none() {
             return Ok(CommittedLend::InArena);
         }
-        let (ptr, len, tag, namespace) = (got.bytes.as_ptr(), got.bytes.len(), got.tag, got.namespace);
+        let (tag, namespace) = (got.tag, got.namespace);
         inner.counts.from_segments += 1;
         // SAFETY: `placed(found)` proved this is a segment mapping held by `inner.store`, which stays
         // mapped for the life of this `Lent` (`lend`'s contract).
-        Ok(CommittedLend::Found(Lend { tag, namespace, bytes: unsafe { lend(ptr, len) }, own: false, shared: false }))
+        let bytes = unsafe { lend(self, got.bytes) };
+        Ok(CommittedLend::Found(Lend { tag, namespace, bytes, own: false, shared: false }))
     }
 
     /// The tag of the record under `key`, without lending its bytes: inspects uncommitted puts
@@ -770,7 +776,6 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                 return Err(LentError::PointerTag { key: *key });
             }
             let bytes = at.bytes(&inner.chunks, &inner.shared);
-            let (ptr, len) = (bytes.as_ptr(), bytes.len());
             inner.counts.from_puts += 1;
             // Marked before the lend: this chunk, or this shared arena, is kept to the `Lent`'s
             // end (`lend`'s contract).
@@ -778,11 +783,11 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                 Place::Chunk(chunk) => inner.lent[chunk as usize] = true,
                 Place::Shared { slab, .. } => inner.shared_lent[slab as usize] = true,
             }
-            // SAFETY: `ptr..ptr + len` is in this `Lent`'s arena chunk `at.place` names, or in
-            // its current shared arena, written by the put before this lend, marked lent just
-            // now; the lend is for `&self` (`lend`'s contract).
             let shared = matches!(at.place, Place::Shared { .. });
-            return Ok(Some(Lend { tag: at.tag, namespace: at.namespace, bytes: unsafe { lend(ptr, len) }, own: true, shared }));
+            // SAFETY: the flag pins this initialized chunk or shared slab across
+            // commits. Further puts leave the published bytes untouched for &self.
+            let bytes = unsafe { lend(self, bytes) };
+            return Ok(Some(Lend { tag: at.tag, namespace: at.namespace, bytes, own: true, shared }));
         }
         let Some(found) = inner.store.get_hinted(key, hint_gen).map_err(stopped("reading a record"))? else {
             inner.counts.misses += 1;
@@ -808,21 +813,21 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                     copy.push(block);
                 }
                 let slot = inner.kept_held.len();
-                inner.kept_held.push(copy);
+                inner.kept_held.push(KeptChunk { blocks: copy, accounted: true });
                 inner.counts.held_bytes += need.widen_to::<u64>() * 16;
-                let ptr = inner.kept_held[slot].as_ptr().cast::<u8>();
+                let copy = block_bytes(&inner.kept_held[slot].blocks, len);
                 // SAFETY: these initialized blocks never change or move. Growing kept_held
-                // moves only vector headers, and commits leave every buffer alive for &self.
-                unsafe { lend(ptr, len) }
+                // moves only chunk metadata, and commits leave every buffer alive for &self.
+                unsafe { lend(self, copy) }
             };
             inner.counts.from_puts += 1;
             return Ok(Some(Lend { tag, namespace, bytes, own: true, shared: false }));
         }
-        let ptr = got.bytes.as_ptr();
         inner.counts.from_segments += 1;
         // SAFETY: `placed(found)` proved the bytes are in a segment mapping that
         // `inner.store` retains for the life of this `Lent`.
-        Ok(Some(Lend { tag, namespace, bytes: unsafe { lend(ptr, len) }, own: false, shared: false }))
+        let bytes = unsafe { lend(self, got.bytes) };
+        Ok(Some(Lend { tag, namespace, bytes, own: false, shared: false }))
     }
 
     /// Whether `key` is held with exactly `bytes`, in any namespace: this command's own put,
@@ -1103,7 +1108,18 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                 inner.chunks.push(Vec::new_in(self.alloc.clone()));
                 inner.lent.push(false);
             }
-            // The planted bug: one buffer, grown in place or moved.
+            // The plant moves the lookup address. Preserve the old allocation
+            // for any outstanding slice, even when a test keeps using it.
+            if inner.lent[0] {
+                let mut replacement = Vec::new_in(self.alloc.clone());
+                replacement.try_reserve(inner.chunks[0].len()).map_err(|_| LentError::Arena { bytes: total })?;
+                replacement.extend_from_slice(&inner.chunks[0]);
+                inner.kept_held.try_reserve(1).map_err(|_| LentError::Arena { bytes: total })?;
+                let old = core::mem::replace(&mut inner.chunks[0], replacement);
+                inner.kept_held.push(KeptChunk { blocks: old, accounted: true });
+                inner.counts.held_bytes += inner.chunks[0].len().widen_to::<u64>() * 16;
+                inner.lent[0] = false;
+            }
             inner.chunks[0].try_reserve(need).map_err(|_| LentError::Arena { bytes: total })?;
             0
         } else {
@@ -1322,7 +1338,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         if !keep_lent_keys {
             let keep = inner.lent.iter().filter(|lent| **lent).count();
             inner.kept_held.try_reserve(keep).map_err(|_| LentError::Arena {
-                bytes: keep.saturating_mul(core::mem::size_of::<Vec<Block, A>>()),
+                bytes: keep.saturating_mul(core::mem::size_of::<KeptChunk<A>>()),
             })?;
         }
         // Both visibilities lend directly to layout, so batch_bytes stays zero.
@@ -1344,7 +1360,10 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             if (!*lent || free_lent) && chunk.capacity() > 0 {
                 counts.held_bytes = counts.held_bytes.saturating_sub(chunk.len() as u64 * 16);
                 counts.freed_chunks += 1;
-                *chunk = Vec::new_in(self.alloc.clone());
+                // FreesLent simulates premature release in the counters only.
+                if !*lent {
+                    *chunk = Vec::new_in(self.alloc.clone());
+                }
             }
         }
         // The next put starts a fresh chain. A slab lives on in each snapshot that holds it
@@ -1370,12 +1389,14 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         if !keep_lent_keys {
             // Move only headers. No later commit needs to walk past old lends or
             // retain the order of records that already have a mapped home.
-            for chunk in chunks.drain(..) {
-                if chunk.capacity() != 0 {
-                    inner.kept_held.push(chunk);
+            // Dropping an empty vector can unwind through A::drop. A drain
+            // would then drop unread lent chunks. Pop each pair separately
+            // so the remaining owners and flags stay in sync on unwind.
+            while let Some(chunk) = chunks.pop() {
+                if lent.pop().expect("each chunk has a lend flag") {
+                    inner.kept_held.push(KeptChunk { blocks: chunk, accounted: !free_lent });
                 }
             }
-            lent.clear();
             inner.order.clear();
             inner.committed = 0;
             *sealed = 0;
@@ -1783,10 +1804,10 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                 }
             }
         }
-        inner.shared_lent.clear();
-        inner.shared_pending.clear();
-        inner.shared.reverse();
+        // Keep the parallel metadata aligned even if dropping a slab unwinds.
         while let Some(arena) = inner.shared.pop() {
+            inner.shared_lent.pop().expect("each arena has a lend flag");
+            inner.shared_pending.pop().expect("each arena has a pending count");
             match Arc::try_unwrap(arena) {
                 Ok(owned) => {
                     inner.counts.held_bytes = inner.counts.held_bytes.saturating_sub(u64::from(owned.blocks()) * 16);
@@ -1799,16 +1820,19 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         if inner.kept_arenas.capacity() > 16 && inner.kept_arenas.len() <= 16 {
             inner.kept_arenas.shrink_to_fit();
         }
-        for buffer in inner.kept_held.drain(..) {
-            let bytes = buffer.len().widen_to::<u64>().saturating_mul(16);
-            inner.counts.held_bytes = inner.counts.held_bytes.saturating_sub(bytes);
-            inner.counts.freed_chunks = inner.counts.freed_chunks.saturating_add(1);
+        for chunk in inner.kept_held.drain(..) {
+            if chunk.accounted {
+                let bytes = chunk.blocks.len().widen_to::<u64>().saturating_mul(16);
+                inner.counts.held_bytes = inner.counts.held_bytes.saturating_sub(bytes);
+                inner.counts.freed_chunks = inner.counts.freed_chunks.saturating_add(1);
+            }
             reclaimed += 1;
         }
         if inner.kept_held.capacity() > 16 {
             inner.kept_held.shrink_to_fit();
         }
         while let Some(chunk) = inner.chunks.pop() {
+            inner.lent.pop().expect("each chunk has a lend flag");
             if chunk.capacity() > 0 {
                 let bytes = chunk.len().widen_to::<u64>().saturating_mul(16);
                 inner.counts.held_bytes = inner.counts.held_bytes.saturating_sub(bytes);
@@ -1816,7 +1840,6 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                 reclaimed += 1;
             }
         }
-        inner.lent.clear();
         if inner.chunks.capacity() > 16 {
             inner.chunks.shrink_to_fit();
             inner.lent.shrink_to_fit();

@@ -1,4 +1,8 @@
 // Follows `src/tools/rustfmt/src/config/mod.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
+#![expect(
+    unreachable_pub,
+    reason = "crate::lib re-exports public config items from pub(crate) mod config"
+)]
 
 use core::cell::Cell;
 
@@ -9,22 +13,17 @@ use core::fmt;
 use std::{env, fs};
 
 use crate::config::config_type::{ConfigType, NoTomlForm, OptionRefusal, Refusal};
-#[allow(unreachable_pub)]
 pub use crate::config::file_lines::{FileLines, FileName, Range};
-#[allow(unreachable_pub)]
-pub use crate::config::macro_names::MacroSelector;
-#[allow(unreachable_pub)]
+pub(crate) use crate::config::macro_names::MacroSelector;
 pub use crate::config::options::*;
 
 #[macro_use]
 pub(crate) mod config_type;
 pub(crate) mod config_type_macro;
 #[macro_use]
-#[allow(unreachable_pub)]
 pub(crate) mod options;
 
 pub(crate) mod file_lines;
-#[allow(unreachable_pub)]
 pub(crate) mod lists;
 pub(crate) mod macro_names;
 pub(crate) mod style_edition;

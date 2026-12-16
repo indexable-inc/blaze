@@ -38,7 +38,6 @@ pub(crate) struct Ignores<'a> {
     /// the worktree's root (`""` the root), sorted by bytes.
     folders: Guarded<'a, Folders<'a>>,
     /// The ignore files read (a file absent counts): what the tests count.
-    #[cfg_attr(not(test), allow(dead_code, reason = "read by the tests' read count (E2)"))]
     pub(crate) files_read: u32,
 }
 

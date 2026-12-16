@@ -70,7 +70,7 @@ pub(crate) fn rewrite_closure(
             ast::FnRetTy::Default(_) if !context.inside_macro() => {
                 try_rewrite_without_block(body, &prefix, context, shape, body_shape)
             }
-            _ => Err(RewriteError::Unknown),
+            ast::FnRetTy::Default(_) | ast::FnRetTy::Ty(_) => Err(RewriteError::Unknown),
         };
 
         result.or_else(|_| {
@@ -330,7 +330,9 @@ fn rewrite_closure_fn_decl(
     );
     let param_shape = match tactic {
         DefinitiveListTactic::Horizontal => param_shape.sub_width(ret_str.len() + 1, span)?,
-        _ => param_shape,
+        DefinitiveListTactic::Vertical
+        | DefinitiveListTactic::Mixed
+        | DefinitiveListTactic::SpecialMacro(_) => param_shape,
     };
 
     let fmt = ListFormatting::new(param_shape, context.config)
@@ -420,10 +422,10 @@ pub(crate) fn rewrite_last_closure(
                                 {
                                     single_line_body_str
                                 }
-                                _ => body_str,
+                                Ok(_) | Err(_) => body_str,
                             }
                         }
-                        _ => body_str,
+                        ast::FnRetTy::Default(_) | ast::FnRetTy::Ty(_) => body_str,
                     }
                 },
             );

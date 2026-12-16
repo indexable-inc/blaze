@@ -10,7 +10,7 @@ use crate::comment::{combine_strs_with_missing_comments, contains_comment};
 use crate::config::lists::*;
 use crate::config::{IndentStyle, StyleEdition, TypeDensity};
 use crate::expr::{
-    ExprType, RhsAssignKind, format_expr, rewrite_assign_rhs, rewrite_tuple, rewrite_unary_prefix,
+    ExprType, format_expr, rewrite_assign_rhs, rewrite_tuple, rewrite_unary_prefix,
 };
 use crate::lists::{
     ListFormatting, ListItem, Separator, definitive_tactic, itemize_list, write_list,
@@ -295,7 +295,9 @@ fn rewrite_segment(
                     .snippet_provider
                     .span_after(mk_sp(*span_lo, span_hi), "<");
             }
-            _ => (),
+            ast::GenericArgs::AngleBracketed(_)
+            | ast::GenericArgs::Parenthesized(_)
+            | ast::GenericArgs::ParenthesizedElided(_) => (),
         }
         result.push_str(&generics_str)
     }
@@ -462,7 +464,7 @@ impl Rewrite for ast::WherePredicate {
                     format!("{type_str}{colon}")
                 };
 
-                rewrite_assign_rhs(context, lhs, bounds, &RhsAssignKind::Bounds, shape)?
+                rewrite_assign_rhs(context, lhs, bounds, shape)?
             }
             ast::WherePredicateKind::RegionPredicate(ast::WhereRegionPredicate {
                 ref lifetime,
@@ -1092,7 +1094,7 @@ fn is_generic_bounds_in_order(generic_bounds: &[ast::GenericBound]) -> bool {
         (Some(last_trait_index), Some(first_lifetime_index)) => {
             last_trait_index < first_lifetime_index
         }
-        _ => true,
+        (None, _) | (Some(_), None) => true,
     }
 }
 
@@ -1141,7 +1143,7 @@ fn join_bounds_inner(
             }
         }
         ast::GenericBound::Use(args, _) => args.len() > 1,
-        _ => false,
+        ast::GenericBound::Outlives(..) => false,
     };
 
     let result = items.iter().enumerate().try_fold(
@@ -1171,7 +1173,7 @@ fn join_bounds_inner(
             };
             let prev_has_trailing_comment = match prev_trailing_span {
                 Some(ts) => contains_comment(context.snippet(ts)),
-                _ => false,
+                None => false,
             };
 
             let shape = if need_indent && force_newline {
@@ -1217,7 +1219,7 @@ fn join_bounds_inner(
                             context, joiner, bound_str, ls, shape, true,
                         )?,
                     ),
-                    _ => (
+                    Some(_) | None => (
                         is_bound_extendable(bound_str, item),
                         String::from(joiner) + bound_str,
                     ),
@@ -1233,7 +1235,7 @@ fn join_bounds_inner(
                     true,
                 )
                 .map(|v| (v, trailing_span, extendable)),
-                _ => Ok((strs + &trailing_str, trailing_span, extendable)),
+                Some(_) | None => Ok((strs + &trailing_str, trailing_span, extendable)),
             }
         },
     )?;
@@ -1244,7 +1246,7 @@ fn join_bounds_inner(
     //       or the single item is of type `Trait`,
     //          and any of the internal arrays contains more than one item;
     let retry_with_force_newline = match context.config.style_edition() {
-        style_edition @ _ if style_edition <= StyleEdition::Edition2021 => {
+        StyleEdition::Edition2015 | StyleEdition::Edition2018 | StyleEdition::Edition2021 => {
             !force_newline
                 && items.len() > 1
                 && (result.0.contains('\n') || result.0.len() > shape.width)
@@ -1252,7 +1254,9 @@ fn join_bounds_inner(
         _ if force_newline => false,
         _ if (!result.0.contains('\n') && result.0.len() <= shape.width) => false,
         _ if items.len() > 1 => true,
-        _ => is_item_with_multi_items_array(&items[0]),
+        StyleEdition::Edition2024 | StyleEdition::Edition2027 => {
+            is_item_with_multi_items_array(&items[0])
+        }
     };
 
     if retry_with_force_newline {
@@ -1263,9 +1267,12 @@ fn join_bounds_inner(
 }
 
 pub(crate) fn opaque_ty(ty: &Option<Box<ast::Ty>>) -> Option<&ast::GenericBounds> {
-    ty.as_ref().and_then(|t| match &t.kind {
-        ast::TyKind::ImplTrait(_, bounds) => Some(bounds),
-        _ => None,
+    ty.as_ref().and_then(|t| {
+        if let ast::TyKind::ImplTrait(_, bounds) = &t.kind {
+            Some(bounds)
+        } else {
+            None
+        }
     })
 }
 
@@ -1279,7 +1286,25 @@ pub(crate) fn can_be_overflowed_type(
         ast::TyKind::Ref(_, ref ty, _)
         | ast::TyKind::PinnedRef(_, ref ty, _)
         | ast::TyKind::Ptr(ref ty, _) => can_be_overflowed_type(context, &*ty, len),
-        _ => false,
+        ast::TyKind::Slice(..)
+        | ast::TyKind::Array(..)
+        | ast::TyKind::FnPtr(..)
+        | ast::TyKind::UnsafeBinder(..)
+        | ast::TyKind::Never
+        | ast::TyKind::Path(..)
+        | ast::TyKind::TraitObject(..)
+        | ast::TyKind::ImplTrait(..)
+        | ast::TyKind::Paren(..)
+        | ast::TyKind::Infer
+        | ast::TyKind::ImplicitSelf
+        | ast::TyKind::MacCall(..)
+        | ast::TyKind::CVarArgs
+        | ast::TyKind::Pat(..)
+        | ast::TyKind::FieldOf(..)
+        | ast::TyKind::View(..)
+        | ast::TyKind::GcaMacro(..)
+        | ast::TyKind::Dummy
+        | ast::TyKind::Err(..) => false,
     }
 }
 

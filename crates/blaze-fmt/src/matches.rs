@@ -90,12 +90,18 @@ pub(crate) fn rewrite_match(
     };
     let cond_str = cond.rewrite_result(context, cond_shape)?;
     let alt_block_sep = &shape.indent.to_string_with_newline(context.config);
-    let block_sep = match context.config.control_brace_style() {
+    let block_sep: &str = match context.config.control_brace_style() {
         ControlBraceStyle::AlwaysNextLine => alt_block_sep,
-        _ if last_line_extendable(&cond_str) => " ",
-        // 2 = ` {`
-        _ if cond_str.contains('\n') || cond_str.len() + 2 > cond_shape.width => alt_block_sep,
-        _ => " ",
+        ControlBraceStyle::AlwaysSameLine | ControlBraceStyle::ClosingNextLine => {
+            // 2 = ` {`
+            if !last_line_extendable(&cond_str)
+                && (cond_str.contains('\n') || cond_str.len() + 2 > cond_shape.width)
+            {
+                alt_block_sep
+            } else {
+                " "
+            }
+        }
     };
 
     let nested_indent = if context.config.match_arm_indent() {
@@ -418,7 +424,9 @@ pub(crate) fn rewrite_match_body(
     let combine_orig_body = |body_str: &str| {
         let block_sep = match context.config.control_brace_style() {
             ControlBraceStyle::AlwaysNextLine if is_block => alt_block_sep,
-            _ => " ",
+            ControlBraceStyle::AlwaysNextLine
+            | ControlBraceStyle::AlwaysSameLine
+            | ControlBraceStyle::ClosingNextLine => " ",
         };
 
         Ok(format!("{} =>{}{}{}", pats_str, block_sep, body_str, comma))
@@ -483,13 +491,16 @@ pub(crate) fn rewrite_match_body(
                 ("", String::from(","))
             };
 
-        let block_sep = match context.config.control_brace_style() {
-            _ if body_prefix.is_empty() => "".to_owned(),
-            ControlBraceStyle::AlwaysNextLine => format!("{}{}", alt_block_sep, body_prefix),
-            _ if forbid_same_line || !arrow_comment.is_empty() => {
-                format!("{}{}", alt_block_sep, body_prefix)
-            }
-            _ => format!(" {}", body_prefix),
+        let brace_style = context.config.control_brace_style();
+        let block_sep = if body_prefix.is_empty() {
+            String::new()
+        } else if brace_style == ControlBraceStyle::AlwaysNextLine
+            || forbid_same_line
+            || !arrow_comment.is_empty()
+        {
+            format!("{}{}", alt_block_sep, body_prefix)
+        } else {
+            format!(" {}", body_prefix)
         } + &nested_indent_str;
 
         let mut result = pats_str.to_owned();
@@ -525,7 +536,7 @@ pub(crate) fn rewrite_match_body(
             {
                 return combine_orig_body(body_str);
             }
-            _ => rewrite,
+            Ok(_) | Err(_) => rewrite,
         }
     } else {
         Err(RewriteError::Unknown)

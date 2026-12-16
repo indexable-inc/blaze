@@ -413,7 +413,9 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                     mk_sp(s.lo(), b.span.lo()),
                 )
             }
-            _ => unreachable!(),
+            visit::FnKind::Fn(_, _, ast::Fn { body: None, .. }) | visit::FnKind::Closure(..) => {
+                unreachable!()
+            }
         };
 
         if let Some((fn_str, fn_brace_style)) = rewrite {
@@ -431,7 +433,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                 FnBraceStyle::NextLine => {
                     self.push_str(&self.block_indent.to_string_with_newline(self.config))
                 }
-                _ => unreachable!(),
+                FnBraceStyle::None => unreachable!(),
             }
             self.last_pos = source!(self, block.span).lo();
         } else {
@@ -475,7 +477,25 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                 attrs = &filtered_attrs;
                 true
             }
-            _ => {
+            ast::ItemKind::Static(..)
+            | ast::ItemKind::Const(..)
+            | ast::ItemKind::ConstBlock(..)
+            | ast::ItemKind::Fn(..)
+            | ast::ItemKind::Mod(..)
+            | ast::ItemKind::ForeignMod(..)
+            | ast::ItemKind::GlobalAsm(..)
+            | ast::ItemKind::TyAlias(..)
+            | ast::ItemKind::Enum(..)
+            | ast::ItemKind::Struct(..)
+            | ast::ItemKind::Union(..)
+            | ast::ItemKind::Trait(..)
+            | ast::ItemKind::TraitAlias(..)
+            | ast::ItemKind::Impl(..)
+            | ast::ItemKind::MacCall(..)
+            | ast::ItemKind::MacroDef(..)
+            | ast::ItemKind::Delegation(..)
+            | ast::ItemKind::DelegationMac(..)
+            | ast::ItemKind::TestBinderConstraints(..) => {
                 if self.visit_attrs(&item.attrs, ast::AttrStyle::Outer) {
                     self.push_skipped_with_span(item.attrs.as_slice(), item.span(), item.span());
                     false
@@ -570,7 +590,9 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                         let inner_attrs = inner_attributes(&item.attrs);
                         let fn_ctxt = match sig.header.ext {
                             ast::Extern::None => visit::FnCtxt::Free,
-                            _ => visit::FnCtxt::Foreign,
+                            ast::Extern::Implicit(..) | ast::Extern::Explicit(..) => {
+                                visit::FnCtxt::Foreign
+                            }
                         };
                         self.visit_fn(
                             ident,
@@ -653,7 +675,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
             AssocTraitItem => visit::AssocCtxt::Trait,
             // There is no difference between trait and inherent assoc item formatting
             AssocImplItem => visit::AssocCtxt::Impl { of_trait: false },
-            _ => unreachable!(),
+            Item | ForeignItem => unreachable!(),
         };
         // TODO(calebcartwright): Not sure the skip spans are correct
         let skip_span = ai.span;
@@ -749,7 +771,10 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                 });
                 (target_span, rewrite)
             }
-            _ => (mac.span(), rewrite),
+            Delimiter::Brace
+            | Delimiter::Invisible(..)
+            | Delimiter::Bracket
+            | Delimiter::Parenthesis => (mac.span(), rewrite),
         };
 
         self.push_rewrite(span, rewrite);
@@ -760,10 +785,9 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
         self.buffer.push_str(s);
     }
 
-    #[allow(clippy::needless_pass_by_value)]
     fn push_rewrite_inner(&mut self, span: Span, rewrite: Option<String>) {
-        if let Some(ref s) = rewrite {
-            self.push_str(s);
+        if let Some(s) = rewrite {
+            self.push_str(&s);
         } else {
             let snippet = self.snippet(span);
             self.push_str(snippet.trim());
@@ -881,7 +905,9 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                             )],
                         );
                     }
-                    _ => (),
+                    ast::AttrKind::Normal(_)
+                    | ast::AttrKind::Synthetic(_)
+                    | ast::AttrKind::DocComment(..) => (),
                 }
             }
         }
@@ -968,7 +994,7 @@ impl<'b, 'a: 'b> FmtVisitor<'a> {
                     self.push_str(&indent_str);
                     self.push_str("{");
                 }
-                _ => self.push_str(" {"),
+                BraceStyle::PreferSameLine | BraceStyle::SameLineWhere => self.push_str(" {"),
             }
             // Hackery to account for the closing }.
             let mod_lo = self.snippet_provider.span_after(source!(self, s), "{");

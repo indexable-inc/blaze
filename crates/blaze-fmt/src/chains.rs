@@ -192,10 +192,12 @@ impl<'a> ChainItemKind<'a> {
                                 ast::AngleBracketedArg::Arg(generic_arg) => {
                                     Some(Cow::Borrowed(generic_arg))
                                 }
-                                _ => None,
+                                ast::AngleBracketedArg::Constraint(_) => None,
                             })
                             .collect(),
-                        _ => Default::default(),
+                        Some(ast::GenericArgs::Parenthesized(_))
+                        | Some(ast::GenericArgs::ParenthesizedElided(_))
+                        | None => Default::default(),
                     };
                     let kind = ChainItemKind::MethodCall(
                         call.seg.ident,
@@ -240,10 +242,12 @@ impl<'a> ChainItemKind<'a> {
                                 ast::AngleBracketedArg::Arg(generic_arg) => {
                                     Some(Cow::Owned(generic_arg))
                                 }
-                                _ => None,
+                                ast::AngleBracketedArg::Constraint(_) => None,
                             })
                             .collect(),
-                        _ => Default::default(),
+                        Some(ast::GenericArgs::Parenthesized(_))
+                        | Some(ast::GenericArgs::ParenthesizedElided(_))
+                        | None => Default::default(),
                     };
                     let kind = ChainItemKind::MethodCall(
                         call.seg.ident,
@@ -741,7 +745,7 @@ impl<'a> ChainFormatter<'a> {
                             Ok(new_rw) => {
                                 last_subexpr_str = Some(new_rw);
                             }
-                            _ => {
+                            Err(_) => {
                                 last_subexpr_str = Some(rw);
                                 self.fits_single_line = could_fit_single_line && all_in_one_line;
                             }
@@ -786,7 +790,14 @@ impl<'a> ChainFormatter<'a> {
         for (rewrite, chain_item) in iter {
             match chain_item.kind {
                 ChainItemKind::Comment(_, CommentPosition::SameLine) => result.push(' '),
-                _ => result.push_str(&connector),
+                ChainItemKind::Comment(_, CommentPosition::DifferentLine)
+                | ChainItemKind::Parent { .. }
+                | ChainItemKind::MethodCall(..)
+                | ChainItemKind::StructField(_)
+                | ChainItemKind::TupleField { .. }
+                | ChainItemKind::Await
+                | ChainItemKind::Use
+                | ChainItemKind::Yield => result.push_str(&connector),
             }
             result.push_str(rewrite);
         }

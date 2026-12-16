@@ -27,7 +27,7 @@ use crate::comment::{
 };
 use crate::config::StyleEdition;
 use crate::config::lists::*;
-use crate::expr::{RhsAssignKind, rewrite_array, rewrite_assign_rhs};
+use crate::expr::{rewrite_array, rewrite_assign_rhs};
 use crate::header::{HeaderPart, format_header};
 use crate::is_nightly_channel;
 use crate::lists::{ListFormatting, itemize_list, write_list};
@@ -68,10 +68,7 @@ pub(crate) enum MacroArg {
 
 impl MacroArg {
     pub(crate) fn is_item(&self) -> bool {
-        match self {
-            MacroArg::Item(..) => true,
-            _ => false,
-        }
+        matches!(self, MacroArg::Item(..))
     }
 }
 
@@ -220,7 +217,7 @@ fn rewrite_macro_inner(
             Delimiter::Parenthesis => Ok(format!("{macro_name}()")),
             Delimiter::Bracket => Ok(format!("{macro_name}[]")),
             Delimiter::Brace => Ok(format!("{macro_name} {{}}")),
-            _ => unreachable!(),
+            Delimiter::Invisible(_) => unreachable!(),
         };
     }
     // Format well-known macros which cannot be parsed as a valid AST.
@@ -234,10 +231,15 @@ fn rewrite_macro_inner(
             Err(err) => match err {
                 // We will move on to parsing macro args just like other macros
                 // if we could not parse lazy_static! with known syntax
-                RewriteError::MacroFailure { kind, span: _ }
-                    if kind == MacroErrorKind::ParseFailure => {}
+                RewriteError::MacroFailure {
+                    kind: MacroErrorKind::ParseFailure,
+                    ..
+                } => {}
                 // If formatting fails even though parsing succeeds, return the err early
-                _ => return Err(err),
+                RewriteError::SkipFormatting
+                | RewriteError::ExceedsMaxWidth { .. }
+                | RewriteError::MacroFailure { .. }
+                | RewriteError::Unknown => return Err(err),
             },
         }
     }
@@ -314,7 +316,7 @@ fn rewrite_macro_inner(
                 )
                 .map(|rw| match position {
                     MacroPosition::Item => format!("{};", rw),
-                    _ => rw,
+                    MacroPosition::Statement | MacroPosition::Expression | MacroPosition::Pat => rw,
                 })
             }
         }
@@ -348,7 +350,7 @@ fn rewrite_macro_inner(
                 )?;
                 let comma = match position {
                     MacroPosition::Item => ";",
-                    _ => "",
+                    MacroPosition::Statement | MacroPosition::Expression | MacroPosition::Pat => "",
                 };
 
                 Ok(format!("{rewrite}{comma}"))
@@ -364,7 +366,7 @@ fn rewrite_macro_inner(
                 None => Ok(format!("{macro_name} {snippet}")),
             }
         }
-        _ => unreachable!(),
+        Delimiter::Invisible(_) => unreachable!(),
     }
 }
 
@@ -379,7 +381,7 @@ fn handle_vec_semi(
     let (left, right) = match delim_token {
         Delimiter::Parenthesis => ("(", ")"),
         Delimiter::Bracket => ("[", "]"),
-        _ => unreachable!(),
+        Delimiter::Brace | Delimiter::Invisible(_) => unreachable!(),
     };
 
     // Should we return MaxWidthError, Or Macro failure
@@ -708,7 +710,9 @@ impl MacroArgKind {
         match *self {
             MacroArgKind::MetaVariable(..) => true,
             MacroArgKind::Repeat(_, ref args, _, _) => args.iter().any(|a| a.kind.has_meta_var()),
-            _ => false,
+            MacroArgKind::Delimited(..)
+            | MacroArgKind::Separator(..)
+            | MacroArgKind::Other(..) => false,
         }
     }
 
@@ -839,7 +843,7 @@ impl MacroArgParser {
                 self.is_meta_var = false;
                 Some(())
             }
-            _ => None,
+            Some(TokenTree::Token(..)) | Some(TokenTree::Delimited(..)) | None => None,
         }
     }
 
@@ -871,7 +875,7 @@ impl MacroArgParser {
                 TokenTree::Token(t, _) => {
                     buffer.push_str(&pprust::token_to_string(t));
                 }
-                _ => return None,
+                TokenTree::Delimited(..) => return None,
             }
         }
 
@@ -1101,7 +1105,31 @@ fn force_space_before(tok: &TokenKind) -> bool {
         | TokenKind::Shr
         | TokenKind::Pound
         | TokenKind::Dollar => true,
-        _ => false,
+        TokenKind::Dot
+        | TokenKind::DotDot
+        | TokenKind::DotDotDot
+        | TokenKind::DotDotEq
+        | TokenKind::Comma
+        | TokenKind::Semi
+        | TokenKind::Colon
+        | TokenKind::PathSep
+        | TokenKind::Question
+        | TokenKind::SingleQuote
+        | TokenKind::OpenParen
+        | TokenKind::CloseParen
+        | TokenKind::OpenBrace
+        | TokenKind::CloseBrace
+        | TokenKind::OpenBracket
+        | TokenKind::CloseBracket
+        | TokenKind::OpenInvisible(..)
+        | TokenKind::CloseInvisible(..)
+        | TokenKind::Literal(..)
+        | TokenKind::Ident(..)
+        | TokenKind::NtIdent(..)
+        | TokenKind::Lifetime(..)
+        | TokenKind::NtLifetime(..)
+        | TokenKind::DocComment(..)
+        | TokenKind::Eof => false,
     }
 }
 
@@ -1143,7 +1171,44 @@ fn next_space(tok: &TokenKind) -> SpaceState {
             SpaceState::Ident
         }
 
-        _ => SpaceState::Always,
+        TokenKind::Eq
+        | TokenKind::Lt
+        | TokenKind::Le
+        | TokenKind::EqEq
+        | TokenKind::Ne
+        | TokenKind::Ge
+        | TokenKind::Gt
+        | TokenKind::AndAnd
+        | TokenKind::OrOr
+        | TokenKind::Plus
+        | TokenKind::Minus
+        | TokenKind::Star
+        | TokenKind::Slash
+        | TokenKind::Percent
+        | TokenKind::Caret
+        | TokenKind::Or
+        | TokenKind::Shl
+        | TokenKind::Shr
+        | TokenKind::PlusEq
+        | TokenKind::MinusEq
+        | TokenKind::StarEq
+        | TokenKind::SlashEq
+        | TokenKind::PercentEq
+        | TokenKind::CaretEq
+        | TokenKind::AndEq
+        | TokenKind::OrEq
+        | TokenKind::ShlEq
+        | TokenKind::ShrEq
+        | TokenKind::Semi
+        | TokenKind::Colon
+        | TokenKind::RArrow
+        | TokenKind::LArrow
+        | TokenKind::FatArrow
+        | TokenKind::SingleQuote
+        | TokenKind::NtIdent(..)
+        | TokenKind::NtLifetime(..)
+        | TokenKind::DocComment(..)
+        | TokenKind::Eof => SpaceState::Always,
     }
 }
 
@@ -1220,7 +1285,7 @@ impl<'a> MacroParser<'a> {
                 },
                 _,
             ) => {}
-            _ => return None,
+            TokenTree::Token(..) | TokenTree::Delimited(..) => return None,
         }
         let (mut hi, body, whole_body) = match self.iter.next()? {
             TokenTree::Token(..) => return None,
@@ -1471,7 +1536,6 @@ fn format_lazy_static(
             context,
             stmt,
             &*expr,
-            &RhsAssignKind::Expr(&expr.kind, expr.span),
             nested_shape.sub_width(1, expr.span)?,
         )?);
         result.push(';');
@@ -1500,14 +1564,14 @@ fn rewrite_macro_with_items(
         Delimiter::Parenthesis => Ok(("(", ")")),
         Delimiter::Bracket => Ok(("[", "]")),
         Delimiter::Brace => Ok((" {", "}")),
-        _ => Err(RewriteError::Unknown),
+        Delimiter::Invisible(_) => Err(RewriteError::Unknown),
     };
 
     let (opener, closer) = style_to_delims(style)?;
     let (original_opener, _) = style_to_delims(original_style)?;
     let trailing_semicolon = match style {
         Delimiter::Parenthesis | Delimiter::Bracket if position == MacroPosition::Item => ";",
-        _ => "",
+        Delimiter::Parenthesis | Delimiter::Bracket | Delimiter::Brace | Delimiter::Invisible(_) => "",
     };
 
     let mut visitor = FmtVisitor::from_context(context);
@@ -1522,7 +1586,9 @@ fn rewrite_macro_with_items(
     for item in items {
         let item = match item {
             MacroArg::Item(item) => item,
-            _ => return Err(RewriteError::Unknown),
+            MacroArg::Expr(_) | MacroArg::Ty(_) | MacroArg::Pat(_) | MacroArg::Keyword(..) => {
+                return Err(RewriteError::Unknown);
+            }
         };
         visitor.visit_item(item);
     }

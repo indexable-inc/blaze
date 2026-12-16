@@ -428,7 +428,6 @@ macro_rules! create_config {
         use $crate::config::style_edition::StyleEditionDefault;
 
         #[derive(Clone)]
-        #[allow(unreachable_pub)]
         pub struct Config {
             // For each config item, we store:
             //
@@ -448,7 +447,6 @@ macro_rules! create_config {
         // We first parse into `PartialConfig`, then create a default `Config`
         // and overwrite the properties with corresponding values from `PartialConfig`.
         #[derive(Clone)]
-        #[allow(unreachable_pub)]
         pub struct PartialConfig {
             $(pub $i: Option<<$ty as StyleEditionDefault>::ConfigType>),+
         }
@@ -528,12 +526,10 @@ macro_rules! create_config {
         // `config.set().option(false)`. It's pretty ugly. Consider replacing
         // with `config.set_option(false)` if we ever get a stable/usable
         // `concat_idents!()`.
-        #[allow(unreachable_pub)]
         pub struct ConfigSetter<'a>(&'a mut Config);
 
         impl<'a> ConfigSetter<'a> {
             $(
-            #[allow(unreachable_pub)]
             pub fn $i(&mut self, value: <$ty as StyleEditionDefault>::ConfigType) {
                 (self.0).$i.2 = value;
                 self.0.refresh_option(stringify!($i));
@@ -541,12 +537,10 @@ macro_rules! create_config {
             )+
         }
 
-        #[allow(unreachable_pub)]
         pub struct CliConfigSetter<'a>(&'a mut Config);
 
         impl<'a> CliConfigSetter<'a> {
             $(
-            #[allow(unreachable_pub)]
             pub fn $i(&mut self, value: <$ty as StyleEditionDefault>::ConfigType) {
                 (self.0).$i.2 = value;
                 (self.0).$i.4 = true;
@@ -557,12 +551,10 @@ macro_rules! create_config {
 
         // Query each option, returns true if the user set the option, false if
         // a default was used.
-        #[allow(unreachable_pub)]
         pub struct ConfigWasSet<'a>(&'a Config);
 
         impl<'a> ConfigWasSet<'a> {
             $(
-            #[allow(unreachable_pub)]
             pub fn $i(&self) -> bool {
                 (self.0).$i.1
             }
@@ -571,12 +563,10 @@ macro_rules! create_config {
 
         // Query each option, returns true if the user set the option via a CLI flag,
         // false if a default was used.
-        #[allow(unreachable_pub)]
         pub struct CliConfigWasSet<'a>(&'a Config);
 
         impl<'a> CliConfigWasSet<'a> {
             $(
-            #[allow(unreachable_pub)]
             pub fn $i(&self) -> bool {
                 (self.0).$i.4
             }
@@ -585,14 +575,12 @@ macro_rules! create_config {
 
         impl Config {
             $(
-            #[allow(unreachable_pub)]
             pub fn $i(&self) -> <$ty as StyleEditionDefault>::ConfigType {
                 self.$i.0.set(true);
                 self.$i.2.clone()
             }
             )+
 
-            #[allow(unreachable_pub)]
             pub(super) fn default_with_style_edition(style_edition: StyleEdition) -> Config {
                 Config {
                     $(
@@ -609,27 +597,22 @@ macro_rules! create_config {
                 }
             }
 
-            #[allow(unreachable_pub)]
             pub fn set(&mut self) -> ConfigSetter<'_> {
                 ConfigSetter(self)
             }
 
-            #[allow(unreachable_pub)]
             pub fn set_cli(&mut self) -> CliConfigSetter<'_> {
                 CliConfigSetter(self)
             }
 
-            #[allow(unreachable_pub)]
             pub fn was_set(&self) -> ConfigWasSet<'_> {
                 ConfigWasSet(self)
             }
 
-            #[allow(unreachable_pub)]
             pub fn was_set_cli(&self) -> CliConfigWasSet<'_> {
                 CliConfigWasSet(self)
             }
 
-            #[allow(unreachable_pub)]
             pub fn was_option_set(&self, key: &str) -> bool {
                 match key {
                     $(
@@ -671,7 +654,6 @@ macro_rules! create_config {
                 }
             }
 
-            #[allow(unreachable_pub)]
             pub fn is_valid_key_val(key: &str, val: &str) -> bool {
                 match key {
                     $(
@@ -692,7 +674,6 @@ macro_rules! create_config {
                 )+
             }
 
-            #[allow(unreachable_pub)]
             pub fn used_options(&self) -> PartialConfig {
                 PartialConfig {
                     $(
@@ -705,7 +686,6 @@ macro_rules! create_config {
                 }
             }
 
-            #[allow(unreachable_pub)]
             pub fn all_options(&self) -> PartialConfig {
                 PartialConfig {
                     $(
@@ -714,7 +694,6 @@ macro_rules! create_config {
                 }
             }
 
-            #[allow(unreachable_pub)]
             pub fn override_value(&mut self, key: &str, val: &str)
             {
                 match key {
@@ -752,7 +731,6 @@ macro_rules! create_config {
                 self.refresh_option(key);
             }
 
-            #[allow(unreachable_pub)]
             pub fn is_hidden_option(name: &str) -> bool {
                 const HIDE_OPTIONS: [&str; 7] = [
                     "verbose",
@@ -766,7 +744,6 @@ macro_rules! create_config {
                 HIDE_OPTIONS.contains(&name)
             }
 
-            #[allow(unreachable_pub)]
             pub fn print_docs(out: &mut impl Write, include_unstable: bool) -> std::io::Result<()> {
                 let style_edition = StyleEdition::Edition2015;
                 use core::cmp;
@@ -818,7 +795,6 @@ macro_rules! create_config {
             ///
             /// As an example use case, this method is used when formatting
             /// arms within a declarative macro.
-            #[allow(unreachable_pub)]
             pub fn reduce_max_width(&mut self, delta: usize) {
                 self.adjust_max_width(-(delta.min(isize::MAX as usize) as isize));
             }
@@ -833,7 +809,6 @@ macro_rules! create_config {
             ///
             /// As an example use case, this method is used when formatting
             /// arms within a declarative macro.
-            #[allow(unreachable_pub)]
             pub fn increase_max_width(&mut self, delta: usize) {
                 self.adjust_max_width(delta.min(isize::MAX as usize) as isize);
             }
@@ -916,7 +891,6 @@ macro_rules! create_config {
                 }
             }
 
-            #[allow(unreachable_pub)]
             /// Returns `true` if the config key was explicitly set and is the default value.
             pub fn is_default(&self, key: &str) -> bool {
                 let style_edition = StyleEdition::Edition2015;

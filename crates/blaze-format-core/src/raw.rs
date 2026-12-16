@@ -9,7 +9,7 @@
 //! never viewed until the compiler has checked its declaration against the type itself.
 #![blaze::sans_io]
 
-use core::mem::{align_of, size_of, size_of_val};
+use core::mem::{size_of, size_of_val};
 
 use crate::declared::{ByteEnum, FromByte, Layout};
 use crate::{FormatError, Offset, Record, Rel, Slice, Text};
@@ -33,12 +33,12 @@ unsafe impl<T, O: Offset> AnyBits for Slice<T, O> {}
 unsafe impl<O: Offset> AnyBits for Text<O> {}
 
 fn offset_in(bytes: &[u8], buffer: &[u8]) -> u64 {
-    (bytes.as_ptr() as usize).wrapping_sub(buffer.as_ptr() as usize) as u64
+    bytes.as_ptr().addr().wrapping_sub(buffer.as_ptr().addr()) as u64
 }
 
 fn fits<T>(bytes: &[u8], len: usize, buffer: &[u8]) -> Result<(), FormatError> {
     let size = size_of::<T>().checked_mul(len);
-    match size == Some(bytes.len()) && (bytes.as_ptr() as usize).is_multiple_of(align_of::<T>()) {
+    match size == Some(bytes.len()) && bytes.as_ptr().cast::<T>().is_aligned() {
         true => Ok(()),
         false => Err(FormatError::Invalid {
             at: offset_in(bytes, buffer),
@@ -135,7 +135,7 @@ pub(crate) fn enum_byte<S: FromByte>(value: &S) -> u8 {
 
 /// The first `len` bytes of `blocks`.
 pub(crate) fn blocks_bytes(blocks: &[crate::writer::Block], len: usize) -> &[u8] {
-    assert!(len <= blocks.len() * crate::ALIGN, "{len} bytes of {} blocks", blocks.len());
+    assert!(len <= size_of_val(blocks), "{len} bytes of {} blocks", blocks.len());
     // SAFETY: a `Block` is `ALIGN` initialised bytes with no padding, so `blocks` holds at
     // least `len` of them (asserted above) in a row; the bytes borrow `blocks`.
     unsafe { core::slice::from_raw_parts(blocks.as_ptr().cast::<u8>(), len) }
@@ -165,17 +165,17 @@ pub(crate) fn try_copy_into_blocks<A: core::alloc::Allocator>(
         let total = count * crate::ALIGN;
         let tail = total - bytes.len();
         let dst = blocks.spare_capacity_mut().as_mut_ptr().cast::<u8>();
-        // SAFETY: `blocks` has capacity `>= count` `Block`s (`total = count * ALIGN` contiguous
-        // bytes, `>= bytes.len()`). The cleared vector's spare capacity is exclusively borrowed.
-        // Copying `bytes.len()` bytes and zeroing the remaining `tail` bytes
-        // initializes all `count * ALIGN` bytes of the `count` `Block`s before `set_len(count)`.
-        unsafe {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
-            if tail > 0 {
-                core::ptr::write_bytes(dst.add(bytes.len()), 0, tail);
-            }
-            blocks.set_len(count);
+        // SAFETY: the reserved spare capacity exclusively owns at least `total` bytes,
+        // disjoint from the live source slice. Both pointers need only byte alignment.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+        if tail > 0 {
+            let padding = dst.wrapping_add(bytes.len());
+            // SAFETY: this suffix ends exactly at `total` in the same spare capacity.
+            unsafe { core::ptr::write_bytes(padding, 0, tail) };
         }
+        // SAFETY: the copy and zero fill initialized every byte of the first `count`
+        // reserved blocks. Each is an array of ALIGN bytes with no padding.
+        unsafe { blocks.set_len(count) };
     }
     Ok(())
 }
@@ -301,7 +301,7 @@ mod tests {
         for len in [0, 1, 15, 16, 17, 255] {
             let aligned = crate::AlignedIn::try_copy_from(&bytes[..len], alloc).unwrap();
             assert_eq!(&*aligned, &bytes[..len]);
-            assert!((aligned.as_ptr() as usize).is_multiple_of(crate::ALIGN) || len == 0);
+            assert!(aligned.as_ptr().addr().is_multiple_of(crate::ALIGN) || len == 0);
         }
     }
 }

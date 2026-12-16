@@ -139,7 +139,7 @@ fn draw_root(tape: &Tape) -> RootModel {
     let nodes: Vec<Option<NodeModel>> = tape.vec(0..=3, "nodes", |tape| Some(draw_node(tape)));
     let first = match nodes.first() {
         Some(node) if tape.coin("has first") => node.clone(),
-        _ => None,
+        Some(_) | None => None,
     };
     RootModel { nodes, first, title: tape.text_from(TEXT, 0..=8, "title") }
 }

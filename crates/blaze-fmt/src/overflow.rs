@@ -131,7 +131,13 @@ impl<'a> OverflowableItem<'a> {
             OverflowableItem::FieldDef(ast::FieldDef { attrs, .. }) => !attrs.is_empty(),
             OverflowableItem::MacroArg(MacroArg::Expr(expr)) => !expr.attrs.is_empty(),
             OverflowableItem::MacroArg(MacroArg::Item(item)) => !item.attrs.is_empty(),
-            _ => false,
+            OverflowableItem::MacroArg(MacroArg::Ty(_) | MacroArg::Pat(_) | MacroArg::Keyword(..))
+            | OverflowableItem::MetaItemInner(_)
+            | OverflowableItem::SegmentParam(_)
+            | OverflowableItem::TuplePatField(_)
+            | OverflowableItem::Ty(_)
+            | OverflowableItem::Pat(_)
+            | OverflowableItem::PreciseCapturingArg(_) => false,
         }
     }
 
@@ -149,7 +155,14 @@ impl<'a> OverflowableItem<'a> {
             // FIXME: Why don't we consider `SegmentParam` to be simple?
             // FIXME: If we also fix `SegmentParam`, then we should apply the same
             // heuristic to `PreciseCapturingArg`.
-            _ => false,
+            OverflowableItem::MacroArg(MacroArg::Ty(_) | MacroArg::Pat(_) | MacroArg::Item(_))
+            | OverflowableItem::GenericParam(_)
+            | OverflowableItem::SegmentParam(_)
+            | OverflowableItem::FieldDef(_)
+            | OverflowableItem::TuplePatField(_)
+            | OverflowableItem::Ty(_)
+            | OverflowableItem::Pat(_)
+            | OverflowableItem::PreciseCapturingArg(_) => false,
         }
     }
 
@@ -165,7 +178,17 @@ impl<'a> OverflowableItem<'a> {
         match self {
             OverflowableItem::Expr(expr) => Some(expr),
             OverflowableItem::MacroArg(MacroArg::Expr(expr)) => Some(expr),
-            _ => None,
+            OverflowableItem::MacroArg(
+                MacroArg::Ty(_) | MacroArg::Pat(_) | MacroArg::Item(_) | MacroArg::Keyword(..),
+            )
+            | OverflowableItem::GenericParam(_)
+            | OverflowableItem::MetaItemInner(_)
+            | OverflowableItem::SegmentParam(_)
+            | OverflowableItem::FieldDef(_)
+            | OverflowableItem::TuplePatField(_)
+            | OverflowableItem::Ty(_)
+            | OverflowableItem::Pat(_)
+            | OverflowableItem::PreciseCapturingArg(_) => None,
         }
     }
 
@@ -188,23 +211,33 @@ impl<'a> OverflowableItem<'a> {
             }
             OverflowableItem::TuplePatField(pat) => can_be_overflowed_pat(context, pat, len),
             OverflowableItem::Ty(ty) => can_be_overflowed_type(context, ty, len),
-            _ => false,
+            OverflowableItem::SegmentParam(
+                SegmentParam::Const(_) | SegmentParam::LifeTime(_) | SegmentParam::Binding(_),
+            )
+            | OverflowableItem::GenericParam(_)
+            | OverflowableItem::MetaItemInner(_)
+            | OverflowableItem::FieldDef(_)
+            | OverflowableItem::Pat(_)
+            | OverflowableItem::PreciseCapturingArg(_) => false,
         }
     }
 
     fn special_cases(&self, config: &Config) -> impl Iterator<Item = &(&'static str, usize)> {
-        let base_cases = match self {
-            OverflowableItem::MacroArg(..) => SPECIAL_CASE_MACROS,
-            OverflowableItem::MetaItemInner(..) => SPECIAL_CASE_ATTR,
-            _ => &[],
-        };
-        let additional_cases = match self {
-            OverflowableItem::MacroArg(..)
-                if config.style_edition() >= StyleEdition::Edition2024 =>
-            {
-                SPECIAL_CASE_MACROS_V2
+        let empty: &[(&'static str, usize)] = &[];
+        let (base_cases, additional_cases) = match self {
+            OverflowableItem::MacroArg(_) if config.style_edition() >= StyleEdition::Edition2024 => {
+                (SPECIAL_CASE_MACROS, SPECIAL_CASE_MACROS_V2)
             }
-            _ => &[],
+            OverflowableItem::MacroArg(_) => (SPECIAL_CASE_MACROS, empty),
+            OverflowableItem::MetaItemInner(_) => (SPECIAL_CASE_ATTR, empty),
+            OverflowableItem::Expr(_)
+            | OverflowableItem::GenericParam(_)
+            | OverflowableItem::SegmentParam(_)
+            | OverflowableItem::FieldDef(_)
+            | OverflowableItem::TuplePatField(_)
+            | OverflowableItem::Ty(_)
+            | OverflowableItem::Pat(_)
+            | OverflowableItem::PreciseCapturingArg(_) => (empty, empty),
         };
         base_cases.iter().chain(additional_cases)
     }
@@ -287,7 +320,7 @@ pub(crate) fn rewrite_with_square_brackets<'a, T: 'a + IntoOverflowableItem<'a>>
     let (lhs, rhs) = match delim_token {
         Some(Delimiter::Parenthesis) => ("(", ")"),
         Some(Delimiter::Brace) => ("{", "}"),
-        _ => ("[", "]"),
+        Some(Delimiter::Bracket) | Some(Delimiter::Invisible(_)) | None => ("[", "]"),
     };
     Context::new(
         context,
@@ -458,7 +491,19 @@ impl<'a> Context<'a> {
                 {
                     self.context.force_one_line_chain.replace(true);
                 }
-                _ => (),
+                Some(
+                    OverflowableItem::Expr(_)
+                    | OverflowableItem::GenericParam(_)
+                    | OverflowableItem::MacroArg(_)
+                    | OverflowableItem::MetaItemInner(_)
+                    | OverflowableItem::SegmentParam(_)
+                    | OverflowableItem::FieldDef(_)
+                    | OverflowableItem::TuplePatField(_)
+                    | OverflowableItem::Ty(_)
+                    | OverflowableItem::Pat(_)
+                    | OverflowableItem::PreciseCapturingArg(_),
+                )
+                | None => (),
             }
             let result = last_item_shape(
                 &self.items,
@@ -515,7 +560,18 @@ impl<'a> Context<'a> {
             (true, DefinitiveListTactic::Horizontal, placeholder @ Some(..)) => {
                 list_items[self.items.len() - 1].item = placeholder.unknown_error();
             }
-            _ if !self.items.is_empty() => {
+            (false, ..)
+            | (true, _, None)
+            | (
+                true,
+                DefinitiveListTactic::Vertical
+                | DefinitiveListTactic::Mixed
+                | DefinitiveListTactic::SpecialMacro(_),
+                Some(_),
+            ) => {
+                if self.items.is_empty() {
+                    return tactic;
+                }
                 list_items[self.items.len() - 1].item = self
                     .items
                     .last()
@@ -567,7 +623,6 @@ impl<'a> Context<'a> {
                     }
                 }
             }
-            _ => (),
         }
 
         tactic
@@ -608,7 +663,7 @@ impl<'a> Context<'a> {
             DefinitiveListTactic::Vertical | DefinitiveListTactic::Mixed => {
                 self.context.use_block_indent()
             }
-            _ => false,
+            DefinitiveListTactic::Horizontal | DefinitiveListTactic::SpecialMacro(_) => false,
         };
 
         let fmt = ListFormatting::new(self.nested_shape, self.context.config)
@@ -631,7 +686,7 @@ impl<'a> Context<'a> {
 
         let (prefix, suffix) = match self.custom_delims {
             Some((lhs, rhs)) => (lhs, rhs),
-            _ => (self.prefix, self.suffix),
+            None => (self.prefix, self.suffix),
         };
 
         let extend_width = if items_str.is_empty() {

@@ -1,7 +1,5 @@
 // Follows `src/tools/rustfmt/src/config/options.rs` at rust-lang/rust 12433c307 (MIT or Apache-2.0).
 
-#![allow(unused_imports)]
-
 use std::collections::{HashSet, hash_set};
 use core::fmt;
 use std::path::{Path, PathBuf};
@@ -568,7 +566,6 @@ impl PartialOrd for StyleEdition {
 #[macro_export]
 macro_rules! config_option_with_style_edition_default {
     ($name:ident, $config_ty:ty, _ => $default:expr) => {
-        #[allow(unreachable_pub)]
         pub struct $name;
         $crate::style_edition_default!($name, $config_ty, _ => $default);
     };
