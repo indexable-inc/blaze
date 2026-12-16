@@ -137,13 +137,9 @@ pub fn is_coherent_or_intrinsic<F: Facts, L: Log + ?Sized>(
     seen[0] = trait_;
     let mut sp = 1usize;
     let mut seen_len = 1usize;
-    let mut first = true;
-
     while sp > 0 {
         sp -= 1;
         let cur = stack[sp];
-        let is_root = first;
-        first = false;
         let def = ask.trait_def(reads, cur)?;
         if def.flags.has(TraitFlags::COHERENT) {
             return Ok(true);
@@ -152,23 +148,52 @@ pub fn is_coherent_or_intrinsic<F: Facts, L: Log + ?Sized>(
             Some(
                 Lang::Copy | Lang::Drop | Lang::Destruct | Lang::Send | Lang::Sync | Lang::Unpin,
             ) => true,
-            Some(Lang::Sized | Lang::MetaSized | Lang::PointeeSized) if is_root => true,
-            _ => false,
+            Some(Lang::Sized | Lang::MetaSized | Lang::PointeeSized) => cur == trait_,
+            None
+            | Some(
+                Lang::Clone | Lang::Fn | Lang::FnMut | Lang::FnOnce | Lang::FnOnceOutput
+                | Lang::FnPtrTrait | Lang::Tuple | Lang::Pointee | Lang::Metadata | Lang::DynMetadata
+                | Lang::DiscriminantKind | Lang::Discriminant | Lang::Unsize | Lang::CoerceUnsized
+                | Lang::DispatchFromDyn | Lang::PhantomData | Lang::OwnedBox | Lang::ManuallyDrop
+                | Lang::Future | Lang::FutureOutput | Lang::AsyncFn | Lang::AsyncFnMut
+                | Lang::AsyncFnOnce | Lang::AsyncFnOnceOutput | Lang::CallOnceFuture
+                | Lang::CallRefFuture | Lang::From | Lang::Enum | Lang::UnitEnum | Lang::TryAsDyn
+                | Lang::PartialEq | Lang::Eq | Lang::Hash | Lang::Debug,
+            ) => false,
         };
         if is_intrinsic_lang {
             return Ok(true);
         }
         for &sup in def.supertraits {
-            if let Pred::Trait { trait_: sup_tr, .. } = sup
-                && !seen[..seen_len].contains(&sup_tr)
-                && seen_len < MAX_SUPERTRAITS
-                && sp < MAX_SUPERTRAITS
-            {
-                seen[seen_len] = sup_tr;
-                seen_len += 1;
-                stack[sp] = sup_tr;
-                sp += 1;
+            let Pred::Trait { trait_: sup_tr, args, polarity: Polarity::Positive } = sup else { continue };
+            if args.len == 0 {
+                return Err(Stop::Error(SolveError::Malformed(crate::error::bad_pred())));
             }
+            // `Super<Item: Copy>` also implies a bound on the projection, not on Self.
+            let p = def.portable;
+            let Some(&self_ty) = p.lists.get(args.start as usize..)
+                .and_then(|tail| tail.get(..args.len as usize))
+                .and_then(|args| args.first())
+            else {
+                return Err(Stop::Error(SolveError::Malformed(Malformed::PortableIndex {
+                    node: args.start.saturating_add(args.len - 1), len: p.lists.len() as u32,
+                })));
+            };
+            let Some(&kind) = p.nodes.get(self_ty.0 as usize) else {
+                return Err(Stop::Error(SolveError::Malformed(Malformed::PortableIndex {
+                    node: self_ty.0, len: p.nodes.len() as u32,
+                })));
+            };
+            if kind != TyKind::Param(0) || seen[..seen_len].contains(&sup_tr) {
+                continue;
+            }
+            if seen_len >= MAX_SUPERTRAITS || sp >= MAX_SUPERTRAITS {
+                return Err(Stop::Error(SolveError::Limit(Limit::Walk)));
+            }
+            seen[seen_len] = sup_tr;
+            seen_len += 1;
+            stack[sp] = sup_tr;
+            sp += 1;
         }
     }
     Ok(false)

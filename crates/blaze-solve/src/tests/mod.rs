@@ -5,6 +5,7 @@ pub mod plant;
 
 mod auto_copy_pub;
 mod canon_keys;
+mod coherence;
 mod cost;
 mod dbsp_congruence;
 mod dbsp_traits;

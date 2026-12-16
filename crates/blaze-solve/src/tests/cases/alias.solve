@@ -280,6 +280,47 @@ mode post_analysis
 opaque Or: Clone = Vec<opaque#Or>
 goal opaque#Or == Vec<Vec<u8>> => no
 
+case opaque_self_cycle = alias.rs eq_revealing (no constructor)
+mode post_analysis
+opaque O: Clone = opaque#O
+goal opaque#O == u8 => no
+goal opaque#O == bool => no
+goal opaque#O == opaque#O => yes
+
+case opaque_mutual_cycle = alias.rs eq_revealing (no constructor between aliases)
+mode post_analysis
+opaque O1: Clone = opaque#O2
+opaque O2: Clone = opaque#O1
+goal opaque#O1 == u8 => no
+goal opaque#O1 == bool => no
+goal opaque#O1 == opaque#O2 => yes
+
+case opaque_nested_cycle = alias.rs eq_revealing (the inner cycle must make its own progress)
+mode post_analysis
+opaque Outer: Clone = Vec<opaque#Loop>
+opaque Loop: Clone = opaque#Loop
+goal opaque#Outer == Vec<u8> => no
+
+case opaque_converging_alias_symmetry = alias.rs eq_revealing (converging vs disjoint unproductive cycles)
+mode post_analysis
+opaque O: Clone = opaque#O
+opaque B: Clone = opaque#O
+opaque Other: Clone = opaque#Other
+opaque WrapO: Clone = Vec<opaque#O>
+opaque WrapB: Clone = Vec<opaque#B>
+goal opaque#O == opaque#B => yes
+goal opaque#B == opaque#O => yes
+goal opaque#WrapO == opaque#WrapB => yes
+goal opaque#WrapB == opaque#WrapO => yes
+goal opaque#O == opaque#Other => no
+goal opaque#Other == opaque#O => no
+
+case opaque_productive_pair = alias.rs eq_revealing (equal infinite unfoldings)
+mode post_analysis
+opaque P1: Clone = Vec<opaque#P1>
+opaque P2: Clone = Vec<Vec<opaque#P2>>
+goal opaque#P1 == opaque#P2 => yes
+
 # The item bound answers the projection in analysis, the hidden type's impl does not: `Vec<u8>`
 # iterates `u8`, the bound says `u32`.
 case opaque_bound_not_hidden = assembly/mod.rs assemble_alias_bound_candidates (analysis: the bound, not the hidden type)

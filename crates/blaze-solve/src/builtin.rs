@@ -1024,7 +1024,7 @@ fn step_copy_clone<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> 
             // Check explicit positive/negative impls first so ADTs with explicit `Copy`/`Clone`
             // impls never incur an extra `Question::Adt` read (they already read `Impls` and
             // `ImplHeader` in `assemble_impls` / `step_impl`).
-            if has_explicit_adt_impl(cx, cand.d, def, cand.a, None, false)? {
+            if has_explicit_adt_impl(cx, cand.d, def, cand.a, None)? {
                 return Ok(Step::No);
             }
             let adt = cx.adt(def)?;
@@ -1039,12 +1039,13 @@ fn step_copy_clone<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> 
             if adt.flags.has(AdtFlags::NO_AUTO_CLONE) || (is_copy && adt.flags.has(AdtFlags::NO_AUTO_COPY)) {
                 return Ok(Step::No);
             }
-            // `Copy: Clone`: a negative `impl !Clone` also disqualifies automatic `Copy`.
-            if is_copy
-                && let Some(clone) = cx.lang(Lang::Clone)?
-                && has_explicit_adt_impl(cx, clone, def, cand.a, None, true)?
-            {
-                return Ok(Step::No);
+            // An explicit `Clone` impl can have stricter bounds than the fields' `Copy` impls.
+            if is_copy {
+                let Some(clone) = cx.lang(Lang::Clone)? else {
+                    return Ok(Step::No);
+                };
+                let p = trait_pred(cx, clone, &[cand.a])?;
+                cx.add(GoalSource::ImplWhereBound, p);
             }
             adt_fields(cx, def, args, &mut tys)?;
         }
@@ -1057,7 +1058,19 @@ fn step_copy_clone<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> 
         // impl Copy/Clone for Closure where its tupled upvars: Copy/Clone.
         TyKind::Closure(def, args) => tys.push(closure_upvars(cx, def, args)?),
         TyKind::Infer(Var { kind: VarKind::Ty, .. }) => return Ok(Step::Done(Certainty::Ambiguous)),
-        _ => return Err(malformed()),
+        TyKind::Infer(Var { kind: VarKind::Region | VarKind::Const, .. })
+        | TyKind::Bound(..)
+        | TyKind::Canonical(_)
+        | TyKind::ReStatic
+        | TyKind::ReParam(_)
+        | TyKind::ReErased
+        | TyKind::ReBound(..)
+        | TyKind::RePlaceholder(..)
+        | TyKind::ConstValue(..)
+        | TyKind::ConstParam(_)
+        | TyKind::ExTrait(..)
+        | TyKind::ExProj(..)
+        | TyKind::ExAuto(_) => return Err(malformed()),
     }
     add_constituent_goals(cx, cand.d, &tys)?;
     Ok(Step::Done(Certainty::Yes))
@@ -1078,21 +1091,25 @@ fn step_auto_pub_structural<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &
     // ambiguity and without an extra `Question::Adt` read. For `PartialEq`, only impls whose
     // `Rhs` matches `Self` disqualify the auto `PartialEq<Self>` candidate (heterogeneous
     // `impl PartialEq<Other> for S` leaves `S: PartialEq<S>` intact).
-    if has_explicit_adt_impl(cx, cand.d, def, cand.a, rhs_self, false)? {
+    if has_explicit_adt_impl(cx, cand.d, def, cand.a, rhs_self)? {
         return Ok(Step::No);
     }
     let adt = cx.adt(def)?;
     if !adt.flags.has(AdtFlags::STRUCT) || !adt.flags.has(AdtFlags::AUTO_STRUCTURAL_PUB) {
         return Ok(Step::No);
     }
-    let suppressed = match lang {
-        Lang::Debug => adt.flags.has(AdtFlags::NO_AUTO_DEBUG),
-        Lang::PartialEq => adt.flags.has(AdtFlags::NO_AUTO_PARTIAL_EQ),
-        Lang::Eq => adt.flags.has(AdtFlags::NO_AUTO_EQ),
-        Lang::Hash => adt.flags.has(AdtFlags::NO_AUTO_HASH),
-        _ => return Ok(Step::No),
+    let suppression_flag = if lang == Lang::Debug {
+        AdtFlags::NO_AUTO_DEBUG
+    } else if lang == Lang::PartialEq {
+        AdtFlags::NO_AUTO_PARTIAL_EQ
+    } else if lang == Lang::Eq {
+        AdtFlags::NO_AUTO_EQ
+    } else if lang == Lang::Hash {
+        AdtFlags::NO_AUTO_HASH
+    } else {
+        return Ok(Step::No);
     };
-    if suppressed {
+    if adt.flags.has(suppression_flag) {
         return Ok(Step::No);
     }
     if lang == Lang::PartialEq {
@@ -1114,11 +1131,11 @@ fn step_auto_pub_structural<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &
     // `Eq: PartialEq<Self>`: enforce the supertrait so `#[blaze::no_auto(PartialEq)]` or
     // `impl !PartialEq for S` also prevents automatic `Eq`, while an explicit `impl PartialEq`
     // still satisfies the supertrait.
-    if lang == Lang::Eq
-        && let Some(peq) = cx.lang(Lang::PartialEq)?
-    {
-        let p = trait_pred(cx, peq, &[cand.a, cand.a])?;
-        cx.add(GoalSource::ImplWhereBound, p);
+    if lang == Lang::Eq {
+        if let Some(peq) = cx.lang(Lang::PartialEq)? {
+            let p = trait_pred(cx, peq, &[cand.a, cand.a])?;
+            cx.add(GoalSource::ImplWhereBound, p);
+        }
     }
     let mut tys = Vec::new_in(cx.alloc);
     adt_fields(cx, def, args, &mut tys)?;
@@ -1133,8 +1150,8 @@ fn step_auto_pub_structural<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &
     Ok(Step::Done(Certainty::Yes))
 }
 
-/// Whether `trait_` has any non-reservation explicit impl (or, when `negative_only`, any negative
-/// impl) whose self type relates with `self_ty` (an `Adt(def, _)`), and when `rhs_ty` is `Some`
+/// Whether `trait_` has any non-reservation explicit impl whose self type relates with
+/// `self_ty` (an `Adt(def, _)`), and when `rhs_ty` is `Some`
 /// whose second trait arg (`Rhs`, for `PartialEq`) also relates with `rhs_ty`: disqualifies
 /// automatic `AUTO_COPY_PUB` / `AUTO_STRUCTURAL_PUB` so explicit positive impls win without
 /// ambiguity and negative impls reject.
@@ -1144,18 +1161,13 @@ fn has_explicit_adt_impl<T: Tys, F: Facts>(
     def: Def,
     self_ty: Ty,
     rhs_ty: Option<Ty>,
-    negative_only: bool,
 ) -> Result<bool, Stop> {
     let set = cx.impls(trait_, Shape::Adt(def))?;
     for &imp in set.impls {
         let h = cx.impl_header(imp)?;
-        let relevant_polarity = match h.polarity {
-            ImplPolarity::Reservation => false,
-            ImplPolarity::Positive => !negative_only,
-            ImplPolarity::Negative => true,
-        };
-        if !relevant_polarity {
-            continue;
+        match h.polarity {
+            ImplPolarity::Reservation => continue,
+            ImplPolarity::Positive | ImplPolarity::Negative => {}
         }
         let min_args = if rhs_ty.is_some() { 2 } else { 1 };
         if h.args.len < min_args {
@@ -1169,18 +1181,19 @@ fn has_explicit_adt_impl<T: Tys, F: Facts>(
         let Some(&sk) = h.portable.nodes.get(node) else {
             return Err(malformed());
         };
-        match sk {
-            TyKind::Param(_) => {
-                if rhs_ty.is_none() {
-                    return Ok(true);
-                }
+        if let TyKind::Param(_) = sk {
+            if rhs_ty.is_none() {
+                return Ok(true);
             }
-            TyKind::Adt(hd, hl) if hd == def => {
-                if rhs_ty.is_none() && portable_adt_all_distinct_params(h.portable, hl, cx.alloc)? {
-                    return Ok(true);
-                }
+        } else if let TyKind::Adt(hd, hl) = sk {
+            if hd != def {
+                continue;
             }
-            _ => continue,
+            if rhs_ty.is_none() && portable_adt_all_distinct_params(h.portable, hl, cx.alloc)? {
+                return Ok(true);
+            }
+        } else {
+            continue;
         }
         let snap = cx.tys.snapshot();
         let added = cx.added.len();
