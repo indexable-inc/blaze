@@ -490,6 +490,11 @@ pub fn verify_digest(bytes: &[u8], payload_end: usize) -> Result<(), DeriveRecor
             actual: bytes.len(),
         },
     )?);
+    // The successful read proves this sum fits. No bytes may follow the digest.
+    let expected_end = payload_end + DIGEST_LEN;
+    if bytes.len() != expected_end {
+        return Err(DeriveRecordError::TrailingBytes { expected_end, actual_end: bytes.len() });
+    }
     let computed = ContentId::of(DIGEST_DOMAIN, body);
     if computed != expected {
         return Err(DeriveRecordError::DigestMismatch { expected, computed });
@@ -1613,10 +1618,10 @@ impl<R: SortedPodRow> FieldSpec for SortedRows<R> {
         payload_cursor: &mut usize,
     ) -> Result<EncodePlan, DeriveRecordError> {
         for (i, pair) in input.windows(2).enumerate() {
-            if let [prev, curr] = pair
-                && prev.sort_key() > curr.sort_key()
-            {
-                return Err(DeriveRecordError::UnsortedRows { field, index: i + 1 });
+            if let [prev, curr] = pair {
+                if prev.sort_key() > curr.sort_key() {
+                    return Err(DeriveRecordError::UnsortedRows { field, index: i + 1 });
+                }
             }
         }
         plan_rows::<R>(field, input, payload_cursor)
@@ -1675,10 +1680,10 @@ impl<R: SortedPodRow> FieldSpec for SortedRows<R> {
                 wire_size: R::WIRE_SIZE,
                 align: R::ALIGN,
             })?;
-            if let Some(ref prev) = prev_key
-                && *prev > key
-            {
-                return Err(DeriveRecordError::UnsortedRows { field, index: idx });
+            if let Some(ref prev) = prev_key {
+                if *prev > key {
+                    return Err(DeriveRecordError::UnsortedRows { field, index: idx });
+                }
             }
             prev_key = Some(key);
             idx += 1;
@@ -1843,8 +1848,11 @@ macro_rules! blaze_record {
                             field: ::core::stringify!($name),
                         }
                     })?;
+                // Prefer geometric growth, but a fixed allocator may have room
+                // for the requested record without room for spare capacity.
                 __blaze_rec_out
-                    .try_reserve_exact(__blaze_rec_total_len)
+                    .try_reserve(__blaze_rec_total_len)
+                    .or_else(|_| __blaze_rec_out.try_reserve_exact(__blaze_rec_total_len))
                     .map_err(|_| $crate::derive_record::DeriveRecordError::AllocFailed)?;
 
                 $crate::derive_record::write_preamble(
@@ -2600,6 +2608,35 @@ mod tests {
             FullRecord::open(bad_body.as_slice()),
             Err(DeriveRecordError::DigestMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn appended_records_grow_geometrically_and_each_digest_covers_one_record() {
+        let inline = Inline::<8192>::new();
+        let mut out = ByteVec::new_in(&inline);
+        let record = VersionV1 { id: 77, nums: &[], keys: &[] };
+        let mut growths = 0;
+        for _ in 0..16 {
+            let start = out.len();
+            let capacity = out.capacity();
+            assert_eq!(record.encode_with_digest_in(&mut out), Ok(()));
+            if capacity != out.capacity() {
+                growths += 1;
+            }
+            assert!(VersionV1::open_with_digest(&out[start..]).is_ok());
+        }
+        assert!(growths <= 5);
+        let tight = Inline::<{ 3 * (VersionV1::HEADER_LEN + DIGEST_LEN) }>::new();
+        let mut limited = ByteVec::new_in(&tight);
+        for _ in 0..3 {
+            assert_eq!(record.encode_with_digest_in(&mut limited), Ok(()));
+        }
+        assert_eq!(limited.as_slice(), &out[..limited.len()]);
+        let first_end = out.len() / 16;
+        assert_eq!(
+            super::verify_digest(out.as_slice(), first_end - DIGEST_LEN),
+            Err(DeriveRecordError::TrailingBytes { expected_end: first_end, actual_end: out.len() })
+        );
     }
 
     #[test]

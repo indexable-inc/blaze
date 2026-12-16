@@ -107,14 +107,14 @@ impl Config {
                             Some("auto") => Color::Auto,
                             Some("always") => Color::Always,
                             Some("never") => Color::Never,
-                            _ => return Err(bad("\"auto\", \"always\" or \"never\"")),
+                            Some(_) | None => return Err(bad("\"auto\", \"always\" or \"never\"")),
                         }
                     }
                     "hyperlinks" | "progress" => {
                         let it = match word() {
                             Some("auto") => Auto::Auto,
                             Some("off") => Auto::Off,
-                            _ => return Err(bad("\"auto\" or \"off\"")),
+                            Some(_) | None => return Err(bad("\"auto\" or \"off\"")),
                         };
                         match key {
                             "hyperlinks" => config.hyperlinks = it,
@@ -126,7 +126,7 @@ impl Config {
                             Some("failure") => Notify::Failure,
                             Some("always") => Notify::Always,
                             Some("off") => Notify::Off,
-                            _ => return Err(bad("\"failure\", \"always\" or \"off\"")),
+                            Some(_) | None => return Err(bad("\"failure\", \"always\" or \"off\"")),
                         }
                     }
                     "notify_after_secs" => {
@@ -140,7 +140,7 @@ impl Config {
                             Some("dark") => Some(Ground::Dark),
                             Some("light") => Some(Ground::Light),
                             Some("auto") => None,
-                            _ => return Err(bad("\"auto\", \"dark\" or \"light\"")),
+                            Some(_) | None => return Err(bad("\"auto\", \"dark\" or \"light\"")),
                         }
                     }
                     "tmux_passthrough" => {
@@ -295,7 +295,7 @@ pub fn detect(
     let ground = config.background.unwrap_or_else(|| {
         match var("COLORFGBG").as_deref().and_then(|it| it.rsplit(';').next()) {
             Some("7" | "15") => Ground::Light,
-            _ => Ground::Dark,
+            Some(_) | None => Ground::Dark,
         }
     });
     let none = Terminal {
@@ -381,7 +381,7 @@ fn at_least(version: &str, major: u32, minor: u32) -> bool {
     match (parts.next().flatten(), parts.next().flatten()) {
         (Some(a), Some(b)) => (a, b) >= (major, minor),
         (Some(a), None) => a > major,
-        _ => false,
+        (None, Some(_) | None) => false,
     }
 }
 

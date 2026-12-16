@@ -49,7 +49,7 @@ use blaze_keyed::{
     store::StoreError,
 };
 
-use super::super::format::{Entry, LostKind};
+use super::super::format::{Entry, LostKind, Segment};
 use super::super::par::{Par, Serial};
 use super::super::verified::{ProofKind, Unverified};
 use super::{GRACE_NS, Got, Phase, Placed, Plain, Plant, Then};
@@ -194,7 +194,7 @@ impl<A: Allocator + Clone> Plain<A> {
         self.manifest.segments.iter().any(|s| Self::same_incarnation(s, parked))
     }
 
-    fn prune_unchecked(&mut self) {
+    pub(super) fn prune_unchecked(&mut self) {
         if self.unchecked.is_empty() {
             return;
         }
@@ -236,6 +236,20 @@ impl<A: Allocator + Clone> Plain<A> {
             return None;
         }
         self.by_id.get(&seg.id).copied().filter(|&map| self.maps[map].seg().digest == seg.digest)
+    }
+
+    /// A short file id may outlive the generation that owned it. A collision cannot
+    /// be treated as a miss either, since the id still occupies the mapping table.
+    pub(super) fn checked_mapping(&self, seg: &Segment) -> Result<Option<usize>, StoreError> {
+        let Some(&map) = self.by_id.get(&seg.id) else { return Ok(None) };
+        if self.maps[map].seg().digest != seg.digest {
+            return Err(StoreError::Lost {
+                segment: seg.id,
+                generation: self.manifest.generation,
+                what: "the mapped segment has the same file id but a different digest",
+            });
+        }
+        Ok(Some(map))
     }
 
     /// A directory hint can select a mapping, never create its proof.
@@ -367,7 +381,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     if (!every && seg.namespace != *space) || self.dropped.contains(&seg.id) {
                         continue;
                     }
-                    let Some(&map) = self.by_id.get(&seg.id) else {
+                    let Some(map) = self.checked_mapping(&seg)? else {
                         continue;
                     };
                     if let Some((map, entry)) = self.probe_counted(map, key) {
@@ -479,7 +493,7 @@ impl<A: Allocator + Clone> Plain<A> {
             if !seg.local || seg.namespace != space || self.dropped.contains(&seg.id) {
                 continue;
             }
-            if let Some(&map) = self.by_id.get(&seg.id) {
+            if let Some(map) = self.checked_mapping(&seg)? {
                 if let Some((map, entry)) = self.probe_counted(map, key) {
                     return Ok(Probe::Hit(Found { key: *key, tag: entry.tag, namespace: seg.namespace, at: At::Mapped { map, entry } }));
                 }
@@ -634,11 +648,14 @@ impl<A: Allocator + Clone> Plain<A> {
         if self.eager {
             return Ok(false);
         }
+        // all_mapped_par will discard stale parked mappings. Exclude them before
+        // computing the outstanding map requests so no live row is left unread.
+        self.prune_unchecked();
         let late = !self.session_pinned && now_ns.saturating_sub(self.opened_ns) > GRACE_NS;
         let mut to_map = 0usize;
         let mut sealed_to_map = 0usize;
         for seg in &self.manifest.segments {
-            if !seg.local || self.by_id.contains_key(&seg.id) || self.dropped.contains(&seg.id) || self.unchecked.contains_key(&seg.id) {
+            if !seg.local || self.dropped.contains(&seg.id) || self.checked_mapping(seg)?.is_some() || self.unchecked.contains_key(&seg.id) {
                 continue;
             }
             if late {
@@ -756,6 +773,34 @@ mod tests {
             assert!(store.view.is_empty());
             assert!(effects.is_empty());
         }
+    }
+
+    #[test]
+    fn maintenance_remaps_a_replaced_parked_segment_before_becoming_eager() {
+        let root = test_root();
+        let mut store = parked_tail(&root, false);
+        store.manifest.generation += 1;
+        store.manifest.segments[0].generation += 1;
+        let mut effects = Vec::new_in(Global);
+        assert!(store.map_all_for_maintenance(0, &mut effects).expect("request map"));
+        assert!(!store.whole());
+        assert!(store.unchecked.is_empty());
+        assert_eq!(effects.len(), 1);
+    }
+
+    #[test]
+    fn a_short_id_collision_cannot_answer_a_probe() {
+        let root = test_root();
+        let mut store = parked_tail(&root, false);
+        let id = store.manifest.segments[0].id;
+        store.check_parked(id);
+        store.manifest.segments[0].digest.0[31] ^= 1;
+        store.order_view();
+        let mut effects = Vec::new_in(Global);
+        let key = Key(ContentId([1; 32]));
+        assert!(matches!(store.find(&[Namespace::LOCAL], &key, 0, &mut effects), Err(super::StoreError::Lost { .. })));
+        assert!(matches!(store.find_newest(Namespace::LOCAL, &key, 0, &mut effects), Err(super::StoreError::Lost { .. })));
+        assert!(effects.is_empty());
     }
 
     #[test]

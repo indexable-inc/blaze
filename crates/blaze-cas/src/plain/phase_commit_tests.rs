@@ -78,6 +78,31 @@ fn record(n: u32) -> Key {
     Key(ContentId::of("plain phase commit test record", &n.to_le_bytes()))
 }
 
+#[test]
+fn completion_indices_are_relative_to_the_entire_tag_base() {
+    use super::core::{EffectList, Plain};
+
+    let root = test_root();
+    let mut sim = Sim::new(531, Faults::default());
+    for tags in [13, u64::MAX - 3] {
+        let mut config = cfg(1, &root);
+        config.tags = tags;
+        let mut store = Plain::new(config, &root);
+        let mut effects = EffectList::new();
+        store.open_whole(&mut effects);
+        settle(&mut sim, &mut store, &mut effects);
+        assert!(store.ready(), "{:?}", store.broken());
+        let key = record(531);
+        if tags == 13 {
+            store.put(key, Namespace::LOCAL, TAG, b"payload").expect("put");
+            store.commit(&[], sim.wall_ns(), &mut effects).expect("commit");
+            settle(&mut sim, &mut store, &mut effects);
+            assert!(matches!(store.take_committed(), Some(Ok(_))));
+        }
+        assert_eq!(store.get(&key).expect("mapped").bytes, b"payload");
+    }
+}
+
 /// A record's bytes: some larger than a block, one empty.
 fn value(n: u32) -> Vec<u8> {
     (0..(n as usize * 37) % 300).map(|i| (n as usize).wrapping_mul(13).wrapping_add(i) as u8).collect()
@@ -1771,10 +1796,7 @@ fn unscanned_commit_and_gc_with_live_session_preserve_lazy_snapshot_until_releas
                 break;
             }
             settle(&mut sim, &mut gc, &mut ge);
-            if let Some(s) = gc.take_sliced()
-                && s.segments >= 5
-                && !s.aborted
-            {
+            if gc.take_sliced().is_some_and(|s| s.segments >= 5 && !s.aborted) {
                 retired_any = true;
             }
         }
@@ -2467,8 +2489,8 @@ fn concurrent_lossless_tier_compaction_drains_without_livelock_under_tiny_caps_a
                     let after_rows = gc.named_rows();
                     // If `seg0` was replaced by this lossless merge after being touched concurrently,
                     // verify the replacement segment inherited `touched >= seg0_touched_after`!
-                    if let Some((seg0_id, bumped_touched)) = touched_seg_after
-                        && !after_rows.iter().any(|r| r.id == seg0_id && r.local)
+                    if let Some((_, bumped_touched)) = touched_seg_after
+                        .filter(|&(seg0_id, _)| !after_rows.iter().any(|r| r.id == seg0_id && r.local))
                     {
                         touched_candidate = true;
                         let max_new_touched = after_rows

@@ -123,7 +123,7 @@ fn mark_protected_generations<'id, A: Allocator>(
             remaining -= 1;
             match log.get_generation(cur_id).and_then(|g| g.parent) {
                 Some(pid) if !live_gens.contains_key(&pid) => cur_id = pid,
-                _ => break,
+                Some(_) | None => break,
             }
         }
     }
@@ -163,20 +163,12 @@ pub fn compute_reclaim_plan<'id, A: Allocator>(
         )?,
         |m| m.free(alloc),
     );
-    for g in log.generations() {
-        if live_gens.contains_key(&g.id) {
-            for binding in g.bindings.as_slice() {
-                live_apps
-                    .try_insert(alloc, binding.app_hash, ())
-                    .map_err(|_| ProfileError::AllocFailed)?;
-            }
-        }
-    }
-    for pin in log.directory_pins() {
+    log.visit_apps(alloc, |id| live_gens.contains_key(&id), |app_hash| {
         live_apps
-            .try_insert(alloc, pin.app_hash, ())
+            .try_insert(alloc, app_hash, ())
             .map_err(|_| ProfileError::AllocFailed)?;
-    }
+        Ok(())
+    })?;
 
     let mut live_records = LinearGuard::new(
         UnmanagedMap::try_with_capacity_and_hasher_in(
@@ -303,20 +295,12 @@ pub fn apply_reclaim_plan<'id, A: Allocator>(
             .map_err(|_| ProfileError::AllocFailed)?;
     }
 
-    for g in log.generations() {
-        if !dead_gen_set.contains_key(&g.id) {
-            for b in g.bindings.as_slice() {
-                if dead_app_set.contains_key(&b.app_hash) {
-                    return Err(ProfileError::CannotReclaimLiveApp { app_hash: b.app_hash });
-                }
-            }
+    log.visit_apps(alloc, |id| !dead_gen_set.contains_key(&id), |app_hash| {
+        if dead_app_set.contains_key(&app_hash) {
+            return Err(ProfileError::CannotReclaimLiveApp { app_hash });
         }
-    }
-    for pin in log.directory_pins() {
-        if dead_app_set.contains_key(&pin.app_hash) {
-            return Err(ProfileError::CannotReclaimLiveApp { app_hash: pin.app_hash });
-        }
-    }
+        Ok(())
+    })?;
 
     // 3. Validate dead_records does not touch any CodeRecord used by any surviving app.
     let mut dead_rec_set = LinearGuard::new(

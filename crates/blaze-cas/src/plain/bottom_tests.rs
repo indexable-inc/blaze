@@ -204,11 +204,10 @@ fn crash<R: Rig>(open: Driven<R, System>, plant: BottomPlant, opens: &mut u64) -
     let mut sim = bottom.into_inner();
     sim.crash();
     let bottom = R::open(sim, plant)?;
-    if let (Some((durable, started)), Some((got, _))) = (heads, bottom.heads())
-        && got != durable
-        && got != started
-    {
-        return Err(Broken::Oracle(Bottomed::Head { got, durable, started }));
+    if let (Some((durable, started)), Some((got, _))) = (heads, bottom.heads()) {
+        if got != durable && got != started {
+            return Err(Broken::Oracle(Bottomed::Head { got, durable, started }));
+        }
     }
     *opens += 1;
     store(bottom, *opens)
@@ -602,12 +601,12 @@ impl Driver for FlipProbe {
     fn submit(&mut self, effects: &mut Vec<Effect>) {
         let mut forward: Vec<Effect> = Vec::with_capacity(effects.len());
         for effect in effects.drain(..) {
-            if self.fail_next_sync
-                && let Effect::Sync { tag, .. } = &effect
-            {
-                self.fail_next_sync = false;
-                self.synthetic.push(Completion { tag: *tag, done: Done::Failed(IoError("injected sync failure".to_string())) });
-                continue;
+            if self.fail_next_sync {
+                if let Effect::Sync { tag, .. } = &effect {
+                    self.fail_next_sync = false;
+                    self.synthetic.push(Completion { tag: *tag, done: Done::Failed(IoError("injected sync failure".to_string())) });
+                    continue;
+                }
             }
             if let Effect::WriteAt { file, at, mut bytes, tag } = effect {
                 if at < 2 * self.super_bytes {
@@ -679,6 +678,52 @@ fn drive_one(bottom: &mut OverBlock<FlipProbe, System, BottomPlant>, effect: Eff
         }
     }
     panic!("effect {tag:?} never completed");
+}
+
+#[test]
+fn parked_rename_orders_both_names_and_rejects_wrapped_writes() {
+    let limits = Limits::SIMULATED;
+    let sim = Sim::new(7, Faults::default());
+    let mut bottom = OverBlock::open(FlipProbe::new(sim, u64::from(limits.super_bytes)), device(), limits, System, BottomPlant::None).expect("open");
+    let mut requests = vec![
+        Effect::WriteUnsynced { file: file_n(0), bytes: vec![1], tag: EffectTag(1) },
+        Effect::RenameUnsynced { from: file_n(0), to: file_n(1), tag: EffectTag(2) },
+        Effect::ReadAll { file: file_n(1), tag: EffectTag(3) },
+    ];
+    bottom.submit(&mut requests);
+    let mut out = Vec::new();
+    for _ in 0..10_000 {
+        if bottom.in_flight() == 0 {
+            break;
+        }
+        let until = Deadline::after(bottom.now(), Duration::from_secs(60));
+        bottom.poll(&mut out, until);
+    }
+    assert_eq!(bottom.in_flight(), 0);
+    assert_eq!(out.len(), 3);
+    assert!(out.iter().any(|item| item.tag == EffectTag(1) && matches!(&item.done, Done::Written)));
+    assert!(out.iter().any(|item| item.tag == EffectTag(2) && matches!(&item.done, Done::Renamed)));
+    let read = out.iter().find(|item| item.tag == EffectTag(3)).expect("read after rename");
+    assert!(matches!(&read.done, Done::Read(bytes) if bytes.as_slice() == &[1]));
+    let write = Effect::WriteAt { file: file_n(1), at: u64::MAX, bytes: vec![2], tag: EffectTag(4) };
+    assert!(matches!(drive_one(&mut bottom, write, EffectTag(4)), Done::Failed(_)));
+}
+
+#[test]
+fn overwrite_preserves_the_run_of_an_outstanding_mapping() {
+    let limits = Limits::SIMULATED;
+    let sim = Sim::new(8, Faults::default());
+    let mut bottom = OverBlock::open(FlipProbe::new(sim, u64::from(limits.super_bytes)), device(), limits, System, BottomPlant::None).expect("open");
+    let create = Effect::WriteUnsynced { file: file_n(0), bytes: vec![1], tag: EffectTag(1) };
+    assert!(matches!(drive_one(&mut bottom, create, EffectTag(1)), Done::Written));
+    let map = Effect::Map { file: file_n(0), extent: blaze_core::Extent::Whole, tag: EffectTag(2) };
+    let Done::Mapped(mapped) = drive_one(&mut bottom, map, EffectTag(2)) else { panic!("map file 0") };
+    let before = bottom.high_water().end;
+    let write = Effect::WriteAt { file: file_n(0), at: 0, bytes: vec![2], tag: EffectTag(3) };
+    assert!(matches!(drive_one(&mut bottom, write, EffectTag(3)), Done::Written));
+    // Sim copies mappings. The device high-water mark proves we moved the file.
+    assert!(bottom.high_water().end > before);
+    assert_eq!(mapped.bytes(), &[1]);
 }
 
 #[test]

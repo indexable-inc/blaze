@@ -661,10 +661,8 @@ pub(crate) fn seal_entries<'p>(
     for (bytes, pad_len) in payloads {
         hasher.update(bytes);
         let pad = usize::from(pad_len);
-        if pad > 0
-            && let Some(z) = ZEROS.get(..pad)
-        {
-            hasher.update(z);
+        if pad > 0 {
+            hasher.update(&ZEROS[..pad]);
         }
         at = at.saturating_add(bytes.len().widen_to::<u64>()).saturating_add(u64::from(pad_len));
     }
@@ -1053,7 +1051,8 @@ pub fn check_segment_par<P: Par, A: core::alloc::Allocator + Copy>(
     let count_usize = count.widen_to::<usize>();
     // fits: index_at + count * ENTRY + FOOTER was checked equal to len, a usize.
     let run = &bytes[index_at.narrow_or_stop::<usize>()..len - FOOTER];
-    let check_entry_range = |lo: usize, hi: usize| -> Result<(), StoreError> {
+    let check_entry_range = |lo: usize, hi: usize| -> Result<bool, StoreError> {
+        let mut ordered = true;
         for i in lo..hi {
             let offset = i * ENTRY;
             let at = index_at + offset.widen_to::<u64>();
@@ -1062,20 +1061,52 @@ pub fn check_segment_par<P: Par, A: core::alloc::Allocator + Copy>(
             if entry.at < header_len || !entry.at.is_multiple_of(ALIGN) || entry.at.saturating_add(u64::from(entry.len)) > index_at {
                 return Err(layout("an entry places its payload outside the payloads", at));
             }
-            if i > 0 && run[offset - ENTRY..offset - ENTRY + 32] >= row[..32] {
-                return Err(layout("an entry is not after the one before it: the index is not sorted, each key once", at));
+            if i > 0 {
+                let previous = &run[offset - ENTRY..offset];
+                if previous[..32] >= row[..32] {
+                    return Err(layout("an entry is not after the one before it: the index is not sorted, each key once", at));
+                }
+                // Include the boundary between parallel stripes. The 40-bit
+                // place in units of ALIGN plus a u32 length fits in u64.
+                let prior = Entry::read(previous);
+                ordered &= prior.at + u64::from(prior.len) <= entry.at;
             }
         }
-        Ok(())
+        Ok(ordered)
     };
 
+    let mut ordered = true;
     if count_usize >= 1024 && parallel_hash(prefix.len().widen_to::<u64>(), par) {
         // map_range returns ranges in index order, even when workers finish out of order.
         for result in par.map_range(count_usize, 1024, alloc, check_entry_range) {
-            result?;
+            ordered &= result?;
         }
     } else {
-        check_entry_range(0, count_usize)?;
+        ordered = check_entry_range(0, count_usize)?;
+    }
+    if !ordered {
+        // A carry can sort just its index, leaving payloads in batch order.
+        // Prove disjointness by marking each occupied alignment unit once.
+        // Stop at the first repeat so even forged lengths cost O(file size).
+        let units = (index_at - header_len) / ALIGN;
+        let mut occupied = Vec::new_in(alloc);
+        let words = units.div_ceil(64).narrow_or_stop::<usize>();
+        occupied.try_reserve_exact(words).map_err(|_| StoreError::Other {
+            what: "could not allocate the segment payload overlap bitmap",
+        })?;
+        occupied.resize(words, 0u64);
+        for (i, row) in run.chunks_exact(ENTRY).enumerate() {
+            let entry = Entry::read(row);
+            let first = (entry.at - header_len) / ALIGN;
+            for unit in first..first + u64::from(entry.len).div_ceil(ALIGN) {
+                let word = &mut occupied[(unit / 64).narrow_or_stop::<usize>()];
+                let bit = 1u64 << (unit % 64);
+                if *word & bit != 0 {
+                    return Err(layout("payloads overlap", index_at + (i * ENTRY).widen_to::<u64>()));
+                }
+                *word |= bit;
+            }
+        }
     }
 
     Ok(Described { namespace: Namespace(u64_at(bytes, 8)), count, index_at, digest: claimed.0 })
@@ -1456,6 +1487,12 @@ pub(crate) struct Root {
     pub fifo: RootFifo,
 }
 
+impl Root {
+    pub(crate) fn live_at(&self, now_ns: u64) -> bool {
+        unexpired(self.expires_ns, now_ns)
+    }
+}
+
 /// Two access bits and one queue bit. The manifest's root row order is FIFO order
 /// within each resident queue.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -1487,6 +1524,15 @@ impl RootFifo {
 
 /// No expiry: a root set with no life ([`super::core::Plain::root`]) or a lease never let go.
 pub(crate) const NEVER: u64 = u64::MAX;
+
+/// Reserve the sentinel even when a finite lifetime overflows the clock.
+pub(crate) fn expires_at(now_ns: u64, life_ns: u64) -> u64 {
+    if life_ns == NEVER { NEVER } else { now_ns.saturating_add(life_ns).min(NEVER - 1) }
+}
+
+pub(crate) const fn unexpired(expires_ns: u64, now_ns: u64) -> bool {
+    expires_ns == NEVER || now_ns < expires_ns
+}
 
 /// What a running command holds while its records are not yet named by a root: every segment
 /// of generation `since` or newer is kept whole, and no file retired after `opened_ns` (less
@@ -1679,12 +1725,45 @@ impl Manifest {
         Ok(())
     }
 
+    /// A checkpoint is the base case of delta validation. Its own log must
+    /// never reach the unlink queue, including when replaying a later tip.
+    pub(crate) fn decode_checkpoint(bytes: &[u8], slot: Slot, most: u64) -> Result<Manifest, StoreError> {
+        let manifest = Self::decode(bytes, most)?;
+        if let Some(i) = manifest.retired.iter().position(|r| r.log && r.id == slot.log) {
+            return Err(StoreError::Manifest {
+                generation: manifest.generation, what: "the active manifest log is listed as retired",
+                at: (MANIFEST_HEADER + SEGMENT_ROW * manifest.segments.len() + 24 * i).widen_to::<u64>(),
+            });
+        }
+        Ok(manifest)
+    }
+
     /// The manifest `bytes` hold, or why not: [`StoreError::Format`] for one of another format
     /// (format 2's, before retired rows were marked, is refused so, rule 26), a segment row
     /// [`Row::new`] refuses (segments at most `most` bytes) [`StoreError::Row`] naming the
     /// segment, the row's byte and why with its values, else [`StoreError::Manifest`] naming
     /// what is wrong and the byte it is at.
     pub(crate) fn decode(bytes: &[u8], most: u64) -> Result<Manifest, StoreError> {
+        let manifest = Self::decode_rows(bytes, most)?;
+        // A checkpoint inserts every row into an empty base. Delta additions
+        // undergo the same uniqueness checks against survivors in validate_delta.
+        let empty = Edits::<()>::new();
+        let duplicate = |what, at: usize| StoreError::Manifest {
+            generation: manifest.generation, what, at: at.widen_to::<u64>(),
+        };
+        if !empty.unique(&[], &manifest.segments, |s| s.id) {
+            return Err(duplicate("duplicate segment identifier", 16));
+        }
+        if !empty.unique(&[], &manifest.retired, |r| (r.id, r.log)) {
+            return Err(duplicate("duplicate retired file", 20));
+        }
+        if !empty.unique(&[], &manifest.roots, |r| r.name.as_str()) {
+            return Err(duplicate("duplicate root name", 24));
+        }
+        Ok(manifest)
+    }
+
+    fn decode_rows(bytes: &[u8], most: u64) -> Result<Manifest, StoreError> {
         let generation = if bytes.len() >= MANIFEST_PREFIX { u64_at(bytes, 8) } else { 0 };
         let bad = |what: &'static str, at: usize| StoreError::Manifest { generation, what, at: at as u64 };
         let short = || bad("it is cut short", bytes.len());
@@ -1799,6 +1878,9 @@ impl Manifest {
             }
             let key = id_at(bytes, at);
             let generation = u64_at(bytes, at + 32);
+            if generation > manifest.generation {
+                return Err(bad("a root is newer than its manifest", at + 32));
+            }
             let expires_ns = u64_at(bytes, at + 40);
             let len = u16::from_le_bytes([bytes[at + 48], bytes[at + 49]]) as usize;
             let fifo = RootFifo(bytes[at + 50]);
@@ -1877,9 +1959,7 @@ impl<K: Eq> Edits<K> {
         for (i, row) in new.iter().enumerate() {
             let wanted = (key(row), cursor);
             let pos = order.partition_point(|item| item < &wanted);
-            if let Some(&(_, j)) = order.get(pos)
-                && old[j] == *row
-            {
+            if let Some(j) = order.get(pos).map(|pair| pair.1).filter(|&j| old[j] == *row) {
                 for (offset, removed) in old[cursor..j].iter().enumerate() {
                     edits.removed.push((prefix + cursor + offset, owned(removed)));
                 }
@@ -2117,7 +2197,7 @@ impl ManifestDelta {
         let Some((rows, mut rest)) = bytes[DELTA_HEADER..].split_at_checked(u32_at(bytes, 56) as usize) else {
             return Err(bad);
         };
-        let added = Manifest::decode(rows, most)?;
+        let added = Manifest::decode_rows(rows, most)?;
         if added.generation != generation {
             return Err(bad);
         }
@@ -2353,9 +2433,7 @@ pub fn find_many<'a, A: core::alloc::Allocator + Clone>(n: usize, keys: &[Conten
     let mut last: Option<(&ContentId, Option<usize>)> = None;
     for at in order {
         let key = &keys[at];
-        if let Some((before, answer)) = last
-            && before == key
-        {
+        if let Some((_, answer)) = last.filter(|(before, _)| *before == key) {
             found[at] = answer;
             continue;
         }
@@ -2393,7 +2471,7 @@ pub(crate) fn sorted_run<B: core::alloc::Allocator>(mut entries: Vec<Entry, B>) 
                     }));
                 }
             }
-            _ => {
+            None | Some(_) => {
                 entry.encode_into(&mut out);
                 last = Some(entry);
             }
@@ -2475,6 +2553,58 @@ mod par_tests {
         for len in 0..ENTRY {
             assert_eq!(Entry::decode(&bytes[..len]), Err("an entry is shorter than 48 bytes"));
         }
+    }
+
+    #[test]
+    fn digest_cannot_certify_overlapping_payloads() {
+        let root = test_root();
+        let (mut entries, mut payloads, pads, index_at) = build_test_segment(&[16, 16], 1, &root);
+        // A carry can put the second key first in the payload area.
+        payloads.as_mut_slice().swap(0, 1);
+        let second = entries[1].at;
+        entries[1].at = HEADER as u64;
+        let read = |rows: &[Entry]| {
+            let sealed = seal_entries(
+                Namespace::LOCAL, Temperature::Warm, rows, index_at,
+                (0..rows.len()).map(|i| (payloads[i].as_slice(), pads[i])),
+            );
+            let bytes = materialize_segment(&sealed, rows, payloads.as_slice(), pads.as_slice(), &root);
+            check_segment(bytes.as_slice())
+        };
+        entries[0].at = second;
+        assert!(read(entries.as_slice()).is_ok());
+        entries[0].at = HEADER as u64;
+        assert!(matches!(read(entries.as_slice()), Err(StoreError::Layout {
+            what: "payloads overlap", ..
+        })));
+    }
+
+    #[test]
+    fn checkpoint_rejects_ambiguous_rows_and_its_own_retirement() {
+        let mut m = Manifest { generation: 1, ..Manifest::default() };
+        let read = |manifest: &Manifest| {
+            let bytes = manifest.encode(SEGMENT_MOST).unwrap();
+            Manifest::decode_checkpoint(&bytes, delta_slot(1, 0, &bytes), SEGMENT_MOST)
+        };
+        m.retired.push(Retired { id: 17, log: true, since_ns: 1, lost: None });
+        assert!(read(&m).is_err());
+        m.retired[0].log = false;
+        assert_eq!(read(&m).unwrap(), m);
+        m.retired.push(m.retired[0]);
+        assert!(read(&m).is_err());
+        m.retired.clear();
+        m.roots.push(Root {
+            name: "root".to_owned(), key: ContentId([1; 32]),
+            generation: 2, expires_ns: NEVER, fifo: RootFifo::default(),
+        });
+        assert!(read(&m).is_err());
+        m.roots[0].generation = 1;
+        m.roots.push(m.roots[0].clone());
+        assert!(read(&m).is_err());
+        m.roots.clear();
+        m.push_segment(delta_segment(1));
+        m.push_segment(delta_segment(1));
+        assert!(read(&m).is_err());
     }
 
     #[test]

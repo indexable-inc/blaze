@@ -460,7 +460,8 @@ pub fn skip(bytes: &[u8], at: &mut usize) -> Result<(), LebError> {
         Some(word) => match !u64::from_le_bytes(*word) & STOPS {
             0 => match rest.get(8..MAX_LEN.min(rest.len())).unwrap_or(&[]) {
                 [ninth, ..] if *ninth < 0x80 => 9,
-                [_, tenth] if *tenth < 0x80 => 10,
+                // Bit 63 alone (unsigned) or its sign extension (signed).
+                [_, 0 | 1 | 0x7f] => 10,
                 [_, _] => return Err(LebError::Overflow),
                 _ => return Err(LebError::Truncated),
             },
@@ -470,4 +471,17 @@ pub fn skip(bytes: &[u8], at: &mut usize) -> Result<(), LebError> {
     };
     *at += len;
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn skip_accepts_exactly_the_union_of_signed_and_unsigned_last_bytes() {
+    let mut bytes = [0x80; MAX_LEN];
+    for last in 0..=u8::MAX {
+        bytes[MAX_LEN - 1] = last;
+        let valid = read_u64(&bytes, &mut 0).is_ok() || read_i64(&bytes, &mut 0).is_ok();
+        let mut at = 0;
+        assert_eq!(skip(&bytes, &mut at), if valid { Ok(()) } else { Err(LebError::Overflow) });
+        assert_eq!(at, if valid { MAX_LEN } else { 0 });
+    }
 }

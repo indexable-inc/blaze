@@ -632,6 +632,10 @@ mod batch_crc_and_presorted_tests {
         for (&k, p) in keys.iter().zip(payloads.iter()) {
             batch1.push((k, TEST_TAG, p.as_slice(), record_crc(&k.0, TEST_TAG, p.as_slice())));
         }
+        let (key, tag, bytes, crc) = batch1[1];
+        let invalid = [batch1[0], (key, tag, bytes, crc ^ 1)];
+        assert!(matches!(lent.put_batch_with_crc(Namespace::LOCAL, &invalid, &Serial), Err((1, LentError::Store { .. }))));
+        assert_eq!(lent.uncommitted_bytes(), 0);
         assert_eq!(lent.put_batch_with_crc(Namespace::LOCAL, &batch1, &shuffled).expect("cold batch put"), 64);
 
         // Re-putting identical batch against uncommitted arena deduplicates as `Put::Same`.

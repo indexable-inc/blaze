@@ -14,6 +14,7 @@ use std::{
 
 use blaze_core::{Completion, Driver, Done, Effect, FileName, LockMode, Native, Tag as EffectTag, wait::Deadline};
 use blaze_ids::ContentId;
+use blaze_int::Int;
 use blaze_own::Share;
 use blaze_keyed::{
     exec::RecordRef,
@@ -216,6 +217,9 @@ impl Source for LocalDir {
                 let index_at = described.index_at;
                 let hit = format::find_ranged(segment, described.count, &key.key, |at, out| read_file(index_at + at, out))?;
                 if let Some((_, entry)) = hit {
+                    if entry.at < HEADER.widen_to::<u64>() || entry.at.checked_add(u64::from(entry.len)).is_none_or(|end| end > index_at) {
+                        return Err(StoreError::Layout { segment, what: "a local source's record is outside the payload area", at: entry.at });
+                    }
                     if entry.tag != key.tag {
                         // A read of kind `key.tag` met another kind's record (rule 21).
                         return Err(StoreError::TwoValues(TwoValues { key: key.key, tag: key.tag, len: None, held_tag: entry.tag, held_len: u64::from(entry.len), held: Holder::Committed, differs_at: None }));
@@ -229,19 +233,24 @@ impl Source for LocalDir {
 
     fn fetch_into(&mut self, segment: &SegmentRef, range: Range<u64>, out: &mut [u8]) -> Result<(), StoreError> {
         let wanted = range.end.saturating_sub(range.start);
-        if range.end > segment.size() || out.len() as u64 != wanted {
+        if range.start > range.end || range.end > segment.size() || out.len() as u64 != wanted {
             return Err(StoreError::Fetched { segment: segment.digest(), len: out.len() as u64, wanted });
         }
         self.read_at(&segment.digest().0, range.start, out)
     }
 
     fn statement(&mut self, segment: &SegmentRef) -> Result<Statement, StoreError> {
+        use std::io::Read as _;
         let stmt_path = self.path(&segment.digest().0, "statement");
-        let bytes = std::fs::read(&stmt_path).map_err(|e| StoreError::Io {
-            doing: "reading a local source's statement",
-            file: StoreFile::Segment { id: format::segment_id(&segment.digest().0) },
-            error: format!("{}: {e}", stmt_path.display()),
-        })?;
+        // Only one extra byte is needed to reject a trailing suffix.
+        let mut bytes = Vec::with_capacity_in(Statement::LEN + 1, Global);
+        std::fs::File::open(&stmt_path)
+            .and_then(|file| file.take((Statement::LEN + 1).widen_to::<u64>()).read_to_end(&mut bytes))
+            .map_err(|e| StoreError::Io {
+                doing: "reading a local source's statement",
+                file: StoreFile::Segment { id: format::segment_id(&segment.digest().0) },
+                error: format!("{}: {e}", stmt_path.display()),
+            })?;
         Statement::decode(&bytes).map_err(|why| StoreError::Wire { what: "a local source's statement", why })
     }
 }
@@ -413,6 +422,16 @@ impl<A: Allocator + Clone> Driven<Native, A> {
 }
 
 impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
+    // All seven requests must route to `own`, even when a caller relocates
+    // Plain's TAGS-wide range over part of the default driver range.
+    fn driver_tags(&self) -> u64 {
+        if self.core.owns(EffectTag(OWN_TAGS)) || self.core.owns(EffectTag(OWN_TAGS + 6)) {
+            0
+        } else {
+            OWN_TAGS
+        }
+    }
+
     /// The store `cfg` names, opened on `driver` (whose root is `root`), what it keeps in
     /// `alloc`.
     pub fn with(driver: D, root: &Path, cfg: PlainConfig<A>, alloc: A) -> Result<Driven<D, A>, StoreError> {
@@ -1261,8 +1280,12 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
     /// opens or mmaps, bounded allocation) alongside a path-based `Stat` and returns the
     /// reset-safe [`HeadIdentity`] on disk (`None` when fresh or missing).
     pub fn head_identity_on_disk(&mut self) -> Result<Option<HeadIdentity>, StoreError> {
-        let stat_tag = EffectTag(OWN_TAGS);
-        let read_tag = EffectTag(OWN_TAGS + 1);
+        let first = self.driver_tags();
+        let stat_tag = EffectTag(first);
+        let read_tag = EffectTag(first + 1);
+        if self.driver.in_flight() != 0 || !self.own.is_empty() || !self.effects.is_empty() {
+            return Err(StoreError::Busy { phase: "reading the head generation" });
+        }
         let head = self.core.head_file().share();
         // `Effect::Stat` always resolves `head` by path (`OP_STATX` on Linux `io_uring`), whereas
         // `Effect::Read` may read from a kept descriptor in `Uring::names` if `head` was
@@ -1282,8 +1305,8 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
                     Done::Failed(error) | Done::Broken { error, .. } => {
                         stat_error.get_or_insert(StoreError::Io { doing: "reading the head generation", file: StoreFile::Head, error: error.0 });
                     }
-                    _ => {
-                        stat_error.get_or_insert(StoreError::Other { what: "unexpected completion while reading the head generation" });
+                    other => {
+                        stat_error.get_or_insert(StoreError::Io { doing: "stating the head", file: StoreFile::Head, error: format!("unexpected completion {}", other.kind()) });
                     }
                 }
             } else if completion.tag == read_tag {
@@ -1292,8 +1315,8 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
                     Done::Failed(error) | Done::Broken { error, .. } => {
                         read_error.get_or_insert(StoreError::Io { doing: "reading the head generation", file: StoreFile::Head, error: error.0 });
                     }
-                    _ => {
-                        read_error.get_or_insert(StoreError::Other { what: "unexpected completion while reading the head generation" });
+                    other => {
+                        read_error.get_or_insert(StoreError::Io { doing: "reading the head generation", file: StoreFile::Head, error: format!("unexpected completion {}", other.kind()) });
                     }
                 }
             }
@@ -1301,7 +1324,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         if let Some(error) = stat_error {
             return Err(error);
         }
-        let Some(Some((dev, ino))) = head_stat else {
+        let Some((dev, ino)) = head_stat.ok_or(StoreError::Unfinished { what: "stating the head" })? else {
             return Ok(None);
         };
         if let Some(error) = read_error {
@@ -1403,8 +1426,21 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         self.map_all_for_maintenance()?;
         let alloc = self.core.alloc().clone();
         let mut missing: Vec<RecordRef, &A> = Vec::with_capacity_in(keys.len(), &alloc);
-        missing.extend(keys.iter().filter(|it| self.core.get_in(&[namespace], &Key(it.key)).is_none()).copied());
-        missing.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        for ask in keys {
+            match self.core.get_in(&[namespace], &Key(ask.key)) {
+                None => missing.push(*ask),
+                Some(got) if got.tag != ask.tag => return Err(StoreError::TwoValues(TwoValues {
+                    key: ask.key, tag: ask.tag, len: None, held_tag: got.tag, held_len: got.bytes.len().widen_to::<u64>(),
+                    held: if self.core.held_get(namespace, &Key(ask.key)).is_some() { Holder::ThisProcess } else { Holder::Committed },
+                    differs_at: None,
+                })),
+                Some(_) => {}
+            }
+        }
+        missing.sort_unstable_by_key(|it| (it.key, it.tag.0));
+        if missing.windows(2).any(|pair| pair[0].key == pair[1].key && pair[0].tag != pair[1].tag) {
+            return Err(StoreError::Other { what: "one fetch requested different record kinds under the same key" });
+        }
         missing.dedup_by(|a, b| a.key == b.key);
         if missing.is_empty() {
             drop(missing);
@@ -1430,13 +1466,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         self.map_all_for_maintenance()?;
         let mut adopted = Vec::with_capacity_in(wanted.len(), self.core.alloc().clone());
         let mut ids = Vec::with_capacity_in(wanted.len(), self.core.alloc().clone());
-        // Requests run one at a time. The head and extent operations own offsets 0..=4.
-        // A custom PlainConfig can relocate the core's entire tag range over this pair.
-        let first = if self.core.owns(EffectTag(OWN_TAGS + 5)) || self.core.owns(EffectTag(OWN_TAGS + 6)) {
-            5
-        } else {
-            OWN_TAGS + 5
-        };
+        let first = self.driver_tags() + 5;
         let write_tag = EffectTag(first);
         let barrier_tag = EffectTag(first + 1);
         let staged = wanted.iter().try_for_each(|want| {
@@ -1448,8 +1478,15 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
             verifier.verify(&statement, want).map_err(|why| StoreError::Refused { segment, why })?;
             // The length is the reference's, checked by its constructor against the most a
             // segment is: nothing past it is ever allocated.
-            let mut bytes: Vec<u8> = Vec::with_capacity_in(want.size() as usize, Global);
-            bytes.resize(want.size() as usize, 0);
+            let len = usize::try_from(want.size()).map_err(|_| StoreError::Layout {
+                segment, what: "a fetched segment does not fit the address space", at: want.size(),
+            })?;
+            let mut bytes = Vec::new_in(Global);
+            bytes.try_reserve_exact(len).map_err(|e| StoreError::Io {
+                doing: "allocating a fetched segment", file: StoreFile::Segment { id: format::segment_id(&segment.0) },
+                error: format!("{len} bytes: {e}"),
+            })?;
+            bytes.resize(len, 0);
             source.fetch_into(want, 0..want.size(), &mut bytes)?;
             let described = format::check_segment(&bytes)?;
             if described.digest != segment.0 {
@@ -1457,6 +1494,9 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
             }
             if described.namespace != namespace {
                 return Err(StoreError::Namespace { found: described.namespace, wanted: namespace });
+            }
+            if described.count != statement.records || described.count != want.count() || described.index_at != want.index_at() {
+                return Err(StoreError::Layout { segment, what: "the fetched index disagrees with its reference or signed record count", at: described.index_at });
             }
             let mut seg = Segment::of(&described, want.size());
             seg.temperature = format::temperature(&bytes);
@@ -1798,6 +1838,41 @@ mod sota10_commit_floor_tests {
 
     fn test_key(n: u32) -> Key {
         Key(ContentId::of("sota10 commit floor test key", &n.to_le_bytes()))
+    }
+
+    #[test]
+    fn relocated_plain_tags_cannot_consume_the_driver_head_probe() {
+        let root = test_root();
+        for tags in [OWN_TAGS, OWN_TAGS + 1, OWN_TAGS - TAGS + 1] {
+            let mut cfg = make_cfg(1, 1, true, Liveness::Everything, u64::MAX, &root);
+            cfg.tags = tags;
+            let sim = Sim::new(19, Faults::default());
+            let mut store = Driven::with(sim, Path::new("/sim"), cfg, &root).expect("open");
+            store.put(test_key(1), Namespace::LOCAL, TAG, b"payload").expect("put");
+            let generation = store.commit_with(&[]).expect("commit").generation;
+            assert_eq!(store.head_generation_on_disk().expect("probe"), generation);
+        }
+    }
+
+    #[test]
+    fn fetch_cannot_hide_a_conflicting_kind_as_a_hit_or_duplicate() {
+        let root = test_root();
+        let cfg = make_cfg(1, 1, true, Liveness::Everything, u64::MAX, &root);
+        let mut store = Driven::with(Sim::new(19, Faults::default()), Path::new("/sim"), cfg, &root).expect("open");
+        let key = test_key(1);
+        let asks = [RecordRef { key: key.0, tag: TAG }, RecordRef { key: key.0, tag: Tag(2) }];
+        let mut source = blaze_keyed::store::NoSource;
+        struct Unexpected;
+        impl Verifier for Unexpected {
+            fn verify(&self, _: &Statement, _: &SegmentRef) -> Result<(), Refused> {
+                panic!("a conflicting request must fail before verification")
+            }
+        }
+        let verifier = Unexpected;
+        assert!(matches!(store.fetch_missing(&mut source, &verifier, Namespace::LOCAL, &asks), Err(StoreError::Other { .. })));
+        store.put(key, Namespace::LOCAL, TAG, b"value").expect("put");
+        store.commit_with(&[]).expect("commit");
+        assert!(matches!(store.fetch_missing(&mut source, &verifier, Namespace::LOCAL, &asks), Err(StoreError::TwoValues(_))));
     }
 
     fn fill_payload(n: u32, dst: &mut [u8]) {

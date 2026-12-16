@@ -266,10 +266,7 @@ fn next_step(w: &mut World<'_>, p: &mut Proc<'_>) {
             }
             // One commit a process: its count is this commit's.
             w.carried += p.store.carried();
-            if let Some(slice) = p.store.take_sliced()
-                && slice.segments > 0
-                && !slice.aborted
-            {
+            if p.store.take_sliced().is_some_and(|slice| slice.segments > 0 && !slice.aborted) {
                 w.slices += 1;
             }
             p.step = Step::Done;

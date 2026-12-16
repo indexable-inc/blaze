@@ -617,8 +617,7 @@ fn gc_reclaims_dead_gen_preserves_shared_and_planted_bug_controls() {
             assert_eq!(store.registry().physical_slab_bytes(), slab_before);
         }
 
-        // --- Planted-Bug Control #2 (Completeness control): omitting dead unshared `v1_only`
-        //     from `dead_records` proves our oracle catches leaked unshared records! ---
+        // Omitting the last owner's unshared record must abort before mutation.
         let plan = LinearGuard::new(
             store.plan_gc(&alloc, GcPolicy::strict()).expect("plan gc"),
             |p| p.free(&alloc),
@@ -628,8 +627,6 @@ fn gc_reclaims_dead_gen_preserves_shared_and_planted_bug_controls() {
         assert_eq!(plan.dead_records.as_slice(), &[v1_rec_hash]);
         assert_eq!(plan.reclaimable_bytes, 1500);
 
-        // First apply a planted-bug plan that drops dead_generations & dead_apps but "forgets"
-        // to reclaim `dead_records`.
         {
             let mut buggy_gens = LinearGuard::new(Vec::new(), |v| v.drop_with(handle));
             with alloc = handle { buggy_gens.try_push(g1).expect("push"); }
@@ -651,21 +648,17 @@ fn gc_reclaims_dead_gen_preserves_shared_and_planted_bug_controls() {
                 },
                 |p| p.free(&alloc),
             );
-            let partial = store.apply_gc(&alloc, &buggy_plan).expect("apply buggy plan");
-            assert_eq!(partial.reclaimed_records, 0);
-            // Oracle check catches the leaked unshared record immediately!
-            let leaked = LinearGuard::new(
-                store.plan_gc(&alloc, GcPolicy::strict()).expect("detect leak"),
-                |p| p.free(&alloc),
+            let before = LinearGuard::new(store.encode_wire(&alloc).expect("before"), |e| e.free(&alloc));
+            assert_eq!(
+                store.apply_gc(&alloc, &buggy_plan),
+                Err(ProfileError::WireOrphanPage { record_hash: v1_rec_hash })
             );
-            assert_eq!(leaked.dead_records.as_slice(), &[v1_rec_hash]);
-            assert_eq!(leaked.reclaimable_bytes, 1500);
-
-            // Now run real GC to reclaim the leaked unshared `v1_only` record!
-            let report = store.apply_gc(&alloc, &leaked).expect("reclaim dead record");
-            assert_eq!(report.reclaimed_records, 1);
-            assert_eq!(report.reclaimed_bytes, 1500);
+            let after = LinearGuard::new(store.encode_wire(&alloc).expect("after"), |e| e.free(&alloc));
+            assert_eq!(before.as_bytes(), after.as_bytes());
         }
+        let report = store.apply_gc(&alloc, &plan).expect("apply complete plan");
+        assert_eq!(report.reclaimed_records, 1);
+        assert_eq!(report.reclaimed_bytes, 1500);
 
         // Physical slab shrank by EXACTLY `v1_only` (1500 bytes)!
         assert_eq!(store.registry().physical_slab_bytes(), slab_before - 1500);
@@ -708,6 +701,37 @@ fn gc_reclaims_dead_gen_preserves_shared_and_planted_bug_controls() {
         assert_eq!(rep2.reclaimed_bytes, 1800);
         assert_eq!(store.registry().lookup_page(&bstd_hash), Some(bstd_page_id));
         assert_gc_oracle(&alloc, &store, GcPolicy::strict());
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn stale_gc_plan_cannot_orphan_a_previously_shared_page() {
+    let counting = Counting::new(heap().alloc());
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let mut store = LinearGuard::new(ProfileStore::new(), |s| s.free(&alloc));
+        let shared = make_record(b"shared", b"", TARGET_CHIP, b"code");
+        let record_hash = compute_code_record_hash(shared.identity);
+        let a = store.install_app(&alloc, "a", TARGET_TRIPLE, &[shared]).expect("install a");
+        let b = store.install_app(&alloc, "b", TARGET_TRIPLE, &[shared]).expect("install b");
+        store.pin_directory(&alloc, "/work", "cmd", a).expect("pin a");
+        let stale = LinearGuard::new(
+            store.plan_gc(&alloc, GcPolicy::strict()).expect("plan to remove b"),
+            |p| p.free(&alloc),
+        );
+        assert_eq!(stale.dead_apps.as_slice(), &[b]);
+        assert!(stale.dead_records.is_empty());
+        store.pin_directory(&alloc, "/work", "cmd", b).expect("replace pin");
+        let fresh = LinearGuard::new(
+            store.plan_gc(&alloc, GcPolicy::strict()).expect("plan to remove a"),
+            |p| p.free(&alloc),
+        );
+        assert_eq!(store.apply_gc(&alloc, &fresh).expect("remove a").reclaimed_apps, 1);
+        assert!(store.unpin_directory(&alloc, "/work", "cmd").expect("unpin b"));
+        assert_eq!(store.apply_gc(&alloc, &stale), Err(ProfileError::WireOrphanPage { record_hash }));
+        assert!(store.registry().contains_app(&b));
+        store.encode_wire(&alloc).expect("still encodable").free(&alloc);
     });
     counting.assert_empty();
 }
@@ -1064,6 +1088,72 @@ fn wrap_wire_body(body: &[u8], payload: Option<&[u8]>) -> CompactVec<u8> using a
         wire.try_extend_from_slice(bytes).expect("payload");
     }
     LinearGuard::dismiss(wire)
+}
+
+#[test]
+fn impossible_wire_sizes_fail_before_allocating() {
+    let counting = Counting::new(heap().alloc());
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let reject = |wire: &[u8], expected: ProfileError| {
+            let before = counting.allocations();
+            match ProfileStore::decode_wire(&alloc, wire) {
+                Err(error) => assert_eq!(error, expected),
+                Ok(decoded) => {
+                    decoded.free(&alloc);
+                    panic!("accepted impossible profile sizes");
+                }
+            }
+            assert_eq!(counting.allocations(), before);
+        };
+        let erased = Erased::new(alloc.alloc());
+        let handle = erased.handle();
+        with alloc = handle {
+            // 64 individually legal extents total one byte more than the u32 slab.
+            // Only the authenticated prefix is needed to prove the overflow.
+            let mut extent = ExtentRef::new(ExtentKind::Executable, STORE_EXTENT_ALIGNMENT, b"x");
+            extent.len = u64::try_from(crate::MAX_WIRE_PAYLOAD_BYTES).expect("payload cap");
+            let entry = ExtentEntry { extent, startup: true }.encode();
+            let body = [0u8; 64 * 180];
+            let mut wire = LinearGuard::new(CompactVec::new(), |v| v.drop_with(handle));
+            wire.try_extend_from_slice(&[0; MANIFEST_HEADER_LEN]).expect("header space");
+            wire.try_extend_from_slice(&body).expect("page space");
+            let table_start = wire.len();
+            for _ in 0..64 {
+                wire.try_extend_from_slice(&entry).expect("extent");
+            }
+            let header = UnifiedExtentManifest::encode(
+                ExtentManifestMode::ProfileGraph, ManifestRole::Profile,
+                &body, &wire.as_slice()[table_start..],
+            ).expect("authenticate sizes");
+            wire.as_mut_slice()[..MANIFEST_HEADER_LEN].copy_from_slice(&header);
+            reject(wire.as_slice(), ProfileError::SlabOverflow);
+
+            // One app with two references and no pages, despite room for both hashes.
+            let mut app = [0u8; 50 + 64];
+            app[0] = 1;
+            app[36] = 1;
+            app[40] = b'a';
+            app[41] = 1;
+            app[45] = b't';
+            app[46] = 2;
+            let refs = LinearGuard::new(wrap_wire_body(&app, None), |v| v.drop_with(handle));
+            reject(refs.as_slice(), ProfileError::WireLimitExceeded);
+
+            // With no parent the sole change needs a hash, even though a removal fits.
+            let mut generation = [0u8; 24 + 53 + 6 + 4];
+            generation[4] = 2;
+            generation[12] = 1;
+            generation[20] = 1;
+            generation[24] = 1;
+            generation[73] = 1;
+            generation[77] = 1;
+            generation[81] = b'x';
+            let changes = LinearGuard::new(wrap_wire_body(&generation, None), |v| v.drop_with(handle));
+            reject(changes.as_slice(), ProfileError::WireTruncated);
+        }
+    });
+    counting.assert_empty();
 }
 
 #[test]

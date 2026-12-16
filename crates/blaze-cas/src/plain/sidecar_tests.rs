@@ -975,11 +975,11 @@ fn out_of_lock_sidecar_compaction_crash_safety_and_unsealed_housekeeping() {
         for _ in 0..20_000u32 {
             if !paused_for_writer {
                 for eff in ceffects.iter() {
-                    if let Effect::WriteUnsynced { file, .. } = eff
-                        && file.as_str().contains("ribbon-tmp-")
-                    {
-                        assert!(!comp.holds_flip_lock());
-                        staged_file = Some(file.share());
+                    if let Effect::WriteUnsynced { file, .. } = eff {
+                        if file.as_str().contains("ribbon-tmp-") {
+                            assert!(!comp.holds_flip_lock());
+                            staged_file = Some(file.share());
+                        }
                     }
                 }
             }

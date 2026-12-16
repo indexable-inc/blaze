@@ -455,9 +455,13 @@ impl<'a> RePgmView<'a> {
         0..0
     }
 
-    /// Exact insertion rank in the same keys used to build this image.
+    /// Exact insertion rank in sorted keys. Only a matching model guarantees a narrow search.
     pub fn lower_bound(&self, keys: &[u64], key: u64) -> usize {
         let Range { start, end } = self.predict_range(key);
+        // A checksum proves neither that the slope fits nor that this is the indexed slice.
+        // Exclude a prefix or suffix only when its boundary proves it cannot contain the rank.
+        let start = if start > 0 && keys.get(start - 1).is_some_and(|&v| v < key) { start } else { 0 };
+        let end = if keys.get(end).is_some_and(|&v| v >= key) { end } else { keys.len() };
         start + keys[start..end].partition_point(|&value| value < key)
     }
 
@@ -604,6 +608,16 @@ mod tests {
         assert_ne!(u32_at(&bytes, rise), 0);
         bytes[rise..rise + 4].fill(0);
         assert!(matches!(RePgmView::from_bytes(&bytes), Err(Error::InvalidChecksum)));
+
+        let integrity = checksum(&bytes);
+        bytes[CHECKSUM_AT..HEADER].copy_from_slice(&integrity.to_le_bytes());
+        let flat = RePgmView::from_bytes(&bytes).expect("structurally valid line");
+        assert_eq!(flat.get(&keys, &keys, 2), Some(&2));
+        assert_eq!(flat.rank(&keys, 3), keys.len());
+
+        let view = image.as_view();
+        assert_eq!(view.lower_bound(&keys[..1], 2), 1);
+        assert_eq!(view.lower_bound(&[2, 3, 4], 2), 0);
     }
 
     // Independent feasibility oracle: intersect every pair's slope interval.

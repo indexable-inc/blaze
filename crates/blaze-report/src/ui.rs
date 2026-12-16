@@ -175,7 +175,8 @@ impl Theme {
         Theme {
             depth: if caps.color { Depth::True } else { Depth::None },
             ground: Ground::Dark,
-            width: caps.width.map_or(88, usize::from).min(120),
+            // Some terminals report zero before the first resize. Keep notices visible.
+            width: caps.width.filter(|&cols| cols != 0).map_or(Self::PLAIN.width, usize::from).min(120),
         }
     }
 
@@ -213,7 +214,9 @@ impl Theme {
         out.push_str(&header);
         out.push('\n');
 
-        let max_left = items.iter().map(|(l, _)| visible_width(l)).max().unwrap_or(0);
+        // A single overlong path must not add its length in spaces to every other row.
+        let max_left = items.iter().map(|(l, _)| visible_width(l))
+            .filter(|&cols| cols <= self.width.saturating_sub(6)).max().unwrap_or(0);
         let gutter = self.paint(Token::Dim, "│");
         for (idx, (left, right)) in items.iter().enumerate() {
             let branch = if idx + 1 == items.len() && action.is_none() {
@@ -288,11 +291,15 @@ impl Theme {
         }
         let mut widths = vec![0usize; cols];
         for (c, h) in headers.iter().enumerate() {
-            widths[c] = visible_width(h);
+            widths[c] = visible_width(h).min(self.width);
         }
         for row in rows {
             for (c, cell) in row.iter().take(cols).enumerate() {
-                widths[c] = widths[c].max(visible_width(cell));
+                let width = visible_width(cell);
+                // Keep outliers whole without padding every row to their size.
+                if width <= self.width {
+                    widths[c] = widths[c].max(width);
+                }
             }
         }
         let mut out = String::new();
@@ -409,7 +416,8 @@ pub fn render_run_history(theme: &Theme, runs: &[RunRecord]) -> String {
             let tok = if r.duration_ns <= prev { Token::Success } else { Token::Failure };
             theme.paint(tok, &text)
         };
-        let cache = format!("{}% ({}/{})", r.cache_hit_pct(), r.cached, r.compiled + r.cached);
+        let total = u64::from(r.compiled) + u64::from(r.cached);
+        let cache = format!("{}% ({}/{total})", r.cache_hit_pct(), r.cached);
         let rate = if r.bytes_processed > 0 {
             fmt_rate_per_core(r.bytes_processed, r.duration_ns, r.cores)
         } else {

@@ -24,7 +24,7 @@ use core::hash::{Hash, Hasher as CoreHasher};
 use blaze_hash::{BuildKeyHasher, UnmanagedMap};
 use blaze_ids::extent::{ExtentGraphManifest, ExtentKind, ExtentRef};
 use blaze_own::{
-    Alloc, Brand, BrandedAlloc, DropWith, Erased, LinearGuard, cap::{CompactVec, String},
+    Alloc, Brand, BrandedAlloc, DropWith, Erased, LinearGuard, UnmanagedBitCol, cap::{CompactVec, String},
     replace_linear, swap_linear,
 };
 
@@ -311,6 +311,33 @@ impl Frontier {
         self.stack[self.len] = branch.children[1];
         self.stack[self.len + 1] = branch.children[0];
         self.len += 2;
+    }
+
+    // Reuse one traversal stack across roots. The caller's mark table
+    // determines which subtrees have already been exhausted.
+    fn visit_leaves(
+        &mut self,
+        root: Option<usize>,
+        nodes: &[Node],
+        mut first_visit: impl FnMut(usize) -> bool,
+        mut visit: impl FnMut(usize) -> Result<(), ProfileError>,
+    ) -> Result<(), ProfileError> {
+        debug_assert_eq!(self.len, 0);
+        if let Some(i) = root {
+            self.stack[0] = i;
+            self.len = 1;
+        }
+        while let Some(i) = self.top() {
+            self.pop();
+            if first_visit(i) {
+                if let Some(branch) = nodes[i].branch {
+                    self.descend(branch);
+                } else {
+                    visit(nodes[i].first)?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -612,6 +639,39 @@ impl<'id> GenerationLog<'id> {
     /// Surviving generations in strictly increasing id order.
     pub fn generations(&self) -> impl ExactSizeIterator<Item = Generation<'_, 'id>> {
         self.generations.as_slice().iter().map(|g| self.view(*g))
+    }
+
+    /// Visit shared bindings once across all retained snapshots. A long run of
+    /// pinned, single-command edits can otherwise rescan the same tree per edit.
+    pub(crate) fn visit_apps<A: Allocator>(
+        &self,
+        alloc: &BrandedAlloc<'id, A>,
+        retain: impl Fn(GenerationId) -> bool,
+        mut visit: impl FnMut(AppHash) -> Result<(), ProfileError>,
+    ) -> Result<(), ProfileError> {
+        let mut seen = LinearGuard::new(
+            UnmanagedBitCol::try_from_elem_in(alloc, false, self.nodes.len())?,
+            |bits| bits.free(alloc),
+        );
+        let mut stack = Frontier::new(None);
+        for snapshot in self.generations.as_slice() {
+            if retain(snapshot.id) {
+                stack.visit_leaves(
+                    snapshot.root,
+                    self.nodes.as_slice(),
+                    |i| {
+                        let marked = seen.get(i).expect("node index in generation pool");
+                        seen.set(i, true);
+                        !marked
+                    },
+                    |leaf| visit(self.leaves.as_slice()[leaf].app_hash),
+                )?;
+            }
+        }
+        for pin in self.directory_pins() {
+            visit(pin.app_hash)?;
+        }
+        Ok(())
     }
 
     fn parent_root(&self, parent: Option<GenerationId>) -> Option<usize> {
@@ -1156,6 +1216,7 @@ impl<'id> GenerationLog<'id> {
             leaves.try_push(None::<usize>)?;
         }
         let mut removed = 0;
+        let mut stack = Frontier::new(None);
         for &g in self.generations.as_slice() {
             if dead_set.contains_key(&g.id) {
                 removed += 1;
@@ -1163,20 +1224,15 @@ impl<'id> GenerationLog<'id> {
             }
             index.try_insert(brand, g.id, survivors.len()).map_err(|_| ProfileError::AllocFailed)?;
             survivors.try_push(g)?;
-            let mut stack = Frontier::new(g.root);
-            while let Some(i) = stack.top() {
-                stack.pop();
-                if nodes.as_slice()[i].is_some() {
-                    continue;
-                }
-                nodes.as_mut_slice()[i] = Some(i);
-                let node = self.nodes.as_slice()[i];
-                if let Some(branch) = node.branch {
-                    stack.descend(branch);
-                } else {
-                    leaves.as_mut_slice()[node.first] = Some(node.first);
-                }
-            }
+            stack.visit_leaves(
+                g.root,
+                self.nodes.as_slice(),
+                |i| nodes.as_mut_slice()[i].replace(i).is_none(),
+                |leaf| {
+                    leaves.as_mut_slice()[leaf] = Some(leaf);
+                    Ok(())
+                },
+            )?;
         }
 
         // Compact in place. Every live edge maps to another marked slot.
@@ -1361,6 +1417,12 @@ fn radix_paths_share_siblings_and_authenticate_canonical_prefixes() {
         // Only the root and the high-bit leaf change. All ASCII keys share a subtree.
         assert_eq!(log.nodes.len(), count + 2);
         assert_eq!(log.leaves.len(), names.len() + 1);
+        let mut visited = 0;
+        log.visit_apps(&alloc, |_| true, |_| {
+            visited += 1;
+            Ok(())
+        }).expect("visit shared leaves");
+        assert_eq!(visited, names.len() + 1);
         assert_eq!(log.get_generation(base).expect("base").lookup("é"), Some(a));
         let replaced = log.active_generation().expect("replacement");
         assert_ne!(digest, replaced.root_hash);

@@ -109,8 +109,6 @@ pub(crate) struct Cell<'t> {
     pub(crate) class: Class,
     pub(crate) diff: Diff,
     pub(crate) ink: Ink,
-    /// Which mark of the frame inked it last (an index), for placing that mark's label.
-    pub(crate) mark: u32,
 }
 
 impl Cell<'_> {
@@ -216,13 +214,13 @@ pub(crate) fn push_cells<'t>(
     unicode: bool,
     plant: Plant,
 ) -> u32 using alloc: Alloc<'_> {
-    let at_byte = |offset: usize| if base == u32::MAX { u32::MAX } else { base + offset as u32 };
+    let at_byte = |offset: usize| base.saturating_add(u32::try_from(offset).unwrap_or(u32::MAX));
     let push = |cells: &mut Vec<Cell<'t>>, col: &mut u32, byte: u32, show: Show<'t>, width: u32, class: Class| {
-        cells.push(Cell { byte, col: *col, width, show, class, diff, ink: Ink::None, mark: u32::MAX });
-        *col += match plant {
+        cells.push(Cell { byte, col: *col, width, show, class, diff, ink: Ink::None });
+        *col = col.saturating_add(match plant {
             Plant::WideOffByOne if width == 2 => 1,
-            _ => width,
-        };
+            Plant::Clean | Plant::LoudNames | Plant::WideOffByOne => width,
+        });
     };
     let mut done = 0;
     while done < bytes.len() {
@@ -273,18 +271,18 @@ pub(crate) fn push_cells<'t>(
 
 /// The width `text` takes once drawn safely: what [`push_cells`] would make of it.
 pub(crate) fn safe_width(text: &str, unicode: bool) -> u32 {
-    let mut width = 0;
+    let mut width = 0u32;
     for cluster in blaze_unicode::graphemes(text) {
         if cluster.chars().any(needs_escape) || cluster.contains('\t') {
             for c in cluster.chars() {
-                width += match c {
+                width = width.saturating_add(match c {
                     '\t' => 1,
                     c if needs_escape(c) => escape(c, unicode).2,
                     c => blaze_unicode::char_width(c).unwrap_or(1) as u32,
-                };
+                });
             }
         } else {
-            width += blaze_unicode::str_width(cluster) as u32;
+            width = width.saturating_add(blaze_unicode::str_width(cluster) as u32);
         }
     }
     width
@@ -475,7 +473,7 @@ impl<'o, 'a> Pen<'o, 'a> {
     pub(crate) fn put(&mut self, style: Style, text: &str, width: u32) {
         self.style(style);
         self.out.str(text);
-        self.cols += width;
+        self.cols = self.cols.saturating_add(width);
     }
 
     /// `text` from anywhere (a path, a label, a name): each control a stand-in.
@@ -484,20 +482,20 @@ impl<'o, 'a> Pen<'o, 'a> {
         for cluster in blaze_unicode::graphemes(text) {
             if !cluster.contains('\t') && !cluster.chars().any(needs_escape) {
                 self.out.str(cluster);
-                self.cols += blaze_unicode::str_width(cluster) as u32;
+                self.cols = self.cols.saturating_add(blaze_unicode::str_width(cluster) as u32);
                 continue;
             }
             for c in cluster.chars() {
                 if c == '\t' {
                     self.out.char(' ');
-                    self.cols += 1;
+                    self.cols = self.cols.saturating_add(1);
                 } else if needs_escape(c) {
                     let (buf, len, width) = escape(c, self.caps.unicode);
                     self.out.str(core::str::from_utf8(&buf[..usize::from(len)]).unwrap_or("?"));
-                    self.cols += width;
+                    self.cols = self.cols.saturating_add(width);
                 } else {
                     self.out.char(c);
-                    self.cols += blaze_unicode::char_width(c).unwrap_or(1) as u32;
+                    self.cols = self.cols.saturating_add(blaze_unicode::char_width(c).unwrap_or(1) as u32);
                 }
             }
         }
@@ -555,7 +553,7 @@ impl<'o, 'a> Pen<'o, 'a> {
         let mut rendered = Buffer::new(alloc);
         Pen::new(&mut rendered, self.caps).inline_rich(text, plain, code);
         let width = usize::from(self.caps.width.max(1));
-        let indent = (self.cols + padding) as usize;
+        let indent = self.cols.saturating_add(padding) as usize;
         let room = width.saturating_sub(indent);
         let rest = word_room(&rendered, room, width);
         let mut first = true;
@@ -616,7 +614,7 @@ impl<'o, 'a> Pen<'o, 'a> {
             self.style(Style::PLAIN);
         }
         self.out.repeat(' ', n as usize);
-        self.cols += n;
+        self.cols = self.cols.saturating_add(n);
     }
 
     /// The end of the line: styles reset, a line feed.
@@ -736,8 +734,9 @@ pub(crate) fn styled_rows(
     let mut room = first.max(1);
     // A long first prefix can leave less space than the hanging indent. Move the
     // entire first word down when it fits there instead of cutting it at the prefix.
-    if room < rest
-        && plain.split_whitespace().next().is_some_and(|word| (room + 1..=rest).contains(&blaze_unicode::str_width(word)))
+    if (first == 0 && !plain.is_empty())
+        || (room < rest
+            && plain.split_whitespace().next().is_some_and(|word| (room + 1..=rest).contains(&blaze_unicode::str_width(word))))
     {
         emit("", 0);
         room = rest;
@@ -749,6 +748,11 @@ pub(crate) fn styled_rows(
         line.clear();
         line.push_str(link);
         line.push_str(&active);
+        // Preserve every control on its original row. Cap only replay, otherwise
+        // an arbitrary SGR history or OSC payload multiplies by the row count.
+        const MAX_STYLE: usize = 256;
+        const MAX_LINK: usize = 4096;
+        let mut replay_style = true;
         let mut at = start;
         while let Some(&(offset, seq)) = escapes.peek() {
             if offset >= end && !last {
@@ -763,20 +767,29 @@ pub(crate) fn styled_rows(
                 let reset = matches!(seq, "\x1b[m" | "\x1b[0m");
                 if reset || seq.starts_with("\x1b[0;") {
                     active.clear();
+                    replay_style = true;
                 }
-                if !reset {
-                    active.push_str(seq);
+                if !reset && replay_style {
+                    if active.len() + seq.len() <= MAX_STYLE {
+                        active.push_str(seq);
+                    } else {
+                        active.clear();
+                        replay_style = false;
+                    }
                 }
             } else if let Some((_, uri)) = seq.strip_prefix("\x1b]8;").and_then(|payload| payload.split_once(';')) {
                 link = if matches!(uri, "\x07" | "\x1b\\") { "" } else { seq };
             }
         }
         line.push_str(&plain[at..end]);
-        if !active.is_empty() {
+        if !active.is_empty() || !replay_style {
             line.push_str("\x1b[0m");
         }
         if !link.is_empty() {
             line.push_str("\x1b]8;;\x1b\\");
+            if link.len() > MAX_LINK {
+                link = "";
+            }
         }
         if len > 0 || last {
             let cells = &plain[start..end];
@@ -809,4 +822,25 @@ pub(crate) fn styled_rows(
     active.free();
     controls.free();
     plain.free();
+}
+
+#[test]
+fn wrapping_bounds_control_replay_and_honours_a_full_prefix() {
+    let mut text = "\x1b[31m".repeat(100);
+    text.push_str("\x1b]8;;");
+    text.push_str(&"a".repeat(5000));
+    text.push_str("\x07xy");
+    with alloc = blaze_own::testing::heap().alloc() {
+        let mut row = 0;
+        styled_rows(&text, 0, 1, |line, cols| {
+            match row {
+                0 => assert_eq!((line, cols), ("", 0)),
+                1 => assert!(line.ends_with("x\x1b[0m\x1b]8;;\x1b\\")),
+                2 => assert_eq!((line, cols), ("y", 1)),
+                _ => panic!("extra row"),
+            }
+            row += 1;
+        });
+        assert_eq!(row, 3);
+    }
 }

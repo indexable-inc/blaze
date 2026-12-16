@@ -31,8 +31,6 @@ pub const MAX_WIRE_APPS: usize = 250_000;
 pub const MAX_WIRE_REFS_PER_APP: usize = 1_000_000;
 pub const MAX_WIRE_GENERATIONS: usize = 1_000_000;
 pub const MAX_WIRE_BINDINGS_PER_GEN: usize = 250_000;
-// Disjoint parent and child command sets require one removal and one insertion per slot.
-const MAX_WIRE_CHANGES: usize = 2 * MAX_WIRE_BINDINGS_PER_GEN;
 pub const MAX_WIRE_DIR_PINS: usize = 250_000;
 
 /// Minimum wire byte footprint per record/entry used to reject inflated counts before allocation.
@@ -471,13 +469,21 @@ fn decode<'id, A: Allocator>(
     let mut cur = Cursor::new(manifest.contract);
     cur.check_count_fits(page_count, MIN_PAGE_WIRE_BYTES)?;
     let mut payloads = Cursor::new(&wire[header.prefix_len..]);
+    // Every payload offset and the final slab length must fit u32. Check the
+    // sum here, before copying or hashing any of the individual payloads.
     let mut expected = 0usize;
     for entry in manifest.entries() {
         let len = usize::try_from(entry.extent.len).map_err(|_| ProfileError::WireLimitExceeded)?;
+        if len == 0 {
+            return Err(ProfileError::EmptyCodeRecord);
+        }
         if len > MAX_WIRE_PAYLOAD_BYTES {
             return Err(ProfileError::WireLimitExceeded);
         }
-        expected = expected.checked_add(len).ok_or(ProfileError::WireLimitExceeded)?;
+        expected = expected.checked_add(len).ok_or(ProfileError::SlabOverflow)?;
+    }
+    if u32::try_from(expected).is_err() {
+        return Err(ProfileError::SlabOverflow);
     }
     if expected > payloads.remaining() {
         return Err(ProfileError::WireTruncated);
@@ -550,7 +556,8 @@ fn decode<'id, A: Allocator>(
         let target_triple = cur.read_str(MAX_NAME_LEN)?;
         let ref_count =
             usize::try_from(cur.read_u32()?).map_err(|_| ProfileError::WireLimitExceeded)?;
-        if ref_count > MAX_WIRE_REFS_PER_APP {
+        // A manifest may reference each distinct page at most once.
+        if ref_count > MAX_WIRE_REFS_PER_APP || ref_count > page_count {
             return Err(ProfileError::WireLimitExceeded);
         }
         cur.check_count_fits(ref_count, MIN_REF_WIRE_BYTES)?;
@@ -603,10 +610,19 @@ fn decode<'id, A: Allocator>(
         let root_hash = GenerationHash::from_bytes(cur.read_hash32()?);
         let change_count =
             usize::try_from(cur.read_u32()?).map_err(|_| ProfileError::WireLimitExceeded)?;
-        if change_count > MAX_WIRE_CHANGES {
+        // Only inherited bindings can be removed. A pruned parent, like an
+        // absent one, contributes no bindings to the replay.
+        let inherited = parent.and_then(|pid| log.get_generation(pid))
+            .map_or(0, |generation| generation.bindings.len());
+        if change_count > inherited + MAX_WIRE_BINDINGS_PER_GEN {
             return Err(ProfileError::WireLimitExceeded);
         }
-        cur.check_count_fits(change_count, MIN_CHANGE_WIRE_BYTES)?;
+        // Every change beyond that removal budget must include an AppHash.
+        let required = change_count * MIN_CHANGE_WIRE_BYTES
+            + change_count.saturating_sub(inherited) * 32;
+        if cur.remaining() < required {
+            return Err(ProfileError::WireTruncated);
+        }
 
         let mut changes = LinearGuard::new(
             CompactVec::try_with_capacity(change_count)?,

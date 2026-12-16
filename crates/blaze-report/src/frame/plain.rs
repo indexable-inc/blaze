@@ -100,14 +100,30 @@ impl core::error::Error for PlainError {}
 /// What a fix replaces: the text under it, checked to be text.
 fn replaced<'t>(text: &'t [u8], edit: &Edit<'_>) -> Result<&'t str, PlainError> {
     let bad = PlainError::OutOfText { start: edit.start, end: edit.end, len: text.len() };
-    let bytes = text.get(edit.start as usize..edit.end as usize).ok_or(bad)?;
+    let start = edit.start as usize;
+    let bytes = text.get(start..edit.end as usize).ok_or(bad)?;
+    // An empty slice is valid UTF-8 even inside a scalar. Check only the possible
+    // crossing scalar, since unrelated bytes in the file may be malformed.
+    if bytes.is_empty() && matches!(text.get(start), Some(0x80..=0xbf)) {
+        for lead in start.saturating_sub(3)..start {
+            let len = match text[lead] {
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf4 => 4,
+                _ => 0,
+            };
+            if lead + len > start && text.get(lead..lead + len).is_some_and(|s| core::str::from_utf8(s).is_ok()) {
+                return Err(bad);
+            }
+        }
+    }
     core::str::from_utf8(bytes).map_err(|_| bad)
 }
 
 /// `text` with every control character a space: a plain line stays one line.
 fn plain_str(out: &mut impl Put, text: &str) {
     for c in text.chars() {
-        out.char(if c.is_control() { ' ' } else { c });
+        out.char(if super::text::needs_escape(c) { ' ' } else { c });
     }
 }
 
@@ -129,9 +145,12 @@ pub(crate) fn agent_into<'a>(out: &mut impl Output<'a>, plain: &Plain<'_>) -> Re
     // The fix's words first, so nothing is written for a fix that does not fit.
     let fix = match (plain.fix, plain.text) {
         (Some((edit, reason)), Some(text)) => Some((edit, reason, replaced(text, &edit)?, text)),
-        _ => None,
+        (None, _) | (Some(_), None) => None,
     };
-    out.str(plain.id).str("  ").str(plain.severity.label()).str("[").str(plain.code).str("]  ");
+    plain_str(out, plain.id);
+    out.str("  ").str(plain.severity.label()).str("[");
+    plain_str(out, plain.code);
+    out.str("]  ");
     plain_str(out, plain.path);
     if let Some(text) = plain.text {
         out.str(":");
@@ -145,7 +164,11 @@ pub(crate) fn agent_into<'a>(out: &mut impl Output<'a>, plain: &Plain<'_>) -> Re
             out.char(' ');
         }
         out.str("fix: ");
-        let old = old.strip_suffix('\n').unwrap_or(old);
+        let old = match old {
+            "\n" => "\\n",
+            "\r\n" => "\\r\\n",
+            line => line.strip_suffix("\r\n").or_else(|| line.strip_suffix('\n')).unwrap_or(line),
+        };
         match (old.is_empty(), edit.insert.is_empty()) {
             (false, false) => {
                 out.str("replace `");
@@ -179,33 +202,6 @@ pub(crate) fn agent_into<'a>(out: &mut impl Output<'a>, plain: &Plain<'_>) -> Re
     Ok(())
 }
 
-/// `s` as a JSON string.
-pub(crate) fn json_str(out: &mut impl Put, s: &str) {
-    out.char('"');
-    for c in s.chars() {
-        let escaped = match c {
-            '"' => "\\\"",
-            '\\' => "\\\\",
-            '\n' => "\\n",
-            '\r' => "\\r",
-            '\t' => "\\t",
-            c if (c as u32) < 0x20 => {
-                let [high, low] = blaze_hex::byte(c as u8);
-                out.str("\\u00");
-                out.char(char::from(high));
-                out.char(char::from(low));
-                continue;
-            }
-            c => {
-                out.char(c);
-                continue;
-            }
-        };
-        out.str(escaped);
-    }
-    out.char('"');
-}
-
 /// One finding as one JSON object and a newline, fields in the module's stated order.
 pub fn json(out: &mut String, plain: &Plain<'_>) -> Result<(), PlainError> using alloc: Alloc<'_> {
     json_into(&mut Sink(out, alloc), plain)
@@ -215,16 +211,16 @@ pub fn json(out: &mut String, plain: &Plain<'_>) -> Result<(), PlainError> using
 pub(crate) fn json_into(out: &mut impl Put, plain: &Plain<'_>) -> Result<(), PlainError> {
     let fix = match (plain.fix, plain.text) {
         (Some((edit, reason)), Some(text)) => Some((edit, reason, replaced(text, &edit)?, text)),
-        _ => None,
+        (None, _) | (Some(_), None) => None,
     };
     out.str("{\"id\":");
-    json_str(out, plain.id);
+    out.json_str(plain.id);
     out.str(",\"severity\":");
-    json_str(out, plain.severity.label());
+    out.json_str(plain.severity.label());
     out.str(",\"code\":");
-    json_str(out, plain.code);
+    out.json_str(plain.code);
     out.str(",\"path\":");
-    json_str(out, plain.path);
+    out.json_str(plain.path);
     match plain.text {
         Some(text) => {
             let (line, col) = line_col(text, plain.start);
@@ -236,7 +232,7 @@ pub(crate) fn json_into(out: &mut impl Put, plain: &Plain<'_>) -> Result<(), Pla
         }
     }
     out.str(",\"message\":");
-    json_str(out, plain.message);
+    out.json_str(plain.message);
     out.str(",\"fix\":");
     match fix {
         None => {
@@ -247,11 +243,11 @@ pub(crate) fn json_into(out: &mut impl Put, plain: &Plain<'_>) -> Result<(), Pla
             let (el, ec) = line_col(text, edit.end);
             out.str("{\"start_line\":").int(sl).str(",\"start_col\":").int(sc).str(",\"end_line\":").int(el).str(",\"end_col\":").int(ec);
             out.str(",\"replace\":");
-            json_str(out, old);
+            out.json_str(old);
             out.str(",\"with\":");
-            json_str(out, edit.insert);
+            out.json_str(edit.insert);
             out.str(",\"reason\":");
-            json_str(out, reason);
+            out.json_str(reason);
             out.str("}");
         }
     }
@@ -262,17 +258,17 @@ pub(crate) fn json_into(out: &mut impl Put, plain: &Plain<'_>) -> Result<(), Pla
                 out.char(',');
             }
             out.str("{\"label\":");
-            json_str(out, option.label);
+            out.json_str(option.label);
             out.str(",\"file_hint\":");
-            json_str(out, option.file_hint);
+            out.json_str(option.file_hint);
             out.str(",\"command\":");
-            json_str(out, option.command);
+            out.json_str(option.command);
             out.str(",\"code_lines\":[");
             for (index, line) in option.code_lines.iter().enumerate() {
                 if index != 0 {
                     out.char(',');
                 }
-                json_str(out, line);
+                out.json_str(line);
             }
             out.str("]}");
         }
@@ -291,7 +287,7 @@ pub fn json_note(out: &mut String, words: &str) using alloc: Alloc<'_> {
 /// [`json_note`] for a caller-supplied text sink.
 pub(crate) fn json_note_into(out: &mut impl Put, words: &str) {
     out.str("{\"note\":");
-    json_str(out, words);
+    out.json_str(words);
     out.str("}\n");
 }
 
@@ -303,7 +299,7 @@ pub fn json_refused(out: &mut String, words: &str) using alloc: Alloc<'_> {
 /// [`json_refused`] for a caller-supplied text sink.
 pub(crate) fn json_refused_into(out: &mut impl Put, words: &str) {
     out.str("{\"refused\":");
-    json_str(out, words);
+    out.json_str(words);
     out.str("}\n");
 }
 
@@ -343,7 +339,7 @@ pub(crate) fn agent_closing_into(out: &mut impl Put, closing: &PlainClosing<'_>)
             if i > 0 {
                 out.str(", ");
             }
-            out.str(stage);
+            plain_str(out, stage);
         }
         out.str("\n");
     }
@@ -356,13 +352,15 @@ pub(crate) fn agent_closing_into(out: &mut impl Put, closing: &PlainClosing<'_>)
     if counts.warnings > 0 {
         out.str(", ").int(counts.warnings).str(if counts.warnings == 1 { " warning" } else { " warnings" });
     }
-    let n = closing.fixes.len() as u32;
+    let n = closing.fixes.len();
     if n > 0 {
         out.str(", ").int(n).str(if n == 1 { " fix" } else { " fixes" });
     }
-    out.str(": ").str(closing.command);
+    out.str(": ");
+    plain_str(out, closing.command);
     if let Some(selector) = fix_command(closing.fixes) {
-        out.str(" --fix ").str(selector);
+        out.str(" --fix ");
+        plain_str(out, selector);
     }
     out.str("\n");
 }
@@ -382,16 +380,18 @@ pub(crate) fn json_closing_into(out: &mut impl Put, closing: &PlainClosing<'_>) 
         out.str("\"failures\":").int(counts.failures).str(",");
     }
     out.str("\"errors\":").int(counts.errors).str(",\"warnings\":").int(counts.warnings);
-    out.str(",\"fixes\":").int(closing.fixes.len() as u32).str(",\"command\":\"").str(closing.command);
+    out.str(",\"fixes\":").int(closing.fixes.len()).str(",\"command\":\"");
+    blaze_text::escape::json(closing.command, out);
     if let Some(selector) = fix_command(closing.fixes) {
-        out.str(" --fix ").str(selector);
+        out.str(" --fix ");
+        blaze_text::escape::json(selector, out);
     }
     out.str("\",\"not_checked\":[");
     for (i, stage) in closing.coverage.map_or(&[][..], |coverage| coverage.not).iter().enumerate() {
         if i > 0 {
             out.str(",");
         }
-        json_str(out, stage);
+        out.json_str(stage);
     }
     out.str("]}\n");
 }

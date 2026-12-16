@@ -8,7 +8,7 @@
 
 use core::{
     alloc::Allocator,
-    cell::{Cell, UnsafeCell},
+    cell::{RefCell, UnsafeCell},
     fmt::{self, Write as _},
     mem::MaybeUninit,
     ptr,
@@ -67,7 +67,7 @@ impl<A: Allocator> Kept<A> {
     pub fn text(&self) -> Option<&str> {
         match self {
             Kept::Text(text) => Some(text.as_str()),
-            _ => None,
+            Kept::I64(_) | Kept::U64(_) | Kept::F64(_) | Kept::Bool(_) | Kept::I128(_) | Kept::U128(_) => None,
         }
     }
 
@@ -143,8 +143,7 @@ impl<A: Allocator> Captured<A> {
 enum Op<A: Allocator> {
     Create(Captured<A>),
     Enter { id: u64 },
-    Record { id: u64, fields: Vec<(&'static str, Kept<A>), A> },
-    Clone { id: u64 },
+    Record { id: u64, order: u64, fields: Vec<(&'static str, Kept<A>), A> },
     Close { id: u64, tick: u64 },
 }
 
@@ -188,21 +187,20 @@ struct Lane<A: Allocator> {
     tid: u64,
     next_lane: AtomicPtr<Lane<A>>,
     head: AtomicPtr<Chunk<A>>,
-    /// Tail chunk pointer touched strictly by the owning thread `tid`.
-    tail: Cell<*mut Chunk<A>>,
+    /// Snapshot readers stop at the observed tail, even if the writer keeps appending.
+    tail: AtomicPtr<Chunk<A>>,
     /// Calling thread's active entered-span stack, touched strictly by the owning thread `tid`.
-    entered: UnsafeCell<Vec<u64, A>>,
+    entered: RefCell<Vec<u64, A>>,
 }
 
 impl<A: Allocator + Copy> Lane<A> {
     fn new(tid: u64, alloc: A) -> Lane<A> {
-        let (first, _) = Box::into_raw_with_allocator(Box::new_in(Chunk::new(), alloc));
         Lane {
             tid,
             next_lane: AtomicPtr::new(ptr::null_mut()),
-            head: AtomicPtr::new(first),
-            tail: Cell::new(first),
-            entered: UnsafeCell::new(Vec::new_in(alloc)),
+            head: AtomicPtr::new(ptr::null_mut()),
+            tail: AtomicPtr::new(ptr::null_mut()),
+            entered: RefCell::new(Vec::new_in(alloc)),
         }
     }
 
@@ -214,28 +212,35 @@ impl<A: Allocator + Copy> Lane<A> {
     /// Must only be called by the owning thread whose [`thread_id`] equals `self.tid`.
     #[inline]
     unsafe fn push(&self, op: Op<A>, alloc: A) {
-        let cur = self.tail.get();
-        // SAFETY: `cur` is always a valid non-null `Chunk` owned for writes by this thread alone.
-        let chunk = unsafe { &*cur };
-        let len = chunk.len.load(Ordering::Relaxed);
-        if let Some(slot) = chunk.ops.get(len) {
-            // SAFETY: only this thread writes `ops[len]`, and readers only access `ops[0..published]`
-            // after observing the `Release` store to `chunk.len` below.
-            unsafe { (*slot.get()).write(op) };
-            chunk.len.store(len + 1, Ordering::Release);
-            return;
-        }
-        let (next_ptr, _) = Box::into_raw_with_allocator(Box::new_in(Chunk::new(), alloc));
-        // SAFETY: `next_ptr` is freshly allocated and unreachable by any reader until linked below.
-        unsafe {
-            let next_chunk = &*next_ptr;
-            if let Some(slot) = next_chunk.ops.first() {
-                (*slot.get()).write(op);
+        let mut spare: Option<Box<Chunk<A>, A>> = None;
+        loop {
+            let cur = self.tail.load(Ordering::Relaxed);
+            // SAFETY: a non-null tail is live until teardown and only this thread writes it.
+            let chunk = unsafe { cur.as_ref() };
+            if let Some(chunk) = chunk {
+                let len = chunk.len.load(Ordering::Relaxed);
+                if let Some(slot) = chunk.ops.get(len) {
+                    // SAFETY: no callbacks between reading len and publishing the new prefix.
+                    unsafe { (*slot.get()).write(op) };
+                    chunk.len.store(len + 1, Ordering::Release);
+                    return;
+                }
             }
-            next_chunk.len.store(1, Ordering::Relaxed);
+            if let Some(mut next) = spare {
+                next.ops[0].get_mut().write(op);
+                *next.len.get_mut() = 1;
+                let (next_ptr, _) = Box::into_raw_with_allocator(next);
+                let link = match chunk {
+                    Some(chunk) => &chunk.next,
+                    None => &self.head,
+                };
+                link.store(next_ptr, Ordering::Release);
+                self.tail.store(next_ptr, Ordering::Release);
+                return;
+            }
+            // Allocation may itself trace and move the tail. Re-read it before linking.
+            spare = Some(Box::new_in(Chunk::new(), alloc));
         }
-        chunk.next.store(next_ptr, Ordering::Release);
-        self.tail.set(next_ptr);
     }
 
     /// Current innermost entered span on this thread.
@@ -245,8 +250,7 @@ impl<A: Allocator + Copy> Lane<A> {
     /// Must only be called by the owning thread whose [`thread_id`] equals `self.tid`.
     #[inline]
     unsafe fn current_entered(&self) -> Option<u64> {
-        // SAFETY: `entered` is accessed exclusively by the owning thread in non-reentrant leaf ops.
-        unsafe { (&*self.entered.get()).last().copied() }
+        self.entered.borrow().last().copied()
     }
 
     /// Pushes `span_id` onto this thread's entered-span stack.
@@ -255,9 +259,23 @@ impl<A: Allocator + Copy> Lane<A> {
     ///
     /// Must only be called by the owning thread whose [`thread_id`] equals `self.tid`.
     #[inline]
-    unsafe fn push_entered(&self, span_id: u64) {
-        // SAFETY: `entered` is accessed exclusively by the owning thread in non-reentrant leaf ops.
-        unsafe { (&mut *self.entered.get()).push(span_id) };
+    unsafe fn push_entered(&self, span_id: u64, alloc: A) {
+        let mut stack = self.entered.borrow_mut();
+        while stack.len() == stack.capacity() {
+            let capacity = stack.len().max(4) * 2;
+            drop(stack);
+            // Allocator callbacks can inspect or grow the same stack.
+            let mut larger = Vec::with_capacity_in(capacity, alloc);
+            stack = self.entered.borrow_mut();
+            if stack.len() < capacity {
+                larger.extend_from_slice(stack.as_slice());
+                core::mem::swap(&mut *stack, &mut larger);
+            }
+            drop(stack);
+            drop(larger);
+            stack = self.entered.borrow_mut();
+        }
+        stack.push(span_id);
     }
 
     /// Removes the innermost matching `span_id` from this thread's entered-span stack.
@@ -267,8 +285,7 @@ impl<A: Allocator + Copy> Lane<A> {
     /// Must only be called by the owning thread whose [`thread_id`] equals `self.tid`.
     #[inline]
     unsafe fn pop_entered(&self, span_id: u64) {
-        // SAFETY: `entered` is accessed exclusively by the owning thread in non-reentrant leaf ops.
-        let stack = unsafe { &mut *self.entered.get() };
+        let mut stack = self.entered.borrow_mut();
         if let Some(at) = stack.iter().rposition(|it| *it == span_id) {
             stack.remove_shift(at);
         }
@@ -281,9 +298,16 @@ fn thread_id() -> u64 {
     if tid != 0 {
         return tid;
     }
-    let fresh = crate::record::PROFILE.next_thread_id.fetch_add(1, Ordering::Relaxed);
+    let fresh = fresh_id(&crate::record::PROFILE.next_thread_id);
     crate::record::THREAD.capture_tid.set(fresh);
     fresh
+}
+
+// Reusing an id could make a TLS cache hit point to a freed lane or another thread's stack.
+fn fresh_id(counter: &AtomicU64) -> u64 {
+    counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .expect("trace identity space exhausted")
 }
 
 /// The sink: [`crate::with_thread_sink`] it for the code under test, then read
@@ -294,11 +318,23 @@ pub struct Capture<C: Clock, A: Allocator + Copy> {
     alloc: A,
     capture_id: AtomicU64,
     next_id: AtomicU64,
+    next_update: AtomicU64,
+    /// Page k covers ids [2^k, 2^(k+1)). A published page never moves. Unused and
+    /// closed ids have zero handles, so duplicate closes cannot decrement another span.
+    handles: [AtomicPtr<Vec<AtomicUsize, A>>; usize::BITS as usize],
     lanes: AtomicPtr<Lane<A>>,
 }
 
 impl<C: Clock, A: Allocator + Copy> Drop for Capture<C, A> {
     fn drop(&mut self) {
+        for page in &mut self.handles {
+            let raw = *page.get_mut();
+            if !raw.is_null() {
+                // SAFETY: the winning allocation in handle_count is owned by this slot.
+                // Exclusive teardown prevents any further clone or close.
+                drop(unsafe { Box::from_raw_in(raw, self.alloc) });
+            }
+        }
         let mut lane_ptr = *self.lanes.get_mut();
         while !lane_ptr.is_null() {
             // SAFETY: `lane_ptr` was allocated with `Box::new_in(..., self.alloc)` in `lane_for`
@@ -330,9 +366,39 @@ impl<C: Clock, A: Allocator + Copy> Capture<C, A> {
             most,
             alloc,
             capture_id: AtomicU64::new(0),
-            next_id: AtomicU64::new(0),
+            next_id: AtomicU64::new(1),
+            next_update: AtomicU64::new(1),
+            handles: [const { AtomicPtr::new(ptr::null_mut()) }; usize::BITS as usize],
             lanes: AtomicPtr::new(ptr::null_mut()),
         }
+    }
+
+    /// Only the creator may allocate a page. Forged or stale ids never cause allocation.
+    fn handle_count(&self, id: u64, create: bool) -> Option<&AtomicUsize> {
+        let Ok(id) = usize::try_from(id) else { return None };
+        if id == 0 {
+            return None;
+        }
+        let page = id.ilog2();
+        let base = 1usize << page;
+        let slot = &self.handles[page as usize];
+        let mut raw = slot.load(Ordering::Acquire);
+        if raw.is_null() && create {
+            let mut counts = Vec::with_capacity_in(base, self.alloc);
+            counts.resize_with(base, || AtomicUsize::new(0));
+            let (new, _) = Box::into_raw_with_allocator(Box::new_in(counts, self.alloc));
+            raw = match slot.compare_exchange(ptr::null_mut(), new, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => new,
+                Err(winner) => {
+                    // SAFETY: the failed CAS never published our allocation.
+                    drop(unsafe { Box::from_raw_in(new, self.alloc) });
+                    winner
+                }
+            };
+        }
+        // SAFETY: acquire observes a fully initialized page whose length and backing storage
+        // stay fixed until Capture::drop. Only the atomic counters change.
+        unsafe { raw.as_ref() }?.get(id - base)
     }
 
     #[inline]
@@ -341,7 +407,7 @@ impl<C: Clock, A: Allocator + Copy> Capture<C, A> {
         if cid != 0 {
             return cid;
         }
-        let fresh = crate::record::PROFILE.next_capture_id.fetch_add(1, Ordering::Relaxed);
+        let fresh = fresh_id(&crate::record::PROFILE.next_capture_id);
         match self.capture_id.compare_exchange(0, fresh, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => fresh,
             Err(existing) => existing,
@@ -349,7 +415,7 @@ impl<C: Clock, A: Allocator + Copy> Capture<C, A> {
     }
 
     /// Returns this calling thread's private [`Lane`], creating and lock-free linking it once on
-    /// first use. Hot path is a single thread-local `(capture_id, ptr)` check with zero atomics.
+    /// first use. Hot path compares the capture id against a thread-local cached pointer.
     #[inline]
     fn lane(&self) -> &Lane<A> {
         let cid = self.id();
@@ -365,17 +431,27 @@ impl<C: Clock, A: Allocator + Copy> Capture<C, A> {
     #[cold]
     fn lane_slow(&self, cid: u64) -> &Lane<A> {
         let tid = thread_id();
-        let mut cur = self.lanes.load(Ordering::Acquire);
-        while !cur.is_null() {
-            // SAFETY: every node in `self.lanes` is a valid `Lane<A>` alive until `Capture::drop`.
-            let lane = unsafe { &*cur };
-            if lane.tid == tid {
-                crate::record::THREAD.capture_lane.set((cid, cur.cast::<()>()));
-                return lane;
+        let mut scanned = ptr::null_mut();
+        let mut node: Option<Box<Lane<A>, A>> = None;
+        let node_ptr = loop {
+            let mut cur = self.lanes.load(Ordering::Acquire);
+            let head = cur;
+            while cur != scanned {
+                // SAFETY: the list only grows at its head. Every previous head is reachable.
+                let lane = unsafe { &*cur };
+                if lane.tid == tid {
+                    crate::record::THREAD.capture_lane.set((cid, cur.cast::<()>()));
+                    return lane;
+                }
+                cur = lane.next_lane.load(Ordering::Acquire);
             }
-            cur = lane.next_lane.load(Ordering::Acquire);
-        }
-        let (node_ptr, _) = Box::into_raw_with_allocator(Box::new_in(Lane::new(tid, self.alloc), self.alloc));
+            if let Some(node) = node {
+                break Box::into_raw_with_allocator(node).0;
+            }
+            // Recheck nodes linked by allocator callbacks before publishing a duplicate lane.
+            scanned = head;
+            node = Some(Box::new_in(Lane::new(tid, self.alloc), self.alloc));
+        };
         // Lock-free Treiber push onto `self.lanes`.
         let mut head = self.lanes.load(Ordering::Relaxed);
         loop {
@@ -391,13 +467,17 @@ impl<C: Clock, A: Allocator + Copy> Capture<C, A> {
         unsafe { &*node_ptr }
     }
 
-    /// Visits every published op across all per-thread lanes in `lane_ptrs` lock-free.
-    fn for_each_op(&self, lane_ptrs: &[*const Lane<A>], mut f: impl FnMut(&Op<A>)) {
-        for &lane_ptr in lane_ptrs {
-            // SAFETY: `lane_ptr` came from `self.lanes` (`Acquire`) and lives until `Capture::drop`.
-            let lane = unsafe { &*lane_ptr };
+    /// Freeze one prefix per lane for both passes. Never chase a moving tail.
+    fn snapshot(&self) -> Vec<&Op<A>, A> {
+        let mut ops = Vec::new_in(self.alloc);
+        let mut cur = self.lanes.load(Ordering::Acquire);
+        while !cur.is_null() {
+            // SAFETY: every published node and chunk lives until exclusive Capture teardown.
+            let lane = unsafe { &*cur };
+            cur = lane.next_lane.load(Ordering::Acquire);
+            let tail = lane.tail.load(Ordering::Acquire);
             let mut chunk_ptr = lane.head.load(Ordering::Acquire);
-            while !chunk_ptr.is_null() {
+            while !tail.is_null() && !chunk_ptr.is_null() {
                 // SAFETY: `chunk_ptr` was published with `Release` and lives until `Capture::drop`.
                 let chunk = unsafe { &*chunk_ptr };
                 let len = chunk.len.load(Ordering::Acquire);
@@ -405,79 +485,72 @@ impl<C: Clock, A: Allocator + Copy> Capture<C, A> {
                     // SAFETY: `len` was loaded with `Acquire`, synchronizing with the writer's
                     // `Release` store after initializing `ops[0..len]`, which are never mutated.
                     let op = unsafe { (*slot.get()).assume_init_ref() };
-                    f(op);
+                    ops.push(op);
+                }
+                if chunk_ptr == tail || len < CHUNK_CAP {
+                    break;
                 }
                 chunk_ptr = chunk.next.load(Ordering::Acquire);
             }
         }
+        ops
     }
 
     /// What it kept, in the order each began: a copy in the capture's allocator.
     pub fn records(&self) -> Vec<Captured<A>, A> {
-        let mut lane_ptrs: Vec<*const Lane<A>, A> = Vec::new_in(self.alloc);
-        let mut cur = self.lanes.load(Ordering::Acquire);
-        while !cur.is_null() {
-            lane_ptrs.push(cur);
-            // SAFETY: every node in `self.lanes` lives until `Capture::drop`.
-            cur = unsafe { (*cur).next_lane.load(Ordering::Acquire) };
-        }
-        // Reverse so older lanes appear first when folding record updates.
-        lane_ptrs.reverse();
-
-        let id_to_idx = |id: u64| id.saturate::<usize>().saturating_sub(1);
-        let hint = self.next_id.load(Ordering::Acquire).saturate::<usize>();
-        let mut slots: Vec<Option<(Captured<A>, i64, Option<u64>)>, A> = Vec::with_capacity_in(hint, self.alloc);
+        let ops = self.snapshot();
+        let id_to_idx = |id: u64| id.wrapping_sub(1).saturate::<usize>();
+        let hint = self.next_id.load(Ordering::Acquire).saturate::<usize>() - 1;
+        let mut slots: Vec<Option<Captured<A>>, A> = Vec::with_capacity_in(hint, self.alloc);
 
         // Pass 1: materialize every created span and event indexed by `id - 1`.
-        self.for_each_op(&lane_ptrs, |op| {
+        for &op in ops.iter() {
             if let Op::Create(captured) = op {
                 let idx = id_to_idx(captured.id);
                 if slots.len() <= idx {
                     slots.resize_with(idx + 1, || None);
                 }
                 if let Some(slot) = slots.get_mut(idx) {
-                    *slot = Some((captured.clone_in(self.alloc), 1, None));
+                    *slot = Some(captured.clone_in(self.alloc));
                 }
             }
-        });
+        }
 
-        // Pass 2: fold enters, field updates, clones, and closes across all threads.
-        self.for_each_op(&lane_ptrs, |op| match op {
-            Op::Create(_) => {}
-            Op::Enter { id } => {
-                if let Some(Some((kept, _, _))) = slots.get_mut(id_to_idx(*id)) {
-                    kept.entered += 1;
+        // Pass 2: fold enters, field updates and final closes across all threads.
+        let mut updates = Vec::new_in(self.alloc);
+        for op in ops {
+            match op {
+                Op::Create(_) => {}
+                Op::Enter { id } => {
+                    if let Some(Some(kept)) = slots.get_mut(id_to_idx(*id)) {
+                        kept.entered = kept.entered.saturating_add(1);
+                    }
                 }
-            }
-            Op::Record { id, fields } => {
-                if let Some(Some((kept, _, _))) = slots.get_mut(id_to_idx(*id)) {
-                    for (name, value) in fields.iter() {
-                        match kept.fields.iter_mut().find(|it| it.0 == *name) {
-                            Some(it) => it.1 = value.clone_in(self.alloc),
-                            None => kept.fields.push((*name, value.clone_in(self.alloc))),
-                        }
+                Op::Record { id, order, fields } => updates.push((*order, *id, fields)),
+                Op::Close { id, tick } => {
+                    if let Some(Some(kept)) = slots.get_mut(id_to_idx(*id)) {
+                        kept.end = Some(*tick);
                     }
                 }
             }
-            Op::Clone { id } => {
-                if let Some(Some((_, refs, _))) = slots.get_mut(id_to_idx(*id)) {
-                    *refs += 1;
+        }
+        // A handle may cross threads repeatedly. Lane creation order says nothing about
+        // which value was written last, and the supplied clock may return equal ticks.
+        updates.sort_unstable_by_key(|update| update.0);
+        for (_, id, fields) in updates {
+            if let Some(Some(kept)) = slots.get_mut(id_to_idx(id)) {
+                for (name, value) in fields.iter() {
+                    match kept.fields.iter_mut().find(|it| it.0 == *name) {
+                        Some(it) => it.1 = value.clone_in(self.alloc),
+                        None => kept.fields.push((*name, value.clone_in(self.alloc))),
+                    }
                 }
             }
-            Op::Close { id, tick } => {
-                if let Some(Some((_, refs, last_close))) = slots.get_mut(id_to_idx(*id)) {
-                    *refs -= 1;
-                    *last_close = Some(last_close.map_or(*tick, |prev| prev.max(*tick)));
-                }
-            }
-        });
+        }
 
         let mut out = Vec::with_capacity_in(slots.len(), self.alloc);
         for slot in slots {
-            if let Some((mut kept, refs, last_close)) = slot {
-                if !kept.event && refs <= 0 {
-                    kept.end = last_close;
-                }
+            if let Some(kept) = slot {
                 out.push(kept);
             }
         }
@@ -506,8 +579,11 @@ impl<C: Clock, A: Allocator + Copy> Capture<C, A> {
         event: bool,
     ) -> u64 {
         let lane = self.lane();
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let start = self.clock.ticks();
+        let id = fresh_id(&self.next_id);
+        if !event {
+            self.handle_count(id, true).expect("span id exceeds address space").store(1, Ordering::Release);
+        }
         let parent = Capture::<C, A>::parent(lane, parent);
         let captured = Captured {
             id,
@@ -531,8 +607,7 @@ impl<C: Clock, A: Allocator + Copy> Capture<C, A> {
     }
 }
 
-/// Reads values into [`Kept`]s: formats them here, before the capture's lock is taken, so a
-/// value whose `Debug` records a span of its own does not wait on itself.
+/// Format values before touching the lane, outside all stack borrows.
 struct Gather<A: Allocator + Copy> {
     fields: Vec<(&'static str, Kept<A>), A>,
     alloc: A,
@@ -569,15 +644,16 @@ impl<A: Allocator + Copy> Visit for Gather<A> {
 
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
         let mut text = String::new_in(self.alloc);
-        // Writing to a `String` fails only as its allocator does, which panics in `push_str`.
-        _ = write!(text, "{value:?}");
+        if write!(text, "{value:?}").is_err() {
+            text.push_str("<format error>");
+        }
         self.fields.push((field.name(), Kept::Text(text)));
     }
 }
 
 impl<C: Clock, A: Allocator + Copy + Send + Sync> Sink for Capture<C, A> {
     fn enabled(&self, meta: &'static Metadata<'static>) -> bool {
-        *meta.level() <= self.most
+        Level::compiled(*meta.level()) && *meta.level() <= self.most
     }
 
     fn new_span(&self, span: &Attributes<'_>) -> Id {
@@ -590,8 +666,9 @@ impl<C: Clock, A: Allocator + Copy + Send + Sync> Sink for Capture<C, A> {
         let mut fields = self.gather();
         values.record(&mut fields);
         let lane = self.lane();
+        let order = fresh_id(&self.next_update);
         // SAFETY: `lane` belongs to the calling thread.
-        unsafe { lane.push(Op::Record { id: span.into_u64(), fields: fields.fields }, self.alloc) };
+        unsafe { lane.push(Op::Record { id: span.into_u64(), order, fields: fields.fields }, self.alloc) };
     }
 
     fn event(&self, event: &Event<'_>) {
@@ -601,12 +678,23 @@ impl<C: Clock, A: Allocator + Copy + Send + Sync> Sink for Capture<C, A> {
     }
 
     fn enter(&self, span: &Id) {
+        // A chunk allocation can panic after the stack was extended but before the caller
+        // receives an enter guard. Roll back that stack entry while unwinding.
+        struct Pending<'a, A: Allocator + Copy>(&'a Lane<A>, u64);
+        impl<A: Allocator + Copy> Drop for Pending<'_, A> {
+            fn drop(&mut self) {
+                // SAFETY: a Pending never leaves the calling thread or this method.
+                unsafe { self.0.pop_entered(self.1) };
+            }
+        }
         let id = span.into_u64();
         let lane = self.lane();
         // SAFETY: `lane` belongs to the calling thread.
         unsafe {
-            lane.push_entered(id);
+            lane.push_entered(id, self.alloc);
+            let pending = Pending(lane, id);
             lane.push(Op::Enter { id }, self.alloc);
+            core::mem::forget(pending);
         }
     }
 
@@ -617,13 +705,20 @@ impl<C: Clock, A: Allocator + Copy + Send + Sync> Sink for Capture<C, A> {
     }
 
     fn clone_span(&self, span: &Id) -> Id {
-        let lane = self.lane();
-        // SAFETY: `lane` belongs to the calling thread.
-        unsafe { lane.push(Op::Clone { id: span.into_u64() }, self.alloc) };
+        let count = self.handle_count(span.into_u64(), false).expect("cloning unknown trace span");
+        count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |refs| {
+                if refs == 0 { None } else { refs.checked_add(1) }
+            })
+            .expect("trace span closed or handle count exhausted");
         *span
     }
 
     fn try_close(&self, span: Id) -> bool {
+        let Some(count) = self.handle_count(span.into_u64(), false) else { return false };
+        if count.fetch_update(Ordering::AcqRel, Ordering::Acquire, |refs| refs.checked_sub(1)) != Ok(1) {
+            return false;
+        }
         let tick = self.clock.ticks();
         let lane = self.lane();
         // SAFETY: `lane` belongs to the calling thread.
@@ -635,6 +730,14 @@ impl<C: Clock, A: Allocator + Copy + Send + Sync> Sink for Capture<C, A> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "trace identity space exhausted")]
+    fn cache_ids_never_wrap() {
+        let next = AtomicU64::new(u64::MAX - 1);
+        assert_eq!(fresh_id(&next), u64::MAX - 1);
+        fresh_id(&next);
+    }
 
     /// Dropping a non-leaked `Capture` frees every per-thread lane and chunk cleanly, and a
     /// subsequent `Capture` gets a fresh `capture_id` so the thread-local lane cache never aliases.
@@ -656,7 +759,11 @@ mod tests {
             let id = cap.new_span(&Attributes::new(&META, Parent::Root, &[]));
             cap.enter(&id);
             cap.exit(&id);
-            assert!(cap.try_close(id));
+            let clone = cap.clone_span(&id);
+            assert!(!cap.try_close(id));
+            assert!(cap.records()[0].end.is_none());
+            assert!(cap.try_close(clone));
+            assert!(!cap.try_close(id));
             let recs = cap.records();
             assert_eq!(recs.len(), 1, "round {round}");
             assert_eq!(recs[0].entered, 1);

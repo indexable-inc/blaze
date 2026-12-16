@@ -183,6 +183,90 @@ fn draw(case: &Case, caps: Caps, plant: Plant) -> String {
 }
 
 #[test]
+fn overlapping_and_unsorted_edits_fail_before_output() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let sources = [Source { shown: "a", absolute: "", text: b"abcd", first_line: 0 }];
+    let base = finding(Severity::Error, "bad", "message", mark("abcd", "b", 0, ""));
+    for start in [0, 2] {
+        let edits = [Edit { start: 1, end: 3, insert: "" }, Edit { start, end: start, insert: "x" }];
+        let findings = [base, Finding { fix: &edits, ..base }];
+        let input = Input { findings: &findings, sources: &sources, link: LINK_FILE, fixes: Fixes::Command, ids: &[] };
+        for caps in [Caps::LINES, Caps::RICH] {
+            let mut out = Buffer::new(alloc);
+            assert_eq!(render(&mut out, &input, caps, alloc),
+                Err(super::FrameError::OutOfRange { finding: 1, start: 3, end: start, len: 4 }));
+            assert!(out.is_empty());
+        }
+    }
+}
+
+#[test]
+fn locations_count_bad_bytes_and_encode_unicode_link_templates() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let text = b"\x80\xc3\xa9\xed\xa0\x80x";
+    let sources = [Source { shown: "a", absolute: "/a", text, first_line: u32::MAX }];
+    let findings = [6, 3, 2].map(|start| {
+        finding(Severity::Error, "bad", "message", Mark { start, end: start, label: "" })
+    });
+    let input = Input { findings: &findings, sources: &sources, link: "file://é{path}:{line}:{col}", fixes: Fixes::ByHand, ids: &[] };
+    let mut out = Buffer::new(alloc);
+    render(&mut out, &input, Caps::LINES, alloc).expect("lines");
+    assert_eq!(out.matches("a:4294967295:3: ").count(), 2);
+    assert!(out.contains("a:4294967295:6: "));
+    out.clear();
+    render(&mut out, &input, Caps { width: 20, ..Caps::RICH }, alloc).expect("frames");
+    assert!(out.contains("file://%C3%A9/a:4294967295:3"));
+    assert!(out.lines().all(|line| crate::ui::visible_width(line) <= 20), "{out}");
+}
+
+#[test]
+fn coincident_points_share_one_caret_and_nested_spans_keep_their_labels() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let sources = [Source { shown: "a", absolute: "", text: b"a\nb\nc\nd\n", first_line: 0 }];
+    let findings = [
+        finding(Severity::Warning, "", "one", Mark { start: 0, end: 7, label: "outer" }),
+        finding(Severity::Error, "", "two", Mark { start: 2, end: 5, label: "inner" }),
+        finding(Severity::Note, "", "three", Mark { start: 8, end: 8, label: "end" }),
+        finding(Severity::Note, "", "four", Mark { start: 8, end: 8, label: "end" }),
+    ];
+    let input = Input { findings: &findings, sources: &sources, link: LINK_FILE, fixes: Fixes::ByHand, ids: &[] };
+    let mut out = Buffer::new(alloc);
+    render(&mut out, &input, Caps::FRAMES, alloc).expect("nested");
+    assert_eq!(out.matches('^').count(), 5, "{out}");
+    for label in ["outer", "inner", "end"] {
+        assert_eq!(out.matches(label).count(), 1, "{out}");
+    }
+}
+
+#[test]
+fn coincident_labels_keep_their_shared_column() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let sources = [Source { shown: "a", absolute: "", text: b"ab", first_line: 0 }];
+    let findings = [
+        finding(Severity::Warning, "", "one", Mark { start: 2, end: 2, label: "first" }),
+        finding(Severity::Error, "", "two", Mark { start: 2, end: 2, label: "second" }),
+    ];
+    let input = Input { findings: &findings, sources: &sources, link: LINK_FILE, fixes: Fixes::ByHand, ids: &[] };
+    let mut out = Buffer::new(alloc);
+    render(&mut out, &input, Caps::FRAMES, alloc).expect("coincident labels");
+    assert_eq!(out.matches('^').count(), 1, "{out}");
+    for label in ["first", "second"] {
+        assert!(out.contains(&format!("│   ╰─ {label}")), "{out}");
+    }
+}
+
+#[test]
+fn maximum_counters_never_claim_success_or_wrap_time() {
+    let mut counts = Counts { errors: u32::MAX, warnings: 1, fixable: u32::MAX, ..Counts::default() };
+    let mut out = Buffer::new(blaze_own::testing::heap().alloc());
+    closing(&mut out, &Closing { counts, nanos: u64::MAX, ..Closing::default() }, Caps::LINES);
+    assert!(!out.contains("ok"), "{out}");
+    assert!(out.contains("18446744073 s"), "{out}");
+    counts.add(Severity::Error, true);
+    assert_eq!((counts.errors, counts.fixable), (u32::MAX, u32::MAX));
+}
+
+#[test]
 fn rendering_releases_scratch_and_output_on_success_and_error() {
     let counting = blaze_own::testing::Counting::new(blaze_own::testing::heap().alloc());
     let erased = blaze_own::Erased::new(&counting);
@@ -292,7 +376,7 @@ fn strip(text: &str) -> String {
                     }
                     i += 2;
                 }
-                _ => i += 1,
+                Some(_) | None => i += 1,
             }
             continue;
         }

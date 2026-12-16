@@ -124,7 +124,7 @@ pub fn tint(caps: Caps) -> Option<[u8; 3]> {
         (Colour::True, Background::Dark) => Some(TINT_DARK),
         (Colour::True, Background::Light) => Some(TINT_LIGHT),
         (Colour::True, Background::Unknown) => Some(TINT_UNKNOWN),
-        _ => None,
+        (Colour::None | Colour::Ansi16 | Colour::Ansi256, _) => None,
     }
 }
 
@@ -310,7 +310,8 @@ pub enum FrameError {
     /// Finding `finding` names file `file`, and there are only `sources`.
     NoSource { finding: usize, file: u32, sources: usize },
     /// A range of finding `finding` (`start..end`) is not within its file's `len` bytes, or
-    /// ends before it starts.
+    /// ends before it starts. For overlapping or unsorted edits the range is the reversed
+    /// gap from the previous edit's end to the next edit's start.
     OutOfRange { finding: usize, start: u32, end: u32, len: usize },
 }
 
@@ -350,25 +351,23 @@ impl Counts {
     /// one at a time; it counts the files itself).
     pub fn add(&mut self, severity: Severity, fixable: bool) {
         match severity {
-            Severity::Error => self.errors += 1,
-            Severity::Warning => self.warnings += 1,
-            Severity::Note => self.notes += 1,
+            Severity::Error => self.errors = self.errors.saturating_add(1),
+            Severity::Warning => self.warnings = self.warnings.saturating_add(1),
+            Severity::Note => self.notes = self.notes.saturating_add(1),
         }
-        self.fixable += u32::from(fixable);
+        self.fixable = self.fixable.saturating_add(u32::from(fixable));
     }
 
     /// Of `findings`.
     pub fn of(findings: &[Finding<'_>]) -> Counts {
         let mut counts = Counts::default();
-        for (at, finding) in findings.iter().enumerate() {
-            match finding.severity {
-                Severity::Error => counts.errors += 1,
-                Severity::Warning => counts.warnings += 1,
-                Severity::Note => counts.notes += 1,
-            }
-            counts.fixable += u32::from(!finding.fix.is_empty());
-            counts.files += u32::from(!findings[..at].iter().any(|it| it.file == finding.file));
+        // This standalone summary accepts unsorted findings and has no scratch argument.
+        let mut files = std::collections::BTreeSet::new();
+        for finding in findings {
+            counts.add(finding.severity, !finding.fix.is_empty());
+            files.insert(finding.file);
         }
+        counts.files = u32::try_from(files.len()).unwrap_or(u32::MAX);
         counts
     }
 }
@@ -407,21 +406,25 @@ fn render_checked(out: &mut dyn Output<'_>, input: &Input<'_>, caps: Caps, plant
         let finding = &input.findings[at as usize];
         (finding.file, finding.primary.start, finding.primary.end, at)
     });
-    let counts = Counts::of(input.findings);
     match caps.form {
         Form::Lines => {
+            let mut file = None;
+            let mut position = Position::START;
             for &at in order.iter() {
-                let Ok(finding_idx) = usize::try_from(at) else {
-                    continue;
-                };
-                let Some(finding) = input.findings.get(finding_idx) else {
-                    continue;
-                };
-                lines_into(out, input, finding);
+                let finding_idx = at as usize;
+                let finding = &input.findings[finding_idx];
+                if file != Some(finding.file) {
+                    file = Some(finding.file);
+                    position = Position::START;
+                }
+                lines_into(out, input, finding, &mut position);
                 // The id where a fix can be applied by it (D70), on its own line.
                 if input.fixes == Fixes::Command && !finding.fix.is_empty() {
                     if let Some(id) = input.ids.get(finding_idx).filter(|id| !id.is_empty()) {
-                        out.str("  fix: blaze check --fix ").str(id).str("\n");
+                        out.str("  fix: blaze check --fix ");
+                        let mut pen = Pen::new(out, Caps::LINES);
+                        pen.safe(Style::PLAIN, id);
+                        pen.end();
                     }
                 }
                 if let Some(callout) = lint_fix_box(finding.rule) {
@@ -429,7 +432,7 @@ fn render_checked(out: &mut dyn Output<'_>, input: &Input<'_>, caps: Caps, plant
                 }
             }
         }
-        Form::Frames => draw::frames(out, input, &order, caps, counts, plant),
+        Form::Frames => draw::frames(out, input, &order, caps, plant),
     }
     order.free();
 }
@@ -443,6 +446,7 @@ fn check(input: &Input<'_>) -> Result<(), FrameError> {
         let ranges = core::iter::once((finding.primary.start, finding.primary.end))
             .chain(finding.secondary.iter().map(|it| (it.start, it.end)))
             .chain(finding.fix.iter().map(|it| (it.start, it.end)))
+            .chain(finding.fix.windows(2).map(|pair| (pair[0].end, pair[1].start)))
             .chain(finding.item.map(|it| (it, it)));
         for (start, end) in ranges {
             if start > end || end as usize > len {
@@ -453,19 +457,50 @@ fn check(input: &Input<'_>) -> Result<(), FrameError> {
     Ok(())
 }
 
+/// Advance once through findings sorted by byte. A target inside a scalar counts that
+/// scalar once, even if the next target lies inside the same scalar.
+struct Position {
+    at: usize,
+    line: u32,
+    col: u32,
+}
+
+impl Position {
+    const START: Self = Self { at: 0, line: 1, col: 1 };
+
+    fn advance(&mut self, text: &[u8], byte: u32) -> (u32, u32) {
+        let end = (byte as usize).min(text.len());
+        while self.at < end {
+            let first = text[self.at];
+            if first == b'\n' {
+                self.line = self.line.saturating_add(1);
+                self.col = 1;
+            } else {
+                self.col = self.col.saturating_add(1);
+            }
+            let len = first.leading_ones() as usize;
+            self.at += if (2..=4).contains(&len)
+                && text.get(self.at..self.at + len).is_some_and(|bytes| core::str::from_utf8(bytes).is_ok())
+            {
+                len
+            } else {
+                1
+            };
+        }
+        (self.line, self.col)
+    }
+}
+
 /// The 1-based line and column (in characters, a byte that is not UTF-8 one) of `byte`.
 pub(crate) fn line_col(text: &[u8], byte: u32) -> (u32, u32) {
-    let before = &text[..(byte as usize).min(text.len())];
-    let line_start = before.iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1);
-    let line = before.iter().filter(|&&b| b == b'\n').count() as u32 + 1;
-    let col = before[line_start..].iter().filter(|&&b| b & 0xc0 != 0x80).count() as u32 + 1;
-    (line, col)
+    let mut position = Position::START;
+    position.advance(text, byte)
 }
 
 /// `path:line:col: level[rule]: message`, every control a stand-in.
-fn lines_into(out: &mut dyn Output<'_>, input: &Input<'_>, finding: &Finding<'_>) {
+fn lines_into(out: &mut dyn Output<'_>, input: &Input<'_>, finding: &Finding<'_>, position: &mut Position) {
     let source = &input.sources[finding.file as usize];
-    let (line, col) = line_col(source.text, finding.primary.start);
+    let (line, col) = position.advance(source.text, finding.primary.start);
     let line = line.saturating_add(source.first_line);
     let mut pen = Pen::new(out, Caps::LINES);
     pen.safe(Style::PLAIN, source.shown);
@@ -575,21 +610,25 @@ pub fn closing_into(out: &mut dyn Output<'_>, closing: &Closing<'_>, caps: Caps)
         });
     }
     // A stage missing: never `ok`, and each list said (the first word `incomplete`).
-    let joined = |items: &[&str]| items.iter().map(|item| item.chars().count() as u32).sum::<u32>() + 2 * (items.len() as u32).saturating_sub(1);
+    let joined = |items: &[&str]| {
+        items.iter().enumerate().fold(0u32, |cols, (i, item)| {
+            cols.saturating_add(if i == 0 { 0 } else { 2 }).saturating_add(text::safe_width(item, caps.unicode)).min(width)
+        })
+    };
     let list = |pen: &mut Pen<'_, '_>, lead: &str, items: &[&str]| {
         pen.put(Style::DIM, lead, lead.chars().count() as u32);
         for (i, item) in items.iter().enumerate() {
             if i > 0 {
                 pen.put(Style::DIM, ", ", 2);
             }
-            pen.put(Style::DIM, item, item.chars().count() as u32);
+            pen.safe(Style::DIM, item);
         }
     };
+    let clean = counts.failures == 0 && counts.errors == 0 && counts.warnings == 0 && counts.notes == 0;
     match closing.coverage {
         Some(coverage) => {
             // What was NOT checked comes first: a narrow line drops the tail, and the tail must
             // never be the stages a reader would take as passed.
-            let clean = counts.failures + counts.errors + counts.warnings + counts.notes == 0;
             if clean {
                 part(&mut pen, 10, &|pen| pen.put(Style { bold: true, ..Style { fg: Ink::Warning.colour(), ..Style::PLAIN } }, "incomplete", 10));
             }
@@ -598,14 +637,14 @@ pub fn closing_into(out: &mut dyn Output<'_>, closing: &Closing<'_>, caps: Caps)
                 fits = fits && part(&mut pen, 14 + joined(coverage.ran), &|pen| list(pen, "no errors in: ", coverage.ran));
             }
         }
-        None if counts.failures + counts.errors + counts.warnings + counts.notes == 0 => {
+        None if clean => {
             part(&mut pen, 2, &|pen| pen.put(Style { bold: true, ..Style::fg(2) }, "ok", 2));
         }
         None => {}
     }
     // A fix is claimed only where this command can apply it.
     if counts.fixable > 0 && closing.fixes == Fixes::Command && fits {
-        let with = closing.fix_with.len() as u32 + u32::from(!closing.fix_with.is_empty());
+        let with = text::safe_width(closing.fix_with, caps.unicode).min(width) + u32::from(!closing.fix_with.is_empty());
         fits = part(&mut pen, digits(counts.fixable) + 27 + with, &|pen| {
             pen.style(Style::DIM);
             pen.out.int(counts.fixable);
@@ -613,7 +652,7 @@ pub fn closing_into(out: &mut dyn Output<'_>, closing: &Closing<'_>, caps: Caps)
             pen.put(Style::DIM, " fixable: blaze check --fix", 27);
             if !closing.fix_with.is_empty() {
                 pen.put(Style::DIM, " ", 1);
-                pen.put(Style::DIM, closing.fix_with, with - 1);
+                pen.safe(Style::DIM, closing.fix_with);
             }
         });
     }
@@ -750,7 +789,7 @@ pub(crate) fn help_into(out: &mut dyn Output<'_>, words: &str, text: &[u8], fix:
         }
         let first = text[..s].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
         let last = text[x..].iter().position(|&b| b == b'\n').map_or(text.len(), |i| x + i);
-        let number = text[..s].iter().filter(|&&b| b == b'\n').count() as u32 + 1;
+        let number = (text[..s].iter().filter(|&&b| b == b'\n').count() as u32).saturating_add(1);
         let line = core::str::from_utf8(&text[first..last]).map_err(|_| HelpError::NotText { line: number })?;
         let (before, after) = (s - first, x - first);
         if !line.is_char_boundary(before) || !line.is_char_boundary(after) {
@@ -775,15 +814,14 @@ pub(crate) fn help_into(out: &mut dyn Output<'_>, words: &str, text: &[u8], fix:
             }
         }
         let number = core::str::from_utf8(&digits[at..]).unwrap_or("?");
-        let width = |s: &str| s.chars().count() as u32;
         for (sign, ink, middle) in [("-", Ink::Error, &line[before..after]), ("+", Ink::Note, insert)] {
-            pen.put(Style::DIM, number, width(number));
+            pen.put(Style::DIM, number, number.len() as u32);
             pen.put(Style { fg: ink.colour(), ..Style::PLAIN }, " ", 1);
             pen.put(Style { fg: ink.colour(), ..Style::PLAIN }, sign, 1);
             pen.put(Style::PLAIN, " ", 1);
-            pen.put(Style::PLAIN, &line[..before], width(&line[..before]));
-            pen.put(Style { fg: ink.colour(), ..Style::PLAIN }, middle, width(middle));
-            pen.put(Style::PLAIN, &line[after..], width(&line[after..]));
+            pen.safe(Style::PLAIN, &line[..before]);
+            pen.safe(Style { fg: ink.colour(), ..Style::PLAIN }, middle);
+            pen.safe(Style::PLAIN, &line[after..]);
             pen.end();
         }
     }
@@ -795,7 +833,7 @@ fn duration(buf: &mut [u8; 24], nanos: u64) -> &str {
     let (tenths, unit) = match nanos {
         ..100_000_000 => ((nanos + 50_000) / 100_000, " ms"),
         100_000_000..1_000_000_000 => ((nanos + 500_000) / 1_000_000 * 10, " ms"),
-        _ => ((nanos + 50_000_000) / 100_000_000, " s"),
+        _ => (nanos / 100_000_000 + u64::from(nanos % 100_000_000 >= 50_000_000), " s"),
     };
     let whole = tenths / 10;
     let mut len = 0;

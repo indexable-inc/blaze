@@ -860,6 +860,12 @@ pub fn say_into(
     Ok(wording.name)
 }
 
+fn argument(body: &str, count: usize) -> Option<usize> {
+    let [digit @ b'0'..=b'9', b'}', ..] = body.as_bytes() else { return None };
+    let index = usize::from(*digit - b'0');
+    (index < count).then_some(index)
+}
+
 /// `template` with each `{n}` the `n`th of `args` as words and each `{code:n}` as code (set
 /// in backticks, which the frame draws as code); any other `{` is itself.
 pub fn fill(out: &mut impl Put, template: &str, args: &[&str]) {
@@ -871,19 +877,18 @@ pub fn fill(out: &mut impl Put, template: &str, args: &[&str]) {
             Some(body) => (true, body),
             None => (false, after),
         };
-        let digit = body.as_bytes().first().filter(|b| b.is_ascii_digit());
-        match (digit, body.as_bytes().get(1)) {
-            (Some(&digit), Some(b'}')) if usize::from(digit - b'0') < args.len() => {
+        match argument(body, args.len()) {
+            Some(index) => {
                 if code {
                     out.char('`');
                 }
-                out.str(args[usize::from(digit - b'0')]);
+                out.str(args[index]);
                 if code {
                     out.char('`');
                 }
                 rest = &body[2..];
             }
-            _ => {
+            None => {
                 out.char('{');
                 rest = after;
             }
@@ -918,19 +923,18 @@ pub fn fill_with(
             Some(body) => (true, body),
             None => (false, after),
         };
-        let digit = body.as_bytes().first().filter(|b| b.is_ascii_digit());
-        match (digit, body.as_bytes().get(1)) {
-            (Some(&digit), Some(b'}')) if usize::from(digit - b'0') < args => {
+        match argument(body, args) {
+            Some(index) => {
                 if code {
                     out.write_char('`')?;
                 }
-                arg(usize::from(digit - b'0'), out)?;
+                arg(index, out)?;
                 if code {
                     out.write_char('`')?;
                 }
                 rest = &body[2..];
             }
-            _ => {
+            None => {
                 out.write_char('{')?;
                 rest = after;
             }

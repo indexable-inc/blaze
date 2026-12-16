@@ -183,6 +183,25 @@ impl<A: Allocator + Clone> FromValue<A> for Blocks {
 
 impl<A: Allocator + Clone> ToValue<A> for Report {
     fn to_value(&self, alloc: A) -> Value<A> {
+        let mut finished = blaze_own::Vec::new_in(alloc.clone());
+        for (visit, report, depth) in self.walk(alloc.clone()) {
+            if let crate::Visit::Leave = visit {
+                // Each completed subtree leaves one value, so this report owns the
+                // last causes.len() values, already in the order they were declared.
+                let causes = finished.split_off(finished.len() - report.causes.len());
+                let value = report.value_with_causes(Value::List(causes), alloc.clone());
+                if depth == 0 {
+                    return value;
+                }
+                finished.push(value);
+            }
+        }
+        unreachable!("a report walk always leaves its root")
+    }
+}
+
+impl Report {
+    fn value_with_causes<A: Allocator + Clone>(&self, causes: Value<A>, alloc: A) -> Value<A> {
         let a = || alloc.clone();
         map_of(
             [
@@ -192,10 +211,7 @@ impl<A: Allocator + Clone> ToValue<A> for Report {
                 ("facts", self.facts.to_value(a())),
                 ("fixes", self.fixes.to_value(a())),
                 ("blocks", self.blocks.to_value(a())),
-                // A cause is a report: written through the list's own `to_value`, as deep as the
-                // report was built (a program's, never one read from untrusted bytes deeper
-                // than its reader's depth limit).
-                ("causes", self.causes.to_value(a())),
+                ("causes", causes),
                 ("headline", self.headline.to_value(a())),
                 ("severity", self.severity.to_value(a())),
             ],
@@ -206,18 +222,36 @@ impl<A: Allocator + Clone> ToValue<A> for Report {
 
 impl<A: Allocator + Clone> FromValue<A> for Report {
     fn from_value(c: &Cursor<'_, '_, A>) -> Result<Report, ShapeError<A>> {
-        c.fields(|f| {
-            Ok(Report {
-                at: f.take_opt("at")?,
-                log: f.take_opt("log")?,
-                rule: f.take_opt("rule")?,
-                facts: f.take("facts")?,
-                fixes: f.take("fixes")?,
-                blocks: f.take_opt("blocks")?,
-                causes: f.take("causes")?,
-                headline: f.take("headline")?,
-                severity: f.take("severity")?,
-            })
-        })
+        // A cursor may come from a reader with a larger depth budget. Bound both
+        // decoding and the returned Report's recursive drop. Each level opens a
+        // report map and its causes list, even when the list is empty.
+        read_report(c, blaze_json::Limits::SHIPPED.most_depth / 2)
     }
+}
+
+fn read_report<A: Allocator + Clone>(c: &Cursor<'_, '_, A>, remaining: usize) -> Result<Report, ShapeError<A>> {
+    if remaining == 0 {
+        return Err(c.invalid("Report", &"cause nesting exceeds the report depth limit"));
+    }
+    c.fields(|f| {
+        Ok(Report {
+            at: f.take_opt("at")?,
+            log: f.take_opt("log")?,
+            rule: f.take_opt("rule")?,
+            facts: f.take("facts")?,
+            fixes: f.take("fixes")?,
+            blocks: f.take_opt("blocks")?,
+            causes: {
+                // Grow only for validated children, not the untrusted list length.
+                let mut causes = Vec::new();
+                f.cursor("causes")?.each(|item| {
+                    causes.push(read_report(&item, remaining - 1)?);
+                    Ok::<(), ShapeError<A>>(())
+                })?;
+                causes
+            },
+            headline: f.take("headline")?,
+            severity: f.take("severity")?,
+        })
+    })
 }

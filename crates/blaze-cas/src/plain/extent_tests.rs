@@ -389,48 +389,58 @@ impl Driver for Watched<'_> {
         let mut pair = false;
         if let Some(stage) = &mut self.staging {
             for effect in effects.iter() {
-                if let Effect::Truncate { file, len, .. } = effect && file.as_str().contains("/stage-") {
-                    assert_eq!(*len, 0);
-                    assert!(!self.sim.exists(file), "reused another writer's private file");
-                    // A prior boot could have left a longer file at this name.
-                    self.sim.change(file, &vec![0xa5; 8 * PAGE]);
-                    self.private = Some(file.share());
-                } else if let Effect::Allocate { file, len, .. } = effect && file.as_str().contains("/stage-") {
-                    assert_eq!(self.private.as_ref(), Some(file));
-                    assert!(self.sim.contents(file).is_empty());
-                    assert_eq!(stage.allocated, 0);
-                    stage.allocated = *len;
-                } else if let Effect::Sync { file, tag } = effect && Some(file) == self.private.as_ref() {
-                    assert_eq!(stage.pairs, 2);
-                    stage.syncing = Some(*tag);
-                } else if let Effect::Lock { file, .. } = effect && file.as_str().ends_with("/flip") {
-                    assert!(stage.synced, "flip requested before the private sync completed");
-                    stage.flip = true;
+                if let Effect::Truncate { file, len, .. } = effect {
+                    if file.as_str().contains("/stage-") {
+                        assert_eq!(*len, 0);
+                        assert!(!self.sim.exists(file), "reused another writer's private file");
+                        // A prior boot could have left a longer file at this name.
+                        self.sim.change(file, &vec![0xa5; 8 * PAGE]);
+                        self.private = Some(file.share());
+                    }
+                } else if let Effect::Allocate { file, len, .. } = effect {
+                    if file.as_str().contains("/stage-") {
+                        assert_eq!(self.private.as_ref(), Some(file));
+                        assert!(self.sim.contents(file).is_empty());
+                        assert_eq!(stage.allocated, 0);
+                        stage.allocated = *len;
+                    }
+                } else if let Effect::Sync { file, tag } = effect {
+                    if Some(file) == self.private.as_ref() {
+                        assert_eq!(stage.pairs, 2);
+                        stage.syncing = Some(*tag);
+                    }
+                } else if let Effect::Lock { file, .. } = effect {
+                    if file.as_str().ends_with("/flip") {
+                        assert!(stage.synced, "flip requested before the private sync completed");
+                        stage.flip = true;
+                    }
                 }
             }
             if let [
                 Effect::WriteAt { file, at, bytes, tag },
                 Effect::WriteAt { file: second, at: next, bytes: rest, tag: other },
-            ] = effects.as_slice() && Some(file) == self.private.as_ref() {
-                assert!(!stage.flip && !stage.synced);
-                assert_eq!(file, second);
-                assert_ne!(tag, other);
-                let end = *at + u64::try_from(bytes.len()).unwrap();
-                let limit = *next + u64::try_from(rest.len()).unwrap();
-                assert!(!bytes.is_empty() && !rest.is_empty());
-                if stage.pairs == 0 {
-                    assert_eq!(u64::try_from(self.sim.contents(file).len()).unwrap(), stage.allocated);
-                    assert_eq!(*at, STORE_EXTENT_ALIGNMENT);
-                    assert_eq!(end, *next);
-                    stage.payload_end = limit;
-                } else {
-                    assert_eq!(*at, 0);
-                    assert_eq!(end, STORE_EXTENT_ALIGNMENT);
-                    assert_eq!(*next, stage.payload_end);
-                    assert_eq!(limit, stage.allocated);
+            ] = effects.as_slice() {
+                if Some(file) == self.private.as_ref() {
+                    assert!(!stage.flip && !stage.synced);
+                    assert_eq!(file, second);
+                    assert_ne!(tag, other);
+                    let end = *at + u64::try_from(bytes.len()).unwrap();
+                    let limit = *next + u64::try_from(rest.len()).unwrap();
+                    assert!(!bytes.is_empty() && !rest.is_empty());
+                    if stage.pairs == 0 {
+                        assert_eq!(u64::try_from(self.sim.contents(file).len()).unwrap(), stage.allocated);
+                        assert_eq!(*at, STORE_EXTENT_ALIGNMENT);
+                        assert_eq!(end, *next);
+                        stage.payload_end = limit;
+                    } else {
+                        assert_eq!(*at, 0);
+                        assert_eq!(end, STORE_EXTENT_ALIGNMENT);
+                        assert_eq!(*next, stage.payload_end);
+                        assert_eq!(limit, stage.allocated);
+                    }
+                    stage.pairs += 1;
+                    pair = true;
                 }
-                stage.pairs += 1;
-                pair = true;
             }
         }
         effects.retain(|effect| {
@@ -457,10 +467,12 @@ impl Driver for Watched<'_> {
         let first = out.len();
         let n = self.sim.poll(out, until);
         for completion in &mut out[first..] {
-            if let Some(stage) = &mut self.staging && stage.syncing == Some(completion.tag) {
-                assert!(matches!(completion.done, Done::Synced));
-                stage.synced = true;
-                stage.syncing = None;
+            if let Some(stage) = &mut self.staging {
+                if stage.syncing == Some(completion.tag) {
+                    assert!(matches!(completion.done, Done::Synced));
+                    stage.synced = true;
+                    stage.syncing = None;
+                }
             }
             if let Done::MappedWrite(map) = &mut completion.done {
                 self.write_base.set(map.bytes_mut().as_ptr().addr());

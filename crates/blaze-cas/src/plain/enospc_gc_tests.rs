@@ -260,10 +260,10 @@ fn verify_oracle(
                         let Some(got_rec) = reader.get(&rec_key) else {
                             return Err(broke(IssueBroken::DanglingRecord { step, root: name, key: rec_key.0 }));
                         };
-                        if let Some((id, expected)) = model.get(&rec_raw)
-                            && got_rec.bytes != expected.as_slice()
-                        {
-                            return Err(broke(IssueBroken::CorruptPayload { step, root: name, id: *id }));
+                        if let Some((id, expected)) = model.get(&rec_raw) {
+                            if got_rec.bytes != expected.as_slice() {
+                                return Err(broke(IssueBroken::CorruptPayload { step, root: name, id: *id }));
+                            }
                         }
                     }
                 }
@@ -275,10 +275,10 @@ fn verify_oracle(
                     let Some(got_rec) = reader.get(&rec_key) else {
                         return Err(broke(IssueBroken::DanglingRecord { step, root: name, key: rec_key.0 }));
                     };
-                    if let Some((id, expected)) = model.get(&rec_raw)
-                        && got_rec.bytes != expected.as_slice()
-                    {
-                        return Err(broke(IssueBroken::CorruptPayload { step, root: name, id: *id }));
+                    if let Some((id, expected)) = model.get(&rec_raw) {
+                        if got_rec.bytes != expected.as_slice() {
+                            return Err(broke(IssueBroken::CorruptPayload { step, root: name, id: *id }));
+                        }
                     }
                 }
             }
@@ -345,9 +345,7 @@ fn settle_cut(
             if store.owns(c.tag) {
                 store.complete(c, wall, effects);
                 seen = seen.saturating_add(1);
-                if let Some(limit) = cut_after
-                    && seen >= limit
-                {
+                if cut_after.is_some_and(|limit| seen >= limit) {
                     return Ok(false);
                 }
             }
@@ -784,10 +782,12 @@ fn run_concurrent_and_cross_version_gc_case(
                     break;
                 }
             };
-            if whole && let Err(why) = writer_a.map_all_for_maintenance(w, &mut effects) {
-                bstd::error::ignored(why, Ignore::RefusedCommit);
-                map_refused = true;
-                break;
+            if whole {
+                if let Err(why) = writer_a.map_all_for_maintenance(w, &mut effects) {
+                    bstd::error::ignored(why, Ignore::RefusedCommit);
+                    map_refused = true;
+                    break;
+                }
             }
             if !settle_cut(&mut sim, &mut writer_a, &mut effects, None, "map commit roots")? {
                 map_refused = true;
@@ -798,11 +798,11 @@ fn run_concurrent_and_cross_version_gc_case(
             }
         }
     }
-    if !map_refused
-        && let Err(why) = commit_ok(&mut sim, &mut writer_a, "writer_a commit v2")
-    {
-        // A clean commit refusal (e.g. `SweptUnder` / `RootGone`) is sound; a dangling root is not.
-        bstd::error::ignored(why, Ignore::RefusedCommit);
+    if !map_refused {
+        if let Err(why) = commit_ok(&mut sim, &mut writer_a, "writer_a commit v2") {
+            // A clean commit refusal (e.g. `SweptUnder` / `RootGone`) is sound; a dangling root is not.
+            bstd::error::ignored(why, Ignore::RefusedCommit);
+        }
     }
     let _ = (k_r0_leaf, k_r1_leaf);
 

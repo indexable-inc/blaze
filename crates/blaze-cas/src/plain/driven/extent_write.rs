@@ -11,7 +11,7 @@ use blaze_keyed::{
 };
 use blaze_own::Share;
 
-use super::{Driven, OWN_TAGS, Probe, Segment, format};
+use super::{Driven, Probe, Segment, format};
 use crate::Key;
 use crate::plain::extent::{
     AdmittedExtent, EXTENT_TAG, ExtentError, ExtentLoc, ExtentSpec, record_len, seal_segment_in_place,
@@ -87,11 +87,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         if self.driver.in_flight() != 0 || !self.own.is_empty() || !self.effects.is_empty() {
             return Err(StoreError::Busy { phase: what });
         }
-        let first = if self.core.owns(EffectTag(OWN_TAGS + 3)) || self.core.owns(EffectTag(OWN_TAGS + 4)) {
-            0
-        } else {
-            OWN_TAGS + 3
-        };
+        let first = self.driver_tags() + 3;
         for (tag, (at, bytes)) in [EffectTag(first), EffectTag(first + 1)].into_iter().zip(pieces) {
             self.effects.push(Effect::WriteAt { file: temp.share(), at, bytes, tag });
         }
@@ -235,11 +231,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
 
     /// One driver-owned request at a time, disjoint from Plain's completion tags.
     pub(super) fn extent_effect(&mut self, what: &'static str, ask: impl FnOnce(EffectTag) -> Effect) -> Result<Done, StoreError> {
-        let mut tag = EffectTag(OWN_TAGS + 2);
-        if self.core.owns(tag) {
-            // A custom PlainConfig may relocate Plain's entire tag range.
-            tag = EffectTag(0);
-        }
+        let tag = EffectTag(self.driver_tags() + 2);
         // A stalled request can still deliver its mapping. Never accept that
         // mapping as the writable file for a subsequent admission.
         if self.driver.in_flight() != 0 || self.own.iter().any(|c| c.tag == tag) {
@@ -252,10 +244,10 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         // run reports a pre-existing store failure even after completing
         // Remove. The caller already holds that failure and needs Remove's
         // actual result to diagnose a second failure during cleanup.
-        if let Err(error) = result
-            && !(cleaning_broken_store && done.is_some() && self.core.broken() == Some(&error))
-        {
-            return Err(error);
+        if let Err(error) = result {
+            if !(cleaning_broken_store && done.is_some() && self.core.broken() == Some(&error)) {
+                return Err(error);
+            }
         }
         done.ok_or(StoreError::Unfinished { what })
     }
