@@ -247,7 +247,94 @@ fn block_state_mut(blocks: &mut [BlockState], block: MBlock) -> &mut BlockState 
     blocks.get_mut(index(block)).expect("CFG block must have state")
 }
 
-fn clean_inst(func: &MFunc<'_>, i: usize, saved: u64) -> bool {
+// Every deferred definition must dominate every exit from entry. Its source
+// survives the verified prologue (only SP and FP are written there).
+#[derive(Default)]
+struct EntryCopies {
+    insts: [usize; a64_abi::CALLEE_SAVED_GPRS.len()],
+    len: usize,
+    dsts: u64,
+    srcs: u64,
+}
+
+impl EntryCopies {
+    fn defer(&mut self, func: &MFunc<'_>, i: usize) -> bool {
+        // Exclude IP0/IP1 (veneer scratch), platform X18, and all frame and saved registers.
+        let MOp::Mov {
+            dst: MReg::P(PReg::Gpr(dst)),
+            src: MReg::P(PReg::Gpr(src @ 0..=15)),
+            ..
+        } = func.ops[i] else {
+            return false;
+        };
+        if !a64_abi::is_callee_saved_gpr(dst, false)
+            || self.dsts & (1 << dst) != 0
+            || func.flags[i] != MInstFlags::NONE
+            || func.note_idx[i] != NO_NOTE
+            || func.vflag_def[i] != NO_VFLAG
+            || func.vflag_use[i] != NO_VFLAG
+        {
+            return false;
+        }
+        self.insts[self.len] = i;
+        self.len += 1;
+        self.dsts |= 1 << dst;
+        self.srcs |= 1 << src;
+        true
+    }
+
+    fn insts(&self) -> &[usize] {
+        &self.insts[..self.len]
+    }
+
+    // Only substitute ordinary GPR reads. A W copy clears the upper half,
+    // so forwarding an X read from its untruncated source would be wrong.
+    fn rewrite(&self, func: &MFunc<'_>, op: &mut MOp, clobbered: u64) -> bool {
+        let replace = |reg: &mut MReg, wide: bool| {
+            for &i in self.insts() {
+                let MOp::Mov { dst, src: MReg::P(PReg::Gpr(src)), wide: full } = func.ops[i]
+                else {
+                    return false;
+                };
+                if *reg == dst {
+                    if (wide && !full) || clobbered & (1 << src) != 0 {
+                        return false;
+                    }
+                    *reg = MReg::gpr(src);
+                    break;
+                }
+            }
+            true
+        };
+        if let MOp::Mov { src: r, wide, .. }
+        | MOp::Cbz { rt: r, wide, .. }
+        | MOp::Cbnz { rt: r, wide, .. }
+        | MOp::CmpImm { rn: r, wide, .. }
+        | MOp::CcmpImm { rn: r, wide, .. }
+        | MOp::TstImm { rn: r, wide, .. }
+        | MOp::AddImm { rn: r, wide, .. }
+        | MOp::SubImm { rn: r, wide, .. }
+        | MOp::LogicalImm { rn: r, wide, .. } = op
+        {
+            replace(r, *wide)
+        } else if let MOp::Tbz { rt, bit, .. } | MOp::Tbnz { rt, bit, .. } = op {
+            replace(rt, *bit >= 32)
+        } else if let MOp::CmpReg { rn, rm, wide, .. }
+        | MOp::CcmpReg { rn, rm, wide, .. }
+        | MOp::TstReg { rn, rm, wide, .. }
+        | MOp::AddReg { rn, rm, wide, .. }
+        | MOp::SubReg { rn, rm, wide, .. }
+        | MOp::LogicalReg { rn, rm, wide, .. }
+        | MOp::Csel { rn, rm, wide, .. } = op
+        {
+            replace(rn, *wide) && replace(rm, *wide)
+        } else {
+            false
+        }
+    }
+}
+
+fn clean_inst(func: &MFunc<'_>, i: usize, saved: u64, entry: Option<&mut EntryCopies>) -> bool {
     let (Some(op), Some(flags), Some(&note_head)) =
         (func.ops.get(i), func.flags.get(i), func.note_idx.get(i))
     else {
@@ -299,7 +386,9 @@ fn clean_inst(func: &MFunc<'_>, i: usize, saved: u64) -> bool {
     }
     let (uses, defs) = explicit_phys_masks(op, &func.copy_pairs);
     let frame_regs = (1 << 31) | (1 << 30) | (1 << 29);
-    head == NO_NOTE && (uses | defs) & frame_regs == 0 && defs & saved == 0
+    head == NO_NOTE
+        && (uses | defs) & frame_regs == 0
+        && (defs & saved == 0 || entry.is_some_and(|copies| copies.defer(func, i)))
 }
 
 pub fn shrink_wrap_mfunc<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> ShrinkWrapStats {
@@ -327,6 +416,7 @@ pub fn shrink_wrap_mfunc<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> ShrinkWr
     blocks.resize(n_blocks, BlockState::default());
     let mut reachable = Vec::with_capacity_in(n_blocks, alloc);
     reachable.push(entry);
+    let mut copies = EntryCopies::default();
     block_state_mut(&mut blocks, entry).reachable = true;
     let mut cursor = 0;
     while let Some(&block) = reachable.get(cursor) {
@@ -360,8 +450,15 @@ pub fn shrink_wrap_mfunc<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> ShrinkWr
         let state = block_state_mut(&mut blocks, block);
         state.pending_preds = func.block_preds(block).len();
         state.early_ret = ret;
-        state.clean =
-            (body_start..range.end).all(|i| skip.contains(&i) || clean_inst(func, i, saved));
+        let mut before_branch = block == entry;
+        state.clean = (body_start..range.end).all(|i| {
+            let clean = skip.contains(&i)
+                || clean_inst(func, i, saved, before_branch.then_some(&mut copies));
+            before_branch = before_branch
+                && func.ops[i].branch_target().is_none()
+                && !func.ops[i].is_unconditional_terminator();
+            clean
+        });
     }
     if !block_state(&blocks, entry).clean {
         return stats;
@@ -428,9 +525,11 @@ pub fn shrink_wrap_mfunc<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> ShrinkWr
         }
     }
 
+    let prologue_insts = || save.clone().chain(copies.insts().iter().copied());
     let extra_insts = direct_saves
-        .saturating_mul(save.len())
-        .saturating_add(preheader_count.saturating_mul(save.len().saturating_add(1)))
+        .saturating_add(preheader_count)
+        .saturating_mul(save.len().saturating_add(copies.len))
+        .saturating_add(preheader_count)
         .saturating_add(func.block_order.len());
     let mut rebuilt = MFunc::with_rebuild_capacity(func, false, extra_insts, preheader_count, alloc);
     rebuilt.notes.extend_from_slice(&func.notes);
@@ -452,11 +551,12 @@ pub fn shrink_wrap_mfunc<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> ShrinkWr
             stats.preheaders_inserted = stats.preheaders_inserted.saturating_add(1);
         }
     }
+    let mut active = EntryCopies::default();
     for (pos, &block) in func.block_order.iter().enumerate() {
         let state = *block_state(&blocks, block);
         rebuilt.begin_block(block);
         if state.direct_save {
-            for i in save.clone() {
+            for i in prologue_insts() {
                 copy_inst(func, &mut rebuilt, i);
             }
         }
@@ -467,35 +567,74 @@ pub fn shrink_wrap_mfunc<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> ShrinkWr
         }
         let restore_start = if remove_restore { range.end - 1 - restore.len() } else { range.end };
         let mut falls_through = true;
+        let mut clobbered = 0;
+        let terminal = state.early_ret && func.block_succs(block).is_empty();
         for i in range.clone() {
             if (block == entry && save.contains(&i))
                 || (remove_restore && (restore_start..range.end - 1).contains(&i))
             {
                 continue;
             }
-            let Some(&op) = func.ops.get(i) else { return ShrinkWrapStats::default() };
+            let Some(mut op) = func.ops.get(i).copied() else { return ShrinkWrapStats::default() };
+            let mut changed = false;
             falls_through &= !op.is_unconditional_terminator();
+            if state.prefix {
+                if block == entry && copies.insts().get(active.len) == Some(&i) {
+                    // Reads before this definition still see the caller's register.
+                    if !active.defer(func, i) {
+                        return ShrinkWrapStats::default();
+                    }
+                    continue;
+                }
+                if active.len != 0 {
+                    let (uses, defs) = explicit_phys_masks(&op, &func.copy_pairs);
+                    if uses & active.dsts != 0 {
+                        if func.flags[i].contains(MInstFlags::PINNED)
+                            || func.note_idx[i] != NO_NOTE
+                            || !active.rewrite(func, &mut op, clobbered)
+                        {
+                            return ShrinkWrapStats::default();
+                        }
+                        if matches!(op, MOp::Mov { dst, src, wide: true } if dst == src)
+                            && func.flags[i].is_empty()
+                            && func.vflag_def[i] == NO_VFLAG
+                            && func.vflag_use[i] == NO_VFLAG
+                        {
+                            continue;
+                        }
+                        changed = true;
+                    }
+                    // A terminal return may consume the last use and then reuse
+                    // the source, e.g. add x0, x19, x1. No successor needs it.
+                    clobbered |= defs & active.srcs;
+                    if clobbered != 0 && !terminal {
+                        return ShrinkWrapStats::default();
+                    }
+                }
+                if let Some(preheader) =
+                    op.branch_target().and_then(|b| block_state(&blocks, b).preheader)
+                {
+                    op = retarget(op, preheader);
+                    changed = true;
+                }
+            }
             copy_inst(func, &mut rebuilt, i);
-            if state.prefix
-                && let Some(target) = op.branch_target()
-                && let Some(preheader) = block_state(&blocks, target).preheader
-                && let Some(new_op) = rebuilt.ops.last_mut()
-            {
-                *new_op = retarget(op, preheader);
+            if changed {
+                *rebuilt.ops.last_mut().expect("copied instruction") = op;
             }
         }
-        if state.prefix
-            && falls_through
-            && let Some(&next) = func.block_order.get(pos + 1)
-            && let Some(target) = block_state(&blocks, next).preheader
-        {
-            rebuilt.push_inst(MOp::B { target }, BRANCH);
+        if state.prefix && falls_through {
+            if let Some(target) =
+                func.block_order.get(pos + 1).and_then(|&b| block_state(&blocks, b).preheader)
+            {
+                rebuilt.push_inst(MOp::B { target }, BRANCH);
+            }
         }
         rebuilt.end_block(block);
     }
     for (preheader, target) in preheaders {
         rebuilt.begin_block(preheader);
-        for i in save.clone() {
+        for i in prologue_insts() {
             copy_inst(func, &mut rebuilt, i);
         }
         rebuilt.push_inst(MOp::B { target }, BRANCH);
@@ -574,6 +713,7 @@ mod tests {
     enum SlowPath {
         Return,
         Clobber,
+        UseCopies,
         Loop,
         EntryBackedge,
     }
@@ -587,6 +727,17 @@ mod tests {
         frame: Frame,
         path: SlowPath,
         entry_op: Option<MOp>,
+    ) -> MFunc<'static> {
+        guard_fixture(alloc, frame, path, entry_op.as_slice(), X0, &[])
+    }
+
+    fn guard_fixture(
+        alloc: Alloc<'static>,
+        frame: Frame,
+        path: SlowPath,
+        entry_ops: &[MOp],
+        guard: MReg,
+        early_ops: &[MOp],
     ) -> MFunc<'static> {
         let mut func = MFunc::new(MFuncOpts {
             os: Os::MacOs,
@@ -611,15 +762,24 @@ mod tests {
                 func.push_inst(LEAF_SAVE, frame_flags(LEAF_SAVE));
             }
         }
-        if let Some(op) = entry_op {
+        for &op in entry_ops {
             func.push_inst(op, PLAIN);
         }
-        func.push_inst(MOp::Cbz { rt: X0, target: early, wide: true }, BRANCH);
+        func.push_inst(MOp::Cbz { rt: guard, target: early, wide: true }, BRANCH);
         func.end_block(entry);
 
         func.begin_block(slow);
         match path {
             SlowPath::Return => finish_return(&mut func, frame),
+            SlowPath::UseCopies => {
+                func.push_inst(
+                    MOp::AddReg {
+                        dst: X19, rn: X19, rm: X20, shift: None, wide: true, sets_flags: false,
+                    },
+                    PLAIN,
+                );
+                finish_slow(&mut func, frame);
+            }
             SlowPath::EntryBackedge => {
                 func.push_inst(MOp::B { target: entry }, BRANCH);
             }
@@ -665,6 +825,9 @@ mod tests {
             func.end_block(exit);
         }
         func.begin_block(early);
+        for &op in early_ops {
+            func.push_inst(op, PLAIN);
+        }
         finish_return(&mut func, frame);
         func.end_block(early);
         func.rebuild_cfg(alloc);
@@ -788,6 +951,124 @@ mod tests {
     }
 
     #[test]
+    fn shrink_wrap_defers_guard_copies_after_saves_and_forwards_early_reads() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let copies = [mov(X19, X0), mov(X20, X1)];
+        for frame in [Frame::Canonical, Frame::Leaf] {
+            let mut func = guard_fixture(
+                alloc, frame, SlowPath::UseCopies, &copies, X19, &[mov(X0, X20)],
+            );
+            let entry = func.block_order[0];
+            let slow = func.block_order[1];
+            let early = func.block_order[2];
+            assert_eq!(mverify(&func), Ok(()));
+            assert_eq!(run_fixture(&func, 0, 7, 0), 7);
+            assert_eq!(run_fixture(&func, 1, 7, 0), 15);
+            assert_eq!(shrink_wrap_mfunc(&mut func, alloc).shrink_wrapped_fns, 1);
+            assert_eq!(ops_in(&func, entry), &[MOp::Cbz { rt: X0, target: early, wide: true }]);
+            assert_eq!(ops_in(&func, early), &[mov(X0, X1), MOp::Ret]);
+            let body = ops_in(&func, slow);
+            let canonical = [frame_record(), SET_FP, CANONICAL_SAVE, SUB_SP];
+            let saves: &[MOp] = match frame {
+                Frame::Canonical => &canonical,
+                Frame::Leaf => &[SUB_SP, LEAF_SAVE],
+            };
+            assert!(body.starts_with(saves));
+            assert!(body[saves.len()..].starts_with(&copies));
+            assert_eq!(mverify(&func), Ok(()));
+            assert_eq!(run_fixture(&func, 0, 7, 0), 7);
+            assert_eq!(run_fixture(&func, 1, 7, 0), 15);
+        }
+    }
+
+    #[test]
+    fn shrink_wrap_defers_copy_once_before_loop_and_drops_identity_return() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut func = guard_fixture(
+            alloc, Frame::Leaf, SlowPath::Loop, &[mov(X19, X0)], X19, &[mov(X0, X19)],
+        );
+        let header = func.block_order[1];
+        let early = *func.block_order.last().expect("early return");
+        assert_eq!(shrink_wrap_mfunc(&mut func, alloc).preheaders_inserted, 1);
+        let preheader = *func.block_order.last().expect("loop preheader");
+        assert_eq!(
+            ops_in(&func, preheader),
+            &[SUB_SP, LEAF_SAVE, mov(X19, X0), MOp::B { target: header }],
+        );
+        assert_eq!(ops_in(&func, early), &[MOp::Ret]);
+        assert_eq!(mverify(&func), Ok(()));
+        assert_eq!(run_fixture(&func, 0, 3, 5), 0);
+        assert_eq!(run_fixture(&func, 1, 3, 5), 9);
+    }
+
+    #[test]
+    fn shrink_wrap_preserves_pre_copy_reads_and_rejects_bypassed_copies() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let before = mov(X2, X19);
+        let copy = mov(X19, X0);
+        let mut func = guard_fixture(
+            alloc, Frame::Leaf, SlowPath::Clobber, &[before, copy], X19, &[mov(X0, X2)],
+        );
+        let entry = func.block_order[0];
+        let early = func.block_order[2];
+        assert_eq!(shrink_wrap_mfunc(&mut func, alloc).shrink_wrapped_fns, 1);
+        assert_eq!(ops_in(&func, entry), &[before, MOp::Cbz { rt: X0, target: early, wide: true }]);
+        assert_eq!(run_fixture(&func, 0, 0, 0), !0u64);
+
+        let mut bypass = guard_fixture(
+            alloc, Frame::Leaf, SlowPath::Clobber, &[MOp::Nop, copy], X19, &[],
+        );
+        let guard = bypass.block_inst_range(bypass.block_order[0]).start + 2;
+        bypass.ops[guard] = MOp::Cbz { rt: X1, target: bypass.block_order[2], wide: true };
+        bypass.flags[guard] = BRANCH;
+        assert_eq!(shrink_wrap_mfunc(&mut bypass, alloc), ShrinkWrapStats::default());
+    }
+
+    #[test]
+    fn shrink_wrap_forwards_word_copy_to_word_reads_only() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let copy = MOp::Mov { dst: X19, src: X0, wide: false };
+        let read = MOp::Mov { dst: X0, src: X19, wide: false };
+        let mut func = guard_fixture(
+            alloc, Frame::Leaf, SlowPath::Clobber, &[copy], X1, &[read],
+        );
+        let slow = func.block_order[1];
+        let early = func.block_order[2];
+        assert_eq!(shrink_wrap_mfunc(&mut func, alloc).shrink_wrapped_fns, 1);
+        assert!(ops_in(&func, slow).starts_with(&[SUB_SP, LEAF_SAVE, copy]));
+        // mov w0, w0 still zero-extends the result.
+        assert_eq!(
+            ops_in(&func, early),
+            &[MOp::Mov { dst: X0, src: X0, wide: false }, MOp::Ret],
+        );
+        assert_eq!(mverify(&func), Ok(()));
+    }
+
+    #[test]
+    fn shrink_wrap_rejects_clobbered_sources_redefined_copies_and_widened_reads() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let copy = mov(X19, X0);
+        let clobber = mov(X0, X1);
+        let redefine = mov(X19, X2);
+        let narrow = MOp::Mov { dst: X19, src: X0, wide: false };
+        let cases: &[(&[MOp], &[MOp])] = &[
+            (&[copy, clobber], &[]),
+            (&[copy, redefine], &[]),
+            (&[copy], &[clobber, mov(X0, X19)]),
+            (&[copy], &[redefine]),
+            (&[narrow], &[]),
+        ];
+        for &(guard, early) in cases {
+            let mut func = guard_fixture(
+                alloc, Frame::Leaf, SlowPath::Clobber, guard, X19, early,
+            );
+            assert_eq!(mverify(&func), Ok(()));
+            assert_eq!(shrink_wrap_mfunc(&mut func, alloc), ShrinkWrapStats::default());
+            assert!(func.ops.starts_with(&[SUB_SP, LEAF_SAVE]));
+        }
+    }
+
+    #[test]
     fn shrink_wrap_rejects_stack_use_faulting_load_saved_write_and_entry_backedge() {
         let alloc = blaze_own::testing::heap().alloc();
         for (path, entry_op) in [
@@ -809,7 +1090,7 @@ mod tests {
                     signed: false,
                 }),
             ),
-            (SlowPath::Clobber, Some(mov(X19, X0))),
+            (SlowPath::Clobber, Some(mov(X19, X20))),
             (SlowPath::EntryBackedge, None),
         ] {
             let mut func = fixture(alloc, Frame::Leaf, path, entry_op);

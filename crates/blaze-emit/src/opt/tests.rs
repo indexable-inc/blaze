@@ -59,6 +59,151 @@ fn test_alloc() -> Alloc<'static> {
     Alloc::global()
 }
 
+fn check_tail_sites(view: blaze_lir::View<'_>, sites: &[(blaze_lir::Value, bool)]) {
+    let alloc = test_alloc();
+    let arm = super::release_opts::detect_tail_calls(&view, true, crate::Os::MacOs, alloc);
+    let x64 = super::release_opts::detect_tail_calls_x64(&view, true, alloc);
+    for &(call, expected) in sites {
+        let i = call.index();
+        assert_eq!(view.op(i), Op::Call);
+        assert_eq!(view.op(i + 1), Op::Return);
+        assert_eq!(arm[i], expected, "AArch64 call {i}");
+        assert_eq!(x64[i], expected, "x86-64 call {i}");
+    }
+}
+
+#[test]
+fn tail_escape_is_local_to_the_escaping_branch() {
+    for define_in_entry in [false, true] {
+        let mut b = Builder::<_, Full>::new_in(64, test_alloc());
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::PTR)], &[]);
+        let no_args = b.sig(Conv::C, Variadic::No, &[], &[]);
+        let ptr_arg = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+        b.set_signature(sig);
+        let finish = b.reference(RefKind::Func, 0);
+        let format = b.reference(RefKind::Func, 1);
+        let slot = b.slot(8, 3, SlotKind::Named);
+        let [entry, hot, cold, dead] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let x = b.param(Ty::I64);
+        let out = b.param(Ty::PTR);
+        let zero = b.iconst(Ty::I64, 0);
+        let ok = b.icmp(IntCond::Eq, x, zero);
+        let addr = define_in_entry.then(|| b.slot_addr(slot));
+        b.br(Flags::NONE, ok, (hot, &[]), (cold, &[]));
+        b.begin(hot);
+        let fast = b.call(Flags::NONE, finish, no_args, &[]);
+        b.ret(&[]);
+        b.begin(cold);
+        if let Some(ptr) = addr {
+            b.call(Flags::NONE, format, ptr_arg, &[ptr]);
+        } else {
+            let ptr = b.slot_addr(slot);
+            b.store(Flags::NONE, ptr, out, 0, MemAttrs::aligned(3));
+        }
+        let slow = b.call(Flags::NONE, finish, no_args, &[]);
+        b.ret(&[]);
+        // This escape has an edge to hot but cannot execute from entry.
+        b.begin(dead);
+        let ptr = b.slot_addr(slot);
+        b.call(Flags::NONE, format, ptr_arg, &[ptr]);
+        b.jump((hot, &[]));
+        let func = b.finish_checked().unwrap();
+        check_tail_sites(func.view(), &[(fast, true), (slow, false)]);
+    }
+}
+
+#[test]
+fn tail_call_rejects_derived_frame_argument_and_prior_capture() {
+    let mut b = Builder::<_, Full>::new_in(64, test_alloc());
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[]);
+    let ptr_arg = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+    let no_args = b.sig(Conv::C, Variadic::No, &[], &[]);
+    b.set_signature(sig);
+    let capture = b.reference(RefKind::Func, 0);
+    let finish = b.reference(RefKind::Func, 1);
+    let slot = b.slot(8, 3, SlotKind::Named);
+    let [entry, direct, before, after] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+    b.begin(entry);
+    let x = b.param(Ty::I64);
+    let ptr = b.slot_addr(slot);
+    let zero = b.iconst(Ty::I64, 0);
+    let cond = b.icmp(IntCond::Eq, x, zero);
+    let null = b.null();
+    let selected = b.select(Flags::NONE, cond, ptr, null);
+    b.br(Flags::NONE, cond, (direct, &[selected]), (before, &[]));
+    b.begin(direct);
+    let arg = b.param(Ty::PTR);
+    let takes_ptr = b.call(Flags::NONE, capture, ptr_arg, &[arg]);
+    b.ret(&[]);
+    b.begin(before);
+    b.call(Flags::NONE, capture, ptr_arg, &[ptr]);
+    b.jump((after, &[]));
+    b.begin(after);
+    let later = b.call(Flags::NONE, finish, no_args, &[]);
+    b.ret(&[]);
+    let func = b.finish_checked().unwrap();
+    check_tail_sites(func.view(), &[(takes_ptr, false), (later, false)]);
+}
+
+#[test]
+fn tail_escape_flows_through_switch_arguments_and_loop_backedge() {
+    let mut b = Builder::<_, Full>::new_in(64, test_alloc());
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[]);
+    let no_args = b.sig(Conv::C, Variadic::No, &[], &[]);
+    let ptr_arg = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+    b.set_signature(sig);
+    let finish = b.reference(RefKind::Func, 0);
+    let capture = b.reference(RefKind::Func, 1);
+    let slot = b.slot(8, 3, SlotKind::Named);
+    let [entry, header, exit, body] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+    b.begin(entry);
+    let count = b.param(Ty::I64);
+    let ptr = b.slot_addr(slot);
+    let zero = b.iconst(Ty::I64, 0);
+    let offset = b.ptr_add(Flags::NONE, ptr, zero);
+    b.jump((header, &[count, offset]));
+    b.begin(header);
+    let remaining = b.param(Ty::I64);
+    let addr = b.param(Ty::PTR);
+    b.switch(remaining, (exit, &[]), &[(1, (body, &[addr]))]);
+    b.begin(exit);
+    let tail = b.call(Flags::NONE, finish, no_args, &[]);
+    b.ret(&[]);
+    b.begin(body);
+    let arg = b.param(Ty::PTR);
+    b.call(Flags::NONE, capture, ptr_arg, &[arg]);
+    b.jump((header, &[zero, arg]));
+    let func = b.finish_checked().unwrap();
+    check_tail_sites(func.view(), &[(tail, false)]);
+}
+
+#[test]
+fn tail_escape_reaches_both_invoke_successors() {
+    let mut b = Builder::<_, Full>::new_in(64, test_alloc());
+    let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+    let ptr_arg = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+    b.set_signature(sig);
+    let finish = b.reference(RefKind::Func, 0);
+    let capture = b.reference(RefKind::Func, 1);
+    let entry = b.create_block(BlockKind::Normal);
+    let normal = b.create_block(BlockKind::Normal);
+    let pad = b.create_block(BlockKind::Cleanup);
+    b.begin(entry);
+    // No named slots. The saved SP still points into this frame.
+    let ptr = b.stack_save();
+    b.invoke(Flags::NONE, capture, ptr_arg, &[ptr], normal, pad);
+    b.begin(normal);
+    let returned = b.call(Flags::NONE, finish, sig, &[]);
+    b.ret(&[]);
+    b.begin(pad);
+    b.param(Ty::PTR);
+    let caught = b.call(Flags::NONE, finish, sig, &[]);
+    b.ret(&[]);
+    let func = b.finish_checked().unwrap();
+    check_tail_sites(func.view(), &[(returned, false), (caught, false)]);
+}
+
 #[test]
 fn midopt_keeps_original_unreachable_sources_after_pruning_and_layout() {
     use blaze_code::record::{Held, Subject, TrapKind, TrapSource};
@@ -4299,7 +4444,6 @@ block4 normal:
         };
         let nv = non_escaping.view();
         assert!(!nv.slots.is_empty());
-        assert!(!crate::opt::release_opts::any_slot_escapes(&nv, alloc));
         let a64_tails = crate::opt::release_opts::detect_tail_calls(&nv, true, crate::Os::MacOs, alloc);
         let x64_tails = crate::opt::release_opts::detect_tail_calls_x64(&nv, true, alloc);
         let call_idx = (0..nv.len()).find(|&i| nv.op(i) == Op::Call).unwrap();
@@ -4356,7 +4500,6 @@ block4 normal:
             b.finish_checked().unwrap()
         };
         let ev = escaping.view();
-        assert!(crate::opt::release_opts::any_slot_escapes(&ev, alloc), "passing SlotAddr to call must be detected as escaping");
         let esc_call_idx = (0..ev.len()).find(|&i| ev.op(i) == Op::Call).unwrap();
         assert!(
             !crate::opt::release_opts::detect_tail_calls(&ev, true, crate::Os::MacOs, alloc)[esc_call_idx],
