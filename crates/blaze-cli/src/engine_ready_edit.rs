@@ -366,10 +366,9 @@ pub(crate) enum PhasesWhy {
     /// `Pointer::certifies_under`): the rows whose kind's producer moved are entered by their
     /// keys, which the wake (from moved files alone) does not find; the phase path plans them.
     ToolsMoved,
-    /// The stored answer is another checkout's (engine_answer.rs `LATEST_ROOT`: this checkout
-    /// had none): its leaves were all followed here and its journal places are not this
-    /// checkout's, so no wake from changed files is proved; the phase path plans every file.
-    OtherCheckout,
+    /// Scoped reuse needs standing producers and a complete edit of the requested files.
+    ScopedCoverage,
+    MissingProducer,
     /// The forward wake entered a task whose kind is not yet on the ready path (e.g. a
     /// signature, crate scope, or impl bucket).
     ReadyKind(blaze_drive::Kind),
@@ -400,9 +399,8 @@ pub(crate) enum StoredBase {
     /// checkout (`marked == None`), eligible for zero-phase certificate adoption (0 files differ)
     /// and `Ready` edit admission (`k` files differ).
     OtherCheckout,
-    /// A whole-workspace answer being narrowed into a scoped check (`-p`/`--bin`), routed through
-    /// the phase path so out-of-scope rows and findings are dropped cleanly.
-    ScopedNarrow,
+    /// Same checkout, different scope. Only a complete plan can prove this overlap.
+    ScopedNarrow { overlap: usize },
 }
 
 impl PhasesWhy {
@@ -416,7 +414,8 @@ impl PhasesWhy {
             PhasesWhy::ScriptRead => "a build script's read of the checkout moved (a `Given` cell and the `Script` tasks reading it, not on the ready path yet)",
             PhasesWhy::NothingMoved => "nothing moved",
             PhasesWhy::ToolsMoved => "a tool moved since the stored answer (its rows are entered by their keys)",
-            PhasesWhy::OtherCheckout => "the stored answer is another checkout's (this one had none)",
+            PhasesWhy::ScopedCoverage => "no verified scoped overlap or the delta needs units, names or file retirement",
+            PhasesWhy::MissingProducer => "a standing row lacks its producer record",
             PhasesWhy::ReadyKind(kind) => match kind {
                 blaze_drive::Kind::Signature => "the edit enters a Signature task (not on the ready path yet)",
                 blaze_drive::Kind::CrateScope => "the edit enters a CrateScope task (not on the ready path yet)",
@@ -441,9 +440,8 @@ impl core::fmt::Display for EditPath<'_> {
     }
 }
 
-/// The facts [`choose_driver`] decides from, every one known before any task is planned or any
-/// row read: the override, the stored answer's root and what it is to this request, the sweep's
-/// changed leaves and what they prove.
+/// The override, base and sweep proofs. A sibling scope also needs a complete
+/// comparison of the planned files and their producers before driver admission.
 #[derive(Clone, Copy)]
 pub(crate) struct DriverFacts<'r, 'a> {
     /// `--driver=ready|phases` (main.rs `Flags::driver`), or `None`: chosen from the facts.
@@ -477,11 +475,15 @@ pub(crate) fn choose_driver(facts: &DriverFacts<'_, '_>, script_wakes: impl FnOn
         Some(Driver::Ready) => Ok(Err(ReadyRefused::Root(why))),
         None | Some(Driver::Phases) => Ok(Ok(Chosen::Phases(why))),
     };
-    let Some(root) = facts.root else { return Ok(Ok(Chosen::Wake { files: 0 })) };
+    let scoped = matches!(facts.base, StoredBase::ScopedNarrow { .. });
+    let Some(root) = facts.root else {
+        return if scoped { refuse(PhasesWhy::ScopedCoverage) } else { Ok(Ok(Chosen::Wake { files: 0 })) };
+    };
     match facts.base {
         StoredBase::Own | StoredBase::OtherCheckout => {}
         StoredBase::ToolsMoved => return refuse(PhasesWhy::ToolsMoved),
-        StoredBase::ScopedNarrow => return refuse(PhasesWhy::OtherCheckout),
+        StoredBase::ScopedNarrow { overlap: 0 } => return refuse(PhasesWhy::ScopedCoverage),
+        StoredBase::ScopedNarrow { .. } => {}
     }
     // Leaf check tasks (`BodyCheck` / `Lint`) define no cells read by other tasks: an unrelated
     // owed leaf task outside the edited files/entering closure does not block `Ready` (checked in
@@ -496,7 +498,7 @@ pub(crate) fn choose_driver(facts: &DriverFacts<'_, '_>, script_wakes: impl FnOn
         return refuse(PhasesWhy::Owed { tasks: root.owed_tasks.len(), cells: root.owed_cells.len() });
     }
     let changed = facts.changed;
-    if changed.is_empty() {
+    if changed.is_empty() && !scoped {
         return refuse(PhasesWhy::NothingMoved);
     }
     if !facts.stood || changed.iter().any(|one| !matches!(one.kind, crate::sweep::LeafKind::Slot) && !one.kind.by_script()) {
@@ -904,6 +906,7 @@ pub(crate) fn wake<'a>(
     outlined: &[crate::engine_tasks::Outlined<'_>],
     given: &[(Name, ContentId)],
     files: &[(Name, &[blaze_engine::Planned])],
+    uncovered: &[Name],
     alloc: blaze_own::SharedAlloc<'a>,
 ) -> Result<(SVec<'a, Name>, Woke), CliError> {
     let mut woke = Woke::default();
@@ -980,6 +983,9 @@ pub(crate) fn wake<'a>(
         woken.push((file, Woken::Keyed));
         woke.files += 1;
     }
+    // A new view has no stored read edges. Enter it and any repairs by key
+    // before deduplication, forward checking, and the owed-task guard.
+    woken.extend(uncovered.iter().map(|&name| (name, Woken::Keyed)));
     // One definer a file: sorted by cell id over all of them for `forward`'s search.
     moved.sort_unstable_by_key(|one| one.id);
     woke.moved = moved.len();
