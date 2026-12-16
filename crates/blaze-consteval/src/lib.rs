@@ -295,11 +295,17 @@ pub trait ConstWorld: LayoutFacts {
     }
     /// Local identity for record keys, function pointers and vtables.
     fn code_id(&self, item: ItemKey) -> ContentId;
+    /// The resolved function head before substituting the reflected instance's
+    /// arguments. Closures instead carry their signature in `LayoutFacts::closure`.
+    /// A world without a signature for this item must return `None`.
+    fn code_signature(&self, item: ItemKey) -> Option<blaze_typeck::FnSig<'_>>;
     /// Implementation and dependencies of the reflected item. Worlds without
     /// dependency information must refuse reflection, even for a known symbol.
     /// Include the defining units of nominal arguments supplied by the caller.
-    fn transitive_code_id(&self, _item: ItemKey, _dependencies: &[ItemKey]) -> ContentId {
-        ContentId([0; 32])
+    fn transitive_code_id(
+        &self, _item: ItemKey, _dependencies: &[ItemKey],
+    ) -> Result<ContentId, blaze_build::code_hash::FnCodeHashError> {
+        Err(blaze_build::code_hash::FnCodeHashError::MissingWorld)
     }
     /// Whether `item` is a `static` (or `static mut`): its record is then the static's own
     /// memory, and the allocations written through it are marked so (`DataAlloc::mutable`).

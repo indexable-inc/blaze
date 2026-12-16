@@ -1491,6 +1491,7 @@ impl IntrinsicClass {
             | Which::BlazeVariantName
             | Which::BlazeFieldName
             | Which::BlazeTypeSchemaHash
+            | Which::BlazeFnCodeHash
             | Which::BlazeCodeId
             | Which::FieldRepresentingTypeName
             | Which::TypeIdVariantName

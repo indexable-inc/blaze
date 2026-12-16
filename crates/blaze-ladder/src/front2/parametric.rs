@@ -371,6 +371,8 @@ mod tests {
         assert_eq!(classify(Which::NeedsDrop), Some(ParametricIntrinsic::Layout(LayoutIntrinsicKind::NeedsDrop)));
         assert!(matches!(classify(Which::BlazeTypeSchemaHash),
             Some(ParametricIntrinsic::Nominal(NominalIntrinsicKind::Reflection(_)))));
+        assert_eq!(classify(Which::BlazeFnCodeHash),
+            Some(ParametricIntrinsic::Nominal(NominalIntrinsicKind::Reflection(Name::of("blaze_fn_code_hash")))));
         assert_eq!(classify(Which::Transmute), None);
     }
 

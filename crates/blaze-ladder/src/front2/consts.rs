@@ -1148,7 +1148,14 @@ impl<'n, S: NamesSource<'n>> ConstWorld for ConstsWorld<'_, '_, 'n, S> {
         item_code_id(item, text)
     }
 
-    fn transitive_code_id(&self, item: ItemKey, dependencies: &[ItemKey]) -> ContentId {
+    fn code_signature(&self, item: ItemKey) -> Option<tc::FnSig<'_>> {
+        let head = self.store.fns.get(&item).filter(|head| head.has_body)?;
+        Some(head.fn_sig(self.store.fn_output(item)?, self.store.tys.view()))
+    }
+
+    fn transitive_code_id(
+        &self, item: ItemKey, dependencies: &[ItemKey],
+    ) -> Result<ContentId, blaze_build::code_hash::FnCodeHashError> {
         self.code_root(item)
             .and_then(|(owner, text)| {
                 super::code_id::linked_code_id(
@@ -1156,7 +1163,7 @@ impl<'n, S: NamesSource<'n>> ConstWorld for ConstsWorld<'_, '_, 'n, S> {
                     &mut self.code_inputs.borrow_mut(), self.alloc,
                 )
             })
-            .unwrap_or(ContentId([0; 32]))
+            .ok_or(blaze_build::code_hash::FnCodeHashError::MissingBody)
     }
 
     /// From the heads' table of statics (heads.rs `statics`, the checker's `Def::Static`).

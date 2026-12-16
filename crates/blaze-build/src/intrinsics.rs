@@ -226,6 +226,9 @@ pub enum Which {
     /// of field `field` of variant `variant` of `T` (`""` if out of range or no fields;
     /// consteval-only like `type_name`).
     BlazeFieldName,
+    /// `blaze_fn_code_hash::<F>()`: transitive implementation and structural signature
+    /// hash of a concrete function item or closure ([`crate::code_hash::hash_fn_code`]).
+    BlazeFnCodeHash,
     /// blaze's `blaze_int_cast::<S, D>(x)`: `x as D` ([`int_cast_bits`] the rule).
     BlazeIntCast,
     /// blaze's `blaze_is_enum::<T>() -> bool`: whether `T` is an `enum` ADT ([`is_enum`] the rule).
@@ -454,6 +457,12 @@ pub const TABLE: &[Entry] = &[
         Which::BlazeFieldName,
         "blaze: compile-time identifier of field `field` of variant `variant` of `T` (`\"\"` when out of range or non-aggregate).",
         "a constant `&'static str` evaluated in `blaze-consteval`",
+    ),
+    e(
+        "blaze_fn_code_hash",
+        Which::BlazeFnCodeHash,
+        "blaze: deterministic 32-byte BLAKE3 hash of a concrete function or closure and its signature.",
+        "a constant `[u8; 32]` evaluated in `blaze-consteval` via `code_hash::hash_fn_code`",
     ),
     e(
         "blaze_int_cast",
@@ -2176,6 +2185,7 @@ pub(crate) fn build_with_runtime_layout<
         W::BlazeVariantName => return Err(s.shape("`blaze_variant_name` reached the intrinsic builder: evaluate it in a `const` / `where const` context (blaze-consteval)")),
         W::BlazeFieldName => return Err(s.shape("`blaze_field_name` reached the intrinsic builder: evaluate it in a `const` / `where const` context (blaze-consteval)")),
         W::BlazeTypeSchemaHash => return Err(s.shape("`blaze_type_schema_hash` reached the intrinsic builder: evaluate it in a `const` / `where const` context (blaze-consteval)")),
+        W::BlazeFnCodeHash => return Err(s.shape("`blaze_fn_code_hash` reached the intrinsic builder: evaluate it in a `const` / `where const` context (blaze-consteval)")),
         W::BlazeCodeId => return Err(s.shape("`blaze_code_id` reached the intrinsic builder: evaluate it in a `const` / `where const` context (blaze-consteval)")),
     };
     Ok(out)

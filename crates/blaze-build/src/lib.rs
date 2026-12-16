@@ -19,6 +19,7 @@ pub mod asm_discard;
 pub mod cabi;
 mod checked_lookup;
 mod closure;
+pub mod code_hash;
 pub mod compiled_world;
 mod coroutine;
 pub mod coroutine_niche;

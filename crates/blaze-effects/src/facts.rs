@@ -405,6 +405,7 @@ pub fn intrinsic_effect_row(name: &str) -> Option<EffectSet> {
         | "blaze_code_id"
         | "blaze_field_count"
         | "blaze_field_name"
+        | "blaze_fn_code_hash"
         | "blaze_is_enum"
         | "blaze_is_unit_enum"
         | "blaze_record_schema_id"

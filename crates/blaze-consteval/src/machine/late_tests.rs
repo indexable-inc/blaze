@@ -53,6 +53,10 @@ impl LayoutFacts for Withheld<'_> {
 }
 
 impl ConstWorld for Withheld<'_> {
+    fn code_signature(&self, item: ItemKey) -> Option<blaze_typeck::FnSig<'_>> {
+        self.w.code_signature(item)
+    }
+
     fn body(&self, item: ItemKey) -> Fetch<Option<Typed<'_>>> {
         self.w.body(item)
     }
