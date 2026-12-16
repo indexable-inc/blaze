@@ -31,13 +31,16 @@ use crate::assembly::{AStep, Added, Cand, Clause, Cx, Done, EnvId, Goal, Langs, 
 use crate::canon::{self, Canon, Decode, RespGoal, RespId, Responses};
 use crate::congruence::{CanonTyId, CongruenceError, CongruencePlant, CongruenceTable};
 use crate::error::{Limit, Malformed, SolveError, Stop};
-use crate::facts::{Ask, Facts, Question, Read, Source as FactSource, Stopping, TraitFlags};
+use crate::facts::{Ask, Facts, ImplFlags, ImplPolarity, Question, Read, Source as FactSource, Stopping, TraitFlags};
 use crate::fold::{self, Inst, Scratch};
 use crate::guarded::{Guarded, guard};
 use crate::readlog::{ReadLog, SegLog};
 use crate::search::{Ans, FIXPOINT_STEP_LIMIT, Heads, Inputs, MAX_DEPTH, PathKind, Prov};
 use crate::share::{self, Audit, GoalHit, GoalKey, NewGoal, Refuse, ShareError, ShareOpts, ShareRefused, SharedAns, SharedGoal, Taken};
-use crate::term::{Certainty, Def, Flags, GoalSource, Lang, MarkerTrait, Polarity, Pred, Ty, TyKind, TypingMode, VarKind};
+use crate::term::{
+    AliasKind, Certainty, Constness, Def, Flags, GoalSource, Lang, List, MarkerTrait, Polarity, Pred, Ty, TyKind,
+    TypingMode, ValTy, VarKind,
+};
 use crate::trait_goals;
 use crate::tys::Tys;
 use crate::witness::{self, Answered, Choice, Derivations, Emit, Fate, NoDerivation, Refusal, Trace, TraceAsk, TracedRoot};
@@ -66,11 +69,10 @@ struct ProjectionProof {
     depth: u32,
 }
 
-/// The rules of goal kinds with one way to prove them (solve/mod.rs).
+/// Rules handled directly by this evaluator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Rule {
-    /// `compute_type_outlives_goal`, `compute_region_outlives_goal`: regions are erased, so
-    /// every outlives goal holds (solve.md, "Not ported").
+    /// Outlives constraints are checked by blaze-borrow.
     Outlives,
     /// `compute_subtype_goal`, `compute_coerce_goal`: two unresolved type variables are
     /// ambiguous; else the sides are related (subtyping is equality without regions).
@@ -79,10 +81,14 @@ pub enum Rule {
     ConstEvaluatable,
     /// `compute_dyn_compatible_goal`.
     DynCompatible,
-    /// `compute_const_arg_has_type_goal`: const arguments are well typed by construction here.
+    /// Check the type carried by a const argument.
     ConstArgHasType,
-    /// `compute_host_effect_goal`, as its trait goal (const traits are not ported).
-    HostEffect,
+    /// A sufficiently strong host-effect assumption at `Cand::n`.
+    HostEffectEnv,
+    /// A positive, unscoped const impl.
+    HostEffectImpl,
+    /// Error recovery or an unresolved receiver.
+    HostEffectPassthrough,
     /// `where const { COND }` (`Pred::ConstHolds`): see [`const_holds`].
     ConstHolds,
     /// `for<F in fields(container)> F: Trait<args...>` matched against a param-env assumption
@@ -124,7 +130,8 @@ enum Kind {
     Alias,
     WellFormed,
     ForFields,
-    Other,
+    HostEffect,
+    Other(Rule),
 }
 
 fn kind_of(p: Pred) -> Kind {
@@ -133,7 +140,14 @@ fn kind_of(p: Pred) -> Kind {
         Pred::Projection { .. } | Pred::NormalizesTo { .. } => Kind::Alias,
         Pred::WellFormed(_) => Kind::WellFormed,
         Pred::ForFields { .. } => Kind::ForFields,
-        _ => Kind::Other,
+        Pred::HostEffect { .. } => Kind::HostEffect,
+        Pred::TypeOutlives { .. } | Pred::RegionOutlives { .. } => Kind::Other(Rule::Outlives),
+        Pred::Subtype { .. } | Pred::Coerce { .. } => Kind::Other(Rule::Relate),
+        Pred::ConstEvaluatable(_) => Kind::Other(Rule::ConstEvaluatable),
+        Pred::DynCompatible(_) => Kind::Other(Rule::DynCompatible),
+        Pred::ConstArgHasType { .. } => Kind::Other(Rule::ConstArgHasType),
+        Pred::ConstHolds { .. } => Kind::Other(Rule::ConstHolds),
+        Pred::Eq { .. } => Kind::Other(Rule::Eq),
     }
 }
 
@@ -1111,7 +1125,7 @@ impl<'a, E: Emit> Solver<'a, E> {
         self.why_on = false;
         self.scratch.why_no = false;
         self.scratch.off = off;
-        tys.rollback_to(snap);
+        self.rollback(tys, snap);
         let answer = r?;
         let root = self.input_of(&*tys, mode, goal)?;
         Ok(self.why.walk(root, answer != Answer::No, self.alloc))
@@ -1143,7 +1157,7 @@ impl<'a, E: Emit> Solver<'a, E> {
         self.why_on = false;
         self.maybe_on = false;
         self.scratch.off = off;
-        tys.rollback_to(snap);
+        self.rollback(tys, snap);
         let answer = r?;
         let root = self.input_of(&*tys, mode, goal)?;
         Ok(self.maybe.walk(root, matches!(answer, Answer::Maybe(_)), self.alloc))
@@ -1520,7 +1534,7 @@ impl<'a, E: Emit> Solver<'a, E> {
             Err(e) => {
                 // Unwind: the root's base snapshot undoes every frame's and probe's bindings.
                 if let Some(&s) = snaps.first() {
-                    tys.rollback_to(s);
+                    self.rollback(tys, s);
                 }
                 if matches!(e, Stop::Need(_)) {
                     self.scratch.stats.need_stops += 1;
@@ -1621,7 +1635,7 @@ impl<'a, E: Emit> Solver<'a, E> {
             Err(e) => Err(e),
         };
         self.decode.reset();
-        tys.rollback_to(snap);
+        self.rollback(tys, snap);
         result
     }
 
@@ -2231,7 +2245,7 @@ impl<'a, E: Emit> Solver<'a, E> {
             input,
             mode,
             goal: Goal { env: EnvId(0), pred: Pred::DynCompatible(Def(0)), bound: 0 },
-            kind: Kind::Other,
+            kind: Kind::Other(Rule::DynCompatible),
             vars_lo: self.origs.len() as u32,
             vars: 0,
             to_nested: PathKind::ForcedAmbiguity,
@@ -2385,7 +2399,7 @@ impl<'a, E: Emit> Solver<'a, E> {
                 // frame stays as the step left it, so the error names the goal it was at.
                 Err(Stop::Error(e)) => return Err(Stop::Error(e)),
                 Err(Stop::Need(q)) => {
-                    tys.rollback_to(mark.snap);
+                    self.rollback(tys, mark.snap);
                     self.frames[top] = mark.frame;
                     self.cands.truncate(mark.cands);
                     self.dones.truncate(mark.dones);
@@ -2427,9 +2441,16 @@ impl<'a, E: Emit> Solver<'a, E> {
         }
     }
 
+    /// Slot identities must not survive rollback and reuse of inference variable indices.
+    fn rollback<T: Tys>(&mut self, tys: &mut T, snap: T::Snapshot) {
+        tys.rollback_to(snap);
+        self.scratch.bound_regions.clear();
+    }
+
     /// Instantiates the frame's input (`instantiate_canonical`), enters its binder
     /// (`enter_forall`), and computes the path kind of its nested steps.
     fn start<T: Tys, F: Facts>(&mut self, tys: &mut T, facts: &F, top: usize) -> Result<(), Stop> {
+        self.scratch.bound_regions.clear();
         let input = self.frames[top].input;
         if self.scratch.why_no {
             self.why.framed(input);
@@ -2475,7 +2496,17 @@ impl<'a, E: Emit> Solver<'a, E> {
                 }
             }
             Pred::Projection { .. } | Pred::NormalizesTo { .. } => PathKind::Unknown,
-            _ => PathKind::ForcedAmbiguity,
+            Pred::HostEffect { .. }
+            | Pred::ConstHolds { .. }
+            | Pred::TypeOutlives { .. }
+            | Pred::RegionOutlives { .. }
+            | Pred::Subtype { .. }
+            | Pred::Coerce { .. }
+            | Pred::WellFormed(_)
+            | Pred::ConstEvaluatable(_)
+            | Pred::DynCompatible(_)
+            | Pred::ConstArgHasType { .. }
+            | Pred::Eq { .. } => PathKind::ForcedAmbiguity,
         };
         let f = &mut self.frames[top];
         f.goal = goal;
@@ -2514,17 +2545,8 @@ impl<'a, E: Emit> Solver<'a, E> {
                         crate::structural::assemble_wf(&mut cx, t, &mut out).map(|()| AStep::Done)
                     }
                     Kind::ForFields => assemble_for_fields(&mut cx, stage, &mut st, &mut out),
-                    Kind::Other => {
-                        let rule = match f.goal.pred {
-                            Pred::TypeOutlives { .. } | Pred::RegionOutlives { .. } => Rule::Outlives,
-                            Pred::Subtype { .. } | Pred::Coerce { .. } => Rule::Relate,
-                            Pred::ConstEvaluatable(_) => Rule::ConstEvaluatable,
-                            Pred::DynCompatible(_) => Rule::DynCompatible,
-                            Pred::ConstArgHasType { .. } => Rule::ConstArgHasType,
-                            Pred::HostEffect { .. } => Rule::HostEffect,
-                            Pred::ConstHolds { .. } => Rule::ConstHolds,
-                            _ => Rule::Eq,
-                        };
+                    Kind::HostEffect => assemble_host_effect(&mut cx, stage, &mut st, &mut out),
+                    Kind::Other(rule) => {
                         out.push(Cand::new(Source::Builtin(crate::assembly::BuiltinSource::Misc), CandRule::Other(rule)));
                         Ok(AStep::Done)
                     }
@@ -2716,7 +2738,7 @@ impl<'a, E: Emit> Solver<'a, E> {
 
     fn end_probe<T: Tys>(&mut self, tys: &mut T, probes: &mut [Option<T::Snapshot>], top: usize, resp: Option<RespId>) {
         if let Some(s) = probes[top].take() {
-            tys.rollback_to(s);
+            self.rollback(tys, s);
         }
         let fr = &mut self.frames[top];
         self.goals.truncate(fr.fgoals_hi as usize);
@@ -3157,7 +3179,7 @@ impl<'a, E: Emit> Solver<'a, E> {
                 Err(e) => Err(e),
             },
             Kind::Alias => crate::alias::merge(&mut m, f.mode, f.goal.pred, dones, &mut specializes),
-            Kind::WellFormed | Kind::ForFields | Kind::Other => m.merge_responses(dones).map_err(Stop::Error),
+            Kind::WellFormed | Kind::ForFields | Kind::HostEffect | Kind::Other(_) => m.merge_responses(dones).map_err(Stop::Error),
         };
         self.scratch.stats.pulls += u64::from(pulls);
         let ans = merged?;
@@ -3279,10 +3301,10 @@ impl<'a, E: Emit> Solver<'a, E> {
         };
         // Pop.
         if let Some(s) = probes[top].take() {
-            tys.rollback_to(s);
+            self.rollback(tys, s);
         }
         let base = snaps[top];
-        tys.rollback_to(base);
+        self.rollback(tys, base);
         snaps.pop();
         probes.pop();
         let f = self.frames[top];
@@ -3405,9 +3427,9 @@ impl<'a, E: Emit> Solver<'a, E> {
         ans: Ans,
     ) {
         if let Some(s) = probes[top].take() {
-            tys.rollback_to(s);
+            self.rollback(tys, s);
         }
-        tys.rollback_to(snaps[top]);
+        self.rollback(tys, snaps[top]);
         snaps[top] = tys.snapshot();
         let f = self.frames[top];
         self.cands.truncate(f.cands_lo as usize);
@@ -3509,12 +3531,38 @@ fn step_other<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand, rule: Ru
     let bad = || Stop::Error(SolveError::Malformed(crate::error::bad_pred()));
     let is_var = |k: TyKind| matches!(k, TyKind::Infer(v) if v.kind == VarKind::Ty);
     Ok(match rule {
-        Rule::Outlives | Rule::ConstArgHasType => Step::Done(Certainty::Yes),
+        Rule::Outlives => Step::Done(Certainty::Yes),
+        Rule::ConstArgHasType => {
+            let Pred::ConstArgHasType { ct, ty } = cx.goal.pred else { return Err(bad()) };
+            let ty = cx.resolve(ty);
+            // cx.kind shallow-resolves the const before inspecting its value tag.
+            match cx.kind(ct) {
+                TyKind::ConstValue(vt, _) => {
+                    let ct_ty = cx.mk(match vt {
+                        ValTy::Bool => TyKind::Bool,
+                        ValTy::Char => TyKind::Char,
+                        ValTy::Int(i) => TyKind::Int(i),
+                        ValTy::Uint(u) => TyKind::Uint(u),
+                        ValTy::Enum(d) => TyKind::Adt(d, List::EMPTY),
+                    })?;
+                    if cx.eq(ct_ty, ty)? { Step::Done(Certainty::Yes) } else { Step::No }
+                }
+                TyKind::Infer(_) | TyKind::Alias(_, AliasKind::Const, ..) => Step::Done(Certainty::Ambiguous),
+                TyKind::ConstParam(_) | TyKind::Placeholder(..) | TyKind::Error => Step::Done(Certainty::Yes),
+                TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
+                | TyKind::Str | TyKind::Never | TyKind::Tuple(_) | TyKind::Record(..) | TyKind::Union(_)
+                | TyKind::Ref(..) | TyKind::OutRef(..) | TyKind::RawPtr(..) | TyKind::Array(..)
+                | TyKind::Slice(_) | TyKind::Pat(..) | TyKind::Adt(..) | TyKind::Foreign(_)
+                | TyKind::FnDef(..) | TyKind::FnPtr(..) | TyKind::Closure(..) | TyKind::Coroutine(..)
+                | TyKind::Dynamic(..)
+                | TyKind::Alias(_, AliasKind::Projection | AliasKind::Inherent | AliasKind::Opaque | AliasKind::Free, ..)
+                | TyKind::Param(_) | TyKind::Bound(..) | TyKind::Canonical(_)
+                | TyKind::ReStatic | TyKind::ReParam(_) | TyKind::ReErased | TyKind::ReBound(..)
+                | TyKind::RePlaceholder(..) | TyKind::ExTrait(..) | TyKind::ExProj(..) | TyKind::ExAuto(_) => Step::No,
+            }
+        }
         Rule::Relate => {
-            let (a, b) = match cx.goal.pred {
-                Pred::Subtype { a, b } | Pred::Coerce { a, b } => (a, b),
-                _ => return Err(bad()),
-            };
+            let (Pred::Subtype { a, b } | Pred::Coerce { a, b }) = cx.goal.pred else { return Err(bad()) };
             if is_var(cx.kind(a)) && is_var(cx.kind(b)) {
                 Step::Done(Certainty::Ambiguous)
             } else if cx.eq(a, b)? {
@@ -3529,11 +3577,10 @@ fn step_other<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand, rule: Ru
         }
         Rule::ConstEvaluatable => {
             let Pred::ConstEvaluatable(t) = cx.goal.pred else { return Err(bad()) };
-            match cx.kind(t) {
-                TyKind::Infer(_) => Step::Done(Certainty::Ambiguous),
-                // An unevaluated constant: const evaluation is not ported.
-                TyKind::Alias(..) => Step::Done(Certainty::Ambiguous),
-                _ => Step::Done(Certainty::Yes),
+            if matches!(cx.kind(t), TyKind::Infer(_) | TyKind::Alias(..)) {
+                Step::Done(Certainty::Ambiguous)
+            } else {
+                Step::Done(Certainty::Yes)
             }
         }
         Rule::DynCompatible => {
@@ -3547,12 +3594,115 @@ fn step_other<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand, rule: Ru
         }
         Rule::ForFieldsEnv => step_for_fields_env(cx, cand.n)?,
         Rule::ForFieldsStructural => step_for_fields_structural(cx, cand.a)?,
-        Rule::HostEffect => {
-            let Pred::HostEffect { trait_, args, .. } = cx.goal.pred else { return Err(bad()) };
-            cx.add(GoalSource::Misc, Pred::Trait { trait_, args, polarity: Polarity::Positive });
+        Rule::HostEffectPassthrough => {
+            if matches!(cx.kind(cand.a), TyKind::Error) {
+                Step::Done(Certainty::Yes)
+            } else if matches!(cx.kind(cand.a), TyKind::Infer(_)) {
+                Step::Done(Certainty::Ambiguous)
+            } else {
+                return Err(bad());
+            }
+        }
+        Rule::HostEffectEnv => {
+            let Pred::HostEffect { args, .. } = cx.goal.pred else { return Err(bad()) };
+            let Some(&clause) = cx.env.get(cand.n as usize) else { return Err(bad()) };
+            let Pred::HostEffect { args: mut cargs, .. } = clause.pred else { return Err(bad()) };
+            if clause.bound > 0 {
+                let with = cx.fresh_args(clause.bound)?;
+                cargs = cx.map_list(cargs, &mut |cx, t| cx.instantiate_bound(t, with))?;
+            }
+            let normalized = host_effect_args(cx, args, cand.a)?;
+            if cx.eq_lists(normalized, cargs)? { Step::Done(Certainty::Yes) } else { Step::No }
+        }
+        Rule::HostEffectImpl => {
+            let Pred::HostEffect { args, constness, .. } = cx.goal.pred else { return Err(bad()) };
+            let Source::Impl(imp) = cand.source else { return Err(bad()) };
+            let h = cx.impl_header(imp)?;
+            let vars = cx.fresh_impl_args_of(imp, &h)?;
+            let impl_args = cx.import_list(h.portable, h.args, vars)?;
+            let normalized = host_effect_args(cx, args, cand.a)?;
+            if !cx.eq_lists(normalized, impl_args)? {
+                return Ok(Step::No);
+            }
+            for (i, &w) in h.where_clauses.iter().enumerate() {
+                let mut pred = cx.import_pred(h.portable, w, vars)?;
+                if constness == Constness::Const {
+                    if let Pred::HostEffect { constness: needed, .. } = &mut pred {
+                        *needed = Constness::Const;
+                    }
+                }
+                let bound = h.where_clause_bounds.get(i).copied().unwrap_or(0);
+                cx.add_bound_from(GoalSource::ImplWhereBound, pred, bound, Reach::Clause(i as u32));
+            }
             Step::Done(Certainty::Yes)
         }
     })
+}
+
+/// Both host-effect candidate sources must compare the normalized receiver.
+fn host_effect_args<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, args: List, receiver: Ty) -> Result<List, Stop> {
+    if cx.arg(args, 0) == receiver {
+        return Ok(args);
+    }
+    let mut normalized = cx.list_small(args);
+    normalized.as_mut_slice()[0] = receiver;
+    cx.mk_list(&normalized)
+}
+
+fn assemble_host_effect<T: Tys, F: Facts>(
+    cx: &mut Cx<'_, '_, T, F>,
+    stage: u8,
+    st: &mut trait_goals::State,
+    out: &mut Vec<Cand, Alloc<'_>>,
+) -> Result<AStep, Stop> {
+    let bad = || Stop::Error(SolveError::Malformed(crate::error::bad_pred()));
+    let Pred::HostEffect { trait_, args, constness } = cx.goal.pred else { return Err(bad()) };
+    if stage == 0 {
+        if !cx.trait_def(trait_)?.flags.has(TraitFlags::CONST) {
+            return Ok(AStep::Done);
+        }
+        if args.len == 0 {
+            return Err(bad());
+        }
+        let receiver = cx.resolve(cx.arg(args, 0));
+        st.self_ty = receiver;
+        if crate::alias::needs_normalizing(cx, receiver)? {
+            st.self_ty = cx.fresh_ty()?;
+            cx.add(GoalSource::NormalizeGoal, Pred::Projection { alias: receiver, term: st.self_ty });
+            return Ok(AStep::Then(1));
+        }
+    }
+    let receiver = cx.resolve(st.self_ty);
+    if matches!(cx.kind(receiver), TyKind::Error | TyKind::Infer(_)) {
+        let source = Source::Builtin(crate::assembly::BuiltinSource::Misc);
+        let mut cand = Cand::new(source, CandRule::Other(Rule::HostEffectPassthrough));
+        cand.a = receiver;
+        out.push(cand);
+        return Ok(AStep::Done);
+    }
+    for (i, clause) in (0u32..).zip(cx.env.iter()) {
+        if let Pred::HostEffect { trait_: ct, constness: cc, .. } = clause.pred {
+            if ct == trait_ && (cc == Constness::Const || constness == Constness::Maybe) {
+                let mut cand = Cand::new(Source::ParamEnv { global: false }, CandRule::Other(Rule::HostEffectEnv));
+                cand.d = trait_;
+                cand.n = i;
+                cand.a = receiver;
+                out.push(cand);
+            }
+        }
+    }
+    if let Some(shape) = crate::object_shape::shape_of_ty(&*cx.tys, receiver) {
+        for &imp in cx.impls(trait_, shape)?.impls {
+            let h = cx.impl_header(imp)?;
+            if h.polarity == ImplPolarity::Positive && h.flags.has(ImplFlags::CONST) && !h.flags.has(ImplFlags::SCOPED) {
+                let mut cand = Cand::new(Source::Impl(imp), CandRule::Other(Rule::HostEffectImpl));
+                cand.d = imp;
+                cand.a = receiver;
+                out.push(cand);
+            }
+        }
+    }
+    Ok(AStep::Done)
 }
 
 /// Assembles candidates for `Pred::ForFields { container, trait_, args_after_self }`:

@@ -24,8 +24,8 @@ use crate::term::{Certainty, Def, GoalSource, Lang, List, Pred, Shape, Ty, TyKin
 use crate::tys::Tys;
 use crate::why_no::Reach;
 
-/// A clause of a param env: a predicate under `bound` bound type variables (`Bound(0, i)`,
-/// `for<T> ..`; regions are not bound: they are erased).
+/// A param-env predicate under `bound` binder slots. `Bound(0, i)` names a type slot
+/// and `ReBound(0, i)` names a region slot shared by all its occurrences.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Clause {
     pub pred: Pred,
@@ -350,6 +350,7 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
 
     /// `n` fresh type variables as a list: the arguments of an impl or item being matched.
     pub fn fresh_args(&mut self, n: u32) -> Result<List, Stop> {
+        self.scratch.bound_regions.clear();
         let mut buf = SmallTys::new_with_len(n as usize, self.alloc);
         for slot in buf.iter_mut() {
             *slot = self.tys.fresh(VarKind::Ty)?;

@@ -2530,34 +2530,35 @@ impl Conv<'_, '_, '_, '_, '_> {
         if count == 0 {
             return Ok(());
         }
-        // Record against the root pattern and any direct binding sub-patterns (e.g. `let x: T in r`).
-        let mut pstack = [PatId(0); 32];
-        let mut sp = 1usize;
-        pstack[0] = pat;
-        let mut steps = 0usize;
-        while sp > 0 && steps < 128 {
-            sp -= 1;
-            steps += 1;
-            let p = pstack[sp];
+        let mut walk = RegionWalk::<PatId, 32>::new(pat, 128, "pattern regions");
+        while let Some(p) = walk.pop()? {
             for &nm in &names[..count] {
                 self.out.pat_regions.push((p, nm));
             }
             match self.v.pat(p)? {
                 Pat::Bind { sub: Some(s), .. } | Pat::Ref { inner: s, .. } | Pat::Box(s) => {
-                    if sp < pstack.len() {
-                        pstack[sp] = s;
-                        sp += 1;
-                    }
+                    walk.push(s)?;
                 }
-                Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. } | Pat::Slice { elems, .. } => {
+                Pat::Tuple { elems, .. }
+                | Pat::TupleStruct { elems, .. }
+                | Pat::Slice { elems, .. }
+                | Pat::Or { alts: elems }
+                | Pat::InferredVariant { kind: InferredVariantPat::Tuple { elems, .. }, .. } => {
                     for &id in self.v.ids(elems)? {
-                        if sp < pstack.len() {
-                            pstack[sp] = PatId(id);
-                            sp += 1;
-                        }
+                        walk.push(PatId(id))?;
                     }
                 }
-                _ => {}
+                Pat::Struct { fields, .. }
+                | Pat::Record { fields, .. }
+                | Pat::InferredVariant { kind: InferredVariantPat::Struct { fields, .. }, .. } => {
+                    for &row in self.v.rows(fields)? {
+                        walk.push(FieldPat::decode(row)?.pat)?;
+                    }
+                }
+                Pat::Missing | Pat::Wild | Pat::Bind { sub: None, .. } | Pat::Lit(_)
+                | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } | Pat::Rest
+                | Pat::MacroCall { .. } | Pat::Regex { .. }
+                | Pat::InferredVariant { kind: InferredVariantPat::Unit, .. } => {}
             }
         }
         Ok(())
@@ -2573,67 +2574,153 @@ impl Conv<'_, '_, '_, '_, '_> {
     }
 }
 
+/// Only an empty stack completes a walk. Running out of space or fuel with work
+/// pending must never publish a partial set of region constraints.
+struct RegionWalk<T, const N: usize> {
+    stack: [T; N],
+    len: usize,
+    remaining: usize,
+    limit: BadRow,
+}
+
+impl<T: Copy, const N: usize> RegionWalk<T, N> {
+    fn new(root: T, steps: usize, column: &'static str) -> Self {
+        const { assert!(N > 0); }
+        Self { stack: [root; N], len: 1, remaining: steps, limit: BadRow { column, tag: u16::MAX } }
+    }
+
+    fn push(&mut self, node: T) -> Result<(), BadRow> {
+        *self.stack.get_mut(self.len).ok_or(self.limit)? = node;
+        self.len += 1;
+        Ok(())
+    }
+
+    fn pop(&mut self) -> Result<Option<T>, BadRow> {
+        if self.len == 0 {
+            return Ok(None);
+        }
+        self.remaining = self.remaining.checked_sub(1).ok_or(self.limit)?;
+        self.len -= 1;
+        Ok(Some(self.stack[self.len]))
+    }
+}
+
 /// Bounded iterative walk over `TypeRef` extracting all `region` names from any
 /// `TypeRef::InRegion { ty, region }` inside `root` (including generic arguments, tuples,
 /// arrays, slices, references, and unions).
 pub fn collect_type_regions<const N: usize>(v: &ZirBodyView<'_>, root: TypeId, out: &mut [Name; N]) -> Result<usize, BadRow> {
     const { assert!(N <= 64); }
-    let mut stack = [TypeId(0); 64];
-    let mut sp = 1usize;
-    stack[0] = root;
+    #[derive(Clone, Copy)]
+    enum Work {
+        Ty(TypeId),
+        Args(List),
+        Bounds(List),
+    }
+    let mut walk = RegionWalk::<Work, 64>::new(Work::Ty(root), 512, "type regions");
     let mut count = 0usize;
-    let mut steps = 0usize;
-    while sp > 0 && steps < 512 && count < out.len() {
-        sp -= 1;
-        steps += 1;
-        let tid = stack[sp];
-        match v.ty(tid)? {
+    while let Some(work) = walk.pop()? {
+        let ty = match work {
+            Work::Ty(tid) => v.ty(tid)?,
+            Work::Args(args) => {
+                for &row in v.rows(args)?.iter().rev() {
+                    match GenericArg::decode(row)? {
+                        GenericArg::Type(t) => walk.push(Work::Ty(t))?,
+                        GenericArg::AssocType { args, ty, .. } => {
+                            walk.push(Work::Ty(ty))?;
+                            if args.len != 0 {
+                                walk.push(Work::Args(args))?;
+                            }
+                        }
+                        GenericArg::AssocBound { args, bounds, .. } => {
+                            walk.push(Work::Bounds(bounds))?;
+                            if args.len != 0 {
+                                walk.push(Work::Args(args))?;
+                            }
+                        }
+                        GenericArg::AssocConst { args, .. } => {
+                            if args.len != 0 {
+                                walk.push(Work::Args(args))?;
+                            }
+                        }
+                        GenericArg::Lifetime(_) | GenericArg::Const(_) => {}
+                    }
+                }
+                continue;
+            }
+            Work::Bounds(bounds) => {
+                for &row in v.rows(bounds)?.iter().rev() {
+                    match Bound::decode(row)? {
+                        Bound::Trait { ty, .. } => walk.push(Work::Ty(ty))?,
+                        Bound::Lifetime(_) | Bound::Use(_) => {}
+                    }
+                }
+                continue;
+            }
+        };
+        match ty {
             TypeRef::InRegion { ty, region } => {
                 let nm = Name(v.name(region)?);
                 if !out[..count].contains(&nm) {
-                    out[count] = nm;
+                    *out.get_mut(count).ok_or(BadRow { column: "type region names", tag: u16::MAX })? = nm;
                     count += 1;
                 }
-                if sp < stack.len() {
-                    stack[sp] = ty;
-                    sp += 1;
-                }
+                walk.push(Work::Ty(ty))?;
             }
             TypeRef::Ref { inner, .. }
+            | TypeRef::OutRef { inner, .. }
             | TypeRef::Ptr { inner, .. }
             | TypeRef::Slice(inner)
             | TypeRef::Array { elem: inner, .. }
             | TypeRef::For { inner, .. }
             | TypeRef::Pat { base: inner, .. }
-            | TypeRef::Refined { base: inner, .. } => {
-                if sp < stack.len() {
-                    stack[sp] = inner;
-                    sp += 1;
-                }
-            }
+            | TypeRef::Refined { base: inner, .. } => walk.push(Work::Ty(inner))?,
             TypeRef::Tuple(l) | TypeRef::Union(l) => {
                 for &id in v.ids(l)?.iter().rev() {
-                    if sp < stack.len() {
-                        stack[sp] = TypeId(id);
-                        sp += 1;
+                    walk.push(Work::Ty(TypeId(id)))?;
+                }
+            }
+            TypeRef::Record(l) => {
+                for &row in v.rows(l)?.iter().rev() {
+                    let field = Field::decode(row)?;
+                    if !field.omitted {
+                        walk.push(Work::Ty(field.ty))?;
                     }
                 }
             }
+            TypeRef::FnPtr { params, ret, .. } => {
+                if let Some(t) = ret {
+                    walk.push(Work::Ty(t))?;
+                }
+                for &row in v.rows(params)?.iter().rev() {
+                    if let Some(t) = Param::decode(row)?.ty {
+                        walk.push(Work::Ty(t))?;
+                    }
+                }
+            }
+            TypeRef::Dyn(l) | TypeRef::Impl(l) => walk.push(Work::Bounds(l))?,
             TypeRef::Path(p) => {
                 let path = v.path(p)?;
                 for &row in v.rows(path.segments)?.iter().rev() {
                     let seg = Segment::decode(row)?;
-                    for &arg_row in v.rows(seg.args)?.iter().rev() {
-                        if let GenericArg::Type(t) = GenericArg::decode(arg_row)? {
-                            if sp < stack.len() {
-                                stack[sp] = t;
-                                sp += 1;
-                            }
+                    if seg.parenthesized {
+                        if let Some(ret) = seg.ty {
+                            walk.push(Work::Ty(ret))?;
+                        }
+                    }
+                    if seg.args.len != 0 {
+                        walk.push(Work::Args(seg.args))?;
+                    }
+                    if let Some(trait_) = seg.trait_ {
+                        walk.push(Work::Ty(trait_))?;
+                    }
+                    if !seg.parenthesized {
+                        if let Some(anchor) = seg.ty {
+                            walk.push(Work::Ty(anchor))?;
                         }
                     }
                 }
             }
-            _ => {}
+            TypeRef::Never | TypeRef::Infer | TypeRef::Macro(_) | TypeRef::Error => {}
         }
     }
     Ok(count)
@@ -3789,6 +3876,55 @@ mod record_ops_tests {
     impl blaze_zir::body::Cfg for TestCfg {
         fn atom(&mut self, _: &str, _: Option<&str>) -> blaze_zir::body::CfgAnswer {
             blaze_zir::body::CfgAnswer::Yes
+        }
+    }
+
+    fn alias_regions<const N: usize>(src: &str, out: &mut [Name; N]) -> Result<usize, BadRow> {
+        let lowered = blaze_zir::body::lower_signature_with_extensions(
+            src,
+            blaze_surface::Edition::E2024,
+            blaze_zir::Extensions::ALL_BLAZE,
+            &mut TestCfg,
+            blaze_own::testing::heap().alloc(),
+        ).expect("alias lowers");
+        let view = lowered.view();
+        assert!(view.diags.is_empty(), "{:?}", view.diags);
+        let root = TypeId(view.head_opt(head::TY).expect("alias type"));
+        collect_type_regions(&view, root, out)
+    }
+
+    #[test]
+    fn out_ref_regions_deduplicate_at_capacity_and_reject_a_new_name() {
+        let mut out = [Name(0); 1];
+        assert_eq!(alias_regions("type A = &out (u8 in a, u8 in a);", &mut out), Ok(1));
+        assert_eq!(out, [Name::of("a")]);
+        assert!(alias_regions("type A = &out (u8 in a, u8 in b);", &mut out).is_err());
+    }
+
+    #[test]
+    fn region_walk_requires_space_and_fuel_for_the_last_child() {
+        let alloc = blaze_own::testing::heap().alloc();
+        // Each nested tuple costs 31 steps. The last pair straddles 512
+        // visited types while keeping fewer than 64 pending at every step.
+        for (nested, leaves, complete) in [(0, 64, true), (0, 65, false), (16, 15, true), (16, 16, false)] {
+            let mut src = cap::String::new();
+            with alloc = alloc {
+                src.push_str("type A = (");
+                for _ in 0..nested {
+                    src.push_str("(");
+                    for _ in 0..30 {
+                        src.push_str("u8,");
+                    }
+                    src.push_str("),");
+                }
+                for _ in 0..leaves {
+                    src.push_str("u8,");
+                }
+                src.push_str(");");
+            }
+            let result = alias_regions(src.as_str(), &mut [Name(0); 1]);
+            src.drop_with(alloc);
+            assert_eq!(result.is_ok(), complete, "{nested} tuples and {leaves} leaves");
         }
     }
 

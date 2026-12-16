@@ -637,3 +637,107 @@ fn higher_ranked_region_clause_rejects_static_impl_and_accepts_universal_impl() 
     let ans_owned = solver.evaluate(&mut tys, &MiniWorld, TypingMode::Analysis, owned_goal, &mut reads).expect("eval owned");
     assert_eq!(ans_owned, Answer::Yes, "Owned with impl<'a> From<&'a str> must satisfy for<'s> From<&'s str>");
 }
+
+mod predicate_regressions {
+    use super::{Goal, Solver, TyKind, TypingMode, Tys, Vec};
+    use crate::assembly::Clause;
+    use crate::eval::Answer;
+    use crate::term::{Constness, Polarity, Pred, UintTy, ValTy};
+    use crate::testing::parse::parse_file;
+    use crate::testing::tys::TestTys;
+    use crate::testing::world::{World, def_of};
+
+    fn world(declarations: &str) -> World {
+        let file = parse_file(declarations).expect("declarations");
+        let decls: Vec<_> = file.decls.iter().map(|(line, decl)| (*line, decl)).collect();
+        World::build(&decls).expect("world")
+    }
+
+    fn check(tys: &mut TestTys, facts: &World, assumptions: &[Clause], goal: Clause, expected: Answer) {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut solver = Solver::new_in(alloc);
+        let mut reads = blaze_own::Vec::new_in(alloc);
+        let env = solver.env(tys, facts, assumptions, &mut reads).expect("env");
+        let query = Goal { env, pred: goal.pred, bound: goal.bound };
+        let answer = solver.evaluate(tys, facts, TypingMode::Analysis, query, &mut reads).expect("evaluate");
+        assert_eq!(answer, expected, "{assumptions:?} |- {goal:?}");
+    }
+
+    #[test]
+    fn repeated_bound_regions_must_agree() {
+        let facts = world("trait Sized\ntrait Tr\nstruct Pair<A, B>");
+        let mut tys = TestTys::new();
+        let a = tys.mk(TyKind::ReBound(0, 0)).expect("a");
+        let b = tys.mk(TyKind::ReBound(0, 1)).expect("b");
+        let static_ = tys.mk(TyKind::ReStatic).expect("static");
+        let erased = tys.mk(TyKind::ReErased).expect("erased");
+        let mut pair = |first, second, bound| {
+            let regions = tys.mk_list(&[first, second]).expect("regions");
+            let ty = tys.mk(TyKind::Adt(def_of("adt", "Pair"), regions)).expect("Pair");
+            let args = tys.mk_list(&[ty]).expect("args");
+            Clause { pred: Pred::Trait { trait_: def_of("trait", "Tr"), args, polarity: Polarity::Positive }, bound }
+        };
+        let repeated = pair(a, a, 1);
+        let separate = pair(a, b, 2);
+        let both_static = pair(static_, static_, 0);
+        let mixed = pair(a, static_, 1);
+        let unconstrained = pair(a, erased, 1);
+        check(&mut tys, &facts, &[repeated], separate, Answer::No);
+        check(&mut tys, &facts, &[separate], repeated, Answer::Yes);
+        check(&mut tys, &facts, &[repeated], repeated, Answer::Yes);
+        check(&mut tys, &facts, &[repeated], both_static, Answer::Yes);
+        check(&mut tys, &facts, &[repeated], mixed, Answer::No);
+        check(&mut tys, &facts, &[repeated], unconstrained, Answer::Yes);
+    }
+
+    #[test]
+    fn array_lengths_require_usize_and_pattern_endpoints_are_well_formed() {
+        let facts = world("lang(sized) trait Sized");
+        let mut tys = TestTys::new();
+        let byte = tys.mk(TyKind::Uint(UintTy::U8)).expect("u8");
+        let size = tys.mk(TyKind::Uint(UintTy::Usize)).expect("usize");
+        let truth = tys.mk(TyKind::ConstValue(ValTy::Bool, 1)).expect("true");
+        let four = tys.mk(TyKind::ConstValue(ValTy::Uint(UintTy::Usize), 4)).expect("4usize");
+        let bad = tys.mk(TyKind::Array(byte, truth)).expect("bad array");
+        let good = tys.mk(TyKind::Array(byte, four)).expect("good array");
+        let base = tys.mk(TyKind::Uint(UintTy::U32)).expect("u32");
+        let lo = tys.mk(TyKind::ConstValue(ValTy::Uint(UintTy::U32), 1)).expect("lo");
+        let hi = tys.mk(TyKind::ConstValue(ValTy::Uint(UintTy::U32), 10)).expect("hi");
+        let ranges = tys.mk_list(&[lo, hi]).expect("1..=10");
+        let pat = tys.mk(TyKind::Pat(base, ranges)).expect("pattern");
+        let symbolic = tys.mk(TyKind::Pat(size, ranges)).expect("symbolic IDs");
+        for (pred, expected) in [
+            (Pred::ConstArgHasType { ct: truth, ty: size }, Answer::No),
+            (Pred::WellFormed(bad), Answer::No),
+            (Pred::WellFormed(good), Answer::Yes),
+            (Pred::WellFormed(pat), Answer::Yes),
+            (Pred::WellFormed(symbolic), Answer::Yes),
+        ] {
+            check(&mut tys, &facts, &[], Clause { pred, bound: 0 }, expected);
+        }
+    }
+
+    #[test]
+    fn host_effect_checks_trait_impl_and_assumption_constness() {
+        let facts = world("trait Sized\nconst trait Tr\nimpl Tr for u8\nconst impl Tr for bool\ntrait Plain\nconst impl Plain for bool");
+        let mut tys = TestTys::new();
+        let byte = tys.mk(TyKind::Uint(UintTy::U8)).expect("u8");
+        let boolean = tys.mk(TyKind::Bool).expect("bool");
+        let param = tys.mk(TyKind::Param(0)).expect("T");
+        let mut effect = |name, ty, constness| {
+            let args = tys.mk_list(&[ty]).expect("args");
+            Clause { pred: Pred::HostEffect { trait_: def_of("trait", name), args, constness }, bound: 0 }
+        };
+        let ordinary = effect("Tr", byte, Constness::Const);
+        let constant = effect("Tr", boolean, Constness::Const);
+        let plain = effect("Plain", boolean, Constness::Const);
+        let maybe = effect("Tr", param, Constness::Maybe);
+        let required = effect("Tr", param, Constness::Const);
+        check(&mut tys, &facts, &[], ordinary, Answer::No);
+        check(&mut tys, &facts, &[], constant, Answer::Yes);
+        check(&mut tys, &facts, &[], plain, Answer::No);
+        check(&mut tys, &facts, &[maybe], maybe, Answer::Yes);
+        check(&mut tys, &facts, &[maybe], required, Answer::No);
+        check(&mut tys, &facts, &[required], maybe, Answer::Yes);
+    }
+}

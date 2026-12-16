@@ -2339,9 +2339,8 @@ impl<'a> FactCache<'a> {
         // `Sized` and `Copy` supertraits like `core::sync::atomic::AtomicPrimitive` reads both
         // supertraits before returning `Not { member: None, rule: SizedSupertrait }`).
         let mut dyn_reads: Vec<ItemKey, Alloc<'_>> = Vec::new_in(reads.alloc());
-        let record_dyn = self.reuse_mode;
         let dyn_verdict = crate::dyn_compat::verdict_recording(reads, k, |tr| {
-            if record_dyn && tr != k && !dyn_reads.contains(&tr) {
+            if tr != k && !dyn_reads.contains(&tr) {
                 dyn_reads.push(tr);
             }
         })?;
@@ -2362,9 +2361,14 @@ impl<'a> FactCache<'a> {
             }
             crate::dyn_compat::Verdict::Not { .. } => {}
         }
-        if self.reuse_mode && reusable {
-            for tr in dyn_reads {
-                self.push_read(reads, Question::TraitDef(tr), &mut reusable);
+        // The same verdict and ordered inputs identify a row in either cache mode.
+        let mut dyn_digest = u64::from(flags);
+        for tr in dyn_reads {
+            let question = Question::TraitDef(tr);
+            let tr_digest = reads.digest(question)?;
+            dyn_digest = dyn_digest.rotate_left(1) ^ digest("blaze-typeck trait dyn super", &tr_digest);
+            if self.reuse_mode && reusable {
+                self.cached_reads.push((question, tr_digest));
             }
         }
         let lang = match t.lang.and_then(solver_lang) {
@@ -2407,6 +2411,7 @@ impl<'a> FactCache<'a> {
             item_bounds,
             por: self.portable_prefix()?,
             digest: digest("blaze-typeck trait", &reads.digest(q)?)
+                ^ digest("blaze-typeck trait dyn compat", &dyn_digest)
                 ^ digest("blaze-typeck trait item bounds", &bounds_digest)
                 ^ digest("blaze-typeck trait lang", &lang.map_or(u32::MAX, |l| l as u32)),
             reads: row_reads,
@@ -3518,6 +3523,43 @@ mod fingerprint_tests {
         assert!(!cache.has(bucket(SShape::Char)));
         assert_eq!(cache.impl_columns.len(), size);
         assert_eq!(&cache.impl_defs[..], &[SDef(imp.0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn trait_digest_tracks_inherited_dyn_inputs_in_both_cache_modes() -> Result<(), super::Stop> {
+        use super::{PClause, Reads, STraitFlags};
+        use crate::dyn_compat::{MemberFacts, MemberShape};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let fill = |member: Option<&str>, reuse: bool| -> Result<(u64, u64), super::Stop> {
+            let mut world = crate::fixture::Fx::new();
+            let parent = world.tr("Parent", 1, Default::default(), &[]);
+            if let Some(name) = member {
+                world.trait_member(parent, MemberFacts { name: Name::of(name), shape: MemberShape::Const });
+            }
+            let param = world.ty(PNode::Param(0));
+            let args = world.list(&[param]);
+            let child = world.tr("Child", 1, [PClause::Trait { trait_: parent, args }].into(), &[]);
+            world.finish();
+            let mut reads = Reads::new_in(&world, alloc);
+            let mut cache = FactCache::new_in(alloc);
+            if reuse {
+                cache.begin_body_reuse(ItemKey(100));
+            }
+            cache.fill_trait(child, &mut reads)?;
+            let row = cache.traits.get(&child.0).expect("filled child");
+            assert_eq!(row.flags.has(STraitFlags::DYN_COMPATIBLE), member.is_none());
+            Ok((reads.digest(Question::TraitDef(child))?, row.digest))
+        };
+        for reuse in [false, true] {
+            let (own, compatible) = fill(None, reuse)?;
+            let (same_own, incompatible) = fill(Some("A"), reuse)?;
+            assert_eq!(own, same_own);
+            assert_ne!(compatible, incompatible);
+            // A change to the inherited input matters even when the verdict stays fixed.
+            assert_ne!(incompatible, fill(Some("B"), reuse)?.1);
+        }
         Ok(())
     }
 

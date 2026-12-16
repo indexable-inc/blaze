@@ -7,7 +7,7 @@ use blaze_own::{Alloc, Vec};
 
 use crate::error::{Limit, Malformed, SolveError};
 use crate::facts::Portable;
-use crate::term::{Children, List, Ty, TyKind, children};
+use crate::term::{Children, List, Ty, TyKind, VarKind, children};
 use crate::tys::Tys;
 
 /// The most nodes one walk visits (rule 18).
@@ -136,6 +136,8 @@ impl<'a> ImportMemo<'a> {
 
 /// Scratch the walks reuse: term work and result stacks, plus portable-parameter buffers.
 pub struct Scratch<'a> {
+    /// Region variables shared by all occurrences of a slot in one fresh binder.
+    pub(crate) bound_regions: Vec<(Ty, Ty), Alloc<'a>>,
     work: Vec<(Ty, u32, u32), Alloc<'a>>,
     out: Vec<Ty, Alloc<'a>>,
     /// Reusable children buffer for nodes with more than 8 children (avoids per-walk allocation).
@@ -177,6 +179,7 @@ pub struct Scratch<'a> {
 impl<'a> Scratch<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Scratch<'a> {
         Scratch {
+            bound_regions: Vec::new_in(alloc),
             work: Vec::new_in(alloc),
             out: Vec::new_in(alloc),
             kids: Vec::new_in(alloc),
@@ -388,7 +391,7 @@ pub struct Inst<'i> {
 }
 
 /// The portable term `root` of `p` in the arena, its parameters instantiated by `inst`. A region
-/// parameter becomes `ReErased` (regions are not related: solve.md, "Not ported"). A parameter
+/// parameter becomes `ReErased`, while bound regions retain their slot identity. A parameter
 /// past `inst` is `Malformed::Param` naming the caller's line.
 #[track_caller]
 pub fn import<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, p: Portable<'_>, root: Ty, inst: Inst<'_>) -> Result<Ty, SolveError> {
@@ -405,47 +408,30 @@ fn import_zero_arity<T: Tys>(
     inst: Inst<'_>,
     at: &'static core::panic::Location<'static>,
 ) -> Result<Ty, SolveError> {
-    match k {
-        TyKind::Param(x) | TyKind::ConstParam(x) => match inst.args.get(x as usize) {
-            Some(&a) => land(tys, s, a, depth),
-            None => Err(SolveError::Malformed(Malformed::Param {
-                index: x,
-                args: inst.args.len() as u32,
-                at,
-                goal: None,
-                head: None,
-            })),
-        },
-        TyKind::ReParam(_) => tys.mk(TyKind::ReErased),
-        TyKind::Bound(d, x) if d == depth && !inst.bound.is_empty() => match inst.bound.get(x as usize) {
-            Some(&b) => land(tys, s, b, depth),
-            None => Err(SolveError::Malformed(Malformed::Param {
-                index: x,
-                args: inst.bound.len() as u32,
-                at,
-                goal: None,
-                head: None,
-            })),
-        },
-        // Removing the enclosing binder moves variables bound farther out one level closer.
-        TyKind::Bound(d, x) if d > depth && !inst.bound.is_empty() => tys.mk(TyKind::Bound(d - 1, x)),
-        TyKind::ReBound(d, x) if d == depth && !inst.bound.is_empty() => match inst.bound.get(x as usize) {
-            Some(&b) => match tys.kind(b) {
-                TyKind::Placeholder(u, i) => tys.mk(TyKind::RePlaceholder(u, i)),
-                TyKind::Infer(_) => tys.mk(TyKind::ReErased),
-                _ => land(tys, s, b, depth),
-            },
-            None => Err(SolveError::Malformed(Malformed::Param {
-                index: x,
-                args: inst.bound.len() as u32,
-                at,
-                goal: None,
-                head: None,
-            })),
-        },
-        TyKind::ReBound(d, x) if d > depth && !inst.bound.is_empty() => tys.mk(TyKind::ReBound(d - 1, x)),
-        _ => tys.mk(k),
+    let missing = |index, args| SolveError::Malformed(Malformed::Param {
+        index, args, at, goal: None, head: None,
+    });
+    if let TyKind::Param(x) | TyKind::ConstParam(x) = k {
+        let arg = *inst.args.get(x as usize).ok_or_else(|| missing(x, inst.args.len() as u32))?;
+        return land(tys, s, arg, depth);
     }
+    if let TyKind::ReParam(_) = k {
+        return tys.mk(TyKind::ReErased);
+    }
+    if let TyKind::Bound(d, x) | TyKind::ReBound(d, x) = k {
+        if !inst.bound.is_empty() {
+            let region = matches!(k, TyKind::ReBound(..));
+            if d == depth {
+                let arg = *inst.bound.get(x as usize).ok_or_else(|| missing(x, inst.bound.len() as u32))?;
+                return land_slot(tys, s, arg, depth, region);
+            }
+            // Removing the enclosing binder moves outer variables one level closer.
+            if d > depth {
+                return tys.mk(if region { TyKind::ReBound(d - 1, x) } else { TyKind::Bound(d - 1, x) });
+            }
+        }
+    }
+    tys.mk(k)
 }
 
 /// Fast-path for a 0-child root at binder depth 0: resolves without touching `memo` or `work`.
@@ -681,6 +667,31 @@ fn land<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, arg: Ty, depth: u32) -> Result
     tys.shift_in(s, arg, depth)
 }
 
+/// A fresh binder list initially has type slots. Give a region use its own variable
+/// on demand, retaining its identity even when occurrences are in different roots.
+fn land_slot<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, arg: Ty, depth: u32, region: bool) -> Result<Ty, SolveError> {
+    if region {
+        let k = tys.kind(arg);
+        if let TyKind::Placeholder(u, i) = k {
+            return tys.mk(TyKind::RePlaceholder(u, i));
+        }
+        if let TyKind::Infer(v) = k {
+            if v.kind == VarKind::Region {
+                return Ok(arg);
+            }
+            for &(slot, r) in s.bound_regions.iter() {
+                if slot == arg {
+                    return Ok(r);
+                }
+            }
+            let r = tys.fresh(VarKind::Region)?;
+            s.bound_regions.push((arg, r));
+            return Ok(r);
+        }
+    }
+    land(tys, s, arg, depth)
+}
+
 /// Instantiates the binder enclosing an arena term, including its uses under other binders.
 #[track_caller]
 pub(crate) fn instantiate_bound<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, root: Ty, with: List) -> Result<Ty, SolveError> {
@@ -692,34 +703,27 @@ pub(crate) fn instantiate_bound<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, root: 
         if !tys.flags(t).has(crate::term::Flags::HAS_BOUND) {
             return Ok(Some(t));
         }
-        match tys.kind(t) {
-            TyKind::Bound(d, i) if d == depth => {
+        let k = tys.kind(t);
+        if let TyKind::Bound(d, i) | TyKind::ReBound(d, i) = k {
+            let region = matches!(k, TyKind::ReBound(..));
+            if d == depth {
                 if i >= with.len {
                     return Err(SolveError::Malformed(Malformed::Param {
                         index: i, args: with.len, at, goal: None, head: None,
                     }));
                 }
                 let arg = tys.list_get(with, i);
-                Ok(Some(land(tys, s, arg, depth)?))
+                return Ok(Some(land_slot(tys, s, arg, depth, region)?));
             }
-            TyKind::Bound(d, i) if d > depth => Ok(Some(tys.reindex_bound(t, d - 1, i)?)),
-            TyKind::ReBound(d, i) if d == depth => {
-                if i >= with.len {
-                    return Err(SolveError::Malformed(Malformed::Param {
-                        index: i, args: with.len, at, goal: None, head: None,
-                    }));
-                }
-                let arg = tys.list_get(with, i);
-                let out = match tys.kind(arg) {
-                    TyKind::Placeholder(u, v) => tys.mk(TyKind::RePlaceholder(u, v))?,
-                    TyKind::Infer(_) => tys.mk(TyKind::ReErased)?,
-                    _ => land(tys, s, arg, depth)?,
-                };
-                Ok(Some(out))
+            if d > depth {
+                return Ok(Some(if region {
+                    tys.mk(TyKind::ReBound(d - 1, i))?
+                } else {
+                    tys.reindex_bound(t, d - 1, i)?
+                }));
             }
-            TyKind::ReBound(d, i) if d > depth => Ok(Some(tys.mk(TyKind::ReBound(d - 1, i))?)),
-            _ => Ok(None),
         }
+        Ok(None)
     })
 }
 

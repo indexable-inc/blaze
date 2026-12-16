@@ -12,7 +12,7 @@
 //! with the engine's explicit stack in place of the walk (no recursion on a term's depth).
 //!
 //! Not ported: coroutines (`try_stall_coroutine`, the coroutine and coroutine-witness arms of
-//! the constituent types, `Unpin` for coroutines), pattern types and unsafe binders (no
+//! the constituent types, `Unpin` for coroutines), unsafe binders (no
 //! `TyKind`), the unsafe-fields check of unsafe auto traits (`has_unsafe_fields`: `AdtDef` does
 //! not carry it), `experimental_default_bounds` (`is_default_trait`), and in well-formedness:
 //! the where-clauses of fn items (`FnSigDef` does not carry them), of a closure's parent, and of
@@ -37,8 +37,8 @@ use crate::why_no::Reach;
 use crate::error::{ParamHead, Stop};
 use crate::facts::{AdtFlags, Facts, TraitDef};
 use crate::term::{
-    AliasKind, Certainty, Children, Def, Flags, GoalSource, Lang, Polarity, Pred, Shape, Ty, TyKind, TypingMode, UintTy, Var, VarKind,
-    children, is_region,
+    AliasKind, Certainty, Def, Flags, GoalSource, Lang, Polarity, Pred, Shape, Ty, TyKind, TypingMode, UintTy, Var, VarKind,
+    is_region,
 };
 use crate::trait_goals::TraitGoal;
 use crate::tys::Tys;
@@ -389,7 +389,16 @@ fn step_wf_in<T: Tys, F: Facts>(
     kids: &mut Vec<Ty, Alloc<'_>>,
 ) -> Result<Step, Stop> {
     match k {
-        _ if is_wf_leaf(k) => {}
+        TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
+        | TyKind::Str | TyKind::Never | TyKind::Foreign(_) | TyKind::Param(_) | TyKind::Placeholder(..)
+        | TyKind::Infer(_) | TyKind::Error | TyKind::ReStatic | TyKind::ReParam(_) | TyKind::ReErased
+        | TyKind::ReBound(..) | TyKind::RePlaceholder(..) | TyKind::ConstValue(..) | TyKind::ConstParam(_)
+        | TyKind::ExAuto(_) => {}
+        TyKind::Pat(base, ranges) => {
+            // LenRefinedIdx uses symbolic u32 endpoints even when the base is usize.
+            kids.push(base);
+            kids.extend_from_slice(&cx.list_small(ranges));
+        }
         // wf.rs: "ty::Slice(subty) => self.require_sized(subty, SliceOrArrayElem)".
         TyKind::Slice(e) => {
             let sized = require_lang(cx, Lang::Sized)?;
@@ -468,17 +477,15 @@ fn step_wf_in<T: Tys, F: Facts>(
         // { ClauseKind::DynCompatible(principal) } .. }", then the predicates' terms.
         TyKind::Dynamic(l, _) => {
             for i in 0..l.len {
-                match cx.tys.kind(cx.arg(l, i)) {
-                    TyKind::ExTrait(d, a) => {
-                        preds.push(Pred::DynCompatible(d));
-                        kids.extend_from_slice(&cx.list_small(a));
-                    }
-                    TyKind::ExProj(_, a, term) => {
-                        kids.extend_from_slice(&cx.list_small(a));
-                        kids.push(term);
-                    }
-                    TyKind::ExAuto(_) => {}
-                    _ => return Err(malformed()),
+                let existential = cx.tys.kind(cx.arg(l, i));
+                if let TyKind::ExTrait(d, a) = existential {
+                    preds.push(Pred::DynCompatible(d));
+                    kids.extend_from_slice(&cx.list_small(a));
+                } else if let TyKind::ExProj(_, a, term) = existential {
+                    kids.extend_from_slice(&cx.list_small(a));
+                    kids.push(term);
+                } else if !matches!(existential, TyKind::ExAuto(_)) {
+                    return Err(malformed());
                 }
             }
         }
@@ -517,12 +524,10 @@ fn step_wf_in<T: Tys, F: Facts>(
             kids.extend_from_slice(&cx.list_small(args));
         }
         // Inherent, free and opaque aliases: their arguments (module doc).
-        TyKind::Alias(_, _, _, args) => kids.extend_from_slice(&cx.list_small(args)),
-        TyKind::Bound(..) | TyKind::Canonical(_) => return Err(malformed()),
-        _ => match children(k) {
-            Children::None => {}
-            _ => return Err(malformed()),
-        },
+        TyKind::Alias(_, AliasKind::Inherent | AliasKind::Free | AliasKind::Opaque, _, args) => {
+            kids.extend_from_slice(&cx.list_small(args));
+        }
+        TyKind::Bound(..) | TyKind::Canonical(_) | TyKind::ExTrait(..) | TyKind::ExProj(..) => return Err(malformed()),
     }
     for &p in preds.iter() {
         cx.add(GoalSource::Misc, p);

@@ -17,12 +17,13 @@
 use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_own::{Alloc, Vec};
 
-use crate::error::{CheckError, Limit, Malformed, Stop};
+use crate::error::{CheckError, Limit, Malformed, RegionColumnWhy, Stop};
 use crate::ids::{ItemKey, List};
 use crate::impl_tree::{impl_buckets, shape_of};
 use crate::infer::{Exporter, InferCtx, InferCtxIn};
 use crate::obligation_cache::Probe;
 use crate::portable::{PNode, PTy, PTys, PortableTys};
+use crate::regions::{Arity, MOST_REGION_STEPS, Region, region_arity};
 use crate::ty::{Cause, Goal, Obligation, Ty, TyView, TypeCtx};
 use crate::world::{ImplHeader, PClause, Question, Reads, Shape, World};
 
@@ -263,12 +264,104 @@ impl<W: World> ClosureSource for OwnFirst<'_, '_, '_, '_, '_, W> {
 
 /// Imports portable type `t` of `types` into `cx`, `Param(i)` becoming `subst[i]`.
 pub(crate) fn import<S: ClosureSource>(cx: &mut InferCtxIn<'_, '_>, src: &mut S, types: PTys<'_>, t: PTy, subst: &[Ty], depth: u32) -> Result<Ty, S::Error> {
+    import_iter(cx, src, types, t, subst, depth, None)
+}
+
+/// A column is in pre-order. Consume each node's own slots before descending,
+/// carrying the resulting reference lifetime on its reconstruction frame.
+struct RegionWalk<'a> {
+    root: PTy,
+    slots: &'a [Region],
+    pos: usize,
+    budget: u32,
+    arity: &'a dyn Arity,
+    binders: u32,
+    universe: Option<blaze_ty::Universe>,
+}
+
+impl RegionWalk<'_> {
+    fn malformed(&self, why: RegionColumnWhy) -> CheckError {
+        CheckError::Malformed(Malformed::RegionColumn { root: self.root, why })
+    }
+
+    fn visit(
+        &mut self,
+        cx: &mut InferCtxIn<'_, '_>,
+        t: PTy,
+        node: PNode,
+        in_const: bool,
+        binder_depth: impl FnOnce() -> usize,
+    ) -> Result<blaze_ty::Region, CheckError> {
+        if self.budget == 0 {
+            return Err(CheckError::Limit(Limit::RegionWalk { node: self.root, steps: MOST_REGION_STEPS, depth: MAX_DEPTH }));
+        }
+        self.budget -= 1;
+        if in_const {
+            return Ok(blaze_ty::Region::ERASED);
+        }
+        let own = region_arity(t, node, self.arity).map_err(|n| self.malformed(RegionColumnWhy::NotKnown(n)))?;
+        let overflow = || self.malformed(RegionColumnWhy::Overflow { node: t });
+        let end = self.pos.checked_add(usize::try_from(own).map_err(|_| overflow())?).ok_or_else(overflow)?;
+        let Some(slots) = self.slots.get(self.pos..end) else {
+            return Err(self.malformed(RegionColumnWhy::Short {
+                node: t, pos: u32::try_from(self.pos).unwrap_or(u32::MAX), len: u32::try_from(self.slots.len()).unwrap_or(u32::MAX),
+            }));
+        };
+        self.pos = end;
+        if !matches!(node, PNode::Ref(..) | PNode::OutRef(_) | PNode::Dynamic(_)) {
+            return Ok(blaze_ty::Region::ERASED);
+        }
+        let &[r] = slots else { return Err(self.malformed(RegionColumnWhy::Unbalanced)) };
+        Ok(match r {
+            Region::Static => blaze_ty::Region::STATIC,
+            Region::Late { binder: 0, var } if var < self.binders => match self.universe {
+                Some(u) => cx.terms.cx.tys.re_placeholder(u, var),
+                None => {
+                    let depth = u32::try_from(binder_depth()).map_err(|_| self.malformed(RegionColumnWhy::Overflow { node: t }))?;
+                    cx.terms.cx.tys.re_bound(depth, var)
+                }
+            },
+            Region::Late { binder: 0, .. } => return Err(self.malformed(RegionColumnWhy::Unbalanced)),
+            Region::Late { .. } | Region::Param(_) => blaze_ty::Region::ERASED,
+        })
+    }
+}
+
+fn import_with_regions(
+    cx: &mut InferCtxIn<'_, '_>,
+    types: PTys<'_>,
+    root: PTy,
+    subst: &[Ty],
+    slots: &[Region],
+    arity: &dyn Arity,
+    binders: u32,
+    universe: Option<blaze_ty::Universe>,
+) -> Result<Ty, ResolveError> {
+    let mut walk = RegionWalk { root, slots, pos: 0, budget: MOST_REGION_STEPS, arity, binders, universe };
+    let ty = import_iter(cx, &mut NoClosures, types, root, subst, 0, Some(&mut walk))?;
+    if walk.pos != slots.len() {
+        return Err(walk.malformed(RegionColumnWhy::Long {
+            walked: u32::try_from(walk.pos).unwrap_or(u32::MAX), len: u32::try_from(slots.len()).unwrap_or(u32::MAX),
+        }).into());
+    }
+    Ok(ty)
+}
+
+fn import_iter<S: ClosureSource>(
+    cx: &mut InferCtxIn<'_, '_>,
+    src: &mut S,
+    types: PTys<'_>,
+    t: PTy,
+    subst: &[Ty],
+    depth: u32,
+    mut regions: Option<&mut RegionWalk<'_>>,
+) -> Result<Ty, S::Error> {
     enum Kind {
         Tuple,
         Record(crate::ids::RecordSchema, u64),
         Union,
-        Ref(crate::ids::Mutbl),
-        OutRef,
+        Ref(crate::ids::Mutbl, blaze_ty::Region),
+        OutRef(blaze_ty::Region),
         Ptr(crate::ids::Mutbl),
         Array,
         Slice,
@@ -279,7 +372,7 @@ pub(crate) fn import<S: ClosureSource>(cx: &mut InferCtxIn<'_, '_>, src: &mut S,
         Alias { trait_: ItemKey, name: crate::ids::Name },
         Opaque(ItemKey),
         ConstValue { bits: u128 },
-        Dynamic,
+        Dynamic(blaze_ty::Region),
         ExTrait(ItemKey),
         ExProj { trait_: ItemKey, name: crate::ids::Name },
         Closure { owner: ItemKey, ordinal: u32 },
@@ -301,13 +394,20 @@ pub(crate) fn import<S: ClosureSource>(cx: &mut InferCtxIn<'_, '_>, src: &mut S,
             Kind::Tuple => TyView::Tuple(cx.mk_list(slice)?),
             Kind::Record(s, _) => TyView::Record(s, cx.mk_list(slice)?),
             Kind::Union => TyView::Union(cx.mk_list(slice)?),
-            Kind::Ref(m) => {
-                let Some(&p) = slice.first() else { return Ok(cx.mk(TyView::Error)?) };
-                TyView::Ref(m, p)
-            }
-            Kind::OutRef => {
-                let Some(&p) = slice.first() else { return Ok(cx.mk(TyView::Error)?) };
-                TyView::OutRef(p)
+            Kind::Ref(_, r) | Kind::OutRef(r) => {
+                let Some(&p) = slice.first() else { return Err(CheckError::Malformed(Malformed::HoleInAnswer).into()) };
+                let inner = cx.terms.cx.tys.node_at(p.0).and_then(|n| n.as_ty())
+                    .ok_or(CheckError::Malformed(Malformed::Sort { node: p.0 }))?;
+                let ty = if let Kind::Ref(m, _) = kind {
+                    let mutbl = match m {
+                        crate::ids::Mutbl::Not => blaze_ty::Mutability::Not,
+                        crate::ids::Mutbl::Mut => blaze_ty::Mutability::Mut,
+                    };
+                    cx.terms.cx.tys.reference(r, inner, mutbl)
+                } else {
+                    cx.terms.cx.tys.out_ref(r, inner)
+                };
+                return Ok(Ty(ty.node().bits()));
             }
             Kind::Ptr(m) => {
                 let Some(&p) = slice.first() else { return Ok(cx.mk(TyView::Error)?) };
@@ -335,7 +435,12 @@ pub(crate) fn import<S: ClosureSource>(cx: &mut InferCtxIn<'_, '_>, src: &mut S,
                 TyView::ConstValue { ty, bits }
             }
             // A trait object's rows keep their order: substitution changes no sort key.
-            Kind::Dynamic => TyView::Dynamic(cx.mk_list(slice)?),
+            Kind::Dynamic(r) => {
+                let l = cx.mk_list(slice)?;
+                let list = cx.terms.cx.tys.node_at(l.0).and_then(|n| n.as_list())
+                    .ok_or(CheckError::Malformed(Malformed::Sort { node: l.0 }))?;
+                return Ok(Ty(cx.terms.cx.tys.dynamic(list, r).node().bits()));
+            }
             Kind::ExTrait(k) => TyView::ExTrait(k, cx.mk_list(slice)?),
             Kind::ExProj { trait_, name } => TyView::ExProj { trait_, name, args_term: cx.mk_list(slice)? },
             Kind::Closure { owner, ordinal } => {
@@ -354,12 +459,31 @@ pub(crate) fn import<S: ClosureSource>(cx: &mut InferCtxIn<'_, '_>, src: &mut S,
     let mut values: Vec<Ty, Alloc<'_>> = Vec::new_in(cx.alloc());
     let mut cur_t = t;
     let mut cur_d = depth;
+    let mut const_depth: Option<u32> = None;
     loop {
         if cur_d > MAX_DEPTH {
             return Err(CheckError::Limit(Limit::InstanceImportDepth { node: cur_t, depth: cur_d, limit: MAX_DEPTH }).into());
         }
         let d = cur_d + 1;
-        let val = match types.node(cur_t)? {
+        let node = types.node(cur_t)?;
+        let r = match regions.as_deref_mut() {
+            Some(walk) => {
+                // Like regions::kids, skip the entire const subtree of a
+                // length, range endpoint, or scalar's type in the column.
+                if !const_depth.is_some_and(|start| cur_d > start) {
+                    const_depth = frames.last().and_then(|frame| {
+                        let in_const = matches!(frame.kind, Kind::ConstValue { .. })
+                            || (values.len() > frame.val_base && matches!(frame.kind, Kind::Array | Kind::Pat));
+                        in_const.then_some(cur_d)
+                    });
+                }
+                walk.visit(cx, cur_t, node, const_depth.is_some(), || {
+                    frames.iter().filter(|f| matches!(f.kind, Kind::FnPtr(_) | Kind::ExTrait(_) | Kind::ExProj { .. })).count()
+                })?
+            }
+            None => blaze_ty::Region::ERASED,
+        };
+        let val = match node {
             PNode::Bool => cx.mk(TyView::Bool)?,
             PNode::Char => cx.mk(TyView::Char)?,
             PNode::Int(i) => cx.mk(TyView::Int(i))?,
@@ -381,13 +505,13 @@ pub(crate) fn import<S: ClosureSource>(cx: &mut InferCtxIn<'_, '_>, src: &mut S,
             PNode::Future(e, output, interior) => src.future_of(cx, types, e, output, interior, subst, d)?,
             PNode::Infer => return Err(CheckError::Malformed(Malformed::InstanceImportInfer { node: cur_t }).into()),
             PNode::Ref(m, p) => {
-                frames.push(Frame { kind: Kind::Ref(m), depth: d, val_base: values.len(), list: None, extra: None });
+                frames.push(Frame { kind: Kind::Ref(m, r), depth: d, val_base: values.len(), list: None, extra: None });
                 cur_t = p;
                 cur_d = d;
                 continue;
             }
             PNode::OutRef(p) => {
-                frames.push(Frame { kind: Kind::OutRef, depth: d, val_base: values.len(), list: None, extra: None });
+                frames.push(Frame { kind: Kind::OutRef(r), depth: d, val_base: values.len(), list: None, extra: None });
                 cur_t = p;
                 cur_d = d;
                 continue;
@@ -447,7 +571,9 @@ pub(crate) fn import<S: ClosureSource>(cx: &mut InferCtxIn<'_, '_>, src: &mut S,
                 cur_d = d;
                 continue;
             }
-            node => {
+            PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Adt(..) | PNode::FnDef(..)
+            | PNode::FnPtr(..) | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Dynamic(_)
+            | PNode::ExTrait(..) | PNode::Closure { .. } | PNode::Coroutine { .. } => {
                 let (kind, l) = match node {
                     PNode::Tuple(l) => (Kind::Tuple, l),
                     PNode::Record(s, l) => (Kind::Record(s, types.record_defaults_tag(cur_t)), l),
@@ -457,7 +583,7 @@ pub(crate) fn import<S: ClosureSource>(cx: &mut InferCtxIn<'_, '_>, src: &mut S,
                     PNode::FnPtr(l, h) => (Kind::FnPtr(h), l),
                     PNode::Alias { trait_, name, args } => (Kind::Alias { trait_, name }, args),
                     PNode::Opaque(k, l) => (Kind::Opaque(k), l),
-                    PNode::Dynamic(l) => (Kind::Dynamic, l),
+                    PNode::Dynamic(l) => (Kind::Dynamic(r), l),
                     PNode::ExTrait(k, l) => (Kind::ExTrait(k), l),
                     PNode::Closure { owner, ordinal, args } => (Kind::Closure { owner, ordinal }, args),
                     PNode::Coroutine { owner, ordinal, args } => (Kind::Coroutine { owner, ordinal }, args),
@@ -870,6 +996,106 @@ pub(crate) fn unify_header<'a>(
     Ok(Some(fresh))
 }
 
+/// Assumptions are universally quantified for later instantiation. To prove a
+/// clause, substitute the impl arguments and skolemize its own lifetimes.
+#[derive(Clone, Copy)]
+pub(crate) enum ClauseRole<'s> {
+    Assume,
+    Prove(&'s [Ty]),
+}
+
+/// Keep one universe for all references to the same clause binder, including
+/// those in a projection term.
+pub(crate) fn register_impl_clauses(
+    cx: &mut InferCtxIn<'_, '_>,
+    imp: ItemKey,
+    wc: &crate::world::Predicates<'_>,
+    role: ClauseRole<'_>,
+) -> Result<(), ResolveError> {
+    let subst: &[Ty] = match role {
+        ClauseRole::Assume => &[],
+        ClauseRole::Prove(args) => args,
+    };
+    let mut reg_idx = 0usize;
+    let missing = || CheckError::Malformed(Malformed::NoRecord(Question::Predicates(imp)));
+    for (nth, &clause) in wc.clauses.iter().enumerate() {
+        let mut column = None;
+        if let Some(hr) = wc.regions {
+            let nth = u32::try_from(nth).map_err(|_| CheckError::Limit(Limit::Table))?;
+            if reg_idx < hr.clause_count() {
+                let (index, binders, col) = hr.clause(reg_idx).ok_or_else(missing)?;
+                if index < nth {
+                    return Err(CheckError::Malformed(Malformed::RegionColumn {
+                        root: col.ty(), why: RegionColumnWhy::Unbalanced,
+                    }).into());
+                }
+                if index == nth {
+                    column = Some((hr.arity(), binders, col));
+                    reg_idx += 1;
+                }
+            }
+        }
+        let goal = if let Some((arity, binders, col)) = column {
+            let malformed = |why| CheckError::Malformed(Malformed::RegionColumn { root: col.ty(), why });
+            let unbalanced = || malformed(RegionColumnWhy::Unbalanced);
+            let (trait_, args, projection, root) = match clause {
+                PClause::Trait { trait_, args } => (trait_, args, None, PNode::ExTrait(trait_, args)),
+                PClause::Projection { trait_, args, name, term } => {
+                    (trait_, args, Some((name, term)), PNode::ExProj { trait_, args, name, term })
+                }
+                PClause::TypeOutlives { .. } => continue,
+                // The producer lays columns only over trait, projection and type-outlives clauses.
+                PClause::RegionOutlives { .. } | PClause::RowLacks { .. }
+                | PClause::Const { .. } | PClause::ForFields { .. } => return Err(unbalanced().into()),
+            };
+            let own = region_arity(col.ty(), root, arity).map_err(|n| malformed(RegionColumnWhy::NotKnown(n)))?;
+            let children = args.len.checked_add(u32::from(projection.is_some()));
+            if wc.types.get(col.ty()) != Some(&root)
+                || usize::try_from(own) != Ok(col.own().len())
+                || children != Some(col.children())
+            {
+                return Err(unbalanced().into());
+            }
+            let universe = match role {
+                ClauseRole::Assume => None,
+                ClauseRole::Prove(_) => (binders > 0).then(|| cx.terms.cx.vars.create_next_universe()),
+            };
+            let child = |cx: &mut InferCtxIn<'_, '_>, k: u32, p: PTy| {
+                let slots = col.child(k).ok_or_else(unbalanced)?;
+                import_with_regions(cx, wc.types, p, subst, slots, arity, binders, universe)
+            };
+            let items = wc.types.list(args)?;
+            let mut tys = Vec::with_capacity_in(items.len(), cx.alloc());
+            for (k, &p) in items.iter().enumerate() {
+                tys.push(child(cx, u32::try_from(k).map_err(|_| unbalanced())?, p)?);
+            }
+            let imported = cx.mk_list(&tys)?;
+            match projection {
+                None => Goal::Trait { trait_, args: imported },
+                Some((name, term)) => Goal::Projection {
+                    trait_, name, args: imported, term: child(cx, args.len, term)?,
+                },
+            }
+        } else {
+            let Some(goal) = crate::specialize::clause_goal(cx, wc.types, clause, subst)? else { continue };
+            goal
+        };
+        match role {
+            ClauseRole::Assume => cx.assume_bound(goal, column.map_or(0, |(_, binders, _)| binders)),
+            ClauseRole::Prove(_) => cx.register(Obligation { goal, cause: Cause::Body })?,
+        }
+    }
+    if let Some(hr) = wc.regions {
+        if reg_idx < hr.clause_count() {
+            let (_, _, col) = hr.clause(reg_idx).ok_or_else(missing)?;
+            return Err(CheckError::Malformed(Malformed::RegionColumn {
+                root: col.ty(), why: RegionColumnWhy::Unbalanced,
+            }).into());
+        }
+    }
+    Ok(())
+}
+
 /// Whether impl `imp` holds for the goal `args` (in `cx`); its arguments, in `cx`, if so.
 fn try_impl<W: World>(
     cx: &mut InferCtxIn<'_, '_>,
@@ -881,63 +1107,27 @@ fn try_impl<W: World>(
 ) -> Result<Option<crate::ty::TyList>, ResolveError> {
     let Some(h) = reads.impl_header(imp)? else { return Err(ResolveError::Missing(Question::ImplHeader(imp))) };
     if h.trait_ != Some(trait_) || h.polarity != crate::world::ImplPolarity::Positive {
-            return Ok(None);
-        }
-    let s = cx.snapshot();
-    let Some(fresh) = unify_header(cx, &h, args)? else {
-        cx.rollback_to(s);
         return Ok(None);
-    };
-    let mut ok = true;
-    {
+    }
+    let s = cx.snapshot();
+    let result = (|| {
+        let Some(fresh) = unify_header(cx, &h, args)? else { return Ok(None) };
         let wc = reads.predicates(imp)?;
         if wc.regions.is_some() || !wc.clauses.is_empty() || proof.as_ref().is_some_and(|p| !p.matches(&h)) {
             *proof = None;
         }
-        for c in wc.clauses {
-            let goal = match *c {
-                PClause::Trait { trait_, args } => Goal::Trait { trait_, args: import_list(cx, &mut NoClosures, wc.types,args, &fresh, 0)? },
-                PClause::Projection { trait_, args, name, term } => Goal::Projection {
-                    trait_,
-                    args: import_list(cx, &mut NoClosures, wc.types,args, &fresh, 0)?,
-                    name,
-                    term: import(cx, &mut NoClosures, wc.types,term, &fresh, 0)?,
-                },
-                PClause::Const { cond, args } => Goal::ConstHolds { cond, args: import_list(cx, &mut NoClosures, wc.types,args, &fresh, 0)? },
-                PClause::ForFields { container, trait_, args } => Goal::ForFields {
-                    container: import(cx, &mut NoClosures, wc.types, container, &fresh, 0)?,
-                    trait_,
-                    args: import_list(cx, &mut NoClosures, wc.types, args, &fresh, 0)?,
-                },
-                // Outlives clauses are the borrow checker's (D148); the checker takes them as true.
-                PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } | PClause::RowLacks { .. } => continue,
-            };
-            cx.register(Obligation { goal, cause: Cause::Body })?;
+        register_impl_clauses(cx, imp, &wc, ClauseRole::Prove(&fresh))?;
+        if !crate::specialize::impl_clauses_hold(cx, reads, imp)? {
+            return Ok(None);
         }
-        cx.select_all(reads)?;
-        // A where-clause still AMBIGUOUS at the ground arguments (an overflow: a cycle the
-        // solver could not decide) decides nothing: the impl neither holds nor fails, so the
-        // answer is `NotGround` naming the impl (rule 3), never "no impl holds"; one that FAILED
-        // is a decided no, whatever else is undecided.
-        let mut undecided = false;
-        while let Some(e) = cx.next_error() {
-            if e.kind == crate::ty::FulfillErrorKind::Ambiguous {
-                undecided = true;
-            } else {
-                ok = false;
-            }
-        }
-        if ok && undecided {
-            cx.rollback_to(s);
-            return Err(ResolveError::NotGround { item: imp });
-        }
-    }
-    if !ok {
+        Ok(Some(cx.mk_list(&fresh)?))
+    })();
+    if matches!(result, Ok(Some(_))) {
+        cx.commit(s);
+    } else {
         cx.rollback_to(s);
-        return Ok(None);
     }
-    cx.commit(s);
-    Ok(Some(cx.mk_list(&fresh)?))
+    result
 }
 
 /// The impl of `trait_` that holds at the ground `args` (self first, in `ground`), and the
@@ -1033,43 +1223,21 @@ pub(crate) fn select_owning_owner<W: World>(
     args: &[PTy],
     ground: &mut PortableTys<'_>,
 ) -> Result<Option<(ItemKey, List)>, ResolveError> {
-    // The owner's where-clauses are assumed before selection: a `Need` or an error is passed
-    // up (`ResolveError::Missing` / `Check`), never read as "no where-clauses", which could
-    // select an impl a where-clause excludes.
-    {
+    // Export into the caller's portable table before discarding the assumptions.
+    // A missing predicate or a failed export must roll the context back too.
+    let s = cx.snapshot();
+    let result = (|| {
         let preds = reads.predicates(owner)?;
-        for clause in preds.clauses {
-            let goal = match *clause {
-                PClause::Trait { trait_, args } => Goal::Trait {
-                    trait_,
-                    args: import_list(cx, &mut NoClosures, preds.types, args, &[], 0)?,
-                },
-                PClause::Projection { trait_, args, name, term } => Goal::Projection {
-                    trait_,
-                    args: import_list(cx, &mut NoClosures, preds.types, args, &[], 0)?,
-                    name,
-                    term: import(cx, &mut NoClosures, preds.types, term, &[], 0)?,
-                },
-                PClause::Const { cond, args } => Goal::ConstHolds {
-                    cond,
-                    args: import_list(cx, &mut NoClosures, preds.types, args, &[], 0)?,
-                },
-                PClause::ForFields { container, trait_, args } => Goal::ForFields {
-                    container: import(cx, &mut NoClosures, preds.types, container, &[], 0)?,
-                    trait_,
-                    args: import_list(cx, &mut NoClosures, preds.types, args, &[], 0)?,
-                },
-                PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } | PClause::RowLacks { .. } => continue,
-            };
-            cx.assume(goal)?;
+        register_impl_clauses(cx, owner, &preds, ClauseRole::Assume)?;
+        let Some(h) = holding_owning(cx, reads, own, trait_, args, ground, true, None)? else { return Ok(None) };
+        let (imp, impl_args) = (h.impls[h.chosen], h.args[h.chosen]);
+        match export_list_as(&mut cx.exporter(), impl_args, ground, Keep::Owner, 0)? {
+            Some(l) => Ok(Some((imp, l))),
+            None => Err(ResolveError::NotGround { item: imp }),
         }
-    }
-    let Some(h) = holding_owning(cx, reads, own, trait_, args, ground, true, None)? else { return Ok(None) };
-    let (imp, impl_args) = (h.impls[h.chosen], h.args[h.chosen]);
-    match export_list_as(&mut cx.exporter(), impl_args, ground, Keep::Owner, 0)? {
-        Some(l) => Ok(Some((imp, l))),
-        None => Err(ResolveError::NotGround { item: imp }),
-    }
+    })();
+    cx.rollback_to(s);
+    result
 }
 
 /// Every impl of a trait that holds at a ground goal, in selection order, each with its
@@ -1320,6 +1488,42 @@ fn resolve_in<W: World>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn region_import_refuses_short_long_and_unknown_columns() -> Result<(), ResolveError> {
+        use crate::regions::Count;
+
+        struct Unknown;
+        impl Arity for Unknown {
+            fn adt_lifetimes(&self, _: ItemKey) -> Count { Count::NotKnown }
+            fn trait_lifetimes(&self, _: ItemKey) -> Count { Count::NotKnown }
+            fn opaque_captures(&self, _: ItemKey) -> Count { Count::NotKnown }
+            fn alias_lifetimes(&self, _: ItemKey, _: crate::ids::Name) -> Count { Count::NotKnown }
+        }
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut table = PortableTys::new_in(alloc);
+        let scalar = table.intern(PNode::Bool)?;
+        let out = table.intern(PNode::OutRef(scalar))?;
+        let adt = table.intern(PNode::Adt(ItemKey(7), List::EMPTY))?;
+        let mut cx = InferCtx::post_analysis_in(alloc);
+        let mut read = |ty, slots: &[Region]| {
+            import_with_regions(&mut cx, table.view(), ty, &[], slots, &Unknown, 0, None)
+        };
+        assert!(matches!(read(out, &[]), Err(ResolveError::Check(CheckError::Malformed(
+            Malformed::RegionColumn { why: RegionColumnWhy::Short { .. }, .. }
+        )))));
+        assert!(matches!(read(scalar, &[Region::Static]), Err(ResolveError::Check(CheckError::Malformed(
+            Malformed::RegionColumn { why: RegionColumnWhy::Long { .. }, .. }
+        )))));
+        assert!(matches!(read(adt, &[]), Err(ResolveError::Check(CheckError::Malformed(
+            Malformed::RegionColumn { why: RegionColumnWhy::NotKnown(_), .. }
+        )))));
+        let valid = read(out, &[Region::Static])?;
+        let ty = cx.terms.cx.tys.node_at(valid.0).and_then(|n| n.as_ty()).expect("out reference");
+        assert_eq!(cx.terms.cx.tys.ty_kind(ty), blaze_ty::TyKind::OutRef(blaze_ty::Region::STATIC, blaze_ty::Ty::BOOL));
+        Ok(())
+    }
 
     /// The block in `fn make<const N: u8>() { let _ = async {}; }` has unit output
     /// and empty state at every N, but its type belongs to the instantiation of `make`.
