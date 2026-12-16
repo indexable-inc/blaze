@@ -1,8 +1,8 @@
 {
   "crate": "blaze-unit-graph",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3911,
+  "wave": 3,
+  "last_pr": 3940,
   "fixed": [
     {
       "pr": 3890,
@@ -33,18 +33,33 @@
         "crates/blaze-unit-graph/src/sources.rs",
         "crates/blaze-unit-graph/src/tests.rs"
       ]
+    },
+    {
+      "pr": 3940,
+      "lane": "H80",
+      "severity": "P1",
+      "summary": "Preserve Git reference/checkout isolation, omitted-req prerelease exclusion, scriptless build-dep isolation, Resolver-1 host script deduplication, and v4 cache domain bump",
+      "mechanism": "Retained and matched Git branch/tag/rev references across input lowering and lock selection, constrained Git path sibling resolution to the parent repository/reference/commit, prevented skipped Git sources from borrowing planned records by shared commit ID, enforced VersionReq::star_in on omitted registry requirements, excluded build deps without build scripts in Resolver 2/3, deduplicated Resolver 1 host build scripts, and advanced record.rs cache domain from v3 to v4.",
+      "files": [
+        "crates/blaze-unit-graph/src/input.rs",
+        "crates/blaze-unit-graph/src/record.rs",
+        "crates/blaze-unit-graph/src/resolve.rs",
+        "crates/blaze-unit-graph/src/sources.rs",
+        "crates/blaze-unit-graph/src/tests.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Clean sans-IO Cargo feature/cfg/unit graph resolver over blaze-manifest and blaze-own; clean after H17 (#3890) and H57 (#3911)."
+    "notes": "Clean sans-IO Cargo feature/cfg/unit graph resolver over blaze-manifest and blaze-own; clean after H17 (#3890), H57 (#3911), and cross-crate tuple audit H80 (#3940)."
   },
   "conclusions": [
     "Normal/build dependency cycles are rejected iteratively while preserving valid dev-dep cycles, and Resolver 2/3 isolates dev features from host/proc-macro units (#3890).",
     "Lock disambiguation over large same-name candidate groups uses sorted (name, version)/(name, source) and parent-local semver/source indexes with cached decisions and preserved deterministic tie-breaking (#3911).",
     "Workspace default-features fixture semantics and singleton version-requirement checks are preserved and covered by regression tests (#3801, #3890, #3911).",
-    "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3890, #3911)."
+    "Cross-crate tuple audit with blaze-manifest and blaze-audit (#3940) hardened Git reference/checkout isolation, skipped-source record isolation, omitted-requirement prerelease exclusion, scriptless build-dep isolation, Resolver-1 host build-script deduplication, and v4 resolution digest domain separation; optional-dep aliases, cfg evaluation, and record digest coverage verified consistent.",
+    "Zero open P0/P1 issues remain after Wave-3 cross-crate tuple audit and adversarial diff review (#3940)."
   ]
 }

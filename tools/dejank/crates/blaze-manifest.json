@@ -1,8 +1,8 @@
 {
   "crate": "blaze-manifest",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3911,
+  "wave": 3,
+  "last_pr": 3940,
   "fixed": [
     {
       "pr": 3890,
@@ -35,17 +35,30 @@
         "crates/blaze-manifest/src/lock.rs",
         "crates/blaze-manifest/src/native.rs"
       ]
+    },
+    {
+      "pr": 3940,
+      "lane": "H80",
+      "severity": "P1",
+      "summary": "Unify crates.io index classification, v4 Git query decoding, and loaded path/local-[patch] package & version validation across the manifest/unit-graph/audit seam",
+      "mechanism": "Aligned crates.io registry classification (including trailing-slash variants) with fetch/audit consumers, decoded lock v4 Git query escapes while preserving raw lock selectors and Git reference identity, and validated loaded path dependencies and local [patch] entries against their declared package name and version requirement before graph lowering.",
+      "files": [
+        "crates/blaze-manifest/src/layout/mod.rs",
+        "crates/blaze-manifest/src/layout/tests.rs",
+        "crates/blaze-manifest/src/lock.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Clean sans-IO Cargo.toml/Cargo.lock/rustflags parser over blaze-own with opt-in `native` feature gate; clean after H17 (#3890) and H57 (#3911)."
+    "notes": "Clean sans-IO Cargo.toml/Cargo.lock/rustflags parser over blaze-own with opt-in `native` feature gate; clean after H17 (#3890), H57 (#3911), and cross-crate tuple audit H80 (#3940)."
   },
   "conclusions": [
     "Unique Cargo.lock selector unification (#3830) and sorted Lock::by_entry prefix index (#3911) keep lock entry disambiguation O(log N) even across large same-name candidate groups.",
     "Workspace inheritance, glob expansion, lockfile validation, and workspace default-features fixture semantics are hardened and regression-tested (#3890, #3911).",
-    "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3890, #3911)."
+    "Cross-crate tuple audit with blaze-unit-graph and blaze-audit (#3940) unified crates.io index identity, lock v4 Git query decoding, and loaded path/local-[patch] package-name and version validation; optional-dep aliases, workspace inheritance, and rustflags/target cfg evaluation verified consistent.",
+    "Zero open P0/P1 issues remain after Wave-3 cross-crate tuple audit and adversarial diff review (#3940)."
   ]
 }

@@ -1,8 +1,8 @@
 {
   "crate": "blaze-answer",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3890,
+  "wave": 3,
+  "last_pr": 3940,
   "fixed": [
     {
       "pr": 3890,
@@ -15,17 +15,30 @@
         "crates/blaze-answer/src/commit.rs",
         "crates/blaze-answer/src/segment.rs"
       ]
+    },
+    {
+      "pr": 3940,
+      "lane": "H80",
+      "severity": "P0",
+      "summary": "Enforce parsed-root child authentication, cross-segment dictionary/posting/generation consistency, canonical segment padding/slack checks, and checked read-count accumulation",
+      "mechanism": "Authenticated child digests and indexes on parsed-root opening and rejected impossible directory lengths before fetching; validated cross-segment dictionary uniqueness, definer ownership, identifier existence, signed posting history, and stale cell-generation invalidation across value reverts; rejected nonzero reserved header bytes, packed-read slack bits, malformed row flags, invalid owed-cell generations, empty run groups, and 32-bit aggregate read-count overflows; validated Commit mutations before altering pending state.",
+      "files": [
+        "crates/blaze-answer/src/answer.rs",
+        "crates/blaze-answer/src/commit.rs",
+        "crates/blaze-answer/src/segment.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Minimal sans-IO stored-answer format core over blaze-own and blaze-id; clean after H17 (#3890) and ledger sync in H57 (#3911)."
+    "notes": "Minimal sans-IO stored-answer format core over blaze-own and blaze-id; clean after H17 (#3890), H57 (#3911), and cross-crate durable-format audit H80 (#3940)."
   },
   "conclusions": [
     "Reverse postings are derived inside Commit by construction (#3822).",
     "AnswerView::open/adopt verifies child digests and indexes before reuse, rejects exhausted serials and out-of-order/duplicate segments, validates RowsView/CellsView bounds, and breaks ties deterministically in Effects::finish (#3890).",
-    "Zero open P0/P1 issues remain after Wave-2 audit (#3890, synced in #3911)."
+    "Cross-crate durable-record audit with blaze-db (#3940) verified segment digest domain separation, fixed-width dictionary hashing, parsed-root child authentication, cross-segment invariant & cell-generation validation, canonical padding/slack refusal, and pre-mutation Commit validation (external callers remain responsible for authenticating the root blob itself).",
+    "Zero open P0/P1 issues remain after Wave-3 cross-crate tuple audit and adversarial diff review (#3940)."
   ]
 }
