@@ -33,7 +33,7 @@
 //! are re-encoded and put.
 
 use blaze_drive::cells::Cell;
-use blaze_drive::key::{Key, Kind, Name, content_key};
+use blaze_drive::key::{KINDS, Key, Kind, Name, content_key};
 use blaze_hash::{DigestKey, DigestState, Map, MapOpts, digest_word, fold_part};
 use blaze_hash::hash_map::Entry;
 use blaze_id::ContentId;
@@ -123,40 +123,13 @@ pub enum TaskTablePlant {
     StaleTaskIdReuse,
 }
 
-#[inline(always)]
-const fn kind_to_u8(kind: Kind) -> u8 {
-    match kind {
-        Kind::Units => 1,
-        Kind::UnitGraph => 2,
-        Kind::Fetch => 3,
-        Kind::FileItems => 4,
-        Kind::ModuleScope => 5,
-        Kind::Group => 6,
-        Kind::Expansion => 7,
-        Kind::Signature => 8,
-        Kind::ImplBucket => 9,
-        Kind::BodyCheck => 10,
-        Kind::Code => 11,
-        Kind::Test => 12,
-        Kind::CrateScope => 13,
-        Kind::MacroModule => 14,
-        Kind::Surface => 15,
-        Kind::Owners => 16,
-        Kind::Script => 17,
-        Kind::Links => 18,
-        Kind::Native => 19,
-        Kind::Given => 20,
-        Kind::Lint => 21,
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct NameKey(Name);
 
 impl DigestKey for NameKey {
     #[inline(always)]
     fn digest_word(&self) -> u64 {
-        fold_part(digest_word(&self.0.subject.0), u64::from(kind_to_u8(self.0.kind)))
+        fold_part(digest_word(&self.0.subject.0), u64::from(self.0.kind.wire_byte()))
     }
 }
 
@@ -307,7 +280,7 @@ impl<'a> TaskChunk<'a> {
             }
         }
         for &name in self.names.iter() {
-            out.push(kind_to_u8(name.kind));
+            out.push(name.kind.wire_byte());
             out.extend_from_slice(&name.subject.0);
         }
         for &(of, cell) in self.cells.iter() {
@@ -420,7 +393,7 @@ impl<'a> TaskChunk<'a> {
         let names_tail = bytes.get(names_off..cells_off).unwrap_or(&[]);
         for (i, chunk) in names_tail.chunks_exact(NAME_BYTES).enumerate() {
             let kind_byte = chunk.first().copied().unwrap_or(0);
-            let kind = Kind::from_u8(kind_byte).ok_or(PagesError::Tag {
+            let kind = Kind::from_wire_byte(kind_byte).ok_or(PagesError::Tag {
                 page: ROOT_PAGE,
                 at: crate::pages::bep7::sat_u32(names_off + i * NAME_BYTES),
                 byte: kind_byte,
@@ -470,8 +443,6 @@ impl<'a> TaskChunk<'a> {
     }
 }
 
-/// Number of distinct [`Kind`] variants (`Kind::ALL.len()`).
-const KIND_COUNT: usize = 21;
 /// Maximum radix prefix bit count per `Kind` in the sorted-prefix task index (`1 << 20` buckets).
 const MAX_NAME_BUCKET_BITS: u32 = 20;
 /// Maximum task slice length scanned linearly before switching to binary search.
@@ -492,11 +463,6 @@ struct KindIndex {
     /// Leading prefix bit count (`0` means search `[start..end)` directly; `1..=20` indexes
     /// `name_buckets` by the top `bits` of `subject[0..4]` big-endian).
     bits: u8,
-}
-
-#[inline(always)]
-fn kind_index_of(kind: Kind) -> usize {
-    usize::from(kind_to_u8(kind)).saturating_sub(1)
 }
 
 #[inline(always)]
@@ -522,10 +488,10 @@ fn bucket_bits_for_count(count: u32) -> u8 {
 fn build_name_index_from_chunks<'a>(
     chunks: &[TaskChunk<'a>],
     sorted_tasks: u32,
-    kind_counts: &[u32; KIND_COUNT],
+    kind_counts: &[u32; KINDS],
     alloc: SharedAlloc<'a>,
-) -> ([KindIndex; KIND_COUNT], SVec<'a, u32>) {
-    let mut kind_index = [KindIndex::default(); KIND_COUNT];
+) -> ([KindIndex; KINDS], SVec<'a, u32>) {
+    let mut kind_index = [KindIndex::default(); KINDS];
     if sorted_tasks == 0 {
         return (kind_index, Vec::new_in(alloc));
     }
@@ -724,7 +690,7 @@ pub struct TaskTable<'a> {
     /// Number of live (non-tombstoned) tasks inside `0..sorted_tasks`.
     sorted_tasks_live: u32,
     /// Per-`Kind` range and radix bucket metadata over `0..sorted_tasks`.
-    kind_index: [KindIndex; KIND_COUNT],
+    kind_index: [KindIndex; KINDS],
     /// Flat radix bucket offsets over `0..sorted_tasks` (each entry is a `TaskId` in `start..=end`).
     name_buckets: SVec<'a, u32>,
     /// Length of the strictly ascending `(TaskId, Cell)` prefix (`CellNo(0..sorted_cells)`)
@@ -755,7 +721,7 @@ impl<'a> TaskTable<'a> {
             cell_chunks_len: 0,
             sorted_tasks: 0,
             sorted_tasks_live: 0,
-            kind_index: [KindIndex::default(); KIND_COUNT],
+            kind_index: [KindIndex::default(); KINDS],
             name_buckets: Vec::new_in(alloc),
             sorted_cells: 0,
             cell_offsets: Vec::new_in(alloc),
@@ -821,7 +787,7 @@ impl<'a> TaskTable<'a> {
         }
         self.sorted_tasks = 0;
         self.sorted_tasks_live = 0;
-        self.kind_index = [KindIndex::default(); KIND_COUNT];
+        self.kind_index = [KindIndex::default(); KINDS];
         self.name_buckets.clear();
     }
 
@@ -830,7 +796,7 @@ impl<'a> TaskTable<'a> {
         if self.sorted_tasks == 0 {
             return None;
         }
-        let meta = self.kind_index.get(kind_index_of(name.kind)).copied()?;
+        let meta = self.kind_index.get(name.kind.index()).copied()?;
         if meta.start >= meta.end {
             return None;
         }
@@ -960,7 +926,7 @@ impl<'a> TaskTable<'a> {
             && self.plant == TaskTablePlant::None
             && let Some(count_u32) = crate::pages::bep7::opt_u32(names.len())
         {
-            let mut kind_counts = [0u32; KIND_COUNT];
+            let mut kind_counts = [0u32; KINDS];
             let mut strictly_ascending = true;
             let mut prev: Option<Name> = None;
             for &name in names.iter() {
@@ -971,7 +937,7 @@ impl<'a> TaskTable<'a> {
                     break;
                 }
                 prev = Some(name);
-                if let Some(slot) = kind_counts.get_mut(kind_index_of(name.kind)) {
+                if let Some(slot) = kind_counts.get_mut(name.kind.index()) {
                     *slot = slot.saturating_add(1);
                 }
             }
@@ -1551,7 +1517,7 @@ impl<'a> TaskTable<'a> {
         //    by strict monotonicity) and build its compact radix bucket index.
         let mut sorted_tasks = 0u32;
         let mut sorted_tasks_live = 0u32;
-        let mut kind_counts = [0u32; KIND_COUNT];
+        let mut kind_counts = [0u32; KINDS];
         let mut prev_name: Option<Name> = None;
         let mut task_prefix_open = true;
         for (c_idx, chunk) in chunks.iter().take(task_chunks_len).enumerate() {
@@ -1566,7 +1532,7 @@ impl<'a> TaskTable<'a> {
                         if !chunk.is_tombstoned(slot) {
                             sorted_tasks_live = sorted_tasks_live.saturating_add(1);
                         }
-                        if let Some(kc) = kind_counts.get_mut(kind_index_of(name.kind)) {
+                        if let Some(kc) = kind_counts.get_mut(name.kind.index()) {
                             *kc = kc.saturating_add(1);
                         }
                     } else {

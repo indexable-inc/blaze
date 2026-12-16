@@ -41,33 +41,6 @@ const MAX_READER_ID: u32 = u32::MAX >> 1;
 /// allocator so a heavy phase does not pin idle scratch for the rest of the request.
 const TAIL_RETAIN_BYTES: usize = 64 * 1024;
 
-#[inline(always)]
-const fn kind_u8(kind: Kind) -> u8 {
-    match kind {
-        Kind::Units => 1,
-        Kind::UnitGraph => 2,
-        Kind::Fetch => 3,
-        Kind::FileItems => 4,
-        Kind::ModuleScope => 5,
-        Kind::Group => 6,
-        Kind::Expansion => 7,
-        Kind::Signature => 8,
-        Kind::ImplBucket => 9,
-        Kind::BodyCheck => 10,
-        Kind::Code => 11,
-        Kind::Test => 12,
-        Kind::CrateScope => 13,
-        Kind::MacroModule => 14,
-        Kind::Surface => 15,
-        Kind::Owners => 16,
-        Kind::Script => 17,
-        Kind::Links => 18,
-        Kind::Native => 19,
-        Kind::Given => 20,
-        Kind::Lint => 21,
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NameKey(pub(crate) Name);
 
@@ -77,7 +50,7 @@ impl DigestKey for NameKey {
         // A crate prefix can be shared. Mix each word before the next XOR
         // so even identical adjacent words cannot cancel each other.
         let (words, _) = self.0.subject.0.as_chunks::<8>();
-        let mut hash = u64::from(kind_u8(self.0.kind));
+        let mut hash = u64::from(self.0.kind.wire_byte());
         for &word in words {
             hash = fold_part(hash, u64::from_le_bytes(word));
         }
@@ -87,7 +60,7 @@ impl DigestKey for NameKey {
 
 /// The derived Ord of Name and CellId compares these fixed-width fields in order.
 pub(crate) fn name_order(name: Name) -> (u8, [u8; 32]) {
-    (kind_u8(name.kind), name.subject.0)
+    (name.kind.wire_byte(), name.subject.0)
 }
 
 /// Skip already canonical columns. Bound the comparison sort to small lists,

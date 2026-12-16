@@ -133,8 +133,66 @@ impl Kind {
         }
     }
 
-    pub fn from_u8(byte: u8) -> Option<Kind> {
-        Kind::ALL.get(usize::from(byte).checked_sub(1)?).copied()
+    /// Stable tag shared by task keys, records and engine pages.
+    #[blaze::pure]
+    pub const fn wire_byte(self) -> u8 {
+        match self {
+            Kind::Units => 1,
+            Kind::UnitGraph => 2,
+            Kind::Fetch => 3,
+            Kind::FileItems => 4,
+            Kind::ModuleScope => 5,
+            Kind::Group => 6,
+            Kind::Expansion => 7,
+            Kind::Signature => 8,
+            Kind::ImplBucket => 9,
+            Kind::BodyCheck => 10,
+            Kind::Code => 11,
+            Kind::Test => 12,
+            Kind::CrateScope => 13,
+            Kind::MacroModule => 14,
+            Kind::Surface => 15,
+            Kind::Owners => 16,
+            Kind::Script => 17,
+            Kind::Links => 18,
+            Kind::Native => 19,
+            Kind::Given => 20,
+            Kind::Lint => 21,
+        }
+    }
+
+    /// Decode a task tag, rejecting zero and unassigned bytes.
+    #[blaze::pure]
+    pub const fn from_wire_byte(byte: u8) -> Option<Kind> {
+        match byte {
+            1 => Some(Kind::Units),
+            2 => Some(Kind::UnitGraph),
+            3 => Some(Kind::Fetch),
+            4 => Some(Kind::FileItems),
+            5 => Some(Kind::ModuleScope),
+            6 => Some(Kind::Group),
+            7 => Some(Kind::Expansion),
+            8 => Some(Kind::Signature),
+            9 => Some(Kind::ImplBucket),
+            10 => Some(Kind::BodyCheck),
+            11 => Some(Kind::Code),
+            12 => Some(Kind::Test),
+            13 => Some(Kind::CrateScope),
+            14 => Some(Kind::MacroModule),
+            15 => Some(Kind::Surface),
+            16 => Some(Kind::Owners),
+            17 => Some(Kind::Script),
+            18 => Some(Kind::Links),
+            19 => Some(Kind::Native),
+            20 => Some(Kind::Given),
+            21 => Some(Kind::Lint),
+            _ => None,
+        }
+    }
+
+    #[blaze::pure]
+    pub const fn from_u8(byte: u8) -> Option<Kind> {
+        Kind::from_wire_byte(byte)
     }
 
     /// Whether a batch of this kind is one home's ready tasks, whole, rather than sized by time:
@@ -325,7 +383,7 @@ pub fn facts_digest(facts: &[(Name, ContentId)]) -> ContentId {
     let mut h = Hasher::new(FACTS_DOMAIN);
     h.update(&(facts.len() as u64).to_le_bytes());
     for (name, value) in facts {
-        h.update(&[name.kind as u8]).id(&name.subject).id(value);
+        h.update(&[name.kind.wire_byte()]).id(&name.subject).id(value);
     }
     h.finish()
 }
@@ -347,7 +405,7 @@ pub fn at_condition(base: Name, condition: &Condition) -> Name {
         return base;
     }
     let mut h = Hasher::new(CONDITION_DOMAIN);
-    h.update(&[base.kind as u8]).id(&base.subject);
+    h.update(&[base.kind.wire_byte()]).id(&base.subject);
     for (var, value) in condition.atoms() {
         h.update(&var.to_le_bytes()).update(&value.to_le_bytes());
     }
@@ -383,7 +441,7 @@ pub fn file_source(content: ContentId, edition: u8) -> ContentId {
 /// A task's key: what its record is, before the work.
 pub fn task_key(tool: Tool, name: Name, source: &ContentId) -> Key {
     let mut h = Hasher::new(TASK_DOMAIN);
-    h.id(&tool.0).update(&[name.kind as u8]).id(&name.subject).id(source);
+    h.id(&tool.0).update(&[name.kind.wire_byte()]).id(&name.subject).id(source);
     Key(h.finish())
 }
 
@@ -393,7 +451,7 @@ pub fn value_key(key: Key, reads: &[(Name, ContentId)]) -> Key {
     let mut h = Hasher::new(VALUE_DOMAIN);
     h.id(&key.0);
     for (name, saw) in reads {
-        h.update(&[name.kind as u8]).id(&name.subject).id(saw);
+        h.update(&[name.kind.wire_byte()]).id(&name.subject).id(saw);
     }
     Key(h.finish())
 }
@@ -425,12 +483,12 @@ pub fn value_key_with_cells(key: Key, reads: &[(Name, ContentId)], cells: &[crat
     let mut h = Hasher::new(VALUE_DOMAIN);
     h.id(&key.0);
     for (name, saw) in reads {
-        h.update(&[name.kind as u8]).id(&name.subject).id(saw);
+        h.update(&[name.kind.wire_byte()]).id(&name.subject).id(saw);
     }
     // A tag no kind byte is, so a cell read never hashes as a whole read.
     h.update(&[0xCE]);
     for read in cells {
-        h.update(&[read.name.kind as u8]).id(&read.name.subject).update(&read.cell.0).id(&read.saw);
+        h.update(&[read.name.kind.wire_byte()]).id(&read.name.subject).update(&read.cell.0).id(&read.saw);
     }
     Key(h.finish())
 }
@@ -446,4 +504,30 @@ pub fn content_key(bytes: &[u8]) -> Key {
 /// The digest of bytes in a domain the caller names: what an executor uses for out digests.
 pub fn digest(domain: &'static str, bytes: &[u8]) -> ContentId {
     ContentId::of(domain, bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Kind;
+
+    #[test]
+    fn kind_wire_bytes_are_dense_and_round_trip() {
+        assert_eq!(Kind::ALL.len(), 21);
+        for (kind, expected) in Kind::ALL.into_iter().zip(1u8..=21) {
+            let byte = kind.wire_byte();
+            assert_eq!(byte, expected);
+            assert_eq!(usize::from(byte), kind.index() + 1);
+            assert_eq!(Kind::from_wire_byte(byte), Some(kind));
+            assert_eq!(Kind::from_u8(byte), Some(kind));
+        }
+
+        for byte in 0u8..=255 {
+            let decoded = Kind::from_wire_byte(byte);
+            if (1..=21).contains(&byte) {
+                assert_eq!(decoded.map(Kind::wire_byte), Some(byte));
+            } else {
+                assert_eq!(decoded, None);
+            }
+        }
+    }
 }

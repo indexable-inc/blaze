@@ -51,7 +51,7 @@ pub(super) fn id(bytes: &[u8]) -> ContentId {
 
 pub(super) fn name(bytes: &[u8]) -> Name {
     let [byte] = fixed::<1>(bytes, "name's kind");
-    let Some(kind) = Kind::from_u8(byte) else {
+    let Some(kind) = Kind::from_wire_byte(byte) else {
         panic!("invariant (verify-once): a page's name has kind byte {byte}, no kind: blaze-engine's page writer wrote it")
     };
     Name::new(kind, id(bytes.get(1..).unwrap_or(&[])))
@@ -154,7 +154,7 @@ impl<'b> PageDicts<'b> {
 
     pub(super) fn find_name(&self, wanted: Name) -> Option<u32> {
         let mut needle = [0u8; NAME];
-        needle[0] = bep7::kind_u8(wanted.kind);
+        needle[0] = wanted.kind.wire_byte();
         needle[1..].copy_from_slice(&wanted.subject.0);
         let (at, _) = crate::search(self.names_count(), |i| {
             let off = i.saturating_mul(NAME);
@@ -1125,7 +1125,7 @@ pub(super) fn check_row(row: &StoredRow<'_>, page: u32, start: usize) -> Result<
         }
         let field = row.reads.get(position * READ..position * READ + CELL_ID).unwrap_or(&[]);
         let kind_byte = field.first().copied().unwrap_or(0);
-        if Kind::from_u8(kind_byte).is_none() {
+        if Kind::from_wire_byte(kind_byte).is_none() {
             return Err(PagesError::Tag { page, at: start_u32, byte: kind_byte });
         }
         if previous.is_some_and(|last| last >= field) {

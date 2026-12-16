@@ -88,7 +88,7 @@ impl<F: FnMut(&[u8])> Writer<F> {
     }
 
     pub(crate) fn name(&mut self, name: Name) {
-        self.u8(name.kind as u8);
+        self.u8(name.kind.wire_byte());
         self.id(&name.subject);
     }
 
@@ -188,7 +188,7 @@ impl<'a> Reader<'a> {
 
     pub(crate) fn name(&mut self) -> Result<Name, WireError> {
         let byte = self.u8()?;
-        let kind = Kind::from_u8(byte).ok_or(self.error(WireWhy::Kind(byte)))?;
+        let kind = Kind::from_wire_byte(byte).ok_or(self.error(WireWhy::Kind(byte)))?;
         Ok(Name { kind, subject: self.id()? })
     }
 
