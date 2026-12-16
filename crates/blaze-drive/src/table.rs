@@ -72,6 +72,8 @@ pub struct Table<K, V, A: Allocator + Clone> {
     indices: Vec<u32, A>,
     /// Densely packed live `(K, V)` entries (zero `Option` discriminant or empty-slot waste).
     entries: Vec<(K, V), A>,
+    /// Reused list of buckets to shift, so a panicking hash leaves the table intact.
+    shifts: Vec<usize, A>,
     alloc: A,
     ops: Cell<u64>,
 }
@@ -82,6 +84,7 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
             ctrl: Vec::new_in(alloc.clone()),
             indices: Vec::new_in(alloc.clone()),
             entries: Vec::new_in(alloc.clone()),
+            shifts: Vec::new_in(alloc.clone()),
             alloc,
             ops: Cell::new(0),
         }
@@ -101,7 +104,7 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
     }
 
     fn tick(&self) {
-        self.ops.set(self.ops.get() + 1);
+        self.ops.set(self.ops.get().saturating_add(1));
     }
 
     fn mask(&self) -> usize {
@@ -197,8 +200,9 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
                 at = (at + 1) & mask;
             }
         }
-        self.ctrl = ctrl;
-        self.indices = indices;
+        // Commit both arrays before dropping either old allocator.
+        let _old_ctrl = core::mem::replace(&mut self.ctrl, ctrl);
+        let _old_indices = core::mem::replace(&mut self.indices, indices);
     }
 
     pub fn remove(&mut self, key: &K) -> Option<V> {
@@ -207,10 +211,17 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
         }
         let at = self.find(key).ok()?;
         let removed_idx = self.indices[at] as usize;
+        let last = self.entries.len() - 1;
+        let moved = if removed_idx == last {
+            None
+        } else {
+            Some(self.find(&self.entries[last].0).expect("last entry must have a bucket"))
+        };
         // Backward shift over the compact ctrl/index arrays: each later bucket of the run moves
         // into the hole unless its home lies after the hole (cyclically), keeping probe chains
         // unbroken with no tombstones and without moving `(K, V)` payloads.
         let mask = self.mask();
+        self.shifts.clear();
         let mut hole = at;
         let mut next = (at + 1) & mask;
         loop {
@@ -222,30 +233,24 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
             let idx = self.indices[next] as usize;
             let home = self.entries[idx].0.hash() as usize & mask;
             if (next.wrapping_sub(home) & mask) >= (next.wrapping_sub(hole) & mask) {
-                self.ctrl[hole] = c;
-                self.indices[hole] = idx as u32;
+                self.shifts.push(next);
                 hole = next;
             }
             next = (next + 1) & mask;
         }
-        self.ctrl[hole] = EMPTY;
-
-        let (_, value) = self.entries.remove_swap(removed_idx);
-        if removed_idx < self.entries.len() {
-            // The former last entry moved into `removed_idx`: patch its bucket index in place.
-            let old_idx = self.entries.len() as u32;
-            let h = self.entries[removed_idx].0.hash();
-            let tag = h2(h);
-            let mut probe = h as usize & mask;
-            loop {
-                self.tick();
-                if self.ctrl[probe] == tag && self.indices[probe] == old_idx {
-                    self.indices[probe] = removed_idx as u32;
-                    break;
-                }
-                probe = (probe + 1) & mask;
-            }
+        // All callbacks and allocations are complete. Patch the swap target first
+        // so a shifted bucket carries its new dense index along with it.
+        if let Some(bucket) = moved {
+            self.indices[bucket] = removed_idx as u32;
         }
+        hole = at;
+        for &next in self.shifts.iter() {
+            self.ctrl[hole] = self.ctrl[next];
+            self.indices[hole] = self.indices[next];
+            hole = next;
+        }
+        self.ctrl[hole] = EMPTY;
+        let (_, value) = self.entries.remove_swap(removed_idx);
         Some(value)
     }
 
@@ -264,9 +269,13 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
 
     /// Every entry, the table left empty.
     pub fn take_all(&mut self) -> <Vec<(K, V), A> as IntoIterator>::IntoIter {
-        self.ctrl = Vec::new_in(self.alloc.clone());
-        self.indices = Vec::new_in(self.alloc.clone());
-        core::mem::replace(&mut self.entries, Vec::new_in(self.alloc.clone())).into_iter()
+        // Finish fallible allocator clones before detaching any of the arrays.
+        let ctrl = Vec::new_in(self.alloc.clone());
+        let indices = Vec::new_in(self.alloc.clone());
+        let entries = Vec::new_in(self.alloc.clone());
+        let _old_ctrl = core::mem::replace(&mut self.ctrl, ctrl);
+        let _old_indices = core::mem::replace(&mut self.indices, indices);
+        core::mem::replace(&mut self.entries, entries).into_iter()
     }
 }
 

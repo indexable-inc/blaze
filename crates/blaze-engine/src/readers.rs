@@ -527,37 +527,54 @@ impl<'a> ReaderEdits<'a> {
     }
 
     /// Keeps only the writes for which `keep(cell, reader, reads)` returns `Ok(true)`, in place.
+    /// On error or unwind, preserve the current write and the unvisited suffix.
     pub fn try_retain<E>(&mut self, mut keep: impl FnMut(CellId, Name, bool) -> Result<bool, E>) -> Result<(), E> {
-        match &mut self.repr {
-            EditsRepr::Compact { edges, cells, names } => {
-                let mut kept = 0usize;
-                for at in 0..edges.len() {
-                    let Some(&edge) = edges.get(at) else { break };
-                    let Some(&cc) = cells.get(usize::try_from(edge_cell(edge)).unwrap_or(usize::MAX)) else { continue };
-                    let Some(&definer) = names.get(usize::try_from(cc.of).unwrap_or(usize::MAX)) else { continue };
-                    let Some(&reader) = names.get(usize::try_from(edge_reader(edge)).unwrap_or(usize::MAX)) else { continue };
-                    if keep(CellId { of: definer, cell: cc.cell }, reader, edge_reads(edge))? {
-                        if let Some(dst) = edges.get_mut(kept) {
-                            *dst = edge;
+        struct Retain<'r, 'a> {
+            edits: &'r mut ReaderEdits<'a>,
+            read: usize,
+            kept: usize,
+        }
+
+        impl Retain<'_, '_> {
+            fn keep_current(&mut self) {
+                if self.kept < self.read {
+                    match &mut self.edits.repr {
+                        EditsRepr::Compact { edges, .. } => {
+                            let edge = *edges.get(self.read).expect("live reader edge");
+                            *edges.get_mut(self.kept).expect("earlier reader edge") = edge;
                         }
-                        kept += 1;
+                        EditsRepr::Flat(edits) => edits[self.kept] = edits[self.read],
                     }
                 }
-                edges.truncate(kept);
+                self.kept += 1;
+                self.read += 1;
             }
-            EditsRepr::Flat(edits) => {
-                let mut kept = 0usize;
-                for at in 0..edits.len() {
-                    let Some(&entry) = edits.get(at) else { break };
-                    let ((id, reader), added) = entry;
-                    if keep(id, reader, added)? {
-                        if let Some(dst) = edits.get_mut(kept) {
-                            *dst = entry;
-                        }
-                        kept += 1;
-                    }
+        }
+
+        impl Drop for Retain<'_, '_> {
+            fn drop(&mut self) {
+                // Close the gap without invoking the predicate again. Copies move
+                // only left, so the suffix stays sorted and each pair occurs once.
+                if self.kept == self.read {
+                    return;
                 }
-                edits.truncate(kept);
+                while self.read < self.edits.len() {
+                    self.keep_current();
+                }
+                match &mut self.edits.repr {
+                    EditsRepr::Compact { edges, .. } => edges.truncate(self.kept),
+                    EditsRepr::Flat(edits) => edits.truncate(self.kept),
+                }
+            }
+        }
+
+        let mut retain = Retain { edits: self, read: 0, kept: 0 };
+        while retain.read < retain.edits.len() {
+            let ((id, reader), added) = retain.edits.get(retain.read).expect("valid reader edit");
+            if keep(id, reader, added)? {
+                retain.keep_current();
+            } else {
+                retain.read += 1;
             }
         }
         Ok(())

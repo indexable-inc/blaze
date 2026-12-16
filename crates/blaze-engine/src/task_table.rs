@@ -86,7 +86,7 @@ impl TaskId {
 }
 
 /// Stable 4-byte global identifier of a `(TaskId, Cell)` pair in a [`TaskTable`].
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub struct CellNo(pub u32);
 
 impl CellNo {
@@ -590,10 +590,54 @@ fn build_cell_offsets_from_chunks<'a>(
     offsets
 }
 
+struct ChunkTail {
+    index: usize,
+    names: usize,
+    cells: usize,
+    live: u16,
+    dirty: bool,
+}
+
+/// The two append streams may advance into chunks already occupied by the other.
+/// Keep their original lengths and log individual overwrites separately.
+struct EditBase<'a> {
+    chunks: usize,
+    task_chunks: usize,
+    cell_chunks: usize,
+    sorted_live: u32,
+    demoted: Option<(u32, [KindIndex; KINDS], SVec<'a, u32>)>,
+    tails: SVec<'a, ChunkTail>,
+    slots: SVec<'a, (TaskId, Name, bool)>,
+    names: Map<NameKey, TaskId, DigestState, SharedAlloc<'a>>,
+    cells: Map<CompactCellKey, CellNo, DigestState, SharedAlloc<'a>>,
+    retired: SVec<'a, NameKey>,
+}
+
+impl EditBase<'_> {
+    fn save_tail(&mut self, index: usize, chunk: &TaskChunk<'_>) {
+        if index < self.chunks && self.tails.last().is_none_or(|tail| tail.index != index) {
+            self.tails.push(ChunkTail {
+                index,
+                names: chunk.count(),
+                cells: chunk.cell_count(),
+                live: chunk.live_count,
+                dirty: chunk.dirty,
+            });
+        }
+    }
+
+    fn save_slot(&mut self, id: TaskId, chunk: &TaskChunk<'_>) {
+        self.save_tail(id.chunk_index(), chunk);
+        let slot = id.slot_index();
+        self.slots.push((id, chunk.names[slot], chunk.is_tombstoned(slot)));
+    }
+}
+
 /// Appends one `Name` to the active task tail chunk (disjoint-field helper for single-probe
 /// `Entry::Vacant` insertion).
 fn append_task_slot<'a>(
     chunks: &mut SVec<'a, TaskChunk<'a>>,
+    base: Option<&mut EditBase<'a>>,
     task_chunks_len: &mut usize,
     alloc: SharedAlloc<'a>,
     name: Name,
@@ -620,6 +664,9 @@ fn append_task_slot<'a>(
     let slot = chunk.names.len();
     let id = TaskId::from_parts(c_idx, slot)
         .ok_or(PagesError::Count { page: ROOT_PAGE, count: u32::MAX })?;
+    if let Some(base) = base {
+        base.save_tail(c_idx, chunk);
+    }
     chunk.names.push(name);
     chunk.live_count = chunk.live_count.saturating_add(1);
     chunk.dirty = true;
@@ -630,6 +677,7 @@ fn append_task_slot<'a>(
 /// single-probe `Entry::Vacant` insertion).
 fn append_cell_slot<'a>(
     chunks: &mut SVec<'a, TaskChunk<'a>>,
+    base: Option<&mut EditBase<'a>>,
     cell_chunks_len: &mut usize,
     alloc: SharedAlloc<'a>,
     of: TaskId,
@@ -657,6 +705,9 @@ fn append_cell_slot<'a>(
     let slot = chunk.cells.len();
     let cno = CellNo::from_parts(c_idx, slot)
         .ok_or(PagesError::Count { page: ROOT_PAGE, count: u32::MAX })?;
+    if let Some(base) = base {
+        base.save_tail(c_idx, chunk);
+    }
     chunk.cells.push((of, cell));
     chunk.dirty = true;
     Ok(cno)
@@ -694,6 +745,9 @@ pub struct TaskTable<'a> {
     name_to_id: Map<NameKey, TaskId, DigestState, SharedAlloc<'a>>,
     /// Delta lookup map for cells outside `0..sorted_cells`.
     cell_to_no: Map<CompactCellKey, CellNo, DigestState, SharedAlloc<'a>>,
+    /// During an edit the ordinary maps hold only additions. Keep the base maps
+    /// intact so unwinding never has to allocate or recreate deleted buckets.
+    base: Option<blaze_own::Box<EditBase<'a>, SharedAlloc<'a>>>,
     alloc: SharedAlloc<'a>,
     plant: TaskTablePlant,
 }
@@ -718,6 +772,7 @@ impl<'a> TaskTable<'a> {
             cell_offsets: Vec::new_in(alloc),
             name_to_id: Map::new(MapOpts { hasher: DigestState, alloc, capacity: None }),
             cell_to_no: Map::new(MapOpts { hasher: DigestState, alloc, capacity: None }),
+            base: None,
             alloc,
             plant,
         }
@@ -774,10 +829,15 @@ impl<'a> TaskTable<'a> {
                 break;
             }
         }
+        if let Some(base) = self.base.as_mut() {
+            let buckets = core::mem::replace(&mut self.name_buckets, Vec::new_in(self.alloc));
+            base.demoted = Some((self.sorted_tasks, self.kind_index, buckets));
+        } else {
+            self.name_buckets.clear();
+        }
         self.sorted_tasks = 0;
         self.sorted_tasks_live = 0;
         self.kind_index = [KindIndex::default(); KINDS];
-        self.name_buckets.clear();
     }
 
     #[inline]
@@ -1169,6 +1229,9 @@ impl<'a> TaskTable<'a> {
             return Ok(id);
         }
         let key = NameKey(name);
+        if let Some(id) = self.base_task(key) {
+            return Ok(id);
+        }
         // Planted bug for Rule-43 DST control: overwrite an existing tombstoned slot with a
         // different task Name, causing stale TaskId references to silently alias the new task.
         if self.plant == TaskTablePlant::StaleTaskIdReuse {
@@ -1193,6 +1256,9 @@ impl<'a> TaskTable<'a> {
                     self.demote_sorted_tasks();
                 }
                 if let Some(chunk) = self.chunks.get_mut(c_idx) {
+                    if let Some(base) = self.base.as_mut() {
+                        base.save_slot(id, chunk);
+                    }
                     if let Some(dst) = chunk.names.get_mut(slot) {
                         *dst = name;
                     }
@@ -1209,6 +1275,7 @@ impl<'a> TaskTable<'a> {
             Entry::Vacant(vacant) => {
                 let id = append_task_slot(
                     &mut self.chunks,
+                    self.base.as_deref_mut(),
                     &mut self.task_chunks_len,
                     self.alloc,
                     name,
@@ -1229,11 +1296,15 @@ impl<'a> TaskTable<'a> {
             return Ok(cno);
         }
         let key = CompactCellKey { of: of.0, cell };
+        if let Some(&cno) = self.base.as_ref().and_then(|base| base.cells.get(&key)) {
+            return Ok(cno);
+        }
         match self.cell_to_no.entry(key) {
             Entry::Occupied(occupied) => Ok(*occupied.get()),
             Entry::Vacant(vacant) => {
                 let cno = append_cell_slot(
                     &mut self.chunks,
+                    self.base.as_deref_mut(),
                     &mut self.cell_chunks_len,
                     self.alloc,
                     of,
@@ -1254,27 +1325,39 @@ impl<'a> TaskTable<'a> {
     /// Marks `name` as tombstoned and removes it from the live lookup map. Its [`TaskId`] slot
     /// remains tombstoned and is never reused for another `Name`.
     pub fn tombstone(&mut self, name: Name) -> Option<TaskId> {
-        if let Some(id) = self.lookup_sorted_task(name) {
-            let c_idx = id.chunk_index();
-            let slot = id.slot_index();
-            if let Some(chunk) = self.chunks.get_mut(c_idx).filter(|chunk| !chunk.is_tombstoned(slot)) {
-                chunk.set_tombstone(slot);
-                chunk.live_count = chunk.live_count.saturating_sub(1);
-                chunk.dirty = true;
-                self.sorted_tasks_live = self.sorted_tasks_live.saturating_sub(1);
-            }
-            return Some(id);
-        }
         let key = NameKey(name);
-        let id = self.name_to_id.remove(&key)?;
+        let id = if let Some(id) = self.lookup_sorted_task(name) {
+            self.sorted_tasks_live = self.sorted_tasks_live.saturating_sub(1);
+            id
+        } else if let Some(id) = self.name_to_id.remove(&key) {
+            id
+        } else {
+            let id = self.base_task(key)?;
+            self.base.as_mut()?.retired.push(key);
+            id
+        };
         let c_idx = id.chunk_index();
         let slot = id.slot_index();
         if let Some(chunk) = self.chunks.get_mut(c_idx).filter(|chunk| !chunk.is_tombstoned(slot)) {
+            if let Some(base) = self.base.as_mut() {
+                base.save_slot(id, chunk);
+            }
             chunk.set_tombstone(slot);
             chunk.live_count = chunk.live_count.saturating_sub(1);
             chunk.dirty = true;
         }
         Some(id)
+    }
+
+    fn base_task(&self, key: NameKey) -> Option<TaskId> {
+        let base = self.base.as_ref()?;
+        if base.names.is_empty() {
+            return None;
+        }
+        let id = *base.names.get(&key)?;
+        // Retirements stay in the original map until commit. A planted reuse
+        // can even make that ID live again under a different name.
+        (self.name_of(id) == Some(key.0)).then_some(id)
     }
 
     /// Looks up the live [`TaskId`] of `name` in `O(1)`.
@@ -1283,10 +1366,11 @@ impl<'a> TaskTable<'a> {
         if let Some(id) = self.lookup_sorted_task(name) {
             return Some(id);
         }
+        let key = NameKey(name);
         if self.name_to_id.is_empty() {
-            return None;
+            return self.base_task(key);
         }
-        self.name_to_id.get(&NameKey(name)).copied()
+        self.name_to_id.get(&key).copied().or_else(|| self.base_task(key))
     }
 
     /// Looks up the global [`CellNo`] of `(of, cell)` in `O(1)`.
@@ -1295,10 +1379,13 @@ impl<'a> TaskTable<'a> {
         if let Some(cno) = self.lookup_sorted_cell(of, cell) {
             return Some(cno);
         }
-        if self.cell_to_no.is_empty() {
-            return None;
+        let key = CompactCellKey { of: of.0, cell };
+        if !self.cell_to_no.is_empty() {
+            if let Some(&no) = self.cell_to_no.get(&key) {
+                return Some(no);
+            }
         }
-        self.cell_to_no.get(&CompactCellKey { of: of.0, cell }).copied()
+        self.base.as_ref()?.cells.get(&key).copied()
     }
 
     /// Looks up the global [`CellNo`] of `cid` in `O(1)` (returns `None` if `cid.of` is not live
@@ -1354,13 +1441,19 @@ impl<'a> TaskTable<'a> {
     /// Number of live (non-tombstoned) tasks.
     #[inline]
     pub fn live_count(&self) -> usize {
-        crate::pages::bep7::sat_usize(self.sorted_tasks_live).saturating_add(self.name_to_id.len())
+        let prior = self.base.as_ref().map_or(0, |base| base.names.len() - base.retired.len());
+        crate::pages::bep7::sat_usize(self.sorted_tasks_live)
+            .saturating_add(self.name_to_id.len())
+            .saturating_add(prior)
     }
 
     /// Total number of interned global cells.
     #[inline]
     pub fn cell_count(&self) -> usize {
-        crate::pages::bep7::sat_usize(self.sorted_cells).saturating_add(self.cell_to_no.len())
+        let prior = self.base.as_ref().map_or(0, |base| base.cells.len());
+        crate::pages::bep7::sat_usize(self.sorted_cells)
+            .saturating_add(self.cell_to_no.len())
+            .saturating_add(prior)
     }
 
     /// Number of tasks indexed in the zero-hash-table sorted base prefix (diagnostics & tests).
@@ -1409,16 +1502,23 @@ impl<'a> TaskTable<'a> {
         &mut self,
         alloc: SharedAlloc<'out>,
     ) -> (SVec<'out, Key>, SVec<'out, (Key, SVec<'out, u8>)>) {
+        let (keys, puts) = self.stage_dirty(alloc);
+        self.commit_chunks(&keys);
+        (keys, puts)
+    }
+
+    /// Keep every dirty bit until the entire enclosing page operation succeeds.
+    pub(crate) fn stage_dirty<'out>(
+        &self,
+        alloc: SharedAlloc<'out>,
+    ) -> (SVec<'out, Key>, SVec<'out, (Key, SVec<'out, u8>)>) {
         let mut keys = Vec::with_capacity_in(self.chunks.len(), alloc);
         let mut puts = Vec::new_in(alloc);
-        for chunk in self.chunks.iter_mut() {
+        for chunk in self.chunks.iter() {
             if chunk.dirty || chunk.key == Key::default() {
-                let old_key = chunk.key;
                 let (new_key, bytes) = chunk.encode(alloc);
-                chunk.key = new_key;
-                chunk.dirty = false;
                 keys.push(new_key);
-                if new_key != old_key {
+                if new_key != chunk.key {
                     puts.push((new_key, bytes));
                 }
             } else {
@@ -1426,6 +1526,17 @@ impl<'a> TaskTable<'a> {
             }
         }
         (keys, puts)
+    }
+
+    /// Commit keys staged from this table with no intervening mutation.
+    pub(crate) fn commit_chunks(&mut self, keys: &[Key]) {
+        assert_eq!(self.chunks.len(), keys.len());
+        for (chunk, &key) in self.chunks.iter_mut().zip(keys) {
+            if chunk.dirty || chunk.key == Key::default() {
+                chunk.key = key;
+                chunk.dirty = false;
+            }
+        }
     }
 
     /// Encodes every chunk unconditionally (cold build), returning `(chunk_keys, puts)`.
@@ -1582,6 +1693,7 @@ impl<'a> TaskTable<'a> {
             }),
             alloc,
             plant: TaskTablePlant::None,
+            base: None,
         };
 
         // 3. Populate and duplicate-check any post-prefix delta tasks (`id >= sorted_tasks`).
@@ -1652,6 +1764,27 @@ impl<'a> TaskTable<'a> {
         Ok(table)
     }
 
+    /// Allocate the journal before moving either map out of the table.
+    pub(crate) fn edit(&mut self) -> TaskEdit<'_, 'a> {
+        let alloc = self.alloc;
+        let mut base = blaze_own::Box::new_in(EditBase {
+            chunks: self.chunks.len(),
+            task_chunks: self.task_chunks_len,
+            cell_chunks: self.cell_chunks_len,
+            sorted_live: self.sorted_tasks_live,
+            demoted: None,
+            tails: Vec::new_in(alloc),
+            slots: Vec::new_in(alloc),
+            names: Map::new(MapOpts { hasher: DigestState, alloc, capacity: None }),
+            cells: Map::new(MapOpts { hasher: DigestState, alloc, capacity: None }),
+            retired: Vec::new_in(alloc),
+        }, alloc);
+        core::mem::swap(&mut self.name_to_id, &mut base.names);
+        core::mem::swap(&mut self.cell_to_no, &mut base.cells);
+        self.base = Some(base);
+        TaskEdit { table: self }
+    }
+
     /// Clones this table into `alloc` in `O(chunks + delta)` (zero rehashing of the sorted base).
     pub fn clone_in<'out>(&self, alloc: SharedAlloc<'out>) -> TaskTable<'out> {
         let mut chunks = Vec::with_capacity_in(self.chunks.len(), alloc);
@@ -1674,6 +1807,16 @@ impl<'a> TaskTable<'a> {
         for (&key, &cno) in self.cell_to_no.iter() {
             let _prev = cell_to_no.insert(key, cno);
         }
+        if let Some(base) = self.base.as_ref() {
+            for (&key, &id) in base.names.iter() {
+                if self.name_of(id) == Some(key.0) {
+                    let _prev = name_to_id.insert(key, id);
+                }
+            }
+            for (&key, &cno) in base.cells.iter() {
+                let _prev = cell_to_no.insert(key, cno);
+            }
+        }
         TaskTable {
             chunks,
             task_chunks_len: self.task_chunks_len,
@@ -1688,13 +1831,181 @@ impl<'a> TaskTable<'a> {
             cell_to_no,
             alloc,
             plant: self.plant,
+            base: None,
         }
+    }
+}
+
+/// Only journaled mutations are available until the encoder publishes the keys.
+pub(crate) struct TaskEdit<'edit, 'a> {
+    table: &'edit mut TaskTable<'a>,
+}
+
+impl<'a> core::ops::Deref for TaskEdit<'_, 'a> {
+    type Target = TaskTable<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        self.table
+    }
+}
+
+impl TaskEdit<'_, '_> {
+    pub(crate) fn intern(&mut self, name: Name) -> Result<TaskId, PagesError> {
+        self.table.intern(name)
+    }
+
+    pub(crate) fn intern_cell_parts(&mut self, of: TaskId, cell: Cell) -> Result<CellNo, PagesError> {
+        self.table.intern_cell_parts(of, cell)
+    }
+
+    pub(crate) fn tombstone(&mut self, name: Name) -> Option<TaskId> {
+        self.table.tombstone(name)
+    }
+
+    pub(crate) fn commit(self, keys: &[Key]) {
+        let table = &mut *self.table;
+        assert_eq!(table.chunks.len(), keys.len());
+        let base = table.base.as_deref_mut().expect("active task edit");
+        // Complete both potentially allocating reserves while rollback is armed.
+        base.names.reserve(table.name_to_id.len());
+        base.cells.reserve(table.cell_to_no.len());
+        for key in base.retired.iter() {
+            let _old = base.names.remove(key);
+        }
+        for (&key, &id) in table.name_to_id.iter() {
+            let _old = base.names.insert(key, id);
+        }
+        for (&key, &no) in table.cell_to_no.iter() {
+            let _old = base.cells.insert(key, no);
+        }
+        core::mem::swap(&mut table.name_to_id, &mut base.names);
+        core::mem::swap(&mut table.cell_to_no, &mut base.cells);
+        table.commit_chunks(keys);
+        table.base = None;
+    }
+}
+
+impl Drop for TaskEdit<'_, '_> {
+    fn drop(&mut self) {
+        let table = &mut *self.table;
+        let Some(mut base) = table.base.take() else { return };
+        core::mem::swap(&mut table.name_to_id, &mut base.names);
+        core::mem::swap(&mut table.cell_to_no, &mut base.cells);
+        table.task_chunks_len = base.task_chunks;
+        table.cell_chunks_len = base.cell_chunks;
+        table.sorted_tasks_live = base.sorted_live;
+        if let Some((sorted, kinds, buckets)) = base.demoted.take() {
+            table.sorted_tasks = sorted;
+            table.kind_index = kinds;
+            table.name_buckets = buckets;
+        }
+        // Restore overwritten slots before shortening either append stream.
+        while let Some((id, name, tombstoned)) = base.slots.pop() {
+            let chunk = &mut table.chunks[id.chunk_index()];
+            let slot = id.slot_index();
+            chunk.names[slot] = name;
+            if tombstoned {
+                chunk.set_tombstone(slot);
+            } else {
+                chunk.clear_tombstone(slot);
+            }
+        }
+        while let Some(tail) = base.tails.pop() {
+            let chunk = &mut table.chunks[tail.index];
+            chunk.names.truncate(tail.names);
+            chunk.cells.truncate(tail.cells);
+            chunk.live_count = tail.live;
+            chunk.dirty = tail.dirty;
+        }
+        table.chunks.truncate(base.chunks);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_edit_restores_both_tails_and_retries() {
+        let alloc = blaze_own::testing::heap().shared();
+        let name = |n: u32| Name::new(Kind::BodyCheck, ContentId::of("edit", &n.to_le_bytes()));
+        let end = u32::try_from(TASK_CHUNK_SIZE).expect("chunk size");
+        let mut table = TaskTable::from_names((0..end).map(name), alloc).expect("prefix");
+        let owner = table.id_of(name(0)).expect("owner");
+        let cell = Cell([1; 16]);
+        let old = table.intern_cell_parts(owner, cell).expect("base cell");
+        let _encoded = table.encode_dirty(alloc);
+        let delta = table.intern(name(end)).expect("dirty second chunk");
+        let before = table.stage_dirty(alloc).0;
+        let added = name(end + 1);
+        let extra = Cell([2; 16]);
+        {
+            let mut edit = table.edit();
+            let id = edit.intern(added).expect("new task");
+            let _new = edit.intern_cell_parts(id, extra).expect("new cell");
+            assert_eq!(edit.tombstone(name(0)), Some(owner));
+            assert_eq!(edit.tombstone(name(end)), Some(delta));
+            assert_eq!(edit.id_of(name(end)), None);
+            assert_eq!(edit.live_count(), TASK_CHUNK_SIZE);
+            assert!(edit.intern_cell_parts(TaskId(u32::MAX), cell).is_err());
+        }
+        assert_eq!(table.stage_dirty(alloc).0.as_slice(), before.as_slice());
+        assert_eq!(table.chunks[0].current_key(), Some(before[0]));
+        assert!(table.chunks[1].dirty);
+        assert_eq!(table.id_of(name(0)), Some(owner));
+        assert_eq!(table.id_of(name(end)), Some(delta));
+        assert_eq!(table.id_of(added), None);
+        assert_eq!(table.live_count(), TASK_CHUNK_SIZE + 1);
+        assert_eq!(table.cell_count(), 1);
+        assert_eq!(table.cell_no_of_parts(owner, cell), Some(old));
+        let mut edit = table.edit();
+        let id = edit.intern(added).expect("retry task");
+        assert_eq!(id, TaskId(end + 1));
+        let no = edit.intern_cell_parts(id, extra).expect("retry cell");
+        assert_eq!(no, CellNo(1));
+        assert_eq!(edit.tombstone(name(end)), Some(delta));
+        let keys = edit.stage_dirty(alloc).0;
+        edit.commit(&keys);
+        assert_eq!(table.id_of(name(end)), None);
+        assert_eq!(table.id_of(added), Some(id));
+        assert_eq!(table.cell_no_of_parts(id, extra), Some(no));
+        assert!(table.stage_dirty(alloc).1.is_empty());
+    }
+
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn task_edit_unwinds_reuse_and_new_chunks() {
+        let alloc = blaze_own::testing::heap().shared();
+        let old = Name::new(Kind::BodyCheck, ContentId([1; 32]));
+        let new = Name::new(Kind::BodyCheck, ContentId([2; 32]));
+        let mut table = TaskTable::from_names([old, new], alloc).expect("prefix");
+        let id = table.tombstone(old).expect("retire");
+        let keys = table.encode_dirty(alloc).0;
+        table.set_plant(TaskTablePlant::StaleTaskIdReuse);
+        let replacement = Name::new(Kind::BodyCheck, ContentId([3; 32]));
+        let mut reached = false;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut edit = table.edit();
+            assert_eq!(edit.intern(replacement).expect("reuse"), id);
+            for i in 0..=CELL_CHUNK_SIZE {
+                let mut bytes = [0; 16];
+                bytes[..8].copy_from_slice(&u64::try_from(i).expect("cell index").to_le_bytes());
+                let _no = edit.intern_cell_parts(id, Cell(bytes)).expect("cell");
+            }
+            reached = true;
+            panic!("executor unwind");
+        }));
+        assert!(result.is_err() && reached);
+        assert_eq!(table.chunk_count(), 1);
+        assert_eq!(table.cell_chunks_len, 0);
+        assert_eq!(table.cell_count(), 0);
+        assert_eq!(table.sorted_task_prefix_len(), 2);
+        assert_eq!(table.raw_name_of(id), Some(old));
+        assert_eq!(table.name_of(id), None);
+        assert_eq!(table.id_of(replacement), None);
+        assert_eq!(table.id_of(new), Some(TaskId(1)));
+        assert_eq!(table.chunks[0].current_key(), Some(keys[0]));
+    }
 
     #[test]
     fn task_chunk_reports_the_nonzero_reserved_byte() {

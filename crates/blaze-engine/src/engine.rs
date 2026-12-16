@@ -1557,6 +1557,8 @@ pub struct Engine<'a, S: Scope, L = Answer<'a>, R = Paired<'a>> {
     /// Additions only. The overlay keeps the sorted original until the final fold.
     body_members: SMap<'a, Name, SVec<'a, Name>>,
     /// Entry and filing each consume a batch and may fail after partially applying it.
+    /// Arm OutOfTurn before calling user code with a transition in progress. A
+    /// caught unwind must leave finish closed even when the batch is already gone.
     merge_error: Option<EngineError>,
     /// The growers that grew this request: each grows once.
     grew: SSet<'a, Name>,
@@ -1850,6 +1852,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
 
     fn save_open(&mut self) -> Result<(), EngineError> {
         if let Some(phase) = self.open.take() {
+            self.merge_error = Some(EngineError::OutOfTurn);
             let alloc = self.alloc;
             let rows = self.saved.entry(phase).or_insert_with(|| BTreeMap::new_in(alloc));
             for (task, cause) in self.tasks.drain(..).zip(self.opened.drain(..)) {
@@ -1860,6 +1863,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 }
                 *self.saved_files.entry(task.planned.file).or_insert(0) += 1;
             }
+            self.merge_error = None;
         }
         Ok(())
     }
@@ -1867,6 +1871,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     fn enter(&mut self, phase: Phase, selected: impl Iterator<Item = Name> + Clone) -> Result<bool, EngineError> {
         // The caller removed the selected names from pending. A cycle or other
         // refusal here must not leave a finishable request with those names lost.
+        self.merge_error = Some(EngineError::OutOfTurn);
         let result = self.enter_selected(phase, selected);
         self.merge_error = result.err();
         result
@@ -1957,8 +1962,13 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     /// first moved read is a cell of a made row that is not today's (its own read moved) is put
     /// at the next wave instead, after the made row is re-validated, so its cause names the
     /// digest the cell holds today (invariant 2): the made row's name is returned, for the phase
-    /// to decide it.
+    /// to decide it. If the made row is already running, the reader waits at its current wave.
     fn consider(&mut self, phase: Phase, name: Name) -> Result<Option<Name>, EngineError> {
+        // Several producer waves can queue the same name before its first
+        // entry. A saved batch owns it until merge validates its reads.
+        if self.in_flight(name) {
+            return Ok(None);
+        }
         let Some(planned) = self.planned_of(name)? else { return Ok(None) };
         let key = self.tools.key(planned.name, &planned.source);
         if !self.scope.runs(&planned) {
@@ -1995,10 +2005,14 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         let Some(cause) = cause else { return Ok(None) };
         if let Cause::ReadMoved { read, .. } = cause {
             if matches!(phase.stage, Stage::Heads | Stage::Bodies) && read.of != name && self.stale_made(read.of)? {
+                let alloc = self.alloc;
+                if self.in_flight(read.of) {
+                    self.pending.entry(phase).or_insert_with(|| BTreeSet::new_in(alloc)).insert(name);
+                    return Ok(None);
+                }
                 if phase.wave >= WAVE_CAP {
                     return Err(EngineError::WaveTooDeep { reader: name, read, wave: phase.wave });
                 }
-                let alloc = self.alloc;
                 self.pending.entry(Phase::new(phase.stage, phase.wave + 1)).or_insert_with(|| BTreeSet::new_in(alloc)).insert(name);
                 return Ok(Some(read.of));
             }
@@ -2277,6 +2291,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             tasks.push(*task);
             opened.push(*cause);
         }
+        self.merge_error = Some(EngineError::OutOfTurn);
         self.report.phases += 1;
         self.report.entered += u32::try_from(tasks.len()).unwrap_or(u32::MAX);
         let result = self.file(None, Some((tasks, opened)), buffers);
@@ -2345,6 +2360,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             return Err(EngineError::TwoValues { name: pair[0] });
         }
         let old = self.view.take_file_members(by)?;
+        self.merge_error = Some(EngineError::OutOfTurn);
         self.grew.insert(by);
         let result = self.install_growth(by, planned, after, names, old);
         self.merge_error = result.err();
@@ -2516,6 +2532,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         // As a changed file's plan at the request's start (`with_index_in`): what the last answer
         // planned of the file and this plan does not is retired.
         let old = self.view.take_file_members(file)?;
+        self.merge_error = Some(EngineError::OutOfTurn);
         let result = self.install_file(own, key, outline, planned, names, old);
         self.merge_error = result.err();
         result
@@ -2604,6 +2621,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             return Err(EngineError::OutOfTurn);
         }
         let old = self.view.take_file(file)?;
+        self.merge_error = Some(EngineError::OutOfTurn);
         let result = self.retire_file(old);
         self.merge_error = result.err();
         result
@@ -2724,6 +2742,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         }
         self.save_open()?;
         let tasks = self.saved.remove(&phase).ok_or(EngineError::OutOfTurn)?;
+        self.merge_error = Some(EngineError::OutOfTurn);
         self.tasks.clear();
         self.opened.clear();
         for (_, (task, cause)) in tasks {
@@ -2756,6 +2775,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 return Err(EngineError::Unplanned { name });
             }
         }
+        self.merge_error = Some(EngineError::OutOfTurn);
         self.tasks.clear();
         self.opened.clear();
         for name in names {
@@ -2773,12 +2793,13 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         for task in self.tasks.iter() {
             let file = task.planned.file;
             let count = self.saved_files.get_mut(&file).ok_or(EngineError::OutOfTurn)?;
-            *count -= 1;
+            *count = count.checked_sub(1).ok_or(EngineError::OutOfTurn)?;
             if *count == 0 {
                 self.saved_files.remove(&file);
             }
         }
         self.open = Some(phase);
+        self.merge_error = None;
         self.merge(buffers)
     }
 
@@ -2789,6 +2810,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             return Err(error);
         }
         let phase = self.open.take().ok_or(EngineError::OutOfTurn)?;
+        self.merge_error = Some(EngineError::OutOfTurn);
         let result = self.file(Some(phase), None, buffers);
         self.merge_error = result.err();
         result
@@ -3782,13 +3804,37 @@ pub fn drive_growing<'a, S: Scope, P: Pool<'a>, L: LastAnswer + Sync, R: ReaderI
     grow: &mut dyn FnMut(&mut Engine<'a, S, L, R>) -> Result<(), EngineError>,
 ) -> Result<(), EngineError> {
     while engine.next_phase()?.is_some() {
+        // Neither a partially run batch nor a partially grown plan can be
+        // finished if the caller catches an unwind out of the driver.
+        let mut batch = LinearGuard::new(&mut *engine, |e: &mut Engine<'a, S, L, R>| {
+            e.merge_error.get_or_insert(EngineError::OutOfTurn);
+        });
         {
-            let view = engine.view();
-            let tasks = engine.tasks();
-            pool.run(tasks, buffers, &|cx: &P::Cx, task: &Task, buffer: &mut Buffer<'a>| work(cx, view, task, buffer));
+            let view = batch.view();
+            let tasks = batch.tasks();
+            pool.run(tasks, buffers, &|cx: &P::Cx, task: &Task, buffer: &mut Buffer<'a>| {
+                // A pool may catch a task panic after it appended Done. Roll
+                // back every column so merge still requires a complete result.
+                let done = buffer.done.len();
+                let made = buffer.made.len();
+                let owed = buffer.owed.len();
+                let masks = buffer.cell_masks.len();
+                let mut output = LinearGuard::new(buffer, |b: &mut Buffer<'a>| {
+                    b.done.truncate(done);
+                    b.made.truncate(made);
+                    b.owed.truncate(owed);
+                    b.cell_masks.truncate(masks);
+                });
+                work(cx, view, task, &mut **output);
+                let _ = LinearGuard::dismiss(output);
+            });
         }
-        engine.merge(buffers)?;
-        grow(engine)?;
+        batch.merge(buffers)?;
+        if let Err(error) = grow(&mut **batch) {
+            batch.merge_error.get_or_insert(error);
+            return Err(error);
+        }
+        let _ = LinearGuard::dismiss(batch);
     }
     Ok(())
 }

@@ -915,6 +915,8 @@ pub struct Overlay<'a, L> {
     plant: Plant,
     /// A worker's view question the last answer refused (a `LastError`): the next merge stops
     /// with [`EngineError::ViewRefused`]. A view answers infallibly, so the refusal is kept here.
+    /// The flag only ever becomes true and publishes no payload. Worker completion
+    /// happens before exclusive merge or finish, so relaxed coherence suffices.
     refused: AtomicBool,
     /// Each visited cell's stale readers (the module's "Stale counts").
     stale: CellTable<'a, u32>,
