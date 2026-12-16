@@ -2516,9 +2516,8 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                     )
                 {
                     let (_, enum_decl) = self.unwrap_field_owner(row.ty);
-                    if let Some(adt) = enum_decl
-                        && adt.variants.get(index as usize).is_none()
-                    {
+                    let variant = usize::try_from(index).map_err(|_| StageBError::Layout { ty })?;
+                    if enum_decl.is_some_and(|adt| adt.variants.get(variant).is_none()) {
                         return Err(StageBError::Layout { ty });
                     }
                 }

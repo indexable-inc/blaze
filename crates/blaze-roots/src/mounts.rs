@@ -23,7 +23,7 @@ pub struct Mount<'g> {
 /// Why a set of mounts was refused.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MountsError {
-    /// The spelling at `at` is not absolute and canonical.
+    /// The spelling at `at` is not absolute and canonical (zero for a bad working directory).
     Spelling { at: usize },
     /// The spelling at `at` names a root its [`Roots`] lacks.
     NoRoot { at: usize, root: RootId },
@@ -53,17 +53,22 @@ pub struct Mounts<'g> {
 
 impl<'g> Mounts<'g> {
     pub fn new(mounts: &'g [Mount<'g>], cwd: Option<&'g [u8]>, roots: &Roots<'_>) -> Result<Mounts<'g>, MountsError> {
-        for (at, mount) in mounts.iter().enumerate() {
-            if !canonical_absolute(mount.spelling) || cwd.is_some_and(|cwd| !canonical_absolute(cwd)) {
-                return Err(MountsError::Spelling { at });
-            }
-            if roots.get(mount.root).is_none() {
-                return Err(MountsError::NoRoot { at, root: mount.root });
-            }
-            if let Some(first) = mounts[..at].iter().position(|m| m.spelling == mount.spelling) {
-                return Err(MountsError::Twice { first, second: at });
-            }
+        if cwd.is_some_and(|cwd| !canonical_absolute(cwd)) {
+            return Err(MountsError::Spelling { at: 0 });
         }
+        for (at, mount) in mounts.iter().enumerate() {
+            let error = if !canonical_absolute(mount.spelling) {
+                MountsError::Spelling { at }
+            } else if roots.get(mount.root).is_none() {
+                MountsError::NoRoot { at, root: mount.root }
+            } else {
+                continue;
+            };
+            // Preserve the first error in caller order, including an earlier duplicate.
+            distinct(mounts.split_at(at).0)?;
+            return Err(error);
+        }
+        distinct(mounts)?;
         Ok(Mounts { mounts, cwd })
     }
 
@@ -116,6 +121,66 @@ impl<'g> Mounts<'g> {
             return Err(Unmounted::Path(PathError::TooLong { most }));
         }
         Ok(root)
+    }
+}
+
+fn distinct(mounts: &[Mount<'_>]) -> Result<(), MountsError> {
+    if mounts.windows(2).all(|pair| pair[0].spelling < pair[1].spelling) {
+        return Ok(());
+    }
+    if mounts.len() <= 16 {
+        for (second, mount) in mounts.iter().enumerate() {
+            if let Some(first) = mounts.iter().take(second).position(|m| m.spelling == mount.spelling) {
+                return Err(MountsError::Twice { first, second });
+            }
+        }
+        return Ok(());
+    }
+    indexed_distinct(mounts)
+}
+
+/// Sort indices, never the caller's mount order. Bound scratch independently of the root count.
+/// Probe later blocks too, since a root may have arbitrarily many aliases.
+#[inline(never)]
+fn indexed_distinct(mounts: &[Mount<'_>]) -> Result<(), MountsError> {
+    const BLOCK: usize = 256;
+    let mut scratch = [0u8; BLOCK];
+    let mut earliest = None;
+    for (block, chunk) in mounts.chunks(BLOCK).enumerate() {
+        let base = block * BLOCK;
+        let (indices, _) = scratch.split_at_mut(chunk.len());
+        for (slot, index) in indices.iter_mut().zip(0u8..=u8::MAX) {
+            *slot = index;
+        }
+        let spelling = |index: u8| chunk[usize::from(index)].spelling;
+        indices.sort_unstable_by(|&a, &b| spelling(a).cmp(spelling(b)).then(a.cmp(&b)));
+        for pair in indices.windows(2) {
+            if spelling(pair[0]) == spelling(pair[1]) {
+                let candidate = (base + usize::from(pair[1]), base + usize::from(pair[0]));
+                if earliest.is_none_or(|best| candidate < best) {
+                    earliest = Some(candidate);
+                }
+            }
+        }
+        let end = base + chunk.len();
+        if earliest.is_some_and(|(second, _)| second < end) {
+            break;
+        }
+        for (second, later) in mounts.iter().enumerate().skip(end) {
+            if earliest.is_some_and(|(best, _)| second >= best) {
+                break;
+            }
+            if let Ok(found) = indices.binary_search_by(|&i| spelling(i).cmp(later.spelling)) {
+                if let Some(&first) = indices.get(found) {
+                    earliest = Some((second, base + usize::from(first)));
+                    break;
+                }
+            }
+        }
+    }
+    match earliest {
+        Some((second, first)) => Err(MountsError::Twice { first, second }),
+        None => Ok(()),
     }
 }
 

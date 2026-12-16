@@ -914,13 +914,16 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
                     order.push(at);
                 }
                 // Loan declarations refer to the logical statement position.
-                if !self.air.0.loans.is_empty()
-                    && let StmtKind::BorrowPlace { loan, .. } = self.air.0.statements[at as usize].kind
-                {
-                    self.air.0.loans[loan as usize].statement = end;
+                let pos = usize::try_from(at).map_err(|_| malformed("an AIR statement index"))?;
+                if !self.air.0.loans.is_empty() {
+                    let stmt = self.air.0.statements.get(pos).ok_or(malformed("an AIR loan statement"))?;
+                    if let StmtKind::BorrowPlace { loan, .. } = stmt.kind {
+                        let loan = usize::try_from(loan).map_err(|_| malformed("an AIR loan index"))?;
+                        self.air.0.loans.get_mut(loan).ok_or(malformed("an AIR loan declaration"))?.statement = end;
+                    }
                 }
                 end += 1;
-                at = self.stmt_next[at as usize];
+                at = *self.stmt_next.get(pos).ok_or(malformed("an AIR statement link"))?;
             }
             self.air.0.blocks.push(BlockDecl { stmts: Range { start, end }, kind: block.kind });
         }
@@ -1185,25 +1188,30 @@ using alloc: Alloc<'a> {
         if matches!(projection, Proj::Field(_)) && !self.has_field_child(base) {
             let base_row = self.air.0.places[base.index()];
             let base_ty = base_row.ty;
-            let variant = match base_row.projection {
-                Some(Proj::Downcast(variant)) => Some(variant),
-                _ => None,
+            let variant = if let Some(Proj::Downcast(variant)) = base_row.projection {
+                Some(variant)
+            } else {
+                None
             };
-            let count = match self.node(base_ty)? {
-                PNode::Tuple(fields) | PNode::Record(_, fields) => fields.len,
-                PNode::Union(_) if variant.is_some() => 1,
-                PNode::Adt(item, _) => {
-                    let adt = self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
-                    match (adt.kind, variant) {
-                        (blaze_typeck::AdtKind::Struct, None)
-                        | (blaze_typeck::AdtKind::Enum, Some(_)) => adt.variants
-                            .get(variant.unwrap_or(0) as usize)
-                            .ok_or(malformed("an ADT variant index for sibling fields"))?
-                            .fields.len,
-                        _ => 0,
-                    }
+            let node = self.node(base_ty)?;
+            let count = if let PNode::Tuple(fields) | PNode::Record(_, fields) = node {
+                fields.len
+            } else if matches!(node, PNode::Union(_)) && variant.is_some() {
+                1
+            } else if let PNode::Adt(item, _) = node {
+                let adt = self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
+                match (adt.kind, variant) {
+                    (blaze_typeck::AdtKind::Struct, None)
+                    | (blaze_typeck::AdtKind::Enum, Some(_)) => adt.variants
+                        .get(usize::try_from(variant.unwrap_or(0)).map_err(|_| malformed("an ADT variant index"))?)
+                        .ok_or(malformed("an ADT variant index for sibling fields"))?
+                        .fields.len,
+                    (blaze_typeck::AdtKind::Struct, Some(_))
+                    | (blaze_typeck::AdtKind::Enum, None)
+                    | (blaze_typeck::AdtKind::Union, _) => 0,
                 }
-                _ => 0,
+            } else {
+                0
             };
             for index in 0..count {
                 let field_ty = self.field_type(base_ty, variant.unwrap_or(0), index)?;
@@ -1264,7 +1272,7 @@ using alloc: Alloc<'a> {
             let p = &places[pid.index()];
             match (p.parent, p.projection) {
                 (Some(parent), Some(proj)) => hash_proj_key(parent, proj),
-                _ => 0,
+                (None, _) | (Some(_), None) => 0,
             }
         });
         if matches!(projection, Proj::Field(_)) {
@@ -1511,9 +1519,11 @@ using alloc: Alloc<'a> {
             if live.drop == DropAction::None {
                 continue;
             }
-            if i < prefix && let Some(block) = live.cleanup {
-                head = Some(block);
-                continue;
+            if i < prefix {
+                if let Some(block) = live.cleanup {
+                    head = Some(block);
+                    continue;
+                }
             }
             let next = if let Some(head) = head {
                 head

@@ -18,19 +18,7 @@ pub(crate) fn read<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<Vec<ObjectRead, A>, BuildError> {
-    let mut callee_by_expr = Vec::new_in(alloc);
-    if !checked.callees.is_empty() {
-        callee_by_expr.resize(body.exprs.len(), usize::MAX);
-        // Populate first-occurrence index per `ExprId` (identical to `.iter().position()`),
-        // reducing `Reads::call` callee lookup from O(E * C) to O(E + C).
-        for (at, &expr) in checked.callees.column::<0>().iter().enumerate() {
-            if let Some(slot) = callee_by_expr.get_mut(expr.ix())
-                && *slot == usize::MAX
-            {
-                *slot = at;
-            }
-        }
-    }
+    let callee_by_expr = index_callees(body.exprs.len(), checked.callees.column::<0>(), alloc)?;
     let mut reads = Reads {
         body,
         checked,
@@ -43,10 +31,10 @@ pub(crate) fn read<A: Allocator + Copy>(
     let mut out = Vec::new_in(alloc);
     for (index, &expr) in body.exprs.iter().enumerate() {
         let expression = ExprId(index as u32);
-        if let Some((method, self_ty)) = reads.call(expr, expression)?
-            && let Some(row) = reads.method_slot(expression, method, self_ty)?
-        {
-            out.push(row);
+        if let Some((method, self_ty)) = reads.call(expr, expression)? {
+            if let Some(row) = reads.method_slot(expression, method, self_ty)? {
+                out.push(row);
+            }
         }
         let mut previous = None;
         for (kind, target) in adjustments(checked, expression).iter() {
@@ -55,10 +43,10 @@ pub(crate) fn read<A: Allocator + Copy>(
             match kind {
                 AdjustKind::Deref { overloaded: Some(m) } => {
                     let self_ty = reads.ground(before)?;
-                    if let Some(method) = adts.deref_fn(m)
-                        && let Some(row) = reads.method_slot(expression, method, self_ty)?
-                    {
-                        out.push(row);
+                    if let Some(method) = adts.deref_fn(m) {
+                        if let Some(row) = reads.method_slot(expression, method, self_ty)? {
+                            out.push(row);
+                        }
                     }
                 }
                 AdjustKind::Unsize => {
@@ -68,7 +56,11 @@ pub(crate) fn read<A: Allocator + Copy>(
                         out.push(row);
                     }
                 }
-                _ => {}
+                AdjustKind::Deref { overloaded: None } | AdjustKind::NeverToAny
+                | AdjustKind::Borrow { .. } | AdjustKind::ReifyFnPointer
+                | AdjustKind::ClosureFnPointer | AdjustKind::UnsafeFnPointer
+                | AdjustKind::MutToConstPointer | AdjustKind::UnionInject { .. }
+                | AdjustKind::UnionWiden | AdjustKind::RecordProject | AdjustKind::UniformityWiden => {}
             }
         }
     }
@@ -87,6 +79,37 @@ struct Reads<'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> {
 
 fn malformed(what: &'static str) -> BuildError {
     BuildError::Malformed { what }
+}
+
+/// Keep the first row per expression and reject rows outside this body.
+fn index_callees<A: Allocator>(count: usize, expressions: &[ExprId], alloc: A) -> Result<Vec<usize, A>, BuildError> {
+    let mut rows = Vec::new_in(alloc);
+    if !expressions.is_empty() {
+        rows.resize(count, usize::MAX);
+        for (at, &expr) in expressions.iter().enumerate() {
+            let slot = rows.get_mut(expr.ix()).ok_or(malformed("a checked callee outside its body"))?;
+            if *slot == usize::MAX {
+                *slot = at;
+            }
+        }
+    }
+    Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_own::testing::TestHeap;
+
+    #[test]
+    fn only_in_body_callees_can_enter_the_index() {
+        let ids = [ExprId(1), ExprId(1), ExprId(2)];
+        let rows = index_callees(3, &ids, TestHeap).unwrap();
+        assert_eq!(&rows[..], &[usize::MAX, 0, 2]);
+        assert!(matches!(index_callees(2, &ids, TestHeap), Err(BuildError::Malformed { .. })));
+        assert!(index_callees(0, &[ExprId(0)], TestHeap).is_err());
+        assert!(index_callees(0, &[], TestHeap).unwrap().is_empty());
+    }
 }
 
 impl<A: Allocator + Copy> Reads<'_, '_, '_, '_, '_, '_, A> {
@@ -176,10 +199,8 @@ impl<A: Allocator + Copy> Reads<'_, '_, '_, '_, '_, '_, A> {
             .first()
             .copied()
             .ok_or(malformed("a trait object without predicates"))?;
-        Ok(match self.node(first)? {
-            PNode::ExTrait(key, _) => Some(key),
-            _ => None,
-        })
+        let PNode::ExTrait(key, _) = self.node(first)? else { return Ok(None) };
+        Ok(Some(key))
     }
 
     fn shape(&self, expr: ExprId, principal: ItemKey) -> Result<Shape<'_>, BuildError> {
@@ -269,8 +290,17 @@ impl<A: Allocator + Copy> Reads<'_, '_, '_, '_, '_, '_, A> {
                     from = a;
                     to = b;
                 }
-                _ if pointee => return Ok(None),
-                _ => {
+                (PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
+                | PNode::Str | PNode::Never | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_)
+                | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Array(..)
+                | PNode::Slice(_) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..)
+                | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. }
+                | PNode::Param(_) | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error
+                | PNode::ConstValue { .. } | PNode::ConstParam(_) | PNode::Dynamic(_) | PNode::ExTrait(..)
+                | PNode::ExProj { .. } | PNode::ExAuto(_) | PNode::Foreign(_), _) => {
+                    if pointee {
+                        return Ok(None);
+                    }
                     return Err(BuildError::Unsupported {
                         expr,
                         what: "an unsize without a known pointee",

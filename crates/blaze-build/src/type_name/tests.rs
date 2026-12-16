@@ -19,6 +19,27 @@ const OUTPUT: Name = Name(0xbb);
 
 struct Paths;
 
+#[test]
+fn malformed_edges_and_noncanonical_dyn_predicates_are_rejected() {
+    use blaze_typeck::{PTy, PTys};
+    let alloc = blaze_own::testing::heap().alloc();
+    let cyclic = [PNode::Slice(PTy(0))];
+    assert!(matches!(
+        type_name_text(PTys::flat(&cyclic, &[]), PTy(0), &Paths, alloc),
+        Err(TypeNameError::NotGround { .. })
+    ));
+    let mut g = PortableTys::new_in(alloc);
+    let principal = g.intern(PNode::ExTrait(ITERATOR, List::EMPTY)).unwrap();
+    let auto = g.intern(PNode::ExAuto(SEND)).unwrap();
+    let term = g.intern(PNode::Bool).unwrap();
+    let binding = g.intern(PNode::ExProj { trait_: ITERATOR, name: ITEM, args: List::EMPTY, term }).unwrap();
+    for pair in [[principal, principal], [auto, binding], [auto, principal]] {
+        let args = g.intern_list(&pair).unwrap();
+        let ty = g.intern(PNode::Dynamic(args)).unwrap();
+        assert!(matches!(type_name_text(g.view(), ty, &Paths, alloc), Err(TypeNameError::NotGround { .. })));
+    }
+}
+
 impl TypeNames for Paths {
     fn item_path(&self, item: ItemKey, out: &mut dyn FnMut(&str)) -> bool {
         let p = match item {

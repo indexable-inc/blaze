@@ -28,6 +28,7 @@ pub(crate) struct Def {
 #[derive(Default)]
 pub(crate) struct World {
     defs: Vec<Def>,
+    adt_reads: core::cell::Cell<usize>,
     /// An enum whose explicit discriminants' records are not made yet.
     missing: core::cell::Cell<Option<ItemKey>>,
     /// An ADT whose head is not made yet: its `repr`, valid range and discriminants are
@@ -37,6 +38,7 @@ pub(crate) struct World {
 
 impl LayoutFacts for World {
     fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
+        self.adt_reads.set(self.adt_reads.get() + 1);
         let d = self.defs.iter().find(|d| d.key == key)?;
         Some(Adt { kind: d.kind, generics: d.generics, variants: &d.variants, fields: &d.fields, types: d.types.view() })
     }
@@ -186,6 +188,52 @@ const U8: PNode = PNode::Uint(UintTy::U8);
 const U16: PNode = PNode::Uint(UintTy::U16);
 const U32: PNode = PNode::Uint(UintTy::U32);
 const U64: PNode = PNode::Uint(UintTy::U64);
+
+#[test]
+fn layout_resumes_at_each_unseen_field_without_regrounding_siblings() {
+    let mut w = World::default();
+    let fields = [F::Leaf(U8), F::Leaf(U16), F::Leaf(U32), F::Leaf(U64), F::Leaf(U16)];
+    let key = w.strukt(0, &fields, ReprAttrs { c: true, ..ReprAttrs::RUST });
+    let mut g = G::new();
+    let t = g.adt(key, &[]);
+    let mut ls = Layouts::new_in(Global);
+    let id = lay(&w, &mut g, &mut ls, t).unwrap();
+    assert_eq!(w.adt_reads.get(), 2, "one parts lookup and one layout lookup");
+    assert_eq!(size_align(&ls, id), (24, 8));
+    assert_eq!(ls.field_offset(id, 4), Some(16));
+}
+
+#[test]
+fn slab_offsets_reject_unrepresentable_alignments_even_for_empty_slabs() {
+    let mut g = G::new();
+    let mut col = super::SoaColumn { field_index: 0, ty: g.n(U8), elem_size: 1, elem_align: 0, is_zst: false };
+    for align in [63, 64, u8::MAX] {
+        col.elem_align = align;
+        for count in [0, 1] {
+            assert!(matches!(super::SoaPlan::slab_offsets(&[col], count, &mut [0]), Err(Refusal::TooLarge)));
+        }
+    }
+}
+
+#[test]
+fn shared_tail_walks_reach_the_last_distinct_type() {
+    let mut w = World::default();
+    let cell = w.strukt(0, &[F::Leaf(U8)], ReprAttrs { hide_niche: true, ..ReprAttrs::RUST });
+    let mut g = G::new();
+    let mut ty = g.adt(cell, &[]);
+    let mut tail = g.n(PNode::Str);
+    let byte = g.n(U8);
+    for _ in 0..64 {
+        ty = g.tuple(&[ty, ty]);
+        tail = g.tuple(&[byte, tail]);
+    }
+    let ptr = g.r(tail);
+    let mut ls = Layouts::new_in(Global);
+    let mut cx = LayoutCx { ground: &mut g.t, facts: &w, scratch: Alloc::global() };
+    assert!(ls.interior_mut(ty, &mut cx).unwrap());
+    let id = ls.of(ptr, &mut cx).unwrap();
+    assert!(ls.get(id).pair.is_some());
+}
 
 pub(crate) fn lay<A: core::alloc::Allocator + Clone>(
     w: &World,
@@ -892,9 +940,10 @@ fn random_types(tape: &Tape) -> Result<(), Broke> {
         // The fields of each variant: inside the size, aligned, and never overlapping each
         // other or the tag.
         let node = g.t.view().node(t).unwrap();
-        let (parts, packed, adt_kind): (Vec<PTy>, Option<u8>, Option<AdtKind>) = match node {
-            PNode::Tuple(lst) => (g.t.view().list(lst).unwrap().to_vec(), None, None),
-            PNode::Adt(k, lst) => {
+        let (parts, packed, adt_kind): (Vec<PTy>, Option<u8>, Option<AdtKind>) =
+            if let PNode::Tuple(lst) = node {
+                (g.t.view().list(lst).unwrap().to_vec(), None, None)
+            } else if let PNode::Adt(k, lst) = node {
                 let args = g.t.view().list(lst).unwrap().to_vec();
                 let adt = w.adt(k).unwrap();
                 let mut ps = Vec::new();
@@ -902,32 +951,32 @@ fn random_types(tape: &Tape) -> Result<(), Broke> {
                     ps.push(crate::ground(adt.types, f.ty, &args, &mut g.t, Alloc::global(), &w).unwrap());
                 }
                 (ps, w.repr(k).expect("every head of the random world is made").packed, Some(adt.kind))
-            }
-            _ => continue,
-        };
+            } else {
+                continue;
+            };
         if adt_kind == Some(AdtKind::Union) {
             continue;
         }
-        let variant_fields: Vec<(LayoutId, Vec<usize>)> = match (node, l.variants) {
-            (PNode::Adt(k, _), Variants::Multiple { count, .. }) => {
-                let adt = w.adt(k).unwrap();
-                (0..count).map(|v| (ls.variant(id, v).unwrap(), adt.variants[v as usize].fields.range().collect())).collect()
-            }
-            (PNode::Adt(k, _), Variants::Single { index }) if adt_kind == Some(AdtKind::Enum) => {
-                let adt = w.adt(k).unwrap();
-                if adt.variants.is_empty() {
-                    continue;
+        let variant_fields: Vec<(LayoutId, Vec<usize>)> = if let (PNode::Adt(k, _), Some(AdtKind::Enum)) = (node, adt_kind) {
+            let adt = w.adt(k).unwrap();
+            match l.variants {
+                Variants::Multiple { count, .. } => {
+                    (0..count).map(|v| (ls.variant(id, v).unwrap(), adt.variants[v as usize].fields.range().collect())).collect()
                 }
-                vec![(id, adt.variants[index as usize].fields.range().collect())]
+                Variants::Single { index } => {
+                    if adt.variants.is_empty() {
+                        continue;
+                    }
+                    vec![(id, adt.variants[index as usize].fields.range().collect())]
+                }
             }
-            _ => vec![(id, (0..parts.len()).collect())],
+        } else {
+            vec![(id, (0..parts.len()).collect())]
         };
         let tag = ls.read_tag(id).map(|(o, s)| (o, o + s.prim.size()));
         for (row, fields) in variant_fields {
             let mut spans = Vec::new();
-            if let Some(tag) = tag
-                && adt::kind(&l) == adt::Kind::Direct
-            {
+            if let Some(tag) = tag.filter(|_| adt::kind(&l) == adt::Kind::Direct) {
                 spans.push(tag);
             }
             for (i, &f) in fields.iter().enumerate() {
@@ -986,7 +1035,8 @@ mod adt {
     pub fn kind(l: &Layout) -> Kind {
         match l.variants {
             Variants::Multiple { encoding: TagEncoding::Direct, .. } => Kind::Direct,
-            _ => Kind::NicheOrNone,
+            Variants::Multiple { encoding: TagEncoding::Niche { .. } | TagEncoding::TbiTopByte, .. }
+            | Variants::Single { .. } => Kind::NicheOrNone,
         }
     }
 }

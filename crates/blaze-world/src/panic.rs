@@ -68,7 +68,7 @@ pub enum UnitPanicError<'v> {
     NoCut { triple: &'v str },
     /// `triple`'s cfg row has no `panic` atom.
     NoPanicAtom { triple: &'v str },
-    /// `triple`'s cfg row says a `panic` value that is no strategy.
+    /// `triple`'s cfg row says an invalid or conflicting `panic` value.
     Value { triple: &'v str, written: Option<&'v str> },
 }
 
@@ -80,7 +80,7 @@ impl fmt::Display for UnitPanicError<'_> {
             }
             UnitPanicError::NoPanicAtom { triple } => write!(f, "the toolchain shelf's cfg row for `{triple}` has no `panic` atom (blaze-world `unit_panic`)"),
             UnitPanicError::Value { triple, written: Some(written) } => {
-                write!(f, "the toolchain shelf's cfg row for `{triple}` says `panic = \"{written}\"`, no strategy blaze builds (blaze-world `unit_panic`)")
+                write!(f, "the toolchain shelf's cfg row for `{triple}` says an unsupported or conflicting `panic = \"{written}\"` (blaze-world `unit_panic`)")
             }
             UnitPanicError::Value { triple, written: None } => write!(f, "the toolchain shelf's cfg row for `{triple}` has a bare `panic` atom (blaze-world `unit_panic`)"),
         }
@@ -95,16 +95,18 @@ pub fn row_panic<'v>(triple: &'v str, atoms: impl Iterator<Item = (&'v str, Opti
     let mut found = None;
     for (name, value) in atoms {
         if name == CFG_KEY {
-            found = Some(value);
-            break;
+            let strategy = match value {
+                Some("unwind") => ProfilePanic::Unwind,
+                Some("abort") => ProfilePanic::Abort,
+                written => return Err(UnitPanicError::Value { triple, written }),
+            };
+            if found.is_some_and(|prior| prior != strategy) {
+                return Err(UnitPanicError::Value { triple, written: value });
+            }
+            found = Some(strategy);
         }
     }
-    match found {
-        None => Err(UnitPanicError::NoPanicAtom { triple }),
-        Some(Some("unwind")) => Ok(ProfilePanic::Unwind),
-        Some(Some("abort")) => Ok(ProfilePanic::Abort),
-        Some(written) => Err(UnitPanicError::Value { triple, written }),
-    }
+    found.ok_or(UnitPanicError::NoPanicAtom { triple })
 }
 
 impl<'v> Cuts<'v> {
@@ -128,12 +130,13 @@ impl<'v> Cuts<'v> {
 pub fn unit_panic<'v>(program: ProfilePanic, side: Side, kind: &UnitKind<'_>, cuts: &Cuts<'v>) -> Result<ProfilePanic, UnitPanicError<'v>> {
     let macro_cut = || cuts.macro_side.ok_or(UnitPanicError::NoCut { triple: blaze_scope::units::MACRO_TARGET });
     match (side, kind) {
-        (_, UnitKind::BuildScript) => Ok(cuts.script_run),
-        (Side::Macro, _) | (Side::Target, UnitKind::ProcMacro) => macro_cut(),
+        (Side::Macro | Side::Target, UnitKind::BuildScript) => Ok(cuts.script_run),
+        (Side::Macro | Side::Target, UnitKind::ProcMacro) => macro_cut(),
         // A test or bench unwinds whatever the profile says: the unit graph's one rule, which its
         // cfg follows too (blaze-unit-graph resolve.rs `ignores_profile_panic`, `unit_cfg`).
-        (Side::Target, UnitKind::Test { .. } | UnitKind::IntegrationTest(_) | UnitKind::Bench(_) | UnitKind::Lib | UnitKind::Bin(_) | UnitKind::Example(_)) => {
-            Ok(if blaze_unit_graph::ignores_profile_panic(kind) { ProfilePanic::Unwind } else { program })
-        }
+        (side, UnitKind::Test { .. } | UnitKind::IntegrationTest(_) | UnitKind::Bench(_) | UnitKind::Lib | UnitKind::Bin(_) | UnitKind::Example(_)) => match side {
+            Side::Macro => macro_cut(),
+            Side::Target => Ok(if blaze_unit_graph::ignores_profile_panic(kind) { ProfilePanic::Unwind } else { program }),
+        },
     }
 }

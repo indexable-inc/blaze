@@ -5,9 +5,9 @@
 
 use core::cmp::Ordering;
 
-use blaze_own::cap::CompactVec;
+use blaze_own::cap::{CompactString, CompactVec};
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::{Alloc, DropWith, LenIdx, LinearGuard};
 
 use crate::Limits;
 use crate::path::RelPath;
@@ -59,6 +59,7 @@ pub struct Entry<'l> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Full {
     Entries { most: u32 },
+    /// The byte cap exceeded, either for one path or for all paths together.
     Text { most: u32 },
 }
 
@@ -94,7 +95,7 @@ struct Row {
 // as the buffers move between ReadList, Checked and Refused.
 #[blaze::linear]
 struct Buffers<'a> {
-    text: CompactVec<u8>,
+    text: CompactString,
     rows: CompactVec<Row>,
     alloc: Alloc<'a>,
 }
@@ -111,7 +112,7 @@ impl<'a> ReadList<'a> {
             let Buffers { text, rows, alloc } = buffers;
             (text, rows).drop_with(alloc);
         }
-        let buffers = Buffers { text: CompactVec::new(), rows: CompactVec::new(), alloc: opts.alloc };
+        let buffers = Buffers { text: CompactString::new(), rows: CompactVec::new(), alloc: opts.alloc };
         let release: for<'b> fn(Buffers<'b>) = release;
         ReadList { buffers: LinearGuard::new(buffers, release), limits: opts.limits }
     }
@@ -127,15 +128,20 @@ impl<'a> ReadList<'a> {
         if u32::try_from(buffers.rows.len()).map_or(true, |n| n >= most) {
             return Err(Full::Entries { most });
         }
-        let bytes = path.as_str().as_bytes();
+        let path = path.as_str();
         let most_text = self.limits.most_text;
         let at = u32::try_from(buffers.text.len()).map_err(|_| Full::Text { most: most_text })?;
-        let len = u32::try_from(bytes.len()).map_err(|_| Full::Text { most: most_text })?;
+        // A RelPath can come from another list with a larger per-path budget.
+        let most_path = self.limits.most_path;
+        let len = u32::try_from(path.len()).map_err(|_| Full::Text { most: most_path })?;
+        if len > most_path {
+            return Err(Full::Text { most: most_path });
+        }
         if at.checked_add(len).is_none_or(|end| end > most_text) {
             return Err(Full::Text { most: most_text });
         }
         with alloc = buffers.alloc {
-            buffers.text.extend_from_slice(bytes);
+            buffers.text.push_str(path);
             buffers.rows.push(Row { root, at, len, seen });
         }
         Ok(())
@@ -214,24 +220,37 @@ impl<'a> ReadList<'a> {
     }
 }
 
-fn path_of<'t>(text: &'t [u8], row: &Row) -> RelPath<'t> {
-    let start = usize::try_from(row.at).unwrap_or(usize::MAX);
-    let end = start.saturating_add(usize::try_from(row.len).unwrap_or(usize::MAX));
-    let bytes = text.get(start..end).unwrap_or(&[]);
-    // Pushed from a `RelPath`, so the text is a canonical path: this cannot fail.
-    RelPath::from_bytes(bytes, u32::MAX).unwrap_or(RelPath::ROOT)
+impl Row {
+    // Both bounds came from the same live text buffer in push.
+    fn text<'t>(&self, text: &'t str) -> &'t str {
+        let (_, tail) = text.split_at(self.at.to_usize());
+        tail.split_at(self.len.to_usize()).0
+    }
 }
 
-fn order(text: &[u8], a: &Row, b: &Row) -> Ordering {
+/// Constructed only for a whole path copied from a RelPath in push.
+pub(crate) struct StoredPath<'t>(&'t str);
+
+impl<'t> StoredPath<'t> {
+    pub(crate) fn text(self) -> &'t str {
+        self.0
+    }
+}
+
+fn path_of<'t>(text: &'t str, row: &Row) -> RelPath<'t> {
+    RelPath::from_stored(StoredPath(row.text(text)))
+}
+
+fn order(text: &str, a: &Row, b: &Row) -> Ordering {
     a.root
         .cmp(&b.root)
-        .then_with(|| path_of(text, a).as_str().as_bytes().cmp(path_of(text, b).as_str().as_bytes()))
+        .then_with(|| a.text(text).cmp(b.text(text)))
         .then_with(|| a.seen.rank().cmp(&b.seen.rank()))
         .then_with(|| seen_bytes(a.seen).cmp(&seen_bytes(b.seen)))
 }
 
-fn same_path(text: &[u8], a: &Row, b: &Row) -> bool {
-    a.root == b.root && path_of(text, a) == path_of(text, b)
+fn same_path(text: &str, a: &Row, b: &Row) -> bool {
+    a.root == b.root && a.text(text) == b.text(text)
 }
 
 /// The digest and length a sight carries, for ordering and the list's digest.
@@ -280,7 +299,24 @@ impl<'a> Checked<'a> {
 
     /// Gives the list back (to add to it and check again).
     pub fn into_list(self) -> ReadList<'a> {
-        self.list
+        // Restore the text budget of duplicate observations before allowing more pushes.
+        let mut list = self.list;
+        let Buffers { text, rows, alloc } = &mut *list.buffers;
+        // Kept rows are disjoint, so their combined length still fits most_text.
+        let kept = rows.iter().map(|row| row.len).sum::<u32>();
+        if kept.to_usize() < text.len() {
+            with alloc = *alloc {
+                let mut compact = CompactString::with_capacity(kept.to_usize());
+                let mut write = 0;
+                for row in rows.as_mut_slice() {
+                    compact.push_str(row.text(text));
+                    row.at = write;
+                    write += row.len;
+                }
+                core::mem::replace(text, compact).free();
+            }
+        }
+        list
     }
 }
 

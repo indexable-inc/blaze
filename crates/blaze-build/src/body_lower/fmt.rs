@@ -152,9 +152,7 @@ fn parse_spec(spec: &str) -> Result<Options, SpecError> {
         rest = r;
     }
     // A `0` is the zero flag, unless it is the count `0$` (the width read from argument 0).
-    if let Some(r) = rest.strip_prefix('0')
-        && !r.starts_with('$')
-    {
+    if let Some(r) = rest.strip_prefix('0').filter(|r| !r.starts_with('$')) {
         flags |= ZERO_PAD;
         rest = r;
     }
@@ -209,8 +207,10 @@ fn count(s: &str, too_big: SpecError) -> Result<(Option<Count>, &str), SpecError
     }
     let starts = s.chars().next().is_some_and(|c| c == '_' || c.is_alphabetic());
     let n = s.char_indices().find(|&(_, c)| !(c == '_' || c.is_alphanumeric())).map_or(s.len(), |(i, _)| i);
-    if starts && let Some(r) = s[n..].strip_prefix('$') {
-        return Ok((Some(Count::Arg), r));
+    if starts {
+        if let Some(r) = s.get(n..).and_then(|suffix| suffix.strip_prefix('$')) {
+            return Ok((Some(Count::Arg), r));
+        }
     }
     Ok((None, s))
 }
@@ -387,9 +387,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         use_: FmtUse,
     ) -> Result<(Operand, PTy), BuildError> using alloc: Alloc<'a> {
         let arg = refs.get(use_.arg as usize).ok_or(malformed("a format use past its arguments"))?;
-        let value = if use_.trait_ == FmtTrait::Count
-            && let Some(adjusts) = &arg.dual_adjustments
-        {
+        let value = if let (true, Some(adjusts)) = (use_.trait_ == FmtTrait::Count, &arg.dual_adjustments) {
             self.apply_adjustments(arg.expr, arg.value, adjusts.suffix(1))?
         } else {
             arg.value

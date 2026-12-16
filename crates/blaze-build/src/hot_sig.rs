@@ -618,6 +618,7 @@ pub fn hash_abi_type<F: SchemaFacts>(
         let node = tys.get(ty).copied().ok_or(SchemaHashError::FactsFailed {
             what: "type handle past type table",
         })?;
+        let remaining = MAX_SIG_WALK.saturating_sub(steps + work.len());
         match node {
             PNode::Ref(mutbl, inner) => {
                 h.update(&[ABI_TY_REF, mutbl_tag(mutbl)]);
@@ -638,6 +639,9 @@ pub fn hash_abi_type<F: SchemaFacts>(
                 h.update(&[ABI_TY_FN_PTR]);
                 h.update(&header.bits().to_le_bytes());
                 h.update(&(elems.len() as u64).to_le_bytes());
+                if elems.len() > remaining {
+                    return Err(HotSigError::WalkLimitExceeded { limit: MAX_SIG_WALK });
+                }
                 work.try_reserve(elems.len()).map_err(|_| HotSigError::Alloc)?;
                 for &e in elems.iter().rev() {
                     work.try_push(e).map_err(|_| HotSigError::Alloc)?;
@@ -650,6 +654,9 @@ pub fn hash_abi_type<F: SchemaFacts>(
                 h.update(&[ABI_TY_FN_DEF]);
                 h.update(&item.0.to_le_bytes());
                 h.update(&(args.len() as u64).to_le_bytes());
+                if args.len() > remaining {
+                    return Err(HotSigError::WalkLimitExceeded { limit: MAX_SIG_WALK });
+                }
                 work.try_reserve(args.len()).map_err(|_| HotSigError::Alloc)?;
                 for &a in args.iter().rev() {
                     work.try_push(a).map_err(|_| HotSigError::Alloc)?;
@@ -665,6 +672,9 @@ pub fn hash_abi_type<F: SchemaFacts>(
                 })?;
                 h.update(&[ABI_TY_TUPLE]);
                 h.update(&(elems.len() as u64).to_le_bytes());
+                if elems.len() > remaining {
+                    return Err(HotSigError::WalkLimitExceeded { limit: MAX_SIG_WALK });
+                }
                 work.try_reserve(elems.len()).map_err(|_| HotSigError::Alloc)?;
                 for &e in elems.iter().rev() {
                     work.try_push(e).map_err(|_| HotSigError::Alloc)?;
@@ -682,7 +692,12 @@ pub fn hash_abi_type<F: SchemaFacts>(
             }
             // All persistable types (primitives, ADTs, records, unions, pattern types, const vals):
             // delegate straight to the one canonical structural schema hasher (Rule 30).
-            _ => {
+            PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..)
+            | PNode::Str | PNode::Never | PNode::Record(..) | PNode::Union(..) | PNode::Pat(..)
+            | PNode::Adt(..) | PNode::Future(..) | PNode::Coroutine { .. } | PNode::ExTrait(..)
+            | PNode::ExProj { .. } | PNode::ExAuto(..) | PNode::Param(..) | PNode::Alias { .. }
+            | PNode::Opaque(..) | PNode::Dynamic(..) | PNode::Closure { .. } | PNode::ConstValue { .. }
+            | PNode::ConstParam(..) | PNode::Infer | PNode::Error => {
                 let digest = hash_type_schema(facts, tys, ty, alloc)?;
                 h.update(&[ABI_TY_SCHEMA]);
                 h.update(&digest);
@@ -909,6 +924,28 @@ mod tests {
         let diff_ext = b_ext.finish().unwrap();
         let diff_ext_h = fn_sig_hash_from_lir(verify_in(diff_ext.view(), a).unwrap()).unwrap();
         assert_ne!(base_h, diff_ext_h);
+    }
+
+    #[test]
+    fn abi_tuple_reserves_budget_for_pending_siblings() {
+        let h = heap();
+        let a = h.alloc();
+        let mut g = PortableTys::new_in(a);
+        let ty = g.intern(PNode::Bool).unwrap();
+        let wide = g.intern_list(&[ty; super::MAX_SIG_WALK - 1]).unwrap();
+        let inner = g.intern(PNode::Tuple(wide)).unwrap();
+        assert!(hash_abi_type(&EmptyFacts, g.view(), inner, a).is_ok());
+        // The sibling makes this branch too wide. Reject before visiting
+        // even its first (deliberately unsupported) element.
+        let error = g.intern(PNode::Error).unwrap();
+        let oversized = g.intern_list(&[error; super::MAX_SIG_WALK - 2]).unwrap();
+        let branch = g.intern(PNode::Tuple(oversized)).unwrap();
+        let pair = g.intern_list(&[branch, ty]).unwrap();
+        let outer = g.intern(PNode::Tuple(pair)).unwrap();
+        assert_eq!(
+            hash_abi_type(&EmptyFacts, g.view(), outer, a),
+            Err(HotSigError::WalkLimitExceeded { limit: super::MAX_SIG_WALK }),
+        );
     }
 
     #[test]

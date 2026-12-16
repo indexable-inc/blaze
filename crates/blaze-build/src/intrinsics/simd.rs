@@ -308,11 +308,11 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
     let shape = move |why: &'static str| IntrinsicError::Shape { which, why };
     let place = |i: usize| match c.args.get(i) {
         Some(Arg::Place(v)) => Ok(*v),
-        _ => Err(shape("a vector argument that is not held in memory")),
+        Some(Arg::None | Arg::Scalar(_)) | None => Err(shape("a vector argument that is not held in memory")),
     };
     let scalar = |i: usize| match c.args.get(i) {
         Some(Arg::Scalar(v)) => Ok(*v),
-        _ => Err(shape("a lane or index argument that is not a scalar")),
+        Some(Arg::None | Arg::Place(_)) | None => Err(shape("a lane or index argument that is not a scalar")),
     };
     let ty = |i: usize| ty_arg(c, i).ok_or(shape("a missing type argument"));
     let not_int_or_float = "`T` must be a vector of integers or floats";
@@ -323,22 +323,27 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
         SimdOp::Add | SimdOp::Sub | SimdOp::Mul | SimdOp::And | SimdOp::Or | SimdOp::Xor => {
             let l = lanes(s, ty(0)?)?;
             let (x, y) = (place(0)?, place(1)?);
-            let lop = match (op, kind(l.elem)) {
-                (SimdOp::Add, Kind::Int { .. }) => Op::Add,
-                (SimdOp::Sub, Kind::Int { .. }) => Op::Sub,
-                (SimdOp::Mul, Kind::Int { .. }) => Op::Mul,
-                (SimdOp::Add, Kind::Float) => Op::Fadd,
-                (SimdOp::Sub, Kind::Float) => Op::Fsub,
-                (SimdOp::Mul, Kind::Float) => Op::Fmul,
-                (SimdOp::And, Kind::Int { .. }) => Op::And,
-                (SimdOp::Or, Kind::Int { .. }) => Op::Or,
-                (SimdOp::Xor, Kind::Int { .. }) => Op::Xor,
-                (SimdOp::And | SimdOp::Or | SimdOp::Xor, _) => return Err(shape("`T` must be a vector of integers")),
-                _ => return Err(shape(not_int_or_float)),
+            let (integer, float) = if op == SimdOp::Add {
+                (Op::Add, Some(Op::Fadd))
+            } else if op == SimdOp::Sub {
+                (Op::Sub, Some(Op::Fsub))
+            } else if op == SimdOp::Mul {
+                (Op::Mul, Some(Op::Fmul))
+            } else if op == SimdOp::And {
+                (Op::And, None)
+            } else if op == SimdOp::Or {
+                (Op::Or, None)
+            } else {
+                (Op::Xor, None)
             };
-            if let Some((vt, chunks)) = native_vec128_chunks(&l)
-                && !(op == SimdOp::Mul && matches!(kind(l.elem), Kind::Int { .. }) && l.stride > 4)
-            {
+            let lop = match kind(l.elem) {
+                Kind::Int { .. } => integer,
+                Kind::Float | Kind::Ptr if float.is_none() => return Err(shape("`T` must be a vector of integers")),
+                Kind::Float => float.ok_or(shape(not_int_or_float))?,
+                Kind::Ptr => return Err(shape(not_int_or_float)),
+            };
+            let wide_mul = op == SimdOp::Mul && matches!(kind(l.elem), Kind::Int { .. }) && l.stride > 4;
+            if let Some((vt, chunks)) = native_vec128_chunks(&l).filter(|_| !wide_mul) {
                 let out = temp(s, &l);
                 for c in 0..chunks {
                     let off = chunk_off(c);
@@ -367,9 +372,7 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
                 Kind::Float => Op::Fneg,
                 Kind::Ptr => return Err(shape(not_int_or_float)),
             };
-            if matches!(kind(l.elem), Kind::Int { .. })
-                && let Some((vt, chunks)) = native_vec128_chunks(&l)
-            {
+            if let Some((vt, chunks)) = native_vec128_chunks(&l).filter(|_| matches!(kind(l.elem), Kind::Int { .. })) {
                 let out = temp(s, &l);
                 for c in 0..chunks {
                     let off = chunk_off(c);
@@ -399,22 +402,23 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             }
             let (x, y) = (place(0)?, place(1)?);
             let k = kind(l.elem);
-            if let (Kind::Int { signed }, Some((vt, chunks)), Some((mt, m_chunks))) =
-                (k, native_vec128_chunks(&l), native_vec128_chunks(&m))
-                && chunks == m_chunks
-            {
-                let cond = match (op, signed) {
-                    (SimdOp::Eq, _) => IntCond::Eq,
-                    (SimdOp::Ne, _) => IntCond::Ne,
-                    (SimdOp::Lt, true) => IntCond::Slt,
-                    (SimdOp::Lt, false) => IntCond::Ult,
-                    (SimdOp::Le, true) => IntCond::Sle,
-                    (SimdOp::Le, false) => IntCond::Ule,
-                    (SimdOp::Gt, true) => IntCond::Sgt,
-                    (SimdOp::Gt, false) => IntCond::Ugt,
-                    (SimdOp::Ge, true) => IntCond::Sge,
-                    (_, _) => IntCond::Uge,
-                };
+            let vectors = native_vec128_chunks(&l).zip(native_vec128_chunks(&m))
+                .filter(|((_, n), (_, m))| n == m);
+            let (signed_cond, unsigned_cond, float_cond) = if op == SimdOp::Eq {
+                (IntCond::Eq, IntCond::Eq, FloatCond::Oeq)
+            } else if op == SimdOp::Ne {
+                (IntCond::Ne, IntCond::Ne, FloatCond::Une)
+            } else if op == SimdOp::Lt {
+                (IntCond::Slt, IntCond::Ult, FloatCond::Olt)
+            } else if op == SimdOp::Le {
+                (IntCond::Sle, IntCond::Ule, FloatCond::Ole)
+            } else if op == SimdOp::Gt {
+                (IntCond::Sgt, IntCond::Ugt, FloatCond::Ogt)
+            } else {
+                (IntCond::Sge, IntCond::Uge, FloatCond::Oge)
+            };
+            let cond = if matches!(k, Kind::Int { signed: true }) { signed_cond } else { unsigned_cond };
+            if let (Kind::Int { .. }, Some(((vt, chunks), (mt, _)))) = (k, vectors) {
                 let out = temp(s, &m);
                 for c in 0..chunks {
                     let off = chunk_off(c);
@@ -434,32 +438,8 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
                 let a = load(s, &l, x, i);
                 let b = load(s, &l, y, i);
                 let bit = match k {
-                    Kind::Int { signed } => {
-                        let cond = match (op, signed) {
-                            (SimdOp::Eq, _) => IntCond::Eq,
-                            (SimdOp::Ne, _) => IntCond::Ne,
-                            (SimdOp::Lt, true) => IntCond::Slt,
-                            (SimdOp::Lt, false) => IntCond::Ult,
-                            (SimdOp::Le, true) => IntCond::Sle,
-                            (SimdOp::Le, false) => IntCond::Ule,
-                            (SimdOp::Gt, true) => IntCond::Sgt,
-                            (SimdOp::Gt, false) => IntCond::Ugt,
-                            (SimdOp::Ge, true) => IntCond::Sge,
-                            (_, _) => IntCond::Uge,
-                        };
-                        s.b.icmp(cond, a, b)
-                    }
-                    Kind::Float => {
-                        let cond = match op {
-                            SimdOp::Eq => FloatCond::Oeq,
-                            SimdOp::Ne => FloatCond::Une,
-                            SimdOp::Lt => FloatCond::Olt,
-                            SimdOp::Le => FloatCond::Ole,
-                            SimdOp::Gt => FloatCond::Ogt,
-                            _ => FloatCond::Oge,
-                        };
-                        s.b.fcmp(cond, a, b)
-                    }
+                    Kind::Int { .. } => s.b.icmp(cond, a, b),
+                    Kind::Float => s.b.fcmp(float_cond, a, b),
                     Kind::Ptr => return Err(shape(not_int_or_float)),
                 };
                 let lane = s.b.select(Flags::NONE, bit, ones, zero);
@@ -526,10 +506,9 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
                 return Err(shape("`M` must be an integer vector with the same length as `T`"));
             }
             let (mask, yes, no) = (place(0)?, place(1)?, place(2)?);
-            if let (Some((mt, m_chunks)), Some((vt, chunks))) =
-                (native_vec128_chunks(&m), native_vec128_chunks(&l))
-                && chunks == m_chunks
-            {
+            let vectors = native_vec128_chunks(&l).zip(native_vec128_chunks(&m))
+                .filter(|((_, n), (_, m))| n == m);
+            if let Some(((vt, chunks), (mt, _))) = vectors {
                 let zero = s.b.iconst(mt.lane(), 0);
                 let zeros = s.b.convert(Op::Splat, Flags::NONE, mt, zero);
                 let out = temp(s, &l);
@@ -565,17 +544,14 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
         SimdOp::SelectBitmask => {
             let mt = ty(0)?;
             let l = lanes(s, ty(1)?)?;
-            let u8_mask = match s.node(mt) {
-                Some(PNode::Uint(_)) => true,
-                Some(PNode::Array(elem, _)) => s.node(elem) == Some(PNode::Uint(UintTy::U8)),
-                _ => false,
-            };
+            let u8_mask = matches!(s.node(mt), Some(PNode::Uint(_)))
+                || matches!(s.node(mt), Some(PNode::Array(elem, _)) if s.node(elem) == Some(PNode::Uint(UintTy::U8)));
             if !u8_mask {
                 return Err(shape("`M` must be an unsigned integer or array of `u8`"));
             }
             let id = s.layout(mt)?;
             let bytes = s.cx.layouts.get(id).size;
-            if bytes * 8 < l.count {
+            if bytes < l.count.div_ceil(8) {
                 return Err(shape("a mask of fewer bits than the vector's lanes (`M` must match `simd_bitmask`)"));
             }
             let (yes, no) = (place(1)?, place(2)?);
@@ -601,6 +577,16 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             Out::At(out)
         }
         // Every other row: one LIR vector operation (intrinsics/simd_vec.rs).
-        _ => return super::simd_vec::build(s, c, op),
+        SimdOp::Div | SimdOp::Rem | SimdOp::Shl | SimdOp::Shr | SimdOp::Cast | SimdOp::As
+        | SimdOp::Fabs | SimdOp::Fsqrt | SimdOp::Floor | SimdOp::Ceil | SimdOp::Round
+        | SimdOp::RoundTiesEven | SimdOp::Trunc | SimdOp::Fma | SimdOp::RelaxedFma
+        | SimdOp::MinimumNumberNsz | SimdOp::MaximumNumberNsz | SimdOp::Bswap | SimdOp::Bitreverse
+        | SimdOp::Ctlz | SimdOp::Ctpop | SimdOp::Cttz | SimdOp::SaturatingAdd | SimdOp::SaturatingSub
+        | SimdOp::Shuffle | SimdOp::ReduceAddOrdered | SimdOp::ReduceAddUnordered
+        | SimdOp::ReduceMulOrdered | SimdOp::ReduceMulUnordered | SimdOp::ReduceAll | SimdOp::ReduceAny
+        | SimdOp::ReduceMax | SimdOp::ReduceMin | SimdOp::ReduceAnd | SimdOp::ReduceOr | SimdOp::ReduceXor
+        | SimdOp::Bitmask | SimdOp::MaskedLoad | SimdOp::MaskedStore | SimdOp::Gather | SimdOp::Scatter => {
+            return super::simd_vec::build(s, c, op);
+        }
     })
 }

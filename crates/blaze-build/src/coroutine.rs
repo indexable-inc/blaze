@@ -109,12 +109,8 @@ pub fn identity(
 /// Ground type `ty` as a coroutine, or `None`: another type. (A future still named by its
 /// expression never reaches a ground table: `ground` refuses it.)
 pub fn coroutine_of(ground: PTys<'_>, ty: PTy) -> Option<CoroutineOf> {
-    match ground.node(ty).ok()? {
-        PNode::Coroutine { owner, ordinal, args } => {
-            Some(CoroutineOf { owner, owner_args: args, ordinal })
-        }
-        _ => None,
-    }
+    let PNode::Coroutine { owner, ordinal, args } = ground.node(ty).ok()? else { return None };
+    Some(CoroutineOf { owner, owner_args: args, ordinal })
 }
 
 pub(crate) enum Stage {
@@ -144,9 +140,9 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
     let output = checked
         .expr_ty
         .get(expr.ix())
-        .and_then(|&ty| match checked.types.view().node(ty).ok()? {
-            PNode::Future(_, output, _) => Some(output),
-            _ => None,
+        .and_then(|&ty| {
+            let PNode::Future(_, output, _) = checked.types.view().node(ty).ok()? else { return None };
+            Some(output)
         })
         .ok_or(BuildError::Unsupported {
             expr,
@@ -254,10 +250,13 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
                 }
             }
             for (pid, place) in air_view.places.iter().enumerate() {
-                if rest_bases[pid].is_none()
-                    && let Some(parent) = place.parent
-                {
-                    rest_bases[pid] = rest_bases[parent.index()];
+                if let Some(parent) = place.parent {
+                    let bad = || BuildError::Malformed { what: "a coroutine place outside the rest-base table" };
+                    let inherited = *rest_bases.get(parent.index()).ok_or_else(bad)?;
+                    let slot = rest_bases.get_mut(pid).ok_or_else(bad)?;
+                    if slot.is_none() {
+                        *slot = inherited;
+                    }
                 }
             }
         }
@@ -405,7 +404,7 @@ fn build_poll_entry<A: Allocator + Copy>(
     let state = match pin_pass {
         Pass::Scalar { ty: Ty::PTR, .. } if offset == 0 => receiver,
         Pass::Ref => builder.load(Ty::PTR, Flags::NONE, receiver, offset, MemAttrs::default()),
-        _ => {
+        Pass::Scalar { .. } | Pass::Ignore | Pass::Wide { .. } | Pass::Memory { .. } | Pass::Words { .. } | Pass::Hfa { .. } => {
             return Err(BuildError::UnsupportedSig {
                 what: "a Pin receiver outside the thin Rust poll ABI",
             });
@@ -431,7 +430,7 @@ fn build_poll_entry<A: Allocator + Copy>(
             let meta = builder.load(metadata, Flags::NONE, result, ptr_bytes, MemAttrs::default());
             builder.ret(&[data, meta]);
         }
-        _ => {
+        Pass::Memory { .. } | Pass::Words { .. } | Pass::Hfa { .. } => {
             return Err(BuildError::UnsupportedSig {
                 what: "a Poll result outside the scalar, wide, and indirect Rust ABI",
             });
@@ -541,10 +540,7 @@ pub fn coroutine_facts(
         let (&ret, inputs) = all
             .split_last()
             .ok_or(BuildError::Malformed { what: "an async closure signature with no output" })?;
-        let out_ty = match from.node(ret) {
-            Ok(PNode::Future(_, out, _)) => out,
-            _ => ret,
-        };
+        let out_ty = if let Ok(PNode::Future(_, out, _)) = from.node(ret) { out } else { ret };
         let output = crate::copy_written(from, out_ty, &params, body, out, scratch)?;
         let cap_env = crate::layout::environment(body, checked, e, &params, out, scratch)?;
         let env = if inputs.is_empty() {

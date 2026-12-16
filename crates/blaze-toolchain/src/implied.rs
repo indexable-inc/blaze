@@ -188,6 +188,8 @@ fn line_of(text: &str, at: usize) -> u32 {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tok<'t> {
     Ident(&'t str),
+    /// The name without `r#`, usable as an identifier but never a keyword.
+    Raw(&'t str),
     /// A plain or raw string literal with no escape in it: its text.
     Str(&'t str),
     /// Any other literal (an escaped, byte or C string, a character, a number) or a lifetime.
@@ -247,11 +249,11 @@ impl<'t> Lexer<'t> {
                                 depth -= 1;
                                 self.at += 2;
                             }
-                            _ => self.at += 1,
+                            (Some(_), _) => self.at += 1,
                         }
                     }
                 }
-                _ => return Ok(()),
+                (None, _) | (Some(_), _) => return Ok(()),
             }
         }
     }
@@ -385,7 +387,7 @@ impl<'t> Lexer<'t> {
                             while self.byte(self.at).is_some_and(ident_byte) {
                                 self.at += 1;
                             }
-                            Tok::Ident(&self.text[name..self.at])
+                            Tok::Raw(&self.text[name..self.at])
                         }
                         None => Tok::Ident(word),
                     },
@@ -437,7 +439,15 @@ pub type Cfg<'c> = &'c [(&'c str, Option<&'c str>)];
 enum Holds<'t> {
     Yes,
     No,
-    Unknown(ImpliedRefused<'t>),
+    Unknown(Undecided<'t>),
+}
+
+/// Retain the source offset until an edge actually needs this answer. Counting
+/// lines eagerly rescans the file prefix for every profile-gated item.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Undecided<'t> {
+    Profile(&'t str, &'t str, usize),
+    Predicate(&'t str, &'t str, usize),
 }
 
 impl<'t> Holds<'t> {
@@ -450,7 +460,7 @@ impl<'t> Holds<'t> {
         match (self, other) {
             (Holds::No, _) | (_, Holds::No) => Holds::No,
             (Holds::Unknown(e), _) | (_, Holds::Unknown(e)) => Holds::Unknown(e),
-            _ => Holds::Yes,
+            (Holds::Yes, Holds::Yes) => Holds::Yes,
         }
     }
 
@@ -459,7 +469,7 @@ impl<'t> Holds<'t> {
         match (self, other) {
             (Holds::Yes, _) | (_, Holds::Yes) => Holds::Yes,
             (Holds::Unknown(e), _) | (_, Holds::Unknown(e)) => Holds::Unknown(e),
-            _ => Holds::No,
+            (Holds::No, Holds::No) => Holds::No,
         }
     }
 
@@ -467,7 +477,7 @@ impl<'t> Holds<'t> {
         match self {
             Holds::Yes => Holds::No,
             Holds::No => Holds::Yes,
-            unknown => unknown,
+            Holds::Unknown(e) => Holds::Unknown(e),
         }
     }
 
@@ -476,14 +486,15 @@ impl<'t> Holds<'t> {
         match self {
             Holds::Yes => Ok(true),
             Holds::No => Ok(false),
-            Holds::Unknown(e) => Err(e),
+            Holds::Unknown(Undecided::Profile(name, text, at)) => Err(ImpliedRefused::ProfileAtom { name, line: line_of(text, at) }),
+            Holds::Unknown(Undecided::Predicate(name, text, at)) => Err(ImpliedRefused::UnknownPredicate { name, line: line_of(text, at) }),
         }
     }
 }
 
-fn atom<'t>(name: &'t str, value: Option<&str>, cfg: Cfg<'_>, text: &str, at: usize) -> Holds<'t> {
+fn atom<'t>(name: &'t str, value: Option<&str>, cfg: Cfg<'_>, text: &'t str, at: usize) -> Holds<'t> {
     if name == "debug_assertions" {
-        return Holds::Unknown(ImpliedRefused::ProfileAtom { name, line: line_of(text, at) });
+        return Holds::Unknown(Undecided::Profile(name, text, at));
     }
     Holds::of(cfg.iter().any(|(n, v)| *n == name && *v == value))
 }
@@ -513,7 +524,7 @@ fn holds<'t>(lx: &mut Lexer<'t>, cfg: Cfg<'_>) -> Result<Holds<'t>, ImpliedRefus
             return Err(ImpliedRefused::Predicate { why: "a cfg predicate cut short", line: lx.line(before) });
         };
         let value = match tok {
-            Tok::Ident(name) => {
+            Tok::Ident(name) | Tok::Raw(name) => {
                 let save = lx.at;
                 match lx.next()? {
                     Some((Tok::Open(b'('), open)) => {
@@ -528,7 +539,7 @@ fn holds<'t>(lx: &mut Lexer<'t>, cfg: Cfg<'_>) -> Result<Holds<'t>, ImpliedRefus
                             }
                         };
                         if !matches!(name, "all" | "any" | "not") {
-                            Holds::Unknown(ImpliedRefused::UnknownPredicate { name, line: lx.line(at) })
+                            Holds::Unknown(Undecided::Predicate(name, lx.text, at))
                         } else {
                             if depth == MAX_DEPTH {
                                 return Err(ImpliedRefused::TooDeep { line: lx.line(at) });
@@ -540,11 +551,15 @@ fn holds<'t>(lx: &mut Lexer<'t>, cfg: Cfg<'_>) -> Result<Holds<'t>, ImpliedRefus
                     }
                     Some((Tok::Punct(b'='), _)) => match lx.next()? {
                         Some((Tok::Str(value), _)) => atom(name, Some(value), cfg, lx.text, at),
-                        _ => return Err(ImpliedRefused::ValueForm { line: lx.line(at) }),
+                        Some(_) | None => return Err(ImpliedRefused::ValueForm { line: lx.line(at) }),
                     },
-                    _ => {
+                    Some(_) | None => {
                         lx.at = save;
-                        atom(name, None, cfg, lx.text, at)
+                        match name {
+                            "true" if matches!(tok, Tok::Ident(_)) => Holds::Yes,
+                            "false" if matches!(tok, Tok::Ident(_)) => Holds::No,
+                            _ => atom(name, None, cfg, lx.text, at),
+                        }
                     }
                 }
             }
@@ -557,7 +572,9 @@ fn holds<'t>(lx: &mut Lexer<'t>, cfg: Cfg<'_>) -> Result<Holds<'t>, ImpliedRefus
                 }
                 acc
             }
-            _ => return Err(ImpliedRefused::Predicate { why: "a token no cfg predicate holds", line: lx.line(at) }),
+            Tok::Str(_) | Tok::Lit | Tok::Punct(_) | Tok::Open(_) | Tok::Close(_) => {
+                return Err(ImpliedRefused::Predicate { why: "a token no cfg predicate holds", line: lx.line(at) });
+            }
         };
         if depth == 0 {
             return Ok(value);
@@ -574,7 +591,7 @@ fn holds<'t>(lx: &mut Lexer<'t>, cfg: Cfg<'_>) -> Result<Holds<'t>, ImpliedRefus
 
 /// The attributes inside a `cfg_attr(pred, a, b, ..)` whose `(` was just read: `pred`'s
 /// start, and the ranges of `a`, `b`, .. pushed onto `out`; `lx` is left past the `)`.
-fn cfg_attr_parts<'t>(lx: &mut Lexer<'t>, out: &mut Ranges) -> Result<usize, ImpliedRefused<'t>> {
+fn cfg_attr_parts<'t>(lx: &mut Lexer<'t>, out: &mut Ranges, child_depth: usize) -> Result<usize, ImpliedRefused<'t>> {
     let pred = lx.at;
     let mut depth = 0u32;
     // Past the predicate, to its depth-0 comma.
@@ -596,12 +613,12 @@ fn cfg_attr_parts<'t>(lx: &mut Lexer<'t>, out: &mut Ranges) -> Result<usize, Imp
             None => return Err(ImpliedRefused::Unclosed { what: "`cfg_attr`", line: lx.line(pred) }),
             Some((Tok::Open(_), _)) => depth += 1,
             Some((Tok::Close(_), at)) if depth == 0 => {
-                out.push((start, at), lx.text, at)?;
+                out.push((start, at), child_depth, lx.text, at)?;
                 return Ok(pred);
             }
             Some((Tok::Close(_), _)) => depth -= 1,
             Some((Tok::Punct(b','), at)) if depth == 0 => {
-                out.push((start, at), lx.text, at)?;
+                out.push((start, at), child_depth, lx.text, at)?;
                 start = lx.at;
             }
             Some(_) => {}
@@ -611,25 +628,25 @@ fn cfg_attr_parts<'t>(lx: &mut Lexer<'t>, out: &mut Ranges) -> Result<usize, Imp
 
 /// A bounded work list of attribute ranges.
 struct Ranges {
-    items: [(usize, usize); MAX_DEPTH],
+    items: [((usize, usize), usize); MAX_DEPTH],
     len: usize,
 }
 
 impl Ranges {
     fn new() -> Ranges {
-        Ranges { items: [(0, 0); MAX_DEPTH], len: 0 }
+        Ranges { items: [((0, 0), 0); MAX_DEPTH], len: 0 }
     }
 
-    fn push<'t>(&mut self, range: (usize, usize), text: &str, at: usize) -> Result<(), ImpliedRefused<'t>> {
+    fn push<'t>(&mut self, range: (usize, usize), depth: usize, text: &str, at: usize) -> Result<(), ImpliedRefused<'t>> {
         if self.len == MAX_DEPTH {
             return Err(ImpliedRefused::TooDeep { line: line_of(text, at) });
         }
-        self.items[self.len] = range;
+        self.items[self.len] = (range, depth);
         self.len += 1;
         Ok(())
     }
 
-    fn pop(&mut self) -> Option<(usize, usize)> {
+    fn pop(&mut self) -> Option<((usize, usize), usize)> {
         self.len = self.len.checked_sub(1)?;
         Some(self.items[self.len])
     }
@@ -638,7 +655,7 @@ impl Ranges {
 /// The first word of the attribute at `range` (`None` for an empty one or a path).
 fn word_of<'t>(text: &'t str, range: (usize, usize)) -> Result<Option<(&'t str, Lexer<'t>)>, ImpliedRefused<'t>> {
     let mut lx = Lexer { text, at: range.0, end: range.1 };
-    let Some((Tok::Ident(word), _)) = lx.next()? else { return Ok(None) };
+    let Some((Tok::Ident(word) | Tok::Raw(word), _)) = lx.next()? else { return Ok(None) };
     let mut after = lx;
     if let Some((Tok::Punct(b':'), _)) = after.next()? {
         return Ok(None);
@@ -658,8 +675,10 @@ fn expand<'t>(
     mut each: impl FnMut(&'t str, Lexer<'t>) -> Result<(), ImpliedRefused<'t>>,
 ) -> Result<(), ImpliedRefused<'t>> {
     let mut work = Ranges::new();
-    work.push(range, text, range.0)?;
-    while let Some(range) = work.pop() {
+    work.push(range, 0, text, range.0)?;
+    // Pending work alone cannot bound a single-child chain. Track depth
+    // per entry so independent siblings do not consume each other's limit.
+    while let Some((range, depth)) = work.pop() {
         let Some((word, mut lx)) = word_of(text, range)? else { continue };
         if word != "cfg_attr" {
             if relevant(word) {
@@ -667,20 +686,23 @@ fn expand<'t>(
             }
             continue;
         }
+        if depth == MAX_DEPTH {
+            return Err(ImpliedRefused::TooDeep { line: lx.line(range.0) });
+        }
         let Some((Tok::Open(b'('), _)) = lx.next()? else { continue };
         let mut parts = Ranges::new();
-        let pred = cfg_attr_parts(&mut lx, &mut parts)?;
+        let pred = cfg_attr_parts(&mut lx, &mut parts, depth + 1)?;
         let mut any = false;
-        for part in &parts.items[..parts.len] {
-            any |= word_of(text, *part)?.is_some_and(|(w, _)| w == "cfg_attr" || relevant(w));
+        for &(part, _) in &parts.items[..parts.len] {
+            any |= word_of(text, part)?.is_some_and(|(w, _)| w == "cfg_attr" || relevant(w));
         }
         if !any {
             continue;
         }
         let mut p = Lexer { text, at: pred, end: range.1 };
         if predicate(&mut p, cfg)? {
-            for part in &parts.items[..parts.len] {
-                work.push(*part, text, part.0)?;
+            for &(part, child_depth) in &parts.items[..parts.len] {
+                work.push(part, child_depth, text, part.0)?;
             }
         }
     }
@@ -690,7 +712,7 @@ fn expand<'t>(
 /// The sysroot facts of a crate whose root file is `root` (its path in the crate's pack), every
 /// module file read by its pack path through `read` (`None`: no UTF-8 file there), under the
 /// unit's `cfg` (the target's atoms and `feature = ".."` per feature on). A work list of
-/// files, each read once; no recursion.
+/// files, each scanned once per child-directory context; no recursion.
 pub fn crate_facts<'t, 'a>(root: &str, read: impl Fn(&str) -> Option<&'t str>, cfg: Cfg<'_>, alloc: Alloc<'a>) -> Result<RootFacts, CrateRefused<'t, 'a>> {
     with alloc = alloc { scan_crate(root, read, cfg) }
 }
@@ -711,16 +733,21 @@ using alloc: Alloc<'a> {
     let mut files = LinearGuard::new(Vec::with_capacity(1), release);
     let mut found = LinearGuard::new(Vec::new(), release);
     // The queue and the index share each path. Preserve first-discovery order for diagnostics.
-    let mut seen = LinearGuard::new(BTreeSet::new(), move |mut paths: BTreeSet<ThinStr>| {
+    // A file reached both as `mod x;` and by `#[path = "x.rs"]` has
+    // different children in those contexts, even though the bytes coincide.
+    let release_index = move |mut paths: BTreeSet<ThinStr>| {
         with alloc = alloc {
             while let Some(path) = paths.pop_first() {
                 path.drop_with(alloc);
             }
         }
         paths.drop_with(alloc);
-    });
+    };
+    let mut owned_paths = LinearGuard::new(BTreeSet::new(), release_index);
+    let mut stem_paths = LinearGuard::new(BTreeSet::new(), release_index);
     files.push(Found { path: ThinStr::from_str(root), owned: true, live: Holds::Yes });
-    remember(&mut seen, &files[0].path);
+    remember(&mut owned_paths, &files[0].path);
+    let mut unique_files = 1;
     let mut facts = RootFacts { sysroot: ImplicitSysroot::Std, extern_core: false, extern_alloc: false, extern_std: false };
     let mut dir = LinearGuard::new(Vec::new(), move |v: Vec<u8>| v.drop_with(alloc));
     let mut next = 0;
@@ -754,13 +781,17 @@ using alloc: Alloc<'a> {
         found.reverse();
         while let Some(file) = found.pop() {
             let file = LinearGuard::new(file, move |f: Found<'t>| f.path.drop_with(alloc));
+            let (seen, other) = if file.owned { (&mut owned_paths, &stem_paths) } else { (&mut stem_paths, &owned_paths) };
             if seen.contains(file.path.as_str()) {
                 continue;
             }
-            if files.len() == MAX_FILES {
-                return Err(refused(files[at].path.as_str(), ImpliedRefused::TooManyFiles));
+            if !other.contains(file.path.as_str()) {
+                if unique_files == MAX_FILES {
+                    return Err(refused(files[at].path.as_str(), ImpliedRefused::TooManyFiles));
+                }
+                unique_files += 1;
             }
-            remember(&mut seen, &file.path);
+            remember(seen, &file.path);
             files.reserve(1);
             files.push(LinearGuard::dismiss(file));
         }
@@ -846,7 +877,18 @@ fn scan_file<'t>(
     // The outer attributes read since the last item or statement ended: whether their `cfg`s
     // hold, and the `#[path]` among them.
     let mut pending_live = Holds::Yes;
-    let mut pending_path: Option<&'t str> = None;
+    let mut pending_path: Option<Lexer<'t>> = None;
+    // Only a simple path starting immediately after the outer attributes can
+    // introduce a macro item. A macro in a signature belongs to that item.
+    #[derive(Clone, Copy)]
+    enum Prefix {
+        Start,
+        Segment,
+        Colon,
+        Separator,
+        Other,
+    }
+    let mut prefix = Prefix::Start;
     // `(` and `[` open inside the innermost brace.
     let mut group = 0u32;
     let mut inline = 0u32;
@@ -856,6 +898,15 @@ fn scan_file<'t>(
         // Count only on refusal. Counting on every module would rescan each prefix.
         let line = || line_of(text, at);
         let live = braces.last().map_or(file_live, |b| b.live).and(pending_live);
+        prefix = match tok {
+            Tok::Punct(b'#') if matches!(prefix, Prefix::Start) => Prefix::Start,
+            Tok::Ident(_) | Tok::Raw(_) if matches!(prefix, Prefix::Start | Prefix::Separator) => Prefix::Segment,
+            Tok::Punct(b':') if matches!(prefix, Prefix::Start | Prefix::Segment) => Prefix::Colon,
+            Tok::Punct(b':') if matches!(prefix, Prefix::Colon) => Prefix::Separator,
+            Tok::Open(b'{') | Tok::Close(b'}') => Prefix::Start,
+            Tok::Punct(b';' | b',') if group == 0 => Prefix::Start,
+            Tok::Ident(_) | Tok::Raw(_) | Tok::Punct(_) | Tok::Open(_) | Tok::Close(_) | Tok::Str(_) | Tok::Lit => Prefix::Other,
+        };
         match tok {
             Tok::Punct(b'#') => {
                 let save = lx.at;
@@ -873,10 +924,8 @@ fn scan_file<'t>(
                 expand(text, range, cfg, |w| matches!(w, "cfg" | "path"), |word, mut rest| {
                     let at_rest = rest.at;
                     if word == "path" {
-                        match (rest.next()?, rest.next()?) {
-                            (Some((Tok::Punct(b'='), _)), Some((Tok::Str(p), _))) => path = Some(p),
-                            _ => return Err(ImpliedRefused::ModulePath { line: rest.line(at_rest) }),
-                        }
+                        // A later cfg can still disable the module.
+                        path = Some(rest);
                         return Ok(());
                     }
                     let Some((Tok::Open(b'('), _)) = rest.next()? else {
@@ -899,37 +948,50 @@ fn scan_file<'t>(
             }
             Tok::Ident("mod") if group == 0 => {
                 let save = lx.at;
-                let (Some((Tok::Ident(name), _)), Some((after, _))) = (lx.next()?, lx.next()?) else {
+                let (Some((Tok::Ident(name) | Tok::Raw(name), _)), Some((after, _))) = (lx.next()?, lx.next()?) else {
                     lx.at = save;
                     continue;
+                };
+                let path = match pending_path {
+                    Some(mut rest) if live != Holds::No => {
+                        let at_rest = rest.at;
+                        match (rest.next()?, rest.next()?) {
+                            (Some((Tok::Punct(b'='), _)), Some((Tok::Str(p), _)))
+                                if !p.is_empty() && !p.starts_with('/') && !p.contains('\\') && !p.contains(':') && !p.contains('\0') => Some(p),
+                            (None, _) | (Some(_), _) => return Err(ImpliedRefused::ModulePath { line: rest.line(at_rest) }),
+                        }
+                    }
+                    Some(_) | None => None,
                 };
                 match after {
                     Tok::Punct(b';') => {
                         if live != Holds::No {
                             let base: &[u8] = if inline == 0 { parent } else { &dir[..] };
-                            let owned = module_file(name, pending_path, base, &dir[..], read, (&mut candidate, &mut path_buf), line)?;
+                            let owned = module_file(name, path, base, &dir[..], read, (&mut candidate, &mut path_buf), line)?;
                             found.reserve(1);
                             let path = ThinStr::from_str(core::str::from_utf8(&path_buf).expect("joined UTF-8 module path"));
                             found.push(Found { path, owned, live });
                         }
+                        prefix = Prefix::Start;
                         pending_live = Holds::Yes;
                         pending_path = None;
                     }
                     Tok::Open(b'{') => {
                         braces.push(Brace { live, dir_len: dir.len(), group, module: true });
-                        push_segment(dir, pending_path.unwrap_or(name).as_bytes());
+                        push_segment(dir, path.unwrap_or(name).as_bytes());
                         inline += 1;
                         group = 0;
+                        prefix = Prefix::Start;
                         pending_live = Holds::Yes;
                         pending_path = None;
                     }
-                    _ => lx.at = save,
+                    Tok::Ident(_) | Tok::Raw(_) | Tok::Str(_) | Tok::Lit | Tok::Punct(_) | Tok::Open(_) | Tok::Close(_) => lx.at = save,
                 }
             }
             Tok::Ident("extern") => {
                 let save = lx.at;
                 match (lx.next()?, lx.next()?) {
-                    (Some((Tok::Ident("crate"), _)), Some((Tok::Ident(name), _))) => {
+                    (Some((Tok::Ident("crate"), _)), Some((Tok::Ident(name) | Tok::Raw(name), _))) => {
                         let slot = match name {
                             "core" => Some(&mut facts.extern_core),
                             "alloc" => Some(&mut facts.extern_alloc),
@@ -940,14 +1002,14 @@ fn scan_file<'t>(
                             *slot |= live.known()?;
                         }
                     }
-                    _ => lx.at = save,
+                    (None, _) | (Some(_), _) => lx.at = save,
                 }
             }
             // A `macro` item (decl_macro): its rules are no items.
             Tok::Ident("macro") if group == 0 => {
                 let save = lx.at;
                 let mut probe = lx;
-                if let Some((Tok::Ident(_), _)) = probe.next()? {
+                if let Some((Tok::Ident(_) | Tok::Raw(_), _)) = probe.next()? {
                     let mut skipped = false;
                     for _ in 0..2 {
                         let mut more = probe;
@@ -957,11 +1019,14 @@ fn scan_file<'t>(
                                 probe = more;
                                 skipped = true;
                             }
-                            _ => break,
+                            Some(_) | None => break,
                         }
                     }
                     if skipped {
                         lx = probe;
+                        prefix = Prefix::Start;
+                        pending_live = Holds::Yes;
+                        pending_path = None;
                         continue;
                     }
                 }
@@ -969,18 +1034,27 @@ fn scan_file<'t>(
             }
             // A macro call or `macro_rules!` body: its tokens are no items (see the module's
             // documentation for what an expansion writes).
-            Tok::Ident(_) => {
+            Tok::Ident("if" | "while" | "return" | "break" | "yield" | "else" | "match" | "in") => {}
+            Tok::Ident(_) | Tok::Raw(_) => {
                 let save = lx.at;
                 let mut probe = lx;
                 if matches!(probe.next()?, Some((Tok::Punct(b'!'), _))) {
                     let mut body = probe;
                     let mut opened = body.next()?;
-                    if let Some((Tok::Ident(_), _)) = opened {
+                    if matches!(tok, Tok::Ident("macro_rules")) && matches!(opened, Some((Tok::Ident(_) | Tok::Raw(_), _))) {
                         opened = body.next()?;
                     }
-                    if let Some((Tok::Open(_), open)) = opened {
+                    if let Some((Tok::Open(delimiter), open)) = opened {
                         body.group(open)?;
                         lx = body;
+                        // A braced macro item has no terminating semicolon.
+                        if delimiter == b'{' && group == 0 && matches!(prefix, Prefix::Segment) {
+                            prefix = Prefix::Start;
+                            pending_live = Holds::Yes;
+                            pending_path = None;
+                        } else {
+                            prefix = Prefix::Other;
+                        }
                         continue;
                     }
                 }
@@ -1012,8 +1086,11 @@ fn scan_file<'t>(
                 pending_live = Holds::Yes;
                 pending_path = None;
             }
-            _ => {}
+            Tok::Punct(_) | Tok::Str(_) | Tok::Lit => {}
         }
+    }
+    if !braces.is_empty() || group != 0 {
+        return Err(ImpliedRefused::Unclosed { what: "bracket", line: lx.line(lx.at) });
     }
     Ok(())
 }
@@ -1030,27 +1107,30 @@ fn module_file<'t>(
     (scratch, out): (&mut Vec<u8>, &mut Vec<u8>),
     line: impl Fn() -> u32,
 ) -> Result<bool, ImpliedRefused<'t>> using alloc: Alloc<'_> {
-    let exists = |p: &[u8]| core::str::from_utf8(p).ok().and_then(read).is_some();
+    let exists = |p: &[u8]| {
+        core::str::from_utf8(p)
+            .map(|path| read(path).is_some())
+            .map_err(|_| ImpliedRefused::ModulePath { line: line() })
+    };
     out.clear();
     if let Some(path) = path {
         scratch.clear();
         scratch.extend_from_slice(base);
         push_segment(scratch, path.as_bytes());
         normalized(scratch, out).ok_or_else(|| ImpliedRefused::ModulePath { line: line() })?;
-        if !exists(out) {
+        if !exists(out)? {
             return Err(ImpliedRefused::ModuleFile { name, line: line() });
         }
         return Ok(true);
     }
-    scratch.clear();
-    scratch.extend_from_slice(dir);
+    normalized(dir, scratch).ok_or_else(|| ImpliedRefused::ModulePath { line: line() })?;
     push_segment(scratch, name.as_bytes());
     let stem = scratch.len();
     scratch.extend_from_slice(b".rs");
-    let flat = exists(scratch);
+    let flat = exists(scratch)?;
     scratch.truncate(stem);
     scratch.extend_from_slice(b"/mod.rs");
-    let nested = exists(scratch);
+    let nested = exists(scratch)?;
     match (flat, nested) {
         (true, true) => Err(ImpliedRefused::TwoModuleFiles { name, line: line() }),
         (false, false) => Err(ImpliedRefused::ModuleFile { name, line: line() }),
@@ -1067,8 +1147,8 @@ fn module_file<'t>(
     }
 }
 
-/// A crate root's inner attributes, before its first item: its sysroot, and where its items
-/// start.
+/// Read the root's sysroot and keep the inner attributes for the item scan,
+/// where a crate-level `#![cfg]` controls the liveness of every item.
 fn root_inner<'t>(text: &'t str, cfg: Cfg<'_>) -> Result<(ImplicitSysroot, usize), ImpliedRefused<'t>> {
     let mut at = 0;
     if text.starts_with('\u{feff}') {
@@ -1085,14 +1165,13 @@ fn root_inner<'t>(text: &'t str, cfg: Cfg<'_>) -> Result<(ImplicitSysroot, usize
             }
         }
     }
+    let start = lx.at;
     let (mut no_std, mut no_core) = (false, false);
     // The inner attributes, before the first item.
     loop {
-        let save = lx.at;
         let inner = matches!(lx.next()?, Some((Tok::Punct(b'#'), _))) && matches!(lx.next()?, Some((Tok::Punct(b'!'), _)));
         let open = if inner { lx.next()? } else { None };
         let Some((Tok::Open(b'['), open)) = open else {
-            lx.at = save;
             break;
         };
         let range = lx.group(open)?;
@@ -1114,7 +1193,7 @@ fn root_inner<'t>(text: &'t str, cfg: Cfg<'_>) -> Result<(ImplicitSysroot, usize
     } else {
         ImplicitSysroot::Std
     };
-    Ok((sysroot, lx.at))
+    Ok((sysroot, start))
 }
 
 /// The toolchain's sysroot units of one target and side, by index in its unit list.
@@ -1195,6 +1274,81 @@ mod tests {
         let read = |p: &str| files.iter().find(|(path, _)| *path == p).map(|(_, text)| *text);
         let heap = blaze_own::testing::heap().alloc();
         crate_facts(files[0].0, read, cfg, heap)
+    }
+
+    #[test]
+    fn disabled_module_skips_path_validation() {
+        for source in [
+            r#"#[cfg(false)] #[path = r"win\shim.rs"] mod shim; extern crate alloc;"#,
+            r#"#[path = r"win\shim.rs"] #[cfg(false)] mod shim; extern crate alloc;"#,
+        ] {
+            assert!(of(source).extern_alloc);
+        }
+        assert_eq!(root_facts(r#"#[path = r"win\shim.rs"] mod shim;"#, MAC), Err(ImpliedRefused::ModulePath { line: 1 }));
+    }
+
+    #[test]
+    fn raw_keyword_macro_skips_its_input() {
+        assert!(of("r#if! { mod missing; } extern crate alloc;").extern_alloc);
+    }
+
+    #[test]
+    fn braced_return_type_macro_keeps_function_cfg() {
+        let facts = of("#![no_std] #[cfg(false)] fn f() -> ty!{} { extern crate std; }");
+        assert!(!facts.extern_std);
+        assert!(of("#![no_std] #[cfg(false)] crate::x!{} extern crate std;").extern_std);
+    }
+
+    #[test]
+    fn root_cfg_and_macro_item_boundaries_control_edges() {
+        let off = of("#![no_std] #![cfg_attr(unix, cfg(windows))] mod missing; extern crate std;");
+        assert!(!off.extern_std);
+        let live = of("#![no_std] #[cfg(false)] macro_rules! x { () => {} } #[cfg(true)] extern crate std;");
+        assert!(live.extern_std);
+        assert!(of("#![no_std] #[cfg(windows)] x! {} extern crate alloc;").extern_alloc);
+        assert!(of("#![no_std] fn f(ok: bool) { if !ok { extern crate std; } }").extern_std);
+        assert!(matches!(root_facts("mod x { extern crate std;", MAC), Err(ImpliedRefused::Unclosed { .. })));
+        assert!(matches!(root_facts("fn f(", MAC), Err(ImpliedRefused::Unclosed { .. })));
+    }
+
+    #[test]
+    fn module_identity_includes_child_directory() {
+        for root in [
+            r#"mod x; #[path = "x.rs"] mod alias;"#,
+            r#"#[path = "x.rs"] mod alias; mod x;"#,
+        ] {
+            let files = [
+                ("lib.rs", root),
+                ("x.rs", "mod child;"),
+                ("x/child.rs", "extern crate alloc;"),
+                ("child.rs", "extern crate std;"),
+            ];
+            let facts = files_of(&files, MAC).expect("both child directories");
+            assert!(facts.extern_alloc && facts.extern_std);
+        }
+        let files = [("lib.rs", r#"#[path = "./nested"] mod m { mod x; }"#), ("nested/x.rs", "extern crate alloc;")];
+        assert!(files_of(&files, MAC).expect("normalized").extern_alloc);
+        for bad in [r#"#[path = "/x.rs"] mod x;"#, r#"#[path = ".."] mod m { mod x; }"#] {
+            assert_eq!(root_facts(bad, MAC), Err(ImpliedRefused::ModulePath { line: 1 }));
+        }
+    }
+
+    #[test]
+    fn nested_single_child_cfg_attr_is_bounded() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut source = String::from_str("#![");
+            for _ in 0..=MAX_DEPTH {
+                source.push_str("cfg_attr(unix,");
+            }
+            source.push_str("no_std");
+            for _ in 0..=MAX_DEPTH {
+                source.push_str(")");
+            }
+            source.push_str("]");
+            assert_eq!(root_facts(source.as_str(), MAC), Err(ImpliedRefused::TooDeep { line: 1 }));
+            source.drop_with(alloc);
+        }
     }
 
     #[test]

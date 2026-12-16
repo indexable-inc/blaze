@@ -90,7 +90,7 @@ fn derive_world(member: bool, macro_side: bool) -> World<'static> {
         unit(lock, "derive", UnitKind::ProcMacro, true, &[("toks", 1)]),
         unit(lock, "app", UnitKind::Lib, false, &[("toks", 0), ("derive", 2)]),
     ]);
-    let made = crate::fixture::pack(&[("src/lib.rs", "pub struct TokenStream;\npub struct Expr;\n")], a());
+    let made = crate::fixture::registry_pack(&[("src/lib.rs", "pub struct TokenStream;\npub struct Expr;\n")], a());
     let pack: &'static [u8] = StdBox::leak(made.into_boxed_slice());
     let members: &'static [&'static str] = if member { &["app", "derive"] } else { &["app"] };
     let mut places = Placed { lock, members, pack };
@@ -268,4 +268,23 @@ fn a_registry_proc_macro_asked_as_macro_side_is_the_real_refusal() {
     write!(words, "{refused}").expect("words");
     assert!(words.contains("the bodies of `derive` are checked on the Macro side, and the edge `derive` -> `proc_macro` reaches `proc_macro` of the other side"), "{}", words.as_str());
     std::println!("macro scope (cause): {}", words.as_str());
+}
+
+#[test]
+fn shelf_keys_frame_corrections_and_empty_phases() {
+    use crate::lib_features_record::{Phase, features_key};
+    use blaze_build_script::probe_ask::Needs;
+    use blaze_id::ContentId;
+
+    let mut w = derive_world(true, true);
+    let key = |world: &World<'static>, phases: &[Phase<'_>]| {
+        features_key(world, phases, TRIPLE, ContentId([0; 32]), a()).expect("shelf key")
+    };
+    let empty = key(&w, &[]);
+    w.texts.corrected = &[(1, "corrected", "core")];
+    let corrected = key(&w, &[]);
+    assert_ne!(empty, corrected);
+    assert_ne!(corrected, key(&w, &[Phase { needs: Needs::Core, crates: GuardedVec::new_in(a()) }]));
+    w.texts.corrected = &[(1, "corrected", "core"), (1, "core", "corrected")];
+    assert_ne!(corrected, key(&w, &[]));
 }

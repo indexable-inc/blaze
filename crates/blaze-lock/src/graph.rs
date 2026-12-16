@@ -4,7 +4,7 @@
 //! (the thread mark its acquire stamped) into the caller's memory, for
 //! [`super::stall::analyze_in`] when a wait passes its threshold.
 //!
-//! Only slow paths touch it: an uncontended lock never registers.
+//! An uncontended lock never registers or locks the registry.
 //!
 //! A driver, not a core: the registry is process state (`WAITS`, a static page-backed vector,
 //! and the thread's mark in a thread-local), because a wait registers from inside a lock's
@@ -14,8 +14,7 @@ use core::{
     alloc::Allocator,
     cell::Cell,
     panic::Location,
-    ptr,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 use blaze_own::AllocFailure;
@@ -26,42 +25,96 @@ use super::{
     stall::{Blocked, WaitRow},
 };
 
-/// One registered wait: its row, and for a lock the holder stamp to read at a snapshot.
 struct Entry {
-    token: u64,
+    token: usize,
     row: WaitRow,
-    /// The lock's holder stamp (`Meta::owner`), for a wait on a lock.
-    owner: Option<Owner>,
+    owner: Option<usize>,
 }
 
-/// A pointer to a lock's holder stamp. The lock outlives the entry: a waiter borrows the lock
-/// for as long as it waits, and drops its [`Registered`] (which takes the entry out under
-/// [`WAITS`]) before that borrow ends; [`snapshot_into`] reads the stamp only under [`WAITS`].
-struct Owner(*const AtomicU64);
+// Dense rows for snapshots, stable tokens for O(1) removal. Free cells link
+// to the next free index. All indices and cells are protected by WAITS.
+const END: usize = usize::MAX;
+struct Registry {
+    rows: PageVec<Entry>,
+    positions: PageVec<Cell<usize>>,
+    free: usize,
+    owners: PageVec<Cell<Result<u64, usize>>>,
+    free_owner: usize,
+}
 
-// SAFETY: the pointee is an atomic, read only while the entry is in `WAITS` (see `Owner`).
-#[expect(unsafe_code, reason = "a holder stamp read across threads under the registry's lock")]
-unsafe impl Send for Owner {}
+impl Registry {
+    fn insert(&mut self, row: WaitRow, owner: Option<usize>) -> Registered {
+        let token = if self.free == END {
+            self.positions.push(Cell::new(END));
+            self.positions.len() - 1
+        } else {
+            self.free
+        };
+        let at = self.rows.len();
+        self.rows.push(Entry { token, row, owner });
+        self.free = self.positions.at(token).replace(at);
+        Registered(token)
+    }
 
-impl Owner {
-    #[expect(unsafe_code, reason = "see `Owner`")]
-    fn load(&self) -> u64 {
-        // SAFETY: see `Owner`: the entry holding this is in `WAITS`, whose lock the caller
-        // holds, so the lock (and its stamp) is still borrowed by its waiter.
-        unsafe { &*self.0 }.load(Ordering::Relaxed)
+    fn remove(&mut self, at: usize) {
+        let removed = self.rows.swap_remove(at);
+        if let Some(moved) = self.rows.as_slice().get(at) {
+            self.positions.at(moved.token).set(at);
+        }
+        self.positions.at(removed.token).set(self.free);
+        self.free = removed.token;
     }
 }
 
-/// Every wait in progress. A raw lock of the lock module's own, touched only on slow paths and
-/// by the watchdog, which records nothing of itself (it is the registry); its own wait has no
-/// row, so registering never registers.
-#[expect(
-    blaze::process_static,
-    reason = "the waits in progress, each removed as it ends: bounded by the threads waiting at once"
-)]
-static WAITS: super::raw::Mutex<PageVec<Entry>> = super::raw::Mutex::new(PageVec::new());
+#[expect(blaze::process_static, reason = "active waits and their locks' holder stamps")]
+static WAITS: super::raw::Mutex<Registry> = super::raw::Mutex::new(Registry {
+    rows: PageVec::new(),
+    positions: PageVec::new(),
+    free: END,
+    owners: PageVec::new(),
+    free_owner: END,
+});
 
-static NEXT: AtomicU64 = AtomicU64::new(1);
+/// A live holder stamp belongs to the registry, never to a borrowed address.
+/// Only a lock that has had a profiled waiter gets a slot.
+pub(super) struct Owner(AtomicUsize);
+
+impl Owner {
+    pub(super) const fn new() -> Self {
+        Self(AtomicUsize::new(END))
+    }
+
+    pub(super) fn publish(&self, meta: &super::Meta, value: u64) {
+        // Paired with register_lock: either it sees this stamp, or we see
+        // its index and update the shared cell before releasing the lock.
+        meta.owner.store(value, Ordering::SeqCst);
+        if meta.waiting.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let index = self.0.load(Ordering::SeqCst);
+        if index != END {
+            WAITS.lock().owners.at(index).set(Ok(value));
+        }
+    }
+
+    pub(super) fn retire(&mut self, forgotten: bool) {
+        let index = *self.0.get_mut();
+        if index == END {
+            return;
+        }
+        let mut waits = WAITS.lock();
+        // Exclusive access proves any remaining Queued was forgotten.
+        if forgotten {
+            for at in (0..waits.rows.len()).rev() {
+                if waits.rows.at(at).owner == Some(index) {
+                    waits.remove(at);
+                }
+            }
+        }
+        waits.owners.at(index).set(Err(waits.free_owner));
+        waits.free_owner = index;
+    }
+}
 
 #[cfg(target_thread_local)]
 #[thread_local]
@@ -105,19 +158,19 @@ pub fn set_thread_mark(mark: u64) {
 }
 
 /// A registered wait, removed when it drops.
-pub struct Registered(u64);
+pub struct Registered(usize);
 
 impl Drop for Registered {
     fn drop(&mut self) {
         let mut waits = WAITS.lock();
-        if let Some(i) = waits.iter().position(|it| it.token == self.0) {
-            let _ = waits.swap_remove(i);
-        }
+        let at = waits.positions.at(self.0).get();
+        waits.remove(at);
     }
 }
 
 /// Registers the calling thread's wait on `on` from `since_ns`, ending by itself at
-/// `deadline_ns` if it has one (both on the probe's clock).
+/// `deadline_ns` if it has one (both on the probe's clock). A supplied owner is sampled
+/// here, since its borrow ends when this function returns.
 pub fn register(
     on: Blocked,
     span: u64,
@@ -126,11 +179,26 @@ pub fn register(
     site: Option<&'static Location<'static>>,
     owner: Option<&AtomicU64>,
 ) -> Registered {
-    let token = NEXT.fetch_add(1, Ordering::Relaxed);
-    let row =
-        WaitRow { thread: thread_mark(), span, since_ns, deadline_ns, on, holder: None, site };
-    WAITS.lock().push(Entry { token, row, owner: owner.map(|it| Owner(ptr::from_ref(it))) });
-    Registered(token)
+    let holder = owner.map(|it| it.load(Ordering::Relaxed));
+    let row = WaitRow { thread: thread_mark(), span, since_ns, deadline_ns, on, holder, site };
+    WAITS.lock().insert(row, None)
+}
+
+pub(super) fn register_lock(meta: &super::Meta, row: WaitRow) -> Registered {
+    let mut waits = WAITS.lock();
+    let mut index = meta.graph.0.load(Ordering::Relaxed);
+    if index == END {
+        index = waits.free_owner;
+        if index == END {
+            index = waits.owners.len();
+            waits.owners.push(Cell::new(Ok(0)));
+        } else {
+            waits.free_owner = waits.owners.at(index).get().expect_err("free holder slot");
+        }
+        meta.graph.0.store(index, Ordering::SeqCst);
+    }
+    waits.owners.at(index).set(Ok(meta.owner.load(Ordering::SeqCst)));
+    waits.insert(row, Some(index))
 }
 
 /// Every wait in progress now, each lock wait with its lock's holder, into `into` (cleared
@@ -139,23 +207,89 @@ pub fn register(
 /// `into`'s allocator leaves `into` empty.
 pub fn snapshot_into<A: Allocator>(into: &mut blaze_own::Vec<WaitRow, A>) -> Result<(), AllocFailure> {
     into.clear();
-    let waits = WAITS.lock();
-    into.try_reserve(waits.len())?;
-    for it in waits.iter() {
-        let mut row = it.row;
-        row.holder =
-            it.owner.as_ref().map(Owner::load).filter(|&holder| holder != 0 && holder != row.thread);
-        into.push(row);
+    loop {
+        let waits = WAITS.lock();
+        let count = waits.rows.len();
+        if count > into.capacity() {
+            // The caller's allocator may itself take a named lock.
+            drop(waits);
+            into.try_reserve(count)?;
+            continue;
+        }
+        for it in waits.rows.iter() {
+            let mut row = it.row;
+            if let Some(index) = it.owner {
+                row.holder = Some(waits.owners.at(index).get().expect("live holder slot"));
+            }
+            // A blocking acquire by the exclusive holder is a one-node
+            // deadlock. Without TLS the shared mark cannot prove this.
+            row.holder = row.holder.filter(|&holder| {
+                holder != 0 && (cfg!(target_thread_local) || holder != row.thread)
+            });
+            into.push(row);
+        }
+        return Ok(());
     }
-    Ok(())
 }
 
 /// The oldest wait in progress's start, for a watchdog's threshold check without a snapshot.
 pub fn oldest_since_ns() -> Option<u64> {
-    WAITS.lock().iter().map(|it| it.row.since_ns).min()
+    WAITS.lock().rows.iter().map(|it| it.row.since_ns).min()
 }
 
 /// A lock's mode as a blocked-on row says it.
 pub(crate) fn lock(name: &'static str, mode: Mode, at: usize) -> Blocked {
     Blocked::Lock { name, mode, at }
+}
+
+#[cfg(all(test, not(blaze_check), any(target_os = "linux", target_os = "macos", windows)))]
+mod tests {
+    use super::*;
+    use blaze_own::{Vec, testing::TestHeap};
+
+    #[test]
+    fn registration_owns_the_sample_and_survives_swap_removal() {
+        let on = Blocked::Wait("graph.sample");
+        let first = register(on, 1, 0, None, None, None);
+        let mark = if thread_mark() == 7 { 8 } else { 7 };
+        let second = {
+            let stamp = AtomicU64::new(mark);
+            let registration = register(on, 2, 0, None, None, Some(&stamp));
+            stamp.store(0, Ordering::Relaxed);
+            registration
+        };
+        drop(first);
+        let third = register(on, 3, 0, None, None, None);
+        let mut rows = Vec::new_in(TestHeap);
+        snapshot_into(&mut rows).unwrap();
+        assert!(rows.iter().any(|r| r.on == on && r.span == 2 && r.holder == Some(mark)));
+        drop(second);
+        snapshot_into(&mut rows).unwrap();
+        assert!(!rows.iter().any(|r| r.on == on && r.span == 2));
+        assert!(rows.iter().any(|r| r.on == on && r.span == 3));
+        drop(third);
+    }
+
+    #[test]
+    fn live_stamps_follow_handoffs_and_forgotten_waits_retire_with_lock() {
+        let on = lock("graph.live", Mode::Lock, 1);
+        let mut rows = Vec::new_in(TestHeap);
+        {
+            let meta = crate::Meta::new("graph.live", false);
+            meta.waiting.store(1, Ordering::SeqCst);
+            let row = WaitRow {
+                thread: 1, span: 0, since_ns: 0, deadline_ns: None, on, holder: None, site: None,
+            };
+            core::mem::forget(register_lock(&meta, row));
+            for mark in [2, 0, 3, 1] {
+                meta.graph.publish(&meta, mark);
+                snapshot_into(&mut rows).unwrap();
+                let found = rows.iter().find(|r| r.on == on).unwrap();
+                let expected = mark != 0 && (mark != 1 || cfg!(target_thread_local));
+                assert_eq!(found.holder, expected.then_some(mark));
+            }
+        }
+        snapshot_into(&mut rows).unwrap();
+        assert!(!rows.iter().any(|r| r.on == on));
+    }
 }

@@ -10,6 +10,10 @@
 use core::alloc::Allocator;
 use core::fmt;
 
+use blaze_typeck::StableHasher;
+
+use crate::instance::IndexSlots;
+
 /// An imported symbol of the program: its row in [`Imports`], in the order first named.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct SymbolId(pub u32);
@@ -55,13 +59,35 @@ impl fmt::Display for Absent<'_> {
 
 impl core::error::Error for Absent<'_> {}
 
+struct ImportRow {
+    start: u32,
+    end: u32,
+    hash: u64,
+}
+
+impl ImportRow {
+    fn bytes<'a>(&self, text: &'a [u8]) -> Option<&'a [u8]> {
+        let (Ok(start), Ok(end)) = (usize::try_from(self.start), usize::try_from(self.end)) else {
+            return None;
+        };
+        text.get(start..end)
+    }
+
+    fn name<'a>(&self, text: &'a [u8]) -> Option<&'a str> {
+        let Ok(name) = core::str::from_utf8(self.bytes(text)?) else {
+            return None;
+        };
+        Some(name)
+    }
+}
+
 /// The names, each once.
 pub struct Imports<A: Allocator> {
     text: Vec<u8, A>,
     /// Each symbol's name in `text`.
-    rows: Vec<(u32, u32), A>,
-    /// Ids sorted by name, to find a name again.
-    sorted: Vec<SymbolId, A>,
+    rows: Vec<ImportRow, A>,
+    /// Name lookup independent of insertion order. Rows never move to maintain sorting.
+    index: IndexSlots<A>,
 }
 
 /// Every symbol's address, by id.
@@ -77,7 +103,7 @@ impl<A: Allocator> Resolved<A> {
 
 impl<A: Allocator + Copy> Imports<A> {
     pub fn new_in(alloc: A) -> Imports<A> {
-        Imports { text: Vec::new_in(alloc), rows: Vec::new_in(alloc), sorted: Vec::new_in(alloc) }
+        Imports { text: Vec::new_in(alloc), rows: Vec::new_in(alloc), index: IndexSlots::new_in(alloc) }
     }
 
     pub fn len(&self) -> usize {
@@ -89,8 +115,11 @@ impl<A: Allocator + Copy> Imports<A> {
     }
 
     pub fn name(&self, id: SymbolId) -> &str {
-        let (at, len) = self.rows[id.0 as usize];
-        core::str::from_utf8(&self.text[at as usize..(at + len) as usize]).expect("names are interned from `str`s")
+        let row = match usize::try_from(id.0) {
+            Ok(i) => self.rows.get(i),
+            Err(_) => None,
+        };
+        row.and_then(|r| r.name(&self.text)).expect("symbol id must name an interned string")
     }
 
     /// `name`'s id, the same for the same name.
@@ -101,33 +130,35 @@ impl<A: Allocator + Copy> Imports<A> {
         if name.as_bytes().contains(&0) {
             return Err(BadName::Nul);
         }
-        match self.sorted.binary_search_by(|&id| self.name(id).cmp(name)) {
-            Ok(k) => Ok(self.sorted[k]),
-            Err(k) => {
-                let at = u32::try_from(self.text.len()).map_err(|_| BadName::TooMany)?;
-                let len = u32::try_from(name.len()).map_err(|_| BadName::TooMany)?;
-                at.checked_add(len).ok_or(BadName::TooMany)?;
-                let id = SymbolId(self.rows.len() as u32);
-                self.text.extend_from_slice(name.as_bytes());
-                self.rows.push((at, len));
-                self.sorted.insert(k, id);
-                Ok(id)
-            }
+        let hash = StableHasher::new("blaze-build import").bytes(name.as_bytes()).finish();
+        if let Some(i) = self.index.find_by(&self.rows, hash, |row| {
+            row.hash == hash && row.bytes(&self.text) == Some(name.as_bytes())
+        }) {
+            return u32::try_from(i).map(SymbolId).map_err(|_| BadName::TooMany);
         }
+        let start = u32::try_from(self.text.len()).map_err(|_| BadName::TooMany)?;
+        let len = u32::try_from(name.len()).map_err(|_| BadName::TooMany)?;
+        let end = start.checked_add(len).ok_or(BadName::TooMany)?;
+        let i = self.rows.len();
+        let id = SymbolId(u32::try_from(i).map_err(|_| BadName::TooMany)?);
+        self.text.extend_from_slice(name.as_bytes());
+        self.rows.push(ImportRow { start, end, hash });
+        self.index.record_push(&self.rows, i, hash, |row| row.hash);
+        Ok(id)
     }
 
     /// Every symbol's address, `lookup` asked once per symbol in id order; the absent named.
     pub fn resolve<B: Allocator>(&self, mut lookup: impl FnMut(&str) -> Option<u64>, alloc: B) -> Result<Resolved<B>, Absent<'_>> {
         let mut addrs = Vec::with_capacity_in(self.rows.len(), alloc);
         let mut absent: Option<Absent<'_>> = None;
-        for i in 0..self.rows.len() {
-            let name = self.name(SymbolId(i as u32));
+        for i in (0..=u32::MAX).take(self.rows.len()) {
+            let name = self.name(SymbolId(i));
             match lookup(name) {
-                Some(addr) if addr != 0 => addrs.push(addr),
-                _ => match &mut absent {
+                None | Some(0) => match &mut absent {
                     Some(a) => a.others += 1,
                     None => absent = Some(Absent { name, others: 0 }),
                 },
+                Some(addr) => addrs.push(addr),
             }
         }
         match absent {
@@ -144,6 +175,26 @@ mod tests {
     use blaze_own::testing::TestHeap;
 
     use super::{Absent, BadName, Imports, SymbolId};
+
+    #[test]
+    fn reverse_order_names_keep_their_ids_across_index_growth() {
+        let mut i = Imports::new_in(TestHeap);
+        let spelling = |n: u8| [b'a' + (n >> 4), b'a' + (n & 15)];
+        for n in (0..=255u8).rev() {
+            let bytes = spelling(n);
+            assert_eq!(i.intern(core::str::from_utf8(&bytes).unwrap()), Ok(SymbolId(u32::from(255 - n))));
+        }
+        for n in 0..=255u8 {
+            let bytes = spelling(n);
+            let name = core::str::from_utf8(&bytes).unwrap();
+            let id = SymbolId(u32::from(255 - n));
+            assert_eq!(i.name(id), name);
+            assert_eq!(i.intern(name), Ok(id));
+        }
+        assert_eq!(i.len(), 256);
+        let Err(e) = i.resolve(|_| Some(0), TestHeap) else { panic!("resolved null") };
+        assert_eq!(e, Absent { name: "pp", others: 255 });
+    }
 
     #[test]
     fn each_name_is_one_symbol_resolved_once() {

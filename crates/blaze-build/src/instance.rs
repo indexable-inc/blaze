@@ -101,9 +101,9 @@ const NODE_DOMAIN: &str = "blaze-build type node 1";
 struct OpenNode {
     ty: PTy,
     node: PNode,
-    kids_at: u32,
-    kids_len: u32,
-    done_at: u32,
+    kids_at: usize,
+    kids_len: usize,
+    done_at: usize,
 }
 
 /// The digests of one [`write_trees`]: (type, digest) rows found by open addressing over the
@@ -184,9 +184,15 @@ impl<'s> Digests<'s> {
         self.open_node(t, ground)?;
         let mut last = [0u8; 32];
         while let Some(&o) = self.open.last() {
-            let have = self.done.len() - o.done_at as usize;
-            if have < o.kids_len as usize {
-                let child = self.kids[o.kids_at as usize + have];
+            let have = self.done.len() - o.done_at;
+            if have < o.kids_len {
+                let &child = self.kids.get(o.kids_at + have)
+                    .ok_or(BuildError::Malformed { what: "a missing type child during hashing" })?;
+                // Digests are memoized only at completion. A back edge would
+                // otherwise keep reopening an unfinished node indefinitely.
+                if child.0 >= o.ty.0 {
+                    return Err(BuildError::Malformed { what: "a child after its parent" });
+                }
                 match self.get(child) {
                     Some(d) => self.done.push(d),
                     None => self.open_node(child, ground)?,
@@ -199,10 +205,15 @@ impl<'s> Digests<'s> {
             if let Some(ordinal) = ordinal {
                 h.update(&ordinal.to_le_bytes());
             }
-            h.update(&u64::from(o.kids_len).to_le_bytes());
-            for i in o.done_at as usize..self.done.len() {
-                let child = self.done[i];
-                h.update(&child);
+            if let PNode::ExProj { name, .. } = o.node {
+                h.update(&name.0.to_le_bytes());
+            }
+            let count = u64::try_from(o.kids_len)
+                .map_err(|_| BuildError::Malformed { what: "too many children for a type digest" })?;
+            h.update(&count.to_le_bytes());
+            for child in self.done.get(o.done_at..)
+                .ok_or(BuildError::Malformed { what: "a missing child digest" })? {
+                h.update(child);
             }
             let d = h.finish().0;
             #[cfg(test)]
@@ -210,8 +221,8 @@ impl<'s> Digests<'s> {
                 self.hashed += 1;
             }
             self.put(o.ty, d);
-            self.kids.truncate(o.kids_at as usize);
-            self.done.truncate(o.done_at as usize);
+            self.kids.truncate(o.kids_at);
+            self.done.truncate(o.done_at);
             self.open.pop();
             if !self.open.is_empty() {
                 self.done.push(d);
@@ -228,7 +239,7 @@ impl<'s> Digests<'s> {
         let kids_at = self.kids.len();
         each_child(ground, node, &mut self.kids)?;
         let kids_len = self.kids.len() - kids_at;
-        self.open.push(OpenNode { ty: t, node, kids_at: kids_at as u32, kids_len: kids_len as u32, done_at: self.done.len() as u32 });
+        self.open.push(OpenNode { ty: t, node, kids_at, kids_len, done_at: self.done.len() });
         Ok(())
     }
 }
@@ -263,7 +274,9 @@ fn node_head(node: PNode) -> Result<(u8, u128, Option<u32>), BuildError> {
         // predicates in their one order are its children; each names its trait by key.
         PNode::Dynamic(_) => (16, 0, None),
         PNode::ExTrait(key, _) => (17, key.0, None),
-        PNode::ExProj { trait_, name, .. } => (18, (u128::from(name.0) << 64) | u128::from(trait_.0), None),
+        // Retire tag 18, which overlaid the name on the high half of the trait key.
+        // Tag 28 carries the full key followed by the name in Digests::of.
+        PNode::ExProj { trait_, .. } => (28, trait_.0, None),
         PNode::ExAuto(key) => (19, key.0, None),
         // An extern type, by its item (no children). A tag no earlier node had, so no key
         // made before it changes.
@@ -726,6 +739,53 @@ pub fn witness_body_key_args(
 }
 
 const MAX_RPITIT_NODES: usize = 1 << 16;
+const RPITIT_BAD_EDGE: &str = "a return type child does not precede its parent in the type table";
+const RPITIT_PAST: &str = "its return type names a type past the heads' type table";
+
+/// Visit return positions first. Opaque arguments still need edge validation, but an
+/// opaque reached only through those arguments has no independent return position.
+fn walk_rpitit(
+    types: PTys<'_>,
+    root: PTy,
+    scratch: Alloc<'_>,
+    mut visit: impl FnMut(ItemKey, PTy, List),
+) -> Result<(), &'static str> {
+    let mut work = Vec::new_in(scratch);
+    let mut arguments = Vec::new_in(scratch);
+    let mut seen = PtyMap::new_in(scratch);
+    work.push(root);
+    loop {
+        let positions = !work.is_empty();
+        let pending = if positions { &mut work } else { &mut arguments };
+        let Some(t) = pending.pop() else { break };
+        if seen.get(t).is_some() {
+            continue;
+        }
+        if seen.len() == MAX_RPITIT_NODES {
+            return Err("its return type has more type nodes than one walk visits (rule 18)");
+        }
+        seen.set(t, ());
+        let node = types.node(t).map_err(|_| RPITIT_PAST)?;
+        let pending = if positions && !matches!(node, PNode::Opaque(..)) {
+            &mut work
+        } else {
+            &mut arguments
+        };
+        let at = pending.len();
+        types.children_of(node, pending).map_err(|_| RPITIT_PAST)?;
+        let children = pending.get_mut(at..).ok_or(RPITIT_PAST)?;
+        if children.iter().any(|child| child.0 >= t.0) {
+            return Err(RPITIT_BAD_EDGE);
+        }
+        children.reverse();
+        if positions {
+            if let PNode::Opaque(k, args) = node {
+                visit(k, t, args);
+            }
+        }
+    }
+    Ok(())
+}
 
 /// The synthetic associated type's name for the trait fn's opaque `opaque`.
 pub fn rpitit_name(opaque: ItemKey) -> Name {
@@ -743,28 +803,20 @@ pub fn rpitit_opaques(
     out: &mut Vec<(ItemKey, PTy, List), Alloc<'_>>,
     scratch: Alloc<'_>,
 ) -> Result<(), &'static str> {
-    const PAST: &str = "its return type names a type past the heads' type table";
-    let mut work: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
-    work.push(output);
-    let mut seen = 0usize;
-    while let Some(t) = work.pop() {
-        seen += 1;
-        if seen > MAX_RPITIT_NODES {
-            return Err("its return type has more type nodes than one walk visits (rule 18)");
-        }
-        let node = types.node(t).map_err(|_| PAST)?;
-        if let PNode::Opaque(k, args) = node {
-            if !out.iter().any(|&(o, _, _)| o == k) {
-                out.push((k, t, args));
-            }
-            continue;
-        }
-        let at = work.len();
-        types.children_of(node, &mut work).map_err(|_| PAST)?;
-        // Children in declaration order: the walk takes the first child first.
-        work[at..].reverse();
+    let mut keys = IndexSlots::new_in(scratch);
+    let hash = |row: &(ItemKey, PTy, List)| hash_item_key(row.0);
+    // The first insertion indexes the entire existing slice when above the linear limit.
+    if let Some(row) = out.last() {
+        keys.record_push(out, out.len() - 1, hash(row), hash);
     }
-    Ok(())
+    walk_rpitit(types, output, scratch, |k, t, args| {
+        let h = hash_item_key(k);
+        if keys.find_by(out, h, |row| row.0 == k).is_none() {
+            let i = out.len();
+            out.push((k, t, args));
+            keys.record_push(out, i, h, hash);
+        }
+    })
 }
 
 /// Find the type in the impl method's return `imp` that corresponds to opaque `o` in
@@ -777,18 +829,32 @@ pub fn rpitit_place(tv: PTys<'_>, tr: PTy, iv: PTys<'_>, imp: PTy, o: ItemKey, a
     let mut a: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
     let mut b: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
     work.push((tr, imp));
-    let mut seen = 0usize;
+    // The same trait node may be paired with different implementation nodes.
+    let mut seen = Vec::new_in(alloc);
+    let mut index = IndexSlots::new_in(alloc);
+    let hash = |&(t, i): &(PTy, PTy)| (u64::from(t.0) << 32) | u64::from(i.0);
     while let Some((t, i)) = work.pop() {
-        seen += 1;
-        if seen > MAX_RPITIT_NODES {
+        let pair = (t, i);
+        let h = hash(&pair);
+        if index.find_by(&seen, h, |p| *p == pair).is_some() {
+            continue;
+        }
+        if seen.len() == MAX_RPITIT_NODES {
             return Err("its return type has more type nodes than one walk visits (rule 18)");
         }
+        seen.push(pair);
+        index.record_push(&seen, seen.len() - 1, h, hash);
         let (nt, ni) = (tv.node(t).map_err(|_| PAST)?, iv.node(i).map_err(|_| PAST)?);
-        match nt {
-            PNode::Opaque(k, _) if k == o => return Ok(i),
-            PNode::Opaque(..) => continue,
-            _ if !same_head(nt, ni) => continue,
-            _ => {}
+        if let PNode::Opaque(k, _) = nt {
+            if k == o {
+                walk_rpitit(tv, t, alloc, |_, _, _| {})?;
+                walk_rpitit(iv, i, alloc, |_, _, _| {})?;
+                return Ok(i);
+            }
+            continue;
+        }
+        if !same_head(nt, ni) {
+            continue;
         }
         a.clear();
         b.clear();
@@ -798,6 +864,9 @@ pub fn rpitit_place(tv: PTys<'_>, tr: PTy, iv: PTys<'_>, imp: PTy, o: ItemKey, a
             continue;
         }
         for (&x, &y) in a.iter().zip(b.iter()) {
+            if x.0 >= t.0 || y.0 >= i.0 {
+                return Err(RPITIT_BAD_EDGE);
+            }
             work.push((x, y));
         }
     }
@@ -808,17 +877,27 @@ pub fn rpitit_place(tv: PTys<'_>, tr: PTy, iv: PTys<'_>, imp: PTy, o: ItemKey, a
 /// [`rpitit_place`] goes on below them.
 fn same_head(a: PNode, b: PNode) -> bool {
     use PNode as N;
-    match (a, b) {
-        (N::Tuple(x), N::Tuple(y)) | (N::Union(x), N::Union(y)) | (N::Dynamic(x), N::Dynamic(y)) => x.len == y.len,
-        (N::Record(s1, x), N::Record(s2, y)) => s1 == s2 && x.len == y.len,
-        (N::Ref(m, _), N::Ref(n, _)) | (N::Ptr(m, _), N::Ptr(n, _)) => m == n,
-        (N::Array(..), N::Array(..)) | (N::Slice(_), N::Slice(_)) => true,
-        (N::Adt(k, _), N::Adt(j, _)) | (N::FnDef(k, _), N::FnDef(j, _)) | (N::ExTrait(k, _), N::ExTrait(j, _)) | (N::Foreign(k), N::Foreign(j)) => k == j,
-        (N::FnPtr(_, h), N::FnPtr(_, g)) => h == g,
-        (N::Alias { trait_: t, name: n, .. }, N::Alias { trait_: u, name: m, .. }) | (N::ExProj { trait_: t, name: n, .. }, N::ExProj { trait_: u, name: m, .. }) => {
-            t == u && n == m
-        }
-        _ => false,
+    match a {
+        N::Tuple(x) => matches!(b, N::Tuple(y) if x.len == y.len),
+        N::Union(x) => matches!(b, N::Union(y) if x.len == y.len),
+        N::Dynamic(x) => matches!(b, N::Dynamic(y) if x.len == y.len),
+        N::Record(s, x) => matches!(b, N::Record(t, y) if s == t && x.len == y.len),
+        N::Ref(m, _) => matches!(b, N::Ref(n, _) if m == n),
+        N::Ptr(m, _) => matches!(b, N::Ptr(n, _) if m == n),
+        N::Array(..) => matches!(b, N::Array(..)),
+        N::Slice(_) => matches!(b, N::Slice(_)),
+        N::OutRef(_) => matches!(b, N::OutRef(_)),
+        N::Adt(k, _) => matches!(b, N::Adt(j, _) if k == j),
+        N::FnDef(k, _) => matches!(b, N::FnDef(j, _) if k == j),
+        N::ExTrait(k, _) => matches!(b, N::ExTrait(j, _) if k == j),
+        N::Foreign(k) => matches!(b, N::Foreign(j) if k == j),
+        N::FnPtr(_, h) => matches!(b, N::FnPtr(_, g) if h == g),
+        N::Alias { trait_: t, name: n, .. } => matches!(b, N::Alias { trait_: u, name: m, .. } if t == u && n == m),
+        N::ExProj { trait_: t, name: n, .. } => matches!(b, N::ExProj { trait_: u, name: m, .. } if t == u && n == m),
+        N::Bool | N::Char | N::Int(_) | N::Uint(_) | N::Float(_) | N::Str | N::Never
+        | N::Pat(..) | N::ConstValue { .. } | N::ExAuto(_) | N::Closure { .. }
+        | N::Coroutine { .. } | N::Future(..) | N::Opaque(..) | N::Param(_)
+        | N::ConstParam(_) | N::Infer | N::Error => false,
     }
 }
 
@@ -1301,10 +1380,10 @@ fn map_tree(
     let mut list: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
     for (idx, &at) in reached.iter().enumerate() {
         let raw_node = from.node(PTy(at)).map_err(malformed)?;
-        if let PNode::Record(s, _) = raw_node
-            && let Some(names) = from.record_names(s)
-        {
-            ground.register_record_schema(s, names).map_err(full)?;
+        if let PNode::Record(s, _) = raw_node {
+            if let Some(names) = from.record_names(s) {
+                ground.register_record_schema(s, names).map_err(full)?;
+            }
         }
         let m = |t: PTy| -> Result<PTy, BuildError> { Ok(mapped[reach_index(&reached, t)?]) };
         let node = match raw_node {
@@ -1461,6 +1540,33 @@ mod digest_tests {
     use super::*;
     use blaze_typeck::UintTy;
 
+    #[test]
+    fn digest_rejects_self_edges_and_forward_edges() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for child in [PTy(0), PTy(1)] {
+            let nodes = [PNode::Slice(child), PNode::Bool];
+            let result = type_id_hash(PTy(0), PTys::flat(&nodes, &[]), alloc);
+            assert!(matches!(result, Err(BuildError::Malformed { what: "a child after its parent" })));
+        }
+    }
+
+    #[test]
+    fn projection_identity_preserves_both_the_trait_and_the_name() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut g = PortableTys::new_in(alloc);
+        let term = g.intern(PNode::Bool).unwrap();
+        let mut projection = |key, name| {
+            let p = g.intern(PNode::ExProj { trait_: ItemKey(key), name: Name(name), args: List::EMPTY, term }).unwrap();
+            let list = g.intern_list(&[p]).unwrap();
+            type_id_hash(g.intern(PNode::Dynamic(list)).unwrap(), g.view(), alloc).unwrap()
+        };
+        let high = 1u128 << 64;
+        let both = projection(high | 7, 3);
+        assert_ne!(both, projection(7, 3));
+        assert_ne!(both, projection(high | 7, 2));
+        assert_eq!(both, projection(high | 7, 3));
+    }
+
     /// `(t, t)` nested `depth` times over `u8`, after `noise` unrelated types.
     fn doubling(ground: &mut PortableTys<'_>, depth: u32, noise: usize) -> PTy {
         let others = [PNode::Bool, PNode::Char, PNode::Str, PNode::Never, PNode::Uint(UintTy::U16)];
@@ -1473,6 +1579,65 @@ mod digest_tests {
             t = ground.intern(PNode::Tuple(pair)).expect("a tuple");
         }
         t
+    }
+
+    #[test]
+    fn opaque_walks_reject_self_edges_and_forward_edges_on_either_side() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let key = ItemKey(91);
+        let valid = [PNode::Opaque(key, List::EMPTY), PNode::Slice(PTy(0))];
+        let good = PTys::flat(&valid, &[]);
+        for child in [PTy(0), PTy(1)] {
+            let nodes = [PNode::Slice(child), PNode::Opaque(key, List::EMPTY)];
+            let bad = PTys::flat(&nodes, &[]);
+            let mut out = Vec::new_in(alloc);
+            assert_eq!(rpitit_opaques(bad, PTy(0), &mut out, alloc), Err(RPITIT_BAD_EDGE));
+            assert_eq!(rpitit_place(bad, PTy(0), good, PTy(1), key, alloc), Err(RPITIT_BAD_EDGE));
+            assert_eq!(rpitit_place(good, PTy(1), bad, PTy(0), key, alloc), Err(RPITIT_BAD_EDGE));
+            assert_eq!(rpitit_place(good, PTy(0), bad, PTy(0), key, alloc), Err(RPITIT_BAD_EDGE));
+        }
+    }
+
+    #[test]
+    fn opaque_arguments_are_validated_without_collecting_nested_opaques() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let key = ItemKey(91);
+        let args = List { start: 0, len: 1 };
+        let outer = PNode::Opaque(key, args);
+        let entries = [PTy(0)];
+        let nodes = [PNode::Slice(PTy(0)), outer];
+        let bad = PTys::flat(&nodes, &entries);
+        let valid = [PNode::Opaque(ItemKey(92), List::EMPTY), outer];
+        let good = PTys::flat(&valid, &entries);
+        let mut out = Vec::new_in(alloc);
+        assert_eq!(rpitit_opaques(bad, PTy(1), &mut out, alloc), Err(RPITIT_BAD_EDGE));
+        assert_eq!(rpitit_place(bad, PTy(1), good, PTy(0), key, alloc), Err(RPITIT_BAD_EDGE));
+        out.clear();
+        assert_eq!(rpitit_opaques(good, PTy(1), &mut out, alloc), Ok(()));
+        assert_eq!(&out[..], &[(key, PTy(1), args)]);
+    }
+
+    #[test]
+    fn opaque_walks_charge_shared_nodes_once_and_follow_out_refs() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut g = PortableTys::new_in(alloc);
+        let dag = doubling(&mut g, 40, 0);
+        let key = ItemKey(91);
+        let opaque = g.intern(PNode::Opaque(key, List::EMPTY)).unwrap();
+        let concrete = g.intern(PNode::Char).unwrap();
+        let mut root = |ty| {
+            let wrapped = g.intern(PNode::OutRef(ty)).unwrap();
+            let args = g.intern_list(&[wrapped, dag]).unwrap();
+            g.intern(PNode::Tuple(args)).unwrap()
+        };
+        let tr = root(opaque);
+        let imp = root(concrete);
+        let mut out = Vec::new_in(alloc);
+        for _ in 0..2 {
+            rpitit_opaques(g.view(), tr, &mut out, alloc).unwrap();
+            assert_eq!(&out[..], &[(key, opaque, List::EMPTY)]);
+        }
+        assert_eq!(rpitit_place(g.view(), tr, g.view(), imp, key, alloc), Ok(concrete));
     }
 
     /// The control: the nodes a tree walk visits (the old `write_trees`, pre-order, no memo).

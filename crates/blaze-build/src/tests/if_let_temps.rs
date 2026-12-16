@@ -267,7 +267,7 @@ fn chain(c: Chain) -> Vec<i32, Global> {
     let l1 = b.e(Expr::Let { pat: pa, init: first });
     let second = match c {
         Chain::Second => scrut_value(&mut b, Scrut::C),
-        _ => scrut_value(&mut b, Scrut::B),
+        Chain::Both | Chain::First => scrut_value(&mut b, Scrut::B),
     };
     let y = b.bind("y");
     let pb = variant_pat(&mut b, "B", &[y]);

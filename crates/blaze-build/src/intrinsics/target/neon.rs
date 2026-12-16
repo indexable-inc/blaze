@@ -261,12 +261,7 @@ impl IntShape {
 
     /// The lane's width in bits.
     pub fn width(self) -> u32 {
-        match self.elem() {
-            Scalar::I8 => 8,
-            Scalar::I16 => 16,
-            Scalar::I32 => 32,
-            _ => 64,
-        }
+        Ty::scalar(self.elem()).bits(64)
     }
 
     /// The number of lanes.
@@ -321,25 +316,28 @@ pub fn shift_amount<A: Allocator + Clone, S: Sink<A>>(b: &Builder<A, S>, imm: Va
     if b.ty(imm) != Ty::I32 {
         return Err(ShiftImmRefused::NotConstant);
     }
-    let mut i = imm.index();
+    let mut value = imm;
     for _ in 0..=MOST_SHIFT_CONVERSIONS {
+        let i = value.index();
         if i >= view.len() {
             return Err(ShiftImmRefused::NotConstant);
         }
-        match view.op(i) {
-            Op::Iconst => {
-                let word = view.operands(i).word();
-                let bits = view.ty(Value(i as u32)).bits(64);
-                let amount = if bits <= 32 { u64::from(word) } else { word as i32 as i64 as u64 };
-                if amount < 1 || amount > u64::from(max_shift) {
-                    return Err(ShiftImmRefused::OutOfRange);
-                }
-                return Ok(amount as u32);
+        let op = view.op(i);
+        if op == Op::Iconst {
+            let word = view.operands(i).word();
+            // A negative sign-extended iconst is larger than any u32 bound.
+            if word == 0 || word > max_shift || (view.ty(value).bits(64) > 32 && i32::try_from(word).is_err()) {
+                return Err(ShiftImmRefused::OutOfRange);
             }
-            Op::IconstWide => return Err(ShiftImmRefused::OutOfRange),
-            Op::Sext | Op::Zext | Op::Trunc => i = view.operands(i).value().index(),
-            _ => return Err(ShiftImmRefused::NotConstant),
+            return Ok(word);
         }
+        if op == Op::IconstWide {
+            return Err(ShiftImmRefused::OutOfRange);
+        }
+        if !matches!(op, Op::Sext | Op::Zext | Op::Trunc) {
+            return Err(ShiftImmRefused::NotConstant);
+        }
+        value = view.operands(i).value();
     }
     Err(ShiftImmRefused::NotConstant)
 }
@@ -370,19 +368,11 @@ impl NeonCall {
     /// Maximum valid shift immediate (`1..=max`) if this call takes a trailing constant `i32`
     /// shift amount, or `None` for non-immediate NEON intrinsics.
     pub fn shift_imm_max(self) -> Option<u32> {
-        match self.func {
-            NeonFn::Sqshrn
-            | NeonFn::Uqshrn
-            | NeonFn::Sqshrun
-            | NeonFn::Sqrshrn
-            | NeonFn::Uqrshrn
-            | NeonFn::Sqrshrun
-            | NeonFn::Rshrn => Some(match self.shape {
-                NeonShape::Vec(s) => s.width(),
-                NeonShape::ScalarI32 => 32,
-            }),
-            _ => None,
-        }
+        NarrowShiftKind::of(self.func)?;
+        Some(match self.shape {
+            NeonShape::Vec(s) => s.width(),
+            NeonShape::ScalarI32 => 32,
+        })
     }
 
     /// The `link_name` the library declares it by.
@@ -480,24 +470,73 @@ pub fn build<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, call: Neon
     let NeonShape::Vec(shape) = call.shape else {
         return None;
     };
-    match (call.func, ops) {
-        (NeonFn::Tbl1, &[table, index]) => Some(table_lookup(b, shape, table, index)),
-        (NeonFn::Tbx1, &[default, table, index]) => Some(table_lookup_ext_n(b, shape, default, &[table], index)),
-        (NeonFn::Tbl2, &[t0, t1, index]) => Some(table_lookup_n(b, shape, &[t0, t1], index)),
-        (NeonFn::Tbx2, &[default, t0, t1, index]) => Some(table_lookup_ext_n(b, shape, default, &[t0, t1], index)),
-        (NeonFn::Tbl3, &[t0, t1, t2, index]) => Some(table_lookup_n(b, shape, &[t0, t1, t2], index)),
-        (NeonFn::Tbx3, &[default, t0, t1, t2, index]) => Some(table_lookup_ext_n(b, shape, default, &[t0, t1, t2], index)),
-        (NeonFn::Tbl4, &[t0, t1, t2, t3, index]) => Some(table_lookup_n(b, shape, &[t0, t1, t2, t3], index)),
-        (NeonFn::Tbx4, &[default, t0, t1, t2, t3, index]) => Some(table_lookup_ext_n(b, shape, default, &[t0, t1, t2, t3], index)),
-        (NeonFn::Ushl, &[a, x]) => Some(shift(b, shape, false, a, x)),
-        (NeonFn::Sshl, &[a, x]) => Some(shift(b, shape, true, a, x)),
-        (NeonFn::Umaxp, &[a, x]) => Some(pairwise(b, shape, Op::Umax, a, x)),
-        (NeonFn::Uminp, &[a, x]) => Some(pairwise(b, shape, Op::Umin, a, x)),
-        (NeonFn::Smaxp, &[a, x]) => Some(pairwise(b, shape, Op::Smax, a, x)),
-        (NeonFn::Sminp, &[a, x]) => Some(pairwise(b, shape, Op::Smin, a, x)),
-        (NeonFn::Sqdmulh, &[a, x]) => Some(sqdmulh(b, shape, false, a, x)),
-        (NeonFn::Sqrdmulh, &[a, x]) => Some(sqdmulh(b, shape, true, a, x)),
-        _ => None,
+    match call.func {
+        NeonFn::Tbl1 => {
+            let &[table, index] = ops else { return None };
+            Some(table_lookup(b, shape, table, index))
+        }
+        NeonFn::Tbx1 => {
+            let &[default, table, index] = ops else { return None };
+            Some(table_lookup_ext_n(b, shape, default, &[table], index))
+        }
+        NeonFn::Tbl2 => {
+            let &[t0, t1, index] = ops else { return None };
+            Some(table_lookup_n(b, shape, &[t0, t1], index))
+        }
+        NeonFn::Tbx2 => {
+            let &[default, t0, t1, index] = ops else { return None };
+            Some(table_lookup_ext_n(b, shape, default, &[t0, t1], index))
+        }
+        NeonFn::Tbl3 => {
+            let &[t0, t1, t2, index] = ops else { return None };
+            Some(table_lookup_n(b, shape, &[t0, t1, t2], index))
+        }
+        NeonFn::Tbx3 => {
+            let &[default, t0, t1, t2, index] = ops else { return None };
+            Some(table_lookup_ext_n(b, shape, default, &[t0, t1, t2], index))
+        }
+        NeonFn::Tbl4 => {
+            let &[t0, t1, t2, t3, index] = ops else { return None };
+            Some(table_lookup_n(b, shape, &[t0, t1, t2, t3], index))
+        }
+        NeonFn::Tbx4 => {
+            let &[default, t0, t1, t2, t3, index] = ops else { return None };
+            Some(table_lookup_ext_n(b, shape, default, &[t0, t1, t2, t3], index))
+        }
+        NeonFn::Ushl => {
+            let &[a, x] = ops else { return None };
+            shift(b, shape, false, a, x)
+        }
+        NeonFn::Sshl => {
+            let &[a, x] = ops else { return None };
+            shift(b, shape, true, a, x)
+        }
+        NeonFn::Umaxp => {
+            let &[a, x] = ops else { return None };
+            Some(pairwise(b, shape, Op::Umax, a, x))
+        }
+        NeonFn::Uminp => {
+            let &[a, x] = ops else { return None };
+            Some(pairwise(b, shape, Op::Umin, a, x))
+        }
+        NeonFn::Smaxp => {
+            let &[a, x] = ops else { return None };
+            Some(pairwise(b, shape, Op::Smax, a, x))
+        }
+        NeonFn::Sminp => {
+            let &[a, x] = ops else { return None };
+            Some(pairwise(b, shape, Op::Smin, a, x))
+        }
+        NeonFn::Sqdmulh => {
+            let &[a, x] = ops else { return None };
+            Some(sqdmulh(b, shape, false, a, x))
+        }
+        NeonFn::Sqrdmulh => {
+            let &[a, x] = ops else { return None };
+            Some(sqdmulh(b, shape, true, a, x))
+        }
+        NeonFn::Sqshrn | NeonFn::Uqshrn | NeonFn::Sqshrun | NeonFn::Sqrshrn
+        | NeonFn::Uqrshrn | NeonFn::Sqrshrun | NeonFn::Rshrn => None,
     }
 }
 
@@ -530,7 +569,8 @@ fn table_lookup<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, shape: 
         IntShape::V16I8 => b.binary(Op::Swizzle, Flags::NONE, table, index),
         // Eight indices: widened to sixteen (lanes 8..16 repeat 0..8, so every widened lane is
         // an index of the call), looked up, and the low eight lanes kept.
-        _ => {
+        IntShape::V8I8 | IntShape::V4I16 | IntShape::V8I16 | IntShape::V2I32
+        | IntShape::V4I32 | IntShape::V1I64 | IntShape::V2I64 => {
             const LOW: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
             const TWICE: [u32; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7];
             let widened = b.shuffle(wide, index, index, &TWICE);
@@ -574,7 +614,7 @@ fn table_lookup_ext_n<A: Allocator + Clone, S: Sink<A>>(
 }
 
 /// `ushl` (`signed` false) or `sshl` (`signed` true) of `a` by `by`, both of `shape`.
-fn shift<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, shape: IntShape, signed: bool, a: Value, by: Value) -> Value {
+fn shift<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, shape: IntShape, signed: bool, a: Value, by: Value) -> Option<Value> {
     let ty = shape.ty();
     let lane = Ty::scalar(shape.elem());
     let width = shape.width();
@@ -583,13 +623,12 @@ fn shift<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, shape: IntShap
         b.convert(Op::Splat, Flags::NONE, ty, c)
     };
     // The amount: the signed least significant byte of each lane of `by`.
-    let amount = match shape.elem() {
-        Scalar::I8 => by,
-        _ => {
-            let bytes = Ty::vector(Scalar::I8, shape.lanes()).expect("a NEON shape's lane count of bytes is an LIR vector");
-            let low = b.convert(Op::Trunc, Flags::NONE, bytes, by);
-            b.convert(Op::Sext, Flags::NONE, ty, low)
-        }
+    let amount = if shape.elem() == Scalar::I8 {
+        by
+    } else {
+        let bytes = Ty::vector(Scalar::I8, shape.lanes())?;
+        let low = b.convert(Op::Trunc, Flags::NONE, bytes, by);
+        b.convert(Op::Sext, Flags::NONE, ty, low)
     };
     let zero = splat(b, 0);
     // `iconst` truncates to the lane: `-width` in two's complement.
@@ -613,7 +652,7 @@ fn shift<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, shape: IntShap
     let kept = b.select(Flags::NONE, past_right, fill, shifted);
     // A left shift by the width or more: every bit shifted out.
     let past_left = b.icmp(IntCond::Sge, amount, up_to);
-    b.select(Flags::NONE, past_left, zero, kept)
+    Some(b.select(Flags::NONE, past_left, zero, kept))
 }
 
 /// `sqdmulh` (`rounding == false`) or `sqrdmulh` (`rounding == true`) for 16-bit and 32-bit
@@ -632,10 +671,7 @@ fn sqdmulh<A: Allocator + Clone, S: Sink<A>>(
     x: Value,
 ) -> Value {
     let width = shape.width();
-    let wide_elem = match shape.elem() {
-        Scalar::I16 => Scalar::I32,
-        _ => Scalar::I64,
-    };
+    let wide_elem = if shape.elem() == Scalar::I16 { Scalar::I32 } else { Scalar::I64 };
     let wide_lane = Ty::scalar(wide_elem);
     let wide_ty = Ty::vector(wide_elem, shape.lanes()).expect("doubled NEON lane width fits LIR vector");
     let splat_w = |b: &mut Builder<A, S>, bits: u128| {
@@ -680,7 +716,10 @@ impl NarrowShiftKind {
             NeonFn::Uqshrn => Self::UnsignedSat { rounding: false },
             NeonFn::Uqrshrn => Self::UnsignedSat { rounding: true },
             NeonFn::Rshrn => Self::RoundWrap,
-            _ => return None,
+            NeonFn::Tbl1 | NeonFn::Tbl2 | NeonFn::Tbl3 | NeonFn::Tbl4
+            | NeonFn::Tbx1 | NeonFn::Tbx2 | NeonFn::Tbx3 | NeonFn::Tbx4
+            | NeonFn::Ushl | NeonFn::Sshl | NeonFn::Umaxp | NeonFn::Uminp
+            | NeonFn::Smaxp | NeonFn::Sminp | NeonFn::Sqdmulh | NeonFn::Sqrdmulh => return None,
         })
     }
 }

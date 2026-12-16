@@ -167,10 +167,11 @@ pub(crate) fn analyze_with_coroutine<A: Allocator + Copy>(
         .map_err(|_| error("move analysis exceeded its bounds"))?;
     let mut children = Vec::new_in(alloc);
     for (index, row) in view.places.iter().enumerate() {
-        if let Some(parent) = row.parent
-            && !is_coroutine_env_deref(view, PlaceId(index as u32), coroutine_state)
-        {
-            children.push((places[parent.index()], places[index], PlaceId(index as u32)));
+        let pid = PlaceId(u32::try_from(index).map_err(|_| error("drop place index exceeds u32"))?);
+        if let Some(parent) = row.parent.filter(|_| !is_coroutine_env_deref(view, pid, coroutine_state)) {
+            let parent = *places.get(parent.index()).ok_or_else(|| error("missing parent drop place"))?;
+            let child = *places.get(index).ok_or_else(|| error("missing child drop place"))?;
+            children.push((parent, child, pid));
         }
     }
     children.sort_unstable_by_key(|&(parent, child, _)| (parent.0, child.0));
@@ -195,57 +196,63 @@ pub(crate) fn analyze_with_coroutine<A: Allocator + Copy>(
         if !split[path.index()] || shape.is_some() {
             continue;
         }
-        match view.tys.get(row.ty) {
-            Some(PortableTy::Union(members)) => {
-                let ty = *ground_types.get(row.ty.index()).ok_or_else(|| error("a union without a ground type"))?;
-                let id = layouts.of(ty, layout_cx).map_err(crate::shims::layout_error)?;
-                let start = variants.len();
-                for index in 0..members.len() {
-                    let inhabited = match layouts.get(id).variants {
-                        Variants::Multiple { .. } => layouts.variant(id, index)
-                            .is_some_and(|variant| !layouts.get(variant).uninhabited),
-                        Variants::Single { index: present } => index == present && !layouts.get(id).uninhabited,
-                    };
-                    let discriminant = if inhabited {
-                        layouts.discriminant(id, index)
-                            .ok_or_else(|| error("a union variant without a discriminant"))? as u128
-                    } else {
-                        u128::from(index)
-                    };
-                    variants.push(Variant { discriminant, fields: 1, inhabited });
-                }
-                *shape = Some(Shape::Enum(table_range(start, variants.len()).map_err(error)?));
-                continue;
+        let portable = view.tys.get(row.ty);
+        if let Some(PortableTy::Union(members)) = portable {
+            let ty = *ground_types.get(row.ty.index()).ok_or_else(|| error("a union without a ground type"))?;
+            let id = layouts.of(ty, layout_cx).map_err(crate::shims::layout_error)?;
+            let start = variants.len();
+            for index in 0..members.len() {
+                let inhabited = match layouts.get(id).variants {
+                    Variants::Multiple { .. } => layouts.variant(id, index)
+                        .is_some_and(|variant| !layouts.get(variant).uninhabited),
+                    Variants::Single { index: present } => index == present && !layouts.get(id).uninhabited,
+                };
+                let discriminant = if inhabited {
+                    layouts.discriminant(id, index)
+                        .ok_or_else(|| error("a union variant without a discriminant"))?.cast_unsigned()
+                } else {
+                    u128::from(index)
+                };
+                variants.push(Variant { discriminant, fields: 1, inhabited });
             }
-            Some(PortableTy::Adt { .. }) => {}
-            _ => continue,
+            *shape = Some(Shape::Enum(table_range(start, variants.len()).map_err(error)?));
+            continue;
+        }
+        if !matches!(portable, Some(PortableTy::Adt { .. })) {
+            continue;
         }
         let ty = *ground_types.get(row.ty.index()).ok_or_else(|| error("an ADT without a ground type"))?;
         let Ok(PNode::Adt(item, _)) = layout_cx.ground.view().node(ty) else {
             return Err(error("an AIR ADT whose ground type is not an ADT"));
         };
         let adt = adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
-        *shape = match adt.kind {
-            _ if adts.lang_adt(blaze_typeck::LangItem::OwnedBox) == Some(item) => Some(Shape::Box),
-            _ if adts.drop_impl(ty, layout_cx.ground)?.is_some() => Some(Shape::Destructor),
-            AdtKind::Struct => {
-                let variant = adt.variants.first().ok_or_else(|| error("a struct without its variant"))?;
-                Some(Shape::Struct(variant.fields.len as usize))
-            }
-            AdtKind::Enum => {
-                let id = layouts.of(ty, layout_cx).map_err(crate::shims::layout_error)?;
-                let start = variants.len();
-                for (index, variant) in adt.variants.iter().enumerate() {
-                    let index = index as u32;
-                    let discriminant = layouts.discriminant(id, index)
-                        .ok_or_else(|| error("an enum variant without a discriminant"))? as u128;
-                    let inhabited = layouts.variant(id, index)
-                        .is_some_and(|variant| !layouts.get(variant).uninhabited);
-                    variants.push(Variant { discriminant, fields: variant.fields.len as usize, inhabited });
+        *shape = if adts.lang_adt(blaze_typeck::LangItem::OwnedBox) == Some(item) {
+            Some(Shape::Box)
+        } else if adts.drop_impl(ty, layout_cx.ground)?.is_some() {
+            Some(Shape::Destructor)
+        } else {
+            match adt.kind {
+                AdtKind::Struct => {
+                    let variant = adt.variants.first().ok_or_else(|| error("a struct without its variant"))?;
+                    let fields = usize::try_from(variant.fields.len).map_err(|_| error("struct field count exceeds usize"))?;
+                    Some(Shape::Struct(fields))
                 }
-                Some(Shape::Enum(table_range(start, variants.len()).map_err(error)?))
+                AdtKind::Enum => {
+                    let id = layouts.of(ty, layout_cx).map_err(crate::shims::layout_error)?;
+                    let start = variants.len();
+                    for (index, variant) in adt.variants.iter().enumerate() {
+                        let index = u32::try_from(index).map_err(|_| error("enum variant index exceeds u32"))?;
+                        let discriminant = layouts.discriminant(id, index)
+                            .ok_or_else(|| error("an enum variant without a discriminant"))?.cast_unsigned();
+                        let inhabited = layouts.variant(id, index)
+                            .is_some_and(|variant| !layouts.get(variant).uninhabited);
+                        let fields = usize::try_from(variant.fields.len).map_err(|_| error("enum field count exceeds usize"))?;
+                        variants.push(Variant { discriminant, fields, inhabited });
+                    }
+                    Some(Shape::Enum(table_range(start, variants.len()).map_err(error)?))
+                }
+                AdtKind::Union => None,
             }
-            _ => None,
         };
     }
     let mut flagged = Vec::new_in(alloc);
@@ -300,7 +307,7 @@ pub(crate) fn analyze_with_coroutine<A: Allocator + Copy>(
                     }
                 }
             }
-            _ => {}
+            State::Init | State::Uninit | State::Unsupported(_) | State::LinearViolation(_) => {}
         }
         analysis.states.push(state);
     }
@@ -514,7 +521,7 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
             DropKind::Flag if self.whole_drop(place) => {
                 steps.push(DropStep::Field(DropField { place, flagged: true }));
             }
-            _ => self.collect_open(place, kind, steps, analysis, alloc)?,
+            DropKind::Nothing | DropKind::Flag | DropKind::Open => self.collect_open(place, kind, steps, analysis, alloc)?,
         }
         Ok(())
     }
@@ -612,7 +619,7 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
                 }
             }
             Some(Shape::Destructor) => return Ok(()),
-            _ => {
+            Some(Shape::Struct(_)) | None => {
                 self.collect_fields(field, kind != DropKind::Nothing, steps, analysis, alloc)?;
             }
         }
@@ -620,10 +627,7 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
     }
 
     fn field_index(proj: FlowProj) -> Option<u32> {
-        match proj {
-            FlowProj::Field(index) => Some(index),
-            _ => None,
-        }
+        if let FlowProj::Field(index) = proj { Some(index) } else { None }
     }
 
     fn collect_fields(
@@ -636,30 +640,30 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
     ) -> Result<(), &'static str> {
         let ty = self.view.places[owner.place.index()].ty;
         let incomplete = "partial drop requires a complete field tree without a custom destructor";
-        match self.view.tys.get(ty) {
-            Some(PortableTy::Tuple(types) | PortableTy::Record { fields: types, .. }) => {
-                let Some(types) = self.view.tys.list(types) else {
-                    return Err("partial drop tuple field types");
-                };
-                self.collect_children(owner, None, initialized, types.map(Some), steps, analysis, alloc, Self::field_index)
-            }
-            Some(PortableTy::Closure { .. }) => {
-                // Closures have a single field, their capture tuple.
-                self.collect_children(owner, None, initialized, core::iter::once(None), steps, analysis, alloc, Self::field_index)
-            }
-            Some(PortableTy::Adt { .. }) => {
-                let Some(Shape::Struct(count)) = self.shapes[ty.index()] else { return Err(incomplete) };
-                self.collect_children(owner, None, initialized, core::iter::repeat_n(None, count), steps, analysis, alloc, Self::field_index)
-            }
-            Some(PortableTy::Array(elem, count)) => {
-                let count = usize::try_from(count).map_err(|_| "partial array drop length")?;
-                let types = core::iter::repeat_n(Some(elem), count);
-                self.collect_children(owner, None, initialized, types, steps, analysis, alloc, |proj| match proj {
-                    FlowProj::ConstantIndex { offset, from_end: false, .. } => Some(offset),
-                    _ => None,
-                })
-            }
-            _ => Err(incomplete),
+        let portable = self.view.tys.get(ty);
+        if let Some(PortableTy::Tuple(types) | PortableTy::Record { fields: types, .. }) = portable {
+            let Some(types) = self.view.tys.list(types) else {
+                return Err("partial drop tuple field types");
+            };
+            self.collect_children(owner, None, initialized, types.map(Some), steps, analysis, alloc, Self::field_index)
+        } else if let Some(PortableTy::Closure { .. }) = portable {
+            // Closures have a single field, their capture tuple.
+            self.collect_children(owner, None, initialized, core::iter::once(None), steps, analysis, alloc, Self::field_index)
+        } else if let Some(PortableTy::Adt { .. }) = portable {
+            let Some(Shape::Struct(count)) = self.shapes.get(ty.index()).copied().flatten() else { return Err(incomplete) };
+            self.collect_children(owner, None, initialized, core::iter::repeat_n(None, count), steps, analysis, alloc, Self::field_index)
+        } else if let Some(PortableTy::Array(elem, count)) = portable {
+            let count = usize::try_from(count).map_err(|_| "partial array drop length")?;
+            let types = core::iter::repeat_n(Some(elem), count);
+            self.collect_children(owner, None, initialized, types, steps, analysis, alloc, |proj| {
+                if let FlowProj::ConstantIndex { offset, from_end: false, .. } = proj {
+                    Some(offset)
+                } else {
+                    None
+                }
+            })
+        } else {
+            Err(incomplete)
         }
     }
 
@@ -678,10 +682,11 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
         let mut fields = Vec::new_in(alloc);
         fields.resize(types.len(), None);
         for &(_, child, original) in children {
-            if let Some(field) = self.flow.place(child).proj.and_then(&index)
-                && let Some(slot) = fields.get_mut(field as usize)
-            {
-                *slot = Some(original);
+            if let Some(field) = self.flow.place(child).proj.and_then(&index) {
+                let field = usize::try_from(field).map_err(|_| "partial drop field index exceeds usize")?;
+                if let Some(slot) = fields.get_mut(field) {
+                    *slot = Some(original);
+                }
             }
         }
         for (index, (field, ty)) in fields.into_iter().zip(types).enumerate() {
@@ -770,9 +775,7 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
         let mut ambiguous: Vec<bool, A> = Vec::new_in(alloc);
         for (place_idx, row) in view.places.iter().enumerate() {
             let pid = PlaceId(place_idx as u32);
-            let (place, aliases) = if let Some(env_place) = env_local
-                && is_coroutine_env_deref(view, pid, coroutine_state)
-            {
+            let (place, aliases) = if let Some(env_place) = env_local.filter(|_| is_coroutine_env_deref(view, pid, coroutine_state)) {
                 (env_place, false)
             } else {
                 match (row.parent, row.projection) {
@@ -786,7 +789,7 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
                                 from_end,
                             )
                             .is_none(),
-                            _ => false,
+                            Proj::Field(_) | Proj::Deref | Proj::DerefBox | Proj::Downcast(_) => false,
                         };
                         let projected = match proj {
                             Proj::Field(index) => builder.project(at, FlowProj::Field(index)),
@@ -809,7 +812,7 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
                         (projected, aliases || ambiguous[parent.index()])
                     }
                     (None, None) => (builder.local(row.local.0), false),
-                    _ => {
+                    (Some(_), None) | (None, Some(_)) => {
                         return Err(BuildError::AirDrop {
                             statement: 0,
                             what: "invalid place during move analysis",
@@ -955,7 +958,7 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
         } else {
             let output = match (dest, next) {
                 (Some(place), Some(_)) => self.write(place),
-                _ => self.scratch,
+                (None, _) | (Some(_), None) => self.scratch,
             };
             self.builder.call(&self.operands, output, span);
         }
@@ -965,9 +968,7 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
     fn run(mut self, linear_locals: &[Local]) -> Result<Self, BuildError> {
         for (block, row) in self.view.blocks.iter().enumerate() {
             self.builder.start(FlowBlock(block as u32));
-            if block == 0
-                && let Some(env_place) = self.env_local
-            {
+            if let (0, Some(env_place)) = (block, self.env_local) {
                 self.builder.assign(env_place, FlowOperand::Const, FlowSpan::default());
             }
             for statement in row.stmts.range() {

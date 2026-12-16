@@ -135,7 +135,7 @@ pub enum Upcast {
 pub enum VtableError {
     /// The world gave no [`ObjectTrait`] for this trait.
     NoTrait(ItemKey),
-    /// A table past 2^32 words (or its type table is full).
+    /// A table past the byte offset limit (or its type table is full).
     TooLarge,
     /// Supertrait `super_` of `trait_` names an argument past `trait_`'s own arguments, or a
     /// malformed type list in `ObjectTrait::tys`: the world's facts are malformed.
@@ -149,7 +149,7 @@ impl fmt::Display for VtableError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             VtableError::NoTrait(t) => write!(f, "trait {:#x}: no trait-object facts (its methods and supertraits)", t.0),
-            VtableError::TooLarge => write!(f, "a vtable of more than 2^32 words"),
+            VtableError::TooLarge => write!(f, "a vtable or its type table exceeds the representation limit"),
             VtableError::SuperArg { trait_, super_ } => {
                 write!(f, "trait {:#x}: its supertrait {:#x} names an argument past the trait's own (malformed trait-object facts)", trait_.0, super_.0)
             }
@@ -159,10 +159,19 @@ impl fmt::Display for VtableError {
 }
 
 fn map_copy_err(e: CheckError, bad: VtableError) -> VtableError {
-    match e {
-        CheckError::Limit(_) => VtableError::TooLarge,
-        _ => bad,
+    if matches!(e, CheckError::Limit(_)) { VtableError::TooLarge } else { bad }
+}
+
+// Both relocation byte offsets and the allocation must fit before any words are emitted.
+fn table_bytes(body: usize, header: u32) -> Result<usize, VtableError> {
+    let header = usize::try_from(header).map_err(|_| VtableError::TooLarge)?;
+    let bytes = body.checked_add(header)
+        .and_then(|words| words.checked_mul(8))
+        .ok_or(VtableError::TooLarge)?;
+    if u32::try_from(bytes).is_err() || isize::try_from(bytes).is_err() {
+        return Err(VtableError::TooLarge);
     }
+    Ok(bytes)
 }
 
 /// The words after the header of `principal`'s tables, and which traits are its prefix.
@@ -193,6 +202,8 @@ impl<'a> Shape<'a> {
             return Ok(Shape { principal, words, prefix, tys });
         }
         let mut seen = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
+        let mut index = crate::instance::IndexSlots::new_in(alloc);
+        let hash = |row: &(ItemKey, TraitArgs)| crate::instance::hash_item_key(row.0);
         let mut stack = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
         let mut copied = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
         let mut parent_with_self = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
@@ -241,8 +252,10 @@ impl<'a> Shape<'a> {
                     }
                     tys.intern_list(&copied.0).map_err(|_| VtableError::TooLarge)?
                 };
-                match seen.0.iter().find(|(k, _)| *k == s.trait_).map(|&(_, before)| before) {
-                    Some(before) => {
+                let key = crate::instance::hash_item_key(s.trait_);
+                match index.find_by(&seen.0, key, |row| row.0 == s.trait_) {
+                    Some(i) => {
+                        let before = seen.0.get(i).ok_or(bad)?.1;
                         // The principal as its own supertrait is a cycle the checker refuses
                         // (E0391); it is met here only as already laid out.
                         let same = match before {
@@ -256,6 +269,7 @@ impl<'a> Shape<'a> {
                     None => {
                         with alloc = alloc {
                             seen.0.push((s.trait_, TraitArgs::At(composed)));
+                            index.record_push(&seen.0, seen.0.len() - 1, key, hash);
                             stack.0.push((s.trait_, 0, first && is_first, TraitArgs::At(composed)));
                         }
                     }
@@ -273,7 +287,7 @@ impl<'a> Shape<'a> {
                 false => words.push(Word::Super { trait_: t, args: at }),
             }
         }
-        u32::try_from(words.len()).ok().and_then(|n| n.checked_add(HEADER_WORDS)).ok_or(VtableError::TooLarge)?;
+        table_bytes(words.len(), HEADER_WORDS)?;
         Ok(Shape { principal, words, prefix, tys })
     }
 
@@ -287,7 +301,7 @@ impl<'a> Shape<'a> {
     pub fn slot_info(&self, item: ItemKey) -> Option<(u32, bool)> {
         self.words.iter().enumerate().find_map(|(at, w)| match *w {
             Word::Method { item: i, by_value, .. } if i == item => u32::try_from(at).ok().map(|s| (s, by_value)),
-            _ => None,
+            Word::Method { .. } | Word::Super { .. } => None,
         })
     }
 
@@ -434,9 +448,11 @@ impl<A: Allocator + Copy> Vtable<A> {
     ) -> Result<Vtable<A>, BuildError> {
         let full = || BuildError::Malformed { what: "the ground table is full" };
         let header_words = if witness.is_some() { WITNESS_HEADER_WORDS } else { HEADER_WORDS };
-        let words = shape.words.len() + header_words as usize;
-        let mut bytes = Vec::with_capacity_in(8 * words, alloc);
-        bytes.resize(8 * words, 0u8);
+        let len = table_bytes(shape.words.len(), header_words)
+            .map_err(|_| BuildError::Malformed { what: "a vtable past the relocation byte limit" })?;
+        let words = len / 8;
+        let mut bytes = Vec::with_capacity_in(len, alloc);
+        bytes.resize(len, 0u8);
         bytes[8..16].copy_from_slice(&size.to_le_bytes());
         bytes[16..24].copy_from_slice(&align.to_le_bytes());
         let mut relocs = Vec::with_capacity_in(words, alloc);
@@ -467,7 +483,7 @@ impl<A: Allocator + Copy> Vtable<A> {
             if let Some((mask, _)) = witness {
                 match *w {
                     Word::Method { .. } if i < 64 && ((mask >> i) & 1) != 0 => {}
-                    _ => continue,
+                    Word::Method { .. } | Word::Super { .. } => continue,
                 }
             }
             let offset = 8 * (header_words + word_idx);
@@ -570,12 +586,14 @@ pub enum SinglePayloadTagSpec {
 
 impl SinglePayloadTagSpec {
     pub fn of(layout: &Layout) -> Result<Self, BuildError> {
-        if let Some(niche) = layout.niche
-            && let Some((start, reserved)) = niche.reserve(1)
-        {
-            let offset = u32::try_from(niche.offset)
-                .map_err(|_| BuildError::Malformed { what: "a witness enum niche offset exceeds u32" })?;
-            return Ok(Self::Niche { offset, prim_bytes: reserved.prim.size() as u8, start });
+        if let Some(niche) = layout.niche {
+            if let Some((start, reserved)) = niche.reserve(1) {
+                let offset = u32::try_from(niche.offset)
+                    .map_err(|_| BuildError::Malformed { what: "a witness enum niche offset exceeds u32" })?;
+                let prim_bytes = u8::try_from(reserved.prim.size())
+                    .map_err(|_| BuildError::Malformed { what: "a witness enum niche primitive exceeds 255 bytes" })?;
+                return Ok(Self::Niche { offset, prim_bytes, start });
+            }
         }
         let tag_bytes = if layout.align <= 4 && (!layout.is_zst() || layout.align > 0) { 1 << layout.align } else { 1 };
         Ok(Self::Direct { tag_bytes })
@@ -785,7 +803,7 @@ impl PolyWitness {
     /// digest (`ObjectTrait::shape`).
     pub fn of_shape(shape: &Shape<'_>, digest: ContentId) -> Result<PolyWitness, VtableError> {
         let body_words = u32::try_from(shape.words.len()).map_err(|_| VtableError::TooLarge)?;
-        body_words.checked_add(WITNESS_HEADER_WORDS).ok_or(VtableError::TooLarge)?;
+        table_bytes(shape.words.len(), WITNESS_HEADER_WORDS)?;
         Ok(PolyWitness {
             header_words: WITNESS_HEADER_WORDS,
             body_words,

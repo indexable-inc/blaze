@@ -403,9 +403,10 @@ impl Adts for FxAdts<'_> {
     }
 
     fn drop_impl(&self, ty: PTy, ground: &mut PortableTys<'_>) -> Result<Option<ItemKey>, crate::BuildError> {
-        Ok(match ground.view().node(ty) {
-            Ok(PNode::Adt(k, _)) => self.w.boxes.drops.iter().find(|(a, _)| *a == k).map(|&(_, d)| d),
-            _ => None,
+        Ok(if let Ok(PNode::Adt(k, _)) = ground.view().node(ty) {
+            self.w.boxes.drops.iter().find(|(a, _)| *a == k).map(|&(_, d)| d)
+        } else {
+            None
         })
     }
 

@@ -158,14 +158,19 @@ fn normalize_ground_steps(
                 PNode::ExProj { trait_, name, args, term } => {
                     PNode::ExProj { trait_, name, args: remap_list(ground, args, &reached, &mapped, &mut list)?, term: m(term)? }
                 }
-                PNode::Pat(t, l) => PNode::Pat(m(t)?, l),
+                PNode::Pat(t, l) => PNode::Pat(m(t)?, remap_list(ground, l, &reached, &mapped, &mut list)?),
                 PNode::Ref(mu, t) => PNode::Ref(mu, m(t)?),
                 PNode::OutRef(t) => PNode::OutRef(m(t)?),
                 PNode::Ptr(mu, t) => PNode::Ptr(mu, m(t)?),
                 PNode::Slice(t) => PNode::Slice(m(t)?),
                 PNode::Array(t, len) => PNode::Array(m(t)?, m(len)?),
                 PNode::ConstValue { ty, bits } => PNode::ConstValue { ty: m(ty)?, bits },
-                _ => return Err(BuildError::UnsupportedSig { what: "a projection inside a closure's or a future's type" }),
+                PNode::Future(..) => return Err(BuildError::UnsupportedSig { what: "a projection inside a future's type" }),
+                PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
+                | PNode::Str | PNode::Never | PNode::Param(_) | PNode::ConstParam(_) | PNode::Alias { .. }
+                | PNode::Infer | PNode::Error | PNode::ExAuto(_) | PNode::Foreign(_) => {
+                    return Err(BuildError::Malformed { what: "unexpected changed child during type normalization" });
+                }
             };
             mapped[idx] = ground.intern(new).map_err(full)?;
         }
@@ -253,6 +258,31 @@ mod tests {
             }
             Err(BuildError::Projection { trait_, name })
         }
+    }
+
+    #[test]
+    fn normalization_rewrites_pattern_bounds_with_the_base() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut g = PortableTys::new_in(alloc);
+        let facts = SymbolicFacts {
+            symbolic_trait: ItemKey(10),
+            step1_trait: ItemKey(11),
+            step2_trait: ItemKey(12),
+            calls: Cell::new(0),
+        };
+        let base = g.intern(PNode::Uint(UintTy::U64)).unwrap();
+        let args = g.intern_list(&[base]).unwrap();
+        let alias = g.intern(PNode::Alias { trait_: facts.step2_trait, name: Name::of("Bound"), args }).unwrap();
+        let mut pattern = |ty| {
+            let bound = g.intern(PNode::ConstValue { ty, bits: 9 }).unwrap();
+            let bounds = g.intern_list(&[bound, bound]).unwrap();
+            g.intern(PNode::Pat(ty, bounds)).unwrap()
+        };
+        let input = pattern(alias);
+        let expected = pattern(base);
+        let (actual, rounds) = normalize_ground_steps(&mut g, input, &facts, alloc).unwrap();
+        assert_eq!((actual, rounds), (expected, 2));
+        assert_eq!(facts.calls.get(), 1);
     }
 
     #[test]

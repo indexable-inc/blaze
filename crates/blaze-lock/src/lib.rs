@@ -3,9 +3,10 @@
 //! construction (`Lock::new("store.packs", ..)`) and built on blaze's own word locks
 //! ([`raw`]: a futex word on Linux, `os_sync_wait_on_address` on macOS, `WaitOnAddress` on Windows).
 //!
-//! The fast path is [`raw`]'s: an uncontended acquire is its one compare-and-swap, and a
-//! release adds one relaxed load of a counter on the same cache line. Nothing reads a clock,
-//! a thread-local or the profiler until an acquire has to wait. Then, on the slow path only:
+//! An uncontended acquire uses the raw lock's compare-and-swap. Exclusive acquires also read
+//! the thread mark and publish it, and exclusive releases publish zero. Each publication uses
+//! a SeqCst owner store and a SeqCst waiter load. Every release also checks the waiter count
+//! with a relaxed load for profiling. Clocks and probes are used only on the slow path:
 //!
 //! - the wait opens the profiler's `wait` span naming the lock (`every-wait-says-what`);
 //! - the waiter's start and end come from the [`Probe`]'s clock (the profiler's, or a
@@ -21,8 +22,7 @@
 //! holder it waited behind (the holder's task, [`blaze_meter::doing`], and its hold) to
 //! [`blaze_meter::lock_waited`], into the thread's lock table, which a task's `Used` and the
 //! profile's `locks:` section read. Without a probe the clock is the lock's own monotonic
-//! nanosecond counter, read only on a slow path. A lock with no contention has no slot and
-//! pays nothing.
+//! nanosecond counter, read only on a slow path. Uncontended locks need no contention slot.
 
 #![no_std]
 #![deny(unsafe_code)]
@@ -130,7 +130,8 @@ pub trait Probe: Sync {
     fn span(&self) -> u64;
     /// The calling thread, as the probe numbers threads.
     fn thread(&self) -> u64;
-    /// Opens the span of a wait on `awaits`; its token is given back to [`Probe::wait_end`].
+    /// Opens the span of a wait on `awaits`; normal completion returns its token to
+    /// [`Probe::wait_end`], including cancellation. Unwind skips probe callbacks.
     fn wait_begin(&self, awaits: Awaits) -> u64;
     fn wait_end(&self, token: u64);
     /// Takes one wait. Called while the waiter holds the lock it waited for, so it must not
@@ -138,12 +139,36 @@ pub trait Probe: Sync {
     fn record(&self, wait: &LockWait);
     /// Opens the span of a file call that may wait for a device, made on a driver's thread
     /// off its loop ([`io_wait`]): `op` is what the call does (`clone`, `write back`) and
-    /// `file` the file it is made on. Its token is given back to [`Probe::wait_end`]; `None`
+    /// `file` the file it is made on. Normal completion returns its token to [`Probe::wait_end`]; `None`
     /// from a probe that names no such call (a test's), which is the default.
     fn io_begin(&self, op: &'static str, file: &str) -> Option<u64> {
         let _ = (op, file);
         None
     }
+}
+
+struct Span(&'static dyn Probe, u64);
+impl Span {
+    // Consume the token before calling the probe, even if it panics.
+    fn finish(span: Option<Self>) {
+        if let Some(span) = span {
+            span.0.wait_end(span.1);
+        }
+    }
+}
+
+// Only hosted targets can allocate a contention slot. Abort builds never
+// unwind and need no runtime query.
+#[cfg(all(panic = "unwind", any(target_os = "linux", target_os = "macos", windows)))]
+#[allow(blaze::std_use, reason = "only the hosted unwind runtime exposes the thread panic state")]
+fn unwinding() -> bool {
+    extern crate std;
+    std::thread::panicking()
+}
+
+#[cfg(not(all(panic = "unwind", any(target_os = "linux", target_os = "macos", windows))))]
+fn unwinding() -> bool {
+    false
 }
 
 /// Runs `call`, a file call that may wait for a device (a clone, a write-back, a listing),
@@ -153,11 +178,9 @@ pub trait Probe: Sync {
 /// installed the call runs as it is.
 pub fn io_wait<R>(op: &'static str, file: &str, call: impl FnOnce() -> R) -> R {
     let probe = installed();
-    let token = probe.and_then(|it| it.io_begin(op, file));
+    let span = probe.and_then(|it| it.io_begin(op, file).map(|token| Span(it, token)));
     let result = call();
-    if let (Some(probe), Some(token)) = (probe, token) {
-        probe.wait_end(token);
-    }
+    Span::finish(span);
     result
 }
 
@@ -216,7 +239,9 @@ fn behind(mode: Mode, holder: Option<Mode>) -> blaze_meter::Behind {
     match (mode, holder) {
         (Mode::Read, _) => blaze_meter::Behind::ReadBehindWrite,
         (Mode::Write, Some(Mode::Read)) => blaze_meter::Behind::WriteBehindRead,
-        _ => blaze_meter::Behind::Holder,
+        (Mode::Lock, _) | (Mode::Write, None | Some(Mode::Lock | Mode::Write)) => {
+            blaze_meter::Behind::Holder
+        }
     }
 }
 
@@ -231,9 +256,10 @@ struct Meta {
     /// A lock on the recording path itself: it never records (it would record into itself).
     unrecorded: bool,
     /// The thread mark of its exclusive holder ([`thread_mark`]), 0 when free or held shared:
-    /// the wait-for graph's edge from a waiter to who it waits behind. One relaxed store on
+    /// the wait-for graph's edge from a waiter to who it waits behind. One stamp on
     /// acquire and one on release, to the cache line the acquire's CAS already owns.
     owner: AtomicU64,
+    graph: graph::Owner,
 }
 
 impl Meta {
@@ -244,6 +270,7 @@ impl Meta {
             contention: AtomicPtr::new(ptr::null_mut()),
             unrecorded,
             owner: AtomicU64::new(0),
+            graph: graph::Owner::new(),
         }
     }
 
@@ -262,7 +289,12 @@ impl Meta {
     /// Stamps the calling thread as the exclusive holder.
     #[inline]
     fn stamp(&self) {
-        self.owner.store(thread_mark(), Ordering::Relaxed);
+        self.graph.publish(self, thread_mark());
+    }
+
+    #[inline]
+    fn clear_owner(&self) {
+        self.graph.publish(self, 0);
     }
 
     /// The probe this lock records into, if any.
@@ -311,6 +343,9 @@ impl Meta {
     #[cold]
     #[inline(never)]
     fn released(&self, site: &'static Location<'static>, mode: Mode, acquired_ns: u64) {
+        if unwinding() {
+            return;
+        }
         let probe = self.probe();
         let slot = self.slot_or_make();
         let now = Meta::now_ns(probe, slot);
@@ -342,6 +377,7 @@ fn release_slot(it: *mut Contention) {
 
 impl Drop for Meta {
     fn drop(&mut self) {
+        self.graph.retire(*self.waiting.get_mut() != 0);
         let it = *self.contention.get_mut();
         if !it.is_null() {
             release_slot(it);
@@ -359,10 +395,8 @@ struct Waiting<'a> {
     value_type: &'static str,
     start_ns: u64,
     span: u64,
-    token: u64,
-    /// Its row in the wait-for graph, while it waits: held for its drop, which takes the row
-    /// out, and never read.
-    _registered: Option<graph::Registered>,
+    token: Option<Span>,
+    registered: Option<graph::Registered>,
     ended: bool,
 }
 
@@ -385,31 +419,43 @@ impl<'a> Waiting<'a> {
         site: &'static Location<'static>,
         mode: Mode,
         value_type: &'static str,
+        limit: Option<Duration>,
     ) -> Waiting<'a> {
         let probe = meta.probe();
         // The slot and the waiting count, with or without a probe: the holder's release leaves
         // itself for the meter too.
         let slot = meta.slot_or_make();
         let start_ns = Meta::now_ns(probe, slot);
-        if meta.waiting.fetch_add(1, Ordering::Relaxed) == 0 {
+        // A probe may notify the holder from wait_begin. Publish before
+        // that callback and roll back if registration or the probe unwinds.
+        struct Starting<'a>(&'a AtomicU32);
+        impl Drop for Starting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        if meta.waiting.fetch_add(1, Ordering::SeqCst) == 0 {
             slot.since_ns.store(start_ns, Ordering::Relaxed);
         }
+        let starting = Starting(&meta.waiting);
         let (span, token) = match probe {
-            None => (0, 0),
-            Some(probe) => (probe.span(), probe.wait_begin(Awaits::Lock(meta.name, mode))),
+            None => (0, None),
+            Some(probe) => (probe.span(), Some(Span(probe, probe.wait_begin(Awaits::Lock(meta.name, mode))))),
         };
         // With no probe there is no clock to age a wait by, so the graph does not see it: the
         // daemon, whose watchdog reads the graph, always has the profiler's probe installed.
         let registered = probe.map(|_| {
-            graph::register(
-                graph::lock(meta.name, mode, ptr::from_ref(meta).addr()),
+            graph::register_lock(meta, stall::WaitRow {
+                thread: thread_mark(),
                 span,
-                start_ns,
-                None,
-                Some(site),
-                Some(&meta.owner),
-            )
+                since_ns: start_ns,
+                deadline_ns: deadline(start_ns, limit),
+                on: graph::lock(meta.name, mode, ptr::from_ref(meta).addr()),
+                holder: None,
+                site: Some(site),
+            })
         });
+        core::mem::forget(starting);
         Waiting {
             meta,
             probe,
@@ -419,7 +465,7 @@ impl<'a> Waiting<'a> {
             start_ns,
             span,
             token,
-            _registered: registered,
+            registered,
             ended: false,
         }
     }
@@ -444,14 +490,43 @@ impl<'a> Waiting<'a> {
         );
     }
 
-    /// The lock taken: ends the span, records the wait, and gives the guard's acquire time.
-    fn taken(mut self) -> u64 {
+    fn unregister(&mut self) {
+        self.registered = None;
+        self.meta.waiting.fetch_sub(1, Ordering::SeqCst);
         self.ended = true;
-        self._registered = None;
-        if let Some(probe) = self.probe {
-            probe.wait_end(self.token);
+    }
+
+    fn finish_cancelled(&mut self) {
+        self.unregister();
+        Span::finish(self.token.take());
+    }
+
+    fn timed_out(mut self) {
+        self.finish_cancelled();
+        let slot = self.meta.slot_or_make();
+        self.charge(slot, Meta::now_ns(self.probe, slot), None);
+    }
+
+    /// The caller holds the raw guard throughout. On a probe panic, clear
+    /// the stamp here before that guard unlocks, without running release probes.
+    fn taken(mut self) -> u64 {
+        struct Rollback<'a>(&'a Meta);
+        impl Drop for Rollback<'_> {
+            fn drop(&mut self) {
+                self.0.clear_owner();
+            }
         }
-        self.meta.waiting.fetch_sub(1, Ordering::Relaxed);
+
+        // Remove our wait edge before the graph can see us as the owner.
+        self.unregister();
+        let rollback = match self.mode {
+            Mode::Read => None,
+            Mode::Lock | Mode::Write => {
+                self.meta.stamp();
+                Some(Rollback(self.meta))
+            }
+        };
+        Span::finish(self.token.take());
         let slot = self.meta.slot_or_make();
         let now = Meta::now_ns(self.probe, slot);
         let holder = slot.held.lock().take();
@@ -469,6 +544,7 @@ impl<'a> Waiting<'a> {
                 holder,
             });
         }
+        core::mem::forget(rollback);
         // 0 means "took it without waiting" to a release.
         now.max(1)
     }
@@ -479,15 +555,11 @@ impl Drop for Waiting<'_> {
         if self.ended {
             return;
         }
-        // Given up (a timed acquire that timed out, a simulation's dropped wait): a wait with no
-        // holder, charged all the same.
-        if let Some(probe) = self.probe {
-            probe.wait_end(self.token);
+        if unwinding() {
+            self.unregister();
+        } else {
+            self.finish_cancelled();
         }
-        self.meta.waiting.fetch_sub(1, Ordering::Relaxed);
-        let slot = self.meta.slot_or_make();
-        let now = Meta::now_ns(self.probe, slot);
-        self.charge(slot, now, None);
     }
 }
 
@@ -505,7 +577,8 @@ pub struct LockGuard<'a, T: ?Sized> {
     meta: &'a Meta,
     site: &'static Location<'static>,
     /// When it was taken, on the probe's clock; 0 when it was taken without waiting.
-    acquired_ns: u64,
+    /// None disarms release recording while a signal splits the hold.
+    acquired_ns: Option<u64>,
     inner: raw::MutexGuard<'a, T>,
 }
 
@@ -571,7 +644,7 @@ impl<T: ?Sized> Lock<T> {
         match self.raw.try_lock() {
             Some(inner) => {
                 self.meta.stamp();
-                LockGuard { meta: &self.meta, site, acquired_ns: 0, inner }
+                LockGuard { meta: &self.meta, site, acquired_ns: Some(0), inner }
             }
             None => self.lock_slow(site),
         }
@@ -580,11 +653,10 @@ impl<T: ?Sized> Lock<T> {
     #[cold]
     #[inline(never)]
     fn lock_slow(&self, site: &'static Location<'static>) -> LockGuard<'_, T> {
-        let waiting = Waiting::begin(&self.meta, site, Mode::Lock, type_name::<T>());
+        let waiting = Waiting::begin(&self.meta, site, Mode::Lock, type_name::<T>(), None);
         let inner = self.raw.lock();
-        self.meta.stamp();
         let acquired_ns = waiting.taken();
-        LockGuard { meta: &self.meta, site, acquired_ns, inner }
+        LockGuard { meta: &self.meta, site, acquired_ns: Some(acquired_ns), inner }
     }
 
     /// The lock if no one holds it, without waiting (and so without a record).
@@ -594,7 +666,7 @@ impl<T: ?Sized> Lock<T> {
         let site = Location::caller();
         self.raw.try_lock().map(|inner| {
             self.meta.stamp();
-            LockGuard { meta: &self.meta, site, acquired_ns: 0, inner }
+            LockGuard { meta: &self.meta, site, acquired_ns: Some(0), inner }
         })
     }
 
@@ -605,13 +677,15 @@ impl<T: ?Sized> Lock<T> {
         let site = Location::caller();
         if let Some(inner) = self.raw.try_lock() {
             self.meta.stamp();
-            return Some(LockGuard { meta: &self.meta, site, acquired_ns: 0, inner });
+            return Some(LockGuard { meta: &self.meta, site, acquired_ns: Some(0), inner });
         }
-        let waiting = Waiting::begin(&self.meta, site, Mode::Lock, type_name::<T>());
-        let inner = self.raw.try_lock_for(most)?;
-        self.meta.stamp();
+        let waiting = Waiting::begin(&self.meta, site, Mode::Lock, type_name::<T>(), Some(most));
+        let Some(inner) = self.raw.try_lock_for(most) else {
+            waiting.timed_out();
+            return None;
+        };
         let acquired_ns = waiting.taken();
-        Some(LockGuard { meta: &self.meta, site, acquired_ns, inner })
+        Some(LockGuard { meta: &self.meta, site, acquired_ns: Some(acquired_ns), inner })
     }
 
     /// Begins a wait for the lock without blocking: the slow path's first half, for a
@@ -619,7 +693,7 @@ impl<T: ?Sized> Lock<T> {
     /// waiting from now, as a blocked acquire's does.
     #[track_caller]
     pub fn enqueue(&self) -> Queued<'_, T> {
-        let waiting = Waiting::begin(&self.meta, Location::caller(), Mode::Lock, type_name::<T>());
+        let waiting = Waiting::begin(&self.meta, Location::caller(), Mode::Lock, type_name::<T>(), None);
         Queued { lock: self, waiting }
     }
 
@@ -636,7 +710,8 @@ impl<T: ?Sized> Lock<T> {
     }
 }
 
-/// A wait for a [`Lock`] begun by [`Lock::enqueue`].
+/// A wait for a [`Lock`] begun by [`Lock::enqueue`]. Dropping it without taking
+/// the lock normally closes the span without recording an acquisition or charging the meter.
 pub struct Queued<'a, T: ?Sized> {
     lock: &'a Lock<T>,
     waiting: Waiting<'a>,
@@ -649,10 +724,9 @@ impl<'a, T: ?Sized> Queued<'a, T> {
             None => Err(self),
             Some(inner) => {
                 let Queued { lock, waiting } = self;
-                lock.meta.stamp();
                 let site = waiting.site;
                 let acquired_ns = waiting.taken();
-                Ok(LockGuard { meta: &lock.meta, site, acquired_ns, inner })
+                Ok(LockGuard { meta: &lock.meta, site, acquired_ns: Some(acquired_ns), inner })
             }
         }
     }
@@ -661,9 +735,11 @@ impl<'a, T: ?Sized> Queued<'a, T> {
 impl<T: ?Sized> Drop for LockGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
-        self.meta.owner.store(0, Ordering::Relaxed);
+        self.meta.clear_owner();
         if self.meta.waiting.load(Ordering::Relaxed) != 0 {
-            self.meta.released(self.site, Mode::Lock, self.acquired_ns);
+            if let Some(at) = self.acquired_ns {
+                self.meta.released(self.site, Mode::Lock, at);
+            }
         }
     }
 }
@@ -770,7 +846,7 @@ impl<T: ?Sized> ReadLock<T> {
     #[cold]
     #[inline(never)]
     fn read_slow(&self, site: &'static Location<'static>) -> ReadGuard<'_, T> {
-        let waiting = Waiting::begin(&self.meta, site, Mode::Read, type_name::<T>());
+        let waiting = Waiting::begin(&self.meta, site, Mode::Read, type_name::<T>(), None);
         let inner = self.raw.read();
         let acquired_ns = waiting.taken();
         ReadGuard { meta: &self.meta, site, acquired_ns, inner }
@@ -792,9 +868,8 @@ impl<T: ?Sized> ReadLock<T> {
     #[cold]
     #[inline(never)]
     fn write_slow(&self, site: &'static Location<'static>) -> WriteGuard<'_, T> {
-        let waiting = Waiting::begin(&self.meta, site, Mode::Write, type_name::<T>());
+        let waiting = Waiting::begin(&self.meta, site, Mode::Write, type_name::<T>(), None);
         let inner = self.raw.write();
-        self.meta.stamp();
         let acquired_ns = waiting.taken();
         WriteGuard { meta: &self.meta, site, acquired_ns, inner }
     }
@@ -823,8 +898,11 @@ impl<T: ?Sized> ReadLock<T> {
         if let Some(inner) = self.raw.try_read() {
             return Some(ReadGuard { meta: &self.meta, site, acquired_ns: 0, inner });
         }
-        let waiting = Waiting::begin(&self.meta, site, Mode::Read, type_name::<T>());
-        let inner = self.raw.try_read_for(timeout)?;
+        let waiting = Waiting::begin(&self.meta, site, Mode::Read, type_name::<T>(), Some(timeout));
+        let Some(inner) = self.raw.try_read_for(timeout) else {
+            waiting.timed_out();
+            return None;
+        };
         let acquired_ns = waiting.taken();
         Some(ReadGuard { meta: &self.meta, site, acquired_ns, inner })
     }
@@ -837,9 +915,11 @@ impl<T: ?Sized> ReadLock<T> {
             self.meta.stamp();
             return Some(WriteGuard { meta: &self.meta, site, acquired_ns: 0, inner });
         }
-        let waiting = Waiting::begin(&self.meta, site, Mode::Write, type_name::<T>());
-        let inner = self.raw.try_write_for(timeout)?;
-        self.meta.stamp();
+        let waiting = Waiting::begin(&self.meta, site, Mode::Write, type_name::<T>(), Some(timeout));
+        let Some(inner) = self.raw.try_write_for(timeout) else {
+            waiting.timed_out();
+            return None;
+        };
         let acquired_ns = waiting.taken();
         Some(WriteGuard { meta: &self.meta, site, acquired_ns, inner })
     }
@@ -865,7 +945,7 @@ impl<T: ?Sized> Drop for ReadGuard<'_, T> {
 impl<T: ?Sized> Drop for WriteGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
-        self.meta.owner.store(0, Ordering::Relaxed);
+        self.meta.clear_owner();
         if self.meta.waiting.load(Ordering::Relaxed) != 0 {
             self.meta.released(self.site, Mode::Write, self.acquired_ns);
         }
@@ -909,6 +989,10 @@ impl<T: ?Sized + fmt::Debug> fmt::Debug for ReadLock<T> {
 
 // --- Signal -----------------------------------------------------------------------------------
 
+fn deadline(start: u64, limit: Option<Duration>) -> Option<u64> {
+    limit.map(|it| start.saturating_add(u64::try_from(it.as_nanos()).unwrap_or(u64::MAX)))
+}
+
 /// Runs `wait`, a wait for a notify of the signal `name` (a [`Signal`]'s or a channel's), inside
 /// its span and wait-graph row; `left` is the time from now to its deadline (`None`: it has
 /// none), which the row says on the probe's clock.
@@ -918,18 +1002,15 @@ pub fn signal_span<R>(
     wait: impl FnOnce() -> R,
 ) -> R {
     let probe = installed();
-    let token = probe.map(|it| it.wait_begin(Awaits::Signal(name)));
+    let span = probe.map(|it| Span(it, it.wait_begin(Awaits::Signal(name))));
     let registered = probe.map(|probe| {
         let now_ns = probe.now_ns();
-        let deadline_ns = left
-            .map(|it| now_ns.saturating_add(u64::try_from(it.as_nanos()).unwrap_or(u64::MAX)));
+        let deadline_ns = deadline(now_ns, left);
         graph::register(stall::Blocked::Signal(name), probe.span(), now_ns, deadline_ns, None, None)
     });
     let result = wait();
     drop(registered);
-    if let (Some(probe), Some(token)) = (probe, token) {
-        probe.wait_end(token);
-    }
+    Span::finish(span);
     result
 }
 
@@ -952,15 +1033,39 @@ impl Signal {
         self.name
     }
 
-    /// Runs `wait` inside the signal's span and wait-graph row; `left` is the time from now to
-    /// its deadline (`None`: it has none), which the row says on the probe's clock.
-    fn span<R>(&self, left: Option<Duration>, wait: impl FnOnce() -> R) -> R {
-        signal_span(self.name, left, wait)
+    /// A condition wait splits a guard into two distinct holds. Keep the
+    /// predicate out of the wait graph: it can itself block on another lock.
+    fn park<T: ?Sized>(&self, guard: &mut LockGuard<'_, T>, left: Option<Duration>) -> bool {
+        struct Restamp<'a>(&'a Meta);
+
+        impl Drop for Restamp<'_> {
+            fn drop(&mut self) {
+                self.0.stamp();
+            }
+        }
+
+        // A probe can unwind before we let go or after we reacquire. Drop
+        // still clears the owner and unlocks, but must not retry the probe.
+        let acquired = guard.acquired_ns.take();
+        let result = signal_span(self.name, left, || {
+            let meta = guard.meta;
+            if meta.waiting.load(Ordering::Relaxed) != 0 {
+                if let Some(at) = acquired {
+                    meta.released(guard.site, Mode::Lock, at);
+                }
+            }
+            meta.clear_owner();
+            // The raw guard restores ownership even on unwind.
+            let _restamp = Restamp(meta);
+            self.raw.wait(&mut guard.inner, left)
+        });
+        guard.acquired_ns = Some(0);
+        result
     }
 
     /// Waits for a notify, letting `guard`'s lock go meanwhile.
     pub fn wait<T: ?Sized>(&self, guard: &mut LockGuard<'_, T>) {
-        self.span(None, || _ = self.raw.wait(&mut guard.inner, None));
+        self.park(guard, None);
     }
 
     /// Waits while `condition` holds.
@@ -969,16 +1074,14 @@ impl Signal {
         guard: &mut LockGuard<'_, T>,
         mut condition: impl FnMut(&mut T) -> bool,
     ) {
-        self.span(None, || {
-            while condition(&mut *guard.inner) {
-                self.raw.wait(&mut guard.inner, None);
-            }
-        });
+        while condition(&mut *guard.inner) {
+            self.wait(guard);
+        }
     }
 
     /// Waits for a notify for at most `most`: whether it passed first.
     pub fn wait_for<T: ?Sized>(&self, guard: &mut LockGuard<'_, T>, most: Duration) -> bool {
-        self.span(Some(most), || self.raw.wait(&mut guard.inner, Some(most)))
+        self.park(guard, Some(most))
     }
 
     /// Waits while `condition` holds, for at most `most`: whether it passed first (with
@@ -986,29 +1089,19 @@ impl Signal {
     pub fn wait_while_for<T: ?Sized>(
         &self,
         guard: &mut LockGuard<'_, T>,
-        condition: impl FnMut(&mut T) -> bool,
+        mut condition: impl FnMut(&mut T) -> bool,
         most: Duration,
     ) -> bool {
         let start_ns = raw::monotonic_ns();
-        self.span(Some(most), || Self::wait_while_within(&self.raw, guard, condition, start_ns, most))
-    }
-
-    /// The loop of [`Signal::wait_while_for`]: each wait is given what is left now of `most`
-    /// from `start_ns`.
-    fn wait_while_within<T: ?Sized>(
-        raw: &raw::Cond,
-        guard: &mut LockGuard<'_, T>,
-        mut condition: impl FnMut(&mut T) -> bool,
-        start_ns: u64,
-        most: Duration,
-    ) -> bool {
         while condition(&mut *guard.inner) {
             let elapsed = Duration::from_nanos(raw::monotonic_ns().saturating_sub(start_ns));
             let left = most.saturating_sub(elapsed);
             if left.is_zero() {
                 return true;
             }
-            raw.wait(&mut guard.inner, Some(left));
+            if self.wait_for(guard, left) {
+                return condition(&mut *guard.inner);
+            }
         }
         false
     }
@@ -1075,3 +1168,121 @@ pub type SharedMapBy<K, V, S, A> = blaze_hash::shared::Map<K, V, S, A, MapLock>;
 /// [`SharedSet`] on a named hasher `S`, as [`SharedMapBy`].
 #[expect(clippy::disallowed_types, reason = "the one instantiation of the shared set (D64)")]
 pub type SharedSetBy<K, S, A> = blaze_hash::shared::Set<K, S, A, MapLock>;
+
+#[cfg(all(test, not(blaze_check)))]
+mod tests {
+    use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn signal_reacquire_restores_owner_after_another_holder() {
+        let lock = Lock::new("signal.owner", false);
+        let signal = Signal::new("ready");
+        std::thread::scope(|scope| {
+            let mut guard = lock.lock();
+            scope.spawn(|| {
+                *lock.lock() = true;
+                signal.notify_one();
+            });
+            signal.wait_while(&mut guard, |ready| !*ready);
+            assert_eq!(lock.meta.owner.load(Ordering::Relaxed), thread_mark());
+            assert_eq!(guard.acquired_ns, Some(0));
+        });
+    }
+
+    #[test]
+    fn timed_wait_deadline_never_becomes_unbounded() {
+        assert_eq!(deadline(42, None), None);
+        assert_eq!(deadline(42, Some(Duration::ZERO)), Some(42));
+        assert_eq!(deadline(42, Some(Duration::from_nanos(5))), Some(47));
+        assert_eq!(deadline(42, Some(Duration::MAX)), Some(u64::MAX));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn queued_cancellation_closes_only_the_wait_span() {
+        struct Counting(AtomicU64);
+        impl Probe for Counting {
+            fn now_ns(&self) -> u64 { 1 }
+            fn span(&self) -> u64 { 0 }
+            fn thread(&self) -> u64 { thread_mark() }
+            fn wait_begin(&self, _: Awaits) -> u64 { 42 }
+            fn wait_end(&self, token: u64) {
+                assert_eq!(token, 42);
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            fn record(&self, _: &LockWait) { panic!("cancelled wait acquired the lock"); }
+        }
+        static PROBE: Counting = Counting(AtomicU64::new(0));
+        let lock = Lock::probed("cancel", (), &PROBE);
+        let _held = lock.lock();
+        drop(lock.enqueue().take());
+        assert_eq!(lock.meta.waiting.load(Ordering::Relaxed), 0);
+        assert_eq!(PROBE.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(all(panic = "unwind", any(target_os = "linux", target_os = "macos", windows)))]
+    #[test]
+    fn failed_park_release_is_not_retried_when_guard_drops() {
+        struct FailingRelease;
+        impl Probe for FailingRelease {
+            fn now_ns(&self) -> u64 { 1 }
+            fn span(&self) -> u64 { 0 }
+            fn thread(&self) -> u64 { panic!("release failed"); }
+            fn wait_begin(&self, _: Awaits) -> u64 { 1 }
+            fn wait_end(&self, _: u64) {}
+            fn record(&self, _: &LockWait) {}
+        }
+        let lock = Lock::probed("park.release", (), &FailingRelease);
+        let mut guard = lock.lock();
+        let _queued = lock.enqueue();
+        let signal = Signal::new("ready");
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            signal.wait_for(&mut guard, Duration::ZERO);
+        }));
+        assert!(failed.is_err());
+        assert_eq!(lock.meta.owner.load(Ordering::Relaxed), thread_mark());
+        drop(guard);
+        assert_eq!(lock.meta.owner.load(Ordering::Relaxed), 0);
+        assert!(!lock.is_locked());
+    }
+
+    #[cfg(all(panic = "unwind", any(target_os = "linux", target_os = "macos", windows)))]
+    #[test]
+    fn failed_probe_does_not_leave_waiter_or_owner() {
+        static OBSERVED: AtomicU64 = AtomicU64::new(0);
+        fn probed_lock() -> &'static Lock<()> {
+            static LOCK: std::sync::OnceLock<Lock<()>> = std::sync::OnceLock::new();
+            LOCK.get_or_init(|| Lock::probed("probe.failure", (), &Failing))
+        }
+
+        struct Failing;
+        impl Probe for Failing {
+            fn now_ns(&self) -> u64 { 1 }
+            fn span(&self) -> u64 { 1 }
+            fn thread(&self) -> u64 { thread_mark() }
+            fn wait_begin(&self, _: Awaits) -> u64 { 1 }
+            fn wait_end(&self, _: u64) {
+                let owner = probed_lock().meta.owner.load(Ordering::Relaxed);
+                OBSERVED.store(owner, Ordering::Relaxed);
+                panic!("probe failure");
+            }
+            fn record(&self, _: &LockWait) {}
+        }
+        let lock = probed_lock();
+        let abandoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _queued = lock.enqueue();
+            panic!("operation failure");
+        }));
+        assert!(abandoned.is_err());
+        assert_eq!(lock.meta.waiting.load(Ordering::Relaxed), 0);
+        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _result = lock.enqueue().take();
+        }));
+        assert!(failure.is_err());
+        assert_eq!(OBSERVED.load(Ordering::Relaxed), thread_mark());
+        assert_eq!(lock.meta.waiting.load(Ordering::Relaxed), 0);
+        assert_eq!(lock.meta.owner.load(Ordering::Relaxed), 0);
+        assert!(!lock.is_locked());
+    }
+}

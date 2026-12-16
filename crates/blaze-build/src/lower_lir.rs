@@ -32,6 +32,27 @@ pub struct BitFieldLayout {
     pub signed: bool,
 }
 
+/// Exact bytes touched by either a load or a read-modify-write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BitWindow {
+    first: u64,
+    bytes: u64,
+    shift: u32,
+}
+
+impl BitFieldLayout {
+    fn window(self, container_size: u64) -> Option<BitWindow> {
+        let first = u64::from(self.bit_offset / 8);
+        let shift = self.bit_offset % 8;
+        let bits = shift + u32::from(self.bit_width);
+        let bytes = u64::from((bits + 7) / 8);
+        if self.bit_width == 0 || bits > 128 || first + bytes > container_size {
+            return None;
+        }
+        Some(BitWindow { first, bytes, shift })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FieldLayout {
     /// A sibling field can have a physical offset without a type in this body.
@@ -226,9 +247,7 @@ impl UnionStageBLayout {
         let mut member_ids = LinearGuard::new(Vec::with_capacity(count), |v: Vec<AirTy>| v.drop_with(alloc));
         for member in members {
             let (m_size, m_align) = member_layout(member)?;
-            if align_log(m_align).is_none() {
-                return Err(StageBError::Layout { ty });
-            }
+            align_log(m_align, ty)?;
             max_payload_size = max_payload_size.max(m_size);
             max_payload_align = max_payload_align.max(m_align);
             member_ids.push(member);
@@ -1106,6 +1125,7 @@ struct LocalState {
     ty: Option<Ty>,
     root_place: Option<PlaceId>,
     address_taken: bool,
+    align_log: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -1478,7 +1498,7 @@ fn compute_block_liveness(
 #[derive(Clone, Copy)]
 struct LocalLayout {
     size: u64,
-    align: u64,
+    align_log: u8,
     ty: Option<Ty>,
 }
 
@@ -1726,11 +1746,10 @@ using alloc: Alloc<'_> {
         let row = view.places.get(place.index()).ok_or(StageBError::Place { place })?;
         let initialized = matches!(view.locals[row.local.index()].kind, LocalKind::Param(_));
         let slot = builder.slot(1, 0, SlotKind::Temp);
-        if has_region
-            && let Some(names) = slot_names.as_deref_mut()
-            && let Some(offset) = cx.coroutine_drop_flag_offset(place)
-        {
-            names.push(SlotName { slot, offset });
+        if let Some(names) = slot_names.as_deref_mut().filter(|_| has_region) {
+            if let Some(offset) = cx.coroutine_drop_flag_offset(place) {
+                names.push(SlotName { slot, offset });
+            }
         }
         drop_slots.push((slot, initialized));
     }
@@ -1938,8 +1957,11 @@ struct Lower<'a, 'b, 's, A: Allocator + Clone, C, S: Sink<A>> {
     statement: u32,
 }
 
-fn align_log(align: u64) -> Option<u8> {
-    align.is_power_of_two().then_some(align.trailing_zeros() as u8)
+fn align_log(align: u64, ty: AirTy) -> Result<u8, StageBError> {
+    if !align.is_power_of_two() {
+        return Err(StageBError::Layout { ty });
+    }
+    u8::try_from(align.trailing_zeros()).map_err(|_| StageBError::Layout { ty })
 }
 
 fn index_range(range: Range) -> core::ops::Range<usize> {
@@ -1996,9 +2018,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
 
     fn local_layout(&mut self, ty: AirTy) -> Result<LocalLayout, StageBError> {
         let layout = self.cx.storage_layout(ty, self.tys)?;
-        if align_log(layout.align).is_none() {
-            return Err(StageBError::Layout { ty });
-        }
+        let align_log = align_log(layout.align, ty)?;
         let lir = match layout.kind {
             LayoutKind::Scalar(scalar) => Some(scalar),
             LayoutKind::Unsized { .. } => return Err(StageBError::Layout { ty }),
@@ -2015,7 +2035,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
             | LayoutKind::FlatEnum { .. }
             | LayoutKind::Closure { .. } => None,
         };
-        Ok(LocalLayout { size: layout.size, align: layout.align, ty: lir })
+        Ok(LocalLayout { size: layout.size, align_log, ty: lir })
     }
 
     fn emit(&mut self, throw_storage: bool) -> Result<(), StageBError> using alloc: Alloc<'_> {
@@ -2071,6 +2091,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
             };
             let state = &mut self.locals[index];
             state.ty = layout.ty;
+            state.align_log = layout.align_log;
             // Landing blocks accept only the exception pointer. Future poll
             // boundaries leave live locals to the coroutine slot splitter.
             // Entry pointer parameters of a coroutine (`result`, `state`, `cx`)
@@ -2087,15 +2108,15 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
             ) {
                 let size = u32::try_from(layout.size).map_err(|_| StageBError::Layout { ty: local.ty })?;
                 let kind = if matches!(local.kind, LocalKind::Var(_)) { SlotKind::Named } else { SlotKind::Temp };
-                let slot = self.builder.slot(size.max(1), layout.align.trailing_zeros() as u8, kind);
+                let slot = self.builder.slot(size.max(1), layout.align_log, kind);
                 state.slot = Some(slot);
                 let local_id = Local(index as u32);
                 self.cx.note_local_slot(local_id, slot);
-                if self.plan.is_some_and(|plan| plan.region.is_some())
-                    && let Some(names) = self.slot_names.as_deref_mut()
-                    && let Some(offset) = self.cx.coroutine_slot_offset(local_id)
-                {
-                    names.push(SlotName { slot, offset });
+                let has_region = self.plan.is_some_and(|plan| plan.region.is_some());
+                if let Some(names) = self.slot_names.as_deref_mut().filter(|_| has_region) {
+                    if let Some(offset) = self.cx.coroutine_slot_offset(local_id) {
+                        names.push(SlotName { slot, offset });
+                    }
                 }
                 self.stats.address_taken_locals += u32::from(state.address_taken);
             } else if !naked && layout.ty.is_some_and(|ty| !ty.is_none()) {
@@ -2107,7 +2128,8 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
                 } else {
                     let size = u32::try_from(layout.size).map_err(|_| StageBError::Layout { ty: local.ty })?;
                     let kind = if matches!(local.kind, LocalKind::Var(_)) { SlotKind::Named } else { SlotKind::Temp };
-                    ssa_candidates.push((index as u32, size, layout.align.trailing_zeros() as u8, kind));
+                    let local_index = u32::try_from(index).map_err(|_| StageBError::Layout { ty: local.ty })?;
+                    ssa_candidates.push((local_index, size, layout.align_log, kind));
                 }
             }
             if let LocalKind::Param(ordinal) = local.kind {
@@ -2363,14 +2385,12 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
                     | StmtKind::Defer(_)
                     | StmtKind::TailCall { .. } => None,
                 };
-                if let Some((ty, variant)) = constructor
-                    && let Some(present) = self.cx.single_enum_variant(ty, self.tys)?
-                    && present != variant
-                {
-                    // Specialization can remove an enum variant whose payload
-                    // became uninhabited. A constructor on that path cannot return.
-                    self.builder.unreachable();
-                    break;
+                if let Some((ty, variant)) = constructor {
+                    if self.cx.single_enum_variant(ty, self.tys)?.is_some_and(|present| present != variant) {
+                        // Specialization removed a variant with an uninhabited payload.
+                        self.builder.unreachable();
+                        break;
+                    }
                 }
                 if self.reads_absent_single_variant(row.kind)? {
                     self.builder.unreachable();
@@ -2395,9 +2415,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
             };
             if let Some(Proj::Downcast(variant)) = row.projection {
                 let base_ty = self.view.places[parent.index()].ty;
-                if let Some(present) = self.cx.single_enum_variant(base_ty, self.tys)?
-                    && present != variant
-                {
+                if self.cx.single_enum_variant(base_ty, self.tys)?.is_some_and(|present| present != variant) {
                     return Ok(true);
                 }
             }
@@ -2466,9 +2484,8 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
             Some(slot) => Some(self.builder.slot_addr(slot)),
             None if state.ty.is_none() => state.param,
             None if state.ty == Some(Ty::NONE) && self.plan.is_some() => {
-                let ty = self.view.locals[local.index()].ty;
-                let align = self.local_layout(ty).ok().map_or(1, |layout| layout.align.max(1));
-                let addr = self.builder.iconst(self.builder.usize_ty(), u128::from(align));
+                // Reuse the alignment validated when assigning storage to this local.
+                let addr = self.builder.iconst(self.builder.usize_ty(), 1u128 << state.align_log);
                 Some(self.builder.convert(Op::FromExposed, Flags::NONE, Ty::PTR, addr))
             }
             None => None,
@@ -2738,6 +2755,9 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
         };
         let (base, outer) = self.bitfield_of(parent)?;
         if let Some((outer_bf, outer_size)) = outer {
+            if u64::from(bf.bit_offset) + u64::from(bf.bit_width) > u64::from(outer_bf.bit_width) {
+                return Err(StageBError::Place { place: id });
+            }
             let bit_offset = outer_bf.bit_offset.checked_add(bf.bit_offset)
                 .ok_or(StageBError::Place { place: id })?;
             return Ok((base, Some((BitFieldLayout { bit_offset, ..bf }, outer_size))));
@@ -2786,13 +2806,12 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
     fn load_bit_window(
         &mut self,
         base_addr: Ssa,
-        container_size: u64,
-        first_byte: u64,
-        span_bytes: u64,
+        window: BitWindow,
         work_ty: Ty,
     ) -> Ssa {
+        let BitWindow { first: first_byte, bytes: span_bytes, .. } = window;
         let work_bytes = u64::from(work_ty.bits(self.opts.ptr_bits) / 8);
-        if first_byte.saturating_add(work_bytes) <= container_size {
+        if work_bytes == span_bytes {
             let addr = self.add_offset(base_addr, first_byte);
             return self.load_mem(work_ty, addr, 0);
         }
@@ -2815,14 +2834,13 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
     fn store_bit_window(
         &mut self,
         base_addr: Ssa,
-        container_size: u64,
-        first_byte: u64,
-        span_bytes: u64,
+        window: BitWindow,
         work_ty: Ty,
         value: Ssa,
     ) {
+        let BitWindow { first: first_byte, bytes: span_bytes, .. } = window;
         let work_bytes = u64::from(work_ty.bits(self.opts.ptr_bits) / 8);
-        if first_byte.saturating_add(work_bytes) <= container_size {
+        if work_bytes == span_bytes {
             let addr = self.add_offset(base_addr, first_byte);
             self.store_mem(value, addr, 0);
             return;
@@ -2847,12 +2865,10 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
         bf: BitFieldLayout,
         dst_ty: Ty,
     ) -> Result<Ssa, StageBError> {
-        let first_byte = u64::from(bf.bit_offset / 8);
-        let local_bit = bf.bit_offset % 8;
-        let span_bits = local_bit + u32::from(bf.bit_width);
-        let span_bytes = u64::from((span_bits + 7) / 8);
-        let work_ty = self.work_int_ty(span_bits)?;
-        let raw = self.load_bit_window(base_addr, container_size, first_byte, span_bytes, work_ty);
+        let window = bf.window(container_size).ok_or_else(|| self.unsupported("invalid bitfield window"))?;
+        let local_bit = window.shift;
+        let work_ty = self.work_int_ty(local_bit + u32::from(bf.bit_width))?;
+        let raw = self.load_bit_window(base_addr, window, work_ty);
         let shifted = if local_bit == 0 {
             raw
         } else {
@@ -2873,13 +2889,11 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
         bf: BitFieldLayout,
         value: Ssa,
     ) -> Result<(), StageBError> {
-        let first_byte = u64::from(bf.bit_offset / 8);
-        let local_bit = bf.bit_offset % 8;
-        let span_bits = local_bit + u32::from(bf.bit_width);
-        let span_bytes = u64::from((span_bits + 7) / 8);
-        let work_ty = self.work_int_ty(span_bits)?;
+        let window = bf.window(container_size).ok_or_else(|| self.unsupported("invalid bitfield window"))?;
+        let local_bit = window.shift;
+        let work_ty = self.work_int_ty(local_bit + u32::from(bf.bit_width))?;
         let work_bits = work_ty.bits(self.opts.ptr_bits);
-        let raw = self.load_bit_window(base_addr, container_size, first_byte, span_bytes, work_ty);
+        let raw = self.load_bit_window(base_addr, window, work_ty);
         let field_mask = if bf.bit_width >= 128 { u128::MAX } else { (1u128 << bf.bit_width) - 1 };
         let val_w = self.convert_int_width(value, work_ty);
         let mask_c = self.builder.iconst(work_ty, field_mask);
@@ -2895,7 +2909,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
         let clear_c = self.builder.iconst(work_ty, clear_bits);
         let cleared = self.builder.binary(Op::And, Flags::NONE, raw, clear_c);
         let updated = self.builder.binary(Op::Or, Flags::NONE, cleared, positioned);
-        self.store_bit_window(base_addr, container_size, first_byte, span_bytes, work_ty, updated);
+        self.store_bit_window(base_addr, window, work_ty, updated);
         Ok(())
     }
 
@@ -3152,9 +3166,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
                             None if layout.size == ptr_bytes => {
                                 let size = u32::try_from(layout.size)
                                     .map_err(|_| StageBError::Layout { ty: row.ty })?;
-                                let align = align_log(layout.align)
-                                    .ok_or(StageBError::Layout { ty: row.ty })?;
-                                let slot = self.temp_slot(size, align);
+                                let slot = self.temp_slot(size, layout.align_log);
                                 let temp = self.builder.slot_addr(slot);
                                 self.store_mem(addr, temp, 0);
                                 Ok(temp)
@@ -3215,7 +3227,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
                 // An indirect by-value call may mutate or drop its argument in place.
                 let size = u32::try_from(layout.size).map_err(|_| StageBError::Layout { ty })?;
                 let source = self.cx.constant_address(&mut self.builder, id)?;
-                let slot = self.temp_slot(size, layout.align.trailing_zeros() as u8);
+                let slot = self.temp_slot(size, layout.align_log);
                 let dest = self.builder.slot_addr(slot);
                 self.copy_aggregate(dest, source, layout.size);
                 Ok(dest)
@@ -3362,9 +3374,12 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
             return Err(self.unsupported("zero-sized binary operand"));
         }
         let ty = self.builder.ty(lhs);
-        if ty.is_ptr()
-            && let LayoutKind::WidePointer(metadata) = self.cx.storage_layout(operand_ty, self.tys)?.kind
-        {
+        let pointer_kind = if ty.is_ptr() {
+            Some(self.cx.storage_layout(operand_ty, self.tys)?.kind)
+        } else {
+            None
+        };
+        if let Some(LayoutKind::WidePointer(metadata)) = pointer_kind {
             let [lhs_data, lhs_meta] = self.read_wide(lhs, metadata);
             let [rhs_data, rhs_meta] = self.read_wide(rhs, metadata);
             let (data_cond, meta_cond, combine) = match op {
@@ -3457,10 +3472,10 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
             | BinOp::Offset => return Err(self.unsupported("binary operation")),
         };
         let res = self.builder.binary(lir_op, Flags::NONE, lhs, rhs);
-        if let Some((bi_signed, bits)) = self.bit_int_spec(operand_ty)
-            && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl | BinOp::Div | BinOp::Rem)
-        {
-            return Ok(self.normalize_bit_int(res, bi_signed, bits));
+        if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl | BinOp::Div | BinOp::Rem) {
+            if let Some((bi_signed, bits)) = self.bit_int_spec(operand_ty) {
+                return Ok(self.normalize_bit_int(res, bi_signed, bits));
+            }
         }
         Ok(res)
     }
@@ -3698,7 +3713,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
         // before any destination field is written so overlapping operands
         // (for example swapping tuple fields) retain assignment semantics.
         let size = u32::try_from(layout.size).map_err(|_| StageBError::Layout { ty })?;
-        let slot = self.temp_slot(size, layout.align.trailing_zeros() as u8);
+        let slot = self.temp_slot(size, layout.align_log);
         let address = self.builder.slot_addr(slot);
         let len = self.builder.iconst(self.builder.usize_ty(), u128::from(size));
         self.builder.bulk(Op::Memcpy, Flags::NONE, address, value, len, MemAttrs::default());
@@ -3892,12 +3907,11 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
                     UnOp::PtrMetadata => unreachable!(),
                 };
                 let res = self.builder.unary(lir_op, Flags::NONE, value);
-                if let Some((signed, bits)) = self.bit_int_spec(operand_ty)
-                    && (matches!(op, UnOp::Neg) || (matches!(op, UnOp::Not) && !signed))
-                {
-                    self.normalize_bit_int(res, signed, bits)
-                } else {
-                    res
+                match self.bit_int_spec(operand_ty) {
+                    Some((signed, bits)) if matches!(op, UnOp::Neg) || (matches!(op, UnOp::Not) && !signed) => {
+                        self.normalize_bit_int(res, signed, bits)
+                    }
+                    Some(_) | None => res,
                 }
             }
             Value::Cast { kind: CastKind::ReifyFnPointer | CastKind::ClosureFnPointer, operand, .. } => {
@@ -4021,8 +4035,8 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
                 self.constant(ty, u128::from(size))?
             }
             Value::AlignOf(of) => {
-                let align = self.local_layout(of)?.align;
-                self.constant(ty, u128::from(align))?
+                let align_log = self.local_layout(of)?.align_log;
+                self.constant(ty, 1u128 << align_log)?
             }
             Value::OffsetOf { .. } => return Err(self.unsupported("unresolved offset_of field path")),
             Value::FormatArgs { .. } => return Err(self.unsupported("unresolved format argument template")),
@@ -4334,7 +4348,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C,
                 let ty = ty.ok_or_else(|| self.unsupported("missing indirect result type"))?;
                 let layout = self.local_layout(ty)?;
                 let size = u32::try_from(layout.size).map_err(|_| StageBError::Layout { ty })?;
-                let slot = self.temp_slot(size, layout.align.trailing_zeros() as u8);
+                let slot = self.temp_slot(size, layout.align_log);
                 let address = self.builder.slot_addr(slot);
                 indirect = Some(address);
                 address
@@ -6245,6 +6259,18 @@ mod tests {
         fn coroutine_layout(&mut self, _: AirTy, _: &PortableTys) -> Result<CoroutinePlan, StageBError> {
             Err(StageBError::CoroutineLayout)
         }
+    }
+
+    #[test]
+    fn bitfield_windows_cover_only_the_required_bytes() {
+        let field = BitFieldLayout { bit_offset: 15, bit_width: 10, signed: false };
+        let exact = BitWindow { first: 1, bytes: 3, shift: 7 };
+        assert_eq!(field.window(4), Some(exact));
+        assert_eq!(field.window(5), Some(exact));
+        assert_eq!(field.window(3), None);
+        assert_eq!(BitFieldLayout { bit_width: 0, ..field }.window(4), None);
+        assert_eq!(BitFieldLayout { bit_width: 122, ..field }.window(18), None);
+        assert_eq!(BitFieldLayout { bit_offset: u32::MAX, ..field }.window(4), None);
     }
 
     #[test]

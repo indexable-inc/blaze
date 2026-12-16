@@ -30,10 +30,7 @@ struct OneTarget;
 
 impl Names for OneTarget {
     fn name(&self, of: Outside) -> Option<Named<'_>> {
-        match of {
-            Outside::Func(0) => Some(Named::Symbol(Symbol([0x22; 32]))),
-            _ => None,
-        }
+        matches!(of, Outside::Func(0)).then_some(Named::Symbol(Symbol([0x22; 32])))
     }
 
     fn routines(&self) -> blaze_emit::RoutinePlaces {

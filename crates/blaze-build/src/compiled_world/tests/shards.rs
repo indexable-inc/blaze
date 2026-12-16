@@ -254,12 +254,33 @@ fn mixed_mounts_keep_world_ordinals_and_api_visibility_separate() {
 }
 
 #[test]
+fn reverse_mounts_preserve_handles_across_directory_growth() {
+    let item = ShardItem { key: ItemKey(7), content_hash: 1, payload: b"fn" };
+    let sealed = SealedShardBuf::new_in(&[item], &[], Global).unwrap();
+    let mut mounts = ShardMountSet::new_in(Global);
+    let key = |i: u16| {
+        let mut id = ContentId([0; 32]);
+        id.0[30..].copy_from_slice(&i.to_be_bytes());
+        id
+    };
+    assert_eq!(mounts.resolve(&dependency(key(0), 7)), Err(ShardError::MissingShard(key(0))));
+    for i in (0..=1024u16).rev() {
+        assert_eq!(mounts.mount(key(i), sealed.view()), Ok(MountId(1024 - i)));
+    }
+    for i in 0..=1024u16 {
+        let entry = mounts.resolve(&dependency(key(i), 7)).unwrap();
+        assert_eq!(entry.mount, MountId(1024 - i));
+        assert_eq!(mounts.item(entry), Some(item));
+        assert_eq!(mounts.mount(key(i), sealed.view()), Err(ShardError::DuplicateShard(key(i))));
+    }
+}
+
+#[test]
 fn mount_ids_never_wrap_or_replace_an_earlier_export() {
     let sealed = SealedShardBuf::new_in(&[], &[], Global).unwrap();
     let bytes = reloc_fixture();
     let world = VerifiedRelocWorld::mount_verified(&bytes).unwrap();
     let mut mounts = ShardMountSet::with_capacity_in(usize::MAX, Global);
-    // Ascending IDs keep directory insertion at the tail.
     for index in 0..=u16::MAX {
         let mut id = ContentId([0; 32]);
         id.0[..2].copy_from_slice(&index.to_be_bytes());

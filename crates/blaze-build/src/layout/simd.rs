@@ -99,11 +99,9 @@ impl<A: Allocator + Clone> Layouts<A> {
         let PNode::Array(elem, _) = view.node(field).map_err(|_| Refusal::Malformed("a type past the ground table"))? else {
             return Err(Refusal::Unsupported("a `repr(simd)` type whose field is not an array"));
         };
-        let scalar_kind = match view.node(elem).map_err(|_| Refusal::Malformed("a type past the ground table"))? {
-            PNode::Int(_) | PNode::Uint(_) | PNode::Ptr(..) => true,
-            PNode::Float(f) => f != FloatTy::F128,
-            _ => false,
-        };
+        let node = view.node(elem).map_err(|_| Refusal::Malformed("a type past the ground table"))?;
+        let scalar_kind = matches!(node, PNode::Int(_) | PNode::Uint(_) | PNode::Ptr(..)
+            | PNode::Float(FloatTy::F16 | FloatTy::F32 | FloatTy::F64));
         let array = *self.get(self.done(field).ok_or(Refusal::Malformed("a field not laid out"))?);
         let lane = *self.get(self.done(elem).ok_or(Refusal::Malformed("an element not laid out"))?);
         // A thin raw pointer is one scalar; a wide one (to a slice or `dyn`) is a pair.

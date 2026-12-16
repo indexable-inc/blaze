@@ -252,7 +252,7 @@ fn store(lock: &'static Lock<'static>) -> Store {
         ("derive_it", "extern crate proc_macro;\n#[proc_macro_derive(It)]\npub fn it(_: proc_macro::TokenStream) -> proc_macro::TokenStream { loop {} }\n"),
         ("testkit", "pub fn check() {}\n"),
     ] {
-        let p = pack(
+        let p = crate::fixture::registry_pack(
             &[("src/lib.rs", text), ("src/more.rs", "pub fn more() {}\n"), ("src/util-1.0.0/src/lib.rs", "pub fn named() {}\n"), ("src/util-18-20.rs", "pub fn placed() {}\n")],
             blaze_own::testing::heap().alloc(),
         );
@@ -916,4 +916,70 @@ version = "0.1.0"
     assert_eq!(alone_bound, None, "blaze-edition crate alone cannot resolve `extern crate proc_macro;`");
     assert_eq!(mixed_bound, None, "blaze-edition crate beside a Rust sibling still cannot resolve `extern crate proc_macro;`");
     assert!(alone_errors > 0 && mixed_errors > 0, "both workspaces must refuse `extern crate proc_macro;` in a blaze-edition crate");
+}
+
+#[test]
+fn a_checkout_placement_must_agree_on_directory_and_membership() {
+    use crate::{CheckoutPath, PathKind, checkout_place};
+    let id = LockId(3);
+    let app = CheckoutPath { id, dir: "app", kind: PathKind::Member };
+    assert!(matches!(checkout_place(&[app, app], id, "app", b()), Ok(Place::Checkout { dir: "app" })));
+    for other in [CheckoutPath { dir: "moved", ..app }, CheckoutPath { kind: PathKind::External, ..app }] {
+        for paths in [[app, other], [other, app]] {
+            assert!(matches!(checkout_place(&paths, id, "app", b()), Err(WorldError::PathNotPlaced { package: "app" })));
+        }
+    }
+}
+
+#[test]
+fn implicit_identity_includes_entry_and_prelude() {
+    let tc = toolchain(crate::Needs { std: false, bstd: true, proc_macro: false, test: false });
+    let implicit = blaze_unit_graph::implicit(BLAZE, &UnitKind::Lib);
+    let key = |i| crate::implicit_key(tc, i).expect("bstd");
+    let mut changed = implicit;
+    changed.entry = !implicit.entry;
+    assert_ne!(key(implicit), key(changed));
+    changed = implicit;
+    changed.prelude = blaze_unit_graph::Prelude::Blaze(BlazeEdition::Blaze2027);
+    assert_ne!(key(implicit), key(changed));
+
+    let mut world = made(&IN_ORDER);
+    let mut before = GuardedVec::new_in(g());
+    world.write(&mut before);
+    let blz = world.crate_of_unit[7].expect("blz") as usize;
+    world.crates[blz].input.implicit.entry = true;
+    let mut after = GuardedVec::new_in(g());
+    world.write(&mut after);
+    assert!(before != after);
+}
+
+#[test]
+fn a_failed_correction_read_preserves_the_pack_refusal() {
+    use blaze_fetch::correct::{TABLE, Table};
+    use blaze_fetch::pack::{Builder, Kind, Limits};
+    let table = Table::read(TABLE, blaze_lex::Cpu::BASELINE, g()).unwrap_or_else(|_| panic!("correction table"));
+    let row = table.find_text("synstructure", "0.13.1").expect("synstructure correction");
+    let limits = Limits { most_files: 8, most_bytes: 4096, most_path: 128 };
+    let mut builder = Builder::new(Kind::Tree, [7; 32], limits, 0, g()).expect("builder");
+    builder.file("src", blaze_fetch::Mode::Submodule, &[1; 20]).expect("gitlink");
+    let bytes = builder.finish().expect("pack").to_vec();
+    let pack = PackView::open_verified(StdBox::leak(bytes.into_boxed_slice())).expect("verified pack");
+    let unit = StdBox::leak(StdBox::new(unit(lock(), "util", UnitKind::Lib, false, RUST21, &[], None)));
+    let mut corrected = GuardedVec::new_in(g());
+    let mut used = GuardedVec::new_in(g());
+    let error = crate::correct_pack(row, pack, 1, "", unit, &mut corrected, &mut used, b()).expect_err("refused read");
+    assert!(matches!(error, WorldError::Correction { why, .. } if why.contains("src/lib.rs") && why.contains("Submodule")));
+    assert!(corrected.is_empty() && used.is_empty());
+}
+
+#[test]
+fn refusal_lookup_distinguishes_gaps_and_endpoints() {
+    use blaze_scope::units::{RefusedCrate, UnitsError};
+    let mut world = made(&IN_ORDER);
+    for krate in [1, 3, 5] {
+        world.refused.push(RefusedCrate { krate, why: UnitsError::NoMacroToolchain { krate: "derive", target: "wasm32-wasip1" } });
+    }
+    for krate in 0..7 {
+        assert_eq!(world.refusal(krate).is_some(), krate % 2 == 1);
+    }
 }

@@ -48,7 +48,7 @@ fn vector_ty(which: super::Which, l: &Lanes) -> Result<Ty, IntrinsicError> {
         // A padded vector (a lane count that is not a power of two, not packed) has bytes past
         // its lanes: the LIR vector would not cover them.
         Some(ty) if l.size == l.count * l.stride => Ok(ty),
-        _ => Err(IntrinsicError::Unsupported {
+        Some(_) | None => Err(IntrinsicError::Unsupported {
             which,
             why: "a vector whose lane count is not a power of two or whose lanes pass 512 bits (LIR has no vector type for it; splitting it is not built)",
         }),
@@ -88,7 +88,8 @@ fn float_identity(lane: Scalar, one: bool) -> Option<u128> {
         (Scalar::F32, true) => 0x3f80_0000,
         (Scalar::F64, true) => 0x3ff0_0000_0000_0000,
         (Scalar::F128, true) => 0x3fff << 112,
-        _ => return None,
+        (Scalar::None | Scalar::I1 | Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64
+        | Scalar::I128 | Scalar::Ptr | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas, _) => return None,
     })
 }
 
@@ -311,11 +312,11 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
     let shape = move |why: &'static str| IntrinsicError::Shape { which, why };
     let place = |i: usize| match c.args.get(i) {
         Some(Arg::Place(v)) => Ok(*v),
-        _ => Err(shape("a vector argument that is not held in memory")),
+        Some(Arg::None | Arg::Scalar(_)) | None => Err(shape("a vector argument that is not held in memory")),
     };
     let scalar = |i: usize| match c.args.get(i) {
         Some(Arg::Scalar(v)) => Ok(*v),
-        _ => Err(shape("a pointer or start argument that is not a scalar")),
+        Some(Arg::None | Arg::Place(_)) | None => Err(shape("a pointer or start argument that is not a scalar")),
     };
     let ty = |i: usize| ty_arg(c, i).ok_or(shape("a missing type argument"));
     let ints = "`T` must be a vector of integers";
@@ -326,14 +327,14 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
         SimdOp::Div | SimdOp::Rem => {
             let l = lanes(s, ty(0)?)?;
             let vt = vector_ty(which, &l)?;
-            let (lop, flags) = match (op, kind(l.elem)) {
-                (SimdOp::Div, Kind::Int { signed: true }) => (Op::Sdiv, Flags(Flags::NONZERO.0 | Flags::NSW.0)),
-                (SimdOp::Div, Kind::Int { signed: false }) => (Op::Udiv, Flags::NONZERO),
-                (SimdOp::Rem, Kind::Int { signed: true }) => (Op::Srem, Flags(Flags::NONZERO.0 | Flags::NSW.0)),
-                (SimdOp::Rem, Kind::Int { signed: false }) => (Op::Urem, Flags::NONZERO),
-                (SimdOp::Div, Kind::Float) => (Op::Fdiv, Flags::NONE),
-                (SimdOp::Rem, Kind::Float) => (Op::Frem, Flags::NONE),
-                _ => return Err(shape(ints_or_floats)),
+            let (lop, flags) = match kind(l.elem) {
+                Kind::Int { signed: true } => (
+                    if op == SimdOp::Div { Op::Sdiv } else { Op::Srem },
+                    Flags(Flags::NONZERO.0 | Flags::NSW.0),
+                ),
+                Kind::Int { signed: false } => (if op == SimdOp::Div { Op::Udiv } else { Op::Urem }, Flags::NONZERO),
+                Kind::Float => (if op == SimdOp::Div { Op::Fdiv } else { Op::Frem }, Flags::NONE),
+                Kind::Ptr => return Err(shape(ints_or_floats)),
             };
             let (x, y) = (place(0)?, place(1)?);
             let a = load_vector(s, &l, vt, x);
@@ -345,11 +346,11 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
         // / "Shifts `lhs` right by `rhs`, shifting in sign bits for signed types."
         SimdOp::Shl | SimdOp::Shr => {
             let l = lanes(s, ty(0)?)?;
-            let lop = match (op, kind(l.elem)) {
-                (SimdOp::Shl, Kind::Int { .. }) => Op::Shl,
-                (SimdOp::Shr, Kind::Int { signed: true }) => Op::Ashr,
-                (SimdOp::Shr, Kind::Int { signed: false }) => Op::Lshr,
-                _ => return Err(shape(ints)),
+            let lop = match kind(l.elem) {
+                Kind::Int { .. } if op == SimdOp::Shl => Op::Shl,
+                Kind::Int { signed: true } => Op::Ashr,
+                Kind::Int { signed: false } => Op::Lshr,
+                Kind::Float | Kind::Ptr => return Err(shape(ints)),
             };
             let (x, y) = (place(0)?, place(1)?);
             if let Some((vt, chunks)) = super::simd::native_vec128_chunks(&l) {
@@ -373,12 +374,10 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
         SimdOp::SaturatingAdd | SimdOp::SaturatingSub => {
             let l = lanes(s, ty(0)?)?;
             let vt = vector_ty(which, &l)?;
-            let lop = match (op, kind(l.elem)) {
-                (SimdOp::SaturatingAdd, Kind::Int { signed: true }) => Op::SaddSat,
-                (SimdOp::SaturatingAdd, Kind::Int { signed: false }) => Op::UaddSat,
-                (SimdOp::SaturatingSub, Kind::Int { signed: true }) => Op::SsubSat,
-                (SimdOp::SaturatingSub, Kind::Int { signed: false }) => Op::UsubSat,
-                _ => return Err(shape("`T` must be a vector of integer primitive types")),
+            let lop = match kind(l.elem) {
+                Kind::Int { signed: true } => if op == SimdOp::SaturatingAdd { Op::SaddSat } else { Op::SsubSat },
+                Kind::Int { signed: false } => if op == SimdOp::SaturatingAdd { Op::UaddSat } else { Op::UsubSat },
+                Kind::Float | Kind::Ptr => return Err(shape("`T` must be a vector of integer primitive types")),
             };
             let (x, y) = (place(0)?, place(1)?);
             let a = load_vector(s, &l, vt, x);
@@ -409,14 +408,20 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             if kind(l.elem) != Kind::Float {
                 return Err(shape(floats));
             }
-            let lop = match op {
-                SimdOp::Fabs => Op::Fabs,
-                SimdOp::Fsqrt => Op::Sqrt,
-                SimdOp::Floor => Op::Floor,
-                SimdOp::Ceil => Op::Ceil,
-                SimdOp::Round => Op::Fround,
-                SimdOp::RoundTiesEven => Op::Nearest,
-                _ => Op::Ftrunc,
+            let lop = if op == SimdOp::Fabs {
+                Op::Fabs
+            } else if op == SimdOp::Fsqrt {
+                Op::Sqrt
+            } else if op == SimdOp::Floor {
+                Op::Floor
+            } else if op == SimdOp::Ceil {
+                Op::Ceil
+            } else if op == SimdOp::Round {
+                Op::Fround
+            } else if op == SimdOp::RoundTiesEven {
+                Op::Nearest
+            } else {
+                Op::Ftrunc
             };
             let x = place(0)?;
             let a = load_vector(s, &l, vt, x);
@@ -431,12 +436,16 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             if !matches!(kind(l.elem), Kind::Int { .. }) {
                 return Err(shape(ints));
             }
-            let lop = match op {
-                SimdOp::Bswap => Op::Bswap,
-                SimdOp::Bitreverse => Op::Bitrev,
-                SimdOp::Ctlz => Op::Clz,
-                SimdOp::Ctpop => Op::Popcnt,
-                _ => Op::Ctz,
+            let lop = if op == SimdOp::Bswap {
+                Op::Bswap
+            } else if op == SimdOp::Bitreverse {
+                Op::Bitrev
+            } else if op == SimdOp::Ctlz {
+                Op::Clz
+            } else if op == SimdOp::Ctpop {
+                Op::Popcnt
+            } else {
+                Op::Ctz
             };
             let x = place(0)?;
             let a = load_vector(s, &l, vt, x);
@@ -488,7 +497,7 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
                     (Kind::Int { signed: false }, Kind::Float) => s.b.convert(Op::UitoFp, Flags::NONE, dst_ty, a),
                     (Kind::Float, Kind::Int { signed: true }) => s.b.convert(Op::FptoSi, unchecked, dst_ty, a),
                     (Kind::Float, Kind::Int { signed: false }) => s.b.convert(Op::FptoUi, unchecked, dst_ty, a),
-                    _ => return Err(shape("`T` and `U` must be vectors of integers or floats")),
+                    (Kind::Ptr, _) | (_, Kind::Ptr) => return Err(shape("`T` and `U` must be vectors of integers or floats")),
                 })
             };
             if let (Ok(from), Ok(to)) = (vector_ty(which, &l), vector_ty(which, &m)) {
@@ -616,14 +625,11 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             if s.scalar(c.ret)?.0 != lane {
                 return Err(shape("`U` must be the element type of `T`"));
             }
-            let lop = match (op, kind(l.elem)) {
-                (SimdOp::ReduceMax, Kind::Int { signed: true }) => Op::ReduceSmax,
-                (SimdOp::ReduceMax, Kind::Int { signed: false }) => Op::ReduceUmax,
-                (SimdOp::ReduceMin, Kind::Int { signed: true }) => Op::ReduceSmin,
-                (SimdOp::ReduceMin, Kind::Int { signed: false }) => Op::ReduceUmin,
-                (SimdOp::ReduceMax, Kind::Float) => Op::ReduceFmax,
-                (SimdOp::ReduceMin, Kind::Float) => Op::ReduceFmin,
-                _ => return Err(shape(ints_or_floats)),
+            let lop = match kind(l.elem) {
+                Kind::Int { signed: true } => if op == SimdOp::ReduceMax { Op::ReduceSmax } else { Op::ReduceSmin },
+                Kind::Int { signed: false } => if op == SimdOp::ReduceMax { Op::ReduceUmax } else { Op::ReduceUmin },
+                Kind::Float => if op == SimdOp::ReduceMax { Op::ReduceFmax } else { Op::ReduceFmin },
+                Kind::Ptr => return Err(shape(ints_or_floats)),
             };
             let x = place(0)?;
             let a = load_vector(s, &l, vt, x);
@@ -641,10 +647,12 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             if s.scalar(c.ret)?.0 != lane {
                 return Err(shape("`U` must be the element type of `T`"));
             }
-            let lop = match op {
-                SimdOp::ReduceAnd => Op::ReduceAnd,
-                SimdOp::ReduceOr => Op::ReduceOr,
-                _ => Op::ReduceXor,
+            let lop = if op == SimdOp::ReduceAnd {
+                Op::ReduceAnd
+            } else if op == SimdOp::ReduceOr {
+                Op::ReduceOr
+            } else {
+                Op::ReduceXor
             };
             let x = place(0)?;
             let a = load_vector(s, &l, vt, x);
@@ -773,15 +781,12 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             let mv = load_vector(s, &m, mt, mask);
             let bits = mask_bits(s, mt, mv);
             let at = MemAttrs::aligned(l.elem.align());
-            match op {
-                SimdOp::Gather => {
-                    let r = s.b.masked_load(Op::Gather, vt, addrs, bits, v, at);
-                    out_vector(s, &l, r)
-                }
-                _ => {
-                    s.b.masked_store(Op::Scatter, v, addrs, bits, at);
-                    Out::None
-                }
+            if op == SimdOp::Gather {
+                let r = s.b.masked_load(Op::Gather, vt, addrs, bits, v, at);
+                out_vector(s, &l, r)
+            } else {
+                s.b.masked_store(Op::Scatter, v, addrs, bits, at);
+                Out::None
             }
         }
         // The lane-by-lane rows are built by intrinsics/simd.rs and never sent here.

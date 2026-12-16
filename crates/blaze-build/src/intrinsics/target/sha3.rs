@@ -166,23 +166,22 @@ pub fn rotate_amount<A: Allocator + Clone, S: Sink<A>>(b: &Builder<A, S>, imm: V
         if i >= view.len() {
             return Err(ImmRefused::NotConstant);
         }
-        match view.op(i) {
-            // blaze-lir builder.rs `iconst`: one word, the value itself at 32 bits or fewer, else a
-            // value that fits an `i32`, sign-extended; any other is an `iconst_wide`.
-            Op::Iconst => {
-                let word = view.operands(i).word();
-                let bits = view.ty(Value(i as u32)).bits(64);
-                let amount = if bits <= 32 { u64::from(word) } else { word as i32 as i64 as u64 };
-                if amount >= 64 {
-                    return Err(ImmRefused::PastSixBits);
-                }
-                return Ok(amount as u32);
+        let op = view.op(i);
+        // Sign extension of an iconst cannot change whether its word fits six bits.
+        if op == Op::Iconst {
+            let word = view.operands(i).word();
+            if word >= 64 {
+                return Err(ImmRefused::PastSixBits);
             }
-            // A constant that does not fit an `i32`: 2^31 or more, or negative.
-            Op::IconstWide => return Err(ImmRefused::PastSixBits),
-            Op::Sext | Op::Zext | Op::Trunc => i = view.operands(i).value().index(),
-            _ => return Err(ImmRefused::NotConstant),
+            return Ok(word);
         }
+        if op == Op::IconstWide {
+            return Err(ImmRefused::PastSixBits);
+        }
+        if !matches!(op, Op::Sext | Op::Zext | Op::Trunc) {
+            return Err(ImmRefused::NotConstant);
+        }
+        i = view.operands(i).value().index();
     }
     Err(ImmRefused::NotConstant)
 }
@@ -201,24 +200,28 @@ pub fn build<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, call: Sha3
         let c = b.iconst(lane, bits);
         b.convert(Op::Splat, Flags::NONE, ty, c)
     };
-    Some(match (call.func, ops) {
-        (Sha3Fn::Eor3, &[a, x, c]) => {
+    Some(match call.func {
+        Sha3Fn::Eor3 => {
+            let &[a, x, c] = ops else { return None };
             let ax = b.binary(Op::Xor, Flags::NONE, a, x);
             b.binary(Op::Xor, Flags::NONE, ax, c)
         }
-        (Sha3Fn::Bcax, &[a, x, c]) => {
+        Sha3Fn::Bcax => {
+            let &[a, x, c] = ops else { return None };
             // `iconst` truncates to the lane: all ones.
             let ones = splat(b, u128::MAX);
             let not_c = b.binary(Op::Xor, Flags::NONE, c, ones);
             let kept = b.binary(Op::And, Flags::NONE, x, not_c);
             b.binary(Op::Xor, Flags::NONE, a, kept)
         }
-        (Sha3Fn::Rax1, &[a, x]) => {
+        Sha3Fn::Rax1 => {
+            let &[a, x] = ops else { return None };
             let one = splat(b, 1);
             let rotated = b.binary(Op::Rotl, Flags::NONE, x, one);
             b.binary(Op::Xor, Flags::NONE, a, rotated)
         }
-        (Sha3Fn::Xar, &[a, x]) => {
+        Sha3Fn::Xar => {
+            let &[a, x] = ops else { return None };
             let mixed = b.binary(Op::Xor, Flags::NONE, a, x);
             if imm == 0 {
                 mixed
@@ -227,7 +230,5 @@ pub fn build<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, call: Sha3
                 b.binary(Op::Rotr, Flags::NONE, mixed, by)
             }
         }
-        // The count was checked above: every function's arm takes its `vectors()` operands.
-        _ => return None,
     })
 }

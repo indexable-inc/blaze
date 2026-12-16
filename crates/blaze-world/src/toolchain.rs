@@ -100,6 +100,7 @@ pub struct ToolchainCrate<'w> {
     pub proc_macro: bool,
     role: Role,
     pack: usize,
+    pub(crate) pack_digest: [u8; 32],
 }
 
 impl ToolchainCrate<'_> {
@@ -196,19 +197,20 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
             todo.push(sys.proc_macro.0 as usize);
         }
         if needs.test {
-            if let Some(test_u) = blaze_toolchain::test_unit(&view, triple, false) {
-                todo.push(test_u.0 as usize);
-            }
+            let test = blaze_toolchain::test_unit(&view, triple, false)
+                .ok_or(WorldError::NoToolchainCrate { role: "test" })?;
+            todo.push(usize::try_from(test.0).map_err(|_| WorldError::NoToolchainCrate { role: "test" })?);
         }
         while let Some(u) = todo.pop() {
-            if keep_unit[u] {
+            let keep = keep_unit.get_mut(u).ok_or(WorldError::NoTarget { triple })?;
+            if core::mem::replace(keep, true) {
                 continue;
             }
-            keep_unit[u] = true;
-            if all[u].kind != UnitKind::ProcMacro {
+            let unit = all.get(u).ok_or(WorldError::NoTarget { triple })?;
+            if unit.kind != UnitKind::ProcMacro {
                 let drop_bt_deps = !std_backtrace && u == sys.std.0 as usize;
                 todo.extend_from_iter(
-                    all[u]
+                    unit
                         .deps()
                         .filter(|(dep_name, _)| !drop_bt_deps || !STD_BACKTRACE_DEPS.contains(dep_name))
                         .map(|(_, d)| d as usize),
@@ -233,9 +235,9 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
         let mut features = GuardedVec::new();
         let mut cfg = GuardedVec::with_capacity(cfg_target.len() + PROFILE.len() + 1);
         let mut deps = GuardedVec::new();
-        for (u, row) in all.iter().enumerate() {
+        for (u, ((row, &keep), slot)) in all.iter().zip(keep_unit.iter()).zip(at.iter_mut()).enumerate() {
             let proc_macro = row.kind == UnitKind::ProcMacro;
-            if !keep_unit[u] || !(proc_macro || (row.kind == UnitKind::Lib && !row.for_host)) {
+            if !keep || !(proc_macro || (row.kind == UnitKind::Lib && !row.for_host)) {
                 continue;
             }
             let krate = view.krate(row.krate);
@@ -307,7 +309,7 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
                 );
             }
             raw_deps.push(bump.alloc_slice_copy(&deps));
-            at[u] = index;
+            *slot = index;
             crates.push(ToolchainCrate {
                 name,
                 version: bump.alloc_str(krate.version),
@@ -324,34 +326,44 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
                 proc_macro,
                 role: krate.role,
                 pack: pack_idx,
+                pack_digest: krate.pack,
             });
         }
         for (c, deps) in crates.iter().zip(raw_deps.iter_mut()) {
             for dep in deps.iter_mut() {
-                let kept = at[dep.1];
-                if kept == usize::MAX {
-                    return Err(WorldError::ToolchainDependencyNotKept { krate: c.name, dep: dep.0 });
-                }
-                dep.1 = kept;
+                dep.1 = at.get(dep.1).copied().filter(|&i| i != usize::MAX)
+                    .ok_or(WorldError::ToolchainDependencyNotKept { krate: c.name, dep: dep.0 })?;
             }
         }
         // Close each unit's own key over its dependencies by extern name and key.
-        // Dependencies first, by passes over the kept crates (no recursion): a
-        // toolchain is a DAG, so each pass keys at least one crate; past `crates.len()` passes
-        // a dependency cycle is a typed refusal.
-        let mut keyed = GuardedVec::with_capacity(crates.len());
-        keyed.resize(crates.len(), false);
-        let mut left = crates.len();
-        let mut passes = 0;
+        // A suspended frame remembers the next edge. Even a reverse-ordered chain
+        // visits each dependency once, and only an edge into this path is a cycle.
+        #[derive(Clone, Copy)]
+        enum Visit { New, Active, Keyed }
+        let mut state = GuardedVec::with_capacity(crates.len());
+        state.resize(crates.len(), Visit::New);
+        let mut path = GuardedVec::new();
         let mut bytes = GuardedVec::new();
-        while left > 0 {
-            passes += 1;
-            if passes > crates.len() {
-                let c = keyed.iter().position(|k| !k).expect("left counts unkeyed crates");
-                return Err(WorldError::ToolchainCycle { krate: crates[c].name });
+        for root in 0..crates.len() {
+            let visit = &mut state[root];
+            if matches!(*visit, Visit::Keyed) {
+                continue;
             }
-            for (c, deps) in raw_deps.iter_mut().enumerate() {
-                if keyed[c] || deps.iter().any(|(_, d)| !keyed[*d]) {
+            *visit = Visit::Active;
+            path.push((root, 0usize));
+            while let Some((c, edge)) = path.pop() {
+                let deps = &mut raw_deps[c];
+                if let Some(&(_, d)) = deps.get(edge) {
+                    path.push((c, edge + 1));
+                    let visit = &mut state[d];
+                    match *visit {
+                        Visit::New => {
+                            *visit = Visit::Active;
+                            path.push((d, 0));
+                        }
+                        Visit::Active => return Err(WorldError::ToolchainCycle { krate: crates[d].name }),
+                        Visit::Keyed => {}
+                    }
                     continue;
                 }
                 // Hand the resolver the same order we hash, including when two
@@ -365,8 +377,7 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
                     bytes.extend_from_slice(&crates[d].global_shard_seed().0);
                 }
                 crates[c].key = CrateItemKey(ContentId::of("blaze toolchain crate 3", &bytes));
-                keyed[c] = true;
-                left -= 1;
+                state[c] = Visit::Keyed;
             }
         }
         for (c, deps) in crates.iter_mut().zip(raw_deps) {
@@ -394,9 +405,18 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
         self.crates
     }
 
-    /// The verified pack bytes `c` is read from.
+    /// The verified pack bytes, or the empty slice (never a valid pack) for an
+    /// unopened crate. World builders use `opened_pack` to report the missing crate.
     pub fn pack(&self, c: &ToolchainCrate<'_>) -> &[u8] {
-        self.packs[c.pack].as_ref()
+        self.opened_pack(c).unwrap_or(&[])
+    }
+
+    pub(crate) fn opened_pack(&self, c: &ToolchainCrate<'_>) -> Option<&[u8]> {
+        let row = self.crates.get(c.pack)?;
+        if row.pack_digest != c.pack_digest {
+            return None;
+        }
+        Some(self.packs.get(c.pack)?.as_ref())
     }
 
     fn role(&self, role: Role) -> Option<usize> {
@@ -557,12 +577,23 @@ mod tests {
     }
 
     #[test]
+    fn requested_test_library_must_exist() {
+        let (id, files) = make_shelf("blaze-2026.11", false);
+        let needs = Needs { test: true, ..ALL };
+        let opened = Toolchain::open(&mut MemShelf(&files), id, TRIPLE, needs, blaze_own::testing::bump());
+        assert!(matches!(opened, Err(crate::WorldError::NoToolchainCrate { role: "test" })));
+    }
+
+    #[test]
     fn manifest_only_matches_full_without_access_to_packs() {
         let (id, files) = make_shelf("blaze-2026.11", false);
         let bump = blaze_own::testing::bump();
         let full = Toolchain::open(&mut MemShelf(&files), id, TRIPLE, ALL, bump).expect("full");
         let manifest = Toolchain::open_manifest_only(&mut MemShelf(&files[..1]), id, TRIPLE, ALL, bump).expect("manifest");
         assert_eq!(full.crates().len(), 6);
+        // The first row reaches std through a forward edge and shares core
+        // with both std and alloc. A finished sibling is not a back edge.
+        assert_eq!(full.crates()[0].deps, &[("core", 1), ("std", 3)]);
         assert_eq!(manifest.crates().len(), full.crates().len());
         for (a, b) in full.crates().iter().zip(manifest.crates()) {
             assert_eq!(a.name, b.name);

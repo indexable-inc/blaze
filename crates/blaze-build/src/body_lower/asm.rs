@@ -197,9 +197,10 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             this.assign(saved, Value::Use(Operand::Copy(source)), this.span(expr))?;
             Ok::<_, BuildError>(saved)
         };
-        let parent = match projection {
-            Proj::Deref => snapshot(self, parent)?,
-            _ => self.asm_output_place(parent, expr)?,
+        let parent = if projection == Proj::Deref {
+            snapshot(self, parent)?
+        } else {
+            self.asm_output_place(parent, expr)?
         };
         let projection = match projection {
             Proj::Index(index) => {
@@ -244,14 +245,20 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             self.adts.int_lit(owner, self.body.source_expr(id))
                 .ok_or(BuildError::NoLiteralValue { expr: id })
         };
-        let kind = match self.expr(expr)? {
-            Expr::Lit(_) => ConstKind::Scalar { bits: literal(expr)? },
-            Expr::Unary { op: UnOp::Neg, operand } if matches!(self.expr(operand)?, Expr::Lit(_)) => {
-                ConstKind::Scalar { bits: literal(operand)?.wrapping_neg() }
+        let form = self.expr(expr)?;
+        let kind = if matches!(form, Expr::Lit(_)) {
+            ConstKind::Scalar { bits: literal(expr)? }
+        } else if let Expr::Unary { op: UnOp::Neg, operand } = form {
+            if !matches!(self.expr(operand)?, Expr::Lit(_)) {
+                return Err(self.unsupported(expr, "an assembly const operand without an evaluated constant"));
             }
-            Expr::ConstBlock { .. } => ConstKind::Anon(self.body.source_expr(expr).0),
-            Expr::Path(_) => self.const_path_kind(expr)?,
-            _ => return Err(self.unsupported(expr, "an assembly const operand without an evaluated constant")),
+            ConstKind::Scalar { bits: literal(operand)?.wrapping_neg() }
+        } else if matches!(form, Expr::ConstBlock { .. }) {
+            ConstKind::Anon(self.body.source_expr(expr).0)
+        } else if matches!(form, Expr::Path(_)) {
+            self.const_path_kind(expr)?
+        } else {
+            return Err(self.unsupported(expr, "an assembly const operand without an evaluated constant"));
         };
         let Operand::Const(id) = self.constant(ty, kind)? else {
             return Err(malformed("an AIR assembly constant"));

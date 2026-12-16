@@ -28,7 +28,61 @@ pub enum GlobError {
 
 /// A checked pattern.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Glob<'g>(PathPattern<'g>);
+pub struct Glob<'g>(PathPattern<'g>, MatchKind);
+
+/// Avoid retrying an anchored literal suffix at each character or directory.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MatchKind {
+    Literal,
+    NameSuffix,
+    PathSuffix,
+    General,
+}
+
+/// Only adjacent wildcard tokens are ambiguous. The shared parser has already
+/// checked every escape and class, so skip those tokens without interpreting them.
+fn mixed_double_star(segment: &str) -> bool {
+    if segment == "**" || !segment.contains("**") {
+        return false;
+    }
+    let mut chars = segment.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '*' if chars.peek() == Some(&'*') => return true,
+            '\\' => {
+                chars.next();
+            }
+            '[' => {
+                if matches!(chars.peek(), Some('!' | '^')) {
+                    chars.next();
+                }
+                let mut first = true;
+                while let Some(item) = chars.next() {
+                    if item == ']' && !first {
+                        break;
+                    }
+                    first = false;
+                    if item == '[' && chars.peek() == Some(&':') {
+                        // A validated POSIX class ends at its own ":]".
+                        chars.by_ref().any(|c| c == ']');
+                    } else {
+                        if item == '\\' {
+                            chars.next();
+                        }
+                        if chars.peek() == Some(&'-') {
+                            chars.next();
+                            if chars.peek() != Some(&']') && chars.next() == Some('\\') {
+                                chars.next();
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
 
 impl<'g> Glob<'g> {
     pub fn new(text: &'g str) -> Result<Glob<'g>, GlobError> {
@@ -36,10 +90,20 @@ impl<'g> Glob<'g> {
         if RelPath::new(text, u32::MAX).is_err() {
             return Err(GlobError::NotRelative);
         }
-        if text.split('/').any(|segment| segment != "**" && segment.contains("**")) {
+        if text.split('/').any(mixed_double_star) {
             return Err(GlobError::MixedDoubleStar);
         }
-        Ok(Glob(pattern))
+        let literal = |tail: &str| !tail.bytes().any(|b| matches!(b, b'*' | b'?' | b'[' | b'\\'));
+        let kind = if pattern.is_literal() {
+            MatchKind::Literal
+        } else if text.strip_prefix("**/").is_some_and(literal) {
+            MatchKind::PathSuffix
+        } else if text.strip_prefix('*').is_some_and(literal) {
+            MatchKind::NameSuffix
+        } else {
+            MatchKind::General
+        };
+        Ok(Glob(pattern, kind))
     }
 
     pub fn as_str(self) -> &'g str {
@@ -48,7 +112,13 @@ impl<'g> Glob<'g> {
 
     /// Whether the file `path` matches.
     pub fn matches(self, path: RelPath<'_>) -> bool {
-        self.0.matches(path.as_str())
+        let name = path.as_str();
+        match self.1 {
+            MatchKind::Literal => name == self.as_str(),
+            MatchKind::PathSuffix => name.strip_suffix(&self.as_str()[3..]).is_some_and(|head| head.is_empty() || head.ends_with('/')),
+            MatchKind::NameSuffix => !name.is_empty() && name.strip_suffix(&self.as_str()[1..]).is_some_and(|head| !head.contains('/')),
+            MatchKind::General => self.0.matches(name),
+        }
     }
 
     /// Whether some file beneath the directory `dir` could match: what a listing of `dir` may

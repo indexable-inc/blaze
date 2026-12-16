@@ -34,12 +34,54 @@ struct StructField {
     name: blaze_typeck::Name,
     value: Option<Operand>,
     spread: Option<(usize, u32)>,
+    next_winner: Option<usize>,
 }
 
 impl StructField {
     fn new(name: blaze_typeck::Name) -> Self {
-        Self { name, value: None, spread: None }
+        Self { name, value: None, spread: None, next_winner: None }
     }
+
+    fn index<A: Allocator>(
+        fields: &[Self],
+        backing: A,
+    ) -> Result<crate::instance::IndexSlots<A>, BuildError> {
+        let mut slots = crate::instance::IndexSlots::new_in(backing);
+        for (i, field) in fields.iter().enumerate() {
+            let prefix = fields.get(..=i).ok_or(malformed("struct field index prefix"))?;
+            slots.record_push(prefix, i, field.name.0, |slot| slot.name.0);
+        }
+        Ok(slots)
+    }
+}
+
+// A signed i8 count cannot reach 128. Encoding the bound in i8 would
+// instead compare every legal count against -128.
+fn shift_upper_bound(width: u32, rhs_width: u32, rhs_signed: bool) -> Option<u128> {
+    let magnitude_bits = rhs_width - u32::from(rhs_signed);
+    (width.ilog2() < magnitude_bits).then_some(u128::from(width))
+}
+
+fn wrapping_shift_reduction(width: u32) -> (BinOp, u128) {
+    if width.is_power_of_two() {
+        (BinOp::BitAnd, u128::from(width - 1))
+    } else {
+        (BinOp::Rem, u128::from(width))
+    }
+}
+
+// Arithmetic right shift produces -1 for a negative remainder and zero
+// otherwise. Only the former needs the width added to make it Euclidean.
+fn signed_shift_count<T: Copy>(
+    count: T,
+    width: T,
+    sign_bit: T,
+    mut binary: impl FnMut(BinOp, T, T) -> Result<T, BuildError>,
+) -> Result<T, BuildError> {
+    let remainder = binary(BinOp::Rem, count, width)?;
+    let sign = binary(BinOp::Shr, remainder, sign_bit)?;
+    let correction = binary(BinOp::BitAnd, sign, width)?;
+    binary(BinOp::Add, remainder, correction)
 }
 
 /// Nested expressions append after their parent's mark. Commit each completed
@@ -48,7 +90,7 @@ pub(super) struct ExprScratch<A: Allocator> {
     pub(super) operands: Vec<Operand, A>,
     activations: Vec<u32, A>,
     fields: Vec<StructField, A>,
-    spreads: Vec<AirTy, A>,
+    spreads: Vec<(AirTy, Option<usize>), A>,
     ground: Vec<PTy, A>,
 }
 
@@ -173,8 +215,8 @@ using alloc: Alloc<'a> {
         let promoted = place_kind != Some(PlaceKind::Static)
             && self.checked.promoted.binary_search(&expr).is_ok()
             && !matches!(self.expr(expr)?, Expr::Ref { .. } | Expr::Index { .. });
-        let (current, adjusted) = if promoted
-            && let Some((AdjustKind::Borrow { raw: false, .. }, ty)) = adjusted.first()
+        let (current, adjusted) = if let (true, Some((AdjustKind::Borrow { raw: false, .. }, ty))) =
+            (promoted, adjusted.first())
         {
             let ty = self.check_type(ty)?;
             (self.constant(ty, ConstKind::Promoted(self.body.source_expr(expr).0))?, adjusted.suffix(1))
@@ -268,8 +310,8 @@ using alloc: Alloc<'a> {
                 AdjustKind::Deref { overloaded: Some(mutbl) } => {
                     let old = self.to_place(current, expr)?;
                     let src = self.air.0.places[old.index()].ty;
-                    let place = if let PNode::Adt(item, _) = self.node(src)?
-                        && self.adts.lang_adt(blaze_typeck::LangItem::OwnedBox) == Some(item)
+                    let place = if matches!(self.node(src)?, PNode::Adt(item, _)
+                        if self.adts.lang_adt(blaze_typeck::LangItem::OwnedBox) == Some(item))
                     {
                         self.project(old, Proj::DerefBox, target)?
                     } else {
@@ -533,13 +575,10 @@ using alloc: Alloc<'a> {
                 let base_ty = self.adjusted_type(base_expr)?;
                 let index_ty = self.adjusted_type(index)?;
                 let index_node = self.node(index_ty)?;
-                let usize_index = match index_node {
-                    PNode::Uint(blaze_typeck::UintTy::Usize) => true,
-                    PNode::Pat(base, _) => matches!(
-                        self.subst.ground.view().node(base),
-                        Ok(PNode::Uint(blaze_typeck::UintTy::Usize))
-                    ),
-                    _ => false,
+                let usize_index = if let PNode::Pat(base, _) = index_node {
+                    matches!(self.subst.ground.view().node(base), Ok(PNode::Uint(UintTy::Usize)))
+                } else {
+                    matches!(index_node, PNode::Uint(UintTy::Usize))
                 };
                 let builtin = usize_index
                     && matches!(self.node(base_ty)?, PNode::Array(..) | PNode::Slice(_));
@@ -612,16 +651,15 @@ using alloc: Alloc<'a> {
                     tmp
                 };
                 let span = self.span(expr);
-                let len = match self.node(base_ty)? {
-                    PNode::Array(_, len) => {
-                        self.constant(idx_ty, self.const_arg_kind(len)?)?
-                    }
-                    PNode::Slice(_) => {
-                        let len = self.temp(idx_ty, expr)?;
-                        self.assign(len, Value::Len(base), span)?;
-                        Operand::Copy(len)
-                    }
-                    _ => return Err(self.unsupported(expr, "an AIR index on a non-array place")),
+                let node = self.node(base_ty)?;
+                let len = if let PNode::Array(_, len) = node {
+                    self.constant(idx_ty, self.const_arg_kind(len)?)?
+                } else if matches!(node, PNode::Slice(_)) {
+                    let len = self.temp(idx_ty, expr)?;
+                    self.assign(len, Value::Len(base), span)?;
+                    Operand::Copy(len)
+                } else {
+                    return Err(self.unsupported(expr, "an AIR index on a non-array place"));
                 };
                 let bound = Operand::Copy(idx);
                 let cond = self.test_value(expr, BinOp::Lt, bound, len)?;
@@ -642,8 +680,9 @@ using alloc: Alloc<'a> {
                 }) {
                     return Ok(base);
                 }
-                if let PNode::Adt(item, _) = self.node(self.air.0.places[base.index()].ty)?
-                    && self.adts.lang_adt(blaze_typeck::LangItem::OwnedBox) == Some(item)
+                let base_ty = self.air.0.places.get(base.index()).ok_or(malformed("deref base"))?.ty;
+                if matches!(self.node(base_ty)?, PNode::Adt(item, _)
+                    if self.adts.lang_adt(blaze_typeck::LangItem::OwnedBox) == Some(item))
                 {
                     return self.project(base, Proj::DerefBox, ty);
                 }
@@ -966,8 +1005,8 @@ using alloc: Alloc<'a> {
             .expr_lists
             .get(args.start as usize..(args.start + args.len) as usize)
             .ok_or(malformed("call argument expressions"))?;
-        if let Some(callee) = callee
-            && let Some(Def::Ctor { kind: CtorKind::Tuple, variant, .. }) = self.expr_def(callee)
+        if let Some(Def::Ctor { kind: CtorKind::Tuple, variant, .. }) =
+            callee.and_then(|callee| self.expr_def(callee))
         {
             let dest = dest.ok_or(BuildError::Become { expr, why: BecomeRefusal::Ctor })?;
             return self.aggregate(expr, dest, expressions, AggregateKind::Adt(variant));
@@ -983,27 +1022,27 @@ using alloc: Alloc<'a> {
         let direct = match callee {
             Some(callee) => {
                 let ty = self.adjusted_type(callee)?;
-                match self.node(ty)? {
-                    PNode::FnDef(item, args) => match checked {
+                let node = self.node(ty)?;
+                if let PNode::FnDef(item, args) = node {
+                    match checked {
                         Some((resolved, written)) if !through_fn_trait => {
                             Some((resolved, self.ground_args(written)?))
                         }
-                        _ => Some((item, args)),
-                    },
-                    PNode::FnPtr(..) => None,
-                    PNode::Closure { .. } if !through_fn_trait && dest.is_some() => {
-                        prefix = Some(self.closure_callee(callee, ty)?);
-                        None
+                        Some(_) | None => Some((item, args)),
                     }
-                    _ => {
-                        if dest.is_none() {
-                            return Err(BuildError::Become { expr, why: BecomeRefusal::CalleeNotFn });
-                        }
-                        overloaded = through_fn_trait;
-                        match checked {
-                            Some((key, written)) => Some((key, self.ground_args(written)?)),
-                            None => None,
-                        }
+                } else if matches!(node, PNode::FnPtr(..)) {
+                    None
+                } else if matches!(node, PNode::Closure { .. }) && !through_fn_trait && dest.is_some() {
+                    prefix = Some(self.closure_callee(callee, ty)?);
+                    None
+                } else {
+                    if dest.is_none() {
+                        return Err(BuildError::Become { expr, why: BecomeRefusal::CalleeNotFn });
+                    }
+                    overloaded = through_fn_trait;
+                    match checked {
+                        Some((key, written)) => Some((key, self.ground_args(written)?)),
+                        None => None,
                     }
                 }
             }
@@ -1012,7 +1051,7 @@ using alloc: Alloc<'a> {
                 Some((key, self.ground_args(written)?))
             }
         };
-        if dest.is_none() && let Some((item, _)) = direct {
+        if let (None, Some((item, _))) = (dest, direct) {
             if self.adts.intrinsic(item).is_some() || self.adts.witness_builtin(item).is_some() {
                 return Err(BuildError::Become { expr, why: BecomeRefusal::Intrinsic });
             }
@@ -1020,19 +1059,15 @@ using alloc: Alloc<'a> {
                 return Err(BuildError::Become { expr, why: BecomeRefusal::CVariadic });
             }
         }
-        if let Some((item, args)) = direct
-            && let Some(dest) = dest
-            && receiver.is_none()
-            && expressions.is_empty()
-            && let Some(value) = self.layout_builtin(expr, dest, item, args)?
-        {
-            return self.assign(dest, value, self.span(expr));
-        }
-        if let Some((item, _)) = direct
-            && let Some(dest) = dest
-            && matches!(self.adts.intrinsic(item), Some(Intrinsic::Table(Which::ConstEvalSelect)))
-        {
-            return self.const_eval_select(expr, dest, receiver, expressions);
+        if let (Some((item, args)), Some(dest)) = (direct, dest) {
+            if receiver.is_none() && expressions.is_empty() {
+                if let Some(value) = self.layout_builtin(expr, dest, item, args)? {
+                    return self.assign(dest, value, self.span(expr));
+                }
+            }
+            if matches!(self.adts.intrinsic(item), Some(Intrinsic::Table(Which::ConstEvalSelect))) {
+                return self.const_eval_select(expr, dest, receiver, expressions);
+            }
         }
         let function = callee;
         let callee = match (prefix, direct) {
@@ -1051,7 +1086,10 @@ using alloc: Alloc<'a> {
                 matches!(self.node(self.operand_type(value))?, PNode::FnPtr(_, header)
                     if header.abi == blaze_typeck::Abi::RustCall)
             }
-            _ => direct.is_some_and(|(key, _)| self.adts.abi(key) == Some(crate::Abi::RustCall)),
+            Callee::Value(_) | Callee::FnItem { .. } | Callee::Method { .. }
+            | Callee::Intrinsic { .. } | Callee::WitnessMethod { .. } => {
+                direct.is_some_and(|(key, _)| self.adts.abi(key) == Some(crate::Abi::RustCall))
+            }
         };
         let activation_mark = self.expr_scratch.activations.len();
         let mark = self.expr_scratch.operands.len();
@@ -1230,9 +1268,10 @@ using alloc: Alloc<'a> {
     fn synthesize_zst_using(&mut self, expr: ExprId, ty: AirTy) -> Result<PlaceId, BuildError>
     using alloc: Alloc<'a>
     {
-        let kind = match self.node(ty)? {
-            PNode::Tuple(_) => AggregateKind::Tuple,
-            _ => AggregateKind::Adt(0),
+        let kind = if matches!(self.node(ty)?, PNode::Tuple(_)) {
+            AggregateKind::Tuple
+        } else {
+            AggregateKind::Adt(0)
         };
         let tmp = self.temp(ty, expr)?;
         self.assign(
@@ -1260,10 +1299,13 @@ using alloc: Alloc<'a> {
         if !self.adjustments(value).is_empty() || !self.adjustments(call).is_empty() {
             return Err(refuse(value, BecomeRefusal::Adjusted));
         }
-        match self.expr(call)? {
-            Expr::Call { callee, args } => self.call(call, None, Some(callee), None, args),
-            Expr::MethodCall { receiver, args, .. } => self.call(call, None, None, Some(receiver), args),
-            _ => Err(refuse(value, BecomeRefusal::NotACall)),
+        let form = self.expr(call)?;
+        if let Expr::Call { callee, args } = form {
+            self.call(call, None, Some(callee), None, args)
+        } else if let Expr::MethodCall { receiver, args, .. } = form {
+            self.call(call, None, None, Some(receiver), args)
+        } else {
+            Err(refuse(value, BecomeRefusal::NotACall))
         }
     }
 
@@ -1279,7 +1321,7 @@ using alloc: Alloc<'a> {
             Callee::WitnessMethod { .. } => {
                 return Err(BuildError::Become { expr, why: BecomeRefusal::DynMethod });
             }
-            _ => None,
+            Callee::FnItem { .. } | Callee::Method { .. } | Callee::Intrinsic { .. } => None,
         };
         let span = self.span(expr);
         let args = self.commit_operands(args_mark)?;
@@ -1479,17 +1521,16 @@ using alloc: Alloc<'a> {
         base: StructBase,
     ) -> Result<(), BuildError> using alloc: Alloc<'a> {
         let dest_ty = self.air.0.places[dest.index()].ty;
-        let ty = match self.node(dest_ty)? {
-            PNode::Adt(..) | PNode::Record(..) => dest_ty,
-            _ => {
-                let checked_ty = self
-                    .checked
-                    .expr_ty
-                    .get(expr.ix())
-                    .copied()
-                    .ok_or(malformed("a struct expression's checked type"))?;
-                self.check_type(checked_ty)?
-            }
+        let ty = if matches!(self.node(dest_ty)?, PNode::Adt(..) | PNode::Record(..)) {
+            dest_ty
+        } else {
+            let checked_ty = self
+                .checked
+                .expr_ty
+                .get(expr.ix())
+                .copied()
+                .ok_or(malformed("a struct expression's checked type"))?;
+            self.check_type(checked_ty)?
         };
         let fields = self
             .body
@@ -1497,34 +1538,36 @@ using alloc: Alloc<'a> {
             .get(fields.start as usize..(fields.start + fields.len) as usize)
             .ok_or(malformed("struct field expressions"))?;
         let mark = self.expr_scratch.fields.len();
-        let (variant, is_union) = match self.node(ty)? {
-            PNode::Adt(item, _) => {
-                let variant = match self.expr_def(expr) {
-                    Some(Def::Ctor { variant, .. }) => variant,
-                    Some(Def::Adt(_)) => 0,
-                    _ => return Err(malformed("an unresolved struct constructor")),
-                };
-                let adt = self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
-                let def =
-                    adt.variants.get(variant as usize).ok_or(malformed("struct variant index"))?;
-                let start = def.fields.start as usize;
-                let count = def.fields.len as usize;
-                let fields =
-                    adt.fields.get(start..start + count).ok_or(malformed("variant field types"))?;
-                self.expr_scratch.fields.extend(fields.iter().map(|field| StructField::new(field.name)));
-                (variant, adt.kind == AdtKind::Union)
-            }
-            PNode::Record(schema, _) => {
-                let fields = self
-                    .subst
-                    .ground
-                    .view()
-                    .record_names(schema)
-                    .ok_or(malformed("record field names"))?;
-                self.expr_scratch.fields.extend(fields.iter().copied().map(StructField::new));
-                (0, false)
-            }
-            _ => return Err(malformed("a struct literal of non-aggregate type")),
+        let node = self.node(ty)?;
+        let (variant, is_union) = if let PNode::Adt(item, _) = node {
+            let variant = match self.expr_def(expr) {
+                Some(Def::Ctor { variant, .. }) => variant,
+                Some(Def::Adt(_)) => 0,
+                None | Some(Def::Fn(_) | Def::Const(_) | Def::Static(..) | Def::Trait(_)
+                    | Def::TyParam(_) | Def::Prim(_) | Def::SelfTy | Def::Alias(_)) => {
+                    return Err(malformed("an unresolved struct constructor"));
+                }
+            };
+            let adt = self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
+            let index = usize::try_from(variant).map_err(|_| malformed("struct variant index"))?;
+            let def = adt.variants.get(index).ok_or(malformed("struct variant index"))?;
+            let start = usize::try_from(def.fields.start).map_err(|_| malformed("variant start"))?;
+            let count = usize::try_from(def.fields.len).map_err(|_| malformed("variant length"))?;
+            let fields = adt.fields.get(start..).and_then(|tail| tail.get(..count))
+                .ok_or(malformed("variant field types"))?;
+            self.expr_scratch.fields.extend(fields.iter().map(|field| StructField::new(field.name)));
+            (variant, adt.kind == AdtKind::Union)
+        } else if let PNode::Record(schema, _) = node {
+            let fields = self
+                .subst
+                .ground
+                .view()
+                .record_names(schema)
+                .ok_or(malformed("record field names"))?;
+            self.expr_scratch.fields.extend(fields.iter().copied().map(StructField::new));
+            (0, false)
+        } else {
+            return Err(malformed("a struct literal of non-aggregate type"));
         };
         if is_union {
             let [field] = fields else {
@@ -1547,17 +1590,19 @@ using alloc: Alloc<'a> {
             let target = self.project(dest, Proj::Field(index), field_ty)?;
             return self.lower_into(field.expr, target);
         }
+        let targets = self.expr_scratch.fields.get(mark..).ok_or(malformed("struct fields"))?;
+        let names = StructField::index(targets, self.backing)?;
         for field in fields {
-            let index = self.expr_scratch.fields[mark..]
-                .iter()
-                .position(|slot| slot.name == field.name)
+            let targets = self.expr_scratch.fields.get(mark..).ok_or(malformed("struct fields"))?;
+            let index = names.find_by(targets, field.name.0, |slot| slot.name == field.name)
                 .ok_or(malformed("a named field absent from its constructor"))?;
             let operand = self.operand(field.expr)?;
             // Written fields are evaluated in source order. Materialize a use before
             // another initializer can modify its source.
             let place = self.materialize(operand, field.expr)?;
             let value = self.consume(place)?;
-            self.expr_scratch.fields[mark + index].value = Some(value);
+            self.expr_scratch.fields.get_mut(mark + index)
+                .ok_or(malformed("struct initializer field"))?.value = Some(value);
         }
         if let Some(spreads) = blaze_typeck::zir::multi_spread_bases(self.body, expr, base) {
             // Multi-spread structural record literal (`.{ ..a, ..b, c: 3 }`):
@@ -1579,29 +1624,40 @@ using alloc: Alloc<'a> {
                     .view()
                     .record_names(spread_schema)
                     .ok_or(malformed("record spread field names"))?;
-                for slot in &mut self.expr_scratch.fields[mark..] {
-                    if slot.value.is_some() {
-                        continue;
-                    }
-                    if let Some(src_pos) = spread_names.iter().position(|&nm| nm == slot.name) {
-                        slot.spread = Some((spread_idx, ix(src_pos)?));
+                let targets = self.expr_scratch.fields.get_mut(mark..)
+                    .ok_or(malformed("spread target fields"))?;
+                for (src_pos, &name) in spread_names.iter().enumerate() {
+                    if let Some(index) = names.find_by(targets, name.0, |slot| slot.name == name) {
+                        let slot = targets.get_mut(index).ok_or(malformed("spread target field"))?;
+                        if slot.value.is_none() {
+                            slot.spread = Some((spread_idx, ix(src_pos)?));
+                        }
                     }
                 }
-                self.expr_scratch.spreads.push(spread_air_ty);
+                self.expr_scratch.spreads.push((spread_air_ty, None));
+            }
+            // Group winners in destination order without rescanning all targets per spread.
+            let sources = self.expr_scratch.spreads.get_mut(spread_mark..)
+                .ok_or(malformed("spread sources"))?;
+            for (index, slot) in self.expr_scratch.fields.iter_mut().enumerate().skip(mark).rev() {
+                if let Some((spread, _)) = slot.spread {
+                    let source = sources.get_mut(spread).ok_or(malformed("winning spread"))?;
+                    slot.next_winner = source.1.replace(index);
+                }
             }
             for (spread_idx, &spread_expr) in spreads.iter().enumerate() {
-                let spread_air_ty = self.expr_scratch.spreads[spread_mark + spread_idx];
+                let &(spread_air_ty, mut winner) = self.expr_scratch.spreads.get(spread_mark + spread_idx)
+                    .ok_or(malformed("spread source"))?;
                 let mut source: Option<PlaceId> = None;
                 let has_later_spread = spread_idx + 1 < spreads.len();
-                let mut took_any = false;
-                for target_idx in mark..self.expr_scratch.fields.len() {
-                    let Some((win_spread, src_field_idx)) = self.expr_scratch.fields[target_idx].spread else {
-                        continue;
-                    };
-                    if win_spread != spread_idx {
-                        continue;
-                    }
-                    took_any = true;
+                if winner.is_none() {
+                    self.place_base(spread_expr)?;
+                }
+                while let Some(target_idx) = winner {
+                    let field = self.expr_scratch.fields.get(target_idx)
+                        .ok_or(malformed("winning spread field"))?;
+                    winner = field.next_winner;
+                    let (_, src_field_idx) = field.spread.ok_or(malformed("missing spread source"))?;
                     let place = if let Some(place) =
                         self.captured_field(spread_expr, 0, src_field_idx)?
                     {
@@ -1625,10 +1681,8 @@ using alloc: Alloc<'a> {
                     } else {
                         op
                     };
-                    self.expr_scratch.fields[target_idx].value = Some(value);
-                }
-                if !took_any {
-                    self.place_base(spread_expr)?;
+                    self.expr_scratch.fields.get_mut(target_idx)
+                        .ok_or(malformed("winning spread field"))?.value = Some(value);
                 }
             }
             self.expr_scratch.spreads.truncate(spread_mark);
@@ -1667,9 +1721,10 @@ using alloc: Alloc<'a> {
                     return Err(malformed("a default field outside its constructor"));
                 }
                 let field_ty = self.field_type(ty, variant, index)?;
-                let args = match self.node(ty)? {
-                    PNode::Adt(_, args) => self.type_list(args, 0)?,
-                    _ => Range::EMPTY,
+                let args = if let PNode::Adt(_, args) = self.node(ty)? {
+                    self.type_list(args, 0)?
+                } else {
+                    Range::EMPTY
                 };
                 let item = self.item(item, ref_kind::CONST)?;
                 let value = self.constant(field_ty, ConstKind::Item { item, args })?;
@@ -1704,62 +1759,62 @@ using alloc: Alloc<'a> {
         field: u32,
     ) -> Result<AirTy, BuildError> using alloc: Alloc<'a>
     {
-        match self.node(ty)? {
-            PNode::Tuple(fields) | PNode::Record(_, fields) => {
-                let ty = self
-                    .subst
-                    .ground
-                    .view()
-                    .list(fields)
-                    .map_err(|_| malformed("a tuple's field types"))?
-                    .get(field as usize)
-                    .copied()
-                    .ok_or(malformed("a tuple's field index"))?;
-                self.air_type(ty)
+        let node = self.node(ty)?;
+        if let PNode::Tuple(fields) | PNode::Record(_, fields) = node {
+            let ty = self
+                .subst
+                .ground
+                .view()
+                .list(fields)
+                .map_err(|_| malformed("a tuple's field types"))?
+                .get(usize::try_from(field).map_err(|_| malformed("tuple field index"))?)
+                .copied()
+                .ok_or(malformed("a tuple's field index"))?;
+            self.air_type(ty)
+        } else if let PNode::Union(members) = node {
+            if field != 0 {
+                return Err(malformed("a union variant field index past 0"));
             }
-            PNode::Union(members) => {
-                if field != 0 {
-                    return Err(malformed("a union variant field index past 0"));
-                }
-                let ty = self
-                    .subst
-                    .ground
-                    .view()
-                    .list(members)
-                    .map_err(|_| malformed("a union's member types"))?
-                    .get(variant as usize)
-                    .copied()
-                    .ok_or(malformed("a union's variant index"))?;
-                self.air_type(ty)
+            let ty = self
+                .subst
+                .ground
+                .view()
+                .list(members)
+                .map_err(|_| malformed("a union's member types"))?
+                .get(usize::try_from(variant).map_err(|_| malformed("union variant index"))?)
+                .copied()
+                .ok_or(malformed("a union's variant index"))?;
+            self.air_type(ty)
+        } else if let PNode::Adt(item, args) = node {
+            let adt = self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
+            let fields = adt
+                .variants
+                .get(usize::try_from(variant).map_err(|_| malformed("ADT variant index"))?)
+                .ok_or(malformed("an ADT variant index"))?
+                .fields;
+            if field >= fields.len {
+                return Err(malformed("an ADT field index"));
             }
-            PNode::Adt(item, args) => {
-                let adt = self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
-                let fields = adt
-                    .variants
-                    .get(variant as usize)
-                    .ok_or(malformed("an ADT variant index"))?
-                    .fields;
-                if field >= fields.len {
-                    return Err(malformed("an ADT field index"));
-                }
-                let ty = adt.fields[(fields.start + field) as usize].ty;
-                let view = self.subst.ground.view();
-                let mark = self.expr_scratch.ground.len();
-                self.expr_scratch.ground.extend_from_slice(
-                    view.list(args).map_err(|_| malformed("an ADT's generic argument list"))?,
-                );
-                let ty = ground(
-                    adt.types,
-                    ty,
-                    &self.expr_scratch.ground[mark..],
-                    self.subst.ground,
-                    self.subst.scratch,
-                    self.adts.facts(),
-                ).map_err(|error| error.in_field(item, fields.start + field))?;
-                self.expr_scratch.ground.truncate(mark);
-                self.air_type(ty)
-            }
-            _ => Err(malformed("a field on a non-aggregate type")),
+            let absolute = fields.start.checked_add(field).ok_or(malformed("ADT field overflow"))?;
+            let index = usize::try_from(absolute).map_err(|_| malformed("ADT field index"))?;
+            let ty = adt.fields.get(index).ok_or(malformed("ADT field type"))?.ty;
+            let view = self.subst.ground.view();
+            let mark = self.expr_scratch.ground.len();
+            self.expr_scratch.ground.extend_from_slice(
+                view.list(args).map_err(|_| malformed("an ADT's generic argument list"))?,
+            );
+            let ty = ground(
+                adt.types,
+                ty,
+                self.expr_scratch.ground.get(mark..).ok_or(malformed("ADT field arguments"))?,
+                self.subst.ground,
+                self.subst.scratch,
+                self.adts.facts(),
+            ).map_err(|error| error.in_field(item, absolute))?;
+            self.expr_scratch.ground.truncate(mark);
+            self.air_type(ty)
+        } else {
+            Err(malformed("a field on a non-aggregate type"))
         }
     }
 
@@ -1770,16 +1825,13 @@ using alloc: Alloc<'a> {
     ) -> Result<PlaceId, BuildError>
 using alloc: Alloc<'a> {
         let ty = self.air.0.places[base.index()].ty;
-        match self.node(ty)? {
-            PNode::Adt(item, _)
-                if self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?.kind == AdtKind::Enum =>
-            {
+        let node = self.node(ty)?;
+        if let PNode::Adt(item, _) = node {
+            if self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?.kind == AdtKind::Enum {
                 return self.project(base, Proj::Downcast(variant), ty);
             }
-            PNode::Union(_) => {
-                return self.project(base, Proj::Downcast(variant), ty);
-            }
-            _ => {}
+        } else if matches!(node, PNode::Union(_)) {
+            return self.project(base, Proj::Downcast(variant), ty);
         }
         Ok(base)
     }
@@ -1845,12 +1897,13 @@ using alloc: Alloc<'a> {
                 if op == UnOp::Neg
                     && !literal_negation
                     && self.adts.overflow_checks().on()
-                    && let Some(min) = self.int_min(self.operand_type(operand))?
                 {
-                    let min =
-                        self.constant(self.operand_type(operand), ConstKind::Scalar { bits: min })?;
-                    let overflow = self.test_value(expr, BinOp::Eq, operand, min)?;
-                    self.assert(expr, overflow, false, AssertKind::OverflowNeg, &[])?;
+                    if let Some(min) = self.int_min(self.operand_type(operand))? {
+                        let min =
+                            self.constant(self.operand_type(operand), ConstKind::Scalar { bits: min })?;
+                        let overflow = self.test_value(expr, BinOp::Eq, operand, min)?;
+                        self.assert(expr, overflow, false, AssertKind::OverflowNeg, &[])?;
+                    }
                 }
                 self.assign(dest, Value::Unary { op, operand }, span)
             }
@@ -1861,13 +1914,14 @@ using alloc: Alloc<'a> {
                 if matches!(
                     op,
                     RustBin::Eq | RustBin::Ne | RustBin::Lt | RustBin::Le | RustBin::Gt | RustBin::Ge
-                ) && let Some((item, args)) = self.callee_of(expr)
-                {
-                    let (lhs, _) = self.operator_reference(lhs, Mutbl::Not, BorrowKind::Shared)?;
-                    let (rhs, _) = self.operator_reference(rhs, Mutbl::Not, BorrowKind::Shared)?;
-                    let args = self.ground_args(args)?;
-                    let callee = self.direct_callee(item, args, true)?;
-                    return self.emit_call(callee, &[lhs, rhs], &[], Some(dest), expr);
+                ) {
+                    if let Some((item, args)) = self.callee_of(expr) {
+                        let (lhs, _) = self.operator_reference(lhs, Mutbl::Not, BorrowKind::Shared)?;
+                        let (rhs, _) = self.operator_reference(rhs, Mutbl::Not, BorrowKind::Shared)?;
+                        let args = self.ground_args(args)?;
+                        let callee = self.direct_callee(item, args, true)?;
+                        return self.emit_call(callee, &[lhs, rhs], &[], Some(dest), expr);
+                    }
                 }
                 let lhs = self.operand(lhs)?;
                 let lhs = self.freeze(lhs, expr)?;
@@ -2046,7 +2100,7 @@ using alloc: Alloc<'a> {
             let current = self.current.take();
             let resume = match unwind {
                 Unwind::Cleanup(block) => block,
-                _ => self.resume_block(span)?,
+                Unwind::Continue | Unwind::Unreachable | Unwind::Terminate => self.resume_block(span)?,
             };
             let replace = self.block(BlockKind::Cleanup)?;
             self.begin(replace)?;
@@ -2081,21 +2135,22 @@ using alloc: Alloc<'a> {
         let mut total = 0u64;
         let start = ix(self.air.0.data.len())?;
         for step in steps {
-            let index = match self.node(ty)? {
-                PNode::Adt(item, _) => {
-                    let adt = adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
-                    if adt.kind == AdtKind::Enum {
-                        return Err(self.unsupported(expr, "offset_of through an enum variant"));
-                    }
-                    let fields = adt.variants.first().ok_or(malformed("an ADT without fields"))?.fields;
-                    adt.fields.get(fields.range()).ok_or(malformed("offset_of ADT fields"))?
-                        .iter().position(|field| field.name == step.name)
+            let node = self.node(ty)?;
+            let index = if let PNode::Adt(item, _) = node {
+                let adt = adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
+                if adt.kind == AdtKind::Enum {
+                    return Err(self.unsupported(expr, "offset_of through an enum variant"));
                 }
-                PNode::Record(schema, _) => self.subst.ground.view().record_names(schema)
-                    .and_then(|names| names.iter().position(|name| *name == step.name)),
-                PNode::Tuple(fields) => (0..fields.len as usize)
-                    .find(|&index| blaze_typeck::Name::of_index(index as u32) == step.name),
-                _ => return Err(self.unsupported(expr, "offset_of through a non-product type")),
+                let fields = adt.variants.first().ok_or(malformed("an ADT without fields"))?.fields;
+                adt.fields.get(fields.range()).ok_or(malformed("offset_of ADT fields"))?
+                    .iter().position(|field| field.name == step.name)
+            } else if let PNode::Record(schema, _) = node {
+                self.subst.ground.view().record_names(schema)
+                    .and_then(|names| names.iter().position(|name| *name == step.name))
+            } else if let PNode::Tuple(fields) = node {
+                (0..fields.len).position(|index| blaze_typeck::Name::of_index(index) == step.name)
+            } else {
+                return Err(self.unsupported(expr, "offset_of through a non-product type"));
             }.ok_or(malformed("an offset_of step naming a missing field"))?;
             let index = ix(index)?;
             if adts.symbolic_air() {
@@ -2128,10 +2183,11 @@ using alloc: Alloc<'a> {
             if !self.adjustments(expr).is_empty() {
                 return Ok(false);
             }
-            match self.expr(expr)? {
-                Expr::Local(_) => return Ok(true),
-                Expr::Field { base, .. } | Expr::TupleField { base, .. } => expr = base,
-                _ => return Ok(false),
+            let form = self.expr(expr)?;
+            if let Expr::Field { base, .. } | Expr::TupleField { base, .. } = form {
+                expr = base;
+            } else {
+                return Ok(matches!(form, Expr::Local(_)));
             }
         }
     }
@@ -2312,14 +2368,11 @@ using alloc: Alloc<'a> {
                     self.air.0.locals[op_row.local.index()].kind,
                     LocalKind::Temp(_)
                 )
-                && let Some(pos) = self.live[op_mark..]
-                    .iter()
-                    .rposition(|live| live.place == op_place && live.storage)
             {
-                let idx = op_mark + pos;
-                let storage = self.live[idx].storage;
-                self.remove_live_range(idx, idx + 1);
-                if storage {
+                if let Some((idx, _)) = self.live.iter().enumerate().skip(op_mark)
+                    .rfind(|(_, live)| live.place == op_place && live.storage)
+                {
+                    self.remove_live_range(idx, idx + 1);
                     self.emit(StmtKind::StorageDead(op_row.local), span)?;
                 }
             }
@@ -2594,7 +2647,10 @@ using alloc: Alloc<'a> {
                         return self.assign(dest, Value::Use(self.consume(place)?), span);
                     }
                 }
-                _ => return Err(self.unsupported(expr, "an unresolved AIR value path")),
+                None | Some(Def::Fn(_) | Def::Adt(_) | Def::Trait(_) | Def::Prim(_)
+                    | Def::SelfTy | Def::Alias(_)) => {
+                    return Err(self.unsupported(expr, "an unresolved AIR value path"));
+                }
             }
         };
         let value = self.constant(ty, kind)?;
@@ -2616,15 +2672,21 @@ using alloc: Alloc<'a> {
                     .ok_or(malformed("a const generic argument"))?;
                 self.const_arg_kind(arg)
             }
-            _ => Err(self.unsupported(expr, "an AIR const path without a resolved constant")),
+            None | Some(Def::Fn(_) | Def::Static(..) | Def::Ctor { .. } | Def::Adt(_)
+                | Def::Trait(_) | Def::Prim(_) | Def::SelfTy | Def::Alias(_)) => {
+                Err(self.unsupported(expr, "an AIR const path without a resolved constant"))
+            }
         }
     }
 
     fn const_arg_kind(&self, arg: PTy) -> Result<ConstKind, BuildError> {
-        match self.subst.ground.view().node(arg) {
-            Ok(PNode::ConstValue { bits, .. }) => Ok(ConstKind::Scalar { bits }),
-            Ok(PNode::ConstParam(index)) => Ok(ConstKind::Param(index)),
-            _ => Err(malformed("an AIR const argument without a value or parameter")),
+        let node = self.subst.ground.view().node(arg);
+        if let Ok(PNode::ConstValue { bits, .. }) = node {
+            Ok(ConstKind::Scalar { bits })
+        } else if let Ok(PNode::ConstParam(index)) = node {
+            Ok(ConstKind::Param(index))
+        } else {
+            Err(malformed("an AIR const argument without a value or parameter"))
         }
     }
 
@@ -2693,17 +2755,15 @@ using alloc: Alloc<'a> {
         };
         let types = self.subst.ground.view();
         let kind = loop {
-            match types.node(base).map_err(|_| malformed("a refinement type's base"))? {
-                PNode::Pat(inner, _) => base = inner,
-                PNode::Ptr(..) => break CastKind::PtrToPtr,
-                PNode::Bool | PNode::Int(_) | PNode::Uint(_) | PNode::Char => {
-                    break CastKind::IntToInt;
-                }
-                _ => {
-                    return Err(
-                        self.unsupported(expr, "a refined AIR scalar with a non-scalar base")
-                    );
-                }
+            let node = types.node(base).map_err(|_| malformed("a refinement type's base"))?;
+            if let PNode::Pat(inner, _) = node {
+                base = inner;
+            } else if matches!(node, PNode::Ptr(..)) {
+                break CastKind::PtrToPtr;
+            } else if matches!(node, PNode::Bool | PNode::Int(_) | PNode::Uint(_) | PNode::Char) {
+                break CastKind::IntToInt;
+            } else {
+                return Err(self.unsupported(expr, "a refined AIR scalar with a non-scalar base"));
             }
         };
         let ty = self.air_type(base)?;
@@ -2713,8 +2773,9 @@ using alloc: Alloc<'a> {
     pub(super) fn int_shape(&self, ty: AirTy) -> Result<Option<(u32, bool)>, BuildError> {
         use blaze_typeck::{IntTy, UintTy};
         let ptr = crate::layout::PTR_BYTES as u32 * 8;
-        let (width, signed) = match self.node(ty)? {
-            PNode::Int(ty) => (
+        let node = self.node(ty)?;
+        let (width, signed) = if let PNode::Int(ty) = node {
+            (
                 match ty {
                     IntTy::I8 => 8,
                     IntTy::I16 => 16,
@@ -2725,8 +2786,9 @@ using alloc: Alloc<'a> {
                     IntTy::Bits(w) => u32::from(w.get()),
                 },
                 true,
-            ),
-            PNode::Uint(ty) => (
+            )
+        } else if let PNode::Uint(ty) = node {
+            (
                 match ty {
                     UintTy::U8 => 8,
                     UintTy::U16 => 16,
@@ -2737,8 +2799,9 @@ using alloc: Alloc<'a> {
                     UintTy::Bits(w) => u32::from(w.get()),
                 },
                 false,
-            ),
-            _ => return Ok(None),
+            )
+        } else {
+            return Ok(None);
         };
         Ok(Some((width, signed)))
     }
@@ -2847,7 +2910,7 @@ using alloc: Alloc<'a> {
         let checked = self.adts.overflow_checks().on();
         if matches!(op, BinOp::Shl | BinOp::Shr) {
             let rhs_ty = self.operand_type(rhs);
-            let (_, rhs_signed) = self
+            let (rhs_width, rhs_signed) = self
                 .int_shape(rhs_ty)?
                 .ok_or(malformed("an AIR shift with a non-integer count"))?;
             if checked {
@@ -2856,14 +2919,48 @@ using alloc: Alloc<'a> {
                     let negative = self.test_value(expr, BinOp::Lt, rhs, zero)?;
                     self.assert(expr, negative, false, AssertKind::Overflow(op), &[])?;
                 }
-                let too_large =
-                    self.constant(rhs_ty, ConstKind::Scalar { bits: u128::from(width) })?;
-                let overflow = self.test_value(expr, BinOp::Ge, rhs, too_large)?;
-                self.assert(expr, overflow, false, AssertKind::Overflow(op), &[])?;
+                if let Some(bits) = shift_upper_bound(width, rhs_width, rhs_signed) {
+                    let too_large = self.constant(rhs_ty, ConstKind::Scalar { bits })?;
+                    let overflow = self.test_value(expr, BinOp::Ge, rhs, too_large)?;
+                    self.assert(expr, overflow, false, AssertKind::Overflow(op), &[])?;
+                }
             }
-            let mask = self.constant(rhs_ty, ConstKind::Scalar { bits: u128::from(width - 1) })?;
-            let rhs = self.emit_binary(expr, rhs_ty, BinOp::BitAnd, rhs, mask)?;
-            let rhs = if rhs_ty == ty {
+            let (rhs, count_ty) = if checked {
+                // The count is proven in range. Masking loses valid bits for u3, u24, etc.
+                (rhs, rhs_ty)
+            } else {
+                let (reduce, bits) = wrapping_shift_reduction(width);
+                let signed_rem = reduce == BinOp::Rem && rhs_signed;
+                let count_ty = if signed_rem {
+                    // Converting -1 to unsigned first adds 2^N before the remainder.
+                    let int = if rhs_width > 64 { blaze_typeck::IntTy::I128 } else { blaze_typeck::IntTy::I64 };
+                    self.new_type(PNode::Int(int))?
+                } else if reduce == BinOp::Rem || rhs_width - u32::from(rhs_signed) < width.ilog2() {
+                    // The mask must fit the positive range too, or a later widening
+                    // cast can sign-extend the reduced count (e.g. i3 into u8).
+                    let unsigned = if rhs_width > 64 { UintTy::U128 } else { UintTy::U64 };
+                    self.new_type(PNode::Uint(unsigned))?
+                } else {
+                    rhs_ty
+                };
+                let count = if count_ty == rhs_ty {
+                    rhs
+                } else {
+                    self.cast_value(expr, rhs, count_ty, CastKind::IntToInt)?
+                };
+                let bound = self.constant(count_ty, ConstKind::Scalar { bits })?;
+                let reduced = if signed_rem {
+                    let bits = if rhs_width > 64 { 127 } else { 63 };
+                    let sign = self.constant(count_ty, ConstKind::Scalar { bits })?;
+                    signed_shift_count(count, bound, sign, |op, a, b| {
+                        self.emit_binary(expr, count_ty, op, a, b)
+                    })?
+                } else {
+                    self.emit_binary(expr, count_ty, reduce, count, bound)?
+                };
+                (reduced, count_ty)
+            };
+            let rhs = if count_ty == ty {
                 rhs
             } else {
                 self.cast_value(expr, rhs, ty, CastKind::IntToInt)?
@@ -2875,18 +2972,18 @@ using alloc: Alloc<'a> {
             if op == BinOp::Mul {
                 self.assert_mul(expr, ty, width, signed, lhs, rhs, result)?;
             } else {
-                let overflow = match (op, signed) {
-                    (BinOp::Add, false) => self.test_value(expr, BinOp::Lt, result, lhs)?,
-                    (BinOp::Sub, false) => self.test_value(expr, BinOp::Lt, lhs, rhs)?,
-                    _ => {
-                        let first = self.emit_binary(expr, ty, BinOp::BitXor, lhs, result)?;
-                        let second_base = if op == BinOp::Add { result } else { lhs };
-                        let second = self.emit_binary(expr, ty, BinOp::BitXor, rhs, second_base)?;
-                        let overflow_bits =
-                            self.emit_binary(expr, ty, BinOp::BitAnd, first, second)?;
-                        let zero = self.constant(ty, ConstKind::Scalar { bits: 0 })?;
-                        self.test_value(expr, BinOp::Lt, overflow_bits, zero)?
-                    }
+                let overflow = if !signed && op == BinOp::Add {
+                    self.test_value(expr, BinOp::Lt, result, lhs)?
+                } else if !signed {
+                    self.test_value(expr, BinOp::Lt, lhs, rhs)?
+                } else {
+                    let first = self.emit_binary(expr, ty, BinOp::BitXor, lhs, result)?;
+                    let second_base = if op == BinOp::Add { result } else { lhs };
+                    let second = self.emit_binary(expr, ty, BinOp::BitXor, rhs, second_base)?;
+                    let overflow_bits =
+                        self.emit_binary(expr, ty, BinOp::BitAnd, first, second)?;
+                    let zero = self.constant(ty, ConstKind::Scalar { bits: 0 })?;
+                    self.test_value(expr, BinOp::Lt, overflow_bits, zero)?
                 };
                 self.assert(expr, overflow, false, AssertKind::Overflow(op), &[])?;
             }
@@ -2945,9 +3042,7 @@ using alloc: Alloc<'a> {
         let mut operand = self.scalar_base_operand(expr, operand)?;
         let mut from = self.node(self.operand_type(operand))?;
         let to = self.node(ty)?;
-        if let PNode::Adt(item, _) = from
-            && matches!(to, PNode::Int(_) | PNode::Uint(_))
-        {
+        if let (PNode::Adt(item, _), PNode::Int(_) | PNode::Uint(_)) = (from, to) {
             let source = match operand {
                 Operand::Copy(place) => place,
                 Operand::Move(_) | Operand::Const(_) => self.materialize(operand, expr)?,
@@ -3166,7 +3261,10 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
                             work.push(alt);
                         }
                     }
-                    _ => return Ok(false),
+                    Pat::Missing | Pat::Bind { ty: Some(_), .. } | Pat::Tuple { .. }
+                    | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::TupleStruct { .. }
+                    | Pat::Struct { .. } | Pat::Record { .. } | Pat::Slice { .. }
+                    | Pat::Range { .. } => return Ok(false),
                 }
             }
             // Or-patterns with bindings need per-alternative binding aliasing handled by `lower_match`.
@@ -3376,7 +3474,6 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
 
     /// Emits a single-pass UTF-8 state-machine loop for a complete minimal DFA ([`CompleteDfa`])
     /// with O(states + classes) blocks and immediate early-exit on dead absorbing sink states.
-    #[allow(clippy::too_many_arguments)]
     fn emit_complete_dfa<B: Allocator>(
         &mut self,
         dfa: &CompleteDfa<B>,
@@ -3712,10 +3809,10 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         let acc_start = ix(self.air.0.cases.len())?;
         for s in 0..num_states {
             let arm = dfa.accept_arm(s);
-            if arm != NO_ARM
-                && let Some(&target) = arm_blocks.get(usize::from(arm))
-            {
-                self.air.0.cases.push(SwitchCase { value: s as u128, target });
+            if arm != NO_ARM {
+                if let Some(&target) = arm_blocks.get(usize::from(arm)) {
+                    self.air.0.cases.push(SwitchCase { value: u128::from(ix(s)?), target });
+                }
             }
         }
         let acc_cases = Range { start: acc_start, end: ix(self.air.0.cases.len())? };
@@ -3726,7 +3823,6 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
     }
 
     /// Loads one UTF-8 continuation byte at `str_place[idx + off]` masked to its 6 payload bits.
-    #[allow(clippy::too_many_arguments)]
     fn load_utf8_cont(
         &mut self,
         str_place: PlaceId,
@@ -3770,6 +3866,59 @@ mod record_multi_spread_tests {
     use blaze_typeck::{InferCtx, IntSuffix, IntTy, Needs, Outcome, PortableTys};
     use crate::layout::{LayoutFacts, Missing, ReprAttrs, ValidRange};
     use crate::{Adt, Adts, OverflowChecks, Subst, UbChecks};
+
+    #[test]
+    fn shift_bounds_fit_the_count_type_and_wrapping_preserves_valid_counts() {
+        assert_eq!(shift_upper_bound(128, 8, true), None);
+        assert_eq!(shift_upper_bound(128, 8, false), Some(128));
+        assert_eq!(shift_upper_bound(8, 3, false), None);
+        assert_eq!(shift_upper_bound(7, 3, false), Some(7));
+        assert_eq!(shift_upper_bound(128, 128, true), Some(128));
+        assert_eq!(wrapping_shift_reduction(3), (BinOp::Rem, 3));
+        assert_eq!(wrapping_shift_reduction(24), (BinOp::Rem, 24));
+        assert_eq!(wrapping_shift_reduction(128), (BinOp::BitAnd, 127));
+    }
+
+    #[test]
+    fn negative_wrapping_shift_counts_are_euclidean_for_u7() {
+        fn evaluate<T>(op: BinOp, lhs: T, rhs: T) -> Result<T, BuildError>
+        where
+            T: core::ops::Rem<Output = T> + core::ops::Shr<T, Output = T>
+                + core::ops::BitAnd<Output = T> + core::ops::Add<Output = T>,
+        {
+            if op == BinOp::Rem {
+                Ok(lhs % rhs)
+            } else if op == BinOp::Shr {
+                Ok(lhs >> rhs)
+            } else if op == BinOp::BitAnd {
+                Ok(lhs & rhs)
+            } else {
+                assert_eq!(op, BinOp::Add);
+                Ok(lhs + rhs)
+            }
+        }
+        for count in [-1i64, -7, -8, i64::MIN, 0, 6, 8] {
+            assert_eq!(signed_shift_count(count, 7, 63, evaluate).unwrap(), count.rem_euclid(7));
+        }
+        for count in [-1i128, -7, -8, i128::MIN, 0, 6, 8] {
+            assert_eq!(signed_shift_count(count, 7, 127, evaluate).unwrap(), count.rem_euclid(7));
+        }
+    }
+
+    #[test]
+    fn field_index_preserves_declaration_order_across_growth() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut fields = Vec::new_in(alloc);
+        for i in (0..65).rev() {
+            fields.push(StructField::new(blaze_typeck::Name::of_index(i)));
+        }
+        let names = StructField::index(&fields, alloc).unwrap();
+        for (i, field) in fields.iter().enumerate() {
+            assert_eq!(names.find_by(&fields, field.name.0, |f| f.name == field.name), Some(i));
+        }
+        let missing = blaze_typeck::Name::of_index(65);
+        assert_eq!(names.find_by(&fields, missing.0, |f| f.name == missing), None);
+    }
 
     struct RecordFacts<'a> {
         world: &'a Fx,
@@ -3885,10 +4034,10 @@ mod record_multi_spread_tests {
 
             let mut call_order = Vec::new_in(alloc);
             for stmt in verified.statements {
-                if let StmtKind::CallPoly { callee, .. } = stmt.kind
-                    && let Callee::FnItem { item, .. } = verified.callees[callee.index()]
-                {
-                    call_order.push(air.refs[item.index()]);
+                if let StmtKind::CallPoly { callee, .. } = stmt.kind {
+                    if let Callee::FnItem { item, .. } = verified.callees[callee.index()] {
+                        call_order.push(air.refs[item.index()]);
+                    }
                 }
             }
             assert_eq!(
@@ -3946,10 +4095,10 @@ mod record_multi_spread_tests {
 
             let mut call_order = Vec::new_in(alloc);
             for stmt in verified.statements {
-                if let StmtKind::CallPoly { callee, .. } = stmt.kind
-                    && let Callee::FnItem { item, .. } = verified.callees[callee.index()]
-                {
-                    call_order.push(air.refs[item.index()]);
+                if let StmtKind::CallPoly { callee, .. } = stmt.kind {
+                    if let Callee::FnItem { item, .. } = verified.callees[callee.index()] {
+                        call_order.push(air.refs[item.index()]);
+                    }
                 }
             }
             assert_eq!(
