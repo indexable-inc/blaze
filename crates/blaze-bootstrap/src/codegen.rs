@@ -1308,7 +1308,7 @@ fn emit_one<'a>(
         (original, compiled.traps)
     };
     let position = |item, site| source_position(view, &runtime.files, item, site);
-    let (bytes, _) = encode_function(
+    let (bytes, _, code_len) = encode_function(
         verified, &names, runtime, tier, traps, display_name, target, cache, position, scratch, alloc,
     )?;
     Ok((bytes, tier, code_len))
@@ -1328,7 +1328,7 @@ fn encode_function<'s, 'a>(
     mut position: impl FnMut(u128, u32) -> Result<(u32, u32), SiteGap>,
     scratch: Alloc<'s>,
     alloc: Alloc<'a>,
-) -> Result<(Buffer<'a, u8>, LazyEmitKind), BootstrapError<'a>> {
+) -> Result<(Buffer<'a, u8>, LazyEmitKind, usize), BootstrapError<'a>> {
     let mut tier = requested;
     let (emitted, kind, pending) = loop {
         let pending = if let Some(cache) = cache {
@@ -1390,7 +1390,7 @@ fn encode_function<'s, 'a>(
     if let Some((cache, key)) = pending {
         cache.put(&key, out.as_slice());
     }
-    Ok((out, kind))
+    Ok((out, kind, sealed.record().code.len()))
 }
 
 /// Only the current function's edges are needed. Place indices address these
@@ -1455,10 +1455,10 @@ pub fn emit_one_record<'a>(
     let verified = f.func.verified();
     let tier = if verified.view().head.attrs & FnAttrs::NAKED != 0 { Tier::Fast } else { requested };
     let position = |item, site| body.source_position(item, site);
-    let (bytes, _) = encode_function(
+    let (bytes, kind, _) = encode_function(
         verified, &dir, &dir, tier, f.traps, f.display_name, target, cache, position, scratch, alloc,
     )?;
-    Ok(bytes)
+    Ok((bytes, kind))
 }
 
 #[cfg(test)]
@@ -1499,7 +1499,7 @@ mod cache_tests {
             let hit = (0..2).find_map(|i| {
                 decode_cache_entry(key, &entry.frames[i][..entry.lengths[i]], alloc)
             });
-            if let Some(bytes) = &hit {
+            if let Some((bytes, _)) = &hit {
                 entry.hit_address = bytes.as_ptr().addr();
                 entry.stats.hits += 1;
             } else {

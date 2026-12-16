@@ -286,6 +286,10 @@ fn parse_action<'a>(args: &[&str]) -> Result<CliAction<'a>, BootstrapError<'a>> 
     while let Some(&arg) = rest.get(i) {
         match arg {
             "-h" | "--help" => return Ok(CliAction::Help),
+            "--no-sysroot" if !run => {
+                parsed.no_sysroot = true;
+                i += 1;
+            }
             "--opt" if run => {
                 opt = true;
                 i += 1;
