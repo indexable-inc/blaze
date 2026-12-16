@@ -41,13 +41,13 @@ use blaze_lir::{
         ImportedRef, InlineError, InlinePolicy, NoWeights, inline_guided_with_cache,
     },
     lto::{
-        DagOutputs, LtoNodeWatch, LtoRunner, ModuleBody, OptimizedBody, SccOrder,
+        DagOutputs, HeapSymbol, LtoNodeWatch, LtoRunner, ModuleBody, OptimizedBody, SccOrder,
         SequentialLtoRunner, lto_optimize_module_par_with_budget_and_watch,
         promote_body_heap_to_stack_with_escape, summarize_escape_with_callees, tarjan_sccs,
     },
     pgo::{BodyWeight, PgoSiteTable, SiteEntry},
     simplify::{
-        AllocRole, RegBudget, SimplifyError,
+        HeapFwdCallRole, RegBudget, SimplifyError,
         devirt::{
             DirectTarget, IndirectTarget, direct_devirt, find_direct_func_addr_site,
             find_vtable_load_site, sig_fingerprint, speculative_devirt,
@@ -4491,33 +4491,29 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
             }
             clobbers_lookup.escape_mask_of(c_node)
         };
-    let classify_alloc_ref =
-        |funcs: &[Callee<'_>], view_refs: &[RefRec], ref_id: RefId| -> Option<AllocRole> {
+    let heap_symbol =
+        |funcs: &[Callee<'_>], view_refs: &[RefRec], ref_id: RefId| -> Option<HeapSymbol> {
             let rec = view_refs.get(ref_id.index())?;
             if RefKind::from_word(rec.kind) != Some(RefKind::Func) {
                 return None;
             }
             let place = usize::try_from(rec.place).ok()?;
-            match funcs.get(place)? {
-                Callee::C("__rust_alloc") => {
-                    Some(AllocRole::Alloc { size_arg: 0, align_arg: Some(1) })
-                }
-                Callee::C("malloc") => Some(AllocRole::Alloc { size_arg: 0, align_arg: None }),
-                Callee::C("__rust_dealloc") | Callee::C("free") => {
-                    Some(AllocRole::Dealloc { ptr_arg: 0 })
-                }
-                _ => None,
-            }
+            let Callee::C(name) = funcs.get(place)? else { return None };
+            HeapSymbol::resolve(name)
         };
     let promoted_func: Option<blaze_lir::Func<Alloc<'_>>> = if is_hot
         && !orig.force_emitted
-        && resolved.funcs.iter().any(|c| matches!(c, Callee::C("__rust_alloc" | "malloc")))
+        && resolved.funcs.iter().any(|c| {
+            matches!(c, Callee::C(name) if matches!(HeapSymbol::resolve(name), Some(HeapSymbol::RustAlloc | HeapSymbol::Malloc)))
+        })
     {
         let opt_view = opt.view();
         let funcs_slice = resolved.funcs.as_slice();
         promote_body_heap_to_stack_with_escape(
             opt_view,
-            |ref_id| classify_alloc_ref(funcs_slice, opt_view.refs, ref_id),
+            |ref_id| heap_symbol(funcs_slice, opt_view.refs, ref_id).and_then(HeapSymbol::allocation),
+            |ref_id, arity| heap_symbol(funcs_slice, opt_view.refs, ref_id)
+                .map_or(HeapFwdCallRole::ClobberingCall, |s| s.forwarding(arity)),
             |ref_id| lookup_callee_escape(funcs_slice, opt_view.refs, ref_id),
             fn_alloc,
         )

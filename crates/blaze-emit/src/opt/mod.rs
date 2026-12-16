@@ -86,6 +86,7 @@ use blaze_lir::{
     gemm::{GemmOpts, optimize_gemm_loops},
     ifconv::{BranchProfile, IfConvOpts, IfConvTarget, if_convert, if_convert_with_opts},
     loopnest::{fuse_adjacent_loops, interchange_and_tile_loops},
+    lto::HeapSymbol,
     mach_egraph::{MachEGraphOpts, optimize_mach_egraph_hot},
     modulo_sched::{ModuloSchedOpts, swing_modulo_schedule},
     pre::{PreOpts, eliminate_partial_redundancies_with_opts},
@@ -94,7 +95,8 @@ use blaze_lir::{
     sched::schedule_dag,
     semproof::apply_semantic_proofs_auto,
     simplify::{
-        SimplifyError, TrapOrigin, bind_traps, restore_traps,
+        HeapFwdCallRole, SimplifyError, TrapOrigin, bind_traps, forward_readonly_heap_clones,
+        reduce_mod_ivs, restore_traps,
         aegraph::{AegraphOpts, aegraph_optimize},
         coalesce_cfg, dead, dead_strip_assumes,
         licm::hoist_loop_invariants,
@@ -767,6 +769,7 @@ fn has_slot_addr(view: blaze_lir::View<'_>) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MidendPass {
     DefunctionalizeAuto,
+    ForwardReadonlyHeapClones,
     PromoteHeapToStack,
     ScalarizeSmallMemops,
     ScalarReplace,
@@ -794,6 +797,7 @@ pub enum MidendPass {
     VectorizeMemchrLoops,
     SlpVectorize,
     VectorizeIvDivLoops,
+    ReduceModIvs,
     UnrollScalarLoops,
     RotateLoops,
     InsertSoftwarePrefetch,
@@ -814,6 +818,7 @@ impl MidendPass {
     pub const fn as_str(self) -> &'static str {
         match self {
             MidendPass::DefunctionalizeAuto => "defunctionalize_auto",
+            MidendPass::ForwardReadonlyHeapClones => "forward_readonly_heap_clones",
             MidendPass::PromoteHeapToStack => "promote_heap_to_stack",
             MidendPass::ScalarizeSmallMemops => "scalarize_small_memops",
             MidendPass::ScalarReplace => "scalar_replace",
@@ -841,6 +846,7 @@ impl MidendPass {
             MidendPass::VectorizeMemchrLoops => "vectorize_memchr_loops",
             MidendPass::SlpVectorize => "slp_vectorize",
             MidendPass::VectorizeIvDivLoops => "vectorize_iv_div_loops",
+            MidendPass::ReduceModIvs => "reduce_mod_ivs",
             MidendPass::UnrollScalarLoops => "unroll_scalar_loops",
             MidendPass::RotateLoops => "rotate_loops",
             MidendPass::InsertSoftwarePrefetch => "insert_software_prefetch",
@@ -1552,6 +1558,12 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
                     st.take(MidendPass::VectorizeIvDivLoops, o.func)?;
                 }
             }
+            if st.view().ops.contains(&Op::Urem.to_byte()) || st.plants(MidendPass::ReduceModIvs) {
+                let o = st.ran(MidendPass::ReduceModIvs, reduce_mod_ivs(st.view(), alloc))?;
+                if o.stats.rem_reduced > 0 || st.plants(MidendPass::ReduceModIvs) {
+                    st.take(MidendPass::ReduceModIvs, o.func)?;
+                }
+            }
             if !did_amac && !did_gemm {
                 for _ in 0..PASS_ROUNDS {
                     st.counters.unroll_runs = st.counters.unroll_runs.saturating_add(1);
@@ -1714,24 +1726,23 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
 /// symbol names (`__rust_alloc`/`malloc` -> `Alloc`, `__rust_dealloc`/`free` -> `Dealloc`;
 /// zeroing allocators like `__rust_alloc_zeroed`/`calloc` are intentionally excluded because
 /// `SlotAddr` memory is uninitialized).
-fn classify_alloc_ref(view: View<'_>, names: &dyn Names, ref_id: u32) -> AllocRole {
-    let Some(row) = view.refs.get(RefId(ref_id).index()) else {
-        return AllocRole::EscapingCall;
-    };
+fn heap_symbol(view: View<'_>, names: &dyn Names, ref_id: u32) -> Option<HeapSymbol> {
+    let row = view.refs.get(RefId(ref_id).index())?;
     if RefKind::from_word(row.kind) != Some(RefKind::Func) {
-        return AllocRole::EscapingCall;
+        return None;
     }
-    let Some(blaze_tier::Named::C(sym)) = names.name(blaze_tier::Outside::Func(row.place))
-    else {
-        return AllocRole::EscapingCall;
+    let blaze_tier::Named::C(sym) = names.name(blaze_tier::Outside::Func(row.place))? else {
+        return None;
     };
-    match sym {
-        "__rust_alloc" | "_rust_alloc" => AllocRole::Alloc { size_arg: 0, align_arg: Some(1) },
-        "__rust_dealloc" | "_rust_dealloc" => AllocRole::Dealloc { ptr_arg: 0 },
-        "malloc" | "_malloc" => AllocRole::Alloc { size_arg: 0, align_arg: None },
-        "free" | "_free" => AllocRole::Dealloc { ptr_arg: 0 },
-        _ => AllocRole::EscapingCall,
-    }
+    HeapSymbol::resolve(sym)
+}
+
+fn classify_alloc_ref(view: View<'_>, names: &dyn Names, ref_id: u32) -> AllocRole {
+    heap_symbol(view, names, ref_id).and_then(HeapSymbol::allocation).unwrap_or(AllocRole::EscapingCall)
+}
+
+fn classify_heapfwd_ref(view: View<'_>, names: &dyn Names, ref_id: u32, arity: usize) -> HeapFwdCallRole {
+    heap_symbol(view, names, ref_id).map_or(HeapFwdCallRole::ClobberingCall, |s| s.forwarding(arity))
 }
 
 /// Lean mid-end optimization stack for [`EmitProfile::MidOpt`] (unprofiled static loop-bearing
@@ -1973,10 +1984,19 @@ fn optimize_opt_midend_inner<'i, 'a>(
         }
     }
 
-    // Stage 0b: Sound Heap-to-Stack Escape Promotion (`promote_heap_to_stack`) right BEFORE
-    // SROA (`scalar_replace`), turning non-escaping fixed-size `__rust_alloc`/`malloc` buffers
-    // into local stack slots so SROA scalarizes them completely into SSA registers!
+    // Stage 0b. Forward read-only clones before promoting remaining fixed-size
+    // allocations to stack slots for SROA.
     if let Some(names) = names.filter(|_| (0..st.view().len()).any(|i| st.view().op(i) == Op::Call)) {
+        if st.view().ops.contains(&Op::Memcpy.to_byte()) {
+            let view = st.view();
+            let o = st.ran(
+                MidendPass::ForwardReadonlyHeapClones,
+                forward_readonly_heap_clones(view, |r, n| classify_heapfwd_ref(view, names, r, n), alloc),
+            )?;
+            if o.stats.clones_forwarded > 0 || st.plants(MidendPass::ForwardReadonlyHeapClones) {
+                st.take(MidendPass::ForwardReadonlyHeapClones, o.func)?;
+            }
+        }
         let view = st.view();
         let o = st.ran(
             MidendPass::PromoteHeapToStack,

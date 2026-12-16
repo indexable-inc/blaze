@@ -39,7 +39,8 @@ use crate::{
             DirectTarget, direct_devirt, find_direct_func_addr_site, find_vtable_load_base,
             sig_fingerprint,
         },
-        eliminate_redundant_checks, fuse_streams, hoist_loop_invariants, if_convert,
+        HeapFwdCallRole, eliminate_redundant_checks, forward_readonly_heap_clones, fuse_streams,
+        hoist_loop_invariants, if_convert, reduce_mod_ivs,
         memssa::{optimize_memssa, scalarize_small_memops}, plan_opportunistic_inlining,
         plan_ssa_regalloc, promote_heap_to_stack, propagate, rewrite_local_aos_to_soa,
         scalar_replace, schedule_dag, slp_vectorize, speculative_devirt,
@@ -771,16 +772,71 @@ pub fn summarize_escape_with_callees<A: Allocator + Copy>(
     EscapeSummary { param_escapes, returns_fresh_alloc: false }
 }
 
-/// Promotes fixed-size non-escaping heap allocations in `view` to local stack slots using
+/// External heap ABIs shared by the optimizing emitter and symbol-aware LTO.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeapSymbol {
+    RustAlloc,
+    RustDealloc,
+    Malloc,
+    Free,
+    Compare,
+    Shim,
+}
+
+impl HeapSymbol {
+    pub fn resolve(name: &str) -> Option<Self> {
+        // Accept the platform prefix once. Only allocator shims may be mangled.
+        let symbol = match name {
+            "malloc" | "_malloc" => Self::Malloc,
+            "free" | "_free" => Self::Free,
+            "memcmp" | "_memcmp" | "bcmp" | "_bcmp" => Self::Compare,
+            "_rust_alloc" | "__rust_alloc" | "___rust_alloc" => Self::RustAlloc,
+            "_rust_dealloc" | "__rust_dealloc" | "___rust_dealloc" => Self::RustDealloc,
+            "__rust_no_alloc_shim_is_unstable_v2" | "___rust_no_alloc_shim_is_unstable_v2" => Self::Shim,
+            other => {
+                let path = other.strip_prefix("_R").or_else(|| other.strip_prefix("__R"))?;
+                let (_, item) = path.rsplit_once("7___rustc")?;
+                match item {
+                    "12___rust_alloc" => Self::RustAlloc,
+                    "14___rust_dealloc" => Self::RustDealloc,
+                    "35___rust_no_alloc_shim_is_unstable_v2" => Self::Shim,
+                    _ => return None,
+                }
+            }
+        };
+        Some(symbol)
+    }
+
+    pub fn allocation(self) -> Option<AllocRole> {
+        match self {
+            Self::RustAlloc => Some(AllocRole::Alloc { size_arg: 0, align_arg: Some(1) }),
+            Self::Malloc => Some(AllocRole::Alloc { size_arg: 0, align_arg: None }),
+            Self::RustDealloc | Self::Free => Some(AllocRole::Dealloc { ptr_arg: 0 }),
+            Self::Compare | Self::Shim => None,
+        }
+    }
+
+    pub fn forwarding(self, arity: usize) -> HeapFwdCallRole {
+        match (self, arity) {
+            (Self::RustAlloc, 2) | (Self::Malloc, 1) => HeapFwdCallRole::Alloc { size_arg: 0 },
+            (Self::RustDealloc, 3) | (Self::Free, 1) => HeapFwdCallRole::Dealloc { ptr_arg: 0 },
+            (Self::Compare, 3) => HeapFwdCallRole::ReadOnlyMemCmp { lhs_arg: 0, rhs_arg: 1, len_arg: 2 },
+            (Self::Shim, 0) => HeapFwdCallRole::NoAllocShim,
+            _ => HeapFwdCallRole::ClobberingCall,
+        }
+    }
+}
+
+/// Forwards read-only clones, then promotes fixed-size non-escaping allocations using
 /// [`promote_heap_to_stack`], feeding interprocedural lower-SCC `callee_escape_mask` summaries so
 /// allocations passed to proven non-escaping internal callees are stack-promoted, then runs
 /// [`simplify_body`] when any allocation was promoted so the new slot folds into registers.
 ///
-/// Returns `Ok(None)` when `view` contains no `AllocRole::Alloc` call or when no allocation could
-/// be promoted (zero IR churn).
+/// Returns the rewritten body and stack promotion count if either pass changed it.
 pub fn promote_body_heap_to_stack_with_escape<A: Allocator + Copy>(
     view: View<'_>,
     classify_alloc: impl Fn(RefId) -> Option<AllocRole>,
+    classify_forward: impl Fn(RefId, usize) -> HeapFwdCallRole,
     callee_escape_mask: impl Fn(RefId) -> Option<u64>,
     alloc: A,
 ) -> Result<Option<(Func<A>, u32)>, SimplifyError> {
@@ -799,6 +855,14 @@ pub fn promote_body_heap_to_stack_with_escape<A: Allocator + Copy>(
         return Ok(None);
     }
 
+    let forwarded = if view.ops.contains(&Op::Memcpy.to_byte()) {
+        let out = forward_readonly_heap_clones(view, |r, n| classify_forward(RefId(r), n), alloc)?;
+        (out.stats.clones_forwarded > 0).then_some(out.func)
+    } else {
+        None
+    };
+    let view = forwarded.as_ref().map_or(view, |f| f.view());
+    let len = view.len();
     let n_refs = view.refs.len();
     let mut roles: OwnVec<AllocRole, A> =
         OwnVec::from_elem_in(AllocRole::EscapingCall, n_refs, alloc);
@@ -857,7 +921,7 @@ pub fn promote_body_heap_to_stack_with_escape<A: Allocator + Copy>(
         alloc,
     )?;
     if out.stats.promoted_to_stack == 0 {
-        return Ok(None);
+        return Ok(forwarded.map(|func| (func, 0)));
     }
     let simplified = simplify_body(out.func.view(), alloc)?;
     Ok(Some((simplified, out.stats.promoted_to_stack)))
@@ -2594,6 +2658,9 @@ fn opt_optimize_body<A: Allocator + Copy>(
         if !vectorized && stores >= 2 {
             cur = slp_vectorize(cur.view(), alloc)?.func;
         }
+    }
+    if has_loops && cur.view().ops.contains(&Op::Urem.to_byte()) {
+        cur = reduce_mod_ivs(cur.view(), alloc)?.func;
     }
     if has_loops && opts.scalar_unroll && !vectorized {
         cur = unroll_scalar_loops(cur.view(), alloc)?.func;
@@ -5065,6 +5132,15 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
             promote_body_heap_to_stack_with_escape(
                 ob.func.view(),
                 |ref_id| classify_alloc(body_id, ref_id),
+                |ref_id, arity| match classify_alloc(body_id, ref_id) {
+                    Some(AllocRole::Alloc { size_arg, align_arg }) if arity == 1 + usize::from(align_arg.is_some()) => {
+                        HeapFwdCallRole::Alloc { size_arg }
+                    }
+                    Some(AllocRole::Dealloc { ptr_arg }) if arity == 1 || arity == 3 => {
+                        HeapFwdCallRole::Dealloc { ptr_arg }
+                    }
+                    _ => HeapFwdCallRole::ClobberingCall,
+                },
                 |ref_id| {
                     let (callee_id, _) = overlay.callee(body_id, ref_id)?;
                     let &c_idx = id_to_index.get(&callee_id)?;
@@ -5194,6 +5270,30 @@ mod tests {
         inline::NoWeights,
         verify,
     };
+
+    #[test]
+    fn heapfwd_external_symbols_and_arities() {
+        use HeapSymbol::{Compare, Free, Malloc, RustAlloc, RustDealloc, Shim};
+        for (name, symbol, arity) in [
+            ("__rust_alloc", RustAlloc, 2),
+            ("___rust_dealloc", RustDealloc, 3),
+            ("_RNvCs123_7___rustc12___rust_alloc", RustAlloc, 2),
+            ("__RNvCs123_7___rustc14___rust_dealloc", RustDealloc, 3),
+            ("_RNvCs123_7___rustc35___rust_no_alloc_shim_is_unstable_v2", Shim, 0),
+            ("__rust_no_alloc_shim_is_unstable_v2", Shim, 0),
+            ("_malloc", Malloc, 1),
+            ("free", Free, 1),
+            ("memcmp", Compare, 3),
+            ("_bcmp", Compare, 3),
+        ] {
+            assert_eq!(HeapSymbol::resolve(name), Some(symbol));
+            assert_ne!(symbol.forwarding(arity), HeapFwdCallRole::ClobberingCall);
+            assert_eq!(symbol.forwarding(arity + 1), HeapFwdCallRole::ClobberingCall);
+        }
+        for name in ["__rust_alloc_zeroed", "_Rfoo6memcmp", "_Rfoo7___rustc112___rust_alloc"] {
+            assert_eq!(HeapSymbol::resolve(name), None);
+        }
+    }
 
     struct SingleSelfBodies<'a> {
         id: BodyId,

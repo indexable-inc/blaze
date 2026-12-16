@@ -1687,6 +1687,9 @@ pub(super) enum EdgeEdit<'a> {
     Redirect { ordinal: u32, block: u32, drop_args: bool },
     /// Append old values to edges entering this original exit block.
     Append { exit: u32, values: &'a [u32] },
+    /// Sorted (target ordinal, old value) pairs. Two arms to the same
+    /// block may pass different arguments, even on a single terminator.
+    AppendByOrdinal(&'a [(u32, u32)]),
 }
 
 struct RemapSink<'a, A: Allocator, V, B, E> {
@@ -1723,6 +1726,7 @@ where
         let current = self.ordinal;
         self.ordinal += 1;
         let mut appended: &[u32] = &[];
+        let mut arm_args: &[(u32, u32)] = &[];
         match self.edges {
             EdgeEdit::Redirect { ordinal, block: target, drop_args } if current == ordinal => {
                 self.extra.push(target);
@@ -1735,13 +1739,22 @@ where
                 self.put_block(block)?;
                 appended = values;
             }
+            EdgeEdit::AppendByOrdinal(rest) => {
+                self.put_block(block)?;
+                let n = rest.iter().take_while(|pair| pair.0 == current).count();
+                arm_args = &rest[..n];
+                self.edges = EdgeEdit::AppendByOrdinal(&rest[n..]);
+            }
             EdgeEdit::Keep | EdgeEdit::Redirect { .. } | EdgeEdit::Append { .. } => self.put_block(block)?,
         }
-        self.extra.push(to_u32(args.len() + appended.len()));
+        self.extra.push(to_u32(args.len() + appended.len() + arm_args.len()));
         for &arg in args {
             self.put_value(arg)?;
         }
         for &arg in appended {
+            self.put_value(arg)?;
+        }
+        for &(_, arg) in arm_args {
             self.put_value(arg)?;
         }
         Ok(())

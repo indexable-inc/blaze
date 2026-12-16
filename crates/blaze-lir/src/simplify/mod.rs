@@ -121,12 +121,14 @@ pub mod escape {
     }
 }
 pub mod gemm;
+pub mod heapfwd;
 pub mod ifconv;
 pub mod jump_thread;
 pub mod licm;
 pub mod loopnest;
 pub mod mach_egraph;
 pub mod memssa;
+pub mod modiv;
 pub mod modulo_sched;
 pub mod prefetch;
 mod prop;
@@ -183,9 +185,11 @@ pub use gemm::{
     GemmOpts, GemmOutput, GemmStats, SME2_GEMM_F32_INTRINSIC, SME2_GEMM_F64_INTRINSIC,
     SME2_GEMM_I8_I32_INTRINSIC, SME2_GEMM_U8_U32_INTRINSIC, optimize_gemm_loops,
 };
+pub use heapfwd::{HeapFwdCallRole, HeapFwdOutput, HeapFwdStats, forward_readonly_heap_clones};
 pub use ifconv::{IfConvOutput, IfConvStats, if_convert};
 pub use jump_thread::thread_jumps;
 pub use licm::hoist_loop_invariants;
+pub use modiv::{ModIvOutput, ModIvStats, reduce_mod_ivs};
 pub use loopnest::{LoopNestOutput, LoopNestStats, fuse_adjacent_loops, interchange_and_tile_loops};
 pub use mach_egraph::{
     AppleM5PortModel, CacheDecodeError, CachedRewrite, MachEGraphOpts, MachEGraphOutput, MachEGraphStats,
@@ -242,6 +246,10 @@ pub use vectorize::{VectorizeOutput, VectorizeStats, auto_vectorize_loops, auto_
 mod diff_fuzz_tests;
 #[cfg(test)]
 mod functional_opt_tests;
+#[cfg(test)]
+mod heapfwd_tests;
+#[cfg(test)]
+mod modiv_tests;
 #[cfg(test)]
 mod prop_tests;
 #[cfg(test)]
