@@ -10,6 +10,7 @@
 extern crate alloc;
 
 pub mod abi;
+pub mod abi_split_result;
 mod drop_lower;
 pub mod body_lower;
 mod machine_lower;

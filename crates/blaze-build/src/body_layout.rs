@@ -16,6 +16,7 @@ use blaze_typeck::typed_body::{
 };
 use blaze_typeck::{AdtKind, BodyView, Checked, FnSig, ItemKey, LangItem, PNode, PTy};
 
+use crate::abi_split_result::{self, Boundary, SplitColdVariantAbi, SplitColdVariantPlan, Transport};
 use crate::drop_lower::{self, DropAnalysis};
 use crate::body_lower::{CalleeTarget, ContractAssumeMode, DirectAirLowering, LowerEntry, LoweredAir, lower_checked_direct};
 use crate::guarded::guard;
@@ -246,7 +247,25 @@ fn materialize_air_stage_b<A: Allocator + Copy>(
 ) -> Result<AirStageB<A>, BuildError> {
     let body = cx.body;
     let opts = cx.stage_opts();
-    let result = lower_lowering_to_b_with_allocator(body, cx.hints, &mut cx, opts, alloc, scratch);
+    let result = if let Some((plan, boundary)) = cx.split_boundary()? {
+        abi_split_result::lower(body, plan, boundary, scratch, |overlay, transport, alias| {
+            cx.transport = Some(transport);
+            if let Some((reply, dest)) = alias {
+                // The existing CallPoly sets these flags only on success.
+                // Reconstruction cannot unwind or run user code.
+                let affected = cx.drops.flags().affected;
+                if let Some(&range) = affected.get(dest.index()) {
+                    cx.split_flags.extend_from_slice(affected);
+                    cx.split_flags.resize(reply.index(), blaze_typeck::typed_body::Range::EMPTY);
+                    cx.split_flags.push(range);
+                }
+            }
+            let hints = LoweringHints { root_places: None, ..cx.hints };
+            Ok(lower_lowering_to_b_with_allocator(overlay, hints, &mut cx, opts, alloc, scratch))
+        })?
+    } else {
+        lower_lowering_to_b_with_allocator(body, cx.hints, &mut cx, opts, alloc, scratch)
+    };
     if let Some(out) = slot_locals_out {
         out.extend_from_slice(&cx.local_slots);
     }
@@ -492,7 +511,7 @@ fn prepare_cold<'a>(
     selection: DirectIselOpts<'a>,
     alloc: Alloc<'a>,
 ) -> Result<ColdAirStageB<'a>, BuildError> {
-    if cx.needs_const_data()? {
+    if cx.needs_const_data()? || cx.split_boundary()?.is_some() {
         return materialize_air_stage_b(cx, None, alloc, alloc)?.into_plain().map(ColdAirStageB::Materialized);
     }
     let body = cx.body;
@@ -640,6 +659,8 @@ struct LowerCx<'b, 'g, 't, A: Allocator + Copy> {
     // layout and impl facts. A PTy is a stable key only within that scope.
     drop_answers: PtyMap<bool, A>,
     drops: DropAnalysis<A>,
+    transport: Option<Transport<A>>,
+    split_flags: Vec<blaze_typeck::typed_body::Range, A>,
     adts: &'g dyn Adts,
     coroutine: Option<AirCoroutine>,
     coroutine_slots: Option<CoroutineSlotMap<'b>>,
@@ -705,7 +726,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
                     UsingCapQuery::Unknown => UsingCapQuery::Unknown,
                 }
             }
-            _ => UsingCapQuery::Known(air.using_caps),
+            Some(_) | None => UsingCapQuery::Known(air.using_caps),
         };
         let mut layout_cx = LayoutCx { ground: subst.ground, facts: adts.facts(), scratch };
         let mut layouts = Layouts::new_in(alloc);
@@ -742,6 +763,8 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             layouts,
             drop_answers,
             drops,
+            transport: None,
+            split_flags: Vec::new_in(alloc),
             adts,
             coroutine,
             coroutine_slots,
@@ -764,6 +787,67 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             box_drop_calls: Vec::new_in(alloc),
             failure: None,
         })
+    }
+
+    fn has_outline(&self) -> bool {
+        self.entry.is_some_and(|entry| entry.item == crate::MONO_OUTLINE_ITEM)
+            || self.callees.iter().any(|target| {
+                matches!(target, CalleeTarget::Direct(instance) if instance.item == crate::MONO_OUTLINE_ITEM)
+            })
+    }
+
+    fn split_boundary(&mut self) -> Result<Option<(SplitColdVariantPlan<A>, Boundary)>, BuildError> {
+        if !self.has_outline() {
+            return Ok(None);
+        }
+        let view = self.body.view();
+        let mut selected = None;
+        if let Some(entry) = self.entry {
+            if entry.item == crate::MONO_OUTLINE_ITEM {
+                selected = Some((entry, view.locals[0].ty, Boundary::Entry));
+            }
+        }
+        for index in 0..view.stmt_len() {
+            let kind = view.statement_at(index).kind;
+            if let StmtKind::TailCall { callee, .. } = kind {
+                if let Some(CalleeTarget::Direct(instance)) = self.callees.get(callee.index()) {
+                    if instance.item == crate::MONO_OUTLINE_ITEM {
+                        return Err(BuildError::UnsupportedSig { what: "tail call to a monomorphic outline" });
+                    }
+                }
+            }
+            let StmtKind::CallPoly { callee, dest: Some(dest), .. } = kind else { continue };
+            let Some(&CalleeTarget::Direct(instance)) = self.callees.get(callee.index()) else { continue };
+            if instance.item != crate::MONO_OUTLINE_ITEM {
+                continue;
+            }
+            if selected.is_some() {
+                return Err(BuildError::Malformed { what: "multiple value-producing outline boundaries" });
+            }
+            selected = Some((instance, view.places[dest.index()].ty, Boundary::Call { statement: index as u32 }));
+        }
+        let Some((instance, ty, boundary)) = selected else { return Ok(None) };
+        let result = self.ground_ty(ty).ok_or(BuildError::Malformed {
+            what: "a monomorphic outline without a concrete output",
+        })?;
+        // The same LIR may be selected by the AArch64 baseline or x86-64.
+        // Never choose a wider signature from a caller-local tier decision.
+        let Some(abi) = self.adts.abi(self.owner) else { return Ok(None) };
+        // ZIR retains variant attrs, but typeck::Variant currently drops them.
+        // fn_attrs is keyed by functions only. Never infer coldness from size.
+        let plan = SplitColdVariantPlan::new(SplitColdVariantAbi::NativePair,
+            instance, abi, result, &mut self.layouts, &mut self.layout_cx, |_| false,
+        )?;
+        if plan.is_some() {
+            // An outline can only belong to its original Rust body. Reject
+            // inconsistent imported AIR instead of changing just one end.
+            let target = crate::mono_outline_of(instance, self.layout_cx.ground.view())
+                .ok_or(BuildError::Malformed { what: "invalid split outline identity" })?;
+            if target.owner != self.owner || self.coroutine.is_some() {
+                return Err(BuildError::Malformed { what: "split outline outside its Rust owner" });
+            }
+        }
+        Ok(plan.map(|plan| (plan, boundary)))
     }
 
     fn stage_opts(&self) -> StageBOpts {
@@ -792,7 +876,11 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             }
             let adts = self.adts;
             let view = self.body.view();
-            let row = view.statement_at(statement as usize);
+            let source = match self.transport.as_ref().map(|transport| transport.boundary) {
+                Some(Boundary::Call { statement: original }) if statement as usize == view.stmt_len() => original,
+                Some(Boundary::Call { .. } | Boundary::Entry) | None => statement,
+            };
+            let row = view.statement_at(source as usize);
             let site = match row.kind {
                 StmtKind::DropPlace { .. } => {
                     let glue = adts.lang_fn("drop_in_place").ok_or(BuildError::NoLangFn {
@@ -885,7 +973,9 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
                     {
                         LayoutKind::WidePointer(crate::intrinsics::lir(metadata.prim).0)
                     }
-                    _ => LayoutKind::Aggregate,
+                    (Fields::Primitive | Fields::Struct { .. } | Fields::Union { .. }, _, _, _) => {
+                        LayoutKind::Aggregate
+                    }
                 };
                 (kind, row.size)
             }
@@ -980,10 +1070,8 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
         let view = self.layout_cx.ground.view();
         let first = view.list(predicates).ok().and_then(|list| list.first()).copied()
             .ok_or(BuildError::Malformed { what: "a trait object without ground predicates" })?;
-        Ok(match self.ground_node(first)? {
-            PNode::ExTrait(item, args) => Some((item, args)),
-            _ => None,
-        })
+        let PNode::ExTrait(item, args) = self.ground_node(first)? else { return Ok(None) };
+        Ok(Some((item, args)))
     }
 
     fn vtable_shape(&self, principal: ItemKey) -> Result<crate::vtable::Shape<'g>, BuildError> {
@@ -1091,7 +1179,17 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
                 let place = self.record_vtable(VtableRef { concrete: from, principal, args, slot_mask: None })?;
                 Ok(UnsizeMetadata::Vtable(place))
             }
-            _ => Err(BuildError::UnsupportedSig { what: "an AIR unsizing without slice or trait-object metadata" }),
+            (_, PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str
+                | PNode::Never | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_)
+                | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Array(..)
+                | PNode::Slice(_) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..)
+                | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..)
+                | PNode::Coroutine { .. } | PNode::Param(_) | PNode::Alias { .. }
+                | PNode::Opaque(..) | PNode::Infer | PNode::Error
+                | PNode::ConstValue { .. } | PNode::ConstParam(_) | PNode::ExTrait(..)
+                | PNode::ExProj { .. } | PNode::ExAuto(_) | PNode::Foreign(_)) => {
+                Err(BuildError::UnsupportedSig { what: "an AIR unsizing without slice or trait-object metadata" })
+            }
         }
     }
 
@@ -1164,8 +1262,21 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
                     source_pointer += source_offset;
                     dest_pointer += dest_offset;
                 }
-                _ if in_pointee => return Ok((source_pointer, dest_pointer, from, to)),
-                _ => return Err(BuildError::UnsupportedSig { what: "an AIR unsizing without a pointer field" }),
+                (PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str
+                 | PNode::Never | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_)
+                 | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Array(..)
+                 | PNode::Slice(_) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..)
+                 | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..)
+                 | PNode::Coroutine { .. } | PNode::Param(_) | PNode::Alias { .. }
+                 | PNode::Opaque(..) | PNode::Infer | PNode::Error
+                 | PNode::ConstValue { .. } | PNode::ConstParam(_) | PNode::Dynamic(_)
+                 | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(_)
+                 | PNode::Foreign(_), _) => {
+                    if in_pointee {
+                        return Ok((source_pointer, dest_pointer, from, to));
+                    }
+                    return Err(BuildError::UnsupportedSig { what: "an AIR unsizing without a pointer field" });
+                }
             }
         }
         Err(BuildError::UnsupportedSig { what: "an AIR unsizing beyond the struct nesting limit" })
@@ -1188,7 +1299,17 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             (_, PNode::Adt(item, args)) if self.adts.lang_adt(LangItem::OwnedBox) == Some(item) =>
                 (abi_ty, item, args),
             (_, PNode::Ref(..) | PNode::Ptr(..) | PNode::OutRef(_)) => return Ok((0, None)),
-            _ => return Err(BuildError::UnsupportedSig { what: "a dynamic receiver without a pointer ABI" }),
+            (_, PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str
+                | PNode::Never | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_)
+                | PNode::Array(..) | PNode::Slice(_) | PNode::Pat(..) | PNode::Adt(..)
+                | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. }
+                | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(_)
+                | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error
+                | PNode::ConstValue { .. } | PNode::ConstParam(_) | PNode::Dynamic(_)
+                | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(_)
+                | PNode::Foreign(_)) => {
+                return Err(BuildError::UnsupportedSig { what: "a dynamic receiver without a pointer ABI" });
+            }
         };
         let malformed = |what| BuildError::Malformed { what };
         let full = |_| malformed("the dynamic receiver's ground type table is full");
@@ -1217,7 +1338,11 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
                 align: layout.align,
                 pointer_offset: source,
             }),
-            _ => return Err(BuildError::UnsupportedSig { what: "a boxed dynamic receiver without a thin pointer ABI" }),
+            crate::abi::Pass::Ignore | crate::abi::Pass::Scalar { .. }
+            | crate::abi::Pass::Wide { .. } | crate::abi::Pass::Memory { .. }
+            | crate::abi::Pass::Words { .. } | crate::abi::Pass::Hfa { .. } => {
+                return Err(BuildError::UnsupportedSig { what: "a boxed dynamic receiver without a thin pointer ABI" });
+            }
         };
         Ok((dest, indirect))
     }
@@ -1413,7 +1538,7 @@ impl<A: Allocator + Copy> LowerCx<'_, '_, '_, A> {
                     &[a] => builder.unary(op, Flags::NONE, a),
                     &[a, b] => builder.binary(op, Flags::NONE, a, b),
                     &[a, b, c] => builder.ternary(op, Flags::NONE, a, b, c),
-                    _ => unreachable!("float intrinsic arity checked"),
+                    &[] | &[_, _, _, _, ..] => unreachable!("float intrinsic arity checked"),
                 };
                 let mut operands = [Ssa(0); 3];
                 if let Some(lanes) = call.shape.lanes() {
@@ -1597,6 +1722,9 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
     fn call_pass(&mut self, ty: AirTy, _: &PortableTys, abi: CallAbi) -> Result<CallPass, StageBError> {
         use crate::abi::Pass;
 
+        if let Some(pass) = self.transport.as_ref().and_then(|transport| transport.pass(ty)) {
+            return Ok(pass);
+        }
         let error = || StageBError::Layout { ty };
         let id = self.layout_id(ty)?;
         let layout = *self.layouts.get(id);
@@ -1639,7 +1767,12 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
     fn entry_attrs(&self) -> FnAttrs {
         self.entry.map_or(FnAttrs::default(), |entry| {
             let item = if entry.item == crate::MONO_OUTLINE_ITEM { self.owner } else { entry.item };
-            self.adts.fn_attrs(item)
+            let mut attrs = self.adts.fn_attrs(item);
+            // A split return can write through an ordinary pointer argument.
+            if self.transport.is_some() {
+                attrs.0 &= !FnAttrs::PURE;
+            }
+            attrs
         })
     }
 
@@ -1693,7 +1826,17 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                         self.adts, self.layout_cx.scratch,
                     )?
                 }
-                _ => return Err(BuildError::Malformed { what: "a function pointer coercion without a function or closure" }),
+                PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str
+                | PNode::Never | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_)
+                | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Array(..)
+                | PNode::Slice(_) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnPtr(..)
+                | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(_)
+                | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error
+                | PNode::ConstValue { .. } | PNode::ConstParam(_) | PNode::Dynamic(_)
+                | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(_)
+                | PNode::Foreign(_) => {
+                    return Err(BuildError::Malformed { what: "a function pointer coercion without a function or closure" });
+                }
             };
             Ok(self.reference(instance))
         })();
@@ -1810,7 +1953,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                         )
                     },
                 },
-                _ => return Err(unsupported("inline assembly template operand")),
+                AsmPieceRec::OPERAND | 3.. => return Err(unsupported("inline assembly template operand")),
             });
         }
         let mut operands = Vec::new_in(self.layout_cx.scratch);
@@ -1827,7 +1970,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             let reg_kind = match operand.class {
                 0 => RegKind::Reg,
                 1 => RegKind::Class,
-                _ => return Err(unsupported("inline assembly register kind")),
+                2.. => return Err(unsupported("inline assembly register kind")),
             };
             let reg = text(operand.reg_first, operand.reg_len)
                 .ok_or_else(|| unsupported("inline assembly register"))?;
@@ -1923,6 +2066,9 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         builder: &mut blaze_lir::Builder<B, S>,
         request: StageBIntrinsic<'_>,
     ) -> Result<IntrinsicResult, StageBError> {
+        if let Some(transport) = self.transport.as_ref().filter(|transport| transport.handles(request.callee)) {
+            return transport.emit(builder, request, self.body.view());
+        }
         let refuse = |operation| StageBError::Unsupported { statement: request.statement, operation };
         let body = self.body;
         let Callee::Intrinsic { item, args } = body.view().callees[request.callee.index()] else {
@@ -2031,7 +2177,18 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                             .ok_or_else(|| refuse("an intrinsic const argument without an enum discriminant"))?;
                         GenericArg::Const(discriminant as u128)
                     }
-                    _ => return Err(refuse("an intrinsic const argument outside integers, bool, char and enums")),
+                    PNode::Float(_) | PNode::Str | PNode::Never | PNode::Tuple(_) | PNode::Record(..)
+                    | PNode::Union(_) | PNode::Ref(..) | PNode::OutRef(_)
+                    | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(_)
+                    | PNode::Pat(..) | PNode::FnDef(..) | PNode::FnPtr(..)
+                    | PNode::Closure { .. } | PNode::Future(..)
+                    | PNode::Coroutine { .. } | PNode::Param(_) | PNode::Alias { .. }
+                    | PNode::Opaque(..) | PNode::Infer | PNode::Error
+                    | PNode::ConstValue { .. } | PNode::ConstParam(_)
+                    | PNode::Dynamic(_) | PNode::ExTrait(..) | PNode::ExProj { .. }
+                    | PNode::ExAuto(_) | PNode::Foreign(_) => {
+                        return Err(refuse("an intrinsic const argument outside integers, bool, char and enums"));
+                    }
                 },
                 PNode::ConstParam(_) => return Err(refuse("an ungrounded intrinsic const argument")),
                 PNode::Foreign(item) if which == Which::NeedsDrop
@@ -2039,7 +2196,15 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                 {
                     return Err(refuse("needs_drop requires a concrete type"));
                 }
-                _ => GenericArg::Ty(ground),
+                PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str
+                | PNode::Never | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_)
+                | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Array(..)
+                | PNode::Slice(_) | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..)
+                | PNode::FnPtr(..) | PNode::Closure { .. } | PNode::Future(..)
+                | PNode::Coroutine { .. } | PNode::Param(_) | PNode::Alias { .. }
+                | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::Dynamic(_)
+                | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(_)
+                | PNode::Foreign(_) => GenericArg::Ty(ground),
             };
             generics.push(arg);
         }
@@ -2084,13 +2249,14 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                 .map_err(|_| refuse("an intrinsic result outside the ground type table"))?,
         };
         let call = Call { which, generics: &generics, args: &args, ret, site: None };
-        let answer = match (which, first) {
-            (Which::NeedsDrop, Some(ty)) => match self.air_needs_drop(ty) {
+        let answer = if let (Which::NeedsDrop, Some(ty)) = (which, first) {
+            match self.air_needs_drop(ty) {
                 NeedsDrop::Yes | NeedsDrop::DropWithBumpElidable => true,
                 NeedsDrop::No => false,
                 NeedsDrop::MaybePoly => return Err(refuse("needs_drop requires a concrete type")),
-            },
-            _ => false,
+            }
+        } else {
+            false
         };
         let adts = self.adts;
         let mut cx = IntrinsicCx {
@@ -2124,6 +2290,9 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
     }
 
     fn storage_layout(&mut self, ty: AirTy, _: &PortableTys) -> Result<TypeLayout<'_>, StageBError> {
+        if let Some(layout) = self.transport.as_ref().and_then(|transport| transport.layout(ty)) {
+            return Ok(layout);
+        }
         let id = self.layout_id(ty)?;
         self.storage(id, ty)
     }
@@ -2171,7 +2340,16 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             match self.ground_node(field_owner) {
                 Ok(PNode::Pat(base, _)) => field_owner = base,
                 Ok(PNode::Adt(item, _)) => break adts.adt(item).filter(|adt| adt.kind == AdtKind::Enum),
-                _ => break None,
+                Ok(PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
+                   | PNode::Str | PNode::Never | PNode::Tuple(_) | PNode::Record(..)
+                   | PNode::Union(_) | PNode::Ref(..) | PNode::OutRef(_)
+                   | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(_)
+                   | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. }
+                   | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(_)
+                   | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer
+                   | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(_)
+                   | PNode::Dynamic(_) | PNode::ExTrait(..) | PNode::ExProj { .. }
+                   | PNode::ExAuto(_) | PNode::Foreign(_)) | Err(_) => break None,
             }
         };
         let kind = match row.variants {
@@ -2192,7 +2370,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                     let len = match self.layouts.get(variant_id).fields {
                         Fields::Struct { len, .. } => len,
                         Fields::Primitive => 0,
-                        _ => return Err(StageBError::Layout { ty }),
+                        Fields::Array { .. } | Fields::Union { .. } => return Err(StageBError::Layout { ty }),
                     };
                     let field_start = match enum_decl {
                         Some(adt) => adt.variants.get(variant as usize)
@@ -2210,7 +2388,9 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                         (_, Some(write)) => write.value,
                         // The data variant and absent variants outside the niche interval have no tag.
                         (TagEncoding::Niche { .. }, None) => 0,
-                        _ => return Err(StageBError::Layout { ty }),
+                        (TagEncoding::Direct | TagEncoding::TbiTopByte, None) => {
+                            return Err(StageBError::Layout { ty });
+                        }
                     };
                     self.tags.push(bits);
                 }
@@ -2412,7 +2592,11 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
     }
 
     fn drop_flags(&self) -> DropFlags<'_> {
-        self.drops.flags()
+        let mut flags = self.drops.flags();
+        if !self.split_flags.is_empty() {
+            flags.affected = &self.split_flags;
+        }
+        flags
     }
 
     fn drop_target(

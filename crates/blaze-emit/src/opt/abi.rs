@@ -15,6 +15,10 @@
 //!    (`v0..v7`, `v16..v23`, excluding callee-saved `v8..v15` and scratch `v29..v31`), and multi-reg
 //!    returns (`x0..x7` / `v0..v7`), eliminating stack argument traffic and `x8` `sret` memory
 //!    round-trips.
+//!    Split cold variants use ordinary scalar returns in `x0` (variant index), `x1` (low
+//!    word) and `x2` (high word), omitting unused trailing words. The cold output pointer
+//!    is an ordinary argument. This planner is AArch64-only. The x86-64 selector uses
+//!    RAX/RDX on SysV and only RAX on Win64, so lowering must gate wider signatures.
 //! 4. **Interprocedural Register-Avoidance Coloring**: aggregates caller live-register pressure
 //!    across all direct callers of each callee and reorders `scratch_gpr_order` /
 //!    `scratch_fp_order` so callees allocate caller-untouched registers first and caller-hot
@@ -60,6 +64,29 @@ pub const INTERNAL_FAST_FP_ARGS: [u8; 16] =
 
 /// Direct multi-word GPR return register pool (`x0..x3`) for `InternalFast` struct return lowering.
 pub const INTERNAL_FAST_MAX_GPR_RETS: usize = 4;
+
+/// A signature must fit every selector that can consume its LIR.
+/// Only optimized AArch64 can commit to a third integer return lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitColdVariantAbi {
+    /// InternalFast x0, x1, x2.
+    Aarch64Fast,
+    /// Shared baseline x0/x1 and SysV RAX/RDX budget.
+    NativePair,
+}
+
+impl SplitColdVariantAbi {
+    /// The first word is always the variant index. The cold output
+    /// pointer is a parameter and consumes no return register.
+    pub fn return_count(self, max_hot_bytes: u32) -> Option<usize> {
+        let capacity = match self {
+            Self::Aarch64Fast => INTERNAL_FAST_MAX_GPR_RETS,
+            Self::NativePair => C_ABI_MAX_GPR_RETS as usize,
+        };
+        let count = 1 + max_hot_bytes.div_ceil(8) as usize;
+        (max_hot_bytes <= 16 && count <= capacity).then_some(count)
+    }
+}
 
 /// Hardware cap on `InternalFast` argument GPRs (`INTERNAL_FAST_GPR_ARGS.len()`).
 const MAX_HW_FAST_GPR_ARGS: u8 = 15;
@@ -343,17 +370,17 @@ pub fn plan_module_abi<A: Allocator + Copy>(
     for (caller_idx, input) in fns.iter().enumerate() {
         let edge_start = adj.len();
         for &callee in input.direct_callees {
-            if callee < n
-                && let Ok(callee_u32) = u32::try_from(callee)
-            {
+            if callee >= n {
+                continue;
+            }
+            if let Ok(callee_u32) = u32::try_from(callee) {
                 with alloc = scratch { adj.push(callee_u32); };
             }
         }
         dedup_sorted_tail(&mut adj, edge_start);
         for &callee_u32 in adj.get(edge_start..).unwrap_or(&[]) {
-            if let Ok(cidx) = usize::try_from(callee_u32)
-                && let Some(cnt) = rev_cursor.get_mut(cidx)
-            {
+            let Ok(cidx) = usize::try_from(callee_u32) else { continue };
+            if let Some(cnt) = rev_cursor.get_mut(cidx) {
                 *cnt += 1;
             }
         }
@@ -382,9 +409,8 @@ pub fn plan_module_abi<A: Allocator + Copy>(
         let start = adj_offsets.get(caller).copied().and_then(|v| usize::try_from(v).ok()).unwrap_or(0);
         let end = adj_offsets.get(caller + 1).copied().and_then(|v| usize::try_from(v).ok()).unwrap_or(start);
         for &callee_u32 in adj.get(start..end).unwrap_or(&[]) {
-            if let Ok(callee) = usize::try_from(callee_u32)
-                && let Some(pos) = rev_cursor.get_mut(callee)
-            {
+            let Ok(callee) = usize::try_from(callee_u32) else { continue };
+            if let Some(pos) = rev_cursor.get_mut(callee) {
                 let write_at = *pos;
                 *pos += 1;
                 if let Some(slot) = rev_adj.get_mut(write_at) {
@@ -402,9 +428,8 @@ pub fn plan_module_abi<A: Allocator + Copy>(
         let start = sccs.offsets.get(scc_id).copied().and_then(|v| usize::try_from(v).ok()).unwrap_or(0);
         let end = sccs.offsets.get(scc_id + 1).copied().and_then(|v| usize::try_from(v).ok()).unwrap_or(start);
         for &node_u32 in sccs.nodes.get(start..end).unwrap_or(&[]) {
-            if let Ok(node) = usize::try_from(node_u32)
-                && let Some(dst) = fn_scc.get_mut(node)
-            {
+            let Ok(node) = usize::try_from(node_u32) else { continue };
+            if let Some(dst) = fn_scc.get_mut(node) {
                 *dst = scc_id;
             }
         }
@@ -681,7 +706,7 @@ const fn stack_arg_step(ty: Ty) -> u32 {
     match scalar_soft_width(ty) {
         Some(RegWidth::Bits16) => return standard.stack_slot(2),
         Some(RegWidth::Bits128) => return standard.stack_slot(16),
-        _ => {}
+        Some(RegWidth::Bits32 | RegWidth::Bits64) | None => {}
     }
     if ty.is_vector() || ty.bits(64) > 64 {
         16
@@ -762,9 +787,7 @@ fn assign_slots<A: Allocator + Copy>(
             continue;
         }
 
-        if let Ok(p_u16) = u16::try_from(p_idx)
-            && let Some(pinned_reg) = find_pinned_reg(pinned, p_u16)
-        {
+        if let Some(pinned_reg) = u16::try_from(p_idx).ok().and_then(|p| find_pinned_reg(pinned, p)) {
             param_slots.push(ArgSlot::Gpr(pinned_reg));
             continue;
         }
@@ -994,10 +1017,8 @@ fn compute_gpr_avoidance_order(fns: &[AbiFnInput<'_>], callers: &[usize]) -> ([u
         if live.is_empty() {
             continue;
         }
-        for (slot_idx, &reg) in DEFAULT_SCRATCH_GPR_ORDER.iter().enumerate() {
-            if live.contains(Reg(reg))
-                && let Some(cnt) = pressure.get_mut(slot_idx)
-            {
+        for (&reg, cnt) in DEFAULT_SCRATCH_GPR_ORDER.iter().zip(pressure.iter_mut()) {
+            if live.contains(Reg(reg)) {
                 *cnt = cnt.saturating_add(1);
             }
         }
@@ -1058,10 +1079,8 @@ fn compute_fp_avoidance_order(fns: &[AbiFnInput<'_>], callers: &[usize]) -> ([u8
         if live.is_empty() {
             continue;
         }
-        for (slot_idx, &reg) in DEFAULT_SCRATCH_FP_ORDER.iter().enumerate() {
-            if live.contains(Reg(32 + reg))
-                && let Some(cnt) = pressure.get_mut(slot_idx)
-            {
+        for (&reg, cnt) in DEFAULT_SCRATCH_FP_ORDER.iter().zip(pressure.iter_mut()) {
+            if live.contains(Reg(32 + reg)) {
                 *cnt = cnt.saturating_add(1);
             }
         }
@@ -1378,9 +1397,10 @@ fn compute_scc_pinned_params<A: Allocator + Copy>(
         if eligible {
             let (params, _) = sig_slices(input.view, input.view.head.sig);
             for (p_idx, param) in params.iter().enumerate() {
-                if is_pinnable_ptr_param(param)
-                    && let Ok(p_u16) = u16::try_from(p_idx)
-                {
+                if !is_pinnable_ptr_param(param) {
+                    continue;
+                }
+                if let Ok(p_u16) = u16::try_from(p_idx) {
                     nodes.push(ParamNode { fn_idx, param_index: p_u16 });
                 }
             }
@@ -1514,9 +1534,10 @@ fn compute_scc_pinned_params<A: Allocator + Copy>(
             let ra = comp_roots.get(a).copied().unwrap_or(a);
             for b in (a + 1)..end {
                 let rb = comp_roots.get(b).copied().unwrap_or(b);
-                if ra == rb
-                    && let Some(rf) = flags.get_mut(ra)
-                {
+                if ra != rb {
+                    continue;
+                }
+                if let Some(rf) = flags.get_mut(ra) {
                     rf.set(PinFlags::COMP_CONFLICT);
                 }
             }
@@ -1546,11 +1567,11 @@ fn compute_scc_pinned_params<A: Allocator + Copy>(
 
             // Union of pinned-slot masks already consumed by any function in this component.
             let mut blocked_mask = 0u8;
-            for node_id in 0..node_count {
-                if comp_roots.get(node_id).copied() == Some(root)
-                    && let Some(node) = nodes.get(node_id)
-                    && let Some(&used) = fn_used_mask.get(node.fn_idx)
-                {
+            for (&component, node) in comp_roots.iter().zip(nodes.iter()) {
+                if component != root {
+                    continue;
+                }
+                if let Some(&used) = fn_used_mask.get(node.fn_idx) {
                     blocked_mask |= used;
                 }
             }
@@ -1568,10 +1589,8 @@ fn compute_scc_pinned_params<A: Allocator + Copy>(
                 continue;
             };
 
-            for node_id in 0..node_count {
-                if comp_roots.get(node_id).copied() == Some(root)
-                    && let Some(node) = nodes.get(node_id)
-                {
+            for (&component, node) in comp_roots.iter().zip(nodes.iter()) {
+                if component == root {
                     if let Some(used) = fn_used_mask.get_mut(node.fn_idx) {
                         *used |= bit;
                     }
@@ -1846,6 +1865,109 @@ mod tests {
         assert_eq!(plan.param_slots[8], ArgSlot::Gpr(9));
         assert_eq!(out.stats.internal_fast_fns, 1);
         assert_eq!(out.stats.stack_args_eliminated, 4);
+    }
+
+    fn split_cold_variant_leaf(conv: Conv, lanes: usize, tag_ty: Ty, lo_ty: Ty) -> Func<Alloc<'static>> {
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, test_alloc());
+        let rets = [Param::of(tag_ty), Param::of(lo_ty), Param::of(Ty::I64)];
+        let sig = b.sig(conv, Variadic::No, &[Param::of(Ty::PTR)], &rets[..lanes]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let _cold_out_ptr = b.param(Ty::PTR);
+        let tag = b.iconst(tag_ty, if tag_ty == Ty::I8 { 2 } else { 256 });
+        let lo = if lo_ty == Ty::PTR { b.null() } else { b.iconst(Ty::I64, 42) };
+        let values = [tag, lo, b.iconst(Ty::I64, 43)];
+        b.ret(&values[..lanes]);
+        b.finish_checked().expect("valid split cold variant signature")
+    }
+
+    #[test]
+    fn aarch64_internal_split_cold_variant_uses_x0_through_x2() {
+        use crate::opt::direct_isel::{direct_call_admission, direct_entry_admission};
+        use blaze_lir::func::SigId;
+
+        let fast = super::SplitColdVariantAbi::Aarch64Fast;
+        for (bytes, count) in [(0, 1), (1, 2), (8, 2), (9, 3), (16, 3)] {
+            assert_eq!(fast.return_count(bytes), Some(count));
+        }
+        assert_eq!(fast.return_count(17), None);
+        let slots = [ArgSlot::Gpr(0), ArgSlot::Gpr(1), ArgSlot::Gpr(2)];
+        for (lanes, tag_ty, lo_ty) in [
+            (1, Ty::I8, Ty::I64),
+            (2, Ty::I8, Ty::I64),
+            (3, Ty::I8, Ty::PTR),
+            (3, Ty::I32, Ty::I64),
+        ] {
+            let f = split_cold_variant_leaf(Conv::C, lanes, tag_ty, lo_ty);
+            let view = f.view();
+            let inputs = [AbiFnInput {
+                view,
+                is_exported: false,
+                address_taken: false,
+                is_cold: false,
+                direct_callees: &[],
+                caller_live_pressure_gprs: RegSet::EMPTY,
+                caller_live_pressure_fps: RegSet::EMPTY,
+            }];
+            let out = plan_module_abi(&inputs, ZeroAbiOpts::arm64_export(), test_alloc());
+            let plan = &out.plans[0];
+            assert_eq!(plan.conv, CallConvKind::InternalFast);
+            assert_eq!(&plan.param_slots[..], &[ArgSlot::Gpr(0)]);
+            assert_eq!(&plan.return_slots[..], &slots[..lanes]);
+            assert_eq!(out.stats.sret_eliminated, usize::from(lanes == 3));
+            let sig = view.sig(SigId(view.head.sig));
+            assert_eq!(direct_entry_admission(view.head.attrs, sig), Ok(((1u32 << lanes) - 1, 0)));
+            assert_eq!(direct_call_admission(sig, false, &view.tables(), None), Ok(()));
+        }
+    }
+
+    #[test]
+    fn x86_64_split_cold_variant_uses_rax_rdx_and_rejects_a_third_word() {
+        use crate::opt::{CallMode, enc_x64, x86_64::emit_opt_x64};
+        use blaze_tier::{Named, Names, Outside, RoutinePlaces, TierError};
+
+        struct Leaf;
+        impl Names for Leaf {
+            fn name(&self, _: Outside) -> Option<Named<'_>> {
+                panic!("leaf has no references")
+            }
+
+            fn routines(&self) -> RoutinePlaces {
+                RoutinePlaces::NONE
+            }
+        }
+
+        let shared = super::SplitColdVariantAbi::NativePair;
+        assert_eq!(shared.return_count(0), Some(1));
+        assert_eq!(shared.return_count(8), Some(2));
+        assert_eq!(shared.return_count(9), None);
+        assert_eq!(shared.return_count(16), None);
+        for (conv, limit) in [(Conv::C, 2), (Conv::SysV64, 2), (Conv::Win64, 1)] {
+            for (lanes, tag_ty, lo_ty, tag, lo) in [
+                (1, Ty::I8, Ty::I64, 2, 42),
+                (2, Ty::I8, Ty::I64, 2, 42),
+                (2, Ty::I32, Ty::PTR, 256, 0),
+                (3, Ty::I8, Ty::PTR, 2, 0),
+                (3, Ty::I32, Ty::I64, 256, 42),
+            ] {
+                let f = split_cold_variant_leaf(conv, lanes, tag_ty, lo_ty);
+                let result = emit_opt_x64(f.view(), &Leaf, CallMode::DirectBl, 0, false, test_alloc());
+                if lanes > limit {
+                    assert!(matches!(
+                        result,
+                        Err(TierError::Refused { what: "too many x86-64 return values", .. })
+                    ));
+                    continue;
+                }
+                let emitted = result.expect("supported x86-64 return lanes");
+                for (reg, value) in [(enc_x64::RAX, tag), (enc_x64::RDX, lo)].into_iter().take(lanes) {
+                    let mut expected = Vec::new_in(test_alloc());
+                    enc_x64::mov_imm64(&mut expected, reg, value);
+                    assert!(emitted.code.windows(expected.len()).any(|w| w == &expected[..]));
+                }
+            }
+        }
     }
 
     #[test]
