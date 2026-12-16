@@ -70,21 +70,19 @@ impl Counter {
         Counter { left: threshold, threshold, queued: 0, _pad: 0 }
     }
 
-    /// Atomically checks whether the count stub reached zero and set `queued` to non-zero,
-    /// clearing it back to zero in the same atomic exchange so each hot crossing is drained once.
+    /// Checks whether the count stub queued this slot without consuming the signal.
+    /// The control thread acknowledges dispatch separately so a full ring can retry.
     ///
     /// # Safety
     ///
     /// `counter` must point to a live, 16-byte-aligned [`Counter`] in writable data memory that
     /// remains valid for the duration of the call.
-    pub unsafe fn take_queued(counter: *mut Counter) -> bool {
-        // SAFETY: `Counter` is `#[repr(C)]` and 16-byte aligned; `queued` is a `u32` at byte
-        // offset 8, so it is 4-byte aligned and live per the caller's contract.
-        let queued_ptr = unsafe { core::ptr::addr_of_mut!((*counter).queued) };
-        // SAFETY: `queued_ptr` is aligned and writable; atomic access pairs with the count stub's
-        // 32-bit aligned `str w17, [x16, #8]` store.
-        let cell = unsafe { core::sync::atomic::AtomicU32::from_ptr(queued_ptr) };
-        cell.swap(0, core::sync::atomic::Ordering::AcqRel) != 0
+    pub unsafe fn is_queued(counter: *const Counter) -> bool {
+        // SAFETY: The caller supplies a live counter with an aligned u32 at offset 8.
+        let queued_ptr = unsafe { core::ptr::addr_of!((*counter).queued) };
+        // SAFETY: The storage is writable as required by from_ptr. We only load the word.
+        let cell = unsafe { core::sync::atomic::AtomicU32::from_ptr(queued_ptr.cast_mut()) };
+        cell.load(core::sync::atomic::Ordering::Acquire) != 0
     }
 
     /// Reads how many calls have been counted on `counter` (`threshold - left`), returning
@@ -99,14 +97,12 @@ impl Counter {
         // (offset 4), and `queued` (offset 8) are 4-byte aligned `u32` fields.
         let left_ptr = unsafe { core::ptr::addr_of_mut!((*counter).left) };
         let threshold_ptr = unsafe { core::ptr::addr_of_mut!((*counter).threshold) };
-        let queued_ptr = unsafe { core::ptr::addr_of_mut!((*counter).queued) };
         let left = unsafe { core::sync::atomic::AtomicU32::from_ptr(left_ptr) }
             .load(core::sync::atomic::Ordering::Relaxed);
         let threshold = unsafe { core::sync::atomic::AtomicU32::from_ptr(threshold_ptr) }
             .load(core::sync::atomic::Ordering::Relaxed);
-        let queued = unsafe { core::sync::atomic::AtomicU32::from_ptr(queued_ptr) }
-            .load(core::sync::atomic::Ordering::Acquire);
-        if queued != 0 {
+        // SAFETY: The caller guarantees the same lifetime and alignment as is_queued.
+        if unsafe { Self::is_queued(counter) } {
             threshold
         } else {
             threshold.saturating_sub(left)

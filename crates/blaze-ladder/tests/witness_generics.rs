@@ -8,7 +8,7 @@
 //!    and returning exact expected values for all 4 types.
 //! 2. **Hot JIT tier-up + `BPG1` PGO monomorphic specialization**: calling `score::<A>(&a)`
 //!    >= 100 times (past `TIER_UP_CALL_THRESHOLD = 64`) triggers `ObserveKind::Count` ->
-//!    `drain_hot_counters()` -> `TierUpUp::Request`, lowers `score::<A>` through `BuildSink::Lir`
+//!    `poll_hot_counters()` -> `TierUpUp::Request`, lowers `score::<A>` through `BuildSink::Lir`
 //!    into true monomorphic `EmitProfile::Opt` code (direct call to `<A as Measurable>::measure`,
 //!    ZERO `WITNESS_BODY_ITEM`, ZERO `Op::CallIndirect`!), and `RunMode::promote()` atomically
 //!    patches `score::<A>`'s slot word (`specialized_promotions >= 1`) while `score::<B>` stays on
@@ -263,7 +263,7 @@ mod native_harness {
     use blaze_launch::wire::data::Datum;
     use blaze_launch::wire::run::{Declared, Down, Symbol as WireSymbol};
     use blaze_launch::wire::tier_up::{TIER_UP_CALL_THRESHOLD, TierUpDown, TierUpReady, TierUpUp, is_tier_up_frame};
-    use blaze_launch::wire::{List as WireList, RecordId, split};
+    use blaze_launch::wire::{List, RecordId, split};
     use blaze_launch::{Slot, Tier};
     use blaze_launch_rt::run_mode::bind::{Bind, BindError};
     use blaze_launch_rt::run_mode::{Act, Event, Memory, NativeMemory, Plant, RecordSource, RunMode, RunModeError, TierState};
@@ -380,7 +380,7 @@ mod native_harness {
                 .expect("encode enable");
             seq += 1;
         }
-        Down::Declare { pairs: WireList::of(&decls) }.encode(seq, &mut wire).expect("declare");
+        Down::Declare { pairs: List::of(&decls) }.encode(seq, &mut wire).expect("declare");
         seq += 1;
         Down::Personality { slot: Slot(0) }.encode(seq, &mut wire).expect("personality");
         seq += 1;
@@ -415,7 +415,7 @@ mod native_harness {
         }
 
         if !vtable_items.is_empty() {
-            Down::Data { data: WireList::of(&vtable_items) }
+            Down::Data { data: List::of(&vtable_items) }
                 .encode(seq, &mut wire)
                 .expect("encode vtable data");
             seq += 1;
@@ -480,6 +480,7 @@ mod native_harness {
             symbol: WireSymbol(symbol),
             record: opt_id,
             code_record: opt_code_bytes.as_slice(),
+            inlined: List::of(&[]),
             values: &[],
         })
         .encode(seq, &mut ready_wire)
@@ -663,7 +664,7 @@ pub fn main() -> u64 {
 /// Test 2 (Rule 23 Causal + Native ARM64 Hot JIT Tier-Up + Proactive `BPG1` PGO Specialization):
 /// Calls `score::<A>(&a)` 100 times (past `TIER_UP_CALL_THRESHOLD = 64`) and `score::<B>(&b)` 1 time
 /// natively through `RunMode` + `ObserveKind::Count` + `NativeMemory`:
-/// - Asserts `drain_hot_counters()` fires `TierUpUp::Request` for `score::<A>` (and NOT `score::<B>`).
+/// - Asserts `poll_hot_counters()` fires `TierUpUp::Request` for `score::<A>` (and NOT `score::<B>`).
 /// - Compiles `score::<A>` via `BuildSink::Lir` -> `Optimizer::for_jit_hot()` (`EmitProfile::Opt`)
 ///   and asserts the specialized LIR calls `<A as Measurable>::measure` DIRECTLY (zero
 ///   `WITNESS_BODY_ITEM`, zero `Op::CallIndirect`!).
@@ -1405,7 +1406,7 @@ pub fn main() -> u64 {
 /// Calls by-value `swap_and_score::<u8>` hot (`>= 64` times — 100 calls) natively through `RunMode`
 /// + `ObserveKind::Count` + `NativeMemory`, while `swap_and_score::<[u64; 3]>` and
 /// `swap_and_score::<DropTracker>` stay cold:
-/// - Asserts `drain_hot_counters()` fires `TierUpUp::Request` for hot `swap_and_score::<u8>` only.
+/// - Asserts `poll_hot_counters()` fires `TierUpUp::Request` for hot `swap_and_score::<u8>` only.
 /// - Specializes `swap_and_score::<u8>` into true monomorphic `EmitProfile::Opt` LIR with ZERO
 ///   `WITNESS_BODY_ITEM`, ZERO `Op::CallIndirect`, ZERO `Op::DynAlloca`.
 /// - Promotes via `RunMode::promote()`: asserts `promoted_count() >= 1`, `TierState::Opt` for hot

@@ -88,7 +88,7 @@ use blaze_launch::wire::run::{
     MAX_HOT_BLOB_BYTES, MAX_PATCH_BINDS, Needed, PatchBind, SlotSig, Symbol as WireSymbol, Up,
 };
 use blaze_launch::wire::tier_up::{TierUpDown, TierUpReady, TierUpRequest, TierUpUp, is_tier_up_frame};
-use blaze_launch::wire::{RecordId, WireError, split};
+use blaze_launch::wire::{List, RecordId, WireError, split};
 use blaze_launch::{MOST_BOOT_IMAGE_BYTES, Slot, Thread, Tier, Txn};
 use blaze_own::{Alloc, cap};
 use blaze_run::first_call::{self, Do, FirstCall, Woken};
@@ -267,8 +267,6 @@ pub const TICK_MS: i32 = 5;
 pub const TIER_UP_CALL_THRESHOLD: u32 = blaze_launch::wire::tier_up::TIER_UP_CALL_THRESHOLD;
 /// Hard bound on concurrent in-flight background opt tier-up requests (Rule 18).
 pub const MAX_INFLIGHT_TIERUP: usize = blaze_launch::wire::tier_up::MAX_INFLIGHT_TIERUP;
-/// Hard bound on hot slots deferred while `inflight == MAX_INFLIGHT_TIERUP` (Rule 18).
-const MAX_PENDING_TIERUP: usize = 256;
 /// Hard bound on active count stubs armed for cold functions in one process (Rule 18).
 const MAX_COUNTED_SLOTS: usize = 16_384;
 /// Hard bound on pre-armed count stubs when `TierUpDown::Enable` arrives on a boot image.
@@ -556,8 +554,10 @@ pub trait Memory {
         }
         Ok(())
     }
-    /// Drains slots whose `ObserveKind::Count` stubs hit zero (`Counter::queued != 0`) into `hot`.
-    fn drain_hot_counters(&mut self, _hot: &mut cap::Vec<SlotId>) using alloc: Alloc<'_> {}
+    /// Reports hot counters without consuming them, so backpressure never loses heat.
+    fn peek_hot_counters(&self, _hot: &mut cap::Vec<SlotId>) using alloc: Alloc<'_> {}
+    /// Stops reporting this counter as hot while retaining its call count for exit.
+    fn ack_hot_counter(&mut self, _slot: SlotId) {}
     /// Drains non-zero observed call counts (`threshold - counter.left > 0`) from all remaining
     /// `ObserveKind::Count` stubs on child exit so persisted `BPG1` ranks real execution heat.
     fn drain_call_counts(&mut self, _out: &mut cap::Vec<(SlotId, u32)>) using alloc: Alloc<'_> {}
@@ -1011,6 +1011,12 @@ impl<'a> Numbering<'a> {
     }
 }
 
+enum HotDispatch {
+    Queued,
+    Skip,
+    Backpressure,
+}
+
 /// Bounded sans-IO tracker for per-slot JIT tiering (`Cold -> Queued -> Opt`).
 struct TierUpTracker<'a> {
     enabled: bool,
@@ -1021,7 +1027,6 @@ struct TierUpTracker<'a> {
     counted: usize,
     promoted_count: usize,
     states: Guarded<'a, cap::Vec<AtomicU8>>,
-    pending: Guarded<'a, cap::VecDeque<SlotId>>,
 }
 
 impl<'a> TierUpTracker<'a> {
@@ -1035,7 +1040,6 @@ impl<'a> TierUpTracker<'a> {
             counted: 0,
             promoted_count: 0,
             states: guard(cap::Vec::new(), alloc),
-            pending: guard(cap::VecDeque::new(), alloc),
         }
     }
 
@@ -1085,16 +1089,6 @@ impl<'a> TierUpTracker<'a> {
             true
         } else {
             false
-        }
-    }
-
-    fn defer_hot(&mut self, slot: SlotId) {
-        if self.state(slot) != TierState::Cold || self.pending.get().0.len() >= MAX_PENDING_TIERUP {
-            return;
-        }
-        if !self.pending.get().0.iter().any(|&queued| queued == slot) {
-            let (pending, alloc) = self.pending.get_mut();
-            with alloc = *alloc { pending.push_back(slot); }
         }
     }
 
@@ -1487,28 +1481,17 @@ impl<'a> RunMode<'a> {
                 self.tier_up.enable(threshold, max_inflight);
                 Ok(())
             }
-            TierUpDown::Ready(TierUpReady { slot, symbol, record, code_record, values }) => {
+            TierUpDown::Ready(TierUpReady { slot, symbol, record, code_record, values, inlined }) => {
                 let local = self.slots.local(slot)?;
                 if self.slots.symbol(local).0 != symbol.0 {
                     return Err(RunModeError::TierUpSlotMismatch { message: "Ready", slot, symbol });
                 }
-                let state = self.slots.first.state(local)?;
-                // Accept both `Bound` and `Publishing`: when the parent sends `Publish` and a
-                // proactive PGO `TierUpDown::Ready` in the same wire batch, `Act::Place` is
-                // already queued in `out` ahead of `Act::Promote` and executes first in FIFO order.
-                if !matches!(state, first_call::State::Bound(_) | first_call::State::Publishing(_)) {
-                    return Err(RunModeError::NotBuilt {
-                        what: "a record at the optimized tier for a slot whose fast code is not bound yet",
-                    });
-                }
-                self.tier_up_records.insert_verified(record, code_record)?;
-                self.queue_placement(Act::Promote { slot: local, record }, values, out);
-                Ok(())
+                self.queue_promotion(local, record, Some(code_record), inlined, values, out)
             }
             TierUpDown::Skip { slot, symbol } => {
                 let local = self.slots.local(slot)?;
                 if self.slots.symbol(local).0 != symbol.0 {
-                    return Err(RunModeError::TierUpSlotMismatch { message: "OsrReady", slot, symbol });
+                    return Err(RunModeError::TierUpSlotMismatch { message: "Skip", slot, symbol });
                 }
                 let _ = self.tier_up.mark_skipped(local);
                 Ok(())
@@ -1519,7 +1502,7 @@ impl<'a> RunMode<'a> {
                     return Err(RunModeError::TierUpSlotMismatch { message: "OsrReady", slot, symbol });
                 }
                 self.tier_up_records.insert_verified(record, code_record)?;
-                self.queue_placement(Act::InstallOsr { slot: local, header, record }, values, out);
+                self.queue_install_osr(local, header, record, values, out);
                 Ok(())
             }
         }
@@ -1603,22 +1586,7 @@ impl<'a> RunMode<'a> {
             }
             Down::Promote { slot, record, inlined, values } => {
                 let local = self.slots.local(slot)?;
-                let state = self.slots.first.state(local)?;
-                // Accept both `Bound` and `Publishing`: when the parent sends `Publish` and a
-                // proactive PGO `TierUpDown::Ready` in the same wire batch, `Act::Place` is
-                // already queued in `out` ahead of `Act::Promote` and executes first in FIFO order.
-                if !matches!(state, first_call::State::Bound(_) | first_call::State::Publishing(_)) {
-                    return Err(RunModeError::NotBuilt {
-                        what: "a record at the optimized tier for a slot whose fast code is not bound yet",
-                    });
-                }
-                let mut local_inlined = guard(cap::Vec::new(), self.alloc);
-                for callee_wire in inlined.iter() {
-                    let callee_local = self.slots.local(callee_wire)?;
-                    with alloc = self.alloc { local_inlined.get_mut().0.push(Slot(callee_local.0)); }
-                }
-                self.queue_placement_with_inlined(Act::Promote { slot: local, record }, values, local_inlined, out);
-                Ok(())
+                self.queue_promotion(local, record, None, inlined, values, out)
             }
             Down::Failed { need, why } => {
                 let local = match need {
@@ -1652,24 +1620,19 @@ impl<'a> RunMode<'a> {
     }
 
     fn publication(&mut self, slot: Slot, tier: Tier, record: RecordId, values: &[u8], out: &mut impl blaze_launch::sink::Items<Act>) -> Result<(), RunModeError> {
+        if tier == Tier::Optimized {
+            return Err(RunModeError::NotBuilt {
+                what: "optimized promotion requires Down::Promote or TierUpDown::Ready with explicit inlined callee slots",
+            });
+        }
         let local = self.slots.local(slot)?;
         let state = self.slots.first.state(local)?;
-        if tier == Tier::Optimized {
-            return match state {
-                first_call::State::Bound(_) | first_call::State::Publishing(_) => {
-                    self.queue_placement(Act::Promote { slot: local, record }, values, out);
-                    Ok(())
-                }
-                _ => Err(RunModeError::NotBuilt {
-                    what: "a record at the optimized tier for a slot whose fast code is not bound yet",
-                }),
-            };
-        }
         let code = CodeRef(record.0);
         let mut dos = guard(cap::Vec::<Do>::new(), self.alloc);
         match state {
             first_call::State::Asked { .. } => self.slots.first.answered(local, Ok(code), &mut dos)?,
-            _ => {
+            first_call::State::Stub | first_call::State::Known(_) | first_call::State::Publishing(_)
+            | first_call::State::Bound(_) | first_call::State::Failed(_) => {
                 // An unasked offer or a repeat. FirstCall emits a placement only for new work.
                 let symbol = first_call::Symbol(self.slots.symbol(local).0);
                 self.slots.first.know(symbol, code, true, &mut dos)?;
@@ -1678,9 +1641,43 @@ impl<'a> RunMode<'a> {
         self.carry_dos(&dos, None, values, out)
     }
 
-    fn queue_placement(&mut self, act: Act, values: &[u8], out: &mut impl blaze_launch::sink::Items<Act>) {
+    fn queue_promotion(
+        &mut self,
+        local: SlotId,
+        record: RecordId,
+        code_record: Option<&[u8]>,
+        inlined: List<'_, Slot>,
+        values: &[u8],
+        out: &mut impl blaze_launch::sink::Items<Act>,
+    ) -> Result<(), RunModeError> {
+        // A proactive promotion can follow a fast publication in the same batch.
+        // FIFO order ensures its pending Place executes before Promote.
+        let state = self.slots.first.state(local)?;
+        if !matches!(state, first_call::State::Bound(_) | first_call::State::Publishing(_)) {
+            return Err(RunModeError::NotBuilt {
+                what: "a record at the optimized tier for a slot whose fast code is not bound yet",
+            });
+        }
+        let mut local_inlined = guard(cap::Vec::new(), self.alloc);
+        for callee_wire in inlined.iter() {
+            let callee_local = self.slots.local(callee_wire)?;
+            with alloc = self.alloc { local_inlined.get_mut().0.push(Slot(callee_local.0)); }
+        }
+        if let Some(bytes) = code_record {
+            self.tier_up_records.insert_verified(record, bytes)?;
+        }
+        self.queue_placement_with_inlined(Act::Promote { slot: local, record }, values, local_inlined, out);
+        Ok(())
+    }
+
+    fn queue_place(&mut self, slot: SlotId, record: RecordId, values: &[u8], out: &mut impl blaze_launch::sink::Items<Act>) {
         let empty = guard(cap::Vec::new(), self.alloc);
-        self.queue_placement_with_inlined(act, values, empty, out);
+        self.queue_placement_with_inlined(Act::Place { slot, record }, values, empty, out);
+    }
+
+    fn queue_install_osr(&mut self, slot: SlotId, header: u32, record: RecordId, values: &[u8], out: &mut impl blaze_launch::sink::Items<Act>) {
+        let empty = guard(cap::Vec::new(), self.alloc);
+        self.queue_placement_with_inlined(Act::InstallOsr { slot, header, record }, values, empty, out);
     }
 
     fn queue_placement_with_inlined(
@@ -1747,7 +1744,7 @@ impl<'a> RunMode<'a> {
                     Up::Need { need, thread }.encode(self.next_id, &mut (&mut *self.outbox, self.alloc))?;
                     self.next_id += 1;
                 }
-                Do::Publish { slot, code } => self.queue_placement(Act::Place { slot, record: RecordId(code.0) }, values, out),
+                Do::Publish { slot, code } => self.queue_place(slot, RecordId(code.0), values, out),
                 Do::Wake { thread, slot, woken: Woken::Again } => out.push(Act::Wake { thread: Thread(thread.0), slot }),
                 Do::Wake { slot, woken: Woken::Fail(why), .. } => {
                     let symbol = self.slots.symbol(slot);
@@ -1823,7 +1820,7 @@ impl<'a> RunMode<'a> {
     /// atomically (under `MAX_INFLIGHT_TIERUP`), removes any active `Count` stub so the function
     /// pays zero counting overhead while waiting for opt, and enqueues a non-blocking
     /// `TierUpUp::Request` onto the outbox. Returns `Ok(true)` if queued now, `Ok(false)` if
-    /// already queued/opt or deferred by the inflight cap.
+    /// already queued/opt, unavailable, or blocked by the inflight cap.
     pub fn notify_hot(&mut self, slot: SlotId, memory: &mut impl Memory) -> Result<bool, RunModeError> {
         if !self.tier_up.enabled || self.closed || self.stopped {
             return Ok(false);
@@ -1835,7 +1832,6 @@ impl<'a> RunMode<'a> {
             return Ok(false);
         };
         if self.tier_up.inflight >= self.tier_up.max_inflight {
-            self.tier_up.defer_hot(slot);
             return Ok(false);
         }
         if !self.tier_up.try_queue(slot) {
@@ -2033,33 +2029,48 @@ impl<'a> RunMode<'a> {
         Ok(())
     }
 
-    /// Drains hot count stubs from `memory`, drains deferred hot slots whenever inflight capacity
-    /// opens up, and enqueues non-blocking `TierUpUp::Request` frames without stalling mutators.
-    pub fn poll_hot_counters(&mut self, memory: &mut impl Memory) -> Result<usize, RunModeError> {
+    /// A hot counter stays visible until accepted or skipped. Stop at the first blocked slot.
+    fn poll_hot_with<M: Memory>(
+        &mut self,
+        memory: &mut M,
+        mut dispatch: impl FnMut(&mut Self, SlotId, &mut M) -> Result<HotDispatch, RunModeError>,
+    ) -> Result<usize, RunModeError> {
         if !self.tier_up.enabled || self.closed || self.stopped {
             return Ok(0);
         }
         self.prearm_counters(memory)?;
-        let mut queued = 0usize;
-        while self.tier_up.inflight < self.tier_up.max_inflight {
-            let Some(slot) = self.tier_up.pending.get_mut().0.pop_front() else {
-                break;
-            };
-            if self.notify_hot(slot, memory)? {
-                queued += 1;
-            }
+        if self.tier_up.inflight >= self.tier_up.max_inflight {
+            return Ok(0);
         }
         let mut hot = guard(cap::Vec::new(), self.alloc);
-        with alloc = self.alloc { memory.drain_hot_counters(&mut hot); }
+        with alloc = self.alloc { memory.peek_hot_counters(&mut hot); }
+        let mut queued = 0;
         for &slot in hot.iter() {
-            if self.notify_hot(slot, memory)? {
-                queued += 1;
+            if self.tier_up.inflight >= self.tier_up.max_inflight {
+                break;
             }
+            if self.tier_up.state(slot) != TierState::Cold {
+                memory.ack_hot_counter(slot);
+                continue;
+            }
+            match dispatch(self, slot, memory)? {
+                HotDispatch::Queued => queued += 1,
+                HotDispatch::Skip => {}
+                HotDispatch::Backpressure => break,
+            }
+            memory.ack_hot_counter(slot);
         }
         Ok(queued)
     }
 
-    /// Zero-socket counterpart of [`Self::poll_hot_counters`]: drains hot-function call counters
+    /// Enqueues non-blocking `TierUpUp::Request` frames without stalling mutators.
+    pub fn poll_hot_counters(&mut self, memory: &mut impl Memory) -> Result<usize, RunModeError> {
+        self.poll_hot_with(memory, |mode, slot, memory| {
+            Ok(if mode.notify_hot(slot, memory)? { HotDispatch::Queued } else { HotDispatch::Skip })
+        })
+    }
+
+    /// Zero-socket counterpart of [`Self::poll_hot_counters`]: reads hot-function call counters
     /// from `memory` and pushes non-blocking [`crate::PromoteReq`] entries directly into
     /// [`crate::ShmPromoteRing`] (`ring`), avoiding Unix-socket `TierUpUp::Request` serialization.
     ///
@@ -2072,27 +2083,9 @@ impl<'a> RunMode<'a> {
         ring: &crate::ShmPromoteRing,
         mut before_enqueue: impl FnMut(Slot, CodeSymbol),
     ) -> Result<usize, RunModeError> {
-        if !self.tier_up.enabled || self.closed || self.stopped {
-            return Ok(0);
-        }
-        self.prearm_counters(memory)?;
-        let mut queued = 0usize;
-        while self.tier_up.inflight < self.tier_up.max_inflight {
-            let Some(slot) = self.tier_up.pending.get_mut().0.pop_front() else {
-                break;
-            };
-            if self.enqueue_hot_into_ring(slot, memory, ring, &mut before_enqueue)? {
-                queued += 1;
-            }
-        }
-        let mut hot = guard(cap::Vec::new(), self.alloc);
-        with alloc = self.alloc { memory.drain_hot_counters(&mut hot); }
-        for &slot in hot.iter() {
-            if self.enqueue_hot_into_ring(slot, memory, ring, &mut before_enqueue)? {
-                queued += 1;
-            }
-        }
-        Ok(queued)
+        self.poll_hot_with(memory, |mode, slot, memory| {
+            mode.enqueue_hot_into_ring(slot, memory, ring, &mut before_enqueue)
+        })
     }
 
     fn enqueue_hot_into_ring(
@@ -2101,20 +2094,10 @@ impl<'a> RunMode<'a> {
         memory: &mut impl Memory,
         ring: &crate::ShmPromoteRing,
         before_enqueue: &mut impl FnMut(Slot, CodeSymbol),
-    ) -> Result<bool, RunModeError> {
-        if !self.tier_up.enabled || self.closed || self.stopped {
-            return Ok(false);
-        }
-        if self.tier_up.state(slot) != TierState::Cold {
-            return Ok(false);
-        }
+    ) -> Result<HotDispatch, RunModeError> {
         let Some(wire_slot) = self.slots.wire(slot) else {
-            return Ok(false);
+            return Ok(HotDispatch::Skip);
         };
-        if self.tier_up.inflight >= self.tier_up.max_inflight {
-            self.tier_up.defer_hot(slot);
-            return Ok(false);
-        }
         let symbol = self.slots.symbol(slot);
         let mut item_key = [0u8; 16];
         item_key.copy_from_slice(&symbol.0[..16]);
@@ -2127,35 +2110,23 @@ impl<'a> RunMode<'a> {
             priority_hits: self.tier_up.threshold,
             kind: crate::PromoteKind::HotCall,
         };
-        match ring.try_enqueue_nonblocking(req) {
-            crate::EnqueueStatus::Queued => {
-                let _ = self.tier_up.try_queue(slot);
-                if slot.0 < self.observe.len()
-                    && matches!(self.observe.word(Slot(slot.0)), Slotword::Stub { kind: ObserveKind::Count, .. })
-                {
-                    self.hook(slot, HookKind::Plain, memory)?;
-                }
-                Ok(true)
-            }
-            crate::EnqueueStatus::AlreadyPending => {
-                let _ = self.tier_up.try_queue(slot);
-                if slot.0 < self.observe.len()
-                    && matches!(self.observe.word(Slot(slot.0)), Slotword::Stub { kind: ObserveKind::Count, .. })
-                {
-                    self.hook(slot, HookKind::Plain, memory)?;
-                }
-                Ok(false)
-            }
-            crate::EnqueueStatus::RingFullDropped => {
-                self.tier_up.defer_hot(slot);
-                Ok(false)
-            }
+        let outcome = match ring.try_enqueue_nonblocking(req) {
+            crate::EnqueueStatus::Queued => HotDispatch::Queued,
+            crate::EnqueueStatus::AlreadyPending => HotDispatch::Skip,
+            crate::EnqueueStatus::RingFullDropped => return Ok(HotDispatch::Backpressure),
             crate::EnqueueStatus::SlotOutOfRange { .. } => {
-                // Out-of-range slot beyond ring bitset capacity: keep explicit outbox path
-                // so hot slots are never silently dropped (Rule 3).
-                self.notify_hot(slot, memory)
+                // Slots outside the ring bitset still have the outbox path.
+                return Ok(if self.notify_hot(slot, memory)? { HotDispatch::Queued } else { HotDispatch::Skip });
             }
+        };
+        // The poll checked both capacity and Cold under the same exclusive borrow.
+        assert!(self.tier_up.try_queue(slot));
+        if slot.0 < self.observe.len()
+            && matches!(self.observe.word(Slot(slot.0)), Slotword::Stub { kind: ObserveKind::Count, .. })
+        {
+            self.hook(slot, HookKind::Plain, memory)?;
         }
+        Ok(outcome)
     }
 
     /// Synchronously flushes any remaining hot counters (`TierUpUp::Request`) and observed
@@ -3534,6 +3505,13 @@ impl<'a> BatchedCode<'a> {
     }
 }
 
+struct CountStub {
+    slot: SlotId,
+    stub_at: u64,
+    counter_at: u64,
+    acked: bool,
+}
+
 /// The process's run memory: one `sys::Code` mapping laid out as [`Layout`] says, its C names
 /// bound by strategy `B` (run_mode/bind.rs).
 pub struct NativeMemory<'a, B: Bind> {
@@ -3584,10 +3562,9 @@ pub struct NativeMemory<'a, B: Bind> {
     /// Emitted non-Count observe stubs per `(slot, kind)` with their run-view address (each emitted
     /// once; its trailing `.quad body` is updated atomically by `store_body_word`).
     observe_stubs: Guarded<'a, cap::Vec<(SlotId, ObserveKind, u64)>>,
-    /// O(1) slot-indexed run-view address of emitted `ObserveKind::Count` stubs (`0` when absent).
-    count_stub_at: Guarded<'a, cap::Vec<u64>>,
-    /// Active per-slot `ObserveKind::Count` counter addresses in `data_base` (`16`-byte aligned).
-    count_counters: Guarded<'a, cap::Vec<(SlotId, u64)>>,
+    /// Dense row for each slot, or NONE. Rows remain stable through exit.
+    count_index: Guarded<'a, cap::Vec<u32>>,
+    count_stubs: Guarded<'a, cap::Vec<CountStub>>,
     /// Call threshold used when allocating new `ObserveKind::Count` stubs.
     tier_up_threshold: u32,
 }
@@ -3741,8 +3718,8 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
             #[cfg(unix)]
             alloc_target,
             observe_stubs: guard(cap::Vec::new(), alloc),
-            count_stub_at: guard(cap::Vec::new(), alloc),
-            count_counters: guard(cap::Vec::new(), alloc),
+            count_index: guard(cap::Vec::new(), alloc),
+            count_stubs: guard(cap::Vec::new(), alloc),
             tier_up_threshold: TIER_UP_CALL_THRESHOLD,
         })
     }
@@ -3787,6 +3764,21 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
 
     fn at(&self, offset: usize) -> u64 {
         self.base + offset as u64
+    }
+
+    fn count_stub_at(&self, slot: SlotId) -> Option<u64> {
+        let &index = self.count_index.get().0.get(slot.index())?;
+        self.count_stubs.get().0.get(index as usize).map(|row| row.stub_at)
+    }
+
+    fn register_count_stub(&mut self, slot: SlotId, stub_at: u64, counter_at: u64) {
+        let (indices, alloc) = self.count_index.get_mut();
+        if indices.len() <= slot.index() {
+            with alloc = *alloc { indices.resize(slot.index() + 1, NONE); }
+        }
+        let (rows, alloc) = self.count_stubs.get_mut();
+        indices[slot.index()] = u32::try_from(rows.len()).expect("one count stub per slot");
+        with alloc = *alloc { rows.push(CountStub { slot, stub_at, counter_at, acked: false }); }
     }
 
     /// The offset of a run-view address in the mapping.
@@ -4030,7 +4022,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
 
     fn ensure_observe_stub(&mut self, slot: SlotId, kind: ObserveKind) -> Result<u64, RunModeError> {
         if kind == ObserveKind::Count {
-            if let Some(addr) = self.count_stub_at.get().0.get(slot.index()).copied().filter(|&addr| addr != 0) {
+            if let Some(addr) = self.count_stub_at(slot) {
                 return Ok(addr);
             }
         } else if let Some(&(_, _, addr)) = self.observe_stubs.get().0.iter().find(|&&(s, k, _)| s == slot && k == kind) {
@@ -4052,13 +4044,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                     let stub_bytes = crate::observe::count(at, counter_at, 0).map_err(RunModeError::Reach)?;
                     let off = self.offset(at);
                     self.code.stage_exec(off, &stub_bytes).map_err(RunModeError::Sys)?;
-                    let (counters, alloc) = self.count_counters.get_mut();
-                    with alloc = *alloc { counters.push((slot, counter_at)); }
-                    let (stub_at, alloc) = self.count_stub_at.get_mut();
-                    if stub_at.len() <= slot.index() {
-                        with alloc = *alloc { stub_at.resize(slot.index() + 1, 0); }
-                    }
-                    stub_at[slot.index()] = at;
+                    self.register_count_stub(slot, at, counter_at);
                     Ok(at)
                 }
                 #[cfg(not(unix))]
@@ -4122,20 +4108,14 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                 return Ok(());
             }
             let mut need_new = 0usize;
-            let mut max_idx = 0usize;
             for &(slot, _) in slots {
-                max_idx = max_idx.max(slot.index());
-                if self.count_stub_at.get().0.get(slot.index()).copied().unwrap_or(0) == 0 {
+                if self.count_stub_at(slot).is_none() {
                     need_new += 1;
                 }
             }
-            let (stub_at, stub_alloc) = self.count_stub_at.get_mut();
-            if stub_at.len() <= max_idx {
-                with alloc = *stub_alloc { stub_at.resize(max_idx + 1, 0); }
-            }
             if need_new == 0 {
                 for &(slot, _) in slots {
-                    out_addrs.push(self.count_stub_at.get().0[slot.index()]);
+                    out_addrs.push(self.count_stub_at(slot).expect("already counted"));
                 }
                 return Ok(());
             }
@@ -4146,8 +4126,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
             let initial = crate::observe::Counter::new(self.tier_up_threshold);
             let mut alloc_i = 0usize;
             for &(slot, body) in slots {
-                let existing = self.count_stub_at.get().0[slot.index()];
-                if existing != 0 {
+                if let Some(existing) = self.count_stub_at(slot) {
                     out_addrs.push(existing);
                     continue;
                 }
@@ -4162,9 +4141,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                 let stub_bytes = crate::observe::count(at, counter_at, body).map_err(RunModeError::Reach)?;
                 let off = stubs_off + alloc_i * crate::observe::COUNT_STUB;
                 self.code.copy_data(off, &stub_bytes).map_err(RunModeError::Sys)?;
-                let (counters, counter_alloc) = self.count_counters.get_mut();
-                with alloc = *counter_alloc { counters.push((slot, counter_at)); }
-                self.count_stub_at.get_mut().0[slot.index()] = at;
+                self.register_count_stub(slot, at, counter_at);
                 out_addrs.push(at);
                 alloc_i += 1;
             }
@@ -4186,9 +4163,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
     fn store_body_word(&mut self, slot: SlotId, body: u64) -> Result<(), RunModeError> {
         #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         {
-            if let Some(&at) = self.count_stub_at.get().0.get(slot.index())
-                && at != 0
-            {
+            if let Some(at) = self.count_stub_at(slot) {
                 let body_off = self.offset(at) + crate::observe::body_offset(crate::observe::Kind::Count);
                 self.code.store_word(body_off, body).map_err(RunModeError::Sys)?;
             }
@@ -4220,33 +4195,31 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
         self.tier_up_threshold = threshold.max(1);
     }
 
-    fn drain_hot_counters(&mut self, hot: &mut cap::Vec<SlotId>) using alloc: Alloc<'_> {
-        let mut idx = self.count_counters.get().0.len();
-        while idx > 0 {
-            idx -= 1;
-            let Some(&(slot, counter_at)) = self.count_counters.get().0.get(idx) else {
+    fn peek_hot_counters(&self, hot: &mut cap::Vec<SlotId>) using alloc: Alloc<'_> {
+        for &CountStub { slot, counter_at, acked, .. } in self.count_stubs.get().0.iter() {
+            if acked {
                 continue;
-            };
-            let Ok(ptr_addr) = usize::try_from(counter_at) else {
-                continue;
-            };
-            let ptr = ptr_addr as *mut crate::observe::Counter;
-            // SAFETY: every address in `self.count_counters` came from `reserve_data(..., 16)` in
-            // this `NativeMemory` (writable, 16-byte aligned, never unmapped for process lifetime).
-            if unsafe { crate::observe::Counter::take_queued(ptr) } {
+            }
+            let ptr = usize::try_from(counter_at).expect("native counter address fits usize") as *const crate::observe::Counter;
+            // SAFETY: reserve_data allocated this initialized, aligned counter for the run.
+            if unsafe { crate::observe::Counter::is_queued(ptr) } {
                 hot.push(slot);
-                let _ = self.count_counters.get_mut().0.remove_swap(idx);
             }
         }
     }
 
+    fn ack_hot_counter(&mut self, slot: SlotId) {
+        let index = self.count_index.get().0[slot.index()];
+        self.count_stubs.get_mut().0[index as usize].acked = true;
+    }
+
     fn drain_call_counts(&mut self, out: &mut cap::Vec<(SlotId, u32)>) using alloc: Alloc<'_> {
-        for &(slot, counter_at) in self.count_counters.get().0.iter() {
+        for &CountStub { slot, counter_at, .. } in self.count_stubs.get().0.iter() {
             let Ok(ptr_addr) = usize::try_from(counter_at) else {
                 continue;
             };
             let ptr = ptr_addr as *mut crate::observe::Counter;
-            // SAFETY: every address in `self.count_counters` came from `reserve_data(..., 16)` in
+            // SAFETY: every address in `self.count_stubs` came from `reserve_data(..., 16)` in
             // this `NativeMemory` (writable, 16-byte aligned, never unmapped for process lifetime).
             let calls = unsafe { crate::observe::Counter::observed_calls(ptr) };
             if calls > 0 {
@@ -7994,6 +7967,27 @@ mod tier_up_tests {
     use blaze_launch::wire::tier_up::{TierUpDown, TierUpReady, TierUpUp, is_tier_up_frame};
     use blaze_tier::record::{Emitted, encoded, seal};
 
+    #[test]
+    fn counter_is_queued_is_nondestructive_and_preserves_observed_calls() {
+        use crate::observe::Counter;
+
+        #[repr(C, align(16))]
+        struct Aligned(Counter);
+
+        let threshold = 17;
+        let mut counter = Aligned(Counter::new(threshold));
+        counter.0.left = 0;
+        counter.0.queued = 1;
+        let ptr = core::ptr::addr_of_mut!(counter.0);
+        // SAFETY: The local counter is live, 16-byte aligned and exclusively held throughout.
+        unsafe {
+            assert!(Counter::is_queued(ptr));
+            assert!(Counter::is_queued(ptr));
+            assert_eq!(Counter::observed_calls(ptr), threshold);
+        }
+        assert_eq!(counter.0.queued, 1);
+    }
+
     struct EmptySource;
 
     impl RecordSource for EmptySource {
@@ -8074,11 +8068,106 @@ mod tier_up_tests {
         fn set_count_threshold(&mut self, threshold: u32) {
             self.threshold = threshold;
         }
-        fn drain_hot_counters(&mut self, hot: &mut cap::Vec<SlotId>) using alloc: Alloc<'_> {
-            while let Some(slot) = self.hot_queue.get_mut().0.pop_front() {
+        fn peek_hot_counters(&self, hot: &mut cap::Vec<SlotId>) using alloc: Alloc<'_> {
+            for &slot in self.hot_queue.get().0.iter() {
                 hot.push(slot);
             }
         }
+        fn ack_hot_counter(&mut self, slot: SlotId) {
+            // Acknowledgements must follow peek order and stop at the first blocked slot.
+            assert_eq!(self.hot_queue.get_mut().0.pop_front(), Some(slot));
+        }
+    }
+
+    fn seed_hot_slots(mode: &mut RunMode<'_>, mem: &mut TierMem, total: u32) {
+        mode.tier_up.enable(TIER_UP_CALL_THRESHOLD, 32);
+        for index in 0..total {
+            let mut symbol = [0u8; 32];
+            symbol[..4].copy_from_slice(&(index + 1).to_le_bytes());
+            let (slot, new) = mode.declare_pair(WireSymbol(symbol), Slot(index)).expect("declare");
+            assert!(new);
+            assert_eq!(slot, SlotId(index));
+            with alloc = Alloc::global() { mem.hot_queue.get_mut().0.push_back(slot); }
+        }
+    }
+
+    #[test]
+    fn poll_hot_counters_into_ring_stops_immediately_on_ring_full_without_livelock() {
+        let mut mode = RunMode::new(Alloc::global());
+        let mut mem = TierMem::new();
+        seed_hot_slots(&mut mode, &mut mem, 2);
+        let ring = crate::ShmPromoteRing::create_anonymous(crate::ShmRingConfig {
+            req_capacity: 2,
+            done_capacity: 2,
+            slot_count: 4,
+        }).expect("tiny ring");
+        for slot_idx in 2..4 {
+            let status = ring.try_enqueue_nonblocking(crate::PromoteReq {
+                slot_idx,
+                item_key: [0; 16],
+                priority_hits: TIER_UP_CALL_THRESHOLD,
+                kind: crate::PromoteKind::HotCall,
+            });
+            assert_eq!(status, crate::EnqueueStatus::Queued);
+        }
+
+        let mut attempts = 0;
+        let queued = mode.poll_hot_counters_into_ring(&mut mem, &ring, |slot, _| {
+            attempts += 1;
+            assert_eq!(attempts, 1, "must stop after the first blocked enqueue");
+            assert_eq!(slot, Slot(0));
+        }).expect("full ring");
+        assert_eq!(attempts, 1);
+        assert_eq!(queued, 0);
+        assert_eq!(mode.inflight_tierup(), 0);
+        assert_eq!(mem.hot_queue.get().0.len(), 2);
+        for index in 0..2 {
+            assert_eq!(mode.tier_state(SlotId(index)), TierState::Cold);
+            assert!(!ring.is_slot_pending(index));
+        }
+
+        for index in 2..4 {
+            assert_eq!(ring.try_pop_request().expect("filler").slot_idx, index);
+            ring.clear_pending(index);
+        }
+        assert_eq!(mode.poll_hot_counters_into_ring(&mut mem, &ring, |_, _| {}).expect("retry"), 2);
+        assert_eq!(mode.inflight_tierup(), 2);
+        assert!(mem.hot_queue.get().0.is_empty());
+        for index in 0..2 {
+            assert_eq!(ring.try_pop_request().expect("hot slot").slot_idx, index);
+            assert_eq!(mode.tier_state(SlotId(index)), TierState::Queued);
+            ring.clear_pending(index);
+        }
+    }
+
+    #[test]
+    fn poll_hot_counters_preserves_slots_past_inflight_and_old_pending_cap() {
+        let mut mode = RunMode::new(Alloc::global());
+        let mut mem = TierMem::new();
+        seed_hot_slots(&mut mode, &mut mem, 350);
+        for start in (0usize..350).step_by(32) {
+            let end = (start + 32).min(350);
+            assert_eq!(mode.poll_hot_counters(&mut mem).expect("wave"), end - start);
+            assert_eq!(mode.inflight_tierup(), end - start);
+            assert_eq!(mem.hot_queue.get().0.len(), 350 - end);
+            let mut frames = mode.outbox();
+            for index in start..end {
+                let (item, took) = split(frames).expect("frame").expect("request");
+                let (_, TierUpUp::Request(req)) = TierUpUp::decode(item).expect("request") else {
+                    panic!("expected hot request");
+                };
+                assert_eq!(req.slot, Slot(u32::try_from(index).expect("slot")));
+                frames = &frames[took..];
+            }
+            assert!(frames.is_empty());
+            mode.sent();
+            for index in start..end {
+                let slot = SlotId(u32::try_from(index).expect("slot"));
+                assert_eq!(mode.tier_up.mark_skipped(slot), TierState::Queued);
+            }
+            assert_eq!(mode.inflight_tierup(), 0);
+        }
+        assert_eq!(mode.poll_hot_counters(&mut mem).expect("all acknowledged"), 0);
     }
 
     fn ret_record(alloc: Alloc<'static>, tag_inst: u32) -> (RecordId, blaze_tier::record::RecordBytes<'static>) {
@@ -8090,6 +8179,75 @@ mod tier_up_tests {
         let out = encoded(&seal(rec).expect("seal"), alloc);
         let id = RecordId(blaze_blake3::hash(out.as_slice()));
         (id, out)
+    }
+
+    #[test]
+    fn tier_up_ready_retreats_inliners_on_patch_and_rejects_invalid_slots() {
+        let alloc = Alloc::global();
+        let mut mode = RunMode::new(alloc);
+        let mut acts = guard(cap::Vec::new(), alloc);
+        let mut mem = TierMem::new();
+        // Reverse the wire and local numbers so a raw wire slot would look like self-inlining.
+        let callee = Declared { symbol: WireSymbol([1; 32]), slot: Slot(1) };
+        let caller = Declared { symbol: WireSymbol([2; 32]), slot: Slot(0) };
+        mode.down(Down::Declare { pairs: List::of(&[callee, caller]) }, &mut acts).expect("declare");
+        let (fast, fast_bytes) = ret_record(alloc, 0xd280_0000);
+        let (opt, opt_bytes) = ret_record(alloc, 0xd280_0020);
+        let (patch, patch_bytes) = ret_record(alloc, 0xd280_0040);
+        for (record, part) in [(fast, fast_bytes.as_slice()), (patch, patch_bytes.as_slice())] {
+            mode.down(Down::Bytes { record, at: 0, total: part.len() as u64, part }, &mut acts).expect("bytes");
+        }
+        for slot in [callee.slot, caller.slot] {
+            let local = mode.slots.local(slot).expect("declared");
+            mem.stub(local).expect("stub");
+            mode.down(Down::Publish { slot, tier: Tier::Zero, record: fast }, &mut acts).expect("publish");
+            mode.place(local, fast, &EmptySource, &mut mem, Plant::None, &mut acts).expect("place");
+        }
+        acts.clear();
+        let local = mode.slots.local(caller.slot).expect("caller");
+        let fast_body = mode.observe.body(Slot(local.0)).expect("fast body");
+        let ready = TierUpReady {
+            slot: caller.slot,
+            symbol: caller.symbol,
+            record: opt,
+            code_record: opt_bytes.as_slice(),
+            values: &[],
+            inlined: List::of(&[Slot(1)]),
+        };
+        let undeclared = TierUpReady { inlined: List::of(&[Slot(1), Slot(2)]), ..ready };
+        assert!(matches!(
+            mode.on_tier_up_down(TierUpDown::Ready(undeclared), &mut acts),
+            Err(RunModeError::Undeclared { slot: Slot(2) })
+        ));
+        assert!(mode.tier_up_records.get(opt).is_none());
+        assert!(matches!(
+            mode.on_tier_up_down(TierUpDown::Skip { slot: caller.slot, symbol: callee.symbol }, &mut acts),
+            Err(RunModeError::TierUpSlotMismatch { message: "Skip", .. })
+        ));
+        for msg in [
+            Down::Publish { slot: caller.slot, tier: Tier::Optimized, record: opt },
+            Down::Positioned { slot: caller.slot, tier: Tier::Optimized, record: opt, values: &[] },
+        ] {
+            assert!(matches!(mode.down(msg, &mut acts), Err(RunModeError::NotBuilt { .. })));
+        }
+        assert!(acts.is_empty());
+
+        let mut frame = guard(cap::Vec::new(), alloc);
+        TierUpDown::Ready(ready).encode_into(1, &mut (&mut *frame, alloc)).expect("encode ready");
+        mode.on(Event::Frame(frame.as_slice()), &mut acts).expect("ready");
+        assert_eq!(acts.as_slice(), &[Act::Promote { slot: local, record: opt }]);
+        mode.promote(local, opt, &EmptySource, &mut mem, Plant::None).expect("promote");
+        assert_ne!(mode.observe.body(Slot(local.0)).expect("opt body"), fast_body);
+        acts.clear();
+
+        let bind = PatchBind { slot: callee.slot, record: patch, sig_hash: FnSigHash::ZERO };
+        mode.down(Down::PatchSlot { txn: Txn(1), binds: List::of(&[bind]), together: false }, &mut acts).expect("patch");
+        assert_eq!(acts.as_slice(), &[Act::HotPatch]);
+        mode.apply_hot_patch(&EmptySource, &mut mem, Plant::None).expect("apply patch");
+        assert_eq!(mode.observe.optimized_body(Slot(local.0)), None);
+        assert_eq!(mode.observe.body(Slot(local.0)), Some(fast_body));
+        let last = mem.slot_words.iter().rev().find(|&&(slot, _)| slot == local);
+        assert_eq!(last, Some(&(local, fast_body)));
     }
 
     #[test]
@@ -8196,6 +8354,7 @@ mod tier_up_tests {
             record: opt_id,
             code_record: opt_bytes.as_slice(),
             values: &[],
+            inlined: List::of(&[]),
         })
         .encode_into(100, &mut (&mut *ready_buf, alloc))
         .expect("encode ready");
@@ -8273,6 +8432,7 @@ mod tier_up_tests {
             record: opt_id,
             code_record: opt_bytes.as_slice(),
             values: &[],
+            inlined: List::of(&[]),
         })
         .encode_into(50, &mut (&mut *ready_buf, alloc))
         .expect("encode ready");
