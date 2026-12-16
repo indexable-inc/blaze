@@ -803,9 +803,7 @@ mod tests {
         use blaze_cap::{FixedHost, FsAccess, FsRule, HostPattern, NetKind, NetRule, PortRange};
 
         let heap = blaze_own::testing::heap();
-        blaze_own::with_brand(|brand| {
-            let alloc = BrandedAlloc::new(heap.alloc(), brand);
-
+        BrandedAlloc::scope(heap.alloc(), |alloc| {
             // 1. Empty effect row (`∅` / `pure fn`) -> exact `CapabilityPolicy::pure_dependency()`.
             let pure_pol = EffectCapBridge::policy_for_row(EffectSet::PURE);
             assert!(pure_pol.is_pure_dependency());
@@ -820,35 +818,35 @@ mod tests {
                 EffectCapBridge::check_policy_permits(EffectSet::FS.union(EffectSet::NET), &pure_pol),
                 Err(EffectSet::FS.union(EffectSet::NET))
             );
-            pure_pol.free(&alloc);
+            pure_pol.free(alloc);
 
             // 2. Build a parent policy with both FS and Net allow rules + explicit deny rules.
             let mut parent = CapabilityPolicy::remote_run_default();
             let Ok(fs_allow_rule) = FsRule::new(FsAccess::Read, "/workspace/data") else {
                 panic!("valid fs allow rule");
             };
-            assert!(parent.allow_fs(fs_allow_rule, &alloc).is_ok());
+            assert!(parent.allow_fs(fs_allow_rule, alloc).is_ok());
             let Ok(fs_deny_rule) = FsRule::new(FsAccess::ReadWrite, "/workspace/data/secret") else {
                 panic!("valid fs deny rule");
             };
-            assert!(parent.deny_fs(fs_deny_rule, &alloc).is_ok());
+            assert!(parent.deny_fs(fs_deny_rule, alloc).is_ok());
             let Ok(host) = FixedHost::from_host("api.example.com") else {
                 panic!("valid host");
             };
             let net_rule = NetRule::new(NetKind::Connect, HostPattern::ExactHost(host), PortRange::single(443));
-            assert!(parent.allow_net(net_rule, &alloc).is_ok());
+            assert!(parent.allow_net(net_rule, alloc).is_ok());
 
             // Pure attenuation strips BOTH FS and Net rules and returns pure_dependency().
-            let Ok(att_pure) = EffectCapBridge::attenuate_policy(EffectSet::PURE, &parent, &alloc) else {
+            let Ok(att_pure) = EffectCapBridge::attenuate_policy(EffectSet::PURE, &parent, alloc) else {
                 panic!("attenuate pure failed");
             };
             assert!(att_pure.is_pure_dependency());
             assert!(att_pure.fs_allow.is_empty());
             assert!(att_pure.net_allow.is_empty());
-            att_pure.free(&alloc);
+            att_pure.free(alloc);
 
             // `! {Fs}` keeps FS allow + denies, strips Net allow.
-            let Ok(att_fs) = EffectCapBridge::attenuate_policy(EffectSet::FS, &parent, &alloc) else {
+            let Ok(att_fs) = EffectCapBridge::attenuate_policy(EffectSet::FS, &parent, alloc) else {
                 panic!("attenuate fs failed");
             };
             assert_eq!(att_fs.fs_allow.len(), 1);
@@ -856,10 +854,10 @@ mod tests {
             assert!(att_fs.net_allow.is_empty());
             assert_eq!(EffectCapBridge::check_policy_permits(EffectSet::FS, &att_fs), Ok(()));
             assert_eq!(EffectCapBridge::check_policy_permits(EffectSet::NET, &att_fs), Err(EffectSet::NET));
-            att_fs.free(&alloc);
+            att_fs.free(alloc);
 
             // `! {Net}` keeps Net allow + denies, strips FS allow.
-            let Ok(att_net) = EffectCapBridge::attenuate_policy(EffectSet::NET, &parent, &alloc) else {
+            let Ok(att_net) = EffectCapBridge::attenuate_policy(EffectSet::NET, &parent, alloc) else {
                 panic!("attenuate net failed");
             };
             assert!(att_net.fs_allow.is_empty());
@@ -867,7 +865,7 @@ mod tests {
             assert_eq!(att_net.net_allow.len(), 1);
             assert_eq!(EffectCapBridge::check_policy_permits(EffectSet::NET, &att_net), Ok(()));
             assert_eq!(EffectCapBridge::check_policy_permits(EffectSet::FS, &att_net), Err(EffectSet::FS));
-            att_net.free(&alloc);
+            att_net.free(alloc);
 
             // `! {Alloc, Diverge, Block, Suspend, State}` grants zero FS/Net fds.
             let compute = EffectSet::ALLOC
@@ -875,7 +873,7 @@ mod tests {
                 .union(EffectSet::BLOCK)
                 .union(EffectSet::SUSPEND)
                 .union(EffectSet::STATE);
-            let Ok(att_compute) = EffectCapBridge::attenuate_policy(compute, &parent, &alloc) else {
+            let Ok(att_compute) = EffectCapBridge::attenuate_policy(compute, &parent, alloc) else {
                 panic!("attenuate compute failed");
             };
             assert!(att_compute.fs_allow.is_empty());
@@ -883,9 +881,9 @@ mod tests {
             assert_eq!(att_compute.limits.max_open_fds, 0);
             assert!(att_compute.allow_monotonic_clock);
             assert!(att_compute.allow_deterministic_rng);
-            att_compute.free(&alloc);
+            att_compute.free(alloc);
 
-            parent.free(&alloc);
+            parent.free(alloc);
         });
     }
 }

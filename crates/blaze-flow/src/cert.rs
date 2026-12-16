@@ -492,7 +492,7 @@ fn move_out_forbidden<F: Allocator>(flow: &Flow<F>, mut p: Place) -> bool {
         match row.proj {
             Some(Proj::Deref | Proj::Index | Proj::Fields(_)) => return true,
             Some(Proj::ConstantIndex { .. } | Proj::Subslice { .. }) if row.of_slice => return true,
-            Some(Proj::Field(_)) if row.of_drop_type => return true,
+            Some(Proj::Field(_) | Proj::Subslice { .. }) if row.of_drop_type => return true,
             Some(
                 Proj::Field(_)
                 | Proj::DerefBox
@@ -2653,6 +2653,36 @@ mod tests {
         let (_w, proof) =
             with alloc = alloc { certify_flow_with_linear(&safe_flow, &linear) }.expect("consumed on all paths");
         assert!(proof.points_checked() > 0);
+    }
+
+    #[test]
+    fn drop_union_field_moves_are_rejected_by_analyzer_and_verifier() {
+        use crate::flow::PlaceMark;
+        use crate::moves::{MoveFindingKind, MoveOut};
+
+        let alloc = crate::test_alloc();
+        for (mark, by_move) in [(PlaceMark::DropField, true), (PlaceMark::None, true), (PlaceMark::DropField, false)] {
+            let mut b = FlowBuilder::new_in(2, 1, alloc);
+            // Same overlapping field encoding as borrow_air::emit::field.
+            let field = b.project_in(Place(1), Proj::Subslice { from: 0, to: 0, from_end: false }, mark);
+            let entry = b.block();
+            b.start(entry);
+            let op = if by_move { Operand::Move(field) } else { Operand::Copy(field) };
+            let at = b.assign(Place(0), op, S);
+            b.ret(S);
+            let flow = b.finish().expect("well-formed union field access");
+            let record = crate::check(&flow, alloc).expect("bounded flow");
+            let certificate = with alloc = alloc { certify_flow(&flow) };
+            if mark == PlaceMark::DropField && by_move {
+                assert!(record.proof.is_none());
+                assert_eq!(record.moves.len(), 1);
+                assert_eq!(record.moves[0].kind, MoveFindingKind::MoveOut(MoveOut::DropField));
+                assert_eq!(certificate.err(), Some(FlowCertError::UseAfterMoveOrUninit { point: at.0, local: 1 }));
+            } else {
+                assert!(record.proof.is_some());
+                assert!(certificate.is_ok());
+            }
+        }
     }
 
     #[test]

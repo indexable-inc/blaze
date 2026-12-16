@@ -1,6 +1,6 @@
 //! Stage A borrow and move IR: flat body tables, typed IDs, a builder and a stable text format.
 
-use blaze_own::Vec;
+use blaze_own::{BTreeMap, Vec};
 use core::{alloc::Allocator, fmt};
 
 /// Compact 256-bit field/column mask (`Copy`, zero allocation) covering up to 256 struct fields
@@ -246,7 +246,8 @@ pub struct PlaceRow {
     pub proj: Option<Proj>,
     /// Projections from the local: 0 for the local itself.
     pub depth: u32,
-    /// A `Field` of a type that implements `Drop`: not movable out of (the Reference).
+    /// A field of a type that implements `Drop`, including a union field encoded as
+    /// an overlapping `Subslice`: not movable out of (the Reference).
     pub of_drop_type: bool,
     /// An element or subslice of an UNSIZED `[T]` (a slice pattern under a reference or a
     /// `Box<[T]>`): not movable out of (E0508, "cannot move out of type `[T]`, a non-copy
@@ -764,15 +765,12 @@ impl<A: Allocator> Flow<A> {
     }
 }
 
-const NO_CHILD: u32 = u32::MAX;
-
 /// Builds a flow by hand: reserve blocks, then fill each in turn, ending it with a terminator.
 pub struct FlowBuilder<A: Allocator + Copy> {
     flow: Flow<A>,
     filled: Vec<bool, A>,
-    /// Intrusive linked list of direct children per place (`NO_CHILD` = end).
-    first_child: Vec<u32, A>,
-    next_sibling: Vec<u32, A>,
+    /// Look up a projection without scanning its siblings. IDs follow first use in `flow.places`.
+    projections: BTreeMap<(Place, Proj), Place, A>,
     /// True when `flow.local_origins` has received an out-of-order entry and needs sort+dedup at `finish`.
     local_origins_dirty: bool,
     /// True when `flow.subsets` has received an out-of-order entry and needs stable sort by `Stmt` at `finish`.
@@ -787,8 +785,6 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
         let cap = locals as usize;
         let mut places = Vec::with_capacity_in(cap, alloc);
         let mut local_places = Vec::with_capacity_in(cap, alloc);
-        let mut first_child = Vec::with_capacity_in(cap, alloc);
-        let mut next_sibling = Vec::with_capacity_in(cap, alloc);
         for l in 0..locals {
             local_places.push(Place(l));
             places.push(PlaceRow {
@@ -800,8 +796,6 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
                 of_slice: false,
                 of_shared_ref: false,
             });
-            first_child.push(NO_CHILD);
-            next_sibling.push(NO_CHILD);
         }
         let stmt_cap = cap.saturating_mul(2).max(16);
         let block_cap = (cap / 2).max(8);
@@ -827,8 +821,7 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
                 field_masks: Vec::new_in(alloc),
             },
             filled: Vec::with_capacity_in(block_cap, alloc),
-            first_child,
-            next_sibling,
+            projections: BTreeMap::new_in(alloc),
             local_origins_dirty: false,
             subsets_dirty: false,
             open: None,
@@ -866,8 +859,6 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
             of_slice: false,
             of_shared_ref: false,
         });
-        self.first_child.push(NO_CHILD);
-        self.next_sibling.push(NO_CHILD);
         self.flow.local_places.push(Place(self.flow.places.len() as u32 - 1));
         l
     }
@@ -903,29 +894,21 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
     /// As [`Self::project`], the new row marked `mark` (a place is interned by its parent and
     /// projection: the mark is a fact of those, so a second ask finds the first row).
     pub fn project_in(&mut self, parent: Place, proj: Proj, mark: PlaceMark) -> Place {
-        let p_idx = parent.index();
-        let mut cur = self.first_child[p_idx];
-        while cur != NO_CHILD {
-            if self.flow.places[cur as usize].proj == Some(proj) {
-                return Place(cur);
-            }
-            cur = self.next_sibling[cur as usize];
-        }
-        let up = self.flow.place(parent);
-        let id = self.flow.places.len() as u32;
-        self.flow.places.push(PlaceRow {
-            local: up.local,
-            parent: Some(parent),
-            proj: Some(proj),
-            depth: up.depth + 1,
-            of_drop_type: mark == PlaceMark::DropField,
-            of_slice: mark == PlaceMark::SliceElement,
-            of_shared_ref: mark == PlaceMark::SharedDeref,
-        });
-        self.first_child.push(NO_CHILD);
-        self.next_sibling.push(self.first_child[p_idx]);
-        self.first_child[p_idx] = id;
-        Place(id)
+        let flow = &mut self.flow;
+        *self.projections.entry((parent, proj)).or_insert_with(|| {
+            let up = flow.place(parent);
+            let id = Place(u32::try_from(flow.places.len()).expect("flow place ID exceeds u32"));
+            flow.places.push(PlaceRow {
+                local: up.local,
+                parent: Some(parent),
+                proj: Some(proj),
+                depth: up.depth + 1,
+                of_drop_type: mark == PlaceMark::DropField,
+                of_slice: mark == PlaceMark::SliceElement,
+                of_shared_ref: mark == PlaceMark::SharedDeref,
+            });
+            id
+        })
     }
 
     pub fn origin(&mut self, placeholder: bool) -> Origin {
@@ -1175,6 +1158,31 @@ mod tests {
         let mut printed = blaze_own::String::new_in(alloc);
         air.write_place(fields, &mut printed).unwrap();
         assert_eq!(printed.as_str(), "_1.{0x10000000000000002}");
+    }
+
+    #[test]
+    fn wide_siblings_keep_first_use_ids_and_marks_across_parents() {
+        const WIDTH: u32 = 4096;
+        let mut b = FlowBuilder::new_in(3, 2, crate::test_alloc());
+        for i in 0..WIDTH {
+            let proj = Proj::Field(WIDTH - 1 - i);
+            assert_eq!(b.project_in(Place(1), proj, PlaceMark::DropField), Place(3 + 2 * i));
+            assert_eq!(b.project(Place(2), proj), Place(4 + 2 * i));
+        }
+        for i in 0..WIDTH {
+            let proj = Proj::Field(i);
+            let first = 3 + 2 * (WIDTH - 1 - i);
+            assert_eq!(b.project(Place(1), proj), Place(first));
+            assert_eq!(b.project(Place(2), proj), Place(first + 1));
+        }
+        let entry = b.block();
+        b.start(entry);
+        b.ret(Span::default());
+        let flow = b.finish().expect("well-formed flow");
+        assert_eq!(flow.places.len(), usize::try_from(3 + 2 * WIDTH).unwrap());
+        for pair in flow.places[3..].chunks_exact(2) {
+            assert!(pair[0].of_drop_type && !pair[1].of_drop_type);
+        }
     }
 
     #[test]
