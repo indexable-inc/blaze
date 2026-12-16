@@ -1,6 +1,6 @@
-//! The Windows ARM64 pure interpreter cannot hand off to native code.
-//! An explicitly unrestricted local run starts a standalone PE by default.
-//! With --jit a separate, single-use launcher requests baseline code on demand.
+//! Windows ARM64 runs pure programs in the interpreter and serves native code
+//! to a single-use confined launcher. Only --allow-all permits an unrestricted
+//! standalone PE or, together with --jit, an unrestricted launcher.
 
 use blaze_ladder::code_records::{Builder, MemoryStore, PanicStrategy};
 use blaze_ladder::run::special::{EntryForm, GuestPersonality, StartHead};
@@ -21,7 +21,7 @@ pub(super) const fn on_host() -> bool {
 }
 
 pub(super) const REQUIRES_NATIVE: &str =
-    "Windows ARM64 can interpret only small, pure programs without host I/O. A trusted local program can run as an unrestricted standalone executable with --allow-all.";
+    "Windows ARM64 native execution requires an authorized local launcher";
 
 fn scoped_caps(caps: CapCliFlags<'_>) -> bool {
     !caps.allow_read.is_empty() || !caps.allow_write.is_empty() || !caps.allow_env.is_empty()
@@ -46,9 +46,6 @@ fn check_options(
     }
     if caps.allow_all && mode == FastRunMode::ForceInproc {
         return Err(CliError::Usage("Windows ARM64 --allow-all requires a separate process and conflicts with BLAZE_INPROC=1"));
-    }
-    if !caps.allow_all && mode == FastRunMode::NativeOnly {
-        return Err(CliError::Usage(REQUIRES_NATIVE));
     }
     Ok(())
 }
@@ -131,6 +128,27 @@ pub(super) fn check_tests(
 /// Proof that the local command explicitly selected an unrestricted native run.
 pub(super) struct Local<'e>(&'e bstd::env::Env);
 
+pub(super) enum Run<'e> {
+    Interpreter,
+    Standalone(Local<'e>),
+    Jit(Jit<'e>),
+}
+
+pub(super) enum Jit<'e> {
+    Trusted(Local<'e>),
+    Confined { home: crate::store::HomeRoot<'e>, explicit: bool },
+}
+
+impl Jit<'_> {
+    pub(super) fn confined(&self) -> bool {
+        matches!(self, Self::Confined { .. })
+    }
+
+    pub(super) fn explicit(&self) -> bool {
+        matches!(self, Self::Trusted(_) | Self::Confined { explicit: true, .. })
+    }
+}
+
 /// Check the request before resolving a package, fetching a remote, trying a
 /// prebuilt or starting the checker. Recheck the resolved checkout at launch.
 pub(super) fn check_jit_request(cx: &Cx, flags: &crate::Flags<'_>, env: Option<&bstd::env::Env>) -> Result<(), CliError> {
@@ -140,8 +158,8 @@ pub(super) fn check_jit_request(cx: &Cx, flags: &crate::Flags<'_>, env: Option<&
 }
 
 fn check_jit_options(flags: &crate::Flags<'_>, env: Option<&bstd::env::Env>) -> Result<(), CliError> {
-    if !flags.cap_allow_all {
-        return Err(CliError::Usage("Windows ARM64 --jit requires --allow-all"));
+    if super::requested_run_mode(env)? == FastRunMode::ForceInproc {
+        return Err(CliError::Usage("Windows ARM64 --jit conflicts with BLAZE_INPROC=1"));
     }
     if flags.multi_target_count() != 1 || !flags.target_triple()?.is_host() {
         return Err(CliError::Usage("Windows ARM64 --jit requires a single host target"));
@@ -174,10 +192,11 @@ fn check_jit_options(flags: &crate::Flags<'_>, env: Option<&bstd::env::Env>) -> 
 
 pub(super) fn authorize_local_run<'e>(
     cx: &Cx,
-    standing: &Standing<'_, '_>,
+    standing: &Standing<'e, '_>,
     launch: &program::Launch<'e>,
     targets: usize,
-) -> Result<Option<Local<'e>>, CliError> {
+    explicit: bool,
+) -> Result<Run<'e>, CliError> {
     if targets != 1 || !standing.target.is_host() {
         return Err(CliError::Usage("Windows ARM64 run requires a single host target"));
     }
@@ -188,10 +207,16 @@ pub(super) fn authorize_local_run<'e>(
         launch.live || launch.open == blaze_run::viewer::OpenExplore::Open,
         super::requested_run_mode(launch.env)?,
     )?;
-    if !launch.cap_flags.allow_all {
-        return Ok(None);
+    if !explicit && super::requested_run_mode(launch.env)? == FastRunMode::ForceInproc {
+        return Ok(Run::Interpreter);
     }
-    checked_environment(cx, launch.env).map(|env| Some(Local(env)))
+    let env = checked_environment(cx, launch.env)?;
+    if launch.cap_flags.allow_all {
+        let local = Local(env);
+        return Ok(if explicit { Run::Jit(Jit::Trusted(local)) } else { Run::Standalone(local) });
+    }
+    let home = standing.place.home_root().ok_or_else(|| CliError::Store(crate::store::StoreFailure::NoHome))?;
+    Ok(Run::Jit(Jit::Confined { home, explicit }))
 }
 
 fn child_error<#[blaze::linear] E: core::fmt::Display>(cx: &Cx, why: E) -> CliError {
@@ -200,15 +225,14 @@ fn child_error<#[blaze::linear] E: core::fmt::Display>(cx: &Cx, why: E) -> CliEr
     CliError::Start(StartError::Child { shown })
 }
 
-/// Bound the lifetime of the executable and any linker sidecars to one child.
-/// A failed build, refused spawn or child error still finishes the temporary directory.
-fn with_output(
+/// A failed build, refused spawn or child error still finishes the private directory.
+fn with_private_dir<T>(
     cx: &Cx,
     parent: &Dir<ReadWrite>,
     home: crate::store::HomeRoot<'_>,
     err: &bstd::out::Out,
-    work: impl FnOnce(&str) -> Result<Status, CliError>,
-) -> Result<Status, CliError> {
+    work: impl FnOnce(&str) -> Result<T, CliError>,
+) -> Result<T, CliError> {
     let temp = parent.temp_dir(cx, "run", Unsynced::No).map_err(|why| match why {
         TempDirError::Fs(error) => CliError::Fs(error),
         TempDirError::Name(error) => CliError::Path(error),
@@ -216,20 +240,32 @@ fn with_output(
         TempDirError::Prefix { .. } => CliError::Text { what: "invalid temporary run directory prefix" },
     })?;
     let dir = home.format_subpath(temp.path().as_str(), cx.frame());
-    let output = bstd::mem::format_in!(cx.frame(), "{}/program.exe", dir.as_str());
     let result = match parent.make_private(cx, temp.path()) {
-        Ok(_) => work(output.as_str()),
+        Ok(_) => work(dir.as_str()),
         Err(why) => Err(child_error(cx, why)),
     };
     let limits = WalkLimits { folders: 8, entries: 128, depth: 4 };
     if let Err(why) = temp.finish(cx, RemoveAllOpts { limits, frame: cx.frame() }) {
-        let told = err.line(cx, format_args!("blaze run: temporary executable cleanup failed: {why}"));
+        let told = err.line(cx, format_args!("blaze run: private directory cleanup failed: {why}"));
         bstd::error::ignored(why, Ignore::ChildStatusWins);
         if let Err(unsaid) = told {
             bstd::error::ignored(unsaid, Ignore::ChildStatusWins);
         }
     }
     result
+}
+
+fn with_output(
+    cx: &Cx,
+    parent: &Dir<ReadWrite>,
+    home: crate::store::HomeRoot<'_>,
+    err: &bstd::out::Out,
+    work: impl FnOnce(&str) -> Result<Status, CliError>,
+) -> Result<Status, CliError> {
+    with_private_dir(cx, parent, home, err, |dir| {
+        let output = bstd::mem::format_in!(cx.frame(), "{dir}/program.exe");
+        work(output.as_str())
+    })
 }
 
 fn spawn_standalone(
@@ -301,8 +337,17 @@ pub(crate) fn compiler_drive_path(exe: &str) -> bool {
     rest.split(['/', '\\']).all(|part| !matches!(part, "" | "." | "..") && !part.contains([':', '\0']))
 }
 
-/// Only an unrestricted local run can choose its own launcher. Confined
-/// tests resolve the compiler's sibling directly in test_drive.
+/// CreateProcessW requires a drive-absolute directory for a confined guest.
+#[cfg(any(test, all(windows, target_arch = "aarch64")))]
+pub(crate) fn confined_dir<'f>(temp: &str, frame: &'f bstd::mem::Frame) -> Option<bstd::mem::String<&'f bstd::mem::Frame>> {
+    let mut dir = bstd::mem::String::with_capacity_in(temp.len(), frame);
+    for ch in temp.chars() {
+        dir.push(if ch == '/' { '\\' } else { ch });
+    }
+    compiler_drive_path(dir.as_str()).then_some(dir)
+}
+
+/// Only an unrestricted local run can choose its own launcher.
 fn jit_launcher<'f>(
     requested: Option<&str>,
     frame: &'f bstd::mem::Frame,
@@ -320,7 +365,7 @@ fn jit_launcher<'f>(
 /// list, hot updates, tier-up or reuse across guest lifetimes.
 #[expect(clippy::too_many_arguments, reason = "the explicit launcher and guest argv[0] may differ")]
 pub(super) fn run_jit(
-    local: Local<'_>,
+    jit: Jit<'_>,
     cx: &Cx,
     launch: &program::Launch<'_>,
     bin: &str,
@@ -340,7 +385,7 @@ pub(super) fn run_jit(
         .map_err(|why| own(OwnError::Parent(why)))?;
     let mode = guest_form(head, builder.settings.panic)?;
     let frame = cx.frame();
-    let path = jit_launcher(requested, frame, || {
+    let path = jit_launcher(if jit.confined() { None } else { requested }, frame, || {
         let exe = launch.host.exe().map_err(CliError::Missing)?;
         if !compiler_drive_path(&exe) {
             return Err(CliError::Usage("Windows ARM64 --jit requires a fully qualified local compiler path"));
@@ -348,16 +393,37 @@ pub(super) fn run_jit(
         own_process::launcher_beside(&exe, frame).map_err(own)
     })?;
     let entry = bstd::mem::format_in!(frame, "v1:{mode}:{}", blaze_hex::Hex(&head.line.symbol.0));
-    let mut env = blaze_own::Vec::new_in(frame);
-    env.extend(guest_environment(local.0));
-    env.push((blaze_launch::WINDOWS_ENTRY_VAR, entry.as_str()));
-    let started = crate::run_loop::Launch {
-        launcher: path.as_str(), arg0: bin, args: launch.args, env: env.as_slice(), dir: ".",
-    };
+    let token = (blaze_launch::WINDOWS_ENTRY_VAR, entry.as_str());
     let spawner = launch.host.spawner().map_err(CliError::Missing)?;
     crate::check_cancelled()?;
-    let ran = crate::run_loop::run_program(cx, &spawner, &started, &mut needs, &mut lazy, &ahead, alloc)
-        .map_err(|why| own(OwnError::Loop(why)))?;
+    let ran = match jit {
+        Jit::Trusted(local) => {
+            let mut env = blaze_own::Vec::new_in(frame);
+            env.extend(guest_environment(local.0));
+            env.push(token);
+            let started = crate::run_loop::Launch {
+                launcher: path.as_str(), arg0: bin, args: launch.args, env: env.as_slice(), dir: ".",
+            };
+            crate::run_loop::run_program(cx, &spawner, &started, &mut needs, &mut lazy, &ahead, alloc)
+                .map_err(|why| own(OwnError::Loop(why)))?
+        }
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        Jit::Confined { home, .. } => {
+            let private = crate::store::Home::of(cx, launch.fs, Some(home))?;
+            with_private_dir(cx, private.dir(), home, launch.err, |temp| {
+                let dir = confined_dir(temp, frame)
+                    .ok_or_else(|| CliError::Usage("Windows ARM64 confined runs require a local absolute directory"))?;
+                let started = crate::run_loop::Launch {
+                    launcher: path.as_str(), arg0: bin, args: launch.args, env: &[token], dir: dir.as_str(),
+                };
+                crate::run_loop::run_confined(
+                    cx, &spawner, &started, &mut needs, &mut lazy, &ahead, alloc, [launch.out, launch.err],
+                ).map_err(|why| own(OwnError::Loop(why)))
+            })?
+        }
+        #[cfg(not(all(windows, target_arch = "aarch64")))]
+        Jit::Confined { .. } => return Err(CliError::Usage("Windows guest confinement requires a Windows ARM64 host")),
+    };
     if ran.status == 0 && (ran.torn.is_some() || ran.terminated || needs.fault().is_some()
         || needs.published_record(&head.line.symbol.0).is_none())
     {
@@ -433,12 +499,15 @@ mod tests {
     }
 
     #[test]
-    fn jit_requires_an_explicit_unrestricted_local_checkout() {
+    fn jit_requires_a_local_checkout_with_or_without_allow_all() {
         let env = Env::from_vars(Vars::given(Default::default()));
         let check = |flags: &crate::Flags<'_>| check_jit_options(flags, Some(&env));
         let mut flags = crate::Flags::empty();
         flags.jit = true;
+        expect_ok(check(&flags));
+        flags.cap_allow_net.push("localhost");
         assert_err(check(&flags));
+        flags.cap_allow_net.clear();
         flags.cap_allow_all = true;
         expect_ok(check(&flags));
         for dir in ["github:BurntSushi/ripgrep", "~rg", "tool.bzex01", "main.rs"] {
@@ -497,11 +566,11 @@ mod tests {
     }
 
     #[test]
-    fn local_execution_requires_a_compatible_mode_and_explicit_native_permission() {
+    fn local_execution_requires_a_compatible_mode_and_rejects_scoped_grants() {
         let pure = CapCliFlags::EMPTY;
         let local = CapCliFlags { allow_all: true, ..pure };
         expect_ok(check_options(pure, false, false, false, FastRunMode::Auto));
-        assert_err(check_options(pure, false, false, false, FastRunMode::NativeOnly));
+        expect_ok(check_options(pure, false, false, false, FastRunMode::NativeOnly));
         expect_ok(check_options(local, false, false, false, FastRunMode::NativeOnly));
         assert_err(check_options(local, false, false, false, FastRunMode::ForceInproc));
         for caps in [pure, local] {
