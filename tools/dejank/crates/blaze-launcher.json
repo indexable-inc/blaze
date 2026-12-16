@@ -2,7 +2,7 @@
   "crate": "blaze-launcher",
   "status": "clean",
   "wave": 2,
-  "last_pr": 3966,
+  "last_pr": 3987,
   "fixed": [
     {
       "pr": 3920,
@@ -26,6 +26,18 @@
       "files": [
         "crates/blaze-launcher/src/unix.rs"
       ]
+    },
+    {
+      "pr": 3987,
+      "lane": "H134",
+      "severity": "P1",
+      "summary": "Miri-grade unsafe & syscall FFI audit: eliminate 2 unsafe blocks, guard null environ/comptime exit/argv, and add #[forbid(unsafe_code)] on main",
+      "mechanism": "Replaced unsafe MaybeUninit slice cast + pread_uninit with safe blaze_sys::posix::io::pread, deduplicated EMBEDDED_STUB_SLOT slice creation behind a const layout assert, guarded Linux execv_inherit_env against null environ with a static EMPTY_ENV sentinel, added at == 0 and pointer-width const-assert before comptime::exit transmute, validated argc >= 0 and non-null argv before ComptimeArgs::new, tightened checked clock/frame/write bounds and // SAFETY: proofs across all remaining unsafe sites, and added #[forbid(unsafe_code)] to main().",
+      "files": [
+        "crates/blaze-launcher/src/comptime.rs",
+        "crates/blaze-launcher/src/main.rs",
+        "crates/blaze-launcher/src/unix.rs"
+      ]
     }
   ],
   "open": [],
@@ -37,6 +49,7 @@
   "conclusions": [
     "Exclusive store publication, FD 4 O_CLOEXEC, EINTR-safe framing, and checked bundle bounds were hardened in H39 (#3920).",
     "Additive completion-v1 NormalReturn/PanicPayload signaling and pre-opened O_NOFOLLOW marker files are ready for blaze-cli opt-in without breaking legacy callers (#3966).",
-    "Cross-crate seam audit across launcher/launch/spawn/record/replay/vt found zero remaining framing, FD, version, or signal mismatches (#3966)."
+    "Cross-crate seam audit across launcher/launch/spawn/record/replay/vt found zero remaining framing, FD, version, or signal mismatches (#3966).",
+    "Miri-grade line-by-line unsafe audit verified all 32 launcher sites (2 eliminated, 1 split for null-environ safety, 0 remaining findings) with explicit // SAFETY: invariants (#3987)."
   ]
 }
