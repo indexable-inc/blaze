@@ -2512,7 +2512,7 @@ impl<'a> DropWith<Alloc<'a>> for SpeculativeRaceCoordinator {
 #[cfg(test)]
 mod tests {
     use blaze_own::testing::{Counting, TestHeap};
-    use blaze_own::{BrandedAlloc, FixedVec, LinearGuard, with_brand};
+    use blaze_own::{BrandedAlloc, FixedVec, LinearGuard};
     use blaze_sim::{Broke, Config, Tape};
 
     use super::*;
@@ -2602,8 +2602,7 @@ mod tests {
     #[test]
     fn rejected_winner_cancellation_keeps_hedge_until_timeout() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let erased = Erased::new(&counting);
             let grant = erased.handle();
             let buf = SlotBuf::make(1, 0);
@@ -2612,24 +2611,24 @@ mod tests {
                     pack_stream_bundle_with_chunk_size(
                         "retry", "retry", TEST_TARGET,
                         &[SlotPayload { slot_id: 0, bytes: &buf.buf, shared_dep: false }],
-                        &[0], &[], cap_digest(1), att_digest(1), 64, &alloc,
+                        &[0], &[], cap_digest(1), att_digest(1), 64, alloc,
                     ),
                     "pack",
                 ),
-                |b| b.free(&alloc),
+                |b| b.free(alloc),
             );
-            let hdr = must_ok(verify_stream_header(bundle.header_bytes(), true, &alloc), "hdr");
+            let hdr = must_ok(verify_stream_header(bundle.header_bytes(), true, alloc), "hdr");
             let mut started = LinearGuard::new(
                 must_ok(
-                    SwarmPeerScheduler::start(hdr, |_| false, PeerStats::default_origin_cdn(), &alloc),
+                    SwarmPeerScheduler::start(hdr, |_| false, PeerStats::default_origin_cdn(), alloc),
                     "start",
                 ),
-                |s| s.free(&alloc),
+                |s| s.free(alloc),
             );
             let scheduler = &mut started.scheduler;
             must_ok(
                 scheduler.register_peer_full(
-                    PeerId(1), true, "http://10.0.0.5:41729", PeerStats::default_lan_peer(), &alloc,
+                    PeerId(1), true, "http://10.0.0.5:41729", PeerStats::default_lan_peer(), alloc,
                 ),
                 "register",
             );
@@ -2637,13 +2636,13 @@ mod tests {
                 CapVec::new(),
                 move |v: CapVec<StreamAction>| v.drop_with(grant),
             );
-            assert_eq!(must_ok(scheduler.plan_next_fetches(0, &mut *actions, &alloc), "plan"), 2);
+            assert_eq!(must_ok(scheduler.plan_next_fetches(0, &mut *actions, alloc), "plan"), 2);
             assert!(matches!(
                 scheduler.on_chunk_received_from(
                     ChunkSource::LanPeer(PeerId(1)), 0,
                     must_some(bundle.chunk_bytes(0), "chunk"),
                     must_some(bundle.proof(0), "proof"),
-                    100, 100, &mut RefuseAction, &alloc,
+                    100, 100, &mut RefuseAction, alloc,
                 ),
                 Err(StreamExecError::AllocFailure)
             ));
@@ -2652,8 +2651,8 @@ mod tests {
             assert_eq!(scheduler.cancellations_emitted(), 0);
             actions.clear();
             let cutoff = scheduler.origin_stats().startup_stall_timeout_us();
-            assert_eq!(must_ok(scheduler.plan_next_fetches(cutoff - 1, &mut *actions, &alloc), "retry"), 0);
-            assert_eq!(must_ok(scheduler.on_tick(cutoff, &mut *actions, &alloc), "tick"), 2);
+            assert_eq!(must_ok(scheduler.plan_next_fetches(cutoff - 1, &mut *actions, alloc), "retry"), 0);
+            assert_eq!(must_ok(scheduler.on_tick(cutoff, &mut *actions, alloc), "tick"), 2);
             assert!(matches!(
                 actions.as_slice(),
                 [
@@ -2670,8 +2669,7 @@ mod tests {
     #[test]
     fn p2p_happy_eyeballs_startup_race_cancels_loser_and_fast_lan_wins() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let erased = Erased::new(&counting);
             let grant = erased.handle();
             let mut bufs = [SlotBuf::EMPTY; 8];
@@ -2698,17 +2696,17 @@ mod tests {
                         cap_digest(1),
                         att_digest(1),
                         64,
-                        &alloc,
+                        alloc,
                     ),
                     "pack",
                 ),
-                |b| b.free(&alloc),
+                |b| b.free(alloc),
             );
-            let hdr = must_ok(verify_stream_header(bundle.header_bytes(), true, &alloc), "hdr");
+            let hdr = must_ok(verify_stream_header(bundle.header_bytes(), true, alloc), "hdr");
             let slow_origin = PeerStats::new(12_500_000, 30_000, 8);
             let mut started = LinearGuard::new(
-                must_ok(SwarmPeerScheduler::start(hdr, |_| false, slow_origin, &alloc), "start"),
-                |s| s.free(&alloc),
+                must_ok(SwarmPeerScheduler::start(hdr, |_| false, slow_origin, alloc), "start"),
+                |s| s.free(alloc),
             );
             let fast_lan = PeerStats::new(1_250_000_000, 200, 12);
             must_ok(
@@ -2717,7 +2715,7 @@ mod tests {
                     true,
                     "http://10.0.0.5:41729",
                     fast_lan,
-                    &alloc,
+                    alloc,
                 ),
                 "register fast lan",
             );
@@ -2728,13 +2726,13 @@ mod tests {
             );
             // A rejected first dispatch must leave the entire race available to retry.
             assert!(matches!(
-                started.scheduler.plan_next_fetches(0, &mut RefuseAction, &alloc),
+                started.scheduler.plan_next_fetches(0, &mut RefuseAction, alloc),
                 Err(StreamExecError::AllocFailure)
             ));
             assert_eq!(must_some(started.scheduler.peer_stats(PeerId(1)), "peer").in_flight_chunks, 0);
             assert_eq!(started.scheduler.origin_stats().in_flight_chunks, 0);
             let planned =
-                must_ok(started.scheduler.plan_next_fetches(0, &mut *actions, &alloc), "plan");
+                must_ok(started.scheduler.plan_next_fetches(0, &mut *actions, alloc), "plan");
             assert!(planned > 0);
 
             // Regime 1 Happy-Eyeballs at t=0: StartupSpine chunk 0 dispatched to BOTH LanPeer(1) AND OriginCdn!
@@ -2772,7 +2770,7 @@ mod tests {
                         220,
                         220,
                         &mut *deliver_actions,
-                        &alloc,
+                        alloc,
                     ),
                     "deliver startup",
                 );
@@ -2794,8 +2792,7 @@ mod tests {
     #[test]
     fn p2p_silent_dead_lan_peer_transitions_suspect_to_dead_transient_and_origin_steals() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let erased = Erased::new(&counting);
             let grant = erased.handle();
             let mut bufs = [SlotBuf::EMPTY; 4];
@@ -2820,19 +2817,19 @@ mod tests {
                         cap_digest(2),
                         att_digest(2),
                         64,
-                        &alloc,
+                        alloc,
                     ),
                     "pack",
                 ),
-                |b| b.free(&alloc),
+                |b| b.free(alloc),
             );
-            let hdr = must_ok(verify_stream_header(bundle.header_bytes(), true, &alloc), "hdr");
+            let hdr = must_ok(verify_stream_header(bundle.header_bytes(), true, alloc), "hdr");
             let mut started = LinearGuard::new(
                 must_ok(
-                    SwarmPeerScheduler::start(hdr, |_| false, PeerStats::default_origin_cdn(), &alloc),
+                    SwarmPeerScheduler::start(hdr, |_| false, PeerStats::default_origin_cdn(), alloc),
                     "start",
                 ),
-                |s| s.free(&alloc),
+                |s| s.free(alloc),
             );
 
             // Peer 1 (fast LAN) accepts chunks 1, 2, 3, then silently dies (laptop closed)!
@@ -2844,7 +2841,7 @@ mod tests {
                     true,
                     "http://10.0.0.10:41729",
                     peer1_stats,
-                    &alloc,
+                    alloc,
                 ),
                 "peer 1",
             );
@@ -2853,12 +2850,12 @@ mod tests {
                 CapVec::new(),
                 move |v: CapVec<StreamAction>| v.drop_with(grant),
             );
-            let _ = must_ok(started.scheduler.plan_next_fetches(0, &mut *actions, &alloc), "plan t=0");
+            let _ = must_ok(started.scheduler.plan_next_fetches(0, &mut *actions, alloc), "plan t=0");
 
             // Rejecting a timeout cancellation keeps that transfer live for the next tick.
             let initial = must_some(started.scheduler.peer_stats(PeerId(1)), "p1");
             assert!(matches!(
-                started.scheduler.on_tick(25_000, &mut RefuseAction, &alloc),
+                started.scheduler.on_tick(25_000, &mut RefuseAction, alloc),
                 Err(StreamExecError::AllocFailure)
             ));
             assert!(must_some(started.scheduler.peer_stats(PeerId(1)), "p1") == initial);
@@ -2874,7 +2871,7 @@ mod tests {
                     25_000,
                     25_000,
                     &mut *actions,
-                    &alloc,
+                    alloc,
                 ),
                 "origin delivers startup chunk 0",
             );
@@ -2884,7 +2881,7 @@ mod tests {
             let before = must_some(started.scheduler.peer_stats(PeerId(1)), "p1");
             must_ok(
                 started.scheduler.on_transfer_failed(
-                    ChunkSource::LanPeer(PeerId(1)), 0, 25_001, true, &mut RefuseAction, &alloc,
+                    ChunkSource::LanPeer(PeerId(1)), 0, 25_001, true, &mut RefuseAction, alloc,
                 ),
                 "late reset",
             );
@@ -2893,7 +2890,7 @@ mod tests {
             // Advance virtual clock past Peer 1's Jacobson/Karels timeout -> Peer 1 goes Active -> Suspect -> DeadTransient,
             // CancelTransfer fires (either immediately when OriginCdn completes at t=25ms or on the t=30ms tick),
             // and OriginCdn steals chunks 1..=3!
-            let _ = must_ok(started.scheduler.on_tick(30_000, &mut *actions, &alloc), "tick 30ms");
+            let _ = must_ok(started.scheduler.on_tick(30_000, &mut *actions, alloc), "tick 30ms");
             assert!(matches!(
                 must_some(started.scheduler.peer_stats(PeerId(1)), "p1").state,
                 PeerState::DeadTransient { .. }
@@ -2916,7 +2913,7 @@ mod tests {
                         25_000,
                         55_000,
                         &mut *actions,
-                        &alloc,
+                        alloc,
                     ),
                     "origin delivers stolen chunk",
                 );
@@ -2929,8 +2926,7 @@ mod tests {
     #[test]
     fn p2p_malicious_peer_is_banned_tamper_and_chunk_refetched_cleanly() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let erased = Erased::new(&counting);
             let grant = erased.handle();
             let mut bufs = [SlotBuf::EMPTY; 4];
@@ -2955,19 +2951,19 @@ mod tests {
                         cap_digest(3),
                         att_digest(3),
                         64,
-                        &alloc,
+                        alloc,
                     ),
                     "pack",
                 ),
-                |b| b.free(&alloc),
+                |b| b.free(alloc),
             );
-            let hdr = must_ok(verify_stream_header(bundle.header_bytes(), true, &alloc), "hdr");
+            let hdr = must_ok(verify_stream_header(bundle.header_bytes(), true, alloc), "hdr");
             let mut started = LinearGuard::new(
                 must_ok(
-                    SwarmPeerScheduler::start(hdr, |_| false, PeerStats::default_origin_cdn(), &alloc),
+                    SwarmPeerScheduler::start(hdr, |_| false, PeerStats::default_origin_cdn(), alloc),
                     "start",
                 ),
-                |s| s.free(&alloc),
+                |s| s.free(alloc),
             );
 
             let evil_stats = PeerStats::new(1_000_000_000, 100, 8);
@@ -2977,7 +2973,7 @@ mod tests {
                     true,
                     "http://10.0.0.99:41729",
                     evil_stats,
-                    &alloc,
+                    alloc,
                 ),
                 "evil",
             );
@@ -2987,7 +2983,7 @@ mod tests {
                     true,
                     "http://10.0.0.2:41729",
                     PeerStats::default_lan_peer(),
-                    &alloc,
+                    alloc,
                 ),
                 "honest",
             );
@@ -2996,7 +2992,7 @@ mod tests {
                 CapVec::new(),
                 move |v: CapVec<StreamAction>| v.drop_with(grant),
             );
-            let _ = must_ok(started.scheduler.plan_next_fetches(0, &mut *actions, &alloc), "plan");
+            let _ = must_ok(started.scheduler.plan_next_fetches(0, &mut *actions, alloc), "plan");
 
             // Malicious Peer 99 returns chunk 0 with 1 flipped bit!
             let mut bad = [0u8; 64];
@@ -3013,7 +3009,7 @@ mod tests {
                     120,
                     120,
                     &mut *actions,
-                    &alloc,
+                    alloc,
                 ),
                 "peer tamper bans peer without crashing",
             );
@@ -3024,7 +3020,7 @@ mod tests {
                     == PeerState::BannedTamper
             );
             let _ = must_ok(
-                started.scheduler.on_tick(100_000_000, &mut *actions, &alloc),
+                started.scheduler.on_tick(100_000_000, &mut *actions, alloc),
                 "tick far future",
             );
             assert!(
@@ -3050,7 +3046,7 @@ mod tests {
                     300,
                     420,
                     &mut *actions,
-                    &alloc,
+                    alloc,
                 ),
                 "honest deliver",
             );
@@ -3069,7 +3065,7 @@ mod tests {
                     25_000,
                     25_500,
                     &mut *actions,
-                    &alloc,
+                    alloc,
                 ),
                 "origin tamper MUST hard-abort with SecurityRefusal",
             );
@@ -3085,8 +3081,7 @@ mod tests {
     #[test]
     fn p2p_bloom_availability_routes_only_advertised_chunks_to_peer() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let erased = Erased::new(&counting);
             let grant = erased.handle();
             let mut bufs = [SlotBuf::EMPTY; 4];
@@ -3111,19 +3106,19 @@ mod tests {
                         cap_digest(4),
                         att_digest(4),
                         64,
-                        &alloc,
+                        alloc,
                     ),
                     "pack",
                 ),
-                |b| b.free(&alloc),
+                |b| b.free(alloc),
             );
-            let hdr = must_ok(verify_stream_header(bundle.header_bytes(), true, &alloc), "hdr");
+            let hdr = must_ok(verify_stream_header(bundle.header_bytes(), true, alloc), "hdr");
             let mut started = LinearGuard::new(
                 must_ok(
-                    SwarmPeerScheduler::start(hdr, |_| false, PeerStats::default_origin_cdn(), &alloc),
+                    SwarmPeerScheduler::start(hdr, |_| false, PeerStats::default_origin_cdn(), alloc),
                     "start",
                 ),
-                |s| s.free(&alloc),
+                |s| s.free(alloc),
             );
 
             // Peer 5 holds ONLY chunk 0 in its BLZBLM01 BloomHaveIndex.
@@ -3134,13 +3129,13 @@ mod tests {
             peer_bloom.insert(&bundle.chunks()[0].digest);
             assert!(matches!(
                 started.scheduler.register_peer_bloom(
-                    PeerId(5), true, "", PeerStats::default_lan_peer(), &peer_bloom, &alloc,
+                    PeerId(5), true, "", PeerStats::default_lan_peer(), &peer_bloom, alloc,
                 ),
                 Err(StreamExecError::InvalidUrl)
             ));
             assert!(matches!(
                 started.scheduler.register_peer_bitset(
-                    PeerId(5), true, "", PeerStats::default_lan_peer(), &[1], 4, &alloc,
+                    PeerId(5), true, "", PeerStats::default_lan_peer(), &[1], 4, alloc,
                 ),
                 Err(StreamExecError::InvalidUrl)
             ));
@@ -3153,7 +3148,7 @@ mod tests {
                     "http://10.0.0.5:41729",
                     PeerStats::default_lan_peer(),
                     &peer_bloom,
-                    &alloc,
+                    alloc,
                 ),
                 "reg bloom peer",
             );
@@ -3162,7 +3157,7 @@ mod tests {
                 CapVec::new(),
                 move |v: CapVec<StreamAction>| v.drop_with(grant),
             );
-            let _ = must_ok(started.scheduler.plan_next_fetches(0, &mut *actions, &alloc), "plan");
+            let _ = must_ok(started.scheduler.plan_next_fetches(0, &mut *actions, alloc), "plan");
             for act in actions.as_slice() {
                 if let StreamAction::FetchChunkFrom { source, chunk_id, .. } = *act {
                     if chunk_id != 0 {
@@ -3184,8 +3179,7 @@ mod tests {
 
     fn run_p2p_dst_case(tape: &Tape, plant: SwarmPlant) -> Result<(), Broke> {
         let counting = Counting::new(TestHeap);
-        let res = with_brand(|brand| -> Result<(), Broke> {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        let res = BrandedAlloc::scope(&counting, |alloc| -> Result<(), Broke> {
             let erased = Erased::new(&counting);
             let grant = erased.handle();
             let chunk_n = usize::try_from(tape.int_in(4..=12, "chunk_n")).unwrap_or(4);
@@ -3212,19 +3206,19 @@ mod tests {
                     cap_digest(9),
                     att_digest(9),
                     64,
-                    &alloc,
+                    alloc,
                 )
                 .map_err(|_| oracle("pack failed"))?,
-                |b| b.free(&alloc),
+                |b| b.free(alloc),
             );
-            let hdr = verify_stream_header(bundle.header_bytes(), true, &alloc)
+            let hdr = verify_stream_header(bundle.header_bytes(), true, alloc)
                 .map_err(|_| oracle("verify hdr failed"))?;
             let origin_rtt = tape.int_in(20_000..=40_000, "origin_rtt_us");
             let slow_origin = PeerStats::new(10_000_000, origin_rtt, 8);
             let mut started = LinearGuard::new(
-                SwarmPeerScheduler::start_planted(hdr, |_| false, slow_origin, plant, &alloc)
+                SwarmPeerScheduler::start_planted(hdr, |_| false, slow_origin, plant, alloc)
                     .map_err(|_| oracle("start failed"))?,
-                |s| s.free(&alloc),
+                |s| s.free(alloc),
             );
 
             // Peer 1: fast LAN peer (200..=500 us RTT) holding all chunks.
@@ -3232,7 +3226,7 @@ mod tests {
             let fast_lan = PeerStats::new(1_000_000_000, lan_rtt, 8);
             started
                 .scheduler
-                .register_peer_full(PeerId(1), true, "http://10.0.0.1:41729", fast_lan, &alloc)
+                .register_peer_full(PeerId(1), true, "http://10.0.0.1:41729", fast_lan, alloc)
                 .map_err(|_| oracle("reg lan"))?;
 
             // Scenario selector: sudden silent LAN peer death mid-stream vs malicious peer vs normal race.
@@ -3247,7 +3241,7 @@ mod tests {
                         true,
                         "http://10.0.0.2:41729",
                         evil_stats,
-                        &alloc,
+                        alloc,
                     )
                     .map_err(|_| oracle("reg evil"))?;
             }
@@ -3273,7 +3267,7 @@ mod tests {
                 actions.clear();
                 let _ = started
                     .scheduler
-                    .plan_next_fetches(now_us, &mut *actions, &alloc)
+                    .plan_next_fetches(now_us, &mut *actions, alloc)
                     .map_err(|_| oracle("plan failed"))?;
                 for act in actions.as_slice() {
                     match *act {
@@ -3337,7 +3331,7 @@ mod tests {
                     actions.clear();
                     let _ = started
                         .scheduler
-                        .on_tick(now_us, &mut *actions, &alloc)
+                        .on_tick(now_us, &mut *actions, alloc)
                         .map_err(|_| oracle("on_tick failed"))?;
                     for act in actions.as_slice() {
                         match *act {
@@ -3406,7 +3400,7 @@ mod tests {
                         elapsed,
                         now_us,
                         &mut *actions,
-                        &alloc,
+                        alloc,
                     )
                     .map_err(|_| oracle("deliver failed"))?;
 

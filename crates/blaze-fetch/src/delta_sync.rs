@@ -451,10 +451,9 @@ pub(crate) fn bzwc01_payload_digest(payload_kind: u8, raw: &[u8]) -> [u8; 32] {
     hasher.finish().0
 }
 
-/// Validates a canonical `BZWC01` `CodeRecord` wire frame header (version, `Aarch64Code`/
-/// `X86_64Code` payload kind, codec method & architecture transform flags, zero reserved bytes,
-/// non-empty body for compressed non-zero payloads, and for `Method::Raw`, exact uncompressed
-/// length + inner BLAKE3 digest).
+/// Mirrors `blaze_format::wire_codec::inspect_code_frame` until this crate can add
+/// `blaze-format.workspace = true`. Nonempty compressed streams require full decoding
+/// to check stream termination and the inner payload digest.
 pub(crate) fn validate_bzwc01_frame(frame: &[u8]) -> Result<(), DeltaSyncError> {
     if frame.len() < BZWC01_HEADER_BYTES {
         return Err(DeltaSyncError::InvalidHeader);
@@ -495,11 +494,19 @@ pub(crate) fn validate_bzwc01_frame(frame: &[u8]) -> Result<(), DeltaSyncError> 
             if (flags & !allowed_flag) != 0 {
                 return Err(DeltaSyncError::InvalidHeader);
             }
-            if frame[16..24] != [0; 8] {
+            if frame[16..24] == [0; 8] {
+                // Only Rans4 accepts empty output, with no stream bytes.
+                if method == 4 || !body.is_empty() {
+                    return Err(DeltaSyncError::InvalidLength);
+                }
+                if !ct_eq(&bzwc01_payload_digest(kind, body), &frame[24..56]) {
+                    return Err(DeltaSyncError::InvalidDigest);
+                }
+            } else {
                 if body.is_empty() {
                     return Err(DeltaSyncError::InvalidLength);
                 }
-                if frame[24..56] == [0; 32] {
+                if ct_eq(&frame[24..56], &[0; 32]) {
                     return Err(DeltaSyncError::InvalidDigest);
                 }
             }
@@ -3019,6 +3026,23 @@ mod tests {
     #[test]
     fn the_oracle_catches_delta_sync_skip_singleflight_dedup() {
         blaze_sim::control(Config::cases(256), "none", "dedup", "duplicate pull escaped single flight", control_case);
+    }
+
+    #[test]
+    fn empty_code_streams_follow_the_wire_decoder() {
+        let mut frame = [0u8; BZWC01_HEADER_BYTES + 1];
+        frame[..6].copy_from_slice(&BZWC01_MAGIC);
+        frame[6] = 1;
+        frame[8] = 3;
+        frame[9] = 3;
+        frame[24..56].copy_from_slice(&bzwc01_payload_digest(3, &[]));
+        assert!(validate_bzwc01_frame(&frame[..56]).is_ok());
+        assert!(matches!(validate_bzwc01_frame(&frame), Err(DeltaSyncError::InvalidLength)));
+        frame[24] ^= 1;
+        assert!(matches!(validate_bzwc01_frame(&frame[..56]), Err(DeltaSyncError::InvalidDigest)));
+        frame[24] ^= 1;
+        frame[9] = 4;
+        assert!(matches!(validate_bzwc01_frame(&frame[..56]), Err(DeltaSyncError::InvalidLength)));
     }
 
     fn make_bzwc01_code_record(fn_id: u32, revision: u8, total_len: usize) -> Vec<u8>

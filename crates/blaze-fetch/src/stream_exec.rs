@@ -3497,7 +3497,7 @@ branded_drop!(BootStreamDecoder);
 #[cfg(test)]
 mod tests {
     use blaze_own::testing::{Counting, TestHeap};
-    use blaze_own::{BrandedAlloc, FixedVec, LinearGuard, with_brand};
+    use blaze_own::{BrandedAlloc, FixedVec, LinearGuard};
     use blaze_sim::{Broke, Config, Tape};
 
     use super::*;
@@ -3564,8 +3564,7 @@ mod tests {
     #[test]
     fn stream_exec_bzst01_startup_spine_priority_ordering() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             // 9 slots: 2 StartupSpine, 3 HotCore (out-of-order PGO weights), 4 ColdTail.
             let b0 = make_slot_bytes(1, 10, 64);
             let b1 = make_slot_bytes(1, 20, 64);
@@ -3607,11 +3606,11 @@ mod tests {
                         cap_digest(1),
                         att_digest(1),
                         64,
-                        &alloc,
+                        alloc,
                     ),
                     "pack bundle1",
                 ),
-                |b| b.free(&alloc),
+                |b| b.free(alloc),
             );
             let bundle2 = LinearGuard::new(
                 must_ok(
@@ -3625,11 +3624,11 @@ mod tests {
                         cap_digest(1),
                         att_digest(1),
                         64,
-                        &alloc,
+                        alloc,
                     ),
                     "pack bundle2",
                 ),
-                |b| b.free(&alloc),
+                |b| b.free(alloc),
             );
 
             // Deterministic output (rule 25): packing twice produces byte-identical BZST01 headers.
@@ -3647,10 +3646,10 @@ mod tests {
 
             let verified = LinearGuard::new(
                 must_ok(
-                    verify_stream_header(bundle1.header_bytes(), true, &alloc),
+                    verify_stream_header(bundle1.header_bytes(), true, alloc),
                     "verify header",
                 ),
-                |h| h.free(&alloc),
+                |h| h.free(alloc),
             );
             // Startup list order preserved: slot 20 -> chunk 0, slot 10 -> chunk 1.
             assert!(verified.chunk_for_slot(20) == Some(0));
@@ -3707,8 +3706,7 @@ mod tests {
     #[test]
     fn stream_exec_merkle_proof_verification_and_tampered_byte_refusal() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let erased = Erased::new(&counting);
             // Verify non-power-of-two chunk counts (1, 2, 3, 7, 13) all build and verify cleanly.
             for chunk_n in [1u32, 2, 3, 7, 13] {
@@ -3740,11 +3738,11 @@ mod tests {
                             cap_digest(2),
                             att_digest(2),
                             32,
-                            &alloc,
+                            alloc,
                         ),
                         "pack merkle bundle",
                     ),
-                    |b| b.free(&alloc),
+                    |b| b.free(alloc),
                 );
                 assert!(bundle.chunks().len() == usize::try_from(chunk_n).unwrap_or(0));
                 for c in bundle.chunks() {
@@ -3770,12 +3768,12 @@ mod tests {
 
                 // Tampered payload byte fed to StreamExecMachine must trigger SecurityRefusal and halt.
                 let hdr = must_ok(
-                    verify_stream_header(bundle.header_bytes(), true, &alloc),
+                    verify_stream_header(bundle.header_bytes(), true, alloc),
                     "verify header",
                 );
                 let mut start = LinearGuard::new(
-                    must_ok(StreamExecMachine::start(hdr, |_| false, &alloc), "start"),
-                    |s| s.free(&alloc),
+                    must_ok(StreamExecMachine::start(hdr, |_| false, alloc), "start"),
+                    |s| s.free(alloc),
                 );
                 let mut actions = LinearGuard::new(
                     CapVec::new(),
@@ -3792,7 +3790,7 @@ mod tests {
                         tampered.as_slice(),
                         None,
                         &mut actions,
-                        &alloc,
+                        alloc,
                     ),
                     "tampered chunk must fail",
                 );
@@ -3812,7 +3810,7 @@ mod tests {
                         bundle.chunk_bytes(0).expect("chunk 0"),
                         bundle.proof(0).expect("proof 0"),
                         &mut actions,
-                        &alloc,
+                        alloc,
                     ),
                     "halted machine must refuse",
                 );
@@ -3834,14 +3832,14 @@ mod tests {
                         cap_digest(3),
                         att_digest(3),
                         32,
-                        &alloc,
+                        alloc,
                     ),
                     "pack hdr bundle",
                 ),
-                |b| b.free(&alloc),
+                |b| b.free(alloc),
             );
             let err_unattested = must_err(
-                verify_stream_header(bundle.header_bytes(), false, &alloc).map(|header| header.free(&alloc)),
+                verify_stream_header(bundle.header_bytes(), false, alloc).map(|header| header.free(alloc)),
                 "unattested must be refused",
             );
             assert!(
@@ -3857,7 +3855,7 @@ mod tests {
             );
             bad_hdr.as_mut_slice()[76] ^= 0x01; // flip 1 bit in merkle_root
             let err_root = must_err(
-                verify_stream_header(bad_hdr.as_slice(), true, &alloc).map(|header| header.free(&alloc)),
+                verify_stream_header(bad_hdr.as_slice(), true, alloc).map(|header| header.free(alloc)),
                 "tampered root must be refused",
             );
             assert!(
@@ -3871,8 +3869,7 @@ mod tests {
     #[test]
     fn stream_exec_launch_main_now_after_2_of_64_startup_chunks() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let erased = Erased::new(&counting);
             let mut bufs = [SlotBytes::EMPTY; 64];
             let mut i = 0usize;
@@ -3912,23 +3909,23 @@ mod tests {
                         cap_digest(4),
                         att_digest(4),
                         64,
-                        &alloc,
+                        alloc,
                     ),
                     "pack 64-chunk bundle",
                 ),
-                |b| b.free(&alloc),
+                |b| b.free(alloc),
             );
             assert!(bundle.chunks().len() == 64);
             assert!(bundle.startup_bytes() == 128);
             assert!(bundle.total_bytes() == 64 * 64);
 
             let hdr = must_ok(
-                verify_stream_header(bundle.header_bytes(), true, &alloc),
+                verify_stream_header(bundle.header_bytes(), true, alloc),
                 "verify 64-chunk header",
             );
             let mut start = LinearGuard::new(
-                must_ok(StreamExecMachine::start(hdr, |_| false, &alloc), "start 64-chunk"),
-                |s| s.free(&alloc),
+                must_ok(StreamExecMachine::start(hdr, |_| false, alloc), "start 64-chunk"),
+                |s| s.free(alloc),
             );
             assert!(start.launch_mode == LaunchMode::StreamingStartup);
             assert!(!start.machine.is_launched());
@@ -3953,7 +3950,7 @@ mod tests {
                     bundle.chunk_bytes(0).expect("chunk 0"),
                     None,
                     &mut actions,
-                    &alloc,
+                    alloc,
                 ),
                 "chunk 0",
             );
@@ -3968,7 +3965,7 @@ mod tests {
                     bundle.chunk_bytes(1).expect("chunk 1"),
                     bundle.proof(1).expect("proof 1"),
                     &mut actions,
-                    &alloc,
+                    alloc,
                 ),
                 "chunk 1",
             );
@@ -3991,7 +3988,7 @@ mod tests {
                         bundle.chunk_bytes(cid).expect("chunk"),
                         bundle.proof(cid).expect("proof"),
                         &mut actions,
-                        &alloc,
+                        alloc,
                     ),
                     "bg chunk",
                 );
@@ -4024,39 +4021,38 @@ mod tests {
     #[test]
     fn stream_exec_sink_failure_never_commits_a_partial_launch() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let payload = [SlotPayload { slot_id: 42, bytes: b"main", shared_dep: false }];
             let bundle = LinearGuard::new(
                 must_ok(
                     pack_stream_bundle(
                         "sink-pkg", "sink-bin", TEST_TARGET, &payload, &[42], &[],
-                        cap_digest(1), att_digest(1), &alloc,
+                        cap_digest(1), att_digest(1), alloc,
                     ),
                     "pack startup slot",
                 ),
-                |b| b.free(&alloc),
+                |b| b.free(alloc),
             );
             // Fail on map, wake, then launch.
             for accepted in 0usize..3 {
                 let header = must_ok(
-                    verify_stream_header(bundle.header_bytes(), true, &alloc),
+                    verify_stream_header(bundle.header_bytes(), true, alloc),
                     "verify startup header",
                 );
                 let mut start = LinearGuard::new(
-                    must_ok(StreamExecMachine::start(header, |_| false, &alloc), "start"),
-                    |s| s.free(&alloc),
+                    must_ok(StreamExecMachine::start(header, |_| false, alloc), "start"),
+                    |s| s.free(alloc),
                 );
                 let machine = &mut start.machine;
                 assert!(matches!(
-                    machine.on_lazy_slot_fault(42, &alloc),
+                    machine.on_lazy_slot_fault(42, alloc),
                     Ok(FaultResolution::PreemptAndPark { .. })
                 ));
                 let mut sink = FailAfter(accepted);
                 assert!(matches!(
                     machine.on_chunk_received(
                         0, bundle.chunk_bytes(0).expect("startup"), bundle.proof(0),
-                        &mut sink, &alloc,
+                        &mut sink, alloc,
                     ),
                     Err(StreamExecError::AllocFailure)
                 ));
@@ -4066,7 +4062,7 @@ mod tests {
                 assert!(machine.parked_slot_count() == 1);
                 assert!(machine.chunk_state(0) == Some(ChunkState::RangeInFlight));
                 assert!(matches!(
-                    machine.on_lazy_slot_fault(42, &alloc),
+                    machine.on_lazy_slot_fault(42, alloc),
                     Err(StreamExecError::MachineHalted)
                 ));
             }
@@ -4078,8 +4074,7 @@ mod tests {
     fn stream_exec_lazy_slot_cold_preemption_and_dedup() {
         let counting = Counting::new(TestHeap);
         let failing = blaze_own::testing::FailAt::never(&counting);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&failing, brand);
+        BrandedAlloc::scope(&failing, |alloc| {
             let erased = Erased::new(&failing);
             // 64 chunks, 2 slots packed into each 64-byte chunk (128 slots total).
             let mut bufs = [SlotBytes::EMPTY; 128];
@@ -4111,21 +4106,21 @@ mod tests {
                         cap_digest(5),
                         att_digest(5),
                         64,
-                        &alloc,
+                        alloc,
                     ),
                     "pack preempt bundle",
                 ),
-                |b| b.free(&alloc),
+                |b| b.free(alloc),
             );
             assert!(bundle.chunks().len() == 64);
 
             let hdr = must_ok(
-                verify_stream_header(bundle.header_bytes(), true, &alloc),
+                verify_stream_header(bundle.header_bytes(), true, alloc),
                 "verify preempt header",
             );
             let mut start = LinearGuard::new(
-                must_ok(StreamExecMachine::start(hdr, |_| false, &alloc), "start preempt"),
-                |s| s.free(&alloc),
+                must_ok(StreamExecMachine::start(hdr, |_| false, alloc), "start preempt"),
+                |s| s.free(alloc),
             );
             let mut actions = LinearGuard::new(
                 CapVec::new(),
@@ -4140,7 +4135,7 @@ mod tests {
                         bundle.chunk_bytes(cid).expect("seq chunk"),
                         bundle.proof(cid).expect("seq proof"),
                         &mut actions,
-                        &alloc,
+                        alloc,
                     ),
                     "seq chunk",
                 );
@@ -4156,14 +4151,14 @@ mod tests {
 
             failing.fail_at(failing.seen());
             assert!(matches!(
-                start.machine.on_lazy_slot_fault(slot_a, &alloc),
+                start.machine.on_lazy_slot_fault(slot_a, alloc),
                 Err(StreamExecError::AllocFailure)
             ));
             assert!(start.machine.chunk_state(55) == Some(ChunkState::Missing));
             assert!(start.machine.parked_slot_count() == 0);
 
             let res_a = must_ok(
-                start.machine.on_lazy_slot_fault(slot_a, &alloc),
+                start.machine.on_lazy_slot_fault(slot_a, alloc),
                 "fault slot_a",
             );
             assert!(
@@ -4179,12 +4174,12 @@ mod tests {
 
             // Second concurrent fault on slot_b in same Chunk 55 deduplicates (no 2nd Range fetch!).
             let res_b = must_ok(
-                start.machine.on_lazy_slot_fault(slot_b, &alloc),
+                start.machine.on_lazy_slot_fault(slot_b, alloc),
                 "fault slot_b",
             );
             assert!(res_b == FaultResolution::ParkedWaitingInFlight { chunk_id: 55 });
             assert!(matches!(
-                start.machine.on_lazy_slot_fault(slot_b, &alloc),
+                start.machine.on_lazy_slot_fault(slot_b, alloc),
                 Ok(FaultResolution::ParkedWaitingInFlight { chunk_id: 55 })
             ));
             assert!(start.machine.parked_slot_count() == 2);
@@ -4197,7 +4192,7 @@ mod tests {
                     bundle.chunk_bytes(55).expect("chunk 55"),
                     bundle.proof(55).expect("proof 55"),
                     &mut actions,
-                    &alloc,
+                    alloc,
                 ),
                 "deliver chunk 55",
             );
@@ -4218,7 +4213,7 @@ mod tests {
 
             // Subsequent fault on slot_a is immediately AlreadyMapped.
             assert!(
-                must_ok(start.machine.on_lazy_slot_fault(slot_a, &alloc), "after map")
+                must_ok(start.machine.on_lazy_slot_fault(slot_a, alloc), "after map")
                     == FaultResolution::AlreadyMapped { chunk_id: 55 }
             );
 
@@ -4231,7 +4226,7 @@ mod tests {
                     bundle.chunk_bytes(55).expect("dup chunk 55"),
                     bundle.proof(55).expect("dup proof 55"),
                     &mut actions,
-                    &alloc,
+                    alloc,
                 ),
                 "duplicate chunk 55",
             );
@@ -4244,8 +4239,7 @@ mod tests {
     #[test]
     fn stream_exec_second_run_zero_byte_direct_mmap_launch() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let erased = Erased::new(&counting);
             let mut bufs = [SlotBytes::EMPTY; 16];
             let mut i = 0usize;
@@ -4275,11 +4269,11 @@ mod tests {
                         cap_digest(6),
                         att_digest(6),
                         64,
-                        &alloc,
+                        alloc,
                     ),
                     "pack cached bundle",
                 ),
-                |b| b.free(&alloc),
+                |b| b.free(alloc),
             );
 
             // Simulated ~/.blaze/store keyed by BLAKE3 chunk digest.
@@ -4290,12 +4284,12 @@ mod tests {
 
             // 1st run: cold store -> downloads all chunks and populates local_store.
             let hdr1 = must_ok(
-                verify_stream_header(bundle.header_bytes(), true, &alloc),
+                verify_stream_header(bundle.header_bytes(), true, alloc),
                 "verify run 1",
             );
             let mut run1 = LinearGuard::new(
-                must_ok(StreamExecMachine::start(hdr1, |_| false, &alloc), "start run 1"),
-                |s| s.free(&alloc),
+                must_ok(StreamExecMachine::start(hdr1, |_| false, alloc), "start run 1"),
+                |s| s.free(alloc),
             );
             let mut actions = LinearGuard::new(
                 CapVec::new(),
@@ -4308,7 +4302,7 @@ mod tests {
                         bundle.chunk_bytes(c.chunk_id).expect("chunk"),
                         bundle.proof(c.chunk_id).expect("proof"),
                         &mut actions,
-                        &alloc,
+                        alloc,
                     ),
                     "run 1 chunk",
                 );
@@ -4318,7 +4312,7 @@ mod tests {
 
             // 2nd run: 100% local CAS hit -> 0 bytes downloaded, instant DirectMmap launch!
             let hdr2 = must_ok(
-                verify_stream_header(bundle.header_bytes(), true, &alloc),
+                verify_stream_header(bundle.header_bytes(), true, alloc),
                 "verify run 2",
             );
             let mut run2 = LinearGuard::new(
@@ -4326,11 +4320,11 @@ mod tests {
                     StreamExecMachine::start(
                         hdr2,
                         |digest| local_store.as_slice().iter().any(|d| ct_eq_32(d, digest)),
-                        &alloc,
+                        alloc,
                     ),
                     "start run 2",
                 ),
-                |s| s.free(&alloc),
+                |s| s.free(alloc),
             );
             assert!(run2.launch_mode == LaunchMode::DirectMmap);
             assert!(run2.machine.is_launched());
@@ -4346,7 +4340,7 @@ mod tests {
             ));
             for sid in 0u32..16u32 {
                 assert!(matches!(
-                    must_ok(run2.machine.on_lazy_slot_fault(sid, &alloc), "fault cached slot"),
+                    must_ok(run2.machine.on_lazy_slot_fault(sid, alloc), "fault cached slot"),
                     FaultResolution::AlreadyMapped { .. }
                 ));
             }
@@ -4357,8 +4351,7 @@ mod tests {
     #[test]
     fn stream_exec_monorepo_10_binary_isolation_and_shared_dep_dedup() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let erased = Erased::new(&counting);
 
             // 4 shared std/bstd/workspace slots common to all 10 monorepo binaries.
@@ -4370,15 +4363,15 @@ mod tests {
             ];
             let shared_total_bytes = 4u64 * 64u64;
 
-            let mut index = LinearGuard::new(MonorepoIndex::new(), |idx| idx.free(&alloc));
+            let mut index = LinearGuard::new(MonorepoIndex::new(), |idx| idx.free(alloc));
             let mut bundle3_guard = LinearGuard::new(None::<StreamBundle<'_>>, |opt| {
                 if let Some(b) = opt {
-                    b.free(&alloc);
+                    b.free(alloc);
                 }
             });
             let mut bundle7_guard = LinearGuard::new(None::<StreamBundle<'_>>, |opt| {
                 if let Some(b) = opt {
-                    b.free(&alloc);
+                    b.free(alloc);
                 }
             });
 
@@ -4418,20 +4411,20 @@ mod tests {
                         cap_digest(bidx + 10),
                         att_digest(bidx + 10),
                         64,
-                        &alloc,
+                        alloc,
                     ),
                     "pack monorepo binary",
                 );
-                let bundle = LinearGuard::new(bundle, |b| b.free(&alloc));
+                let bundle = LinearGuard::new(bundle, |b| b.free(alloc));
                 let bref = must_ok(bundle.binary_ref(url.as_str()), "binary ref");
                 must_ok(
-                    index.register(pkg_name.as_str(), bin_name.as_str(), TEST_TARGET, bref, &alloc),
+                    index.register(pkg_name.as_str(), bin_name.as_str(), TEST_TARGET, bref, alloc),
                     "register binary",
                 );
                 if bidx == 3 || bidx == 7 {
                     let slot = if bidx == 3 { &mut *bundle3_guard } else { &mut *bundle7_guard };
                     if let Some(old) = blaze_own::replace_linear(slot, Some(LinearGuard::dismiss(bundle))) {
-                        old.free(&alloc);
+                        old.free(alloc);
                     }
                 }
             }
@@ -4445,8 +4438,8 @@ mod tests {
 
             // 1. Run bin_3: plan fetches ONLY pkg_3/bin_3 (0 bytes from the other 9 binaries!).
             let plan3 = LinearGuard::new(
-                must_ok(index.plan_fetch("pkg_3", "bin_3", TEST_TARGET, &alloc), "plan bin_3"),
-                |p| p.free(&alloc),
+                must_ok(index.plan_fetch("pkg_3", "bin_3", TEST_TARGET, alloc), "plan bin_3"),
+                |p| p.free(alloc),
             );
             assert!(plan3.len() == 1);
             assert!(plan3.targets()[0].key.package.as_str() == "pkg_3");
@@ -4461,12 +4454,12 @@ mod tests {
 
             let bundle3 = bundle3_guard.as_ref().expect("bundle3");
             let hdr3 = must_ok(
-                verify_stream_header(bundle3.header_bytes(), true, &alloc),
+                verify_stream_header(bundle3.header_bytes(), true, alloc),
                 "verify bin_3",
             );
             let mut run3 = LinearGuard::new(
-                must_ok(StreamExecMachine::start(hdr3, |_| false, &alloc), "start bin_3"),
-                |s| s.free(&alloc),
+                must_ok(StreamExecMachine::start(hdr3, |_| false, alloc), "start bin_3"),
+                |s| s.free(alloc),
             );
             let mut actions = LinearGuard::new(
                 CapVec::new(),
@@ -4479,7 +4472,7 @@ mod tests {
                         bundle3.chunk_bytes(c.chunk_id).expect("bin_3 chunk"),
                         bundle3.proof(c.chunk_id).expect("bin_3 proof"),
                         &mut actions,
-                        &alloc,
+                        alloc,
                     ),
                     "bin_3 recv",
                 );
@@ -4490,15 +4483,15 @@ mod tests {
             // 2. Run bin_7 afterward: 0 bytes from sibling binaries AND 100% of shared std/bstd
             // chunks reused from ~/.blaze/store!
             let plan7 = LinearGuard::new(
-                must_ok(index.plan_fetch("pkg_7", "bin_7", TEST_TARGET, &alloc), "plan bin_7"),
-                |p| p.free(&alloc),
+                must_ok(index.plan_fetch("pkg_7", "bin_7", TEST_TARGET, alloc), "plan bin_7"),
+                |p| p.free(alloc),
             );
             assert!(plan7.len() == 1);
             assert!(plan7.targets()[0].key.bin.as_str() == "bin_7");
 
             let bundle7 = bundle7_guard.as_ref().expect("bundle7");
             let hdr7 = must_ok(
-                verify_stream_header(bundle7.header_bytes(), true, &alloc),
+                verify_stream_header(bundle7.header_bytes(), true, alloc),
                 "verify bin_7",
             );
             let mut run7 = LinearGuard::new(
@@ -4506,11 +4499,11 @@ mod tests {
                     StreamExecMachine::start(
                         hdr7,
                         |digest| local_store.as_slice().iter().any(|d| ct_eq_32(d, digest)),
-                        &alloc,
+                        alloc,
                     ),
                     "start bin_7",
                 ),
-                |s| s.free(&alloc),
+                |s| s.free(alloc),
             );
             // All 4 shared chunks (256 B) hit local store; ONLY bin_7's 3 unique chunks (192 B) download!
             assert!(run7.machine.bytes_from_local_store() == shared_total_bytes);
@@ -4524,7 +4517,7 @@ mod tests {
                             bundle7.chunk_bytes(c.chunk_id).expect("bin_7 unique chunk"),
                             bundle7.proof(c.chunk_id).expect("bin_7 unique proof"),
                             &mut actions,
-                            &alloc,
+                            alloc,
                         ),
                         "bin_7 recv",
                     );
@@ -4539,8 +4532,7 @@ mod tests {
     #[test]
     fn stream_exec_full_64kib_chunks_and_blaze_text_formatting() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let erased = Erased::new(&counting);
             let mut big_a = LinearGuard::new(
                 must_ok(with alloc = erased.handle() { CapVec::try_from_elem(0xABu8, 64 * 1024) }, "big_a"),
@@ -4566,11 +4558,11 @@ mod tests {
                         &[PgoSlotWeight { slot_id: 2, weight: 10 }],
                         cap_digest(7),
                         att_digest(7),
-                        &alloc,
+                        alloc,
                     ),
                     "pack 64KiB bundle",
                 ),
-                |b| b.free(&alloc),
+                |b| b.free(alloc),
             );
             assert!(bundle.chunks().len() == 2);
             assert!(bundle.chunks()[0].byte_len == STREAM_CHUNK_SIZE);
@@ -4599,8 +4591,7 @@ mod tests {
 
     fn run_stream_exec_dst_case(tape: &Tape, plant: StreamExecPlant) -> Result<(), Broke> {
         let counting = Counting::new(TestHeap);
-        let outcome = with_brand(|brand| -> Result<(), Broke> {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        let outcome = BrandedAlloc::scope(&counting, |alloc| -> Result<(), Broke> {
             let erased = Erased::new(&counting);
 
             // Draw monorepo geometry: 2..=5 binaries, target index, 1..=3 shared slots, 2..=6 unique slots.
@@ -4623,10 +4614,10 @@ mod tests {
                 s += 1;
             }
 
-            let mut index = LinearGuard::new(MonorepoIndex::new(), |idx| idx.free(&alloc));
+            let mut index = LinearGuard::new(MonorepoIndex::new(), |idx| idx.free(alloc));
             let mut target_bundle_guard = LinearGuard::new(None::<StreamBundle<'_>>, |opt| {
                 if let Some(b) = opt {
-                    b.free(&alloc);
+                    b.free(alloc);
                 }
             });
 
@@ -4692,23 +4683,23 @@ mod tests {
                         cap_digest(btag.wrapping_add(1)),
                         att_digest(btag.wrapping_add(1)),
                         48,
-                        &alloc,
+                        alloc,
                     )
                     .map_err(|_| oracle("pack_stream_bundle failed on valid DST input"))?,
-                    |b| b.free(&alloc),
+                    |b| b.free(alloc),
                 );
                 let bref = bundle
                     .binary_ref(url.as_str())
                     .map_err(|_| oracle("binary_ref failed"))?;
                 index
-                    .register(pkg.as_str(), bin.as_str(), TEST_TARGET, bref, &alloc)
+                    .register(pkg.as_str(), bin.as_str(), TEST_TARGET, bref, alloc)
                     .map_err(|_| oracle("MonorepoIndex::register failed"))?;
                 if bidx == target_idx {
                     if let Some(old) = blaze_own::replace_linear(
                         &mut *target_bundle_guard,
                         Some(LinearGuard::dismiss(bundle)),
                     ) {
-                        old.free(&alloc);
+                        old.free(alloc);
                     }
                 } else {
                     drop(bundle);
@@ -4726,10 +4717,10 @@ mod tests {
                         target_bundle.bin(),
                         TEST_TARGET,
                         plant,
-                        &alloc,
+                        alloc,
                     )
                     .map_err(|_| oracle("plan_fetch failed"))?,
-                |p| p.free(&alloc),
+                |p| p.free(alloc),
             );
             let mut sibling_bytes_downloaded = 0u64;
             for entry in plan.targets() {
@@ -4749,12 +4740,12 @@ mod tests {
                 target_bundle.header_bytes(),
                 attestation_ok,
                 plant,
-                &alloc,
+                alloc,
             );
             let verified_hdr = LinearGuard::new(
                 match (attestation_ok, hdr_res) {
                     (false, Ok(bad_hdr)) => {
-                        bad_hdr.free(&alloc);
+                        bad_hdr.free(alloc);
                         return Err(oracle("unattested BZST01 header was accepted"));
                     }
                     (false, Err(StreamExecError::SecurityRefusal(_))) => {
@@ -4769,7 +4760,7 @@ mod tests {
                     }
                     (true, Ok(h)) => h,
                 },
-                |h| h.free(&alloc),
+                |h| h.free(alloc),
             );
 
             let chunk_count = usize::try_from(verified_hdr.chunk_count()).unwrap_or(0);
@@ -4828,10 +4819,10 @@ mod tests {
                     LinearGuard::dismiss(verified_hdr),
                     |digest| pre_digests.as_slice().iter().any(|d| ct_eq_32(d, digest)),
                     plant,
-                    &alloc,
+                    alloc,
                 )
                 .map_err(|_| oracle("StreamExecMachine::start failed"))?,
-                |s| s.free(&alloc),
+                |s| s.free(alloc),
             );
 
             // Validate initial start actions against oracle invariants (a) and (b).
@@ -4933,7 +4924,7 @@ mod tests {
                     let sid = start.machine.header().slot_map()[sidx].slot_id;
                     let res = start
                         .machine
-                        .on_lazy_slot_fault(sid, &alloc)
+                        .on_lazy_slot_fault(sid, alloc)
                         .map_err(|_| oracle("on_lazy_slot_fault failed on valid slot"))?;
                     with alloc = erased.handle() { faulted_slots.try_push(sid) }
                         .map_err(|_| oracle("push faulted_slot"))?;
@@ -4985,7 +4976,7 @@ mod tests {
                             orig_bytes,
                             &bad_proof,
                             &mut actions,
-                            &alloc,
+                            alloc,
                         )
                     } else {
                         let mut bad_bytes = FixedVec::<u8, 128>::new();
@@ -4998,7 +4989,7 @@ mod tests {
                             bad_bytes.as_slice(),
                             &orig_proof,
                             &mut actions,
-                            &alloc,
+                            alloc,
                         )
                     };
                     match res {
@@ -5022,7 +5013,7 @@ mod tests {
                     let was_mapped = oracle_mapped.as_slice()[ci];
                     start
                         .machine
-                        .on_chunk_received(cid, orig_bytes, &orig_proof, &mut actions, &alloc)
+                        .on_chunk_received(cid, orig_bytes, &orig_proof, &mut actions, alloc)
                         .map_err(|_| oracle("honest chunk with valid Merkle proof was rejected"))?;
                     if !was_mapped {
                         oracle_verified.as_mut_slice()[ci] = true;
@@ -5077,7 +5068,7 @@ mod tests {
                 for &sid in faulted_slots.as_slice() {
                     let after = start
                         .machine
-                        .on_lazy_slot_fault(sid, &alloc)
+                        .on_lazy_slot_fault(sid, alloc)
                         .map_err(|_| oracle("post-completion slot lookup failed"))?;
                     if !matches!(after, FaultResolution::AlreadyMapped { .. }) {
                         return Err(oracle("faulted slot did not resolve to AlreadyMapped"));
@@ -5180,8 +5171,7 @@ mod tests {
     #[test]
     fn bzbt01_single_flight_incremental_decode_launches_before_eof_and_refuses_bad_magic() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let erased = Erased::new(&counting);
             let s0 = make_slot_bytes(71, 0, 64);
             let s1 = make_slot_bytes(71, 1, 64);
@@ -5205,11 +5195,11 @@ mod tests {
                         cap_digest(71),
                         att_digest(71),
                         64,
-                        &alloc,
+                        alloc,
                     ),
                     "pack",
                 ),
-                |b| b.free(&alloc),
+                |b| b.free(alloc),
             );
             let att_json = br#"{"predicateType":"https://slsa.dev/provenance/v1"}"#;
             let wire = LinearGuard::new(
@@ -5219,10 +5209,10 @@ mod tests {
             assert!(wire.as_slice().starts_with(&BOOT_STREAM_MAGIC));
 
             // Feed 17 bytes at a time (arbitrary TCP/QUIC packet boundaries) with zero full-buffer barrier!
-            let mut dec = LinearGuard::new(BootStreamDecoder::new(), |d| d.free(&alloc));
+            let mut dec = LinearGuard::new(BootStreamDecoder::new(), |d| d.free(alloc));
             let mut machine_guard = LinearGuard::new(None::<StreamExecMachine<'_>>, |opt| {
                 if let Some(m) = opt {
-                    m.free(&alloc);
+                    m.free(alloc);
                 }
             });
             let mut actions = LinearGuard::new(
@@ -5236,18 +5226,18 @@ mod tests {
             let mut off = 0usize;
             while off < wire.len() {
                 let end = (off + 17).min(wire.len());
-                must_ok(dec.push_bytes(&wire.as_slice()[off..end], &alloc), "push slice");
+                must_ok(dec.push_bytes(&wire.as_slice()[off..end], alloc), "push slice");
                 off = end;
                 while let Some(ev) = must_ok(dec.next_event(), "next_event") {
                     match ev {
                         BootStreamEvent::HeaderAndAttestation { header_bytes, attestation_json } => {
                             assert!(attestation_json == att_json);
                             let verified = must_ok(
-                                verify_stream_header(header_bytes, true, &alloc),
+                                verify_stream_header(header_bytes, true, alloc),
                                 "verify bzst01 header",
                             );
                             let started = must_ok(
-                                StreamExecMachine::start(verified, |_| false, &alloc),
+                                StreamExecMachine::start(verified, |_| false, alloc),
                                 "start machine",
                             );
                             let StartOutcome { machine, actions: start_acts, .. } = started;
@@ -5255,7 +5245,7 @@ mod tests {
                             if let Some(old) =
                                 blaze_own::replace_linear(&mut *machine_guard, Some(machine))
                             {
-                                old.free(&alloc);
+                                old.free(alloc);
                             }
                         }
                         BootStreamEvent::Chunk { chunk_id, proof, payload } => {
@@ -5265,7 +5255,7 @@ mod tests {
                             };
                             actions.clear();
                             must_ok(
-                                m.on_chunk_received(chunk_id, payload, &proof, &mut actions, &alloc),
+                                m.on_chunk_received(chunk_id, payload, &proof, &mut actions, alloc),
                                 "verify chunk",
                             );
                             if launched_at_byte.is_none() && m.is_launched() {
@@ -5289,8 +5279,8 @@ mod tests {
             assert!(machine_guard.as_ref().is_some_and(StreamExecMachine::is_complete));
 
             // Bad magic MUST fail immediately.
-            let mut bad_dec = LinearGuard::new(BootStreamDecoder::new(), |d| d.free(&alloc));
-            must_ok(bad_dec.push_bytes(b"BADMAG\x01\x00\x00\x00", &alloc), "push bad");
+            let mut bad_dec = LinearGuard::new(BootStreamDecoder::new(), |d| d.free(alloc));
+            must_ok(bad_dec.push_bytes(b"BADMAG\x01\x00\x00\x00", alloc), "push bad");
             assert!(matches!(bad_dec.next_event(), Err(StreamExecError::InvalidHeader)));
             assert!(bad_dec.has_failed());
         });
@@ -5300,8 +5290,7 @@ mod tests {
     #[test]
     fn pgo_ordered_spine_launches_main_in_one_rtt_vs_scattered_range_stalls() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
+        BrandedAlloc::scope(&counting, |alloc| {
             let erased = Erased::new(&counting);
             // 24 lazy CodeRecord slots (64 B each). 6 slots form the startup call graph
             // mixing shared_dep and local functions, fed in scrambled input order.
@@ -5362,18 +5351,18 @@ mod tests {
                             attestation_digest: att_digest(88),
                             max_chunk_bytes: 64,
                         },
-                        &alloc,
+                        alloc,
                     ),
                     "pack pgo spine",
                 ),
-                |b| b.free(&alloc),
+                |b| b.free(alloc),
             );
 
             let pgo_hdr = must_ok(
-                verify_stream_header(pgo_bundle.header_bytes(), true, &alloc),
+                verify_stream_header(pgo_bundle.header_bytes(), true, alloc),
                 "verify pgo hdr",
             );
-            let pgo_hdr = LinearGuard::new(pgo_hdr, |header| header.free(&alloc));
+            let pgo_hdr = LinearGuard::new(pgo_hdr, |header| header.free(alloc));
             let spine_range = must_ok(
                 PgoSpinePlanner::verify_contiguous_offset_zero(&pgo_hdr),
                 "contiguous offset-0 spine",
@@ -5393,10 +5382,10 @@ mod tests {
             // contiguous StartupSpine prefix [0, startup_bytes) in 1 RTT!
             let mut pgo_run = LinearGuard::new(
                 must_ok(
-                    StreamExecMachine::start(LinearGuard::dismiss(pgo_hdr), |_| false, &alloc),
+                    StreamExecMachine::start(LinearGuard::dismiss(pgo_hdr), |_| false, alloc),
                     "start pgo run",
                 ),
-                |s| s.free(&alloc),
+                |s| s.free(alloc),
             );
             assert!(pgo_run.machine.startup_spine_byte_range() == Ok(spine_range));
             assert!(pgo_run.actions.len() == 1);
@@ -5422,7 +5411,7 @@ mod tests {
                         pgo_bundle.chunk_bytes(cid).expect("pgo chunk"),
                         pgo_bundle.proof(cid).expect("pgo proof"),
                         &mut pgo_actions,
-                        &alloc,
+                        alloc,
                     ),
                     "pgo seq chunk",
                 );
@@ -5432,7 +5421,7 @@ mod tests {
             // Walk the entire startup call graph: ZERO PriorityRangeFetch stalls!
             let mut pgo_range_stalls = 0u32;
             for &sid in &expected_startup_call_graph {
-                match must_ok(pgo_run.machine.on_lazy_slot_fault(sid, &alloc), "pgo fault") {
+                match must_ok(pgo_run.machine.on_lazy_slot_fault(sid, alloc), "pgo fault") {
                     FaultResolution::AlreadyMapped { .. } => {}
                     FaultResolution::PreemptAndPark { .. }
                     | FaultResolution::ParkedWaitingInFlight { .. } => {
@@ -5459,19 +5448,19 @@ mod tests {
                         cap_digest(88),
                         att_digest(88),
                         64,
-                        &alloc,
+                        alloc,
                     ),
                     "pack scattered",
                 ),
-                |b| b.free(&alloc),
+                |b| b.free(alloc),
             );
             let scat_hdr = must_ok(
-                verify_stream_header(scattered_bundle.header_bytes(), true, &alloc),
+                verify_stream_header(scattered_bundle.header_bytes(), true, alloc),
                 "verify scat hdr",
             );
             let mut scat_run = LinearGuard::new(
-                must_ok(StreamExecMachine::start(scat_hdr, |_| false, &alloc), "start scat run"),
-                |s| s.free(&alloc),
+                must_ok(StreamExecMachine::start(scat_hdr, |_| false, alloc), "start scat run"),
+                |s| s.free(alloc),
             );
             // RTT 1 delivers only chunk 0 (offset-0 stub = slot 19).
             let mut scat_rtts_to_launch_main = 1u32;
@@ -5483,13 +5472,13 @@ mod tests {
                     scattered_bundle.chunk_bytes(0).expect("scat chunk 0"),
                     scattered_bundle.proof(0).expect("scat proof 0"),
                     &mut pgo_actions,
-                    &alloc,
+                    alloc,
                 ),
                 "scat chunk 0",
             );
             // Executing the exact same startup call graph stalls on every scattered ColdTail slot!
             for &sid in &expected_startup_call_graph {
-                match must_ok(scat_run.machine.on_lazy_slot_fault(sid, &alloc), "scat fault") {
+                match must_ok(scat_run.machine.on_lazy_slot_fault(sid, alloc), "scat fault") {
                     FaultResolution::AlreadyMapped { .. } => {}
                     FaultResolution::PreemptAndPark {
                         action: StreamAction::PriorityRangeFetch { chunk_id, .. },
@@ -5503,7 +5492,7 @@ mod tests {
                                 scattered_bundle.chunk_bytes(chunk_id).expect("scat range chunk"),
                                 scattered_bundle.proof(chunk_id).expect("scat range proof"),
                                 &mut pgo_actions,
-                                &alloc,
+                                alloc,
                             ),
                             "scat range reply",
                         );
