@@ -928,7 +928,14 @@ pub(crate) unsafe fn discard(
 
 /// Discards whole host pages inside `slice` back to the OS so subsequent reads fault in fresh
 /// zero pages (leaving untouched pages unallocated), and zeroes any unaligned head/tail bytes.
-pub(crate) fn decommit_zeroed(slice: &mut [u8]) -> Result<(), i32> {
+///
+/// # Safety
+///
+/// As for [`crate::decommit_zeroed`], the caller must exclusively own every whole host
+/// page in `slice` in a private anonymous `PROT_READ | PROT_WRITE` mapping. Exclude stack,
+/// static, file-backed and shared pages, and any allocator-managed pages whose discard
+/// or `MAP_FIXED` replacement would violate Rust or allocator invariants.
+pub(crate) unsafe fn decommit_zeroed(slice: &mut [u8]) -> Result<(), i32> {
     if slice.is_empty() {
         return Ok(());
     }

@@ -154,7 +154,7 @@ pub struct ChunkBump {
     chunk_count: Cell<usize>,
     /// Total live non-zero-sized allocations (sub-chunk + oversized).
     live_allocs: Cell<usize>,
-    /// Total requested bytes across all live allocations.
+    /// Live sub-chunk requests plus the full class sizes of live oversized blocks.
     live_bytes: Cell<usize>,
     /// Subsystem tag passed to [`chunks::take`]/[`chunks::give`] and oversized [`Kept`].
     tag: Tag,
@@ -208,10 +208,19 @@ impl ChunkBump {
         self.live_allocs.get()
     }
 
-    /// Total requested bytes across all live allocations.
+    /// Live bytes, counting requested sizes for sub-chunk allocations and the full
+    /// returned class size for oversized allocations, including spare capacity.
     #[inline]
     pub fn live_bytes(&self) -> usize {
         self.live_bytes.get()
+    }
+
+    #[inline]
+    fn replace_oversized_bytes(&self, old: Layout, new_len: usize) {
+        // Any fitting old layout selects the same class, even if its size differs
+        // from the original request.
+        let held = Kept::held(old).unwrap_or(old.size());
+        self.live_bytes.set(self.live_bytes.get().saturating_sub(held) + new_len);
     }
 
     #[inline]
@@ -384,17 +393,17 @@ impl ChunkBump {
         // If `self.active` is an empty (`live == 0`) sibling sub-chunk of this same 2 MiB chunk
         // and reclaiming `sub_idx` leaves all other 31 sub-chunks free, release `self.active` too
         // so the whole 2 MiB chunk returns immediately to `chunks::give`.
-        if new_mask != u32::MAX
-            && let Some(active_ptr) = self.active.get()
-        {
-            // SAFETY: `active_ptr` is `self`'s live active `SubChunkHeader`.
-            let active = unsafe { active_ptr.as_ref() };
-            if active.chunk == meta_ptr
-                && active.live.get() == 0
-                && (new_mask | (1u32 << active.sub_idx)) == u32::MAX
-            {
-                self.active.set(None);
-                new_mask = u32::MAX;
+        if new_mask != u32::MAX {
+            if let Some(active_ptr) = self.active.get() {
+                // SAFETY: `active_ptr` is `self`'s live active `SubChunkHeader`.
+                let active = unsafe { active_ptr.as_ref() };
+                if active.chunk == meta_ptr
+                    && active.live.get() == 0
+                    && (new_mask | (1u32 << active.sub_idx)) == u32::MAX
+                {
+                    self.active.set(None);
+                    new_mask = u32::MAX;
+                }
             }
         }
         meta.free_mask.set(new_mask);
@@ -536,7 +545,7 @@ unsafe impl Allocator for ChunkBump {
         if is_oversized(layout) {
             let block = Kept(self.tag).allocate(layout)?;
             self.live_allocs.set(self.live_allocs.get() + 1);
-            self.live_bytes.set(self.live_bytes.get() + layout.size());
+            self.live_bytes.set(self.live_bytes.get() + block.len());
             return Ok(block);
         }
 
@@ -570,7 +579,7 @@ unsafe impl Allocator for ChunkBump {
         if is_oversized(layout) {
             let block = Kept(self.tag).allocate_zeroed(layout)?;
             self.live_allocs.set(self.live_allocs.get() + 1);
-            self.live_bytes.set(self.live_bytes.get() + layout.size());
+            self.live_bytes.set(self.live_bytes.get() + block.len());
             return Ok(block);
         }
         let block = self.allocate(layout)?;
@@ -586,7 +595,7 @@ unsafe impl Allocator for ChunkBump {
         }
         if is_oversized(layout) {
             self.live_allocs.set(self.live_allocs.get() - 1);
-            self.live_bytes.set(self.live_bytes.get() - layout.size());
+            self.replace_oversized_bytes(layout, 0);
             // SAFETY: caller upholds `Allocator::deallocate`'s contract; oversized layouts are
             // always allocated through `Kept(self.tag)`.
             unsafe { Kept(self.tag).deallocate(ptr, layout) };
@@ -609,7 +618,7 @@ unsafe impl Allocator for ChunkBump {
         };
 
         self.live_allocs.set(self.live_allocs.get() - 1);
-        self.live_bytes.set(self.live_bytes.get() - layout.size());
+        self.live_bytes.set(self.live_bytes.get().saturating_sub(layout.size()));
 
         if new_live == 0 {
             if sealed {
@@ -652,7 +661,7 @@ unsafe impl Allocator for ChunkBump {
         if is_oversized(old) && is_oversized(new) {
             // SAFETY: caller upholds `Allocator::grow`'s contract; both layouts are oversized.
             let block = unsafe { Kept(self.tag).grow(ptr, old, new) }?;
-            self.live_bytes.set(self.live_bytes.get() + (new.size() - old.size()));
+            self.replace_oversized_bytes(old, block.len());
             return Ok(block);
         }
         if !is_oversized(old) && !is_oversized(new) {
@@ -684,14 +693,14 @@ unsafe impl Allocator for ChunkBump {
         if is_oversized(old) && is_oversized(new) {
             // SAFETY: caller upholds `Allocator::grow_zeroed`'s contract; both layouts are oversized.
             let block = unsafe { Kept(self.tag).grow_zeroed(ptr, old, new) }?;
-            self.live_bytes.set(self.live_bytes.get() + (new.size() - old.size()));
+            self.replace_oversized_bytes(old, block.len());
             return Ok(block);
         }
         // SAFETY: caller upholds `Allocator::grow_zeroed`'s contract for `ptr`, `old`, and `new`.
         let block = unsafe { self.grow(ptr, old, new) }?;
-        let extra = new.size() - old.size();
+        let extra = block.len().saturating_sub(old.size());
         if extra > 0 {
-            // SAFETY: `[old.size(), new.size())` lies within the newly grown block owned by caller.
+            // SAFETY: the caller owns the full returned block, including any class slack.
             unsafe { block.cast::<u8>().add(old.size()).as_ptr().write_bytes(0, extra) };
         }
         Ok(block)
@@ -713,7 +722,7 @@ unsafe impl Allocator for ChunkBump {
         if is_oversized(old) && is_oversized(new) {
             // SAFETY: caller upholds `Allocator::shrink`'s contract; both layouts are oversized.
             let block = unsafe { Kept(self.tag).shrink(ptr, old, new) }?;
-            self.live_bytes.set(self.live_bytes.get() - (old.size() - new.size()));
+            self.replace_oversized_bytes(old, block.len());
             return Ok(block);
         }
         if !is_oversized(old) && !is_oversized(new) && ptr.addr().get() % new.align() == 0 {
@@ -725,7 +734,7 @@ unsafe impl Allocator for ChunkBump {
             if !sub.sealed.get() && ptr_off + old.size() == sub.cursor.get() as usize {
                 sub.cursor.set((ptr_off + new.size()) as u32);
             }
-            self.live_bytes.set(self.live_bytes.get() - (old.size() - new.size()));
+            self.live_bytes.set(self.live_bytes.get().saturating_sub(old.size() - new.size()));
             return Ok(NonNull::slice_from_raw_parts(ptr, new.size()));
         }
         let block = self.allocate(new)?;
@@ -873,7 +882,12 @@ mod tests {
             }
             if blk.layout.size() > 0 {
                 expected_allocs += 1;
-                expected_bytes += blk.layout.size();
+                let len = if is_oversized(blk.layout) {
+                    Kept::held(blk.layout).expect("live oversized block has a class")
+                } else {
+                    blk.layout.size()
+                };
+                expected_bytes += len;
                 if !is_oversized(blk.layout) && !bump.holds_sub_alloc(blk.ptr, blk.layout.size()) {
                     return Err(oracle(format!(
                         "sub-chunk block {:?} ({:?}) outside live sub-chunk bounds",
@@ -881,7 +895,7 @@ mod tests {
                     )));
                 }
                 let start = blk.ptr.addr().get();
-                let end = start + blk.layout.size();
+                let end = start + len;
                 ranges.push((start, end));
             }
         }
@@ -1109,6 +1123,55 @@ mod tests {
             "chunks_held=",
             run_sim,
         );
+    }
+
+    #[test]
+    fn grow_zeroed_into_oversized_clears_reused_class_tail() {
+        let bump = ChunkBump::new(Tag::Other);
+        let old = Layout::from_size_align(32, 8).unwrap();
+        let new = Layout::from_size_align((384 << 10) + 1, 8).unwrap();
+        let kept = Kept(bump.tag());
+        // The warm stack is process-wide. Retry if a parallel test took our block.
+        for _ in 0..64 {
+            let ptr = bump.allocate(old).unwrap().cast::<u8>();
+            let dirty = kept.allocate(new).unwrap();
+            let dirty_addr = dirty.cast::<u8>().addr();
+            // SAFETY: we own both blocks, return the dirty one once, then grow the
+            // live bump allocation to a larger layout.
+            let grown = unsafe {
+                ptr.write_bytes(0xaa, old.size());
+                dirty.cast::<u8>().write_bytes(0xbb, dirty.len());
+                kept.deallocate(dirty.cast(), new);
+                bump.grow_zeroed(ptr, old, new).unwrap()
+            };
+            assert!(grown.len() > new.size());
+            assert_eq!(bump.live_bytes(), grown.len());
+            let reused = grown.cast::<u8>().addr() == dirty_addr;
+            // SAFETY: the original bytes and the entire zeroed tail are initialized.
+            let bytes = unsafe { grown.as_ref() };
+            assert!(bytes[..old.size()].iter().all(|&byte| byte == 0xaa));
+            assert!(bytes[old.size()..].iter().all(|&byte| byte == 0));
+            // SAFETY: the grown block is live for `new` and no longer borrowed.
+            unsafe { bump.deallocate(grown.cast(), new) };
+            if reused {
+                return;
+            }
+        }
+        panic!("could not exercise reuse of the dirty oversized block");
+    }
+
+    #[test]
+    fn oversized_deallocation_accepts_the_full_returned_length() {
+        let bump = ChunkBump::new(Tag::Other);
+        let old = Layout::from_size_align(MAX_BUMP_SIZE + 1, 8).unwrap();
+        let block = bump.allocate(old).unwrap();
+        assert!(block.len() > old.size());
+        assert_eq!(bump.live_bytes(), block.len());
+        let fits = Layout::from_size_align(block.len(), old.align()).unwrap();
+        // SAFETY: the layout has the original alignment and fits the full live block.
+        unsafe { bump.deallocate(block.cast(), fits) };
+        assert_eq!(bump.live_allocs(), 0);
+        assert_eq!(bump.live_bytes(), 0);
     }
 
     /// Multi-chunk wave reclamation + `ExtendTop` in-place growth verification.

@@ -460,7 +460,8 @@ fn decommit_zeroed_zeroes_edges_and_pages() {
     let start = 17;
     let end = 3 * page + 19;
     let before = Meter::now();
-    crate::decommit_zeroed(&mut whole[start..end]).expect("decommit_zeroed");
+    // SAFETY: the test exclusively owns this committed private anonymous read/write region.
+    unsafe { crate::decommit_zeroed(&mut whole[start..end]) }.expect("decommit_zeroed");
     let used = Meter::now().since(&before).expect("same thread");
     #[cfg(target_os = "linux")]
     {

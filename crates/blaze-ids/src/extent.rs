@@ -7,6 +7,7 @@ use crate::{Domain, Hasher};
 
 static EXTENT: Domain = Domain::new("blaze extent 1");
 static GRAPH: Domain = Domain::new("blaze extent graph manifest 1");
+static UNIFIED: Domain = Domain::new("blaze unified extent manifest 1");
 
 /// Store placements must satisfy both Darwin ARM64 and Linux x86-64 page boundaries.
 pub const STORE_EXTENT_ALIGNMENT: u64 = 16 * 1024;
@@ -320,13 +321,14 @@ pub struct UnifiedExtentManifest<'a> {
 
 impl<'a> UnifiedExtentManifest<'a> {
     fn digest(frame: &[u8], contract: &[u8], table: &[u8]) -> Result<[u8; 32], ManifestError> {
-        let mut graph = ExtentGraphManifest::new(frame);
-        graph.hash.part(contract);
+        let mut hash = Hasher::of(&UNIFIED);
+        hash.part(frame);
+        hash.part(contract);
         for edge in table.chunks(EXTENT_ENTRY_LEN) {
             ExtentEntry::decode(edge)?;
         }
-        graph.hash.update(table);
-        Ok(graph.root())
+        hash.update(table);
+        Ok(hash.finish().0)
     }
 
     /// Write the returned header followed by the contract and canonical entry bytes.
@@ -379,6 +381,33 @@ impl<'a> UnifiedExtentManifest<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unified_contract_framed_as_graph_entries_has_a_distinct_root() {
+        // A 42-byte contract frames to one row, but 42 is an invalid startup byte.
+        // 1792 (00 07 00 ... in little endian) encodes false, Metadata and the
+        // low six zero bytes of a 2^48 alignment. Its framed length is 36 rows.
+        let row = ExtentEntry {
+            extent: ExtentRef::new(ExtentKind::Metadata, 1u64 << 48, b"meta"),
+            startup: false,
+        };
+        let edge = row.encode();
+        let framed = edge.repeat(36);
+        let contract = &framed[8..];
+        assert_eq!(&framed[..8], &(contract.len() as u64).to_le_bytes());
+        let header = UnifiedExtentManifest::encode(
+            ExtentManifestMode::LocalStore, ManifestRole::StoreBundle, contract, &edge,
+        ).unwrap();
+        let frame = &header[..24];
+        let mut graph = ExtentGraphManifest::new(frame);
+        for _ in 0..37 {
+            graph.push(row.extent, row.startup);
+        }
+        let mut shared = Hasher::of(&GRAPH);
+        shared.part(frame).part(contract).update(&edge);
+        assert_eq!(graph.root(), shared.finish().0);
+        assert_ne!(graph.root(), ManifestHeader::parse(&header).unwrap().root);
+    }
 
     #[test]
     fn batched_extent_ids_match_scalar_framing_and_streams() {

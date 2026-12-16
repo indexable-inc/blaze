@@ -37,7 +37,7 @@ pub enum FuseError {
     ShortHeader,
     /// A segment length that is not a power of two up to 2^18.
     SegmentLength,
-    /// No segments, or more than 2^32 first slots.
+    /// No segments, or at least 2^32 slots including both trailing segments.
     SegmentCount,
     /// Fingerprints of another length than the segments take.
     FingerprintLength,
@@ -51,7 +51,7 @@ impl FuseError {
             FuseError::SegmentLength => {
                 "has a segment length that is not a power of two up to 2^18"
             }
-            FuseError::SegmentCount => "has no segments or more than 2^32 slots",
+            FuseError::SegmentCount => "has no segments or at least 2^32 slots",
             FuseError::FingerprintLength => {
                 "has fingerprints of another length than its segments take"
             }
@@ -104,10 +104,10 @@ impl<A: Allocator + Clone> Fuse8<A> {
         keys.dedup();
         let (segment_length, mut segments) = sizes(keys.len());
         let mut seeds = SplitMix64::new(SEEDS);
-        let mut failed = 0;
+        let mut failed: u32 = 0;
         loop {
-            let first_slots =
-                segments.checked_mul(segment_length).expect("a filter of fewer than 2^31 keys");
+            let (first_slots, total_slots) = checked_slot_counts(segments, segment_length)
+                .expect("filter slot count must fit in u32");
             let mut filter = Fuse8 {
                 seed: seeds.next_u64(),
                 segment_length,
@@ -115,7 +115,7 @@ impl<A: Allocator + Clone> Fuse8<A> {
                 // alloc: the filter's fingerprints, once per seed tried
                 fingerprints: OwnVec::from_elem_in(
                     0,
-                    (first_slots + 2 * segment_length) as usize,
+                    usize::try_from(total_slots).expect("filter slot count must fit in usize"),
                     alloc.clone(),
                 ),
             };
@@ -123,8 +123,9 @@ impl<A: Allocator + Clone> Fuse8<A> {
                 return filter;
             }
             failed += 1;
-            if failed % TRIES_PER_SIZE == 0 {
-                segments += 1;
+            if failed == TRIES_PER_SIZE {
+                failed = 0;
+                segments = segments.checked_add(1).expect("filter segment count overflow");
             }
         }
     }
@@ -143,11 +144,9 @@ impl<A: Allocator + Clone> Fuse8<A> {
         if !segment_length.is_power_of_two() || segment_length > SEGMENT_MOST {
             return Err(FuseError::SegmentLength);
         }
-        let Some(first_slots) = segments.checked_mul(segment_length).filter(|_| segments > 0)
-        else {
-            return Err(FuseError::SegmentCount);
-        };
-        if fingerprints.len() as u64 != u64::from(first_slots) + 2 * u64::from(segment_length) {
+        let (first_slots, total_slots) =
+            checked_slot_counts(segments, segment_length).ok_or(FuseError::SegmentCount)?;
+        if fingerprints.len() as u64 != u64::from(total_slots) {
             return Err(FuseError::FingerprintLength);
         }
         // alloc: the decoded filter owns its fingerprints, once per filter received
@@ -227,7 +226,7 @@ impl<A: Allocator> Fuse8<A> {
         }
         // alloc: a build's scratch, once per seed tried
         let mut alone = OwnVec::new_in(scratch.clone());
-        for at in 0..slots as u32 {
+        for at in 0..u32::try_from(slots).expect("validated filter slot count") {
             if count[at as usize] >> 2 == 1 {
                 alone.push(at);
             }
@@ -246,7 +245,7 @@ impl<A: Allocator> Fuse8<A> {
                     count[other] = (count[other] - 4) ^ which as u8;
                     xor[other] ^= hash;
                     if count[other] >> 2 == 1 {
-                        alone.push(other as u32);
+                        alone.push(u32::try_from(other).expect("slot within validated filter"));
                     }
                 }
             }
@@ -271,6 +270,16 @@ impl<A: Allocator> Fuse8<A> {
 #[inline]
 fn fingerprint(hash: u64) -> u8 {
     (hash ^ (hash >> 32)) as u8
+}
+
+/// The peel stack uses u32 indices, including for the two trailing segments.
+fn checked_slot_counts(segments: u32, segment_length: u32) -> Option<(u32, u32)> {
+    if segments == 0 {
+        return None;
+    }
+    let first_slots = segments.checked_mul(segment_length)?;
+    let two_segments = segment_length.checked_mul(2)?;
+    Some((first_slots, first_slots.checked_add(two_segments)?))
 }
 
 /// The segment length and count for `keys` keys, as the reference sizes a filter of three

@@ -677,7 +677,7 @@ impl LargeState {
     #[inline]
     fn alloc_node(&mut self) -> u32 {
         let idx = self.node_free_head;
-        debug_assert!(idx != NONE_NODE && self.free_nodes > 0, "node capacity invariant violated");
+        assert!(idx != NONE_NODE && self.free_nodes > 0, "node capacity invariant violated");
         let next = self.node(idx).bin_next;
         self.node_free_head = next;
         self.free_nodes -= 1;
@@ -1034,7 +1034,7 @@ impl LargeState {
     }
 
     /// Detaches an active free extent from both the AVL tree and its size bin; the caller either
-    /// returns `idx` via `free_node` or retains `idx` while purging outside the lock.
+    /// returns `idx` via `free_node` or retains `idx` while purging or reusing outside the lock.
     fn detach_extent(&mut self, idx: u32) -> ExtentNode {
         let mut n = self.node(idx);
         debug_assert!(n.in_use == 1);
@@ -1074,6 +1074,28 @@ impl LargeState {
         self.insert_extent(start, len, purged);
     }
 
+    /// Reuse failed. Each piece can require its own slot if another thread carved past us.
+    fn rollback_grow_in_place(
+        &mut self,
+        retained: &[u32],
+        purged: (usize, usize),
+        warm: Option<(usize, usize)>,
+        carved_added: Option<(usize, usize)>,
+        carved_atomic: &AtomicUsize,
+    ) {
+        debug_assert_eq!(retained.len(), 1 + usize::from(warm.is_some()) + usize::from(carved_added.is_some()));
+        for &idx in retained {
+            self.free_node(idx);
+        }
+        self.insert_coalesced(purged.0, purged.1, 1, carved_atomic);
+        if let Some((start, len)) = warm {
+            self.insert_coalesced(start, len, 0, carved_atomic);
+        }
+        if let Some((start, len)) = carved_added {
+            self.insert_coalesced(start, len, 0, carved_atomic);
+        }
+    }
+
     /// Best-fit search across either warm (`purged == 0`) or cold (`purged == 1`) segregated bins.
     /// Bounded to at most 32 nodes per bin on the fast path; `full_scan` scans unboundedly before
     /// reporting `Exhausted`.
@@ -1095,16 +1117,14 @@ impl LargeState {
             let mut scanned = 0usize;
             while cur != NONE_NODE && scanned < scan_limit {
                 let n = self.node(cur);
-                if let Some(aligned) = crate::align::checked_align_up(n.start, align)
-                    && let Some(end) = aligned.checked_add(size)
-                    && end <= n.start + n.len
-                    && n.len < best_len
-                {
-                    best_idx = cur;
-                    best_aligned = aligned;
-                    best_len = n.len;
-                    if n.len == size && aligned == n.start {
-                        break;
+                if let Some(aligned) = crate::align::checked_align_up(n.start, align) {
+                    if n.len < best_len && aligned.checked_add(size).is_some_and(|end| end <= n.start + n.len) {
+                        best_idx = cur;
+                        best_aligned = aligned;
+                        best_len = n.len;
+                        if n.len == size && aligned == n.start {
+                            break;
+                        }
                     }
                 }
                 cur = n.bin_next;
@@ -2047,7 +2067,7 @@ impl Root {
                             }
                             need_ensure_end = end;
                         }
-                        _ => {
+                        (Some(_), Some(_)) | (Some(_), None) | (None, _) => {
                             // Cold exhaustion fallback: unbounded scan of bins in case a fitting
                             // extent sat past the 32-entry fast-path cap.
                             if let Some((idx, aligned)) = state.find_best_fit(size, align, 0, true) {
@@ -2272,14 +2292,16 @@ impl Root {
             let mut purged_piece: Option<(usize, usize)> = None;
             let mut warm_piece: Option<(usize, usize)> = None;
             let mut carved_added: Option<(usize, usize)> = None;
+            let mut retained_nodes: [u32; 3] = [NONE_NODE; 3];
+            let mut retained_count: usize = 0;
             let mut extended = false;
 
             {
                 let _held = self.large.0.lock(tag);
                 // SAFETY: `self.large.0.held` is held exclusively.
                 let state = unsafe { &mut *self.large.0.state.get() };
-                // Ensure spare descriptors up front so even a concurrent-carve rollback after a
-                // refused `reuse` preserves `free_nodes >= live_blocks`.
+                // Detached neighbors supply their own rollback slots. At most one extra slot
+                // is needed for either a split remainder or the newly carved piece.
                 if !state.has_node_capacity(2) {
                     need_nodes = true;
                 } else if old_end == state.carved {
@@ -2299,12 +2321,15 @@ impl Root {
                     if n1.len >= extra {
                         // Single trailing free neighbor covers the entire growth.
                         state.detach_extent(n1_idx);
-                        state.free_node(n1_idx);
+                        if n1.purged != 0 {
+                            retained_nodes[0] = n1_idx;
+                            retained_count = 1;
+                            purged_piece = Some((old_end, extra));
+                        } else {
+                            state.free_node(n1_idx);
+                        }
                         if n1.len > extra {
                             state.insert_extent(new_end, n1.len - extra, n1.purged);
-                        }
-                        if n1.purged != 0 {
-                            purged_piece = Some((old_end, extra));
                         }
                         extended = true;
                     } else if n1.start + n1.len == state.carved {
@@ -2315,12 +2340,15 @@ impl Root {
                         if new_end <= self.large_region.committed() {
                             let prev_carved = state.carved;
                             state.detach_extent(n1_idx);
-                            state.free_node(n1_idx);
                             state.carved = new_end;
                             self.large.0.carved.store(new_end, Ordering::Release);
                             if n1.purged != 0 {
+                                retained_nodes[0] = n1_idx;
+                                retained_count = 1;
                                 purged_piece = Some((n1.start, n1.len));
                                 carved_added = Some((prev_carved, new_end - prev_carved));
+                            } else {
+                                state.free_node(n1_idx);
                             }
                             extended = true;
                         } else {
@@ -2333,9 +2361,10 @@ impl Root {
                         if combined >= extra {
                             let take2 = extra - n1.len;
                             state.detach_extent(n1_idx);
-                            state.free_node(n1_idx);
                             state.detach_extent(n2_idx);
-                            state.free_node(n2_idx);
+                            retained_nodes[0] = n1_idx;
+                            retained_nodes[1] = n2_idx;
+                            retained_count = 2;
                             if n2.len > take2 {
                                 state.insert_extent(n2.start + take2, n2.len - take2, n2.purged);
                             }
@@ -2351,9 +2380,10 @@ impl Root {
                             if new_end <= self.large_region.committed() {
                                 let prev_carved = state.carved;
                                 state.detach_extent(n1_idx);
-                                state.free_node(n1_idx);
                                 state.detach_extent(n2_idx);
-                                state.free_node(n2_idx);
+                                retained_nodes[0] = n1_idx;
+                                retained_nodes[1] = n2_idx;
+                                retained_count = 2;
                                 state.carved = new_end;
                                 self.large.0.carved.store(new_end, Ordering::Release);
                                 if n1.purged != 0 {
@@ -2370,6 +2400,10 @@ impl Root {
                             }
                         }
                     }
+                }
+                if carved_added.is_some() {
+                    retained_nodes[retained_count] = state.alloc_node();
+                    retained_count += 1;
                 }
             }
 
@@ -2391,18 +2425,19 @@ impl Root {
             }
 
             if let Some((p_start, p_len)) = purged_piece {
-                if let Err(err) = self.large_region.reuse(p_start, p_len) {
-                    let _held = self.large.0.lock(tag);
-                    // SAFETY: `self.large.0.held` is held exclusively.
-                    let state = unsafe { &mut *self.large.0.state.get() };
-                    state.insert_coalesced(p_start, p_len, 1, &self.large.0.carved);
-                    if let Some((w_start, w_len)) = warm_piece {
-                        state.insert_coalesced(w_start, w_len, 0, &self.large.0.carved);
-                    }
-                    if let Some((c_start, c_len)) = carved_added {
-                        state.insert_coalesced(c_start, c_len, 0, &self.large.0.carved);
-                    }
+                let result = self.large_region.reuse(p_start, p_len);
+                let _held = self.large.0.lock(tag);
+                // SAFETY: `self.large.0.held` is held exclusively.
+                let state = unsafe { &mut *self.large.0.state.get() };
+                let retained = &retained_nodes[..retained_count];
+                if let Err(err) = result {
+                    state.rollback_grow_in_place(
+                        retained, (p_start, p_len), warm_piece, carved_added, &self.large.0.carved,
+                    );
                     return Err(Refused::of_mem(&err, p_len));
+                }
+                for &idx in retained {
+                    state.free_node(idx);
                 }
                 self.large.0.purged_bytes.fetch_sub(p_len, Ordering::Relaxed);
                 crate::tag::purged_sub(p_len);
@@ -2915,6 +2950,88 @@ impl<'a> blaze_own::Provide<'a, blaze_own::Arena<'a>> for SharedBump {
 // SAFETY: `self.root` is created with `LiveAtDrop::Freed`, so every frozen bump allocation is
 // reclaimed in bulk when `SharedBump` drops.
 unsafe impl blaze_own::BumpAlloc for SharedBump {}
+
+#[cfg(all(test, not(blaze_check)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grow_rollback_keeps_three_slots_across_concurrent_carve() {
+        const UNIT: usize = 64 << 10;
+        let mut nodes = [ExtentNode::EMPTY; 5];
+        let mut state = LargeState::empty();
+        state.meta_base = NonNull::new(nodes.as_mut_ptr());
+        state.node_cap = u32::try_from(nodes.len()).expect("small metadata array");
+        for idx in 0..state.node_cap {
+            state.free_node(idx);
+        }
+        state.live_blocks = 1;
+        state.carved = 3 * UNIT;
+        state.insert_extent(UNIT, UNIT, 0);
+        state.insert_extent(2 * UNIT, UNIT, 1);
+        assert!(state.has_node_capacity(2));
+
+        let first = state.avl_find_by_start(UNIT).expect("warm neighbor");
+        let second = state.avl_find_by_start(2 * UNIT).expect("purged neighbor");
+        let warm = state.detach_extent(first);
+        let cold = state.detach_extent(second);
+        let retained = [first, second, state.alloc_node()];
+        let new_end = 4 * UNIT;
+        state.carved = new_end;
+
+        // Another allocation consumes the last spare slot's capacity while reuse is unlocked.
+        state.carved += UNIT;
+        state.live_blocks += 1;
+        assert_eq!(state.free_nodes, state.live_blocks);
+        assert!(state.carved > new_end);
+        let carved = AtomicUsize::new(state.carved);
+        state.rollback_grow_in_place(
+            &retained,
+            (cold.start, cold.len),
+            Some((warm.start, warm.len)),
+            Some((3 * UNIT, UNIT)),
+            &carved,
+        );
+        assert_eq!(state.free_nodes, state.live_blocks);
+        assert_eq!(state.free_extents + state.free_nodes, state.node_cap);
+        assert_eq!(state.free_extents, 3);
+        assert_eq!((state.warm_free_bytes, state.cold_free_bytes), (2 * UNIT, UNIT));
+        assert_eq!((state.carved, carved.load(Ordering::Acquire)), (5 * UNIT, 5 * UNIT));
+        for (start, flag) in [(UNIT, 0), (2 * UNIT, 1), (3 * UNIT, 0)] {
+            let node = state.node(state.avl_find_by_start(start).expect("restored piece"));
+            assert_eq!((node.len, node.purged), (UNIT, flag));
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn grow_releases_all_slots_after_reusing_purged_neighbor() {
+        let root = Root::new(RootOpts {
+            reserve: 4 * LARGE_WARM_BUDGET,
+            tag: Tag::Other,
+            live_at_drop: LiveAtDrop::Refused,
+        })
+        .expect("root");
+        let unit = 64 << 10;
+        let at = root.large_alloc(unit, unit).expect("live block");
+        let warm = root.large_alloc(unit, unit).expect("warm neighbor");
+        let cold = root.large_alloc(LARGE_WARM_BUDGET, unit).expect("purgeable neighbor");
+        let pin = root.large_alloc(unit, unit).expect("pin");
+        root.large_dealloc(cold, LARGE_WARM_BUDGET);
+        assert_eq!(root.purged(), LARGE_WARM_BUDGET);
+        root.large_dealloc(warm, unit);
+        root.large_dealloc(pin, unit);
+        root.verify_large_invariants();
+
+        // Consume both neighbors and carve the former pin, retaining all three slots.
+        let new_size = 3 * unit + LARGE_WARM_BUDGET;
+        assert_eq!(root.large_try_grow_in_place(at, unit, new_size), Ok(true));
+        assert_eq!(root.large_stats(), (new_size, 0, 0, 0));
+        root.verify_large_invariants();
+        root.large_dealloc(at, new_size);
+        root.verify_large_invariants();
+    }
+}
 
 #[cfg(test)]
 mod magazine_tests {
