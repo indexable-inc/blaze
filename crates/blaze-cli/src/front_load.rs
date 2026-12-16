@@ -2496,7 +2496,7 @@ impl<'n> StoreLoad<'n> {
     fn expansion_payload(&self, entry: ExpansionEntry<'n>) -> Result<ExpansionRecord<'n>, ExpansionReadError> {
         let call = entry.call;
         let key = Key(entry.record);
-        let snapshot = self.snapshot.ok_or(ExpansionReadError::NoSnapshot { call, key })?;
+        let snapshot = self.snapshot.ok_or_else(|| ExpansionReadError::NoSnapshot { call, key })?;
         if let Some(keys) = self.expansion_keys {
             keys.pin().insert(key);
         }

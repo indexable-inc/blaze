@@ -5547,7 +5547,12 @@ mod reach_shard_tests {
         assert_eq!(latest.bytes.len(), 161 * 32);
         assert!(latest.bytes.as_chunks::<32>().0.contains(&rows[1024].0.0));
         indexes.push(blaze_cas::Key(rows[0].0));
-        assert!(extend_beside_indexes(&lent, rows[0], &mut indexes, &rows, alloc).is_err());
+        match extend_beside_indexes(&lent, rows[0], &mut indexes, &rows, alloc).expect_err("row used as an index") {
+            CliError::EngineCheck(crate::engine_check::EngineCheckError::Engine(blaze_engine::EngineError::Last {
+                error: blaze_engine::last::LastError::Pages(PagesError::Reach { .. }),
+            })) => {}
+            other => panic!("expected a malformed carried index, got: {other}"),
+        }
     }
 
     /// Answers spanning `> REACH_SHARD_PAGES` pages shard reach roots into `{name}.reach.00`..
@@ -7700,9 +7705,12 @@ mod reach_shard_tests {
                 ).expect_err("missing typed child must prevent publishing its page");
                 assert!(crate::engine_check::StoredRecovery::Normal.after_missing(&refusal, None, true).is_none());
                 assert!(!crate::engine_check::missing_carried_save_payload(&refusal, true, |_| false));
-                assert!(matches!(refusal, CliError::EngineCheck(crate::engine_check::EngineCheckError::MissingAnswerPayload {
-                    name, record, key,
-                }) if name == body && Some(&record) == kept.records.get(&body) && key == typed_key));
+                match refusal {
+                    CliError::EngineCheck(crate::engine_check::EngineCheckError::MissingAnswerPayload { name, record, key }) => {
+                        assert_eq!((name, record, key), (body, kept.records[&body], typed_key));
+                    }
+                    other => panic!("expected a missing typed child, got: {other}"),
+                }
                 assert_eq!(lent.uncommitted_bytes(), before);
                 assert!(!lent.has_pending_roots());
                 store.put(&cx, typed_key, encoded.as_slice()).expect("typed body");
@@ -7710,12 +7718,17 @@ mod reach_shard_tests {
                 let body_record = kept.records[&body];
                 cache.verify(&lent, body, body_record).expect("valid body");
                 let alias = Name::new(Kind::BodyCheck, sibling.subject);
-                assert!(matches!(cache.verify(&lent, alias, body_record),
-                    Err(crate::engine_answer_rows::PublishError::InvalidPayload { .. })));
+                match cache.verify(&lent, alias, body_record).expect_err("body belongs to another task") {
+                    crate::engine_answer_rows::PublishError::InvalidPayload { .. } => {}
+                    other => panic!("unexpected verification failure: {other:?}"),
+                }
                 let signature = kept.records[&sig];
                 cache.verify(&lent, sig, signature).expect("valid signature");
-                assert_eq!(cache.verify(&lent, sibling, signature).is_ok(), scoped,
-                    "only the shared group can serve the sibling");
+                match cache.verify(&lent, sibling, signature) {
+                    Ok(_) => assert!(scoped, "only the shared group can serve the sibling"),
+                    Err(crate::engine_answer_rows::PublishError::InvalidPayload { .. }) => assert!(!scoped),
+                    Err(other) => panic!("unexpected verification failure: {other:?}"),
+                }
                 let previous = OMIT_PAGE_PAYLOAD.replace(Some(typed_key));
                 let omitted = save_edit(
                     &cx, &mut store, &lent, first.as_str(), toolchain, target, &tools, &kept, printed,
@@ -7725,9 +7738,12 @@ mod reach_shard_tests {
                 OMIT_PAGE_PAYLOAD.set(previous);
                 let omitted = omitted.expect_err("incomplete page index");
                 assert!(crate::engine_check::StoredRecovery::Normal.after_missing(&omitted, None, true).is_none());
-                assert!(matches!(omitted, CliError::EngineCheck(
-                    crate::engine_check::EngineCheckError::InvalidAnswerReach { key, .. }
-                ) if key == typed_key));
+                match omitted {
+                    CliError::EngineCheck(crate::engine_check::EngineCheckError::InvalidAnswerReach { key, .. }) => {
+                        assert_eq!(key, typed_key);
+                    }
+                    other => panic!("expected an incomplete page index, got: {other}"),
+                }
                 assert!(!lent.has_pending_roots(), "a short index cannot become visible");
                 let mut dead = blaze_own::Vec::new_in(alloc);
                 dead.resize(8 << 20, 0x5A);
