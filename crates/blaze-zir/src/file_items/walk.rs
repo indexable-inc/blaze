@@ -1,6 +1,6 @@
 //! What makes an [`Outline`]: the item grammar's sink that writes the rows as each item closes
-//! ([`rows`]), and here what it reads a node by: which kinds are items, lists and named
-//! entries, how a visibility, a rename and an attribute are read off their tokens, and the
+//! ([`rows`]), and here what it reads a node by: which kinds are items and lists,
+//! how a visibility, a rename and an attribute are read off their tokens, and the
 //! worker's scratch the making grows in.
 
 use blaze_ids::ContentId;
@@ -15,6 +15,7 @@ use parser::{
 };
 
 use crate::scratch::vector;
+use self::rows::is_error_entry;
 use super::digest::{self, By, Feed, Keyed, Lexed, digest};
 use super::flags::Scan;
 use super::{Bodies, Compress, Outline};
@@ -161,17 +162,15 @@ fn may_hold_items(input: parser::Tokens<'_>, from: usize, len: usize) -> bool {
     let mut prev = EOF;
     for at in from..from + len {
         let kind = input.kind(at);
-        let item = match kind {
+        let item = matches!(
+            kind,
             FN_KW | STRUCT_KW | ENUM_KW | TRAIT_KW | IMPL_KW | STATIC_KW | TYPE_KW | MOD_KW
-            | USE_KW | EXTERN_KW | MACRO_KW => true,
-            CONST_KW => prev != STAR,
-            IDENT => input.contextual_kind(at) == UNION_KW,
-            BANG => {
-                matches!(prev, IDENT | SELF_KW | SUPER_KW | CRATE_KW | SELF_TYPE_KW | R_ANGLE)
-                    && !(input.is_joint(at) && input.kind(at + 1) == EQ)
-            }
-            _ => false,
-        };
+                | USE_KW | EXTERN_KW | MACRO_KW
+        ) || (kind == CONST_KW && prev != STAR)
+            || (kind == IDENT && input.contextual_kind(at) == UNION_KW)
+            || (kind == BANG
+                && matches!(prev, IDENT | SELF_KW | SUPER_KW | CRATE_KW | SELF_TYPE_KW | R_ANGLE)
+                && !(input.is_joint(at) && input.kind(at + 1) == EQ));
         if item {
             return true;
         }
@@ -248,32 +247,6 @@ fn is_item(kind: SyntaxKind) -> bool {
 /// the separate rename to determine the local binding.
 fn is_name_child(entry: SyntaxKind, child: SyntaxKind) -> bool {
     matches!((entry, child), (_, NAME) | (EXTERN_CRATE, NAME_REF))
-}
-
-/// Syntax kinds the text outline classifies as errors when it makes a row for them.
-fn is_error_entry(kind: SyntaxKind) -> bool {
-    matches!(kind, ERROR | ATTR | DOC_COMMENT)
-}
-
-/// The kinds of entry told apart from their siblings by name: the rest, by their head.
-fn is_named(syntax: SyntaxKind) -> bool {
-    matches!(
-        syntax,
-        FN | STRUCT
-            | ENUM
-            | UNION
-            | TRAIT
-            | CONST
-            | STATIC
-            | TYPE_ALIAS
-            | MODULE
-            | EXTERN_CRATE
-            | MACRO_RULES
-            | MACRO_DEF
-            | VARIANT
-            | RECORD_FIELD
-            | TUPLE_FIELD
-    )
 }
 
 /// The lists whose children are items, and may hold their owner's inner attributes.

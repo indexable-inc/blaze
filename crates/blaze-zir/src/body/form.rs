@@ -3323,7 +3323,20 @@ impl Diag {
             DiagKind::UnstableCfgVersion => {
                 (u16::try_from(DIAG_KINDS.len().saturating_add(1)).unwrap_or(u16::MAX), NONE)
             }
-            kind => (DIAG_KINDS.iter().position(|k| *k == kind).map_or(0, |i| i as u16), NONE),
+            DiagKind::Syntax
+            | DiagKind::BreakOutsideLoop
+            | DiagKind::UndeclaredLabel
+            | DiagKind::ContinueToBlock
+            | DiagKind::AwaitOutsideAsync
+            | DiagKind::YieldOutsideCoroutine
+            | DiagKind::InclusiveRangeNoEnd
+            | DiagKind::FormatArgMissing
+            | DiagKind::FruInDestructuringAssignment
+            | DiagKind::PatternShadows => {
+                let tag = DIAG_KINDS.iter().position(|k| *k == self.kind)
+                    .expect("simple diagnostic has a wire tag");
+                (tag as u16, NONE)
+            }
         };
         Node { a: self.range.raw().start, b: self.range.raw().end, c: rule, ..Node::of(code) }
     }

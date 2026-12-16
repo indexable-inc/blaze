@@ -418,34 +418,32 @@ enum TemplateKind {
     Other,
 }
 
-const fn option_bit(k: SyntaxKind) -> Option<u16> {
-    Some(match k {
-        PURE_KW => AsmForm::PURE,
-        NOMEM_KW => AsmForm::NOMEM,
-        READONLY_KW => AsmForm::READONLY,
-        PRESERVES_FLAGS_KW => AsmForm::PRESERVES_FLAGS,
-        NORETURN_KW => AsmForm::NORETURN,
-        NOSTACK_KW => AsmForm::NOSTACK,
-        ATT_SYNTAX_KW => AsmForm::ATT_SYNTAX,
-        RAW_KW => AsmForm::RAW,
-        MAY_UNWIND_KW => AsmForm::MAY_UNWIND,
-        _ => return None,
-    })
-}
+static OPTION_BIT: [Option<u16>; SyntaxKind::__LAST as usize + 1] = {
+    let mut bits = [None; SyntaxKind::__LAST as usize + 1];
+    bits[PURE_KW as usize] = Some(AsmForm::PURE);
+    bits[NOMEM_KW as usize] = Some(AsmForm::NOMEM);
+    bits[READONLY_KW as usize] = Some(AsmForm::READONLY);
+    bits[PRESERVES_FLAGS_KW as usize] = Some(AsmForm::PRESERVES_FLAGS);
+    bits[NORETURN_KW as usize] = Some(AsmForm::NORETURN);
+    bits[NOSTACK_KW as usize] = Some(AsmForm::NOSTACK);
+    bits[ATT_SYNTAX_KW as usize] = Some(AsmForm::ATT_SYNTAX);
+    bits[RAW_KW as usize] = Some(AsmForm::RAW);
+    bits[MAY_UNWIND_KW as usize] = Some(AsmForm::MAY_UNWIND);
+    bits
+};
 
-const fn operand_kind(k: SyntaxKind) -> Option<AsmKind> {
-    Some(match k {
-        IN_KW => AsmKind::In,
-        OUT_KW => AsmKind::Out,
-        LATEOUT_KW => AsmKind::LateOut,
-        INOUT_KW => AsmKind::InOut,
-        INLATEOUT_KW => AsmKind::InLateOut,
-        SYM_KW => AsmKind::Sym,
-        CONST_KW => AsmKind::Const,
-        LABEL_KW => AsmKind::Label,
-        _ => return None,
-    })
-}
+static OPERAND_KIND: [Option<AsmKind>; SyntaxKind::__LAST as usize + 1] = {
+    let mut kinds = [None; SyntaxKind::__LAST as usize + 1];
+    kinds[IN_KW as usize] = Some(AsmKind::In);
+    kinds[OUT_KW as usize] = Some(AsmKind::Out);
+    kinds[LATEOUT_KW as usize] = Some(AsmKind::LateOut);
+    kinds[INOUT_KW as usize] = Some(AsmKind::InOut);
+    kinds[INLATEOUT_KW as usize] = Some(AsmKind::InLateOut);
+    kinds[SYM_KW as usize] = Some(AsmKind::Sym);
+    kinds[CONST_KW as usize] = Some(AsmKind::Const);
+    kinds[LABEL_KW as usize] = Some(AsmKind::Label);
+    kinds
+};
 
 /// The lexer applies Rust's XID_Start and XID_Continue rules, including for raw names.
 fn is_ident(s: &str) -> bool {
@@ -590,24 +588,31 @@ fn template_pieces(
     Ok(())
 }
 
+/// A direct child selected by the machine's assembly dispatch.
+pub(crate) enum AsmPart {
+    Operand,
+    ClobberAbi,
+    Options,
+}
+
 impl Machine<'_, '_, '_, '_> {
     /// Packs a closed `ASM_OPERAND_NAMED`, `ASM_CLOBBER_ABI` or `ASM_OPTIONS` into one value
     /// (an unplaced row of `ROW_ASM_OPERAND`, `ROW_ASM_CLOBBER` per ABI, or `ROW_ASM_OPTIONS`)
     /// for its `ASM_EXPR`. A part refused here writes its diagnostic and leaves a value marked
     /// [`BROKEN`], so the `asm!` gives no form and says nothing twice.
-    pub(crate) fn asm_part(&mut self, f: &Frame, r: Range) {
-        with alloc = self.scratch_allocator() { self.asm_part_in(f, r) }
+    pub(crate) fn asm_part(&mut self, f: &Frame, r: Range, part: AsmPart) {
+        with alloc = self.scratch_allocator() { self.asm_part_in(f, r, part) }
     }
 
-    fn asm_part_in(&mut self, f: &Frame, r: Range) using alloc: Alloc<'_> {
+    fn asm_part_in(&mut self, f: &Frame, r: Range, part: AsmPart) using alloc: Alloc<'_> {
         let base = f.base as usize;
-        match f.kind {
-            ASM_OPTIONS => {
+        match part {
+            AsmPart::Options => {
                 let mut bits = 0u16;
                 let mut rule = None;
                 for v in &self.vals.0[base..] {
                     if let V::Tok(k) = v.v {
-                        match option_bit(k) {
+                        match OPTION_BIT[k as usize] {
                             Some(bit) if bits & bit == 0 => bits |= bit,
                             None if matches!(k, OPTIONS_KW | L_PAREN | R_PAREN | COMMA) => {}
                             Some(_) | None => rule = rule.or(Some(AsmRule::Malformed)),
@@ -623,7 +628,7 @@ impl Machine<'_, '_, '_, '_> {
                 node.flags = bits;
                 self.close_asm_part(node, rule, r);
             }
-            ASM_CLOBBER_ABI => {
+            AsmPart::ClobberAbi => {
                 let mut strings = LinearGuard::new(Vec::new(), move |v: Vec<Range>| with alloc = alloc { v.free() });
                 let mut rule = None;
                 for v in &self.vals.0[base..] {
@@ -654,7 +659,7 @@ impl Machine<'_, '_, '_, '_> {
                     }
                 }
             }
-            _ => self.asm_operand_part(f, r),
+            AsmPart::Operand => self.asm_operand_part(f, r),
         }
     }
 
@@ -673,11 +678,11 @@ impl Machine<'_, '_, '_, '_> {
         for v in &self.vals.0[base..] {
             match v.v {
                 V::Name => name = Some(NameIdx(v.id)),
-                V::Tok(k) => match (operand_kind(k), k) {
-                    (Some(op), _) if kind.is_none() => kind = Some(op),
-                    (None, STRING) if explicit.is_none() => explicit = Some(v.range),
-                    (None, EQ | L_PAREN | R_PAREN | FAT_ARROW) => {}
-                    _ => rule = rule.or(Some(AsmRule::Malformed)),
+                V::Tok(k) => match OPERAND_KIND[k as usize] {
+                    Some(op) if kind.is_none() => kind = Some(op),
+                    None if k == STRING && explicit.is_none() => explicit = Some(v.range),
+                    None if matches!(k, EQ | L_PAREN | R_PAREN | FAT_ARROW) => {}
+                    Some(_) | None => rule = rule.or(Some(AsmRule::Malformed)),
                 },
                 V::NameRef(_) if class.is_none() => class = Some(NameIdx(v.id)),
                 V::Expr => {
@@ -689,7 +694,12 @@ impl Machine<'_, '_, '_, '_> {
                 }
                 V::Path if path.is_none() => path = Some((PathIdx(v.id), v.range)),
                 V::Row(ROW_ATTR) => rule = rule.or(Some(AsmRule::AttributeNotCfg)),
-                _ => rule = rule.or(Some(AsmRule::Malformed)),
+                V::NameRef(_) | V::Path | V::Row(_) | V::Pat | V::Type | V::Stmt | V::Lifetime
+                | V::Lit | V::Seg | V::List(_) | V::Skipped(_) | V::CfgFalse | V::Pred(_)
+                | V::CfgStr | V::CfgBad | V::Ret | V::Abi | V::Vis | V::Else | V::Guard
+                | V::StmtList | V::ForFields | V::RetPat | V::SpecRequires | V::SpecEnsures
+                | V::SpecDecreases | V::SpecRecommends | V::EmptyUsing | V::EffectRow
+                | V::RefinementPred => rule = rule.or(Some(AsmRule::Malformed)),
             }
         }
         self.vals.0.truncate(base);
@@ -729,7 +739,12 @@ impl Machine<'_, '_, '_, '_> {
                 let node = AsmOperand { name, kind, reg, expr, out_expr }.encode();
                 self.close_asm_part(node, None, r);
             }
-            (_, rule) => self.close_asm_part(Node::of(ROW_ASM_OPERAND), Some(rule.unwrap_or(AsmRule::Malformed)), r),
+            (None, None) => {
+                self.close_asm_part(Node::of(ROW_ASM_OPERAND), Some(AsmRule::Malformed), r)
+            }
+            (None | Some(_), Some(reason)) => {
+                self.close_asm_part(Node::of(ROW_ASM_OPERAND), Some(reason), r)
+            }
         }
     }
 
@@ -772,7 +787,12 @@ impl Machine<'_, '_, '_, '_> {
                 V::Row(ROW_ASM_OPTIONS) if options & v.node.flags == 0 => options |= v.node.flags,
                 V::Row(ROW_ASM_OPTIONS) => malformed = true,
                 V::Row(ROW_ASM_CLOBBER) => clobbers.push(v.node.a),
-                _ => malformed = true,
+                V::Tok(_) | V::Name | V::NameRef(_) | V::Path | V::Row(_) | V::Pat | V::Type
+                | V::Stmt | V::Lifetime | V::Lit | V::Seg | V::List(_) | V::Skipped(_)
+                | V::CfgFalse | V::Pred(_) | V::CfgStr | V::CfgBad | V::Ret | V::Abi | V::Vis
+                | V::Else | V::Guard | V::StmtList | V::ForFields | V::RetPat | V::SpecRequires
+                | V::SpecEnsures | V::SpecDecreases | V::SpecRecommends | V::EmptyUsing
+                | V::EffectRow | V::RefinementPred => malformed = true,
             }
         }
         self.vals.0.truncate(base);

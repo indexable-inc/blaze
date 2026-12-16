@@ -755,14 +755,22 @@ fn digests_are_the_definition(what: &str, text: &str) -> Result<(), String> {
     // The text's tokens, lexed here.
     let lexed = parser::LexedStr::new(parser::Edition::Edition2024, text);
     let items = side.items();
+    // A macro sees its entire subtree. In preorder, its exclusive end also
+    // covers every nested macro, so only the outermost end is needed.
+    let mut bytes_until = 0;
+    let mut by_bytes = Vec::with_capacity(items.len());
+    for (at, item) in items.iter().enumerate() {
+        if item.flags.contains(blaze_surface::ItemFlags::MACRO_CALL) {
+            bytes_until = bytes_until.max(item.end.at());
+        }
+        by_bytes.push(at < bytes_until);
+    }
     let mut want = vec![(ContentId([0; 32]), ContentId([0; 32])); items.len()];
     for at in (0..items.len()).rev() {
         let item = &items[at];
         let (start, end) = (item.range.start, item.range.end);
-        // The crate docs' exception: an entry that calls a macro is fed by its bytes.
-        let by_bytes = item.flags.contains(blaze_surface::ItemFlags::MACRO_CALL);
         let run = |digest: &mut blaze_ids::Hasher, from: u32, to: u32| {
-            if by_bytes {
+            if by_bytes[at] {
                 digest.update(&[0]).part(&bytes[wide(from)..wide(to)]);
             } else {
                 defined_tokens(digest, bytes, &lexed, wide(from), wide(to), wide(end));
@@ -770,8 +778,8 @@ fn digests_are_the_definition(what: &str, text: &str) -> Result<(), String> {
         };
         let signature_end = start + item.signature.end;
         let mut digest = blaze_ids::Hasher::new(blaze_zir::file_items::SIGNATURE_DOMAIN);
-        // Edition 2024's byte.
-        digest.update(&[3]);
+        // Edition 2024's byte plus the verification gate bit.
+        digest.update(&[3 | (u8::from(side.verification().is_enabled()) << 2)]);
         let mut fed = start;
         let mut signature = None;
         let index = ItemIndex(u32::try_from(at).expect("a small outline"));
@@ -1046,7 +1054,8 @@ fn a_body_edit_changes_only_its_own_items_hashes() {
                     )));
                 }
             },
-            _ => (top, Vec::new()),
+            Snip::Fn(_) | Snip::Struct(_) | Snip::Enum(_) | Snip::Impl(_) | Snip::Call(_)
+            | Snip::Use(_) | Snip::Const(_) => (top, Vec::new()),
         };
         for (at, (old, new)) in before.items().iter().zip(after.items()).enumerate() {
             let at = ItemIndex(u32::try_from(at).expect("a small file"));

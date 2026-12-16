@@ -164,6 +164,34 @@ fn an_entry_that_calls_a_macro_keeps_its_bytes() {
 }
 
 #[test]
+fn macro_layout_reaches_every_descendant() {
+    let long = format!("mod m {{ fn f() {{ /*{}*/ 1 }} }}", "c".repeat(2048));
+    for (attr, old, new, names) in [
+        ("#[derive(D)] ", "struct S { x: u8 }", "struct S { x:    u8 }", &["S", "x"][..]),
+        ("#[inspect] ", "enum E { V { x: u8 } }", "enum E { V { x: /*gap*/ u8 } }", &["E", "V", "x"][..]),
+        ("#[attr_macro] ", "mod m { fn f() { 1 } }", "mod m { fn f() { /* c */ 1 } }", &["m", "f"][..]),
+        ("#[attr_macro] ", "mod m { fn f() { 1 } }", long.as_str(), &["m", "f"][..]),
+    ] {
+        for prefix in ["", attr] {
+            let before = format!("{prefix}{old}");
+            let after = format!("{prefix}{new}");
+            for text in [&before, &after] {
+                super::digests_are_the_definition("descendant layout", text).unwrap();
+            }
+            let (a, b) = (parse(&before), parse(&after));
+            for &name in names {
+                let changed = !prefix.is_empty();
+                assert_eq!(
+                    moved_as(&a, &before, &b, &after, name),
+                    (changed, changed && name == "x"),
+                    "{name} in {after}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn macro_input_spacing_and_tokens_move_its_key() {
     use parser::token_key::{adjacency_digest, token_digest};
 

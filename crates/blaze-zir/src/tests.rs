@@ -202,12 +202,14 @@ fn blaze_edition_records_lower_from_deferred_bodies() {
                 assert_eq!(field.shorthand, shorthand);
             }
         }
-        match (rest, base) {
-            ("", StructBase::None) | ("..", StructBase::Defaults) => {}
-            ("base", StructBase::Expr(id)) => {
+        match base {
+            StructBase::None => assert_eq!(rest, ""),
+            StructBase::Defaults => assert_eq!(rest, ".."),
+            StructBase::Expr(id) => {
+                assert_eq!(rest, "base");
                 assert_eq!(view.text_at(view.expr_range(id).unwrap()).unwrap(), "base");
             }
-            other => panic!("unexpected record rest: {other:?}"),
+            StructBase::Spreads(list) => panic!("unexpected record spreads: {list:?}"),
         }
     }
     assert!(records.next().is_none());
@@ -273,18 +275,18 @@ fn blaze_edition_inferred_enum_variants_lower_to_zir() {
         Some((view.name_text(name).unwrap(), kind))
     });
     assert_eq!(pat_variants.next(), Some(("Jit", InferredVariantPat::Unit)));
-    match pat_variants.next() {
-        Some(("Some", InferredVariantPat::Tuple { elems, rest: None })) => assert_eq!(elems.len, 1),
-        other => panic!("expected tuple variant pat, got {other:?}"),
-    }
-    match pat_variants.next() {
-        Some(("Standalone", InferredVariantPat::Struct { fields, rest: false })) => {
-            assert_eq!(fields.len, 1);
-            let fp = FieldPat::decode(view.rows(fields).unwrap()[0]).unwrap();
-            assert_eq!(view.name_text(fp.name).unwrap(), "link");
-        }
-        other => panic!("expected struct variant pat, got {other:?}"),
-    }
+    let tuple = pat_variants.next();
+    let Some(("Some", InferredVariantPat::Tuple { elems, rest: None })) = tuple else {
+        panic!("expected tuple variant pat, got {tuple:?}");
+    };
+    assert_eq!(elems.len, 1);
+    let record = pat_variants.next();
+    let Some(("Standalone", InferredVariantPat::Struct { fields, rest: false })) = record else {
+        panic!("expected struct variant pat, got {record:?}");
+    };
+    assert_eq!(fields.len, 1);
+    let fp = FieldPat::decode(view.rows(fields).unwrap()[0]).unwrap();
+    assert_eq!(view.name_text(fp.name).unwrap(), "link");
     assert!(pat_variants.next().is_none());
     drop(lowered);
 }
@@ -1402,11 +1404,13 @@ fn record_type_omission_and_multi_spread_lower_to_zir() {
             })
             .collect();
         assert_eq!(got_fields, expected_fields);
-        match (expected_spreads.len(), base) {
-            (1, StructBase::Expr(id)) => {
+        match base {
+            StructBase::Expr(id) => {
+                assert_eq!(expected_spreads.len(), 1);
                 assert_eq!(view.text_at(view.expr_range(id).unwrap()).unwrap(), expected_spreads[0]);
             }
-            (n, StructBase::Spreads(list)) if n >= 2 => {
+            StructBase::Spreads(list) => {
+                assert!(expected_spreads.len() >= 2);
                 let ids = view.ids(list).expect("spread ids");
                 let got_spreads: std::vec::Vec<_> = ids
                     .iter()
@@ -1414,7 +1418,7 @@ fn record_type_omission_and_multi_spread_lower_to_zir() {
                     .collect();
                 assert_eq!(got_spreads, expected_spreads);
             }
-            other => panic!("unexpected multi-spread base: {other:?}"),
+            StructBase::None | StructBase::Defaults => panic!("unexpected multi-spread base: {base:?}"),
         }
     }
     assert!(records.next().is_none());

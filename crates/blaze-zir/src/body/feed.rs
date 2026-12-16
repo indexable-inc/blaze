@@ -261,27 +261,50 @@ fn run_events<'s>(
     }
 }
 
+enum AttrToken {
+    Doc,
+    Pound,
+    Open,
+    Close,
+    Other,
+}
+
+fn attr_token(word: u32) -> AttrToken {
+    let kind = parser::word_kind(word);
+    if kind == SyntaxKind::OUTER_DOC_COMMENT {
+        AttrToken::Doc
+    } else if kind == SyntaxKind::POUND {
+        AttrToken::Pound
+    } else if kind == SyntaxKind::L_BRACK {
+        AttrToken::Open
+    } else if kind == SyntaxKind::R_BRACK {
+        AttrToken::Close
+    } else {
+        AttrToken::Other
+    }
+}
+
 /// Skips leading outer attributes (`#[...]` and outer doc comments) in `words`, returning the
 /// index of the first token after them, or `None` if an outer attribute has unclosed brackets.
 fn skip_outer_attrs(words: &[u32]) -> Option<usize> {
     let mut i = 0;
     while let Some(&word) = words.get(i) {
-        match parser::word_kind(word) {
-            SyntaxKind::OUTER_DOC_COMMENT => i += 1,
-            SyntaxKind::POUND if words.get(i + 1).is_some_and(|&next| parser::word_kind(next) == SyntaxKind::L_BRACK) => {
+        match attr_token(word) {
+            AttrToken::Doc => i += 1,
+            AttrToken::Pound if words.get(i + 1).is_some_and(|&next| matches!(attr_token(next), AttrToken::Open)) => {
                 i += 2;
                 let mut depth = 1usize;
                 while depth > 0 {
-                    let kind = parser::word_kind(*words.get(i)?);
+                    let kind = attr_token(*words.get(i)?);
                     i += 1;
                     match kind {
-                        SyntaxKind::L_BRACK => depth += 1,
-                        SyntaxKind::R_BRACK => depth -= 1,
-                        _ => {}
+                        AttrToken::Open => depth += 1,
+                        AttrToken::Close => depth -= 1,
+                        AttrToken::Doc | AttrToken::Pound | AttrToken::Other => {}
                     }
                 }
             }
-            _ => break,
+            AttrToken::Pound | AttrToken::Open | AttrToken::Close | AttrToken::Other => break,
         }
     }
     Some(i)

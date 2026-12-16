@@ -685,6 +685,92 @@ impl Sink for Holds {
     }
 }
 
+/// The forms an outline row distinguishes. A trait alias is a TRAIT with an equals
+/// sign. An item-level FOR_EXPR owns a list even though its detail stays opaque.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowKind {
+    Fn,
+    Struct,
+    Enum,
+    Union,
+    Trait,
+    Impl,
+    Const,
+    Static,
+    TypeAlias,
+    Mod,
+    Use,
+    ExternCrate,
+    ExternBlock,
+    MacroRules,
+    MacroDef,
+    MacroCall,
+    Variant,
+    RecordField,
+    TupleField,
+    For,
+    Machine,
+    Error,
+    Unhandled,
+}
+
+static ROW_KIND: [RowKind; SyntaxKind::__LAST as usize + 1] = {
+    let mut kinds = [RowKind::Unhandled; SyntaxKind::__LAST as usize + 1];
+    kinds[FN as usize] = RowKind::Fn;
+    kinds[STRUCT as usize] = RowKind::Struct;
+    kinds[ENUM as usize] = RowKind::Enum;
+    kinds[UNION as usize] = RowKind::Union;
+    kinds[TRAIT as usize] = RowKind::Trait;
+    kinds[IMPL as usize] = RowKind::Impl;
+    kinds[CONST as usize] = RowKind::Const;
+    kinds[STATIC as usize] = RowKind::Static;
+    kinds[TYPE_ALIAS as usize] = RowKind::TypeAlias;
+    kinds[MODULE as usize] = RowKind::Mod;
+    kinds[USE as usize] = RowKind::Use;
+    kinds[EXTERN_CRATE as usize] = RowKind::ExternCrate;
+    kinds[EXTERN_BLOCK as usize] = RowKind::ExternBlock;
+    kinds[MACRO_RULES as usize] = RowKind::MacroRules;
+    kinds[MACRO_DEF as usize] = RowKind::MacroDef;
+    kinds[MACRO_CALL as usize] = RowKind::MacroCall;
+    kinds[VARIANT as usize] = RowKind::Variant;
+    kinds[RECORD_FIELD as usize] = RowKind::RecordField;
+    kinds[TUPLE_FIELD as usize] = RowKind::TupleField;
+    kinds[FOR_EXPR as usize] = RowKind::For;
+    kinds[MACHINE_DEF as usize] = RowKind::Machine;
+    kinds[ERROR as usize] = RowKind::Error;
+    kinds[ATTR as usize] = RowKind::Error;
+    kinds[DOC_COMMENT as usize] = RowKind::Error;
+    kinds
+};
+
+/// Syntax kinds the text outline classifies as errors when it makes a row for them.
+pub(super) fn is_error_entry(kind: SyntaxKind) -> bool {
+    RowKind::classify(kind) == RowKind::Error
+}
+
+impl RowKind {
+    fn classify(syntax: SyntaxKind) -> Self {
+        ROW_KIND[syntax as usize]
+    }
+
+    fn starts_body(self, child: SyntaxKind, first: Option<SyntaxKind>, after_eq: bool) -> bool {
+        match self {
+            Self::Fn => child == BLOCK_EXPR,
+            Self::Mod => child == ITEM_LIST,
+            Self::Trait | Self::Impl => child == ASSOC_ITEM_LIST,
+            Self::For => matches!(child, ASSOC_ITEM_LIST | ITEM_LIST),
+            Self::ExternBlock => child == EXTERN_ITEM_LIST,
+            Self::Enum => child == VARIANT_LIST,
+            Self::Struct | Self::Union | Self::Variant => matches!(child, RECORD_FIELD_LIST | TUPLE_FIELD_LIST),
+            Self::MacroRules | Self::MacroCall => child == TOKEN_TREE,
+            Self::MacroDef => child == TOKEN_TREE && first == Some(L_CURLY),
+            Self::Const | Self::Static => after_eq,
+            Self::TypeAlias | Self::Use | Self::ExternCrate | Self::RecordField | Self::TupleField
+            | Self::Machine | Self::Error | Self::Unhandled => false,
+        }
+    }
+}
+
 /// What [`Rows::finish`] reads off an entry's direct children and tokens.
 #[derive(Default)]
 struct Facts {
@@ -807,7 +893,7 @@ impl Rows<'_, '_, '_> {
         let (inner, attr) = attr_of(kind, &self.s.tokens, self.text);
         let attr = match attr {
             AttrKind::Path { literal } => AttrKind::Path { literal: relative(literal, base) },
-            other => other,
+            AttrKind::Doc | AttrKind::Cfg | AttrKind::CfgAttr | AttrKind::MacroExport | AttrKind::Other => attr,
         };
         let range = self.range(start, end);
         with alloc = self.out.attrs.alloc() {
@@ -833,6 +919,8 @@ impl Rows<'_, '_, '_> {
     /// `nodes[lo..hi]`, each child and each token directly in it read in order.
     #[expect(clippy::too_many_arguments, reason = "an entry's node, its children and its row")]
     fn finish(&mut self, syntax: SyntaxKind, start: u32, end: u32, lo: u32, hi: u32, row: u32, mut attrs: AttrSpan, list_at: u32, eager: bool) {
+        use RowKind as R;
+        let form = R::classify(syntax);
         let node = self.range(start, end);
         let entry_start = node.start;
         let mut o = Facts { body_list_at: NONE, ..Facts::default() };
@@ -844,45 +932,26 @@ impl Rows<'_, '_, '_> {
             at = c.end.max(at);
             let range = self.range(c.start, c.end);
             let head = (c.end > c.start).then(|| self.ranges[c.start as usize].start);
-            match c.kind {
-                ATTR | DOC_COMMENT => {
-                    if !eager {
-                        attrs.end = self.push_attr(c.kind, c.start, c.end, entry_start);
-                    }
-                    continue;
+            if matches!(c.kind, ATTR | DOC_COMMENT) {
+                if !eager {
+                    attrs.end = self.push_attr(c.kind, c.start, c.end, entry_start);
                 }
-                VISIBILITY | RENAME => {
-                    self.record((c.start, c.end));
-                    match c.kind {
-                        VISIBILITY => {
-                            let tokens = &self.s.tokens;
-                            o.visibility = Some(crate::written_visibility(tokens.len(), |at| {
-                                (tokens[at].kind, tokens[at].range)
-                            }));
-                        }
-                        _ => o.rename = rename_of(&self.s.tokens),
-                    }
-                    o.head_start = o.head_start.or(head);
-                    continue;
-                }
-                _ => {}
+                continue;
             }
-            let next = self.kind(c.start as usize);
-            let starts_body = o.body.is_none()
-                && match syntax {
-                    FN => c.kind == BLOCK_EXPR,
-                    MODULE => c.kind == ITEM_LIST,
-                    TRAIT | IMPL => c.kind == ASSOC_ITEM_LIST,
-                    FOR_EXPR => matches!(c.kind, ASSOC_ITEM_LIST | ITEM_LIST),
-                    EXTERN_BLOCK => c.kind == EXTERN_ITEM_LIST,
-                    ENUM => c.kind == VARIANT_LIST,
-                    STRUCT | UNION | VARIANT => matches!(c.kind, RECORD_FIELD_LIST | TUPLE_FIELD_LIST),
-                    MACRO_RULES | MACRO_CALL => c.kind == TOKEN_TREE,
-                    MACRO_DEF => c.kind == TOKEN_TREE && next == Some(L_CURLY),
-                    CONST | STATIC => o.after_eq,
-                    _ => false,
-                };
-            if starts_body {
+            if matches!(c.kind, VISIBILITY | RENAME) {
+                self.record((c.start, c.end));
+                if c.kind == VISIBILITY {
+                    let tokens = &self.s.tokens;
+                    o.visibility = Some(crate::written_visibility(tokens.len(), |at| {
+                        (tokens[at].kind, tokens[at].range)
+                    }));
+                } else {
+                    o.rename = rename_of(&self.s.tokens);
+                }
+                o.head_start = o.head_start.or(head);
+                continue;
+            }
+            if o.body.is_none() && form.starts_body(c.kind, self.kind(c.start as usize), o.after_eq) {
                 o.before_body = Some(match c.start > start {
                     true => self.ranges[c.start as usize - 1].end,
                     false => self.offset_before(c.start),
@@ -891,24 +960,47 @@ impl Rows<'_, '_, '_> {
                 if is_list(c.kind) {
                     o.body_list_at = c.start;
                 }
-                if syntax == MACRO_CALL {
+                if form == R::MacroCall {
                     o.input = Some(range);
                 }
-                o.holds_items = c.holds && matches!(syntax, FN | CONST | STATIC);
+                o.holds_items = c.holds && matches!(form, R::Fn | R::Const | R::Static);
                 continue;
             }
             o.head_start = o.head_start.or(head);
-            match (syntax, c.kind) {
-                (_, child) if is_name_child(syntax, child) && c.start < c.end => {
-                    o.name.get_or_insert(range);
+            if is_name_child(syntax, c.kind) && c.start < c.end {
+                o.name.get_or_insert(range);
+                continue;
+            }
+            match form {
+                R::Use => {
+                    if c.kind == USE_TREE {
+                        o.tree = Some(range);
+                    }
                 }
-                (USE, USE_TREE) => o.tree = Some(range),
-                (MACRO_CALL, PATH) => o.path = Some(range),
-                (EXTERN_BLOCK, ABI) => o.abi = Some(range),
-                (RECORD_FIELD, _) if o.after_colon && o.ty.is_none() => o.ty = Some(range),
-                (TUPLE_FIELD, _) if c.kind != MUT_RESTRICTION && o.ty.is_none() => o.ty = Some(range),
-                (VARIANT | RECORD_FIELD, _) if o.after_eq && o.value.is_none() => o.value = Some(range),
-                _ => {}
+                R::MacroCall => {
+                    if c.kind == PATH {
+                        o.path = Some(range);
+                    }
+                }
+                R::ExternBlock => {
+                    if c.kind == ABI {
+                        o.abi = Some(range);
+                    }
+                }
+                R::RecordField if o.after_colon && o.ty.is_none() => o.ty = Some(range),
+                R::TupleField => {
+                    if c.kind != MUT_RESTRICTION {
+                        o.ty.get_or_insert(range);
+                    }
+                }
+                R::Variant | R::RecordField => {
+                    if o.after_eq {
+                        o.value.get_or_insert(range);
+                    }
+                }
+                R::Fn | R::Struct | R::Enum | R::Union | R::Trait | R::Impl | R::Const | R::Static
+                | R::TypeAlias | R::Mod | R::ExternCrate | R::MacroRules | R::MacroDef | R::For
+                | R::Machine | R::Error | R::Unhandled => {}
             }
         }
         self.s.order.truncate(from);
@@ -922,59 +1014,62 @@ impl Rows<'_, '_, '_> {
 
         let end_byte = node.end.max(entry_start);
         let rel = |part: Range| relative(part, entry_start);
-        let signature_end = match syntax {
-            CONST | STATIC => o.before_eq.or(o.before_body),
-            _ => o.before_body,
+        let signature_end = match form {
+            R::Const | R::Static => o.before_eq.or(o.before_body),
+            R::Fn | R::Struct | R::Enum | R::Union | R::Trait | R::Impl | R::TypeAlias
+            | R::Mod | R::Use | R::ExternCrate | R::ExternBlock | R::MacroRules | R::MacroDef
+            | R::MacroCall | R::Variant | R::RecordField | R::TupleField | R::For | R::Machine
+            | R::Error | R::Unhandled => o.before_body,
         }
         .or(o.before_semi)
         .unwrap_or(end_byte)
         .max(entry_start);
         let own = &self.out.attrs[attrs.to_usize()];
-        let kind = match syntax {
-            FN => ItemDetail::Fn { body_holds_items: o.holds_items },
-            STRUCT => ItemDetail::Struct,
-            ENUM => ItemDetail::Enum,
-            UNION => ItemDetail::Union,
-            TRAIT if o.before_eq.is_some() => ItemDetail::TraitAlias,
-            TRAIT => ItemDetail::Trait,
-            IMPL => ItemDetail::Impl,
-            CONST => ItemDetail::Const { body_holds_items: o.holds_items },
-            STATIC => ItemDetail::Static { body_holds_items: o.holds_items },
-            TYPE_ALIAS => ItemDetail::TypeAlias,
-            MODULE => ItemDetail::Mod {
+        let kind = match form {
+            R::Fn => ItemDetail::Fn { body_holds_items: o.holds_items },
+            R::Struct => ItemDetail::Struct,
+            R::Enum => ItemDetail::Enum,
+            R::Union => ItemDetail::Union,
+            R::Trait if o.before_eq.is_some() => ItemDetail::TraitAlias,
+            R::Trait => ItemDetail::Trait,
+            R::Impl => ItemDetail::Impl,
+            R::Const => ItemDetail::Const { body_holds_items: o.holds_items },
+            R::Static => ItemDetail::Static { body_holds_items: o.holds_items },
+            R::TypeAlias => ItemDetail::TypeAlias,
+            R::Mod => ItemDetail::Mod {
                 inline: o.body.is_some(),
                 path: own.iter().find_map(|attr| match attr.kind {
-                    AttrKind::Path { literal } if !attr.inner => Some(literal),
-                    _ => None,
+                    AttrKind::Path { literal } => (!attr.inner).then_some(literal),
+                    AttrKind::Doc | AttrKind::Cfg | AttrKind::CfgAttr | AttrKind::MacroExport | AttrKind::Other => None,
                 }),
             },
-            USE => ItemDetail::Use { tree: o.tree.map(rel) },
-            EXTERN_CRATE => ItemDetail::ExternCrate { rename: o.rename.map_or(Rename::Same, |rename| rename.map(rel)) },
-            EXTERN_BLOCK => ItemDetail::ExternBlock { abi: o.abi.map(rel) },
-            MACRO_RULES => ItemDetail::MacroRules {
+            R::Use => ItemDetail::Use { tree: o.tree.map(rel) },
+            R::ExternCrate => ItemDetail::ExternCrate { rename: o.rename.map_or(Rename::Same, |rename| rename.map(rel)) },
+            R::ExternBlock => ItemDetail::ExternBlock { abi: o.abi.map(rel) },
+            R::MacroRules => ItemDetail::MacroRules {
                 exported: own.iter().any(|attr| !attr.inner && attr.kind == AttrKind::MacroExport),
             },
-            MACRO_DEF => ItemDetail::MacroDef,
-            MACRO_CALL => ItemDetail::MacroCall { path: o.path.map(rel), input: o.input.map(rel) },
-            VARIANT => ItemDetail::Variant { discriminant: o.value.map(rel) },
-            RECORD_FIELD | TUPLE_FIELD => ItemDetail::Field { ty: o.ty.map(rel), default: o.value.map(rel) },
-            kind if is_error_entry(kind) => ItemDetail::Error,
-            syntax => ItemDetail::Unhandled { syntax: u16::from(syntax) },
+            R::MacroDef => ItemDetail::MacroDef,
+            R::MacroCall => ItemDetail::MacroCall { path: o.path.map(rel), input: o.input.map(rel) },
+            R::Variant => ItemDetail::Variant { discriminant: o.value.map(rel) },
+            R::RecordField | R::TupleField => ItemDetail::Field { ty: o.ty.map(rel), default: o.value.map(rel) },
+            R::Error => ItemDetail::Error,
+            R::For | R::Machine | R::Unhandled => ItemDetail::Unhandled { syntax: u16::from(syntax) },
         };
-        let by = match syntax {
-            TUPLE_FIELD => By::Position,
-            syntax if is_named(syntax) => By::Name(o.name.map(|name| {
+        let by = match form {
+            R::TupleField => By::Position,
+            R::Fn | R::Struct | R::Enum | R::Union | R::Trait | R::Const | R::Static
+            | R::TypeAlias | R::Mod | R::ExternCrate | R::MacroRules | R::MacroDef
+            | R::Variant | R::RecordField => By::Name(o.name.map(|name| {
                 let raw = name.of(self.text).starts_with("r#");
                 Range::new(name.start + if raw { 2 } else { 0 }, name.end)
             })),
-            _ => By::Head(Range::new(o.head_start.unwrap_or(signature_end).min(signature_end), signature_end)),
+            R::Impl | R::Use | R::ExternBlock | R::MacroCall | R::For | R::Machine
+            | R::Error | R::Unhandled => By::Head(Range::new(o.head_start.unwrap_or(signature_end).min(signature_end), signature_end)),
         };
         self.scan_to(end);
         let flags = self.take_flags(start, end);
-        let parent = match self.s.frames.last() {
-            Some(list) if list.row != NONE => Some(ItemIndex(list.row)),
-            _ => None,
-        };
+        let parent = self.s.frames.last().filter(|list| list.row != NONE).map(|list| ItemIndex(list.row));
         self.out.items[row as usize] = Item {
             detail: kind,
             parent,
@@ -1000,14 +1095,14 @@ impl Rows<'_, '_, '_> {
                 true => self.ranges[at - 1].end,
                 false => start,
             };
-            match self.tokens.kind(at) {
-                SEMICOLON => o.before_semi = Some(before),
-                EQ => {
-                    o.before_eq.get_or_insert(before);
-                    o.after_eq = true;
-                }
-                COLON => o.after_colon = true,
-                _ => {}
+            let kind = self.tokens.kind(at);
+            if kind == SEMICOLON {
+                o.before_semi = Some(before);
+            } else if kind == EQ {
+                o.before_eq.get_or_insert(before);
+                o.after_eq = true;
+            } else if kind == COLON {
+                o.after_colon = true;
             }
             o.head_start.get_or_insert(start);
         }
@@ -1038,11 +1133,9 @@ impl Rows<'_, '_, '_> {
 
 impl Sink for Rows<'_, '_, '_> {
     fn start(&mut self, at: u32) -> u32 {
-        let inner = match self.kind(at as usize) {
-            Some(INNER_DOC_COMMENT) => true,
-            Some(POUND) => self.kind(at as usize + 1) == Some(BANG),
-            _ => false,
-        };
+        let first = self.kind(at as usize);
+        let inner = first == Some(INNER_DOC_COMMENT)
+            || (first == Some(POUND) && self.kind(at as usize + 1) == Some(BANG));
         let base = narrow(self.s.nodes.len());
         let mut frame = Frame {
             shape: Shape::Plain,

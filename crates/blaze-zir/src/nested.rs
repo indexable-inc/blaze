@@ -33,6 +33,44 @@ use blaze_surface::Range;
 
 use crate::scratch::{Guarded, vector};
 
+// Disjoint sets for the token scanners below. Keep every lexer variant explicit so a
+// new token forces a decision about the scans in which it is significant.
+macro_rules! passive_tokens {
+    () => { (
+        TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }
+        | TokenKind::Frontmatter { .. } | TokenKind::ForcedKeywordIdent | TokenKind::UnknownPrefix
+        | TokenKind::UnknownPrefixLifetime | TokenKind::RawLifetime | TokenKind::GuardedStrPrefix
+        | TokenKind::Literal { .. } | TokenKind::Lifetime { .. } | TokenKind::Dot | TokenKind::At
+        | TokenKind::Tilde | TokenKind::Eq | TokenKind::Gt | TokenKind::Minus | TokenKind::And
+        | TokenKind::Slash | TokenKind::Caret | TokenKind::Percent | TokenKind::Eof
+    ) };
+}
+
+macro_rules! leaf_tokens {
+    () => { (
+        passive_tokens!() | TokenKind::Ident | TokenKind::RawIdent | TokenKind::Unknown
+        | TokenKind::InvalidIdent | TokenKind::Semi | TokenKind::Comma | TokenKind::Pound
+        | TokenKind::Bang | TokenKind::Dollar | TokenKind::Colon | TokenKind::Or
+        | TokenKind::Lt | TokenKind::Plus | TokenKind::Star | TokenKind::Question
+    ) };
+}
+
+macro_rules! group_tokens {
+    () => { (
+        TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace
+        | TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace
+    ) };
+}
+
+fn opening_delimiter(kind: TokenKind) -> Option<(u8, TokenKind)> {
+    match kind {
+        TokenKind::OpenParen => Some((b'(', TokenKind::CloseParen)),
+        TokenKind::OpenBracket => Some((b'[', TokenKind::CloseBracket)),
+        TokenKind::OpenBrace => Some((b'{', TokenKind::CloseBrace)),
+        leaf_tokens!() | TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => None,
+    }
+}
+
 /// One brace group of the body: the group around it, and where its braces are in the text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Block {
@@ -566,12 +604,17 @@ fn visit_cfg_gates(
                     State::Idle
                 }
             }
-            State::Pound { start } => match kind {
-                TokenKind::OpenBracket => State::Attr { start, body_start: at, depth: 1 },
-                TokenKind::Bang => State::SkipInner { depth: 0 },
-                TokenKind::Pound => State::Pound { start: t_start },
-                _ => State::Idle,
-            },
+            State::Pound { start } => {
+                if kind == TokenKind::OpenBracket {
+                    State::Attr { start, body_start: at, depth: 1 }
+                } else if kind == TokenKind::Bang {
+                    State::SkipInner { depth: 0 }
+                } else if kind == TokenKind::Pound {
+                    State::Pound { start: t_start }
+                } else {
+                    State::Idle
+                }
+            }
             State::SkipInner { depth } => {
                 if depth == 0 {
                     if kind == TokenKind::OpenBracket {
@@ -649,7 +692,7 @@ pub fn has_macro_call(text: &str) -> bool {
                 TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
                     attr_depth -= 1;
                 }
-                _ => {}
+                leaf_tokens!() => {}
             }
             continue;
         }
@@ -678,7 +721,10 @@ pub fn has_macro_call(text: &str) -> bool {
             TokenKind::RawIdent => {
                 after_ident = true;
             }
-            _ => {}
+            passive_tokens!() | TokenKind::Unknown | TokenKind::InvalidIdent
+                | TokenKind::Semi | TokenKind::Comma | TokenKind::Bang | TokenKind::Dollar
+                | TokenKind::Colon | TokenKind::Or | TokenKind::Lt | TokenKind::Plus
+                | TokenKind::Star | TokenKind::Question | group_tokens!() => {}
         }
     }
     false
@@ -717,7 +763,8 @@ pub fn has_writing_block(text: &str) -> bool {
                     return true;
                 }
             }
-            _ => {}
+            leaf_tokens!() | TokenKind::OpenParen | TokenKind::OpenBracket
+            | TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {}
         }
         at += len;
     }
@@ -753,7 +800,8 @@ fn outer_brace_span(text: &str) -> Option<(usize, usize)> {
                         return Some((open_pos, at));
                     }
                 }
-                _ => {}
+                leaf_tokens!() | TokenKind::OpenParen | TokenKind::OpenBracket
+                | TokenKind::CloseParen | TokenKind::CloseBracket => {}
             }
             at += len;
             continue;
@@ -776,7 +824,7 @@ fn outer_brace_span(text: &str) -> Option<(usize, usize)> {
             TokenKind::Gt if brace == 0 && group == 0 && !prev_arrow => {
                 angle = angle.saturating_sub(1)
             }
-            _ => {}
+            leaf_tokens!() => {}
         }
         if !matches!(
             kind,
@@ -997,12 +1045,7 @@ fn std_expr_call_shape(
             continue;
         }
         if stage == 1 {
-            let (delim, close) = match kind {
-                TokenKind::OpenParen => (b'(', TokenKind::CloseParen),
-                TokenKind::OpenBracket => (b'[', TokenKind::CloseBracket),
-                TokenKind::OpenBrace => (b'{', TokenKind::CloseBrace),
-                _ => return None,
-            };
+            let (delim, close) = opening_delimiter(kind)?;
             calls[0] = StdCallRec {
                 macro_idx,
                 delim,
@@ -1032,7 +1075,11 @@ fn std_expr_call_shape(
                     rec.has_semi = true;
                     rec.in_arg = false;
                 }
-                _ => {
+                passive_tokens!() | TokenKind::Ident | TokenKind::RawIdent
+                    | TokenKind::Unknown | TokenKind::InvalidIdent | TokenKind::Pound
+                    | TokenKind::Bang | TokenKind::Dollar | TokenKind::Colon | TokenKind::Or
+                    | TokenKind::Lt | TokenKind::Plus | TokenKind::Star | TokenKind::Question
+                    | group_tokens!() => {
                     if !rec.in_arg {
                         rec.arg_count = rec.arg_count.checked_add(1)?;
                         rec.in_arg = true;
@@ -1041,13 +1088,7 @@ fn std_expr_call_shape(
             }
         }
 
-        let open_delim = match kind {
-            TokenKind::OpenParen => Some((b'(', TokenKind::CloseParen)),
-            TokenKind::OpenBracket => Some((b'[', TokenKind::CloseBracket)),
-            TokenKind::OpenBrace => Some((b'{', TokenKind::CloseBrace)),
-            _ => None,
-        };
-        if let Some((delim, close)) = open_delim {
+        if let Some((delim, close)) = opening_delimiter(kind) {
             if let ArgPrev::Bang { std_idx } = prev {
                 let nested_idx = std_idx?;
                 if call_count >= MAX_STD_ARG_CALLS || sp >= MAX_STD_ARG_BRACKETS {
@@ -1129,16 +1170,21 @@ fn std_expr_call_shape(
         prev = match kind {
             TokenKind::Colon => match prev {
                 ArgPrev::Colon => ArgPrev::DoubleColon,
-                _ => ArgPrev::Colon,
+                ArgPrev::Other | ArgPrev::DoubleColon | ArgPrev::Dollar | ArgPrev::Ident { .. }
+                | ArgPrev::RawOrGroup | ArgPrev::Bang { .. } => ArgPrev::Colon,
             },
             TokenKind::Bang => match prev {
                 ArgPrev::Ident { std_idx, not_macro: false } => ArgPrev::Bang { std_idx },
                 ArgPrev::RawOrGroup | ArgPrev::Dollar => ArgPrev::Bang { std_idx: None },
-                _ => ArgPrev::Other,
+                ArgPrev::Other | ArgPrev::Colon | ArgPrev::DoubleColon | ArgPrev::Bang { .. }
+                | ArgPrev::Ident { not_macro: true, .. } => ArgPrev::Other,
             },
             TokenKind::Dollar => ArgPrev::Dollar,
             TokenKind::RawIdent => ArgPrev::RawOrGroup,
-            _ => ArgPrev::Other,
+            passive_tokens!() | TokenKind::Ident | TokenKind::Unknown
+                | TokenKind::InvalidIdent | TokenKind::Semi | TokenKind::Comma
+                | TokenKind::Pound | TokenKind::Or | TokenKind::Lt | TokenKind::Plus
+                | TokenKind::Star | TokenKind::Question | group_tokens!() => ArgPrev::Other,
         };
     }
 
@@ -1431,7 +1477,7 @@ pub fn after_first_top_level_comma(text: &str) -> Option<&str> {
             TokenKind::Comma if depth == 0 => {
                 return text.get(at..);
             }
-            _ => {}
+            leaf_tokens!() => {}
         }
     }
     if depth != 0 { Some(text) } else { None }
@@ -1482,6 +1528,52 @@ enum Through {
         first: (usize, usize),
         segments: u32,
     },
+}
+
+impl Through {
+    fn word<'t>(self, w: &'t str, segments: &mut [&'t str; MAX_PATH_SEGMENTS]) -> Option<Self> {
+        match self {
+            Self::Dollar if w == "crate" => Some(Self::Path(0)),
+            Self::Sep(n) => {
+                *segments.get_mut(n)? = w;
+                Some(Self::Path(n + 1))
+            }
+            Self::Idle | Self::Word | Self::Bang | Self::Dollar | Self::Path(_) | Self::Colon(_)
+            | Self::PathBang(_) | Self::Pound | Self::Close | Self::CloseColon | Self::CloseSep
+            | Self::AttrOpen | Self::AttrPath { .. } => {
+                Some(if not_a_macro(w) { Self::Idle } else { Self::Word })
+            }
+        }
+    }
+
+    // A repetition's `)`, optional `::` and operator can end a macro path like a word:
+    // `$($m)+! { .. }`. This deliberately also accepts `(a) * !(b)`.
+    fn punctuation(self, kind: TokenKind) -> Self {
+        match self {
+            Self::Path(n) if kind == TokenKind::Colon => Self::Colon(n),
+            Self::Colon(n) if kind == TokenKind::Colon => Self::Sep(n),
+            Self::Word | Self::Path(0) if kind == TokenKind::Bang => Self::Bang,
+            Self::Path(n) if kind == TokenKind::Bang => Self::PathBang(n),
+            Self::Close if kind == TokenKind::Colon => Self::CloseColon,
+            Self::CloseColon if kind == TokenKind::Colon => Self::CloseSep,
+            Self::Close | Self::CloseSep
+                if matches!(kind, TokenKind::Star | TokenKind::Plus | TokenKind::Question) =>
+            {
+                Self::Word
+            }
+            Self::Idle | Self::Word | Self::Bang | Self::Dollar | Self::Path(_) | Self::Colon(_)
+            | Self::Sep(_) | Self::PathBang(_) | Self::Pound | Self::Close | Self::CloseColon
+            | Self::CloseSep | Self::AttrOpen | Self::AttrPath { .. } => {
+                if kind == TokenKind::CloseParen {
+                    Self::Close
+                } else if kind == TokenKind::Dollar {
+                    Self::Dollar
+                } else {
+                    Self::Idle
+                }
+            }
+        }
+    }
 }
 
 /// What a macro's expansion may do beyond the body it is called in (D189, point 3): one
@@ -1557,69 +1649,53 @@ pub fn effect_through<'t>(
         let open =
             matches!(kind, TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace);
         let word = matches!(kind, TokenKind::Ident | TokenKind::RawIdent);
-        state = match (state, kind) {
-            (Through::Pound, TokenKind::OpenBracket) => Through::AttrOpen,
+        state = match state {
+            Through::Pound if kind == TokenKind::OpenBracket => Through::AttrOpen,
             // `#!` (an inner attribute) or a `#` not starting an attribute: not read, so taken
             // to emit (rule 3).
-            (Through::Pound, _) => {
+            Through::Pound => {
                 effect.emits_surface = true;
                 Through::Idle
             }
-            (Through::AttrOpen, _) if word => Through::AttrPath { first: (start, at), segments: 1 },
+            Through::AttrOpen if word => Through::AttrPath { first: (start, at), segments: 1 },
             // `#[$m]`: the caller's attribute.
-            (Through::AttrOpen, _) => {
+            Through::AttrOpen => {
                 effect.emits_surface = true;
                 Through::Idle
             }
-            (Through::AttrPath { first, segments }, TokenKind::Colon) => {
+            Through::AttrPath { first, segments } if kind == TokenKind::Colon => {
                 Through::AttrPath { first, segments }
             }
-            (Through::AttrPath { first, segments }, _) if word => {
+            Through::AttrPath { first, segments } if word => {
                 Through::AttrPath { first, segments: segments + 1 }
             }
-            (Through::AttrPath { first, segments }, _) => {
+            Through::AttrPath { first, segments } => {
                 if !inert_attr(&text[first.0..first.1], segments) {
                     effect.emits_surface = true;
                 }
                 Through::Idle
             }
-            (now, _) if word => {
+            Through::Idle | Through::Word | Through::Bang | Through::Dollar | Through::Path(_)
+            | Through::Colon(_) | Through::Sep(_) | Through::PathBang(_) | Through::Close
+            | Through::CloseColon | Through::CloseSep if word => {
                 let w = &text[start..at];
                 effect.emits_surface |= SURFACE_WORDS.contains(&w);
                 effect.binds_at_top |= BINDING_WORDS.contains(&w);
-                match now {
-                    Through::Dollar if w == "crate" => Through::Path(0),
-                    Through::Sep(n) if n < MAX_PATH_SEGMENTS => {
-                        segments[n] = w;
-                        Through::Path(n + 1)
-                    }
-                    Through::Sep(_) => return MacroEffect::ANY,
-                    _ if not_a_macro(w) => Through::Idle,
-                    _ => Through::Word,
-                }
+                let Some(next) = state.word(w, &mut segments) else {
+                    return MacroEffect::ANY;
+                };
+                next
             }
-            (Through::Path(n), TokenKind::Colon) => Through::Colon(n),
-            (Through::Colon(n), TokenKind::Colon) => Through::Sep(n),
-            (Through::Word | Through::Path(0), TokenKind::Bang) => Through::Bang,
-            (Through::Path(n), TokenKind::Bang) => Through::PathBang(n),
-            (Through::Bang, _) if open || kind == TokenKind::Dollar => return MacroEffect::ANY,
-            (Through::PathBang(n), _) if open || kind == TokenKind::Dollar => {
+            Through::Bang if open || kind == TokenKind::Dollar => return MacroEffect::ANY,
+            Through::PathBang(n) if open || kind == TokenKind::Dollar => {
                 effect = effect.or(callee(&segments[..n]));
                 if kind == TokenKind::Dollar { Through::Dollar } else { Through::Idle }
             }
-            // `$($m)+! { .. }` (evm2's `for_each_spec!`): a repetition's `)`, an optional `::`
-            // separator and its operator end a macro's path as a word does (a superset: `(a) *
-            // !(b)` reads as a call too).
-            (_, TokenKind::CloseParen) => Through::Close,
-            (Through::Close, TokenKind::Colon) => Through::CloseColon,
-            (Through::CloseColon, TokenKind::Colon) => Through::CloseSep,
-            (
-                Through::Close | Through::CloseSep,
-                TokenKind::Star | TokenKind::Plus | TokenKind::Question,
-            ) => Through::Word,
-            (_, TokenKind::Dollar) => Through::Dollar,
-            (_, TokenKind::Pound) => Through::Pound,
-            _ => Through::Idle,
+            Through::Idle | Through::Word | Through::Bang | Through::Dollar | Through::Path(_)
+            | Through::Colon(_) | Through::Sep(_) | Through::PathBang(_) | Through::Close
+            | Through::CloseColon | Through::CloseSep => {
+                if kind == TokenKind::Pound { Through::Pound } else { state.punctuation(kind) }
+            }
         };
     }
     effect
@@ -1656,50 +1732,34 @@ pub fn may_declare_through<'t>(text: &'t str, callee: &mut dyn FnMut(&[&'t str])
         }
         let open =
             matches!(kind, TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace);
-        state = match (state, kind) {
-            (now, TokenKind::Ident | TokenKind::RawIdent) => {
+        state = match state {
+            Through::Idle | Through::Word | Through::Bang | Through::Dollar | Through::Path(_)
+            | Through::Colon(_) | Through::Sep(_) | Through::PathBang(_) | Through::Close
+            | Through::CloseColon | Through::CloseSep | Through::Pound | Through::AttrOpen
+            | Through::AttrPath { .. } if matches!(kind, TokenKind::Ident | TokenKind::RawIdent) => {
                 let w = &text[start..at];
                 if ITEM_WORDS.contains(&w) {
                     return true;
                 }
-                match now {
-                    Through::Dollar if w == "crate" => Through::Path(0),
-                    Through::Sep(n) if n < MAX_PATH_SEGMENTS => {
-                        segments[n] = w;
-                        Through::Path(n + 1)
-                    }
-                    Through::Sep(_) => return true,
-                    _ if not_a_macro(w) => Through::Idle,
-                    _ => Through::Word,
-                }
+                let Some(next) = state.word(w, &mut segments) else {
+                    return true;
+                };
+                next
             }
-            (Through::Path(n), TokenKind::Colon) => Through::Colon(n),
-            (Through::Colon(n), TokenKind::Colon) => Through::Sep(n),
-            (Through::Word | Through::Path(0), TokenKind::Bang) => Through::Bang,
-            (Through::Path(n), TokenKind::Bang) => Through::PathBang(n),
             // A call by a word, or `$m ! $args` (a transcriber calls a macro on a fragment that
             // holds its brackets): resolved at the call site, so it may write anything.
-            (Through::Bang, _) if open || kind == TokenKind::Dollar => return true,
-            (Through::PathBang(n), _) if open || kind == TokenKind::Dollar => {
+            Through::Bang if open || kind == TokenKind::Dollar => return true,
+            Through::PathBang(n) if open || kind == TokenKind::Dollar => {
                 if callee(&segments[..n]) {
                     return true;
                 }
                 // `$crate::m! $args`: the `$` starts the fragment.
                 if kind == TokenKind::Dollar { Through::Dollar } else { Through::Idle }
             }
-            // `$($m)+! { .. }` (evm2's `for_each_spec!`, which calls the macro its caller names
-            // by a repeated path): a repetition's `)`, an optional `::` separator and its
-            // operator end a macro's path as a word does. A superset: `(a) * !(b)` reads as a
-            // call too.
-            (_, TokenKind::CloseParen) => Through::Close,
-            (Through::Close, TokenKind::Colon) => Through::CloseColon,
-            (Through::CloseColon, TokenKind::Colon) => Through::CloseSep,
-            (
-                Through::Close | Through::CloseSep,
-                TokenKind::Star | TokenKind::Plus | TokenKind::Question,
-            ) => Through::Word,
-            (_, TokenKind::Dollar) => Through::Dollar,
-            _ => Through::Idle,
+            Through::Idle | Through::Word | Through::Bang | Through::Dollar | Through::Path(_)
+            | Through::Colon(_) | Through::Sep(_) | Through::PathBang(_) | Through::Close
+            | Through::CloseColon | Through::CloseSep | Through::Pound | Through::AttrOpen
+            | Through::AttrPath { .. } => state.punctuation(kind),
         };
     }
     false
@@ -1931,11 +1991,13 @@ fn attrs_emit(item: &str) -> bool {
                 if !inert_attr(&item[first.0..first.1], segments) {
                     return true;
                 }
-                match kind {
-                    TokenKind::CloseBracket => AttrAt::Between,
-                    _ if open => AttrAt::Input(1),
+                if kind == TokenKind::CloseBracket {
+                    AttrAt::Between
+                } else if open {
+                    AttrAt::Input(1)
+                } else {
                     // `#[doc = ".."]`: the input runs to the `]`.
-                    _ => AttrAt::Input(0),
+                    AttrAt::Input(0)
                 }
             }
             AttrAt::Input(0) if kind == TokenKind::CloseBracket => AttrAt::Between,
@@ -2277,7 +2339,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
         let was_can_start_closure = core::mem::take(&mut can_start_closure);
         let block = match stack.last() {
             Some(Open::Brace(b)) => Some(*b),
-            _ => None,
+            Some(Open::Other { .. } | Open::Call) | None => None,
         };
         if is_open {
             let enclosing = block.or_else(|| heads.last().and_then(|h| h.inherited_block));
@@ -2291,15 +2353,15 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
             // the attribute's: it opens no block, is no call, and leaves the statement at its
             // start, so the item written after the attribute is still found.
             let in_attr = matches!(stack.last(), Some(Open::Other { stmt: true }));
-            let open = match (kind, bang_of) {
-                _ if in_attr => Open::Other { stmt: true },
+            let open = match (bang_of, in_attr) {
+                (_, true) => Open::Other { stmt: true },
                 // `name!(..)`, `name![..]`, `name!{..}`: the arguments are not read. A call in
                 // a block is listed under the innermost one, at a statement's start or in an
                 // expression (the Reference, "Statements", "Item declarations": an item a
                 // block expression declares is scoped to that block, wherever the block stands:
                 // `let read = tokio::select! { .. }` writes `{ mod __tokio_select_util { .. }
                 // .. }`, reth's `with_adapter!` writes `{ type $A = ..; $body }`).
-                (_, Some(head)) => {
+                (Some(head), false) => {
                     if let Some(head) = head {
                         if let Some(block) = enclosing {
                             open_call = Some((false, out.calls.len()));
@@ -2337,8 +2399,8 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                     Open::Call
                 }
                 // `extern "C" { .. }` at a statement's start: an item whose body this is.
-                (TokenKind::OpenBrace, None)
-                    if fresh && lead == Lead::Extern && block.is_some() =>
+                (None, false)
+                    if kind == TokenKind::OpenBrace && fresh && lead == Lead::Extern && block.is_some() =>
                 {
                     skip = Some(Skip {
                         kind: NestedKind::ExternBlock,
@@ -2356,7 +2418,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                     call_start = None;
                     continue;
                 }
-                (TokenKind::OpenBrace, None) => {
+                (None, false) if kind == TokenKind::OpenBrace => {
                     let id = offset(out.blocks.len());
                     let parent = enclosing;
                     let none = Range { start: offset(start), end: offset(start) };
@@ -2442,10 +2504,10 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 }
                 // `#[..]`, `#![..]` (inside a block at statement start, or outside blocks in a
                 // head/signature/group) and `pub(..)` leave the statement at its start.
-                (TokenKind::OpenBracket, None) => {
+                (None, false) if kind == TokenKind::OpenBracket => {
                     Open::Other { stmt: (fresh || block.is_none()) && was_pound }
                 }
-                _ => Open::Other { stmt: fresh && was_pub },
+                (None, false) => Open::Other { stmt: fresh && was_pub },
             };
             let keeps = matches!(open, Open::Other { stmt: true });
             // A statement starting with a group (`#[cfg(x)] (a, m!());`): under way, under the
@@ -2507,7 +2569,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                                     && !heads.last().is_some_and(|h| h.in_if_let_pat || h.match_head)
                             }
                         }
-                        _ => false,
+                        Some(Open::Other { .. } | Open::Call) | None => false,
                     };
                     stmt_start = None;
                 }
@@ -2542,11 +2604,11 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                                     top_elem_attrs = outer_attrs(text, top_attr_start, offset(at));
                                 }
                             }
-                            _ => {}
+                            Some(Open::Other { stmt: true } | Open::Call) | None => {}
                         }
                     }
                 }
-                Some(_) => {
+                Some(Open::Other { stmt: false } | Open::Call) => {
                     fresh = false;
                     stmt_start = None;
                 }
@@ -2575,7 +2637,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                         top.with_head = WithHead::None;
                         top.ctrl_head = true;
                     }
-                    _ => {
+                    (leaf_tokens!() | group_tokens!(), _) => {
                         top.with_head = WithHead::None;
                     }
                 }
@@ -2623,19 +2685,20 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                             top.elem_fresh = true;
                         }
                     }
-                    _ => {}
+                    (passive_tokens!() | TokenKind::Ident | TokenKind::RawIdent
+                        | TokenKind::Unknown | TokenKind::InvalidIdent | TokenKind::Semi
+                        | TokenKind::Pound | TokenKind::Bang | TokenKind::Dollar
+                        | TokenKind::Colon | TokenKind::Or | TokenKind::Plus
+                        | TokenKind::Star | TokenKind::Question | group_tokens!(), _) => {}
                 }
                 if !matches!(kind, TokenKind::Pound | TokenKind::Comma)
                     && !(kind == TokenKind::Bang && was_pound)
                 {
                     top.elem_fresh = false;
                 }
-                after_struct_head = match (kind, word) {
-                    (TokenKind::Ident, Some(w)) => !not_struct_head(w),
-                    (TokenKind::RawIdent, _) => true,
-                    (TokenKind::Gt, _) => !was_eq && !was_minus,
-                    _ => false,
-                };
+                after_struct_head = word.is_some_and(|w| !not_struct_head(w))
+                    || kind == TokenKind::RawIdent
+                    || (kind == TokenKind::Gt && !was_eq && !was_minus);
                 after_dot = kind == TokenKind::Dot;
                 after_eq = kind == TokenKind::Eq;
                 after_minus = kind == TokenKind::Minus;
@@ -2669,7 +2732,12 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                         top_attr_start = None;
                         top_elem_fresh = true;
                     }
-                    _ => {}
+                    (passive_tokens!() | TokenKind::Ident | TokenKind::RawIdent
+                        | TokenKind::Unknown | TokenKind::InvalidIdent | TokenKind::Semi
+                        | TokenKind::Comma | TokenKind::Pound | TokenKind::Bang
+                        | TokenKind::Dollar | TokenKind::Colon | TokenKind::Or
+                        | TokenKind::Plus | TokenKind::Star | TokenKind::Question
+                        | group_tokens!(), _) => {}
                 }
                 if top_angle_depth == 1
                     && !matches!(kind, TokenKind::Pound | TokenKind::Comma | TokenKind::Lt)
@@ -2729,7 +2797,11 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                     path_start = Some(offset(start));
                     call_start = path_start;
                 }
-                _ => {
+                passive_tokens!() | TokenKind::Unknown | TokenKind::InvalidIdent
+                    | TokenKind::Semi | TokenKind::Comma | TokenKind::Bang
+                    | TokenKind::Dollar | TokenKind::Colon | TokenKind::Or | TokenKind::Lt
+                    | TokenKind::Plus | TokenKind::Star | TokenKind::Question
+                    | group_tokens!() => {
                     after_dollar = kind == TokenKind::Dollar;
                     path_start = None;
                     call_start = None;
@@ -2741,12 +2813,9 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
         after_dot = kind == TokenKind::Dot;
         after_eq = kind == TokenKind::Eq;
         after_minus = kind == TokenKind::Minus;
-        after_struct_head = match (kind, word) {
-            (TokenKind::Ident, Some(w)) => !not_struct_head(w),
-            (TokenKind::RawIdent, _) => true,
-            (TokenKind::Gt, _) => !was_eq && !was_minus,
-            _ => false,
-        };
+        after_struct_head = word.is_some_and(|w| !not_struct_head(w))
+            || kind == TokenKind::RawIdent
+            || (kind == TokenKind::Gt && !was_eq && !was_minus);
         can_start_closure = matches!(kind, TokenKind::Eq | TokenKind::Colon | TokenKind::Comma)
             || (kind == TokenKind::Gt && was_eq)
             || matches!(word, Some("move" | "async" | "return" | "yield" | "break"));
@@ -2760,7 +2829,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                     top.with_head = WithHead::None;
                     top.ctrl_head = true;
                 }
-                _ => {
+                (leaf_tokens!() | group_tokens!(), _) => {
                     top.with_head = WithHead::None;
                 }
             }
@@ -2790,7 +2859,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                     top.ctrl_head = false;
                     top.in_if_let_pat = false;
                 }
-                _ => {}
+                (leaf_tokens!() | group_tokens!(), _) => {}
             }
         }
         // `async` keeps the statement fresh for a possible `fn`. A following
@@ -2830,7 +2899,11 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 TokenKind::Gt if !was_eq && !was_minus && st.angle_depth > 0 => {
                     st.angle_depth -= 1;
                 }
-                _ => {}
+                passive_tokens!() | TokenKind::Ident | TokenKind::RawIdent
+                    | TokenKind::Unknown | TokenKind::InvalidIdent | TokenKind::Semi
+                    | TokenKind::Comma | TokenKind::Pound | TokenKind::Bang
+                    | TokenKind::Dollar | TokenKind::Colon | TokenKind::Lt | TokenKind::Plus
+                    | TokenKind::Star | TokenKind::Question | group_tokens!() => {}
             }
         }
         match kind {
@@ -3077,7 +3150,10 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 fresh = false;
                 lead = Lead::None;
             }
-            _ => {
+            passive_tokens!() | TokenKind::Unknown | TokenKind::InvalidIdent
+                | TokenKind::Comma | TokenKind::Pound | TokenKind::Bang | TokenKind::Dollar
+                | TokenKind::Colon | TokenKind::Or | TokenKind::Lt | TokenKind::Plus
+                | TokenKind::Star | TokenKind::Question | group_tokens!() => {
                 // A statement starting with an operator or a literal (`#[cfg(x)] *p = m!();`):
                 // under way, under the outer attributes before it.
                 if fresh {
@@ -3332,7 +3408,7 @@ fn skip_balanced_delim(
                     return Some((inner_start, tok_start));
                 }
             }
-            _ => {}
+            leaf_tokens!() => {}
         }
     }
     None
@@ -3392,7 +3468,11 @@ fn is_global_builtin_derive_list(args: &str) -> bool {
                     last_seg = unraw_ident(args.get(ns..ne).unwrap_or(""));
                     segs = segs.saturating_add(1);
                 }
-                _ => {
+                passive_tokens!() | TokenKind::Ident | TokenKind::RawIdent
+                    | TokenKind::Unknown | TokenKind::InvalidIdent | TokenKind::Semi
+                    | TokenKind::Pound | TokenKind::Bang | TokenKind::Dollar | TokenKind::Or
+                    | TokenKind::Lt | TokenKind::Plus | TokenKind::Star | TokenKind::Question
+                    | group_tokens!() => {
                     let _ = s;
                     return false;
                 }
@@ -3529,7 +3609,7 @@ fn is_textual_inert_attr_body(body: &str) -> bool {
                             arg_idx += 1;
                             arg_start = off;
                         }
-                        _ => {}
+                        leaf_tokens!() => {}
                     }
                 }
                 if depth != 0 {
@@ -3787,7 +3867,10 @@ fn parse_lhs_metas<'a>(lhs: &'a str) -> Option<MetaTable<'a>> {
                 }
             }
             TokenKind::Unknown | TokenKind::InvalidIdent => return None,
-            _ => {}
+            passive_tokens!() | TokenKind::Ident | TokenKind::RawIdent | TokenKind::Semi
+                | TokenKind::Comma | TokenKind::Pound | TokenKind::Bang | TokenKind::Colon
+                | TokenKind::Or | TokenKind::Lt | TokenKind::Plus | TokenKind::Star
+                | TokenKind::Question => {}
         }
         prev2 = prev1;
         prev1 = kind;
@@ -3887,7 +3970,9 @@ fn slice_has_forbidden_rhs_tokens(slice: &str) -> bool {
             }
             TokenKind::Dollar => prev_dollar = true,
             TokenKind::Unknown | TokenKind::InvalidIdent => return true,
-            _ => prev_dollar = false,
+            passive_tokens!() | TokenKind::Semi | TokenKind::Comma | TokenKind::Pound
+                | TokenKind::Bang | TokenKind::Colon | TokenKind::Or | TokenKind::Lt
+                | TokenKind::Plus | TokenKind::Star | TokenKind::Question => prev_dollar = false,
         }
     }
     sp != 0
@@ -4086,7 +4171,8 @@ fn check_self_call_args(args: &str, metas: &MetaTable<'_>) -> TextualEffect {
                 // Keep `prev_ident_or_group` for `$($m)+!`.
             }
             TokenKind::Unknown | TokenKind::InvalidIdent => return TextualEffect::Always,
-            _ => {
+            passive_tokens!() | TokenKind::Semi | TokenKind::Comma | TokenKind::Bang
+                | TokenKind::Colon | TokenKind::Or | TokenKind::Lt => {
                 prev_dollar = false;
                 prev_ident_or_group = false;
             }
@@ -4128,7 +4214,10 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
                     return (TextualEffect::Always, false);
                 }
             }
-            _ => {}
+            passive_tokens!() | TokenKind::Semi | TokenKind::Comma | TokenKind::Pound
+                | TokenKind::Bang | TokenKind::Dollar | TokenKind::Colon | TokenKind::Or
+                | TokenKind::Lt | TokenKind::Plus | TokenKind::Star | TokenKind::Question
+                | group_tokens!() => {}
         }
 
         // Delimiter tracking (at all depths).
@@ -4220,7 +4309,7 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
                 }
                 continue;
             }
-            _ => {}
+            leaf_tokens!() => {}
         }
 
         if !in_item_pos {
@@ -4306,7 +4395,10 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
                     }
                     RhsPath::None => RhsPath::LeadColon1(e),
                     RhsPath::LeadColon1(prev_e) if s == prev_e => RhsPath::LeadSep,
-                    _ => RhsPath::Other,
+                    RhsPath::Dollar | RhsPath::DollarCrateColon1(_) | RhsPath::DollarCrateSep
+                    | RhsPath::DollarCrateSeg(_) | RhsPath::LeadColon1(_) | RhsPath::LeadSep
+                    | RhsPath::GlobalCoreStdColon1 { .. } | RhsPath::GlobalCoreStdSep { .. }
+                    | RhsPath::Bare(_) | RhsPath::Other => RhsPath::Other,
                 };
             }
             TokenKind::Ident | TokenKind::RawIdent => {
@@ -4369,24 +4461,23 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
                                 RhsPath::Bare(w)
                             }
                         }
-                        _ => RhsPath::Other,
+                        RhsPath::None | RhsPath::Dollar | RhsPath::DollarCrate
+                        | RhsPath::DollarCrateColon1(_) | RhsPath::DollarCrateSep
+                        | RhsPath::DollarCrateSeg(_) | RhsPath::LeadColon1(_) | RhsPath::LeadSep
+                        | RhsPath::GlobalCoreStd { .. } | RhsPath::GlobalCoreStdColon1 { .. }
+                        | RhsPath::GlobalCoreStdSep { .. } | RhsPath::Bare(_) | RhsPath::Other => RhsPath::Other,
                     };
                 }
             }
             TokenKind::Bang => {
                 let peek = cursor;
                 let next_tok = next_non_trivia(rhs, &mut cursor);
-                let is_call_open = next_tok.and_then(|(nk, _, _)| match nk {
-                    TokenKind::OpenParen => Some(TokenKind::CloseParen),
-                    TokenKind::OpenBracket => Some(TokenKind::CloseBracket),
-                    TokenKind::OpenBrace => Some(TokenKind::CloseBrace),
-                    _ => None,
-                });
+                let is_call_open = next_tok.and_then(|(nk, _, _)| opening_delimiter(nk));
                 let is_dollar_args = next_tok.is_some_and(|(nk, _, _)| nk == TokenKind::Dollar);
                 if is_dollar_args {
                     return (TextualEffect::Always, false);
                 }
-                let Some(close_tok) = is_call_open else {
+                let Some((_, close_tok)) = is_call_open else {
                     // Not a macro invocation (`!=`, unary `!expr`, `-> !`).
                     cursor = peek;
                     path = RhsPath::None;
@@ -4421,7 +4512,11 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
                             return (TextualEffect::Always, false);
                         }
                     }
-                    _ => return (TextualEffect::Always, false),
+                    RhsPath::None | RhsPath::Dollar | RhsPath::DollarCrate
+                    | RhsPath::DollarCrateColon1(_) | RhsPath::DollarCrateSep
+                    | RhsPath::DollarCrateSeg(_) | RhsPath::LeadColon1(_) | RhsPath::LeadSep
+                    | RhsPath::GlobalCoreStd { .. } | RhsPath::GlobalCoreStdColon1 { .. }
+                    | RhsPath::GlobalCoreStdSep { .. } | RhsPath::Bare(_) | RhsPath::Other => return (TextualEffect::Always, false),
                 }
                 path = RhsPath::None;
             }
@@ -4438,7 +4533,9 @@ fn analyze_rhs(self_name: &str, metas: &MetaTable<'_>, rhs: &str) -> (TextualEff
                     return (TextualEffect::Always, false);
                 }
             }
-            _ => {
+            passive_tokens!() | TokenKind::Unknown | TokenKind::InvalidIdent
+                | TokenKind::Comma | TokenKind::Or | TokenKind::Plus | TokenKind::Star
+                | TokenKind::Question | group_tokens!() => {
                 path = RhsPath::None;
             }
         }
@@ -4462,11 +4559,8 @@ pub fn textual_effect_rules_for(
     let mut bare_self = false;
     let mut cursor = 0usize;
     while let Some((open_kind, _, _)) = next_non_trivia(rules, &mut cursor) {
-        let lhs_close = match open_kind {
-            TokenKind::OpenParen => TokenKind::CloseParen,
-            TokenKind::OpenBracket => TokenKind::CloseBracket,
-            TokenKind::OpenBrace => TokenKind::CloseBrace,
-            _ => return (TextualEffect::Always, false),
+        let Some((_, lhs_close)) = opening_delimiter(open_kind) else {
+            return (TextualEffect::Always, false);
         };
         let Some((lhs_s, lhs_e)) = skip_balanced_delim(rules, &mut cursor, lhs_close) else {
             return (TextualEffect::Always, false);
@@ -4486,11 +4580,8 @@ pub fn textual_effect_rules_for(
         let Some((rhs_open, _, _)) = next_non_trivia(rules, &mut cursor) else {
             return (TextualEffect::Always, false);
         };
-        let rhs_close = match rhs_open {
-            TokenKind::OpenParen => TokenKind::CloseParen,
-            TokenKind::OpenBracket => TokenKind::CloseBracket,
-            TokenKind::OpenBrace => TokenKind::CloseBrace,
-            _ => return (TextualEffect::Always, false),
+        let Some((_, rhs_close)) = opening_delimiter(rhs_open) else {
+            return (TextualEffect::Always, false);
         };
         let Some((rhs_s, rhs_e)) = skip_balanced_delim(rules, &mut cursor, rhs_close) else {
             return (TextualEffect::Always, false);
@@ -4641,7 +4732,9 @@ pub fn call_input_may_emit_textual(input: &str) -> bool {
                 prev_ident_or_group = kind == TokenKind::CloseParen;
             }
             TokenKind::Unknown | TokenKind::InvalidIdent => return true,
-            _ => prev_ident_or_group = false,
+            passive_tokens!() | TokenKind::Semi | TokenKind::Comma | TokenKind::Bang
+                | TokenKind::Dollar | TokenKind::Colon | TokenKind::Or | TokenKind::Lt
+                | TokenKind::Plus | TokenKind::Star | TokenKind::Question => prev_ident_or_group = false,
         }
     }
     sp != 0
