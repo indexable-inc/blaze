@@ -21,12 +21,12 @@ use blaze_own::Vec;
 
 use super::cbor::{Reader, Writer};
 use super::run::Symbol;
-use super::{LONGEST_FRAME, RecordId, WireError, id, variant};
+use super::{LONGEST_FRAME, List, RecordId, WireError, id, variant};
 use crate::Slot;
 use crate::sink::Bytes;
 
 /// Schema version of the background opt tier-up and mid-loop OSR wire.
-pub const TIER_UP_SCHEMA: u32 = 3;
+pub const TIER_UP_SCHEMA: u32 = 4;
 
 /// Maximum 3-bit OSR urgency (`0..=7`, matching V8's `osr_urgency > loop_depth` gating).
 pub const OSR_URGENCY_MAX: u8 = 7;
@@ -54,13 +54,15 @@ pub struct TierUpRequest {
 }
 
 /// Parent -> child delivery of a compiled opt `CodeRecord` ready for atomic slot-word swap.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct TierUpReady<'a> {
     pub slot: Slot,
     pub symbol: Symbol,
     pub record: RecordId,
     pub code_record: &'a [u8],
     pub values: &'a [u8],
+    /// Declared callee slots whose bodies were inlined into this record.
+    pub inlined: List<'a, Slot>,
 }
 
 /// Messages sent from the running child launcher to the parent over descriptor 3.
@@ -91,7 +93,7 @@ pub fn iter_heat_entries(entries: &[u8]) -> impl Iterator<Item = (Slot, u32)> + 
 }
 
 /// Messages sent from the parent to the running child launcher over descriptor 3.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum TierUpDown<'a> {
     /// Enables tiered JIT-on-call in the child with bounded threshold and inflight limit.
     Enable { threshold: u32, max_inflight: u32 },
@@ -282,9 +284,8 @@ impl<'a> TierUpDown<'a> {
                 to.text("max_inflight");
                 to.uint(u64::from(max_inflight));
             }
-            TierUpDown::Ready(TierUpReady { slot, symbol, record, code_record, values }) => {
-                // Canonical key order: "slot"(4), "record"(6), "symbol"(6), "values"(6), "code_record"(11).
-                variant(to, "TierUpReady", 5);
+            TierUpDown::Ready(TierUpReady { slot, symbol, record, code_record, values, inlined }) => {
+                variant(to, "TierUpReady", 6);
                 to.text("slot");
                 to.uint(u64::from(slot.0));
                 to.text("record");
@@ -293,6 +294,8 @@ impl<'a> TierUpDown<'a> {
                 to.bytes(&symbol.0);
                 to.text("values");
                 to.bytes(values);
+                to.text("inlined");
+                inlined.write(to);
                 to.text("code_record");
                 to.bytes(code_record);
             }
@@ -346,7 +349,7 @@ impl<'a> TierUpDown<'a> {
                 TierUpDown::Enable { threshold, max_inflight }
             }
             "TierUpReady" => {
-                from.map(5, "TierUpReady, a map of 5")?;
+                from.map(6, "TierUpReady, a map of 6")?;
                 from.key("slot")?;
                 let slot = Slot(from.uint32("a slot past the 32 bits a table has")?);
                 from.key("record")?;
@@ -355,13 +358,15 @@ impl<'a> TierUpDown<'a> {
                 let symbol = Symbol(id(&mut from, "a symbol is 32 bytes")?);
                 from.key("values")?;
                 let values = from.bytes()?;
+                from.key("inlined")?;
+                let inlined = List::read(&mut from)?;
                 from.key("code_record")?;
                 let code_at = from.at();
                 let code_record = from.bytes()?;
                 if code_record.is_empty() {
                     return Err(WireError::Range { at: code_at, what: "an empty opt code record" });
                 }
-                TierUpDown::Ready(TierUpReady { slot, symbol, record, code_record, values })
+                TierUpDown::Ready(TierUpReady { slot, symbol, record, code_record, values, inlined })
             }
             "TierUpSkip" => {
                 from.map(2, "TierUpSkip, a map of 2")?;
@@ -439,6 +444,7 @@ mod tests {
             record: RecordId([0x99; 32]),
             code_record: b"opt-code-record-bytes",
             values: &[1, 0, 0, 0],
+            inlined: List::of(&[Slot(1), Slot(256), Slot(u32::MAX)]),
         });
         buf.clear();
         ready.encode_into(10, &mut (&mut *buf, alloc)).expect("encode TierUpReady");
@@ -478,6 +484,7 @@ mod tests {
             record: RecordId([2; 32]),
             code_record: &[],
             values: &[],
+            inlined: List::of(&[]),
         });
         buf.clear();
         empty.encode_into(2, &mut (&mut *buf, alloc)).expect("encode empty");

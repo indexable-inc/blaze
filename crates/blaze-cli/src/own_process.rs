@@ -71,7 +71,7 @@ use blaze_launch::wire::tier_up::{
     MAX_INFLIGHT_TIERUP, TIER_UP_CALL_THRESHOLD, TierUpDown, TierUpReady, TierUpUp,
     is_tier_up_frame, iter_heat_entries,
 };
-use blaze_launch::wire::{LONGEST_FRAME, RecordId, split};
+use blaze_launch::wire::{LONGEST_FRAME, List, RecordId, split};
 use blaze_mem::Arena;
 use blaze_own::cap::{Soa, Vec as CapVec};
 use blaze_own::{
@@ -3571,12 +3571,13 @@ impl<'a, 'l, F, D: Driver> TierUpFront<'a, 'l, F, D> {
         symbol: [u8; 32],
         key: CodeKey,
         baseline: impl Fn(&[u8; 32]) -> Option<[u8; 32]>,
+        selected_deps: Option<&mut Covariant<'_, CapVec<([u8; 32], [u8; 32])>>>,
         roots: &mut Covariant<'_, CapVec<(CasKey, CasKey)>>,
     ) -> Result<Option<VerifiedRecordBytes<'l>>, ParentError> {
         let alloc = roots.get().1;
         match load_opt_cas_for_machine_with_deps(
             self.lent, symbol, key.0.0, self.isa, self.machine.features, self.producer(),
-            baseline, None, roots, alloc,
+            baseline, selected_deps, roots, alloc,
         ).map_err(ParentError::OptStore)? {
             OptLookup::Hit((ptr, rec, bytes)) => {
                 with alloc = alloc { roots.push((ptr, rec)); }
@@ -3787,7 +3788,7 @@ impl<F: Front, D: Driver> Front for TierUpFront<'_, '_, F, D> {
     where
         Self: 'b,
     {
-        let Some(proof) = self.cached_opt(symbol.0, base_key, baseline, &mut self.loaded_opt_keys.borrow_mut())? else {
+        let Some(proof) = self.cached_opt(symbol.0, base_key, baseline, None, &mut self.loaded_opt_keys.borrow_mut())? else {
             return Ok(None);
         };
         let bytes = proof.bytes();
@@ -3910,6 +3911,7 @@ struct SymbolTierTable<'id, 't> {
     _brand: blaze_own::Brand<'id>,
     cols: SymbolTierCols,
     promoted: CapVec<OptPromoted<'t>>,
+    promoted_inlined: CapVec<[u8; 32]>,
     // Only the delta from the authenticated base. Keep the full GC root log separately.
     opt_bindings: LtHashMap,
     pgo_count: u32,
@@ -3939,6 +3941,7 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
             _brand: blaze_own::Brand::PHANTOM,
             cols: SymbolTierCols::new(),
             promoted: CapVec::new(),
+            promoted_inlined: CapVec::new(),
             opt_bindings: LtHashMap::new(),
             pgo_count: 0,
             loaded_opt_count: 0,
@@ -4090,8 +4093,17 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
         &mut self,
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
         sym: [u8; 32],
-        prom: OptPromoted<'t>,
+        record_id: [u8; 32],
+        code_bytes: VerifiedRecordBytes<'t>,
+        inlined_callees: &[[u8; 32]],
     ) {
+        let prom = OptPromoted {
+            record_id,
+            code_bytes,
+            inlined_start: u32::try_from(self.promoted_inlined.len()).expect("inline slab offset fits u32"),
+            inlined_len: u32::try_from(inlined_callees.len()).expect("inline callee count fits u32"),
+        };
+        with alloc = *alloc.alloc() { self.promoted_inlined.extend_from_slice(inlined_callees); }
         let row = self.ensure_row(alloc, sym);
         if let Some(overlay) = self.overlay.as_mut() {
             overlay.insert(sym);
@@ -4112,10 +4124,18 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
     }
 
     #[inline]
-    fn promoted_of(&self, sym: &[u8; 32]) -> Option<OptPromoted<'t>> {
+    fn promoted_of(&self, sym: &[u8; 32]) -> Option<PromotedOpt<'_, 't>> {
         let row = self.row_of(sym)?;
         let pidx = self.cols.column::<TIER_PROMOTED>()[row];
-        (pidx != PROMOTED_NONE).then(|| self.promoted.as_slice()[pidx as usize])
+        (pidx != PROMOTED_NONE).then(|| {
+            let prom = self.promoted.as_slice()[pidx as usize];
+            let start = prom.inlined_start as usize;
+            PromotedOpt {
+                record_id: prom.record_id,
+                code_bytes: prom.code_bytes,
+                inlined_callees: &self.promoted_inlined.as_slice()[start..start + prom.inlined_len as usize],
+            }
+        })
     }
 
     #[inline]
@@ -4223,6 +4243,7 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
         self.index.drop_with(*alloc.alloc());
         self.cols.drop_with(*alloc.alloc());
         self.promoted.drop_with(*alloc.alloc());
+        self.promoted_inlined.drop_with(*alloc.alloc());
         self.opt_bindings.drop_with(*alloc.alloc());
         self.changed_rows.drop_with(*alloc.alloc());
         self.heated_rows.drop_with(*alloc.alloc());
@@ -4405,6 +4426,20 @@ fn record_loaded_slot_flags<'id>(
 struct OptPromoted<'t> {
     record_id: [u8; 32],
     code_bytes: VerifiedRecordBytes<'t>,
+    inlined_start: u32,
+    inlined_len: u32,
+}
+
+struct PromotedOpt<'a, 't> {
+    record_id: [u8; 32],
+    code_bytes: VerifiedRecordBytes<'t>,
+    inlined_callees: &'a [[u8; 32]],
+}
+
+fn inlined_symbols<'a>(deps: &[([u8; 32], [u8; 32])], alloc: Alloc<'a>) -> Scratch<'a, [u8; 32]> {
+    let mut symbols = with alloc = alloc { Scratch::with_capacity(deps.len()) };
+    with alloc = alloc { symbols.extend_from_iter(deps.iter().map(|&(sym, _)| sym)); }
+    symbols
 }
 
 /// Short socket poll tick whenever `JitScheduler::has_inflight()` is true so completed Tier-0
@@ -4906,17 +4941,6 @@ where
 struct OptForTierUp<'b>(&'b [u8]);
 
 impl<'b> OptForTierUp<'b> {
-    fn resolve<'r, 'a, 'm, F: Front, D: Driver>(
-        symbol: [u8; 32],
-        proof: VerifiedRecordBytes<'b>,
-        lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, D>, Chosen<'r, 'a>>,
-        needs: &Needs<'_>,
-        values: &mut Covariant<'_, CapVec<u8>>,
-    ) -> Result<Option<Self>, ParentError> {
-        let Some(code) = Self::check(symbol, proof, lazy, needs)? else { return Ok(None) };
-        Ok(resolve_opt_values_in(lazy, symbol, proof, values)?.then_some(code))
-    }
-
     fn check<F: Front, D: run_parent::Folder, StoreD: Driver>(
         symbol: [u8; 32],
         bytes: VerifiedRecordBytes<'b>,
@@ -4946,14 +4970,53 @@ impl<'b> OptForTierUp<'b> {
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "TierUpReady wire encoder carrying slot, symbol, record, code, values, and output buffer")]
+/// Only a promotion with every inline dependency bound to this run may reach the wire.
+struct VerifiedPromotion<'a, 'b> {
+    record_id: [u8; 32],
+    code: OptForTierUp<'b>,
+    values: &'a [u8],
+    inlined: &'a [Slot],
+}
+
+impl<'a, 'b> VerifiedPromotion<'a, 'b> {
+    fn resolve<'r, 'l, 'm, F: Front, D: Driver>(
+        sym: [u8; 32],
+        prom: PromotedOpt<'_, 'b>,
+        lazy: &mut Lazy<'r, 'l, TierUpFront<'l, 'm, F, D>, Chosen<'r, 'l>>,
+        needs: &Needs<'_>,
+        values_out: &'a mut Covariant<'_, CapVec<u8>>,
+        inlined_out: &'a mut Covariant<'_, CapVec<Slot>>,
+    ) -> Result<Option<Self>, ParentError> {
+        let PromotedOpt { record_id, code_bytes, inlined_callees } = prom;
+        values_out.clear();
+        inlined_out.clear();
+        let Some(code) = OptForTierUp::check(sym, code_bytes, lazy, needs)? else { return Ok(None) };
+        for callee_sym in inlined_callees {
+            let Some((slot, _)) = needs.symbol_slot_key(callee_sym) else {
+                inlined_out.clear();
+                return Ok(None);
+            };
+            if !inlined_out.as_slice().contains(&slot) {
+                with alloc = inlined_out.get().1 { inlined_out.push(slot); }
+            }
+        }
+        match resolve_opt_values_in(lazy, sym, code_bytes, values_out) {
+            Ok(true) => {}
+            failed @ (Ok(false) | Err(_)) => {
+                values_out.clear();
+                inlined_out.clear();
+                return failed.map(|_| None);
+            }
+        }
+        Ok(Some(Self { record_id, code, values: values_out.as_slice(), inlined: inlined_out.as_slice() }))
+    }
+}
+
 fn append_tier_up_ready(
     seq: &mut u64,
     slot: Slot,
     symbol: [u8; 32],
-    record_id: [u8; 32],
-    code: OptForTierUp<'_>,
-    values: &[u8],
+    prom: VerifiedPromotion<'_, '_>,
     alloc: Alloc<'_>,
     out: &mut WireOut<Alloc<'_>>,
 ) -> Result<(), LoopError> {
@@ -4961,9 +5024,10 @@ fn append_tier_up_ready(
     let msg = TierUpDown::Ready(TierUpReady {
         slot,
         symbol: WireSymbol(symbol),
-        record: RecordId(record_id),
-        code_record: code.0,
-        values,
+        record: RecordId(prom.record_id),
+        code_record: prom.code.0,
+        values: prom.values,
+        inlined: List::of(prom.inlined),
     });
     msg.encode(*seq, &mut buf).map_err(ParentError::Wire).map_err(LoopError::Parent)?;
     *seq = seq.wrapping_add(1);
@@ -5971,7 +6035,11 @@ fn persist_tier_up<'r, 'a, 'm, 't, 'id, F: Front, D: Driver>(
             return false;
         }
     }
-    table.record_promoted(brand_alloc, sym, OptPromoted { record_id, code_bytes });
+    if done.inlined_callees.iter().any(|(callee, _)| needs.symbol_slot_key(callee).is_none()) {
+        return false;
+    }
+    let callees = inlined_symbols(done.inlined_callees, alloc);
+    table.record_promoted(brand_alloc, sym, record_id, code_bytes, callees.as_slice());
     true
 }
 
@@ -6104,10 +6172,12 @@ where
         return Ok(());
     }
     let mut values = Covariant::new(CapVec::new(), alloc);
+    let mut inlined = Covariant::new(CapVec::new(), alloc);
     if let Some((slot, prom)) = requested.zip(tier_table.promoted_of(&sym)) {
-        let resolved = OptForTierUp::resolve(sym, prom.code_bytes, lazy, needs, &mut values).map_err(LoopError::Parent)?;
-        if let Some(code) = resolved {
-            append_tier_up_ready(tier_up_seq, slot, sym, prom.record_id, code, values.as_slice(), alloc, out)?;
+        let resolved = VerifiedPromotion::resolve(sym, prom, lazy, needs, &mut values, &mut inlined)
+            .map_err(LoopError::Parent)?;
+        if let Some(ready) = resolved {
+            append_tier_up_ready(tier_up_seq, slot, sym, ready, alloc, out)?;
         } else {
             append_tier_up_skip(tier_up_seq, slot, sym, alloc, out)?;
         }
@@ -6124,27 +6194,26 @@ where
     let slot = requested.unwrap_or(published_slot);
     let (lent, isa, machine) = (front.lent, front.isa, front.machine);
     let first_binding = opt_cas_keys.len();
+    let mut inlined_deps = Covariant::new(CapVec::new(), alloc);
     let cached = front.cached_opt(
-        sym, base_key, |s| needs.symbol_slot_key(s).map(|(_, k)| k.0.0), opt_cas_keys,
+        sym, base_key, |s| needs.symbol_slot_key(s).map(|(_, k)| k.0.0), Some(&mut inlined_deps), opt_cas_keys,
     ).map_err(LoopError::Parent)?;
     tier_table.bind_opts(brand_alloc, &opt_cas_keys.as_slice()[first_binding..]);
-    let resolved = match cached {
-        Some(proof) => resolve_opt_values_in(lazy, sym, proof, &mut values).map_err(LoopError::Parent)?.then_some(proof),
-        None => None,
-    };
-    if let Some(code_bytes) = resolved {
-        let code = OptForTierUp::check(sym, code_bytes, lazy, needs).map_err(LoopError::Parent)?;
-        if code.is_none() {
-            lazy.image_sources().0.opt_rejected_target();
-        }
-        // Proactive probes must validate the targets before marking an identical record.
-        if requested.is_none() && code.is_none() {
-            return Ok(());
-        }
+    if let Some(code_bytes) = cached {
         let record_id = blaze_blake3::hash(code_bytes.bytes());
+        let callees = inlined_symbols(inlined_deps.as_slice(), alloc);
+        let prom = PromotedOpt { record_id, code_bytes, inlined_callees: callees.as_slice() };
+        let Some(ready) = VerifiedPromotion::resolve(sym, prom, lazy, needs, &mut values, &mut inlined)
+            .map_err(LoopError::Parent)? else {
+            lazy.image_sources().0.opt_rejected_target();
+            if requested.is_some() {
+                append_tier_up_skip(tier_up_seq, slot, sym, alloc, out)?;
+            }
+            return Ok(());
+        };
         if needs.published_record(&sym) == Some(RecordId(record_id)) {
             tier_table.mark_newly_no_tierup(brand_alloc, sym);
-        } else if let Some(code) = code {
+        } else {
             // The crash reporter needs the same CAS record as the child on
             // both overlay hits and ordinary proactive/runtime replays.
             lazy.image_sources().0.loaded_opt_records.borrow_mut().insert(record_id, code_bytes.bytes());
@@ -6152,13 +6221,13 @@ where
                 tier_table.mark_loaded_opt(brand_alloc, sym);
                 accepted.insert(sym);
             } else {
-                tier_table.record_promoted(brand_alloc, sym, OptPromoted { record_id, code_bytes });
+                tier_table.record_promoted(brand_alloc, sym, record_id, code_bytes, callees.as_slice());
                 tier_table.cas_replayed = tier_table.cas_replayed.saturating_add(1);
             }
             if requested.is_none() {
                 out_flush.compact(out);
             }
-            append_tier_up_ready(tier_up_seq, slot, sym, record_id, code, values.as_slice(), alloc, out)?;
+            append_tier_up_ready(tier_up_seq, slot, sym, ready, alloc, out)?;
             return Ok(());
         }
     } else if replay.is_none() {
@@ -6573,20 +6642,13 @@ where
                     JitEffect::EmitTierUpReady { slot, symbol, .. } => {
                         if let Some(prom) = tier_table.promoted_of(&symbol.0).filter(|_| *open) {
                             let mut val_scratch = Covariant::new(CapVec::new(), alloc);
+                            let mut inlined = Covariant::new(CapVec::new(), alloc);
                             out_flush.compact(out);
-                            let resolved = OptForTierUp::resolve(symbol.0, prom.code_bytes, lazy, needs, &mut val_scratch)
-                                .map_err(LoopError::Parent)?;
-                            if let Some(code) = resolved {
-                                append_tier_up_ready(
-                                    tier_up_seq,
-                                    Slot(slot.0),
-                                    symbol.0,
-                                    prom.record_id,
-                                    code,
-                                    val_scratch.as_slice(),
-                                    alloc,
-                                    out,
-                                )?;
+                            let resolved = VerifiedPromotion::resolve(
+                                symbol.0, prom, lazy, needs, &mut val_scratch, &mut inlined,
+                            ).map_err(LoopError::Parent)?;
+                            if let Some(ready) = resolved {
+                                append_tier_up_ready(tier_up_seq, Slot(slot.0), symbol.0, ready, alloc, out)?;
                             } else {
                                 append_tier_up_skip(tier_up_seq, Slot(slot.0), symbol.0, alloc, out)?;
                             }
@@ -9344,6 +9406,42 @@ mod tests {
         assert!(!opt_cas_keys.is_empty(), "opt CAS record must still be collected for GC rooting");
     }
 
+    #[test]
+    fn verified_promotion_requires_every_inlined_callee_slot() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let io = Io::simulated(SimWorld::new(157, Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
+        let fs = io.need_fs().expect("fs");
+        let root_dir = fs.root();
+        let lent = sim_store(158, 42, &StoreSettings::default(), alloc).expect("store");
+        let mut store = MemoryStore::new_in(alloc);
+        let caller = sym_of(1);
+        let callee = sym_of(2);
+        let mut lazy = SimTarget::new(b"inline slots").pooled(
+            SimFront::empty(caller, &EmptyForm), &lent,
+            RecordsDir { cx: &cx, dir: &root_dir }, &mut store, alloc,
+        );
+        let rows = [caller, callee].map(|sym| start_list::Row {
+            symbol: WireSymbol(sym), key: CodeKey(ContentId(sym)), record: RecordId(sym),
+        });
+        let needs = placed_needs([3; 32], &rows, alloc);
+        let bytes = fleet_test_code_record(alloc);
+        let record_id = blaze_blake3::hash(&bytes);
+        let code_bytes = read_record(&bytes).expect("code").verified_bytes();
+        let mut values = Covariant::new(CapVec::new(), alloc);
+        let mut inlined = Covariant::new(CapVec::new(), alloc);
+        let prom = PromotedOpt { record_id, code_bytes, inlined_callees: &[callee, callee] };
+        let ready = VerifiedPromotion::resolve(caller, prom, &mut lazy, &needs, &mut values, &mut inlined)
+            .expect("resolve").expect("declared callee");
+        assert_eq!(ready.inlined, &[Slot(1)]);
+        with alloc = alloc { values.push(42); }
+        let missing = PromotedOpt { record_id, code_bytes, inlined_callees: &[callee, sym_of(3)] };
+        assert!(VerifiedPromotion::resolve(caller, missing, &mut lazy, &needs, &mut values, &mut inlined)
+            .expect("resolve").is_none());
+        assert!(values.is_empty());
+        assert!(inlined.is_empty());
+    }
+
     /// Zero-leak proof (`Counting::assert_empty`) for the zero-stored-allocator `SymbolTierTable`
     /// (branded map, packed columns and sparse promotions), exercising all
     /// six collapsed roles (`pgo_weight`, `loaded_opt`, `loaded_no_tierup`, `newly_no_tierup`,
@@ -9385,10 +9483,9 @@ mod tests {
                     table.record_promoted(
                         &alloc,
                         sym,
-                        OptPromoted {
-                            record_id: [i as u8; 32],
-                            code_bytes: if i % 12 == 0 { code_a } else { code_b },
-                        },
+                        [i as u8; 32],
+                        if i % 12 == 0 { code_a } else { code_b },
+                        &[[i as u8; 32], sym],
                     );
                 }
             }
@@ -9408,6 +9505,7 @@ mod tests {
             assert!(!table.should_skip_tier_up(&sym1));
             let stored = table.promoted_of(&sym12).expect("stored promotion");
             assert!(core::ptr::eq(stored.code_bytes.bytes(), code_a.bytes()));
+            assert_eq!(stored.inlined_callees, &[[12; 32], sym12]);
             assert_eq!(table.observed_heat(&sym12), 15);
             assert!(!table.changed_rows.is_empty());
             assert!(table.is_newly_no_tierup(&blaze_blake3::hash(&7u32.to_le_bytes())));
@@ -10057,14 +10155,10 @@ mod tests {
                 changed.insert(sym, OptOverride::new(row, &[], proof, &[]));
                 assert!(!image_matches_opt(&view, &changed, alloc, |_| unreachable!()).expect("same count, new record"));
                 let mut fresh = LinearGuard::new(SymbolTierTable::new(), |t: SymbolTierTable<'_, '_>| t.drop_with(&branded));
-                fresh.record_promoted(&branded, sym, OptPromoted {
-                    record_id, code_bytes: read_record(&code).expect("promotion").verified_bytes(),
-                });
+                fresh.record_promoted(&branded, sym, record_id, read_record(&code).expect("promotion").verified_bytes(), &[sym]);
                 assert_eq!(fresh.promoted_of(&sym).expect("promotion").record_id, record_id);
-                fresh.record_promoted(&branded, sym, OptPromoted {
-                    record_id: blaze_blake3::hash(&replacement),
-                    code_bytes: proof,
-                });
+                fresh.record_promoted(&branded, sym, blaze_blake3::hash(&replacement), proof, &[]);
+                assert!(fresh.promoted_of(&sym).expect("replacement").inlined_callees.is_empty());
                 assert_eq!(fresh.promoted_of(&sym).expect("replacement").record_id, blaze_blake3::hash(&replacement));
             });
         }
@@ -10603,10 +10697,9 @@ mod tests {
                 let ptr = opt_ptr_key(sym, [9; 32], target.isa, target.machine.features, target.producer_bytes);
                 tiers.save_opt(sym, || save_opt_cas(&lent, ptr, &code).map(|(_, wrote)| wrote));
                 assert!(tiers.wrote_new_opt);
-                tiers.record_promoted(&branded, sym, OptPromoted {
-                    record_id: blaze_blake3::hash(&code),
-                    code_bytes: read_record(&code).expect("verified opt").verified_bytes(),
-                });
+                tiers.record_promoted(
+                    &branded, sym, blaze_blake3::hash(&code), read_record(&code).expect("verified opt").verified_bytes(), &[],
+                );
                 let overlay = tiers.overlay.expect("attached");
                 assert_eq!(overlay.len, usize::from(n));
                 let mut repeated = overlay;
