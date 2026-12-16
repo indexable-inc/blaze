@@ -1,8 +1,8 @@
 {
   "crate": "blaze-shell",
   "status": "clean",
-  "wave": 1,
-  "last_pr": 3898,
+  "wave": 3,
+  "last_pr": 3989,
   "fixed": [
     {
       "pr": 3898,
@@ -76,6 +76,30 @@
         "crates/blaze-shell/src/layout.rs",
         "crates/blaze-shell/src/zoxide.rs"
       ]
+    },
+    {
+      "pr": 3989,
+      "lane": "H108",
+      "severity": "P1",
+      "summary": "Harden blaze-shell seams with blaze-tiling, blaze-cli-spec, blaze-sh, blaze-shell-config, and blaze-sysmon",
+      "mechanism": "Made tiling focus transactional and validated pane ownership/resize; unified quote-aware CLI completion with resolver-derived '--' and stale-cursor guards; bound async jobs to submitting branches with read-only multi-statement RunWatch cancellation, non-catchable cancellation rollback preserving captured output, PTY ENOEXEC /bin/sh fallback, and cell-cwd PATH resolution; enforced atomic starter config publication and absolute config paths; bounded schema rendering and sanitized sysmon_view metrics.",
+      "files": [
+        "crates/blaze-shell/src/blocks.rs",
+        "crates/blaze-shell/src/cli_spec_driver.rs",
+        "crates/blaze-shell/src/config.rs",
+        "crates/blaze-shell/src/editor.rs",
+        "crates/blaze-shell/src/host.rs",
+        "crates/blaze-shell/src/main.rs",
+        "crates/blaze-shell/src/pty.rs",
+        "crates/blaze-shell/src/rust_cell.rs",
+        "crates/blaze-shell/src/schema_view.rs",
+        "crates/blaze-shell/src/sysmon_view.rs",
+        "crates/blaze-tiling/src/lib.rs",
+        "crates/blaze-cli-spec/src/blaze_app.rs",
+        "crates/blaze-cli-spec/src/explain.rs",
+        "crates/blaze-cli-spec/src/remote.rs",
+        "crates/blaze-shell-config/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -85,6 +109,7 @@
     "notes": "The desktop shell owns AppKit integration, PTYs, subprocess drivers, and terminal registry persistence."
   },
   "conclusions": [
-    "H40 static review covered all 16 shell files in #3898, including regression cases for inherited pipe descriptors, partial PTY writes, concurrent registry updates, and stale completion hints."
+    "H40 static review covered all 16 shell files in #3898, including regression cases for inherited pipe descriptors, partial PTY writes, concurrent registry updates, and stale completion hints.",
+    "H108 cross-crate seam audit verified blaze-shell <-> {blaze-tiling, blaze-cli-spec, blaze-sh, blaze-shell-config, blaze-sysmon} contracts with zero remaining findings (#3989)."
   ]
 }

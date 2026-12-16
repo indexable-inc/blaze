@@ -1,8 +1,8 @@
 {
   "crate": "blaze-mcp",
   "status": "clean",
-  "wave": 1,
-  "last_pr": 3898,
+  "wave": 3,
+  "last_pr": 3989,
   "fixed": [
     {
       "pr": 3898,
@@ -25,6 +25,17 @@
         "crates/blaze-mcp/src/lib.rs",
         "crates/blaze-mcp/src/tests.rs"
       ]
+    },
+    {
+      "pr": 3989,
+      "lane": "H108",
+      "severity": "P1",
+      "summary": "Accept MCP _meta, preserve nonzero RPC failure output, and harden diagnostic coordinate parsing",
+      "mechanism": "Validated MCP _meta separately from tool arguments, preserved failure status and stdout/stderr when nonzero RPC exits lack Error diagnostics, and scanned diagnostic coordinates right-to-left for Windows paths, consecutive spaces, and severity-named files.",
+      "files": [
+        "crates/blaze-mcp/src/lib.rs",
+        "crates/blaze-mcp/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -35,6 +46,7 @@
   },
   "conclusions": [
     "H40 covered complete LF and CRLF frames, deep results and encoding errors in PR #3898.",
-    "Track the out-of-scope reader bug in blaze-tool-mcp’s own lane and ledger. In crates/blaze-tool-mcp/src/main.rs, read_bounded_line uses max_keep = MAX_MESSAGE_BYTES + 1, truncating the trailing '\\n' on a valid MAX_MESSAGE_BYTES payload terminated by CRLF ('\\r\\n')."
+    "Track the out-of-scope reader bug in blaze-tool-mcp’s own lane and ledger. In crates/blaze-tool-mcp/src/main.rs, read_bounded_line uses max_keep = MAX_MESSAGE_BYTES + 1, truncating the trailing '\\n' on a valid MAX_MESSAGE_BYTES payload terminated by CRLF ('\\r\\n').",
+    "H108 cross-crate seam audit verified JSON-RPC/MCP framing, _meta handling, nonzero RPC failure fidelity, and diagnostic coordinate parsing across blaze-mcp <-> blaze-api <-> blaze-repl (#3989)."
   ]
 }
