@@ -122,15 +122,26 @@ pub(crate) struct Far<'s> {
     /// The literal words' copies placed in islands (the literal-word form), appended to the
     /// fixups after the pool's own.
     pub(super) fixups: Vec<Fixup>,
-    /// The most bytes the function's own data takes after the code: each row and 15 bytes of
-    /// alignment.
+    /// Latest copy by dense pool index. Offsets before the current island are stale,
+    /// so each lookup is constant time without clearing a pool-sized table per island.
+    literal_copies: Vec<u32>,
+    word_copies: Vec<u32>,
+    /// Row bytes plus worst-case padding, capped beyond every short-field deadline.
     data_bound: u64,
 }
 
 impl<'s> Far<'s> {
     pub(crate) fn new(reach: Reach, view: View<'_>, scratch: Alloc<'s>) -> Far<'s> {
-        let data_bound = view.datas.iter().map(|rec| u64::from(rec.bytes_len) + 15).sum();
-        Far { reach, scratch, pending: Vec::new(), head: 0, owed: 0, fixups: Vec::new(), data_bound }
+        let data_bound = view.datas.iter().fold(0u64, |bound, rec| {
+            // Mirror settlement's minimum eight-byte alignment. Settlement rejects
+            // over-aligned rows if reached, so bound the shift even for unused rows.
+            let align = 8u64.max(1u64 << rec.align.min(super::MOST_DATA_ALIGN));
+            bound.saturating_add(u64::from(rec.bytes_len) + (align - 1)).min(LONG_REACH + SHORT_REACH)
+        });
+        Far {
+            reach, scratch, pending: Vec::new(), head: 0, owed: 0, fixups: Vec::new(),
+            literal_copies: Vec::new(), word_copies: Vec::new(), data_bound,
+        }
     }
 }
 
@@ -140,6 +151,8 @@ impl Far<'_> {
         with alloc = self.scratch {
             self.pending.free();
             self.fixups.free();
+            self.literal_copies.free();
+            self.word_copies.free();
         }
     }
 }
@@ -280,9 +293,7 @@ impl<A: core::alloc::Allocator> Pass<'_, '_, A> {
         if fallthrough {
             self.put(enc::b(0));
         }
-        // The literal words copied into this island: (what, where), one copy each.
         let scratch = self.far.scratch;
-        let mut copies = with alloc = scratch { super::scratch_vec(Vec::<(Label, u32)>::new()) };
         while self.far.head < self.far.pending.len() {
             let index = self.far.pending[self.far.head];
             let patch = self.patches[index as usize];
@@ -315,31 +326,31 @@ impl<A: core::alloc::Allocator> Pass<'_, '_, A> {
                     self.patches[index as usize] = Patch { at: patch.at, field: Field::Imm26, to: Label::At(veneer) };
                 }
                 Label::Literal(literal) => {
-                    let at = match copies.iter().find(|&&(to, _)| to == patch.to) {
-                        Some(&(_, at)) => at,
-                        None => {
-                            let at = self.word_copy();
-                            let place = self.fixups[literal as usize].place;
-                            with alloc = scratch {
-                                self.far.fixups.push(Fixup { at, place });
-                                copies.push((patch.to, at));
-                            }
-                            at
-                        }
-                    };
+                    let i = literal as usize;
+                    if i >= self.far.literal_copies.len() {
+                        with alloc = scratch { self.far.literal_copies.resize(i + 1, NONE); }
+                    }
+                    let mut at = self.far.literal_copies[i];
+                    if at == NONE || at < over {
+                        at = self.word_copy();
+                        let place = self.fixups[i].place;
+                        with alloc = scratch { self.far.fixups.push(Fixup { at, place }); }
+                        self.far.literal_copies[i] = at;
+                    }
                     self.patches[index as usize].to = Label::At(at);
                 }
                 Label::Word(word) => {
-                    let at = match copies.iter().find(|&&(to, _)| to == patch.to) {
-                        Some(&(_, at)) => at,
-                        None => {
-                            let at = self.word_copy();
-                            let to = self.words[word as usize];
-                            self.relocs.push(Reloc { at, to, addend: 0 });
-                            with alloc = scratch { copies.push((patch.to, at)); }
-                            at
-                        }
-                    };
+                    let i = word as usize;
+                    if i >= self.far.word_copies.len() {
+                        with alloc = scratch { self.far.word_copies.resize(i + 1, NONE); }
+                    }
+                    let mut at = self.far.word_copies[i];
+                    if at == NONE || at < over {
+                        at = self.word_copy();
+                        let to = self.words[i];
+                        self.relocs.push(Reloc { at, to, addend: 0 });
+                        self.far.word_copies[i] = at;
+                    }
                     self.patches[index as usize].to = Label::At(at);
                 }
                 Label::At(_) => {}

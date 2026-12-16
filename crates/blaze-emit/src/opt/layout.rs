@@ -134,7 +134,7 @@ impl<'a> BlockLayout<'a> {
     /// Returns the total solved edge weight from `src` to `dst` (`0` if no edge or out of bounds).
     #[inline]
     pub(crate) fn edge_weight_between(&self, src: usize, dst: usize) -> u64 {
-        let (Some(&start), Some(&end)) = (self.edge_off.get(src), self.edge_off.get(src + 1)) else {
+        let (Some(&start), Some(&end)) = (self.edge_off.get(src), self.edge_off.get(src.saturating_add(1))) else {
             return 0;
         };
         let (Some(dsts), Some(weights)) = (self.edge_dst.get(start..end), self.edge_weight.get(start..end)) else {
@@ -304,7 +304,11 @@ pub(crate) fn compute_block_layout_with_pgo<'a>(
     let freq = solve_frequencies_and_edges(view, &cfg, branch_weights, alloc);
 
     // Stage 3: Newell–Pupyrev Ext-TSP basic-block chain merging (with O(V log V + E) fallback).
-    let order = if cfg.hot_reachable_count <= MAX_EXT_TSP_BLOCKS {
+    let order = if cfg.hot_reachable_count <= MAX_EXT_TSP_BLOCKS
+        // Each merge candidate rescans its chains' edges. Bound dense switches
+        // by the same edge budget as a full graph of binary branches.
+        && freq.edge_dst.len() <= 2 * MAX_EXT_TSP_BLOCKS
+    {
         ext_tsp_order(&cfg, &freq, alloc)
     } else {
         greedy_trace_order(&cfg, &freq, alloc)
@@ -1104,184 +1108,64 @@ fn collect_block_edge_probs<'a>(
     block: usize,
     branch_weights: Option<&dyn Fn(usize, usize) -> Option<(u64, u64)>>,
     edge_slot: &mut [usize],
-    raw_targets: &mut Vec<usize, Alloc<'a>>,
     out: &mut Vec<(usize, u64), Alloc<'a>>,
 ) {
     out.clear();
-    let blocks = cfg.blocks;
     let term = view.terminator(Block(u32_of(block)));
     let op = view.op(term);
-    let fl = Flags(at_u8(view.flags, term));
-
-    let push_prob = |dst: usize, prob: u64, slot_tbl: &mut [usize], edges: &mut Vec<(usize, u64), Alloc<'a>>| {
-        if dst >= blocks {
-            return;
+    // The canonical CFG walker visits arms in operand order, including repeated
+    // destinations. Aggregate counts before rounding to fixed-point probabilities.
+    let mut hot = 0u64;
+    let mut cold = 0u64;
+    for_each_succ(view, block, |dst| {
+        if op == Op::Switch && cfg.is_cold(dst) {
+            cold += 1;
+        } else {
+            hot += 1;
         }
-        let existing = at_usize(slot_tbl, dst);
-        if existing == usize::MAX {
-            let idx = edges.len();
-            set_at(slot_tbl, dst, idx);
-            edges.push((dst, prob));
-        } else if let Some(entry) = edges.get_mut(existing) {
-            entry.1 = entry.1.saturating_add(prob).min(PROB_SCALE);
+        let slot = at_usize(edge_slot, dst);
+        if slot == usize::MAX {
+            set_at(edge_slot, dst, out.len());
+            out.push((dst, 1));
+        } else {
+            out.get_mut(slot).expect("edge slot belongs to this block").1 += 1;
         }
-    };
-
-    let mut ops = view.operands(term);
-    match op {
-        Op::Jump => {
-            let t = to_idx(ops.target().block.0);
-            push_prob(t, PROB_SCALE, edge_slot, out);
-        }
-        Op::Invoke => {
-            let _callee = ops.reference();
-            let _sig = ops.sig();
-            let normal = to_idx(ops.block().0);
-            let unwind = to_idx(ops.block().0);
-            push_prob(normal, 1014, edge_slot, out);
-            push_prob(unwind, 10, edge_slot, out);
-        }
-        Op::InvokeIndirect => {
-            let _callee = ops.value();
-            let _sig = ops.sig();
-            let normal = to_idx(ops.block().0);
-            let unwind = to_idx(ops.block().0);
-            push_prob(normal, 1014, edge_slot, out);
-            push_prob(unwind, 10, edge_slot, out);
-        }
-        Op::Br => {
-            let _cond = ops.value();
-            let t = to_idx(ops.target().block.0);
-            let e = to_idx(ops.target().block.0);
-            if t == e {
-                push_prob(t, PROB_SCALE, edge_slot, out);
-            } else if t < blocks && e < blocks {
-                let (tp, ep) = branch_probs(cfg, block, fl, t, e, branch_weights);
-                push_prob(t, tp, edge_slot, out);
-                push_prob(e, ep, edge_slot, out);
-            } else {
-                if t < blocks {
-                    push_prob(t, PROB_SCALE, edge_slot, out);
-                }
-                if e < blocks {
-                    push_prob(e, PROB_SCALE, edge_slot, out);
-                }
-            }
-        }
-        Op::Switch => {
-            raw_targets.clear();
-            let scrut = ops.value();
-            let def = to_idx(ops.target().block.0);
-            if def < blocks {
-                raw_targets.push(def);
-            }
-            for (_, tgt) in ops.cases(scrut) {
-                let dst = to_idx(tgt.block.0);
-                if dst < blocks {
-                    raw_targets.push(dst);
-                }
-            }
-            let total_arms = raw_targets.len();
-            if total_arms > 0 {
-                let mut hot_arms: u64 = 0;
-                let mut cold_arms: u64 = 0;
-                for &dst in raw_targets.iter() {
-                    if cfg.is_cold(dst) {
-                        cold_arms += 1;
-                    } else {
-                        hot_arms += 1;
-                    }
-                }
-                if hot_arms == 0 {
-                    let total_u64 = u64::try_from(total_arms).unwrap_or(1).max(1);
-                    let base = (PROB_SCALE / total_u64).max(1);
-                    let rem = PROB_SCALE % total_u64;
-                    for (i, &dst) in raw_targets.iter().enumerate() {
-                        let extra = u64::from(u64::try_from(i).unwrap_or(u64::MAX) < rem);
-                        push_prob(dst, base + extra, edge_slot, out);
-                    }
-                } else {
-                    let cold_budget = cold_arms.min(PROB_SCALE / 2);
-                    let hot_budget = PROB_SCALE - cold_budget;
-                    let base = (hot_budget / hot_arms).max(1);
-                    let rem = hot_budget % hot_arms;
-                    let mut hot_seen: u64 = 0;
-                    for &dst in raw_targets.iter() {
-                        if cfg.is_cold(dst) {
-                            push_prob(dst, 1, edge_slot, out);
-                        } else {
-                            let extra = u64::from(hot_seen < rem);
-                            hot_seen += 1;
-                            push_prob(dst, base + extra, edge_slot, out);
-                        }
-                    }
-                }
-            }
-        }
-        Op::AsmBr => {
-            raw_targets.clear();
-            let _asm = ops.asm();
-            let fall = to_idx(ops.block().0);
-            if fall < blocks {
-                raw_targets.push(fall);
-            }
-            for &lbl in ops.blocks() {
-                let dst = to_idx(lbl);
-                if dst < blocks {
-                    raw_targets.push(dst);
-                }
-            }
-            let n = u64::try_from(raw_targets.len()).unwrap_or(0);
-            if n > 0 {
-                let base = (PROB_SCALE / n).max(1);
-                let rem = PROB_SCALE % n;
-                for (i, &dst) in raw_targets.iter().enumerate() {
-                    let extra = u64::from(u64::try_from(i).unwrap_or(u64::MAX) < rem);
-                    push_prob(dst, base + extra, edge_slot, out);
-                }
-            }
-        }
-        Op::Suspend => {
-            let _imm = ops.imm();
-            let a = to_idx(ops.block().0);
-            let b_tgt = to_idx(ops.block().0);
-            if a == b_tgt {
-                push_prob(a, PROB_SCALE, edge_slot, out);
-            } else {
-                push_prob(a, PROB_SCALE / 2, edge_slot, out);
-                push_prob(b_tgt, PROB_SCALE / 2, edge_slot, out);
-            }
-        }
-        // All remaining operations have no outgoing CFG edges.
-        Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst
-        | Op::Null | Op::Uninit | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv
-        | Op::Urem | Op::Srem | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr
-        | Op::Ashr | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat
-        | Op::UsubSat | Op::SsubSat | Op::Umin | Op::Umax | Op::Smin | Op::Smax | Op::UaddOverflow
-        | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow
-        | Op::SmulOverflow | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Icmp
-        | Op::Fcmp | Op::Select | Op::Zext | Op::Sext | Op::Trunc | Op::Fpext | Op::Fptrunc
-        | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast | Op::Fadd | Op::Fsub
-        | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum
-        | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc
-        | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Freeze | Op::Assume | Op::PtrAdd
-        | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr
-        | Op::DataAddr | Op::TlsAddr | Op::SlotAddr | Op::SlotLive | Op::SlotDead | Op::Load
-        | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp | Op::AtomicLoad
-        | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Splat | Op::Extract
-        | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd
-        | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin
-        | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax
-        | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter | Op::Call
-        | Op::CallIndirect | Op::TargetIntrinsic | Op::Asm | Op::Project | Op::FrameAddress
-        | Op::ReturnAddress | Op::StackPointer | Op::Return | Op::Unreachable | Op::Trap
-        | Op::Resume | Op::TailCall | Op::TailCallIndirect | Op::Cancelled | Op::AddrSpaceCast
-        | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv
-        | Op::TexSample | Op::RayQuery | Op::DynAlloca | Op::StackSave | Op::StackRestore => {}
-    }
+    });
 
     for &(dst, _) in out.iter() {
         set_at(edge_slot, dst, usize::MAX);
+    }
+    if let [(t, tp), (e, ep)] = out.as_mut_slice() {
+        if op == Op::Br {
+            let fl = Flags(at_u8(view.flags, term));
+            let (then_prob, else_prob) = branch_probs(cfg, block, fl, *t, *e, branch_weights);
+            *tp = then_prob;
+            *ep = else_prob;
+            return;
+        } else if matches!(op, Op::Invoke | Op::InvokeIndirect) {
+            *tp = 1014;
+            *ep = 10;
+            return;
+        }
+    }
+
+    // Round cumulative shares independently in each group. Carrying the
+    // remainder keeps tiny early arms from exhausting a later arm's budget.
+    let cold_budget = if hot == 0 { PROB_SCALE } else { cold.min(PROB_SCALE / 2) };
+    let hot_budget = PROB_SCALE - cold_budget;
+    let mut cold_remainder = cold / 2;
+    let mut hot_remainder = hot / 2;
+    for (dst, count) in out.iter_mut() {
+        let (total, budget, remainder) = if op == Op::Switch && cfg.is_cold(*dst) {
+            (cold, cold_budget, &mut cold_remainder)
+        } else {
+            (hot, hot_budget, &mut hot_remainder)
+        };
+        // Each destination contributed at least one u32-indexed arm
+        // to its group, and the budget is at most 1024.
+        let numerator = budget * *count + *remainder;
+        *count = numerator / total;
+        *remainder = numerator % total;
     }
 }
 
@@ -1302,7 +1186,6 @@ fn solve_frequencies_and_edges<'a>(
     let mut edge_weight: Vec<u64, Alloc<'a>> = Vec::with_capacity_in(blocks.saturating_mul(2), alloc);
 
     let mut edge_slot: Vec<usize, Alloc<'a>> = Vec::from_elem_in(usize::MAX, blocks, alloc);
-    let mut raw_targets: Vec<usize, Alloc<'a>> = Vec::new_in(alloc);
     let mut tmp_edges: Vec<(usize, u64), Alloc<'a>> = Vec::new_in(alloc);
 
     for b in 0..blocks {
@@ -1316,7 +1199,6 @@ fn solve_frequencies_and_edges<'a>(
             b,
             branch_weights,
             &mut edge_slot,
-            &mut raw_targets,
             &mut tmp_edges,
         );
         for &(dst, prob) in &tmp_edges {
@@ -1956,7 +1838,7 @@ fn ext_tsp_order<'a>(
     })
 }
 
-/// Stage 3 (mega-function fallback for `hot_reachable_count > MAX_EXT_TSP_BLOCKS`): deterministic
+/// Stage 3 (large or dense CFG fallback): deterministic
 /// `O(V log V + E)` frequency-weighted greedy trace layout.
 fn greedy_trace_order<'a>(
     cfg: &CfgInfo<'_, '_>,

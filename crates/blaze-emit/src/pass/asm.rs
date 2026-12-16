@@ -226,7 +226,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
                     continue;
                 }
                 AsmOperandKind::Label => return Err(unsupported(inst, op, "a `label` operand of `asm!` outside an `asm_br`")),
-                _ => {}
+                AsmOperandKind::In | AsmOperandKind::Out | AsmOperandKind::InOut
+                | AsmOperandKind::LateOut | AsmOperandKind::InLateOut => {}
             }
             let input = match kind.takes() {
                 true => {
@@ -360,23 +361,27 @@ impl<A: Allocator> Pass<'_, '_, A> {
             }
         }
         let sym_sites = reader.finish().map_err(refused)?;
+        let sym_sites = with alloc = scratch { super::scratch_vec(sym_sites) };
         for s in sym_sites.iter() {
-            let Some(&target) = usize::try_from(s.sym).ok().and_then(|i| syms.get(i)) else { continue };
+            let sym = usize::try_from(s.sym).map_err(|_| unsupported(inst, op, "an unrepresentable `sym` index"))?;
+            let &target = syms.get(sym).ok_or(unsupported(inst, op, "an assembler site past its `sym` operands"))?;
             match target {
                 SymTarget::Record { place } => {
                     self.site(s.at, s.link, SiteTo::Import(RelocTo::Func(place)));
                 }
                 SymTarget::Literal { index, .. } => {
+                    // The assembler already emitted the loads in site order. Queue
+                    // their short fields for islands just as put_to does.
+                    let patch = u32::try_from(self.patches.len())
+                        .map_err(|_| EmitError::TooLarge { what: "the inline assembly patch index" })?;
+                    let to = Label::Literal(index);
                     with alloc = self.scratch {
-                        self.patches.push(Patch { at: s.at, field: Field::Imm19, to: Label::Literal(index) });
+                        self.patches.push(Patch { at: s.at, field: Field::Imm19, to });
                     }
+                    self.note_pending(patch, Field::Imm19, to);
                 }
             }
         }
-
-        with alloc = self.scratch {
-            sym_sites.free();
-        };
 
         // 5. Outputs.
         for p in placed.iter().flatten() {

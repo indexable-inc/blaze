@@ -27,17 +27,11 @@ impl<A: Allocator> Pass<'_, '_, A> {
         match op {
             Op::Rotl | Op::Rotr => self.rotate(op, width),
             Op::Umulhi | Op::Smulhi => match width {
-                64 => self.put(match op {
-                    Op::Umulhi => enc::umulh(X9, X9, X10),
-                    _ => enc::smulh(X9, X9, X10),
-                }),
+                64 => self.put(if signed { enc::smulh(X9, X9, X10) } else { enc::umulh(X9, X9, X10) }),
                 // The whole product fits 64 bits; its high half is a shift away.
                 _ => {
                     self.put(enc::mul(X9, X9, X10));
-                    self.put(match op {
-                        Op::Umulhi => enc::lsr_imm(X9, X9, width),
-                        _ => enc::asr_imm(X9, X9, width),
-                    });
+                    self.put(if signed { enc::asr_imm(X9, X9, width) } else { enc::lsr_imm(X9, X9, width) });
                 }
             },
             Op::Umin | Op::Umax | Op::Smin | Op::Smax => {
@@ -45,7 +39,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
                     Op::Umin => Cond::Lo,
                     Op::Umax => Cond::Hi,
                     Op::Smin => Cond::Lt,
-                    _ => Cond::Gt,
+                    Op::Smax => Cond::Gt,
+                    other => return Err(unsupported(inst, other, "unexpected min/max operation")),
                 };
                 self.put(enc::cmp(X9, X10));
                 self.put(enc::csel(X9, X9, X10, cond));
@@ -67,14 +62,11 @@ impl<A: Allocator> Pass<'_, '_, A> {
                     self.put(enc::csel(X9, X11, X9, Cond::Hi));
                 }
             },
-            _ => match width {
+            Op::SaddSat | Op::SsubSat => match width {
                 // On a signed overflow the wrapped sum's sign is the true one's opposite: the
                 // bound is MAX when it reads negative, MIN when positive.
                 64 => {
-                    self.put(match op {
-                        Op::SaddSat => enc::adds(X9, X9, X10),
-                        _ => enc::subs(X9, X9, X10),
-                    });
+                    self.put(if op == Op::SaddSat { enc::adds(X9, X9, X10) } else { enc::subs(X9, X9, X10) });
                     self.put(enc::asr_imm(X11, X9, 63));
                     self.mov_imm(X12, 1 << 63);
                     self.put(enc::eor(X11, X11, X12));
@@ -82,10 +74,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 }
                 // The exact result fits 64 bits: clamp it to the width's range.
                 _ => {
-                    self.put(match op {
-                        Op::SaddSat => enc::add(X9, X9, X10),
-                        _ => enc::sub(X9, X9, X10),
-                    });
+                    self.put(if op == Op::SaddSat { enc::add(X9, X9, X10) } else { enc::sub(X9, X9, X10) });
                     let max = (1u64 << (width - 1)) - 1;
                     self.mov_imm(X11, max);
                     self.put(enc::cmp(X9, X11));
@@ -95,6 +84,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                     self.put(enc::csel(X9, X11, X9, Cond::Lt));
                 }
             },
+            other => return Err(unsupported(inst, other, "unexpected integer binary operation")),
         }
         self.narrow(X9, width);
         self.st(X9, inst);
@@ -123,15 +113,12 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.put(enc::zext(X10, X10, width.trailing_zeros()));
                 self.mov_imm(X12, u64::from(width));
                 self.put(enc::sub(X12, X12, X10));
-                match op {
-                    Op::Rotl => {
-                        self.put(enc::lslv(X11, X9, X10));
-                        self.put(enc::lsrv(X12, X9, X12));
-                    }
-                    _ => {
-                        self.put(enc::lsrv(X11, X9, X10));
-                        self.put(enc::lslv(X12, X9, X12));
-                    }
+                if op == Op::Rotl {
+                    self.put(enc::lslv(X11, X9, X10));
+                    self.put(enc::lsrv(X12, X9, X12));
+                } else {
+                    self.put(enc::lsrv(X11, X9, X10));
+                    self.put(enc::lslv(X12, X9, X12));
                 }
                 self.put(enc::orr(X9, X11, X12));
             }
@@ -191,11 +178,12 @@ impl<A: Allocator> Pass<'_, '_, A> {
             }
             // Below 64 bits the exact result fits 64 (a product of two 32-bit values too): it
             // overflowed when it differs from itself extended back from the width.
-            _ => {
-                self.put(match op {
+            (narrow_op, _) => {
+                self.put(match narrow_op {
                     Op::UaddOverflow | Op::SaddOverflow => enc::add(X11, X9, X10),
                     Op::SsubOverflow => enc::sub(X11, X9, X10),
-                    _ => enc::mul(X11, X9, X10),
+                    Op::UmulOverflow | Op::SmulOverflow => enc::mul(X11, X9, X10),
+                    other => return Err(unsupported(inst, other, "unexpected narrow overflow operation")),
                 });
                 match signed {
                     true => self.put(enc::sext(X12, X11, width)),
@@ -245,12 +233,13 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 32 => self.put(enc::rev_w(X9, X9)),
                 _ => self.put(enc::rev(X9, X9)),
             },
-            _ => {
+            Op::Bitrev => {
                 self.put(enc::rbit(X9, X9));
                 if width < 64 {
                     self.put(enc::lsr_imm(X9, X9, 64 - width));
                 }
             }
+            other => return Err(unsupported(inst, other, "unexpected integer bit operation")),
         }
         self.st(X9, inst);
         Ok(())

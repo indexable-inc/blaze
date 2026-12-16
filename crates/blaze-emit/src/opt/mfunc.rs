@@ -52,7 +52,7 @@ pub(super) mod a64_abi {
     /// Callee-saved GPRs (`X19..=X28`; `X29`/`X30` appended only when leaf frame allows).
     pub(crate) const CALLEE_SAVED_GPRS: [u8; 10] = [19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
 
-    /// Callee-saved FP/NEON registers (`V8..=V15`).
+    /// Callee-saved low halves (`D8..=D15`). AAPCS64 preserves no full Q register.
     pub(crate) const CALLEE_SAVED_FPS: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
 
     /// Canonical ARM64 compact-unwind callee-saved GPR pairs (`(lo, hi)`).
@@ -78,7 +78,7 @@ pub(super) mod a64_abi {
     /// Bitmask of callee-saved GPRs including `LR` (`X19..=X30`: bits 19..=30) for zero-call leaves.
     pub(crate) const CALLEE_SAVED_GPR_LEAF_LR_MASK: u32 = 0x7ff8_0000;
 
-    /// Bitmask of callee-saved FP/NEON registers (`V8..=V15`: bits 8..=15).
+    /// Bitmask of callee-saved low halves (`D8..=D15`: bits 8..=15).
     pub(crate) const CALLEE_SAVED_FP_MASK: u32 = 0x0000_ff00;
 
     /// Bitmask of AAPCS64 call argument / indirect-result physical regs (`X0..=X8`, `V0..=V7`).
@@ -92,7 +92,7 @@ pub(super) mod a64_abi {
     /// Bitmask of AAPCS64 return-value physical regs (`X0..=X7`, `V0..=V7`).
     pub(crate) const RET_VAL_PHYS_MASK: u64 = 0x0000_00ff | (0x0000_00ffu64 << 32);
 
-    /// Combined 64-bit mask of callee-saved GPRs (`X19..=X30`), `SP` (bit 31), and `V8..=V15`.
+    /// Combined mask of saved GPRs (`X19..=X30`), `SP` (bit 31), and `D8..=D15`.
     pub(crate) const CALLEE_SAVED_WITH_SP_MASK: u64 =
         u32_to_u64(CALLEE_SAVED_GPR_LEAF_LR_MASK)
             | (1u64 << 31)
@@ -115,7 +115,7 @@ pub(super) mod a64_abi {
         r < 32 && (mask & (1u32 << r)) != 0
     }
 
-    /// True if FP/NEON hardware number `v` is callee-saved (`V8..=V15`).
+    /// True if the low 64 bits of register `v` are callee-saved (`D8..=D15`).
     #[inline]
     pub(crate) const fn is_callee_saved_fp(v: u8) -> bool {
         v < 32 && (CALLEE_SAVED_FP_MASK & (1u32 << v)) != 0
@@ -1479,10 +1479,10 @@ impl<'a> MFunc<'a> {
             self.set_vflag_use(inst, vuse);
         }
         let note = src.note_idx.get(idx).copied().unwrap_or(NO_NOTE);
-        if note != NO_NOTE
-            && let Some(slot) = self.note_idx.get_mut(to_idx(inst.0))
-        {
-            *slot = note;
+        if note != NO_NOTE {
+            if let Some(slot) = self.note_idx.get_mut(to_idx(inst.0)) {
+                *slot = note;
+            }
         }
         Some(inst)
     }
@@ -1651,16 +1651,12 @@ impl<'a> MFunc<'a> {
             let e = to_idx(end).min(self.ops.len());
             let mut has_uncond = false;
 
-            if s < e
-                && let Some(ops_slice) = self.ops.get(s..e)
-            {
+            if let Some(ops_slice) = self.ops.get(s..e) {
                 // complexity-proof: CSR per-block instruction slice visits each instruction once total (O(N))
                 for op in ops_slice {
                     if let Some(target) = op.branch_target() {
                         let t_idx = to_idx(target.0);
-                        if let Some(stamp_slot) = seen_stamp.get_mut(t_idx)
-                            && *stamp_slot != b_stamp
-                        {
+                        if let Some(stamp_slot) = seen_stamp.get_mut(t_idx).filter(|stamp| **stamp != b_stamp) {
                             *stamp_slot = b_stamp;
                             self.block_succs_data.push(target);
                             if let Some(c) = pred_cursor.get_mut(t_idx) {
@@ -1678,9 +1674,7 @@ impl<'a> MFunc<'a> {
                 if ft != u32::MAX {
                     let ft_blk = MBlock(ft);
                     let ft_idx = to_idx(ft);
-                    if let Some(stamp_slot) = seen_stamp.get_mut(ft_idx)
-                        && *stamp_slot != b_stamp
-                    {
+                    if let Some(stamp_slot) = seen_stamp.get_mut(ft_idx).filter(|stamp| **stamp != b_stamp) {
                         *stamp_slot = b_stamp;
                         self.block_succs_data.push(ft_blk);
                         if let Some(c) = pred_cursor.get_mut(ft_idx) {
@@ -1839,29 +1833,26 @@ pub fn mverify(func: &MFunc<'_>) -> Result<(), MVerifyError> {
         }
     }
 
-    // 3. Validate `block_order` bounds and uniqueness with zero heap allocation (chunked stack bitset).
-    let mut base: usize = 0;
-    while base < n_blocks {
-        let mut seen = [0u64; 64]; // 4096 blocks per chunk
-        let limit = base.saturating_add(4096);
-        for &blk in func.block_order.iter() {
-            let idx = to_idx(blk.0);
-            if idx >= n_blocks {
-                return Err(MVerifyError::BlockOutOfBounds { block: blk });
-            }
-            if idx >= base && idx < limit {
-                let rel = idx - base;
-                let word = rel >> 6;
-                let bit = 1u64 << (rel & 63);
-                if let Some(slot) = seen.get_mut(word) {
-                    if (*slot & bit) != 0 {
-                        return Err(MVerifyError::DuplicateBlockInOrder { block: blk });
-                    }
-                    *slot |= bit;
-                }
-            }
+    // 3. Index the emitted layout once. A block ID can exist without being laid out.
+    let mut local = [0u64; 64];
+    let mut large;
+    let seen = if n_blocks <= 4096 {
+        &mut local[..]
+    } else {
+        large = Vec::from_elem_in(0u64, n_blocks.div_ceil(64), *func.block_order.allocator());
+        large.as_mut_slice()
+    };
+    for &blk in func.block_order.iter() {
+        let idx = to_idx(blk.0);
+        if idx >= n_blocks {
+            return Err(MVerifyError::BlockOutOfBounds { block: blk });
         }
-        base = limit;
+        let slot = &mut seen[idx >> 6];
+        let bit = 1u64 << (idx & 63);
+        if (*slot & bit) != 0 {
+            return Err(MVerifyError::DuplicateBlockInOrder { block: blk });
+        }
+        *slot |= bit;
     }
 
     // 4. Validate CSR predecessor/successor arrays if populated.
@@ -1912,10 +1903,11 @@ pub fn mverify(func: &MFunc<'_>) -> Result<(), MVerifyError> {
             if seen_cond_branch && !op.is_conditional_branch() && !op.is_unconditional_terminator() {
                 return Err(MVerifyError::InvalidTerminatorPlacement { block: blk, inst });
             }
-            if let Some(target) = op.branch_target()
-                && to_idx(target.0) >= n_blocks
-            {
-                return Err(MVerifyError::InvalidBranchTarget { inst, target });
+            if let Some(target) = op.branch_target() {
+                let idx = to_idx(target.0);
+                if idx >= n_blocks || seen[idx >> 6] & (1u64 << (idx & 63)) == 0 {
+                    return Err(MVerifyError::InvalidBranchTarget { inst, target });
+                }
             }
             if op.is_conditional_branch() {
                 seen_cond_branch = true;
@@ -2078,7 +2070,7 @@ fn verify_addr_mode(
     inst: MInst,
     addr: AddrMode,
     size: MemSize,
-    is_gpr_load_dst: Option<MReg>,
+    value: MReg,
 ) -> Result<(), MVerifyError> {
     match addr {
         AddrMode::BaseOff { base, off } => {
@@ -2102,9 +2094,8 @@ fn verify_addr_mode(
             if !(-256..=255).contains(&off) {
                 return Err(MVerifyError::InvalidEncodingOperand { inst });
             }
-            if let (Some(MReg::P(PReg::Gpr(d))), MReg::P(PReg::Gpr(b))) = (is_gpr_load_dst, base)
-                && d == b
-            {
+            // Writeback cannot alias the integer data register on either loads or stores.
+            if !size.is_fp_or_vec() && value == base {
                 return Err(MVerifyError::InvalidEncodingOperand { inst });
             }
         }
@@ -2141,19 +2132,11 @@ fn verify_pair_mem(
     if !(-64..=63).contains(&scaled) {
         return Err(MVerifyError::InvalidEncodingOperand { inst });
     }
-    if is_load && !size.is_fp_or_vec() {
-        if let (MReg::P(PReg::Gpr(a)), MReg::P(PReg::Gpr(b))) = (r0, r1)
-            && a == b
-        {
-            return Err(MVerifyError::InvalidEncodingOperand { inst });
-        }
-        if (post_idx || pre_idx)
-            && let MReg::P(PReg::Gpr(b)) = base
-            && (matches!(r0, MReg::P(PReg::Gpr(a)) if a == b)
-                || matches!(r1, MReg::P(PReg::Gpr(a)) if a == b))
-        {
-            return Err(MVerifyError::InvalidEncodingOperand { inst });
-        }
+    if is_load && r0 == r1 {
+        return Err(MVerifyError::InvalidEncodingOperand { inst });
+    }
+    if (post_idx || pre_idx) && !size.is_fp_or_vec() && (base == r0 || base == r1) {
+        return Err(MVerifyError::InvalidEncodingOperand { inst });
     }
     Ok(())
 }
@@ -2308,12 +2291,11 @@ fn verify_op(func: &MFunc<'_>, inst: MInst, op: &MOp) -> Result<(), MVerifyError
                 return Err(MVerifyError::InvalidEncodingOperand { inst });
             }
             verify_reg(func, inst, dst, mem_value_role(size))?;
-            let gpr_dst = if size.is_fp_or_vec() { None } else { Some(dst) };
-            verify_addr_mode(func, inst, addr, size, gpr_dst)?;
+            verify_addr_mode(func, inst, addr, size, dst)?;
         }
         MOp::Str { src, addr, size } => {
             verify_reg(func, inst, src, mem_value_role(size))?;
-            verify_addr_mode(func, inst, addr, size, None)?;
+            verify_addr_mode(func, inst, addr, size, src)?;
         }
         MOp::Ldp { dst0, dst1, base, off, size, post_idx, pre_idx } => {
             verify_pair_mem(func, inst, dst0, dst1, base, off, size, post_idx, pre_idx, true)?;
@@ -2425,7 +2407,7 @@ fn verify_op(func: &MFunc<'_>, inst: MInst, op: &MOp) -> Result<(), MVerifyError
             verify_reg(func, inst, status, OperandRole::GprOrZr)?;
             verify_reg(func, inst, src, OperandRole::GprOrZr)?;
             verify_reg(func, inst, base, OperandRole::GprOrSp)?;
-            if !func.is_ssa && (status == src || status == base) {
+            if status == src || status == base {
                 return Err(MVerifyError::InvalidEncodingOperand { inst });
             }
         }
@@ -2898,8 +2880,7 @@ pub(super) fn block_ends_with_uncond_term(func: &MFunc<'_>, blk: MBlock) -> bool
     false
 }
 
-/// True iff `func.block_order[ord_pos]` should be padded with alignment `NOP`s to a 16-byte
-/// boundary:
+/// Replace each backedge bit with its final alignment decision in layout order.
 /// - Never pad the entry block (`ord_pos == 0`).
 /// - Always align a true loop header (`func.block_align16[blk]` AND `is_backedge_target[blk]`),
 ///   even across a pre-header fallthrough, so hot loop headers land cleanly on Apple Silicon /
@@ -2909,32 +2890,19 @@ pub(super) fn block_ends_with_uncond_term(func: &MFunc<'_>, blk: MBlock) -> bool
 ///   non-loop block such as a diamond merge jumped to from a cold tail), pad ONLY if the
 ///   immediately preceding non-empty block ends with an unconditional terminator (zero executed
 ///   fallthrough `NOP`s ever).
-#[inline]
-fn should_align16_block(func: &MFunc<'_>, is_backedge_target: &[bool], ord_pos: usize) -> bool {
-    if ord_pos == 0 {
-        return false;
-    }
-    let Some(&blk) = func.block_order.get(ord_pos) else {
-        return false;
-    };
-    let b = to_idx(blk.0);
-    let is_hdr = func.block_align16.get(b).copied().unwrap_or(false);
-    let is_back = is_backedge_target.get(b).copied().unwrap_or(false);
-    if is_hdr && is_back {
-        return true;
-    }
-    if !is_hdr && !is_back {
-        return false;
-    }
-    for &prev_blk in func.block_order.get(..ord_pos).unwrap_or(&[]).iter().rev() {
-        let Some(&(start_u, end_u)) = func.block_insts.get(to_idx(prev_blk.0)) else {
-            continue;
-        };
-        if start_u < end_u {
-            return block_ends_with_uncond_term(func, prev_blk);
+fn plan_block_alignment(func: &MFunc<'_>, align: &mut [bool]) {
+    let mut prev_terminates = false;
+    for (ord_pos, &blk) in func.block_order.iter().enumerate() {
+        let b = to_idx(blk.0);
+        let is_hdr = func.block_align16.get(b).copied().unwrap_or(false);
+        if let Some(slot) = align.get_mut(b) {
+            let is_back = *slot;
+            *slot = ord_pos != 0 && ((is_hdr && is_back) || (prev_terminates && (is_hdr || is_back)));
+        }
+        if !func.block_inst_range(blk).is_empty() {
+            prev_terminates = block_ends_with_uncond_term(func, blk);
         }
     }
-    false
 }
 
 /// Encodes a post-RA [`MFunc`] into AArch64 instruction words via [`crate::enc`], automatically
@@ -3001,36 +2969,31 @@ pub(super) fn mencode_preverified_with_metering<'a>(
             continue;
         };
         for &op in func.ops.get(to_idx(start)..to_idx(end)).unwrap_or(&[]) {
-            let target = match op {
-                MOp::B { target }
-                | MOp::BCond { target, .. }
-                | MOp::Cbz { target, .. }
-                | MOp::Cbnz { target, .. }
-                | MOp::Tbz { target, .. }
-                | MOp::Tbnz { target, .. } => Some(target),
-                _ => None,
-            };
-            if let Some(t) = target {
+            if let Some(t) = op.branch_target() {
                 let tb = to_idx(t.0);
                 if block_ord_pos
                     .get(tb)
                     .is_some_and(|&pos| usize::try_from(pos).unwrap_or(usize::MAX) <= ord_pos)
-                    && let Some(flag) = is_backedge_target.get_mut(tb)
                 {
-                    *flag = true;
+                    if let Some(flag) = is_backedge_target.get_mut(tb) {
+                        *flag = true;
+                    }
                 }
             }
         }
     }
+
+    let align_blocks = is_backedge_target;
+    plan_block_alignment(func, align_blocks);
 
     // Bounded monotone fixed-point layout + `Imm14`/`Imm19` range relaxation.
     let mut total_words: u32 = 0;
     let mut converged = false;
     for _ in 0..MAX_RELAX_ROUNDS {
         let mut cursor: u32 = 0;
-        for (ord_pos, &blk) in func.block_order.iter().enumerate() {
+        for &blk in func.block_order.iter() {
             let b = to_idx(blk.0);
-            if should_align16_block(func, is_backedge_target, ord_pos) {
+            if align_blocks.get(b).copied().unwrap_or(false) {
                 let pad = (4 - (cursor & 3)) & 3;
                 cursor = cursor.checked_add(pad).ok_or(MEncodeError::CodeTooLarge)?;
             }
@@ -3159,9 +3122,11 @@ pub(super) fn mencode_preverified_with_metering<'a>(
                 } else {
                     false
                 };
-                if needs_relax && let Some(slot) = relaxed.get_mut(i) {
-                    *slot = true;
-                    changed = true;
+                if needs_relax {
+                    if let Some(slot) = relaxed.get_mut(i) {
+                        *slot = true;
+                        changed = true;
+                    }
                 }
             }
         }
@@ -3208,9 +3173,9 @@ pub(super) fn mencode_preverified_with_metering<'a>(
     let mut relaxed_branches: u32 = 0;
 
     // Final 1-pass emission: every block offset & displacement is exact!
-    for (ord_pos, &blk) in func.block_order.iter().enumerate() {
+    for &blk in func.block_order.iter() {
         let b = to_idx(blk.0);
-        if should_align16_block(func, is_backedge_target, ord_pos) {
+        if align_blocks.get(b).copied().unwrap_or(false) {
             let cur = u32_of(words.len()).ok_or(MEncodeError::CodeTooLarge)?;
             let pad = (4 - (cur & 3)) & 3;
             for _ in 0..pad {
@@ -3313,6 +3278,9 @@ pub(super) fn mencode_preverified_with_metering<'a>(
             for &(site_kind, bl_w) in local_stub_sites.iter() {
                 if site_kind == kind {
                     let delta64 = i64::from(stub_w) - i64::from(bl_w);
+                    if !(IMM26_MIN_WORDS..=IMM26_MAX_WORDS).contains(&delta64) {
+                        return Err(MEncodeError::CodeTooLarge);
+                    }
                     let delta = i32::try_from(delta64).map_err(|_| MEncodeError::CodeTooLarge)?;
                     if let Some(slot) = words.get_mut(to_idx(bl_w)) {
                         *slot = enc::bl(delta);
@@ -3678,6 +3646,9 @@ fn encode_pair_mem(
     };
 
     match (size, is_load, post_idx, pre_idx) {
+        (MemSize::B8 | MemSize::H16, _, _, _) | (_, _, true, true) => {
+            Err(MEncodeError::InvalidOperand { inst })
+        }
         (MemSize::X64, true, false, false) => Ok(enc::ldp_off(rt0, rt1, rn, off32)),
         (MemSize::X64, true, true, false) => Ok(enc::ldp_post(rt0, rt1, rn, off32)),
         (MemSize::X64, true, false, true) => Ok(set_pair_mode(enc::ldp_off(rt0, rt1, rn, off32))),
@@ -3705,7 +3676,6 @@ fn encode_pair_mem(
         (MemSize::Q128, false, true, false) => Ok(enc::stp_q_post(rt0, rt1, rn, off32 / 16)),
         (MemSize::Q128, false, false, true) => Ok(set_pair_mode(enc::stp_q_off(rt0, rt1, rn, off32 / 16))),
 
-        _ => Err(MEncodeError::InvalidOperand { inst }),
     }
 }
 

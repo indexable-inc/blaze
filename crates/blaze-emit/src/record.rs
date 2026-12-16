@@ -115,9 +115,16 @@ pub(crate) fn emit_record_sourced<'a>(
     alloc: Alloc<'a>,
 ) -> Result<(Emitted<'a>, u32, Called), RecordEmitError> {
     // The Reference tier emits AArch64 bzcode10 only; x86-64 emits bzcode10 via Optimizer.
-    if isa.arch == blaze_tier::Arch::X86_64 {
-        let why = "the Reference tier emits AArch64 only; use Optimizer (bzcode10) for x86-64";
-        return Err(RecordEmitError::Emit(EmitError::Record { why }));
+    match isa.arch {
+        blaze_tier::Arch::Arm64 => {}
+        blaze_tier::Arch::X86_64 => {
+            let why = "the Reference tier emits AArch64 only; use Optimizer (bzcode10) for x86-64";
+            return Err(RecordEmitError::Emit(EmitError::Record { why }));
+        }
+        blaze_tier::Arch::Nvptx64 | blaze_tier::Arch::Amdgpu => {
+            let why = "the Reference tier emits AArch64 only and cannot emit GPU code";
+            return Err(RecordEmitError::Emit(EmitError::Record { why }));
+        }
     }
     // Below the entry the pass reads the view; the proof was the entry's to take (D163).
     let func = func.view();
@@ -160,12 +167,19 @@ pub(crate) fn emit_record_sourced<'a>(
         record.code_align = form.code_align;
         record.relro_align = form.relro_align;
         for row in form.sites.iter() {
+            if row.at % 4 != 0 || form.insts.saturating_sub(row.at) < 8 {
+                return Err(RecordEmitError::Emit(EmitError::Record { why: "relocation pair outside aligned instructions" }));
+            }
+            let low_at = row.at + 4;
             match row.to {
                 SiteTo::Relro(index) => {
-                    let addend = i64::from(form.data_at[index as usize]);
+                    let Some(&offset) = form.data_at.get(index as usize) else {
+                        return Err(RecordEmitError::Emit(EmitError::Record { why: "relro site names a missing data row" }));
+                    };
+                    let addend = i64::from(offset);
                     record.relocs.push(Reloc { at: row.at, in_relro: false, kind: RelocKind::Page21, target: OWN_RELRO, addend });
                     record.relocs.push(Reloc {
-                        at: row.at + 4,
+                        at: low_at,
                         in_relro: false,
                         kind: RelocKind::PageOff12 { scale: 0 },
                         target: OWN_RELRO,
@@ -175,7 +189,7 @@ pub(crate) fn emit_record_sourced<'a>(
                 SiteTo::Import(to) => {
                     let target = target_of(&mut record, names, to, 0)?;
                     record.relocs.push(Reloc { at: row.at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
-                    record.relocs.push(Reloc { at: row.at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
+                    record.relocs.push(Reloc { at: low_at, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
                 }
             }
         }

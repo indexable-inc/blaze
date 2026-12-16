@@ -1,6 +1,6 @@
 //! Scalar half and quad ABI locations and legalization decisions.
 
-use blaze_lir::{Op, Scalar, Ty, View, flags::{FloatCond, IntCond}, func::{ParamKind, SigId, SigRec}, legalize::SoftFloat};
+use blaze_lir::{Op, Scalar, Ty, View, flags::{FloatCond, IntCond}, func::{Conv, ParamKind, SigId, SigRec}, legalize::SoftFloat};
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use crate::pass::scratch_vec;
 
@@ -21,7 +21,7 @@ pub enum RegWidth {
 pub const fn scalar_soft_width(ty: Ty) -> Option<RegWidth> {
     match fp_width(ty) {
         Some(width @ (RegWidth::Bits16 | RegWidth::Bits128)) => Some(width),
-        _ => None,
+        Some(RegWidth::Bits32 | RegWidth::Bits64) | None => None,
     }
 }
 
@@ -76,8 +76,9 @@ impl FpAbiTarget {
     pub(crate) const fn stack_slot(self, natural: u32) -> u32 {
         match self {
             Self::Aapcs64 { apple: true } => natural,
-            _ if natural < 8 => 8,
-            _ => natural,
+            Self::Aapcs64 { apple: false } | Self::SysVAmd64 => {
+                if natural < 8 { 8 } else { natural }
+            }
         }
     }
 }
@@ -233,6 +234,10 @@ pub struct CompareHelper {
 
 impl CompareHelper {
     pub const fn accepts(self, result: i64) -> bool {
+        // Helpers return an i32. The upper half of the physical register
+        // need not contain a sign extension (e.g. a write to w0).
+        let [a, b, c, d, ..] = result.to_le_bytes();
+        let result = i32::from_le_bytes([a, b, c, d]);
         match self.predicate {
             IntCond::Eq => result == 0,
             IntCond::Ne => result != 0,
@@ -240,7 +245,10 @@ impl CompareHelper {
             IntCond::Sle => result <= 0,
             IntCond::Sgt => result > 0,
             IntCond::Sge => result >= 0,
-            _ => false,
+            IntCond::Ult => false,
+            IntCond::Ule => result == 0,
+            IntCond::Ugt => result != 0,
+            IntCond::Uge => true,
         }
     }
 }
@@ -289,44 +297,41 @@ pub fn legalize_scalar_fp_op(op: Op, src: Ty, dst: Ty, cond: Option<FloatCond>, 
     use ScalarFpLowering::*;
     use SoftFloat::*;
     let quad = |routine| HelperCall(SoftFpHelper::Quad(routine));
-    if src == Ty::F128 || dst == Ty::F128 {
-        return match (op, src, dst) {
-            (Op::Fadd, _, _) => quad(AddTf3),
-            (Op::Fsub, _, _) => quad(SubTf3),
-            (Op::Fmul, _, _) => quad(MulTf3),
-            (Op::Fdiv, _, _) => quad(DivTf3),
-            (Op::Frem, _, _) => quad(FmodF128),
-            (Op::Fmuladd, _, _) => HelperSequence(SoftFpHelper::Quad(MulTf3), SoftFpHelper::Quad(AddTf3)),
-            (Op::Fcmp, _, _) => cond.map_or(Unsupported, quad_compare),
-            (Op::Fneg, _, _) => Bitwise128(QuadSign::Negate),
-            (Op::Fabs, _, _) => Bitwise128(QuadSign::Absolute),
-            (Op::Fcopysign, _, _) => Bitwise128(QuadSign::Copy),
-            (Op::Fpext, Ty::F16, _) => quad(ExtendHfTf2),
-            (Op::Fpext, Ty::F32, _) => quad(ExtendSfTf2),
-            (Op::Fpext, Ty::F64, _) => quad(ExtendDfTf2),
-            (Op::Fptrunc, _, Ty::F16) => quad(TruncTfHf2),
-            (Op::Fptrunc, _, Ty::F32) => quad(TruncTfSf2),
-            (Op::Fptrunc, _, Ty::F64) => quad(TruncTfDf2),
-            (Op::FptoSi, _, Ty::I128) => SaturatingCast(SoftFpHelper::Quad(FixTfTi)),
-            (Op::FptoUi, _, Ty::I128) => SaturatingCast(SoftFpHelper::Quad(FixUnsTfTi)),
-            (Op::FptoSi, _, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64) => SaturatingCast(SoftFpHelper::Quad(FixTfDi)),
-            (Op::FptoUi, _, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64) => SaturatingCast(SoftFpHelper::Quad(FixUnsTfDi)),
-            (Op::FptoSi | Op::FptoUi, _, _) => Unsupported,
-            (Op::SitoFp, Ty::I128, _) => quad(FloatTiTf),
-            (Op::UitoFp, Ty::I128, _) => quad(FloatUnTiTf),
-            (Op::SitoFp, _, _) => quad(FloatDiTf),
-            (Op::UitoFp, _, _) => quad(FloatUnDiTf),
-            (Op::Fma | Op::Sqrt | Op::Floor | Op::Ceil | Op::Nearest | Op::Ftrunc | Op::Fround
-                | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum, _, _) => Unsupported,
-            _ => Native,
-        };
-    }
-    if src != Ty::F16 && dst != Ty::F16 {
+    let is_quad = src == Ty::F128 || dst == Ty::F128;
+    if !is_quad && src != Ty::F16 && dst != Ty::F16 {
         return Native;
     }
     use NativeFp16Op::*;
     use SoftFpHelper::{ExtendHfSf2, TruncSfHf2};
     let (native, input, output) = match (op, src, dst) {
+        (Op::Fadd, _, _) if is_quad => return quad(AddTf3),
+        (Op::Fsub, _, _) if is_quad => return quad(SubTf3),
+        (Op::Fmul, _, _) if is_quad => return quad(MulTf3),
+        (Op::Fdiv, _, _) if is_quad => return quad(DivTf3),
+        (Op::Frem, _, _) if is_quad => return quad(FmodF128),
+        (Op::Fmuladd, _, _) if is_quad => return HelperSequence(SoftFpHelper::Quad(MulTf3), SoftFpHelper::Quad(AddTf3)),
+        (Op::Fcmp, _, _) if is_quad => return cond.map_or(Unsupported, quad_compare),
+        (Op::Fneg, _, _) if is_quad => return Bitwise128(QuadSign::Negate),
+        (Op::Fabs, _, _) if is_quad => return Bitwise128(QuadSign::Absolute),
+        (Op::Fcopysign, _, _) if is_quad => return Bitwise128(QuadSign::Copy),
+        (Op::Fpext, Ty::F16, _) if is_quad => return quad(ExtendHfTf2),
+        (Op::Fpext, Ty::F32, _) if is_quad => return quad(ExtendSfTf2),
+        (Op::Fpext, Ty::F64, _) if is_quad => return quad(ExtendDfTf2),
+        (Op::Fptrunc, _, Ty::F16) if is_quad => return quad(TruncTfHf2),
+        (Op::Fptrunc, _, Ty::F32) if is_quad => return quad(TruncTfSf2),
+        (Op::Fptrunc, _, Ty::F64) if is_quad => return quad(TruncTfDf2),
+        (Op::FptoSi, _, Ty::I128) if is_quad => return SaturatingCast(SoftFpHelper::Quad(FixTfTi)),
+        (Op::FptoUi, _, Ty::I128) if is_quad => return SaturatingCast(SoftFpHelper::Quad(FixUnsTfTi)),
+        (Op::FptoSi, _, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64) if is_quad => return SaturatingCast(SoftFpHelper::Quad(FixTfDi)),
+        (Op::FptoUi, _, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64) if is_quad => return SaturatingCast(SoftFpHelper::Quad(FixUnsTfDi)),
+        (Op::FptoSi | Op::FptoUi, _, _) if is_quad => return Unsupported,
+        (Op::SitoFp, Ty::I128, _) if is_quad => return quad(FloatTiTf),
+        (Op::UitoFp, Ty::I128, _) if is_quad => return quad(FloatUnTiTf),
+        (Op::SitoFp, _, _) if is_quad => return quad(FloatDiTf),
+        (Op::UitoFp, _, _) if is_quad => return quad(FloatUnDiTf),
+        (Op::Fma | Op::Sqrt | Op::Floor | Op::Ceil | Op::Nearest | Op::Ftrunc | Op::Fround
+            | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum, _, _) if is_quad => return Unsupported,
+        (Op::Fpext | Op::Fptrunc, _, _) if is_quad => return Unsupported,
         (Op::Fadd, _, _) => (Some(FaddH), Some(ExtendHfSf2), Some(TruncSfHf2)),
         (Op::Fsub, _, _) => (Some(FsubH), Some(ExtendHfSf2), Some(TruncSfHf2)),
         (Op::Fmul, _, _) => (Some(FmulH), Some(ExtendHfSf2), Some(TruncSfHf2)),
@@ -351,7 +356,27 @@ pub fn legalize_scalar_fp_op(op: Op, src: Ty, dst: Ty, cond: Option<FloatCond>, 
             | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum, _, _) =>
             (None, Some(ExtendHfSf2), Some(TruncSfHf2)),
         (Op::Fma, _, _) => return Unsupported,
-        _ => return Native,
+        (Op::Fpext | Op::Fptrunc, _, _) => return Unsupported,
+        (Op::Bitcast | Op::Sext | Op::Zext | Op::Trunc | Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst
+        | Op::FconstWide | Op::Vconst | Op::Null | Op::Uninit | Op::Add | Op::Sub | Op::Mul | Op::Neg
+        | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl
+        | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat
+        | Op::UsubSat | Op::SsubSat | Op::Umin | Op::Umax | Op::Smin | Op::Smax | Op::UaddOverflow
+        | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow
+        | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Icmp | Op::Select | Op::Freeze
+        | Op::Assume | Op::PtrAdd | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr
+        | Op::DataAddr | Op::TlsAddr | Op::SlotAddr | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store
+        | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw
+        | Op::Cmpxchg | Op::Fence | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle
+        | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin
+        | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin
+        | Op::ReduceFmax | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter
+        | Op::Call | Op::CallIndirect | Op::TargetIntrinsic | Op::Asm | Op::Project | Op::FrameAddress
+        | Op::ReturnAddress | Op::StackPointer | Op::Jump | Op::Br | Op::Switch | Op::Return | Op::Unreachable
+        | Op::Trap | Op::Resume | Op::Invoke | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect
+        | Op::AsmBr | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast | Op::GpuBarrier | Op::SubgroupOp
+        | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample | Op::RayQuery | Op::DynAlloca
+        | Op::StackSave | Op::StackRestore, _, _) => return Native,
     };
     if has_native_fp16 {
         if let Some(native) = native {
@@ -383,7 +408,14 @@ impl<'a> DropWith<Alloc<'a>> for SoftFpPlan {
 /// legalizer owns rewriting SSA and recording the routines it actually emits.
 pub fn plan_soft_fp_function(view: &View<'_>, target: FpAbiTarget, has_native_fp16: bool) -> SoftFpPlan using alloc: Alloc<'_> {
     let sig = view.sig(SigId(view.head.sig));
-    let signature = if sig.bits & SigRec::VARIADIC == 0
+    let compatible = match Conv::from_byte(sig.conv) {
+        Some(Conv::C) => true,
+        Some(Conv::Aapcs) => matches!(target, FpAbiTarget::Aapcs64 { .. }),
+        Some(Conv::SysV64) => target == FpAbiTarget::SysVAmd64,
+        Some(Conv::Win64 | Conv::PreserveMost | Conv::BlazeResult | Conv::GpuVertex
+            | Conv::GpuFragment | Conv::GpuKernel | Conv::GpuDevice) | None => false,
+    };
+    let signature = if compatible && sig.bits & SigRec::VARIADIC == 0
         && sig.params.iter().chain(sig.rets).all(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Value))
     {
         let mut params = scratch_vec(Vec::with_capacity(sig.params.len()));
@@ -441,7 +473,9 @@ pub fn plan_soft_fp_function(view: &View<'_>, target: FpAbiTarget, has_native_fp
                     require(SoftFpHelper::Quad(check));
                 }
             }
-            _ => {}
+            ScalarFpLowering::Half(Fp16Lowering::Native(_) | Fp16Lowering::BitwiseSign)
+            | ScalarFpLowering::Native | ScalarFpLowering::ConstantComparison(_)
+            | ScalarFpLowering::Bitwise128(_) | ScalarFpLowering::Unsupported => {}
         }
         plan.instructions.push((inst, lowering));
     }
@@ -455,7 +489,7 @@ mod tests {
         Flags,
         builder::{Builder, Full, Param, Variadic},
         eval::{Outcome, Val, run_in},
-        func::{BlockKind, Conv},
+        func::BlockKind,
     };
 
     fn alloc() -> Alloc<'static> {
@@ -472,9 +506,15 @@ mod tests {
             if locations[..i].iter().any(|&previous| match (loc, previous) {
                 (AbiLocation::Fp { index: a, .. }, AbiLocation::Fp { index: b, .. }) => a == b,
                 (AbiLocation::Gpr(a), AbiLocation::Gpr(b)) => a == b,
+                (AbiLocation::Gpr(a), AbiLocation::GprPair(b, c))
+                | (AbiLocation::GprPair(b, c), AbiLocation::Gpr(a)) => a == b || a == c,
+                (AbiLocation::GprPair(a, b), AbiLocation::GprPair(c, d)) =>
+                    a == c || a == d || b == c || b == d,
                 (AbiLocation::Stack { offset: a, bytes: n, .. }, AbiLocation::Stack { offset: b, bytes: m, .. }) =>
                     a < b + m && b < a + n,
-                _ => false,
+                (AbiLocation::Gpr(_) | AbiLocation::GprPair(..), AbiLocation::Fp { .. } | AbiLocation::Stack { .. })
+                | (AbiLocation::Fp { .. }, AbiLocation::Gpr(_) | AbiLocation::GprPair(..) | AbiLocation::Stack { .. })
+                | (AbiLocation::Stack { .. }, AbiLocation::Gpr(_) | AbiLocation::GprPair(..) | AbiLocation::Fp { .. }) => false,
             }) {
                 return false;
             }
@@ -627,6 +667,7 @@ mod tests {
             assert_eq!(first.helper.signature(FpAbiTarget::Aapcs64 { apple: false }).1, Ty::I32);
             assert_eq!(first.helper.signature(FpAbiTarget::SysVAmd64).1, Ty::I32);
             assert_eq!([-1, 0, 1].map(|result| first.accepts(result)), mask);
+            assert_eq!(first.accepts(i64::from(u32::MAX)), mask[0]);
         }
         let payload = 0x7fff_8000_0000_0000_1234_5678_9abc_def0;
         let negative = payload | (1 << 127);

@@ -29,7 +29,9 @@ pub(super) fn verify_policy(config: SfiEmitConfig) -> Result<SfiVerifyPolicy, Ti
         (SpectrePolicy::Off, SpectreMitigationMode::CselSlh) => Ok(SfiVerifyPolicy::Basic),
         (SpectrePolicy::Slh, SpectreMitigationMode::CselSlh) => Ok(SfiVerifyPolicy::Slh),
         (SpectrePolicy::Strict, SpectreMitigationMode::CselSlh) => Ok(SfiVerifyPolicy::Strict),
-        _ => Err(TierError::Refused { tier: TierName::Optimizer, inst: None, what: "instruction metering requires a supported Tier-1 SFI policy" }),
+        (SpectrePolicy::Slh | SpectrePolicy::Strict, SpectreMitigationMode::AndMaskPht | SpectreMitigationMode::Uxtw4GiB) => {
+            Err(TierError::Refused { tier: TierName::Optimizer, inst: None, what: "instruction metering requires a supported Tier-1 SFI policy" })
+        }
     }
 }
 
@@ -38,6 +40,7 @@ fn branch_field(word: u32) -> Option<(u32, u32)> {
     match word {
         w if w & 0xfc00_0000 == 0x1400_0000 => Some((26, 0)),
         w if w & 0xff00_0010 == 0x5400_0000 || w & 0x7e00_0000 == 0x3400_0000 => Some((19, 5)),
+        w if w & 0x7e00_0000 == 0x3600_0000 => Some((14, 5)),
         _ => None,
     }
 }
@@ -96,8 +99,10 @@ pub(super) fn insert<'a>(
         } else {
             enc_terminal(word)
         };
-        if terminal && let Some(next) = starts.get_mut(at + 1) {
-            *next = true;
+        if terminal {
+            if let Some(next) = starts.get_mut(at + 1) {
+                *next = true;
+            }
         }
     }
     if let Some(bounds) = bounds {
@@ -109,10 +114,11 @@ pub(super) fn insert<'a>(
     let mut flags = Vec::with_capacity_in(old.len(), alloc);
     flags.resize(old.len(), (false, false));
     for (op, &offset) in ops.iter().zip(inst_word_off) {
-        if (op.reads_flags() || op.writes_flags())
-            && let Some(slot) = flags.get_mut(usize::try_from(offset).unwrap())
-        {
-            *slot = (op.reads_flags(), op.writes_flags());
+        if op.reads_flags() || op.writes_flags() {
+            if let Some(slot) = flags.get_mut(usize::try_from(offset).unwrap()) {
+                slot.0 |= op.reads_flags();
+                slot.1 |= op.writes_flags();
+            }
         }
     }
     let mut flags_defined = false;

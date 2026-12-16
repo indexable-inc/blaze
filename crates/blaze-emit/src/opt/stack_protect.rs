@@ -51,7 +51,7 @@ impl CanarySource {
         match (arch, is_macos) {
             (Arch::Arm64, _) => Some(Self::GotSymbol { name: STACK_CHK_GUARD }),
             (Arch::X86_64, false) => Some(Self::X86_64FsSegment { offset: LINUX_X86_64_CANARY_OFFSET }),
-            _ => None,
+            (Arch::X86_64, true) | (Arch::Nvptx64 | Arch::Amdgpu, _) => None,
         }
     }
 }
@@ -231,7 +231,9 @@ pub fn finish_aarch64_canary_branches(
     }
     let cold = code.len();
     for &branch in branches {
-        if code.get(branch) != Some(&enc::b(0)) || cold - branch >= 1 << 25 {
+        if code.get(branch) != Some(&enc::b(0))
+            || cold.checked_sub(branch).map_or(true, |delta| delta >= (1 << 25))
+        {
             return None;
         }
     }

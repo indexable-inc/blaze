@@ -3,9 +3,10 @@
 
 use core::alloc::Allocator;
 
-use blaze_lir::{View, summary::FnSummary};
+use blaze_lir::View;
+use blaze_own::Vec;
 
-use super::{EmitProfile, OptTier};
+use super::{EmitProfile, OptTier, has_backward_edge, lir_helpers::for_each_succ};
 
 /// Effective compilation class after applying the build mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,10 +69,35 @@ pub const fn automatic_opt_tier(is_pareto_hot: bool, has_loops: bool, fast_dev: 
     classify_pareto_tier_for_mode(is_pareto_hot, has_loops, fast_dev).opt_tier()
 }
 
-/// Detect any cycle in verified LIR. The summary checks backward edges with
-/// Kahn's algorithm, including irreducible cycles and acyclic block reorderings.
+/// Detect any cycle in verified LIR, including irreducible cycles. Avoid a full
+/// function summary: its escape fixed point may rescan a reversed chain of
+/// block arguments once per block. Kahn's algorithm visits each edge twice.
 pub fn view_has_loops<A: Allocator>(view: View<'_>, alloc: &A) -> bool {
-    FnSummary::compute(view, alloc).has_loops
+    if !has_backward_edge(view) {
+        return false;
+    }
+    let blocks = view.blocks();
+    let mut incoming = Vec::from_elem_in(0usize, blocks, alloc);
+    for block in 0..blocks {
+        for_each_succ(&view, block, |to| incoming[to] += 1);
+    }
+    let mut ready = Vec::with_capacity_in(blocks, alloc);
+    for (block, &count) in incoming.iter().enumerate() {
+        if count == 0 {
+            ready.push(block);
+        }
+    }
+    let mut remaining = blocks;
+    while let Some(block) = ready.pop() {
+        remaining -= 1;
+        for_each_succ(&view, block, |to| {
+            incoming[to] -= 1;
+            if incoming[to] == 0 {
+                ready.push(to);
+            }
+        });
+    }
+    remaining != 0
 }
 
 pub fn select_emit_profile_for_view<A: Allocator>(

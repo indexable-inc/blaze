@@ -254,10 +254,10 @@ pub(super) fn assemble(text: &[u8]) -> Result<Instruction<'_>, (&'static str, &[
 fn arg(t: &[u8]) -> Arg {
     if let Some(rest) = t.strip_prefix(b"$sym") {
         if !rest.is_empty() && rest.iter().all(u8::is_ascii_digit) {
-            if let Ok(s) = core::str::from_utf8(rest)
-                && let Ok(n) = s.parse::<u32>()
-            {
-                return Arg::Sym(n);
+            if let Ok(s) = core::str::from_utf8(rest) {
+                if let Ok(n) = s.parse::<u32>() {
+                    return Arg::Sym(n);
+                }
             }
         }
         return Arg::Other;
@@ -282,10 +282,12 @@ fn arg(t: &[u8]) -> Arg {
                 v
             }
         };
-        return match base {
-            Some(Arg::Gpr { reg, wide: true, sp }) if reg != ZR || sp => Arg::Addr { base: reg, off, pre },
-            _ => Arg::Other,
-        };
+        if let Some(Arg::Gpr { reg, wide: true, sp }) = base {
+            if reg != ZR || sp {
+                return Arg::Addr { base: reg, off, pre };
+            }
+        }
+        return Arg::Other;
     }
     if let Some(rest) = t.strip_prefix(b"#") {
         return number(super::trim(rest)).map_or(Arg::Other, Arg::Imm);
@@ -431,7 +433,7 @@ const SYSREGS: &[(&str, (SysReg, bool))] = &[
     ("nzcv", (sys(3, 3, 4, 2, 0), true)),
     ("fpcr", (sys(3, 3, 4, 4, 0), true)),
     ("fpsr", (sys(3, 3, 4, 4, 1), true)),
-    ("dit", (sys(3, 3, 4, 2, 5), true)),
+    ("dit", (SysReg::DIT, true)),
     ("ssbs", (sys(3, 3, 4, 2, 6), true)),
     ("tco", (sys(3, 3, 4, 2, 7), true)),
     ("tpidr_el0", (sys(3, 3, 13, 0, 2), true)),
@@ -463,7 +465,7 @@ const SYSREGS: &[(&str, (SysReg, bool))] = &[
 
 /// The PSTATE fields `msr #imm` writes from EL0 (C5.2), each taking 0 or 1.
 const PSTATES: &[(&str, Pstate)] =
-    &[("dit", Pstate { op1: 3, op2: 2 }), ("ssbs", Pstate { op1: 3, op2: 1 }), ("tco", Pstate { op1: 3, op2: 4 })];
+    &[("dit", Pstate::DIT), ("ssbs", Pstate { op1: 3, op2: 1 }), ("tco", Pstate { op1: 3, op2: 4 })];
 
 /// A system register by name, or by the generic `s<op0>_<op1>_c<n>_c<m>_<op2>` (both readable
 /// and writable, as LLVM takes it), and whether `msr` writes it.
@@ -560,16 +562,10 @@ fn arithmetic_reg(ops: &Ops<'_>, encode: fn(Reg, Reg, Reg) -> u32) -> Fit {
 
 fn mov_imm(ops: &Ops<'_>) -> Fit {
     let [Arg::Gpr { reg: rd, wide, sp: false }, Arg::Imm(v)] = *ops.args() else { return Fit::No };
-    if (0..=0xffff).contains(&v)
-        && let Ok(imm) = u32::try_from(v)
-    {
-        Fit::Word(enc::sf(wide, enc::movz(rd, imm, 0)))
-    } else if (-0x10000..=-1).contains(&v)
-        && let Ok(inv) = u32::try_from(!v)
-    {
-        Fit::Word(enc::sf(wide, enc::movn(rd, inv & 0xffff, 0)))
-    } else {
-        Fit::Bad { why: "a `mov` immediate outside -65536..=65535", at: 1 }
+    match v {
+        0..=65535 => Fit::Word(enc::sf(wide, enc::movz(rd, v as u32, 0))),
+        -65536..=-1 => Fit::Word(enc::sf(wide, enc::movn(rd, (!v) as u32, 0))),
+        _ => Fit::Bad { why: "a `mov` immediate outside -65536..=65535", at: 1 },
     }
 }
 
@@ -579,7 +575,7 @@ fn pair_imm7(off: i128, scale: i128) -> Option<i32> {
         return None;
     }
     let scaled = off / scale;
-    if (-64..=63).contains(&scaled) { i32::try_from(scaled).ok() } else { None }
+    if (-64..=63).contains(&scaled) { Some(scaled as i32) } else { None }
 }
 
 fn pair_mem(ops: &Ops<'_>, load: bool) -> Fit {
@@ -594,14 +590,31 @@ fn pair_mem(ops: &Ops<'_>, load: bool) -> Fit {
         [a, b, Arg::Addr { base, off: 0, pre: false }, Arg::Imm(off)] => (a, b, Mode::Post(base, off, 3)),
         _ => return Fit::No,
     };
+    // LDP cannot load both values into one destination. Only GPRs can
+    // alias the writeback register, and base 31 means SP, never ZR.
+    if load {
+        if let (Arg::Gpr { reg: r1, .. }, Arg::Gpr { reg: r2, .. })
+            | (Arg::Fp { reg: r1, .. }, Arg::Fp { reg: r2, .. }) = (a, b)
+        {
+            if r1 == r2 {
+                return Fit::Bad { why: "pair load has overlapping destinations", at: 1 };
+            }
+        }
+    }
     match (a, b) {
         (Arg::Gpr { reg: r1, wide: true, sp: false }, Arg::Gpr { reg: r2, wide: true, sp: false }) => {
+            if let Mode::Pre(base, ..) | Mode::Post(base, ..) = mode {
+                if base != enc::SP && (base == r1 || base == r2) {
+                    return Fit::Bad { why: "pair writeback overlaps a data register", at: 2 };
+                }
+            }
             let (base, off, at) = match mode {
                 Mode::Off(b, o, at) | Mode::Pre(b, o, at) | Mode::Post(b, o, at) => (b, o, at),
             };
-            let Some(off) = pair_imm7(off, 8).and_then(|_| i32::try_from(off).ok()) else {
+            let Some(units) = pair_imm7(off, 8) else {
                 return Fit::Bad { why: "an `x` pair offset outside -512..=504 or not 8-aligned", at };
             };
+            let off = units * 8;
             Fit::Word(match (load, mode) {
                 (false, Mode::Off(..)) => enc::stp_off(r1, r2, base, off),
                 (true, Mode::Off(..)) => enc::ldp_off(r1, r2, base, off),
@@ -613,9 +626,10 @@ fn pair_mem(ops: &Ops<'_>, load: bool) -> Fit {
         }
         (Arg::Gpr { reg: r1, wide: false, sp: false }, Arg::Gpr { reg: r2, wide: false, sp: false }) => {
             let Mode::Off(base, off, at) = mode else { return Fit::No };
-            let Some(off) = pair_imm7(off, 4).and_then(|_| i32::try_from(off).ok()) else {
+            let Some(units) = pair_imm7(off, 4) else {
                 return Fit::Bad { why: "a `w` pair offset outside -256..=252 or not 4-aligned", at };
             };
+            let off = units * 4;
             Fit::Word(if load { enc::ldp_w_off(r1, r2, base, off) } else { enc::stp_w_off(r1, r2, base, off) })
         }
         (Arg::Fp { reg: r1, width: FpWidth::Q }, Arg::Fp { reg: r2, width: FpWidth::Q }) => {
@@ -638,9 +652,10 @@ fn pair_mem(ops: &Ops<'_>, load: bool) -> Fit {
             let (base, off, at) = match mode {
                 Mode::Off(b, o, at) | Mode::Pre(b, o, at) | Mode::Post(b, o, at) => (b, o, at),
             };
-            let Some(off) = pair_imm7(off, 8).and_then(|_| i32::try_from(off).ok()) else {
+            let Some(units) = pair_imm7(off, 8) else {
                 return Fit::Bad { why: "a `d` pair offset outside -512..=504 or not 8-aligned", at };
             };
+            let off = units * 8;
             Fit::Word(match (load, mode) {
                 (false, Mode::Off(..)) => enc::stp_d_off(r1, r2, base, off),
                 (true, Mode::Off(..)) => enc::ldp_d_off(r1, r2, base, off),
@@ -652,9 +667,10 @@ fn pair_mem(ops: &Ops<'_>, load: bool) -> Fit {
         }
         (Arg::Fp { reg: r1, width: FpWidth::S }, Arg::Fp { reg: r2, width: FpWidth::S }) => {
             let Mode::Off(base, off, at) = mode else { return Fit::No };
-            let Some(off) = pair_imm7(off, 4).and_then(|_| i32::try_from(off).ok()) else {
+            let Some(units) = pair_imm7(off, 4) else {
                 return Fit::Bad { why: "an `s` pair offset outside -256..=252 or not 4-aligned", at };
             };
+            let off = units * 4;
             Fit::Word(if load { enc::ldp_s_off(r1, r2, base, off) } else { enc::stp_s_off(r1, r2, base, off) })
         }
         _ => Fit::No,
@@ -665,31 +681,30 @@ fn single_mem(ops: &Ops<'_>, load: bool) -> Fit {
     match *ops.args() {
         [Arg::Gpr { reg, wide, sp: false }, Arg::Addr { base, off, pre: false }] => {
             let (size, scale) = if wide { (Size::X, 8i128) } else { (Size::W, 4i128) };
-            if off >= 0 && off % scale == 0 && (off / scale) < 4096
-                && let Ok(imm12) = u32::try_from(off / scale)
-            {
+            if off >= 0 && off % scale == 0 && (off / scale) < 4096 {
+                let imm12 = (off / scale) as u32;
                 Fit::Word(if load { enc::ldr(size, reg, base, imm12) } else { enc::str(size, reg, base, imm12) })
-            } else if (-256..=255).contains(&off)
-                && let Ok(off) = i32::try_from(off)
-            {
+            } else if (-256..=255).contains(&off) {
+                let off = off as i32;
                 Fit::Word(if load { enc::ldur(size, reg, base, off) } else { enc::stur(size, reg, base, off) })
             } else {
                 Fit::Bad { why: "a `ldr`/`str` offset out of unsigned scaled / unscaled range", at: 1 }
             }
         }
         [Arg::Gpr { reg, wide: true, sp: false }, Arg::Addr { base, off: 0, pre: false }, Arg::Imm(off)] => {
-            if (-256..=255).contains(&off)
-                && let Ok(off) = i32::try_from(off)
-            {
+            if base != enc::SP && base == reg {
+                return Fit::Bad { why: "post-index writeback overlaps the data register", at: 1 };
+            }
+            if (-256..=255).contains(&off) {
+                let off = off as i32;
                 Fit::Word(if load { enc::ldr_post(reg, base, off) } else { enc::str_post(reg, base, off) })
             } else {
                 Fit::Bad { why: "a post-index `ldr`/`str` offset outside -256..=255", at: 2 }
             }
         }
         [Arg::Fp { reg, width: FpWidth::Q }, Arg::Addr { base, off, pre: false }] => {
-            if off >= 0 && off % 16 == 0 && (off / 16) < 4096
-                && let Ok(imm12) = u32::try_from(off / 16)
-            {
+            if off >= 0 && off % 16 == 0 && (off / 16) < 4096 {
+                let imm12 = (off / 16) as u32;
                 Fit::Word(if load { enc::ldr_q(reg, base, imm12) } else { enc::str_q(reg, base, imm12) })
             } else {
                 Fit::Bad { why: "a `ldr`/`str q` offset out of unsigned 16-aligned range", at: 1 }
@@ -697,9 +712,8 @@ fn single_mem(ops: &Ops<'_>, load: bool) -> Fit {
         }
         [Arg::Fp { reg, width: w @ (FpWidth::D | FpWidth::S) }, Arg::Addr { base, off, pre: false }] => {
             let (size, scale) = if w == FpWidth::D { (Size::X, 8i128) } else { (Size::W, 4i128) };
-            if off >= 0 && off % scale == 0 && (off / scale) < 4096
-                && let Ok(imm12) = u32::try_from(off / scale)
-            {
+            if off >= 0 && off % scale == 0 && (off / scale) < 4096 {
+                let imm12 = (off / scale) as u32;
                 let word = if load { enc::ldr(size, reg, base, imm12) } else { enc::str(size, reg, base, imm12) };
                 Fit::Word(enc::fp_access(word))
             } else {
@@ -799,10 +813,8 @@ fn nop(ops: &Ops<'_>) -> Fit {
 
 fn trap_imm(ops: &Ops<'_>, encode: fn(u32) -> u32, why: &'static str) -> Fit {
     let [Arg::Imm(v)] = *ops.args() else { return Fit::No };
-    if (0..=0xffff).contains(&v)
-        && let Ok(imm) = u32::try_from(v)
-    {
-        Fit::Word(encode(imm))
+    if (0..=0xffff).contains(&v) {
+        Fit::Word(encode(v as u32))
     } else {
         Fit::Bad { why, at: 0 }
     }

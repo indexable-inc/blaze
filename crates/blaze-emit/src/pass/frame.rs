@@ -38,7 +38,7 @@ use core::alloc::Allocator;
 use core::cmp::Reverse;
 
 use blaze_lir::{
-    Block, Op, Scalar, Ty, Value, View,
+    Block, Op, Ty, Value, View,
     cfg::CfgAnalysis,
     func::NONE,
     op::{Layout, Word, walk},
@@ -175,23 +175,6 @@ fn walk_operands(view: View<'_>, inst: usize, visit: &mut impl FnMut(Word)) {
         visit(w);
         Ok(())
     });
-}
-
-/// Returns whether `ty` is a 2-word integer/pointer pair supported by `pass.rs`.
-fn is_pair(view: View<'_>, ty: Ty) -> bool {
-    if ty.compound_row().is_none() {
-        return false;
-    }
-    let members = view.members(ty);
-    members.len() == 2
-        && members.iter().all(|&it| {
-            let t = Ty(it);
-            t.is_scalar()
-                && matches!(
-                    t.elem(),
-                    Scalar::I1 | Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64 | Scalar::Ptr
-                )
-        })
 }
 
 /// AAPCS64 HFA returns in `v0..v3` have a single element width. This also keeps
@@ -386,7 +369,9 @@ pub(crate) fn layout_cells<A: Allocator + Copy>(
             }
         } else if ty == Ty::I128
             || FloatWidth::of(ty) == Some(FloatWidth::Quad)
-            || is_pair(view, ty)
+            // words_of moves two words for every remaining compound, including
+            // mixed asm outputs forwarded through a block parameter.
+            || ty.compound_row().is_some()
         {
             CellClass::W16
         } else {
@@ -644,18 +629,6 @@ pub(crate) fn layout_cells<A: Allocator + Copy>(
     }
 
     Ok(CellLayout { cell_at, wide_pair_at, end })
-}
-
-/// Calls `f` with each set bit index in `bits`, in ascending order.
-#[inline]
-fn for_each_bit(bits: &[u64], mut f: impl FnMut(usize)) {
-    for (w, &word) in bits.iter().enumerate() {
-        let mut rest = word;
-        while rest != 0 {
-            f(w * 64 + idx(rest.trailing_zeros()));
-            rest &= rest - 1;
-        }
-    }
 }
 
 /// Computes reverse postorder of reachable blocks (followed by any unreachable blocks).
@@ -927,6 +900,16 @@ pub(crate) fn pack_slots_from_events<A: Allocator + Copy>(
     let erased = blaze_own::Erased::new(output_alloc);
     let scratch = erased.handle();
     let slot_count = slots.len();
+    // A marker reserves the low bit for Dead. Block event boundaries are u32.
+    if slot_count > (1usize << 31) || u32::try_from(events.len()).is_err() {
+        return Err(EmitError::TooLarge { what: "stack slot lifetime events" });
+    }
+    // Offsets and placed ends are u32. Bound the initial cursor before any
+    // alignment or size addition, even on the zero- and one-slot paths.
+    let frame_limit = frame_limit.min(u64::from(u32::MAX) + 1);
+    if base_offset >= frame_limit {
+        return Err(EmitError::TooLarge { what: "the frame base offset" });
+    }
     let mut most_align: u64 = 16;
     for slot in slots {
         if slot.align > MOST_SLOT_ALIGN {
@@ -1099,16 +1082,18 @@ pub(crate) fn pack_slots_from_events<A: Allocator + Copy>(
                         }
                     }
                 } else {
-                    if let Some(row) = conflict.get_mut(bit * words..(bit + 1) * words) {
-                        for (r, &c) in row.iter_mut().zip(cur.iter()) {
-                            *r |= c;
+                    // Scatter a reverse edge only once per conflicting pair,
+                    // even when the same live slots are used repeatedly.
+                    for (wi, &live) in cur.iter().enumerate() {
+                        let cell = bit * words + wi;
+                        let mut added = live & !conflict[cell];
+                        conflict[cell] |= added;
+                        while added != 0 {
+                            let other = wi * 64 + idx(added.trailing_zeros());
+                            conflict[other * words + w] |= m;
+                            added &= added - 1;
                         }
                     }
-                    for_each_bit(&cur, |other| {
-                        if let Some(cell) = conflict.get_mut(other * words + w) {
-                            *cell |= m;
-                        }
-                    });
                     if let Some(cw) = cur.get_mut(w) {
                         *cw |= m;
                     }

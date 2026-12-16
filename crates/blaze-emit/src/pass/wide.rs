@@ -114,10 +114,11 @@ impl<A: Allocator> Pass<'_, '_, A> {
                         self.put(enc::orr(X0, X0, X2));
                         self.put(enc::orr(X1, X1, X3));
                     }
-                    _ => {
+                    Op::Xor => {
                         self.put(enc::eor(X0, X0, X2));
                         self.put(enc::eor(X1, X1, X3));
                     }
+                    other => return Err(unsupported(inst, other, "unexpected wide arithmetic operation")),
                 }
                 self.st2(X0, X1, inst);
             }
@@ -155,7 +156,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                         self.put(enc::csel(X1, X4, X5, Cond::Hs));
                         self.put(enc::csel(X0, enc::ZR, X4, Cond::Hs));
                     }
-                    _ => {
+                    Op::Lshr | Op::Ashr => {
                         let arith = op == Op::Ashr;
                         self.put(enc::lsrv(X4, X0, X2)); // lo >> n
                         self.put(if arith { enc::asrv(X5, X1, X2) } else { enc::lsrv(X5, X1, X2) }); // hi >> n
@@ -171,6 +172,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                         self.put(enc::csel(X0, X5, X4, Cond::Hs));
                         self.put(enc::csel(X1, fill, X5, Cond::Hs));
                     }
+                    other => return Err(unsupported(inst, other, "unexpected wide shift")),
                 }
                 self.st2(X0, X1, inst);
             }
@@ -185,29 +187,19 @@ impl<A: Allocator> Pass<'_, '_, A> {
                         self.put(enc::eor(X1, X1, X3));
                         self.put(enc::orr(X0, X0, X1));
                         self.put(enc::cmp_imm(X0, 0));
-                        if cond == IntCond::Eq { Cond::Eq } else { Cond::Ne }
+                        super::cond_of(cond)
                     }
                     // `a - b` over both words: C and N, V are the 128-bit comparison's.
                     IntCond::Ult | IntCond::Uge | IntCond::Slt | IntCond::Sge => {
                         self.put(enc::cmp(X0, X2));
                         self.put(enc::sbcs(enc::ZR, X1, X3));
-                        match cond {
-                            IntCond::Ult => Cond::Lo,
-                            IntCond::Uge => Cond::Hs,
-                            IntCond::Slt => Cond::Lt,
-                            _ => Cond::Ge,
-                        }
+                        super::cond_of(cond)
                     }
                     // `a > b` is `b < a`.
-                    _ => {
+                    IntCond::Ugt | IntCond::Ule | IntCond::Sgt | IntCond::Sle => {
                         self.put(enc::cmp(X2, X0));
                         self.put(enc::sbcs(enc::ZR, X3, X1));
-                        match cond {
-                            IntCond::Ugt => Cond::Lo,
-                            IntCond::Ule => Cond::Hs,
-                            IntCond::Sgt => Cond::Lt,
-                            _ => Cond::Ge,
-                        }
+                        super::cond_of(cond.swap())
                     }
                 };
                 self.put(enc::cset(X9, c));
@@ -239,19 +231,28 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.narrow(X9, width);
                 self.st(X9, inst);
             }
-            Op::Load => {
+            Op::Load | Op::Store => {
+                let load = op == Op::Load;
+                if !load {
+                    self.ld2(X0, X1, o.value());
+                }
                 let (ptr, off) = (o.value(), o.offset());
                 self.ld(X2, ptr);
-                self.mem(true, Size::X, X0, X2, off);
-                self.mem(true, Size::X, X1, X2, off + 8);
-                self.st2(X0, X1, inst);
-            }
-            Op::Store => {
-                let (value, ptr, off) = (o.value(), o.value(), o.offset());
-                self.ld2(X0, X1, value);
-                self.ld(X2, ptr);
-                self.mem(false, Size::X, X0, X2, off);
-                self.mem(false, Size::X, X1, X2, off + 8);
+                // The LIR displacement fits i32, but the second word can lie beyond
+                // i32::MAX. In that case form the effective address at pointer width.
+                let (lo, hi) = match off.checked_add(8) {
+                    Some(hi) => (off, hi),
+                    None => {
+                        self.mov_imm(X3, i64::from(off) as u64);
+                        self.put(enc::add(X2, X2, X3));
+                        (0, 8)
+                    }
+                };
+                self.mem(load, Size::X, X0, X2, lo);
+                self.mem(load, Size::X, X1, X2, hi);
+                if load {
+                    self.st2(X0, X1, inst);
+                }
             }
             Op::Select => {
                 let (cond, a, b) = (o.value(), o.value(), o.value());
@@ -281,29 +282,27 @@ impl<A: Allocator> Pass<'_, '_, A> {
                         (X4, X4, Cond::Hs)
                     }
                     Op::UsubSat => (enc::ZR, enc::ZR, Cond::Lo),
-                    _ => {
+                    Op::SaddSat | Op::SsubSat => {
                         self.put(enc::asr_imm(X5, X1, 63));
                         self.put(enc::mvn(X6, X5));
                         self.mov_imm(X7, 1 << 63);
                         self.put(enc::eor(X7, X6, X7));
                         (X6, X7, Cond::Vs)
                     }
+                    other => return Err(unsupported(inst, other, "unexpected wide saturating operation")),
                 };
-                match op {
-                    Op::UaddSat | Op::SaddSat => {
-                        self.put(enc::adds(X0, X0, X2));
-                        self.put(enc::adcs(X1, X1, X3));
-                    }
-                    _ => {
-                        self.put(enc::subs(X0, X0, X2));
-                        self.put(enc::sbcs(X1, X1, X3));
-                    }
+                if matches!(op, Op::UaddSat | Op::SaddSat) {
+                    self.put(enc::adds(X0, X0, X2));
+                    self.put(enc::adcs(X1, X1, X3));
+                } else {
+                    self.put(enc::subs(X0, X0, X2));
+                    self.put(enc::sbcs(X1, X1, X3));
                 }
                 self.put(enc::csel(X0, lo, X0, cond));
                 self.put(enc::csel(X1, hi, X1, cond));
                 self.st2(X0, X1, inst);
             }
-            _ => return Err(unsupported(inst, op, "this `i128` operation (a rotate, a min or max, a high multiply)")),
+            other => return Err(unsupported(inst, other, "this `i128` operation (a rotate, a min or max, a high multiply)")),
         }
         Ok(())
     }
@@ -317,10 +316,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
         self.ld2(X0, X1, a);
         match op {
             Op::Bswap | Op::Bitrev => {
-                let each = |rd, rn| match op {
-                    Op::Bswap => enc::rev(rd, rn),
-                    _ => enc::rbit(rd, rn),
-                };
+                let each = |rd, rn| if op == Op::Bswap { enc::rev(rd, rn) } else { enc::rbit(rd, rn) };
                 self.put(each(X2, X1));
                 self.put(each(X1, X0));
                 self.st2(X2, X1, inst);
@@ -351,7 +347,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 }
                 self.put(enc::add(X0, X2, X3));
             }
-            _ => return Err(unsupported(inst, op, "an `i128` bit operation that is not a count or a reversal")),
+            other => return Err(unsupported(inst, other, "an `i128` bit operation that is not a count or a reversal")),
         }
         let result = self.view.ty(Value(inst as u32));
         match Self::is_wide(result) {
@@ -415,7 +411,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.put(enc::and(X10, X10, X11));
                 self.put(enc::orr(X9, X9, X10));
             }
-            _ => return Err(unsupported(inst, op, "an `i128` operation that is not an overflow operation")),
+            other => return Err(unsupported(inst, other, "an `i128` operation that is not an overflow operation")),
         }
         self.st2(X0, X1, inst);
         self.st_sp(X9, side);

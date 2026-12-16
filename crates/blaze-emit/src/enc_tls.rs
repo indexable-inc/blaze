@@ -10,7 +10,7 @@ use crate::enc::{self, Reg};
 /// Software Thread ID Register"). Linux points it at the thread's TLS block, which holds the
 /// launcher's own thread-local root.
 pub(crate) const fn mrs_tpidr_el0(rt: Reg) -> u32 {
-    0xd53b_d040 | rt
+    enc::mrs(enc::SysReg { op0: 3, op1: 3, crn: 13, crm: 0, op2: 2 }, rt)
 }
 
 /// `and xd, xn, #0x7fff_ffff_ffff_ffff`: C6.2 AND (immediate), `sf=1 opc=00 100100 N immr imms Rn

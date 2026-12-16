@@ -1595,9 +1595,10 @@ mod tests {
                 }
             }
         }
+        writes |= call.map_or(0, |c| c.clobbered.0 | (1 << 30));
         assert_eq!(out.used_callee_saved_gprs, u32::try_from(writes & 0x3ff8_0000).expect("GPR mask"));
         assert_eq!(out.used_callee_saved_fps, u32::try_from(writes >> 32).expect("FP mask") & 0xff00);
-        assert_eq!(out.clobbers.clobbered.0, writes | call.map_or(0, |c| c.clobbered.0 | (1 << 30)));
+        assert_eq!(out.clobbers.clobbered.0, writes);
     }
 
     fn check_fixture(input: &mut Fixture, shape: Shape) -> Result<MRaOut, Broke> {

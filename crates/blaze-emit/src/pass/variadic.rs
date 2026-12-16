@@ -51,7 +51,7 @@ use blaze_lir::{Op, Scalar, Ty};
 
 use super::{EmitError, Loc, Pass, Regs, unsupported};
 use crate::Os;
-use crate::enc::{Size, X9};
+use crate::enc::{SP, Size, X9};
 
 /// Why a function whose OWN signature is variadic is not emitted (pass.rs, `emit`): a C-variadic
 /// definition in Rust (`unsafe extern "C" fn f(x: i32, mut args: ...)`, the unstable
@@ -109,7 +109,7 @@ fn var_class(ty: Ty) -> Result<Scalar, VarRefusal> {
         s @ (Scalar::I32 | Scalar::I64 | Scalar::Ptr | Scalar::F64) => Ok(s),
         Scalar::I1 | Scalar::I8 | Scalar::I16 | Scalar::F32 => Err(VarRefusal::Unpromoted),
         Scalar::I128 => Err(VarRefusal::Wide),
-        _ => Err(VarRefusal::NotScalar),
+        Scalar::None | Scalar::F16 | Scalar::F128 | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => Err(VarRefusal::NotScalar),
     }
 }
 
@@ -225,6 +225,6 @@ impl<A: Allocator> Pass<'_, '_, A> {
 
     /// Closes the outgoing area [`Pass::place_varargs`] opened: `add sp, sp, #area`.
     pub(super) fn close_varargs(&mut self, area: u32) {
-        self.close_area(area);
+        self.add_area(SP, area);
     }
 }

@@ -91,37 +91,6 @@ pub(crate) fn into_record<A: Allocator>(rows: &Rows<A>, record: &mut Emitted<'_>
     Ok(())
 }
 
-/// Calls `f` with each block `at`, a terminator, leads to by an ordinary edge.
-fn successors(view: &blaze_lir::View<'_>, at: usize, mut f: impl FnMut(Block)) {
-    let mut o = view.operands(at);
-    match view.op(at) {
-        Op::Jump => f(o.target().block),
-        Op::Br => {
-            o.value();
-            f(o.target().block);
-            f(o.target().block);
-        }
-        Op::Switch => {
-            let scrutinee = o.value();
-            f(o.target().block);
-            for (_, target) in o.cases(scrutinee) {
-                f(target.block);
-            }
-        }
-        Op::Invoke => {
-            o.reference();
-            o.sig();
-            f(o.block());
-        }
-        Op::InvokeIndirect => {
-            o.value();
-            o.sig();
-            f(o.block());
-        }
-        _ => {}
-    }
-}
-
 impl<A: Allocator> Pass<'_, '_, A> {
     /// Before any block: finds the cleanup code. A function with a landing block is refused in
     /// the literal-word form.
@@ -151,8 +120,10 @@ impl<A: Allocator> Pass<'_, '_, A> {
             }
         }
         while let Some(block) = todo.pop() {
-            successors(&view, view.terminator(block), |next| {
-                if !rows.cleanup[next.index()] {
+            blaze_lir::cfg::for_each_succ(&view, block.0, |to| {
+                let next = Block(to);
+                // Verified LIR reserves landing blocks for unwind edges.
+                if !rows.cleanup[next.index()] && !view.block_kind(next).is_landing() {
                     rows.cleanup[next.index()] = true;
                     with alloc = scratch { todo.push(next); }
                 }
@@ -180,9 +151,10 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// Reads an `invoke`'s two blocks between its signature and its arguments (`call` reads the
     /// rest); `None` for a `call`.
     pub(super) fn invoke_blocks(&mut self, op: Op, o: &mut Operands<'_>) -> Option<(Block, Block)> {
-        match op {
-            Op::Invoke | Op::InvokeIndirect => Some((o.block(), o.block())),
-            _ => None,
+        if matches!(op, Op::Invoke | Op::InvokeIndirect) {
+            Some((o.block(), o.block()))
+        } else {
+            None
         }
     }
 
@@ -201,18 +173,16 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// After an `invoke`'s call and its results: the edge to the block it returns to.
     pub(super) fn invoke_normal(&mut self, inst: usize, op: Op, next: Option<u32>) {
         let mut o = self.view.operands(inst);
-        match op {
-            Op::Invoke => {
-                let _ = o.reference();
-            }
-            _ => {
-                let _ = o.value();
-            }
+        if op == Op::Invoke {
+            let _ = o.reference();
+        } else if op == Op::InvokeIndirect {
+            let _ = o.value();
+        } else {
+            unreachable!("only invoke instructions have a normal return edge");
         }
         o.sig();
-        if let Some((normal, _)) = self.invoke_blocks(op, &mut o)
-            && next != Some(normal.0)
-        {
+        let normal = o.block();
+        if next != Some(normal.0) {
             self.put_to(enc::b(0), Field::Imm26, Label::Block(normal.0));
         }
     }

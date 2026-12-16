@@ -39,7 +39,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let flags = self.view.flags(inst);
         let ordering = flags.ordering().ok_or(unsupported(inst, op, "an ordering that is none of the five"))?;
         let (acq, rel) = sides(ordering);
-        if op != Op::Fence && self.atomic_is_wide(inst, op) {
+        if self.atomic_is_wide(inst, op)? {
             return self.atomic_wide(inst, op, acq, rel);
         }
         let mut o = self.view.operands(inst);
@@ -50,7 +50,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 if !flags.contains(blaze_lir::Flags::SINGLE_THREAD) {
                     self.put(enc::dmb(match ordering {
                         Ordering::Acquire => Barrier::IshLd,
-                        _ => Barrier::Ish,
+                        Ordering::Relaxed | Ordering::Release | Ordering::AcqRel | Ordering::SeqCst => Barrier::Ish,
                     }));
                 }
             }
@@ -85,15 +85,17 @@ impl<A: Allocator> Pass<'_, '_, A> {
                         match rmw {
                             AtomicRmw::Sub => self.put(enc::neg(X10, X10)),
                             AtomicRmw::And => self.put(enc::mvn(X10, X10)),
-                            _ => {}
+                            AtomicRmw::Xchg | AtomicRmw::Add | AtomicRmw::Or | AtomicRmw::Xor
+                            | AtomicRmw::Max | AtomicRmw::Min | AtomicRmw::Umax | AtomicRmw::Umin => {}
+                            AtomicRmw::Nand => return Err(unsupported(inst, op, "an LSE nand without an encoding")),
                         }
                         self.put(enc::lse(form, size, acq, rel, X10, X11, X9));
                     }
-                    _ => self.rmw_loop(rmw, size, width, acq, rel)?,
+                    (false, _) | (true, None) => self.rmw_loop(rmw, size, width, acq, rel)?,
                 }
                 self.st(X11, inst);
             }
-            _ => {
+            Op::Cmpxchg => {
                 let (ptr, expected, new) = (o.value(), o.value(), o.value());
                 let size = self.atomic_size(inst, op, expected)?;
                 if !self.is_pair(self.view.ty(Value(inst as u32))) {
@@ -131,31 +133,30 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.st(X12, inst);
                 self.st_sp(X13, self.cell_of(inst) + 8);
             }
+            other => return Err(unsupported(inst, other, "a non-atomic operation in atomic lowering")),
         }
         Ok(())
     }
 
     /// Whether the atomic at `inst` is of an `i128` (its loaded, stored, combined or compared
     /// value): [`Self::atomic_wide`]'s.
-    fn atomic_is_wide(&self, inst: usize, op: Op) -> bool {
+    fn atomic_is_wide(&self, inst: usize, op: Op) -> Result<bool, EmitError> {
         #[cfg(test)]
         if WIDE_OFF.with(core::cell::Cell::get) {
-            return false;
+            return Ok(false);
         }
         let mut o = self.view.operands(inst);
         let value = match op {
-            Op::AtomicLoad => Value(inst as u32),
+            Op::AtomicLoad | Op::AtomicRmw => Value(inst as u32),
             Op::AtomicStore => o.value(),
-            Op::AtomicRmw => {
-                let _ = (o.rmw(), o.value());
-                o.value()
-            }
-            _ => {
+            Op::Cmpxchg => {
                 let _ = o.value();
                 o.value()
             }
+            Op::Fence => return Ok(false),
+            other => return Err(unsupported(inst, other, "a non-atomic operation in atomic width selection")),
         };
-        Self::is_wide(self.view.ty(value))
+        Ok(Self::is_wide(self.view.ty(value)))
     }
 
     /// An atomic of an `i128` (lib.rs, "Atomics"; the value's low word at 0 of its cell, the
@@ -208,7 +209,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.back(enc::cbnz(X13, 0), top)?;
                 self.st2(X2, X3, inst);
             }
-            _ => {
+            Op::Cmpxchg => {
                 let side = self.wide_pair_at[inst];
                 if side == NONE {
                     return Err(unsupported(inst, op, "a 128-bit cmpxchg whose result is not `{i128, i1}`"));
@@ -257,6 +258,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.st2(X2, X3, inst);
                 self.st_sp(X13, side);
             }
+            other => return Err(unsupported(inst, other, "an operation without a 128-bit atomic form")),
         }
         Ok(())
     }
@@ -295,11 +297,12 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.put(enc::eor(X5, X3, X1));
             }
             AtomicRmw::Max | AtomicRmw::Min | AtomicRmw::Umax | AtomicRmw::Umin => {
-                let keep_old = match rmw {
-                    AtomicRmw::Max => Cond::Ge,
-                    AtomicRmw::Min => Cond::Lt,
-                    AtomicRmw::Umax => Cond::Hs,
-                    _ => Cond::Lo,
+                let signed = matches!(rmw, AtomicRmw::Max | AtomicRmw::Min);
+                let keep_old = match (signed, matches!(rmw, AtomicRmw::Max | AtomicRmw::Umax)) {
+                    (true, true) => Cond::Ge,
+                    (true, false) => Cond::Lt,
+                    (false, true) => Cond::Hs,
+                    (false, false) => Cond::Lo,
                 };
                 self.put(enc::cmp(X2, X0));
                 self.put(enc::sbcs(XZR, X3, X1));
@@ -369,11 +372,11 @@ impl<A: Allocator> Pass<'_, '_, A> {
                     }
                     false => X11,
                 };
-                let keep = match rmw {
-                    AtomicRmw::Max => Cond::Gt,
-                    AtomicRmw::Min => Cond::Lt,
-                    AtomicRmw::Umax => Cond::Hi,
-                    _ => Cond::Lo,
+                let keep = match (signed, matches!(rmw, AtomicRmw::Max | AtomicRmw::Umax)) {
+                    (true, true) => Cond::Gt,
+                    (true, false) => Cond::Lt,
+                    (false, true) => Cond::Hi,
+                    (false, false) => Cond::Lo,
                 };
                 self.put(enc::cmp(old, X10));
                 self.put(enc::csel(X12, old, X10, keep));

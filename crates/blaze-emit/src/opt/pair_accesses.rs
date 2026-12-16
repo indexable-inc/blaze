@@ -23,14 +23,28 @@ struct PairAccess {
 }
 
 impl PairAccess {
-    fn decode(op: MOp) -> Option<Self> {
-        if let MOp::Ldr { dst, addr: AddrMode::BaseOff { base, off }, size, signed: false } = op {
-            Some(Self { reg: dst, base, off, size, store: false })
+    fn decode(op: MOp, flags: MInstFlags) -> Option<Self> {
+        let access = if let MOp::Ldr { dst, addr: AddrMode::BaseOff { base, off }, size, signed: false } = op {
+            Self { reg: dst, base, off, size, store: false }
         } else if let MOp::Str { src, addr: AddrMode::BaseOff { base, off }, size } = op {
-            Some(Self { reg: src, base, off, size, store: true })
+            Self { reg: src, base, off, size, store: true }
         } else {
-            None
+            return None;
+        };
+        // The opcode supplies one effect even when its flag is absent. An
+        // opposite flag therefore describes an access we cannot move.
+        let opposite = if access.store { MInstFlags::MEM_READ } else { MInstFlags::MEM_WRITE };
+        if flags.contains(opposite) || !is_pairable_size(access.size) {
+            return None;
         }
+        access.base.as_phys()?.gpr_or_sp_enc()?;
+        let reg = access.reg.as_phys()?;
+        if access.size.is_fp_or_vec() {
+            reg.vec_enc()?;
+        } else {
+            reg.gpr_or_zr_enc()?;
+        }
+        Some(access)
     }
 
     fn pair(self, other: Self) -> Option<MOp> {
@@ -130,18 +144,23 @@ fn partial_store(func: &MFunc<'_>, start: usize, i: usize, base: MReg, off: i32,
         if op == MOp::Nop && !is_protected(func, k) {
             continue;
         }
-        let store = match op {
-            MOp::Str { addr: AddrMode::BaseOff { base, off }, size, .. } =>
-                Some((base, off, size.byte_size())),
-            MOp::Stp { base, off, size, post_idx: false, pre_idx: false, .. } =>
-                Some((base, i32::from(off), 2 * size.byte_size())),
-            MOp::Str { size, .. } if size.byte_size() < bytes => return true,
-            MOp::Stp { size, .. } if 2 * size.byte_size() < bytes => return true,
-            MOp::Str { .. } | MOp::Stp { .. } => None,
-            MOp::RawWord { .. } | MOp::Stlr { .. } | MOp::Stxr { .. }
-            | MOp::LseRmw { .. } | MOp::LseCas { .. } => return true,
-            _ if flags.contains(MInstFlags::MEM_WRITE) => return true,
-            _ => None,
+        let store = if let MOp::Str { addr: AddrMode::BaseOff { base, off }, size, .. } = op {
+            Some((base, off, size.byte_size()))
+        } else if let MOp::Stp { base, off, size, post_idx: false, pre_idx: false, .. } = op {
+            Some((base, i32::from(off), 2 * size.byte_size()))
+        } else if let MOp::Str { size, .. } = op {
+            if size.byte_size() < bytes { return true; }
+            None
+        } else if let MOp::Stp { size, .. } = op {
+            if 2 * size.byte_size() < bytes { return true; }
+            None
+        } else if flags.contains(MInstFlags::MEM_WRITE)
+            || matches!(op, MOp::RawWord { .. } | MOp::Stlr { .. } | MOp::Stxr { .. }
+                | MOp::LseRmw { .. } | MOp::LseCas { .. })
+        {
+            return true;
+        } else {
+            None
         };
         if let Some((other, at, width)) = store {
             let hazard = if unchanged && other == base {
@@ -166,9 +185,8 @@ pub(super) fn pair_accesses(func: &mut MFunc<'_>, stats: &mut MOptStats) {
     for bi in 0..func.block_order.len() {
         let Some((_, start, end)) = ordered_block_range(func, bi) else { continue };
         for i in start..end {
-            let Some(first) = PairAccess::decode(op_at(func, i)) else { continue };
-            if !is_pairable_size(first.size)
-                || (first.store && first.size == MemSize::Q128)
+            let Some(first) = PairAccess::decode(op_at(func, i), flags_at(func, i)) else { continue };
+            if (first.store && first.size == MemSize::Q128)
                 || motion_barrier(func, i)
                 || (!first.store && (first.reg == first.base || first.reg == MReg::P(PReg::FP)))
             {
@@ -179,10 +197,12 @@ pub(super) fn pair_accesses(func: &mut MFunc<'_>, stats: &mut MOptStats) {
                 if motion_barrier(func, j) {
                     break;
                 }
-                if let Some(second) = PairAccess::decode(op)
-                    && let Some(pair) = first.pair(second)
-                    && (first.store || second.can_hoist(func, start, i, j, pair))
-                {
+                let flags = flags_at(func, j);
+                let candidate = PairAccess::decode(op, flags).and_then(|second| {
+                    let pair = first.pair(second)?;
+                    (first.store || second.can_hoist(func, start, i, j, pair)).then_some(pair)
+                });
+                if let Some(pair) = candidate {
                     let (keep, remove) = if first.store { (j, i) } else { (i, j) };
                     let access = if first.store { MInstFlags::MEM_WRITE } else { MInstFlags::MEM_READ };
                     let flags = access.union(flags_at(func, keep)).union(flags_at(func, remove));
@@ -192,7 +212,6 @@ pub(super) fn pair_accesses(func: &mut MFunc<'_>, stats: &mut MOptStats) {
                     stats.pairs_formed = stats.pairs_formed.saturating_add(1);
                     break;
                 }
-                let flags = flags_at(func, j);
                 if !can_cross(op, first.store) || flags.contains(MInstFlags::MEM_WRITE)
                     || (first.store && flags.contains(MInstFlags::MEM_READ))
                 {
@@ -231,10 +250,12 @@ mod tests {
         let entry = func.new_block(false);
         func.begin_block(entry);
         for &op in ops {
-            let flags = match op {
-                MOp::Ldr { .. } | MOp::Ldp { .. } => MInstFlags::MEM_READ,
-                MOp::Str { .. } | MOp::Stp { .. } => MInstFlags::MEM_WRITE,
-                _ => MInstFlags::NONE,
+            let flags = if matches!(op, MOp::Ldr { .. } | MOp::Ldp { .. }) {
+                MInstFlags::MEM_READ
+            } else if matches!(op, MOp::Str { .. } | MOp::Stp { .. }) {
+                MInstFlags::MEM_WRITE
+            } else {
+                MInstFlags::NONE
             };
             func.push_inst(op, flags);
         }
@@ -332,6 +353,8 @@ mod tests {
             assert_eq!(pairs(&[store(B, off + 8), store(A, off)]), 0);
         }
         assert_eq!(pairs(&[load(A, 0), load(A, 8)]), 0);
+        assert_eq!(pairs(&[load(A, 0), load(MReg::vec(1), 8)]), 0);
+        assert_eq!(pairs(&[store(MReg::SP, 0), store(B, 8)]), 0);
         assert_eq!(pairs(&[load(BASE, 0), load(B, 8)]), 0);
         assert_eq!(pairs(&[load(BASE, 8), load(B, 0)]), 0);
         assert_eq!(pairs(&[load(A, 0), load(BASE, 8)]), 1);
@@ -384,6 +407,14 @@ mod tests {
 
     #[test]
     fn refuses_memory_control_and_frame_hazards() {
+        for idx in 0..2 {
+            let mut loads = block(&[load(A, 0), load(B, 8)]);
+            loads.flags[idx] = MInstFlags::MEM_WRITE;
+            assert_eq!(run(&mut loads), 0);
+            let mut stores = block(&[store(A, 0), store(B, 8)]);
+            stores.flags[idx] = MInstFlags::MEM_READ;
+            assert_eq!(run(&mut stores), 0);
+        }
         for op in [
             store(TMP, 0), store(TMP, 64), MOp::Bl, MOp::Ldar { dst: TMP, base: BASE, size: MemSize::X64 },
             MOp::MovSp { dst: MReg::SP, src: TMP }, mov(MReg::gpr(29), TMP),
