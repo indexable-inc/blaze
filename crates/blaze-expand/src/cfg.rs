@@ -46,35 +46,60 @@ impl<E: fmt::Debug> fmt::Display for CfgPredicateError<E> {
 /// Returns `None` if `token_text` is not a valid unsuffixed string literal or has a fatal escape.
 /// One home for every cfg evaluator (`blaze-expand`, `blaze-zir`, `blaze-scope`).
 pub fn eval_cfg_version_literal(token_text: &str) -> Option<bool> {
-    let mut buf = [0u8; 64];
-    let mut len = 0usize;
-    let mut overflow = false;
-    let ok = crate::literal::decode_str_literal(token_text, |ch| {
-        let mut enc = [0u8; 4];
-        let bytes = ch.encode_utf8(&mut enc).as_bytes();
-        if let Some(dst) = buf.get_mut(len..len + bytes.len()) {
-            dst.copy_from_slice(bytes);
-            len += bytes.len();
-        } else {
-            overflow = true;
-        }
-    });
-    if !ok {
-        return None;
-    }
-    if overflow {
-        return Some(false);
-    }
-    let spec = core::str::from_utf8(buf.get(..len)?).ok()?;
-    Some(cfg_version_holds(spec))
+    let (kind, body) = crate::literal::str_literal_parts(token_text)?;
+    eval_version(kind, body)
 }
 
-#[cfg(feature = "pins")]
-use blaze_pins::cfg_version_holds;
+fn eval_version(kind: crate::tokens::LitKind, body: &str) -> Option<bool> {
+    // Same grammar as blaze_pins::parse_cfg_version. Only the numeric value of
+    // each component is bounded. Finish decoding even after an invalid version
+    // so a later fatal escape still makes the literal malformed.
+    let mut parts = [0u16; 3];
+    let mut part = 0usize;
+    let mut digits = false;
+    let mut valid = true;
+    if crate::literal::string_chars(kind, body, |ch| {
+        if ch == '.' && digits && part < 2 {
+            part += 1;
+            digits = false;
+        } else if ch.is_ascii_digit() {
+            let digit = u16::from(ch as u8 - b'0');
+            match parts[part].checked_mul(10).and_then(|n| n.checked_add(digit)) {
+                Some(n) => parts[part] = n,
+                None => valid = false,
+            }
+            digits = true;
+        } else {
+            valid = false;
+        }
+    }).is_err() {
+        return None;
+    }
+    #[cfg(feature = "pins")]
+    let release = Some(blaze_pins::RUSTC_RELEASE_TRIPLE);
+    #[cfg(not(feature = "pins"))]
+    let release: Option<(u16, u16, u16)> = None;
+    Some(valid && digits && part >= 1 && release.is_some_and(|v| v >= (parts[0], parts[1], parts[2])))
+}
 
-#[cfg(not(feature = "pins"))]
-fn cfg_version_holds(_spec: &str) -> bool {
-    false
+#[cfg(test)]
+#[test]
+fn version_literals_and_predicates_agree_past_sixty_four_bytes() {
+    let alloc = blaze_own::testing::heap().alloc();
+    for (predicate, expected) in [
+        (r#"version("00000000000000000000000000000000000000000000000000000000000000000001.\x37\x36")"#, cfg!(feature = "pins")),
+        (r#"version(r"0.00000000000000000000000000000000000000000000000000000000000000000000.0")"#, cfg!(feature = "pins")),
+        (r#"version("0.65536")"#, false),
+        (r#"version("0..0")"#, false),
+        (r#"version("0.0.")"#, false),
+        (r#"version("0.0.0.0")"#, false),
+    ] {
+        let stream = crate::lex(predicate, crate::Edition::E2021, alloc).expect("predicate lexes");
+        let source = predicate.strip_prefix("version(").unwrap().strip_suffix(')').unwrap();
+        assert_eq!(eval_cfg_version_literal(source), Some(expected));
+        assert_eq!(cfg_predicate_with_version(&stream, true, alloc, &mut |_, _| Err(())), Ok(expected));
+    }
+    assert_eq!(eval_cfg_version_literal(r#""bad\q""#), None);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -304,8 +329,7 @@ fn predicate_in<V: Truth, E>(
                 let start_token = u32::try_from(raw(pos)).unwrap_or(u32::MAX);
                 let lit = tok(pos + 2).ok_or(malformed(pos + 2))?;
                 let TokenKind::Literal { kind, suffix_len: 0, .. } = lit.kind else { return Err(malformed(pos + 2)) };
-                value_buf.clear();
-                string_value(kind, tokens.text_of(lit), 0, &mut value_buf).map_err(|_| malformed(pos + 2))?;
+                let holds = eval_version(kind, tokens.text_of(lit)).ok_or(malformed(pos + 2))?;
                 pos += 3;
                 if matches!(tok(pos).map(|t| t.kind), Some(TokenKind::Punct { char: ',', .. })) {
                     pos += 1;
@@ -316,7 +340,7 @@ fn predicate_in<V: Truth, E>(
                 if !cfg_version {
                     return Err(CfgPredicateError::UnstableCfgVersion { token: start_token });
                 }
-                Some(V::of(cfg_version_holds(value_buf.as_str())))
+                Some(V::of(holds))
             }
             (None, Some(TokenKind::Open(Delim::Paren))) => return Err(malformed(pos)),
             (_, Some(TokenKind::Punct { char: '=', .. })) => {

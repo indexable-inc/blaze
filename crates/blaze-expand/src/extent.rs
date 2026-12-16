@@ -454,13 +454,45 @@ impl<'s, 'a> Words<'s, 'a> {
         range: Range<usize>,
     ) -> Result<Guarded<'b, Vec<Range<usize>>>, ExtentError> using alloc: Alloc<'b> {
         let mut out = guard(Vec::<Range<usize>>::new(), alloc);
+        self.visit_list(prefix, range, |piece, _| with alloc = alloc { out.0.push(piece) })?;
+        Ok(out)
+    }
+
+    /// Visit each parse before dropping its tree, so readers needing child nodes
+    /// don't have to parse the expression a second time.
+    pub(crate) fn visit_list(
+        &self,
+        prefix: Prefix,
+        range: Range<usize>,
+        mut visit: impl FnMut(Range<usize>, &Tree<'_>),
+    ) -> Result<(), ExtentError> using alloc: Alloc<'_> {
         let mut at = range.start;
+        let mut window = guard(Vec::<u32>::new(), alloc);
         while at < range.end {
-            let end = self.extent(prefix, at, alloc)?;
+            // Tokens::new validates every word. Charge that scan to this element
+            // alone, using the same forward-only lookahead bound as parse_fragment.
+            // Geometric growth bounds total words parsed by O(element length).
+            let suffix = &self.words.0[self.word_of(at)..];
+            let mut size = 16usize;
+            let output = loop {
+                if size >= suffix.len() - parser::Tokens::PAD {
+                    break prefix.entry().parse(parser::Tokens::new(suffix, true));
+                }
+                window.0.clear();
+                window.0.extend_from_slice(&suffix[..size]);
+                window.0.extend_from_slice(&[parser::Tokens::EOF_WORD; parser::Tokens::PAD]);
+                let parsed = prefix.entry().parse(parser::Tokens::new(&window.0, true));
+                if crate::rules::consumed(&parsed) + crate::rules::LOOKAHEAD <= size {
+                    break parsed;
+                }
+                size = size.saturating_mul(2);
+            };
+            let tree = self.tree_in(prefix, at, output)?;
+            let end = tree.end();
             if end > range.end {
                 return Err(ExtentError { what: prefix.extent(), why: ExtentWhy::Trailing, token: index(range.end) });
             }
-            out.0.push(at..end);
+            visit(at..end, &tree);
             if end == range.end {
                 break;
             }
@@ -469,19 +501,24 @@ impl<'s, 'a> Words<'s, 'a> {
             }
             at = end + 1;
         }
-        Ok(out)
+        Ok(())
     }
 
     /// The element `prefix` reads from the token `from`, parsed into a [`Tree`] in `alloc`.
     pub(crate) fn tree<'b>(&self, prefix: Prefix, from: usize, alloc: Alloc<'b>) -> Result<Tree<'b>, ExtentError> {
+        let output = prefix.entry().parse(parser::Tokens::new(&self.words.0[self.word_of(from)..], true));
         with alloc = alloc {
-            self.tree_in(prefix, from)
+            self.tree_in(prefix, from, output)
         }
     }
 
-    fn tree_in<'b>(&self, prefix: Prefix, from: usize) -> Result<Tree<'b>, ExtentError> using alloc: Alloc<'b> {
+    fn tree_in<'b>(
+        &self,
+        prefix: Prefix,
+        from: usize,
+        output: parser::Output,
+    ) -> Result<Tree<'b>, ExtentError> using alloc: Alloc<'b> {
         let base = self.word_of(from);
-        let output = prefix.entry().parse(parser::Tokens::new(&self.words.0[base..], true));
         let mut node_storage = guard(Vec::<Node>::new(), alloc);
         let mut open_storage = guard(Vec::<u32>::new(), alloc);
         let nodes = &mut node_storage.0;

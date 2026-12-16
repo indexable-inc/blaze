@@ -18,7 +18,7 @@ use crate::{
     error::{ExpandError, Stream, Unbuilt},
     expand::Out,
     expansion::{Diagnostic, Hole, HoleOf, IncludeFailure, NestedKind, Reads, TokenOrigin},
-    extent::{After, ExtentError, ExtentWhy, Prefix, Words},
+    extent::{After, ExtentError, ExtentWhy, Prefix, Tree, Words},
     literal::{self, Buf, LitError},
     nested,
     tokens::{Delim, LitKind, Raw, Spacing, TokenKind, TokenStream, Transparency, index},
@@ -416,31 +416,39 @@ fn concat_bytes(
     }
 }
 
+// Escaping a byte takes up to four bytes in the stream's u32-sized text table.
+const MAX_CONCAT_BYTES: usize = (u32::MAX / 4) as usize;
+
 fn concat_bytes_in(args: &Args<'_>, out: &mut Out<'_, '_>) -> Result<(), ExpandError> using alloc: Alloc<'_> {
     let mut value = guard(Vec::<u8>::new(), alloc);
-    let Some(pieces) = arguments(args, out)? else { return Ok(()) };
-    for range in pieces.0.iter().cloned() {
-        if args.bracketed(&range).is_some() {
-            if let Err((message, at)) = bytes_array(args, range, &mut value.0) {
-                return refuse(out, message, at);
-            }
-            continue;
+    let words = Words::new(args.stream, alloc);
+    // Syntax errors anywhere in the argument list take priority over the first
+    // invalid byte. Consume each expression's tree while the parser has it.
+    let mut bytes = Ok(());
+    let parsed = words.visit_list(Prefix::Expr, 0..args.stream.len(), |piece, tree| {
+        if bytes.is_err() {
+            return;
         }
-        match args.atom(range) {
-            Atom::Lit { kind, text, suffix_len, negative: false, at } => {
-                if let Err(error) = literal::bytes_piece(kind, text, suffix_len, &mut value.0) {
-                    return refuse(out, error.message(), Some(args.origin(at)));
+        let range = args.stream.peel_invisible(piece);
+        bytes = if args.bracketed(&range).is_some() {
+            with alloc = alloc { bytes_array(args, tree, range, &mut value.0) }
+        } else {
+            match args.atom(range) {
+                Atom::Lit { kind, text, suffix_len, negative: false, at } => {
+                    let result = with alloc = alloc { literal::bytes_piece(kind, text, suffix_len, &mut value.0) };
+                    result.map_err(|error| (error.message(), Some(args.origin(at))))
                 }
+                Atom::Lit { at, .. } | Atom::Other { at } => Err(("expected a byte literal", at_token(args, at))),
+                Atom::Bool(_) => Err(("cannot concatenate a boolean literal", None)),
             }
-            Atom::Lit { at, .. } | Atom::Other { at } => {
-                return refuse(out, "expected a byte literal", at_token(args, at));
-            }
-            Atom::Bool(_) => return refuse(out, "cannot concatenate a boolean literal", None),
-        }
+        };
+    });
+    if let Err((message, at)) = parsed.map_err(|e| args_refused(args, e)).and(bytes) {
+        return refuse(out, message, at);
     }
-    // The literal's text is a table entry: at most `u32::MAX` bytes, and escapes widen it.
-    u32::try_from(value.0.len().saturating_mul(4))
-        .map_err(|_| crate::error::StreamError::TooLarge { table: crate::error::Table::Text })?;
+    if value.0.len() > MAX_CONCAT_BYTES {
+        return Err(crate::error::StreamError::TooLarge { table: crate::error::Table::Text }.into());
+    }
     let mut text = Buf::new_in(out.alloc);
     literal::escape_bytes(&value.0, &mut text);
     let kind =
@@ -453,6 +461,7 @@ fn concat_bytes_in(args: &Args<'_>, out: &mut Out<'_, '_>) -> Result<(), ExpandE
 /// repeat `[b; n]` the one with a `;`.
 fn bytes_array(
     args: &Args<'_>,
+    tree: &Tree<'_>,
     array: core::ops::Range<usize>,
     value: &mut Vec<u8>,
 ) -> Result<(), (&'static str, Option<TokenOrigin>)> using alloc: Alloc<'_> {
@@ -471,7 +480,6 @@ fn bytes_array(
             Atom::Bool(_) => Err(("cannot concatenate a boolean literal", None)),
         }
     };
-    let tree = Words::new(args.stream, alloc).tree(Prefix::Expr, array.start, alloc).map_err(|e| args_refused(args, e))?;
     let root = 0;
     let mut elements = tree.children(root).filter(|&child| !tree.is_token(child)).map(|child| args.stream.peel_invisible(tree.range(child)));
     if tree.child(root, parser::SyntaxKind::SEMICOLON).is_some() {
@@ -479,18 +487,20 @@ fn bytes_array(
             return Err(("the repeated array does not parse", at_token(args, array.start)));
         };
         let byte = element(byte)?;
-        let count = match args.atom(count.clone()) {
+        let count_at = at_token(args, count.start);
+        let too_large = ("the repeated array is too large", count_at);
+        let invalid = ("the repeat count is not an integer literal", count_at);
+        let count = match args.atom(count) {
             Atom::Lit { kind: LitKind::Integer, text, suffix_len, negative: false, .. } => {
-                literal::integer_of(text, suffix_len)
+                literal::integer_of(text, suffix_len).map_err(|error| {
+                    if error == LitError::IntegerTooLarge { too_large } else { invalid }
+                })?
             }
-            _ => None,
+            Atom::Lit { .. } | Atom::Bool(_) | Atom::Other { .. } => return Err(invalid),
         };
-        let too_large = ("the repeated array is too large", at_token(args, array.start + 1));
-        let count = count.ok_or(("the repeat count is not an integer literal", None))?;
         let count = usize::try_from(count).map_err(|_| too_large)?;
-        // A byte string is kept under `u32::MAX` bytes, as every text of a stream.
-        let len = value.len().checked_add(count).filter(|&len| u32::try_from(len).is_ok());
-        len.ok_or(too_large)?;
+        // Reject impossible output sizes before materializing the repeat.
+        value.len().checked_add(count).filter(|&len| len <= MAX_CONCAT_BYTES).ok_or(too_large)?;
         value.extend_from_iter(core::iter::repeat_n(byte, count));
         return Ok(());
     }
@@ -1270,21 +1280,68 @@ fn panic(out: &mut Out<'_, '_>, name: &str) -> Result<(), ExpandError> {
 }
 
 #[cfg(test)]
-#[test]
-fn include_preserves_inner_attributes_after_a_bom() {
+fn test_builtin(which: BuiltinFn, alloc: Alloc<'_>) -> crate::MacroDefinition<'_> {
     use blaze_id::{ContentId, CrateItemKey};
-    use crate::{Call, CallSite, DefAt, DefSite, Edition, Expansion, Export, LocalInner, MacroDefinition};
+    use crate::{DefAt, DefSite, Edition, Export, LocalInner, MacroDefinition};
 
-    let alloc = blaze_own::testing::heap().alloc();
-    let edition = Edition::E2021;
     let at = DefAt {
         site: DefSite { krate: CrateItemKey(ContentId([7; 32])), module: None },
-        edition,
+        edition: Edition::E2021,
         export: Export::Local,
         local_inner: LocalInner::No,
         transparency: None,
     };
-    let def = MacroDefinition::builtin_fn(BuiltinFn::Include, at, alloc);
+    MacroDefinition::builtin_fn(which, at, alloc)
+}
+
+#[cfg(test)]
+#[test]
+fn concat_bytes_consumes_many_distinct_array_trees() {
+    use crate::{Call, CallSite, Edition, Expansion};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let edition = Edition::E2021;
+    let def = test_builtin(BuiltinFn::ConcatBytes, alloc);
+    let mut source = Buf::new_in(alloc);
+    let mut expected = Buf::new_in(alloc);
+    // The first array alone crosses both the 16- and 32-word parser windows.
+    source.push_char('[');
+    for _ in 0..24 {
+        source.push_str("90, ");
+        expected.push_char('Z');
+    }
+    source.push_str("], ");
+    for _ in 0..128 {
+        source.push_str("[65, b'B'], [], [67u8; 2usize], b'D', ");
+        expected.push_str("ABCCD");
+    }
+    let input = crate::lex(source.as_str(), edition, alloc).expect("arguments lex");
+    let call = Call::fn_like(&input, CallSite::root(edition));
+    let mut out = Out { exp: Expansion::new_in(alloc), def: &def, call: &call, alloc };
+    concat_bytes(&Args { stream: &input, from: None }, &mut out).expect("concatenates");
+    assert!(out.exp.diagnostics.is_empty());
+    assert_eq!(out.exp.tokens.text_at(0), expected.as_str());
+
+    for rejected in [
+        "[1; 2bogus]", "[1; 2f32]", "[1; -1]", "[1; 2 + 1]", "[1; 340282366920938463463374607431768211456]",
+        "[-1]", "[1i8]", "[1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9 + 10], b'a'",
+    ] {
+        let input = crate::lex(rejected, edition, alloc).expect("arguments lex");
+        let call = Call::fn_like(&input, CallSite::root(edition));
+        let mut out = Out { exp: Expansion::new_in(alloc), def: &def, call: &call, alloc };
+        concat_bytes(&Args { stream: &input, from: None }, &mut out).expect("reports invalid argument");
+        assert!(matches!(out.exp.diagnostics[..], [Diagnostic::Builtin { .. }]), "{rejected}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn include_preserves_inner_attributes_after_a_bom() {
+    use crate::{Call, CallSite, Edition, Expansion};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let edition = Edition::E2021;
+    let def = test_builtin(BuiltinFn::Include, alloc);
     let input = TokenStream::new_in(alloc);
     let call = Call::fn_like(&input, CallSite::root(edition));
     for source in [

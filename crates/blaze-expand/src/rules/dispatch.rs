@@ -5,7 +5,7 @@ use blaze_own::{Alloc, cap::Vec};
 use crate::guarded::{Guarded, guard};
 
 use super::{Arm, Def, First, Style, input::View};
-use crate::tokens::{Delim, TokenKind, hash_bytes, index, row_slot};
+use crate::tokens::{Delim, Ident, TokenKind, hash_bytes, index, row_slot};
 
 /// Borrow spellings only during lookup. Identifiers have already lost their raw prefix.
 /// Literal kind and punctuation spacing are left to the matcher, as in `View::admits`.
@@ -13,17 +13,20 @@ use crate::tokens::{Delim, TokenKind, hash_bytes, index, row_slot};
 enum Key<'a> {
     Any,
     Empty,
-    Ident(&'a [u8]),
-    Literal(&'a [u8]),
+    Ident(Ident<'a>),
+    Literal(&'a str, Ident<'a>),
     Punct(char),
     Group(Delim),
 }
 
 impl<'a> Key<'a> {
-    fn token(kind: TokenKind, bytes: &'a [u8]) -> Self {
+    fn token(kind: TokenKind, text: &'a str) -> Self {
         match kind {
-            TokenKind::Ident { .. } => Self::Ident(bytes),
-            TokenKind::Literal { .. } => Self::Literal(bytes),
+            TokenKind::Ident { .. } => Self::Ident(Ident(text)),
+            TokenKind::Literal { suffix_len, .. } => {
+                let (body, suffix) = Ident::literal(text, suffix_len);
+                Self::Literal(body, suffix)
+            }
             TokenKind::Punct { char, .. } => Self::Punct(char),
             TokenKind::Open(delim) => Self::Group(delim),
             TokenKind::Close(_) => unreachable!("a checked input cannot start with a close"),
@@ -34,8 +37,8 @@ impl<'a> Key<'a> {
         match first {
             First::Any => Self::Any,
             First::Empty => Self::Empty,
-            First::Crate => Self::Ident(b"$crate"),
-            First::Token(tok) => Self::token(def.kind(tok), def.bytes(tok)),
+            First::Crate => Self::Ident(Ident("$crate")),
+            First::Token(tok) => Self::token(def.kind(tok), def.text(tok)),
             First::Group(delim) => Self::Group(delim),
         }
     }
@@ -45,8 +48,8 @@ impl<'a> Key<'a> {
         match self {
             Self::Any => seed,
             Self::Empty => seed ^ 1,
-            Self::Ident(bytes) => hash_bytes(seed ^ 2, bytes),
-            Self::Literal(bytes) => hash_bytes(seed ^ 3, bytes),
+            Self::Ident(name) => name.hash(seed ^ 2),
+            Self::Literal(body, suffix) => suffix.hash(hash_bytes(seed ^ 3, body.as_bytes())),
             Self::Punct(ch) => hash_bytes(seed ^ 4, &(ch as u32).to_le_bytes()),
             Self::Group(delim) => seed ^ (5 + delim as u64),
         }
@@ -130,7 +133,7 @@ impl<'a> Index<'a> {
         let key = if view.top().is_empty() {
             Key::Empty
         } else {
-            Key::token(view.kind(0), view.bytes(0))
+            Key::token(view.kind(0), view.text(0))
         };
         let invisible = key == Key::Group(Delim::Invisible);
         let fixed = if invisible {
@@ -186,7 +189,7 @@ mod tests {
         // Four arms use eight slots. Nine distinct spellings force a probe collision.
         let mut seen = [None; 8];
         let (a, b) = (0..body.len()).find_map(|idx| {
-            let key = Key::Ident(body.bytes_at(idx));
+            let key = Key::Ident(Ident(body.text_at(idx)));
             let slot = (key.hash(style) & 7) as usize;
             seen[slot].replace(idx).map(|prev| (prev, idx))
         }).expect("more keys than slots");

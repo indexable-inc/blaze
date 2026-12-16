@@ -30,7 +30,7 @@ mod matcher;
 #[cfg(test)]
 mod oracle_tests;
 
-pub(crate) use input::{consumed, words_of};
+pub(crate) use input::{LOOKAHEAD, consumed, words_of};
 mod transcribe;
 
 use crate::frame::{Frame, Tag, task};
@@ -48,7 +48,7 @@ use crate::{
     expand::Out,
     expansion::{Diagnostic, TokenOrigin},
     key::call_key,
-    tokens::{Ctx, Delim, Edition, LitKind, Raw, Spacing, Token, TokenKind, TokenStream, Transparency, WholeText},
+    tokens::{Ctx, Delim, Edition, Ident, LitKind, Raw, Spacing, Token, TokenKind, TokenStream, Transparency, WholeText},
 };
 
 /// No index: the end of a list, an unbound binder, no separator.
@@ -62,7 +62,7 @@ const STEP_BOUND: u64 = 1 << 26;
 /// How deep the input's groups may nest under the matcher, and the template's groups and
 /// repetitions under the transcriber.
 const DEPTH_BOUND: usize = 1024;
-/// Reaching this iteration rolls back the repetition and reports a limit error.
+/// A repetition of this length or longer is refused before it is written.
 const REP_LIMIT: u32 = 65536;
 
 /// The bit of a [`DefTok`] that says it is of the parameters of `macro m(params)`.
@@ -117,11 +117,6 @@ impl<'d> Def<'d> {
         self.stream(tok).text_at(tok.at())
     }
 
-    /// [`Def::text`] as bytes: what a match compares (a copy writes [`Def::whole`]).
-    pub(crate) fn bytes(self, tok: DefTok) -> &'d [u8] {
-        self.stream(tok).bytes_at(tok.at())
-    }
-
     /// [`Def::text`] as a [`WholeText`]: what a copy writes, with no UTF-8 check.
     pub(crate) fn whole(self, tok: DefTok) -> WholeText<'d> {
         self.stream(tok).whole_at(tok.at())
@@ -143,7 +138,7 @@ impl<'d> Def<'d> {
     /// Hash exactly the text and nontransparent marks that `same_name` compares. A context
     /// index is local to one stream, and roots of different editions still compare equal.
     fn name_hash(self, name: DefTok) -> u64 {
-        let mut hash = crate::tokens::hash_bytes(0xcbf2_9ce4_8422_2325, self.bytes(name));
+        let mut hash = Ident(self.text(name)).hash(0xcbf2_9ce4_8422_2325);
         let mut ctx = self.token(name).ctx;
         while let Some(mark) = opaque_node(self.stream(name), &mut ctx) {
             hash = crate::tokens::hash_bytes(hash, &crate::tokens::hash_mark(mark).to_le_bytes());
@@ -154,7 +149,7 @@ impl<'d> Def<'d> {
     /// Whether two metavariable names are one name: the same text, and the same context once
     /// transparent marks are skipped (rustc's `MacroRulesNormalizedIdent`).
     fn same_name(self, a: DefTok, b: DefTok) -> bool {
-        if self.bytes(a) != self.bytes(b) {
+        if Ident(self.text(a)) != Ident(self.text(b)) {
             return false;
         }
         let (sa, sb) = (self.stream(a), self.stream(b));
@@ -1261,7 +1256,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
     fn metavar_expr(&mut self, mut c: Cur<'f>) -> Option<Op> {
         let func = self.expect_ident(&mut c, false)?;
         let (open, mut args) = self.expect_group(&mut c)?;
-        if !matches!(self.def.kind(open), TokenKind::Open(Delim::Paren)) {
+        if !c.is_empty() || !matches!(self.def.kind(open), TokenKind::Open(Delim::Paren)) {
             return None;
         }
         let op = match self.def.text(func) {
@@ -1338,7 +1333,7 @@ impl<'d, 'f> Compiler<'_, 'd, 'f> {
         }
         let tok = self.next(c)?;
         match self.def.kind(tok) {
-            TokenKind::Literal { suffix_len: 0, .. } => {
+            TokenKind::Literal { kind: LitKind::Integer, suffix_len: 0, .. } => {
                 let digits = self.def.text(tok);
                 if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
                     return None;
@@ -1469,6 +1464,7 @@ pub(crate) enum Msg {
     ExpectedIdent(DefTok),
     ExpectedCrate,
     ExpectedPunct { at: DefTok, len: u8 },
+    RepetitionMismatch { first: DefTok, n: u32, name: DefTok, len: u32 },
     NestedNotFound(DefTok),
     EmptyNotFound(DefTok),
     FoundNested(DefTok),
@@ -1599,7 +1595,7 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
                     linear::Outcome::Exact => {
                         ORACLE_COUNTS[2].fetch_add(1, Ordering::Relaxed);
                     }
-                    linear::Outcome::Matched | linear::Outcome::Failed => {
+                    linear::Outcome::Matched | linear::Outcome::Failed | linear::Outcome::Ambiguous(_) => {
                         let checked = self.oracle_arm(
                             &arm, outcome, &mut view, &mut buffers.0, &mut scratch, &lin.0, &mut tx, out,
                         )?;
@@ -1609,17 +1605,21 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
                     }
                 }
             }
-            let written = match outcome {
+            let exact = outcome == linear::Outcome::Exact;
+            let resolved = if exact {
+                matcher::match_(self, &arm, &mut view, &mut buffers.0, &mut scratch, None)?
+            } else {
+                outcome
+            };
+            let written = match resolved {
                 linear::Outcome::Failed => continue,
+                linear::Outcome::Ambiguous(at) => return Ok(Self::ambiguity(out, at)),
+                linear::Outcome::Exact => unreachable!("the exact matcher decides every arm"),
+                linear::Outcome::Matched if exact => {
+                    transcribe::transcribe(self, &arm, &view, &scratch.bindings.0, out, &mut tx)?
+                }
                 linear::Outcome::Matched => {
                     transcribe::transcribe(self, &arm, &view, &lin.0.flat, out, &mut tx)?
-                }
-                linear::Outcome::Exact => {
-                    matcher::match_(self, &arm, &mut view, &mut buffers.0, &mut scratch, None)?;
-                    if scratch.err.is_some() {
-                        continue;
-                    }
-                    transcribe::transcribe(self, &arm, &view, &scratch.bindings.0, out, &mut tx)?
                 }
             };
             match written {
@@ -1648,7 +1648,11 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
                 continue;
             }
             track.arm = crate::tokens::index(idx);
-            matcher::match_(self, &arm, &mut view, &mut buffers.0, &mut scratch, Some(&mut track))?;
+            let outcome =
+                matcher::match_(self, &arm, &mut view, &mut buffers.0, &mut scratch, Some(&mut track))?;
+            if let linear::Outcome::Ambiguous(at) = outcome {
+                return Ok(Self::ambiguity(out, at));
+            }
             let error = scratch.err.expect("the first matching arm committed the call");
             let rank = (scratch.unmatched, Reverse(scratch.bound));
             if best.is_none_or(|(prev, _)| rank < prev) {
@@ -1673,6 +1677,12 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
         Ok(diagnose(out, error, rules, self))
     }
 
+    fn ambiguity(out: &mut Out<'_, '_>, at: At) -> Result<(), ExpandError> {
+        let message = out.note("local ambiguity when calling macro: multiple matching options")?;
+        out.diagnose(Diagnostic::Binding { message, at: Some(at) });
+        Ok(())
+    }
+
     /// The oracle's check of one arm: the position-set matcher on it too, then whether both
     /// matched, the bindings node by node, and (transcribed from each) the tokens written,
     /// their origins and the transcription's error. Leaves the expansion as it found it.
@@ -1688,10 +1698,9 @@ impl<'p, 'd, 'f> Engine<'p, 'd, 'f> {
         tx: &mut transcribe::Scratch<'f>,
         out: &mut Out<'_, '_>,
     ) -> Result<Result<(), ExpandError>, Bound> {
-        matcher::match_(self, arm, view, buffers, scratch, None)?;
-        let old = scratch.err.is_none();
-        let mut equal = old == (outcome == linear::Outcome::Matched);
-        if equal && old {
+        let reference = matcher::match_(self, arm, view, buffers, scratch, None)?;
+        let mut equal = reference == outcome;
+        if equal && reference == linear::Outcome::Matched {
             equal = linear::same(&scratch.bindings.0, &lin.flat, arm.binders, self.frame, view);
             let start = out.exp.tokens.mark();
             let a = match transcribe::transcribe(self, arm, view, &scratch.bindings.0, out, tx)? {
@@ -1793,6 +1802,10 @@ impl fmt::Display for MsgText<'_, '_, '_, '_> {
                 }
                 f.write_str("`")
             }
+            Msg::RepetitionMismatch { first, n, name, len } => write!(
+                f, "metavariable `{}` repeats {n} times, but `{}` repeats {len} times",
+                def.text(first), def.text(name),
+            ),
             Msg::NestedNotFound(name) => {
                 write!(f, "could not find nested binding `{}`", def.text(name))
             }

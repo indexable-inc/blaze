@@ -27,16 +27,7 @@ use crate::{
 #[derive(Clone, Copy, Debug)]
 struct Nesting {
     idx: u32,
-    hit: bool,
-    at_end: bool,
-}
-
-/// Why a metavariable gave no value.
-#[derive(Clone, Copy, Debug)]
-enum Miss {
-    /// Its repetition has no more iterations.
-    Ended,
-    Error(CallError),
+    len: u32,
 }
 
 /// A metavariable's value as the transcriber puts it.
@@ -52,14 +43,13 @@ enum Value {
 enum Seq {
     Top,
     Group { delim: Delim, close: DefTok },
-    Repeat { body: u32, sep: u32, kind: RepKind, counter: u32, err: Option<CallError>, initial: StreamMark, restore: StreamMark },
+    Repeat { body: u32, sep: u32 },
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Entry {
     at: u32,
     end: u32,
-    err: Option<CallError>,
     seq: Seq,
 }
 
@@ -289,7 +279,8 @@ fn is_macro_call(view: &View<'_, '_>, toks: Toks) -> bool {
             TokenKind::Punct { char: '!', .. } if !bang => bang = true,
             TokenKind::Punct { char: ':', .. } if !bang => {}
             TokenKind::Ident { .. } if !bang => {}
-            _ => return false,
+            TokenKind::Punct { .. } | TokenKind::Ident { .. } | TokenKind::Close(_)
+            | TokenKind::Literal { .. } => return false,
         }
     }
     false
@@ -328,7 +319,7 @@ pub(crate) fn transcribe<'f, B: Copying>(
 ) -> Result<Result<Option<CallError>, ExpandError>, Bound> {
     scratch.stack.0.clear();
     scratch.nesting.0.clear();
-    scratch.push_stack(Entry { at: arm.ops, end: arm.ops_end, err: None, seq: Seq::Top });
+    scratch.push_stack(Entry { at: arm.ops, end: arm.ops_end, seq: Seq::Top });
     let program = engine.program;
     loop {
         engine.budget.step()?;
@@ -387,7 +378,7 @@ pub(crate) fn transcribe<'f, B: Copying>(
                     }
                     scratch.stack.0[top].at = end;
                     let seq = Seq::Group { delim, close };
-                    push_entry(scratch, Entry { at: at + 1, end, err: None, seq })?;
+                    push_entry(scratch, Entry { at: at + 1, end, seq })?;
                     continue;
                 }
                 Op::Repeat { end, sep, kind } => {
@@ -401,6 +392,9 @@ pub(crate) fn transcribe<'f, B: Copying>(
                     {
                         if let Op::Var { binder, .. } = program.ops[(at + 1) as usize] {
                             if let Some((run, len)) = tt_run(bindings, &scratch.nesting.0, binder) {
+                                if kind == RepKind::ZeroOrOne && len > 1 {
+                                    return Ok(Ok(Some(too_many_optional())));
+                                }
                                 scratch.stack.0[top].at = end;
                                 if let Err(error) = repeat_run(engine, view, bindings, scratch, out, run, len)? {
                                     return Ok(Err(error));
@@ -410,20 +404,29 @@ pub(crate) fn transcribe<'f, B: Copying>(
                         }
                     }
                     scratch.stack.0[top].at = end;
-                    with alloc = scratch.nesting.1 {
-                        scratch.nesting.0.push(Nesting { idx: 0, hit: false, at_end: false });
-                    }
-                    let mark = out.exp.tokens.mark();
-                    let seq = Seq::Repeat {
-                        body: at + 1,
-                        sep,
-                        kind,
-                        counter: 0,
-                        err: None,
-                        initial: mark,
-                        restore: mark,
+                    let ops = &program.ops[(at + 1) as usize..end as usize];
+                    engine.budget.charge(u64::from(end - at))?;
+                    let len = match repeat_len(bindings, &scratch.nesting.0, ops, &program.concat) {
+                        Ok(n) => n,
+                        Err(e) => return Ok(Ok(Some(e))),
                     };
-                    push_entry(scratch, Entry { at: at + 1, end, err: None, seq })?;
+                    if len == 0 {
+                        if kind == RepKind::OneOrMore {
+                            return Ok(Ok(Some(CallError::UnexpectedToken(SITE))));
+                        }
+                        continue;
+                    }
+                    if kind == RepKind::ZeroOrOne && len > 1 {
+                        return Ok(Ok(Some(too_many_optional())));
+                    }
+                    if len >= REP_LIMIT {
+                        return Ok(Ok(Some(CallError::LimitExceeded)));
+                    }
+                    with alloc = scratch.nesting.1 {
+                        scratch.nesting.0.push(Nesting { idx: 0, len });
+                    }
+                    let seq = Seq::Repeat { body: at + 1, sep };
+                    push_entry(scratch, Entry { at: at + 1, end, seq })?;
                     continue;
                 }
                 Op::Var { binder, name, .. } => {
@@ -435,10 +438,7 @@ pub(crate) fn transcribe<'f, B: Copying>(
                     }
                 }
                 Op::Ignore { binder, name } => {
-                    match get_fragment(bindings, &mut scratch.nesting.0, binder, name) {
-                        Err(Miss::Error(e)) => Some(e),
-                        Ok(_) | Err(Miss::Ended) => None,
-                    }
+                    get_fragment(bindings, &scratch.nesting.0, binder, name).err()
                 }
                 Op::Index { depth } => {
                     let nesting = &scratch.nesting.0;
@@ -453,42 +453,34 @@ pub(crate) fn transcribe<'f, B: Copying>(
                     }
                     None
                 }
-                Op::Len { .. } => {
-                    if let Err(error) = integer(scratch, out, 0) {
+                Op::Len { depth } => {
+                    let Some(state) = scratch.nesting.0.iter().rev().nth(depth as usize) else {
+                        return Ok(Ok(Some(CallError::Binding(SITE, Msg::Static(
+                            "metavariable expression `${len}` depth exceeds repetition nesting",
+                        )))));
+                    };
+                    let len = state.len;
+                    if let Err(error) = integer(scratch, out, len) {
                         return Ok(Err(error));
                     }
                     None
                 }
                 Op::Count { binder, name, depth } => {
-                    let Some(mut binding) = bindings.root(binder) else {
-                        let e = CallError::Binding(SITE, Msg::Unresolved(name));
-                        scratch.stack.0[top].err = scratch.stack.0[top].err.or(Some(e));
-                        continue;
+                    let binding = match binding_at(bindings, &scratch.nesting.0, binder, name) {
+                        Ok(binding) => binding,
+                        Err(e) => return Ok(Ok(Some(e))),
                     };
-                    let mut ended = false;
-                    for state in scratch.nesting.0.iter_mut() {
-                        state.hit = true;
-                        match bindings.kind(binding) {
-                            NodeKind::Fragment(_) | NodeKind::Missing(_) => break,
-                            NodeKind::Nested(len) => match state.idx < len {
-                                true => binding = bindings.child(binding, state.idx),
-                                false => {
-                                    state.at_end = true;
-                                    ended = true;
-                                    break;
-                                }
-                            },
-                            NodeKind::Empty => {
-                                state.at_end = true;
-                                break;
-                            }
-                        }
+                    // Empty captures carry no children from which to infer the remaining
+                    // depth. Check the matcher even when no iteration was taken.
+                    let levels = program.nests.binder_depth(arm, binder);
+                    if depth >= levels.saturating_sub(index(scratch.nesting.0.len())) {
+                        return Ok(Ok(Some(CallError::Binding(name.origin(), Msg::Static(
+                            "metavariable expression `${count}` depth exceeds repetition nesting",
+                        )))));
                     }
                     let alloc = scratch.stack.1;
-                    if !ended {
-                        if let Err(error) = integer(scratch, out, count(bindings, binding, 0, depth, alloc)) {
-                            return Ok(Err(error));
-                        }
+                    if let Err(error) = integer(scratch, out, count(bindings, binding, 0, depth, alloc)) {
+                        return Ok(Err(error));
                     }
                     None
                 }
@@ -499,52 +491,33 @@ pub(crate) fn transcribe<'f, B: Copying>(
                     }
                 }
             };
-            scratch.stack.0[top].err = scratch.stack.0[top].err.or(e);
+            if e.is_some() {
+                return Ok(Ok(e));
+            }
             continue;
         }
         // The sequence on top is done.
         let done = scratch.stack.0.pop().expect("a sequence is on the stack");
         match done.seq {
-            Seq::Top => return Ok(Ok(done.err)),
+            Seq::Top => return Ok(Ok(None)),
             Seq::Group { delim, close } => {
                 if let Err(error) = push(scratch, out, TokenKind::Close(delim), WholeText::of(""), close.origin()) {
                     return Ok(Err(error));
                 }
-                let parent = scratch.stack.0.last_mut().expect("a group is inside a sequence");
-                parent.err = parent.err.or(done.err);
             }
-            Seq::Repeat { body, sep, kind, mut counter, mut err, initial, mut restore } => {
+            Seq::Repeat { body, sep } => {
                 let state = scratch.nesting.0.last_mut().expect("a repetition has its nesting");
-                let mut finished = state.at_end || !state.hit;
-                if !finished {
-                    state.idx += 1;
-                    state.hit = false;
-                    restore = out.exp.tokens.mark();
-                    counter += 1;
-                    if counter == REP_LIMIT {
-                        scratch.truncate(out, initial);
-                        err = Some(CallError::LimitExceeded);
-                        finished = true;
-                    } else if done.err.is_some() {
-                        err = err.or(done.err);
-                    } else if sep != NONE {
+                state.idx += 1;
+                if state.idx < state.len {
+                    if sep != NONE {
                         if let Err(error) = separator(engine, scratch, out, program.seps[sep as usize]) {
                             return Ok(Err(error));
                         }
                     }
+                    scratch.push_stack(Entry { at: body, end: done.end, seq: done.seq });
+                } else {
+                    scratch.nesting.0.pop();
                 }
-                if !finished {
-                    let seq = Seq::Repeat { body, sep, kind, counter, err, initial, restore };
-                    scratch.push_stack(Entry { at: body, end: done.end, err: None, seq });
-                    continue;
-                }
-                scratch.truncate(out, restore);
-                scratch.nesting.0.pop();
-                if kind == RepKind::OneOrMore && counter == 0 && err.is_none() {
-                    err = Some(CallError::UnexpectedToken(SITE));
-                }
-                let parent = scratch.stack.0.last_mut().expect("a repetition is inside a sequence");
-                parent.err = parent.err.or(err);
             }
         }
     }
@@ -567,7 +540,7 @@ enum Run<N> {
 /// `$x`'s node at the repetition and its `len` iterations, when `$x` is repeated at every
 /// repetition around it and at this one, `1 <= len < 65536`, and each iteration's value is a
 /// non-empty token run written as it is (`Fragment::Tokens` of `Raw` or `Ast` origin: what `tt`,
-/// `ident`, `lifetime`, `literal`, `pat`, `meta` bind). Reads only: `None` leaves every other case
+/// `ident`, `lifetime`, `meta` bind). Reads only: `None` leaves every other case
 /// (no iteration, the iteration limit, a value put in a group or parenthesized, a binder not
 /// repeated here, a name no binder declares) to the stack machine, which decides it as before.
 fn tt_run<B: Copying>(bindings: &B, nesting: &[Nesting], binder: u32) -> Option<(Run<B::Node>, u32)> {
@@ -598,10 +571,8 @@ fn tt_run<B: Copying>(bindings: &B, nesting: &[Nesting], binder: u32) -> Option<
 }
 
 /// [`tt_run`]'s repetition written as the stack machine writes it: its steps charged (per
-/// iteration one for `$x` and one for the iteration's end, and the same for the iteration that
-/// finds the end, which writes nothing), each repetition around it marked reached (as `$x`'s
-/// lookup marks it), then every iteration's fragment copied in one run, each made `Alone` at its
-/// end as [`var`] writes it. No iteration is written and then truncated.
+/// iteration one for `$x` and one for the iteration's end, plus two for sizing the body),
+/// then every iteration's fragment copied in one run, each made `Alone` at its end.
 fn repeat_run<B: Values>(
     engine: &mut Engine<'_, '_, '_>,
     view: &View<'_, '_>,
@@ -612,9 +583,6 @@ fn repeat_run<B: Values>(
     len: u32,
 ) -> Result<Result<(), ExpandError>, Bound> {
     engine.budget.charge(2 * (u64::from(len) + 1))?;
-    for state in scratch.nesting.0.iter_mut() {
-        state.hit = true;
-    }
     let node = match run {
         Run::Fragments(node) => node,
         Run::Direct(toks) => {
@@ -711,50 +679,92 @@ fn count_in<B: Values>(bindings: &B, binding: B::Node, depth: u32, max: u32) -> 
     total
 }
 
+fn too_many_optional() -> CallError {
+    CallError::Binding(SITE, Msg::Static("optional repetition has more than one match"))
+}
+
+/// Descend as far as this binder repeats. Scalar captures broadcast to deeper levels.
+fn binding_at<B: Values>(
+    bindings: &B,
+    nesting: &[Nesting],
+    binder: u32,
+    name: DefTok,
+) -> Result<B::Node, CallError> {
+    let at = name.origin();
+    let mut node = bindings.root(binder).ok_or(CallError::Binding(at, Msg::Unresolved(name)))?;
+    for state in nesting {
+        match bindings.kind(node) {
+            NodeKind::Fragment(_) | NodeKind::Missing(_) => break,
+            NodeKind::Nested(len) if state.idx < len => node = bindings.child(node, state.idx),
+            NodeKind::Nested(_) => return Err(CallError::Binding(at, Msg::NestedNotFound(name))),
+            NodeKind::Empty => return Err(CallError::Binding(at, Msg::EmptyNotFound(name))),
+        }
+    }
+    Ok(node)
+}
+
+/// Every reference in the flat body (including nested groups and repetitions) constrains
+/// this dimension before any iteration is written. An empty capture constrains it to zero.
+fn repeat_len<B: Values>(
+    bindings: &B,
+    nesting: &[Nesting],
+    ops: &[Op],
+    concat: &[ConcatElem],
+) -> Result<u32, CallError> {
+    let mut length = None;
+    let mut constrain = |binder, name| {
+        if binder == NONE {
+            return Ok(());
+        }
+        let node = binding_at(bindings, nesting, binder, name)?;
+        let len = match bindings.kind(node) {
+            NodeKind::Nested(len) => len,
+            NodeKind::Empty => 0,
+            NodeKind::Fragment(_) | NodeKind::Missing(_) => return Ok(()),
+        };
+        if let Some((first, n)) = length {
+            if n != len {
+                let msg = Msg::RepetitionMismatch { first, n, name, len };
+                return Err(CallError::Binding(name.origin(), msg));
+            }
+        } else {
+            length = Some((name, len));
+        }
+        Ok(())
+    };
+    for &op in ops {
+        match op {
+            Op::Var { binder, name, .. } | Op::Ignore { binder, name }
+            | Op::Count { binder, name, .. } => constrain(binder, name)?,
+            Op::Concat { start, len, .. } => {
+                for &elem in &concat[start as usize..(start + len) as usize] {
+                    if let ConcatElem::Var { binder, name } = elem {
+                        constrain(binder, name)?;
+                    }
+                }
+            }
+            Op::Tok(_) | Op::Crate(_) | Op::Puncts { .. } | Op::Group { .. }
+            | Op::Repeat { .. } | Op::Index { .. } | Op::Len { .. } => {}
+        }
+    }
+    length.map(|(_, n)| n).ok_or(CallError::Binding(
+        SITE, Msg::Static("no repeating metavariable at this depth"),
+    ))
+}
+
 /// A metavariable's value at the repetitions' current iterations.
 fn get_fragment<B: Values>(
     bindings: &B,
-    nesting: &mut [Nesting],
+    nesting: &[Nesting],
     binder: u32,
     name: DefTok,
-) -> Result<Value, Miss> {
-    let at = name.origin();
-    let Some(mut b) = bindings.root(binder) else {
-        return Err(Miss::Error(CallError::Binding(at, Msg::Unresolved(name))));
-    };
-    let innermost = nesting.len().wrapping_sub(1);
-    for (depth, state) in nesting.iter_mut().enumerate() {
-        state.hit = true;
-        b = match bindings.kind(b) {
-            NodeKind::Fragment(_) => break,
-            NodeKind::Missing(_) => {
-                state.at_end = true;
-                break;
-            }
-            NodeKind::Nested(len) => match state.idx < len {
-                true => bindings.child(b, state.idx),
-                false => {
-                    state.at_end = true;
-                    return Err(match depth == innermost {
-                        true => Miss::Ended,
-                        false => Miss::Error(CallError::Binding(at, Msg::NestedNotFound(name))),
-                    });
-                }
-            },
-            NodeKind::Empty => {
-                state.at_end = true;
-                return Err(match depth == innermost {
-                    true => Miss::Ended,
-                    false => Miss::Error(CallError::Binding(at, Msg::EmptyNotFound(name))),
-                });
-            }
-        };
-    }
-    match bindings.kind(b) {
+) -> Result<Value, CallError> {
+    let node = binding_at(bindings, nesting, binder, name)?;
+    match bindings.kind(node) {
         NodeKind::Fragment(fragment) => Ok(Value::Fragment(fragment)),
         NodeKind::Missing(kind) => Ok(Value::Missing(kind)),
-        NodeKind::Nested(_) => Err(Miss::Error(CallError::Binding(at, Msg::FoundNested(name)))),
-        NodeKind::Empty => Err(Miss::Error(CallError::Binding(at, Msg::FoundEmpty(name)))),
+        NodeKind::Nested(_) => Err(CallError::Binding(name.origin(), Msg::FoundNested(name))),
+        NodeKind::Empty => Err(CallError::Binding(name.origin(), Msg::FoundEmpty(name))),
     }
 }
 
@@ -771,10 +781,9 @@ fn var<B: Copying>(
     follower: Follower,
 ) -> Result<Option<CallError>, ExpandError> {
     let id = name.origin();
-    let value = match get_fragment(bindings, &mut scratch.nesting.0, binder, name) {
+    let value = match get_fragment(bindings, &scratch.nesting.0, binder, name) {
         Ok(value) => value,
-        Err(Miss::Ended) => return Ok(None),
-        Err(Miss::Error(CallError::Binding(_, Msg::Unresolved(_)))) => {
+        Err(CallError::Binding(_, Msg::Unresolved(_))) => {
             // A name no binder declares is written as it is, `$` and the name.
             let dollar = TokenKind::Punct { char: '$', spacing: Spacing::Alone };
             push(scratch, out, dollar, WholeText::of(""), id)?;
@@ -782,7 +791,7 @@ fn var<B: Copying>(
             push(scratch, out, ident, engine.def.whole(name), id)?;
             return Ok(None);
         }
-        Err(Miss::Error(error)) => return Ok(Some(error)),
+        Err(error) => return Ok(Some(error)),
     };
     let invisible = |scratch: &mut Scratch<'_>, out: &mut Out<'_, '_>, open: bool| {
         let kind = if open { TokenKind::Open(Delim::Invisible) } else { TokenKind::Close(Delim::Invisible) };
@@ -838,16 +847,17 @@ fn var<B: Copying>(
             let sub = strip_invisible(view, toks);
             let (attrs, body) = split_leading_outer_attrs(view, sub);
             let len = body.end - body.at;
-            let negative_literal = len == 2
-                && view.char(body.at) == Some('-')
-                && matches!(view.kind(body.at + 1), TokenKind::Literal { .. });
+            let negative_literal = len >= 2 && view.char(body.at) == Some('-') && {
+                let operand = strip_invisible(view, Toks { at: body.at + 1, end: body.end });
+                operand.end - operand.at == 1
+                    && matches!(view.kind(operand.at), TokenKind::Literal { .. })
+            };
             let is_leaf = len == 1 && !matches!(view.kind(body.at), TokenKind::Open(_));
             let whole = attrs.is_empty() && negative_literal && follower != Follower::Postfix;
             let parenthesized = !body.is_empty()
                 && !(is_leaf || is_group(view, body) || is_macro_call(view, body) || whole);
-            if !whole {
-                invisible(scratch, out, true)?;
-            }
+            // Even when a negative literal needs no parentheses, it is one opaque tree.
+            invisible(scratch, out, true)?;
             if !attrs.is_empty() {
                 push_view(scratch, out, view, attrs, true, B::RANGES)?;
             }
@@ -858,9 +868,7 @@ fn var<B: Copying>(
             if parenthesized {
                 paren(scratch, out, false)?;
             }
-            if !whole {
-                invisible(scratch, out, false)?;
-            }
+            invisible(scratch, out, false)?;
         }
         Value::Fragment(Fragment::Path(toks)) => {
             invisible(scratch, out, true)?;
@@ -914,10 +922,9 @@ fn concat<'f, B: Values>(
             ConcatElem::Ident(tok) => text.push_str(def.text(tok)),
             ConcatElem::Literal(tok) => text.push_str(unsuffixed(def.kind(tok), def.text(tok))),
             ConcatElem::Var { binder, name } => {
-                let value = match get_fragment(bindings, &mut scratch.nesting.0, binder, name) {
+                let value = match get_fragment(bindings, &scratch.nesting.0, binder, name) {
                     Ok(value) => value,
-                    Err(Miss::Ended) => continue,
-                    Err(Miss::Error(e)) => {
+                    Err(e) => {
                         err = err.or(Some(e));
                         continue;
                     }
@@ -928,7 +935,7 @@ fn concat<'f, B: Values>(
                         let mut it = trees(view, toks);
                         match (it.next(), it.next()) {
                             (Some(at), None) => Some((view.kind(at), view.text(at))),
-                            _ => None,
+                            (Some(_), Some(_)) | (None, _) => None,
                         }
                     }
                     Value::Missing(kind) => match kind {
@@ -940,14 +947,16 @@ fn concat<'f, B: Values>(
                         | Frag::Expr2021
                         | Frag::Ident
                         | Frag::Literal => Some((TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone }, "missing")),
-                        _ => None,
+                        Frag::Stmt | Frag::Block | Frag::Meta | Frag::Item | Frag::Vis
+                        | Frag::Tt | Frag::Lifetime => None,
                     },
                     Value::Fragment(_) => None,
                 };
                 match single {
                     Some((TokenKind::Ident { .. }, s)) => text.push_str(s),
                     Some((kind @ TokenKind::Literal { .. }, s)) => text.push_str(unsuffixed(kind, s)),
-                    _ => {
+                    Some((TokenKind::Open(_) | TokenKind::Close(_) | TokenKind::Punct { .. }, _))
+                    | None => {
                         let msg = Msg::Static(
                             "metavariables of `${concat(..)}` must be of type `ident`, `literal` or `tt`",
                         );
@@ -978,7 +987,8 @@ fn concat<'f, B: Values>(
 fn unsuffixed(kind: TokenKind, text: &str) -> &str {
     match kind {
         TokenKind::Literal { suffix_len, .. } => &text[..text.len() - suffix_len as usize],
-        _ => text,
+        TokenKind::Ident { .. } | TokenKind::Punct { .. } | TokenKind::Open(_)
+        | TokenKind::Close(_) => text,
     }
 }
 

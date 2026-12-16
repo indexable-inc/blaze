@@ -11,9 +11,10 @@ use parser::PrefixEntryPoint;
 use super::{
     Arm, At, Bound, CallError, DEPTH_BOUND, Engine, Frag, Loc, Msg, NONE, RepKind, SITE, Sep,
     failure::Tracker,
+    linear::{Outcome, ambiguous},
     input::{Joins, Level, View, same_puncts},
 };
-use crate::tokens::{Delim, Raw, TokenKind};
+use crate::tokens::{Delim, Ident, Raw, TokenKind};
 
 /// What a fragment was taken as, which says how the transcriber puts it back.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -22,7 +23,7 @@ pub(crate) enum Origin {
     Raw,
     /// A whole syntax node: copied as it is.
     Ast,
-    /// Put back in an invisible group (`stmt`, `block`).
+    /// Put back in an invisible group (`stmt`, `block`, patterns and single-token literals).
     Grouped,
     /// Put back in an invisible group and parentheses: a list that would join with the tokens
     /// around it ([`super::input::Joins`]: an or-pattern, a type of bounds).
@@ -192,6 +193,18 @@ pub(crate) enum MatchError {
 }
 
 impl MatchError {
+    /// A later syntax error cannot resolve a choice at the first token. Recovery
+    /// can consume a bad first token too, so use the first error's position.
+    pub(super) fn started(self, kind: Frag, view: &View<'_, '_>, src: Level) -> bool {
+        if src.is_empty() {
+            return false;
+        }
+        if kind == Frag::Literal && view.char(src.at) == Some('-') {
+            return true;
+        }
+        matches!(self, Self::Fragment(CallError::Binding(at, Msg::Parser { .. })) if at != view.origin(src.at))
+    }
+
     pub(crate) fn build(self) -> CallError {
         match self {
             MatchError::Built(error) | MatchError::Fragment(error) => error,
@@ -550,9 +563,9 @@ pub(crate) fn match_<'f>(
     a: &mut Buffers,
     res: &mut Match<'f>,
     track: Option<&mut Tracker>,
-) -> Result<(), Bound> {
+) -> Result<Outcome, Bound> {
     with alloc = res.bindings.1 {
-        match_loop(engine, arm, view, a, res, track)?;
+        let outcome = match_loop(engine, arm, view, a, res, track)?;
         let bindings = &res.bindings.0;
         res.bound = bindings
             .roots
@@ -560,15 +573,32 @@ pub(crate) fn match_<'f>(
             .filter(|&&node| node != NONE)
             .map(|&node| bindings.bound(bindings.nodes[node as usize]))
             .sum();
-        Ok(())
+        Ok(outcome)
     }
 }
 
 /// The origin of the tree at the start of `level`, or the call site.
-fn token_at(view: &View<'_, '_>, src: Level) -> At {
+pub(super) fn token_at(view: &View<'_, '_>, src: Level) -> At {
     match src.is_empty() {
         true => SITE,
         false => view.origin(src.at),
+    }
+}
+
+/// An inherited visibility can consume zero tokens, but still competes with
+/// another position before a comma, identifier or type. Commit it first,
+/// then match its successor against the same token in the next step.
+pub(super) fn pending_vis(kind: Frag, view: &View<'_, '_>, src: Level) -> bool {
+    if kind != Frag::Vis || src.is_empty() {
+        return false;
+    }
+    match view.kind(src.at) {
+        TokenKind::Ident { .. }
+        | TokenKind::Open(Delim::Paren | Delim::Bracket | Delim::Invisible)
+        | TokenKind::Punct { char: ',' | '!' | '&' | '*' | '<', .. } => true,
+        TokenKind::Punct { char: ':', .. } => view.glued(src.at, src.end) == 2,
+        TokenKind::Open(Delim::Brace) | TokenKind::Close(_)
+        | TokenKind::Punct { .. } | TokenKind::Literal { .. } => false,
     }
 }
 
@@ -583,7 +613,8 @@ fn match_loop_inner<'f>(
     res: &mut Match<'f>,
     a: &mut Buffers,
     mut track: Option<&mut Tracker>,
-) -> Result<(), Bound> using alloc: Alloc<'_> {
+) -> Result<usize, Bound> using alloc: Alloc<'_> {
+    let mut failed_starts = 0;
     let program = engine.program;
     let def = engine.def;
     let is_delim_closed = src.is_empty() && !a.stack.is_empty();
@@ -668,6 +699,9 @@ fn match_loop_inner<'f>(
                                 let fragment = a.push_fragment(value);
                                 item.meta = a.push_meta(fork.at, fragment);
                                 try_push!(bb_items, item);
+                            } else if pending_vis(kind, view, src) {
+                                item.meta = a.push_meta(src.at, NONE);
+                                try_push!(bb_items, item);
                             } else {
                                 a.push(&mut item.cur, binder, EntryKind::Optional);
                                 item.dot += 1;
@@ -675,6 +709,7 @@ fn match_loop_inner<'f>(
                             }
                         }
                         Some(err) => {
+                            failed_starts += usize::from(err.started(kind, view, src));
                             res.add_err(err);
                             let entry = match value.is_empty() {
                                 false => EntryKind::Fragment(a.push_fragment(value)),
@@ -707,15 +742,15 @@ fn match_loop_inner<'f>(
             Loc::Ident(lhs) | Loc::Crate(lhs) => {
                 let is_crate = matches!(program.locs[item.dot as usize], Loc::Crate(_));
                 let (want_text, want_raw) = match is_crate {
-                    true => (&b"$crate"[..], Raw::No),
+                    true => ("$crate", Raw::No),
                     false => match def.kind(lhs) {
-                        TokenKind::Ident { raw, .. } => (def.bytes(lhs), raw),
+                        TokenKind::Ident { raw, .. } => (def.text(lhs), raw),
                         _ => unreachable!("an identifier location is an identifier"),
                     },
                 };
                 match token.map(|at| view.kind(at)) {
                     Some(TokenKind::Ident { raw, .. })
-                        if raw == want_raw && view.bytes(src.at) == want_text =>
+                        if raw == want_raw && Ident(view.text(src.at)) == Ident(want_text) =>
                     {
                         item.dot += 1;
                     }
@@ -782,7 +817,7 @@ fn match_loop_inner<'f>(
             }
         }
     }
-    Ok(())
+    Ok(failed_starts)
 }
 
 /// The matcher's loop: one token of the input a step, until every position has ended or
@@ -794,7 +829,7 @@ fn match_loop<'f>(
     a: &mut Buffers,
     res: &mut Match<'f>,
     mut track: Option<&mut Tracker>,
-) -> Result<(), Bound> using alloc: Alloc<'_> {
+) -> Result<Outcome, Bound> using alloc: Alloc<'_> {
     let mut src = view.top();
     a.clear();
     res.clear();
@@ -807,7 +842,7 @@ fn match_loop<'f>(
         a.bb_items.clear();
         a.eof_items.clear();
         a.error_items.clear();
-        match_loop_inner(engine, arm, view, src, res, a, track.as_deref_mut())?;
+        let failed_starts = match_loop_inner(engine, arm, view, src, res, a, track.as_deref_mut())?;
         if let Some(item) = a.error_items.pop() {
             error_recover_item = Some(item.cur);
         } else if let Some(state) = a.eof_items.first() {
@@ -817,34 +852,33 @@ fn match_loop<'f>(
             if let &[state] = &a.eof_items[..] {
                 res.clear();
                 a.build(arm.binders, state.cur, &mut res.bindings.0);
-            } else {
-                if let Some(item) = error_recover_item {
-                    a.build(arm.binders, item, &mut res.bindings.0);
-                }
-                res.add_err(MatchError::Built(CallError::UnexpectedToken(SITE)));
-                if a.eof_items.is_empty() {
-                    if let Some(track) = track {
-                        track.fail(view, None);
-                    }
-                }
+                return Ok(Outcome::Matched);
             }
-            return Ok(());
-        }
-        let has_leftover_tokens = (a.bb_items.is_empty() && a.next_items.is_empty())
-            || !(a.bb_items.is_empty() || a.next_items.is_empty())
-            || a.bb_items.len() > 1;
-        if has_leftover_tokens {
-            res.unmatched += view.remaining(src);
-            res.add_err(MatchError::Built(CallError::LeftoverTokens(SITE)));
-            if a.bb_items.is_empty() && a.next_items.is_empty() {
-                if let Some(track) = track {
-                    track.fail(view, Some(src));
-                }
+            if !a.eof_items.is_empty() {
+                return Ok(Outcome::Ambiguous(SITE));
             }
             if let Some(item) = error_recover_item {
                 a.build(arm.binders, item, &mut res.bindings.0);
             }
-            return Ok(());
+            res.add_err(MatchError::Built(CallError::UnexpectedToken(SITE)));
+            if let Some(track) = track {
+                track.fail(view, None);
+            }
+            return Ok(Outcome::Failed);
+        }
+        if ambiguous(a.bb_items.len() + failed_starts, a.next_items.len()) {
+            return Ok(Outcome::Ambiguous(token_at(view, src)));
+        }
+        if a.bb_items.is_empty() && a.next_items.is_empty() {
+            res.unmatched += view.remaining(src);
+            res.add_err(MatchError::Built(CallError::LeftoverTokens(SITE)));
+            if let Some(track) = track {
+                track.fail(view, Some(src));
+            }
+            if let Some(item) = error_recover_item {
+                a.build(arm.binders, item, &mut res.bindings.0);
+            }
+            return Ok(Outcome::Failed);
         } else if !a.next_items.is_empty() {
             let meta = a.next_items[0].meta;
             if meta != NONE {
@@ -941,23 +975,26 @@ pub(super) fn match_meta_var<'f>(
             let (toks, error, _) = parsed(engine, view, src, PrefixEntryPoint::Expr);
             return (Fragment::Expr(toks), error);
         }
-        Frag::Ident | Frag::Tt | Frag::Lifetime | Frag::Literal => {
+        Frag::Literal => {
+            let at = token_at(view, *src);
+            let Some(fragment) = expect_literal_fragment(view, src) else {
+                return (Fragment::Empty, Some(MatchError::Expected { at, what: "expected literal" }));
+            };
+            return (fragment, None);
+        }
+        Frag::Ident | Frag::Tt | Frag::Lifetime => {
             let at = token_at(view, *src);
             let start = src.at;
-            let mut negative = false;
-            let (found, what) = match kind {
-                Frag::Ident => (expect_ident(view, src, false).is_some(), "expected ident"),
-                Frag::Tt => (expect_tt(view, src), "expected token tree"),
-                Frag::Lifetime => (expect_lifetime(view, src).is_some(), "expected lifetime"),
-                _ => {
-                    negative = eat_char(view, src, '-');
-                    (expect_literal_fragment(view, src), "expected literal")
-                }
+            let (found, what) = if kind == Frag::Ident {
+                (expect_ident(view, src, false).is_some(), "expected ident")
+            } else if kind == Frag::Lifetime {
+                (expect_lifetime(view, src).is_some(), "expected lifetime")
+            } else {
+                (expect_tt(view, src), "expected token tree")
             };
             let toks = Toks { at: start, end: src.at };
             return match found {
                 false => (Fragment::Empty, Some(MatchError::Expected { at, what })),
-                true if negative => (Fragment::Expr(toks), None),
                 true => {
                     let fragment = kind == Frag::Tt
                         && view.kind(toks.at) == TokenKind::Open(Delim::Invisible)
@@ -967,8 +1004,8 @@ pub(super) fn match_meta_var<'f>(
                 }
             };
         }
-        Frag::Pat => (PrefixEntryPoint::PatTop, Origin::Ast),
-        Frag::PatParam => (PrefixEntryPoint::Pat, Origin::Ast),
+        Frag::Pat => (PrefixEntryPoint::PatTop, Origin::Grouped),
+        Frag::PatParam => (PrefixEntryPoint::Pat, Origin::Grouped),
         Frag::Stmt => (PrefixEntryPoint::Stmt, Origin::Grouped),
         Frag::Block => (PrefixEntryPoint::Block, Origin::Grouped),
         Frag::Meta => (PrefixEntryPoint::MetaItem, Origin::Ast),
@@ -1015,17 +1052,36 @@ fn expect_literal(view: &View<'_, '_>, src: &mut Level) -> Option<u32> {
     }
 }
 
-/// A literal, or an invisible group of exactly one: one an earlier expansion took whole.
-fn expect_literal_fragment(view: &View<'_, '_>, src: &mut Level) -> bool {
-    if !src.is_empty() && view.kind(src.at) == TokenKind::Open(Delim::Invisible) {
-        let mut inner = view.inside(src.at);
-        if expect_literal(view, &mut inner).is_none() || !inner.is_empty() {
-            return false;
-        }
-        src.at = view.after_tree(src.at);
-        return true;
+/// A sign can occur inside a forwarded literal or before one (`-$l`), once in all.
+fn expect_literal_fragment(view: &View<'_, '_>, src: &mut Level) -> Option<Fragment> {
+    let start = src.at;
+    let mut inner = *src;
+    let mut negative = eat_char(view, &mut inner, '-');
+    if inner.is_empty() {
+        return None;
     }
-    expect_literal(view, src).is_some()
+    let end = view.after_tree(inner.at);
+    inner.end = end;
+    while !inner.is_empty() && view.kind(inner.at) == TokenKind::Open(Delim::Invisible) {
+        if view.after_tree(inner.at) != inner.end {
+            return None;
+        }
+        inner = view.inside(inner.at);
+        if !negative {
+            negative = eat_char(view, &mut inner, '-');
+        }
+    }
+    let leaf = expect_literal(view, &mut inner)?;
+    if !inner.is_empty() {
+        return None;
+    }
+    src.at = end;
+    if negative {
+        return Some(Fragment::Expr(Toks { at: start, end }));
+    }
+    // Keep the leaf available to `${concat}` even on a second capture.
+    let toks = Toks { at: leaf, end: leaf + 1 };
+    Some(Fragment::Tokens { toks, origin: Origin::Grouped })
 }
 
 /// `'name`: the name's index.
@@ -1077,8 +1133,9 @@ pub(super) fn same_literal(
         }
         TokenKind::Ident { .. } | TokenKind::Punct { .. } | TokenKind::Open(_) | TokenKind::Close(_) => None,
     };
-    let Some(want) = literal(def.kind(lhs)) else { return false };
-    literal(view.kind(at)) == Some(want) && view.bytes(at) == def.bytes(lhs)
+    let Some((want, a)) = literal(def.kind(lhs)) else { return false };
+    let Some((got, b)) = literal(view.kind(at)) else { return false };
+    want == got && Ident::literal(def.text(lhs), a) == Ident::literal(view.text(at), b)
 }
 
 /// Whether `src` starts with the separator: where the input goes on after it.
@@ -1102,10 +1159,10 @@ pub(super) fn expect_separator(view: &View<'_, '_>, def: super::Def<'_>, src: Le
 }
 
 /// The spelling of an identifier excludes its raw prefix. Compare that bit separately.
-fn same_name(view: &View<'_, '_>, at: u32, def: super::Def<'_>, name: super::DefTok) -> bool {
+pub(super) fn same_name(view: &View<'_, '_>, at: u32, def: super::Def<'_>, name: super::DefTok) -> bool {
     match (view.kind(at), def.kind(name)) {
         (TokenKind::Ident { raw, .. }, TokenKind::Ident { raw: want, .. }) => {
-            raw == want && view.bytes(at) == def.bytes(name)
+            raw == want && Ident(view.text(at)) == Ident(def.text(name))
         }
         _ => false,
     }
@@ -1115,6 +1172,49 @@ fn same_name(view: &View<'_, '_>, at: u32, def: super::Def<'_>, name: super::Def
 mod tests {
     use crate::{Ctx, Diagnostic, Edition, Spacing, TokenStream, lex};
     use super::super::oracle_tests::check;
+
+    #[test]
+    fn a_later_fragment_error_cannot_resolve_local_ambiguity() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for (body, source) in [
+            ("($($e:expr,)* $i:ident +)=>{}; (x +)=>{}", "x +"),
+            ("($($e:expr,)* $($t:tt)*)=>{$($t)*}; (x +)=>{}", "x +"),
+            ("($($l:literal,)* -)=>{}; (-)=>{}", "-"),
+            ("($($v:vis struct $n:ident;)* $i:ident)=>{}; (x)=>{}", "x"),
+        ] {
+            let input = lex(source, Edition::E2021, alloc).expect("input");
+            let out = check(body, &input, None);
+            let [Diagnostic::Binding { message, .. }] = &out.diagnostics[..] else {
+                panic!("expected ambiguity, got {:?}", out.diagnostics)
+            };
+            assert!(out.note_text(*message).contains("local ambiguity"));
+        }
+        let input = lex("x +", Edition::E2021, alloc).expect("input");
+        check("($e:expr)=>{}; (x +)=>{}", &input, Some(1));
+        check("($($l:literal,)* x +)=>{}; (x +)=>{}", &input, Some(0));
+        check("($v:vis $i:ident +)=>{$v $i}", &input, Some(0));
+    }
+
+    #[test]
+    fn patterns_and_literals_stay_opaque_through_tt_and_recapture() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for (capture, source, rematch) in [
+            ("($p:pat)=>{$p}", "Some(x)", "(Some(x))=>{}; ($p:pat)=>{$p}"),
+            ("($p:pat_param)=>{$p}", "x", "(x)=>{}; ($p:pat_param)=>{$p}"),
+            ("($l:literal)=>{$l}", "42", "(42)=>{}; ($l:literal)=>{$l}"),
+            ("($l:literal)=>{$l}", "-1", "(-1)=>{}; ($l:literal)=>{$l}"),
+            ("($l:literal)=>{$l}", "true", "(true)=>{}; ($l:literal)=>{$l}"),
+        ] {
+            let input = lex(source, Edition::E2021, alloc).expect("fragment");
+            let mut first = check(capture, &input, Some(0));
+            first.tokens.seal(blaze_id::ContentId([1; 32]));
+            let via_tt = check("($t:tt)=>{$t}", &first.tokens, Some(0));
+            let mut second = check(rematch, &via_tt.tokens, Some(1));
+            assert_eq!(second.tokens.len(), input.len() + 2);
+            second.tokens.seal(blaze_id::ContentId([2; 32]));
+            check(rematch, &second.tokens, Some(1));
+        }
+    }
 
     #[test]
     fn raw_names_are_identifiers_even_when_their_spelling_is_a_keyword() {

@@ -656,7 +656,7 @@ fn concat_bytes_joins_bytes_and_arrays() {
     let exp = call_fn(&builtin(BuiltinFn::ConcatBytes), "b\"ab\", b'c', [1, 2u8], [b'z'; 2]", &cx);
     assert!(exp.diagnostics.is_empty(), "{:?}", exp.diagnostics);
     assert_eq!(show(&exp.tokens), "b\"abc\\x01\\x02zz\"");
-    for refused in ["\"s\"", "1", "[256]", "[[1]]", "'c'"] {
+    for refused in ["\"s\"", "1", "[256]", "[[1]]", "'c'", "[0; 4294967295]"] {
         let exp = call_fn(&builtin(BuiltinFn::ConcatBytes), refused, &cx);
         assert!(matches!(exp.diagnostics[..], [Diagnostic::Builtin { .. }]), "{refused}");
     }
@@ -1227,18 +1227,19 @@ fn a_cfg_predicate_is_read_from_its_tokens() {
         assert!(matches!(eval(gated).0, Err(CfgPredicateError::UnstableCfgVersion { .. })), "{gated} must be gated");
     }
     // With `cfg_version` enabled, `version(..)` evaluates cooked escapes, line continuations, and raw strings.
+    let pinned = cfg!(feature = "pins");
     let ver_cases = [
-        ("version(\"1.76\")", true),
-        ("version(\"1.76.0\")", true),
-        ("version(\"1.76\",)", true),
-        ("version(\"\\x31.76\")", true),
-        ("version(\"1.\\\n  76\")", true),
-        ("version(r\"1.76\")", true),
-        ("version(r#\"1.76\"#)", true),
+        ("version(\"1.76\")", pinned),
+        ("version(\"1.76.0\")", pinned),
+        ("version(\"1.76\",)", pinned),
+        ("version(\"\\x31.76\")", pinned),
+        ("version(\"1.\\\n  76\")", pinned),
+        ("version(r\"1.76\")", pinned),
+        ("version(r#\"1.76\"#)", pinned),
         ("version(\"99.0\")", false),
         ("not(version(\"99.0\"))", true),
         ("version(\"..\")", false),
-        ("all(unix, version(\"1.76\"), not(version(\"99.0\")))", true),
+        ("all(unix, version(\"1.76\"), not(version(\"99.0\")))", pinned),
     ];
     for (text, want) in ver_cases {
         assert_eq!(eval_ver(text), Ok(want), "{text}");
