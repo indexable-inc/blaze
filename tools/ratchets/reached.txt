@@ -57,7 +57,8 @@ crates/blaze-emit	0	crates/blaze-bpg2,crates/blaze-code,crates/blaze-lir,crates/
 crates/blaze-engine	0	crates/blaze-answer,crates/blaze-drive,crates/blaze-hash,crates/blaze-id,crates/blaze-own,crates/blaze-sort
 crates/blaze-env	0	crates/blaze-blake3,crates/blaze-hex,crates/blaze-lex,crates/blaze-own,crates/blaze-sha256,crates/blaze-text
 crates/blaze-expand	0	crates/blaze-format,crates/blaze-id,crates/blaze-ids,crates/blaze-leb128,crates/blaze-mem,crates/blaze-own,crates/blaze-pins,crates/blaze-surface,crates/blaze-tokens,crates/parser,crates/rustc_lexer
-crates/blaze-export	0	crates/blaze-code,crates/blaze-hash,crates/blaze-hex,crates/blaze-ids,crates/blaze-leb128,crates/blaze-native,crates/blaze-own,crates/blaze-sha256,crates/blaze-text,crates/blaze-tier
+crates/blaze-export	0	crates/blaze-code,crates/blaze-exttsp,crates/blaze-hash,crates/blaze-hex,crates/blaze-ids,crates/blaze-leb128,crates/blaze-native,crates/blaze-own,crates/blaze-sha256,crates/blaze-text,crates/blaze-tier
+crates/blaze-exttsp	0	crates/blaze-own
 crates/blaze-fact-shim	0	crates/blaze-build-script,crates/blaze-core,crates/blaze-hex,crates/blaze-ids,crates/blaze-own,crates/blaze-sys
 crates/blaze-fetch	0	crates/blaze-bzip2,crates/blaze-data,crates/blaze-deflate,crates/blaze-ed25519,crates/blaze-git-fetch,crates/blaze-hex,crates/blaze-ids,crates/blaze-json,crates/blaze-lex,crates/blaze-machine,crates/blaze-manifest,crates/blaze-own,crates/blaze-pack,crates/blaze-semver,crates/blaze-sha256,crates/blaze-tar,crates/blaze-text,crates/blaze-unicode,crates/blaze-zstd
 crates/blaze-fixed	0	-
