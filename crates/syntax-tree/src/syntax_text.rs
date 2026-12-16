@@ -227,6 +227,34 @@ mod tests {
     }
 
     #[test]
+    fn slices_of_a_sourced_subtree_keep_offsets_relative() {
+        let source = "abé🦀z!";
+        let range = TextRange::new(2.into(), 9.into());
+        let mut builder = FlatTreeBuilder::sourced_range(source.into(), range);
+        builder.start_node(SyntaxKind(62));
+        for chunk in ["é", "🦀", "z"] {
+            builder.token(SyntaxKind(92), chunk);
+        }
+        builder.finish_node();
+        let text = SyntaxNode::new_flat_root(Arc::new(builder.finish())).text();
+        let inner = text.try_slice(TextSize::new(2)..).unwrap();
+        assert_eq!(inner.find_char('z'), Some(TextSize::new(4)));
+        assert!(inner.try_slice(..TextSize::new(6)).is_none());
+        for start in 0..=6 {
+            for end in 0..=6 {
+                let slice = inner.try_slice(TextSize::new(start)..TextSize::new(end));
+                let expected = "🦀z".get(start as usize..end as usize);
+                assert_eq!(slice.as_ref().map(SyntaxText::as_str), expected);
+                if let Some(slice) = slice {
+                    let mut chunks = String::new();
+                    slice.for_each_chunk(|s| chunks.push_str(s));
+                    assert_eq!(chunks, expected.unwrap());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_text_equality() {
         fn do_check(t1: &[&str], t2: &[&str]) {
             let t1 = build_tree(t1).text();

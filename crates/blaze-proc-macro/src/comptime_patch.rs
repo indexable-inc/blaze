@@ -73,7 +73,7 @@ use crate::patches::{
 };
 
 /// Versioned digest domain used when caching pure comptime-patch expansions.
-pub const COMPTIME_PATCH_VERSION: &[u8] = b"blaze-comptime-patch-v10";
+pub const COMPTIME_PATCH_VERSION: &[u8] = b"blaze-comptime-patch-v11";
 
 /// Cumulative telemetry counters for the built-in comptime patch library: each call of a
 /// patched macro is counted once, by the route [`route`] chose for it.
@@ -640,7 +640,7 @@ fn item_without_attr<'a>(
 }
 
 fn attribute_path<'t>(tokens: &'t TokenStream<'_>, mut at: usize, end: usize) -> Option<(Option<&'t str>, &'t str, usize)> {
-    let absolute = is_punct(tokens, at, ':') && is_punct(tokens, at + 1, ':');
+    let absolute = is_pair(tokens, at, ':', ':');
     if absolute {
         at += 2;
     }
@@ -652,7 +652,7 @@ fn attribute_path<'t>(tokens: &'t TokenStream<'_>, mut at: usize, end: usize) ->
     at += 1;
     let mut qualified = absolute;
     while at < end && is_punct(tokens, at, ':') {
-        if at + 2 >= end || !is_punct(tokens, at + 1, ':') || !is_any_ident(tokens, at + 2) {
+        if at + 2 >= end || !is_pair(tokens, at, ':', ':') || !is_any_ident(tokens, at + 2) {
             return None;
         }
         name = tokens.text_at(at + 2).trim_start_matches("r#");
@@ -1136,34 +1136,17 @@ fn write_literal(out: &mut String, kind: LitKind, text: &str, suffix_len: u32) {
     out.push_str(suffix);
 }
 
-/// Whether emitting `next` immediately after `prev` without intervening whitespace would fuse
-/// two `Spacing::Alone` punctuation tokens into a compound Rust operator or comment when re-lexed.
-const fn punct_pair_can_glue(prev: char, next: char) -> bool {
-    matches!(
-        (prev, next),
-        ('&', '&' | '=')
-            | ('|', '|' | '=' | '>')
-            | ('<', '<' | '=' | '-')
-            | ('>', '>' | '=')
-            | (':', ':')
-            | ('.', '.')
-            | ('/', '/' | '*' | '=')
-            | ('!', '=')
-            | ('=', '=' | '>')
-            | ('+', '=')
-            | ('-', '=' | '>')
-            | ('*', '=')
-            | ('%', '=')
-            | ('^', '=')
-            | ('?', ':')
-            | ('#', '!' | '#')
-    )
-}
-
-/// Whether `out` (whose previous token was not `Spacing::Joint`) needs a space before `next`
-/// so re-lexing preserves the original punctuation token boundaries.
-fn must_separate_punct(out: &str, prev_joint: bool, next: char) -> bool {
-    !prev_joint && out.chars().last().is_some_and(|prev| punct_pair_can_glue(prev, next))
+/// The lexer exposes adjacency for every pair of punctuation tokens, even
+/// when they do not spell a Rust operator. A number touching a dot can also
+/// change tokenization. Use token kinds, since rendered text may end in a quote or
+/// raw-string hash that was never a punctuation token.
+fn must_separate_punct(prev: TokenKind, next: char) -> bool {
+    match prev {
+        TokenKind::Punct { spacing, .. } => spacing != Spacing::Joint && next != '\'',
+        TokenKind::Literal { kind: LitKind::Integer | LitKind::Float, .. } => next == '.',
+        TokenKind::Literal { .. } | TokenKind::Ident { .. }
+        | TokenKind::Open(_) | TokenKind::Close(_) => false,
+    }
 }
 
 /// Render a token slice `[start..end)` back into valid Rust source text.
@@ -1221,7 +1204,7 @@ pub(crate) fn render_tokens(stream: &TokenStream<'_>, start: usize, end: usize) 
                                 | "ref" | "mut" | "dyn" | "if" | "else" | "while"
                         )
                     );
-                let must_separate = must_separate_punct(&out, prev_joint, c);
+                let must_separate = i > start && must_separate_punct(tokens[i - 1].kind, c);
                 if !out.is_empty()
                     && !prev_joint
                     && (must_separate
@@ -1237,7 +1220,8 @@ pub(crate) fn render_tokens(stream: &TokenStream<'_>, start: usize, end: usize) 
             TokenKind::Ident { raw, .. } => {
                 if !out.is_empty()
                     && !prev_joint
-                    && !out.ends_with(['(', '[', '{', '<', '\'', '.', '&', '#'])
+                    && (!out.ends_with(['(', '[', '{', '<', '\'', '.', '&', '#'])
+                        || (i > start && matches!(tokens[i - 1].kind, TokenKind::Literal { .. })))
                     && !out.ends_with("::")
                 {
                     out.push(' ');
@@ -1253,7 +1237,8 @@ pub(crate) fn render_tokens(stream: &TokenStream<'_>, start: usize, end: usize) 
             TokenKind::Literal { kind, suffix_len, .. } => {
                 if !out.is_empty()
                     && !prev_joint
-                    && !out.ends_with(['(', '[', '{', '<', ':', '\'', '.', '&'])
+                    && (!out.ends_with(['(', '[', '{', '<', ':', '\'', '.', '&'])
+                        || (i > start && matches!(tokens[i - 1].kind, TokenKind::Literal { .. })))
                 {
                     out.push(' ');
                 }
@@ -1271,9 +1256,14 @@ pub(crate) fn is_punct(stream: &TokenStream<'_>, at: usize, ch: char) -> bool {
     matches!(stream.tokens().get(at).map(|t| t.kind), Some(TokenKind::Punct { char: c, .. }) if c == ch)
 }
 
+pub(crate) fn is_pair(stream: &TokenStream<'_>, at: usize, first: char, second: char) -> bool {
+    matches!(stream.tokens().get(at).map(|t| t.kind),
+        Some(TokenKind::Punct { char: ch, spacing: Spacing::Joint }) if ch == first)
+        && is_punct(stream, at + 1, second)
+}
+
 fn arrow_end(stream: &TokenStream<'_>, at: usize) -> bool {
-    matches!(at.checked_sub(1).and_then(|before| stream.tokens().get(before)).map(|token| token.kind),
-        Some(TokenKind::Punct { char: '-', spacing: Spacing::Joint }))
+    at.checked_sub(1).is_some_and(|before| is_pair(stream, before, '-', '>'))
 }
 
 pub(crate) fn is_ident(stream: &TokenStream<'_>, at: usize, want: &str) -> bool {
@@ -3631,11 +3621,11 @@ pub(crate) fn generic_inner_range(
     // Optional `<Type as Trait>::` QSelf or leading `::`.
     if is_punct(stream, i, '<') {
         i = skip_angle_group(stream, i, end)?;
-        if i + 1 >= end || !is_punct(stream, i, ':') || !is_punct(stream, i + 1, ':') {
+        if i + 1 >= end || !is_pair(stream, i, ':', ':') {
             return None;
         }
         i += 2;
-    } else if i + 1 < end && is_punct(stream, i, ':') && is_punct(stream, i + 1, ':') {
+    } else if i + 1 < end && is_pair(stream, i, ':', ':') {
         i += 2;
     }
 
@@ -3647,7 +3637,7 @@ pub(crate) fn generic_inner_range(
         i += 1;
 
         let mut saw_sep = false;
-        if i + 1 < end && is_punct(stream, i, ':') && is_punct(stream, i + 1, ':') {
+        if i + 1 < end && is_pair(stream, i, ':', ':') {
             saw_sep = true;
             i += 2;
         }
@@ -3662,8 +3652,7 @@ pub(crate) fn generic_inner_range(
                 break (open + 1, after - 1);
             }
             if after + 1 >= end
-                || !is_punct(stream, after, ':')
-                || !is_punct(stream, after + 1, ':')
+                || !is_pair(stream, after, ':', ':')
             {
                 return None;
             }
@@ -4651,9 +4640,9 @@ mod tests {
     fn comptime_patch_previous_version_is_distinct() {
         assert_ne!(
             COMPTIME_PATCH_VERSION,
-            b"blaze-comptime-patch-v9",
+            b"blaze-comptime-patch-v10",
         );
-        assert_eq!(COMPTIME_PATCH_VERSION, b"blaze-comptime-patch-v10");
+        assert_eq!(COMPTIME_PATCH_VERSION, b"blaze-comptime-patch-v11");
     }
 
     #[test]
@@ -4669,15 +4658,15 @@ mod tests {
             .expect("enum Deserialize expands");
         assert!(
             enum_de.contains("fn visit_u64 <__E>(self, __v: u64)")
-                && enum_de.contains("0u64 =>::core::result::Result::Ok(__Field::Variant0)")
-                && enum_de.contains("1u64 =>::core::result::Result::Ok(__Field::Variant1)")
-                && enum_de.contains("2u64 =>::core::result::Result::Ok(__Field::Variant2)")
+                && enum_de.contains("0u64 => ::core::result::Result::Ok(__Field::Variant0)")
+                && enum_de.contains("1u64 => ::core::result::Result::Ok(__Field::Variant1)")
+                && enum_de.contains("2u64 => ::core::result::Result::Ok(__Field::Variant2)")
                 && enum_de.contains("variant index 0 <= i < 3"),
             "enum __FieldVisitor must implement visit_u64 for binary deserializers (e.g. bincode):\n{enum_de}"
         );
         assert!(
-            enum_de.contains("fn visit_bytes <__E>(self, __v:& [u8])")
-                && enum_de.contains("b\"Headers\" =>::core::result::Result::Ok(__Field::Variant0)"),
+            enum_de.contains("fn visit_bytes <__E>(self, __v: & [u8])")
+                && enum_de.contains("b\"Headers\" => ::core::result::Result::Ok(__Field::Variant0)"),
             "enum __FieldVisitor must implement visit_bytes:\n{enum_de}"
         );
 
@@ -4692,14 +4681,14 @@ mod tests {
             .expect("struct Deserialize expands");
         assert!(
             struct_de.contains("fn visit_u64 <__E>(self, __v: u64)")
-                && struct_de.contains("0u64 =>::core::result::Result::Ok(__Field::Field0)")
-                && struct_de.contains("1u64 =>::core::result::Result::Ok(__Field::Field1)")
+                && struct_de.contains("0u64 => ::core::result::Result::Ok(__Field::Field0)")
+                && struct_de.contains("1u64 => ::core::result::Result::Ok(__Field::Field1)")
                 && struct_de.contains("field index 0 <= i < 2"),
             "struct __FieldVisitor must implement visit_u64:\n{struct_de}"
         );
         assert!(
-            struct_de.contains("fn visit_bytes <__E>(self, __v:& [u8])")
-                && struct_de.contains("b\"start\" =>::core::result::Result::Ok(__Field::Field0)"),
+            struct_de.contains("fn visit_bytes <__E>(self, __v: & [u8])")
+                && struct_de.contains("b\"start\" => ::core::result::Result::Ok(__Field::Field0)"),
             "struct __FieldVisitor must implement visit_bytes:\n{struct_de}"
         );
     }
@@ -4853,7 +4842,7 @@ mod tests {
             .expect("struct explicit #[source] Option<E> expands");
         assert!(
             exp.contains("match (&self.source).as_ref()")
-                && exp.contains("::core::option::Option::Some(__e) =>::core::option::Option::Some(__e as &(dyn ::core::error::Error + 'static))"),
+                && exp.contains("::core::option::Option::Some(__e) => ::core::option::Option::Some(__e as &(dyn ::core::error::Error + 'static))"),
             "must unwrap Option<E> via .as_ref() instead of casting &Option<E>:\n{exp}"
         );
         assert!(
@@ -5451,6 +5440,37 @@ fn main() {{
         let errors: Vec<&str> = outline.errors().iter().map(|error| outline.message(error)).collect();
         assert!(errors.is_empty(), "the patch's expansions do not parse: {errors:?}\n--- SOURCE ---\n{program}");
         assert!(program.contains("fn compute_answer"), "paste's expansion is in the program:\n{program}");
+    }
+
+    #[test]
+    fn rendered_numbers_and_punctuation_keep_token_boundaries() {
+        let alloc = heap().alloc();
+        for src in ["1 . 2", "1. 2", "1. f32", "1. . 2", "x & *p", "a + !b", "x :: y", "a -> b", "&'a T"] {
+            let input = lex(src, Edition::E2021, alloc).unwrap();
+            let rendered = render_tokens(&input, 0, input.len());
+            let output = lex(&rendered, Edition::E2021, alloc).unwrap();
+            assert_eq!(input.len(), output.len(), "{src} became {rendered}");
+            for (at, token) in input.tokens().iter().enumerate() {
+                assert_eq!(input.text_at(at), output.text_at(at), "{src} became {rendered}");
+                if let TokenKind::Punct { spacing, .. } = token.kind {
+                    assert_eq!(spacing == Spacing::Joint,
+                        output.tokens()[at].kind.spacing() == Spacing::Joint, "{src} became {rendered}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn patch_paths_and_arrows_require_joint_punctuation() {
+        let alloc = heap().alloc();
+        for (src, accepted) in [("std::option::Option<T>", true), ("std : : option::Option<T>", false)] {
+            let input = lex(src, Edition::E2021, alloc).unwrap();
+            assert_eq!(option_inner_range(&input, 0, input.len()).is_some(), accepted);
+        }
+        for (src, accepted) in [("async fn f() -> i32 { 0 }", true), ("async fn f() - > i32 { 0 }", false)] {
+            let input = lex(src, Edition::E2021, alloc).unwrap();
+            assert_eq!(plan_tokio(&input, "main", None).is_ok(), accepted);
+        }
     }
 
     #[test]

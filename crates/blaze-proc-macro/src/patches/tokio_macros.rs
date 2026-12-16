@@ -6,7 +6,7 @@ use core::num::NonZeroU32;
 use blaze_expand::{Delim, LitKind, Raw, TokenKind, TokenStream, decode_str_literal};
 
 use crate::comptime_patch::{
-    Declined, is_any_ident, is_ident, is_punct, parse_attrs, parse_visibility, render_tokens,
+    Declined, is_any_ident, is_ident, is_pair, is_punct, parse_attrs, parse_visibility, render_tokens,
 };
 
 use super::tracing_attrs::passive_function_attr;
@@ -159,7 +159,7 @@ pub(crate) fn plan_tokio(
         return Err(Declined::Shape);
     }
     at += 2;
-    let output_start = if is_punct(stream, at, '-') && is_punct(stream, at + 1, '>') {
+    let output_start = if is_pair(stream, at, '-', '>') {
         at += 2;
         Some(at)
     } else {

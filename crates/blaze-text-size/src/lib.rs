@@ -491,3 +491,28 @@ where
         *self = *self - rhs;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{TextRange, TextSize};
+
+    #[test]
+    fn utf8_range_round_trips_at_the_last_byte_offset() {
+        let max = TextSize::new(u32::MAX);
+        let one = TextSize::new(1);
+        let text = "é🦀";
+        let relative = TextRange::new(TextSize::of('é'), TextSize::of(text));
+        let base = max - relative.end();
+        let absolute = relative.checked_add(base).unwrap();
+        assert_eq!(absolute.end(), max);
+        assert_eq!(absolute.checked_sub(base).unwrap().checked_slice(text), Some("🦀"));
+        assert_eq!(absolute.checked_add(one), None);
+        assert_eq!(TextRange::checked_at(max, one), None);
+        assert_eq!(TextRange::checked_at(max, TextSize::new(0)), Some(TextRange::empty(max)));
+        assert_eq!(TextRange::checked_new(max, base), None);
+        assert_eq!(relative.checked_sub(relative.end()), None);
+        if let Some(too_large) = usize::from(max).checked_add(1) {
+            assert!(TextSize::try_from(too_large).is_err());
+        }
+    }
+}

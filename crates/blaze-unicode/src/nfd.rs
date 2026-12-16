@@ -192,6 +192,50 @@ pub fn nfd<E: core::iter::Extend<char>>(s: &str, out: &mut E) {
     out.extend(nfd_chars(s));
 }
 
+fn compose(first: char, second: char) -> Option<char> {
+    let (a, b) = (u32::from(first), u32::from(second));
+    if (L_BASE..L_BASE + 19).contains(&a) && (V_BASE..V_BASE + V_COUNT).contains(&b) {
+        return char::from_u32(S_BASE + ((a - L_BASE) * V_COUNT + (b - V_BASE)) * T_COUNT);
+    }
+    if (S_BASE..S_BASE + S_COUNT).contains(&a) && (a - S_BASE) % T_COUNT == 0
+        && (T_BASE + 1..T_BASE + T_COUNT).contains(&b)
+    {
+        return char::from_u32(a + (b - T_BASE));
+    }
+    let pairs = crate::composition::PAIRS;
+    let at = pairs.partition_point(|&(x, y, _)| (x, y) < (a, b));
+    let &(x, y, result) = pairs.get(at)?;
+    if (x, y) == (a, b) { char::from_u32(result) } else { None }
+}
+
+/// Compose the output of [`nfd_chars`] in place, returning its NFC prefix.
+/// A retained mark blocks composition with the same or a lower class. A
+/// consumed mark does not block a later composition, including Hangul LV + T.
+pub fn compose_nfd(chars: &mut [char]) -> &[char] {
+    let mut starter: Option<usize> = None;
+    let mut last = 0;
+    let mut written = 0;
+    for read in 0..chars.len() {
+        let c = chars[read];
+        let class = combining_class(c);
+        if last == 0 || last < class {
+            if let Some(at) = starter {
+                if let Some(composed) = compose(chars[at], c) {
+                    chars[at] = composed;
+                    continue;
+                }
+            }
+        }
+        if class == 0 {
+            starter = Some(written);
+        }
+        last = class;
+        chars[written] = c;
+        written += 1;
+    }
+    &chars[..written]
+}
+
 /// Whether `a` and `b` are canonically equivalent under Unicode Normalization (UAX #15):
 /// identical in NFD, and therefore identical in NFC. ASCII strings compare directly by bytes,
 /// and non-ASCII strings allocate nothing.

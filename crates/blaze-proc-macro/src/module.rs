@@ -934,8 +934,9 @@ impl ModuleRecord {
     /// Reads the native shared library bytes at [`Self::module_path`] and verifies their
     /// SHA-256 against [`Self::wasm_sha256`].
     pub fn module_bytes(&self) -> Result<Vec<u8>, ModuleError> {
+        verify_includes(&self.dir)?;
         let path = self.module_path();
-        let bytes = std::fs::read(&path).map_err(|error| ModuleError::Io { path, error })?;
+        let bytes = crate::include_reads::read_artifact(&path).map_err(|error| ModuleError::Io { path, error })?;
         let found = sha256_hex(&bytes);
         if found != self.wasm_sha256 {
             return Err(ModuleError::Digest { key: self.key.clone(), held: self.wasm_sha256.clone(), found });
@@ -980,6 +981,13 @@ impl core::fmt::Display for ModuleError {
 
 impl core::error::Error for ModuleError {}
 
+pub(crate) fn verify_includes(dir: &Path) -> Result<(), ModuleError> {
+    crate::include_reads::verify_sidecar(dir).map_err(|error| ModuleError::Io {
+        path: dir.join(crate::include_reads::SIDECAR),
+        error,
+    })
+}
+
 fn native_dylib_filename() -> &'static str {
     if cfg!(target_os = "macos") {
         "native.dylib"
@@ -994,6 +1002,7 @@ fn native_dylib_filename() -> &'static str {
 pub fn find_module(store: &Path, id: &CrateId<'_>) -> Result<(String, String), ModuleError> {
     let key = module_key(id);
     let dir = store.join("proc-macro/modules").join(&key);
+    verify_includes(&dir)?;
     let dylib_digest = dir.join("dylib-sha256");
     if let Ok(held) = std::fs::read(&dylib_digest) {
         if dir.join(native_dylib_filename()).is_file() {
@@ -1026,6 +1035,7 @@ pub fn read_module_by_key(store: &Path, key: String, name: &str, version: &str) 
     if !is_native && !has_module_digest && !has_wasm_digest {
         return Err(ModuleError::Missing { name: name.to_owned(), version: version.to_owned(), key });
     }
+    verify_includes(&dir)?;
     let read = |file: &str| -> Result<Vec<u8>, ModuleError> {
         let path = dir.join(file);
         std::fs::read(&path).map_err(|error| ModuleError::Io { path, error })

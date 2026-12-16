@@ -5,7 +5,7 @@ use core::fmt::Write as _;
 use blaze_expand::{Delim, Raw, SyntaxExtents, TokenKind, TokenStream, decode_str_literal};
 
 use crate::comptime_patch::{
-    Declined, find_top_level, is_any_ident, is_ident, is_punct, parse_attrs, parse_visibility,
+    Declined, find_top_level, is_any_ident, is_ident, is_pair, is_punct, parse_attrs, parse_visibility,
     quote_str, render_tokens,
 };
 
@@ -245,7 +245,7 @@ fn records_value(stream: &TokenStream<'_>, mut at: usize, end: usize, patch: u32
         at = find_top_level(stream, at + 1, end, &['>']).saturating_add(1);
     }
     while at < end {
-        if is_punct(stream, at, ':') && is_punct(stream, at + 1, ':') {
+        if is_pair(stream, at, ':', ':') {
             at += 2;
         }
         if at >= end || !is_any_ident(stream, at) {
@@ -263,7 +263,7 @@ fn records_value(stream: &TokenStream<'_>, mut at: usize, end: usize, patch: u32
         if at == end {
             break;
         }
-        if !is_punct(stream, at, ':') || !is_punct(stream, at + 1, ':') {
+        if !is_pair(stream, at, ':', ':') {
             return false;
         }
     }
@@ -334,7 +334,7 @@ pub(super) fn passive_function_attr(path: &str) -> bool {
 // Keep the declared output's coercion sites inside the new closure or async block.
 fn return_edge(stream: &TokenStream<'_>, params_end: usize, body: usize) -> String {
     let start = params_end + 1;
-    let ty = if is_punct(stream, start, '-') && is_punct(stream, start + 1, '>') {
+    let ty = if is_pair(stream, start, '-', '>') {
         let end = (start + 2..body).find(|&at| is_ident(stream, at, "where")).unwrap_or(body);
         if is_punct(stream, start + 2, '!') || (start + 2..end).any(|at| is_ident(stream, at, "impl")) {
             return String::new();
@@ -385,7 +385,7 @@ pub(crate) fn plan_instrument(
     }).ok_or(Declined::Shape)?;
     let output = params + 1;
     if output != body && !is_ident(stream, output, "where")
-        && (!is_punct(stream, output, '-') || !is_punct(stream, output + 1, '>')
+        && (!is_pair(stream, output, '-', '>')
             || output + 2 >= body || is_ident(stream, output + 2, "where"))
     {
         return Err(Declined::Shape);

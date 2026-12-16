@@ -10,12 +10,12 @@ use core::ops::Bound;
 
 use blaze_format::cursor::{self, Put as _};
 
-/// A request no client of the pinned bridge sends: a module that is not one, or a bug.
+/// A request outside the bridge protocol supported by this server.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Malformed {
     /// Cut short in the named value.
     Short(&'static str),
-    /// A tag the bridge never writes there.
+    /// A tag the server cannot decode or represent.
     Tag(&'static str, u8),
     /// The handle 0, which no handle is.
     ZeroHandle,
@@ -27,7 +27,7 @@ impl core::fmt::Display for Malformed {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Malformed::Short(what) => write!(f, "a request cut short in {what}, which the pinned bridge never sends"),
-            Malformed::Tag(what, value) => write!(f, "{what} {value}, which the pinned bridge never sends"),
+            Malformed::Tag(what, value) => write!(f, "{what} {value}, which the server does not support"),
             Malformed::ZeroHandle => f.write_str("the handle 0, which no handle is"),
             Malformed::NotUtf8 => f.write_str("a string that is not UTF-8"),
         }

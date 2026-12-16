@@ -416,9 +416,20 @@ impl ScriptRuntime {
         sha256_hex(format!("{}\n{}\n", sha256_hex(binary), self.code_id).as_bytes())
     }
 
+    fn verify_includes(package: &str, program: &Path) -> Result<(), ScriptError> {
+        if let Some(dir) = program.parent() {
+            crate::include_reads::verify_sidecar(dir).map_err(|error| ScriptError {
+                package: package.to_owned(),
+                why: ScriptWhy::Load(format!("{}: {error}", dir.join(crate::include_reads::SIDECAR).display())),
+            })?;
+        }
+        Ok(())
+    }
+
     /// Loads an existing native host binary at `program`, verifying it is not stale Wasm bytecode.
     pub fn load_path(&self, package: &str, program: &Path) -> Result<LoadedScript, ScriptError> {
-        let bytes = fs::read(program).map_err(|error| ScriptError {
+        Self::verify_includes(package, program)?;
+        let bytes = crate::include_reads::read_artifact(program).map_err(|error| ScriptError {
             package: package.to_owned(),
             why: ScriptWhy::Load(format!("{}: {error}", program.display())),
         })?;
@@ -540,6 +551,7 @@ impl ScriptRuntime {
 
     /// Runs `loaded` under pre-computed `base`.
     pub(crate) fn fresh<'a>(&self, loaded: &LoadedScript, script: Arc<Script>, base: ContentId, alloc: Alloc<'a>) -> Result<ScriptRun<'a>, ScriptError> {
+        Self::verify_includes(&script.package, &loaded.program)?;
         let package = script.package.clone();
         let named = |why: ScriptWhy| ScriptError { package: package.clone(), why };
         let limits = script.limits;

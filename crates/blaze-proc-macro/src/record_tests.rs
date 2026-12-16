@@ -894,3 +894,189 @@ fn proc_macro_reuses_caller_sim_io_without_opening_native_worlds() {
         bstd::test::assert_eq!(after_drop.len(), 0);
     }
 }
+
+mod include_reads {
+    use crate::include_reads::{ReadSet, Scope};
+
+    #[test]
+    fn capture_and_replay_use_the_compilers_bytes_and_propagate_errors() {
+        use std::io::{Error, ErrorKind};
+        let mut reads = ReadSet::default();
+        let empty = reads.digest();
+        assert_eq!(empty, blaze_sha256::digest(b"blaze compile-time include reads 1\0BZIR01\0\0\0\0"));
+        let data = b"packed bytes".as_slice();
+        let captured = reads.capture(Scope::Pack, "lib/data", |scope, path| {
+            assert_eq!((scope, path), (Scope::Pack, "lib/data"));
+            Ok(Some(data))
+        }).expect("capture pack slice");
+        assert_eq!(captured, Some(data));
+        reads.capture(Scope::External, "dep/missing", |_, _| Ok(None::<Vec<u8>>)).expect("miss");
+        let key = reads.cache_key(&empty);
+        assert_ne!(key, reads.digest());
+        assert_ne!(key, reads.cache_key(&[0; 32]));
+        assert_ne!(key, ReadSet::default().cache_key(&empty));
+        let error = reads.capture::<Vec<u8>>(Scope::Package, "denied", |_, _| {
+            Err(Error::from(ErrorKind::PermissionDenied))
+        }).expect_err("access failure is not absence");
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(key, reads.cache_key(&empty));
+        reads.verify_with(|scope, _| Ok((scope == Scope::Pack).then(|| blaze_sha256::digest(data))))
+            .expect("same pack and external inputs");
+        assert!(reads.verify_with(|_, _| Ok(None)).is_err());
+        assert!(reads.verify_with(|_, _| Err(Error::from(ErrorKind::PermissionDenied))).is_err());
+    }
+
+    #[test]
+    fn canonical_observations_preserve_scope_absence_and_contents() {
+        let mut reads = ReadSet::default();
+        reads.record(Scope::Package, "src/z", Some(b"\xff")).expect("binary include");
+        reads.record(Scope::Package, "src/a", None).expect("missing");
+        reads.record(Scope::Workspace, "src/a", Some(b"")).expect("empty");
+        let mut reversed = ReadSet::default();
+        reversed.record(Scope::Workspace, "src/a", Some(b"")).expect("empty");
+        for _ in 0..2 {
+            reversed.record(Scope::Package, "src/a", None).expect("same miss");
+            reversed.record(Scope::Package, "src/z", Some(b"\xff")).expect("same bytes");
+        }
+        let wire = reads.encode();
+        assert_eq!(wire, reversed.encode());
+        assert_eq!(reads.digest(), reversed.digest());
+        assert_ne!(reads.digest(), blaze_sha256::digest(&wire));
+        assert_eq!(ReadSet::decode(&wire).expect("canonical manifest"), reads);
+        assert!(reads.record(Scope::Package, "src/z", Some(b"\xfe")).is_err());
+        assert!(reads.record(Scope::Package, "src/z", None).is_err());
+        assert!(reads.record(Scope::Package, "src/a", Some(b"")).is_err());
+
+        let single = |scope, bytes: Option<&[u8]>| {
+            let mut set = ReadSet::default();
+            set.record(scope, "same", bytes).expect("one read");
+            set.digest()
+        };
+        let empty = single(Scope::Package, Some(b""));
+        assert_ne!(empty, single(Scope::Package, None));
+        assert_ne!(empty, single(Scope::Package, Some(b"x")));
+        for scope in [Scope::Workspace, Scope::Pack, Scope::External] {
+            assert_ne!(empty, single(scope, Some(b"")));
+        }
+    }
+
+    #[test]
+    fn decode_refuses_noncanonical_and_unbounded_inputs() {
+        let mut reads = ReadSet::default();
+        for invalid in ["", "/abs", ".", "a/./b", "a//b", "a/", "../x", "a/../../x", "a\0b", "a\\b"] {
+            assert!(reads.record(Scope::Package, invalid, None).is_err(), "{invalid:?}");
+        }
+        reads.record(Scope::Package, "data", Some(b"bytes")).expect("valid path");
+        let wire = reads.encode();
+        assert_eq!(&wire[..6], b"BZIR01");
+        for end in 0..wire.len() {
+            assert!(ReadSet::decode(&wire[..end]).is_err(), "prefix of length {end}");
+        }
+        // Magic, count, scope, path length, path, presence and digest.
+        for offset in [0, 5, 10, 15, 19] {
+            let mut bad = wire.clone();
+            bad[offset] = 0xff;
+            assert!(ReadSet::decode(&bad).is_err(), "bad byte at {offset}");
+        }
+        for offset in [6, 11] {
+            let mut oversized = wire.clone();
+            oversized[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(ReadSet::decode(&oversized).is_err());
+        }
+        let mut traversal = wire.clone();
+        traversal[15..19].copy_from_slice(b"../x");
+        assert!(ReadSet::decode(&traversal).is_err());
+
+        let mut pair = wire.clone();
+        pair.extend_from_slice(&wire[10..]);
+        assert!(ReadSet::decode(&pair).is_err(), "trailing record");
+        pair[6..10].copy_from_slice(&2u32.to_le_bytes());
+        assert!(ReadSet::decode(&pair).is_err(), "duplicate record");
+        pair[15..19].copy_from_slice(b"zzzz");
+        assert!(ReadSet::decode(&pair).is_err(), "out of order");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn module_rechecks_optional_sidecar_and_rejects_nonregular_inputs() {
+        use std::{fs, os::unix::fs::symlink, os::unix::net::UnixListener};
+        use crate::include_reads::{SIDECAR, verify_sidecar};
+        use crate::module::{NATIVE_MODULE_FILE, read_module_by_key, sha256_hex};
+
+        let root = std::env::temp_dir().canonicalize().expect("temp root")
+            .join(format!("bz-ir-{}", std::process::id()));
+        fs::create_dir(&root).expect("private fixture");
+        let dir = root.join("proc-macro/modules/demo");
+        fs::create_dir_all(&dir).expect("module");
+        let input = root.join("data");
+        let missing = root.join("optional");
+        fs::write(&input, b"abc").expect("input");
+        fs::write(dir.join(NATIVE_MODULE_FILE), b"library").expect("library");
+        fs::write(dir.join("module-sha256"), sha256_hex(b"library")).expect("digest");
+        fs::write(dir.join("macros"), "").expect("exports");
+        fs::write(dir.join("decls"), "decls").expect("declarations");
+        let lookup = || read_module_by_key(&root, "demo".to_owned(), "demo", "1");
+        let record = lookup().expect("legacy record");
+        record.module_bytes().expect("legacy load");
+        let sidecar = dir.join(SIDECAR);
+        symlink("missing-manifest", &sidecar).expect("dangling sidecar");
+        assert!(verify_sidecar(&dir).is_err(), "a dangling link is not a legacy record");
+        fs::remove_file(&sidecar).expect("unlink sidecar");
+
+        let mut reads = ReadSet::default();
+        reads.record(Scope::Package, "data", Some(b"abc")).expect("present");
+        reads.record(Scope::Package, "optional", None).expect("absent");
+        reads.verify_at(&root).expect("unchanged");
+        reads.write_sidecar(&dir, |_| Ok(root.clone())).expect("publish");
+        verify_sidecar(&dir).expect("verify");
+        let mut broken = fs::read(dir.join(SIDECAR)).expect("read sidecar");
+        let last = broken.last_mut().expect("seal");
+        *last ^= 1;
+        fs::write(dir.join(SIDECAR), broken).expect("damage seal");
+        assert!(verify_sidecar(&dir).is_err());
+        reads.write_sidecar(&dir, |_| Ok(root.clone())).expect("replace sidecar");
+        lookup().expect("current record").module_bytes().expect("current load");
+
+        fs::write(&input, b"abd").expect("same size mutation");
+        assert!(lookup().is_err());
+        assert!(record.module_bytes().is_err());
+        fs::remove_file(&input).expect("delete");
+        assert!(reads.verify_at(&root).is_err());
+        fs::write(&input, b"abc").expect("restore");
+        fs::write(&missing, b"").expect("create empty");
+        assert!(verify_sidecar(&dir).is_err());
+        fs::remove_file(&missing).expect("remove empty");
+        symlink("absent", &missing).expect("dangling link");
+        assert!(reads.verify_at(&root).is_err());
+        fs::remove_file(&missing).expect("unlink");
+        fs::remove_file(&input).expect("replace");
+        fs::create_dir(&input).expect("directory");
+        assert!(reads.verify_at(&root).is_err());
+        fs::remove_dir(&input).expect("remove directory");
+        let socket = UnixListener::bind(&input).expect("socket");
+        assert!(reads.verify_at(&root).is_err());
+        drop(socket);
+        fs::remove_file(&input).expect("remove socket");
+        fs::write(&input, b"abc").expect("restore");
+        verify_sidecar(&dir).expect("restored");
+        symlink(".", root.join("alias")).expect("intermediate link");
+        let mut alias = ReadSet::default();
+        alias.record(Scope::Package, "alias/data", Some(b"abc")).expect("logical path");
+        assert!(alias.verify_at(&root).is_err(), "matching bytes through a symlink");
+        fs::write(dir.join(SIDECAR), b"truncated").expect("corrupt manifest");
+        assert!(record.module_bytes().is_err());
+        fs::remove_dir_all(&root).expect("remove fixture");
+    }
+}
+
+#[test]
+fn token_of_rejects_noncanonical_flags_and_padding() {
+    assert_eq!(super::token_of([0, 2, 0, 0, 0, 0, 0, 0]), None);
+    assert_eq!(super::token_of([0, 0, 0, 1, 0, 0, 0, 0]), None);
+    assert_eq!(super::token_of([1, 0, 1, 0, b'+', 0, 0, 0]), None);
+    assert_eq!(super::token_of([2, 0, 4, 1, 0, 0, 0, 0]), None);
+    assert_eq!(super::token_of([3, 0, 0, 0, 0, 0, 0, 1]), None);
+    assert_eq!(super::token_of([4, 1, 1, 0, 0, 0, 0, 0]), None);
+    assert!(super::token_of([0, 1, 0, 0, 0, 0, 0, 0]).is_some());
+    assert!(super::token_of([2, 0, 5, 2, 0, 0, 0, 0]).is_some());
+}

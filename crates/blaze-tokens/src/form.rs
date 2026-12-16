@@ -124,6 +124,14 @@ impl Ctx {
     pub fn checked(raw: u32, nodes: usize) -> Option<Ctx> {
         Self::is_in(raw, nodes).then_some(Self::from_raw(raw))
     }
+
+    /// The edition used by blaze-expand's emit_words, including transparent marks.
+    pub(crate) fn edition(self, nodes: &[NodeRow]) -> Edition {
+        match self.node() {
+            Some(index) => nodes[at(index)].edition,
+            None => self.root_edition().expect("a root context is an edition"),
+        }
+    }
 }
 
 /// Which expansion a mark is of.
@@ -334,7 +342,7 @@ blaze_format_core::record! {
 /// The kind of `word` when it is a word [`parser::Tokens::new`] takes and no `EOF`; else what is
 /// wrong with it. Its [`parser::JOINT`], [`parser::FRAGMENT`] and syntax-extension bits are
 /// kept as the writer made them (blaze-expand's `words_of`): they are the parser's.
-pub(crate) fn check_word(word: u32) -> Result<SyntaxKind, &'static str> {
+pub(crate) fn check_word(word: u32, edition: Edition) -> Result<SyntaxKind, &'static str> {
     let fields = word & !(parser::JOINT | parser::FRAGMENT | EXTENSION_BITS);
     match parser::token_word(fields) {
         Err(parser::WordRefused::Kind) => return Err("a word whose kind is no SyntaxKind"),
@@ -368,6 +376,15 @@ pub(crate) fn check_word(word: u32) -> Result<SyntaxKind, &'static str> {
         parser::Edition::Edition2015,
     ).trailing_zeros();
     let contextual = parser::word_kind(fields >> CONTEXTUAL_SHIFT);
+    let expected = match edition {
+        Edition::E2015 => parser::Edition::Edition2015,
+        Edition::E2018 => parser::Edition::Edition2018,
+        Edition::E2021 => parser::Edition::Edition2021,
+        Edition::E2024 => parser::Edition::Edition2024,
+    };
+    if fields != parser::word(kind, contextual, expected) {
+        return Err("the parser word and hygiene context name different editions");
+    }
     if contextual != SyntaxKind::EOF
         && (kind != SyntaxKind::IDENT || !contextual.is_any_identifier())
     {
@@ -424,12 +441,22 @@ pub(crate) fn fits_mark_depth(mut parent: Ctx, earlier: &[NodeRow]) -> bool {
     true
 }
 
-pub(crate) fn check_delimiters(words: &[u32]) -> Result<(), (u32, &'static str)> {
+pub(crate) fn check_delimiters(words: &[u32], groups: &[TokenRange]) -> Result<(), (u32, &'static str)> {
     let mut stack = [0u32; NESTING];
     let mut depth = 0;
+    let mut next = 0;
     for (i, &word) in words.iter().enumerate() {
         let kind = parser::word_kind(word);
         let token = u32::try_from(i).expect("below MAX_TOKENS");
+        // words_range marks the next emitted word after any invisible opener.
+        // Even an empty group marks it, unless the group is at EOF.
+        let first = next;
+        while groups.get(next).is_some_and(|group| group.start == token) {
+            next += 1;
+        }
+        if (word & parser::FRAGMENT != 0) != (first != next) {
+            return Err((token, "the parser fragment bit disagrees with the invisible groups"));
+        }
         if kind.is_l_delimiter() {
             if depth == NESTING {
                 return Err((token, "delimiter nesting exceeds 1024"));
@@ -457,24 +484,57 @@ pub(crate) fn check_delimiters(words: &[u32]) -> Result<(), (u32, &'static str)>
     Ok(())
 }
 
-/// Starts are sorted outer first. Pop completed siblings before testing containment
-/// against the nearest live ancestor, even when the preceding sibling was disjoint.
-pub(crate) fn check_groups(groups: &[TokenRange]) -> Result<(), (u32, &'static str)> {
-    let mut ends = [0u32; NESTING];
+/// Visible delimiters already balance. At each invisible close the visible depth
+/// must be back at its entry value, and no closer may pop below it in between.
+pub(crate) fn check_groups(words: &[u32], groups: &[TokenRange]) -> Result<(), (u32, &'static str)> {
+    if groups.is_empty() {
+        return Ok(());
+    }
+    let mut stack = [(0u32, 0u32); NESTING];
     let mut depth = 0;
-    for (i, group) in groups.iter().enumerate() {
-        while depth != 0 && ends[depth - 1] <= group.start {
+    let mut visible = 0u32;
+    let mut next = 0;
+    for pos in 0..=words.len() {
+        while depth != 0 {
+            let (row, entry) = stack[depth - 1];
+            if at(groups[at(row)].end) != pos {
+                break;
+            }
+            if visible != entry {
+                return Err((row, "an invisible group ends inside a visible delimiter pair"));
+            }
             depth -= 1;
         }
-        let row = u32::try_from(i).expect("group count fits u32");
-        if depth != 0 && group.end > ends[depth - 1] {
-            return Err((row, "an invisible group crosses its parent"));
+        while let Some(group) = groups.get(next) {
+            if at(group.start) != pos {
+                break;
+            }
+            let row = u32::try_from(next).expect("group count fits u32");
+            if depth != 0 && group.end > groups[at(stack[depth - 1].0)].end {
+                return Err((row, "an invisible group crosses its parent"));
+            }
+            if depth == NESTING {
+                return Err((row, "invisible group nesting exceeds 1024"));
+            }
+            if !group.is_empty() {
+                stack[depth] = (row, visible);
+                depth += 1;
+            }
+            next += 1;
         }
-        if depth == NESTING {
-            return Err((row, "invisible group nesting exceeds 1024"));
+        if depth == 0 && next == groups.len() {
+            break;
         }
-        ends[depth] = group.end;
-        depth += 1;
+        let Some(&word) = words.get(pos) else { break };
+        let kind = parser::word_kind(word);
+        if kind.is_l_delimiter() {
+            visible += 1;
+        } else if kind.is_r_delimiter() {
+            visible -= 1;
+            if depth != 0 && visible < stack[depth - 1].1 {
+                return Err((stack[depth - 1].0, "an invisible group closes an outer delimiter"));
+            }
+        }
     }
     Ok(())
 }

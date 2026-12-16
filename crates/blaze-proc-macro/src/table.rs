@@ -315,9 +315,13 @@ fn produced_of<'a>(list: &[u8], answer: &[u8], edition: Edition, alloc: Alloc<'a
 /// One origin run at `c` ([`RUN`]): its length, its tag, its first value and its stride.
 fn run_of(c: &mut Cursor<'_>) -> Result<(u32, u8, u32, u32), Corrupt> {
     let len = c.u32("an origin run")?;
+    // An empty run would bypass origin_of entirely, even with an invalid tag.
+    if len == 0 {
+        return Err(Corrupt("an empty origin run"));
+    }
     let tag = c.u8("an origin run's tag")?;
     let stride = c.u8("an origin run's stride")?;
-    if stride > 1 || c.take(2, "an origin run")? != [0, 0] {
+    if stride > 1 || (len == 1 && stride != 0) || c.take(2, "an origin run")? != [0, 0] {
         return Err(Corrupt("an origin run's stride"));
     }
     Ok((len, tag, c.u32("an origin run's first value")?, u32::from(stride)))
@@ -328,9 +332,47 @@ fn run_origin(tag: u8, first: u32, stride: u32, at: u32) -> Result<TokenOrigin, 
     at.checked_mul(stride).and_then(|step| first.checked_add(step)).and_then(|value| origin_of(tag, value)).ok_or(Corrupt("an origin run's values"))
 }
 
+/// Check the same greedy boundaries when expanding a row and when copying its
+/// encoded tail into a new table. A kept row need not expand each token.
+fn read_runs(
+    c: &mut Cursor<'_>,
+    count: u32,
+    runs: u32,
+    mut visit: impl FnMut(u32, u8, u32, u32) -> Result<(), Corrupt>,
+) -> Result<(), Corrupt> {
+    let mut left = count;
+    let mut previous: Option<(u8, u32, Option<u32>)> = None;
+    for _ in 0..runs {
+        let (len, tag, first, stride) = run_of(c)?;
+        left = left.checked_sub(len).ok_or(Corrupt("origin runs longer than the tokens"))?;
+        if let Some((prior_tag, last, step)) = previous {
+            // For a singleton, either a repeat or a successor sets the stride.
+            let extends = match step {
+                None => first == last || last.checked_add(1) == Some(first),
+                Some(delta) => last.checked_add(delta) == Some(first),
+            };
+            if tag == prior_tag && extends {
+                return Err(Corrupt("a nonmaximal origin run"));
+            }
+        }
+        // Every tag admits a contiguous range starting at zero, and stride is 0 or 1.
+        let last = first.checked_add((len - 1) * stride).ok_or(Corrupt("an origin run's values"))?;
+        origin_of(tag, last).ok_or(Corrupt("an origin run's values"))?;
+        previous = Some((tag, last, (len > 1).then_some(stride)));
+        visit(len, tag, first, stride)?;
+    }
+    if left != 0 {
+        return Err(Corrupt("origin runs shorter than the tokens"));
+    }
+    Ok(())
+}
+
 /// A dense answer's head at `c`: how many tokens, how many origin runs, and the tokens' rows.
 fn dense_head<'b>(c: &mut Cursor<'b>) -> Result<(u32, u32, &'b [u8]), Corrupt> {
     let (count, runs) = (c.u32("the token count")?, c.u32("the origin run count")?);
+    if runs > count || (count != 0 && runs == 0) {
+        return Err(Corrupt("the origin run count"));
+    }
     let rows = (count as usize).checked_mul(blaze_expand::atoms::ROW).ok_or(Corrupt("the token count"))?;
     Ok((count, runs, c.take(rows, "the token rows")?))
 }
@@ -349,18 +391,12 @@ fn dense_produced<'a>(atoms: &Atoms<'_>, list: &[u8], answer: &[u8], edition: Ed
         | AtomsError::CutRow { .. } | AtomsError::TooLarge | AtomsError::Stream(_) => Corrupt("tokens that do not fit a stream"),
     })?;
     let mut out = with alloc = alloc { super::new_produced(tokens, reads) };
-    for _ in 0..runs {
-        let (len, tag, first, stride) = run_of(&mut c)?;
-        if len as usize > count as usize - out.origins.len() {
-            return Err(Corrupt("origin runs longer than the tokens"));
-        }
+    read_runs(&mut c, count, runs, |len, tag, first, stride| {
         for at in 0..len {
             out.origins.push(run_origin(tag, first, stride, at)?);
         }
-    }
-    if out.origins.len() != count as usize {
-        return Err(Corrupt("origin runs shorter than the tokens"));
-    }
+        Ok(())
+    })?;
     tail_of(c, &mut out)?;
     Ok(out)
 }
@@ -378,20 +414,12 @@ fn loosen(atoms: &Atoms<'_>, answer: &[u8]) -> Result<Vec<u8>, Corrupt> {
         out.extend_from_slice(&(text.len() as u32).to_le_bytes());
         out.extend_from_slice(text.as_bytes());
     }
-    let mut tokens = 0u32;
-    for _ in 0..runs {
-        let (len, tag, first, stride) = run_of(&mut c)?;
-        if len > count - tokens {
-            return Err(Corrupt("origin runs longer than the tokens"));
-        }
+    read_runs(&mut c, count, runs, |len, tag, first, stride| {
         for at in 0..len {
             origin_bytes(&mut out, run_origin(tag, first, stride, at)?);
         }
-        tokens += len;
-    }
-    if tokens != count {
-        return Err(Corrupt("origin runs shorter than the tokens"));
-    }
+        Ok(())
+    })?;
     out.extend_from_slice(c.bytes);
     Ok(out)
 }
@@ -509,7 +537,9 @@ fn kept_part<'r>(bytes: &'r [u8], old: Option<&Atoms<'_>>, remap: &mut [u32], bu
         }
         ids.push(*slot);
     }
-    Ok(Part { tokens: count, runs, ids: first_id, tail: Tail::Kept(c.bytes) })
+    let tail = c.bytes;
+    read_runs(&mut c, count, runs, |_, _, _, _| Ok(()))?;
+    Ok(Part { tokens: count, runs, ids: first_id, tail: Tail::Kept(tail) })
 }
 
 /// What valuing a read list found.
@@ -951,6 +981,28 @@ impl CrateResults {
         write_whole(store, &self.krate, &file).map_err(RecordError::Files)?;
         pending.written = pending.rows.len();
         Ok(Kept::Written { rows: u32_at(&file, 8), bytes: file.len() })
+    }
+}
+
+#[test]
+fn dense_origins_require_nonempty_runs_and_canonical_strides() {
+    for (len, stride, valid) in [(0, 0, false), (1, 1, false), (1, 0, true), (2, 1, true)] {
+        let mut bytes = Vec::new();
+        run_into(&mut bytes, (0, 3, len, stride));
+        assert_eq!(run_of(&mut Cursor { bytes: &bytes }).is_ok(), valid);
+    }
+    for (count, runs) in [(0u32, 1u32), (1, 0), (1, 2)] {
+        let mut bytes = count.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&runs.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        assert!(dense_head(&mut Cursor { bytes: &bytes }).is_err());
+    }
+    assert!(run_origin(0, u32::MAX, 1, 1).is_err());
+    for (len, stride, next, valid) in [(1, 0, 3, false), (1, 0, 4, false), (2, 1, 5, false), (2, 0, 4, true), (2, 1, 4, true)] {
+        let mut bytes = Vec::new();
+        run_into(&mut bytes, (0, 3, len, stride));
+        run_into(&mut bytes, (0, next, 1, 0));
+        assert_eq!(read_runs(&mut Cursor { bytes: &bytes }, len + 1, 2, |_, _, _, _| Ok(())).is_ok(), valid);
     }
 }
 

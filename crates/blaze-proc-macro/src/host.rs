@@ -29,7 +29,7 @@ use std::os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _};
 use std::os::windows::ffi::OsStrExt as _;
 use std::{
     ffi::{CStr, CString, c_void},
-    fs::{self, File},
+    fs,
     hash::{Hash as _, Hasher as _},
     io::{self, Read as _},
     panic::{AssertUnwindSafe, catch_unwind},
@@ -603,6 +603,7 @@ impl Runtime {
     /// `dlsym`. A concurrent worker asking for the same key waits up to [`LOAD_DEADLINE`].
     pub fn load(&self, module: &ModuleRecord) -> Result<Arc<Loaded>, RuntimeError> {
         use crate::ShareArc as _;
+        crate::module::verify_includes(&module.dir).map_err(RuntimeError::Wasm)?;
         let (slot, mine) = match self.slots.find(|slot| slot.matches(module)) {
             Some(slot) => (slot, false),
             None => {
@@ -711,11 +712,8 @@ impl Runtime {
 
         let owner = private_dir(&module.dir)?;
         let path = module.module_path();
-        let mut file = File::open(&path).map_err(|error| RuntimeError::Io { path: path.clone(), error })?;
-        let meta = file.metadata().map_err(|error| RuntimeError::Io { path: path.clone(), error })?;
-        if !meta.is_file() {
-            return Err(compile(format!("{} is not a regular file", path.display())));
-        }
+        let (file, meta) = crate::include_reads::open_artifact(&path)
+            .map_err(|error| RuntimeError::Io { path: path.clone(), error })?;
         #[cfg(unix)]
         if meta.mode() & 0o022 != 0 || meta.uid() != owner {
             return Err(RuntimeError::OpenStore { dir: path, mode: meta.mode() & 0o7777 });
@@ -723,6 +721,7 @@ impl Runtime {
         #[cfg(not(unix))]
         let _ = owner;
         let code_bytes = meta.len();
+        let mut file = file.take(code_bytes.saturating_add(1));
 
         // Stream the library file once to verify its SHA-256 against `module.wasm_sha256` before
         // handing it to `dlopen` (Trust rule: never execute unverified bytes).
@@ -740,6 +739,8 @@ impl Runtime {
                 Err(error) => return Err(RuntimeError::Io { path: path.clone(), error }),
             }
         }
+        crate::include_reads::verify_unchanged(&file, &meta)
+            .map_err(|error| RuntimeError::Io { path: path.clone(), error })?;
         drop(file);
         let found = blaze_hex::Hex(&hasher.finish()).to_string();
         if found != module.wasm_sha256 {
