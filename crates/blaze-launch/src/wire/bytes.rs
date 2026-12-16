@@ -112,9 +112,13 @@ mod tests {
             assert!(Down::decode(&item[..cut]).is_err(), "a Bytes cut to {cut} bytes was read");
         }
 
-        let refused = |down: Down<'_>, what: &str| match Down::decode(&item_of(&down)) {
-            Err(WireError::Range { what: said, .. }) => assert_eq!(said, what),
-            other => panic!("{down:?} was not refused by its shape: {other:?}"),
+        let refused = |down: Down<'_>, what: &str| {
+            let item = item_of(&down);
+            let error = Down::decode(&item).expect_err("invalid Bytes shape");
+            let WireError::Range { what: said, .. } = error else {
+                panic!("{down:?} was not refused by its shape: {error:?}");
+            };
+            assert_eq!(said, what);
         };
         refused(Down::Bytes { record: RecordId([1; 32]), at: 0, total: 9, part: &[] }, "an empty part of a record's bytes");
         refused(Down::Bytes { record: RecordId([1; 32]), at: 10, total: 9, part: &[1] }, "a part of a record's bytes that ends past its total");

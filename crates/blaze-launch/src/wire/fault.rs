@@ -153,6 +153,16 @@ impl Around {
     pub fn bytes(&self) -> &[u8] {
         &self.bytes[..usize::from(self.len).min(AROUND)]
     }
+
+    fn check_range(&self, at: usize) -> Result<(), WireError> {
+        if usize::from(self.len) > AROUND {
+            return Err(WireError::Range { at, what: "the code around the pc is at most 32 bytes" });
+        }
+        if self.start.checked_add(u64::from(self.len)).is_none() {
+            return Err(WireError::Range { at, what: "the code around the pc exceeds the address space" });
+        }
+        Ok(())
+    }
 }
 
 /// The most return addresses a fault carries (rule 18: the walk has a cap).
@@ -256,6 +266,21 @@ pub struct Fault {
     pub callers: Option<Callers>,
 }
 
+impl Fault {
+    /// Reject invalid lengths before the bounded accessors can clip them. No item bytes exist yet.
+    pub(super) fn check_for_write(&self) -> Result<(), WireError> {
+        if let Some(code) = &self.code {
+            code.check_range(0)?;
+        }
+        if let Some(callers) = &self.callers {
+            if usize::from(callers.len) > MOST_CALLERS {
+                return Err(WireError::Range { at: 0, what: "a fault carries at most 32 return addresses" });
+            }
+        }
+        Ok(())
+    }
+}
+
 fn write_callers<O: Bytes>(to: &mut Writer<'_, O>, callers: Option<Callers>) {
     let Some(callers) = callers else {
         to.null();
@@ -333,8 +358,11 @@ fn read_around(from: &mut Reader<'_>) -> Result<Option<Around>, WireError> {
     let mut bytes = [0u8; AROUND];
     bytes[..read.len()].copy_from_slice(read);
     from.key("start")?;
+    let start_at = from.at();
     let start = from.uint()?;
-    Ok(Some(Around { start, len: read.len() as u8, bytes }))
+    let code = Around { start, len: read.len() as u8, bytes };
+    code.check_range(start_at)?;
+    Ok(Some(code))
 }
 
 fn write_words<O: Bytes>(to: &mut Writer<'_, O>, words: &[u64]) {

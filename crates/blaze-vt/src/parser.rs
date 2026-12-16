@@ -198,7 +198,18 @@ impl Parser {
                     self.sequence_byte(bytes[i], sink);
                     i += 1;
                 }
-                _ => {
+                State::Escape
+                | State::EscapeIntermediate
+                | State::CsiEntry
+                | State::CsiIntermediate
+                | State::CsiParam
+                | State::CsiIgnore
+                | State::DcsEntry
+                | State::DcsParam
+                | State::DcsIntermediate
+                | State::DcsPassthrough
+                | State::DcsIgnore
+                | State::OscString => {
                     self.sequence_byte(bytes[i], sink);
                     i += 1;
                 }
@@ -227,7 +238,7 @@ impl Parser {
         let cp = u32::from(c);
         if cp <= 0x0F {
             // `cp` is at most 0x0F, so it is the byte.
-            sink.execute(c0_byte(cp));
+            sink.execute(cp.to_le_bytes()[0]);
         } else if cp == 0x1B {
             self.state = State::Escape;
             self.clear();
@@ -238,11 +249,15 @@ impl Parser {
 
     fn sequence_byte(&mut self, b: u8, sink: &mut impl Sink) {
         let (next, act) = transition(self.state, b);
-        if next != self.state {
+        // A C1 SOS, PM or APC starts a fresh string even inside another such
+        // string. Otherwise the two payloads reach the sink as one command.
+        let change = next != self.state
+            || (self.state == State::SosPmApcString && matches!(b, 0x98 | 0x9E | 0x9F));
+        if change {
             self.exit(b, sink);
         }
         self.act(act, b, sink);
-        if next != self.state {
+        if change {
             self.state = next;
             self.enter(b, sink);
         }
@@ -260,7 +275,17 @@ impl Parser {
                 }
             }
             State::SosPmApcString => sink.apc_end(),
-            _ => {}
+            State::Ground
+            | State::Escape
+            | State::EscapeIntermediate
+            | State::CsiEntry
+            | State::CsiIntermediate
+            | State::CsiParam
+            | State::CsiIgnore
+            | State::DcsEntry
+            | State::DcsParam
+            | State::DcsIntermediate
+            | State::DcsIgnore => {}
         }
     }
 
@@ -281,7 +306,14 @@ impl Parser {
                 });
             }
             State::SosPmApcString => sink.apc_start(),
-            _ => {}
+            State::Ground
+            | State::EscapeIntermediate
+            | State::CsiIntermediate
+            | State::CsiParam
+            | State::CsiIgnore
+            | State::DcsParam
+            | State::DcsIntermediate
+            | State::DcsIgnore => {}
         }
     }
 
@@ -371,13 +403,6 @@ impl Parser {
         self.colons = 0;
         self.acc = 0;
         self.acc_started = false;
-    }
-}
-
-fn c0_byte(cp: u32) -> u8 {
-    match u8::try_from(cp) {
-        Ok(b) => b,
-        Err(_) => 0,
     }
 }
 

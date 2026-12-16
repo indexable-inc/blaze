@@ -24,9 +24,8 @@
 //!   many of those inlined callees are currently observed.
 //! - The slot's **effective body** is `optimized` if and only if `optimized.is_some()` and
 //!   `deopt_refs == 0`; otherwise it is `fast`.
-//! - [`Observe::observe`] installs the stub on callee `c`, increments `deopt_refs` on every
-//!   optimized caller that inlined `c`, and retreats any caller transitioning `0 -> 1` back to
-//!   its `fast` body.
+//! - [`Observe::observe`] increments `deopt_refs` on every optimized caller that inlined `c`
+//!   and retreats callers transitioning `0 -> 1` to `fast` before installing the stub on `c`.
 //! - [`Observe::plain`] removes the stub on `c`, decrements `deopt_refs` on those callers, and
 //!   re-promotes any caller transitioning `1 -> 0` back to its `optimized` body.
 //! - [`Observe::publish_optimized`] counts how many of the new record's inlined callees are
@@ -134,7 +133,7 @@ struct Func {
     active: Option<Addr>,
     /// Slice `[inlined_start..inlined_start + inlined_len]` in `Observe::inlined` naming the
     /// unique callees that `optimized` inlined.
-    inlined_start: u32,
+    inlined_start: usize,
     inlined_len: u32,
     /// How many callees in `inlined` are currently observed (`word == Stub { .. }`).
     deopt_refs: u32,
@@ -160,7 +159,7 @@ impl Func {
     const fn desired_body(&self) -> Option<Addr> {
         match (self.optimized, self.deopt_refs) {
             (Some(opt), 0) => Some(opt),
-            _ => self.fast,
+            (None, _) | (Some(_), 1..) => self.fast,
         }
     }
 }
@@ -253,7 +252,7 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
             // A stub stays in the slot: it reads the body word just written.
             Slotword::Stub { .. } if !plant.has(ObservePlant::PublishDropsStub) => {}
             // A plain or lazy slot now names the new body outright.
-            _ => {
+            Slotword::Lazy | Slotword::Body(_) | Slotword::Stub { .. } => {
                 func.word = Slotword::Body(body);
                 out.push(ObserveWrite::Slot { slot, to: Slotword::Body(body) });
             }
@@ -297,16 +296,14 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
         }
         // Append deduplicated inlined callee slots (ignoring self-recursion: observing `slot`
         // itself still goes through `slot`'s own stub at entry).
-        let start = self.inlined.len() as u32;
+        let start = self.inlined.len();
         let mut count = 0u32;
         let mut deopt_refs = 0u32;
         for &callee in inlined_callees {
             if callee == slot {
                 continue;
             }
-            let slice_start = start as usize;
-            let slice_end = slice_start + count as usize;
-            if self.inlined[slice_start..slice_end].contains(&callee) {
+            if self.inlined[start..].contains(&callee) {
                 continue;
             }
             self.ensure_slots(callee.0.saturating_add(1));
@@ -341,7 +338,7 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
         if func.optimized.is_none() || func.inlined_len == 0 {
             return false;
         }
-        let start = func.inlined_start as usize;
+        let start = func.inlined_start;
         let end = start + func.inlined_len as usize;
         self.inlined[start..end].contains(&callee)
     }
@@ -375,9 +372,6 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
             // The body word first: the stub reads it, so it must hold the current body before
             // the slot word points a thread at the stub.
             out.push(ObserveWrite::Body { slot, body });
-            self.funcs[idx].word = stub;
-            out.push(ObserveWrite::Slot { slot, to: stub });
-
             // Newly observed: retreat every optimized caller that inlined `slot` back to fast.
             // Fast path: when no caller has any inlined callees (`self.inlined.is_empty()`),
             // scanning `0..self.funcs.len()` is guaranteed a no-op (prevents O(N^2) pre-arm!).
@@ -400,6 +394,10 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
                     }
                 }
             }
+            // Publish the stub last so a new caller cannot still load an inlining body
+            // after the callee starts being observed.
+            self.funcs[idx].word = stub;
+            out.push(ObserveWrite::Slot { slot, to: stub });
         }
     }
 
@@ -430,11 +428,11 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
                 func.deopt_refs = 0;
                 func.fast
             };
-            if let Some(fast_addr) = fast
-                && self.funcs[caller_idx].active != Some(fast_addr)
-            {
-                self.switch_active(caller, fast_addr, out);
-                retreated = retreated.saturating_add(1);
+            if let Some(fast_addr) = fast {
+                if self.funcs[caller_idx].active != Some(fast_addr) {
+                    self.switch_active(caller, fast_addr, out);
+                    retreated = retreated.saturating_add(1);
+                }
             }
         }
         retreated

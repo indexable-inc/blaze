@@ -19,7 +19,8 @@
 //!   - A frame skipped by an exception / `longjmp` / unwind has `top.caller_sp < caller_sp`
 //!     (strict `<`), so [`ShadowStack::enter`] and [`ShadowStack::leave`] pop and report every
 //!     entry with `entry.caller_sp < sp` as unwound without touching tail calls at `==`.
-//! - **Bounded depth (rule 18):** at [`SHADOW_DEPTH`], [`ShadowStack::enter`] returns
+//! - **Bounded depth and span IDs (rule 18):** at [`SHADOW_DEPTH`] or when the next span ID
+//!   can no longer advance, [`ShadowStack::enter`] returns
 //!   [`EnterOutcome::Overflow`] and increments [`ShadowStack::overflows`] without overwriting
 //!   any saved return address; the trampoline leaves `x30` untouched so the call runs normally.
 //! - **Panic unwinding:** [`ShadowStack::unwind_all`] drains every active entry top-to-bottom
@@ -333,7 +334,9 @@ impl Event {
     ) -> Event {
         let kind = match op {
             IoOp::MutexLock => EventKind::SyncWait as u8,
-            _ => EventKind::Io as u8,
+            IoOp::Open | IoOp::Close | IoOp::Read | IoOp::Write | IoOp::Connect | IoOp::Getenv => {
+                EventKind::Io as u8
+            }
         };
         Event {
             kind,
@@ -446,7 +449,7 @@ impl ShadowEntry {
 pub enum EnterOutcome {
     /// Entry was pushed; the trampoline should replace `x30` with `span_exit`.
     Hooked { span: SpanId, parent: SpanId },
-    /// The shadow stack is at [`SHADOW_DEPTH`]; the trampoline must leave `x30` untouched.
+    /// The stack is full or the span ID counter cannot advance. Leave `x30` untouched.
     Overflow,
 }
 
@@ -527,6 +530,23 @@ impl Default for ShadowStack<NoPlant> {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn exhausted_span_ids_leave_the_last_hook_intact() {
+    let mut stack = ShadowStack::new();
+    stack.next_span = u64::MAX - 1;
+    assert_eq!(
+        stack.enter(Slot(1), 42, 64, 0, |_| {}),
+        EnterOutcome::Hooked { span: SpanId(u64::MAX - 1), parent: SpanId::NONE }
+    );
+    for ts in 1..=2 {
+        assert_eq!(stack.enter(Slot(2), 43, 48, ts, |_| {}), EnterOutcome::Overflow);
+        assert_eq!(stack.overflows(), ts);
+        assert_eq!(stack.depth(), 1);
+    }
+    assert_eq!(stack.leave(64, 3, |_| {}).map(|frame| frame.real_lr), Ok(42));
+}
+
 impl<P: Planted<ShadowPlant>> ShadowStack<P> {
     pub const fn planted(plant: P) -> ShadowStack<P> {
         ShadowStack {
@@ -591,27 +611,27 @@ impl<P: Planted<ShadowPlant>> ShadowStack<P> {
         mut on_unwound: impl FnMut(UnwoundSpan),
     ) -> EnterOutcome {
         self.heal(caller_sp, ts_ns, &mut on_unwound);
-        let parent = self.current_span();
-        if self.len >= SHADOW_DEPTH {
+        let Some(next_span) = self.next_span.checked_add(1) else {
             self.overflows = self.overflows.saturating_add(1);
-            if self.plant.has(ShadowPlant::OverwriteOnFull) {
-                let span = SpanId(self.next_span);
-                if !self.plant.has(ShadowPlant::ReuseSpanId) {
-                    self.next_span = self.next_span.saturating_add(1);
-                }
-                self.entries[SHADOW_DEPTH - 1] =
-                    ShadowEntry { slot, real_lr, caller_sp, start_ns: ts_ns, span, parent };
-                return EnterOutcome::Hooked { span, parent };
-            }
             return EnterOutcome::Overflow;
-        }
+        };
+        let parent = self.current_span();
+        let index = if self.len >= SHADOW_DEPTH {
+            self.overflows = self.overflows.saturating_add(1);
+            if !self.plant.has(ShadowPlant::OverwriteOnFull) {
+                return EnterOutcome::Overflow;
+            }
+            SHADOW_DEPTH - 1
+        } else {
+            self.len
+        };
         let span = SpanId(self.next_span);
         if !self.plant.has(ShadowPlant::ReuseSpanId) {
-            self.next_span = self.next_span.saturating_add(1);
+            self.next_span = next_span;
         }
-        self.entries[self.len] =
+        self.entries[index] =
             ShadowEntry { slot, real_lr, caller_sp, start_ns: ts_ns, span, parent };
-        self.len += 1;
+        self.len = index + 1;
         EnterOutcome::Hooked { span, parent }
     }
 

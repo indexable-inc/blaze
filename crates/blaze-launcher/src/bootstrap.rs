@@ -84,10 +84,13 @@ fn ensure_no_symlink_components(
     rel: &str,
     action: &'static str,
 ) -> Result<PathBuf, DriverError> {
-    if let Ok(meta) = fs::symlink_metadata(home)
-        && meta.file_type().is_symlink()
-    {
-        return Err(DriverError::SymlinkRefused { action });
+    match fs::symlink_metadata(home) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(DriverError::SymlinkRefused { action });
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(detail) => return Err(DriverError::Io { action, detail }),
     }
     let mut current = home.to_path_buf();
     for segment in rel.split('/') {
@@ -224,6 +227,27 @@ fn ensure_owned_staging_dir(
     Ok(())
 }
 
+// No check-then-rename: another publisher can occupy the name between calls.
+// Exclusive rename also works on volumes that cannot create hard links.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_exclusive(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    use blaze_sys::posix::io::CWD;
+    use blaze_sys::posix::proc::{RenameFlags, rename_at_ex};
+
+    let src = CString::new(src.as_os_str().as_bytes())?;
+    let dst = CString::new(dst.as_os_str().as_bytes())?;
+    rename_at_ex(
+        CWD,
+        blaze_sys::Path::new(&src),
+        CWD,
+        blaze_sys::Path::new(&dst),
+        RenameFlags::EXCL,
+    )
+    .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))
+}
+
 fn execute_effect<A: Allocator>(
     home: &Path,
     effect: BootstrapEffect<A>,
@@ -268,31 +292,58 @@ fn execute_effect<A: Allocator>(
                 "promoting verified BLPS segment",
             )?;
             ensure_parent_dir(&dst)?;
-            match fs::rename(&src, &dst) {
-                Ok(()) => sync_parent_dir(&dst)?,
-                Err(rename_err) => {
-                    // Concurrent writer may have already promoted the exact identical segment on
-                    // Windows where replacing a mapped file can fail; verify non-symlink regular
-                    // file AND full BLAKE3 digest before accepting, otherwise fail loudly.
-                    let existing_meta = fs::symlink_metadata(&dst).ok();
-                    let is_real_file = existing_meta
-                        .as_ref()
-                        .is_some_and(|m| m.is_file() && !m.file_type().is_symlink());
-                    let verified_existing = is_real_file
-                        && fs::read(&dst)
-                            .ok()
-                            .and_then(|bytes| check_segment(&bytes).ok())
-                            .is_some_and(|desc| desc.digest == digest);
-                    if verified_existing {
-                        remove_file_if_present(&src)?;
-                    } else {
+            // Store names contain only 64 digest bits. Publish the synced inode
+            // without replacing an occupied name, even if another writer wins.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let published = rename_exclusive(&src, &dst);
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let published = fs::hard_link(&src, &dst);
+            match published {
+                Ok(()) => {
+                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                    remove_file_if_present(&src)?;
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(&dst).map_err(|detail| DriverError::Io {
+                        action: "inspecting occupied BLPS segment path",
+                        detail,
+                    })?;
+                    let staged = fs::metadata(&src).map_err(|detail| DriverError::Io {
+                        action: "reading staged BLPS segment length",
+                        detail,
+                    })?;
+                    if !meta.is_file() || meta.len() != staged.len() {
                         return Err(DriverError::Io {
-                            action: "promoting verified BLPS segment into store",
-                            detail: rename_err,
+                            action: "occupied BLPS path is not a regular file of the expected length",
+                            detail: err,
                         });
                     }
+                    let bytes = fs::read(&dst).map_err(|detail| DriverError::Io {
+                        action: "reading occupied BLPS segment",
+                        detail,
+                    })?;
+                    let existing = check_segment(&bytes).map_err(|why| {
+                        DriverError::Core(BootstrapError::Bundle(
+                            blaze_remote::store_bundle::StoreBundleError::Segment(why),
+                        ))
+                    })?;
+                    if existing.digest != digest {
+                        return Err(DriverError::Core(BootstrapError::DuplicateSegmentId {
+                            segment_id: crate::bootstrap_stream::segment_id_of(digest),
+                            first: existing.digest,
+                            second: digest,
+                        }));
+                    }
+                    remove_file_if_present(&src)?;
+                }
+                Err(detail) => {
+                    return Err(DriverError::Io {
+                        action: "publishing verified BLPS segment into store",
+                        detail,
+                    });
                 }
             }
+            sync_parent_dir(&dst)?;
         }
         BootstrapEffect::WriteStagedReleaseFile { staged_path, bytes } => {
             let dst = ensure_no_symlink_components(
@@ -338,19 +389,24 @@ fn execute_effect<A: Allocator>(
                     verify_existing_release_matches(&src, &dst)?;
                     remove_dir_if_present(&src)?;
                 }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => match fs::rename(&src, &dst) {
-                    Ok(()) => sync_parent_dir(&dst)?,
-                    Err(rename_err) => {
-                        if verify_existing_release_matches(&src, &dst).is_ok() {
-                            remove_dir_if_present(&src)?;
-                        } else {
-                            return Err(DriverError::Io {
-                                action: "promoting immutable release directory",
-                                detail: rename_err,
-                            });
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    let promoted = rename_exclusive(&src, &dst);
+                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                    let promoted = fs::rename(&src, &dst);
+                    if let Err(rename_err) = promoted {
+                        match verify_existing_release_matches(&src, &dst) {
+                            Ok(()) => remove_dir_if_present(&src)?,
+                            Err(DriverError::Io { detail, .. }) if detail.kind() == io::ErrorKind::NotFound => {
+                                return Err(DriverError::Io {
+                                    action: "promoting immutable release directory",
+                                    detail: rename_err,
+                                });
+                            }
+                            Err(err) => return Err(err),
                         }
                     }
-                },
+                }
                 Err(detail) => {
                     return Err(DriverError::Io {
                         action: "inspecting release destination",
@@ -358,6 +414,8 @@ fn execute_effect<A: Allocator>(
                     });
                 }
             }
+            owned.staging_dir_created = false;
+            sync_parent_dir(&dst)?;
         }
         BootstrapEffect::FlipCurrentPointer {
             temp_pointer_path,
@@ -401,6 +459,7 @@ fn execute_effect<A: Allocator>(
                 action: "flipping current-release pointer",
                 detail,
             })?;
+            owned.temp_pointer_created = false;
             sync_parent_dir(&cur)?;
         }
         BootstrapEffect::RemoveStagingDir { staging_dir } => {
@@ -716,6 +775,20 @@ mod tests {
         assert_eq!(r2.segments_written, 0);
         assert_eq!(r2.segments_reused, 2);
         assert_eq!(r2.bytes_written, 0);
+
+        // An occupied store name must never be overwritten during publication.
+        let occupied = TempHome::new("occupied");
+        let path = occupied.0.join(p1.as_str());
+        fs::create_dir_all(path.parent().expect("store directory")).expect("create store");
+        fs::write(&path, seg2.as_slice()).expect("occupy segment path");
+        let occupied_args = BootstrapArgs {
+            expected_digest: ExpectedDigest::Both { blake3: summary.digest, sha256 },
+            home: ValidatedHome::try_new(occupied.0.to_str().expect("utf8"), alloc).expect("home"),
+            limits: StoreBundleLimits::DEFAULT,
+        };
+        assert!(run_bootstrap_reader(&occupied_args, bundle.as_slice(), alloc).is_err());
+        assert_eq!(fs::read(&path).expect("original segment").as_slice(), seg2.as_slice());
+        assert!(!occupied.0.join(RELEASE_CURRENT_REL).exists());
 
         // 3. Corrupted stream into a second fresh home fails loudly, leaves no current pointer,
         // and cleans up all private staging dirs!

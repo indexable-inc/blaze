@@ -21,7 +21,7 @@ use std::{
     io::Read as _,
     os::{
         fd::AsRawFd as _,
-        unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
+        unix::fs::{FileTypeExt as _, OpenOptionsExt as _, PermissionsExt as _},
     },
 };
 use std::{
@@ -72,13 +72,20 @@ pub fn pkg_config(subject: &str) -> bool {
 
 /// Content digest of a fact-shim reply `(code, stdout, stderr)`.
 pub fn reply_digest(code: i32, stdout: &[u8], stderr: &[u8]) -> ContentId {
+    // Keep v1 receipts byte-identical. Saturating either delimiter would
+    // make distinct stdout/stderr splits share the same hash input.
+    if stdout.len() > u32::MAX as usize || stderr.len() > u32::MAX as usize {
+        let mut hash = blaze_ids::Hasher::new("blaze build-script spawn reply wide 1");
+        hash.update(&code.to_le_bytes());
+        for part in [stdout, stderr] {
+            hash.update(&(part.len() as u64).to_le_bytes()).update(part);
+        }
+        return hash.finish();
+    }
     let mut hash = blaze_ids::Hasher::new(blaze_build_script::c_tasks_probe::REPLY_DOMAIN);
     hash.update(&code.to_le_bytes());
     for part in [stdout, stderr] {
-        let len = match u32::try_from(part.len()) {
-            Ok(n) => n,
-            Err(_) => u32::MAX,
-        };
+        let len = part.len() as u32;
         hash.update(&len.to_le_bytes()).update(part);
     }
     hash.finish()
@@ -100,18 +107,28 @@ pub fn make_fifo_path(path: &str) -> io::Result<()> {
     let cstr = std::ffi::CString::new(path.as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     make_fifo(blaze_sys::Path::new(&cstr), 0o600)
         .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    if let Err(cause) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+        if let Err(cleanup) = std::fs::remove_file(path) {
+            return Err(io::Error::new(cause.kind(), format!("setting FIFO permissions: {cause}, removing {path}: {cleanup}")));
+        }
+        return Err(cause);
+    }
+    Ok(())
 }
 
 /// Opens a POSIX FIFO `O_RDWR | O_NONBLOCK`.
 #[cfg(unix)]
 pub fn open_fifo_rw_nonblock(path: &str) -> io::Result<std::fs::File> {
-    let nonblock = OpenFlags::NONBLOCK.bits() as core::ffi::c_int;
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(nonblock)
-        .open(path)
+    open_fifo(Path::new(path), std::fs::OpenOptions::new().read(true).write(true))
+}
+
+#[cfg(unix)]
+fn open_fifo(path: &Path, options: &mut std::fs::OpenOptions) -> io::Result<std::fs::File> {
+    let file = options.custom_flags(OpenFlags::NONBLOCK.bits() as core::ffi::c_int).open(path)?;
+    if !file.metadata()?.file_type().is_fifo() {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    Ok(file)
 }
 
 /// Probe input retained while the parent decodes and answers the request.
@@ -145,20 +162,36 @@ pub fn read_file_bounded<'a>(path: &Path, alloc: Alloc<'a>) -> io::Result<ProbeB
 }
 
 fn open_regular(path: &Path) -> io::Result<std::fs::File> {
-    let file = std::fs::File::open(path)?;
+    open_regular_with(path, std::fs::OpenOptions::new().read(true))
+}
+
+fn open_regular_with(path: &Path, options: &mut std::fs::OpenOptions) -> io::Result<std::fs::File> {
+    // A blocking open on a FIFO would never reach the regular-file check.
+    #[cfg(unix)]
+    options.custom_flags(OpenFlags::NONBLOCK.bits() as core::ffi::c_int);
+    let file = options.open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
     Ok(file)
 }
 
+fn read_regular(path: &Path) -> io::Result<std::vec::Vec<u8>> {
+    let mut file = open_regular(path)?;
+    let mut bytes = std::vec::Vec::new();
+    io::Read::read_to_end(&mut file, &mut bytes)?;
+    Ok(bytes)
+}
+
 fn read_bounded(mut reader: impl io::Read, mut remaining: usize, mut append: impl FnMut(&[u8])) -> io::Result<()> {
     let mut buf = [0u8; 8192];
     loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            return Ok(());
-        }
+        let n = match reader.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         remaining = remaining.checked_sub(n).ok_or(io::ErrorKind::InvalidData)?;
         append(&buf[..n]);
     }
@@ -177,13 +210,12 @@ fn join_parts(parts: &[&str], out: &mut CapString) using alloc: Alloc<'_> {
 }
 
 #[cfg(unix)]
-fn stdout_is_read() -> bool {
+fn stdout_is_read() -> io::Result<bool> {
     const S_IFMT: u32 = 0o170000;
     const S_IFCHR: u32 = 0o020000;
-    match stat_fd(Fd::new(1)) {
-        Ok(st) => (u32::from(st.st_mode) & S_IFMT) != S_IFCHR,
-        Err(_) => true,
-    }
+    let st = stat_fd(Fd::new(1))
+        .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
+    Ok((u32::from(st.st_mode) & S_IFMT) != S_IFCHR)
 }
 
 /// Typed failure reading or decoding `<folder>/rpc/ready`.
@@ -215,7 +247,7 @@ impl core::fmt::Display for RpcReadyError {
 /// `Ok(None)` when dynamic probe RPC is not enabled for this run.
 pub fn load_rpc_ready(folder: &Path) -> Result<Option<RpcReady>, RpcReadyError> {
     let path = folder.join(RPC_DIR).join(RPC_READY_FILE);
-    match std::fs::read(&path) {
+    match read_regular(&path) {
         Ok(bytes) => fact_shim::decode_rpc_ready(&bytes)
             .map(Some)
             .map_err(|source| RpcReadyError::Decode { path, source }),
@@ -228,25 +260,25 @@ pub fn load_rpc_ready(folder: &Path) -> Result<Option<RpcReady>, RpcReadyError> 
 fn collect_probe_env<'s>(
     snippet: &'s [u8],
     env_pairs: &mut CapVec<(&'s str, std::string::String)>,
-) using alloc: Alloc<'_> {
-    if let Ok(bootstrap) = std::env::var("RUSTC_BOOTSTRAP") {
-        env_pairs.push(("RUSTC_BOOTSTRAP", bootstrap));
-    }
-    let names = if snippet.is_empty() { None } else { probe_check::needed_env_names(snippet) };
-    if let Some(names) = names {
-        for &name in names.iter() {
-            if env_pairs.len() >= MAX_RPC_ENV {
-                break;
+) -> Result<(), std::string::String> using alloc: Alloc<'_> {
+    let Some(names) = probe_check::needed_env_names(snippet) else {
+        return Err(format!("probe exceeds {} quoted names", probe_check::MOST_NAMES));
+    };
+    let bootstrap: &'s str = "RUSTC_BOOTSTRAP";
+    for name in core::iter::once(bootstrap).chain(names.iter().copied().filter(|name| *name != bootstrap)) {
+        match std::env::var(name) {
+            Ok(value) => {
+                if env_pairs.len() >= MAX_RPC_ENV {
+                    return Err(format!("probe exceeds {MAX_RPC_ENV} environment variables"));
+                }
+                env_pairs.push((name, value));
             }
-            if name == "RUSTC_BOOTSTRAP" {
-                continue;
-            }
-            if let Ok(val) = std::env::var(name) {
-                env_pairs.push((name, val));
-            }
+            Err(std::env::VarError::NotPresent) => {}
+            Err(std::env::VarError::NotUnicode(_)) => return Err(format!("{name} is not UTF-8")),
         }
     }
     env_pairs.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    Ok(())
 }
 
 /// Sends one `rustc` probe request from a confined `blaze-fact-shim` child to the parent
@@ -280,14 +312,20 @@ pub fn rpc_ask_rustc_probe<'a>(
     let mut req_bytes = GuardedVec::new_in(alloc);
     with alloc = alloc {
         let mut env_owned = LinearGuard::new(CapVec::new(), |pairs| pairs.drop_with(alloc));
-        collect_probe_env(snippet, &mut env_owned);
+        if let Err(why) = collect_probe_env(snippet, &mut env_owned) {
+            return fail(&why);
+        }
+        let stdout_read = match stdout_is_read() {
+            Ok(read) => read,
+            Err(e) => return fail(&format!("inspecting stdout: {e}")),
+        };
         let mut env_refs = LinearGuard::new(CapVec::with_capacity(env_owned.len()), |pairs| pairs.drop_with(alloc));
         for (k, v) in env_owned.iter() {
             env_refs.push((*k, v.as_str()));
         }
         if let Err(e) = fact_shim::encode_probe_rpc_request(
             &ready.token,
-            stdout_is_read(),
+            stdout_read,
             args,
             env_refs.as_slice(),
             snippet,
@@ -297,8 +335,13 @@ pub fn rpc_ask_rustc_probe<'a>(
         }
     }
 
-    let cleanup = |p: &Path| {
-        if std::fs::remove_file(p).is_err() {}
+    let cleanup_on_failure = |p: &Path| {
+        if let Err(e) = std::fs::remove_file(p) {
+            // The parent also removes requests after reading them.
+            if e.kind() != io::ErrorKind::NotFound {
+                let _ = writeln!(io::stderr(), "{SHIM_NAME}: removing {}: {e}", p.display());
+            }
+        }
     };
 
     // Reserve a unique request id via O_CREAT|O_EXCL so concurrent shims never collide.
@@ -311,7 +354,7 @@ pub fn rpc_ask_rustc_probe<'a>(
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut f) => {
                 if let Err(e) = f.write_all(req_bytes.as_slice()) {
-                    cleanup(&path);
+                    cleanup_on_failure(&path);
                     return fail(&format!("writing {}: {e}", path.display()));
                 }
                 req_path = path;
@@ -330,49 +373,45 @@ pub fn rpc_ask_rustc_probe<'a>(
     let reply_fifo_str = match reply_fifo_path.to_str() {
         Some(s) => s,
         None => {
-            cleanup(&req_path);
+            cleanup_on_failure(&req_path);
             return fail("reply FIFO path is not UTF-8");
         }
     };
     if let Err(e) = make_fifo_path(reply_fifo_str) {
-        cleanup(&req_path);
+        cleanup_on_failure(&req_path);
         return fail(&format!("creating reply FIFO {reply_fifo_str}: {e}"));
     }
+    let cleanup = || {
+        cleanup_on_failure(&reply_fifo_path);
+        cleanup_on_failure(&req_path);
+    };
     // Open reply FIFO O_RDWR|O_NONBLOCK BEFORE ringing the parent doorbell so:
     // (1) parent's O_WRONLY|O_NONBLOCK open never races with ENXIO, and
     // (2) macOS/BSD poll(POLLIN) never returns spurious POLLHUP while waiting for the parent.
     let mut reply_fifo = match open_fifo_rw_nonblock(reply_fifo_str) {
         Ok(f) => f,
         Err(e) => {
-            cleanup(&reply_fifo_path);
-            cleanup(&req_path);
+            cleanup();
             return fail(&format!("opening reply FIFO {reply_fifo_str}: {e}"));
         }
     };
 
     let mut doorbell = GuardedVec::new_in(alloc);
     if let Err(e) = fact_shim::encode_rpc_doorbell(&ready.token, &id, &mut doorbell) {
-        cleanup(&reply_fifo_path);
-        cleanup(&req_path);
+        cleanup();
         return fail(&format!("encoding doorbell: {e}"));
     }
     let req_fifo_path = rpc_dir.join(RPC_REQ_FIFO);
-    let nonblock = OpenFlags::NONBLOCK.bits() as core::ffi::c_int;
-    let ring = std::fs::OpenOptions::new()
-        .write(true)
-        .custom_flags(nonblock)
-        .open(&req_fifo_path)
-        .and_then(|mut f| f.write(doorbell.as_slice()));
+    let ring = open_fifo(&req_fifo_path, std::fs::OpenOptions::new().write(true))
+        .and_then(|mut f| write_record(&mut f, doorbell.as_slice()));
     match ring {
         Ok(n) if n == doorbell.len() => {}
         Ok(_) => {
-            cleanup(&reply_fifo_path);
-            cleanup(&req_path);
+            cleanup();
             return fail("short write to probe RPC doorbell FIFO");
         }
         Err(e) => {
-            cleanup(&reply_fifo_path);
-            cleanup(&req_path);
+            cleanup();
             return fail(&format!("ringing {}: {e}", req_fifo_path.display()));
         }
     }
@@ -388,8 +427,7 @@ pub fn rpc_ask_rustc_probe<'a>(
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
-                cleanup(&reply_fifo_path);
-                cleanup(&req_path);
+                cleanup();
                 return fail(&format!("reading reply FIFO: {e}"));
             }
         }
@@ -397,28 +435,31 @@ pub fn rpc_ask_rustc_probe<'a>(
         match readable("blaze-fact-shim waiting for parent probe RPC reply", &mut fds, Some(deadline), &clock) {
             Ok(Waited::Ready(_)) => continue,
             Ok(Waited::Deadline) => {
-                cleanup(&reply_fifo_path);
-                cleanup(&req_path);
+                cleanup();
                 return fail(&format!("timed out after {} ms waiting for parent ProbeChecker", timeout.as_millis()));
             }
             Err(e) => {
-                cleanup(&reply_fifo_path);
-                cleanup(&req_path);
+                cleanup();
                 return fail(&format!("waiting on reply FIFO: {e}"));
             }
         }
     }
     drop(reply_fifo);
-    cleanup(&reply_fifo_path);
-
     let res_path = rpc_dir.join(format!("a-{id}.res"));
+    if let Err(e) = std::fs::remove_file(&reply_fifo_path) {
+        cleanup_on_failure(&res_path);
+        return fail(&format!("removing reply FIFO {reply_fifo_str}: {e}"));
+    }
     let mut res_bytes = LinearGuard::new(CapVec::new(), |bytes| bytes.drop_with(alloc));
     let read = open_regular(&res_path).and_then(|file| {
         with alloc = alloc { read_probe(file, MAX_RPC_RES_BYTES, &mut res_bytes) }
     });
-    cleanup(&res_path);
     if let Err(e) = read {
+        cleanup_on_failure(&res_path);
         return fail(&format!("reading {}: {e}", res_path.display()));
+    }
+    if let Err(e) = std::fs::remove_file(&res_path) {
+        return fail(&format!("removing {}: {e}", res_path.display()));
     }
     let resp = match fact_shim::decode_probe_rpc_response(res_bytes.as_slice()) {
         Ok(resp) => resp,
@@ -426,13 +467,16 @@ pub fn rpc_ask_rustc_probe<'a>(
     };
     let stdout = match core::str::from_utf8(resp.stdout) {
         Ok(s) => GuardedString::from_str_in(s, alloc),
-        Err(_) => GuardedString::from_str_in(&std::string::String::from_utf8_lossy(resp.stdout), alloc),
+        Err(e) => return fail(&format!("decoding probe stdout: {e}")),
     };
     let stderr = match core::str::from_utf8(resp.stderr) {
         Ok(s) => GuardedString::from_str_in(s, alloc),
-        Err(_) => GuardedString::from_str_in(&std::string::String::from_utf8_lossy(resp.stderr), alloc),
+        Err(e) => return fail(&format!("decoding probe stderr: {e}")),
     };
     let subject = if resp.answered {
+        if reply_digest(resp.code, resp.stdout, resp.stderr).0 != resp.digest {
+            return fail("probe response does not match its receipt digest");
+        }
         let mut key_hex_buf = [0u8; 64];
         let mut dig_hex_buf = [0u8; 64];
         let key_hex = blaze_hex::encode_array_str(&resp.probe_key, &mut key_hex_buf);
@@ -506,7 +550,7 @@ pub fn shim_main(heap: &Heap) -> i32 {
         say_err("", text.as_str())
     };
     let pins_path = folder.join(PINS_FILE);
-    let pins_bytes = match std::fs::read(&pins_path) {
+    let pins_bytes = match read_regular(&pins_path) {
         Ok(bytes) => bytes,
         Err(e) => return say_err(&pins_path.to_string_lossy(), &e.to_string()),
     };
@@ -522,7 +566,7 @@ pub fn shim_main(heap: &Heap) -> i32 {
         match probe_ask::classify(&args, alloc) {
             Ok(Ask::Compile(compile)) => {
                 let probes_path = folder.join(PROBES_FILE);
-                let probes_bytes = match std::fs::read(&probes_path) {
+                let probes_bytes = match read_regular(&probes_path) {
                     Ok(bytes) => bytes,
                     Err(e) => return say_err(&probes_path.to_string_lossy(), &e.to_string()),
                 };
@@ -598,17 +642,30 @@ pub fn shim_main(heap: &Heap) -> i32 {
     fact_shim::log_entry(&reply, &mut entry);
     let log = folder.join(LOG_DIR).join(LOG_FILE);
     // One write of a whole entry with O_APPEND: entries of concurrent questions never mix.
-    let logged = std::fs::OpenOptions::new().append(true).open(&log).and_then(|mut file| file.write(&entry));
+    let logged = open_regular_with(&log, std::fs::OpenOptions::new().append(true))
+        .and_then(|mut file| write_record(&mut file, &entry));
     if matches!(logged, Ok(written) if written != entry.len()) {
         return say_refused("short write to the native fact receipt log");
     }
     if let Err(e) = logged {
         return say_refused(&format!("`{argv0}`: its log {}: {e}", log.display()));
     }
-    if printed.is_err() {
-        return REFUSED_CODE;
+    if let Err(e) = printed {
+        return say_err("printing reply", &e.to_string());
     }
     reply.code
+}
+
+// Retry only when no bytes were written. A second write after partial
+// progress could interleave this record with another shim's record.
+fn write_record(writer: &mut impl io::Write, record: &[u8]) -> io::Result<usize> {
+    loop {
+        match writer.write(record) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(n) => return Ok(n),
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn say_refused(why: &str) -> i32 {
@@ -619,6 +676,27 @@ fn say_refused(why: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_read_preserves_the_remaining_budget() {
+        struct Input(u8);
+        impl io::Read for Input {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 | 3 => {
+                        buf[0] = self.0;
+                        Ok(1)
+                    }
+                    2 => Err(io::Error::from(io::ErrorKind::Interrupted)),
+                    _ => Ok(0),
+                }
+            }
+        }
+        let mut bytes = std::vec::Vec::new();
+        read_bounded(Input(0), 2, |chunk| bytes.extend_from_slice(chunk)).expect("interrupted read");
+        assert_eq!(bytes.as_slice(), &[1, 3]);
+    }
 
     #[test]
     fn bounded_reader_refuses_before_appending_an_over_limit_chunk() {

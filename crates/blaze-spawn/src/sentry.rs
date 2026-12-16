@@ -165,7 +165,7 @@ pub enum SentryErrno {
 }
 
 impl SentryErrno {
-    fn to_u16(self) -> u16 {
+    pub(crate) fn to_u16(self) -> u16 {
         match self {
             SentryErrno::EPERM => 1,
             SentryErrno::ENOENT => 2,
@@ -482,6 +482,18 @@ impl HypervisorMemoryPolicy {
         if end > self.machine.memory {
             return Err(MemoryPolicyError::ExceedsMachineMemory {
                 end,
+                limit: self.machine.memory,
+            });
+        }
+        let Some(backing_end) = req.backing_offset.checked_add(req.size_bytes) else {
+            return Err(MemoryPolicyError::AddressOverflow {
+                addr: req.backing_offset,
+                size: req.size_bytes,
+            });
+        };
+        if backing_end > self.machine.memory {
+            return Err(MemoryPolicyError::ExceedsMachineMemory {
+                end: backing_end,
                 limit: self.machine.memory,
             });
         }
@@ -1399,7 +1411,7 @@ struct OpenFdEntry<'a> {
     fd: VirtualFd,
     path: GuardedString<'a>,
     mount: MountRoot,
-    writable: bool,
+    write_offset: Option<usize>,
 }
 
 /// Unified `#![no_std]` `#![forbid(unsafe_code)]` `#![blaze::sans_io]` deterministic Sentry core.
@@ -1462,7 +1474,10 @@ impl<'a> DeterministicSentry<'a> {
             }
             env.push((GuardedString::from_str(name), GuardedString::from_str(val)));
         }
-        env.as_mut_slice().sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+        // Resolve duplicate keys deterministically even when the host order varies.
+        env.as_mut_slice().sort_unstable_by(|a, b| {
+            a.0.as_str().cmp(b.0.as_str()).then_with(|| a.1.as_str().cmp(b.1.as_str()))
+        });
         env.dedup_by(|a, b| a.0.as_str() == b.0.as_str());
         for (fixed_name, fixed_val) in sentry_fixed_env() {
             match env.as_slice().binary_search_by(|(k, _)| k.as_str().cmp(fixed_name)) {
@@ -1500,11 +1515,11 @@ impl<'a> DeterministicSentry<'a> {
                 MountRoot::Out => &mut out_raw,
                 MountRoot::Tmp => &mut tmp_raw,
             };
+            // Reserve the leaf after counting all synthesized directories.
+            push_parent_dirs(resolved.canonical.as_str(), resolved.mount.prefix(), target)?;
             if target.len() >= MAX_VFS_ENTRIES {
                 return Err(SentryInitError::TooManyMountEntries);
             }
-            // Synthesize intermediate parent directories up to the mount root.
-            push_parent_dirs(resolved.canonical.as_str(), resolved.mount.prefix(), target)?;
             let bytes = match entry.kind {
                 VirtualNodeKind::File => GuardedVec::from_slice(entry.bytes),
                 VirtualNodeKind::Dir => GuardedVec::new(),
@@ -1729,10 +1744,12 @@ impl<'a> DeterministicSentry<'a> {
                 h.part(rand_bytes.as_slice());
                 let digest = h.finish();
                 let output_tokens = GuardedVec::from_slice(&digest.0);
-                let _ = self.dispatch_trap(TrapEvent::WriteFile {
+                if let TrapReply::Errno(errno) = self.dispatch_trap(TrapEvent::WriteFile {
                     path: "/out/macro_tokens.bin",
                     data: output_tokens.as_slice(),
-                });
+                }) {
+                    return GuestRpcMsg::Error { call_id: req.call_id, errno };
+                }
                 let read_log_digest = self.read_log.digest();
                 let output_digest = self.output_digest(self.alloc);
                 GuestRpcMsg::MacroExpandReply {
@@ -1768,10 +1785,12 @@ impl<'a> DeterministicSentry<'a> {
                 let digest = h.finish();
                 let stdout = GuardedVec::from_slice(&digest.0);
                 let stderr = GuardedVec::new();
-                let _ = self.dispatch_trap(TrapEvent::WriteFile {
+                if let TrapReply::Errno(errno) = self.dispatch_trap(TrapEvent::WriteFile {
                     path: "/out/tool_stdout.bin",
                     data: stdout.as_slice(),
-                });
+                }) {
+                    return GuestRpcMsg::Error { call_id: req.call_id, errno };
+                }
                 let read_log_digest = self.read_log.digest();
                 let output_digest = self.output_digest(self.alloc);
                 GuestRpcMsg::SpawnToolReply {
@@ -1860,7 +1879,9 @@ impl<'a> DeterministicSentry<'a> {
                     return TrapReply::Errno(SentryErrno::EACCES);
                 }
                 if errno == SentryErrno::ENOENT {
-                    let _ = self.read_log.record_miss(raw_path);
+                    if let Err(e) = self.read_log.record_miss(raw_path) {
+                        return TrapReply::Errno(e);
+                    }
                 } else {
                     self.refusal_count = self.refusal_count.saturating_add(1);
                 }
@@ -1881,13 +1902,13 @@ impl<'a> DeterministicSentry<'a> {
             if resolved.canonical.as_str() == resolved.mount.prefix() {
                 return TrapReply::Errno(SentryErrno::EISDIR);
             }
-            let inode = match self.upsert_writable_file(
+            let (inode, size) = match self.upsert_writable_file(
                 resolved.mount,
                 resolved.canonical.as_str(),
                 &[],
                 matches!(mode, OpenMode::WriteTruncate),
             ) {
-                Ok(ino) => ino,
+                Ok(metadata) => metadata,
                 Err(errno) => return TrapReply::Errno(errno),
             };
             let fd = self.alloc_fd(resolved.canonical, resolved.mount, true);
@@ -1895,14 +1916,16 @@ impl<'a> DeterministicSentry<'a> {
                 fd,
                 inode,
                 kind: VirtualNodeKind::File,
-                size: 0,
+                size,
                 content: None,
             };
         }
 
         // Read-only open.
         if resolved.canonical.as_str() == resolved.mount.prefix() {
-            let _ = self.read_log.record_read(resolved.canonical.as_str(), dir_digest());
+            if let Err(e) = self.read_log.record_read(resolved.canonical.as_str(), dir_digest()) {
+                return TrapReply::Errno(e);
+            }
             let fd = self.alloc_fd(resolved.canonical, resolved.mount, false);
             return TrapReply::Opened {
                 fd,
@@ -1916,7 +1939,9 @@ impl<'a> DeterministicSentry<'a> {
         let Some((inode, kind, bytes)) =
             self.lookup_node_snapshot(resolved.mount, resolved.canonical.as_str())
         else {
-            let _ = self.read_log.record_miss(resolved.canonical.as_str());
+            if let Err(e) = self.read_log.record_miss(resolved.canonical.as_str()) {
+                return TrapReply::Errno(e);
+            }
             return TrapReply::Errno(SentryErrno::ENOENT);
         };
 
@@ -1924,7 +1949,9 @@ impl<'a> DeterministicSentry<'a> {
             VirtualNodeKind::File => file_digest(bytes.as_slice()),
             VirtualNodeKind::Dir => dir_digest(),
         };
-        let _ = self.read_log.record_read(resolved.canonical.as_str(), digest);
+        if let Err(e) = self.read_log.record_read(resolved.canonical.as_str(), digest) {
+            return TrapReply::Errno(e);
+        }
         let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         let content = match kind {
             VirtualNodeKind::File => Some(bytes),
@@ -1950,7 +1977,7 @@ impl<'a> DeterministicSentry<'a> {
             return TrapReply::Errno(SentryErrno::EISDIR);
         }
         match self.upsert_writable_file(resolved.mount, resolved.canonical.as_str(), data, true) {
-            Ok(inode) => TrapReply::WrittenBytes {
+            Ok((inode, _)) => TrapReply::WrittenBytes {
                 bytes_written: u64::try_from(data.len()).unwrap_or(u64::MAX),
                 inode,
             },
@@ -1958,22 +1985,36 @@ impl<'a> DeterministicSentry<'a> {
         }
     }
 
-    fn handle_write_fd(&mut self, fd: VirtualFd, data: &[u8]) -> TrapReply<'a> using alloc: Alloc<'a> {
-        let Some(idx) = self.open_fds.iter().position(|entry| entry.fd == fd) else {
+    fn handle_write_fd(&mut self, fd: VirtualFd, data: &[u8]) -> TrapReply<'a> {
+        let Some(entry) = self.open_fds.iter_mut().find(|entry| entry.fd == fd) else {
             return TrapReply::Errno(SentryErrno::EBADF);
         };
-        if !self.open_fds[idx].writable {
+        let Some(start) = entry.write_offset else {
             self.refusal_count = self.refusal_count.saturating_add(1);
             return TrapReply::Errno(SentryErrno::EACCES);
+        };
+        let nodes = match entry.mount {
+            MountRoot::Out => &mut self.out_nodes,
+            MountRoot::Tmp => &mut self.tmp_nodes,
+            MountRoot::Package | MountRoot::Workspace => return TrapReply::Errno(SentryErrno::EACCES),
+        };
+        let Ok(at) = nodes.as_slice().binary_search_by(|n| n.path.as_str().cmp(entry.path.as_str())) else {
+            return TrapReply::Errno(SentryErrno::ENOENT);
+        };
+        let node = &mut nodes[at];
+        let Some(end) = start.checked_add(data.len()) else {
+            return TrapReply::Errno(SentryErrno::ENOSPC);
+        };
+        if !data.is_empty() {
+            if end > node.bytes.len() {
+                node.bytes.resize(end, 0);
+            }
+            node.bytes.as_mut_slice()[start..end].copy_from_slice(data);
+            entry.write_offset = Some(end);
         }
-        let mount = self.open_fds[idx].mount;
-        let path = GuardedString::from_str(self.open_fds[idx].path.as_str());
-        match self.upsert_writable_file(mount, path.as_str(), data, true) {
-            Ok(inode) => TrapReply::WrittenBytes {
-                bytes_written: u64::try_from(data.len()).unwrap_or(u64::MAX),
-                inode,
-            },
-            Err(errno) => TrapReply::Errno(errno),
+        TrapReply::WrittenBytes {
+            bytes_written: u64::try_from(data.len()).unwrap_or(u64::MAX),
+            inode: node.inode,
         }
     }
 
@@ -1990,7 +2031,9 @@ impl<'a> DeterministicSentry<'a> {
             Ok(r) => r,
             Err(errno) => {
                 if errno == SentryErrno::ENOENT {
-                    let _ = self.read_log.record_miss(raw_path);
+                    if let Err(e) = self.read_log.record_miss(raw_path) {
+                        return TrapReply::Errno(e);
+                    }
                 } else {
                     self.refusal_count = self.refusal_count.saturating_add(1);
                 }
@@ -1999,7 +2042,9 @@ impl<'a> DeterministicSentry<'a> {
         };
 
         if resolved.canonical.as_str() == resolved.mount.prefix() {
-            let _ = self.read_log.record_read(resolved.canonical.as_str(), dir_digest());
+            if let Err(e) = self.read_log.record_read(resolved.canonical.as_str(), dir_digest()) {
+                return TrapReply::Errno(e);
+            }
             return TrapReply::Stat(VirtualStat {
                 inode: resolved.mount.root_inode(),
                 kind: VirtualNodeKind::Dir,
@@ -2015,7 +2060,9 @@ impl<'a> DeterministicSentry<'a> {
         let Some((inode, kind, bytes)) =
             self.lookup_node_snapshot(resolved.mount, resolved.canonical.as_str())
         else {
-            let _ = self.read_log.record_miss(resolved.canonical.as_str());
+            if let Err(e) = self.read_log.record_miss(resolved.canonical.as_str()) {
+                return TrapReply::Errno(e);
+            }
             return TrapReply::Errno(SentryErrno::ENOENT);
         };
 
@@ -2023,7 +2070,9 @@ impl<'a> DeterministicSentry<'a> {
             VirtualNodeKind::File => file_digest(bytes.as_slice()),
             VirtualNodeKind::Dir => dir_digest(),
         };
-        let _ = self.read_log.record_read(resolved.canonical.as_str(), digest);
+        if let Err(e) = self.read_log.record_read(resolved.canonical.as_str(), digest) {
+            return TrapReply::Errno(e);
+        }
         TrapReply::Stat(VirtualStat {
             inode,
             kind,
@@ -2041,7 +2090,9 @@ impl<'a> DeterministicSentry<'a> {
             Ok(r) => r,
             Err(errno) => {
                 if errno == SentryErrno::ENOENT {
-                    let _ = self.read_log.record_miss(raw_path);
+                    if let Err(e) = self.read_log.record_miss(raw_path) {
+                        return TrapReply::Errno(e);
+                    }
                 } else {
                     self.refusal_count = self.refusal_count.saturating_add(1);
                 }
@@ -2060,7 +2111,9 @@ impl<'a> DeterministicSentry<'a> {
                     }
                 }
                 Err(_) => {
-                    let _ = self.read_log.record_miss(dir_path);
+                    if let Err(e) = self.read_log.record_miss(dir_path) {
+                        return TrapReply::Errno(e);
+                    }
                     return TrapReply::Errno(SentryErrno::ENOENT);
                 }
             }
@@ -2081,7 +2134,9 @@ impl<'a> DeterministicSentry<'a> {
         entries.as_mut_slice().sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
 
         let list_digest = compute_readdir_digest(entries.as_slice());
-        let _ = self.read_log.record_list(dir_path, list_digest);
+        if let Err(e) = self.read_log.record_list(dir_path, list_digest) {
+            return TrapReply::Errno(e);
+        }
         TrapReply::DirEntries(entries)
     }
 
@@ -2094,7 +2149,9 @@ impl<'a> DeterministicSentry<'a> {
             Ok(r) => r,
             Err(errno) => {
                 if errno == SentryErrno::ENOENT {
-                    let _ = self.read_log.record_miss(raw_path);
+                    if let Err(e) = self.read_log.record_miss(raw_path) {
+                        return TrapReply::Errno(e);
+                    }
                 } else {
                     self.refusal_count = self.refusal_count.saturating_add(1);
                 }
@@ -2121,7 +2178,9 @@ impl<'a> DeterministicSentry<'a> {
         }
         // Sort lexicographically by name, deduplicate, and assign deterministic synthetic
         // inodes `1..=N` completely independent of host inodes or host ordering.
-        normalized.as_mut_slice().sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+        normalized.as_mut_slice().sort_unstable_by(|a, b| {
+            a.name.as_str().cmp(b.name.as_str()).then_with(|| a.kind.cmp(&b.kind))
+        });
         normalized.dedup_by(|a, b| a.name.as_str() == b.name.as_str());
         for (idx, entry) in normalized.iter_mut().enumerate() {
             let synthetic = u64::try_from(idx).unwrap_or(0).saturating_add(1);
@@ -2129,7 +2188,9 @@ impl<'a> DeterministicSentry<'a> {
         }
 
         let list_digest = compute_readdir_digest(normalized.as_slice());
-        let _ = self.read_log.record_list(resolved.canonical.as_str(), list_digest);
+        if let Err(e) = self.read_log.record_list(resolved.canonical.as_str(), list_digest) {
+            return TrapReply::Errno(e);
+        }
         TrapReply::DirEntries(normalized)
     }
 
@@ -2144,7 +2205,9 @@ impl<'a> DeterministicSentry<'a> {
             .binary_search_by(|(k, _)| k.as_str().cmp(name))
             .ok()
             .map(|at| self.env[at].1.as_str());
-        let _ = self.read_log.record_env_read(name, found);
+        if let Err(e) = self.read_log.record_env_read(name, found) {
+            return TrapReply::Errno(e);
+        }
         TrapReply::EnvValue(match found {
             Some(value) => Some(GuardedString::from_str(value)),
             None => None,
@@ -2155,8 +2218,12 @@ impl<'a> DeterministicSentry<'a> {
 
     fn alloc_fd(&mut self, path: GuardedString<'a>, mount: MountRoot, writable: bool) -> VirtualFd {
         let fd = VirtualFd(self.next_fd);
-        self.next_fd = self.next_fd.saturating_add(1);
-        self.open_fds.push(OpenFdEntry { fd, path, mount, writable });
+        self.next_fd = self.next_fd.checked_add(1).unwrap_or(FIRST_GUEST_FD);
+        self.open_fds.push(OpenFdEntry { fd, path, mount, write_offset: writable.then_some(0) });
+        // On wrap, skip descriptors still held by the guest. MAX_OPEN_FDS bounds the search.
+        while self.open_fds.iter().any(|entry| entry.fd.0 == self.next_fd) {
+            self.next_fd = self.next_fd.checked_add(1).unwrap_or(FIRST_GUEST_FD);
+        }
         fd
     }
 
@@ -2185,76 +2252,71 @@ impl<'a> DeterministicSentry<'a> {
         canonical: &str,
         data: &[u8],
         overwrite: bool,
-    ) -> Result<VirtualInode, SentryErrno> using alloc: Alloc<'a> {
+    ) -> Result<(VirtualInode, u64), SentryErrno> using alloc: Alloc<'a> {
         let nodes = match mount {
             MountRoot::Out => &mut self.out_nodes,
             MountRoot::Tmp => &mut self.tmp_nodes,
             MountRoot::Package | MountRoot::Workspace => return Err(SentryErrno::EACCES),
         };
 
-        // Ensure parent directories exist inside the writable mount.
-        let prefix = mount.prefix();
+        // Stage missing nodes from leaf to root. Inserting in this order keeps
+        // every earlier (lexicographically smaller) parent insertion index valid.
+        let mut pending = [("", 0usize); MAX_PATH_COMPONENTS];
+        let mut missing = 0;
         let mut cursor = canonical;
-        while let Some(slash) = cursor.rfind('/') {
-            let parent = &cursor[..slash];
-            if parent.len() <= prefix.len() {
-                break;
-            }
-            match nodes.as_slice().binary_search_by(|n| n.path.as_str().cmp(parent)) {
+        while cursor != mount.prefix() {
+            match nodes.as_slice().binary_search_by(|n| n.path.as_str().cmp(cursor)) {
                 Ok(at) => {
-                    if nodes[at].kind != VirtualNodeKind::Dir {
+                    let node = &mut nodes[at];
+                    if missing == 0 {
+                        if node.kind == VirtualNodeKind::Dir {
+                            return Err(SentryErrno::EISDIR);
+                        }
+                        if overwrite {
+                            node.bytes.clear();
+                            node.bytes.extend_from_slice(data);
+                        }
+                        return Ok((node.inode, u64::try_from(node.bytes.len()).unwrap_or(u64::MAX)));
+                    }
+                    if node.kind != VirtualNodeKind::Dir {
                         return Err(SentryErrno::ENOTDIR);
                     }
+                    break;
                 }
                 Err(at) => {
-                    if nodes.len() >= MAX_VFS_ENTRIES {
-                        return Err(SentryErrno::ENOSPC);
-                    }
-                    let ino = VirtualInode(self.next_ephemeral_inode);
-                    self.next_ephemeral_inode = self.next_ephemeral_inode.saturating_add(1);
-                    nodes.insert_shift(
-                        at,
-                        VfsNode {
-                            path: GuardedString::from_str(parent),
-                            kind: VirtualNodeKind::Dir,
-                            inode: ino,
-                            bytes: GuardedVec::new(),
-                        },
-                    );
+                    pending[missing] = (cursor, at);
+                    missing += 1;
                 }
             }
+            let Some((parent, _)) = cursor.rsplit_once('/') else {
+                return Err(SentryErrno::EINVAL);
+            };
             cursor = parent;
         }
-
-        match nodes.as_slice().binary_search_by(|n| n.path.as_str().cmp(canonical)) {
-            Ok(at) => {
-                if nodes[at].kind == VirtualNodeKind::Dir {
-                    return Err(SentryErrno::EISDIR);
-                }
-                if overwrite {
-                    nodes[at].bytes.clear();
-                    nodes[at].bytes.extend_from_slice(data);
-                }
-                Ok(nodes[at].inode)
-            }
-            Err(at) => {
-                if nodes.len() >= MAX_VFS_ENTRIES {
-                    return Err(SentryErrno::ENOSPC);
-                }
-                let ino = VirtualInode(self.next_ephemeral_inode);
-                self.next_ephemeral_inode = self.next_ephemeral_inode.saturating_add(1);
-                nodes.insert_shift(
-                    at,
-                    VfsNode {
-                        path: GuardedString::from_str(canonical),
-                        kind: VirtualNodeKind::File,
-                        inode: ino,
-                        bytes: GuardedVec::from_slice(data),
-                    },
-                );
-                Ok(ino)
-            }
+        if missing == 0 {
+            return Err(SentryErrno::EISDIR);
         }
+        if missing > MAX_VFS_ENTRIES.saturating_sub(nodes.len()) {
+            return Err(SentryErrno::ENOSPC);
+        }
+
+        // Preserve the original inode order (immediate parent first, leaf last).
+        let base = self.next_ephemeral_inode;
+        let count = u64::try_from(missing).map_err(|_| SentryErrno::ENOSPC)?;
+        self.next_ephemeral_inode = base.checked_add(count).ok_or(SentryErrno::ENOSPC)?;
+        let inode = VirtualInode(self.next_ephemeral_inode - 1);
+        let mut next_dir = base;
+        for &(path, at) in &pending[..missing] {
+            let (kind, ino, bytes) = if path == canonical {
+                (VirtualNodeKind::File, inode, GuardedVec::from_slice(data))
+            } else {
+                let dir = VirtualInode(next_dir);
+                next_dir += 1;
+                (VirtualNodeKind::Dir, dir, GuardedVec::new())
+            };
+            nodes.insert_shift(at, VfsNode { path: GuardedString::from_str(path), kind, inode: ino, bytes });
+        }
+        Ok((inode, u64::try_from(data.len()).unwrap_or(u64::MAX)))
     }
 }
 

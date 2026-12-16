@@ -20,7 +20,7 @@ use crate::color::{self, Colors};
 use crate::osc::MouseShape;
 use crate::page::{RowPrompt, SemanticContent, Wide};
 use crate::plant::VtPlant;
-use crate::screen::{Charset, CursorShape, LinkId, ProtectedMode, Screen, Slot};
+use crate::screen::{Charset, CursorShape, LinkId, PromptRedraw, ProtectedMode, Screen, Slot};
 use crate::style::{Color, Rgb, Style, Underline};
 use crate::terminal::modes::MODES;
 use crate::terminal::{Mode, MouseEvents, MouseFormat, Terminal, Which};
@@ -34,15 +34,22 @@ const NR_ALT: u8 = 1 << 1; // ?1047
 const NR_ALT_SAVE_CLEAR: u8 = 1 << 2; // ?1049
 const NR_SAVE_CURSOR: u8 = 1 << 3; // ?1048
 const NR_COL_132: u8 = 1 << 4; // ?3
+// CUP before ESC 7 clears pending wrap. Keep this part of DECSC out of band.
+const NR_PRIMARY_SAVED_WRAP: u8 = 1 << 5;
+const NR_ALT_SAVED_WRAP: u8 = 1 << 6;
+const NR_CUSTOM_REDRAW: u8 = 1 << 7;
 
 // Per-row bit flags stored in `primary_soft_wraps` / `alt_soft_wraps` (4 bits per row, 2 rows/byte).
 const ROW_WRAP: u8 = 1 << 0;
 const ROW_WRAP_CONT: u8 = 1 << 1;
 const ROW_SPACER_HEAD: u8 = 1 << 2;
+const PRIMARY_REDRAW_LAST: u8 = 1 << 3;
 
 /// Why [`restore`] could not apply a snapshot to a terminal.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RestoreError {
+    /// A stream is incomplete, uses non-snapshot controls or disagrees with its metadata.
+    InvalidSnapshot(&'static str),
     /// The target terminal's dimensions do not match the snapshot's `(cols, rows)`.
     DimensionMismatch {
         snapshot_cols: u16,
@@ -63,6 +70,7 @@ impl From<AllocFailure> for RestoreError {
 impl fmt::Display for RestoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            RestoreError::InvalidSnapshot(reason) => write!(f, "invalid blaze-vt snapshot: {reason}"),
             RestoreError::DimensionMismatch {
                 snapshot_cols,
                 snapshot_rows,
@@ -101,6 +109,7 @@ pub struct VtSnapshot<A: Allocator> {
     pub alt_vt: Option<Vec<u8, A>>,
     /// Bit-packed per-row soft-wrap flags for the primary screen (4 bits per row:
     /// bit 0 = `wrap`, bit 1 = `wrap_continuation`, bit 2 = trailing `SpacerHead`).
+    /// Bit 3 of the first primary row distinguishes OSC 133 redraw=last from redraw=0.
     pub primary_soft_wraps: Vec<u8, A>,
     /// Bit-packed per-row soft-wrap flags for the alternate screen (same 4-bit layout).
     pub alt_soft_wraps: Vec<u8, A>,
@@ -109,7 +118,9 @@ pub struct VtSnapshot<A: Allocator> {
     /// Deferred-wrap (`pending_wrap`) cursor flag on the alternate screen.
     pub alt_pending_wrap: bool,
     /// Bitmask of modes (`?47`, `?1047`, `?1049`, `?1048`, `?3`) whose direct VT replay would
-    /// clobber saved cursor or resize/wipe the screen.
+    /// clobber saved cursor or resize/wipe the screen. Bits 5 and 6 retain the primary
+    /// and alternate saved cursors' deferred wraps. Bit 7 indicates a non-default
+    /// OSC 133 redraw policy (0 or last) instead of redraw=1.
     pub non_replay_modes: u8,
 }
 
@@ -167,7 +178,7 @@ pub fn capture<A: Allocator + Clone, P: Planted<VtPlant>>(
     emit_screen(&mut primary_w, term, term.primary(), !active_alt, plant);
     let primary_vt = primary_w.finish()?;
 
-    let primary_soft_wraps = if plant.has(VtPlant::SnapshotDropsSoftWrap) {
+    let mut primary_soft_wraps = if plant.has(VtPlant::SnapshotDropsSoftWrap) {
         pack_zero_wraps(term.primary().pages.total(), alloc.clone())?
     } else {
         pack_soft_wraps(term.primary(), alloc.clone())?
@@ -181,10 +192,18 @@ pub fn capture<A: Allocator + Clone, P: Planted<VtPlant>>(
             let wraps = pack_soft_wraps(alt, alloc)?;
             (Some(vt), wraps, alt.cursor.pending_wrap)
         }
-        _ => (None, Vec::new_in(alloc), false),
+        Some(_) | None => (None, Vec::new_in(alloc), false),
     };
 
-    let non_replay_modes = pack_non_replay_modes(term);
+    let mut non_replay_modes = pack_non_replay_modes(term);
+    match term.flags().shell_redraws_prompt {
+        PromptRedraw::True => {}
+        PromptRedraw::False => non_replay_modes |= NR_CUSTOM_REDRAW,
+        PromptRedraw::Last => {
+            non_replay_modes |= NR_CUSTOM_REDRAW;
+            primary_soft_wraps[0] |= PRIMARY_REDRAW_LAST;
+        }
+    }
 
     Ok(VtSnapshot {
         cols,
@@ -200,11 +219,176 @@ pub fn capture<A: Allocator + Clone, P: Planted<VtPlant>>(
     })
 }
 
+// Unlike the live parser, snapshot replay must not saturate or drop a parameter.
+fn snapshot_number(digits: &[u8]) -> Result<u16, RestoreError> {
+    let invalid = RestoreError::InvalidSnapshot("invalid CSI number");
+    if digits.is_empty() || digits.len() > 5 || (digits.len() > 1 && digits[0] == b'0') {
+        return Err(invalid);
+    }
+    let mut value = 0u16;
+    for &digit in digits {
+        if !digit.is_ascii_digit() {
+            return Err(invalid);
+        }
+        value = value.checked_mul(10)
+            .and_then(|v| v.checked_add(u16::from(digit - b'0')))
+            .ok_or(invalid)?;
+    }
+    Ok(value)
+}
+
+fn validate_snapshot_sgr(params: &[u8]) -> Result<(), RestoreError> {
+    let invalid = RestoreError::InvalidSnapshot("invalid SGR parameters");
+    let mut fields = [0u16; MAX_SGR_BATCH_PARAMS];
+    let mut count = 0usize;
+    let mut colons = 0u32;
+    for group in params.split(|&b| b == b';') {
+        if let [b'4', b':', kind @ b'2'..=b'5'] = group {
+            if count + 2 > fields.len() {
+                return Err(invalid);
+            }
+            colons |= 1 << count;
+            fields[count] = 4;
+            fields[count + 1] = u16::from(*kind - b'0');
+            count += 2;
+        } else {
+            let n = snapshot_number(group)?;
+            if n > 255 || count == fields.len() {
+                return Err(invalid);
+            }
+            fields[count] = n;
+            count += 1;
+        }
+    }
+    for attr in crate::sgr::Parser::from_parts(&fields[..count], colons) {
+        if matches!(attr, crate::sgr::Attribute::Unknown { .. }) {
+            return Err(invalid);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct ReplayStream<'a> {
+    through_save: Option<&'a [u8]>,
+    live: &'a [u8],
+}
+
+// Check framing before dispatch. In particular, arbitrary PTY commands such as DECCOLM,
+// alternate-screen switches and graphics transfers must never run during replay.
+fn validate_stream<'a>(
+    stream: &'a [u8],
+    caps: &crate::terminal::Caps,
+) -> Result<ReplayStream<'a>, RestoreError> {
+    use RestoreError::InvalidSnapshot;
+    let mut bytes = stream;
+    let mut replay = ReplayStream { through_save: None, live: stream };
+    while !bytes.is_empty() {
+        let n = bytes.iter().position(|&b| b == 0x1b).unwrap_or(bytes.len());
+        let text = &bytes[..n];
+        if core::str::from_utf8(text).is_err()
+            || text.iter().any(|&b| b < 0x10 && !matches!(b, b'\r' | b'\n' | 14 | 15))
+        {
+            return Err(InvalidSnapshot("invalid ground text"));
+        }
+        if n == bytes.len() {
+            break;
+        }
+        bytes = match &bytes[n + 1..] {
+            [b']', body @ ..] => {
+                let end = body.iter().position(|&b| b < 0x20)
+                    .ok_or(InvalidSnapshot("unterminated OSC"))?;
+                let osc = &body[..end];
+                if osc.len() > caps.osc {
+                    return Err(InvalidSnapshot("OSC exceeds capture limit"));
+                }
+                let sep = osc.iter().position(|&b| b == b';')
+                    .ok_or(InvalidSnapshot("missing OSC separator"))?;
+                let code = &osc[..sep];
+                let data = &osc[sep + 1..];
+                if code == b"2" && (data.len() > caps.title || core::str::from_utf8(data).is_err()) {
+                    return Err(InvalidSnapshot("invalid or oversized title"));
+                }
+                if code == b"7" && data.len() > caps.pwd {
+                    return Err(InvalidSnapshot("working directory URL exceeds limit"));
+                }
+                if !matches!(code, b"2" | b"4" | b"7" | b"8" | b"10" | b"11" | b"12" | b"22" | b"133") {
+                    return Err(InvalidSnapshot("unexpected OSC command"));
+                }
+                if crate::osc::parse(osc, crate::parser::Terminator::St).is_none() {
+                    return Err(InvalidSnapshot("invalid OSC payload"));
+                }
+                body[end..].strip_prefix(b"\x1b\\").ok_or(InvalidSnapshot("invalid OSC terminator"))?
+            }
+            [b'[', body @ ..] => {
+                let end = body.iter().position(|&b| !(0x20..=0x3f).contains(&b))
+                    .ok_or(InvalidSnapshot("unterminated CSI"))?;
+                let params = &body[..end];
+                match body[end] {
+                    b'h' | b'l' => {
+                        let ansi = !params.starts_with(b"?");
+                        let digits = params.strip_prefix(b"?").unwrap_or(params);
+                        let number = snapshot_number(digits)?;
+                        let mode = Mode::from_int(number, ansi).ok_or(InvalidSnapshot("unknown mode"))?;
+                        if matches!(mode, Mode::Col132 | Mode::AltScreenLegacy | Mode::AltScreen
+                            | Mode::AltScreenSaveCursorClear | Mode::SaveCursor) {
+                            return Err(InvalidSnapshot("non-replayable mode"));
+                        }
+                    }
+                    b'q' if matches!(params, [b'1'..=b'6', b' '] | [b'1' | b'2', b'"']) => {}
+                    b'u' if params.starts_with(b">") => {
+                        if snapshot_number(&params[1..])? > 31 {
+                            return Err(InvalidSnapshot("keyboard flags out of range"));
+                        }
+                    }
+                    b'u' => {
+                        let digits = params.strip_prefix(b"=").and_then(|p| p.strip_suffix(b";1"))
+                            .ok_or(InvalidSnapshot("invalid keyboard flags"))?;
+                        if !(1..=31).contains(&snapshot_number(digits)?) {
+                            return Err(InvalidSnapshot("keyboard flags out of range"));
+                        }
+                    }
+                    b'm' if params == b">4;2" => {}
+                    b'm' => validate_snapshot_sgr(params)?,
+                    b's' if params == b">1" || params == b">0" => {}
+                    b'g' if params == b"3" => {}
+                    b'H' | b'K' if params.is_empty() => {}
+                    b'C' | b'G' | b'X' => {
+                        if !params.is_empty() && snapshot_number(params)? == 0 {
+                            return Err(InvalidSnapshot("zero movement or erase count"));
+                        }
+                    }
+                    b'H' | b'r' | b's' => {
+                        let sep = params.iter().position(|&b| b == b';')
+                            .ok_or(InvalidSnapshot("missing CSI coordinate"))?;
+                        if snapshot_number(&params[..sep])? == 0 || snapshot_number(&params[sep + 1..])? == 0 {
+                            return Err(InvalidSnapshot("zero CSI coordinate"));
+                        }
+                    }
+                    _ => return Err(InvalidSnapshot("unexpected CSI command")),
+                }
+                &body[end + 1..]
+            }
+            [b'(' | b')' | b'*' | b'+', b'B' | b'A' | b'0', rest @ ..] => rest,
+            [b'7', rest @ ..] => {
+                if replay.through_save.is_some() {
+                    return Err(InvalidSnapshot("duplicate saved cursor"));
+                }
+                replay.through_save = Some(&stream[..stream.len() - rest.len()]);
+                replay.live = rest;
+                rest
+            }
+            [b'H' | b'N' | b'O' | b'V' | b'W' | b'n' | b'o' | b'~' | b'}' | b'|', rest @ ..] => rest,
+            _ => return Err(InvalidSnapshot("unexpected escape sequence")),
+        };
+    }
+    Ok(replay)
+}
+
 /// Restores `snap` into `term`.
 ///
-/// The terminal is reset, the canonical VT byte streams are replayed through [`Terminal::feed`],
-/// soft-wrap / deferred-wrap / non-replay mode metadata is applied, and any spurious replies or
-/// effects generated during replay are cleared so the terminal resumes cleanly.
+/// Replay the canonical VT streams and metadata into a fresh terminal with the host's
+/// configuration. Any error leaves the live terminal, parser and queued events untouched.
 pub fn restore<A: Allocator, P: Planted<VtPlant>>(
     term: &mut Terminal<'_, P>,
     snap: &VtSnapshot<A>,
@@ -218,44 +402,122 @@ pub fn restore<A: Allocator, P: Planted<VtPlant>>(
         });
     }
 
-    term.reset_for_restore();
+    let visible = term.rows().div_ceil(2);
+    if snap.primary_soft_wraps.len() < visible
+        || snap.primary_soft_wraps[0] & 0x80 != 0
+        || snap.primary_soft_wraps.iter().skip(1).chain(snap.alt_soft_wraps.iter()).any(|&b| b & 0x88 != 0)
+    {
+        return Err(RestoreError::InvalidSnapshot("invalid wrap or mode metadata"));
+    }
+    let custom = snap.non_replay_modes & NR_CUSTOM_REDRAW != 0;
+    let last = snap.primary_soft_wraps[0] & PRIMARY_REDRAW_LAST != 0;
+    let redraw = match (custom, last) {
+        (false, false) => PromptRedraw::True,
+        (true, false) => PromptRedraw::False,
+        (true, true) => PromptRedraw::Last,
+        (false, true) => return Err(RestoreError::InvalidSnapshot("unexpected redraw metadata")),
+    };
+    let alternate = match &snap.alt_vt {
+        Some(vt) => {
+            if snap.alt_soft_wraps.len() != visible {
+                return Err(RestoreError::InvalidSnapshot("invalid alternate row count"));
+            }
+            Some(validate_stream(vt, term.snapshot_caps())?)
+        }
+        None => {
+            if snap.active_alt || !snap.alt_soft_wraps.is_empty() || snap.alt_pending_wrap
+                || snap.non_replay_modes & NR_ALT_SAVED_WRAP != 0
+            {
+                return Err(RestoreError::InvalidSnapshot("missing alternate stream"));
+            }
+            None
+        }
+    };
+    let primary = validate_stream(&snap.primary_vt, term.snapshot_caps())?;
+    let mut draft = term.draft_for_restore()?;
+    replay(&mut draft, snap, primary, alternate)?;
+    term.commit_restore(draft, redraw);
+    Ok(())
+}
+
+// DECSC saves a single shift without consuming it. A snapshot describes the
+// live shift independently after DECSC, since VT has no dedicated SS cancel.
+fn replay_screen<P: Planted<VtPlant>>(term: &mut Terminal<'_, P>, stream: ReplayStream<'_>) {
+    if let Some(saved) = stream.through_save {
+        term.feed(saved);
+        term.screen_mut().charset.single_shift = None;
+    }
+    term.feed(stream.live);
+}
+
+fn replay<A: Allocator, P: Planted<VtPlant>>(
+    term: &mut Terminal<'_, P>,
+    snap: &VtSnapshot<A>,
+    primary: ReplayStream<'_>,
+    alternate: Option<ReplayStream<'_>>,
+) -> Result<(), RestoreError> {
+    // Replay starts from the encoder's fixed default, independent of host options.
+    term.modes_mut().set(Mode::GraphemeCluster, false);
+    // Two row counts share each packed length. Losing one blank history row
+    // can otherwise pass both the length and unused-nibble checks.
+    let oldest = term.primary_mut().track_pin(0, 0)?;
 
     if !snap.active_alt {
-        if let Some(alt_vt) = &snap.alt_vt {
+        if let Some(alt_vt) = alternate {
             term.switch_screen_for_restore(Which::Alternate)?;
-            term.feed(alt_vt);
-            if let Some(alt) = term.alternate_mut() {
-                apply_soft_wraps(alt, &snap.alt_soft_wraps);
-                alt.cursor.pending_wrap = snap.alt_pending_wrap;
-            }
+            replay_screen(term, alt_vt);
             term.switch_screen_for_restore(Which::Primary)?;
             // Alt-screen replay must not leak mode changes into primary replay.
             term.modes_mut().reset();
+            term.modes_mut().set(Mode::GraphemeCluster, false);
         }
-        term.feed(&snap.primary_vt);
-        apply_soft_wraps(term.primary_mut(), &snap.primary_soft_wraps);
-        term.primary_mut().cursor.pending_wrap = snap.primary_pending_wrap;
+        replay_screen(term, primary);
     } else {
-        term.feed(&snap.primary_vt);
-        apply_soft_wraps(term.primary_mut(), &snap.primary_soft_wraps);
-        term.primary_mut().cursor.pending_wrap = snap.primary_pending_wrap;
+        replay_screen(term, primary);
 
         term.switch_screen_for_restore(Which::Alternate)?;
-        if let Some(alt_vt) = &snap.alt_vt {
-            term.feed(alt_vt);
-        }
-        if let Some(alt) = term.alternate_mut() {
-            apply_soft_wraps(alt, &snap.alt_soft_wraps);
-            alt.cursor.pending_wrap = snap.alt_pending_wrap;
+        if let Some(alt_vt) = alternate {
+            replay_screen(term, alt_vt);
         }
     }
 
+    let (stats, screen_stats) = term.stats();
+    if let Some(failure) = screen_stats.first_failure {
+        return Err(RestoreError::Alloc(failure));
+    }
+    if stats.unsupported != 0 {
+        return Err(RestoreError::InvalidSnapshot("unsupported replay command"));
+    }
+    if stats.strings_truncated != 0 || screen_stats.styles_refused != 0
+        || screen_stats.ext_refused != 0
+    {
+        return Err(RestoreError::InvalidSnapshot("replay exceeded terminal limits"));
+    }
+    if term.primary().pin_lost(oldest) {
+        return Err(RestoreError::InvalidSnapshot("replay pruned scrollback"));
+    }
+    term.primary_mut().untrack_pin(oldest);
+    let total = term.primary().pages.total();
+    if snap.primary_soft_wraps.len() != total.div_ceil(2)
+        || (total % 2 != 0 && row_flags_get(&snap.primary_soft_wraps, total) != 0)
+        || (term.rows() % 2 != 0 && row_flags_get(&snap.alt_soft_wraps, term.rows()) != 0)
+    {
+        return Err(RestoreError::InvalidSnapshot("row metadata disagrees with replay"));
+    }
+
+    if (snap.non_replay_modes & NR_PRIMARY_SAVED_WRAP != 0 && term.primary().saved.is_none())
+        || (snap.non_replay_modes & NR_ALT_SAVED_WRAP != 0
+            && !term.alternate().is_some_and(|s| s.saved.is_some()))
+    {
+        return Err(RestoreError::InvalidSnapshot("deferred wrap without saved cursor"));
+    }
+    apply_soft_wraps(term.primary_mut(), &snap.primary_soft_wraps)?;
+    term.primary_mut().cursor.pending_wrap = snap.primary_pending_wrap;
+    if let Some(alt) = term.alternate_mut() {
+        apply_soft_wraps(alt, &snap.alt_soft_wraps)?;
+        alt.cursor.pending_wrap = snap.alt_pending_wrap;
+    }
     apply_non_replay_modes(term, snap.non_replay_modes);
-
-    // Clear any replies (e.g. focus/size/color-scheme reports) and effects queued by replay.
-    let _ = term.take_replies();
-    let _ = term.take_effects();
-
     let s = term.screen_mut();
     s.all_dirty = true;
     s.pages.mark_all_dirty();
@@ -307,7 +569,10 @@ fn pack_soft_wraps<A: Allocator, P: Planted<VtPlant>>(
     Ok(out)
 }
 
-fn apply_soft_wraps<P: Planted<VtPlant>>(screen: &mut Screen<'_, P>, packed: &[u8]) {
+fn apply_soft_wraps<P: Planted<VtPlant>>(
+    screen: &mut Screen<'_, P>,
+    packed: &[u8],
+) -> Result<(), RestoreError> {
     let total = screen.pages.total();
     let cols = screen.cols();
     for r in 0..total {
@@ -320,9 +585,12 @@ fn apply_soft_wraps<P: Planted<VtPlant>>(screen: &mut Screen<'_, P>, packed: &[u
             if c.codepoint() == 0 && !c.is_bg() && c.wide() == Wide::Narrow {
                 c.set_wide(Wide::SpacerHead);
                 screen.pages.set_cell(r, cols - 1, c);
+            } else if c.wide() != Wide::SpacerHead {
+                return Err(RestoreError::InvalidSnapshot("spacer head overlaps content"));
             }
         }
     }
+    Ok(())
 }
 
 fn pack_non_replay_modes<P: Planted<VtPlant>>(term: &Terminal<'_, P>) -> u8 {
@@ -342,6 +610,12 @@ fn pack_non_replay_modes<P: Planted<VtPlant>>(term: &Terminal<'_, P>) -> u8 {
     if term.mode(Mode::Col132) {
         bits |= NR_COL_132;
     }
+    if term.primary().saved.is_some_and(|c| c.pending_wrap) {
+        bits |= NR_PRIMARY_SAVED_WRAP;
+    }
+    if term.alternate().is_some_and(|s| s.saved.is_some_and(|c| c.pending_wrap)) {
+        bits |= NR_ALT_SAVED_WRAP;
+    }
     bits
 }
 
@@ -352,6 +626,12 @@ fn apply_non_replay_modes<P: Planted<VtPlant>>(term: &mut Terminal<'_, P>, bits:
     m.set(Mode::AltScreenSaveCursorClear, bits & NR_ALT_SAVE_CLEAR != 0);
     m.set(Mode::SaveCursor, bits & NR_SAVE_CURSOR != 0);
     m.set(Mode::Col132, bits & NR_COL_132 != 0);
+    if let Some(saved) = term.primary_mut().saved.as_mut() {
+        saved.pending_wrap = bits & NR_PRIMARY_SAVED_WRAP != 0;
+    }
+    if let Some(saved) = term.alternate_mut().and_then(|s| s.saved.as_mut()) {
+        saved.pending_wrap = bits & NR_ALT_SAVED_WRAP != 0;
+    }
 }
 
 // ---- writer ------------------------------------------------------------------------------------
@@ -374,10 +654,10 @@ impl<A: Allocator> Writer<A> {
     }
 
     fn bytes(&mut self, b: &[u8]) {
-        if self.failed.is_none()
-            && let Err(why) = self.out.try_extend_from_slice(b)
-        {
-            self.failed = Some(why);
+        if self.failed.is_none() {
+            if let Err(why) = self.out.try_extend_from_slice(b) {
+                self.failed = Some(why);
+            }
         }
     }
 
@@ -425,8 +705,8 @@ fn emit_global_oscs<A: Allocator, P: Planted<VtPlant>>(w: &mut Writer<A>, term: 
 
     let pwd = term.pwd();
     if !pwd.is_empty() && pwd[0] == b'/' {
-        w.bytes(b"\x1b]7;file://localhost");
-        emit_percent_encoded(w, pwd);
+        w.bytes(b"\x1b]7;");
+        emit_pwd_url(w, pwd, term.snapshot_caps());
         w.bytes(b"\x1b\\");
     }
 
@@ -464,11 +744,32 @@ fn emit_colors<A: Allocator>(w: &mut Writer<A>, colors: &Colors) {
     }
 }
 
-fn emit_percent_encoded<A: Allocator>(w: &mut Writer<A>, path: &[u8]) {
+fn emit_pwd_url<A: Allocator>(w: &mut Writer<A>, path: &[u8], caps: &crate::terminal::Caps) {
+    const FILE: &[u8] = b"file://localhost";
+    const RAW: &[u8] = b"kitty-shell-cwd://localhost";
+    // OSC 7 appends a NUL in the parser. The capture cap includes "7;".
+    let limit = caps.pwd.min(caps.osc.saturating_sub(2)).min(crate::osc::MAX_BUF - 1);
+    let escape = |b: u8, compact: bool| {
+        b < 0x20 || matches!(b, b'%' | b'?' | b'#')
+            || (!compact && !(0x21..=0x7e).contains(&b))
+    };
+    let fits = |compact| {
+        let count = path.iter().filter(|&&b| escape(b, compact)).count();
+        FILE.len().saturating_add(path.len()).saturating_add(count.saturating_mul(2)) <= limit
+    };
+    // Keep canonical ASCII URLs when possible. Expansion alone must not
+    // invalidate a live OSC containing spaces, UTF-8 or raw kitty path bytes.
+    let compact = !fits(false);
+    if compact && !fits(true) && RAW.len().saturating_add(path.len()) <= limit
+        && path.iter().all(|&b| b >= 0x20)
+    {
+        w.bytes(RAW);
+        w.bytes(path);
+        return;
+    }
+    w.bytes(FILE);
     for &b in path {
-        // Keep unreserved URI path chars literal; encode `%`, `?`, `#`, whitespace, control and
-        // non-ASCII bytes so `OSC 7` round-trips identically through `url_percent_decode`.
-        if b > 0x20 && b < 0x7F && !matches!(b, b'%' | b'?' | b'#') {
+        if !escape(b, compact) {
             w.byte(b);
         } else {
             w.byte(b'%');
@@ -530,6 +831,17 @@ fn row_has_content<P: Planted<VtPlant>>(screen: &Screen<'_, P>, r: usize) -> boo
         .any(|c| c.has_text() || c.is_bg() || c.wide() != Wide::Narrow)
 }
 
+// Read the stack on a copy. Only nonzero flags and intervening disabled
+// frames are observable through subsequent keyboard protocol pops.
+fn keyboard_frames(mut stack: crate::screen::KittyFlagStack) -> [u8; 8] {
+    let mut frames = [0u8; 8];
+    for frame in frames.iter_mut().rev() {
+        *frame = stack.current().bits();
+        stack.pop(1);
+    }
+    frames
+}
+
 fn screen_is_non_empty<P: Planted<VtPlant>>(screen: &Screen<'_, P>) -> bool {
     let c = screen.cursor;
     if c.x != 0
@@ -543,7 +855,7 @@ fn screen_is_non_empty<P: Planted<VtPlant>>(screen: &Screen<'_, P>) -> bool {
         || screen.saved.is_some()
         || screen.charset != crate::screen::Charsets::default()
         || screen.protected_mode != ProtectedMode::Off
-        || screen.kitty.current().bits() != 0
+        || keyboard_frames(screen.kitty) != [0; 8]
         || screen.pages.scrollback() > 0
     {
         return true;
@@ -836,6 +1148,7 @@ fn emit_screen<A: Allocator, P: Planted<VtPlant>>(
         }
         emit_charsets(w, &mut cur_charset, saved.charset);
         w.bytes(b"\x1b7");
+        cur_charset.single_shift = None;
         if saved.origin {
             w.bytes(b"\x1b[?6l");
             // DECRST ?6 moves the cursor home (ops.rs `set_mode(Mode::Origin)`).
@@ -852,11 +1165,16 @@ fn emit_screen<A: Allocator, P: Planted<VtPlant>>(
     // Per-screen charsets, kitty keyboard flags, protected mode, cursor shape.
     emit_charsets(w, &mut cur_charset, screen.charset);
 
-    let kitty_bits = screen.kitty.current().bits();
-    if kitty_bits != 0 {
+    let frames = keyboard_frames(screen.kitty);
+    if let Some(first) = frames.iter().position(|&bits| bits != 0) {
         w.bytes(b"\x1b[=");
-        w.dec(usize::from(kitty_bits));
+        w.dec(usize::from(frames[first]));
         w.bytes(b";1u");
+        for &bits in &frames[first + 1..] {
+            w.bytes(b"\x1b[>");
+            w.dec(usize::from(bits));
+            w.byte(b'u');
+        }
     }
 
     // Protected mode + cursor.protected.
@@ -926,26 +1244,11 @@ fn emit_screen<A: Allocator, P: Planted<VtPlant>>(
         }
     }
 
-    // Final cursor style, hyperlink, and semantic content.
+    // Final cursor style and hyperlink.
     if !drop_style {
         emit_style_diff(w, cur_style, screen.cursor.style);
     }
     emit_hyperlink(w, screen, &mut cur_link, screen.cursor.hyperlink);
-    match screen.cursor.semantic {
-        SemanticContent::Output => {}
-        SemanticContent::Input => {
-            w.bytes(if screen.cursor.semantic_clear_eol {
-                b"\x1b]133;I\x1b\\"
-            } else {
-                b"\x1b]133;B\x1b\\"
-            });
-        }
-        SemanticContent::Prompt => {
-            let r = screen.cursor_r();
-            let cont = screen.pages.row(r).prompt == RowPrompt::Continuation;
-            emit_semantic(w, SemanticContent::Prompt, cont);
-        }
-    }
 
     // Final cursor position.
     if !drop_cursor {
@@ -963,6 +1266,23 @@ fn emit_screen<A: Allocator, P: Planted<VtPlant>>(
             if cur_x != cx || cur_y != cy || cur_pending_wrap {
                 emit_cup(w, cy, cx);
             }
+        }
+    }
+
+    // OSC 133 P marks the row under the cursor, so position it first.
+    match screen.cursor.semantic {
+        SemanticContent::Output => {}
+        SemanticContent::Input => {
+            w.bytes(if screen.cursor.semantic_clear_eol {
+                b"\x1b]133;I\x1b\\"
+            } else {
+                b"\x1b]133;B\x1b\\"
+            });
+        }
+        SemanticContent::Prompt => {
+            let r = screen.cursor_r();
+            let cont = screen.pages.row(r).prompt == RowPrompt::Continuation;
+            emit_semantic(w, SemanticContent::Prompt, cont);
         }
     }
 }
@@ -1117,7 +1437,7 @@ fn emit_charsets<A: Allocator>(
         match target.single_shift {
             Some(Slot::G2) => w.bytes(b"\x1bN"),
             Some(Slot::G3) => w.bytes(b"\x1bO"),
-            _ => {}
+            Some(Slot::G0 | Slot::G1) | None => {}
         }
         cur.single_shift = target.single_shift;
     }
@@ -1150,8 +1470,9 @@ fn emit_global_modes<A: Allocator, P: Planted<VtPlant>>(
     };
 
     for (mode, num, ansi, default) in MODES {
-        match mode {
-            // Handled explicitly elsewhere (margins/origin/DECSCUSR/alt-screen/non-replay).
+        // Handled explicitly elsewhere (margins/origin/DECSCUSR/alt-screen/non-replay).
+        if matches!(
+            mode,
             Mode::Origin
             | Mode::EnableLeftRightMargin
             | Mode::CursorBlinking
@@ -1159,10 +1480,9 @@ fn emit_global_modes<A: Allocator, P: Planted<VtPlant>>(
             | Mode::AltScreenLegacy
             | Mode::AltScreen
             | Mode::AltScreenSaveCursorClear
-            | Mode::SaveCursor => continue,
-            // Defer winning mouse mode so its flag assignment wins last.
-            m if Some(m) == winner_mouse_event || Some(m) == winner_mouse_format => continue,
-            _ => {}
+            | Mode::SaveCursor
+        ) || Some(mode) == winner_mouse_event || Some(mode) == winner_mouse_format {
+            continue;
         }
         let val = term.mode(mode);
         if val != default {
@@ -1170,11 +1490,29 @@ fn emit_global_modes<A: Allocator, P: Planted<VtPlant>>(
         }
     }
 
+    // Disabling any mouse mode resets its group's encoder flag without clearing
+    // other enabled bits. Replay that last reset when there is no winner.
     if let Some(m) = winner_mouse_event {
         emit_mode(w, m.value(), false, true);
+    } else {
+        emit_mouse_reset(w, term, &[Mode::MouseX10, Mode::MouseNormal, Mode::MouseButton, Mode::MouseAny]);
     }
     if let Some(m) = winner_mouse_format {
         emit_mode(w, m.value(), false, true);
+    } else {
+        emit_mouse_reset(w, term, &[Mode::MouseUtf8, Mode::MouseSgr, Mode::MouseUrxvt, Mode::MouseSgrPixels]);
+    }
+}
+
+fn emit_mouse_reset<A: Allocator, P: Planted<VtPlant>>(
+    w: &mut Writer<A>,
+    term: &Terminal<'_, P>,
+    modes: &[Mode],
+) {
+    if modes.iter().any(|&m| term.mode(m)) {
+        if let Some(&off) = modes.iter().find(|&&m| !term.mode(m)) {
+            emit_mode(w, off.value(), false, false);
+        }
     }
 }
 

@@ -1337,16 +1337,22 @@ impl LinuxStat {
         let blocks = u64::try_from(self.st_blocks).unwrap_or(0);
         buf[48..56].copy_from_slice(&blocks.to_le_bytes());
         // attributes_mask [56..64] = 0
-        // atime [64..80], btime [80..96], ctime [96..112], mtime [112..128]
+        // STATX_BASIC_STATS excludes birth time. Leave [80..96] zero.
         write_statx_ts(&mut buf[64..80], self.st_atime, self.st_atime_nsec);
-        write_statx_ts(&mut buf[80..96], self.st_ctime, self.st_ctime_nsec);
         write_statx_ts(&mut buf[96..112], self.st_ctime, self.st_ctime_nsec);
         write_statx_ts(&mut buf[112..128], self.st_mtime, self.st_mtime_nsec);
-        // dev_major [136..140], dev_minor [140..144]
-        let dev_minor = low_u32(self.st_dev);
-        buf[140..144].copy_from_slice(&dev_minor.to_le_bytes());
+        write_statx_device(&mut buf[128..136], self.st_rdev);
+        write_statx_device(&mut buf[136..144], self.st_dev);
         buf
     }
+}
+
+fn write_statx_device(dst: &mut [u8], dev: u64) {
+    // Linux dev_t packs major[0..12] between minor[0..8] and minor[8..32].
+    let major = (low_u32(dev >> 8) & 0xfff) | (low_u32(dev >> 32) & 0xffff_f000);
+    let minor = (low_u32(dev) & 0xff) | (low_u32(dev >> 12) & 0xffff_ff00);
+    dst[..4].copy_from_slice(&major.to_le_bytes());
+    dst[4..].copy_from_slice(&minor.to_le_bytes());
 }
 
 fn write_statx_ts(dst: &mut [u8], sec: i64, nsec: i64) {
@@ -1683,21 +1689,18 @@ impl LinuxCloneArgs {
         if src.len() < 64 {
             return None;
         }
+        // clone3 zero-extends shorter versions bytewise and requires any
+        // bytes beyond the last known field to be zero.
+        let mut bytes = [0u8; size_of::<LinuxCloneArgs>()];
+        let len = src.len().min(bytes.len());
+        if src[len..].iter().any(|&byte| byte != 0) {
+            return None;
+        }
+        bytes[..len].copy_from_slice(&src[..len]);
         let read_u64 = |off: usize| -> u64 {
-            if off + 8 <= src.len() {
-                u64::from_le_bytes([
-                    src[off],
-                    src[off + 1],
-                    src[off + 2],
-                    src[off + 3],
-                    src[off + 4],
-                    src[off + 5],
-                    src[off + 6],
-                    src[off + 7],
-                ])
-            } else {
-                0
-            }
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&bytes[off..off + 8]);
+            u64::from_le_bytes(word)
         };
         Some(LinuxCloneArgs {
             flags: read_u64(0),
@@ -1911,9 +1914,9 @@ impl LinuxMsghdr {
     }
 }
 
-/// Encodes one 8-byte-aligned `struct linux_dirent64` entry into `out`.
+/// Encodes one 8-byte-aligned `struct linux_dirent64` entry.
 ///
-/// Returns `None` if `reclen` exceeds `u16::MAX`.
+/// Returns `None` for an invalid filename component or an oversized record.
 pub fn encode_linux_dirent64<'a>(
     ino: u64,
     next_off: i64,
@@ -1923,7 +1926,12 @@ pub fn encode_linux_dirent64<'a>(
     let name_bytes = name.as_bytes();
     let raw_len = 19usize.checked_add(name_bytes.len())?.checked_add(1)?;
     let aligned_len = raw_len.checked_add(7)? & !7usize;
-    let reclen = u16::try_from(aligned_len).ok()?;
+    let Ok(reclen) = u16::try_from(aligned_len) else {
+        return None;
+    };
+    if name_bytes.is_empty() || name_bytes.contains(&0) || name_bytes.contains(&b'/') {
+        return None;
+    }
     let mut out = GuardedVec::with_capacity(aligned_len);
     out.extend_from_slice(&ino.to_le_bytes());
     out.extend_from_slice(&next_off.to_le_bytes());

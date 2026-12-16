@@ -16,13 +16,19 @@ pub(crate) enum Step {
     Invalid,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Decoder {
     code: u32,
     needed: u8,
     seen: u8,
     lower: u8,
     upper: u8,
+}
+
+impl Default for Decoder {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Decoder {

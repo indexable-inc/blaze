@@ -58,7 +58,7 @@ impl<const N: usize> TabBuf<N> {
 
     #[inline]
     pub(crate) fn push_byte(&mut self, b: u8) {
-        if self.len < N {
+        if !self.truncated && self.len < N {
             self.bytes[self.len] = b;
             self.len += 1;
         } else {
@@ -67,8 +67,11 @@ impl<const N: usize> TabBuf<N> {
     }
 
     pub(crate) fn push_str(&mut self, s: &str) {
+        if self.truncated {
+            return;
+        }
         let raw = s.as_bytes();
-        if self.len.saturating_add(raw.len()) <= N {
+        if raw.len() <= N - self.len {
             self.bytes[self.len..self.len + raw.len()].copy_from_slice(raw);
             self.len += raw.len();
             return;
@@ -77,7 +80,7 @@ impl<const N: usize> TabBuf<N> {
         let mut char_buf = [0u8; 4];
         for ch in s.chars() {
             let encoded = ch.encode_utf8(&mut char_buf).as_bytes();
-            if self.len.saturating_add(encoded.len()) > N {
+            if encoded.len() > N - self.len {
                 break;
             }
             self.bytes[self.len..self.len + encoded.len()].copy_from_slice(encoded);
@@ -266,23 +269,21 @@ pub fn format_events_tab<const N: usize>(
 
     let mut reader = log.reader();
     let mut emitted = 0usize;
-    let mut first = true;
-    while let Some(rec) = reader.next_event()? {
+    while emitted < limit && !out.is_truncated() {
+        if let Some(end) = to_seq {
+            if from_seq > end || reader.next_seq() > end {
+                break;
+            }
+        }
+        let Some(rec) = reader.next_event()? else {
+            break;
+        };
         if rec.seq < from_seq {
             continue;
         }
-        if let Some(end) = to_seq
-            && rec.seq > end
-        {
-            break;
-        }
-        if emitted >= limit {
-            break;
-        }
-        if !first {
+        if emitted != 0 {
             out.push_str(",\n");
         }
-        first = false;
         out.push_str("  [");
         out.push_u64(rec.seq.as_u64());
         out.push_str(", ");
@@ -297,7 +298,7 @@ pub fn format_events_tab<const N: usize>(
         emitted += 1;
     }
 
-    if !first {
+    if emitted != 0 {
         out.push_byte(b'\n');
     }
     out.push_str("]\n");

@@ -12,6 +12,30 @@ fn pick(tape: &Tape, max: usize, label: &'static str) -> usize {
     tape.int_in(0..=max, label)
 }
 
+#[test]
+fn unwind_range_must_fit_before_writing() {
+    let unwind = Unwind {
+        code_align: 1,
+        data_align: -8,
+        return_address: 16,
+        cie: &[1],
+        fde: &[2],
+        personality: None,
+        lsda: None,
+    };
+    let mut out = vec![7u8];
+    assert_eq!(
+        crate::frame::write_entry(&unwind, u64::MAX, 1, None, None, &mut out),
+        Err(crate::frame::FrameError::RangeOverflow)
+    );
+    assert_eq!(out, [7]);
+    let entry = crate::frame::write_entry(&unwind, u64::MAX - 1, 1, None, None, &mut out).expect("range fits");
+    assert_eq!(entry.fde, 24);
+    assert_eq!(&out[24..28], &28u32.to_le_bytes());
+    assert_eq!(out[49], 2);
+    assert_eq!(&out[50..], &[0; 10]);
+}
+
 /// A record with what it borrows owned, so a drawn one outlives its draw.
 #[derive(Clone, Debug)]
 struct Owned {
@@ -201,12 +225,47 @@ fn code<'a>(
     }
 }
 
+#[test]
+fn malformed_initializers_and_mismatched_pools_are_refused() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let fixups = [Fixup { at: 0, kind: Kind::GotPcRel32, to: To::Place(0), addend: -4 }];
+    let record = code(Arch::X86_64, &[0; 8], &fixups, &[Place::Static], &[]);
+    assert!(pool(&Record { places: List::of(&[]), ..record }, alloc).is_err());
+    let layout = pool(&record, alloc).expect("one cell");
+    let bounds = [Bound::At(0x2000)];
+    let mut out = Vec::new();
+    let empty = Record { fixups: List::of(&[]), ..record };
+    assert!(place(&empty, &layout, 0x1000, &bounds, &[], &mut out).is_err());
+    let what = What::Static { mutable: false, thread_local: false };
+    let absolute = [Fixup { kind: Kind::Abs64, ..fixups[0] }];
+    out.clear();
+    out.push(42);
+    for invalid in [
+        Record { what, size: 7, ..empty },
+        Record { what, size: 9, ..empty },
+        Record { what, bytes: &[], fixups: List::of(&absolute), ..record },
+    ] {
+        assert!(place_static(&invalid, &bounds, &[], &mut out).is_err());
+        assert_eq!(out.as_slice(), &[42]);
+    }
+}
+
 fn words(bytes: &[u8]) -> Vec<u32> {
     bytes.chunks(4).map(|it| u32::from_le_bytes([it[0], it[1], it[2], it[3]])).collect()
 }
 
 fn le(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|it| it.to_le_bytes()).collect()
+}
+
+#[test]
+fn malformed_external_name_preserves_its_decode_error() {
+    let mut bytes = Vec::new();
+    code(Arch::X86_64, &[0xc3], &[], &[Place::Extern("symbol")], &[]).encode(&mut bytes);
+    let start = bytes.windows(6).position(|name| name == b"symbol").expect("encoded name");
+    bytes[start] = 0xff;
+    assert_eq!(Record::decode(&bytes), Err(WireError::Utf8 { at: start - 1 }));
+    assert!(matches!(Record::decode(&bytes[..start]), Err(WireError::Short { .. })));
 }
 
 /// The control of the invariant above: what differs from a record only in what its layout

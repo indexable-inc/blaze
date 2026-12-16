@@ -164,6 +164,28 @@ fn kitty_plain_text() {
     both(e, kitty_opts(D), b"abcd");
 }
 
+#[test]
+fn malformed_text_never_reaches_raw_output() {
+    let e = KeyEvent { utf8: b"\xff\r", ..ev() };
+    both(e, opts(), b"");
+    both(e, kitty_opts(ALL), b"");
+    both(KeyEvent { key: Key::Enter, ..e }, kitty_opts(ALL), b"\x1b[13u");
+}
+
+#[test]
+fn kitty_release_does_not_replay_ime_text() {
+    let e = KeyEvent { action: Action::Release, utf8: b"commit", ..ev() };
+    both(e, kitty_opts(ALL | EV), b"");
+    both(KeyEvent { key: Key::Enter, ..e }, kitty_opts(ALL | EV), b"\x1b[13;1:3u");
+}
+
+#[test]
+fn legacy_alt_latin1_keeps_utf8() {
+    let e = KeyEvent { mods: Mods::ALT, unshifted_codepoint: Some('é'), ..ev() };
+    let o = EncodeOpts { alt_esc_prefix: true, macos_option_as_alt: OptionAsAlt::True, ..opts() };
+    both(e, o, "\x1bé".as_bytes());
+}
+
 // ghostty key_encode.zig:1237 "kitty: repeat with just disambiguate"
 #[test]
 fn kitty_repeat_with_just_disambiguate() {
@@ -252,6 +274,7 @@ fn kitty_composing_with_no_modifier() {
 fn kitty_composing_with_modifier() {
     let e = KeyEvent { key: Key::ShiftLeft, mods: Mods::SHIFT, composing: true, ..ev() };
     both(e, kitty_opts(D | ALL), b"\x1b[57441;2u");
+    both(KeyEvent { utf8: b"preedit", ..e }, kitty_opts(KittyFlags::ALL), b"\x1b[57441;2u");
 }
 
 // ghostty key_encode.zig:1476 "kitty: composed text with report all"
@@ -472,6 +495,8 @@ fn kitty_report_associated_on_release() {
 fn kitty_alternates_omit_control_characters() {
     let e = KeyEvent { key: Key::Delete, utf8: &[0x7F], ..ev() };
     both(e, kitty_opts(D | ALT | ALL), b"\x1b[3~");
+    let shifted = KeyEvent { key: Key::KeyA, mods: Mods::SHIFT, unshifted_codepoint: Some('a'), ..e };
+    both(shifted, kitty_opts(KittyFlags::ALL), b"\x1b[97;2u");
 }
 
 // ghostty key_encode.zig:1848 "kitty: enter with utf8 (dead key state)"

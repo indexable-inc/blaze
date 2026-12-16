@@ -224,10 +224,12 @@ fn every_run_message_round_trips_and_every_cut_is_refused() {
         match message {
             Message::Up(up) => {
                 assert_eq!(Up::decode(item), Ok((id, up)));
+                assert_eq!(Up::decode(&stream[4..]), Err(WireError::Left { at: item.len() }));
                 assert!(Down::decode(item).is_err(), "an up message read as a down one: {owned:?}");
             }
             Message::Down(down) => {
                 assert_eq!(Down::decode(item), Ok((id, down)));
+                assert_eq!(Down::decode(&stream[4..]), Err(WireError::Left { at: item.len() }));
                 assert!(Up::decode(item).is_err(), "a down message read as an up one: {owned:?}");
             }
         }
@@ -241,6 +243,20 @@ fn every_run_message_round_trips_and_every_cut_is_refused() {
             );
         }
     });
+}
+
+#[test]
+fn partial_position_words_are_refused_at_the_byte_string() {
+    for len in 1..4 {
+        let values = &[0; 4][..len];
+        let down = Down::Positioned { slot: Slot(1), tier: Tier::Zero, record: RecordId([0; 32]), values };
+        let frame = encoded(&Message::Down(down), 1);
+        let item = &frame[4..];
+        assert_eq!(
+            Down::decode(item),
+            Err(WireError::Range { at: item.len() - len - 1, what: "source positions must be whole u32 values" })
+        );
+    }
 }
 
 /// `Need { need: Slot(3), thread: 7 }` under id 1, byte for byte: `{id, run, body}` with its

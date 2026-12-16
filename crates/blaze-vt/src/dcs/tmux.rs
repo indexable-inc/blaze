@@ -186,6 +186,9 @@ impl<'a> ControlParser<'a> {
             }
         }
         if self.buf.try_push(byte).is_err() {
+            // A refused '%' leaves no line for finish_notification. A later
+            // refusal would splice the remaining bytes onto a partial record.
+            self.broken();
             return Err(Refusal::Alloc);
         }
         Ok(None)
@@ -219,7 +222,14 @@ impl<'a> ControlParser<'a> {
             | Some(
                 Parsed::SessionsChanged | Parsed::WindowAdd(_) | Parsed::WindowPaneChanged(..),
             ) => self.buf.clear(),
-            Some(_) => {}
+            Some(
+                Parsed::Output(..)
+                | Parsed::SessionChanged(..)
+                | Parsed::LayoutChange(..)
+                | Parsed::WindowRenamed(..)
+                | Parsed::ClientDetached(_)
+                | Parsed::ClientSessionChanged(..),
+            ) => {}
         }
         parsed.map(Event::Line)
     }

@@ -115,7 +115,7 @@ impl<C: PlaceholderCells> VirtualPlacements<'_, C> {
         self.col = 0;
         match self.row.checked_add(1) {
             Some(r) if r <= self.last_row => self.row = r,
-            _ => self.done = true,
+            Some(_) | None => self.done = true,
         }
     }
 }
@@ -267,11 +267,13 @@ impl VirtualPlacement {
                 .find(|(k, p)| k.image_id == self.image_id && p.location == Location::Virtual)
                 .map(|(_, p)| p)
         };
-        let placement = placement.ok_or(VirtualError::MissingPlacement)?;
+        let placement = placement
+            .filter(|p| p.location == Location::Virtual)
+            .ok_or(VirtualError::MissingPlacement)?;
         let mut rows = placement.rows;
         let mut columns = placement.columns;
         // ghostty divides by the cell size unchecked; a zero cell size is refused here.
-        if (rows == 0 && cell_height == 0) || (columns == 0 && cell_width == 0) {
+        if cell_height == 0 || cell_width == 0 || image.width == 0 || image.height == 0 {
             return Err(VirtualError::GridOutOfBounds);
         }
         if rows == 0 {
@@ -298,8 +300,10 @@ impl VirtualPlacement {
         let (grid_rows, grid_cols) = self.grid(storage, img, cell_width, cell_height)?;
         let img_w = f64::from(img.width);
         let img_h = f64::from(img.height);
-        let rows_px = f64::from(grid_rows) * f64::from(cell_height);
-        let cols_px = f64::from(grid_cols) * f64::from(cell_width);
+        let rows_px =
+            f64::from(grid_rows.checked_mul(cell_height).ok_or(VirtualError::GridOutOfBounds)?);
+        let cols_px =
+            f64::from(grid_cols.checked_mul(cell_width).ok_or(VirtualError::GridOutOfBounds)?);
 
         // The scale to the placement's size and the centring offsets, in pixels.
         let (x_scale, y_scale, sx_offset, sy_offset) = if img_w * rows_px > img_h * cols_px {
@@ -369,14 +373,27 @@ impl VirtualPlacement {
         if src_w <= 0.0 || src_h <= 0.0 {
             return Ok(RenderPlacement::nothing(self.at));
         }
+        // Adjacent runs share a rounded edge. When magnification makes a run
+        // narrower than a source pixel, sample the pixel at its centre.
+        let span = |start: f64, extent: f64, limit: u32| {
+            let first = round_u32(start).min(limit);
+            let end = round_u32(start + extent).min(limit);
+            if first < end {
+                (first, end - first)
+            } else {
+                (((start + extent / 2.0) as u32).min(limit - 1), 1)
+            }
+        };
+        let (source_x, source_width) = span(src_x, src_w, img.width);
+        let (source_y, source_height) = span(src_y, src_h, img.height);
         Ok(RenderPlacement {
             top_left: self.at,
             offset_x: round_u32(x_offset * x_scale),
             offset_y: round_u32(y_offset * y_scale),
-            source_x: round_u32(src_x),
-            source_y: round_u32(src_y),
-            source_width: round_u32(src_w),
-            source_height: round_u32(src_h),
+            source_x,
+            source_y,
+            source_width,
+            source_height,
             dest_width: round_u32(width),
             dest_height: round_u32(height),
         })
@@ -439,7 +456,7 @@ mod tests {
                 let r = &mut self.rows[row];
                 match r.last_mut() {
                     Some(cell) if is_mark => cell.0.push(c as u32),
-                    _ => r.push((alloc::vec![c as u32], fg, underline)),
+                    Some(_) | None => r.push((alloc::vec![c as u32], fg, underline)),
                 }
             }
         }
@@ -696,6 +713,21 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_runs_share_source_edges_and_magnified_runs_keep_a_pixel() {
+        let s = dog(3, 1);
+        let img = s.image_by_id(1).unwrap();
+        let middle = VirtualPlacement { col: 1, width: 1, ..run(0) };
+        let r = middle.render(&s, img, 500, 918).unwrap();
+        assert_eq!((r.source_x, r.source_width), (167, 166));
+
+        let s = dog(1500, 1);
+        let img = s.image_by_id(1).unwrap();
+        let last = VirtualPlacement { col: 1499, width: 1, ..run(0) };
+        let r = last.render(&s, img, 1, 918).unwrap();
+        assert_eq!((r.source_x, r.source_width, r.dest_width), (499, 1, 1));
+    }
+
+    #[test]
     fn render_placement_errors() {
         let s = dog(0, 0);
         let img = s.image_by_id(1).unwrap();
@@ -704,6 +736,10 @@ mod tests {
         assert_eq!(run(0).render(&s, img, 0, 80), Err(VirtualError::GridOutOfBounds));
         let missing = VirtualPlacement { placement_id: 7, ..run(0) };
         assert_eq!(missing.render(&s, img, 36, 80), Err(VirtualError::MissingPlacement));
+        let s = dog(4, 2);
+        let img = s.image_by_id(1).unwrap();
+        assert_eq!(run(0).render(&s, img, 0, 80), Err(VirtualError::GridOutOfBounds));
+        assert_eq!(run(0).render(&s, img, u32::MAX, 80), Err(VirtualError::GridOutOfBounds));
         let s = dog(70_000, 1);
         let img = s.image_by_id(1).unwrap();
         assert_eq!(run(0).render(&s, img, 36, 80), Err(VirtualError::GridOutOfBounds));

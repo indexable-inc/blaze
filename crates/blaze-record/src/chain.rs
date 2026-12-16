@@ -85,10 +85,10 @@ impl Tally {
     }
 
     /// One walk, of `lists` read-lists, that found an answer when `hit`.
-    fn walked(&self, lists: u32, hit: bool) {
+    fn walked(&self, lists: u64, hit: bool) {
         self.lookups.fetch_add(1, Ordering::Relaxed);
         if lists > 0 {
-            self.lists.fetch_add(u64::from(lists), Ordering::Relaxed);
+            self.lists.fetch_add(lists, Ordering::Relaxed);
         }
         if hit {
             self.hits.fetch_add(1, Ordering::Relaxed);
@@ -116,7 +116,7 @@ pub struct Counts {
     pub lookups: u64,
     /// Those that found an answer ([`Found::Hit`], [`Walked::Found`]).
     pub hits: u64,
-    /// Read-lists read from the store and opened.
+    /// Read-lists opened, including generation probes and failed validations.
     pub lists: u64,
     /// Reads whose value now was asked for, each a hash made again by the caller: the ones
     /// that had none ([`lookup`]'s `digest` giving `None`) too.
@@ -223,13 +223,31 @@ fn get<S: Store>(
     store.get(kind, key).map_err(|error| Error::Store { doing, key: *key, error })
 }
 
+/// An occupied slot is evidence of a filed list only after checking its bytes.
+/// Search opens its own list to pass the borrowed view to the visitor.
+fn occupied<S: Store>(
+    store: &S,
+    base: &ContentId,
+    at: Slot,
+    key: &ContentId,
+    on_read: impl FnOnce(),
+) -> Result<Option<S::Held>, Error<S::Error>> {
+    let held = get(store, Kind::List, Doing::ReadingList, key)?;
+    if let Some(value) = &held {
+        on_read();
+        ListRef::open(S::bytes(value), base).map_err(|why| Error::List { at, why })?;
+    }
+    Ok(held)
+}
+
 /// What a lookup found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Found<H> {
     /// The answer under `key`, whose read-list is in slot `at`: every read the list names has
     /// now the digest it had when the answer was kept.
     Hit { answer: H, key: ContentId, at: Slot },
-    /// No answer. `lists` read-lists were read. `full`: the chain is at its bound, so a list
+    /// No answer. `lists` read-lists were searched, excluding generation probes.
+    /// `full`: the chain is at its bound, so a list
     /// the chain does not hold cannot be placed ([`Placed::Full`]).
     Miss { lists: u32, full: bool },
 }
@@ -317,18 +335,20 @@ where
     V: FnMut(Slot, &[u8], ListRef<'_>) -> Result<Option<T>, E>,
 {
     let mut lists = 0;
-    let walked = walk_chain(store, bounds, base, visit, &mut lists);
-    store.tally().walked(lists, matches!(walked, Ok(Walked::Found { .. })));
+    let mut probes = 0;
+    let walked = walk_chain(store, bounds, base, visit, &mut lists, &mut probes);
+    store.tally().walked(u64::from(lists) + probes, matches!(walked, Ok(Walked::Found { .. })));
     walked
 }
 
-/// [`walk`], uncounted: `lists` is how many read-lists it read, whatever it came to.
+/// Count searched lists separately from probes, even on error.
 fn walk_chain<S, T, E, V>(
     store: &S,
     bounds: Bounds,
     base: &ContentId,
     mut visit: V,
     lists: &mut u32,
+    probes: &mut u64,
 ) -> Result<Walked<T>, E>
 where
     S: Store,
@@ -341,9 +361,9 @@ where
         Searched::Full => {}
     }
     let open = first_open(bounds.generations, |generation| {
-        let last = list_key(base, Slot { generation, n: bounds.width - 1 });
+        let at = Slot { generation, n: bounds.width - 1 };
         Ok::<bool, Error<S::Error>>(
-            get(store, Kind::List, Doing::ReadingList, &last)?.is_some(),
+            occupied(store, base, at, &list_key(base, at), || *probes += 1)?.is_some(),
         )
     })?;
     // The newest lists first. Generation 0 is searched above; the bound itself holds nothing.
@@ -472,7 +492,7 @@ impl<'a, A: Allocator> Filing<'a, A> {
         if self.placed_at(at).is_some() {
             return Ok(true);
         }
-        Ok(get(store, Kind::List, Doing::ReadingList, &list_key(&self.base, at))?.is_some())
+        Ok(occupied(store, &self.base, at, &list_key(&self.base, at), || {})?.is_some())
     }
 
     /// Places `list` (the bytes [`crate::write_list`] wrote for this base) in the chain: in
@@ -527,7 +547,7 @@ impl<'a, A: Allocator> Filing<'a, A> {
                 None => {}
             }
             let key = list_key(&self.base, at);
-            match get(store, Kind::List, Doing::ReadingList, &key)? {
+            match occupied(store, &self.base, at, &key, || {})? {
                 Some(held) if S::bytes(&held) == list => {
                     self.remember(at, list);
                     return Ok(Some(Placed::Kept(at)));
@@ -538,12 +558,14 @@ impl<'a, A: Allocator> Filing<'a, A> {
             if !put {
                 return Ok(None);
             }
+            // A bad write would permanently poison this write-once chain.
+            ListRef::open(list, &self.base).map_err(|why| Error::List { at, why })?;
             match store.put(Kind::List, key, list) {
                 Ok(()) => {
                     self.remember(at, list);
                     return Ok(Some(Placed::Written(at)));
                 }
-                Err(error) => match get(store, Kind::List, Doing::ReadingList, &key)? {
+                Err(error) => match occupied(store, &self.base, at, &key, || {})? {
                     Some(held) if S::bytes(&held) == list => {
                         self.remember(at, list);
                         return Ok(Some(Placed::Kept(at)));

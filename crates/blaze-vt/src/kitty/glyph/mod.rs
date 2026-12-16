@@ -241,7 +241,7 @@ mod tests {
         let mut g = Glossary::new(alloc());
         run(&mut g, &reg("e0a0"));
         run(&mut g, &reg("e0a1"));
-        for data in [&b"c;cp=zz"[..], b"c;cp=", b"c;cp=200000"] {
+        for data in [&b"c;cp=zz"[..], b"c;cp=", b"c;cp=200000", b"c;cp", b"c;cp=e0a0;cp"] {
             assert_eq!(run(&mut g, data), clear_err(Reason::MalformedPayload));
             assert!(g.contains(0xE0A0) && g.contains(0xE0A1));
         }

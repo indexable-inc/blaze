@@ -120,7 +120,9 @@ pub enum TierUpDown<'a> {
 /// Ordinary run-wire frames (`{"id", "run", "body"}`) and patch-protocol frames
 /// (`{"id", "body", "schema"}`) always return `false`.
 pub fn is_tier_up_frame(item: &[u8]) -> bool {
-    let mut from = Reader::new(item);
+    let Ok(mut from) = Reader::frame(item) else {
+        return false;
+    };
     if from.map(3, "a tier-up message, a map of 3").is_err() {
         return false;
     }
@@ -128,6 +130,9 @@ pub fn is_tier_up_frame(item: &[u8]) -> bool {
         return false;
     }
     from.key("tu").is_ok()
+        && from.uint().is_ok()
+        && from.key("body").is_ok()
+        && from.map(1, "a body, a map of one variant").is_ok()
 }
 
 fn tier_up_frame<O: Bytes>(
@@ -145,18 +150,11 @@ fn tier_up_frame<O: Bytes>(
     to.uint(u64::from(TIER_UP_SCHEMA));
     to.text("body");
     body(&mut to);
-    let bytes = out.as_mut_slice();
-    let body_len = bytes.len() - start - 4;
-    let Some(len) = u32::try_from(body_len).ok().filter(|&n| n <= LONGEST_FRAME) else {
-        out.truncate(start);
-        return Err(WireError::Long { len: u64::try_from(body_len).unwrap_or(u64::MAX) });
-    };
-    bytes[start..start + 4].copy_from_slice(&len.to_be_bytes());
-    Ok(())
+    super::finish_frame(out, start, LONGEST_FRAME)
 }
 
 fn tier_up_envelope(item: &[u8]) -> Result<(u64, Reader<'_>), WireError> {
-    let mut from = Reader::new(item);
+    let mut from = Reader::frame(item)?;
     from.map(3, "a tier-up message, a map of 3")?;
     from.key("id")?;
     let msg_id = from.uint()?;
@@ -356,8 +354,7 @@ impl<'a> TierUpDown<'a> {
                 let record = RecordId(id(&mut from, "a record id is 32 bytes")?);
                 from.key("symbol")?;
                 let symbol = Symbol(id(&mut from, "a symbol is 32 bytes")?);
-                from.key("values")?;
-                let values = from.bytes()?;
+                let values = super::run::position_values(&mut from)?;
                 from.key("inlined")?;
                 let inlined = List::read(&mut from)?;
                 from.key("code_record")?;
@@ -386,8 +383,7 @@ impl<'a> TierUpDown<'a> {
                 let record = RecordId(id(&mut from, "a record id is 32 bytes")?);
                 from.key("symbol")?;
                 let symbol = Symbol(id(&mut from, "a symbol is 32 bytes")?);
-                from.key("values")?;
-                let values = from.bytes()?;
+                let values = super::run::position_values(&mut from)?;
                 from.key("code_record")?;
                 let code_at = from.at();
                 let code_record = from.bytes()?;
@@ -422,6 +418,8 @@ mod tests {
         let (item, took) = split(&buf).expect("split").expect("whole");
         assert_eq!(took, buf.len());
         assert!(is_tier_up_frame(item));
+        // The frame ends immediately after "tu", before its schema or body.
+        assert!(!is_tier_up_frame(&item[..8]));
         assert_eq!(cbor::check(item, cbor::Limits::SHIPPED, alloc).map_err(|e| alloc::format!("{e}")), Ok(()));
         assert_eq!(TierUpUp::decode(item), Ok((9, req)));
         assert!(TierUpDown::decode(item).is_err());
@@ -429,6 +427,9 @@ mod tests {
         for cut in 0..item.len() {
             assert!(TierUpUp::decode(&item[..cut]).is_err());
         }
+        let at = item.len();
+        (&mut *buf, alloc).extend_from_slice(&[0]);
+        assert_eq!(TierUpUp::decode(&buf[4..]), Err(WireError::Left { at }));
 
         let enable = TierUpDown::Enable { threshold: TIER_UP_CALL_THRESHOLD, max_inflight: 32 };
         buf.clear();
@@ -437,6 +438,9 @@ mod tests {
         assert!(is_tier_up_frame(item));
         assert_eq!(cbor::check(item, cbor::Limits::SHIPPED, alloc).map_err(|e| alloc::format!("{e}")), Ok(()));
         assert_eq!(TierUpDown::decode(item), Ok((1, enable)));
+        let at = item.len();
+        (&mut *buf, alloc).extend_from_slice(&[0]);
+        assert_eq!(TierUpDown::decode(&buf[4..]), Err(WireError::Left { at }));
 
         let ready = TierUpDown::Ready(TierUpReady {
             slot: Slot(17),

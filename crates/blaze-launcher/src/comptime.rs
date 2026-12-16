@@ -230,9 +230,16 @@ fn page() -> Result<u64, ComptimeError> {
 /// cross now. `alloc` is the process's, for the layer's own state (never the code's `malloc`,
 /// never `Global`).
 pub fn install(alloc: Alloc<'static>) -> Result<(), ComptimeError> {
-    // Whether descriptor 4 is open (`fcntl(F_GETFD)`); changes nothing.
-    if close_on_exec(FD).is_err() {
-        return Err(ComptimeError::NoHost);
+    // Inherited across the launcher's exec only. A later exec must not keep
+    // the host waiting for EOF on this child's transport.
+    match super::unix::retry_intr(|| {
+        if close_on_exec(FD)? { Ok(()) } else { blaze_sys::posix::io::set_close_on_exec(FD, true) }
+    }) {
+        Ok(()) => {}
+        Err(Errno::BadF) => return Err(ComptimeError::NoHost),
+        Err(errno) => {
+            return Err(ComptimeError::Install(InstallError::Fault(ChildFault::Transport(io(errno)))));
+        }
     }
     let page = page()?;
     let real = real()?;

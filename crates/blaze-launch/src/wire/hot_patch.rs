@@ -216,7 +216,9 @@ pub enum HotPatchUp {
 /// Returns `true` iff `item` (one frame payload from [`super::split`]) carries the hot-patch
 /// reply envelope (`{"id": uint, "ph": uint, "body": ...}`).
 pub fn is_hot_patch_frame(item: &[u8]) -> bool {
-    let mut from = Reader::new(item);
+    let Ok(mut from) = Reader::frame(item) else {
+        return false;
+    };
     if from.map(3, "a hot-patch reply, a map of 3").is_err() {
         return false;
     }
@@ -224,6 +226,9 @@ pub fn is_hot_patch_frame(item: &[u8]) -> bool {
         return false;
     }
     from.key("ph").is_ok()
+        && from.uint().is_ok()
+        && from.key("body").is_ok()
+        && from.map(1, "a hot-patch body, a map of one variant").is_ok()
 }
 
 impl HotPatchUp {
@@ -271,19 +276,12 @@ impl HotPatchUp {
                 to.uint(generation);
             }
         }
-        let bytes = out.as_mut_slice();
-        let len = (bytes.len() - start - 4) as u64;
-        if len > u64::from(LONGEST_FRAME) {
-            out.truncate(start);
-            return Err(WireError::Long { len });
-        }
-        bytes[start..start + 4].copy_from_slice(&(len as u32).to_be_bytes());
-        Ok(())
+        super::finish_frame(out, start, LONGEST_FRAME)
     }
 
     /// Decodes one hot-patch reply frame payload (from [`super::split`]).
     pub fn decode(item: &[u8]) -> Result<(u64, HotPatchUp), WireError> {
-        let mut from = Reader::new(item);
+        let mut from = Reader::frame(item)?;
         from.map(3, "a hot-patch reply, a map of 3")?;
         from.key("id")?;
         let msg_id = from.uint()?;
@@ -364,11 +362,16 @@ mod tests {
             let (item, took) = split(&buf).expect("split").expect("frame");
             assert_eq!(took, buf.len());
             assert!(is_hot_patch_frame(item));
+            // These single-byte ids put the end of the "ph" key at offset 8.
+            assert!(!is_hot_patch_frame(&item[..8]));
             assert_eq!(deterministic(item).map_err(|e| e.to_string()), Ok(()));
             assert_eq!(HotPatchUp::decode(item), Ok((idx as u64 + 1, *msg)));
             for cut in 0..item.len() {
                 assert!(HotPatchUp::decode(&item[..cut]).is_err());
             }
+            let at = item.len();
+            buf.push(0);
+            assert_eq!(HotPatchUp::decode(&buf[4..]), Err(WireError::Left { at }));
         }
     }
 }

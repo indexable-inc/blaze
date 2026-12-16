@@ -29,10 +29,11 @@ const NOTE_LEN_AT: usize = 8 + 32;
 const COUNT_AT: usize = 8 + 32 + 4;
 
 fn len32(len: usize) -> [u8; 4] {
-    u32::try_from(len).unwrap_or(u32::MAX).to_le_bytes()
+    u32::try_from(len).expect("read-list length exceeds the u32 wire format").to_le_bytes()
 }
 
 /// Appends to `out` the read-list of `base` whose reads are named `reads`, in that order.
+/// Panics if a note length, name length or read count exceeds the u32 wire format.
 pub fn write_list<A: Allocator, R: AsRef<[u8]>>(
     out: &mut OwnVec<u8, A>,
     base: &ContentId,
@@ -44,6 +45,7 @@ pub fn write_list<A: Allocator, R: AsRef<[u8]>>(
 
 /// As [`write_list`], for a note that is not bytes yet: `note` appends it to `out` (and does
 /// nothing else to `out`), so it is encoded once, in place.
+/// Panics on the same limits as [`write_list`] or if the note truncates the header.
 pub fn write_list_with<A: Allocator, R: AsRef<[u8]>>(
     out: &mut OwnVec<u8, A>,
     base: &ContentId,
@@ -57,21 +59,17 @@ pub fn write_list_with<A: Allocator, R: AsRef<[u8]>>(
     out.extend_from_slice(&base.0);
     out.extend_from_slice(&[0; 8]);
     note(out);
-    let note_len = out.len().saturating_sub(start + HEAD);
-    if let Some(dst) = out.get_mut(start + NOTE_LEN_AT..start + COUNT_AT) {
-        dst.copy_from_slice(&len32(note_len));
-    }
-    let mut count = 0_usize;
+    let note_len = out.len().checked_sub(start + HEAD).expect("note truncated read-list header");
+    out[start + NOTE_LEN_AT..start + COUNT_AT].copy_from_slice(&len32(note_len));
+    let mut count = 0_u32;
     for read in reads {
+        count = count.checked_add(1).expect("read count exceeds the u32 wire format");
         let read = read.as_ref();
         // alloc: as above
         out.extend_from_slice(&len32(read.len()));
         out.extend_from_slice(read);
-        count += 1;
     }
-    if let Some(dst) = out.get_mut(start + COUNT_AT..start + HEAD) {
-        dst.copy_from_slice(&len32(count));
-    }
+    out[start + COUNT_AT..start + HEAD].copy_from_slice(&count.to_le_bytes());
 }
 
 /// The read-list of `base` with no note and no reads, as [`write_list`] writes it. Its bytes
@@ -158,11 +156,11 @@ impl<'a> ListRef<'a> {
         }
         let (note_len, rest) = take_u32(rest)?;
         let (count, rest) = take_u32(rest)?;
-        let (note, reads) = take(rest, usize::try_from(note_len).expect("u32 length fits usize"))?;
+        let (note, reads) = take(rest, usize::try_from(note_len).map_err(|_| ListError::Short)?)?;
         let mut rest = reads;
         for _ in 0..count {
             let (len, after) = take_u32(rest)?;
-            (_, rest) = take(after, usize::try_from(len).expect("u32 length fits usize"))?;
+            (_, rest) = take(after, usize::try_from(len).map_err(|_| ListError::Short)?)?;
         }
         if !rest.is_empty() {
             return Err(ListError::Trailing);
@@ -203,8 +201,9 @@ impl<'a> Iterator for Reads<'a> {
         if self.left == 0 {
             return None;
         }
-        let (len, after) = take_u32(self.rest).ok()?;
-        let (name, rest) = take(after, usize::try_from(len).expect("u32 length fits usize")).ok()?;
+        let (len, after) = take_u32(self.rest).expect("ListRef validated the read length");
+        let len = usize::try_from(len).expect("ListRef validated the length fits usize");
+        let (name, rest) = take(after, len).expect("ListRef validated the read name");
         self.left -= 1;
         self.rest = rest;
         Some(name)

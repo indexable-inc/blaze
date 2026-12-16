@@ -320,6 +320,9 @@ impl Up {
     /// Writes the message as one frame onto the end of `out`. A message too long for a frame
     /// leaves `out` as it was.
     pub fn encode<O: Bytes>(&self, id: u64, out: &mut O) -> Result<(), WireError> {
+        if let Up::Fault { fault } = self {
+            fault.check_for_write()?;
+        }
         run_frame(id, out, |to| match self {
             Up::Need { need, thread } => {
                 variant(to, "Need", 2);
@@ -458,8 +461,7 @@ impl<'a> Down<'a> {
                 if name == "Publish" {
                     Down::Publish { slot, tier, record }
                 } else {
-                    from.key("values")?;
-                    Down::Positioned { slot, tier, record, values: from.bytes()? }
+                    Down::Positioned { slot, tier, record, values: position_values(&mut from)? }
                 }
             }
             personality::NAME => Down::Personality { slot: personality::read(&mut from)? },
@@ -486,8 +488,7 @@ impl<'a> Down<'a> {
                 let slot = Slot(from.uint32("a slot past the 32 bits a table has")?);
                 from.key("record")?;
                 let record = RecordId(id(&mut from, "a record id is 32 bytes")?);
-                from.key("values")?;
-                let values = from.bytes()?;
+                let values = position_values(&mut from)?;
                 from.key("inlined")?;
                 let inlined = List::read(&mut from)?;
                 Down::Promote { slot, record, inlined, values }
@@ -541,6 +542,17 @@ impl<'a> Down<'a> {
     }
 }
 
+/// Placement checks the row count against the record. The wire can already reject partial words.
+pub(super) fn position_values<'a>(from: &mut Reader<'a>) -> Result<&'a [u8], WireError> {
+    from.key("values")?;
+    let at = from.at();
+    let values = from.bytes()?;
+    if !values.len().is_multiple_of(4) {
+        return Err(WireError::Range { at, what: "source positions must be whole u32 values" });
+    }
+    Ok(values)
+}
+
 fn publication_fields<O: Bytes>(to: &mut Writer<'_, O>, slot: Slot, tier: Tier, record: RecordId) {
     to.text("slot");
     to.uint(u64::from(slot.0));
@@ -567,21 +579,14 @@ fn run_frame<O: Bytes>(
     to.uint(u64::from(RUN_SCHEMA));
     to.text("body");
     body(&mut to);
-    let bytes = out.as_mut_slice();
-    let len = (bytes.len() - start - 4) as u64;
-    if len > u64::from(LONGEST_FRAME) {
-        out.truncate(start);
-        return Err(WireError::Long { len });
-    }
-    bytes[start..start + 4].copy_from_slice(&(len as u32).to_be_bytes());
-    Ok(())
+    super::finish_frame(out, start, LONGEST_FRAME)
 }
 
 /// Reads a run message's envelope up to its body: the id, and the reader at the body. The
 /// schema comes before the body, so a message of another schema is refused as that, not as a
 /// malformed body; the caller reads the body and then [`Reader::end`].
 fn run_envelope(item: &[u8]) -> Result<(u64, Reader<'_>), WireError> {
-    let mut from = Reader::new(item);
+    let mut from = Reader::frame(item)?;
     from.map(3, "a run message, a map of 3")?;
     from.key("id")?;
     let id = from.uint()?;

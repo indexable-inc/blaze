@@ -70,7 +70,11 @@ impl Cell {
 
     /// A narrow or wide cell holding `cp` in style `style`.
     pub const fn new(cp: u32, style: u16, wide: Wide) -> Cell {
-        Cell(cp as u64 | (style as u64) << STYLE_SHIFT | (wide as u64) << WIDE_SHIFT)
+        Cell(
+            (cp as u64 & ((1 << CP_BITS) - 1))
+                | (style as u64) << STYLE_SHIFT
+                | (wide as u64) << WIDE_SHIFT,
+        )
     }
 
     /// A background-only cell: no text, style `style` (one with only a background).
@@ -88,7 +92,7 @@ impl Cell {
     }
 
     pub fn set_codepoint(&mut self, cp: u32) {
-        self.0 = (self.0 & !((1 << CP_BITS) - 1)) | u64::from(cp);
+        self.0 = (self.0 & !((1 << CP_BITS) - 1)) | (u64::from(cp) & ((1 << CP_BITS) - 1));
     }
 
     pub const fn style_id(self) -> u16 {
@@ -250,8 +254,16 @@ struct Page<'a> {
 
 impl<'a> Page<'a> {
     fn new(page_rows: usize, cols: usize, alloc: Alloc<'a>) -> Result<Page<'a>, AllocFailure> {
-        let mut cells = Vec::try_with_capacity_in(page_rows * cols, alloc)?;
-        cells.resize(page_rows * cols, Cell::BLANK);
+        // Every row offset must fit the packed u32 header on every host.
+        let count = page_rows.checked_mul(cols)
+            .filter(|&n| n > 0 && n <= u32::MAX as usize)
+            .ok_or(AllocFailure::CapacityOverflow {
+                what: "blaze_vt::page::Page::cells",
+                len: page_rows,
+                additional: cols,
+            })?;
+        let mut cells = Vec::try_with_capacity_in(count, alloc)?;
+        cells.resize(count, Cell::BLANK);
         let mut rows = Vec::try_with_capacity_in(page_rows, alloc)?;
         for i in 0..page_rows {
             rows.push(Row::at((i * cols) as u32));
@@ -294,10 +306,7 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
         alloc: Alloc<'a>,
         plant: P,
     ) -> Result<PageList<'a, P>, AllocFailure> {
-        assert!(
-            cols > 0 && rows > 0 && page_rows > 0,
-            "a page list needs a row, a column and a page row"
-        );
+        Self::validate_size(cols, rows, page_rows)?;
         let mut list = PageList {
             alloc,
             pages: VecDeque::new_in(alloc),
@@ -313,6 +322,29 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
             list.grow()?;
         }
         Ok(list)
+    }
+
+    pub(crate) fn validate_size(
+        cols: usize,
+        rows: usize,
+        page_rows: usize,
+    ) -> Result<(), AllocFailure> {
+        // Reject impossible active areas before attempting a page-at-a-time
+        // allocation that can never finish. Count the last partial page too.
+        let bytes = cols.checked_mul(size_of::<Cell>())
+            .and_then(|n| n.checked_add(size_of::<Row>()))
+            .and_then(|n| n.checked_mul(page_rows));
+        if cols == 0 || rows == 0 || page_rows == 0
+            || cols > u32::MAX as usize / page_rows
+            || bytes.and_then(|n| n.checked_mul(rows.div_ceil(page_rows))).is_none()
+        {
+            return Err(AllocFailure::CapacityOverflow {
+                what: "blaze_vt::page::PageList",
+                len: rows,
+                additional: cols,
+            });
+        }
+        Ok(())
     }
 
     pub fn cols(&self) -> usize {
@@ -358,8 +390,8 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
     /// The byte cap in force: the caller's, or enough for the active area and one page more
     /// (ghostty's `maxSize`, `minMaxSize`, PageList.zig:491).
     fn max_size(&self) -> usize {
-        let pages = self.rows.div_ceil(self.page_rows) + 1;
-        self.max_bytes.max(pages * self.page_bytes())
+        let pages = self.rows.div_ceil(self.page_rows).saturating_add(1);
+        self.max_bytes.max(pages.saturating_mul(self.page_bytes()))
     }
 
     fn locate(&self, r: usize) -> (usize, usize) {
@@ -479,7 +511,7 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
         }
         let first_rows = self.page_rows - self.start;
         if self.pages.len() >= 2
-            && self.bytes() + self.page_bytes() > self.max_size()
+            && self.bytes().saturating_add(self.page_bytes()) > self.max_size()
             && self.total - first_rows + 1 >= self.rows
         {
             first_rows
@@ -503,13 +535,7 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
                 }
                 None => {
                     let page = Page::new(self.page_rows, self.cols, self.alloc)?;
-                    if let Err(refused) = self.pages.try_push_back(page) {
-                        drop(refused);
-                        return Err(AllocFailure::Refused {
-                            what: "blaze_vt::page::PageList::pages",
-                            layout: core::alloc::Layout::new::<Page<'_>>(),
-                        });
-                    }
+                    self.pages.try_push_back(page).map_err(|refused| refused.why)?;
                 }
             }
         }
@@ -564,11 +590,14 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
 
     /// Every row dropped and the list as new: `rows` blank rows.
     pub fn reset(&mut self) -> Result<(), AllocFailure> {
-        self.pages.clear();
+        // The active area already fits. Reset cannot strand a partial screen
+        // if the allocator would refuse a replacement page.
         self.start = 0;
-        self.total = 0;
-        for _ in 0..self.rows {
-            self.grow()?;
+        self.truncate_back(self.scrollback());
+        for r in 0..self.rows {
+            let (row, cells) = self.row_and_cells_mut(r);
+            row.reset();
+            cells.fill(Cell::BLANK);
         }
         Ok(())
     }
@@ -595,13 +624,7 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
         let end = self.start + self.total;
         if end == self.pages.len() * self.page_rows {
             let page = Page::new(self.page_rows, self.cols, self.alloc)?;
-            if let Err(refused) = self.pages.try_push_back(page) {
-                drop(refused);
-                return Err(AllocFailure::Refused {
-                    what: "blaze_vt::page::PageList::pages",
-                    layout: core::alloc::Layout::new::<Page<'_>>(),
-                });
-            }
+            self.pages.try_push_back(page).map_err(|refused| refused.why)?;
         }
         self.total += 1;
         let r = self.total - 1;
