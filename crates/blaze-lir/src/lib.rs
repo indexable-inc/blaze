@@ -118,6 +118,8 @@ pub mod defunc;
 /// backend's tests through the `eval` feature. Never in a build.
 #[cfg(any(test, feature = "eval"))]
 pub mod eval;
+/// Outline frame-requiring paths after module inlining.
+pub mod fastpath;
 pub mod flags;
 /// Deterministic fuel-accounting and cooperative-preemption pass for multi-tenant serverless LIR.
 pub mod fuel;
