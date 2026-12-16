@@ -22,6 +22,7 @@
 use core::fmt;
 use core::marker::PhantomData;
 
+use blaze_pqc::ct::zeroize_bytes;
 use blaze_sfi_verify::{
     SfiVerifyError, SfiVerifyPolicy, VerifiedAarch64Blob, verify_aarch64_blob,
 };
@@ -106,21 +107,24 @@ impl core::error::Error for CompartmentError {}
 
 /// Base-relative 32-bit offset into a compartment's `x26` isolated slice (never a host pointer).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub struct CompartmentOffset(u32);
+pub struct CompartmentOffset {
+    offset: u32,
+    generation: u64,
+}
 
 impl CompartmentOffset {
     /// Raw 32-bit offset relative to `x26`.
     #[inline]
     #[must_use]
     pub const fn as_u32(self) -> u32 {
-        self.0
+        self.offset
     }
 
     /// Convert to `usize` without loss on 32/64-bit targets.
     #[inline]
     #[must_use]
     pub fn as_usize(self) -> usize {
-        usize::try_from(self.0).unwrap_or(usize::MAX)
+        usize::try_from(self.offset).unwrap_or(usize::MAX)
     }
 }
 
@@ -130,6 +134,7 @@ impl CompartmentOffset {
 #[must_use = "CompartmentSlot<T> locates a value inside the isolated x26 slice"]
 pub struct CompartmentSlot<T: CompartmentPod> {
     offset: CompartmentOffset,
+    generation: u64,
     _ty: PhantomData<T>,
 }
 
@@ -155,6 +160,7 @@ impl<T: CompartmentPod> CompartmentSlot<T> {
 pub struct CompartmentSlice {
     offset: CompartmentOffset,
     len: u32,
+    generation: u64,
 }
 
 impl CompartmentSlice {
@@ -371,13 +377,14 @@ impl<const N: usize> CompartmentPod for [u32; N] {
 pub struct CompartmentMemory<const SLICE_LEN: usize> {
     slab: [u8; SLICE_LEN],
     cursor: u32,
+    generation: u64,
 }
 
 impl<const SLICE_LEN: usize> CompartmentMemory<SLICE_LEN> {
     /// Allocate a zero-initialized `x26` linear slice.
     #[must_use]
     pub const fn new() -> Self {
-        Self { slab: [0u8; SLICE_LEN], cursor: 0 }
+        Self { slab: [0u8; SLICE_LEN], cursor: 0, generation: 1 }
     }
 
     /// Total byte capacity of this `x26` slice.
@@ -396,14 +403,17 @@ impl<const SLICE_LEN: usize> CompartmentMemory<SLICE_LEN> {
 
     /// Reset the slice cursor and wipe every byte to zero so no prior call's data lingers.
     pub fn reset_and_zeroize(&mut self) {
-        for slot in self.slab.iter_mut() {
-            *slot = 0;
-        }
-        core::hint::black_box(&mut self.slab);
+        zeroize_bytes(&mut self.slab);
         self.cursor = 0;
+        self.generation = self.generation.saturating_add(1);
     }
 
     fn alloc_range(&mut self, len: usize) -> Result<CompartmentOffset, CompartmentError> {
+        if self.generation == u64::MAX {
+            return Err(CompartmentError::InvalidConfiguration {
+                reason: "compartment allocation generation counter exhausted",
+            });
+        }
         let start = usize::try_from(self.cursor).unwrap_or(usize::MAX);
         let Some(end) = start.checked_add(len) else {
             return Err(CompartmentError::SliceOutOfBounds {
@@ -426,7 +436,7 @@ impl<const SLICE_LEN: usize> CompartmentMemory<SLICE_LEN> {
                 slice_len: SLICE_LEN,
             });
         };
-        let off = CompartmentOffset(self.cursor);
+        let off = CompartmentOffset { offset: self.cursor, generation: self.generation };
         self.cursor = next_cursor;
         Ok(off)
     }
@@ -447,7 +457,7 @@ impl<const SLICE_LEN: usize> CompartmentMemory<SLICE_LEN> {
             });
         };
         value.write_le_bytes(dst)?;
-        Ok(CompartmentSlot { offset, _ty: PhantomData })
+        Ok(CompartmentSlot { offset, generation: self.generation, _ty: PhantomData })
     }
 
     /// Copy raw bytes by value into the compartment's `x26` slice.
@@ -470,7 +480,7 @@ impl<const SLICE_LEN: usize> CompartmentMemory<SLICE_LEN> {
             });
         };
         dst.copy_from_slice(src);
-        Ok(CompartmentSlice { offset, len: len_u32 })
+        Ok(CompartmentSlice { offset, len: len_u32, generation: self.generation })
     }
 
     /// Guest-side read of a [`CompartmentPod`] inside the isolated slice.
@@ -478,36 +488,67 @@ impl<const SLICE_LEN: usize> CompartmentMemory<SLICE_LEN> {
         &self,
         slot: CompartmentSlot<T>,
     ) -> Result<T, CompartmentError> {
+        let allocated = usize::try_from(self.cursor).unwrap_or(usize::MAX);
+        if slot.generation != self.generation {
+            return Err(CompartmentError::SliceOutOfBounds {
+                offset: slot.offset.as_u32(),
+                len: T::WIRE_SIZE,
+                slice_len: allocated,
+            });
+        }
         let start = slot.offset.as_usize();
         let Some(end) = start.checked_add(T::WIRE_SIZE) else {
             return Err(CompartmentError::SliceOutOfBounds {
                 offset: slot.offset.as_u32(),
                 len: T::WIRE_SIZE,
-                slice_len: SLICE_LEN,
+                slice_len: allocated,
             });
         };
-        let Some(src) = self.slab.get(start..end) else {
+        let Some(active) = self.slab.get(..allocated) else {
             return Err(CompartmentError::SliceOutOfBounds {
                 offset: slot.offset.as_u32(),
                 len: T::WIRE_SIZE,
                 slice_len: SLICE_LEN,
             });
         };
+        let Some(src) = active.get(start..end) else {
+            return Err(CompartmentError::SliceOutOfBounds {
+                offset: slot.offset.as_u32(),
+                len: T::WIRE_SIZE,
+                slice_len: allocated,
+            });
+        };
         T::read_le_bytes(src)
     }
 
-    /// Guest-side mutation of a byte at a relative `x26` offset (bounds-checked against `SLICE_LEN`).
+    /// Guest-side mutation of a byte at a relative `x26` offset (bounds-checked against allocated
+    /// slice prefix `[0, allocated_bytes)`).
     pub fn guest_write_byte(
         &mut self,
         offset: CompartmentOffset,
         value: u8,
     ) -> Result<(), CompartmentError> {
+        let allocated = usize::try_from(self.cursor).unwrap_or(usize::MAX);
+        if offset.generation != self.generation {
+            return Err(CompartmentError::SliceOutOfBounds {
+                offset: offset.as_u32(),
+                len: 1,
+                slice_len: allocated,
+            });
+        }
         let idx = offset.as_usize();
-        let Some(slot) = self.slab.get_mut(idx) else {
+        let Some(active) = self.slab.get_mut(..allocated) else {
             return Err(CompartmentError::SliceOutOfBounds {
                 offset: offset.as_u32(),
                 len: 1,
                 slice_len: SLICE_LEN,
+            });
+        };
+        let Some(slot) = active.get_mut(idx) else {
+            return Err(CompartmentError::SliceOutOfBounds {
+                offset: offset.as_u32(),
+                len: 1,
+                slice_len: allocated,
             });
         };
         *slot = value;
@@ -530,20 +571,35 @@ impl<const SLICE_LEN: usize> CompartmentMemory<SLICE_LEN> {
         &self,
         slice: CompartmentSlice,
     ) -> Result<Untrusted<&[u8]>, CompartmentError> {
-        let start = slice.offset.as_usize();
+        let allocated = usize::try_from(self.cursor).unwrap_or(usize::MAX);
         let len = usize::try_from(slice.len).unwrap_or(usize::MAX);
+        if slice.generation != self.generation {
+            return Err(CompartmentError::SliceOutOfBounds {
+                offset: slice.offset.as_u32(),
+                len,
+                slice_len: allocated,
+            });
+        }
+        let start = slice.offset.as_usize();
         let Some(end) = start.checked_add(len) else {
+            return Err(CompartmentError::SliceOutOfBounds {
+                offset: slice.offset.as_u32(),
+                len,
+                slice_len: allocated,
+            });
+        };
+        let Some(active) = self.slab.get(..allocated) else {
             return Err(CompartmentError::SliceOutOfBounds {
                 offset: slice.offset.as_u32(),
                 len,
                 slice_len: SLICE_LEN,
             });
         };
-        let Some(bytes) = self.slab.get(start..end) else {
+        let Some(bytes) = active.get(start..end) else {
             return Err(CompartmentError::SliceOutOfBounds {
                 offset: slice.offset.as_u32(),
                 len,
-                slice_len: SLICE_LEN,
+                slice_len: allocated,
             });
         };
         Ok(Untrusted::from_boundary(bytes, TaintSource::SfiCompartment))
@@ -555,20 +611,35 @@ impl<const SLICE_LEN: usize> CompartmentMemory<SLICE_LEN> {
         &self,
         slice: CompartmentSlice,
     ) -> Result<Untrusted<&str>, CompartmentError> {
-        let start = slice.offset.as_usize();
+        let allocated = usize::try_from(self.cursor).unwrap_or(usize::MAX);
         let len = usize::try_from(slice.len).unwrap_or(usize::MAX);
+        if slice.generation != self.generation {
+            return Err(CompartmentError::SliceOutOfBounds {
+                offset: slice.offset.as_u32(),
+                len,
+                slice_len: allocated,
+            });
+        }
+        let start = slice.offset.as_usize();
         let Some(end) = start.checked_add(len) else {
+            return Err(CompartmentError::SliceOutOfBounds {
+                offset: slice.offset.as_u32(),
+                len,
+                slice_len: allocated,
+            });
+        };
+        let Some(active) = self.slab.get(..allocated) else {
             return Err(CompartmentError::SliceOutOfBounds {
                 offset: slice.offset.as_u32(),
                 len,
                 slice_len: SLICE_LEN,
             });
         };
-        let Some(bytes) = self.slab.get(start..end) else {
+        let Some(bytes) = active.get(start..end) else {
             return Err(CompartmentError::SliceOutOfBounds {
                 offset: slice.offset.as_u32(),
                 len,
-                slice_len: SLICE_LEN,
+                slice_len: allocated,
             });
         };
         let text = core::str::from_utf8(bytes).map_err(|_| {
@@ -578,6 +649,12 @@ impl<const SLICE_LEN: usize> CompartmentMemory<SLICE_LEN> {
             }
         })?;
         Ok(Untrusted::from_boundary(text, TaintSource::SfiCompartment))
+    }
+}
+
+impl<const SLICE_LEN: usize> Drop for CompartmentMemory<SLICE_LEN> {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.slab);
     }
 }
 
@@ -829,5 +906,33 @@ mod tests {
         ));
         comp.memory_mut().reset_and_zeroize();
         assert_eq!(comp.memory().allocated_bytes(), 0);
+        // Stale handles from before reset_and_zeroize must be rejected loudly,
+        // even after the same byte range is reallocated in a new generation.
+        assert!(matches!(
+            comp.memory().read_out_utf8(slice),
+            Err(CompartmentError::SliceOutOfBounds { slice_len: 0, .. })
+        ));
+        assert!(matches!(
+            comp.memory_mut().guest_write_byte(slice.offset(), 0x41),
+            Err(CompartmentError::SliceOutOfBounds { slice_len: 0, .. })
+        ));
+        let fresh_slice = comp
+            .memory_mut()
+            .copy_in_bytes(b"fresh/clean/file")
+            .expect("reallocate same range in new generation");
+        assert!(matches!(
+            comp.memory().read_out_utf8(slice),
+            Err(CompartmentError::SliceOutOfBounds { .. })
+        ));
+        assert!(matches!(
+            comp.memory().read_out_bytes(slice),
+            Err(CompartmentError::SliceOutOfBounds { .. })
+        ));
+        assert!(matches!(
+            comp.memory_mut().guest_write_byte(slice.offset(), 0x41),
+            Err(CompartmentError::SliceOutOfBounds { .. })
+        ));
+        let fresh_out = comp.memory().read_out_utf8(fresh_slice).expect("fresh slice valid");
+        assert!(fresh_out.validate_rel_path().is_ok());
     }
 }

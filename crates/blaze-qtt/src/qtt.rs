@@ -343,7 +343,8 @@ pub enum QttStmt {
     Else,
     /// End the innermost `If`.
     EndIf,
-    /// Begin a structured runtime `match scrutinee` statement.
+    /// Begin a structured runtime `match scrutinee` statement. Exactly one tag must match.
+    /// An unlisted value is a control-flow error, never an implicit fall-through arm.
     Match {
         /// Runtime scrutinee (must not be `Qty::Zero`).
         scrutinee: BindingId,
@@ -451,7 +452,7 @@ struct BranchFrame {
     parent_diverged: bool,
     has_non_diverging_arm: bool,
     in_else: bool,
-    arm_count: u16,
+    tag_start: usize,
 }
 
 impl BranchFrame {
@@ -463,7 +464,7 @@ impl BranchFrame {
         parent_diverged: false,
         has_non_diverging_arm: false,
         in_else: false,
-        arm_count: 0,
+        tag_start: 0,
     };
 }
 
@@ -539,9 +540,14 @@ impl CheckState {
             }
             return Ok(());
         }
-        // Runtime usage (`delta == Qty::One`):
+        // Runtime demand can be linear or unrestricted.
         if avail.is_erased() {
             return Err(QttError::GhostLeakToRuntime { binding: id, site });
+        }
+        // Even after a return, erasure still visits this statement. Validate
+        // its references and contexts above, but charge only reachable uses.
+        if self.diverged {
+            return Ok(());
         }
         let next_usage = self.usages[slot].add(delta);
         if !avail.sub_compatible(next_usage) {
@@ -642,12 +648,25 @@ impl CheckState {
 #[must_use = "QTT check results must be inspected"]
 pub fn check_qtt(ir: &QttIr) -> Result<QttCheckReport, QttError> {
     let mut state = CheckState::new();
+    // Each live tag occupies a distinct MatchArm statement. Nested matches
+    // borrow the unused suffix and release it at EndMatch.
+    let mut tags = [0i64; MAX_QTT_STMTS];
+    let mut tag_len = 0usize;
 
     for param in ir.params() {
         state.declare(param.id, param.qty)?;
     }
 
     for &stmt in ir.stmts() {
+        if state.frame_depth != 0 {
+            let frame = &state.frames[state.frame_depth - 1];
+            if frame.kind == BranchKind::Match
+                && frame.tag_start == tag_len
+                && !matches!(stmt, QttStmt::MatchArm { .. } | QttStmt::Nop)
+            {
+                return Err(QttError::MalformedControlFlow);
+            }
+        }
         match stmt {
             QttStmt::Nop => {}
             QttStmt::Let {
@@ -657,72 +676,60 @@ pub fn check_qtt(ir: &QttIr) -> Result<QttCheckReport, QttError> {
                 byte_size: _,
                 rhs,
             } => {
-                if !state.diverged {
-                    // Context multiplicity is `Zero` for ghost bindings, `One` for runtime bindings.
-                    let ctx_qty = if qty.is_erased() { Qty::Zero } else { Qty::One };
-                    match rhs {
-                        QttRhs::ConstInt(_) => {}
-                        QttRhs::UseVar(v) => {
-                            state.use_binding(v, ctx_qty, LeakSite::RuntimeValue)?;
+                match rhs {
+                    QttRhs::ConstInt(_) => {}
+                    QttRhs::UseVar(v) => {
+                        state.use_binding(v, qty, LeakSite::RuntimeValue)?;
+                    }
+                    QttRhs::BinaryOp { op: _, lhs, rhs } => {
+                        state.use_binding(lhs, qty, LeakSite::RuntimeValue)?;
+                        state.use_binding(rhs, qty, LeakSite::RuntimeValue)?;
+                    }
+                    QttRhs::Call {
+                        callee_id: _,
+                        args,
+                        arg_qtys,
+                        arg_count,
+                    } => {
+                        let n = usize::from(arg_count);
+                        if n > MAX_QTT_CALL_ARGS {
+                            return Err(QttError::CapacityExceeded);
                         }
-                        QttRhs::BinaryOp { op: _, lhs, rhs } => {
-                            state.use_binding(lhs, ctx_qty, LeakSite::RuntimeValue)?;
-                            state.use_binding(rhs, ctx_qty, LeakSite::RuntimeValue)?;
-                        }
-                        QttRhs::Call {
-                            callee_id: _,
-                            args,
-                            arg_qtys,
-                            arg_count,
-                        } => {
-                            let n = usize::from(arg_count);
-                            if n > MAX_QTT_CALL_ARGS {
-                                return Err(QttError::CapacityExceeded);
-                            }
-                            let mut idx = 0usize;
-                            while idx < n {
-                                let eff_ctx = ctx_qty.mul(arg_qtys[idx]);
-                                state.use_binding(args[idx], eff_ctx, LeakSite::RuntimeCallArg)?;
-                                idx += 1;
-                            }
-                        }
-                        QttRhs::ProofWitness { subject } => {
-                            if ctx_qty.is_runtime() {
-                                return Err(QttError::GhostLeakToRuntime {
-                                    binding: subject,
-                                    site: LeakSite::RuntimeValue,
-                                });
-                            }
-                            state.use_binding(subject, Qty::Zero, LeakSite::RuntimeValue)?;
+                        let mut idx = 0usize;
+                        while idx < n {
+                            let eff_ctx = qty.mul(arg_qtys[idx]);
+                            state.use_binding(args[idx], eff_ctx, LeakSite::RuntimeCallArg)?;
+                            idx += 1;
                         }
                     }
-                    state.declare(dst, qty)?;
+                    QttRhs::ProofWitness { subject } => {
+                        if qty.is_runtime() {
+                            return Err(QttError::GhostLeakToRuntime {
+                                binding: subject,
+                                site: LeakSite::RuntimeValue,
+                            });
+                        }
+                        state.use_binding(subject, Qty::Zero, LeakSite::RuntimeValue)?;
+                    }
                 }
+                state.declare(dst, qty)?;
             }
             QttStmt::Consume { binding } => {
-                if !state.diverged {
-                    state.use_binding(binding, Qty::One, LeakSite::RuntimeValue)?;
-                }
+                state.use_binding(binding, Qty::One, LeakSite::RuntimeValue)?;
             }
             QttStmt::Store { addr, value } => {
-                if !state.diverged {
-                    state.use_binding(addr, Qty::One, LeakSite::RuntimeStore)?;
-                    state.use_binding(value, Qty::One, LeakSite::RuntimeStore)?;
-                }
+                state.use_binding(addr, Qty::One, LeakSite::RuntimeStore)?;
+                state.use_binding(value, Qty::One, LeakSite::RuntimeStore)?;
             }
             QttStmt::ProofAssert { witness, subject } => {
-                if !state.diverged {
-                    state.use_binding(witness, Qty::Zero, LeakSite::RuntimeValue)?;
-                    state.use_binding(subject, Qty::Zero, LeakSite::RuntimeValue)?;
-                }
+                state.use_binding(witness, Qty::Zero, LeakSite::RuntimeValue)?;
+                state.use_binding(subject, Qty::Zero, LeakSite::RuntimeValue)?;
             }
             QttStmt::If { cond } => {
                 if state.frame_depth >= MAX_QTT_BRANCH_DEPTH {
                     return Err(QttError::CapacityExceeded);
                 }
-                if !state.diverged {
-                    state.use_binding(cond, Qty::One, LeakSite::RuntimeBranchCondition)?;
-                }
+                state.use_binding(cond, Qty::One, LeakSite::RuntimeBranchCondition)?;
                 let frame = BranchFrame {
                     kind: BranchKind::If,
                     pre_usages: state.usages,
@@ -731,7 +738,7 @@ pub fn check_qtt(ir: &QttIr) -> Result<QttCheckReport, QttError> {
                     parent_diverged: state.diverged,
                     has_non_diverging_arm: false,
                     in_else: false,
-                    arm_count: 1,
+                    tag_start: tag_len,
                 };
                 state.frames[state.frame_depth] = frame;
                 state.frame_depth += 1;
@@ -746,7 +753,6 @@ pub fn check_qtt(ir: &QttIr) -> Result<QttCheckReport, QttError> {
                 }
                 state.merge_arm_into_top_frame()?;
                 state.frames[top_idx].in_else = true;
-                state.frames[top_idx].arm_count = 2;
                 state.usages = state.frames[top_idx].pre_usages;
                 state.active = state.frames[top_idx].pre_active;
                 state.diverged = state.frames[top_idx].parent_diverged;
@@ -782,9 +788,7 @@ pub fn check_qtt(ir: &QttIr) -> Result<QttCheckReport, QttError> {
                 if state.frame_depth >= MAX_QTT_BRANCH_DEPTH {
                     return Err(QttError::CapacityExceeded);
                 }
-                if !state.diverged {
-                    state.use_binding(scrutinee, Qty::One, LeakSite::RuntimeBranchCondition)?;
-                }
+                state.use_binding(scrutinee, Qty::One, LeakSite::RuntimeBranchCondition)?;
                 let frame = BranchFrame {
                     kind: BranchKind::Match,
                     pre_usages: state.usages,
@@ -793,12 +797,12 @@ pub fn check_qtt(ir: &QttIr) -> Result<QttCheckReport, QttError> {
                     parent_diverged: state.diverged,
                     has_non_diverging_arm: false,
                     in_else: false,
-                    arm_count: 0,
+                    tag_start: tag_len,
                 };
                 state.frames[state.frame_depth] = frame;
                 state.frame_depth += 1;
             }
-            QttStmt::MatchArm { tag: _ } => {
+            QttStmt::MatchArm { tag } => {
                 if state.frame_depth == 0 {
                     return Err(QttError::MalformedControlFlow);
                 }
@@ -806,10 +810,15 @@ pub fn check_qtt(ir: &QttIr) -> Result<QttCheckReport, QttError> {
                 if state.frames[top_idx].kind != BranchKind::Match {
                     return Err(QttError::MalformedControlFlow);
                 }
-                if state.frames[top_idx].arm_count > 0 {
+                let start = state.frames[top_idx].tag_start;
+                if tags[start..tag_len].contains(&tag) {
+                    return Err(QttError::MalformedControlFlow);
+                }
+                if tag_len > start {
                     state.merge_arm_into_top_frame()?;
                 }
-                state.frames[top_idx].arm_count = state.frames[top_idx].arm_count.saturating_add(1);
+                tags[tag_len] = tag;
+                tag_len += 1;
                 state.usages = state.frames[top_idx].pre_usages;
                 state.active = state.frames[top_idx].pre_active;
                 state.diverged = state.frames[top_idx].parent_diverged;
@@ -820,12 +829,13 @@ pub fn check_qtt(ir: &QttIr) -> Result<QttCheckReport, QttError> {
                 }
                 let top_idx = state.frame_depth - 1;
                 if state.frames[top_idx].kind != BranchKind::Match
-                    || state.frames[top_idx].arm_count == 0
+                    || state.frames[top_idx].tag_start == tag_len
                 {
                     return Err(QttError::MalformedControlFlow);
                 }
                 state.merge_arm_into_top_frame()?;
                 let frame = state.frames[top_idx];
+                tag_len = frame.tag_start;
                 state.frame_depth -= 1;
                 state.active = frame.pre_active;
                 if frame.has_non_diverging_arm {
@@ -837,10 +847,10 @@ pub fn check_qtt(ir: &QttIr) -> Result<QttCheckReport, QttError> {
                 }
             }
             QttStmt::Return { value } => {
+                if let Some(ret_id) = value {
+                    state.use_binding(ret_id, Qty::One, LeakSite::RuntimeReturn)?;
+                }
                 if !state.diverged {
-                    if let Some(ret_id) = value {
-                        state.use_binding(ret_id, Qty::One, LeakSite::RuntimeReturn)?;
-                    }
                     state.check_all_active_linear_consumed()?;
                     state.diverged = true;
                 }
@@ -974,7 +984,7 @@ pub enum ErasedStmt {
     Else,
     /// End of `if`.
     EndIf,
-    /// Runtime `match` branch.
+    /// Runtime `match` branch. An unlisted tag is a control-flow error.
     Match {
         /// Runtime scrutinee.
         scrutinee: BindingId,
@@ -1095,10 +1105,8 @@ pub fn erase_ghost(ir: &QttIr) -> Result<ErasedIr, QttError> {
             } => {
                 let runtime_qty = match qty {
                     Qty::Zero => {
-                        if ghost_id_count < MAX_QTT_BINDINGS {
-                            ghost_ids[ghost_id_count] = dst;
-                            ghost_id_count += 1;
-                        }
+                        ghost_ids[ghost_id_count] = dst;
+                        ghost_id_count += 1;
                         ghost_bindings_erased += 1;
                         ghost_stmts_erased += 1;
                         ghost_bytes_erased =
@@ -1196,11 +1204,11 @@ pub fn erase_ghost(ir: &QttIr) -> Result<ErasedIr, QttError> {
     }
 
     let ghost_slice = &ghost_ids[..ghost_id_count];
-    let ghost_nodes_remaining = audit_erased_ghost_refs(
+    audit_erased_ghost_refs(
         &runtime_params[..runtime_param_count],
         &runtime_stmts[..runtime_stmt_count],
         ghost_slice,
-    );
+    )?;
 
     Ok(ErasedIr {
         fn_name: ir.fn_name,
@@ -1212,94 +1220,64 @@ pub fn erase_ghost(ir: &QttIr) -> Result<ErasedIr, QttError> {
         ghost_stmts_erased,
         ghost_call_args_erased,
         ghost_bytes_erased,
-        ghost_nodes_remaining,
+        ghost_nodes_remaining: 0,
         check_report,
     })
-}
-
-fn is_ghost_id(id: BindingId, ghost_ids: &[BindingId]) -> bool {
-    for &gid in ghost_ids {
-        if gid == id {
-            return true;
-        }
-    }
-    false
 }
 
 fn audit_erased_ghost_refs(
     params: &[ErasedParam],
     stmts: &[ErasedStmt],
     ghost_ids: &[BindingId],
-) -> usize {
-    let mut hits = 0usize;
-    for p in params {
-        if is_ghost_id(p.id, ghost_ids) {
-            hits += 1;
+) -> Result<(), QttError> {
+    let runtime = |binding: BindingId, site: LeakSite| {
+        if ghost_ids.contains(&binding) {
+            Err(QttError::GhostLeakToRuntime { binding, site })
+        } else {
+            Ok(())
         }
+    };
+    for p in params {
+        runtime(p.id, LeakSite::RuntimeValue)?;
     }
     for &stmt in stmts {
         match stmt {
-            ErasedStmt::Nop | ErasedStmt::Else | ErasedStmt::EndIf | ErasedStmt::MatchArm { .. } | ErasedStmt::EndMatch => {}
+            ErasedStmt::Nop
+            | ErasedStmt::Else
+            | ErasedStmt::EndIf
+            | ErasedStmt::MatchArm { .. }
+            | ErasedStmt::EndMatch
+            | ErasedStmt::Return { value: None } => {}
             ErasedStmt::Let { dst, rhs, .. } => {
-                if is_ghost_id(dst, ghost_ids) {
-                    hits += 1;
-                }
+                runtime(dst, LeakSite::RuntimeValue)?;
                 match rhs {
                     ErasedRhs::ConstInt(_) => {}
-                    ErasedRhs::UseVar(v) => {
-                        if is_ghost_id(v, ghost_ids) {
-                            hits += 1;
-                        }
+                    ErasedRhs::UseVar(v) => runtime(v, LeakSite::RuntimeValue)?,
+                    ErasedRhs::BinaryOp { lhs, rhs, .. } => {
+                        runtime(lhs, LeakSite::RuntimeValue)?;
+                        runtime(rhs, LeakSite::RuntimeValue)?;
                     }
-                    ErasedRhs::BinaryOp { op: _, lhs, rhs } => {
-                        if is_ghost_id(lhs, ghost_ids) {
-                            hits += 1;
-                        }
-                        if is_ghost_id(rhs, ghost_ids) {
-                            hits += 1;
-                        }
-                    }
-                    ErasedRhs::Call {
-                        callee_id: _,
-                        args,
-                        arg_count,
-                    } => {
-                        let mut idx = 0usize;
-                        let n = usize::from(arg_count);
-                        while idx < n {
-                            if is_ghost_id(args[idx], ghost_ids) {
-                                hits += 1;
-                            }
-                            idx += 1;
+                    ErasedRhs::Call { args, arg_count, .. } => {
+                        let live = args.get(..usize::from(arg_count))
+                            .ok_or(QttError::CapacityExceeded)?;
+                        for &arg in live {
+                            runtime(arg, LeakSite::RuntimeCallArg)?;
                         }
                     }
                 }
             }
-            ErasedStmt::Consume { binding }
-            | ErasedStmt::If { cond: binding }
-            | ErasedStmt::Match { scrutinee: binding } => {
-                if is_ghost_id(binding, ghost_ids) {
-                    hits += 1;
-                }
+            ErasedStmt::Consume { binding } => runtime(binding, LeakSite::RuntimeValue)?,
+            ErasedStmt::If { cond } | ErasedStmt::Match { scrutinee: cond } => {
+                runtime(cond, LeakSite::RuntimeBranchCondition)?;
             }
             ErasedStmt::Store { addr, value } => {
-                if is_ghost_id(addr, ghost_ids) {
-                    hits += 1;
-                }
-                if is_ghost_id(value, ghost_ids) {
-                    hits += 1;
-                }
+                runtime(addr, LeakSite::RuntimeStore)?;
+                runtime(value, LeakSite::RuntimeStore)?;
             }
-            ErasedStmt::Return { value } => {
-                if let Some(v) = value
-                    && is_ghost_id(v, ghost_ids)
-                {
-                    hits += 1;
-                }
-            }
+            ErasedStmt::Return { value: Some(v) } => runtime(v, LeakSite::RuntimeReturn)?,
         }
     }
-    hits
+    Ok(())
 }
 
 /// Deterministic runtime evaluation result used to verify erasure semantic preservation.
@@ -1417,6 +1395,7 @@ pub fn eval_qtt_runtime(
     ir: &QttIr,
     param_inputs: &[(BindingId, i64)],
 ) -> Result<RuntimeEvalOutcome, QttError> {
+    check_qtt(ir)?;
     let mut env = EvalEnv::new();
     for &(id, val) in param_inputs {
         env.set(id, val)?;
@@ -1506,7 +1485,11 @@ pub fn eval_qtt_runtime(
                     return Err(QttError::MalformedControlFlow);
                 }
                 depth -= 1;
-                executing = stack[depth].parent_exec;
+                let frame = stack[depth];
+                if matches!(stmt, QttStmt::EndMatch) && frame.parent_exec && !frame.matched_any {
+                    return Err(QttError::MalformedControlFlow);
+                }
+                executing = frame.parent_exec;
             }
             QttStmt::Match { scrutinee } => {
                 if depth >= MAX_QTT_BRANCH_DEPTH {
@@ -1633,7 +1616,11 @@ pub fn eval_erased_runtime(
                     return Err(QttError::MalformedControlFlow);
                 }
                 depth -= 1;
-                executing = stack[depth].parent_exec;
+                let frame = stack[depth];
+                if matches!(stmt, ErasedStmt::EndMatch) && frame.parent_exec && !frame.matched_any {
+                    return Err(QttError::MalformedControlFlow);
+                }
+                executing = frame.parent_exec;
             }
             ErasedStmt::Match { scrutinee } => {
                 if depth >= MAX_QTT_BRANCH_DEPTH {

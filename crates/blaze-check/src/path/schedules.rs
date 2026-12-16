@@ -1,8 +1,8 @@
 //! The path's side of `explore::search` (test.md, S6 SCHEDULES): what a strategy needs from a
 //! path's branches that only this module may read. Nothing here changes how [`Path`] explores
-//! for `Builder::check`: the preemption-bounded search drives [`Mode::Replay`] paths (a prefix
+//! for `Builder::check`: the preemption-bounded search drives [`Mode::Prefix`] paths (a prefix
 //! of choices, then each thread going on as far as it can), and a priority run is a
-//! [`Mode::Random`] path built with [`exact_pct`].
+//! [`Mode::Random`] path built with [`super::Pct::new`].
 //!
 //! THE PREEMPTION-BOUNDED SEARCH ([`Bounded`]): a depth-first walk over every schedule with at
 //! most `bound` preemptions, with no reduction. An execution replays a prefix and then runs
@@ -18,8 +18,8 @@
 //! A thread that yielded is not offered (it runs when no other can, as everywhere in this crate:
 //! `pct_choose`, `Mark::explore`), so a spin loop does not multiply the schedules.
 
-use super::{Branch, Mark, Mode, Path, Pct};
-use crate::{clock::MAX_THREADS, rng::Rng};
+use super::{Branch, Mark, Mode, Path};
+use crate::clock::MAX_THREADS;
 
 /// A bug planted in the preemption-bounded search, for the test that shows the search's own
 /// test catches it (rule 8). Only `explore::search::tests` names anything but `None`.
@@ -59,7 +59,7 @@ impl Frame {
         match *self {
             Frame::Schedule { chosen, initial, before, .. } => match initial {
                 Some(initial) if chosen != Some(initial) => Some(before.saturating_add(1)),
-                _ => Some(before),
+                Some(_) | None => Some(before),
             },
             Frame::Load { .. } | Frame::Spurious(_) => None,
         }
@@ -197,40 +197,11 @@ fn push_decimal(out: &mut String, n: u64) {
     }
 }
 
-/// A PCT run's priorities and drops from `seed`, each drop at a step that happens:
-/// `pct_choose` counts steps from 1, so a drop is drawn from `1..=steps`. (`Pct::new` draws
-/// from `0..steps`, where a drop drawn as 0 never fires, so a `CHECK_RANDOM` run may have fewer
-/// than `depth - 1` drops; it stays as it is so those runs keep their schedules.)
-fn exact_pct(seed: u64, depth: usize, steps: u32, mut drops: Vec<u32>) -> Pct {
-    let mut rng = Rng::new(seed);
-    let mut priority = [0; MAX_THREADS];
-    for (at, it) in priority.iter_mut().enumerate() {
-        *it = MAX_THREADS as u32 + at as u32;
-    }
-    rng.shuffle(&mut priority);
-    drops.clear();
-    drops.extend((1..depth.max(1)).map(|_| 1 + rng.below(u64::from(steps.max(1))) as u32));
-    Pct { rng, priority, drops, steps: 0, lowest: MAX_THREADS as u32 }
-}
-
-/// Readies `path` for one priority run (seed, depth, steps), keeping its buffers.
-pub(crate) fn priority(path: &mut Path, seed: u64, depth: usize, steps: u32) {
-    let drops = match &mut path.mode {
-        Mode::Random(pct) => core::mem::take(&mut pct.drops),
-        // alloc: the first priority run's drops; later runs reuse them
-        _ => Vec::new(),
-    };
-    path.mode = Mode::Random(exact_pct(seed, depth, steps, drops));
-    path.bound = None;
-    path.pos = 0;
-    path.branches.clear();
-}
-
 /// The thread choices the random or priority run on `path` made (PCT's `k` once it ended);
 /// 0 in any other mode.
 pub(crate) fn random_steps(path: &Path) -> u32 {
     match &path.mode {
         Mode::Random(pct) => pct.steps,
-        Mode::Explore | Mode::Replay => 0,
+        Mode::Explore | Mode::Prefix | Mode::Replay | Mode::Invalid => 0,
     }
 }

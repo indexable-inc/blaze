@@ -695,7 +695,14 @@ fn build_members() -> Members {
     for &(alias, of) in names::ALIASES {
         let range = match other(of.as_bytes()) {
             Some(Entry::Group(at)) if usize::from(at) < heads.len() => heads[usize::from(at)].1.clone(),
-            Some(_) | None => panic!("alias `{alias}` of no group `{of}`"),
+            Some(
+                Entry::Group(_)
+                | Entry::InternalGroup
+                | Entry::Ignored
+                | Entry::Renamed(_)
+                | Entry::Removed(_),
+            )
+            | None => panic!("alias `{alias}` of no group `{of}`"),
         };
         put_head(&mut heads, (alias, range, Some(of)));
     }
@@ -863,7 +870,7 @@ impl Store<'_> {
             Some(Entry::Renamed(new)) => self.find_lints(new).unwrap_or(&[]),
             Some(Entry::Group(at)) => &groups()[usize::from(at)].lints[..],
             Some(Entry::InternalGroup) if self.internal => &internal_group().lints[..],
-            Some(_) => &[],
+            Some(Entry::InternalGroup | Entry::Ignored | Entry::Removed(_)) => &[],
             None if tool.is_some() => &[],
             None => {
                 let clippy = Joined::new("clippy", name);
@@ -878,48 +885,37 @@ impl Store<'_> {
     /// rustc's `check_lint_name` of `name`, written with `tool::` before it when `tool` is
     /// given. Nothing is allocated unless the name is deprecated.
     pub fn check<'n>(&self, name: &'n str, tool: Option<&str>) -> Checked<'n> {
-        if let Some(tool) = tool
-            && KNOWN_TOOLS.get(tool).is_none()
-            && !self.registered_tools.iter().any(|it| *it == tool)
-        {
-            return Checked::NoTool;
+        if let Some(tool) = tool {
+            if KNOWN_TOOLS.get(tool).is_none() && !self.registered_tools.contains(&tool) {
+                return Checked::NoTool;
+            }
         }
         let joined = tool.map(|tool| Joined::new(tool, name));
         let complete = match &joined {
             Some(joined) => joined.bytes(),
             None => name.as_bytes(),
         };
-        if let Some(tool) = tool {
-            if let Some(lint) = self.by_name(complete) {
-                return Checked::Tool(lint.id.alone(), None);
+        let lints = if let Some(lint) = self.by_name(complete) {
+            lint.id.alone()
+        } else {
+            match other(complete) {
+                Some(Entry::Renamed(new)) => return Checked::Renamed(new),
+                Some(Entry::Removed(reason)) => return Checked::Removed(reason),
+                Some(Entry::Ignored) => return Checked::Ok(&[]),
+                Some(Entry::Group(at)) => groups()[usize::from(at)].lints,
+                Some(Entry::InternalGroup) if self.internal => internal_group().lints,
+                Some(Entry::InternalGroup) | None => {
+                    return match tool {
+                        Some(tool) if self.has_lints_of(tool) => Checked::NoLint { suggest: true },
+                        Some(_) => Checked::MissingTool,
+                        None => self.backwards_compat(name, "clippy"),
+                    };
+                }
             }
-            if renaming(complete).is_none() {
-                return match self.group(complete) {
-                    // Every alias of rustc's is a quiet one: none is said to be deprecated.
-                    Some(group) => Checked::Tool(group.lints, None),
-                    None => {
-                        if self.has_lints_of(tool) {
-                            Checked::NoLint { suggest: true }
-                        } else {
-                            Checked::MissingTool
-                        }
-                    }
-                };
-            }
-        }
-        if let Some(lint) = self.by_name(complete) {
-            return Checked::Ok(lint.id.alone());
-        }
-        match renaming(complete) {
-            Some(Entry::Renamed(new)) => Checked::Renamed(new),
-            Some(Entry::Removed(reason)) => Checked::Removed(reason),
-            Some(_) => Checked::Ok(&[]),
-            // Here `tool` is `None`: a tool's name that is not renamed, removed nor ignored
-            // returned above.
-            None => match self.group(complete) {
-                Some(group) => Checked::Ok(group.lints),
-                None => self.backwards_compat(name, "clippy"),
-            },
+        };
+        match tool {
+            Some(_) => Checked::Tool(lints, None),
+            None => Checked::Ok(lints),
         }
     }
 

@@ -14,8 +14,8 @@
 //!   load may read is a branch (`path.rs` `Path::branch_load`, every candidate in turn), and so
 //!   is whether a timed wait times out (`Path::branch_spurious`, both ways).
 //! - BOUNDED BY: preemptions per execution (`Builder::max_preemptions`, `CHECK_MAX_PREEMPTIONS`,
-//!   default 3, `none` for no bound; `path.rs` `Schedule::backtrack` adds no backtrack point at
-//!   a branch whose preemptions already reach the bound, and `Path::backtrack` also backtracks at
+//!   default 3, `none` for no bound; `path.rs` `Schedule::backtrack` rejects only paid switches
+//!   at the bound. Free handoffs remain eligible.  `Path::backtrack` also backtracks at
 //!   the start of the run, as loom's bounded DPOR does to cover what the bound cuts); branches per
 //!   execution (`Builder::max_branches`, `CHECK_MAX_BRANCHES`, default 10 000; past it the
 //!   execution is a finding, `path.rs` `Stuck::TooLong`); threads (`Builder::max_threads`, at
@@ -27,11 +27,10 @@
 //!   (default 0) through blaze's one SplitMix64 (`rng.rs`), each run's seed the next output of
 //!   `Rng::new(seed)` (`Builder::check`), so the same seed gives the same runs on any machine.
 //!   The steps a drop is drawn from start at 1 000 and then are the longest path so far, loads
-//!   counted too (`Builder::check`'s `steps`); a drop is drawn from `0..steps` while
-//!   `pct_choose` counts steps from 1, so a drop drawn as 0 never fires. A load reads a random
-//!   candidate and a timed wait times out one time in two (`Path::branch_load`,
+//!   counted too (`Builder::check`'s `steps`); drops use one-based step numbers. A load reads a random
+//!   candidate and an eligible wait returns spuriously one time in two (`Path::branch_load`,
 //!   `Path::branch_spurious`). Nothing says how many runs give what chance.
-//! - WEAK MEMORY: C11 (RC11, C++20 coherence) for Relaxed, Acquire, Release, AcqRel and SeqCst
+//! - WEAK MEMORY: Operational C11 histories for Relaxed, Acquire, Release, AcqRel and SeqCst
 //!   accesses and fences (`rt/memory.rs` `Runtime::load`: a load may read any store of the
 //!   location not hidden by happens-before, an earlier read, an SC fence, or for an SC load the
 //!   last SC store; `rt/memory.rs` `Runtime::store`, `rmw`, `fence`).
@@ -39,7 +38,8 @@
 //!   execution <n> (<mode> search)`, each thread with its last operation and where, `seed <s>,
 //!   schedule <trail>` and `replay it with CHECK_REPLAY=<trail>`. The trail (`path.rs`
 //!   `Path::trail`): a digit per thread branch (the thread run; `.` none), a letter per load
-//!   (`a` the newest candidate; `{n}` past `z`), `+`/`-` per timed wait. It replays exactly
+//!   (`a` the newest candidate; `{n}` past `z`), `+`/`-` per spurious wake choice, and a final `!`
+//!   if the next branch exceeded the recorded limit. It replays exactly
 //!   (`path.rs` `Path::replay`, `Mode::Replay`: one execution). The trail has no version word,
 //!   and a search that finds nothing prints nothing and returns no count of its executions.
 //!
@@ -310,7 +310,7 @@ impl Builder {
         let (plan, path) = match strategy {
             Strategy::Dpor => (Plan::Dpor, Path::new(Mode::Explore, self.max_preemptions, max)),
             Strategy::Preemption { bound } => {
-                let path = Path::replay("", max).map_err(|why| Refused::BadSchedule { why })?;
+                let path = Path::prefix("", max).map_err(|why| Refused::BadSchedule { why })?;
                 (Plan::Bounded(Bounded::new(bound, plant)), path)
             }
             Strategy::Priority { depth, runs, seed } => {
@@ -345,7 +345,7 @@ fn drive<F: Fn() + 'static>(
     });
     let _host = coro::Host::new();
     // alloc: the model's coroutines, once per model
-    let mut threads: Vec<Coroutine> = Vec::with_capacity(builder.max_threads);
+    let mut threads: Vec<Coroutine> = Vec::with_capacity(builder.max_threads.min(crate::MAX_THREADS));
     // alloc: the runtime, once per model
     rt::explorer(|rt| *rt = Some(Box::new(Runtime::new(path, builder.max_threads))));
     let _uninstall = Uninstall;
@@ -367,10 +367,23 @@ fn drive<F: Fn() + 'static>(
             run_seed = seeds.next_u64();
             // The first run has no drops: it measures the threads and steps.
             let depth = if executions == 0 { 1 } else { *depth };
-            rt::explorer(|rt| schedules::priority(&mut installed(rt).path, run_seed, depth, steps));
+            rt::explorer(|rt| installed(rt).path.random(run_seed, depth, steps));
         }
         executions += 1;
         let found = execute(&mut threads, coro::Job::Main(Rc::clone(&main)), builder.stack_size);
+        if matches!(plan, Plan::Replay) {
+            rt::explorer(|rt| {
+                let path = &installed(rt).path;
+                if !path.replay_complete() {
+                    let why = match &found {
+                        Some(what) => format!("replay diverged at branch {}: {what}", path.pos()),
+                        None => format!("unused replay branches after branch {}", path.pos()),
+                    };
+                    return Err(Refused::BadSchedule { why });
+                }
+                Ok(())
+            })?;
+        }
         if let Some(what) = found {
             let found = rt::explorer(|rt| found_at(installed(rt), what, executions, mode, run_seed));
             return Ok(Searched { strategy, executions, priority: budget, found: Some(found) });
@@ -393,7 +406,7 @@ fn drive<F: Fn() + 'static>(
                     if !bounded.next() {
                         return Ok(false);
                     }
-                    rt.path = Path::replay(bounded.trail(), builder.max_branches)
+                    rt.path = Path::prefix(bounded.trail(), builder.max_branches)
                         .map_err(|why| Refused::BadSchedule { why })?;
                     Ok(true)
                 }

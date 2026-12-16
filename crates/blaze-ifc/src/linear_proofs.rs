@@ -24,7 +24,7 @@ use core::marker::PhantomData;
 
 use blaze_blake3::Hasher as Blake3Hasher;
 use blaze_pqc::aes_gcm::{AES_GCM_NONCE_LEN, AesGcmAuthError, CASCADED_TAG_LEN, CascadedAead};
-use blaze_pqc::ct::{ct_eq_bytes, zeroize_bytes};
+use blaze_pqc::ct::{Choice, ct_eq_bytes, zeroize_bytes};
 
 use crate::tenant::TenantId;
 
@@ -321,7 +321,7 @@ impl<R: Role> fmt::Debug for AuthProof<R> {
 /// [`AuthCredential`]s and minting [`AuthProof<R>`].
 pub struct AuthGate<const MAX_REVOKED: usize = 32> {
     signing_key: [u8; 32],
-    revoked: [Option<SubjectId>; MAX_REVOKED],
+    revoked: [u64; MAX_REVOKED],
     revoked_len: usize,
 }
 
@@ -331,7 +331,7 @@ impl<const MAX_REVOKED: usize> AuthGate<MAX_REVOKED> {
     pub const fn new(signing_key: [u8; 32]) -> Self {
         Self {
             signing_key,
-            revoked: [None; MAX_REVOKED],
+            revoked: [0u64; MAX_REVOKED],
             revoked_len: 0,
         }
     }
@@ -383,15 +383,16 @@ impl<const MAX_REVOKED: usize> AuthGate<MAX_REVOKED> {
 
     /// Revoke `subject_id` so subsequent [`Self::verify_and_mint`] calls refuse it loudly.
     pub fn revoke_subject(&mut self, subject_id: SubjectId) -> Result<(), AuthError> {
-        for existing in self.revoked.iter().take(self.revoked_len) {
-            if *existing == Some(subject_id) {
+        let raw = subject_id.as_u64();
+        for &existing in self.revoked.iter().take(self.revoked_len) {
+            if existing == raw {
                 return Ok(());
             }
         }
         let Some(slot) = self.revoked.get_mut(self.revoked_len) else {
             return Err(AuthError::RevocationTableFull { capacity: MAX_REVOKED });
         };
-        *slot = Some(subject_id);
+        *slot = raw;
         self.revoked_len = self.revoked_len.saturating_add(1);
         Ok(())
     }
@@ -431,10 +432,13 @@ impl<const MAX_REVOKED: usize> AuthGate<MAX_REVOKED> {
             });
         }
 
-        for revoked in self.revoked.iter().take(self.revoked_len) {
-            if *revoked == Some(cred.subject_id) {
-                return Err(AuthError::RevokedSubject { subject_id: cred.subject_id });
-            }
+        let mut is_revoked = Choice::FALSE;
+        let subject_raw = cred.subject_id.as_u64();
+        for &revoked_raw in self.revoked.iter() {
+            is_revoked = is_revoked.or(Choice::from_u64_eq(revoked_raw, subject_raw));
+        }
+        if is_revoked.declassify_bool() {
+            return Err(AuthError::RevokedSubject { subject_id: cred.subject_id });
         }
 
         if cred.granted_role < R::LEVEL {
@@ -595,6 +599,7 @@ impl<const N: usize> NonceGenerator<N> {
         }
         let mut h = Blake3Hasher::new_keyed(&salt);
         h.update(NONCE_DERIVE_DOMAIN);
+        h.update(&u64::try_from(N).unwrap_or(u64::MAX).to_le_bytes());
         h.update(&key_id.to_le_bytes());
         let mut iv_mask = [0u8; N];
         h.finalize_xof().fill(&mut iv_mask);
@@ -809,5 +814,14 @@ mod tests {
         open_sealed(&aead, &pkt1, b"aad-1", &mut msg1).expect("decrypt pkt1");
         assert_eq!(&msg0, b"blaze-2040-secret-payload");
         assert_eq!(&msg1, b"blaze-2040-secret-payload");
+    }
+
+    #[test]
+    fn nonce_generator_domain_separates_nonce_length_n() {
+        let mut gen12 = NonceGenerator::<12>::new(7, [0x42u8; 32], 4).expect("gen12");
+        let mut gen16 = NonceGenerator::<16>::new(7, [0x42u8; 32], 4).expect("gen16");
+        let n12 = gen12.next_nonce().expect("n12");
+        let n16 = gen16.next_nonce().expect("n16");
+        assert_ne!(n12.bytes.get(..4), n16.bytes.get(..4));
     }
 }

@@ -346,7 +346,11 @@ impl CryptoSuitePolicy {
 
     /// Validate a single peer offer against this policy and mint a verified [`NegotiatedSuite`].
     pub fn negotiate(&self, offered: OfferedSuite) -> Result<NegotiatedSuite, CryptoError> {
-        if !offered.kex.is_pqc_hybrid() || offered.kex.rank() < self.min_kex_rank {
+        if !offered.kex.is_pqc_hybrid()
+            || offered.kex.rank() < self.min_kex_rank
+            || (self.require_max_skeptic_kex
+                && !matches!(offered.kex, KeyExchangeSuite::MaxSkeptic5Family))
+        {
             return Err(CryptoError::DowngradeRefused {
                 dimension: PolicyDimension::KeyExchange,
                 offered: offered.kex.as_str(),
@@ -357,7 +361,11 @@ impl CryptoSuitePolicy {
                 },
             });
         }
-        if !offered.sig.is_pqc_dual() || offered.sig.rank() < self.min_sig_rank {
+        if !offered.sig.is_pqc_dual()
+            || offered.sig.rank() < self.min_sig_rank
+            || (self.require_hash_based_sig
+                && !matches!(offered.sig, SignatureSuite::Ed25519SlhDsaShake128s))
+        {
             return Err(CryptoError::DowngradeRefused {
                 dimension: PolicyDimension::Signature,
                 offered: offered.sig.as_str(),

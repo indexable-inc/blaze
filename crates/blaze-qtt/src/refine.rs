@@ -40,9 +40,6 @@ pub const MAX_VAR_NAMES: usize = 32;
 /// Fixed buffer size for rendered `BlazeSemantics` Lean 4 proof obligations.
 pub const MAX_LEAN_BUF: usize = 2048;
 
-const DIFF_INF: i128 = i128::MAX / 4;
-const DIFF_REACHABLE_CUTOFF: i128 = DIFF_INF / 2;
-
 /// Unique integer variable identifier inside refinement expressions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VarId(pub u16);
@@ -457,6 +454,28 @@ impl PredArena {
         Ok(PredId(id))
     }
 
+    /// Borrow one arena slot for a solver query. Only the verdict may outlive the goal.
+    pub(crate) fn prove_temporary(
+        &mut self,
+        assumptions: &[PredId],
+        pred: &RefPred,
+        names: &VarNames,
+    ) -> Result<bool, RefineError> {
+        // Reject dangling assumptions before one can alias the fresh goal.
+        if assumptions.iter().any(|&id| self.get(id).is_none()) {
+            return Err(RefineError::InvalidPredId);
+        }
+        let slot = self.len;
+        let goal = self.alloc(pred)?;
+        let result = discharge(self, assumptions, goal, names);
+        self.preds[slot] = RefPred::True;
+        self.len = slot;
+        match result? {
+            DischargeResult::Proved(_) => Ok(true),
+            DischargeResult::Refuted(_) | DischargeResult::NeedsLeanObligation(_) => Ok(false),
+        }
+    }
+
     /// Looks up a predicate by [`PredId`].
     #[inline]
     #[must_use]
@@ -782,7 +801,9 @@ impl LeanGoal {
         core::str::from_utf8(slice).unwrap_or("blaze_qtt_obligation")
     }
 
-    /// Renders a complete, valid `BlazeSemantics`-compatible Lean 4 proof obligation.
+    /// Renders the original query. A mismatched arena or assumptions, too many
+    /// variables, or oversized source yields an empty, truncated buffer.
+    /// The fingerprint is a deterministic label, not proof of query identity.
     #[must_use]
     pub fn render_blaze_semantics(
         &self,
@@ -801,20 +822,35 @@ impl LeanGoal {
             LeanReason::SolverCapacityFallback => "solver capacity fallback",
         });
         buf.push_str("). -/\n");
-        let (rendered_name, rendered_len, _) = compute_obligation_name(arena, assumptions, self.goal_pred);
-        let rendered_str =
-            core::str::from_utf8(&rendered_name[..usize::from(rendered_len)]).unwrap_or("blaze_qtt_obligation");
+        // Metadata is tied to the complete original query, including assumption order.
+        if assumptions.len() != usize::from(self.assumption_count)
+            || arena.get(self.goal_pred).is_none()
+            || assumptions.iter().any(|id| arena.get(*id).is_none())
+        {
+            buf.truncated = true;
+            return buf;
+        }
+        let (name, _, hash) = compute_obligation_name(arena, assumptions, self.goal_pred);
+        if name != self.theorem_name || hash != self.obligation_hash {
+            buf.truncated = true;
+            return buf;
+        }
         buf.push_str("def ");
-        buf.push_str(rendered_str);
+        buf.push_str(self.theorem_name_str());
         buf.push_str(" : Prop :=\n  ");
 
         // Collect all variables referenced by assumptions and goal in deterministic sorted order.
         let mut vars = [VarId(0); MAX_DIFF_VARS];
         let mut var_count = 0usize;
+        let mut visited = [false; MAX_PREDS];
         for &a in assumptions {
-            collect_pred_vars(arena, a, &mut vars, &mut var_count, 0);
+            collect_pred_vars(arena, a, &mut vars, &mut var_count, &mut visited);
         }
-        collect_pred_vars(arena, self.goal_pred, &mut vars, &mut var_count, 0);
+        collect_pred_vars(arena, self.goal_pred, &mut vars, &mut var_count, &mut visited);
+        if var_count > vars.len() {
+            buf.truncated = true;
+            return buf;
+        }
         sort_vars(&mut vars[..var_count]);
 
         if var_count > 0 {
@@ -862,13 +898,16 @@ impl LeanObligationBuf {
         }
     }
 
-    /// Returns the rendered Lean 4 text as `&str`.
+    /// Returns the complete module or an empty string if rendering failed.
     #[must_use]
     pub fn as_str(&self) -> &str {
+        if self.truncated {
+            return "";
+        }
         core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
     }
 
-    /// True if output exceeded [`MAX_LEAN_BUF`].
+    /// True if the query mismatched its metadata or exceeded variable or output capacity.
     #[inline]
     #[must_use]
     pub const fn is_truncated(&self) -> bool {
@@ -885,25 +924,12 @@ impl LeanObligationBuf {
     }
 
     fn push_str(&mut self, s: &str) {
-        let raw = s.as_bytes();
-        if self.len.saturating_add(raw.len()) <= MAX_LEAN_BUF {
-            for &b in raw {
-                self.bytes[self.len] = b;
-                self.len += 1;
-            }
+        if self.truncated || s.len() > MAX_LEAN_BUF - self.len {
+            self.truncated = true;
             return;
         }
-        self.truncated = true;
-        let mut char_buf = [0u8; 4];
-        for ch in s.chars() {
-            let enc = ch.encode_utf8(&mut char_buf).as_bytes();
-            if self.len.saturating_add(enc.len()) > MAX_LEAN_BUF {
-                break;
-            }
-            for &b in enc {
-                self.bytes[self.len] = b;
-                self.len += 1;
-            }
+        for &b in s.as_bytes() {
+            self.push_byte(b);
         }
     }
 
@@ -1004,6 +1030,8 @@ impl ModFact {
     };
 }
 
+type Intervals = ([Option<i128>; MAX_DIFF_VARS], [Option<i128>; MAX_DIFF_VARS]);
+
 struct SolverContext {
     vars: [VarId; MAX_DIFF_VARS],
     var_count: usize,
@@ -1016,7 +1044,7 @@ struct SolverContext {
     eq_exprs: [(VarId, LinExpr); MAX_MOD_FACTS],
     eq_count: usize,
     contradiction: bool,
-    overflowed: bool,
+    overflowed: core::cell::Cell<bool>,
 }
 
 impl SolverContext {
@@ -1033,33 +1061,44 @@ impl SolverContext {
             eq_exprs: [(VarId(0), LinExpr::zero()); MAX_MOD_FACTS],
             eq_count: 0,
             contradiction: false,
-            overflowed: false,
+            overflowed: core::cell::Cell::new(false),
+        }
+    }
+
+    // Queries on a shared graph must retain arithmetic failures until the final verdict.
+    fn exhausted(&self) -> bool {
+        self.overflowed.get()
+    }
+
+    fn node_for_slot(&self, slot: usize) -> Option<u8> {
+        match u8::try_from(slot + 1) {
+            Ok(node) => Some(node),
+            Err(_) => {
+                self.overflowed.set(true);
+                None
+            }
         }
     }
 
     fn intern_var(&mut self, var: VarId) -> Option<u8> {
-        let mut idx = 0usize;
-        while idx < self.var_count {
-            if self.vars[idx] == var {
-                return u8::try_from(idx + 1).ok();
-            }
-            idx += 1;
+        if let Some(node) = self.find_var_node(var) {
+            return Some(node);
         }
         if self.var_count >= MAX_DIFF_VARS {
-            self.overflowed = true;
+            self.overflowed.set(true);
             return None;
         }
         let slot = self.var_count;
         self.vars[slot] = var;
         self.var_count += 1;
-        u8::try_from(slot + 1).ok()
+        self.node_for_slot(slot)
     }
 
     fn find_var_node(&self, var: VarId) -> Option<u8> {
         let mut idx = 0usize;
         while idx < self.var_count {
             if self.vars[idx] == var {
-                return u8::try_from(idx + 1).ok();
+                return self.node_for_slot(idx);
             }
             idx += 1;
         }
@@ -1074,7 +1113,7 @@ impl SolverContext {
             return;
         }
         if self.edge_count >= MAX_DIFF_EDGES {
-            self.overflowed = true;
+            self.overflowed.set(true);
             return;
         }
         self.edges[self.edge_count] = DiffEdge { from, to, weight };
@@ -1094,27 +1133,8 @@ impl SolverContext {
                     return;
                 };
                 let c = expr.coeffs[0];
-                let k = expr.constant;
-                if c > 0 {
-                    // c * v + k <= 0  <=>  c * v <= -k  <=>  v <= floor((-k) / c)
-                    if let Some(neg_k) = k.checked_neg() {
-                        let bound = neg_k.div_euclid(c);
-                        self.add_edge(0, node, bound);
-                    } else {
-                        self.overflowed = true;
-                    }
-                } else if let Some(pos_c) = c.checked_neg() {
-                    // -pos_c * v + k <= 0  <=>  pos_c * v >= k  <=>  v >= ceil(k / pos_c)
-                    // <=>  V0 - v <= -ceil(k / pos_c) = floor((-k) / pos_c)
-                    if let Some(neg_k) = k.checked_neg() {
-                        let neg_bound = neg_k.div_euclid(pos_c);
-                        self.add_edge(node, 0, neg_bound);
-                    } else {
-                        self.overflowed = true;
-                    }
-                } else {
-                    self.overflowed = true;
-                }
+                let (from, to) = if c > 0 { (0, node) } else { (node, 0) };
+                self.add_scaled_edge(from, to, c, expr.constant);
             }
             2 => {
                 let Some(n0) = self.intern_var(expr.vars[0]) else {
@@ -1123,48 +1143,44 @@ impl SolverContext {
                 let Some(n1) = self.intern_var(expr.vars[1]) else {
                     return;
                 };
-                let c0 = expr.coeffs[0];
-                let c1 = expr.coeffs[1];
-                if let Some(neg_c1) = c1.checked_neg()
-                    && c0 == neg_c1
-                {
-                    if c0 > 0 {
-                        // c0 * (v0 - v1) + k <= 0  <=>  v0 - v1 <= floor((-k) / c0)
-                        if let Some(neg_k) = expr.constant.checked_neg() {
-                            let bound = neg_k.div_euclid(c0);
-                            self.add_edge(n1, n0, bound);
-                        } else {
-                            self.overflowed = true;
-                        }
-                    } else if let Some(pos_c1) = c0.checked_neg() {
-                        // pos_c1 * (v1 - v0) + k <= 0  <=>  v1 - v0 <= floor((-k) / pos_c1)
-                        if let Some(neg_k) = expr.constant.checked_neg() {
-                            let bound = neg_k.div_euclid(pos_c1);
-                            self.add_edge(n0, n1, bound);
-                        } else {
-                            self.overflowed = true;
-                        }
-                    } else {
-                        self.overflowed = true;
-                    }
+                let c = expr.coeffs[0];
+                if expr.coeffs[1].checked_neg() == Some(c) {
+                    let (from, to) = if c > 0 { (n1, n0) } else { (n0, n1) };
+                    self.add_scaled_edge(from, to, c, expr.constant);
                 }
             }
             _ => {
                 // Register all variables so interval propagation & counterexamples track them.
-                let mut idx = 0usize;
-                while idx < usize::from(expr.len) {
-                    let _ = self.intern_var(expr.vars[idx]);
-                    idx += 1;
-                }
+                register_expr_vars(self, expr);
             }
+        }
+    }
+
+    // |c| * (to - from) + k <= 0. Divide unsigned magnitudes so MIN is legal.
+    fn add_scaled_edge(&mut self, from: u8, to: u8, c: i128, k: i128) {
+        let divisor = c.unsigned_abs();
+        let weight = if k > 0 {
+            // floor(-k / |c|) = -ceil(k / |c|).
+            i128::try_from(k.unsigned_abs().div_ceil(divisor)).map(|v| -v)
+        } else {
+            i128::try_from(k.unsigned_abs() / divisor)
+        };
+        match weight {
+            Ok(bound) => self.add_edge(from, to, bound),
+            Err(_) => self.overflowed.set(true),
+        }
+    }
+
+    fn add_inequality(&mut self, result: Result<LinExpr, RefineError>) {
+        match result {
+            Ok(expr) => self.add_lin_le_zero(&expr),
+            Err(_) => self.overflowed.set(true),
         }
     }
 
     fn record_pow2(&mut self, expr: LinExpr) {
         // Every power of two satisfies `expr >= 1`, i.e., `1 - expr <= 0`.
-        if let Ok(le_zero) = LinExpr::constant(1).sub_expr(&expr) {
-            self.add_lin_le_zero(&le_zero);
-        }
+        self.add_inequality(LinExpr::constant(1).sub_expr(&expr));
         if let Some(c) = expr.as_constant() {
             if !is_const_pow2(c) {
                 self.contradiction = true;
@@ -1174,12 +1190,14 @@ impl SolverContext {
         if self.pow2_count < MAX_MOD_FACTS {
             self.pow2_exprs[self.pow2_count] = expr;
             self.pow2_count += 1;
+        } else {
+            self.overflowed.set(true);
         }
     }
 
     fn record_mod(&mut self, expr: LinExpr, modulus: i128, remainder: i128) {
         if modulus <= 0 {
-            self.contradiction = true;
+            self.overflowed.set(true);
             return;
         }
         let rem = remainder.rem_euclid(modulus);
@@ -1196,19 +1214,20 @@ impl SolverContext {
                 remainder: rem,
             };
             self.mod_count += 1;
+        } else {
+            self.overflowed.set(true);
         }
     }
 
     fn record_equality_def(&mut self, lhs: &LinExpr, rhs: &LinExpr) {
-        if let Some(v) = lhs.as_single_var()
-            && self.eq_count < MAX_MOD_FACTS
-        {
-            self.eq_exprs[self.eq_count] = (v, *rhs);
-            self.eq_count += 1;
-        } else if let Some(v) = rhs.as_single_var()
-            && self.eq_count < MAX_MOD_FACTS
-        {
-            self.eq_exprs[self.eq_count] = (v, *lhs);
+        let definition = lhs.as_single_var().map(|v| (v, *rhs))
+            .or_else(|| rhs.as_single_var().map(|v| (v, *lhs)));
+        if let Some(pair) = definition {
+            if self.eq_count == MAX_MOD_FACTS {
+                self.overflowed.set(true);
+                return;
+            }
+            self.eq_exprs[self.eq_count] = pair;
             self.eq_count += 1;
         }
     }
@@ -1226,17 +1245,11 @@ impl SolverContext {
             }
             RefPred::Eq(a, b) => {
                 self.record_equality_def(&a, &b);
-                if let Ok(d1) = a.sub_expr(&b) {
-                    self.add_lin_le_zero(&d1);
-                }
-                if let Ok(d2) = b.sub_expr(&a) {
-                    self.add_lin_le_zero(&d2);
-                }
+                self.add_inequality(a.sub_expr(&b));
+                self.add_inequality(b.sub_expr(&a));
             }
             RefPred::Ne(a, b) => {
-                if let Ok(diff) = a.sub_expr(&b)
-                    && diff.as_constant() == Some(0)
-                {
+                if a == b {
                     self.contradiction = true;
                 }
                 register_expr_vars(self, &a);
@@ -1244,37 +1257,25 @@ impl SolverContext {
             }
             RefPred::Lt(a, b) => {
                 // a < b  <=>  a - b + 1 <= 0
-                if let Ok(d) = a.sub_expr(&b).and_then(|x| x.add_const(1)) {
-                    self.add_lin_le_zero(&d);
-                }
+                self.add_inequality(a.sub_expr(&b).and_then(|x| x.add_const(1)));
             }
             RefPred::Le(a, b) => {
-                if let Ok(d) = a.sub_expr(&b) {
-                    self.add_lin_le_zero(&d);
-                }
+                self.add_inequality(a.sub_expr(&b));
             }
             RefPred::Gt(a, b) => {
                 // a > b  <=>  b - a + 1 <= 0
-                if let Ok(d) = b.sub_expr(&a).and_then(|x| x.add_const(1)) {
-                    self.add_lin_le_zero(&d);
-                }
+                self.add_inequality(b.sub_expr(&a).and_then(|x| x.add_const(1)));
             }
             RefPred::Ge(a, b) => {
-                if let Ok(d) = b.sub_expr(&a) {
-                    self.add_lin_le_zero(&d);
-                }
+                self.add_inequality(b.sub_expr(&a));
             }
             RefPred::InRange { expr, lo, hi } => {
                 if lo > hi {
                     self.contradiction = true;
                     return;
                 }
-                if let Ok(le_hi) = expr.sub_expr(&LinExpr::constant(hi)) {
-                    self.add_lin_le_zero(&le_hi);
-                }
-                if let Ok(ge_lo) = LinExpr::constant(lo).sub_expr(&expr) {
-                    self.add_lin_le_zero(&ge_lo);
-                }
+                self.add_inequality(expr.sub_expr(&LinExpr::constant(hi)));
+                self.add_inequality(LinExpr::constant(lo).sub_expr(&expr));
             }
             RefPred::IsPow2(expr) => {
                 register_expr_vars(self, &expr);
@@ -1298,9 +1299,11 @@ impl SolverContext {
                 register_expr_vars(self, &target);
                 if let (Some(a), Some(b), Some(t)) =
                     (lhs.as_constant(), rhs.as_constant(), target.as_constant())
-                    && a.checked_mul(b) != Some(t)
                 {
-                    self.contradiction = true;
+                    match a.checked_mul(b) {
+                        Some(prod) => self.contradiction |= prod != t,
+                        None => self.overflowed.set(true),
+                    }
                 }
             }
             RefPred::MulLe { lhs, rhs, bound } => {
@@ -1309,49 +1312,69 @@ impl SolverContext {
                 register_expr_vars(self, &bound);
                 if let (Some(a), Some(b), Some(bnd)) =
                     (lhs.as_constant(), rhs.as_constant(), bound.as_constant())
-                    && let Some(prod) = a.checked_mul(b)
-                    && prod > bnd
                 {
-                    self.contradiction = true;
+                    match a.checked_mul(b) {
+                        Some(prod) => self.contradiction |= prod > bnd,
+                        None => self.overflowed.set(true),
+                    }
                 }
             }
         }
     }
 
-    /// Bellman-Ford check for negative cycles + feasible potential model when satisfiable.
-    ///
-    /// Soundness invariant: if any path sum overflows or underflows `i128`, we conservatively
-    /// return `(false, ...)` rather than risking a false negative-cycle claim on an extreme acyclic
-    /// path (and `verify_counterexample` independently guards every `Refuted` witness).
-    fn bellman_ford_check(&self) -> (bool, [i128; MAX_DIFF_NODES]) {
-        if self.contradiction {
-            return (true, [0; MAX_DIFF_NODES]);
+    /// A virtual source has a zero edge to every node for cycle detection.
+    /// A real source leaves unreachable nodes absent, preserving all i128 weights.
+    fn shortest_paths(&self, source: Option<u8>, reverse: bool) -> (bool, [Option<i128>; MAX_DIFF_NODES]) {
+        let mut dist = [None::<i128>; MAX_DIFF_NODES];
+        match source {
+            None => dist.fill(Some(0i128)),
+            Some(src) => dist[usize::from(src)] = Some(0i128),
         }
-        let n = self.var_count + 1;
-        let mut dist = [0i128; MAX_DIFF_NODES];
-        let mut iter = 0usize;
-        while iter < n {
-            let mut updated = false;
-            let mut e_idx = 0usize;
-            while e_idx < self.edge_count {
-                let edge = self.edges[e_idx];
-                let u = usize::from(edge.from);
-                let v = usize::from(edge.to);
-                let Some(cand) = dist[u].checked_add(edge.weight) else {
-                    return (false, normalize_potential(&dist, n));
-                };
-                if cand < dist[v] {
-                    dist[v] = cand;
-                    updated = true;
+        for _ in 0..=self.var_count {
+            let mut changed = false;
+            for edge in &self.edges[..self.edge_count] {
+                let (u, v) = if reverse { (edge.to, edge.from) } else { (edge.from, edge.to) };
+                if let Some(d) = dist[usize::from(u)] {
+                    let Some(candidate) = d.checked_add(edge.weight) else {
+                        self.overflowed.set(true);
+                        return (false, [None; MAX_DIFF_NODES]);
+                    };
+                    let dst = &mut dist[usize::from(v)];
+                    if dst.is_none_or(|prev| candidate < prev) {
+                        *dst = Some(candidate);
+                        changed = true;
+                    }
                 }
-                e_idx += 1;
             }
-            if !updated {
-                return (false, normalize_potential(&dist, n));
+            if !changed {
+                return (false, dist);
             }
-            iter += 1;
         }
         (true, dist)
+    }
+
+    fn bellman_ford_check(&self) -> (bool, [i128; MAX_DIFF_NODES]) {
+        let mut model = [0i128; MAX_DIFF_NODES];
+        if self.exhausted() {
+            return (false, model);
+        }
+        if self.contradiction {
+            return (true, model);
+        }
+        let (cycle, dist) = self.shortest_paths(None, false);
+        if cycle || self.exhausted() {
+            return (cycle, model);
+        }
+        for idx in 1..=self.var_count {
+            match dist[idx].zip(dist[0]).and_then(|(v, base)| v.checked_sub(base)) {
+                Some(value) => model[idx] = value,
+                None => {
+                    self.overflowed.set(true);
+                    return (false, [0; MAX_DIFF_NODES]);
+                }
+            }
+        }
+        (false, model)
     }
 
     /// Tests whether adding an extra `extra_le_zero <= 0` makes the difference graph unsat.
@@ -1359,6 +1382,10 @@ impl SolverContext {
         let mut clone = self.clone_graph_only();
         clone.add_lin_le_zero(extra_le_zero);
         let (unsat, model) = clone.bellman_ford_check();
+        if clone.exhausted() {
+            self.overflowed.set(true);
+            return (false, Counterexample::empty());
+        }
         if unsat {
             return (true, Counterexample::empty());
         }
@@ -1393,7 +1420,7 @@ impl SolverContext {
             eq_exprs: [(VarId(0), LinExpr::zero()); MAX_MOD_FACTS],
             eq_count: 0,
             contradiction: self.contradiction,
-            overflowed: self.overflowed,
+            overflowed: self.overflowed.clone(),
         }
     }
 
@@ -1401,7 +1428,9 @@ impl SolverContext {
         let mut cex = Counterexample::empty();
         let mut idx = 0usize;
         while idx < self.var_count {
-            cex.set(self.vars[idx], potential[idx + 1]);
+            if potential[idx + 1] != 0 {
+                cex.set(self.vars[idx], potential[idx + 1]);
+            }
             idx += 1;
         }
         cex
@@ -1409,75 +1438,24 @@ impl SolverContext {
 
     /// Computes sound per-variable `[lo, hi]` intervals from shortest paths to/from `V0`
     /// plus fixed-point propagation over recorded `v == LinExpr` equalities.
-    fn compute_intervals(&self) -> ([Option<i128>; MAX_DIFF_VARS], [Option<i128>; MAX_DIFF_VARS]) {
-        let n = self.var_count + 1;
-        let mut hi_dist = [DIFF_INF; MAX_DIFF_NODES];
-        hi_dist[0] = 0;
-        let mut iter = 0usize;
-        while iter < n {
-            let mut updated = false;
-            let mut e_idx = 0usize;
-            while e_idx < self.edge_count {
-                let edge = self.edges[e_idx];
-                let u = usize::from(edge.from);
-                let v = usize::from(edge.to);
-                if hi_dist[u] < DIFF_REACHABLE_CUTOFF
-                    && let Some(cand) = hi_dist[u].checked_add(edge.weight)
-                    && cand < hi_dist[v]
-                {
-                    hi_dist[v] = cand;
-                    updated = true;
-                }
-                e_idx += 1;
-            }
-            if !updated {
-                break;
-            }
-            iter += 1;
-        }
-
-        // Reversed graph from V0 gives shortest paths `0 - x_v <= r[v]`, i.e., `x_v >= -r[v]`.
-        let mut lo_dist = [DIFF_INF; MAX_DIFF_NODES];
-        lo_dist[0] = 0;
-        let mut r_iter = 0usize;
-        while r_iter < n {
-            let mut updated = false;
-            let mut e_idx = 0usize;
-            while e_idx < self.edge_count {
-                let edge = self.edges[e_idx];
-                let rev_from = usize::from(edge.to);
-                let rev_to = usize::from(edge.from);
-                if lo_dist[rev_from] < DIFF_REACHABLE_CUTOFF
-                    && let Some(cand) = lo_dist[rev_from].checked_add(edge.weight)
-                    && cand < lo_dist[rev_to]
-                {
-                    lo_dist[rev_to] = cand;
-                    updated = true;
-                }
-                e_idx += 1;
-            }
-            if !updated {
-                break;
-            }
-            r_iter += 1;
-        }
-
+    fn compute_intervals(&self) -> Intervals {
+        let (_, hi_dist) = self.shortest_paths(Some(0), false);
+        let (_, lo_dist) = self.shortest_paths(Some(0), true);
         let mut lo = [None; MAX_DIFF_VARS];
         let mut hi = [None; MAX_DIFF_VARS];
-        let mut idx = 0usize;
-        while idx < self.var_count {
-            if hi_dist[idx + 1] < DIFF_REACHABLE_CUTOFF {
-                hi[idx] = Some(hi_dist[idx + 1]);
+        for idx in 0..self.var_count {
+            hi[idx] = hi_dist[idx + 1];
+            if let Some(bound) = lo_dist[idx + 1] {
+                lo[idx] = bound.checked_neg();
+                if lo[idx].is_none() {
+                    self.overflowed.set(true);
+                }
             }
-            if lo_dist[idx + 1] < DIFF_REACHABLE_CUTOFF {
-                lo[idx] = lo_dist[idx + 1].checked_neg();
-            }
-            idx += 1;
         }
 
         // Propagate bounds across recorded linear equalities `v == expr`.
         let mut round = 0usize;
-        while round < 4 {
+        while round <= self.eq_count {
             let mut changed = false;
             let mut eq_idx = 0usize;
             while eq_idx < self.eq_count {
@@ -1485,15 +1463,11 @@ impl SolverContext {
                 if let Some(node) = self.find_var_node(v) {
                     let slot = usize::from(node) - 1;
                     let (e_lo, e_hi) = self.eval_interval(expr, &lo, &hi);
-                    if let Some(new_lo) = e_lo
-                        && lo[slot].is_none_or(|cur| new_lo > cur)
-                    {
+                    if let Some(new_lo) = e_lo.filter(|&new_lo| lo[slot].is_none_or(|cur| new_lo > cur)) {
                         lo[slot] = Some(new_lo);
                         changed = true;
                     }
-                    if let Some(new_hi) = e_hi
-                        && hi[slot].is_none_or(|cur| new_hi < cur)
-                    {
+                    if let Some(new_hi) = e_hi.filter(|&new_hi| hi[slot].is_none_or(|cur| new_hi < cur)) {
                         hi[slot] = Some(new_hi);
                         changed = true;
                     }
@@ -1503,10 +1477,23 @@ impl SolverContext {
             if !changed {
                 break;
             }
+            if round == self.eq_count {
+                self.overflowed.set(true);
+            }
             round += 1;
         }
 
         (lo, hi)
+    }
+
+    fn combine_scaled(&self, acc: Option<i128>, coeff: i128, bound: Option<i128>) -> Option<i128> {
+        let a = acc?;
+        let b = bound?;
+        let sum = coeff.checked_mul(b).and_then(|prod| a.checked_add(prod));
+        if sum.is_none() {
+            self.overflowed.set(true);
+        }
+        sum
     }
 
     fn eval_interval(
@@ -1530,11 +1517,11 @@ impl SolverContext {
                 None => (None, None),
             };
             if coeff > 0 {
-                min_acc = combine_scaled(min_acc, coeff, v_lo);
-                max_acc = combine_scaled(max_acc, coeff, v_hi);
+                min_acc = self.combine_scaled(min_acc, coeff, v_lo);
+                max_acc = self.combine_scaled(max_acc, coeff, v_hi);
             } else {
-                min_acc = combine_scaled(min_acc, coeff, v_hi);
-                max_acc = combine_scaled(max_acc, coeff, v_lo);
+                min_acc = self.combine_scaled(min_acc, coeff, v_hi);
+                max_acc = self.combine_scaled(max_acc, coeff, v_lo);
             }
             idx += 1;
         }
@@ -1546,26 +1533,14 @@ impl SolverContext {
         &self,
         expr: &LinExpr,
         modulus: i128,
-        lo: &[Option<i128>; MAX_DIFF_VARS],
+        intervals: &Intervals,
     ) -> Option<i128> {
         if modulus <= 0 {
             return None;
         }
         // Direct congruence via difference-logic equality to a recorded `ModFact`.
-        let mut f_idx = 0usize;
-        while f_idx < self.mod_count {
-            let fact = self.mod_facts[f_idx];
-            if fact.modulus % modulus == 0
-                && let Ok(diff) = expr.sub_expr(&fact.expr)
-                && let Some(c) = self.proved_constant_value(&diff)
-            {
-                return Some(
-                    fact.remainder
-                        .checked_add(c)?
-                        .rem_euclid(modulus),
-                );
-            }
-            f_idx += 1;
+        if let Some(rem) = self.transfer_mod(expr, modulus, intervals) {
+            return Some(rem);
         }
 
         // Term-by-term modular evaluation over `expr = c0 + sum(c_i * v_i)`.
@@ -1580,47 +1555,55 @@ impl SolverContext {
                 // If `g = gcd(coeff_mod, modulus)`, then `coeff_mod * var (mod modulus)` depends
                 // only on `var (mod modulus / g)` (e.g., `Aligned(x, 8) => Aligned(8 * x, 64)`).
                 let g = gcd_u128(coeff_mod.unsigned_abs(), modulus.unsigned_abs());
-                let reduced_mod = i128::try_from(modulus.unsigned_abs() / g).ok()?;
-                let var_rem = self.resolve_var_mod(var, reduced_mod, lo)?;
-                let term_rem = coeff_mod.checked_mul(var_rem)?.rem_euclid(modulus);
-                acc = acc.checked_add(term_rem)?.rem_euclid(modulus);
+                let Ok(reduced_mod) = i128::try_from(modulus.unsigned_abs() / g) else {
+                    self.overflowed.set(true);
+                    return None;
+                };
+                let var_rem = self.resolve_var_mod(var, reduced_mod, intervals)?;
+                let term_rem = mul_residue(coeff_mod, var_rem, modulus);
+                acc = add_residue(acc, term_rem, modulus);
             }
             idx += 1;
         }
         Some(acc)
     }
 
+    fn transfer_mod(&self, expr: &LinExpr, modulus: i128, intervals: &Intervals) -> Option<i128> {
+        for fact in &self.mod_facts[..self.mod_count] {
+            if fact.modulus % modulus == 0 {
+                if let Ok(diff) = expr.sub_expr(&fact.expr) {
+                    if let Some(c) = self.proved_constant_value(&diff, intervals) {
+                        return Some(add_residue(fact.remainder % modulus, c.rem_euclid(modulus), modulus));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn resolve_var_mod(
         &self,
         var: VarId,
         modulus: i128,
-        lo: &[Option<i128>; MAX_DIFF_VARS],
+        intervals: &Intervals,
     ) -> Option<i128> {
         let var_expr = LinExpr::var(var);
         // 1. Check recorded ModFacts on `var` (or any expression proved equal to `var + c`).
-        let mut f_idx = 0usize;
-        while f_idx < self.mod_count {
-            let fact = self.mod_facts[f_idx];
-            if fact.modulus % modulus == 0
-                && let Ok(diff) = var_expr.sub_expr(&fact.expr)
-                && let Some(c) = self.proved_constant_value(&diff)
-            {
-                return Some(fact.remainder.checked_add(c)?.rem_euclid(modulus));
-            }
-            f_idx += 1;
+        if let Some(rem) = self.transfer_mod(&var_expr, modulus, intervals) {
+            return Some(rem);
         }
         // 2. If `modulus` is a power of two and `IsPow2(var)` with `var >= modulus`,
         //    then `var` is divisible by `modulus` (`var % modulus == 0`).
         if is_const_pow2(modulus)
-            && self.is_known_pow2(&var_expr)
-            && let Some(node) = self.find_var_node(var)
-            && let Some(v_lo) = lo[usize::from(node) - 1]
-            && v_lo >= modulus
+            && self.find_var_node(var)
+                .and_then(|node| intervals.0[usize::from(node) - 1])
+                .is_some_and(|v_lo| v_lo >= modulus)
+            && self.has_pow2_fact(&var_expr)
         {
             return Some(0);
         }
         // 3. If `var` is pinned to a single constant via intervals/equalities.
-        if let Some(c) = self.proved_constant_value(&var_expr) {
+        if let Some(c) = self.proved_constant_value(&var_expr, intervals) {
             return Some(c.rem_euclid(modulus));
         }
         None
@@ -1628,71 +1611,30 @@ impl SolverContext {
 
     /// Shortest-path upper bound on `x_dst - x_src` in the difference graph.
     fn diff_upper_bound(&self, src: u8, dst: u8) -> Option<i128> {
-        let n = self.var_count + 1;
-        let mut dist = [DIFF_INF; MAX_DIFF_NODES];
-        dist[usize::from(src)] = 0;
-        let mut iter = 0usize;
-        while iter < n {
-            let mut updated = false;
-            let mut e_idx = 0usize;
-            while e_idx < self.edge_count {
-                let edge = self.edges[e_idx];
-                let u = usize::from(edge.from);
-                let v = usize::from(edge.to);
-                if dist[u] < DIFF_REACHABLE_CUTOFF
-                    && let Some(cand) = dist[u].checked_add(edge.weight)
-                    && cand < dist[v]
-                {
-                    dist[v] = cand;
-                    updated = true;
-                }
-                e_idx += 1;
-            }
-            if !updated {
-                break;
-            }
-            iter += 1;
-        }
-        let d = dist[usize::from(dst)];
-        if d < DIFF_REACHABLE_CUTOFF {
-            Some(d)
-        } else {
-            None
-        }
+        self.shortest_paths(Some(src), false).1[usize::from(dst)]
     }
 
     /// Returns `Some(c)` if difference logic or interval bounds prove `expr == c`.
-    fn proved_constant_value(&self, expr: &LinExpr) -> Option<i128> {
+    fn proved_constant_value(&self, expr: &LinExpr, intervals: &Intervals) -> Option<i128> {
         if let Some(c) = expr.as_constant() {
             return Some(c);
         }
         // Handle difference expressions `k * (v0 - v1) + c0` directly via graph shortest paths
         // (e.g., `x == y + 1` proves `x - y == 1` even when `x` and `y` have unbounded intervals).
-        if expr.len == 2
-            && let Some(neg_c1) = expr.coeffs[1].checked_neg()
-            && expr.coeffs[0] == neg_c1
-            && let (Some(n0), Some(n1)) = (
-                self.find_var_node(expr.vars[0]),
-                self.find_var_node(expr.vars[1]),
-            )
-            && let (Some(hi_diff), Some(hi_rev)) = (
+        if expr.len == 2 && expr.coeffs[1].checked_neg() == Some(expr.coeffs[0]) {
+            let n0 = self.find_var_node(expr.vars[0])?;
+            let n1 = self.find_var_node(expr.vars[1])?;
+            if let (Some(upper), Some(rev)) = (
                 self.diff_upper_bound(n1, n0),
                 self.diff_upper_bound(n0, n1),
-            )
-            && let Some(lo_diff) = hi_rev.checked_neg()
-            && hi_diff == lo_diff
-        {
-            let scaled = expr.coeffs[0].checked_mul(hi_diff)?;
-            return scaled.checked_add(expr.constant);
+            ) {
+                if rev.checked_neg() == Some(upper) {
+                    return expr.coeffs[0].checked_mul(upper)?.checked_add(expr.constant);
+                }
+            }
         }
-        let (lo, hi) = self.compute_intervals();
-        let (e_lo, e_hi) = self.eval_interval(expr, &lo, &hi);
-        if let (Some(a), Some(b)) = (e_lo, e_hi)
-            && a == b
-        {
-            return Some(a);
-        }
-        None
+        let (e_lo, e_hi) = self.eval_interval(expr, &intervals.0, &intervals.1);
+        e_lo.filter(|&value| Some(value) == e_hi)
     }
 
     /// Returns true if `goal_expr` is proved to be a positive power of two.
@@ -1700,19 +1642,20 @@ impl SolverContext {
         if let Some(c) = goal_expr.as_constant() {
             return is_const_pow2(c);
         }
+        self.has_pow2_fact(goal_expr)
+            || self.proved_constant_value(goal_expr, &self.compute_intervals()).is_some_and(is_const_pow2)
+    }
+
+    fn has_pow2_fact(&self, goal_expr: &LinExpr) -> bool {
         let mut idx = 0usize;
         while idx < self.pow2_count {
             let base = self.pow2_exprs[idx];
             // Direct equality: `goal_expr == base`.
-            if let Ok(diff) = goal_expr.sub_expr(&base)
-                && self.proves_diff_zero(&diff)
-            {
+            if goal_expr.sub_expr(&base).is_ok_and(|diff| self.proves_diff_zero(&diff)) {
                 return true;
             }
             // Power-of-two scaling: `goal_expr == k * base` where `k` is a positive power of two.
-            if let Some(scale) = exact_positive_ratio(goal_expr, &base)
-                && is_const_pow2(scale)
-            {
+            if exact_positive_ratio(goal_expr, &base).is_some_and(is_const_pow2) {
                 return true;
             }
             idx += 1;
@@ -1721,28 +1664,33 @@ impl SolverContext {
     }
 }
 
-fn combine_scaled(acc: Option<i128>, coeff: i128, bound: Option<i128>) -> Option<i128> {
-    let a = acc?;
-    let b = bound?;
-    let prod = coeff.checked_mul(b)?;
-    a.checked_add(prod)
+// Both operands are in [0, modulus). Subtract before adding to avoid overflow.
+fn add_residue(a: i128, b: i128, modulus: i128) -> i128 {
+    let gap = modulus - b;
+    if a >= gap { a - gap } else { a + b }
 }
 
-fn normalize_potential(dist: &[i128; MAX_DIFF_NODES], n: usize) -> [i128; MAX_DIFF_NODES] {
-    let mut out = [0i128; MAX_DIFF_NODES];
-    let base = dist[0];
-    let mut idx = 0usize;
-    while idx < n {
-        out[idx] = dist[idx].saturating_sub(base);
-        idx += 1;
+fn mul_residue(mut a: i128, mut b: i128, modulus: i128) -> i128 {
+    if let Some(product) = a.checked_mul(b) {
+        return product % modulus;
     }
-    out
+    let mut result = 0;
+    while b > 0 {
+        if b % 2 == 1 {
+            result = add_residue(result, a, modulus);
+        }
+        b /= 2;
+        a = add_residue(a, a, modulus);
+    }
+    result
 }
 
 fn register_expr_vars(ctx: &mut SolverContext, expr: &LinExpr) {
     let mut idx = 0usize;
     while idx < usize::from(expr.len) {
-        let _ = ctx.intern_var(expr.vars[idx]);
+        if ctx.intern_var(expr.vars[idx]).is_none() {
+            return;
+        }
         idx += 1;
     }
 }
@@ -1764,7 +1712,7 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
 }
 
 fn ctx_fallback_reason(ctx: &SolverContext, default_reason: LeanReason) -> LeanReason {
-    if ctx.overflowed {
+    if ctx.exhausted() {
         LeanReason::SolverCapacityFallback
     } else {
         default_reason
@@ -1785,8 +1733,7 @@ fn exact_positive_ratio(target: &LinExpr, base: &LinExpr) -> Option<i128> {
     if k <= 0 {
         return None;
     }
-    let scaled = base.scale(k).ok()?;
-    if scaled == *target { Some(k) } else { None }
+    if base.scale(k) == Ok(*target) { Some(k) } else { None }
 }
 
 // ---------------------------------------------------------------------------
@@ -1795,6 +1742,10 @@ fn exact_positive_ratio(target: &LinExpr, base: &LinExpr) -> Option<i128> {
 
 /// Convenience wrapper for flat atomic assumptions and a single atomic goal without manually
 /// managing a [`PredArena`].
+/// Compound predicates return [`RefineError::InvalidPredId`] because their child IDs
+/// belong to another arena. Use [`discharge`] with that arena instead.
+/// To render a returned Lean obligation, allocate the assumptions in order in a
+/// fresh arena, followed by the goal, and supply the resulting assumption IDs.
 #[must_use = "refinement discharge result must be inspected"]
 pub fn discharge_simple(assumptions: &[RefPred], goal: &RefPred) -> Result<DischargeResult, RefineError> {
     let mut arena = PredArena::new();
@@ -1802,10 +1753,29 @@ pub fn discharge_simple(assumptions: &[RefPred], goal: &RefPred) -> Result<Disch
     if assumptions.len() > MAX_ASSUMPTIONS {
         return Err(RefineError::ArenaFull);
     }
+    let mut alloc_atom = |pred: &RefPred| match pred {
+        RefPred::And(_, _) | RefPred::Or(_, _) | RefPred::Not(_) | RefPred::Implies(_, _) => {
+            Err(RefineError::InvalidPredId)
+        }
+        RefPred::True
+        | RefPred::False
+        | RefPred::Eq(_, _)
+        | RefPred::Ne(_, _)
+        | RefPred::Lt(_, _)
+        | RefPred::Le(_, _)
+        | RefPred::Gt(_, _)
+        | RefPred::Ge(_, _)
+        | RefPred::InRange { .. }
+        | RefPred::IsPow2(_)
+        | RefPred::Aligned { .. }
+        | RefPred::ModEq { .. }
+        | RefPred::MulEq { .. }
+        | RefPred::MulLe { .. } => arena.alloc(pred),
+    };
     for (idx, pred) in assumptions.iter().enumerate() {
-        ids[idx] = arena.alloc(pred)?;
+        ids[idx] = alloc_atom(pred)?;
     }
-    let goal_id = arena.alloc(goal)?;
+    let goal_id = alloc_atom(goal)?;
     let names = VarNames::new();
     discharge(&arena, &ids[..assumptions.len()], goal_id, &names)
 }
@@ -1820,6 +1790,9 @@ pub fn discharge(
     goal: PredId,
     _names: &VarNames,
 ) -> Result<DischargeResult, RefineError> {
+    if assumptions.len() > MAX_ASSUMPTIONS {
+        return Err(RefineError::ArenaFull);
+    }
     if arena.get(goal).is_none() {
         return Err(RefineError::InvalidPredId);
     }
@@ -1830,10 +1803,17 @@ pub fn discharge(
     }
     let mut flat = [PredId(0); MAX_ASSUMPTIONS];
     let mut flat_len = 0usize;
+    let mut seen = [false; MAX_PREDS];
     for &a in assumptions {
-        flatten_assumption(arena, a, &mut flat, &mut flat_len, 0);
+        flatten_assumption(arena, a, &mut flat, &mut flat_len, &mut seen)?;
     }
-    let res = discharge_inner(arena, &flat[..flat_len], goal, assumptions, goal, 0);
+    // Shared goals can expand exponentially under distinct implication contexts.
+    // Bound both total visits and live recursion. Exhaustion is sticky across siblings.
+    let mut fuel = MAX_PREDS * 16;
+    let res = discharge_inner(arena, &flat[..flat_len], goal, assumptions, goal, 0, 0, &mut fuel);
+    if fuel == 0 {
+        return Ok(make_lean_result(arena, assumptions, goal, LeanReason::SolverCapacityFallback));
+    }
     Ok(res)
 }
 
@@ -1842,18 +1822,18 @@ fn flatten_assumption(
     id: PredId,
     out: &mut [PredId; MAX_ASSUMPTIONS],
     len: &mut usize,
-    depth: usize,
-) {
-    if depth >= MAX_PREDS || *len >= MAX_ASSUMPTIONS {
-        return;
+    seen: &mut [bool; MAX_PREDS],
+) -> Result<(), RefineError> {
+    let pred = arena.get(id).ok_or(RefineError::InvalidPredId)?;
+    let index = usize::from(id.0);
+    if seen[index] {
+        return Ok(());
     }
-    let Some(pred) = arena.get(id) else {
-        return;
-    };
+    seen[index] = true;
     match *pred {
         RefPred::And(a, b) => {
-            flatten_assumption(arena, a, out, len, depth + 1);
-            flatten_assumption(arena, b, out, len, depth + 1);
+            flatten_assumption(arena, a, out, len, seen)?;
+            flatten_assumption(arena, b, out, len, seen)?;
         }
         RefPred::True => {}
         RefPred::False
@@ -1872,10 +1852,14 @@ fn flatten_assumption(
         | RefPred::Or(_, _)
         | RefPred::Not(_)
         | RefPred::Implies(_, _) => {
+            if *len == MAX_ASSUMPTIONS {
+                return Err(RefineError::ArenaFull);
+            }
             out[*len] = id;
             *len += 1;
         }
     }
+    Ok(())
 }
 
 fn discharge_inner(
@@ -1885,163 +1869,89 @@ fn discharge_inner(
     orig_assumptions: &[PredId],
     orig_goal: PredId,
     split_depth: u8,
+    depth: usize,
+    fuel: &mut usize,
 ) -> DischargeResult {
-    let Some(&goal_pred) = arena.get(goal) else {
-        return make_lean_result(arena, orig_assumptions, orig_goal, LeanReason::RequiresExternalProof);
+    let capacity = || make_lean_result(arena, orig_assumptions, orig_goal, LeanReason::SolverCapacityFallback);
+    if depth >= 24 || *fuel <= 1 {
+        *fuel = 0;
+        return capacity();
+    }
+    *fuel -= 1;
+    let Some(goal_pred) = arena.get(goal) else {
+        *fuel = 0;
+        return capacity();
     };
 
-    // 1. Decompose compound goals before solving atomic cores.
-    match goal_pred {
-        RefPred::True => return DischargeResult::Proved(ProofStep::ConstantFold),
-        RefPred::Implies(p, q) => {
-            if assumptions.len() < MAX_ASSUMPTIONS {
-                let mut ext = [PredId(0); MAX_ASSUMPTIONS];
-                let mut ext_len = 0usize;
-                for &a in assumptions {
-                    ext[ext_len] = a;
-                    ext_len += 1;
-                }
-                flatten_assumption(arena, p, &mut ext, &mut ext_len, 0);
-                return discharge_inner(
-                    arena,
-                    &ext[..ext_len],
-                    q,
-                    orig_assumptions,
-                    orig_goal,
-                    split_depth,
-                );
-            }
-            return make_lean_result(
-                arena,
-                orig_assumptions,
-                orig_goal,
-                LeanReason::SolverCapacityFallback,
-            );
-        }
-        RefPred::And(a, b) => {
-            let res_a = discharge_inner(arena, assumptions, a, orig_assumptions, orig_goal, split_depth);
-            let res_b = discharge_inner(arena, assumptions, b, orig_assumptions, orig_goal, split_depth);
-            return match (res_a, res_b) {
-                (DischargeResult::Proved(_), DischargeResult::Proved(_)) => {
-                    DischargeResult::Proved(ProofStep::StructuralRule)
-                }
-                (DischargeResult::Refuted(cex), _) | (_, DischargeResult::Refuted(cex)) => {
-                    if verify_counterexample(arena, orig_assumptions, orig_goal, &cex) {
-                        DischargeResult::Refuted(cex)
-                    } else {
-                        make_lean_result(
-                            arena,
-                            orig_assumptions,
-                            orig_goal,
-                            LeanReason::RequiresExternalProof,
-                        )
-                    }
-                }
-                (DischargeResult::NeedsLeanObligation(g), _)
-                | (_, DischargeResult::NeedsLeanObligation(g)) => {
-                    DischargeResult::NeedsLeanObligation(g)
-                }
-            };
-        }
-        RefPred::Or(a, b) => {
-            let res_a = discharge_inner(arena, assumptions, a, orig_assumptions, orig_goal, split_depth);
-            if matches!(res_a, DischargeResult::Proved(_)) {
-                return DischargeResult::Proved(ProofStep::StructuralRule);
-            }
-            let res_b = discharge_inner(arena, assumptions, b, orig_assumptions, orig_goal, split_depth);
-            if matches!(res_b, DischargeResult::Proved(_)) {
-                return DischargeResult::Proved(ProofStep::StructuralRule);
-            }
-            if let DischargeResult::Refuted(cex) = res_a
-                && verify_counterexample(arena, orig_assumptions, orig_goal, &cex)
-            {
-                return DischargeResult::Refuted(cex);
-            }
-            if let DischargeResult::Refuted(cex) = res_b
-                && verify_counterexample(arena, orig_assumptions, orig_goal, &cex)
-            {
-                return DischargeResult::Refuted(cex);
-            }
-            return make_lean_result(
-                arena,
-                orig_assumptions,
-                orig_goal,
-                LeanReason::RequiresExternalProof,
-            );
-        }
-        RefPred::Not(inner) => {
-            if let Some(inverted) = invert_atomic_pred(arena, inner) {
-                return solve_atomic_goal(
-                    arena,
-                    assumptions,
-                    &inverted,
-                    orig_assumptions,
-                    orig_goal,
-                    split_depth,
-                );
-            }
-            // General negation: check if `assumptions && inner` is contradictory.
-            if assumptions.len() < MAX_ASSUMPTIONS {
-                let mut ext = [PredId(0); MAX_ASSUMPTIONS];
-                let mut ext_len = 0usize;
-                for &a in assumptions {
-                    ext[ext_len] = a;
-                    ext_len += 1;
-                }
-                flatten_assumption(arena, inner, &mut ext, &mut ext_len, 0);
-                let ctx = build_solver_context(arena, &ext[..ext_len]);
-                let (unsat, model) = ctx.bellman_ford_check();
-                if unsat {
-                    return DischargeResult::Proved(ProofStep::DifferenceLogic);
-                }
-                let cex = ctx.model_to_cex(&model);
-                if verify_counterexample(arena, orig_assumptions, orig_goal, &cex) {
-                    return DischargeResult::Refuted(cex);
-                }
-            }
-            return make_lean_result(
-                arena,
-                orig_assumptions,
-                orig_goal,
-                LeanReason::RequiresExternalProof,
-            );
-        }
-        RefPred::False
-        | RefPred::Eq(_, _)
-        | RefPred::Ne(_, _)
-        | RefPred::Lt(_, _)
-        | RefPred::Le(_, _)
-        | RefPred::Gt(_, _)
-        | RefPred::Ge(_, _)
-        | RefPred::InRange { .. }
-        | RefPred::IsPow2(_)
-        | RefPred::Aligned { .. }
-        | RefPred::ModEq { .. }
-        | RefPred::MulEq { .. }
-        | RefPred::MulLe { .. } => {}
+    // Fire each implication at most once per branch. Remove discharged rules
+    // so splitting a derived disjunction cannot repeatedly reintroduce it.
+    let mut facts = [PredId(0); MAX_ASSUMPTIONS];
+    let mut len = assumptions.len();
+    facts[..len].copy_from_slice(assumptions);
+    let mut seen = [false; MAX_PREDS];
+    for id in assumptions {
+        seen[usize::from(id.0)] = true;
     }
+    let mut i = 0;
+    let mut premise_memo = [0u8; MAX_PREDS];
+    while i < len {
+        if let Some(&RefPred::Implies(p, q)) = arena.get(facts[i]) {
+            let Some(satisfied) = premise_satisfied(arena, p, &facts[..len], &seen, &mut premise_memo, fuel, 0) else {
+                *fuel = 0;
+                return capacity();
+            };
+            if satisfied {
+                len -= 1;
+                facts[i] = facts[len];
+                if flatten_assumption(arena, q, &mut facts, &mut len, &mut seen).is_err() {
+                    *fuel = 0;
+                    return capacity();
+                }
+                premise_memo.fill(0);
+                i = 0;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let assumptions = &facts[..len];
 
-    // 2. Case split on any `Or` assumption up to `MAX_CASE_SPLITS`.
-    if split_depth < MAX_CASE_SPLITS {
+    // Split before decomposing goals. Each case may prove a different disjunct.
+    {
         let mut idx = 0usize;
         while idx < assumptions.len() {
             if let Some(&RefPred::Or(left, right)) = arena.get(assumptions[idx]) {
+                if split_depth >= MAX_CASE_SPLITS {
+                    *fuel = 0;
+                    return capacity();
+                }
                 let mut left_assump = [PredId(0); MAX_ASSUMPTIONS];
                 let mut left_len = 0usize;
+                let mut left_seen = [false; MAX_PREDS];
                 let mut right_assump = [PredId(0); MAX_ASSUMPTIONS];
                 let mut right_len = 0usize;
+                let mut right_seen = [false; MAX_PREDS];
                 let mut j = 0usize;
                 while j < assumptions.len() {
                     if j != idx {
-                        left_assump[left_len] = assumptions[j];
+                        let id = assumptions[j];
+                        left_assump[left_len] = id;
                         left_len += 1;
-                        right_assump[right_len] = assumptions[j];
+                        left_seen[usize::from(id.0)] = true;
+                        right_assump[right_len] = id;
                         right_len += 1;
+                        right_seen[usize::from(id.0)] = true;
                     }
                     j += 1;
                 }
-                flatten_assumption(arena, left, &mut left_assump, &mut left_len, 0);
-                flatten_assumption(arena, right, &mut right_assump, &mut right_len, 0);
+                if flatten_assumption(arena, left, &mut left_assump, &mut left_len, &mut left_seen).is_err() {
+                    *fuel = 0;
+                    return capacity();
+                }
+                if flatten_assumption(arena, right, &mut right_assump, &mut right_len, &mut right_seen).is_err() {
+                    *fuel = 0;
+                    return capacity();
+                }
 
                 let res_l = discharge_inner(
                     arena,
@@ -2050,6 +1960,8 @@ fn discharge_inner(
                     orig_assumptions,
                     orig_goal,
                     split_depth + 1,
+                    depth + 1,
+                    fuel,
                 );
                 let res_r = discharge_inner(
                     arena,
@@ -2058,6 +1970,8 @@ fn discharge_inner(
                     orig_assumptions,
                     orig_goal,
                     split_depth + 1,
+                    depth + 1,
+                    fuel,
                 );
                 return match (res_l, res_r) {
                     (DischargeResult::Proved(_), DischargeResult::Proved(_)) => {
@@ -2085,7 +1999,217 @@ fn discharge_inner(
         }
     }
 
-    solve_atomic_goal(arena, assumptions, &goal_pred, orig_assumptions, orig_goal, split_depth)
+    // Decompose compound goals before solving atomic cores.
+    match *goal_pred {
+        RefPred::True => return DischargeResult::Proved(ProofStep::ConstantFold),
+        RefPred::Implies(p, q) => {
+            let mut ext = [PredId(0); MAX_ASSUMPTIONS];
+            let mut ext_len = 0usize;
+            let mut ext_seen = [false; MAX_PREDS];
+            for &a in assumptions {
+                ext[ext_len] = a;
+                ext_len += 1;
+                ext_seen[usize::from(a.0)] = true;
+            }
+            if flatten_assumption(arena, p, &mut ext, &mut ext_len, &mut ext_seen).is_err() {
+                *fuel = 0;
+                return capacity();
+            }
+            return discharge_inner(
+                arena,
+                &ext[..ext_len],
+                q,
+                orig_assumptions,
+                orig_goal,
+                split_depth,
+                depth + 1,
+                fuel,
+            );
+        }
+        RefPred::And(a, b) => {
+            let res_a = discharge_inner(arena, assumptions, a, orig_assumptions, orig_goal, split_depth, depth + 1, fuel);
+            let res_b = discharge_inner(arena, assumptions, b, orig_assumptions, orig_goal, split_depth, depth + 1, fuel);
+            return match (res_a, res_b) {
+                (DischargeResult::Proved(_), DischargeResult::Proved(_)) => {
+                    DischargeResult::Proved(ProofStep::StructuralRule)
+                }
+                (DischargeResult::Refuted(cex), _) | (_, DischargeResult::Refuted(cex)) => {
+                    if verify_counterexample(arena, orig_assumptions, orig_goal, &cex) {
+                        DischargeResult::Refuted(cex)
+                    } else {
+                        make_lean_result(
+                            arena,
+                            orig_assumptions,
+                            orig_goal,
+                            LeanReason::RequiresExternalProof,
+                        )
+                    }
+                }
+                (DischargeResult::NeedsLeanObligation(g), _)
+                | (_, DischargeResult::NeedsLeanObligation(g)) => {
+                    DischargeResult::NeedsLeanObligation(g)
+                }
+            };
+        }
+        RefPred::Or(a, b) => {
+            let res_a = discharge_inner(arena, assumptions, a, orig_assumptions, orig_goal, split_depth, depth + 1, fuel);
+            if matches!(res_a, DischargeResult::Proved(_)) {
+                return DischargeResult::Proved(ProofStep::StructuralRule);
+            }
+            let res_b = discharge_inner(arena, assumptions, b, orig_assumptions, orig_goal, split_depth, depth + 1, fuel);
+            if matches!(res_b, DischargeResult::Proved(_)) {
+                return DischargeResult::Proved(ProofStep::StructuralRule);
+            }
+            for result in [res_a, res_b] {
+                if let DischargeResult::Refuted(cex) = result {
+                    if verify_counterexample(arena, orig_assumptions, orig_goal, &cex) {
+                        return DischargeResult::Refuted(cex);
+                    }
+                }
+            }
+            return make_lean_result(
+                arena,
+                orig_assumptions,
+                orig_goal,
+                LeanReason::RequiresExternalProof,
+            );
+        }
+        RefPred::Not(inner) => {
+            if let Some(inverted) = invert_atomic_pred(arena, inner) {
+                let result = solve_atomic_goal(
+                    arena, assumptions, &inverted, orig_assumptions, orig_goal, split_depth,
+                );
+                if let DischargeResult::NeedsLeanObligation(g) = result {
+                    if g.reason == LeanReason::SolverCapacityFallback {
+                        *fuel = 0;
+                    }
+                }
+                return result;
+            }
+            return solve_negation(arena, assumptions, inner, orig_assumptions, orig_goal, fuel);
+        }
+        RefPred::False
+        | RefPred::Eq(_, _)
+        | RefPred::Ne(_, _)
+        | RefPred::Lt(_, _)
+        | RefPred::Le(_, _)
+        | RefPred::Gt(_, _)
+        | RefPred::Ge(_, _)
+        | RefPred::InRange { .. }
+        | RefPred::IsPow2(_)
+        | RefPred::Aligned { .. }
+        | RefPred::ModEq { .. }
+        | RefPred::MulEq { .. }
+        | RefPred::MulLe { .. } => {}
+    }
+
+    let result = solve_atomic_goal(arena, assumptions, goal_pred, orig_assumptions, orig_goal, split_depth);
+    if let DischargeResult::NeedsLeanObligation(g) = result {
+        if g.reason == LeanReason::SolverCapacityFallback {
+            *fuel = 0;
+        }
+    }
+    result
+}
+
+// Keep the graph scratch space out of each recursive frame.
+fn premise_satisfied(
+    arena: &PredArena,
+    id: PredId,
+    facts: &[PredId],
+    seen: &[bool; MAX_PREDS],
+    memo: &mut [u8; MAX_PREDS],
+    fuel: &mut usize,
+    depth: u8,
+) -> Option<bool> {
+    if *fuel == 0 {
+        return None;
+    }
+    *fuel -= 1;
+    let idx = usize::from(id.0);
+    if idx < MAX_PREDS {
+        if seen[idx] {
+            return Some(true);
+        }
+        match memo[idx] {
+            1 => return Some(false),
+            2 => return Some(true),
+            _ => {}
+        }
+    }
+    if depth >= 24 {
+        return None;
+    }
+    let Some(pred) = arena.get(id) else {
+        return Some(false);
+    };
+    let result = match *pred {
+        RefPred::True => true,
+        RefPred::And(a, b) => {
+            if !premise_satisfied(arena, a, facts, seen, memo, fuel, depth + 1)? {
+                false
+            } else {
+                premise_satisfied(arena, b, facts, seen, memo, fuel, depth + 1)?
+            }
+        }
+        RefPred::False
+        | RefPred::Eq(_, _)
+        | RefPred::Ne(_, _)
+        | RefPred::Lt(_, _)
+        | RefPred::Le(_, _)
+        | RefPred::Gt(_, _)
+        | RefPred::Ge(_, _)
+        | RefPred::InRange { .. }
+        | RefPred::IsPow2(_)
+        | RefPred::Aligned { .. }
+        | RefPred::ModEq { .. }
+        | RefPred::MulEq { .. }
+        | RefPred::MulLe { .. }
+        | RefPred::Or(_, _)
+        | RefPred::Not(_)
+        | RefPred::Implies(_, _) => facts.iter().any(|&fid| arena.get(fid) == Some(pred)),
+    };
+    if idx < MAX_PREDS {
+        memo[idx] = if result { 2 } else { 1 };
+    }
+    Some(result)
+}
+
+fn solve_negation(
+    arena: &PredArena,
+    assumptions: &[PredId],
+    inner: PredId,
+    orig_assumptions: &[PredId],
+    orig_goal: PredId,
+    fuel: &mut usize,
+) -> DischargeResult {
+    let capacity = || make_lean_result(arena, orig_assumptions, orig_goal, LeanReason::SolverCapacityFallback);
+    // General negation: check if `assumptions && inner` is contradictory.
+    let mut ext = [PredId(0); MAX_ASSUMPTIONS];
+    ext[..assumptions.len()].copy_from_slice(assumptions);
+    let mut ext_len = assumptions.len();
+    let mut ext_seen = [false; MAX_PREDS];
+    for &a in assumptions {
+        ext_seen[usize::from(a.0)] = true;
+    }
+    if flatten_assumption(arena, inner, &mut ext, &mut ext_len, &mut ext_seen).is_err() {
+        *fuel = 0;
+        return capacity();
+    }
+    let ctx = build_solver_context(arena, &ext[..ext_len]);
+    let (unsat, model) = ctx.bellman_ford_check();
+    if ctx.exhausted() {
+        *fuel = 0;
+        return capacity();
+    }
+    if unsat {
+        return DischargeResult::Proved(ProofStep::DifferenceLogic);
+    }
+    let cex = ctx.model_to_cex(&model);
+    if verify_counterexample(arena, orig_assumptions, orig_goal, &cex) {
+        return DischargeResult::Refuted(cex);
+    }
+    make_lean_result(arena, orig_assumptions, orig_goal, LeanReason::RequiresExternalProof)
 }
 
 fn invert_atomic_pred(arena: &PredArena, id: PredId) -> Option<RefPred> {
@@ -2116,7 +2240,8 @@ fn build_solver_context(arena: &PredArena, assumptions: &[PredId]) -> SolverCont
     let mut ctx = SolverContext::new();
     for &id in assumptions {
         let Some(&pred) = arena.get(id) else {
-            continue;
+            ctx.overflowed.set(true);
+            return ctx;
         };
         match pred {
             RefPred::Not(inner) => {
@@ -2145,6 +2270,33 @@ fn build_solver_context(arena: &PredArena, assumptions: &[PredId]) -> SolverCont
             }
         }
     }
+    // A disequality rules out equality on either known non-strict bound.
+    // Probe only after all ordinary edges have been installed.
+    for &id in assumptions {
+        let mut pred = arena.get(id).copied();
+        if let Some(RefPred::Not(inner)) = pred {
+            pred = invert_atomic_pred(arena, inner);
+        }
+        if let Some(RefPred::Ne(a, b)) = pred {
+            let Ok(diff) = a.sub_expr(&b) else {
+                ctx.overflowed.set(true);
+                return ctx;
+            };
+            let (Ok(lt), Ok(gt)) = (diff.add_const(1), LinExpr::constant(1).sub_expr(&diff)) else {
+                ctx.overflowed.set(true);
+                return ctx;
+            };
+            let le = ctx.is_unsat_with_le_zero(&gt).0;
+            let ge = ctx.is_unsat_with_le_zero(&lt).0;
+            if le && ge {
+                ctx.contradiction = true;
+            } else if le {
+                ctx.add_lin_le_zero(&lt);
+            } else if ge {
+                ctx.add_lin_le_zero(&gt);
+            }
+        }
+    }
     ctx
 }
 
@@ -2157,7 +2309,28 @@ fn solve_atomic_goal(
     _split_depth: u8,
 ) -> DischargeResult {
     let mut ctx = build_solver_context(arena, assumptions);
+    let result = solve_in_context(&mut ctx, goal, arena, orig_assumptions, orig_goal);
+    if ctx.exhausted() {
+        return make_lean_result(arena, orig_assumptions, orig_goal, LeanReason::SolverCapacityFallback);
+    }
+    if let DischargeResult::NeedsLeanObligation(g) = result {
+        if g.reason != LeanReason::SolverCapacityFallback
+            && assumptions.iter().any(|&id| arena.get(id) == Some(goal))
+        {
+            return DischargeResult::Proved(ProofStep::StructuralRule);
+        }
+    }
+    result
+}
 
+// Keep all early returns behind the same capacity and arithmetic guard.
+fn solve_in_context(
+    ctx: &mut SolverContext,
+    goal: &RefPred,
+    arena: &PredArena,
+    orig_assumptions: &[PredId],
+    orig_goal: PredId,
+) -> DischargeResult {
     // Check if the assumptions themselves are already contradictory.
     let (assump_unsat, base_model) = ctx.bellman_ford_check();
     if assump_unsat {
@@ -2192,7 +2365,7 @@ fn solve_atomic_goal(
                     return DischargeResult::Refuted(cex);
                 }
             }
-            register_expr_vars(&mut ctx, &diff);
+            register_expr_vars(ctx, &diff);
             // Prove `diff <= 0` AND `diff >= 0`.
             let Ok(neg_le) = LinExpr::constant(1).sub_expr(&diff) else {
                 return make_lean_result(
@@ -2226,7 +2399,7 @@ fn solve_atomic_goal(
             if !ge_ok && verify_counterexample(arena, orig_assumptions, orig_goal, &cex2) {
                 return DischargeResult::Refuted(cex2);
             }
-            try_extremal_refute_or_lean(&ctx, &diff, &lo, &hi, arena, orig_assumptions, orig_goal)
+            try_extremal_refute_or_lean(ctx, &diff, &lo, &hi, arena, orig_assumptions, orig_goal)
         }
         RefPred::Ne(a, b) => {
             let Ok(diff) = a.sub_expr(&b) else {
@@ -2246,14 +2419,18 @@ fn solve_atomic_goal(
                     return DischargeResult::Refuted(cex);
                 }
             }
-            register_expr_vars(&mut ctx, &diff);
+            register_expr_vars(ctx, &diff);
             // Add `diff == 0` (both `diff <= 0` and `-diff <= 0`) and test for unsat.
             let mut eq_ctx = ctx.clone_graph_only();
             eq_ctx.add_lin_le_zero(&diff);
-            if let Ok(neg_diff) = diff.neg_expr() {
-                eq_ctx.add_lin_le_zero(&neg_diff);
-            }
+            let Ok(neg_diff) = diff.neg_expr() else {
+                return make_lean_result(arena, orig_assumptions, orig_goal, LeanReason::SolverCapacityFallback);
+            };
+            eq_ctx.add_lin_le_zero(&neg_diff);
             let (unsat, model) = eq_ctx.bellman_ford_check();
+            if eq_ctx.exhausted() {
+                return make_lean_result(arena, orig_assumptions, orig_goal, LeanReason::SolverCapacityFallback);
+            }
             if unsat {
                 return DischargeResult::Proved(ProofStep::DifferenceLogic);
             }
@@ -2277,7 +2454,7 @@ fn solve_atomic_goal(
                     LeanReason::SolverCapacityFallback,
                 );
             };
-            solve_le_zero_goal(&mut ctx, &diff, arena, orig_assumptions, orig_goal)
+            solve_le_zero_goal(ctx, &diff, arena, orig_assumptions, orig_goal)
         }
         RefPred::Lt(a, b) => {
             let Ok(diff) = a.sub_expr(&b).and_then(|d| d.add_const(1)) else {
@@ -2288,7 +2465,7 @@ fn solve_atomic_goal(
                     LeanReason::SolverCapacityFallback,
                 );
             };
-            solve_le_zero_goal(&mut ctx, &diff, arena, orig_assumptions, orig_goal)
+            solve_le_zero_goal(ctx, &diff, arena, orig_assumptions, orig_goal)
         }
         RefPred::Ge(a, b) => {
             let Ok(diff) = b.sub_expr(&a) else {
@@ -2299,7 +2476,7 @@ fn solve_atomic_goal(
                     LeanReason::SolverCapacityFallback,
                 );
             };
-            solve_le_zero_goal(&mut ctx, &diff, arena, orig_assumptions, orig_goal)
+            solve_le_zero_goal(ctx, &diff, arena, orig_assumptions, orig_goal)
         }
         RefPred::Gt(a, b) => {
             let Ok(diff) = b.sub_expr(&a).and_then(|d| d.add_const(1)) else {
@@ -2310,7 +2487,7 @@ fn solve_atomic_goal(
                     LeanReason::SolverCapacityFallback,
                 );
             };
-            solve_le_zero_goal(&mut ctx, &diff, arena, orig_assumptions, orig_goal)
+            solve_le_zero_goal(ctx, &diff, arena, orig_assumptions, orig_goal)
         }
         RefPred::InRange { expr, lo, hi } => {
             if lo > hi {
@@ -2341,8 +2518,8 @@ fn solve_atomic_goal(
                     LeanReason::SolverCapacityFallback,
                 );
             };
-            let r1 = solve_le_zero_goal(&mut ctx, &le_hi, arena, orig_assumptions, orig_goal);
-            let r2 = solve_le_zero_goal(&mut ctx, &ge_lo, arena, orig_assumptions, orig_goal);
+            let r1 = solve_le_zero_goal(ctx, &le_hi, arena, orig_assumptions, orig_goal);
+            let r2 = solve_le_zero_goal(ctx, &ge_lo, arena, orig_assumptions, orig_goal);
             match (r1, r2) {
                 (DischargeResult::Proved(p), DischargeResult::Proved(_)) => {
                     DischargeResult::Proved(p)
@@ -2357,7 +2534,7 @@ fn solve_atomic_goal(
             }
         }
         RefPred::IsPow2(expr) => {
-            register_expr_vars(&mut ctx, &expr);
+            register_expr_vars(ctx, &expr);
             if let Some(c) = expr.as_constant() {
                 if is_const_pow2(c) {
                     return DischargeResult::Proved(ProofStep::ConstantFold);
@@ -2391,7 +2568,7 @@ fn solve_atomic_goal(
                 );
             }
             solve_mod_goal(
-                &mut ctx,
+                ctx,
                 &expr,
                 i128::from(align),
                 0,
@@ -2416,7 +2593,7 @@ fn solve_atomic_goal(
                 );
             }
             solve_mod_goal(
-                &mut ctx,
+                ctx,
                 &expr,
                 modulus,
                 remainder.rem_euclid(modulus),
@@ -2430,8 +2607,10 @@ fn solve_atomic_goal(
         RefPred::MulEq { lhs, rhs, target } => {
             if let (Some(a), Some(b), Some(t)) =
                 (lhs.as_constant(), rhs.as_constant(), target.as_constant())
-                && let Some(prod) = a.checked_mul(b)
             {
+                let Some(prod) = a.checked_mul(b) else {
+                    return make_lean_result(arena, orig_assumptions, orig_goal, LeanReason::SolverCapacityFallback);
+                };
                 if prod == t {
                     return DischargeResult::Proved(ProofStep::ConstantFold);
                 }
@@ -2451,8 +2630,10 @@ fn solve_atomic_goal(
         RefPred::MulLe { lhs, rhs, bound } => {
             if let (Some(a), Some(b), Some(bnd)) =
                 (lhs.as_constant(), rhs.as_constant(), bound.as_constant())
-                && let Some(prod) = a.checked_mul(b)
             {
+                let Some(prod) = a.checked_mul(b) else {
+                    return make_lean_result(arena, orig_assumptions, orig_goal, LeanReason::SolverCapacityFallback);
+                };
                 if prod <= bnd {
                     return DischargeResult::Proved(ProofStep::ConstantFold);
                 }
@@ -2496,14 +2677,15 @@ fn solve_le_zero_goal(
     register_expr_vars(ctx, diff);
 
     // 1. Difference-logic refutation of negated goal `diff >= 1` (`1 - diff <= 0`).
-    if let Ok(neg_goal_le) = LinExpr::constant(1).sub_expr(diff) {
-        let (unsat, cex) = ctx.is_unsat_with_le_zero(&neg_goal_le);
-        if unsat {
-            return DischargeResult::Proved(ProofStep::DifferenceLogic);
-        }
-        if verify_counterexample(arena, orig_assumptions, orig_goal, &cex) {
-            return DischargeResult::Refuted(cex);
-        }
+    let Ok(neg_goal_le) = LinExpr::constant(1).sub_expr(diff) else {
+        return make_lean_result(arena, orig_assumptions, orig_goal, LeanReason::SolverCapacityFallback);
+    };
+    let (unsat, cex) = ctx.is_unsat_with_le_zero(&neg_goal_le);
+    if unsat {
+        return DischargeResult::Proved(ProofStep::DifferenceLogic);
+    }
+    if verify_counterexample(arena, orig_assumptions, orig_goal, &cex) {
+        return DischargeResult::Refuted(cex);
     }
 
     // 2. Interval propagation over multi-variable linear expressions (e.g. `a + b <= u32::MAX`).
@@ -2583,10 +2765,8 @@ fn solve_mod_goal(
         }
     }
 
-    let (lo, _) = ctx.compute_intervals();
-    if let Some(resolved) = ctx.resolve_mod(expr, modulus, &lo)
-        && resolved == target_rem
-    {
+    let intervals = ctx.compute_intervals();
+    if ctx.resolve_mod(expr, modulus, &intervals) == Some(target_rem) {
         return DischargeResult::Proved(proved_step);
     }
 
@@ -2601,9 +2781,8 @@ fn solve_mod_goal(
         let mut f_idx = 0usize;
         while f_idx < ctx.mod_count {
             let fact = ctx.mod_facts[f_idx];
-            if let Some(v) = fact.expr.as_single_var()
-                && fact.modulus > 0
-            {
+            // record_mod stores positive moduli and canonical residues.
+            if let Some(v) = fact.expr.as_single_var() {
                 let cur = snapped.get_or_zero(v);
                 let cur_rem = cur.rem_euclid(fact.modulus);
                 let delta = (fact.remainder - cur_rem).rem_euclid(fact.modulus);
@@ -2646,20 +2825,22 @@ pub fn verify_counterexample(
     goal: PredId,
     cex: &Counterexample,
 ) -> bool {
+    // Arena allocation is topological. Evaluate every node at most once, retaining
+    // unknown for overflow without invalidating unrelated predicates.
+    let mut values = [None; MAX_PREDS];
+    for (index, pred) in arena.preds[..arena.len].iter().enumerate() {
+        values[index] = eval_pred(pred, cex, &values);
+    }
     for &a in assumptions {
-        if eval_pred(arena, a, cex, 0) != Some(true) {
+        if values.get(usize::from(a.0)) != Some(&Some(true)) {
             return false;
         }
     }
-    eval_pred(arena, goal, cex, 0) == Some(false)
+    values.get(usize::from(goal.0)) == Some(&Some(false))
 }
 
-fn eval_pred(arena: &PredArena, id: PredId, cex: &Counterexample, depth: usize) -> Option<bool> {
-    if depth >= MAX_PREDS {
-        return None;
-    }
-    let pred = *arena.get(id)?;
-    match pred {
+fn eval_pred(pred: &RefPred, cex: &Counterexample, values: &[Option<bool>; MAX_PREDS]) -> Option<bool> {
+    match *pred {
         RefPred::True => Some(true),
         RefPred::False => Some(false),
         RefPred::Eq(a, b) => Some(a.eval(cex)? == b.eval(cex)?),
@@ -2697,12 +2878,12 @@ fn eval_pred(arena: &PredArena, id: PredId, cex: &Counterexample, depth: usize) 
             let prod = lhs.eval(cex)?.checked_mul(rhs.eval(cex)?)?;
             Some(prod <= bound.eval(cex)?)
         }
-        RefPred::And(a, b) => Some(eval_pred(arena, a, cex, depth + 1)? && eval_pred(arena, b, cex, depth + 1)?),
-        RefPred::Or(a, b) => Some(eval_pred(arena, a, cex, depth + 1)? || eval_pred(arena, b, cex, depth + 1)?),
-        RefPred::Not(a) => Some(!eval_pred(arena, a, cex, depth + 1)?),
+        RefPred::And(a, b) => Some(values[usize::from(a.0)]? && values[usize::from(b.0)]?),
+        RefPred::Or(a, b) => Some(values[usize::from(a.0)]? || values[usize::from(b.0)]?),
+        RefPred::Not(a) => Some(!values[usize::from(a.0)]?),
         RefPred::Implies(a, b) => {
-            let pa = eval_pred(arena, a, cex, depth + 1)?;
-            let pb = eval_pred(arena, b, cex, depth + 1)?;
+            let pa = values[usize::from(a.0)]?;
+            let pb = values[usize::from(b.0)]?;
             Some(!pa || pb)
         }
     }
@@ -2717,11 +2898,18 @@ fn compute_obligation_name(
     assumptions: &[PredId],
     goal: PredId,
 ) -> ([u8; 48], u8, u64) {
+    // The arena is topologically ordered. Hash each node once, independently
+    // of its index and whether its children are shared or duplicated.
+    let mut hashes = [0u64; MAX_PREDS];
+    for (index, pred) in arena.preds[..arena.len].iter().enumerate() {
+        let digest = hash_pred(pred, &hashes);
+        hashes[index] = digest;
+    }
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for &a in assumptions {
-        hash = hash_pred(arena, a, hash, 0);
+        hash = mix_child(hash, a, &hashes);
     }
-    hash = hash_pred(arena, goal, hash, 0);
+    hash = mix_child(hash, goal, &hashes);
 
     let mut name_buf = [0u8; 48];
     let prefix = b"blaze_qtt_obligation_";
@@ -2777,7 +2965,7 @@ fn fnv_mix_i128(mut h: u64, val: i128) -> u64 {
 }
 
 fn hash_lin(mut h: u64, expr: &LinExpr) -> u64 {
-    h = fnv_mix_i128(h, expr.constant);
+    h = fnv_mix_i128(fnv_mix(h, expr.len), expr.constant);
     let n = usize::from(expr.len);
     let mut idx = 0usize;
     while idx < n {
@@ -2790,14 +2978,16 @@ fn hash_lin(mut h: u64, expr: &LinExpr) -> u64 {
     h
 }
 
-fn hash_pred(arena: &PredArena, id: PredId, mut h: u64, depth: usize) -> u64 {
-    if depth >= MAX_PREDS {
-        return h;
+fn mix_child(mut h: u64, id: PredId, hashes: &[u64; MAX_PREDS]) -> u64 {
+    for byte in hashes[usize::from(id.0)].to_le_bytes() {
+        h = fnv_mix(h, byte);
     }
-    let Some(&pred) = arena.get(id) else {
-        return fnv_mix(h, 0xff);
-    };
-    match pred {
+    h
+}
+
+fn hash_pred(pred: &RefPred, hashes: &[u64; MAX_PREDS]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    match *pred {
         RefPred::True => fnv_mix(h, 1),
         RefPred::False => fnv_mix(h, 2),
         RefPred::Eq(a, b) => hash_lin(hash_lin(fnv_mix(h, 3), &a), &b),
@@ -2836,16 +3026,17 @@ fn hash_pred(arena: &PredArena, id: PredId, mut h: u64, depth: usize) -> u64 {
             h = hash_lin(h, &rhs);
             hash_lin(h, &bound)
         }
-        RefPred::And(a, b) => hash_pred(arena, b, hash_pred(arena, a, fnv_mix(h, 15), depth + 1), depth + 1),
-        RefPred::Or(a, b) => hash_pred(arena, b, hash_pred(arena, a, fnv_mix(h, 16), depth + 1), depth + 1),
-        RefPred::Not(a) => hash_pred(arena, a, fnv_mix(h, 17), depth + 1),
-        RefPred::Implies(a, b) => {
-            hash_pred(arena, b, hash_pred(arena, a, fnv_mix(h, 18), depth + 1), depth + 1)
-        }
+        RefPred::And(a, b) => mix_child(mix_child(fnv_mix(h, 15), a, hashes), b, hashes),
+        RefPred::Or(a, b) => mix_child(mix_child(fnv_mix(h, 16), a, hashes), b, hashes),
+        RefPred::Not(a) => mix_child(fnv_mix(h, 17), a, hashes),
+        RefPred::Implies(a, b) => mix_child(mix_child(fnv_mix(h, 18), a, hashes), b, hashes),
     }
 }
 
 fn insert_unique_var(vars: &mut [VarId; MAX_DIFF_VARS], count: &mut usize, var: VarId) {
+    if *count > vars.len() {
+        return;
+    }
     let mut idx = 0usize;
     while idx < *count {
         if vars[idx] == var {
@@ -2855,8 +3046,9 @@ fn insert_unique_var(vars: &mut [VarId; MAX_DIFF_VARS], count: &mut usize, var: 
     }
     if *count < MAX_DIFF_VARS {
         vars[*count] = var;
-        *count += 1;
     }
+    // One past capacity signals that a binder would be missing.
+    *count += 1;
 }
 
 fn collect_lin_vars(expr: &LinExpr, vars: &mut [VarId; MAX_DIFF_VARS], count: &mut usize) {
@@ -2872,14 +3064,14 @@ fn collect_pred_vars(
     id: PredId,
     vars: &mut [VarId; MAX_DIFF_VARS],
     count: &mut usize,
-    depth: usize,
+    visited: &mut [bool; MAX_PREDS],
 ) {
-    if depth >= MAX_PREDS {
+    let index = usize::from(id.0);
+    if visited[index] {
         return;
     }
-    let Some(&pred) = arena.get(id) else {
-        return;
-    };
+    visited[index] = true;
+    let pred = &arena.preds[index];
     match pred {
         RefPred::True | RefPred::False => {}
         RefPred::Eq(a, b)
@@ -2888,31 +3080,31 @@ fn collect_pred_vars(
         | RefPred::Le(a, b)
         | RefPred::Gt(a, b)
         | RefPred::Ge(a, b) => {
-            collect_lin_vars(&a, vars, count);
-            collect_lin_vars(&b, vars, count);
+            collect_lin_vars(a, vars, count);
+            collect_lin_vars(b, vars, count);
         }
         RefPred::InRange { expr, .. }
         | RefPred::IsPow2(expr)
         | RefPred::Aligned { expr, .. }
         | RefPred::ModEq { expr, .. } => {
-            collect_lin_vars(&expr, vars, count);
+            collect_lin_vars(expr, vars, count);
         }
         RefPred::MulEq { lhs, rhs, target } => {
-            collect_lin_vars(&lhs, vars, count);
-            collect_lin_vars(&rhs, vars, count);
-            collect_lin_vars(&target, vars, count);
+            collect_lin_vars(lhs, vars, count);
+            collect_lin_vars(rhs, vars, count);
+            collect_lin_vars(target, vars, count);
         }
         RefPred::MulLe { lhs, rhs, bound } => {
-            collect_lin_vars(&lhs, vars, count);
-            collect_lin_vars(&rhs, vars, count);
-            collect_lin_vars(&bound, vars, count);
+            collect_lin_vars(lhs, vars, count);
+            collect_lin_vars(rhs, vars, count);
+            collect_lin_vars(bound, vars, count);
         }
         RefPred::And(a, b) | RefPred::Or(a, b) | RefPred::Implies(a, b) => {
-            collect_pred_vars(arena, a, vars, count, depth + 1);
-            collect_pred_vars(arena, b, vars, count, depth + 1);
+            collect_pred_vars(arena, *a, vars, count, visited);
+            collect_pred_vars(arena, *b, vars, count, visited);
         }
         RefPred::Not(a) => {
-            collect_pred_vars(arena, a, vars, count, depth + 1);
+            collect_pred_vars(arena, *a, vars, count, visited);
         }
     }
 }
@@ -2947,20 +3139,21 @@ fn is_valid_lean_ident(s: &str) -> bool {
 }
 
 fn push_var_name(buf: &mut LeanObligationBuf, var: VarId, names: &VarNames) {
-    if let Some(name) = names.get(var)
-        && is_valid_lean_ident(name)
-    {
+    // A numeric prefix keeps keywords, constants and generated binders disjoint.
+    buf.push_str("__v");
+    buf.push_u64(u64::from(var.0));
+    if let Some(name) = names.get(var) {
+        buf.push_byte(b'_');
         buf.push_str(name);
-    } else {
-        buf.push_str("__v");
-        buf.push_u64(u64::from(var.0));
     }
 }
 
 fn format_lin_lean(buf: &mut LeanObligationBuf, expr: &LinExpr, names: &VarNames) {
     let n = usize::from(expr.len);
     if n == 0 {
+        buf.push_byte(b'(');
         buf.push_i128(expr.constant);
+        buf.push_str(" : Int)");
         return;
     }
     let mut first = true;
@@ -3004,50 +3197,50 @@ fn format_pred_lean(
     names: &VarNames,
     depth: usize,
 ) {
-    if depth >= MAX_PREDS {
-        buf.push_str("True");
+    if buf.truncated || depth >= MAX_PREDS {
+        buf.truncated = true;
         return;
     }
-    let Some(&pred) = arena.get(id) else {
-        buf.push_str("True");
+    let Some(pred) = arena.get(id) else {
+        buf.truncated = true;
         return;
     };
     match pred {
         RefPred::True => buf.push_str("True"),
         RefPred::False => buf.push_str("False"),
-        RefPred::Eq(a, b) => format_cmp_lean(buf, &a, " = ", &b, names),
+        RefPred::Eq(a, b) => format_cmp_lean(buf, a, " = ", b, names),
         RefPred::Ne(a, b) => {
             buf.push_str("Not (");
-            format_cmp_lean(buf, &a, " = ", &b, names);
+            format_cmp_lean(buf, a, " = ", b, names);
             buf.push_byte(b')');
         }
-        RefPred::Lt(a, b) => format_cmp_lean(buf, &a, " < ", &b, names),
-        RefPred::Le(a, b) => format_cmp_lean(buf, &a, " <= ", &b, names),
-        RefPred::Gt(a, b) => format_cmp_lean(buf, &a, " > ", &b, names),
-        RefPred::Ge(a, b) => format_cmp_lean(buf, &a, " >= ", &b, names),
+        RefPred::Lt(a, b) => format_cmp_lean(buf, a, " < ", b, names),
+        RefPred::Le(a, b) => format_cmp_lean(buf, a, " <= ", b, names),
+        RefPred::Gt(a, b) => format_cmp_lean(buf, a, " > ", b, names),
+        RefPred::Ge(a, b) => format_cmp_lean(buf, a, " >= ", b, names),
         RefPred::InRange { expr, lo, hi } => {
-            buf.push_i128(lo);
+            buf.push_i128(*lo);
             buf.push_str(" <= ");
-            format_lin_lean(buf, &expr, names);
-            buf.push_str(" /\\ ");
-            format_lin_lean(buf, &expr, names);
+            format_lin_lean(buf, expr, names);
+            buf.push_str(" ∧ ");
+            format_lin_lean(buf, expr, names);
             buf.push_str(" <= ");
-            buf.push_i128(hi);
+            buf.push_i128(*hi);
         }
         RefPred::IsPow2(expr) => {
-            buf.push_str("exists (__pow2_k : Nat), ");
-            format_lin_lean(buf, &expr, names);
+            buf.push_str("∃ (__pow2_k : Nat), ");
+            format_lin_lean(buf, expr, names);
             buf.push_str(" = Int.ofNat (2 ^ __pow2_k)");
         }
         RefPred::Aligned { expr, align } => {
-            if align == 0 {
-                buf.push_str("False");
+            if *align == 0 {
+                buf.truncated = true;
                 return;
             }
             buf.push_byte(b'(');
-            format_lin_lean(buf, &expr, names);
+            format_lin_lean(buf, expr, names);
             buf.push_str(") % ");
-            buf.push_u64(align);
+            buf.push_u64(*align);
             buf.push_str(" = 0");
         }
         RefPred::ModEq {
@@ -3055,57 +3248,57 @@ fn format_pred_lean(
             modulus,
             remainder,
         } => {
-            if modulus <= 0 {
-                buf.push_str("False");
+            if *modulus <= 0 {
+                buf.truncated = true;
                 return;
             }
             buf.push_byte(b'(');
-            format_lin_lean(buf, &expr, names);
+            format_lin_lean(buf, expr, names);
             buf.push_str(") % ");
-            buf.push_i128(modulus);
+            buf.push_i128(*modulus);
             buf.push_str(" = ");
-            buf.push_i128(remainder.rem_euclid(modulus));
+            buf.push_i128(remainder.rem_euclid(*modulus));
         }
         RefPred::MulEq { lhs, rhs, target } => {
             buf.push_byte(b'(');
-            format_lin_lean(buf, &lhs, names);
+            format_lin_lean(buf, lhs, names);
             buf.push_str(") * (");
-            format_lin_lean(buf, &rhs, names);
+            format_lin_lean(buf, rhs, names);
             buf.push_str(") = ");
-            format_lin_lean(buf, &target, names);
+            format_lin_lean(buf, target, names);
         }
         RefPred::MulLe { lhs, rhs, bound } => {
             buf.push_byte(b'(');
-            format_lin_lean(buf, &lhs, names);
+            format_lin_lean(buf, lhs, names);
             buf.push_str(") * (");
-            format_lin_lean(buf, &rhs, names);
+            format_lin_lean(buf, rhs, names);
             buf.push_str(") <= ");
-            format_lin_lean(buf, &bound, names);
+            format_lin_lean(buf, bound, names);
         }
         RefPred::And(a, b) => {
             buf.push_byte(b'(');
-            format_pred_lean(buf, arena, a, names, depth + 1);
-            buf.push_str(") /\\ (");
-            format_pred_lean(buf, arena, b, names, depth + 1);
+            format_pred_lean(buf, arena, *a, names, depth + 1);
+            buf.push_str(") ∧ (");
+            format_pred_lean(buf, arena, *b, names, depth + 1);
             buf.push_byte(b')');
         }
         RefPred::Or(a, b) => {
             buf.push_byte(b'(');
-            format_pred_lean(buf, arena, a, names, depth + 1);
-            buf.push_str(") \\/ (");
-            format_pred_lean(buf, arena, b, names, depth + 1);
+            format_pred_lean(buf, arena, *a, names, depth + 1);
+            buf.push_str(") ∨ (");
+            format_pred_lean(buf, arena, *b, names, depth + 1);
             buf.push_byte(b')');
         }
         RefPred::Not(a) => {
             buf.push_str("Not (");
-            format_pred_lean(buf, arena, a, names, depth + 1);
+            format_pred_lean(buf, arena, *a, names, depth + 1);
             buf.push_byte(b')');
         }
         RefPred::Implies(a, b) => {
             buf.push_byte(b'(');
-            format_pred_lean(buf, arena, a, names, depth + 1);
+            format_pred_lean(buf, arena, *a, names, depth + 1);
             buf.push_str(") -> (");
-            format_pred_lean(buf, arena, b, names, depth + 1);
+            format_pred_lean(buf, arena, *b, names, depth + 1);
             buf.push_byte(b')');
         }
     }

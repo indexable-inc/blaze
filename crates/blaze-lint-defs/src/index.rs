@@ -133,12 +133,12 @@ const FCW_ORDER: ([u8; FCW_GROUPS.len()], usize) = {
     let mut count = 0;
     let mut at = 0;
     while at < lints::BUILTIN.len() {
-        if let Some(group) = fcw_group(&lints::BUILTIN[at])
-            && !seen[group]
-        {
-            seen[group] = true;
-            order[count] = group.to_le_bytes()[0];
-            count += 1;
+        if let Some(group) = fcw_group(&lints::BUILTIN[at]) {
+            if !seen[group] {
+                seen[group] = true;
+                order[count] = group.to_le_bytes()[0];
+                count += 1;
+            }
         }
         at += 1;
     }
@@ -283,7 +283,7 @@ pub(super) struct Joined {
 
 impl Joined {
     pub(super) fn new(tool: &str, name: &str) -> Joined {
-        let len = tool.len() + 2 + name.len();
+        let len = tool.len().saturating_add(2).saturating_add(name.len());
         let mut joined = Joined { bytes: [0; LONGEST], len: 0 };
         if len <= LONGEST {
             joined.bytes[..tool.len()].copy_from_slice(tool.as_bytes());

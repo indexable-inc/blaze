@@ -1,9 +1,14 @@
 //! blaze's model checker for lock-free code (docs/plan/design/model-checker.md).
 //!
-//! [`model`] runs a closure under every interleaving of the threads it spawns, to a preemption
-//! bound (loom's bounded DPOR), and under every value each atomic load may read under C11. Its
-//! threads are coroutines on the calling OS thread, switched at each atomic operation, lock,
-//! spawn, join, park and yield. The shims ([`sync`], [`thread`], [`cell`], [`hint`],
+//! [`model`] explores thread interleavings using bounded DPOR. Loads choose among
+//! coherent stores already executed in modification order. This excludes executions
+//! such as load buffering with both reads observing later stores. Yielding advances
+//! past previously read stale values. Spurious failure is bounded to once per thread
+//! and source store for weak CAS, once per thread for park and once per thread and
+//! condition variable for wait.
+//!
+//! Threads are coroutines on the calling OS thread, switched at atomic operations, locks,
+//! join, park and yield. The shims ([`sync`], [`thread`], [`cell`], [`hint`],
 //! [`thread_local!`]) have `std`'s API, so a crate switches to them with one `cfg(blaze_check)`
 //! module; outside a model they do what `std`'s do. A finding (a panic in any thread, a data race
 //! on an [`cell::UnsafeCell`], a deadlock, an execution that never ends) stops the model with

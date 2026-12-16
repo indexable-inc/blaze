@@ -19,6 +19,8 @@
 use core::fmt;
 use core::marker::PhantomData;
 
+use blaze_pqc::ct::zeroize_bytes;
+
 /// Non-zero domain newtype identifying a tenant.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct TenantId(u64);
@@ -210,6 +212,13 @@ impl<'t, 'w> TenantResponseWriter<'t, 'w> {
 
     /// Write a byte slice branded with the EXACT same tenant lifetime `'t`.
     pub fn write_bytes(&mut self, data: &TenantData<'t, &[u8]>) -> Result<usize, TenantError> {
+        if self.tenant_id != data.tenant_id {
+            return Err(TenantError::CrossTenantAccessDenied {
+                requested: data.tenant_id,
+                owner: self.tenant_id,
+                key: 0,
+            });
+        }
         let src = data.value;
         let remaining = self.buf.len().saturating_sub(self.written);
         if src.len() > remaining {
@@ -319,8 +328,14 @@ impl<const MAX_ENTRIES: usize, const MAX_VAL: usize> TenantStore<MAX_ENTRIES, MA
                         key,
                     });
                 }
+                let old_len = slot.len;
                 if let Some(dst) = slot.data.get_mut(..bytes.len()) {
                     dst.copy_from_slice(bytes);
+                }
+                if bytes.len() < old_len {
+                    if let Some(tail) = slot.data.get_mut(bytes.len()..old_len) {
+                        zeroize_bytes(tail);
+                    }
                 }
                 slot.len = bytes.len();
                 return Ok(());
@@ -369,6 +384,20 @@ impl<const MAX_ENTRIES: usize, const MAX_VAL: usize> TenantStore<MAX_ENTRIES, MA
             }
         }
         Err(TenantError::KeyNotFound { tenant: token.tenant_id(), key })
+    }
+}
+
+impl<const MAX_ENTRIES: usize, const MAX_VAL: usize> Drop
+    for TenantStore<MAX_ENTRIES, MAX_VAL>
+{
+    fn drop(&mut self) {
+        for slot in self.slots.iter_mut() {
+            if slot.occupied {
+                zeroize_bytes(&mut slot.data);
+                slot.occupied = false;
+                slot.len = 0;
+            }
+        }
     }
 }
 
@@ -462,5 +491,20 @@ mod tests {
 
         assert_eq!(buf_a.get(..len_a), Some(b"alpha".as_slice()));
         assert_eq!(buf_b.get(..len_b), Some(b"beta".as_slice()));
+    }
+
+    #[test]
+    fn shorter_overwrite_zeroizes_residual_tail_bytes() {
+        let tenant = TenantId::new(77).expect("tenant");
+        let mut store: TenantStore<4, 32> = TenantStore::new();
+        with_tenant_scope(tenant, |tok| {
+            let long_val = tok.tag(b"super-secret-long-payload".as_slice());
+            store.insert(&tok, 9, &long_val).expect("insert long");
+            let short_val = tok.tag(b"ok".as_slice());
+            store.insert(&tok, 9, &short_val).expect("overwrite short");
+            let fetched = store.fetch(&tok, 9).expect("fetch short");
+            assert_eq!(*fetched.read(&tok), b"ok");
+        });
+        assert_eq!(store.slots.first().and_then(|s| s.data.get(2..)), Some([0u8; 30].as_slice()));
     }
 }

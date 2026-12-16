@@ -1,6 +1,5 @@
-//! The checker against litmus tests whose allowed outcomes C11 fixes (each outcome set is the
-//! one the C++ memory model and herd's RC11 give; where loom or Miri reach fewer, the comment
-//! says), against programs with a known race or deadlock, and against itself (replay, bounds).
+//! Litmus tests for Rust atomic ordering, programs with a known race or deadlock,
+//! and the checker's own replay and exploration bounds.
 
 use core::{
     cell::Cell as StdCell,
@@ -1195,4 +1194,562 @@ fn threads_switching_to_each_other_explore_what_the_explorer_does() {
     crate::coro::DIRECT.set(true);
     assert!(direct.len() > 1, "the model has more than one execution");
     assert_eq!(direct, through);
+}
+
+#[test]
+fn same_thread_plain_store_ends_a_release_sequence() {
+    let seen = outcomes(&builder(), || {
+        let data = Arc::new(AtomicU32::new(0));
+        let flag = Arc::new(AtomicU32::new(0));
+        let child = {
+            let (data, flag) = (data.clone(), flag.clone());
+            thread::spawn(move || {
+                data.store(42, Relaxed);
+                flag.store(1, Release);
+                flag.store(2, Relaxed);
+            })
+        };
+        let pair = (flag.load(Acquire), data.load(Relaxed));
+        child.join().unwrap();
+        pair
+    });
+    assert!(!seen.contains(&(1, 0)));
+    assert!(seen.contains(&(2, 42)));
+    assert!(seen.contains(&(2, 0)));
+}
+
+#[test]
+fn lot_wait_while_for_max_duration_waits_for_notification_outside_a_model() {
+    let lock = lot::Mutex::new(false);
+    let condvar = lot::Condvar::new();
+    std::thread::scope(|scope| {
+        let mut ready = lock.lock();
+        scope.spawn(|| {
+            *lock.lock() = true;
+            condvar.notify_one();
+        });
+        let result = condvar.wait_while_for(&mut ready, |ready| !*ready, Duration::MAX);
+        assert!(!result.timed_out());
+        assert!(*ready);
+    });
+}
+
+#[test]
+fn unrelated_sc_fences_do_not_publish_a_cell() {
+    let report = finding(&builder(), || {
+        let cell = Arc::new(Shared(UnsafeCell::new(0u32)));
+        let other = cell.clone();
+        let child = thread::spawn(move || {
+            fence(SeqCst);
+            other.with(|_| ());
+        });
+        cell.with_mut(|_| ());
+        fence(SeqCst);
+        child.join().unwrap();
+    });
+    assert!(report.contains("data race"), "{report}");
+}
+
+#[test]
+fn sc_observation_constrains_the_whole_modification_order_prefix() {
+    let seen = outcomes(&builder(), || {
+        let x = Arc::new(AtomicU32::new(0));
+        let other = x.clone();
+        let child = thread::spawn(move || {
+            other.store(1, Relaxed);
+            other.store(2, SeqCst);
+            other.store(3, Relaxed);
+        });
+        let before = x.load(SeqCst);
+        let after = x.load(SeqCst);
+        child.join().unwrap();
+        (before, after)
+    });
+    assert!(seen.contains(&(2, 3)));
+    assert!(seen.iter().all(|(a, b)| a <= b));
+}
+
+#[test]
+fn failed_cas_can_read_an_older_mismatch() {
+    let seen = outcomes(&builder(), || {
+        let x = Arc::new(AtomicU32::new(0));
+        let flag = Arc::new(AtomicBool::new(false));
+        let child = {
+            let (x, flag) = (x.clone(), flag.clone());
+            thread::spawn(move || {
+                x.store(1, Release);
+                flag.store(true, Relaxed);
+            })
+        };
+        let pair = (flag.load(Relaxed), x.compare_exchange(1, 2, AcqRel, Acquire));
+        child.join().unwrap();
+        pair
+    });
+    assert!(seen.contains(&(true, Err(0))));
+    assert!(seen.contains(&(true, Ok(1))));
+}
+
+#[test]
+fn weak_failure_retries_fetch_update() {
+    let seen = outcomes(&builder(), || {
+        let x = AtomicU32::new(1);
+        let mut calls = 0;
+        let result = x.fetch_update(AcqRel, Acquire, |v| {
+            calls += 1;
+            if calls == 1 { Some(v + 1) } else { None }
+        });
+        (result, x.load(Relaxed))
+    });
+    assert_eq!(seen, BTreeSet::from([(Ok(1), 2), (Err(1), 1)]));
+}
+
+#[test]
+fn coherent_history_survives_more_than_128_stores() {
+    let mut b = builder();
+    b.max_preemptions = Some(0);
+    let seen = outcomes(&b, || {
+        let x = Arc::new(AtomicU32::new(0));
+        let other = x.clone();
+        let reader = thread::spawn(move || other.load(Relaxed));
+        for value in 1..=129 {
+            x.store(value, Relaxed);
+        }
+        reader.join().unwrap()
+    });
+    assert_eq!(seen, (0..=129).collect::<BTreeSet<u32>>());
+}
+
+#[test]
+fn consecutive_mutable_atomic_borrows_keep_the_edit() {
+    builder().check(|| {
+        let mut x = AtomicU32::new(1);
+        *x.get_mut() = 2;
+        assert_eq!(*x.get_mut(), 2);
+        assert_eq!(x.into_inner(), 2);
+    });
+}
+
+#[test]
+fn debug_reads_the_modeled_value() {
+    static X: AtomicU32 = AtomicU32::new(3);
+    X.store(9, Relaxed);
+    builder().check(|| assert_eq!(format!("{X:?}"), "3"));
+}
+
+#[test]
+#[should_panic(expected = "clock exhausted")]
+fn clock_rejects_unseen_sentinel() {
+    let mut clock = crate::clock::Clock::ZERO;
+    clock.set(0, u32::MAX - 1);
+    clock.tick(0);
+}
+
+#[test]
+fn callback_keeps_cell_borrowed_across_spawn() {
+    let report = finding(&builder(), || {
+        let cell = Arc::new(Shared(UnsafeCell::new(0u32)));
+        cell.with_mut(|_| {
+            let other = cell.clone();
+            thread::spawn(move || other.with(|_| ())).join().unwrap();
+        });
+    });
+    assert!(report.contains("data race"), "{report}");
+}
+
+#[test]
+fn completed_callback_allows_cell_transfer() {
+    builder().check(|| {
+        let cell = UnsafeCell::new(7u32);
+        cell.with_mut(|_| ());
+        assert_eq!(thread::spawn(move || cell.into_inner()).join().unwrap(), 7);
+    });
+}
+
+#[test]
+fn every_read_guard_excludes_writers() {
+    builder().check(|| {
+        let lock = RwLock::new(());
+        let first = lock.read().unwrap();
+        drop(lock.read().unwrap());
+        assert!(lock.try_write().is_err());
+        drop(first);
+        assert!(lock.try_write().is_ok());
+    });
+}
+
+#[test]
+fn a_reader_does_not_acquire_another_reader() {
+    let seen = outcomes(&builder(), || {
+        let lock = Arc::new(RwLock::new(AtomicU32::new(0)));
+        let flag = Arc::new(AtomicBool::new(false));
+        let child = {
+            let (lock, flag) = (lock.clone(), flag.clone());
+            thread::spawn(move || (flag.load(Relaxed), lock.read().unwrap().load(Relaxed)))
+        };
+        lock.read().unwrap().store(1, Relaxed);
+        flag.store(true, Relaxed);
+        child.join().unwrap()
+    });
+    assert!(seen.contains(&(true, 0)));
+}
+
+#[test]
+fn try_lock_can_race_with_unlock() {
+    let seen = outcomes(&builder(), || {
+        let lock = Arc::new(Mutex::new(()));
+        let guard = lock.lock().unwrap();
+        let other = lock.clone();
+        let child = thread::spawn(move || other.try_lock().is_ok());
+        drop(guard);
+        child.join().unwrap()
+    });
+    assert_eq!(seen, BTreeSet::from([false, true]));
+}
+
+#[test]
+fn once_lock_retries_after_initializer_unwinds() {
+    builder().check(|| {
+        let once = OnceLock::new();
+        assert!(catch_unwind(AssertUnwindSafe(|| once.get_or_init(|| panic!("retry")))).is_err());
+        assert_eq!(*once.get_or_init(|| 3u32), 3);
+    });
+}
+
+#[test]
+fn cloning_once_lock_observes_publication() {
+    let seen = outcomes(&builder(), || {
+        let once = Arc::new(OnceLock::<u32>::new());
+        let other = once.clone();
+        let observer = thread::spawn(move || (*other).clone().into_inner());
+        once.set(7u32).unwrap();
+        observer.join().unwrap()
+    });
+    assert_eq!(seen, BTreeSet::from([None, Some(7)]));
+}
+
+#[test]
+fn timed_waits_need_no_notifier() {
+    let seen = outcomes(&builder(), || {
+        let lock = Mutex::new(());
+        let (guard, result) = Condvar::new()
+            .wait_timeout(lock.lock().unwrap(), Duration::from_secs(1))
+            .unwrap();
+        drop(guard);
+        result.timed_out()
+    });
+    assert_eq!(seen, BTreeSet::from([false, true]));
+    builder().check(|| {
+        let lock = lot::Mutex::new(());
+        let mut guard = lock.lock();
+        assert!(lot::Condvar::new().wait_while_for(&mut guard, |_| true, Duration::MAX).timed_out());
+        thread::park_timeout(Duration::from_secs(1));
+    });
+}
+
+#[test]
+fn notify_one_can_select_either_waiter() {
+    let seen = outcomes(&builder(), || {
+        let child = thread::spawn(|| ());
+        let first = crate::rt::with(|rt| {
+            let c = rt.condvar(&Id::new(0));
+            rt.condvar_enqueue(c);
+            rt.active = Some(1);
+            rt.condvar_enqueue(c);
+            rt.active = Some(0);
+            rt.condvar_notify(c, false).unwrap();
+            !rt.condvar_timeout(c)
+        }).unwrap();
+        child.join().unwrap();
+        first
+    });
+    assert_eq!(seen, BTreeSet::from([false, true]));
+}
+
+#[test]
+fn timed_park_can_expire_or_acquire_an_unpark_without_preempting() {
+    let mut b = builder();
+    b.max_preemptions = Some(0);
+    let seen = outcomes(&b, || {
+        let flag = Arc::new(AtomicBool::new(false));
+        let other = flag.clone();
+        let main = thread::current();
+        let child = thread::spawn(move || {
+            other.store(true, Relaxed);
+            main.unpark();
+        });
+        thread::park_timeout(Duration::from_secs(1));
+        // Only consuming the child's token acquires its clock before join.
+        let acquired = crate::rt::with(|rt| rt.threads[0].clock.get(1) != 0).unwrap();
+        let published = flag.load(Relaxed);
+        child.join().unwrap();
+        (acquired, published)
+    });
+    assert_eq!(seen, BTreeSet::from([(false, false), (true, true)]));
+}
+
+#[test]
+fn park_can_return_spuriously_before_unpark() {
+    let seen = outcomes(&builder(), || {
+        let flag = Arc::new(AtomicBool::new(false));
+        let other = flag.clone();
+        let main = thread::current();
+        let child = thread::spawn(move || {
+            other.store(true, Relaxed);
+            main.unpark();
+        });
+        thread::park();
+        let value = flag.load(Relaxed);
+        child.join().unwrap();
+        value
+    });
+    assert_eq!(seen, BTreeSet::from([false, true]));
+}
+
+#[test]
+fn first_set_skips_tls_initializer() {
+    crate::thread_local! {
+        static A: StdCell<u32> = panic!("unexpected initializer");
+        static B: core::cell::RefCell<u32> = panic!("unexpected initializer");
+    }
+    builder().check(|| {
+        A.set(3);
+        B.set(4);
+        assert_eq!(A.get(), 3);
+        assert_eq!(B.take(), 4);
+    });
+}
+
+#[test]
+#[should_panic(expected = "unfinished operations")]
+fn history_rejects_pending_calls() {
+    let history = History::<Counter>::new();
+    history.record((), |_| {
+        history.check(Counter::default());
+        1
+    });
+}
+
+#[test]
+fn history_rejects_mixed_clocks() {
+    let history = History::<Counter>::new();
+    history.record((), |_| 1);
+    let report = finding(&builder(), move || {
+        history.record((), |_| 2);
+    });
+    assert!(report.contains("clear history between executions"), "{report}");
+}
+
+#[test]
+fn stale_join_cannot_acquire_reused_thread_id() {
+    let slot = StdArc::new(crate::held::Mutex::new(None));
+    let save = slot.clone();
+    builder().check(move || {
+        *save.lock() = Some(thread::spawn(|| 1));
+    });
+    let report = finding(&builder(), move || {
+        let _other = thread::spawn(|| 2);
+        let old = slot.lock().take().unwrap();
+        old.join().unwrap();
+    });
+    assert!(report.contains("joined a thread from another execution"), "{report}");
+}
+
+#[cfg(unix)]
+#[test]
+#[should_panic(expected = "coroutine stack size overflow")]
+fn refuse_stack_size_overflow() {
+    let mut b = builder();
+    b.stack_size = usize::MAX;
+    b.check(|| {});
+}
+
+#[test]
+fn unwind_operations_stay_on_the_panicking_stack() {
+    struct Inspect<'a>(&'a Mutex<()>, &'a AtomicU32, &'a OnceLock<u32>);
+    impl Drop for Inspect<'_> {
+        fn drop(&mut self) {
+            self.0.clear_poison();
+            let _poison = self.0.is_poisoned();
+            let _atomic = format!("{:?}", self.1);
+            let _once = OnceLock::clone(self.2);
+            thread::yield_now();
+        }
+    }
+
+    builder().check(|| {
+        let lock = Mutex::new(());
+        let value = AtomicU32::new(1);
+        let once = OnceLock::from(2u32);
+        let child = thread::spawn(thread::panicking);
+        let before = crate::rt::with(|rt| rt.path.pos()).unwrap();
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let _inspect = Inspect(&lock, &value, &once);
+            panic!("inspect during unwind");
+        }));
+        assert!(panic.is_err());
+        assert_eq!(crate::rt::with(|rt| rt.path.pos()), Some(before));
+        assert!(!child.join().unwrap());
+    });
+}
+
+#[test]
+fn blocking_park_during_unwind_is_reported_after_the_catch() {
+    struct Park;
+    impl Drop for Park {
+        fn drop(&mut self) {
+            thread::park();
+        }
+    }
+    let report = finding(&builder(), || {
+        let _caught = catch_unwind(|| {
+            let _park = Park;
+            panic!("drop the parker");
+        });
+    });
+    assert!(report.contains("cannot block during unwinding"), "{report}");
+}
+
+#[test]
+fn rejected_condvar_wait_does_not_retry_during_unwind() {
+    struct Wait;
+    impl Drop for Wait {
+        fn drop(&mut self) {
+            let lock = lot::Mutex::new(());
+            let mut guard = lock.lock();
+            lot::Condvar::new().wait_while(&mut guard, |_| true);
+        }
+    }
+    let report = finding(&builder(), || {
+        let _caught = catch_unwind(|| {
+            let _wait = Wait;
+            panic!("drop the waiter");
+        });
+    });
+    assert!(report.contains("cannot block during unwinding"), "{report}");
+}
+
+#[test]
+fn unwind_unlock_backtracks_to_the_last_safe_operation() {
+    let seen = outcomes(&builder(), || {
+        let lock = Arc::new(Mutex::new(()));
+        let guard = lock.lock().unwrap();
+        // The observer inherits the acquisition, so only the release can
+        // request a backtrack to the unrelated store after the spawn.
+        let other = lock.clone();
+        let child = thread::spawn(move || other.is_poisoned());
+        let panic = catch_unwind(AssertUnwindSafe(move || {
+            let _guard = guard;
+            AtomicU32::new(0).store(1, Relaxed);
+            panic!("release while unwinding");
+        }));
+        assert!(panic.is_err());
+        child.join().unwrap()
+    });
+    assert_eq!(seen, BTreeSet::from([false, true]));
+}
+
+#[test]
+fn clearing_poison_races_with_observers() {
+    let seen = outcomes(&builder(), || {
+        let lock = Arc::new(Mutex::new(()));
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = lock.lock().unwrap();
+            panic!("poison");
+        }));
+        assert!(panic.is_err());
+        let other = lock.clone();
+        let child = thread::spawn(move || other.is_poisoned());
+        lock.clear_poison();
+        child.join().unwrap()
+    });
+    assert_eq!(seen, BTreeSet::from([false, true]));
+}
+
+#[test]
+fn stale_unpark_cannot_signal_a_reused_thread() {
+    let slot = StdArc::new(crate::held::Mutex::new(None));
+    let save = slot.clone();
+    builder().check(move || {
+        *save.lock() = Some(thread::current());
+    });
+    let report = finding(&builder(), move || {
+        let old = slot.lock().take().unwrap();
+        old.unpark();
+    });
+    assert!(report.contains("unpark of a thread from another execution"), "{report}");
+}
+
+#[test]
+#[should_panic(expected = "zero random runs")]
+fn empty_random_search_cannot_claim_success() {
+    let mut b = builder();
+    b.random = Some(0);
+    b.check(|| ());
+}
+
+#[test]
+fn failed_cas_uses_only_its_failure_order() {
+    for failure in [Acquire, Relaxed] {
+        let seen = outcomes(&builder(), move || {
+            let data = Arc::new(AtomicU32::new(0));
+            let flag = Arc::new(AtomicU32::new(0));
+            let child = {
+                let (data, flag) = (data.clone(), flag.clone());
+                thread::spawn(move || {
+                    data.store(42, Relaxed);
+                    flag.store(1, Release);
+                })
+            };
+            let old = flag.compare_exchange(2, 3, AcqRel, failure).unwrap_err();
+            let value = data.load(Relaxed);
+            child.join().unwrap();
+            (old, value)
+        });
+        assert!(seen.contains(&(1, 42)));
+        assert_eq!(seen.contains(&(1, 0)), failure == Relaxed);
+    }
+}
+
+#[test]
+fn a_later_store_cannot_hide_an_unordered_writer_from_into_inner() {
+    builder().check(|| {
+        let child = thread::spawn(|| ());
+        crate::rt::with(|rt| {
+            let at = Location::caller();
+            let obj = rt.atomic(&Id::new(0), 0);
+            rt.active = Some(1);
+            rt.tick();
+            rt.store(obj, 1, Relaxed, at, 0).unwrap();
+            rt.active = Some(0);
+            rt.tick();
+            rt.store(obj, 2, Relaxed, at, 0).unwrap();
+            let error = rt.plain_read(obj, at, 2).unwrap_err();
+            assert!(error.contains("data race"), "{error}");
+        }).unwrap();
+        child.join().unwrap();
+    });
+}
+
+#[test]
+fn compiler_fences_do_not_publish_to_other_threads() {
+    use crate::sync::atomic::compiler_fence;
+
+    let seen = outcomes(&builder(), || {
+        let data = Arc::new(AtomicU32::new(0));
+        let flag = Arc::new(AtomicBool::new(false));
+        let child = {
+            let (data, flag) = (data.clone(), flag.clone());
+            thread::spawn(move || {
+                data.store(42, Relaxed);
+                compiler_fence(Release);
+                flag.store(true, Relaxed);
+            })
+        };
+        let ready = flag.load(Relaxed);
+        compiler_fence(Acquire);
+        let value = data.load(Relaxed);
+        child.join().unwrap();
+        (ready, value)
+    });
+    assert!(seen.contains(&(true, 0)));
 }
