@@ -223,11 +223,7 @@ fn command_room_for(
     extra_const_sections: usize,
     extra_data_sections: usize,
 ) -> u64 {
-    let mut room = commands::HEADER
-        + segment_size(u64::try_from(TEXT_SECTIONS).unwrap_or(u64::MAX))
-        + segment_size(u64::try_from(DATA_CONST_SECTIONS.saturating_add(extra_const_sections)).unwrap_or(u64::MAX))
-        + segment_size(u64::try_from(DATA_SECTIONS.saturating_add(extra_data_sections)).unwrap_or(u64::MAX))
-        + segment_size(0);
+    let mut room = commands::HEADER + segment_size(usize_to_u64(TEXT_SECTIONS)) + segment_size(0);
     if install_name.is_none() {
         room += segment_size(0); // __PAGEZERO
     }
@@ -236,8 +232,14 @@ fn command_room_for(
         room += segment_size(u64::try_from(native_merge::CODE_SECTIONS).unwrap_or(u64::MAX))
             + segment_size(u64::try_from(native_merge::DATA_SECTIONS).unwrap_or(u64::MAX));
     }
-    tail(&Tail::default(), install_name, native_libraries.unwrap_or(&[]).iter().map(String::as_str), |command| room += command.size());
-    room
+    tail(&Tail::default(), install_name, native_libraries.unwrap_or(&[]).iter().map(String::as_str), |command| {
+        room = room.saturating_add(command.size());
+    });
+    // This infallible sizing API need only distinguish representable offsets
+    // from those beyond section_64.offset. Keep the latter safe to align.
+    room.saturating_add(segment_size(usize_to_u64(DATA_CONST_SECTIONS.saturating_add(extra_const_sections))))
+        .saturating_add(segment_size(usize_to_u64(DATA_SECTIONS.saturating_add(extra_data_sections))))
+        .min(u64::from(u32::MAX) + 1)
 }
 
 /// What the Mach-O commands after segments say: `__LINKEDIT`'s pieces as file offsets and sizes,
@@ -450,10 +452,22 @@ pub(crate) fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
             let k = start + i;
             let Some(item) = fixups.get(k) else { continue };
             let (at, to) = slot_ref(item);
+            if !at.is_multiple_of(STRIDE) {
+                *out_slot = Err(ChainTooLarge { cause: None, what: "a misaligned chained pointer", len: STRIDE, at: Some(at) });
+                continue;
+            }
             let next = match fixups.get(k + 1).map(slot_ref) {
+                Some((n, _)) if n < at.saturating_add(8) => {
+                    *out_slot = Err(ChainTooLarge { cause: None, what: "a chained pointer step", len: n, at: Some(at) });
+                    continue;
+                }
                 Some((n, _)) if n / PAGE == at / PAGE => (n - at) / STRIDE,
-                _ => 0,
+                Some(_) | None => 0,
             };
+            if at % PAGE > PAGE - 8 {
+                *out_slot = Err(ChainTooLarge { cause: None, what: "a chained pointer crossing a page", len: 8, at: Some(at) });
+                continue;
+            }
             *out_slot = match to {
                 // `dyld_chained_ptr_64_rebase`: target (36 bits), high8 (8), reserved (7), next (12),
                 // bind (1). Each field is its own typed value ([`Target36`], `u8`), so nothing here
@@ -511,6 +525,7 @@ pub(crate) fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
     let mut seg_splits = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
     seg_splits.push(0);
     let mut cursor = segs_region_start;
+    let mut covered = 0;
     for (s, seg) in segs.iter().enumerate() {
         if !seg.fixups {
             continue;
@@ -520,7 +535,12 @@ pub(crate) fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
         let rel = u32::try_from(aligned - starts_at)
             .map_err(|cause| ChainTooLarge { cause: Some(cause), what: "a chained segment info offset", len: usize_to_u64(aligned - starts_at), at: None })?;
         bytes::set32(&mut blob, infos_at + 4 * s, rel);
-        let pages = usize::try_from(seg.vm_size / PAGE)
+        let end = seg.vm.checked_add(seg.vm_size)
+            .ok_or(ChainTooLarge { cause: None, what: "a chained segment end", len: seg.vm_size, at: Some(seg.vm) })?;
+        if !seg.vm.is_multiple_of(PAGE) {
+            return Err(ChainTooLarge { cause: None, what: "a misaligned chained segment", len: seg.vm_size, at: Some(seg.vm) });
+        }
+        let pages = usize::try_from(seg.vm_size.div_ceil(PAGE))
             .map_err(|cause| ChainTooLarge { cause: Some(cause), what: "a segment's 16-bit page count", len: seg.vm_size, at: None })?;
         if pages > usize::from(u16::MAX) {
             return Err(ChainTooLarge { cause: None, what: "a segment's 16-bit page count", len: seg.vm_size, at: None });
@@ -530,12 +550,19 @@ pub(crate) fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
             .ok_or(ChainTooLarge { cause: None, what: "a segment's page table", len: seg.vm_size, at: None })?;
         let seg_end = aligned.checked_add(seg_bytes).ok_or(ChainTooLarge { cause: None, what: "a segment's page table", len: seg.vm_size, at: None })?;
         let fixup_lo = slots.partition_point(|&(at, _)| at < seg.vm);
-        let fixup_hi = slots.partition_point(|&(at, _)| at < seg.vm.saturating_add(seg.vm_size));
+        let fixup_hi = slots.partition_point(|&(at, _)| at < end);
+        if fixup_lo != covered || (fixup_hi > fixup_lo && end - slots[fixup_hi - 1].0 < 8) {
+            return Err(ChainTooLarge { cause: None, what: "a chained slot outside its segment", len: seg.vm_size, at: Some(seg.vm) });
+        }
+        covered = fixup_hi;
         seg_plans.push(SegPlan { seg_vm: seg.vm, pages, pad_lead, fixup_lo, fixup_hi });
         seg_splits.push(seg_end - segs_region_start);
         cursor = seg_end;
     }
 
+    if covered != slots.len() {
+        return Err(ChainTooLarge { cause: None, what: "a chained slot outside every fixup segment", len: 8, at: Some(slots[covered].0) });
+    }
     // Fill every fixup segment's `dyld_chained_starts_in_segment` header & page starts in parallel.
     resize_zero(&mut blob, cursor);
     if !seg_plans.is_empty() {
@@ -617,7 +644,14 @@ pub(crate) fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
                 bytes::u64(&mut blob, u64::from_le_bytes(row.addend.to_le_bytes()));
             }
         }
-        name_at += u64::try_from(row.lead.len() + row.name.len() + 1).unwrap_or(u64::MAX);
+        name_at = name_at.checked_add(usize_to_u64(row.lead.len()))
+            .and_then(|n| n.checked_add(usize_to_u64(row.name.len())))
+            .and_then(|n| n.checked_add(1))
+            .filter(|&n| n <= u64::from(u32::MAX))
+            .ok_or(ChainTooLarge { cause: None, what: "the chained symbol pool", len: u64::MAX, at: None })?;
+        if row.name.contains(&0) || row.lead.contains(&0) {
+            return Err(ChainTooLarge { cause: None, what: "a chained import with an embedded NUL", len: name_at, at: None });
+        }
     }
     let symbols_at = blob.len();
     for row in imports.iter() {
@@ -651,7 +685,7 @@ pub(crate) fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
 fn macho_sym_parts(name: &str) -> (&'static [u8], &[u8]) {
     match name.as_bytes().split_first() {
         Some((&crate::synthetic::VERBATIM, rest)) => (b"", rest),
-        _ => (b"_", name.as_bytes()),
+        Some(_) | None => (b"_", name.as_bytes()),
     }
 }
 
@@ -823,6 +857,10 @@ fn chained_par<'n, R: ExportRunner>(
     }
     // Resolve program fixups to `Chain` entries in parallel, then append native fixups (sorted).
     let prog_fixups = laid.fixups.as_slice();
+    let const_at = laid.const_at;
+    let data_at = laid.data_at;
+    let const_len = usize_to_u64(laid.konst.len());
+    let data_len = usize_to_u64(laid.data.len());
     let row_of_slice = row_of.as_slice();
     let direct_of_slice = direct_of.as_slice();
     let mut prog_chains = CapVec::from_elem(Ok((0, Chain::Bind { import: 0 })), prog_fixups.len());
@@ -830,6 +868,11 @@ fn chained_par<'n, R: ExportRunner>(
         let rebase = |target: u64| Chain::untagged(target).ok_or(ExportError::TooLarge { what: REBASE_TOO_FAR, len: target });
         for (i, slot) in chunk.iter_mut().enumerate() {
             let Some(&f) = prog_fixups.get(start + i) else { continue };
+            let in_region = |at: u64, len: u64| len >= 8 && f.at >= at && f.at - at <= len - 8;
+            if !in_region(const_at, const_len) && !in_region(data_at, data_len) {
+                *slot = Err(ExportError::TooLarge { what: "a chained slot outside file-backed data", len: f.at });
+                continue;
+            }
             *slot = match f.to {
                 FixTo::Rebase { target } => rebase(target).map(|to| (f.at, to)),
                 FixTo::Bind { import } => usize_of(u64::from(import), "a program import index").and_then(|idx| {
@@ -871,8 +914,11 @@ fn chained_par<'n, R: ExportRunner>(
         } else {
             for &(at, chain) in m.fixups.iter() {
                 let adj = match chain {
-                    Chain::Bind { import } => Chain::Bind { import: import.saturating_sub(shift_ord) },
-                    other => other,
+                    Chain::Bind { import } => Chain::Bind {
+                        import: import.checked_sub(shift_ord)
+                            .ok_or(ExportError::TooLarge { what: "a native chained import shift", len: u64::from(import) })?,
+                    },
+                    Chain::Rebase { .. } => chain,
                 };
                 all.push((at, adj));
             }
@@ -1164,6 +1210,31 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     if producer.as_bytes().contains(&0) {
         return Err(ExportError::InvalidExportName { what: "producer string" });
     }
+    if identifier.as_bytes().contains(&0) {
+        return Err(ExportError::InvalidExportName { what: "code signature identifier" });
+    }
+    // Laid is publicly mutable. Re-establish the image bound before adding
+    // the slide, aligning file ends or forming section addresses.
+    let outside = ExportError::TooLarge { what: "a range outside the Mach-O image", len: laid.end };
+    let fits = |at: u64, len: u64| at <= laid.end && len <= laid.end - at;
+    if laid.end > 1 << 32
+        || !fits(laid.text_at, laid.text_len_bytes())
+        || !fits(laid.const_at, usize_to_u64(laid.konst.len()))
+        || !fits(laid.data_at, usize_to_u64(laid.data.len()))
+        || !fits(laid.zero_at, laid.zero_len)
+        || !fits(laid.got_at, usize_to_u64(laid.imports.len()).saturating_mul(8))
+        || !fits(laid.fn_got_at, usize_to_u64(laid.fn_got_count).saturating_mul(8))
+        || laid.inits.is_some_and(|(at, len)| !fits(at, len))
+        || laid.placed_sections.iter().any(|s| !fits(s.at, s.len) || !s.align.is_power_of_two())
+        || laid.placed.iter().any(|p| p.at > laid.end)
+        || laid.regular_data_end > laid.end || laid.regular_const_end > laid.end
+        || !fits(eh.eh_frame_at, usize_to_u64(eh.eh_frame.len()))
+        || !fits(eh.except_tab_at, usize_to_u64(eh.except_tab.len()))
+        || !fits(eh.unwind_info_at, usize_to_u64(eh.unwind_info.len()))
+        || !fits(eh.eh_frame_hdr_at, usize_to_u64(eh.eh_frame_hdr.len()))
+    {
+        return Err(outside);
+    }
     let is_dylib = matches!(kind, OutputKind::Dylib { .. });
     let base = if is_dylib { 0 } else { BASE };
     let has_const = !laid.konst.is_empty();
@@ -1229,6 +1300,14 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     let mut native_file = 0u64;
     #[cfg(feature = "native")]
     if let Some(m) = native {
+        if m.text_at != laid.end || m.data_at < m.text_at || m.file_end < m.data_at
+            || m.file_end > m.end || m.file_end - m.text_at != usize_to_u64(m.bytes.len())
+            || m.file_end - m.text_at > u64::from(u32::MAX)
+            || m.code.iter().any(|s| s.at < m.text_at || s.at > m.data_at || s.len > m.data_at - s.at)
+            || m.data.iter().any(|s| s.at < m.data_at || s.at > m.end || s.len > m.end - s.at)
+        {
+            return Err(ExportError::TooLarge { what: "a native Mach-O segment range", len: m.end });
+        }
         native_file = up(file_end, PAGE);
         let code = m.data_at - m.text_at;
         segs.push(Seg {
@@ -1375,10 +1454,29 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
                 _ => {}
             }
         }
+        // Keep the command index even when VM order differs. End labels prefer
+        // the first command ending there, but only when no section contains them.
+        let mut ranges = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+        let mut ends = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+        for (index, &(start, size)) in sect_ranges.iter().enumerate() {
+            let end = start.checked_add(size).ok_or(ExportError::TooLarge { what: "a dylib section end", len: start })?;
+            if size != 0 {
+                ranges.push((start, end, index));
+            }
+            ends.push((end, index));
+        }
+        ranges.sort_unstable();
+        ends.sort_unstable();
+        if ranges.windows(2).any(|w| w[0].1 > w[1].0) {
+            return Err(ExportError::TooLarge { what: "overlapping dylib sections", len: usize_to_u64(ranges.len()) });
+        }
         for exp in dylib_exports {
-            let inside = sect_ranges.iter().position(|&(s_addr, s_len)| exp.at >= s_addr && exp.at < s_addr + s_len);
-            let sect_idx = inside
-                .or_else(|| sect_ranges.iter().position(|&(s_addr, s_len)| exp.at == s_addr + s_len))
+            let inside = ranges.partition_point(|&(_, end, _)| end <= exp.at);
+            let sect_idx = ranges.get(inside).filter(|&&(start, _, _)| start <= exp.at).map(|&(_, _, index)| index)
+                .or_else(|| {
+                    let k = ends.partition_point(|&(end, _)| end < exp.at);
+                    ends.get(k).filter(|&&(end, _)| end == exp.at).map(|&(_, index)| index)
+                })
                 .ok_or(ExportError::TooLarge { what: "a dylib export outside every section", len: exp.at })?;
             let n_sect = u8::try_from(sect_idx + 1).map_err(|cause| ExportError::Integer { cause,
                 what: "a dylib export's section index past 255",
@@ -1448,7 +1546,6 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     // index (keeping the lexicographically smallest name on duplicate `Symbol`, matching
     // `sort_unstable + dedup_by_key` byte-for-byte — Rule 25) and resolve in placement order.
     let mut local_syms = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
-    let mut strtab_est = 2usize;
     if !symbol_names.is_empty() {
         let mut sanitized = CapVec::with_capacity(symbol_names.len());
         sanitized.resize(symbol_names.len(), (0, false));
@@ -1479,7 +1576,6 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         for p in laid.placed.iter() {
             if let Some(&(name, slen, has_nul)) = name_map.get(&p.symbol) {
                 local_syms.push((name, slen, has_nul, base + p.at));
-                strtab_est = strtab_est.saturating_add(slen + 2);
             }
         }
         name_map.free();
@@ -1504,7 +1600,6 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     }
     for exp in dylib_exports {
         extdef_strx.push(strx);
-        strtab_est = strtab_est.saturating_add(exp.name.len() + 1);
         let step = exp
             .name
             .len()
@@ -1522,7 +1617,6 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         let (lead, nb) = macho_sym_parts(import.name);
         import_strx.push(strx);
         let total = lead.len().saturating_add(nb.len()).saturating_add(1);
-        strtab_est = strtab_est.saturating_add(total);
         let step = u32::try_from(total)
             .ok()
             .ok_or(ExportError::TooLarge { what: "the Mach-O string table", len: u64::from(strx) })?;
@@ -1533,14 +1627,21 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     let strtab_raw_len = usize::try_from(strx)
         .map_err(|cause| ExportError::Integer { cause, what: "the Mach-O string table", len: u64::from(strx) })?;
     let total_syms = n_local.saturating_add(n_extdef).saturating_add(n_undef);
-    let link_tail_est = total_syms.saturating_mul(16) + n.saturating_mul(4) + strtab_est + 32;
-    link.reserve(link_tail_est);
 
     // Write `nlist_64` entries in parallel directly into `link`.
     let nlist_start = link.len();
     let nlist_bytes = total_syms
         .checked_mul(16)
         .ok_or(ExportError::TooLarge { what: "the Mach-O symbol table", len: u64::MAX })?;
+    let tail_len = n.checked_mul(4)
+        .and_then(|size| size.checked_add(nlist_bytes))
+        .and_then(|size| size.checked_add(strtab_raw_len))
+        .ok_or(ExportError::TooLarge { what: "the Mach-O symbol tables", len: u64::MAX })?;
+    let tables_end = link_off.saturating_add(symtab_at).saturating_add(usize_to_u64(tail_len));
+    if tables_end > u64::from(u32::MAX) {
+        return Err(ExportError::TooLarge { what: "the Mach-O symbol tables", len: tables_end });
+    }
+    link.try_reserve(tail_len).map_err(|cause| ExportError::Allocation { what: "the Mach-O symbol tables", cause })?;
     resize_zero(&mut link, nlist_start + nlist_bytes);
     if total_syms > 0 {
         let local_syms_slice = local_syms.as_slice();
@@ -1735,6 +1836,8 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         flags: 0,
         fixups: false,
     };
+    base.checked_add(vm_end).and_then(|n| n.checked_add(link_seg.vm_size))
+        .ok_or(ExportError::TooLarge { what: "__LINKEDIT VM end", len: vm_end })?;
     segs.push(link_seg);
 
     // The header and load commands, built first as a list (commands.rs): `ncmds` and

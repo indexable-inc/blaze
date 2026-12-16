@@ -153,7 +153,7 @@ fn patch_position_rows<'a, E>(
         let site = (row.item, row.site);
         let answer = match previous {
             Some((last, answer)) if last == site => answer,
-            _ => {
+            Some(_) | None => {
                 let answer = source(row.item, row.site)
                     .map_err(|error| MaterializeRecordError::Source { row, error })?;
                 previous = Some((site, answer));
@@ -278,24 +278,34 @@ fn count_macho_custom_sections(
     if sections.is_empty() {
         return Ok((0, 0));
     }
+    let mut writable_by_symbol = LinearGuard::new(Map::<Symbol, bool>::with_capacity(sections.len()), move |m| m.drop_with(alloc));
+    for sec in sections {
+        writable_by_symbol.insert(sec.symbol, false);
+    }
+    for datum in data.iter().rev() {
+        if datum.target.space == Space::Static {
+            if let Some(writable) = writable_by_symbol.get_mut(&datum.target.symbol) {
+                *writable = datum.place == DataPlace::Writable;
+            }
+        }
+    }
     let mut parsed = LinearGuard::new(Vec::<(&str, &str, bool)>::with_capacity(sections.len()), move |v| v.drop_with(alloc));
     for sec in sections {
         let (seg, name) = parse_link_section(Platform::MacosArm64, sec.section)
             .map_err(|why| ExportError::SectionBadDatum { symbol: sec.symbol, why })?;
-        let writable = seg == "__DATA"
-            || data
-                .iter()
-                .find(|d| d.target == Target { space: Space::Static, symbol: sec.symbol })
-                .is_some_and(|d| d.place == DataPlace::Writable);
-        if let Some(existing) = parsed.iter_mut().find(|e| e.0 == seg && e.1 == name) {
-            existing.2 |= writable;
-        } else {
-            parsed.push((seg, name, writable));
-        }
+        let writable = seg == "__DATA" || writable_by_symbol.get(&sec.symbol) == Some(&true);
+        parsed.push((seg, name, writable));
     }
+    // Sort writable entries first within a section so its first row decides placement.
+    parsed.sort_unstable_by(|a, b| (a.0, a.1, !a.2).cmp(&(b.0, b.1, !b.2)));
+    let mut previous = None;
     let mut n_const = 0usize;
     let mut n_data = 0usize;
-    for &(_, _, writable) in parsed.iter() {
+    for &(seg, name, writable) in parsed.iter() {
+        if previous == Some((seg, name)) {
+            continue;
+        }
+        previous = Some((seg, name));
         if writable {
             n_data += 1;
         } else {
@@ -679,7 +689,8 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
     // The native image (native_merge.rs): its libraries first, as header / `.dynamic` room depends on them.
     #[cfg(feature = "native")]
     let natives = LinearGuard::new(match (program.natives, platform) {
-        (None, _) => None,
+        (None, Platform::MacosArm64 | Platform::LinuxArm64 | Platform::LinuxX86_64
+            | Platform::WindowsX86_64 | Platform::WindowsArm64) => None,
         (Some(image), Platform::MacosArm64) => {
             if image.platform != NativePlatform::MacosArm64 {
                 return Err(ExportError::Native(MergeError::Platform).into());
@@ -820,7 +831,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
             #[cfg(feature = "native")]
             let outside = match (program.natives, merged.as_ref()) {
                 (Some(image), Some(m)) => Some(Outside { image, shift: m.shift }),
-                _ => None,
+                (None, None | Some(_)) | (Some(_), None) => None,
             };
             #[cfg(not(feature = "native"))]
             let outside = None;
@@ -888,7 +899,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
             #[cfg(feature = "native")]
             let outside = match (program.natives, merged.as_ref()) {
                 (Some(image), Some(m)) => Some(Outside { image, shift: m.shift }),
-                _ => None,
+                (None, None | Some(_)) | (Some(_), None) => None,
             };
             #[cfg(not(feature = "native"))]
             let outside = None;
@@ -1060,7 +1071,8 @@ pub(crate) fn export_records_dylib_inner<'a, R: ExportRunner>(
 
     #[cfg(feature = "native")]
     let natives = LinearGuard::new(match (program.natives, platform) {
-        (None, _) => None,
+        (None, Platform::MacosArm64 | Platform::LinuxArm64 | Platform::LinuxX86_64
+            | Platform::WindowsX86_64 | Platform::WindowsArm64) => None,
         (Some(image), Platform::MacosArm64) => {
             if image.platform != NativePlatform::MacosArm64 {
                 return Err(ExportError::Native(MergeError::Platform));
@@ -1194,7 +1206,7 @@ pub(crate) fn export_records_dylib_inner<'a, R: ExportRunner>(
             #[cfg(feature = "native")]
             let outside = match (program.natives, merged.as_ref()) {
                 (Some(image), Some(m)) => Some(Outside { image, shift: m.shift }),
-                _ => None,
+                (None, None | Some(_)) | (Some(_), None) => None,
             };
             #[cfg(not(feature = "native"))]
             let outside = None;
@@ -1267,7 +1279,7 @@ pub(crate) fn export_records_dylib_inner<'a, R: ExportRunner>(
             #[cfg(feature = "native")]
             let outside = match (program.natives, merged.as_ref()) {
                 (Some(image), Some(m)) => Some(Outside { image, shift: m.shift }),
-                _ => None,
+                (None, None | Some(_)) | (Some(_), None) => None,
             };
             #[cfg(not(feature = "native"))]
             let outside = None;
@@ -1483,12 +1495,14 @@ pub fn read_producer(bytes: &[u8]) -> Option<&str> {
         let shstr_off = usize::try_from(rd_u64(bytes, shstr_hdr.checked_add(24)?)?).ok()?;
         let shstr_size = usize::try_from(rd_u64(bytes, shstr_hdr.checked_add(32)?)?).ok()?;
         let shstrtab = bytes.get(shstr_off..shstr_off.checked_add(shstr_size)?)?;
+        if shstrtab.last() != Some(&0) {
+            return None;
+        }
         for k in 0..shnum {
             let hdr = shoff.checked_add(k.checked_mul(shentsize)?)?;
             let name_off = usize::try_from(rd_u32(bytes, hdr)?).ok()?;
             let tail = shstrtab.get(name_off..)?;
-            let name_len = tail.iter().position(|&b| b == 0)?;
-            if tail.get(..name_len) == Some(b".comment".as_slice()) {
+            if tail.starts_with(b".comment\0") {
                 let off = usize::try_from(rd_u64(bytes, hdr.checked_add(24)?)?).ok()?;
                 let size = usize::try_from(rd_u64(bytes, hdr.checked_add(32)?)?).ok()?;
                 return producer_at(bytes, off, size);
@@ -1510,7 +1524,7 @@ pub fn read_macho_uuid(bytes: &[u8]) -> Option<[u8; 16]> {
     None
 }
 
-const DELTA_INPUTS_DOMAIN: &str = "blaze-export delta program inputs 1";
+const DELTA_INPUTS_DOMAIN: &str = "blaze-export delta program inputs 2";
 
 pub(crate) fn space_tag(space: Space) -> u8 {
     match space {
@@ -1765,6 +1779,14 @@ fn records_delta_inputs_digest_using(program: &RecordsProgramIn<'_>) -> [u8; 32]
         h.update(&sym.0);
     }
 
+    // The bootstrap rebase precedes the user initializers and can change independently.
+    match program.bootstrap_init {
+        None => { h.update(&[0]); }
+        Some(symbol) => {
+            h.update(&[1]);
+            h.update(&symbol.0);
+        }
+    }
     let mut inits_sorted = LinearGuard::new(Vec::<InitStatic>::with_capacity(program.inits.len()), move |v| v.drop_with(alloc));
     inits_sorted.extend_from_slice(program.inits);
     inits_sorted.sort_unstable_by(|a, b| {
@@ -1772,6 +1794,7 @@ fn records_delta_inputs_digest_using(program: &RecordsProgramIn<'_>) -> [u8; 32]
             .unwrap_or(u32::MAX)
             .cmp(&b.priority.unwrap_or(u32::MAX))
             .then_with(|| a.symbol.cmp(&b.symbol))
+            .then_with(|| a.priority.cmp(&b.priority))
     });
     h.update(&u64::try_from(inits_sorted.len()).unwrap_or(u64::MAX).to_le_bytes());
     for init in inits_sorted.iter() {

@@ -180,8 +180,14 @@ pub(crate) fn encode_export_trie<'n>(
                 let child_idx = node_index(e.child, "export trie child index")?;
                 let child_off = offset.get(child_idx).copied().unwrap_or(0);
                 let label_len = u64::try_from(e.label.len()).unwrap_or(u64::MAX);
-                at += label_len + 1 + blaze_leb128::len_u64(child_off) as u64;
+                at = at.checked_add(label_len)
+                    .and_then(|n| n.checked_add(1 + blaze_leb128::len_u64(child_off) as u64))
+                    .filter(|&n| n <= u64::from(u32::MAX))
+                    .ok_or(TrieError::TooLarge { what: "the export trie's 32-bit size", len: u64::MAX })?;
             }
+        }
+        if at > u64::from(u32::MAX) {
+            return Err(TrieError::TooLarge { what: "the export trie's 32-bit size", len: at });
         }
         if !changed {
             break at;

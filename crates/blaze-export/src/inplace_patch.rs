@@ -8,7 +8,7 @@ use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_tier::record::RelocKind;
 
 use crate::layout::{
-    PatchWrites, apply_patch_writes, RelocationSites, SlotTableView, compute_record_abi_hash, emit_function, emit_got_stub,
+    FreeHole, PatchWrites, apply_patch_writes, RelocationSites, SlotTableView, compute_record_abi_hash, emit_function, emit_got_stub,
     fill_traps, hash_fn_code, hash_raw_record, hash_record_relro, hash_record_unwind,
 };
 use crate::{
@@ -556,6 +556,89 @@ fn inspect_layout(
     }
 }
 
+// Stable original addresses index both existing holes and slots which may
+// retire later in symbol order. Subtree maxima support address-first fit
+// and nearest live neighbors without shifting the free list per edit.
+struct BatchHoles<'a> {
+    rows: &'a mut [(u64, FreeHole)],
+    max: &'a mut [u64],
+}
+
+impl BatchHoles<'_> {
+    fn update(&mut self, idx: usize, hole: FreeHole) {
+        self.rows[idx].1 = hole;
+        let mut node = self.max.len() / 2 + idx;
+        self.max[node] = hole.cap;
+        while node > 1 {
+            node /= 2;
+            self.max[node] = self.max[2 * node].max(self.max[2 * node + 1]);
+        }
+    }
+
+    fn descend(&self, mut node: usize, cap: u64, rightmost: bool) -> usize {
+        let leaves = self.max.len() / 2;
+        while node < leaves {
+            node = 2 * node + usize::from(rightmost);
+            if self.max[node] < cap {
+                node ^= 1;
+            }
+        }
+        node - leaves
+    }
+
+    fn neighbor(&self, idx: usize, left: bool) -> Option<usize> {
+        let mut node = self.max.len() / 2 + idx;
+        while node > 1 {
+            if (node % 2 == 1) == left && self.max[node ^ 1] != 0 {
+                return Some(self.descend(node ^ 1, 1, left));
+            }
+            node /= 2;
+        }
+        None
+    }
+
+    fn retire(&mut self, mut at: u64, cap: u64) -> Option<()> {
+        let idx = self.rows.binary_search_by_key(&at, |row| row.0).ok()?;
+        let mut end = at.checked_add(cap)?;
+        if self.rows[idx].1.cap != 0 || cap == 0 || (at | cap) % 16 != 0 {
+            return None;
+        }
+        if let Some(i) = self.neighbor(idx, true) {
+            let hole = self.rows[i].1;
+            let before = hole.at.checked_add(hole.cap)?;
+            if before > at {
+                return None;
+            }
+            if before == at {
+                at = hole.at;
+                self.update(i, FreeHole { at, cap: 0 });
+            }
+        }
+        if let Some(i) = self.neighbor(idx, false) {
+            let hole = self.rows[i].1;
+            if hole.at < end {
+                return None;
+            }
+            if hole.at == end {
+                end = end.checked_add(hole.cap)?;
+                self.update(i, FreeHole { at: end, cap: 0 });
+            }
+        }
+        self.update(idx, FreeHole { at, cap: end - at });
+        Some(())
+    }
+
+    fn take(&mut self, cap: u64) -> Option<(u64, u64)> {
+        if self.max[1] < cap {
+            return None;
+        }
+        let idx = self.descend(1, cap, false);
+        let hole = self.rows[idx].1;
+        self.update(idx, FreeHole { at: hole.at + cap, cap: hole.cap - cap });
+        Some((hole.at, cap))
+    }
+}
+
 fn plan<'a, R: ExportRunner>(
     image: &[u8],
     previous: &SlotTable<'_>,
@@ -605,6 +688,43 @@ fn plan<'a, R: ExportRunner>(
             validate_relocations(previous.view(), Some(&mut *table), edit.symbol, edit.record)?;
         }
     }
+    let mut holes = LinearGuard::new(Vec::<(u64, FreeHole)>::new(), move |v| v.drop_with(alloc));
+    if let Some(table) = updated.as_mut() {
+        let mut has_moves = false;
+        for edit in edits.iter() {
+            if let Some(old) = previous.slot_of(edit.symbol) {
+                if edit.record.code().len() as u64 > old.slot_cap
+                    || (policy == PlacementPolicy::ActivateGot && old.at == old.home_at)
+                {
+                    has_moves = true;
+                    if old.at != old.home_at {
+                        holes.push((old.at, FreeHole { at: old.at, cap: 0 }));
+                    }
+                }
+            }
+        }
+        if has_moves {
+            for &hole in table.free_holes() {
+                holes.push((hole.at, hole));
+            }
+            holes.sort_unstable_by_key(|row| row.0);
+            if holes.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+                return Err(Refusal::ImageMismatch.into());
+            }
+            // Keep only the unallocated tail in the working table until commit.
+            table.replace_free_holes(core::iter::empty());
+        }
+    }
+    let leaves = holes.len().checked_next_power_of_two().ok_or(Refusal::ImageMismatch)?;
+    let nodes = leaves.checked_mul(2).ok_or(Refusal::ImageMismatch)?;
+    let mut maxima = LinearGuard::new(Vec::<u64>::from_elem(0, nodes), move |v| v.drop_with(alloc));
+    for (i, row) in holes.iter().enumerate() {
+        maxima[leaves + i] = row.1.cap;
+    }
+    for i in (1..leaves).rev() {
+        maxima[i] = maxima[2 * i].max(maxima[2 * i + 1]);
+    }
+    let mut free = BatchHoles { rows: holes.as_mut_slice(), max: maxima.as_mut_slice() };
     let mut reloc_total = if previous.has_full_meta() {
         i128::from(previous.reloc_first(previous.slots().len()).ok_or(Refusal::ImageMismatch)?)
     } else {
@@ -693,10 +813,13 @@ fn plan<'a, R: ExportRunner>(
             {
                 return Err(overflow.into());
             }
-            if old.at != old.home_at && !table.free_relocated_slot(old.at, old.slot_cap) {
-                return Err(Refusal::ImageMismatch.into());
+            if old.at != old.home_at {
+                free.retire(old.at, old.slot_cap).ok_or(Refusal::ImageMismatch)?;
             }
-            let (at, cap) = table.alloc_overflow_or_hole(len, old.home_cap).ok_or(overflow)?;
+            let need = crate::layout::pow2_capacity(len, old.home_cap)
+                .filter(|&n| n <= u64::from(u32::MAX)).ok_or(overflow)?;
+            let (at, cap) = free.take(need)
+                .or_else(|| table.alloc_overflow_or_hole(len, old.home_cap)).ok_or(overflow)?;
             moves.push((old, at));
             (at, cap)
         };
@@ -709,6 +832,10 @@ fn plan<'a, R: ExportRunner>(
         placements.push((idx, at, cap));
     }
 
+    if !holes.is_empty() {
+        let table = updated.as_mut().ok_or(Refusal::ImageMismatch)?;
+        table.replace_free_holes(holes.iter().map(|row| row.1).filter(|hole| hole.cap != 0));
+    }
     if u32::try_from(reloc_total).is_err() {
         return Err(Failure { legacy: Refusal::ImageMismatch, fixed: RelinkRequired::IncompleteDirectory });
     }
@@ -730,7 +857,7 @@ fn plan<'a, R: ExportRunner>(
         let sites = RelocationSites {
             target: &|t| (match t.space {
                 Space::Func => view.slot_of(t.symbol).map(|s| s.home_at),
-                _ => view.data_home(t),
+                Space::Static | Space::Vtable | Space::Tls | Space::Outside | Space::WeakOutside => view.data_home(t),
             }).and_then(|offset| base.checked_add(offset)),
             got: &|s| view.got_of(s).and_then(|(at, _)| base.checked_add(at)),
             stub: &|s| view.stub_at(s).and_then(|at| base.checked_add(at)),
@@ -741,11 +868,15 @@ fn plan<'a, R: ExportRunner>(
         emit_function(symbol, record, base + at, 0, code, &sites)
             .map_err(|error| {
                 use blaze_code::{image::ImageError, place::PlaceError};
-                let reason = match error {
+                let reason = if matches!(
+                    error,
                     ExportError::Displacement { .. }
-                    | ExportError::Patch(ImageError::OutOfReach { .. })
-                    | ExportError::Place(PlaceError::Site(ImageError::OutOfReach { .. })) => RelinkRequired::RelocationOutOfRange,
-                    _ => RelinkRequired::UnsupportedReloc,
+                        | ExportError::Patch(ImageError::OutOfReach { .. })
+                        | ExportError::Place(PlaceError::Site(ImageError::OutOfReach { .. }))
+                ) {
+                    RelinkRequired::RelocationOutOfRange
+                } else {
+                    RelinkRequired::UnsupportedReloc
                 };
                 Failure::relocation(symbol, reason)
             })?;
@@ -861,9 +992,12 @@ fn plan<'a, R: ExportRunner>(
 pub(crate) fn validate_fixed_relocations(
     previous: &SlotTable<'_>, symbol: Symbol, record: RecordView<'_>,
 ) -> Result<(), Refusal> {
-    validate_relocations(previous.view(), None, symbol, record).map_err(|failure| match failure.fixed {
-        RelinkRequired::GotEntryRequired { symbol } => Refusal::ImportsChanged { symbol },
-        _ => failure.legacy,
+    validate_relocations(previous.view(), None, symbol, record).map_err(|failure| {
+        if let RelinkRequired::GotEntryRequired { symbol } = failure.fixed {
+            Refusal::ImportsChanged { symbol }
+        } else {
+            failure.legacy
+        }
     })
 }
 
@@ -931,8 +1065,27 @@ fn validate_relocations(
             Space::Tls if view.tls_index_word_of(target.symbol).is_none() => {
                 return Err(Refusal::TlsLayoutChanged { symbol: target.symbol }.into());
             }
-            _ => {}
+            Space::Static | Space::Vtable | Space::Tls => {}
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn batch_holes_preserve_first_fit_across_splits_and_two_sided_merges() {
+    let mut rows = [(0, FreeHole { at: 0, cap: 0 }), (32, FreeHole { at: 32, cap: 0 }),
+        (64, FreeHole { at: 64, cap: 0 }), (96, FreeHole { at: 96, cap: 0 })];
+    let mut max = [0; 8];
+    let mut free = BatchHoles { rows: &mut rows, max: &mut max };
+    assert_eq!(free.retire(64, 32), Some(()));
+    assert_eq!(free.retire(0, 32), Some(()));
+    assert_eq!(free.take(16), Some((0, 16)));
+    assert_eq!(free.take(64), None);
+    assert_eq!(free.retire(32, 32), Some(()));
+    assert_eq!(free.take(64), Some((16, 64)));
+    assert_eq!(free.retire(96, 32), Some(()));
+    assert_eq!(free.take(32), Some((80, 32)));
+    assert_eq!(free.take(16), Some((112, 16)));
+    assert_eq!(free.take(16), None);
 }

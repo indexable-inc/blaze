@@ -105,6 +105,9 @@ fn shape(rows: &[Row]) -> Result<Shape, UnwindInfoError> {
     let mut s = Shape { personalities: [0; MOST_PERSONALITIES as usize], count: 0, entries: 0, lsdas: 0, end: 0 };
     let mut prev: Option<(u64, u64)> = None;
     for row in rows {
+        if row.length == 0 {
+            return Err(UnwindInfoError::Unsorted { at: row.start });
+        }
         if let Some((start, end)) = prev {
             if row.start <= start || row.start < end {
                 return Err(UnwindInfoError::Unsorted { at: row.start });
@@ -137,6 +140,8 @@ fn shape(rows: &[Row]) -> Result<Shape, UnwindInfoError> {
         Some((_, end)) => off32(end)?,
         None => 0,
     };
+    // Page, LSDA and sentinel offsets are all relative to this section.
+    off32(s.len() as u64)?;
     Ok(s)
 }
 
@@ -264,7 +269,7 @@ const DW_EH_PE_OMIT: u8 = 0xff;
 const HDR_LEN: usize = 12;
 
 fn bad(eh_frame_at: u64, at: usize) -> UnwindInfoError {
-    UnwindInfoError::BadFde { at: eh_frame_at.wrapping_add(at as u64) }
+    UnwindInfoError::BadFde { at: eh_frame_at.saturating_add(at as u64) }
 }
 
 fn read32(b: &[u8], at: usize) -> Option<u32> {
@@ -337,11 +342,21 @@ fn fde_encoding(b: &[u8], cie: usize) -> Option<u8> {
     let version = *b.get(at)?;
     at += 1;
     let aug_start = at;
-    while *b.get(at)? != 0 {
-        at += 1;
-    }
+    // A shared CIE can be read once per FDE. Bound its augmentation to the
+    // supported flags, each of which describes at most one field.
+    at += b.get(at..)?.iter().take(b"zRPLSBGN".len() + 1).position(|&c| c == 0)?;
     let aug = b.get(aug_start..at)?;
     at += 1;
+    match version {
+        1 | 3 => {}
+        4 => {
+            if b.get(at..at + 2)? != [8, 0] {
+                return None;
+            }
+            at += 2;
+        }
+        _ => return None,
+    }
     blaze_leb128::skip(b, &mut at).ok()?; // code alignment factor
     blaze_leb128::skip(b, &mut at).ok()?; // data alignment factor
     if version == 1 {
@@ -391,13 +406,20 @@ fn pc_begin(b: &[u8], at: usize, enc: u8, eh_frame_at: u64) -> Option<u64> {
     };
     match enc & 0xf0 {
         0 => Some(raw),
-        DW_EH_PE_PCREL => Some(eh_frame_at.wrapping_add(at as u64).wrapping_add(raw)),
+        DW_EH_PE_PCREL => {
+            let base = eh_frame_at.checked_add(at as u64)?;
+            match enc & 0x0f {
+                DW_EH_PE_SDATA4 | DW_EH_PE_SDATA8 => base.checked_add_signed(raw as i64),
+                _ => base.checked_add(raw),
+            }
+        }
         _ => None,
     }
 }
 
 /// Walks the records of a relocated `.eh_frame`; calls `fde(at, initial location)` per FDE.
 fn each_fde(eh_frame: &[u8], eh_frame_at: u64, mut fde: impl FnMut(usize, u64) -> Result<(), UnwindInfoError>) -> Result<(), UnwindInfoError> {
+    eh_frame_at.checked_add(eh_frame.len() as u64).ok_or(bad(eh_frame_at, 0))?;
     let mut at = 0usize;
     while at < eh_frame.len() {
         let length = read32(eh_frame, at).ok_or(bad(eh_frame_at, at))?;
@@ -407,7 +429,7 @@ fn each_fde(eh_frame: &[u8], eh_frame_at: u64, mut fde: impl FnMut(usize, u64) -
         if length == u32::MAX {
             return Err(bad(eh_frame_at, at)); // 64-bit DWARF is not written by any aarch64 compiler
         }
-        let end = at + 4 + length as usize;
+        let end = (at + 4).checked_add(length as usize).ok_or(bad(eh_frame_at, at))?;
         if length < 4 || end > eh_frame.len() {
             return Err(bad(eh_frame_at, at));
         }
@@ -431,33 +453,39 @@ fn each_fde(eh_frame: &[u8], eh_frame_at: u64, mut fde: impl FnMut(usize, u64) -
     Ok(())
 }
 
+pub(crate) fn header_size(count: u32) -> u64 {
+    HDR_LEN as u64 + 8 * u64::from(count)
+}
+
 /// The bytes `eh_frame_hdr` appends for `eh_frame`.
 pub fn eh_frame_hdr_len(eh_frame: &[u8], eh_frame_at: u64) -> Result<usize, UnwindInfoError> {
-    let mut count = 0usize;
-    each_fde(eh_frame, eh_frame_at, |_, _| {
-        count += 1;
+    let mut count = 0u32;
+    each_fde(eh_frame, eh_frame_at, |at, _| {
+        count = count.checked_add(1).ok_or(bad(eh_frame_at, at))?;
         Ok(())
     })?;
-    Ok(HDR_LEN + 8 * count)
+    usize::try_from(header_size(count)).map_err(|_| bad(eh_frame_at, 0))
 }
 
 /// Appends `.eh_frame_hdr` for the relocated `eh_frame` placed at `eh_frame_at`, the header to
 /// be placed at `hdr_at` (both image-relative).
 pub fn eh_frame_hdr(eh_frame: &[u8], eh_frame_at: u64, hdr_at: u64, out: &mut Vec<u8>) -> Result<(), UnwindInfoError> using alloc: Alloc<'_> {
     let rel = |value: u64, at: u64| -> Result<i32, UnwindInfoError> {
-        i32::try_from(value.wrapping_sub(hdr_at) as i64).map_err(|_| UnwindInfoError::BadFde { at })
+        i32::try_from(i128::from(value) - i128::from(hdr_at)).map_err(|_| UnwindInfoError::BadFde { at })
     };
     let start = out.len();
     out.extend_from_slice(&[1, DW_EH_PE_PCREL | DW_EH_PE_SDATA4, DW_EH_PE_UDATA4, DW_EH_PE_DATAREL | DW_EH_PE_SDATA4]);
-    let ptr = i32::try_from(eh_frame_at.wrapping_sub(hdr_at + 4) as i64).map_err(|_| UnwindInfoError::BadFde { at: eh_frame_at })?;
+    hdr_at.checked_add(HDR_LEN as u64).ok_or(bad(hdr_at, 0))?;
+    let ptr = i32::try_from(i128::from(eh_frame_at) - i128::from(hdr_at) - 4).map_err(|_| UnwindInfoError::BadFde { at: eh_frame_at })?;
     out.extend_from_slice(&ptr.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes()); // the count, set below
     let mut count = 0u32;
     each_fde(eh_frame, eh_frame_at, |at, initial| {
         let fde_at = eh_frame_at + at as u64;
+        count = count.checked_add(1).ok_or(bad(eh_frame_at, at))?;
+        hdr_at.checked_add(header_size(count)).ok_or(bad(hdr_at, 0))?;
         out.extend_from_slice(&rel(initial, fde_at)?.to_le_bytes());
         out.extend_from_slice(&rel(fde_at, fde_at)?.to_le_bytes());
-        count += 1;
         Ok(())
     })?;
     out[start + 8..start + 12].copy_from_slice(&count.to_le_bytes());

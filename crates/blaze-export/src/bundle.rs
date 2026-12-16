@@ -22,7 +22,7 @@ fn launcher_marker(launcher: &[u8]) -> Result<usize, BundleError> {
         .filter(|(_, window)| *window == BUNDLE_LAUNCHER_MARKER);
     match (markers.next(), markers.next()) {
         (Some((offset, _)), None) => Ok(offset),
-        _ => Err(BundleError::LauncherMarker),
+        (None, None | Some(_)) | (Some(_), Some(_)) => Err(BundleError::LauncherMarker),
     }
 }
 
@@ -129,6 +129,7 @@ impl<E: Show> Show for LocateError<E> {
 #[derive(Clone, Copy)]
 struct Segment {
     command: u64,
+    vmaddr: u64,
     offset: u64,
     size: u64,
 }
@@ -219,14 +220,21 @@ fn macho_layout<E>(
         }
         match bytes::get32(command, 0) {
             macho::LC_SEGMENT_64 => {
-                if size < commands::SEGMENT {
+                if size < commands::SEGMENT || size != commands::segment_size(u64::from(bytes::get32(command, 64))) {
                     return Err(bad_commands);
                 }
                 let segment = Segment {
                     command: command_offset,
+                    vmaddr: bytes::get64(command, 24),
                     offset: bytes::get64(command, 40),
                     size: bytes::get64(command, 48),
                 };
+                let vm_size = bytes::get64(command, 32);
+                if segment.size > vm_size || segment.vmaddr.checked_add(vm_size).is_none()
+                    || segment.offset.checked_add(segment.size).is_none_or(|end| end > file_len)
+                {
+                    return Err(bad_commands);
+                }
                 let field = match &command[8..24] {
                     b"__TEXT\0\0\0\0\0\0\0\0\0\0" => Some(&mut layout.text),
                     b"__LINKEDIT\0\0\0\0\0\0" => Some(&mut layout.linkedit),
@@ -330,7 +338,9 @@ pub fn assemble(
         let file_end = dataoff.checked_add(datasize).ok_or(BundleError::TooLarge)?;
         let filesize = u64::from(file_end) - linkedit.offset;
         let page = if layout.arm64 { macho::PAGE } else { 4096 };
-        Some((signature, text, linkedit, dataoff, datasize, filesize, filesize.next_multiple_of(page)))
+        let vmsize = filesize.next_multiple_of(page);
+        linkedit.vmaddr.checked_add(vmsize).ok_or(BundleError::TooLarge)?;
+        Some((signature, text, linkedit, dataoff, datasize, filesize, vmsize))
     } else {
         None
     };
@@ -362,7 +372,9 @@ pub fn assemble(
         bytes::set64(&mut out, linkedit_command + 48, filesize);
         bytes::set32(&mut out, signature_command + 8, dataoff);
         bytes::set32(&mut out, signature_command + 12, datasize);
-        sign::sign(&mut out, SIGNATURE_ID, text.size, true);
+        if !sign::sign(&mut out, SIGNATURE_ID, text.size, true) {
+            return Err(BundleError::TooLarge);
+        }
     }
     Ok(LinearGuard::dismiss(out))
 }

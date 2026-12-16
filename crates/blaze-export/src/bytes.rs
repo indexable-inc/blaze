@@ -11,11 +11,6 @@ pub fn up(n: u64, to: u64) -> u64 {
     n.checked_next_multiple_of(to).expect("invalid or overflowing image alignment")
 }
 
-#[cfg(feature = "native")]
-pub fn end_of(p: &blaze_native::image::Placed) -> u64 {
-    p.at.checked_add(p.len).expect("native region end overflow")
-}
-
 pub fn u64_of(n: usize, what: &'static str) -> Result<u64, ExportError> {
     u64::try_from(n).map_err(|cause| ExportError::Integer { cause, what, len: u64::MAX })
 }

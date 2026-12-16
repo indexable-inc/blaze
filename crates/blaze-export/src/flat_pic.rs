@@ -280,11 +280,15 @@ pub fn export_flat_pic(
         &SequentialExportRunner,
         &mut times,
     )
-    .map_err(|e| match e {
-        ExportError::NoTlsRuntime { .. }
-        | ExportError::TlsAddress { .. }
-        | ExportError::DataTlsTarget { .. } => FlatPicError::TlsNotAllowed,
-        other => FlatPicError::Export(other),
+    .map_err(|e| {
+        if matches!(
+            e,
+            ExportError::NoTlsRuntime { .. } | ExportError::TlsAddress { .. } | ExportError::DataTlsTarget { .. }
+        ) {
+            FlatPicError::TlsNotAllowed
+        } else {
+            FlatPicError::Export(e)
+        }
     })?;
     let laid = LinearGuard::new(laid, move |l| with alloc = alloc { l.free() });
 

@@ -78,10 +78,11 @@ impl fmt::Display for TbdError {
 /// The install name the stub `bytes` states for arm64 macOS, or why it states none.
 pub fn read(bytes: &[u8]) -> Result<Stub<'_>, TbdError> {
     let text = core::str::from_utf8(bytes).map_err(|_| TbdError::NotUtf8)?;
-    let mut lines = text.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line)).zip(1u32..);
+    let numbers = (1..u32::MAX).chain(core::iter::repeat(u32::MAX));
+    let mut lines = text.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line)).zip(numbers);
     match lines.next() {
         Some((first, _)) if first.trim_end() == HEAD => {}
-        _ => return Err(TbdError::NotTapi),
+        Some(_) | None => return Err(TbdError::NotTapi),
     }
     let mut version: Option<(&str, u32)> = None;
     let mut install: Option<(&str, u32)> = None;
@@ -118,7 +119,9 @@ pub fn read(bytes: &[u8]) -> Result<Stub<'_>, TbdError> {
         Some((true, _)) => {}
     }
     let (written, line) = install.ok_or(TbdError::NoInstallName)?;
-    let install_name = scalar(written).filter(|path| path.len() > 1 && path.starts_with('/')).ok_or(TbdError::InstallName { line })?;
+    let install_name = scalar(written)
+        .filter(|path| path.len() > 1 && path.starts_with('/') && !path.contains('\0'))
+        .ok_or(TbdError::InstallName { line })?;
     Ok(Stub { install_name })
 }
 
@@ -160,8 +163,8 @@ fn flow_list_has_macos_arm64<'t>(value: &'t str, at: u32, lines: &mut impl Itera
             return Ok(found);
         }
         match lines.next() {
-            Some((next, _)) => text = next,
-            None => return Err(TbdError::Targets { line: at }),
+            Some((next, _)) if next != "..." && !next.starts_with("---") => text = next,
+            Some(_) | None => return Err(TbdError::Targets { line: at }),
         }
     }
 }

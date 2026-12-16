@@ -93,17 +93,21 @@ fn reward(from: u64, to: u64, weight: u64) -> u128 {
 }
 
 /// Score a permutation of the functions, including calls across chain boundaries.
-/// Include any alignment padding in the sizes.
+/// Include any alignment padding in the sizes. Invalid permutations earn zero.
 pub fn exttsp_score(sizes: &[u32], order: &[u32], edges: &[CallEdge]) -> u128 using alloc: Alloc<'_> {
-    assert_eq!(sizes.len(), order.len());
     // At most u32::MAX bodies of u32::MAX bytes keep every end below
     // u64::MAX, which remains available as the unvisited sentinel.
-    assert!(u32::try_from(sizes.len()).is_ok(), "function count exceeds u32");
+    if sizes.len() != order.len() || u32::try_from(sizes.len()).is_err() {
+        return 0;
+    }
     let mut offsets = CapVec::from_elem(u64::MAX, sizes.len());
     let mut cursor = 0u64;
     for &id in order {
         let i = index(id);
-        assert_eq!(offsets[i], u64::MAX, "duplicate function in layout");
+        if i >= offsets.len() || offsets[i] != u64::MAX {
+            offsets.free();
+            return 0;
+        }
         offsets[i] = cursor;
         cursor += u64::from(sizes[i]);
     }

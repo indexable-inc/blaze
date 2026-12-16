@@ -350,11 +350,24 @@ pub struct DecodedLineTable<'r, 'a> {
 impl<'r> DecodedLineTable<'r, '_> {
     /// Find the line covering this address. An end-sequence address is exclusive.
     pub fn lookup_address(&self, addr: u64) -> Option<ResolvedLine<'r>> {
-        let limit = self.ranges.partition_point(|range| range.line.address <= addr);
-        self.ranges[..limit].iter().rev()
-            .take_while(|range| addr < range.max_end)
-            .find(|range| addr < range.end)
-            .map(|range| range.line)
+        // Search right first to preserve the last matching row for overlapping sequences.
+        fn lookup<'line>(ranges: &[LineRange<'line>], addr: u64) -> Option<ResolvedLine<'line>> {
+            let mid = ranges.len() / 2;
+            let root = ranges.get(mid)?;
+            if addr >= root.max_end {
+                return None;
+            }
+            if root.line.address <= addr {
+                if let Some(line) = lookup(&ranges[mid + 1..], addr) {
+                    return Some(line);
+                }
+                if addr < root.end {
+                    return Some(root.line);
+                }
+            }
+            lookup(&ranges[..mid], addr)
+        }
+        lookup(self.ranges, addr)
     }
 }
 
@@ -678,11 +691,20 @@ pub fn decode_debug_line<'r: 'a, 'a>(
         }
     }
     ranges.sort_unstable_by_key(|range| (range.line.address, range.end));
-    let mut max_end = 0;
-    for range in &mut *ranges {
-        max_end = max_end.max(range.end);
-        range.max_end = max_end;
+    // Store each balanced subtree's largest end at its midpoint. One long sequence
+    // overlapping many short ones can otherwise force a linear scan per lookup.
+    fn index(ranges: &mut [LineRange<'_>]) -> u64 {
+        if ranges.is_empty() {
+            return 0;
+        }
+        let mid = ranges.len() / 2;
+        let left = index(&mut ranges[..mid]);
+        let right = index(&mut ranges[mid + 1..]);
+        let max_end = ranges[mid].end.max(left).max(right);
+        ranges[mid].max_end = max_end;
+        max_end
     }
+    index(&mut ranges);
     Ok(DecodedLineTable { ranges: ranges.into_bump_slice() })
 }
 

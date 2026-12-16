@@ -825,11 +825,10 @@ fn macho_const_segment_lands_at_const_at_when_eh_leaves_page_gap() {
 /// - Libraries: `c`, `pthread` (both `libc.so.6`, deduplicated), `m` (`libm.so.6`), `gcc_s` (`libgcc_s.so.1`).
 #[cfg(feature = "native")]
 fn linux_native_image(
-    alloc: Alloc<'static>,
     with_tls: bool,
     tdata_at: u64,
     tls_align_log2: u8,
-) -> blaze_native::image::Image<'static> {
+) -> blaze_native::image::Image<'static> using alloc: Alloc<'_> {
     use blaze_native::Platform as NativePlatform;
     use blaze_native::image::{EhPointer, FixTo as NativeFix, Fixup as NativeFixup, Frame as NativeFrame, Image, Import as NativeImport, Placed as NativePlaced, Region, TlsReloc};
     use blaze_native::libraries::{Library, LibraryKind, Source, source};
@@ -850,7 +849,7 @@ fn linux_native_image(
         (0u64, 0x3_0078u64, 0u64, 0x3_0078u64, 0x3_0078u64)
     };
 
-    let mut regions = blaze_own::Vec::new_in(alloc);
+    let mut regions = CapVec::new();
     let rows: [(Region, u64, u64, u8); 12] = [
         (Region::Text, 0x1_0000, 8, 2),
         (Region::Const, 0x1_0008, 0, 0),
@@ -868,7 +867,7 @@ fn linux_native_image(
     for (region, at, len, align_log2) in rows {
         regions.push(NativePlaced { region, at, len, align_log2 });
     }
-    let mut bytes = blaze_own::Vec::new_in(alloc);
+    let mut bytes = CapVec::new();
     bytes.resize((init_end - START) as usize, 0);
     put32(&mut bytes, 0x1_0000, RET);
     put32(&mut bytes, 0x1_0004, RET);
@@ -902,42 +901,42 @@ fn linux_native_image(
         put64(&mut bytes, tdata_at, 0x1122_3344_5566_7788);
     }
 
-    let mut fixups = blaze_own::Vec::new_in(alloc);
+    let mut fixups = CapVec::new();
     fixups.push(NativeFixup { at: 0x2_0000, to: NativeFix::Import { index: 0, addend: 0 } });
     fixups.push(NativeFixup { at: 0x3_0050, to: NativeFix::rebase(0x1_0000) });
     fixups.push(NativeFixup { at: 0x3_0058, to: NativeFix::Import { index: 1, addend: 8 } });
     fixups.push(NativeFixup { at: 0x3_0060, to: NativeFix::Word { index: 0 } });
     fixups.push(NativeFixup { at: 0x3_0070, to: NativeFix::rebase(0x1_0004) });
 
-    let mut tls = blaze_own::Vec::new_in(alloc);
+    let mut tls = CapVec::new();
     if with_tls {
         tls.push(TlsReloc::TpRel { got_at: 0x2_0008, offset: 0 });
         tls.push(TlsReloc::Desc { got_at: 0x2_0010, offset: 8 });
     }
 
-    let mut imports = blaze_own::Vec::new_in(alloc);
+    let mut imports = CapVec::new();
     imports.push(NativeImport { name: b"puts", weak: false });
     imports.push(NativeImport { name: b"weak_hook", weak: true });
 
-    let mut exports = blaze_own::Vec::new_in(alloc);
+    let mut exports = CapVec::new();
     exports.push((b"__blaze_native_v1".as_slice(), 0x3_0000));
     exports.push((b"c_entry".as_slice(), 0x1_0000));
     exports.push((b"c_init".as_slice(), 0x1_0004));
 
-    let mut words = blaze_own::Vec::new_in(alloc);
+    let mut words = CapVec::new();
     words.push(b"rust_cb".as_slice());
 
-    let mut libraries = blaze_own::Vec::new_in(alloc);
+    let mut libraries = CapVec::new();
     for name in ["c", "pthread", "m", "gcc_s"] {
         match source(NativePlatform::LinuxArm64, Library { kind: LibraryKind::Dylib, name }) {
             Ok(Source::Linked(linked)) => libraries.push(linked),
-            other => panic!("unexpected library resolution for `{name}`: {other:?}"),
+            other @ (Ok(Source::Stub(_)) | Err(_)) => panic!("unexpected library resolution for `{name}`: {other:?}"),
         }
     }
 
-    let mut frames = blaze_own::Vec::new_in(alloc);
+    let mut frames = CapVec::new();
     frames.push(NativeFrame { at: 0x1_0010, len: 24, start: 0x1_0004, range: 4 });
-    let mut eh_pointers = blaze_own::Vec::new_in(alloc);
+    let mut eh_pointers = CapVec::new();
     eh_pointers.push(EhPointer { at: 0x1_0018, width: 4, to: 0x1_0004, minus: 0x1_0018 });
 
     Image {
@@ -954,7 +953,7 @@ fn linux_native_image(
         inits: 1,
         descriptor_at: 0x3_0000,
         libraries,
-        unwind: blaze_own::Vec::new_in(alloc),
+        unwind: CapVec::new(),
         frames,
         eh_pointers,
     }
@@ -970,7 +969,7 @@ fn linux_native_image(
 fn elf_native_merge_full_end_to_end() {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
-        let img = linux_native_image(alloc, true, 0x3_0080, 3);
+        let img = LinearGuard::new(linux_native_image(true, 0x3_0080, 3), move |v| v.drop_with(alloc));
         // `main` calls `c_entry` (defined by native image -> direct RELATIVE!) and `exit` (external).
         let main_rec = rec(
             &[STP, MOV_FP, ADRP_X16, LDR_X16, BLR_X16, ADRP_X16, LDR_X16, BLR_X16, LDP, RET],
@@ -1238,7 +1237,7 @@ fn elf_native_merge_coexists_with_rust_tls() {
     };
 
     // Case 1: 8B .tdata + 8B .tbss with 8-byte aligned tdata at 0x3_0088 (not 16-aligned -> copied into meta).
-    let img_unaligned = linux_native_image(alloc, true, 0x3_0088, 3);
+    let img_unaligned = LinearGuard::new(with alloc = alloc { linux_native_image(true, 0x3_0088, 3) }, move |v| v.drop_with(alloc));
     let prog1 = RecordsProgramIn {
         name: "tls-coexist-16",
         functions: &fs,
@@ -1264,7 +1263,7 @@ fn elf_native_merge_coexists_with_rust_tls() {
     assert_eq!(blaze_code::tls::aarch64_hosted_root_offset_from_pt_tls(32, 16), Some(16 + 16 + 8));
 
     // Case 2: 8B .tdata + 8B .tbss with 32-byte alignment (log2 = 5 -> p_align = 32, DESC.root = 32 + 16 = 48).
-    let img_align32 = linux_native_image(alloc, true, 0x3_0080, 5);
+    let img_align32 = LinearGuard::new(with alloc = alloc { linux_native_image(true, 0x3_0080, 5) }, move |v| v.drop_with(alloc));
     let prog2 = RecordsProgramIn { natives: Some(&img_align32), ..prog1 };
     let mut elf2 = guard_bytes(CapVec::new());
     with alloc = alloc { export_records(&prog2, Platform::LinuxArm64, &mut elf2) }.unwrap();
@@ -1275,7 +1274,7 @@ fn elf_native_merge_coexists_with_rust_tls() {
     assert_eq!(blaze_code::tls::aarch64_hosted_root_offset_from_pt_tls(32, 32), Some(32 + 16 + 8));
 
     // Control: native image with NO C TLS + Rust Space::Tls stays (0, 16, 16) with DESC.root = 16 | ROOT_OWN.
-    let img_no_tls = linux_native_image(alloc, false, 0x3_0078, 0);
+    let img_no_tls = LinearGuard::new(with alloc = alloc { linux_native_image(false, 0x3_0078, 0) }, move |v| v.drop_with(alloc));
     let prog3 = RecordsProgramIn { natives: Some(&img_no_tls), ..prog1 };
     let mut elf3 = guard_bytes(CapVec::new());
     with alloc = alloc { export_records(&prog3, Platform::LinuxArm64, &mut elf3) }.unwrap();
@@ -1299,7 +1298,7 @@ fn elf_native_merge_refusals_are_named() {
     let mut out = guard_bytes(CapVec::new());
 
     // 1. Missing Rust word export (`rust_cb` not in `exports`).
-    let img = linux_native_image(alloc, false, 0x3_0078, 0);
+    let img = LinearGuard::new(with alloc = alloc { linux_native_image(false, 0x3_0078, 0) }, move |v| v.drop_with(alloc));
     let prog = RecordsProgramIn { natives: Some(&img), ..program(&fs, &[], None) };
     assert_eq!(
         with alloc = alloc { export_records(&prog, Platform::LinuxArm64, &mut out) },
@@ -1313,7 +1312,7 @@ fn elf_native_merge_refusals_are_named() {
     );
 
     // 3. Mach-O ThreadVars non-empty in Linux image -> Shape.
-    let mut bad_tlv = linux_native_image(alloc, false, 0x3_0078, 0);
+    let mut bad_tlv = LinearGuard::new(with alloc = alloc { linux_native_image(false, 0x3_0078, 0) }, move |v| v.drop_with(alloc));
     for r in bad_tlv.regions.iter_mut() {
         if r.region == blaze_native::image::Region::ThreadVars {
             r.len = 24;
@@ -2659,7 +2658,7 @@ fn elf_dylib_bootstrap_only_reserves_dt_init_array() {
 fn elf_dylib_bootstrap_precedes_native_init_without_rust_statics() {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
-        let img = LinearGuard::new(linux_native_image(alloc, false, 0x3_0078, 0), move |v| v.drop_with(alloc));
+        let img = LinearGuard::new(linux_native_image(false, 0x3_0078, 0), move |v| v.drop_with(alloc));
         let bootstrap = sym("bootstrap");
         let code = rec(&[NOP, RET], &[], &[]);
         let callback = rec(&[MOV_W0_42, RET], &[], &[]);
@@ -2784,7 +2783,7 @@ fn rust_init_array_elf_priority_native_merge_and_macho() {
         // 2. ELF with BOTH Rust .init_array statics AND native C Region::Inits -> ONE contiguous DT_INIT_ARRAY!
         #[cfg(feature = "native")]
         {
-            let img = linux_native_image(alloc, true, 0x3_0080, 3);
+            let img = LinearGuard::new(linux_native_image(true, 0x3_0080, 3), move |v| v.drop_with(alloc));
             let c_exports = [crate::input::CExport { name: b"rust_cb", symbol: sym("rust_cb") }];
             let prog_both = RecordsProgramIn { natives: Some(&img), exports: &c_exports, ..prog_pure_a };
             let mut both = guard_bytes(CapVec::new());
@@ -3837,12 +3836,12 @@ fn merge_elf_preserves_dso_handle_at_vaddr_zero_for_shifted_nonshared_stubs() {
         // and whose `.data` holds an `Abs64` relocation `text_sym - 0x10000`, which evaluates to
         // untagged image-relative `0` (`FixTo::Rebase { address: 0, high8: 0 }`) — distinct from
         // `Cell::DsoHandle`'s `FixTo::DsoHandle`!
-        let mut sections = blaze_own::Vec::new_in(alloc);
+        let mut sections = CapVec::new();
         sections.push(Section { segment: b"", name: b".text", kind: SectionKind::Code, align_log2: 2, size: 4, bytes: &RET_BYTES, relocs: 0..0 });
         sections.push(Section { segment: b"", name: b".data", kind: SectionKind::Data, align_log2: 3, size: 8, bytes: &ZERO_BYTES, relocs: 0..1 });
-        let mut symbols = blaze_own::Vec::new_in(alloc);
+        let mut symbols = CapVec::new();
         symbols.push(ObjSym { name: b"text_sym", def: Def::In { section: 0, offset: 0 }, bind: Bind::Global, hidden: false });
-        let mut relocs = blaze_own::Vec::new_in(alloc);
+        let mut relocs = CapVec::new();
         relocs.push(ObjectReloc {
             section: 1,
             offset: 0,
@@ -3854,33 +3853,34 @@ fn merge_elf_preserves_dso_handle_at_vaddr_zero_for_shifted_nonshared_stubs() {
             sections,
             symbols,
             relocs,
-            groups: blaze_own::Vec::new_in(alloc),
-            unwind: blaze_own::Vec::new_in(alloc),
+            groups: CapVec::new(),
+            unwind: CapVec::new(),
         };
-        let mut objects = blaze_own::Vec::new_in(alloc);
+        let mut objects = CapVec::new();
         objects.push(Pulled { input: 0, member: u32::MAX, name: b"zero_rebase.o", object: obj });
         let inputs = [Input { from: Origin { package: "t@0.1.0", file: "zero_rebase.o" }, bytes: &[], kind: InputKind::Object }];
 
-        let mut imports = blaze_own::Vec::new_in(alloc);
+        let mut imports = CapVec::new();
         imports.push(b"__cxa_atexit".as_slice());
         imports.push(b"__register_atfork".as_slice());
-        let mut names = blaze_own::Vec::new_in(alloc);
+        let mut names = CapVec::new();
         names.push((b"__cxa_atexit".as_slice(), Resolution::Import { index: 0, weak: false }));
         names.push((b"__register_atfork".as_slice(), Resolution::Import { index: 1, weak: false }));
         names.push((b"atexit".as_slice(), Resolution::Nonshared { stub: NonsharedStub::Atexit }));
         names.push((b"pthread_atfork".as_slice(), Resolution::Nonshared { stub: NonsharedStub::PthreadAtfork }));
         names.push((b"text_sym".as_slice(), Resolution::Defined { object: 0, symbol: 0 }));
-        let mut libraries = blaze_own::Vec::new_in(alloc);
+        let mut libraries = CapVec::new();
         libraries.push(libc_so);
         let plan = Plan {
             objects,
             names,
-            words: blaze_own::Vec::new_in(alloc),
+            words: CapVec::new(),
             imports,
-            dropped: blaze_own::Vec::new_in(alloc),
+            dropped: CapVec::new(),
             libraries,
         };
-        let img = lay(&plan, &inputs, NativeLayout::LINUX_ARM64, alloc).expect("lay nonshared stubs");
+        let img = LinearGuard::new(lay(&plan, &inputs, NativeLayout::LINUX_ARM64, alloc).expect("lay nonshared stubs"), move |v| v.drop_with(alloc));
+        plan.drop_with(alloc);
         // Locate the GOT cell for `Cell::DsoHandle` (`FixTo::DsoHandle`) AND the ordinary zero-valued
         // `FixTo::Rebase { address: 0, high8: 0 }` in `.data`.
         let dso_got_at = img
@@ -4340,7 +4340,7 @@ fn macho_native_objc_dylib_binds_program_imports_via_flat_lookup() {
         // Build a pure-library macOS native image (0 bytes of C text, BNL2 descriptor in Data,
         // `libSystem`, `libobjc.A.dylib`, and `Metal.framework` — the exact shape `export_native_for`
         // produces for `blaze-silicon`).
-        let mut regions = blaze_own::Vec::new_in(alloc);
+        let mut regions = CapVec::new();
         let rows: [(Region, u64, u64, u8); 12] = [
             (Region::Text, START, 0, 2),
             (Region::Const, START, 0, 0),
@@ -4358,32 +4358,32 @@ fn macho_native_objc_dylib_binds_program_imports_via_flat_lookup() {
         for (region, at, len, align_log2) in rows {
             regions.push(Placed { region, at, len, align_log2 });
         }
-        let mut img_bytes = blaze_own::Vec::new_in(alloc);
+        let mut img_bytes = CapVec::new();
         img_bytes.resize(usize::try_from(DESC_LEN).unwrap(), 0);
-        let mut exports = blaze_own::Vec::new_in(alloc);
+        let mut exports = CapVec::new();
         exports.push((b"___blaze_native_v1".as_slice(), START));
-        let mut libraries = blaze_own::Vec::new_in(alloc);
+        let mut libraries = CapVec::new();
         libraries.push(linked_stub(LibraryKind::Dylib, "c", LIB_SYSTEM_TBD));
         libraries.push(linked_stub(LibraryKind::Dylib, "objc", LIB_OBJC_TBD));
         libraries.push(linked_stub(LibraryKind::Framework, "Metal", METAL_TBD));
-        let img = Image {
+        let img = LinearGuard::new(Image {
             platform: NativePlatform::MacosArm64,
             regions,
             bytes: img_bytes,
             file_start: START,
             end: START + DESC_LEN,
-            fixups: blaze_own::Vec::new_in(alloc),
-            tls: blaze_own::Vec::new_in(alloc),
-            imports: blaze_own::Vec::new_in(alloc),
+            fixups: CapVec::new(),
+            tls: CapVec::new(),
+            imports: CapVec::new(),
             exports,
-            words: blaze_own::Vec::new_in(alloc),
+            words: CapVec::new(),
             inits: 0,
             descriptor_at: START,
             libraries,
-            unwind: blaze_own::Vec::new_in(alloc),
-            frames: blaze_own::Vec::new_in(alloc),
-            eh_pointers: blaze_own::Vec::new_in(alloc),
-        };
+            unwind: CapVec::new(),
+            frames: CapVec::new(),
+            eh_pointers: CapVec::new(),
+        }, move |v| v.drop_with(alloc));
 
         // Rust `main` imports `sel_registerName`, `objc_msgSend`, and `exit`.
         let main_rec = rec(
@@ -4523,7 +4523,7 @@ fn macho_dead_strips_unused_libiconv_dylib_and_keeps_when_referenced() {
         };
 
         let build_img = || {
-            let mut regions = blaze_own::Vec::new_in(alloc);
+            let mut regions = CapVec::new();
             let rows: [(Region, u64, u64, u8); 12] = [
                 (Region::Text, START, 0, 2),
                 (Region::Const, START, 0, 0),
@@ -4541,11 +4541,11 @@ fn macho_dead_strips_unused_libiconv_dylib_and_keeps_when_referenced() {
             for (region, at, len, align_log2) in rows {
                 regions.push(Placed { region, at, len, align_log2 });
             }
-            let mut img_bytes = blaze_own::Vec::new_in(alloc);
+            let mut img_bytes = CapVec::new();
             img_bytes.resize(usize::try_from(DESC_LEN).unwrap(), 0);
-            let mut exports = blaze_own::Vec::new_in(alloc);
+            let mut exports = CapVec::new();
             exports.push((b"___blaze_native_v1".as_slice(), START));
-            let mut libraries = blaze_own::Vec::new_in(alloc);
+            let mut libraries = CapVec::new();
             libraries.push(linked_stub(LibraryKind::Dylib, "c", LIB_SYSTEM_TBD));
             libraries.push(linked_stub(LibraryKind::Dylib, "iconv", LIB_ICONV_TBD));
             Image {
@@ -4554,22 +4554,22 @@ fn macho_dead_strips_unused_libiconv_dylib_and_keeps_when_referenced() {
                 bytes: img_bytes,
                 file_start: START,
                 end: START + DESC_LEN,
-                fixups: blaze_own::Vec::new_in(alloc),
-                tls: blaze_own::Vec::new_in(alloc),
-                imports: blaze_own::Vec::new_in(alloc),
+                fixups: CapVec::new(),
+                tls: CapVec::new(),
+                imports: CapVec::new(),
                 exports,
-                words: blaze_own::Vec::new_in(alloc),
+                words: CapVec::new(),
                 inits: 0,
                 descriptor_at: START,
                 libraries,
-                unwind: blaze_own::Vec::new_in(alloc),
-                frames: blaze_own::Vec::new_in(alloc),
-                eh_pointers: blaze_own::Vec::new_in(alloc),
+                unwind: CapVec::new(),
+                frames: CapVec::new(),
+                eh_pointers: CapVec::new(),
             }
         };
 
         // 1. Unused `libiconv.2.dylib` is stripped; only `/usr/lib/libSystem.B.dylib` remains and `_exit` binds to ordinal 1.
-        let img_unused = build_img();
+        let img_unused = LinearGuard::new(build_img(), move |v| v.drop_with(alloc));
         let main_unused = rec(&[STP, MOV_FP, ADRP_X16, LDR_X16, BLR_X16, LDP, RET], &[], &[(8, "exit")]);
         let fs_unused = [RecordFunction { symbol: sym("main"), record: read_v2(main_unused.as_slice()), tier: Tier::Fast }];
         let prog_unused = RecordsProgramIn {
@@ -4595,7 +4595,7 @@ fn macho_dead_strips_unused_libiconv_dylib_and_keeps_when_referenced() {
         assert_eq!(ords_unused.as_slice(), &[1u16]);
 
         // 2. Control: referencing `iconv_open` keeps `/usr/lib/libiconv.2.dylib` and uses FLAT_LOOKUP.
-        let img_used = build_img();
+        let img_used = LinearGuard::new(build_img(), move |v| v.drop_with(alloc));
         let main_used = rec(
             &[STP, MOV_FP, ADRP_X16, LDR_X16, BLR_X16, ADRP_X16, LDR_X16, BLR_X16, LDP, RET],
             &[],

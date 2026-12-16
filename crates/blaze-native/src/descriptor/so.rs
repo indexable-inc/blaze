@@ -156,7 +156,7 @@ fn header(file: &[u8]) -> Result<Header, DescriptorError> {
 }
 
 /// The file offset of image address `at`, through the `PT_LOAD` program headers' file bytes.
-fn file_offset(file: &[u8], h: &Header, at: u64, what: &'static str) -> Result<usize, DescriptorError> {
+fn file_offset(file: &[u8], h: &Header, at: u64, what: &'static str) -> Result<(usize, usize), DescriptorError> {
     for k in 0..h.phnum {
         let p = row(h.phoff, k, PHDR, "a program header")?;
         if u32_at(file, p, "a program header's p_type")? != PT_LOAD {
@@ -166,10 +166,12 @@ fn file_offset(file: &[u8], h: &Header, at: u64, what: &'static str) -> Result<u
         let vaddr = u64_at(file, p + 16, "a program header's p_vaddr")?;
         let filesz = u64_at(file, p + 32, "a program header's p_filesz")?;
         if at >= vaddr && at - vaddr < filesz {
-            let off = offset.checked_add(at - vaddr).ok_or(DescriptorError::Truncated { what, at })?;
-            // The mapped byte is in the file (a PT_LOAD may claim bytes the file lacks).
-            bytes(file, off, 1, what)?;
-            return usize::try_from(off).map_err(|_| DescriptorError::Truncated { what, at: off });
+            let memsz = u64_at(file, p + 40, "a program header's p_memsz")?;
+            if filesz > memsz || vaddr.checked_add(memsz).is_none() {
+                return Err(DescriptorError::Unmapped { what, at });
+            }
+            bytes(file, offset, filesz, what)?;
+            return Ok(((offset + (at - vaddr)) as usize, (offset + filesz) as usize));
         }
     }
     Err(DescriptorError::Unmapped { what, at })
@@ -186,6 +188,10 @@ pub(super) fn read(file: &[u8]) -> Result<(Descriptor, Names<'_>), DescriptorErr
     let names_off = u64_at(file, names_sh + 24, "the section-name table's sh_offset")?;
     let names_len = u64_at(file, names_sh + 32, "the section-name table's sh_size")?;
     let names = bytes(file, names_off, names_len, "the section-name table")?;
+    // Every in-bounds suffix is terminated. Many sections can share a long suffix.
+    if names.last() != Some(&0) {
+        return Err(DescriptorError::Truncated { what: "the section-name table's final NUL", at: names_off });
+    }
 
     // `.data`, by name: exactly one.
     let mut data: Option<u64> = None;
@@ -193,8 +199,10 @@ pub(super) fn read(file: &[u8]) -> Result<(Descriptor, Names<'_>), DescriptorErr
         let s = row(h.shoff, k, SHDR, "a section header")?;
         let name = u64::from(u32_at(file, s, "a section's sh_name")?);
         let tail = usize::try_from(name).ok().and_then(|n| names.get(n..)).ok_or(DescriptorError::Truncated { what: "a section's sh_name", at: s })?;
-        let end = tail.iter().position(|&c| c == 0).ok_or(DescriptorError::Truncated { what: "a section's name (no NUL in the section-name table)", at: s })?;
-        if &tail[..end] != DATA {
+        if tail.is_empty() {
+            return Err(DescriptorError::Truncated { what: "a section's sh_name", at: s });
+        }
+        if !tail.starts_with(DATA) || tail.get(DATA.len()) != Some(&0) {
             continue;
         }
         if data.is_some() {
@@ -213,6 +221,10 @@ pub(super) fn read(file: &[u8]) -> Result<(Descriptor, Names<'_>), DescriptorErr
         return Err(DescriptorError::Truncated { what: "the descriptor (`.data` shorter than 48 bytes)", at: offset });
     }
     bytes(file, offset, LEN, "the descriptor")?;
-    let off = usize::try_from(offset).map_err(|_| DescriptorError::Truncated { what: "the descriptor", at: offset })?;
+    let address = u64_at(file, s + 16, "`.data`'s sh_addr")?;
+    let (off, end) = file_offset(file, &h, address, "the descriptor")?;
+    if off as u64 != offset || end - off < LEN as usize {
+        return Err(DescriptorError::Unmapped { what: "the descriptor", at: address });
+    }
     descriptor_at(file, off, |at, what| file_offset(file, &h, at, what))
 }

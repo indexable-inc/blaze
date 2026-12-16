@@ -30,7 +30,7 @@ use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use crate::Platform;
 use crate::object::{
     Bind, Def, Object, Point, ReadError, Reloc, RelocKind, RelocTo, Section, SectionKind, Symbol, UnwindRow, at32, finish_relocs, fits, index,
-    name_at, offset, place_fits, push, slice, u8_at, u16_at, u32_at, u64_at,
+    Names, offset, place_fits, push, slice, u8_at, u16_at, u32_at, u64_at,
 };
 
 /// `MH_MAGIC_64` as it stands in a little-endian file.
@@ -146,6 +146,7 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Object<'a>, ReadError> using alloc: A
     let Object { sections, symbols, relocs, unwind, .. } = &mut *object;
     let mut addresses = LinearGuard::new(Vec::<u64>::new(), move |v| v.drop_with(alloc));
     let mut tables = LinearGuard::new(Vec::<Table>::new(), move |v| v.drop_with(alloc));
+    let mut ranges = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
     let mut symtab: Option<(usize, usize, usize, usize, usize)> = None;
 
     let mut at = HEADER_LEN;
@@ -165,10 +166,13 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Object<'a>, ReadError> using alloc: A
                     return Err(ReadError::Malformed { what: "LC_SEGMENT_64's sections run past its cmdsize", at: at32(at) });
                 }
                 for n in 0..nsects {
-                    read_section(bytes, at + SEGMENT_LEN + n * SECTION_LEN, sections, &mut addresses, &mut tables)?;
+                    read_section(bytes, at + SEGMENT_LEN + n * SECTION_LEN, sections, &mut addresses, &mut tables, &mut ranges)?;
                 }
             }
             LC_SYMTAB => {
+                if size < 24 {
+                    return Err(ReadError::Malformed { what: "short LC_SYMTAB", at: at32(at) });
+                }
                 if symtab.is_some() {
                     return Err(ReadError::Malformed { what: "a second LC_SYMTAB", at: at32(at) });
                 }
@@ -180,6 +184,9 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Object<'a>, ReadError> using alloc: A
             }
             LC_DYSYMTAB | LC_BUILD_VERSION | LC_VERSION_MIN_MACOSX | LC_LINKER_OPTIMIZATION_HINT | LC_DATA_IN_CODE => {}
             LC_LINKER_OPTION => {
+                if size < 12 {
+                    return Err(ReadError::Malformed { what: "short LC_LINKER_OPTION", at: at32(at) });
+                }
                 let count = u32_at(bytes, at + 8)?;
                 if count != 0 {
                     return Err(ReadError::Unsupported { what: "LC_LINKER_OPTION", value: count, at: at32(at) });
@@ -189,12 +196,22 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Object<'a>, ReadError> using alloc: A
         }
         at += size;
     }
+    if at != cmds_end {
+        return Err(ReadError::Malformed { what: "ncmds does not consume sizeofcmds", at: 20 });
+    }
+    // Reject aliases before expanding any relocation or compact unwind rows.
+    ranges.sort_unstable();
+    for pair in ranges.windows(2) {
+        if pair[1].0 < pair[0].1 {
+            return Err(ReadError::Malformed { what: "overlapping mach-o sections or relocation tables", at: at32(pair[1].0) });
+        }
+    }
 
     if let Some((symoff, nsyms, stroff, strsize, cmd_at)) = symtab {
-        let strtab = slice(bytes, stroff, strsize)?;
+        let strtab = LinearGuard::new(Names::new(slice(bytes, stroff, strsize)?, 0)?, |v| v.drop_with(alloc));
         slice(bytes, symoff, offset(0, nsyms, NLIST_LEN, cmd_at + 12)?)?;
         for n in 0..nsyms {
-            let symbol = read_symbol(bytes, symoff + n * NLIST_LEN, strtab, &addresses)?;
+            let symbol = read_symbol(bytes, symoff + n * NLIST_LEN, &strtab, &addresses, sections)?;
             push(symbols, symbol)?;
         }
     }
@@ -202,11 +219,11 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Object<'a>, ReadError> using alloc: A
     for table in tables.iter() {
         read_relocs(bytes, *table, sections, &addresses, symbols.len(), relocs)?;
     }
-    finish_relocs(relocs, sections)?;
+    finish_relocs(relocs, sections, Platform::MacosArm64)?;
 
     for section in sections.iter() {
         if section.kind == SectionKind::CompactUnwind {
-            read_compact_unwind(section, relocs, symbols, unwind)?;
+            read_compact_unwind(section, sections, relocs, symbols, unwind)?;
         }
     }
 
@@ -220,11 +237,15 @@ fn read_section<'a>(
     sections: &mut Vec<Section<'a>>,
     addresses: &mut Vec<u64>,
     tables: &mut Vec<Table>,
+    ranges: &mut Vec<(usize, usize)>,
 ) -> Result<(), ReadError> using alloc: Alloc<'_> {
     let name = trim_nul(slice(bytes, at, 16)?);
     let segment = trim_nul(slice(bytes, at + 16, 16)?);
     let addr = u64_at(bytes, at + 32)?;
     let size = u64_at(bytes, at + 40)?;
+    if addr.checked_add(size).is_none() {
+        return Err(ReadError::Malformed { what: "mach-o section address range overflows", at: at32(at + 32) });
+    }
     let file_offset = u32_at(bytes, at + 48)? as usize;
     let align = u32_at(bytes, at + 52)?;
     let reloff = u32_at(bytes, at + 56)? as usize;
@@ -234,16 +255,27 @@ fn read_section<'a>(
     let align_log2 = u8::try_from(align).ok().filter(|&a| a < 64).ok_or(ReadError::Malformed { what: "a mach-o section's align (log2) is 64 or more", at: at32(at + 52) })?;
     let contents = match kind {
         SectionKind::ZeroFill | SectionKind::ThreadZero => &[][..],
-        _ => slice(bytes, file_offset, index(size, at + 40)?)?,
+        SectionKind::Code | SectionKind::ReadOnly | SectionKind::CStrings | SectionKind::Data
+        | SectionKind::ThreadData | SectionKind::ThreadVars | SectionKind::InitPointers | SectionKind::TermPointers
+        | SectionKind::EhFrame | SectionKind::CompactUnwind | SectionKind::ExceptTable | SectionKind::Skip
+        | SectionKind::Other => slice(bytes, file_offset, index(size, at + 40)?)?,
     };
     let number = u32::try_from(sections.len()).map_err(|_| ReadError::Malformed { what: "too many mach-o sections", at: at32(at) })?;
     if number >= 255 {
         // `n_sect` is one byte and counts from 1: a 256th section could not be named.
         return Err(ReadError::Malformed { what: "more than 255 mach-o sections (n_sect is one byte)", at: at32(at) });
     }
+    if !contents.is_empty() {
+        push(ranges, (file_offset, file_offset + contents.len()))?;
+    }
     push(sections, Section { segment, name, kind, align_log2, bytes: contents, size, relocs: 0..0 })?;
     addresses.try_push(addr).map_err(|_| ReadError::Alloc)?;
     if kind != SectionKind::Skip && nreloc > 0 {
+        let end = offset(reloff, nreloc, RELOC_LEN, at + 56)?;
+        if end > bytes.len() {
+            return Err(ReadError::Truncated { at: at32(reloff) });
+        }
+        push(ranges, (reloff, end))?;
         tables.try_push(Table { section: number, reloff, nreloc }).map_err(|_| ReadError::Alloc)?;
     }
     Ok(())
@@ -306,7 +338,7 @@ fn kind_of(segment: &[u8], name: &[u8], flags: u32, at: usize) -> Result<Section
 }
 
 /// One `nlist_64` at `at`.
-fn read_symbol<'a>(bytes: &'a [u8], at: usize, strtab: &'a [u8], addresses: &[u64]) -> Result<Symbol<'a>, ReadError> {
+fn read_symbol<'a>(bytes: &'a [u8], at: usize, strtab: &Names<'a>, addresses: &[u64], sections: &[Section<'_>]) -> Result<Symbol<'a>, ReadError> {
     let strx = u32_at(bytes, at)?;
     let n_type = u8_at(bytes, at + 4)?;
     let n_sect = u8_at(bytes, at + 5)?;
@@ -315,7 +347,7 @@ fn read_symbol<'a>(bytes: &'a [u8], at: usize, strtab: &'a [u8], addresses: &[u6
     if n_type & N_STAB != 0 {
         return Err(ReadError::Unsupported { what: "mach-o stab (debugging) symbol", value: u32::from(n_type), at: at32(at + 4) });
     }
-    let name = name_at(strtab, strx, at)?;
+    let name = strtab.at(strx as usize, at)?;
     let external = n_type & N_EXT != 0;
     let def = match n_type & N_TYPE {
         N_UNDF if external && n_value != 0 => {
@@ -332,6 +364,9 @@ fn read_symbol<'a>(bytes: &'a [u8], at: usize, strtab: &'a [u8], addresses: &[u6
             })?;
             let base = addresses[section];
             let offset = n_value.checked_sub(base).ok_or(ReadError::Malformed { what: "an N_SECT symbol's n_value is below its section's address", at: at32(at + 8) })?;
+            if offset > sections[section].size {
+                return Err(ReadError::Malformed { what: "an N_SECT symbol starts past its section", at: at32(at + 8) });
+            }
             Def::In { section: section as u32, offset }
         }
         other => return Err(ReadError::Unsupported { what: "mach-o symbol type (N_UNDF, N_ABS, N_SECT only)", value: u32::from(other), at: at32(at + 4) }),
@@ -339,12 +374,15 @@ fn read_symbol<'a>(bytes: &'a [u8], at: usize, strtab: &'a [u8], addresses: &[u6
     if def == Def::Undefined && !external {
         return Err(ReadError::Malformed { what: "an undefined mach-o symbol that is not N_EXT", at: at32(at + 4) });
     }
-    let bind = match (external, def) {
-        (false, _) => Bind::Local,
-        (true, Def::Undefined) if n_desc & N_WEAK_REF != 0 => Bind::WeakUndefined,
-        (true, Def::Undefined) => Bind::Global,
-        (true, _) if n_desc & N_WEAK_DEF != 0 => Bind::Weak,
-        (true, _) => Bind::Global,
+    let bind = if external {
+        match def {
+            Def::Undefined if n_desc & N_WEAK_REF != 0 => Bind::WeakUndefined,
+            Def::Undefined => Bind::Global,
+            Def::Common { .. } | Def::Absolute(_) | Def::In { .. } if n_desc & N_WEAK_DEF != 0 => Bind::Weak,
+            Def::Common { .. } | Def::Absolute(_) | Def::In { .. } => Bind::Global,
+        }
+    } else {
+        Bind::Local
     };
     Ok(Symbol { name, def, bind, hidden: n_type & N_PEXT != 0 })
 }
@@ -368,7 +406,6 @@ fn raw_at(bytes: &[u8], at: usize) -> Result<Raw, ReadError> {
 
 /// One section's relocation table, ADDEND and SUBTRACTOR pairs folded into one [`Reloc`] each.
 fn read_relocs(bytes: &[u8], table: Table, sections: &[Section<'_>], addresses: &[u64], nsyms: usize, relocs: &mut Vec<Reloc>) -> Result<(), ReadError> using alloc: Alloc<'_> {
-    slice(bytes, table.reloff, offset(0, table.nreloc, RELOC_LEN, table.reloff)?)?;
     let section = &sections[table.section as usize];
     let mut n = 0usize;
     while n < table.nreloc {
@@ -388,6 +425,10 @@ fn read_relocs(bytes: &[u8], table: Table, sections: &[Section<'_>], addresses: 
         };
         let reloc = match (raw.kind, paired) {
             (ARM64_RELOC_ADDEND, Some(next)) => {
+                shape(raw, false, 2)?;
+                if raw.external {
+                    return Err(ReadError::Malformed { what: "external ARM64_RELOC_ADDEND", at: at32(raw.at) });
+                }
                 if !matches!(next.kind, ARM64_RELOC_BRANCH26 | ARM64_RELOC_PAGE21 | ARM64_RELOC_PAGEOFF12) {
                     return Err(ReadError::Unsupported { what: "ARM64_RELOC_ADDEND before a relocation other than BRANCH26, PAGE21 or PAGEOFF12", value: next.kind, at: at32(next.at) });
                 }
@@ -400,7 +441,7 @@ fn read_relocs(bytes: &[u8], table: Table, sections: &[Section<'_>], addresses: 
                 n += 2;
                 delta(raw, next, table.section, section, addresses, nsyms)?
             }
-            _ => {
+            (_, Some(_) | None) => {
                 n += 1;
                 one(raw, 0, table.section, section, addresses, nsyms)?
             }
@@ -500,7 +541,7 @@ fn one(raw: Raw, addend: i64, number: u32, section: &Section<'_>, addresses: &[u
         }
         other => return Err(ReadError::Unsupported { what: "mach-o reloc", value: other, at: at32(raw.at) }),
     };
-    let place = place_fits(u64::from(raw.address), kind, section.size, raw.at)?;
+    let place = place_fits(u64::from(raw.address), kind, section.size, raw.at, Platform::MacosArm64)?;
     if !raw.external && raw.kind != ARM64_RELOC_UNSIGNED {
         // clang writes section-relative (non-extern) arm64 relocations only for pointer-sized
         // data; an instruction's target is always a symbol (its `ltmp` symbols exist for this).
@@ -509,11 +550,17 @@ fn one(raw: Raw, addend: i64, number: u32, section: &Section<'_>, addresses: &[u
     let (to, base) = target(raw, addresses, nsyms)?;
     let (kind, addend) = match kind {
         RelocKind::Abs32 | RelocKind::Abs64 => {
-            let value = embedded(section, place, crate::object::width(kind), raw.at)?;
+            let value = embedded(section, place, crate::object::width(kind, Platform::MacosArm64), raw.at)?;
             (kind, value.checked_sub_unsigned(base).ok_or(ReadError::Malformed { what: "a non-extern UNSIGNED's bytes are below its section's address", at: at32(raw.at) })?)
         }
         RelocKind::PageOff12 { .. } => (RelocKind::PageOff12 { scale_log2: pageoff_scale(section, place, raw.at)? }, addend),
-        _ => (kind, addend),
+        RelocKind::Rel32 | RelocKind::Rel64 | RelocKind::Delta32 { .. } | RelocKind::Delta64 { .. }
+        | RelocKind::Branch26 | RelocKind::CondBranch19 | RelocKind::TestBranch14 | RelocKind::Page21
+        | RelocKind::GotPage21 | RelocKind::GotPageOff12 | RelocKind::GotRel32
+        | RelocKind::TlvPage21 | RelocKind::TlvPageOff12
+        | RelocKind::TlsDescPage21 | RelocKind::TlsDescLo12 | RelocKind::TlsDescAdd | RelocKind::TlsDescCall
+        | RelocKind::TlsIePage21 | RelocKind::TlsIeLo12 | RelocKind::TlsLeHi12 | RelocKind::TlsLeLo12
+        | RelocKind::Plt32 | RelocKind::GotPcRel32 | RelocKind::TlsIePcRel32 | RelocKind::TlsDescPcRel32 | RelocKind::TlsLe32 => (kind, addend),
     };
     Ok(Reloc { section: number, offset: place, kind, to, addend })
 }
@@ -536,9 +583,9 @@ fn delta(minus: Raw, plus: Raw, number: u32, section: &Section<'_>, addresses: &
         3 => RelocKind::Delta64 { minus: minus_to },
         other => return Err(ReadError::Unsupported { what: "mach-o SUBTRACTOR r_length (2 or 3 only)", value: other, at: at32(minus.at) }),
     };
-    let place = place_fits(u64::from(plus.address), kind, section.size, plus.at)?;
+    let place = place_fits(u64::from(plus.address), kind, section.size, plus.at, Platform::MacosArm64)?;
     let (to, base) = target(plus, addresses, nsyms)?;
-    let value = embedded(section, place, crate::object::width(kind), plus.at)?;
+    let value = embedded(section, place, crate::object::width(kind, Platform::MacosArm64), plus.at)?;
     let addend = value.checked_sub_unsigned(base).ok_or(ReadError::Malformed { what: "a SUBTRACTOR pair's bytes are below its section's address", at: at32(plus.at) })?;
     Ok(Reloc { section: number, offset: place, kind, to, addend })
 }
@@ -572,7 +619,7 @@ fn point_of(reloc: &Reloc, symbols: &[Symbol<'_>], what: &'static str) -> Result
         RelocTo::Section(s) => (s, 0u64),
         RelocTo::Symbol(k) => match symbols.get(k as usize).map(|s| s.def) {
             Some(Def::In { section, offset }) => (section, offset),
-            _ => return Err(malformed),
+            Some(Def::Undefined | Def::Common { .. } | Def::Absolute(_)) | None => return Err(malformed),
         },
     };
     let offset = base.checked_add_signed(reloc.addend).ok_or(malformed)?;
@@ -581,11 +628,16 @@ fn point_of(reloc: &Reloc, symbols: &[Symbol<'_>], what: &'static str) -> Result
 
 /// The rows of one `__LD,__compact_unwind` section; `Malformed`'s `at` here is the row's
 /// offset in the section.
-fn read_compact_unwind(section: &Section<'_>, relocs: &[Reloc], symbols: &[Symbol<'_>], unwind: &mut Vec<UnwindRow>) -> Result<(), ReadError> using alloc: Alloc<'_> {
+fn read_compact_unwind(section: &Section<'_>, sections: &[Section<'_>], relocs: &[Reloc], symbols: &[Symbol<'_>], unwind: &mut Vec<UnwindRow>) -> Result<(), ReadError> using alloc: Alloc<'_> {
     if section.bytes.len() % COMPACT_UNWIND_ROW != 0 {
         return Err(ReadError::Malformed { what: "__compact_unwind's size is not a multiple of 32", at: 0 });
     }
     let own = &relocs[section.relocs.start as usize..section.relocs.end as usize];
+    for r in own {
+        if !matches!(r.offset as usize % COMPACT_UNWIND_ROW, 0 | 16 | 24) {
+            return Err(ReadError::Malformed { what: "a compact unwind relocation outside a pointer field", at: r.offset });
+        }
+    }
     let at = |offset: usize| own.binary_search_by_key(&offset, |r| r.offset as usize).ok().map(|i| own[i]);
     let word = |offset: usize| -> u64 {
         let s = &section.bytes[offset..offset + 8];
@@ -600,7 +652,7 @@ fn read_compact_unwind(section: &Section<'_>, relocs: &[Reloc], symbols: &[Symbo
         let row_at = at32(base);
         let function = match at(base) {
             Some(r) if r.kind == RelocKind::Abs64 => point_of(&r, symbols, "a compact unwind row's function is not defined in this object")?,
-            _ => return Err(ReadError::Malformed { what: "a compact unwind row without an UNSIGNED 64-bit relocation for its function", at: row_at }),
+            Some(_) | None => return Err(ReadError::Malformed { what: "a compact unwind row without an UNSIGNED 64-bit relocation for its function", at: row_at }),
         };
         let personality = match at(base + 16) {
             Some(r) if r.kind == RelocKind::Abs64 && r.addend == 0 => Some(r.to),
@@ -614,10 +666,14 @@ fn read_compact_unwind(section: &Section<'_>, relocs: &[Reloc], symbols: &[Symbo
             None if word(base + 24) == 0 => None,
             None => return Err(ReadError::Malformed { what: "a compact unwind row's LSDA is nonzero with no relocation", at: row_at }),
         };
-        if at(base + 8).is_some() || at(base + 12).is_some() {
-            return Err(ReadError::Malformed { what: "a relocation on a compact unwind row's length or encoding", at: row_at });
+        let length = half(base + 8);
+        if function.offset.checked_add(u64::from(length)).is_none_or(|end| end > sections[function.section as usize].size) {
+            return Err(ReadError::Malformed { what: "compact unwind function extends past its section", at: row_at });
         }
-        push(unwind, UnwindRow { function, length: half(base + 8), encoding: half(base + 12), personality, lsda })?;
+        if lsda.is_some_and(|p| p.offset >= sections[p.section as usize].size) {
+            return Err(ReadError::Malformed { what: "compact unwind LSDA outside its section", at: row_at });
+        }
+        push(unwind, UnwindRow { function, length, encoding: half(base + 12), personality, lsda })?;
     }
     Ok(())
 }

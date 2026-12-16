@@ -179,11 +179,11 @@ pub(crate) fn dedup_readonly_data(
     let mut deduped_items = 0;
     let mut deduped_bytes = 0;
     for bucket in entries.as_slice().chunk_by(|a, b| a.0 == b.0) {
-        for (k, &(_, _, current)) in bucket.iter().enumerate() {
+        // A digest collision may cost a deduplication, never a quadratic search.
+        let canonical = bucket[0].2;
+        for &(_, _, current) in &bucket[1..] {
             let datum = &data[idx(current)];
-            if let Some(&(_, _, canonical)) = bucket[..k].iter().find(|&&(_, _, candidate)| {
-                rep[idx(candidate)] == candidate && same_data(&data[idx(candidate)], datum)
-            }) {
+            if same_data(&data[idx(canonical)], datum) {
                 rep[idx(current)] = canonical;
                 let align = &mut effective_align[idx(canonical)];
                 *align = (*align).max(datum.align);
@@ -224,7 +224,8 @@ fn structure_hash(record: &RecordView<'_>) -> Digest {
     }
     hash.len(record.polls());
     for k in 0..record.polls() {
-        hash.word(u64::from(record.poll(k).at));
+        let poll = record.poll(k);
+        hash.word(u64::from(poll.at) | (u64::from(poll.header) << 32));
     }
     hash.word(record.unwind_frame().map_or(0, |frame| {
         1 | (u64::from(frame.word().unwrap_or(0)) << 1)
@@ -435,11 +436,12 @@ fn partition(
 ) -> usize {
     let mut count = 0;
     for bucket in entries.chunk_by(|a, b| a.hash == b.hash) {
-        for (k, entry) in bucket.iter().enumerate() {
+        // Compare only with the lowest position. Nonmatching colliders
+        // remain singletons, so even adversarial buckets take one pass.
+        let candidate = bucket[0].pos;
+        for entry in bucket {
             let pos = entry.pos;
-            let rep = bucket[..k].iter().map(|candidate| candidate.pos)
-                .find(|&candidate| classes[idx(candidate)] == candidate && same(candidate, pos))
-                .unwrap_or(pos);
+            let rep = if pos != candidate && same(candidate, pos) { candidate } else { pos };
             classes[idx(pos)] = rep;
             count += usize::from(rep == pos);
         }

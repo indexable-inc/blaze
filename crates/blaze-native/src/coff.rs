@@ -357,9 +357,10 @@ pub struct VerifiedCoff<'a> {
     strtab_len: usize,
 }
 
-/// Maximum symbols tracked in the O(1) stack bitset during verification (16,384 symbols = 2 KiB).
-const PRIMARY_BITSET_WORDS: usize = 256;
-const PRIMARY_BITSET_LIMIT: usize = PRIMARY_BITSET_WORDS * 64;
+// Distance from each block boundary to the first primary slot at or after it.
+// An auxiliary run is at most 255 slots. Even a 4 GiB file has fewer than
+// 2^28 slots, so the large-object stride covers the full input domain.
+const PRIMARY_BLOCKS: usize = 1 << 14;
 
 impl<'a> VerifiedCoff<'a> {
     /// Verifies `bytes` as a standard AMD64 or ARM64 COFF object file in a single pass.
@@ -422,21 +423,28 @@ impl<'a> VerifiedCoff<'a> {
             }
         };
 
-        let strtab = if strtab_len > 0 { &bytes[strtab_offset..strtab_offset + strtab_len] } else { &[] };
+        let strtab = &bytes[strtab_offset..strtab_offset + strtab_len];
+        // Every offset through the final NUL has a terminator. Avoid rescanning
+        // a shared long suffix once per symbol and section during verification.
+        let terminated = strtab.iter().rposition(|&b| b == 0).map_or(0, |i| i + 1);
 
         // Walk symbol table once: validate names, section numbers, aux counts, and mark primary indices.
-        let mut primary_bits = [0u64; PRIMARY_BITSET_WORDS];
+        // Small objects use the same storage as a direct primary-slot bitmap.
+        let bitmap = sym_count_usize <= PRIMARY_BLOCKS * 8;
+        let mut stride = 256;
+        while sym_count_usize > PRIMARY_BLOCKS * stride {
+            stride *= 2;
+        }
+        let mut primary_offsets = [0u8; PRIMARY_BLOCKS];
+        let mut has_aux = false;
         let mut sym_i: usize = 0;
         while sym_i < sym_count_usize {
             let at = sym_table_offset + sym_i * COFF_SYMBOL_LEN;
-            if sym_i < PRIMARY_BITSET_LIMIT {
-                primary_bits[sym_i >> 6] |= 1u64 << (sym_i & 63);
-            }
             // Validate symbol name (short or string-table offset).
             let name_bytes = &bytes[at..at + 8];
             if name_bytes[0] == 0 && name_bytes[1] == 0 && name_bytes[2] == 0 && name_bytes[3] == 0 {
                 let off = u32::from_le_bytes([name_bytes[4], name_bytes[5], name_bytes[6], name_bytes[7]]);
-                let _ = read_strtab_cstr(strtab, off, at32(at))?;
+                verify_strtab_offset(terminated, off, at32(at))?;
             }
             let sec_num = i16::from_le_bytes([bytes[at + 12], bytes[at + 13]]);
             let _ = decode_section_number(sec_num, raw_sec_count, at32(at + 12))?;
@@ -448,14 +456,25 @@ impl<'a> VerifiedCoff<'a> {
             if next_i > sym_count_usize {
                 return Err(CoffError::Malformed { what: "symbol auxiliary records run past symbol table", at: at32(at + 17) });
             }
+            if bitmap {
+                primary_offsets[sym_i >> 3] |= 1u8 << (sym_i & 7);
+            } else if aux_count != 0 {
+                has_aux = true;
+                let boundary = (sym_i / stride + 1) * stride;
+                if boundary < next_i {
+                    primary_offsets[boundary / stride] = u8::try_from(next_i - boundary)
+                        .map_err(|_| CoffError::Malformed { what: "auxiliary run overflow", at: at32(at + 17) })?;
+                }
+            }
             sym_i = next_i;
         }
 
         // Walk every section header and verify names, raw data bounds, alignment, and relocations.
+        let mut remaining_relocs = bytes.len() / COFF_RELOC_LEN;
         for sec_idx in 0..usize::from(raw_sec_count) {
             let sh_at = section_table_offset + sec_idx * COFF_SECTION_HEADER_LEN;
             let name_field = &bytes[sh_at..sh_at + 8];
-            let _ = resolve_section_name(name_field, strtab, at32(sh_at))?;
+            verify_section_name(name_field, terminated, at32(sh_at))?;
 
             let size_of_raw = u32_at(bytes, sh_at + 16)?;
             let ptr_to_raw = u32_at(bytes, sh_at + 20)?;
@@ -470,6 +489,9 @@ impl<'a> VerifiedCoff<'a> {
             }
 
             let is_bss = (scn_chars & IMAGE_SCN_CNT_UNINITIALIZED_DATA) != 0;
+            if !is_bss && size_of_raw != 0 && ptr_to_raw == 0 {
+                return Err(CoffError::Malformed { what: "missing raw section data", at: at32(sh_at + 20) });
+            }
             if !is_bss && ptr_to_raw != 0 {
                 let raw_off = usize::try_from(ptr_to_raw).map_err(|_| CoffError::Truncated { at: at32(sh_at + 20) })?;
                 let raw_len = usize::try_from(size_of_raw).map_err(|_| CoffError::Truncated { at: at32(sh_at + 16) })?;
@@ -524,6 +546,10 @@ impl<'a> VerifiedCoff<'a> {
             };
 
             let reloc_count_usize = usize::try_from(reloc_count).map_err(|_| CoffError::Truncated { at: at32(sh_at + 32) })?;
+            // Aliasing the same table across many section headers must not
+            // multiply verification work beyond the total number of records.
+            remaining_relocs = remaining_relocs.checked_sub(reloc_count_usize)
+                .ok_or(CoffError::Malformed { what: "overlapping relocation tables", at: at32(sh_at + 24) })?;
             let section_content_len = if is_bss || ptr_to_raw == 0 { 0 } else { size_of_raw };
             for r_i in 0..reloc_count_usize {
                 let r_at = reloc_off + r_i * COFF_RELOC_LEN;
@@ -539,12 +565,16 @@ impl<'a> VerifiedCoff<'a> {
                     });
                 }
                 let r_sym_usize = usize::try_from(r_sym).map_err(|_| CoffError::Truncated { at: at32(r_at + 4) })?;
-                let is_primary = if r_sym_usize < PRIMARY_BITSET_LIMIT {
-                    (primary_bits[r_sym_usize >> 6] & (1u64 << (r_sym_usize & 63))) != 0
+                let primary = if bitmap {
+                    primary_offsets[r_sym_usize >> 3] & (1u8 << (r_sym_usize & 7)) != 0
+                } else if !has_aux {
+                    true
                 } else {
-                    is_primary_symbol_scan(bytes, sym_table_offset, sym_count_usize, r_sym_usize)
+                    let block = r_sym_usize / stride;
+                    let first = block * stride + usize::from(primary_offsets[block]);
+                    is_primary_symbol_scan(bytes, sym_table_offset, first, r_sym_usize)
                 };
-                if !is_primary {
+                if !primary {
                     return Err(CoffError::Malformed {
                         what: "relocation targets an auxiliary symbol slot",
                         at: at32(r_at + 4),
@@ -687,8 +717,7 @@ impl<'a> VerifiedCoff<'a> {
             return None;
         }
         let target = u32_to_usize(index);
-        let count = u32_to_usize(self.sym_count);
-        if !is_primary_symbol_scan(self.bytes, self.sym_table_offset, count, target) {
+        if !is_primary_symbol_scan(self.bytes, self.sym_table_offset, 0, target) {
             return None;
         }
         Some(self.decode_symbol_at(index))
@@ -844,7 +873,8 @@ impl<'a> Iterator for CoffAuxIter<'a> {
             return None;
         }
         let at = usize::from(self.next) * COFF_SYMBOL_LEN;
-        let rec = &self.bytes[at..at + COFF_SYMBOL_LEN];
+        // CoffSymbol fields are public, so callers can supply inconsistent counts.
+        let rec = self.bytes.get(at..at + COFF_SYMBOL_LEN)?;
         self.next += 1;
         let decoded = if self.storage_class == IMAGE_SYM_CLASS_STATIC
             && matches!(self.section, CoffSectionNumber::Section(_))
@@ -1097,6 +1127,7 @@ impl<'a> VerifiedCoffLib<'a> {
 
         let mut at = AR_MAGIC.len();
         let mut long_names: Option<&'a [u8]> = None;
+        let mut terminated_names = None;
         let mut member_count: u32 = 0;
 
         while at < bytes.len() {
@@ -1110,10 +1141,11 @@ impl<'a> VerifiedCoffLib<'a> {
                     return Err(CoffError::InvalidArchive { what: "duplicate // long-name table", at: at32(at) });
                 }
                 long_names = Some(data);
+                terminated_names = Some(data.iter().rposition(|&b| b == 0 || b == b'\n').map_or(0, |i| i + 1));
                 at = next_at;
                 continue;
             }
-            let _name = resolve_lib_member_name(raw_name, long_names, at32(at))?;
+            verify_lib_member_name(raw_name, terminated_names, at32(at))?;
             let _member = verify_archive_member(data)?;
             member_count = member_count
                 .checked_add(1)
@@ -1213,7 +1245,7 @@ pub fn apply_relocation(
     match reloc.kind {
         CoffRelocKind::Absolute => Ok(()),
         CoffRelocKind::Addr64 => {
-            let existing = u64::from_le_bytes([
+            let addend = i64::from_le_bytes([
                 section_bytes[at],
                 section_bytes[at + 1],
                 section_bytes[at + 2],
@@ -1223,7 +1255,8 @@ pub fn apply_relocation(
                 section_bytes[at + 6],
                 section_bytes[at + 7],
             ]);
-            let val = existing.wrapping_add(target.va);
+            let val = u64::try_from(i128::from(target.va) + i128::from(addend))
+                .map_err(|_| CoffError::RelocOverflow { at: at_u32 })?;
             section_bytes[at..at + 8].copy_from_slice(&val.to_le_bytes());
             Ok(())
         }
@@ -1258,7 +1291,10 @@ pub fn apply_relocation(
                 CoffRelocKind::Rel32_3 => 3,
                 CoffRelocKind::Rel32_4 => 4,
                 CoffRelocKind::Rel32_5 => 5,
-                _ => 0,
+                CoffRelocKind::Absolute | CoffRelocKind::Addr64 | CoffRelocKind::Addr32 | CoffRelocKind::Addr32Nb
+                | CoffRelocKind::SecRel | CoffRelocKind::Section | CoffRelocKind::Arm64Branch26
+                | CoffRelocKind::Arm64PageBaseRel21 | CoffRelocKind::Arm64Rel21 | CoffRelocKind::Arm64PageOffset12A
+                | CoffRelocKind::Arm64PageOffset12L | CoffRelocKind::Arm64Branch19 | CoffRelocKind::Arm64Branch14 => 0,
             };
             let existing = i32::from_le_bytes([
                 section_bytes[at],
@@ -1357,12 +1393,16 @@ pub fn apply_relocation(
             Ok(())
         }
         CoffRelocKind::Arm64PageBaseRel21 => {
+            if place_va & 3 != 0 {
+                return Err(CoffError::RelocMisaligned { at: at_u32 });
+            }
             let insn = read_u32_slice(section_bytes, at);
             let immlo = (insn >> 29) & 0x3;
             let immhi = (insn >> 5) & 0x0007_FFFF;
             let addend = sign_extend_u32((immhi << 2) | immlo, 21);
-            let sym_addr = i128::from(target.va) + i128::from(addend);
-            let target_page = sym_addr & !0xFFF_i128;
+            let sym_addr = u64::try_from(i128::from(target.va) + i128::from(addend))
+                .map_err(|_| CoffError::RelocOverflow { at: at_u32 })?;
+            let target_page = i128::from(sym_addr) & !0xFFF_i128;
             let place_page = i128::from(place_va) & !0xFFF_i128;
             let page_delta = (target_page - place_page) >> 12;
             let min_val: i128 = -(1i128 << 20);
@@ -1379,6 +1419,9 @@ pub fn apply_relocation(
             Ok(())
         }
         CoffRelocKind::Arm64Rel21 => {
+            if place_va & 3 != 0 {
+                return Err(CoffError::RelocMisaligned { at: at_u32 });
+            }
             let insn = read_u32_slice(section_bytes, at);
             let immlo = (insn >> 29) & 0x3;
             let immhi = (insn >> 5) & 0x0007_FFFF;
@@ -1398,20 +1441,29 @@ pub fn apply_relocation(
             Ok(())
         }
         CoffRelocKind::Arm64PageOffset12A => {
+            if place_va & 3 != 0 {
+                return Err(CoffError::RelocMisaligned { at: at_u32 });
+            }
             let insn = read_u32_slice(section_bytes, at);
+            if insn & (1 << 22) != 0 {
+                return Err(CoffError::Malformed { what: "shifted PAGEOFFSET_12A immediate", at: at_u32 });
+            }
             let existing_imm = u64::from((insn >> 10) & 0xFFF);
-            let page_off = (target.va.wrapping_add(existing_imm)) & 0xFFF;
+            let page_off = ((target.va & 0xFFF) + existing_imm) & 0xFFF;
             let imm12 = u32::try_from(page_off).map_err(|_| CoffError::RelocOverflow { at: at_u32 })?;
             let encoded = (insn & !(0xFFF << 10)) | (imm12 << 10);
             section_bytes[at..at + 4].copy_from_slice(&encoded.to_le_bytes());
             Ok(())
         }
         CoffRelocKind::Arm64PageOffset12L => {
+            if place_va & 3 != 0 {
+                return Err(CoffError::RelocMisaligned { at: at_u32 });
+            }
             let insn = read_u32_slice(section_bytes, at);
             let scale = arm64_ldst_scale(insn);
             let existing_scaled = u64::from((insn >> 10) & 0xFFF);
             let existing_bytes = existing_scaled << scale;
-            let page_off = (target.va.wrapping_add(existing_bytes)) & 0xFFF;
+            let page_off = ((target.va & 0xFFF) + existing_bytes) & 0xFFF;
             let align_mask = (1u64 << scale) - 1;
             if (page_off & align_mask) != 0 {
                 return Err(CoffError::RelocMisaligned { at: at_u32 });
@@ -1512,7 +1564,7 @@ fn trim_end_byte(bytes: &[u8], pad: u8) -> &[u8] {
 fn strip_leading_prefix(name: &[u8]) -> &[u8] {
     match name.first() {
         Some(&b'?') | Some(&b'@') | Some(&b'_') => &name[1..],
-        _ => name,
+        Some(_) | None => name,
     }
 }
 
@@ -1524,19 +1576,15 @@ fn split_cstr<'a>(bytes: &'a [u8], at: u32) -> Result<(&'a [u8], &'a [u8]), Coff
     Ok((&bytes[..nul], &bytes[nul + 1..]))
 }
 
-fn read_strtab_cstr<'a>(strtab: &'a [u8], offset: u32, field_at: u32) -> Result<&'a [u8], CoffError> {
+fn verify_strtab_offset(terminated: usize, offset: u32, field_at: u32) -> Result<(), CoffError> {
     if offset < 4 {
         return Err(CoffError::Malformed { what: "coff string table offset < 4", at: field_at });
     }
     let off = usize::try_from(offset).map_err(|_| CoffError::Malformed { what: "coff string table offset out of bounds", at: field_at })?;
-    let tail = strtab
-        .get(off..)
-        .ok_or(CoffError::Malformed { what: "coff string table offset out of bounds", at: field_at })?;
-    let nul = tail
-        .iter()
-        .position(|&b| b == 0)
-        .ok_or(CoffError::Malformed { what: "unterminated string in COFF string table", at: field_at })?;
-    Ok(&tail[..nul])
+    if off >= terminated {
+        return Err(CoffError::Malformed { what: "missing or unterminated COFF string", at: field_at });
+    }
+    Ok(())
 }
 
 fn read_strtab_cstr_verified<'a>(strtab: &'a [u8], offset: u32) -> &'a [u8] {
@@ -1573,7 +1621,7 @@ fn parse_decimal_usize(digits: &[u8]) -> Option<usize> {
     Some(val)
 }
 
-fn resolve_section_name<'a>(name_field: &'a [u8], strtab: &'a [u8], field_at: u32) -> Result<&'a [u8], CoffError> {
+fn verify_section_name(name_field: &[u8], terminated: usize, field_at: u32) -> Result<(), CoffError> {
     let trimmed = trim_nul(name_field);
     if let Some(rest) = trimmed.strip_prefix(b"/") {
         let digits = trim_end_byte(rest, b' ');
@@ -1581,9 +1629,9 @@ fn resolve_section_name<'a>(name_field: &'a [u8], strtab: &'a [u8], field_at: u3
             what: "section /N name is not a decimal string-table offset",
             at: field_at,
         })?;
-        read_strtab_cstr(strtab, offset, field_at)
+        verify_strtab_offset(terminated, offset, field_at)
     } else {
-        Ok(trimmed)
+        Ok(())
     }
 }
 
@@ -1614,19 +1662,12 @@ fn decode_section_number(raw: i16, section_count: u16, field_at: u32) -> Result<
     }
 }
 
-fn is_primary_symbol_scan(bytes: &[u8], sym_table_offset: usize, sym_count: usize, target: usize) -> bool {
-    let mut i: usize = 0;
-    while i < sym_count {
-        if i == target {
-            return true;
-        }
-        if i > target {
-            return false;
-        }
+fn is_primary_symbol_scan(bytes: &[u8], sym_table_offset: usize, mut i: usize, target: usize) -> bool {
+    while i < target {
         let aux = usize::from(bytes[sym_table_offset + i * COFF_SYMBOL_LEN + 17]);
         i += 1 + aux;
     }
-    false
+    i == target
 }
 
 fn read_ar_header<'a>(bytes: &'a [u8], at: usize) -> Result<(&'a [u8], &'a [u8], usize), CoffError> {
@@ -1641,32 +1682,27 @@ fn read_ar_header<'a>(bytes: &'a [u8], at: usize) -> Result<(&'a [u8], &'a [u8],
     let data_end = hdr_end.checked_add(size).ok_or(CoffError::Truncated { at: at32(at) })?;
     let data = bytes.get(hdr_end..data_end).ok_or(CoffError::Truncated { at: at32(at) })?;
     let next_at = data_end.checked_add(size & 1).ok_or(CoffError::Truncated { at: at32(at) })?;
+    if next_at > bytes.len() {
+        return Err(CoffError::Truncated { at: at32(data_end) });
+    }
     let raw_name = trim_end_byte(&header[0..16], b' ');
     Ok((raw_name, data, next_at))
 }
 
-fn resolve_lib_member_name<'a>(
-    raw_name: &'a [u8],
-    long_names: Option<&'a [u8]>,
+fn verify_lib_member_name(
+    raw_name: &[u8],
+    terminated_names: Option<usize>,
     at: u32,
-) -> Result<&'a [u8], CoffError> {
+) -> Result<(), CoffError> {
     if let Some(rest) = raw_name.strip_prefix(b"/") {
         let off = parse_decimal_usize(rest)
             .ok_or(CoffError::InvalidArchive { what: "invalid /<offset> long member name", at })?;
-        let table = long_names.ok_or(CoffError::InvalidArchive { what: "long member name without // table", at })?;
-        let slice = table
-            .get(off..)
-            .ok_or(CoffError::InvalidArchive { what: "long member name offset out of bounds", at })?;
-        // MSVC `.lib` uses NUL-terminated strings in `//`; GNU `ar` uses `/\n`.
-        let end = slice
-            .iter()
-            .position(|&b| b == 0 || b == b'\n')
-            .ok_or(CoffError::InvalidArchive { what: "unterminated entry in // long-name table", at })?;
-        let entry = &slice[..end];
-        Ok(entry.strip_suffix(b"/").unwrap_or(entry))
-    } else {
-        Ok(raw_name.strip_suffix(b"/").unwrap_or(raw_name))
+        let limit = terminated_names.ok_or(CoffError::InvalidArchive { what: "long member name without // table", at })?;
+        if off >= limit {
+            return Err(CoffError::InvalidArchive { what: "missing or unterminated entry in // long-name table", at });
+        }
     }
+    Ok(())
 }
 
 fn read_ar_header_verified<'a>(bytes: &'a [u8], at: usize) -> (&'a [u8], &'a [u8], usize) {

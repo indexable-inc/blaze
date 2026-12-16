@@ -697,8 +697,7 @@ fn x86_64_native_so_writes_em_x86_64_and_roundtrips_descriptor() {
     let tdata_at = data_at + 0x40;
     let init_end = tdata_at + 8;
 
-    let mut bytes = blaze_own::Vec::new_in(alloc);
-    bytes.resize(usize::try_from(init_end - page).unwrap(), 0u8);
+    use blaze_own::DropWith;
     // Write BNL2 descriptor at `data_at`.
     let desc = Descriptor {
         magic: MAGIC,
@@ -710,58 +709,63 @@ fn x86_64_native_so_writes_em_x86_64_and_roundtrips_descriptor() {
         pointer_at: data_at + 0x30,
         name_at: data_at + 48,
     };
-    let d_off = usize::try_from(data_at - page).unwrap();
-    bytes[d_off..d_off + 48].copy_from_slice(&desc.to_bytes());
+    let img = with alloc = alloc {
+        let mut bytes = CapVec::new();
+        bytes.resize(usize::try_from(init_end - page).unwrap(), 0u8);
+        let d_off = usize::try_from(data_at - page).unwrap();
+        bytes[d_off..d_off + 48].copy_from_slice(&desc.to_bytes());
 
-    let mut regions = blaze_own::Vec::new_in(alloc);
-    for r in [
-        Placed { region: Region::Text, at: text_at, len: 16, align_log2: 4 },
-        Placed { region: Region::Const, at: text_at + 16, len: 0, align_log2: 0 },
-        Placed { region: Region::EhFrame, at: text_at + 16, len: 0, align_log2: 0 },
-        Placed { region: Region::UnwindInfo, at: text_at + 16, len: 0, align_log2: 0 },
-        Placed { region: Region::Got, at: got_at, len: 24, align_log2: 3 },
-        Placed { region: Region::Data, at: data_at, len: 0x40, align_log2: 3 },
-        Placed { region: Region::Words, at: data_at + 0x40, len: 0, align_log2: 3 },
-        Placed { region: Region::Inits, at: data_at + 0x40, len: 0, align_log2: 3 },
-        Placed { region: Region::ThreadVars, at: data_at + 0x40, len: 0, align_log2: 0 },
-        Placed { region: Region::ThreadData, at: tdata_at, len: 8, align_log2: 3 },
-        Placed { region: Region::ThreadZero, at: tdata_at + 8, len: 0, align_log2: 3 },
-        Placed { region: Region::Zero, at: init_end, len: 0, align_log2: 0 },
-    ] {
-        regions.push(r);
-    }
-    let mut imports = blaze_own::Vec::new_in(alloc);
-    imports.push(NativeImport { name: b"puts", weak: false });
-    let mut exports = blaze_own::Vec::new_in(alloc);
-    exports.push((b"__blaze_native_v1".as_slice().as_slice(), data_at));
-    let mut fixups = blaze_own::Vec::new_in(alloc);
-    fixups.push(NativeFixup { at: got_at, to: NativeFixTo::Rebase { address: Addr56::new(text_at).unwrap(), high8: 0 } });
-    fixups.push(NativeFixup { at: got_at + 8, to: NativeFixTo::Import { index: 0, addend: 0 } });
-    fixups.push(NativeFixup { at: data_at + 0x30, to: NativeFixTo::Import { index: 0, addend: 4 } });
-    let mut tls = blaze_own::Vec::new_in(alloc);
-    tls.push(TlsReloc::TpRel { got_at: got_at + 16, offset: 0 });
+        let mut regions = CapVec::new();
+        for r in [
+            Placed { region: Region::Text, at: text_at, len: 16, align_log2: 4 },
+            Placed { region: Region::Const, at: text_at + 16, len: 0, align_log2: 0 },
+            Placed { region: Region::EhFrame, at: text_at + 16, len: 0, align_log2: 0 },
+            Placed { region: Region::UnwindInfo, at: text_at + 16, len: 0, align_log2: 0 },
+            Placed { region: Region::Got, at: got_at, len: 24, align_log2: 3 },
+            Placed { region: Region::Data, at: data_at, len: 0x40, align_log2: 3 },
+            Placed { region: Region::Words, at: data_at + 0x40, len: 0, align_log2: 3 },
+            Placed { region: Region::Inits, at: data_at + 0x40, len: 0, align_log2: 3 },
+            Placed { region: Region::ThreadVars, at: data_at + 0x40, len: 0, align_log2: 0 },
+            Placed { region: Region::ThreadData, at: tdata_at, len: 8, align_log2: 3 },
+            Placed { region: Region::ThreadZero, at: tdata_at + 8, len: 0, align_log2: 3 },
+            Placed { region: Region::Zero, at: init_end, len: 0, align_log2: 0 },
+        ] {
+            regions.push(r);
+        }
+        let mut imports = CapVec::new();
+        imports.push(NativeImport { name: b"puts", weak: false });
+        let mut exports = CapVec::new();
+        exports.push((b"__blaze_native_v1".as_slice(), data_at));
+        let mut fixups = CapVec::new();
+        fixups.push(NativeFixup { at: got_at, to: NativeFixTo::Rebase { address: Addr56::new(text_at).unwrap(), high8: 0 } });
+        fixups.push(NativeFixup { at: got_at + 8, to: NativeFixTo::Import { index: 0, addend: 0 } });
+        fixups.push(NativeFixup { at: data_at + 0x30, to: NativeFixTo::Import { index: 0, addend: 4 } });
+        let mut tls = CapVec::new();
+        tls.push(TlsReloc::TpRel { got_at: got_at + 16, offset: 0 });
 
-    let img = Image {
-        platform: NativePlatform::LinuxX86_64,
-        regions,
-        bytes,
-        file_start: page,
-        end: init_end,
-        fixups,
-        tls,
-        imports,
-        exports,
-        words: blaze_own::Vec::new_in(alloc),
-        inits: 0,
-        descriptor_at: data_at,
-        libraries: blaze_own::Vec::new_in(alloc),
-        unwind: blaze_own::Vec::new_in(alloc),
-        frames: blaze_own::Vec::new_in(alloc),
-        eh_pointers: blaze_own::Vec::new_in(alloc),
+        Image {
+            platform: NativePlatform::LinuxX86_64,
+            regions,
+            bytes,
+            file_start: page,
+            end: init_end,
+            fixups,
+            tls,
+            imports,
+            exports,
+            words: CapVec::new(),
+            inits: 0,
+            descriptor_at: data_at,
+            libraries: CapVec::new(),
+            unwind: CapVec::new(),
+            frames: CapVec::new(),
+            eh_pointers: CapVec::new(),
+        }
     };
 
     let mut so = guard_bytes(CapVec::new());
     with alloc = alloc { native_so::write(&img, "libx64test.so", &mut so) }.expect("x86-64 native_so::write");
+    img.drop_with(alloc);
     assert_eq!(u16::from_le_bytes([so[18], so[19]]), elf::EM_X86_64, "native .so must stamp EM_X86_64");
 
     // Round-trip BNL2 descriptor through `blaze_native::descriptor::read`.

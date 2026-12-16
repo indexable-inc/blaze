@@ -53,7 +53,6 @@ use blaze_native::image::{Addr56, FixTo as NativeFix, Image, Region, TlsReloc};
 use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, LinearGuard};
 
-use crate::bytes::up;
 use crate::elf;
 use crate::input::CExport;
 use crate::layout::Laid;
@@ -123,6 +122,8 @@ pub enum MergeError {
     TooLarge { what: &'static str, len: u64 },
     /// A native count or index cannot be represented in the target integer.
     Integer { what: &'static str, len: u64, cause: core::num::TryFromIntError },
+    /// Allocation failed while collecting distinct native libraries.
+    Alloc(blaze_own::AllocFailure),
 }
 
 impl fmt::Display for MergeError {
@@ -144,6 +145,7 @@ impl fmt::Display for MergeError {
             MergeError::Shape { what, at } => write!(f, "the native image breaks {what} at {at:#x}"),
             MergeError::TooLarge { what, len } => write!(f, "{what} ({len:#x}) is past its field"),
             MergeError::Integer { what, len, cause } => write!(f, "{what} ({len:#x}) is past its field: {cause}"),
+            MergeError::Alloc(cause) => write!(f, "collecting native libraries: {cause}"),
         }
     }
 }
@@ -209,8 +211,9 @@ impl Merged<'_> {
 
     /// The executable's import rows when the program has `program` of its own: those the image
     /// does not define, then the image's.
-    pub fn bound(&self, program: usize) -> usize {
-        program - self.direct.len() + self.imports.len()
+    /// Returns None for an inconsistent program count or an unrepresentable total.
+    pub fn bound(&self, program: usize) -> Option<usize> {
+        program.checked_sub(self.direct.len())?.checked_add(self.imports.len())
     }
 
     /// `mach_header_64::flags` the image adds.
@@ -317,8 +320,9 @@ impl MergedElf<'_> {
     }
 
     /// The executable's bound external symbols when the program has `program` of its own.
-    pub fn bound(&self, program: usize) -> usize {
-        program - self.direct.len() + self.imports.len()
+    /// Returns None for an inconsistent program count or an unrepresentable total.
+    pub fn bound(&self, program: usize) -> Option<usize> {
+        program.checked_sub(self.direct.len())?.checked_add(self.imports.len())
     }
 
     /// The file offset of executable image offset `at`, the block's file start being `file`.
@@ -348,16 +352,18 @@ pub fn libraries(image: &Image<'_>) -> Result<Vec<String>, MergeError> using all
         NativePlatform::MacosArm64 => &[macho::LIB_SYSTEM],
         NativePlatform::LinuxArm64 | NativePlatform::LinuxX86_64 => &[elf::LIBC, elf::LIBM, elf::LIBGCC_S],
     };
+    let mut seen = LinearGuard::new(Map::<&str, ()>::new(), |m| m.free());
     let mut paths = LinearGuard::new(Vec::<String>::new(), |v| v.free_with_each(alloc));
     for (k, library) in image.libraries.iter().enumerate() {
         if library.platform() != image.platform {
             return Err(MergeError::Library { library: u32_of_usize(k, "a library index")? });
         }
         let install = library.install();
-        if bases.contains(&install) || paths.iter().any(|p| p.as_str() == install) {
+        if bases.contains(&install) || seen.try_insert(install, ()).map_err(|e| MergeError::Alloc(e.why))?.is_some() {
             continue;
         }
-        let path = LinearGuard::new(String::from_str(install), |s| s.free());
+        paths.try_reserve(1).map_err(MergeError::Alloc)?;
+        let path = LinearGuard::new(String::try_from_str(install).map_err(MergeError::Alloc)?, |s| s.free());
         paths.push(LinearGuard::dismiss(path));
     }
     Ok(LinearGuard::dismiss(paths))
@@ -381,11 +387,24 @@ struct Blocks {
     file_end: u64,
     end: u64,
     got_at: u64,
-    got_len: u64,
+    got_end: u64,
     init_end: u64,
 }
 
+fn checked_offset(at: u64, offset: u64, what: &'static str) -> Result<u64, MergeError> {
+    at.checked_add(offset).ok_or(MergeError::TooLarge { what, len: u64::MAX })
+}
+
+fn word_cell(at: u64, index: usize) -> Result<u64, MergeError> {
+    let index = u64_of_usize(index, "a word cell index")?;
+    let offset = index.checked_mul(8).ok_or(MergeError::TooLarge { what: "a word cell offset", len: index })?;
+    checked_offset(at, offset, "a native word cell")
+}
+
 fn place_blocks(laid: &Laid<'_, '_>, image: &Image<'_>, page: u64) -> Result<Blocks, MergeError> {
+    if !page.is_power_of_two() {
+        return Err(MergeError::Shape { what: "native page size is not a power of two", at: page });
+    }
     let got = image.region(Region::Got).ok_or(MergeError::NoRegion { region: Region::Got })?;
     if got.at % page != 0 || image.file_start % page != 0 {
         return Err(MergeError::Unaligned { at: got.at });
@@ -395,12 +414,44 @@ fn place_blocks(laid: &Laid<'_, '_>, image: &Image<'_>, page: u64) -> Result<Blo
     }
     let shift = laid.end.checked_sub(image.file_start).ok_or(MergeError::TooLarge { what: "the native image's header room", len: image.file_start })?;
     let bytes_len = u64_of_usize(image.bytes.len(), "the native image's bytes")?;
-    let init_end = image.file_start + bytes_len;
-    let text_at = image.file_start + shift;
-    let data_at = got.at + shift;
-    let file_end = init_end + shift;
-    let end = up(image.end.max(got.at) + shift, page);
-    Ok(Blocks { shift, text_at, data_at, file_end, end, got_at: got.at, got_len: got.len, init_end })
+    let init_end = checked_offset(image.file_start, bytes_len, "the native image's file bytes")?;
+    let text_at = laid.end;
+    let data_at = checked_offset(got.at, shift, "the shifted native GOT")?;
+    let got_end = checked_offset(got.at, got.len, "the native GOT end")?;
+    let file_end = checked_offset(init_end, shift, "the shifted native file end")?;
+    let shifted_end = checked_offset(image.end, shift, "the shifted native image end")?;
+    let end = shifted_end.checked_next_multiple_of(page)
+        .ok_or(MergeError::TooLarge { what: "the page-aligned native image end", len: shifted_end })?;
+    if got.at < image.file_start || got_end > init_end || init_end > image.end {
+        return Err(MergeError::Shape { what: "native GOT or file bytes outside the image", at: got.at });
+    }
+    let mut previous_end = image.file_start;
+    for p in image.regions.iter().filter(|p| p.len != 0) {
+        let (start, limit) = match p.region {
+            Region::Text | Region::Const | Region::EhFrame | Region::UnwindInfo => (image.file_start, got.at),
+            Region::Got | Region::Data | Region::Words | Region::Inits | Region::ThreadVars | Region::ThreadData => (got.at, init_end),
+            Region::ThreadZero | Region::Zero => (init_end, image.end),
+        };
+        let region_end = checked_offset(p.at, p.len, "a native region end")?;
+        if p.at < previous_end || p.at < start || region_end > limit {
+            return Err(MergeError::Shape { what: "overlapping native regions or a region outside its segment", at: p.at });
+        }
+        previous_end = region_end;
+    }
+    let words = image.region(Region::Words).ok_or(MergeError::NoRegion { region: Region::Words })?;
+    if words.len != word_cell(0, image.words.len())? || (words.len != 0 && !words.at.is_multiple_of(8)) {
+        return Err(MergeError::Shape { what: "native word table size or alignment", at: words.at });
+    }
+    let inits = image.region(Region::Inits).ok_or(MergeError::NoRegion { region: Region::Inits })?;
+    if inits.len != u64::from(image.inits) * 8 || (inits.len != 0 && !inits.at.is_multiple_of(8)) {
+        return Err(MergeError::Shape { what: "native initializer table size or alignment", at: inits.at });
+    }
+    for pair in image.exports.windows(2) {
+        if pair[0].0 >= pair[1].0 {
+            return Err(MergeError::Shape { what: "native exports not strictly sorted", at: pair[1].1 });
+        }
+    }
+    Ok(Blocks { shift, text_at, data_at, file_end, end, got_at: got.at, got_end, init_end })
 }
 
 fn resolve_words(
@@ -467,7 +518,8 @@ fn resolve_direct(
             import.name.as_bytes().strip_prefix(&[blaze_native::resolve::VERBATIM]).unwrap_or(import.name.as_bytes())
         };
         if let Ok(i) = image.exports.binary_search_by(|&(name, _)| name.cmp(needle)) {
-            direct.push((u32_of_usize(k, "a program import row")?, image.exports[i].1 + shift));
+            let at = checked_offset(image.exports[i].1, shift, "a shifted native export")?;
+            direct.push((u32_of_usize(k, "a program import row")?, at));
         }
     }
     Ok(LinearGuard::dismiss(direct))
@@ -485,6 +537,9 @@ pub fn merge<'i>(
     let libraries = LinearGuard::new(libraries, |v| v.free_with_each(alloc));
     if image.platform != NativePlatform::MacosArm64 {
         return Err(MergeError::Platform);
+    }
+    if !image.tls.is_empty() {
+        return Err(MergeError::Shape { what: "ELF TLS relocations in a Mach-O image", at: image.file_start });
     }
     check_exports(exports)?;
     let region = |r: Region| image.region(r).map(|p| (p.at, p.len, u32::from(p.align_log2))).ok_or(MergeError::NoRegion { region: r });
@@ -530,7 +585,9 @@ pub fn merge<'i>(
     for f in image.fixups.iter() {
         let to = match f.to {
             // The tag stays; the image address moves by `shift`.
-            NativeFix::Rebase { address, high8 } => Chain::Rebase { target: target36(address.get() + shift)?, high8 },
+            NativeFix::Rebase { address, high8 } => Chain::Rebase {
+                target: target36(checked_offset(address.get(), shift, "a shifted native rebase")?)?, high8,
+            },
             // The enclosing executable's header stays at offset 0.
             NativeFix::DsoHandle => Chain::Rebase { target: macho::Target36::ZERO, high8: 0 },
             NativeFix::Import { index, addend } => {
@@ -547,13 +604,26 @@ pub fn merge<'i>(
                 Chain::Rebase { target: target36(*at)?, high8: 0 }
             }
         };
-        fixups.push((f.at + shift, to));
+        let at = checked_offset(f.at, shift, "a shifted native fixup")?;
+        if at < blocks.data_at || checked_offset(at, 8, "a shifted native fixup end")? > blocks.file_end {
+            return Err(MergeError::Shape { what: "a fixup outside writable file bytes", at: f.at });
+        }
+        fixups.push((at, to));
     }
     for (k, &at) in word_at.iter().enumerate() {
-        let off = u64_of_usize(k, "a word cell index")?;
-        fixups.push((words_at + 8 * off + shift, Chain::Rebase { target: target36(at)?, high8: 0 }));
+        let cell = word_cell(words_at, k)?;
+        if cell < blocks.got_at || checked_offset(cell, 8, "a native word cell end")? > blocks.init_end {
+            return Err(MergeError::Shape { what: "a word cell outside writable file bytes", at: cell });
+        }
+        let moved = checked_offset(cell, shift, "a shifted native word cell")?;
+        fixups.push((moved, Chain::Rebase { target: target36(at)?, high8: 0 }));
     }
     fixups.sort_unstable_by_key(|&(at, _)| at);
+    for pair in fixups.windows(2) {
+        if pair[1].0 - pair[0].0 < 8 {
+            return Err(MergeError::Shape { what: "overlapping native chained fixups", at: pair[1].0 });
+        }
+    }
 
     // The sections, at executable offsets; empty regions have none.
     let mut code = LinearGuard::new(Vec::new(), |v| v.free());
@@ -561,7 +631,9 @@ pub fn merge<'i>(
     for (r, name, flags, zero) in CODE_PARTS {
         let (at, len, align_log2) = region(r)?;
         if len > 0 {
-            code.push(Sect { name, at: at + shift, len, zero, align_log2, flags });
+            let at = checked_offset(at, shift, "a shifted native section")?;
+            checked_offset(at, len, "a shifted native section end")?;
+            code.push(Sect { name, at, len, zero, align_log2, flags });
         }
     }
     let mut thread_vars = false;
@@ -569,7 +641,9 @@ pub fn merge<'i>(
         let (at, len, align_log2) = region(r)?;
         if len > 0 {
             thread_vars |= r == Region::ThreadVars;
-            data.push(Sect { name, at: at + shift, len, zero, align_log2, flags });
+            let at = checked_offset(at, shift, "a shifted native section")?;
+            checked_offset(at, len, "a shifted native section end")?;
+            data.push(Sect { name, at, len, zero, align_log2, flags });
         }
     }
 
@@ -608,7 +682,7 @@ pub fn merge_elf<'i>(
     let blocks = place_blocks(laid, image, elf::ElfArch::of_native(image.platform).page())?;
     let shift = blocks.shift;
     let got_at = blocks.got_at;
-    let got_end = got_at + blocks.got_len;
+    let got_end = blocks.got_end;
     let init_end = blocks.init_end;
 
     let thread_vars = region(Region::ThreadVars)?;
@@ -620,8 +694,16 @@ pub fn merge_elf<'i>(
     let tdata = region(Region::ThreadData)?;
     let tbss = region(Region::ThreadZero)?;
     let tls_at = if tdata.len > 0 { tdata.at } else { tbss.at };
-    let tls_end = if tbss.len > 0 { tbss.at + tbss.len } else { tdata.at + tdata.len };
-    let tls_len = tls_end.saturating_sub(tls_at);
+    let tdata_end = checked_offset(tdata.at, tdata.len, "the native ThreadData end")?;
+    let tls_end = if tbss.len > 0 {
+        checked_offset(tbss.at, tbss.len, "the native ThreadZero end")?
+    } else if tdata.len > 0 {
+        tdata_end
+    } else {
+        tls_at
+    };
+    let tls_len = tls_end.checked_sub(tls_at)
+        .ok_or(MergeError::Shape { what: "native TLS end before its start", at: tls_at })?;
     if !image.tls.is_empty() && tls_len == 0 {
         return Err(MergeError::Shape { what: "TLS relocations with no TLS template", at: tls_at });
     }
@@ -630,10 +712,12 @@ pub fn merge_elf<'i>(
         if log2 > 16 {
             return Err(MergeError::TooLarge { what: "a TLS alignment past a 64 KiB page", len: u64::from(log2) });
         }
-        if tdata.len > 0 && (tdata.at < got_at || tdata.at + tdata.len > init_end) {
+        if tdata.len > 0 && (tdata.at < got_at || tdata_end > init_end) {
             return Err(MergeError::Shape { what: "ThreadData outside writable file bytes", at: tdata.at });
         }
-        Some(ElfTls { vaddr: tls_at + shift, filesz: tdata.len, memsz: tls_len, align: 1u64 << log2 })
+        let vaddr = checked_offset(tls_at, shift, "the shifted native TLS template")?;
+        checked_offset(tls_end, shift, "the shifted native TLS end")?;
+        Some(ElfTls { vaddr, filesz: tdata.len, memsz: tls_len, align: 1u64 << log2 })
     } else {
         None
     };
@@ -643,15 +727,10 @@ pub fn merge_elf<'i>(
     // and native C `Region::Inits`), redirect every fixup inside `Region::Inits` into that slice
     // so the ELF carries one contiguous `DT_INIT_ARRAY`.
     let inits_reg = region(Region::Inits)?;
-    let inits_end = inits_reg.at + inits_reg.len;
+    let inits_end = checked_offset(inits_reg.at, inits_reg.len, "the native Inits end")?;
     let inits = if inits_reg.len > 0 {
-        if !inits_reg.at.is_multiple_of(8) || !inits_reg.len.is_multiple_of(8) {
-            return Err(MergeError::Shape { what: "Inits not 8-byte aligned or sized", at: inits_reg.at });
-        }
-        if inits_reg.at < got_at || inits_end > init_end {
-            return Err(MergeError::Shape { what: "Inits outside writable file bytes", at: inits_reg.at });
-        }
-        Some(ElfInits { vaddr: inits_reg.at + shift, len: inits_reg.len })
+        let vaddr = checked_offset(inits_reg.at, shift, "the shifted native Inits address")?;
+        Some(ElfInits { vaddr, len: inits_reg.len })
     } else {
         None
     };
@@ -660,15 +739,17 @@ pub fn merge_elf<'i>(
         let Some((laid_at, laid_len)) = laid.inits else {
             return Err(MergeError::Shape { what: "native_inits_at without laid.inits", at: dest });
         };
-        if inits_reg.len == 0 || dest < laid_at || dest.saturating_add(inits_reg.len) > laid_at.saturating_add(laid_len) {
+        let dest_end = checked_offset(dest, inits_reg.len, "the native Inits destination end")?;
+        let laid_end = checked_offset(laid_at, laid_len, "the reserved initializer array end")?;
+        if inits_reg.len == 0 || !dest.is_multiple_of(8) || dest < laid_at || dest_end != laid_end || laid_end > laid.end {
             return Err(MergeError::Shape { what: "native Inits past reserved laid.inits tail", at: dest });
         }
     }
-    let fixup_vaddr = |at: u64| -> u64 {
+    let fixup_vaddr = |at: u64| {
         if let Some(dest) = native_inits_dest.filter(|_| (inits_reg.at..inits_end).contains(&at)) {
-            dest + (at - inits_reg.at)
+            checked_offset(dest, at - inits_reg.at, "a redirected native initializer")
         } else {
-            at + shift
+            checked_offset(at, shift, "a shifted native fixup")
         }
     };
 
@@ -684,14 +765,15 @@ pub fn merge_elf<'i>(
     let mut relative = LinearGuard::new(Vec::with_capacity(image.fixups.len() + image.words.len()), |v| v.free());
     let mut other = LinearGuard::new(Vec::new(), |v| v.free());
     for f in image.fixups.iter() {
-        if !f.at.is_multiple_of(8) || f.at < got_at || f.at + 8 > init_end {
+        if !f.at.is_multiple_of(8) || f.at < got_at || checked_offset(f.at, 8, "a native fixup end")? > init_end {
             return Err(MergeError::Shape { what: "a fixup outside writable file bytes, or not 8-aligned", at: f.at });
         }
-        let target_at = fixup_vaddr(f.at);
+        let target_at = fixup_vaddr(f.at)?;
         match f.to {
             NativeFix::Rebase { address, high8 } => {
-                let moved = Addr56::new(address.get() + shift)
-                    .ok_or(MergeError::TooLarge { what: "a rebase target past 56 bits", len: address.get() + shift })?;
+                let target = checked_offset(address.get(), shift, "a shifted native rebase")?;
+                let moved = Addr56::new(target)
+                    .ok_or(MergeError::TooLarge { what: "a rebase target past 56 bits", len: target })?;
                 relative.push((target_at, moved.tagged(high8)));
             }
             // The enclosing executable's ELF header stays at vaddr 0 (matching `elf.rs`'s
@@ -712,11 +794,11 @@ pub fn merge_elf<'i>(
         }
     }
     for (k, &at) in word_at.iter().enumerate() {
-        let cell = words_reg.at + 8 * u64_of_usize(k, "a word cell index")?;
-        if !cell.is_multiple_of(8) || cell < got_at || cell + 8 > init_end {
+        let cell = word_cell(words_reg.at, k)?;
+        if !cell.is_multiple_of(8) || cell < got_at || checked_offset(cell, 8, "a native word cell end")? > init_end {
             return Err(MergeError::Shape { what: "a word cell outside writable file bytes", at: cell });
         }
-        relative.push((cell + shift, at));
+        relative.push((checked_offset(cell, shift, "a shifted native word cell")?, at));
     }
     let mut static_tls = false;
     for t in image.tls.iter() {
@@ -727,13 +809,13 @@ pub fn merge_elf<'i>(
                 (cell, offset, 8u64, ElfRelaKind::TlsTpRel { offset })
             }
         };
-        if !at.is_multiple_of(8) || at < got_at || at + len > got_end {
+        if !at.is_multiple_of(8) || at < got_at || checked_offset(at, len, "a native TLS relocation end")? > got_end {
             return Err(MergeError::Shape { what: "a TLS relocation's cell outside the Got, or not 8-aligned", at });
         }
         if offset >= tls_len {
             return Err(MergeError::Shape { what: "a TLS relocation's offset past the TLS template", at });
         }
-        other.push(ElfRela { at: at + shift, kind });
+        other.push(ElfRela { at: checked_offset(at, shift, "a shifted native TLS relocation")?, kind });
     }
     relative.sort_unstable_by_key(|&(at, _)| at);
     for pair in relative.windows(2) {
@@ -742,10 +824,22 @@ pub fn merge_elf<'i>(
         }
     }
     other.sort_unstable_by_key(|r| r.at);
-    for pair in other.windows(2) {
-        if pair[0].at == pair[1].at {
-            return Err(MergeError::Shape { what: "two relocations at one cell", at: pair[1].at });
+    // Both lists are 8-aligned. A descriptor owns its second cell too.
+    let mut next_relative = 0;
+    let mut previous_end = 0;
+    for r in other.iter() {
+        let width = match r.kind {
+            ElfRelaKind::TlsDesc { .. } => 16,
+            ElfRelaKind::TlsTpRel { .. } | ElfRelaKind::Import { .. } => 8,
+        };
+        let end = checked_offset(r.at, width, "a native relocation end")?;
+        while next_relative < relative.len() && relative[next_relative].0 < r.at {
+            next_relative += 1;
         }
+        if r.at < previous_end || (next_relative < relative.len() && relative[next_relative].0 < end) {
+            return Err(MergeError::Shape { what: "overlapping native ELF relocations", at: r.at });
+        }
+        previous_end = end;
     }
 
     Ok(MergedElf {
@@ -1043,11 +1137,11 @@ mod tests {
             let (rows, direct, first, bound) = with("c_entry");
             assert_eq!((rows, direct), (1, Some((1u32, 0x4000 + SHIFT))), "the program's `c_entry` row binds to the image's `_c_entry`, moved");
             assert_eq!(first, Some(Chain::Bind { import: 1 }), "the image's rows follow the one program row left");
-            assert_eq!(bound, 3, "`exit`, then the image's two");
+            assert_eq!(bound, Some(3), "`exit`, then the image's two");
             let (rows, _, first, bound) = with("c_elsewhere");
             assert_eq!(rows, 0, "control: a name the image does not define stays an import");
             assert_eq!(first, Some(Chain::Bind { import: 2 }));
-            assert_eq!(bound, 4);
+            assert_eq!(bound, Some(4));
             println!(
                 "program_import_the_image_defines_is_direct: row 1 (c_entry) rebases to {:#x}; the image's binds start at row 1; control: at row 2",
                 0x4000 + SHIFT

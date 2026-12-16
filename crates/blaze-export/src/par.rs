@@ -321,7 +321,8 @@ impl<E> EmitImage for ContiguousImage<'_, E> {
 
     fn digest<R: ExportRunner>(&self, domain: &'static str, seed: &[u8; 32], len: usize, runner: &R)
         -> Result<[u8; 32], EmitError<E>> using alloc: Alloc<'_> {
-        Ok(parallel_blake3_seeded(domain, seed, &self.0[..len], runner))
+        let payload = self.0.get(..len).ok_or_else(|| bad_image_range(usize_to_u64(len)))?;
+        Ok(parallel_blake3_seeded(domain, seed, payload, runner))
     }
 
     fn sign<R: ExportRunner>(&mut self, limit: usize, id: &str, text_len: u64, main: bool, runner: &R)
@@ -456,6 +457,7 @@ fn parallel_copy_to_writer<R: ExportRunner, W: BulkSliceWriter + ?Sized>(
     writer: &W, offset: u64, src: &[u8], runner: &R,
 ) -> Result<(), EmitError<W::Error>> using alloc: Alloc<'_> {
     const STRIPE: usize = 256 << 10;
+    offset.checked_add(usize_to_u64(src.len())).ok_or_else(|| bad_image_range(offset))?;
     if src.len() <= STRIPE {
         return writer.write_slice_at(offset, src).map_err(EmitError::Storage);
     }
@@ -604,7 +606,7 @@ fn parallel_blake3_seeded_from_reader<R: ExportRunner, W: BulkSliceWriter + ?Siz
     const CHUNKS: u64 = 256;
     const STRIPE: usize = 256 * b3::CHUNK_LEN;
     const READ: usize = 16 << 10;
-    let total = len + seed.len();
+    let total = len.checked_add(seed.len()).ok_or_else(|| bad_image_range(usize_to_u64(len)))?;
     let mut buffer = [0; READ];
     if total <= STRIPE {
         let mut hash = Hasher::new(domain);
@@ -632,7 +634,7 @@ fn parallel_blake3_seeded_from_reader<R: ExportRunner, W: BulkSliceWriter + ?Siz
                     hash.update(seed);
                 }
                 let lo = (stripe * STRIPE).saturating_sub(seed.len());
-                let hi = ((stripe + 1) * STRIPE - seed.len()).min(len);
+                let hi = (stripe * STRIPE).saturating_add(STRIPE).min(total) - seed.len();
                 for start in (lo..hi).step_by(READ) {
                     let bytes = &mut scratch[..READ.min(hi - start)];
                     writer.read_slice_at(usize_to_u64(start), bytes)?;
